@@ -156,6 +156,9 @@ class WizardCase(unittest.TestCase):
             printed = stack.enter_context(mock.patch("builtins.print"))
             deploy.main()
         self.run_calls = [call.args[0] for call in run.call_args_list]
+        # Окружение получают только запуски ansible-playbook: по нему плагин
+        # знает место этапа в общем deploy.
+        self.run_envs = [call.kwargs["env"] for call in run.call_args_list if call.kwargs.get("env")]
         self.probe = probe
         self.printed = "\n".join(" ".join(str(arg) for arg in call.args) for call in printed.call_args_list)
         # Все ответы израсходованы: мастер не задал ни лишнего, ни недостающего вопроса.
@@ -337,6 +340,31 @@ class EverythingInOneRunTests(WizardCase):
         self.install(EVERYTHING)
         self.probe.assert_not_called()
         self.assertIn("Маршрут от ENTRY до резервного EXIT не проверен", self.printed)
+
+    def test_every_ansible_run_reports_its_stage_of_the_deploy(self) -> None:
+        # Проценты и время до конца: каждый запуск знает своё место среди шести этапов.
+        self.install(EVERYTHING)
+        self.assertEqual([env["KALIMERA_PROGRESS_STAGE"] for env in self.run_envs], deploy.CLEAN_INSTALL_STAGES)
+        self.assertEqual(
+            [env["KALIMERA_PROGRESS_LABEL"] for env in self.run_envs],
+            [
+                "этап 1 из 6: аудит серверов",
+                "этап 2 из 6: установка серверов",
+                "этап 3 из 6: настройка серверов",
+                "этап 4 из 6: проверка каскада",
+                "этап 5 из 6: запуск мониторинга",
+                "этап 6 из 6: проверка каскада",
+            ],
+        )
+        floors = [int(env["KALIMERA_PROGRESS_FLOOR"]) for env in self.run_envs]
+        self.assertEqual(floors, sorted(floors))
+        self.assertGreater(floors[-1], 90)
+        for env in self.run_envs:
+            self.assertEqual(env["KALIMERA_PROGRESS_GROUPS"], "entry,exit")
+            self.assertIn("kalimera_progress", env["ANSIBLE_CALLBACKS_ENABLED"])
+            self.assertEqual(env["KALIMERA_PROGRESS_PROFILE"], str(self.state / "deploy-timing.json"))
+        self.assertRegex(self.printed, r"Deploy занял \d+ с\.")
+        self.assertIsNone(deploy.DEPLOY_PROGRESS)
 
 
 class PartialChoiceTests(WizardCase):

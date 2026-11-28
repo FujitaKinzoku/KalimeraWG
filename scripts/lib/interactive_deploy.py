@@ -42,6 +42,7 @@ from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
 # поэтому каталог добавляется в путь поиска явно.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import controller_backup  # noqa: E402
+import deploy_progress  # noqa: E402
 
 
 def fail(message: str) -> None:
@@ -5687,6 +5688,69 @@ def show_deployment_summary(production: Path) -> None:
     )
 
 
+# Счёт хода deploy: проценты и время до конца (scripts/lib/deploy_progress.py).
+# Заводится перед первым запуском ansible-playbook и действует до конца процесса.
+DEPLOY_PROGRESS: deploy_progress.DeployProgress | None = None
+
+CLEAN_INSTALL_STAGES = [
+    "audit.yml",
+    "install:site.yml",
+    "apply:site.yml",
+    "verify.yml",
+    "finalize-monitoring.yml",
+    "verify.yml",
+]
+RESUME_STAGES = ["apply:site.yml", "verify.yml", "finalize-monitoring.yml", "verify.yml"]
+
+
+def start_deploy_progress(stages: list[str], state_root: Path, hosts_path: Path) -> None:
+    """Начать счёт хода deploy: план этапов и журнал времени прошлого deploy.
+
+    Группы inventory передаются плагину, чтобы задачи play без серверов (FRONT в
+    каскаде без FRONT) не входили в оценку. Ошибка здесь deploy не останавливает:
+    без счёта он идёт как раньше.
+    """
+    global DEPLOY_PROGRESS
+    try:
+        children = load_yaml(hosts_path).get("all", {}).get("children", {})
+        groups = [
+            name for name, group in children.items()
+            if isinstance(group, dict) and group.get("hosts")
+        ]
+        DEPLOY_PROGRESS = deploy_progress.DeployProgress(
+            stages, state_root / deploy_progress.PROFILE_NAME, groups=groups
+        )
+    except (OSError, AttributeError, TypeError, ValueError, yaml.YAMLError):
+        DEPLOY_PROGRESS = None
+
+
+def finish_deploy_progress() -> None:
+    """Сообщить, сколько занял deploy, и закончить счёт."""
+    global DEPLOY_PROGRESS
+    tracker, DEPLOY_PROGRESS = DEPLOY_PROGRESS, None
+    if tracker is not None and tracker.active and tracker.runs:
+        print(tracker.summary())
+
+
+def run_playbook(argv: list[str], kind: str) -> None:
+    """Запустить ansible-playbook как этап deploy.
+
+    Если счёт хода ведётся, запуск получает окружение с включённым плагином: тот
+    печатает проценты выполнения и приблизительное время до конца.
+    """
+    tracker = DEPLOY_PROGRESS
+    if tracker is None or not tracker.active:
+        run(argv)
+        return
+    started = time.monotonic()
+    try:
+        run(argv, env=tracker.environment(dict(os.environ), kind))
+    except SystemExit:
+        tracker.end(time.monotonic() - started, ok=False)
+        raise
+    tracker.end(time.monotonic() - started)
+
+
 def ansible(
     repo: Path,
     inventory: Path,
@@ -5707,7 +5771,21 @@ def ansible(
     for key, value in (extra_vars or {}).items():
         rendered = str(value).lower() if isinstance(value, bool) else str(value)
         argv.extend(["-e", f"{key}={rendered}"])
-    run(argv)
+    run_playbook(argv, deploy_progress.stage_kind(playbook, extra_vars))
+
+
+def ssh_transition_pending(hosts_document: dict, all_vars: dict) -> bool:
+    """Предстоит ли первый этап установки: смена SSH-порта или переход на kalimera."""
+    children = hosts_document.get("all", {}).get("children", {})
+    port_change = any(
+        isinstance(variables, dict) and variables.get("security_allow_ssh_port_change", False)
+        for group in ("entry", "exit", "front")
+        for variables in (children.get(group, {}).get("hosts", {}) or {}).values()
+    )
+    return port_change or bool(
+        all_vars.get("security_manage_admin_account", False)
+        and not all_vars.get("security_finalize_admin_access", False)
+    )
 
 
 def complete_ssh_transition(
@@ -7613,7 +7691,9 @@ def main() -> None:
         vault_path = production / "group_vars" / "all" / "vault.yml"
         if not hosts_path.is_file() or not vault_path.is_file() or not vault_password.is_file():
             fail("Не найден production inventory или внешний пароль Ansible Vault")
+        start_deploy_progress(["terminal.yml"], state_root, hosts_path)
         ansible(repo, hosts_path, vault_password, "playbooks/terminal.yml")
+        finish_deploy_progress()
         print(
             "Терминальный интерфейс всех активных серверов обновлён без изменения SSH, "
             "AWG, UFW, DNS и маршрутизации."
@@ -7788,6 +7868,18 @@ def main() -> None:
                 )
         cleanup_callback = lambda: cleanup_deployment(repo, hosts_path, vault_password)
         atexit.register(cleanup_callback)
+        # Первый этап (установка серверов) идёт, только пока переход SSH не завершён:
+        # после чистой установки, прерванной до подтверждения, или с новым сервером.
+        start_deploy_progress(
+            (
+                ["install:site.yml"]
+                if ssh_transition_pending(hosts_document, load_yaml(all_vars_path))
+                else []
+            )
+            + RESUME_STAGES,
+            state_root,
+            hosts_path,
+        )
         transition_completed = complete_ssh_transition(
             repo,
             hosts_path,
@@ -7974,6 +8066,7 @@ def main() -> None:
             run_controller_backup(repo, production, vault_password)
         except SystemExit as backup_error:
             print(f"Резервная копия контроллера не обновлена: {backup_error}")
+        finish_deploy_progress()
         if args.rollback_front_replacement:
             (_front_replacement_state_root() / "current.json").unlink(missing_ok=True)
             print("Откат FRONT применён и проверен; маркер восстановления удалён.")
@@ -9232,11 +9325,12 @@ def main() -> None:
 
     show_front_deploy_state(production)
 
+    start_deploy_progress(CLEAN_INSTALL_STAGES, state_root, hosts_path)
     ui_step(
         "ПРЕДВАРИТЕЛЬНЫЙ АУДИТ",
         "Проверяем Ubuntu, сеть и доступ без изменения конфигурации серверов.",
     )
-    run(
+    run_playbook(
         [
             require_command("ansible-playbook"),
             "-i",
@@ -9244,7 +9338,8 @@ def main() -> None:
             str(repo / "playbooks" / "audit.yml"),
             "--vault-password-file",
             str(vault_password),
-        ]
+        ],
+        "audit.yml",
     )
     ui_step(
         "ЭТАП 1 · БЕЗОПАСНЫЙ ПЕРЕХОД SSH",
@@ -9341,6 +9436,7 @@ def main() -> None:
     except SystemExit as backup_error:
         print(f"Резервная копия контроллера не создана: {backup_error}")
 
+    finish_deploy_progress()
     ui_success("Все активные серверы настроены, проверены и готовы к работе.")
     show_deployment_summary(production)
     show_generated_account_passwords(account_passwords)
