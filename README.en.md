@@ -52,11 +52,20 @@ a third server, FRONT, accepts VLESS through a Russian cloud CDN.
 - **ENTRY → EXIT cascade.** A dedicated AmneziaWG 3.1 tunnel between the
   servers, running on the kernel module with its own keys and parameters. The
   EXIT port is open to the ENTRY address only.
+- **Standby EXIT and fallback transport.** ENTRY moves foreign traffic to a
+  second server abroad by itself when the primary one stops answering or keeps
+  losing packets, and moves it back. When the direct tunnel transport is
+  closed, the same tunnel runs inside TLS. The primary EXIT is replaced with a
+  new server by one command. See [docs/standby-exit.md](docs/standby-exit.md)
+  and [docs/fallback-transport.md](docs/fallback-transport.md).
 - **AmneziaWG 3.1 obfuscation.** The full set of obfuscation fields, with a
-  profile structure generated anew for every installation.
+  profile structure generated anew for every installation. Packet-size masking
+  and a first packet shaped as a DNS response are switched on by their own
+  commands.
 - **CDN fallback.** FRONT accepts VLESS/XHTTP directly or through a CDN and
   forwards traffic to ENTRY over an internal REALITY hop, so CDN clients never
-  see the ENTRY address. Verified with Yandex Cloud CDN and VK Cloud CDN.
+  see the ENTRY address. Verified with Yandex Cloud CDN and VK Cloud CDN. FRONT
+  can serve a site at the domain root instead of a 404.
 - **Country-aware routing.** Russian networks and domains go directly from
   ENTRY or through your SOCKS5 proxy (for example, SOAX); everything else goes
   through EXIT. If the proxy fails, traffic falls back to the direct route.
@@ -195,10 +204,10 @@ By then the installer's settings already take precedence over this file.
 On ENTRY as root (`sudo -i` if you logged in as a regular user):
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/FujitaKinzoku/KalimeraWG/v3.8.0/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/FujitaKinzoku/KalimeraWG/v3.9.0/install.sh | bash
 ```
 
-The command installs the pinned `v3.8.0` release rather than the moving `main`
+The command installs the pinned `v3.9.0` release rather than the moving `main`
 branch. The installer asks for server addresses and SSH ports, your public SSH
 key, the routing mode for Russian traffic, DNS, and whether you want SOCKS5,
 Telegram and FRONT. Enter EXIT and FRONT addresses as IPv4, not DNS names.
@@ -210,7 +219,7 @@ Never paste a private key.
 ```bash
 apt-get -o DPkg::Lock::Timeout=600 update
 apt-get -o DPkg::Lock::Timeout=600 install -y git
-git clone --branch v3.8.0 --depth 1 \
+git clone --branch v3.9.0 --depth 1 \
   https://github.com/FujitaKinzoku/KalimeraWG.git /root/KalimeraWG
 cd /root/KalimeraWG
 ./deploy
@@ -261,18 +270,20 @@ table at login. Full reference: `kalimera-help`.
 | Status | `kalimera-status`, `awg-health --strict`, `server-audit` |
 | Self-healing | `self-heal status`: weekly summary, what was fixed and what was not; `self-heal run`, `self-heal off`, `self-heal on` |
 | Full cascade check (on ENTRY) | `cascade-check`: ENTRY, EXIT, FRONT, links and DNS; summary OK / WARN / FAIL |
-| AmneziaWG clients | `vpn-user NAME PROFILE`, `vpn-user list`, `vpn-user delete NAME` |
+| AmneziaWG clients | `vpn-user NAME PROFILE`, `vpn-user list`, `vpn-user export NAME`, `vpn-user delete NAME` |
 | VLESS clients (on FRONT) | `vless-user create NAME cdn`, `list`, `export`, `delete`; profile with a backup cascade: `vless-user auto NAME FILE` |
 | Domain routing | `ru-domain add`, `se-domain add`, `entry-domain add` |
 | Russian proxy | `ru-proxy`, `ru-proxy-set`, `ru-direct-ports`; selected addresses only through the proxy: `proxy-domain add`, `proxy-address add` |
-| Switching features on after install | `kalimera-deploy --resume --enable-ru-proxy`, `--enable-telegram`; off: `--disable-ru-proxy`, `--disable-telegram` |
+| Switching features on after install | `kalimera-deploy --resume --enable-ru-proxy`, `--enable-telegram`, `--enable-standby-exit`, `--enable-fallback-transport`, `--enable-loss-switch`, `--enable-dns-via-exit`, `--enable-front-site`, `--enable-size-masking`, `--enable-dns-signature`; off: the same names with `--disable-`. One command per run |
+| Paths to EXIT (on ENTRY) | `exit-path status`, `exit-path drill`, `exit-path use standby`, `exit-path auto`, `exit-path speed`; fallback transport: `exit-path transport-drill`, `exit-path retest` |
+| Replacing the primary EXIT | `kalimera-deploy --resume --replace-exit` |
 | DNS | `dns-status`, `dot-switch`, `doh-switch` |
 | Security | `fail2ban-client status sshd`, `f2b-reset`, `ssh-key-audit status`, `telegram-test` |
 | Maintenance | `maintenance`, `update-all`, `kalimera-deploy --resume` |
 | Maintenance time | `maintenance-time 02:20 Asia/Manila`, `maintenance-time show` (ENTRY only) |
 | Cascade reboot (ENTRY only) | `cascade-reboot`: check without rebooting; `cascade-reboot --yes`; `cascade-reboot status`: automation, next window, result; `cascade-reboot auto on`, `auto off` |
 | Controller state backup | on ENTRY: `controller-backup`, `controller-backup key`; on EXIT or FRONT: `controller-backup export > controller.kbk` |
-| Updates | `kalimera-updates`, `kalimera-updates install kernel`, `kalimera-deploy --resume --update-amneziawg`, `--update-xray` |
+| Updates | `kalimera-updates`, `kalimera-updates install kernel`, `kalimera-deploy --resume --update-amneziawg`, `--update-xray`, `--update-sing-box` |
 | Replacing FRONT | `kalimera-deploy --resume --replace-front`, then `--commit-front-replacement` |
 
 ```bash
@@ -357,6 +368,7 @@ Check again and show the full list on a server (no sudo): `kalimera-updates`.
 | kernel | installed nightly; the weekly window reboots, or right now on ENTRY: `cascade-reboot --yes` | installs the new kernel and builds the AmneziaWG module for it; servers reboot one at a time with a cascade check |
 | AmneziaWG | on ENTRY: `kalimera-deploy --resume --update-amneziawg` | updates packages on ENTRY and EXIT, verifies the cascade, rolls back on failure; client configs stay the same |
 | Xray-core | on ENTRY: `kalimera-deploy --resume --update-xray` | installs the latest stable release on FRONT with SHA-256 from GitHub, checks the uplink through the CDN, rolls back on failure |
+| sing-box | on ENTRY: `kalimera-deploy --resume --update-sing-box` | installs, on ENTRY and on every EXIT with the fallback transport, the version the current KalimeraWG release was verified with, restarts the services on the new package, brings the previous version back on failure; a plain `--resume` tells you when such a version exists |
 
 A new AmneziaWG or Xray version is also announced in Telegram: once per version,
 with the install command. They are not updated automatically: an old version
@@ -496,7 +508,7 @@ Move to a new release:
 
 ```bash
 sudo git -C /root/KalimeraWG fetch origin --tags
-sudo git -C /root/KalimeraWG switch --detach v3.8.0
+sudo git -C /root/KalimeraWG switch --detach v3.9.0
 kalimera-deploy --resume
 ```
 
@@ -509,7 +521,10 @@ profiles.
 |---|---|
 | [docs/interactive-deploy.md](docs/interactive-deploy.md) | installation stages and installer answers |
 | [docs/front-relay.md](docs/front-relay.md) | FRONT, CDN and allowlist mode |
-| [docs/awg3.md](docs/awg3.md) | the inter-server AWG 3.1 channel and its parameters |
+| [docs/awg3.md](docs/awg3.md) | the inter-server AWG 3.1 channel, packet-size masking and the first packet before a handshake |
+| [docs/standby-exit.md](docs/standby-exit.md) | standby EXIT, the path selector, replacing the primary EXIT |
+| [docs/fallback-transport.md](docs/fallback-transport.md) | the fallback tunnel transport inside TLS |
+| [docs/dns.md](docs/dns.md) | cascade DNS and foreign names through the EXIT resolver |
 | [docs/security-boundary.md](docs/security-boundary.md) | secrets, firewall and trust boundaries |
 | [docs/terminal.md](docs/terminal.md) | terminal interface and help |
 | [docs/acceptance.md](docs/acceptance.md) | acceptance checks |
@@ -523,6 +538,7 @@ full AmneziaWG 3.1 (0.85% loss on the channel instead of 6–8%), added the FRON
 role with a CDN fallback, and made the profile structure random for every
 installation.
 
+- **v3.9.0:** resistance to blocking, and masking. ENTRY moves foreign traffic to a standby EXIT by itself when the primary one stops answering or keeps losing packets, and the primary EXIT is replaced with a new server by one command. A fallback transport carries the same tunnel inside TLS when the direct one is closed. AmneziaWG 3.1 packet-size masking can be switched on without loss: the cause of the earlier loss was found and removed. The first packet before a handshake has the shape of a DNS response instead of a QUIC-like packet. FRONT can serve a site at the domain root instead of a 404. Foreign names can be resolved by the EXIT resolver inside the tunnel. sing-box 1.14.6 is pinned and is updated by its own command with a rollback. Every new feature is switched on by a command and is off until then.
 - **v3.8.0:** failures of the server itself. A server reboots by itself after a kernel panic, the kernel watchdog reboots a hung one, and under memory pressure the services that carry traffic are killed last. When the tunnel to EXIT is lost, foreign traffic is rejected instead of leaving from the ENTRY address. `cascade-check` shows the expiry of every TLS certificate of the cascade and warns 10 days ahead. Once a day ENTRY stores an encrypted copy of its state on EXIT and FRONT; `./deploy --restore-entry` restores it on a new server.
 - **v3.7.0:** unattended operation. Once a week ENTRY reboots the cascade servers one at a time when an update requires it, and does not start a reboot if a server might not come back. Telegram sends a weekly digest, announces new AmneziaWG and Xray versions and warns about domain expiry ahead of time. `cascade-check` shows the self-healing total for the whole cascade and available updates. Nightly maintenance finishes an interrupted package installation by itself and no longer fails because a mirror was unreachable once.
 - **v3.6.0:** self-healing. Every five minutes each server checks itself and fixes a local fault with the action for that exact fault; configuration drift and causes outside the server are named, not fixed. `cascade-check` shows a 24-hour summary: how many faults there were, how many were repaired and what is left. Nightly maintenance records why it failed and no longer fails because of a one-off error.
