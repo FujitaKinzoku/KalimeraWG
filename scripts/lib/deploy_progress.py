@@ -429,7 +429,7 @@ class DeployProgress:
         before = sum(self.seconds(item) for item in self.stages[:index])
         after = sum(self.seconds(item) for item in self.stages[index + 1:]) + TAIL_SECONDS
         budget = self.seconds(kind)
-        label = f"этап {index + 1} из {len(self.stages)}: {stage_title(kind)}"
+        label = f"шаг {index + 1} из {len(self.stages)}: {stage_title(kind)}"
         return {
             ENV_STAGE: kind,
             ENV_LABEL: label,
@@ -479,5 +479,5 @@ class DeployProgress:
             stages = " · ".join(
                 f"{stage_title(kind)} {format_duration(seconds)}" for kind, seconds in self.measured
             )
-            text += f" Этапы: {stages}."
+            text += f" Шаги: {stages}."
         return text

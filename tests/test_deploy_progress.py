@@ -66,9 +66,9 @@ class NamesAndFormatTests(unittest.TestCase):
         self.assertEqual(progress.format_remaining(540), "около 9 мин")
 
     def test_line_names_percent_stage_elapsed_and_remaining(self) -> None:
-        line = progress.progress_line("этап 2 из 6: установка серверов", progress.Estimate(41, 420, 540))
+        line = progress.progress_line("шаг 2 из 6: установка серверов", progress.Estimate(41, 420, 540))
         self.assertEqual(
-            line, "Выполнено 41% · этап 2 из 6: установка серверов · прошло 7 мин · осталось около 9 мин"
+            line, "Выполнено 41% · шаг 2 из 6: установка серверов · прошло 7 мин · осталось около 9 мин"
         )
 
     def test_same_named_tasks_of_a_play_get_distinct_keys(self) -> None:
@@ -252,7 +252,7 @@ class TrackerTests(unittest.TestCase):
         tracker = self.tracker(list(deploy.CLEAN_INSTALL_STAGES), groups=["entry", "exit"])
         env = tracker.begin("audit.yml")
         self.assertEqual(env[progress.ENV_STAGE], "audit.yml")
-        self.assertEqual(env[progress.ENV_LABEL], "этап 1 из 6: аудит серверов")
+        self.assertEqual(env[progress.ENV_LABEL], "шаг 1 из 6: аудит серверов")
         seconds = progress.DEFAULT_STAGE_SECONDS
         later = sum(seconds[kind] for kind in deploy.CLEAN_INSTALL_STAGES[1:])
         self.assertEqual(float(env[progress.ENV_BEFORE]), 0.0)
@@ -262,7 +262,7 @@ class TrackerTests(unittest.TestCase):
         self.assertEqual(env[progress.ENV_PROFILE], str(self.path))
         tracker.end(50.0)
         env = tracker.begin("install:site.yml")
-        self.assertEqual(env[progress.ENV_LABEL], "этап 2 из 6: установка серверов")
+        self.assertEqual(env[progress.ENV_LABEL], "шаг 2 из 6: установка серверов")
         self.assertEqual(float(env[progress.ENV_BEFORE]), seconds["audit.yml"])
         self.assertEqual(float(env[progress.ENV_ELAPSED]), 50.0)
         # Доля первого этапа в ожидаемом времени всего deploy.
@@ -276,13 +276,13 @@ class TrackerTests(unittest.TestCase):
             labels.append(tracker.begin(kind)[progress.ENV_LABEL])
             tracker.end(10.0)
         self.assertEqual(labels, [
-            "этап 1 из 4: настройка серверов", "этап 2 из 4: проверка каскада",
-            "этап 3 из 4: запуск мониторинга", "этап 4 из 4: проверка каскада",
+            "шаг 1 из 4: настройка серверов", "шаг 2 из 4: проверка каскада",
+            "шаг 3 из 4: запуск мониторинга", "шаг 4 из 4: проверка каскада",
         ])
         # Итог называет и время каждого этапа: по нему видно, на что ушёл deploy.
         self.assertEqual(
             tracker.summary(),
-            "Deploy занял 40 с. Этапы: настройка серверов 10 с · проверка каскада 10 с · "
+            "Deploy занял 40 с. Шаги: настройка серверов 10 с · проверка каскада 10 с · "
             "запуск мониторинга 10 с · проверка каскада 10 с.",
         )
 
@@ -308,7 +308,7 @@ class TrackerTests(unittest.TestCase):
             tracker.end(5.0)
         floor = tracker.floor
         env = tracker.begin("apply:site.yml")
-        self.assertEqual(env[progress.ENV_LABEL], "этап 5 из 5: настройка серверов")
+        self.assertEqual(env[progress.ENV_LABEL], "шаг 5 из 5: настройка серверов")
         self.assertEqual(env[progress.ENV_FLOOR], str(floor))
         self.assertGreater(floor, 80)
 
@@ -367,7 +367,7 @@ class InstallerWiringTests(unittest.TestCase):
             deploy.ansible(Path("/repo"), self.hosts, Path("/vault"), "playbooks/site.yml", {"awg_enable_fail2ban": True})
         env = run.call_args.kwargs["env"]
         self.assertEqual(env[progress.ENV_STAGE], "apply:site.yml")
-        self.assertEqual(env[progress.ENV_LABEL], "этап 1 из 4: настройка серверов")
+        self.assertEqual(env[progress.ENV_LABEL], "шаг 1 из 4: настройка серверов")
         # FRONT в inventory нет: его play в оценку не входит.
         self.assertEqual(env[progress.ENV_GROUPS], "entry,exit")
         self.assertEqual(env[progress.ENV_PROFILE], str(self.state / progress.PROFILE_NAME))
@@ -517,7 +517,7 @@ class RealAnsibleTests(unittest.TestCase):
         self.assertGreater(self.percents[-1], self.percents[0])
         self.assertLess(self.percents[-1], 100)
         for line in self.lines:
-            self.assertRegex(line, r"^Выполнено \d+% · этап 2 из 2: настройка серверов · прошло \d+ (с|мин) · осталось ")
+            self.assertRegex(line, r"^Выполнено \d+% · шаг 2 из 2: настройка серверов · прошло \d+ (с|мин) · осталось ")
         # Первая строка появляется до первого play, а не после первой задачи.
         self.assertLess(result.stdout.index("Выполнено "), result.stdout.index("PLAY [Первый play]"))
 

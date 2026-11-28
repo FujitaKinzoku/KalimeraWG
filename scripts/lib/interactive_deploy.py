@@ -2276,14 +2276,19 @@ def install_resilience_summary(resilience: InstallResilience) -> str:
 
 
 def apply_install_resilience(
-    inventory: Path, vault_password: Path, repo: Path, resilience: InstallResilience
+    inventory: Path,
+    vault_password: Path,
+    repo: Path,
+    resilience: InstallResilience,
+    pending_passwords: dict[str, str] | None = None,
 ) -> None:
     """Дописать в собранный inventory чистой установки то, что выбрано в мастере.
 
     Те же функции, что включают команды kalimera-deploy --resume на работающем
     каскаде: они меняют только inventory и Vault. Вызывается до того, как
     inventory становится production, поэтому серверы сразу ставятся со всем
-    выбранным, одним deploy.
+    выбранным, одним deploy. pending_passwords - куда положить пароль учётной
+    записи, если его пришлось создать: мастер покажет его вместе с остальными.
     """
     if resilience.standby is not None:
         enable_standby_exit(inventory, vault_password, resilience.standby)
@@ -2292,7 +2297,9 @@ def apply_install_resilience(
         # Новому серверу нужны доля ключа хранилища, ключ обмена долями и те же
         # учётные записи, что у основного EXIT.
         ensure_runtime_secret_material(inventory, vault_password)
-        ensure_admin_account_material(inventory, vault_password, repo)
+        ensure_admin_account_material(
+            inventory, vault_password, repo, pending_passwords=pending_passwords
+        )
         if resilience.loss_switch:
             set_loss_switch(inventory, True)
     if resilience.dns_via_exit:
@@ -9305,8 +9312,10 @@ def main() -> None:
     # Резервный EXIT, запасной транспорт и остальное выбранное в мастере
     # дописывается, пока inventory ещё не стал production: ошибка здесь не
     # оставляет после себя половину установки.
+    # Сообщения этих функций рассчитаны на работающий каскад («inventory обновлён»):
+    # здесь их заменяет одна строка ниже. Вопросов они не задают: ответы уже есть.
     with contextlib.redirect_stdout(io.StringIO()):
-        apply_install_resilience(staging, vault_password, repo, resilience)
+        apply_install_resilience(staging, vault_password, repo, resilience, account_passwords)
     extras = install_resilience_summary(resilience)
     print(
         f"Вместе с каскадом ставится: {extras}."
