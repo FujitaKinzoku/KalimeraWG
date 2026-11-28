@@ -1404,7 +1404,7 @@ def standby_transit_profile(primary: object) -> dict[str, object]:
     if isinstance(primary, dict) and primary.get("s4") is not None:
         profile["s4"] = int(primary["s4"])
     if isinstance(primary, dict) and awg_signature_kind(primary.get("i1")) == "quic":
-        profile["i1"] = transit_signature("quic")
+        profile["i1"] = awg_signature("quic")
     validate_awg_obfuscation(profile)
     return profile
 
@@ -3764,7 +3764,8 @@ def awg_server_obfuscation() -> dict[str, object]:
         "h2": header_ranges[1],
         "h3": header_ranges[2],
         "h4": header_ranges[3],
-        "i1": awg_quic_initial_signature(random_between((1200, 1252))),
+        # Ответ DNS, а не QUIC-подобный пакет: см. awg_dns_response_signature.
+        "i1": awg_dns_response_signature(),
         "i2": awg_quic_short_signature(awg_short_signature_size_bounds("i2")),
         "i3": awg_quic_short_signature(awg_short_signature_size_bounds("i3")),
         "i4": awg_quic_short_signature(awg_short_signature_size_bounds("i4")),
@@ -3874,17 +3875,14 @@ def awg3_transit_obfuscation() -> dict[str, object]:
     (в отличие от KeeneticOS/mobile), а сами эти поля - junk и
     handshake-смежные пакеты, а не поле, применяемое к каждому
     транспортному пакету, поэтому увеличение почти не стоит пропускной
-    способности (см. docs/awg3.md). I1 у канала свой: короткий пакет в форме
-    ответа DNS вместо QUIC-подобного, см. awg_dns_response_signature. Канал
-    пересекает границу, а QUIC-подобный I1 подходит под правило, которым там
-    уже блокировали QUIC целиком.
+    способности (см. docs/awg3.md). I1 наследуется от общего профиля: короткий
+    пакет в форме ответа DNS, см. awg_dns_response_signature.
     """
     result = awg_server_obfuscation()
     result.update({
         "jc": random_between((8, 16)),
         "jmin": random_between((48, 80)),
         "jmax": random_between((384, 640)),
-        "i1": awg_dns_response_signature(),
         "i2": awg_quic_short_signature(
             (random_between((80, 112)), random_between((340, 430)))
         ),
@@ -4042,13 +4040,20 @@ def set_size_masking(production: Path, enabled: bool) -> bool:
     return True
 
 
-def transit_signature(kind: str) -> str:
-    """Новый I1 межсерверного канала заданного вида: dns или quic."""
+def awg_signature(kind: str) -> str:
+    """Новый I1 заданного вида: dns или quic."""
     if kind == "dns":
         return awg_dns_response_signature()
     if kind == "quic":
         return awg_quic_initial_signature(random_between((1200, 1252)))
-    fail(f"Неизвестный вид I1 межсерверного канала: {kind}")
+    fail(f"Неизвестный вид I1: {kind}")
+
+
+# Клиентские профили с I1. У профиля KeeneticOS до 5.1 пакетов I1-I5 нет.
+SIGNATURE_CLIENT_KEYS = {
+    "clients": "entry_awg0_obfuscation",
+    "mobile": "entry_mobile_awg_obfuscation",
+}
 
 
 def awg_profile_with_signature(profile: dict, signature: str) -> dict:
@@ -4058,8 +4063,11 @@ def awg_profile_with_signature(profile: dict, signature: str) -> dict:
     return result
 
 
-def transit_signature_state(production: Path) -> dict[str, str]:
-    """Вид I1 на каждом пути до EXIT по inventory: primary и, если есть, standby."""
+def signature_state(production: Path) -> dict[str, str]:
+    """Вид I1 по inventory: пути до EXIT (primary, standby) и клиентские профили.
+
+    Профиль без I1 в состояние не входит: у него нечего менять.
+    """
     entry_vars = load_yaml(production / "group_vars" / "entry.yml")
     state: dict[str, str] = {}
     for key in SIZE_MASKING_ENTRY_TRANSIT_KEYS:
@@ -4068,22 +4076,29 @@ def transit_signature_state(production: Path) -> dict[str, str]:
             break
     if isinstance(entry_vars.get("entry_standby_exit_obfuscation"), dict):
         state["standby"] = awg_signature_kind(entry_vars["entry_standby_exit_obfuscation"].get("i1"))
+    for name, key in SIGNATURE_CLIENT_KEYS.items():
+        profile = entry_vars.get(key)
+        if isinstance(profile, dict) and str(profile.get("i1") or ""):
+            state[name] = awg_signature_kind(profile["i1"])
     return state
 
 
-def set_transit_signature(production: Path, dns: bool) -> bool:
-    """Сменить вид I1 на канале ENTRY-EXIT: ответ DNS или QUIC-подобный пакет.
+def set_dns_signature(production: Path, dns: bool) -> bool:
+    """Сменить вид I1 во всех профилях: ответ DNS или QUIC-подобный пакет.
 
     I1 - пакет-приманка перед каждым рукопожатием. Его формирует отправитель, а
-    приёмник отбрасывает, поэтому остальные поля профиля, ключи и клиенты не
-    меняются, а стороны канала не обязаны получить его одновременно. Меняется
-    канал до каждого EXIT; у клиентских профилей I1 остаётся прежним.
+    приёмник отбрасывает. Поэтому остальные поля профилей и ключи не меняются,
+    стороны не обязаны получить новый I1 одновременно, а выданные клиентские
+    конфиги продолжают работать: устройство переходит на новый I1, когда на нём
+    заменяют конфиг. Меняются канал до каждого EXIT и клиентские профили
+    обычного AmneziaWG/KeeneticOS 5.1 и mobile/AWG3+. Профиль, у которого I1 уже
+    нужного вида, не трогается.
     """
     entry_path = production / "group_vars" / "entry.yml"
     exit_path = production / "group_vars" / "exit.yml"
     hosts_path = production / "hosts.yml"
     if not all(path.is_file() for path in (entry_path, exit_path, hosts_path)):
-        fail("Для смены I1 межсерверного канала нужен production inventory")
+        fail("Для смены I1 нужен production inventory")
     entry_vars, exit_vars = load_yaml(entry_path), load_yaml(exit_path)
     hosts_document = load_yaml(hosts_path)
     kind = "dns" if dns else "quic"
@@ -4100,53 +4115,112 @@ def set_transit_signature(production: Path, dns: bool) -> bool:
                 or not isinstance(entry_vars.get("entry_standby_exit_obfuscation"), dict):
             fail("В inventory нет профиля канала до резервного EXIT: выполните kalimera-deploy --resume")
 
-    state = transit_signature_state(production)
-    if state and all(value == kind for value in state.values()):
-        print(f"I1 межсерверного канала уже имеет вид «{title}».")
+    state = signature_state(production)
+    pending = {name for name, value in state.items() if value != kind}
+    if not pending:
+        print(f"I1 всех профилей уже имеет вид «{title}».")
         return False
+    transit_pending = bool(pending & {"primary", "standby"})
+    clients_pending = bool(pending & set(SIGNATURE_CLIENT_KEYS))
 
     lines = (
         [
-            "Первый пакет перед рукопожатием на канале ENTRY-EXIT станет коротким",
-            "пакетом в форме ответа DNS. Прежний пакет в форме QUIC версии 1 длиннее",
-            "1200 байт и подходит под правило, которым в 2022 году блокировали весь",
-            "QUIC за границу.",
+            "Первый пакет перед рукопожатием станет коротким пакетом в форме ответа",
+            "DNS. Прежний пакет в форме QUIC версии 1 длиннее 1200 байт: на канале",
+            "до EXIT он подходит под правило, которым в 2022 году блокировали весь",
+            "QUIC за границу, а фильтр, который расшифровывает QUIC, отличает его от",
+            "настоящего.",
         ]
         if dns
         else [
-            "Первый пакет перед рукопожатием на канале ENTRY-EXIT снова станет пакетом",
-            "в форме QUIC версии 1 длиной 1200-1252 байта.",
+            "Первый пакет перед рукопожатием снова станет пакетом в форме QUIC",
+            "версии 1 длиной 1200-1252 байта.",
         ]
     )
-    lines.extend([
-        "Остальные поля профиля и ключи не меняются. Туннель до каждого EXIT",
-        "перезапустится, зарубежный трафик на это время прервётся.",
-        "Клиенты AmneziaWG, KeeneticOS и VLESS не затрагиваются.",
-    ])
-    ui_panel("ПЕРВЫЙ ПАКЕТ МЕЖСЕРВЕРНОГО КАНАЛА", lines, "cyan")
+    lines.append("Остальные поля профилей и ключи не меняются.")
+    if transit_pending:
+        lines.append("Туннель до EXIT перезапустится, зарубежный трафик на это время прервётся.")
+    if clients_pending:
+        lines.extend([
+            "Клиентские интерфейсы перезапустятся, клиенты подключатся заново сами.",
+            "Выданные конфиги продолжают работать. Чтобы устройство перешло на новый",
+            "первый пакет, выдайте его конфиг заново: vpn-user export ИМЯ.",
+        ])
+    lines.append("VLESS не затрагивается.")
+    ui_panel("ПЕРВЫЙ ПАКЕТ ПЕРЕД РУКОПОЖАТИЕМ", lines, "cyan")
     if not prompt_bool("Продолжить", False):
-        fail("I1 межсерверного канала не изменён")
+        fail("I1 не изменён")
 
     # Обе стороны канала получают один I1: профиль в inventory общий.
-    primary_signature = transit_signature(kind)
-    for key in entry_keys:
-        entry_vars[key] = awg_profile_with_signature(entry_vars[key], primary_signature)
-    for key in exit_keys:
-        exit_vars[key] = awg_profile_with_signature(exit_vars[key], primary_signature)
-    if standby is not None:
-        standby_signature = transit_signature(kind)
+    if "primary" in pending:
+        primary_signature = awg_signature(kind)
+        for key in entry_keys:
+            entry_vars[key] = awg_profile_with_signature(entry_vars[key], primary_signature)
+        for key in exit_keys:
+            exit_vars[key] = awg_profile_with_signature(exit_vars[key], primary_signature)
+    if standby is not None and "standby" in pending:
+        standby_signature = awg_signature(kind)
         for key in SIZE_MASKING_EXIT_TRANSIT_KEYS:
             if isinstance(standby.get(key), dict):
                 standby[key] = awg_profile_with_signature(standby[key], standby_signature)
         entry_vars["entry_standby_exit_obfuscation"] = awg_profile_with_signature(
             entry_vars["entry_standby_exit_obfuscation"], standby_signature
         )
+    for name, key in SIGNATURE_CLIENT_KEYS.items():
+        if name in pending:
+            entry_vars[key] = awg_profile_with_signature(entry_vars[key], awg_signature(kind))
 
     yaml_write(hosts_path, hosts_document)
     yaml_write(exit_path, exit_vars)
     yaml_write(entry_path, entry_vars)
-    print(f"Production inventory обновлён: I1 межсерверного канала - {title}.")
+    print(f"Production inventory обновлён: I1 - {title}.")
     return True
+
+
+def client_config_signature_profile(text: str) -> str | None:
+    """К какому клиентскому профилю относится сохранённый конфиг.
+
+    Отличие видно по самим полям: у mobile/AWG3+ есть ключ защиты заголовка, у
+    профиля KeeneticOS до 5.1 нет S3 и пакетов I1-I5.
+    """
+    if "HeaderProtectionKey" in text:
+        return SIGNATURE_CLIENT_KEYS["mobile"]
+    if "S3 = " not in text:
+        return None
+    return SIGNATURE_CLIENT_KEYS["clients"]
+
+
+def update_saved_client_configs_signature(clients_dir: Path, entry_vars: dict) -> None:
+    """Привести I1-I5 сохранённых клиентских конфигов к текущему профилю сервера.
+
+    Эти пакеты формирует клиент и сервер их не сверяет, поэтому конфиг с
+    прежними продолжает работать. Но выданный заново конфиг должен нести те
+    пакеты, которые сейчас задаёт профиль: иначе смена I1 не дошла бы до
+    клиента, чей конфиг хранится на управляющем узле.
+    """
+    if not clients_dir.is_dir():
+        return
+    for config in clients_dir.glob("*.conf"):
+        text = config.read_text(encoding="utf-8")
+        profile = entry_vars.get(client_config_signature_profile(text) or "")
+        if not isinstance(profile, dict):
+            continue
+        lines = text.splitlines()
+        changed = False
+        for index, line in enumerate(lines):
+            match = re.match(r"^(I[1-5])\s*=\s*(.*)$", line)
+            if match is None:
+                continue
+            current = str(profile.get(match.group(1).lower()) or "")
+            if current and current != match.group(2):
+                lines[index] = f"{match.group(1)} = {current}"
+                changed = True
+        if not changed:
+            continue
+        temporary = config.with_name(f".{config.name}.{secrets.token_hex(8)}.tmp")
+        secure_write(temporary, ("\n".join(lines) + "\n").encode())
+        os.replace(temporary, config)
+        config.chmod(0o600)
 
 
 def awg_client_obfuscation(
@@ -6797,14 +6871,15 @@ def main() -> None:
         "--enable-dns-signature",
         action="store_true",
         help=(
-            "при --resume заменить первый пакет I1 на канале ENTRY-EXIT коротким пакетом "
-            "в форме ответа DNS; клиенты не затрагиваются"
+            "при --resume заменить первый пакет I1 коротким пакетом в форме ответа DNS "
+            "на канале ENTRY-EXIT и в клиентских профилях; ключи не меняются, выданные "
+            "клиентские конфиги продолжают работать"
         ),
     )
     parser.add_argument(
         "--disable-dns-signature",
         action="store_true",
-        help="при --resume вернуть на канал ENTRY-EXIT QUIC-подобный I1",
+        help="при --resume вернуть QUIC-подобный I1 на канал ENTRY-EXIT и в клиентские профили",
     )
     parser.add_argument(
         "--enable-front-site",
@@ -7265,9 +7340,9 @@ def main() -> None:
         if args.disable_size_masking:
             set_size_masking(production, False)
         if args.enable_dns_signature:
-            set_transit_signature(production, True)
+            set_dns_signature(production, True)
         if args.disable_dns_signature:
-            set_transit_signature(production, False)
+            set_dns_signature(production, False)
         if args.replace_front:
             prepare_front_replacement(production, vault_password)
         show_front_deploy_state(production)
@@ -7302,6 +7377,11 @@ def main() -> None:
         if args.disable_loss_switch:
             set_loss_switch(production, False)
         update_saved_client_configs_cps(state_root / "clients")
+        signature_entry_path = production / "group_vars" / "entry.yml"
+        if signature_entry_path.is_file():
+            update_saved_client_configs_signature(
+                state_root / "clients", load_yaml(signature_entry_path)
+            )
         # Обновление пакетов AmneziaWG: полный набор компонентов или только сами
         # пакеты. В обоих случаях нужна транзакция пакетов с откатом.
         package_update = args.update_components or args.update_amneziawg
@@ -7641,14 +7721,19 @@ def main() -> None:
             )
         elif args.enable_dns_signature:
             print(
-                "I1 межсерверного канала заменён пакетом в форме ответа DNS, каскад "
-                "проверен. Клиентские конфиги прежние. Состояние путей и потери: "
-                "exit-path status. Описание: docs/awg3.md."
+                "I1 заменён пакетом в форме ответа DNS на канале до EXIT и в клиентских "
+                "профилях, каскад проверен. Выданные клиентские конфиги работают как "
+                "раньше, но шлют прежний первый пакет. Чтобы устройство перешло на "
+                "новый, выдайте его конфиг заново (vpn-user export ИМЯ) и замените на "
+                "устройстве; ключи и адрес прежние. На KeeneticOS достаточно заменить "
+                "параметр I1 подключения. Состояние путей: exit-path status. Описание: "
+                "docs/awg3.md."
             )
         elif args.disable_dns_signature:
             print(
-                "На межсерверный канал возвращён QUIC-подобный I1, каскад проверен. "
-                "Клиентские конфиги прежние."
+                "QUIC-подобный I1 возвращён на канал до EXIT и в клиентские профили, "
+                "каскад проверен. Выданные клиентские конфиги работают как раньше; "
+                "конфиг, выданный заново (vpn-user export ИМЯ), несёт QUIC-подобный I1."
             )
         elif (
             args.enable_ru_proxy

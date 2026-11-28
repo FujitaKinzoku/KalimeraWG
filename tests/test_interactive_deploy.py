@@ -2440,9 +2440,8 @@ class InteractiveDeployTests(unittest.TestCase):
             i5_sizes.append(MODULE.awg_cps_signature_size(profile["i5"]))
         for seen in (jc_seen, jmin_seen, jmax_seen):
             self.assertGreater(len(seen), 1, "Jc/Jmin/Jmax должны меняться между вызовами")
-        # I1 канала - короткий пакет в форме ответа DNS, а не QUIC-подобный
-        # пакет общего профиля: канал пересекает границу (подробно -
-        # tests/test_transit_signature.py).
+        # I1 - короткий пакет в форме ответа DNS, а не QUIC-подобный пакет
+        # (подробно - tests/test_transit_signature.py).
         self.assertTrue(all(39 <= size <= MODULE.AWG_DNS_SIGNATURE_MAX_SIZE for size in i1_sizes))
         self.assertGreater(len(i1_sizes), 1, "I1 должен меняться между вызовами")
         for sizes, bounds in (
@@ -2452,17 +2451,13 @@ class InteractiveDeployTests(unittest.TestCase):
             (i5_sizes, (25, 220)),
         ):
             self.assertTrue(all(bounds[0] <= size <= bounds[1] for size in sizes))
-        # Общий профиль (KeeneticOS/mobile) сохраняет QUIC-подобный I1
-        # (1200-1252) и НЕ получает расширенные границы I2-I5 - те остаются
+        # Общий профиль (KeeneticOS/mobile) получает I1 того же вида, но НЕ
+        # получает расширенные границы I2-I5 - те остаются
         # transit-специфичными.
-        self.assertTrue(
-            1200 <= MODULE.awg_cps_signature_size(MODULE.awg_server_obfuscation()["i1"]) <= 1252
-        )
-        self.assertTrue(
-            1200
-            <= MODULE.awg_cps_signature_size(MODULE.awg_mobile_awg3_obfuscation()["i1"])
-            <= 1252
-        )
+        for build in (MODULE.awg_server_obfuscation, MODULE.awg_mobile_awg3_obfuscation):
+            self.assertTrue(
+                39 <= MODULE.awg_cps_signature_size(build()["i1"]) <= MODULE.AWG_DNS_SIGNATURE_MAX_SIZE
+            )
         # Легаси-профиль KeeneticOS <5.1 не строится на awg_server_obfuscation()
         # и не должен получить I1-I5/S3-S4 ни при каких обстоятельствах -
         # прошивка их не примет (см. docs/awg3.md, проверено против реальной
