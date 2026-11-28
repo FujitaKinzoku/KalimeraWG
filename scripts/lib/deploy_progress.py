@@ -48,18 +48,31 @@ ENV_GROUPS = "KALIMERA_PROGRESS_GROUPS"
 ENV_INTERVAL = "KALIMERA_PROGRESS_INTERVAL"
 # KALIMERA_PROGRESS=0 выключает строки о ходе deploy.
 ENV_SWITCH = "KALIMERA_PROGRESS"
+# KALIMERA_PROGRESS_FOOTER=0 оставляет только строки в потоке вывода, без
+# закреплённой строки внизу терминала.
+ENV_FOOTER = "KALIMERA_PROGRESS_FOOTER"
+
+# Как часто строка о ходе печатается в поток вывода, когда закрепить её внизу
+# терминала нельзя (вывод идёт в файл или через tee), секунды.
+LINE_INTERVAL_SECONDS = 15.0
+# Как часто перерисовывается закреплённая строка: время в ней идёт на глазах.
+FOOTER_INTERVAL_SECONDS = 1.0
+# Меньший терминал оставляет слишком мало места и для вывода, и для строки.
+FOOTER_MIN_ROWS = 10
+FOOTER_MIN_COLUMNS = 40
 
 # Длительность этапов по умолчанию, секунды: только для первого deploy, пока нет
-# ни журнала, ни образца. Значения грубые; после первого же deploy их заменяет
-# измеренное время.
+# ни журнала, ни образца. Повторное применение, проверка и запуск мониторинга
+# измерены на работающем каскаде из четырёх серверов (12 мин, 5 с и 3 с);
+# установка серверов и аудит на настоящих серверах ещё не измерялись.
 DEFAULT_STAGE_SECONDS = {
-    "audit.yml": 45,
-    "install:site.yml": 900,
-    "apply:site.yml": 420,
-    "verify.yml": 45,
-    "finalize-monitoring.yml": 15,
+    "audit.yml": 30,
+    "install:site.yml": 1200,
+    "apply:site.yml": 720,
+    "verify.yml": 10,
+    "finalize-monitoring.yml": 5,
     "terminal.yml": 60,
-    "entry.yml": 180,
+    "entry.yml": 240,
 }
 DEFAULT_OTHER_STAGE_SECONDS = 120
 # Завершение после последнего этапа: возврат таймеров APT и копия состояния.
@@ -377,6 +390,156 @@ def progress_line(label: str, value: Estimate) -> str:
     parts.append(f"прошло {format_duration(value.elapsed)}")
     parts.append(f"осталось {format_remaining(value.remaining)}")
     return " · ".join(parts)
+
+
+def format_clock(seconds: float) -> str:
+    """Время для закреплённой строки: «07:12», от часа - «1:07:12». Идёт посекундно."""
+    seconds = max(0, int(seconds))
+    hours, rest = divmod(seconds, 3600)
+    minutes, seconds = divmod(rest, 60)
+    return f"{hours}:{minutes:02d}:{seconds:02d}" if hours else f"{minutes:02d}:{seconds:02d}"
+
+
+def progress_bar(percent: int, width: int) -> str:
+    filled = max(0, min(width, int(round(percent * width / 100))))
+    return "█" * filled + "░" * (width - filled)
+
+
+def footer_text(label: str, value: Estimate, columns: int) -> str:
+    """Текст закреплённой строки, не длиннее columns знаков.
+
+    Процент, сколько прошло и сколько осталось остаются при любой ширине; шкала
+    и название шага уступают место, когда терминал узок.
+    """
+    head = f" {value.percent:>3}% "
+    times = f"прошло {format_clock(value.elapsed)} · осталось {format_remaining(value.remaining)}"
+    bar_width = 24 if columns >= 120 else 12 if columns >= 90 else 0
+    variants = []
+    if bar_width:
+        variants.append(head + progress_bar(value.percent, bar_width) + " " + " · ".join(filter(None, [label, times])))
+    variants.append(head + " · ".join(filter(None, [label, times])))
+    variants.append(head + times)
+    for text in variants:
+        if len(text) <= columns:
+            return text
+    return variants[-1][:max(0, columns)]
+
+
+SAVE_CURSOR = "\0337"
+RESTORE_CURSOR = "\0338"
+# Вернуть терминалу прокрутку всего экрана и стереть всё ниже курсора: там может
+# быть только закреплённая строка. Установка и сброс области прокрутки уводят
+# курсор в левый верхний угол, поэтому он сохраняется и возвращается.
+FOOTER_RESET = SAVE_CURSOR + "\033[r" + RESTORE_CURSOR + "\033[J"
+FOOTER_STYLE = "\033[30;46m"
+STYLE_RESET = "\033[0m"
+
+
+def terminal_supports_footer(stream, environment: dict[str, str] | None = None) -> bool:
+    """Можно ли закрепить строку: вывод идёт в настоящий терминал, не в файл."""
+    env = os.environ if environment is None else environment
+    if str(env.get(ENV_FOOTER, "1")).strip().lower() in ("0", "no", "off", "false"):
+        return False
+    if env.get("TERM", "dumb") in ("", "dumb"):
+        return False
+    try:
+        return bool(stream.isatty())
+    except (AttributeError, OSError, ValueError):
+        return False
+
+
+def reset_terminal(stream, environment: dict[str, str] | None = None) -> None:
+    """Снять закреплённую строку после запуска ansible-playbook.
+
+    Плагин снимает её сам, когда запуск закончился обычным образом. Если он был
+    прерван (Ctrl+C, ошибка самого Ansible), терминал остался бы с урезанной
+    областью прокрутки. Последовательность безвредна и там, где строки не было.
+    """
+    if not terminal_supports_footer(stream, environment):
+        return
+    try:
+        stream.write(FOOTER_RESET)
+        stream.flush()
+    except (OSError, ValueError):
+        pass
+
+
+class Footer:
+    """Закреплённая строка внизу терминала: вывод прокручивается над ней.
+
+    Тот же приём, что у индикатора apt: область прокрутки терминала сужается на
+    одну строку, а в освободившейся последней строке рисуется состояние. Каждая
+    запись - одна строка управляющих последовательностей под общим замком
+    вывода, поэтому она не перемешивается с текстом Ansible.
+    """
+
+    def __init__(self, stream, lock=None, *, color: bool = True, size=None) -> None:
+        self.stream = stream
+        self.lock = lock
+        self.color = color
+        self._size = size or self._terminal_size
+        self.rows = 0
+        self.active = False
+
+    def _terminal_size(self) -> tuple[int, int]:
+        try:
+            size = os.get_terminal_size(self.stream.fileno())
+        except (AttributeError, OSError, ValueError):
+            return 0, 0
+        return size.lines, size.columns
+
+    def _write(self, data: str) -> None:
+        if self.lock is not None:
+            with self.lock:
+                self.stream.write(data)
+                self.stream.flush()
+        else:
+            self.stream.write(data)
+            self.stream.flush()
+
+    def open(self) -> bool:
+        """Занять последнюю строку терминала. False - терминал для этого мал."""
+        rows, columns = self._size()
+        if rows < FOOTER_MIN_ROWS or columns < FOOTER_MIN_COLUMNS:
+            return False
+        try:
+            # Перевод строки освобождает последнюю строку, если курсор стоял на
+            # ней; затем курсор возвращается внутрь области прокрутки.
+            self._write("\n" + SAVE_CURSOR + f"\033[1;{rows - 1}r" + RESTORE_CURSOR + "\033[1A")
+        except (OSError, ValueError):
+            return False
+        self.rows = rows
+        self.active = True
+        return True
+
+    def draw(self, text_for_width) -> None:
+        """Перерисовать строку. text_for_width(columns) возвращает её текст."""
+        if not self.active:
+            return
+        rows, columns = self._size()
+        try:
+            if rows != self.rows:
+                # Окно изменило размер: прежняя строка стоит не на месте.
+                self.close()
+                if not self.open():
+                    return
+                rows, columns = self._size()
+            width = max(0, columns - 1)
+            text = str(text_for_width(width))[:width].ljust(width)
+            style, reset = (FOOTER_STYLE, STYLE_RESET) if self.color else ("", "")
+            self._write(SAVE_CURSOR + f"\033[{rows};1H" + style + text + reset + "\033[K" + RESTORE_CURSOR)
+        except (OSError, ValueError):
+            self.active = False
+
+    def close(self) -> None:
+        """Вернуть терминалу обычную прокрутку и убрать строку."""
+        if not self.active:
+            return
+        self.active = False
+        try:
+            self._write(FOOTER_RESET)
+        except (OSError, ValueError):
+            pass
 
 
 class DeployProgress:

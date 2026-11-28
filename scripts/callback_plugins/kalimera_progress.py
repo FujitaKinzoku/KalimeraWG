@@ -3,12 +3,14 @@
 Включается только установщиком (scripts/lib/interactive_deploy.py) через
 переменные окружения; без них ничего не делает. Расчёты лежат в
 scripts/lib/deploy_progress.py, здесь - только связь с Ansible: план задач до
-начала этапа, отметка начавшейся задачи и строка о ходе не чаще раза в
-полминуты, в том числе пока идёт одна долгая задача.
+начала этапа, отметка начавшейся задачи и показ хода. В терминале это строка,
+закреплённая внизу экрана и обновляемая каждую секунду; когда вывод идёт в
+файл - обычная строка в потоке раз в четверть минуты.
 """
 
 from __future__ import annotations
 
+import atexit
 import importlib.util
 import os
 import sys
@@ -16,6 +18,7 @@ import threading
 import time
 from pathlib import Path
 
+from ansible import constants as C
 from ansible.playbook.block import Block
 from ansible.plugins.callback import CallbackBase
 
@@ -102,7 +105,8 @@ class CallbackModule(CallbackBase):
         self.after = _number(deploy_progress.ENV_AFTER)
         self.elapsed_before = _number(deploy_progress.ENV_ELAPSED)
         self.floor = int(_number(deploy_progress.ENV_FLOOR))
-        self.interval = max(1.0, _number(deploy_progress.ENV_INTERVAL, 30.0))
+        self.interval = max(1.0, _number(deploy_progress.ENV_INTERVAL, deploy_progress.LINE_INTERVAL_SECONDS))
+        self.footer: deploy_progress.Footer | None = None
         profile = os.environ.get(deploy_progress.ENV_PROFILE, "")
         self.profile_path = Path(profile) if profile else None
         self.groups = {name for name in os.environ.get(deploy_progress.ENV_GROUPS, "").split(",") if name}
@@ -128,8 +132,27 @@ class CallbackModule(CallbackBase):
             self._display.vv(f"kalimera_progress: план этапа не построен: {error}")
             return
         self._line(force=True)
+        self._open_footer()
         self.heartbeat = threading.Thread(target=self._beat, name="kalimera-progress", daemon=True)
         self.heartbeat.start()
+
+    def _open_footer(self) -> None:
+        """Закрепить строку о ходе внизу терминала, если вывод идёт в терминал.
+
+        Поток задач Ansible быстро уносит обычную строку вверх. Закреплённая
+        остаётся на месте и обновляется каждую секунду. В файл или через tee
+        управляющие последовательности не пишутся: там остаются обычные строки.
+        """
+        if not deploy_progress.terminal_supports_footer(sys.stdout):
+            return
+        footer = deploy_progress.Footer(sys.stdout, self._display._lock, color=not C.ANSIBLE_NOCOLOR)
+        if not footer.open():
+            return
+        self.footer = footer
+        # Запуск, прерванный до итогов (Ctrl+C), не должен оставить терминал с
+        # урезанной областью прокрутки.
+        atexit.register(footer.close)
+        self._draw_footer()
 
     def _plan(self, playbook) -> None:
         names: list[tuple[str, str]] = []
@@ -175,6 +198,9 @@ class CallbackModule(CallbackBase):
         with self.lock:
             self.timeline.finish(now)
             durations = dict(self.timeline.durations)
+        footer, self.footer = self.footer, None
+        if footer is not None:
+            footer.close()
         if failed:
             return
         deploy_progress.save_stage(self.profile_path, self.kind, now - self.started, durations)
@@ -187,17 +213,56 @@ class CallbackModule(CallbackBase):
             return
         with self.lock:
             self.timeline.start(index, time.monotonic())
-        self._line()
+        self._show()
+
+    def _footer_shown(self) -> bool:
+        footer = self.footer
+        return footer is not None and footer.active
+
+    def _show(self) -> None:
+        """Обновить то, что видит оператор: закреплённую строку либо строку в потоке.
+
+        Окно, ставшее слишком маленьким, закреплённую строку снимает: тогда ход
+        снова печатается обычными строками.
+        """
+        if self._footer_shown():
+            self._draw_footer()
+        else:
+            self._line()
 
     def _beat(self) -> None:
         # Отдельный поток: событий Ansible нет, пока идёт одна долгая задача.
         # Любая ошибка здесь только прекращает строки, deploy идёт дальше.
-        while not self.stop.wait(self.interval):
+        while not self.stop.wait(
+            deploy_progress.FOOTER_INTERVAL_SECONDS if self._footer_shown() else self.interval
+        ):
             try:
-                self._line()
+                self._show()
             except Exception:  # noqa: BLE001
                 self.active = False
                 return
+
+    def _estimate(self, now: float):
+        """Оценка на момент now. Вызывается под self.lock."""
+        value = deploy_progress.estimate(
+            self.timeline.fraction(now),
+            now - self.started,
+            before=self.before,
+            budget=self.budget,
+            after=self.after,
+            elapsed_before=self.elapsed_before,
+            floor=self.floor,
+        )
+        self.floor = max(self.floor, value.percent)
+        return value
+
+    def _draw_footer(self) -> None:
+        footer = self.footer
+        if footer is None or not self.active or self.timeline is None:
+            return
+        with self.lock:
+            value = self._estimate(time.monotonic())
+        footer.draw(lambda columns: deploy_progress.footer_text(self.label, value, columns))
 
     def _line(self, force: bool = False) -> None:
         if not self.active or self.timeline is None:
@@ -207,14 +272,5 @@ class CallbackModule(CallbackBase):
             if not force and now - self.last_line < self.interval:
                 return
             self.last_line = now
-            value = deploy_progress.estimate(
-                self.timeline.fraction(now),
-                now - self.started,
-                before=self.before,
-                budget=self.budget,
-                after=self.after,
-                elapsed_before=self.elapsed_before,
-                floor=self.floor,
-            )
-            self.floor = max(self.floor, value.percent)
+            value = self._estimate(now)
         self._display.display(deploy_progress.progress_line(self.label, value), color="bright cyan")

@@ -5755,6 +5755,10 @@ def run_playbook(argv: list[str], kind: str) -> None:
     except SystemExit:
         tracker.end(time.monotonic() - started, ok=False)
         raise
+    finally:
+        # Строку о ходе плагин закрепляет внизу терминала и сам же снимает. Запуск,
+        # прерванный до этого, оставил бы терминал с урезанной областью прокрутки.
+        deploy_progress.reset_terminal(sys.stdout)
     tracker.end(time.monotonic() - started)
 
 
