@@ -10,6 +10,28 @@
     argv: [/usr/bin/systemctl, try-restart, "{{ transit_tls_service_name }}"]
   changed_when: true
 
+# После смены пакета sing-box: без перезапуска действующий транспорт работал бы
+# на прежнем бинарнике до перезагрузки. Имена служб EXIT и ENTRY перечислены
+# вместе, существует на сервере только своя.
+- name: Перезапустить запасной транспорт на новом пакете sing-box
+  ansible.builtin.shell: |
+    set -u
+    status=0
+    for unit in {{ transit_tls_package_units | map('quote') | join(' ') }}; do
+        if systemctl cat "$unit" >/dev/null 2>&1; then
+            systemctl try-restart "$unit" || status=1
+        fi
+    done
+    exit "$status"
+  args:
+    executable: /bin/bash
+  vars:
+    transit_tls_package_units:
+      - "{{ transit_tls_service_name }}"
+      - "{{ transit_tls_client_unit | replace('@.service', '@primary.service') }}"
+      - "{{ transit_tls_client_unit | replace('@.service', '@standby.service') }}"
+  changed_when: true
+
 - name: Перезапустить работающий запасной транспорт ENTRY
   ansible.builtin.command:
     argv:

@@ -4377,6 +4377,65 @@ def prepare_amneziawg_update(production: Path) -> None:
     yaml_write(all_vars_path, variables)
 
 
+SING_BOX_COMPONENT_KEYS = ("entry_sing_box_version", "entry_sing_box_packages")
+_PLAIN_VERSION_RE = re.compile(r"^\d+(?:\.\d+){1,3}$")
+
+
+def sing_box_manifest(repo: Path) -> dict[str, object]:
+    """Версия и пакеты sing-box, проверенные в этом выпуске KalimeraWG."""
+    stable = load_yaml(repo / "inventory" / "example" / "group_vars" / "entry.yml")
+    for key in SING_BOX_COMPONENT_KEYS:
+        if key not in stable:
+            fail(f"Проверенный manifest компонентов не содержит {key}")
+    version = str(stable["entry_sing_box_version"])
+    if not _PLAIN_VERSION_RE.match(version):
+        fail(f"Проверенный manifest содержит неподходящую версию sing-box: {version}")
+    return {key: stable[key] for key in SING_BOX_COMPONENT_KEYS}
+
+
+def pending_sing_box_update(repo: Path, production: Path) -> dict[str, object] | None:
+    """Версия sing-box этого выпуска, если она новее закреплённой на каскаде.
+
+    В отличие от Xray-core версия берётся не с GitHub, а из выпуска KalimeraWG:
+    новая ветка sing-box меняет поведение конфигурации, и ставится только та,
+    с которой шаблоны проекта проверены. Версию новее проверенной, которую
+    владелец закрепил сам, команда не понижает.
+    """
+    entry_path = production / "group_vars" / "entry.yml"
+    if not entry_path.is_file():
+        fail("Для обновления sing-box нужен production inventory")
+    current = str(load_yaml(entry_path).get("entry_sing_box_version") or "")
+    manifest = sing_box_manifest(repo)
+    target = str(manifest["entry_sing_box_version"])
+    if _PLAIN_VERSION_RE.match(current) and _version_key(current) >= _version_key(target):
+        return None
+    return {**manifest, "previous_version": current or "не задана"}
+
+
+def apply_sing_box_release(production: Path, release: dict[str, object]) -> None:
+    """Закрепить версию sing-box в inventory; профили и ключи не меняются."""
+    entry_path = production / "group_vars" / "entry.yml"
+    entry_vars = load_yaml(entry_path)
+    for key in SING_BOX_COMPONENT_KEYS:
+        entry_vars[key] = release[key]
+    yaml_write(entry_path, entry_vars)
+
+
+def sing_box_update_notice(repo: Path, production: Path) -> str:
+    """Строка для владельца, когда выпуск проверен с более новым sing-box."""
+    try:
+        pending = pending_sing_box_update(repo, production)
+    except SystemExit:
+        return ""
+    if pending is None:
+        return ""
+    return (
+        f"В этом выпуске проверен sing-box {pending['entry_sing_box_version']}, на каскаде "
+        f"закреплён {pending['previous_version']}. Обновить с проверкой и откатом: "
+        "kalimera-deploy --resume --update-sing-box"
+    )
+
+
 XRAY_RELEASES_API = "https://api.github.com/repos/XTLS/Xray-core/releases/latest"
 XRAY_DOWNLOAD_PREFIX = "https://github.com/XTLS/Xray-core/releases/download/"
 XRAY_ASSETS = {"x86_64": "Xray-linux-64.zip", "aarch64": "Xray-linux-arm64-v8a.zip"}
@@ -5175,7 +5234,7 @@ def show_deployment_summary(production: Path) -> None:
             "Маршруты:   ru-domain · se-domain · entry-domain · ru-direct-ports",
             "Прокси/DNS: ru-proxy · ru-proxy-set · proxy-domain · proxy-address · dot-switch · doh-switch",
             "Система:    maintenance · update-all · f2b-reset",
-            "Обновления: kalimera-updates · --update-amneziawg · --update-xray",
+            "Обновления: kalimera-updates · --update-amneziawg · --update-xray · --update-sing-box",
         ],
         "blue",
     )
@@ -6800,6 +6859,15 @@ def main() -> None:
         ),
     )
     parser.add_argument(
+        "--update-sing-box",
+        action="store_true",
+        help=(
+            "при --resume установить версию sing-box, проверенную в этом выпуске "
+            "KalimeraWG, на ENTRY и на EXIT с запасным транспортом; при ошибке "
+            "проверки возвращается прежняя, клиентские конфиги не меняются"
+        ),
+    )
+    parser.add_argument(
         "--rotate-front-disguise",
         action="store_true",
         help=(
@@ -6875,6 +6943,7 @@ def main() -> None:
             ("--update-components", args.update_components),
             ("--update-amneziawg", args.update_amneziawg),
             ("--update-xray", args.update_xray),
+            ("--update-sing-box", args.update_sing_box),
             ("--rotate-front-disguise", args.rotate_front_disguise),
         )
         if value
@@ -6883,7 +6952,12 @@ def main() -> None:
         parser.error(f"{update_flags[0]} используется только вместе с --resume")
     if len(update_flags) > 1:
         parser.error("выберите только одно обновление за запуск")
-    if (args.update_amneziawg or args.update_xray or args.rotate_front_disguise) and any(
+    if (
+        args.update_amneziawg
+        or args.update_xray
+        or args.update_sing_box
+        or args.rotate_front_disguise
+    ) and any(
         (
             args.enable_front,
             args.replace_front,
@@ -7140,6 +7214,21 @@ def main() -> None:
                 f"Будет установлен Xray-core {xray_release['front_xray_version']} "
                 f"вместо {xray_release['previous_version']}."
             )
+        sing_box_release: dict[str, object] | None = None
+        if args.update_sing_box:
+            sing_box_release = pending_sing_box_update(repo, production)
+            if sing_box_release is None:
+                print(
+                    "sing-box на каскаде уже той версии, что проверена в этом выпуске "
+                    "KalimeraWG; обновлять нечего."
+                )
+                return
+            print(
+                f"Будет установлен sing-box {sing_box_release['entry_sing_box_version']} "
+                f"вместо {sing_box_release['previous_version']}: на ENTRY и на каждом EXIT "
+                "с запасным транспортом. Службы RU-прокси, VLESS и действующего запасного "
+                "транспорта перезапустятся."
+            )
         if args.rotate_front_disguise:
             if not (production / "group_vars" / "front.yml").is_file():
                 fail("FRONT не установлен: менять маскировку XHTTP негде")
@@ -7216,7 +7305,12 @@ def main() -> None:
         # Обновление пакетов AmneziaWG: полный набор компонентов или только сами
         # пакеты. В обоих случаях нужна транзакция пакетов с откатом.
         package_update = args.update_components or args.update_amneziawg
-        transactional = package_update or args.update_xray or args.rotate_front_disguise
+        transactional = (
+            package_update
+            or args.update_xray
+            or args.update_sing_box
+            or args.rotate_front_disguise
+        )
         all_vars = load_yaml(all_vars_path)
         if (
             all_vars.get("awg_package_version_mode") == "candidate"
@@ -7282,6 +7376,10 @@ def main() -> None:
             front_vars_path = production / "group_vars" / "front.yml"
             component_backup[front_vars_path] = front_vars_path.read_bytes()
             apply_xray_release(production, xray_release)
+        if sing_box_release is not None:
+            sing_box_vars_path = production / "group_vars" / "entry.yml"
+            component_backup[sing_box_vars_path] = sing_box_vars_path.read_bytes()
+            apply_sing_box_release(production, sing_box_release)
         if args.rotate_front_disguise:
             front_vars_path = production / "group_vars" / "front.yml"
             component_backup[front_vars_path] = front_vars_path.read_bytes()
@@ -7377,6 +7475,8 @@ def main() -> None:
                 rollback_target = "ENTRY и EXIT..."
             elif args.rotate_front_disguise:
                 rollback_target = "прежней маскировки XHTTP на FRONT..."
+            elif args.update_sing_box:
+                rollback_target = "sing-box на ENTRY и EXIT..."
             else:
                 rollback_target = "Xray-core на FRONT..."
             print(
@@ -7403,6 +7503,12 @@ def main() -> None:
                     fail(
                         "Смена маскировки XHTTP и автоматический откат завершились "
                         "ошибкой. Прежние имена возвращены в inventory; повторите "
+                        "'kalimera-deploy --resume'"
+                    )
+                if args.update_sing_box:
+                    fail(
+                        "Обновление sing-box и автоматический откат завершились "
+                        "ошибкой. Прежняя версия возвращена в inventory; повторите "
                         "'kalimera-deploy --resume'"
                     )
                 if not package_update:
@@ -7446,6 +7552,12 @@ def main() -> None:
             print(
                 f"Xray-core {xray_release['front_xray_version']} установлен на FRONT "
                 "и проверен через CDN; клиентские профили не изменились."
+            )
+        elif sing_box_release is not None:
+            print(
+                f"sing-box {sing_box_release['entry_sing_box_version']} установлен и "
+                "проверен; клиентские конфиги и профили не изменились. Проверить "
+                "запасной транспорт на новой версии: exit-path transport-drill standby."
             )
         elif args.rotate_front_disguise:
             print(
@@ -7591,6 +7703,10 @@ def main() -> None:
                 print("Telegram-уведомления выключены, каскад проверен.")
         else:
             print("Существующая конфигурация повторно применена и успешно проверена.")
+        if not (args.update_sing_box or args.update_components):
+            notice = sing_box_update_notice(repo, production)
+            if notice:
+                print(notice)
         show_deployment_summary(production)
         if pending_account_passwords:
             show_generated_account_passwords(pending_account_passwords)

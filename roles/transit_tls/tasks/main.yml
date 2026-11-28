@@ -80,11 +80,15 @@
     mode: "0644"
   when: transit_tls_enabled | bool
 
+# allow_downgrade: версия всегда та, что закреплена в inventory, в том числе
+# при откате неудачного обновления (см. ту же задачу в роли sing_box).
 - name: Установка sing-box
   ansible.builtin.apt:
     deb: "{{ transit_tls_package_cache }}"
     state: present
+    allow_downgrade: true
     lock_timeout: 600
+  notify: Перезапустить запасной транспорт на новом пакете sing-box
   when: transit_tls_enabled | bool
 
 # Пакет приносит собственную службу и config.json с правами 0644. На EXIT проект

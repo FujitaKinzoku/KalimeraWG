@@ -7,3 +7,30 @@
     - entry_ru_proxy_enabled | bool
     - not (sing_box_manual_disabled.stat.exists | default(false))
   listen: Перезапустить sing-box, если он выбран
+
+# Пакет sing-box работающие службы не перезапускает: его сценарий установки
+# только перечитывает systemd. Без этого шага после смены версии службы до
+# перезагрузки работали бы на прежнем бинарнике. try-restart трогает только
+# запущенные службы: остановленный RU-прокси и запасной транспорт, который
+# сейчас не действует, остаются как были.
+- name: "Перезапуск служб на новом пакете sing-box"
+  ansible.builtin.shell: |
+    set -u
+    status=0
+    for unit in {{ sing_box_package_units | map('quote') | join(' ') }}; do
+        if systemctl cat "$unit" >/dev/null 2>&1; then
+            systemctl try-restart "$unit" || status=1
+        fi
+    done
+    exit "$status"
+  args:
+    executable: /bin/bash
+  vars:
+    sing_box_package_client_unit: "{{ transit_tls_client_unit | default('kalimera-transit-tls@.service') }}"
+    sing_box_package_units:
+      - "{{ sing_box_service_name }}"
+      - "{{ front_backend_service_name | default('kalimera-front-backend.service') }}"
+      - "{{ sing_box_package_client_unit | replace('@.service', '@primary.service') }}"
+      - "{{ sing_box_package_client_unit | replace('@.service', '@standby.service') }}"
+  changed_when: true
+  listen: Перезапустить службы на новом пакете sing-box
