@@ -178,7 +178,13 @@ class InstallResilienceTests(unittest.TestCase):
         installer = (ROOT / "scripts/lib/interactive_deploy.py").read_text(
             encoding="utf-8"
         )
-        self.assertIn('if not local_entry:\n        check_ssh(entry_host', installer)
+        # Чистая установка обходит хосты inventory: локальный ENTRY пропускается
+        # раньше, чем дело доходит до check_ssh. Поведение целиком проверяет
+        # tests/test_one_run_install.py.
+        self.assertIn(
+            '            continue\n        check_ssh(\n            str(variables["ansible_host"]),',
+            installer,
+        )
         self.assertIn('variables.get("ansible_connection") == "local"', installer)
 
     def test_front_packages_one_through_four_remain_integrated(self) -> None:

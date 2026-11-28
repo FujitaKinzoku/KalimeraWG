@@ -7,8 +7,10 @@ import argparse
 import atexit
 import base64
 import binascii
+import contextlib
 import getpass
 import hashlib
+import io
 import ipaddress
 import json
 import os
@@ -197,9 +199,14 @@ def ui_rows(title: str, rows: list[tuple[str, object]], tone: str = "blue") -> N
     ui_panel(title, lines, tone)
 
 
+# Число разделов мастера чистой установки.
+INSTALL_SECTIONS = 7
+
+
 def ui_section(number: int, title: str, description: str = "") -> None:
+    """Заголовок раздела. number 0 - отдельная команда вне мастера, без счётчика."""
     print()
-    heading = f"[{number}/6] {title}"
+    heading = f"[{number}/{INSTALL_SECTIONS}] {title}" if number else title
     print(styled(f"┌── {heading} {'─' * max(0, ui_width() - len(heading) - 5)}", "cyan"))
     if description:
         print(styled(f"└─ {description}", "dim"))
@@ -769,7 +776,7 @@ def enable_ru_proxy(production: Path, vault_password: Path) -> bool:
     entry_vars = load_yaml(entry_path)
     already_enabled = bool(entry_vars.get("entry_ru_proxy_enabled", False))
     ui_section(
-        1,
+        0,
         "RU-ПРОКСИ",
         "SOCKS5 с российским адресом. Клиентские конфиги не меняются.",
     )
@@ -933,7 +940,7 @@ def enable_telegram_monitor(production: Path, vault_password: Path) -> bool:
         fail("Для включения Telegram нужен production inventory")
     all_vars = load_yaml(all_vars_path)
     ui_section(
-        1,
+        0,
         "TELEGRAM-УВЕДОМЛЕНИЯ",
         "Собственный бот сообщает о сбоях и восстановлении серверов каскада.",
     )
@@ -1499,13 +1506,14 @@ def probe_tcp_route(
     }
 
 
-def confirm_standby_route(host: str, port: int, role: str = "резервный EXIT") -> None:
-    """Проверить маршрут от ENTRY до нового сервера, пока ничего не изменено.
+def standby_route_verdict(host: str, port: int, role: str = "резервный EXIT") -> str:
+    """Измерить маршрут от ENTRY до нового сервера и спросить владельца, если он плох.
 
     Найдено на рабочем каскаде: сервер был исправен и доступен, а маршрут между
     хостингами терял 3-5% пакетов - скорость через готовый туннель оказалась в
     сорок раз ниже, чем через основной EXIT. role - кем станет сервер: так он
-    назван в сообщениях.
+    назван в сообщениях. Ответ: clean - маршрут чист, accepted - теряет пакеты,
+    но владелец настоял, declined - владелец отказался, silent - порт не отвечает.
     """
     print(
         f"Проверка маршрута до {host}: {STANDBY_ROUTE_PROBES} TCP-подключений к порту "
@@ -1515,10 +1523,7 @@ def confirm_standby_route(host: str, port: int, role: str = "резервный 
     count = int(result["count"] or 0)
     lost = int(result["slow"] or 0) + int(result["failed"] or 0)
     if int(result["failed"] or 0) == count:
-        fail(
-            f"Сервер {host} не отвечает на TCP-порту {port}: проверьте адрес, SSH-порт и "
-            "сетевые правила хостера"
-        )
+        return "silent"
     if lost * 100 < STANDBY_ROUTE_LOSS_PERCENT * count:
         verdict = (
             "все с первой попытки"
@@ -1529,7 +1534,7 @@ def confirm_standby_route(host: str, port: int, role: str = "резервный 
             f"Маршрут до нового сервера: подключений {count}, {verdict}, "
             f"задержка {result['rtt_ms']} мс."
         )
-        return
+        return "clean"
     ui_panel(
         "МАРШРУТ ДО НОВОГО СЕРВЕРА ТЕРЯЕТ ПАКЕТЫ",
         [
@@ -1542,16 +1547,87 @@ def confirm_standby_route(host: str, port: int, role: str = "резервный 
         ],
         "yellow",
     )
-    if not prompt_bool("Всё равно подключить этот сервер", False):
+    return "accepted" if prompt_bool("Всё равно подключить этот сервер", False) else "declined"
+
+
+def standby_route_silent_message(host: str, port: int) -> str:
+    return (
+        f"Сервер {host} не отвечает на TCP-порту {port}: проверьте адрес, SSH-порт и "
+        "сетевые правила хостера"
+    )
+
+
+def confirm_standby_route(host: str, port: int, role: str = "резервный EXIT") -> None:
+    """Проверить маршрут от ENTRY до нового сервера, пока ничего не изменено."""
+    verdict = standby_route_verdict(host, port, role)
+    if verdict == "silent":
+        fail(standby_route_silent_message(host, port))
+    if verdict == "declined":
         print(f"{role[0].upper()}{role[1:]} не подключён: inventory и сервер не изменены.")
         raise SystemExit(0)
 
 
-def enable_standby_exit(production: Path, vault_password: Path) -> bool:
+class StandbyExitServer(NamedTuple):
+    """Новый резервный EXIT: ответы владельца и то, что выяснено на самом сервере.
+
+    automation_source_ipv4 пуст, пока на сервер не поставлен управляющий ключ.
+    """
+
+    host: str
+    ipv4: str
+    user: str
+    port: int
+    new_port: int
+    password: str
+    automation_source_ipv4: str = ""
+
+
+def ask_standby_exit_server(default_new_port: int, taken_addresses: set[str]) -> StandbyExitServer:
+    """Спросить адрес и вход нового резервного EXIT; на сервере ничего не меняется."""
+    standby_host = prompt("IP-адрес или DNS-имя резервного EXIT")
+    if not standby_host:
+        fail("Необходимо указать адрес резервного EXIT")
+    require_public_endpoint(standby_host, "Адрес резервного EXIT")
+    standby_ipv4 = resolve_single_public_ipv4(standby_host, "Адрес резервного EXIT")
+    if standby_ipv4 in taken_addresses:
+        fail("Этот адрес уже занят другим сервером каскада: резервному EXIT нужен отдельный сервер")
+    standby_user = prompt("Пользователь SSH резервного EXIT", "root")
+    standby_port = prompt_port("Текущий SSH-порт резервного EXIT", 22)
+    standby_new_port = prompt_port("Новый управляемый SSH-порт резервного EXIT", default_new_port)
+    if standby_new_port < 1024:
+        fail("Управляемый SSH-порт резервного EXIT должен находиться в диапазоне 1024–65535")
+    standby_password = getpass.getpass("Пароль SSH резервного EXIT (ввод скрыт): ")
+    if not standby_password:
+        fail("Начальный пароль SSH резервного EXIT не может быть пустым")
+    return StandbyExitServer(
+        standby_host, standby_ipv4, standby_user, standby_port, standby_new_port, standby_password
+    )
+
+
+def prepare_standby_exit_server(
+    server: StandbyExitServer, ssh_public: Path, ssh_private: Path
+) -> StandbyExitServer:
+    """Поставить на новый сервер управляющий ключ и узнать исходный адрес SSH-сеанса."""
+    password = bootstrap_key(
+        server.host, server.user, server.port, server.password, ssh_public, "резервный EXIT"
+    )
+    automation_source_ipv4 = remote_observed_ssh_source_ipv4(
+        server.host, server.user, server.port, ssh_private
+    )
+    if not automation_source_ipv4:
+        fail("Резервный EXIT не подтвердил исходный IPv4 управляющего SSH-сеанса")
+    return server._replace(password=password, automation_source_ipv4=automation_source_ipv4)
+
+
+def enable_standby_exit(
+    production: Path, vault_password: Path, server: StandbyExitServer | None = None
+) -> bool:
     """Добавить резервный EXIT к production inventory (docs/standby-exit.md).
 
     Новый сервер входит в группу exit вторым хостом. ENTRY получает второй туннель
     и переключатель путей; основной EXIT, клиентские ключи и конфиги не меняются.
+    server передаёт мастер чистой установки: вопросы уже заданы, а ключ на сервер
+    поставлен вместе с остальными, поэтому здесь inventory только дополняется.
     """
     hosts_path = production / "hosts.yml"
     all_path = production / "group_vars" / "all" / "main.yml"
@@ -1581,39 +1657,33 @@ def enable_standby_exit(production: Path, vault_password: Path) -> bool:
     if not entry_vars.get("entry_manage_awg_configs", False):
         fail("Резервный EXIT требует, чтобы конфигурации AWG на ENTRY вёл установщик")
 
-    ui_panel(
-        "РЕЗЕРВНЫЙ EXIT: ВТОРОЙ ЗАРУБЕЖНЫЙ СЕРВЕР",
-        [
-            "ENTRY держит туннель до обоих серверов и сам переводит зарубежный",
-            "трафик на резервный, когда основной перестаёт отвечать. Клиентские",
-            "конфиги не меняются. Сервер должен быть у другого хостера и в другой",
-            "сети, чем основной EXIT, с чистой Ubuntu 24.04.",
-            "Учётные записи на нём будут те же, что на основном EXIT: вход kalimera",
-            "по тому же SSH-ключу и с тем же паролем sudo. Новый пароль не создаётся.",
-        ],
-        "cyan",
-    )
-    standby_host = prompt("IP-адрес или DNS-имя резервного EXIT")
-    if not standby_host:
-        fail("Необходимо указать адрес резервного EXIT")
-    require_public_endpoint(standby_host, "Адрес резервного EXIT")
-    standby_ipv4 = resolve_single_public_ipv4(standby_host, "Адрес резервного EXIT")
     taken_addresses = {
         str(entry_vars.get("security_interserver_peer_ipv4", "")),
         str(exit_vars.get("security_interserver_peer_ipv4", "")),
         str(entry_vars.get("front_public_ipv4", "")),
     }
-    if standby_ipv4 in taken_addresses:
+    prepared = server is not None
+    if server is None:
+        ui_panel(
+            "РЕЗЕРВНЫЙ EXIT: ВТОРОЙ ЗАРУБЕЖНЫЙ СЕРВЕР",
+            [
+                "ENTRY держит туннель до обоих серверов и сам переводит зарубежный",
+                "трафик на резервный, когда основной перестаёт отвечать. Клиентские",
+                "конфиги не меняются. Сервер должен быть у другого хостера и в другой",
+                "сети, чем основной EXIT, с чистой Ubuntu 24.04.",
+                "Учётные записи на нём будут те же, что на основном EXIT: вход kalimera",
+                "по тому же SSH-ключу и с тем же паролем sudo. Новый пароль не создаётся.",
+            ],
+            "cyan",
+        )
+        server = ask_standby_exit_server(
+            int(exit_hosts["exit-managed"].get("ssh_listen_port", 56777)), taken_addresses
+        )
+    elif server.ipv4 in taken_addresses:
         fail("Этот адрес уже занят другим сервером каскада: резервному EXIT нужен отдельный сервер")
-    standby_user = prompt("Пользователь SSH резервного EXIT", "root")
-    standby_port = prompt_port("Текущий SSH-порт резервного EXIT", 22)
-    primary_ssh_port = int(exit_hosts["exit-managed"].get("ssh_listen_port", 56777))
-    standby_new_port = prompt_port("Новый управляемый SSH-порт резервного EXIT", primary_ssh_port)
-    if standby_new_port < 1024:
-        fail("Управляемый SSH-порт резервного EXIT должен находиться в диапазоне 1024–65535")
-    standby_password = getpass.getpass("Пароль SSH резервного EXIT (ввод скрыт): ")
-    if not standby_password:
-        fail("Начальный пароль SSH резервного EXIT не может быть пустым")
+    elif not server.automation_source_ipv4:
+        fail("Резервный EXIT не подготовлен: исходный IPv4 управляющего SSH-сеанса неизвестен")
+    standby_ipv4 = server.ipv4
 
     network = standby_transit_network(
         [
@@ -1648,32 +1718,23 @@ def enable_standby_exit(production: Path, vault_password: Path) -> bool:
     ssh_public = Path(str(ssh_private) + ".pub")
     if not ssh_private.is_file() or not ssh_public.is_file():
         fail("Не найден управляющий SSH-ключ awg-iac-production")
-    # Маршрут проверяется с этой машины, поэтому проверка имеет смысл, только
-    # когда установщик работает на самом ENTRY (обычная схема).
-    entry_hosts = children.get("entry", {}).get("hosts", {})
-    if isinstance(entry_hosts, dict) and any(
-        isinstance(values, dict) and values.get("ansible_connection") == "local"
-        for values in entry_hosts.values()
-    ):
-        confirm_standby_route(standby_ipv4, standby_port)
-    else:
-        print("Маршрут от ENTRY до нового сервера не проверен: установщик запущен не на ENTRY.")
-    standby_password = bootstrap_key(
-        standby_host,
-        standby_user,
-        standby_port,
-        standby_password,
-        ssh_public,
-        "резервный EXIT",
-    )
-    automation_source_ipv4 = remote_observed_ssh_source_ipv4(
-        standby_host,
-        standby_user,
-        standby_port,
-        ssh_private,
-    )
-    if not automation_source_ipv4:
-        fail("Резервный EXIT не подтвердил исходный IPv4 управляющего SSH-сеанса")
+    if not prepared:
+        # Маршрут проверяется с этой машины, поэтому проверка имеет смысл, только
+        # когда установщик работает на самом ENTRY (обычная схема).
+        entry_hosts = children.get("entry", {}).get("hosts", {})
+        if isinstance(entry_hosts, dict) and any(
+            isinstance(values, dict) and values.get("ansible_connection") == "local"
+            for values in entry_hosts.values()
+        ):
+            confirm_standby_route(standby_ipv4, server.port)
+        else:
+            print("Маршрут от ENTRY до нового сервера не проверен: установщик запущен не на ENTRY.")
+        server = prepare_standby_exit_server(server, ssh_public, ssh_private)
+    standby_user = server.user
+    standby_port = server.port
+    standby_new_port = server.new_port
+    standby_password = server.password
+    automation_source_ipv4 = server.automation_source_ipv4
 
     entry_private = awg_private_key()
     exit_private = awg_private_key()
@@ -1945,12 +2006,61 @@ def fallback_transport_in_use(entry_vars: dict) -> list[str]:
     ]
 
 
-def enable_fallback_transport(production: Path, vault_password: Path) -> bool:
+TRANSIT_TLS_PANEL = [
+    "Тот же туннель AmneziaWG внутри TLS по TCP: для случая, когда прямой путь",
+    "по UDP перестаёт проходить. Одновременно открыт один транспорт; запасной",
+    "не слушает, и его порт закрыт, пока ENTRY его не запросит.",
+    "Каждому EXIT нужно своё имя, которое указывает на адрес этого сервера",
+    "(A-запись, без проксирования). Сертификат создаётся здесь же и публичным",
+    "не является: подключается только ENTRY.",
+]
+TRANSIT_TLS_SERVERS = (("exit-managed", "основного EXIT"), (STANDBY_EXIT_HOST, "резервного EXIT"))
+
+
+class TransitTlsAnswers(NamedTuple):
+    """Ответы о запасном транспорте: порт и имя каждого EXIT."""
+
+    port: int
+    names: dict[str, str]
+
+
+def transit_tls_name_problem(
+    name: str,
+    title: str,
+    address: str,
+    taken: set[str],
+    retry_hint: str = "повторите команду",
+) -> str:
+    """Почему имя не подходит серверу; пустая строка - имя подходит.
+
+    Имя должно быть доменным, своим у каждого EXIT и указывать на адрес сервера.
+    """
+    if not _TRANSIT_TLS_NAME_RE.match(name):
+        return f"Имя для {title} должно быть доменным именем вида st-4k7m2x.example.com"
+    if name in taken:
+        return "Каждому EXIT нужно своё имя: адреса у серверов разные"
+    try:
+        resolved = resolve_single_public_ipv4(name, f"Имя для {title}")
+        expected = resolve_single_public_ipv4(address, f"Адрес {title}")
+    except SystemExit as error:
+        return str(error)
+    if resolved != expected:
+        return (
+            f"Имя {name} указывает на {resolved}, а адрес {title} - {expected}. "
+            f"Исправьте A-запись (без проксирования) и {retry_hint}."
+        )
+    return ""
+
+
+def enable_fallback_transport(
+    production: Path, vault_password: Path, answers: TransitTlsAnswers | None = None
+) -> bool:
     """Включить запасной транспорт туннеля ENTRY - EXIT (docs/fallback-transport.md).
 
     Меняются только inventory и Vault; серверы настраивает обычный deploy, который
     идёт следом. Туннель при этом продолжает идти прямым транспортом: запасной
-    не слушает и закрыт, пока прямой работает.
+    не слушает и закрыт, пока прямой работает. answers передаёт мастер чистой
+    установки: порт и имена уже спрошены и сверены с адресами серверов.
     """
     hosts_path = production / "hosts.yml"
     all_path = production / "group_vars" / "all" / "main.yml"
@@ -1968,39 +2078,28 @@ def enable_fallback_transport(production: Path, vault_password: Path) -> bool:
             "--enable-standby-exit"
         )
     exit_hosts = hosts_document["all"]["children"]["exit"]["hosts"]
-    servers = [("exit-managed", "основного EXIT"), (STANDBY_EXIT_HOST, "резервного EXIT")]
-    ui_panel(
-        "ЗАПАСНОЙ ТРАНСПОРТ ТУННЕЛЯ ENTRY - EXIT",
-        [
-            "Тот же туннель AmneziaWG внутри TLS по TCP: для случая, когда прямой путь",
-            "по UDP перестаёт проходить. Одновременно открыт один транспорт; запасной",
-            "не слушает, и его порт закрыт, пока ENTRY его не запросит.",
-            "Каждому EXIT нужно своё имя, которое указывает на адрес этого сервера",
-            "(A-запись, без проксирования). Сертификат создаётся здесь же и публичным",
-            "не является: подключается только ENTRY.",
-        ],
-        "cyan",
-    )
-    port = prompt_port("TCP-порт запасного транспорта на EXIT", 443)
-    names: dict[str, str] = {}
-    for host, title in servers:
-        values = exit_hosts.get(host)
-        if not isinstance(values, dict):
+    servers = list(TRANSIT_TLS_SERVERS)
+    for host, _title in servers:
+        if not isinstance(exit_hosts.get(host), dict):
             fail(f"В inventory нет сервера {host}")
-        address = str(values.get("ansible_host", ""))
-        name = prompt(f"Имя для {title} ({address})").strip().lower().rstrip(".")
-        if not _TRANSIT_TLS_NAME_RE.match(name):
-            fail(f"Имя для {title} должно быть доменным именем вида st-4k7m2x.example.com")
-        if name in names.values():
-            fail("Каждому EXIT нужно своё имя: адреса у серверов разные")
-        resolved = resolve_single_public_ipv4(name, f"Имя для {title}")
-        expected = resolve_single_public_ipv4(address, f"Адрес {title}")
-        if resolved != expected:
-            fail(
-                f"Имя {name} указывает на {resolved}, а адрес {title} - {expected}. "
-                "Исправьте A-запись (без проксирования) и повторите команду."
-            )
-        names[host] = name
+    names: dict[str, str] = {}
+    if answers is None:
+        ui_panel("ЗАПАСНОЙ ТРАНСПОРТ ТУННЕЛЯ ENTRY - EXIT", TRANSIT_TLS_PANEL, "cyan")
+        port = prompt_port("TCP-порт запасного транспорта на EXIT", 443)
+        for host, title in servers:
+            address = str(exit_hosts[host].get("ansible_host", ""))
+            name = prompt(f"Имя для {title} ({address})").strip().lower().rstrip(".")
+            problem = transit_tls_name_problem(name, title, address, set(names.values()))
+            if problem:
+                fail(problem)
+            names[host] = name
+    else:
+        port = int(answers.port)
+        for host, title in servers:
+            name = str(answers.names.get(host, ""))
+            if not _TRANSIT_TLS_NAME_RE.match(name) or name in names.values():
+                fail(f"Имя запасного транспорта для {title} не задано или повторяется")
+            names[host] = name
 
     material: dict[str, dict[str, str]] = {}
     for host, _title in servers:
@@ -2022,6 +2121,181 @@ def enable_fallback_transport(production: Path, vault_password: Path) -> bool:
         "настроит текущий deploy."
     )
     return True
+
+
+class InstallResilience(NamedTuple):
+    """Что мастер чистой установки ставит сверх базового каскада."""
+
+    standby: StandbyExitServer | None
+    transit_tls: TransitTlsAnswers | None
+    size_masking: bool
+    dns_via_exit: bool
+    loss_switch: bool
+
+
+def ask_install_standby_exit(
+    default_new_port: int, taken_addresses: set[str], check_route: bool
+) -> StandbyExitServer | None:
+    """Спросить резервный EXIT в мастере установки; None - каскад ставится без него.
+
+    Ошибка в ответе не обрывает мастер: к этому разделу уже введено больше
+    двадцати значений, поэтому вопрос задаётся заново. Маршрут до сервера
+    измеряется сразу, пока ни один сервер не изменён.
+    """
+    while True:
+        try:
+            server = ask_standby_exit_server(default_new_port, taken_addresses)
+        except SystemExit as error:
+            print(str(error))
+            server = None
+        if server is not None and check_route:
+            verdict = standby_route_verdict(server.ipv4, server.port)
+            if verdict == "silent":
+                print(standby_route_silent_message(server.ipv4, server.port))
+            if verdict in ("silent", "declined"):
+                server = None
+        elif server is not None:
+            print("Маршрут от ENTRY до резервного EXIT не проверен: установщик запущен не на ENTRY.")
+        if server is not None:
+            return server
+        if not prompt_bool("Указать резервный EXIT заново (нет - установить каскад без него)", True):
+            print("Каскад будет установлен без резервного EXIT и запасного транспорта.")
+            return None
+
+
+def ask_install_transit_tls(
+    addresses: dict[str, str], busy_tcp_ports: set[int]
+) -> TransitTlsAnswers | None:
+    """Спросить порт и имена запасного транспорта; None - каскад ставится без него.
+
+    addresses - адрес каждого EXIT по имени хоста inventory. Имя сверяется с
+    адресом сразу: A-запись можно исправить и проверить снова, не начиная мастер
+    заново.
+    """
+    while True:
+        port = prompt_port("TCP-порт запасного транспорта на EXIT", 443)
+        if port not in busy_tcp_ports:
+            break
+        print(f"TCP-порт {port} занят SSH одного из EXIT: выберите другой.")
+    print(
+        "Имя каждого EXIT должно указывать на его адрес (A-запись, без проксирования). "
+        "Если запись ещё не создана, создайте её сейчас и нажмите Enter для повторной "
+        "проверки; «-» - установить каскад без запасного транспорта."
+    )
+    names: dict[str, str] = {}
+    for host, title in TRANSIT_TLS_SERVERS:
+        address = addresses[host]
+        previous: str | None = None
+        while True:
+            name = prompt(f"Имя для {title} ({address})", previous).strip().lower().rstrip(".")
+            if name == "-":
+                print("Каскад будет установлен без запасного транспорта.")
+                return None
+            problem = (
+                transit_tls_name_problem(
+                    name, title, address, set(names.values()), "нажмите Enter для повторной проверки"
+                )
+                if name
+                else f"Укажите имя для {title} или «-»"
+            )
+            if not problem:
+                break
+            print(problem)
+            previous = name or previous
+        names[host] = name
+    return TransitTlsAnswers(port, names)
+
+
+def ask_install_resilience(
+    exit_address: str,
+    exit_ssh_ports: set[int],
+    taken_addresses: set[str],
+    check_route: bool,
+    default_standby_port: int = 56777,
+) -> InstallResilience:
+    """Раздел мастера: резервный EXIT, запасной транспорт и функции без вопросов.
+
+    Спрашивается только то, чего установщик знать не может: второй сервер и
+    доменные имена. Остальное включается одним ответом. До этого раздела ни один
+    сервер не изменён, поэтому отказ или ошибка ничего не оставляют после себя.
+    """
+    ui_panel(
+        "ЧТО СТАВИТСЯ ВМЕСТЕ С КАСКАДОМ",
+        [
+            "Резервный EXIT - второй зарубежный сервер: ENTRY сам переводит на него",
+            "зарубежный трафик, когда основной перестал отвечать. Нужен сервер с",
+            "чистой Ubuntu 24.04 у другого хостера и в другой сети. Учётные записи на",
+            "нём те же, что на основном EXIT.",
+            "Запасной транспорт - тот же туннель внутри TLS по TCP на случай, когда",
+            "UDP между серверами не проходит. Нужны резервный EXIT и по одному",
+            "доменному имени с A-записью на адрес каждого EXIT.",
+            "Без вопросов включаются маскировка размеров пакетов, зарубежный DNS через",
+            "резолвер EXIT и уход с пути, который теряет пакеты.",
+            "Всё ставится этим же запуском. Отказаться можно от любой части: позже она",
+            "включается командой kalimera-deploy --resume.",
+        ],
+        "cyan",
+    )
+    standby: StandbyExitServer | None = None
+    transit_tls: TransitTlsAnswers | None = None
+    if prompt_bool("Подключить резервный EXIT", True):
+        standby = ask_install_standby_exit(default_standby_port, taken_addresses, check_route)
+    if standby is not None and prompt_bool("Включить запасной транспорт туннеля (TLS по TCP)", True):
+        transit_tls = ask_install_transit_tls(
+            {"exit-managed": exit_address, STANDBY_EXIT_HOST: standby.ipv4},
+            exit_ssh_ports | {standby.port, standby.new_port},
+        )
+    features = "маскировку размеров пакетов, зарубежный DNS через EXIT"
+    if standby is not None:
+        features += " и уход с теряющего пути"
+    size_masking = dns_via_exit = True
+    loss_switch = standby is not None
+    if not prompt_bool(f"Включить {features}", True):
+        size_masking = prompt_bool("Маскировка размеров пакетов AmneziaWG", True)
+        dns_via_exit = prompt_bool("Зарубежный DNS через резолвер EXIT", True)
+        if standby is not None:
+            loss_switch = prompt_bool("Уход с пути до EXIT, который теряет пакеты", True)
+    return InstallResilience(standby, transit_tls, size_masking, dns_via_exit, loss_switch)
+
+
+def install_resilience_summary(resilience: InstallResilience) -> str:
+    """Одной строкой: что из дополнительных функций ставится вместе с каскадом."""
+    parts: list[str] = []
+    if resilience.standby is not None:
+        parts.append(f"резервный EXIT ({resilience.standby.ipv4})")
+        if resilience.transit_tls is not None:
+            parts.append(f"запасной транспорт на TCP/{resilience.transit_tls.port}")
+        if resilience.loss_switch:
+            parts.append("уход с теряющего пути")
+    if resilience.size_masking:
+        parts.append("маскировка размеров пакетов")
+    if resilience.dns_via_exit:
+        parts.append("зарубежный DNS через резолвер EXIT")
+    return ", ".join(parts)
+
+
+def apply_install_resilience(
+    inventory: Path, vault_password: Path, repo: Path, resilience: InstallResilience
+) -> None:
+    """Дописать в собранный inventory чистой установки то, что выбрано в мастере.
+
+    Те же функции, что включают команды kalimera-deploy --resume на работающем
+    каскаде: они меняют только inventory и Vault. Вызывается до того, как
+    inventory становится production, поэтому серверы сразу ставятся со всем
+    выбранным, одним deploy.
+    """
+    if resilience.standby is not None:
+        enable_standby_exit(inventory, vault_password, resilience.standby)
+        if resilience.transit_tls is not None:
+            enable_fallback_transport(inventory, vault_password, resilience.transit_tls)
+        # Новому серверу нужны доля ключа хранилища, ключ обмена долями и те же
+        # учётные записи, что у основного EXIT.
+        ensure_runtime_secret_material(inventory, vault_password)
+        ensure_admin_account_material(inventory, vault_password, repo)
+        if resilience.loss_switch:
+            set_loss_switch(inventory, True)
+    if resilience.dns_via_exit:
+        set_dns_via_exit(inventory, True)
 
 
 def disable_fallback_transport(production: Path, vault_password: Path) -> bool:
@@ -3414,6 +3688,9 @@ def remove_bootstrap_become_passwords(
         "vault_entry_become_password",
         "vault_exit_become_password",
         "vault_front_become_password",
+        # Резервный EXIT после перехода работает под kalimera с паролем основного
+        # EXIT: пароль его первоначального пользователя больше не нужен.
+        "vault_exit_standby_become_password",
     ):
         if key in document:
             del document[key]
@@ -3920,6 +4197,21 @@ SIZE_MASKING_MOBILE_VALUES = {
 }
 SIZE_MASKING_ENTRY_TRANSIT_KEYS = ("entry_awg1_obfuscation", "awg3_transit_obfuscation")
 SIZE_MASKING_EXIT_TRANSIT_KEYS = ("exit_awg_obfuscation", "awg3_transit_obfuscation")
+
+
+def install_mobile_features(size_masking: bool) -> dict[str, object]:
+    """Поля профиля mobile/AWG3+ для чистой установки.
+
+    С маскировкой размеров значения те же, что записывает команда
+    --enable-size-masking. Профили канала и mobile новой установки уже создаются
+    с одиночными H1-H4 (awg_single_headers), поэтому менять их, как на работающем
+    каскаде, не нужно: потерь от хвостов нет с первого пакета.
+    """
+    features = dict(AWG3_MOBILE_FEATURE_DEFAULTS)
+    if size_masking:
+        for key, value in SIZE_MASKING_MOBILE_VALUES.items():
+            features[key.removeprefix("awg3_mobile_")] = value
+    return features
 
 
 def awg_profile_with_single_headers(profile: dict, headers: dict[str, int]) -> dict:
@@ -5164,6 +5456,56 @@ def show_deployment_summary(production: Path) -> None:
             f"{entry_vars.get('entry_exit_endpoint')} · {transit_label}",
         )
     )
+    standby_node = children["exit"]["hosts"].get(STANDBY_EXIT_HOST)
+    if isinstance(standby_node, dict):
+        access_rows.insert(
+            2,
+            (
+                "SSH резервного EXIT",
+                f"{admin_user}@{standby_node['ansible_host']}:{standby_node['ansible_port']}",
+            ),
+        )
+        access_rows.append(
+            (
+                "Канал до резервного EXIT",
+                f"{entry_vars.get('entry_standby_exit_endpoint')} · {transit_label}",
+            )
+        )
+
+    # Что включено сверх базового каскада. У выключенного назван флаг, которым оно
+    # включается: значение короткое, чтобы перенос строки не разорвал флаг.
+    masking = size_masking_state(production)
+    signatures = set(signature_state(production).values())
+    resilience_rows: list[tuple[str, object]] = [
+        (
+            "Резервный EXIT",
+            f"{standby_node['ansible_host']}; учётные записи как на основном EXIT"
+            if isinstance(standby_node, dict)
+            else "нет · --enable-standby-exit",
+        ),
+        (
+            "Запасной транспорт",
+            f"TLS по TCP/{all_vars.get('transit_tls_port', 443)}; закрыт, пока работает прямой"
+            if all_vars.get("transit_tls_enabled")
+            else "нет · --enable-fallback-transport",
+        ),
+        (
+            "Уход с теряющего пути",
+            "включён" if entry_vars.get(LOSS_SWITCH_KEY) else "нет · --enable-loss-switch",
+        ),
+        (
+            "Маскировка размеров",
+            "канал ENTRY–EXIT и mobile/AWG3+"
+            if masking["transit"] and masking["mobile"]
+            else "канал ENTRY–EXIT"
+            if masking["transit"]
+            else "нет · --enable-size-masking",
+        ),
+    ]
+    if "quic" in signatures:
+        resilience_rows.append(("Первый пакет I1", "QUIC-подобный · --enable-dns-signature"))
+    elif signatures == {"dns"}:
+        resilience_rows.append(("Первый пакет I1", "ответ DNS, свой у этой установки"))
 
     architecture_rows: list[tuple[str, object]] = [
         ("Основной маршрут", "VPN-клиент → ENTRY → EXIT → Интернет"),
@@ -5214,9 +5556,17 @@ def show_deployment_summary(production: Path) -> None:
                 ("RU DNS", ru_dns_summary),
             ]
         )
-    architecture_rows.append(
-        ("Основной DNS", f"Unbound DoT: {dot_summary or 'не настроен'}")
-    )
+    if all_vars.get("entry_dns_default_via_exit"):
+        architecture_rows.append(
+            ("Зарубежный DNS", "резолвер EXIT внутри туннеля; с ENTRY наружу запросы не уходят")
+        )
+    else:
+        architecture_rows.append(
+            ("Основной DNS", f"Unbound DoT: {dot_summary or 'не настроен'}")
+        )
+        resilience_rows.append(("Зарубежный DNS", "с ENTRY по DoT · --enable-dns-via-exit"))
+    if any("--enable-" in str(value) for _label, value in resilience_rows):
+        resilience_rows.append(("Включить", "kalimera-deploy --resume ФЛАГ"))
 
     security_rows = [
         (
@@ -5296,6 +5646,7 @@ def show_deployment_summary(production: Path) -> None:
     )
     ui_rows("ПОДКЛЮЧЕНИЯ", access_rows, "cyan")
     ui_rows("СХЕМА РАБОТЫ И DNS", architecture_rows, "magenta")
+    ui_rows("УСТОЙЧИВОСТЬ К БЛОКИРОВКАМ", resilience_rows, "cyan")
     if mtu_rows:
         ui_rows("АВТОМАТИЧЕСКИ СОГЛАСОВАННЫЙ MTU", mtu_rows, "blue")
     ui_rows("ЗАЩИТА ВНЕШНИХ ИНТЕРФЕЙСОВ", security_rows, "yellow")
@@ -5309,7 +5660,12 @@ def show_deployment_summary(production: Path) -> None:
             "Прокси/DNS: ru-proxy · ru-proxy-set · proxy-domain · proxy-address · dot-switch · doh-switch",
             "Система:    maintenance · update-all · f2b-reset",
             "Обновления: kalimera-updates · --update-amneziawg · --update-xray · --update-sing-box",
-        ],
+        ]
+        + (
+            ["Пути EXIT:  exit-path status · drill · transport-drill · speed"]
+            if isinstance(standby_node, dict)
+            else []
+        ),
         "blue",
     )
     ui_panel(
@@ -8138,6 +8494,18 @@ def main() -> None:
     )
     ui_section(
         6,
+        "УСТОЙЧИВОСТЬ К БЛОКИРОВКАМ",
+        "Резервный EXIT, запасной транспорт и маскировка ставятся этим же запуском.",
+    )
+    resilience = ask_install_resilience(
+        exit_host,
+        {exit_current_port, exit_new_port},
+        {entry_public_ipv4, exit_public_ipv4, front_public_ipv4} - {""},
+        local_entry,
+        exit_new_port,
+    )
+    ui_section(
+        7,
         "ПЕРВЫЙ VPN-КЛИЕНТ",
         "Конфигурация будет создана автоматически и сохранена с правами 0600.",
     )
@@ -8273,6 +8641,10 @@ def main() -> None:
             ssh_public,
             "FRONT сервер",
         )
+    if resilience.standby is not None:
+        resilience = resilience._replace(
+            standby=prepare_standby_exit_server(resilience.standby, ssh_public, ssh_private)
+        )
 
     # Не полагаться на адрес локального интерфейса: при SNAT, floating IP или
     # сложной сети хостинга удалённый sshd может видеть другой source IPv4.
@@ -8319,6 +8691,8 @@ def main() -> None:
     observed_sources = {entry_automation_source_ipv4, exit_automation_source_ipv4}
     if front_automation_source_ipv4:
         observed_sources.add(front_automation_source_ipv4)
+    if resilience.standby is not None:
+        observed_sources.add(resilience.standby.automation_source_ipv4)
     print(
         "Фактический IPv4 управляющего SSH подтверждён серверами: "
         + ", ".join(sorted(observed_sources))
@@ -8356,6 +8730,7 @@ def main() -> None:
     initial_client_obfuscation = awg_client_obfuscation(
         client_profile_name, initial_server_obfuscation
     )
+    mobile_features = install_mobile_features(resilience.size_masking)
 
     account_passwords = {
         "ENTRY · kalimera": generate_account_password(),
@@ -8398,6 +8773,8 @@ def main() -> None:
             "runtime_secrets_unlock_timeout_seconds": 180,
         }
     )
+    if resilience.size_masking:
+        all_vars.update(SIZE_MASKING_TRANSIT_VALUES)
     entry_vars.update(
         {
             "entry_wan_interface": "auto",
@@ -8439,15 +8816,15 @@ def main() -> None:
             "entry_mobile_awg_obfuscation": mobile_server_obfuscation,
             "entry_mobile_service_name": MOBILE_SERVICE_NAME,
             "entry_mobile_profile_generation": "awg3.1",
-            "awg3_mobile_content_padding_addition": AWG3_MOBILE_FEATURE_DEFAULTS["content_padding_addition"],
-            "awg3_mobile_rekey_after_time": AWG3_MOBILE_FEATURE_DEFAULTS["rekey_after_time"],
-            "awg3_mobile_rekey_timeout": AWG3_MOBILE_FEATURE_DEFAULTS["rekey_timeout"],
-            "awg3_mobile_reject_after_time": AWG3_MOBILE_FEATURE_DEFAULTS["reject_after_time"],
-            "awg3_mobile_keepalive_timeout": AWG3_MOBILE_FEATURE_DEFAULTS["keepalive_timeout"],
-            "awg3_mobile_max_handshake_attempts": AWG3_MOBILE_FEATURE_DEFAULTS["max_handshake_attempts"],
-            "awg3_mobile_persistent_keepalive": AWG3_MOBILE_FEATURE_DEFAULTS["persistent_keepalive"],
-            "awg3_mobile_random_trailers": AWG3_MOBILE_FEATURE_DEFAULTS["random_trailers"],
-            "awg3_mobile_disable_cookies": AWG3_MOBILE_FEATURE_DEFAULTS["disable_cookies"],
+            "awg3_mobile_content_padding_addition": mobile_features["content_padding_addition"],
+            "awg3_mobile_rekey_after_time": mobile_features["rekey_after_time"],
+            "awg3_mobile_rekey_timeout": mobile_features["rekey_timeout"],
+            "awg3_mobile_reject_after_time": mobile_features["reject_after_time"],
+            "awg3_mobile_keepalive_timeout": mobile_features["keepalive_timeout"],
+            "awg3_mobile_max_handshake_attempts": mobile_features["max_handshake_attempts"],
+            "awg3_mobile_persistent_keepalive": mobile_features["persistent_keepalive"],
+            "awg3_mobile_random_trailers": mobile_features["random_trailers"],
+            "awg3_mobile_disable_cookies": mobile_features["disable_cookies"],
             # Межсерверный канал поднимает kernel-модуль AmneziaWG, а не
             # отдельный userspace-движок: на одном и том же канале userspace
             # терял 6.4-7.8% пакетов против 0.85% у kernel-модуля, и именно это
@@ -8797,19 +9174,19 @@ def main() -> None:
     if client_mode == "mobile":
         mobile_awg3_fields = (
             f"HeaderProtectionKey = {mobile_header_protection_key}\n"
-            f"ContentPaddingAddition = {AWG3_MOBILE_FEATURE_DEFAULTS['content_padding_addition']}\n"
-            f"RekeyAfterTime = {AWG3_MOBILE_FEATURE_DEFAULTS['rekey_after_time']}\n"
-            f"RekeyTimeout = {AWG3_MOBILE_FEATURE_DEFAULTS['rekey_timeout']}\n"
-            f"RejectAfterTime = {AWG3_MOBILE_FEATURE_DEFAULTS['reject_after_time']}\n"
-            f"KeepaliveTimeout = {AWG3_MOBILE_FEATURE_DEFAULTS['keepalive_timeout']}\n"
-            f"MaxHandshakeAttempts = {AWG3_MOBILE_FEATURE_DEFAULTS['max_handshake_attempts']}\n"
+            f"ContentPaddingAddition = {mobile_features['content_padding_addition']}\n"
+            f"RekeyAfterTime = {mobile_features['rekey_after_time']}\n"
+            f"RekeyTimeout = {mobile_features['rekey_timeout']}\n"
+            f"RejectAfterTime = {mobile_features['reject_after_time']}\n"
+            f"KeepaliveTimeout = {mobile_features['keepalive_timeout']}\n"
+            f"MaxHandshakeAttempts = {mobile_features['max_handshake_attempts']}\n"
             "RandomTrailers = "
-            f"{'on' if AWG3_MOBILE_FEATURE_DEFAULTS['random_trailers'] else 'off'}\n"
+            f"{'on' if mobile_features['random_trailers'] else 'off'}\n"
             "DisableCookies = "
-            f"{'on' if AWG3_MOBILE_FEATURE_DEFAULTS['disable_cookies'] else 'off'}\n"
+            f"{'on' if mobile_features['disable_cookies'] else 'off'}\n"
         )
         persistent_keepalive = str(
-            AWG3_MOBILE_FEATURE_DEFAULTS["persistent_keepalive"]
+            mobile_features["persistent_keepalive"]
         )
     client_config_text = (
         "[Interface]\n"
@@ -8831,6 +9208,18 @@ def main() -> None:
         f"PersistentKeepalive = {persistent_keepalive}\n"
     )
     secure_write(config_staging, client_config_text.encode())
+
+    # Резервный EXIT, запасной транспорт и остальное выбранное в мастере
+    # дописывается, пока inventory ещё не стал production: ошибка здесь не
+    # оставляет после себя половину установки.
+    with contextlib.redirect_stdout(io.StringIO()):
+        apply_install_resilience(staging, vault_password, repo, resilience)
+    extras = install_resilience_summary(resilience)
+    print(
+        f"Вместе с каскадом ставится: {extras}."
+        if extras
+        else "Ставится базовый каскад без дополнительных функций."
+    )
 
     production.parent.mkdir(parents=True, exist_ok=True)
     os.replace(staging, production)
@@ -8880,44 +9269,44 @@ def main() -> None:
         production / "group_vars" / "all" / "main.yml", awg_package_lock
     )
 
-    if not local_entry:
-        check_ssh(entry_host, "kalimera", entry_new_port, ssh_private)
-    else:
-        print(
-            "ENTRY сервер: локальный Ansible-канал проверен; "
-            "SSH root через 127.0.0.1 не используется."
+    # Хосты читаются из inventory на диске, а не из значений мастера: резервный
+    # EXIT и его настройки дописаны туда после сборки основного набора серверов.
+    hosts_document = load_yaml(hosts_path)
+    managed_hosts = [
+        (group, variables)
+        for group in ("entry", "exit", "front")
+        for variables in hosts_document["all"]["children"].get(group, {}).get("hosts", {}).values()
+    ]
+    for _group, variables in managed_hosts:
+        if variables.get("ansible_connection") == "local":
+            print(
+                "ENTRY сервер: локальный Ansible-канал проверен; "
+                "SSH root через 127.0.0.1 не используется."
+            )
+            continue
+        check_ssh(
+            str(variables["ansible_host"]),
+            "kalimera",
+            int(variables["ssh_listen_port"]),
+            ssh_private,
         )
-    check_ssh(exit_host, "kalimera", exit_new_port, ssh_private)
-    if front_enabled:
-        check_ssh(front_host, "kalimera", front_new_port, ssh_private)
     require_operator_ssh_confirmation()
 
     all_vars = load_yaml(production / "group_vars" / "all" / "main.yml")
     all_vars["security_finalize_admin_access"] = True
     yaml_write(production / "group_vars" / "all" / "main.yml", all_vars)
 
-    transition_hosts = [
-        ("entry-managed", "entry", entry_current_port, entry_new_port),
-        ("exit-managed", "exit", exit_current_port, exit_new_port),
-    ]
-    if front_enabled:
-        transition_hosts.append(
-            ("front-managed", "front", front_current_port, front_new_port)
-        )
-    for name, group, current, desired in transition_hosts:
-        host_vars[name]["ansible_user"] = "kalimera"
-        host_vars[name]["ansible_become"] = True
-        host_vars[name]["ansible_become_method"] = "sudo"
-        host_vars[name]["ansible_become_password"] = (
-            "{{ vault_" + group + "_kalimera_password }}"
-        )
-        host_vars[name]["ansible_port"] = desired
-        host_vars[name]["security_allow_ssh_port_change"] = False
-        host_vars[name]["security_previous_ssh_port"] = current
-    hosts_document["all"]["children"]["entry"]["hosts"]["entry-managed"] = host_vars["entry-managed"]
-    hosts_document["all"]["children"]["exit"]["hosts"]["exit-managed"] = host_vars["exit-managed"]
-    if front_enabled:
-        hosts_document["all"]["children"]["front"]["hosts"]["front-managed"] = host_vars["front-managed"]
+    # Резервный EXIT входит в группу exit: рабочая учётная запись и пароль sudo у
+    # него те же, что у основного.
+    for group, variables in managed_hosts:
+        current = int(variables["ansible_port"])
+        variables["ansible_user"] = "kalimera"
+        variables["ansible_become"] = True
+        variables["ansible_become_method"] = "sudo"
+        variables["ansible_become_password"] = "{{ vault_" + group + "_kalimera_password }}"
+        variables["ansible_port"] = int(variables["ssh_listen_port"])
+        variables["security_allow_ssh_port_change"] = False
+        variables["security_previous_ssh_port"] = current
     yaml_write(hosts_path, hosts_document)
     remove_bootstrap_become_passwords(production, vault_password)
 

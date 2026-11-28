@@ -3015,6 +3015,12 @@ class InteractiveDeployTests(unittest.TestCase):
                     "y",
                     "exit.invalid",
                     "entry.invalid",
+                    # Раздел устойчивости: без резервного EXIT, маскировки
+                    # размеров и DNS через EXIT - прежний базовый каскад.
+                    "n",
+                    "n",
+                    "n",
+                    "n",
                     "vpn-user",
                     "2",
                     "10.66.0.0/24",
@@ -3217,6 +3223,14 @@ class InteractiveDeployTests(unittest.TestCase):
                 set(vault["vault_runtime_exchange_private_keys"]),
                 {"entry-managed", "exit-managed"},
             )
+            # Отказ в разделе устойчивости ничего не оставляет в inventory.
+            self.assertEqual(list(inventory["all"]["children"]["exit"]["hosts"]), ["exit-managed"])
+            self.assertFalse(entry_vars.get("entry_standby_exit_enabled"))
+            self.assertFalse(all_vars.get("entry_dns_default_via_exit"))
+            self.assertFalse(all_vars.get("transit_tls_enabled"))
+            self.assertFalse(all_vars.get("awg3_random_trailers"))
+            self.assertEqual(entry_vars["awg3_mobile_content_padding_addition"], "0")
+            self.assertFalse(entry_vars["awg3_mobile_random_trailers"])
             self.assertEqual(vault["vault_proxy_username"], "")
             self.assertEqual(
                 vault["vault_entry_client_peers"][0]["allowed_ips"],
