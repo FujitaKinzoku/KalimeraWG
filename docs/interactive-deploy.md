@@ -363,11 +363,20 @@ kalimera-updates
 | ядро | `kalimera-updates install kernel`, затем `sudo reboot` | на самом сервере; серверы одного каскада по очереди |
 | пакеты AmneziaWG | `kalimera-deploy --resume --update-amneziawg` | на ENTRY; обновляет ENTRY и EXIT |
 | Xray-core | `kalimera-deploy --resume --update-xray` | на ENTRY; обновляет FRONT |
+| sing-box | `kalimera-deploy --resume --update-sing-box` | на ENTRY; обновляет ENTRY и EXIT с запасным транспортом |
 | все компоненты и профили | `./deploy --resume --update-components` | на ENTRY |
 
 `--update-amneziawg` обновляет только пакеты, клиентские конфиги продолжают
 работать. `--update-xray` ставит последний стабильный выпуск с SHA-256 из
-GitHub и проверяет аплинк через CDN. `--update-components` дополнительно
+GitHub и проверяет аплинк через CDN. `--update-sing-box` ставит версию sing-box,
+с которой проверен текущий выпуск KalimeraWG (см. [upstream.md](upstream.md)):
+с GitHub она не выбирается, потому что новая ветка sing-box меняет поведение
+конфигурации. Службы RU-прокси, VLESS и действующего запасного транспорта
+перезапускаются на новом пакете; если проверка каскада не проходит,
+возвращается прежняя версия. Профили и клиентские конфиги не меняются. Когда
+выпуск проверен с более новым sing-box, чем закреплён на каскаде, обычный
+`kalimera-deploy --resume` сообщает об этом строкой с командой.
+`--update-components` дополнительно
 применяет проверенные версии sing-box/AWG3 из текущего выпуска и генерирует
 новые профили маскировки, поэтому после него всех AWG-клиентов нужно
 выпустить заново.

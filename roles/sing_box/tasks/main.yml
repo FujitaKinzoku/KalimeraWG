@@ -174,11 +174,16 @@
     mode: "0644"
   when: entry_ru_proxy_enabled | bool or reality_fallback_enabled | default(false) | bool
 
+# Установленная версия всегда та, что закреплена в inventory. Без
+# allow_downgrade модуль отказывается ставить пакет старее установленного, и
+# откат неудачного обновления останавливался бы на этой задаче.
 - name: "Установка: прокси sing-box - этап 5"
   ansible.builtin.apt:
     deb: "{{ sing_box_package_cache }}"
     state: present
+    allow_downgrade: true
     lock_timeout: 600
+  notify: Перезапустить службы на новом пакете sing-box
   when: entry_ru_proxy_enabled | bool or reality_fallback_enabled | default(false) | bool
 
 - name: "Подготовка: прокси sing-box - этап 6"

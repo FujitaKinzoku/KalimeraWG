@@ -25,6 +25,7 @@ import tempfile
 import textwrap
 import time
 import urllib.request
+import uuid
 import zoneinfo
 from pathlib import Path
 from typing import NamedTuple
@@ -679,6 +680,25 @@ def update_production_vault(
     return True
 
 
+def read_production_vault(production: Path, vault_password: Path) -> dict:
+    """Прочитать production Vault. Значения на экран не выводятся."""
+    vault_path = production / "group_vars" / "all" / "vault.yml"
+    if not vault_path.is_file() or not vault_password.is_file():
+        fail("Не найден production Vault или внешний пароль Ansible Vault")
+    vault_secret = vault_password.read_bytes().rstrip(b"\r\n")
+    if not vault_secret:
+        fail("Файл пароля Ansible Vault пуст")
+    try:
+        document = yaml.safe_load(
+            VaultLib([("default", VaultSecret(vault_secret))]).decrypt(vault_path.read_bytes())
+        )
+    except Exception as error:
+        fail(f"Не удалось расшифровать production Vault: {type(error).__name__}")
+    if not isinstance(document, dict):
+        fail("Production Vault должен содержать словарь переменных")
+    return document
+
+
 PROXY_SCOPES = ("all", "selected")
 _PROXY_HOST_RE = re.compile(r"^[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$")
 
@@ -958,6 +978,189 @@ def disable_telegram_monitor(production: Path, vault_password: Path) -> bool:
     return vars_changed or vault_changed
 
 
+def set_dns_via_exit(production: Path, enabled: bool) -> bool:
+    """Включить или выключить разрешение зарубежных имён резолвером EXIT.
+
+    Меняется одна переменная inventory, общая для ENTRY и EXIT. Резолвер на EXIT,
+    правило UFW для него и пересылку в Unbound ENTRY настраивает обычный deploy.
+    При включении ENTRY остаётся на серверах DoT, пока резолвер EXIT не ответит
+    по туннелю: зарубежные имена не перестают разрешаться на время установки.
+    """
+    all_vars_path = production / "group_vars" / "all" / "main.yml"
+    if not all_vars_path.is_file():
+        fail("Для настройки DNS нужен production inventory")
+    all_vars = load_yaml(all_vars_path)
+    if bool(all_vars.get("entry_dns_default_via_exit", False)) == enabled:
+        print(
+            "Зарубежные имена уже разрешает резолвер EXIT."
+            if enabled
+            else "Зарубежные имена уже разрешают серверы DoT."
+        )
+        return False
+    all_vars["entry_dns_default_via_exit"] = enabled
+    yaml_write(all_vars_path, all_vars)
+    print(
+        "Production inventory обновлён: зарубежные имена будет разрешать резолвер EXIT "
+        "внутри туннеля."
+        if enabled
+        else "Production inventory обновлён: зарубежные имена будут разрешать серверы DoT."
+    )
+    return True
+
+
+LOSS_SWITCH_KEY = "entry_exit_path_loss_switch_enabled"
+
+
+def set_loss_switch(production: Path, enabled: bool) -> bool:
+    """Включить или выключить уход с пути до EXIT, который теряет пакеты.
+
+    Меняется одна переменная ENTRY; правило применяет переключатель путей после
+    обычного deploy. Без резервного EXIT уходить некуда, поэтому включение без
+    него отклоняется.
+    """
+    entry_path = production / "group_vars" / "entry.yml"
+    if not entry_path.is_file():
+        fail("Для настройки переключателя путей нужен production inventory")
+    entry_vars = load_yaml(entry_path)
+    if enabled and not entry_vars.get("entry_standby_exit_enabled"):
+        fail(
+            "Уход с теряющего пути работает только с резервным EXIT: без него уходить "
+            "некуда. Сначала подключите его: kalimera-deploy --resume --enable-standby-exit"
+        )
+    if bool(entry_vars.get(LOSS_SWITCH_KEY, False)) == enabled:
+        print(
+            "Уход с теряющего пути уже включён."
+            if enabled
+            else "Уход с теряющего пути уже выключен."
+        )
+        return False
+    if enabled:
+        entry_vars[LOSS_SWITCH_KEY] = True
+    else:
+        del entry_vars[LOSS_SWITCH_KEY]
+    yaml_write(entry_path, entry_vars)
+    print(
+        "Production inventory обновлён: трафик будет уходить с пути до EXIT, который "
+        "устойчиво теряет пакеты, если другой путь чист."
+        if enabled
+        else "Production inventory обновлён: путь до EXIT меняется, только когда перестал "
+        "отвечать."
+    )
+    return True
+
+
+FRONT_SITE_KEYS = (
+    "front_site_enabled",
+    "front_site_seed",
+    "front_site_created",
+    "front_site_language",
+    "front_site_title",
+)
+FRONT_SITE_LANGUAGES = ("ru", "en")
+
+
+def front_site_title_problem(title: str) -> str:
+    """Почему название сайта нельзя принять; пустая строка - можно."""
+    if len(title) > 60:
+        return "Название сайта не должно быть длиннее 60 символов"
+    if re.search(r"[\x00-\x1f\x7f]", title):
+        return "В названии сайта не должно быть управляющих символов"
+    return ""
+
+
+def new_front_site(language: str = "ru", title: str = "") -> dict[str, object]:
+    """Настройки сайта в корне FRONT для одной установки.
+
+    Зерно случайное и нигде больше не используется: сборщик на FRONT выводит из
+    него листы, палитры, адреса страниц и оформление, поэтому у каждой установки
+    сайт свой. День включения записывается один раз: от него отсчитываются даты
+    листов, и при следующих обновлениях каскада они не сдвигаются.
+    """
+    if language not in FRONT_SITE_LANGUAGES:
+        fail("Язык сайта FRONT: ru или en")
+    problem = front_site_title_problem(title)
+    if problem:
+        fail(problem)
+    return {
+        "front_site_enabled": True,
+        "front_site_seed": secrets.token_hex(16),
+        "front_site_created": time.strftime("%Y-%m-%d", time.gmtime()),
+        "front_site_language": language,
+        "front_site_title": title,
+    }
+
+
+def ask_front_site() -> dict[str, object]:
+    """Спросить язык и название сайта; остальное выбирается случайно."""
+    language = prompt("Язык сайта: ru или en", "ru").lower()
+    if language not in FRONT_SITE_LANGUAGES:
+        fail("Язык сайта FRONT: ru или en")
+    title = prompt("Название сайта (Enter - выбрать автоматически)")
+    return new_front_site(language, title)
+
+
+def enable_front_site(production: Path) -> bool:
+    """Включить сайт в корне FRONT вместо ответа 404.
+
+    Меняются только переменные FRONT в inventory. Каталог сайта собирает и
+    подключает к Nginx обычный deploy; путь XHTTP, ключи и клиентские профили
+    не затрагиваются.
+    """
+    front_path = production / "group_vars" / "front.yml"
+    if not front_path.is_file():
+        fail(
+            "Сайт размещается на FRONT, а FRONT в каскаде нет. "
+            "Сначала подключите его: ./deploy --resume --enable-front"
+        )
+    front_vars = load_yaml(front_path)
+    if not front_vars.get("front_enabled"):
+        fail("FRONT в inventory выключен: сайт размещать негде")
+    if front_vars.get("front_site_enabled"):
+        print("Сайт в корне FRONT уже включён.")
+        return False
+    ui_panel(
+        "САЙТ В КОРНЕ FRONT",
+        [
+            "Сейчас FRONT отвечает 404 на всё, кроме пути VLESS: домен с настоящим",
+            "сертификатом выглядит заглушкой. С сайтом тот же Nginx отдаёт небольшой",
+            "альбом генеративной графики: главную, страницы листов, ленту, значок.",
+            "Содержимое у каждой установки своё. VLESS и клиентские профили не меняются.",
+        ],
+        "cyan",
+    )
+    if front_vars.get("front_site_seed") and prompt_bool(
+        "Вернуть прежний сайт (нет - собрать новый, с другим содержимым)", True
+    ):
+        front_vars["front_site_enabled"] = True
+    else:
+        front_vars.update(ask_front_site())
+    yaml_write(front_path, front_vars)
+    print("Production inventory обновлён: сайт в корне FRONT будет собран текущим deploy.")
+    return True
+
+
+def disable_front_site(production: Path) -> bool:
+    """Выключить сайт в корне FRONT: Nginx снова отвечает 404.
+
+    Зерно и остальные настройки остаются в inventory: повторное включение может
+    вернуть тот же сайт.
+    """
+    front_path = production / "group_vars" / "front.yml"
+    if not front_path.is_file():
+        fail("FRONT в каскаде нет: выключать нечего")
+    front_vars = load_yaml(front_path)
+    if not front_vars.get("front_site_enabled"):
+        print("Сайт в корне FRONT уже выключен.")
+        return False
+    del front_vars["front_site_enabled"]
+    yaml_write(front_path, front_vars)
+    print(
+        "Production inventory обновлён: FRONT снова будет отвечать 404 на всё, кроме пути "
+        "VLESS; каталог сайта будет удалён текущим deploy."
+    )
+    return True
+
+
 _DOMAIN_RE = re.compile(
     r"^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+$"
 )
@@ -1050,6 +1253,13 @@ def enable_front_profile(production: Path, vault_password: Path) -> bool:
             fail("Публичный домен CDN должен быть корректным DNS-именем")
         front_cdn_state = "ready"
 
+    # Сайт в корне домена: без него FRONT отвечает 404 на всё, кроме пути VLESS.
+    front_site = (
+        ask_front_site()
+        if prompt_bool("Разместить в корне домена сайт вместо ответа 404", True)
+        else {}
+    )
+
     entry_vars = load_yaml(entry_path)
     entry_changed = False
     for key, value in {
@@ -1092,6 +1302,7 @@ def enable_front_profile(production: Path, vault_password: Path) -> bool:
         **new_front_disguise(),
         "front_origin_domain": front_origin_domain,
         "front_certbot_email": front_certbot_email,
+        **front_site,
     }
     yaml_write(front_path, front_vars)
 
@@ -1156,6 +1367,978 @@ def enable_front_profile(production: Path, vault_password: Path) -> bool:
     print(
         "Production inventory обновлён: добавлен FRONT-релей "
         f"({front_origin_domain}); он будет применён текущим deploy."
+    )
+    return True
+
+
+STANDBY_EXIT_HOST = "exit-standby-managed"
+STANDBY_EXIT_INTERFACE = "awg4"
+
+
+def standby_transit_network(used: list[object]) -> ipaddress.IPv4Network:
+    """Свободная служебная подсеть туннеля ENTRY - резервный EXIT."""
+    occupied: list[ipaddress.IPv4Network] = []
+    for value in used:
+        if not value:
+            continue
+        try:
+            occupied.append(ipaddress.ip_network(str(value), strict=False))
+        except ValueError:
+            continue
+    for third_octet in range(78, 100):
+        candidate = ipaddress.ip_network(f"10.{third_octet}.0.0/24")
+        if not any(candidate.overlaps(network) for network in occupied):
+            return candidate
+    fail("Не найдена свободная подсеть 10.78.0.0/24-10.99.0.0/24 для туннеля резервного EXIT")
+
+
+def standby_transit_profile(primary: object) -> dict[str, object]:
+    """Профиль обфускации туннеля до резервного EXIT.
+
+    Профиль свой, но S4 совпадает с основным туннелем: S4 добавляется к каждому
+    пакету данных и входит в расчёт MTU, а MTU каскада один на оба пути. Вид I1
+    тоже берётся у основного туннеля: если там оставлен QUIC-подобный пакет,
+    новый путь получает такой же, а не другой вид без ведома владельца.
+    """
+    profile = awg3_transit_obfuscation()
+    if isinstance(primary, dict) and primary.get("s4") is not None:
+        profile["s4"] = int(primary["s4"])
+    if isinstance(primary, dict) and awg_signature_kind(primary.get("i1")) == "quic":
+        profile["i1"] = awg_signature("quic")
+    validate_awg_obfuscation(profile)
+    return profile
+
+
+def standby_exit_configured(hosts_document: dict) -> bool:
+    exit_hosts = (
+        hosts_document.get("all", {}).get("children", {}).get("exit", {}).get("hosts", {})
+    )
+    return isinstance(exit_hosts, dict) and STANDBY_EXIT_HOST in exit_hosts
+
+
+def repair_standby_exit_inventory(production: Path) -> bool:
+    """Дополнить хост резервного EXIT значениями, которые выводятся из настроек ENTRY.
+
+    Установщик записывает хост один раз и при повторном запуске его не трогает.
+    Значение, добавленное в установщик позже, без этого шага не попало бы в уже
+    созданный inventory, и deploy останавливался бы на проверке роли exit.
+    """
+    hosts_path = production / "hosts.yml"
+    entry_path = production / "group_vars" / "entry.yml"
+    if not hosts_path.is_file() or not entry_path.is_file():
+        return False
+    hosts_document = load_yaml(hosts_path)
+    if not standby_exit_configured(hosts_document):
+        return False
+    standby = hosts_document["all"]["children"]["exit"]["hosts"][STANDBY_EXIT_HOST]
+    if not isinstance(standby, dict):
+        return False
+    entry_tunnel_address = load_yaml(entry_path).get("entry_standby_exit_tunnel_address")
+    expected: dict[str, object] = {}
+    if entry_tunnel_address:
+        expected["awg_interserver_entry_address"] = str(entry_tunnel_address)
+    changed = False
+    for key, value in expected.items():
+        if standby.get(key) != value:
+            standby[key] = value
+            changed = True
+    if changed:
+        yaml_write(hosts_path, hosts_document)
+        print("Production inventory дополнен: недостающие значения резервного EXIT.")
+    return changed
+
+
+STANDBY_ROUTE_PROBES = 100
+# Доля подключений с потерей, начиная с которой маршрут считается плохим.
+STANDBY_ROUTE_LOSS_PERCENT = 2
+# Первый пакет TCP-соединения ядро повторяет через секунду: подключение, занявшее
+# столько, прошло со второй попытки - пакет или ответ на него потерялся.
+ROUTE_RETRANSMIT_SECONDS = 0.9
+
+
+def probe_tcp_route(
+    host: str,
+    port: int,
+    count: int = STANDBY_ROUTE_PROBES,
+    pause: float = 0.1,
+    timeout: float = 5.0,
+) -> dict[str, int | None]:
+    """Серия TCP-подключений к серверу: сколько из них прошло с первой попытки.
+
+    Данные не передаются, соединение сразу закрывается. Потери пакетов на маршруте
+    видны как подключения, занявшие секунду и больше либо оставшиеся без ответа.
+    """
+    clean: list[float] = []
+    slow = failed = done = 0
+    for index in range(count):
+        started = time.monotonic()
+        try:
+            with socket.create_connection((host, port), timeout=timeout):
+                pass
+        except OSError:
+            failed += 1
+        else:
+            elapsed = time.monotonic() - started
+            if elapsed >= ROUTE_RETRANSMIT_SECONDS:
+                slow += 1
+            else:
+                clean.append(elapsed)
+        done = index + 1
+        # Порт закрыт или адрес неверен: ждать всю серию незачем.
+        if failed == done and done >= 5:
+            break
+        if done < count:
+            time.sleep(pause)
+    clean.sort()
+    return {
+        "count": done,
+        "clean": len(clean),
+        "slow": slow,
+        "failed": failed,
+        "rtt_ms": int(clean[len(clean) // 2] * 1000) if clean else None,
+    }
+
+
+def confirm_standby_route(host: str, port: int, role: str = "резервный EXIT") -> None:
+    """Проверить маршрут от ENTRY до нового сервера, пока ничего не изменено.
+
+    Найдено на рабочем каскаде: сервер был исправен и доступен, а маршрут между
+    хостингами терял 3-5% пакетов - скорость через готовый туннель оказалась в
+    сорок раз ниже, чем через основной EXIT. role - кем станет сервер: так он
+    назван в сообщениях.
+    """
+    print(
+        f"Проверка маршрута до {host}: {STANDBY_ROUTE_PROBES} TCP-подключений к порту "
+        f"{port}, около 20 секунд..."
+    )
+    result = probe_tcp_route(host, port)
+    count = int(result["count"] or 0)
+    lost = int(result["slow"] or 0) + int(result["failed"] or 0)
+    if int(result["failed"] or 0) == count:
+        fail(
+            f"Сервер {host} не отвечает на TCP-порту {port}: проверьте адрес, SSH-порт и "
+            "сетевые правила хостера"
+        )
+    if lost * 100 < STANDBY_ROUTE_LOSS_PERCENT * count:
+        verdict = (
+            "все с первой попытки"
+            if lost == 0
+            else f"со второй попытки или без ответа {lost} (в пределах нормы)"
+        )
+        print(
+            f"Маршрут до нового сервера: подключений {count}, {verdict}, "
+            f"задержка {result['rtt_ms']} мс."
+        )
+        return
+    ui_panel(
+        "МАРШРУТ ДО НОВОГО СЕРВЕРА ТЕРЯЕТ ПАКЕТЫ",
+        [
+            f"Из {count} подключений к {host}:{port} с первой попытки прошли "
+            f"{result['clean']}, со второй - {result['slow']}, без ответа - {result['failed']}.",
+            f"При таких потерях скорость через {role} будет в десятки раз ниже",
+            "обычной. Причина в маршруте между хостингами: настройками каскада она не",
+            "устраняется. Надёжнее взять сервер у другого хостера или повторить",
+            "проверку в другое время суток.",
+        ],
+        "yellow",
+    )
+    if not prompt_bool("Всё равно подключить этот сервер", False):
+        print(f"{role[0].upper()}{role[1:]} не подключён: inventory и сервер не изменены.")
+        raise SystemExit(0)
+
+
+def enable_standby_exit(production: Path, vault_password: Path) -> bool:
+    """Добавить резервный EXIT к production inventory (docs/standby-exit.md).
+
+    Новый сервер входит в группу exit вторым хостом. ENTRY получает второй туннель
+    и переключатель путей; основной EXIT, клиентские ключи и конфиги не меняются.
+    """
+    hosts_path = production / "hosts.yml"
+    all_path = production / "group_vars" / "all" / "main.yml"
+    entry_path = production / "group_vars" / "entry.yml"
+    exit_path = production / "group_vars" / "exit.yml"
+    if not all(path.is_file() for path in (hosts_path, all_path, entry_path, exit_path)):
+        fail("Для подключения резервного EXIT нужен установленный production inventory")
+    if not vault_password.is_file():
+        fail("Для подключения резервного EXIT нужен пароль Ansible Vault")
+
+    hosts_document = load_yaml(hosts_path)
+    children = hosts_document.setdefault("all", {}).setdefault("children", {})
+    exit_hosts = children.get("exit", {}).get("hosts", {})
+    if standby_exit_configured(hosts_document):
+        print("Резервный EXIT уже подключён к production inventory; повторное включение не требуется.")
+        return False
+    if not isinstance(exit_hosts, dict) or list(exit_hosts) != ["exit-managed"]:
+        fail("Резервный EXIT подключается к каскаду с одним основным EXIT (exit-managed)")
+
+    entry_vars = load_yaml(entry_path)
+    exit_vars = load_yaml(exit_path)
+    if entry_vars.get("awg3_transit_enabled", False) or exit_vars.get("awg3_transit_enabled", False):
+        fail(
+            "Резервный EXIT работает только с kernel-модулем AmneziaWG. Межсерверный канал "
+            "этого каскада на userspace-движке: переключите его scripts/toggle-transit-engine.py."
+        )
+    if not entry_vars.get("entry_manage_awg_configs", False):
+        fail("Резервный EXIT требует, чтобы конфигурации AWG на ENTRY вёл установщик")
+
+    ui_panel(
+        "РЕЗЕРВНЫЙ EXIT: ВТОРОЙ ЗАРУБЕЖНЫЙ СЕРВЕР",
+        [
+            "ENTRY держит туннель до обоих серверов и сам переводит зарубежный",
+            "трафик на резервный, когда основной перестаёт отвечать. Клиентские",
+            "конфиги не меняются. Сервер должен быть у другого хостера и в другой",
+            "сети, чем основной EXIT, с чистой Ubuntu 24.04.",
+            "Учётные записи на нём будут те же, что на основном EXIT: вход kalimera",
+            "по тому же SSH-ключу и с тем же паролем sudo. Новый пароль не создаётся.",
+        ],
+        "cyan",
+    )
+    standby_host = prompt("IP-адрес или DNS-имя резервного EXIT")
+    if not standby_host:
+        fail("Необходимо указать адрес резервного EXIT")
+    require_public_endpoint(standby_host, "Адрес резервного EXIT")
+    standby_ipv4 = resolve_single_public_ipv4(standby_host, "Адрес резервного EXIT")
+    taken_addresses = {
+        str(entry_vars.get("security_interserver_peer_ipv4", "")),
+        str(exit_vars.get("security_interserver_peer_ipv4", "")),
+        str(entry_vars.get("front_public_ipv4", "")),
+    }
+    if standby_ipv4 in taken_addresses:
+        fail("Этот адрес уже занят другим сервером каскада: резервному EXIT нужен отдельный сервер")
+    standby_user = prompt("Пользователь SSH резервного EXIT", "root")
+    standby_port = prompt_port("Текущий SSH-порт резервного EXIT", 22)
+    primary_ssh_port = int(exit_hosts["exit-managed"].get("ssh_listen_port", 56777))
+    standby_new_port = prompt_port("Новый управляемый SSH-порт резервного EXIT", primary_ssh_port)
+    if standby_new_port < 1024:
+        fail("Управляемый SSH-порт резервного EXIT должен находиться в диапазоне 1024–65535")
+    standby_password = getpass.getpass("Пароль SSH резервного EXIT (ввод скрыт): ")
+    if not standby_password:
+        fail("Начальный пароль SSH резервного EXIT не может быть пустым")
+
+    network = standby_transit_network(
+        [
+            exit_vars.get("exit_awg_subnet"),
+            entry_vars.get("entry_client_subnet"),
+            entry_vars.get("entry_legacy_client_subnet"),
+            entry_vars.get("entry_mobile_client_subnet"),
+            entry_vars.get("entry_ru_tun_address"),
+        ]
+    )
+    exit_tunnel_ip, entry_tunnel_ip = list(network.hosts())[:2]
+    exit_listen_port = int(exit_vars.get("exit_awg_listen_port", 443))
+    used_ports = {
+        int(entry_vars.get(key) or 0)
+        for key in (
+            "awg3_transit_listen_port",
+            "security_interserver_listen_port",
+            "entry_awg0_listen_port",
+            "entry_legacy_client_listen_port",
+            "entry_mobile_client_listen_port",
+            "entry_mobile_legacy_internal_port",
+        )
+    }
+    entry_listen_port = int(entry_vars.get("awg3_transit_listen_port") or 39745) + 1
+    while entry_listen_port in used_ports:
+        entry_listen_port += 1
+    if entry_listen_port > 65535:
+        fail("Не найден свободный UDP-порт ENTRY для туннеля резервного EXIT")
+    profile = standby_transit_profile(entry_vars.get("entry_awg1_obfuscation"))
+
+    ssh_private = Path.home() / ".ssh" / "awg-iac-production"
+    ssh_public = Path(str(ssh_private) + ".pub")
+    if not ssh_private.is_file() or not ssh_public.is_file():
+        fail("Не найден управляющий SSH-ключ awg-iac-production")
+    # Маршрут проверяется с этой машины, поэтому проверка имеет смысл, только
+    # когда установщик работает на самом ENTRY (обычная схема).
+    entry_hosts = children.get("entry", {}).get("hosts", {})
+    if isinstance(entry_hosts, dict) and any(
+        isinstance(values, dict) and values.get("ansible_connection") == "local"
+        for values in entry_hosts.values()
+    ):
+        confirm_standby_route(standby_ipv4, standby_port)
+    else:
+        print("Маршрут от ENTRY до нового сервера не проверен: установщик запущен не на ENTRY.")
+    standby_password = bootstrap_key(
+        standby_host,
+        standby_user,
+        standby_port,
+        standby_password,
+        ssh_public,
+        "резервный EXIT",
+    )
+    automation_source_ipv4 = remote_observed_ssh_source_ipv4(
+        standby_host,
+        standby_user,
+        standby_port,
+        ssh_private,
+    )
+    if not automation_source_ipv4:
+        fail("Резервный EXIT не подтвердил исходный IPv4 управляющего SSH-сеанса")
+
+    entry_private = awg_private_key()
+    exit_private = awg_private_key()
+    transit_psk = awg_psk()
+    vault_updates: dict[str, object] = {
+        "vault_awg_entry_standby_exit_private_key": entry_private,
+        "vault_awg_entry_standby_exit_peer_public_key": awg_public_key(exit_private),
+        "vault_awg_entry_standby_exit_psk": transit_psk,
+        "vault_awg_entry_standby_exit_entry_public_key": awg_public_key(entry_private),
+        "vault_awg_standby_header_protection_key": awg_private_key(),
+        "vault_awg_standby_exit_private_key": exit_private,
+        "vault_standby_exit_peers": [
+            {
+                "name": "entry",
+                "public_key": awg_public_key(entry_private),
+                "allowed_ips": [f"{entry_tunnel_ip}/32"],
+                "preshared_key": transit_psk,
+            }
+        ],
+    }
+    if standby_user != "root":
+        vault_updates["vault_exit_standby_become_password"] = standby_password
+    update_production_vault(production, vault_password, vault_updates)
+
+    entry_vars.update(
+        {
+            "entry_standby_exit_enabled": True,
+            "entry_standby_exit_interface": STANDBY_EXIT_INTERFACE,
+            "entry_standby_exit_host": STANDBY_EXIT_HOST,
+            "entry_standby_exit_public_ipv4": standby_ipv4,
+            "entry_standby_exit_endpoint": f"{standby_ipv4}:{exit_listen_port}",
+            "entry_standby_exit_listen_port": entry_listen_port,
+            "entry_standby_exit_tunnel_address": f"{entry_tunnel_ip}/32",
+            "entry_standby_exit_peer_tunnel_address": str(exit_tunnel_ip),
+            "entry_standby_exit_subnet": str(network),
+            "entry_standby_exit_obfuscation": profile,
+        }
+    )
+    yaml_write(entry_path, entry_vars)
+
+    standby_vars: dict[str, object] = {
+        # Адрес, а не имя: по нему же остальные серверы ограничивают выдачу своей
+        # доли ключа (from= в authorized_keys), а sshd сверяет там адрес соединения.
+        "ansible_host": standby_ipv4,
+        "ansible_user": standby_user,
+        "ansible_port": standby_port,
+        "ansible_become": True,
+        "ansible_ssh_private_key_file": str(ssh_private),
+        "ssh_listen_port": standby_new_port,
+        "security_allow_ssh_port_change": standby_port != standby_new_port,
+        "security_automation_source_ipv4": automation_source_ipv4,
+        "exit_standby": True,
+        # Адрес ENTRY в туннеле этого сервера. Общее значение каскада относится к
+        # туннелю основного EXIT, а роль exit сверяет с ним список peers.
+        "awg_interserver_entry_address": f"{entry_tunnel_ip}/32",
+        "exit_awg_address": f"{exit_tunnel_ip}/{network.prefixlen}",
+        "exit_awg_subnet": str(network),
+        "exit_awg_obfuscation": profile,
+        "awg3_transit_address": f"{exit_tunnel_ip}/{network.prefixlen}",
+        "awg3_peer_endpoint_port": entry_listen_port,
+        "awg3_peer_tunnel_address": str(entry_tunnel_ip),
+        "awg3_transit_allowed_ips": [f"{entry_tunnel_ip}/32"],
+        "awg3_transit_obfuscation": profile,
+        "awg3_transit_private_key": "{{ vault_awg_standby_exit_private_key }}",
+        "awg3_transit_peer_public_key": "{{ vault_awg_entry_standby_exit_entry_public_key }}",
+        # Имена секретов те же, что читает роль exit: у резервного сервера они
+        # указывают на его собственные ключи.
+        "vault_awg_exit_private_key": "{{ vault_awg_standby_exit_private_key }}",
+        "vault_exit_peers": "{{ vault_standby_exit_peers }}",
+        "vault_awg3_header_protection_key": "{{ vault_awg_standby_header_protection_key }}",
+        "runtime_secrets_advertise_ipv4": standby_ipv4,
+    }
+    if standby_user != "root":
+        standby_vars["ansible_become_password"] = "{{ vault_exit_standby_become_password }}"
+    children["exit"]["hosts"][STANDBY_EXIT_HOST] = standby_vars
+    yaml_write(hosts_path, hosts_document)
+
+    # Новый сервер проходит тот же двухшаговый переход SSH, что и при установке:
+    # сначала работают оба порта и root, затем вход остаётся только у kalimera.
+    all_vars = load_yaml(all_path)
+    if all_vars.get("security_finalize_admin_access") is not False:
+        all_vars["security_finalize_admin_access"] = False
+        yaml_write(all_path, all_vars)
+
+    print(
+        "Production inventory обновлён: добавлен резервный EXIT "
+        f"({standby_ipv4}); он будет установлен текущим deploy."
+    )
+    return True
+
+
+STANDBY_EXIT_VAULT_KEYS = (
+    "vault_awg_entry_standby_exit_private_key",
+    "vault_awg_entry_standby_exit_peer_public_key",
+    "vault_awg_entry_standby_exit_psk",
+    "vault_awg_entry_standby_exit_entry_public_key",
+    "vault_awg_standby_header_protection_key",
+    "vault_awg_standby_exit_private_key",
+    "vault_standby_exit_peers",
+    "vault_exit_standby_become_password",
+)
+
+
+def standby_exit_carries_traffic(entry_vars: dict) -> bool:
+    """Идёт ли зарубежный трафик через резервный EXIT прямо сейчас.
+
+    Читается файл переключателя путей на этой машине; если установщик запущен не
+    на ENTRY, файла нет и ответ отрицательный.
+    """
+    state_dir = Path(str(entry_vars.get("entry_exit_path_state_dir") or "/run/kalimera-exit-path"))
+    interface = str(entry_vars.get("entry_standby_exit_interface") or STANDBY_EXIT_INTERFACE)
+    try:
+        return (state_dir / "active").read_text(encoding="utf-8").strip() == interface
+    except OSError:
+        return False
+
+
+def forget_ssh_host(host: str, ports: set[int]) -> None:
+    """Убрать записи сервера из known_hosts этой машины.
+
+    Иначе сервер, переустановленный на том же адресе, не прошёл бы проверку ключа
+    узла при повторном подключении.
+    """
+    known_hosts = Path.home() / ".ssh" / "known_hosts"
+    ssh_keygen = shutil.which("ssh-keygen")
+    if not host or ssh_keygen is None or not known_hosts.is_file():
+        return
+    for name in [host] + [f"[{host}]:{port}" for port in sorted(ports) if port != 22]:
+        subprocess.run(
+            [ssh_keygen, "-R", name, "-f", str(known_hosts)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+
+
+def disable_standby_exit(production: Path, vault_password: Path) -> bool:
+    """Отключить резервный EXIT: каскад возвращается к одному зарубежному серверу.
+
+    Меняются только inventory и Vault. Второй туннель и переключатель путей на
+    ENTRY снимает обычный deploy, который идёт следом. Сам отключённый сервер не
+    изменяется: к этому моменту он может быть уже недоступен.
+    """
+    hosts_path = production / "hosts.yml"
+    entry_path = production / "group_vars" / "entry.yml"
+    if not hosts_path.is_file() or not entry_path.is_file() or not vault_password.is_file():
+        fail("Для отключения резервного EXIT нужны production inventory и пароль Vault")
+    hosts_document = load_yaml(hosts_path)
+    entry_vars = load_yaml(entry_path)
+    host_present = standby_exit_configured(hosts_document)
+    # Вместе с резервным EXIT уходит и правило, которому без него некуда уводить трафик.
+    entry_keys = [
+        key for key in entry_vars
+        if key.startswith("entry_standby_exit_") or key == LOSS_SWITCH_KEY
+    ]
+    # Прерванное отключение могло успеть убрать только хост: настройки ENTRY тогда
+    # убираются этим же запуском.
+    if not host_present and not entry_keys:
+        print("Резервный EXIT не подключён: отключать нечего.")
+        return False
+    if standby_exit_carries_traffic(entry_vars):
+        fail(
+            "Зарубежный трафик сейчас идёт через резервный EXIT, отключение оборвало бы "
+            "его. Сначала верните трафик на основной сервер: состояние - exit-path status, "
+            "закрепить основной путь - exit-path use primary"
+        )
+    all_vars_path = production / "group_vars" / "all" / "main.yml"
+    if all_vars_path.is_file() and load_yaml(all_vars_path).get("transit_tls_enabled"):
+        fail(
+            "Включён запасной транспорт туннеля, а им управляет переключатель путей, "
+            "который работает только с резервным EXIT. Сначала выключите транспорт: "
+            "kalimera-deploy --resume --disable-fallback-transport"
+        )
+    standby: dict = {}
+    if host_present:
+        candidate = hosts_document["all"]["children"]["exit"]["hosts"][STANDBY_EXIT_HOST]
+        standby = candidate if isinstance(candidate, dict) else {}
+    address = str(standby.get("ansible_host") or entry_vars.get("entry_standby_exit_public_ipv4") or "")
+    ui_panel(
+        "ОТКЛЮЧЕНИЕ РЕЗЕРВНОГО EXIT",
+        [
+            f"Сервер {address} выводится из каскада. ENTRY снимает второй туннель и",
+            "переключатель путей, зарубежный трафик идёт только через основной EXIT.",
+            "Клиентские конфиги не меняются.",
+            "Сам сервер не изменяется: на нём остаются ключи его туннеля, его доля",
+            "ключа хранилища и зашифрованная копия состояния контроллера. После",
+            "отключения удалите сервер у хостера или переустановите на нём систему.",
+        ],
+        "yellow",
+    )
+    if not prompt_bool("Отключить резервный EXIT", False):
+        print("Резервный EXIT оставлен подключённым.")
+        raise SystemExit(0)
+
+    if host_present:
+        del hosts_document["all"]["children"]["exit"]["hosts"][STANDBY_EXIT_HOST]
+        yaml_write(hosts_path, hosts_document)
+    if entry_keys:
+        for key in entry_keys:
+            del entry_vars[key]
+        yaml_write(entry_path, entry_vars)
+    update_production_vault(production, vault_password, remove=STANDBY_EXIT_VAULT_KEYS)
+    ports = {
+        int(standby.get(key) or 22) for key in ("ansible_port", "ssh_listen_port")
+    }
+    forget_ssh_host(address, ports)
+    print(
+        f"Production inventory обновлён: резервный EXIT ({address}) отключён; второй "
+        "туннель и переключатель путей на ENTRY снимет текущий deploy."
+    )
+    return True
+
+
+TRANSIT_TLS_VAULT_KEY = "vault_transit_tls"
+_TRANSIT_TLS_NAME_RE = re.compile(r"^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,}$")
+
+
+def transit_tls_certificate(name: str) -> tuple[str, str]:
+    """Закрытый ключ и самоподписанный сертификат запасного транспорта (PEM).
+
+    Сертификат не публичный намеренно: подключается к этому порту только ENTRY, и
+    он доверяет именно этому сертификату. В TLS 1.3 сертификат сервера наблюдателю
+    не виден, а в журналы прозрачности сертификатов имя EXIT не попадает.
+    """
+    import datetime
+
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.x509.oid import NameOID
+
+    key = ec.generate_private_key(ec.SECP256R1())
+    subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, name)])
+    now = datetime.datetime.now(datetime.timezone.utc)
+    certificate = (
+        x509.CertificateBuilder()
+        .subject_name(subject)
+        .issuer_name(subject)
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - datetime.timedelta(days=1))
+        .not_valid_after(now + datetime.timedelta(days=3650))
+        .add_extension(x509.SubjectAlternativeName([x509.DNSName(name)]), critical=False)
+        .add_extension(x509.BasicConstraints(ca=True, path_length=0), critical=True)
+        .sign(key, hashes.SHA256())
+    )
+    key_pem = key.private_bytes(
+        serialization.Encoding.PEM,
+        serialization.PrivateFormat.PKCS8,
+        serialization.NoEncryption(),
+    ).decode("ascii")
+    return key_pem, certificate.public_bytes(serialization.Encoding.PEM).decode("ascii")
+
+
+def fallback_transport_in_use(entry_vars: dict) -> list[str]:
+    """Пути, чей туннель сейчас идёт запасным транспортом (по файлу переключателя)."""
+    state_dir = Path(str(entry_vars.get("entry_exit_path_state_dir") or "/run/kalimera-exit-path"))
+    try:
+        state = json.loads((state_dir / "state.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    paths = state.get("paths") if isinstance(state, dict) else None
+    if not isinstance(paths, dict):
+        return []
+    return [
+        name
+        for name, entry in paths.items()
+        if isinstance(entry, dict) and entry.get("transport") not in (None, "awg")
+    ]
+
+
+def enable_fallback_transport(production: Path, vault_password: Path) -> bool:
+    """Включить запасной транспорт туннеля ENTRY - EXIT (docs/fallback-transport.md).
+
+    Меняются только inventory и Vault; серверы настраивает обычный deploy, который
+    идёт следом. Туннель при этом продолжает идти прямым транспортом: запасной
+    не слушает и закрыт, пока прямой работает.
+    """
+    hosts_path = production / "hosts.yml"
+    all_path = production / "group_vars" / "all" / "main.yml"
+    if not hosts_path.is_file() or not all_path.is_file() or not vault_password.is_file():
+        fail("Для включения запасного транспорта нужны production inventory и пароль Vault")
+    hosts_document = load_yaml(hosts_path)
+    all_vars = load_yaml(all_path)
+    if all_vars.get("transit_tls_enabled"):
+        print("Запасной транспорт уже включён; повторное включение не требуется.")
+        return False
+    if not standby_exit_configured(hosts_document):
+        fail(
+            "Запасной транспорт подключается к каскаду с резервным EXIT: транспортом "
+            "управляет переключатель путей. Сначала: kalimera-deploy --resume "
+            "--enable-standby-exit"
+        )
+    exit_hosts = hosts_document["all"]["children"]["exit"]["hosts"]
+    servers = [("exit-managed", "основного EXIT"), (STANDBY_EXIT_HOST, "резервного EXIT")]
+    ui_panel(
+        "ЗАПАСНОЙ ТРАНСПОРТ ТУННЕЛЯ ENTRY - EXIT",
+        [
+            "Тот же туннель AmneziaWG внутри TLS по TCP: для случая, когда прямой путь",
+            "по UDP перестаёт проходить. Одновременно открыт один транспорт; запасной",
+            "не слушает, и его порт закрыт, пока ENTRY его не запросит.",
+            "Каждому EXIT нужно своё имя, которое указывает на адрес этого сервера",
+            "(A-запись, без проксирования). Сертификат создаётся здесь же и публичным",
+            "не является: подключается только ENTRY.",
+        ],
+        "cyan",
+    )
+    port = prompt_port("TCP-порт запасного транспорта на EXIT", 443)
+    names: dict[str, str] = {}
+    for host, title in servers:
+        values = exit_hosts.get(host)
+        if not isinstance(values, dict):
+            fail(f"В inventory нет сервера {host}")
+        address = str(values.get("ansible_host", ""))
+        name = prompt(f"Имя для {title} ({address})").strip().lower().rstrip(".")
+        if not _TRANSIT_TLS_NAME_RE.match(name):
+            fail(f"Имя для {title} должно быть доменным именем вида st-4k7m2x.example.com")
+        if name in names.values():
+            fail("Каждому EXIT нужно своё имя: адреса у серверов разные")
+        resolved = resolve_single_public_ipv4(name, f"Имя для {title}")
+        expected = resolve_single_public_ipv4(address, f"Адрес {title}")
+        if resolved != expected:
+            fail(
+                f"Имя {name} указывает на {resolved}, а адрес {title} - {expected}. "
+                "Исправьте A-запись (без проксирования) и повторите команду."
+            )
+        names[host] = name
+
+    material: dict[str, dict[str, str]] = {}
+    for host, _title in servers:
+        private_key, certificate = transit_tls_certificate(names[host])
+        material[host] = {
+            "uuid": str(uuid.uuid4()),
+            "certificate": certificate,
+            "private_key": private_key,
+        }
+    update_production_vault(production, vault_password, {TRANSIT_TLS_VAULT_KEY: material})
+    for host, _title in servers:
+        exit_hosts[host]["transit_tls_server_name"] = names[host]
+    yaml_write(hosts_path, hosts_document)
+    all_vars["transit_tls_enabled"] = True
+    all_vars["transit_tls_port"] = port
+    yaml_write(all_path, all_vars)
+    print(
+        "Production inventory обновлён: запасной транспорт туннеля включён; серверы "
+        "настроит текущий deploy."
+    )
+    return True
+
+
+def disable_fallback_transport(production: Path, vault_password: Path) -> bool:
+    """Выключить запасной транспорт: на EXIT остаётся один прямой транспорт."""
+    hosts_path = production / "hosts.yml"
+    all_path = production / "group_vars" / "all" / "main.yml"
+    entry_path = production / "group_vars" / "entry.yml"
+    if not hosts_path.is_file() or not all_path.is_file() or not vault_password.is_file():
+        fail("Для выключения запасного транспорта нужны production inventory и пароль Vault")
+    all_vars = load_yaml(all_path)
+    if not all_vars.get("transit_tls_enabled"):
+        print("Запасной транспорт не включён: выключать нечего.")
+        return False
+    busy = fallback_transport_in_use(load_yaml(entry_path) if entry_path.is_file() else {})
+    if busy:
+        fail(
+            "Туннель сейчас идёт запасным транспортом, выключение оборвало бы его. "
+            "Сначала верните прямой транспорт: exit-path retest, затем exit-path status"
+        )
+    if not prompt_bool("Выключить запасной транспорт туннеля", False):
+        print("Запасной транспорт оставлен включённым.")
+        raise SystemExit(0)
+    for key in ("transit_tls_enabled", "transit_tls_port"):
+        all_vars.pop(key, None)
+    yaml_write(all_path, all_vars)
+    hosts_document = load_yaml(hosts_path)
+    exit_hosts = hosts_document.get("all", {}).get("children", {}).get("exit", {}).get("hosts", {})
+    for values in exit_hosts.values() if isinstance(exit_hosts, dict) else []:
+        if isinstance(values, dict):
+            values.pop("transit_tls_server_name", None)
+    yaml_write(hosts_path, hosts_document)
+    update_production_vault(production, vault_password, remove=(TRANSIT_TLS_VAULT_KEY,))
+    print(
+        "Production inventory обновлён: запасной транспорт выключен; службы и сторожа "
+        "транспорта на серверах снимет текущий deploy."
+    )
+    return True
+
+
+PRIMARY_EXIT_HOST = "exit-managed"
+
+
+def controller_runs_on_entry(hosts_document: dict) -> bool:
+    """Запущен ли установщик на самом ENTRY (обычная схема)."""
+    entry_hosts = (
+        hosts_document.get("all", {}).get("children", {}).get("entry", {}).get("hosts", {})
+    )
+    return isinstance(entry_hosts, dict) and any(
+        isinstance(values, dict) and values.get("ansible_connection") == "local"
+        for values in entry_hosts.values()
+    )
+
+
+def replace_exit(production: Path, vault_password: Path) -> bool:
+    """Заменить основной EXIT новым сервером (docs/standby-exit.md).
+
+    Новый сервер занимает в inventory место прежнего: получает новые ключи туннеля,
+    новый профиль обфускации и, если включён запасной транспорт, новый сертификат.
+    Прежний сервер не затрагивается: к этому моменту он обычно недоступен. Сам
+    сервер ставит обычный deploy, который идёт следом; при подключённом резервном
+    EXIT зарубежный трафик всё это время идёт через него.
+    """
+    hosts_path = production / "hosts.yml"
+    all_path = production / "group_vars" / "all" / "main.yml"
+    entry_path = production / "group_vars" / "entry.yml"
+    exit_path = production / "group_vars" / "exit.yml"
+    if not all(path.is_file() for path in (hosts_path, all_path, entry_path, exit_path)):
+        fail("Для замены основного EXIT нужен установленный production inventory")
+    if not vault_password.is_file():
+        fail("Для замены основного EXIT нужен пароль Ansible Vault")
+
+    hosts_document = load_yaml(hosts_path)
+    exit_hosts = hosts_document.get("all", {}).get("children", {}).get("exit", {}).get("hosts", {})
+    if not isinstance(exit_hosts, dict) or not isinstance(exit_hosts.get(PRIMARY_EXIT_HOST), dict):
+        fail("В production inventory нет основного EXIT (exit-managed)")
+    current = exit_hosts[PRIMARY_EXIT_HOST]
+    entry_vars = load_yaml(entry_path)
+    exit_vars = load_yaml(exit_path)
+    all_vars = load_yaml(all_path)
+    if entry_vars.get("awg3_transit_enabled", False) or exit_vars.get("awg3_transit_enabled", False):
+        fail(
+            "Замена основного EXIT работает только с kernel-модулем AmneziaWG. Межсерверный "
+            "канал этого каскада на userspace-движке: переключите его "
+            "scripts/toggle-transit-engine.py."
+        )
+    if not entry_vars.get("entry_manage_awg_configs", False):
+        fail("Замена основного EXIT требует, чтобы конфигурации AWG на ENTRY вёл установщик")
+    entry_tunnel_address = str(entry_vars.get("entry_exit_tunnel_address") or "")
+    if not entry_tunnel_address:
+        fail("В настройках ENTRY нет адреса туннеля до основного EXIT (entry_exit_tunnel_address)")
+
+    has_standby = standby_exit_configured(hosts_document)
+    on_entry = controller_runs_on_entry(hosts_document)
+    old_address = str(current.get("ansible_host") or "")
+    old_ipv4 = str(entry_vars.get("security_interserver_peer_ipv4") or old_address)
+    # Deploy удерживает путь от переключения: трафик, оставшийся на основном EXIT,
+    # не шёл бы никуда до конца установки нового сервера.
+    if has_standby and on_entry and not standby_exit_carries_traffic(entry_vars):
+        fail(
+            "Зарубежный трафик сейчас идёт через основной EXIT: замена оборвала бы его до "
+            "конца установки. Сначала переведите трафик на резервный сервер: exit-path use "
+            "standby; после замены верните автоматику: exit-path auto"
+        )
+
+    lines = [
+        "Новый сервер занимает место основного EXIT и получает новые ключи туннеля и",
+        "новый профиль маскировки. Клиентские конфиги не меняются.",
+    ]
+    if has_standby:
+        lines += [
+            "Зарубежный трафик всё это время идёт через резервный EXIT; на новый",
+            "основной он вернётся сам через 15 минут после установки.",
+        ]
+    else:
+        lines += [
+            "Резервного EXIT нет: зарубежный трафик не будет работать, пока новый",
+            "сервер не установится, обычно 10-20 минут.",
+        ]
+    lines += [
+        f"Прежний сервер ({old_address}) не изменяется и может быть уже недоступен.",
+        "На нём остаются прежние ключи туннеля, его доля ключа хранилища и",
+        "зашифрованная копия состояния контроллера: после замены удалите его у",
+        "хостера. Новому серверу нужна чистая Ubuntu 24.04 и другая сеть, если",
+        "прежний адрес заблокирован. Учётные записи на нём будут те же, что на",
+        "прежнем EXIT: вход kalimera по тому же SSH-ключу и с тем же паролем sudo.",
+    ]
+    ui_panel("ЗАМЕНА ОСНОВНОГО EXIT", lines, "cyan")
+    if has_standby and not on_entry:
+        print(
+            "Установщик запущен не на ENTRY: через какой EXIT сейчас идёт трафик, отсюда "
+            "не видно. Если через основной, он прервётся до конца установки."
+        )
+    if not prompt_bool("Заменить основной EXIT новым сервером", False):
+        print("Основной EXIT не заменён: inventory и серверы не изменены.")
+        raise SystemExit(0)
+
+    new_host = prompt("IP-адрес или DNS-имя нового основного EXIT")
+    if not new_host:
+        fail("Необходимо указать адрес нового основного EXIT")
+    require_public_endpoint(new_host, "Адрес нового основного EXIT")
+    new_ipv4 = resolve_single_public_ipv4(new_host, "Адрес нового основного EXIT")
+    taken_addresses = {
+        str(exit_vars.get("security_interserver_peer_ipv4", "")),
+        str(entry_vars.get("front_public_ipv4", "")),
+        str(entry_vars.get("entry_standby_exit_public_ipv4", "")),
+    }
+    if new_ipv4 in taken_addresses:
+        fail("Этот адрес уже занят другим сервером каскада: основному EXIT нужен отдельный сервер")
+    same_address = new_ipv4 == old_ipv4
+    if same_address and not prompt_bool(
+        "Адрес совпадает с нынешним основным EXIT. Сервер переустановлен начисто", False
+    ):
+        print("Основной EXIT не заменён: inventory и серверы не изменены.")
+        raise SystemExit(0)
+    new_user = prompt("Пользователь SSH нового EXIT", "root")
+    new_port = prompt_port("Текущий SSH-порт нового EXIT", 22)
+    managed_port = prompt_port(
+        "Новый управляемый SSH-порт нового EXIT", int(current.get("ssh_listen_port", 56777))
+    )
+    if managed_port < 1024:
+        fail("Управляемый SSH-порт нового EXIT должен находиться в диапазоне 1024–65535")
+    new_password = getpass.getpass("Пароль SSH нового EXIT (ввод скрыт): ")
+    if not new_password:
+        fail("Начальный пароль SSH нового EXIT не может быть пустым")
+
+    # Имя запасного транспорта должно указывать на новый адрес: его сверяет и
+    # наблюдатель. Проверяется до любых изменений, чтобы запись можно было исправить.
+    tls_enabled = bool(all_vars.get("transit_tls_enabled"))
+    tls_name = ""
+    if tls_enabled:
+        tls_name = prompt(
+            f"Имя запасного транспорта для нового EXIT ({new_ipv4})",
+            str(current.get("transit_tls_server_name") or "") or None,
+        ).strip().lower().rstrip(".")
+        if not _TRANSIT_TLS_NAME_RE.match(tls_name):
+            fail("Имя запасного транспорта должно быть доменным именем вида st-4k7m2x.example.com")
+        standby_values = exit_hosts.get(STANDBY_EXIT_HOST)
+        if isinstance(standby_values, dict) and standby_values.get("transit_tls_server_name") == tls_name:
+            fail("Каждому EXIT нужно своё имя запасного транспорта: адреса у серверов разные")
+        resolved = resolve_single_public_ipv4(tls_name, "Имя запасного транспорта")
+        if resolved != new_ipv4:
+            fail(
+                f"Имя {tls_name} указывает на {resolved}, а адрес нового EXIT - {new_ipv4}. "
+                "Исправьте A-запись (без проксирования) и повторите команду."
+            )
+
+    ssh_private = Path.home() / ".ssh" / "awg-iac-production"
+    ssh_public = Path(str(ssh_private) + ".pub")
+    if not ssh_private.is_file() or not ssh_public.is_file():
+        fail("Не найден управляющий SSH-ключ awg-iac-production")
+    if on_entry:
+        confirm_standby_route(new_ipv4, new_port, "новый основной EXIT")
+    else:
+        print("Маршрут от ENTRY до нового сервера не проверен: установщик запущен не на ENTRY.")
+    old_ports = {
+        int(current.get(key) or 22)
+        for key in ("ansible_port", "ssh_listen_port", "security_previous_ssh_port")
+    }
+    if same_address:
+        # Переустановленный сервер предъявит новый ключ узла: прежняя запись о нём
+        # не дала бы подключиться.
+        forget_ssh_host(new_ipv4, old_ports | {new_port, managed_port})
+    new_password = bootstrap_key(
+        new_host, new_user, new_port, new_password, ssh_public, "новый основной EXIT"
+    )
+    automation_source_ipv4 = remote_observed_ssh_source_ipv4(
+        new_host, new_user, new_port, ssh_private
+    )
+    if not automation_source_ipv4:
+        fail("Новый EXIT не подтвердил исходный IPv4 управляющего SSH-сеанса")
+
+    # До этой строки inventory и Vault не менялись: отказ на любом шаге выше
+    # оставляет каскад как был.
+    vault = read_production_vault(production, vault_password)
+    transit_private = awg_private_key()
+    exit_private = awg_private_key()
+    transit_psk = awg_psk()
+    vault_updates: dict[str, object] = {
+        "vault_awg_entry_exit_private_key": transit_private,
+        "vault_awg_entry_exit_peer_public_key": awg_public_key(exit_private),
+        "vault_awg_entry_exit_entry_public_key": awg_public_key(transit_private),
+        "vault_awg_entry_exit_psk": transit_psk,
+        "vault_awg_exit_private_key": exit_private,
+        "vault_awg3_header_protection_key": awg_private_key(),
+        "vault_exit_peers": [
+            {
+                "name": "entry",
+                "public_key": awg_public_key(transit_private),
+                "allowed_ips": [entry_tunnel_address],
+                "preshared_key": transit_psk,
+            }
+        ],
+    }
+    # Ключи обмена долями хранилища у нового сервера свои: их создаёт следующий
+    # шаг deploy для хоста, у которого их нет.
+    for key in ("vault_runtime_exchange_private_keys", "vault_runtime_exchange_public_keys"):
+        if isinstance(vault.get(key), dict) and PRIMARY_EXIT_HOST in vault[key]:
+            vault_updates[key] = {
+                host: value for host, value in vault[key].items() if host != PRIMARY_EXIT_HOST
+            }
+    if tls_enabled:
+        material = dict(vault.get(TRANSIT_TLS_VAULT_KEY) or {})
+        private_key, certificate = transit_tls_certificate(tls_name)
+        material[PRIMARY_EXIT_HOST] = {
+            "uuid": str(uuid.uuid4()),
+            "certificate": certificate,
+            "private_key": private_key,
+        }
+        vault_updates[TRANSIT_TLS_VAULT_KEY] = material
+    if new_user != "root":
+        vault_updates["vault_exit_become_password"] = new_password
+    update_production_vault(
+        production,
+        vault_password,
+        vault_updates,
+        remove=() if new_user != "root" else ("vault_exit_become_password",),
+    )
+
+    # Профиль новый, но S4 прежний: S4 добавляется к каждому пакету данных и входит
+    # в расчёт MTU, а MTU каскада один на оба пути и записан в клиентских конфигах.
+    profile = standby_transit_profile(entry_vars.get("entry_awg1_obfuscation"))
+    endpoint_port = str(entry_vars.get("entry_exit_endpoint") or "").rpartition(":")[2]
+    if not endpoint_port.isdigit():
+        endpoint_port = str(int(exit_vars.get("exit_awg_listen_port", 443)))
+    entry_vars.update(
+        {
+            "security_interserver_peer_ipv4": new_ipv4,
+            "entry_exit_endpoint": f"{new_ipv4}:{endpoint_port}",
+            "awg3_peer_endpoint_host": new_ipv4,
+            "entry_awg1_obfuscation": profile,
+            "awg3_transit_obfuscation": profile,
+        }
+    )
+    yaml_write(entry_path, entry_vars)
+    exit_vars.update(
+        {
+            "exit_awg_obfuscation": profile,
+            "awg3_transit_obfuscation": profile,
+            "runtime_secrets_advertise_ipv4": new_ipv4,
+        }
+    )
+    yaml_write(exit_path, exit_vars)
+
+    current.update(
+        {
+            # Адрес, а не имя: по нему остальные серверы ограничивают выдачу своей
+            # доли ключа (from= в authorized_keys).
+            "ansible_host": new_ipv4,
+            "ansible_user": new_user,
+            "ansible_port": new_port,
+            "ansible_become": True,
+            "ansible_ssh_private_key_file": str(ssh_private),
+            "ssh_listen_port": managed_port,
+            "security_allow_ssh_port_change": new_port != managed_port,
+            "security_automation_source_ipv4": automation_source_ipv4,
+        }
+    )
+    for stale in ("ansible_become_method", "ansible_become_password", "security_previous_ssh_port"):
+        current.pop(stale, None)
+    if new_user != "root":
+        current["ansible_become_password"] = "{{ vault_exit_become_password }}"
+    if "runtime_secrets_advertise_ipv4" in current:
+        current["runtime_secrets_advertise_ipv4"] = new_ipv4
+    if tls_enabled:
+        current["transit_tls_server_name"] = tls_name
+    yaml_write(hosts_path, hosts_document)
+
+    # Новый сервер проходит тот же двухшаговый переход SSH, что и при установке.
+    if all_vars.get("security_finalize_admin_access") is not False:
+        all_vars["security_finalize_admin_access"] = False
+        yaml_write(all_path, all_vars)
+
+    if not same_address:
+        forget_ssh_host(old_address, old_ports)
+    print(
+        f"Production inventory обновлён: основной EXIT заменён ({old_address} → {new_ipv4}); "
+        "новый сервер будет установлен текущим deploy."
     )
     return True
 
@@ -1843,10 +3026,12 @@ def ensure_runtime_secret_material(production: Path, vault_password: Path) -> bo
         ).hexdigest()
         document["vault_runtime_secret_shares"] = shares
         changed = True
-    if len(active_hosts) > len(shares) - 2:
+    # Последняя доля - внешняя аварийная копия владельца и серверу не выдаётся.
+    # Остальные раздаются серверам: с резервным EXIT их четыре из пяти.
+    if len(active_hosts) > len(shares) - 1:
         fail(
             "Для серверов не хватает уникальных Shamir-долей с сохранением "
-            "двух резервных долей"
+            "аварийной доли владельца"
         )
 
     exchange_private = document.get("vault_runtime_exchange_private_keys")
@@ -1894,7 +3079,9 @@ def ensure_runtime_secret_material(production: Path, vault_password: Path) -> bo
         for values in entry_hosts.values()
     )
 
-    for share_index, host in enumerate(active_hosts, start=1):
+    # Доля сервера не меняется при добавлении нового: сервер, подключённый позже
+    # (резервный EXIT), получает первую свободную, а не сдвигает остальные.
+    def host_values_of(host: str) -> dict:
         host_group = (
             entry_hosts
             if host in entry_hosts
@@ -1902,10 +3089,31 @@ def ensure_runtime_secret_material(production: Path, vault_password: Path) -> bo
             if host in exit_hosts
             else front_hosts
         )
-        host_values = host_group[host]
-        if not isinstance(host_values, dict):
-            host_values = {}
-            host_group[host] = host_values
+        values = host_group[host]
+        if not isinstance(values, dict):
+            values = {}
+            host_group[host] = values
+        return values
+
+    assigned_indices: dict[str, int] = {}
+    for host in active_hosts:
+        current_index = host_values_of(host).get("runtime_secrets_share_index")
+        if (
+            isinstance(current_index, int)
+            and 1 <= current_index < len(shares)
+            and current_index not in assigned_indices.values()
+        ):
+            assigned_indices[host] = current_index
+    free_indices = [
+        index for index in range(1, len(shares)) if index not in assigned_indices.values()
+    ]
+    for host in active_hosts:
+        if host not in assigned_indices:
+            assigned_indices[host] = free_indices.pop(0)
+
+    for host in active_hosts:
+        share_index = assigned_indices[host]
+        host_values = host_values_of(host)
         if host_values.get("runtime_secrets_share_index") != share_index:
             host_values["runtime_secrets_share_index"] = share_index
             changed = True
@@ -2133,19 +3341,23 @@ def ensure_admin_account_material(
                 "{{ vault_front_root_password_hash }}",
             )
         )
+    exit_group_hosts = children.get("exit", {}).get("hosts", {})
     for hosts, admin_hash, root_hash in host_mappings:
-        if not isinstance(hosts, dict) or len(hosts) != 1:
+        # Роль exit допускает второй сервер - резервный EXIT. Учётные записи у него
+        # те же, что у основного: рабочий вход и там и там только по ключу.
+        allowed_count = (1, 2) if hosts is exit_group_hosts else (1,)
+        if not isinstance(hosts, dict) or len(hosts) not in allowed_count:
             fail("Для миграции учётных записей требуется по одному хосту каждой активной роли")
-        values = next(iter(hosts.values()))
-        if not isinstance(values, dict):
-            fail("Некорректные host variables production inventory")
-        for key, value in (
-            ("security_admin_password_hash", admin_hash),
-            ("security_root_password_hash", root_hash),
-        ):
-            if values.get(key) != value:
-                values[key] = value
-                changed = True
+        for values in hosts.values():
+            if not isinstance(values, dict):
+                fail("Некорректные host variables production inventory")
+            for key, value in (
+                ("security_admin_password_hash", admin_hash),
+                ("security_root_password_hash", root_hash),
+            ):
+                if values.get(key) != value:
+                    values[key] = value
+                    changed = True
 
     if changed:
         yaml_write(all_path, all_vars)
@@ -2410,6 +3622,82 @@ def awg_quic_short_signature(size_bounds: tuple[int, int]) -> str:
     return f"<b 0x{first_byte:02x}><r {packet_size - 1}>"
 
 
+# Имена для I1 в форме ответа DNS: только крупные российские сервисы. Таких
+# имён нет в списках, по которым фильтр сверяет запросы.
+AWG_DNS_SIGNATURE_NAMES = (
+    "yandex.ru", "ya.ru", "mail.ru", "vk.com", "vk.ru", "ok.ru", "dzen.ru",
+    "rambler.ru", "ozon.ru", "wildberries.ru", "avito.ru", "kinopoisk.ru",
+    "rutube.ru", "gosuslugi.ru", "mos.ru", "sberbank.ru", "tbank.ru",
+    "alfabank.ru", "vtb.ru", "2gis.ru", "hh.ru", "rbc.ru", "ria.ru", "tass.ru",
+    "kp.ru", "gazeta.ru", "mts.ru", "megafon.ru", "beeline.ru", "rt.ru",
+    "pochta.ru", "rzd.ru", "aeroflot.ru", "cdek.ru", "dns-shop.ru", "mvideo.ru",
+    "citilink.ru", "lamoda.ru", "sportmaster.ru", "ivi.ru", "litres.ru",
+    "drom.ru", "auto.ru", "cian.ru", "tutu.ru", "pikabu.ru", "sports.ru",
+    "kaspersky.ru", "consultant.ru", "championat.com",
+)
+AWG_DNS_SIGNATURE_PREFIXES = ("www", "m", "api", "static", "cdn", "id", "img")
+# Первые октеты адресов в ответе: обычные маршрутизируемые сети европейского
+# реестра, без служебных и частных диапазонов.
+AWG_DNS_SIGNATURE_FIRST_OCTETS = (
+    5, 31, 37, 46, 62, 77, 78, 79, 80, 81, 82, 83, 84, 85, 87, 88, 89, 90, 91,
+    92, 93, 94, 95, 109, 176, 178, 185, 188, 193, 194, 195, 212, 213, 217,
+)
+AWG_DNS_SIGNATURE_MAX_SIZE = 96
+
+
+def awg_dns_response_signature() -> str:
+    """Создать I1 в форме ответа DNS с адресами российского сервиса.
+
+    Так выглядит I1 официального приложения AmneziaVPN: два случайных байта
+    номера запроса и ответ с одной записью A, всего 44 байта. Там он один на все
+    установки. Здесь имя, число записей, срок жизни и сеть адресов выбираются
+    при создании профиля, а номер запроса и последний октет каждого адреса
+    меняются при каждой отправке.
+
+    Пакет нужен межсерверному каналу вместо QUIC-подобного I1. Тот подходит под
+    правило, которым в 2022 году блокировали весь QUIC за границу: UDP, первый
+    пакет не короче 1001 байта, версия QUIC 1. Ответ DNS короче ста байт, а байты
+    на месте версии QUIC в нём никогда не равны 00000001 (второй из них - 0x81).
+    """
+    name = AWG_DNS_SIGNATURE_NAMES[secrets.randbelow(len(AWG_DNS_SIGNATURE_NAMES))]
+    if secrets.randbelow(2):
+        prefix = AWG_DNS_SIGNATURE_PREFIXES[secrets.randbelow(len(AWG_DNS_SIGNATURE_PREFIXES))]
+        name = f"{prefix}.{name}"
+    answers = random_between((1, 3))
+    question = b"".join(
+        bytes([len(label)]) + label.encode("ascii") for label in name.split(".")
+    ) + b"\x00\x00\x01\x00\x01"
+    # Флаги 0x8180: ответ рекурсивного резолвера без ошибки; один вопрос.
+    header = b"\x81\x80\x00\x01" + answers.to_bytes(2, "big") + b"\x00\x00\x00\x00"
+    ttl = random_between((20, 600)).to_bytes(4, "big")
+    network = bytes([
+        AWG_DNS_SIGNATURE_FIRST_OCTETS[secrets.randbelow(len(AWG_DNS_SIGNATURE_FIRST_OCTETS))],
+        secrets.randbelow(256),
+        secrets.randbelow(256),
+    ])
+    # Запись A: указатель на имя из вопроса, тип, класс, срок жизни, длина 4.
+    record = b"\xc0\x0c\x00\x01\x00\x01" + ttl + b"\x00\x04" + network
+    parts = ["<r 2>"]
+    fixed = header + question
+    for _ in range(answers):
+        parts.append(f"<b 0x{(fixed + record).hex()}><r 1>")
+        fixed = b""
+    signature = "".join(parts)
+    if awg_cps_signature_size(signature) > AWG_DNS_SIGNATURE_MAX_SIZE:
+        fail("Не удалось сформировать I1 в форме ответа DNS допустимого размера")
+    return signature
+
+
+def awg_signature_kind(signature: object) -> str:
+    """Вид I1 профиля: dns, quic или other (включая пустой)."""
+    text = str(signature or "")
+    if re.match(r"<r 2><b 0x8[15]800001", text):
+        return "dns"
+    if re.match(r"<b 0xc[0-3]00000001", text):
+        return "quic"
+    return "other"
+
+
 def awg_message_padding() -> tuple[int, int, int]:
     """Создать S1-S3 без совпадения размеров служебных сообщений AWG."""
     s1 = random_between((16, 64))
@@ -2476,7 +3764,8 @@ def awg_server_obfuscation() -> dict[str, object]:
         "h2": header_ranges[1],
         "h3": header_ranges[2],
         "h4": header_ranges[3],
-        "i1": awg_quic_initial_signature(random_between((1200, 1252))),
+        # Ответ DNS, а не QUIC-подобный пакет: см. awg_dns_response_signature.
+        "i1": awg_dns_response_signature(),
         "i2": awg_quic_short_signature(awg_short_signature_size_bounds("i2")),
         "i3": awg_quic_short_signature(awg_short_signature_size_bounds("i3")),
         "i4": awg_quic_short_signature(awg_short_signature_size_bounds("i4")),
@@ -2512,6 +3801,36 @@ def awg_legacy_server_obfuscation() -> dict[str, object]:
     return result
 
 
+AWG_HEADER_KEYS = ("h1", "h2", "h3", "h4")
+
+
+def awg_single_headers() -> dict[str, int]:
+    """Четыре разных одиночных значения H1-H4 для профиля с HeaderProtectionKey.
+
+    Диапазоны здесь вредны. При RandomTrailers приёмник (и модуль ядра, и
+    amneziawg-go) принимает за сообщение рукопожатия любой пакет не короче
+    ожидаемого и сверяет четыре байта по смещению S1, S2, S3 с диапазонами H1,
+    H2, H3. У пакета данных эти байты случайны, поэтому он отбрасывается с
+    вероятностью (|H1| + |H2| + |H3|) / 2^32: при диапазонах шириной в десятки
+    миллионов это около 3% пакетов в каждую сторону (измерено на amneziawg-go).
+    С одиночными значениями вероятность - три из 2^32.
+
+    Маскировку диапазон при этом не усиливает: с HeaderProtectionKey весь
+    заголовок шифруется потоком с отдельной затравкой в каждом пакете, и поле
+    типа на проводе случайно при любой ширине диапазона. Значения 1-4 не
+    выдаются: это номера сообщений обычного WireGuard.
+    """
+    values = secrets.SystemRandom().sample(range(5, 2_147_483_648), 4)
+    return dict(zip(AWG_HEADER_KEYS, values))
+
+
+def awg_headers_are_single(profile: object) -> bool:
+    """Все H1-H4 профиля - одиночные значения, а не диапазоны."""
+    return isinstance(profile, dict) and all(
+        re.fullmatch(r"[0-9]+", str(profile.get(key, ""))) for key in AWG_HEADER_KEYS
+    )
+
+
 def awg_mobile_awg3_obfuscation() -> dict[str, object]:
     """Создать полный профиль маскировки mobile/AWG3+ для AWG 3.1."""
     result = awg_server_obfuscation()
@@ -2519,6 +3838,7 @@ def awg_mobile_awg3_obfuscation() -> dict[str, object]:
         "jc": random_between((3, 7)),
         "jmin": random_between((6, 14)),
         "jmax": random_between((35, 70)),
+        **awg_single_headers(),
     })
     validate_awg_obfuscation(result)
     if any(int(result[key]) < 12 for key in ("s1", "s2", "s3", "s4")):
@@ -2555,12 +3875,8 @@ def awg3_transit_obfuscation() -> dict[str, object]:
     (в отличие от KeeneticOS/mobile), а сами эти поля - junk и
     handshake-смежные пакеты, а не поле, применяемое к каждому
     транспортному пакету, поэтому увеличение почти не стоит пропускной
-    способности (см. docs/awg3.md). I1 не переопределяется - у него уже
-    нет своего "потолка на профиль", он и так тянется к общему защитному
-    пределу `+28 <= 1280` в `validate_awg_obfuscation` (используется её
-    MTU-независимый дефолт, а не фактический согласованный MTU канала -
-    профиль должен оставаться безопасным даже при самом низком допустимом
-    MTU), поэтому отдельное значение для transit не добавило бы запаса.
+    способности (см. docs/awg3.md). I1 наследуется от общего профиля: короткий
+    пакет в форме ответа DNS, см. awg_dns_response_signature.
     """
     result = awg_server_obfuscation()
     result.update({
@@ -2579,9 +3895,332 @@ def awg3_transit_obfuscation() -> dict[str, object]:
         "i5": awg_quic_short_signature(
             (random_between((25, 40)), random_between((160, 220)))
         ),
+        # Канал всегда идёт с HeaderProtectionKey: диапазоны H ему не нужны.
+        **awg_single_headers(),
     })
     validate_awg_obfuscation(result)
     return result
+
+
+# Маскировка размеров пакетов: значения, с которыми её выпускает официальное
+# приложение AmneziaVPN. Дополнение задаётся вместе с хвостами намеренно: при
+# ненулевом дополнении пакеты данных получают только его (10-100 байт), а хвосты
+# достаются сообщениям рукопожатия. Хвосты без дополнения растягивают каждый
+# пакет данных до случайного размера и увеличивают трафик малых пакетов в 2-4 раза.
+SIZE_MASKING_PADDING = "10-100"
+SIZE_MASKING_TRANSIT_VALUES = {
+    "awg3_content_padding_addition": SIZE_MASKING_PADDING,
+    "awg3_random_trailers": True,
+    "awg3_disable_cookies": True,
+}
+SIZE_MASKING_MOBILE_VALUES = {
+    "awg3_mobile_content_padding_addition": SIZE_MASKING_PADDING,
+    "awg3_mobile_random_trailers": True,
+    "awg3_mobile_disable_cookies": True,
+}
+SIZE_MASKING_ENTRY_TRANSIT_KEYS = ("entry_awg1_obfuscation", "awg3_transit_obfuscation")
+SIZE_MASKING_EXIT_TRANSIT_KEYS = ("exit_awg_obfuscation", "awg3_transit_obfuscation")
+
+
+def awg_profile_with_single_headers(profile: dict, headers: dict[str, int]) -> dict:
+    """Тот же профиль с одиночными H1-H4; остальные поля не меняются."""
+    result = {**profile, **headers}
+    validate_awg_obfuscation(result)
+    return result
+
+
+def size_masking_state(production: Path) -> dict[str, bool]:
+    """Что из маскировки размеров включено в inventory: канал до EXIT и mobile."""
+    all_vars = load_yaml(production / "group_vars" / "all" / "main.yml")
+    entry_vars = load_yaml(production / "group_vars" / "entry.yml")
+    return {
+        "transit": bool(all_vars.get("awg3_random_trailers", False)),
+        "mobile": bool(entry_vars.get("awg3_mobile_random_trailers", False)),
+    }
+
+
+def set_size_masking(production: Path, enabled: bool) -> bool:
+    """Включить или выключить маскировку размеров пакетов AmneziaWG 3.1.
+
+    Касается только профилей с HeaderProtectionKey: канала ENTRY-EXIT (оба EXIT)
+    и клиентского mobile/AWG3+. При включении их H1-H4 заменяются одиночными
+    значениями: с прежними диапазонами хвосты давали около 3% потерь (см.
+    awg_single_headers). Остальные поля профилей, ключи и клиенты обычного
+    AmneziaWG и KeeneticOS не меняются. Хвосты обязаны совпадать на обеих
+    сторонах, поэтому клиентов mobile/AWG3+ после команды выпускают заново.
+    """
+    all_path = production / "group_vars" / "all" / "main.yml"
+    entry_path = production / "group_vars" / "entry.yml"
+    exit_path = production / "group_vars" / "exit.yml"
+    hosts_path = production / "hosts.yml"
+    if not all(path.is_file() for path in (all_path, entry_path, exit_path, hosts_path)):
+        fail("Для настройки маскировки размеров нужен production inventory")
+    all_vars, entry_vars, exit_vars = load_yaml(all_path), load_yaml(entry_path), load_yaml(exit_path)
+    hosts_document = load_yaml(hosts_path)
+    has_mobile = isinstance(entry_vars.get("entry_mobile_awg_obfuscation"), dict)
+    mobile_in_use = has_mobile and bool(entry_vars.get("entry_mobile_client_enabled", False))
+    state = size_masking_state(production)
+    active = state["transit"] and (state["mobile"] or not has_mobile)
+    if enabled and active:
+        print("Маскировка размеров пакетов уже включена.")
+        return False
+    if not enabled and not state["transit"] and not state["mobile"]:
+        print("Маскировка размеров пакетов уже выключена.")
+        return False
+
+    lines = (
+        [
+            "Канал ENTRY-EXIT и профиль mobile/AWG3+ получат дополнение размера",
+            f"пакетов ({SIZE_MASKING_PADDING} байт), случайные хвосты служебных сообщений и",
+            "молчание в ответ на повторённые рукопожатия. H1-H4 этих профилей станут",
+            "одиночными значениями: с диапазонами хвосты давали около 3% потерь.",
+        ]
+        if enabled
+        else [
+            "Канал ENTRY-EXIT и профиль mobile/AWG3+ вернутся к пакетам без",
+            "дополнения размера и хвостов. H1-H4 остаются как есть.",
+        ]
+    )
+    lines.append("Во время обновления зарубежный трафик прервётся на несколько минут.")
+    if mobile_in_use:
+        lines.append("Клиентов mobile/AWG3+ после обновления нужно выпустить заново.")
+    lines.append("Клиенты обычного AmneziaWG, KeeneticOS и VLESS не затрагиваются.")
+    ui_panel("МАСКИРОВКА РАЗМЕРОВ ПАКЕТОВ AMNEZIAWG", lines, "cyan")
+    if not prompt_bool("Продолжить", False):
+        fail("Маскировка размеров пакетов не изменена")
+
+    if not enabled:
+        for key, value in SIZE_MASKING_TRANSIT_VALUES.items():
+            all_vars[key] = "0" if isinstance(value, str) else False
+        if has_mobile:
+            for key, value in SIZE_MASKING_MOBILE_VALUES.items():
+                entry_vars[key] = "0" if isinstance(value, str) else False
+        yaml_write(all_path, all_vars)
+        yaml_write(entry_path, entry_vars)
+        print("Production inventory обновлён: маскировка размеров пакетов выключена.")
+        return True
+
+    # Канал до основного EXIT: одни и те же H на обеих сторонах.
+    entry_keys = [key for key in SIZE_MASKING_ENTRY_TRANSIT_KEYS if isinstance(entry_vars.get(key), dict)]
+    exit_keys = [key for key in SIZE_MASKING_EXIT_TRANSIT_KEYS if isinstance(exit_vars.get(key), dict)]
+    if not entry_keys or not exit_keys:
+        fail("В inventory нет профиля канала ENTRY-EXIT: маскировку размеров включить нельзя")
+    headers = awg_single_headers()
+    for key in entry_keys:
+        entry_vars[key] = awg_profile_with_single_headers(entry_vars[key], headers)
+    for key in exit_keys:
+        exit_vars[key] = awg_profile_with_single_headers(exit_vars[key], headers)
+
+    # Канал до резервного EXIT: свой набор H, тоже общий для двух сторон.
+    if standby_exit_configured(hosts_document):
+        standby = hosts_document["all"]["children"]["exit"]["hosts"][STANDBY_EXIT_HOST]
+        if not isinstance(standby, dict) or not isinstance(standby.get("exit_awg_obfuscation"), dict) \
+                or not isinstance(entry_vars.get("entry_standby_exit_obfuscation"), dict):
+            fail("В inventory нет профиля канала до резервного EXIT: выполните kalimera-deploy --resume")
+        standby_headers = awg_single_headers()
+        for key in SIZE_MASKING_EXIT_TRANSIT_KEYS:
+            if isinstance(standby.get(key), dict):
+                standby[key] = awg_profile_with_single_headers(standby[key], standby_headers)
+        entry_vars["entry_standby_exit_obfuscation"] = awg_profile_with_single_headers(
+            entry_vars["entry_standby_exit_obfuscation"], standby_headers
+        )
+
+    if has_mobile:
+        entry_vars["entry_mobile_awg_obfuscation"] = awg_profile_with_single_headers(
+            entry_vars["entry_mobile_awg_obfuscation"], awg_single_headers()
+        )
+        entry_vars.update(SIZE_MASKING_MOBILE_VALUES)
+    all_vars.update(SIZE_MASKING_TRANSIT_VALUES)
+
+    yaml_write(hosts_path, hosts_document)
+    yaml_write(exit_path, exit_vars)
+    yaml_write(entry_path, entry_vars)
+    yaml_write(all_path, all_vars)
+    print("Production inventory обновлён: маскировка размеров пакетов включена.")
+    return True
+
+
+def awg_signature(kind: str) -> str:
+    """Новый I1 заданного вида: dns или quic."""
+    if kind == "dns":
+        return awg_dns_response_signature()
+    if kind == "quic":
+        return awg_quic_initial_signature(random_between((1200, 1252)))
+    fail(f"Неизвестный вид I1: {kind}")
+
+
+# Клиентские профили с I1. У профиля KeeneticOS до 5.1 пакетов I1-I5 нет.
+SIGNATURE_CLIENT_KEYS = {
+    "clients": "entry_awg0_obfuscation",
+    "mobile": "entry_mobile_awg_obfuscation",
+}
+
+
+def awg_profile_with_signature(profile: dict, signature: str) -> dict:
+    """Тот же профиль с другим I1; остальные поля не меняются."""
+    result = {**profile, "i1": signature}
+    validate_awg_obfuscation(result)
+    return result
+
+
+def signature_state(production: Path) -> dict[str, str]:
+    """Вид I1 по inventory: пути до EXIT (primary, standby) и клиентские профили.
+
+    Профиль без I1 в состояние не входит: у него нечего менять.
+    """
+    entry_vars = load_yaml(production / "group_vars" / "entry.yml")
+    state: dict[str, str] = {}
+    for key in SIZE_MASKING_ENTRY_TRANSIT_KEYS:
+        if isinstance(entry_vars.get(key), dict):
+            state["primary"] = awg_signature_kind(entry_vars[key].get("i1"))
+            break
+    if isinstance(entry_vars.get("entry_standby_exit_obfuscation"), dict):
+        state["standby"] = awg_signature_kind(entry_vars["entry_standby_exit_obfuscation"].get("i1"))
+    for name, key in SIGNATURE_CLIENT_KEYS.items():
+        profile = entry_vars.get(key)
+        if isinstance(profile, dict) and str(profile.get("i1") or ""):
+            state[name] = awg_signature_kind(profile["i1"])
+    return state
+
+
+def set_dns_signature(production: Path, dns: bool) -> bool:
+    """Сменить вид I1 во всех профилях: ответ DNS или QUIC-подобный пакет.
+
+    I1 - пакет-приманка перед каждым рукопожатием. Его формирует отправитель, а
+    приёмник отбрасывает. Поэтому остальные поля профилей и ключи не меняются,
+    стороны не обязаны получить новый I1 одновременно, а выданные клиентские
+    конфиги продолжают работать: устройство переходит на новый I1, когда на нём
+    заменяют конфиг. Меняются канал до каждого EXIT и клиентские профили
+    обычного AmneziaWG/KeeneticOS 5.1 и mobile/AWG3+. Профиль, у которого I1 уже
+    нужного вида, не трогается.
+    """
+    entry_path = production / "group_vars" / "entry.yml"
+    exit_path = production / "group_vars" / "exit.yml"
+    hosts_path = production / "hosts.yml"
+    if not all(path.is_file() for path in (entry_path, exit_path, hosts_path)):
+        fail("Для смены I1 нужен production inventory")
+    entry_vars, exit_vars = load_yaml(entry_path), load_yaml(exit_path)
+    hosts_document = load_yaml(hosts_path)
+    kind = "dns" if dns else "quic"
+    title = "ответ DNS" if dns else "QUIC-подобный пакет"
+
+    entry_keys = [key for key in SIZE_MASKING_ENTRY_TRANSIT_KEYS if isinstance(entry_vars.get(key), dict)]
+    exit_keys = [key for key in SIZE_MASKING_EXIT_TRANSIT_KEYS if isinstance(exit_vars.get(key), dict)]
+    if not entry_keys or not exit_keys:
+        fail("В inventory нет профиля канала ENTRY-EXIT: I1 сменить нельзя")
+    standby = None
+    if standby_exit_configured(hosts_document):
+        standby = hosts_document["all"]["children"]["exit"]["hosts"][STANDBY_EXIT_HOST]
+        if not isinstance(standby, dict) or not isinstance(standby.get("exit_awg_obfuscation"), dict) \
+                or not isinstance(entry_vars.get("entry_standby_exit_obfuscation"), dict):
+            fail("В inventory нет профиля канала до резервного EXIT: выполните kalimera-deploy --resume")
+
+    state = signature_state(production)
+    pending = {name for name, value in state.items() if value != kind}
+    if not pending:
+        print(f"I1 всех профилей уже имеет вид «{title}».")
+        return False
+    transit_pending = bool(pending & {"primary", "standby"})
+    clients_pending = bool(pending & set(SIGNATURE_CLIENT_KEYS))
+
+    lines = (
+        [
+            "Первый пакет перед рукопожатием станет коротким пакетом в форме ответа",
+            "DNS. Прежний пакет в форме QUIC версии 1 длиннее 1200 байт: на канале",
+            "до EXIT он подходит под правило, которым в 2022 году блокировали весь",
+            "QUIC за границу, а фильтр, который расшифровывает QUIC, отличает его от",
+            "настоящего.",
+        ]
+        if dns
+        else [
+            "Первый пакет перед рукопожатием снова станет пакетом в форме QUIC",
+            "версии 1 длиной 1200-1252 байта.",
+        ]
+    )
+    lines.append("Остальные поля профилей и ключи не меняются.")
+    if transit_pending:
+        lines.append("Туннель до EXIT перезапустится, зарубежный трафик на это время прервётся.")
+    if clients_pending:
+        lines.extend([
+            "Клиентские интерфейсы перезапустятся, клиенты подключатся заново сами.",
+            "Выданные конфиги продолжают работать. Чтобы устройство перешло на новый",
+            "первый пакет, выдайте его конфиг заново: vpn-user export ИМЯ.",
+        ])
+    lines.append("VLESS не затрагивается.")
+    ui_panel("ПЕРВЫЙ ПАКЕТ ПЕРЕД РУКОПОЖАТИЕМ", lines, "cyan")
+    if not prompt_bool("Продолжить", False):
+        fail("I1 не изменён")
+
+    # Обе стороны канала получают один I1: профиль в inventory общий.
+    if "primary" in pending:
+        primary_signature = awg_signature(kind)
+        for key in entry_keys:
+            entry_vars[key] = awg_profile_with_signature(entry_vars[key], primary_signature)
+        for key in exit_keys:
+            exit_vars[key] = awg_profile_with_signature(exit_vars[key], primary_signature)
+    if standby is not None and "standby" in pending:
+        standby_signature = awg_signature(kind)
+        for key in SIZE_MASKING_EXIT_TRANSIT_KEYS:
+            if isinstance(standby.get(key), dict):
+                standby[key] = awg_profile_with_signature(standby[key], standby_signature)
+        entry_vars["entry_standby_exit_obfuscation"] = awg_profile_with_signature(
+            entry_vars["entry_standby_exit_obfuscation"], standby_signature
+        )
+    for name, key in SIGNATURE_CLIENT_KEYS.items():
+        if name in pending:
+            entry_vars[key] = awg_profile_with_signature(entry_vars[key], awg_signature(kind))
+
+    yaml_write(hosts_path, hosts_document)
+    yaml_write(exit_path, exit_vars)
+    yaml_write(entry_path, entry_vars)
+    print(f"Production inventory обновлён: I1 - {title}.")
+    return True
+
+
+def client_config_signature_profile(text: str) -> str | None:
+    """К какому клиентскому профилю относится сохранённый конфиг.
+
+    Отличие видно по самим полям: у mobile/AWG3+ есть ключ защиты заголовка, у
+    профиля KeeneticOS до 5.1 нет S3 и пакетов I1-I5.
+    """
+    if "HeaderProtectionKey" in text:
+        return SIGNATURE_CLIENT_KEYS["mobile"]
+    if "S3 = " not in text:
+        return None
+    return SIGNATURE_CLIENT_KEYS["clients"]
+
+
+def update_saved_client_configs_signature(clients_dir: Path, entry_vars: dict) -> None:
+    """Привести I1-I5 сохранённых клиентских конфигов к текущему профилю сервера.
+
+    Эти пакеты формирует клиент и сервер их не сверяет, поэтому конфиг с
+    прежними продолжает работать. Но выданный заново конфиг должен нести те
+    пакеты, которые сейчас задаёт профиль: иначе смена I1 не дошла бы до
+    клиента, чей конфиг хранится на управляющем узле.
+    """
+    if not clients_dir.is_dir():
+        return
+    for config in clients_dir.glob("*.conf"):
+        text = config.read_text(encoding="utf-8")
+        profile = entry_vars.get(client_config_signature_profile(text) or "")
+        if not isinstance(profile, dict):
+            continue
+        lines = text.splitlines()
+        changed = False
+        for index, line in enumerate(lines):
+            match = re.match(r"^(I[1-5])\s*=\s*(.*)$", line)
+            if match is None:
+                continue
+            current = str(profile.get(match.group(1).lower()) or "")
+            if current and current != match.group(2):
+                lines[index] = f"{match.group(1)} = {current}"
+                changed = True
+        if not changed:
+            continue
+        temporary = config.with_name(f".{config.name}.{secrets.token_hex(8)}.tmp")
+        secure_write(temporary, ("\n".join(lines) + "\n").encode())
+        os.replace(temporary, config)
+        config.chmod(0o600)
 
 
 def awg_client_obfuscation(
@@ -2810,6 +4449,65 @@ def prepare_amneziawg_update(production: Path) -> None:
     variables["awg_package_version_mode"] = "candidate"
     variables.pop("awg_package_versions", None)
     yaml_write(all_vars_path, variables)
+
+
+SING_BOX_COMPONENT_KEYS = ("entry_sing_box_version", "entry_sing_box_packages")
+_PLAIN_VERSION_RE = re.compile(r"^\d+(?:\.\d+){1,3}$")
+
+
+def sing_box_manifest(repo: Path) -> dict[str, object]:
+    """Версия и пакеты sing-box, проверенные в этом выпуске KalimeraWG."""
+    stable = load_yaml(repo / "inventory" / "example" / "group_vars" / "entry.yml")
+    for key in SING_BOX_COMPONENT_KEYS:
+        if key not in stable:
+            fail(f"Проверенный manifest компонентов не содержит {key}")
+    version = str(stable["entry_sing_box_version"])
+    if not _PLAIN_VERSION_RE.match(version):
+        fail(f"Проверенный manifest содержит неподходящую версию sing-box: {version}")
+    return {key: stable[key] for key in SING_BOX_COMPONENT_KEYS}
+
+
+def pending_sing_box_update(repo: Path, production: Path) -> dict[str, object] | None:
+    """Версия sing-box этого выпуска, если она новее закреплённой на каскаде.
+
+    В отличие от Xray-core версия берётся не с GitHub, а из выпуска KalimeraWG:
+    новая ветка sing-box меняет поведение конфигурации, и ставится только та,
+    с которой шаблоны проекта проверены. Версию новее проверенной, которую
+    владелец закрепил сам, команда не понижает.
+    """
+    entry_path = production / "group_vars" / "entry.yml"
+    if not entry_path.is_file():
+        fail("Для обновления sing-box нужен production inventory")
+    current = str(load_yaml(entry_path).get("entry_sing_box_version") or "")
+    manifest = sing_box_manifest(repo)
+    target = str(manifest["entry_sing_box_version"])
+    if _PLAIN_VERSION_RE.match(current) and _version_key(current) >= _version_key(target):
+        return None
+    return {**manifest, "previous_version": current or "не задана"}
+
+
+def apply_sing_box_release(production: Path, release: dict[str, object]) -> None:
+    """Закрепить версию sing-box в inventory; профили и ключи не меняются."""
+    entry_path = production / "group_vars" / "entry.yml"
+    entry_vars = load_yaml(entry_path)
+    for key in SING_BOX_COMPONENT_KEYS:
+        entry_vars[key] = release[key]
+    yaml_write(entry_path, entry_vars)
+
+
+def sing_box_update_notice(repo: Path, production: Path) -> str:
+    """Строка для владельца, когда выпуск проверен с более новым sing-box."""
+    try:
+        pending = pending_sing_box_update(repo, production)
+    except SystemExit:
+        return ""
+    if pending is None:
+        return ""
+    return (
+        f"В этом выпуске проверен sing-box {pending['entry_sing_box_version']}, на каскаде "
+        f"закреплён {pending['previous_version']}. Обновить с проверкой и откатом: "
+        "kalimera-deploy --resume --update-sing-box"
+    )
 
 
 XRAY_RELEASES_API = "https://api.github.com/repos/XTLS/Xray-core/releases/latest"
@@ -3610,7 +5308,7 @@ def show_deployment_summary(production: Path) -> None:
             "Маршруты:   ru-domain · se-domain · entry-domain · ru-direct-ports",
             "Прокси/DNS: ru-proxy · ru-proxy-set · proxy-domain · proxy-address · dot-switch · doh-switch",
             "Система:    maintenance · update-all · f2b-reset",
-            "Обновления: kalimera-updates · --update-amneziawg · --update-xray",
+            "Обновления: kalimera-updates · --update-amneziawg · --update-xray · --update-sing-box",
         ],
         "blue",
     )
@@ -3788,7 +5486,21 @@ def cascade_reboot_plan(hosts_document: dict) -> list[str]:
     неё проверку выполняет отдельный юнит systemd.
     """
     children = hosts_document["all"]["children"]
-    order = [group for group in ("front", "exit") if (children.get(group) or {}).get("hosts")]
+    order: list[str] = []
+    if (children.get("front") or {}).get("hosts"):
+        order.append("front")
+    exit_hosts = (children.get("exit") or {}).get("hosts") or {}
+    if len(exit_hosts) > 1:
+        # С резервным EXIT серверы группы перезагружаются по одному: сначала
+        # резервный, затем основной. Пока один из них загружается, зарубежный
+        # трафик идёт через другой.
+        standby = [
+            name for name, values in exit_hosts.items()
+            if isinstance(values, dict) and values.get("exit_standby")
+        ]
+        order.extend(standby + [name for name in exit_hosts if name not in standby])
+    elif exit_hosts:
+        order.append("exit")
     return [*order, "entry"]
 
 
@@ -4080,7 +5792,14 @@ WEEKLY_TIMER = "kalimera-weekly.timer"
 DEFAULT_AUTO_REBOOT_INTERVAL_DAYS = 6
 GUARD_WAIT_ATTEMPTS = 20
 GUARD_WAIT_SECONDS = 120
-SERVER_NAMES = {"entry": "ENTRY", "exit": "EXIT", "front": "FRONT"}
+SERVER_NAMES = {
+    "entry": "ENTRY",
+    "exit": "EXIT",
+    "front": "FRONT",
+    # С резервным EXIT серверы группы exit перезагружаются по именам хостов.
+    "exit-managed": "EXIT",
+    "exit-standby-managed": "EXIT резервный",
+}
 
 
 class GuardReport(NamedTuple):
@@ -5047,6 +6766,45 @@ def main() -> None:
         ),
     )
     parser.add_argument(
+        "--enable-standby-exit",
+        action="store_true",
+        help=(
+            "при --resume подключить резервный EXIT: второй зарубежный сервер, на который "
+            "ENTRY сам переводит трафик при отказе основного; интерактивно запросит "
+            "данные подключения, клиентские конфиги не меняются"
+        ),
+    )
+    parser.add_argument(
+        "--disable-standby-exit",
+        action="store_true",
+        help=(
+            "при --resume отключить резервный EXIT: каскад возвращается к одному "
+            "зарубежному серверу; сам отключённый сервер не изменяется"
+        ),
+    )
+    parser.add_argument(
+        "--replace-exit",
+        action="store_true",
+        help=(
+            "при --resume заменить основной EXIT новым сервером, например когда адрес "
+            "прежнего заблокирован: новые ключи туннеля, клиентские конфиги не меняются; "
+            "при подключённом резервном EXIT трафик всё это время идёт через него"
+        ),
+    )
+    parser.add_argument(
+        "--enable-fallback-transport",
+        action="store_true",
+        help=(
+            "при --resume включить запасной транспорт туннеля ENTRY - EXIT (TLS по TCP): "
+            "спросит имя для каждого EXIT; одновременно открыт один транспорт"
+        ),
+    )
+    parser.add_argument(
+        "--disable-fallback-transport",
+        action="store_true",
+        help="при --resume выключить запасной транспорт туннеля ENTRY - EXIT",
+    )
+    parser.add_argument(
         "--enable-ru-proxy",
         action="store_true",
         help=(
@@ -5068,6 +6826,73 @@ def main() -> None:
         "--disable-telegram",
         action="store_true",
         help="при --resume выключить Telegram-уведомления и удалить токен из Vault",
+    )
+    parser.add_argument(
+        "--enable-dns-via-exit",
+        action="store_true",
+        help=(
+            "при --resume разрешать зарубежные имена резолвером EXIT внутри туннеля: с "
+            "ENTRY наружу не уходит ни одного запроса DNS о зарубежных узлах"
+        ),
+    )
+    parser.add_argument(
+        "--disable-dns-via-exit",
+        action="store_true",
+        help="при --resume вернуть зарубежные имена на серверы DoT, запросы идут с ENTRY",
+    )
+    parser.add_argument(
+        "--enable-loss-switch",
+        action="store_true",
+        help=(
+            "при --resume уводить трафик с пути до EXIT, который отвечает, но устойчиво "
+            "теряет пакеты, если другой путь чист; нужен резервный EXIT"
+        ),
+    )
+    parser.add_argument(
+        "--disable-loss-switch",
+        action="store_true",
+        help="при --resume менять путь до EXIT, только когда он перестал отвечать",
+    )
+    parser.add_argument(
+        "--enable-size-masking",
+        action="store_true",
+        help=(
+            "при --resume включить маскировку размеров пакетов AmneziaWG 3.1 на канале "
+            "ENTRY-EXIT и в профиле mobile/AWG3+; клиентов mobile/AWG3+ после этого "
+            "выпускают заново"
+        ),
+    )
+    parser.add_argument(
+        "--disable-size-masking",
+        action="store_true",
+        help="при --resume выключить маскировку размеров пакетов AmneziaWG 3.1",
+    )
+    parser.add_argument(
+        "--enable-dns-signature",
+        action="store_true",
+        help=(
+            "при --resume заменить первый пакет I1 коротким пакетом в форме ответа DNS "
+            "на канале ENTRY-EXIT и в клиентских профилях; ключи не меняются, выданные "
+            "клиентские конфиги продолжают работать"
+        ),
+    )
+    parser.add_argument(
+        "--disable-dns-signature",
+        action="store_true",
+        help="при --resume вернуть QUIC-подобный I1 на канал ENTRY-EXIT и в клиентские профили",
+    )
+    parser.add_argument(
+        "--enable-front-site",
+        action="store_true",
+        help=(
+            "при --resume разместить в корне FRONT сайт вместо ответа 404: домен отвечает "
+            "как обычный сайт, VLESS и клиентские профили не меняются"
+        ),
+    )
+    parser.add_argument(
+        "--disable-front-site",
+        action="store_true",
+        help="при --resume убрать сайт из корня FRONT: на всё, кроме пути VLESS, ответ 404",
     )
     parser.add_argument(
         "--replace-front",
@@ -5106,6 +6931,15 @@ def main() -> None:
         help=(
             "при --resume установить на FRONT последний стабильный выпуск "
             "Xray-core с проверкой через CDN и автоматическим откатом"
+        ),
+    )
+    parser.add_argument(
+        "--update-sing-box",
+        action="store_true",
+        help=(
+            "при --resume установить версию sing-box, проверенную в этом выпуске "
+            "KalimeraWG, на ENTRY и на EXIT с запасным транспортом; при ошибке "
+            "проверки возвращается прежняя, клиентские конфиги не меняются"
         ),
     )
     parser.add_argument(
@@ -5184,6 +7018,7 @@ def main() -> None:
             ("--update-components", args.update_components),
             ("--update-amneziawg", args.update_amneziawg),
             ("--update-xray", args.update_xray),
+            ("--update-sing-box", args.update_sing_box),
             ("--rotate-front-disguise", args.rotate_front_disguise),
         )
         if value
@@ -5192,7 +7027,12 @@ def main() -> None:
         parser.error(f"{update_flags[0]} используется только вместе с --resume")
     if len(update_flags) > 1:
         parser.error("выберите только одно обновление за запуск")
-    if (args.update_amneziawg or args.update_xray or args.rotate_front_disguise) and any(
+    if (
+        args.update_amneziawg
+        or args.update_xray
+        or args.update_sing_box
+        or args.rotate_front_disguise
+    ) and any(
         (
             args.enable_front,
             args.replace_front,
@@ -5208,11 +7048,19 @@ def main() -> None:
             ("--disable-ru-proxy", args.disable_ru_proxy),
             ("--enable-telegram", args.enable_telegram),
             ("--disable-telegram", args.disable_telegram),
+            ("--enable-dns-via-exit", args.enable_dns_via_exit),
+            ("--disable-dns-via-exit", args.disable_dns_via_exit),
+            ("--enable-loss-switch", args.enable_loss_switch),
+            ("--disable-loss-switch", args.disable_loss_switch),
         )
         if value
     ]
     if feature_flags and not args.resume:
         parser.error(f"{feature_flags[0]} используется только вместе с --resume")
+    if args.enable_dns_via_exit and args.disable_dns_via_exit:
+        parser.error("--enable-dns-via-exit и --disable-dns-via-exit нельзя указывать вместе")
+    if args.enable_loss_switch and args.disable_loss_switch:
+        parser.error("--enable-loss-switch и --disable-loss-switch нельзя указывать вместе")
     if args.enable_ru_proxy and args.disable_ru_proxy:
         parser.error("--enable-ru-proxy и --disable-ru-proxy нельзя указывать вместе")
     if args.enable_telegram and args.disable_telegram:
@@ -5321,6 +7169,44 @@ def main() -> None:
         or args.rollback_front_replacement
     ):
         parser.error("команды обслуживания нельзя объединять с другими режимами deploy")
+    # Команды, которые спрашивают данные или подтверждение: каждая выполняется
+    # отдельным запуском.
+    exclusive_flags = [
+        name
+        for name, value in (
+            ("--enable-standby-exit", args.enable_standby_exit),
+            ("--disable-standby-exit", args.disable_standby_exit),
+            ("--replace-exit", args.replace_exit),
+            ("--enable-fallback-transport", args.enable_fallback_transport),
+            ("--disable-fallback-transport", args.disable_fallback_transport),
+            ("--enable-front-site", args.enable_front_site),
+            ("--disable-front-site", args.disable_front_site),
+            ("--enable-size-masking", args.enable_size_masking),
+            ("--disable-size-masking", args.disable_size_masking),
+            ("--enable-dns-signature", args.enable_dns_signature),
+            ("--disable-dns-signature", args.disable_dns_signature),
+        )
+        if value
+    ]
+    if exclusive_flags and (
+        not args.resume
+        or len(exclusive_flags) > 1
+        or any(service_commands)
+        or args.summary
+        or args.terminal_only
+        or args.restore_entry
+        or update_flags
+        or feature_flags
+        or args.enable_mobile
+        or args.enable_front
+        or args.replace_front
+        or args.commit_front_replacement
+        or args.rollback_front_replacement
+    ):
+        parser.error(
+            f"{exclusive_flags[0]} выполняется отдельным запуском: "
+            f"kalimera-deploy --resume {exclusive_flags[0]}"
+        )
     if any(service_commands) and not (production / "hosts.yml").is_file():
         fail("Не найден production inventory; сначала выполните установку")
     if args.maintenance_show:
@@ -5386,6 +7272,7 @@ def main() -> None:
         if not all_vars_path.is_file():
             fail("Не найдены групповые переменные production inventory")
         migrate_production_inventory(production)
+        repair_standby_exit_inventory(production)
         drop_stale_xray_override(repo, production)
         if args.update_components or args.update_amneziawg:
             require_amneziawg_ppa(repo)
@@ -5401,6 +7288,21 @@ def main() -> None:
             print(
                 f"Будет установлен Xray-core {xray_release['front_xray_version']} "
                 f"вместо {xray_release['previous_version']}."
+            )
+        sing_box_release: dict[str, object] | None = None
+        if args.update_sing_box:
+            sing_box_release = pending_sing_box_update(repo, production)
+            if sing_box_release is None:
+                print(
+                    "sing-box на каскаде уже той версии, что проверена в этом выпуске "
+                    "KalimeraWG; обновлять нечего."
+                )
+                return
+            print(
+                f"Будет установлен sing-box {sing_box_release['entry_sing_box_version']} "
+                f"вместо {sing_box_release['previous_version']}: на ENTRY и на каждом EXIT "
+                "с запасным транспортом. Службы RU-прокси, VLESS и действующего запасного "
+                "транспорта перезапустятся."
             )
         if args.rotate_front_disguise:
             if not (production / "group_vars" / "front.yml").is_file():
@@ -5419,6 +7321,28 @@ def main() -> None:
             rollback_front_replacement(production)
         if args.enable_front:
             enable_front_profile(production, vault_password)
+        if args.enable_standby_exit:
+            enable_standby_exit(production, vault_password)
+        if args.disable_standby_exit:
+            disable_standby_exit(production, vault_password)
+        if args.replace_exit:
+            replace_exit(production, vault_password)
+        if args.enable_fallback_transport:
+            enable_fallback_transport(production, vault_password)
+        if args.disable_fallback_transport:
+            disable_fallback_transport(production, vault_password)
+        if args.enable_front_site:
+            enable_front_site(production)
+        if args.disable_front_site:
+            disable_front_site(production)
+        if args.enable_size_masking:
+            set_size_masking(production, True)
+        if args.disable_size_masking:
+            set_size_masking(production, False)
+        if args.enable_dns_signature:
+            set_dns_signature(production, True)
+        if args.disable_dns_signature:
+            set_dns_signature(production, False)
         if args.replace_front:
             prepare_front_replacement(production, vault_password)
         show_front_deploy_state(production)
@@ -5444,11 +7368,29 @@ def main() -> None:
             enable_telegram_monitor(production, vault_password)
         if args.disable_telegram:
             disable_telegram_monitor(production, vault_password)
+        if args.enable_dns_via_exit:
+            set_dns_via_exit(production, True)
+        if args.disable_dns_via_exit:
+            set_dns_via_exit(production, False)
+        if args.enable_loss_switch:
+            set_loss_switch(production, True)
+        if args.disable_loss_switch:
+            set_loss_switch(production, False)
         update_saved_client_configs_cps(state_root / "clients")
+        signature_entry_path = production / "group_vars" / "entry.yml"
+        if signature_entry_path.is_file():
+            update_saved_client_configs_signature(
+                state_root / "clients", load_yaml(signature_entry_path)
+            )
         # Обновление пакетов AmneziaWG: полный набор компонентов или только сами
         # пакеты. В обоих случаях нужна транзакция пакетов с откатом.
         package_update = args.update_components or args.update_amneziawg
-        transactional = package_update or args.update_xray or args.rotate_front_disguise
+        transactional = (
+            package_update
+            or args.update_xray
+            or args.update_sing_box
+            or args.rotate_front_disguise
+        )
         all_vars = load_yaml(all_vars_path)
         if (
             all_vars.get("awg_package_version_mode") == "candidate"
@@ -5514,6 +7456,10 @@ def main() -> None:
             front_vars_path = production / "group_vars" / "front.yml"
             component_backup[front_vars_path] = front_vars_path.read_bytes()
             apply_xray_release(production, xray_release)
+        if sing_box_release is not None:
+            sing_box_vars_path = production / "group_vars" / "entry.yml"
+            component_backup[sing_box_vars_path] = sing_box_vars_path.read_bytes()
+            apply_sing_box_release(production, sing_box_release)
         if args.rotate_front_disguise:
             front_vars_path = production / "group_vars" / "front.yml"
             component_backup[front_vars_path] = front_vars_path.read_bytes()
@@ -5609,6 +7555,8 @@ def main() -> None:
                 rollback_target = "ENTRY и EXIT..."
             elif args.rotate_front_disguise:
                 rollback_target = "прежней маскировки XHTTP на FRONT..."
+            elif args.update_sing_box:
+                rollback_target = "sing-box на ENTRY и EXIT..."
             else:
                 rollback_target = "Xray-core на FRONT..."
             print(
@@ -5635,6 +7583,12 @@ def main() -> None:
                     fail(
                         "Смена маскировки XHTTP и автоматический откат завершились "
                         "ошибкой. Прежние имена возвращены в inventory; повторите "
+                        "'kalimera-deploy --resume'"
+                    )
+                if args.update_sing_box:
+                    fail(
+                        "Обновление sing-box и автоматический откат завершились "
+                        "ошибкой. Прежняя версия возвращена в inventory; повторите "
                         "'kalimera-deploy --resume'"
                     )
                 if not package_update:
@@ -5679,6 +7633,12 @@ def main() -> None:
                 f"Xray-core {xray_release['front_xray_version']} установлен на FRONT "
                 "и проверен через CDN; клиентские профили не изменились."
             )
+        elif sing_box_release is not None:
+            print(
+                f"sing-box {sing_box_release['entry_sing_box_version']} установлен и "
+                "проверен; клиентские конфиги и профили не изменились. Проверить "
+                "запасной транспорт на новой версии: exit-path transport-drill standby."
+            )
         elif args.rotate_front_disguise:
             print(
                 "Маскировка XHTTP на FRONT заменена и проверена через CDN. Выпустите "
@@ -5695,14 +7655,120 @@ def main() -> None:
                 "переключите CDN origin и выполните "
                 "'kalimera-deploy --resume --commit-front-replacement'."
             )
+        elif args.enable_standby_exit:
+            # Пароли показываются один раз при установке и здесь не появляются:
+            # без этой строки владелец искал бы отдельный пароль нового сервера.
+            print(
+                "Резервный EXIT подключён, каскад проверен. Учётные записи на нём те же, "
+                "что на основном EXIT: вход kalimera по тому же SSH-ключу, пароль sudo тот "
+                "же, отдельный пароль не создаётся. Состояние путей: exit-path status; "
+                "учебное переключение: exit-path drill."
+            )
+        elif args.disable_standby_exit:
+            print(
+                "Резервный EXIT отключён, каскад проверен. Зарубежный трафик идёт только "
+                "через основной EXIT. Отключённый сервер удалите у хостера или "
+                "переустановите на нём систему."
+            )
+        elif args.replace_exit:
+            print(
+                "Основной EXIT заменён, каскад проверен. Туннель до нового сервера работает "
+                "с новыми ключами; клиентские конфиги не изменились. Если трафик шёл через "
+                "резервный EXIT, он вернётся на основной сам через 15 минут; если путь был "
+                "закреплён командой exit-path use, верните автоматику: exit-path auto. "
+                "Прежний сервер удалите у хостера: на нём остались прежние ключи туннеля, его "
+                "доля ключа хранилища и копия состояния контроллера."
+            )
+        elif args.enable_fallback_transport:
+            print(
+                "Запасной транспорт туннеля установлен, каскад проверен. Сейчас туннель "
+                "идёт прямым транспортом: запасной не слушает и закрыт, пока прямой "
+                "работает. Состояние на ENTRY: exit-path status; на EXIT: transport-guard "
+                "status. Описание и проверка: docs/fallback-transport.md."
+            )
+        elif args.disable_fallback_transport:
+            print(
+                "Запасной транспорт туннеля выключен, каскад проверен. На EXIT остался "
+                "один прямой транспорт."
+            )
+        elif args.enable_front_site:
+            print(
+                "Сайт в корне FRONT включён, каскад проверен. Откройте в браузере "
+                "origin-домен FRONT и домен CDN: оба должны показать главную страницу. "
+                "Если CDN ещё отвечает 404, он отдаёт прежний ответ из своего кэша: "
+                "очистите кэш ресурса в панели CDN. Проверка: cascade-check. Описание: "
+                "docs/front-relay.md."
+            )
+        elif args.disable_front_site:
+            print(
+                "Сайт в корне FRONT выключен, каскад проверен. На всё, кроме пути VLESS, "
+                "FRONT снова отвечает 404."
+            )
+        elif args.enable_size_masking:
+            print(
+                "Маскировка размеров пакетов включена, каскад проверен. Клиентские конфиги "
+                "mobile/AWG3+ теперь другие, прежние не подключатся. Создайте каждого такого "
+                "клиента заново: vpn-user delete ИМЯ --yes, затем vpn-user ИМЯ mobile, и "
+                "замените конфиг на устройстве. Клиенты обычного AmneziaWG, KeeneticOS и "
+                "VLESS работают как раньше. Потери на канале: exit-path status. Описание: "
+                "docs/awg3.md."
+            )
+        elif args.disable_size_masking:
+            print(
+                "Маскировка размеров пакетов выключена, каскад проверен. Клиентов mobile/AWG3+ "
+                "создайте заново (vpn-user delete ИМЯ --yes, затем vpn-user ИМЯ mobile): "
+                "прежние конфиги не подключатся."
+            )
+        elif args.enable_dns_signature:
+            print(
+                "I1 заменён пакетом в форме ответа DNS на канале до EXIT и в клиентских "
+                "профилях, каскад проверен. Выданные клиентские конфиги работают как "
+                "раньше, но шлют прежний первый пакет. Чтобы устройство перешло на "
+                "новый, выдайте его конфиг заново (vpn-user export ИМЯ) и замените на "
+                "устройстве; ключи и адрес прежние. На KeeneticOS достаточно заменить "
+                "параметр I1 подключения. Состояние путей: exit-path status. Описание: "
+                "docs/awg3.md."
+            )
+        elif args.disable_dns_signature:
+            print(
+                "QUIC-подобный I1 возвращён на канал до EXIT и в клиентские профили, "
+                "каскад проверен. Выданные клиентские конфиги работают как раньше; "
+                "конфиг, выданный заново (vpn-user export ИМЯ), несёт QUIC-подобный I1."
+            )
         elif (
             args.enable_ru_proxy
             or args.disable_ru_proxy
             or args.enable_telegram
             or args.disable_telegram
+            or args.enable_dns_via_exit
+            or args.disable_dns_via_exit
+            or args.enable_loss_switch
+            or args.disable_loss_switch
         ):
             # Итог называет то, что изменилось: общее "повторно применена" не говорило,
             # включилась ли функция.
+            if args.enable_loss_switch:
+                print(
+                    "Уход с теряющего пути включён, каскад проверен. Трафик уйдёт на другой "
+                    "EXIT, когда действующий путь устойчиво теряет пакеты, а второй чист; "
+                    "внешний адрес клиентов при этом сменится. Состояние: exit-path status."
+                )
+            if args.disable_loss_switch:
+                print(
+                    "Уход с теряющего пути выключен, каскад проверен. Путь до EXIT меняется, "
+                    "только когда перестал отвечать."
+                )
+            if args.enable_dns_via_exit:
+                print(
+                    "Зарубежные имена разрешает резолвер EXIT внутри туннеля, каскад проверен. "
+                    "С ENTRY наружу запросы DNS о зарубежных узлах не уходят; российские "
+                    "имена по-прежнему разрешает российский резолвер. Состояние: dns-status."
+                )
+            if args.disable_dns_via_exit:
+                print(
+                    "Зарубежные имена снова разрешают серверы DoT, запросы идут с ENTRY; "
+                    "каскад проверен. Состояние: dns-status."
+                )
             if args.enable_ru_proxy:
                 print(
                     "RU-прокси включён, каскад проверен. Состояние: ru-proxy status; "
@@ -5722,6 +7788,10 @@ def main() -> None:
                 print("Telegram-уведомления выключены, каскад проверен.")
         else:
             print("Существующая конфигурация повторно применена и успешно проверена.")
+        if not (args.update_sing_box or args.update_components):
+            notice = sing_box_update_notice(repo, production)
+            if notice:
+                print(notice)
         show_deployment_summary(production)
         if pending_account_passwords:
             show_generated_account_passwords(pending_account_passwords)
@@ -5918,6 +7988,7 @@ def main() -> None:
     front_cdn_state = "not_configured"
     front_direct_domain = ""
     front_cdn_domain = ""
+    front_site: dict[str, object] = {}
     if front_enabled:
         ui_panel(
             "FRONT И СЛУЖЕБНЫЙ REALITY BACKEND",
@@ -5967,6 +8038,10 @@ def main() -> None:
             if not _DOMAIN_RE.match(front_cdn_domain or ""):
                 fail("Публичный домен CDN должен быть корректным")
             front_cdn_state = "ready"
+
+        # Сайт в корне домена: без него FRONT отвечает 404 на всё, кроме пути VLESS.
+        if prompt_bool("Разместить в корне домена сайт вместо ответа 404", True):
+            front_site = ask_front_site()
 
         print("Проверка кандидатов маскировочного dest-сайта (TLS 1.3, три пробы)...")
         results = {host: probe_reality_dest(host) for host in reality_candidates}
@@ -6486,6 +8561,7 @@ def main() -> None:
                 "front_certbot_email": front_certbot_email,
                 "front_xhttp_path": "/" + secrets.token_urlsafe(9),
                 **new_front_disguise(),
+                **front_site,
                 "front_subscription_enabled": False,
                 "front_vless_encryption_enabled": True,
                 "front_xhttp_disguise_enabled": True,

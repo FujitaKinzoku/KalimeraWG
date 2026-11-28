@@ -554,6 +554,51 @@
             entry_ru_proxy_enabled: "{{ rendered_entry_ru_proxy_enabled | bool }}"
             entry_ru_proxy_scope: all
 
+        # Резервный EXIT: второй туннель и переключатель путей. В примерном
+        # inventory его нет, поэтому ветви шаблонов формируются отдельно.
+        - name: Включение резервного EXIT для проверки шаблонов
+          ansible.builtin.set_fact:
+            entry_standby_exit_enabled: true
+            entry_standby_exit_interface: awg4
+
+        - name: Формирование программ ENTRY с резервным EXIT
+          ansible.builtin.template:
+            src: "{{ playbook_dir }}/../{{ item.src }}"
+            dest: "{{ rendered_shell_root }}/{{ item.dest }}"
+            mode: "0700"
+          loop:
+            - src: roles/entry_routing/templates/awg-entry-routing.sh.j2
+              dest: awg-entry-routing-standby
+            - src: roles/entry_watchdog/templates/awg-ru-proxy-watch.sh.j2
+              dest: awg-ru-proxy-watch-standby
+            - src: roles/health/templates/awg-health.sh.j2
+              dest: awg-health-entry-standby
+            - src: roles/health/templates/awg-self-heal.sh.j2
+              dest: self-heal-entry-standby
+            - src: roles/cascade_check/templates/kalimera-report.sh.j2
+              dest: kalimera-report-entry-standby
+
+        - name: Проверка ветвей резервного EXIT в сформированных программах
+          ansible.builtin.shell: |
+            set -Eeuo pipefail
+            grep -Fxq 'readonly -a EXIT_IFS=("$EXIT_IF" awg4)' {{ rendered_shell_root }}/awg-entry-routing-standby
+            grep -Fxq 'readonly -a EXIT_IFS=("$EXIT_IF")' {{ rendered_shell_root }}/awg-entry-routing
+            grep -Fxq 'readonly STANDBY_EXIT_IF=awg4' {{ rendered_shell_root }}/awg-ru-proxy-watch-standby
+            ! grep -Fq 'STANDBY_EXIT_IF' {{ rendered_shell_root }}/awg-ru-proxy-watch
+            grep -Fq "check 'служба AWG до резервного EXIT'" {{ rendered_shell_root }}/awg-health-entry-standby
+            grep -Fq "check 'таймер переключателя путей EXIT'" {{ rendered_shell_root }}/awg-health-entry-standby
+            grep -Fq 'exit_route_is_active_path' {{ rendered_shell_root }}/awg-health-entry-standby
+            ! grep -Fq 'резервного EXIT' {{ rendered_shell_root }}/awg-health-entry
+            grep -Fq 'transit_standby) restart_unit awg-quick@awg4.service' {{ rendered_shell_root }}/self-heal-entry-standby
+            grep -Fxq 'readonly entry_standby_iface=awg4' {{ rendered_shell_root }}/kalimera-report-entry-standby
+          args:
+            executable: /bin/bash
+          changed_when: false
+
+        - name: Отключение резервного EXIT после проверки шаблонов
+          ansible.builtin.set_fact:
+            entry_standby_exit_enabled: false
+
         - name: Загрузка безопасных примерных переменных EXIT
           ansible.builtin.include_vars:
             file: "{{ playbook_dir }}/../inventory/example/group_vars/exit.yml"
@@ -626,6 +671,41 @@
             dest: "{{ rendered_shell_root }}/kalimera-test-exit"
             mode: "0700"
 
+        # Запасной транспорт туннеля: ветви шаблонов EXIT со сторожем транспорта.
+        # В примерном inventory его нет, поэтому они формируются отдельно.
+        - name: Включение запасного транспорта для проверки шаблонов EXIT
+          ansible.builtin.set_fact:
+            transit_tls_enabled: true
+
+        - name: Формирование программ EXIT с запасным транспортом
+          ansible.builtin.template:
+            src: "{{ playbook_dir }}/../{{ item.src }}"
+            dest: "{{ rendered_shell_root }}/{{ item.dest }}"
+            mode: "0700"
+          loop:
+            - src: roles/health/templates/awg-health.sh.j2
+              dest: awg-health-exit-transit
+            - src: roles/health/templates/awg-self-heal.sh.j2
+              dest: self-heal-exit-transit
+            - src: roles/operations/templates/server-audit.sh.j2
+              dest: server-audit-exit-transit
+
+        - name: Проверка ветвей запасного транспорта в сформированных программах
+          ansible.builtin.shell: |
+            set -Eeuo pipefail
+            grep -Fq "check 'таймер сторожа транспорта'" {{ rendered_shell_root }}/awg-health-exit-transit
+            grep -Fq "check 'сторож транспорта держит открытым один транспорт туннеля'" {{ rendered_shell_root }}/awg-health-exit-transit
+            ! grep -Fq 'сторож' {{ rendered_shell_root }}/awg-health-exit
+            grep -Fq 'timer_transport_guard) systemctl enable --now kalimera-transport-guard.timer' {{ rendered_shell_root }}/self-heal-exit-transit
+            grep -Fq 'known_tcp="$known_tcp 443"' {{ rendered_shell_root }}/server-audit-exit-transit
+          args:
+            executable: /bin/bash
+          changed_when: false
+
+        - name: Отключение запасного транспорта после проверки шаблонов
+          ansible.builtin.set_fact:
+            transit_tls_enabled: false
+
         - name: Загрузка defaults и безопасных переменных FRONT
           ansible.builtin.include_vars:
             file: "{{ playbook_dir }}/../{{ item }}"
@@ -682,6 +762,36 @@
             dest: "{{ rendered_shell_root }}/awg-health-front"
             mode: "0700"
 
+        # Проверки сайта в корне FRONT появляются только при включённом сайте:
+        # без отдельного варианта ShellCheck их не увидел бы. Значение задаётся
+        # через set_fact: defaults роли загружены include_vars, а он сильнее
+        # vars: на уровне задачи.
+        - name: Включение сайта в корне FRONT для отдельного варианта
+          ansible.builtin.set_fact:
+            front_site_enabled: true
+
+        - name: Формирование health-программы FRONT с сайтом в корне
+          ansible.builtin.template:
+            src: "{{ playbook_dir }}/../roles/health/templates/awg-health.sh.j2"
+            dest: "{{ rendered_shell_root }}/awg-health-front-site"
+            mode: "0700"
+
+        - name: Выключение сайта в корне FRONT после отдельного варианта
+          ansible.builtin.set_fact:
+            front_site_enabled: false
+
+        - name: Проверка строк сайта в health-программе FRONT
+          ansible.builtin.shell: |
+            set -Eeuo pipefail
+            grep -Fq "check_minor 'сайт FRONT собран и не изменён' front_site_is_intact" \
+              {{ rendered_shell_root }}/awg-health-front-site
+            grep -Fq -- '--resolve front.example.invalid:443:127.0.0.1' \
+              {{ rendered_shell_root }}/awg-health-front-site
+            ! grep -Fq 'front_site_is_served' {{ rendered_shell_root }}/awg-health-front
+          args:
+            executable: /bin/bash
+          changed_when: false
+
         - name: Формирование программы самовосстановления FRONT
           ansible.builtin.template:
             src: "{{ playbook_dir }}/../roles/health/templates/awg-self-heal.sh.j2"
@@ -735,6 +845,9 @@
               - "{{ rendered_shell_root }}/awg-ru-zone-update"
               - "{{ rendered_shell_root }}/awg-ru-proxy-watch"
               - "{{ rendered_shell_root }}/server-audit-entry"
+              - "{{ rendered_shell_root }}/server-audit-exit-transit"
+              - "{{ rendered_shell_root }}/awg-health-exit-transit"
+              - "{{ rendered_shell_root }}/self-heal-exit-transit"
               - "{{ rendered_shell_root }}/awg-managed-integrity-entry"
               - "{{ rendered_shell_root }}/telegram-monitor-entry"
               - "{{ rendered_shell_root }}/awg-kernel-guard"
@@ -779,6 +892,7 @@
               - "{{ rendered_shell_root }}/awg-health-entry-selected"
               - "{{ rendered_shell_root }}/awg-health-exit"
               - "{{ rendered_shell_root }}/awg-health-front"
+              - "{{ rendered_shell_root }}/awg-health-front-site"
               - "{{ rendered_shell_root }}/awg-health-front-standalone"
               - "{{ rendered_shell_root }}/self-heal-entry"
               - "{{ rendered_shell_root }}/self-heal-exit"

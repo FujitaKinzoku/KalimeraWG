@@ -136,6 +136,74 @@ inventory_has_user() {
     return 1
 }
 
+# I1-I5 - пакеты-приманки, которые отправитель шлёт перед рукопожатием. Сервер
+# их не сверяет, поэтому конфиг клиента с прежними пакетами продолжает работать.
+# Но выдаётся конфиг всегда с пакетами текущего профиля сервера: после смены I1
+# (kalimera-deploy --resume --enable-dns-signature) достаточно выдать конфиг
+# заново, ключи и адрес клиента остаются прежними.
+current_signature() {
+    case "$1" in
+        standard)
+            cat <<'STANDARD_SIGNATURE'
+I1 = {{ entry_awg0_obfuscation.i1 }}
+I2 = {{ entry_awg0_obfuscation.i2 }}
+I3 = {{ entry_awg0_obfuscation.i3 }}
+I4 = {{ entry_awg0_obfuscation.i4 }}
+I5 = {{ entry_awg0_obfuscation.i5 }}
+STANDARD_SIGNATURE
+            ;;
+{% if entry_mobile_client_available | default(false) | bool %}
+        mobile)
+            cat <<'MOBILE_SIGNATURE'
+I1 = {{ entry_mobile_awg_obfuscation.i1 }}
+I2 = {{ entry_mobile_awg_obfuscation.i2 }}
+I3 = {{ entry_mobile_awg_obfuscation.i3 }}
+I4 = {{ entry_mobile_awg_obfuscation.i4 }}
+I5 = {{ entry_mobile_awg_obfuscation.i5 }}
+MOBILE_SIGNATURE
+            ;;
+{% endif %}
+    esac
+}
+
+# Профиль клиента виден по каталогу, где лежит его peer-файл. У профиля old
+# (KeeneticOS до 5.1) пакетов I1-I5 нет.
+user_signature_kind() {
+    if [[ -f "$main_peer_dir/$1.peer" ]]; then
+        printf standard
+{% if entry_mobile_client_available | default(false) | bool %}
+    elif [[ -f "$mobile_peer_dir/$1.peer" ]]; then
+        printf mobile
+{% endif %}
+    fi
+}
+
+# Сохранённый конфиг, в котором строки I1-I5 заменены значениями текущего
+# профиля. Пустое значение в профиле строку не заменяет.
+print_user_config() {
+    local output="$1" signature
+    signature="$(current_signature "$2")"
+    if [[ -z "$signature" ]]; then
+        cat -- "$output"
+        return
+    fi
+    KALIMERA_SIGNATURE="$signature" awk '
+        BEGIN {
+            count = split(ENVIRON["KALIMERA_SIGNATURE"], rows, "\n")
+            for (i = 1; i <= count; i++) {
+                key = rows[i]; sub(/[[:space:]]*=.*/, "", key)
+                value = rows[i]; sub(/^[^=]*=[[:space:]]*/, "", value)
+                if (value != "") current[key] = rows[i]
+            }
+        }
+        /^I[1-5][[:space:]]*=/ {
+            key = $0; sub(/[[:space:]]*=.*/, "", key)
+            if (key in current) { print current[key]; next }
+        }
+        { print }
+    ' "$output"
+}
+
 export_user_config() {
     local name="$1" output="$output_dir/$1.conf"
     if [[ ! -f "$output" || -L "$output" ]]; then
@@ -152,7 +220,7 @@ export_user_config() {
         return 1
     }
     printf 'Конфигурация %s показана только в текущем терминале; не сохраняйте сеанс с секретами.\n' "$name" >&2
-    cat -- "$output"
+    print_user_config "$output" "$(user_signature_kind "$name")"
 }
 
 delete_user() {

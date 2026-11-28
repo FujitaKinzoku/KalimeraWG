@@ -287,7 +287,7 @@ audit_hint() {
         *'контейнерный runtime'*)
             hint='если Docker/Podman не нужны: sudo systemctl disable --now docker.service podman.service containerd.service' ;;
         *'внешние слушатели'*)
-            hint='владелец порта: sudo ss -lntup; лишнюю службу остановите и отключите' ;;
+            hint='порты и программы показывает server-audit; лишнюю службу остановите и отключите' ;;
     esac
     printf '%s\n' "${hint:-на ENTRY: kalimera-deploy --resume восстановит настройки KalimeraWG}"
 }
@@ -320,6 +320,11 @@ sensitive_modes_ok() {
 /etc/awg-telegram-monitor.env
 /etc/sing-box/config.json
 /etc/sing-box/front-backend.json
+{% if transit_tls_enabled | default(false) | bool %}
+{{ transit_tls_server_config_path | default('/etc/sing-box/transit-server.json') }}
+{{ transit_tls_config_dir | default('/etc/sing-box') }}/transit-primary.json
+{{ transit_tls_config_dir | default('/etc/sing-box') }}/transit-standby.json
+{% endif %}
 {% if awg_node_role == 'front' %}
 {{ front_vless_users_path | default('/usr/local/etc/xray/users.json') }}
 {{ front_vless_client_settings_path | default('/usr/local/etc/xray/client-settings.json') }}
@@ -468,14 +473,28 @@ unexpected_public_listeners() {
 {% if front_backend_enabled | default(false) | bool %}
     known_tcp="$known_tcp {{ reality_fallback_port | default(8444) | int }}"
 {% endif %}
-    local known_udp='{{ entry_awg0_listen_port | int }} {{ entry_mobile_client_listen_port | default(8443) | int }} {{ entry_legacy_client_listen_port | default(39744) | int }} {{ awg3_transit_listen_port | default(39745) | int }}'
+    local known_udp='{{ entry_awg0_listen_port | int }} {{ entry_mobile_client_listen_port | default(8443) | int }} {{ entry_legacy_client_listen_port | default(39744) | int }} {{ awg3_transit_listen_port | default(39745) | int }}{% if entry_standby_exit_enabled | default(false) | bool %} {{ entry_standby_exit_listen_port | default(0) | int }}{% endif %}'
 {% elif awg_node_role == 'front' %}
     known_tcp="$known_tcp 80 443"
     local known_udp=''
 {% else %}
     local known_udp='{{ awg3_transit_listen_port | default(exit_awg_listen_port | default(443)) | int }}'
+{% if transit_tls_enabled | default(false) | bool %}
+    # Запасной транспорт туннеля: порт слушается, только пока сторож транспорта
+    # держит его открытым по запросу ENTRY.
+    known_tcp="$known_tcp {{ transit_tls_port | default(443) | int }}"
+{% endif %}
 {% endif %}
     local process
+{% if awg_node_role == 'exit' and (transit_tls_enabled | default(false) | bool) %}
+    # Служба запасного транспорта передаёт пакеты туннеля интерфейсу AmneziaWG на
+    # этом же сервере и держит для этого UDP-сокет на временном порту. ss
+    # показывает его как слушателя; входящие на него закрыты UFW.
+    local pid outbound_pids='' port_low=32768 port_high=60999
+    pid="$(systemctl show -p MainPID --value {{ transit_tls_service_name | default('kalimera-transit-tls.service') | quote }} 2>/dev/null || true)"
+    [[ ! "$pid" =~ ^[1-9][0-9]*$ ]] || outbound_pids="$pid"
+    read -r port_low port_high </proc/sys/net/ipv4/ip_local_port_range || true
+{% endif %}
 {% if awg_node_role == 'entry' %}
     # sing-box на ENTRY сам отправляет UDP клиентов (QUIC, DNS, игры) напрямую
     # и держит для каждого потока сокет 0.0.0.0:<временный порт> минутами.
@@ -484,7 +503,7 @@ unexpected_public_listeners() {
     # управляемых служб sing-box (по MainPID) в диапазоне временных портов
     # ядра; постоянный порт или чужой процесс по-прежнему дают предупреждение.
     local unit pid outbound_pids='' port_low=32768 port_high=60999
-    for unit in {{ sing_box_service_name | default('sing-box.service') | quote }} {{ front_backend_service_name | default('kalimera-front-backend.service') | quote }}; do
+    for unit in {{ sing_box_service_name | default('sing-box.service') | quote }} {{ front_backend_service_name | default('kalimera-front-backend.service') | quote }}{% if transit_tls_enabled | default(false) | bool %} {{ (transit_tls_client_unit | default('kalimera-transit-tls@.service')) | replace('@.service', '@primary.service') | quote }} {{ (transit_tls_client_unit | default('kalimera-transit-tls@.service')) | replace('@.service', '@standby.service') | quote }}{% endif %}; do
         pid="$(systemctl show -p MainPID --value "$unit" 2>/dev/null || true)"
         [[ ! "$pid" =~ ^[1-9][0-9]*$ ]] || outbound_pids="$outbound_pids $pid"
     done
@@ -500,7 +519,7 @@ unexpected_public_listeners() {
         case "$address" in
             127.*|::1|10.*|192.168.*|172.1[6-9].*|172.2[0-9].*|172.3[01].*) continue ;;
         esac
-{% if awg_node_role == 'entry' %}
+{% if awg_node_role == 'entry' or (awg_node_role == 'exit' and (transit_tls_enabled | default(false) | bool)) %}
         if [[ "$proto" == udp && "$process" =~ pid=([0-9]+), ]] &&
             [[ " $outbound_pids " == *" ${BASH_REMATCH[1]} "* ]] &&
             (( port >= port_low && port <= port_high )); then
@@ -528,6 +547,29 @@ known_public_listeners_only() {
     second="$(unexpected_public_listeners)" || return 1
     unexpected_listeners="$(comm -12 <(printf '%s\n' "$first") <(printf '%s\n' "$second"))"
     [[ -z "$unexpected_listeners" ]]
+}
+
+# Программа, которая держит порт. Аудит идёт от root и видит её сам; у рабочего
+# администратора нет sudo для ss, поэтому имя печатается прямо в отчёте.
+listener_owner() {
+    local proto="$1" port="$2" line
+    line="$(ss -H -lntup 2>/dev/null |
+        awk -v proto="$proto" -v suffix=":$port" \
+            '$1 == proto && substr($5, length($5) - length(suffix) + 1) == suffix { print; exit }')"
+    if [[ "$line" =~ \(\(\"([^\"]+)\" ]]; then
+        printf '%s' "${BASH_REMATCH[1]}"
+    fi
+}
+
+# Строка отчёта: каждый неожиданный порт и программа, если она известна.
+listener_report() {
+    local proto port owner report=''
+    while IFS=/ read -r proto port; do
+        [[ -n "$port" ]] || continue
+        owner="$(listener_owner "$proto" "$port")"
+        report+="${report:+, }$proto/$port${owner:+ ($owner)}"
+    done <<<"$unexpected_listeners"
+    printf '%s' "$report"
 }
 
 systemd_config_last_value() {
@@ -651,7 +693,7 @@ record_warn_result \
     'обнаружены неожиданные внешние слушатели' \
     known_public_listeners_only
 if [[ "$quiet" == false && -n "$unexpected_listeners" ]]; then
-    printf '     порты: %s; владелец: sudo ss -lntup\n' "$(paste -sd ' ' <<<"$unexpected_listeners")"
+    printf '     порты и программы: %s\n' "$(listener_report)"
 fi
 
 # Доступные обновления - не ошибка и не предупреждение: строки UPD берутся из

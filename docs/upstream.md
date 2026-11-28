@@ -24,10 +24,22 @@ upstream-исходников должно закреплять точный com
 
 Роль прокси ENTRY использует официальный артефакт выпуска SagerNet:
 
-- релиз: `v1.13.19`;
-- файл: `sing-box_1.13.19_linux_amd64.deb`;
-- SHA-256: `e243c2856d62df33dd2ee588dc3327899a4e4605300c10fa252fdaefeca6c144`;
-- источник: https://github.com/SagerNet/sing-box/releases/tag/v1.13.19.
+- релиз: `v1.14.6`;
+- файлы: `sing-box_1.14.6_linux_amd64.deb` (SHA-256
+  `2e1c5c0f1e5d9323ea7cdecd41cd2f1cb68685e4161c4cb24068abd5248f0f31`) и
+  `sing-box_1.14.6_linux_arm64.deb` (SHA-256
+  `33fd6b3e2f2bce8cff52f81d71d43877fcd56871196c76754a56977f4c01163d`);
+- источник: https://github.com/SagerNet/sing-box/releases/tag/v1.14.6.
+
+Тот же пакет ставится на EXIT, когда включён запасной транспорт туннеля. На
+установленном каскаде версия закреплена в inventory и меняется командой
+`kalimera-deploy --resume --update-sing-box`.
+
+Шаблоны проекта проходят проверку и на прежней версии `1.13.19`: каскад, где
+версия ещё не обновлена, продолжает работать с новым выпуском KalimeraWG. С
+`1.14.5` отпечаток `firefox` в sing-box - Firefox 148 вместо Firefox 120
+(библиотека uTLS `v1.9.0-alpha.1` вместо `v1.8.4`); им представляется запасной
+транспорт на ENTRY.
 
 ## Xray-core на FRONT
 

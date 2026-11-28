@@ -307,6 +307,119 @@
           changed_when: false
           no_log: true
 
+        # Запасной транспорт туннеля ENTRY - EXIT (роль transit_tls). Его
+        # конфигурации раньше проверял только сам сервер при deploy, и смена
+        # версии sing-box не проходила эту проверку до установки на каскад.
+        # Сертификат создаёт закреплённый бинарник: литерала ключа в
+        # репозитории нет. [P] в шаблоне поиска - чтобы сама строка шаблона не
+        # выглядела для scripts/check-secrets.sh началом закрытого ключа.
+        - name: "Запасной транспорт: генерация тестового сертификата"
+          ansible.builtin.command:
+            argv:
+              - "{{ sing_box_test_root }}/package/usr/bin/sing-box"
+              - generate
+              - tls-keypair
+              - transit.example.com
+          register: sing_box_test_transit_keypair
+          changed_when: false
+          no_log: true
+
+        - name: "Запасной транспорт: разбор тестового сертификата"
+          ansible.builtin.set_fact:
+            sing_box_test_transit_material:
+              uuid: "{{ sing_box_test_reality_uuid }}"
+              private_key: >-
+                {{ sing_box_test_transit_keypair.stdout
+                   | regex_search('-----BEGIN [P]RIVATE KEY-----[\s\S]*?-----END [P]RIVATE KEY-----') }}
+              certificate: >-
+                {{ sing_box_test_transit_keypair.stdout
+                   | regex_search('-----BEGIN CERTIFICATE-----[\s\S]*?-----END CERTIFICATE-----') }}
+            sing_box_test_transit_defaults: >-
+              {{ lookup('ansible.builtin.file',
+                        playbook_dir ~ '/../roles/transit_tls/defaults/main.yml') | from_yaml }}
+          no_log: true
+
+        - name: "Запасной транспорт: конфигурация EXIT"
+          ansible.builtin.template:
+            src: "{{ playbook_dir }}/../roles/transit_tls/templates/server.json.j2"
+            dest: "{{ sing_box_test_root }}/transit-server.json"
+            mode: "0600"
+          vars:
+            transit_tls_port: "{{ sing_box_test_transit_defaults.transit_tls_port }}"
+            transit_tls_server_name: transit.example.com
+            transit_tls_material: "{{ sing_box_test_transit_material }}"
+            exit_awg_listen_port: 443
+          no_log: true
+
+        - name: "Запасной транспорт: конфигурация ENTRY"
+          ansible.builtin.template:
+            src: "{{ playbook_dir }}/../roles/transit_tls/templates/client.json.j2"
+            dest: "{{ sing_box_test_root }}/transit-client.json"
+            mode: "0600"
+          vars:
+            transit_tls_port: "{{ sing_box_test_transit_defaults.transit_tls_port }}"
+            transit_tls_fingerprint: "{{ sing_box_test_transit_defaults.transit_tls_fingerprint }}"
+            transit_tls_path:
+              name: primary
+              address: 192.0.2.10
+              server_name: transit.example.com
+              awg_port: 443
+              local_port: "{{ sing_box_test_transit_defaults.transit_tls_local_ports.primary }}"
+              uuid: "{{ sing_box_test_transit_material.uuid }}"
+              certificate: "{{ sing_box_test_transit_material.certificate }}"
+          no_log: true
+
+        - name: "Запасной транспорт: семантическая проверка закреплённой версией sing-box"
+          ansible.builtin.command:
+            argv:
+              - "{{ sing_box_test_root }}/package/usr/bin/sing-box"
+              - check
+              - --config
+              - "{{ sing_box_test_root }}/transit-{{ item }}.json"
+          loop:
+            - server
+            - client
+          changed_when: false
+          no_log: true
+
+        - name: "Запасной транспорт: чтение сформированных конфигураций"
+          ansible.builtin.slurp:
+            src: "{{ sing_box_test_root }}/transit-{{ item }}.json"
+          loop:
+            - server
+            - client
+          register: sing_box_test_transit_raw
+          no_log: true
+
+        - name: "Запасной транспорт: проверка содержимого конфигураций"
+          vars:
+            sing_box_test_transit_server: "{{ sing_box_test_transit_raw.results[0].content | b64decode | from_json }}"
+            sing_box_test_transit_client: "{{ sing_box_test_transit_raw.results[1].content | b64decode | from_json }}"
+          ansible.builtin.assert:
+            quiet: true
+            that:
+              - sing_box_test_transit_server.log.disabled | bool
+              - sing_box_test_transit_client.log.disabled | bool
+              - sing_box_test_transit_server.inbounds[0].tls.min_version == '1.3'
+              - sing_box_test_transit_server.inbounds[0].tls.key | length > 2
+              - sing_box_test_transit_server.route.rules | length == 2
+              - sing_box_test_transit_server.route.rules[0].ip_cidr == ['127.0.0.1/32']
+              - sing_box_test_transit_server.route.rules[0].port == [443]
+              - sing_box_test_transit_server.route.rules[1].action == 'reject'
+              - sing_box_test_transit_client.outbounds[0].tls.min_version == '1.3'
+              - sing_box_test_transit_client.outbounds[0].tls.utls.enabled | bool
+              - sing_box_test_transit_client.outbounds[0].tls.utls.fingerprint == 'firefox'
+              - >-
+                sing_box_test_transit_client.outbounds[0].tls.certificate
+                == sing_box_test_transit_server.inbounds[0].tls.certificate
+              - sing_box_test_transit_client.outbounds[0].uuid == sing_box_test_transit_server.inbounds[0].users[0].uuid
+              - sing_box_test_transit_client.inbounds[0].override_port == 443
+            fail_msg: >-
+              Запасной транспорт: EXIT должен принимать только пакеты туннеля и
+              отклонять остальное, ENTRY - доверять сертификату своего EXIT и
+              представляться отпечатком firefox.
+          no_log: true
+
         # Регрессия на баг из живого теста: клиент REALITY присылает адрес
         # назначения уже разрешённым в IP, а не именем, поэтому доменные
         # RU-правила (domain_suffix/rule_set) не срабатывают без
