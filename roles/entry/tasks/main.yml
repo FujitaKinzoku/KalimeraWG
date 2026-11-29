@@ -61,12 +61,10 @@
       - not (entry_mobile_client_available | bool) or vault_awg_entry_mobile_private_key is defined
       - not (entry_mobile_client_available | bool) or vault_entry_mobile_client_peers is defined
       - not (entry_mobile_client_available | bool) or entry_mobile_awg_obfuscation is defined
-      - >-
-        (vault_entry_client_peers | length) +
-        (vault_entry_legacy_client_peers | default([]) | length) +
-        (vault_entry_mobile_client_peers | default([]) | length) > 0
+      # Клиентов в inventory может не быть вовсе: клиент установщика передаётся
+      # команде vpn-user, остальных создаёт она же.
       - entry_exit_endpoint | length > 0
-    fail_msg: "Требуются зашифрованные ключи AWG, пиры, PSK ENTRY и endpoint EXIT"
+    fail_msg: "Требуются зашифрованные ключи AWG, списки пиров, PSK ENTRY и endpoint EXIT"
   when: entry_manage_awg_configs | bool
   no_log: true
 
@@ -116,6 +114,25 @@
     group: root
     mode: "0700"
   when: entry_manage_awg_configs | bool
+
+# Клиент, созданный установщиком, становится обычным клиентом vpn-user: его можно
+# выдать заново и удалить. До изменения конфигурации интерфейса ниже.
+- name: "Передача клиентов установки команде vpn-user"
+  ansible.builtin.include_tasks: initial_clients.yml
+  vars:
+    entry_initial_client_marker_dir: "{{ awg_initial_client_marker_dir | default('/etc/awg/initial-clients') }}"
+    entry_initial_client_output_dir: "{{ awg_client_output_dir | default('/root/awg-client-configs') }}"
+    entry_initial_client_dirs:
+      main: "{{ awg_local_peer_dir | default('/etc/awg/client-peers') }}"
+      legacy: "{{ awg_legacy_local_peer_dir | default('/etc/awg/legacy-client-peers') }}"
+      mobile: "{{ awg_mobile_local_peer_dir | default('/etc/awg/mobile-client-peers') }}"
+    entry_initial_client_mtu:
+      main: "{{ entry_awg_client_mtu }}"
+      legacy: "{{ entry_legacy_client_mtu }}"
+      mobile: "{{ entry_mobile_client_mtu }}"
+  when:
+    - entry_manage_awg_configs | bool
+    - vault_entry_initial_clients | default([]) | length > 0
 
 - name: "Определение состояния мобильного AWG перед обновлением конфигурации"
   ansible.builtin.command:

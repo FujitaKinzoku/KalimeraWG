@@ -76,6 +76,8 @@ class WizardCase(unittest.TestCase):
         self.state = self.home / ".local" / "share" / "awg-iac" / "production"
         # Что уже существовало, когда на сервер ставился управляющий ключ.
         self.bootstrapped: list[tuple[str, bool]] = []
+        self.vault_at_first_deploy: dict | None = None
+        self.entry_at_first_deploy: dict | None = None
 
     def answers(self, resilience: list[str], local_entry: bool, profile: str) -> list[str]:
         lines = ["y"] if local_entry else ["n", "entry.invalid"]
@@ -101,7 +103,13 @@ class WizardCase(unittest.TestCase):
         answers = iter(self.answers(resilience, local_entry, profile))
         hidden = iter(([] if local_entry else ["entry-login-value"]) + ["exit-login-value", "standby-login-value"])
 
-        def simulated_run(_argv, **_kwargs):
+        def simulated_run(argv, **_kwargs):
+            # Что видит первый deploy серверов: Vault и переменные ENTRY на тот момент.
+            if self.vault_at_first_deploy is None and any(
+                str(item).endswith("playbooks/site.yml") for item in argv
+            ):
+                self.vault_at_first_deploy = self.vault()
+                self.entry_at_first_deploy = self.load("group_vars", "entry.yml")
             self.state.mkdir(parents=True, exist_ok=True)
             (self.state / "amneziawg-package-lock.txt").write_text(
                 "amneziawg=1.0\namneziawg-dkms=1.0\namneziawg-tools=1.0\n", encoding="utf-8"

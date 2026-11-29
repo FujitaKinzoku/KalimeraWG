@@ -103,6 +103,8 @@ classify() {
             plan_action=mobile_firewall_apply ;;
         'внешний UDP/8443 неактивного мобильного AWG закрыт')
             plan_action=mobile_firewall_remove ;;
+        'внешний порт клиентского AWG открыт только при наличии клиентов')
+            plan_action=client_port_sync ;;
         'служба AWG 3+ до EXIT сервера'|'служба AWG до EXIT сервера'|'интерфейс AWG до EXIT сервера'|'состояние AWG 3+ до EXIT сервера доступно'|'состояние AWG до EXIT сервера доступно')
             plan_action=transit ;;
         'свежий handshake ENTRY–EXIT')
@@ -232,7 +234,7 @@ readonly -a action_order=(
     disk_cleanup time_sync
     secrets_unlock kernel_module sysctl ufw_enable ufw_logging_off ssh fail2ban
     awg_client awg_legacy awg_mobile transit transit_standby local_peers ru_zone sing_box routing
-    mobile_firewall_apply mobile_firewall_remove unbound unbound_infra ru_dns_sync
+    mobile_firewall_apply mobile_firewall_remove client_port_sync unbound unbound_infra ru_dns_sync
     domain_sync dnsmasq
     front_backend xray vless_sync front_site nginx certbot
     timer_audit timer_telegram timer_self timer_proxy_watch timer_exit_path
@@ -261,6 +263,7 @@ action_title() {
         routing) echo 'повторное применение маршрутизации' ;;
         mobile_firewall_apply) echo 'открытие UDP-порта mobile/AWG3+' ;;
         mobile_firewall_remove) echo 'закрытие UDP-порта mobile/AWG3+' ;;
+        client_port_sync) echo 'согласование внешнего порта клиентского AWG с числом клиентов' ;;
         unbound) echo 'перезапуск Unbound' ;;
         unbound_infra) echo 'сброс состояния вышестоящих DNS-серверов в Unbound' ;;
         ru_dns_sync) echo 'пересборка российских зон DNS' ;;
@@ -345,6 +348,7 @@ run_action() {
 {% endif %}
 {% if awg_node_role | default('') == 'entry' %}
         awg_client) restart_unit awg-quick@{{ entry_client_interface | default('awg0') }}.service ;;
+        client_port_sync) {{ awg_client_port_path | default('/usr/local/sbin/awg-client-port') | quote }} sync >/dev/null ;;
 {% if entry_legacy_client_available | default(false) | bool %}
         awg_legacy) restart_unit awg-quick@{{ entry_legacy_client_interface | default('awg-old') }}.service ;;
 {% endif %}

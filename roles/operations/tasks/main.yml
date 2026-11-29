@@ -207,6 +207,7 @@
     - {src: vpn-user.sh.j2, dest: vpn-user}
     - {src: awg-old.sh.j2, dest: awg-old}
     - {src: awg-mobile.sh.j2, dest: awg-mobile}
+    - {src: awg-client-port.sh.j2, dest: awg-client-port}
     - {src: awg-local-peer-apply.sh.j2, dest: awg-local-peer-apply}
     - {src: awg-dns-policy.sh.j2, dest: awg-dns-policy}
   when: awg_node_role == 'entry'
@@ -464,6 +465,16 @@
     argv: ["{{ awg_local_peer_apply_path }}"]
   changed_when: false
   no_log: true
+  when: awg_node_role == 'entry'
+
+# Внешний порт основного профиля открыт, только пока у профиля есть клиенты.
+# Роль security решает то же по числу клиентов до этого места; здесь состояние
+# сверяется ещё раз той же командой, которую вызывает vpn-user.
+- name: "Согласование внешнего порта клиентского AWG с числом клиентов"
+  ansible.builtin.command:
+    argv: ["{{ awg_client_port_path }}", sync]
+  register: operations_client_port_sync
+  changed_when: operations_client_port_sync.stdout | trim | length > 0
   when: awg_node_role == 'entry'
 
 - name: "Включение: администрирование - этап 23"

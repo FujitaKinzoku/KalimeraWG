@@ -895,6 +895,35 @@
     comment: Изолированный внутренний канал AWG 3+
   when: awg3_transit_enabled | default(false) | bool
 
+# Внешний порт основного клиентского интерфейса открыт, только пока у профиля есть
+# клиенты: локальные (vpn-user), заданные в inventory либо созданные установщиком
+# и ещё не переданные vpn-user. Сам интерфейс остаётся поднятым: на его адресе
+# слушает DNS ENTRY. То же правило держит команда awg-client-port.
+- name: "Подсчёт локальных клиентов основного профиля AWG"
+  ansible.builtin.find:
+    paths: "{{ awg_local_peer_dir | default('/etc/awg/client-peers') }}"
+    patterns: "*.peer"
+  register: security_main_awg_local_peers
+  when: awg_node_role == 'entry'
+
+- name: "Проверка отметок о клиентах установки основного профиля"
+  ansible.builtin.stat:
+    path: "{{ awg_initial_client_marker_dir | default('/etc/awg/initial-clients') }}/{{ item }}"
+  loop: >-
+    {{ vault_entry_initial_clients | default([])
+       | selectattr('kind', 'equalto', 'main') | map(attribute='name') | list }}
+  register: security_main_awg_initial_markers
+  when: awg_node_role == 'entry'
+
+- name: "Решение о внешнем порте основного профиля AWG"
+  ansible.builtin.set_fact:
+    security_main_awg_in_use: >-
+      {{ (vault_entry_client_peers | default([]) | length > 0) or
+         (security_main_awg_local_peers.matched | default(0) | int > 0) or
+         (security_main_awg_initial_markers.results | default([])
+          | rejectattr('stat.exists') | list | length > 0) }}
+  when: awg_node_role == 'entry'
+
 - name: "Разрешение клиентского AWG только на внешнем интерфейсе ENTRY"
   community.general.ufw:
     rule: allow
@@ -903,7 +932,21 @@
     interface: "{{ entry_wan_interface }}"
     direction: in
     comment: Клиенты AmneziaWG
-  when: awg_node_role == 'entry'
+  when:
+    - awg_node_role == 'entry'
+    - security_main_awg_in_use | bool
+
+- name: "Закрытие внешнего порта основного профиля AWG без клиентов"
+  community.general.ufw:
+    rule: allow
+    port: "{{ entry_awg0_listen_port }}"
+    proto: udp
+    interface: "{{ entry_wan_interface }}"
+    direction: in
+    delete: true
+  when:
+    - awg_node_role == 'entry'
+    - not (security_main_awg_in_use | bool)
 
 - name: "Удаление прежнего клиентского AWG-правила без привязки к интерфейсу"
   community.general.ufw:

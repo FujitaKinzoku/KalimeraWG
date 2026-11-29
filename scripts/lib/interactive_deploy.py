@@ -707,6 +707,186 @@ def read_production_vault(production: Path, vault_password: Path) -> dict:
     return document
 
 
+# Клиенты, созданные установщиком и ещё не переданные команде vpn-user
+# (roles/operations/tasks/initial_clients.yml).
+INITIAL_CLIENTS_VAULT_KEY = "vault_entry_initial_clients"
+# Списки пиров inventory и профиль интерфейса, к которому они относятся.
+INVENTORY_CLIENT_LISTS = (
+    ("vault_entry_client_peers", "main"),
+    ("vault_entry_legacy_client_peers", "legacy"),
+    ("vault_entry_mobile_client_peers", "mobile"),
+)
+# Признаки «профиль включён при установке»: нужны только первому deploy.
+INSTALL_TIME_PROFILE_FLAGS = ("entry_legacy_client_enabled", "entry_mobile_client_enabled")
+DEFAULT_CLIENT_OUTPUT_DIR = "/root/awg-client-configs"
+_AWG_KEY_RE = re.compile(r"^[A-Za-z0-9+/]{43}=$")
+_CLIENT_NAME_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+_CLIENT_ADDRESS_RE = re.compile(r"^(?:[0-9]{1,3}\.){3}[0-9]{1,3}/32$")
+
+
+def initial_client_profile(kind: str, default_profile: object = None) -> str:
+    """Название профиля, с которым vpn-user показывает клиента установки."""
+    if kind == "mobile":
+        return "mobile/AWG3+"
+    if kind == "legacy":
+        return "old"
+    return str(default_profile or "balanced")
+
+
+def initial_client_record(
+    peer: object, kind: str, default_profile: object, config: Path | None
+) -> dict[str, str] | None:
+    """Запись о клиенте для передачи vpn-user; None - клиент остаётся в inventory.
+
+    vpn-user хранит клиента одним адресом /32 и обязательным PSK. Пир inventory,
+    заданный иначе (вписанный вручную), в такой вид не переводится и управляется
+    как раньше. config - конфигурация клиента на управляющем узле: только в ней
+    есть его закрытый ключ.
+    """
+    if not isinstance(peer, dict):
+        return None
+    name = str(peer.get("name") or "")
+    public_key = str(peer.get("public_key") or "")
+    preshared_key = str(peer.get("preshared_key") or "")
+    allowed = peer.get("allowed_ips")
+    if not (
+        _CLIENT_NAME_RE.match(name)
+        and _AWG_KEY_RE.match(public_key)
+        and _AWG_KEY_RE.match(preshared_key)
+        and isinstance(allowed, list)
+        and len(allowed) == 1
+        and _CLIENT_ADDRESS_RE.match(str(allowed[0]))
+    ):
+        return None
+    return {
+        "name": name,
+        "kind": kind,
+        "profile": initial_client_profile(kind, default_profile),
+        "public_key": public_key,
+        "preshared_key": preshared_key,
+        "address": str(allowed[0]),
+        "config_source": str(config) if config is not None else "",
+    }
+
+
+def adopt_inventory_clients(production: Path, vault_password: Path, clients_dir: Path) -> list[str]:
+    """Передать клиентов inventory команде vpn-user. Возвращает их имена.
+
+    Клиент, созданный установщиком, был пиром в конфигурации интерфейса: vpn-user
+    показывал его в списке, но не мог ни выдать его конфиг, ни удалить. Запись
+    переносится из списка пиров в vault_entry_initial_clients; ближайший deploy
+    создаёт по ней peer-файл и конфигурацию на ENTRY, как у клиента vpn-user, а
+    finish_initial_clients затем убирает запись из Vault. Ключи и адрес клиента
+    не меняются, его действующий конфиг продолжает работать.
+    """
+    entry_path = production / "group_vars" / "entry.yml"
+    vault_path = production / "group_vars" / "all" / "vault.yml"
+    if not entry_path.is_file() or not vault_path.is_file() or not vault_password.is_file():
+        return []
+    entry_vars = load_yaml(entry_path)
+    # Конфигурации интерфейсов ведёт не установщик: пир остался бы в них и после
+    # переноса, и удалённый клиент вернулся бы при перезагрузке.
+    if not entry_vars.get("entry_manage_awg_configs", False):
+        return []
+    document = read_production_vault(production, vault_password)
+    pending = document.get(INITIAL_CLIENTS_VAULT_KEY)
+    pending = list(pending) if isinstance(pending, list) else []
+    known = {str(item.get("name")) for item in pending if isinstance(item, dict)}
+    updates: dict[str, object] = {}
+    moved: list[str] = []
+    for key, kind in INVENTORY_CLIENT_LISTS:
+        peers = document.get(key)
+        if not isinstance(peers, list) or not peers:
+            continue
+        kept: list[object] = []
+        for peer in peers:
+            name = str(peer.get("name") or "") if isinstance(peer, dict) else ""
+            config = clients_dir / f"{name}.conf"
+            record = initial_client_record(
+                peer,
+                kind,
+                entry_vars.get("entry_awg_client_default_profile"),
+                config if name and config.is_file() else None,
+            )
+            if record is None or record["name"] in known:
+                kept.append(peer)
+                continue
+            pending.append(record)
+            known.add(record["name"])
+            moved.append(record["name"])
+        if len(kept) != len(peers):
+            updates[key] = kept
+    if not moved:
+        return []
+    updates[INITIAL_CLIENTS_VAULT_KEY] = pending
+    update_production_vault(production, vault_password, updates)
+    print(
+        "Production inventory обновлён: клиент установки передаётся команде vpn-user ("
+        + ", ".join(moved)
+        + "). После deploy его можно выдать заново (vpn-user export ИМЯ) и удалить; "
+        "ключи и адрес не меняются."
+    )
+    return moved
+
+
+def _client_private_key(path: Path) -> str:
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError:
+        return ""
+    match = re.search(r"(?m)^PrivateKey\s*=\s*(\S+)\s*$", text)
+    return match.group(1) if match else ""
+
+
+def finish_initial_clients(production: Path, vault_password: Path, clients_dir: Path) -> list[str]:
+    """Завершить передачу клиентов установки после успешного deploy.
+
+    Запись убирается из Vault: клиент дальше живёт только на ENTRY, как созданный
+    vpn-user. Признаки «профиль включён при установке» сбрасываются: состояние
+    интерфейсов old и mobile/AWG3+ теперь определяет наличие клиентов, и deploy не
+    должен заново открывать порт профиля, последнего клиента которого удалили.
+
+    На ENTRY, который сам управляет каскадом, копия конфигурации в каталоге
+    установщика удаляется, если vpn-user уже хранит такую же: иначе после
+    удаления клиента его закрытый ключ остался бы лежать на сервере. На отдельном
+    управляющем компьютере копия остаётся: это экземпляр владельца.
+    """
+    entry_path = production / "group_vars" / "entry.yml"
+    vault_path = production / "group_vars" / "all" / "vault.yml"
+    if not entry_path.is_file() or not vault_path.is_file() or not vault_password.is_file():
+        return []
+    document = read_production_vault(production, vault_password)
+    pending = document.get(INITIAL_CLIENTS_VAULT_KEY)
+    if not isinstance(pending, list):
+        return []
+    names = [str(item.get("name")) for item in pending if isinstance(item, dict) and item.get("name")]
+    update_production_vault(production, vault_password, remove=(INITIAL_CLIENTS_VAULT_KEY,))
+    entry_vars = load_yaml(entry_path)
+    flags_changed = False
+    for key in INSTALL_TIME_PROFILE_FLAGS:
+        if entry_vars.get(key):
+            entry_vars[key] = False
+            flags_changed = True
+    if flags_changed:
+        yaml_write(entry_path, entry_vars)
+    if entry_vars.get("runtime_secrets_controller_client_state_path"):
+        all_path = production / "group_vars" / "all" / "main.yml"
+        all_vars = load_yaml(all_path) if all_path.is_file() else {}
+        output_dir = Path(
+            str(
+                entry_vars.get("awg_client_output_dir")
+                or all_vars.get("awg_client_output_dir")
+                or DEFAULT_CLIENT_OUTPUT_DIR
+            )
+        )
+        for name in names:
+            own = clients_dir / f"{name}.conf"
+            private_key = _client_private_key(own)
+            if private_key and private_key == _client_private_key(output_dir / f"{name}.conf"):
+                own.unlink(missing_ok=True)
+    return names
+
+
 PROXY_SCOPES = ("all", "selected")
 _PROXY_HOST_RE = re.compile(r"^[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$")
 
@@ -5398,6 +5578,9 @@ def show_deployment_summary(production: Path) -> None:
     mtu_file = clients_dir.parent / "mtu.yml"
     client_files = sorted(clients_dir.glob("*.conf")) if clients_dir.is_dir() else []
     admin_user = str(all_vars.get("security_admin_user", "kalimera"))
+    # Внешний порт профиля открыт, только пока у профиля есть клиенты: какие порты
+    # открыты сейчас, показывает vpn-user list на ENTRY.
+    port_note = "открыт, пока у профиля есть клиенты"
 
     access_rows: list[tuple[str, object]] = [
         (
@@ -5410,7 +5593,7 @@ def show_deployment_summary(production: Path) -> None:
         ),
         (
             "VPN-клиенты",
-            f"{entry_public}:{entry_vars.get('entry_awg0_listen_port')}/UDP",
+            f"{entry_public}:{entry_vars.get('entry_awg0_listen_port')}/UDP; {port_note}",
         ),
     ]
     if front_nodes:
@@ -5429,27 +5612,19 @@ def show_deployment_summary(production: Path) -> None:
             )
         )
     if entry_vars.get("entry_legacy_client_available", False):
-        legacy_state = (
-            "включён" if entry_vars.get("entry_legacy_client_enabled", False)
-            else "выключен до создания old-клиента"
-        )
         access_rows.append(
             (
                 "Старые клиенты",
                 f"{entry_public}:{entry_vars.get('entry_legacy_client_listen_port')}/UDP; "
-                f"{legacy_state}",
+                f"{port_note}",
             )
         )
     if entry_vars.get("entry_mobile_client_available", False):
-        mobile_state = (
-            "включён" if entry_vars.get("entry_mobile_client_enabled", False)
-            else "выключен до создания mobile-клиента"
-        )
         access_rows.append(
             (
                 "Мобильные клиенты",
                 f"{entry_public}:{entry_vars.get('entry_mobile_client_listen_port')}/UDP; "
-                f"AWG 3.1, полный профиль; {mobile_state}",
+                f"AWG 3.1; {port_note}",
             )
         )
 
@@ -5631,16 +5806,16 @@ def show_deployment_summary(production: Path) -> None:
             Path.home() / ".config" / "awg-iac" / "production-vault.pass",
         ),
     ]
-    if client_files:
-        for path in client_files:
-            file_rows.append(
-                (
-                    f"Клиент {path.stem}",
-                    f"{path} · права {stat.S_IMODE(path.stat().st_mode):04o}",
-                )
+    for path in client_files:
+        file_rows.append(
+            (
+                f"Клиент {path.stem}",
+                f"{path} · права {stat.S_IMODE(path.stat().st_mode):04o}",
             )
-    else:
-        file_rows.append(("Каталог клиентов", clients_dir))
+        )
+    # Клиент, созданный установщиком, - обычный клиент vpn-user: его конфиг лежит
+    # на ENTRY и выдаётся той же командой, что и у остальных.
+    file_rows.append(("Конфиги клиентов", "на ENTRY: vpn-user list · vpn-user export ИМЯ"))
 
     print()
     ui_panel(
@@ -5663,7 +5838,7 @@ def show_deployment_summary(production: Path) -> None:
         "КОМАНДЫ ENTRY СЕРВЕРА",
         [
             "Состояние:  awg-health · server-audit · dns-status",
-            "Клиенты:    vpn-user list/create/delete · awg-old · awg-mobile",
+            "Клиенты:    vpn-user list/export/delete · vpn-user ИМЯ ПРОФИЛЬ · awg-old · awg-mobile",
             "Маршруты:   ru-domain · se-domain · entry-domain · ru-direct-ports",
             "Прокси/DNS: ru-proxy · ru-proxy-set · proxy-domain · proxy-address · dot-switch · doh-switch",
             "Система:    maintenance · update-all · f2b-reset",
@@ -5687,7 +5862,8 @@ def show_deployment_summary(production: Path) -> None:
         "СЛЕДУЮЩИЕ ШАГИ",
         [
             "1. Откройте новое SSH-соединение ко всем серверам из блока «ПОДКЛЮЧЕНИЯ».",
-            "2. Безопасно перенесите первый файл клиента и импортируйте его в AmneziaWG.",
+            "2. Выдайте конфиг первого клиента на ENTRY (vpn-user export ИМЯ) и импортируйте его в AmneziaWG.",
+            "   Клиенты остальных устройств: vpn-user ИМЯ ПРОФИЛЬ. Порт профиля открыт, только пока у него есть клиенты.",
             "3. Проверьте handshake клиента и выполните awg-health --strict.",
             "Подсказки: kalimera-help · точный синтаксис: <команда> --help.",
         ],
@@ -7764,6 +7940,9 @@ def main() -> None:
                 print("Маскировка не изменена.")
                 return
         ensure_mobile_awg3_vault_material(production, vault_password)
+        # Клиент, созданный установщиком, передаётся команде vpn-user: после deploy
+        # его можно выдать заново и удалить, как любого другого.
+        adopt_inventory_clients(production, vault_password, state_root / "clients")
         if args.rollback_front_replacement:
             rollback_front_replacement(production)
         if args.enable_front:
@@ -8068,6 +8247,8 @@ def main() -> None:
             atexit.unregister(cleanup_callback)
             fail(f"{update_error}\nПредыдущая рабочая версия компонентов восстановлена.")
         update_saved_client_configs_mtu(state_root / "clients", mtu_result)
+        # Deploy прошёл: клиент установки уже записан на ENTRY как клиент vpn-user.
+        finish_initial_clients(production, vault_password, state_root / "clients")
         seal_local_controller_state(production)
         cleanup_deployment(repo, hosts_path, vault_password)
         atexit.unregister(cleanup_callback)
@@ -9160,30 +9341,25 @@ def main() -> None:
         "vault_awg_entry_exit_entry_public_key": awg_public_key(transit_private),
         "vault_proxy_username": proxy_username,
         "vault_proxy_password": proxy_password,
-        "vault_entry_client_peers": ([] if client_mode in {"legacy", "mobile"} else [
-            {
-                "name": client_name,
-                "public_key": awg_public_key(client_private),
-                "allowed_ips": [f"{initial_client_ip}/32"],
-                "preshared_key": client_psk,
-            }
-        ]),
-        "vault_entry_legacy_client_peers": ([
-            {
-                "name": client_name,
-                "public_key": awg_public_key(client_private),
-                "allowed_ips": [f"{initial_client_ip}/32"],
-                "preshared_key": client_psk,
-            }
-        ] if client_mode == "legacy" else []),
-        "vault_entry_mobile_client_peers": ([
-            {
-                "name": client_name,
-                "public_key": awg_public_key(client_private),
-                "allowed_ips": [f"{initial_client_ip}/32"],
-                "preshared_key": client_psk,
-            }
-        ] if client_mode == "mobile" else []),
+        # Первый клиент не входит в списки пиров inventory: deploy один раз создаёт
+        # его на ENTRY как клиента vpn-user, после чего запись из Vault убирается.
+        # Его можно выдать заново и удалить, как любого другого.
+        "vault_entry_client_peers": [],
+        "vault_entry_legacy_client_peers": [],
+        "vault_entry_mobile_client_peers": [],
+        INITIAL_CLIENTS_VAULT_KEY: [
+            initial_client_record(
+                {
+                    "name": client_name,
+                    "public_key": awg_public_key(client_private),
+                    "allowed_ips": [f"{initial_client_ip}/32"],
+                    "preshared_key": client_psk,
+                },
+                {"modern": "main"}.get(client_mode, client_mode),
+                client_profile_name,
+                client_config,
+            )
+        ],
         "vault_exit_peers": [
             {
                 "name": "entry",
@@ -9441,6 +9617,9 @@ def main() -> None:
     ansible(repo, hosts_path, vault_password, "playbooks/finalize-monitoring.yml")
     ansible(repo, hosts_path, vault_password, "playbooks/verify.yml")
     update_client_config_mtu(client_config, mtu_result, client_mode)
+    # Первый клиент уже записан на ENTRY как клиент vpn-user: запись о нём в Vault
+    # больше не нужна, а на ENTRY-контроллере лишняя и вторая копия его конфига.
+    finish_initial_clients(production, vault_password, state_root / "clients")
     seal_local_controller_state(production)
     cleanup_deployment(repo, hosts_path, vault_password)
     atexit.unregister(cleanup_callback)

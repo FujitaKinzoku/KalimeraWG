@@ -872,6 +872,9 @@ check 'клиентский интерфейс AWG' ip link show {{ entry_client
 check 'MTU клиентского интерфейса согласован с каскадом' interface_mtu_is {{ entry_client_interface | quote }} {{ entry_awg_client_mtu | int }}
 check 'интерфейс AWG до EXIT сервера' ip link show {{ entry_exit_interface | quote }}
 check 'состояние клиентского AWG доступно' awg show {{ entry_client_interface | quote }}
+# Внешний порт основного профиля открыт, только пока у профиля есть клиенты.
+# Интерфейс при этом работает всегда: на его адресе слушает DNS ENTRY.
+check 'внешний порт клиентского AWG открыт только при наличии клиентов' {{ awg_client_port_path | default('/usr/local/sbin/awg-client-port') | quote }} check
 {% if entry_legacy_client_available | default(false) | bool %}
 if systemctl is-active --quiet awg-quick@{{ entry_legacy_client_interface }}.service; then
     check 'служба совместимого клиентского AWG' systemctl is-active --quiet awg-quick@{{ entry_legacy_client_interface }}.service
