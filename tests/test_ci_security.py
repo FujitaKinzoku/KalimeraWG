@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import importlib.util
 import re
+import subprocess
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -131,6 +132,17 @@ class LockTests(unittest.TestCase):
         for name, (version, hashes) in locked.items():
             with self.subTest(package=name):
                 self.assertGreater(hashes, 0, f"{name}=={version} без хеша")
+
+    def test_lock_is_tracked_by_git(self) -> None:
+        # Все *.lock скрыты в .gitignore; без исключения lock не попал бы в коммит,
+        # и CI не смог бы поставить сканеры.
+        result = subprocess.run(
+            ["git", "check-ignore", "--quiet", "--no-index", str(CI_LOCK.relative_to(ROOT))],
+            cwd=ROOT, capture_output=True, check=False,
+        )
+        if result.returncode == 128:
+            self.skipTest("git недоступен")
+        self.assertEqual(result.returncode, 1, "requirements-ci.lock скрыт .gitignore")
 
     def test_scanners_do_not_reach_the_servers(self) -> None:
         # deploy ставит на управляющий компьютер requirements.lock: сканерам там не место.
