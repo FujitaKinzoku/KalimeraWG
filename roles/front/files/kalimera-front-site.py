@@ -1591,15 +1591,17 @@ def remove_tree(path: Path) -> None:
 
 
 def write_tree(root: Path, files: dict[str, tuple[bytes, int]]) -> None:
+    # Каталоги публичного сайта: Nginx читает их от своего пользователя, а в них
+    # только страницы, которые и так отдаются всем. Записывать может только root.
     root.mkdir(parents=True, mode=0o755)
-    os.chmod(root, 0o755)
+    os.chmod(root, 0o755)  # nosec B103
     for name, (data, moment) in sorted(files.items()):
         path = root / name
         if not path.parent.is_dir():
             path.parent.mkdir(parents=True, mode=0o755)
             folder = path.parent
             while folder != root:
-                os.chmod(folder, 0o755)
+                os.chmod(folder, 0o755)  # nosec B103
                 folder = folder.parent
         path.write_bytes(data)
         os.chmod(path, 0o644)

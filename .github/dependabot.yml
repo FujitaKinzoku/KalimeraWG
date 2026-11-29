@@ -1,14 +1,21 @@
 ---
 version: 2
+# Выдержка перед обновлением: новая версия зависимости предлагается не раньше чем
+# через неделю после выхода. Взломанный выпуск пакета или action обычно находят
+# и отзывают за несколько дней, и он не успевает попасть в PR.
 updates:
   - package-ecosystem: pip
     directory: /
     schedule:
       interval: weekly
     open-pull-requests-limit: 3
+    cooldown:
+      default-days: 7
 
   - package-ecosystem: github-actions
     directory: /
     schedule:
       interval: weekly
     open-pull-requests-limit: 3
+    cooldown:
+      default-days: 7

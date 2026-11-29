@@ -333,7 +333,7 @@ proxy-address add 203.0.113.0/24   # an address or a network through the Russian
 | Privileges | project commands through a restricted allowlist; full `sudo` requires a password |
 | Firewall | default-deny UFW; the inter-server port is open between ENTRY and EXIT only |
 | Updates | candidate checks, pinned versions and automatic rollback |
-| Repository | Gitleaks, a custom secret scan, YAML, Ansible, Shell and Python checks in CI |
+| Repository | Gitleaks, a custom secret scan, YAML, Ansible, Shell and Python checks in CI; bandit looks for vulnerabilities in the Python code and zizmor in CI itself; actions are pinned to commits, and Dependabot proposes a new dependency version only a week after its release |
 
 Threat model and vulnerability reporting: [SECURITY.md](SECURITY.md),
 [docs/security-boundary.md](docs/security-boundary.md) and

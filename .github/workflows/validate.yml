@@ -18,6 +18,9 @@ jobs:
         with:
           # Gitleaks проверяет диапазон коммитов PR и должен видеть родительский коммит.
           fetch-depth: 0
+          # Токен CI не остаётся в .git/config: последующим шагам, включая
+          # сторонние actions и код из PR, он через git недоступен.
+          persist-credentials: false
 
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5
         with:
@@ -51,6 +54,14 @@ jobs:
           done
           pip install --require-hashes -r requirements.lock
 
+      # Сканеры безопасности - в отдельном окружении: их зависимости не смешиваются
+      # с Ansible, а в PATH окружение не добавляется, чтобы следующие шаги
+      # по-прежнему шли на Python с зависимостями проекта.
+      - name: Установка сканеров безопасности
+        run: |
+          python -m venv "$RUNNER_TEMP/ci-tools"
+          "$RUNNER_TEMP/ci-tools/bin/pip" install --require-hashes -r requirements-ci.lock
+
       - name: Установка коллекций Ansible
         run: ansible-galaxy collection install -r requirements.yml
 
@@ -61,6 +72,24 @@ jobs:
         uses: gitleaks/gitleaks-action@ff98106e4c7b2bc287b24eaf42907196329070c7  # v2
         env:
           GITHUB_TOKEN: "${{ secrets.GITHUB_TOKEN }}"
+
+      # zizmor проверяет workflow и настройки Dependabot: права токена, утечку
+      # учётных данных, подстановку данных PR в команды. С токеном он сверяет и
+      # закреплённые actions: нет ли у версии известной уязвимости и существует ли
+      # коммит в репозитории action, а не только в чьём-то форке.
+      - name: Проверка workflow GitHub Actions (zizmor)
+        env:
+          GH_TOKEN: "${{ secrets.GITHUB_TOKEN }}"
+        run: '"$RUNNER_TEMP/ci-tools/bin/zizmor" --format github .'
+
+      # Bandit ищет опасные приёмы в Python: shell с подстановкой, небезопасную
+      # десериализацию, слабую криптографию, открытие произвольных адресов. Сборка
+      # падает на находках средней и высокой серьёзности; ложные срабатывания
+      # помечены в коде комментарием nosec с номером проверки и причиной.
+      - name: Поиск уязвимостей в Python-коде (bandit)
+        run: >-
+          "$RUNNER_TEMP/ci-tools/bin/bandit" -q -r scripts roles
+          --severity-level medium --confidence-level medium
 
       - name: Проверка YAML
         run: >-

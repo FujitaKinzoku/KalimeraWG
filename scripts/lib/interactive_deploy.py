@@ -64,7 +64,8 @@ def telegram_api_result(token: str, method: str) -> object | None:
         headers={"User-Agent": "KalimeraWG-Installer/1"},
     )
     try:
-        with urllib.request.urlopen(request, timeout=15) as response:
+        # Адрес https://api.telegram.org задан выше, схема другой быть не может.
+        with urllib.request.urlopen(request, timeout=15) as response:  # nosec B310
             payload = json.load(response)
     except (OSError, ValueError):
         return None
@@ -5003,10 +5004,16 @@ def _version_key(tag: str) -> tuple[int, ...]:
 
 
 def _http_get(url: str, *, accept: str = "application/octet-stream") -> bytes:
+    """Скачать по адресу https. Другие схемы (file:, ftp:) urllib тоже открыл бы:
+    адрес, пришедший из ответа сервера или из inventory, не должен читать файлы
+    управляющего компьютера."""
+    if not url.startswith("https://"):
+        raise OSError(f"Разрешены только адреса https: {url}")
     request = urllib.request.Request(
         url, headers={"User-Agent": "KalimeraWG", "Accept": accept}
     )
-    with urllib.request.urlopen(request, timeout=30) as response:  # noqa: S310
+    # Схема проверена выше.
+    with urllib.request.urlopen(request, timeout=30) as response:  # noqa: S310  # nosec B310
         return response.read()
 
 
