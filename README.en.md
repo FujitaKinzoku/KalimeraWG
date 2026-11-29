@@ -52,6 +52,12 @@ a third server, FRONT, accepts VLESS through a Russian cloud CDN.
 - **ENTRY → EXIT cascade.** A dedicated AmneziaWG 3.1 tunnel between the
   servers, running on the kernel module with its own keys and parameters. The
   EXIT port is open to the ENTRY address only.
+- **Redeploy in one run.** A clean installation sets up the cascade with
+  everything that protects it from blocking at once: a standby EXIT, the
+  fallback transport, packet-size masking and foreign DNS through EXIT. The
+  installer asks only for the second server and the domain names, and a line at
+  the bottom of the screen shows the percentage done, the time spent and the
+  time left.
 - **Standby EXIT and fallback transport.** ENTRY moves foreign traffic to a
   second server abroad by itself when the primary one stops answering or keeps
   losing packets, and moves it back. When the direct tunnel transport is
@@ -76,6 +82,7 @@ a third server, FRONT, accepts VLESS through a Russian cloud CDN.
   tunnel is available as an option.
 - **Profiles for every client.** `performance`, `balanced`, `masking`,
   `mobile/AWG3+` for AmneziaWG 5, and a compatibility profile for KeeneticOS 4.3.
+  The external port of a profile is open only while the profile has clients.
 - **Automatic MTU.** The installer measures path MTU in both directions and
   negotiates the MTU of every segment, client configs included.
 - **No plaintext secrets on disk.** Shamir 2-of-N plus AES-256-GCM: plaintext
@@ -161,6 +168,7 @@ limited. Details, CDN settings and the failure matrix are in
 | **ENTRY** | a VPS in your country with a public IPv4. The installer runs here |
 | **EXIT** | a VPS abroad with a public IPv4 |
 | **FRONT** | optional: a VPS with a public IPv4 and a domain whose A record points to it |
+| **Standby EXIT** | optional: a second VPS abroad at another hosting provider; for the fallback transport, one domain name with an A record for the address of each EXIT |
 | **OS** | clean Ubuntu 24.04 LTS on every server |
 | **Access** | to EXIT and FRONT: SSH login **with a password** as root or as a user with `sudo` |
 | **Time** | 20–40 minutes |
@@ -204,14 +212,16 @@ By then the installer's settings already take precedence over this file.
 On ENTRY as root (`sudo -i` if you logged in as a regular user):
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/FujitaKinzoku/KalimeraWG/v3.9.0/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/FujitaKinzoku/KalimeraWG/v3.10.0/install.sh | bash
 ```
 
-The command installs the pinned `v3.9.0` release rather than the moving `main`
+The command installs the pinned `v3.10.0` release rather than the moving `main`
 branch. The installer asks for server addresses and SSH ports, your public SSH
 key, the routing mode for Russian traffic, DNS, and whether you want SOCKS5,
-Telegram and FRONT. Enter EXIT and FRONT addresses as IPv4, not DNS names.
-Never paste a private key.
+Telegram, FRONT and a standby EXIT. Enter EXIT and FRONT addresses as IPv4, not
+DNS names. Never paste a private key. Everything you choose is installed in the
+same run; a line at the bottom of the screen shows the progress. See
+[docs/interactive-deploy.md](docs/interactive-deploy.md).
 
 <details>
 <summary><b>Install through Git and review the code first</b></summary>
@@ -219,7 +229,7 @@ Never paste a private key.
 ```bash
 apt-get -o DPkg::Lock::Timeout=600 update
 apt-get -o DPkg::Lock::Timeout=600 install -y git
-git clone --branch v3.9.0 --depth 1 \
+git clone --branch v3.10.0 --depth 1 \
   https://github.com/FujitaKinzoku/KalimeraWG.git /root/KalimeraWG
 cd /root/KalimeraWG
 ./deploy
@@ -235,12 +245,21 @@ cd /root/KalimeraWG && ./deploy --resume
 
 ### 4. Connect
 
-At the end, the installer prints the first client configuration and one-time
-account passwords: save them. New clients take one command on ENTRY; the first
-VLESS profile is issued on FRONT:
+At the end, the installer prints one-time account passwords: save them. The
+first client is an ordinary `vpn-user` client: its configuration is issued on
+ENTRY by the name you gave the installer (`vpn-user` by default). New clients
+take one command; the first VLESS profile is issued on FRONT:
 
 ```bash
-vpn-user phone balanced
+vpn-user list
+```
+
+```bash
+vpn-user export NAME
+```
+
+```bash
+vpn-user phone mobile
 ```
 
 ```bash
@@ -270,7 +289,7 @@ table at login. Full reference: `kalimera-help`.
 | Status | `kalimera-status`, `awg-health --strict`, `server-audit` |
 | Self-healing | `self-heal status`: weekly summary, what was fixed and what was not; `self-heal run`, `self-heal off`, `self-heal on` |
 | Full cascade check (on ENTRY) | `cascade-check`: ENTRY, EXIT, FRONT, links and DNS; summary OK / WARN / FAIL |
-| AmneziaWG clients | `vpn-user NAME PROFILE`, `vpn-user list`, `vpn-user export NAME`, `vpn-user delete NAME` |
+| AmneziaWG clients | `vpn-user NAME PROFILE`, `vpn-user list`, `vpn-user export NAME`, `vpn-user delete NAME`; a profile's port is open while it has clients, port states are shown under `vpn-user list` |
 | VLESS clients (on FRONT) | `vless-user create NAME cdn`, `list`, `export`, `delete`; profile with a backup cascade: `vless-user auto NAME FILE` |
 | Domain routing | `ru-domain add`, `se-domain add`, `entry-domain add` |
 | Russian proxy | `ru-proxy`, `ru-proxy-set`, `ru-direct-ports`; selected addresses only through the proxy: `proxy-domain add`, `proxy-address add` |
@@ -507,8 +526,8 @@ kalimera-deploy --resume
 Move to a new release:
 
 ```bash
-sudo git -C /root/KalimeraWG fetch origin --tags
-sudo git -C /root/KalimeraWG switch --detach v3.9.0
+sudo git --no-pager -C /root/KalimeraWG fetch origin --tags --force
+sudo git --no-pager -C /root/KalimeraWG switch --detach v3.10.0
 kalimera-deploy --resume
 ```
 
@@ -538,6 +557,7 @@ full AmneziaWG 3.1 (0.85% loss on the channel instead of 6–8%), added the FRON
 role with a CDN fallback, and made the profile structure random for every
 installation.
 
+- **v3.10.0:** redeploy in one run. A clean installation sets up the standby EXIT, the fallback transport, packet-size masking, foreign DNS through EXIT and leaving a lossy path at once: the installer asks only for the second server and the domain names. The installation and `kalimera-deploy --resume` show the percentage done, the time spent and the time left at the bottom of the screen, and the time of every step at the end. The external port of a client profile is open only while the profile has clients. The first client created by the installer is now an ordinary `vpn-user` client: its configuration is issued and the client is removed by the same command; on a running cascade a plain `--resume` converts it.
 - **v3.9.0:** resistance to blocking, and masking. ENTRY moves foreign traffic to a standby EXIT by itself when the primary one stops answering or keeps losing packets, and the primary EXIT is replaced with a new server by one command. A fallback transport carries the same tunnel inside TLS when the direct one is closed. AmneziaWG 3.1 packet-size masking can be switched on without loss: the cause of the earlier loss was found and removed. The first packet before a handshake has the shape of a DNS response instead of a QUIC-like packet. FRONT can serve a site at the domain root instead of a 404. Foreign names can be resolved by the EXIT resolver inside the tunnel. sing-box 1.14.6 is pinned and is updated by its own command with a rollback. Every new feature is switched on by a command and is off until then.
 - **v3.8.0:** failures of the server itself. A server reboots by itself after a kernel panic, the kernel watchdog reboots a hung one, and under memory pressure the services that carry traffic are killed last. When the tunnel to EXIT is lost, foreign traffic is rejected instead of leaving from the ENTRY address. `cascade-check` shows the expiry of every TLS certificate of the cascade and warns 10 days ahead. Once a day ENTRY stores an encrypted copy of its state on EXIT and FRONT; `./deploy --restore-entry` restores it on a new server.
 - **v3.7.0:** unattended operation. Once a week ENTRY reboots the cascade servers one at a time when an update requires it, and does not start a reboot if a server might not come back. Telegram sends a weekly digest, announces new AmneziaWG and Xray versions and warns about domain expiry ahead of time. `cascade-check` shows the self-healing total for the whole cascade and available updates. Nightly maintenance finishes an interrupted package installation by itself and no longer fails because a mirror was unreachable once.

@@ -1,0 +1,121 @@
+---
+# Клиенты, созданные установщиком (vault_entry_initial_clients).
+#
+# Раньше такой клиент был пиром в конфигурации интерфейса и управлялся только
+# через inventory: vpn-user показывал его в списке, но не мог ни выдать его
+# конфиг, ни удалить. Теперь он один раз записывается так же, как клиент,
+# созданный командой vpn-user: peer-файл и конфигурация в каталогах ENTRY. После
+# успешного deploy установщик убирает запись из Vault.
+#
+# Задачи идут до изменения конфигурации интерфейса: когда из неё исчезает пир,
+# peer-файл уже лежит на месте, и интерфейс получает клиента обратно сразу после
+# перезапуска, даже если deploy затем остановится.
+#
+# Отметка не даёт создать клиента заново, если запись в Vault задержалась, а
+# владелец клиента уже удалил. Она лежит рядом с peer-файлами, в том же
+# зашифрованном состоянии сервера: после перезагрузки посреди неудачного deploy
+# отметка, peer-файл и прежняя конфигурация интерфейса возвращаются вместе.
+- name: "Каталоги клиентов vpn-user для передачи клиентов установки"
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0700"
+  loop:
+    - "{{ entry_initial_client_marker_dir }}"
+    - "{{ entry_initial_client_output_dir }}"
+    - "{{ entry_initial_client_dirs.main }}"
+    - "{{ entry_initial_client_dirs.legacy }}"
+    - "{{ entry_initial_client_dirs.mobile }}"
+
+- name: "Проверка, какие клиенты установки уже переданы vpn-user"
+  ansible.builtin.stat:
+    path: "{{ entry_initial_client_marker_dir }}/{{ item }}"
+  loop: "{{ vault_entry_initial_clients | map(attribute='name') | list }}"
+  register: entry_initial_client_markers
+
+- name: "Клиенты установки, которые ещё не переданы"
+  ansible.builtin.set_fact:
+    entry_initial_clients_pending: >-
+      {{ vault_entry_initial_clients
+         | selectattr('name', 'in',
+                      entry_initial_client_markers.results
+                      | rejectattr('stat.exists') | map(attribute='item') | list)
+         | list }}
+  no_log: true
+
+- name: "Проверка параметров клиентов установки"
+  ansible.builtin.assert:
+    quiet: true
+    that:
+      - item.name is match('^[A-Za-z0-9_-]+$')
+      - item.kind in ['main', 'legacy', 'mobile']
+      - item.kind != 'legacy' or (entry_legacy_client_available | default(false) | bool)
+      - item.kind != 'mobile' or (entry_mobile_client_available | default(false) | bool)
+      - item.public_key is match('^[A-Za-z0-9+/]{43}=$')
+      - item.preshared_key is match('^[A-Za-z0-9+/]{43}=$')
+      - item.address is match('^([0-9]{1,3}[.]){3}[0-9]{1,3}/32$')
+      - item.profile | length > 0
+    fail_msg: "Запись о клиенте установки в Vault неполна или относится к выключенному профилю."
+  loop: "{{ entry_initial_clients_pending }}"
+  loop_control:
+    label: "{{ item.name }}"
+  no_log: true
+
+- name: "Peer-файл клиента установки"
+  ansible.builtin.copy:
+    dest: "{{ entry_initial_client_dirs[item.kind] }}/{{ item.name }}.peer"
+    content: "{{ item.public_key }}\n{{ item.preshared_key }}\n{{ item.address }}\n{{ item.profile }}\n"
+    owner: root
+    group: root
+    mode: "0600"
+    force: false
+  loop: "{{ entry_initial_clients_pending }}"
+  loop_control:
+    label: "{{ item.name }}"
+  no_log: true
+
+# Закрытый ключ клиента есть только в его конфигурации на управляющем узле:
+# оттуда она и копируется. Без неё клиент остаётся в списке и удаляется, но
+# выдать его конфиг заново нельзя.
+- name: "Конфигурация клиента установки для vpn-user export"
+  ansible.builtin.copy:
+    src: "{{ item.config_source }}"
+    dest: "{{ entry_initial_client_output_dir }}/{{ item.name }}.conf"
+    owner: root
+    group: root
+    mode: "0600"
+    force: false
+  loop: "{{ entry_initial_clients_pending }}"
+  loop_control:
+    label: "{{ item.name }}"
+  when:
+    - item.config_source | default('') | length > 0
+    - item.config_source is file
+  register: entry_initial_client_configs
+  no_log: true
+
+- name: "Согласованный MTU в конфигурации клиента установки"
+  ansible.builtin.lineinfile:
+    path: "{{ entry_initial_client_output_dir }}/{{ item.item.name }}.conf"
+    regexp: '^MTU = '
+    line: "MTU = {{ entry_initial_client_mtu[item.item.kind] | int }}"
+  loop: "{{ entry_initial_client_configs.results }}"
+  loop_control:
+    label: "{{ item.item.name }}"
+  when: item is changed
+  no_log: true
+
+- name: "Отметка о передаче клиента установки"
+  ansible.builtin.copy:
+    dest: "{{ entry_initial_client_marker_dir }}/{{ item.name }}"
+    content: ""
+    owner: root
+    group: root
+    mode: "0600"
+    force: false
+  loop: "{{ entry_initial_clients_pending }}"
+  loop_control:
+    label: "{{ item.name }}"
+  no_log: true

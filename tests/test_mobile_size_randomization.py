@@ -58,6 +58,9 @@ class MobileSizeRandomizationTests(unittest.TestCase):
         self.assertFalse(defaults["awg3_mobile_random_trailers"])
 
     def test_fresh_install_writes_the_same_values(self) -> None:
+        # Значения установки без маскировки размеров. С маскировкой мастер пишет
+        # другие, и потерь они не дают: H1-H4 профиля одиночные (docs/awg3.md,
+        # tests/test_one_run_install.py).
         source = DEPLOY.read_text(encoding="utf-8")
         block = source[source.index("AWG3_MOBILE_FEATURE_DEFAULTS = {"):]
         block = block[: block.index("}") + 1]

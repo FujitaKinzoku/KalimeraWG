@@ -9,6 +9,9 @@ readonly main_peer_dir={{ awg_local_peer_dir | quote }}
 readonly main_iface={{ entry_client_interface | quote }}
 readonly main_config="/etc/amnezia/amneziawg/${main_iface}.conf"
 readonly main_tool=/usr/bin/awg
+readonly main_port={{ entry_awg0_listen_port | quote }}
+# Внешний порт основного профиля открыт, только пока у профиля есть клиенты.
+readonly client_port={{ awg_client_port_path | default('/usr/local/sbin/awg-client-port') | quote }}
 {% if entry_legacy_client_available | default(false) | bool %}
 readonly legacy_peer_dir={{ awg_legacy_local_peer_dir | quote }}
 readonly legacy_iface={{ entry_legacy_client_interface | quote }}
@@ -119,6 +122,42 @@ list_users() {
 {% if entry_mobile_client_available | default(false) | bool %}
     list_inventory_peers "$mobile_config" "$mobile_iface" mobile/AWG3+ "$mobile_tool"
 {% endif %}
+    list_ports
+}
+
+# Клиенты профиля: peer-файлы vpn-user и пиры, заданные в inventory.
+profile_peer_count() {
+    local directory="$1" config="$2" local_peers inventory_peers=0
+    local_peers="$(find "$directory" -maxdepth 1 -type f -name '*.peer' -printf '.' 2>/dev/null | wc -c)"
+    if [[ -r "$config" ]]; then
+        inventory_peers="$(grep -c '^\[Peer\]' "$config" || true)"
+    fi
+    echo $((local_peers + inventory_peers))
+}
+
+port_row() {
+    printf '  %-18s UDP/%-6s %-7s клиентов: %s\n' "$1" "$2" "$3" "$4"
+}
+
+# Внешний порт профиля открыт, только пока у профиля есть клиенты: с удалением
+# последнего он закрывается, с созданием первого открывается.
+list_ports() {
+    local state
+    printf '\nВнешние порты (открыты, только пока у профиля есть клиенты):\n'
+    if "$client_port" check >/dev/null 2>&1; then
+        if (( $(profile_peer_count "$main_peer_dir" "$main_config") > 0 )); then state='открыт'; else state='закрыт'; fi
+    else
+        state='не согласован: awg-health'
+    fi
+    port_row 'основной профиль' "$main_port" "$state" "$(profile_peer_count "$main_peer_dir" "$main_config")"
+{% if entry_mobile_client_available | default(false) | bool %}
+    if systemctl is-active --quiet "$mobile_service"; then state='открыт'; else state='закрыт'; fi
+    port_row 'mobile/AWG3+' {{ entry_mobile_client_listen_port | quote }} "$state" "$(profile_peer_count "$mobile_peer_dir" "$mobile_config")"
+{% endif %}
+{% if entry_legacy_client_available | default(false) | bool %}
+    if systemctl is-active --quiet "awg-quick@${legacy_iface}.service"; then state='открыт'; else state='закрыт'; fi
+    port_row 'old' {{ entry_legacy_client_listen_port | quote }} "$state" "$(profile_peer_count "$legacy_peer_dir" "$legacy_config")"
+{% endif %}
 }
 
 inventory_has_user() {
@@ -208,9 +247,21 @@ export_user_config() {
     local name="$1" output="$output_dir/$1.conf"
     if [[ ! -f "$output" || -L "$output" ]]; then
         if inventory_has_user "$name"; then
-            echo "Пользователь $name управляется зашифрованным inventory." >&2
-            echo 'Закрытый ключ первоначального клиента хранится только на управляющем узле; ENTRY не может восстановить его конфиг.' >&2
+            echo "Пользователь $name задан в зашифрованном inventory, а не создан командой vpn-user." >&2
+            echo 'Обычный kalimera-deploy --resume передаёт такого клиента команде vpn-user: после него конфиг выдаётся, а клиент удаляется.' >&2
             return 2
+        fi
+        if [[ -f "$main_peer_dir/$name.peer" ]] \
+{% if entry_legacy_client_available | default(false) | bool %}
+            || [[ -f "$legacy_peer_dir/$name.peer" ]] \
+{% endif %}
+{% if entry_mobile_client_available | default(false) | bool %}
+            || [[ -f "$mobile_peer_dir/$name.peer" ]] \
+{% endif %}
+            ; then
+            echo "Конфигурация пользователя $name на ENTRY не сохранена: его закрытый ключ есть только в файле, выданном при установке." >&2
+            echo "Если файл утерян, создайте клиента заново: vpn-user delete $name --yes, затем vpn-user $name ПРОФИЛЬ." >&2
+            return 1
         fi
         echo "Локальный VPN-пользователь $name или его конфигурация не найдены." >&2
         return 1
@@ -243,8 +294,8 @@ delete_user() {
     done
     if [[ -z "$peer_file" ]]; then
         if inventory_has_user "$name"; then
-            echo "Пользователь $name управляется зашифрованным inventory." >&2
-            echo 'Удалите его на управляющем компьютере и выполните deploy --resume; локальное удаление было бы восстановлено.' >&2
+            echo "Пользователь $name задан в зашифрованном inventory, а не создан командой vpn-user." >&2
+            echo 'Обычный kalimera-deploy --resume передаёт такого клиента команде vpn-user: после него клиент удаляется этой командой.' >&2
             return 2
         fi
         echo "Локальный VPN-пользователь $name не найден." >&2
@@ -272,6 +323,7 @@ delete_user() {
             install -m 0600 "$backup_dir/$name.peer" "$peer_file" || true
             [[ ! -f "$backup_dir/$name.conf" ]] || install -m 0600 "$backup_dir/$name.conf" "$output" || true
             systemctl restart awg-local-peer-apply.service >/dev/null 2>&1 || true
+            [[ "$iface" != "$main_iface" ]] || "$client_port" sync >/dev/null 2>&1 || true
             echo 'Удаление VPN-пользователя отменено; peer восстановлен.' >&2
         fi
         return "$rc"
@@ -287,6 +339,11 @@ delete_user() {
     rm -f "$peer_file" "$output"
     systemctl restart awg-local-peer-apply.service
 
+    # У основного профиля интерфейс остаётся поднятым (на его адресе слушает DNS
+    # ENTRY), а внешний порт закрывается, когда клиентов не осталось.
+    if [[ "$iface" == "$main_iface" ]]; then
+        "$client_port" sync
+    fi
     if [[ "$iface" != "$main_iface" ]] && ip link show "$iface" >/dev/null 2>&1; then
         remaining="$("$tool" show "$iface" peers 2>/dev/null || true)"
         if [[ -z "$remaining" ]]; then
@@ -440,6 +497,8 @@ cleanup() {
     rm -f "$private_file" "$psk_file"
     if [[ "$completed" == false ]]; then
         rm -f "$peer_file" "$output"
+        # Порт основного профиля мог открыться для клиента, которого создать не удалось.
+        [[ "$iface" != "$main_iface" ]] || "$client_port" sync >/dev/null 2>&1 || true
     fi
     if [[ "$legacy_started" == true ]]; then
         /usr/local/sbin/awg-old off >/dev/null 2>&1 || true
@@ -565,6 +624,10 @@ if ! "${apply_command[@]}"; then
     rm -f "$peer_file" "$output"
     echo 'Не удалось применить peer; созданные файлы удалены.' >&2
     exit 1
+fi
+if [[ "$iface" == "$main_iface" ]]; then
+    stage='открытие внешнего порта основного профиля'
+    "$client_port" sync
 fi
 {% if runtime_secrets_enabled | default(false) | bool %}
 stage='обновление зашифрованного runtime-пакета'

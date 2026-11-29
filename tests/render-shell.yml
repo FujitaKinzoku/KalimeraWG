@@ -257,6 +257,8 @@
               dest: awg-old
             - src: roles/operations/templates/awg-mobile.sh.j2
               dest: awg-mobile
+            - src: roles/operations/templates/awg-client-port.sh.j2
+              dest: awg-client-port
             - src: roles/entry/templates/awg-mobile-firewall.sh.j2
               dest: awg-mobile-firewall
             - src: roles/operations/templates/awg-local-peer-apply.sh.j2
@@ -870,6 +872,7 @@
               - "{{ rendered_shell_root }}/vpn-user"
               - "{{ rendered_shell_root }}/awg-old"
               - "{{ rendered_shell_root }}/awg-mobile"
+              - "{{ rendered_shell_root }}/awg-client-port"
               - "{{ rendered_shell_root }}/awg-mobile-firewall"
               - "{{ rendered_shell_root }}/awg-local-peer-apply"
               - "{{ rendered_shell_root }}/awg-dns-policy"
