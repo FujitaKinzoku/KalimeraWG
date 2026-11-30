@@ -26,7 +26,7 @@ validate_directory() {
             echo "Повреждён PSK в ${peer_file##*/}." >&2
             return 1
         }
-        python3 - "$allowed_ip" <<'PY'
+        python3 -I - "$allowed_ip" <<'PY'
 import ipaddress
 import sys
 

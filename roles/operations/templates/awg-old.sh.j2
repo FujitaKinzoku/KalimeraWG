@@ -65,7 +65,14 @@ case "${1:-status}" in
         open_firewall
         started_here=false
         if ! systemctl is-active --quiet "$service"; then
-            systemctl enable --now "$service"
+            # Без отката служба, которая не запустилась, оставалась бы включённой
+            # в автозапуск, и следующие команды vpn-user падали бы на ней же.
+            if ! systemctl enable --now "$service"; then
+                systemctl disable --now "$service" >/dev/null 2>&1 || true
+                systemctl reset-failed "$service" >/dev/null 2>&1 || true
+                echo "Интерфейс $iface не запустился и оставлен выключенным. Причина: journalctl -u $service -n 30 --no-pager" >&2
+                exit 1
+            fi
             started_here=true
         else
             systemctl enable "$service"

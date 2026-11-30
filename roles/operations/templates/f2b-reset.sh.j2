@@ -19,7 +19,7 @@ case "${1:-status}" in
         ;;
     *)
         [[ $# -eq 1 ]] || { usage >&2; exit 2; }
-        python3 - "$1" <<'PY'
+        python3 -I - "$1" <<'PY'
 import ipaddress
 import sys
 

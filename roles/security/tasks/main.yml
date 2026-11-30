@@ -94,6 +94,18 @@
     validate: /usr/bin/bash -n %s
   when: security_manage_admin_account | bool
 
+- name: Установка шлюза команд, которым нужен пароль sudo
+  ansible.builtin.template:
+    src: kalimera-admin-command.sh.j2
+    dest: "{{ security_admin_password_command_path }}"
+    owner: root
+    group: root
+    mode: "0755"
+    validate: /usr/bin/bash -n %s
+  vars:
+    security_admin_command_tier: password
+  when: security_manage_admin_account | bool
+
 - name: Разрешение только управляемых команд без пароля sudo
   ansible.builtin.template:
     src: kalimera-admin.sudoers.j2
@@ -1110,6 +1122,40 @@
   when:
     - awg_node_role == 'entry'
     - entry_legacy_client_available | default(false) | bool
+
+- name: "Запрет доступа клиентских зон к частным сетям за ENTRY и EXIT"
+  community.general.ufw:
+    rule: deny
+    route: true
+    insert: 1
+    interface_in: "{{ item.0.interface }}"
+    from_ip: "{{ item.0.subnet }}"
+    to_ip: "{{ item.1 }}"
+    comment: Изоляция частных сетей от клиентов AWG
+  loop: >-
+    {{
+      ([{'interface': entry_client_interface, 'subnet': entry_client_subnet}] +
+       ([{'interface': entry_mobile_client_interface, 'subnet': entry_mobile_client_subnet}]
+        if entry_mobile_client_available | default(false) | bool else []) +
+       ([{'interface': entry_legacy_client_interface, 'subnet': entry_legacy_client_subnet}]
+        if entry_legacy_client_available | default(false) | bool else []))
+      | product(security_client_private_destinations) | list
+    }}
+  loop_control:
+    label: "{{ item.0.interface }} -> {{ item.1 }}"
+  when: awg_node_role == 'entry'
+
+- name: "Запрет пересылки из туннеля в metadata и частные сети хостера на EXIT"
+  community.general.ufw:
+    rule: deny
+    route: true
+    insert: 1
+    interface_in: "{{ exit_awg_interface }}"
+    from_ip: "{{ exit_awg_subnet }}"
+    to_ip: "{{ item }}"
+    comment: Изоляция частных сетей хостера от VPN
+  loop: "{{ ['169.254.0.0/16'] + security_client_private_destinations }}"
+  when: awg_node_role == 'exit'
 
 - name: "Запрет доступа клиентских зон к служебной подсети ENTRY-EXIT"
   community.general.ufw:

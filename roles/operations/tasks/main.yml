@@ -573,3 +573,16 @@
     state: absent
   when: not awg_telegram_monitor_enabled | bool
   no_log: true
+
+# При runtime secrets файл выше - ссылка в tmpfs. Удалялась только ссылка: копия
+# с токеном оставалась в tmpfs, роль runtime_secrets возвращала ссылку и снова
+# запечатывала токен в пакет, поэтому после --disable-telegram токен продолжал
+# жить на сервере.
+- name: Удаление токена Telegram из хранилища runtime-секретов
+  ansible.builtin.file:
+    path: "{{ runtime_secrets_runtime_root | default('/run/kalimera-secrets') }}/telegram"
+    state: absent
+  when:
+    - not awg_telegram_monitor_enabled | bool
+    - runtime_secrets_enabled | default(false) | bool
+  no_log: true

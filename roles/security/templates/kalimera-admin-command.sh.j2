@@ -6,8 +6,53 @@ command_name="${1:-}"
 [[ -n "$command_name" ]] || { echo 'Не указана команда KalimeraWG.' >&2; exit 2; }
 shift
 
+# Эта программа стоит под двумя именами. Под первым её без пароля разрешает
+# sudoers. Под вторым правила NOPASSWD нет, поэтому sudo спрашивает пароль
+# администратора: так выполняются команды, которые раскрывают секреты каскада
+# или передают рабочую учётную запись на сервер, названный в сеансе.
+readonly tier={{ 'password' if (security_admin_command_tier | default('open')) == 'password' else 'open' }}
+password_only() {
+    [[ "$tier" == password ]] && return 0
+    echo 'Эта команда выполняется только с паролем sudo:' >&2
+    echo "  sudo {{ security_admin_password_command_path | default('/usr/local/libexec/kalimera-admin-password') }} $1" >&2
+    exit 2
+}
+
 case "$command_name" in
-    kalimera-status|kalimera-test|awg-health|server-audit|maintenance|update-all|vpn-user|vless-user|awg-mobile|awg-old|dns-status|dot-switch|doh-switch|reality-dest-switch|ru-domain|se-domain|entry-domain|proxy-domain|proxy-address|ru-proxy|ru-proxy-set|ru-direct-ports|f2b-reset|ssh-key-audit|telegram-test|exit-path|transport-guard|kalimera-secretctl|self-heal|cascade-check|kalimera-updates)
+    # Служебные действия этих программ (tick, отправка произвольного текста)
+    # выполняют только их таймеры и службы, поэтому аргументы здесь ограничены.
+    transport-guard)
+        if [[ $# -eq 0 ]] || [[ $# -eq 1 && $1 == status ]] || [[ $# -eq 2 && $1 == status && $2 == --json ]]; then
+            executable=/usr/local/sbin/transport-guard
+            [[ -x "$executable" ]] || { echo 'Команда transport-guard не установлена на этом сервере.' >&2; exit 127; }
+            exec "$executable" "$@"
+        fi
+        echo 'Разрешено: transport-guard status' >&2
+        exit 2
+        ;;
+    exit-path)
+        for argument in "$@"; do
+            case "$argument" in
+                tick|--config|--config=*)
+                    echo 'Разрешено: exit-path status, use primary|standby, auto, drill, retest, transport-drill, speed' >&2
+                    exit 2
+                    ;;
+            esac
+        done
+        executable=/usr/local/sbin/exit-path
+        [[ -x "$executable" ]] || { echo 'Команда exit-path не установлена на этом сервере.' >&2; exit 127; }
+        exec "$executable" "$@"
+        ;;
+    telegram-test)
+        if [[ $# -ne 0 ]]; then
+            echo 'Разрешено: telegram-test (без аргументов)' >&2
+            exit 2
+        fi
+        executable=/usr/local/sbin/telegram-test
+        [[ -x "$executable" ]] || { echo 'Команда telegram-test не установлена на этом сервере.' >&2; exit 127; }
+        exec "$executable"
+        ;;
+    kalimera-status|kalimera-test|awg-health|server-audit|maintenance|update-all|vpn-user|vless-user|awg-mobile|awg-old|dns-status|dot-switch|doh-switch|reality-dest-switch|ru-domain|se-domain|entry-domain|proxy-domain|proxy-address|ru-proxy|ru-proxy-set|ru-direct-ports|f2b-reset|ssh-key-audit|kalimera-secretctl|self-heal|cascade-check|kalimera-updates)
         executable="/usr/local/sbin/$command_name"
         [[ -x "$executable" ]] || { echo "Команда $command_name не установлена на этом сервере." >&2; exit 127; }
         exec "$executable" "$@"
@@ -22,7 +67,13 @@ case "$command_name" in
     kalimera-deploy)
 {% if awg_node_role == 'entry' %}
         case "${*:-}" in
-            '--resume'|'--resume --update-components'|'--resume --update-amneziawg'|'--resume --update-xray'|'--resume --update-sing-box'|'--resume --rotate-front-disguise'|'--resume --replace-front'|'--resume --commit-front-replacement'|'--resume --rollback-front-replacement'|'--resume --enable-ru-proxy'|'--resume --disable-ru-proxy'|'--resume --enable-telegram'|'--resume --disable-telegram'|'--resume --enable-standby-exit'|'--resume --disable-standby-exit'|'--resume --replace-exit'|'--resume --enable-dns-via-exit'|'--resume --disable-dns-via-exit'|'--resume --enable-fallback-transport'|'--resume --disable-fallback-transport'|'--resume --enable-loss-switch'|'--resume --disable-loss-switch'|'--resume --enable-front-site'|'--resume --disable-front-site'|'--resume --enable-size-masking'|'--resume --disable-size-masking'|'--resume --enable-dns-signature'|'--resume --disable-dns-signature'|'--summary'|'--terminal-only') ;;
+            # Установщик спрашивает адрес и пароль нового сервера и ставит на него
+            # рабочую учётную запись с действующим паролем sudo. Без пароля такую
+            # операцию мог бы запустить тот, у кого есть только SSH-ключ, и назвать
+            # свой сервер.
+            '--resume --replace-front'|'--resume --enable-standby-exit'|'--resume --replace-exit')
+                password_only "kalimera-deploy $*" ;;
+            '--resume'|'--resume --update-components'|'--resume --update-amneziawg'|'--resume --update-xray'|'--resume --update-sing-box'|'--resume --rotate-front-disguise'|'--resume --commit-front-replacement'|'--resume --rollback-front-replacement'|'--resume --enable-ru-proxy'|'--resume --disable-ru-proxy'|'--resume --enable-telegram'|'--resume --disable-telegram'|'--resume --disable-standby-exit'|'--resume --enable-dns-via-exit'|'--resume --disable-dns-via-exit'|'--resume --enable-fallback-transport'|'--resume --disable-fallback-transport'|'--resume --enable-loss-switch'|'--resume --disable-loss-switch'|'--resume --enable-front-site'|'--resume --disable-front-site'|'--resume --enable-size-masking'|'--resume --disable-size-masking'|'--resume --enable-dns-signature'|'--resume --disable-dns-signature'|'--summary'|'--terminal-only') ;;
             *) echo 'Разрешено: kalimera-deploy --resume, обновления компонентов, операции FRONT, --enable-ru-proxy, --disable-ru-proxy, --enable-telegram, --disable-telegram, --enable-standby-exit, --disable-standby-exit, --replace-exit, --enable-dns-via-exit, --disable-dns-via-exit, --enable-fallback-transport, --disable-fallback-transport, --enable-loss-switch, --disable-loss-switch, --enable-front-site, --disable-front-site, --enable-size-masking, --disable-size-masking, --enable-dns-signature, --disable-dns-signature, --summary или --terminal-only' >&2; exit 2 ;;
         esac
         [[ -x {{ (security_controller_repo_path ~ '/deploy') | quote }} ]] || {
@@ -62,8 +113,10 @@ case "$command_name" in
 {% if awg_node_role == 'entry' %}
         case "${*:-}" in
             '') backup_args=(--controller-backup) ;;
-            'key') backup_args=(--controller-backup-key) ;;
-            *) echo 'Разрешено: controller-backup (создать копию и сохранить на EXIT и FRONT), controller-backup key (показать ключ восстановления)' >&2; exit 2 ;;
+            # Ключ открывает копию, в которой лежат пароль Vault и пароли sudo всех
+            # серверов. Показ ключа поэтому требует тот же пароль sudo.
+            'key') password_only 'controller-backup key'; backup_args=(--controller-backup-key) ;;
+            *) echo 'Разрешено: controller-backup (создать копию и сохранить на EXIT и FRONT), controller-backup key (показать ключ восстановления, нужен пароль sudo)' >&2; exit 2 ;;
         esac
         [[ -x {{ (security_controller_repo_path ~ '/deploy') | quote }} ]] || {
             echo 'Управляющий репозиторий не найден.' >&2

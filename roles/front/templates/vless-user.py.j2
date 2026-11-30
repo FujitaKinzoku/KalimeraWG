@@ -53,9 +53,12 @@ def atomic_write(path: Path, data: bytes, mode: int, owner: tuple[int, int]) -> 
         with os.fdopen(descriptor, "wb") as output:
             output.write(data)
             output.flush()
+            # Права и владелец задаются через открытый файл, а не по имени:
+            # каталог экспорта принадлежит администратору, и по имени он мог бы
+            # подставить ссылку на чужой файл между созданием и chown.
+            os.fchmod(output.fileno(), mode)
+            os.fchown(output.fileno(), owner[0], owner[1])
             os.fsync(output.fileno())
-        os.chmod(temporary, mode)
-        os.chown(temporary, owner[0], owner[1])
         os.replace(temporary, path)
     finally:
         temporary.unlink(missing_ok=True)

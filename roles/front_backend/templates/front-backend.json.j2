@@ -150,6 +150,64 @@
         "protocol": "dns",
         "action": "hijack-dns"
       },
+{#
+   Клиент VLESS обычно передаёт имя сайта, а не адрес. Правила по адресам ниже
+   (российские сети front-ru-zone, список proxy-address, запрет внутренних
+   адресов) видят назначение только после действия resolve. Без него российский
+   сайт вне .ru/.рф и вне списков уходил через EXIT, хотя тот же сайт у клиента
+   AmneziaWG выходит с ENTRY, а имя, указывающее на внутренний адрес, обходило
+   запрет. Имя разрешает тот же резолвер, который потом использует выход:
+   российские зоны и списки - dnsmasq ENTRY, остальное - Unbound.
+#}
+      {
+        "inbound": ["front-reality-in"],
+        "domain_suffix": [".ru", ".xn--p1ai"],
+        "action": "resolve",
+        "server": "entry-split-dns",
+        "strategy": "ipv4_only"
+      },
+      {
+        "inbound": ["front-reality-in"],
+        "rule_set": ["front-ru-domains"{% if front_proxy_enabled %}, "front-proxy-domains"{% endif %}],
+        "action": "resolve",
+        "server": "entry-split-dns",
+        "strategy": "ipv4_only"
+      },
+      {
+        "type": "logical",
+        "mode": "and",
+        "rules": [
+          {
+            "inbound": ["front-reality-in"],
+            "domain_suffix": [".ru", ".xn--p1ai"],
+            "invert": true
+          },
+          {
+            "rule_set": ["front-ru-domains"{% if front_proxy_enabled %}, "front-proxy-domains"{% endif %}],
+            "invert": true
+          }
+        ],
+        "action": "resolve",
+        "server": "bootstrap-unbound",
+        "strategy": "ipv4_only"
+      },
+{#
+   Соединения открывает сам sing-box на ENTRY, поэтому правила FORWARD, которые
+   закрывают клиентам AmneziaWG metadata облака, служебные подсети и чужие
+   клиентские зоны, на них не действуют: это OUTPUT. Без запрета пользователь
+   VLESS доставал до 127.0.0.1 и адресов самого ENTRY, до metadata облака и до
+   частных сетей хостера за EXIT. ip_is_private не включает 100.64.0.0/10.
+#}
+      {
+        "inbound": ["front-reality-in"],
+        "ip_is_private": true,
+        "action": "reject"
+      },
+      {
+        "inbound": ["front-reality-in"],
+        "ip_cidr": ["0.0.0.0/8", "100.64.0.0/10", "198.18.0.0/15"{% if (ansible_default_ipv4 | default({})).address | default('') %}, "{{ ansible_default_ipv4.address }}/32"{% endif %}],
+        "action": "reject"
+      },
       {
         "inbound": ["front-reality-in"],
         "rule_set": ["front-se-domains"],

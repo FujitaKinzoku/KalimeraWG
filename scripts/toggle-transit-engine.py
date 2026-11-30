@@ -48,6 +48,17 @@ def set_transit_engine(production: pathlib.Path, engine: str) -> bool:
     if engine not in TRANSIT_ENGINE_VALUES:
         fail(f"Неизвестный режим {engine!r}, ожидается один из {sorted(TRANSIT_ENGINE_VALUES)}")
 
+    # Резервный EXIT работает только на kernel-движке. Роль entry проверяет это
+    # уже после того, как остановила прежний канал, поэтому deploy с таким
+    # inventory оставлял каскад без связи с EXIT. Отказ здесь - до любой записи.
+    entry_path = production / "group_vars" / "entry.yml"
+    if engine == "userspace" and entry_path.is_file():
+        if bool(load_yaml(entry_path).get("entry_standby_exit_enabled", False)):
+            fail(
+                "Userspace-движок несовместим с резервным EXIT: inventory не изменён. "
+                "Сначала отключите резервный EXIT: kalimera-deploy --resume --disable-standby-exit."
+            )
+
     changed = False
     for host, overrides in TRANSIT_ENGINE_VALUES[engine].items():
         path = production / "group_vars" / f"{host}.yml"

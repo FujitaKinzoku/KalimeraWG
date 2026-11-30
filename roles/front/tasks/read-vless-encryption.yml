@@ -1,0 +1,18 @@
+---
+# Пара VLESS Encryption действующего FRONT для переноса на новый сервер.
+# Строка encryption из этой пары записана в каждом выданном VLESS-профиле:
+# новый FRONT с новой парой перестал бы принимать все прежние профили.
+# Файлы читает root через обычный become, а не команда без пароля: закрытая
+# часть пары не должна быть доступна сеансу, у которого есть только SSH-ключ.
+- name: Копирование пары VLESS Encryption на управляющий узел
+  ansible.builtin.fetch:
+    src: "{{ item.src }}"
+    dest: "{{ front_vless_pair_output_dir }}/{{ item.name }}"
+    flat: true
+    fail_on_missing: true
+  loop:
+    - {name: decryption, src: "{{ front_vless_decryption_path }}"}
+    - {name: encryption, src: "{{ front_vless_encryption_path }}"}
+  loop_control:
+    label: "{{ item.name }}"
+  no_log: true

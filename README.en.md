@@ -295,7 +295,7 @@ table at login. Full reference: `kalimera-help`.
 | Russian proxy | `ru-proxy`, `ru-proxy-set`, `ru-direct-ports`; selected addresses only through the proxy: `proxy-domain add`, `proxy-address add` |
 | Switching features on after install | `kalimera-deploy --resume --enable-ru-proxy`, `--enable-telegram`, `--enable-standby-exit`, `--enable-fallback-transport`, `--enable-loss-switch`, `--enable-dns-via-exit`, `--enable-front-site`, `--enable-size-masking`, `--enable-dns-signature`; off: the same names with `--disable-`. One command per run |
 | Paths to EXIT (on ENTRY) | `exit-path status`, `exit-path drill`, `exit-path use standby`, `exit-path auto`, `exit-path speed`; fallback transport: `exit-path transport-drill`, `exit-path retest` |
-| Replacing the primary EXIT | `kalimera-deploy --resume --replace-exit` |
+| Replacing the primary EXIT | `kalimera-deploy --resume --replace-exit` (asks for the sudo password) |
 | DNS | `dns-status`, `dot-switch`, `doh-switch` |
 | Security | `fail2ban-client status sshd`, `f2b-reset`, `ssh-key-audit status`, `telegram-test` |
 | Maintenance | `maintenance`, `update-all`, `kalimera-deploy --resume` |
@@ -303,7 +303,7 @@ table at login. Full reference: `kalimera-help`.
 | Cascade reboot (ENTRY only) | `cascade-reboot`: check without rebooting; `cascade-reboot --yes`; `cascade-reboot status`: automation, next window, result; `cascade-reboot auto on`, `auto off` |
 | Controller state backup | on ENTRY: `controller-backup`, `controller-backup key`; on EXIT or FRONT: `controller-backup export > controller.kbk` |
 | Updates | `kalimera-updates`, `kalimera-updates install kernel`, `kalimera-deploy --resume --update-amneziawg`, `--update-xray`, `--update-sing-box` |
-| Replacing FRONT | `kalimera-deploy --resume --replace-front`, then `--commit-front-replacement` |
+| Replacing FRONT | `kalimera-deploy --resume --replace-front` (asks for the sudo password), then `--commit-front-replacement` |
 
 ```bash
 ru-domain add example.ru       # open directly from ENTRY
@@ -481,8 +481,9 @@ nothing from it.
 Do two things in advance:
 
 1. Save the recovery key outside the cascade servers, for example in a password
-   manager. On ENTRY: `controller-backup key`. Nobody can open the copy without
-   it.
+   manager. On ENTRY: `controller-backup key`; the command asks for the
+   administrator's sudo password, because the key opens the passwords of every
+   server. Nobody can open the copy without it.
 2. Pin the public address of ENTRY to your account in the cloud console
    (a reserved or static address). EXIT and FRONT accept control only from that
    address, and the AmneziaWG client configs carry it too.

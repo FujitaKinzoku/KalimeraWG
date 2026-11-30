@@ -675,6 +675,11 @@ def manage_transports(cfg: Config, state: dict, now: int) -> None:
             reason = REASON_TRANSPORT_DRILL_END
         if target != entry["transport"]:
             previous = entry["transport"]
+            # Отвечал ли путь на прежнем транспорте. Когда сервер выключен, путь
+            # по кругу пробует оба транспорта и ни на одном не отвечает: такие
+            # смены в Telegram не идут, иначе уведомление приходило бы каждые
+            # одну-три минуты, пока сервер не вернётся.
+            previous_worked = bool(entry.get("transport_ok"))
             # Устойчивость пути считается заново: на новом транспорте он ещё не отвечал.
             entry.update(
                 {
@@ -693,7 +698,9 @@ def manage_transports(cfg: Config, state: dict, now: int) -> None:
             )
             log(message)
             # О плановой проверке прямого транспорта и об учениях не сообщается.
-            if reason not in (REASON_RETEST, REASON_TRANSPORT_DRILL, REASON_TRANSPORT_DRILL_END):
+            if previous_worked and reason not in (
+                REASON_RETEST, REASON_TRANSPORT_DRILL, REASON_TRANSPORT_DRILL_END
+            ):
                 notify(cfg, message)
     if not managed:
         return
@@ -1291,6 +1298,26 @@ def command_transport_drill(cfg: Config, args: argparse.Namespace) -> int:
         return 1
     seconds = (args.minutes or 5) * 60
     state = read_state(cfg)
+    # Учение закрывает прямой транспорт пути на полторы-две минуты. Если путь
+    # несёт трафик, трафик должен на это время уйти на другой сервер; когда
+    # уйти некуда, учение оставило бы каскад без зарубежного трафика.
+    if state["active"] == name:
+        other = STANDBY if name == PRIMARY else PRIMARY
+        if read_mode(cfg) in PATH_NAMES:
+            print(
+                f"{cfg.label(name)} несёт трафик и закреплён командой exit-path use: на время "
+                "учения трафик не сможет уйти на другой сервер. Сначала: exit-path auto.",
+                file=sys.stderr,
+            )
+            return 1
+        if not path_is_healthy(state, other):
+            print(
+                f"{cfg.label(name)} несёт трафик, а {cfg.label(other)} сейчас не отвечает: "
+                "учение оставило бы каскад без зарубежного трафика. Дождитесь, пока второй "
+                "путь ответит (exit-path status), или проведите учение на нём.",
+                file=sys.stderr,
+            )
+            return 1
     state["paths"][name]["transport_drill_until"] = int(time.time()) + seconds
     write_state(cfg, state)
     state = tick(cfg)
@@ -1406,12 +1433,16 @@ def command_speed(cfg: Config, args: argparse.Namespace) -> int:
     return 0 if complete else 1
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: list[str] | None = None, config_path: Path = CONFIG_PATH) -> int:
+    # Путь к настройкам задаётся только в коде (тестами), а не командной строкой:
+    # программу без пароля вызывает ограниченный администратор, а в настройках
+    # лежат команда уведомления, юниты и пути, которые использует root.
+    # allow_abbrev=False: сокращение не должно совпасть с будущим скрытым ключом.
     parser = argparse.ArgumentParser(
         prog="exit-path",
         description="Выбор пути до EXIT: основной или резервный сервер.",
+        allow_abbrev=False,
     )
-    parser.add_argument("--config", type=Path, default=CONFIG_PATH, help=argparse.SUPPRESS)
     commands = parser.add_subparsers(dest="command")
     commands.add_parser("tick", help=argparse.SUPPRESS)
     status = commands.add_parser("status", help="показать состояние путей")
@@ -1442,7 +1473,7 @@ def main(argv: list[str] | None = None) -> int:
     if not 1 <= getattr(args, "mb", 10) <= 50:
         parser.error("размер файла для проверки скорости: от 1 до 50 МБ")
     try:
-        cfg = load_config(args.config)
+        cfg = load_config(config_path)
     except (OSError, ValueError, KeyError) as error:
         print(f"Настройки переключателя путей не читаются: {error}", file=sys.stderr)
         return 2

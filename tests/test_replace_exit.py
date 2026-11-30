@@ -433,7 +433,10 @@ class CommandTests(unittest.TestCase):
         gateway = (
             ROOT / "roles" / "security" / "templates" / "kalimera-admin-command.sh.j2"
         ).read_text(encoding="utf-8")
-        self.assertIn("'--resume --replace-exit'|", gateway)
+        # Команда передаёт рабочую учётную запись новому серверу, поэтому
+        # выполняется только с паролем sudo.
+        self.assertIn("'--resume --replace-front'|'--resume --enable-standby-exit'|'--resume --replace-exit')", gateway)
+        self.assertIn('password_only "kalimera-deploy $*" ;;', gateway)
         self.assertIn("--replace-exit,", gateway)
 
     def test_command_runs_alone_and_before_the_secret_material_step(self) -> None:

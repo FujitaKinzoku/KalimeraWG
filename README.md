@@ -294,7 +294,7 @@ systemctl --failed --no-pager
 | Российский прокси | `ru-proxy`, `ru-proxy-set`, `ru-direct-ports`; только выбранные адреса через прокси: `proxy-domain add`, `proxy-address add` |
 | Включение функций после установки | `kalimera-deploy --resume --enable-ru-proxy`, `--enable-telegram`, `--enable-standby-exit`, `--enable-fallback-transport`, `--enable-loss-switch`, `--enable-dns-via-exit`, `--enable-front-site`, `--enable-size-masking`, `--enable-dns-signature`; выключение: те же имена с `--disable-`. Одна команда за запуск |
 | Пути до EXIT (на ENTRY) | `exit-path status`, `exit-path drill`, `exit-path use standby`, `exit-path auto`, `exit-path speed`; запасной транспорт: `exit-path transport-drill`, `exit-path retest` |
-| Замена основного EXIT | `kalimera-deploy --resume --replace-exit` |
+| Замена основного EXIT | `kalimera-deploy --resume --replace-exit` (спросит пароль sudo) |
 | DNS | `dns-status`, `dot-switch`, `doh-switch` |
 | Безопасность | `fail2ban-client status sshd`, `f2b-reset`, `ssh-key-audit status`, `telegram-test` |
 | Обслуживание | `maintenance`, `update-all`, `kalimera-deploy --resume` |
@@ -302,7 +302,7 @@ systemctl --failed --no-pager
 | Перезагрузка каскада (только ENTRY) | `cascade-reboot`: проверка без перезагрузки; `cascade-reboot --yes`; `cascade-reboot status`: автоматика, ближайшее окно, итог; `cascade-reboot auto on`, `auto off` |
 | Копия состояния контроллера | на ENTRY: `controller-backup`, `controller-backup key`; на EXIT или FRONT: `controller-backup export > controller.kbk` |
 | Обновления | `kalimera-updates`, `kalimera-updates install kernel`, `kalimera-deploy --resume --update-amneziawg`, `--update-xray`, `--update-sing-box` |
-| Замена FRONT | `kalimera-deploy --resume --replace-front`, затем `--commit-front-replacement` |
+| Замена FRONT | `kalimera-deploy --resume --replace-front` (спросит пароль sudo), затем `--commit-front-replacement` |
 
 ```bash
 ru-domain add example.ru       # открывать напрямую с ENTRY
@@ -483,7 +483,9 @@ awg_telegram_label: "VK"                   # метка каскада в соо
 Сделайте заранее две вещи:
 
 1. Сохраните ключ восстановления вне серверов каскада, например в менеджере
-   паролей. На ENTRY: `controller-backup key`. Без ключа копию не открыть никому.
+   паролей. На ENTRY: `controller-backup key`; команда спросит пароль sudo
+   администратора, потому что ключ открывает пароли всех серверов. Без ключа
+   копию не открыть никому.
 2. Закрепите публичный адрес ENTRY за собой в панели облака (зарезервированный
    или статический адрес). EXIT и FRONT принимают управление только с этого
    адреса, и он же записан в конфигах клиентов AmneziaWG.

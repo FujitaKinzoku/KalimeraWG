@@ -235,7 +235,7 @@
     owner: root
     group: root
     mode: "0755"
-    validate: /usr/bin/python3 -m py_compile %s
+    validate: /usr/bin/python3 -I -m py_compile %s
   when: terminal_enabled | bool
 
 - name: Установка полной проверки с учётом роли сервера

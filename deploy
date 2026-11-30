@@ -27,9 +27,12 @@ install_controller_packages() {
 for command in python3 ssh ssh-keygen ssh-copy-id openssl sshpass ssss-split ssss-combine; do
     if ! command -v "$command" >/dev/null 2>&1; then
         printf 'Не хватает зависимостей управляющего окружения. Установить автоматически? [Y/n]: '
-        if [[ -t 0 ]]; then
+        if [[ -t 0 && ( -z "${SUDO_USER:-}" || "${SUDO_USER}" == root ) ]]; then
             # Включаем GNU Readline, хотя сам загрузочный сценарий неинтерактивен.
             # Это обеспечивает работу Backspace, Delete и клавиш со стрелками.
+            # Только при прямом запуске от root: readline bash умеет раскрывать
+            # $(...) в набранной строке (Esc, Ctrl-E), а через sudo без пароля
+            # этот вопрос мог бы увидеть ограниченный администратор.
             IFS= read -e -r answer
         else
             IFS= read -r answer

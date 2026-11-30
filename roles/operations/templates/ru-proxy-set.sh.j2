@@ -37,9 +37,9 @@ if [[ "${1:-}" == reset ]]; then
 fi
 [[ $# -eq 0 ]] || { echo 'Использование: ru-proxy-set [reset]' >&2; exit 2; }
 
-read -e -r -p 'Адрес SOCKS5: ' host
-read -e -r -p 'Порт SOCKS5: ' port
-read -e -r -p 'Имя пользователя SOCKS5 (пусто, если не требуется): ' username
+read -r -p 'Адрес SOCKS5: ' host
+read -r -p 'Порт SOCKS5: ' port
+read -r -p 'Имя пользователя SOCKS5 (пусто, если не требуется): ' username
 read -r -s -p 'Пароль SOCKS5 (ввод скрыт): ' password; echo
 [[ "$host" =~ ^[A-Za-z0-9.-]+$ && "$port" =~ ^[0-9]+$ && "$port" -ge 1 && "$port" -le 65535 ]] || { echo 'Некорректный endpoint' >&2; exit 2; }
 if { [[ -n "$username" ]] && [[ -z "$password" ]]; } || { [[ -z "$username" ]] && [[ -n "$password" ]]; }; then

@@ -126,6 +126,13 @@ class InteractiveDeployTests(unittest.TestCase):
                 mock.patch.object(
                     MODULE, "_read_front_users_over_ssh", return_value=users
                 ),
+                # Пара VLESS Encryption действующего FRONT: без неё новый сервер
+                # создал бы свою, и выданные профили перестали бы работать.
+                mock.patch.object(
+                    MODULE,
+                    "read_front_vless_encryption_pair",
+                    return_value={"decryption": "fixture-decryption-0001", "encryption": "fixture-encryption-0001"},
+                ),
                 mock.patch.object(
                     MODULE,
                     "prompt",
@@ -169,6 +176,10 @@ class InteractiveDeployTests(unittest.TestCase):
 
             decrypted = yaml.safe_load(vault.decrypt(vault_path.read_bytes()))
             self.assertEqual(decrypted["vault_front_vless_users"], users)
+            self.assertEqual(
+                decrypted["vault_front_vless_encryption_pair"],
+                {"decryption": "fixture-decryption-0001", "encryption": "fixture-encryption-0001"},
+            )
             marker = json.loads(
                 (replacement_root / "current.json").read_text(encoding="utf-8")
             )

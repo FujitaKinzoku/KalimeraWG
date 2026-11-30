@@ -907,8 +907,9 @@ class FrontBackendTests(unittest.TestCase):
 
     @staticmethod
     def proxy_rule(document: dict) -> dict | None:
+        # Только правило с выходом: те же списки стоят и в действии resolve.
         for rule in document["route"]["rules"]:
-            if "front-proxy-domains" in rule.get("rule_set", []):
+            if "outbound" in rule and "front-proxy-domains" in rule.get("rule_set", []):
                 return rule
         return None
 
@@ -947,9 +948,11 @@ class FrontBackendTests(unittest.TestCase):
                 rules = document["route"]["rules"]
                 self.assertEqual(rules[0]["action"], "sniff")
                 self.assertEqual(rules[1]["action"], "hijack-dns")
-                self.assertEqual(rules[2]["rule_set"], ["front-se-domains"])
-                self.assertEqual(rules[3], self.proxy_rule(document))
-                self.assertEqual(rules[4]["domain_suffix"], [".ru", ".xn--p1ai"])
+                # Дальше идут resolve и запрет внутренних адресов; порядок выходов прежний.
+                exits = [rule for rule in rules if "outbound" in rule]
+                self.assertEqual(exits[0]["rule_set"], ["front-se-domains"])
+                self.assertEqual(exits[1], self.proxy_rule(document))
+                self.assertEqual(exits[2]["domain_suffix"], [".ru", ".xn--p1ai"])
                 tags = [item["tag"] for item in document["route"]["rule_set"]]
                 self.assertEqual(tags[-2:], ["front-proxy-domains", "front-proxy-addresses"])
 
