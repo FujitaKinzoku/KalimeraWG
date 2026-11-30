@@ -169,6 +169,29 @@ class FooterTests(unittest.TestCase):
         self.assertEqual(terminal.data, "\n\x1b7\x1b[1;23r\x1b8\x1b[1A")
         self.assertTrue(footer.active)
 
+    def test_line_left_by_the_previous_step_is_taken_over_without_a_new_row(self) -> None:
+        # Строку уже закрепил предыдущий шаг: курсор внутри области прокрутки,
+        # перевод строки оставлял бы пустую строку на каждой смене шага.
+        terminal = FakeTerminal(rows=24)
+        footer = self.footer(terminal)
+        self.assertTrue(footer.open(held=True))
+        self.assertEqual(terminal.data, "\x1b7\x1b[1;23r\x1b8")
+        self.assertTrue(footer.active)
+
+    def test_detached_line_stays_on_the_screen(self) -> None:
+        terminal = FakeTerminal(rows=24)
+        footer = self.footer(terminal)
+        footer.open()
+        footer.draw(lambda _width: "шаг 1 из 4")
+        written = terminal.data
+        footer.detach()
+        self.assertFalse(footer.active)
+        # Ни сброса области прокрутки, ни стирания строки: её подхватит следующий шаг.
+        footer.close()
+        footer.draw(lambda _width: "поздно")
+        self.assertEqual(terminal.data, written)
+        self.assertNotIn(progress.FOOTER_RESET, terminal.data)
+
     def test_draw_writes_on_the_last_row_and_puts_the_cursor_back(self) -> None:
         terminal = FakeTerminal(rows=24, columns=100)
         footer = self.footer(terminal)
@@ -595,23 +618,62 @@ class InstallerWiringTests(unittest.TestCase):
         self.assertEqual(deploy.DEPLOY_PROGRESS.cursor, 0)
         self.assertIsNone(deploy.DEPLOY_PROGRESS.current)
 
-    def test_terminal_is_reset_after_every_tracked_run_even_a_failed_one(self) -> None:
-        # Плагин закрепляет строку внизу терминала. Если запуск оборвался раньше,
-        # чем он её снял, терминал вернёт сам установщик.
+    def tracked_run(self, kind: str, outcome: BaseException | None = None) -> tuple[str, dict[str, str]]:
+        """Что установщик записал в терминал за один шаг и с каким окружением его запустил."""
+        terminal = FakeTerminal()
+        with mock.patch.dict(os.environ, {"TERM": "xterm"}), \
+                mock.patch.object(deploy.sys, "stdout", terminal), \
+                mock.patch.object(deploy, "run", side_effect=outcome) as run:
+            os.environ.pop(progress.ENV_FOOTER, None)
+            if outcome is None:
+                deploy.run_playbook(["ansible-playbook"], kind)
+            else:
+                with self.assertRaises(type(outcome)):
+                    deploy.run_playbook(["ansible-playbook"], kind)
+        return terminal.data, run.call_args.kwargs["env"]
+
+    def test_line_stays_pinned_between_the_steps_and_is_released_after_the_last(self) -> None:
+        # Раньше терминал сбрасывался после каждого шага, и на смене шага (1 -> 2,
+        # 2 -> 3, 3 -> 4) строка пропадала, пока запускался следующий ansible-playbook.
         deploy.start_deploy_progress(list(deploy.RESUME_STAGES), self.state, self.hosts)
-        for outcome in (None, SystemExit("boom")):
+        kinds = list(deploy.RESUME_STAGES)
+        for index, kind in enumerate(kinds):
+            written, env = self.tracked_run(kind)
+            last = index == len(kinds) - 1
+            with self.subTest(step=index + 1):
+                # Шаг оставляет строку следующему; последний снимает её сам.
+                self.assertEqual(env[progress.ENV_HOLD], "0" if last else "1")
+                # Каждый шаг после первого знает, что строка уже закреплена.
+                self.assertEqual(env[progress.ENV_HELD], "1" if index else "0")
+                self.assertEqual(written, progress.FOOTER_RESET if last else "")
+                self.assertIs(deploy.DEPLOY_PROGRESS.footer_held, not last)
+
+    def test_failed_or_interrupted_step_releases_the_line(self) -> None:
+        for outcome in (SystemExit("boom"), KeyboardInterrupt()):
+            deploy.start_deploy_progress(list(deploy.RESUME_STAGES), self.state, self.hosts)
+            self.assertEqual(self.tracked_run("apply:site.yml")[0], "")
+            with self.subTest(outcome=type(outcome).__name__):
+                written, _env = self.tracked_run("verify.yml", outcome)
+                self.assertEqual(written, progress.FOOTER_RESET)
+                self.assertIs(deploy.DEPLOY_PROGRESS.footer_held, False)
+                # Повтор шага после сбоя начинает закрепление заново.
+                self.assertEqual(self.tracked_run("verify.yml")[1][progress.ENV_HELD], "0")
+
+    def test_installer_releases_the_line_when_it_stops_between_the_steps(self) -> None:
+        deploy.start_deploy_progress(list(deploy.RESUME_STAGES), self.state, self.hosts)
+        self.tracked_run("apply:site.yml")
+        for release in (deploy.release_progress_footer, deploy.finish_deploy_progress):
+            deploy.DEPLOY_PROGRESS.footer_held = True
             terminal = FakeTerminal()
-            with self.subTest(outcome=outcome), \
+            with self.subTest(release=release.__name__), \
                     mock.patch.dict(os.environ, {"TERM": "xterm"}), \
                     mock.patch.object(deploy.sys, "stdout", terminal), \
-                    mock.patch.object(deploy, "run", side_effect=outcome):
+                    mock.patch("builtins.print"):
                 os.environ.pop(progress.ENV_FOOTER, None)
-                if outcome is None:
-                    deploy.run_playbook(["ansible-playbook"], "apply:site.yml")
-                else:
-                    with self.assertRaises(SystemExit):
-                        deploy.run_playbook(["ansible-playbook"], "verify.yml")
+                release()
             self.assertEqual(terminal.data, progress.FOOTER_RESET)
+        source = Path(deploy.__file__).read_text(encoding="utf-8")
+        self.assertIn("atexit.register(release_progress_footer)", source)
 
     def test_untracked_run_writes_nothing_to_the_terminal(self) -> None:
         deploy.DEPLOY_PROGRESS = None
@@ -744,8 +806,10 @@ class PinnedLineTests(LabCase):
     ROWS, COLUMNS = 24, 110
 
     def play_in_terminal(self, extra: list[str] | None = None, interrupt: bool = False,
-                         environment: dict[str, str] | None = None) -> tuple[int, str]:
-        tracker = progress.DeployProgress(
+                         environment: dict[str, str] | None = None,
+                         tracker: progress.DeployProgress | None = None,
+                         kind: str = "apply:site.yml") -> tuple[int, str]:
+        tracker = tracker or progress.DeployProgress(
             ["apply:site.yml"], self.profile, groups=["entry", "exit"], baseline_path=None, environment={}
         )
         base = {
@@ -760,7 +824,7 @@ class PinnedLineTests(LabCase):
         process = subprocess.Popen(
             ["ansible-playbook", "-i", str(self.dir / "hosts.yml"), str(self.dir / "lab.yml"), *(extra or [])],
             stdin=subprocess.DEVNULL, stdout=slave, stderr=slave,
-            env=tracker.environment(base, "apply:site.yml"), cwd=str(self.dir), close_fds=True,
+            env=tracker.environment(base, kind), cwd=str(self.dir), close_fds=True,
         )
         os.close(slave)
         data = bytearray()
@@ -823,6 +887,38 @@ class PinnedLineTests(LabCase):
         # Итоги Ansible печатаются ещё с закреплённой строкой, итог этапа - уже после неё.
         self.assertLess(text.index("PLAY RECAP"), text.index(progress.FOOTER_RESET))
         self.assertGreater(text.rindex("Выполнено "), text.index(progress.FOOTER_RESET))
+
+    def test_line_survives_the_change_of_step(self) -> None:
+        tracker = progress.DeployProgress(
+            ["apply:site.yml", "verify.yml"], self.profile, groups=["entry", "exit"],
+            baseline_path=None, environment={},
+        )
+        code, first = self.play_in_terminal(tracker=tracker, kind="apply:site.yml")
+        self.assertEqual(code, 0, first[-2000:])
+        # Первый шаг не возвращает терминалу последнюю строку: в ней остаётся итог шага.
+        self.assertNotIn(progress.FOOTER_RESET, first)
+        self.assertGreater(first.rindex("\x1b[24;1H"), first.index("PLAY RECAP"))
+        self.assertRegex(self.draws(first)[-1], r"шаг 1 из 2: настройка серверов")
+        tracker.end(1.0)
+        self.assertTrue(tracker.footer_held)
+        code, second = self.play_in_terminal(tracker=tracker, kind="verify.yml")
+        self.assertEqual(code, 0, second[-2000:])
+        # Второй шаг занимает уже закреплённую строку без перевода строки...
+        region = second.index("\x1b[1;23r")
+        self.assertEqual(second[region - 2:region + len("\x1b[1;23r") + 2], "\x1b7\x1b[1;23r\x1b8")
+        self.assertNotIn("\x1b[1A", second)
+        self.assertRegex(self.draws(second)[0], r"шаг 2 из 2: проверка каскада")
+        # ...и, как последний, снимает её.
+        self.assertEqual(second.count(progress.FOOTER_RESET), 1)
+
+    def test_failed_step_releases_the_line_even_when_more_steps_were_planned(self) -> None:
+        tracker = progress.DeployProgress(
+            ["apply:site.yml", "verify.yml"], self.profile, groups=["entry", "exit"],
+            baseline_path=None, environment={},
+        )
+        code, text = self.play_in_terminal(["-e", "final_command=false"], tracker=tracker)
+        self.assertNotEqual(code, 0)
+        self.assertEqual(text.count(progress.FOOTER_RESET), 1)
 
     def test_interrupted_run_does_not_leave_the_terminal_cut(self) -> None:
         code, text = self.play_in_terminal(interrupt=True)

@@ -6098,8 +6098,20 @@ def start_deploy_progress(stages: list[str], state_root: Path, hosts_path: Path)
         DEPLOY_PROGRESS = deploy_progress.DeployProgress(
             stages, state_root / deploy_progress.PROFILE_NAME, groups=groups
         )
+        # Между шагами строка остаётся закреплённой. Если установщик завершится
+        # в это время (ошибка, Ctrl+C), терминал не должен остаться с урезанной
+        # областью прокрутки.
+        atexit.register(release_progress_footer)
     except (OSError, AttributeError, TypeError, ValueError, yaml.YAMLError):
         DEPLOY_PROGRESS = None
+
+
+def release_progress_footer() -> None:
+    """Вернуть терминалу обычную прокрутку при любом выходе из установщика."""
+    tracker = DEPLOY_PROGRESS
+    if tracker is not None and tracker.footer_held:
+        tracker.footer_held = False
+        deploy_progress.reset_terminal(sys.stdout)
 
 
 def finish_deploy_progress() -> None:
@@ -6107,6 +6119,9 @@ def finish_deploy_progress() -> None:
     global DEPLOY_PROGRESS
     tracker, DEPLOY_PROGRESS = DEPLOY_PROGRESS, None
     if tracker is not None and tracker.active and tracker.runs:
+        # Строка могла остаться закреплённой после шага, за которым по плану шёл
+        # ещё один: итог печатается уже в обычный терминал.
+        deploy_progress.reset_terminal(sys.stdout)
         print(tracker.summary())
 
 
@@ -6121,16 +6136,23 @@ def run_playbook(argv: list[str], kind: str) -> None:
         run(argv)
         return
     started = time.monotonic()
+    finished = False
     try:
         run(argv, env=tracker.environment(dict(os.environ), kind))
+        finished = True
     except SystemExit:
         tracker.end(time.monotonic() - started, ok=False)
         raise
     finally:
-        # Строку о ходе плагин закрепляет внизу терминала и сам же снимает. Запуск,
-        # прерванный до этого, оставил бы терминал с урезанной областью прокрутки.
-        deploy_progress.reset_terminal(sys.stdout)
-    tracker.end(time.monotonic() - started)
+        if finished:
+            tracker.end(time.monotonic() - started)
+        # Строку о ходе плагин закрепляет внизу терминала. После успешного шага,
+        # за которым идёт следующий, она остаётся на месте: иначе на каждой смене
+        # шага строка пропадала бы. После последнего шага, ошибки или прерванного
+        # запуска терминал возвращается к обычной прокрутке.
+        if not (finished and tracker.footer_held):
+            tracker.footer_held = False
+            deploy_progress.reset_terminal(sys.stdout)
 
 
 def ansible(

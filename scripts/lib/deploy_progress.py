@@ -51,6 +51,12 @@ ENV_SWITCH = "KALIMERA_PROGRESS"
 # KALIMERA_PROGRESS_FOOTER=0 оставляет только строки в потоке вывода, без
 # закреплённой строки внизу терминала.
 ENV_FOOTER = "KALIMERA_PROGRESS_FOOTER"
+# Между шагами deploy закреплённая строка остаётся на месте: шаг, закончившийся
+# успешно, её не снимает (HOLD), а следующий шаг знает, что она уже закреплена
+# (HELD). Иначе на каждой смене шага строка пропадала на несколько секунд, пока
+# запускался следующий ansible-playbook.
+ENV_HOLD = "KALIMERA_PROGRESS_HOLD"
+ENV_HELD = "KALIMERA_PROGRESS_HELD"
 
 # Как часто строка о ходе печатается в поток вывода, когда закрепить её внизу
 # терминала нельзя (вывод идёт в файл или через tee), секунды.
@@ -497,15 +503,22 @@ class Footer:
             self.stream.write(data)
             self.stream.flush()
 
-    def open(self) -> bool:
-        """Занять последнюю строку терминала. False - терминал для этого мал."""
+    def open(self, held: bool = False) -> bool:
+        """Занять последнюю строку терминала. False - терминал для этого мал.
+
+        held - строку уже закрепил предыдущий шаг deploy: курсор стоит внутри
+        области прокрутки, и освобождать последнюю строку переводом не нужно.
+        """
         rows, columns = self._size()
         if rows < FOOTER_MIN_ROWS or columns < FOOTER_MIN_COLUMNS:
             return False
         try:
-            # Перевод строки освобождает последнюю строку, если курсор стоял на
-            # ней; затем курсор возвращается внутрь области прокрутки.
-            self._write("\n" + SAVE_CURSOR + f"\033[1;{rows - 1}r" + RESTORE_CURSOR + "\033[1A")
+            if held:
+                self._write(SAVE_CURSOR + f"\033[1;{rows - 1}r" + RESTORE_CURSOR)
+            else:
+                # Перевод строки освобождает последнюю строку, если курсор стоял на
+                # ней; затем курсор возвращается внутрь области прокрутки.
+                self._write("\n" + SAVE_CURSOR + f"\033[1;{rows - 1}r" + RESTORE_CURSOR + "\033[1A")
         except (OSError, ValueError):
             return False
         self.rows = rows
@@ -530,6 +543,10 @@ class Footer:
             self._write(SAVE_CURSOR + f"\033[{rows};1H" + style + text + reset + "\033[K" + RESTORE_CURSOR)
         except (OSError, ValueError):
             self.active = False
+
+    def detach(self) -> None:
+        """Перестать рисовать, оставив строку на экране следующему шагу deploy."""
+        self.active = False
 
     def close(self) -> None:
         """Вернуть терминалу обычную прокрутку и убрать строку."""
@@ -574,6 +591,8 @@ class DeployProgress:
         self.elapsed = 0.0
         self.floor = 0
         self.runs = 0
+        # Закреплённая строка оставлена на экране до следующего шага.
+        self.footer_held = False
         # Сколько занял каждый завершённый этап: для итоговой строки.
         self.measured: list[tuple[str, float]] = []
 
@@ -603,6 +622,9 @@ class DeployProgress:
             ENV_FLOOR: str(self.floor),
             ENV_PROFILE: str(self.profile_path or ""),
             ENV_GROUPS: ",".join(self.groups),
+            # Последний шаг плана снимает строку сам.
+            ENV_HOLD: "1" if index + 1 < len(self.stages) else "0",
+            ENV_HELD: "1" if self.footer_held else "0",
         }
 
     def end(self, seconds: float, ok: bool = True) -> None:
@@ -613,9 +635,13 @@ class DeployProgress:
         index = self.current
         self.current = None
         if not ok:
+            self.footer_held = False
             return
         self.measured.append((self.stages[index], max(0.0, seconds)))
         self.cursor = index + 1
+        # Впереди есть шаги: строка остаётся закреплённой, её снимет последний
+        # шаг или сам установщик.
+        self.footer_held = self.cursor < len(self.stages)
         done = sum(self.seconds(item) for item in self.stages[: index + 1])
         whole = sum(self.seconds(item) for item in self.stages) + TAIL_SECONDS
         self.floor = max(self.floor, min(99, int(done * 100 / whole))) if whole > 0 else self.floor
