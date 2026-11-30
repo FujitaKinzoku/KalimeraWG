@@ -20,8 +20,13 @@ EXIT. Проверка - TCP-соединения через сам туннел
 путь не отвечал совсем, считаются отдельно. На выбор пути счёт не влияет, его
 показывают exit-path status и cascade-check.
 
+Когда путь не отвечает, переключатель определяет причину - блокировка адреса
+сервера, фильтр по протоколу, сбой сервера или потеря им выхода в интернет - и
+меняет исходный порт туннеля (раздел "Причина отказа и исходный порт" ниже).
+
 Состояние лежит в /run и после перезагрузки начинается с основного пути.
-Закрепление пути командой use хранится в /var/lib и перезагрузку переживает.
+Закрепление пути командой use и журнал отказов хранятся в /var/lib и
+перезагрузку переживают.
 """
 
 from __future__ import annotations
@@ -30,6 +35,7 @@ import argparse
 import fcntl
 import json
 import os
+import random
 import shutil
 import socket
 import subprocess
@@ -124,6 +130,45 @@ class Config:
         # Цепочка межсетевого экрана, которой ENTRY закрывает у себя прямой
         # транспорт пути, пока тот идёт запасным.
         self.transport_chain = str(document.get("transport_chain", "KALIMERA-TRANSIT"))
+        # Причина отказа пути и смена исходного порта (см. раздел "Причина отказа"
+        # ниже). Без этих ключей оба правила выключены.
+        # Неверное значение выключает только своё правило: переключение путей
+        # важнее, и из-за опечатки в необязательной настройке оно стоять не должно.
+        # Что именно выключено, показывает exit-path status.
+        self.problems: list[str] = []
+        self.source_port_range: tuple[int, int] | None = None
+        ports = document.get("source_port_range") or []
+        if ports:
+            try:
+                low, high = (int(value) for value in ports)
+                if not 1024 <= low < high <= 65535:
+                    raise ValueError
+                self.source_port_range = (low, high)
+            except (TypeError, ValueError):
+                self.problems.append(
+                    "диапазон исходных портов туннеля задан неверно: смена порта выключена"
+                )
+        self.source_port_after_seconds = int(document.get("source_port_after_seconds", 30))
+        self.source_port_retry_seconds = int(document.get("source_port_retry_seconds", 480))
+        # Порт, на котором EXIT отвечает отказом только ENTRY и второму EXIT; 0 -
+        # причина отказа не определяется.
+        self.liveness_port = int(document.get("liveness_port", 0))
+        if not 0 <= self.liveness_port <= 65535:
+            self.liveness_port = 0
+            self.problems.append(
+                "порт проверки адреса сервера задан неверно: причина отказа не определяется"
+            )
+        self.liveness_check_seconds = int(document.get("liveness_check_seconds", 3600))
+        # Ответ проверки старше этого срока до начала отказа ничего не доказывает.
+        self.liveness_valid_seconds = int(document.get("liveness_valid_seconds", 10800))
+        self.diagnosis_after_seconds = int(document.get("diagnosis_after_seconds", 120))
+        # Через сколько секунд причина проверяется повторно, пока не подтверждена,
+        # и как часто потом.
+        self.diagnosis_confirm_seconds = int(document.get("diagnosis_confirm_seconds", 180))
+        self.diagnosis_interval_seconds = int(document.get("diagnosis_interval_seconds", 300))
+        self.episodes_file = (
+            Path(document["episodes_file"]) if document.get("episodes_file") else None
+        )
         if not self.targets or not (1 <= self.quorum <= len(self.targets)):
             raise ValueError("число ответивших адресов должно быть от 1 до числа адресов")
         if self.fail_threshold < 1 or self.failback_seconds < 0:
@@ -182,6 +227,28 @@ def empty_state() -> dict:
                 # Адрес прямого транспорта, с которым путь работал: по его смене
                 # видно, что сервер заменён.
                 "direct_endpoint": None,
+                # Исходный порт туннеля, заданный переключателем, когда, и до какого
+                # времени не повторять неудавшуюся смену.
+                "source_port": None,
+                "port_changed_at": 0,
+                "port_retry_at": 0,
+                # До какого времени идёт плановая проверка прямого транспорта.
+                "trial_until": 0,
+                # Проверки адреса сервера из России и из-за рубежа: к какому адресу
+                # относятся, когда следующая проверка впрок, чем ответили последние
+                # и когда каждая в последний раз ответила (0 - молчит).
+                "evidence_address": None,
+                "address_check_due": 0,
+                "address_answers": None,
+                "direct_ok_at": 0,
+                "outside_ok_at": 0,
+                # Последняя проверка причины текущего отказа, подтверждённая
+                # причина, о какой уже сообщено, и сам отказ.
+                "diagnosis": None,
+                "confirmed": None,
+                "diagnosis_notified": "",
+                "notice_retry_at": 0,
+                "episode": None,
             }
             for name in PATH_NAMES
         },
@@ -682,6 +749,16 @@ def manage_transports(cfg: Config, state: dict, now: int) -> None:
             # смены в Telegram не идут, иначе уведомление приходило бы каждые
             # одну-три минуты, пока сервер не вернётся.
             previous_worked = bool(entry.get("transport_ok"))
+            # Возврат на прямой транспорт идёт с нового исходного порта: прежняя
+            # четвёрка адресов и портов могла остаться заблокированной. Правила,
+            # закрывающие прямой транспорт, снимаются ниже, уже после смены порта.
+            if target == names[0]:
+                renew_source_port(cfg, state, name, now)
+            # Плановая проверка прямого транспорта и конец учения прерывают путь
+            # намеренно. Срок - попытка на прямом, возврат на запасной и время,
+            # за которое сторож на EXIT снова его откроет.
+            if reason in (REASON_RETEST, REASON_TRANSPORT_DRILL_END):
+                entry["trial_until"] = now + 2 * cfg.transport_trial_seconds + 60
             # Устойчивость пути считается заново: на новом транспорте он ещё не отвечал.
             entry.update(
                 {
@@ -712,6 +789,516 @@ def manage_transports(cfg: Config, state: dict, now: int) -> None:
         log("правила, закрывающие прямой транспорт на ENTRY, применить не удалось")
     for name in managed:
         ensure_transport(cfg, name, state["paths"][name]["transport"])
+
+
+# --- Причина отказа и исходный порт туннеля ---
+#
+# Когда путь перестал отвечать, по проверке туннеля не видно почему, а от причины
+# зависит, что делать: ждать, менять транспорт или заменять сервер. Переключатель
+# различает случаи двумя проверками адреса сервера. Обе - TCP-соединение с
+# портом, на котором EXIT отвечает отказом только ENTRY и второму EXIT, а
+# остальным не отвечает вовсе:
+#
+#   * из России напрямую, мимо туннеля;
+#   * из-за рубежа: через туннель второго пути, то есть с адреса второго EXIT.
+#
+#   напрямую ответил                      - адрес доступен, не проходит сам туннель;
+#   напрямую молчит, из-за рубежа ответил - сервер работает, а из России его адрес
+#                                           недоступен: блокировка по адресу;
+#   молчит и из-за рубежа                 - сбой сервера или хостера.
+#
+# До проверок адреса смотрится сам туннель: если он обменялся ключами уже после
+# начала отказа, туннель работает, а не отвечают проверочные адреса за ним -
+# сервер потерял выход в интернет, и ни блокировка, ни фильтр тут ни при чём.
+#
+# «Адрес доступен, туннель не проходит» - это не только фильтр: так же выглядит
+# сервер, на котором туннель не запущен, например пока он после перезагрузки
+# открывает хранилище секретов. Отличить одно от другого с ENTRY нельзя, это
+# показывает cascade-check, который спрашивает сам сервер.
+#
+# Пинг для проверки адреса не годится: серверы каскада на него не отвечают, а к
+# заблокированному адресу он, по измерениям 2026 года, проходит в обе стороны.
+#
+# Молчание проверки что-то значит, только если до отказа она отвечала: порт мог
+# закрыть межсетевой экран хостера. Поэтому, пока путь отвечает, обе проверки раз
+# в час выполняются впрок. Проверка, которая молчит у работающего сервера,
+# считается неисправной: её прежний ответ забывается, а повтор идёт через пять
+# минут. Ответы относятся к адресу сервера и забываются, когда сервер заменён.
+#
+# Причина сообщается не сразу. Первая проверка идёт через
+# diagnosis_after_seconds после начала отказа, вторая - ещё через
+# diagnosis_confirm_seconds; в Telegram, в cascade-check и в журнал причина
+# попадает, только когда обе дали один ответ. Иначе каждая перезагрузка EXIT
+# приходила бы сообщением «сбой сервера». Подтверждённая причина остаётся, пока
+# другая не подтверждена так же: одна проверка с иным ответом её не отменяет.
+#
+# Исходный порт. ТСПУ запоминает заблокированное соединение по четвёрке адресов и
+# портов на 420 секунд, и каждый следующий пакет продлевает срок (измерено для
+# QUIC, FOCI 2026). Туннель шлёт пакеты с одного порта и повторяет попытки каждые
+# несколько секунд: такая блокировка для него не кончилась бы никогда. Поэтому
+# путь, который не отвечает на прямом транспорте, меняет исходный порт: через
+# source_port_after_seconds после начала отказа, затем не чаще раза в
+# source_port_retry_seconds и каждый раз перед возвратом на прямой транспорт.
+# Прежняя четвёрка после этого молчит. EXIT принимает пакеты ENTRY с любого порта
+# и переходит на новый адрес по первому подлинному пакету.
+#
+# Плановая проверка прямого транспорта и конец учения - не отказ: на это время
+# (trial_until) причина не определяется, порт сверх возврата не меняется, а в
+# журнал ничего не пишется. Иначе журнал заполняли бы одни проверки.
+#
+# Каждый отказ с подтверждённой причиной и числом смен порта записывается в
+# episodes_file: по нескольким отказам видно, чем они были и помогала ли смена
+# порта.
+
+DIAGNOSIS_TEXT = {
+    "uplink": (
+        "туннель до сервера работает, но через него не отвечают проверочные адреса: "
+        "сервер потерял выход в интернет"
+    ),
+    "protocol": (
+        "адрес сервера из России доступен, а туннель до него не проходит: туннель не "
+        "работает на самом сервере либо его пакеты отбрасывает фильтр по протоколу "
+        "или порту"
+    ),
+    "address": (
+        "сервер работает и отвечает из-за рубежа, а из России его адрес недоступен: "
+        "похоже на блокировку по адресу"
+    ),
+    "alive": (
+        "сервер работает и отвечает из-за рубежа, а из России туннель до него не "
+        "проходит; проверка адреса из России до отказа не отвечала, поэтому блокировку "
+        "по адресу нельзя отличить от фильтра по протоколу"
+    ),
+    "server": "сервер не отвечает ни из России, ни из-за рубежа: сбой сервера или хостера",
+    "unknown": "причину установить не удалось",
+}
+REPLACE_ADVICE = {
+    PRIMARY: "kalimera-deploy --resume --replace-exit",
+    STANDBY: "порядок замены резервного сервера: docs/standby-exit.md, раздел «Отключение и замена»",
+}
+EPISODES_KEPT = 50
+# Рукопожатие туннеля моложе этого срока - туннель работает: стороны обновляют
+# ключ не реже раза в две минуты, а без ответа ключ живёт три.
+HANDSHAKE_FRESH_SECONDS = 180
+# Через сколько секунд повторяется проверка впрок, которая не ответила.
+LIVENESS_RECHECK_SECONDS = 300
+# В пределах скольких секунд после смены порта ответ пути связывается с ней.
+PORT_CREDIT_SECONDS = 120
+# Сообщение о причине: срок отправки и через сколько повторять неотправленное.
+NOTICE_TIMEOUT_SECONDS = 20
+NOTICE_RETRY_SECONDS = 300
+
+
+def other_path(name: str) -> str:
+    return STANDBY if name == PRIMARY else PRIMARY
+
+
+def interface_exists(interface: str) -> bool:
+    return Path("/sys/class/net", interface).exists()
+
+
+def handshake_age(cfg: Config, name: str, now: int) -> int | None:
+    """Сколько секунд назад туннель пути обменялся ключами; None, если ни разу."""
+    try:
+        output = subprocess.run(
+            ["awg", "show", cfg.interface(name), "latest-handshakes"],
+            capture_output=True, text=True, timeout=10, check=False,
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    stamps = [
+        int(words[1])
+        for words in (line.split() for line in output.splitlines())
+        if len(words) == 2 and words[1].isdigit() and int(words[1]) > 0
+    ]
+    return max(0, now - max(stamps)) if stamps else None
+
+
+def tcp_answer(interface: str | None, host: str, port: int, timeout: float) -> str:
+    """Чем адрес ответил на TCP-соединение: open, refused или silent.
+
+    С интерфейсом соединение идёт через его туннель, без интерфейса - напрямую.
+    Отказ (RST) - тоже ответ: пакет дошёл до сервера и вернулся.
+    """
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as connection:
+            if interface:
+                connection.setsockopt(
+                    socket.SOL_SOCKET, SO_BINDTODEVICE, interface.encode("ascii") + b"\0"
+                )
+            connection.settimeout(timeout)
+            connection.connect((host, port))
+    except ConnectionRefusedError:
+        return "refused"
+    except (OSError, OverflowError, ValueError):
+        # Неверный адрес или порт из настроек проверку не останавливает.
+        return "silent"
+    return "open"
+
+
+def diagnosis_enabled(cfg: Config, name: str) -> bool:
+    return cfg.liveness_port > 0 and bool(cfg.paths[name].get("server_address"))
+
+
+def forget_evidence(entry: dict, address: str) -> None:
+    """Забыть ответы проверок адреса: они относились к другому серверу."""
+    entry.update(
+        {
+            "evidence_address": address,
+            "address_check_due": 0,
+            "address_answers": None,
+            "direct_ok_at": 0,
+            "outside_ok_at": 0,
+        }
+    )
+
+
+def check_address(
+    cfg: Config, state: dict, name: str, now: int, healthy: bool
+) -> tuple[str, str]:
+    """Проверить адрес сервера пути из России и из-за рубежа.
+
+    Возвращает два ответа: reached или silent; для проверки из-за рубежа ещё
+    unknown, когда второй путь сам не отвечает и проверять неоткуда. healthy -
+    путь сейчас отвечает: тогда молчащая проверка неисправна сама, и её прежний
+    ответ забывается.
+    """
+    entry = state["paths"][name]
+    address = str(cfg.paths[name]["server_address"])
+    if entry.get("evidence_address") != address:
+        forget_evidence(entry, address)
+    other = other_path(name)
+    # Через второй путь проверять можно, только пока он сам отвечает.
+    through = [None] + ([cfg.interface(other)] if path_is_healthy(state, other) else [])
+    # Обе проверки сразу: молчащая ждёт весь срок, а проверка путей идёт раз в 10 с.
+    with ThreadPoolExecutor(max_workers=len(through)) as pool:
+        answers = list(
+            pool.map(
+                lambda interface: tcp_answer(interface, address, cfg.liveness_port, cfg.probe_timeout),
+                through,
+            )
+        )
+    direct = "silent" if answers[0] == "silent" else "reached"
+    outside = "unknown"
+    if len(answers) > 1:
+        outside = "silent" if answers[1] == "silent" else "reached"
+    if direct == "reached":
+        entry["direct_ok_at"] = now
+    elif healthy:
+        entry["direct_ok_at"] = 0
+    if outside == "reached":
+        entry["outside_ok_at"] = now
+    elif outside == "silent" and healthy:
+        entry["outside_ok_at"] = 0
+    return direct, outside
+
+
+def classify_failure(cfg: Config, entry: dict, direct: str, outside: str, since: int) -> str:
+    """Причина отказа по двум проверкам адреса (см. таблицу в начале раздела).
+
+    since - начало отказа: давность прежних ответов считается от него, а не от
+    текущего времени, иначе причина долгого отказа со временем менялась бы сама.
+    """
+
+    def answered_before(key: str) -> bool:
+        seen = int(entry.get(key) or 0)
+        return seen > 0 and since - seen <= cfg.liveness_valid_seconds
+
+    if direct == "reached":
+        return "protocol"
+    if outside == "reached":
+        return "address" if answered_before("direct_ok_at") else "alive"
+    if outside == "silent" and answered_before("outside_ok_at"):
+        return "server"
+    return "unknown"
+
+
+def diagnosis_message(cfg: Config, name: str, code: str) -> str:
+    text = f"{cfg.label(name)}: {DIAGNOSIS_TEXT[code]}."
+    if code == "uplink":
+        return f"{text} Проверьте сервер: awg-health --strict на нём и его сеть в панели хостера"
+    if code == "protocol":
+        return (
+            f"{text} Запустите cascade-check: если проверки самого сервера в порядке, это "
+            "фильтр, и переключатель сам пробует другой транспорт и новый исходный порт"
+        )
+    if code == "address":
+        return f"{text} Сервер нужно заменить: {REPLACE_ADVICE[name]}"
+    if code == "alive":
+        return f"{text} Если связь не вернётся, сервер нужно заменить: {REPLACE_ADVICE[name]}"
+    if code == "server":
+        return f"{text} Проверьте сервер в панели хостера"
+    return text
+
+
+def read_episodes(cfg: Config) -> list[dict]:
+    if cfg.episodes_file is None:
+        return []
+    try:
+        saved = json.loads(cfg.episodes_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    return [item for item in saved if isinstance(item, dict)] if isinstance(saved, list) else []
+
+
+def record_episode(cfg: Config, episode: dict) -> None:
+    if cfg.episodes_file is None:
+        return
+    episodes = (read_episodes(cfg) + [episode])[-EPISODES_KEPT:]
+    try:
+        cfg.episodes_file.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+        atomic_write(cfg.episodes_file, json.dumps(episodes, ensure_ascii=False) + "\n")
+    except OSError:
+        log("журнал отказов путей записать не удалось")
+
+
+def renew_source_port(cfg: Config, state: dict, name: str, now: int) -> bool:
+    """Перевести туннель пути на новый исходный порт; False, если не удалось."""
+    if cfg.source_port_range is None or not interface_exists(cfg.interface(name)):
+        return False
+    entry = state["paths"][name]
+    low, high = cfg.source_port_range
+    chooser = random.SystemRandom()
+    # Занятый порт интерфейс не примет: пробуется другой.
+    for _ in range(6):
+        port = chooser.randint(low, high)
+        if port == entry.get("source_port"):
+            continue
+        if run_quiet(["awg", "set", cfg.interface(name), "listen-port", str(port)]) == 0:
+            entry["source_port"] = port
+            entry["port_changed_at"] = now
+            if isinstance(entry.get("episode"), dict):
+                entry["episode"]["ports"] = int(entry["episode"].get("ports") or 0) + 1
+            return True
+    # Следующая попытка не раньше обычного срока: иначе команда и запись в журнал
+    # повторялись бы на каждой проверке, пока интерфейс её не принимает.
+    entry["port_retry_at"] = now + cfg.source_port_retry_seconds
+    log(f"{cfg.label(name)}: сменить исходный порт туннеля не удалось")
+    return False
+
+
+def on_trial(entry: dict, now: int) -> bool:
+    """Идёт ли плановая проверка прямого транспорта (см. начало раздела)."""
+    return int(entry.get("trial_until") or 0) > now
+
+
+def manage_source_ports(cfg: Config, state: dict, now: int, held: bool) -> None:
+    """Сменить исходный порт путям, которые не отвечают на прямом транспорте."""
+    # Во время deploy туннели останавливаются намеренно.
+    if cfg.source_port_range is None or held:
+        return
+    for name in PATH_NAMES:
+        entry = state["paths"][name]
+        since = entry.get("fail_since")
+        if int(entry["fail"]) == 0 or since is None:
+            continue
+        # Учение, плановая проверка и запасной транспорт: порт прямого ни при чём.
+        if (
+            int(entry.get("transport_drill_until") or 0)
+            or on_trial(entry, now)
+            or transport_rank(cfg, state, name) > 0
+        ):
+            continue
+        if now - int(since) < cfg.source_port_after_seconds:
+            continue
+        changed = int(entry.get("port_changed_at") or 0)
+        if changed and now - changed < cfg.source_port_retry_seconds:
+            continue
+        if now < int(entry.get("port_retry_at") or 0):
+            continue
+        if renew_source_port(cfg, state, name, now):
+            log(
+                f"{cfg.label(name)}: путь не отвечает {format_age(now - int(since))}, "
+                "исходный порт туннеля сменён"
+            )
+
+
+def close_episode(cfg: Config, state: dict, name: str, now: int) -> str:
+    """Путь снова отвечает: записать закончившийся отказ и забыть его причину.
+
+    Возвращает сообщение о восстановлении, если о причине отказа сообщалось:
+    иначе последним словом об этом сервере осталось бы «нужно заменить».
+    """
+    entry = state["paths"][name]
+    episode = entry.get("episode")
+    farewell = ""
+    if isinstance(episode, dict):
+        started = int(episode.get("started") or now)
+        changed = int(entry.get("port_changed_at") or 0)
+        ports = int(episode.get("ports") or 0)
+        codes = [code for code in episode.get("codes") or [] if code in DIAGNOSIS_TEXT]
+        direct = transport_rank(cfg, state, name) == 0
+        # Короткий сбой без подтверждённой причины в журнал не идёт: такие бывают
+        # при каждой перезагрузке сервера.
+        if codes or episode.get("unknown") or now - started >= cfg.diagnosis_after_seconds:
+            record_episode(
+                cfg,
+                {
+                    "path": name,
+                    "started": started,
+                    "ended": now,
+                    "codes": codes,
+                    "unknown": bool(episode.get("unknown")),
+                    "ports": ports,
+                    # Через сколько секунд после смены исходного порта путь ответил:
+                    # только если ответил прямым транспортом и вскоре после смены.
+                    # Совпадение ещё не причина: сервер мог вернуться и сам.
+                    "after_port": (
+                        now - changed
+                        if ports and direct and changed >= started
+                        and now - changed <= PORT_CREDIT_SECONDS
+                        else None
+                    ),
+                    "direct": direct,
+                },
+            )
+        notified = entry.get("diagnosis_notified")
+        if notified in EPISODE_CAUSE:
+            farewell = (
+                f"{cfg.label(name)}: путь снова отвечает, отказ длился "
+                f"{format_age(now - started)}. Причина была: {EPISODE_CAUSE[notified]}."
+            )
+    entry.update(
+        {
+            "episode": None,
+            "diagnosis": None,
+            "confirmed": None,
+            "diagnosis_notified": "",
+            "notice_retry_at": 0,
+        }
+    )
+    return farewell
+
+
+def diagnose_paths(cfg: Config, state: dict, now: int, held: bool) -> list[str]:
+    """Определить причину отказа путей и вести журнал отказов.
+
+    Возвращает сообщения о восстановлении: их отправляет send_notices, когда
+    состояние уже записано.
+    """
+    farewells: list[str] = []
+    for name in PATH_NAMES:
+        entry = state["paths"][name]
+        if int(entry["fail"]) == 0:
+            # Плановая проверка кончилась, когда путь ответил на выбранном
+            # транспорте. В ту проверку, что её начала, путь ещё «отвечает» по
+            # результату на прежнем транспорте.
+            if entry.get("transport_ok"):
+                entry["trial_until"] = 0
+            if entry.get("episode") or entry.get("diagnosis") or entry.get("confirmed"):
+                farewell = close_episode(cfg, state, name, now)
+                if farewell:
+                    farewells.append(farewell)
+            if not diagnosis_enabled(cfg, name) or held or entry["healthy_since"] is None:
+                continue
+            # Сервер заменён: ответы прежнего забываются, новый проверяется сразу.
+            if entry.get("evidence_address") != str(cfg.paths[name]["server_address"]):
+                forget_evidence(entry, str(cfg.paths[name]["server_address"]))
+            # Проверки впрок: без них молчание при отказе ничего не значило бы.
+            if now >= int(entry.get("address_check_due") or 0):
+                answers = check_address(cfg, state, name, now, healthy=True)
+                entry["address_answers"] = list(answers)
+                entry["address_check_due"] = now + (
+                    cfg.liveness_check_seconds
+                    if answers == ("reached", "reached")
+                    else LIVENESS_RECHECK_SECONDS
+                )
+            continue
+        since = entry.get("fail_since")
+        # Deploy, учение и плановая проверка прямого транспорта останавливают
+        # туннель намеренно: это не отказ.
+        if (
+            since is None
+            or held
+            or int(entry.get("transport_drill_until") or 0)
+            or on_trial(entry, now)
+        ):
+            continue
+        if int(entry["fail"]) < cfg.fail_threshold:
+            continue
+        if not isinstance(entry.get("episode"), dict):
+            entry["episode"] = {"started": int(since), "codes": [], "ports": 0}
+        episode = entry["episode"]
+        if not diagnosis_enabled(cfg, name) or now - int(since) < cfg.diagnosis_after_seconds:
+            continue
+        last = entry.get("diagnosis") if isinstance(entry.get("diagnosis"), dict) else None
+        if last is not None:
+            wait = (
+                cfg.diagnosis_interval_seconds
+                if int(last.get("seen") or 0) >= 2
+                else cfg.diagnosis_confirm_seconds
+            )
+            if now - int(last.get("at") or 0) < wait:
+                continue
+        age = handshake_age(cfg, name, now)
+        # Обмен ключами после начала отказа: туннель жив. Рукопожатие, которое
+        # было до отказа, ничего не доказывает, хотя и выглядит свежим.
+        if age is not None and age <= HANDSHAKE_FRESH_SECONDS and now - age >= int(since):
+            code, direct, outside = "uplink", "", ""
+        else:
+            direct, outside = check_address(cfg, state, name, now, healthy=False)
+            code = classify_failure(cfg, entry, direct, outside, int(since))
+        seen = int(last.get("seen") or 0) + 1 if last is not None and last.get("code") == code else 1
+        entry["diagnosis"] = {
+            "code": code, "at": now, "direct": direct, "outside": outside, "seen": seen,
+        }
+        # Причина подтверждена второй проверкой: только такая идёт в журнал,
+        # cascade-check и Telegram.
+        if seen < 2:
+            continue
+        if code == "unknown":
+            # «Установить не удалось» уже подтверждённую причину не отменяет.
+            episode["unknown"] = True
+            continue
+        entry["confirmed"] = {"code": code, "at": now}
+        # Состояние читается из файла: список причин мог оказаться не списком.
+        known = episode.get("codes") if isinstance(episode.get("codes"), list) else []
+        # Последняя подтверждённая причина стоит последней.
+        episode["codes"] = [item for item in known if item != code] + [code]
+    return farewells
+
+
+def notify_cause(cfg: Config, message: str) -> bool:
+    """Отправить сообщение о причине отказа; True, если оно ушло.
+
+    Срок короче обычного: сообщений за одну проверку может быть несколько, а на
+    всю проверку у службы минута.
+    """
+    if not cfg.notify_command:
+        return True
+    return run_quiet(cfg.notify_command + [message], timeout=NOTICE_TIMEOUT_SECONDS) == 0
+
+
+def send_notices(cfg: Config, state: dict, now: int, farewells: list[str]) -> None:
+    """Отправить сообщения о причинах отказа и о восстановлении.
+
+    Вызывается после записи состояния: если Telegram отвечает медленно и служба
+    по сроку прервёт проверку, решения переключателя уже сохранены. Неотправленное
+    сообщение о причине повторяется через NOTICE_RETRY_SECONDS.
+    """
+    for message in farewells:
+        log(message)
+        notify_cause(cfg, message)
+    for name in PATH_NAMES:
+        entry = state["paths"][name]
+        confirmed = entry.get("confirmed")
+        if (
+            int(entry["fail"]) == 0
+            or not isinstance(confirmed, dict)
+            or confirmed.get("code") not in DIAGNOSIS_TEXT
+            or confirmed["code"] == entry.get("diagnosis_notified")
+            or now < int(entry.get("notice_retry_at") or 0)
+        ):
+            continue
+        message = diagnosis_message(cfg, name, confirmed["code"])
+        log(message)
+        if notify_cause(cfg, message):
+            entry["diagnosis_notified"] = confirmed["code"]
+        else:
+            entry["notice_retry_at"] = now + NOTICE_RETRY_SECONDS
+        write_state(cfg, state)
+        # Не больше одного сообщения о причине за проверку.
+        return
 
 
 def decide(state: dict, mode: str, cfg: Config, now: int) -> tuple[str, str]:
@@ -959,6 +1546,10 @@ def tick(cfg: Config, now: int | None = None) -> dict:
     for name in PATH_NAMES:
         record_probe(state, name, probe_path(cfg, name), cfg, now)
     manage_transports(cfg, state, now)
+    held = deploy_in_progress(cfg, now)
+    # Сначала причина и журнал отказов: смена порта записывается в уже открытый отказ.
+    farewells = diagnose_paths(cfg, state, now, held)
+    manage_source_ports(cfg, state, now, held)
     drill_ended = 0 < int(state.get("drill_until") or 0) <= now
     if drill_ended:
         state["drill_until"] = 0
@@ -982,6 +1573,7 @@ def tick(cfg: Config, now: int | None = None) -> dict:
     if target != state["active"]:
         if not apply_path(cfg, state, target, reason, now):
             write_state(cfg, state)
+        send_notices(cfg, state, now, farewells)
         return state
     write_state(cfg, state)
     # Маршрут мог заменить перезапуск маршрутизации или ручная команда: возвращаем
@@ -993,6 +1585,7 @@ def tick(cfg: Config, now: int | None = None) -> dict:
     # доступен, а Unbound мог успеть счесть его неработающим.
     if was_failing and int(state["paths"][state["active"]]["fail"]) == 0:
         flush_dns_infra(cfg)
+    send_notices(cfg, state, now, farewells)
     return state
 
 
@@ -1121,13 +1714,97 @@ def status_lines(cfg: Config, state: dict, mode: str, now: int) -> list[str]:
         transport = transport_text(cfg, state, name, now)
         if transport:
             lines.append(f"  {transport}")
+        lines.extend(f"  {line}" for line in diagnosis_lines(cfg, state, name, now))
     last = state.get("last_switch")
     if isinstance(last, dict) and last.get("at"):
         lines.append(
             f"Последнее переключение: {format_age(now - int(last['at']))} назад, "
             f"{cfg.label(last['from'])} → {cfg.label(last['to'])}, причина: {last['reason']}"
         )
+    episodes = read_episodes(cfg)[-3:]
+    if episodes:
+        lines.append("Последние отказы путей:")
+        lines.extend(f"  {episode_text(cfg, item, now)}" for item in reversed(episodes))
+    lines.extend(f"Настройки: {problem}" for problem in cfg.problems)
     return lines
+
+
+EPISODE_CAUSE = {
+    "uplink": "сервер был без выхода в интернет",
+    "protocol": "туннель не проходил при доступном адресе сервера",
+    "address": "блокировка по адресу",
+    "alive": "сервер работал, из России туннель не проходил",
+    "server": "сбой сервера или хостера",
+    "unknown": "причина не установлена",
+}
+
+
+def diagnosis_lines(cfg: Config, state: dict, name: str, now: int) -> list[str]:
+    """Строки exit-path status о причине отказа пути и о проверках адреса сервера."""
+    entry = state["paths"][name]
+    lines: list[str] = []
+    if int(entry["fail"]) > 0:
+        confirmed = entry.get("confirmed")
+        last = entry.get("diagnosis")
+        if isinstance(confirmed, dict) and confirmed.get("code") in DIAGNOSIS_TEXT:
+            lines.append(
+                f"причина: {DIAGNOSIS_TEXT[confirmed['code']]} "
+                f"(подтверждена {format_age(now - int(confirmed.get('at') or now))} назад)"
+            )
+        elif isinstance(last, dict) and last.get("code") in DIAGNOSIS_TEXT:
+            # До повторной проверки причина предварительная: так же выглядит
+            # обычная перезагрузка сервера.
+            head = "причина" if int(last.get("seen") or 0) >= 2 else "причина (предварительно)"
+            lines.append(
+                f"{head}: {DIAGNOSIS_TEXT[last['code']]} "
+                f"(проверено {format_age(now - int(last.get('at') or now))} назад)"
+            )
+        episode = entry.get("episode")
+        if isinstance(episode, dict) and int(episode.get("ports") or 0):
+            lines.append(f"исходный порт туннеля сменён за этот отказ: {int(episode['ports'])} раз")
+        return lines
+    answers = entry.get("address_answers")
+    if not diagnosis_enabled(cfg, name) or not isinstance(answers, list) or len(answers) != 2:
+        return lines
+    words = {
+        "reached": "отвечает",
+        "silent": "НЕ ОТВЕЧАЕТ",
+        "unknown": "не проверялась (второй путь не отвечает)",
+    }
+    text = (
+        f"проверка адреса сервера: из России {words.get(answers[0], '?')}, "
+        f"из-за рубежа {words.get(answers[1], '?')}"
+    )
+    # Проверка, которая молчит при работающем сервере, при отказе ничего не скажет.
+    if "silent" in answers:
+        text += "; при отказе пути причину установить не удастся"
+    lines.append(text)
+    return lines
+
+
+def episode_text(cfg: Config, episode: dict, now: int) -> str:
+    """Строка о закончившемся отказе пути для exit-path status."""
+    name = episode.get("path") if episode.get("path") in PATH_NAMES else PRIMARY
+    started = int(episode.get("started") or 0)
+    ended = int(episode.get("ended") or started)
+    codes = [code for code in episode.get("codes") or [] if code in EPISODE_CAUSE]
+    if codes:
+        cause = EPISODE_CAUSE[codes[-1]]
+    else:
+        cause = "причина не установлена" if episode.get("unknown") else "причина не подтверждена"
+    text = (
+        f"{format_age(now - ended)} назад, {cfg.label(name)}: не отвечал "
+        f"{format_age(ended - started)}, {cause}"
+    )
+    ports = int(episode.get("ports") or 0)
+    if ports:
+        text += f"; исходный порт сменён {ports} раз"
+        after = episode.get("after_port")
+        if isinstance(after, int):
+            text += f", путь ответил через {format_age(after)} после смены"
+    if episode.get("direct") is False:
+        text += "; путь ответил через запасной транспорт"
+    return text
 
 
 def report_rows(cfg: Config, state: dict, mode: str, now: int) -> list[tuple[str, str]]:
@@ -1159,6 +1836,15 @@ def report_rows(cfg: Config, state: dict, mode: str, now: int) -> list[tuple[str
             "проверочных адресов"
         )
         rows.append(("OK" if int(entry["fail"]) == 0 else "WARN", text))
+        # Почему путь не отвечает: от причины зависит, ждать или заменять сервер.
+        # Только причина, подтверждённая повторной проверкой.
+        confirmed = entry.get("confirmed")
+        if (
+            int(entry["fail"]) > 0
+            and isinstance(confirmed, dict)
+            and confirmed.get("code") in DIAGNOSIS_TEXT
+        ):
+            rows.append(("WARN", f"{cfg.label(name)}: {DIAGNOSIS_TEXT[confirmed['code']]}"))
     # Запасной транспорт - работающий каскад, но уже без запаса: прямой транспорт
     # до этого сервера перестал отвечать.
     for name in PATH_NAMES:

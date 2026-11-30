@@ -542,6 +542,21 @@ unexpected_public_listeners() {
     done
     read -r port_low port_high </proc/sys/net/ipv4/ip_local_port_range || true
 {% endif %}
+{% if awg_node_role == 'entry' and (entry_standby_exit_enabled | default(false) | bool) %}
+    # Переключатель путей меняет исходный порт туннеля до EXIT, когда путь не
+    # отвечает (roles/entry_exit_path). Интерфейс тогда слушает не тот порт, что
+    # в конфигурации, и остаётся на нём до перезапуска; входящие на него закрыты
+    # UFW. Порт берётся из состояния переключателя и принимается только в
+    # диапазоне, из которого переключатель его выбирает.
+    local rotated
+    while read -r rotated; do
+        if [[ "$rotated" =~ ^[0-9]+$ ]] &&
+            (( rotated >= {{ (entry_exit_path_source_port_range | default([21000, 32000]))[0] | int }} &&
+               rotated <= {{ (entry_exit_path_source_port_range | default([21000, 32000]))[1] | int }} )); then
+            known_udp="$known_udp $rotated"
+        fi
+    done < <(grep -oE '"source_port": *[0-9]+' {{ ((entry_exit_path_state_dir | default('/run/kalimera-exit-path')) ~ '/state.json') | quote }} 2>/dev/null | grep -oE '[0-9]+$' || true)
+{% endif %}
 
     while read -r proto _ _ _ endpoint _ process; do
         [[ -n "$endpoint" ]] || continue

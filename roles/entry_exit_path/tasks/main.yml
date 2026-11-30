@@ -25,6 +25,39 @@
       порог чистого пути ниже порога ухода, окна потерь от 2 до 60 минут.
   when: entry_standby_exit_enabled | default(false) | bool
 
+# Неверное значение программа не приняла бы молча: она выключила бы правило.
+# Здесь ошибка видна сразу, до изменения серверов. Порт проверки адреса не может
+# совпадать с портом SSH или запасного транспорта: правило отказа на EXIT
+# заменило бы правило, которое пускает ENTRY на этот порт.
+- name: "Проверка параметров причины отказа и смены исходного порта"
+  ansible.builtin.assert:
+    quiet: true
+    that:
+      - entry_exit_path_source_port_range is iterable
+      - entry_exit_path_source_port_range is not string
+      - entry_exit_path_source_port_range | length == 2
+      - entry_exit_path_source_port_range[0] | int >= 1024
+      - entry_exit_path_source_port_range[0] | int < entry_exit_path_source_port_range[1] | int
+      - entry_exit_path_source_port_range[1] | int <= 65535
+      - entry_exit_path_source_port_after_seconds | int >= 10
+      - entry_exit_path_source_port_retry_seconds | int > 420
+      - entry_exit_path_diagnosis_after_seconds | int >= 60
+      - entry_exit_path_diagnosis_confirm_seconds | int >= 60
+      - entry_exit_path_diagnosis_interval_seconds | int >= 60
+      - security_liveness_port | default(4434) | int >= 1
+      - security_liveness_port | default(4434) | int <= 65535
+      - >-
+        (security_liveness_port | default(4434) | int) not in
+        [ssh_listen_port | default(22) | int, ansible_port | default(22) | int,
+         transit_tls_port | default(443) | int]
+    fail_msg: >-
+      Параметры причины отказа и смены исходного порта заданы неверно.
+      entry_exit_path_source_port_range - список из двух портов, от 1024 до
+      65535, первый меньше второго, например [21000, 32000]. Повтор смены порта -
+      больше 420 секунд. security_liveness_port - от 1 до 65535 и не порт SSH и
+      не порт запасного транспорта.
+  when: entry_standby_exit_enabled | default(false) | bool
+
 # conntrack забывает соединения прежнего туннеля при переключении. Без него
 # открытые соединения клиентов висели бы до тайм-аута вместо быстрого обрыва.
 - name: "Установка conntrack для переключателя путей EXIT"
@@ -123,6 +156,9 @@
     - "{{ entry_exit_path_script_path }}"
     - "{{ entry_exit_path_config_dir }}"
     - "{{ entry_exit_path_state_dir }}"
-    - "{{ entry_exit_path_mode_file | dirname }}"
+    # Только закрепление пути, а не весь каталог: в нём лежит журнал отказов, а
+    # резервный сервер заменяют отключением и повторным подключением - как раз
+    # после отказа, запись о котором иначе пропала бы.
+    - "{{ entry_exit_path_mode_file }}"
   notify: Перечитать модули systemd для переключателя путей EXIT
   when: not (entry_standby_exit_enabled | default(false) | bool)

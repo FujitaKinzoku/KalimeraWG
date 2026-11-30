@@ -1157,6 +1157,90 @@
   loop: "{{ ['169.254.0.0/16'] + security_client_private_destinations }}"
   when: awg_node_role == 'exit'
 
+# Проверка адреса сервера (security_liveness_port в defaults). Адреса второго
+# EXIT в переменных этого сервера нет: он берётся из inventory так же, как это
+# делает роль runtime_secrets. Прежние адреса записаны в файл: после замены
+# сервера правило для его старого адреса удаляется, а не остаётся отвечать
+# чужому серверу.
+#
+# Порт не может совпадать с портом SSH или запасного транспорта. Правило отказа
+# с тем же адресом и портом, что у разрешения «Подтверждённая автоматизация
+# SSH», UFW принял бы за изменение того же правила: ENTRY получал бы отказ на
+# каждое новое SSH-соединение с этим сервером.
+- name: "Проверка порта проверки адреса сервера"
+  ansible.builtin.assert:
+    quiet: true
+    that:
+      - security_liveness_port | int >= 1
+      - security_liveness_port | int <= 65535
+      - >-
+        (security_liveness_port | int) not in
+        [ansible_port | default(22) | int, ssh_listen_port | int,
+         transit_tls_port | default(443) | int]
+    fail_msg: >-
+      security_liveness_port ({{ security_liveness_port }}) должен быть от 1 до
+      65535 и не совпадать с портом SSH и портом запасного транспорта.
+  when:
+    - awg_node_role == 'exit'
+    - security_liveness_enabled | bool
+
+- name: "Адреса, которым EXIT отвечает на проверку адреса сервера"
+  ansible.builtin.set_fact:
+    security_liveness_wanted: >-
+      {%- set found = [security_interserver_peer_ipv4 | default('')] -%}
+      {%- for peer in (groups['exit'] | default([])) if peer != inventory_hostname -%}
+      {%-   set _ = found.append(hostvars[peer].runtime_secrets_advertise_ipv4
+                                 | default(hostvars[peer].ansible_host | default(''))) -%}
+      {%- endfor -%}
+      {{ (found | map('string') | select('match', '^(?:[0-9]{1,3}[.]){3}[0-9]{1,3}$') | unique
+          | map('regex_replace', '$', ':' ~ (security_liveness_port | int)) | list)
+         if ((security_liveness_enabled | bool) and (groups['exit'] | default([]) | length > 1))
+         else [] }}
+  when: awg_node_role == 'exit'
+
+- name: "Чтение прежних адресов проверки адреса сервера"
+  ansible.builtin.slurp:
+    src: "{{ security_liveness_state_path }}"
+  register: security_liveness_previous_file
+  failed_when: false
+  when: awg_node_role == 'exit'
+
+- name: "Удаление ответа на проверку адреса для прежних адресов"
+  community.general.ufw:
+    rule: reject
+    port: "{{ item.split(':')[1] }}"
+    proto: tcp
+    interface: "{{ exit_wan_interface }}"
+    direction: in
+    from_ip: "{{ item.split(':')[0] }}"
+    delete: true
+  loop: >-
+    {{ ((security_liveness_previous_file.content | default('') | b64decode).split()
+        | select('match', '^(?:[0-9]{1,3}[.]){3}[0-9]{1,3}:[0-9]{1,5}$') | list)
+       | difference(security_liveness_wanted) }}
+  when: awg_node_role == 'exit'
+
+- name: "Ответ отказом на проверку адреса сервера с ENTRY и второго EXIT"
+  community.general.ufw:
+    rule: reject
+    port: "{{ item.split(':')[1] }}"
+    proto: tcp
+    interface: "{{ exit_wan_interface }}"
+    direction: in
+    from_ip: "{{ item.split(':')[0] }}"
+    comment: Проверка адреса сервера
+  loop: "{{ security_liveness_wanted }}"
+  when: awg_node_role == 'exit'
+
+- name: "Запись адресов проверки адреса сервера"
+  ansible.builtin.copy:
+    dest: "{{ security_liveness_state_path }}"
+    content: "{{ security_liveness_wanted | join('\n') }}\n"
+    owner: root
+    group: root
+    mode: "0600"
+  when: awg_node_role == 'exit'
+
 - name: "Запрет доступа клиентских зон к служебной подсети ENTRY-EXIT"
   community.general.ufw:
     rule: deny
