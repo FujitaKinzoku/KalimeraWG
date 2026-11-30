@@ -10,6 +10,15 @@
 # - PPA нужен (первая установка или явное обновление) - понятная остановка
 #   до каких-либо изменений;
 # - не ответили репозитории Ubuntu - остановка, как и прежде.
+#
+# Не скачанный индекс Ubuntu часто временный: зеркало обновляется, один из его
+# адресов не отвечает. Повторы самого apt (Acquire::Retries) идут подряд за
+# несколько секунд и такой сбой не переживают, а остановка здесь стоит целого
+# deploy: к этому месту другие серверы каскада уже настроены. Поэтому запрос
+# повторяется с паузой. Повтор нужен только для источников Ubuntu: недоступный
+# PPA разбирается ниже и ждать его часами незачем. На последней попытке условие
+# until выполняется всегда, иначе Ansible заменил бы понятную остановку ниже
+# общей ошибкой задачи.
 - name: Обновление списков пакетов APT
   ansible.builtin.command:
     argv:
@@ -24,6 +33,14 @@
   register: common_apt_update
   changed_when: false
   failed_when: common_apt_update.rc != 0
+  until: >-
+    (common_apt_update.attempts | default(1) | int) > (common_apt_refresh_retries | default(3) | int)
+    or (((common_apt_update.stdout | default('')) ~ '\n' ~ (common_apt_update.stderr | default('')))
+        | regex_findall('Failed to fetch (\S+)')
+        | reject('search', common_apt_optional_source_pattern | regex_escape)
+        | list | length == 0)
+  retries: "{{ common_apt_refresh_retries | default(3) | int }}"
+  delay: "{{ common_apt_refresh_retry_delay | default(20) | int }}"
 
 - name: Проверка установленных пакетов AmneziaWG
   ansible.builtin.command:
@@ -47,6 +64,14 @@
          reject('search', common_apt_optional_source_pattern | regex_escape) | list }}
     common_amneziawg_present: >-
       {{ (common_amneziawg_installed.stdout | default('')) is match('^ii') }}
+    # Строки apt целиком: адрес и причина, которую назвал сам apt (нет
+    # соединения, не разрешается имя, ответ 5xx, зеркало обновляется). Без
+    # причины по сообщению нельзя понять, что именно не работает.
+    common_apt_unreachable_details: >-
+      {{ (common_apt_update.stdout ~ '\n' ~ common_apt_update.stderr) |
+         regex_findall('Failed to fetch (\S[^\n]*)') |
+         map('regex_replace', '\s+', ' ') | map('trim') | unique |
+         reject('search', common_apt_optional_source_pattern | regex_escape) | list }}
   vars:
     common_apt_failed_sources: >-
       {{ (common_apt_update.stdout ~ '\n' ~ common_apt_update.stderr) |
@@ -55,8 +80,10 @@
 - name: Остановка при недоступных репозиториях Ubuntu
   ansible.builtin.fail:
     msg: >-
-      Не отвечают репозитории пакетов: {{ common_apt_unreachable_other | join(', ') }}.
-      Серверы не изменены; повторите deploy, когда репозитории станут доступны.
+      Не отвечают репозитории пакетов (попыток: {{ common_apt_update.attempts | default(1) }}):
+      {{ common_apt_unreachable_details | join('; ') }}.
+      Этот сервер не изменён; повторите deploy, когда репозитории станут доступны.
+      Проверить на сервере: sudo apt-get update
   when: common_apt_unreachable_other | length > 0
 
 - name: Остановка, если без PPA AmneziaWG нельзя продолжить

@@ -40,16 +40,30 @@ def run_refresh(
     amneziawg_installed: bool = True,
     refresh: bool = False,
     role: str = "entry",
+    transient_stderr: str = "",
+    transient_runs: int = 0,
 ) -> subprocess.CompletedProcess[str]:
+    """Выполнить apt-refresh.yml настоящим Ansible с подставным apt-get.
+
+    Первые transient_runs запусков apt-get печатают transient_stderr, остальные -
+    apt_stderr. Число запусков возвращается в поле apt_calls результата.
+    """
     playbook_bin = shutil.which("ansible-playbook")
     if playbook_bin is None or os.name == "nt":
         raise unittest.SkipTest("нужен ansible-playbook на Linux")
     with tempfile.TemporaryDirectory() as temporary:
         root = Path(temporary)
         apt = root / "apt-get"
+        calls = root / "apt-calls"
         apt.write_text(
             "#!/usr/bin/env bash\n"
+            f"calls=$(( $(cat {calls} 2>/dev/null || echo 0) + 1 ))\n"
+            f"echo \"$calls\" >{calls}\n"
             "printf 'Hit:1 http://archive.ubuntu.com/ubuntu noble InRelease\\n'\n"
+            f"if (( calls <= {transient_runs} )); then\n"
+            f"cat >&2 <<'EOF'\n{transient_stderr}EOF\n"
+            "exit 0\n"
+            "fi\n"
             f"cat >&2 <<'EOF'\n{apt_stderr}EOF\n"
             f"exit {apt_rc}\n",
             encoding="utf-8",
@@ -73,6 +87,8 @@ def run_refresh(
                     awg_node_role: {role}
                     awg_package_refresh: {str(refresh).lower()}
                     common_apt_optional_source_pattern: ppa.launchpadcontent.net/amnezia/
+                    common_apt_refresh_retries: 3
+                    common_apt_refresh_retry_delay: 0
                     common_apt_get_path: {apt}
                     common_dpkg_query_path: {dpkg}
                   tasks:
@@ -81,12 +97,14 @@ def run_refresh(
             ),
             encoding="utf-8",
         )
-        return subprocess.run(
+        result = subprocess.run(
             [playbook_bin, "-i", "localhost,", str(playbook)],
             capture_output=True,
             text=True,
             env={**os.environ, "ANSIBLE_NOCOLOR": "1", "ANSIBLE_FORCE_COLOR": "0"},
         )
+        result.apt_calls = int(calls.read_text(encoding="utf-8")) if calls.exists() else 0  # type: ignore[attr-defined]
+        return result
 
 
 class AptRefreshTests(unittest.TestCase):
@@ -94,10 +112,27 @@ class AptRefreshTests(unittest.TestCase):
         result = run_refresh()
         self.assertEqual(result.returncode, 0, result.stdout)
         self.assertNotIn("недоступен", result.stdout)
+        self.assertEqual(result.apt_calls, 1)
 
     def test_ppa_down_with_installed_packages_continues(self) -> None:
         result = run_refresh(apt_stderr=PPA_DOWN)
         self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn("PPA AmneziaWG на Launchpad сейчас недоступен", result.stdout)
+        # Launchpad бывает недоступен часами: ждать его повторами незачем.
+        self.assertEqual(result.apt_calls, 1)
+
+    def test_transient_ubuntu_failure_is_retried_and_deploy_continues(self) -> None:
+        # Каскад VK, 2026-11-30: на обоих EXIT не скачались два индекса Ubuntu,
+        # и deploy остановился, когда ENTRY уже был настроен.
+        result = run_refresh(transient_stderr=MIRROR_DOWN, transient_runs=2)
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(result.apt_calls, 3)
+        self.assertNotIn("Не отвечают репозитории пакетов", result.stdout)
+
+    def test_transient_ubuntu_failure_with_ppa_down_continues_with_the_warning(self) -> None:
+        result = run_refresh(transient_stderr=MIRROR_DOWN + PPA_DOWN, transient_runs=1, apt_stderr=PPA_DOWN)
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(result.apt_calls, 2)
         self.assertIn("PPA AmneziaWG на Launchpad сейчас недоступен", result.stdout)
 
     def test_ppa_down_on_first_install_stops_clearly(self) -> None:
@@ -116,10 +151,31 @@ class AptRefreshTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("Не отвечают репозитории пакетов", result.stdout)
         self.assertIn("mirror.example.invalid", result.stdout)
+        # Первая попытка и три повтора; остановка называет причину словами apt.
+        self.assertEqual(result.apt_calls, 4)
+        self.assertIn("попыток: 4", result.stdout)
+        self.assertIn(
+            "http://mirror.example.invalid/ubuntu/dists/noble-updates/InRelease"
+            " Could not connect to mirror.example.invalid:80, connection timed out",
+            result.stdout,
+        )
+        self.assertIn("Этот сервер не изменён", result.stdout)
+        # Понятная остановка, а не общая ошибка задачи с исчерпанными повторами.
+        self.assertNotIn('"attempts": 4, "changed": false, "cmd"', result.stdout)
+
+    def test_stop_names_only_ubuntu_sources_when_the_ppa_is_down_too(self) -> None:
+        result = run_refresh(apt_stderr=MIRROR_DOWN + PPA_DOWN)
+        self.assertNotEqual(result.returncode, 0)
+        stop = result.stdout[result.stdout.index("Не отвечают репозитории пакетов"):]
+        stop = stop[:stop.index("Этот сервер не изменён")]
+        self.assertIn("mirror.example.invalid", stop)
+        self.assertNotIn("ppa.launchpadcontent.net", stop)
 
     def test_apt_error_exit_stops(self) -> None:
         result = run_refresh(apt_stderr="E: The repository is not signed.\n", apt_rc=100)
         self.assertNotEqual(result.returncode, 0)
+        # Ошибка самого apt не сетевая: повторы её не исправят.
+        self.assertEqual(result.apt_calls, 1)
 
     def test_front_ignores_amneziawg_check(self) -> None:
         result = run_refresh(role="front", amneziawg_installed=False)
