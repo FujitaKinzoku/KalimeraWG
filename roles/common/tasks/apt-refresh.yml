@@ -9,16 +9,34 @@
 # - не ответил только PPA, пакеты уже стоят и не обновляются - предупреждение;
 # - PPA нужен (первая установка или явное обновление) - понятная остановка
 #   до каких-либо изменений;
-# - не ответили репозитории Ubuntu - остановка, как и прежде.
+# - не ответили репозитории Ubuntu, сервер уже прошёл полный deploy и пакеты
+#   не обновляются - предупреждение: всё нужное уже установлено;
+# - не ответили репозитории Ubuntu при первой установке или обновлении
+#   пакетов - остановка.
 #
 # Не скачанный индекс Ubuntu часто временный: зеркало обновляется, один из его
-# адресов не отвечает. Повторы самого apt (Acquire::Retries) идут подряд за
-# несколько секунд и такой сбой не переживают, а остановка здесь стоит целого
-# deploy: к этому месту другие серверы каскада уже настроены. Поэтому запрос
-# повторяется с паузой. Повтор нужен только для источников Ubuntu: недоступный
-# PPA разбирается ниже и ждать его часами незачем. На последней попытке условие
-# until выполняется всегда, иначе Ansible заменил бы понятную остановку ниже
-# общей ошибкой задачи.
+# адресов не отвечает. Повторы самого apt (Acquire::Retries) здесь не помогают:
+# адрес, соединение с которым один раз истекло по времени, apt до конца запуска
+# считает негодным и больше не пробует. Поэтому запрос повторяется новым
+# запуском с паузой. Повтор нужен только для источников Ubuntu: недоступный PPA
+# разбирается ниже и ждать его часами незачем. Установленному серверу свежие
+# списки нужны редко, а каждая неудачная попытка - до минуты ожидания, поэтому
+# ему хватает одного повтора. На последней попытке условие until выполняется
+# всегда, иначе Ansible заменил бы понятное сообщение ниже общей ошибкой задачи.
+#
+# Остановка на установленном сервере вредила больше, чем помогала. 30.11.2026
+# archive.ubuntu.com и security.ubuntu.com отвечали серверам EXIT через раз, и
+# deploy обоих каскадов обрывался на этом месте, когда ENTRY уже был настроен, а
+# итоговые шаги (запечатывание секретов и контрольных сумм) не выполнялись.
+# Пакеты при этом скачивать было не нужно.
+
+# Манифест контрольных сумм записывает последний шаг deploy на каждом сервере.
+# Он есть - значит, сервер уже проходил deploy целиком и его пакеты стоят.
+- name: Проверка, что сервер уже проходил полный deploy
+  ansible.builtin.stat:
+    path: "{{ awg_managed_integrity_manifest | default('/var/lib/awg-iac/security/managed-files.sha256') }}"
+  register: common_deployed_marker
+
 - name: Обновление списков пакетов APT
   ansible.builtin.command:
     argv:
@@ -34,13 +52,19 @@
   changed_when: false
   failed_when: common_apt_update.rc != 0
   until: >-
-    (common_apt_update.attempts | default(1) | int) > (common_apt_refresh_retries | default(3) | int)
+    (common_apt_update.attempts | default(1) | int) > (common_apt_refresh_retry_limit | int)
     or (((common_apt_update.stdout | default('')) ~ '\n' ~ (common_apt_update.stderr | default('')))
         | regex_findall('Failed to fetch (\S+)')
         | reject('search', common_apt_optional_source_pattern | regex_escape)
         | list | length == 0)
   retries: "{{ common_apt_refresh_retries | default(3) | int }}"
   delay: "{{ common_apt_refresh_retry_delay | default(20) | int }}"
+  vars:
+    common_apt_refresh_retry_limit: >-
+      {{ [1, common_apt_refresh_retries | default(3) | int] | min
+         if (common_deployed_marker.stat.exists | default(false))
+            and not (awg_package_refresh | default(false) | bool)
+         else (common_apt_refresh_retries | default(3) | int) }}
 
 - name: Проверка установленных пакетов AmneziaWG
   ansible.builtin.command:
@@ -64,6 +88,7 @@
          reject('search', common_apt_optional_source_pattern | regex_escape) | list }}
     common_amneziawg_present: >-
       {{ (common_amneziawg_installed.stdout | default('')) is match('^ii') }}
+    common_server_deployed: "{{ common_deployed_marker.stat.exists | default(false) }}"
     # Строки apt целиком: адрес и причина, которую назвал сам apt (нет
     # соединения, не разрешается имя, ответ 5xx, зеркало обновляется). Без
     # причины по сообщению нельзя понять, что именно не работает.
@@ -84,7 +109,23 @@
       {{ common_apt_unreachable_details | join('; ') }}.
       Этот сервер не изменён; повторите deploy, когда репозитории станут доступны.
       Проверить на сервере: sudo apt-get update
-  when: common_apt_unreachable_other | length > 0
+  when:
+    - common_apt_unreachable_other | length > 0
+    - (not common_server_deployed | bool) or (awg_package_refresh | default(false) | bool)
+
+- name: Предупреждение о недоступных репозиториях Ubuntu
+  ansible.builtin.debug:
+    msg: >-
+      Репозитории Ubuntu сейчас не отвечают (попыток: {{ common_apt_update.attempts | default(1) }}):
+      {{ common_apt_unreachable_details | join('; ') }}.
+      Сервер уже установлен, поэтому deploy продолжается на сохранённых списках
+      пакетов. Если какой-то пакет придётся скачать, deploy остановится на его
+      установке. Обновления безопасности на этот сервер не придут, пока
+      репозитории не отвечают: проверьте sudo apt-get update.
+  when:
+    - common_apt_unreachable_other | length > 0
+    - common_server_deployed | bool
+    - not (awg_package_refresh | default(false) | bool)
 
 - name: Остановка, если без PPA AmneziaWG нельзя продолжить
   ansible.builtin.fail:

@@ -42,11 +42,14 @@ def run_refresh(
     role: str = "entry",
     transient_stderr: str = "",
     transient_runs: int = 0,
+    deployed: bool = False,
 ) -> subprocess.CompletedProcess[str]:
     """Выполнить apt-refresh.yml настоящим Ansible с подставным apt-get.
 
     Первые transient_runs запусков apt-get печатают transient_stderr, остальные -
     apt_stderr. Число запусков возвращается в поле apt_calls результата.
+    deployed - на сервере есть манифест контрольных сумм, то есть полный deploy
+    на нём уже проходил.
     """
     playbook_bin = shutil.which("ansible-playbook")
     if playbook_bin is None or os.name == "nt":
@@ -55,6 +58,9 @@ def run_refresh(
         root = Path(temporary)
         apt = root / "apt-get"
         calls = root / "apt-calls"
+        manifest = root / "managed-files.sha256"
+        if deployed:
+            manifest.write_text("", encoding="utf-8")
         apt.write_text(
             "#!/usr/bin/env bash\n"
             f"calls=$(( $(cat {calls} 2>/dev/null || echo 0) + 1 ))\n"
@@ -89,6 +95,7 @@ def run_refresh(
                     common_apt_optional_source_pattern: ppa.launchpadcontent.net/amnezia/
                     common_apt_refresh_retries: 3
                     common_apt_refresh_retry_delay: 0
+                    awg_managed_integrity_manifest: {manifest}
                     common_apt_get_path: {apt}
                     common_dpkg_query_path: {dpkg}
                   tasks:
@@ -162,6 +169,38 @@ class AptRefreshTests(unittest.TestCase):
         self.assertIn("Этот сервер не изменён", result.stdout)
         # Понятная остановка, а не общая ошибка задачи с исчерпанными повторами.
         self.assertNotIn('"attempts": 4, "changed": false, "cmd"', result.stdout)
+
+    def test_ubuntu_mirror_down_on_installed_server_continues(self) -> None:
+        # Каскады VK и Yandex, 2026-11-30: архив Ubuntu отвечал серверам EXIT
+        # через раз, deploy обрывался, когда ENTRY уже был настроен.
+        result = run_refresh(apt_stderr=MIRROR_DOWN, deployed=True)
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertNotIn("Не отвечают репозитории пакетов", result.stdout)
+        self.assertIn("Репозитории Ubuntu сейчас не отвечают (попыток: 2)", result.stdout)
+        self.assertIn("connection timed out", result.stdout)
+        self.assertIn("deploy продолжается на сохранённых списках", result.stdout)
+        # Установленному серверу хватает одного повтора: каждая попытка - до
+        # минуты ожидания, а свежие списки ему нужны редко.
+        self.assertEqual(result.apt_calls, 2)
+
+    def test_installed_server_gets_fresh_lists_when_the_retry_succeeds(self) -> None:
+        result = run_refresh(transient_stderr=MIRROR_DOWN, transient_runs=1, deployed=True)
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(result.apt_calls, 2)
+        self.assertNotIn("Репозитории Ubuntu сейчас не отвечают", result.stdout)
+
+    def test_ubuntu_mirror_down_during_package_update_stops_on_installed_server(self) -> None:
+        # Обновлению пакетов репозитории нужны: предупреждением тут не обойтись.
+        result = run_refresh(apt_stderr=MIRROR_DOWN, deployed=True, refresh=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Не отвечают репозитории пакетов (попыток: 4)", result.stdout)
+        self.assertEqual(result.apt_calls, 4)
+
+    def test_installed_server_with_ppa_and_ubuntu_down_shows_both_warnings(self) -> None:
+        result = run_refresh(apt_stderr=MIRROR_DOWN + PPA_DOWN, deployed=True)
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn("Репозитории Ubuntu сейчас не отвечают", result.stdout)
+        self.assertIn("PPA AmneziaWG на Launchpad сейчас недоступен", result.stdout)
 
     def test_stop_names_only_ubuntu_sources_when_the_ppa_is_down_too(self) -> None:
         result = run_refresh(apt_stderr=MIRROR_DOWN + PPA_DOWN)
