@@ -5,6 +5,20 @@ awg_server_audit_service_name: awg-server-audit.service
 awg_server_audit_timer_name: awg-server-audit.timer
 awg_managed_integrity_path: /usr/local/sbin/awg-managed-integrity
 awg_managed_integrity_manifest: /var/lib/awg-iac/security/managed-files.sha256
+# Подкачка на постоянном диске. Через неё секреты из tmpfs и памяти служб
+# попадают на диск и переживают перезагрузку; образ хостера может включать её
+# сам. Решение принимает kalimera-swap при deploy и при каждой загрузке:
+#   auto - выключить, если памяти на сервере не меньше awg_swap_min_ram_mb;
+#          на меньшем сервере оставить и сообщать замечанием в server-audit;
+#   off  - выключить при любом объёме памяти;
+#   keep - не трогать и не считать замечанием.
+# zram не трогается: это сжатая память, на диск она не попадает.
+awg_swap_policy: auto
+# Сервер с 1 ГБ памяти показывает около 950 МБ. Ниже этого порога без подкачки
+# не хватает памяти на сборку модуля AmneziaWG и обновление пакетов.
+awg_swap_min_ram_mb: 900
+# Сколько памяти должно остаться свободной после переноса занятой подкачки.
+awg_swap_reserve_mb: 200
 awg_telegram_monitor_path: /usr/local/sbin/awg-telegram-monitor
 awg_telegram_monitor_env_path: /etc/awg-telegram-monitor.env
 awg_telegram_monitor_service_name: awg-telegram-monitor.service

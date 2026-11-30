@@ -1,0 +1,200 @@
+#!/usr/bin/env bash
+# Подкачка на постоянном диске.
+#
+# Секреты каскада лежат в tmpfs и в памяти служб. При нехватке памяти ядро
+# выгружает такие страницы в подкачку, то есть на постоянный диск, где они
+# переживают перезагрузку. Образ хостера может включать подкачку сам. Программа
+# выключает её, когда серверу хватает памяти, и оставляет, когда не хватает:
+# без подкачки на маленьком сервере ядро завершало бы сборку модуля AmneziaWG
+# и обновление пакетов.
+#
+# Запускается при deploy и при каждой загрузке (kalimera-swap.service): раздел
+# подкачки, который systemd находит сам по типу раздела, в /etc/fstab не записан
+# и после перезагрузки включился бы снова.
+#
+# zram не трогается: это сжатая память, на диск она не попадает.
+set -Eeuo pipefail
+
+# auto - выключить, если памяти не меньше MIN_RAM_MB; off - выключить при любом
+# объёме памяти; keep - не трогать и не считать замечанием.
+readonly POLICY={{ awg_swap_policy | default('auto') | quote }}
+readonly MIN_RAM_MB={{ awg_swap_min_ram_mb | default(900) | int }}
+# Сколько памяти должно остаться свободной после переноса занятой подкачки в
+# память. Иначе swapoff закончился бы нехваткой памяти.
+readonly RESERVE_MB={{ awg_swap_reserve_mb | default(200) | int }}
+readonly MEMINFO={{ awg_swap_meminfo_path | default('/proc/meminfo') | quote }}
+readonly SWAPS={{ awg_swap_swaps_path | default('/proc/swaps') | quote }}
+readonly FSTAB={{ awg_swap_fstab_path | default('/etc/fstab') | quote }}
+readonly SWAPOFF={{ awg_swap_swapoff_path | default('/usr/sbin/swapoff') | quote }}
+readonly SWAPON={{ awg_swap_swapon_path | default('/usr/sbin/swapon') | quote }}
+readonly SYSTEMCTL={{ awg_swap_systemctl_path | default('/usr/bin/systemctl') | quote }}
+# Строки /etc/fstab не удаляются, а получают эту отметку: по ней они
+# возвращаются, если подкачку решено оставить.
+readonly MARK='# kalimera-swap-off: '
+
+usage() {
+    echo 'Использование: kalimera-swap status|apply' >&2
+}
+
+case "$POLICY" in
+    auto|off|keep) ;;
+    *) echo "Неизвестное значение awg_swap_policy: $POLICY (допустимы auto, off, keep)" >&2; exit 2 ;;
+esac
+
+meminfo_mb() {
+    awk -v key="$1:" '$1 == key { printf "%d\n", $2 / 1024; found = 1 }
+        END { if (!found) print 0 }' "$MEMINFO"
+}
+
+# Подкачка на диске: имя, размер и занятое место в килобайтах.
+disk_swaps() {
+    [[ -r "$SWAPS" ]] || return 0
+    awk 'NR > 1 && $1 !~ /^\/dev\/zram/ { print $1 "\t" $3 "\t" $4 }' "$SWAPS"
+}
+
+state=''
+message=''
+swap_count=0
+swap_mb=0
+used_mb=0
+ram_mb=0
+available_mb=0
+
+evaluate() {
+    local name size used total_kb=0 used_kb=0
+    swap_count=0
+    while IFS=$'\t' read -r name size used; do
+        [[ -n "$name" ]] || continue
+        swap_count=$((swap_count + 1))
+        total_kb=$((total_kb + size))
+        used_kb=$((used_kb + used))
+    done < <(disk_swaps)
+    swap_mb=$((total_kb / 1024))
+    used_mb=$(((used_kb + 1023) / 1024))
+    ram_mb="$(meminfo_mb MemTotal)"
+    available_mb="$(meminfo_mb MemAvailable)"
+
+    if (( swap_count == 0 )); then
+        state=none
+        message='подкачка на диске выключена: секреты из памяти не попадают на диск'
+    elif [[ "$POLICY" == keep ]]; then
+        state=kept-policy
+        message="подкачка на диске ($swap_mb МБ) оставлена настройкой awg_swap_policy: keep"
+    elif [[ "$POLICY" == auto ]] && (( ram_mb < MIN_RAM_MB )); then
+        state=kept-low-ram
+        message="включена подкачка на диске ($swap_mb МБ): на сервере $ram_mb МБ памяти, меньше $MIN_RAM_MB МБ, поэтому она оставлена; секреты из памяти могут попасть на диск"
+    elif (( available_mb < used_mb + RESERVE_MB )); then
+        state=kept-busy
+        # Без чисел: они меняются от запуска к запуску, а по тексту замечания
+        # отчёты отличают новое замечание от прежнего.
+        message="включена подкачка на диске ($swap_mb МБ): она занята, а свободной памяти не хватает, чтобы перенести её содержимое, выключить её сейчас нельзя; секреты из памяти могут попасть на диск"
+    else
+        state=pending
+        message="включена подкачка на диске ($swap_mb МБ): секреты из памяти могут попасть на диск; памяти достаточно ($ram_mb МБ), deploy выключит её сам"
+    fi
+}
+
+# Нужно ли убрать подкачку из /etc/fstab при текущих настройках и памяти.
+swap_is_unwanted() {
+    [[ "$POLICY" == off ]] || { [[ "$POLICY" == auto ]] && (( ram_mb >= MIN_RAM_MB )); }
+}
+
+# $1 - disable или restore. Печатает число изменённых строк. Файл заменяется
+# целиком и только когда разбор прошёл без ошибок: испорченный /etc/fstab
+# оставил бы сервер без загрузки.
+fstab_rewrite() {
+    local mode="$1" count temporary
+    if [[ ! -f "$FSTAB" ]]; then
+        echo 0
+        return 0
+    fi
+    temporary="$(mktemp "${FSTAB}.kalimera.XXXXXX" 2>/dev/null)" || { echo 0; return 0; }
+    if ! count="$(awk -v mode="$mode" -v mark="$MARK" '
+        mode == "disable" && $0 !~ /^[[:space:]]*#/ && $3 == "swap" {
+            print mark $0; changed++; next
+        }
+        mode == "restore" && index($0, mark) == 1 {
+            print substr($0, length(mark) + 1); changed++; next
+        }
+        { print }
+        END { print changed + 0 > "/dev/stderr" }
+    ' "$FSTAB" 2>&1 >"$temporary")" || [[ ! "$count" =~ ^[0-9]+$ ]]; then
+        rm -f -- "$temporary"
+        echo 0
+        return 0
+    fi
+    if (( count > 0 )) &&
+        chmod --reference="$FSTAB" "$temporary" &&
+        mv -f -- "$temporary" "$FSTAB"; then
+        # systemd строит модули подкачки из fstab: без перечитывания прежний
+        # модуль оставался бы до перезагрузки.
+        "$SYSTEMCTL" daemon-reload >/dev/null 2>&1 || true
+    else
+        rm -f -- "$temporary"
+        count=0
+    fi
+    printf '%s\n' "$count"
+}
+
+apply() {
+    local changed=no name size used failed='' rewritten
+    evaluate
+    case "$state" in
+        pending)
+            while IFS=$'\t' read -r name size used; do
+                [[ -n "$name" ]] || continue
+                if ! "$SWAPOFF" "$name" >/dev/null 2>&1; then
+                    failed="$name"
+                    break
+                fi
+                changed=yes
+            done < <(disk_swaps)
+            if [[ -n "$failed" ]]; then
+                state=kept-failed
+                message="подкачку на диске выключить не удалось ($failed): проверьте sudo swapoff $failed; секреты из памяти могут попасть на диск"
+            else
+                rewritten="$(fstab_rewrite disable)"
+                state=off
+                message="подкачка на диске выключена ($swap_mb МБ): памяти достаточно ($ram_mb МБ); строк в /etc/fstab отключено: $rewritten"
+            fi
+            ;;
+        none)
+            # Подкачку могли выключить вручную, не тронув /etc/fstab: после
+            # перезагрузки она вернулась бы.
+            if swap_is_unwanted; then
+                rewritten="$(fstab_rewrite disable)"
+                if (( rewritten > 0 )); then
+                    changed=yes
+                    message="подкачка на диске выключена; строк в /etc/fstab отключено: $rewritten"
+                fi
+            fi
+            ;;
+        kept-policy|kept-low-ram)
+            # Строки, которые программа отключила раньше, возвращаются: памяти
+            # стало меньше либо подкачку решено оставить.
+            rewritten="$(fstab_rewrite restore)"
+            if (( rewritten > 0 )); then
+                changed=yes
+                "$SWAPON" -a >/dev/null 2>&1 || true
+            fi
+            ;;
+    esac
+    printf 'state=%s changed=%s\n%s\n' "$state" "$changed" "$message"
+}
+
+case "${1:-}" in
+    status)
+        [[ $# -eq 1 ]] || { usage; exit 2; }
+        evaluate
+        printf '%s\n%s\n' "$state" "$message"
+        ;;
+    apply)
+        [[ $# -eq 1 ]] || { usage; exit 2; }
+        [[ $EUID -eq 0 || "$FSTAB" != /etc/fstab ]] || { echo 'Запустите от root: sudo kalimera-swap apply' >&2; exit 1; }
+        apply
+        ;;
+    *)
+        usage
+        exit 2
+        ;;
+esac

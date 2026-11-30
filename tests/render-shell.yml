@@ -221,6 +221,8 @@
               dest: telegram-monitor-entry
             - src: roles/operations/templates/awg-kernel-guard.sh.j2
               dest: awg-kernel-guard
+            - src: roles/operations/templates/kalimera-swap.sh.j2
+              dest: kalimera-swap
             - src: roles/security/templates/kalimera-admin-command.sh.j2
               dest: kalimera-admin-command
             - src: roles/runtime_secrets/templates/share-export.sh.j2

@@ -1,0 +1,17 @@
+[Unit]
+Description=KalimeraWG: выключение подкачки на диске, когда памяти достаточно
+# Раздел подкачки, который systemd находит сам по типу раздела, в /etc/fstab не
+# записан и включается при каждой загрузке. Он выключается здесь, до того как
+# секреты каскада попадут в память.
+After=swap.target
+{% if runtime_secrets_enabled | default(false) | bool %}
+Before={{ runtime_secrets_service_name }}
+{% endif %}
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/kalimera-swap apply
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

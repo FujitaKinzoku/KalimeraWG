@@ -428,12 +428,13 @@ class RoleTests(unittest.TestCase):
         self.assertIn("runtime_secrets_ssh_user == 'root'", item["when"])
 
     def test_swap_is_reported_as_a_remark(self) -> None:
+        # Состояние и текст даёт kalimera-swap (tests/test_swap_policy.py).
         text = read("roles/operations/templates/server-audit.sh.j2")
-        self.assertIn('swap_is_off() {\n    [[ -z "$(swapon --show --noheadings 2>/dev/null)" ]]\n}', text)
-        call = text[text.index("'подкачка (swap) выключена"):]
-        self.assertIn("swap_is_off", call[:500])
+        self.assertIn('report="$(/usr/local/sbin/kalimera-swap status 2>/dev/null || true)"', text)
+        self.assertIn('[[ "$swap_state" == none || "$swap_state" == kept-policy ]]', text)
         # Замечание, не ошибка: на код возврата и Telegram не влияет.
-        self.assertIn("record_warn_result \\\n    'подкачка (swap) выключена", text)
+        self.assertIn('read_swap_state\nrecord_warn_result "$swap_message" "$swap_message" swap_disk_ok', text)
+        self.assertIn("*'подкачк'*)\n            hint=\"$swap_hint\" ;;", text)
 
     def test_share_export_reports_a_wrong_vault_password_plainly(self) -> None:
         source = read("scripts/export-runtime-recovery-share.py")

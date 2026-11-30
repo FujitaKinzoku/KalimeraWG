@@ -41,6 +41,8 @@ managed_files() {
 /etc/systemd/system/awg-self-heal.service
 /etc/systemd/system/awg-self-heal.timer
 /usr/local/sbin/kalimera-reboot-guard
+/usr/local/sbin/kalimera-swap
+/etc/systemd/system/kalimera-swap.service
 {{ kalimera_weekly_path | default('/usr/local/libexec/kalimera-weekly') }}
 /etc/systemd/system/kalimera-weekly.service
 /etc/systemd/system/kalimera-weekly.timer

@@ -202,8 +202,35 @@ audit_probe() {
     return "$rc"
 }
 
-swap_is_off() {
-    [[ -z "$(swapon --show --noheadings 2>/dev/null)" ]]
+# Состояние подкачки и текст замечания даёт kalimera-swap: он же решает при
+# deploy и при загрузке, выключать ли её. Замечания нет, когда подкачки на диске
+# нет или владелец оставил её сам (awg_swap_policy: keep).
+swap_state=''
+swap_message=''
+swap_hint='на ENTRY: kalimera-deploy --resume выключит её; сразу: sudo kalimera-swap apply'
+read_swap_state() {
+    local report
+    report="$(/usr/local/sbin/kalimera-swap status 2>/dev/null || true)"
+    swap_state="$(sed -n 1p <<<"$report")"
+    swap_message="$(sed -n 2p <<<"$report")"
+    if [[ -z "$swap_state" ]]; then
+        # Программы ещё нет (сервер не обновлён): проверка прежняя.
+        if [[ -z "$(swapon --show --noheadings 2>/dev/null)" ]]; then
+            swap_state=none
+        else
+            swap_state=pending
+        fi
+    fi
+    case "$swap_state" in
+        none) swap_message="${swap_message:-подкачка на диске выключена: секреты из памяти не попадают на диск}" ;;
+        kept-low-ram) swap_hint='добавьте серверу памяти; принять риск и убрать замечание: awg_swap_policy: keep в inventory' ;;
+        kept-busy) swap_hint='освободите память и повторите: sudo kalimera-swap apply' ;;
+    esac
+    swap_message="${swap_message:-включена подкачка на диске: секреты из памяти могут попасть на диск}"
+}
+
+swap_disk_ok() {
+    [[ "$swap_state" == none || "$swap_state" == kept-policy ]]
 }
 
 record_as() {
@@ -290,6 +317,8 @@ audit_hint() {
             hint='AppArmor включается ядром хостинга; на работу каскада не влияет' ;;
         *'контейнерный runtime'*)
             hint='если Docker/Podman не нужны: sudo systemctl disable --now docker.service podman.service containerd.service' ;;
+        *'подкачк'*)
+            hint="$swap_hint" ;;
         *'внешние слушатели'*)
             hint='порты и программы показывает server-audit; лишнюю службу остановите и отключите' ;;
     esac
@@ -694,11 +723,10 @@ record_warn_result \
     no_container_runtime
 # Секреты каскада лежат в tmpfs, а страницы tmpfs и памяти служб при нехватке
 # памяти уходят в подкачку, то есть на постоянный диск. Образ хостера может
-# включать её сам. Замечание, а не ошибка: каскад при этом работает.
-record_warn_result \
-    'подкачка (swap) выключена: секреты из памяти не попадают на диск' \
-    'включена подкачка (swap): секреты из памяти могут попасть на диск; выключите: swapoff -a и уберите строку swap из /etc/fstab' \
-    swap_is_off
+# включать её сам. Deploy выключает её, когда серверу хватает памяти. Замечание,
+# а не ошибка: каскад при этом работает.
+read_swap_state
+record_warn_result "$swap_message" "$swap_message" swap_disk_ok
 record_warn_result \
     'неожиданные внешние слушатели не обнаружены' \
     'обнаружены неожиданные внешние слушатели' \
