@@ -152,13 +152,29 @@
     - terminal_enabled | bool
     - terminal_blesh_enabled | bool
 
+- name: Чтение установленной ревизии ble.sh
+  ansible.builtin.slurp:
+    src: "{{ terminal_blesh_install_dir }}/.kalimera-revision"
+  register: terminal_blesh_revision_file
+  failed_when: false
+  changed_when: false
+  when:
+    - terminal_enabled | bool
+    - terminal_blesh_enabled | bool
+
+# Исходники обновляются, только когда закреплённая ревизия сменилась: обычный
+# deploy не должен зависеть от доступности GitHub. Раньше update был выключен
+# всегда: после смены ревизии собирались прежние исходники, а отметка
+# сообщала о новой версии.
 - name: Получение закреплённой версии ble.sh
   ansible.builtin.git:
     repo: "{{ terminal_blesh_repository }}"
     dest: "{{ terminal_blesh_source_dir }}"
     version: "{{ terminal_blesh_revision }}"
     recursive: true
-    update: false
+    update: >-
+      {{ (terminal_blesh_revision_file.content | default('') | b64decode | trim)
+         != terminal_blesh_revision }}
   when:
     - terminal_enabled | bool
     - terminal_blesh_enabled | bool
@@ -171,16 +187,6 @@
     group: root
     mode: "0755"
   when: terminal_enabled | bool
-
-- name: Чтение установленной ревизии ble.sh
-  ansible.builtin.slurp:
-    src: "{{ terminal_blesh_install_dir }}/.kalimera-revision"
-  register: terminal_blesh_revision_file
-  failed_when: false
-  changed_when: false
-  when:
-    - terminal_enabled | bool
-    - terminal_blesh_enabled | bool
 
 - name: Установка закреплённой версии ble.sh
   ansible.builtin.command:

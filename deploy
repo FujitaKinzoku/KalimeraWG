@@ -54,6 +54,16 @@ fi
 "$controller_venv/bin/ansible-galaxy" collection install \
     -r "$repo_root/requirements.yml" >/dev/null
 
+# Ansible формирует шаблоны и модули во временном каталоге управляющего узла, и
+# в них попадают секреты: ключи туннелей, доли ключа хранилища. По умолчанию это
+# ~/.ansible/tmp на постоянном диске. Каталог переносится в tmpfs, как остальные
+# секреты каскада; ANSIBLE_LOCAL_TEMP, заданный владельцем, не трогается.
+if [[ $EUID -eq 0 && -z "${ANSIBLE_LOCAL_TEMP:-}" && -d /run && -w /run ]]; then
+    if install -d -m 0700 -o root -g root /run/kalimera-ansible 2>/dev/null; then
+        export ANSIBLE_LOCAL_TEMP=/run/kalimera-ansible/tmp
+    fi
+fi
+
 export PATH="$controller_venv/bin:$PATH"
 exec "$controller_venv/bin/python" \
     "$repo_root/scripts/lib/interactive_deploy.py" --repo-root "$repo_root" "$@"

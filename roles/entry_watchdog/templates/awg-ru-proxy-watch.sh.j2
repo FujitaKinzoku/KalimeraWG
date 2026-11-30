@@ -103,8 +103,15 @@ else
     write_counter "$success_file" 0
     if [[ ! -e "$DISABLED_FLAG" && "$failures" -ge "$FAIL_THRESHOLD" ]]; then
         install -m 0644 /dev/null "$DISABLED_FLAG"
-        "$ROUTING_SCRIPT" apply
-        "$DNS_POLICY"
+        # Отметка ставится до применения: по ней маршрутизация выбирает режим. Если
+        # применить его не удалось, отметка снимается, и следующий цикл повторит
+        # переключение. Раньше она оставалась, сторож считал переключение
+        # сделанным, и российский трафик шёл в неработающий прокси.
+        if ! "$ROUTING_SCRIPT" apply || ! "$DNS_POLICY"; then
+            rm -f "$DISABLED_FLAG"
+            logger -t awg-ru-proxy-watch 'Отключение российского прокси применить не удалось; повтор в следующем цикле'
+            exit 1
+        fi
         logger -t awg-ru-proxy-watch "Российский прокси отключён после ${failures} неудачных проверок"
     fi
 fi

@@ -99,6 +99,9 @@
       - systemd-resolved
       - unbound
       - unbound-anchor
+      # dig: им awg-ru-dns-sync в конце этой роли проверяет российские серверы DoT.
+      # На образах без этого пакета чистая установка останавливалась на этом шаге.
+      - bind9-dnsutils
     state: present
     lock_timeout: 600
 

@@ -112,6 +112,17 @@
     - runtime_secrets_enabled | bool
     - runtime_secrets_ssh_user != 'root'
 
+- name: Удаление доступа обмена долями у учётной записи администратора
+  ansible.builtin.blockinfile:
+    path: "/home/{{ security_admin_user | default('kalimera') }}/.ssh/authorized_keys"
+    marker: "# {mark} KALIMERAWG RUNTIME SHARE EXCHANGE"
+    state: absent
+  no_log: true
+  failed_when: false
+  when:
+    - runtime_secrets_enabled | bool
+    - runtime_secrets_ssh_user == 'root'
+
 - name: Разрешение только текущим peer-узлам получить локальную долю
   ansible.builtin.blockinfile:
     path: >-

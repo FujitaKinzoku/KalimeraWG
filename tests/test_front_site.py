@@ -587,7 +587,10 @@ class WiringTests(unittest.TestCase):
         defaults = yaml.safe_load(FRONT_DEFAULTS.read_text(encoding="utf-8"))
         self.assertIs(defaults["front_site_enabled"], False)
         self.assertEqual(defaults["front_site_seed"], "")
-        self.assertEqual(defaults["front_site_domain"], "{{ front_client_domain }}")
+        # Домен сайта - домен CDN, когда сайт отдаётся через CDN, иначе домен
+        # прямого подключения (поведение проверяет test_audit_bugfixes).
+        self.assertIn("front_cdn_domain", defaults["front_site_domain"])
+        self.assertIn("else front_client_domain }}", defaults["front_site_domain"])
         self.assertNotEqual(defaults["front_site_root"], "/var/www/html")
 
     def test_role_builds_before_nginx_and_removes_after_it(self) -> None:

@@ -120,7 +120,8 @@ else
 {% if awg_node_role | default('') in ['entry', 'exit'] %}
     /usr/local/sbin/awg-kernel-guard
 {% endif %}
-    {{ awg_server_audit_path | quote }}
+    # Замечание аудита не должно обрывать команду до строки о перезагрузке.
+    {{ awg_server_audit_path | quote }} || true
     printf '\nТребуется перезагрузка: '
     [[ -e /var/run/reboot-required ]] && echo да || echo нет
 {% if awg_maintenance_upgrade_mode | default('full') == 'security' %}

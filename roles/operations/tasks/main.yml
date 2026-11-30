@@ -503,12 +503,18 @@
 
 # Таймер включён и тогда, когда автоматическая перезагрузка выключена: в то же
 # окно уходит еженедельная сводка. Перезапуск таймера применяет новое время.
+# Еженедельному окну нужен управляющий репозиторий на этом же сервере. Когда
+# каскадом управляют с отдельного компьютера, репозитория на ENTRY нет: таймер
+# раньше включался всё равно, задание молча ничего не делало, а экран входа
+# обещал автоматическую перезагрузку.
 - name: Включение еженедельного окна ENTRY
   ansible.builtin.systemd_service:
     name: kalimera-weekly.timer
-    enabled: true
-    state: restarted
+    enabled: "{{ kalimera_weekly_on_this_server | bool }}"
+    state: "{{ 'restarted' if kalimera_weekly_on_this_server | bool else 'stopped' }}"
     daemon_reload: true
+  vars:
+    kalimera_weekly_on_this_server: "{{ (ansible_connection | default('ssh')) == 'local' }}"
   when: awg_node_role == 'entry'
 
 - name: Включение ежедневной резервной копии контроллера

@@ -12,6 +12,7 @@ import sys
 
 try:
     import yaml
+    from ansible.errors import AnsibleError
     from ansible.parsing.vault import VaultLib, VaultSecret
 except ModuleNotFoundError:
     # В системном Python управляющего узла ansible нет: он стоит в окружении,
@@ -75,7 +76,8 @@ def main() -> None:
         document = yaml.safe_load(plaintext)
         shares = document["vault_runtime_secret_shares"]
         share = shares[args.share_index - 1]
-    except (OSError, KeyError, IndexError, TypeError, ValueError) as error:
+    except (OSError, KeyError, IndexError, TypeError, ValueError, AnsibleError, yaml.YAMLError) as error:
+        # AnsibleError - неверный пароль Vault или повреждённый файл.
         fail(f"Не удалось получить указанную долю: {type(error).__name__}")
     if not isinstance(share, str) or not share:
         fail("Резервная доля имеет неправильный формат")

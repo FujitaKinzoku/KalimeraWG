@@ -23,7 +23,10 @@ awg_full_upgrade || {
 flock -u 9
 exec 9>&-
 {{ kalimera_updates_path | default('/usr/local/sbin/kalimera-updates') | quote }} >/dev/null 2>&1 || true
-{{ awg_server_audit_path | quote }}
+# Аудит показывает состояние, но не решает исход обновления: с ненулевым кодом
+# он завершается и при одном замечании, а команда под set -e обрывалась на нём и
+# не доходила до сообщения о перезагрузке.
+{{ awg_server_audit_path | quote }} || true
 {% if awg_node_role | default('') in ['entry', 'exit'] %}
 printf '%s\n' \
   'AmneziaWG и sing-box не обновляются обычным update-all.' \

@@ -17,8 +17,25 @@ awg_apt_error=''
 # AmneziaWG из него ночью не ставятся.
 readonly awg_optional_source={{ (common_apt_optional_source_pattern | default('ppa.launchpadcontent.net/amnezia/')) | quote }}
 
+# Какие пакеты удержало само обслуживание. Запись переживает перезагрузку:
+# если обслуживание оборвалось (питание, kill) до снятия удержания, следующий
+# запуск видел пакеты уже удержанными, считал удержание чужим и не снимал его,
+# а --update-amneziawg и --update-sing-box с тех пор не могли сменить версию.
+awg_hold_state={{ awg_maintenance_hold_state_path | default('/var/lib/awg-iac/maintenance-holds') | quote }}
+
 awg_release_holds() {
     [[ -z "${awg_new_holds[*]}" ]] || apt-mark unhold "${awg_new_holds[@]}" >/dev/null
+    rm -f "$awg_hold_state"
+}
+
+awg_release_stale_holds() {
+    local package
+    [[ -s "$awg_hold_state" ]] || return 0
+    while IFS= read -r package; do
+        [[ "$package" =~ ^[a-z0-9][a-z0-9+.-]*$ ]] || continue
+        apt-mark unhold "$package" >/dev/null 2>&1 || true
+    done <"$awg_hold_state"
+    rm -f "$awg_hold_state"
 }
 
 # Шаг apt: сообщения об ошибках идут в журнал как обычно, а последняя строка
@@ -88,12 +105,15 @@ awg_full_upgrade() {
     )
     local -a kernel_packages=()
 
+    awg_release_stale_holds
     held="$(apt-mark showhold)" || return 1
     for package in "${awg_held_packages[@]}"; do
         dpkg-query -W "$package" >/dev/null 2>&1 || continue
         if ! grep -Fxq -- "$package" <<<"$held"; then
             apt-mark hold "$package" >/dev/null || return 1
             awg_new_holds+=("$package")
+            install -d -m 0755 "$(dirname "$awg_hold_state")" 2>/dev/null || true
+            printf '%s\n' "$package" >>"$awg_hold_state" 2>/dev/null || true
         fi
     done
     # Ночное обслуживание задаёт свой обработчик выхода: он тоже снимает удержание

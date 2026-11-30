@@ -76,6 +76,7 @@ cleanup() {
         "$snapshot_dir/ru-domain" \
         "$snapshot_dir/se-domain" \
         "$snapshot_dir/entry-domain" \
+        "$snapshot_dir/proxy-domain" \
         "$snapshot_dir/ru-direct-ports"
     rmdir -- "$snapshot_dir" 2>/dev/null || true
 }
@@ -84,6 +85,9 @@ trap cleanup EXIT
 ru-domain list >"$snapshot_dir/ru-domain"
 se-domain list >"$snapshot_dir/se-domain"
 entry-domain list >"$snapshot_dir/entry-domain"
+# Добавление домена в любой список убирает его из остальных, в том числе из
+# proxy-domain. Без снимка этого списка откат такие домены не возвращал.
+proxy-domain list >"$snapshot_dir/proxy-domain"
 ru-direct-ports list >"$snapshot_dir/ru-direct-ports"
 
 contains_value() {
@@ -116,12 +120,12 @@ restore_snapshot() {
     local restore_failed=false
 
     echo 'Возврат предыдущей политики...'
-    for command_name in ru-domain se-domain entry-domain; do
+    for command_name in ru-domain se-domain entry-domain proxy-domain; do
         "$command_name" clear --defer >/dev/null || restore_failed=true
     done
     ru-direct-ports clear --defer >/dev/null || restore_failed=true
 
-    for command_name in ru-domain se-domain entry-domain ru-direct-ports; do
+    for command_name in ru-domain se-domain entry-domain proxy-domain ru-direct-ports; do
         while IFS= read -r value; do
             [[ -z $value ]] || "$command_name" add "$value" --defer >/dev/null || restore_failed=true
         done <"$snapshot_dir/$command_name"

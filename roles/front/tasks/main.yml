@@ -703,4 +703,5 @@
   ansible.builtin.file:
     path: "{{ front_nginx_site_link_path }}"
     state: absent
+  notify: Перезагрузить Nginx FRONT
   when: not (front_relay_enabled | default(false) | bool)

@@ -186,13 +186,22 @@
   notify: Перезапустить службы на новом пакете sing-box
   when: entry_ru_proxy_enabled | bool or reality_fallback_enabled | default(false) | bool
 
+# При runtime secrets каталог - ссылка в tmpfs, и через него backend FRONT (группа
+# sing-box) читает свои rule-set. Раньше каталог здесь каждый deploy получал
+# root:root 0700, а группу возвращала только роль front_backend позже: backend,
+# перезапущенный в этом промежутке (обновление пакета sing-box), не мог прочитать
+# rule-set и не запускался.
 - name: "Подготовка: прокси sing-box - этап 6"
   ansible.builtin.file:
     path: "{{ sing_box_config_path | dirname }}"
     state: directory
     owner: root
-    group: root
-    mode: "0700"
+    group: "{{ 'sing-box' if sing_box_shared_with_front_backend | bool else 'root' }}"
+    mode: "{{ '0710' if sing_box_shared_with_front_backend | bool else '0700' }}"
+  vars:
+    sing_box_shared_with_front_backend: >-
+      {{ (front_backend_enabled | default(false) | bool) and
+         (runtime_secrets_enabled | default(false) | bool) }}
   when: entry_ru_proxy_enabled | bool or reality_fallback_enabled | default(false) | bool
 
 - name: "Проверка: прежний совмещённый REALITY требует активный RU-прокси"
