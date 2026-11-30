@@ -716,10 +716,15 @@ class ProxyDomainTests(ShellCase):
 
     def test_vless_rule_set_is_written_from_the_same_list(self) -> None:
         text = DOMAIN_ADMIN.read_text(encoding="utf-8")
-        block = text[text.index("readonly REALITY_PROXY_RULE_SET="):text.index("{% endif %}", text.index("readonly REALITY_PROXY_RULE_SET="))]
-        self.assertIn('"$DIR/proxy-domain"', block)
+        start = text.index("write_reality_rule_set() {")
+        block = text[start:text.index("restore_state() {", start)]
+        self.assertIn('write_reality_rule_set "$DIR/proxy-domain"', block)
         self.assertIn('{"domain_suffix": $domains}', block)
         self.assertIn("reality_fallback_proxy_rule_set_path", block)
+        # Откат возвращает rule-set к восстановленным спискам и не очищает наборы ipset.
+        restore = text[text.index("restore_state() {"):text.index("cleanup() {")]
+        self.assertIn("sync_reality_rule_sets >/dev/null 2>&1 || true", restore)
+        self.assertNotIn("ipset flush", restore)
 
     def test_rendered_script_passes_shellcheck(self) -> None:
         shellcheck = shutil.which("shellcheck")

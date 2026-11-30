@@ -98,6 +98,40 @@ if [[ -e "$OUT" ]]; then
     output_existed=true
 fi
 
+# Производные rule-set для клиентов VLESS (backend FRONT и запасной транспорт
+# REALITY) строятся из тех же списков, что и политика dnsmasq: ru-domain,
+# se-domain и proxy-domain. У клиентов AmneziaWG эти списки работают через
+# ipset; без rule-set клиенты VLESS о них не знали бы вовсе. sing-box сам
+# перечитывает локальные rule-set при изменении на диске, перезапуск не нужен.
+{% if reality_fallback_enabled | default(false) | bool %}
+write_reality_rule_set() {
+    local source="$1" target="$2" temporary
+    temporary="$(mktemp /run/awg-domain-policy-reality.XXXXXX)"
+    # Через stdin одним вызовом jq, а не --argjson с большой переменной: иначе
+    # длинный список упирался в «Argument list too long».
+    if ! sed -E '/^[[:space:]]*(#|$)/d' "$source" |
+        jq -R -s '
+            (split("\n") | map(select(length > 0))) as $domains |
+            {"version": 1, "rules": (if ($domains | length) > 0 then [{"domain_suffix": $domains}] else [] end)}
+        ' >"$temporary"; then
+        rm -f "$temporary"
+        return 1
+    fi
+    if [[ ! -f "$target" ]] || ! cmp --silent "$temporary" "$target"; then
+        install -m 0644 "$temporary" "$target" || { rm -f "$temporary"; return 1; }
+    fi
+    rm -f "$temporary"
+}
+
+sync_reality_rule_sets() {
+    write_reality_rule_set "$DIR/ru-domain" {{ reality_fallback_ru_rule_set_path | quote }}
+    write_reality_rule_set "$DIR/se-domain" {{ reality_fallback_se_rule_set_path | quote }}
+    write_reality_rule_set "$DIR/proxy-domain" {{ reality_fallback_proxy_rule_set_path | default((reality_fallback_rule_set_dir | default('/etc/sing-box/reality/rules')) ~ '/proxy-domains.json') | quote }}
+}
+{% else %}
+sync_reality_rule_sets() { :; }
+{% endif %}
+
 restore_state() {
     local policy_name
     for policy_name in "${policy_names[@]}"; do
@@ -109,10 +143,14 @@ restore_state() {
         rm -f "$OUT"
     fi
     dnsmasq --test >/dev/null 2>&1 || true
-    for policy_name in "${policy_sets[@]}"; do
-        ipset flush "$policy_name" 2>/dev/null || true
-    done
+    # Наборы ipset здесь не очищаются. Раньше откат очищал все четыре: клиенты
+    # AmneziaWG теряли маршруты к уже разрешённым именам до следующих запросов
+    # DNS, хотя политика возвращалась прежняя. Адрес, попавший в набор за время
+    # неудавшегося изменения, истечёт сам.
     systemctl restart dnsmasq.service >/dev/null 2>&1 || true
+    # Rule-set клиентов VLESS возвращаются к восстановленным спискам: сбой мог
+    # случиться уже после их записи.
+    sync_reality_rule_sets >/dev/null 2>&1 || true
 }
 
 cleanup() {
@@ -268,56 +306,7 @@ if [[ ! -f "$OUT" ]] || ! cmp --silent "$tmp" "$OUT"; then
     changed=true
 fi
 
-{% if reality_fallback_enabled | default(false) | bool %}
-# Тот же источник (ru-domain), что и dnsmasq выше - производный rule-set для
-# запасного транспорта VLESS+REALITY. sing-box сам перечитывает локальные
-# rule-set файлы при изменении на диске (с версии 1.10.0), перезапуск не
-# нужен.
-readonly REALITY_RU_RULE_SET={{ reality_fallback_ru_rule_set_path | quote }}
-reality_tmp="$(mktemp /run/awg-domain-policy-reality.XXXXXX)"
-# Через stdin одним jq-вызовом, а не --argjson с большой shell-переменной -
-# см. аналогичный фикс "Argument list too long" в awg-ru-zone-update.sh.j2.
-sed -E '/^[[:space:]]*(#|$)/d' "$DIR/ru-domain" |
-    jq -R -s '
-        (split("\n") | map(select(length > 0))) as $domains |
-        {"version": 1, "rules": (if ($domains | length) > 0 then [{"domain_suffix": $domains}] else [] end)}
-    ' >"$reality_tmp"
-if [[ ! -f "$REALITY_RU_RULE_SET" ]] || ! cmp --silent "$reality_tmp" "$REALITY_RU_RULE_SET"; then
-    install -m 0644 "$reality_tmp" "$REALITY_RU_RULE_SET"
-fi
-rm -f "$reality_tmp"
-
-# То же самое для se-domain. У клиентов AmneziaWG этот список работает через
-# ipset force_exit (roles/entry_routing), который проверяется раньше списка
-# российских подсетей; без производного rule-set запасной транспорт
-# VLESS+REALITY о таких исключениях не знал вовсе, и зарубежные сервисы,
-# отдающиеся с кеш-узлов внутри РФ, уходили в российский прокси.
-readonly REALITY_SE_RULE_SET={{ reality_fallback_se_rule_set_path | quote }}
-reality_se_tmp="$(mktemp /run/awg-domain-policy-reality-se.XXXXXX)"
-sed -E '/^[[:space:]]*(#|$)/d' "$DIR/se-domain" |
-    jq -R -s '
-        (split("\n") | map(select(length > 0))) as $domains |
-        {"version": 1, "rules": (if ($domains | length) > 0 then [{"domain_suffix": $domains}] else [] end)}
-    ' >"$reality_se_tmp"
-if [[ ! -f "$REALITY_SE_RULE_SET" ]] || ! cmp --silent "$reality_se_tmp" "$REALITY_SE_RULE_SET"; then
-    install -m 0644 "$reality_se_tmp" "$REALITY_SE_RULE_SET"
-fi
-rm -f "$reality_se_tmp"
-
-# И для proxy-domain: клиенты VLESS попадают в прокси по имени сайта, клиенты
-# AmneziaWG - по адресу из ipset force_proxy.
-readonly REALITY_PROXY_RULE_SET={{ reality_fallback_proxy_rule_set_path | default((reality_fallback_rule_set_dir | default('/etc/sing-box/reality/rules')) ~ '/proxy-domains.json') | quote }}
-reality_proxy_tmp="$(mktemp /run/awg-domain-policy-reality-proxy.XXXXXX)"
-sed -E '/^[[:space:]]*(#|$)/d' "$DIR/proxy-domain" |
-    jq -R -s '
-        (split("\n") | map(select(length > 0))) as $domains |
-        {"version": 1, "rules": (if ($domains | length) > 0 then [{"domain_suffix": $domains}] else [] end)}
-    ' >"$reality_proxy_tmp"
-if [[ ! -f "$REALITY_PROXY_RULE_SET" ]] || ! cmp --silent "$reality_proxy_tmp" "$REALITY_PROXY_RULE_SET"; then
-    install -m 0644 "$reality_proxy_tmp" "$REALITY_PROXY_RULE_SET"
-fi
-rm -f "$reality_proxy_tmp"
-{% endif %}
+sync_reality_rule_sets
 # Зоны Unbound для российских имён собираются из тех же списков: в режиме без
 # RU-прокси ru-domain и entry-domain разрешает российский DoT, а se-domain остаётся
 # на серверах по умолчанию. Программа сама решает, нужен ли файл зон.

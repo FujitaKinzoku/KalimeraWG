@@ -160,6 +160,8 @@ def empty_state() -> dict:
         "since": 0,
         "reason": "",
         "drill_until": 0,
+        # Трафик стоит на резервном пути после учения, а не из-за потерь.
+        "drill_return": False,
         "paths": {
             name: {
                 "fail": 0,
@@ -195,7 +197,7 @@ def read_state(cfg: Config) -> dict:
         return state
     if not isinstance(saved, dict) or saved.get("active") not in PATH_NAMES:
         return state
-    for key in ("active", "since", "reason", "drill_until", "last_switch"):
+    for key in ("active", "since", "reason", "drill_until", "drill_return", "last_switch"):
         if key in saved:
             state[key] = saved[key]
     for name in PATH_NAMES:
@@ -750,7 +752,10 @@ def decide(state: dict, mode: str, cfg: Config, now: int) -> tuple[str, str]:
         and primary_rank <= standby_rank
         # Основной путь, с которого трафик ушёл из-за потерь, «устойчиво отвечал»
         # всё это время: без этой проверки трафик вернулся бы на него сразу.
-        and primary_may_return(cfg, state, now)
+        # После учения эта проверка не нужна: трафик уводили не потери. С ней путь
+        # с потерями ниже порога ухода, но выше порога «чистого» не принимал
+        # трафик обратно часами, хотя до учения нёс его.
+        and (state.get("drill_return") or primary_may_return(cfg, state, now))
     ):
         return PRIMARY, REASON_FAILBACK
     # Теперь пакеты теряет резервный путь, а основной чист: ждать полного срока
@@ -932,6 +937,7 @@ def apply_path(cfg: Config, state: dict, target: str, reason: str, now: int) -> 
     state["reason"] = reason
     if target != STANDBY:
         state["drill_until"] = 0
+        state["drill_return"] = False
     state["last_switch"] = {"at": now, "from": previous, "to": target, "reason": reason}
     write_state(cfg, state)
     flush_connections(cfg, previous)
@@ -956,6 +962,9 @@ def tick(cfg: Config, now: int | None = None) -> dict:
     drill_ended = 0 < int(state.get("drill_until") or 0) <= now
     if drill_ended:
         state["drill_until"] = 0
+        state["drill_return"] = state["active"] == STANDBY
+    if state["active"] == PRIMARY:
+        state["drill_return"] = False
     if not state.get("since"):
         state["since"] = now
     target, reason = decide(state, mode, cfg, now)

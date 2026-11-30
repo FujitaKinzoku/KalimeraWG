@@ -18,6 +18,7 @@ import pwd
 import re
 import secrets
 import shutil
+import signal
 import socket
 import ssl
 import stat
@@ -1478,8 +1479,6 @@ def enable_front_profile(production: Path, vault_password: Path) -> bool:
         if entry_vars.get(key) != value:
             entry_vars[key] = value
             entry_changed = True
-    if entry_changed:
-        yaml_write(entry_path, entry_vars)
 
     front_vars = {
         "awg_node_role": "front",
@@ -1509,7 +1508,6 @@ def enable_front_profile(production: Path, vault_password: Path) -> bool:
         "front_certbot_email": front_certbot_email,
         **front_site,
     }
-    yaml_write(front_path, front_vars)
 
     ssh_private = Path.home() / ".ssh" / "awg-iac-production"
     ssh_public = Path(str(ssh_private) + ".pub")
@@ -1566,6 +1564,13 @@ def enable_front_profile(production: Path, vault_password: Path) -> bool:
     }
     if front_user != "root":
         front_host_vars["ansible_become_password"] = "{{ vault_front_become_password }}"
+    # Inventory меняется только теперь, когда ключ установлен и FRONT подтвердил
+    # адрес управляющего сеанса. Раньше entry.yml и front.yml писались до этого:
+    # после неверного пароля или недоступного сервера на ENTRY оставались
+    # backend FRONT и правило UFW для сервера, которого в каскаде нет.
+    if entry_changed:
+        yaml_write(entry_path, entry_vars)
+    yaml_write(front_path, front_vars)
     children["front"] = {"hosts": {"front-managed": front_host_vars}}
     yaml_write(hosts_path, hosts_document)
 
@@ -2284,6 +2289,15 @@ def enable_fallback_transport(
     if answers is None:
         ui_panel("ЗАПАСНОЙ ТРАНСПОРТ ТУННЕЛЯ ENTRY - EXIT", TRANSIT_TLS_PANEL, "cyan")
         port = prompt_port("TCP-порт запасного транспорта на EXIT", 443)
+        # Сторож транспорта на EXIT закрывает этот порт, пока работает прямой
+        # транспорт: совпадение с портом SSH отрезало бы ENTRY от управления EXIT.
+        ssh_ports = {
+            int(exit_hosts[host].get(key) or 0)
+            for host, _title in servers
+            for key in ("ansible_port", "ssh_listen_port", "security_previous_ssh_port")
+        }
+        if port in ssh_ports:
+            fail(f"TCP-порт {port} занят SSH на EXIT: выберите для запасного транспорта другой порт")
         for host, title in servers:
             address = str(exit_hosts[host].get("ansible_host", ""))
             name = prompt(f"Имя для {title} ({address})").strip().lower().rstrip(".")
@@ -2670,6 +2684,12 @@ def replace_exit(production: Path, vault_password: Path) -> bool:
     # наблюдатель. Проверяется до любых изменений, чтобы запись можно было исправить.
     tls_enabled = bool(all_vars.get("transit_tls_enabled"))
     tls_name = ""
+    if tls_enabled and int(all_vars.get("transit_tls_port", 443)) in {new_port, managed_port}:
+        fail(
+            f"Порт SSH нового EXIT совпадает с TCP-портом запасного транспорта "
+            f"({all_vars.get('transit_tls_port', 443)}): сторож транспорта закрыл бы SSH. "
+            "Выберите другой управляемый SSH-порт."
+        )
     if tls_enabled:
         tls_name = prompt(
             f"Имя запасного транспорта для нового EXIT ({new_ipv4})",
@@ -2702,7 +2722,10 @@ def replace_exit(production: Path, vault_password: Path) -> bool:
     if same_address:
         # Переустановленный сервер предъявит новый ключ узла: прежняя запись о нём
         # не дала бы подключиться.
-        forget_ssh_host(new_ipv4, old_ports | {new_port, managed_port})
+        # Сервер могли записать и по имени: подключение ниже идёт по введённому
+        # адресу, и прежняя запись под именем остановила бы его так же.
+        for known_host in sorted({new_ipv4, new_host}):
+            forget_ssh_host(known_host, old_ports | {new_port, managed_port})
     new_password = bootstrap_key(
         new_host, new_user, new_port, new_password, ssh_public, "новый основной EXIT"
     )
@@ -3603,6 +3626,30 @@ def split_runtime_secret(
     return shares
 
 
+def runtime_secrets_advertise_address(host_values: dict, host: str) -> str:
+    """Адрес, с которого сервер запрашивает доли ключа у остальных.
+
+    По нему остальные серверы ограничивают выдачу доли (from= в authorized_keys),
+    а sshd сверяет from= с адресом подключения, имён он не разрешает. Сервер,
+    записанный в inventory по имени, раньше получал сюда имя и после перезагрузки
+    не мог открыть хранилище секретов. Имя заменяется адресом; уже записанный
+    адрес не трогается.
+    """
+    candidate = str(host_values.get("ansible_host", host))
+    current = str(host_values.get("runtime_secrets_advertise_ipv4", ""))
+    for value in (candidate, current):
+        try:
+            return str(ipaddress.IPv4Address(value))
+        except ValueError:
+            continue
+    try:
+        return resolve_single_public_ipv4(candidate, f"Адрес сервера {host}")
+    except SystemExit:
+        # Имя сейчас не разрешается: значение остаётся прежним, deploy сообщит
+        # о недоступном сервере сам.
+        return current or candidate
+
+
 def ensure_runtime_secret_material(production: Path, vault_password: Path) -> bool:
     """Добавить 2-of-5 материал существующему inventory без вывода секретов."""
     vault_path = production / "group_vars" / "all" / "vault.yml"
@@ -3746,7 +3793,7 @@ def ensure_runtime_secret_material(production: Path, vault_password: Path) -> bo
             host_values["runtime_secrets_share_index"] = share_index
             changed = True
         if host in exit_hosts or host in front_hosts:
-            advertise_ipv4 = host_values.get("ansible_host", host)
+            advertise_ipv4 = runtime_secrets_advertise_address(host_values, host)
             if host_values.get("runtime_secrets_advertise_ipv4") != advertise_ipv4:
                 host_values["runtime_secrets_advertise_ipv4"] = advertise_ipv4
                 changed = True
@@ -4918,8 +4965,20 @@ def secure_write(path: Path, data: bytes, mode: int = 0o600) -> None:
 
 
 def yaml_write(path: Path, value: object) -> None:
+    """Записать YAML целиком либо оставить прежний файл.
+
+    Запись поверх файла сначала обрезает его: при нехватке места или прерывании
+    inventory оставался обрезанным и читался без ошибки, уже с другими
+    значениями. Новый файл пишется рядом и заменяет прежний одним переименованием.
+    """
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(yaml.safe_dump(value, sort_keys=False), encoding="utf-8")
+    data = yaml.safe_dump(value, sort_keys=False).encode("utf-8")
+    temporary = path.with_name(f".{path.name}.{secrets.token_hex(8)}.tmp")
+    try:
+        secure_write(temporary, data)
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
     path.chmod(0o600)
 
 
@@ -5464,6 +5523,10 @@ def install_local_key(user: str, public_key: Path) -> None:
     existing = authorized.read_text(encoding="utf-8") if authorized.exists() else ""
     if line not in existing.splitlines():
         with authorized.open("a", encoding="utf-8") as handle:
+            # Файл без перевода строки в конце: ключ склеился бы с последним
+            # ключом, и не работал бы ни тот, ни другой.
+            if existing and not existing.endswith("\n"):
+                handle.write("\n")
             handle.write(line + "\n")
     os.chown(ssh_dir, account.pw_uid, account.pw_gid)
     os.chown(authorized, account.pw_uid, account.pw_gid)
@@ -6104,6 +6167,10 @@ def start_deploy_progress(stages: list[str], state_root: Path, hosts_path: Path)
         atexit.register(release_progress_footer)
     except (OSError, AttributeError, TypeError, ValueError, yaml.YAMLError):
         DEPLOY_PROGRESS = None
+
+
+def _raise_keyboard_interrupt(_number: int, _frame: object) -> None:
+    raise KeyboardInterrupt
 
 
 def release_progress_footer() -> None:
@@ -7011,6 +7078,10 @@ def decide_auto_reboot(
     ]
     if blockers:
         return AutoRebootDecision("deferred", "; ".join(blockers), needed)
+    # Пустой отчёт - не «ошибок нет»: cascade-check не ответил или упал до
+    # вывода. Перезагружать серверы, не зная состояния каскада, нельзя.
+    if not cascade_rows:
+        return AutoRebootDecision("deferred", "отчёт cascade-check не получен", needed)
     failures = cascade_failures(cascade_rows)
     if failures:
         return AutoRebootDecision(
@@ -8046,7 +8117,10 @@ def main() -> None:
             f"kalimera-deploy --resume {exclusive_flags[0]}"
         )
     if any(service_commands) and not (production / "hosts.yml").is_file():
-        fail("Не найден production inventory; сначала выполните установку")
+        fail(
+            "Не найден production inventory: установка не дошла до его создания. "
+            "Запустите её заново без --resume: ./deploy"
+        )
     if args.maintenance_show:
         print(f"Время ночного обслуживания: {maintenance_show(production)}")
         return
@@ -8298,6 +8372,12 @@ def main() -> None:
         if awg_package_lock.is_file() and not package_update:
             pin_resolved_awg_packages(all_vars_path, awg_package_lock)
         component_backup: dict[Path, bytes | None] = {}
+        # Обрыв SSH присылает SIGHUP, остановка - SIGTERM: без обработчика процесс
+        # завершился бы молча, не вернув inventory. Оба сигнала идут тем же путём,
+        # что Ctrl+C.
+        for interrupting in (signal.SIGHUP, signal.SIGTERM):
+            with contextlib.suppress(OSError, ValueError):
+                signal.signal(interrupting, _raise_keyboard_interrupt)
         if package_update:
             entry_vars_path = production / "group_vars" / "entry.yml"
             exit_vars_path = production / "group_vars" / "exit.yml"
@@ -8403,6 +8483,22 @@ def main() -> None:
                         "повторно разрешён на ENTRY"
                     )
                 finish_front_replacement(production)
+        except KeyboardInterrupt:
+            # Ctrl+C или обрыв SSH посреди транзакционного обновления. Откат на
+            # серверах здесь не запускается: связи с оператором может уже не быть.
+            # Но inventory возвращается к прежним версиям: иначе новая версия
+            # осталась бы записанной без проверки, а повтор команды отвечал бы
+            # «уже обновлено».
+            if transactional:
+                for path, content in component_backup.items():
+                    restore_file(path, content)
+                with contextlib.suppress(OSError, ValueError):
+                    print(
+                        "\nОбновление прервано. Прежние версии возвращены в inventory; "
+                        "серверы могли остаться обновлёнными частично. Чтобы привести "
+                        "их к прежнему состоянию, выполните: kalimera-deploy --resume"
+                    )
+            raise
         except SystemExit as update_error:
             if not transactional:
                 raise
@@ -8817,13 +8913,24 @@ def main() -> None:
     if proxy_enabled:
         proxy_host = prompt(
             "Адрес SOCKS5-прокси", "proxy.soax.com" if proxy_choice == "2" else None
-        )
+        ).strip()
+        # Те же проверки, что у --enable-ru-proxy: пустой или ошибочный адрес
+        # раньше принимался, и российский трафик молча шёл мимо прокси.
+        if not _PROXY_HOST_RE.fullmatch(proxy_host):
+            fail("Адрес SOCKS5-прокси должен быть доменным именем или IPv4-адресом")
         proxy_port = prompt_port("Порт SOCKS5-прокси", 1337 if proxy_choice == "2" else 1080)
         proxy_username = prompt_secret("Имя пользователя SOCKS5, если требуется (ввод скрыт): ")
         proxy_password = prompt_secret("Пароль SOCKS5, если требуется (ввод скрыт): ")
         if bool(proxy_username) != bool(proxy_password):
             fail("Имя пользователя и пароль SOCKS5 должны быть указаны вместе либо оба оставлены пустыми")
-        expected_proxy_ip = prompt("Ожидаемый внешний IPv4 прокси; пусто - определить автоматически", "")
+        expected_proxy_ip = prompt(
+            "Ожидаемый внешний IPv4 прокси; пусто - определить автоматически", ""
+        ).strip()
+        if expected_proxy_ip:
+            try:
+                expected_proxy_ip = str(ipaddress.IPv4Address(expected_proxy_ip))
+            except ValueError:
+                fail("Ожидаемый внешний адрес прокси должен быть IPv4-адресом")
         proxy_scope = prompt_proxy_scope("all")
 
     reality_fallback_enabled = front_enabled
@@ -9012,8 +9119,13 @@ def main() -> None:
         "Конфигурация будет создана автоматически и сохранена с правами 0600.",
     )
     client_name = prompt("Имя первого VPN-пользователя", "vpn-user")
-    if not client_name or not all(character.isalnum() or character in "-_" for character in client_name):
-        fail("Имя VPN-пользователя может содержать только буквы, цифры, дефис и подчёркивание")
+    # Тот же образец, что у команды vpn-user: isalnum() пропускал кириллицу, а
+    # запись клиента с таким именем получалась пустой и ломала каждый deploy.
+    if not _CLIENT_NAME_RE.fullmatch(client_name):
+        fail(
+            "Имя VPN-пользователя может содержать только латинские буквы, цифры, "
+            "дефис и подчёркивание"
+        )
     ui_panel(
         "ПРОФИЛЬ МАСКИРОВКИ",
         [

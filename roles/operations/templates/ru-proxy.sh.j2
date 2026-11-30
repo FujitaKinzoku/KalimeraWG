@@ -90,6 +90,10 @@ case "${1:-status}" in
         --tcp-probe-url "$probe_url" --expected-ip "$expected_ip"
     systemctl enable --now sing-box.service
     systemctl stop {{ entry_ru_proxy_watch_timer_name | quote }} {{ entry_ru_proxy_watch_service_name | quote }} >/dev/null 2>&1 || true
+    # Сторож возвращается при любом исходе. Раньше ошибка маршрутизации или
+    # DNS-политики ниже обрывала команду, и сторож оставался остановленным, а
+    # после ru-proxy off - выключенным: прокси работал без присмотра.
+    trap 'systemctl enable --now {{ entry_ru_proxy_watch_timer_name | quote }} >/dev/null 2>&1 || true' EXIT
     reset_watchdog_counters
     rm -f "$flag" "$manual_flag"
     "$routing" apply

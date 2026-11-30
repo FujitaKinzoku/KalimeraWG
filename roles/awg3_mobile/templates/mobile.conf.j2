@@ -37,11 +37,13 @@ RandomTrailers = {{ 'on' if awg3_mobile_random_trailers | bool else 'off' }}
 DisableCookies = {{ 'on' if awg3_mobile_disable_cookies | bool else 'off' }}
 
 {% for peer in vault_entry_mobile_client_peers | default([]) %}
+[Peer]
 #_Name = {{ peer.name }}
 #_Profile = mobile/AWG3+
-[Peer]
 PublicKey = {{ peer.public_key }}
+{% if peer.preshared_key | default('') | length > 0 %}
 PresharedKey = {{ peer.preshared_key }}
+{% endif %}
 AllowedIPs = {{ peer.allowed_ips | join(', ') }}
 
 {% endfor %}

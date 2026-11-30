@@ -1012,12 +1012,19 @@ check 'обычные и mobile-клиенты взаимно изолирова
 {% endif %}
 check 'принудительное перенаправление DNS UDP' iptables -w 10 -t nat -C PREROUTING -i {{ entry_client_interface | quote }} -s {{ entry_client_subnet | quote }} -p udp --dport 53 -j DNAT --to-destination {{ (entry_client_listen_address ~ ':53') | quote }}
 direct_ports_present=false
+# Список лежит в хранилище runtime-секретов. Пока оно закрыто, файла нет:
+# перенаправление из него обрывало всю программу на этом месте, проверки ниже не
+# выполнялись, а самовосстановление принимало их за пройденные.
+direct_ports_list=''
+if [[ -r {{ entry_ru_direct_tcp_ports_file | quote }} ]]; then
+    direct_ports_list="$(cat {{ entry_ru_direct_tcp_ports_file | quote }})"
+fi
 while IFS= read -r direct_port; do
     [[ -z "$direct_port" ]] && continue
     direct_ports_present=true
     check "прямой порт $direct_port force_ru обходит прокси" direct_port_bypasses_proxy force_ru "$direct_port"
     check "прямой российский порт $direct_port обходит прокси" direct_port_bypasses_proxy ru "$direct_port"
-done <{{ entry_ru_direct_tcp_ports_file | quote }}
+done <<<"$direct_ports_list"
 if [[ "$direct_ports_present" == false ]]; then
     check 'политика прямых российских портов пуста' direct_bypass_absent
 else

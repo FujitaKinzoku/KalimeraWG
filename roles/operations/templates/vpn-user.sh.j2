@@ -490,6 +490,21 @@ stage='получение блокировки'
 exec 9>/run/awg-vpn-user.lock; flock 9
 output="$output_dir/$name.conf"; [[ ! -e "$output" ]] || { echo 'VPN-пользователь уже существует' >&2; exit 1; }
 peer_file="$peer_dir/$name.peer"; [[ ! -e "$peer_file" ]] || { echo 'VPN peer уже существует' >&2; exit 1; }
+# Имя одно на все профили: delete и export находят клиента по имени, и второй
+# клиент с тем же именем в другом профиле остался бы с доступом после удаления.
+for other_peer_dir in "$main_peer_dir" \
+{% if entry_legacy_client_available | default(false) | bool %}
+    "$legacy_peer_dir" \
+{% endif %}
+{% if entry_mobile_client_available | default(false) | bool %}
+    "$mobile_peer_dir" \
+{% endif %}
+    ; do
+    [[ ! -e "$other_peer_dir/$name.peer" ]] || {
+        echo "VPN-пользователь $name уже существует в другом профиле. Удалите его (vpn-user delete $name) или выберите другое имя." >&2
+        exit 1
+    }
+done
 inventory_has_user "$name" && { echo 'VPN-пользователь с таким именем уже существует в inventory.' >&2; exit 1; }
 random_between() { shuf -i "$1-$2" -n 1; }
 stage='выбор параметров профиля'
@@ -505,6 +520,12 @@ cleanup() {
     rm -f "$private_file" "$psk_file"
     if [[ "$completed" == false ]]; then
         rm -f "$peer_file" "$output"
+        # Peer мог быть уже применён к интерфейсу (сбой случился позже: при
+        # запечатывании секретов или на проверке другого каталога). Без файлов
+        # он остался бы рабочим до перезагрузки и не был бы виден в vpn-user list.
+        if [[ -n "${public_key:-}" ]] && ip link show "$iface" >/dev/null 2>&1; then
+            "$wg_tool" set "$iface" peer "$public_key" remove >/dev/null 2>&1 || true
+        fi
         # Порт основного профиля мог открыться для клиента, которого создать не удалось.
         [[ "$iface" != "$main_iface" ]] || "$client_port" sync >/dev/null 2>&1 || true
     fi

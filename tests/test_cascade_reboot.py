@@ -753,12 +753,22 @@ class AutoRebootCase(unittest.TestCase):
         self.sleep = patcher.start()
         self.addCleanup(patcher.stop)
 
-    def decide(self, guard_run, *, rows=(), settings=None, now=None):
+    # Отчёт исправного каскада. Пустой отчёт - это отсутствие отчёта, а не «ошибок нет».
+    HEALTHY_ROWS = (("ENTRY", "OK", "служба dnsmasq", "", "", ""),)
+
+    def decide(self, guard_run, *, rows=None, settings=None, now=None):
         with mock.patch.object(MODULE, "run_reboot_guard", side_effect=guard_run):
             return MODULE.decide_auto_reboot(
                 self.root, self.root / "hosts.yml", self.root / "vault", self.PLAN,
-                settings or MODULE.AutoRebootSettings(), list(rows), now=now,
+                settings or MODULE.AutoRebootSettings(),
+                list(self.HEALTHY_ROWS if rows is None else rows), now=now,
             )
+
+    def test_missing_cascade_report_defers_the_reboot(self) -> None:
+        # cascade-check не ответил или упал до вывода: состояние каскада неизвестно.
+        decision = self.decide(guards(), rows=[])
+        self.assertEqual(decision.action, "deferred")
+        self.assertIn("отчёт cascade-check не получен", decision.reason)
 
 
 class AutoRebootDecisionTests(AutoRebootCase):
@@ -982,7 +992,7 @@ class WeeklyRunTests(AutoRebootCase):
         def interrupted(*_args):
             raise SystemExit("exit отклонил ключ ENTRY (Permission denied)")
 
-        self.weekly(guards(), [], execute=interrupted)
+        self.weekly(guards(), [("ENTRY", "OK", "служба dnsmasq", "", "", "")], execute=interrupted)
         self.assertIn(
             "перезагрузка прервана: exit отклонил ключ ENTRY", (self.state / "auto-blocked").read_text(encoding="utf-8")
         )
