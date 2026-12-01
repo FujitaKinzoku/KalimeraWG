@@ -27,14 +27,14 @@ class InstallResilienceTests(unittest.TestCase):
             ),
         }
         expected_viewboxes = {
-            "cascade-ru.svg": "0 0 760 650",
-            "cascade-en.svg": "0 0 760 650",
-            "cascade-ru-mobile.svg": "0 0 390 1120",
-            "cascade-en-mobile.svg": "0 0 390 1120",
-            "whitelist-cascade-ru.svg": "0 0 760 790",
-            "whitelist-cascade-en.svg": "0 0 760 790",
-            "whitelist-cascade-ru-mobile.svg": "0 0 390 1060",
-            "whitelist-cascade-en-mobile.svg": "0 0 390 1060",
+            "cascade-ru.svg": "0 0 760 540",
+            "cascade-en.svg": "0 0 760 540",
+            "cascade-ru-mobile.svg": "0 0 390 770",
+            "cascade-en-mobile.svg": "0 0 390 770",
+            "whitelist-cascade-ru.svg": "0 0 760 400",
+            "whitelist-cascade-en.svg": "0 0 760 400",
+            "whitelist-cascade-ru-mobile.svg": "0 0 390 600",
+            "whitelist-cascade-en-mobile.svg": "0 0 390 600",
         }
 
         for document_name, asset_names in documents.items():

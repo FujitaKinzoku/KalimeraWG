@@ -1,0 +1,180 @@
+# Updates and unattended operation
+
+What the cascade does by itself, how updates are installed and what to do in
+advance in case ENTRY is lost. A short summary is in the
+[README](../README.en.md#unattended-operation).
+
+## Ubuntu and kernel updates
+
+Every night at 05:20 server time a server installs all Ubuntu updates and a new
+kernel of the same flavour by itself, building the AmneziaWG module for it on
+ENTRY and EXIT right away. AmneziaWG, sing-box and Xray are left alone. Servers
+are not rebooted at night: once a new kernel is installed, a `UPD` line says so,
+and the reboot is done by the weekly window (below) or by `cascade-reboot --yes`
+on ENTRY. The same update by hand, right now: `update-all`. `maintenance-time`
+changes the time and the time zone. Security updates only:
+`awg_maintenance_upgrade_mode: security` in the inventory.
+
+## Component updates
+
+Every server checks daily whether a new kernel, AmneziaWG or Xray-core is
+out. This is a notice, not an error: `server-audit` and the login screen show
+a line like this (the servers print their messages in Russian)
+
+```
+UPD  доступен Xray 26.11.9, работает 26.10.31
+     → на ENTRY: kalimera-deploy --resume --update-xray (с проверкой через CDN и откатом)
+```
+
+Check again and show the full list on a server (no sudo): `kalimera-updates`.
+
+| What | Command | What happens |
+|---|---|---|
+| kernel | installed nightly; the weekly window reboots, or right now on ENTRY: `cascade-reboot --yes` | installs the new kernel and builds the AmneziaWG module for it; servers reboot one at a time with a cascade check |
+| AmneziaWG | on ENTRY: `kalimera-deploy --resume --update-amneziawg` | updates packages on ENTRY and EXIT, verifies the cascade, rolls back on failure; client configs stay the same |
+| Xray-core | on ENTRY: `kalimera-deploy --resume --update-xray` | installs the latest stable release on FRONT with SHA-256 from GitHub, checks the uplink through the CDN, rolls back on failure |
+| sing-box | on ENTRY: `kalimera-deploy --resume --update-sing-box` | installs, on ENTRY and on every EXIT with the fallback transport, the version the current KalimeraWG release was verified with, restarts the services on the new package, brings the previous version back on failure; a plain `--resume` tells you when such a version exists |
+
+A new AmneziaWG or Xray version is also announced in Telegram: once per version,
+with the install command. They are not updated automatically: an old version
+does not break the cascade, and a new one may need attention.
+
+## What happens without a human
+
+The cascade can be left alone for months. What happens without a human:
+
+| What | When | How |
+|---|---|---|
+| Ubuntu updates and a new kernel | every night | `awg-maintenance`; an interrupted package installation is finished automatically, an unreachable mirror is a skip until the next night, not an error |
+| Reboot after an update | once a week | ENTRY reboots FRONT, the EXIT servers and itself one at a time and checks the cascade after each |
+| Path to EXIT | every 10 seconds | the path selector on ENTRY: moving to the standby EXIT and back, the fallback transport, a new source port, the cause of a failure ([standby-exit.md](standby-exit.md), in Russian) |
+| Standby EXIT | a heartbeat every 3-9 minutes, a tunnel check every 2-6 hours | cold standby: the delays are random, the tunnel opens by itself when the working path fails |
+| Disk swap | at deploy and at every boot | switched off when the server has enough memory |
+| Local faults | every 5 minutes | `self-heal`: the action for the exact check that failed |
+| FRONT certificate | when due | certbot, saved into the encrypted bundle |
+| TLS certificate expiry | once a day | FRONT looks at the certificates served by the origin domain and the CDN domain; `cascade-check` shows the expiry of each, and with less than 10 days left gives a note with the renewal command and a Telegram message |
+| Hung kernel | at once | the server reboots itself after a panic; a hung system is rebooted by the watchdog, when the kernel has one |
+| Controller state backup | once a day and after a deploy | an encrypted file on EXIT and FRONT: ENTRY is restored from it on a new server |
+| Telegram digest | once a week | cascade state, self-healing count, new versions, reboot |
+
+**Reboot guards.** A server is not rebooted if it might not come back or not
+rejoin the cascade:
+
+- a package installation is unfinished or running right now;
+- the kernel that would boot is not installed completely: no image, initramfs
+  missing or damaged, no modules, kernel absent from the boot menu;
+- the AmneziaWG module is not built for that kernel (ENTRY and EXIT);
+- the secret store would not open after boot: the bundle cannot be read or the
+  second server does not hand over its key share. Secrets are saved right
+  before the reboot;
+- the SSH configuration has an error or the root filesystem is almost full.
+
+The automatic reboot follows additional rules of caution:
+
+- a new kernel is held for 72 hours after installation: a bug in a fresh
+  Ubuntu kernel is usually found and fixed within days;
+- the `cascade-check` report must have no errors: a healthy cascade must not
+  become broken because of a planned update. When the report cannot be
+  obtained, the reboot is postponed; a standby EXIT that does not answer is a
+  note, not an error;
+- not more often than once in 6 days, and not within an hour after boot.
+
+FRONT is rebooted first: without it the main AmneziaWG path keeps working. If a
+server does not come back or the cascade fails the check afterwards, the other
+servers are left alone, the automation stops and reports this to Telegram.
+Resume after fixing the cause: `cascade-reboot auto on`.
+
+The window is Sunday, ninety minutes after the nightly maintenance starts, in
+its time zone; `maintenance-time` moves both. Settings live in
+`inventory/production/group_vars/all/main.yml`, then `kalimera-deploy --resume`:
+
+```yaml
+awg_weekly_day: Sun                        # weekday of the window
+awg_auto_reboot_enabled: true              # false - manual reboot only
+awg_auto_reboot_kernel_min_age_hours: 72   # hold time for a new kernel
+awg_telegram_label: "main"                 # cascade label in Telegram messages
+```
+
+Where to look: `cascade-reboot status` (automation, next window, last
+decision), `cascade-reboot` (guards of every server without rebooting),
+`cascade-check` (self-healing summary, new versions, domain and certificate
+expiry, Telegram delivery, hang watchdog, memory shortage).
+
+## Failures of the server itself
+
+- *Kernel panic.* The server reboots after 10 seconds
+  (`security_kernel_panic_reboot_seconds`). Ubuntu by default leaves it hanging
+  until a manual reset in the hosting panel.
+- *Hang.* systemd checks in with the kernel watchdog; with no check-in for two
+  minutes the kernel reboots the server. A server stuck during shutdown is
+  rebooted forcibly too. The hypervisor watchdog is used, or the software
+  `softdog` when there is none. The software watchdog does not help when all
+  CPUs have stopped, and some cloud kernels do not ship it at all:
+  `cascade-check` reports what this server has. Turn off:
+  `awg_watchdog_enabled: false`.
+- *Memory shortage.* The services that carry traffic (Unbound, dnsmasq,
+  sing-box, Xray, Nginx) are the last ones the kernel kills: the module build
+  and the package upgrade go first. `cascade-check` shows whether the kernel
+  has killed processes since boot. There is no disk swap on purpose: the
+  contents of the secret store would leave RAM for the disk. A hosting image
+  may enable swap by itself, so the deploy and every boot switch it off when the
+  server has at least 900 MB of memory (`awg_swap_min_ram_mb`). On a smaller
+  server swap stays, otherwise there would not be enough memory to build the
+  module, and `server-audit` reports it as a note. `awg_swap_policy: keep`
+  leaves swap without the note, `off` switches it off whatever the memory size.
+  Check and apply by hand: `sudo kalimera-swap status`, `sudo kalimera-swap
+  apply`. zram is left alone: it is compressed memory.
+- *Lost tunnel to EXIT.* With a standby EXIT, traffic moves to it. When both
+  servers are silent, or there is no standby, foreign traffic is rejected
+  instead of leaving for the internet from the ENTRY address: the EXIT routing table keeps an
+  `unreachable` backstop route, and a filter rule does not let such a packet
+  out through WAN even when the policy routing rule itself is gone.
+
+## Losing ENTRY
+
+ENTRY is the only place that holds the cascade inventory, the
+Ansible Vault password, the orchestrator key and the client keys. Once a day
+and after every `kalimera-deploy --resume` it packs all of that into one
+encrypted file and stores it on EXIT and FRONT. The file is encrypted with a
+recovery key those servers do not have: the server that keeps the copy learns
+nothing from it.
+
+Do two things in advance:
+
+1. Save the recovery key outside the cascade servers, for example in a password
+   manager. On ENTRY: `controller-backup key`; the command asks for the
+   administrator's sudo password, because the key opens the passwords of every
+   server. Nobody can open the copy without it.
+2. Pin the public address of ENTRY to your account in the cloud console
+   (a reserved or static address). EXIT and FRONT accept control only from that
+   address, and the AmneziaWG client configs carry it too.
+
+Restoring on a new Ubuntu 24.04 server with the same public address:
+
+```bash
+ssh -p PORT kalimera@EXIT 'sudo -n /usr/local/libexec/kalimera-admin-command controller-backup export' > controller.kbk
+scp controller.kbk root@NEW_ENTRY:/root/
+```
+
+Then on the new server, with the same KalimeraWG release that made the copy:
+
+```bash
+git clone --depth 1 --branch vVERSION https://github.com/FujitaKinzoku/KalimeraWG /root/KalimeraWG
+cd /root/KalimeraWG && ./deploy --restore-entry /root/controller.kbk
+```
+
+The command asks for the recovery key, lays the state out and applies it with
+the usual `--resume`: server and client keys are the same, client configs keep
+working. The new ENTRY gets a new SSH host key: your SSH client will warn about
+the change on first login. Restoring to a server with a different public
+address is not supported: the command stops and explains that the address has
+to be brought back. The state layout is covered by tests; the whole restore has
+not yet been run on a real server.
+
+## What the cascade will not do by itself
+
+It does not pay for servers, the
+domain, the proxy or the CDN. It does not bring back a server that failed to
+boot. It does not update AmneziaWG, Xray and sing-box. FRONT warns about the domain
+registration a month ahead; the rest is yours to remember. Without Telegram
+the cascade works the same, but has nowhere to report what needs you.

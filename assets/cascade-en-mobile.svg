@@ -1,59 +1,99 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="390" height="1120" viewBox="0 0 390 1120" role="img" aria-labelledby="title desc">
-  <title id="title">Mobile KalimeraWG routing diagram</title>
-  <desc id="desc">A vertical diagram of client ingress, the primary EXIT route, and the RU traffic policy.</desc>
+<svg xmlns="http://www.w3.org/2000/svg" width="390" height="770" viewBox="0 0 390 770" role="img" aria-labelledby="title desc">
+  <title id="title">How the cascade works</title>
+  <desc id="desc">Clients connect to ENTRY over AmneziaWG or, as a fallback entry, over VLESS through FRONT, directly or via a cloud CDN. ENTRY sends Russian traffic out directly and foreign traffic through a tunnel to the primary EXIT; the standby EXIT opens when the primary fails.</desc>
   <style>
-    text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Arial, sans-serif; }
-    .title { fill: #f0f6fc; font-size: 22px; font-weight: 600; }
-    .section { fill: #8b949e; font-size: 16px; font-weight: 600; letter-spacing: .3px; }
-    .label { fill: #f0f6fc; font-size: 18px; font-weight: 600; }
-    .detail { fill: #8b949e; font-size: 14px; }
-    .arrow { fill: #8b949e; font-size: 21px; }
-    .node { fill: #161b22; stroke: #30363d; stroke-width: 1.5; }
-    .core { fill: #172536; stroke: #58a6ff; stroke-width: 2; }
-    .route { fill: #2a2118; stroke: #d29922; stroke-width: 2; }
-    .exit { fill: #17251c; stroke: #3fb950; stroke-width: 2; }
-    .divider { stroke: #30363d; stroke-width: 1; }
+    text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans", Helvetica, Arial, sans-serif; }
+    .bg { fill: #ffffff; stroke: #d0d7de; }
+    .zone { fill: #f6f8fa; stroke: #d8dee4; }
+    .title { fill: #1f2328; font-size: 22px; font-weight: 600; }
+    .sub { fill: #59636e; font-size: 14px; }
+    .zl { fill: #59636e; font-size: 12px; font-weight: 600; letter-spacing: 1px; }
+    .name { fill: #1f2328; font-size: 17px; font-weight: 600; }
+    .big { fill: #1f2328; font-size: 21px; font-weight: 600; }
+    .small { fill: #1f2328; font-size: 14px; font-weight: 600; }
+    .det { fill: #59636e; font-size: 13px; }
+    .lab { fill: #59636e; font-size: 13px; font-weight: 600; }
+    .node { fill: #ffffff; stroke: #afb8c1; stroke-width: 1.5; }
+    .core { fill: #ddf4ff; stroke: #0969da; stroke-width: 2; }
+    .exit { fill: #dafbe1; stroke: #1a7f37; stroke-width: 2; }
+    .cold { fill: #ffffff; stroke: #1a7f37; stroke-width: 2; stroke-dasharray: 7 5; }
+    .res { fill: #fff8c5; stroke: #9a6700; stroke-width: 1.5; }
+    .l { fill: none; stroke-width: 2.2; stroke-linecap: round; stroke-linejoin: round; }
+    .l-main { stroke: #0969da; }
+    .l-res { stroke: #9a6700; stroke-dasharray: 2 6; }
+    .l-tun { stroke: #1a7f37; }
+    .l-cold { stroke: #1a7f37; stroke-dasharray: 7 5; }
+    .l-plain { stroke: #59636e; }
+    .h-main { fill: #0969da; }
+    .h-res { fill: #9a6700; }
+    .h-tun { fill: #1a7f37; }
+    .h-cold { fill: #1a7f37; }
+    .h-plain { fill: #59636e; }
+    @media (prefers-color-scheme: dark) {
+      .bg { fill: #0d1117; stroke: #30363d; }
+      .zone { fill: #151b23; stroke: #30363d; }
+      .title, .name, .big, .small { fill: #f0f6fc; }
+      .sub, .zl, .det, .lab { fill: #9198a1; }
+      .node { fill: #161b22; stroke: #3d444d; }
+      .core { fill: #121d2f; stroke: #4493f8; }
+      .exit { fill: #12261e; stroke: #3fb950; }
+      .cold { fill: #0d1117; stroke: #3fb950; }
+      .res { fill: #272115; stroke: #d29922; }
+      .l-main { stroke: #4493f8; }
+      .l-res { stroke: #d29922; }
+      .l-tun, .l-cold { stroke: #3fb950; }
+      .l-plain { stroke: #9198a1; }
+      .h-main { fill: #4493f8; }
+      .h-res { fill: #d29922; }
+      .h-tun, .h-cold { fill: #3fb950; }
+      .h-plain { fill: #9198a1; }
+    }
   </style>
-
-  <rect width="390" height="1120" rx="14" fill="#0d1117"/>
-  <text x="20" y="36" class="title">KalimeraWG · routing</text>
-  <text x="20" y="68" class="section">1. CLIENT INGRESS</text>
-
-  <rect x="25" y="86" width="340" height="66" rx="7" class="node"/>
-  <text x="195" y="113" text-anchor="middle" class="label">VPN client</text>
-  <text x="195" y="137" text-anchor="middle" class="detail">AWG · UDP/443 or 8443</text>
-  <text x="195" y="177" text-anchor="middle" class="arrow">↓</text>
-  <rect x="25" y="194" width="340" height="66" rx="7" class="core"/>
-  <text x="195" y="221" text-anchor="middle" class="label">ENTRY</text>
-  <text x="195" y="245" text-anchor="middle" class="detail">DNS and routing</text>
-
-  <line x1="20" y1="288" x2="370" y2="288" class="divider"/>
-  <text x="20" y="321" class="section">2. PRIMARY ROUTE</text>
-  <rect x="25" y="340" width="340" height="58" rx="7" class="core"/>
-  <text x="195" y="376" text-anchor="middle" class="label">ENTRY</text>
-  <text x="195" y="421" text-anchor="middle" class="arrow">↓</text>
-  <rect x="25" y="438" width="340" height="66" rx="7" class="node"/>
-  <text x="195" y="465" text-anchor="middle" class="label">AWG 3+</text>
-  <text x="195" y="489" text-anchor="middle" class="detail">dedicated transit tunnel</text>
-  <text x="195" y="527" text-anchor="middle" class="arrow">↓</text>
-  <rect x="25" y="544" width="340" height="58" rx="7" class="exit"/>
-  <text x="195" y="580" text-anchor="middle" class="label">EXIT</text>
-  <text x="195" y="625" text-anchor="middle" class="arrow">↓</text>
-  <rect x="25" y="642" width="340" height="58" rx="7" class="node"/>
-  <text x="195" y="678" text-anchor="middle" class="label">Internet</text>
-
-  <line x1="20" y1="728" x2="370" y2="728" class="divider"/>
-  <text x="20" y="761" class="section">3. RU POLICY</text>
-  <rect x="25" y="780" width="340" height="58" rx="7" class="core"/>
-  <text x="195" y="816" text-anchor="middle" class="label">ENTRY</text>
-  <text x="195" y="861" text-anchor="middle" class="arrow">↓</text>
-  <rect x="25" y="878" width="340" height="66" rx="7" class="route"/>
-  <text x="195" y="905" text-anchor="middle" class="label">RU traffic</text>
-  <text x="195" y="929" text-anchor="middle" class="detail">domains · networks · ports</text>
-  <text x="195" y="967" text-anchor="middle" class="arrow">↓</text>
-  <rect x="25" y="984" width="340" height="50" rx="7" class="node"/>
-  <text x="195" y="1016" text-anchor="middle" class="label">SOCKS5 / TUN</text>
-  <text x="195" y="1058" text-anchor="middle" class="detail">or</text>
-  <rect x="25" y="1073" width="340" height="34" rx="7" class="node"/>
-  <text x="195" y="1096" text-anchor="middle" class="detail">WAN ENTRY · fail-open</text>
+  <defs><marker id="a-main" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="h-main"/></marker><marker id="a-res" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="h-res"/></marker><marker id="a-tun" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="h-tun"/></marker><marker id="a-cold" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="h-cold"/></marker><marker id="a-plain" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="h-plain"/></marker></defs>
+  <rect x="0.5" y="0.5" width="389" height="769" rx="14" class="bg"/>
+  <text x="20" y="38" text-anchor="start" class="title">How the cascade works</text>
+  <rect x="20" y="60" width="350" height="62" rx="8" class="node"/>
+  <text x="195.0" y="87.7" text-anchor="middle" class="name">Clients</text>
+  <text x="195.0" y="106.7" text-anchor="middle" class="det">phone, PC, router</text>
+  <rect x="206" y="164" width="164" height="56" rx="8" class="res"/>
+  <text x="288.0" y="188.7" text-anchor="middle" class="name">CDN</text>
+  <text x="288.0" y="207.7" text-anchor="middle" class="det">cloud</text>
+  <rect x="206" y="254" width="164" height="56" rx="8" class="res"/>
+  <text x="288.0" y="278.7" text-anchor="middle" class="name">FRONT</text>
+  <text x="288.0" y="297.7" text-anchor="middle" class="det">VLESS · TCP/443</text>
+  <rect x="20" y="366" width="186" height="92" rx="8" class="core"/>
+  <text x="113.0" y="400.8" text-anchor="middle" class="big">ENTRY</text>
+  <text x="113.0" y="420.7" text-anchor="middle" class="det">in your country</text>
+  <text x="113.0" y="438.7" text-anchor="middle" class="det">DNS and routing</text>
+  <rect x="232" y="382" width="138" height="60" rx="8" class="node"/>
+  <text x="301.0" y="407.7" text-anchor="middle" class="small">Russian sites</text>
+  <text x="301.0" y="425.7" text-anchor="middle" class="det">directly</text>
+  <rect x="20" y="508" width="168" height="70" rx="8" class="exit"/>
+  <text x="104.0" y="539.7" text-anchor="middle" class="name">Primary EXIT</text>
+  <text x="104.0" y="558.7" text-anchor="middle" class="det">foreign traffic</text>
+  <rect x="202" y="508" width="168" height="70" rx="8" class="cold"/>
+  <text x="286.0" y="539.7" text-anchor="middle" class="name">Standby EXIT</text>
+  <text x="286.0" y="558.7" text-anchor="middle" class="det">cold standby</text>
+  <rect x="20" y="624" width="350" height="58" rx="8" class="node"/>
+  <text x="195.0" y="648.7" text-anchor="middle" class="small">Foreign sites</text>
+  <text x="195.0" y="666.7" text-anchor="middle" class="det">see the EXIT address</text>
+  <path d="M84,122 L84,364" class="l l-main" marker-end="url(#a-main)"/>
+  <text x="96" y="246" text-anchor="start" class="lab">AmneziaWG</text>
+  <path d="M288,122 L288,162" class="l l-res" marker-end="url(#a-res)"/>
+  <text x="300" y="148" text-anchor="start" class="lab">VLESS</text>
+  <path d="M288,220 L288,252" class="l l-res" marker-end="url(#a-res)"/>
+  <path d="M190,122 L190,282 L204,282" class="l l-res" marker-end="url(#a-res)"/>
+  <path d="M288,310 L288,338 L160,338 L160,364" class="l l-res" marker-end="url(#a-res)"/>
+  <path d="M206,412 L230,412" class="l l-plain" marker-end="url(#a-plain)"/>
+  <path d="M84,458 L84,506" class="l l-tun" marker-end="url(#a-tun)"/>
+  <path d="M170,458 L170,482 L286,482 L286,506" class="l l-cold" marker-end="url(#a-cold)"/>
+  <path d="M104,578 L104,622" class="l l-plain" marker-end="url(#a-plain)"/>
+  <path d="M20,708 L50,708" class="l l-main"/>
+  <text x="58" y="712" text-anchor="start" class="det">AmneziaWG</text>
+  <path d="M186,708 L216,708" class="l l-res"/>
+  <text x="224" y="712" text-anchor="start" class="det">VLESS, fallback entry</text>
+  <path d="M20,738 L50,738" class="l l-tun"/>
+  <text x="58" y="742" text-anchor="start" class="det">tunnel to EXIT</text>
+  <path d="M186,738 L216,738" class="l l-cold"/>
+  <text x="224" y="742" text-anchor="start" class="det">opens on failure</text>
 </svg>
