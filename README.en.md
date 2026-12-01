@@ -61,8 +61,11 @@ a third server, FRONT, accepts VLESS through a Russian cloud CDN.
 - **Standby EXIT and fallback transport.** ENTRY moves foreign traffic to a
   second server abroad by itself when the primary one stops answering or keeps
   losing packets, and moves it back. When the direct tunnel transport is
-  closed, the same tunnel runs inside TLS. The primary EXIT is replaced with a
-  new server by one command. See [docs/standby-exit.md](docs/standby-exit.md)
+  closed, the same tunnel runs inside TLS. The tunnel to the server that carries
+  no traffic stays closed between checks, and when a path fails ENTRY works out
+  the cause: a blocked address, a filter or a server failure. The primary EXIT
+  is replaced with a new server by one command. See
+  [docs/standby-exit.md](docs/standby-exit.md)
   and [docs/fallback-transport.md](docs/fallback-transport.md).
 - **AmneziaWG 3.1 obfuscation.** The full set of obfuscation fields, with a
   profile structure generated anew for every installation. Packet-size masking
@@ -212,10 +215,10 @@ By then the installer's settings already take precedence over this file.
 On ENTRY as root (`sudo -i` if you logged in as a regular user):
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/FujitaKinzoku/KalimeraWG/v3.10.0/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/FujitaKinzoku/KalimeraWG/v3.11.0/install.sh | bash
 ```
 
-The command installs the pinned `v3.10.0` release rather than the moving `main`
+The command installs the pinned `v3.11.0` release rather than the moving `main`
 branch. The installer asks for server addresses and SSH ports, your public SSH
 key, the routing mode for Russian traffic, DNS, and whether you want SOCKS5,
 Telegram, FRONT and a standby EXIT. Enter EXIT and FRONT addresses as IPv4, not
@@ -229,7 +232,7 @@ same run; a line at the bottom of the screen shows the progress. See
 ```bash
 apt-get -o DPkg::Lock::Timeout=600 update
 apt-get -o DPkg::Lock::Timeout=600 install -y git
-git clone --branch v3.10.0 --depth 1 \
+git clone --branch v3.11.0 --depth 1 \
   https://github.com/FujitaKinzoku/KalimeraWG.git /root/KalimeraWG
 cd /root/KalimeraWG
 ./deploy
@@ -528,7 +531,7 @@ Move to a new release:
 
 ```bash
 sudo git --no-pager -C /root/KalimeraWG fetch origin --tags --force
-sudo git --no-pager -C /root/KalimeraWG switch --detach v3.10.0
+sudo git --no-pager -C /root/KalimeraWG switch --detach v3.11.0
 kalimera-deploy --resume
 ```
 
@@ -558,6 +561,7 @@ full AmneziaWG 3.1 (0.85% loss on the channel instead of 6–8%), added the FRON
 role with a CDN fallback, and made the profile structure random for every
 installation.
 
+- **v3.11.0:** cold standby and the cause of a failure. The tunnel to the EXIT that carries no traffic is closed: a heartbeat without data at random moments reports on the server, and the tunnel itself is opened for a check once in a few hours; moving to the standby takes as long as before. When a path stops answering, ENTRY works out the cause - a blocked address, a tunnel that does not pass while the address is reachable, a server failure - and changes the source port of the tunnel. The channel between the servers and the mobile/AWG3+ profile got the timers of plain WireGuard: a KeeneticOS router no longer marks a working connection as broken. Commands that reveal secrets or hand the account to a new server require the sudo password. Disk swap switches itself off when the server has enough memory. About sixty bugs from a code review are fixed, including the progress line lost between deploy steps.
 - **v3.10.0:** redeploy in one run. A clean installation sets up the standby EXIT, the fallback transport, packet-size masking, foreign DNS through EXIT and leaving a lossy path at once: the installer asks only for the second server and the domain names. The installation and `kalimera-deploy --resume` show the percentage done, the time spent and the time left at the bottom of the screen, and the time of every step at the end. The external port of a client profile is open only while the profile has clients. The first client created by the installer is now an ordinary `vpn-user` client: its configuration is issued and the client is removed by the same command; on a running cascade a plain `--resume` converts it.
 - **v3.9.0:** resistance to blocking, and masking. ENTRY moves foreign traffic to a standby EXIT by itself when the primary one stops answering or keeps losing packets, and the primary EXIT is replaced with a new server by one command. A fallback transport carries the same tunnel inside TLS when the direct one is closed. AmneziaWG 3.1 packet-size masking can be switched on without loss: the cause of the earlier loss was found and removed. The first packet before a handshake has the shape of a DNS response instead of a QUIC-like packet. FRONT can serve a site at the domain root instead of a 404. Foreign names can be resolved by the EXIT resolver inside the tunnel. sing-box 1.14.6 is pinned and is updated by its own command with a rollback. Every new feature is switched on by a command and is off until then.
 - **v3.8.0:** failures of the server itself. A server reboots by itself after a kernel panic, the kernel watchdog reboots a hung one, and under memory pressure the services that carry traffic are killed last. When the tunnel to EXIT is lost, foreign traffic is rejected instead of leaving from the ENTRY address. `cascade-check` shows the expiry of every TLS certificate of the cascade and warns 10 days ahead. Once a day ENTRY stores an encrypted copy of its state on EXIT and FRONT; `./deploy --restore-entry` restores it on a new server.
