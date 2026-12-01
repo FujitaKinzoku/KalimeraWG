@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="760" height="540" viewBox="0 0 760 540" role="img" aria-labelledby="title desc">
   <title id="title">How the cascade works</title>
-  <desc id="desc">Clients connect to ENTRY over AmneziaWG or, as a fallback entry, over VLESS through a cloud CDN and FRONT. ENTRY sends Russian traffic out directly and foreign traffic through a tunnel to the primary EXIT; the standby EXIT opens when the primary fails.</desc>
+  <desc id="desc">Clients connect to ENTRY over AmneziaWG or, as a fallback entry, over VLESS through FRONT, directly or via a cloud CDN. ENTRY sends Russian traffic out directly and foreign traffic through a tunnel to the primary EXIT; the standby EXIT opens when the primary fails.</desc>
   <style>
     text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans", Helvetica, Arial, sans-serif; }
     .bg { fill: #ffffff; stroke: #d0d7de; }
@@ -87,9 +87,10 @@
   <text x="629.0" y="468.7" text-anchor="middle" class="det">see the EXIT address</text>
   <path d="M162,276 L280,276" class="l l-main" marker-end="url(#a-main)"/>
   <text x="222" y="266" text-anchor="middle" class="lab">AmneziaWG</text>
-  <path d="M99,226 L99,138 L208,138" class="l l-res" marker-end="url(#a-res)"/>
-  <text x="150" y="128" text-anchor="middle" class="lab">VLESS</text>
-  <path d="M330,138 L364,138" class="l l-res" marker-end="url(#a-res)"/>
+  <path d="M99,226 L99,130 L208,130" class="l l-res" marker-end="url(#a-res)"/>
+  <text x="150" y="120" text-anchor="middle" class="lab">VLESS</text>
+  <path d="M330,130 L364,130" class="l l-res" marker-end="url(#a-res)"/>
+  <path d="M99,190 L348,190 L348,152 L364,152" class="l l-res" marker-end="url(#a-res)"/>
   <path d="M426,170 L426,224" class="l l-res" marker-end="url(#a-res)"/>
   <path d="M486,290 L534,290" class="l l-tun" marker-end="url(#a-tun)"/>
   <path d="M486,252 L510,252 L510,142 L534,142" class="l l-cold" marker-end="url(#a-cold)"/>

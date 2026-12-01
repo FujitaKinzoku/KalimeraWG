@@ -89,6 +89,6 @@
   <path d="M270,500 L290,500" class="l l-res" marker-end="url(#a-res)"/>
   <rect x="292" y="478" width="66" height="44" rx="8" class="core"/>
   <text x="325.0" y="504.7" text-anchor="middle" class="small">ENTRY</text>
-  <text x="20" y="566" text-anchor="start" class="det">Клиент пути через CDN не видит адрес ENTRY.</text>
+  <text x="20" y="566" text-anchor="start" class="det">По VLESS клиент не подключается к ENTRY напрямую.</text>
   <text x="20" y="586" text-anchor="start" class="det">FRONT → ENTRY: REALITY</text>
 </svg>

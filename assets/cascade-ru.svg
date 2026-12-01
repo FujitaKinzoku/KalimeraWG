@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="760" height="540" viewBox="0 0 760 540" role="img" aria-labelledby="title desc">
   <title id="title">Как устроен каскад</title>
-  <desc id="desc">Клиенты подключаются к ENTRY по AmneziaWG либо, как резервный вход, по VLESS через облачный CDN и FRONT. ENTRY отправляет российский трафик напрямую, а зарубежный - по туннелю на основной EXIT; резервный EXIT открывается при отказе основного.</desc>
+  <desc id="desc">Клиенты подключаются к ENTRY по AmneziaWG либо, как резервный вход, по VLESS через FRONT, напрямую или через облачный CDN. ENTRY отправляет российский трафик напрямую, а зарубежный - по туннелю на основной EXIT; резервный EXIT открывается при отказе основного.</desc>
   <style>
     text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans", Helvetica, Arial, sans-serif; }
     .bg { fill: #ffffff; stroke: #d0d7de; }
@@ -74,10 +74,10 @@
   <text x="99.0" y="282.7" text-anchor="middle" class="det">телефон, ПК,</text>
   <text x="99.0" y="300.7" text-anchor="middle" class="det">роутер</text>
   <rect x="536" y="106" width="186" height="72" rx="8" class="cold"/>
-  <text x="629.0" y="138.7" text-anchor="middle" class="name">EXIT резервный</text>
+  <text x="629.0" y="138.7" text-anchor="middle" class="name">Резервный EXIT</text>
   <text x="629.0" y="157.7" text-anchor="middle" class="det">холодный резерв</text>
   <rect x="536" y="236" width="186" height="80" rx="8" class="exit"/>
-  <text x="629.0" y="272.7" text-anchor="middle" class="name">EXIT основной</text>
+  <text x="629.0" y="272.7" text-anchor="middle" class="name">Основной EXIT</text>
   <text x="629.0" y="291.7" text-anchor="middle" class="det">зарубежный трафик</text>
   <rect x="282" y="426" width="204" height="58" rx="8" class="node"/>
   <text x="384.0" y="450.7" text-anchor="middle" class="small">Российские сайты</text>
@@ -87,9 +87,10 @@
   <text x="629.0" y="468.7" text-anchor="middle" class="det">видят адрес EXIT</text>
   <path d="M162,276 L280,276" class="l l-main" marker-end="url(#a-main)"/>
   <text x="222" y="266" text-anchor="middle" class="lab">AmneziaWG</text>
-  <path d="M99,226 L99,138 L208,138" class="l l-res" marker-end="url(#a-res)"/>
-  <text x="150" y="128" text-anchor="middle" class="lab">VLESS</text>
-  <path d="M330,138 L364,138" class="l l-res" marker-end="url(#a-res)"/>
+  <path d="M99,226 L99,130 L208,130" class="l l-res" marker-end="url(#a-res)"/>
+  <text x="150" y="120" text-anchor="middle" class="lab">VLESS</text>
+  <path d="M330,130 L364,130" class="l l-res" marker-end="url(#a-res)"/>
+  <path d="M99,190 L348,190 L348,152 L364,152" class="l l-res" marker-end="url(#a-res)"/>
   <path d="M426,170 L426,224" class="l l-res" marker-end="url(#a-res)"/>
   <path d="M486,290 L534,290" class="l l-tun" marker-end="url(#a-tun)"/>
   <path d="M486,252 L510,252 L510,142 L534,142" class="l l-cold" marker-end="url(#a-cold)"/>

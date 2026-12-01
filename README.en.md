@@ -38,7 +38,8 @@
 KalimeraWG is an Ansible-based installer that turns two to four clean Ubuntu
 24.04 VPS into a ready-to-use VPN cascade. You answer the installer's questions
 and get working servers, a first client and a set of commands for everyday
-operation. No hand-editing of configs, `iptables` or `systemd`.
+operation. No hand-editing of configs, `iptables` or `systemd`. It is built for
+users in Russia: traffic is split by Russian networks and domains.
 
 **Why a cascade.** The client connects to an ENTRY server in its own country:
 such connections are blocked less often and are faster. From there, traffic
@@ -46,18 +47,18 @@ travels through a dedicated tunnel to an EXIT server abroad, and websites see
 the EXIT address. Russian sites still open directly from ENTRY, as if the VPN
 were off.
 
-**What happens when something is blocked.** When the tunnel to EXIT stops
-passing, ENTRY carries it inside TLS or moves traffic to a standby EXIT by
-itself. When AmneziaWG itself is blocked or the network switches to allowlist
-mode, FRONT remains: clients reach it over VLESS, directly or through a cloud
-CDN.
+**What happens when something is blocked.** When the tunnel to EXIT is blocked,
+ENTRY automatically wraps it in TLS or moves traffic to a standby EXIT. When
+AmneziaWG itself is blocked or the carrier switches to allowlist mode (only an
+approved list of sites stays reachable), FRONT remains: clients reach it over
+VLESS, directly or through a cloud CDN.
 
 ## How it works
 
 <p align="center">
   <picture>
     <source media="(max-width: 600px)" srcset="assets/cascade-en-mobile.svg">
-    <img src="assets/cascade-en.svg" alt="Map of a KalimeraWG cascade: clients, ENTRY, FRONT behind a cloud CDN, the primary and the standby EXIT" width="760">
+    <img src="assets/cascade-en.svg" alt="Map of a KalimeraWG cascade: clients, ENTRY, FRONT with an optional cloud CDN in front, the primary and the standby EXIT" width="760">
   </picture>
 </p>
 
@@ -65,8 +66,8 @@ CDN.
 |---|---|---|
 | **ENTRY** | A VPS in your country. Accepts clients, answers DNS, splits traffic into Russian and foreign, chooses the path to EXIT. The installer runs here | always |
 | **EXIT** | A VPS abroad. Lets foreign traffic out to the internet. The tunnel port is open to the ENTRY address only | always |
-| **Standby EXIT** | A second VPS abroad at another hosting provider. Takes the traffic when the primary EXIT is unavailable. Until then its tunnel is closed: this is the cold standby | optional |
-| **FRONT** | A VPS with a domain. A fallback entry over VLESS, directly or through a cloud CDN. Forwards traffic to ENTRY over an internal REALITY hop | optional |
+| **Standby EXIT** | A second VPS abroad at another hosting provider. Takes the traffic when the primary EXIT is unavailable. Until then its tunnel is closed: this is a cold standby | optional |
+| **FRONT** | A VPS with a domain. A fallback entry over VLESS on top of TLS: from outside it is ordinary HTTPS. Clients connect directly or through a cloud CDN, and FRONT forwards traffic to ENTRY over a closed internal hop (REALITY) | optional |
 
 ### Three ways to connect
 
@@ -99,13 +100,13 @@ limited to about 2.2 Mbit/s; download is not limited. Details and CDN settings:
 | What happened | What the cascade does | How long it takes |
 |---|---|---|
 | The primary EXIT stopped answering | moves foreign traffic to the standby EXIT; moves it back after 15 minutes of stable answers | 30-40 seconds |
-| The direct tunnel to EXIT does not pass | carries the same tunnel inside TLS over TCP and changes the source port of the tunnel | about 1.5 minutes |
-| The EXIT address is blocked | traffic is already on the standby EXIT; ENTRY names the cause in Telegram, `exit-path status` and `cascade-check`. The server is replaced with `kalimera-deploy --resume --replace-exit` | the cause: in about 5 minutes |
-| A path answers but loses packets | leaves for the other path when that one is clean | 10 minutes of observation |
-| Both EXIT servers are silent | the route stays: foreign traffic is rejected and never leaves from the ENTRY address | at once |
+| The direct tunnel to EXIT is blocked | carries the same tunnel inside TLS over TCP (the fallback transport) and changes the source port of the tunnel | about 1.5 minutes |
+| The EXIT address is blocked | traffic is already on the standby EXIT; ENTRY names the cause in Telegram, `exit-path status` and `cascade-check`. The server is replaced with `kalimera-deploy --resume --replace-exit` | diagnosis in about 5 minutes |
+| A path answers but loses packets | switches to the other path if that one is clean | 10 minutes of observation |
+| Neither EXIT responds | routing is not changed: foreign traffic is rejected and never leaves from the ENTRY address | immediately |
 | AmneziaWG is blocked for the client | the client connects to FRONT over VLESS, in allowlist mode through a cloud CDN | the profile is issued in advance |
 | A server hung or the kernel crashed | after a kernel panic the server reboots by itself; a hung server is rebooted by the kernel watchdog, when the server has one | from 10 seconds to 2 minutes |
-| A service stopped, a rule is gone | self-healing fixes the fault with the action for that exact fault | a check every 5 minutes |
+| A service stopped, a rule is gone | the server restarts the service or restores the rule by itself | a check every 5 minutes |
 | ENTRY is lost | restored on a new server from an encrypted copy: `./deploy --restore-entry FILE` | by hand |
 
 The rows about the standby EXIT, the fallback transport and FRONT apply to a
@@ -121,19 +122,20 @@ between the client and ENTRY. See
 | Area | What you get |
 |---|---|
 | **Installation** | One run sets up the cascade with everything that protects it from blocking: a standby EXIT, the fallback transport, packet-size masking and foreign DNS through EXIT. A line at the bottom of the screen shows the percentage done, the time spent and the time left |
-| **Resistance to blocking** | Automatic move to the standby EXIT and back, cold standby, the fallback transport inside TLS, a new source port for the tunnel, leaving a path that loses packets, replacing the primary EXIT with one command. When a path fails, ENTRY names the cause: a blocked address, a tunnel that does not pass while the address is reachable, or a server failure |
-| **Obfuscation** | The full set of AmneziaWG 3.1 fields, a profile structure of its own for every installation, packet-size masking, a first packet shaped as a DNS response |
-| **Fallback entry** | FRONT accepts VLESS/XHTTP directly or through a cloud CDN. A client of the CDN path never sees the ENTRY address. FRONT can serve a site at the domain root instead of a 404 |
+| **Resistance to blocking** | A standby EXIT with automatic failover and return, cold standby, the fallback transport inside TLS, a new source port for the tunnel, replacing the primary EXIT with one command. When a path fails, ENTRY names the cause: a blocked address, a blocked tunnel with a reachable address, or a server failure |
+| **Masking** | The full set of AmneziaWG 3.1 fields, a profile structure of its own for every installation, packet-size masking, a first packet shaped as a DNS response |
+| **Fallback entry** | FRONT accepts VLESS/XHTTP directly or through a cloud CDN. A VLESS client connects only to FRONT or the CDN: the ENTRY address is not in its profile. FRONT can serve a site at the domain root instead of a 404 |
 | **Routing** | Russian networks and domains leave directly from ENTRY or through your SOCKS5 proxy, the rest goes through EXIT. Domain and address lists change with one command. If the proxy fails, traffic goes direct by itself |
 | **Leak-free DNS** | Clients are answered only by the ENTRY resolver inside the tunnel. Russian names are resolved by a Russian resolver over DoT or DoH, foreign names by the EXIT resolver inside the tunnel or by DoT servers abroad |
-| **Clients** | The `balanced`, `performance`, `masking`, `mobile/AWG3+` profiles and `old` for earlier KeeneticOS versions. The external port of a profile is open only while it has clients. The MTU of every segment and of client configs is negotiated automatically |
+| **Clients** | The `balanced`, `performance`, `masking`, `mobile/AWG3+` profiles and `old` for KeeneticOS 4.2-5.0. The external port of a profile is open only while it has clients. The MTU of every segment and of client configs is negotiated automatically |
 | **Secrets and access** | Shamir 2-of-N plus AES-256-GCM: plaintext configuration lives in RAM only. SSH is key-only, with a dedicated administrator. Commands that reveal secrets or hand the account to a new server require the sudo password |
 | **No browsing logs** | journald, Fail2Ban and login accounting live in RAM only; UFW and DNS query logs, shell history and core dumps are disabled |
 | **Unattended operation** | Nightly Ubuntu updates, a weekly reboot of the servers one at a time with safety guards, self-healing, a hang watchdog, an encrypted copy of the ENTRY state on the other servers, a digest and notices in Telegram |
 | **Control** | `cascade-check` verifies the whole cascade with one command and a summary OK / WARN / FAIL. `awg-health`, `server-audit` and `kalimera-updates` show the state of a server and new versions with the command that installs them |
 
 What is on right away and what is switched on by `kalimera-deploy --resume` with
-a flag:
+a flag. A "shared question" is one installer question that covers several
+features at once:
 
 | Feature | Clean installation | Running cascade |
 |---|---|---|
@@ -167,14 +169,14 @@ a flag:
 | **FRONT** | optional: a VPS with a public IPv4 and a domain whose A record points to it |
 | **OS** | clean Ubuntu 24.04 LTS on every server |
 | **Access** | to EXIT and FRONT: SSH login **with a password** as root or as a user with `sudo` |
-| **Time** | 20-40 minutes for ENTRY + EXIT + FRONT; with every feature this is an estimate, not a measurement |
+| **Time** | 20-40 minutes for ENTRY + EXIT + FRONT; longer with a standby EXIT and the fallback transport, not measured yet |
 
 The installer puts its own key on EXIT and FRONT through password login and, at
 the end, disables both root login and passwords itself. ENTRY needs no
 password: the installer runs there locally as root.
 
 <details>
-<summary><b>The server only has a key-based user without a password (common on clouds)</b></summary>
+<summary><b>The server only has a key-based user without a password (common with cloud providers)</b></summary>
 
 Temporarily allow root password login. As your user, run:
 
@@ -244,9 +246,15 @@ cd /root/KalimeraWG && ./deploy --resume
 
 ### 3. Connect
 
-At the end, the installer prints one-time account passwords: save them. The
-first client is an ordinary `vpn-user` client with the name you gave the
-installer (`vpn-user` by default).
+At the end, the installer shows, once only, the permanent passwords of the
+`kalimera` and `root` accounts on each server. Save them in a password manager:
+they cannot be shown again, and the `kalimera` password is the one `sudo` asks
+for.
+
+The installer has already created the first client under the name you gave it
+(`vpn-user` by default). An AmneziaWG config is imported into the AmneziaVPN or
+AmneziaWG app or into a KeeneticOS router, a VLESS profile into a client built
+on Xray-core.
 
 ```bash
 vpn-user list              # clients and profile ports
@@ -266,12 +274,21 @@ cascade-check
 Expected summary: `FAIL 0`. On a single server the same is shown by
 `awg-health --strict` and `server-audit`.
 
+### 5. Save the recovery key
+
+> [!IMPORTANT]
+> Save the recovery key outside the cascade servers: on ENTRY,
+> `controller-backup key`. Nobody can open the encrypted copy of the state
+> without it, and a lost ENTRY would have to be installed from scratch.
+
 ## Day-to-day use
 
 After installation, log in to the servers as `kalimera`. Project commands work
 without `sudo` and without a password; the sudo password is asked only by
 commands that reveal secrets or hand the account to a new server. Every server
-shows a cascade status table at login. Full reference: `kalimera-help`.
+shows a cascade status table at login. After installation the installer is
+called on ENTRY as `kalimera-deploy`: the same `./deploy`, run through `sudo`.
+Full reference: `kalimera-help`.
 
 | Task | Commands |
 |---|---|
@@ -284,16 +301,23 @@ shows a cascade status table at login. Full reference: `kalimera-help`.
 | Apply the current release again | `kalimera-deploy --resume` |
 | Updates | `kalimera-updates` |
 
+```bash
+ru-domain add example.ru       # open directly from ENTRY
+se-domain add example.com      # always through EXIT
+entry-domain add example.org   # direct, bypassing the Russian proxy
+proxy-domain add example.net   # through the Russian proxy (SOCKS5)
+proxy-address add 203.0.113.0/24   # an address or a network through the Russian proxy
+```
+
 <details>
-<summary><b>All commands</b></summary>
+<summary><b>More commands</b></summary>
 
 | Task | Commands |
 |---|---|
 | Self-healing | `self-heal status`: weekly summary, what was fixed and what was not; `self-heal run`, `self-heal off`, `self-heal on` |
-| AmneziaWG clients | a profile's port is open while it has clients; port states are shown under `vpn-user list` |
-| VLESS clients (on FRONT) | a profile with a backup cascade: `vless-user auto NAME FILE` |
+| VLESS clients (on FRONT) | one profile for several cascades: `vless-user auto NAME FILE`, see [docs/front-relay.md](docs/front-relay.md) |
 | Russian proxy | `ru-proxy`, `ru-proxy-set`, `ru-direct-ports`; selected addresses only through the proxy: `proxy-domain add`, `proxy-address add` |
-| Switching features on | `kalimera-deploy --resume --enable-ru-proxy`, `--enable-telegram`, `--enable-standby-exit` (asks for the sudo password), `--enable-fallback-transport`, `--enable-loss-switch`, `--enable-dns-via-exit`, `--enable-front-site`, `--enable-size-masking`, `--enable-dns-signature`; off: the same names with `--disable-`, and also `--disable-cold-standby`. One command per run |
+| Switching features on | the resilience flags are in the table under Features; besides them `kalimera-deploy --resume --enable-ru-proxy`, `--enable-telegram`, `--enable-front-site`. Off: the same names with `--disable-`. `--enable-standby-exit` asks for the sudo password. One command per run |
 | Paths to EXIT (on ENTRY) | `exit-path use standby`, `exit-path use primary`, `exit-path auto`, `exit-path speed`; fallback transport: `exit-path transport-drill`, `exit-path retest` |
 | Replacing the primary EXIT | `kalimera-deploy --resume --replace-exit` (asks for the sudo password) |
 | Replacing FRONT | `kalimera-deploy --resume --replace-front` (asks for the sudo password), then `--commit-front-replacement` |
@@ -304,14 +328,6 @@ shows a cascade status table at login. Full reference: `kalimera-help`.
 | Cascade reboot (ENTRY only) | `cascade-reboot`: check without rebooting; `cascade-reboot --yes`; `cascade-reboot status`; `cascade-reboot auto on`, `auto off` |
 | Controller state backup | on ENTRY: `controller-backup`, `controller-backup key` (asks for the sudo password); on EXIT or FRONT: `controller-backup export > controller.kbk` |
 | Component updates | `kalimera-updates install kernel`, `kalimera-deploy --resume --update-amneziawg`, `--update-xray`, `--update-sing-box` |
-
-```bash
-ru-domain add example.ru       # open directly from ENTRY
-se-domain add example.com      # always through EXIT
-entry-domain add example.org   # direct, bypassing the Russian proxy
-proxy-domain add example.net   # through the Russian proxy (SOCKS5)
-proxy-address add 203.0.113.0/24   # an address or a network through the Russian proxy
-```
 
 The proxy and Telegram notices can be switched on later, on a running cascade:
 `kalimera-deploy --resume --enable-ru-proxy` asks for the SOCKS5 address and
@@ -328,7 +344,21 @@ what to send through it - all Russian traffic or only the `proxy-domain` and
 | `performance` | lowest overhead, highest speed | `awg0` |
 | `masking` | the widest set of obfuscation parameters | `awg0` |
 | `mobile/AWG3+` | the full AWG 3.1 profile for AmneziaWG 5.0.1.5 and later | `awg-mobile`, UDP/8443 |
-| `old` | earlier KeeneticOS versions | `awg-old` |
+| `old` | KeeneticOS 4.2-5.0 | `awg-old` |
+
+### Moving to a new release
+
+```bash
+sudo git --no-pager -C /root/KalimeraWG fetch origin --tags --force
+sudo git --no-pager -C /root/KalimeraWG switch --detach v3.11.0
+kalimera-deploy --resume
+```
+
+Read the [release notes](https://github.com/FujitaKinzoku/KalimeraWG/releases)
+before updating: some releases require reissuing client profiles. AmneziaWG,
+Xray and sing-box are updated by their own commands, verified and rolled back on
+failure.
+`sudo` asks for the `kalimera` password shown at the end of installation.
 
 ## Security
 
@@ -340,7 +370,7 @@ what to send through it - all Russian traffic or only the `proxy-domain` and
 | Privileges | project commands through a restricted allowlist without a password; `controller-backup key`, `--replace-exit`, `--replace-front`, `--enable-standby-exit` and full `sudo` require the password |
 | Firewall | default-deny UFW; the EXIT tunnel port is open to the ENTRY address only, and of the two tunnel transports only one is open |
 | Leaks | foreign traffic never leaves from the ENTRY address, even when the tunnel to EXIT is gone; clients cannot reach each other or the private networks behind the servers |
-| Memory | disk swap switches itself off when the server has enough memory (900 MB or more): through it, secrets would leave RAM for the disk |
+| Memory | disk swap is turned off automatically when the server has enough memory (900 MB or more): otherwise secrets held in RAM could be written to disk |
 | Updates | candidate checks, pinned versions and automatic rollback |
 | Repository | Gitleaks, a custom secret scan, YAML, Ansible, Shell and Python checks in CI |
 
@@ -355,8 +385,8 @@ The cascade is built to run for months without anyone logging in.
 | What | When | How |
 |---|---|---|
 | Path to EXIT | every 10 seconds | ENTRY checks the tunnel and changes the path or the transport by itself |
-| Standby EXIT | a heartbeat every 3-9 minutes, a tunnel check every 2-6 hours | cold standby: the delays are random, the tunnel opens by itself when the working path fails |
-| Local faults | every 5 minutes | self-healing: the action for the exact check that failed |
+| Standby EXIT | a heartbeat every 3-9 minutes, a tunnel check every 2-6 hours | cold standby: the intervals are randomised, the tunnel opens by itself when the working path fails |
+| Local faults | every 5 minutes | self-healing: a targeted fix for the check that failed |
 | Ubuntu updates and a new kernel | every night | an interrupted package installation is finished automatically |
 | Reboot after an update | once a week | ENTRY reboots the servers one at a time and checks the cascade after each; a reboot does not start if the server might not come back |
 | Kernel panic or hang | from 10 seconds to 2 minutes | the server reboots itself after a panic; a hung system is rebooted by the watchdog, when the kernel has one |
@@ -368,23 +398,6 @@ Reboot guards, component updates, failures of the server itself and restoring
 ENTRY on a new server are described in
 [docs/operations.en.md](docs/operations.en.md).
 
-> [!IMPORTANT]
-> Save the recovery key outside the cascade servers: on ENTRY,
-> `controller-backup key`. Nobody can open the encrypted copy of the state
-> without it, and a lost ENTRY would have to be installed from scratch.
-
-### Moving to a new release
-
-```bash
-sudo git --no-pager -C /root/KalimeraWG fetch origin --tags --force
-sudo git --no-pager -C /root/KalimeraWG switch --detach v3.11.0
-kalimera-deploy --resume
-```
-
-Read the [release notes](https://github.com/FujitaKinzoku/KalimeraWG/releases)
-before updating: some releases require reissuing client profiles. AmneziaWG,
-Xray and sing-box are updated by their own commands, verified and rolled back on
-failure.
 
 ## What was verified
 
@@ -430,9 +443,8 @@ The guides are in Russian unless marked otherwise.
 
 ## Releases
 
-The current release is **v3.11.0**: cold standby, the cause of a failure of the
-path to EXIT, and the timers of plain WireGuard for the mobile/AWG3+ profile and
-the channel between the servers. Notes for every release are on the
+The current release is **v3.11.0**: cold standby, the cause of an EXIT path
+failure, and a fix for frequent disconnects with the mobile/AWG3+ profile. Notes for every release are on the
 [Releases](https://github.com/FujitaKinzoku/KalimeraWG/releases) page, the full
 history is in [CHANGELOG.md](CHANGELOG.md).
 

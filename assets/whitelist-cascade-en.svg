@@ -72,10 +72,7 @@
   <rect x="262" y="277" width="86" height="48" rx="8" class="node"/>
   <text x="305.0" y="305.7" text-anchor="middle" class="small">Client</text>
   <rect x="628" y="72" width="108" height="270" rx="8" class="core"/>
-  <text x="682.0" y="186.8" text-anchor="middle" class="big">ENTRY</text>
-  <text x="682.0" y="206.7" text-anchor="middle" class="det">one</text>
-  <text x="682.0" y="224.7" text-anchor="middle" class="det">route</text>
-  <text x="682.0" y="242.7" text-anchor="middle" class="det">onwards</text>
+  <text x="682.0" y="213.8" text-anchor="middle" class="big">ENTRY</text>
   <path d="M348,113 L626,113" class="l l-main" marker-end="url(#a-main)"/>
   <rect x="470" y="183" width="96" height="48" rx="8" class="res"/>
   <text x="518.0" y="211.7" text-anchor="middle" class="small">FRONT</text>
@@ -88,6 +85,6 @@
   <path d="M348,301 L370,301" class="l l-res" marker-end="url(#a-res)"/>
   <path d="M446,301 L468,301" class="l l-res" marker-end="url(#a-res)"/>
   <path d="M566,301 L626,301" class="l l-res" marker-end="url(#a-res)"/>
-  <text x="28" y="376" text-anchor="start" class="det">A client of the CDN path never sees the ENTRY address.</text>
+  <text x="28" y="376" text-anchor="start" class="det">Over VLESS the client never connects to ENTRY itself.</text>
   <text x="732" y="376" text-anchor="end" class="det">FRONT → ENTRY: REALITY</text>
 </svg>
