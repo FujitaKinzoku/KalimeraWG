@@ -1,79 +1,93 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="760" height="790" viewBox="0 0 760 790" role="img" aria-labelledby="title desc">
-  <title id="title">KalimeraWG ingress options and shared routing policy</title>
-  <desc id="desc">Three independent client paths converge at ENTRY and use the same RU and EXIT policies. User VLESS always passes through FRONT.</desc>
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="400" viewBox="0 0 760 400" role="img" aria-labelledby="title desc">
+  <title id="title">Three ways to connect</title>
+  <desc id="desc">Three paths from a client to ENTRY: AmneziaWG directly, VLESS through FRONT, and VLESS through a cloud CDN and FRONT. FRONT forwards traffic to ENTRY over REALITY.</desc>
   <style>
-    text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Arial, sans-serif; }
-    .title { fill: #f0f6fc; font-size: 25px; font-weight: 600; }
-    .section { fill: #8b949e; font-size: 17px; font-weight: 600; letter-spacing: .4px; }
-    .label { fill: #f0f6fc; font-size: 19px; font-weight: 600; }
-    .detail { fill: #8b949e; font-size: 15px; }
-    .path { fill: #f0f6fc; font-size: 18px; font-weight: 600; }
-    .node { fill: #161b22; stroke: #30363d; stroke-width: 1.5; }
-    .core { fill: #172536; stroke: #58a6ff; stroke-width: 2; }
-    .route { fill: #2a2118; stroke: #d29922; stroke-width: 2; }
-    .exit { fill: #17251c; stroke: #3fb950; stroke-width: 2; }
-    .verified { fill: #142826; stroke: #2f9b91; stroke-width: 2; }
-    .module { fill: none; stroke: #30363d; stroke-width: 1; }
-    .divider { stroke: #30363d; stroke-width: 1; }
+    text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans", Helvetica, Arial, sans-serif; }
+    .bg { fill: #ffffff; stroke: #d0d7de; }
+    .zone { fill: #f6f8fa; stroke: #d8dee4; }
+    .title { fill: #1f2328; font-size: 22px; font-weight: 600; }
+    .sub { fill: #59636e; font-size: 14px; }
+    .zl { fill: #59636e; font-size: 12px; font-weight: 600; letter-spacing: 1px; }
+    .name { fill: #1f2328; font-size: 17px; font-weight: 600; }
+    .big { fill: #1f2328; font-size: 21px; font-weight: 600; }
+    .small { fill: #1f2328; font-size: 14px; font-weight: 600; }
+    .det { fill: #59636e; font-size: 13px; }
+    .lab { fill: #59636e; font-size: 13px; font-weight: 600; }
+    .node { fill: #ffffff; stroke: #afb8c1; stroke-width: 1.5; }
+    .core { fill: #ddf4ff; stroke: #0969da; stroke-width: 2; }
+    .exit { fill: #dafbe1; stroke: #1a7f37; stroke-width: 2; }
+    .cold { fill: #ffffff; stroke: #1a7f37; stroke-width: 2; stroke-dasharray: 7 5; }
+    .res { fill: #fff8c5; stroke: #9a6700; stroke-width: 1.5; }
+    .l { fill: none; stroke-width: 2.2; stroke-linecap: round; stroke-linejoin: round; }
+    .l-main { stroke: #0969da; }
+    .l-res { stroke: #9a6700; stroke-dasharray: 2 6; }
+    .l-tun { stroke: #1a7f37; }
+    .l-cold { stroke: #1a7f37; stroke-dasharray: 7 5; }
+    .l-plain { stroke: #59636e; }
+    .h-main { fill: #0969da; }
+    .h-res { fill: #9a6700; }
+    .h-tun { fill: #1a7f37; }
+    .h-cold { fill: #1a7f37; }
+    .h-plain { fill: #59636e; }
+    @media (prefers-color-scheme: dark) {
+      .bg { fill: #0d1117; stroke: #30363d; }
+      .zone { fill: #151b23; stroke: #30363d; }
+      .title, .name, .big, .small { fill: #f0f6fc; }
+      .sub, .zl, .det, .lab { fill: #9198a1; }
+      .node { fill: #161b22; stroke: #3d444d; }
+      .core { fill: #121d2f; stroke: #4493f8; }
+      .exit { fill: #12261e; stroke: #3fb950; }
+      .cold { fill: #0d1117; stroke: #3fb950; }
+      .res { fill: #272115; stroke: #d29922; }
+      .l-main { stroke: #4493f8; }
+      .l-res { stroke: #d29922; }
+      .l-tun, .l-cold { stroke: #3fb950; }
+      .l-plain { stroke: #9198a1; }
+      .h-main { fill: #4493f8; }
+      .h-res { fill: #d29922; }
+      .h-tun, .h-cold { fill: #3fb950; }
+      .h-plain { fill: #9198a1; }
+    }
   </style>
-
-  <rect width="760" height="790" rx="16" fill="#0d1117"/>
-  <text x="30" y="42" class="title">KalimeraWG · ingress options</text>
-  <text x="730" y="42" text-anchor="end" class="detail">VLESS only through FRONT</text>
-
-  <rect x="24" y="66" width="712" height="330" rx="10" class="module"/>
-  <text x="44" y="95" class="section">1. CLIENT INGRESS</text>
-
-  <text x="44" y="143" class="label">Primary AWG</text>
-  <rect x="205" y="112" width="505" height="62" rx="7" class="node"/>
-  <text x="457" y="138" text-anchor="middle" class="path">Client  →  ENTRY</text>
-  <text x="457" y="160" text-anchor="middle" class="detail">AmneziaWG 3+ · UDP/443 or mobile UDP/8443</text>
-
-  <text x="44" y="234" class="label">FRONT</text>
-  <rect x="205" y="203" width="505" height="62" rx="7" class="node"/>
-  <text x="457" y="229" text-anchor="middle" class="path">Client  →  FRONT  →  ENTRY</text>
-  <text x="457" y="251" text-anchor="middle" class="detail">TLS + VLESS/XHTTP · without CDN</text>
-
-  <text x="44" y="325" class="label">Reachable CDN</text>
-  <rect x="205" y="294" width="505" height="62" rx="7" class="verified"/>
-  <text x="457" y="320" text-anchor="middle" class="path">Client  →  CDN  →  FRONT  →  ENTRY</text>
-  <text x="457" y="342" text-anchor="middle" class="detail">field-validated while an allowlist was active</text>
-
-  <rect x="24" y="410" width="712" height="236" rx="10" class="module"/>
-  <text x="44" y="439" class="section">2. SHARED POLICY AFTER ENTRY</text>
-
-  <rect x="44" y="462" width="128" height="64" rx="7" class="core"/>
-  <text x="108" y="501" text-anchor="middle" class="label">ENTRY</text>
-  <text x="194" y="501" text-anchor="middle" class="path">→</text>
-  <rect x="216" y="462" width="180" height="64" rx="7" class="route"/>
-  <text x="306" y="489" text-anchor="middle" class="label">RU traffic</text>
-  <text x="306" y="511" text-anchor="middle" class="detail">domains · networks</text>
-  <text x="418" y="501" text-anchor="middle" class="path">→</text>
-  <rect x="440" y="462" width="270" height="64" rx="7" class="node"/>
-  <text x="575" y="489" text-anchor="middle" class="label">SOCKS5 / TUN</text>
-  <text x="575" y="511" text-anchor="middle" class="detail">or WAN ENTRY · fail-open</text>
-
-  <rect x="44" y="551" width="128" height="64" rx="7" class="core"/>
-  <text x="108" y="590" text-anchor="middle" class="label">ENTRY</text>
-  <text x="194" y="590" text-anchor="middle" class="path">→</text>
-  <rect x="216" y="551" width="180" height="64" rx="7" class="node"/>
-  <text x="306" y="578" text-anchor="middle" class="label">AWG 3+</text>
-  <text x="306" y="600" text-anchor="middle" class="detail">dedicated tunnel</text>
-  <text x="418" y="590" text-anchor="middle" class="path">→</text>
-  <rect x="440" y="551" width="270" height="64" rx="7" class="exit"/>
-  <text x="575" y="578" text-anchor="middle" class="label">EXIT</text>
-  <text x="575" y="600" text-anchor="middle" class="detail">remaining and forced traffic</text>
-
-  <rect x="24" y="660" width="712" height="96" rx="10" class="module"/>
-  <text x="44" y="689" class="section">3. SHARED SERVER PROTECTION</text>
-  <rect x="44" y="706" width="154" height="34" rx="6" class="node"/>
-  <text x="121" y="728" text-anchor="middle" class="detail">Key-only SSH</text>
-  <rect x="215" y="706" width="154" height="34" rx="6" class="node"/>
-  <text x="292" y="728" text-anchor="middle" class="detail">UFW + Fail2Ban</text>
-  <rect x="386" y="706" width="154" height="34" rx="6" class="node"/>
-  <text x="463" y="728" text-anchor="middle" class="detail">No-logs</text>
-  <rect x="557" y="706" width="153" height="34" rx="6" class="node"/>
-  <text x="633" y="728" text-anchor="middle" class="detail">2-of-N secrets</text>
-
-  <line x1="30" y1="772" x2="730" y2="772" class="divider"/>
+  <defs><marker id="a-main" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="h-main"/></marker><marker id="a-res" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="h-res"/></marker><marker id="a-tun" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="h-tun"/></marker><marker id="a-cold" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="h-cold"/></marker><marker id="a-plain" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="h-plain"/></marker></defs>
+  <rect x="0.5" y="0.5" width="759" height="399" rx="14" class="bg"/>
+  <text x="28" y="42" text-anchor="start" class="title">Three ways to connect</text>
+  <text x="732" y="42" text-anchor="end" class="sub">one route after ENTRY</text>
+  <rect x="24" y="72" width="580" height="82" rx="10" class="zone"/>
+  <text x="40" y="102" text-anchor="start" class="name">AmneziaWG</text>
+  <text x="40" y="122" text-anchor="start" class="det">UDP/443 or UDP/8443</text>
+  <text x="40" y="140" text-anchor="start" class="det">the main path</text>
+  <rect x="262" y="89" width="86" height="48" rx="8" class="node"/>
+  <text x="305.0" y="117.7" text-anchor="middle" class="small">Client</text>
+  <rect x="24" y="166" width="580" height="82" rx="10" class="zone"/>
+  <text x="40" y="196" text-anchor="start" class="name">VLESS, direct</text>
+  <text x="40" y="216" text-anchor="start" class="det">TLS · TCP/443</text>
+  <text x="40" y="234" text-anchor="start" class="det">when AmneziaWG is blocked</text>
+  <rect x="262" y="183" width="86" height="48" rx="8" class="node"/>
+  <text x="305.0" y="211.7" text-anchor="middle" class="small">Client</text>
+  <rect x="24" y="260" width="580" height="82" rx="10" class="zone"/>
+  <text x="40" y="290" text-anchor="start" class="name">VLESS through a CDN</text>
+  <text x="40" y="310" text-anchor="start" class="det">TLS · TCP/443</text>
+  <text x="40" y="328" text-anchor="start" class="det">allowlist mode</text>
+  <rect x="262" y="277" width="86" height="48" rx="8" class="node"/>
+  <text x="305.0" y="305.7" text-anchor="middle" class="small">Client</text>
+  <rect x="628" y="72" width="108" height="270" rx="8" class="core"/>
+  <text x="682.0" y="186.8" text-anchor="middle" class="big">ENTRY</text>
+  <text x="682.0" y="206.7" text-anchor="middle" class="det">one</text>
+  <text x="682.0" y="224.7" text-anchor="middle" class="det">route</text>
+  <text x="682.0" y="242.7" text-anchor="middle" class="det">onwards</text>
+  <path d="M348,113 L626,113" class="l l-main" marker-end="url(#a-main)"/>
+  <rect x="470" y="183" width="96" height="48" rx="8" class="res"/>
+  <text x="518.0" y="211.7" text-anchor="middle" class="small">FRONT</text>
+  <path d="M348,207 L468,207" class="l l-res" marker-end="url(#a-res)"/>
+  <path d="M566,207 L626,207" class="l l-res" marker-end="url(#a-res)"/>
+  <rect x="372" y="277" width="74" height="48" rx="8" class="res"/>
+  <text x="409.0" y="305.7" text-anchor="middle" class="small">CDN</text>
+  <rect x="470" y="277" width="96" height="48" rx="8" class="res"/>
+  <text x="518.0" y="305.7" text-anchor="middle" class="small">FRONT</text>
+  <path d="M348,301 L370,301" class="l l-res" marker-end="url(#a-res)"/>
+  <path d="M446,301 L468,301" class="l l-res" marker-end="url(#a-res)"/>
+  <path d="M566,301 L626,301" class="l l-res" marker-end="url(#a-res)"/>
+  <text x="28" y="376" text-anchor="start" class="det">A client of the CDN path never sees the ENTRY address.</text>
+  <text x="732" y="376" text-anchor="end" class="det">FRONT → ENTRY: REALITY</text>
 </svg>
