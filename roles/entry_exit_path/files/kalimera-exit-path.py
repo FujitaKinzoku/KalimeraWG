@@ -1635,14 +1635,23 @@ def warm_reason(cfg: Config, state: dict, mode: str, name: str, now: int, held: 
     return ""
 
 
-def next_check_delay(cfg: Config, entry: dict) -> int:
+def next_check_delay(cfg: Config, state: dict, name: str, now: int) -> int:
     """Через сколько секунд проверять туннель пути, который сейчас закрывается."""
+    entry = state["paths"][name]
     if entry.get("reached") is None:
         # Путь ещё ни разу не проверялся, например после перезагрузки ENTRY.
         return 0
     low, high = cfg.cold_check_range
     if int(entry["fail"]) == 0:
-        return spread(low, high)
+        delay = spread(low, high)
+        # Путь отвечает запасным транспортом: прямой проверяется, как и без
+        # холодного резерва, раз в transport_retest_seconds, а проверить его можно
+        # только открыв туннель. Найдено на рабочем каскаде: прямой транспорт
+        # основного пути пропал на минуту, путь ушёл на запасной, и без этого
+        # правила трафик ждал бы возврата на основной сервер несколько часов.
+        if transport_rank(cfg, state, name) > 0:
+            delay = min(delay, max(0, int(entry.get("retest_at") or 0) - now))
+        return delay
     failures = int(entry.get("check_failures") or 0)
     if failures == 0:
         return spread(*COLD_FIRST_RETRY_RANGE)
@@ -1708,7 +1717,7 @@ def settle_path(cfg: Config, state: dict, mode: str, name: str, now: int, held: 
     elif not was_cold and not reason:
         entry.update(
             {
-                "check_due": now + next_check_delay(cfg, entry),
+                "check_due": now + next_check_delay(cfg, state, name, now),
                 "beat_due": now + spread(*cfg.cold_heartbeat_range),
             }
         )

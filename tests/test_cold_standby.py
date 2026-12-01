@@ -555,6 +555,56 @@ class FailoverTests(ColdCase):
         self.assertLessEqual(self.probed.count(STANDBY), 1)
         self.assertTrue(self.entry()["cold"])
 
+    def test_primary_left_on_the_fallback_transport_retests_the_direct_one_in_half_an_hour(self) -> None:
+        # Как на рабочем каскаде: прямой транспорт основного пути пропал на минуту,
+        # трафик ушёл на резервный сервер, основной ответил внутри TLS.
+        self.settle()
+        self.passes[(PRIMARY, "awg")] = False
+        self.assertEqual(self.steps(3)["active"], STANDBY)
+        self.until(
+            lambda state: state["paths"][PRIMARY]["cold"]
+            and state["paths"][PRIMARY]["transport"] == "tls"
+            and state["paths"][PRIMARY]["fail"] == 0,
+            limit=100,
+        )
+        # Основной отвечает запасным транспортом, а резервный идёт прямым: трафик
+        # не возвращается, туннель основного закрыт.
+        self.passes[(PRIMARY, "awg")] = True
+        self.probed.clear()
+        elapsed = self.until(
+            lambda state: state["paths"][PRIMARY]["transport"] == "awg"
+            and state["paths"][PRIMARY]["fail"] == 0,
+            limit=400,
+        )
+        # Прямой проверяется через полчаса после ухода на запасной, а не через
+        # несколько часов, когда подошла бы обычная проверка туннеля.
+        self.assertLessEqual(elapsed, 1800)
+        self.assertGreater(elapsed, 1500)
+        self.assertLess(self.probed.count(PRIMARY), 10, "до проверки туннель закрыт")
+        # Дальше прежнее правило: 15 минут устойчивых ответов - и трафик возвращается.
+        self.assertIn(self.until(lambda state: state["active"] == PRIMARY, limit=200), (900, 910))
+
+    def test_direct_transport_that_still_fails_is_retested_every_half_an_hour(self) -> None:
+        self.settle()
+        self.passes[(PRIMARY, "awg")] = False
+        self.steps(3)
+        self.until(
+            lambda state: state["paths"][PRIMARY]["cold"]
+            and state["paths"][PRIMARY]["transport"] == "tls"
+            and state["paths"][PRIMARY]["fail"] == 0,
+            limit=100,
+        )
+        self.notices.clear()
+        times = self.bursts(PRIMARY, 600)
+        self.assertGreaterEqual(len(times), 3)
+        gaps = [later - earlier for earlier, later in zip(times, times[1:])]
+        # Попытка на прямом, возврат на запасной, полчаса отдыха.
+        self.assertTrue(all(1800 <= gap <= 1800 + 200 for gap in gaps), gaps)
+        self.assertEqual(self.entry(PRIMARY)["transport"], "tls")
+        self.assertEqual(self.entry(PRIMARY)["fail"], 0)
+        self.assertEqual(selector.read_state(self.cfg)["active"], STANDBY)
+        self.assertEqual(self.notices, [], "неудачная плановая проверка в Telegram не идёт")
+
     def test_verified_primary_that_fails_again_goes_back_to_rest(self) -> None:
         self.settle()
         self.fail_over()
@@ -811,15 +861,16 @@ class ConfigTests(unittest.TestCase):
     def test_delay_grows_while_the_path_does_not_answer(self) -> None:
         cfg = selector.Config(self.document())
         with mock.patch.object(selector, "spread", side_effect=lambda low, _high: low):
-            entry = dict(selector.empty_state()["paths"][STANDBY])
-            self.assertEqual(selector.next_check_delay(cfg, entry), 0, "путь ещё не проверялся")
+            state = selector.empty_state()
+            entry = state["paths"][STANDBY]
+            self.assertEqual(selector.next_check_delay(cfg, state, STANDBY, 1000), 0, "путь ещё не проверялся")
             entry.update(reached=3, fail=0)
-            self.assertEqual(selector.next_check_delay(cfg, entry), 7200)
+            self.assertEqual(selector.next_check_delay(cfg, state, STANDBY, 1000), 7200)
             entry.update(reached=0, fail=5)
             delays = []
             for failures in range(7):
                 entry["check_failures"] = failures
-                delays.append(selector.next_check_delay(cfg, entry))
+                delays.append(selector.next_check_delay(cfg, state, STANDBY, 1000))
         self.assertEqual(delays, [120, 900, 1800, 3600, 7200, 7200, 7200])
 
 
