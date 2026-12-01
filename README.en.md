@@ -3,11 +3,12 @@
   <a href="README.en.md"><b>English</b></a>
 </p>
 
-<p align="center">
-  <img src="assets/kinzoku.jpg" alt="KalimeraWG" width="680">
-</p>
-
-<h1 align="center">KalimeraWG</h1>
+<h1 align="center">
+  <picture>
+    <source media="(max-width: 600px)" srcset="assets/hero-en-mobile.svg">
+    <img src="assets/hero-en.svg" alt="KalimeraWG" width="100%">
+  </picture>
+</h1>
 
 <p align="center">
   <b>Your own AmneziaWG 3.1 VPN cascade in one command.</b><br>
@@ -97,6 +98,13 @@ limited to about 2.2 Mbit/s; download is not limited. Details and CDN settings:
 
 ### What happens on a failure or a block
 
+<p align="center">
+  <picture>
+    <source media="(max-width: 600px)" srcset="assets/failover-en-mobile.svg">
+    <img src="assets/failover-en.svg" alt="The primary EXIT fails: in 30-40 seconds traffic goes through the standby EXIT, and after 15 minutes of stable answers it moves back to the primary" width="760">
+  </picture>
+</p>
+
 | What happened | What the cascade does | How long it takes |
 |---|---|---|
 | The primary EXIT stopped answering | moves foreign traffic to the standby EXIT; moves it back after 15 minutes of stable answers | 30-40 seconds |
@@ -118,6 +126,13 @@ between the client and ENTRY. See
 [docs/fallback-transport.md](docs/fallback-transport.md) (in Russian).
 
 ## Features
+
+<p align="center">
+  <picture>
+    <source media="(max-width: 600px)" srcset="assets/features-en-mobile.svg">
+    <img src="assets/features-en.svg" alt="Six key features of KalimeraWG: a standby EXIT, cold standby, the tunnel inside TLS, masking, entry through a CDN, secrets kept in memory only" width="760">
+  </picture>
+</p>
 
 | Area | What you get |
 |---|---|
@@ -216,6 +231,13 @@ On ENTRY as root (`sudo -i` if you logged in as a regular user):
 curl -fsSL https://raw.githubusercontent.com/FujitaKinzoku/KalimeraWG/v3.11.0/install.sh | bash
 ```
 
+<p align="center">
+  <picture>
+    <source media="(max-width: 600px)" srcset="assets/terminal-install-mobile.svg">
+    <img src="assets/terminal-install.svg" alt="Terminal: one command starts the installer, and the line at the bottom of the screen shows the percentage, the step and the time left (the output is in Russian)" width="760">
+  </picture>
+</p>
+
 The command installs the pinned `v3.11.0` release rather than the moving `main`
 branch. The installer asks for server addresses and SSH ports, your public SSH
 key, the routing mode for Russian traffic, DNS, and whether you want a standby
@@ -270,6 +292,13 @@ On ENTRY, one command verifies the whole cascade: servers, links, DNS and CDN.
 ```bash
 cascade-check
 ```
+
+<p align="center">
+  <picture>
+    <source media="(max-width: 600px)" srcset="assets/terminal-check-mobile.svg">
+    <img src="assets/terminal-check.svg" alt="Terminal: cascade-check prints a summary for every server and for the whole cascade - OK, WARN and FAIL (the output is in Russian)" width="760">
+  </picture>
+</p>
 
 Expected summary: `FAIL 0`. On a single server the same is shown by
 `awg-health --strict` and `server-audit`.
@@ -362,6 +391,13 @@ failure.
 
 ## Security
 
+<p align="center">
+  <picture>
+    <source media="(max-width: 600px)" srcset="assets/secrets-en-mobile.svg">
+    <img src="assets/secrets-en.svg" alt="Secrets are opened in memory only: the disk holds the encrypted bundle and one key share, and a second share comes from another server at boot" width="760">
+  </picture>
+</p>
+
 | Area | How it is protected |
 |---|---|
 | Secrets | Ansible Vault, `no_log`, `0600` permissions; on servers Shamir 2-of-N and AES-256-GCM, plaintext only under `/run` |
@@ -381,6 +417,13 @@ Threat model and vulnerability reporting: [SECURITY.md](SECURITY.md),
 ## Unattended operation
 
 The cascade is built to run for months without anyone logging in.
+
+<p align="center">
+  <picture>
+    <source media="(max-width: 600px)" srcset="assets/autopilot-en-mobile.svg">
+    <img src="assets/autopilot-en.svg" alt="What the cascade does by itself: a path check every 10 seconds, the standby heartbeat, self-healing, nightly updates, a weekly reboot and digest" width="760">
+  </picture>
+</p>
 
 | What | When | How |
 |---|---|---|

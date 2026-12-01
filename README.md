@@ -3,11 +3,12 @@
   <a href="README.en.md">English</a>
 </p>
 
-<p align="center">
-  <img src="assets/kinzoku.jpg" alt="KalimeraWG" width="680">
-</p>
-
-<h1 align="center">KalimeraWG</h1>
+<h1 align="center">
+  <picture>
+    <source media="(max-width: 600px)" srcset="assets/hero-ru-mobile.svg">
+    <img src="assets/hero-ru.svg" alt="KalimeraWG" width="100%">
+  </picture>
+</h1>
 
 <p align="center">
   <b>Собственный VPN-каскад на AmneziaWG 3.1 одной командой.</b><br>
@@ -96,6 +97,13 @@ EXIT.
 
 ### Что происходит при сбое или блокировке
 
+<p align="center">
+  <picture>
+    <source media="(max-width: 600px)" srcset="assets/failover-ru-mobile.svg">
+    <img src="assets/failover-ru.svg" alt="Отказ основного EXIT: через 30-40 секунд трафик идёт через резервный EXIT, а после 15 минут устойчивых ответов возвращается на основной" width="760">
+  </picture>
+</p>
+
 | Что случилось | Что делает каскад | Сколько занимает |
 |---|---|---|
 | Основной EXIT перестал отвечать | переводит зарубежный трафик на резервный EXIT; возвращает после 15 минут устойчивых ответов | 30-40 секунд |
@@ -116,6 +124,13 @@ FRONT закрывает другой случай - блокировку Amnezi
 [docs/fallback-transport.md](docs/fallback-transport.md).
 
 ## Возможности
+
+<p align="center">
+  <picture>
+    <source media="(max-width: 600px)" srcset="assets/features-ru-mobile.svg">
+    <img src="assets/features-ru.svg" alt="Шесть главных возможностей KalimeraWG: резервный EXIT, холодный резерв, туннель внутри TLS, маскировка, вход через CDN, секреты только в памяти" width="760">
+  </picture>
+</p>
 
 | Область | Что вы получаете |
 |---|---|
@@ -213,6 +228,13 @@ sudo rm /etc/ssh/sshd_config.d/01-bootstrap.conf && sudo systemctl restart ssh
 curl -fsSL https://raw.githubusercontent.com/FujitaKinzoku/KalimeraWG/v3.11.0/install.sh | bash
 ```
 
+<p align="center">
+  <picture>
+    <source media="(max-width: 600px)" srcset="assets/terminal-install-mobile.svg">
+    <img src="assets/terminal-install.svg" alt="Терминал: установщик запущен одной командой, строка внизу экрана показывает процент, шаг и оставшееся время" width="760">
+  </picture>
+</p>
+
 Команда устанавливает закреплённый выпуск `v3.11.0`, а не текущее состояние
 ветки `main`. Установщик спросит адреса и SSH-порты серверов, ваш публичный
 SSH-ключ, режим маршрута для российского трафика, DNS, а также нужны ли
@@ -265,6 +287,13 @@ vless-user export initial  # на FRONT: первый VLESS-профиль
 ```bash
 cascade-check
 ```
+
+<p align="center">
+  <picture>
+    <source media="(max-width: 600px)" srcset="assets/terminal-check-mobile.svg">
+    <img src="assets/terminal-check.svg" alt="Терминал: cascade-check показывает итог по каждому серверу и по каскаду - OK, WARN и FAIL" width="760">
+  </picture>
+</p>
 
 Ожидаемый итог: `FAIL 0`. На отдельном сервере то же показывают
 `awg-health --strict` и `server-audit`.
@@ -357,6 +386,13 @@ sing-box обновляются отдельными командами с пр�
 
 ## Безопасность
 
+<p align="center">
+  <picture>
+    <source media="(max-width: 600px)" srcset="assets/secrets-ru-mobile.svg">
+    <img src="assets/secrets-ru.svg" alt="Секреты открываются только в памяти: на диске зашифрованный пакет и одна доля ключа, вторая доля приходит от другого сервера при загрузке" width="760">
+  </picture>
+</p>
+
 | Область | Как защищено |
 |---|---|
 | Секреты | Ansible Vault, `no_log`, права `0600`; на серверах Shamir 2-of-N и AES-256-GCM, открытые данные только в `/run` |
@@ -376,6 +412,13 @@ sing-box обновляются отдельными командами с пр�
 ## Работа без присмотра
 
 Каскад рассчитан на то, чтобы месяцами работать без входа на серверы.
+
+<p align="center">
+  <picture>
+    <source media="(max-width: 600px)" srcset="assets/autopilot-ru-mobile.svg">
+    <img src="assets/autopilot-ru.svg" alt="Что каскад делает сам: проверка пути каждые 10 секунд, сердцебиение резерва, самовосстановление, ночные обновления, еженедельная перезагрузка и сводка" width="760">
+  </picture>
+</p>
 
 | Что | Когда | Как |
 |---|---|---|

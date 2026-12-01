@@ -1,0 +1,107 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="176" viewBox="0 0 760 176" role="img" aria-labelledby="title desc">
+  <title id="title">Возможности KalimeraWG</title>
+  <desc id="desc">Шесть главных возможностей: резервный EXIT, холодный резерв, туннель внутри TLS, маскировка, вход через облачный CDN, секреты только в памяти.</desc>
+  <style>
+    text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans", Helvetica, Arial, sans-serif; }
+    .bg { fill: #ffffff; stroke: #d0d7de; }
+    .tile { fill: #f6f8fa; stroke: #d8dee4; }
+    .title { fill: #1f2328; font-size: 22px; font-weight: 600; }
+    .titlem { fill: #1f2328; font-size: 19px; font-weight: 600; }
+    .sub { fill: #59636e; font-size: 14px; }
+    .name { fill: #1f2328; font-size: 14px; font-weight: 600; }
+    .cap { fill: #1f2328; font-size: 14px; font-weight: 600; }
+    .capm { fill: #1f2328; font-size: 12px; font-weight: 600; }
+    .det { fill: #59636e; font-size: 12.5px; }
+    .detm { fill: #59636e; font-size: 11.5px; }
+    .big { fill: #7b2cbf; font-size: 24px; font-weight: 700; }
+    .bigm { fill: #7b2cbf; font-size: 19px; font-weight: 700; }
+    .pre { fill: #59636e; font-size: 11.5px; letter-spacing: 0.6px; }
+    .on { fill: #ffffff; font-size: 13px; font-weight: 600; }
+    .ok { fill: #1a7f37; }
+    .okl { fill: #dafbe1; stroke: #1a7f37; stroke-width: 1.5; }
+    .okt { fill: #1a7f37; font-size: 13px; font-weight: 600; }
+    .bad { fill: #ffebe9; stroke: #cf222e; stroke-width: 1.5; stroke-dasharray: 5 4; }
+    .badt { fill: #cf222e; font-size: 13px; font-weight: 600; }
+    .cold { fill: none; stroke: #8c959f; stroke-width: 1.5; stroke-dasharray: 6 5; }
+    .coldt { fill: #59636e; font-size: 13px; }
+    .jump { fill: none; stroke: #0969da; stroke-width: 2.4; stroke-linecap: round; }
+    .jh { fill: #0969da; }
+    .tick { stroke: #8c959f; stroke-width: 1.2; }
+    .flow { fill: none; stroke: #8c959f; stroke-width: 2; stroke-linecap: round; }
+    .fh { fill: #8c959f; }
+    .num { fill: #7b2cbf; }
+    .numt { fill: #ffffff; font-size: 13px; font-weight: 700; }
+    .ico { fill: none; stroke: #7b2cbf; stroke-width: 2.4; stroke-linecap: round; stroke-linejoin: round; }
+    .icf { fill: #7b2cbf; }
+    .icw { fill: none; stroke: #e8590c; stroke-width: 2.4; stroke-linecap: round; stroke-linejoin: round; }
+    .icwf { fill: #e8590c; }
+    @media (prefers-color-scheme: dark) {
+      .bg { fill: #0d1117; stroke: #30363d; }
+      .tile { fill: #151b23; stroke: #30363d; }
+      .title, .titlem, .name, .cap, .capm { fill: #f0f6fc; }
+      .sub, .det, .detm, .coldt, .pre { fill: #9198a1; }
+      .big, .bigm { fill: #c297f0; }
+      .ok { fill: #238636; }
+      .okl { fill: #12261e; stroke: #3fb950; }
+      .okt { fill: #3fb950; }
+      .bad { fill: #2a1416; stroke: #f85149; }
+      .badt { fill: #f85149; }
+      .cold { stroke: #656c76; }
+      .jump { stroke: #4493f8; }
+      .jh { fill: #4493f8; }
+      .tick, .flow { stroke: #656c76; }
+      .fh { fill: #656c76; }
+      .num { fill: #8a3fd1; }
+      .ico { stroke: #b77bea; }
+      .icf { fill: #b77bea; }
+      .icw { stroke: #fcaf45; }
+      .icwf { fill: #fcaf45; }
+    }
+  </style>
+  <defs>
+    <marker id="jump" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="jh"/></marker>
+    <marker id="flow" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="fh"/></marker>
+  </defs>
+  <rect x="0.5" y="0.5" width="759" height="175" rx="14" class="bg"/>
+  <rect x="12" y="12" width="240" height="72" rx="10" class="tile"/>
+  <rect x="30" y="33.0" width="24" height="12" rx="3" class="ico"/>
+  <rect x="42" y="51.0" width="24" height="12" rx="3" class="icw" stroke-dasharray="4 3"/>
+  <path d="M59,37.0 C67,39.0 67,45.0 62,47.0" class="ico"/>
+  <path d="M65.5,49.0 L60.5,48.0 L63,43.5" class="ico"/>
+  <circle cx="36" cy="39.0" r="1.7" class="icf"/>
+  <circle cx="48" cy="57.0" r="1.7" class="icwf"/>
+  <text x="80" y="44" text-anchor="start" class="cap">Резервный EXIT</text>
+  <text x="80" y="63" text-anchor="start" class="det">переход за 30-40 с</text>
+  <rect x="260" y="12" width="240" height="72" rx="10" class="tile"/>
+  <path d="M296.0,31.0 L296.0,65.0" class="ico"/>
+  <path d="M281.3,39.5 L310.7,56.5" class="ico"/>
+  <path d="M281.3,56.5 L310.7,39.5" class="ico"/>
+  <path d="M291.5,32.0 L296,36.5 L300.5,32.0" class="ico"/>
+  <path d="M291.5,64.0 L296,59.5 L300.5,64.0" class="ico"/>
+  <circle cx="296" cy="48.0" r="2.6" class="icwf"/>
+  <text x="328" y="44" text-anchor="start" class="cap">Холодный резерв</text>
+  <text x="328" y="63" text-anchor="start" class="det">туннель закрыт до отказа</text>
+  <rect x="508" y="12" width="240" height="72" rx="10" class="tile"/>
+  <rect x="531" y="45.0" width="26" height="19" rx="4" class="ico"/>
+  <path d="M536,45.0 V40.0 A8,8 0 0 1 552,40.0 V45.0" class="ico"/>
+  <circle cx="544" cy="54.5" r="2.4" class="icwf"/>
+  <text x="576" y="44" text-anchor="start" class="cap">Туннель внутри TLS</text>
+  <text x="576" y="63" text-anchor="start" class="det">при блокировке туннеля</text>
+  <rect x="12" y="92" width="240" height="72" rx="10" class="tile"/>
+  <path d="M31,121.0 C40,117.0 43,122.0 48,122.0 C53,122.0 56,117.0 65,121.0 C66,134.0 59,139.0 54,139.0 C51,139.0 50,135.0 48,135.0 C46,135.0 45,139.0 42,139.0 C37,139.0 30,134.0 31,121.0 Z" class="ico"/>
+  <ellipse cx="41" cy="128.5" rx="3.6" ry="2.6" class="icw"/>
+  <ellipse cx="55" cy="128.5" rx="3.6" ry="2.6" class="icw"/>
+  <text x="80" y="124" text-anchor="start" class="cap">Маскировка</text>
+  <text x="80" y="143" text-anchor="start" class="det">все поля AmneziaWG 3.1</text>
+  <rect x="260" y="92" width="240" height="72" rx="10" class="tile"/>
+  <path d="M287,139.0 A7.5,7.5 0 0 1 286,124.2 A10,10 0 0 1 305,121.5 A8.8,8.8 0 0 1 306,139.0 Z" class="ico"/>
+  <path d="M296,134.5 V127.0 M292.5,130.0 L296,126.5 L299.5,130.0" class="icw"/>
+  <text x="328" y="124" text-anchor="start" class="cap">Вход через CDN</text>
+  <text x="328" y="143" text-anchor="start" class="det">режим белых списков</text>
+  <rect x="508" y="92" width="240" height="72" rx="10" class="tile"/>
+  <circle cx="536" cy="128.0" r="7.5" class="ico"/>
+  <path d="M543.5,128.0 H561 M554,128.0 V134.0 M559,128.0 V132.5" class="ico"/>
+  <circle cx="536" cy="128.0" r="2.2" class="icwf"/>
+  <text x="576" y="124" text-anchor="start" class="cap">Секреты только в RAM</text>
+  <text x="576" y="143" text-anchor="start" class="det">Shamir 2-of-N</text>
+</svg>

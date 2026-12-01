@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256" role="img" aria-labelledby="title">
+  <title id="title">KalimeraWG</title>
+  <defs>
+    <radialGradient id="k-sky" gradientUnits="userSpaceOnUse" cx="172" cy="66" r="236">
+      <stop offset="0" stop-color="#A640CC"/>
+      <stop offset="0.3" stop-color="#7B2CBF"/>
+      <stop offset="0.62" stop-color="#421488"/>
+      <stop offset="1" stop-color="#200B4A"/>
+    </radialGradient>
+    <linearGradient id="k-rise" gradientUnits="userSpaceOnUse" x1="84" y1="192" x2="172" y2="66">
+      <stop offset="0" stop-color="#EE4590"/>
+      <stop offset="0.48" stop-color="#F77737"/>
+      <stop offset="1" stop-color="#FCAF45"/>
+    </linearGradient>
+    <radialGradient id="k-glow" gradientUnits="userSpaceOnUse" cx="172" cy="66" r="52">
+      <stop offset="0.4" stop-color="#FF9A4D" stop-opacity="0.55"/>
+      <stop offset="1" stop-color="#FF9A4D" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="k-sun" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#FFE08A"/>
+      <stop offset="1" stop-color="#FDB748"/>
+    </linearGradient>
+  </defs>
+    <rect x="12" y="12" width="232" height="232" rx="54" fill="url(#k-sky)"/>
+    <path d="M84 60V130L172 194" fill="none" stroke="#FFFFFF" stroke-width="24" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M84 192V130L172 66" fill="none" stroke="url(#k-sky)" stroke-width="40" stroke-linecap="round" stroke-linejoin="round"/>
+    <circle cx="172" cy="66" r="52" fill="url(#k-glow)"/>
+    <path d="M84 192V130L172 66" fill="none" stroke="url(#k-rise)" stroke-width="24" stroke-linecap="round" stroke-linejoin="round"/>
+    <circle cx="84" cy="192" r="15" fill="url(#k-sky)" stroke="#EE4590" stroke-width="10"/>
+    <circle cx="172" cy="66" r="22" fill="url(#k-sun)"/>
+</svg>
