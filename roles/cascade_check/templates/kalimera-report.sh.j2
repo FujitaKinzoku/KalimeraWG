@@ -18,7 +18,7 @@ readonly exit_title={{ ('резервного EXIT' if (exit_standby | default(f
 # Холодный резерв: туннель пути, который не несёт трафик, закрыт между
 # проверками. Перед проверками туннелей его открывает переключатель путей; пусто,
 # если режим выключен.
-readonly cold_path_opener={{ ((entry_exit_path_script_path | default('/usr/local/sbin/kalimera-exit-path')) if ((entry_standby_exit_enabled | default(false) | bool) and (entry_exit_path_cold_standby | default(false) | bool)) else '') | quote }}
+readonly cold_path_opener={{ ((entry_exit_path_script_path | default('/usr/local/sbin/kalimera-exit-path')) if ((entry_standby_exit_enabled | default(false) | bool) and (entry_exit_path_cold_standby | default(true) | bool) and (entry_exit_path_diagnosis_enabled | default(true) | bool) and (security_liveness_enabled | default(true) | bool) and not (awg3_transit_enabled | default(false) | bool)) else '') | quote }}
 readonly ru_proxy_enabled={{ 'true' if (entry_ru_proxy_enabled | default(false) | bool) else 'false' }}
 readonly ru_dot_active={{ 'true' if (entry_dns_ru_dot_active | default(false) | bool) else 'false' }}
 readonly ru_proxy_selected={{ 'true' if ((entry_ru_proxy_enabled | default(false) | bool) and (entry_ru_proxy_scope | default('all')) == 'selected') else 'false' }}

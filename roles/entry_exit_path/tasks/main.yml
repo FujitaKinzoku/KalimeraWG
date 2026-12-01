@@ -58,10 +58,9 @@
       не порт запасного транспорта.
   when: entry_standby_exit_enabled | default(false) | bool
 
-# Холодный резерв без проверки адреса сервера остался бы без сердцебиения, а на
-# userspace-движке keepalive шлёт и сам EXIT: туннель не был бы закрыт. Программа
-# в обоих случаях выключила бы режим молча; здесь ошибка видна до изменения
-# серверов.
+# Неверные сроки программа не приняла бы молча: она выключила бы холодный
+# резерв. Здесь ошибка видна до изменения серверов. Без проверки адреса сервера
+# и на userspace-движке режима нет, и сроки не проверяются.
 - name: "Проверка параметров холодного резерва"
   ansible.builtin.assert:
     quiet: true
@@ -78,20 +77,17 @@
       - entry_exit_path_cold_check_seconds[0] | int >= 600
       - entry_exit_path_cold_check_seconds[0] | int <= entry_exit_path_cold_check_seconds[1] | int
       - entry_exit_path_cold_check_seconds[1] | int <= 86400
-      - entry_exit_path_diagnosis_enabled | bool
-      - security_liveness_enabled | default(true) | bool
-      - not (awg3_transit_enabled | default(false) | bool)
     fail_msg: >-
-      Параметры холодного резерва заданы неверно. Сроки - списки из двух чисел в
+      Сроки холодного резерва заданы неверно. Это списки из двух чисел в
       секундах, первое не больше второго: сердцебиение от 30 до 3600, например
       [180, 540]; проверка туннеля от 600 до 86400, например [7200, 21600].
-      Холодному резерву нужны проверка адреса сервера
-      (entry_exit_path_diagnosis_enabled и security_liveness_enabled) и
-      kernel-движок туннеля. Выключить: kalimera-deploy --resume
-      --disable-cold-standby.
+      Выключить холодный резерв: kalimera-deploy --resume --disable-cold-standby.
   when:
     - entry_standby_exit_enabled | default(false) | bool
-    - entry_exit_path_cold_standby | default(false) | bool
+    - entry_exit_path_cold_standby | default(true) | bool
+    - entry_exit_path_diagnosis_enabled | bool
+    - security_liveness_enabled | default(true) | bool
+    - not (awg3_transit_enabled | default(false) | bool)
 
 # conntrack забывает соединения прежнего туннеля при переключении. Без него
 # открытые соединения клиентов висели бы до тайм-аута вместо быстрого обрыва.

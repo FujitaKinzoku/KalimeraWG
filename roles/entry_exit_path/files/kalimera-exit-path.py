@@ -179,6 +179,9 @@ class Config:
         self.cold_heartbeat_range = (180, 540)
         self.cold_check_range = (7200, 21600)
         self.cold_standby = bool(document.get("cold_standby")) and self._load_cold(document)
+        # Что задано в настройках: при холодном резерве оба резолвера нужны только
+        # на время, пока действующий путь не отвечает (см. reserve_resolver_usable).
+        self.dns_both_configured = self.dns_both_exits
         if self.cold_standby:
             # Туннель до резолвера отдыхающего пути закрыт: зарубежные имена
             # пересылаются только резолверу пути, который несёт трафик.
@@ -1795,6 +1798,26 @@ def beat_paths(cfg: Config, state: dict, now: int) -> None:
             entry["check_due"] = now
 
 
+def reserve_resolver_usable(cfg: Config, state: dict) -> bool:
+    """Спрашивать ли зарубежные имена и у резолвера второго пути.
+
+    При холодном резерве резолвер один - действующего пути: туннель до второго
+    закрыт. Но когда действующий путь перестал отвечать, второй уже открыт и
+    проверен. До перевода трафика остаётся до двадцати секунд, и всё это время
+    резолвер действующего пути молчит: Unbound получает оба адреса и сам обходит
+    тот, что не отвечает. После перевода или восстановления резолвер снова один.
+    """
+    if not cfg.cold_standby or not cfg.dns_both_configured:
+        return False
+    active = state["active"]
+    other = other_path(active)
+    return (
+        int(state["paths"][active]["fail"]) > 0
+        and not state["paths"][other].get("cold")
+        and path_is_healthy(state, other)
+    )
+
+
 def open_path(cfg: Config, name: str, hold: int = 0) -> dict:
     """Проверить туннель отдыхающего пути сейчас и дождаться ответа; вернуть состояние.
 
@@ -2178,6 +2201,8 @@ def tick(cfg: Config, now: int | None = None) -> dict:
         state["drill_return"] = False
     if not state.get("since"):
         state["since"] = now
+    if cfg.cold_standby:
+        cfg.dns_both_exits = reserve_resolver_usable(cfg, state)
     target, reason = decide(state, mode, cfg, now)
     # Во время учения основной путь не отказывал: возврат с него называется своим
     # именем, а не восстановлением основного пути.

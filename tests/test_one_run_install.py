@@ -583,8 +583,10 @@ class SectionTests(unittest.TestCase):
         self.assertEqual(
             text,
             "резервный EXIT (203.0.113.7), запасной транспорт на TCP/8443, уход с теряющего пути, "
-            "маскировка размеров пакетов",
+            "холодный резерв, маскировка размеров пакетов",
         )
+        refused = deploy.InstallResilience(server, None, False, False, False, False)
+        self.assertEqual(deploy.install_resilience_summary(refused), "резервный EXIT (203.0.113.7)")
 
     def test_mobile_fields_follow_the_masking_choice(self) -> None:
         plain = deploy.install_mobile_features(False)

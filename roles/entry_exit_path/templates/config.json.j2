@@ -69,15 +69,20 @@
   **dict(diagnosis_extra, **port_extra)) %}
 {#
   Холодный резерв: туннель пути, который не несёт трафик, закрыт между
-  проверками. Сердцебиением служит проверка адреса сервера, поэтому без неё
-  режим не включается. Только kernel-движок: у userspace-движка keepalive шлёт и
-  сам EXIT. Пути получают адрес туннеля, который закрывается правилами на ENTRY.
+  проверками. Действует, пока не выключен. Сердцебиением служит проверка адреса
+  сервера, поэтому без неё режима нет. Только kernel-движок: у userspace-движка
+  keepalive шлёт и сам EXIT. Пути получают адрес туннеля, который закрывается
+  правилами на ENTRY.
   Keepalive туннеля передаётся всегда: после выключения режима переключатель
   возвращает его туннелю, который был закрыт.
 #}
-{% set cold = (entry_exit_path_cold_standby | default(false) | bool)
+{% set cold = (entry_exit_path_cold_standby | default(true) | bool)
               and diagnosis
-              and not (awg3_transit_enabled | default(false) | bool) %}
+              and not (awg3_transit_enabled | default(false) | bool)
+              and (security_interserver_peer_ipv4 | default('') | string | length > 0)
+              and (entry_standby_exit_public_ipv4 | default('') | string | length > 0)
+              and (entry_exit_endpoint | default('') | string | length > 0)
+              and (entry_standby_exit_endpoint | default('') | string | length > 0) %}
 {% set cold_beat = entry_exit_path_cold_heartbeat_seconds | default([180, 540]) %}
 {% set cold_check = entry_exit_path_cold_check_seconds | default([7200, 21600]) %}
 {% set kernel = not (awg3_transit_enabled | default(false) | bool) %}

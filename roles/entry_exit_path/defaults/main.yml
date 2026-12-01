@@ -78,11 +78,13 @@ entry_exit_path_source_port_after_seconds: 30
 entry_exit_path_source_port_retry_seconds: 480
 # Холодный резерв (docs/standby-exit.md). Туннель пути, который не несёт трафик,
 # закрыт: с адреса ENTRY на адрес резервного сервера не идёт постоянный поток
-# пакетов туннеля. Включается командой kalimera-deploy --resume
-# --enable-cold-standby; переменная общая для ENTRY и обоих EXIT и лежит в
-# group_vars/all. Только kernel-движок и только вместе с проверкой адреса
-# сервера (security_liveness_enabled): она служит сердцебиением.
-entry_exit_path_cold_standby: false
+# пакетов туннеля. Действует на каждом каскаде с резервным EXIT, пока не
+# выключен: kalimera-deploy --resume --disable-cold-standby записывает false в
+# group_vars/all, --enable-cold-standby убирает эту строку. Переменная общая для
+# ENTRY и обоих EXIT. Только kernel-движок и только вместе с проверкой адреса
+# сервера (security_liveness_enabled): она служит сердцебиением; без них оба
+# туннеля работают постоянно, как раньше.
+entry_exit_path_cold_standby: true
 # Сердцебиение - TCP-соединение с адресом сервера мимо туннеля. Срок до
 # следующего каждый раз выбирается случайно из этого диапазона, в секундах.
 entry_exit_path_cold_heartbeat_seconds: [180, 540]

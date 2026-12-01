@@ -2414,12 +2414,12 @@ class InteractiveDeployTests(unittest.TestCase):
             },
             {
                 "awg3_content_padding_addition": "0",
-                "awg3_rekey_after_time": "120-180",
+                "awg3_rekey_after_time": "100-120",
                 "awg3_rekey_timeout": "5-8",
                 "awg3_reject_after_time": "180-240",
                 "awg3_keepalive_timeout": "10-15",
                 "awg3_max_handshake_attempts": "18-24",
-                "awg3_persistent_keepalive": "22-30",
+                "awg3_persistent_keepalive": "20-25",
             },
         )
 

@@ -321,17 +321,27 @@ class UnboundTemplateTests(unittest.TestCase):
             "entry_standby_exit_enabled": True,
             "entry_standby_exit_peer_tunnel_address": "10.78.0.1",
         }
-        zone = self.forward_zone(**mode, **standby)
-        self.assertEqual(
-            [line.strip() for line in zone.splitlines() if line.strip().startswith("forward-addr:")],
-            ["forward-addr: 10.77.0.1@53", "forward-addr: 10.78.0.1@53"],
-        )
-        self.assertNotIn("forward-tls-upstream", zone)
-        # Без резервного EXIT и при явном отказе резолвер один.
+        # Туннели до обоих EXIT открыты постоянно: холодный резерв выключен либо
+        # туннель держит userspace-движок, с которым режима нет.
+        for warm in (
+            dict(standby, entry_exit_path_cold_standby=False),
+            dict(standby, awg3_transit_enabled=True),
+            dict(standby, security_liveness_enabled=False),
+        ):
+            zone = self.forward_zone(**mode, **warm)
+            self.assertEqual(
+                [line.strip() for line in zone.splitlines() if line.strip().startswith("forward-addr:")],
+                ["forward-addr: 10.77.0.1@53", "forward-addr: 10.78.0.1@53"],
+                warm,
+            )
+            self.assertNotIn("forward-tls-upstream", zone)
+        # Без резервного EXIT, при явном отказе и при холодном резерве резолвер
+        # один: туннель до второго закрыт, адрес меняет переключатель путей.
         for variables in (
             {},
             {"entry_standby_exit_enabled": False, "entry_standby_exit_peer_tunnel_address": "10.78.0.1"},
-            dict(standby, entry_dns_via_exit_both=False),
+            dict(standby, entry_exit_path_cold_standby=False, entry_dns_via_exit_both=False),
+            standby,
         ):
             zone = self.forward_zone(**mode, **variables)
             self.assertEqual(zone.count("forward-addr:"), 1, variables)

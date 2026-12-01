@@ -558,16 +558,18 @@ handshake_recent() {
         (( latest > 0 && now >= latest && now - latest <= max_age ))
 }
 {#
-  Холодный резерв действует только на kernel-движке и вместе с проверкой адреса
-  сервера. Переменная общая для ENTRY и EXIT; подключён ли резервный EXIT, знает
-  только ENTRY.
+  Холодный резерв действует на каскаде с резервным EXIT, пока не выключен, только
+  на kernel-движке и вместе с проверкой адреса сервера. Подключён ли резервный
+  EXIT, ENTRY знает по своей переменной, а EXIT - по числу серверов EXIT в
+  inventory.
 #}
-{% set health_cold_standby = (entry_exit_path_cold_standby | default(false) | bool)
+{% set health_exit_count = awg_exit_count | default((groups | default({})).get('exit', []) | length) | int %}
+{% set health_cold_standby = (entry_exit_path_cold_standby | default(true) | bool)
                              and (entry_exit_path_diagnosis_enabled | default(true) | bool)
                              and (security_liveness_enabled | default(true) | bool)
                              and not (awg3_transit_enabled | default(false) | bool)
-                             and (awg_node_role == 'exit'
-                                  or (entry_standby_exit_enabled | default(false) | bool)) %}
+                             and ((health_exit_count > 1) if awg_node_role == 'exit'
+                                  else (entry_standby_exit_enabled | default(false) | bool)) %}
 {% if health_cold_standby and awg_node_role == 'entry' %}
 
 # Холодный резерв: туннель пути, который не несёт трафик, закрыт между

@@ -1256,13 +1256,20 @@ def set_loss_switch(production: Path, enabled: bool) -> bool:
 COLD_STANDBY_KEY = "entry_exit_path_cold_standby"
 
 
+def cold_standby_wanted(all_vars: dict) -> bool:
+    """Не выключен ли холодный резерв: он действует, пока в inventory нет false."""
+    return bool(all_vars.get(COLD_STANDBY_KEY, True))
+
+
 def set_cold_standby(production: Path, enabled: bool) -> bool:
-    """Включить или выключить холодный резерв.
+    """Выключить холодный резерв или включить его снова.
 
     Туннель до EXIT, который не несёт трафик, закрыт между проверками: о сервере
-    сообщает сердцебиение, а туннель открывается раз в несколько часов. Меняется
-    одна переменная inventory, общая для ENTRY и обоих EXIT: по ней awg-health на
-    EXIT судит, свежо ли рукопожатие с ENTRY. Остальное делает обычный deploy.
+    сообщает сердцебиение, а туннель открывается раз в несколько часов. Режим
+    действует на каждом каскаде с резервным EXIT, пока не выключен: выключение
+    записывает false в переменную inventory, включение убирает эту строку.
+    Переменная общая для ENTRY и обоих EXIT: по ней awg-health на EXIT судит,
+    свежо ли рукопожатие с ENTRY. Остальное делает обычный deploy.
     """
     all_vars_path = production / "group_vars" / "all" / "main.yml"
     entry_path = production / "group_vars" / "entry.yml"
@@ -1275,8 +1282,8 @@ def set_cold_standby(production: Path, enabled: bool) -> bool:
     if enabled:
         if not entry_vars.get("entry_standby_exit_enabled"):
             fail(
-                "Холодный резерв работает только с резервным EXIT. Сначала подключите его: "
-                "kalimera-deploy --resume --enable-standby-exit"
+                "Холодный резерв работает только с резервным EXIT и включается вместе с "
+                "ним: kalimera-deploy --resume --enable-standby-exit"
             )
         if entry_vars.get("awg3_transit_enabled", False) or exit_vars.get("awg3_transit_enabled", False):
             fail(
@@ -1290,19 +1297,19 @@ def set_cold_standby(production: Path, enabled: bool) -> bool:
                         f"Холодному резерву нужна проверка адреса сервера, а в inventory задано "
                         f"{key}: false. Она служит сердцебиением: уберите эту строку."
                     )
-    if bool(all_vars.get(COLD_STANDBY_KEY, False)) == enabled:
+    if cold_standby_wanted(all_vars) == enabled:
         print("Холодный резерв уже включён." if enabled else "Холодный резерв уже выключен.")
         return False
     if enabled:
-        all_vars[COLD_STANDBY_KEY] = True
-    else:
         del all_vars[COLD_STANDBY_KEY]
+    else:
+        all_vars[COLD_STANDBY_KEY] = False
     yaml_write(all_vars_path, all_vars)
     print(
         "Production inventory обновлён: туннель до EXIT, который не несёт трафик, будет "
         "закрыт между проверками."
         if enabled
-        else "Production inventory обновлён: туннели до обоих EXIT снова работают постоянно."
+        else "Production inventory обновлён: туннели до обоих EXIT будут работать постоянно."
     )
     return True
 
@@ -2404,7 +2411,8 @@ class InstallResilience(NamedTuple):
     size_masking: bool
     dns_via_exit: bool
     loss_switch: bool
-    cold_standby: bool = False
+    # Действует вместе с резервным EXIT, пока от него не отказались.
+    cold_standby: bool = True
 
 
 def ask_install_standby_exit(
@@ -2506,8 +2514,8 @@ def ask_install_resilience(
             "Без вопросов включаются маскировка размеров пакетов, зарубежный DNS через",
             "резолвер EXIT и уход с пути, который теряет пакеты.",
             "Холодный резерв - туннель до сервера, который не несёт трафик, закрыт между",
-            "проверками: постоянного второго канала с адреса ENTRY нет. Включается вместе",
-            "с резервным EXIT.",
+            "проверками: постоянного второго канала с адреса ENTRY нет. Действует вместе",
+            "с резервным EXIT; выключается командой --disable-cold-standby.",
             "Всё ставится этим же запуском. Отказаться можно от любой части: позже она",
             "включается командой kalimera-deploy --resume.",
         ],
@@ -2525,8 +2533,8 @@ def ask_install_resilience(
     features = "маскировку размеров пакетов, зарубежный DNS через EXIT"
     if standby is not None:
         features += ", уход с теряющего пути и холодный резерв"
-    size_masking = dns_via_exit = True
-    loss_switch = cold_standby = standby is not None
+    size_masking = dns_via_exit = cold_standby = True
+    loss_switch = standby is not None
     if not prompt_bool(f"Включить {features}", True):
         size_masking = prompt_bool("Маскировка размеров пакетов AmneziaWG", True)
         dns_via_exit = prompt_bool("Зарубежный DNS через резолвер EXIT", True)
@@ -2585,8 +2593,9 @@ def apply_install_resilience(
         )
         if resilience.loss_switch:
             set_loss_switch(inventory, True)
-        if resilience.cold_standby:
-            set_cold_standby(inventory, True)
+        # Холодный резерв действует сам; записывается только отказ от него.
+        if not resilience.cold_standby:
+            set_cold_standby(inventory, False)
     if resilience.dns_via_exit:
         set_dns_via_exit(inventory, True)
 
@@ -6010,9 +6019,15 @@ def show_deployment_summary(production: Path) -> None:
         ),
         (
             "Холодный резерв",
-            "туннель до EXIT без трафика закрыт между проверками"
-            if all_vars.get(COLD_STANDBY_KEY)
-            else "нет · --enable-cold-standby",
+            (
+                "только kernel-движок туннеля ENTRY-EXIT"
+                if entry_vars.get("awg3_transit_enabled", False)
+                else "туннель до EXIT без трафика закрыт между проверками"
+                if cold_standby_wanted(all_vars)
+                else "выключен · --enable-cold-standby"
+            )
+            if isinstance(standby_node, dict)
+            else "нет · действует вместе с резервным EXIT",
         ),
         (
             "Маскировка размеров",
@@ -7846,15 +7861,16 @@ def main() -> None:
         "--enable-cold-standby",
         action="store_true",
         help=(
-            "при --resume закрыть туннель до EXIT, который не несёт трафик: о сервере "
-            "сообщает сердцебиение, туннель проверяется раз в несколько часов в случайное "
-            "время; нужен резервный EXIT"
+            "при --resume снова включить холодный резерв после --disable-cold-standby: "
+            "туннель до EXIT, который не несёт трафик, закрыт, о сервере сообщает "
+            "сердцебиение, туннель проверяется раз в несколько часов в случайное время. "
+            "С резервным EXIT режим действует сам"
         ),
     )
     parser.add_argument(
         "--disable-cold-standby",
         action="store_true",
-        help="при --resume держать туннели до обоих EXIT открытыми постоянно",
+        help="при --resume выключить холодный резерв: туннели до обоих EXIT открыты постоянно",
     )
     parser.add_argument(
         "--enable-size-masking",

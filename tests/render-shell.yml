@@ -713,11 +713,24 @@
             mode: "0700"
 
         # Холодный резерв: на EXIT рукопожатие с ENTRY считается свежим в пределах
-        # самого долгого перерыва между проверками туннеля.
-        - name: Включение холодного резерва для проверки шаблонов EXIT
+        # самого долгого перерыва между проверками туннеля. EXIT узнаёт о резервном
+        # сервере по числу серверов EXIT в inventory.
+        # Единственный EXIT ждёт свежего рукопожатия, как раньше: резерва нет.
+        - name: Включение холодного резерва для проверки шаблонов единственного EXIT
           ansible.builtin.set_fact:
             entry_exit_path_cold_standby: true
             awg3_transit_enabled: false
+            awg_exit_count: 1
+
+        - name: Формирование health-программы единственного EXIT
+          ansible.builtin.template:
+            src: "{{ playbook_dir }}/../roles/health/templates/awg-health.sh.j2"
+            dest: "{{ rendered_shell_root }}/awg-health-exit-single"
+            mode: "0700"
+
+        - name: Включение холодного резерва для проверки шаблонов EXIT
+          ansible.builtin.set_fact:
+            awg_exit_count: 2
 
         - name: Формирование health-программы EXIT с холодным резервом
           ansible.builtin.template:
@@ -728,6 +741,8 @@
         - name: Проверка ветвей холодного резерва в health-программе EXIT
           ansible.builtin.shell: |
             set -Eeuo pipefail
+            ! grep -Fq 'handshake_recent_or_awaited' {{ rendered_shell_root }}/awg-health-exit-single
+            grep -Eq "^check 'свежий handshake EXIT–ENTRY' handshake_recent [a-z0-9]+ 180$" {{ rendered_shell_root }}/awg-health-exit-single
             grep -Eq "^check 'свежий handshake EXIT–ENTRY' handshake_recent_or_awaited [a-z0-9]+ 25200 awg-quick@[a-z0-9]+\.service$" {{ rendered_shell_root }}/awg-health-exit-cold
             ! grep -Fq 'handshake_recent_or_awaited' {{ rendered_shell_root }}/awg-health-exit
             ! grep -Fq 'handshake_recent_or_resting' {{ rendered_shell_root }}/awg-health-exit-cold
@@ -739,6 +754,7 @@
           ansible.builtin.set_fact:
             entry_exit_path_cold_standby: false
             awg3_transit_enabled: true
+            awg_exit_count: 1
 
         # Запасной транспорт туннеля: ветви шаблонов EXIT со сторожем транспорта.
         # В примерном inventory его нет, поэтому они формируются отдельно.

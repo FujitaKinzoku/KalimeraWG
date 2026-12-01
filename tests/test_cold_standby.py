@@ -453,6 +453,30 @@ class FailoverTests(ColdCase):
         self.assertEqual(state["active"], STANDBY)
         self.assertEqual(self.route, "awg4")
 
+    def test_names_are_asked_from_the_reserve_while_the_working_path_is_silent(self) -> None:
+        self.document["dns_via_exit"] = True
+        self.document["dns_both_exits"] = True
+        self.cfg = selector.Config(self.document)
+        self.settle()
+        # Обычно резолвер один - действующего пути: туннель до второго закрыт.
+        self.assertFalse(self.cfg.dns_both_exits)
+        self.break_path(PRIMARY)
+        self.step()
+        # Резервный путь открыт и отвечает: до перевода трафика Unbound получает и
+        # его резолвер и сам обходит тот, что молчит.
+        self.assertTrue(self.cfg.dns_both_exits)
+        state = self.steps(2)
+        self.assertEqual(state["active"], STANDBY)
+        self.step()
+        self.assertFalse(self.cfg.dns_both_exits, "после перевода резолвер снова один")
+        # Без настройки «оба резолвера» второй не добавляется и на время отказа.
+        self.document["dns_both_exits"] = False
+        self.cfg = selector.Config(self.document)
+        self.break_path(STANDBY)
+        self.mend_path(PRIMARY)
+        self.steps(2)
+        self.assertFalse(self.cfg.dns_both_exits)
+
     def test_one_lost_probe_closes_the_standby_again(self) -> None:
         self.settle()
         self.break_path(PRIMARY)
@@ -829,9 +853,11 @@ class RoleTests(unittest.TestCase):
 
         return json.loads(render(SELECTOR_ROLE / "templates" / "config.json.j2", **self.variables(**extra)))
 
-    def test_mode_is_off_by_default_and_leaves_the_settings_as_they_were(self) -> None:
-        self.assertIs(self.variables()["entry_exit_path_cold_standby"], False)
-        document = self.render()
+    def test_mode_is_on_until_it_is_switched_off(self) -> None:
+        # Режим действует сам на каждом каскаде с резервным EXIT.
+        self.assertIs(self.variables()["entry_exit_path_cold_standby"], True)
+        self.assertIs(self.render()["cold_standby"], True)
+        document = self.render(entry_exit_path_cold_standby=False)
         self.assertNotIn("cold_standby", document)
         for path in document["paths"]:
             self.assertNotIn("endpoint", path)
@@ -842,7 +868,7 @@ class RoleTests(unittest.TestCase):
         self.assertNotIn("keepalive", self.render(awg3_transit_enabled=True)["paths"][0])
 
     def test_role_passes_what_the_program_needs(self) -> None:
-        document = self.render(entry_exit_path_cold_standby=True)
+        document = self.render()
         self.assertIs(document["cold_standby"], True)
         self.assertEqual(document["cold_heartbeat_seconds"], [180, 540])
         self.assertEqual(document["cold_check_seconds"], [7200, 21600])
@@ -854,18 +880,24 @@ class RoleTests(unittest.TestCase):
         self.assertEqual(cfg.problems, [])
         self.assertTrue(cfg.cold_standby)
         self.assertFalse(cfg.dns_both_exits)
-        with_transport = selector.Config(self.render(entry_exit_path_cold_standby=True, transit_tls_enabled=True))
+        with_transport = selector.Config(self.render(transit_tls_enabled=True))
         self.assertTrue(with_transport.cold_standby)
         self.assertEqual(with_transport.direct_endpoint(STANDBY), "198.51.100.7:39745")
 
-    def test_mode_needs_the_address_check_and_the_kernel_engine(self) -> None:
+    def test_without_the_address_check_or_the_kernel_engine_both_tunnels_stay_open(self) -> None:
+        # Режим действует сам, поэтому там, где он невозможен, deploy не
+        # останавливается: туннели работают постоянно, как раньше.
         for extra in (
             {"security_liveness_enabled": False},
             {"entry_exit_path_diagnosis_enabled": False},
             {"awg3_transit_enabled": True},
+            {"entry_standby_exit_endpoint": ""},
+            {"security_interserver_peer_ipv4": ""},
         ):
-            document = self.render(entry_exit_path_cold_standby=True, **extra)
+            document = self.render(**extra)
             self.assertNotIn("cold_standby", document, extra)
+            self.assertFalse(selector.Config(document).cold_standby)
+            self.assertEqual(selector.Config(document).problems, [])
         tasks = yaml.safe_load((SELECTOR_ROLE / "tasks" / "main.yml").read_text(encoding="utf-8"))
         check = next(item for item in tasks if item["name"] == "Проверка параметров холодного резерва")
         conditions = check["ansible.builtin.assert"]["that"]
@@ -874,11 +906,15 @@ class RoleTests(unittest.TestCase):
             "entry_exit_path_cold_heartbeat_seconds[0] | int >= 30",
             "entry_exit_path_cold_check_seconds[0] | int >= 600",
             "entry_exit_path_cold_check_seconds[0] | int <= entry_exit_path_cold_check_seconds[1] | int",
+        ):
+            self.assertIn(expected, conditions)
+        # Сроки проверяются только там, где режим действует.
+        for expected in (
+            "entry_exit_path_cold_standby | default(true) | bool",
             "security_liveness_enabled | default(true) | bool",
             "not (awg3_transit_enabled | default(false) | bool)",
         ):
-            self.assertIn(expected, conditions)
-        self.assertIn("entry_exit_path_cold_standby | default(false) | bool", check["when"])
+            self.assertIn(expected, check["when"])
 
     def test_disconnecting_the_standby_removes_the_rules_that_closed_a_tunnel(self) -> None:
         # Отдыхать мог и основной путь: с правилами его туннель остался бы закрыт.
@@ -893,7 +929,7 @@ class RoleTests(unittest.TestCase):
 
     def test_resolver_of_the_resting_path_is_not_a_forwarder(self) -> None:
         template = (ROOT / "roles" / "entry_dns" / "templates" / "90-awg-dot.conf.j2").read_text(encoding="utf-8")
-        self.assertIn("and not (entry_exit_path_cold_standby | default(false) | bool)", template)
+        self.assertIn("and not ((entry_exit_path_cold_standby | default(true) | bool)", template)
 
     def test_health_checks_do_not_wait_for_a_handshake_of_a_closed_tunnel(self) -> None:
         text = HEALTH.read_text(encoding="utf-8")
@@ -910,8 +946,11 @@ class RoleTests(unittest.TestCase):
             "{{ (entry_exit_path_cold_check_seconds | default([7200, 21600]))[1] | int + 3600 }}",
             text,
         )
-        # На EXIT переменных ENTRY нет: режим определяется общей переменной.
-        self.assertIn("and (awg_node_role == 'exit'", text)
+        # На EXIT переменных ENTRY нет: о резервном сервере он узнаёт по числу
+        # серверов EXIT в inventory. Единственный EXIT ждёт свежего рукопожатия.
+        self.assertIn("(groups | default({})).get('exit', []) | length", text)
+        self.assertIn("and ((health_exit_count > 1) if awg_node_role == 'exit'", text)
+        self.assertIn("(entry_exit_path_cold_standby | default(true) | bool)", text)
 
     def test_cascade_check_opens_the_resting_tunnel_for_its_probes(self) -> None:
         text = REPORT.read_text(encoding="utf-8")
@@ -988,18 +1027,22 @@ class InstallerColdTests(InstallerCase):
         self.assertIn("--enable-standby-exit", str(stopped.exception))
         self.assertEqual(self.all_path.read_text(encoding="utf-8"), before)
 
-    def test_flag_is_one_variable_shared_by_all_servers(self) -> None:
+    def test_mode_is_on_by_itself_and_switching_it_off_is_one_variable(self) -> None:
         self.enable()
         before = deploy.load_yaml(self.all_path)
         entry = deploy.load_yaml(self.entry_path)
-        self.assertTrue(self.switch(True))
-        # Переменная общая: по ней awg-health на EXIT судит о рукопожатии.
-        self.assertIs(deploy.load_yaml(self.all_path)["entry_exit_path_cold_standby"], True)
-        self.assertEqual(deploy.load_yaml(self.entry_path), entry)
-        self.assertFalse(self.switch(True), "повторное включение ничего не меняет")
-        self.assertTrue(self.switch(False))
+        # Резервный EXIT подключён: режим уже действует, записывать нечего.
+        self.assertNotIn("entry_exit_path_cold_standby", before)
+        self.assertTrue(deploy.cold_standby_wanted(before))
+        self.assertFalse(self.switch(True), "включать нечего")
         self.assertEqual(deploy.load_yaml(self.all_path), before)
-        self.assertFalse(self.switch(False))
+        self.assertTrue(self.switch(False))
+        # Переменная общая: по ней awg-health на EXIT судит о рукопожатии.
+        self.assertIs(deploy.load_yaml(self.all_path)["entry_exit_path_cold_standby"], False)
+        self.assertEqual(deploy.load_yaml(self.entry_path), entry)
+        self.assertFalse(self.switch(False), "повторное выключение ничего не меняет")
+        self.assertTrue(self.switch(True))
+        self.assertEqual(deploy.load_yaml(self.all_path), before)
 
     def test_mode_needs_the_kernel_engine_and_the_address_check(self) -> None:
         self.enable()
@@ -1016,9 +1059,10 @@ class InstallerColdTests(InstallerCase):
         self.assertIn("security_liveness_enabled", str(stopped.exception))
         self.assertNotIn("entry_exit_path_cold_standby", deploy.load_yaml(self.all_path))
 
-    def test_mode_goes_away_with_the_standby_exit(self) -> None:
+    def test_refusal_goes_away_with_the_standby_exit(self) -> None:
+        # Новый резервный сервер подключается снова с холодным резервом.
         self.enable()
-        self.switch(True)
+        self.switch(False)
         self.assertTrue(self.disable())
         self.assertNotIn("entry_exit_path_cold_standby", deploy.load_yaml(self.all_path))
 
@@ -1037,18 +1081,41 @@ class InstallerColdTests(InstallerCase):
         self.assertIn(
             'parser.error("--enable-cold-standby и --disable-cold-standby нельзя указывать вместе")', source
         )
-        self.assertIn("нет · --enable-cold-standby", source)
+        self.assertIn("выключен · --enable-cold-standby", source)
+        self.assertIn("нет · действует вместе с резервным EXIT", source)
 
-    def test_clean_install_turns_the_mode_on_with_the_standby_exit(self) -> None:
-        with mock.patch.object(deploy, "prompt_bool", side_effect=[True, False, True]), \
+    def test_clean_install_has_the_mode_without_a_question(self) -> None:
+        with mock.patch.object(deploy, "prompt_bool", side_effect=[True, False, True]) as asked, \
                 mock.patch.object(deploy, "ask_install_standby_exit", return_value=object()), \
                 mock.patch.object(deploy, "ui_panel"), mock.patch("builtins.print"):
             result = deploy.ask_install_resilience("exit.invalid", {22}, set(), True)
         self.assertTrue(result.cold_standby)
-        with mock.patch.object(deploy, "prompt_bool", side_effect=[False, True]), \
+        self.assertIn("холодный резерв", asked.call_args_list[-1].args[0])
+
+    def test_clean_install_writes_only_a_refusal(self) -> None:
+        # Отказаться можно в подробных вопросах мастера.
+        answers = [True, False, False, True, True, True, False]
+        with mock.patch.object(deploy, "prompt_bool", side_effect=answers) as asked, \
+                mock.patch.object(deploy, "ask_install_standby_exit", return_value=object()), \
                 mock.patch.object(deploy, "ui_panel"), mock.patch("builtins.print"):
             result = deploy.ask_install_resilience("exit.invalid", {22}, set(), True)
-        self.assertFalse(result.cold_standby, "без резервного EXIT закрывать нечего")
+        self.assertFalse(result.cold_standby)
+        self.assertTrue(asked.call_args_list[-1].args[0].startswith("Холодный резерв"))
+        self.enable()
+        calls: list[bool] = []
+        with mock.patch.object(deploy, "enable_standby_exit"), \
+                mock.patch.object(deploy, "ensure_runtime_secret_material"), \
+                mock.patch.object(deploy, "ensure_admin_account_material"), \
+                mock.patch.object(deploy, "set_loss_switch"), \
+                mock.patch.object(deploy, "set_dns_via_exit"), \
+                mock.patch.object(deploy, "set_cold_standby",
+                                  side_effect=lambda _inventory, enabled: calls.append(enabled)):
+            deploy.apply_install_resilience(self.production, self.vault_password, self.root, result)
+            self.assertEqual(calls, [False])
+            deploy.apply_install_resilience(
+                self.production, self.vault_password, self.root, result._replace(cold_standby=True)
+            )
+        self.assertEqual(calls, [False], "согласие не записывается: режим действует сам")
 
 
 if __name__ == "__main__":

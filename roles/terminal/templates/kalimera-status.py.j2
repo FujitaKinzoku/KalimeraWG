@@ -51,7 +51,7 @@ CONFIG = {
     "exit_transit_interface": {{ terminal_summary_exit_transit_interface | to_json }},
     "transit_engine": {{ terminal_summary_transit_engine | trim | to_json }},
     "standby_exit": {{ 'True' if (entry_standby_exit_enabled | default(false) | bool) else 'False' }},
-    "cold_standby": {{ 'True' if ((entry_exit_path_cold_standby | default(false) | bool) and not (awg3_transit_enabled | default(false) | bool)) else 'False' }},
+    "cold_standby": {{ 'True' if ((entry_exit_path_cold_standby | default(true) | bool) and (entry_exit_path_diagnosis_enabled | default(true) | bool) and (security_liveness_enabled | default(true) | bool) and not (awg3_transit_enabled | default(false) | bool) and (((awg_exit_count | default((groups | default({})).get('exit', []) | length) | int) > 1) if (awg_node_role | default('')) == 'exit' else (entry_standby_exit_enabled | default(false) | bool))) else 'False' }},
     "resting_file": {{ ((entry_exit_path_state_dir | default('/run/kalimera-exit-path')) ~ '/resting') | to_json }},
     "proxy_disabled_flag": {{ entry_ru_proxy_disabled_flag | default('/run/awg-ru-proxy.disabled') | to_json }},
     "proxy_manual_flag": {{ entry_ru_proxy_manual_disabled_flag | default('/var/lib/awg-routing/ru-proxy.manual-off') | to_json }},
