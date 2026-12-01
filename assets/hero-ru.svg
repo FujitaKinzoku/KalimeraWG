@@ -1,0 +1,143 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="400" viewBox="0 0 1280 400" role="img" aria-labelledby="title desc">
+  <title id="title">KalimeraWG: Свой VPN-каскад, готовый к блокировкам</title>
+  <desc id="desc">Логотип и название KalimeraWG. Маршрут идёт от клиента через ENTRY и EXIT к восходящему солнцу, резервный EXIT показан обходной линией.</desc>
+  <style>
+    text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans", Helvetica, Arial, sans-serif; }
+    .word { font-size: 78px; font-weight: 800; fill: #ffffff; letter-spacing: -1.50px; }
+    .wg { fill: url(#h-wg); }
+    .slogan { font-size: 26px; font-weight: 500; fill: #eadffc; }
+    .lab { font-size: 13px; font-weight: 700; fill: #e3d6f8; letter-spacing: 1.18px; }
+    .lab2 { font-size: 13px; font-weight: 500; fill: #bfaedd; }
+    .dots { animation: flow 2.4s linear infinite; }
+    .tw { animation: tw 5s ease-in-out infinite; }
+    .tw2 { animation: tw 7s ease-in-out 1.5s infinite; }
+    @keyframes flow { to { stroke-dashoffset: -35; } }
+    @keyframes tw { 50% { opacity: 0.15; } }
+    @media (prefers-reduced-motion: reduce) { .dots, .tw, .tw2 { animation: none; } }
+  </style>
+  <defs>
+    <clipPath id="h-frame"><rect width="1280" height="400" rx="28"/></clipPath>
+    <linearGradient id="h-sky" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#060a18"/><stop offset="0.5" stop-color="#170a38"/><stop offset="0.74" stop-color="#3b1168"/><stop offset="1" stop-color="#7a1f63"/></linearGradient>
+    <radialGradient id="h-dawn" gradientUnits="userSpaceOnUse" cx="1040" cy="292" r="461"><stop offset="0" stop-color="#fcaf45" stop-opacity="0.9"/><stop offset="0.2" stop-color="#f77737" stop-opacity="0.6"/><stop offset="0.5" stop-color="#c13584" stop-opacity="0.3"/><stop offset="1" stop-color="#7b2cbf" stop-opacity="0"/></radialGradient>
+    <linearGradient id="h-sun" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#fff3c4"/><stop offset="0.5" stop-color="#fcaf45"/><stop offset="1" stop-color="#f77737"/></linearGradient>
+    <linearGradient id="h-ground" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#1c0c3a"/><stop offset="1" stop-color="#0a0616"/></linearGradient>
+    <linearGradient id="h-route" gradientUnits="userSpaceOnUse" x1="150" y1="0" x2="1040" y2="0"><stop offset="0" stop-color="#b77bea"/><stop offset="0.3" stop-color="#ee4590"/><stop offset="0.7" stop-color="#f77737"/><stop offset="1" stop-color="#fcaf45"/></linearGradient>
+    <linearGradient id="h-line" gradientUnits="userSpaceOnUse" x1="0" y1="0" x2="1280" y2="0"><stop offset="0" stop-color="#f77737" stop-opacity="0"/><stop offset="0.6" stop-color="#f77737" stop-opacity="0.35"/><stop offset="1" stop-color="#fcaf45" stop-opacity="0.8"/></linearGradient>
+    <linearGradient id="h-wg" gradientUnits="userSpaceOnUse" x1="0" y1="80" x2="0" y2="138"><stop offset="0" stop-color="#ffd98a"/><stop offset="1" stop-color="#f77737"/></linearGradient>
+    <radialGradient id="k-sky" gradientUnits="userSpaceOnUse" cx="172" cy="66" r="236">
+      <stop offset="0" stop-color="#A640CC"/>
+      <stop offset="0.3" stop-color="#7B2CBF"/>
+      <stop offset="0.62" stop-color="#421488"/>
+      <stop offset="1" stop-color="#200B4A"/>
+    </radialGradient>
+    <linearGradient id="k-rise" gradientUnits="userSpaceOnUse" x1="84" y1="192" x2="172" y2="66">
+      <stop offset="0" stop-color="#EE4590"/>
+      <stop offset="0.48" stop-color="#F77737"/>
+      <stop offset="1" stop-color="#FCAF45"/>
+    </linearGradient>
+    <radialGradient id="k-glow" gradientUnits="userSpaceOnUse" cx="172" cy="66" r="52">
+      <stop offset="0.4" stop-color="#FF9A4D" stop-opacity="0.55"/>
+      <stop offset="1" stop-color="#FF9A4D" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="k-sun" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#FFE08A"/>
+      <stop offset="1" stop-color="#FDB748"/>
+    </linearGradient>
+  </defs>
+  <g clip-path="url(#h-frame)">
+    <rect width="1280" height="400" fill="url(#h-sky)"/>
+    <circle cx="580" cy="148" r="1.4" fill="#ffffff" opacity="0.60" class="tw"/>
+    <circle cx="784" cy="55" r="1.4" fill="#ffffff" opacity="0.52" class="tw2"/>
+    <circle cx="124" cy="210" r="0.7" fill="#ffffff" opacity="0.68"/>
+    <circle cx="509" cy="121" r="0.9" fill="#ffffff" opacity="0.69"/>
+    <circle cx="1058" cy="24" r="0.7" fill="#ffffff" opacity="0.45"/>
+    <circle cx="315" cy="16" r="1.4" fill="#ffffff" opacity="0.53" class="tw"/>
+    <circle cx="755" cy="57" r="0.9" fill="#ffffff" opacity="0.70" class="tw2"/>
+    <circle cx="640" cy="174" r="1.4" fill="#ffffff" opacity="0.71"/>
+    <circle cx="523" cy="146" r="0.7" fill="#ffffff" opacity="0.74"/>
+    <circle cx="407" cy="65" r="1.1" fill="#ffffff" opacity="0.37"/>
+    <circle cx="720" cy="35" r="0.7" fill="#ffffff" opacity="0.82" class="tw"/>
+    <circle cx="497" cy="248" r="0.7" fill="#ffffff" opacity="0.47" class="tw2"/>
+    <circle cx="1178" cy="21" r="1.4" fill="#ffffff" opacity="0.89"/>
+    <circle cx="511" cy="26" r="0.9" fill="#ffffff" opacity="0.78"/>
+    <circle cx="350" cy="30" r="1.1" fill="#ffffff" opacity="0.36"/>
+    <circle cx="527" cy="239" r="0.9" fill="#ffffff" opacity="0.49" class="tw"/>
+    <circle cx="137" cy="23" r="1.4" fill="#ffffff" opacity="0.45" class="tw2"/>
+    <circle cx="715" cy="120" r="0.9" fill="#ffffff" opacity="0.89"/>
+    <circle cx="494" cy="107" r="0.9" fill="#ffffff" opacity="0.35"/>
+    <circle cx="757" cy="257" r="0.7" fill="#ffffff" opacity="0.47"/>
+    <circle cx="507" cy="222" r="0.7" fill="#ffffff" opacity="0.37" class="tw"/>
+    <circle cx="194" cy="118" r="0.7" fill="#ffffff" opacity="0.77" class="tw2"/>
+    <circle cx="424" cy="82" r="0.7" fill="#ffffff" opacity="0.39"/>
+    <circle cx="273" cy="167" r="0.7" fill="#ffffff" opacity="0.68"/>
+    <circle cx="478" cy="121" r="1.4" fill="#ffffff" opacity="0.81"/>
+    <circle cx="181" cy="105" r="0.9" fill="#ffffff" opacity="0.52" class="tw"/>
+    <circle cx="298" cy="161" r="0.9" fill="#ffffff" opacity="0.44" class="tw2"/>
+    <circle cx="803" cy="146" r="1.4" fill="#ffffff" opacity="0.84"/>
+    <circle cx="770" cy="113" r="0.7" fill="#ffffff" opacity="0.41"/>
+    <circle cx="656" cy="72" r="1.4" fill="#ffffff" opacity="0.49"/>
+    <circle cx="380" cy="52" r="0.7" fill="#ffffff" opacity="0.42" class="tw"/>
+    <circle cx="614" cy="171" r="0.7" fill="#ffffff" opacity="0.50" class="tw2"/>
+    <circle cx="1166" cy="59" r="0.7" fill="#ffffff" opacity="0.39"/>
+    <circle cx="528" cy="70" r="0.7" fill="#ffffff" opacity="0.45"/>
+    <circle cx="475" cy="151" r="0.9" fill="#ffffff" opacity="0.40"/>
+    <circle cx="184" cy="121" r="1.1" fill="#ffffff" opacity="0.71" class="tw"/>
+    <circle cx="187" cy="17" r="0.7" fill="#ffffff" opacity="0.61" class="tw2"/>
+    <circle cx="460" cy="86" r="0.7" fill="#ffffff" opacity="0.36"/>
+    <circle cx="812" cy="129" r="1.1" fill="#ffffff" opacity="0.53"/>
+    <circle cx="1269" cy="27" r="1.1" fill="#ffffff" opacity="0.76"/>
+    <circle cx="732" cy="164" r="1.4" fill="#ffffff" opacity="0.56" class="tw"/>
+    <circle cx="26" cy="26" r="0.7" fill="#ffffff" opacity="0.70" class="tw2"/>
+    <circle cx="565" cy="218" r="0.7" fill="#ffffff" opacity="0.64"/>
+    <circle cx="658" cy="86" r="0.7" fill="#ffffff" opacity="0.61"/>
+    <circle cx="300" cy="183" r="1.4" fill="#ffffff" opacity="0.78"/>
+    <circle cx="842" cy="130" r="0.7" fill="#ffffff" opacity="0.55" class="tw"/>
+    <circle cx="190" cy="161" r="0.9" fill="#ffffff" opacity="0.76" class="tw2"/>
+    <circle cx="442" cy="241" r="1.4" fill="#ffffff" opacity="0.84"/>
+    <circle cx="422" cy="174" r="0.9" fill="#ffffff" opacity="0.70"/>
+    <circle cx="262" cy="62" r="0.9" fill="#ffffff" opacity="0.67"/>
+    <circle cx="409" cy="42" r="1.4" fill="#ffffff" opacity="0.54" class="tw"/>
+    <circle cx="1139" cy="18" r="0.7" fill="#ffffff" opacity="0.87" class="tw2"/>
+    <circle cx="359" cy="50" r="1.4" fill="#ffffff" opacity="0.61"/>
+    <circle cx="492" cy="138" r="1.1" fill="#ffffff" opacity="0.74"/>
+    <circle cx="414" cy="215" r="1.1" fill="#ffffff" opacity="0.83"/>
+    <circle cx="62" cy="185" r="1.1" fill="#ffffff" opacity="0.52" class="tw"/>
+    <circle cx="1007" cy="13" r="0.9" fill="#ffffff" opacity="0.57" class="tw2"/>
+    <circle cx="249" cy="200" r="1.1" fill="#ffffff" opacity="0.48"/>
+    <circle cx="188" cy="20" r="0.7" fill="#ffffff" opacity="0.60"/>
+    <circle cx="804" cy="172" r="1.1" fill="#ffffff" opacity="0.88"/>
+    <rect width="1280" height="400" fill="url(#h-dawn)"/>
+    <circle cx="1040" cy="292" r="112" fill="none" stroke="#f77737" stroke-width="14" opacity="0.5"/>
+    <circle cx="1040" cy="292" r="156" fill="none" stroke="#c13584" stroke-width="14" opacity="0.38"/>
+    <circle cx="1040" cy="292" r="204" fill="none" stroke="#9d4edd" stroke-width="14" opacity="0.3"/>
+    <circle cx="1040" cy="292" r="72" fill="url(#h-sun)"/>
+    <rect y="292" width="1280" height="108" fill="url(#h-ground)"/>
+    <rect y="291.25" width="1280" height="1.5" fill="url(#h-line)"/>
+    <rect x="980" y="303.9" width="120" height="5.4" rx="2.7" fill="#fcaf45" opacity="0.5"/>
+    <rect x="998" y="319.7" width="84" height="5.4" rx="2.7" fill="#fcaf45" opacity="0.3"/>
+    <rect x="1016" y="335.6" width="48" height="5.4" rx="2.7" fill="#fcaf45" opacity="0.16"/>
+    <path d="M440,292 C480,292 480,344 520,344 H790 C848,344 848,292 905,292" fill="none" stroke="#ffffff" stroke-width="3.0" stroke-linecap="round" stroke-dasharray="2.0 9.0" opacity="0.6"/>
+    <path d="M150,292 H973" fill="none" stroke="url(#h-route)" stroke-width="5" stroke-linecap="round"/>
+    <path d="M150,292 H973" fill="none" stroke="#ffffff" stroke-width="2.8" stroke-linecap="round" stroke-dasharray="0.1 34.9" opacity="0.9" class="dots"/>
+    <circle cx="740" cy="344" r="8.8" fill="#12082a" stroke="#ffffff" stroke-width="3.0" opacity="0.85"/>
+    <circle cx="150" cy="292" r="6.8" fill="#12082a" stroke="#d9c4f7" stroke-width="3.5"/>
+    <circle cx="440" cy="292" r="11" fill="#12082a" stroke="#ee4590" stroke-width="5"/>
+    <circle cx="740" cy="292" r="11" fill="#12082a" stroke="#f9893c" stroke-width="5"/>
+    <text x="150" y="268" text-anchor="middle" class="lab">КЛИЕНТ</text>
+    <text x="440" y="268" text-anchor="middle" class="lab">ENTRY</text>
+    <text x="740" y="268" text-anchor="middle" class="lab">EXIT</text>
+    <text x="740" y="372" class="lab2" text-anchor="middle">резервный EXIT</text>
+    <g transform="translate(72,54) scale(0.5)">
+    <rect x="12" y="12" width="232" height="232" rx="54" fill="url(#k-sky)"/>
+    <path d="M84 60V130L172 194" fill="none" stroke="#FFFFFF" stroke-width="24" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M84 192V130L172 66" fill="none" stroke="url(#k-sky)" stroke-width="40" stroke-linecap="round" stroke-linejoin="round"/>
+    <circle cx="172" cy="66" r="52" fill="url(#k-glow)"/>
+    <path d="M84 192V130L172 66" fill="none" stroke="url(#k-rise)" stroke-width="24" stroke-linecap="round" stroke-linejoin="round"/>
+    <circle cx="84" cy="192" r="15" fill="url(#k-sky)" stroke="#EE4590" stroke-width="10"/>
+    <circle cx="172" cy="66" r="22" fill="url(#k-sun)"/>
+      <rect x="12.5" y="12.5" width="231" height="231" rx="53.5" fill="none" stroke="#ffffff" stroke-opacity="0.16"/>
+    </g>
+    <text x="226" y="138" text-anchor="start" class="word">Kalimera<tspan class="wg">WG</tspan></text>
+    <text x="229" y="186" text-anchor="start" class="slogan">Свой VPN-каскад, готовый к блокировкам</text>
+  </g>
+</svg>

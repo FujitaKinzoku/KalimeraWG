@@ -1,0 +1,47 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="362" viewBox="0 0 760 362" role="img" aria-labelledby="title desc">
+  <title id="title">Проверка каскада одной командой</title>
+  <desc id="desc">Окно терминала на ENTRY: команда cascade-check проверяет все серверы каскада и печатает итог в рамке - число проверок OK, WARN и FAIL по каждому серверу и по каскаду в целом.</desc>
+  <style>
+    text { font-family: ui-monospace, SFMono-Regular, "Cascadia Mono", "Segoe UI Mono", Consolas, "Liberation Mono", Menlo, monospace; font-size: 12.5px; }
+    .win { fill: #0d1117; stroke: #30363d; }
+    .bar { fill: #161b22; }
+    .ttl { fill: #9198a1; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans", Helvetica, Arial, sans-serif; font-size: 12px; }
+    .p { fill: #9198a1; }
+    .c { fill: #f0f6fc; }
+    .d { fill: #7d8590; }
+    .g { fill: #3fb950; }
+    .gb { fill: #3fb950; font-weight: 700; }
+    .h { fill: #39c5cf; font-weight: 700; }
+    .foot { fill: #39c5cf; }
+    .ft { fill: #04141a; font-weight: 600; }
+    .pf { fill: #04141a; }
+    .pe { fill: #04141a; opacity: 0.28; }
+    .box { fill: none; stroke: #3fb950; stroke-width: 1.3; }
+  </style>
+  <defs>
+    <marker id="jump" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="jh"/></marker>
+    <marker id="flow" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="fh"/></marker>
+  </defs>
+  <clipPath id="win"><rect x="0.5" y="0.5" width="759" height="361" rx="12"/></clipPath>
+  <rect x="0.5" y="0.5" width="759" height="361" rx="12" class="win"/>
+  <path d="M1,34 V12 A11,11 0 0 1 12,1 H748 A11,11 0 0 1 759,12 V34 Z" class="bar"/>
+  <circle cx="20" cy="18" r="5.5" fill="#ff5f57"/>
+  <circle cx="38" cy="18" r="5.5" fill="#febc2e"/>
+  <circle cx="56" cy="18" r="5.5" fill="#28c840"/>
+  <text x="380.0" y="22" text-anchor="middle" class="ttl">kalimera@entry: ~</text>
+  <text x="24" y="62"><tspan class="p">$ </tspan><tspan class="c">cascade-check</tspan></text>
+  <rect x="24" y="76" width="712" height="270" rx="5" class="box"/>
+  <text x="38" y="99"><tspan class="gb">OK</tspan><tspan class="c">  cascade-check: все проверки пройдены</tspan></text>
+  <path d="M24,110 H736" class="box"/>
+  <text x="38" y="132" text-anchor="start" class="h">СЕРВЕРЫ</text>
+  <text x="38" y="154" text-anchor="start" class="g">ENTRY: OK 144 · WARN 0 · FAIL 0 · локальный узел</text>
+  <text x="38" y="176" text-anchor="start" class="g">EXIT: OK 68 · WARN 0 · FAIL 0 · отклик 58 мс (SSH)</text>
+  <text x="38" y="198" text-anchor="start" class="g">EXIT резервный: OK 68 · WARN 0 · FAIL 0 · отклик 33 мс (SSH)</text>
+  <text x="38" y="220" text-anchor="start" class="g">FRONT: OK 63 · WARN 0 · FAIL 0 · отклик 8 мс (SSH)</text>
+  <path d="M24,232 H736" class="box"/>
+  <text x="38" y="254" text-anchor="start" class="d">⋮  связи, DNS, CDN, сертификаты, обновления</text>
+  <path d="M24,266 H736" class="box"/>
+  <text x="38" y="288" text-anchor="start" class="h">ИТОГ</text>
+  <text x="38" y="310" text-anchor="start" class="gb">ИТОГ: OK 361 · WARN 0 · FAIL 0</text>
+  <text x="38" y="332" text-anchor="start" class="g">самовосстановление за 7 дней: сбоев не было · статус OK</text>
+</svg>

@@ -1,3 +1,4 @@
+import re
 import unittest
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -56,6 +57,30 @@ class InstallResilienceTests(unittest.TestCase):
                 self.assertFalse(
                     any(element.tag.endswith("polygon") for element in svg_root.iter())
                 )
+
+    def test_readme_images_exist_and_have_a_mobile_variant(self) -> None:
+        # Картинки главной страницы: каждый файл на месте, это самостоятельный SVG
+        # без внешних ресурсов, и у каждой широкой картинки есть узкая для телефона:
+        # иначе текст на ней на экране телефона не прочитать.
+        forbidden = {"polygon", "script", "foreignObject", "image", "filter"}
+        for document_name in ("README.md", "README.en.md"):
+            document = (ROOT / document_name).read_text(encoding="utf-8")
+            self.assertNotIn("kinzoku", document)
+            wide = re.findall(r'<img src="(assets/[^"]+)"', document)
+            narrow = re.findall(r'srcset="(assets/[^"]+)"', document)
+            self.assertGreaterEqual(len(wide), 9, document_name)
+            self.assertIn('<img src="assets/hero-', document)
+            for reference in wide:
+                self.assertIn(reference.replace(".svg", "-mobile.svg"), narrow, reference)
+            for reference in wide + narrow:
+                image = ROOT / reference
+                self.assertTrue(image.is_file(), reference)
+                svg_root = ET.parse(image).getroot()
+                self.assertIn("viewBox", svg_root.attrib, reference)
+                tags = {element.tag.rsplit("}", 1)[-1] for element in svg_root.iter()}
+                self.assertFalse(tags & forbidden, reference)
+                text = image.read_text(encoding="utf-8")
+                self.assertNotRegex(text, r"(?:href|src)\s*=|@import|url\(\s*[\"']?[a-z]+:", reference)
 
     def test_release_version_is_used_by_installer_and_deploy(self) -> None:
         version = (ROOT / "VERSION").read_text(encoding="utf-8").strip()
