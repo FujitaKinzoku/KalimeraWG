@@ -134,7 +134,7 @@ classify() {
             plan_action=local_peers ;;
         'ipset российских сетей'|'rule-set REALITY для российских подсетей корректен')
             plan_action=ru_zone ;;
-        'служба маршрутизации'|'правило policy routing для mark '*|'маршрут по умолчанию в таблице '*|'запасной маршрут unreachable в таблице '*|'mark 0x'*' направляется через '*|'mark 0x'*' не выходит через '*|'ipset force_'*|'цепочка маршрутизации '*|'принудительный DNS мобильного интерфейса'|'принудительное перенаправление DNS UDP'|'политика прямых российских портов пуста'|'почтовый порт 25 не обходится'|'исходящий TCP MSS clamp ENTRY сервера'|'входящий TCP MSS clamp ENTRY сервера'|'списки proxy-domain и proxy-address направляются в RU-прокси'|'UDP списков proxy-* не выходит мимо прокси'|'российские сети выходят напрямую с ENTRY, область selected'|'RU UDP направляется через SOCKS5'|'force_ru UDP обходит несовместимый SOCKS5'|'российский UDP обходит несовместимый SOCKS5'|'российские назначения идут напрямую через ENTRY сервер')
+        'служба маршрутизации'|'правило policy routing для mark '*|'маршрут по умолчанию в таблице '*|'запасной маршрут unreachable в таблице '*|'mark 0x'*' направляется через '*|'mark 0x'*' не выходит через '*|'ipset force_'*|'цепочка маршрутизации '*|'принудительный DNS мобильного интерфейса'|'принудительное перенаправление DNS UDP'|'политика прямых российских портов пуста'|'прямой порт '*' force_ru обходит прокси'|'прямой российский порт '*' обходит прокси'|'почтовый порт 25 не обходится'|'исходящий TCP MSS clamp ENTRY сервера'|'входящий TCP MSS clamp ENTRY сервера'|'списки proxy-domain и proxy-address направляются в RU-прокси'|'UDP списков proxy-* не выходит мимо прокси'|'российские сети выходят напрямую с ENTRY, область selected'|'RU UDP направляется через SOCKS5'|'force_ru UDP обходит несовместимый SOCKS5'|'российский UDP обходит несовместимый SOCKS5'|'российские назначения идут напрямую через ENTRY сервер')
             plan_action=routing ;;
         'служба dnsmasq'|'клиентский DNS по UDP'|'DNS совместимых клиентов по UDP'|'DNS мобильных клиентов по UDP'|'AAAA подавляются для предотвращения обхода IPv4-каскада'|'служебные имена DoH не разрешаются: браузеры клиентов остаются на DNS ENTRY'|'backend FRONT разрешает российские домены через dnsmasq')
             plan_action=dnsmasq ;;
@@ -153,8 +153,14 @@ classify() {
             plan_action=sing_box ;;
         'отдельная служба backend FRONT активна'|'backend FRONT прослушивает служебный порт')
             plan_action=front_backend ;;
-        'служба Xray-core FRONT-релея'|'аплинк packet-up без тела доходит до Xray нового FRONT (напрямую, до commit замены)'|'аплинк packet-up через CDN доходит до Xray (GET без тела)')
+        'служба Xray-core FRONT-релея'|'аплинк packet-up без тела доходит до Xray нового FRONT (напрямую, до commit замены)')
             plan_action=xray ;;
+        'аплинк packet-up через CDN доходит до Xray (GET без тела)')
+            # Проверка идёт через сторонний CDN. Её сбой при работающей службе
+            # Xray - это сбой CDN на пути от этого сервера: перезапуск Xray его не
+            # исправит, а сессии оборвёт у всех, включая тех, кто идёт напрямую
+            # или через другие узлы CDN.
+            plan_reason='external:ресурс CDN: запрос через него не доходит до Xray; сама служба Xray проверяется отдельно' ;;
         'служба Nginx FRONT-релея'|'прямой TLS endpoint FRONT доступен'|'Nginx отдаёт главную страницу сайта FRONT')
             plan_action=nginx ;;
         'сайт FRONT собран и не изменён')
@@ -500,10 +506,14 @@ join_items() {
 
 # Уведомление уходит один раз на каждое новое содержание: постоянная ошибка не
 # должна повторяться в Telegram каждые несколько минут.
+# Второй аргумент - то, по чему сообщения считаются одинаковыми. Для неустранённых
+# ошибок это перечень проверок без причины: причина меняется от цикла к циклу
+# («действие выполнено» -> «попытки исчерпаны»), и по полному тексту одна и та же
+# постоянная ошибка уведомляла бы повторно каждый час.
 notify_once() {
-    local text="$1" digest
+    local text="$1" key="${2:-$1}" digest
     [[ -x "$notifier" ]] || return 0
-    digest="$(printf '%s' "$text" | sha256sum | cut -d ' ' -f 1)"
+    digest="$(printf '%s' "$key" | sha256sum | cut -d ' ' -f 1)"
     [[ "$(cat "$notified_file" 2>/dev/null || true)" != "$digest" ]] || return 0
     if "$notifier" --notify "$text" >/dev/null 2>&1; then
         printf '%s\n' "$digest" >"$notified_file"
@@ -947,6 +957,7 @@ fi
 
 declare -a repaired=()
 declare -a unresolved=()
+declare -a unresolved_labels=()
 for label in "${confirmed[@]}"; do
     action="${label_action[$label]:-}"
     title=''
@@ -992,6 +1003,7 @@ for label in "${confirmed[@]}"; do
         esac
     fi
     unresolved+=("$label - $reason")
+    unresolved_labels+=("$label")
     open_set "$label" "$reason" "$done_title"
 done
 # Ошибки прошлых циклов, которые больше не проявляются.
@@ -1011,7 +1023,8 @@ repaired_text=''
 (( ${#repaired[@]} == 0 )) || repaired_text="$(join_items "${repaired[@]}")"
 write_state UNRESOLVED "$repaired_text" "$(join_items "${unresolved[@]}")"
 history_add "не устранено: $(join_items "${unresolved[@]}")"
-notify_once "AWG ${node}: самовосстановление не устранило ошибку${newline}$(join_items "${unresolved[@]}")${repaired_text:+${newline}Восстановлено: $repaired_text}"
+notify_once "AWG ${node}: самовосстановление не устранило ошибку${newline}$(join_items "${unresolved[@]}")${repaired_text:+${newline}Восстановлено: $repaired_text}" \
+    "не устранено: $(printf '%s\n' "${unresolved_labels[@]}" | sort | tr '\n' ';')"
 if [[ "$mode" != scheduled ]]; then
     [[ -z "$repaired_text" ]] || echo "Восстановлено: $repaired_text"
     echo "Не устранено: $(join_items "${unresolved[@]}")"

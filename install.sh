@@ -2,7 +2,7 @@
 set -Eeuo pipefail
 
 readonly REPOSITORY_URL="https://github.com/FujitaKinzoku/KalimeraWG.git"
-readonly REPOSITORY_REF="${KALIMERA_VERSION:-v3.10.0}"
+readonly REPOSITORY_REF="${KALIMERA_VERSION:-v3.11.0}"
 readonly INSTALL_DIR="${KALIMERA_DIR:-/root/KalimeraWG}"
 
 fail() {
@@ -19,7 +19,7 @@ source /etc/os-release
     fail 'требуется чистая Ubuntu 24.04 LTS'
 
 if [[ -e "$INSTALL_DIR" ]]; then
-    fail "каталог $INSTALL_DIR уже существует; используйте находящийся в нём ./deploy --resume"
+    fail "каталог $INSTALL_DIR уже существует; продолжить установку: cd $INSTALL_DIR && ./deploy --resume (если мастер оборвался до первых изменений на серверах: ./deploy)"
 fi
 
 printf '%s\n' 'Установка Git и сертификатов...'
@@ -40,4 +40,13 @@ chmod 0755 "$INSTALL_DIR/deploy"
 
 printf 'Запуск KalimeraWG v%s...\n' "$installed_version"
 cd "$INSTALL_DIR"
+# При запуске «curl ... | bash» стандартный ввод - канал с этим сценарием, уже
+# прочитанный до конца: мастер установки получил бы конец файла вместо ответов.
+# Ответы читаются с терминала, из которого запущена установка.
+if [[ ! -t 0 ]]; then
+    if [[ -r /dev/tty && -w /dev/tty ]] && : </dev/tty 2>/dev/null; then
+        exec ./deploy </dev/tty
+    fi
+    fail "мастеру установки нужен терминал. Запустите его сами: cd $INSTALL_DIR && ./deploy"
+fi
 exec ./deploy

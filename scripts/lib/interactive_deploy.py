@@ -18,6 +18,7 @@ import pwd
 import re
 import secrets
 import shutil
+import signal
 import socket
 import ssl
 import stat
@@ -425,6 +426,21 @@ def migrate_production_inventory(production: Path) -> bool:
         print(
             "Production inventory обновлён: mobile/AWG3+ переведён на kernel-модуль "
             "AmneziaWG; ранее выданные конфиги остаются действительными."
+        )
+
+    # Прежние диапазоны таймеров mobile/AWG3+ на простаивающем соединении давали
+    # рукопожатие старше срока жизни ключа обычного WireGuard.
+    timers_changed = False
+    for key, (former, feature) in AWG3_MOBILE_FORMER_TIMERS.items():
+        if str(entry_vars.get(key, "")) == former:
+            entry_vars[key] = AWG3_MOBILE_FEATURE_DEFAULTS[feature]
+            timers_changed = True
+    if timers_changed:
+        changed = True
+        print(
+            "Production inventory обновлён: таймеры mobile/AWG3+ приведены к пределам "
+            "WireGuard. Выданные конфиги продолжают работать; роутеру, который сообщал "
+            "о разрывах, выдайте конфиг заново: vpn-user export ИМЯ."
         )
 
     cps_changed = False
@@ -974,8 +990,8 @@ def enable_ru_proxy(production: Path, vault_password: Path) -> bool:
     port = prompt_port(
         "Порт SOCKS5-прокси", current_port if isinstance(current_port, int) else 1080
     )
-    username = getpass.getpass("Имя пользователя SOCKS5, если требуется (ввод скрыт): ")
-    password = getpass.getpass("Пароль SOCKS5, если требуется (ввод скрыт): ")
+    username = prompt_secret("Имя пользователя SOCKS5, если требуется (ввод скрыт): ")
+    password = prompt_secret("Пароль SOCKS5, если требуется (ввод скрыт): ")
     if bool(username) != bool(password):
         fail("Имя пользователя и пароль SOCKS5 должны быть указаны вместе либо оба оставлены пустыми")
 
@@ -1237,6 +1253,67 @@ def set_loss_switch(production: Path, enabled: bool) -> bool:
     return True
 
 
+COLD_STANDBY_KEY = "entry_exit_path_cold_standby"
+
+
+def cold_standby_wanted(all_vars: dict) -> bool:
+    """Не выключен ли холодный резерв: он действует, пока в inventory нет false."""
+    return bool(all_vars.get(COLD_STANDBY_KEY, True))
+
+
+def set_cold_standby(production: Path, enabled: bool) -> bool:
+    """Выключить холодный резерв или включить его снова.
+
+    Туннель до EXIT, который не несёт трафик, закрыт между проверками: о сервере
+    сообщает сердцебиение, а туннель открывается раз в несколько часов. Режим
+    действует на каждом каскаде с резервным EXIT, пока не выключен: выключение
+    записывает false в переменную inventory, включение убирает эту строку.
+    Переменная общая для ENTRY и обоих EXIT: по ней awg-health на EXIT судит,
+    свежо ли рукопожатие с ENTRY. Остальное делает обычный deploy.
+    """
+    all_vars_path = production / "group_vars" / "all" / "main.yml"
+    entry_path = production / "group_vars" / "entry.yml"
+    exit_path = production / "group_vars" / "exit.yml"
+    if not all_vars_path.is_file() or not entry_path.is_file():
+        fail("Для настройки холодного резерва нужен production inventory")
+    all_vars = load_yaml(all_vars_path)
+    entry_vars = load_yaml(entry_path)
+    exit_vars = load_yaml(exit_path) if exit_path.is_file() else {}
+    if enabled:
+        if not entry_vars.get("entry_standby_exit_enabled"):
+            fail(
+                "Холодный резерв работает только с резервным EXIT и включается вместе с "
+                "ним: kalimera-deploy --resume --enable-standby-exit"
+            )
+        if entry_vars.get("awg3_transit_enabled", False) or exit_vars.get("awg3_transit_enabled", False):
+            fail(
+                "Холодный резерв работает только с kernel-движком туннеля ENTRY-EXIT: на "
+                "userspace-движке keepalive шлёт и сам EXIT, и туннель не был бы закрыт."
+            )
+        for source in (all_vars, entry_vars, exit_vars):
+            for key in ("security_liveness_enabled", "entry_exit_path_diagnosis_enabled"):
+                if source.get(key) is False:
+                    fail(
+                        f"Холодному резерву нужна проверка адреса сервера, а в inventory задано "
+                        f"{key}: false. Она служит сердцебиением: уберите эту строку."
+                    )
+    if cold_standby_wanted(all_vars) == enabled:
+        print("Холодный резерв уже включён." if enabled else "Холодный резерв уже выключен.")
+        return False
+    if enabled:
+        del all_vars[COLD_STANDBY_KEY]
+    else:
+        all_vars[COLD_STANDBY_KEY] = False
+    yaml_write(all_vars_path, all_vars)
+    print(
+        "Production inventory обновлён: туннель до EXIT, который не несёт трафик, будет "
+        "закрыт между проверками."
+        if enabled
+        else "Production inventory обновлён: туннели до обоих EXIT будут работать постоянно."
+    )
+    return True
+
+
 FRONT_SITE_KEYS = (
     "front_site_enabled",
     "front_site_seed",
@@ -1253,6 +1330,8 @@ def front_site_title_problem(title: str) -> str:
         return "Название сайта не должно быть длиннее 60 символов"
     if re.search(r"[\x00-\x1f\x7f]", title):
         return "В названии сайта не должно быть управляющих символов"
+    if template_marker_problem(title):
+        return "В названии сайта не должно быть {{, {% или {#"
     return ""
 
 
@@ -1396,7 +1475,7 @@ def enable_front_profile(production: Path, vault_password: Path) -> bool:
     front_new_port = prompt_port("Новый управляемый SSH-порт FRONT сервера", 56777)
     if front_new_port < 1024:
         fail("Управляемый SSH-порт FRONT должен находиться в диапазоне 1024–65535")
-    front_password = getpass.getpass("Пароль SSH FRONT сервера (ввод скрыт): ")
+    front_password = prompt_secret("Пароль SSH FRONT сервера (ввод скрыт): ")
     if not front_password:
         fail("Начальный пароль SSH FRONT не может быть пустым")
 
@@ -1461,8 +1540,6 @@ def enable_front_profile(production: Path, vault_password: Path) -> bool:
         if entry_vars.get(key) != value:
             entry_vars[key] = value
             entry_changed = True
-    if entry_changed:
-        yaml_write(entry_path, entry_vars)
 
     front_vars = {
         "awg_node_role": "front",
@@ -1492,7 +1569,6 @@ def enable_front_profile(production: Path, vault_password: Path) -> bool:
         "front_certbot_email": front_certbot_email,
         **front_site,
     }
-    yaml_write(front_path, front_vars)
 
     ssh_private = Path.home() / ".ssh" / "awg-iac-production"
     ssh_public = Path(str(ssh_private) + ".pub")
@@ -1549,6 +1625,13 @@ def enable_front_profile(production: Path, vault_password: Path) -> bool:
     }
     if front_user != "root":
         front_host_vars["ansible_become_password"] = "{{ vault_front_become_password }}"
+    # Inventory меняется только теперь, когда ключ установлен и FRONT подтвердил
+    # адрес управляющего сеанса. Раньше entry.yml и front.yml писались до этого:
+    # после неверного пароля или недоступного сервера на ENTRY оставались
+    # backend FRONT и правило UFW для сервера, которого в каскаде нет.
+    if entry_changed:
+        yaml_write(entry_path, entry_vars)
+    yaml_write(front_path, front_vars)
     children["front"] = {"hosts": {"front-managed": front_host_vars}}
     yaml_write(hosts_path, hosts_document)
 
@@ -1777,7 +1860,7 @@ def ask_standby_exit_server(default_new_port: int, taken_addresses: set[str]) ->
     standby_new_port = prompt_port("Новый управляемый SSH-порт резервного EXIT", default_new_port)
     if standby_new_port < 1024:
         fail("Управляемый SSH-порт резервного EXIT должен находиться в диапазоне 1024–65535")
-    standby_password = getpass.getpass("Пароль SSH резервного EXIT (ввод скрыт): ")
+    standby_password = prompt_secret("Пароль SSH резервного EXIT (ввод скрыт): ")
     if not standby_password:
         fail("Начальный пароль SSH резервного EXIT не может быть пустым")
     return StandbyExitServer(
@@ -2117,6 +2200,13 @@ def disable_standby_exit(production: Path, vault_password: Path) -> bool:
         for key in entry_keys:
             del entry_vars[key]
         yaml_write(entry_path, entry_vars)
+    # Холодный резерв без резервного EXIT не имеет смысла, а на основном EXIT по
+    # этой переменной awg-health перестал бы ждать свежего рукопожатия.
+    if all_vars_path.is_file():
+        all_vars = load_yaml(all_vars_path)
+        if COLD_STANDBY_KEY in all_vars:
+            del all_vars[COLD_STANDBY_KEY]
+            yaml_write(all_vars_path, all_vars)
     update_production_vault(production, vault_password, remove=STANDBY_EXIT_VAULT_KEYS)
     ports = {
         int(standby.get(key) or 22) for key in ("ansible_port", "ssh_listen_port")
@@ -2267,6 +2357,15 @@ def enable_fallback_transport(
     if answers is None:
         ui_panel("ЗАПАСНОЙ ТРАНСПОРТ ТУННЕЛЯ ENTRY - EXIT", TRANSIT_TLS_PANEL, "cyan")
         port = prompt_port("TCP-порт запасного транспорта на EXIT", 443)
+        # Сторож транспорта на EXIT закрывает этот порт, пока работает прямой
+        # транспорт: совпадение с портом SSH отрезало бы ENTRY от управления EXIT.
+        ssh_ports = {
+            int(exit_hosts[host].get(key) or 0)
+            for host, _title in servers
+            for key in ("ansible_port", "ssh_listen_port", "security_previous_ssh_port")
+        }
+        if port in ssh_ports:
+            fail(f"TCP-порт {port} занят SSH на EXIT: выберите для запасного транспорта другой порт")
         for host, title in servers:
             address = str(exit_hosts[host].get("ansible_host", ""))
             name = prompt(f"Имя для {title} ({address})").strip().lower().rstrip(".")
@@ -2312,6 +2411,8 @@ class InstallResilience(NamedTuple):
     size_masking: bool
     dns_via_exit: bool
     loss_switch: bool
+    # Действует вместе с резервным EXIT, пока от него не отказались.
+    cold_standby: bool = True
 
 
 def ask_install_standby_exit(
@@ -2412,6 +2513,9 @@ def ask_install_resilience(
             "доменному имени с A-записью на адрес каждого EXIT.",
             "Без вопросов включаются маскировка размеров пакетов, зарубежный DNS через",
             "резолвер EXIT и уход с пути, который теряет пакеты.",
+            "Холодный резерв - туннель до сервера, который не несёт трафик, закрыт между",
+            "проверками: постоянного второго канала с адреса ENTRY нет. Действует вместе",
+            "с резервным EXIT; выключается командой --disable-cold-standby.",
             "Всё ставится этим же запуском. Отказаться можно от любой части: позже она",
             "включается командой kalimera-deploy --resume.",
         ],
@@ -2428,15 +2532,20 @@ def ask_install_resilience(
         )
     features = "маскировку размеров пакетов, зарубежный DNS через EXIT"
     if standby is not None:
-        features += " и уход с теряющего пути"
-    size_masking = dns_via_exit = True
+        features += ", уход с теряющего пути и холодный резерв"
+    size_masking = dns_via_exit = cold_standby = True
     loss_switch = standby is not None
     if not prompt_bool(f"Включить {features}", True):
         size_masking = prompt_bool("Маскировка размеров пакетов AmneziaWG", True)
         dns_via_exit = prompt_bool("Зарубежный DNS через резолвер EXIT", True)
         if standby is not None:
             loss_switch = prompt_bool("Уход с пути до EXIT, который теряет пакеты", True)
-    return InstallResilience(standby, transit_tls, size_masking, dns_via_exit, loss_switch)
+            cold_standby = prompt_bool(
+                "Холодный резерв: туннель до EXIT без трафика закрыт между проверками", True
+            )
+    return InstallResilience(
+        standby, transit_tls, size_masking, dns_via_exit, loss_switch, cold_standby
+    )
 
 
 def install_resilience_summary(resilience: InstallResilience) -> str:
@@ -2448,6 +2557,8 @@ def install_resilience_summary(resilience: InstallResilience) -> str:
             parts.append(f"запасной транспорт на TCP/{resilience.transit_tls.port}")
         if resilience.loss_switch:
             parts.append("уход с теряющего пути")
+        if resilience.cold_standby:
+            parts.append("холодный резерв")
     if resilience.size_masking:
         parts.append("маскировка размеров пакетов")
     if resilience.dns_via_exit:
@@ -2482,6 +2593,9 @@ def apply_install_resilience(
         )
         if resilience.loss_switch:
             set_loss_switch(inventory, True)
+        # Холодный резерв действует сам; записывается только отказ от него.
+        if not resilience.cold_standby:
+            set_cold_standby(inventory, False)
     if resilience.dns_via_exit:
         set_dns_via_exit(inventory, True)
 
@@ -2645,7 +2759,7 @@ def replace_exit(production: Path, vault_password: Path) -> bool:
     )
     if managed_port < 1024:
         fail("Управляемый SSH-порт нового EXIT должен находиться в диапазоне 1024–65535")
-    new_password = getpass.getpass("Пароль SSH нового EXIT (ввод скрыт): ")
+    new_password = prompt_secret("Пароль SSH нового EXIT (ввод скрыт): ")
     if not new_password:
         fail("Начальный пароль SSH нового EXIT не может быть пустым")
 
@@ -2653,6 +2767,12 @@ def replace_exit(production: Path, vault_password: Path) -> bool:
     # наблюдатель. Проверяется до любых изменений, чтобы запись можно было исправить.
     tls_enabled = bool(all_vars.get("transit_tls_enabled"))
     tls_name = ""
+    if tls_enabled and int(all_vars.get("transit_tls_port", 443)) in {new_port, managed_port}:
+        fail(
+            f"Порт SSH нового EXIT совпадает с TCP-портом запасного транспорта "
+            f"({all_vars.get('transit_tls_port', 443)}): сторож транспорта закрыл бы SSH. "
+            "Выберите другой управляемый SSH-порт."
+        )
     if tls_enabled:
         tls_name = prompt(
             f"Имя запасного транспорта для нового EXIT ({new_ipv4})",
@@ -2685,7 +2805,10 @@ def replace_exit(production: Path, vault_password: Path) -> bool:
     if same_address:
         # Переустановленный сервер предъявит новый ключ узла: прежняя запись о нём
         # не дала бы подключиться.
-        forget_ssh_host(new_ipv4, old_ports | {new_port, managed_port})
+        # Сервер могли записать и по имени: подключение ниже идёт по введённому
+        # адресу, и прежняя запись под именем остановила бы его так же.
+        for known_host in sorted({new_ipv4, new_host}):
+            forget_ssh_host(known_host, old_ports | {new_port, managed_port})
     new_password = bootstrap_key(
         new_host, new_user, new_port, new_password, ssh_public, "новый основной EXIT"
     )
@@ -2851,7 +2974,102 @@ def _read_front_users_over_ssh(host_vars: dict[str, object]) -> dict[str, object
         or not state["users"]
     ):
         fail("Реестр VLESS-пользователей старого FRONT не прошёл проверку")
-    return state
+    return checked_front_users_state(state)
+
+
+FRONT_USER_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$")
+
+
+def checked_front_users_state(state: dict[str, object]) -> dict[str, object]:
+    """Реестр пользователей FRONT, собранный заново из проверенных полей.
+
+    Ответ старого FRONT попадает в Vault, а Ansible вычисляет строки Vault как
+    шаблон. Заменяют обычно как раз сервер, которому перестали доверять, поэтому
+    от него берутся только имя, UUID и режим в том виде, в каком их принимает
+    сама команда vless-user; всё остальное отбрасывается.
+    """
+    users: list[dict[str, str]] = []
+    seen_names: set[str] = set()
+    seen_ids: set[str] = set()
+    for record in state.get("users") or []:
+        if not isinstance(record, dict):
+            fail("Реестр VLESS-пользователей старого FRONT повреждён")
+        name = record.get("name")
+        mode = record.get("mode")
+        if not isinstance(name, str) or not FRONT_USER_NAME_RE.fullmatch(name):
+            fail("Реестр VLESS-пользователей старого FRONT содержит некорректное имя")
+        try:
+            identifier = str(uuid.UUID(str(record.get("id"))))
+        except ValueError:
+            fail(f"Реестр VLESS-пользователей старого FRONT: некорректный UUID у {name}")
+        if mode not in ("direct", "cdn"):
+            fail(f"Реестр VLESS-пользователей старого FRONT: некорректный режим у {name}")
+        if name in seen_names or identifier in seen_ids:
+            fail("Реестр VLESS-пользователей старого FRONT содержит дубликат")
+        seen_names.add(name)
+        seen_ids.add(identifier)
+        users.append({"name": name, "id": identifier, "mode": str(mode)})
+    if not users:
+        fail("Реестр VLESS-пользователей старого FRONT пуст")
+    return {"schema": 1, "users": users}
+
+
+FRONT_VLESS_PAIR_VALUE_RE = re.compile(r"^[A-Za-z0-9._=-]{16,8192}$")
+FRONT_VLESS_PAIR_VAULT_KEY = "vault_front_vless_encryption_pair"
+
+
+def checked_front_vless_pair(decryption: str, encryption: str) -> dict[str, str] | None:
+    """Пара VLESS Encryption, если обе строки имеют ожидаемый вид; иначе None.
+
+    Значения попадают в Vault и на новый сервер. Набор символов - тот, которым
+    Xray записывает пару: в нём нет ни пробелов, ни фигурных скобок.
+    """
+    pair = {"decryption": decryption.strip(), "encryption": encryption.strip()}
+    if all(FRONT_VLESS_PAIR_VALUE_RE.fullmatch(value) for value in pair.values()):
+        return pair
+    return None
+
+
+def read_front_vless_encryption_pair(production: Path, vault_password: Path) -> dict[str, str] | None:
+    """Прочитать пару VLESS Encryption действующего FRONT перед его заменой.
+
+    Строка encryption из пары записана в каждом выданном VLESS-профиле. Новый
+    FRONT, который создал бы свою пару, перестал бы принимать все прежние
+    профили, в том числе идущие через CDN. None означает, что пару получить не
+    удалось: замена продолжается, но профили придётся выдать заново.
+    """
+    repo = Path(__file__).resolve().parents[2]
+    playbook = repo / "playbooks" / "read-front-vless-encryption.yml"
+    ansible_playbook = shutil.which("ansible-playbook")
+    if not ansible_playbook or not playbook.is_file():
+        return None
+    with tempfile.TemporaryDirectory(prefix="kalimera-front-pair-") as directory:
+        os.chmod(directory, 0o700)
+        try:
+            result = subprocess.run(
+                [
+                    ansible_playbook,
+                    "-i", str(production / "hosts.yml"),
+                    str(playbook),
+                    "--vault-password-file", str(vault_password),
+                    "-e", json.dumps({"front_vless_pair_output_dir": directory}),
+                ],
+                cwd=repo,
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=300,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        if result.returncode != 0:
+            return None
+        try:
+            decryption = (Path(directory) / "decryption").read_text(encoding="utf-8")
+            encryption = (Path(directory) / "encryption").read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            return None
+    return checked_front_vless_pair(decryption, encryption)
 
 
 def prepare_front_replacement(production: Path, vault_password: Path) -> bool:
@@ -2883,6 +3101,20 @@ def prepare_front_replacement(production: Path, vault_password: Path) -> bool:
         str(old_host_vars.get("ansible_host", "")), "Адрес действующего FRONT"
     )
     users_state = _read_front_users_over_ssh(old_host_vars)
+    vless_pair: dict[str, str] | None = None
+    if bool(front_vars.get("front_vless_encryption_enabled", True)):
+        vless_pair = read_front_vless_encryption_pair(production, vault_password)
+        if vless_pair:
+            print(
+                "Пара VLESS Encryption действующего FRONT прочитана: выданные "
+                "VLESS-профили продолжат работать на новом сервере."
+            )
+        else:
+            print(
+                "Пару VLESS Encryption действующего FRONT прочитать не удалось: новый "
+                "сервер создаст свою, и все VLESS-профили нужно будет выдать заново "
+                "(vless-user export ИМЯ)."
+            )
 
     ui_panel(
         "БЕЗОПАСНАЯ ЗАМЕНА FRONT",
@@ -2906,7 +3138,7 @@ def prepare_front_replacement(production: Path, vault_password: Path) -> bool:
     )
     if managed_port < 1024:
         fail("Управляемый SSH-порт FRONT должен быть не ниже 1024")
-    password = getpass.getpass("Пароль SSH нового FRONT (ввод скрыт): ")
+    password = prompt_secret("Пароль SSH нового FRONT (ввод скрыт): ")
     if not password:
         fail("Начальный пароль нового FRONT не может быть пустым")
     new_origin = prompt("Новый origin-домен (A-запись уже указывает на новый FRONT)")
@@ -2955,6 +3187,12 @@ def prepare_front_replacement(production: Path, vault_password: Path) -> bool:
     if not isinstance(vault_document, dict):
         fail("Production Vault должен содержать словарь переменных")
     vault_document["vault_front_vless_users"] = users_state
+    if vless_pair:
+        vault_document[FRONT_VLESS_PAIR_VAULT_KEY] = vless_pair
+    else:
+        # Пара прежней замены относится к другому серверу: с ней новый FRONT
+        # получил бы ключ, которого нет в выданных профилях.
+        vault_document.pop(FRONT_VLESS_PAIR_VAULT_KEY, None)
     if new_user != "root":
         vault_document["vault_front_become_password"] = password
     encrypted = vault_lib.encrypt(
@@ -3107,11 +3345,45 @@ def finish_front_replacement(production: Path) -> None:
         )
 
 
+# Ansible вычисляет как шаблон Jinja любое строковое значение inventory и Vault,
+# в котором есть такая последовательность: и то, что ввёл человек, и то, что
+# вернул сервер. Введённая строка с ней выполнилась бы на управляющем узле от
+# root, а настоящий пароль с ней ломал бы deploy непонятной ошибкой.
+TEMPLATE_MARKERS = ("{{", "{%", "{#")
+
+
+def template_marker_problem(value: object) -> str:
+    """Почему значение нельзя сохранить в inventory или Vault; пустая строка - можно."""
+    if isinstance(value, str) and any(marker in value for marker in TEMPLATE_MARKERS):
+        return (
+            "значение не может содержать {{, {% или {#: "
+            "Ansible принимает их за начало шаблона"
+        )
+    return ""
+
+
 def prompt(label: str, default: str | None = None) -> str:
     suffix = f" [{default}]" if default is not None else ""
     marker = styled("◆", "cyan")
-    value = input(f"{marker} {label}{styled(suffix, 'dim')}: ").strip()
-    return value or (default or "")
+    while True:
+        value = input(f"{marker} {label}{styled(suffix, 'dim')}: ").strip()
+        problem = template_marker_problem(value)
+        if not problem:
+            return value or (default or "")
+        print(f"Не подходит: {problem}.")
+
+
+def prompt_secret(label: str) -> str:
+    """Скрытый ввод значения, которое попадёт в Vault."""
+    while True:
+        value = getpass.getpass(label)
+        problem = template_marker_problem(value)
+        if not problem:
+            return value
+        print(
+            f"Не подходит: {problem}. Если это пароль сервера или прокси, "
+            "смените его и повторите ввод."
+        )
 
 
 def prompt_bool(label: str, default: bool = True) -> bool:
@@ -3437,6 +3709,30 @@ def split_runtime_secret(
     return shares
 
 
+def runtime_secrets_advertise_address(host_values: dict, host: str) -> str:
+    """Адрес, с которого сервер запрашивает доли ключа у остальных.
+
+    По нему остальные серверы ограничивают выдачу доли (from= в authorized_keys),
+    а sshd сверяет from= с адресом подключения, имён он не разрешает. Сервер,
+    записанный в inventory по имени, раньше получал сюда имя и после перезагрузки
+    не мог открыть хранилище секретов. Имя заменяется адресом; уже записанный
+    адрес не трогается.
+    """
+    candidate = str(host_values.get("ansible_host", host))
+    current = str(host_values.get("runtime_secrets_advertise_ipv4", ""))
+    for value in (candidate, current):
+        try:
+            return str(ipaddress.IPv4Address(value))
+        except ValueError:
+            continue
+    try:
+        return resolve_single_public_ipv4(candidate, f"Адрес сервера {host}")
+    except SystemExit:
+        # Имя сейчас не разрешается: значение остаётся прежним, deploy сообщит
+        # о недоступном сервере сам.
+        return current or candidate
+
+
 def ensure_runtime_secret_material(production: Path, vault_password: Path) -> bool:
     """Добавить 2-of-5 материал существующему inventory без вывода секретов."""
     vault_path = production / "group_vars" / "all" / "vault.yml"
@@ -3580,7 +3876,7 @@ def ensure_runtime_secret_material(production: Path, vault_password: Path) -> bo
             host_values["runtime_secrets_share_index"] = share_index
             changed = True
         if host in exit_hosts or host in front_hosts:
-            advertise_ipv4 = host_values.get("ansible_host", host)
+            advertise_ipv4 = runtime_secrets_advertise_address(host_values, host)
             if host_values.get("runtime_secrets_advertise_ipv4") != advertise_ipv4:
                 host_values["runtime_secrets_advertise_ipv4"] = advertise_ipv4
                 changed = True
@@ -3920,16 +4216,29 @@ MOBILE_SERVICE_NAME = "awg-quick@awg-mobile.service"
 
 # Рандомизация размера выключена: с ней mobile терял 5% пакетов, без неё 0%
 # (подробно - roles/awg3_mobile/defaults/main.yml).
+#
+# Верхние границы RekeyAfterTime и PersistentKeepalive равны значениям обычного
+# WireGuard (120 и 25): их сумма - наибольший возраст рукопожатия на
+# простаивающем соединении, и он должен оставаться меньше срока жизни ключа
+# обычного WireGuard (180). Подробно - в roles/awg3_mobile/defaults/main.yml.
 AWG3_MOBILE_FEATURE_DEFAULTS = {
     "content_padding_addition": "0",
-    "rekey_after_time": "120-180",
+    "rekey_after_time": "100-120",
     "rekey_timeout": "5-8",
     "reject_after_time": "180-240",
     "keepalive_timeout": "10-15",
     "max_handshake_attempts": "18-24",
-    "persistent_keepalive": "22-30",
+    "persistent_keepalive": "20-25",
     "random_trailers": False,
     "disable_cookies": False,
+}
+
+# Значения этих же полей, которые получали установки до исправления. Обычный
+# --resume заменяет в inventory только их: значение, заданное владельцем
+# вручную, остаётся.
+AWG3_MOBILE_FORMER_TIMERS = {
+    "awg3_mobile_rekey_after_time": ("120-180", "rekey_after_time"),
+    "awg3_mobile_persistent_keepalive": ("22-30", "persistent_keepalive"),
 }
 
 AWG_QUIC_INITIAL_SIZE = 1200
@@ -4438,7 +4747,15 @@ def set_size_masking(production: Path, enabled: bool) -> bool:
     all_vars, entry_vars, exit_vars = load_yaml(all_path), load_yaml(entry_path), load_yaml(exit_path)
     hosts_document = load_yaml(hosts_path)
     has_mobile = isinstance(entry_vars.get("entry_mobile_awg_obfuscation"), dict)
-    mobile_in_use = has_mobile and bool(entry_vars.get("entry_mobile_client_enabled", False))
+    # entry_mobile_client_enabled - признак времени установки: после передачи
+    # первого клиента команде vpn-user он сброшен, хотя клиенты у профиля есть.
+    # Предупреждение о перевыпуске поэтому зависит от наличия профиля, а не от
+    # этого признака: лишняя строка безвредна, пропущенная оставляет клиентов
+    # без связи без объяснения.
+    mobile_in_use = has_mobile and bool(
+        entry_vars.get("entry_mobile_client_enabled", False)
+        or entry_vars.get("entry_mobile_client_available", False)
+    )
     state = size_masking_state(production)
     active = state["transit"] and (state["mobile"] or not has_mobile)
     if enabled and active:
@@ -4731,8 +5048,20 @@ def secure_write(path: Path, data: bytes, mode: int = 0o600) -> None:
 
 
 def yaml_write(path: Path, value: object) -> None:
+    """Записать YAML целиком либо оставить прежний файл.
+
+    Запись поверх файла сначала обрезает его: при нехватке места или прерывании
+    inventory оставался обрезанным и читался без ошибки, уже с другими
+    значениями. Новый файл пишется рядом и заменяет прежний одним переименованием.
+    """
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(yaml.safe_dump(value, sort_keys=False), encoding="utf-8")
+    data = yaml.safe_dump(value, sort_keys=False).encode("utf-8")
+    temporary = path.with_name(f".{path.name}.{secrets.token_hex(8)}.tmp")
+    try:
+        secure_write(temporary, data)
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
     path.chmod(0o600)
 
 
@@ -4881,9 +5210,17 @@ def prepare_component_update(repo: Path, production: Path) -> None:
     # H1-H4/I1-I5 - см. awg3_transit_obfuscation()) и записывается
     # одинаково на ENTRY и EXIT, иначе стороны разойдутся и handshake
     # перестанет собираться.
-    transit_obfuscation = awg3_transit_obfuscation()
+    #
+    # На kernel-движке (он стоит по умолчанию) ENTRY строит канал из
+    # entry_awg1_obfuscation, а EXIT - из exit_awg_obfuscation. Раньше второй
+    # ключ здесь не менялся: после обновления S1-S4/H1-H4 сторон расходились,
+    # рукопожатие не собиралось, и обновление каждый раз откатывалось.
+    # S4 и вид I1 остаются прежними (standby_transit_profile): S4 входит в
+    # расчёт MTU каскада, и на него же опирается профиль резервного EXIT.
+    transit_obfuscation = standby_transit_profile(entry_variables.get("entry_awg1_obfuscation"))
     entry_variables["awg3_transit_obfuscation"] = transit_obfuscation
     exit_variables["awg3_transit_obfuscation"] = transit_obfuscation
+    exit_variables["exit_awg_obfuscation"] = transit_obfuscation
     # Остальные четыре профиля обфускации (общий/Keenetic 5.1.x, запасной
     # awg1 - тот же transit_obfuscation, что и выше, используется только
     # когда userspace AWG3+ выключен, легаси-Keenetic до 5.1, mobile/AWG3+)
@@ -5246,7 +5583,7 @@ def bootstrap_key(
                 f"{server_label} отклонил подключение. Проверьте текущий SSH-порт, "
                 "пользователя и разрешение входа по паролю."
             )
-            candidate = getpass.getpass(
+            candidate = prompt_secret(
                 f"Повторите пароль SSH {server_label} (ввод скрыт): "
             )
             if not candidate:
@@ -5269,6 +5606,10 @@ def install_local_key(user: str, public_key: Path) -> None:
     existing = authorized.read_text(encoding="utf-8") if authorized.exists() else ""
     if line not in existing.splitlines():
         with authorized.open("a", encoding="utf-8") as handle:
+            # Файл без перевода строки в конце: ключ склеился бы с последним
+            # ключом, и не работал бы ни тот, ни другой.
+            if existing and not existing.endswith("\n"):
+                handle.write("\n")
             handle.write(line + "\n")
     os.chown(ssh_dir, account.pw_uid, account.pw_gid)
     os.chown(authorized, account.pw_uid, account.pw_gid)
@@ -5677,6 +6018,18 @@ def show_deployment_summary(production: Path) -> None:
             "включён" if entry_vars.get(LOSS_SWITCH_KEY) else "нет · --enable-loss-switch",
         ),
         (
+            "Холодный резерв",
+            (
+                "только kernel-движок туннеля ENTRY-EXIT"
+                if entry_vars.get("awg3_transit_enabled", False)
+                else "туннель до EXIT без трафика закрыт между проверками"
+                if cold_standby_wanted(all_vars)
+                else "выключен · --enable-cold-standby"
+            )
+            if isinstance(standby_node, dict)
+            else "нет · действует вместе с резервным EXIT",
+        ),
+        (
             "Маскировка размеров",
             "канал ENTRY–EXIT и mobile/AWG3+"
             if masking["transit"] and masking["mobile"]
@@ -5903,8 +6256,24 @@ def start_deploy_progress(stages: list[str], state_root: Path, hosts_path: Path)
         DEPLOY_PROGRESS = deploy_progress.DeployProgress(
             stages, state_root / deploy_progress.PROFILE_NAME, groups=groups
         )
+        # Между шагами строка остаётся закреплённой. Если установщик завершится
+        # в это время (ошибка, Ctrl+C), терминал не должен остаться с урезанной
+        # областью прокрутки.
+        atexit.register(release_progress_footer)
     except (OSError, AttributeError, TypeError, ValueError, yaml.YAMLError):
         DEPLOY_PROGRESS = None
+
+
+def _raise_keyboard_interrupt(_number: int, _frame: object) -> None:
+    raise KeyboardInterrupt
+
+
+def release_progress_footer() -> None:
+    """Вернуть терминалу обычную прокрутку при любом выходе из установщика."""
+    tracker = DEPLOY_PROGRESS
+    if tracker is not None and tracker.footer_held:
+        tracker.footer_held = False
+        deploy_progress.reset_terminal(sys.stdout)
 
 
 def finish_deploy_progress() -> None:
@@ -5912,6 +6281,9 @@ def finish_deploy_progress() -> None:
     global DEPLOY_PROGRESS
     tracker, DEPLOY_PROGRESS = DEPLOY_PROGRESS, None
     if tracker is not None and tracker.active and tracker.runs:
+        # Строка могла остаться закреплённой после шага, за которым по плану шёл
+        # ещё один: итог печатается уже в обычный терминал.
+        deploy_progress.reset_terminal(sys.stdout)
         print(tracker.summary())
 
 
@@ -5926,16 +6298,23 @@ def run_playbook(argv: list[str], kind: str) -> None:
         run(argv)
         return
     started = time.monotonic()
+    finished = False
     try:
         run(argv, env=tracker.environment(dict(os.environ), kind))
+        finished = True
     except SystemExit:
         tracker.end(time.monotonic() - started, ok=False)
         raise
     finally:
-        # Строку о ходе плагин закрепляет внизу терминала и сам же снимает. Запуск,
-        # прерванный до этого, оставил бы терминал с урезанной областью прокрутки.
-        deploy_progress.reset_terminal(sys.stdout)
-    tracker.end(time.monotonic() - started)
+        if finished:
+            tracker.end(time.monotonic() - started)
+        # Строку о ходе плагин закрепляет внизу терминала. После успешного шага,
+        # за которым идёт следующий, она остаётся на месте: иначе на каждой смене
+        # шага строка пропадала бы. После последнего шага, ошибки или прерванного
+        # запуска терминал возвращается к обычной прокрутке.
+        if not (finished and tracker.footer_held):
+            tracker.footer_held = False
+            deploy_progress.reset_terminal(sys.stdout)
 
 
 def ansible(
@@ -6794,6 +7173,10 @@ def decide_auto_reboot(
     ]
     if blockers:
         return AutoRebootDecision("deferred", "; ".join(blockers), needed)
+    # Пустой отчёт - не «ошибок нет»: cascade-check не ответил или упал до
+    # вывода. Перезагружать серверы, не зная состояния каскада, нельзя.
+    if not cascade_rows:
+        return AutoRebootDecision("deferred", "отчёт cascade-check не получен", needed)
     failures = cascade_failures(cascade_rows)
     if failures:
         return AutoRebootDecision(
@@ -7475,6 +7858,21 @@ def main() -> None:
         help="при --resume менять путь до EXIT, только когда он перестал отвечать",
     )
     parser.add_argument(
+        "--enable-cold-standby",
+        action="store_true",
+        help=(
+            "при --resume снова включить холодный резерв после --disable-cold-standby: "
+            "туннель до EXIT, который не несёт трафик, закрыт, о сервере сообщает "
+            "сердцебиение, туннель проверяется раз в несколько часов в случайное время. "
+            "С резервным EXIT режим действует сам"
+        ),
+    )
+    parser.add_argument(
+        "--disable-cold-standby",
+        action="store_true",
+        help="при --resume выключить холодный резерв: туннели до обоих EXIT открыты постоянно",
+    )
+    parser.add_argument(
         "--enable-size-masking",
         action="store_true",
         help=(
@@ -7673,6 +8071,8 @@ def main() -> None:
             ("--disable-dns-via-exit", args.disable_dns_via_exit),
             ("--enable-loss-switch", args.enable_loss_switch),
             ("--disable-loss-switch", args.disable_loss_switch),
+            ("--enable-cold-standby", args.enable_cold_standby),
+            ("--disable-cold-standby", args.disable_cold_standby),
         )
         if value
     ]
@@ -7682,6 +8082,8 @@ def main() -> None:
         parser.error("--enable-dns-via-exit и --disable-dns-via-exit нельзя указывать вместе")
     if args.enable_loss_switch and args.disable_loss_switch:
         parser.error("--enable-loss-switch и --disable-loss-switch нельзя указывать вместе")
+    if args.enable_cold_standby and args.disable_cold_standby:
+        parser.error("--enable-cold-standby и --disable-cold-standby нельзя указывать вместе")
     if args.enable_ru_proxy and args.disable_ru_proxy:
         parser.error("--enable-ru-proxy и --disable-ru-proxy нельзя указывать вместе")
     if args.enable_telegram and args.disable_telegram:
@@ -7829,7 +8231,10 @@ def main() -> None:
             f"kalimera-deploy --resume {exclusive_flags[0]}"
         )
     if any(service_commands) and not (production / "hosts.yml").is_file():
-        fail("Не найден production inventory; сначала выполните установку")
+        fail(
+            "Не найден production inventory: установка не дошла до его создания. "
+            "Запустите её заново без --resume: ./deploy"
+        )
     if args.maintenance_show:
         print(f"Время ночного обслуживания: {maintenance_show(production)}")
         return
@@ -8002,6 +8407,10 @@ def main() -> None:
             set_loss_switch(production, True)
         if args.disable_loss_switch:
             set_loss_switch(production, False)
+        if args.enable_cold_standby:
+            set_cold_standby(production, True)
+        if args.disable_cold_standby:
+            set_cold_standby(production, False)
         update_saved_client_configs_cps(state_root / "clients")
         signature_entry_path = production / "group_vars" / "entry.yml"
         if signature_entry_path.is_file():
@@ -8081,6 +8490,12 @@ def main() -> None:
         if awg_package_lock.is_file() and not package_update:
             pin_resolved_awg_packages(all_vars_path, awg_package_lock)
         component_backup: dict[Path, bytes | None] = {}
+        # Обрыв SSH присылает SIGHUP, остановка - SIGTERM: без обработчика процесс
+        # завершился бы молча, не вернув inventory. Оба сигнала идут тем же путём,
+        # что Ctrl+C.
+        for interrupting in (signal.SIGHUP, signal.SIGTERM):
+            with contextlib.suppress(OSError, ValueError):
+                signal.signal(interrupting, _raise_keyboard_interrupt)
         if package_update:
             entry_vars_path = production / "group_vars" / "entry.yml"
             exit_vars_path = production / "group_vars" / "exit.yml"
@@ -8186,6 +8601,22 @@ def main() -> None:
                         "повторно разрешён на ENTRY"
                     )
                 finish_front_replacement(production)
+        except KeyboardInterrupt:
+            # Ctrl+C или обрыв SSH посреди транзакционного обновления. Откат на
+            # серверах здесь не запускается: связи с оператором может уже не быть.
+            # Но inventory возвращается к прежним версиям: иначе новая версия
+            # осталась бы записанной без проверки, а повтор команды отвечал бы
+            # «уже обновлено».
+            if transactional:
+                for path, content in component_backup.items():
+                    restore_file(path, content)
+                with contextlib.suppress(OSError, ValueError):
+                    print(
+                        "\nОбновление прервано. Прежние версии возвращены в inventory; "
+                        "серверы могли остаться обновлёнными частично. Чтобы привести "
+                        "их к прежнему состоянию, выполните: kalimera-deploy --resume"
+                    )
+            raise
         except SystemExit as update_error:
             if not transactional:
                 raise
@@ -8385,6 +8816,8 @@ def main() -> None:
             or args.disable_dns_via_exit
             or args.enable_loss_switch
             or args.disable_loss_switch
+            or args.enable_cold_standby
+            or args.disable_cold_standby
         ):
             # Итог называет то, что изменилось: общее "повторно применена" не говорило,
             # включилась ли функция.
@@ -8398,6 +8831,18 @@ def main() -> None:
                 print(
                     "Уход с теряющего пути выключен, каскад проверен. Путь до EXIT меняется, "
                     "только когда перестал отвечать."
+                )
+            if args.enable_cold_standby:
+                print(
+                    "Холодный резерв включён, каскад проверен. Туннель до EXIT, который не "
+                    "несёт трафик, закрыт: о сервере сообщает сердцебиение, туннель "
+                    "проверяется раз в несколько часов в случайное время. Состояние: "
+                    "exit-path status; проверить туннель сейчас: exit-path check."
+                )
+            if args.disable_cold_standby:
+                print(
+                    "Холодный резерв выключен, каскад проверен. Туннели до обоих EXIT снова "
+                    "работают постоянно."
                 )
             if args.enable_dns_via_exit:
                 print(
@@ -8546,10 +8991,10 @@ def main() -> None:
     )
     entry_password = ""
     if not local_entry:
-        entry_password = getpass.getpass("Пароль SSH ENTRY сервера (ввод скрыт): ")
-    exit_password = getpass.getpass("Пароль SSH EXIT сервера (ввод скрыт): ")
+        entry_password = prompt_secret("Пароль SSH ENTRY сервера (ввод скрыт): ")
+    exit_password = prompt_secret("Пароль SSH EXIT сервера (ввод скрыт): ")
     front_password = (
-        getpass.getpass("Пароль SSH FRONT сервера (ввод скрыт): ")
+        prompt_secret("Пароль SSH FRONT сервера (ввод скрыт): ")
         if front_enabled
         else ""
     )
@@ -8600,13 +9045,24 @@ def main() -> None:
     if proxy_enabled:
         proxy_host = prompt(
             "Адрес SOCKS5-прокси", "proxy.soax.com" if proxy_choice == "2" else None
-        )
+        ).strip()
+        # Те же проверки, что у --enable-ru-proxy: пустой или ошибочный адрес
+        # раньше принимался, и российский трафик молча шёл мимо прокси.
+        if not _PROXY_HOST_RE.fullmatch(proxy_host):
+            fail("Адрес SOCKS5-прокси должен быть доменным именем или IPv4-адресом")
         proxy_port = prompt_port("Порт SOCKS5-прокси", 1337 if proxy_choice == "2" else 1080)
-        proxy_username = getpass.getpass("Имя пользователя SOCKS5, если требуется (ввод скрыт): ")
-        proxy_password = getpass.getpass("Пароль SOCKS5, если требуется (ввод скрыт): ")
+        proxy_username = prompt_secret("Имя пользователя SOCKS5, если требуется (ввод скрыт): ")
+        proxy_password = prompt_secret("Пароль SOCKS5, если требуется (ввод скрыт): ")
         if bool(proxy_username) != bool(proxy_password):
             fail("Имя пользователя и пароль SOCKS5 должны быть указаны вместе либо оба оставлены пустыми")
-        expected_proxy_ip = prompt("Ожидаемый внешний IPv4 прокси; пусто - определить автоматически", "")
+        expected_proxy_ip = prompt(
+            "Ожидаемый внешний IPv4 прокси; пусто - определить автоматически", ""
+        ).strip()
+        if expected_proxy_ip:
+            try:
+                expected_proxy_ip = str(ipaddress.IPv4Address(expected_proxy_ip))
+            except ValueError:
+                fail("Ожидаемый внешний адрес прокси должен быть IPv4-адресом")
         proxy_scope = prompt_proxy_scope("all")
 
     reality_fallback_enabled = front_enabled
@@ -8795,8 +9251,13 @@ def main() -> None:
         "Конфигурация будет создана автоматически и сохранена с правами 0600.",
     )
     client_name = prompt("Имя первого VPN-пользователя", "vpn-user")
-    if not client_name or not all(character.isalnum() or character in "-_" for character in client_name):
-        fail("Имя VPN-пользователя может содержать только буквы, цифры, дефис и подчёркивание")
+    # Тот же образец, что у команды vpn-user: isalnum() пропускал кириллицу, а
+    # запись клиента с таким именем получалась пустой и ломала каждый deploy.
+    if not _CLIENT_NAME_RE.fullmatch(client_name):
+        fail(
+            "Имя VPN-пользователя может содержать только латинские буквы, цифры, "
+            "дефис и подчёркивание"
+        )
     ui_panel(
         "ПРОФИЛЬ МАСКИРОВКИ",
         [

@@ -15,6 +15,10 @@ readonly entry_exit_iface={{ (entry_exit_interface | default('')) | quote }}
 # самом резервном EXIT - признак, по которому его строки связи отличаются от основного.
 readonly entry_standby_iface={{ ((entry_standby_exit_interface | default('awg4')) if (entry_standby_exit_enabled | default(false) | bool) else '') | quote }}
 readonly exit_title={{ ('резервного EXIT' if (exit_standby | default(false) | bool) else 'EXIT') | quote }}
+# Холодный резерв: туннель пути, который не несёт трафик, закрыт между
+# проверками. Перед проверками туннелей его открывает переключатель путей; пусто,
+# если режим выключен.
+readonly cold_path_opener={{ ((entry_exit_path_script_path | default('/usr/local/sbin/kalimera-exit-path')) if ((entry_standby_exit_enabled | default(false) | bool) and (entry_exit_path_cold_standby | default(true) | bool) and (entry_exit_path_diagnosis_enabled | default(true) | bool) and (security_liveness_enabled | default(true) | bool) and not (awg3_transit_enabled | default(false) | bool)) else '') | quote }}
 readonly ru_proxy_enabled={{ 'true' if (entry_ru_proxy_enabled | default(false) | bool) else 'false' }}
 readonly ru_dot_active={{ 'true' if (entry_dns_ru_dot_active | default(false) | bool) else 'false' }}
 readonly ru_proxy_selected={{ 'true' if ((entry_ru_proxy_enabled | default(false) | bool) and (entry_ru_proxy_scope | default('all')) == 'selected') else 'false' }}
@@ -452,7 +456,7 @@ check_tunnel() {
         fi
     done
     if (( ok == 0 )); then
-        emit LINK FAIL "туннель $pair: TCP через туннель" 'ни одного подключения за 10 с' 'проверьте handshake туннеля: awg-health --strict; затем на ENTRY: kalimera-deploy --resume'
+        emit LINK "$link_fail_status" "туннель $pair: TCP через туннель" 'ни одного подключения за 10 с' 'проверьте handshake туннеля: awg-health --strict; затем на ENTRY: kalimera-deploy --resume'
         return 0
     fi
     avg=$((sum / ok))
@@ -467,6 +471,11 @@ check_tunnel() {
     fi
 }
 
+# Статус строки связи, которая не прошла. Для резервного EXIT это WARN: трафик
+# идёт через основной путь, работа каскада не нарушена, как и сказано в
+# документации. Раньше такая строка давала FAIL и итог «работа каскада нарушена».
+link_fail_status=FAIL
+
 # HTTPS-проверка: $1 - сегмент, $2 - проверка, $3 - интерфейс (пусто - прямой
 # маршрут узла), $4 - адрес, $5 - рекомендация при ошибке. Время - до ответа.
 report_http() {
@@ -480,10 +489,10 @@ report_http() {
         ms="$(awk -v t="$secs" 'BEGIN { printf "%d", t * 1000 }')"
         case "$code" in
             2??|3??) emit "$seg" OK "$label" "HTTP $code за $secs с" '' "$ms" ;;
-            *) emit "$seg" FAIL "$label" "HTTP $code" "$hint" "$ms" ;;
+            *) emit "$seg" "$link_fail_status" "$label" "HTTP $code" "$hint" "$ms" ;;
         esac
     else
-        emit "$seg" FAIL "$label" 'нет ответа за 10 с' "$hint"
+        emit "$seg" "$link_fail_status" "$label" 'нет ответа за 10 с' "$hint"
     fi
 }
 
@@ -538,11 +547,19 @@ main() {
             check_controller_backup
             check_ru_proxy
             check_dns
+            # Холодный резерв: туннель отдыхающего пути открывается на время
+            # проверок ниже. Команда ждёт его ответа; если путь не отвечает,
+            # это покажут сами проверки туннеля.
+            if [[ -n "$cold_path_opener" && -x "$cold_path_opener" ]]; then
+                "$cold_path_opener" check --hold 180 >/dev/null 2>&1 || true
+            fi
             check_tunnel
             report_http LINK 'выход через EXIT: example.com' "$entry_exit_iface" https://example.com/ 'туннель и NAT EXIT: awg-health --strict на ENTRY и EXIT'
             if [[ -n "$entry_standby_iface" ]]; then
+                link_fail_status=WARN
                 check_tunnel "$entry_standby_iface" 'ENTRY–EXIT резервный' 'резервного EXIT' 'ENTRY → EXIT резервный: SSH'
                 report_http LINK 'выход через EXIT резервный: example.com' "$entry_standby_iface" https://example.com/ 'туннель и NAT резервного EXIT: awg-health --strict на ENTRY и на резервном EXIT'
+                link_fail_status=FAIL
             fi
             report_http LINK 'выход напрямую с ENTRY: yandex.ru' '' https://yandex.ru/ 'проверьте WAN ENTRY и DNS: dns-status'
             ;;

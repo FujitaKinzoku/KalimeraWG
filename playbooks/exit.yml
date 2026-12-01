@@ -17,6 +17,9 @@
     - name: Остановка ранее запущенного Fail2Ban на время перехода SSH
       ansible.builtin.systemd_service:
         name: fail2ban.service
+        # Без enabled: false служба возвращалась после перезагрузки, хотя
+        # выключена настройкой. Роль fail2ban включает её снова сама.
+        enabled: false
         state: stopped
       when:
         - not (awg_enable_fail2ban | default(true) | bool)

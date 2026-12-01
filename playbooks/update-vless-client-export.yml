@@ -52,3 +52,17 @@
     - name: Установка проверки VLESS Encryption на FRONT
       ansible.builtin.include_role:
         name: health
+
+    # Роль health только что перезаписала awg-health. Манифест целостности и
+    # строгая проверка выше относились к прежней версии: без повтора server-audit
+    # показывал бы ошибку целостности до следующего полного deploy.
+    - name: Обновление контрольных сумм после установки проверки
+      ansible.builtin.command:
+        argv: [/usr/local/sbin/awg-managed-integrity, seal]
+      changed_when: false
+      no_log: true
+
+    - name: Строгая проверка FRONT установленной версией проверки
+      ansible.builtin.command:
+        argv: [/usr/local/sbin/awg-health, --strict]
+      changed_when: false

@@ -126,6 +126,13 @@ class InteractiveDeployTests(unittest.TestCase):
                 mock.patch.object(
                     MODULE, "_read_front_users_over_ssh", return_value=users
                 ),
+                # Пара VLESS Encryption действующего FRONT: без неё новый сервер
+                # создал бы свою, и выданные профили перестали бы работать.
+                mock.patch.object(
+                    MODULE,
+                    "read_front_vless_encryption_pair",
+                    return_value={"decryption": "fixture-decryption-0001", "encryption": "fixture-encryption-0001"},
+                ),
                 mock.patch.object(
                     MODULE,
                     "prompt",
@@ -169,6 +176,10 @@ class InteractiveDeployTests(unittest.TestCase):
 
             decrypted = yaml.safe_load(vault.decrypt(vault_path.read_bytes()))
             self.assertEqual(decrypted["vault_front_vless_users"], users)
+            self.assertEqual(
+                decrypted["vault_front_vless_encryption_pair"],
+                {"decryption": "fixture-decryption-0001", "encryption": "fixture-encryption-0001"},
+            )
             marker = json.loads(
                 (replacement_root / "current.json").read_text(encoding="utf-8")
             )
@@ -2403,12 +2414,12 @@ class InteractiveDeployTests(unittest.TestCase):
             },
             {
                 "awg3_content_padding_addition": "0",
-                "awg3_rekey_after_time": "120-180",
+                "awg3_rekey_after_time": "100-120",
                 "awg3_rekey_timeout": "5-8",
                 "awg3_reject_after_time": "180-240",
                 "awg3_keepalive_timeout": "10-15",
                 "awg3_max_handshake_attempts": "18-24",
-                "awg3_persistent_keepalive": "22-30",
+                "awg3_persistent_keepalive": "20-25",
             },
         )
 

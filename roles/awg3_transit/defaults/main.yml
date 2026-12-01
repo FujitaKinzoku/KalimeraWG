@@ -48,11 +48,22 @@ awg3_transit_mtu: 1280
 # значениями на обеих сторонах и только потом включает поля. Механизм и
 # измерение - в docs/awg3.md, раздел "Маскировка размеров пакетов".
 awg3_content_padding_addition: "0"
-awg3_rekey_after_time: "120-180"
+# Те же таймеры, что у профиля mobile/AWG3+ (roles/awg3_mobile/defaults). Ключ
+# обновляет первый пакет, отправленный после RekeyAfterTime, поэтому возраст
+# рукопожатия доходит до суммы верхних границ RekeyAfterTime и keepalive. У
+# обычного WireGuard это 120 + 25 = 145 секунд при сроке жизни ключа 180.
+# Прежние 120-180 могли не оставить запаса между обновлением ключа и его
+# отказом (RejectAfterTime от 180), а возраст рукопожатия мог дойти до 180-205
+# секунд - больше порога, по которому awg-health считает рукопожатие свежим.
+# Верхние границы поэтому равны значениям WireGuard, разброс идёт только вниз.
+# Каждая сторона применяет таймеры сама.
+# На kernel-движке keepalive канала - число 25 (entry_exit_persistent_keepalive),
+# верхняя граница того же диапазона; диапазоном он задаётся на userspace-движке.
+awg3_rekey_after_time: "100-120"
 awg3_rekey_timeout: "5-8"
 awg3_reject_after_time: "180-240"
 awg3_keepalive_timeout: "10-15"
 awg3_max_handshake_attempts: "18-24"
-awg3_persistent_keepalive: "22-30"
+awg3_persistent_keepalive: "20-25"
 awg3_random_trailers: false
 awg3_disable_cookies: false

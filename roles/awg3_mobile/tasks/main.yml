@@ -13,6 +13,15 @@
   changed_when: false
   failed_when: false
 
+# Автозапуск показывает намерение владельца: awg-mobile off его снимает, а сбой
+# службы или неудачный запуск в прошлом deploy - нет.
+- name: Проверка автозапуска службы mobile AWG 3.1
+  ansible.builtin.command:
+    argv: [/usr/bin/systemctl, is-enabled, --quiet, "{{ awg3_mobile_service_name }}"]
+  register: awg3_mobile_enabled_before
+  changed_when: false
+  failed_when: false
+
 - name: Проверка параметров mobile AWG 3.1
   ansible.builtin.assert:
     quiet: true
@@ -164,11 +173,16 @@
     - /etc/amnezia/amneziawg-v3/{{ entry_mobile_client_interface }}.conf
   notify: Перечитать systemd после удаления userspace mobile
 
+# Решение принимается по намерению, а не только по состоянию в эту минуту.
+# Раньше служба, которая в момент deploy не работала (сбой, неудачный запуск в
+# прошлом deploy), получала enabled: false и stopped: mobile выключался до
+# ручного awg-mobile on, хотя клиенты у профиля были.
 - name: Выбор состояния mobile AWG 3.1
   ansible.builtin.set_fact:
     awg3_mobile_should_start: >-
       {{ entry_mobile_client_enabled | bool or
          awg3_mobile_active_before.rc == 0 or
+         awg3_mobile_enabled_before.rc == 0 or
          awg3_mobile_userspace_active.rc == 0 }}
   when: awg3_mobile_enabled | bool
 

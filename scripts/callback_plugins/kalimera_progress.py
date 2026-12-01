@@ -107,6 +107,8 @@ class CallbackModule(CallbackBase):
         self.floor = int(_number(deploy_progress.ENV_FLOOR))
         self.interval = max(1.0, _number(deploy_progress.ENV_INTERVAL, deploy_progress.LINE_INTERVAL_SECONDS))
         self.footer: deploy_progress.Footer | None = None
+        self.hold = os.environ.get(deploy_progress.ENV_HOLD, "") == "1"
+        self.held = os.environ.get(deploy_progress.ENV_HELD, "") == "1"
         profile = os.environ.get(deploy_progress.ENV_PROFILE, "")
         self.profile_path = Path(profile) if profile else None
         self.groups = {name for name in os.environ.get(deploy_progress.ENV_GROUPS, "").split(",") if name}
@@ -146,7 +148,7 @@ class CallbackModule(CallbackBase):
         if not deploy_progress.terminal_supports_footer(sys.stdout):
             return
         footer = deploy_progress.Footer(sys.stdout, self._display._lock, color=not C.ANSIBLE_NOCOLOR)
-        if not footer.open():
+        if not footer.open(held=self.held):
             return
         self.footer = footer
         # Запуск, прерванный до итогов (Ctrl+C), не должен оставить терминал с
@@ -198,9 +200,16 @@ class CallbackModule(CallbackBase):
         with self.lock:
             self.timeline.finish(now)
             durations = dict(self.timeline.durations)
+            final = self._estimate(now)
         footer, self.footer = self.footer, None
         if footer is not None:
-            footer.close()
+            if self.hold and not failed:
+                # Впереди следующий шаг: строка остаётся на экране с итогом этого
+                # шага, а не пропадает на время запуска следующего ansible-playbook.
+                footer.draw(lambda columns: deploy_progress.footer_text(self.label, final, columns))
+                footer.detach()
+            else:
+                footer.close()
         if failed:
             return
         deploy_progress.save_stage(self.profile_path, self.kind, now - self.started, durations)

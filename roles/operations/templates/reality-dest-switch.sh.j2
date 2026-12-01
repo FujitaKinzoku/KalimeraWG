@@ -49,6 +49,10 @@ reality_in_present() {
 validate_domain() {
     local value="$1" label
     local -a labels=()
+    # read ниже читает одну строку: без этой проверки всё после перевода строки
+    # осталось бы непроверенным и попало бы в конфигурацию. Пустое имя тоже
+    # не годится: без имени сертификат сервера не проверяется.
+    [[ "$value" =~ ^[A-Za-z0-9.-]+$ ]] || return 1
     [[ "$(printf '%s' "$value" | wc -c)" -le 253 ]] || return 1
     [[ "$value" != .* && "$value" != *. && "$value" != *..* ]] || return 1
     IFS=. read -ra labels <<<"$value"

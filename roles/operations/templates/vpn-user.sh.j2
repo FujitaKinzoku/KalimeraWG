@@ -180,6 +180,8 @@ inventory_has_user() {
 # Но выдаётся конфиг всегда с пакетами текущего профиля сервера: после смены I1
 # (kalimera-deploy --resume --enable-dns-signature) достаточно выдать конфиг
 # заново, ключи и адрес клиента остаются прежними.
+# У mobile/AWG3+ так же выдаются текущие таймеры: каждая сторона применяет их
+# сама, поэтому прежний конфиг работает, а новый получает исправленные значения.
 current_signature() {
     case "$1" in
         standard)
@@ -199,6 +201,12 @@ I2 = {{ entry_mobile_awg_obfuscation.i2 }}
 I3 = {{ entry_mobile_awg_obfuscation.i3 }}
 I4 = {{ entry_mobile_awg_obfuscation.i4 }}
 I5 = {{ entry_mobile_awg_obfuscation.i5 }}
+RekeyAfterTime = {{ awg3_mobile_rekey_after_time }}
+RekeyTimeout = {{ awg3_mobile_rekey_timeout }}
+RejectAfterTime = {{ awg3_mobile_reject_after_time }}
+KeepaliveTimeout = {{ awg3_mobile_keepalive_timeout }}
+MaxHandshakeAttempts = {{ awg3_mobile_max_handshake_attempts }}
+PersistentKeepalive = {{ awg3_mobile_persistent_keepalive }}
 MOBILE_SIGNATURE
             ;;
 {% endif %}
@@ -217,8 +225,8 @@ user_signature_kind() {
     fi
 }
 
-# Сохранённый конфиг, в котором строки I1-I5 заменены значениями текущего
-# профиля. Пустое значение в профиле строку не заменяет.
+# Сохранённый конфиг, в котором строки I1-I5 и таймеры заменены значениями
+# текущего профиля. Пустое значение в профиле строку не заменяет.
 print_user_config() {
     local output="$1" signature
     signature="$(current_signature "$2")"
@@ -235,7 +243,7 @@ print_user_config() {
                 if (value != "") current[key] = rows[i]
             }
         }
-        /^I[1-5][[:space:]]*=/ {
+        /^(I[1-5]|RekeyAfterTime|RekeyTimeout|RejectAfterTime|KeepaliveTimeout|MaxHandshakeAttempts|PersistentKeepalive)[[:space:]]*=/ {
             key = $0; sub(/[[:space:]]*=.*/, "", key)
             if (key in current) { print current[key]; next }
         }
@@ -303,7 +311,7 @@ delete_user() {
     fi
     if [[ "$assume_yes" == false ]]; then
         [[ -t 0 ]] || { echo 'Для неинтерактивного удаления добавьте --yes.' >&2; return 2; }
-        read -e -r -p "Удалить VPN-пользователя $name и отозвать доступ? [y/N]: " answer
+        read -r -p "Удалить VPN-пользователя $name и отозвать доступ? [y/N]: " answer
         [[ "${answer,,}" =~ ^(y|yes|д|да)$ ]] || { echo 'Удаление отменено.'; return 0; }
     fi
 
@@ -409,7 +417,7 @@ valid_name "$name" || { echo 'Недопустимое имя пользоват
 profile="${2:-}"
 if [[ -z "$profile" && -t 0 ]]; then
     printf '%s\n' 'Профиль маскировки:' '  1 - максимальная производительность' '  2 - сбалансированный' '  3 - максимальная маскировка' '  4 - mobile/AWG3+, полный профиль AWG 3.1, UDP/8443' '  5 - KeeneticOS 4.3.x (только для legacy-режима установки)'
-    read -e -r -p 'Выберите профиль [2]: ' profile_choice
+    read -r -p 'Выберите профиль [2]: ' profile_choice
     case "${profile_choice:-2}" in
         1) profile=performance ;;
         2) profile=balanced ;;
@@ -482,6 +490,21 @@ stage='получение блокировки'
 exec 9>/run/awg-vpn-user.lock; flock 9
 output="$output_dir/$name.conf"; [[ ! -e "$output" ]] || { echo 'VPN-пользователь уже существует' >&2; exit 1; }
 peer_file="$peer_dir/$name.peer"; [[ ! -e "$peer_file" ]] || { echo 'VPN peer уже существует' >&2; exit 1; }
+# Имя одно на все профили: delete и export находят клиента по имени, и второй
+# клиент с тем же именем в другом профиле остался бы с доступом после удаления.
+for other_peer_dir in "$main_peer_dir" \
+{% if entry_legacy_client_available | default(false) | bool %}
+    "$legacy_peer_dir" \
+{% endif %}
+{% if entry_mobile_client_available | default(false) | bool %}
+    "$mobile_peer_dir" \
+{% endif %}
+    ; do
+    [[ ! -e "$other_peer_dir/$name.peer" ]] || {
+        echo "VPN-пользователь $name уже существует в другом профиле. Удалите его (vpn-user delete $name) или выберите другое имя." >&2
+        exit 1
+    }
+done
 inventory_has_user "$name" && { echo 'VPN-пользователь с таким именем уже существует в inventory.' >&2; exit 1; }
 random_between() { shuf -i "$1-$2" -n 1; }
 stage='выбор параметров профиля'
@@ -497,6 +520,12 @@ cleanup() {
     rm -f "$private_file" "$psk_file"
     if [[ "$completed" == false ]]; then
         rm -f "$peer_file" "$output"
+        # Peer мог быть уже применён к интерфейсу (сбой случился позже: при
+        # запечатывании секретов или на проверке другого каталога). Без файлов
+        # он остался бы рабочим до перезагрузки и не был бы виден в vpn-user list.
+        if [[ -n "${public_key:-}" ]] && ip link show "$iface" >/dev/null 2>&1; then
+            "$wg_tool" set "$iface" peer "$public_key" remove >/dev/null 2>&1 || true
+        fi
         # Порт основного профиля мог открыться для клиента, которого создать не удалось.
         [[ "$iface" != "$main_iface" ]] || "$client_port" sync >/dev/null 2>&1 || true
     fi
@@ -528,7 +557,7 @@ used="$({ "$wg_tool" show "$iface" allowed-ips 2>/dev/null | tr ',' '\n' | awk '
               [[ -f "$existing_peer" ]] && sed -n '3p' "$existing_peer"
           done; } | sort -u)"
 stage='выбор свободного адреса'
-client_ip=$(python3 - "$subnet" "$server_address" "$used" <<'PY'
+client_ip=$(python3 -I - "$subnet" "$server_address" "$used" <<'PY'
 import ipaddress, sys
 network = ipaddress.ip_network(sys.argv[1])
 reserved = {ipaddress.ip_address(sys.argv[2])}

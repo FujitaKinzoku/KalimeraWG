@@ -343,11 +343,15 @@ def status_lines(cfg: Config, state: dict, now: int) -> list[str]:
     return lines
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: list[str] | None = None, config_path: Path = CONFIG_PATH) -> int:
+    # Путь к настройкам задаётся только в коде (тестами), а не командной строкой:
+    # программу без пароля вызывает ограниченный администратор, а из настроек
+    # берутся файл для записи, цепочка iptables и юниты, которыми управляет root.
     parser = argparse.ArgumentParser(
-        prog="transport-guard", description="Транспорт туннеля ENTRY - EXIT на этом сервере."
+        prog="transport-guard",
+        description="Транспорт туннеля ENTRY - EXIT на этом сервере.",
+        allow_abbrev=False,
     )
-    parser.add_argument("--config", type=Path, default=CONFIG_PATH, help=argparse.SUPPRESS)
     commands = parser.add_subparsers(dest="command")
     commands.add_parser("tick", help=argparse.SUPPRESS)
     status = commands.add_parser("status", help="показать открытый транспорт")
@@ -357,7 +361,7 @@ def main(argv: list[str] | None = None) -> int:
         print("Команда выполняется от root.", file=sys.stderr)
         return 1
     try:
-        cfg = load_config(args.config)
+        cfg = load_config(config_path)
     except (OSError, ValueError, KeyError) as error:
         print(f"Настройки сторожа транспорта не читаются: {error}", file=sys.stderr)
         return 1

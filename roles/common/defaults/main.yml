@@ -26,5 +26,9 @@ awg_enable_fail2ban: true
 # Источник APT, недоступность которого не останавливает deploy, если
 # закреплённые пакеты AmneziaWG уже установлены (см. tasks/apt-refresh.yml).
 common_apt_optional_source_pattern: ppa.launchpadcontent.net/amnezia/
+# Сколько раз повторить apt-get update, когда не скачан индекс Ubuntu, и пауза
+# между попытками в секундах. Недоступный PPA повторов не вызывает.
+common_apt_refresh_retries: 3
+common_apt_refresh_retry_delay: 20
 common_apt_get_path: /usr/bin/apt-get
 common_dpkg_query_path: /usr/bin/dpkg-query

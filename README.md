@@ -60,7 +60,9 @@ KalimeraWG превращает две-три чистые VPS с Ubuntu 24.04 �
 - **Резервный EXIT и запасной транспорт.** ENTRY сам переводит зарубежный
   трафик на второй зарубежный сервер, когда основной перестал отвечать или
   устойчиво теряет пакеты, и возвращает его обратно. Если прямой транспорт
-  туннеля закрыт, тот же туннель идёт внутри TLS. Основной EXIT заменяется
+  туннеля закрыт, тот же туннель идёт внутри TLS. Туннель до сервера, который
+  не несёт трафик, закрыт между проверками, а при отказе пути ENTRY определяет
+  причину: блокировка адреса, фильтр или сбой сервера. Основной EXIT заменяется
   новым сервером одной командой. Подробнее:
   [docs/standby-exit.md](docs/standby-exit.md),
   [docs/fallback-transport.md](docs/fallback-transport.md).
@@ -211,10 +213,10 @@ sudo rm /etc/ssh/sshd_config.d/01-bootstrap.conf && sudo systemctl restart ssh
 На ENTRY от root (`sudo -i`, если вы вошли обычным пользователем):
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/FujitaKinzoku/KalimeraWG/v3.10.0/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/FujitaKinzoku/KalimeraWG/v3.11.0/install.sh | bash
 ```
 
-Команда устанавливает закреплённый выпуск `v3.10.0`, а не текущее состояние
+Команда устанавливает закреплённый выпуск `v3.11.0`, а не текущее состояние
 ветки `main`. Установщик спросит адреса и SSH-порты серверов, ваш публичный
 SSH-ключ, режим маршрута для российского трафика, DNS, а также нужны ли SOCKS5,
 Telegram, FRONT и резервный EXIT. Адреса EXIT и FRONT указывайте как IPv4, а не
@@ -228,7 +230,7 @@ DNS-имена. Закрытый ключ вводить нельзя. Всё в
 ```bash
 apt-get -o DPkg::Lock::Timeout=600 update
 apt-get -o DPkg::Lock::Timeout=600 install -y git
-git clone --branch v3.10.0 --depth 1 \
+git clone --branch v3.11.0 --depth 1 \
   https://github.com/FujitaKinzoku/KalimeraWG.git /root/KalimeraWG
 cd /root/KalimeraWG
 ./deploy
@@ -292,9 +294,9 @@ systemctl --failed --no-pager
 | Клиенты VLESS (на FRONT) | `vless-user create ИМЯ cdn`, `list`, `export`, `delete`; профиль с резервным каскадом: `vless-user auto ИМЯ ФАЙЛ` |
 | Маршруты доменов | `ru-domain add`, `se-domain add`, `entry-domain add` |
 | Российский прокси | `ru-proxy`, `ru-proxy-set`, `ru-direct-ports`; только выбранные адреса через прокси: `proxy-domain add`, `proxy-address add` |
-| Включение функций после установки | `kalimera-deploy --resume --enable-ru-proxy`, `--enable-telegram`, `--enable-standby-exit`, `--enable-fallback-transport`, `--enable-loss-switch`, `--enable-dns-via-exit`, `--enable-front-site`, `--enable-size-masking`, `--enable-dns-signature`; выключение: те же имена с `--disable-`. Одна команда за запуск |
+| Включение функций после установки | `kalimera-deploy --resume --enable-ru-proxy`, `--enable-telegram`, `--enable-standby-exit`, `--enable-fallback-transport`, `--enable-loss-switch`, `--enable-cold-standby`, `--enable-dns-via-exit`, `--enable-front-site`, `--enable-size-masking`, `--enable-dns-signature`; выключение: те же имена с `--disable-`. Одна команда за запуск |
 | Пути до EXIT (на ENTRY) | `exit-path status`, `exit-path drill`, `exit-path use standby`, `exit-path auto`, `exit-path speed`; запасной транспорт: `exit-path transport-drill`, `exit-path retest` |
-| Замена основного EXIT | `kalimera-deploy --resume --replace-exit` |
+| Замена основного EXIT | `kalimera-deploy --resume --replace-exit` (спросит пароль sudo) |
 | DNS | `dns-status`, `dot-switch`, `doh-switch` |
 | Безопасность | `fail2ban-client status sshd`, `f2b-reset`, `ssh-key-audit status`, `telegram-test` |
 | Обслуживание | `maintenance`, `update-all`, `kalimera-deploy --resume` |
@@ -302,7 +304,7 @@ systemctl --failed --no-pager
 | Перезагрузка каскада (только ENTRY) | `cascade-reboot`: проверка без перезагрузки; `cascade-reboot --yes`; `cascade-reboot status`: автоматика, ближайшее окно, итог; `cascade-reboot auto on`, `auto off` |
 | Копия состояния контроллера | на ENTRY: `controller-backup`, `controller-backup key`; на EXIT или FRONT: `controller-backup export > controller.kbk` |
 | Обновления | `kalimera-updates`, `kalimera-updates install kernel`, `kalimera-deploy --resume --update-amneziawg`, `--update-xray`, `--update-sing-box` |
-| Замена FRONT | `kalimera-deploy --resume --replace-front`, затем `--commit-front-replacement` |
+| Замена FRONT | `kalimera-deploy --resume --replace-front` (спросит пароль sudo), затем `--commit-front-replacement` |
 
 ```bash
 ru-domain add example.ru       # открывать напрямую с ENTRY
@@ -467,8 +469,15 @@ awg_telegram_label: "VK"                   # метка каскада в соо
 - *Нехватка памяти.* Службы, через которые идёт трафик (Unbound, dnsmasq,
   sing-box, Xray, Nginx), ядро завершает в последнюю очередь: раньше них -
   сборку модуля и обновление пакетов. `cascade-check` показывает, завершало ли
-  ядро процессы с загрузки сервера. Подкачки нет намеренно: содержимое
-  хранилища секретов из RAM попало бы на диск.
+  ядро процессы с загрузки сервера. Подкачки на диске нет намеренно:
+  содержимое хранилища секретов из RAM попало бы на диск. Образ хостера может
+  включить её сам, поэтому deploy и каждая загрузка сервера выключают её, если
+  памяти не меньше 900 МБ (`awg_swap_min_ram_mb`). На меньшем сервере подкачка
+  остаётся, иначе не хватило бы памяти на сборку модуля, и `server-audit`
+  сообщает об этом замечанием. `awg_swap_policy: keep` оставляет подкачку без
+  замечания, `off` выключает её при любом объёме памяти. Проверить и применить
+  вручную: `sudo kalimera-swap status`, `sudo kalimera-swap apply`. zram не
+  трогается: это сжатая память.
 - *Потерянный туннель до EXIT.* Зарубежный трафик отклоняется, а не выходит в
   интернет с адреса ENTRY: в таблице маршрутов EXIT остаётся запасной маршрут
   `unreachable`, а правило фильтра не выпускает такой пакет через WAN, даже
@@ -483,7 +492,9 @@ awg_telegram_label: "VK"                   # метка каскада в соо
 Сделайте заранее две вещи:
 
 1. Сохраните ключ восстановления вне серверов каскада, например в менеджере
-   паролей. На ENTRY: `controller-backup key`. Без ключа копию не открыть никому.
+   паролей. На ENTRY: `controller-backup key`; команда спросит пароль sudo
+   администратора, потому что ключ открывает пароли всех серверов. Без ключа
+   копию не открыть никому.
 2. Закрепите публичный адрес ENTRY за собой в панели облака (зарезервированный
    или статический адрес). EXIT и FRONT принимают управление только с этого
    адреса, и он же записан в конфигах клиентов AmneziaWG.
@@ -528,7 +539,7 @@ kalimera-deploy --resume
 
 ```bash
 sudo git --no-pager -C /root/KalimeraWG fetch origin --tags --force
-sudo git --no-pager -C /root/KalimeraWG switch --detach v3.10.0
+sudo git --no-pager -C /root/KalimeraWG switch --detach v3.11.0
 kalimera-deploy --resume
 ```
 
@@ -558,6 +569,7 @@ AmneziaWG 3.1 (потери на канале 0,85% вместо 6–8%), доб
 резервным входом через CDN и сделала структуру профилей случайной для каждой
 установки.
 
+- **v3.11.0:** холодный резерв и причина отказа. Туннель до EXIT, который не несёт трафик, закрыт: о сервере сообщает сердцебиение без данных в случайные моменты, а сам туннель открывается для проверки раз в несколько часов; переход на резерв занимает столько же, сколько раньше. Когда путь перестал отвечать, ENTRY определяет причину - блокировка адреса, туннель не проходит при доступном адресе, сбой сервера - и меняет исходный порт туннеля. Канал между серверами и профиль mobile/AWG3+ получили таймеры обычного WireGuard: роутер KeeneticOS больше не отмечает работающее соединение разорванным. Команды, которые раскрывают секреты или передают учётную запись новому серверу, требуют пароль sudo. Подкачка на диске выключается сама, когда серверу хватает памяти. Исправлено около шестидесяти ошибок из проверки кода, включая потерю строки о ходе deploy при смене шага.
 - **v3.10.0:** развёртывание заново за один запуск. Чистая установка сразу ставит резервный EXIT, запасной транспорт, маскировку размеров пакетов, зарубежный DNS через EXIT и уход с теряющего пути: установщик спрашивает только второй сервер и доменные имена. Установка и `kalimera-deploy --resume` показывают внизу экрана процент выполнения, сколько прошло и сколько осталось, а в конце - время каждого шага. Внешний порт профиля клиентов открыт, только пока у профиля есть клиенты. Первый клиент, созданный установщиком, теперь обычный клиент `vpn-user`: его конфиг выдаётся и сам он удаляется той же командой; на работающем каскаде его переводит обычный `--resume`.
 - **v3.9.0:** устойчивость к блокировкам и маскировка. ENTRY сам переводит зарубежный трафик на резервный EXIT, когда основной перестал отвечать или устойчиво теряет пакеты, а основной EXIT заменяется новым сервером одной командой. Запасной транспорт несёт тот же туннель внутри TLS, когда прямой закрыт. Маскировка размеров пакетов AmneziaWG 3.1 включается без потерь: причина прежних потерь найдена и устранена. Первый пакет перед рукопожатием имеет форму ответа DNS вместо пакета, похожего на QUIC. FRONT может отдавать в корне домена сайт вместо ответа 404. Зарубежные имена можно разрешать через резолвер EXIT внутри туннеля. Закреплён sing-box 1.14.6, он обновляется отдельной командой с откатом. Все новые функции включаются командами и до этого выключены.
 - **v3.8.0:** отказы самого сервера. После panic ядра сервер перезагружается сам, зависший перезагружает сторож ядра, а при нехватке памяти службы с трафиком завершаются последними. Если пропал туннель до EXIT, зарубежный трафик отклоняется, а не выходит с адреса ENTRY. `cascade-check` показывает срок каждого TLS-сертификата каскада и предупреждает за 10 дней до его конца. ENTRY раз в сутки сохраняет зашифрованную копию своего состояния на EXIT и FRONT; `./deploy --restore-entry` восстанавливает его на новом сервере.

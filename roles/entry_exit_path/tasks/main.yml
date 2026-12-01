@@ -25,6 +25,70 @@
       порог чистого пути ниже порога ухода, окна потерь от 2 до 60 минут.
   when: entry_standby_exit_enabled | default(false) | bool
 
+# Неверное значение программа не приняла бы молча: она выключила бы правило.
+# Здесь ошибка видна сразу, до изменения серверов. Порт проверки адреса не может
+# совпадать с портом SSH или запасного транспорта: правило отказа на EXIT
+# заменило бы правило, которое пускает ENTRY на этот порт.
+- name: "Проверка параметров причины отказа и смены исходного порта"
+  ansible.builtin.assert:
+    quiet: true
+    that:
+      - entry_exit_path_source_port_range is iterable
+      - entry_exit_path_source_port_range is not string
+      - entry_exit_path_source_port_range | length == 2
+      - entry_exit_path_source_port_range[0] | int >= 1024
+      - entry_exit_path_source_port_range[0] | int < entry_exit_path_source_port_range[1] | int
+      - entry_exit_path_source_port_range[1] | int <= 65535
+      - entry_exit_path_source_port_after_seconds | int >= 10
+      - entry_exit_path_source_port_retry_seconds | int > 420
+      - entry_exit_path_diagnosis_after_seconds | int >= 60
+      - entry_exit_path_diagnosis_confirm_seconds | int >= 60
+      - entry_exit_path_diagnosis_interval_seconds | int >= 60
+      - security_liveness_port | default(4434) | int >= 1
+      - security_liveness_port | default(4434) | int <= 65535
+      - >-
+        (security_liveness_port | default(4434) | int) not in
+        [ssh_listen_port | default(22) | int, ansible_port | default(22) | int,
+         transit_tls_port | default(443) | int]
+    fail_msg: >-
+      Параметры причины отказа и смены исходного порта заданы неверно.
+      entry_exit_path_source_port_range - список из двух портов, от 1024 до
+      65535, первый меньше второго, например [21000, 32000]. Повтор смены порта -
+      больше 420 секунд. security_liveness_port - от 1 до 65535 и не порт SSH и
+      не порт запасного транспорта.
+  when: entry_standby_exit_enabled | default(false) | bool
+
+# Неверные сроки программа не приняла бы молча: она выключила бы холодный
+# резерв. Здесь ошибка видна до изменения серверов. Без проверки адреса сервера
+# и на userspace-движке режима нет, и сроки не проверяются.
+- name: "Проверка параметров холодного резерва"
+  ansible.builtin.assert:
+    quiet: true
+    that:
+      - entry_exit_path_cold_heartbeat_seconds is iterable
+      - entry_exit_path_cold_heartbeat_seconds is not string
+      - entry_exit_path_cold_heartbeat_seconds | length == 2
+      - entry_exit_path_cold_heartbeat_seconds[0] | int >= 30
+      - entry_exit_path_cold_heartbeat_seconds[0] | int <= entry_exit_path_cold_heartbeat_seconds[1] | int
+      - entry_exit_path_cold_heartbeat_seconds[1] | int <= 3600
+      - entry_exit_path_cold_check_seconds is iterable
+      - entry_exit_path_cold_check_seconds is not string
+      - entry_exit_path_cold_check_seconds | length == 2
+      - entry_exit_path_cold_check_seconds[0] | int >= 600
+      - entry_exit_path_cold_check_seconds[0] | int <= entry_exit_path_cold_check_seconds[1] | int
+      - entry_exit_path_cold_check_seconds[1] | int <= 86400
+    fail_msg: >-
+      Сроки холодного резерва заданы неверно. Это списки из двух чисел в
+      секундах, первое не больше второго: сердцебиение от 30 до 3600, например
+      [180, 540]; проверка туннеля от 600 до 86400, например [7200, 21600].
+      Выключить холодный резерв: kalimera-deploy --resume --disable-cold-standby.
+  when:
+    - entry_standby_exit_enabled | default(false) | bool
+    - entry_exit_path_cold_standby | default(true) | bool
+    - entry_exit_path_diagnosis_enabled | bool
+    - security_liveness_enabled | default(true) | bool
+    - not (awg3_transit_enabled | default(false) | bool)
+
 # conntrack забывает соединения прежнего туннеля при переключении. Без него
 # открытые соединения клиентов висели бы до тайм-аута вместо быстрого обрыва.
 - name: "Установка conntrack для переключателя путей EXIT"
@@ -112,6 +176,25 @@
     - not (entry_standby_exit_enabled | default(false) | bool)
     - entry_exit_path_stale_timer.stat.exists
 
+# Переключатель закрывал правилами туннель пути, который отдыхал в холодном
+# резерве. Без переключателя снять их некому, а отдыхать мог и основной путь:
+# с правилами его туннель остался бы закрыт.
+- name: "Удаление цепочки, которой переключатель закрывал туннель на ENTRY"
+  ansible.builtin.shell: |
+    set -u
+    chain={{ transit_tls_entry_chain | default('KALIMERA-TRANSIT') | quote }}
+    for hook in INPUT OUTPUT; do
+      while iptables -w 10 -D "$hook" -j "$chain" 2>/dev/null; do :; done
+    done
+    iptables -w 10 -F "$chain" 2>/dev/null || true
+    iptables -w 10 -X "$chain" 2>/dev/null || true
+  args:
+    executable: /bin/bash
+  changed_when: true
+  when:
+    - not (entry_standby_exit_enabled | default(false) | bool)
+    - entry_exit_path_stale_timer.stat.exists
+
 - name: "Удаление файлов отключённого переключателя путей EXIT"
   ansible.builtin.file:
     path: "{{ item }}"
@@ -123,6 +206,9 @@
     - "{{ entry_exit_path_script_path }}"
     - "{{ entry_exit_path_config_dir }}"
     - "{{ entry_exit_path_state_dir }}"
-    - "{{ entry_exit_path_mode_file | dirname }}"
+    # Только закрепление пути, а не весь каталог: в нём лежит журнал отказов, а
+    # резервный сервер заменяют отключением и повторным подключением - как раз
+    # после отказа, запись о котором иначе пропала бы.
+    - "{{ entry_exit_path_mode_file }}"
   notify: Перечитать модули systemd для переключателя путей EXIT
   when: not (entry_standby_exit_enabled | default(false) | bool)

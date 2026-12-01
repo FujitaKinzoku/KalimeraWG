@@ -230,12 +230,16 @@ class FrontBackendDnsTests(unittest.TestCase):
 
     def test_routing_rules_keep_their_order_after_the_hijack(self) -> None:
         rules = self.config()["route"]["rules"]
-        self.assertEqual(len(rules), 5)
-        self.assertEqual(rules[2]["rule_set"], ["front-se-domains"])
-        self.assertEqual(rules[2]["outbound"], "direct-exit")
-        self.assertEqual(rules[3]["domain_suffix"], [".ru", ".xn--p1ai"])
-        self.assertEqual(rules[4]["rule_set"], ["front-ru-domains", "front-ru-zone"])
-        self.assertEqual(rules[4]["outbound"], "direct-ru")
+        self.assertEqual([rule.get("action") for rule in rules[:2]], ["sniff", "hijack-dns"])
+        # Между перехватом DNS и выходами стоят resolve и запрет внутренних адресов.
+        exits = [rule for rule in rules if "outbound" in rule]
+        self.assertEqual(rules[-len(exits):], exits)
+        self.assertEqual(len(exits), 3)
+        self.assertEqual(exits[0]["rule_set"], ["front-se-domains"])
+        self.assertEqual(exits[0]["outbound"], "direct-exit")
+        self.assertEqual(exits[1]["domain_suffix"], [".ru", ".xn--p1ai"])
+        self.assertEqual(exits[2]["rule_set"], ["front-ru-domains", "front-ru-zone"])
+        self.assertEqual(exits[2]["outbound"], "direct-ru")
 
 
 class WarmNamesTests(unittest.TestCase):

@@ -1397,7 +1397,10 @@ class StandbyRemovalTests(InstallerCase):
         gateway = (
             ROOT / "roles" / "security" / "templates" / "kalimera-admin-command.sh.j2"
         ).read_text(encoding="utf-8")
-        self.assertIn("'--resume --enable-standby-exit'|'--resume --disable-standby-exit'|", gateway)
+        # Подключение спрашивает адрес и пароль нового сервера и идёт с паролем
+        # sudo; отключение ничего не раскрывает и остаётся без пароля.
+        self.assertIn("'--resume --replace-front'|'--resume --enable-standby-exit'|'--resume --replace-exit')", gateway)
+        self.assertIn("'--resume --disable-standby-exit'|", gateway)
 
     def test_entry_roles_remove_what_the_standby_left(self) -> None:
         # Отключение меняет только inventory: туннель, переключатель и настройку

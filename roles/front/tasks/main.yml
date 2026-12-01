@@ -349,6 +349,32 @@
     mode: "0750"
   when: front_relay_enabled | default(false) | bool
 
+# При замене FRONT установщик сохраняет в Vault пару прежнего сервера. Строка
+# encryption из неё записана в каждом выданном профиле, поэтому новый сервер
+# получает ту же пару, а не создаёт свою. force: false: на сервере, где пара
+# уже есть, она не трогается.
+- name: "Перенос: пара VLESS Encryption прежнего FRONT"
+  ansible.builtin.copy:
+    content: "{{ vault_front_vless_encryption_pair[item.key] }}\n"
+    dest: "{{ item.path }}"
+    owner: root
+    group: root
+    mode: "0600"
+    force: false
+  loop:
+    - {key: decryption, path: "{{ front_vless_decryption_path }}"}
+    - {key: encryption, path: "{{ front_vless_encryption_path }}"}
+  loop_control:
+    label: "{{ item.key }}"
+  no_log: true
+  when:
+    - front_relay_enabled | default(false) | bool
+    - front_vless_encryption_enabled | default(false) | bool
+    - vault_front_vless_encryption_pair is defined
+    - vault_front_vless_encryption_pair is mapping
+    - vault_front_vless_encryption_pair.decryption | default('') | length > 0
+    - vault_front_vless_encryption_pair.encryption | default('') | length > 0
+
 - name: "Проверка: пара VLESS Encryption уже создана"
   ansible.builtin.stat:
     path: "{{ item }}"
@@ -677,4 +703,5 @@
   ansible.builtin.file:
     path: "{{ front_nginx_site_link_path }}"
     state: absent
+  notify: Перезагрузить Nginx FRONT
   when: not (front_relay_enabled | default(false) | bool)

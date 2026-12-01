@@ -67,6 +67,10 @@ forward-zone:
     # уходят.
     forward-addr: {{ awg3_peer_tunnel_address }}@53
 {% if (entry_dns_via_exit_both | default(true) | bool)
+      and not ((entry_exit_path_cold_standby | default(true) | bool)
+               and (entry_exit_path_diagnosis_enabled | default(true) | bool)
+               and (security_liveness_enabled | default(true) | bool)
+               and not (awg3_transit_enabled | default(false) | bool))
       and (entry_standby_exit_enabled | default(false) | bool)
       and (entry_standby_exit_peer_tunnel_address | default('') | string | length > 0) %}
     # Резолвер резервного EXIT, в его туннеле. Unbound сам обходит резолвер,

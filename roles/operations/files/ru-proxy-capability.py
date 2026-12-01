@@ -117,10 +117,16 @@ def udp_supported(config: Path, timeout: int = TIMEOUT) -> bool:
         transaction = secrets.token_bytes(2)
         payload = dns_query(transaction)
         request = b"\x00\x00\x00\x01" + socket.inet_aton("1.1.1.1") + struct.pack("!H", 53) + payload
-        with socket.socket(relay[0], socket.SOCK_DGRAM) as udp:
-            udp.settimeout(timeout)
-            udp.sendto(request, relay[4])
-            response, _ = udp.recvfrom(4096)
+        try:
+            with socket.socket(relay[0], socket.SOCK_DGRAM) as udp:
+                udp.settimeout(timeout)
+                udp.sendto(request, relay[4])
+                response, _ = udp.recvfrom(4096)
+        except OSError:
+            # Прокси принял UDP ASSOCIATE, но ретранслятор не ответил: адрес за NAT
+            # или UDP не пересылается. Это «UDP через прокси не работает», а не
+            # отказ прокси: TCP и HTTPS проверяются отдельно и решают, включать ли его.
+            return False
         if len(response) < 10 or response[:3] != b"\x00\x00\x00":
             return False
         offset = skip_udp_address(response, 4, response[3]) + 2

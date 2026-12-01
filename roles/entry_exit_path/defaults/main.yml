@@ -48,6 +48,52 @@ entry_exit_path_loss_switch_minutes: 10
 # длинное окно entry_exit_path_loss_return_minutes.
 entry_exit_path_loss_clean_percent: 1
 entry_exit_path_loss_return_minutes: 30
+# Причина отказа пути (docs/standby-exit.md). Когда путь не отвечает дольше
+# entry_exit_path_diagnosis_after_seconds, переключатель проверяет адрес сервера
+# из России и из-за рубежа (через второй путь) и определяет, что это: блокировка
+# по адресу, туннель не проходит при доступном адресе, сбой сервера или потеря
+# им выхода в интернет. Проверка - TCP-соединение с портом
+# security_liveness_port, на котором EXIT отвечает отказом только ENTRY и второму
+# EXIT. Причина сообщается, когда её подтвердила вторая проверка - через
+# entry_exit_path_diagnosis_confirm_seconds после первой: обычная перезагрузка
+# сервера за это время заканчивается. Дальше проверка повторяется раз в
+# entry_exit_path_diagnosis_interval_seconds.
+entry_exit_path_diagnosis_enabled: true
+entry_exit_path_diagnosis_after_seconds: 120
+entry_exit_path_diagnosis_confirm_seconds: 180
+entry_exit_path_diagnosis_interval_seconds: 300
+# Журнал отказов путей: когда, сколько длился, причина, сколько раз менялся
+# исходный порт. Последние 50 отказов; данных клиентов в нём нет.
+entry_exit_path_episodes_file: /var/lib/kalimera-exit-path/episodes.json
+# Смена исходного порта туннеля. ТСПУ запоминает заблокированное соединение по
+# четвёрке адресов и портов на 420 секунд, и каждый следующий пакет продлевает
+# срок. Путь, который не отвечает на прямом транспорте дольше
+# entry_exit_path_source_port_after_seconds, переводится на случайный порт из
+# диапазона, затем не чаще раза в entry_exit_path_source_port_retry_seconds
+# (больше 420) и перед каждым возвратом на прямой транспорт. После перезапуска
+# интерфейса порт снова тот, что задан в его конфигурации. Только kernel-движок.
+entry_exit_path_source_port_rotation: true
+entry_exit_path_source_port_range: [21000, 32000]
+entry_exit_path_source_port_after_seconds: 30
+entry_exit_path_source_port_retry_seconds: 480
+# Холодный резерв (docs/standby-exit.md). Туннель пути, который не несёт трафик,
+# закрыт: с адреса ENTRY на адрес резервного сервера не идёт постоянный поток
+# пакетов туннеля. Действует на каждом каскаде с резервным EXIT, пока не
+# выключен: kalimera-deploy --resume --disable-cold-standby записывает false в
+# group_vars/all, --enable-cold-standby убирает эту строку. Переменная общая для
+# ENTRY и обоих EXIT. Только kernel-движок и только вместе с проверкой адреса
+# сервера (security_liveness_enabled): она служит сердцебиением; без них оба
+# туннеля работают постоянно, как раньше.
+entry_exit_path_cold_standby: true
+# Сердцебиение - TCP-соединение с адресом сервера мимо туннеля. Срок до
+# следующего каждый раз выбирается случайно из этого диапазона, в секундах.
+entry_exit_path_cold_heartbeat_seconds: [180, 540]
+# Проверка туннеля: он открывается, проходит обычные проверки и закрывается с
+# первым ответом. Срок до следующей выбирается случайно из этого диапазона, в
+# секундах. Чем он длиннее, тем реже туннель виден снаружи и тем позже заметен
+# отказ туннеля при доступном адресе сервера. По верхней границе awg-health на
+# EXIT судит, свежо ли рукопожатие с ENTRY.
+entry_exit_path_cold_check_seconds: [7200, 21600]
 # Откуда exit-path speed загружает файл через туннель пути; {bytes} - размер в
 # байтах. Проверка показывает скорость и то, не замирает ли соединение после
 # первых килобайт: проверки пути - это подключения без передачи данных, и

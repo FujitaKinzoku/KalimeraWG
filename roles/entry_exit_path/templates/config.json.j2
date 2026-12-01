@@ -34,6 +34,71 @@
 {# Цепочка, которой ENTRY закрывает у себя прямой транспорт пути на запасном. #}
 {% set transport_extra = dict({'transport_chain': transit_tls_entry_chain | default('KALIMERA-TRANSIT')},
                               **retest_extra) if tls else {} %}
+{#
+  Причина отказа пути: переключатель проверяет адрес сервера из России и
+  из-за рубежа (через второй путь) по порту, на котором EXIT отвечает отказом
+  только ENTRY и второму EXIT (roles/security, security_liveness_port).
+#}
+{# Без правила на EXIT проверять нечего: оба выключателя действуют вместе. #}
+{% set diagnosis = (entry_exit_path_diagnosis_enabled | default(true) | bool)
+                   and (security_liveness_enabled | default(true) | bool) %}
+{% set primary_address = {'server_address': security_interserver_peer_ipv4}
+   if (diagnosis and (security_interserver_peer_ipv4 | default('') | length > 0)) else {} %}
+{% set standby_address = {'server_address': entry_standby_exit_public_ipv4}
+   if (diagnosis and (entry_standby_exit_public_ipv4 | default('') | length > 0)) else {} %}
+{% set diagnosis_extra = {
+  'liveness_port': security_liveness_port | default(4434) | int,
+  'diagnosis_after_seconds': entry_exit_path_diagnosis_after_seconds | default(120) | int,
+  'diagnosis_confirm_seconds': entry_exit_path_diagnosis_confirm_seconds | default(180) | int,
+  'diagnosis_interval_seconds': entry_exit_path_diagnosis_interval_seconds | default(300) | int
+} if diagnosis else {} %}
+{#
+  Смена исходного порта туннеля при отказе прямого транспорта. Только для
+  kernel-движка: интерфейс userspace-движка этой командой не управляется, а на
+  ENTRY для него открыт входящий порт.
+#}
+{% set port_range = entry_exit_path_source_port_range | default([21000, 32000]) %}
+{% set port_extra = {
+  'source_port_range': [port_range[0] | int, port_range[1] | int],
+  'source_port_after_seconds': entry_exit_path_source_port_after_seconds | default(30) | int,
+  'source_port_retry_seconds': entry_exit_path_source_port_retry_seconds | default(480) | int
+} if ((entry_exit_path_source_port_rotation | default(true) | bool)
+      and not (awg3_transit_enabled | default(false) | bool)) else {} %}
+{% set failure_extra = dict(
+  {'episodes_file': entry_exit_path_episodes_file | default('/var/lib/kalimera-exit-path/episodes.json')},
+  **dict(diagnosis_extra, **port_extra)) %}
+{#
+  Холодный резерв: туннель пути, который не несёт трафик, закрыт между
+  проверками. Действует, пока не выключен. Сердцебиением служит проверка адреса
+  сервера, поэтому без неё режима нет. Только kernel-движок: у userspace-движка
+  keepalive шлёт и сам EXIT. Пути получают адрес туннеля, который закрывается
+  правилами на ENTRY.
+  Keepalive туннеля передаётся всегда: после выключения режима переключатель
+  возвращает его туннелю, который был закрыт.
+#}
+{% set cold = (entry_exit_path_cold_standby | default(true) | bool)
+              and diagnosis
+              and not (awg3_transit_enabled | default(false) | bool)
+              and (security_interserver_peer_ipv4 | default('') | string | length > 0)
+              and (entry_standby_exit_public_ipv4 | default('') | string | length > 0)
+              and (entry_exit_endpoint | default('') | string | length > 0)
+              and (entry_standby_exit_endpoint | default('') | string | length > 0) %}
+{% set cold_beat = entry_exit_path_cold_heartbeat_seconds | default([180, 540]) %}
+{% set cold_check = entry_exit_path_cold_check_seconds | default([7200, 21600]) %}
+{% set kernel = not (awg3_transit_enabled | default(false) | bool) %}
+{% set primary_cold = dict(
+  {'keepalive': entry_exit_persistent_keepalive | default(25) | int} if kernel else {},
+  **({'endpoint': security_interserver_peer_ipv4 ~ ':' ~ (entry_exit_endpoint | string).split(':')[-1]}
+     if cold else {})) %}
+{% set standby_cold = dict(
+  {'keepalive': entry_standby_exit_persistent_keepalive | default(25) | int} if kernel else {},
+  **({'endpoint': entry_standby_exit_public_ipv4 ~ ':' ~ (entry_standby_exit_endpoint | string).split(':')[-1]}
+     if cold else {})) %}
+{% set cold_extra = {
+  'cold_standby': true,
+  'cold_heartbeat_seconds': [cold_beat[0] | int, cold_beat[1] | int],
+  'cold_check_seconds': [cold_check[0] | int, cold_check[1] | int]
+} if cold else {} %}
 {{ dict({
   'paths': [
     dict({
@@ -42,14 +107,14 @@
       'interface': entry_exit_interface,
       'tunnel_address': (entry_exit_tunnel_address | string).split('/')[0],
       'peer_tunnel_address': awg3_peer_tunnel_address
-    }, **primary_extra),
+    }, **dict(dict(primary_extra, **primary_address), **primary_cold)),
     dict({
       'name': 'standby',
       'label': 'резервный EXIT',
       'interface': entry_standby_exit_interface,
       'tunnel_address': (entry_standby_exit_tunnel_address | string).split('/')[0],
       'peer_tunnel_address': entry_standby_exit_peer_tunnel_address
-    }, **standby_extra)
+    }, **dict(dict(standby_extra, **standby_address), **standby_cold))
   ],
   'probe_targets': entry_exit_path_probe_targets,
   'probe_quorum': entry_exit_path_probe_quorum | int,
@@ -68,4 +133,4 @@
   'dns_both_exits': entry_dns_via_exit_both | default(true) | bool,
   'notify_command': ([awg_telegram_monitor_path | default('/usr/local/sbin/awg-telegram-monitor'), '--notify']
                      if (awg_telegram_monitor_enabled | default(false) | bool) else [])
-}, **dict(transport_extra, **loss_extra)) | to_nice_json(ensure_ascii=False) }}
+}, **dict(dict(dict(transport_extra, **loss_extra), **failure_extra), **cold_extra)) | to_nice_json(ensure_ascii=False) }}

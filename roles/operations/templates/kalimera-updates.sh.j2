@@ -358,7 +358,7 @@ check_xray() {
 
 # Адрес RDAP-сервера реестра зоны $1 из списка IANA (на входе - сам список).
 rdap_base() {
-    python3 -c '
+    python3 -I -c '
 import json
 import sys
 
@@ -377,7 +377,7 @@ raise SystemExit(1)
 
 # Дата окончания регистрации из ответа RDAP о домене.
 rdap_expiry() {
-    python3 -c '
+    python3 -I -c '
 import json
 import sys
 

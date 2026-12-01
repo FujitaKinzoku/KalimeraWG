@@ -199,7 +199,11 @@ class InstallerTests(TransportInstallerCase):
         self.assertIn(
             "'--resume --enable-fallback-transport'|'--resume --disable-fallback-transport'|", gateway
         )
-        self.assertRegex(gateway, r"\|exit-path\|transport-guard\|kalimera-secretctl\|")
+        # У обеих команд свои ветки: служебные действия (tick) и аргументы,
+        # которые нужны только таймерам, шлюз не передаёт.
+        self.assertIn("    transport-guard)\n", gateway)
+        self.assertIn("    exit-path)\n", gateway)
+        self.assertIn("echo 'Разрешено: transport-guard status' >&2", gateway)
 
 
 class TemplateTests(unittest.TestCase):

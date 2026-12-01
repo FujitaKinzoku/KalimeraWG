@@ -27,8 +27,12 @@ password_real="$(realpath "$password_file")"
 repo_real="$(realpath "$repo_root")"
 vault_file="$(dirname "$inventory_real")/group_vars/all/vault.yml"
 second_run="$(mktemp)"
+# Очистка на серверах запускается только после проверок ниже: раньше она шла и по
+# inventory, от которого сценарий отказался (например, по production).
+checks_passed=false
 cleanup() {
     rm -f -- "$second_run"
+    [[ "$checks_passed" == true ]] || return 0
     ansible-playbook -i "$inventory_real" playbooks/cleanup.yml \
         --vault-password-file "$password_real" >/dev/null 2>&1 || true
 }
@@ -54,6 +58,7 @@ for command in ansible ansible-inventory ansible-playbook; do
     command -v "$command" >/dev/null 2>&1 || { printf 'Требуется команда %s\n' "$command" >&2; exit 1; }
 done
 
+checks_passed=true
 cd "$repo_root"
 export ANSIBLE_NOCOLOR=1
 common_args=(

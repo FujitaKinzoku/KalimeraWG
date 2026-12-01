@@ -235,10 +235,18 @@
           vars:
             sing_box_test_selected: >-
               {{ sing_box_test_front_backend_selected_raw.content | b64decode | from_json }}
+            # Правила с выходом. Перед ними стоят действия без выхода: sniff,
+            # перехват DNS, resolve и запрет внутренних адресов; список
+            # proxy-domain упоминается и в resolve.
+            sing_box_test_selected_exits: >-
+              {{ sing_box_test_selected.route.rules | selectattr('outbound', 'defined') | list }}
             sing_box_test_selected_proxy_rules: >-
-              {{ sing_box_test_selected.route.rules
+              {{ sing_box_test_selected_exits
                  | selectattr('rule_set', 'defined')
                  | selectattr('rule_set', 'contains', 'front-proxy-domains') | list }}
+            sing_box_test_selected_head: >-
+              {{ sing_box_test_selected.route.rules
+                 | rejectattr('outbound', 'defined') | map(attribute='action') | list }}
           ansible.builtin.assert:
             quiet: true
             that:
@@ -249,11 +257,19 @@
               - sing_box_test_selected_proxy_rules | length == 1
               - sing_box_test_selected_proxy_rules[0].outbound == 'proxy-ru'
               - sing_box_test_selected_proxy_rules[0].rule_set == ['front-proxy-domains', 'front-proxy-addresses']
-              - sing_box_test_selected.route.rules[2].rule_set == ['front-se-domains']
-              - sing_box_test_selected.route.rules[3].outbound == 'proxy-ru'
+              - sing_box_test_selected_exits[0].rule_set == ['front-se-domains']
+              - sing_box_test_selected_exits[1].outbound == 'proxy-ru'
+              # Имя разрешается, а внутренний адрес отклоняется раньше любого выхода.
+              - >-
+                sing_box_test_selected_head ==
+                ['sniff', 'hijack-dns', 'resolve', 'resolve', 'resolve', 'reject', 'reject']
+              - >-
+                sing_box_test_selected.route.rules[-(sing_box_test_selected_exits | length):] ==
+                sing_box_test_selected_exits
             fail_msg: >-
               В области selected списки proxy-domain и proxy-address должны идти в
-              отдельный выход с меткой RU-прокси, а российские назначения - напрямую.
+              отдельный выход с меткой RU-прокси, а российские назначения - напрямую;
+              resolve и запрет внутренних адресов стоят перед выходами.
 
         - name: Формирование тестовых SOCKS5/REALITY-конфигураций
           ansible.builtin.include_tasks: tasks/render-sing-box-fixture.yml

@@ -9,3 +9,18 @@
        ([entry_exit_interface] if not (awg3_transit_enabled | default(false) | bool) else []) +
        ([entry_standby_exit_interface] if entry_standby_exit_enabled | bool else []) }}
   listen: Перезапустить интерфейсы AWG ENTRY сервера
+
+# entry_legacy_client_enabled - признак времени установки: после передачи первого
+# клиента команде vpn-user он сброшен, а интерфейс old включают командой awg-old on.
+# try-restart перезапускает его, только если он работает.
+- name: "Перезапуск: интерфейс old, включённый командой awg-old on"
+  ansible.builtin.command:
+    argv:
+      - /usr/bin/systemctl
+      - try-restart
+      - "awg-quick@{{ entry_legacy_client_interface }}.service"
+  changed_when: false
+  when:
+    - entry_legacy_client_available | default(false) | bool
+    - not (entry_legacy_client_enabled | bool)
+  listen: Перезапустить интерфейсы AWG ENTRY сервера

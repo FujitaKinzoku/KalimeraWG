@@ -75,8 +75,10 @@ def main() -> None:
         if "vault_entry_mobile_client_peers" in document
         else 0
     )
-    if modern + legacy + mobile == 0:
-        fail("требуется хотя бы один основной, совместимый либо мобильный клиент ENTRY")
+    # Пустые списки - обычное состояние: клиентов ведёт команда vpn-user на ENTRY,
+    # а первый клиент установки передаётся ей при первом же deploy. Требование хотя
+    # бы одного клиента в Vault отвергало любой каскад, установленный с версии 3.10.
+    del modern, legacy, mobile
     validate_peers(document, "vault_exit_peers")
     for key in (
         "vault_awg_entry_private_key",

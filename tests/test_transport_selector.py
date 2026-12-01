@@ -280,9 +280,11 @@ class RetestTests(TransportCase):
         state = self.step()
         self.assertEqual(state["paths"][PRIMARY]["fail"], 0)
         self.assertGreaterEqual(state["paths"][PRIMARY]["retest_at"], self.now + 1700)
-        # Проверки идут по расписанию и уведомлений не дают; возврат в TLS даёт.
-        self.assertEqual(len(self.notices), 1)
-        self.assertIn("прямой → внутри TLS", self.notices[0])
+        # Проверки идут по расписанию и уведомлений не дают. Возврат в TLS после
+        # неудачной проверки тоже: прямой транспорт за это время ни разу не
+        # ответил, для владельца ничего не изменилось. Уведомление приходит,
+        # когда перестаёт отвечать транспорт, который работал.
+        self.assertEqual(self.notices, [])
         # Найдено тестом: в момент ухода на прямой транспорт путь ещё числился
         # устойчивым по времени, набранному внутри TLS, и трафик возвращался на
         # него до того, как прямой транспорт хоть раз ответил.
@@ -623,12 +625,12 @@ class SpeedTests(TransportCase):
         with mock.patch.object(selector.subprocess, "run", side_effect=run), \
                 mock.patch.object(selector.os, "geteuid", return_value=1000), \
                 mock.patch("builtins.print") as printed:
-            code = selector.main(["--config", str(config), "speed", "standby", "--mb", "5"])
+            code = selector.main(["speed", "standby", "--mb", "5"], config_path=config)
         self.assertEqual(code, 0)
         self.assertIn("5,0 МБ за 1,0 с, 40,0 Мбит/с", printed.call_args.args[0])
         for size in ("0", "51"):
             with mock.patch("sys.stderr"), self.assertRaises(SystemExit):
-                selector.main(["--config", str(config), "speed", "--mb", size])
+                selector.main(["speed", "--mb", size], config_path=config)
 
     def test_drill_points_at_the_volume_check(self) -> None:
         self.steps(3)

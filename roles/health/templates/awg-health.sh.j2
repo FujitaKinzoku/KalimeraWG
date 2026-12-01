@@ -557,6 +557,48 @@ handshake_recent() {
     [[ "$latest" =~ ^[0-9]+$ ]] &&
         (( latest > 0 && now >= latest && now - latest <= max_age ))
 }
+{#
+  Холодный резерв действует на каскаде с резервным EXIT, пока не выключен, только
+  на kernel-движке и вместе с проверкой адреса сервера. Подключён ли резервный
+  EXIT, ENTRY знает по своей переменной, а EXIT - по числу серверов EXIT в
+  inventory.
+#}
+{% set health_exit_count = awg_exit_count | default((groups | default({})).get('exit', []) | length) | int %}
+{% set health_cold_standby = (entry_exit_path_cold_standby | default(true) | bool)
+                             and (entry_exit_path_diagnosis_enabled | default(true) | bool)
+                             and (security_liveness_enabled | default(true) | bool)
+                             and not (awg3_transit_enabled | default(false) | bool)
+                             and ((health_exit_count > 1) if awg_node_role == 'exit'
+                                  else (entry_standby_exit_enabled | default(false) | bool)) %}
+{% if health_cold_standby and awg_node_role == 'entry' %}
+
+# Холодный резерв: туннель пути, который не несёт трафик, закрыт между
+# проверками, и свежего рукопожатия у него нет. Переключатель путей записывает
+# интерфейсы таких путей, если на последней проверке они отвечали. Путь, который
+# не отвечает, в список не попадает, и проверка рукопожатия по нему не проходит.
+handshake_recent_or_resting() {
+    if grep -Fxq -- "$1" {{ ((entry_exit_path_state_dir | default('/run/kalimera-exit-path')) ~ '/resting') | quote }} 2>/dev/null; then
+        return 0
+    fi
+    handshake_recent "$@"
+}
+{% endif %}
+{% if health_cold_standby and awg_node_role == 'exit' %}
+
+# Холодный резерв: ENTRY закрывает туннель пути, который не несёт трафик, и
+# открывает его для проверки раз в несколько часов. Сам EXIT не знает, несёт ли
+# он трафик, поэтому рукопожатие считается свежим в пределах самого долгого
+# перерыва между проверками. После запуска интерфейса рукопожатия ещё не было:
+# столько же даётся с этого момента.
+handshake_recent_or_awaited() {
+    local interface="$1" max_age="$2" unit="$3" started uptime
+    handshake_recent "$interface" "$max_age" && return 0
+    started="$(systemctl show --property=ActiveEnterTimestampMonotonic --value "$unit" 2>/dev/null)"
+    uptime="$(awk '{print int($1)}' /proc/uptime)"
+    [[ "$started" =~ ^[0-9]+$ ]] &&
+        (( started > 0 && uptime - started / 1000000 <= max_age ))
+}
+{% endif %}
 
 {% if awg_node_role == 'entry' and (entry_standby_exit_enabled | default(false) | bool) %}
 # Туннель, в который сейчас ведёт маршрут таблицы EXIT: его выбирает переключатель
@@ -912,7 +954,7 @@ check 'свежий handshake ENTRY–EXIT' handshake_recent {{ entry_exit_inter
 check 'MTU межсерверного интерфейса применён' interface_mtu_is {{ entry_exit_interface | quote }} {{ awg3_transit_effective_mtu | int }}
 check 'полный профиль AWG 3+ до EXIT сервера применён' awg3_transit_profile_is_complete {{ entry_exit_interface | quote }}
 {% else %}
-check 'свежий handshake ENTRY–EXIT' handshake_recent {{ entry_exit_interface | quote }} 180
+check 'свежий handshake ENTRY–EXIT' {{ 'handshake_recent_or_resting' if health_cold_standby else 'handshake_recent' }} {{ entry_exit_interface | quote }} 180
 check 'MTU межсерверного интерфейса применён' interface_mtu_is {{ entry_exit_interface | quote }} {{ awg3_shared_effective_mtu | default(entry_awg1_mtu, true) | int }}
 check 'полный профиль AWG 3+ до EXIT сервера применён' awg3_transit_profile_is_complete {{ entry_exit_interface | quote }}
 {% endif %}
@@ -1012,12 +1054,19 @@ check 'обычные и mobile-клиенты взаимно изолирова
 {% endif %}
 check 'принудительное перенаправление DNS UDP' iptables -w 10 -t nat -C PREROUTING -i {{ entry_client_interface | quote }} -s {{ entry_client_subnet | quote }} -p udp --dport 53 -j DNAT --to-destination {{ (entry_client_listen_address ~ ':53') | quote }}
 direct_ports_present=false
+# Список лежит в хранилище runtime-секретов. Пока оно закрыто, файла нет:
+# перенаправление из него обрывало всю программу на этом месте, проверки ниже не
+# выполнялись, а самовосстановление принимало их за пройденные.
+direct_ports_list=''
+if [[ -r {{ entry_ru_direct_tcp_ports_file | quote }} ]]; then
+    direct_ports_list="$(cat {{ entry_ru_direct_tcp_ports_file | quote }})"
+fi
 while IFS= read -r direct_port; do
     [[ -z "$direct_port" ]] && continue
     direct_ports_present=true
     check "прямой порт $direct_port force_ru обходит прокси" direct_port_bypasses_proxy force_ru "$direct_port"
     check "прямой российский порт $direct_port обходит прокси" direct_port_bypasses_proxy ru "$direct_port"
-done <{{ entry_ru_direct_tcp_ports_file | quote }}
+done <<<"$direct_ports_list"
 if [[ "$direct_ports_present" == false ]]; then
     check 'политика прямых российских портов пуста' direct_bypass_absent
 else
@@ -1146,7 +1195,11 @@ check 'свежий handshake EXIT–ENTRY' handshake_recent {{ exit_awg_interfa
 check 'MTU межсерверного интерфейса EXIT применён' interface_mtu_is {{ exit_awg_interface | quote }} {{ awg3_transit_effective_mtu | int }}
 check 'полный профиль AWG 3+ EXIT сервера применён' awg3_transit_profile_is_complete {{ exit_awg_interface | quote }}
 {% else %}
+{% if health_cold_standby %}
+check 'свежий handshake EXIT–ENTRY' handshake_recent_or_awaited {{ exit_awg_interface | quote }} {{ (entry_exit_path_cold_check_seconds | default([7200, 21600]))[1] | int + 3600 }} {{ ('awg-quick@' ~ exit_awg_interface ~ '.service') | quote }}
+{% else %}
 check 'свежий handshake EXIT–ENTRY' handshake_recent {{ exit_awg_interface | quote }} 180
+{% endif %}
 check 'MTU межсерверного интерфейса EXIT применён' interface_mtu_is {{ exit_awg_interface | quote }} {{ awg3_shared_effective_mtu | default(exit_awg_mtu, true) | int }}
 check 'полный профиль AWG 3+ EXIT сервера применён' awg3_transit_profile_is_complete {{ exit_awg_interface | quote }}
 {% endif %}

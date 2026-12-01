@@ -27,6 +27,9 @@ security_finalize_admin_access: false
 security_controller_repo_path: /root/KalimeraWG
 security_root_authorized_keys_path: /root/.ssh/authorized_keys
 security_admin_command_path: /usr/local/libexec/kalimera-admin-command
+# Та же программа для команд, которым нужен пароль sudo: правила NOPASSWD для
+# этого имени нет.
+security_admin_password_command_path: /usr/local/libexec/kalimera-admin-password
 # Удалённый отчёт cascade-check: ENTRY заходит на EXIT и FRONT только отдельным
 # пользователем, только с адреса ENTRY и только с командой отчёта. Основной
 # административный вход этими правилами не ограничивается.
@@ -65,3 +68,24 @@ security_coredump_dropin_path: /etc/systemd/coredump.conf.d/90-kalimerawg-no-sto
 security_volatile_accounting_tmpfiles_path: /etc/tmpfiles.d/90-kalimerawg-volatile-accounting.conf
 security_volatile_accounting_dir: /run/kalimerawg-accounting
 security_ufw_logging_level: 'off'
+
+# Проверка адреса сервера (roles/entry_exit_path, раздел "Причина отказа" в
+# переключателе путей). На TCP-соединение с этим портом EXIT отвечает отказом
+# (RST) только ENTRY и второму EXIT, остальным не отвечает вовсе, как на любой
+# закрытый порт. Служба на порту не слушает. По ответу переключатель на ENTRY
+# отличает блокировку адреса сервера от сбоя самого сервера: напрямую из России
+# и через второй EXIT, то есть из-за рубежа. Правило ставится, только когда в
+# каскаде два EXIT. SSH для этого не годится: Fail2Ban на EXIT считает
+# соединение без входа попыткой взлома.
+security_liveness_enabled: true
+security_liveness_port: 4434
+security_liveness_state_path: "{{ security_ufw_state_dir }}/liveness-sources"
+
+# Частные сети, куда клиенты VPN не пересылаются ни на ENTRY, ни на EXIT:
+# за WAN-интерфейсом облачного сервера часто лежит внутренняя сеть хостера с
+# его служебными сервисами. 169.254.0.0/16 (metadata) закрыт отдельным правилом.
+security_client_private_destinations:
+  - 10.0.0.0/8
+  - 172.16.0.0/12
+  - 192.168.0.0/16
+  - 100.64.0.0/10

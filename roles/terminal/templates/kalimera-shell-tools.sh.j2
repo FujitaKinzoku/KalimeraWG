@@ -42,6 +42,16 @@ if [[ $EUID -ne 0 && -x /usr/local/libexec/kalimera-admin-command ]]; then
     _kalimera_admin() {
         sudo -n /usr/local/libexec/kalimera-admin-command "$@"
     }
+    # Команды, которые раскрывают секреты каскада или передают рабочую учётную
+    # запись на новый сервер: sudo спрашивает пароль администратора.
+    _kalimera_admin_password() {
+        if [[ ! -x /usr/local/libexec/kalimera-admin-password ]]; then
+            _kalimera_admin "$@"
+            return
+        fi
+        echo 'Команда требует пароль sudo учётной записи администратора.' >&2
+        sudo /usr/local/libexec/kalimera-admin-password "$@"
+    }
     function kalimera-status { _kalimera_admin kalimera-status "$@"; }
     function kalimera-test { _kalimera_admin kalimera-test "$@"; }
     function awg-health { _kalimera_admin awg-health "$@"; }
@@ -54,7 +64,13 @@ if [[ $EUID -ne 0 && -x /usr/local/libexec/kalimera-admin-command ]]; then
 {% if awg_node_role | default('') == 'exit' %}
     function transport-guard { _kalimera_admin transport-guard "$@"; }
 {% endif %}
-    function controller-backup { _kalimera_admin controller-backup "$@"; }
+    function controller-backup {
+        if [[ "$*" == key ]]; then
+            _kalimera_admin_password controller-backup key
+        else
+            _kalimera_admin controller-backup "$@"
+        fi
+    }
     function server-audit { _kalimera_admin server-audit "$@"; }
     function self-heal { _kalimera_admin self-heal "$@"; }
     function maintenance { _kalimera_admin maintenance "$@"; }
@@ -81,7 +97,13 @@ if [[ $EUID -ne 0 && -x /usr/local/libexec/kalimera-admin-command ]]; then
     function telegram-test { _kalimera_admin telegram-test "$@"; }
     function kalimera-secretctl { _kalimera_admin kalimera-secretctl "$@"; }
     function kalimera-updates { _kalimera_admin kalimera-updates "$@"; }
-    function kalimera-deploy { _kalimera_admin kalimera-deploy "$@"; }
+    function kalimera-deploy {
+        case "$*" in
+            '--resume --replace-front'|'--resume --enable-standby-exit'|'--resume --replace-exit')
+                _kalimera_admin_password kalimera-deploy "$@" ;;
+            *) _kalimera_admin kalimera-deploy "$@" ;;
+        esac
+    }
 fi
 
 # Справка показывается один раз для каждого нового SSH/терминального сеанса.

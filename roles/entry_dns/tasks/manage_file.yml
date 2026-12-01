@@ -39,6 +39,9 @@
     dest: >-
       {{ entry_dns_backup_dir }}/{{ entry_dns_file.name }}.{{ ansible_date_time.iso8601_basic_short }}
     remote_src: true
+    # Время в имени одно на весь запуск. Если файл меняется дважды за запуск,
+    # остаётся первая копия: в ней конфигурация, какой она была до deploy.
+    force: false
     owner: root
     group: root
     mode: "0600"

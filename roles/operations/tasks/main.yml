@@ -76,6 +76,7 @@
     - {src: ssh-key-audit.sh.j2, dest: ssh-key-audit}
     - {src: kalimera-updates.sh.j2, dest: kalimera-updates}
     - {src: reboot-guard.sh.j2, dest: kalimera-reboot-guard}
+    - {src: kalimera-swap.sh.j2, dest: kalimera-swap}
 
 # Еженедельное окно ENTRY: сводка в Telegram и автоматическая перезагрузка
 # каскада. Состояние автоматики хранится на диске: оно должно пережить
@@ -154,7 +155,29 @@
     - awg-maintenance.timer
     - kalimera-updates.service
     - kalimera-updates.timer
+    - kalimera-swap.service
   notify: Перезагрузить модули systemd для администрирования
+
+# Подкачка на диске: через неё секреты из памяти попадают на постоянный диск.
+# Образ хостера может включать её сам. Она выключается здесь и при каждой
+# загрузке, когда серверу хватает памяти (awg_swap_policy, awg_swap_min_ram_mb);
+# на маленьком сервере остаётся, и server-audit сообщает об этом замечанием.
+- name: Включение проверки подкачки при загрузке
+  ansible.builtin.systemd_service:
+    name: kalimera-swap.service
+    enabled: true
+    daemon_reload: true
+
+- name: Выключение подкачки на диске, когда памяти достаточно
+  ansible.builtin.command:
+    argv: [/usr/local/sbin/kalimera-swap, apply]
+  register: operations_swap_apply
+  changed_when: "'changed=yes' in operations_swap_apply.stdout"
+
+- name: Сообщение о подкачке на диске
+  ansible.builtin.debug:
+    msg: "{{ operations_swap_apply.stdout_lines[1] | default(operations_swap_apply.stdout) }}"
+  when: "'state=none changed=no' not in operations_swap_apply.stdout"
 
 - name: "Создание: администрирование - этап 8"
   ansible.builtin.file:
@@ -503,12 +526,18 @@
 
 # Таймер включён и тогда, когда автоматическая перезагрузка выключена: в то же
 # окно уходит еженедельная сводка. Перезапуск таймера применяет новое время.
+# Еженедельному окну нужен управляющий репозиторий на этом же сервере. Когда
+# каскадом управляют с отдельного компьютера, репозитория на ENTRY нет: таймер
+# раньше включался всё равно, задание молча ничего не делало, а экран входа
+# обещал автоматическую перезагрузку.
 - name: Включение еженедельного окна ENTRY
   ansible.builtin.systemd_service:
     name: kalimera-weekly.timer
-    enabled: true
-    state: restarted
+    enabled: "{{ kalimera_weekly_on_this_server | bool }}"
+    state: "{{ 'restarted' if kalimera_weekly_on_this_server | bool else 'stopped' }}"
     daemon_reload: true
+  vars:
+    kalimera_weekly_on_this_server: "{{ (ansible_connection | default('ssh')) == 'local' }}"
   when: awg_node_role == 'entry'
 
 - name: Включение ежедневной резервной копии контроллера
@@ -572,4 +601,17 @@
     path: "{{ awg_telegram_monitor_env_path }}"
     state: absent
   when: not awg_telegram_monitor_enabled | bool
+  no_log: true
+
+# При runtime secrets файл выше - ссылка в tmpfs. Удалялась только ссылка: копия
+# с токеном оставалась в tmpfs, роль runtime_secrets возвращала ссылку и снова
+# запечатывала токен в пакет, поэтому после --disable-telegram токен продолжал
+# жить на сервере.
+- name: Удаление токена Telegram из хранилища runtime-секретов
+  ansible.builtin.file:
+    path: "{{ runtime_secrets_runtime_root | default('/run/kalimera-secrets') }}/telegram"
+    state: absent
+  when:
+    - not awg_telegram_monitor_enabled | bool
+    - runtime_secrets_enabled | default(false) | bool
   no_log: true

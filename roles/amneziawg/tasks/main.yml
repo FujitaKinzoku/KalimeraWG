@@ -354,6 +354,44 @@
     name: amneziawg
     state: present
 
+# Новый пакет собирает новый модуль, но в памяти остаётся прежний: выгрузить его
+# можно, только остановив все туннели. Проверка каскада после обновления поэтому
+# идёт на прежнем модуле, а новый впервые загружается при перезагрузке. Раньше об
+# этом ничто не сообщало. Теперь сервер получает отметку «нужна перезагрузка»:
+# её показывают экран входа и cascade-check, а перезагрузку с проверкой каждого
+# сервера выполняет cascade-reboot.
+- name: Сверка загруженного модуля AmneziaWG с установленным
+  ansible.builtin.shell: |
+    loaded="$(cat /sys/module/amneziawg/srcversion 2>/dev/null || true)"
+    installed="$(/usr/sbin/modinfo -k {{ ansible_kernel | quote }} -F srcversion amneziawg 2>/dev/null || true)"
+    if [[ -n "$loaded" && -n "$installed" && "$loaded" != "$installed" ]]; then
+      echo pending
+    fi
+  args:
+    executable: /bin/bash
+  register: amneziawg_module_pending
+  changed_when: false
+  failed_when: false
+
+- name: Отметка перезагрузки для нового модуля AmneziaWG
+  ansible.builtin.shell: |
+    set -eu
+    [ -e /var/run/reboot-required ] || echo '*** System restart required ***' >/var/run/reboot-required
+    grep -Fxq amneziawg-dkms /var/run/reboot-required.pkgs 2>/dev/null ||
+      echo amneziawg-dkms >>/var/run/reboot-required.pkgs
+  args:
+    executable: /bin/bash
+  changed_when: true
+  when: "'pending' in (amneziawg_module_pending.stdout | default(''))"
+
+- name: Сообщение о модуле AmneziaWG, который загрузится после перезагрузки
+  ansible.builtin.debug:
+    msg: >-
+      Новый модуль ядра AmneziaWG установлен, но сейчас работает прежний: проверка
+      каскада прошла на нём. Новый модуль загрузится после перезагрузки сервера.
+      Перезагрузите серверы по одному с проверкой: на ENTRY cascade-reboot --yes
+  when: "'pending' in (amneziawg_module_pending.stdout | default(''))"
+
 # Хранилище заполняется только после успешной установки и проверки модуля.
 # Поиск идёт по точной версии установленного пакета, поэтому лишняя копия
 # новой версии после отката не будет выбрана вместо прежней.

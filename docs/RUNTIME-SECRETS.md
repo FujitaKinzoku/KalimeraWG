@@ -72,7 +72,7 @@ sudo kalimera-secretctl seal
 не на ENTRY или EXIT:
 
 ```bash
-python3 scripts/export-runtime-recovery-share.py \
+sudo python3 scripts/export-runtime-recovery-share.py \
   --repo-root /root/KalimeraWG \
   --vault-password-file /root/.config/awg-iac/production-vault.pass \
   --share-index 5 \

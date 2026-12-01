@@ -27,9 +27,12 @@ install_controller_packages() {
 for command in python3 ssh ssh-keygen ssh-copy-id openssl sshpass ssss-split ssss-combine; do
     if ! command -v "$command" >/dev/null 2>&1; then
         printf 'Не хватает зависимостей управляющего окружения. Установить автоматически? [Y/n]: '
-        if [[ -t 0 ]]; then
+        if [[ -t 0 && ( -z "${SUDO_USER:-}" || "${SUDO_USER}" == root ) ]]; then
             # Включаем GNU Readline, хотя сам загрузочный сценарий неинтерактивен.
             # Это обеспечивает работу Backspace, Delete и клавиш со стрелками.
+            # Только при прямом запуске от root: readline bash умеет раскрывать
+            # $(...) в набранной строке (Esc, Ctrl-E), а через sudo без пароля
+            # этот вопрос мог бы увидеть ограниченный администратор.
             IFS= read -e -r answer
         else
             IFS= read -r answer
@@ -50,6 +53,16 @@ fi
     --require-hashes -r "$repo_root/requirements.lock"
 "$controller_venv/bin/ansible-galaxy" collection install \
     -r "$repo_root/requirements.yml" >/dev/null
+
+# Ansible формирует шаблоны и модули во временном каталоге управляющего узла, и
+# в них попадают секреты: ключи туннелей, доли ключа хранилища. По умолчанию это
+# ~/.ansible/tmp на постоянном диске. Каталог переносится в tmpfs, как остальные
+# секреты каскада; ANSIBLE_LOCAL_TEMP, заданный владельцем, не трогается.
+if [[ $EUID -eq 0 && -z "${ANSIBLE_LOCAL_TEMP:-}" && -d /run && -w /run ]]; then
+    if install -d -m 0700 -o root -g root /run/kalimera-ansible 2>/dev/null; then
+        export ANSIBLE_LOCAL_TEMP=/run/kalimera-ansible/tmp
+    fi
+fi
 
 export PATH="$controller_venv/bin:$PATH"
 exec "$controller_venv/bin/python" \

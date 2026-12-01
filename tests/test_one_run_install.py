@@ -551,7 +551,8 @@ class SectionTests(unittest.TestCase):
         server = StandbyQuestionTests.SERVER
         transport = deploy.TransitTlsAnswers(443, {"exit-managed": "a.example.com", STANDBY: "b.example.com"})
         result = self.ask([True, True, True], server, transport)
-        self.assertEqual(result, deploy.InstallResilience(server, transport, True, True, True))
+        # С резервным EXIT тем же ответом включается и холодный резерв.
+        self.assertEqual(result, deploy.InstallResilience(server, transport, True, True, True, True))
         self.assertEqual([call.args[1] for call in self.asked.call_args_list], [True, True, True])
         # Имена сверяются с адресами обоих EXIT, порт - с их портами SSH.
         self.tls.assert_called_once_with(
@@ -582,8 +583,10 @@ class SectionTests(unittest.TestCase):
         self.assertEqual(
             text,
             "резервный EXIT (203.0.113.7), запасной транспорт на TCP/8443, уход с теряющего пути, "
-            "маскировка размеров пакетов",
+            "холодный резерв, маскировка размеров пакетов",
         )
+        refused = deploy.InstallResilience(server, None, False, False, False, False)
+        self.assertEqual(deploy.install_resilience_summary(refused), "резервный EXIT (203.0.113.7)")
 
     def test_mobile_fields_follow_the_masking_choice(self) -> None:
         plain = deploy.install_mobile_features(False)

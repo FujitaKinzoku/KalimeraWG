@@ -372,10 +372,59 @@ class TransitSizeRandomisationTests(unittest.TestCase):
 
     def test_transit_keeps_the_rest_of_the_awg31_profile(self) -> None:
         defaults = yaml.safe_load(self.DEFAULTS.read_text(encoding="utf-8"))
-        self.assertEqual(defaults["awg3_rekey_after_time"], "120-180")
+        self.assertEqual(defaults["awg3_rekey_after_time"], "100-120")
         self.assertEqual(defaults["awg3_reject_after_time"], "180-240")
         self.assertEqual(defaults["awg3_max_handshake_attempts"], "18-24")
         self.assertFalse(defaults["awg3_disable_cookies"])
+
+
+class TransitTimerTests(unittest.TestCase):
+    """Таймеры межсерверного канала те же, что у профиля mobile/AWG3+.
+
+    Ключ обновляет первый пакет, отправленный после RekeyAfterTime, поэтому возраст
+    рукопожатия доходит до суммы верхних границ RekeyAfterTime и keepalive. С
+    прежними 120-180 он мог дойти до 180-205 секунд: больше порога awg-health и
+    вплотную к отказу ключа (RejectAfterTime от 180).
+    """
+
+    ROLES = Path(__file__).parents[1] / "roles"
+
+    def defaults(self, role: str) -> dict:
+        return yaml.safe_load((self.ROLES / role / "defaults" / "main.yml").read_text(encoding="utf-8"))
+
+    def test_channel_between_the_servers_uses_the_timers_of_the_mobile_profile(self) -> None:
+        transit = self.defaults("awg3_transit")
+        mobile = self.defaults("awg3_mobile")
+        for name in ("rekey_after_time", "rekey_timeout", "reject_after_time", "keepalive_timeout",
+                     "max_handshake_attempts", "persistent_keepalive"):
+            self.assertEqual(transit[f"awg3_{name}"], mobile[f"awg3_mobile_{name}"], name)
+
+    def test_handshake_stays_younger_than_the_key_lives(self) -> None:
+        transit = self.defaults("awg3_transit")
+        rekey = int(transit["awg3_rekey_after_time"].split("-")[1])
+        reject = int(transit["awg3_reject_after_time"].split("-")[0])
+        # Верхние границы равны значениям обычного WireGuard.
+        self.assertEqual(rekey, 120)
+        self.assertEqual(int(transit["awg3_persistent_keepalive"].split("-")[1]), 25)
+        # На kernel-движке keepalive канала - число, верхняя граница диапазона.
+        self.assertEqual(self.defaults("entry")["entry_standby_exit_persistent_keepalive"], 25)
+        example = yaml.safe_load(
+            (self.ROLES.parent / "inventory" / "example" / "group_vars" / "entry.yml").read_text(encoding="utf-8")
+        )
+        self.assertEqual(example["entry_exit_persistent_keepalive"], 25)
+        # Между обновлением ключа и его отказом - не меньше минуты, как у WireGuard,
+        # а возраст рукопожатия не доходит до порога awg-health (180 секунд).
+        self.assertGreaterEqual(reject - rekey, 60)
+        self.assertLess(rekey + 25, 180)
+        health = (self.ROLES / "health" / "templates" / "awg-health.sh.j2").read_text(encoding="utf-8")
+        self.assertIn("handshake_recent {{ exit_awg_interface | quote }} 180", health)
+
+    def test_every_template_of_the_channel_takes_the_timers_from_one_place(self) -> None:
+        for template in ("entry/templates/awg1.conf.j2", "entry/templates/awg-standby.conf.j2",
+                         "exit/templates/awg0.conf.j2", "awg3_transit/templates/transit.conf.j2"):
+            text = (self.ROLES / template).read_text(encoding="utf-8")
+            self.assertIn("RekeyAfterTime = {{ awg3_rekey_after_time }}", text, template)
+            self.assertIn("RejectAfterTime = {{ awg3_reject_after_time }}", text, template)
 
 
 class FreshInstallTransitEngineTests(unittest.TestCase):

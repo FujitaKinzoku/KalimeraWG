@@ -51,6 +51,8 @@ CONFIG = {
     "exit_transit_interface": {{ terminal_summary_exit_transit_interface | to_json }},
     "transit_engine": {{ terminal_summary_transit_engine | trim | to_json }},
     "standby_exit": {{ 'True' if (entry_standby_exit_enabled | default(false) | bool) else 'False' }},
+    "cold_standby": {{ 'True' if ((entry_exit_path_cold_standby | default(true) | bool) and (entry_exit_path_diagnosis_enabled | default(true) | bool) and (security_liveness_enabled | default(true) | bool) and not (awg3_transit_enabled | default(false) | bool) and (((awg_exit_count | default((groups | default({})).get('exit', []) | length) | int) > 1) if (awg_node_role | default('')) == 'exit' else (entry_standby_exit_enabled | default(false) | bool))) else 'False' }},
+    "resting_file": {{ ((entry_exit_path_state_dir | default('/run/kalimera-exit-path')) ~ '/resting') | to_json }},
     "proxy_disabled_flag": {{ entry_ru_proxy_disabled_flag | default('/run/awg-ru-proxy.disabled') | to_json }},
     "proxy_manual_flag": {{ entry_ru_proxy_manual_disabled_flag | default('/var/lib/awg-routing/ru-proxy.manual-off') | to_json }},
     "default_dot": {{ (entry_dns_dot_upstreams_resolved | default([]) | map(attribute='address') | join(', ')) | to_json }},
@@ -145,6 +147,24 @@ def transit_handshake_fresh(interface: str) -> bool:
         if timestamp > 0 and 0 <= now - timestamp < 180:
             return True
     return False
+
+
+def transit_rests(interface: str) -> bool:
+    """Закрыт ли туннель намеренно: холодный резерв, путь не несёт трафик.
+
+    На ENTRY отдыхающие интерфейсы записывает переключатель путей. EXIT не знает,
+    несёт ли он трафик: при холодном резерве отсутствие свежего рукопожатия на
+    нём - обычное состояние, о туннеле судит awg-health.
+    """
+    if not CONFIG["cold_standby"]:
+        return False
+    if CONFIG["role"] != "entry":
+        return True
+    try:
+        with open(CONFIG["resting_file"], encoding="utf-8") as handle:
+            return interface in handle.read().split()
+    except OSError:
+        return False
 
 
 def wait_for_transit_startup(interface: str, in_boot_grace: bool) -> bool:
@@ -448,7 +468,17 @@ def reboot_required_panel() -> None:
             preferred_label_width=COMMAND_LABEL_WIDTH,
         )
         return
-    if CONFIG.get("auto_reboot"):
+    # На ENTRY автоматику выключает команда cascade-reboot auto off и останавливает
+    # неудавшаяся перезагрузка: тогда сводка не должна обещать, что перезагрузка
+    # выполнится сама. На остальных серверах этих отметок нет.
+    automation_stopped = any(
+        Path(mark).exists()
+        for mark in (
+            "/var/lib/kalimera/cascade-reboot/auto-off",
+            "/var/lib/kalimera/cascade-reboot/auto-blocked",
+        )
+    )
+    if CONFIG.get("auto_reboot") and not automation_stopped:
         # Перезагрузку выполнит автоматика в еженедельное окно: это не тревога, и
         # уведомление в Telegram при каждом входе здесь было бы шумом.
         panel(
@@ -471,62 +501,41 @@ def reboot_required_panel() -> None:
     send_telegram_reboot_notification()
 
 
+REBOOT_NOTICE_MARK = Path("/run/kalimera-reboot-notified")
+TELEGRAM_NOTIFIER = "/usr/local/sbin/awg-telegram-monitor"
+
+
 def send_telegram_reboot_notification() -> None:
-    """Send Telegram notification about required reboot if configured."""
-    telegram_env = Path(
-        "{{ awg_telegram_monitor_env_path | default('/etc/kalimera/telegram.env') }}"
-    )
+    """Сообщить в Telegram, что серверу нужна перезагрузка: один раз на каждое требование.
 
-    # Check for credentials directory override
-    if "CREDENTIALS_DIRECTORY" in os.environ:
-        cred_file = Path(os.environ["CREDENTIALS_DIRECTORY"]) / "telegram.env"
-        if cred_file.exists():
-            telegram_env = cred_file
-
-    if not telegram_env.exists():
-        return
-
+    Отправляет монитор Telegram. Он ставит метку каскада, по которой сообщения
+    двух каскадов различаются в одном чате, и не передаёт токен бота в командной
+    строке, где его видел бы любой пользователь сервера. Раньше сообщение уходило
+    отсюда напрямую при каждом входе и задерживало приглашение до десяти секунд.
+    """
     try:
-        with open(telegram_env, encoding="utf-8") as f:
-            env_vars = {}
-            for line in f:
-                line = line.strip()
-                if "=" in line and not line.startswith("#"):
-                    key, value = line.split("=", 1)
-                    env_vars[key] = value.strip("'\"")
-
-        bot_token = env_vars.get("TELEGRAM_BOT_TOKEN")
-        chat_id = env_vars.get("TELEGRAM_CHAT_ID")
-
-        if not bot_token or not chat_id:
+        stamp = str(int(Path("/var/run/reboot-required").stat().st_mtime))
+    except OSError:
+        return
+    try:
+        if REBOOT_NOTICE_MARK.read_text(encoding="utf-8").strip() == stamp:
             return
-
-        node_role = CONFIG.get("role", "SERVER").upper()
-        message = f"AWG {node_role}: требуется перезагрузка сервера"
-
-        url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
-        data = {
-            "chat_id": chat_id,
-            "text": message,
-        }
-
-        result = run(
-            [
-                "curl",
-                "--silent",
-                "--show-error",
-                "--fail",
-                "--data-urlencode",
-                f"chat_id={chat_id}",
-                "--data-urlencode",
-                f"text={message}",
-                url,
-            ],
-            timeout=10,
+    except OSError:
+        pass
+    if not os.access(TELEGRAM_NOTIFIER, os.X_OK):
+        return
+    node_role = CONFIG.get("role", "SERVER").upper()
+    try:
+        # Без ожидания: вход по SSH не должен ждать ответа Telegram.
+        subprocess.Popen(  # noqa: S603 - фиксированная программа и текст без пользовательских данных
+            [TELEGRAM_NOTIFIER, "--notify", f"AWG {node_role}: требуется перезагрузка сервера"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
         )
-
-        # Silently ignore failures - this is a best-effort notification
-    except (OSError, KeyError, ValueError):
+        REBOOT_NOTICE_MARK.write_text(stamp + "\n", encoding="utf-8")
+    except OSError:
         pass
 
 
@@ -783,6 +792,9 @@ def main() -> int:
     elif in_boot_grace:
         transit_text = "инициализация после загрузки"
         transit_level = "WARN"
+    elif transit_active and transit_rests(local_transit):
+        transit_text = "интерфейс активен; холодный резерв: туннель закрыт между проверками"
+        transit_level = "INFO"
     elif transit_active:
         transit_text = "интерфейс активен; свежий handshake не подтверждён"
         transit_level = "FAIL"

@@ -537,6 +537,18 @@ class VpnUserExportTests(unittest.TestCase):
 
     START = "# I1-I5 - пакеты-приманки"
     END = "export_user_config() {"
+    # Таймеры текущего профиля mobile/AWG3+ на сервере.
+    TIMERS = {
+        "awg3_mobile_rekey_after_time": "100-120",
+        "awg3_mobile_rekey_timeout": "5-8",
+        "awg3_mobile_reject_after_time": "180-240",
+        "awg3_mobile_keepalive_timeout": "10-15",
+        "awg3_mobile_max_handshake_attempts": "18-24",
+        "awg3_mobile_persistent_keepalive": "20-25",
+    }
+    TIMER_LINE = re.compile(
+        r"^(RekeyAfterTime|RekeyTimeout|RejectAfterTime|KeepaliveTimeout|MaxHandshakeAttempts|PersistentKeepalive) = "
+    )
 
     def setUp(self) -> None:
         self.directory = tempfile.TemporaryDirectory()
@@ -558,6 +570,7 @@ class VpnUserExportTests(unittest.TestCase):
             entry_awg0_obfuscation=standard,
             entry_mobile_awg_obfuscation=mobile or {},
             entry_mobile_client_available=mobile is not None,
+            **self.TIMERS,
         )
 
     def export(self, name: str, saved: str, peer_dir: str | None, standard: dict | None = None,
@@ -594,7 +607,40 @@ class VpnUserExportTests(unittest.TestCase):
         exported = self.export("phone", saved, "mobile")
         self.assertEqual(signature_lines(exported)["I1"], self.mobile["i1"])
         self.assertNotEqual(signature_lines(exported)["I1"], self.standard["i1"])
-        self.assertEqual(other_lines(exported), other_lines(saved))
+        self.assertEqual(self.without_timers(exported), self.without_timers(saved))
+
+    def without_timers(self, text: str) -> list[str]:
+        return [line for line in other_lines(text) if not self.TIMER_LINE.match(line)]
+
+    def test_mobile_client_gets_the_current_timers_without_new_keys(self) -> None:
+        # Конфиг выдан до исправления: с диапазонами, при которых рукопожатие на
+        # простаивающем соединении старело дольше срока жизни ключа WireGuard.
+        former = (
+            "RekeyAfterTime = 120-180\nRekeyTimeout = 5-8\nRejectAfterTime = 180-240\n"
+            "KeepaliveTimeout = 10-15\nMaxHandshakeAttempts = 18-24\n"
+        )
+        saved = client_config(self.old_mobile, mobile=True).replace(
+            "RandomTrailers = on\n", former + "RandomTrailers = on\n"
+        ).replace("PersistentKeepalive = 25\n", "PersistentKeepalive = 22-30\n")
+        exported = self.export("phone", saved, "mobile")
+        lines = dict(line.split(" = ", 1) for line in exported.splitlines() if " = " in line)
+        self.assertEqual(lines["RekeyAfterTime"], "100-120")
+        self.assertEqual(lines["PersistentKeepalive"], "20-25")
+        self.assertEqual(lines["RejectAfterTime"], "180-240")
+        # Наибольший возраст рукопожатия на простаивающем соединении не больше,
+        # чем у обычного WireGuard (120 + 25), и меньше срока жизни его ключа.
+        worst = int(lines["RekeyAfterTime"].split("-")[1]) + int(lines["PersistentKeepalive"].split("-")[1])
+        self.assertLessEqual(worst, 145)
+        # Ключи, адрес и остальные поля прежние, порядок строк тот же.
+        self.assertEqual(self.without_timers(exported), self.without_timers(saved))
+        self.assertEqual([line.split(" = ")[0] for line in exported.splitlines()],
+                         [line.split(" = ")[0] for line in saved.splitlines()])
+
+    def test_standard_client_keeps_its_keepalive(self) -> None:
+        # У обычного профиля таймеров нет: PersistentKeepalive остаётся как выдан.
+        saved = client_config(self.old_standard)
+        exported = self.export("router", saved, "main")
+        self.assertIn("PersistentKeepalive = 25\n", exported)
 
     def test_legacy_and_unknown_clients_are_printed_as_saved(self) -> None:
         legacy = client_config(MODULE.awg_legacy_server_obfuscation(), legacy=True)

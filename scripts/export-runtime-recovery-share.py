@@ -6,10 +6,34 @@ from __future__ import annotations
 import argparse
 import os
 import pathlib
+import pwd
 import stat
+import sys
 
-import yaml
-from ansible.parsing.vault import VaultLib, VaultSecret
+try:
+    import yaml
+    from ansible.errors import AnsibleError
+    from ansible.parsing.vault import VaultLib, VaultSecret
+except ModuleNotFoundError:
+    # В системном Python управляющего узла ansible нет: он стоит в окружении,
+    # которое создаёт ./deploy. Команда из документации запускается системным
+    # python3, поэтому программа сама переходит в это окружение. Под sudo
+    # переменная HOME может остаться от вызывающего, поэтому проверяется и
+    # домашний каталог того пользователя, от которого программа работает.
+    _homes = [pathlib.Path.home(), pathlib.Path(pwd.getpwuid(os.geteuid()).pw_dir)]
+    _bases = [pathlib.Path(os.environ["XDG_DATA_HOME"])] if os.environ.get("XDG_DATA_HOME") else []
+    _bases += [home / ".local" / "share" for home in _homes]
+    _candidates = [base / "awg-iac" / "controller-venv" / "bin" / "python" for base in _bases]
+    if os.environ.get("KALIMERA_SHARE_EXPORT_VENV") != "1":
+        for _venv_python in _candidates:
+            if _venv_python.is_file():
+                os.environ["KALIMERA_SHARE_EXPORT_VENV"] = "1"
+                os.execv(str(_venv_python), [str(_venv_python), *sys.argv])
+    raise SystemExit(
+        "Нужны модули ansible и yaml. Они есть в окружении управляющего узла, которое "
+        f"создаёт ./deploy: {_candidates[-1]}. Запустите программу от того же "
+        "пользователя, который запускает deploy (обычно root: sudo python3 ...)."
+    )
 
 
 def fail(message: str) -> None:
@@ -52,7 +76,8 @@ def main() -> None:
         document = yaml.safe_load(plaintext)
         shares = document["vault_runtime_secret_shares"]
         share = shares[args.share_index - 1]
-    except (OSError, KeyError, IndexError, TypeError, ValueError) as error:
+    except (OSError, KeyError, IndexError, TypeError, ValueError, AnsibleError, yaml.YAMLError) as error:
+        # AnsibleError - неверный пароль Vault или повреждённый файл.
         fail(f"Не удалось получить указанную долю: {type(error).__name__}")
     if not isinstance(share, str) or not share:
         fail("Резервная доля имеет неправильный формат")

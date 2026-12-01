@@ -64,6 +64,16 @@
         entry_dns_backup_dir: "{{ entry_dns_backup_root }}/unbound"
         entry_dns_service_to_restart: unbound.service
 
+    # Зоны российских имён и исключения se-domain строятся с учётом режима
+    # пересылки. Без пересборки исключения внутри .ru/.рф оставались на прежних
+    # серверах до следующего deploy. Ошибку здесь покажет проверка каскада.
+    - name: Пересборка зон российских имён после смены пересылки
+      ansible.builtin.command:
+        argv: [/usr/local/sbin/awg-ru-dns-sync]
+        removes: /usr/local/sbin/awg-ru-dns-sync
+      changed_when: false
+      failed_when: false
+
     - name: Удаление каталога новой конфигурации пересылки
       ansible.builtin.file:
         path: "{{ entry_dns_candidate_root }}"

@@ -202,6 +202,37 @@ audit_probe() {
     return "$rc"
 }
 
+# Состояние подкачки и текст замечания даёт kalimera-swap: он же решает при
+# deploy и при загрузке, выключать ли её. Замечания нет, когда подкачки на диске
+# нет или владелец оставил её сам (awg_swap_policy: keep).
+swap_state=''
+swap_message=''
+swap_hint='на ENTRY: kalimera-deploy --resume выключит её; сразу: sudo kalimera-swap apply'
+read_swap_state() {
+    local report
+    report="$(/usr/local/sbin/kalimera-swap status 2>/dev/null || true)"
+    swap_state="$(sed -n 1p <<<"$report")"
+    swap_message="$(sed -n 2p <<<"$report")"
+    if [[ -z "$swap_state" ]]; then
+        # Программы ещё нет (сервер не обновлён): проверка прежняя.
+        if [[ -z "$(swapon --show --noheadings 2>/dev/null)" ]]; then
+            swap_state=none
+        else
+            swap_state=pending
+        fi
+    fi
+    case "$swap_state" in
+        none) swap_message="${swap_message:-подкачка на диске выключена: секреты из памяти не попадают на диск}" ;;
+        kept-low-ram) swap_hint='добавьте серверу памяти; принять риск и убрать замечание: awg_swap_policy: keep в inventory' ;;
+        kept-busy) swap_hint='освободите память и повторите: sudo kalimera-swap apply' ;;
+    esac
+    swap_message="${swap_message:-включена подкачка на диске: секреты из памяти могут попасть на диск}"
+}
+
+swap_disk_ok() {
+    [[ "$swap_state" == none || "$swap_state" == kept-policy ]]
+}
+
 record_as() {
     local severity="$1" label="$2"
     shift 2
@@ -286,6 +317,8 @@ audit_hint() {
             hint='AppArmor включается ядром хостинга; на работу каскада не влияет' ;;
         *'контейнерный runtime'*)
             hint='если Docker/Podman не нужны: sudo systemctl disable --now docker.service podman.service containerd.service' ;;
+        *'подкачк'*)
+            hint="$swap_hint" ;;
         *'внешние слушатели'*)
             hint='порты и программы показывает server-audit; лишнюю службу остановите и отключите' ;;
     esac
@@ -509,6 +542,21 @@ unexpected_public_listeners() {
     done
     read -r port_low port_high </proc/sys/net/ipv4/ip_local_port_range || true
 {% endif %}
+{% if awg_node_role == 'entry' and (entry_standby_exit_enabled | default(false) | bool) %}
+    # Переключатель путей меняет исходный порт туннеля до EXIT, когда путь не
+    # отвечает (roles/entry_exit_path). Интерфейс тогда слушает не тот порт, что
+    # в конфигурации, и остаётся на нём до перезапуска; входящие на него закрыты
+    # UFW. Порт берётся из состояния переключателя и принимается только в
+    # диапазоне, из которого переключатель его выбирает.
+    local rotated
+    while read -r rotated; do
+        if [[ "$rotated" =~ ^[0-9]+$ ]] &&
+            (( rotated >= {{ (entry_exit_path_source_port_range | default([21000, 32000]))[0] | int }} &&
+               rotated <= {{ (entry_exit_path_source_port_range | default([21000, 32000]))[1] | int }} )); then
+            known_udp="$known_udp $rotated"
+        fi
+    done < <(grep -oE '"source_port": *[0-9]+' {{ ((entry_exit_path_state_dir | default('/run/kalimera-exit-path')) ~ '/state.json') | quote }} 2>/dev/null | grep -oE '[0-9]+$' || true)
+{% endif %}
 
     while read -r proto _ _ _ endpoint _ process; do
         [[ -n "$endpoint" ]] || continue
@@ -688,6 +736,12 @@ record_warn_result \
     'контейнерный runtime не расширяет поверхность атаки' \
     'обнаружен активный контейнерный runtime' \
     no_container_runtime
+# Секреты каскада лежат в tmpfs, а страницы tmpfs и памяти служб при нехватке
+# памяти уходят в подкачку, то есть на постоянный диск. Образ хостера может
+# включать её сам. Deploy выключает её, когда серверу хватает памяти. Замечание,
+# а не ошибка: каскад при этом работает.
+read_swap_state
+record_warn_result "$swap_message" "$swap_message" swap_disk_ok
 record_warn_result \
     'неожиданные внешние слушатели не обнаружены' \
     'обнаружены неожиданные внешние слушатели' \

@@ -20,8 +20,18 @@ EXIT. Проверка - TCP-соединения через сам туннел
 путь не отвечал совсем, считаются отдельно. На выбор пути счёт не влияет, его
 показывают exit-path status и cascade-check.
 
+Когда путь не отвечает, переключатель определяет причину - блокировка адреса
+сервера, фильтр по протоколу, сбой сервера или потеря им выхода в интернет - и
+меняет исходный порт туннеля (раздел "Причина отказа и исходный порт" ниже).
+
+Холодный резерв (cold_standby): туннель пути, который не несёт трафик, закрыт.
+О сервере сообщает сердцебиение - TCP-соединение мимо туннеля в случайные
+моменты, - а сам туннель открывается для проверки раз в несколько часов, тоже в
+случайное время (раздел "Холодный резерв" ниже).
+
 Состояние лежит в /run и после перезагрузки начинается с основного пути.
-Закрепление пути командой use хранится в /var/lib и перезагрузку переживает.
+Закрепление пути командой use и журнал отказов хранятся в /var/lib и
+перезагрузку переживают.
 """
 
 from __future__ import annotations
@@ -30,6 +40,7 @@ import argparse
 import fcntl
 import json
 import os
+import random
 import shutil
 import socket
 import subprocess
@@ -124,6 +135,62 @@ class Config:
         # Цепочка межсетевого экрана, которой ENTRY закрывает у себя прямой
         # транспорт пути, пока тот идёт запасным.
         self.transport_chain = str(document.get("transport_chain", "KALIMERA-TRANSIT"))
+        # Причина отказа пути и смена исходного порта (см. раздел "Причина отказа"
+        # ниже). Без этих ключей оба правила выключены.
+        # Неверное значение выключает только своё правило: переключение путей
+        # важнее, и из-за опечатки в необязательной настройке оно стоять не должно.
+        # Что именно выключено, показывает exit-path status.
+        self.problems: list[str] = []
+        self.source_port_range: tuple[int, int] | None = None
+        ports = document.get("source_port_range") or []
+        if ports:
+            try:
+                low, high = (int(value) for value in ports)
+                if not 1024 <= low < high <= 65535:
+                    raise ValueError
+                self.source_port_range = (low, high)
+            except (TypeError, ValueError):
+                self.problems.append(
+                    "диапазон исходных портов туннеля задан неверно: смена порта выключена"
+                )
+        self.source_port_after_seconds = int(document.get("source_port_after_seconds", 30))
+        self.source_port_retry_seconds = int(document.get("source_port_retry_seconds", 480))
+        # Порт, на котором EXIT отвечает отказом только ENTRY и второму EXIT; 0 -
+        # причина отказа не определяется.
+        self.liveness_port = int(document.get("liveness_port", 0))
+        if not 0 <= self.liveness_port <= 65535:
+            self.liveness_port = 0
+            self.problems.append(
+                "порт проверки адреса сервера задан неверно: причина отказа не определяется"
+            )
+        self.liveness_check_seconds = int(document.get("liveness_check_seconds", 3600))
+        # Ответ проверки старше этого срока до начала отказа ничего не доказывает.
+        self.liveness_valid_seconds = int(document.get("liveness_valid_seconds", 10800))
+        self.diagnosis_after_seconds = int(document.get("diagnosis_after_seconds", 120))
+        # Через сколько секунд причина проверяется повторно, пока не подтверждена,
+        # и как часто потом.
+        self.diagnosis_confirm_seconds = int(document.get("diagnosis_confirm_seconds", 180))
+        self.diagnosis_interval_seconds = int(document.get("diagnosis_interval_seconds", 300))
+        self.episodes_file = (
+            Path(document["episodes_file"]) if document.get("episodes_file") else None
+        )
+        # Холодный резерв (см. раздел "Холодный резерв" ниже). Без ключа выключен.
+        # Сроки - диапазоны: каждый следующий срок выбирается из диапазона заново.
+        self.cold_heartbeat_range = (180, 540)
+        self.cold_check_range = (7200, 21600)
+        self.cold_standby = bool(document.get("cold_standby")) and self._load_cold(document)
+        # Что задано в настройках: при холодном резерве оба резолвера нужны только
+        # на время, пока действующий путь не отвечает (см. reserve_resolver_usable).
+        self.dns_both_configured = self.dns_both_exits
+        if self.cold_standby:
+            # Туннель до резолвера отдыхающего пути закрыт: зарубежные имена
+            # пересылаются только резолверу пути, который несёт трафик.
+            self.dns_both_exits = False
+            # Ответ проверки адреса из-за рубежа обновляется вместе с проверкой
+            # туннеля отдыхающего пути и не должен устареть до следующей.
+            self.liveness_valid_seconds = max(
+                self.liveness_valid_seconds, self.cold_check_range[1] + 3600
+            )
         if not self.targets or not (1 <= self.quorum <= len(self.targets)):
             raise ValueError("число ответивших адресов должно быть от 1 до числа адресов")
         if self.fail_threshold < 1 or self.failback_seconds < 0:
@@ -149,6 +216,47 @@ class Config:
     def transport_label(self, name: str, transport: str) -> str:
         return str(self.transport(name, transport).get("label", transport))
 
+    def direct_endpoint(self, name: str) -> str:
+        """Адрес и порт сервера, куда туннель пути идёт напрямую; пусто, если не задан."""
+        items = self.transports(name)
+        if items:
+            return str(items[0]["endpoint"])
+        return str(self.paths[name].get("endpoint") or "")
+
+    def keepalive(self, name: str) -> int:
+        """Keepalive туннеля пути из его конфигурации; 0 - переключатель его не трогает."""
+        try:
+            return max(0, int(self.paths[name].get("keepalive") or 0))
+        except (TypeError, ValueError):
+            return 0
+
+    def _load_cold(self, document: dict) -> bool:
+        """Прочитать сроки холодного резерва; False, если включить его нельзя."""
+        try:
+            beat = [int(value) for value in document.get("cold_heartbeat_seconds", [180, 540])]
+            check = [int(value) for value in document.get("cold_check_seconds", [7200, 21600])]
+            if len(beat) != 2 or len(check) != 2:
+                raise ValueError
+            if not (30 <= beat[0] <= beat[1] and 600 <= check[0] <= check[1]):
+                raise ValueError
+        except (TypeError, ValueError):
+            self.problems.append("сроки холодного резерва заданы неверно: холодный резерв выключен")
+            return False
+        # Сердцебиение - проверка адреса сервера; закрыть туннель можно, только
+        # зная, куда он идёт.
+        if self.liveness_port <= 0 or any(
+            not self.paths[name].get("server_address") or ":" not in self.direct_endpoint(name)
+            for name in PATH_NAMES
+        ):
+            self.problems.append(
+                "холодному резерву нужны проверка адреса сервера и адрес туннеля каждого "
+                "пути: холодный резерв выключен"
+            )
+            return False
+        self.cold_heartbeat_range = (beat[0], beat[1])
+        self.cold_check_range = (check[0], check[1])
+        return True
+
 
 def load_config(path: Path = CONFIG_PATH) -> Config:
     return Config(json.loads(path.read_text(encoding="utf-8")))
@@ -160,6 +268,8 @@ def empty_state() -> dict:
         "since": 0,
         "reason": "",
         "drill_until": 0,
+        # Трафик стоит на резервном пути после учения, а не из-за потерь.
+        "drill_return": False,
         "paths": {
             name: {
                 "fail": 0,
@@ -180,10 +290,56 @@ def empty_state() -> dict:
                 # Адрес прямого транспорта, с которым путь работал: по его смене
                 # видно, что сервер заменён.
                 "direct_endpoint": None,
+                # Исходный порт туннеля, заданный переключателем, когда, и до какого
+                # времени не повторять неудавшуюся смену.
+                "source_port": None,
+                "port_changed_at": 0,
+                "port_retry_at": 0,
+                # До какого времени идёт плановая проверка прямого транспорта.
+                "trial_until": 0,
+                # Проверки адреса сервера из России и из-за рубежа: к какому адресу
+                # относятся, когда следующая проверка впрок, чем ответили последние
+                # и когда каждая в последний раз ответила (0 - молчит).
+                "evidence_address": None,
+                "address_check_due": 0,
+                "address_answers": None,
+                "direct_ok_at": 0,
+                "outside_ok_at": 0,
+                # Последняя проверка причины текущего отказа, подтверждённая
+                # причина, о какой уже сообщено, и сам отказ.
+                "diagnosis": None,
+                "confirmed": None,
+                "diagnosis_notified": "",
+                "notice_retry_at": 0,
+                "episode": None,
+                # Холодный резерв. Закрыт ли туннель сейчас, зачем открыт и когда
+                # открыт в последний раз.
+                "cold": False,
+                "warm_reason": "",
+                "woken_at": 0,
+                # Проверка туннеля: до какого времени идёт, запрошена ли командой, до
+                # какого времени туннель открыт командой, когда следующая, когда и
+                # чем кончилась последняя, сколько проверок подряд не прошли.
+                "check_until": 0,
+                "check_now": False,
+                "hold_until": 0,
+                "check_due": 0,
+                "check_at": 0,
+                "check_ok": None,
+                "check_failures": 0,
+                # Сердцебиение: когда следующее, когда и чем ответило последнее
+                # (None - ещё не было), сколько раз подряд молчало.
+                "beat_due": 0,
+                "beat_at": 0,
+                "beat_ok": None,
+                "beat_misses": 0,
             }
             for name in PATH_NAMES
         },
         "last_switch": None,
+        # Время последней проверки и стоят ли на ENTRY правила, закрывающие туннель.
+        "tick_at": 0,
+        "closed": False,
     }
 
 
@@ -195,7 +351,10 @@ def read_state(cfg: Config) -> dict:
         return state
     if not isinstance(saved, dict) or saved.get("active") not in PATH_NAMES:
         return state
-    for key in ("active", "since", "reason", "drill_until", "last_switch"):
+    for key in (
+        "active", "since", "reason", "drill_until", "drill_return", "last_switch",
+        "tick_at", "closed",
+    ):
         if key in saved:
             state[key] = saved[key]
     for name in PATH_NAMES:
@@ -220,6 +379,16 @@ def write_state(cfg: Config, state: dict) -> None:
     # Отдельный файл с именем интерфейса читают скрипт маршрутизации, сторож
     # RU-прокси и awg-health: им не нужен разбор JSON.
     atomic_write(cfg.state_dir / "active", cfg.interface(state["active"]) + "\n")
+    # Туннели путей холодного резерва, которые не несут трафик и на последней
+    # проверке отвечали: awg-health не ждёт от них свежего рукопожатия.
+    resting = [
+        cfg.interface(name)
+        for name in PATH_NAMES
+        if cfg.cold_standby
+        and name != state["active"]
+        and int(state["paths"][name]["fail"]) == 0
+    ]
+    atomic_write(cfg.state_dir / "resting", "".join(f"{item}\n" for item in resting))
 
 
 def read_mode(cfg: Config) -> str:
@@ -492,10 +661,15 @@ def choose_transport(cfg: Config, state: dict, name: str, now: int) -> tuple[str
     if int(entry.get("transport_drill_until") or 0) > now:
         return names[1], (REASON_TRANSPORT_DRILL if current != names[1] else "")
     if int(entry["fail"]) > 0:
+        # Сроки считаются по проверкам, которые действительно шли: у пути
+        # холодного резерва - с момента, когда его туннель снова открыли.
         if entry.get("transport_ok"):
-            since, limit = entry.get("fail_since"), cfg.transport_fail_seconds
+            since, limit = failing_since(entry), cfg.transport_fail_seconds
         else:
-            since, limit = entry.get("transport_since"), cfg.transport_trial_seconds
+            since = entry.get("transport_since")
+            if since is not None:
+                since = max(int(since), int(entry.get("woken_at") or 0))
+            limit = cfg.transport_trial_seconds
         if since is not None and now - int(since) >= limit:
             return names[(names.index(current) + 1) % len(names)], "путь не отвечает"
         return current, ""
@@ -525,6 +699,9 @@ def ensure_transport(cfg: Config, name: str, transport: str) -> None:
 
     Выполняется при каждой проверке: адрес пира возвращает к значению из
     конфигурации любой перезапуск интерфейса, например во время deploy.
+
+    Пустой транспорт - путь отдыхает в холодном резерве: службы запасного
+    транспорта останавливаются, адрес пира не трогается.
     """
     for item in cfg.transports(name):
         unit = str(item.get("service") or "")
@@ -535,6 +712,8 @@ def ensure_transport(cfg: Config, name: str, transport: str) -> None:
             run_quiet(["systemctl", "start", unit], timeout=60)
         elif item["name"] != transport and running:
             run_quiet(["systemctl", "stop", unit], timeout=60)
+    if not transport:
+        return
     key, endpoint = tunnel_endpoint(cfg, name)
     wanted = str(cfg.transport(name, transport)["endpoint"])
     if key and endpoint != wanted:
@@ -554,14 +733,21 @@ def closed_transport_rules(cfg: Config, state: dict) -> list[list[str]]:
     Поэтому прямой транспорт пути закрыт здесь в обе стороны, пока путь идёт
     запасным: входящие пакеты не трогают адрес пира, а исходящие не уходят на
     EXIT двумя транспортами сразу, даже в секунды после перезапуска интерфейса.
+
+    Теми же правилами закрыт туннель пути, который отдыхает в холодном резерве:
+    что бы ни попало в его интерфейс, наружу не уходит ни одного пакета.
     """
     rules: list[list[str]] = []
     for name in PATH_NAMES:
         names = cfg.transport_names(name)
-        current = state["paths"][name].get("transport")
-        if not names or current not in names or current == names[0]:
+        entry = state["paths"][name]
+        current = entry.get("transport")
+        on_fallback = bool(names) and current in names and current != names[0]
+        if not on_fallback and not entry.get("cold"):
             continue
-        host, _, port = str(cfg.transport(name, names[0])["endpoint"]).rpartition(":")
+        host, _, port = cfg.direct_endpoint(name).rpartition(":")
+        if not host or not port:
+            continue
         rules.append(["-s", host, "-p", "udp", "--sport", port, "-j", "DROP"])
         rules.append(["-d", host, "-p", "udp", "--dport", port, "-j", "DROP"])
     return rules
@@ -669,12 +855,32 @@ def manage_transports(cfg: Config, state: dict, now: int) -> None:
             entry["transport_drill_until"] = 0
             entry["retest_now"] = True
         # Во время deploy интерфейсы перезапускаются: транспорт не меняется, только
-        # восстанавливается.
-        target, reason = (entry["transport"], "") if held else choose_transport(cfg, state, name, now)
+        # восстанавливается. Не меняется он и у пути, который отдыхает в холодном
+        # резерве: его туннель не проверяется, и судить о транспорте не по чему.
+        target, reason = (
+            (entry["transport"], "")
+            if held or entry.get("cold")
+            else choose_transport(cfg, state, name, now)
+        )
         if drill_ended and reason == REASON_RETEST:
             reason = REASON_TRANSPORT_DRILL_END
         if target != entry["transport"]:
             previous = entry["transport"]
+            # Отвечал ли путь на прежнем транспорте. Когда сервер выключен, путь
+            # по кругу пробует оба транспорта и ни на одном не отвечает: такие
+            # смены в Telegram не идут, иначе уведомление приходило бы каждые
+            # одну-три минуты, пока сервер не вернётся.
+            previous_worked = bool(entry.get("transport_ok"))
+            # Возврат на прямой транспорт идёт с нового исходного порта: прежняя
+            # четвёрка адресов и портов могла остаться заблокированной. Правила,
+            # закрывающие прямой транспорт, снимаются ниже, уже после смены порта.
+            if target == names[0]:
+                renew_source_port(cfg, state, name, now)
+            # Плановая проверка прямого транспорта и конец учения прерывают путь
+            # намеренно. Срок - попытка на прямом, возврат на запасной и время,
+            # за которое сторож на EXIT снова его откроет.
+            if reason in (REASON_RETEST, REASON_TRANSPORT_DRILL_END):
+                entry["trial_until"] = now + 2 * cfg.transport_trial_seconds + 60
             # Устойчивость пути считается заново: на новом транспорте он ещё не отвечал.
             entry.update(
                 {
@@ -693,16 +899,1047 @@ def manage_transports(cfg: Config, state: dict, now: int) -> None:
             )
             log(message)
             # О плановой проверке прямого транспорта и об учениях не сообщается.
-            if reason not in (REASON_RETEST, REASON_TRANSPORT_DRILL, REASON_TRANSPORT_DRILL_END):
+            if previous_worked and reason not in (
+                REASON_RETEST, REASON_TRANSPORT_DRILL, REASON_TRANSPORT_DRILL_END
+            ):
                 notify(cfg, message)
-    if not managed:
-        return
     # Сначала правила, потом адрес пира: пакет EXIT, пришедший между ними, вернул
-    # бы туннель на прямой транспорт до следующей проверки.
+    # бы туннель на прямой транспорт до следующей проверки. Правила нужны и без
+    # запасного транспорта: ими закрыт туннель пути холодного резерва; после его
+    # выключения они снимаются той же сверкой.
+    if managed or cfg.cold_standby or state.get("closed"):
+        if not sync_transport_firewall(cfg, state):
+            log("правила, закрывающие прямой транспорт на ENTRY, применить не удалось")
+        state["closed"] = bool(closed_transport_rules(cfg, state))
+    for name in managed:
+        entry = state["paths"][name]
+        ensure_transport(cfg, name, "" if entry.get("cold") else entry["transport"])
+    # Перезапуск интерфейса возвращает keepalive из его конфигурации.
+    for name in PATH_NAMES:
+        if state["paths"][name].get("cold"):
+            ensure_keepalive(cfg, name, True)
+
+
+# --- Причина отказа и исходный порт туннеля ---
+#
+# Когда путь перестал отвечать, по проверке туннеля не видно почему, а от причины
+# зависит, что делать: ждать, менять транспорт или заменять сервер. Переключатель
+# различает случаи двумя проверками адреса сервера. Обе - TCP-соединение с
+# портом, на котором EXIT отвечает отказом только ENTRY и второму EXIT, а
+# остальным не отвечает вовсе:
+#
+#   * из России напрямую, мимо туннеля;
+#   * из-за рубежа: через туннель второго пути, то есть с адреса второго EXIT.
+#
+#   напрямую ответил                      - адрес доступен, не проходит сам туннель;
+#   напрямую молчит, из-за рубежа ответил - сервер работает, а из России его адрес
+#                                           недоступен: блокировка по адресу;
+#   молчит и из-за рубежа                 - сбой сервера или хостера.
+#
+# До проверок адреса смотрится сам туннель: если он обменялся ключами уже после
+# начала отказа, туннель работает, а не отвечают проверочные адреса за ним -
+# сервер потерял выход в интернет, и ни блокировка, ни фильтр тут ни при чём.
+#
+# «Адрес доступен, туннель не проходит» - это не только фильтр: так же выглядит
+# сервер, на котором туннель не запущен, например пока он после перезагрузки
+# открывает хранилище секретов. Отличить одно от другого с ENTRY нельзя, это
+# показывает cascade-check, который спрашивает сам сервер.
+#
+# Пинг для проверки адреса не годится: серверы каскада на него не отвечают, а к
+# заблокированному адресу он, по измерениям 2026 года, проходит в обе стороны.
+#
+# Молчание проверки что-то значит, только если до отказа она отвечала: порт мог
+# закрыть межсетевой экран хостера. Поэтому, пока путь отвечает, обе проверки раз
+# в час выполняются впрок. Проверка, которая молчит у работающего сервера,
+# считается неисправной: её прежний ответ забывается, а повтор идёт через пять
+# минут. Ответы относятся к адресу сервера и забываются, когда сервер заменён.
+#
+# Причина сообщается не сразу. Первая проверка идёт через
+# diagnosis_after_seconds после начала отказа, вторая - ещё через
+# diagnosis_confirm_seconds; в Telegram, в cascade-check и в журнал причина
+# попадает, только когда обе дали один ответ. Иначе каждая перезагрузка EXIT
+# приходила бы сообщением «сбой сервера». Подтверждённая причина остаётся, пока
+# другая не подтверждена так же: одна проверка с иным ответом её не отменяет.
+#
+# Исходный порт. ТСПУ запоминает заблокированное соединение по четвёрке адресов и
+# портов на 420 секунд, и каждый следующий пакет продлевает срок (измерено для
+# QUIC, FOCI 2026). Туннель шлёт пакеты с одного порта и повторяет попытки каждые
+# несколько секунд: такая блокировка для него не кончилась бы никогда. Поэтому
+# путь, который не отвечает на прямом транспорте, меняет исходный порт: через
+# source_port_after_seconds после начала отказа, затем не чаще раза в
+# source_port_retry_seconds и каждый раз перед возвратом на прямой транспорт.
+# Прежняя четвёрка после этого молчит. EXIT принимает пакеты ENTRY с любого порта
+# и переходит на новый адрес по первому подлинному пакету.
+#
+# Плановая проверка прямого транспорта и конец учения - не отказ: на это время
+# (trial_until) причина не определяется, порт сверх возврата не меняется, а в
+# журнал ничего не пишется. Иначе журнал заполняли бы одни проверки.
+#
+# Каждый отказ с подтверждённой причиной и числом смен порта записывается в
+# episodes_file: по нескольким отказам видно, чем они были и помогала ли смена
+# порта.
+
+DIAGNOSIS_TEXT = {
+    "uplink": (
+        "туннель до сервера работает, но через него не отвечают проверочные адреса: "
+        "сервер потерял выход в интернет"
+    ),
+    "protocol": (
+        "адрес сервера из России доступен, а туннель до него не проходит: туннель не "
+        "работает на самом сервере либо его пакеты отбрасывает фильтр по протоколу "
+        "или порту"
+    ),
+    "address": (
+        "сервер работает и отвечает из-за рубежа, а из России его адрес недоступен: "
+        "похоже на блокировку по адресу"
+    ),
+    "alive": (
+        "сервер работает и отвечает из-за рубежа, а из России туннель до него не "
+        "проходит; проверка адреса из России до отказа не отвечала, поэтому блокировку "
+        "по адресу нельзя отличить от фильтра по протоколу"
+    ),
+    "server": "сервер не отвечает ни из России, ни из-за рубежа: сбой сервера или хостера",
+    "unknown": "причину установить не удалось",
+}
+REPLACE_ADVICE = {
+    PRIMARY: "kalimera-deploy --resume --replace-exit",
+    STANDBY: "порядок замены резервного сервера: docs/standby-exit.md, раздел «Отключение и замена»",
+}
+EPISODES_KEPT = 50
+# Рукопожатие туннеля моложе этого срока - туннель работает: стороны обновляют
+# ключ не реже раза в две минуты, а без ответа ключ живёт три.
+HANDSHAKE_FRESH_SECONDS = 180
+# Через сколько секунд повторяется проверка впрок, которая не ответила.
+LIVENESS_RECHECK_SECONDS = 300
+# В пределах скольких секунд после смены порта ответ пути связывается с ней.
+PORT_CREDIT_SECONDS = 120
+# Сообщение о причине: срок отправки и через сколько повторять неотправленное.
+NOTICE_TIMEOUT_SECONDS = 20
+NOTICE_RETRY_SECONDS = 300
+
+
+def other_path(name: str) -> str:
+    return STANDBY if name == PRIMARY else PRIMARY
+
+
+def interface_exists(interface: str) -> bool:
+    return Path("/sys/class/net", interface).exists()
+
+
+def failing_since(entry: dict) -> int | None:
+    """С какого времени путь не отвечает на проверках, которые действительно шли.
+
+    Путь холодного резерва между проверками туннеля не проверяется: для него
+    срок считается с момента, когда туннель снова открыли, а не с начала отказа.
+    Иначе к каждой новой проверке «прошло» бы несколько часов, и транспорт с
+    исходным портом менялись бы на первой же секунде.
+    """
+    since = entry.get("fail_since")
+    if since is None:
+        return None
+    return max(int(since), int(entry.get("woken_at") or 0))
+
+
+def handshake_age(cfg: Config, name: str, now: int) -> int | None:
+    """Сколько секунд назад туннель пути обменялся ключами; None, если ни разу."""
+    try:
+        output = subprocess.run(
+            ["awg", "show", cfg.interface(name), "latest-handshakes"],
+            capture_output=True, text=True, timeout=10, check=False,
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    stamps = [
+        int(words[1])
+        for words in (line.split() for line in output.splitlines())
+        if len(words) == 2 and words[1].isdigit() and int(words[1]) > 0
+    ]
+    return max(0, now - max(stamps)) if stamps else None
+
+
+def tcp_answer(interface: str | None, host: str, port: int, timeout: float) -> str:
+    """Чем адрес ответил на TCP-соединение: open, refused или silent.
+
+    С интерфейсом соединение идёт через его туннель, без интерфейса - напрямую.
+    Отказ (RST) - тоже ответ: пакет дошёл до сервера и вернулся.
+    """
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as connection:
+            if interface:
+                connection.setsockopt(
+                    socket.SOL_SOCKET, SO_BINDTODEVICE, interface.encode("ascii") + b"\0"
+                )
+            connection.settimeout(timeout)
+            connection.connect((host, port))
+    except ConnectionRefusedError:
+        return "refused"
+    except (OSError, OverflowError, ValueError):
+        # Неверный адрес или порт из настроек проверку не останавливает.
+        return "silent"
+    return "open"
+
+
+def diagnosis_enabled(cfg: Config, name: str) -> bool:
+    return cfg.liveness_port > 0 and bool(cfg.paths[name].get("server_address"))
+
+
+def forget_evidence(entry: dict, address: str) -> None:
+    """Забыть ответы проверок адреса: они относились к другому серверу."""
+    entry.update(
+        {
+            "evidence_address": address,
+            "address_check_due": 0,
+            "address_answers": None,
+            "direct_ok_at": 0,
+            "outside_ok_at": 0,
+        }
+    )
+
+
+def check_address(
+    cfg: Config, state: dict, name: str, now: int, healthy: bool
+) -> tuple[str, str]:
+    """Проверить адрес сервера пути из России и из-за рубежа.
+
+    Возвращает два ответа: reached или silent; для проверки из-за рубежа ещё
+    unknown, когда второй путь сам не отвечает и проверять неоткуда. healthy -
+    путь сейчас отвечает: тогда молчащая проверка неисправна сама, и её прежний
+    ответ забывается.
+    """
+    entry = state["paths"][name]
+    address = str(cfg.paths[name]["server_address"])
+    if entry.get("evidence_address") != address:
+        forget_evidence(entry, address)
+    other = other_path(name)
+    # Через второй путь проверять можно, только пока он сам отвечает и его туннель
+    # открыт: путь, который отдыхает в холодном резерве, ради этого не будят.
+    usable = path_is_healthy(state, other) and not state["paths"][other].get("cold")
+    through = [None] + ([cfg.interface(other)] if usable else [])
+    # Обе проверки сразу: молчащая ждёт весь срок, а проверка путей идёт раз в 10 с.
+    with ThreadPoolExecutor(max_workers=len(through)) as pool:
+        answers = list(
+            pool.map(
+                lambda interface: tcp_answer(interface, address, cfg.liveness_port, cfg.probe_timeout),
+                through,
+            )
+        )
+    direct = "silent" if answers[0] == "silent" else "reached"
+    outside = "unknown"
+    if len(answers) > 1:
+        outside = "silent" if answers[1] == "silent" else "reached"
+    if direct == "reached":
+        entry["direct_ok_at"] = now
+    elif healthy:
+        entry["direct_ok_at"] = 0
+    if outside == "reached":
+        entry["outside_ok_at"] = now
+    elif outside == "silent" and healthy:
+        entry["outside_ok_at"] = 0
+    return direct, outside
+
+
+def classify_failure(cfg: Config, entry: dict, direct: str, outside: str, since: int) -> str:
+    """Причина отказа по двум проверкам адреса (см. таблицу в начале раздела).
+
+    since - начало отказа: давность прежних ответов считается от него, а не от
+    текущего времени, иначе причина долгого отказа со временем менялась бы сама.
+    """
+
+    def answered_before(key: str) -> bool:
+        seen = int(entry.get(key) or 0)
+        return seen > 0 and since - seen <= cfg.liveness_valid_seconds
+
+    if direct == "reached":
+        return "protocol"
+    if outside == "reached":
+        return "address" if answered_before("direct_ok_at") else "alive"
+    if outside == "silent" and answered_before("outside_ok_at"):
+        return "server"
+    return "unknown"
+
+
+def diagnosis_message(cfg: Config, name: str, code: str) -> str:
+    text = f"{cfg.label(name)}: {DIAGNOSIS_TEXT[code]}."
+    if code == "uplink":
+        return f"{text} Проверьте сервер: awg-health --strict на нём и его сеть в панели хостера"
+    if code == "protocol":
+        return (
+            f"{text} Запустите cascade-check: если проверки самого сервера в порядке, это "
+            "фильтр, и переключатель сам пробует другой транспорт и новый исходный порт"
+        )
+    if code == "address":
+        return f"{text} Сервер нужно заменить: {REPLACE_ADVICE[name]}"
+    if code == "alive":
+        return f"{text} Если связь не вернётся, сервер нужно заменить: {REPLACE_ADVICE[name]}"
+    if code == "server":
+        return f"{text} Проверьте сервер в панели хостера"
+    return text
+
+
+def read_episodes(cfg: Config) -> list[dict]:
+    if cfg.episodes_file is None:
+        return []
+    try:
+        saved = json.loads(cfg.episodes_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    return [item for item in saved if isinstance(item, dict)] if isinstance(saved, list) else []
+
+
+def record_episode(cfg: Config, episode: dict) -> None:
+    if cfg.episodes_file is None:
+        return
+    episodes = (read_episodes(cfg) + [episode])[-EPISODES_KEPT:]
+    try:
+        cfg.episodes_file.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+        atomic_write(cfg.episodes_file, json.dumps(episodes, ensure_ascii=False) + "\n")
+    except OSError:
+        log("журнал отказов путей записать не удалось")
+
+
+def renew_source_port(cfg: Config, state: dict, name: str, now: int) -> bool:
+    """Перевести туннель пути на новый исходный порт; False, если не удалось."""
+    if cfg.source_port_range is None or not interface_exists(cfg.interface(name)):
+        return False
+    entry = state["paths"][name]
+    low, high = cfg.source_port_range
+    chooser = random.SystemRandom()
+    # Занятый порт интерфейс не примет: пробуется другой.
+    for _ in range(6):
+        port = chooser.randint(low, high)
+        if port == entry.get("source_port"):
+            continue
+        if run_quiet(["awg", "set", cfg.interface(name), "listen-port", str(port)]) == 0:
+            entry["source_port"] = port
+            entry["port_changed_at"] = now
+            if isinstance(entry.get("episode"), dict):
+                entry["episode"]["ports"] = int(entry["episode"].get("ports") or 0) + 1
+            return True
+    # Следующая попытка не раньше обычного срока: иначе команда и запись в журнал
+    # повторялись бы на каждой проверке, пока интерфейс её не принимает.
+    entry["port_retry_at"] = now + cfg.source_port_retry_seconds
+    log(f"{cfg.label(name)}: сменить исходный порт туннеля не удалось")
+    return False
+
+
+def on_trial(entry: dict, now: int) -> bool:
+    """Идёт ли плановая проверка прямого транспорта (см. начало раздела)."""
+    return int(entry.get("trial_until") or 0) > now
+
+
+def manage_source_ports(cfg: Config, state: dict, now: int, held: bool) -> None:
+    """Сменить исходный порт путям, которые не отвечают на прямом транспорте."""
+    # Во время deploy туннели останавливаются намеренно.
+    if cfg.source_port_range is None or held:
+        return
+    for name in PATH_NAMES:
+        entry = state["paths"][name]
+        since = entry.get("fail_since")
+        # Туннель пути, который отдыхает в холодном резерве, закрыт: менять нечего.
+        if int(entry["fail"]) == 0 or since is None or entry.get("cold"):
+            continue
+        # Учение, плановая проверка и запасной транспорт: порт прямого ни при чём.
+        if (
+            int(entry.get("transport_drill_until") or 0)
+            or on_trial(entry, now)
+            or transport_rank(cfg, state, name) > 0
+        ):
+            continue
+        if now - int(failing_since(entry) or since) < cfg.source_port_after_seconds:
+            continue
+        changed = int(entry.get("port_changed_at") or 0)
+        if changed and now - changed < cfg.source_port_retry_seconds:
+            continue
+        if now < int(entry.get("port_retry_at") or 0):
+            continue
+        if renew_source_port(cfg, state, name, now):
+            log(
+                f"{cfg.label(name)}: путь не отвечает {format_age(now - int(since))}, "
+                "исходный порт туннеля сменён"
+            )
+
+
+def close_episode(cfg: Config, state: dict, name: str, now: int) -> str:
+    """Путь снова отвечает: записать закончившийся отказ и забыть его причину.
+
+    Возвращает сообщение о восстановлении, если о причине отказа сообщалось:
+    иначе последним словом об этом сервере осталось бы «нужно заменить».
+    """
+    entry = state["paths"][name]
+    episode = entry.get("episode")
+    farewell = ""
+    if isinstance(episode, dict):
+        started = int(episode.get("started") or now)
+        changed = int(entry.get("port_changed_at") or 0)
+        ports = int(episode.get("ports") or 0)
+        codes = [code for code in episode.get("codes") or [] if code in DIAGNOSIS_TEXT]
+        direct = transport_rank(cfg, state, name) == 0
+        # Короткий сбой без подтверждённой причины в журнал не идёт: такие бывают
+        # при каждой перезагрузке сервера.
+        if codes or episode.get("unknown") or now - started >= cfg.diagnosis_after_seconds:
+            record_episode(
+                cfg,
+                {
+                    "path": name,
+                    "started": started,
+                    "ended": now,
+                    "codes": codes,
+                    "unknown": bool(episode.get("unknown")),
+                    "ports": ports,
+                    # Через сколько секунд после смены исходного порта путь ответил:
+                    # только если ответил прямым транспортом и вскоре после смены.
+                    # Совпадение ещё не причина: сервер мог вернуться и сам.
+                    "after_port": (
+                        now - changed
+                        if ports and direct and changed >= started
+                        and now - changed <= PORT_CREDIT_SECONDS
+                        else None
+                    ),
+                    "direct": direct,
+                },
+            )
+        notified = entry.get("diagnosis_notified")
+        if notified in EPISODE_CAUSE:
+            farewell = (
+                f"{cfg.label(name)}: путь снова отвечает, отказ длился "
+                f"{format_age(now - started)}. Причина была: {EPISODE_CAUSE[notified]}."
+            )
+    entry.update(
+        {
+            "episode": None,
+            "diagnosis": None,
+            "confirmed": None,
+            "diagnosis_notified": "",
+            "notice_retry_at": 0,
+        }
+    )
+    return farewell
+
+
+def diagnose_paths(cfg: Config, state: dict, now: int, held: bool) -> list[str]:
+    """Определить причину отказа путей и вести журнал отказов.
+
+    Возвращает сообщения о восстановлении: их отправляет send_notices, когда
+    состояние уже записано.
+    """
+    farewells: list[str] = []
+    for name in PATH_NAMES:
+        entry = state["paths"][name]
+        if int(entry["fail"]) == 0:
+            # Плановая проверка кончилась, когда путь ответил на выбранном
+            # транспорте. В ту проверку, что её начала, путь ещё «отвечает» по
+            # результату на прежнем транспорте.
+            if entry.get("transport_ok"):
+                entry["trial_until"] = 0
+            if entry.get("episode") or entry.get("diagnosis") or entry.get("confirmed"):
+                farewell = close_episode(cfg, state, name, now)
+                if farewell:
+                    farewells.append(farewell)
+            # Путь, который отдыхает в холодном резерве, сейчас не проверяется: о
+            # нём говорит сердцебиение, а ответы обновляются при проверке туннеля.
+            if (
+                not diagnosis_enabled(cfg, name)
+                or held
+                or entry["healthy_since"] is None
+                or entry.get("cold")
+            ):
+                continue
+            # Сервер заменён: ответы прежнего забываются, новый проверяется сразу.
+            if entry.get("evidence_address") != str(cfg.paths[name]["server_address"]):
+                forget_evidence(entry, str(cfg.paths[name]["server_address"]))
+            # Проверки впрок: без них молчание при отказе ничего не значило бы.
+            if now >= int(entry.get("address_check_due") or 0):
+                answers = check_address(cfg, state, name, now, healthy=True)
+                shown = list(answers)
+                # Второй путь отдыхает: из-за рубежа адрес проверится вместе с его
+                # туннелем. До тех пор остаётся прежний ответ, а проверка не
+                # считается неудачной и не повторяется каждые пять минут.
+                resting = answers[1] == "unknown" and bool(
+                    state["paths"][other_path(name)].get("cold")
+                )
+                if resting:
+                    previous = entry.get("address_answers")
+                    known = isinstance(previous, list) and len(previous) == 2
+                    shown[1] = previous[1] if known and previous[1] != "unknown" else "resting"
+                entry["address_answers"] = shown
+                entry["address_check_due"] = now + (
+                    cfg.liveness_check_seconds
+                    if answers == ("reached", "reached") or (resting and answers[0] == "reached")
+                    else LIVENESS_RECHECK_SECONDS
+                )
+            continue
+        since = entry.get("fail_since")
+        # Deploy, учение и плановая проверка прямого транспорта останавливают
+        # туннель намеренно: это не отказ.
+        if (
+            since is None
+            or held
+            or int(entry.get("transport_drill_until") or 0)
+            or on_trial(entry, now)
+        ):
+            continue
+        if int(entry["fail"]) < cfg.fail_threshold:
+            continue
+        if not isinstance(entry.get("episode"), dict):
+            entry["episode"] = {"started": int(since), "codes": [], "ports": 0}
+        episode = entry["episode"]
+        if not diagnosis_enabled(cfg, name) or now - int(since) < cfg.diagnosis_after_seconds:
+            continue
+        last = entry.get("diagnosis") if isinstance(entry.get("diagnosis"), dict) else None
+        if last is not None:
+            wait = (
+                cfg.diagnosis_interval_seconds
+                if int(last.get("seen") or 0) >= 2
+                else cfg.diagnosis_confirm_seconds
+            )
+            if now - int(last.get("at") or 0) < wait:
+                continue
+        age = handshake_age(cfg, name, now)
+        # Обмен ключами после начала отказа: туннель жив. Рукопожатие, которое
+        # было до отказа, ничего не доказывает, хотя и выглядит свежим. У пути,
+        # который отдыхает в холодном резерве, рукопожатие не обновляется: о туннеле
+        # говорит то, что прошло при последней его проверке.
+        if (
+            age is not None
+            and (age <= HANDSHAKE_FRESH_SECONDS or entry.get("cold"))
+            and now - age >= int(failing_since(entry) or since)
+        ):
+            code, direct, outside = "uplink", "", ""
+        else:
+            direct, outside = check_address(cfg, state, name, now, healthy=False)
+            code = classify_failure(cfg, entry, direct, outside, int(since))
+        seen = int(last.get("seen") or 0) + 1 if last is not None and last.get("code") == code else 1
+        entry["diagnosis"] = {
+            "code": code, "at": now, "direct": direct, "outside": outside, "seen": seen,
+        }
+        # Причина подтверждена второй проверкой: только такая идёт в журнал,
+        # cascade-check и Telegram.
+        if seen < 2:
+            continue
+        if code == "unknown":
+            # «Установить не удалось» уже подтверждённую причину не отменяет.
+            episode["unknown"] = True
+            continue
+        entry["confirmed"] = {"code": code, "at": now}
+        # Состояние читается из файла: список причин мог оказаться не списком.
+        known = episode.get("codes") if isinstance(episode.get("codes"), list) else []
+        # Последняя подтверждённая причина стоит последней.
+        episode["codes"] = [item for item in known if item != code] + [code]
+    return farewells
+
+
+def notify_cause(cfg: Config, message: str) -> bool:
+    """Отправить сообщение о причине отказа; True, если оно ушло.
+
+    Срок короче обычного: сообщений за одну проверку может быть несколько, а на
+    всю проверку у службы минута.
+    """
+    if not cfg.notify_command:
+        return True
+    return run_quiet(cfg.notify_command + [message], timeout=NOTICE_TIMEOUT_SECONDS) == 0
+
+
+def send_notices(cfg: Config, state: dict, now: int, farewells: list[str]) -> None:
+    """Отправить сообщения о причинах отказа и о восстановлении.
+
+    Вызывается после записи состояния: если Telegram отвечает медленно и служба
+    по сроку прервёт проверку, решения переключателя уже сохранены. Неотправленное
+    сообщение о причине повторяется через NOTICE_RETRY_SECONDS.
+    """
+    for message in farewells:
+        log(message)
+        notify_cause(cfg, message)
+    for name in PATH_NAMES:
+        entry = state["paths"][name]
+        confirmed = entry.get("confirmed")
+        if (
+            int(entry["fail"]) == 0
+            or not isinstance(confirmed, dict)
+            or confirmed.get("code") not in DIAGNOSIS_TEXT
+            or confirmed["code"] == entry.get("diagnosis_notified")
+            or now < int(entry.get("notice_retry_at") or 0)
+        ):
+            continue
+        message = diagnosis_message(cfg, name, confirmed["code"])
+        log(message)
+        if notify_cause(cfg, message):
+            entry["diagnosis_notified"] = confirmed["code"]
+        else:
+            entry["notice_retry_at"] = now + NOTICE_RETRY_SECONDS
+        write_state(cfg, state)
+        # Не больше одного сообщения о причине за проверку.
+        return
+
+
+# --- Холодный резерв ---
+#
+# Обычно оба туннеля работают постоянно: каждый проверяется раз в 10 секунд, и с
+# адреса ENTRY на адрес резервного сервера круглые сутки идёт тот же поток
+# пакетов, что и на основной. Наблюдателю виден второй такой же канал, и адрес
+# резерва известен задолго до того, как резерв понадобится.
+#
+# При cold_standby туннель пути, который не несёт трафик, закрыт: его пакеты не
+# покидают ENTRY (правила closed_transport_rules), keepalive выключен, служба
+# запасного транспорта остановлена, а зарубежные имена пересылаются только
+# резолверу действующего пути. О сервере сообщают две проверки:
+#
+#   * сердцебиение - TCP-соединение с адресом сервера мимо туннеля, на порт, где
+#     сервер отвечает отказом только ENTRY и второму EXIT. В нём нет ни одного
+#     байта данных и ничего от туннеля. Срок до следующего каждый раз выбирается
+#     заново из cold_heartbeat_seconds;
+#   * проверка туннеля - туннель открывается, проходит обычные проверки и
+#     закрывается с первым ответом. Срок до следующей выбирается из
+#     cold_check_seconds. Проверка не дольше окна (cold_window): за него путь с
+#     запасным транспортом успевает попробовать оба.
+#
+# Сердцебиение начинает ENTRY: туннель тоже начинает он, и проверять нужно это
+# направление. Замолчавшее сердцебиение, которое до того отвечало, сразу
+# запускает проверку туннеля: она покажет, отказал сервер или только проверка
+# адреса. Вернувшееся - тоже: сервер снова доступен.
+#
+# Отдыхающий путь открывается не только по расписанию (warm_reason):
+#
+#   * действующий путь не ответил на проверку - резерв проверяется сразу и к
+#     третьей неудаче уже известно, отвечает ли он. Переход занимает столько же,
+#     сколько с постоянно открытым резервом;
+#   * трафик стоит на резервном пути, а основной на последней проверке ответил -
+#     основной открыт и проверяется непрерывно, пока трафик на него не вернётся:
+#     правило возврата прежнее и требует непрерывных ответов. Адрес основного и
+#     так несёт весь трафик, скрывать тут нечего;
+#   * так же, когда действующий путь теряет пакеты или идёт запасным транспортом,
+#     а другой путь на последней проверке был лучше;
+#   * deploy, учения, команда check и команды, которые сами идут через туннель.
+#
+# Роли симметричны: после перехода на резервный сервер отдыхает основной и
+# проверяется так же. Пока он не отвечает, его туннель открывается всё реже:
+# через несколько минут, затем с удвоением срока до обычного. Попыток
+# рукопожатия к недоступному адресу между проверками нет совсем.
+#
+# Трафик никогда не переводится на путь, который не проверен в эту же проверку.
+#
+# Устойчивость пути (healthy_since) после каждого открытия туннеля считается
+# заново: по одной проверке раз в несколько часов о непрерывной работе судить
+# нельзя.
+
+# Окно проверки туннеля у пути без запасного транспорта.
+COLD_WINDOW_SECONDS = 60
+# Сердцебиение: сколько молчаний подряд считаются молчанием и через сколько
+# секунд повторяется первое неответившее.
+COLD_BEAT_MISSES = 2
+COLD_BEAT_RETRY_RANGE = (30, 90)
+# Через сколько секунд проверяется туннель, когда сердцебиение замолчало или
+# вернулось, и как часто такая внеочередная проверка допустима.
+COLD_PROMPT_RANGE = (30, 120)
+COLD_PROMPT_SPACING_SECONDS = 600
+# Путь перестал отвечать: первая проверка туннеля и основа срока следующих.
+COLD_FIRST_RETRY_RANGE = (120, 300)
+COLD_RETRY_RANGE = (900, 1800)
+# Сколько команда ждёт ответа открытого ею пути и как часто его проверяет.
+COMMAND_WAIT_SECONDS = 45
+COMMAND_POLL_SECONDS = 5
+
+
+def spread(low: int, high: int) -> int:
+    """Срок из диапазона: каждый раз другой, чтобы проверки не шли по часам."""
+    return random.SystemRandom().randint(int(low), int(high))
+
+
+def cold_window(cfg: Config, name: str) -> int:
+    """Сколько секунд длится проверка туннеля, если путь не отвечает."""
+    if cfg.transports(name):
+        # Попытка на одном транспорте, переход на другой и время, за которое
+        # сторож на EXIT его откроет.
+        return 2 * cfg.transport_trial_seconds + 60
+    return COLD_WINDOW_SECONDS
+
+
+def tunnel_keepalive(cfg: Config, name: str) -> tuple[str, str]:
+    """Ключ пира туннеля и его keepalive: число секунд или off."""
+    try:
+        output = subprocess.run(
+            ["awg", "show", cfg.interface(name), "persistent-keepalive"],
+            capture_output=True, text=True, timeout=10, check=False,
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        return "", ""
+    for line in output.splitlines():
+        words = line.split()
+        if len(words) == 2:
+            return words[0], words[1]
+    return "", ""
+
+
+def ensure_keepalive(cfg: Config, name: str, cold: bool) -> None:
+    """Выключить keepalive туннеля у отдыхающего пути и вернуть его открытому.
+
+    Правила на ENTRY и так не выпускают пакеты закрытого туннеля. Без keepalive
+    интерфейс их и не создаёт: тишина сохраняется, даже если правила на секунды
+    сбросит пересборка межсетевого экрана.
+    """
+    seconds = cfg.keepalive(name)
+    if seconds <= 0 or not interface_exists(cfg.interface(name)):
+        return
+    key, current = tunnel_keepalive(cfg, name)
+    wanted = "off" if cold else str(seconds)
+    if key and current != wanted:
+        run_quiet(
+            ["awg", "set", cfg.interface(name), "peer", key,
+             "persistent-keepalive", "0" if cold else str(seconds)]
+        )
+
+
+def warm_reason(cfg: Config, state: dict, mode: str, name: str, now: int, held: bool) -> str:
+    """Зачем туннель пути открыт на этой проверке; пусто - путь отдыхает."""
+    active = state["active"]
+    if name == active:
+        return "несёт трафик"
+    if not cfg.cold_standby:
+        return "холодный резерв выключен"
+    # Deploy перезапускает интерфейсы и проверяет серверы: оба туннеля работают.
+    if held:
+        return "идёт deploy"
+    entry = state["paths"][name]
+    mine = state["paths"][active]
+    if mode == name:
+        return "путь закреплён командой exit-path use"
+    if int(state.get("drill_until") or 0) > now:
+        return "учебное переключение"
+    if (
+        int(entry.get("transport_drill_until") or 0)
+        or entry.get("retest_now")
+        or on_trial(entry, now)
+    ):
+        return "проверка транспорта туннеля"
+    if int(entry.get("hold_until") or 0) > now:
+        return "открыт командой"
+    if int(entry.get("check_until") or 0) > now:
+        return "проверка туннеля"
+    # Путь закреплён командой: трафик на другой не уйдёт, готовить его незачем.
+    if mode != "auto":
+        return ""
+    if int(mine["fail"]) > 0:
+        return "действующий путь не отвечает"
+    if not path_is_healthy(state, name):
+        return ""
+    my_rank = transport_rank(cfg, state, active)
+    its_rank = transport_rank(cfg, state, name)
+    if name == PRIMARY:
+        if state.get("drill_return") or its_rank <= my_rank:
+            return "проверяется перед возвратом трафика"
+    elif my_rank > its_rank:
+        return "основной путь идёт запасным транспортом"
+    if cfg.loss_switch_percent > 0 and its_rank <= my_rank:
+        share = loss_share(mine, now, cfg.loss_switch_minutes)
+        if share is not None and share >= cfg.loss_switch_percent:
+            return "действующий путь теряет пакеты"
+    return ""
+
+
+def next_check_delay(cfg: Config, state: dict, name: str, now: int) -> int:
+    """Через сколько секунд проверять туннель пути, который сейчас закрывается."""
+    entry = state["paths"][name]
+    if entry.get("reached") is None:
+        # Путь ещё ни разу не проверялся, например после перезагрузки ENTRY.
+        return 0
+    low, high = cfg.cold_check_range
+    if int(entry["fail"]) == 0:
+        delay = spread(low, high)
+        # Путь отвечает запасным транспортом: прямой проверяется, как и без
+        # холодного резерва, раз в transport_retest_seconds, а проверить его можно
+        # только открыв туннель. Найдено на рабочем каскаде: прямой транспорт
+        # основного пути пропал на минуту, путь ушёл на запасной, и без этого
+        # правила трафик ждал бы возврата на основной сервер несколько часов.
+        if transport_rank(cfg, state, name) > 0:
+            delay = min(delay, max(0, int(entry.get("retest_at") or 0) - now))
+        return delay
+    failures = int(entry.get("check_failures") or 0)
+    if failures == 0:
+        return spread(*COLD_FIRST_RETRY_RANGE)
+    # Чем дольше путь не отвечает, тем реже открывается его туннель.
+    return min(spread(*COLD_RETRY_RANGE) * 2 ** min(failures - 1, 5), spread(low, high))
+
+
+def apply_temperature(cfg: Config, state: dict, name: str) -> None:
+    """Открыть или закрыть туннель пути сразу, до его проверки."""
+    entry = state["paths"][name]
+    cold = bool(entry.get("cold"))
+    # Сначала правила: при открытии служба и keepalive должны застать путь
+    # открытым, при закрытии - уже закрытым.
     if not sync_transport_firewall(cfg, state):
         log("правила, закрывающие прямой транспорт на ENTRY, применить не удалось")
-    for name in managed:
-        ensure_transport(cfg, name, state["paths"][name]["transport"])
+    state["closed"] = bool(closed_transport_rules(cfg, state))
+    if entry.get("transport") in cfg.transport_names(name):
+        ensure_transport(cfg, name, "" if cold else str(entry["transport"]))
+    ensure_keepalive(cfg, name, cold)
+    log(
+        f"{cfg.label(name)}: туннель закрыт, холодный резерв"
+        if cold
+        else f"{cfg.label(name)}: туннель открыт, {entry.get('warm_reason')}"
+    )
+
+
+def settle_path(cfg: Config, state: dict, mode: str, name: str, now: int, held: bool) -> bool:
+    """Решить, проверяется ли путь на этой проверке, и открыть или закрыть его туннель."""
+    entry = state["paths"][name]
+    until = int(entry.get("check_until") or 0)
+    if name == state["active"]:
+        entry.update({"check_until": 0, "hold_until": 0})
+    elif until and now >= until:
+        # Окно проверки туннеля вышло, а путь так и не ответил. Итог записывается
+        # здесь: в эту проверку туннель уже закрывается и больше не проверяется.
+        entry.update(
+            {
+                "check_until": 0,
+                "check_at": now,
+                "check_ok": False,
+                "check_failures": int(entry.get("check_failures") or 0) + 1,
+            }
+        )
+    elif (
+        cfg.cold_standby
+        and not held
+        and not until
+        and (
+            entry.get("check_now")
+            or (entry.get("cold") and now >= int(entry.get("check_due") or 0))
+        )
+    ):
+        entry["check_until"] = now + cold_window(cfg, name)
+    entry["check_now"] = False
+    reason = warm_reason(cfg, state, mode, name, now, held)
+    was_cold = bool(entry.get("cold"))
+    entry["warm_reason"] = reason
+    entry["cold"] = not reason
+    if was_cold and reason:
+        # Устойчивость пути считается заново, по проверкам, которые сейчас пойдут.
+        entry.update({"healthy_since": None, "woken_at": now})
+        apply_temperature(cfg, state, name)
+    elif not was_cold and not reason:
+        entry.update(
+            {
+                "check_due": now + next_check_delay(cfg, state, name, now),
+                "beat_due": now + spread(*cfg.cold_heartbeat_range),
+            }
+        )
+        apply_temperature(cfg, state, name)
+    return bool(reason)
+
+
+def probe_by_temperature(cfg: Config, state: dict, mode: str, now: int, held: bool) -> set[str]:
+    """Проверить пути с учётом холодного резерва; вернуть проверенные.
+
+    Сначала путь, который несёт трафик: если он не ответил, второй открывается и
+    проверяется в эту же проверку.
+    """
+    probed: set[str] = set()
+    active = state["active"]
+    for name in (active, other_path(active)):
+        if settle_path(cfg, state, mode, name, now, held):
+            record_probe(state, name, probe_path(cfg, name), cfg, now)
+            probed.add(name)
+    return probed
+
+
+def finish_checks(cfg: Config, state: dict, now: int, probed: set[str]) -> None:
+    """Записать ответ пути, который не несёт трафик, и закончить проверку его туннеля.
+
+    Окно, за которое путь не ответил, закрывает settle_path.
+    """
+    for name in PATH_NAMES:
+        if name == state["active"] or name not in probed:
+            continue
+        entry = state["paths"][name]
+        # Путь, который только что сменил транспорт, на новом ещё не отвечал.
+        if int(entry["fail"]) != 0 or not entry.get("transport_ok"):
+            continue
+        entry.update({"check_at": now, "check_ok": True, "check_failures": 0})
+        if int(entry.get("check_until") or 0):
+            entry["check_until"] = 0
+            # Сервер заведомо работает, его туннель открыт: ответы проверок адреса
+            # обновляются сейчас - и его самого, и второго пути, адрес которого
+            # проверяется из-за рубежа через этот туннель.
+            for item in PATH_NAMES:
+                state["paths"][item]["address_check_due"] = 0
+
+
+def beat_paths(cfg: Config, state: dict, now: int) -> None:
+    """Сердцебиение путей, которые отдыхают: соединение с адресом сервера мимо туннеля."""
+    for name in PATH_NAMES:
+        entry = state["paths"][name]
+        if not entry.get("cold") or now < int(entry.get("beat_due") or 0):
+            continue
+        address = str(cfg.paths[name]["server_address"])
+        # Сервер заменён: ответы прежнего к новому не относятся.
+        if entry.get("evidence_address") != address:
+            forget_evidence(entry, address)
+            entry.update({"beat_ok": None, "beat_misses": 0})
+        answered = tcp_answer(None, address, cfg.liveness_port, cfg.probe_timeout) != "silent"
+        entry["beat_at"] = now
+        # Внеочередная проверка туннеля не чаще раза в десять минут: иначе порт,
+        # который то отвечает, то нет, открывал бы туннель при каждой смене.
+        prompt = now - int(entry.get("checked") or 0) >= COLD_PROMPT_SPACING_SECONDS
+        if answered:
+            returned = entry.get("beat_ok") is False
+            entry.update(
+                {
+                    "beat_ok": True,
+                    "beat_misses": 0,
+                    "direct_ok_at": now,
+                    "beat_due": now + spread(*cfg.cold_heartbeat_range),
+                }
+            )
+            if returned and prompt:
+                entry["check_due"] = min(
+                    int(entry.get("check_due") or 0), now + spread(*COLD_PROMPT_RANGE)
+                )
+            continue
+        entry["beat_misses"] = int(entry.get("beat_misses") or 0) + 1
+        if int(entry["beat_misses"]) < COLD_BEAT_MISSES:
+            # Один потерянный пакет - ещё не молчание: повтор вскоре.
+            entry["beat_due"] = now + spread(*COLD_BEAT_RETRY_RANGE)
+            continue
+        went_silent = entry.get("beat_ok") is True
+        entry.update({"beat_ok": False, "beat_due": now + spread(*cfg.cold_heartbeat_range)})
+        # Сердцебиение отвечало и замолчало: туннель покажет, отказал сервер или
+        # только проверка адреса. Путь, который и так не отвечает, проверяется
+        # по своему расписанию.
+        if went_silent and prompt and int(entry["fail"]) == 0:
+            entry["check_due"] = now
+
+
+def reserve_resolver_usable(cfg: Config, state: dict) -> bool:
+    """Спрашивать ли зарубежные имена и у резолвера второго пути.
+
+    При холодном резерве резолвер один - действующего пути: туннель до второго
+    закрыт. Но когда действующий путь перестал отвечать, второй уже открыт и
+    проверен. До перевода трафика остаётся до двадцати секунд, и всё это время
+    резолвер действующего пути молчит: Unbound получает оба адреса и сам обходит
+    тот, что не отвечает. После перевода или восстановления резолвер снова один.
+    """
+    if not cfg.cold_standby or not cfg.dns_both_configured:
+        return False
+    active = state["active"]
+    other = other_path(active)
+    return (
+        int(state["paths"][active]["fail"]) > 0
+        and not state["paths"][other].get("cold")
+        and path_is_healthy(state, other)
+    )
+
+
+def open_path(cfg: Config, name: str, hold: int = 0) -> dict:
+    """Проверить туннель отдыхающего пути сейчас и дождаться ответа; вернуть состояние.
+
+    hold - сколько секунд держать туннель открытым: для команд, которые сами идут
+    через него. Без hold туннель закрывается с первым ответом. Вызывается под
+    блокировкой переключателя: проверки по таймеру на это время уступают место.
+    """
+    state = read_state(cfg)
+    entry = state["paths"][name]
+    started = int(time.time())
+    entry["check_now"] = True
+    if hold > 0:
+        entry["hold_until"] = max(int(entry.get("hold_until") or 0), started + hold)
+    write_state(cfg, state)
+    deadline = time.monotonic() + COMMAND_WAIT_SECONDS
+    state = tick(cfg)
+    while time.monotonic() < deadline:
+        entry = state["paths"][name]
+        answered = path_is_healthy(state, name) and int(entry.get("checked") or 0) >= started
+        # Ждать нечего: путь ответил либо его туннель уже снова закрыт.
+        if answered or entry.get("cold"):
+            break
+        time.sleep(COMMAND_POLL_SECONDS)
+        state = tick(cfg)
+    return state
+
+
+def cold_lines(cfg: Config, state: dict, name: str, now: int) -> list[str]:
+    """Строки exit-path status о пути, который отдыхает в холодном резерве."""
+    entry = state["paths"][name]
+    lines: list[str] = []
+    checked = int(entry.get("checked") or 0)
+    if entry.get("reached") is None or not checked:
+        lines.append("туннель ещё не проверялся")
+    elif int(entry["fail"]) == 0:
+        rtt = f", задержка {int(entry['rtt_ms'])} мс" if entry.get("rtt_ms") is not None else ""
+        lines.append(
+            f"последняя проверка туннеля: {format_age(now - checked)} назад, отвечает "
+            f"({entry['reached']} из {len(cfg.targets)}){rtt}"
+        )
+    else:
+        lines.append(
+            f"последняя проверка туннеля: {format_age(now - checked)} назад, НЕ ОТВЕЧАЕТ "
+            f"({entry['reached']} из {len(cfg.targets)})"
+        )
+    wait = int(entry.get("check_due") or 0) - now
+    lines.append(
+        "следующая проверка туннеля: "
+        + ("при ближайшей проверке путей" if wait <= 0 else f"через {format_age(wait)}")
+        + "; сейчас: exit-path check"
+    )
+    beat_at = int(entry.get("beat_at") or 0)
+    if not beat_at:
+        lines.append("сердцебиение: ещё не отправлялось")
+    elif entry.get("beat_ok") is False:
+        text = f"сердцебиение: адрес сервера НЕ ОТВЕЧАЕТ, проверено {format_age(now - beat_at)} назад"
+        if int(entry["fail"]) == 0:
+            # Туннель на последней проверке работал: молчит, скорее всего, сама
+            # проверка адреса - порт закрыт у хостера.
+            text += "; между проверками туннеля отказ сервера замечен не будет"
+        lines.append(text)
+    else:
+        misses = int(entry.get("beat_misses") or 0)
+        lines.append(
+            f"сердцебиение: адрес сервера отвечает, проверено {format_age(now - beat_at)} назад"
+            if not misses
+            else f"сердцебиение: адрес сервера не ответил {format_age(now - beat_at)} назад, "
+            "повтор вскоре"
+        )
+    return lines
+
+
+def cold_rows(cfg: Config, state: dict, name: str, now: int) -> list[tuple[str, str]]:
+    """Строки cascade-check о пути, который отдыхает в холодном резерве."""
+    entry = state["paths"][name]
+    label = cfg.label(name)
+    checked = int(entry.get("checked") or 0)
+    rows: list[tuple[str, str]] = []
+    if entry.get("reached") is None or not checked:
+        rows.append(("WARN", f"{label}: холодный резерв, туннель ещё не проверялся"))
+    elif int(entry["fail"]) > 0:
+        rows.append(
+            (
+                "WARN",
+                f"{label}: холодный резерв; на последней проверке туннеля, "
+                f"{format_age(now - checked)} назад, не отвечает",
+            )
+        )
+        confirmed = entry.get("confirmed")
+        if isinstance(confirmed, dict) and confirmed.get("code") in DIAGNOSIS_TEXT:
+            rows.append(("WARN", f"{label}: {DIAGNOSIS_TEXT[confirmed['code']]}"))
+    else:
+        # Проверки идут по расписанию самого переключателя: просроченная значит,
+        # что расписание не выполняется.
+        overdue = now - checked > cfg.cold_check_range[1] + cold_window(cfg, name) + 600
+        text = (
+            f"{label}: холодный резерв, туннель закрыт; последняя проверка туннеля "
+            f"{format_age(now - checked)} назад: отвечает {entry['reached']} из "
+            f"{len(cfg.targets)} проверочных адресов"
+        )
+        rows.append(
+            ("WARN", f"{text}; следующая проверка просрочена") if overdue else ("OK", text)
+        )
+    if entry.get("beat_ok") is False and int(entry["fail"]) == 0:
+        rows.append(
+            (
+                "WARN",
+                f"{label}: сердцебиение не отвечает, хотя туннель на последней проверке "
+                "работал: похоже, порт проверки адреса закрыт у хостера. Между проверками "
+                "туннеля отказ сервера замечен не будет",
+            )
+        )
+    return rows
 
 
 def decide(state: dict, mode: str, cfg: Config, now: int) -> tuple[str, str]:
@@ -743,7 +1980,10 @@ def decide(state: dict, mode: str, cfg: Config, now: int) -> tuple[str, str]:
         and primary_rank <= standby_rank
         # Основной путь, с которого трафик ушёл из-за потерь, «устойчиво отвечал»
         # всё это время: без этой проверки трафик вернулся бы на него сразу.
-        and primary_may_return(cfg, state, now)
+        # После учения эта проверка не нужна: трафик уводили не потери. С ней путь
+        # с потерями ниже порога ухода, но выше порога «чистого» не принимал
+        # трафик обратно часами, хотя до учения нёс его.
+        and (state.get("drill_return") or primary_may_return(cfg, state, now))
     ):
         return PRIMARY, REASON_FAILBACK
     # Теперь пакеты теряет резервный путь, а основной чист: ждать полного срока
@@ -925,6 +2165,7 @@ def apply_path(cfg: Config, state: dict, target: str, reason: str, now: int) -> 
     state["reason"] = reason
     if target != STANDBY:
         state["drill_until"] = 0
+        state["drill_return"] = False
     state["last_switch"] = {"at": now, "from": previous, "to": target, "reason": reason}
     write_state(cfg, state)
     flush_connections(cfg, previous)
@@ -943,19 +2184,44 @@ def tick(cfg: Config, now: int | None = None) -> dict:
     state = read_state(cfg)
     mode = read_mode(cfg)
     was_failing = int(state["paths"][state["active"]]["fail"]) > 0
-    for name in PATH_NAMES:
-        record_probe(state, name, probe_path(cfg, name), cfg, now)
+    held = deploy_in_progress(cfg, now)
+    state["tick_at"] = now
+    # Холодный резерв: путь, который не несёт трафик, проверяется не каждый раз.
+    # Отметка "закрыт" в состоянии при выключенном режиме - он только что
+    # выключен, и туннель нужно открыть.
+    if cfg.cold_standby or any(state["paths"][name].get("cold") for name in PATH_NAMES):
+        probed = probe_by_temperature(cfg, state, mode, now, held)
+    else:
+        probed = set(PATH_NAMES)
+        for name in PATH_NAMES:
+            record_probe(state, name, probe_path(cfg, name), cfg, now)
     manage_transports(cfg, state, now)
+    if cfg.cold_standby:
+        finish_checks(cfg, state, now, probed)
+        beat_paths(cfg, state, now)
+    # Сначала причина и журнал отказов: смена порта записывается в уже открытый отказ.
+    farewells = diagnose_paths(cfg, state, now, held)
+    manage_source_ports(cfg, state, now, held)
     drill_ended = 0 < int(state.get("drill_until") or 0) <= now
     if drill_ended:
         state["drill_until"] = 0
+        state["drill_return"] = state["active"] == STANDBY
+    if state["active"] == PRIMARY:
+        state["drill_return"] = False
     if not state.get("since"):
         state["since"] = now
+    if cfg.cold_standby:
+        cfg.dns_both_exits = reserve_resolver_usable(cfg, state)
     target, reason = decide(state, mode, cfg, now)
     # Во время учения основной путь не отказывал: возврат с него называется своим
     # именем, а не восстановлением основного пути.
     if drill_ended and reason == REASON_FAILBACK:
         reason = REASON_DRILL_END
+    # Трафик не переводится на путь, туннель которого в эту проверку не
+    # проверялся: сначала проверка туннеля, решение - по её итогу.
+    if target != state["active"] and target not in probed:
+        state["paths"][target]["check_now"] = True
+        target = state["active"]
     if (
         target != state["active"]
         and mode == "auto"
@@ -966,6 +2232,7 @@ def tick(cfg: Config, now: int | None = None) -> dict:
     if target != state["active"]:
         if not apply_path(cfg, state, target, reason, now):
             write_state(cfg, state)
+        send_notices(cfg, state, now, farewells)
         return state
     write_state(cfg, state)
     # Маршрут мог заменить перезапуск маршрутизации или ручная команда: возвращаем
@@ -977,6 +2244,7 @@ def tick(cfg: Config, now: int | None = None) -> dict:
     # доступен, а Unbound мог успеть счесть его неработающим.
     if was_failing and int(state["paths"][state["active"]]["fail"]) == 0:
         flush_dns_infra(cfg)
+    send_notices(cfg, state, now, farewells)
     return state
 
 
@@ -1042,7 +2310,12 @@ def transport_text(cfg: Config, state: dict, name: str, now: int) -> str:
 def retest_note(cfg: Config, state: dict, name: str, now: int) -> str:
     """Когда путь на запасном транспорте проверит прямой."""
     if state["active"] != name:
-        wait = int(state["paths"][name].get("retest_at") or 0) - now
+        entry = state["paths"][name]
+        due = int(entry.get("retest_at") or 0)
+        # Путь отдыхает в холодном резерве: прямой проверится вместе с туннелем.
+        if entry.get("cold"):
+            due = max(due, int(entry.get("check_due") or 0))
+        wait = due - now
         when = "при следующей проверке" if wait <= 0 else f"через {format_age(wait)}"
         return f"прямой проверится {when}"
     if cfg.transport_retest_hour is None:
@@ -1081,12 +2354,29 @@ def status_lines(cfg: Config, state: dict, mode: str, now: int) -> list[str]:
                 )
     else:
         lines.append(f"Режим: закреплён {cfg.label(mode)}; вернуть автоматику: exit-path auto")
+    if cfg.cold_standby:
+        beat, check = cfg.cold_heartbeat_range, cfg.cold_check_range
+        lines.append(
+            "Холодный резерв: туннель пути, который не несёт трафик, закрыт; сердцебиение "
+            f"раз в {format_age(beat[0])}-{format_age(beat[1])}, проверка туннеля раз в "
+            f"{format_age(check[0])}-{format_age(check[1])}, сроки случайные"
+        )
     if int(state.get("drill_until") or 0) > now:
         lines.append(
             f"Учебное переключение: ещё {format_age(int(state['drill_until']) - now)}"
         )
     for name in PATH_NAMES:
         entry = state["paths"][name]
+        if entry.get("cold"):
+            lines.append(
+                f"{cfg.label(name)} ({cfg.interface(name)}): холодный резерв, туннель закрыт"
+            )
+            lines.extend(f"  {line}" for line in cold_lines(cfg, state, name, now))
+            transport = transport_text(cfg, state, name, now)
+            if transport:
+                lines.append(f"  {transport}")
+            lines.extend(f"  {line}" for line in diagnosis_lines(cfg, state, name, now))
+            continue
         if entry["reached"] is None:
             verdict = "ещё не проверялся"
         elif int(entry["fail"]) == 0:
@@ -1100,32 +2390,124 @@ def status_lines(cfg: Config, state: dict, mode: str, now: int) -> list[str]:
                 f"неудачных проверок подряд: {entry['fail']}"
             )
         lines.append(f"{cfg.label(name)} ({cfg.interface(name)}): {verdict}")
+        # Почему открыт туннель пути, который трафик не несёт.
+        if cfg.cold_standby and name != active and entry.get("warm_reason"):
+            lines.append(f"  туннель открыт: {entry['warm_reason']}")
         if entry["reached"] is not None:
             lines.append(f"  {quality_text(cfg, entry, now)}")
         transport = transport_text(cfg, state, name, now)
         if transport:
             lines.append(f"  {transport}")
+        lines.extend(f"  {line}" for line in diagnosis_lines(cfg, state, name, now))
     last = state.get("last_switch")
     if isinstance(last, dict) and last.get("at"):
         lines.append(
             f"Последнее переключение: {format_age(now - int(last['at']))} назад, "
             f"{cfg.label(last['from'])} → {cfg.label(last['to'])}, причина: {last['reason']}"
         )
+    episodes = read_episodes(cfg)[-3:]
+    if episodes:
+        lines.append("Последние отказы путей:")
+        lines.extend(f"  {episode_text(cfg, item, now)}" for item in reversed(episodes))
+    lines.extend(f"Настройки: {problem}" for problem in cfg.problems)
     return lines
+
+
+EPISODE_CAUSE = {
+    "uplink": "сервер был без выхода в интернет",
+    "protocol": "туннель не проходил при доступном адресе сервера",
+    "address": "блокировка по адресу",
+    "alive": "сервер работал, из России туннель не проходил",
+    "server": "сбой сервера или хостера",
+    "unknown": "причина не установлена",
+}
+
+
+def diagnosis_lines(cfg: Config, state: dict, name: str, now: int) -> list[str]:
+    """Строки exit-path status о причине отказа пути и о проверках адреса сервера."""
+    entry = state["paths"][name]
+    lines: list[str] = []
+    if int(entry["fail"]) > 0:
+        confirmed = entry.get("confirmed")
+        last = entry.get("diagnosis")
+        if isinstance(confirmed, dict) and confirmed.get("code") in DIAGNOSIS_TEXT:
+            lines.append(
+                f"причина: {DIAGNOSIS_TEXT[confirmed['code']]} "
+                f"(подтверждена {format_age(now - int(confirmed.get('at') or now))} назад)"
+            )
+        elif isinstance(last, dict) and last.get("code") in DIAGNOSIS_TEXT:
+            # До повторной проверки причина предварительная: так же выглядит
+            # обычная перезагрузка сервера.
+            head = "причина" if int(last.get("seen") or 0) >= 2 else "причина (предварительно)"
+            lines.append(
+                f"{head}: {DIAGNOSIS_TEXT[last['code']]} "
+                f"(проверено {format_age(now - int(last.get('at') or now))} назад)"
+            )
+        episode = entry.get("episode")
+        if isinstance(episode, dict) and int(episode.get("ports") or 0):
+            lines.append(f"исходный порт туннеля сменён за этот отказ: {int(episode['ports'])} раз")
+        return lines
+    answers = entry.get("address_answers")
+    if not diagnosis_enabled(cfg, name) or not isinstance(answers, list) or len(answers) != 2:
+        return lines
+    words = {
+        "reached": "отвечает",
+        "silent": "НЕ ОТВЕЧАЕТ",
+        "unknown": "не проверялась (второй путь не отвечает)",
+        "resting": "проверится вместе с туннелем второго пути (холодный резерв)",
+    }
+    text = (
+        f"проверка адреса сервера: из России {words.get(answers[0], '?')}, "
+        f"из-за рубежа {words.get(answers[1], '?')}"
+    )
+    # Проверка, которая молчит при работающем сервере, при отказе ничего не скажет.
+    if "silent" in answers:
+        text += "; при отказе пути причину установить не удастся"
+    lines.append(text)
+    return lines
+
+
+def episode_text(cfg: Config, episode: dict, now: int) -> str:
+    """Строка о закончившемся отказе пути для exit-path status."""
+    name = episode.get("path") if episode.get("path") in PATH_NAMES else PRIMARY
+    started = int(episode.get("started") or 0)
+    ended = int(episode.get("ended") or started)
+    codes = [code for code in episode.get("codes") or [] if code in EPISODE_CAUSE]
+    if codes:
+        cause = EPISODE_CAUSE[codes[-1]]
+    else:
+        cause = "причина не установлена" if episode.get("unknown") else "причина не подтверждена"
+    text = (
+        f"{format_age(now - ended)} назад, {cfg.label(name)}: не отвечал "
+        f"{format_age(ended - started)}, {cause}"
+    )
+    ports = int(episode.get("ports") or 0)
+    if ports:
+        text += f"; исходный порт сменён {ports} раз"
+        after = episode.get("after_port")
+        if isinstance(after, int):
+            text += f", путь ответил через {format_age(after)} после смены"
+    if episode.get("direct") is False:
+        text += "; путь ответил через запасной транспорт"
+    return text
 
 
 def report_rows(cfg: Config, state: dict, mode: str, now: int) -> list[tuple[str, str]]:
     """Строки для cascade-check: уровень и текст."""
     rows: list[tuple[str, str]] = []
     active = state["active"]
-    fresh = all(
-        state["paths"][name]["checked"] and now - int(state["paths"][name]["checked"]) <= 120
-        for name in PATH_NAMES
-    )
-    if not fresh:
+    # Путь холодного резерва проверяется раз в несколько часов: о работе
+    # переключателя говорит время его последней проверки.
+    stamps = [int(state["paths"][name]["checked"] or 0) for name in PATH_NAMES]
+    if cfg.cold_standby and state.get("tick_at"):
+        stamps = [int(state["tick_at"]), int(state["paths"][active]["checked"] or 0)]
+    if not all(stamp and now - stamp <= 120 for stamp in stamps):
         return [("WARN", "переключатель путей EXIT не проверял туннели последние две минуты")]
     for name in PATH_NAMES:
         entry = state["paths"][name]
+        if entry.get("cold"):
+            rows.extend(cold_rows(cfg, state, name, now))
+            continue
         # Путь отвечает, но проверки то и дело проходят со второй попытки:
         # скорость через него будет в разы ниже, чем обещает задержка.
         if int(entry["fail"]) == 0 and path_is_lossy(cfg, entry, now):
@@ -1143,6 +2525,15 @@ def report_rows(cfg: Config, state: dict, mode: str, now: int) -> list[tuple[str
             "проверочных адресов"
         )
         rows.append(("OK" if int(entry["fail"]) == 0 else "WARN", text))
+        # Почему путь не отвечает: от причины зависит, ждать или заменять сервер.
+        # Только причина, подтверждённая повторной проверкой.
+        confirmed = entry.get("confirmed")
+        if (
+            int(entry["fail"]) > 0
+            and isinstance(confirmed, dict)
+            and confirmed.get("code") in DIAGNOSIS_TEXT
+        ):
+            rows.append(("WARN", f"{cfg.label(name)}: {DIAGNOSIS_TEXT[confirmed['code']]}"))
     # Запасной транспорт - работающий каскад, но уже без запаса: прямой транспорт
     # до этого сервера перестал отвечать.
     for name in PATH_NAMES:
@@ -1226,6 +2617,10 @@ def command_drill(cfg: Config, args: argparse.Namespace) -> int:
         print("Путь закреплён вручную. Сначала: exit-path auto", file=sys.stderr)
         return 1
     state = tick(cfg)
+    # Холодный резерв: туннель резервного пути закрыт, о нём известно по последней
+    # проверке. Перед учением он проверяется заново.
+    if cfg.cold_standby and state["active"] != STANDBY:
+        state = open_path(cfg, STANDBY, hold=60)
     if not path_is_healthy(state, STANDBY):
         print(
             "Резервный EXIT не отвечает: учебное переключение отменено, трафик остался "
@@ -1291,6 +2686,29 @@ def command_transport_drill(cfg: Config, args: argparse.Namespace) -> int:
         return 1
     seconds = (args.minutes or 5) * 60
     state = read_state(cfg)
+    # Учение закрывает прямой транспорт пути на полторы-две минуты. Если путь
+    # несёт трафик, трафик должен на это время уйти на другой сервер; когда
+    # уйти некуда, учение оставило бы каскад без зарубежного трафика.
+    if state["active"] == name:
+        other = STANDBY if name == PRIMARY else PRIMARY
+        if read_mode(cfg) in PATH_NAMES:
+            print(
+                f"{cfg.label(name)} несёт трафик и закреплён командой exit-path use: на время "
+                "учения трафик не сможет уйти на другой сервер. Сначала: exit-path auto.",
+                file=sys.stderr,
+            )
+            return 1
+        # Холодный резерв: второй путь проверяется заново, его туннель закрыт.
+        if cfg.cold_standby:
+            state = open_path(cfg, other, hold=60)
+        if not path_is_healthy(state, other):
+            print(
+                f"{cfg.label(name)} несёт трафик, а {cfg.label(other)} сейчас не отвечает: "
+                "учение оставило бы каскад без зарубежного трафика. Дождитесь, пока второй "
+                "путь ответит (exit-path status), или проведите учение на нём.",
+                file=sys.stderr,
+            )
+            return 1
     state["paths"][name]["transport_drill_until"] = int(time.time()) + seconds
     write_state(cfg, state)
     state = tick(cfg)
@@ -1307,6 +2725,63 @@ def command_transport_drill(cfg: Config, args: argparse.Namespace) -> int:
         f"TLS, проверьте объём: exit-path speed {name}. Возврат произойдёт сам."
     )
     return 0
+
+
+def command_check(cfg: Config, args: argparse.Namespace) -> int:
+    """Проверить сейчас туннель пути, который отдыхает в холодном резерве."""
+    if not cfg.cold_standby:
+        print(
+            "Холодный резерв выключен: туннели обоих путей проверяются постоянно. "
+            "Состояние: exit-path status"
+        )
+        return 0
+    state = read_state(cfg)
+    name = args.path or other_path(state["active"])
+    if name == state["active"]:
+        print(
+            f"{cfg.label(name)} несёт трафик и проверяется постоянно. Состояние: exit-path status"
+        )
+        return 0
+    started = int(time.time())
+    state = open_path(cfg, name, hold=args.hold)
+    entry = state["paths"][name]
+    if path_is_healthy(state, name) and int(entry.get("checked") or 0) >= started:
+        rtt = f", задержка {int(entry['rtt_ms'])} мс" if entry.get("rtt_ms") is not None else ""
+        after = (
+            f"Туннель открыт ещё {format_age(int(entry.get('hold_until') or 0) - int(time.time()))}."
+            if int(entry.get("hold_until") or 0) > int(time.time())
+            else "Туннель снова закрывается; следующая проверка пройдёт сама, в случайное время."
+        )
+        print(
+            f"{cfg.label(name)}: туннель отвечает ({entry['reached']} из {len(cfg.targets)} "
+            f"проверочных адресов){rtt}. {after}"
+        )
+        return 0
+    if not entry.get("cold"):
+        # Путь с запасным транспортом пробует оба: это дольше, чем ждёт команда.
+        print(
+            f"{cfg.label(name)}: туннель пока не отвечает, проверка продолжается до "
+            f"{format_age(cold_window(cfg, name))}. Итог: exit-path status",
+            file=sys.stderr,
+        )
+        return 1
+    print(
+        f"{cfg.label(name)}: туннель НЕ ОТВЕЧАЕТ. Причину покажет exit-path status через "
+        "несколько минут; сам сервер: awg-health --strict на нём.",
+        file=sys.stderr,
+    )
+    return 1
+
+
+def open_for_speed(cfg: Config, names: list[str], megabytes: int) -> None:
+    """Открыть на время загрузки туннели путей, которые отдыхают в холодном резерве."""
+    hold = (speed_limit_seconds(megabytes) + 15) * len(names) + COMMAND_WAIT_SECONDS
+    cfg.state_dir.mkdir(mode=0o755, parents=True, exist_ok=True)
+    with open(cfg.state_dir / "lock", "w", encoding="utf-8") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        for name in names:
+            if read_state(cfg)["paths"][name].get("cold"):
+                open_path(cfg, name, hold=hold)
 
 
 # --- Скорость и объём через путь ---
@@ -1402,16 +2877,26 @@ def command_speed(cfg: Config, args: argparse.Namespace) -> int:
     for name in [args.path] if args.path else list(PATH_NAMES):
         line, good = speed_line(cfg, state, name, megabytes)
         print(line, flush=True)
+        if not good and state["paths"][name].get("cold"):
+            print(
+                f"  {cfg.label(name)} отдыхает в холодном резерве, его туннель закрыт. "
+                f"Откройте его на время проверки: exit-path check {name} --hold 300",
+                flush=True,
+            )
         complete = complete and good
     return 0 if complete else 1
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: list[str] | None = None, config_path: Path = CONFIG_PATH) -> int:
+    # Путь к настройкам задаётся только в коде (тестами), а не командной строкой:
+    # программу без пароля вызывает ограниченный администратор, а в настройках
+    # лежат команда уведомления, юниты и пути, которые использует root.
+    # allow_abbrev=False: сокращение не должно совпасть с будущим скрытым ключом.
     parser = argparse.ArgumentParser(
         prog="exit-path",
         description="Выбор пути до EXIT: основной или резервный сервер.",
+        allow_abbrev=False,
     )
-    parser.add_argument("--config", type=Path, default=CONFIG_PATH, help=argparse.SUPPRESS)
     commands = parser.add_subparsers(dest="command")
     commands.add_parser("tick", help=argparse.SUPPRESS)
     status = commands.add_parser("status", help="показать состояние путей")
@@ -1433,16 +2918,27 @@ def main(argv: list[str] | None = None) -> int:
     )
     speed.add_argument("path", nargs="?", choices=PATH_NAMES, help="без имени - оба пути")
     speed.add_argument("--mb", type=int, default=10, help="размер файла, МБ")
+    check = commands.add_parser(
+        "check", help="холодный резерв: проверить туннель отдыхающего пути сейчас"
+    )
+    check.add_argument(
+        "path", nargs="?", choices=PATH_NAMES, help="без имени - путь, который не несёт трафик"
+    )
+    check.add_argument(
+        "--hold", type=int, default=0, help="держать туннель открытым столько секунд"
+    )
     args = parser.parse_args(argv)
     if args.command is None:
         args = parser.parse_args(["status"])
     if getattr(args, "minutes", 0) < 0 or getattr(args, "minutes", 0) > 240:
         parser.error("длительность учебного переключения: от 1 до 240 минут")
+    if not 0 <= getattr(args, "hold", 0) <= 900:
+        parser.error("туннель открывается командой не дольше чем на 900 секунд")
     # Адрес проверки по умолчанию отдаёт до 75 МБ, а на 100 МБ отвечает отказом.
     if not 1 <= getattr(args, "mb", 10) <= 50:
         parser.error("размер файла для проверки скорости: от 1 до 50 МБ")
     try:
-        cfg = load_config(args.config)
+        cfg = load_config(config_path)
     except (OSError, ValueError, KeyError) as error:
         print(f"Настройки переключателя путей не читаются: {error}", file=sys.stderr)
         return 2
@@ -1451,6 +2947,10 @@ def main(argv: list[str] | None = None) -> int:
     # Загрузка идёт до минуты: блокировку переключателя она не берёт, иначе
     # проверки путей на это время остановились бы.
     if args.command == "speed":
+        # Холодный резерв: туннель отдыхающего пути закрыт, загрузка через него не
+        # пошла бы. Он открывается на время проверки; для этого нужны права root.
+        if cfg.cold_standby and os.geteuid() == 0:
+            open_for_speed(cfg, [args.path] if args.path else list(PATH_NAMES), args.mb)
         return command_speed(cfg, args)
     if os.geteuid() != 0:
         print("Команда меняет маршрутизацию и требует прав root.", file=sys.stderr)
@@ -1468,6 +2968,7 @@ def main(argv: list[str] | None = None) -> int:
             "drill": command_drill,
             "retest": command_retest,
             "transport-drill": command_transport_drill,
+            "check": command_check,
         }[args.command]
         return handler(cfg, args)
 

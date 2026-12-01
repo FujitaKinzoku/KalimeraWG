@@ -11,6 +11,36 @@
       changed_when: false
       failed_when: false
 
+    # Deploy откладывает мониторинг Telegram до финальной проверки и оставляет
+    # отметку. Если до финальной проверки не дошло (ошибка, откат, прерывание),
+    # отметка оставалась, таймер был выключен, а awg-health считал это нормой:
+    # владелец переставал получать уведомления как раз тогда, когда каскад мог
+    # быть неисправен. После успешного deploy отметки уже нет, и задачи ниже
+    # ничего не делают.
+    - name: Проверка отложенного запуска мониторинга Telegram
+      ansible.builtin.stat:
+        path: "{{ awg_telegram_monitor_deferred_flag | default('/run/awg-telegram-monitor.deferred') }}"
+      register: awg_cleanup_telegram_deferred
+      failed_when: false
+
+    - name: Возврат мониторинга Telegram после незавершённого deploy
+      ansible.builtin.systemd_service:
+        name: "{{ awg_telegram_monitor_timer_name | default('awg-telegram-monitor.timer') }}"
+        enabled: true
+        state: started
+      failed_when: false
+      when:
+        - (awg_cleanup_telegram_deferred.stat | default({})).exists | default(false)
+        - awg_telegram_monitor_enabled | default(false) | bool
+
+    - name: Снятие отметки отложенного мониторинга Telegram
+      ansible.builtin.file:
+        path: "{{ awg_telegram_monitor_deferred_flag | default('/run/awg-telegram-monitor.deferred') }}"
+        state: absent
+      changed_when: false
+      failed_when: false
+      when: (awg_cleanup_telegram_deferred.stat | default({})).exists | default(false)
+
     - name: Запрет ответов ICMP echo после прерванного измерения MTU
       ansible.builtin.command:
         argv:

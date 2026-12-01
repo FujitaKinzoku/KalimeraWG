@@ -221,6 +221,8 @@
               dest: telegram-monitor-entry
             - src: roles/operations/templates/awg-kernel-guard.sh.j2
               dest: awg-kernel-guard
+            - src: roles/operations/templates/kalimera-swap.sh.j2
+              dest: kalimera-swap
             - src: roles/security/templates/kalimera-admin-command.sh.j2
               dest: kalimera-admin-command
             - src: roles/runtime_secrets/templates/share-export.sh.j2
@@ -597,6 +599,43 @@
             executable: /bin/bash
           changed_when: false
 
+        # Холодный резерв: awg-health не ждёт свежего рукопожатия от туннеля пути,
+        # который отдыхает, а cascade-check открывает его перед проверками туннелей.
+        # Режим действует только на kernel-движке.
+        - name: Включение холодного резерва для проверки шаблонов ENTRY
+          ansible.builtin.set_fact:
+            entry_exit_path_cold_standby: true
+            awg3_transit_enabled: false
+
+        - name: Формирование программ ENTRY с холодным резервом
+          ansible.builtin.template:
+            src: "{{ playbook_dir }}/../{{ item.src }}"
+            dest: "{{ rendered_shell_root }}/{{ item.dest }}"
+            mode: "0700"
+          loop:
+            - src: roles/health/templates/awg-health.sh.j2
+              dest: awg-health-entry-cold
+            - src: roles/cascade_check/templates/kalimera-report.sh.j2
+              dest: kalimera-report-entry-cold
+
+        - name: Проверка ветвей холодного резерва в программах ENTRY
+          ansible.builtin.shell: |
+            set -Eeuo pipefail
+            grep -Fq "check 'свежий handshake ENTRY–EXIT' handshake_recent_or_resting " {{ rendered_shell_root }}/awg-health-entry-cold
+            grep -Fq '/run/kalimera-exit-path/resting' {{ rendered_shell_root }}/awg-health-entry-cold
+            ! grep -Fq 'handshake_recent_or_resting' {{ rendered_shell_root }}/awg-health-entry-standby
+            ! grep -Fq 'handshake_recent_or_awaited' {{ rendered_shell_root }}/awg-health-entry-cold
+            grep -Fxq 'readonly cold_path_opener=/usr/local/sbin/kalimera-exit-path' {{ rendered_shell_root }}/kalimera-report-entry-cold
+            grep -Fxq "readonly cold_path_opener=''" {{ rendered_shell_root }}/kalimera-report-entry-standby
+          args:
+            executable: /bin/bash
+          changed_when: false
+
+        - name: Выключение холодного резерва после проверки шаблонов ENTRY
+          ansible.builtin.set_fact:
+            entry_exit_path_cold_standby: false
+            awg3_transit_enabled: true
+
         - name: Отключение резервного EXIT после проверки шаблонов
           ansible.builtin.set_fact:
             entry_standby_exit_enabled: false
@@ -672,6 +711,50 @@
             src: "{{ playbook_dir }}/../roles/terminal/templates/kalimera-test.sh.j2"
             dest: "{{ rendered_shell_root }}/kalimera-test-exit"
             mode: "0700"
+
+        # Холодный резерв: на EXIT рукопожатие с ENTRY считается свежим в пределах
+        # самого долгого перерыва между проверками туннеля. EXIT узнаёт о резервном
+        # сервере по числу серверов EXIT в inventory.
+        # Единственный EXIT ждёт свежего рукопожатия, как раньше: резерва нет.
+        - name: Включение холодного резерва для проверки шаблонов единственного EXIT
+          ansible.builtin.set_fact:
+            entry_exit_path_cold_standby: true
+            awg3_transit_enabled: false
+            awg_exit_count: 1
+
+        - name: Формирование health-программы единственного EXIT
+          ansible.builtin.template:
+            src: "{{ playbook_dir }}/../roles/health/templates/awg-health.sh.j2"
+            dest: "{{ rendered_shell_root }}/awg-health-exit-single"
+            mode: "0700"
+
+        - name: Включение холодного резерва для проверки шаблонов EXIT
+          ansible.builtin.set_fact:
+            awg_exit_count: 2
+
+        - name: Формирование health-программы EXIT с холодным резервом
+          ansible.builtin.template:
+            src: "{{ playbook_dir }}/../roles/health/templates/awg-health.sh.j2"
+            dest: "{{ rendered_shell_root }}/awg-health-exit-cold"
+            mode: "0700"
+
+        - name: Проверка ветвей холодного резерва в health-программе EXIT
+          ansible.builtin.shell: |
+            set -Eeuo pipefail
+            ! grep -Fq 'handshake_recent_or_awaited' {{ rendered_shell_root }}/awg-health-exit-single
+            grep -Eq "^check 'свежий handshake EXIT–ENTRY' handshake_recent [a-z0-9]+ 180$" {{ rendered_shell_root }}/awg-health-exit-single
+            grep -Eq "^check 'свежий handshake EXIT–ENTRY' handshake_recent_or_awaited [a-z0-9]+ 25200 awg-quick@[a-z0-9]+\.service$" {{ rendered_shell_root }}/awg-health-exit-cold
+            ! grep -Fq 'handshake_recent_or_awaited' {{ rendered_shell_root }}/awg-health-exit
+            ! grep -Fq 'handshake_recent_or_resting' {{ rendered_shell_root }}/awg-health-exit-cold
+          args:
+            executable: /bin/bash
+          changed_when: false
+
+        - name: Выключение холодного резерва после проверки шаблонов EXIT
+          ansible.builtin.set_fact:
+            entry_exit_path_cold_standby: false
+            awg3_transit_enabled: true
+            awg_exit_count: 1
 
         # Запасной транспорт туннеля: ветви шаблонов EXIT со сторожем транспорта.
         # В примерном inventory его нет, поэтому они формируются отдельно.

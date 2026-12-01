@@ -1,0 +1,21 @@
+---
+# Запускается установщиком перед заменой FRONT (--replace-front), пока в
+# inventory ещё записан действующий сервер. Результат - два файла в каталоге
+# front_vless_pair_output_dir на управляющем узле; установщик проверяет их,
+# сохраняет в Vault и удаляет каталог.
+- name: Чтение пары VLESS Encryption действующего FRONT
+  hosts: front
+  gather_facts: false
+  become: true
+  tasks:
+    - name: Проверка каталога для пары VLESS Encryption
+      ansible.builtin.assert:
+        that:
+          - front_vless_pair_output_dir is defined
+          - front_vless_pair_output_dir is match('^/')
+        quiet: true
+
+    - name: Чтение пары VLESS Encryption
+      ansible.builtin.include_role:
+        name: front
+        tasks_from: read-vless-encryption.yml

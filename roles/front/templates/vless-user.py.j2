@@ -53,9 +53,12 @@ def atomic_write(path: Path, data: bytes, mode: int, owner: tuple[int, int]) -> 
         with os.fdopen(descriptor, "wb") as output:
             output.write(data)
             output.flush()
+            # Права и владелец задаются через открытый файл, а не по имени:
+            # каталог экспорта принадлежит администратору, и по имени он мог бы
+            # подставить ссылку на чужой файл между созданием и chown.
+            os.fchmod(output.fileno(), mode)
+            os.fchown(output.fileno(), owner[0], owner[1])
             os.fsync(output.fileno())
-        os.chmod(temporary, mode)
-        os.chown(temporary, owner[0], owner[1])
         os.replace(temporary, path)
     finally:
         temporary.unlink(missing_ok=True)
@@ -82,8 +85,12 @@ def validate_state(state: dict, settings: dict) -> list[dict]:
             normalized_id = str(uuid.UUID(str(identifier)))
         except ValueError:
             fail(f"Некорректный UUID пользователя {name}")
-        if mode not in modes:
-            fail(f"Режим пользователя {name} не включён на FRONT")
+        if mode not in ("direct", "cdn"):
+            fail(f"Некорректный режим пользователя {name}")
+        # Режим пользователя выключили на FRONT после его создания. Запись
+        # остаётся: Xray различает пользователей по UUID, а не по режиму. Отказ
+        # здесь останавливал любую команду vless-user и deploy целиком; теперь
+        # отказывает только выдача профиля такому пользователю.
         if name in seen_names or normalized_id in seen_ids:
             fail("В реестре VLESS-пользователей обнаружен дубликат")
         seen_names.add(name)
@@ -565,13 +572,24 @@ def emit_export(path: Path, payload: bytes) -> None:
     print(f"Открыть конфигурацию: nano {path}", file=sys.stderr)
 
 
+def require_enabled_mode(record: dict, settings: dict) -> None:
+    if record["mode"] not in settings.get("access_modes", []):
+        fail(
+            f"Режим {record['mode']} пользователя {record['name']} выключен на FRONT: "
+            "профиль не выдаётся. Создайте пользователя заново в действующем режиме.",
+            2,
+        )
+
+
 def print_export(record: dict, settings: dict) -> Path:
+    require_enabled_mode(record, settings)
     path = save_export(record, settings)
     emit_export(path, export_payload(record, settings))
     return path
 
 
 def print_auto_export(record: dict, settings: dict, reserves: list) -> Path:
+    require_enabled_mode(record, settings)
     payload = json_payload(auto_config(record, settings, reserves))
     path = write_export(f"{record['name']}-auto.json", payload)
     emit_export(path, payload)
@@ -658,6 +676,10 @@ def main() -> int:
 
         previous_state = USERS_FILE.read_bytes()
         previous_config = ACTIVE_CONFIG.read_bytes() if ACTIVE_CONFIG.is_file() else None
+        # Откат нужен только после первого изменения. Раньше отказ в самой команде
+        # (имя занято, пользователь не найден, нет --yes) тоже шёл в откат: Xray
+        # перезапускался и обрывал сессии всех пользователей, хотя ничего не менялось.
+        touched = False
         try:
             if args.command == "create":
                 if any(record["name"] == args.name for record in users):
@@ -668,6 +690,7 @@ def main() -> int:
                     fail(f"Режим {mode} не включён на FRONT", 2)
                 record = {"name": args.name, "id": str(uuid.uuid4()), "mode": mode}
                 state["users"].append(record)
+                touched = True
                 save_state(state)
                 sync_config(validate_state(state, settings))
                 restart_xray()
@@ -691,6 +714,7 @@ def main() -> int:
             if not args.yes:
                 fail("Для удаления повторите команду с --yes", 2)
             state["users"] = remaining
+            touched = True
             save_state(state)
             sync_config(validate_state(state, settings))
             restart_xray()
@@ -700,6 +724,8 @@ def main() -> int:
             print(f"Пользователь {args.name} удалён")
             return 0
         except BaseException:
+            if not touched:
+                raise
             atomic_write(USERS_FILE, previous_state, 0o600, (0, 0))
             if previous_config is not None:
                 account = pwd.getpwnam(XRAY_USER)

@@ -659,13 +659,14 @@ class RoleTests(unittest.TestCase):
         defaults = yaml.safe_load(DEFAULTS.read_text(encoding="utf-8"))
         self.assertEqual(defaults["awg_controller_backup_dir"], str(DEPLOY.CONTROLLER_BACKUP_DIR))
 
-    def gateway(self, role: str, *arguments: str, directory: Path) -> subprocess.CompletedProcess[str]:
-        script = directory / f"gateway-{role}"
+    def gateway(self, role: str, *arguments: str, directory: Path, tier: str = "open") -> subprocess.CompletedProcess[str]:
+        script = directory / f"gateway-{role}-{tier}"
         text = render(
             GATEWAY,
             awg_node_role=role,
             security_controller_repo_path=str(directory / "repo"),
             awg_controller_backup_dir=str(directory / "backup"),
+            security_admin_command_tier=tier,
         ).replace("[[ $EUID -eq 0 ]] ||", "true ||", 1)
         script.write_text(text, encoding="utf-8")
         return subprocess.run([bash_path(), str(script), "controller-backup", *arguments], capture_output=True, text=True, timeout=30)
@@ -692,11 +693,20 @@ class RoleTests(unittest.TestCase):
             deploy.write_text('#!/usr/bin/env bash\nprintf "%s\\n" "$*"\n', encoding="utf-8")
             deploy.chmod(0o755)
             self.assertEqual(self.gateway("entry", directory=directory).stdout, "--controller-backup\n")
-            self.assertEqual(self.gateway("entry", "key", directory=directory).stdout, "--controller-backup-key\n")
+            # Ключ открывает копию с паролем Vault и паролями sudo всех серверов,
+            # поэтому без пароля sudo шлюз его не показывает.
+            refused = self.gateway("entry", "key", directory=directory)
+            self.assertEqual((refused.returncode, refused.stdout), (2, ""))
+            self.assertIn("только с паролем sudo", refused.stderr)
+            shown = self.gateway("entry", "key", directory=directory, tier="password")
+            self.assertEqual((shown.returncode, shown.stdout), (0, "--controller-backup-key\n"))
             self.assertEqual(self.gateway("entry", "export", directory=directory).returncode, 2)
 
     def test_command_is_available_to_the_administrator(self) -> None:
-        self.assertIn('function controller-backup { _kalimera_admin controller-backup "$@"; }', SHELL_TOOLS.read_text(encoding="utf-8"))
+        tools = SHELL_TOOLS.read_text(encoding="utf-8")
+        self.assertIn("function controller-backup {", tools)
+        self.assertIn('_kalimera_admin controller-backup "$@"', tools)
+        self.assertIn("_kalimera_admin_password controller-backup key", tools)
 
 
 if __name__ == "__main__":
