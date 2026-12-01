@@ -293,7 +293,7 @@ table at login. Full reference: `kalimera-help`.
 | VLESS clients (on FRONT) | `vless-user create NAME cdn`, `list`, `export`, `delete`; profile with a backup cascade: `vless-user auto NAME FILE` |
 | Domain routing | `ru-domain add`, `se-domain add`, `entry-domain add` |
 | Russian proxy | `ru-proxy`, `ru-proxy-set`, `ru-direct-ports`; selected addresses only through the proxy: `proxy-domain add`, `proxy-address add` |
-| Switching features on after install | `kalimera-deploy --resume --enable-ru-proxy`, `--enable-telegram`, `--enable-standby-exit`, `--enable-fallback-transport`, `--enable-loss-switch`, `--enable-dns-via-exit`, `--enable-front-site`, `--enable-size-masking`, `--enable-dns-signature`; off: the same names with `--disable-`. One command per run |
+| Switching features on after install | `kalimera-deploy --resume --enable-ru-proxy`, `--enable-telegram`, `--enable-standby-exit`, `--enable-fallback-transport`, `--enable-loss-switch`, `--enable-cold-standby`, `--enable-dns-via-exit`, `--enable-front-site`, `--enable-size-masking`, `--enable-dns-signature`; off: the same names with `--disable-`. One command per run |
 | Paths to EXIT (on ENTRY) | `exit-path status`, `exit-path drill`, `exit-path use standby`, `exit-path auto`, `exit-path speed`; fallback transport: `exit-path transport-drill`, `exit-path retest` |
 | Replacing the primary EXIT | `kalimera-deploy --resume --replace-exit` (asks for the sudo password) |
 | DNS | `dns-status`, `dot-switch`, `doh-switch` |

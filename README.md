@@ -292,7 +292,7 @@ systemctl --failed --no-pager
 | Клиенты VLESS (на FRONT) | `vless-user create ИМЯ cdn`, `list`, `export`, `delete`; профиль с резервным каскадом: `vless-user auto ИМЯ ФАЙЛ` |
 | Маршруты доменов | `ru-domain add`, `se-domain add`, `entry-domain add` |
 | Российский прокси | `ru-proxy`, `ru-proxy-set`, `ru-direct-ports`; только выбранные адреса через прокси: `proxy-domain add`, `proxy-address add` |
-| Включение функций после установки | `kalimera-deploy --resume --enable-ru-proxy`, `--enable-telegram`, `--enable-standby-exit`, `--enable-fallback-transport`, `--enable-loss-switch`, `--enable-dns-via-exit`, `--enable-front-site`, `--enable-size-masking`, `--enable-dns-signature`; выключение: те же имена с `--disable-`. Одна команда за запуск |
+| Включение функций после установки | `kalimera-deploy --resume --enable-ru-proxy`, `--enable-telegram`, `--enable-standby-exit`, `--enable-fallback-transport`, `--enable-loss-switch`, `--enable-cold-standby`, `--enable-dns-via-exit`, `--enable-front-site`, `--enable-size-masking`, `--enable-dns-signature`; выключение: те же имена с `--disable-`. Одна команда за запуск |
 | Пути до EXIT (на ENTRY) | `exit-path status`, `exit-path drill`, `exit-path use standby`, `exit-path auto`, `exit-path speed`; запасной транспорт: `exit-path transport-drill`, `exit-path retest` |
 | Замена основного EXIT | `kalimera-deploy --resume --replace-exit` (спросит пароль sudo) |
 | DNS | `dns-status`, `dot-switch`, `doh-switch` |

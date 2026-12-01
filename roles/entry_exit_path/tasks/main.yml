@@ -58,6 +58,41 @@
       не порт запасного транспорта.
   when: entry_standby_exit_enabled | default(false) | bool
 
+# Холодный резерв без проверки адреса сервера остался бы без сердцебиения, а на
+# userspace-движке keepalive шлёт и сам EXIT: туннель не был бы закрыт. Программа
+# в обоих случаях выключила бы режим молча; здесь ошибка видна до изменения
+# серверов.
+- name: "Проверка параметров холодного резерва"
+  ansible.builtin.assert:
+    quiet: true
+    that:
+      - entry_exit_path_cold_heartbeat_seconds is iterable
+      - entry_exit_path_cold_heartbeat_seconds is not string
+      - entry_exit_path_cold_heartbeat_seconds | length == 2
+      - entry_exit_path_cold_heartbeat_seconds[0] | int >= 30
+      - entry_exit_path_cold_heartbeat_seconds[0] | int <= entry_exit_path_cold_heartbeat_seconds[1] | int
+      - entry_exit_path_cold_heartbeat_seconds[1] | int <= 3600
+      - entry_exit_path_cold_check_seconds is iterable
+      - entry_exit_path_cold_check_seconds is not string
+      - entry_exit_path_cold_check_seconds | length == 2
+      - entry_exit_path_cold_check_seconds[0] | int >= 600
+      - entry_exit_path_cold_check_seconds[0] | int <= entry_exit_path_cold_check_seconds[1] | int
+      - entry_exit_path_cold_check_seconds[1] | int <= 86400
+      - entry_exit_path_diagnosis_enabled | bool
+      - security_liveness_enabled | default(true) | bool
+      - not (awg3_transit_enabled | default(false) | bool)
+    fail_msg: >-
+      Параметры холодного резерва заданы неверно. Сроки - списки из двух чисел в
+      секундах, первое не больше второго: сердцебиение от 30 до 3600, например
+      [180, 540]; проверка туннеля от 600 до 86400, например [7200, 21600].
+      Холодному резерву нужны проверка адреса сервера
+      (entry_exit_path_diagnosis_enabled и security_liveness_enabled) и
+      kernel-движок туннеля. Выключить: kalimera-deploy --resume
+      --disable-cold-standby.
+  when:
+    - entry_standby_exit_enabled | default(false) | bool
+    - entry_exit_path_cold_standby | default(false) | bool
+
 # conntrack забывает соединения прежнего туннеля при переключении. Без него
 # открытые соединения клиентов висели бы до тайм-аута вместо быстрого обрыва.
 - name: "Установка conntrack для переключателя путей EXIT"
@@ -141,6 +176,25 @@
     name: "{{ entry_exit_path_timer_name }}"
     enabled: false
     state: stopped
+  when:
+    - not (entry_standby_exit_enabled | default(false) | bool)
+    - entry_exit_path_stale_timer.stat.exists
+
+# Переключатель закрывал правилами туннель пути, который отдыхал в холодном
+# резерве. Без переключателя снять их некому, а отдыхать мог и основной путь:
+# с правилами его туннель остался бы закрыт.
+- name: "Удаление цепочки, которой переключатель закрывал туннель на ENTRY"
+  ansible.builtin.shell: |
+    set -u
+    chain={{ transit_tls_entry_chain | default('KALIMERA-TRANSIT') | quote }}
+    for hook in INPUT OUTPUT; do
+      while iptables -w 10 -D "$hook" -j "$chain" 2>/dev/null; do :; done
+    done
+    iptables -w 10 -F "$chain" 2>/dev/null || true
+    iptables -w 10 -X "$chain" 2>/dev/null || true
+  args:
+    executable: /bin/bash
+  changed_when: true
   when:
     - not (entry_standby_exit_enabled | default(false) | bool)
     - entry_exit_path_stale_timer.stat.exists

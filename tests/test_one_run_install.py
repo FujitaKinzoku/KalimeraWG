@@ -551,7 +551,8 @@ class SectionTests(unittest.TestCase):
         server = StandbyQuestionTests.SERVER
         transport = deploy.TransitTlsAnswers(443, {"exit-managed": "a.example.com", STANDBY: "b.example.com"})
         result = self.ask([True, True, True], server, transport)
-        self.assertEqual(result, deploy.InstallResilience(server, transport, True, True, True))
+        # С резервным EXIT тем же ответом включается и холодный резерв.
+        self.assertEqual(result, deploy.InstallResilience(server, transport, True, True, True, True))
         self.assertEqual([call.args[1] for call in self.asked.call_args_list], [True, True, True])
         # Имена сверяются с адресами обоих EXIT, порт - с их портами SSH.
         self.tls.assert_called_once_with(

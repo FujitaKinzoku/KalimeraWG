@@ -1253,6 +1253,60 @@ def set_loss_switch(production: Path, enabled: bool) -> bool:
     return True
 
 
+COLD_STANDBY_KEY = "entry_exit_path_cold_standby"
+
+
+def set_cold_standby(production: Path, enabled: bool) -> bool:
+    """Включить или выключить холодный резерв.
+
+    Туннель до EXIT, который не несёт трафик, закрыт между проверками: о сервере
+    сообщает сердцебиение, а туннель открывается раз в несколько часов. Меняется
+    одна переменная inventory, общая для ENTRY и обоих EXIT: по ней awg-health на
+    EXIT судит, свежо ли рукопожатие с ENTRY. Остальное делает обычный deploy.
+    """
+    all_vars_path = production / "group_vars" / "all" / "main.yml"
+    entry_path = production / "group_vars" / "entry.yml"
+    exit_path = production / "group_vars" / "exit.yml"
+    if not all_vars_path.is_file() or not entry_path.is_file():
+        fail("Для настройки холодного резерва нужен production inventory")
+    all_vars = load_yaml(all_vars_path)
+    entry_vars = load_yaml(entry_path)
+    exit_vars = load_yaml(exit_path) if exit_path.is_file() else {}
+    if enabled:
+        if not entry_vars.get("entry_standby_exit_enabled"):
+            fail(
+                "Холодный резерв работает только с резервным EXIT. Сначала подключите его: "
+                "kalimera-deploy --resume --enable-standby-exit"
+            )
+        if entry_vars.get("awg3_transit_enabled", False) or exit_vars.get("awg3_transit_enabled", False):
+            fail(
+                "Холодный резерв работает только с kernel-движком туннеля ENTRY-EXIT: на "
+                "userspace-движке keepalive шлёт и сам EXIT, и туннель не был бы закрыт."
+            )
+        for source in (all_vars, entry_vars, exit_vars):
+            for key in ("security_liveness_enabled", "entry_exit_path_diagnosis_enabled"):
+                if source.get(key) is False:
+                    fail(
+                        f"Холодному резерву нужна проверка адреса сервера, а в inventory задано "
+                        f"{key}: false. Она служит сердцебиением: уберите эту строку."
+                    )
+    if bool(all_vars.get(COLD_STANDBY_KEY, False)) == enabled:
+        print("Холодный резерв уже включён." if enabled else "Холодный резерв уже выключен.")
+        return False
+    if enabled:
+        all_vars[COLD_STANDBY_KEY] = True
+    else:
+        del all_vars[COLD_STANDBY_KEY]
+    yaml_write(all_vars_path, all_vars)
+    print(
+        "Production inventory обновлён: туннель до EXIT, который не несёт трафик, будет "
+        "закрыт между проверками."
+        if enabled
+        else "Production inventory обновлён: туннели до обоих EXIT снова работают постоянно."
+    )
+    return True
+
+
 FRONT_SITE_KEYS = (
     "front_site_enabled",
     "front_site_seed",
@@ -2139,6 +2193,13 @@ def disable_standby_exit(production: Path, vault_password: Path) -> bool:
         for key in entry_keys:
             del entry_vars[key]
         yaml_write(entry_path, entry_vars)
+    # Холодный резерв без резервного EXIT не имеет смысла, а на основном EXIT по
+    # этой переменной awg-health перестал бы ждать свежего рукопожатия.
+    if all_vars_path.is_file():
+        all_vars = load_yaml(all_vars_path)
+        if COLD_STANDBY_KEY in all_vars:
+            del all_vars[COLD_STANDBY_KEY]
+            yaml_write(all_vars_path, all_vars)
     update_production_vault(production, vault_password, remove=STANDBY_EXIT_VAULT_KEYS)
     ports = {
         int(standby.get(key) or 22) for key in ("ansible_port", "ssh_listen_port")
@@ -2343,6 +2404,7 @@ class InstallResilience(NamedTuple):
     size_masking: bool
     dns_via_exit: bool
     loss_switch: bool
+    cold_standby: bool = False
 
 
 def ask_install_standby_exit(
@@ -2443,6 +2505,9 @@ def ask_install_resilience(
             "доменному имени с A-записью на адрес каждого EXIT.",
             "Без вопросов включаются маскировка размеров пакетов, зарубежный DNS через",
             "резолвер EXIT и уход с пути, который теряет пакеты.",
+            "Холодный резерв - туннель до сервера, который не несёт трафик, закрыт между",
+            "проверками: постоянного второго канала с адреса ENTRY нет. Включается вместе",
+            "с резервным EXIT.",
             "Всё ставится этим же запуском. Отказаться можно от любой части: позже она",
             "включается командой kalimera-deploy --resume.",
         ],
@@ -2459,15 +2524,20 @@ def ask_install_resilience(
         )
     features = "маскировку размеров пакетов, зарубежный DNS через EXIT"
     if standby is not None:
-        features += " и уход с теряющего пути"
+        features += ", уход с теряющего пути и холодный резерв"
     size_masking = dns_via_exit = True
-    loss_switch = standby is not None
+    loss_switch = cold_standby = standby is not None
     if not prompt_bool(f"Включить {features}", True):
         size_masking = prompt_bool("Маскировка размеров пакетов AmneziaWG", True)
         dns_via_exit = prompt_bool("Зарубежный DNS через резолвер EXIT", True)
         if standby is not None:
             loss_switch = prompt_bool("Уход с пути до EXIT, который теряет пакеты", True)
-    return InstallResilience(standby, transit_tls, size_masking, dns_via_exit, loss_switch)
+            cold_standby = prompt_bool(
+                "Холодный резерв: туннель до EXIT без трафика закрыт между проверками", True
+            )
+    return InstallResilience(
+        standby, transit_tls, size_masking, dns_via_exit, loss_switch, cold_standby
+    )
 
 
 def install_resilience_summary(resilience: InstallResilience) -> str:
@@ -2479,6 +2549,8 @@ def install_resilience_summary(resilience: InstallResilience) -> str:
             parts.append(f"запасной транспорт на TCP/{resilience.transit_tls.port}")
         if resilience.loss_switch:
             parts.append("уход с теряющего пути")
+        if resilience.cold_standby:
+            parts.append("холодный резерв")
     if resilience.size_masking:
         parts.append("маскировка размеров пакетов")
     if resilience.dns_via_exit:
@@ -2513,6 +2585,8 @@ def apply_install_resilience(
         )
         if resilience.loss_switch:
             set_loss_switch(inventory, True)
+        if resilience.cold_standby:
+            set_cold_standby(inventory, True)
     if resilience.dns_via_exit:
         set_dns_via_exit(inventory, True)
 
@@ -5935,6 +6009,12 @@ def show_deployment_summary(production: Path) -> None:
             "включён" if entry_vars.get(LOSS_SWITCH_KEY) else "нет · --enable-loss-switch",
         ),
         (
+            "Холодный резерв",
+            "туннель до EXIT без трафика закрыт между проверками"
+            if all_vars.get(COLD_STANDBY_KEY)
+            else "нет · --enable-cold-standby",
+        ),
+        (
             "Маскировка размеров",
             "канал ENTRY–EXIT и mobile/AWG3+"
             if masking["transit"] and masking["mobile"]
@@ -7763,6 +7843,20 @@ def main() -> None:
         help="при --resume менять путь до EXIT, только когда он перестал отвечать",
     )
     parser.add_argument(
+        "--enable-cold-standby",
+        action="store_true",
+        help=(
+            "при --resume закрыть туннель до EXIT, который не несёт трафик: о сервере "
+            "сообщает сердцебиение, туннель проверяется раз в несколько часов в случайное "
+            "время; нужен резервный EXIT"
+        ),
+    )
+    parser.add_argument(
+        "--disable-cold-standby",
+        action="store_true",
+        help="при --resume держать туннели до обоих EXIT открытыми постоянно",
+    )
+    parser.add_argument(
         "--enable-size-masking",
         action="store_true",
         help=(
@@ -7961,6 +8055,8 @@ def main() -> None:
             ("--disable-dns-via-exit", args.disable_dns_via_exit),
             ("--enable-loss-switch", args.enable_loss_switch),
             ("--disable-loss-switch", args.disable_loss_switch),
+            ("--enable-cold-standby", args.enable_cold_standby),
+            ("--disable-cold-standby", args.disable_cold_standby),
         )
         if value
     ]
@@ -7970,6 +8066,8 @@ def main() -> None:
         parser.error("--enable-dns-via-exit и --disable-dns-via-exit нельзя указывать вместе")
     if args.enable_loss_switch and args.disable_loss_switch:
         parser.error("--enable-loss-switch и --disable-loss-switch нельзя указывать вместе")
+    if args.enable_cold_standby and args.disable_cold_standby:
+        parser.error("--enable-cold-standby и --disable-cold-standby нельзя указывать вместе")
     if args.enable_ru_proxy and args.disable_ru_proxy:
         parser.error("--enable-ru-proxy и --disable-ru-proxy нельзя указывать вместе")
     if args.enable_telegram and args.disable_telegram:
@@ -8293,6 +8391,10 @@ def main() -> None:
             set_loss_switch(production, True)
         if args.disable_loss_switch:
             set_loss_switch(production, False)
+        if args.enable_cold_standby:
+            set_cold_standby(production, True)
+        if args.disable_cold_standby:
+            set_cold_standby(production, False)
         update_saved_client_configs_cps(state_root / "clients")
         signature_entry_path = production / "group_vars" / "entry.yml"
         if signature_entry_path.is_file():
@@ -8698,6 +8800,8 @@ def main() -> None:
             or args.disable_dns_via_exit
             or args.enable_loss_switch
             or args.disable_loss_switch
+            or args.enable_cold_standby
+            or args.disable_cold_standby
         ):
             # Итог называет то, что изменилось: общее "повторно применена" не говорило,
             # включилась ли функция.
@@ -8711,6 +8815,18 @@ def main() -> None:
                 print(
                     "Уход с теряющего пути выключен, каскад проверен. Путь до EXIT меняется, "
                     "только когда перестал отвечать."
+                )
+            if args.enable_cold_standby:
+                print(
+                    "Холодный резерв включён, каскад проверен. Туннель до EXIT, который не "
+                    "несёт трафик, закрыт: о сервере сообщает сердцебиение, туннель "
+                    "проверяется раз в несколько часов в случайное время. Состояние: "
+                    "exit-path status; проверить туннель сейчас: exit-path check."
+                )
+            if args.disable_cold_standby:
+                print(
+                    "Холодный резерв выключен, каскад проверен. Туннели до обоих EXIT снова "
+                    "работают постоянно."
                 )
             if args.enable_dns_via_exit:
                 print(
