@@ -996,7 +996,9 @@ class LiveScreenTests(LabCase):
         self.assertRegex(screen.lines[0], r"^  ✗ шаг 1 из 2 · настройка серверов · \d+ с$")
         self.assertRegex(text, r"Сервер +[abc] · задача не выполнена")
         self.assertRegex(text, r"Задача +Финальная задача")
-        self.assertRegex(text, r"Ошибка +● non-zero return code")
+        # Отметка состояния: цветная точка в цветном терминале, знак - без цвета
+        # (в CI переменная TERM не задана).
+        self.assertRegex(text, r"Ошибка +[●✗] non-zero return code")
         self.assertIn(str(tracker.log_path), text)
         self.assertTrue(screen.cursor_visible)
         self.assertEqual(tracker.cursor, 0)
@@ -1008,7 +1010,8 @@ class LiveScreenTests(LabCase):
         self.assertNotEqual(code, 0)
         text = Screen(self.COLUMNS).feed(plain(raw)).text()
         self.assertIn("✗ шаг 1 из 1 · настройка серверов", text)
-        self.assertRegex(text, r"Вывод +● .*lab\.yml")
+        self.assertRegex(text, r"Вывод +[●✗] .*lab\.yml")
+        self.assertNotIn("=== шаг", text)
 
     def test_screen_fits_a_small_terminal(self) -> None:
         tracker = self.tracker(["apply:site.yml", "verify.yml"])

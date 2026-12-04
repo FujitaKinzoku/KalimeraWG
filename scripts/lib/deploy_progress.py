@@ -926,7 +926,11 @@ def tail_lines(path: Path | None, count: int = 4, width: int = 200) -> list[str]
             text = handle.read().decode("utf-8", "replace")
     except OSError:
         return []
-    lines = [line.strip()[:width] for line in text.splitlines() if line.strip()]
+    # Строка «=== шаг ... ===» - заголовок шага, который пишет сам установщик.
+    lines = [
+        line.strip()[:width] for line in text.splitlines()
+        if line.strip() and not line.startswith("=== ")
+    ]
     return lines[-count:]
 
 
