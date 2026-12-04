@@ -48,7 +48,17 @@ query_state() {
     fi
 }
 
-printf '%s=== DNS KALIMERAWG ===%s\n' "$cyan" "$reset"
+# Заголовок раздела. Когда вывод оформляет kalimera-status (шлюз администратора
+# в терминале), раздел называется строкой с разметкой, иначе - как раньше.
+section() {
+    if [[ "${KALIMERA_UI_MARKUP:-}" == 1 ]]; then
+        printf '\x1eS\t%s\n' "$1"
+    else
+        printf '\n%s%s%s\n' "$cyan" "$1" "$reset"
+    fi
+}
+
+[[ "${KALIMERA_UI_MARKUP:-}" == 1 ]] || printf '%s=== DNS KALIMERAWG ===%s\n' "$cyan" "$reset"
 printf 'dnsmasq: %s · Unbound: %s\n' "$(service_state dnsmasq.service)" "$(service_state unbound.service)"
 printf 'DNS клиентов: {{ entry_client_listen_address }}:53 → dnsmasq → Unbound\n'
 printf 'Основной DNS-тест: %s\n' "$(query_state {{ entry_dns_default_port }} example.com)"
@@ -57,7 +67,7 @@ printf 'Основной DNS-тест: %s\n' "$(query_state {{ entry_dns_default
 # напрямую с ENTRY. Режим виден по файлу: у пересылки на EXIT нет шифрования TLS.
 if grep -Eq '^[[:space:]]*forward-addr:' "$dot_config" 2>/dev/null &&
         ! grep -Eq '^[[:space:]]*forward-tls-upstream:[[:space:]]*yes' "$dot_config" 2>/dev/null; then
-    printf '\n%sЗарубежные имена: резолвер EXIT внутри туннеля%s\n' "$cyan" "$reset"
+    section 'Зарубежные имена: резолвер EXIT внутри туннеля'
     echo 'С ENTRY наружу запросы DNS о зарубежных узлах не уходят.'
     # Действующие адреса берутся у Unbound: обычно это резолверы обоих EXIT; при
     # одном резолвере (entry_dns_via_exit_both: false) адрес меняет переключатель
@@ -66,7 +76,7 @@ if grep -Eq '^[[:space:]]*forward-addr:' "$dot_config" 2>/dev/null &&
     printf '  сейчас: %s\n' "${current:-адрес не получен, Unbound не отвечает}"
     echo 'Выключить режим: kalimera-deploy --resume --disable-dns-via-exit'
 else
-    printf '\n%sЗарубежные имена: серверы DoT, запросы идут с ENTRY%s\n' "$cyan" "$reset"
+    section 'Зарубежные имена: серверы DoT, запросы идут с ENTRY'
     grep -E '^[[:space:]]*forward-addr:' "$dot_config" 2>/dev/null |
         sed -E 's/^[[:space:]]*forward-addr:[[:space:]]*/  /' || true
     [[ -e "$dot_override" ]] && echo 'Источник: локальное переопределение dot-switch' || echo 'Источник: зашифрованный inventory'
@@ -81,7 +91,7 @@ if [[ -f "$ru_dot_config" ]]; then
     # Режим без RU-прокси: файл зон собирает awg-ru-dns-sync. У всех российских зон
     # серверы одинаковы, поэтому показаны серверы первой. Зоны после строки про
     # se-domain - исключения, они остаются на серверах DoT по умолчанию.
-    printf '\n%sDoT российских имён%s\n' "$cyan" "$reset"
+    section 'DoT российских имён'
     awk '/^forward-zone:/ { zones++ } zones == 1 && $1 == "forward-addr:" { print "  " $2 }' "$ru_dot_config"
     read -r ru_zones ru_exceptions < <(awk '
         /^# Имена se-domain/ { tail = 1 }
@@ -96,7 +106,7 @@ fi
 # российские зоны и имена proxy-domain идут в DoT напрямую с ENTRY. DoH через прокси
 # остаётся настроенным и проверяется. Поэтому разделы показываются независимо.
 if [[ -f "$doh_config" ]]; then
-    printf '\n%sDoH российских доменов%s\n' "$cyan" "$reset"
+    section 'DoH российских доменов'
     jq -r '
       .dns.servers[] | select(.tag == "yandex-doh-ru") |
       "  https://\(.tls.server_name):\(.server_port)\(.path) [адрес \(.server)]"
@@ -113,12 +123,12 @@ if [[ -f "$doh_config" ]]; then
         echo 'Режим RU DNS: резервный DoT через ENTRY'
     fi
 elif [[ ! -f "$ru_dot_config" ]]; then
-    printf '\n%sDoH российских доменов%s\n' "$cyan" "$reset"
+    section 'DoH российских доменов'
     echo 'DoH не настроен: RU-прокси не выбран при установке.'
     echo 'Режим RU DNS: серверы DoT по умолчанию'
 fi
 
-printf '\n%sДоменные политики%s\n' "$cyan" "$reset"
+section 'Доменные политики'
 for policy in ru-domain se-domain entry-domain proxy-domain proxy-address; do
     # Списки proxy-* появляются после обновления каскада: отсутствие файла - ноль строк.
     count="$( { sed '/^[[:space:]]*#/d; /^[[:space:]]*$/d' "$policy_dir/$policy" 2>/dev/null || true; } | wc -l)"

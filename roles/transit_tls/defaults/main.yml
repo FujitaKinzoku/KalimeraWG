@@ -10,8 +10,8 @@ transit_tls_port: 443
 # адрес: наблюдатель может сверить имя с адресом.
 transit_tls_server_name: ""
 # Отпечаток TLS-клиента на ENTRY. chrome в sing-box - это Chrome 133 и в 1.13.19,
-# и в закреплённом 1.14.6: его ТСПУ ограничивает с осени 2026 года
-# (XTLS/Xray-core#7131), Chrome новее в этих сборках нет. firefox в 1.14.6 (uTLS
+# и в закреплённом 1.14.7: его ТСПУ ограничивает с осени 2026 года
+# (XTLS/Xray-core#7131), Chrome новее в этих сборках нет. firefox в 1.14.7 (uTLS
 # 1.9.0-alpha.1) - Firefox 148 с постквантовым обменом ключами X25519MLKEM768,
 # в 1.13.19 (uTLS 1.8.4) - Firefox 120. Версию sing-box на установленном каскаде
 # меняет kalimera-deploy --resume --update-sing-box.

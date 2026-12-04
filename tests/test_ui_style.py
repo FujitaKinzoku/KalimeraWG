@@ -1,0 +1,242 @@
+"""Единое оформление вывода программ KalimeraWG.
+
+Требование владельца: вывод команд разложен по разделам, итог стоит внизу, а
+стиль у всех команд общий. Оформление задаёт один блок кода (KalimeraUi),
+вставленный во все Python-программы проекта: общего модуля на серверах нет,
+каждая программа самодостаточна. Здесь проверяется, что блок везде одинаков, и
+то, что он выводит. Оформление - только для терминала: в файл и другим
+программам команды отдают прежний текст.
+"""
+
+from __future__ import annotations
+
+import io
+import re
+import sys
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).parents[1]
+sys.path.insert(0, str(ROOT / "scripts" / "lib"))
+import deploy_progress  # noqa: E402
+
+from test_cold_standby import ColdCase, selector  # noqa: E402
+from test_standby_exit import PRIMARY, STANDBY  # noqa: E402
+
+BLOCK_FILES = (
+    "scripts/lib/deploy_progress.py",
+    "roles/entry_exit_path/files/kalimera-exit-path.py",
+    "roles/terminal/templates/kalimera-status.py.j2",
+    "roles/front/templates/vless-user.py.j2",
+)
+START, END = "# >>> kalimera-ui", "# <<< kalimera-ui"
+Ui = deploy_progress.KalimeraUi
+
+
+def block(relative: str) -> str:
+    text = (ROOT / relative).read_text(encoding="utf-8")
+    assert text.count(START) == 1 and text.count(END) == 1, relative
+    return text[text.index(START): text.index(END) + len(END)]
+
+
+def plain(text: str) -> str:
+    return re.sub(r"\x1b\[[0-9;]*m", "", text)
+
+
+class SharedBlockTests(unittest.TestCase):
+    def test_block_is_the_same_in_every_program(self) -> None:
+        reference = block(BLOCK_FILES[0])
+        self.assertGreater(len(reference.splitlines()), 100)
+        for relative in BLOCK_FILES[1:]:
+            with self.subTest(file=relative):
+                self.assertEqual(block(relative), reference)
+
+    def test_block_is_safe_inside_a_jinja_template(self) -> None:
+        # Блок вставлен и в шаблоны: двойная фигурная скобка стала бы выражением Jinja.
+        reference = block(BLOCK_FILES[0])
+        for marker in ("{" + "{", "{" + "%", "{" + "#"):
+            self.assertNotIn(marker, reference)
+
+
+class ElementTests(unittest.TestCase):
+    def ui(self, fancy: bool = False, width: int = 80) -> Ui:
+        return Ui(io.StringIO(), fancy=fancy, width=width)
+
+    def test_plain_output_has_no_control_characters(self) -> None:
+        ui = self.ui()
+        lines = (
+            ui.header("пути до EXIT", "ENTRY") + ui.section("РАЗДЕЛ", "заметка")
+            + ui.rows([("Метка", "значение", "OK"), ("Другая", "плохо", "FAIL")])
+            + ui.table(["А", "Б"], [["1", ("2", "WARN")]]) + ui.box("WARN", "итог", ["строка"])
+            + ui.hint("подсказка") + [ui.bar(50, 10)]
+        )
+        self.assertNotIn("\x1b", "\n".join(lines))
+
+    def test_terminal_output_differs_only_by_colour_and_state_marks(self) -> None:
+        for build in (
+            lambda ui: ui.header("пути до EXIT", "ENTRY"),
+            lambda ui: ui.section("РАЗДЕЛ", "заметка"),
+            lambda ui: ui.table(["А", "Б"], [["1", ("2", "WARN")]]),
+            lambda ui: ui.box("OK", "итог", ["строка", None, ("предупреждение", "WARN")]),
+        ):
+            self.assertEqual([plain(line) for line in build(self.ui(True))], build(self.ui(False)))
+        # Без цвета состояние называет знак, в терминале - цветная точка.
+        self.assertIn("✓ готово", self.ui().rows([("Метка", "готово", "OK")])[0])
+        self.assertIn("● готово", plain(self.ui(True).rows([("Метка", "готово", "OK")])[0]))
+        self.assertIn("✗ плохо", self.ui().rows([("Метка", "плохо", "FAIL")])[0])
+
+    def test_style_follows_the_terminal_and_the_test_switch(self) -> None:
+        self.assertFalse(Ui(io.StringIO()).fancy)
+
+        class Terminal(io.StringIO):
+            def isatty(self) -> bool:
+                return True
+
+        from unittest import mock
+
+        with mock.patch.dict("os.environ", {"TERM": "xterm"}, clear=False) as environment:
+            environment.pop("NO_COLOR", None)
+            environment.pop("KALIMERA_REPORT_STYLE", None)
+            self.assertTrue(Ui(Terminal()).fancy)
+            environment["NO_COLOR"] = "1"
+            self.assertFalse(Ui(Terminal()).fancy)
+            environment["KALIMERA_REPORT_STYLE"] = "fancy"
+            self.assertTrue(Ui(io.StringIO()).fancy)
+            environment["KALIMERA_REPORT_STYLE"] = "plain"
+            self.assertFalse(Ui(Terminal()).fancy)
+
+    def test_nothing_is_wider_than_the_screen(self) -> None:
+        long = "слово " * 60
+        for width in (48, 60, 80, 100):
+            ui = self.ui(True, width)
+            lines = (
+                ui.header(long, "ENTRY") + ui.section(long, long)
+                + ui.rows([("метка " * 10, long, "WARN"), ("М", "x" * 300, "")])
+                + ui.table(["Первый", "Второй", "Третий"], [[long, "x" * 200, ("z" * 90, "FAIL")]])
+                + ui.box("FAIL", long, [long, ("    отступ " + long, "WARN")])
+            )
+            for line in lines:
+                with self.subTest(width=width):
+                    self.assertLessEqual(len(plain(line)), width, plain(line))
+
+    def test_long_value_wraps_under_its_own_column(self) -> None:
+        lines = self.ui(width=48).rows([("Метка", "раз два три четыре пять шесть семь восемь девять десять", "")])
+        self.assertGreater(len(lines), 1)
+        self.assertTrue(all(line.startswith("  ") for line in lines))
+        self.assertEqual(lines[1][:9].strip(), "")
+
+    def test_box_is_closed_on_every_line(self) -> None:
+        box = self.ui(width=60).box("WARN", "итог", ["первая", None, "вторая " * 20])
+        self.assertTrue(all(len(line) == 60 for line in box))
+        self.assertEqual((box[0][0], box[0][-1], box[-1][0], box[-1][-1]), ("┌", "┐", "└", "┘"))
+        self.assertTrue(all(line[0] in "│├" and line[-1] in "│┤" for line in box[1:-1]))
+        self.assertIn("WARN  итог", box[1])
+
+
+class ExitPathScreenTests(ColdCase):
+    """exit-path status в терминале: те же сведения, что в обычном выводе, по разделам."""
+
+    def screen(self, mode: str = "auto", width: int = 99) -> str:
+        state = selector.read_state(self.cfg)
+        ui = selector.KalimeraUi(io.StringIO(), fancy=False, width=width)
+        return "\n".join(selector.status_screen(self.cfg, state, mode, self.now, ui))
+
+    def test_sections_follow_the_paths_and_the_summary_is_last(self) -> None:
+        self.settle()
+        text = self.screen()
+        order = [
+            "KalimeraWG · пути до EXIT", "▌ ДЕЙСТВУЮЩИЙ ПУТЬ", "▌ ОСНОВНОЙ EXIT · awg3", "▌ РЕЗЕРВНЫЙ EXIT · awg4",
+            "┌", "OK  exit-path: зарубежный трафик идёт через основной EXIT", "└",
+        ]
+        positions = [text.index(fragment) for fragment in order]
+        self.assertEqual(positions, sorted(positions))
+        self.assertRegex(text, r"Трафик идёт через +✓ основной EXIT \(awg3\)")
+        self.assertRegex(text, r"Режим +автоматический")
+        self.assertRegex(text, r"Холодный резерв +включён · сердцебиение раз в 3 мин-9 мин · проверка")
+        self.assertRegex(text, r"ОСНОВНОЙ EXIT · awg3 ─+ несёт трафик")
+        self.assertRegex(text, r"Состояние +✓ отвечает \(\d из \d\) · без сбоев")
+        self.assertRegex(text, r"РЕЗЕРВНЫЙ EXIT · awg4 ─+ закрыт, резерв")
+        self.assertRegex(text, r"Туннель +○ закрыт: холодный резерв")
+        self.assertRegex(text, r"Последняя проверка +\d+ с назад, отвечает")
+        self.assertRegex(text, r"Следующая проверка +через 2 ч; сейчас: exit-path check")
+        self.assertRegex(text, r"Сердцебиение +")
+        # Итоговая таблица: состояние каждого пути одной строкой.
+        self.assertRegex(text, r"│ Путь +Состояние +Туннель +Транспорт +Задержка +│")
+        self.assertRegex(text, r"│ основной EXIT +отвечает +несёт трафик +")
+        self.assertRegex(text, r"│ резервный EXIT +отвечает +закрыт, резерв +")
+
+    def test_every_fact_of_the_plain_output_is_on_the_screen(self) -> None:
+        self.settle()
+        self.fail_over()
+        self.mend_path(PRIMARY)
+        self.steps(120)
+        text = " ".join(self.screen(width=200).split())
+        state = selector.read_state(self.cfg)
+        # Значения строк о путях берутся теми же функциями, что и в обычном выводе:
+        # качество, транспорт, проверка адреса, холодный резерв.
+        for name in (PRIMARY, STANDBY):
+            entry = state["paths"][name]
+            values = selector.diagnosis_lines(self.cfg, state, name, self.now)
+            values.append(selector.transport_text(self.cfg, state, name, self.now))
+            if entry.get("cold"):
+                values += selector.cold_lines(self.cfg, state, name, self.now)
+            else:
+                values += selector.quality_text(self.cfg, entry, self.now).split("; ")
+            for value in filter(None, values):
+                with self.subTest(path=name, value=value):
+                    self.assertIn(value.partition(": ")[2] or value.removeprefix("задержка "), text)
+        self.assertIn("причина не подтверждена", text)
+
+    def test_failures_are_a_table_with_the_exact_time(self) -> None:
+        self.settle()
+        started = self.now
+        self.fail_over()
+        self.mend_path(PRIMARY)
+        self.steps(120)
+        text = self.screen()
+        self.assertIn("▌ ПЕРЕКЛЮЧЕНИЯ И ОТКАЗЫ", text)
+        self.assertRegex(text, r"Переключение +\d+ (с|мин) назад · резервный EXIT → основной EXIT · ")
+        self.assertRegex(text, r"Начало, UTC +Закончился +Путь +Длился +Причина")
+        import time
+
+        stamp = time.strftime("%m-%d %H:%M", time.gmtime(started))
+        self.assertRegex(text, rf"{stamp[:6]}\d\d:\d\d +\d+ (с|мин) назад +основной EXIT +\d+ (с|мин) ")
+
+    def test_trouble_turns_the_summary_yellow_or_red_and_names_it(self) -> None:
+        self.settle()
+        self.fail_over()
+        text = self.screen()
+        self.assertRegex(text, r"Трафик идёт через +! резервный EXIT")
+        self.assertRegex(text, r"Состояние +! НЕ ОТВЕЧАЕТ")
+        self.assertIn("WARN  exit-path: зарубежный трафик идёт через резервный EXIT", text)
+        self.assertRegex(text, r"│ ! основной EXIT: отвечает 0 из \d проверочных адресов")
+        # Не отвечает путь, который несёт трафик: это уже отказ.
+        self.break_path(STANDBY)
+        self.steps(3)
+        self.assertRegex(self.screen(), r"┌─+┐\n│ FAIL  exit-path: ")
+        # Путь закреплён вручную.
+        self.assertRegex(self.screen(mode=PRIMARY), r"Режим +! закреплён основной EXIT; вернуть автоматику: exit-path auto")
+
+    def test_narrow_terminal_keeps_the_layout(self) -> None:
+        self.settle()
+        self.fail_over()
+        for width in (60, 80):
+            for line in self.screen(width=width).splitlines():
+                self.assertLessEqual(len(line), width, line)
+
+    def test_plain_output_is_untouched_outside_a_terminal(self) -> None:
+        self.settle()
+        import argparse
+        from contextlib import redirect_stdout
+
+        buffer = io.StringIO()
+        with redirect_stdout(buffer):
+            selector.command_status(self.cfg, argparse.Namespace(json=False, report=False))
+        text = buffer.getvalue()
+        self.assertTrue(text.startswith("Зарубежный трафик идёт через: основной EXIT (awg3)\n"))
+        self.assertNotIn("▌", text)
+        self.assertNotIn("\x1b", text)
+
+
+if __name__ == "__main__":
+    unittest.main()

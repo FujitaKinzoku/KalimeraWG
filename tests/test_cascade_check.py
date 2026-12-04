@@ -1149,8 +1149,8 @@ class CascadeRolePolicyTests(unittest.TestCase):
         status = (ROOT / "roles" / "terminal" / "templates" / "kalimera-status.py.j2").read_text(
             encoding="utf-8"
         )
-        self.assertIn('"ПЕРЕЗАГРУЗКА"', status)
-        self.assertIn('("Статус", "перезагрузка не требуется", "OK")', status)
+        self.assertIn('items.append(("Перезагрузка", reboot_text, reboot_level))', status)
+        self.assertIn('return "OK", "перезагрузка не требуется"', status)
 
     def test_menu_colours_follow_the_scheme(self) -> None:
         # Зелёный - OK, синий - информация, жёлтый - действие или несоответствие,
@@ -1158,12 +1158,15 @@ class CascadeRolePolicyTests(unittest.TestCase):
         status = (ROOT / "roles" / "terminal" / "templates" / "kalimera-status.py.j2").read_text(
             encoding="utf-8"
         )
-        self.assertIn('RED = "\\033[1;31m"', status)
-        self.assertIn('else RED if level == "FAIL"', status)
-        self.assertIn('else YELLOW if level in {"WARN", "UPD", "NOTE"}', status)
-        self.assertIn('rows.append(("", "→ " + fields[3], "NOTE"))', status)
+        # Цвета задаёт общий блок оформления (tests/test_ui_style.py): он один у
+        # всех программ, поэтому схема одинакова на каждом экране.
+        self.assertIn('"OK": "\\033[32m"', status)
+        self.assertIn('"WARN": "\\033[33m"', status)
+        self.assertIn('"FAIL": "\\033[31m"', status)
+        self.assertIn('"INFO": "\\033[36m"', status)
+        self.assertIn('text += " → " + fields[3]', status)
         self.assertIn(
-            '"выключите No Limit Mode, иначе резерв не включится", "INFO"', status
+            '("Happ для iOS", "выключите No Limit Mode, иначе резерв не включится", front)', status
         )
 
     def test_admin_gateway_allows_only_the_named_command(self) -> None:

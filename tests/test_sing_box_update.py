@@ -39,7 +39,7 @@ SING_BOX_HANDLERS = ROOT / "roles" / "sing_box" / "handlers" / "main.yml"
 TRANSIT_TASKS = ROOT / "roles" / "transit_tls" / "tasks" / "main.yml"
 TRANSIT_HANDLERS = ROOT / "roles" / "transit_tls" / "handlers" / "main.yml"
 CHECK_PLAYBOOK = ROOT / "tests" / "check-sing-box.yml"
-PINNED = "1.14.6"
+PINNED = "1.14.7"
 OLD_PACKAGES = {
     "x86_64": {
         "url": "https://github.com/SagerNet/sing-box/releases/download/v1.13.19/sing-box_1.13.19_linux_amd64.deb",

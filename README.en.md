@@ -136,7 +136,7 @@ between the client and ENTRY. See
 
 | Area | What you get |
 |---|---|
-| **Installation** | One run sets up the cascade with everything that protects it from blocking: a standby EXIT, the fallback transport, packet-size masking and foreign DNS through EXIT. A line at the bottom of the screen shows the percentage done, the time spent and the time left |
+| **Installation** | One run sets up the cascade with everything that protects it from blocking: a standby EXIT, the fallback transport, packet-size masking and foreign DNS through EXIT. The installer screen shows the steps, the current task, per-server counts, the percentage done and the time left |
 | **Resistance to blocking** | A standby EXIT with automatic failover and return, cold standby, the fallback transport inside TLS, a new source port for the tunnel, replacing the primary EXIT with one command. When a path fails, ENTRY names the cause: a blocked address, a blocked tunnel with a reachable address, or a server failure |
 | **Masking** | The full set of AmneziaWG 3.1 fields, a profile structure of its own for every installation, packet-size masking, a first packet shaped as a DNS response |
 | **Fallback entry** | FRONT accepts VLESS/XHTTP directly or through a cloud CDN. A VLESS client connects only to FRONT or the CDN: the ENTRY address is not in its profile. FRONT can serve a site at the domain root instead of a 404 |
@@ -234,7 +234,7 @@ curl -fsSL https://raw.githubusercontent.com/FujitaKinzoku/KalimeraWG/v3.11.0/in
 <p align="center">
   <picture>
     <source media="(max-width: 600px)" srcset="assets/terminal-install-mobile.svg">
-    <img src="assets/terminal-install.svg" alt="Terminal: one command starts the installer, and the line at the bottom of the screen shows the percentage, the step and the time left (the output is in Russian)" width="760">
+    <img src="assets/terminal-install.svg" alt="Terminal: one command starts the installer; its screen shows the steps, the current task, the servers, the percentage and the time left (the output is in Russian)" width="760">
   </picture>
 </p>
 
@@ -314,8 +314,9 @@ Expected summary: `FAIL 0`. On a single server the same is shown by
 
 After installation, log in to the servers as `kalimera`. Project commands work
 without `sudo` and without a password; the sudo password is asked only by
-commands that reveal secrets or hand the account to a new server. Every server
-shows a cascade status table at login. After installation the installer is
+commands that reveal secrets or hand the account to a new server. At login
+every server shows a short status screen: the servers of the cascade, the paths
+and the self-check summary; the full screen is `kalimera`. After installation the installer is
 called on ENTRY as `kalimera-deploy`: the same `./deploy`, run through `sudo`.
 Full reference: `kalimera-help`.
 
@@ -372,7 +373,7 @@ what to send through it - all Russian traffic or only the `proxy-domain` and
 | `balanced` | the recommended choice for most devices | `awg0`, UDP/443 |
 | `performance` | lowest overhead, highest speed | `awg0` |
 | `masking` | the widest set of obfuscation parameters | `awg0` |
-| `mobile/AWG3+` | the full AWG 3.1 profile for AmneziaWG 5.0.1.5 and later | `awg-mobile`, UDP/8443 |
+| `mobile/AWG3+` | the full AWG 3.1 profile for AmneziaVPN 5.0.1.5 and later and for AmneziaWG with AWG 3.1 support (iOS and macOS 3.1.4+) | `awg-mobile`, UDP/8443 |
 | `old` | KeeneticOS 4.2-5.0 | `awg-old` |
 
 ### Moving to a new release

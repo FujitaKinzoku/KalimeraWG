@@ -49,6 +49,180 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+# >>> kalimera-ui: общий блок оформления вывода программ KalimeraWG.
+# Блок одинаков во всех Python-программах проекта, совпадение проверяет
+# tests/test_ui_style.py. Оформление (цвет, разделы, итоговая рамка) выводится
+# только в терминал; в файл, журнал и другим программам уходит текст без
+# управляющих символов. KALIMERA_REPORT_STYLE=fancy|plain нужен тестам. Блок
+# вставляется и в шаблоны Jinja, поэтому в нём нет двойных фигурных скобок.
+import os as _ui_os
+import shutil as _ui_shutil
+import sys as _ui_sys
+import textwrap as _ui_textwrap
+
+
+class KalimeraUi:
+    """Заголовок, разделы, строки «метка - значение», таблицы и итоговая рамка."""
+
+    RESET = "\033[0m"
+    TONES = {
+        "brand": "\033[1;35m",
+        "title": "\033[1;36m",
+        "strong": "\033[1;37m",
+        "muted": "\033[90m",
+        "OK": "\033[32m",
+        "WARN": "\033[33m",
+        "FAIL": "\033[31m",
+        "INFO": "\033[36m",
+        "UPD": "\033[36m",
+        "OFF": "\033[90m",
+        "REBOOT": "\033[35m",
+    }
+    FRAMES = {"OK": "\033[1;32m", "WARN": "\033[1;33m", "FAIL": "\033[1;31m", "INFO": "\033[1;36m"}
+    # Отметка состояния: в терминале цветная точка, без цвета - знак.
+    MARKS = {"OK": "✓", "WARN": "!", "FAIL": "✗", "INFO": "·", "UPD": "↑", "OFF": "○", "REBOOT": "!"}
+
+    def __init__(self, stream=None, fancy=None, width=None):
+        self.stream = stream if stream is not None else _ui_sys.stdout
+        if fancy is None:
+            style = _ui_os.environ.get("KALIMERA_REPORT_STYLE", "auto")
+            if style in ("fancy", "plain"):
+                fancy = style == "fancy"
+            else:
+                try:
+                    terminal = self.stream.isatty()
+                except (AttributeError, ValueError):
+                    terminal = False
+                fancy = (
+                    terminal
+                    and not _ui_os.environ.get("NO_COLOR")
+                    and _ui_os.environ.get("TERM", "dumb") != "dumb"
+                )
+        self.fancy = bool(fancy)
+        if width is None:
+            width = _ui_shutil.get_terminal_size((100, 24)).columns - 1
+        self.width = max(48, min(100, int(width)))
+
+    def paint(self, text, tone):
+        code = self.TONES.get(tone, "") if self.fancy else ""
+        return f"{code}{text}{self.RESET}" if code else str(text)
+
+    @staticmethod
+    def fit(text, width):
+        """Обрезать строку до ширины: длинное значение не должно ломать вёрстку."""
+        text = str(text)
+        if width <= 0:
+            return ""
+        return text if len(text) <= width else text[: max(0, width - 1)] + "…"
+
+    def mark(self, status):
+        if status not in self.MARKS:
+            return ""
+        if not self.fancy:
+            return self.MARKS[status]
+        sign = "○" if status == "OFF" else "↑" if status == "UPD" else "●"
+        return self.paint(sign, status)
+
+    def header(self, title, right=""):
+        """Первая строка программы: название проекта, что показано и где."""
+        title = self.fit(title, self.width - 13)
+        gap = self.width - 13 - len(title) - len(right)
+        line = self.paint("KalimeraWG", "brand") + self.paint(" · ", "muted") + self.paint(title, "strong")
+        if right and gap >= 2:
+            line += " " * gap + self.paint(right, "muted")
+        return [line, self.paint("━" * self.width, "muted")]
+
+    def section(self, title, note="", tone="muted"):
+        """Заголовок раздела: пустая строка, название и линия до правого края."""
+        title = self.fit(title, self.width - 5)
+        note = self.fit(note, max(0, self.width - len(title) - 8))
+        tail = f" {note}" if note else ""
+        fill = max(2, self.width - len(title) - len(tail) - 3)
+        line = self.paint("▌ ", "brand") + self.paint(title, "title") + " " + self.paint("─" * fill, "muted")
+        if note:
+            line += " " + self.paint(note, tone)
+        return ["", line]
+
+    def rows(self, items, label_width=None):
+        """Строки «метка - значение». items: (метка, значение[, состояние])."""
+        items = [(tuple(item) + ("", ""))[:3] for item in items]
+        if label_width is None:
+            label_width = min(24, max((len(str(item[0])) for item in items), default=0))
+        lines = []
+        for label, value, status in items:
+            sign = self.mark(status)
+            lead = 2 if sign else 0
+            width = max(16, self.width - label_width - 4 - lead)
+            chunks = _ui_textwrap.wrap(str(value), width=width, break_on_hyphens=False) or [""]
+            for index, chunk in enumerate(chunks):
+                name = self.fit(label, label_width) if index == 0 else ""
+                prefix = (sign + " ") if sign and index == 0 else " " * lead
+                text = self.paint(chunk, status) if status in ("WARN", "FAIL", "REBOOT", "OFF") else chunk
+                lines.append("  " + self.paint(name.ljust(label_width), "muted") + "  " + prefix + text)
+        return lines
+
+    def table(self, headers, rows):
+        """Таблица без рамок. Ячейка - текст или пара (текст, состояние)."""
+        cells = [[cell if isinstance(cell, tuple) else (cell, "") for cell in row] for row in rows]
+        widths = [len(str(head)) for head in headers]
+        for row in cells:
+            for index, (text, _status) in enumerate(row):
+                widths[index] = max(widths[index], len(str(text)))
+        over = sum(widths) + 2 * (len(widths) - 1) + 2 - self.width
+        while over > 0 and max(widths) > 6:
+            # Ужимается самый широкий столбец: остальные остаются читаемыми.
+            index = widths.index(max(widths))
+            cut = min(over, widths[index] - 6)
+            widths[index] -= cut
+            over -= cut
+        head = "  ".join(self.fit(head, size).ljust(size) for head, size in zip(headers, widths))
+        lines = ["  " + self.paint(head.rstrip(), "muted")]
+        for row in cells:
+            parts = []
+            for (text, status), size in zip(row, widths):
+                shown = self.fit(text, size).ljust(size)
+                parts.append(self.paint(shown, status) if status else shown)
+            lines.append("  " + "  ".join(parts))
+        return lines
+
+    def box(self, status, title, lines=()):
+        """Итоговая рамка цветом состояния. Строка None - разделитель."""
+        code = self.FRAMES.get(status, self.FRAMES["INFO"]) if self.fancy else ""
+        reset = self.RESET if code else ""
+        inner = self.width - 4
+        rule = "─" * (self.width - 2)
+        result = [f"{code}┌{rule}┐{reset}"]
+        for chunk in _ui_textwrap.wrap(f"{status}  {title}", width=inner) or [""]:
+            result.append(f"{code}│ {chunk.ljust(inner)} │{reset}")
+        if lines:
+            result.append(f"{code}├{rule}┤{reset}")
+        for line in lines:
+            if line is None:
+                result.append(f"{code}├{rule}┤{reset}")
+                continue
+            text, tone = line if isinstance(line, tuple) else (line, "")
+            indent = " " * (len(text) - len(text.lstrip(" ")))
+            chunks = _ui_textwrap.wrap(
+                text, width=inner, subsequent_indent=indent + "  ", break_on_hyphens=False
+            ) or [""]
+            for chunk in chunks:
+                body = self.paint(chunk.ljust(inner), tone) if tone else chunk.ljust(inner)
+                result.append(f"{code}│{reset} {body} {code}│{reset}")
+        result.append(f"{code}└{rule}┘{reset}")
+        return result
+
+    def bar(self, percent, width):
+        filled = max(0, min(width, int(round(percent * width / 100))))
+        return self.paint("█" * filled, "brand") + self.paint("░" * (width - filled), "muted")
+
+    def hint(self, text):
+        return ["  " + self.paint("→ " + str(text), "muted")]
+
+    def out(self, lines):
+        for line in lines:
+            print(line, file=self.stream)
+# <<< kalimera-ui
+
 CONFIG_PATH = Path("/etc/kalimera-exit-path/config.json")
 PRIMARY = "primary"
 STANDBY = "standby"
@@ -2413,6 +2587,202 @@ def status_lines(cfg: Config, state: dict, mode: str, now: int) -> list[str]:
     return lines
 
 
+# Ширина столбца меток на экране: одна во всех разделах, значения стоят в ряд.
+SCREEN_LABEL_WIDTH = 20
+# Короткие метки строк экрана для текстов «ключ: значение» из status_lines.
+SCREEN_LABELS = {
+    "последняя проверка туннеля": "Последняя проверка",
+    "следующая проверка туннеля": "Следующая проверка",
+    "сердцебиение": "Сердцебиение",
+    "транспорт": "Транспорт",
+    "проверка адреса сервера": "Адрес сервера",
+    "причина": "Причина",
+    "причина (предварительно)": "Причина (предв.)",
+    "исходный порт туннеля сменён за этот отказ": "Смен порта за отказ",
+}
+
+
+def screen_row(line: str) -> tuple[str, str, str]:
+    """Строка «ключ: значение» -> метка, значение и состояние для экрана."""
+    key, separator, value = line.partition(": ")
+    if not separator:
+        return "", line, ""
+    label = SCREEN_LABELS.get(key, key[:1].upper() + key[1:])
+    alarming = ("НЕ ОТВЕЧАЕТ", "теряет пакеты", "не отвечал совсем", "(запасной)", "не удастся")
+    status = "WARN" if key.startswith("причина") or any(mark in value for mark in alarming) else ""
+    return label, value, status
+
+
+def path_summary(cfg: Config, state: dict, name: str, now: int) -> tuple[str, str, str, str, str]:
+    """Состояние пути одной строкой итоговой таблицы: ответ, туннель, транспорт, задержка."""
+    entry = state["paths"][name]
+    if entry["reached"] is None:
+        answer, status = "не проверялся", "WARN"
+    elif int(entry["fail"]) == 0:
+        answer, status = "отвечает", "OK"
+    else:
+        answer, status = "НЕ ОТВЕЧАЕТ", "FAIL" if name == state["active"] else "WARN"
+    if entry.get("cold"):
+        tunnel = "закрыт, резерв"
+    elif name == state["active"]:
+        tunnel = "несёт трафик"
+    else:
+        tunnel = "открыт"
+    transport = entry.get("transport")
+    names = cfg.transport_names(name)
+    if transport in names:
+        carrier = cfg.transport_label(name, transport) + ("" if transport == names[0] else " (запасной)")
+    else:
+        carrier = "прямой"
+    delay = f"{int(entry['rtt_ms'])} мс" if entry.get("rtt_ms") is not None else "-"
+    return answer, status, tunnel, carrier, delay
+
+
+def status_screen(cfg: Config, state: dict, mode: str, now: int, ui: KalimeraUi) -> list[str]:
+    """exit-path status для терминала: разделы по путям, отказы таблицей, итог внизу.
+
+    Тексты те же, что в status_lines: в файл и другим программам по-прежнему
+    уходит тот вывод, а этот только раскладывает его по разделам.
+    """
+    active = state["active"]
+    drill = int(state.get("drill_until") or 0) > now
+    out = ui.header("пути до EXIT", "ENTRY")
+
+    rows: list[tuple[str, str, str]] = [
+        ("Трафик идёт через", f"{cfg.label(active)} ({cfg.interface(active)})", "OK" if active == PRIMARY else "WARN"),
+    ]
+    if state.get("since"):
+        rows.append(("На этом пути", f"{format_age(now - int(state['since']))} без переключений", ""))
+    if mode == "auto":
+        rows.append(("Режим", "автоматический", ""))
+        if cfg.loss_switch_percent > 0:
+            rows.append((
+                "Уход при потерях",
+                f"при {format_number(cfg.loss_switch_percent)}% проверок с потерей за "
+                f"{cfg.loss_switch_minutes} мин, если другой путь чист",
+                "",
+            ))
+            primary = state["paths"][PRIMARY]
+            if (
+                active == STANDBY
+                and not drill
+                and path_is_healthy(state, PRIMARY)
+                and now - int(primary["healthy_since"]) >= cfg.failback_seconds
+                and not primary_may_return(cfg, state, now)
+            ):
+                rows.append((
+                    "Возврат на основной",
+                    f"когда за {cfg.loss_return_minutes} мин потерь на нём будет не больше "
+                    f"{format_number(cfg.loss_clean_percent)}%",
+                    "WARN",
+                ))
+    else:
+        rows.append(("Режим", f"закреплён {cfg.label(mode)}; вернуть автоматику: exit-path auto", "WARN"))
+    if drill:
+        rows.append(("Учебное переключение", f"ещё {format_age(int(state['drill_until']) - now)}", "WARN"))
+    if cfg.cold_standby:
+        beat, check = cfg.cold_heartbeat_range, cfg.cold_check_range
+        rows.append((
+            "Холодный резерв",
+            f"включён · сердцебиение раз в {format_age(beat[0])}-{format_age(beat[1])} · проверка "
+            f"туннеля раз в {format_age(check[0])}-{format_age(check[1])} · сроки случайные",
+            "",
+        ))
+    out += ui.section("ДЕЙСТВУЮЩИЙ ПУТЬ") + ui.rows(rows, label_width=SCREEN_LABEL_WIDTH)
+
+    for name in PATH_NAMES:
+        entry = state["paths"][name]
+        answer, status, tunnel, _carrier, _delay = path_summary(cfg, state, name, now)
+        rows = []
+        if entry.get("cold"):
+            rows.append(("Туннель", "закрыт: холодный резерв", "OFF"))
+            details = cold_lines(cfg, state, name, now)
+        else:
+            if entry["reached"] is None:
+                verdict = "ещё не проверялся"
+            elif int(entry["fail"]) == 0:
+                verdict = (
+                    f"отвечает ({entry['reached']} из {len(cfg.targets)}) · без сбоев "
+                    f"{format_age(now - int(entry['healthy_since'] or now))}"
+                )
+            else:
+                verdict = (
+                    f"НЕ ОТВЕЧАЕТ ({entry['reached']} из {len(cfg.targets)}) · неудачных проверок "
+                    f"подряд: {entry['fail']}"
+                )
+            rows.append(("Состояние", verdict, status))
+            if cfg.cold_standby and name != active and entry.get("warm_reason"):
+                rows.append(("Туннель открыт", str(entry["warm_reason"]), ""))
+            details = []
+            if entry["reached"] is not None:
+                for part in quality_text(cfg, entry, now).split("; "):
+                    if part.startswith("задержка "):
+                        details.append("Задержка: " + part[len("задержка "):])
+                    else:
+                        details.append("Проверки: " + part)
+        transport = transport_text(cfg, state, name, now)
+        if transport:
+            details.append(transport)
+        details.extend(diagnosis_lines(cfg, state, name, now))
+        for line in details:
+            label, value, row_status = screen_row(line)
+            # Вторая строка о том же не повторяет метку.
+            rows.append(("" if rows and rows[-1][0] == label else label, value, row_status))
+        note_tone = "OK" if name == active else "OFF"
+        out += ui.section(f"{cfg.label(name).upper()} · {cfg.interface(name)}", tunnel, note_tone)
+        out += ui.rows(rows, label_width=SCREEN_LABEL_WIDTH)
+
+    last = state.get("last_switch")
+    episodes = read_episodes(cfg)[-5:]
+    if (isinstance(last, dict) and last.get("at")) or episodes:
+        out += ui.section("ПЕРЕКЛЮЧЕНИЯ И ОТКАЗЫ")
+    if isinstance(last, dict) and last.get("at"):
+        out += ui.rows([(
+            "Переключение",
+            f"{format_age(now - int(last['at']))} назад · {cfg.label(last['from'])} → "
+            f"{cfg.label(last['to'])} · {last['reason']}",
+            "",
+        )], label_width=SCREEN_LABEL_WIDTH)
+    if episodes:
+        table = []
+        for episode in reversed(episodes):
+            name = episode.get("path") if episode.get("path") in PATH_NAMES else PRIMARY
+            started = int(episode.get("started") or 0)
+            ended = int(episode.get("ended") or started)
+            # Причина и приписки - из того же текста, что печатает обычный вывод.
+            cause = episode_text(cfg, episode, now).split(", ", 2)[-1]
+            table.append([
+                time.strftime("%m-%d %H:%M", time.gmtime(started)),
+                f"{format_age(now - ended)} назад",
+                cfg.label(name),
+                format_age(ended - started),
+                (cause, "WARN" if episode.get("codes") else ""),
+            ])
+        out += ui.table(["Начало, UTC", "Закончился", "Путь", "Длился", "Причина"], table)
+
+    report = report_rows(cfg, state, mode, now)
+    warnings = [message for level, message in report if level != "OK"] + [
+        f"настройки: {problem}" for problem in cfg.problems
+    ]
+    worst = "WARN" if warnings else "OK"
+    if any(path_summary(cfg, state, name, now)[1] == "FAIL" for name in PATH_NAMES):
+        worst = "FAIL"
+    plain = KalimeraUi(ui.stream, fancy=False, width=ui.width - 2)
+    summary = plain.table(
+        ["Путь", "Состояние", "Туннель", "Транспорт", "Задержка"],
+        [
+            [cfg.label(name), *[path_summary(cfg, state, name, now)[index] for index in (0, 2, 3, 4)]]
+            for name in PATH_NAMES
+        ],
+    )
+    box: list = [line[2:] for line in summary]
+    if warnings:
+        box.append(None)
+        box.extend((f"! {message}", "WARN") for message in warnings)
+    title = report[-1][1] if report else "состояние путей неизвестно"
+    return out + [""] + ui.box(worst, f"exit-path: {title}", box)
+
+
 EPISODE_CAUSE = {
     "uplink": "сервер был без выхода в интернет",
     "protocol": "туннель не проходил при доступном адресе сервера",
@@ -2579,7 +2949,13 @@ def command_status(cfg: Config, args: argparse.Namespace) -> int:
         for level, text in report_rows(cfg, state, mode, now):
             print(f"{level}\t{text}")
     else:
-        print("\n".join(status_lines(cfg, state, mode, now)))
+        ui = KalimeraUi()
+        # Разделы и итоговая таблица - только в терминале. В файл, по конвейеру и
+        # другим программам уходит прежний текст.
+        if ui.fancy:
+            ui.out(status_screen(cfg, state, mode, now, ui))
+        else:
+            print("\n".join(status_lines(cfg, state, mode, now)))
     return 0
 
 

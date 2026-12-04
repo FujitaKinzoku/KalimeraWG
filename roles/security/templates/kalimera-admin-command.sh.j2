@@ -55,6 +55,30 @@ case "$command_name" in
     kalimera-status|kalimera-test|awg-health|server-audit|maintenance|update-all|vpn-user|vless-user|awg-mobile|awg-old|dns-status|dot-switch|doh-switch|reality-dest-switch|ru-domain|se-domain|entry-domain|proxy-domain|proxy-address|ru-proxy|ru-proxy-set|ru-direct-ports|f2b-reset|ssh-key-audit|kalimera-secretctl|self-heal|cascade-check|kalimera-updates)
         executable="/usr/local/sbin/$command_name"
         [[ -x "$executable" ]] || { echo "Команда $command_name не установлена на этом сервере." >&2; exit 127; }
+        # Команды состояния и списков в терминале выводятся в общем стиле KalimeraWG:
+        # разделы, выровненные строки, итог внизу. Оформляет их kalimera-status. Без
+        # терминала (файл, конвейер, Ansible) и для остальных действий команда
+        # печатает как раньше; код возврата всегда её собственный.
+        render_title=''
+        case "$command_name ${*:-}" in
+            'self-heal '|'self-heal status') render_title='самовосстановление' ;;
+            'dns-status ') render_title='DNS каскада' ;;
+            'ru-proxy '|'ru-proxy status') render_title='российский прокси' ;;
+            'vpn-user list') render_title='клиенты AmneziaWG' ;;
+            'ru-domain list'|'se-domain list'|'entry-domain list'|'proxy-domain list'|'proxy-address list'|'ru-direct-ports list')
+                render_title="список $command_name" ;;
+            'awg-mobile status') render_title='профиль mobile/AWG3+' ;;
+            'awg-old status') render_title='профиль old' ;;
+            'dot-switch status') render_title='основной DNS-over-TLS' ;;
+            'doh-switch status') render_title='российский DNS-over-HTTPS' ;;
+            'f2b-reset '|'f2b-reset status') render_title='блокировки Fail2Ban' ;;
+            'ssh-key-audit status') render_title='ключи SSH root' ;;
+        esac
+        if [[ -n "$render_title" && -t 1 && "${TERM:-dumb}" != dumb && -x /usr/local/sbin/kalimera-status ]]; then
+            set +e
+            KALIMERA_UI_MARKUP=1 "$executable" "$@" | /usr/local/sbin/kalimera-status --render "$render_title"
+            exit "${PIPESTATUS[0]}"
+        fi
         exec "$executable" "$@"
         ;;
     fail2ban-client)

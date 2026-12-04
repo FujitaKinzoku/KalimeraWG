@@ -33,7 +33,7 @@ Check again and show the full list on a server (no sudo): `kalimera-updates`.
 | kernel | installed nightly; the weekly window reboots, or right now on ENTRY: `cascade-reboot --yes` | installs the new kernel and builds the AmneziaWG module for it; servers reboot one at a time with a cascade check |
 | AmneziaWG | on ENTRY: `kalimera-deploy --resume --update-amneziawg` | updates packages on ENTRY and EXIT, verifies the cascade, rolls back on failure; client configs stay the same |
 | Xray-core | on ENTRY: `kalimera-deploy --resume --update-xray` | installs the latest stable release on FRONT with SHA-256 from GitHub, checks the uplink through the CDN, rolls back on failure |
-| sing-box | on ENTRY: `kalimera-deploy --resume --update-sing-box` | installs, on ENTRY and on every EXIT with the fallback transport, the version the current KalimeraWG release was verified with, restarts the services on the new package, brings the previous version back on failure; a plain `--resume` tells you when such a version exists |
+| sing-box | on ENTRY: `kalimera-deploy --resume --update-sing-box` | installs, on ENTRY and on every EXIT with the fallback transport, the version the current KalimeraWG release was verified with, restarts the services on the new package, brings the previous version back on failure; a plain `--resume` tells you when such a version exists; `kalimera-updates` on ENTRY reports a newer sing-box on GitHub, and it is installed only with a KalimeraWG release verified with it |
 
 A new AmneziaWG or Xray version is also announced in Telegram: once per version,
 with the install command. They are not updated automatically: an old version

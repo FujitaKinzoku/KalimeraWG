@@ -394,7 +394,7 @@ class RoleTests(unittest.TestCase):
         self.assertIn('[TELEGRAM_NOTIFIER, "--notify", f"AWG {node_role}: требуется перезагрузка сервера"]', notice)
         self.assertIn("start_new_session=True", notice)
         self.assertIn("if REBOOT_NOTICE_MARK.read_text(encoding=\"utf-8\").strip() == stamp:", notice)
-        panel = text[text.index("automation_stopped = any("):text.index("def send_telegram_reboot_notification()")]
+        panel = text[text.index("automation_stopped = any("):text.index("def self_heal_row()")]
         self.assertIn('if CONFIG.get("auto_reboot") and not automation_stopped:', panel)
         self.assertIn("/var/lib/kalimera/cascade-reboot/auto-off", panel)
 

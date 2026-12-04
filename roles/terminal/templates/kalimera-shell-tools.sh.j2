@@ -34,7 +34,8 @@ elif [[ -r /etc/bash_completion ]]; then
     source /etc/bash_completion
 fi
 
-alias kalimera='kalimera-help'
+# kalimera - сводный экран состояния сервера; справочник команд - kalimera-help.
+alias kalimera='kalimera-status'
 
 # Рабочий администратор вызывает только заранее разрешённые root-команды.
 # Это не предоставляет NOPASSWD: ALL и не позволяет выполнить произвольный shell.
@@ -106,8 +107,14 @@ if [[ $EUID -ne 0 && -x /usr/local/libexec/kalimera-admin-command ]]; then
     }
 fi
 
-# Справка показывается один раз для каждого нового SSH/терминального сеанса.
-if [[ -t 1 && -z ${KALIMERA_HELP_SHOWN:-} && -x /usr/local/sbin/kalimera-help ]]; then
+# Короткий экран состояния показывается один раз для каждого нового SSH/терминального
+# сеанса: серверы каскада, пути и итог самодиагностики. Полный экран - kalimera,
+# справочник команд - kalimera-help.
+if [[ -t 1 && -z ${KALIMERA_HELP_SHOWN:-} && -x /usr/local/sbin/kalimera-status ]]; then
     export KALIMERA_HELP_SHOWN=1
-    /usr/local/sbin/kalimera-help
+    if [[ $EUID -ne 0 && -x /usr/local/libexec/kalimera-admin-command ]]; then
+        sudo -n /usr/local/libexec/kalimera-admin-command kalimera-status --login
+    else
+        /usr/local/sbin/kalimera-status --login
+    fi
 fi

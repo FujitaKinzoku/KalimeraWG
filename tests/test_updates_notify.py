@@ -124,6 +124,7 @@ class UpdatesCase(unittest.TestCase):
             kalimera_updates_state_dir=str(self.dir / "state"),
             kalimera_updates_apt_lock_path=str(self.dir / "apt.lock"),
             kalimera_updates_xray_releases_api="https://api.github.invalid/latest",
+            kalimera_updates_sing_box_releases_api="https://api.github.invalid/sing-box/latest",
             kalimera_updates_rdap_bootstrap="https://bootstrap.invalid/dns.json",
             front_xray_binary_path=str(self.bin / "xray"),
             front_origin_domain="origin.example.uk",

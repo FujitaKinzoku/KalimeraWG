@@ -421,7 +421,7 @@ class ManagerExportGuardTests(unittest.TestCase):
         self.assertIn("413", message.getvalue())
         # Прямой путь через nginx FRONT принимает тело в GET.
         exported = self.client_config(self.record("direct"), stale)
-        address = exported["outbounds"][0]["settings"]["vnext"][0]["address"]
+        address = exported["outbounds"][0]["settings"]["address"]
         self.assertEqual(address, "origin.example.invalid")
 
 

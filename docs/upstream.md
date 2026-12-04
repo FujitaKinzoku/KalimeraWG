@@ -24,12 +24,12 @@ upstream-исходников должно закреплять точный com
 
 Роль прокси ENTRY использует официальный артефакт выпуска SagerNet:
 
-- релиз: `v1.14.6`;
-- файлы: `sing-box_1.14.6_linux_amd64.deb` (SHA-256
-  `2e1c5c0f1e5d9323ea7cdecd41cd2f1cb68685e4161c4cb24068abd5248f0f31`) и
-  `sing-box_1.14.6_linux_arm64.deb` (SHA-256
-  `33fd6b3e2f2bce8cff52f81d71d43877fcd56871196c76754a56977f4c01163d`);
-- источник: https://github.com/SagerNet/sing-box/releases/tag/v1.14.6.
+- релиз: `v1.14.7`;
+- файлы: `sing-box_1.14.7_linux_amd64.deb` (SHA-256
+  `152cf57e8a1bea7d492cd65e849e67320ce6b047c189d7a1f13ce55ed984d9e1`) и
+  `sing-box_1.14.7_linux_arm64.deb` (SHA-256
+  `40c615b5ad3ec44704751825bb6910f6084b639f18a62a275f94327dc5951b06`);
+- источник: https://github.com/SagerNet/sing-box/releases/tag/v1.14.7.
 
 Тот же пакет ставится на EXIT, когда включён запасной транспорт туннеля. На
 установленном каскаде версия закреплена в inventory и меняется командой

@@ -296,7 +296,7 @@
           ansible.builtin.assert:
             quiet: true
             that:
-              - (front_test_vless_export.stdout | from_json).outbounds[0].settings.vnext[0].address == 'edge.example.invalid'
+              - (front_test_vless_export.stdout | from_json).outbounds[0].settings.address == 'edge.example.invalid'
               - (front_test_vless_export.stdout | from_json).dns.queryStrategy == 'UseIP'
               - (front_test_vless_export.stdout | from_json).dns.servers == ['77.88.8.8', '77.88.8.1']
               - (front_test_vless_export.stdout | from_json).inbounds | length == 2
@@ -308,9 +308,9 @@
               - (front_test_vless_export.stdout | from_json).inbounds[1].port == 10809
               - (front_test_vless_export.stdout | from_json).inbounds[1].tag == 'http-in'
               - (front_test_vless_export.stdout | from_json).outbounds[0].streamSettings.network == 'xhttp'
-              - (front_test_vless_export.stdout | from_json).outbounds[0].settings.vnext[0].users[0].flow == ''
-              - (front_test_vless_export.stdout | from_json).outbounds[0].settings.vnext[0].users[0].encryption == front_test_vless_encryption
-              - (front_test_vless_export.stdout | from_json).outbounds[0].settings.vnext[0].users[0].encryption is match('^mlkem768x25519plus\.native\.0rtt\.')
+              - (front_test_vless_export.stdout | from_json).outbounds[0].settings.flow == ''
+              - (front_test_vless_export.stdout | from_json).outbounds[0].settings.encryption == front_test_vless_encryption
+              - (front_test_vless_export.stdout | from_json).outbounds[0].settings.encryption is match('^mlkem768x25519plus\.native\.0rtt\.')
               - (front_test_vless_export.stdout | from_json).outbounds[0].streamSettings.tlsSettings.alpn == ['h2', 'http/1.1']
               - (front_test_vless_export.stdout | from_json).outbounds[0].streamSettings.tlsSettings.fingerprint == 'firefox'
               - (front_test_vless_export.stdout | from_json).outbounds[0].streamSettings.tlsSettings.serverName == 'edge.example.invalid'
@@ -404,9 +404,9 @@
               - >-
                 (front_test_vless_auto.stdout | from_json).outbounds | map(attribute='tag') | list
                 == ['kalimera-main', 'kalimera-reserve-1', 'kalimera-reserve-2', 'direct', 'block']
-              - (front_test_vless_auto.stdout | from_json).outbounds[0].settings.vnext[0].address == 'edge.example.invalid'
-              - (front_test_vless_auto.stdout | from_json).outbounds[1].settings.vnext[0].address == 'edge-reserve.example.invalid'
-              - (front_test_vless_auto.stdout | from_json).outbounds[2].settings.vnext[0].address == 'edge-reserve2.example.invalid'
+              - (front_test_vless_auto.stdout | from_json).outbounds[0].settings.address == 'edge.example.invalid'
+              - (front_test_vless_auto.stdout | from_json).outbounds[1].settings.address == 'edge-reserve.example.invalid'
+              - (front_test_vless_auto.stdout | from_json).outbounds[2].settings.address == 'edge-reserve2.example.invalid'
               - (front_test_vless_auto.stdout | from_json).routing.balancers[0].fallbackTag == 'kalimera-main'
               - (front_test_vless_auto.stdout | from_json).routing.balancers[0].strategy.type == 'leastLoad'
               - (front_test_vless_auto.stdout | from_json).routing.rules[-1].balancerTag == 'kalimera-auto'
@@ -431,7 +431,7 @@
           ansible.builtin.assert:
             quiet: true
             that:
-              - (front_test_vless_create.stdout | from_json).outbounds[0].settings.vnext[0].address == 'edge.example.invalid'
+              - (front_test_vless_create.stdout | from_json).outbounds[0].settings.address == 'edge.example.invalid'
               - (front_test_active_created.content | b64decode | from_json).inbounds[0].settings.clients | length == 2
           no_log: true
 

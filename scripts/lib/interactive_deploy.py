@@ -162,26 +162,36 @@ def styled(value: object, tone: str) -> str:
 
 def ui_width() -> int:
     columns = shutil.get_terminal_size((88, 24)).columns
-    return max(44, min(96, columns - 2))
+    return max(48, min(100, columns - 1))
+
+
+def kalimera_ui() -> deploy_progress.KalimeraUi:
+    """Общий стиль вывода KalimeraWG: тот же, что у команд на серверах."""
+    return deploy_progress.KalimeraUi(sys.stdout, fancy=color_output_enabled(), width=ui_width())
+
+
+# Тон панели прежнего оформления -> состояние строк в общем стиле. Жёлтая панель
+# предупреждает, красная сообщает об ошибке; остальные цвета были украшением.
+_PANEL_STATUS = {"yellow": "WARN", "red": "FAIL"}
 
 
 def ui_panel(title: str, lines: list[str], tone: str = "blue") -> None:
-    """Показать компактную панель с переносом длинных строк."""
-    width = ui_width()
-    inner = width - 2
-    title_text = f" {title} "
-    top_fill = max(0, inner - len(title_text))
-    print(styled(f"┌{title_text}{'─' * top_fill}┐", tone))
+    """Показать раздел: заголовок и строки с переносом длинных."""
+    ui = kalimera_ui()
+    status = _PANEL_STATUS.get(tone, "")
+    output = ui.section(title)
     for raw_line in lines or [""]:
+        raw = str(raw_line)
+        indent = " " * (len(raw) - len(raw.lstrip(" ")))
         wrapped = textwrap.wrap(
-            str(raw_line),
-            width=max(10, inner - 2),
+            raw,
+            width=max(10, ui.width - 2),
+            subsequent_indent=indent,
             replace_whitespace=False,
-            drop_whitespace=False,
+            break_on_hyphens=False,
         ) or [""]
-        for line in wrapped:
-            print(f"{styled('│', tone)} {line:<{inner - 2}} {styled('│', tone)}")
-    print(styled(f"└{'─' * inner}┘", tone))
+        output.extend("  " + (ui.paint(line, status) if status else line) for line in wrapped)
+    ui.out(output)
 
 
 def ui_rows(title: str, rows: list[tuple[str, object]], tone: str = "blue") -> None:
@@ -189,16 +199,9 @@ def ui_rows(title: str, rows: list[tuple[str, object]], tone: str = "blue") -> N
     if not rows:
         ui_panel(title, ["Нет данных"], tone)
         return
-    label_width = min(28, max(len(label) for label, _ in rows))
-    available = max(12, ui_width() - label_width - 7)
-    lines: list[str] = []
-    for label, value in rows:
-        chunks = textwrap.wrap(
-            str(value), width=available, replace_whitespace=False
-        ) or [""]
-        lines.append(f"{label:<{label_width}} │ {chunks[0]}")
-        lines.extend(f"{'':<{label_width}} │ {chunk}" for chunk in chunks[1:])
-    ui_panel(title, lines, tone)
+    ui = kalimera_ui()
+    label_width = min(28, max(len(str(label)) for label, _ in rows))
+    ui.out(ui.section(title) + ui.rows([(label, value) for label, value in rows], label_width=label_width))
 
 
 # Число разделов мастера чистой установки.
@@ -207,34 +210,34 @@ INSTALL_SECTIONS = 7
 
 def ui_section(number: int, title: str, description: str = "") -> None:
     """Заголовок раздела. number 0 - отдельная команда вне мастера, без счётчика."""
-    print()
-    heading = f"[{number}/{INSTALL_SECTIONS}] {title}" if number else title
-    print(styled(f"┌── {heading} {'─' * max(0, ui_width() - len(heading) - 5)}", "cyan"))
+    ui = kalimera_ui()
+    note = f"раздел {number} из {INSTALL_SECTIONS}" if number else ""
+    output = ui.section(title, note)
     if description:
-        print(styled(f"└─ {description}", "dim"))
+        output.append("  " + ui.paint(description, "muted"))
+    ui.out(output)
 
 
 def ui_step(title: str, description: str) -> None:
+    ui = kalimera_ui()
     print()
-    print(styled(f"[▶] {title}", "cyan"))
-    print(styled(f"    {description}", "dim"))
+    print(f"  {ui.paint('▶', 'title')} {ui.paint(title, 'strong')}")
+    print("    " + ui.paint(description, "muted"))
 
 
 def ui_success(message: str) -> None:
-    ui_panel("ГОТОВО", [f"✓ {message}"], "green")
+    ui = kalimera_ui()
+    ui.out([""] + ui.box("OK", message))
 
 
 def show_installer_banner() -> None:
-    ui_panel(
-        "KALIMERAWG · ИНТЕРАКТИВНАЯ УСТАНОВКА",
-        [
-            "ENTRY сервер  →  AWG 3+  →  EXIT сервер",
-            "Управляемый DNS · маршрутизация RU · SOAX/SOCKS5 · защита SSH",
-            "Значение в [квадратных скобках] принимается клавишей Enter.",
-            "Секреты вводятся без отображения и сохраняются в Ansible Vault.",
-        ],
-        "magenta",
-    )
+    ui = kalimera_ui()
+    ui.out(ui.header("установка каскада", "ENTRY → EXIT"))
+    ui.out([
+        "  Управляемый DNS · маршрутизация RU · SOCKS5 · резервный EXIT · защита SSH",
+        "  " + ui.paint("Значение в [квадратных скобках] принимается клавишей Enter.", "muted"),
+        "  " + ui.paint("Секреты вводятся без отображения и сохраняются в Ansible Vault.", "muted"),
+    ])
 
 
 def migrate_production_inventory(production: Path) -> bool:
@@ -6256,9 +6259,8 @@ def start_deploy_progress(stages: list[str], state_root: Path, hosts_path: Path)
         DEPLOY_PROGRESS = deploy_progress.DeployProgress(
             stages, state_root / deploy_progress.PROFILE_NAME, groups=groups
         )
-        # Между шагами строка остаётся закреплённой. Если установщик завершится
-        # в это время (ошибка, Ctrl+C), терминал не должен остаться с урезанной
-        # областью прокрутки.
+        # Экран хода прячет курсор. Если установщик завершится посреди шага
+        # (ошибка, Ctrl+C), терминал должен получить его обратно.
         atexit.register(release_progress_footer)
     except (OSError, AttributeError, TypeError, ValueError, yaml.YAMLError):
         DEPLOY_PROGRESS = None
@@ -6269,29 +6271,31 @@ def _raise_keyboard_interrupt(_number: int, _frame: object) -> None:
 
 
 def release_progress_footer() -> None:
-    """Вернуть терминалу обычную прокрутку при любом выходе из установщика."""
+    """Вернуть терминалу курсор при любом выходе из установщика."""
     tracker = DEPLOY_PROGRESS
-    if tracker is not None and tracker.footer_held:
-        tracker.footer_held = False
-        deploy_progress.reset_terminal(sys.stdout)
+    if tracker is not None:
+        tracker.release_view()
 
 
 def finish_deploy_progress() -> None:
     """Сообщить, сколько занял deploy, и закончить счёт."""
     global DEPLOY_PROGRESS
     tracker, DEPLOY_PROGRESS = DEPLOY_PROGRESS, None
+    if tracker is not None:
+        tracker.release_view()
     if tracker is not None and tracker.active and tracker.runs:
-        # Строка могла остаться закреплённой после шага, за которым по плану шёл
-        # ещё один: итог печатается уже в обычный терминал.
-        deploy_progress.reset_terminal(sys.stdout)
         print(tracker.summary())
+        if tracker.log_path is not None:
+            print(f"Полный вывод Ansible: {tracker.log_path} (в памяти, до перезагрузки сервера).")
 
 
 def run_playbook(argv: list[str], kind: str) -> None:
     """Запустить ansible-playbook как этап deploy.
 
-    Если счёт хода ведётся, запуск получает окружение с включённым плагином: тот
-    печатает проценты выполнения и приблизительное время до конца.
+    Если счёт хода ведётся, запуск получает окружение с включённым плагином. В
+    терминале шаг показывается экраном хода: шаги, текущая задача, серверы,
+    последние изменения, процент и время; вывод Ansible при этом идёт в журнал.
+    Без терминала плагин печатает проценты строками в потоке вывода.
     """
     tracker = DEPLOY_PROGRESS
     if tracker is None or not tracker.active:
@@ -6300,7 +6304,16 @@ def run_playbook(argv: list[str], kind: str) -> None:
     started = time.monotonic()
     finished = False
     try:
-        run(argv, env=tracker.environment(dict(os.environ), kind))
+        code: int | None = None
+        if deploy_progress.live_view_supported(sys.stdout):
+            code = tracker.run_stage(argv, kind, dict(os.environ), sys.stdout)
+        if code is None:
+            run(argv, env=tracker.environment(dict(os.environ), kind))
+        elif code != 0:
+            fail(
+                "Шаг deploy завершился с ошибкой; секретные данные не показаны. "
+                f"Полный вывод Ansible: {tracker.log_path}"
+            )
         finished = True
     except SystemExit:
         tracker.end(time.monotonic() - started, ok=False)
@@ -6308,13 +6321,7 @@ def run_playbook(argv: list[str], kind: str) -> None:
     finally:
         if finished:
             tracker.end(time.monotonic() - started)
-        # Строку о ходе плагин закрепляет внизу терминала. После успешного шага,
-        # за которым идёт следующий, она остаётся на месте: иначе на каждой смене
-        # шага строка пропадала бы. После последнего шага, ошибки или прерванного
-        # запуска терминал возвращается к обычной прокрутке.
-        if not (finished and tracker.footer_held):
-            tracker.footer_held = False
-            deploy_progress.reset_terminal(sys.stdout)
+        tracker.release_view()
 
 
 def ansible(

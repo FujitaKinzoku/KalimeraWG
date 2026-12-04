@@ -1271,7 +1271,7 @@ class CommandWiringTests(unittest.TestCase):
             encoding="utf-8"
         )
         start = text.index('"КАСКАД: ПРОВЕРКА И ОБСЛУЖИВАНИЕ"')
-        section = text[start : text.index("preferred_label_width", start)]
+        section = text[start : text.index('"ПУТИ ДО EXIT"', start)]
         for command in (
             "cascade-check",
             "cascade-reboot",

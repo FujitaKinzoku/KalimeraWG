@@ -70,7 +70,16 @@ FAKES = {
         esac
         """
     ),
-    "curl": '[[ -n "$FAKE_XRAY_LATEST" ]] || exit 6; printf \'{"tag_name": "%s"}\' "$FAKE_XRAY_LATEST"',
+    # Адрес запроса - последний аргумент: по нему curl отвечает за Xray или за sing-box.
+    "curl": textwrap.dedent(
+        """\
+        latest="$FAKE_XRAY_LATEST"
+        [[ "${!#}" != *sing-box* ]] || latest="$FAKE_SING_BOX_LATEST"
+        [[ -n "$latest" ]] || exit 6
+        printf '{"tag_name": "%s"}' "$latest"
+        """
+    ),
+    "sing-box": '[[ -n "$FAKE_SING_BOX_INSTALLED" ]] || exit 127; printf "sing-box version %s\\n\\nEnvironment: go1.26.0\\n" "$FAKE_SING_BOX_INSTALLED"',
     "xray": 'printf "Xray %s (Xray, Penetrates Everything.)\\n" "$FAKE_XRAY_INSTALLED"',
 }
 
@@ -83,6 +92,7 @@ def render(role: str, state_dir: Path, xray: Path, lock: Path) -> str:
         kalimera_updates_state_dir=str(state_dir),
         kalimera_updates_apt_lock_path=str(lock),
         kalimera_updates_xray_releases_api="https://api.github.invalid/latest",
+        kalimera_updates_sing_box_releases_api="https://api.github.invalid/sing-box/latest",
         front_xray_binary_path=str(xray),
     )
     # Тест идёт не от root; остальная логика скрипта не меняется.
@@ -120,6 +130,8 @@ def run(role: str, *args: str, **environment: str) -> str:
             "FAKE_AWG_CANDIDATE": "1.0.20251101-1",
             "FAKE_XRAY_INSTALLED": "26.10.31",
             "FAKE_XRAY_LATEST": "v26.10.31",
+            "FAKE_SING_BOX_INSTALLED": "1.14.7",
+            "FAKE_SING_BOX_LATEST": "v1.14.7",
             "FAKE_APT_STDERR": "",
             "FAKE_PADDING": "",
             **environment,
@@ -192,6 +204,35 @@ class XrayTests(unittest.TestCase):
 
     def test_entry_does_not_check_xray(self) -> None:
         self.assertNotIn("Xray", run("entry"))
+
+
+class SingBoxTests(unittest.TestCase):
+    def test_current_release_is_ok(self) -> None:
+        self.assertIn("OK   sing-box 1.14.7 актуален", run("entry"))
+
+    def test_new_release_is_reported_without_changing_the_verdict(self) -> None:
+        # Новая версия sing-box - сведение: ставится она только с выпуском KalimeraWG,
+        # поэтому итог остаётся «всё актуально», а в Telegram ничего не уходит.
+        output = run("entry", FAKE_SING_BOX_LATEST="v1.15.0")
+        self.assertIn("INFO sing-box 1.14.7; вышел 1.15.0", output)
+        self.assertIn("--update-sing-box", output)
+        self.assertIn("INFO\tsing-box\t", output)
+        self.assertNotIn("UPD", output)
+        self.assertIn("всё актуально", run("entry", FAKE_SING_BOX_LATEST="v1.15.0", KALIMERA_REPORT_STYLE="fancy"))
+
+    def test_older_release_on_github_is_not_an_update(self) -> None:
+        self.assertIn("OK   sing-box 1.14.7 актуален", run("entry", FAKE_SING_BOX_LATEST="v1.14.6"))
+
+    def test_github_unreachable_is_info(self) -> None:
+        output = run("entry", FAKE_SING_BOX_LATEST="")
+        self.assertIn("INFO sing-box 1.14.7; новые версии не проверены: GitHub недоступен", output)
+
+    def test_server_without_sing_box_has_no_line(self) -> None:
+        self.assertNotIn("sing-box", run("entry", FAKE_SING_BOX_INSTALLED=""))
+
+    def test_other_roles_do_not_check_sing_box(self) -> None:
+        self.assertNotIn("sing-box", run("front"))
+        self.assertNotIn("sing-box", run("exit"))
 
 
 class SummaryTests(unittest.TestCase):

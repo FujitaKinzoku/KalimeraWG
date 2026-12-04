@@ -21,9 +21,12 @@ Deploy - это несколько запусков ansible-playbook подря�
 
 from __future__ import annotations
 
+import collections
 import json
 import os
 import secrets
+import subprocess
+import tempfile
 import time
 from pathlib import Path
 from typing import NamedTuple
@@ -48,24 +51,29 @@ ENV_GROUPS = "KALIMERA_PROGRESS_GROUPS"
 ENV_INTERVAL = "KALIMERA_PROGRESS_INTERVAL"
 # KALIMERA_PROGRESS=0 выключает строки о ходе deploy.
 ENV_SWITCH = "KALIMERA_PROGRESS"
-# KALIMERA_PROGRESS_FOOTER=0 оставляет только строки в потоке вывода, без
-# закреплённой строки внизу терминала.
+# KALIMERA_DEPLOY_VIEW=plain оставляет прежний вид: вывод Ansible идёт в терминал
+# как есть, а ход deploy печатается строками в его потоке. Прежнее имя
+# переключателя, KALIMERA_PROGRESS_FOOTER=0, действует так же.
+ENV_VIEW = "KALIMERA_DEPLOY_VIEW"
 ENV_FOOTER = "KALIMERA_PROGRESS_FOOTER"
-# Между шагами deploy закреплённая строка остаётся на месте: шаг, закончившийся
-# успешно, её не снимает (HOLD), а следующий шаг знает, что она уже закреплена
-# (HELD). Иначе на каждой смене шага строка пропадала на несколько секунд, пока
-# запускался следующий ansible-playbook.
-ENV_HOLD = "KALIMERA_PROGRESS_HOLD"
-ENV_HELD = "KALIMERA_PROGRESS_HELD"
+# Файл, в который плагин пишет события для экрана хода deploy (строки JSON).
+ENV_EVENTS = "KALIMERA_PROGRESS_EVENTS"
+# Каталог журналов deploy вместо /run/kalimera-deploy: нужен тестам.
+ENV_LOG_DIR = "KALIMERA_DEPLOY_LOG_DIR"
 
-# Как часто строка о ходе печатается в поток вывода, когда закрепить её внизу
-# терминала нельзя (вывод идёт в файл или через tee), секунды.
+# Как часто строка о ходе печатается в поток вывода, когда экрана нет (вывод идёт
+# в файл или через tee) и в журнал deploy, секунды.
 LINE_INTERVAL_SECONDS = 15.0
-# Как часто перерисовывается закреплённая строка: время в ней идёт на глазах.
-FOOTER_INTERVAL_SECONDS = 1.0
-# Меньший терминал оставляет слишком мало места и для вывода, и для строки.
-FOOTER_MIN_ROWS = 10
-FOOTER_MIN_COLUMNS = 40
+# Как часто плагин сообщает экрану процент и остаток времени.
+EVENT_INTERVAL_SECONDS = 1.0
+# Как часто установщик читает события и перерисовывает экран.
+VIEW_INTERVAL_SECONDS = 0.25
+# В меньшем терминале экран не помещается: остаётся прежний вывод.
+VIEW_MIN_ROWS = 12
+VIEW_MIN_COLUMNS = 60
+# Сколько последних изменений и ошибок помнит экран и сколько журналов остаётся.
+VIEW_EVENTS_KEPT = 8
+LOGS_KEPT = 3
 
 # Длительность этапов по умолчанию, секунды: только для первого deploy, пока нет
 # ни журнала, ни образца. Повторное применение, проверка и запуск мониторинга
@@ -406,157 +414,520 @@ def format_clock(seconds: float) -> str:
     return f"{hours}:{minutes:02d}:{seconds:02d}" if hours else f"{minutes:02d}:{seconds:02d}"
 
 
-def progress_bar(percent: int, width: int) -> str:
-    filled = max(0, min(width, int(round(percent * width / 100))))
-    return "█" * filled + "░" * (width - filled)
+# >>> kalimera-ui: общий блок оформления вывода программ KalimeraWG.
+# Блок одинаков во всех Python-программах проекта, совпадение проверяет
+# tests/test_ui_style.py. Оформление (цвет, разделы, итоговая рамка) выводится
+# только в терминал; в файл, журнал и другим программам уходит текст без
+# управляющих символов. KALIMERA_REPORT_STYLE=fancy|plain нужен тестам. Блок
+# вставляется и в шаблоны Jinja, поэтому в нём нет двойных фигурных скобок.
+import os as _ui_os
+import shutil as _ui_shutil
+import sys as _ui_sys
+import textwrap as _ui_textwrap
 
 
-def footer_text(label: str, value: Estimate, columns: int) -> str:
-    """Текст закреплённой строки, не длиннее columns знаков.
+class KalimeraUi:
+    """Заголовок, разделы, строки «метка - значение», таблицы и итоговая рамка."""
 
-    Процент, сколько прошло и сколько осталось остаются при любой ширине; шкала
-    и название шага уступают место, когда терминал узок.
-    """
-    head = f" {value.percent:>3}% "
-    times = f"прошло {format_clock(value.elapsed)} · осталось {format_remaining(value.remaining)}"
-    bar_width = 24 if columns >= 120 else 12 if columns >= 90 else 0
-    variants = []
-    if bar_width:
-        variants.append(head + progress_bar(value.percent, bar_width) + " " + " · ".join(filter(None, [label, times])))
-    variants.append(head + " · ".join(filter(None, [label, times])))
-    variants.append(head + times)
-    for text in variants:
-        if len(text) <= columns:
-            return text
-    return variants[-1][:max(0, columns)]
+    RESET = "\033[0m"
+    TONES = {
+        "brand": "\033[1;35m",
+        "title": "\033[1;36m",
+        "strong": "\033[1;37m",
+        "muted": "\033[90m",
+        "OK": "\033[32m",
+        "WARN": "\033[33m",
+        "FAIL": "\033[31m",
+        "INFO": "\033[36m",
+        "UPD": "\033[36m",
+        "OFF": "\033[90m",
+        "REBOOT": "\033[35m",
+    }
+    FRAMES = {"OK": "\033[1;32m", "WARN": "\033[1;33m", "FAIL": "\033[1;31m", "INFO": "\033[1;36m"}
+    # Отметка состояния: в терминале цветная точка, без цвета - знак.
+    MARKS = {"OK": "✓", "WARN": "!", "FAIL": "✗", "INFO": "·", "UPD": "↑", "OFF": "○", "REBOOT": "!"}
+
+    def __init__(self, stream=None, fancy=None, width=None):
+        self.stream = stream if stream is not None else _ui_sys.stdout
+        if fancy is None:
+            style = _ui_os.environ.get("KALIMERA_REPORT_STYLE", "auto")
+            if style in ("fancy", "plain"):
+                fancy = style == "fancy"
+            else:
+                try:
+                    terminal = self.stream.isatty()
+                except (AttributeError, ValueError):
+                    terminal = False
+                fancy = (
+                    terminal
+                    and not _ui_os.environ.get("NO_COLOR")
+                    and _ui_os.environ.get("TERM", "dumb") != "dumb"
+                )
+        self.fancy = bool(fancy)
+        if width is None:
+            width = _ui_shutil.get_terminal_size((100, 24)).columns - 1
+        self.width = max(48, min(100, int(width)))
+
+    def paint(self, text, tone):
+        code = self.TONES.get(tone, "") if self.fancy else ""
+        return f"{code}{text}{self.RESET}" if code else str(text)
+
+    @staticmethod
+    def fit(text, width):
+        """Обрезать строку до ширины: длинное значение не должно ломать вёрстку."""
+        text = str(text)
+        if width <= 0:
+            return ""
+        return text if len(text) <= width else text[: max(0, width - 1)] + "…"
+
+    def mark(self, status):
+        if status not in self.MARKS:
+            return ""
+        if not self.fancy:
+            return self.MARKS[status]
+        sign = "○" if status == "OFF" else "↑" if status == "UPD" else "●"
+        return self.paint(sign, status)
+
+    def header(self, title, right=""):
+        """Первая строка программы: название проекта, что показано и где."""
+        title = self.fit(title, self.width - 13)
+        gap = self.width - 13 - len(title) - len(right)
+        line = self.paint("KalimeraWG", "brand") + self.paint(" · ", "muted") + self.paint(title, "strong")
+        if right and gap >= 2:
+            line += " " * gap + self.paint(right, "muted")
+        return [line, self.paint("━" * self.width, "muted")]
+
+    def section(self, title, note="", tone="muted"):
+        """Заголовок раздела: пустая строка, название и линия до правого края."""
+        title = self.fit(title, self.width - 5)
+        note = self.fit(note, max(0, self.width - len(title) - 8))
+        tail = f" {note}" if note else ""
+        fill = max(2, self.width - len(title) - len(tail) - 3)
+        line = self.paint("▌ ", "brand") + self.paint(title, "title") + " " + self.paint("─" * fill, "muted")
+        if note:
+            line += " " + self.paint(note, tone)
+        return ["", line]
+
+    def rows(self, items, label_width=None):
+        """Строки «метка - значение». items: (метка, значение[, состояние])."""
+        items = [(tuple(item) + ("", ""))[:3] for item in items]
+        if label_width is None:
+            label_width = min(24, max((len(str(item[0])) for item in items), default=0))
+        lines = []
+        for label, value, status in items:
+            sign = self.mark(status)
+            lead = 2 if sign else 0
+            width = max(16, self.width - label_width - 4 - lead)
+            chunks = _ui_textwrap.wrap(str(value), width=width, break_on_hyphens=False) or [""]
+            for index, chunk in enumerate(chunks):
+                name = self.fit(label, label_width) if index == 0 else ""
+                prefix = (sign + " ") if sign and index == 0 else " " * lead
+                text = self.paint(chunk, status) if status in ("WARN", "FAIL", "REBOOT", "OFF") else chunk
+                lines.append("  " + self.paint(name.ljust(label_width), "muted") + "  " + prefix + text)
+        return lines
+
+    def table(self, headers, rows):
+        """Таблица без рамок. Ячейка - текст или пара (текст, состояние)."""
+        cells = [[cell if isinstance(cell, tuple) else (cell, "") for cell in row] for row in rows]
+        widths = [len(str(head)) for head in headers]
+        for row in cells:
+            for index, (text, _status) in enumerate(row):
+                widths[index] = max(widths[index], len(str(text)))
+        over = sum(widths) + 2 * (len(widths) - 1) + 2 - self.width
+        while over > 0 and max(widths) > 6:
+            # Ужимается самый широкий столбец: остальные остаются читаемыми.
+            index = widths.index(max(widths))
+            cut = min(over, widths[index] - 6)
+            widths[index] -= cut
+            over -= cut
+        head = "  ".join(self.fit(head, size).ljust(size) for head, size in zip(headers, widths))
+        lines = ["  " + self.paint(head.rstrip(), "muted")]
+        for row in cells:
+            parts = []
+            for (text, status), size in zip(row, widths):
+                shown = self.fit(text, size).ljust(size)
+                parts.append(self.paint(shown, status) if status else shown)
+            lines.append("  " + "  ".join(parts))
+        return lines
+
+    def box(self, status, title, lines=()):
+        """Итоговая рамка цветом состояния. Строка None - разделитель."""
+        code = self.FRAMES.get(status, self.FRAMES["INFO"]) if self.fancy else ""
+        reset = self.RESET if code else ""
+        inner = self.width - 4
+        rule = "─" * (self.width - 2)
+        result = [f"{code}┌{rule}┐{reset}"]
+        for chunk in _ui_textwrap.wrap(f"{status}  {title}", width=inner) or [""]:
+            result.append(f"{code}│ {chunk.ljust(inner)} │{reset}")
+        if lines:
+            result.append(f"{code}├{rule}┤{reset}")
+        for line in lines:
+            if line is None:
+                result.append(f"{code}├{rule}┤{reset}")
+                continue
+            text, tone = line if isinstance(line, tuple) else (line, "")
+            indent = " " * (len(text) - len(text.lstrip(" ")))
+            chunks = _ui_textwrap.wrap(
+                text, width=inner, subsequent_indent=indent + "  ", break_on_hyphens=False
+            ) or [""]
+            for chunk in chunks:
+                body = self.paint(chunk.ljust(inner), tone) if tone else chunk.ljust(inner)
+                result.append(f"{code}│{reset} {body} {code}│{reset}")
+        result.append(f"{code}└{rule}┘{reset}")
+        return result
+
+    def bar(self, percent, width):
+        filled = max(0, min(width, int(round(percent * width / 100))))
+        return self.paint("█" * filled, "brand") + self.paint("░" * (width - filled), "muted")
+
+    def hint(self, text):
+        return ["  " + self.paint("→ " + str(text), "muted")]
+
+    def out(self, lines):
+        for line in lines:
+            print(line, file=self.stream)
+# <<< kalimera-ui
 
 
-SAVE_CURSOR = "\0337"
-RESTORE_CURSOR = "\0338"
-# Вернуть терминалу прокрутку всего экрана и стереть всё ниже курсора: там может
-# быть только закреплённая строка. Установка и сброс области прокрутки уводят
-# курсор в левый верхний угол, поэтому он сохраняется и возвращается.
-FOOTER_RESET = SAVE_CURSOR + "\033[r" + RESTORE_CURSOR + "\033[J"
-FOOTER_STYLE = "\033[30;46m"
-STYLE_RESET = "\033[0m"
+# --- Экран хода deploy ---
+#
+# В терминале шаг deploy показывается экраном, который перерисовывается на месте:
+# шаги с отметками, текущая задача, счёт по серверам, последние изменения и общая
+# шкала. В терминал при этом пишет только установщик. Вывод ansible-playbook идёт
+# в файл журнала, а события (началась задача, сервер ответил) плагин передаёт
+# через отдельный файл. Раньше строку о ходе рисовал сам процесс Ansible поверх
+# собственного вывода и полагался на область прокрутки терминала: там, где
+# терминал её не удерживал, строка размножалась и налезала на текст задач.
 
 
-def terminal_supports_footer(stream, environment: dict[str, str] | None = None) -> bool:
-    """Можно ли закрепить строку: вывод идёт в настоящий терминал, не в файл."""
+def switched_off(value: object) -> bool:
+    return str(value).strip().lower() in ("0", "no", "off", "false", "plain")
+
+
+def live_view_supported(stream, environment: dict[str, str] | None = None) -> bool:
+    """Показывать ли экран: вывод идёт в настоящий терминал подходящего размера."""
     env = os.environ if environment is None else environment
-    if str(env.get(ENV_FOOTER, "1")).strip().lower() in ("0", "no", "off", "false"):
+    if switched_off(env.get(ENV_VIEW, "1")) or switched_off(env.get(ENV_FOOTER, "1")):
         return False
     if env.get("TERM", "dumb") in ("", "dumb"):
         return False
     try:
-        return bool(stream.isatty())
+        if not stream.isatty():
+            return False
+        size = os.get_terminal_size(stream.fileno())
     except (AttributeError, OSError, ValueError):
         return False
+    return size.lines >= VIEW_MIN_ROWS and size.columns >= VIEW_MIN_COLUMNS
 
 
-def reset_terminal(stream, environment: dict[str, str] | None = None) -> None:
-    """Снять закреплённую строку после запуска ansible-playbook.
+def log_directory(environment: dict[str, str] | None = None) -> Path | None:
+    """Каталог журналов deploy: в памяти (/run), доступен только владельцу."""
+    env = os.environ if environment is None else environment
+    candidates: list[Path] = []
+    if env.get(ENV_LOG_DIR):
+        candidates.append(Path(env[ENV_LOG_DIR]))
+    if hasattr(os, "geteuid") and os.geteuid() == 0:
+        candidates.append(Path("/run/kalimera-deploy"))
+    owner = os.getuid() if hasattr(os, "getuid") else 0
+    candidates.append(Path(tempfile.gettempdir()) / f"kalimera-deploy-{owner}")
+    for path in candidates:
+        try:
+            path.mkdir(mode=0o700, parents=True, exist_ok=True)
+            os.chmod(path, 0o700)
+            return path
+        except OSError:
+            continue
+    return None
 
-    Плагин снимает её сам, когда запуск закончился обычным образом. Если он был
-    прерван (Ctrl+C, ошибка самого Ansible), терминал остался бы с урезанной
-    областью прокрутки. Последовательность безвредна и там, где строки не было.
-    """
-    if not terminal_supports_footer(stream, environment):
-        return
+
+def new_log_file(directory: Path) -> Path | None:
+    """Новый файл журнала; от прежних запусков остаются последние LOGS_KEPT."""
     try:
-        stream.write(FOOTER_RESET)
-        stream.flush()
-    except (OSError, ValueError):
-        pass
+        old = sorted(directory.glob("deploy-*.log"))
+        for stale in old[: max(0, len(old) - LOGS_KEPT + 1)]:
+            stale.unlink()
+        path = directory / f"deploy-{time.strftime('%Y%m%d-%H%M%S')}-{secrets.token_hex(2)}.log"
+        descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        os.close(descriptor)
+        return path
+    except OSError:
+        return None
 
 
-class Footer:
-    """Закреплённая строка внизу терминала: вывод прокручивается над ней.
+RESULT_WORDS = {
+    "changed": ("изменено", "INFO"),
+    "failed": ("ошибка", "FAIL"),
+    "unreachable": ("недоступен", "FAIL"),
+    "ignored": ("ошибка пропущена", "OFF"),
+}
 
-    Тот же приём, что у индикатора apt: область прокрутки терминала сужается на
-    одну строку, а в освободившейся последней строке рисуется состояние. Каждая
-    запись - одна строка управляющих последовательностей под общим замком
-    вывода, поэтому она не перемешивается с текстом Ansible.
+
+class StageView:
+    """Состояние одного шага deploy для экрана; собирается из событий плагина."""
+
+    def __init__(
+        self,
+        titles: list[str],
+        index: int,
+        done_seconds: list[float | None],
+        *,
+        percent: int = 0,
+        elapsed_before: float = 0.0,
+        log_path: Path | None = None,
+        clock=time.monotonic,
+        wall=time.strftime,
+    ) -> None:
+        self.titles = list(titles)
+        self.index = index
+        self.done_seconds = list(done_seconds)
+        self.percent = percent
+        self.elapsed_before = elapsed_before
+        self.log_path = log_path
+        self.clock = clock
+        self.wall = wall
+        self.started = clock()
+        self.remaining: float | None = None
+        self.play = ""
+        self.role = ""
+        self.task = ""
+        self.hosts: dict[str, dict[str, int]] = {}
+        self.events: collections.deque = collections.deque(maxlen=VIEW_EVENTS_KEPT)
+        self.failure: dict[str, str] | None = None
+
+    def stage_seconds(self) -> float:
+        return max(0.0, self.clock() - self.started)
+
+    def apply(self, event: dict) -> None:
+        kind = event.get("e")
+        if kind == "play":
+            self.play = str(event.get("name") or "")
+        elif kind == "task":
+            name = str(event.get("name") or "")
+            self.role, _, task = name.rpartition(" : ")
+            self.task = task or name
+        elif kind == "progress":
+            try:
+                self.percent = max(self.percent, min(99, int(event.get("percent", 0))))
+                self.remaining = float(event["remaining"]) if event.get("remaining") is not None else None
+            except (TypeError, ValueError):
+                pass
+        elif kind == "result":
+            host = str(event.get("host") or "?")
+            status = str(event.get("status") or "ok")
+            counts = self.hosts.setdefault(host, {"ok": 0, "changed": 0, "skipped": 0, "failed": 0})
+            if status in ("failed", "unreachable"):
+                counts["failed"] += 1
+                self.failure = {
+                    "host": host,
+                    "task": str(event.get("task") or self.task),
+                    "message": str(event.get("message") or ""),
+                    "status": status,
+                }
+            elif status == "skipped":
+                counts["skipped"] += 1
+            else:
+                counts["ok"] += 1
+                if status == "changed":
+                    counts["changed"] += 1
+            if status in RESULT_WORDS:
+                self.events.append(
+                    (self.wall("%H:%M:%S"), host, status, str(event.get("task") or self.task))
+                )
+
+    def changed_total(self) -> int:
+        return sum(counts["changed"] for counts in self.hosts.values())
+
+    # Строки экрана.
+
+    def _step_lines(self, ui: KalimeraUi, compact: bool) -> list[str]:
+        lines = []
+        for number, title in enumerate(self.titles):
+            if compact and number != self.index:
+                continue
+            label = f"{number + 1}  {title}"
+            if number < self.index:
+                seconds = self.done_seconds[number] if number < len(self.done_seconds) else None
+                took = format_duration(seconds) if seconds is not None else ""
+                lines.append(f"  {ui.paint('✓', 'OK')} {label.ljust(34)} {ui.paint(took, 'muted')}")
+            elif number == self.index:
+                took = format_clock(self.stage_seconds())
+                lines.append(
+                    f"  {ui.paint('▶', 'title')} {ui.paint(label.ljust(34), 'strong')} {ui.paint(took, 'title')}"
+                )
+            else:
+                lines.append("  " + ui.paint(f"· {label}", "muted"))
+        return lines
+
+    def _host_lines(self, ui: KalimeraUi) -> list[str]:
+        rows = []
+        for host, counts in self.hosts.items():
+            failed = counts["failed"]
+            rows.append([
+                (host, "FAIL" if failed else ""),
+                str(counts["ok"]),
+                (str(counts["changed"]), "INFO" if counts["changed"] else "OFF"),
+                (str(counts["skipped"]), "OFF"),
+                (str(failed), "FAIL" if failed else "OFF"),
+            ])
+        return ui.table(["Сервер", "Готово", "Изменено", "Пропущено", "Ошибки"], rows)
+
+    def _event_lines(self, ui: KalimeraUi, limit: int) -> list[str]:
+        lines = []
+        for clock, host, status, task in list(self.events)[-limit:] if limit > 0 else []:
+            word, tone = RESULT_WORDS[status]
+            host_width = 20 if ui.width >= 80 else 12
+            text = ui.fit(task, max(0, ui.width - 16 - host_width - len(word)))
+            lines.append(
+                "  " + ui.paint(clock, "muted") + "  " + ui.fit(host, host_width).ljust(host_width) + "  "
+                + ui.paint(word, tone) + "  " + text
+            )
+        return lines
+
+    def _progress_line(self, ui: KalimeraUi) -> str:
+        elapsed = self.elapsed_before + self.stage_seconds()
+        times = f"прошло {format_clock(elapsed)}"
+        if self.remaining is not None:
+            times += f" · осталось {format_remaining(self.remaining)}"
+        percent = ui.paint(f"{self.percent:>3}%", "strong")
+        bar_width = min(40, ui.width - len(times) - 10)
+        if bar_width < 8:
+            # Узкое окно: шкала уступает место, процент и время остаются.
+            return f"  {percent}  {ui.fit(times, ui.width - 8)}"
+        return f"  {percent} {ui.bar(self.percent, bar_width)}  {times}"
+
+    def lines(self, ui: KalimeraUi, rows: int) -> list[str]:
+        """Экран шага не выше rows строк: при нехватке места уходят события, потом серверы."""
+        head = ui.header("deploy", f"шаг {self.index + 1} из {len(self.titles)}")
+        now = ui.section("СЕЙЧАС") + ui.rows(
+            [
+                ("Раздел", ui.fit(self.play or "запуск Ansible", ui.width - 14)),
+                ("Задача", ui.fit(" · ".join(part for part in (self.role, self.task) if part) or "…", ui.width - 14)),
+            ],
+            label_width=8,
+        )
+        foot = ["", self._progress_line(ui)]
+        if self.log_path is not None:
+            foot.append("  " + ui.paint(ui.fit(f"Полный журнал: {self.log_path}", ui.width - 2), "muted"))
+        hosts = ui.section("СЕРВЕРЫ") + self._host_lines(ui) if self.hosts else []
+        budget = max(0, rows - 1)
+        steps = self._step_lines(ui, compact=False)
+        fixed = len(head) + len(steps) + len(now) + len(foot)
+        if fixed + len(hosts) > budget:
+            steps = self._step_lines(ui, compact=True)
+            fixed = len(head) + len(steps) + len(now) + len(foot)
+        if fixed + len(hosts) > budget:
+            hosts = []
+        room = budget - fixed - len(hosts) - 2
+        events = self._event_lines(ui, min(len(self.events), room))
+        body = head + steps + now + hosts
+        if events:
+            body += ui.section("ИЗМЕНЕНИЯ И ОШИБКИ") + events
+        return (body + foot)[:budget] if budget else []
+
+    def summary(self, ui: KalimeraUi, ok: bool, log_tail: list[str] | None = None) -> list[str]:
+        """Что остаётся на экране после шага: одна строка, при ошибке - её описание."""
+        place = f"шаг {self.index + 1} из {len(self.titles)} · {self.titles[self.index]}"
+        took = format_duration(self.stage_seconds())
+        if ok:
+            changed = self.changed_total()
+            tail = f"изменений: {changed}" if changed else "без изменений"
+            return [f"  {ui.paint('✓', 'OK')} {place} · {took} · {ui.paint(tail, 'muted')}"]
+        lines = [f"  {ui.paint('✗ ' + place + ' · ' + took, 'FAIL')}"]
+        items: list[tuple[str, str, str]] = []
+        if self.failure is not None:
+            word = "сервер недоступен" if self.failure["status"] == "unreachable" else "задача не выполнена"
+            items.append(("Сервер", f"{self.failure['host']} · {word}", ""))
+            items.append(("Задача", self.failure["task"], ""))
+            if self.failure["message"]:
+                items.append(("Ошибка", self.failure["message"], "FAIL"))
+        elif log_tail:
+            items.append(("Вывод", " ".join(log_tail), "FAIL"))
+        if self.log_path is not None:
+            items.append(("Журнал", str(self.log_path), ""))
+        return lines + ui.rows(items, label_width=8)
+
+
+class LivePainter:
+    """Перерисовка блока строк на месте.
+
+    Нужны только перевод курсора вверх и стирание строки: это умеет любой
+    терминал, область прокрутки не используется. Ни одна строка не длиннее
+    ширины терминала, иначе перенос сбил бы счёт строк.
     """
 
-    def __init__(self, stream, lock=None, *, color: bool = True, size=None) -> None:
+    HIDE_CURSOR = "\033[?25l"
+    SHOW_CURSOR = "\033[?25h"
+
+    def __init__(self, stream) -> None:
         self.stream = stream
-        self.lock = lock
-        self.color = color
-        self._size = size or self._terminal_size
-        self.rows = 0
-        self.active = False
+        self.height = 0
+        self.last: list[str] | None = None
+        self.cursor_hidden = False
 
-    def _terminal_size(self) -> tuple[int, int]:
-        try:
-            size = os.get_terminal_size(self.stream.fileno())
-        except (AttributeError, OSError, ValueError):
-            return 0, 0
-        return size.lines, size.columns
+    def paint(self, lines: list[str]) -> None:
+        if lines == self.last:
+            return
+        parts = []
+        if not self.cursor_hidden:
+            parts.append(self.HIDE_CURSOR)
+            self.cursor_hidden = True
+        if self.height:
+            parts.append(f"\033[{self.height}A")
+        parts.append("\r")
+        parts.extend("\033[2K" + line + "\n" for line in lines)
+        if len(lines) < self.height:
+            parts.append("\033[J")
+        self.stream.write("".join(parts))
+        self.stream.flush()
+        self.height = len(lines)
+        self.last = list(lines)
 
-    def _write(self, data: str) -> None:
-        if self.lock is not None:
-            with self.lock:
-                self.stream.write(data)
+    def release(self) -> None:
+        """Оставить нарисованное на экране: следующий вывод пойдёт ниже."""
+        self.height = 0
+        self.last = None
+        if self.cursor_hidden:
+            self.cursor_hidden = False
+            try:
+                self.stream.write(self.SHOW_CURSOR)
                 self.stream.flush()
-        else:
-            self.stream.write(data)
-            self.stream.flush()
+            except (OSError, ValueError):
+                pass
 
-    def open(self, held: bool = False) -> bool:
-        """Занять последнюю строку терминала. False - терминал для этого мал.
 
-        held - строку уже закрепил предыдущий шаг deploy: курсор стоит внутри
-        области прокрутки, и освобождать последнюю строку переводом не нужно.
-        """
-        rows, columns = self._size()
-        if rows < FOOTER_MIN_ROWS or columns < FOOTER_MIN_COLUMNS:
-            return False
+def read_events(handle) -> list[dict]:
+    """Новые события из файла плагина; неполная последняя строка ждёт следующего раза."""
+    events = []
+    while True:
+        position = handle.tell()
+        line = handle.readline()
+        if not line:
+            break
+        if not line.endswith("\n"):
+            handle.seek(position)
+            break
         try:
-            if held:
-                self._write(SAVE_CURSOR + f"\033[1;{rows - 1}r" + RESTORE_CURSOR)
-            else:
-                # Перевод строки освобождает последнюю строку, если курсор стоял на
-                # ней; затем курсор возвращается внутрь области прокрутки.
-                self._write("\n" + SAVE_CURSOR + f"\033[1;{rows - 1}r" + RESTORE_CURSOR + "\033[1A")
-        except (OSError, ValueError):
-            return False
-        self.rows = rows
-        self.active = True
-        return True
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(event, dict):
+            events.append(event)
+    return events
 
-    def draw(self, text_for_width) -> None:
-        """Перерисовать строку. text_for_width(columns) возвращает её текст."""
-        if not self.active:
-            return
-        rows, columns = self._size()
-        try:
-            if rows != self.rows:
-                # Окно изменило размер: прежняя строка стоит не на месте.
-                self.close()
-                if not self.open():
-                    return
-                rows, columns = self._size()
-            width = max(0, columns - 1)
-            text = str(text_for_width(width))[:width].ljust(width)
-            style, reset = (FOOTER_STYLE, STYLE_RESET) if self.color else ("", "")
-            self._write(SAVE_CURSOR + f"\033[{rows};1H" + style + text + reset + "\033[K" + RESTORE_CURSOR)
-        except (OSError, ValueError):
-            self.active = False
 
-    def detach(self) -> None:
-        """Перестать рисовать, оставив строку на экране следующему шагу deploy."""
-        self.active = False
-
-    def close(self) -> None:
-        """Вернуть терминалу обычную прокрутку и убрать строку."""
-        if not self.active:
-            return
-        self.active = False
-        try:
-            self._write(FOOTER_RESET)
-        except (OSError, ValueError):
-            pass
+def tail_lines(path: Path | None, count: int = 4, width: int = 200) -> list[str]:
+    """Последние непустые строки журнала: когда ansible-playbook упал, не начав задач."""
+    if path is None:
+        return []
+    try:
+        with open(path, "rb") as handle:
+            handle.seek(0, os.SEEK_END)
+            handle.seek(max(0, handle.tell() - 8192))
+            text = handle.read().decode("utf-8", "replace")
+    except OSError:
+        return []
+    lines = [line.strip()[:width] for line in text.splitlines() if line.strip()]
+    return lines[-count:]
 
 
 class DeployProgress:
@@ -591,10 +962,12 @@ class DeployProgress:
         self.elapsed = 0.0
         self.floor = 0
         self.runs = 0
-        # Закреплённая строка оставлена на экране до следующего шага.
-        self.footer_held = False
-        # Сколько занял каждый завершённый этап: для итоговой строки.
+        # Сколько занял каждый завершённый этап: для итоговой строки и для экрана.
         self.measured: list[tuple[str, float]] = []
+        self.took: dict[int, float] = {}
+        # Экран хода: журнал один на весь deploy, рисовальщик - на текущий шаг.
+        self.log_path: Path | None = None
+        self.painter: LivePainter | None = None
 
     def seconds(self, kind: str) -> float:
         return stage_seconds(kind, self.profile, self.baseline)
@@ -622,9 +995,6 @@ class DeployProgress:
             ENV_FLOOR: str(self.floor),
             ENV_PROFILE: str(self.profile_path or ""),
             ENV_GROUPS: ",".join(self.groups),
-            # Последний шаг плана снимает строку сам.
-            ENV_HOLD: "1" if index + 1 < len(self.stages) else "0",
-            ENV_HELD: "1" if self.footer_held else "0",
         }
 
     def end(self, seconds: float, ok: bool = True) -> None:
@@ -635,13 +1005,10 @@ class DeployProgress:
         index = self.current
         self.current = None
         if not ok:
-            self.footer_held = False
             return
         self.measured.append((self.stages[index], max(0.0, seconds)))
+        self.took[index] = max(0.0, seconds)
         self.cursor = index + 1
-        # Впереди есть шаги: строка остаётся закреплённой, её снимет последний
-        # шаг или сам установщик.
-        self.footer_held = self.cursor < len(self.stages)
         done = sum(self.seconds(item) for item in self.stages[: index + 1])
         whole = sum(self.seconds(item) for item in self.stages) + TAIL_SECONDS
         self.floor = max(self.floor, min(99, int(done * 100 / whole))) if whole > 0 else self.floor
@@ -657,6 +1024,91 @@ class DeployProgress:
                 current.append(value)
             env[name] = separator.join(current)
         return env
+
+    def run_stage(self, argv: list[str], kind: str, base_env: dict[str, str], stream) -> int | None:
+        """Выполнить шаг с экраном хода; возвращает код возврата ansible-playbook.
+
+        None - экран завести не удалось (нет места для журнала): шаг не запускался,
+        вызывающий выполняет его прежним способом. Вывод ansible-playbook идёт в
+        журнал, в терминал пишет только этот метод.
+        """
+        if self.log_path is None:
+            directory = log_directory(base_env)
+            self.log_path = new_log_file(directory) if directory is not None else None
+        if self.log_path is None:
+            return None
+        events_path = self.log_path.with_suffix(".events")
+        try:
+            descriptor = os.open(events_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            os.close(descriptor)
+        except OSError:
+            return None
+        env = self.environment(base_env, kind)
+        env.update({ENV_EVENTS: str(events_path), "ANSIBLE_NOCOLOR": "1", "ANSIBLE_FORCE_COLOR": "0"})
+        index = self.current if self.current is not None else self.cursor
+        titles = [stage_title(item) for item in self.stages]
+        view = StageView(
+            titles,
+            index,
+            [self.took.get(number) for number in range(len(titles))],
+            percent=self.floor,
+            elapsed_before=self.elapsed,
+            log_path=self.log_path,
+        )
+        ui = KalimeraUi(stream)
+        painter = self.painter = LivePainter(stream)
+
+        def screen() -> tuple[int, int]:
+            try:
+                size = os.get_terminal_size(stream.fileno())
+                return size.lines, size.columns
+            except (AttributeError, OSError, ValueError):
+                return 24, 100
+
+        code: int | None = None
+        try:
+            with open(self.log_path, "ab") as log, open(events_path, encoding="utf-8") as events:
+                log.write(f"\n=== {env[ENV_LABEL]} ===\n".encode("utf-8"))
+                log.flush()
+                process = subprocess.Popen(argv, env=env, stdout=log, stderr=subprocess.STDOUT)
+                try:
+                    while True:
+                        code = process.poll()
+                        for event in read_events(events):
+                            view.apply(event)
+                        rows, columns = screen()
+                        ui.width = max(48, min(100, columns - 1))
+                        painter.paint(view.lines(ui, rows))
+                        if code is not None:
+                            break
+                        time.sleep(VIEW_INTERVAL_SECONDS)
+                except BaseException:
+                    # Ctrl+C получает и ansible-playbook: дать ему завершиться самому.
+                    try:
+                        process.wait(timeout=15)
+                    except (subprocess.TimeoutExpired, KeyboardInterrupt):
+                        process.terminate()
+                    raise
+        finally:
+            ok = code == 0
+            self.floor = max(self.floor, view.percent)
+            try:
+                painter.paint(view.summary(ui, ok, None if ok else tail_lines(self.log_path)))
+            except (OSError, ValueError):
+                pass
+            painter.release()
+            self.painter = None
+            try:
+                events_path.unlink()
+            except OSError:
+                pass
+        return code
+
+    def release_view(self) -> None:
+        """Вернуть терминалу курсор, если установщик остановился посреди шага."""
+        painter, self.painter = self.painter, None
+        if painter is not None:
+            painter.release()
 
     def summary(self) -> str:
         """Итог: общее время работы Ansible и время каждого этапа.

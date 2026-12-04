@@ -1,5 +1,14 @@
 #!/usr/bin/env python3
-"""Безопасная цветная сводка фактического состояния узла KalimeraWG."""
+"""Сводный экран состояния сервера KalimeraWG и справочник команд по роли сервера.
+
+kalimera-status            сводный экран: серверы и пути, настройки, защита, итог внизу
+kalimera-status --login    короткий экран при входе: серверы, пути и итог
+kalimera-status --commands справочник команд этого сервера (его показывает kalimera-help)
+
+Что показано, зависит от роли сервера и от включённых функций каскада: на EXIT
+нет клиентов и DNS, без резервного EXIT нет раздела о путях. Закрытые ключи,
+пароли и токены не выводятся.
+"""
 
 from __future__ import annotations
 
@@ -7,7 +16,6 @@ import json
 import os
 import re
 import signal
-import shutil
 import subprocess
 import sys
 import textwrap
@@ -59,40 +67,193 @@ CONFIG = {
     "default_doh_server": {{ entry_dns_doh_server | default('77.88.8.8') | to_json }},
     "default_doh_tls": {{ entry_dns_doh_tls_name | default('common.dot.dns.yandex.net') | to_json }},
     "default_doh_path": {{ entry_dns_doh_path | default('/dns-query') | to_json }},
+    "release": {{ terminal_summary_release | default('') | trim | to_json }},
+    "exit_position": {{ ('standby' if ((awg_node_role | default('')) == 'exit' and (groups | default({})).get('exit', []) | length > 1 and inventory_hostname | default('') != (groups | default({})).get('exit', [''])[0]) else 'primary') | to_json }},
+    "standby_exit_host": {{ terminal_summary_standby_exit_host | default('') | to_json }},
+    "standby_exit_interface": {{ terminal_summary_standby_exit_interface | default('awg4') | to_json }},
+    "fallback_transport": {{ 'True' if (transit_tls_enabled | default(false) | bool) else 'False' }},
+    "telegram": {{ 'True' if (awg_telegram_monitor_enabled | default(false) | bool) else 'False' }},
+    "front_site": {{ 'True' if (terminal_summary_front_site | default(false) | bool) else 'False' }},
 }
 
-RESET = "\033[0m"
-BLUE = "\033[1;34m"
-CYAN = "\033[1;36m"
-GREEN = "\033[1;32m"
-YELLOW = "\033[1;33m"
-WHITE = "\033[1;37m"
-MAGENTA = "\033[1;35m"
-RED = "\033[1;31m"
-# Схема цветов: зелёный - OK, синий - информация, жёлтый - нужно действие или
-# есть несоответствие, красный - критическая ошибка, розовый - требуется
-# перезагрузка.
-DIM = "\033[2m"
+# >>> kalimera-ui: общий блок оформления вывода программ KalimeraWG.
+# Блок одинаков во всех Python-программах проекта, совпадение проверяет
+# tests/test_ui_style.py. Оформление (цвет, разделы, итоговая рамка) выводится
+# только в терминал; в файл, журнал и другим программам уходит текст без
+# управляющих символов. KALIMERA_REPORT_STYLE=fancy|plain нужен тестам. Блок
+# вставляется и в шаблоны Jinja, поэтому в нём нет двойных фигурных скобок.
+import os as _ui_os
+import shutil as _ui_shutil
+import sys as _ui_sys
+import textwrap as _ui_textwrap
+
+
+class KalimeraUi:
+    """Заголовок, разделы, строки «метка - значение», таблицы и итоговая рамка."""
+
+    RESET = "\033[0m"
+    TONES = {
+        "brand": "\033[1;35m",
+        "title": "\033[1;36m",
+        "strong": "\033[1;37m",
+        "muted": "\033[90m",
+        "OK": "\033[32m",
+        "WARN": "\033[33m",
+        "FAIL": "\033[31m",
+        "INFO": "\033[36m",
+        "UPD": "\033[36m",
+        "OFF": "\033[90m",
+        "REBOOT": "\033[35m",
+    }
+    FRAMES = {"OK": "\033[1;32m", "WARN": "\033[1;33m", "FAIL": "\033[1;31m", "INFO": "\033[1;36m"}
+    # Отметка состояния: в терминале цветная точка, без цвета - знак.
+    MARKS = {"OK": "✓", "WARN": "!", "FAIL": "✗", "INFO": "·", "UPD": "↑", "OFF": "○", "REBOOT": "!"}
+
+    def __init__(self, stream=None, fancy=None, width=None):
+        self.stream = stream if stream is not None else _ui_sys.stdout
+        if fancy is None:
+            style = _ui_os.environ.get("KALIMERA_REPORT_STYLE", "auto")
+            if style in ("fancy", "plain"):
+                fancy = style == "fancy"
+            else:
+                try:
+                    terminal = self.stream.isatty()
+                except (AttributeError, ValueError):
+                    terminal = False
+                fancy = (
+                    terminal
+                    and not _ui_os.environ.get("NO_COLOR")
+                    and _ui_os.environ.get("TERM", "dumb") != "dumb"
+                )
+        self.fancy = bool(fancy)
+        if width is None:
+            width = _ui_shutil.get_terminal_size((100, 24)).columns - 1
+        self.width = max(48, min(100, int(width)))
+
+    def paint(self, text, tone):
+        code = self.TONES.get(tone, "") if self.fancy else ""
+        return f"{code}{text}{self.RESET}" if code else str(text)
+
+    @staticmethod
+    def fit(text, width):
+        """Обрезать строку до ширины: длинное значение не должно ломать вёрстку."""
+        text = str(text)
+        if width <= 0:
+            return ""
+        return text if len(text) <= width else text[: max(0, width - 1)] + "…"
+
+    def mark(self, status):
+        if status not in self.MARKS:
+            return ""
+        if not self.fancy:
+            return self.MARKS[status]
+        sign = "○" if status == "OFF" else "↑" if status == "UPD" else "●"
+        return self.paint(sign, status)
+
+    def header(self, title, right=""):
+        """Первая строка программы: название проекта, что показано и где."""
+        title = self.fit(title, self.width - 13)
+        gap = self.width - 13 - len(title) - len(right)
+        line = self.paint("KalimeraWG", "brand") + self.paint(" · ", "muted") + self.paint(title, "strong")
+        if right and gap >= 2:
+            line += " " * gap + self.paint(right, "muted")
+        return [line, self.paint("━" * self.width, "muted")]
+
+    def section(self, title, note="", tone="muted"):
+        """Заголовок раздела: пустая строка, название и линия до правого края."""
+        title = self.fit(title, self.width - 5)
+        note = self.fit(note, max(0, self.width - len(title) - 8))
+        tail = f" {note}" if note else ""
+        fill = max(2, self.width - len(title) - len(tail) - 3)
+        line = self.paint("▌ ", "brand") + self.paint(title, "title") + " " + self.paint("─" * fill, "muted")
+        if note:
+            line += " " + self.paint(note, tone)
+        return ["", line]
+
+    def rows(self, items, label_width=None):
+        """Строки «метка - значение». items: (метка, значение[, состояние])."""
+        items = [(tuple(item) + ("", ""))[:3] for item in items]
+        if label_width is None:
+            label_width = min(24, max((len(str(item[0])) for item in items), default=0))
+        lines = []
+        for label, value, status in items:
+            sign = self.mark(status)
+            lead = 2 if sign else 0
+            width = max(16, self.width - label_width - 4 - lead)
+            chunks = _ui_textwrap.wrap(str(value), width=width, break_on_hyphens=False) or [""]
+            for index, chunk in enumerate(chunks):
+                name = self.fit(label, label_width) if index == 0 else ""
+                prefix = (sign + " ") if sign and index == 0 else " " * lead
+                text = self.paint(chunk, status) if status in ("WARN", "FAIL", "REBOOT", "OFF") else chunk
+                lines.append("  " + self.paint(name.ljust(label_width), "muted") + "  " + prefix + text)
+        return lines
+
+    def table(self, headers, rows):
+        """Таблица без рамок. Ячейка - текст или пара (текст, состояние)."""
+        cells = [[cell if isinstance(cell, tuple) else (cell, "") for cell in row] for row in rows]
+        widths = [len(str(head)) for head in headers]
+        for row in cells:
+            for index, (text, _status) in enumerate(row):
+                widths[index] = max(widths[index], len(str(text)))
+        over = sum(widths) + 2 * (len(widths) - 1) + 2 - self.width
+        while over > 0 and max(widths) > 6:
+            # Ужимается самый широкий столбец: остальные остаются читаемыми.
+            index = widths.index(max(widths))
+            cut = min(over, widths[index] - 6)
+            widths[index] -= cut
+            over -= cut
+        head = "  ".join(self.fit(head, size).ljust(size) for head, size in zip(headers, widths))
+        lines = ["  " + self.paint(head.rstrip(), "muted")]
+        for row in cells:
+            parts = []
+            for (text, status), size in zip(row, widths):
+                shown = self.fit(text, size).ljust(size)
+                parts.append(self.paint(shown, status) if status else shown)
+            lines.append("  " + "  ".join(parts))
+        return lines
+
+    def box(self, status, title, lines=()):
+        """Итоговая рамка цветом состояния. Строка None - разделитель."""
+        code = self.FRAMES.get(status, self.FRAMES["INFO"]) if self.fancy else ""
+        reset = self.RESET if code else ""
+        inner = self.width - 4
+        rule = "─" * (self.width - 2)
+        result = [f"{code}┌{rule}┐{reset}"]
+        for chunk in _ui_textwrap.wrap(f"{status}  {title}", width=inner) or [""]:
+            result.append(f"{code}│ {chunk.ljust(inner)} │{reset}")
+        if lines:
+            result.append(f"{code}├{rule}┤{reset}")
+        for line in lines:
+            if line is None:
+                result.append(f"{code}├{rule}┤{reset}")
+                continue
+            text, tone = line if isinstance(line, tuple) else (line, "")
+            indent = " " * (len(text) - len(text.lstrip(" ")))
+            chunks = _ui_textwrap.wrap(
+                text, width=inner, subsequent_indent=indent + "  ", break_on_hyphens=False
+            ) or [""]
+            for chunk in chunks:
+                body = self.paint(chunk.ljust(inner), tone) if tone else chunk.ljust(inner)
+                result.append(f"{code}│{reset} {body} {code}│{reset}")
+        result.append(f"{code}└{rule}┘{reset}")
+        return result
+
+    def bar(self, percent, width):
+        filled = max(0, min(width, int(round(percent * width / 100))))
+        return self.paint("█" * filled, "brand") + self.paint("░" * (width - filled), "muted")
+
+    def hint(self, text):
+        return ["  " + self.paint("→ " + str(text), "muted")]
+
+    def out(self, lines):
+        for line in lines:
+            print(line, file=self.stream)
+# <<< kalimera-ui
+
 BOOT_GRACE_SECONDS = 120
 STARTUP_WAIT_SECONDS = 10
-TABLE_MAX_WIDTH = 118
-STATUS_LABEL_WIDTH = 22
-COMMAND_LABEL_WIDTH = 46
-
-
-def colour_enabled() -> bool:
-    return (
-        sys.stdout.isatty()
-        and not os.environ.get("NO_COLOR")
-        and os.environ.get("TERM", "dumb") != "dumb"
-    )
-
-
-USE_COLOUR = colour_enabled()
-
-
-def paint(value: str, colour: str) -> str:
-    return f"{colour}{value}{RESET}" if USE_COLOUR else value
+LABEL_WIDTH = 20
+ROLE = CONFIG["role"]
 
 
 def run(argv: list[str], timeout: int = 5) -> subprocess.CompletedProcess[str] | None:
@@ -347,160 +508,6 @@ def proxy_route() -> tuple[str, str]:
     return f"VPN-клиент → ENTRY → Интернет ({reason})", "RU DoH настроен, прокси сейчас неактивен"
 
 
-def wrap_cell(value: str, width: int) -> list[str]:
-    """Переносит ячейку, не позволяя длинному значению сломать рамку."""
-    return textwrap.wrap(
-        value,
-        width=width,
-        replace_whitespace=True,
-        drop_whitespace=True,
-        break_long_words=True,
-        break_on_hyphens=False,
-    ) or [""]
-
-
-def panel(
-    title: str,
-    rows: list[tuple[str, str, str]],
-    *,
-    preferred_label_width: int = STATUS_LABEL_WIDTH,
-) -> None:
-    terminal_width = shutil.get_terminal_size((100, 24)).columns
-    width = max(24, min(TABLE_MAX_WIDTH, terminal_width - 2))
-    usable_width = width - 7
-    minimum_value_width = min(20, max(8, usable_width // 2))
-    label_width = min(
-        preferred_label_width,
-        max(8, usable_width - minimum_value_width),
-    )
-    value_width = usable_width - label_width
-
-    top = "┌" + "─" * (width - 2) + "┐"
-    print(paint(top, BLUE))
-    title_width = width - 4
-    for title_line in wrap_cell(title, title_width):
-        print(
-            paint("│ ", BLUE)
-            + paint(f"{title_line:<{title_width}}", CYAN)
-            + paint(" │", BLUE)
-        )
-    print(
-        paint("├" + "─" * (label_width + 2), BLUE)
-        + paint("┬", BLUE)
-        + paint("─" * (value_width + 2) + "┤", BLUE)
-    )
-    for label, value, level in rows:
-        prefix = (
-            "✓ " if level == "OK"
-            else "✗ " if level == "FAIL"
-            else "! " if level in {"WARN", "REBOOT"}
-            else "↑ " if level == "UPD"
-            else ""
-        )
-        label_lines = wrap_cell(label, label_width)
-        value_lines = wrap_cell(prefix + value, value_width)
-        line_count = max(len(label_lines), len(value_lines))
-        for index in range(line_count):
-            label_part = label_lines[index] if index < len(label_lines) else ""
-            value_part = value_lines[index] if index < len(value_lines) else ""
-            label_text = f"{label_part:<{label_width}}"
-            value_text = f"{value_part:<{value_width}}"
-            value_colour = (
-                GREEN if level == "OK"
-                else RED if level == "FAIL"
-                else YELLOW if level in {"WARN", "UPD", "NOTE"}
-                else MAGENTA if level == "REBOOT"
-                else BLUE
-            )
-            print(
-                paint("│ ", BLUE)
-                + paint(label_text, CYAN)
-                + paint(" │ ", BLUE)
-                + paint(value_text, value_colour)
-                + paint(" │", BLUE)
-            )
-    print(
-        paint("└" + "─" * (label_width + 2), BLUE)
-        + paint("┴", BLUE)
-        + paint("─" * (value_width + 2) + "┘", BLUE)
-    )
-
-
-UPDATES_STATE = Path("/run/kalimera-updates/state")
-UPDATE_LABELS = {"kernel": "Ядро", "amneziawg": "AmneziaWG", "xray": "Xray-core"}
-
-
-def updates_panel() -> None:
-    """Показать доступные обновления, если последняя проверка их нашла.
-
-    Это уведомление, а не предупреждение: панель появляется только при
-    наличии строк UPD и подсказывает команду, которая применит обновление.
-    """
-    try:
-        lines = UPDATES_STATE.read_text(encoding="utf-8").splitlines()
-    except OSError:
-        return
-    rows: list[tuple[str, str, str]] = []
-    for line in lines:
-        fields = line.split("\t")
-        if len(fields) < 3 or fields[0] != "UPD":
-            continue
-        label = UPDATE_LABELS.get(fields[1], fields[1])
-        rows.append((label, fields[2], "UPD"))
-        if len(fields) > 3 and fields[3]:
-            rows.append(("", "→ " + fields[3], "NOTE"))
-    if rows:
-        panel("ДОСТУПНЫ ОБНОВЛЕНИЯ · kalimera-updates", rows)
-
-
-def reboot_required_panel() -> None:
-    """Показать строку о перезагрузке в общем стиле панелей, если она требуется.
-
-    Строка выводится последней в меню входа на том же месте, где было бы
-    требование о перезагрузке. Рамка и выравнивание берутся из panel(), поэтому
-    правый край совпадает с остальными блоками; розовым окрашивается только
-    значение статуса, а при отсутствии перезагрузки статус зелёный.
-    """
-    if not Path("/var/run/reboot-required").exists():
-        panel(
-            "ПЕРЕЗАГРУЗКА",
-            [("Статус", "перезагрузка не требуется", "OK")],
-            preferred_label_width=COMMAND_LABEL_WIDTH,
-        )
-        return
-    # На ENTRY автоматику выключает команда cascade-reboot auto off и останавливает
-    # неудавшаяся перезагрузка: тогда сводка не должна обещать, что перезагрузка
-    # выполнится сама. На остальных серверах этих отметок нет.
-    automation_stopped = any(
-        Path(mark).exists()
-        for mark in (
-            "/var/lib/kalimera/cascade-reboot/auto-off",
-            "/var/lib/kalimera/cascade-reboot/auto-blocked",
-        )
-    )
-    if CONFIG.get("auto_reboot") and not automation_stopped:
-        # Перезагрузку выполнит автоматика в еженедельное окно: это не тревога, и
-        # уведомление в Telegram при каждом входе здесь было бы шумом.
-        panel(
-            "ПЕРЕЗАГРУЗКА",
-            [
-                ("Статус", "требуется после обновления; выполнится автоматически в еженедельное окно", "INFO"),
-                ("Команда", "на ENTRY: cascade-reboot status · сейчас: cascade-reboot --yes", "INFO"),
-            ],
-            preferred_label_width=COMMAND_LABEL_WIDTH,
-        )
-        return
-    panel(
-        "ТРЕБУЕТСЯ ПЕРЕЗАГРУЗКА",
-        [
-            ("Статус", "обновления системы требуют перезагрузки сервера", "REBOOT"),
-            ("Команда", "на ENTRY: cascade-reboot --yes (серверы по очереди с проверкой)", "INFO"),
-        ],
-        preferred_label_width=COMMAND_LABEL_WIDTH,
-    )
-    send_telegram_reboot_notification()
-
-
 REBOOT_NOTICE_MARK = Path("/run/kalimera-reboot-notified")
 TELEGRAM_NOTIFIER = "/usr/local/sbin/awg-telegram-monitor"
 
@@ -539,364 +546,619 @@ def send_telegram_reboot_notification() -> None:
         pass
 
 
-def command_panels() -> None:
-    panel(
-        "СОСТОЯНИЕ И ОБСЛУЖИВАНИЕ",
-        [
-            ("kalimera-status", "текущие подключения, DNS, MTU и защита", "INFO"),
-            ("kalimera-test", "полная проверка с учётом роли текущего сервера", "INFO"),
-            ("awg-health --strict", "строгая проверка AWG, маршрутов, DNS и UFW", "INFO"),
-            ("server-audit", "AWG, диск, systemd, UFW и Fail2Ban", "INFO"),
-            ("self-heal status|run|on|off", "самовосстановление: что исправлено само и что нет", "INFO"),
-            ("maintenance", "проверка обновлений и восстановление готовности DKMS", "INFO"),
-            ("update-all", "обновления ОС и подготовка DKMS", "INFO"),
-            ("kalimera-updates", "проверить и показать обновления ядра, AmneziaWG и Xray", "INFO"),
-            ("kalimera-updates install kernel", "новое ядро; перезагрузка вручную", "INFO"),
-            (
-                "kalimera-deploy --resume --update-amneziawg",
-                "пакеты AmneziaWG на ENTRY и EXIT, клиенты не меняются",
-                "INFO",
-            ),
-            (
-                "kalimera-deploy --resume --update-xray",
-                "последний стабильный Xray на FRONT с откатом",
-                "INFO",
-            ),
-            (
-                "kalimera-deploy --resume --update-sing-box",
-                "версия sing-box этого выпуска на ENTRY и EXIT с откатом",
-                "INFO",
-            ),
-            (
-                "./deploy --resume --update-components",
-                "все компоненты и новые профили; клиентов выпустить заново",
-                "INFO",
-            ),
-        ],
-        preferred_label_width=COMMAND_LABEL_WIDTH,
+UPDATES_STATE = Path("/run/kalimera-updates/state")
+UPDATE_LABELS = {"kernel": "ядро", "amneziawg": "AmneziaWG", "xray": "Xray-core", "sing-box": "sing-box"}
+LEVELS = {"OK": 0, "INFO": 0, "UPD": 0, "OFF": 0, "": 0, "REBOOT": 1, "WARN": 1, "FAIL": 2}
+
+
+def format_span(seconds: float) -> str:
+    seconds = max(0, int(seconds))
+    if seconds < 5400:
+        return f"{max(1, seconds // 60)} мин"
+    if seconds < 172800:
+        return f"{seconds // 3600} ч"
+    return f"{seconds // 86400} дн"
+
+
+def updates_rows() -> list[tuple[str, str]]:
+    """Итог последней проверки обновлений: что доступно и какой командой поставить.
+
+    Это сведение, а не предупреждение: найденное обновление итог не ухудшает.
+    """
+    try:
+        lines = UPDATES_STATE.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return [("INFO", "ещё не проверялись после загрузки: kalimera-updates")]
+    rows: list[tuple[str, str]] = []
+    for line in lines:
+        fields = line.split("\t")
+        if len(fields) < 3 or fields[0] != "UPD":
+            continue
+        text = fields[2]
+        if len(fields) > 3 and fields[3]:
+            text += " → " + fields[3]
+        rows.append(("UPD", text))
+    return rows or [("OK", "всё актуально")]
+
+
+def reboot_row() -> tuple[str, str]:
+    """Нужна ли перезагрузка и выполнит ли её автоматика."""
+    if not Path("/var/run/reboot-required").exists():
+        return "OK", "перезагрузка не требуется"
+    # На ENTRY автоматику выключает команда cascade-reboot auto off и останавливает
+    # неудавшаяся перезагрузка: тогда экран не должен обещать, что перезагрузка
+    # выполнится сама. На остальных серверах этих отметок нет.
+    automation_stopped = any(
+        Path(mark).exists()
+        for mark in (
+            "/var/lib/kalimera/cascade-reboot/auto-off",
+            "/var/lib/kalimera/cascade-reboot/auto-blocked",
+        )
     )
-    if CONFIG["role"] == "entry":
-        panel(
-            "КАСКАД: ПРОВЕРКА И ОБСЛУЖИВАНИЕ",
-            [
-                ("cascade-check", "полная проверка всего каскада; итог OK / WARN / FAIL", "INFO"),
-                ("cascade-reboot", "порядок перезагрузки и проверка без перезагрузки", "INFO"),
-                ("cascade-reboot --yes", "перезагрузить FRONT, EXIT и ENTRY по очереди", "INFO"),
-                ("cascade-reboot --yes --force", "то же, но продолжать несмотря на ошибки проверки", "INFO"),
-                ("cascade-reboot status", "автоматическая перезагрузка: состояние, окно, итог проверки", "INFO"),
-                ("cascade-reboot auto on|off", "включить автоматику (и снять остановку) или выключить", "INFO"),
-                ("maintenance-time ЧЧ:ММ ЗОНА", "время ночного обслуживания, например 02:20 Asia/Manila", "INFO"),
-                ("maintenance-time show", "текущее время ночного обслуживания", "INFO"),
-                ("controller-backup", "копия состояния контроллера на EXIT и FRONT", "INFO"),
-                ("controller-backup key", "ключ восстановления: сохранить вне серверов", "INFO"),
-            ],
-            preferred_label_width=COMMAND_LABEL_WIDTH,
+    if CONFIG.get("auto_reboot") and not automation_stopped:
+        # Перезагрузку выполнит автоматика в еженедельное окно: это не тревога, и
+        # уведомление в Telegram при каждом входе здесь было бы шумом.
+        return "INFO", (
+            "требуется после обновления; выполнится автоматически в еженедельное окно "
+            "(на ENTRY: cascade-reboot status · сейчас: cascade-reboot --yes)"
         )
-        panel(
-            "VPN-КЛИЕНТЫ",
-            [
-                ("vpn-user list", "пользователи и последний handshake", "INFO"),
-                ("vpn-user ИМЯ ПРОФИЛЬ", "создать performance, balanced, masking, mobile/AWG3+ или old", "INFO"),
-                ("vpn-user export ИМЯ", "показать защищённый конфиг для копирования", "INFO"),
-                ("vpn-user delete ИМЯ", "отозвать peer и удалить рабочий конфиг", "INFO"),
-                ("awg-mobile status", "состояние mobile/AWG3+ на UDP/8443", "INFO"),
-                ("awg-old status", "состояние legacy-интерфейса", "INFO"),
-            ],
-            preferred_label_width=COMMAND_LABEL_WIDTH,
-        )
-        panel(
-            "DNS И ДОМЕННЫЕ ПОЛИТИКИ",
-            [
-                ("dns-status", "активные DoT/DoH, источники и тесты DNS", "INFO"),
-                ("dot-switch status", "просмотр или смена основного DNS-over-TLS", "INFO"),
-                ("doh-switch status", "просмотр или смена RU DNS-over-HTTPS", "INFO"),
-                ("ru-domain list", "домены российского маршрута", "INFO"),
-                ("se-domain list", "домены принудительного маршрута через EXIT", "INFO"),
-                ("entry-domain list", "домены прямого выхода через ENTRY", "INFO"),
-            ],
-            preferred_label_width=COMMAND_LABEL_WIDTH,
-        )
-        panel(
-            "RU-ПРОКСИ И МАРШРУТИЗАЦИЯ",
-            [
-                ("ru-proxy status|on|off", "состояние и переключение SOCKS5/fail-open", "INFO"),
-                ("ru-proxy-set", "замена SOCKS5 с проверкой и автоматическим откатом", "INFO"),
-                ("ru-direct-ports list", "TCP-порты RU, обходящие SOCKS5", "INFO"),
-                ("proxy-domain list", "домены, которые идут через RU-прокси", "INFO"),
-                ("proxy-address list", "адреса и сети, которые идут через RU-прокси", "INFO"),
-            ],
-            preferred_label_width=COMMAND_LABEL_WIDTH,
-        )
-        if CONFIG["standby_exit"]:
-            panel(
-                "РЕЗЕРВНЫЙ EXIT",
-                [
-                    ("exit-path status", "через какой EXIT идёт трафик и состояние обоих туннелей", "INFO"),
-                    ("exit-path drill", "учебное переключение на резервный EXIT на 5 минут", "INFO"),
-                    ("exit-path use standby|primary", "закрепить путь на время работ с сервером", "INFO"),
-                    ("exit-path auto", "вернуть автоматический выбор пути", "INFO"),
-                ],
-                preferred_label_width=COMMAND_LABEL_WIDTH,
-            )
-        if CONFIG["front_present"]:
-            panel(
-                "УПРАВЛЕНИЕ FRONT",
-                [
-                    ("kalimera-deploy --resume --replace-front", "подготовить новый FRONT с сохранением прежнего", "INFO"),
-                    ("kalimera-deploy --resume --commit-front-replacement", "подтвердить проверенную замену", "INFO"),
-                    ("kalimera-deploy --resume --rollback-front-replacement", "вернуть прежний FRONT до commit", "INFO"),
-                ],
-                preferred_label_width=COMMAND_LABEL_WIDTH,
-            )
-    elif CONFIG["role"] == "front":
-        panel(
-            "VLESS-ПОЛЬЗОВАТЕЛИ",
-            [
-                ("vless-user list", "пользователи и режим direct или CDN", "INFO"),
-                ("vless-user create ИМЯ [direct|cdn]", "создать пользователя и показать JSON", "INFO"),
-                ("vless-user export ИМЯ", "повторно показать JSON для импорта", "INFO"),
-                ("vless-user delete ИМЯ --yes", "отозвать пользователя с безопасным откатом", "INFO"),
-            ],
-            preferred_label_width=COMMAND_LABEL_WIDTH,
-        )
-        panel(
-            "ОДИН ПРОФИЛЬ НА НЕСКОЛЬКО КАСКАДОВ (АВТОПЕРЕКЛЮЧЕНИЕ)",
-            [
-                ("vless-user export ИМЯ", "1. на FRONT каждого резервного каскада: скопировать JSON целиком", "INFO"),
-                ("nano r1.json", "2. здесь: вставить JSON и сохранить; для следующих - r2.json и т.д.", "INFO"),
-                ("vless-user auto ИМЯ r1.json [r2.json ...]", "3. профиль: этот FRONT - основной, резервы по порядку файлов, до 5", "INFO"),
-                ("rm r1.json r2.json", "4. удалить файлы: в них ключи резервных каскадов", "INFO"),
-                ("Happ для iOS", "выключите No Limit Mode, иначе резерв не включится", "INFO"),
-            ],
-            preferred_label_width=COMMAND_LABEL_WIDTH,
-        )
-    panel(
-        "БЕЗОПАСНОСТЬ И УВЕДОМЛЕНИЯ",
-        [
-            ("fail2ban-client status sshd", "состояние защиты SSH", "INFO"),
-            ("f2b-reset status|IP|--all", "просмотр или явное снятие блокировок", "INFO"),
-            ("ssh-key-audit status", "fingerprint посторонних ключей root и безопасное удаление", "INFO"),
-            ("telegram-test", "безопасная проверка доставки Telegram", "INFO"),
-            ("КОМАНДА --help", "точный синтаксис выбранной команды", "INFO"),
-        ],
-        preferred_label_width=COMMAND_LABEL_WIDTH,
-    )
+    send_telegram_reboot_notification()
+    return "REBOOT", "требуется перезагрузка; на ENTRY: cascade-reboot --yes (серверы по очереди с проверкой)"
 
 
-def main() -> int:
-    with_commands = False
-    if len(sys.argv) > 1:
-        if len(sys.argv) == 2 and sys.argv[1] in {"-h", "--help"}:
-            print("Использование: kalimera-status [--with-commands]")
-            return 0
-        if len(sys.argv) == 2 and sys.argv[1] == "--with-commands":
-            with_commands = True
-        else:
-            print("Использование: kalimera-status [--with-commands]", file=sys.stderr)
-            return 2
+def self_heal_row() -> tuple[str, str] | None:
+    """Итог самовосстановления за неделю: та же строка, что получает cascade-check."""
+    result = run(["/usr/local/sbin/self-heal", "report"], timeout=6)
+    if result is None or result.returncode != 0 or not result.stdout.strip():
+        return None
+    fields = result.stdout.strip().splitlines()[0].split("\x1f")
+    level = fields[0] if fields[0] in LEVELS else "INFO"
+    text = fields[1].removeprefix("самовосстановление: ").removeprefix("самовосстановление ")
+    if level != "OK" and len(fields) > 2 and fields[2]:
+        text += ": " + fields[2]
+    return level, text
 
-    role = CONFIG["role"].upper()
-    panel(
-        f"KALIMERAWG · ТЕКУЩАЯ КОНФИГУРАЦИЯ · {role} СЕРВЕР",
-        [
-            ("Состояние", "адреса, режимы и MTU считываются из установленной системы", "OK"),
-            ("Безопасность", "закрытые ключи, PSK, пароли и токены не выводятся", "INFO"),
-        ],
-    )
 
-    in_boot_grace = boot_uptime() < BOOT_GRACE_SECONDS
-    if CONFIG["role"] == "front":
-        direct_text = (
-            f"{CONFIG['front_origin_domain']}:443/TCP"
-            if CONFIG["front_direct_enabled"]
-            else "не включён"
+def exit_paths() -> dict | None:
+    """Состояние путей до EXIT от переключателя: только ENTRY с резервным EXIT."""
+    if ROLE != "entry" or not CONFIG["standby_exit"]:
+        return None
+    result = run(["/usr/local/sbin/exit-path", "status", "--json"], timeout=6)
+    if result is None or result.returncode != 0:
+        return None
+    try:
+        state = json.loads(result.stdout)["state"]
+        return state if isinstance(state.get("paths"), dict) else None
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return None
+
+
+def path_state(state: dict, name: str) -> tuple[str, str]:
+    """Состояние одного пути до EXIT словами переключателя путей."""
+    entry = state["paths"].get(name) or {}
+    active = state.get("active") == name
+    delay = f" · задержка {int(entry['rtt_ms'])} мс" if entry.get("rtt_ms") is not None else ""
+    spare = " · запасной транспорт внутри TLS" if entry.get("transport") == "tls" else ""
+    if entry.get("cold"):
+        checked = "" if int(entry.get("fail") or 0) == 0 else " · на последней проверке не отвечал"
+        return ("WARN" if checked else "OFF"), "холодный резерв, туннель закрыт" + checked
+    if entry.get("reached") is None:
+        return "WARN", "ещё не проверялся"
+    if int(entry.get("fail") or 0) > 0:
+        return ("FAIL" if active else "WARN"), "НЕ ОТВЕЧАЕТ" + spare
+    return "OK", ("несёт трафик" if active else "отвечает, в резерве") + delay + spare
+
+
+def transit_state(in_boot_grace: bool) -> tuple[str, str]:
+    """Состояние туннеля ENTRY-EXIT на этом сервере по интерфейсу и рукопожатию."""
+    local_transit = CONFIG["entry_transit_interface"] if ROLE == "entry" else CONFIG["exit_transit_interface"]
+    transit_ready = wait_for_transit_startup(local_transit, in_boot_grace)
+    transit_active = interface_mtu(local_transit) is not None
+    if transit_ready:
+        return "OK", "активен; handshake подтверждён"
+    if in_boot_grace:
+        return "WARN", "инициализация после загрузки"
+    if transit_active and transit_rests(local_transit):
+        return "OFF", "интерфейс активен; холодный резерв: туннель закрыт между проверками"
+    if transit_active:
+        return "FAIL", "интерфейс активен; свежий handshake не подтверждён"
+    return "FAIL", "не обнаружен"
+
+
+def cascade_rows(in_boot_grace: bool) -> list[tuple[str, str, str]]:
+    """Серверы каскада и пути между ними, как их видит этот сервер."""
+    uptime = f"работает {format_span(boot_uptime())}"
+    if ROLE == "front":
+        direct = (
+            f"{CONFIG['front_origin_domain']}:443/TCP" if CONFIG["front_direct_enabled"] else "не включён"
         )
-        cdn_text = (
+        cdn = (
             f"{CONFIG['front_cdn_domain']}:443/TCP; состояние {CONFIG['front_cdn_state']}"
             if CONFIG["front_cdn_enabled"]
             else "не используется"
         )
-        panel(
-            "ПОДКЛЮЧЕНИЯ FRONT",
-            [
-                ("SSH FRONT", f"{CONFIG['front_user']}@{CONFIG['front_host']}:{CONFIG['front_ssh_port']}", "INFO"),
-                ("Прямой вход", direct_text, "OK" if CONFIG["front_direct_enabled"] else "INFO"),
-                ("Вход через CDN", cdn_text, "OK" if CONFIG["front_cdn_enabled"] else "INFO"),
-                ("Backend ENTRY", f"{CONFIG['entry_host']}:{CONFIG['front_backend_port']}/TCP · VLESS REALITY", "INFO"),
-                ("VLESS-пользователи", str(vless_user_count()), "OK" if vless_user_count() > 0 else "FAIL"),
-            ],
-        )
-        panel(
-            "СХЕМА FRONT",
-            [
-                ("Клиент", "VLESS XHTTP с TLS → FRONT", "INFO"),
-                ("Внутренний канал", "FRONT → отдельный VLESS REALITY backend ENTRY", "INFO"),
-                ("Основной маршрут", "ENTRY → EXIT → Интернет", "INFO"),
-                ("RU-маршрут", "ENTRY → SOCKS5/TUN или fail-open → Интернет", "INFO"),
-            ],
-        )
+        users = vless_user_count()
+        return [
+            ("FRONT · этот сервер", f"{CONFIG['front_user']}@{CONFIG['front_host']}:{CONFIG['front_ssh_port']} · {uptime}", "OK"),
+            ("Прямой вход", direct, "OK" if CONFIG["front_direct_enabled"] else "OFF"),
+            ("Вход через CDN", cdn, "OK" if CONFIG["front_cdn_enabled"] else "OFF"),
+            ("ENTRY", f"{CONFIG['entry_host']}:{CONFIG['front_backend_port']}/TCP · служебный VLESS REALITY", "INFO"),
+            ("VLESS-пользователи", str(users), "OK" if users > 0 else "FAIL"),
+        ]
+    rows: list[tuple[str, str, str]] = []
+    if ROLE == "entry":
+        rows.append(("ENTRY · этот сервер", f"{CONFIG['entry_user']}@{CONFIG['entry_host']}:{CONFIG['entry_ssh_port']} · {uptime}", "OK"))
+        state = exit_paths()
+        exit_address = f"{CONFIG['exit_host']}:{CONFIG['exit_transit_port']} · {CONFIG['transit_engine']}"
+        if state is not None:
+            level, text = path_state(state, "primary")
+            rows.append(("EXIT основной", f"{exit_address} · {text}", level))
+            level, text = path_state(state, "standby")
+            standby = " · ".join(filter(None, [CONFIG["standby_exit_host"], CONFIG["standby_exit_interface"]]))
+            rows.append(("EXIT резервный", f"{standby} · {text}", level))
+        else:
+            level, text = transit_state(in_boot_grace)
+            rows.append(("Канал ENTRY–EXIT", f"{exit_address}; {text}", level))
+            if CONFIG["standby_exit"]:
+                rows.append(("EXIT резервный", "состояние путей: exit-path status", "INFO"))
+        if CONFIG["front_present"]:
+            backend = service_active("kalimera-front-backend.service")
+            rows.append((
+                "FRONT",
+                f"{CONFIG['front_origin_domain'] or CONFIG['front_host']} · приём от FRONT на ENTRY "
+                + ("активен" if backend else "НЕ АКТИВЕН"),
+                "OK" if backend else "FAIL",
+            ))
+            if CONFIG["front_cdn_enabled"]:
+                rows.append(("CDN", f"{CONFIG['front_cdn_domain']} · состояние {CONFIG['front_cdn_state']}", "INFO"))
+        return rows
+    position = "резервный" if CONFIG["exit_position"] == "standby" else "основной"
+    level, text = transit_state(in_boot_grace)
+    return [
+        ("EXIT · этот сервер", f"{position} · {uptime}", "OK"),
+        ("Канал ENTRY–EXIT", f"от {CONFIG['entry_host']} · {CONFIG['transit_engine']}; {text}", level),
+        ("SSH ENTRY", f"{CONFIG['entry_user']}@{CONFIG['entry_host']}:{CONFIG['entry_ssh_port']}", "INFO"),
+    ]
 
-        ufw_active = run(["ufw", "status"], timeout=4)
-        ufw_ok = ufw_active is not None and "Status: active" in ufw_active.stdout
-        fail2ban_ok = service_active("fail2ban.service")
-        ssh_ok = ssh_key_only()
-        no_logs_ok = no_logs_baseline()
-        audit_level, audit_text = audit_state(in_boot_grace)
-        panel(
-            "ЗАЩИТА FRONT",
-            [
-                ("UFW FRONT", f"TCP/{CONFIG['front_ssh_port']} SSH; TCP/80 ACME; TCP/443 VLESS", "INFO"),
-                ("Локальный UFW", "активен" if ufw_ok else "неактивен или недоступен", "OK" if ufw_ok else "FAIL"),
-                ("Доступ SSH", "только по публичному ключу" if ssh_ok else "политика key-only не подтверждена", "OK" if ssh_ok else "WARN"),
-                ("Fail2Ban", "активен" if fail2ban_ok else "неактивен", "OK" if fail2ban_ok else "FAIL"),
-                ("No-logs", "активность не сохраняется на диск" if no_logs_ok else "политика не подтверждена", "OK" if no_logs_ok else "FAIL"),
-                ("Полная проверка", audit_text, audit_level),
-            ],
-        )
-        updates_panel()
-        if with_commands:
-            command_panels()
-        reboot_required_panel()
-        return 0
 
+def client_rows() -> list[tuple[str, str, str]]:
+    """Входы для клиентов: только ENTRY."""
     old_active = service_active(f"awg-quick@{CONFIG['legacy_interface']}.service")
     mobile_active = service_active(CONFIG["mobile_service"])
-    if CONFIG["role"] == "entry":
-        old_text = state_word(old_active, CONFIG["legacy_available"])
-        mobile_text = f"AWG 3.1, полный профиль; {state_word(mobile_active, CONFIG['mobile_available'])}"
-        old_level = "OK" if old_active else "INFO"
-        mobile_level = "OK" if mobile_active else "INFO"
-    else:
-        old_text = (
-            "предусмотрен; фактическое состояние проверяется на ENTRY"
-            if CONFIG["legacy_available"]
-            else "не предусмотрен текущей конфигурацией"
-        )
-        mobile_text = (
-            "mobile/AWG3+ предусмотрен; фактическое состояние проверяется на ENTRY"
-            if CONFIG["mobile_available"]
-            else "не предусмотрен текущей конфигурацией"
-        )
-        old_level = "INFO"
-        mobile_level = "INFO"
-    local_transit = (
-        CONFIG["entry_transit_interface"]
-        if CONFIG["role"] == "entry"
-        else CONFIG["exit_transit_interface"]
-    )
-    transit_ready = wait_for_transit_startup(local_transit, in_boot_grace)
-    transit_active = interface_mtu(local_transit) is not None
-    if transit_ready:
-        transit_text = "активен; handshake подтверждён"
-        transit_level = "OK"
-    elif in_boot_grace:
-        transit_text = "инициализация после загрузки"
-        transit_level = "WARN"
-    elif transit_active and transit_rests(local_transit):
-        transit_text = "интерфейс активен; холодный резерв: туннель закрыт между проверками"
-        transit_level = "INFO"
-    elif transit_active:
-        transit_text = "интерфейс активен; свежий handshake не подтверждён"
-        transit_level = "FAIL"
-    else:
-        transit_text = "не обнаружен"
-        transit_level = "FAIL"
+    rows = [("Основной профиль", f"{CONFIG['entry_host']}:{CONFIG['client_port']}/UDP · AmneziaWG", "INFO")]
+    if CONFIG["mobile_available"]:
+        rows.append((
+            "mobile/AWG3+",
+            f"{CONFIG['entry_host']}:{CONFIG['mobile_port']}/UDP · AWG 3.1, полный профиль; {state_word(mobile_active)}",
+            "OK" if mobile_active else "OFF",
+        ))
+    if CONFIG["legacy_available"]:
+        rows.append((
+            "old (KeeneticOS)",
+            f"{CONFIG['entry_host']}:{CONFIG['legacy_port']}/UDP; {state_word(old_active)}",
+            "OK" if old_active else "OFF",
+        ))
+    if CONFIG["front_present"]:
+        rows.append(("VLESS", "через FRONT; пользователи: vless-user на FRONT", "INFO"))
+    return rows
 
-    panel(
-        "ПОДКЛЮЧЕНИЯ",
-        [
-            ("SSH ENTRY", f"{CONFIG['entry_user']}@{CONFIG['entry_host']}:{CONFIG['entry_ssh_port']}", "INFO"),
-            ("SSH EXIT", f"{CONFIG['exit_user']}@{CONFIG['exit_host']}:{CONFIG['exit_ssh_port']}", "INFO"),
-            ("VPN-клиенты", f"{CONFIG['entry_host']}:{CONFIG['client_port']}/UDP", "INFO"),
-            ("Старые клиенты", f"{CONFIG['entry_host']}:{CONFIG['legacy_port']}/UDP; {old_text}", old_level),
-            ("Мобильные клиенты", f"{CONFIG['entry_host']}:{CONFIG['mobile_port']}/UDP; {mobile_text}", mobile_level),
-            ("Канал ENTRY–EXIT", f"{CONFIG['exit_host']}:{CONFIG['exit_transit_port']} · {CONFIG['transit_engine']}; {transit_text}", transit_level),
-        ],
-    )
 
-    if CONFIG["role"] == "entry":
-        ru_route, doh_note = proxy_route()
-        ru_dot = current_ru_dot()
-        if CONFIG["proxy_configured"] and not CONFIG["proxy_selected"]:
-            ru_dns = f"{doh_note}: {current_doh()}"
-        elif ru_dot:
-            ru_dns = f"Unbound DoT напрямую с ENTRY: {ru_dot}"
-            if CONFIG["proxy_selected"]:
-                ru_dns += f"; {doh_note}"
-        elif CONFIG["proxy_selected"]:
-            ru_dns = f"серверы основного DNS; {doh_note}"
-        else:
-            ru_dns = "серверы основного DNS; отдельный российский DNS выключен"
-        panel(
-            "СХЕМА РАБОТЫ И DNS",
-            [
-                ("Основной маршрут", "VPN-клиент → ENTRY → EXIT → Интернет", "INFO"),
-                ("RU-трафик", ru_route, "INFO"),
-                ("RU DNS", ru_dns, "INFO"),
-                ("Основной DNS", f"Unbound DoT: {current_dot()}", "INFO"),
-            ],
-        )
-    else:
-        panel(
-            "СХЕМА РАБОТЫ И DNS",
-            [
-                ("Транзит", "ENTRY → EXIT → Интернет", "INFO"),
-                ("RU-трафик", "SOCKS5/TUN управляется и проверяется на ENTRY сервере", "INFO"),
-                ("DNS", "DoT/DoH управляются и проверяются на ENTRY сервере", "INFO"),
-            ],
-        )
-
+def route_rows() -> list[tuple[str, str, str]]:
+    """Маршруты, DNS и согласованный MTU."""
     saved_mtu = mtu_state()
+    local_transit = CONFIG["entry_transit_interface"] if ROLE == "entry" else CONFIG["exit_transit_interface"]
     transit_mtu = interface_mtu(local_transit) or saved_mtu.get("transit_mtu")
+    mtu = [f"внешний PMTU {format_mtu(saved_mtu.get('shared_outer_pmtu'))}", f"туннель {format_mtu(transit_mtu)}"]
+    if ROLE != "entry":
+        return [
+            ("Транзит", "ENTRY → EXIT → Интернет", "INFO"),
+            ("RU-трафик и DNS", "управляются и проверяются на ENTRY", "INFO"),
+            ("MTU", " · ".join(mtu), "OK" if transit_mtu else "WARN"),
+        ]
+    ru_route, doh_note = proxy_route()
+    ru_dot = current_ru_dot()
+    if CONFIG["proxy_configured"] and not CONFIG["proxy_selected"]:
+        ru_dns = f"{doh_note}: {current_doh()}"
+    elif ru_dot:
+        ru_dns = f"Unbound DoT напрямую с ENTRY: {ru_dot}"
+        if CONFIG["proxy_selected"]:
+            ru_dns += f"; {doh_note}"
+    elif CONFIG["proxy_selected"]:
+        ru_dns = f"серверы основного DNS; {doh_note}"
+    else:
+        ru_dns = "серверы основного DNS; отдельный российский DNS выключен"
     client_mtu = interface_mtu(CONFIG["entry_client_interface"]) or saved_mtu.get("client_mtu")
-    old_mtu = interface_mtu(CONFIG["legacy_interface"]) or min(transit_mtu or 1280, 1280)
-    mobile_mtu = interface_mtu(CONFIG["mobile_interface"]) or saved_mtu.get("mobile_client_mtu")
-    panel(
-        "АВТОМАТИЧЕСКИ СОГЛАСОВАННЫЙ MTU",
-        [
-            ("Внешний PMTU", format_mtu(saved_mtu.get("shared_outer_pmtu")), "INFO"),
-            ("MTU AWG 3+", format_mtu(transit_mtu), "OK" if transit_mtu else "WARN"),
-            ("MTU клиентов", format_mtu(client_mtu), "OK" if client_mtu else "WARN"),
-            ("MTU old-клиентов", format_mtu(old_mtu), "OK" if old_active else "INFO"),
-            ("MTU mobile-клиентов", format_mtu(mobile_mtu), "OK" if mobile_active else "INFO"),
-        ],
-    )
+    mtu.append(f"клиенты {format_mtu(client_mtu)}")
+    if CONFIG["mobile_available"]:
+        mobile_mtu = interface_mtu(CONFIG["mobile_interface"]) or saved_mtu.get("mobile_client_mtu")
+        mtu.append(f"mobile {format_mtu(mobile_mtu)}")
+    if CONFIG["legacy_available"]:
+        old_mtu = interface_mtu(CONFIG["legacy_interface"]) or min(transit_mtu or 1280, 1280)
+        mtu.append(f"old {format_mtu(old_mtu)}")
+    return [
+        ("Основной маршрут", "VPN-клиент → ENTRY → EXIT → Интернет", "INFO"),
+        ("RU-трафик", ru_route, "INFO"),
+        ("RU DNS", ru_dns, "INFO"),
+        ("Основной DNS", f"Unbound DoT: {current_dot()}", "INFO"),
+        ("MTU", " · ".join(mtu), "OK" if transit_mtu and client_mtu else "WARN"),
+    ]
 
+
+def protection_rows() -> list[tuple[str, str, str]]:
     ufw_active = run(["ufw", "status"], timeout=4)
     ufw_ok = ufw_active is not None and "Status: active" in ufw_active.stdout
     fail2ban_ok = service_active("fail2ban.service")
     ssh_ok = ssh_key_only()
     no_logs_ok = no_logs_baseline()
+    if ROLE == "front":
+        policy = f"TCP/{CONFIG['front_ssh_port']} SSH; TCP/80 ACME; TCP/443 VLESS"
+    elif ROLE == "entry":
+        mobile = f"UDP/{CONFIG['mobile_port']} mobile/AWG3+ при включении; " if CONFIG["mobile_available"] else ""
+        policy = (
+            f"TCP/{CONFIG['entry_ssh_port']} SSH; UDP/{CONFIG['client_port']} клиенты; {mobile}"
+            f"UDP/{CONFIG['entry_transit_port']} только от {CONFIG['exit_host']}"
+        )
+    else:
+        policy = f"TCP/{CONFIG['exit_ssh_port']} SSH; UDP/{CONFIG['exit_transit_port']} только от {CONFIG['entry_host']}"
+    return [
+        ("Firewall", ("UFW активен · " if ufw_ok else "UFW неактивен или недоступен · ") + policy, "OK" if ufw_ok else "FAIL"),
+        ("Доступ SSH", "только по публичному ключу" if ssh_ok else "политика key-only не подтверждена", "OK" if ssh_ok else "WARN"),
+        ("Fail2Ban", "активен" if fail2ban_ok else "неактивен", "OK" if fail2ban_ok else "FAIL"),
+        ("No-logs", "активность не сохраняется на диск" if no_logs_ok else "политика не подтверждена", "OK" if no_logs_ok else "FAIL"),
+    ]
+
+
+def summary_box(ui: KalimeraUi, in_boot_grace: bool, rows: list[tuple[str, str, str]]) -> list[str]:
+    """Итог самодиагностики одним блоком внизу экрана."""
     audit_level, audit_text = audit_state(in_boot_grace)
-    entry_policy = (
-        f"TCP/{CONFIG['entry_ssh_port']} SSH; UDP/{CONFIG['client_port']} клиенты; "
-        f"UDP/{CONFIG['mobile_port']} mobile/AWG3+ при включении; UDP/{CONFIG['entry_transit_port']} "
-        f"только от {CONFIG['exit_host']}"
-    )
-    exit_policy = (
-        f"TCP/{CONFIG['exit_ssh_port']} SSH; UDP/{CONFIG['exit_transit_port']} "
-        f"только от {CONFIG['entry_host']}"
-    )
-    panel(
-        "ЗАЩИТА ВНЕШНИХ ИНТЕРФЕЙСОВ",
-        [
-            ("UFW ENTRY", entry_policy, "INFO"),
-            ("UFW EXIT", exit_policy, "INFO"),
-            ("Локальный UFW", "активен" if ufw_ok else "неактивен или недоступен", "OK" if ufw_ok else "FAIL"),
-            ("Доступ SSH", "только по публичному ключу" if ssh_ok else "политика key-only не подтверждена", "OK" if ssh_ok else "WARN"),
-            ("Fail2Ban", "активен" if fail2ban_ok else "неактивен", "OK" if fail2ban_ok else "FAIL"),
-            (
-                "No-logs",
-                "активность не сохраняется на диск" if no_logs_ok else "политика не подтверждена",
-                "OK" if no_logs_ok else "FAIL",
-            ),
-            ("Полная проверка", audit_text, audit_level),
-        ],
-    )
-    updates_panel()
-    if with_commands:
-        command_panels()
-    reboot_required_panel()
+    items: list[tuple[str, str, str]] = [("Полная проверка", audit_text, audit_level)]
+    heal = self_heal_row()
+    if heal is not None:
+        items.append(("Самовосстановление", heal[1], heal[0]))
+    for level, text in updates_rows():
+        items.append(("Обновления", text, level))
+    reboot_level, reboot_text = reboot_row()
+    items.append(("Перезагрузка", reboot_text, reboot_level))
+    # Строки экрана с ошибкой повторяются в итоге: он читается и без остального.
+    for label, value, level in rows:
+        if LEVELS.get(level, 0) >= 1:
+            items.append((label, value, level))
+    worst = max((LEVELS.get(level, 0) for _label, _text, level in items), default=0)
+    status = ("OK", "WARN", "FAIL")[worst]
+    title = ("все проверки пройдены", "сервер работает, есть замечания", "работа сервера нарушена")[worst]
+    signs = {"OK": "✓", "WARN": "!", "REBOOT": "!", "FAIL": "✗", "UPD": "↑"}
+    lines: list = []
+    for label, text, level in items:
+        tone = level if LEVELS.get(level, 0) >= 1 or level == "UPD" else ""
+        lines.append((f"{signs.get(level, '·')} {label.ljust(LABEL_WIDTH)}{text}", tone))
+    return ui.box(status, f"{ROLE.upper()}: {title}", lines)
+
+
+def header(ui: KalimeraUi, title: str) -> list[str]:
+    release = f" · v{CONFIG['release']}" if CONFIG["release"] else ""
+    return ui.header(title, f"{ROLE.upper()}{release}")
+
+
+def hint(ui: KalimeraUi, full: bool) -> list[str]:
+    parts = [] if full else ["подробно: kalimera"]
+    if ROLE == "entry":
+        parts.append("весь каскад: cascade-check")
+    parts.append("команды: kalimera-help")
+    return ui.hint(" · ".join(parts))
+
+
+def dashboard(ui: KalimeraUi, login: bool = False) -> list[str]:
+    in_boot_grace = boot_uptime() < BOOT_GRACE_SECONDS
+    cascade = cascade_rows(in_boot_grace)
+    out = header(ui, "состояние сервера")
+    out += ui.section("КАСКАД") + ui.rows(cascade, label_width=LABEL_WIDTH)
+    shown = list(cascade)
+    if not login:
+        if ROLE == "entry":
+            clients = client_rows()
+            out += ui.section("КЛИЕНТЫ") + ui.rows(clients, label_width=LABEL_WIDTH)
+            shown += clients
+        routes = route_rows() if ROLE != "front" else [
+            ("Клиент", "VLESS XHTTP с TLS → FRONT", "INFO"),
+            ("Внутренний канал", "FRONT → отдельный VLESS REALITY backend ENTRY", "INFO"),
+            ("Основной маршрут", "ENTRY → EXIT → Интернет", "INFO"),
+            ("RU-маршрут", "ENTRY → SOCKS5/TUN или fail-open → Интернет", "INFO"),
+        ]
+        out += ui.section("МАРШРУТЫ И DNS" if ROLE == "entry" else "СХЕМА РАБОТЫ") + ui.rows(
+            [(label, value, level if level != "INFO" else "") for label, value, level in routes],
+            label_width=LABEL_WIDTH,
+        )
+        shown += routes
+        protection = protection_rows()
+        out += ui.section("ЗАЩИТА") + ui.rows(protection, label_width=LABEL_WIDTH)
+        shown += protection
+    out += [""] + summary_box(ui, in_boot_grace, shown) + hint(ui, full=not login)
+    return out
+
+
+# Справочник команд: раздел, команда, пояснение, роли и условие по функциям каскада.
+# Одна запись на команду: справочник показывает то, что есть на этом сервере.
+def command_catalogue() -> list[tuple[str, list[tuple[str, str]]]]:
+    entry, exit_, front = ROLE == "entry", ROLE == "exit", ROLE == "front"
+    standby = entry and CONFIG["standby_exit"]
+    proxy = entry and CONFIG["proxy_configured"]
+    has_front = entry and CONFIG["front_present"]
+    fallback = CONFIG["fallback_transport"]
+    sections: list[tuple[str, list[tuple[str, str, bool]]]] = [
+        ("СОСТОЯНИЕ И ПРОВЕРКА", [
+            ("kalimera", "сводный экран: серверы, пути, защита и итог самодиагностики", True),
+            ("kalimera-status --login", "короткий экран, который показывается при входе", True),
+            ("kalimera-help", "этот справочник команд сервера", True),
+            ("kalimera-test", "полная проверка с учётом роли текущего сервера", True),
+            ("awg-health --strict", "строгая проверка туннелей, маршрутов, DNS и UFW", True),
+            ("server-audit", "службы, диск, systemd, UFW, Fail2Ban и целостность файлов", True),
+            ("self-heal status|run|on|off", "самовосстановление: что исправлено само и что нет", True),
+        ]),
+        ("КАСКАД: ПРОВЕРКА И ОБСЛУЖИВАНИЕ", [
+            ("cascade-check", "полная проверка всего каскада; итог OK / WARN / FAIL", entry),
+            ("cascade-reboot", "порядок перезагрузки и проверка без перезагрузки", entry),
+            ("cascade-reboot --yes", "перезагрузить FRONT, EXIT и ENTRY по очереди", entry),
+            ("cascade-reboot --yes --force", "то же, но продолжать несмотря на ошибки проверки", entry),
+            ("cascade-reboot status", "автоматическая перезагрузка: состояние, окно, итог проверки", entry),
+            ("cascade-reboot auto on|off", "включить автоматику (и снять остановку) или выключить", entry),
+            ("maintenance-time ЧЧ:ММ ЗОНА", "время ночного обслуживания, например 02:20 Asia/Manila", entry),
+            ("maintenance-time show", "текущее время ночного обслуживания", entry),
+            ("controller-backup", "копия состояния контроллера на EXIT и FRONT", entry),
+            ("controller-backup key", "ключ восстановления: сохранить вне серверов (пароль sudo)", entry),
+        ]),
+        ("ПУТИ ДО EXIT", [
+            ("exit-path status", "через какой EXIT идёт трафик и состояние обоих туннелей", standby),
+            ("exit-path check", "проверить туннель холодного резерва сейчас", standby and CONFIG["cold_standby"]),
+            ("exit-path drill", "учебное переключение на резервный EXIT на 5 минут", standby),
+            ("exit-path use standby|primary", "закрепить путь на время работ с сервером", standby),
+            ("exit-path auto", "вернуть автоматический выбор пути", standby),
+            ("exit-path speed", "скорость через каждый путь", standby),
+            ("exit-path transport-drill", "учебный переход туннеля на запасной транспорт", standby and fallback),
+            ("exit-path retest", "проверить прямой транспорт пути, идущего запасным", standby and fallback),
+            ("transport-guard status", "какой транспорт туннеля открыт на этом EXIT", exit_ and fallback),
+        ]),
+        ("VPN-КЛИЕНТЫ", [
+            ("vpn-user list", "пользователи, профили и последний handshake", entry),
+            ("vpn-user ИМЯ ПРОФИЛЬ", "создать performance, balanced, masking, mobile/AWG3+ или old", entry),
+            ("vpn-user export ИМЯ", "показать защищённый конфиг для копирования", entry),
+            ("vpn-user delete ИМЯ", "отозвать peer и удалить рабочий конфиг", entry),
+            ("awg-mobile status", "состояние mobile/AWG3+ на UDP/8443", entry and CONFIG["mobile_available"]),
+            ("awg-old status", "состояние legacy-интерфейса", entry and CONFIG["legacy_available"]),
+        ]),
+        ("VLESS-ПОЛЬЗОВАТЕЛИ", [
+            ("vless-user list", "пользователи и режим direct или CDN", front),
+            ("vless-user create ИМЯ [direct|cdn]", "создать пользователя и показать JSON", front),
+            ("vless-user export ИМЯ", "повторно показать JSON для импорта", front),
+            ("vless-user delete ИМЯ --yes", "отозвать пользователя с безопасным откатом", front),
+        ]),
+        ("ОДИН ПРОФИЛЬ НА НЕСКОЛЬКО КАСКАДОВ (АВТОПЕРЕКЛЮЧЕНИЕ)", [
+            ("vless-user export ИМЯ", "1. на FRONT каждого резервного каскада: скопировать JSON целиком", front),
+            ("nano r1.json", "2. здесь: вставить JSON и сохранить; для следующих - r2.json и т.д.", front),
+            ("vless-user auto ИМЯ r1.json [r2.json ...]", "3. профиль: этот FRONT - основной, резервы по порядку файлов, до 5", front),
+            ("rm r1.json r2.json", "4. удалить файлы: в них ключи резервных каскадов", front),
+            ("Happ для iOS", "выключите No Limit Mode, иначе резерв не включится", front),
+        ]),
+        ("DNS И ДОМЕННЫЕ ПОЛИТИКИ", [
+            ("dns-status", "активные DoT/DoH, источники и тесты DNS", entry),
+            ("dot-switch status", "просмотр или смена основного DNS-over-TLS", entry),
+            ("doh-switch status", "просмотр или смена RU DNS-over-HTTPS", proxy),
+            ("ru-domain list|add|delete", "домены российского маршрута", entry),
+            ("se-domain list|add|delete", "домены принудительного маршрута через EXIT", entry),
+            ("entry-domain list|add|delete", "домены прямого выхода через ENTRY", entry),
+        ]),
+        ("RU-ПРОКСИ И МАРШРУТИЗАЦИЯ", [
+            ("ru-proxy status|on|off", "состояние и переключение SOCKS5/fail-open", proxy),
+            ("ru-proxy-set", "замена SOCKS5 с проверкой и автоматическим откатом", proxy),
+            ("ru-direct-ports list", "TCP-порты RU, обходящие SOCKS5", proxy),
+            ("proxy-domain list|add|delete", "домены, которые идут через RU-прокси", proxy),
+            ("proxy-address list|add|delete", "адреса и сети, которые идут через RU-прокси", proxy),
+        ]),
+        ("ОБНОВЛЕНИЯ", [
+            ("kalimera-updates", "проверить и показать обновления ядра и компонентов", True),
+            ("kalimera-updates install kernel", "новое ядро; перезагрузка вручную", True),
+            ("maintenance", "проверка обновлений и восстановление готовности DKMS", True),
+            ("update-all", "обновления ОС и подготовка DKMS", True),
+            ("kalimera-deploy --resume", "повторно применить текущий выпуск ко всем серверам", entry),
+            ("kalimera-deploy --resume --update-amneziawg", "пакеты AmneziaWG на ENTRY и EXIT, клиенты не меняются", entry),
+            ("kalimera-deploy --resume --update-xray", "последний стабильный Xray на FRONT с откатом", has_front),
+            ("kalimera-deploy --resume --update-sing-box", "версия sing-box этого выпуска на ENTRY и EXIT с откатом", entry),
+            ("kalimera-deploy --resume --update-components", "все компоненты и новые профили; клиентов выпустить заново", entry),
+            ("kalimera-deploy --summary", "итоговая сводка установки без изменений", entry),
+            ("kalimera-deploy --terminal-only", "обновить только оформление терминала", entry),
+        ]),
+        ("ФУНКЦИИ КАСКАДА · kalimera-deploy --resume ФЛАГ", [
+            ("--enable-standby-exit", "добавить резервный EXIT (пароль sudo)", entry and not standby),
+            ("--disable-standby-exit", "убрать резервный EXIT", standby),
+            ("--replace-exit", "заменить основной EXIT новым сервером (пароль sudo)", standby),
+            ("--enable-cold-standby | --disable-…", "холодный резерв: туннель запасного пути закрыт", standby),
+            ("--enable-loss-switch | --disable-…", "уход с пути, который теряет пакеты", standby),
+            ("--enable-fallback-transport | --disable-…", "запасной транспорт туннеля внутри TLS", entry),
+            ("--enable-size-masking | --disable-…", "маскировка размеров пакетов", entry),
+            ("--enable-dns-signature | --disable-…", "первый пакет в форме ответа DNS", entry),
+            ("--enable-dns-via-exit | --disable-…", "зарубежный DNS через резолвер EXIT", entry),
+            ("--enable-ru-proxy | --disable-…", "российский SOCKS5-прокси", entry),
+            ("--enable-telegram | --disable-…", "уведомления и сводка в Telegram", entry),
+        ]),
+        ("УПРАВЛЕНИЕ FRONT · kalimera-deploy --resume ФЛАГ", [
+            ("--replace-front", "подготовить новый FRONT с сохранением прежнего (пароль sudo)", has_front),
+            ("--commit-front-replacement", "подтвердить проверенную замену", has_front),
+            ("--rollback-front-replacement", "вернуть прежний FRONT до commit", has_front),
+            ("--rotate-front-disguise", "сменить маскировку XHTTP; профили выпустить заново", has_front),
+            ("--enable-front-site | --disable-…", "сайт в корне домена FRONT вместо ответа 404", has_front),
+            ("reality-dest-switch status", "просмотр или смена адреса-образца REALITY", has_front),
+        ]),
+        ("БЕЗОПАСНОСТЬ И УВЕДОМЛЕНИЯ", [
+            ("fail2ban-client status sshd", "состояние защиты SSH", True),
+            ("f2b-reset status|IP|--all", "просмотр или явное снятие блокировок", True),
+            ("ssh-key-audit status", "fingerprint посторонних ключей root и безопасное удаление", True),
+            ("kalimera-secretctl check", "хранилище секретов: кворум долей и целостность пакета", True),
+            ("controller-backup export > ФАЙЛ", "забрать зашифрованную копию состояния ENTRY", not entry),
+            ("telegram-test", "безопасная проверка доставки Telegram", CONFIG["telegram"]),
+            ("КОМАНДА --help", "точный синтаксис выбранной команды", True),
+        ]),
+    ]
+    return [
+        (title, [(command, text) for command, text, shown in rows if shown])
+        for title, rows in sections
+        if any(shown for _command, _text, shown in rows)
+    ]
+
+
+def catalogue(ui: KalimeraUi, with_header: bool = True) -> list[str]:
+    out = header(ui, "команды сервера") if with_header else []
+    sections = command_catalogue()
+    longest = max(len(command) for _title, rows in sections for command, _text in rows)
+    # В узком окне столбец команд уступает место пояснениям: длинная команда переносится.
+    command_width = min(36, longest, ui.width // 2)
+    text_width = max(10, ui.width - command_width - 4)
+    for title, rows in sections:
+        out += ui.section(title)
+        for command, text in rows:
+            chunks = textwrap.wrap(text, width=text_width, break_on_hyphens=False) or [""]
+            name_lines = textwrap.wrap(command, width=command_width, break_on_hyphens=False) or [""]
+            for index in range(max(len(chunks), len(name_lines))):
+                name = name_lines[index] if index < len(name_lines) else ""
+                chunk = chunks[index] if index < len(chunks) else ""
+                out.append("  " + ui.paint(name.ljust(command_width), "strong") + "  " + ui.paint(chunk, "muted"))
+    return out + [""] + ui.hint("состояние сервера: kalimera" + (" · весь каскад: cascade-check" if ROLE == "entry" else ""))
+
+
+# --- Оформление вывода других команд ---
+#
+# Команды состояния и списков (self-heal status, dns-status, ru-proxy status,
+# vpn-user list и другие) печатают обычный текст: его же читают Ansible, проверки
+# и Telegram-монитор. В терминале шлюз администратора пропускает этот текст через
+# kalimera-status --render ЗАГОЛОВОК, и он раскладывается в общем стиле: строки
+# «ключ: значение» выравниваются, строка с двоеточием на конце становится
+# заголовком раздела, таблица с линейкой из дефисов - таблицей, строка «Итог:» -
+# рамкой внизу. Команда может сама назвать раздел строкой с разметкой.
+
+MARKUP = "\x1e"
+OK_WORDS = ("active", "активна", "активен", "OK", "ВКЛЮЧЕНА", "включено", "включён")
+WARN_WORDS = (
+    "inactive", "failed", "неактивна", "неактивен", "ВЫКЛЮЧЕНА", "НЕ НАСТРОЕНА", "выключено", "выключен",
+    "таймер не активен",
+)
+TROUBLE = re.compile(r"не восстановлено|не устранено|есть неустранённые|ошибк|\bFAIL\b|НЕ ОТВЕЧАЕТ")
+
+
+def value_status(value: str) -> str:
+    """Состояние строки по её значению: только по словам, которые печатают сами команды."""
+    if re.search(r"\bFAIL\b|НЕ ОТВЕЧАЕТ", value):
+        return "FAIL"
+    if value.startswith(WARN_WORDS):
+        return "WARN"
+    if value.startswith(OK_WORDS) or value.endswith("тест: OK"):
+        return "OK"
+    return ""
+
+
+def split_row(line: str) -> tuple[str, str] | None:
+    """Строка «ключ: значение» -> метка и значение; None, если это обычный текст."""
+    key, separator, value = line.partition(": ")
+    if not separator or not value.strip():
+        return None
+    # «Последний запуск 2026-12-03 13:38 UTC: итог» - дата относится к значению.
+    dated = re.fullmatch(r"(.+?) (\d{4}-\d{2}-\d{2} \d{2}:\d{2}.*)", key)
+    if dated:
+        key, value = dated.group(1), f"{dated.group(2)}: {value}"
+    if len(key) > 34 or "  " in key:
+        return None
+    return key, value.strip()
+
+
+def render_text(ui: KalimeraUi, title: str, lines: list[str]) -> list[str]:
+    out = header(ui, title)
+    rows: list[tuple[str, str, str]] = []
+    summary: str | None = None
+    clean = [re.sub(r"\x1b\[[0-9;]*m", "", line.rstrip("\n")) for line in lines]
+
+    def flush() -> None:
+        if rows:
+            width = min(30, max(len(label) for label, _value, _status in rows))
+            out.extend(ui.rows(rows, label_width=width))
+            rows.clear()
+
+    index = 0
+    while index < len(clean):
+        line = clean[index]
+        following = clean[index + 1] if index + 1 < len(clean) else ""
+        index += 1
+        if line.startswith(MARKUP):
+            kind, *fields = line[1:].split("\t")
+            flush()
+            if kind == "S" and fields:
+                # «Название: пояснение» - пояснение уходит в правую часть заголовка.
+                name, _separator, note = fields[0].partition(": ")
+                out.extend(ui.section(name.upper(), note))
+            continue
+        if not line.strip() or re.fullmatch(r"=+ .* =+", line.strip()):
+            flush()
+            continue
+        # Таблица: строка заголовков и под ней линейка из дефисов по ширине столбцов.
+        if re.fullmatch(r"[- ]*-[- ]*", following) and not re.fullmatch(r"[- ]+", line):
+            flush()
+            starts = [match.start() for match in re.finditer(r"-+", following)]
+            bounds = list(zip(starts, starts[1:] + [None]))
+            index += 1
+            body: list[list[str]] = []
+            while index < len(clean) and clean[index].strip():
+                body.append([clean[index][start:end].strip() for start, end in bounds])
+                index += 1
+            heads = [line[start:end].strip().capitalize() for start, end in bounds]
+            out.extend(ui.table(heads, body) if body else ["  " + ui.paint("записей нет", "muted")])
+            continue
+        if line[:1] not in (" ", "\t"):
+            if line.endswith(":"):
+                flush()
+                out.extend(ui.section(line[:-1].upper()))
+                continue
+            pair = split_row(line)
+            if pair is not None:
+                if pair[0] == "Итог":
+                    summary = pair[1]
+                else:
+                    rows.append((pair[0], pair[1], value_status(pair[1])))
+                continue
+        flush()
+        text = line.strip()
+        indent = "  " + " " * min(4, max(0, len(line) - len(line.lstrip()) - 2))
+        wrapped = textwrap.wrap(
+            text, width=max(16, ui.width - len(indent)), subsequent_indent="  ", break_on_hyphens=False
+        ) or [""]
+        out.extend(indent + chunk for chunk in wrapped)
+    flush()
+    if summary is not None:
+        out += [""] + ui.box("WARN" if TROUBLE.search(summary) else "OK", f"{title}: {summary}")
+    return out
+
+
+USAGE = "Использование: kalimera-status [--login | --commands | --with-commands]"
+
+
+def main() -> int:
+    arguments = sys.argv[1:]
+    if arguments in (["-h"], ["--help"]):
+        print(USAGE)
+        return 0
+    if len(arguments) == 2 and arguments[0] == "--render":
+        # Служебный режим шлюза администратора: оформить вывод другой команды.
+        ui = KalimeraUi()
+        # Деление только по переводу строки: splitlines() счёл бы концом строки и
+        # знак разметки.
+        ui.out(render_text(ui, arguments[1][:60], sys.stdin.read().split("\n")))
+        return 0
+    if len(arguments) > 1 or (arguments and arguments[0] not in ("--login", "--commands", "--with-commands")):
+        print(USAGE, file=sys.stderr)
+        return 2
+    mode = arguments[0] if arguments else ""
+    ui = KalimeraUi()
+    if mode == "--commands":
+        ui.out(catalogue(ui))
+        return 0
+    ui.out(dashboard(ui, login=mode == "--login"))
+    if mode == "--with-commands":
+        ui.out(catalogue(ui, with_header=False))
     return 0
 
 
