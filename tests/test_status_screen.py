@@ -145,9 +145,15 @@ class Server:
             return subprocess.CompletedProcess(argv, 0, "Status: active\n", "")
         if name == "server-audit":
             return subprocess.CompletedProcess(argv, self.audit_code, "", "")
+        # Заглушки разбирают аргументы так же строго, как сами команды: вызов с
+        # неизвестным аргументом у них кончается кодом 2 и пустым выводом.
         if name == "self-heal":
+            if argv[1:] != ["--report"]:
+                return subprocess.CompletedProcess(argv, 2, "", "Использование: self-heal")
             return subprocess.CompletedProcess(argv, 0, self.heal, "")
         if name == "exit-path" and self.paths is not None:
+            if argv[1:] != ["status", "--json"]:
+                return subprocess.CompletedProcess(argv, 2, "", "Использование: exit-path")
             return subprocess.CompletedProcess(argv, 0, json.dumps(self.paths), "")
         return None
 

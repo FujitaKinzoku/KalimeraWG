@@ -608,7 +608,7 @@ def reboot_row() -> tuple[str, str]:
 
 def self_heal_row() -> tuple[str, str] | None:
     """Итог самовосстановления за неделю: та же строка, что получает cascade-check."""
-    result = run(["/usr/local/sbin/self-heal", "report"], timeout=6)
+    result = run(["/usr/local/sbin/self-heal", "--report"], timeout=6)
     if result is None or result.returncode != 0 or not result.stdout.strip():
         return None
     fields = result.stdout.strip().splitlines()[0].split("\x1f")
