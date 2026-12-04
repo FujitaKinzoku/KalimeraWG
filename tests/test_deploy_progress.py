@@ -752,6 +752,107 @@ class InstallerWiringTests(unittest.TestCase):
         source = Path(deploy.__file__).read_text(encoding="utf-8")
         self.assertIn("atexit.register(release_progress_footer)", source)
 
+    def test_cleanup_after_the_steps_is_one_line_and_its_output_goes_to_the_log(self) -> None:
+        # Завершающая очистка печатала задачи Ansible прямо в терминал и уносила
+        # экран deploy вверх.
+        deploy.start_deploy_progress(list(deploy.RESUME_STAGES), self.state, self.hosts)
+        log = Path(self.tmp.name) / "deploy.log"
+        log.write_text("", encoding="utf-8")
+        deploy.DEPLOY_PROGRESS.log_path = log
+        for code, expected in ((0, r"^  ✓ завершение · \d+ с$"), (3, r"^  ! завершение: не выполнено$")):
+            terminal = FakeTerminal()
+            argv = [sys.executable, "-c", f"import sys, time; print('TASK [секрет экрана]'); time.sleep(0.4); sys.exit({code})"]
+            with self.subTest(code=code), \
+                    mock.patch.object(progress, "live_view_supported", return_value=True), \
+                    mock.patch.object(deploy, "color_output_enabled", return_value=False), \
+                    mock.patch.object(deploy.sys, "stdout", terminal):
+                self.assertTrue(deploy.run_quiet_step(argv, "завершение"))
+            screen = Screen().feed(terminal.data)
+            self.assertRegex(screen.lines[0], expected)
+            self.assertNotIn("TASK [", terminal.data)
+            self.assertIn("▶ завершение", terminal.data)
+            self.assertTrue(screen.cursor_visible)
+            if code:
+                self.assertIn(f"Журнал: {log}", screen.lines[1])
+        text = log.read_text(encoding="utf-8")
+        self.assertEqual(text.count("=== завершение ==="), 2)
+        self.assertEqual(text.count("TASK [секрет экрана]"), 2)
+        # Без терминала запуск остаётся прежним: его выполняет вызывающий.
+        self.assertFalse(deploy.run_quiet_step(["true"], "завершение"))
+        source = Path(deploy.__file__).read_text(encoding="utf-8")
+        self.assertIn('if not run_quiet_step(argv, "завершение: таймеры обновлений Ubuntu и отметки deploy"):', source)
+
+    def test_final_messages_are_one_box_at_the_bottom(self) -> None:
+        terminal = FakeTerminal()
+        report = deploy.FinalReport()
+        with mock.patch.object(deploy, "color_output_enabled", return_value=True), \
+                mock.patch.object(deploy.sys, "stdout", terminal):
+            report.begin()
+            print("Резервная копия контроллера сохранена: EXIT, FRONT.")
+            print("Deploy занял 14 мин. Шаги: настройка серверов 13 мин · проверка каскада 6 с.")
+            print()
+            print("sing-box 1.14.7 установлен и проверен; клиентские конфиги и профили не изменились.")
+            self.assertEqual(terminal.data, "")
+            with mock.patch.object(deploy, "color_output_enabled", return_value=False):
+                self.assertTrue(report.show("deploy завершён"))
+        lines = terminal.data.strip("\n").splitlines()
+        self.assertEqual((lines[0][0], lines[-1][0]), ("┌", "└"))
+        self.assertIn("│ OK  deploy завершён", lines[1])
+        text = "\n".join(lines)
+        for fragment in ("Резервная копия контроллера сохранена: EXIT, FRONT.", "Deploy занял 14 мин.",
+                         "sing-box 1.14.7 установлен и проверен"):
+            self.assertIn(fragment, text)
+        self.assertTrue(all(len(line) == len(lines[0]) for line in lines))
+        # Сбой копии состояния делает рамку жёлтой.
+        terminal = FakeTerminal()
+        with mock.patch.object(deploy, "color_output_enabled", return_value=True), \
+                mock.patch.object(deploy.sys, "stdout", terminal):
+            report.begin()
+            print("Резервная копия контроллера не обновлена: нет связи с EXIT")
+            with mock.patch.object(deploy, "color_output_enabled", return_value=False):
+                report.show("deploy завершён")
+        self.assertIn("│ WARN  deploy завершён", terminal.data)
+
+    def test_final_messages_are_printed_as_before_without_a_terminal(self) -> None:
+        report = deploy.FinalReport()
+        stream = FakeTerminal(tty=False)
+        with mock.patch.object(deploy.sys, "stdout", stream):
+            report.begin()
+            print("Deploy занял 14 мин.")
+            self.assertFalse(report.show("deploy завершён"))
+        self.assertEqual(stream.data, "Deploy занял 14 мин.\n")
+
+    def test_installer_that_stops_before_the_box_gives_the_output_back(self) -> None:
+        terminal = FakeTerminal()
+        report = deploy.FinalReport()
+        with mock.patch.object(deploy, "color_output_enabled", return_value=True), \
+                mock.patch.object(deploy.sys, "stdout", terminal):
+            report.begin()
+            print("Резервная копия контроллера сохранена: EXIT.")
+            report.restore()
+            self.assertIs(deploy.sys.stdout, terminal)
+            print("после")
+        self.assertEqual(terminal.data, "Резервная копия контроллера сохранена: EXIT.\nпосле\n")
+        self.assertFalse(report.show("deploy завершён"))
+
+    def test_box_is_the_last_thing_on_the_screen_after_the_summary(self) -> None:
+        terminal = FakeTerminal()
+        report = deploy.FinalReport()
+        with mock.patch.object(deploy, "color_output_enabled", return_value=True), \
+                mock.patch.object(deploy.sys, "stdout", terminal):
+            report.begin()
+            print("Deploy занял 14 мин.")
+            self.assertTrue(report.stop())
+            print("сводка конфигурации")
+            with mock.patch.object(deploy, "color_output_enabled", return_value=False):
+                self.assertTrue(report.emit("deploy завершён"))
+        self.assertTrue(terminal.data.startswith("сводка конфигурации\n"))
+        self.assertEqual(terminal.data.rstrip("\n").splitlines()[-1][0], "└")
+        self.assertIn("Deploy занял 14 мин.", terminal.data.split("┌", 1)[1])
+        source = Path(deploy.__file__).read_text(encoding="utf-8")
+        resume = source[source.index("DEPLOY_FINAL.stop()\n        show_deployment_summary(production)"):]
+        self.assertLess(resume.index("show_generated_account_passwords"), resume.index("DEPLOY_FINAL.emit("))
+
     def test_untracked_run_writes_nothing_to_the_terminal(self) -> None:
         deploy.DEPLOY_PROGRESS = None
         terminal = FakeTerminal()

@@ -3621,18 +3621,17 @@ def cleanup_deployment(repo: Path, hosts: Path, vault_password: Path) -> None:
     except (KeyError, OSError, TypeError, ValueError, yaml.YAMLError):
         # Cleanup остаётся best-effort даже для частично записанного inventory.
         pass
+    argv = [
+        ansible_playbook,
+        "-i",
+        str(hosts),
+        str(repo / "playbooks" / "cleanup.yml"),
+        "--vault-password-file",
+        str(vault_password),
+    ]
     try:
-        subprocess.run(
-            [
-            ansible_playbook,
-            "-i",
-            str(hosts),
-            str(repo / "playbooks" / "cleanup.yml"),
-            "--vault-password-file",
-            str(vault_password),
-            ],
-            check=False,
-        )
+        if not run_quiet_step(argv, "завершение: таймеры обновлений Ubuntu и отметки deploy"):
+            subprocess.run(argv, check=False)
     except OSError:
         # Аварийная очистка не должна скрывать исходную ошибку установки.
         return
@@ -6289,6 +6288,110 @@ def finish_deploy_progress() -> None:
             print(f"Полный вывод Ansible: {tracker.log_path} (в памяти, до перезагрузки сервера).")
 
 
+def run_quiet_step(argv: list[str], title: str) -> bool:
+    """Служебный запуск ansible-playbook после шагов deploy: на экране одна строка.
+
+    Вывод Ansible идёт в журнал deploy, как у шагов. Раньше завершающая очистка
+    печатала свои задачи прямо в терминал и уносила экран deploy вверх. False -
+    экрана нет (вывод идёт не в терминал): вызывающий запускает команду как раньше.
+    """
+    if not deploy_progress.live_view_supported(sys.stdout):
+        return False
+    tracker = DEPLOY_PROGRESS
+    log_path = tracker.log_path if tracker is not None else None
+    if log_path is None:
+        directory = deploy_progress.log_directory()
+        log_path = deploy_progress.new_log_file(directory) if directory is not None else None
+    if log_path is None:
+        return False
+    ui = kalimera_ui()
+    painter = deploy_progress.LivePainter(sys.stdout)
+    started = time.monotonic()
+    env = {**os.environ, "ANSIBLE_NOCOLOR": "1", "ANSIBLE_FORCE_COLOR": "0"}
+    try:
+        with open(log_path, "ab") as log:
+            log.write(f"\n=== {title} ===\n".encode("utf-8"))
+            log.flush()
+            process = subprocess.Popen(argv, env=env, stdout=log, stderr=subprocess.STDOUT)
+            while process.poll() is None:
+                clock = deploy_progress.format_clock(time.monotonic() - started)
+                painter.paint([f"  {ui.paint('▶', 'title')} {ui.fit(title, ui.width - 12)} {ui.paint(clock, 'muted')}"])
+                time.sleep(deploy_progress.VIEW_INTERVAL_SECONDS)
+        took = deploy_progress.format_duration(time.monotonic() - started)
+        if process.returncode == 0:
+            painter.paint([f"  {ui.paint('✓', 'OK')} {ui.fit(title, ui.width - 12)} · {took}"])
+        else:
+            painter.paint([
+                "  " + ui.paint(ui.fit(f"! {title}: не выполнено", ui.width - 2), "WARN"),
+                "  " + ui.paint(ui.fit(f"Журнал: {log_path}", ui.width - 2), "muted"),
+            ])
+    finally:
+        painter.release()
+    return True
+
+
+class FinalReport:
+    """Итог deploy одной рамкой внизу экрана.
+
+    После последнего шага установщик печатает несколько отдельных сообщений:
+    копия состояния контроллера, сколько занял deploy, где журнал, что именно
+    сделано. В терминале они собираются и выводятся рамкой в общем стиле. Без
+    терминала сообщения печатаются как раньше, строка за строкой.
+    """
+
+    TROUBLE = ("не обновлена", "не сохранена", "не создана", "не выполнено")
+
+    def __init__(self) -> None:
+        self.buffer: io.StringIO | None = None
+        self.stream = None
+        self.lines: list[str] | None = None
+
+    def begin(self) -> None:
+        if self.buffer is not None or not color_output_enabled():
+            return
+        self.stream = sys.stdout
+        self.buffer = io.StringIO()
+        sys.stdout = self.buffer
+        # Установщик может остановиться до итога: терминал получает свой вывод обратно.
+        atexit.register(self.restore)
+
+    def restore(self) -> None:
+        """Вернуть вывод в терминал; собранное, но не показанное печатается как есть."""
+        self.stop()
+        lines, self.lines = self.lines, None
+        atexit.unregister(self.restore)
+        for line in lines or []:
+            print(line)
+
+    def stop(self) -> bool:
+        """Закончить сбор: дальнейший вывод идёт в терминал. False - сбор не вёлся."""
+        buffer, self.buffer = self.buffer, None
+        if buffer is None:
+            return self.lines is not None
+        if sys.stdout is buffer:
+            sys.stdout = self.stream
+        self.lines = [line.strip() for line in buffer.getvalue().splitlines() if line.strip()]
+        return True
+
+    def emit(self, title: str) -> bool:
+        """Показать рамку с собранными сообщениями: она последняя на экране."""
+        lines, self.lines = self.lines, None
+        if lines is None:
+            return False
+        atexit.unregister(self.restore)
+        status = "WARN" if any(mark in line for line in lines for mark in self.TROUBLE) else "OK"
+        ui = kalimera_ui()
+        ui.out([""] + ui.box(status, title, lines))
+        return True
+
+    def show(self, title: str) -> bool:
+        """Закончить сбор и сразу показать рамку. False - сбор не вёлся."""
+        return self.stop() and self.emit(title)
+
+
+DEPLOY_FINAL = FinalReport()
+
+
 def run_playbook(argv: list[str], kind: str) -> None:
     """Запустить ansible-playbook как этап deploy.
 
@@ -8292,11 +8395,13 @@ def main() -> None:
             fail("Не найден production inventory или внешний пароль Ansible Vault")
         start_deploy_progress(["terminal.yml"], state_root, hosts_path)
         ansible(repo, hosts_path, vault_password, "playbooks/terminal.yml")
+        DEPLOY_FINAL.begin()
         finish_deploy_progress()
         print(
             "Терминальный интерфейс всех активных серверов обновлён без изменения SSH, "
             "AWG, UFW, DNS и маршрутизации."
         )
+        DEPLOY_FINAL.show("deploy завершён")
         return
     if args.resume:
         hosts_path = production / "hosts.yml"
@@ -8690,6 +8795,7 @@ def main() -> None:
         seal_local_controller_state(production)
         cleanup_deployment(repo, hosts_path, vault_password)
         atexit.unregister(cleanup_callback)
+        DEPLOY_FINAL.begin()
         # Копия состояния контроллера обновляется после каждого применения. Её
         # неудача не отменяет успешный deploy: о ней сообщит cascade-check.
         try:
@@ -8885,11 +8991,14 @@ def main() -> None:
             notice = sing_box_update_notice(repo, production)
             if notice:
                 print(notice)
+        # Итог - последним на экране: после сводки конфигурации и паролей.
+        DEPLOY_FINAL.stop()
         show_deployment_summary(production)
         if pending_account_passwords:
             show_generated_account_passwords(pending_account_passwords)
             mark_account_passwords_delivered(production)
             pending_account_passwords.clear()
+        DEPLOY_FINAL.emit("deploy завершён: каскад настроен и проверен")
         return
     if production.exists():
         fail(
@@ -10091,17 +10200,22 @@ def main() -> None:
     seal_local_controller_state(production)
     cleanup_deployment(repo, hosts_path, vault_password)
     atexit.unregister(cleanup_callback)
+    DEPLOY_FINAL.begin()
     try:
         run_controller_backup(repo, production, vault_password)
     except SystemExit as backup_error:
         print(f"Резервная копия контроллера не создана: {backup_error}")
 
     finish_deploy_progress()
-    ui_success("Все активные серверы настроены, проверены и готовы к работе.")
+    collected = DEPLOY_FINAL.stop()
+    if not collected:
+        ui_success("Все активные серверы настроены, проверены и готовы к работе.")
     show_deployment_summary(production)
     show_generated_account_passwords(account_passwords)
     mark_account_passwords_delivered(production)
     account_passwords.clear()
+    # Итог - последним на экране: после сводки конфигурации и паролей.
+    DEPLOY_FINAL.emit("установка завершена: все активные серверы настроены, проверены и готовы к работе")
 
 
 if __name__ == "__main__":
