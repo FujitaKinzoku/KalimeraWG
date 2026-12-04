@@ -64,6 +64,8 @@ BASE = {
     "terminal_summary_standby_exit_interface": "awg4",
     "entry_standby_exit_enabled": True,
     "transit_tls_enabled": True,
+    "exit_warp_enabled": True,
+    "exit_reverse_probe_enabled": True,
     "awg_telegram_monitor_enabled": True,
     "entry_dns_dot_upstreams_resolved": [{"address": "10.77.0.1@53"}],
     "groups": {"entry": ["entry-managed"], "exit": ["exit-managed", "exit-standby-managed"], "front": ["front-managed"]},
@@ -105,6 +107,13 @@ class Server:
         self.audit_code = 0
         self.paths: dict | None = PATHS
         self.heal = "OK\x1fсамовосстановление: за 7 дней сбоев не было\x1f\x1f\n"
+        self.warp: str | None = "OK\x1fвыход в интернет: через WARP\x1fбез перерыва 3 ч\x1f\n"
+        # Обратная проверка: слышен ли ENTRY и строка программы для отчёта.
+        self.entry_silent = False
+        self.reverse: str | None = (
+            "INFO\x1fобратная проверка: ENTRY не слышен 25 мин\x1fзапросов отправлено: 7; TCP: ответ "
+            "есть; UDP: ответа нет\x1fчто дошло до ENTRY, показывает exit-path status на ENTRY\n"
+        )
         self.updates = "#checked\t2026-12-04 06:10 UTC\nOK\tkernel\tядро актуально\t\n"
         self.reboot = False
         ns = self.namespace
@@ -155,6 +164,16 @@ class Server:
             if argv[1:] != ["status", "--json"]:
                 return subprocess.CompletedProcess(argv, 2, "", "Использование: exit-path")
             return subprocess.CompletedProcess(argv, 0, json.dumps(self.paths), "")
+        if name == "exit-warp" and self.warp is not None:
+            if argv[1:] != ["status", "--report"]:
+                return subprocess.CompletedProcess(argv, 2, "", "Использование: exit-warp")
+            return subprocess.CompletedProcess(argv, 0, self.warp, "")
+        if name == "reverse-probe" and self.reverse is not None:
+            if argv[1:] == ["status", "--json"]:
+                return subprocess.CompletedProcess(argv, 0, json.dumps({"silent": self.entry_silent}), "")
+            if argv[1:] != ["status", "--report"]:
+                return subprocess.CompletedProcess(argv, 2, "", "Использование: reverse-probe")
+            return subprocess.CompletedProcess(argv, 0, self.reverse, "")
         return None
 
     def ui(self, width: int = 99):
@@ -297,6 +316,79 @@ class OtherRolesTests(unittest.TestCase):
         self.assertRegex(" ".join(text.split()), r"Канал ENTRY–EXIT ○ .*холодный резерв: туннель закрыт между проверками")
         self.assertIn("OK  EXIT: все проверки пройдены", text)
 
+    def test_exit_names_how_the_traffic_leaves_to_the_internet(self) -> None:
+        server = Server("exit")
+        text = server.screen()
+        self.assertRegex(text, r"Выход в интернет +✓ через WARP · без перерыва 3 ч")
+        self.assertRegex(" ".join(text.split()), r"Транзит ENTRY → EXIT → Cloudflare WARP → Интернет; пока WARP неисправен")
+        self.assertIn("OK  EXIT: все проверки пройдены", text)
+        # Строка есть и на коротком экране входа.
+        self.assertRegex(server.screen(login=True), r"Выход в интернет +✓ через WARP")
+
+    def test_direct_exit_after_a_warp_failure_is_a_remark_not_a_failure(self) -> None:
+        server = Server("exit")
+        server.warp = (
+            "WARN\x1fвыход в интернет: напрямую, WARP не отвечает\x1fс 12-04 10:02 UTC: рукопожатия с "
+            "Cloudflare ещё не было\x1fвернётся само; состояние на этом сервере: exit-warp status\n"
+        )
+        text = " ".join(server.screen().split())
+        self.assertIn("Выход в интернет ! напрямую, WARP не отвечает с 12-04 10:02 UTC: рукопожатия", text)
+        self.assertIn("WARN EXIT: сервер работает, есть замечания", text)
+        # Выбор оператора - не замечание.
+        server.warp = "INFO\x1fвыход в интернет: напрямую, WARP выключен командой exit-warp off\x1fс 12-04 10:02 UTC\x1f\n"
+        text = " ".join(server.screen().split())
+        self.assertIn("Выход в интернет · напрямую, WARP выключен командой exit-warp off с 12-04 10:02 UTC", text)
+        self.assertIn("OK EXIT: все проверки пройдены", text)
+
+    def test_silent_watchdog_is_named(self) -> None:
+        server = Server("exit")
+        server.warp = None
+        self.assertIn("сторож WARP не сообщил состояние", " ".join(server.screen().split()))
+
+    def test_reverse_probe_row_is_shown_only_while_entry_is_silent(self) -> None:
+        server = Server("exit")
+        # Пока ENTRY слышен, запросы не отправляются и показывать нечего.
+        self.assertNotIn("Обратная проверка", server.screen())
+        server.entry_silent = True
+        text = " ".join(server.screen().split())
+        self.assertIn(
+            "Обратная проверка · ENTRY не слышен 25 мин · запросов отправлено: 7; TCP: ответ есть; "
+            "UDP: ответа нет; подробно: reverse-probe status",
+            text,
+        )
+        # Это измерение: замечанием оно не становится.
+        self.assertIn("OK EXIT: все проверки пройдены", text)
+        # Программа не ответила: строки нет, экран не ломается.
+        server.reverse = None
+        self.assertNotIn("Обратная проверка", server.screen())
+
+    def test_cascade_without_the_reverse_probe_has_no_such_row_and_no_such_command(self) -> None:
+        server = Server("exit", exit_reverse_probe_enabled=False)
+        server.entry_silent = True
+        self.assertNotIn("Обратная проверка", server.screen())
+        self.assertFalse([name for name in server.names() if name.startswith("reverse-probe")])
+        # На ENTRY и FRONT строки нет и при включённой функции; флаг deploy - на ENTRY.
+        for role in ("entry", "front"):
+            other = Server(role)
+            other.entry_silent = True
+            self.assertNotIn("Обратная проверка", other.screen())
+            self.assertFalse([name for name in other.names() if name.startswith("reverse-probe")])
+        self.assertIn("--enable-reverse-probe | --disable-…", Server("entry").names())
+        self.assertNotIn("--enable-reverse-probe | --disable-…", Server("exit").names())
+        self.assertIn("reverse-probe status", Server("exit").names())
+
+    def test_cascade_without_warp_has_no_such_row_and_no_such_commands(self) -> None:
+        server = Server("exit", exit_warp_enabled=False)
+        text = server.screen()
+        self.assertNotIn("Выход в интернет", text)
+        self.assertNotIn("WARP", text)
+        self.assertRegex(text, r"Транзит +ENTRY → EXIT → Интернет")
+        self.assertFalse([name for name in server.names() if name.startswith("exit-warp")])
+        # На ENTRY и FRONT строки нет и при включённой функции.
+        for role in ("entry", "front"):
+            self.assertNotIn("Выход в интернет", Server(role).screen())
+            self.assertFalse([name for name in Server(role).names() if name.startswith("exit-warp")])
+
     def test_front_shows_entrances_and_users(self) -> None:
         text = Server("front").screen()
         self.assertRegex(text, r"FRONT · этот сервер +✓ kalimera@203\.0\.113\.30:56777")
@@ -314,7 +406,7 @@ class CatalogueTests(unittest.TestCase):
     # Команды из kalimera-shell-tools, которых нет на сервере этой роли.
     ONLY = {
         "vless-user": {"front"},
-        "transport-guard": {"exit"},
+        "transport-guard": {"exit"}, "exit-warp": {"exit"}, "reverse-probe": {"exit"},
         "cascade-check": {"entry"}, "cascade-reboot": {"entry"}, "maintenance-time": {"entry"},
         "exit-path": {"entry"}, "kalimera-deploy": {"entry"}, "vpn-user": {"entry"},
         "awg-mobile": {"entry"}, "awg-old": {"entry"}, "dns-status": {"entry"}, "dot-switch": {"entry"},

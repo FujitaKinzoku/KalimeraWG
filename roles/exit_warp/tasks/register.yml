@@ -1,0 +1,122 @@
+---
+# Одна попытка регистрации устройства WARP. Файл подключается в цикле: следующая
+# попытка выполняется, только если предыдущая не удалась.
+#
+# wgcf - сторонняя программа, которая обращается к серверам Cloudflare. Она
+# запускается одноразовой службой systemd от одноразового пользователя: без
+# прав root, без доступа к домашним каталогам и устройствам, с записью только в
+# собственный временный каталог. Root после неё лишь переносит два готовых файла.
+
+- name: Попытка регистрации устройства WARP
+  when: not (exit_warp_registered | bool)
+  block:
+    - name: Загрузка закреплённой программы wgcf
+      ansible.builtin.get_url:
+        url: "{{ exit_warp_wgcf_packages[ansible_architecture].url }}"
+        dest: "{{ exit_warp_wgcf_path }}"
+        checksum: "{{ exit_warp_wgcf_packages[ansible_architecture].checksum }}"
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Очистка временного каталога регистрации WARP
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - "/var/lib/{{ exit_warp_register_state }}"
+        - "/var/lib/private/{{ exit_warp_register_state }}"
+      changed_when: false
+
+    # --accept-tos принимает условия использования Cloudflare: согласие владельца
+    # установщик получил до включения функции (kalimera-deploy --enable-exit-warp).
+    - name: Регистрация устройства WARP и создание профиля WireGuard
+      ansible.builtin.command:
+        argv: "{{ exit_warp_sandbox + ['--unit=' ~ exit_warp_register_unit ~ '-' ~ item[0]] + exit_warp_wgcf + item }}"
+      vars:
+        exit_warp_sandbox:
+          - /usr/bin/systemd-run
+          - --wait
+          - --collect
+          - --pipe
+          - --quiet
+          - --property=DynamicUser=yes
+          - "--property=StateDirectory={{ exit_warp_register_state }}"
+          - "--property=WorkingDirectory=/var/lib/{{ exit_warp_register_state }}"
+          - --property=NoNewPrivileges=yes
+          - --property=ProtectSystem=strict
+          - --property=ProtectHome=yes
+          - --property=PrivateDevices=yes
+          - --property=PrivateTmp=yes
+          - --property=ProtectKernelModules=yes
+          - --property=ProtectKernelTunables=yes
+          - --property=ProtectControlGroups=yes
+          - --property=RestrictSUIDSGID=yes
+          - --property=CapabilityBoundingSet=
+          - --property=UMask=0077
+          - "--property=RuntimeMaxSec={{ exit_warp_register_timeout_seconds | int }}"
+        exit_warp_wgcf:
+          - "{{ exit_warp_wgcf_path }}"
+          - --config
+          - "/var/lib/{{ exit_warp_register_state }}/wgcf-account.toml"
+      loop:
+        - [register, --accept-tos]
+        - [generate, --profile, "/var/lib/{{ exit_warp_register_state }}/wgcf-profile.conf"]
+      loop_control:
+        label: "wgcf {{ item[0] }}"
+      changed_when: true
+      # Вывод wgcf содержит сведения об учётной записи WARP.
+      no_log: true
+
+    - name: Проверка файлов регистрации WARP
+      ansible.builtin.stat:
+        path: "/var/lib/private/{{ exit_warp_register_state }}/{{ item }}"
+      loop:
+        - wgcf-account.toml
+        - wgcf-profile.conf
+      register: exit_warp_register_files
+      failed_when: not exit_warp_register_files.stat.exists or exit_warp_register_files.stat.size | int == 0
+
+    - name: Перенос учётной записи и профиля WARP в каталог секретов
+      ansible.builtin.copy:
+        src: "/var/lib/private/{{ exit_warp_register_state }}/{{ item.src }}"
+        dest: "{{ item.dest }}"
+        remote_src: true
+        owner: root
+        group: root
+        mode: "0600"
+      loop:
+        - {src: wgcf-account.toml, dest: "{{ exit_warp_account_path }}"}
+        - {src: wgcf-profile.conf, dest: "{{ exit_warp_profile_path }}"}
+      loop_control:
+        label: "{{ item.dest }}"
+      no_log: true
+
+    - name: Отметка состоявшейся регистрации WARP
+      ansible.builtin.set_fact:
+        exit_warp_registered: true
+
+  rescue:
+    # Неполная пара файлов хуже отсутствия: сторож принял бы её за регистрацию.
+    - name: Удаление неполных файлов регистрации WARP
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - "{{ exit_warp_account_path }}"
+        - "{{ exit_warp_profile_path }}"
+
+    - name: Пауза перед следующей попыткой регистрации WARP
+      ansible.builtin.wait_for:
+        timeout: 10
+      when: exit_warp_attempt | int < exit_warp_register_attempts | int
+
+  always:
+    - name: Удаление временного каталога регистрации WARP
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - "/var/lib/{{ exit_warp_register_state }}"
+        - "/var/lib/private/{{ exit_warp_register_state }}"
+      changed_when: false

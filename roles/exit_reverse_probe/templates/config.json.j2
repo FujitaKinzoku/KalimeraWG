@@ -1,0 +1,34 @@
+{#
+  Настройки обратной проверки на EXIT. Секретов здесь нет. Подпись сервера
+  появляется, только когда EXIT в каскаде два. Холодный резерв определяется так
+  же, как в сводном экране сервера: при нём долгое молчание ENTRY - обычное
+  состояние отдыхающего сервера.
+#}
+{% set exits = (groups | default({})).get('exit', []) %}
+{% set server_label = '' if exits | length < 2
+   else ('основной EXIT' if (inventory_hostname | default('')) == exits[0] else 'резервный EXIT') %}
+{% set cold = (entry_exit_path_cold_standby | default(true) | bool)
+              and (entry_exit_path_diagnosis_enabled | default(true) | bool)
+              and (security_liveness_enabled | default(true) | bool)
+              and not (awg3_transit_enabled | default(false) | bool)
+              and exits | length > 1 %}
+{{ {
+  'node': 'EXIT',
+  'server_label': server_label,
+  'cold_standby': cold,
+  'peer_ipv4': security_interserver_peer_ipv4,
+  'awg_interface': exit_awg_interface,
+  'port': exit_reverse_probe_port | int,
+  'confirm_port': exit_reverse_probe_confirm_port | int,
+  'quiet_seconds': exit_reverse_probe_quiet_seconds | int,
+  'fast_seconds': exit_reverse_probe_fast_seconds | int,
+  'fast_interval_seconds': [exit_reverse_probe_fast_interval_seconds[0] | int,
+                            exit_reverse_probe_fast_interval_seconds[1] | int],
+  'slow_interval_seconds': [exit_reverse_probe_slow_interval_seconds[0] | int,
+                            exit_reverse_probe_slow_interval_seconds[1] | int],
+  'tcp_timeout_seconds': exit_reverse_probe_tcp_timeout_seconds | int,
+  'udp_wait_seconds': exit_reverse_probe_udp_wait_seconds | int,
+  'udp_payload_bytes': [exit_reverse_probe_udp_payload_bytes[0] | int,
+                        exit_reverse_probe_udp_payload_bytes[1] | int],
+  'state_dir': exit_reverse_probe_state_dir
+} | to_nice_json(ensure_ascii=False) }}

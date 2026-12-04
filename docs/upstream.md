@@ -96,3 +96,21 @@ userspace-движок выбран, исходники скачиваются �
 Ревизия совпадает с проверенным деревом в предоставленном пользователем
 `ubuntu-server-bootstrap-v15`. Из архива не переносились SSH-ключи, сетевые
 настройки или иные файлы состояния.
+
+## Регистрация Cloudflare WARP: wgcf
+
+Роль `exit_warp` (выход через WARP, [exit-warp.md](exit-warp.md)) использует
+официальный артефакт выпуска [ViRb3/wgcf](https://github.com/ViRb3/wgcf):
+
+- релиз: `v2.3.1` от 11 октября 2026 года;
+- файлы: `wgcf_2.3.1_linux_amd64` (SHA-256
+  `4fb7a136aa470ece11d17949c7db07b040ec9c604742dc8680bcf1889f85d0c8`) и
+  `wgcf_2.3.1_linux_arm64` (SHA-256
+  `710ab2d8ac145d81a4cf0c11bdb0e05914f77ae2a45f67b87e718d84b4cb7301`);
+- источник: https://github.com/ViRb3/wgcf/releases/tag/v2.3.1;
+- лицензия: MIT.
+
+Программа загружается, только когда функция включена и устройство ещё не
+зарегистрировано, и запускается один раз: без прав root, в изолированном
+окружении systemd. Версия и суммы заданы в `roles/exit_warp/defaults/main.yml`.
+Сам туннель держит модуль WireGuard из ядра Ubuntu и пакет `wireguard-tools`.

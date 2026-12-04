@@ -125,6 +125,14 @@ classify() {
         'сторож транспорта держит открытым один транспорт туннеля')
             # Цепочку межсетевого экрана собирает сам сторож: достаточно его запустить.
             plan_action=transport_guard_run ;;
+        'таймер сторожа WARP')
+            plan_action=timer_exit_warp ;;
+        'программа и настройки сторожа WARP установлены')
+            plan_reason=deploy ;;
+        'таймер обратной проверки')
+            plan_action=timer_reverse_probe ;;
+        'программа и настройки обратной проверки установлены')
+            plan_reason=deploy ;;
         'служба AWG 3+ EXIT сервера'|'служба AWG EXIT сервера'|'интерфейс AWG EXIT сервера'|'состояние AWG 3+ EXIT сервера доступно'|'состояние AWG EXIT сервера доступно'|'свежий handshake EXIT–ENTRY')
             plan_action=transit ;;
         'ограниченный NAT EXIT сервера'|'изоляция клиентов EXIT сервера'|'исходящий TCP MSS EXIT сервера'|'входящий TCP MSS EXIT сервера')
@@ -209,7 +217,7 @@ classify_unit() {
     case "$1" in
         awg-maintenance.service)
             plan_action=unit_maintenance ;;
-        kalimera-updates.service|awg-ru-zone-update.service|kalimera-dns-warm.service|awg-telegram-monitor.service|awg-ru-proxy-watch.service|kalimera-exit-path.service|kalimera-transport-guard.service|certbot.service|awg-local-peer-apply.service)
+        kalimera-updates.service|awg-ru-zone-update.service|kalimera-dns-warm.service|awg-telegram-monitor.service|awg-ru-proxy-watch.service|kalimera-exit-path.service|kalimera-transport-guard.service|kalimera-exit-warp.service|kalimera-reverse-probe.service|certbot.service|awg-local-peer-apply.service)
             plan_action="unit_rerun:$1" ;;
         kalimera-transit-tls.service|kalimera-transit-tls@*.service)
             # Службу запасного транспорта запускают сторож транспорта на EXIT и
@@ -244,7 +252,7 @@ readonly -a action_order=(
     domain_sync dnsmasq
     front_backend xray vless_sync front_site nginx certbot
     timer_audit timer_telegram timer_self timer_proxy_watch timer_exit_path
-    timer_transport_guard transport_guard_run unit_maintenance
+    timer_transport_guard transport_guard_run timer_exit_warp timer_reverse_probe unit_maintenance
 )
 
 action_title() {
@@ -281,7 +289,7 @@ action_title() {
         nginx) echo 'перезапуск Nginx' ;;
         front_site) echo 'пересборка сайта FRONT' ;;
         certbot) echo 'продление TLS-сертификата' ;;
-        timer_audit|timer_telegram|timer_self|timer_proxy_watch|timer_exit_path|timer_transport_guard) echo 'включение таймера' ;;
+        timer_audit|timer_telegram|timer_self|timer_proxy_watch|timer_exit_path|timer_transport_guard|timer_exit_warp|timer_reverse_probe) echo 'включение таймера' ;;
         transport_guard_run) echo 'запуск сторожа транспорта' ;;
         unit_maintenance) echo 'повторный запуск ночного обслуживания' ;;
         unit_rerun:*) echo "повторный запуск ${1#unit_rerun:}" ;;
@@ -413,6 +421,12 @@ run_action() {
             systemctl reset-failed {{ transport_guard_service_name | default('kalimera-transport-guard.service') | quote }} 2>/dev/null || true
             systemctl start {{ transport_guard_service_name | default('kalimera-transport-guard.service') | quote }}
             ;;
+{% endif %}
+{% if exit_warp_enabled | default(false) | bool %}
+        timer_exit_warp) systemctl enable --now {{ exit_warp_timer_name | default('kalimera-exit-warp.timer') | quote }} ;;
+{% endif %}
+{% if exit_reverse_probe_enabled | default(false) | bool %}
+        timer_reverse_probe) systemctl enable --now {{ exit_reverse_probe_timer_name | default('kalimera-reverse-probe.timer') | quote }} ;;
 {% endif %}
 {% endif %}
 {% if awg_node_role | default('') == 'front' %}

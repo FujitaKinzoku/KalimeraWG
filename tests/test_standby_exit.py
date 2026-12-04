@@ -1518,6 +1518,27 @@ class CascadeCheckStandbyTests(unittest.TestCase):
         self.assertEqual(rows[1][2], "пути до EXIT: резервный EXIT: отвечает 0 из 3 проверочных адресов")
         self.assertIn("exit-path status", rows[1][4])
 
+    def test_information_rows_of_the_selector_are_ordinary_rows(self) -> None:
+        # Сведения, например время последнего запроса обратной проверки: строка в
+        # отчёте есть, а замечания и рекомендации нет.
+        self.exit_path.write_text(
+            "#!/bin/sh\n"
+            "printf 'OK\\tосновной EXIT: отвечает 3 из 3 проверочных адресов\\n'\n"
+            "printf 'INFO\\tрезервный EXIT: запросы обратной проверки: последний 4 мин назад (TCP и UDP)\\n'\n"
+            "printf 'DEBUG\\tстрока неизвестного уровня\\n'\n"
+            "printf 'OK\\tзарубежный трафик идёт через основной EXIT\\n'\n",
+            encoding="utf-8",
+        )
+        self.exit_path.chmod(0o755)
+        result = self.run_body('path_rows\ncat "$rows_file"\n')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        rows = [line.split("\t") for line in result.stdout.splitlines()]
+        self.assertEqual([row[:2] for row in rows], [["ENTRY", "OK"]] * 3)
+        self.assertEqual(
+            rows[1][2], "пути до EXIT: резервный EXIT: запросы обратной проверки: последний 4 мин назад (TCP и UDP)"
+        )
+        self.assertEqual(rows[1][3:5], ["", ""])
+
     def test_silent_selector_is_a_warning(self) -> None:
         self.exit_path.write_text("#!/bin/sh\nexit 2\n", encoding="utf-8")
         self.exit_path.chmod(0o755)

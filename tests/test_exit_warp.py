@@ -1,0 +1,1645 @@
+"""Выход через WARP на EXIT (roles/exit_warp, docs/exit-warp.md).
+
+Решение владельца: адрес, с которым соединяется ENTRY, не должен быть адресом,
+который видят сайты, но доступность важнее - отказ WARP не должен останавливать
+клиентов. Сторож проверяется на подставном сервере: тот хранит интерфейсы,
+правила маршрутизации и правила iptables так же, как их видит программа через
+команды ip, wg и iptables. Проверки туннеля подменяются: ни одного настоящего
+соединения тесты не открывают.
+"""
+
+from __future__ import annotations
+
+import base64
+import contextlib
+import importlib.util
+import io
+import json
+import os
+import re
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import jinja2
+import yaml
+
+from test_one_run_install import NOTHING, WizardCase
+from test_standby_exit import InstallerCase, deploy
+
+ROOT = Path(__file__).parents[1]
+ROLE = ROOT / "roles" / "exit_warp"
+PROGRAM = ROLE / "files" / "kalimera-exit-warp.py"
+SPEC = importlib.util.spec_from_file_location("kalimera_exit_warp", PROGRAM)
+warp = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(warp)
+
+IFACE = "kwarp"
+TRANSIT = "awg0"
+SUBNET = "10.77.0.0/24"
+TABLE = 4100
+PRIORITY = 4090
+NOTIFY = "/usr/local/sbin/awg-telegram-monitor"
+ENDPOINT_HOST = "warp.example.invalid"
+ENDPOINT_ADDRESS = "203.0.113.5"
+PRIVATE_KEY = base64.b64encode(bytes(range(32))).decode()
+PUBLIC_KEY = base64.b64encode(bytes(range(32, 64))).decode()
+PROFILE = (
+    "[Interface]\n"
+    f"PrivateKey = {PRIVATE_KEY}\n"
+    "Address = 172.16.0.2/32, 2001:db8::2/128\n"
+    "DNS = 192.0.2.53\n"
+    "MTU = 1280\n"
+    "[Peer]\n"
+    f"PublicKey = {PUBLIC_KEY}\n"
+    "AllowedIPs = 0.0.0.0/0, ::/0\n"
+    f"Endpoint = {ENDPOINT_HOST}:2408\n"
+)
+TARGETS = [["192.0.2.1", 443], ["198.51.100.1", 443], ["203.0.113.1", 443]]
+SYSTEM_RULES = [(0, ["lookup", "local"]), (32766, ["lookup", "main"]), (32767, ["lookup", "default"])]
+PERMANENT = [
+    (PRIORITY, ["to", SUBNET, "lookup", "main"]),
+    (PRIORITY + 1, ["oif", IFACE, "lookup", str(TABLE)]),
+]
+SWITCH = [
+    (PRIORITY + 2, ["iif", TRANSIT, "lookup", str(TABLE)]),
+    (PRIORITY + 3, ["uidrange", "109-109", "lookup", str(TABLE)]),
+]
+CLAMP = ["-p", "tcp", "--tcp-flags", "SYN,RST", "SYN", "-j", "TCPMSS", "--set-mss", "1240"]
+FIREWALL = {
+    ("nat", "POSTROUTING"): [["-s", SUBNET, "-o", IFACE, "-j", "MASQUERADE"]],
+    ("mangle", "FORWARD"): [["-o", IFACE, *CLAMP], ["-i", IFACE, *CLAMP]],
+}
+
+
+class FakeServer:
+    """Сеть EXIT глазами программы: интерфейсы, правила, туннель и ответы интернета."""
+
+    def __init__(self) -> None:
+        self.now = 0
+        self.module = True
+        self.interfaces: dict[str, dict] = {}
+        self.rules: list[tuple[int, list[str]]] = list(SYSTEM_RULES)
+        self.routes: dict[str, list[str]] = {}
+        self.firewall: dict[tuple[str, str], list[list[str]]] = {}
+        # Что отвечает интернет: возраст рукопожатия, строка warp= проверочной
+        # страницы и число проверочных адресов, ответивших через WARP и напрямую.
+        self.handshake_age: int | None = 20
+        self.trace: str | None = "on"
+        self.warp_answers = 3
+        self.direct_answers = 3
+        self.rule_add_fails = False
+        self.detached = False
+        self.notify_code = 0
+        self.notices: list[str] = []
+        self.flushes: list[list[str]] = []
+        self.configs: list[tuple[int, str]] = []
+        self.calls: list[list[str]] = []
+
+    # --- команды, которые выполняет программа ---
+
+    def run(self, argv: list[str], timeout: int = 15) -> subprocess.CompletedProcess[str]:
+        self.calls.append(list(argv))
+        done = lambda code=0, out="": subprocess.CompletedProcess(argv, code, out, "")  # noqa: E731
+        if argv[0] == "ip":
+            return self.ip([word for word in argv[1:] if word not in ("-4", "-o")], done)
+        if argv[0] == "wg":
+            return self.wg(argv[1:], done)
+        if argv[:3] == ["iptables", "-w", "10"]:
+            return self.iptables(argv[3:], done)
+        if argv[0] == NOTIFY:
+            if self.notify_code == 0:
+                self.notices.append(argv[-1])
+            return done(self.notify_code)
+        if Path(argv[0]).name in ("conntrack", "unbound-control"):
+            self.flushes.append(list(argv))
+        return done()
+
+    def ip(self, args: list[str], done) -> subprocess.CompletedProcess[str]:
+        if args[:3] == ["link", "show", "dev"]:
+            link = self.interfaces.get(args[3])
+            if link is None:
+                return done(1)
+            flags = "POINTOPOINT,NOARP" + (",UP,LOWER_UP" if link["up"] else "")
+            return done(0, f"7: {args[3]}: <{flags}> mtu {link['mtu']} qdisc noqueue state UNKNOWN \n")
+        if args[:3] == ["link", "add", "dev"]:
+            if not self.module or args[3] in self.interfaces:
+                return done(1)
+            self.interfaces[args[3]] = {
+                "mtu": 1420, "up": False, "addresses": [], "peers": {}, "listen_port": 0, "private": "",
+            }
+            return done()
+        if args[:3] == ["link", "set", "dev"]:
+            link = self.interfaces[args[3]]
+            link["mtu"] = int(args[args.index("mtu") + 1])
+            link["up"] = "up" in args
+            return done()
+        if args[:3] == ["link", "delete", "dev"]:
+            return done(0 if self.interfaces.pop(args[3], None) is not None else 1)
+        if args[:3] == ["address", "show", "dev"]:
+            link = self.interfaces.get(args[3])
+            if link is None:
+                return done(1)
+            return done(0, "".join(f"7: {args[3]}    inet {item} scope global {args[3]}\n" for item in link["addresses"]))
+        if args[:2] == ["address", "replace"]:
+            self.interfaces[args[4]]["addresses"] = [args[2]]
+            return done()
+        if args[:3] == ["route", "show", "table"]:
+            return done(0, "".join(line + "\n" for line in self.routes.get(args[3], [])))
+        if args[:2] == ["route", "replace"]:
+            self.routes[args[args.index("table") + 1]] = [f"default dev {args[args.index('dev') + 1]} scope link"]
+            return done()
+        if args[:3] == ["route", "flush", "table"]:
+            self.routes.pop(args[3], None)
+            return done()
+        if args[:2] == ["rule", "show"]:
+            lines = []
+            for priority, selector in sorted(self.rules, key=lambda rule: rule[0]):
+                words = list(selector)
+                if self.detached and "iif" in words:
+                    words.insert(words.index("iif") + 2, "[detached]")
+                lines.append(f"{priority}:\tfrom all {' '.join(words)}\n")
+            return done(0, "".join(lines))
+        if args[:3] == ["rule", "add", "priority"]:
+            if self.rule_add_fails:
+                return done(2)
+            self.rules.append((int(args[3]), args[4:]))
+            return done()
+        if args[:3] == ["rule", "del", "priority"]:
+            for rule in self.rules:
+                if rule[0] == int(args[3]):
+                    self.rules.remove(rule)
+                    return done()
+            return done(2)
+        raise AssertionError(f"неизвестная команда ip: {args}")
+
+    def wg(self, args: list[str], done) -> subprocess.CompletedProcess[str]:
+        link = self.interfaces.get(args[1])
+        if link is None:
+            return done(1)
+        if args[0] == "show" and args[2] == "peers":
+            return done(0, "".join(key + "\n" for key in link["peers"]))
+        if args[0] == "show" and args[2] == "listen-port":
+            return done(0, f"{link['listen_port']}\n")
+        if args[0] == "show" and args[2] == "latest-handshakes":
+            stamp = 0 if self.handshake_age is None else self.now - self.handshake_age
+            return done(0, "".join(f"{key}\t{stamp}\n" for key in link["peers"]))
+        if args[0] == "setconf":
+            path = Path(args[2])
+            text = path.read_text(encoding="utf-8")
+            self.configs.append((stat.S_IMODE(path.stat().st_mode), text))
+            values = dict(line.split(" = ", 1) for line in text.splitlines() if " = " in line)
+            link["private"] = values["PrivateKey"]
+            link["listen_port"] = int(values["ListenPort"])
+            link["peers"] = {values["PublicKey"]: {"endpoint": values["Endpoint"], "allowed": values["AllowedIPs"]}}
+            return done()
+        if args[0] == "set" and args[2] == "peer" and args[4] == "endpoint":
+            link["peers"][args[3]]["endpoint"] = args[5]
+            return done()
+        raise AssertionError(f"неизвестная команда wg: {args}")
+
+    def iptables(self, args: list[str], done) -> subprocess.CompletedProcess[str]:
+        table, action, chain, rule = args[1], args[2], args[3], args[4:]
+        rules = self.firewall.setdefault((table, chain), [])
+        if action == "-C":
+            return done(0 if rule in rules else 1)
+        if action == "-A":
+            rules.append(rule)
+            return done()
+        if action == "-D":
+            if rule not in rules:
+                return done(1)
+            rules.remove(rule)
+            return done()
+        raise AssertionError(f"неизвестная команда iptables: {args}")
+
+    # --- что видно снаружи ---
+
+    def own_rules(self) -> list[tuple[int, list[str]]]:
+        return sorted(rule for rule in self.rules if rule not in SYSTEM_RULES)
+
+    def endpoint(self) -> str:
+        return self.interfaces[IFACE]["peers"][PUBLIC_KEY]["endpoint"]
+
+    def changes(self) -> list[list[str]]:
+        """Команды, которые что-то меняют в сети сервера."""
+        changing = []
+        for argv in self.calls:
+            if argv[0] == "ip" and any(word in argv for word in ("add", "del", "replace", "set", "delete", "flush")):
+                changing.append(argv)
+            elif argv[0] == "wg" and argv[1] in ("set", "setconf"):
+                changing.append(argv)
+            elif argv[0] == "iptables" and argv[5] in ("-A", "-D"):
+                changing.append(argv)
+        return changing
+
+
+class WarpCase(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.dir = Path(self.tmp.name)
+        self.profile_path = self.dir / "secret" / "profile.conf"
+        self.profile_path.parent.mkdir()
+        self.profile_path.write_text(PROFILE, encoding="utf-8")
+        self.document = {
+            "node": "EXIT",
+            "server_label": "",
+            "interface": IFACE,
+            "table": TABLE,
+            "rule_priority": PRIORITY,
+            "listen_port": 51871,
+            "profile_path": str(self.profile_path),
+            "transit_interface": TRANSIT,
+            "transit_subnet": SUBNET,
+            "peer_address": "10.77.0.2",
+            "resolver_user": "unbound",
+            "probe_targets": TARGETS,
+            "probe_quorum": 2,
+            "fail_threshold": 3,
+            "recover_seconds": 300,
+            "recover_max_seconds": 3600,
+            "start_seconds": 60,
+            "endpoint_ports": [2408, 500, 1701, 4500],
+            "endpoint_rotate_ticks": 2,
+            "state_dir": str(self.dir / "run"),
+            "data_dir": str(self.dir / "lib"),
+            "notify_command": [NOTIFY, "--notify"],
+        }
+        self.cfg = warp.Config(self.document)
+        self.server = FakeServer()
+        self.logged: list[str] = []
+        server = self.server
+
+        def tcp_connect(interface, host, port, timeout) -> bool:
+            index = [target[0] for target in TARGETS].index(host)
+            return index < (server.warp_answers if interface == IFACE else server.direct_answers)
+
+        def fetch_trace(interface, host, timeout):
+            self.assertEqual(interface, IFACE)
+            return None if server.trace is None else f"fl=0\nh={host}\nwarp={server.trace}\ngateway=off\n"
+
+        tools = {"conntrack": "/usr/sbin/conntrack", "unbound-control": "/usr/sbin/unbound-control"}
+        for name, replacement in {
+            "run": server.run,
+            "tcp_connect": tcp_connect,
+            "fetch_trace": fetch_trace,
+            "resolve_ipv4": lambda host, timeout=8.0: ENDPOINT_ADDRESS,
+            "log": self.logged.append,
+        }.items():
+            patcher = mock.patch.object(warp, name, replacement)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        for patcher in (
+            mock.patch.object(warp.shutil, "which", side_effect=tools.get),
+            mock.patch.object(warp.pwd, "getpwnam", return_value=mock.Mock(pw_uid=109)),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def tick(self, now: int) -> dict:
+        self.server.now = now
+        state = warp.tick(self.cfg, now)
+        self.assert_own_traffic_stays_direct()
+        return state
+
+    def ticks(self, start: int, count: int, step: int = 30) -> dict:
+        state: dict = {}
+        for index in range(count):
+            state = self.tick(start + index * step)
+        return state
+
+    def bring_up(self, start: int = 1000) -> int:
+        """Довести сторожа до режима WARP; возвращает время последней проверки."""
+        state = self.ticks(start, 3)
+        self.assertEqual(state["mode"], "warp")
+        return start + 60
+
+    def break_handshake(self) -> None:
+        self.server.handshake_age = 900
+
+    def assert_own_traffic_stays_direct(self) -> None:
+        """Через WARP идут только пересылаемый трафик клиентов и запросы резолвера."""
+        allowed = PERMANENT + SWITCH
+        for rule in self.server.own_rules():
+            self.assertIn(rule, allowed)
+        for rule in self.server.rules:
+            # Правило без отбора или по отметке увело бы в WARP трафик самого сервера.
+            if str(TABLE) in rule[1]:
+                self.assertIn(rule[1][0], ("oif", "iif", "uidrange"))
+            self.assertNotIn("fwmark", rule[1])
+        for table, lines in self.server.routes.items():
+            self.assertEqual(table, str(TABLE), "маршруты меняются только в таблице WARP")
+        for argv in self.server.calls:
+            if argv[:4] == ["ip", "-4", "route", "replace"]:
+                self.assertEqual(argv[-2:], ["table", str(TABLE)])
+        for key, rules in self.server.firewall.items():
+            for rule in rules:
+                self.assertIn(rule, FIREWALL.get(key, []))
+
+    def events(self) -> list[dict]:
+        return warp.read_events(self.cfg)
+
+
+class DecisionTests(WarpCase):
+    def test_healthy_tunnel_takes_the_traffic_after_the_start_delay(self) -> None:
+        state = self.tick(1000)
+        self.assertEqual(state["mode"], "starting")
+        self.assertEqual(self.server.own_rules(), PERMANENT, "до подтверждения трафик идёт напрямую")
+        state = self.tick(1030)
+        self.assertEqual(state["mode"], "starting", "30 секунд исправности - меньше срока включения")
+        state = self.tick(1060)
+        self.assertEqual(state["mode"], "warp")
+        self.assertEqual(self.server.own_rules(), PERMANENT + SWITCH)
+        # Первое включение - не восстановление: уведомления нет.
+        self.assertEqual(self.server.notices, [])
+        self.assertEqual([event["to"] for event in self.events()], ["warp"])
+        self.assertIn("зарубежный трафик направлен через WARP", self.logged)
+
+    def test_tunnel_is_built_from_the_profile_without_ipv6(self) -> None:
+        self.tick(1000)
+        link = self.server.interfaces[IFACE]
+        self.assertEqual(link["addresses"], ["172.16.0.2/32"])
+        self.assertEqual((link["mtu"], link["up"], link["listen_port"]), (1280, True, 51871))
+        self.assertEqual(self.server.routes, {str(TABLE): [f"default dev {IFACE} scope link"]})
+        self.assertEqual(self.server.firewall, FIREWALL)
+        (mode, text), = self.server.configs
+        self.assertEqual(mode, 0o600)
+        self.assertIn(f"PrivateKey = {PRIVATE_KEY}\n", text)
+        self.assertIn("AllowedIPs = 0.0.0.0/0\n", text)
+        self.assertIn(f"Endpoint = {ENDPOINT_ADDRESS}:2408\n", text)
+        self.assertIn("PersistentKeepalive = 25\n", text)
+        self.assertNotIn("::", text)
+        self.assertNotIn("2001:db8", text)
+        # Файл с закрытым ключом не остаётся в /run, ключа нет и в состоянии.
+        self.assertFalse((self.dir / "run" / "wg.conf").exists())
+        self.assertNotIn(PRIVATE_KEY, (self.dir / "run" / "state.json").read_text(encoding="utf-8"))
+
+    def test_stale_handshake_falls_back_after_exactly_three_failures(self) -> None:
+        now = self.bring_up()
+        self.break_handshake()
+        state = self.ticks(now + 30, 2)
+        self.assertEqual(state["mode"], "warp", "две неудачи - ещё не отказ")
+        self.assertEqual(self.server.own_rules(), PERMANENT + SWITCH)
+        self.assertEqual(self.server.notices, [])
+        state = self.tick(now + 90)
+        self.assertEqual(state["mode"], "direct")
+        self.assertEqual(self.server.own_rules(), PERMANENT, "переключаемые правила сняты")
+        self.assertIn("последнее рукопожатие с Cloudflare было 15 мин назад", state["reason"])
+        self.assertEqual(len(self.server.notices), 1)
+        self.assertEqual(self.events()[-1]["to"], "direct")
+
+    def test_single_failure_between_good_checks_changes_nothing(self) -> None:
+        now = self.bring_up()
+        self.break_handshake()
+        self.ticks(now + 30, 2)
+        self.server.handshake_age = 20
+        state = self.tick(now + 90)
+        self.assertEqual((state["mode"], state["fail"]), ("warp", 0))
+        self.break_handshake()
+        state = self.ticks(now + 120, 2)
+        self.assertEqual(state["mode"], "warp", "счёт неудач начался заново")
+
+    def test_trace_without_warp_is_a_failure(self) -> None:
+        now = self.bring_up()
+        self.server.trace = "off"
+        state = self.ticks(now + 30, 3)
+        self.assertEqual(state["mode"], "direct")
+        self.assertIn("warp=off", state["reason"])
+        self.assertIn("запрос идёт не через WARP", state["reason"])
+
+    def test_silent_trace_page_is_a_failure(self) -> None:
+        now = self.bring_up()
+        self.server.trace = None
+        state = self.ticks(now + 30, 3)
+        self.assertEqual(state["mode"], "direct")
+        self.assertIn("проверочная страница Cloudflare через туннель не отвечает", state["reason"])
+
+    def test_warp_plus_counts_as_working(self) -> None:
+        self.server.trace = "plus"
+        self.bring_up()
+
+    def test_outside_addresses_failing_while_cloudflare_answers_is_a_failure(self) -> None:
+        # Известный отказ WARP: сама Cloudflare открывается, остальной интернет нет.
+        now = self.bring_up()
+        self.server.warp_answers = 1
+        state = self.ticks(now + 30, 3)
+        self.assertEqual(state["mode"], "direct")
+        # Проверочную страницу у туннеля, не прошедшего адреса, уже не спрашивают:
+        # её тайм-ауты только затянули бы переход на прямой выход.
+        self.assertEqual((state["checks"]["trace"], state["checks"]["trace_asked"]), ("", False))
+        self.assertIn("через WARP отвечают 1 из 3 проверочных адресов вне сети Cloudflare", state["reason"])
+        rows = dict((label, (value, level)) for label, value, level in warp.check_rows(self.cfg, state))
+        self.assertEqual(rows["Страница Cloudflare"][1], "INFO")
+        self.assertIn("не запрашивалась", rows["Страница Cloudflare"][0])
+
+    def test_good_page_answer_is_trusted_for_the_configured_time(self) -> None:
+        now = self.bring_up()
+        self.cfg.trace_interval = 60
+        asked: list[int] = []
+        real = warp.read_trace
+        with mock.patch.object(warp, "read_trace", side_effect=lambda cfg: asked.append(1) or real(cfg)):
+            # Хороший ответ получен при последней проверке bring_up: минуту ему верят.
+            state = self.ticks(now + 10, 5, step=10)
+            self.assertEqual(state["mode"], "warp")
+            self.assertEqual(len(asked), 0)
+            # Через минуту страницу спрашивают снова.
+            self.ticks(now + 70, 1)
+            self.assertEqual(len(asked), 1)
+            # Плохой ответ не запоминается: его переспрашивают при каждой проверке.
+            self.server.trace = "off"
+            self.ticks(now + 140, 2, step=10)
+            self.assertEqual(len(asked), 3)
+
+    def test_one_silent_outside_address_is_within_the_quorum(self) -> None:
+        now = self.bring_up()
+        self.server.warp_answers = 2
+        state = self.ticks(now + 30, 4)
+        self.assertEqual(state["mode"], "warp")
+
+    def test_server_without_uplink_does_not_switch_or_notify(self) -> None:
+        now = self.bring_up()
+        self.break_handshake()
+        self.server.trace = None
+        self.server.warp_answers = self.server.direct_answers = 0
+        state = self.ticks(now + 30, 10)
+        self.assertEqual(state["mode"], "warp")
+        self.assertEqual(state["fail"], 0, "без связи у сервера отказ WARP не считается")
+        self.assertIs(state["checks"]["uplink"], False)
+        self.assertEqual(self.server.own_rules(), PERMANENT + SWITCH)
+        self.assertEqual(self.server.notices, [])
+        # Связь вернулась, а WARP нет: с этого момента счёт идёт как обычно.
+        self.server.direct_answers = 3
+        state = self.ticks(now + 330, 3)
+        self.assertEqual(state["mode"], "direct")
+        self.assertEqual(len(self.server.notices), 1)
+
+    def test_recovery_waits_for_the_whole_healthy_period(self) -> None:
+        now = self.bring_up()
+        self.break_handshake()
+        self.ticks(now + 30, 3)
+        down_at = now + 90
+        self.server.handshake_age = 20
+        state = self.tick(down_at + 30)
+        self.assertEqual(state["healthy_since"], down_at + 30)
+        state = self.ticks(down_at + 60, 9)
+        self.assertEqual(state["mode"], "direct", "исправен 270 секунд из 300")
+        self.assertEqual(self.server.own_rules(), PERMANENT)
+        state = self.tick(down_at + 330)
+        self.assertEqual(state["mode"], "warp")
+        self.assertEqual(self.server.own_rules(), PERMANENT + SWITCH)
+        self.assertEqual(len(self.server.notices), 2)
+        self.assertIn("выход через WARP восстановлен", self.server.notices[1])
+        self.assertIn("Перерыв длился 5 мин", self.server.notices[1])
+
+    def test_failure_during_recovery_restarts_the_wait(self) -> None:
+        now = self.bring_up()
+        self.break_handshake()
+        self.ticks(now + 30, 3)
+        self.server.handshake_age = 20
+        self.ticks(now + 120, 9)
+        self.break_handshake()
+        self.tick(now + 390)
+        self.server.handshake_age = 20
+        state = self.ticks(now + 420, 10)
+        self.assertEqual(state["mode"], "direct", "срок исправности считается заново")
+        state = self.tick(now + 720)
+        self.assertEqual(state["mode"], "warp")
+        # Один отказ - одно сообщение об отказе и одно о восстановлении.
+        self.assertEqual(len(self.server.notices), 2)
+
+    def fail_and_recover(self, now: int) -> tuple[int, int]:
+        """Отказ и возврат; возвращает время возврата и срок, который пришлось ждать."""
+        self.break_handshake()
+        state = self.ticks(now + 30, 3)
+        self.assertEqual(state["mode"], "direct")
+        wait = state["recover_seconds"]
+        self.server.handshake_age = 20
+        moment = now + 120
+        while state["mode"] != "warp":
+            state = self.tick(moment)
+            moment += 30
+        return moment - 30, wait
+
+    def test_repeated_failures_within_an_hour_double_the_wait_up_to_the_limit(self) -> None:
+        now = self.bring_up()
+        waits = []
+        for _ in range(3):
+            now, wait = self.fail_and_recover(now)
+            waits.append(wait)
+        self.assertEqual(waits, [300, 600, 1200])
+        self.cfg.recover_max_seconds = 2000
+        now, wait = self.fail_and_recover(now)
+        self.assertEqual(wait, 2000, "срок не растёт выше наибольшего")
+        self.assertIn("будет исправен 33 мин подряд", self.server.notices[-2])
+
+    def test_wait_is_not_doubled_by_a_failure_after_more_than_an_hour(self) -> None:
+        now = self.bring_up()
+        now, wait = self.fail_and_recover(now)
+        self.assertEqual(wait, 300)
+        state = self.ticks(now + 30, 2)
+        # Следующий отказ через два часа после предыдущего.
+        now, wait = self.fail_and_recover(now + 7200)
+        self.assertEqual(wait, 300)
+        self.assertEqual(state["recover_seconds"], 300)
+
+    def test_wait_returns_to_the_base_after_six_hours_without_a_failure(self) -> None:
+        now = self.bring_up()
+        now, _wait = self.fail_and_recover(now)
+        now, wait = self.fail_and_recover(now)
+        self.assertEqual(wait, 600)
+        state = self.tick(now + 3 * 3600)
+        self.assertEqual(state["recover_seconds"], 600, "три часа - ещё не сброс")
+        state = self.tick(now + 6 * 3600 + 400)
+        self.assertEqual(state["recover_seconds"], 300)
+
+    def test_tunnel_that_never_came_up_is_reported_once(self) -> None:
+        self.break_handshake()
+        state = self.ticks(1000, 3)
+        self.assertEqual(state["mode"], "direct")
+        self.assertEqual(len(self.server.notices), 1)
+        self.assertIn("выход через WARP не включился", self.server.notices[0])
+        self.ticks(1090, 20)
+        self.assertEqual(len(self.server.notices), 1)
+
+    def test_state_survives_between_checks_and_restarts_after_a_reboot(self) -> None:
+        now = self.bring_up()
+        saved = json.loads((self.dir / "run" / "state.json").read_text(encoding="utf-8"))
+        self.assertEqual((saved["mode"], saved["since"], saved["checked"]), ("warp", now, now))
+        # Перезагрузка: /run пуст, интерфейса и правил нет.
+        (self.dir / "run" / "state.json").unlink()
+        self.server.interfaces.clear()
+        self.server.rules = list(SYSTEM_RULES)
+        self.server.routes.clear()
+        self.server.firewall.clear()
+        state = self.tick(now + 600)
+        self.assertEqual(state["mode"], "starting")
+        self.assertEqual(self.server.own_rules(), PERMANENT)
+        self.assertEqual(self.server.firewall, FIREWALL)
+
+
+    def test_damaged_state_file_does_not_stop_the_watchdog(self) -> None:
+        folder = self.dir / "run"
+        folder.mkdir()
+        (folder / "state.json").write_text("{не JSON", encoding="utf-8")
+        self.assertEqual(self.tick(1000)["mode"], "starting")
+        (folder / "state.json").write_text(
+            json.dumps({"mode": "direct", "since": "вчера", "endpoint": 5, "notices": [1, {"text": 2}], "fail": None}),
+            encoding="utf-8",
+        )
+        state = self.tick(1030)
+        self.assertEqual((state["mode"], state["since"], state["notices"]), ("direct", 1030, []))
+        self.assertEqual(state["endpoint"]["index"], 0)
+
+
+class RuleTests(WarpCase):
+    def test_second_check_changes_nothing(self) -> None:
+        now = self.bring_up()
+        self.server.calls.clear()
+        self.ticks(now + 30, 3)
+        self.assertEqual(self.server.changes(), [])
+        self.assertEqual(self.server.own_rules(), PERMANENT + SWITCH)
+        self.assertEqual(len(self.server.configs), 1, "туннель настраивается один раз")
+
+    def test_direct_mode_is_idempotent_too(self) -> None:
+        now = self.bring_up()
+        self.break_handshake()
+        self.cfg.endpoint_rotate_ticks = 1000
+        self.ticks(now + 30, 3)
+        self.server.calls.clear()
+        self.ticks(now + 120, 3)
+        self.assertEqual(self.server.changes(), [])
+        self.assertEqual(self.server.own_rules(), PERMANENT)
+
+    def test_lost_rules_are_restored_and_connections_forgotten(self) -> None:
+        # Правила может удалить перезапуск сетевой службы.
+        now = self.bring_up()
+        self.server.rules = list(SYSTEM_RULES)
+        self.server.flushes.clear()
+        state = self.tick(now + 30)
+        self.assertEqual(state["mode"], "warp")
+        self.assertEqual(self.server.own_rules(), PERMANENT + SWITCH)
+        self.assertIn(["/usr/sbin/conntrack", "-D", "--orig-src", SUBNET], self.server.flushes)
+        self.assertIn("переключаемые правила маршрутизации WARP восстановлены", self.logged)
+
+    def test_foreign_rule_at_our_priority_is_replaced(self) -> None:
+        self.server.rules.append((PRIORITY + 2, ["iif", "eth9", "lookup", "main"]))
+        self.server.rules.append((PRIORITY, ["to", "192.0.2.0/24", "lookup", "main"]))
+        self.server.rules.append((PRIORITY, ["to", SUBNET, "lookup", "main"]))
+        with mock.patch.object(WarpCase, "assert_own_traffic_stays_direct"):
+            self.tick(1000)
+        self.assertEqual(self.server.own_rules(), PERMANENT)
+
+    def test_detached_transit_rule_is_recognised(self) -> None:
+        # Пока интерфейс туннеля до ENTRY перезапускается, ядро помечает правило.
+        now = self.bring_up()
+        self.server.detached = True
+        self.server.calls.clear()
+        self.tick(now + 30)
+        self.assertEqual(self.server.changes(), [])
+
+    def test_switching_forgets_client_connections_and_resolver_state(self) -> None:
+        now = self.bring_up()
+        expected = [
+            ["/usr/sbin/conntrack", "-D", "--orig-src", SUBNET],
+            ["/usr/sbin/conntrack", "-D", "--orig-src", "10.77.0.2"],
+            ["/usr/sbin/unbound-control", "flush_infra", "all"],
+        ]
+        self.assertEqual(self.server.flushes, expected)
+        self.server.flushes.clear()
+        self.break_handshake()
+        self.ticks(now + 30, 3)
+        self.assertEqual(self.server.flushes, expected)
+
+    def test_server_without_the_resolver_routes_only_client_traffic(self) -> None:
+        self.document["resolver_user"] = ""
+        self.cfg = warp.Config(self.document)
+        self.bring_up()
+        self.assertEqual(self.server.own_rules(), PERMANENT + SWITCH[:1])
+        self.assertNotIn(["/usr/sbin/unbound-control", "flush_infra", "all"], self.server.flushes)
+
+    def test_rules_that_cannot_be_created_leave_the_traffic_direct(self) -> None:
+        self.ticks(1000, 2)
+        self.server.rule_add_fails = True
+        state = self.tick(1060)
+        self.assertEqual(state["mode"], "starting")
+        self.assertEqual(self.server.own_rules(), PERMANENT)
+        self.assertEqual(state["problem"], "переключаемые правила маршрутизации WARP не создаются")
+
+    def test_down_removes_everything_and_can_be_repeated(self) -> None:
+        self.bring_up()
+        self.server.flushes.clear()
+        for _ in range(2):
+            self.assertEqual(warp.command_down(self.cfg), 0)
+            self.assertEqual(self.server.rules, SYSTEM_RULES)
+            self.assertEqual(self.server.interfaces, {})
+            self.assertEqual(self.server.routes, {})
+            self.assertEqual([rules for rules in self.server.firewall.values() if rules], [])
+            self.assertFalse((self.dir / "run" / "state.json").exists())
+        self.assertIn(["/usr/sbin/conntrack", "-D", "--orig-src", SUBNET], self.server.flushes)
+
+    def test_duplicate_firewall_rules_are_all_removed(self) -> None:
+        self.tick(1000)
+        self.server.firewall[("nat", "POSTROUTING")].append(["-s", SUBNET, "-o", IFACE, "-j", "MASQUERADE"])
+        warp.tear_down(self.cfg)
+        self.assertEqual(self.server.firewall[("nat", "POSTROUTING")], [])
+
+
+class OperatorTests(WarpCase):
+    def test_off_moves_the_traffic_to_the_direct_exit_and_keeps_it_there(self) -> None:
+        now = self.bring_up()
+        warp.write_operator(self.cfg, True)
+        state = self.tick(now + 30)
+        self.assertEqual(state["mode"], "off")
+        self.assertEqual(self.server.own_rules(), PERMANENT)
+        state = self.ticks(now + 60, 30)
+        self.assertEqual(state["mode"], "off", "исправный туннель не включает WARP вопреки оператору")
+        self.assertEqual(self.server.own_rules(), PERMANENT)
+        # Выбор оператора - не отказ: уведомления нет.
+        self.assertEqual(self.server.notices, [])
+        self.assertEqual(self.events()[-1]["to"], "off")
+        self.assertEqual((self.dir / "lib" / "operator").read_text(encoding="utf-8"), "off\n")
+
+    def test_on_returns_the_automatic_choice(self) -> None:
+        now = self.bring_up()
+        warp.write_operator(self.cfg, True)
+        self.ticks(now + 30, 4)
+        warp.write_operator(self.cfg, False)
+        self.assertFalse((self.dir / "lib" / "operator").exists())
+        state = self.tick(now + 150)
+        self.assertEqual(state["mode"], "starting")
+        state = self.ticks(now + 180, 2)
+        self.assertEqual(state["mode"], "warp")
+        self.assertEqual(self.server.notices, [])
+
+    def test_off_survives_a_reboot(self) -> None:
+        warp.write_operator(self.cfg, True)
+        state = self.ticks(1000, 5)
+        self.assertEqual(state["mode"], "off")
+        self.assertEqual(self.server.own_rules(), PERMANENT)
+
+    def test_commands_report_what_happened(self) -> None:
+        out = io.StringIO()
+        self.server.now = 1000
+        with contextlib.redirect_stdout(out), mock.patch.object(warp.time, "time", return_value=1000):
+            warp.command_operator(self.cfg, True)
+            warp.command_operator(self.cfg, False)
+        text = out.getvalue()
+        self.assertIn("Выход через WARP выключен: зарубежный трафик выходит с собственного адреса", text)
+        self.assertIn("Автоматика включена: трафик перейдёт на WARP, когда туннель будет исправен 60 с подряд", text)
+
+
+class RegistrationTests(WarpCase):
+    def test_missing_registration_keeps_the_direct_exit_and_is_reported_once(self) -> None:
+        self.profile_path.unlink()
+        state = self.ticks(1000, 5)
+        self.assertEqual(state["mode"], "unregistered")
+        self.assertEqual(self.server.interfaces, {}, "без профиля интерфейс не создаётся")
+        self.assertEqual(self.server.own_rules(), [])
+        self.assertEqual(len(self.server.notices), 1)
+        self.assertIn("сервер не зарегистрирован в Cloudflare WARP", self.server.notices[0])
+        self.assertIn("kalimera-deploy --resume на ENTRY", self.server.notices[0])
+
+    def test_missing_registration_is_not_reported_again_after_a_reboot(self) -> None:
+        self.profile_path.unlink()
+        self.ticks(1000, 2)
+        # Перезагрузка стирает /run; отметка о сообщении лежит в /var/lib.
+        (self.dir / "run" / "state.json").unlink()
+        self.ticks(5000, 3)
+        self.assertEqual(len(self.server.notices), 1)
+        self.assertEqual(
+            (self.dir / "lib" / "reported").read_text(encoding="utf-8"),
+            "сервер не зарегистрирован в Cloudflare WARP\n",
+        )
+        # Регистрация появилась и пропала снова: это новый случай.
+        self.profile_path.write_text(PROFILE, encoding="utf-8")
+        self.tick(5090)
+        self.assertFalse((self.dir / "lib" / "reported").exists())
+        self.profile_path.unlink()
+        self.tick(5120)
+        self.assertEqual(len(self.server.notices), 2)
+
+    def test_missing_module_is_not_reported_again_after_a_reboot(self) -> None:
+        self.server.module = False
+        self.ticks(1000, 4)
+        (self.dir / "run" / "state.json").unlink()
+        state = self.ticks(5000, 4)
+        self.assertEqual(state["mode"], "direct")
+        self.assertEqual(len(self.server.notices), 1)
+
+    def test_registration_that_appears_later_starts_the_tunnel(self) -> None:
+        self.profile_path.unlink()
+        self.ticks(1000, 2)
+        self.profile_path.write_text(PROFILE, encoding="utf-8")
+        state = self.tick(1060)
+        self.assertEqual(state["mode"], "starting")
+        state = self.ticks(1090, 2)
+        self.assertEqual(state["mode"], "warp")
+        self.assertEqual([event["to"] for event in self.events()], ["unregistered", "starting", "warp"])
+
+    def test_registration_lost_while_working_returns_the_traffic(self) -> None:
+        now = self.bring_up()
+        self.profile_path.unlink()
+        state = self.tick(now + 30)
+        self.assertEqual(state["mode"], "unregistered")
+        self.assertEqual(self.server.own_rules(), PERMANENT)
+
+    def test_broken_profile_is_named(self) -> None:
+        self.profile_path.write_text("[Interface]\nPrivateKey = short\n", encoding="utf-8")
+        state = self.tick(1000)
+        self.assertEqual(state["mode"], "unregistered")
+        self.assertEqual(state["reason"], "профиль WARP не читается: в профиле WARP нет ключей")
+
+    def test_profile_parser_takes_only_what_the_tunnel_needs(self) -> None:
+        self.assertEqual(
+            warp.parse_profile(PROFILE),
+            {"private_key": PRIVATE_KEY, "public_key": PUBLIC_KEY, "address": "172.16.0.2/32",
+             "host": ENDPOINT_HOST, "port": 2408},
+        )
+        for broken, message in (
+            (PROFILE.replace("172.16.0.2/32, ", ""), "нет адреса IPv4"),
+            (PROFILE.replace(f"{ENDPOINT_HOST}:2408", "[2001:db8::1]:2408"), "не имя и не адрес IPv4"),
+            (PROFILE.replace(":2408", ""), "нет адреса сервера Cloudflare"),
+        ):
+            with self.assertRaisesRegex(ValueError, message):
+                warp.parse_profile(broken)
+
+    def test_missing_kernel_module_is_a_named_problem_not_a_crash(self) -> None:
+        self.server.module = False
+        state = self.ticks(1000, 4)
+        self.assertEqual(state["mode"], "direct")
+        self.assertIn("модуль ядра wireguard недоступен", state["problem"])
+        # Одна причина - одно сообщение.
+        self.assertEqual(len(self.server.notices), 1)
+        self.assertIn("выход через WARP не работает: интерфейс kwarp не создаётся", self.server.notices[0])
+        self.assertEqual(self.server.own_rules(), [])
+
+    def test_unresolved_endpoint_name_is_a_named_problem(self) -> None:
+        with mock.patch.object(warp, "resolve_ipv4", lambda host, timeout=8.0: ""):
+            state = self.tick(1000)
+        self.assertEqual(state["problem"], f"имя сервера Cloudflare {ENDPOINT_HOST} не разрешается")
+        # Имя разрешилось: туннель настраивается без вмешательства.
+        state = self.tick(1030)
+        self.assertEqual(state["problem"], "")
+        self.assertEqual(self.server.endpoint(), f"{ENDPOINT_ADDRESS}:2408")
+
+
+class EndpointTests(WarpCase):
+    def test_ports_are_tried_in_turn_while_the_handshake_is_missing(self) -> None:
+        self.server.handshake_age = None
+        seen = []
+        for index in range(10):
+            self.tick(1000 + index * 30)
+            seen.append(self.server.endpoint().rsplit(":", 1)[1])
+        # Шаг раз в две проверки, после последнего порта - снова первый.
+        self.assertEqual(seen, ["2408", "500", "500", "1701", "1701", "4500", "4500", "2408", "2408", "500"])
+        self.assertIn("рукопожатия с Cloudflare нет: туннель WARP переведён на порт 500", self.logged)
+
+    def test_working_port_is_kept(self) -> None:
+        self.server.handshake_age = None
+        self.ticks(1000, 2)
+        self.assertEqual(self.server.endpoint(), f"{ENDPOINT_ADDRESS}:500")
+        self.server.handshake_age = 20
+        state = self.ticks(1060, 6)
+        self.assertEqual(state["mode"], "warp")
+        self.assertEqual(self.server.endpoint(), f"{ENDPOINT_ADDRESS}:500")
+
+    def test_port_is_not_changed_while_the_tunnel_carries_traffic(self) -> None:
+        now = self.bring_up()
+        self.break_handshake()
+        self.ticks(now + 30, 2)
+        self.assertEqual(self.server.endpoint(), f"{ENDPOINT_ADDRESS}:2408")
+
+    def test_profile_port_goes_first_even_when_it_is_not_the_usual_one(self) -> None:
+        self.assertEqual(warp.endpoint_ports(self.cfg, {"port": 4500}), [4500, 2408, 500, 1701])
+
+
+class NoticeTests(WarpCase):
+    def test_fallback_message_says_why_what_now_and_what_next(self) -> None:
+        now = self.bring_up()
+        self.break_handshake()
+        self.ticks(now + 30, 3)
+        self.assertEqual(
+            self.server.notices,
+            [
+                "AWG EXIT: выход через WARP отключён. Причина: последнее рукопожатие с Cloudflare "
+                "было 15 мин назад. Зарубежный трафик выходит с собственного адреса сервера. Выход "
+                "через WARP вернётся сам, когда туннель будет исправен 5 мин подряд."
+            ],
+        )
+
+    def test_two_exits_sign_their_messages(self) -> None:
+        self.document["server_label"] = "резервный EXIT"
+        self.cfg = warp.Config(self.document)
+        now = self.bring_up()
+        self.break_handshake()
+        self.ticks(now + 30, 3)
+        self.assertTrue(self.server.notices[0].endswith("5 мин подряд. Сервер: резервный EXIT."))
+        self.assertTrue(warp.recovery_message(self.cfg, 400).endswith("адреса сервера. Сервер: резервный EXIT."))
+
+    def test_unconfigured_telegram_is_not_an_error(self) -> None:
+        self.server.notify_code = 3
+        now = self.bring_up()
+        self.break_handshake()
+        state = self.ticks(now + 30, 3)
+        self.assertEqual(state["notices"], [], "код 3: Telegram не настроен, повторять нечего")
+
+    def test_undelivered_message_is_sent_again_later(self) -> None:
+        now = self.bring_up()
+        self.server.notify_code = 1
+        self.break_handshake()
+        state = self.ticks(now + 30, 4)
+        self.assertEqual(len(state["notices"]), 1)
+        self.assertEqual(self.server.notices, [])
+        self.server.notify_code = 0
+        state = self.tick(now + 150)
+        self.assertEqual(state["notices"], [])
+        self.assertEqual(len(self.server.notices), 1)
+
+    def test_server_without_telegram_sends_nothing(self) -> None:
+        self.document["notify_command"] = []
+        self.cfg = warp.Config(self.document)
+        now = self.bring_up()
+        self.break_handshake()
+        state = self.ticks(now + 30, 3)
+        self.assertEqual((state["mode"], state["notices"]), ("direct", []))
+        self.assertFalse([argv for argv in self.server.calls if argv[0] == NOTIFY])
+
+    def test_every_switch_is_logged(self) -> None:
+        now = self.bring_up()
+        self.break_handshake()
+        self.ticks(now + 30, 3)
+        self.assertTrue(any(line.startswith("AWG EXIT: выход через WARP отключён") for line in self.logged))
+
+
+class ReportTests(WarpCase):
+    def report(self, now: int) -> list[str]:
+        return list(warp.report_row(self.cfg, warp.read_state(self.cfg, now), now))
+
+    def test_working_warp_is_ok(self) -> None:
+        now = self.bring_up()
+        self.tick(now + 7200)
+        self.assertEqual(
+            self.report(now + 7200), ["OK", "выход в интернет: через WARP", "без перерыва 2 ч", ""]
+        )
+
+    def test_direct_exit_after_a_failure_is_a_warning_with_the_reason_and_the_time(self) -> None:
+        now = self.bring_up(1764842400)
+        self.server.trace = "off"
+        self.ticks(now + 30, 3)
+        status, label, value, hint = self.report(now + 100)
+        self.assertEqual((status, label), ("WARN", "выход в интернет: напрямую, WARP не отвечает"))
+        self.assertEqual(
+            value,
+            "с 12-04 10:02 UTC: проверочная страница Cloudflare отвечает warp=off: запрос идёт не через WARP",
+        )
+        self.assertEqual(hint, "вернётся само; состояние на этом сервере: exit-warp status")
+
+    def test_operator_choice_is_information(self) -> None:
+        warp.write_operator(self.cfg, True)
+        self.ticks(1764842400, 2)
+        status, label, _value, hint = self.report(1764842460)
+        self.assertEqual((status, label), ("INFO", "выход в интернет: напрямую, WARP выключен командой exit-warp off"))
+        self.assertEqual(hint, "включить на этом сервере: exit-warp on")
+
+    def test_missing_registration_is_a_warning(self) -> None:
+        self.profile_path.unlink()
+        self.tick(1000)
+        status, label, value, hint = self.report(1010)
+        self.assertEqual((status, label), ("WARN", "выход в интернет: напрямую, сервер не зарегистрирован в WARP"))
+        self.assertIn("сервер не зарегистрирован в Cloudflare WARP", value)
+        self.assertEqual(hint, "повторить регистрацию: kalimera-deploy --resume на ENTRY")
+
+    def test_watchdog_that_does_not_run_is_a_warning(self) -> None:
+        status, label, value, hint = self.report(1000)
+        self.assertEqual((status, label, value), ("WARN", "выход в интернет: состояние неизвестно",
+                                                  "сторож WARP ещё не выполнял проверку"))
+        now = self.bring_up()
+        status, _label, value, hint = self.report(now + 600)
+        self.assertEqual((status, value), ("WARN", "сторож WARP не выполнял проверку последние три минуты и дольше"))
+        self.assertIn("kalimera-exit-warp.timer", hint)
+
+    def test_row_goes_out_with_the_unit_separator(self) -> None:
+        now = self.bring_up()
+        (self.dir / "config.json").write_text(json.dumps(self.document), encoding="utf-8")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), mock.patch.object(warp.time, "time", return_value=now + 10):
+            code = warp.main(["status", "--report"], self.dir / "config.json")
+        self.assertEqual(code, 0)
+        self.assertEqual(out.getvalue(), "OK\x1fвыход в интернет: через WARP\x1fбез перерыва 10 с\x1f\n")
+
+
+class ScreenTests(WarpCase):
+    def state(self, now: int) -> dict:
+        return warp.read_state(self.cfg, now)
+
+    def test_plain_status_has_no_control_characters_and_names_the_exit(self) -> None:
+        now = self.bring_up()
+        lines = warp.status_lines(self.cfg, self.state(now + 5), now + 5)
+        text = "\n".join(lines)
+        self.assertNotIn("\x1b", text)
+        self.assertEqual(lines[0], "Выход в интернет: через WARP · 5 с")
+        self.assertIn("Проверка, рукопожатие: 20 с назад", text)
+        self.assertIn("Проверка, страница Cloudflare: warp=on", text)
+        self.assertIn("Проверка, адреса вне Cloudflare: через WARP отвечают 3 из 3, нужно 2", text)
+        self.assertIn("трафик самого сервера - всегда напрямую", text)
+
+    def test_terminal_screen_has_sections_and_the_summary_at_the_bottom(self) -> None:
+        now = self.bring_up()
+        self.server.warp_answers = 0
+        self.ticks(now + 30, 3)
+        ui = warp.KalimeraUi(io.StringIO(), fancy=True, width=96)
+        lines = warp.status_screen(self.cfg, self.state(now + 100), now + 100, ui)
+        plain = [re.sub(r"\x1b\[[0-9;]*m", "", line) for line in lines]
+        text = "\n".join(plain)
+        self.assertTrue(plain[0].startswith("KalimeraWG · выход через WARP"))
+        order = [text.index(title) for title in ("▌ СОСТОЯНИЕ", "▌ ПРОВЕРКИ", "▌ ПОСЛЕДНИЕ ПЕРЕКЛЮЧЕНИЯ", "┌")]
+        self.assertEqual(order, sorted(order))
+        self.assertIn("WARN  exit-warp: выход в интернет: напрямую, WARP не отвечает", text)
+        self.assertRegex(text, r"Возврат на WARP +сам, когда туннель исправен 5 мин подряд; сейчас не исправен")
+        self.assertRegex(text, r"Связь сервера +● напрямую те же адреса отвечают")
+        self.assertTrue(plain[-1].startswith("└"))
+        for line in plain:
+            self.assertLessEqual(len(line), 96, line)
+
+    def test_screen_differs_from_plain_elements_only_by_colour(self) -> None:
+        now = self.bring_up()
+        fancy = warp.status_screen(self.cfg, self.state(now), now, warp.KalimeraUi(io.StringIO(), fancy=True, width=90))
+        plain = warp.status_screen(self.cfg, self.state(now), now, warp.KalimeraUi(io.StringIO(), fancy=False, width=90))
+        self.assertIn("\x1b[", "\n".join(fancy))
+        self.assertNotIn("\x1b[", "\n".join(plain))
+        self.assertIn("OK  exit-warp: выход в интернет: через WARP", "\n".join(plain))
+
+    def test_setup_problem_replaces_the_checks(self) -> None:
+        self.server.module = False
+        self.tick(1000)
+        rows = warp.check_rows(self.cfg, self.state(1000))
+        self.assertEqual(rows, [("Туннель", "интерфейс kwarp не создаётся: модуль ядра wireguard недоступен", "FAIL")])
+
+
+class CommandLineTests(WarpCase):
+    def call(self, *arguments: str, root: bool = True, style: str = "plain") -> tuple[int, str, str]:
+        config = self.dir / "config.json"
+        config.write_text(json.dumps(self.document), encoding="utf-8")
+        out, err = io.StringIO(), io.StringIO()
+        self.server.now = 1000
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err), \
+                mock.patch.object(warp.os, "geteuid", return_value=0 if root else 1000), \
+                mock.patch.object(warp.time, "time", return_value=1000), \
+                mock.patch.dict(os.environ, {"KALIMERA_REPORT_STYLE": style}):
+            try:
+                code = warp.main(list(arguments), config)
+            except SystemExit as error:
+                code = int(error.code or 0)
+        return code, out.getvalue(), err.getvalue()
+
+    def test_status_is_the_default_and_needs_no_root(self) -> None:
+        code, text, _ = self.call(root=False)
+        self.assertEqual(code, 0)
+        self.assertIn("Выход в интернет: напрямую, WARP включается после запуска", text)
+        self.assertIn("сторож WARP ещё не выполнял проверку", text)
+        code, text, _ = self.call("status", "--json", root=False)
+        self.assertEqual(json.loads(text)["operator"], "auto")
+
+    def test_changing_commands_need_root(self) -> None:
+        for command in ("tick", "down", "check", "on", "off"):
+            code, _out, err = self.call(command, root=False)
+            self.assertEqual((code, err), (2, "Команда меняет маршрутизацию и требует прав root.\n"), command)
+        self.assertEqual(self.server.calls, [])
+
+    def test_tick_and_operator_commands_work_through_the_command_line(self) -> None:
+        self.assertEqual(self.call("tick")[0], 0)
+        self.assertEqual(self.server.own_rules(), PERMANENT)
+        code, text, _ = self.call("off")
+        self.assertEqual(code, 0)
+        self.assertIn("Выход через WARP выключен", text)
+        self.assertEqual(json.loads(self.call("status", "--json")[1])["operator"], "off")
+        self.assertEqual(self.call("on")[0], 0)
+        self.assertEqual(self.call("down")[0], 0)
+        self.assertEqual(self.server.rules, SYSTEM_RULES)
+
+    def test_check_prints_every_result_and_changes_nothing(self) -> None:
+        self.call("tick")
+        self.server.calls.clear()
+        code, text, _ = self.call("check")
+        self.assertEqual(code, 0)
+        self.assertEqual(
+            text,
+            "OK\tРукопожатие: 20 с назад\n"
+            "OK\tАдреса вне Cloudflare: через WARP отвечают 3 из 3, нужно 2\n"
+            "OK\tСтраница Cloudflare: warp=on\n"
+            "Туннель WARP исправен.\n",
+        )
+        self.assertEqual(self.server.changes(), [])
+        self.server.trace = "off"
+        code, text, _ = self.call("check")
+        self.assertEqual(code, 1)
+        self.assertIn("FAIL\tСтраница Cloudflare: warp=off\n", text)
+        self.assertIn("OK\tСвязь сервера: напрямую те же адреса отвечают\n", text)
+        code, text, _ = self.call("check", style="fancy")
+        self.assertIn("\x1b[", text)
+        text = re.sub(r"\x1b\[[0-9;]*m", "", text)
+        self.assertIn("▌ ПРОВЕРКИ", text)
+        self.assertIn("FAIL  exit-warp: туннель WARP неисправен", text)
+
+    def test_check_without_a_tunnel_says_so(self) -> None:
+        code, text, _ = self.call("check")
+        self.assertEqual((code, text), (1, "Проверять нечего: интерфейса kwarp нет. Его создаёт очередная проверка сторожа.\n"))
+        self.profile_path.unlink()
+        code, text, _ = self.call("check")
+        self.assertEqual((code, text), (1, "Проверять нечего: сервер не зарегистрирован в Cloudflare WARP.\n"))
+
+    def test_internal_and_unknown_arguments(self) -> None:
+        self.assertEqual(self.call("--config", "x")[0], 2)
+        self.assertEqual(self.call("status", "--unknown")[0], 2)
+        config = self.dir / "config.json"
+        config.write_text("{}", encoding="utf-8")
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.assertEqual(warp.main(["status"], config), 2)
+        self.assertIn("Настройки сторожа WARP не читаются", err.getvalue())
+
+    def test_bad_settings_are_refused(self) -> None:
+        for key, value in (("probe_quorum", 4), ("interface", "bad name"), ("recover_max_seconds", 10),
+                           ("fail_threshold", 0), ("listen_port", 0)):
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                warp.Config({**self.document, key: value})
+
+
+class TraceTests(unittest.TestCase):
+    def test_only_the_warp_line_counts(self) -> None:
+        self.assertEqual(warp.trace_value("HTTP/1.1 200 OK\r\n\r\nfl=1\nwarp=on\ngateway=off\n"), "on")
+        self.assertEqual(warp.trace_value("ip=192.0.2.1\nwarp=plus\r\n"), "plus")
+        self.assertEqual(warp.trace_value("ip=192.0.2.1\nwarp=off\n"), "off")
+        self.assertEqual(warp.trace_value("x-warp=on\n"), "")
+        self.assertEqual(warp.trace_value(None), "")
+
+    def test_trace_is_fetched_with_certificate_verification_through_the_interface(self) -> None:
+        source = PROGRAM.read_text(encoding="utf-8")
+        body = source[source.index("def fetch_trace("):source.index("def trace_value(")]
+        self.assertIn("ssl.create_default_context()", body)
+        self.assertIn("SO_BINDTODEVICE", body)
+        self.assertIn("server_hostname=host", body)
+        for forbidden in ("CERT_NONE", "check_hostname = False", "_create_unverified_context"):
+            self.assertNotIn(forbidden, source)
+
+    def test_endpoint_name_is_resolved_to_ipv4_only(self) -> None:
+        self.assertEqual(warp.resolve_ipv4("203.0.113.9"), "203.0.113.9")
+        answer = [(warp.socket.AF_INET, warp.socket.SOCK_DGRAM, 17, "", ("203.0.113.7", 0))]
+        with mock.patch.object(warp.socket, "getaddrinfo", return_value=answer) as lookup:
+            self.assertEqual(warp.resolve_ipv4(ENDPOINT_HOST), "203.0.113.7")
+        self.assertEqual(lookup.call_args.args[2], warp.socket.AF_INET)
+        with mock.patch.object(warp.socket, "getaddrinfo", side_effect=warp.socket.gaierror("нет имени")):
+            self.assertEqual(warp.resolve_ipv4(ENDPOINT_HOST), "")
+
+    def test_unreachable_address_gives_no_answer(self) -> None:
+        # Привязка к несуществующему интерфейсу отказывает сразу, без сети.
+        self.assertIsNone(warp.fetch_trace("kwarp-none", "192.0.2.1", 0.2))
+        self.assertFalse(warp.tcp_connect("kwarp-none", "192.0.2.1", 443, 0.2))
+
+
+# --- Шаблоны роли и её связи с остальными ролями ---
+
+
+def environment() -> jinja2.Environment:
+    env = jinja2.Environment(undefined=jinja2.StrictUndefined, trim_blocks=True, keep_trailing_newline=True)
+    env.filters["bool"] = lambda value: value is True or str(value).strip().lower() in ("true", "yes", "1", "on")
+    env.filters["to_nice_json"] = lambda value, **kwargs: json.dumps(value, indent=4, **kwargs)
+    env.filters["to_json"] = lambda value, **kwargs: json.dumps(value, **kwargs)
+    env.filters["quote"] = lambda value: "'" + str(value).replace("'", "'\\''") + "'"
+    return env
+
+
+def role_defaults() -> dict:
+    return yaml.safe_load((ROLE / "defaults" / "main.yml").read_text(encoding="utf-8"))
+
+
+def render_role(name: str, **variables) -> str:
+    env = environment()
+    context = {}
+    for key, value in role_defaults().items():
+        context[key] = env.from_string(value).render(**context) if isinstance(value, str) and "{{" in value else value
+    context.update(
+        exit_awg_interface=TRANSIT, exit_awg_subnet=SUBNET, awg3_peer_tunnel_address="10.77.0.2",
+        inventory_hostname="exit-managed", groups={"exit": ["exit-managed"]},
+    )
+    context.update(variables)
+    return env.from_string((ROLE / "templates" / name).read_text(encoding="utf-8")).render(**context)
+
+
+class TemplateTests(unittest.TestCase):
+    def test_default_settings_load_into_the_program(self) -> None:
+        document = json.loads(render_role("config.json.j2"))
+        cfg = warp.Config(document)
+        self.assertEqual((cfg.interface, cfg.table, cfg.rule_priority, cfg.listen_port), (IFACE, 4100, 4090, 51871))
+        self.assertEqual((cfg.mtu, cfg.mss, cfg.keepalive), (1280, 1240, 25))
+        self.assertEqual((cfg.fail_threshold, cfg.recover_seconds, cfg.recover_max_seconds), (2, 300, 3600))
+        self.assertEqual((cfg.trace_interval, cfg.endpoint_rotate_ticks), (60, 12))
+        self.assertEqual(cfg.handshake_max_age, 180)
+        self.assertEqual(cfg.endpoint_ports, [2408, 500, 1701, 4500])
+        self.assertEqual(cfg.trace_hosts, ["1.1.1.1", "1.0.0.1"])
+        self.assertEqual((cfg.transit_interface, cfg.transit_subnet, cfg.peer_address), (TRANSIT, SUBNET, "10.77.0.2"))
+        self.assertEqual(document["profile_path"], "/etc/kalimera-warp/profile.conf")
+        self.assertEqual(document["state_dir"], "/run/kalimera-exit-warp")
+        self.assertEqual(document["data_dir"], "/var/lib/kalimera-exit-warp")
+        # Без резолвера EXIT и без Telegram этих частей нет.
+        self.assertEqual((cfg.resolver_user, cfg.notify_command, cfg.server_label), ("", [], ""))
+        self.assertNotIn("PrivateKey", json.dumps(document))
+
+    def test_probe_targets_are_outside_cloudflare(self) -> None:
+        cfg = warp.Config(json.loads(render_role("config.json.j2")))
+        self.assertGreaterEqual(len(cfg.targets), 3)
+        self.assertGreaterEqual(len(cfg.targets), cfg.quorum)
+        for host, port in cfg.targets:
+            self.assertEqual(port, 443)
+            self.assertFalse(host.startswith(("1.1.1.", "1.0.0.", "104.16.", "162.159.")), host)
+
+    def test_resolver_telegram_and_server_label_follow_the_inventory(self) -> None:
+        document = json.loads(render_role(
+            "config.json.j2", entry_dns_default_via_exit=True, awg_telegram_monitor_enabled=True,
+            inventory_hostname="exit-standby-managed", groups={"exit": ["exit-managed", "exit-standby-managed"]},
+        ))
+        self.assertEqual(document["resolver_user"], "unbound")
+        self.assertEqual(document["notify_command"], [NOTIFY, "--notify"])
+        self.assertEqual(document["server_label"], "резервный EXIT")
+        primary = json.loads(render_role(
+            "config.json.j2", groups={"exit": ["exit-managed", "exit-standby-managed"]},
+        ))
+        self.assertEqual(primary["server_label"], "основной EXIT")
+
+    def test_service_waits_for_the_secret_store_and_runs_one_check(self) -> None:
+        unit = render_role("kalimera-exit-warp.service.j2", runtime_secrets_enabled=True)
+        self.assertIn("Requires=kalimera-secrets-unlock.service\n", unit)
+        self.assertIn("After=kalimera-secrets-unlock.service\n", unit)
+        self.assertIn("After=network-online.target ufw.service awg-quick@awg0.service\n", unit)
+        self.assertIn("Type=oneshot\nExecStart=/usr/local/sbin/kalimera-exit-warp tick\n", unit)
+        for line in ("NoNewPrivileges=true", "ProtectSystem=strict", "ProtectHome=true", "PrivateTmp=true",
+                     "ReadWritePaths=/run -/var/lib/kalimera-exit-warp",
+                     "ConditionPathExists=/etc/kalimera-exit-warp/config.json"):
+            self.assertIn(line + "\n", unit)
+        plain = render_role("kalimera-exit-warp.service.j2", awg3_transit_enabled=True)
+        self.assertNotIn("Requires=", plain)
+        self.assertIn("ufw.service awg3-transit.service\n", plain)
+
+    def test_timer_runs_soon_after_boot_and_every_ten_seconds(self) -> None:
+        timer = render_role("kalimera-exit-warp.timer.j2")
+        self.assertIn("OnBootSec=30s\nOnUnitActiveSec=10s\n", timer)
+        self.assertIn("WantedBy=timers.target", timer)
+
+
+class RoleTests(unittest.TestCase):
+    TASKS = (ROLE / "tasks" / "main.yml").read_text(encoding="utf-8")
+    REGISTER = (ROLE / "tasks" / "register.yml").read_text(encoding="utf-8")
+
+    def test_feature_is_off_by_default(self) -> None:
+        self.assertIs(role_defaults()["exit_warp_enabled"], False)
+        example = yaml.safe_load(
+            (ROOT / "inventory" / "example" / "group_vars" / "all" / "main.yml").read_text(encoding="utf-8")
+        )
+        self.assertIs(example["exit_warp_enabled"], False)
+
+    def test_wgcf_is_pinned_by_version_and_checksum(self) -> None:
+        defaults = role_defaults()
+        self.assertEqual(defaults["exit_warp_wgcf_version"], "2.3.1")
+        packages = defaults["exit_warp_wgcf_packages"]
+        self.assertEqual(
+            {arch: item["checksum"] for arch, item in packages.items()},
+            {
+                "x86_64": "sha256:4fb7a136aa470ece11d17949c7db07b040ec9c604742dc8680bcf1889f85d0c8",
+                "aarch64": "sha256:710ab2d8ac145d81a4cf0c11bdb0e05914f77ae2a45f67b87e718d84b4cb7301",
+            },
+        )
+        env = environment()
+        urls = {arch: env.from_string(item["url"]).render(**defaults) for arch, item in packages.items()}
+        self.assertEqual(urls, {
+            "x86_64": "https://github.com/ViRb3/wgcf/releases/download/v2.3.1/wgcf_2.3.1_linux_amd64",
+            "aarch64": "https://github.com/ViRb3/wgcf/releases/download/v2.3.1/wgcf_2.3.1_linux_arm64",
+        })
+        self.assertIn('checksum: "{{ exit_warp_wgcf_packages[ansible_architecture].checksum }}"', self.REGISTER)
+        self.assertEqual(defaults["exit_warp_wgcf_path"], "/usr/local/libexec/kalimera/wgcf")
+
+    def test_every_task_is_limited_to_exit_and_to_the_toggle(self) -> None:
+        tasks = yaml.safe_load(self.TASKS)
+        self.assertGreater(len(tasks), 20)
+        for task in tasks:
+            if "ansible.builtin.meta" in task:
+                continue
+            conditions = task["when"]
+            with self.subTest(task=task["name"]):
+                self.assertIn("awg_node_role == 'exit'", conditions)
+                self.assertTrue(
+                    "exit_warp_enabled | bool" in conditions or "not (exit_warp_enabled | bool)" in conditions
+                )
+
+    def test_registration_runs_sandboxed_only_when_the_profile_is_missing(self) -> None:
+        tasks = yaml.safe_load(self.TASKS)
+        include = next(task for task in tasks if task.get("ansible.builtin.include_tasks") == "register.yml")
+        self.assertIn("not (exit_warp_registered | bool)", include["when"])
+        self.assertEqual(role_defaults()["exit_warp_register_attempts"], 3)
+        self.assertIn("exit_warp_registered: \"{{ exit_warp_profile.stat.exists | default(false) }}\"", self.TASKS)
+        for line in ("- /usr/bin/systemd-run", "- --wait", "- --collect", "- --pipe",
+                     "- --property=DynamicUser=yes", "- --property=NoNewPrivileges=yes",
+                     "- --property=ProtectSystem=strict", "- --property=ProtectHome=yes",
+                     "- --property=PrivateDevices=yes", "- [register, --accept-tos]"):
+            self.assertIn(line + "\n", self.REGISTER)
+        self.assertIn('"--property=StateDirectory={{ exit_warp_register_state }}"', self.REGISTER)
+        block = yaml.safe_load(self.REGISTER)[0]
+        names = [task["name"] for task in block["block"]]
+        self.assertLess(names.index("Регистрация устройства WARP и создание профиля WireGuard"),
+                        names.index("Перенос учётной записи и профиля WARP в каталог секретов"))
+        for task in block["block"]:
+            if task["name"].startswith(("Регистрация устройства", "Перенос учётной записи")):
+                self.assertIs(task["no_log"], True, task["name"])
+        copy = next(task for task in block["block"] if task["name"].startswith("Перенос"))
+        self.assertEqual(copy["ansible.builtin.copy"]["mode"], "0600")
+        # Неудача регистрации не останавливает deploy, временный каталог удаляется всегда.
+        self.assertTrue(block["rescue"])
+        self.assertEqual(block["always"][0]["ansible.builtin.file"]["state"], "absent")
+        self.assertIn("ВНИМАНИЕ: устройство не зарегистрировано в Cloudflare WARP", self.TASKS)
+
+    def test_disabling_removes_everything_but_the_registration(self) -> None:
+        tasks = yaml.safe_load(self.TASKS)
+        removal = next(task for task in tasks if task["name"] == "Удаление файлов выключенного выхода через WARP")
+        removed = removal["loop"]
+        for path in ("/etc/systemd/system/{{ exit_warp_timer_name }}", "/etc/systemd/system/{{ exit_warp_service_name }}",
+                     "{{ exit_warp_command_path }}", "{{ exit_warp_script_path }}", "{{ exit_warp_config_dir }}",
+                     "{{ exit_warp_state_dir }}", "{{ exit_warp_data_dir }}", "{{ exit_warp_wgcf_path }}",
+                     "{{ exit_warp_modules_load_path }}", "{{ exit_warp_networkd_dropin_path }}"):
+            self.assertIn(path, removed)
+        for kept in ("{{ exit_warp_secret_dir }}", "{{ exit_warp_profile_path }}", "{{ exit_warp_account_path }}"):
+            self.assertNotIn(kept, removed)
+        names = [task["name"] for task in tasks]
+        self.assertLess(names.index("Снятие правил и интерфейса выхода через WARP"), names.index(removal["name"]))
+        down = next(task for task in tasks if task["name"] == "Снятие правил и интерфейса выхода через WARP")
+        self.assertEqual(down["ansible.builtin.command"]["argv"], ["{{ exit_warp_script_path }}", "down"])
+        # Без программы или её настроек снимать нечем: шаг пропускается, а не падает.
+        for condition in ("exit_warp_stale.stat.exists", "exit_warp_stale_config.stat.exists"):
+            self.assertIn(condition, down["when"])
+
+    def test_first_check_and_missing_module_do_not_fail_the_deploy(self) -> None:
+        tasks = {task["name"]: task for task in yaml.safe_load(self.TASKS)}
+        self.assertIs(tasks["Первая проверка сторожа WARP"]["failed_when"], False)
+        self.assertIs(tasks["Загрузка модуля wireguard"]["failed_when"], False)
+        packages = tasks["Установка инструментов WireGuard и conntrack для выхода через WARP"]["ansible.builtin.apt"]
+        self.assertEqual(packages["name"], ["wireguard-tools", "conntrack"])
+        self.assertIn("ManageForeignRoutingPolicyRules=no", self.TASKS)
+
+    def test_role_stands_between_the_tunnel_and_operations_in_both_playbooks(self) -> None:
+        for playbook, before in (("site.yml", "exit_dns"), ("exit.yml", "awg3_transit")):
+            plays = yaml.safe_load((ROOT / "playbooks" / playbook).read_text(encoding="utf-8"))
+            play = next(item for item in plays if item.get("hosts") == "exit" and "roles" in item)
+            roles = [item["role"] if isinstance(item, dict) else item for item in play["roles"]]
+            with self.subTest(playbook=playbook):
+                self.assertEqual(roles[roles.index(before) + 1], "exit_warp")
+                self.assertLess(roles.index("exit_warp"), roles.index("operations"))
+                self.assertLess(roles.index("security"), roles.index("exit_warp"))
+                entry = next(item for item in play["roles"] if isinstance(item, dict) and item["role"] == "exit_warp")
+                self.assertEqual(entry["when"], "awg_adoption_mode == 'apply'")
+        # В plays ENTRY и FRONT роли нет.
+        site = (ROOT / "playbooks" / "site.yml").read_text(encoding="utf-8")
+        self.assertEqual(site.count("role: exit_warp"), 1)
+
+    def test_secret_directory_is_sealed_with_the_other_secrets(self) -> None:
+        from test_runtime_secrets_config import render
+
+        mappings = render()["mappings"]
+        self.assertIn({"source": "/etc/kalimera-warp", "target": "warp"}, mappings)
+        self.assertEqual(role_defaults()["exit_warp_secret_dir"], "/etc/kalimera-warp")
+
+    def test_firewall_rule_lives_in_the_security_role(self) -> None:
+        tasks = yaml.safe_load((ROOT / "roles" / "security" / "tasks" / "main.yml").read_text(encoding="utf-8"))
+        names = [task.get("name") for task in tasks]
+        allow = next(task for task in tasks if task.get("name") == "Разрешение пересылки из туннеля в интерфейс WARP на EXIT")
+        rule = allow["community.general.ufw"]
+        self.assertEqual(
+            (rule["rule"], rule["route"], rule["interface_in"], rule["interface_out"], rule["from_ip"]),
+            ("allow", True, "{{ exit_awg_interface }}", "{{ exit_warp_interface | default('kwarp') }}", "{{ exit_awg_subnet }}"),
+        )
+        self.assertEqual(allow["when"], ["awg_node_role == 'exit'", "exit_warp_enabled | default(false) | bool"])
+        delete = next(task for task in tasks if task.get("name") == "Удаление правила пересылки в интерфейс WARP при выключении")
+        self.assertIs(delete["community.general.ufw"]["delete"], True)
+        self.assertEqual(delete["when"], ["awg_node_role == 'exit'", "not (exit_warp_enabled | default(false) | bool)"])
+        # До снятия правила трафик возвращается на прямой выход: иначе он был бы
+        # отброшен, пока роль exit_warp не уберёт сторожа.
+        direct = next(task for task in tasks
+                      if task.get("name") == "Перевод трафика EXIT на прямой выход перед снятием правила WARP")
+        command = direct["ansible.builtin.command"]
+        self.assertEqual(command["argv"][1], "off")
+        self.assertEqual(command["removes"], command["argv"][0])
+        self.assertEqual(direct["when"], delete["when"])
+        self.assertEqual(names.index(direct["name"]) + 1, names.index(delete["name"]))
+        # Правило стоит до фиксации отпечатка политики UFW.
+        self.assertLess(names.index(allow["name"]), names.index("Фиксация отпечатка окончательной политики UFW"))
+        # Запреты пересылки в частные сети от исходящего интерфейса не зависят.
+        deny = next(task for task in tasks
+                    if task.get("name") == "Запрет пересылки из туннеля в metadata и частные сети хостера на EXIT")
+        self.assertNotIn("interface_out", deny["community.general.ufw"])
+
+    def test_health_checks_are_deterministic_and_guarded(self) -> None:
+        health = (ROOT / "roles" / "health" / "templates" / "awg-health.sh.j2").read_text(encoding="utf-8")
+        start = health.index("# Выход через WARP: здесь проверяется только то, что установлено")
+        guard = health.rindex("{% if ", 0, start)
+        self.assertEqual(health[guard:start].strip(), "{% if exit_warp_enabled | default(false) | bool %}")
+        block = health[start:health.index("{% endif %}", start)]
+        checks = re.findall(r"^check '([^']+)' (\S+)$", block, flags=re.MULTILINE)
+        self.assertEqual(checks, [
+            ("таймер сторожа WARP", "exit_warp_timer_ready"),
+            ("программа и настройки сторожа WARP установлены", "exit_warp_files_present"),
+        ])
+        # То, что зависит от Cloudflare, в строгую проверку deploy не входит.
+        for outside in ("handshake", "curl", "cdn-cgi", "wg show", "exit-warp check", "ping", "/dev/tcp"):
+            self.assertNotIn(outside, block)
+
+    def test_failed_watchdog_run_is_started_again_by_self_heal(self) -> None:
+        heal = (ROOT / "roles" / "health" / "templates" / "awg-self-heal.sh.j2").read_text(encoding="utf-8")
+        units = heal[heal.index("classify_unit() {"):heal.index("exit_path_uses_standby() {")]
+        self.assertRegex(units, r"\|kalimera-exit-warp\.service\|[^\n]+\n +plan_action=\"unit_rerun:\$1\"")
+        self.assertIn("'таймер сторожа WARP')\n            plan_action=timer_exit_warp ;;", heal)
+        self.assertIn("timer_exit_warp) systemctl enable --now {{ exit_warp_timer_name", heal)
+
+    def test_cascade_check_reads_the_row_of_the_watchdog(self) -> None:
+        report = (ROOT / "roles" / "cascade_check" / "templates" / "kalimera-report.sh.j2").read_text(encoding="utf-8")
+        self.assertIn('line="$("$exit_warp" status --report 2>/dev/null || true)"', report)
+        body = report[report.index("check_exit_warp() {"):report.index("# Перезагрузка после обновления.")]
+        self.assertIn('OK|WARN) add "$status" "$label" "$value" "$hint" ;;', body)
+        self.assertIn('INFO) add OK "$label" "$value" "$hint" ;;', body)
+        self.assertNotIn("FAIL", body, "отказ WARP - замечание: клиенты работают")
+        self.assertIn("        EXIT)\n            check_exit_warp\n", report)
+
+    def test_audit_knows_the_secrets_the_port_and_the_programs(self) -> None:
+        audit = (ROOT / "roles" / "operations" / "templates" / "server-audit.sh.j2").read_text(encoding="utf-8")
+        self.assertIn("{{ exit_warp_account_path | default('/etc/kalimera-warp/account.toml') }}\n", audit)
+        self.assertIn("{{ exit_warp_profile_path | default('/etc/kalimera-warp/profile.conf') }}\n", audit)
+        self.assertIn('known_udp="$known_udp {{ exit_warp_listen_port | default(51871) | int }}"', audit)
+        self.assertEqual(role_defaults()["exit_warp_listen_port"], 51871)
+        manifest = (ROOT / "roles" / "operations" / "templates" / "awg-managed-integrity.sh.j2").read_text(encoding="utf-8")
+        for path in ("{{ exit_warp_script_path | default('/usr/local/sbin/kalimera-exit-warp') }}",
+                     "{{ exit_warp_wgcf_path | default('/usr/local/libexec/kalimera/wgcf') }}",
+                     "/etc/systemd/system/{{ exit_warp_timer_name | default('kalimera-exit-warp.timer') }}"):
+            self.assertIn(path + "\n", manifest)
+
+    def test_gateway_allows_only_the_operator_commands(self) -> None:
+        gateway = (ROOT / "roles" / "security" / "templates" / "kalimera-admin-command.sh.j2").read_text(encoding="utf-8")
+        branch = gateway[gateway.index("    exit-warp)\n"):gateway.index("    exit-path)\n")]
+        self.assertIn("''|'status'|'status --json'|'status --report'|'check'|'on'|'off')", branch)
+        self.assertIn("echo 'Разрешено: exit-warp status, check, on, off' >&2\n        exit 2", branch)
+        for internal in ("tick", "down"):
+            self.assertNotIn(f"'{internal}'", branch)
+        tools = (ROOT / "roles" / "terminal" / "templates" / "kalimera-shell-tools.sh.j2").read_text(encoding="utf-8")
+        self.assertIn('    function exit-warp { _kalimera_admin exit-warp "$@"; }\n', tools)
+
+    def test_gateway_branch_refuses_internal_commands(self) -> None:
+        import shutil
+
+        bash = shutil.which("bash")
+        if bash is None or sys.platform.startswith("win"):
+            self.skipTest("нужен bash на Linux")
+        gateway = (ROOT / "roles" / "security" / "templates" / "kalimera-admin-command.sh.j2").read_text(encoding="utf-8")
+        branch = gateway[gateway.index("    exit-warp)\n"):gateway.index("    exit-path)\n")]
+        with tempfile.TemporaryDirectory() as folder:
+            tool = Path(folder) / "exit-warp"
+            tool.write_text('#!/bin/sh\necho "run:$*"\n', encoding="utf-8")
+            tool.chmod(0o755)
+            script = 'command_name=exit-warp\ncase "$command_name" in\n' + branch.replace(
+                "/usr/local/sbin/exit-warp", str(tool)) + "esac\n"
+            for arguments, code, text in (
+                ([], 0, "run:\n"), (["status"], 0, "run:status\n"), (["status", "--report"], 0, "run:status --report\n"),
+                (["check"], 0, "run:check\n"), (["off"], 0, "run:off\n"), (["on"], 0, "run:on\n"),
+                (["tick"], 2, ""), (["down"], 2, ""), (["status", "--config"], 2, ""), (["on", "off"], 2, ""),
+            ):
+                result = subprocess.run([bash, "-c", script, "gateway", *arguments], capture_output=True, text=True)
+                with self.subTest(arguments=arguments):
+                    self.assertEqual((result.returncode, result.stdout), (code, text))
+
+
+# --- Установщик ---
+
+
+class DeployToggleTests(InstallerCase):
+    def enabled(self) -> object:
+        return deploy.load_yaml(self.all_path).get(deploy.EXIT_WARP_KEY)
+
+    def enable(self, answer: bool | None, terminal: bool = True) -> str:
+        out = io.StringIO()
+        answers = [] if answer is None else [answer]
+        with mock.patch.object(deploy, "stdin_is_terminal", return_value=terminal), \
+                mock.patch.object(deploy, "prompt_bool", side_effect=answers) as asked, \
+                contextlib.redirect_stdout(out):
+            deploy.enable_exit_warp(self.production)
+        self.asked = asked
+        return out.getvalue()
+
+    def test_consent_enables_the_feature(self) -> None:
+        text = self.enable(True)
+        self.assertIs(self.enabled(), True)
+        self.assertIn("Production inventory обновлён: выход через WARP включён", text)
+        # Вопрос один, и ответ по умолчанию - «нет».
+        self.assertEqual(self.asked.call_args_list, [mock.call(deploy.EXIT_WARP_QUESTION, False)])
+
+    def test_notice_names_everything_the_owner_must_know(self) -> None:
+        text = " ".join(self.enable(True).split())
+        for phrase in (
+            "WARP - сторонняя бесплатная служба",
+            "С каждого EXIT в Cloudflare регистрируется устройство",
+            "принимаются условия использования Cloudflare",
+            "Лицензия WARP личная",
+            "может ограничить или прекратить обслуживание без предупреждения",
+            "Сайты увидят адреса Cloudflare",
+            "«вы не робот»",
+            "трафик сам идёт напрямую, с собственного адреса сервера",
+            "уведомление в Telegram",
+        ):
+            self.assertIn(phrase, text)
+
+    def test_refusal_changes_nothing_and_ends_the_run(self) -> None:
+        with self.assertRaises(SystemExit) as raised:
+            self.enable(False)
+        self.assertEqual(raised.exception.code, 0)
+        self.assertIsNone(self.enabled())
+
+    def test_without_a_terminal_the_terms_are_not_accepted_silently(self) -> None:
+        with self.assertRaises(SystemExit) as raised:
+            self.enable(None, terminal=False)
+        self.assertIn("только с согласия владельца", str(raised.exception))
+        self.assertIsNone(self.enabled())
+
+    def test_enabled_feature_is_not_asked_about_again(self) -> None:
+        self.enable(True)
+        text = self.enable(None)
+        self.assertIn("Выход через WARP уже включён.", text)
+        self.asked.assert_not_called()
+
+    def test_disabling_needs_no_question_and_keeps_the_registration(self) -> None:
+        self.enable(True)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertTrue(deploy.set_exit_warp(self.production, False))
+            self.assertFalse(deploy.set_exit_warp(self.production, False))
+        self.assertIs(self.enabled(), False)
+        self.assertIn("Регистрация WARP на серверах остаётся.", out.getvalue())
+        self.assertIn("Выход через WARP уже выключен.", out.getvalue())
+
+    def test_summary_names_the_state_and_the_flag(self) -> None:
+        source = (ROOT / "scripts" / "lib" / "interactive_deploy.py").read_text(encoding="utf-8")
+        self.assertIn('else "нет · --enable-exit-warp",', source)
+        self.assertIn('"VPN-клиент → ENTRY → EXIT → Cloudflare WARP → Интернет"', source)
+
+
+class DeployWiringTests(unittest.TestCase):
+    SOURCE = (ROOT / "scripts" / "lib" / "interactive_deploy.py").read_text(encoding="utf-8")
+    GATEWAY = (ROOT / "roles" / "security" / "templates" / "kalimera-admin-command.sh.j2").read_text(encoding="utf-8")
+
+    def run_main(self, *arguments: str) -> object:
+        argv = ["deploy", "--repo-root", str(ROOT), *arguments]
+        with mock.patch.object(sys, "argv", argv), mock.patch("sys.stderr"), \
+                self.assertRaises(SystemExit) as raised:
+            deploy.main()
+        return raised.exception.code
+
+    def test_flags_are_wired(self) -> None:
+        for flag in ("--enable-exit-warp", "--disable-exit-warp"):
+            self.assertIn(f'("{flag}", args.{flag[2:].replace("-", "_")}),', self.SOURCE)
+            self.assertIn(f"'--resume {flag}'|", self.GATEWAY)
+            self.assertIn(f"{flag},", self.GATEWAY)
+        self.assertIn("        if args.enable_exit_warp:\n            enable_exit_warp(production)\n", self.SOURCE)
+        self.assertIn("        if args.disable_exit_warp:\n            set_exit_warp(production, False)\n", self.SOURCE)
+        self.assertIn("        elif args.enable_exit_warp:\n            print(\n", self.SOURCE)
+        self.assertIn("        elif args.disable_exit_warp:\n            print(\n", self.SOURCE)
+        # Команда не передаёт учётных данных нового сервера: пароль sudo для неё не нужен.
+        password = self.GATEWAY[self.GATEWAY.index("'--resume --replace-front'|"):self.GATEWAY.index("password_only \"kalimera-deploy")]
+        self.assertNotIn("exit-warp", password)
+
+    def test_flags_need_resume_and_a_run_of_their_own(self) -> None:
+        self.assertEqual(self.run_main("--enable-exit-warp"), 2)
+        self.assertEqual(self.run_main("--disable-exit-warp"), 2)
+        for other in ("--disable-exit-warp", "--enable-dns-via-exit", "--update-sing-box",
+                      "--enable-fallback-transport", "--enable-front"):
+            self.assertEqual(self.run_main("--resume", "--enable-exit-warp", other), 2, other)
+
+    def test_catalogue_and_dashboard_know_the_feature(self) -> None:
+        status = (ROOT / "roles" / "terminal" / "templates" / "kalimera-status.py.j2").read_text(encoding="utf-8")
+        self.assertIn('"exit_warp": {{ \'True\' if (exit_warp_enabled | default(false) | bool) else \'False\' }},', status)
+        self.assertIn('("--enable-exit-warp | --disable-…", "выход EXIT в интернет через Cloudflare WARP", entry),', status)
+        for command in ("exit-warp status", "exit-warp check", "exit-warp off", "exit-warp on"):
+            self.assertIn(f'("{command}", ', status)
+
+
+class WizardTests(unittest.TestCase):
+    def ask(self, answers: list[bool]):
+        with mock.patch.object(deploy, "prompt_bool", side_effect=answers) as asked, \
+                mock.patch.object(deploy, "ui_panel") as panel, mock.patch("builtins.print"):
+            result = deploy.ask_install_resilience("exit.invalid", {22}, set(), True)
+        self.asked, self.panel = asked, panel
+        return result
+
+    def test_question_is_the_last_one_and_its_default_is_no(self) -> None:
+        result = self.ask([False, True, True])
+        self.assertIs(result.exit_warp, True)
+        self.assertEqual(self.asked.call_args_list[-1], mock.call(deploy.EXIT_WARP_QUESTION, False))
+        # Условия показаны до вопроса.
+        self.assertEqual(self.panel.call_args_list[-1].args[:2], ("ВЫХОД ЧЕРЕЗ CLOUDFLARE WARP", deploy.EXIT_WARP_NOTICE))
+
+    def test_general_yes_does_not_cover_the_third_party_service(self) -> None:
+        result = self.ask([False, True, False])
+        self.assertIs(result.exit_warp, False)
+        self.assertIs(result.size_masking, True)
+        self.assertIs(deploy.InstallResilience(None, None, True, True, False).exit_warp, False)
+
+    def test_summary_and_inventory_follow_the_answer(self) -> None:
+        chosen = deploy.InstallResilience(None, None, False, False, False, True, True)
+        self.assertEqual(deploy.install_resilience_summary(chosen), "выход через WARP")
+        calls: list[tuple] = []
+        with mock.patch.object(deploy, "set_exit_warp", side_effect=lambda *args: calls.append(args)):
+            deploy.apply_install_resilience(Path("inventory"), Path("vault"), ROOT, chosen)
+            deploy.apply_install_resilience(Path("inventory"), Path("vault"), ROOT, chosen._replace(exit_warp=False))
+        self.assertEqual(calls, [(Path("inventory"), True)])
+
+
+class CleanInstallTests(WizardCase):
+    """Мастер чистой установки от первого вопроса до сводки."""
+
+    def test_consent_in_the_wizard_enables_the_feature_in_the_same_run(self) -> None:
+        self.install(NOTHING[:-1] + ["y"])
+        self.assertIs(self.load("group_vars", "all", "main.yml")["exit_warp_enabled"], True)
+        self.assertIn("Вместе с каскадом ставится: выход через WARP.", self.printed)
+        self.assertIn("на каждом EXIT; пока WARP неисправен, трафик идёт напрямую", self.printed)
+        self.assertIn("VPN-клиент → ENTRY → EXIT → Cloudflare WARP → Интернет", self.printed)
+        self.assertNotIn("--enable-exit-warp", self.printed)
+
+    def test_default_answer_leaves_the_feature_off_and_names_the_flag(self) -> None:
+        self.install(NOTHING[:-1] + [""])
+        self.assertIs(self.load("group_vars", "all", "main.yml")["exit_warp_enabled"], False)
+        self.assertIn("нет · --enable-exit-warp", self.printed)
+        self.assertNotIn("Cloudflare WARP → Интернет", self.printed)
+        # Условия показаны и тому, кто отказался.
+        self.assertIn("Лицензия WARP личная.", self.printed)
+
+
+class DocumentationTests(unittest.TestCase):
+    def test_feature_is_documented_where_the_owner_looks(self) -> None:
+        guide = (ROOT / "docs" / "exit-warp.md").read_text(encoding="utf-8")
+        for phrase in ("kalimera-deploy --resume --enable-exit-warp", "kalimera-deploy --resume --disable-exit-warp",
+                       "exit-warp status", "exit-warp check", "exit-warp off", "exit-warp on",
+                       "Что не проверено на настоящих серверах", "wgcf", "личн"):
+            self.assertIn(phrase, guide)
+        for name in ("README.md", "README.en.md", "CHANGELOG.md", "docs/operations.md", "docs/operations.en.md",
+                     "docs/terminal.md", "docs/interactive-deploy.md"):
+            with self.subTest(file=name):
+                self.assertIn("--enable-exit-warp", (ROOT / name).read_text(encoding="utf-8"))
+        notices = (ROOT / "THIRD_PARTY_NOTICES.md").read_text(encoding="utf-8")
+        self.assertIn("wgcf", notices)
+
+    def test_every_command_in_the_guide_has_its_own_code_block(self) -> None:
+        guide = (ROOT / "docs" / "exit-warp.md").read_text(encoding="utf-8")
+        blocks = re.findall(r"```bash\n(.*?)```", guide, flags=re.DOTALL)
+        self.assertGreater(len(blocks), 5)
+        for block in blocks:
+            self.assertEqual(len(block.strip().splitlines()), 1, block)
+
+
+if __name__ == "__main__":
+    unittest.main()

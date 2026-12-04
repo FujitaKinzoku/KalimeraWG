@@ -64,6 +64,8 @@ if [[ $EUID -ne 0 && -x /usr/local/libexec/kalimera-admin-command ]]; then
 {% endif %}
 {% if awg_node_role | default('') == 'exit' %}
     function transport-guard { _kalimera_admin transport-guard "$@"; }
+    function exit-warp { _kalimera_admin exit-warp "$@"; }
+    function reverse-probe { _kalimera_admin reverse-probe "$@"; }
 {% endif %}
     function controller-backup {
         if [[ "$*" == key ]]; then

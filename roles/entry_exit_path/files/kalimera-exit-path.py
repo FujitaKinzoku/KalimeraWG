@@ -29,6 +29,12 @@ EXIT. Проверка - TCP-соединения через сам туннел
 моменты, - а сам туннель открывается для проверки раз в несколько часов, тоже в
 случайное время (раздел "Холодный резерв" ниже).
 
+Обратная проверка (reverse_probe): EXIT, который перестал слышать ENTRY,
+отправляет на адрес ENTRY короткие запросы. Переключатель считает их правилами
+межсетевого экрана, отвечает на них отказом и записывает в отказ пути, дошли ли
+запросы и вернулись ли ответы. Это измерение: на выбор пути оно не влияет (раздел
+"Обратная проверка" ниже).
+
 Состояние лежит в /run и после перезагрузки начинается с основного пути.
 Закрепление пути командой use и журнал отказов хранятся в /var/lib и
 перезагрузку переживают.
@@ -38,9 +44,11 @@ from __future__ import annotations
 
 import argparse
 import fcntl
+import ipaddress
 import json
 import os
 import random
+import re
 import shutil
 import socket
 import subprocess
@@ -365,6 +373,11 @@ class Config:
             self.liveness_valid_seconds = max(
                 self.liveness_valid_seconds, self.cold_check_range[1] + 3600
             )
+        # Обратная проверка (см. раздел "Обратная проверка" ниже). Без ключа
+        # выключена; неверное значение выключает только её.
+        self.reverse: dict | None = None
+        if document.get("reverse_probe") is not None:
+            self.reverse = self._load_reverse(document["reverse_probe"])
         if not self.targets or not (1 <= self.quorum <= len(self.targets)):
             raise ValueError("число ответивших адресов должно быть от 1 до числа адресов")
         if self.fail_threshold < 1 or self.failback_seconds < 0:
@@ -430,6 +443,41 @@ class Config:
         self.cold_heartbeat_range = (beat[0], beat[1])
         self.cold_check_range = (check[0], check[1])
         return True
+
+    def _load_reverse(self, document: object) -> dict | None:
+        """Прочитать настройки обратной проверки; None, если включить её нельзя."""
+        try:
+            if not isinstance(document, dict):
+                raise ValueError
+            chain = str(document.get("chain", "KALIMERA-REVERSE"))
+            port = int(document["port"])
+            confirm_port = int(document["confirm_port"])
+            quiet = int(document.get("quiet_seconds", 90))
+            fast = [int(value) for value in document.get("fast_interval_seconds", [30, 60])]
+            slow = [int(value) for value in document.get("slow_interval_seconds", [180, 540])]
+            period = int(document.get("tick_seconds", 30))
+            if not re.fullmatch(r"[A-Za-z0-9_-]{1,28}", chain) or chain == self.transport_chain:
+                raise ValueError
+            if not (1 <= port <= 65535 and 1 <= confirm_port <= 65535 and port != confirm_port):
+                raise ValueError
+            if len(fast) != 2 or len(slow) != 2 or quiet < 1 or period < 1:
+                raise ValueError
+            if not (1 <= fast[0] <= fast[1] and 1 <= slow[0] <= slow[1]):
+                raise ValueError
+        except (KeyError, TypeError, ValueError):
+            self.problems.append("обратная проверка задана неверно: она выключена")
+            return None
+        return {
+            "chain": chain,
+            "port": port,
+            "confirm_port": confirm_port,
+            # Сроки программы на EXIT: по ним видно, сколько должен длиться отказ,
+            # чтобы молчание EXIT что-то значило.
+            "quiet_seconds": quiet,
+            "fast_interval": (fast[0], fast[1]),
+            "slow_interval": (slow[0], slow[1]),
+            "tick_seconds": period,
+        }
 
 
 def load_config(path: Path = CONFIG_PATH) -> Config:
@@ -507,6 +555,14 @@ def empty_state() -> dict:
                 "beat_at": 0,
                 "beat_ok": None,
                 "beat_misses": 0,
+                # Обратная проверка: к какому адресу сервера относятся отметки и
+                # когда от него в последний раз пришёл запрос каждого вида - на порт
+                # запроса и на порт подтверждения, по TCP и по UDP (0 - не приходил).
+                "reverse_address": None,
+                "reverse_tcp_probe_at": 0,
+                "reverse_udp_probe_at": 0,
+                "reverse_tcp_confirm_at": 0,
+                "reverse_udp_confirm_at": 0,
             }
             for name in PATH_NAMES
         },
@@ -514,6 +570,11 @@ def empty_state() -> dict:
         # Время последней проверки и стоят ли на ENTRY правила, закрывающие туннель.
         "tick_at": 0,
         "closed": False,
+        # Обратная проверка: имя цепочки, которую переключатель создал на ENTRY
+        # (пусто - цепочки нет), её правила и не удалось ли их применить.
+        "reverse_chain": "",
+        "reverse_rules": [],
+        "reverse_failed": False,
     }
 
 
@@ -527,7 +588,7 @@ def read_state(cfg: Config) -> dict:
         return state
     for key in (
         "active", "since", "reason", "drill_until", "drill_return", "last_switch",
-        "tick_at", "closed",
+        "tick_at", "closed", "reverse_chain", "reverse_rules", "reverse_failed",
     ):
         if key in saved:
             state[key] = saved[key]
@@ -1332,21 +1393,30 @@ def classify_failure(cfg: Config, entry: dict, direct: str, outside: str, since:
     return "unknown"
 
 
-def diagnosis_message(cfg: Config, name: str, code: str) -> str:
+def diagnosis_message(cfg: Config, name: str, code: str, reverse: object = None) -> str:
+    """Сообщение о подтверждённой причине отказа пути.
+
+    reverse - итог обратной проверки к этому моменту; без неё сообщение прежнее.
+    """
     text = f"{cfg.label(name)}: {DIAGNOSIS_TEXT[code]}."
     if code == "uplink":
-        return f"{text} Проверьте сервер: awg-health --strict на нём и его сеть в панели хостера"
-    if code == "protocol":
-        return (
+        text = f"{text} Проверьте сервер: awg-health --strict на нём и его сеть в панели хостера"
+    elif code == "protocol":
+        text = (
             f"{text} Запустите cascade-check: если проверки самого сервера в порядке, это "
             "фильтр, и переключатель сам пробует другой транспорт и новый исходный порт"
         )
-    if code == "address":
-        return f"{text} Сервер нужно заменить: {REPLACE_ADVICE[name]}"
-    if code == "alive":
-        return f"{text} Если связь не вернётся, сервер нужно заменить: {REPLACE_ADVICE[name]}"
-    if code == "server":
-        return f"{text} Проверьте сервер в панели хостера"
+    elif code == "address":
+        text = f"{text} Сервер нужно заменить: {REPLACE_ADVICE[name]}"
+    elif code == "alive":
+        text = f"{text} Если связь не вернётся, сервер нужно заменить: {REPLACE_ADVICE[name]}"
+    elif code == "server":
+        text = f"{text} Проверьте сервер в панели хостера"
+    measured = reverse_text(reverse)
+    if measured:
+        text = f"{text.rstrip('.')}. Обратная проверка: {measured}"
+        if reverse_one_way(code, reverse):
+            text += f". {REVERSE_ONE_WAY[:1].upper()}{REVERSE_ONE_WAY[1:]}"
     return text
 
 
@@ -1448,12 +1518,15 @@ def close_episode(cfg: Config, state: dict, name: str, now: int) -> str:
         ports = int(episode.get("ports") or 0)
         codes = [code for code in episode.get("codes") or [] if code in DIAGNOSIS_TEXT]
         direct = transport_rank(cfg, state, name) == 0
+        # Итог обратной проверки за весь отказ; без неё поля в записи нет.
+        reverse = reverse_verdict(cfg, episode, now)
         # Короткий сбой без подтверждённой причины в журнал не идёт: такие бывают
         # при каждой перезагрузке сервера.
         if codes or episode.get("unknown") or now - started >= cfg.diagnosis_after_seconds:
             record_episode(
                 cfg,
                 {
+                    **({"reverse": reverse} if reverse is not None else {}),
                     "path": name,
                     "started": started,
                     "ended": now,
@@ -1478,6 +1551,9 @@ def close_episode(cfg: Config, state: dict, name: str, now: int) -> str:
                 f"{cfg.label(name)}: путь снова отвечает, отказ длился "
                 f"{format_age(now - started)}. Причина была: {EPISODE_CAUSE[notified]}."
             )
+            measured = reverse_text(reverse, past=True)
+            if measured:
+                farewell += f" Обратная проверка за время отказа: {measured}."
     entry.update(
         {
             "episode": None,
@@ -1556,6 +1632,9 @@ def diagnose_paths(cfg: Config, state: dict, now: int, held: bool) -> list[str]:
             continue
         if not isinstance(entry.get("episode"), dict):
             entry["episode"] = {"started": int(since), "codes": [], "ports": 0}
+            # Запросы EXIT, пришедшие до того, как отказ был открыт, уже записаны
+            # в состоянии пути: они входят в счёт этого отказа.
+            track_reverse(cfg, state, name, now, opened=True)
         episode = entry["episode"]
         if not diagnosis_enabled(cfg, name) or now - int(since) < cfg.diagnosis_after_seconds:
             continue
@@ -1634,7 +1713,11 @@ def send_notices(cfg: Config, state: dict, now: int, farewells: list[str]) -> No
             or now < int(entry.get("notice_retry_at") or 0)
         ):
             continue
-        message = diagnosis_message(cfg, name, confirmed["code"])
+        episode = entry.get("episode")
+        message = diagnosis_message(
+            cfg, name, confirmed["code"],
+            episode.get("reverse") if isinstance(episode, dict) else None,
+        )
         log(message)
         if notify_cause(cfg, message):
             entry["diagnosis_notified"] = confirmed["code"]
@@ -1643,6 +1726,421 @@ def send_notices(cfg: Config, state: dict, now: int, farewells: list[str]) -> No
         write_state(cfg, state)
         # Не больше одного сообщения о причине за проверку.
         return
+
+
+# --- Обратная проверка ---
+#
+# Туннель всегда начинает ENTRY, и все проверки выше идут от ENTRY к EXIT. Когда
+# адрес EXIT заблокирован, по ним не видно, закрыто ли обратное направление:
+# проходят ли соединения, которые начинает сам EXIT. От этого зависит, поможет
+# ли обратный туннель. При reverse_probe это измеряется.
+#
+# Программа на EXIT (reverse-probe), перестав слышать ENTRY, отправляет на его
+# адрес короткие запросы по TCP и UDP. На ENTRY их никто не слушает: запросы
+# считают правила отдельной цепочки межсетевого экрана, которая стоит раньше
+# правил UFW. Правило отвечает отказом, и только адресу своего EXIT, чтобы EXIT
+# получил ответ: на TCP - сбросом соединения, на UDP - сообщением «порт
+# недоступен». Остальные правила ENTRY не меняются.
+#
+# Портов два. Запрос идёт на порт запроса; когда на предыдущий запрос того же
+# протокола ENTRY ответил, следующий идёт на порт подтверждения. Пакет на порту
+# подтверждения означает, что ответ ENTRY дошёл до EXIT. Подтверждением для
+# отказа пути считается только пакет, перед которым в этом же отказе уже
+# приходил запрос: первый пакет на порту подтверждения говорит об ответе,
+# полученном ещё до отказа.
+#
+# Счётчики правил читаются и обнуляются при каждой проверке. Время последнего
+# прихода каждого из четырёх видов пакетов хранится в состоянии пути. В запись
+# об отказе пути попадает итог по каждому протоколу:
+#
+#   confirmed - пришло подтверждение: запросы доходят, и ответы возвращаются;
+#   reached   - запросы приходили, подтверждения не было;
+#   silent    - не пришло ничего, хотя отказ длился дольше, чем EXIT нужно на
+#               несколько запросов (reverse_minimum);
+#   unknown   - отказ слишком короткий, либо EXIT всё это время слышал ENTRY и
+#               запросов не отправлял (причина «сервер потерял выход в интернет»).
+#
+# Для UDP «запросы приходили, подтверждения не было» потерю ответов не
+# доказывает: сообщения «порт недоступен» часто отбрасывают по дороге.
+#
+# Сервер холодного резерва не слышит ENTRY часами и шлёт запросы всё это время,
+# редко: время последнего запроса от него - постоянная проверка обратного
+# направления.
+#
+# Это только измерение: ни путь, ни транспорт, ни исходный порт от него не
+# зависят.
+
+REVERSE_PROTOCOLS = ("tcp", "udp")
+REVERSE_KINDS = ("probe", "confirm")
+REVERSE_HOOK = "INPUT"
+REVERSE_VERDICTS = ("confirmed", "reached", "silent", "unknown")
+# Итог обратной проверки словами: пока отказ длится и когда он закончился.
+REVERSE_TEXT = {
+    "confirmed": (
+        "обратное направление работает: запросы EXIT доходят до ENTRY, и ответы возвращаются",
+        "обратное направление работало: запросы EXIT доходили до ENTRY, и ответы возвращались",
+    ),
+    "reached": (
+        "запросы EXIT доходят до ENTRY, подтверждения ответов нет",
+        "запросы EXIT доходили до ENTRY, подтверждения ответов не было",
+    ),
+    "silent": ("от EXIT ничего не приходит", "от EXIT ничего не приходило"),
+}
+REVERSE_ONE_WAY = (
+    "блокировка похожа на одностороннюю: соединения, начатые с адреса сервера, проходят"
+)
+# Итог одним словом для таблицы отказов.
+REVERSE_SHORT = {"confirmed": "работает", "reached": "доходит", "silent": "молчит"}
+
+
+def reverse_key(protocol: str, kind: str) -> str:
+    """Ключ состояния пути: когда пришёл последний пакет этого вида."""
+    return f"reverse_{protocol}_{kind}_at"
+
+
+def reverse_address(cfg: Config, name: str) -> str:
+    """Адрес сервера пути, от которого ждут запросы; пусто, если он не задан."""
+    address = str(cfg.paths[name].get("server_address") or "")
+    try:
+        return str(ipaddress.IPv4Address(address))
+    except ValueError:
+        return ""
+
+
+def reverse_rules(cfg: Config) -> list[tuple[str, list[str]]]:
+    """Правила цепочки обратной проверки: метка счётчика и само правило."""
+    rules: list[tuple[str, list[str]]] = []
+    if cfg.reverse is None:
+        return rules
+    for name in PATH_NAMES:
+        address = reverse_address(cfg, name)
+        if not address:
+            continue
+        for kind in REVERSE_KINDS:
+            port = cfg.reverse["confirm_port" if kind == "confirm" else "port"]
+            for protocol in REVERSE_PROTOCOLS:
+                marker = f"reverse:{name}:{protocol}:{kind}"
+                answer = "tcp-reset" if protocol == "tcp" else "icmp-port-unreachable"
+                rules.append(
+                    (
+                        marker,
+                        [
+                            "-s", address, "-p", protocol, "--dport", str(port),
+                            "-m", "comment", "--comment", marker,
+                            "-j", "REJECT", "--reject-with", answer,
+                        ],
+                    )
+                )
+    return rules
+
+
+def read_reverse_counters(chain: str) -> tuple[dict[str, int], int] | None:
+    """Счётчики пакетов правил цепочки по меткам и число правил; None, если цепочки нет."""
+    try:
+        result = subprocess.run(
+            [*IPTABLES, "-nvxL", chain], capture_output=True, text=True, timeout=15, check=False
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if result.returncode != 0:
+        return None
+    counters: dict[str, int] = {}
+    count = 0
+    for line in result.stdout.splitlines():
+        words = line.split()
+        if not words or not words[0].isdigit():
+            continue
+        count += 1
+        # В выводе метка окружена "/* ... */".
+        marker = next((word for word in words if word.startswith("reverse:")), "")
+        if marker:
+            counters[marker] = counters.get(marker, 0) + int(words[0])
+    return counters, count
+
+
+def reverse_hook_matches(cfg: Config, chain: str) -> bool:
+    """Подключена ли цепочка один раз и раньше правил UFW.
+
+    Перед ней может стоять только цепочка, которой переключатель закрывает
+    прямой транспорт: та требует первого места, и спор двух цепочек за него
+    пересобирал бы обе при каждой проверке.
+    """
+    hooked = chain_rules(REVERSE_HOOK)
+    if not hooked:
+        return False
+    jump = ["-A", REVERSE_HOOK, "-j", chain]
+    places = [index for index, line in enumerate(hooked) if line.split() == jump]
+    if len(places) != 1:
+        return False
+    return places[0] == 0 or (
+        places[0] == 1 and hooked[0].split() == ["-A", REVERSE_HOOK, "-j", cfg.transport_chain]
+    )
+
+
+def apply_reverse_firewall(cfg: Config, chain: str, rules: list[tuple[str, list[str]]]) -> bool:
+    """Собрать цепочку заново. Счётчики при этом начинаются с нуля."""
+    run_quiet([*IPTABLES, "-N", chain])
+    done = run_quiet([*IPTABLES, "-F", chain]) == 0
+    for _marker, rule in rules:
+        done = run_quiet([*IPTABLES, "-A", chain, *rule]) == 0 and done
+    unhook_chain(REVERSE_HOOK, chain)
+    hooked = chain_rules(REVERSE_HOOK) or []
+    behind = bool(hooked) and hooked[0].split() == ["-A", REVERSE_HOOK, "-j", cfg.transport_chain]
+    place = "2" if behind else "1"
+    return run_quiet([*IPTABLES, "-I", REVERSE_HOOK, place, "-j", chain]) == 0 and done
+
+
+def remove_reverse_firewall(chain: str) -> None:
+    unhook_chain(REVERSE_HOOK, chain)
+    run_quiet([*IPTABLES, "-F", chain])
+    run_quiet([*IPTABLES, "-X", chain])
+
+
+def sync_reverse_firewall(cfg: Config, state: dict) -> dict[str, int] | None:
+    """Привести цепочку обратной проверки к настройкам и прочитать её счётчики.
+
+    Возвращает число пакетов по меткам правил, пришедших с прошлой проверки;
+    None, если правила применить не удалось. Выполняется при каждой проверке:
+    цепочку могла сбросить пересборка межсетевого экрана. Когда функция
+    выключена, цепочка удаляется. Имя созданной цепочки хранится в состоянии:
+    удаляется именно она, даже если в настройках имя уже другое.
+    """
+    rules = reverse_rules(cfg)
+    chain = cfg.reverse["chain"] if cfg.reverse is not None else ""
+    built = str(state.get("reverse_chain") or "")
+    if built and (not rules or built != chain):
+        remove_reverse_firewall(built)
+        state.update({"reverse_chain": "", "reverse_rules": []})
+    if not rules:
+        return {}
+    signature = [" ".join(rule) for _marker, rule in rules]
+    listing = read_reverse_counters(chain)
+    same_rules = state.get("reverse_rules") == signature
+    # Счётчики читаются до сверки: пакеты, пришедшие к цепочке, которую сейчас
+    # придётся собрать заново, не теряются. Счётчики правил для прежнего адреса
+    # сервера к новому не относятся.
+    counters = dict(listing[0]) if listing is not None and same_rules else {}
+    intact = (
+        listing is not None
+        and same_rules
+        and listing[1] == len(rules)
+        and set(listing[0]) == {marker for marker, _rule in rules}
+        and reverse_hook_matches(cfg, chain)
+    )
+    if intact:
+        # Счётчики обнуляются, только когда в них что-то есть.
+        if any(counters.values()):
+            run_quiet([*IPTABLES, "-Z", chain])
+        return counters
+    # Отметка ставится до сборки: цепочку, собранную наполовину, тоже нужно
+    # уметь удалить.
+    state["reverse_chain"] = chain
+    if not apply_reverse_firewall(cfg, chain, rules):
+        state["reverse_rules"] = []
+        return None
+    state["reverse_rules"] = signature
+    return counters
+
+
+def reverse_minimum(cfg: Config, resting: bool) -> int:
+    """Сколько секунд должен длиться отказ, чтобы молчание EXIT что-то значило.
+
+    За это время EXIT успевает отправить не меньше двух запросов. Сервер, который
+    до отказа нёс трафик, начинает после quiet_seconds молчания ENTRY и шлёт
+    запросы часто. Сервер, который отдыхал в холодном резерве, не слышит ENTRY
+    давно и шлёт их редко.
+    """
+    reverse = cfg.reverse or {}
+    period = int(reverse.get("tick_seconds", 30))
+    if resting:
+        return 2 * (int(reverse.get("slow_interval", (180, 540))[1]) + period)
+    return int(reverse.get("quiet_seconds", 90)) + 2 * (
+        int(reverse.get("fast_interval", (30, 60))[1]) + period
+    )
+
+
+def reverse_verdict(cfg: Config, episode: dict, ended: int) -> dict[str, str] | None:
+    """Итог обратной проверки за отказ по каждому протоколу; None, если её не было."""
+    seen = episode.get("reverse_seen")
+    if cfg.reverse is None or not isinstance(seen, dict):
+        return None
+    # Срок считается с начала отказа либо с момента, когда обратную проверку
+    # включили посреди него: до этого запросы никто не считал.
+    started = max(int(episode.get("started") or ended), int(episode.get("reverse_from") or 0))
+    long_enough = ended - started >= reverse_minimum(cfg, bool(episode.get("resting")))
+    # Туннель работал, а сервер был без выхода в интернет: EXIT слышал ENTRY и
+    # запросов не отправлял. Их отсутствие тогда ничего не значит.
+    codes = episode.get("codes") if isinstance(episode.get("codes"), list) else []
+    heard = bool(codes) and codes[-1] == "uplink"
+    verdict: dict[str, str] = {}
+    for protocol in REVERSE_PROTOCOLS:
+        item = seen.get(protocol) if isinstance(seen.get(protocol), dict) else {}
+        if int(item.get("confirmed") or 0):
+            verdict[protocol] = "confirmed"
+        elif int(item.get("first") or 0):
+            verdict[protocol] = "reached"
+        else:
+            verdict[protocol] = "silent" if long_enough and not heard else "unknown"
+    return verdict
+
+
+def track_reverse(cfg: Config, state: dict, name: str, now: int, opened: bool = False) -> None:
+    """Вести в открытом отказе пути счёт запросов, пришедших от его сервера.
+
+    opened - отказ открыт этой же проверкой: запросы считались с самого его
+    начала. Иначе счёт начат позже, например функцию включили посреди отказа.
+    """
+    entry = state["paths"][name]
+    episode = entry.get("episode")
+    if cfg.reverse is None or not isinstance(episode, dict) or not reverse_address(cfg, name):
+        return
+    seen = episode.get("reverse_seen")
+    if not isinstance(seen, dict):
+        seen = episode["reverse_seen"] = {}
+        if not opened:
+            episode["reverse_from"] = now
+        # Отдыхал ли сервер в холодном резерве, когда отказ начался: от этого
+        # зависит, как часто он шлёт запросы.
+        episode["resting"] = bool(cfg.cold_standby and name != state["active"])
+    started = int(episode.get("started") or now)
+    for protocol in REVERSE_PROTOCOLS:
+        item = seen.get(protocol)
+        if not isinstance(item, dict):
+            item = seen[protocol] = {"first": 0, "confirmed": 0}
+        confirm = int(entry.get(reverse_key(protocol, "confirm")) or 0)
+        arrived = [
+            stamp
+            for stamp in (int(entry.get(reverse_key(protocol, "probe")) or 0), confirm)
+            if stamp >= started
+        ]
+        if arrived and not int(item.get("first") or 0):
+            item["first"] = min(arrived)
+        # Подтверждение - пакет на порту подтверждения, пришедший позже первого
+        # запроса этого отказа: он говорит об ответе, отправленном уже в отказе.
+        first = int(item.get("first") or 0)
+        if first and confirm > first:
+            item["confirmed"] = confirm
+    episode["reverse"] = reverse_verdict(cfg, episode, now)
+
+
+def forget_reverse(entry: dict, address: str) -> None:
+    """Забыть запросы прежнего сервера: к новому адресу они не относятся."""
+    entry["reverse_address"] = address
+    for protocol in REVERSE_PROTOCOLS:
+        for kind in REVERSE_KINDS:
+            entry[reverse_key(protocol, kind)] = 0
+
+
+def manage_reverse(cfg: Config, state: dict, now: int) -> None:
+    """Обратная проверка: правила на ENTRY и время прихода запросов от каждого EXIT."""
+    if cfg.reverse is None and not state.get("reverse_chain"):
+        return
+    counters = sync_reverse_firewall(cfg, state)
+    if cfg.reverse is None:
+        state["reverse_failed"] = False
+        return
+    failed = counters is None
+    # В журнал - один раз, а не при каждой проверке, пока правила не применяются.
+    if failed and not state.get("reverse_failed"):
+        log("правила обратной проверки на ENTRY применить не удалось")
+    state["reverse_failed"] = failed
+    for name in PATH_NAMES:
+        entry = state["paths"][name]
+        address = reverse_address(cfg, name)
+        if entry.get("reverse_address") != address:
+            forget_reverse(entry, address)
+        for protocol in REVERSE_PROTOCOLS:
+            for kind in REVERSE_KINDS:
+                if (counters or {}).get(f"reverse:{name}:{protocol}:{kind}", 0) > 0:
+                    entry[reverse_key(protocol, kind)] = now
+        track_reverse(cfg, state, name, now)
+
+
+def reverse_text(reverse: object, past: bool = False) -> str:
+    """Итог обратной проверки одной фразой; пусто, если сказать нечего."""
+    if not isinstance(reverse, dict):
+        return ""
+    tense = 1 if past else 0
+    groups = {
+        verdict: [name.upper() for name in REVERSE_PROTOCOLS if reverse.get(name) == verdict]
+        for verdict in REVERSE_TEXT
+    }
+    parts: list[str] = []
+    if groups["confirmed"]:
+        parts.append(f"{REVERSE_TEXT['confirmed'][tense]} ({' и '.join(groups['confirmed'])})")
+    if groups["reached"]:
+        names = " и ".join(groups["reached"])
+        if parts:
+            tail = "подтверждения ответов не было" if past else "подтверждения ответов нет"
+            verb = "доходили" if past else "доходят"
+            parts.append(f"по {names} запросы {verb}, {tail}")
+        else:
+            both = len(groups["reached"]) == len(REVERSE_PROTOCOLS)
+            parts.append(REVERSE_TEXT["reached"][tense] + ("" if both else f" ({names})"))
+    if groups["silent"]:
+        names = " и ".join(groups["silent"])
+        if parts:
+            parts.append(f"по {names} " + ("ничего не приходило" if past else "ничего не приходит"))
+        else:
+            both = len(groups["silent"]) == len(REVERSE_PROTOCOLS)
+            parts.append(REVERSE_TEXT["silent"][tense] + ("" if both else f" ({names})"))
+    return "; ".join(parts)
+
+
+def reverse_confirmed(reverse: object) -> bool:
+    return isinstance(reverse, dict) and "confirmed" in reverse.values()
+
+
+def reverse_one_way(code: object, reverse: object) -> bool:
+    """Адрес из России закрыт, а соединения, начатые сервером, проходят в обе стороны."""
+    return code == "address" and reverse_confirmed(reverse)
+
+
+def reverse_short(reverse: object) -> str:
+    """Лучший из итогов по двум протоколам одним словом для таблицы отказов."""
+    if isinstance(reverse, dict):
+        for verdict, word in REVERSE_SHORT.items():
+            if verdict in reverse.values():
+                return word
+    return "-"
+
+
+def reverse_arrival_text(cfg: Config, state: dict, name: str, now: int) -> str:
+    """Когда от сервера пути в последний раз приходил запрос обратной проверки.
+
+    Продолжение фразы «запросы от сервера: ...». Пусто, если обратная проверка
+    выключена или адрес сервера не задан.
+    """
+    if cfg.reverse is None or not reverse_address(cfg, name):
+        return ""
+    if state.get("reverse_failed"):
+        return "правила на ENTRY применить не удалось, запросы не считаются"
+    entry = state["paths"][name]
+    stamps = {
+        (protocol, kind): int(entry.get(reverse_key(protocol, kind)) or 0)
+        for protocol in REVERSE_PROTOCOLS
+        for kind in REVERSE_KINDS
+    }
+    latest = max(stamps.values())
+    if not latest:
+        text = "не приходили"
+        # Пока сервер слышит ENTRY, запросы он не отправляет: их отсутствие у
+        # работающего пути - обычное состояние.
+        if int(entry["fail"]) == 0 and not entry.get("cold"):
+            text += "; пока сервер слышит ENTRY, он их не отправляет"
+        return text
+    names = " и ".join(
+        protocol.upper()
+        for protocol in REVERSE_PROTOCOLS
+        if latest - max(stamps[(protocol, kind)] for kind in REVERSE_KINDS) <= 15
+    )
+    text = f"последний {format_age(now - latest)} назад ({names})"
+    confirmed = max(stamps[(protocol, "confirm")] for protocol in REVERSE_PROTOCOLS)
+    if confirmed:
+        text += f"; ответ ENTRY до сервера дошёл, подтверждение {format_age(now - confirmed)} назад"
+    else:
+        text += "; подтверждений ответа ENTRY не было"
+    return text
 
 
 # --- Холодный резерв ---
@@ -2373,6 +2871,9 @@ def tick(cfg: Config, now: int | None = None) -> dict:
     if cfg.cold_standby:
         finish_checks(cfg, state, now, probed)
         beat_paths(cfg, state, now)
+    # Обратная проверка - до причины отказа: в запись о закончившемся отказе
+    # попадают и запросы EXIT, пришедшие с прошлой проверки.
+    manage_reverse(cfg, state, now)
     # Сначала причина и журнал отказов: смена порта записывается в уже открытый отказ.
     farewells = diagnose_paths(cfg, state, now, held)
     manage_source_ports(cfg, state, now, held)
@@ -2550,6 +3051,7 @@ def status_lines(cfg: Config, state: dict, mode: str, now: int) -> list[str]:
             if transport:
                 lines.append(f"  {transport}")
             lines.extend(f"  {line}" for line in diagnosis_lines(cfg, state, name, now))
+            lines.extend(f"  {line}" for line in reverse_lines(cfg, state, name, now))
             continue
         if entry["reached"] is None:
             verdict = "ещё не проверялся"
@@ -2573,6 +3075,7 @@ def status_lines(cfg: Config, state: dict, mode: str, now: int) -> list[str]:
         if transport:
             lines.append(f"  {transport}")
         lines.extend(f"  {line}" for line in diagnosis_lines(cfg, state, name, now))
+        lines.extend(f"  {line}" for line in reverse_lines(cfg, state, name, now))
     last = state.get("last_switch")
     if isinstance(last, dict) and last.get("at"):
         lines.append(
@@ -2599,6 +3102,8 @@ SCREEN_LABELS = {
     "причина": "Причина",
     "причина (предварительно)": "Причина (предв.)",
     "исходный порт туннеля сменён за этот отказ": "Смен порта за отказ",
+    "обратная проверка": "Обратная проверка",
+    "запросы от сервера": "Запросы от сервера",
 }
 
 
@@ -2724,6 +3229,7 @@ def status_screen(cfg: Config, state: dict, mode: str, now: int, ui: KalimeraUi)
         if transport:
             details.append(transport)
         details.extend(diagnosis_lines(cfg, state, name, now))
+        details.extend(reverse_lines(cfg, state, name, now))
         for line in details:
             label, value, row_status = screen_row(line)
             # Вторая строка о том же не повторяет метку.
@@ -2745,23 +3251,40 @@ def status_screen(cfg: Config, state: dict, mode: str, now: int, ui: KalimeraUi)
         )], label_width=SCREEN_LABEL_WIDTH)
     if episodes:
         table = []
+        # Столбец обратной проверки есть, только когда хоть в одном отказе она
+        # что-то показала: без неё таблица прежняя.
+        measured = any(reverse_short(episode.get("reverse")) != "-" for episode in episodes)
         for episode in reversed(episodes):
             name = episode.get("path") if episode.get("path") in PATH_NAMES else PRIMARY
             started = int(episode.get("started") or 0)
             ended = int(episode.get("ended") or started)
             # Причина и приписки - из того же текста, что печатает обычный вывод.
-            cause = episode_text(cfg, episode, now).split(", ", 2)[-1]
-            table.append([
+            # Итог обратной проверки стоит в своём столбце одним словом.
+            cause = episode_text(cfg, episode, now, reverse=False).split(", ", 2)[-1]
+            row = [
                 time.strftime("%m-%d %H:%M", time.gmtime(started)),
                 f"{format_age(now - ended)} назад",
                 cfg.label(name),
                 format_age(ended - started),
-                (cause, "WARN" if episode.get("codes") else ""),
-            ])
-        out += ui.table(["Начало, UTC", "Закончился", "Путь", "Длился", "Причина"], table)
+            ]
+            if measured:
+                word = reverse_short(episode.get("reverse"))
+                row.append((word, "OK" if word == REVERSE_SHORT["confirmed"] else ""))
+            row.append((cause, "WARN" if episode.get("codes") else ""))
+            table.append(row)
+        headers = ["Начало, UTC", "Закончился", "Путь", "Длился"]
+        out += ui.table(headers + (["Обратно"] if measured else []) + ["Причина"], table)
+        if measured:
+            out += ui.rows([(
+                "Столбец «Обратно»",
+                "работает - запросы EXIT доходили до ENTRY, и ответы возвращались; доходит - "
+                "запросы доходили, подтверждения ответов не было; молчит - от EXIT ничего не "
+                "приходило",
+                "",
+            )], label_width=SCREEN_LABEL_WIDTH)
 
     report = report_rows(cfg, state, mode, now)
-    warnings = [message for level, message in report if level != "OK"] + [
+    warnings = [message for level, message in report if level == "WARN"] + [
         f"настройки: {problem}" for problem in cfg.problems
     ]
     worst = "WARN" if warnings else "OK"
@@ -2816,6 +3339,14 @@ def diagnosis_lines(cfg: Config, state: dict, name: str, now: int) -> list[str]:
         episode = entry.get("episode")
         if isinstance(episode, dict) and int(episode.get("ports") or 0):
             lines.append(f"исходный порт туннеля сменён за этот отказ: {int(episode['ports'])} раз")
+        # Что за время отказа пришло от самого сервера.
+        reverse = episode.get("reverse") if isinstance(episode, dict) else None
+        measured = reverse_text(reverse)
+        if measured:
+            code = confirmed.get("code") if isinstance(confirmed, dict) else None
+            if reverse_one_way(code, reverse):
+                measured += f"; {REVERSE_ONE_WAY}"
+            lines.append(f"обратная проверка: {measured}")
         return lines
     answers = entry.get("address_answers")
     if not diagnosis_enabled(cfg, name) or not isinstance(answers, list) or len(answers) != 2:
@@ -2837,8 +3368,18 @@ def diagnosis_lines(cfg: Config, state: dict, name: str, now: int) -> list[str]:
     return lines
 
 
-def episode_text(cfg: Config, episode: dict, now: int) -> str:
-    """Строка о закончившемся отказе пути для exit-path status."""
+def reverse_lines(cfg: Config, state: dict, name: str, now: int) -> list[str]:
+    """Строка exit-path status о запросах обратной проверки от сервера пути."""
+    text = reverse_arrival_text(cfg, state, name, now)
+    return [f"запросы от сервера: {text}"] if text else []
+
+
+def episode_text(cfg: Config, episode: dict, now: int, reverse: bool = True) -> str:
+    """Строка о закончившемся отказе пути для exit-path status.
+
+    reverse=False - без итога обратной проверки: в таблице отказов у него свой
+    столбец.
+    """
     name = episode.get("path") if episode.get("path") in PATH_NAMES else PRIMARY
     started = int(episode.get("started") or 0)
     ended = int(episode.get("ended") or started)
@@ -2859,6 +3400,11 @@ def episode_text(cfg: Config, episode: dict, now: int) -> str:
             text += f", путь ответил через {format_age(after)} после смены"
     if episode.get("direct") is False:
         text += "; путь ответил через запасной транспорт"
+    measured = reverse_text(episode.get("reverse"), past=True) if reverse else ""
+    if measured:
+        text += f"; обратная проверка: {measured}"
+        if reverse_one_way(codes[-1] if codes else None, episode.get("reverse")):
+            text += f"; {REVERSE_ONE_WAY}"
     return text
 
 
@@ -2904,6 +3450,12 @@ def report_rows(cfg: Config, state: dict, mode: str, now: int) -> list[tuple[str
             and confirmed.get("code") in DIAGNOSIS_TEXT
         ):
             rows.append(("WARN", f"{cfg.label(name)}: {DIAGNOSIS_TEXT[confirmed['code']]}"))
+    # Обратная проверка: когда от каждого сервера в последний раз пришёл запрос.
+    # Это сведения, а не замечание: измерение о неисправности каскада не говорит.
+    for name in PATH_NAMES:
+        arrival = reverse_arrival_text(cfg, state, name, now)
+        if arrival:
+            rows.append(("INFO", f"{cfg.label(name)}: запросы обратной проверки: {arrival}"))
     # Запасной транспорт - работающий каскад, но уже без запаса: прямой транспорт
     # до этого сервера перестал отвечать.
     for name in PATH_NAMES:

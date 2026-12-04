@@ -158,6 +158,8 @@ FRONT закрывает другой случай - блокировку Amnezi
 | Маскировка размеров пакетов | тот же общий вопрос, по умолчанию «да» | `--enable-size-masking` |
 | Зарубежный DNS через резолвер EXIT | тот же общий вопрос, по умолчанию «да» | `--enable-dns-via-exit` |
 | Первый пакет в форме ответа DNS | всегда | `--enable-dns-signature` |
+| Выход EXIT в интернет через Cloudflare WARP | отдельный вопрос установщика, по умолчанию «нет»: нужно согласие с условиями Cloudflare | `--enable-exit-warp` |
+| Обратная проверка: запросы EXIT к ENTRY, пока ENTRY не слышен (команда `reverse-probe status` на EXIT) | отдельный вопрос установщика, по умолчанию «нет»; только с резервным EXIT | `--enable-reverse-probe` |
 
 ### Чего KalimeraWG не делает
 
@@ -466,6 +468,8 @@ sing-box обновляются отдельными командами с пр�
 | [docs/interactive-deploy.md](docs/interactive-deploy.md) | этапы установки и ответы установщику |
 | [docs/standby-exit.md](docs/standby-exit.md) | резервный EXIT, холодный резерв, причина отказа пути, замена основного EXIT |
 | [docs/fallback-transport.md](docs/fallback-transport.md) | запасной транспорт туннеля внутри TLS |
+| [docs/exit-warp.md](docs/exit-warp.md) | выход EXIT в интернет через Cloudflare WARP и возврат на прямой выход при его отказе |
+| [docs/reverse-probe.md](docs/reverse-probe.md) | обратная проверка: доходят ли до ENTRY соединения, которые начинает EXIT, когда его адрес заблокирован |
 | [docs/front-relay.md](docs/front-relay.md) | FRONT, CDN и режим белых списков |
 | [docs/awg3.md](docs/awg3.md) | туннель ENTRY-EXIT на AWG 3.1, маскировка размеров пакетов и первый пакет перед рукопожатием |
 | [docs/dns.md](docs/dns.md) | DNS каскада и зарубежные имена через резолвер EXIT |

@@ -1,0 +1,50 @@
+---
+# Обратная проверка (docs/reverse-probe.md). Когда EXIT перестаёт слышать ENTRY,
+# он отправляет на адрес ENTRY короткие запросы по TCP и UDP; ENTRY отвечает на
+# них отказом и считает их, а переключатель путей записывает в отказ пути, дошли
+# ли запросы EXIT до ENTRY и вернулись ли ответы. Это измерение: маршруты и
+# туннель оно не меняет. Включается командой
+# kalimera-deploy --resume --enable-reverse-probe, выключается
+# --disable-reverse-probe; нужен резервный EXIT. Роль выполняется на каждом EXIT,
+# сторону ENTRY ведёт роль entry_exit_path.
+exit_reverse_probe_enabled: false
+
+# Порты на адресе ENTRY, TCP и UDP. Запрос идёт на первый; на второй - когда на
+# предыдущий запрос того же протокола ENTRY ответил: так ENTRY узнаёт, что его
+# ответы доходят до EXIT. На ENTRY эти порты никто не слушает, и отвечает он
+# отказом только адресам EXIT.
+exit_reverse_probe_port: 4436
+exit_reverse_probe_confirm_port: 4437
+
+# Как часто программа на EXIT смотрит, слышен ли ENTRY.
+exit_reverse_probe_interval: 30s
+# Сколько секунд ENTRY должен молчать, прежде чем уйдёт первый запрос. Больше
+# интервала keepalive туннеля: исправный туннель не молчит.
+exit_reverse_probe_quiet_seconds: 90
+# Первые exit_reverse_probe_fast_seconds молчания запросы идут раз в
+# exit_reverse_probe_fast_interval_seconds, дальше - раз в
+# exit_reverse_probe_slow_interval_seconds. Срок до следующего каждый раз
+# выбирается случайно из диапазона. Редкие запросы не чаще сердцебиения, которым
+# сам ENTRY проверяет сервер холодного резерва.
+exit_reverse_probe_fast_seconds: 600
+exit_reverse_probe_fast_interval_seconds: [30, 60]
+exit_reverse_probe_slow_interval_seconds: [180, 540]
+# Сколько секунд ждать ответа: отказа на TCP-соединение и сообщения «порт
+# недоступен» на датаграмму UDP.
+exit_reverse_probe_tcp_timeout_seconds: 4
+exit_reverse_probe_udp_wait_seconds: 2
+# Длина датаграммы UDP, байт: каждый раз случайная из диапазона, содержимое
+# случайное.
+exit_reverse_probe_udp_payload_bytes: [32, 96]
+
+# Цепочка межсетевого экрана на ENTRY, которой переключатель путей считает
+# запросы EXIT и отвечает на них.
+exit_reverse_probe_entry_chain: KALIMERA-REVERSE
+
+# Программа, настройки и состояние на EXIT.
+exit_reverse_probe_script_path: /usr/local/sbin/kalimera-reverse-probe
+exit_reverse_probe_command_path: /usr/local/sbin/reverse-probe
+exit_reverse_probe_config_dir: /etc/kalimera-reverse-probe
+exit_reverse_probe_state_dir: /run/kalimera-reverse-probe
+exit_reverse_probe_service_name: kalimera-reverse-probe.service
+exit_reverse_probe_timer_name: kalimera-reverse-probe.timer

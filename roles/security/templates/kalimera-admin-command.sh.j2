@@ -30,6 +30,30 @@ case "$command_name" in
         echo 'Разрешено: transport-guard status' >&2
         exit 2
         ;;
+    reverse-probe)
+        # tick выполняет только таймер обратной проверки.
+        case "${*:-}" in
+            ''|'status'|'status --json'|'status --report')
+                executable=/usr/local/sbin/reverse-probe
+                [[ -x "$executable" ]] || { echo 'Команда reverse-probe не установлена на этом сервере: обратная проверка не включена.' >&2; exit 127; }
+                exec "$executable" "$@"
+                ;;
+        esac
+        echo 'Разрешено: reverse-probe status' >&2
+        exit 2
+        ;;
+    exit-warp)
+        # tick и down выполняют только таймер сторожа и deploy.
+        case "${*:-}" in
+            ''|'status'|'status --json'|'status --report'|'check'|'on'|'off')
+                executable=/usr/local/sbin/exit-warp
+                [[ -x "$executable" ]] || { echo 'Команда exit-warp не установлена на этом сервере: выход через WARP не включён.' >&2; exit 127; }
+                exec "$executable" "$@"
+                ;;
+        esac
+        echo 'Разрешено: exit-warp status, check, on, off' >&2
+        exit 2
+        ;;
     exit-path)
         for argument in "$@"; do
             case "$argument" in
@@ -97,8 +121,8 @@ case "$command_name" in
             # свой сервер.
             '--resume --replace-front'|'--resume --enable-standby-exit'|'--resume --replace-exit')
                 password_only "kalimera-deploy $*" ;;
-            '--resume'|'--resume --update-components'|'--resume --update-amneziawg'|'--resume --update-xray'|'--resume --update-sing-box'|'--resume --rotate-front-disguise'|'--resume --commit-front-replacement'|'--resume --rollback-front-replacement'|'--resume --enable-ru-proxy'|'--resume --disable-ru-proxy'|'--resume --enable-telegram'|'--resume --disable-telegram'|'--resume --disable-standby-exit'|'--resume --enable-dns-via-exit'|'--resume --disable-dns-via-exit'|'--resume --enable-fallback-transport'|'--resume --disable-fallback-transport'|'--resume --enable-loss-switch'|'--resume --disable-loss-switch'|'--resume --enable-cold-standby'|'--resume --disable-cold-standby'|'--resume --enable-front-site'|'--resume --disable-front-site'|'--resume --enable-size-masking'|'--resume --disable-size-masking'|'--resume --enable-dns-signature'|'--resume --disable-dns-signature'|'--summary'|'--terminal-only') ;;
-            *) echo 'Разрешено: kalimera-deploy --resume, обновления компонентов, операции FRONT, --enable-ru-proxy, --disable-ru-proxy, --enable-telegram, --disable-telegram, --enable-standby-exit, --disable-standby-exit, --replace-exit, --enable-dns-via-exit, --disable-dns-via-exit, --enable-fallback-transport, --disable-fallback-transport, --enable-loss-switch, --disable-loss-switch, --enable-cold-standby, --disable-cold-standby, --enable-front-site, --disable-front-site, --enable-size-masking, --disable-size-masking, --enable-dns-signature, --disable-dns-signature, --summary или --terminal-only' >&2; exit 2 ;;
+            '--resume'|'--resume --update-components'|'--resume --update-amneziawg'|'--resume --update-xray'|'--resume --update-sing-box'|'--resume --rotate-front-disguise'|'--resume --commit-front-replacement'|'--resume --rollback-front-replacement'|'--resume --enable-ru-proxy'|'--resume --disable-ru-proxy'|'--resume --enable-telegram'|'--resume --disable-telegram'|'--resume --disable-standby-exit'|'--resume --enable-dns-via-exit'|'--resume --disable-dns-via-exit'|'--resume --enable-fallback-transport'|'--resume --disable-fallback-transport'|'--resume --enable-loss-switch'|'--resume --disable-loss-switch'|'--resume --enable-cold-standby'|'--resume --disable-cold-standby'|'--resume --enable-front-site'|'--resume --disable-front-site'|'--resume --enable-size-masking'|'--resume --disable-size-masking'|'--resume --enable-dns-signature'|'--resume --disable-dns-signature'|'--resume --enable-exit-warp'|'--resume --disable-exit-warp'|'--resume --enable-reverse-probe'|'--resume --disable-reverse-probe'|'--summary'|'--terminal-only') ;;
+            *) echo 'Разрешено: kalimera-deploy --resume, обновления компонентов, операции FRONT, --enable-ru-proxy, --disable-ru-proxy, --enable-telegram, --disable-telegram, --enable-standby-exit, --disable-standby-exit, --replace-exit, --enable-dns-via-exit, --disable-dns-via-exit, --enable-fallback-transport, --disable-fallback-transport, --enable-loss-switch, --disable-loss-switch, --enable-cold-standby, --disable-cold-standby, --enable-front-site, --disable-front-site, --enable-size-masking, --disable-size-masking, --enable-dns-signature, --disable-dns-signature, --enable-exit-warp, --disable-exit-warp, --enable-reverse-probe, --disable-reverse-probe, --summary или --terminal-only' >&2; exit 2 ;;
         esac
         [[ -x {{ (security_controller_repo_path ~ '/deploy') | quote }} ]] || {
             echo 'Управляющий репозиторий не найден.' >&2

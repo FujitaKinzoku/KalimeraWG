@@ -356,9 +356,11 @@ path_rows() {
         return 0
     fi
     while IFS=$'\t' read -r level text; do
-        [[ "$level" == OK || "$level" == WARN ]] || continue
+        # INFO - сведения, например время последнего запроса обратной проверки:
+        # в отчёте это обычная строка без замечания.
+        [[ "$level" == OK || "$level" == WARN || "$level" == INFO ]] || continue
         seen=$((seen + 1))
-        if [[ "$level" == OK ]]; then
+        if [[ "$level" != WARN ]]; then
             emit_row ENTRY OK "пути до EXIT: $text" '' ''
         else
             emit_row ENTRY WARN "пути до EXIT: $text" '' 'состояние путей: exit-path status; если не отвечает сам сервер, awg-health --strict на нём'

@@ -393,6 +393,10 @@ sensitive_modes_ok() {
 {{ transit_tls_config_dir | default('/etc/sing-box') }}/transit-primary.json
 {{ transit_tls_config_dir | default('/etc/sing-box') }}/transit-standby.json
 {% endif %}
+{% if awg_node_role == 'exit' %}
+{{ exit_warp_account_path | default('/etc/kalimera-warp/account.toml') }}
+{{ exit_warp_profile_path | default('/etc/kalimera-warp/profile.conf') }}
+{% endif %}
 {% if awg_node_role == 'front' %}
 {{ front_vless_users_path | default('/usr/local/etc/xray/users.json') }}
 {{ front_vless_client_settings_path | default('/usr/local/etc/xray/client-settings.json') }}
@@ -551,6 +555,12 @@ unexpected_public_listeners() {
     # Запасной транспорт туннеля: порт слушается, только пока сторож транспорта
     # держит его открытым по запросу ENTRY.
     known_tcp="$known_tcp {{ transit_tls_port | default(443) | int }}"
+{% endif %}
+{% if exit_warp_enabled | default(false) | bool %}
+    # Выход через WARP: интерфейс WireGuard до Cloudflare занимает постоянный
+    # UDP-порт. Входящие на него закрыты UFW: ответы Cloudflare приходят как
+    # ответы на исходящие пакеты.
+    known_udp="$known_udp {{ exit_warp_listen_port | default(51871) | int }}"
 {% endif %}
 {% endif %}
     local process

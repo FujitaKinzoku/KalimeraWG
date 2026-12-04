@@ -1,0 +1,320 @@
+---
+# Выход через WARP на EXIT (docs/exit-warp.md). Роль действует только на EXIT.
+# Включена - ставит инструменты WireGuard, регистрирует устройство WARP (если оно
+# ещё не зарегистрировано) и сторожа, который направляет трафик клиентов через
+# WARP и возвращает его на прямой выход, пока WARP неисправен. Выключена -
+# снимает сторожа, правила и интерфейс; регистрация остаётся.
+#
+# Правило UFW для пересылки в интерфейс WARP ведёт роль security: отпечаток
+# управляемой политики UFW фиксируется в её конце.
+
+- name: Проверка параметров выхода через WARP
+  ansible.builtin.assert:
+    quiet: true
+    that:
+      - exit_warp_interface is match('^[a-z][a-z0-9_-]{0,14}$')
+      - exit_warp_interface != exit_awg_interface
+      - exit_warp_table | int >= 1
+      - exit_warp_rule_priority | int >= 1
+      - exit_warp_rule_priority | int + 3 < 32766
+      - exit_warp_listen_port | int >= 1024
+      - exit_warp_listen_port | int <= 65535
+      - exit_warp_listen_port | int != exit_awg_listen_port | default(443) | int
+      - exit_warp_mss | int <= exit_warp_mtu | int - 40
+      - exit_warp_probe_targets | length >= exit_warp_probe_quorum | int
+      - exit_warp_probe_quorum | int >= 1
+      - exit_warp_fail_threshold | int >= 1
+      - exit_warp_recover_seconds | int >= 1
+      - exit_warp_recover_max_seconds | int >= exit_warp_recover_seconds | int
+      - (exit_awg_subnet | ansible.utils.ipv4) == exit_awg_subnet
+      - ansible_architecture in exit_warp_wgcf_packages
+      - exit_warp_wgcf_packages[ansible_architecture].url is match('^https://github.com/ViRb3/wgcf/releases/download/')
+      - exit_warp_wgcf_packages[ansible_architecture].checksum is match('^sha256:[0-9a-f]{64}$')
+    fail_msg: >-
+      Параметры выхода через WARP заданы неверно. Проверьте переменные
+      exit_warp_* в inventory или выключите функцию:
+      kalimera-deploy --resume --disable-exit-warp.
+  when:
+    - awg_node_role == 'exit'
+    - exit_warp_enabled | bool
+
+# --- Включено: пакеты и каталоги ---
+
+# Модуль wireguard входит в ядро Ubuntu; пакет даёт только команду wg.
+# AmneziaWG и его модуль этим не затрагиваются. conntrack забывает соединения
+# клиентов при смене выхода: без него они висели бы до тайм-аута.
+- name: Установка инструментов WireGuard и conntrack для выхода через WARP
+  ansible.builtin.apt:
+    name:
+      - wireguard-tools
+      - conntrack
+    state: present
+    lock_timeout: 600
+  when:
+    - awg_node_role == 'exit'
+    - exit_warp_enabled | bool
+
+- name: Загрузка модуля wireguard при запуске сервера
+  ansible.builtin.copy:
+    dest: "{{ exit_warp_modules_load_path }}"
+    content: "wireguard\n"
+    owner: root
+    group: root
+    mode: "0644"
+  when:
+    - awg_node_role == 'exit'
+    - exit_warp_enabled | bool
+
+# Без модуля сторож не создаст интерфейс и оставит трафик на прямом выходе:
+# каскад при этом работает. Поэтому отказ здесь - предупреждение, а не ошибка.
+- name: Загрузка модуля wireguard
+  ansible.builtin.command:
+    argv: [/usr/sbin/modprobe, wireguard]
+  register: exit_warp_module
+  changed_when: false
+  failed_when: false
+  when:
+    - awg_node_role == 'exit'
+    - exit_warp_enabled | bool
+
+- name: Предупреждение о недоступном модуле wireguard
+  ansible.builtin.debug:
+    msg: >-
+      ВНИМАНИЕ: ядро этого сервера не загружает модуль wireguard. Выход через
+      WARP на нём не заработает, зарубежный трафик будет выходить с собственного
+      адреса сервера. Состояние: exit-warp status.
+  when:
+    - awg_node_role == 'exit'
+    - exit_warp_enabled | bool
+    - exit_warp_module.rc | default(0) != 0
+
+# Без этого перезапуск systemd-networkd (после обновления библиотек) удаляет
+# правила маршрутизации сторожа, и до его следующей проверки трафик выходит с
+# собственного адреса сервера. Настройка читается при следующем запуске
+# networkd; перезапускать его здесь не нужно.
+- name: Запрет systemd-networkd удалять правила маршрутизации сторожа WARP
+  ansible.builtin.copy:
+    dest: "{{ exit_warp_networkd_dropin_path }}"
+    content: |
+      # Управляется KalimeraWG: правила маршрутизации выхода через WARP создаёт
+      # сторож kalimera-exit-warp, а не systemd-networkd.
+      [Network]
+      ManageForeignRoutingPolicyRules=no
+    owner: root
+    group: root
+    mode: "0644"
+  when:
+    - awg_node_role == 'exit'
+    - exit_warp_enabled | bool
+
+- name: Каталог секретов WARP
+  ansible.builtin.file:
+    path: "{{ exit_warp_secret_dir }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0700"
+  when:
+    - awg_node_role == 'exit'
+    - exit_warp_enabled | bool
+
+- name: Каталоги сторожа WARP
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+  loop:
+    - "{{ exit_warp_config_dir }}"
+    - "{{ exit_warp_data_dir }}"
+    - "{{ exit_warp_wgcf_path | dirname }}"
+  when:
+    - awg_node_role == 'exit'
+    - exit_warp_enabled | bool
+
+# --- Включено: регистрация устройства WARP ---
+
+- name: Поиск профиля WARP
+  ansible.builtin.stat:
+    path: "{{ exit_warp_profile_path }}"
+  register: exit_warp_profile
+  when:
+    - awg_node_role == 'exit'
+    - exit_warp_enabled | bool
+
+- name: Состояние регистрации WARP
+  ansible.builtin.set_fact:
+    exit_warp_registered: "{{ exit_warp_profile.stat.exists | default(false) }}"
+  when:
+    - awg_node_role == 'exit'
+    - exit_warp_enabled | bool
+
+# Регистрация время от времени перестаёт работать, когда Cloudflare меняет
+# проверки своих клиентов. Каскад от неё не зависит: неудача оставляет трафик на
+# прямом выходе, а следующий kalimera-deploy --resume пробует снова.
+- name: Регистрация устройства в Cloudflare WARP
+  ansible.builtin.include_tasks: register.yml
+  loop: "{{ range(1, exit_warp_register_attempts | int + 1) | list }}"
+  loop_control:
+    loop_var: exit_warp_attempt
+    label: "попытка {{ exit_warp_attempt }}"
+  when:
+    - awg_node_role == 'exit'
+    - exit_warp_enabled | bool
+    - not (exit_warp_registered | bool)
+
+- name: Предупреждение о несостоявшейся регистрации WARP
+  ansible.builtin.debug:
+    msg: >-
+      ВНИМАНИЕ: устройство не зарегистрировано в Cloudflare WARP после
+      {{ exit_warp_register_attempts }} попыток. Каскад работает: зарубежный
+      трафик этого сервера выходит с его собственного адреса. Состояние «не
+      зарегистрирован» показывают exit-warp status и cascade-check. Регистрацию
+      повторит следующий запуск kalimera-deploy --resume.
+  when:
+    - awg_node_role == 'exit'
+    - exit_warp_enabled | bool
+    - not (exit_warp_registered | bool)
+
+# --- Включено: сторож ---
+
+- name: Установка сторожа WARP
+  ansible.builtin.copy:
+    src: kalimera-exit-warp.py
+    dest: "{{ exit_warp_script_path }}"
+    owner: root
+    group: root
+    mode: "0755"
+  when:
+    - awg_node_role == 'exit'
+    - exit_warp_enabled | bool
+
+- name: Установка команды exit-warp
+  ansible.builtin.file:
+    src: "{{ exit_warp_script_path }}"
+    dest: "{{ exit_warp_command_path }}"
+    state: link
+    force: true
+  when:
+    - awg_node_role == 'exit'
+    - exit_warp_enabled | bool
+
+- name: Настройки сторожа WARP
+  ansible.builtin.template:
+    src: config.json.j2
+    dest: "{{ exit_warp_config_dir }}/config.json"
+    owner: root
+    group: root
+    mode: "0644"
+  when:
+    - awg_node_role == 'exit'
+    - exit_warp_enabled | bool
+
+- name: Модули systemd сторожа WARP
+  ansible.builtin.template:
+    src: "{{ item.src }}"
+    dest: "/etc/systemd/system/{{ item.dest }}"
+    owner: root
+    group: root
+    mode: "0644"
+  loop:
+    - {src: kalimera-exit-warp.service.j2, dest: "{{ exit_warp_service_name }}"}
+    - {src: kalimera-exit-warp.timer.j2, dest: "{{ exit_warp_timer_name }}"}
+  notify: Перечитать модули systemd сторожа WARP
+  when:
+    - awg_node_role == 'exit'
+    - exit_warp_enabled | bool
+
+- name: Применение модулей systemd сторожа WARP
+  ansible.builtin.meta: flush_handlers
+
+- name: Включение таймера сторожа WARP
+  ansible.builtin.systemd_service:
+    name: "{{ exit_warp_timer_name }}"
+    enabled: true
+    state: started
+  when:
+    - awg_node_role == 'exit'
+    - exit_warp_enabled | bool
+
+# Первая проверка выполняется сразу: интерфейс и постоянные правила появляются
+# до конца deploy. Трафик переходит на WARP позже, когда туннель подтвердит
+# исправность. Код возврата не проверяется: отказ WARP deploy не останавливает.
+- name: Первая проверка сторожа WARP
+  ansible.builtin.command:
+    argv: ["{{ exit_warp_script_path }}", tick]
+  changed_when: false
+  failed_when: false
+  when:
+    - awg_node_role == 'exit'
+    - exit_warp_enabled | bool
+
+# --- Выключено: снять всё, кроме регистрации ---
+
+- name: Поиск сторожа выключенного выхода через WARP
+  ansible.builtin.stat:
+    path: "{{ exit_warp_script_path }}"
+  register: exit_warp_stale
+  when:
+    - awg_node_role == 'exit'
+    - not (exit_warp_enabled | bool)
+
+# Имена интерфейса и таблицы программа берёт из своих настроек: без них ей
+# нечего снимать.
+- name: Поиск настроек сторожа выключенного выхода через WARP
+  ansible.builtin.stat:
+    path: "{{ exit_warp_config_dir }}/config.json"
+  register: exit_warp_stale_config
+  when:
+    - awg_node_role == 'exit'
+    - not (exit_warp_enabled | bool)
+
+- name: Остановка сторожа выключенного выхода через WARP
+  ansible.builtin.systemd_service:
+    name: "{{ item }}"
+    enabled: false
+    state: stopped
+  loop:
+    - "{{ exit_warp_timer_name }}"
+    - "{{ exit_warp_service_name }}"
+  failed_when: false
+  when:
+    - awg_node_role == 'exit'
+    - not (exit_warp_enabled | bool)
+    - exit_warp_stale.stat.exists
+
+# Программа сама убирает то, что создала: правила маршрутизации, таблицу,
+# подмену адреса, ограничение MSS и интерфейс. Трафик после этого выходит с
+# собственного адреса сервера, как до включения функции.
+- name: Снятие правил и интерфейса выхода через WARP
+  ansible.builtin.command:
+    argv: ["{{ exit_warp_script_path }}", down]
+  changed_when: true
+  when:
+    - awg_node_role == 'exit'
+    - not (exit_warp_enabled | bool)
+    - exit_warp_stale.stat.exists
+    - exit_warp_stale_config.stat.exists
+
+# Каталог секретов WARP не удаляется: повторное включение не должно
+# регистрировать устройство заново.
+- name: Удаление файлов выключенного выхода через WARP
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: absent
+  loop:
+    - "/etc/systemd/system/{{ exit_warp_timer_name }}"
+    - "/etc/systemd/system/{{ exit_warp_service_name }}"
+    - "{{ exit_warp_command_path }}"
+    - "{{ exit_warp_script_path }}"
+    - "{{ exit_warp_config_dir }}"
+    - "{{ exit_warp_state_dir }}"
+    - "{{ exit_warp_data_dir }}"
+    - "{{ exit_warp_wgcf_path }}"
+    - "{{ exit_warp_modules_load_path }}"
+    - "{{ exit_warp_networkd_dropin_path }}"
+  notify: Перечитать модули systemd сторожа WARP
+  when:
+    - awg_node_role == 'exit'
+    - not (exit_warp_enabled | bool)

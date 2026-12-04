@@ -3030,7 +3030,9 @@ class InteractiveDeployTests(unittest.TestCase):
                     "exit.invalid",
                     "entry.invalid",
                     # Раздел устойчивости: без резервного EXIT, маскировки
-                    # размеров и DNS через EXIT - прежний базовый каскад.
+                    # размеров, DNS через EXIT и выхода через WARP - прежний
+                    # базовый каскад.
+                    "n",
                     "n",
                     "n",
                     "n",

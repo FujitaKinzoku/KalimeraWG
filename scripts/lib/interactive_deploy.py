@@ -1215,6 +1215,96 @@ def set_dns_via_exit(production: Path, enabled: bool) -> bool:
     return True
 
 
+EXIT_WARP_KEY = "exit_warp_enabled"
+# Что владелец должен знать до включения выхода через WARP. Эти же строки
+# показывает мастер чистой установки.
+EXIT_WARP_NOTICE = [
+    "Зарубежный трафик клиентов и запросы резолвера на каждом EXIT будут уходить в",
+    "интернет через Cloudflare WARP, а не с собственного адреса сервера: адрес, с",
+    "которым соединяется ENTRY, и адрес, который видят сайты, станут разными.",
+    "WARP - сторонняя бесплатная служба. С каждого EXIT в Cloudflare регистрируется",
+    "устройство, и от вашего имени принимаются условия использования Cloudflare.",
+    "Лицензия WARP личная. Общий выход нескольких людей через неофициальный клиент",
+    "ею не предусмотрен: Cloudflare может ограничить или прекратить обслуживание",
+    "без предупреждения.",
+    "Сайты увидят адреса Cloudflare. Часть сайтов показывает таким адресам проверку",
+    "«вы не робот» или отказывает во входе.",
+    "Пока WARP неисправен, трафик сам идёт напрямую, с собственного адреса сервера,",
+    "и возвращается на WARP, когда тот снова работает. О каждом таком переходе",
+    "приходит уведомление в Telegram, если оно настроено. Описание: docs/exit-warp.md.",
+]
+EXIT_WARP_QUESTION = "Принять условия Cloudflare WARP и включить выход через WARP"
+
+
+def stdin_is_terminal() -> bool:
+    """Есть ли у установщика терминал, в котором владелец может ответить сам."""
+    try:
+        return sys.stdin.isatty()
+    except (AttributeError, ValueError):
+        return False
+
+
+def confirm_exit_warp() -> bool:
+    """Показать условия выхода через WARP и получить явное согласие владельца."""
+    ui_panel("ВЫХОД ЧЕРЕЗ CLOUDFLARE WARP", EXIT_WARP_NOTICE, "yellow")
+    return prompt_bool(EXIT_WARP_QUESTION, False)
+
+
+def set_exit_warp(production: Path, enabled: bool) -> bool:
+    """Записать в inventory, включён ли выход через WARP на EXIT.
+
+    Меняется одна переменная, общая для всех серверов: по ней роль exit_warp
+    ставит или снимает сторожа на каждом EXIT, а роль security - правило UFW.
+    Согласие владельца эта функция не спрашивает: его получают enable_exit_warp
+    и мастер чистой установки.
+    """
+    all_vars_path = production / "group_vars" / "all" / "main.yml"
+    if not all_vars_path.is_file():
+        fail("Для настройки выхода через WARP нужен production inventory")
+    all_vars = load_yaml(all_vars_path)
+    if bool(all_vars.get(EXIT_WARP_KEY, False)) == enabled:
+        print(
+            "Выход через WARP уже включён."
+            if enabled
+            else "Выход через WARP уже выключен."
+        )
+        return False
+    all_vars[EXIT_WARP_KEY] = enabled
+    yaml_write(all_vars_path, all_vars)
+    print(
+        "Production inventory обновлён: выход через WARP включён; устройство WARP на "
+        "каждом EXIT зарегистрирует и сторожа поставит текущий deploy."
+        if enabled
+        else "Production inventory обновлён: выход через WARP выключен; сторожа, правила и "
+        "интерфейс на каждом EXIT снимет текущий deploy. Регистрация WARP на серверах остаётся."
+    )
+    return True
+
+
+def enable_exit_warp(production: Path) -> bool:
+    """Включить выход через WARP на работающем каскаде после согласия владельца.
+
+    Без терминала согласие получить не от кого, поэтому команда отказывает: чужие
+    условия использования не принимаются молча.
+    """
+    all_vars_path = production / "group_vars" / "all" / "main.yml"
+    if not all_vars_path.is_file():
+        fail("Для настройки выхода через WARP нужен production inventory")
+    if load_yaml(all_vars_path).get(EXIT_WARP_KEY, False):
+        print("Выход через WARP уже включён.")
+        return False
+    if not stdin_is_terminal():
+        fail(
+            "Выход через WARP включается только с согласия владельца: установщик "
+            "показывает условия Cloudflare WARP и ждёт ответа. Запустите команду в "
+            "терминале: kalimera-deploy --resume --enable-exit-warp"
+        )
+    if not confirm_exit_warp():
+        print("Выход через WARP оставлен выключенным.")
+        raise SystemExit(0)
+    return set_exit_warp(production, True)
+
+
 LOSS_SWITCH_KEY = "entry_exit_path_loss_switch_enabled"
 
 
@@ -1252,6 +1342,54 @@ def set_loss_switch(production: Path, enabled: bool) -> bool:
         if enabled
         else "Production inventory обновлён: путь до EXIT меняется, только когда перестал "
         "отвечать."
+    )
+    return True
+
+
+REVERSE_PROBE_KEY = "exit_reverse_probe_enabled"
+REVERSE_PROBE_QUESTION = (
+    "Обратная проверка: EXIT, который перестал слышать ENTRY, сам отправляет ему запросы"
+)
+
+
+def set_reverse_probe(production: Path, enabled: bool) -> bool:
+    """Включить или выключить обратную проверку (docs/reverse-probe.md).
+
+    Меняется одна переменная, общая для всех серверов: по ней роль
+    exit_reverse_probe ставит или снимает программу на каждом EXIT, а
+    переключатель путей на ENTRY считает её запросы и отвечает на них. Результат
+    читает переключатель путей, а он работает только с резервным EXIT, поэтому
+    включение без него отклоняется.
+    """
+    all_vars_path = production / "group_vars" / "all" / "main.yml"
+    entry_path = production / "group_vars" / "entry.yml"
+    if not all_vars_path.is_file() or not entry_path.is_file():
+        fail("Для настройки обратной проверки нужен production inventory")
+    all_vars = load_yaml(all_vars_path)
+    if enabled and not load_yaml(entry_path).get("entry_standby_exit_enabled"):
+        fail(
+            "Обратная проверка работает только с резервным EXIT: её результат записывает "
+            "переключатель путей, которого без резервного сервера нет. Сначала подключите "
+            "его: kalimera-deploy --resume --enable-standby-exit"
+        )
+    if bool(all_vars.get(REVERSE_PROBE_KEY, False)) == enabled:
+        print(
+            "Обратная проверка уже включена."
+            if enabled
+            else "Обратная проверка уже выключена."
+        )
+        return False
+    if enabled:
+        all_vars[REVERSE_PROBE_KEY] = True
+    else:
+        del all_vars[REVERSE_PROBE_KEY]
+    yaml_write(all_vars_path, all_vars)
+    print(
+        "Production inventory обновлён: обратная проверка включена; программу на каждом "
+        "EXIT и правила на ENTRY поставит текущий deploy."
+        if enabled
+        else "Production inventory обновлён: обратная проверка выключена; программу на "
+        "каждом EXIT и правила на ENTRY снимет текущий deploy."
     )
     return True
 
@@ -2205,10 +2343,14 @@ def disable_standby_exit(production: Path, vault_password: Path) -> bool:
         yaml_write(entry_path, entry_vars)
     # Холодный резерв без резервного EXIT не имеет смысла, а на основном EXIT по
     # этой переменной awg-health перестал бы ждать свежего рукопожатия.
+    # Обратную проверку читает переключатель путей: без него программа на
+    # основном EXIT отправляла бы запросы, которые никто не считает.
     if all_vars_path.is_file():
         all_vars = load_yaml(all_vars_path)
-        if COLD_STANDBY_KEY in all_vars:
-            del all_vars[COLD_STANDBY_KEY]
+        stale_keys = [key for key in (COLD_STANDBY_KEY, REVERSE_PROBE_KEY) if key in all_vars]
+        if stale_keys:
+            for key in stale_keys:
+                del all_vars[key]
             yaml_write(all_vars_path, all_vars)
     update_production_vault(production, vault_password, remove=STANDBY_EXIT_VAULT_KEYS)
     ports = {
@@ -2416,6 +2558,11 @@ class InstallResilience(NamedTuple):
     loss_switch: bool
     # Действует вместе с резервным EXIT, пока от него не отказались.
     cold_standby: bool = True
+    # Выход через WARP: только после явного согласия владельца.
+    exit_warp: bool = False
+    # Обратная проверка: измерение, которое добавляет трафик; только с резервным
+    # EXIT и только по отдельному ответу.
+    reverse_probe: bool = False
 
 
 def ask_install_standby_exit(
@@ -2519,6 +2666,9 @@ def ask_install_resilience(
             "Холодный резерв - туннель до сервера, который не несёт трафик, закрыт между",
             "проверками: постоянного второго канала с адреса ENTRY нет. Действует вместе",
             "с резервным EXIT; выключается командой --disable-cold-standby.",
+            "Обратная проверка - измерение для каскада с резервным EXIT: сервер,",
+            "который перестал слышать ENTRY, сам отправляет ему короткие запросы, и по",
+            "ним видно, односторонняя ли блокировка. Спрашивается отдельно.",
             "Всё ставится этим же запуском. Отказаться можно от любой части: позже она",
             "включается командой kalimera-deploy --resume.",
         ],
@@ -2546,8 +2696,16 @@ def ask_install_resilience(
             cold_standby = prompt_bool(
                 "Холодный резерв: туннель до EXIT без трафика закрыт между проверками", True
             )
+    # Обратная проверка - измерение, а не защита, и она добавляет исходящий
+    # трафик EXIT: общий ответ «включить всё» на неё не распространяется. Без
+    # резервного EXIT её результат некому записать, и вопрос не задаётся.
+    reverse_probe = standby is not None and prompt_bool(REVERSE_PROBE_QUESTION, False)
+    # Отдельный вопрос с ответом «нет» по умолчанию: функция принимает условия
+    # сторонней службы, и общий ответ «включить всё» на неё не распространяется.
+    exit_warp = confirm_exit_warp()
     return InstallResilience(
-        standby, transit_tls, size_masking, dns_via_exit, loss_switch, cold_standby
+        standby, transit_tls, size_masking, dns_via_exit, loss_switch, cold_standby, exit_warp,
+        reverse_probe,
     )
 
 
@@ -2562,10 +2720,14 @@ def install_resilience_summary(resilience: InstallResilience) -> str:
             parts.append("уход с теряющего пути")
         if resilience.cold_standby:
             parts.append("холодный резерв")
+        if resilience.reverse_probe:
+            parts.append("обратная проверка")
     if resilience.size_masking:
         parts.append("маскировка размеров пакетов")
     if resilience.dns_via_exit:
         parts.append("зарубежный DNS через резолвер EXIT")
+    if resilience.exit_warp:
+        parts.append("выход через WARP")
     return ", ".join(parts)
 
 
@@ -2599,8 +2761,13 @@ def apply_install_resilience(
         # Холодный резерв действует сам; записывается только отказ от него.
         if not resilience.cold_standby:
             set_cold_standby(inventory, False)
+        if resilience.reverse_probe:
+            set_reverse_probe(inventory, True)
     if resilience.dns_via_exit:
         set_dns_via_exit(inventory, True)
+    # Согласие владельца получено в мастере: здесь только запись в inventory.
+    if resilience.exit_warp:
+        set_exit_warp(inventory, True)
 
 
 def disable_fallback_transport(production: Path, vault_password: Path) -> bool:
@@ -6044,9 +6211,35 @@ def show_deployment_summary(production: Path) -> None:
         resilience_rows.append(("Первый пакет I1", "QUIC-подобный · --enable-dns-signature"))
     elif signatures == {"dns"}:
         resilience_rows.append(("Первый пакет I1", "ответ DNS, свой у этой установки"))
+    resilience_rows.append(
+        (
+            "Обратная проверка",
+            (
+                "EXIT, который не слышит ENTRY, отправляет ему запросы; итог: exit-path status"
+                if all_vars.get(REVERSE_PROBE_KEY)
+                else "нет · --enable-reverse-probe"
+            )
+            if isinstance(standby_node, dict)
+            else "нет · нужен резервный EXIT",
+        )
+    )
+    exit_warp_on = bool(all_vars.get(EXIT_WARP_KEY, False))
+    resilience_rows.append(
+        (
+            "Выход через WARP",
+            "на каждом EXIT; пока WARP неисправен, трафик идёт напрямую"
+            if exit_warp_on
+            else "нет · --enable-exit-warp",
+        )
+    )
 
     architecture_rows: list[tuple[str, object]] = [
-        ("Основной маршрут", "VPN-клиент → ENTRY → EXIT → Интернет"),
+        (
+            "Основной маршрут",
+            "VPN-клиент → ENTRY → EXIT → Cloudflare WARP → Интернет"
+            if exit_warp_on
+            else "VPN-клиент → ENTRY → EXIT → Интернет",
+        ),
     ]
     if front_nodes:
         architecture_rows.append(
@@ -7955,6 +8148,23 @@ def main() -> None:
         help="при --resume вернуть зарубежные имена на серверы DoT, запросы идут с ENTRY",
     )
     parser.add_argument(
+        "--enable-exit-warp",
+        action="store_true",
+        help=(
+            "при --resume направить зарубежный трафик каждого EXIT в интернет через "
+            "Cloudflare WARP: сайты видят адрес Cloudflare, а не адрес сервера; пока WARP "
+            "неисправен, трафик сам идёт напрямую; покажет условия и спросит согласие"
+        ),
+    )
+    parser.add_argument(
+        "--disable-exit-warp",
+        action="store_true",
+        help=(
+            "при --resume выключить выход через WARP: трафик снова выходит с собственного "
+            "адреса каждого EXIT, сторож и его правила снимаются"
+        ),
+    )
+    parser.add_argument(
         "--enable-loss-switch",
         action="store_true",
         help=(
@@ -7966,6 +8176,24 @@ def main() -> None:
         "--disable-loss-switch",
         action="store_true",
         help="при --resume менять путь до EXIT, только когда он перестал отвечать",
+    )
+    parser.add_argument(
+        "--enable-reverse-probe",
+        action="store_true",
+        help=(
+            "при --resume включить обратную проверку: EXIT, который перестал слышать "
+            "ENTRY, отправляет ему короткие запросы по TCP и UDP, а переключатель путей "
+            "записывает в отказ пути, дошли ли они и вернулись ли ответы; маршруты не "
+            "меняются; нужен резервный EXIT"
+        ),
+    )
+    parser.add_argument(
+        "--disable-reverse-probe",
+        action="store_true",
+        help=(
+            "при --resume выключить обратную проверку: программа на каждом EXIT и "
+            "правила на ENTRY снимаются"
+        ),
     )
     parser.add_argument(
         "--enable-cold-standby",
@@ -8183,6 +8411,8 @@ def main() -> None:
             ("--disable-loss-switch", args.disable_loss_switch),
             ("--enable-cold-standby", args.enable_cold_standby),
             ("--disable-cold-standby", args.disable_cold_standby),
+            ("--enable-reverse-probe", args.enable_reverse_probe),
+            ("--disable-reverse-probe", args.disable_reverse_probe),
         )
         if value
     ]
@@ -8194,6 +8424,8 @@ def main() -> None:
         parser.error("--enable-loss-switch и --disable-loss-switch нельзя указывать вместе")
     if args.enable_cold_standby and args.disable_cold_standby:
         parser.error("--enable-cold-standby и --disable-cold-standby нельзя указывать вместе")
+    if args.enable_reverse_probe and args.disable_reverse_probe:
+        parser.error("--enable-reverse-probe и --disable-reverse-probe нельзя указывать вместе")
     if args.enable_ru_proxy and args.disable_ru_proxy:
         parser.error("--enable-ru-proxy и --disable-ru-proxy нельзя указывать вместе")
     if args.enable_telegram and args.disable_telegram:
@@ -8318,6 +8550,8 @@ def main() -> None:
             ("--disable-size-masking", args.disable_size_masking),
             ("--enable-dns-signature", args.enable_dns_signature),
             ("--disable-dns-signature", args.disable_dns_signature),
+            ("--enable-exit-warp", args.enable_exit_warp),
+            ("--disable-exit-warp", args.disable_exit_warp),
         )
         if value
     ]
@@ -8486,6 +8720,10 @@ def main() -> None:
             set_dns_signature(production, True)
         if args.disable_dns_signature:
             set_dns_signature(production, False)
+        if args.enable_exit_warp:
+            enable_exit_warp(production)
+        if args.disable_exit_warp:
+            set_exit_warp(production, False)
         if args.replace_front:
             prepare_front_replacement(production, vault_password)
         show_front_deploy_state(production)
@@ -8523,6 +8761,10 @@ def main() -> None:
             set_cold_standby(production, True)
         if args.disable_cold_standby:
             set_cold_standby(production, False)
+        if args.enable_reverse_probe:
+            set_reverse_probe(production, True)
+        if args.disable_reverse_probe:
+            set_reverse_probe(production, False)
         update_saved_client_configs_cps(state_root / "clients")
         signature_entry_path = production / "group_vars" / "entry.yml"
         if signature_entry_path.is_file():
@@ -8920,6 +9162,21 @@ def main() -> None:
                 "каскад проверен. Выданные клиентские конфиги работают как раньше; "
                 "конфиг, выданный заново (vpn-user export ИМЯ), несёт QUIC-подобный I1."
             )
+        elif args.enable_exit_warp:
+            print(
+                "Выход через WARP установлен, каскад проверен. Трафик переходит на WARP не "
+                "сразу: сторож на каждом EXIT сначала убеждается, что туннель до Cloudflare "
+                "исправен. Если регистрация в Cloudflare не удалась, сервер остаётся на "
+                "прямом выходе, а следующий kalimera-deploy --resume повторит её. "
+                "Состояние на каждом EXIT: exit-warp status; по всему каскаду: "
+                "cascade-check. Описание: docs/exit-warp.md."
+            )
+        elif args.disable_exit_warp:
+            print(
+                "Выход через WARP выключен, каскад проверен. Зарубежный трафик снова "
+                "выходит с собственного адреса каждого EXIT. Регистрация WARP на серверах "
+                "сохранена: повторное включение не регистрирует устройства заново."
+            )
         elif (
             args.enable_ru_proxy
             or args.disable_ru_proxy
@@ -8931,6 +9188,8 @@ def main() -> None:
             or args.disable_loss_switch
             or args.enable_cold_standby
             or args.disable_cold_standby
+            or args.enable_reverse_probe
+            or args.disable_reverse_probe
         ):
             # Итог называет то, что изменилось: общее "повторно применена" не говорило,
             # включилась ли функция.
@@ -8956,6 +9215,19 @@ def main() -> None:
                 print(
                     "Холодный резерв выключен, каскад проверен. Туннели до обоих EXIT снова "
                     "работают постоянно."
+                )
+            if args.enable_reverse_probe:
+                print(
+                    "Обратная проверка включена, каскад проверен. EXIT, который перестал "
+                    "слышать ENTRY, отправляет ему короткие запросы; дошли ли они и вернулись "
+                    "ли ответы, показывает exit-path status на ENTRY, а что отправлено - "
+                    "reverse-probe status на EXIT. Маршруты от этого не меняются. Описание: "
+                    "docs/reverse-probe.md."
+                )
+            if args.disable_reverse_probe:
+                print(
+                    "Обратная проверка выключена, каскад проверен. Программа на каждом EXIT и "
+                    "правила на ENTRY сняты; записи о прошлых отказах сохранены."
                 )
             if args.enable_dns_via_exit:
                 print(

@@ -1,0 +1,10 @@
+[Unit]
+Description=KalimeraWG: обратная проверка EXIT - ENTRY раз в полминуты
+
+[Timer]
+OnBootSec=45s
+OnUnitActiveSec={{ exit_reverse_probe_interval }}
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target

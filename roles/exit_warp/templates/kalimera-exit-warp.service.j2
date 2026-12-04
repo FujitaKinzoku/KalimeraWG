@@ -1,0 +1,28 @@
+[Unit]
+Description=KalimeraWG: сторож выхода через WARP
+After=network-online.target ufw.service {{ (awg3_transit_service_name | default('awg3-transit.service')) if (awg3_transit_enabled | default(false) | bool) else ('awg-quick@' ~ exit_awg_interface ~ '.service') }}
+Wants=network-online.target
+{% if runtime_secrets_enabled | default(false) | bool %}
+# Профиль WARP лежит в защищённом хранилище: до его открытия сторожу нечего читать.
+Requires={{ runtime_secrets_service_name | default('kalimera-secrets-unlock.service') }}
+After={{ runtime_secrets_service_name | default('kalimera-secrets-unlock.service') }}
+{% endif %}
+ConditionPathExists={{ exit_warp_config_dir }}/config.json
+
+[Service]
+Type=oneshot
+ExecStart={{ exit_warp_script_path }} tick
+User=root
+Group=root
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+ReadWritePaths=/run -{{ exit_warp_data_dir }}
+ProtectClock=true
+ProtectControlGroups=true
+ProtectKernelModules=true
+RestrictRealtime=true
+SystemCallArchitectures=native
+UMask=0022
+TimeoutStartSec=90

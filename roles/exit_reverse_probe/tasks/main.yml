@@ -1,0 +1,168 @@
+---
+# Обратная проверка на EXIT (docs/reverse-probe.md). Роль действует только на
+# EXIT. Включена - ставит программу, которая отправляет запросы на адрес ENTRY,
+# пока ENTRY не слышен, и её таймер. Выключена - снимает программу, таймер,
+# настройки и состояние: на сервере не остаётся ничего.
+#
+# Правил межсетевого экрана на EXIT функция не добавляет: запросы - исходящие
+# соединения самого сервера, а исходящая политика EXIT их разрешает. Правила на
+# ENTRY, которые считают запросы и отвечают на них, ведёт переключатель путей
+# (roles/entry_exit_path).
+
+- name: Проверка параметров обратной проверки
+  ansible.builtin.assert:
+    quiet: true
+    that:
+      - (security_interserver_peer_ipv4 | default('') | ansible.utils.ipv4) == security_interserver_peer_ipv4
+      - exit_reverse_probe_interval is match('^[1-9][0-9]*s$')
+      - exit_reverse_probe_port | int >= 1024
+      - exit_reverse_probe_port | int <= 65535
+      - exit_reverse_probe_confirm_port | int >= 1024
+      - exit_reverse_probe_confirm_port | int <= 65535
+      - exit_reverse_probe_port | int != exit_reverse_probe_confirm_port | int
+      - exit_reverse_probe_quiet_seconds | int >= 30
+      - exit_reverse_probe_fast_seconds | int >= 0
+      - exit_reverse_probe_fast_interval_seconds is iterable
+      - exit_reverse_probe_fast_interval_seconds is not string
+      - exit_reverse_probe_fast_interval_seconds | length == 2
+      - exit_reverse_probe_fast_interval_seconds[0] | int >= 10
+      - exit_reverse_probe_fast_interval_seconds[0] | int <= exit_reverse_probe_fast_interval_seconds[1] | int
+      - exit_reverse_probe_slow_interval_seconds is iterable
+      - exit_reverse_probe_slow_interval_seconds is not string
+      - exit_reverse_probe_slow_interval_seconds | length == 2
+      - exit_reverse_probe_slow_interval_seconds[0] | int >= 60
+      - exit_reverse_probe_slow_interval_seconds[0] | int <= exit_reverse_probe_slow_interval_seconds[1] | int
+      - exit_reverse_probe_tcp_timeout_seconds | int >= 1
+      - exit_reverse_probe_tcp_timeout_seconds | int <= 15
+      - exit_reverse_probe_udp_wait_seconds | int >= 1
+      - exit_reverse_probe_udp_wait_seconds | int <= 15
+      - exit_reverse_probe_udp_payload_bytes is iterable
+      - exit_reverse_probe_udp_payload_bytes is not string
+      - exit_reverse_probe_udp_payload_bytes | length == 2
+      - exit_reverse_probe_udp_payload_bytes[0] | int >= 1
+      - exit_reverse_probe_udp_payload_bytes[0] | int <= exit_reverse_probe_udp_payload_bytes[1] | int
+      - exit_reverse_probe_udp_payload_bytes[1] | int <= 1200
+    fail_msg: >-
+      Параметры обратной проверки заданы неверно. Порты
+      exit_reverse_probe_port и exit_reverse_probe_confirm_port - разные, от
+      1024 до 65535. Сроки - списки из двух чисел в секундах, первое не больше
+      второго: частые запросы от 10, например [30, 60]; редкие от 60, например
+      [180, 540]. Молчание ENTRY до первого запроса - не меньше 30 секунд.
+      Выключить функцию: kalimera-deploy --resume --disable-reverse-probe.
+  when:
+    - awg_node_role == 'exit'
+    - exit_reverse_probe_enabled | bool
+
+# --- Включено ---
+
+- name: Каталог настроек обратной проверки
+  ansible.builtin.file:
+    path: "{{ exit_reverse_probe_config_dir }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+  when:
+    - awg_node_role == 'exit'
+    - exit_reverse_probe_enabled | bool
+
+- name: Установка программы обратной проверки
+  ansible.builtin.copy:
+    src: kalimera-reverse-probe.py
+    dest: "{{ exit_reverse_probe_script_path }}"
+    owner: root
+    group: root
+    mode: "0755"
+  when:
+    - awg_node_role == 'exit'
+    - exit_reverse_probe_enabled | bool
+
+- name: Установка команды reverse-probe
+  ansible.builtin.file:
+    src: "{{ exit_reverse_probe_script_path }}"
+    dest: "{{ exit_reverse_probe_command_path }}"
+    state: link
+    force: true
+  when:
+    - awg_node_role == 'exit'
+    - exit_reverse_probe_enabled | bool
+
+- name: Настройки обратной проверки
+  ansible.builtin.template:
+    src: config.json.j2
+    dest: "{{ exit_reverse_probe_config_dir }}/config.json"
+    owner: root
+    group: root
+    mode: "0644"
+  when:
+    - awg_node_role == 'exit'
+    - exit_reverse_probe_enabled | bool
+
+- name: Модули systemd обратной проверки
+  ansible.builtin.template:
+    src: "{{ item.src }}"
+    dest: "/etc/systemd/system/{{ item.dest }}"
+    owner: root
+    group: root
+    mode: "0644"
+  loop:
+    - {src: kalimera-reverse-probe.service.j2, dest: "{{ exit_reverse_probe_service_name }}"}
+    - {src: kalimera-reverse-probe.timer.j2, dest: "{{ exit_reverse_probe_timer_name }}"}
+  notify: Перечитать модули systemd обратной проверки
+  when:
+    - awg_node_role == 'exit'
+    - exit_reverse_probe_enabled | bool
+
+- name: Применение модулей systemd обратной проверки
+  ansible.builtin.meta: flush_handlers
+
+- name: Включение таймера обратной проверки
+  ansible.builtin.systemd_service:
+    name: "{{ exit_reverse_probe_timer_name }}"
+    enabled: true
+    state: started
+  when:
+    - awg_node_role == 'exit'
+    - exit_reverse_probe_enabled | bool
+
+# --- Выключено: снять всё ---
+
+- name: Поиск программы выключенной обратной проверки
+  ansible.builtin.stat:
+    path: "{{ exit_reverse_probe_script_path }}"
+  register: exit_reverse_probe_stale
+  when:
+    - awg_node_role == 'exit'
+    - not (exit_reverse_probe_enabled | bool)
+
+- name: Остановка таймера выключенной обратной проверки
+  ansible.builtin.systemd_service:
+    name: "{{ item }}"
+    enabled: false
+    state: stopped
+  loop:
+    - "{{ exit_reverse_probe_timer_name }}"
+    - "{{ exit_reverse_probe_service_name }}"
+  failed_when: false
+  when:
+    - awg_node_role == 'exit'
+    - not (exit_reverse_probe_enabled | bool)
+    - exit_reverse_probe_stale.stat.exists
+
+# Правил межсетевого экрана и маршрутов программа не создаёт: достаточно
+# удалить её файлы.
+- name: Удаление файлов выключенной обратной проверки
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: absent
+  loop:
+    - "/etc/systemd/system/{{ exit_reverse_probe_timer_name }}"
+    - "/etc/systemd/system/{{ exit_reverse_probe_service_name }}"
+    - "{{ exit_reverse_probe_command_path }}"
+    - "{{ exit_reverse_probe_script_path }}"
+    - "{{ exit_reverse_probe_config_dir }}"
+    - "{{ exit_reverse_probe_state_dir }}"
+  notify: Перечитать модули systemd обратной проверки
+  when:
+    - awg_node_role == 'exit'
+    - not (exit_reverse_probe_enabled | bool)

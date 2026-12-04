@@ -282,6 +282,14 @@ health_hint() {
             hint='поддерживается только Ubuntu 24.04; не обновляйте выпуск системы (do-release-upgrade)' ;;
         'модуль AmneziaWG')
             hint='модуль не собран под текущее ядро: sudo /usr/local/sbin/awg-kernel-guard, затем sudo reboot' ;;
+{% if (awg_node_role | default('')) == 'exit' and (exit_warp_enabled | default(false) | bool) %}
+        'таймер сторожа WARP')
+            hint='sudo systemctl enable --now {{ exit_warp_timer_name | default("kalimera-exit-warp.timer") }}; если не помогло - на ENTRY: kalimera-deploy --resume' ;;
+{% endif %}
+{% if (awg_node_role | default('')) == 'exit' and (exit_reverse_probe_enabled | default(false) | bool) %}
+        'таймер обратной проверки')
+            hint='sudo systemctl enable --now {{ exit_reverse_probe_timer_name | default("kalimera-reverse-probe.timer") }}; если не помогло - на ENTRY: kalimera-deploy --resume' ;;
+{% endif %}
         *'завершилась с ошибкой'*)
             hint='служба видна в sudo systemctl --failed; причина: sudo journalctl -u ИМЯ -b --no-pager; затем на ENTRY: kalimera-deploy --resume' ;;
         *networkd*)
@@ -1263,6 +1271,38 @@ transport_guard_keeps_one_open() {
 }
 check 'таймер сторожа транспорта' systemctl is-active --quiet {{ transport_guard_timer_name | default('kalimera-transport-guard.timer') | quote }}
 check 'сторож транспорта держит открытым один транспорт туннеля' transport_guard_keeps_one_open
+{% endif %}
+{% if exit_warp_enabled | default(false) | bool %}
+# Выход через WARP: здесь проверяется только то, что установлено на сервере.
+# Работает ли сам WARP, зависит от Cloudflare; об этом сообщают exit-warp status
+# и cascade-check. В строгой проверке, которую требует deploy, этого нет: отказ
+# WARP переводит трафик на прямой выход и ошибкой каскада не является.
+exit_warp_timer_ready() {
+    local timer={{ exit_warp_timer_name | default('kalimera-exit-warp.timer') | quote }}
+    systemctl is-enabled --quiet "$timer" && systemctl is-active --quiet "$timer"
+}
+exit_warp_files_present() {
+    [[ -x {{ exit_warp_script_path | default('/usr/local/sbin/kalimera-exit-warp') | quote }} ]] &&
+        [[ -r {{ ((exit_warp_config_dir | default('/etc/kalimera-exit-warp')) ~ '/config.json') | quote }} ]]
+}
+check 'таймер сторожа WARP' exit_warp_timer_ready
+check 'программа и настройки сторожа WARP установлены' exit_warp_files_present
+{% endif %}
+{% if exit_reverse_probe_enabled | default(false) | bool %}
+# Обратная проверка: здесь проверяется только то, что установлено на сервере.
+# Слышен ли ENTRY и доходят ли до него запросы, зависит от сети между серверами;
+# это измерение показывают reverse-probe status и exit-path status на ENTRY, и в
+# строгой проверке, которую требует deploy, его нет.
+reverse_probe_timer_ready() {
+    local timer={{ exit_reverse_probe_timer_name | default('kalimera-reverse-probe.timer') | quote }}
+    systemctl is-enabled --quiet "$timer" && systemctl is-active --quiet "$timer"
+}
+reverse_probe_files_present() {
+    [[ -x {{ exit_reverse_probe_script_path | default('/usr/local/sbin/kalimera-reverse-probe') | quote }} ]] &&
+        [[ -r {{ ((exit_reverse_probe_config_dir | default('/etc/kalimera-reverse-probe')) ~ '/config.json') | quote }} ]]
+}
+check 'таймер обратной проверки' reverse_probe_timer_ready
+check 'программа и настройки обратной проверки установлены' reverse_probe_files_present
 {% endif %}
 {% elif awg_node_role == 'front' %}
 nginx_no_logs_policy_is_active() {

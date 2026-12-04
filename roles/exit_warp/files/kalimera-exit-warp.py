@@ -1,0 +1,1488 @@
+#!/usr/bin/env python3
+"""Сторож выхода через WARP на EXIT.
+
+Трафик клиентов каскада и запросы резолвера EXIT уходят в интернет не с
+собственного адреса сервера, а через туннель WireGuard до Cloudflare WARP:
+адрес, с которым соединяется ENTRY, и адрес, который видят сайты, - разные.
+Собственный трафик сервера (SSH, туннель до ENTRY, обновления, Telegram, обмен
+долями ключа хранилища) через WARP не идёт никогда.
+
+WARP - сторонняя бесплатная служба, и её отказ не должен останавливать клиентов.
+Программа раз в несколько секунд проверяет туннель и решает, куда направить
+трафик:
+
+  * через WARP - пока туннель исправен;
+  * напрямую, с собственного адреса сервера, - после нескольких неудачных
+    проверок подряд;
+  * обратно через WARP - когда туннель непрерывно исправен заданное время. После
+    каждого повторного отказа в течение часа это время удваивается: трафик не
+    должен метаться между двумя адресами.
+
+Туннель исправен, когда выполнены все три условия: свежее рукопожатие с
+Cloudflare; проверочная страница Cloudflare, запрошенная через туннель, отвечает
+warp=on; через туннель отвечают адреса вне сети Cloudflare. Одного рукопожатия
+мало: оно есть и тогда, когда через туннель ничего не проходит. Если те же
+адреса не отвечают и напрямую, у сервера нет связи совсем: тогда ничего не
+меняется и сообщение не отправляется.
+
+Направление задают два правила маршрутизации, которые существуют, только пока
+трафик идёт через WARP. Интерфейс, таблица маршрутов, подмена адреса и ограничение
+MSS остаются всегда: без переключаемых правил через них ничего не идёт.
+
+Состояние лежит в /run и после перезагрузки начинается заново. Выбор оператора
+(exit-warp off) и журнал переключений хранятся в /var/lib.
+"""
+
+from __future__ import annotations
+
+import argparse
+import fcntl
+import hashlib
+import ipaddress
+import json
+import os
+import pwd
+import re
+import shutil
+import socket
+import ssl
+import subprocess
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FutureTimeout
+from pathlib import Path
+
+# >>> kalimera-ui: общий блок оформления вывода программ KalimeraWG.
+# Блок одинаков во всех Python-программах проекта, совпадение проверяет
+# tests/test_ui_style.py. Оформление (цвет, разделы, итоговая рамка) выводится
+# только в терминал; в файл, журнал и другим программам уходит текст без
+# управляющих символов. KALIMERA_REPORT_STYLE=fancy|plain нужен тестам. Блок
+# вставляется и в шаблоны Jinja, поэтому в нём нет двойных фигурных скобок.
+import os as _ui_os
+import shutil as _ui_shutil
+import sys as _ui_sys
+import textwrap as _ui_textwrap
+
+
+class KalimeraUi:
+    """Заголовок, разделы, строки «метка - значение», таблицы и итоговая рамка."""
+
+    RESET = "\033[0m"
+    TONES = {
+        "brand": "\033[1;35m",
+        "title": "\033[1;36m",
+        "strong": "\033[1;37m",
+        "muted": "\033[90m",
+        "OK": "\033[32m",
+        "WARN": "\033[33m",
+        "FAIL": "\033[31m",
+        "INFO": "\033[36m",
+        "UPD": "\033[36m",
+        "OFF": "\033[90m",
+        "REBOOT": "\033[35m",
+    }
+    FRAMES = {"OK": "\033[1;32m", "WARN": "\033[1;33m", "FAIL": "\033[1;31m", "INFO": "\033[1;36m"}
+    # Отметка состояния: в терминале цветная точка, без цвета - знак.
+    MARKS = {"OK": "✓", "WARN": "!", "FAIL": "✗", "INFO": "·", "UPD": "↑", "OFF": "○", "REBOOT": "!"}
+
+    def __init__(self, stream=None, fancy=None, width=None):
+        self.stream = stream if stream is not None else _ui_sys.stdout
+        if fancy is None:
+            style = _ui_os.environ.get("KALIMERA_REPORT_STYLE", "auto")
+            if style in ("fancy", "plain"):
+                fancy = style == "fancy"
+            else:
+                try:
+                    terminal = self.stream.isatty()
+                except (AttributeError, ValueError):
+                    terminal = False
+                fancy = (
+                    terminal
+                    and not _ui_os.environ.get("NO_COLOR")
+                    and _ui_os.environ.get("TERM", "dumb") != "dumb"
+                )
+        self.fancy = bool(fancy)
+        if width is None:
+            width = _ui_shutil.get_terminal_size((100, 24)).columns - 1
+        self.width = max(48, min(100, int(width)))
+
+    def paint(self, text, tone):
+        code = self.TONES.get(tone, "") if self.fancy else ""
+        return f"{code}{text}{self.RESET}" if code else str(text)
+
+    @staticmethod
+    def fit(text, width):
+        """Обрезать строку до ширины: длинное значение не должно ломать вёрстку."""
+        text = str(text)
+        if width <= 0:
+            return ""
+        return text if len(text) <= width else text[: max(0, width - 1)] + "…"
+
+    def mark(self, status):
+        if status not in self.MARKS:
+            return ""
+        if not self.fancy:
+            return self.MARKS[status]
+        sign = "○" if status == "OFF" else "↑" if status == "UPD" else "●"
+        return self.paint(sign, status)
+
+    def header(self, title, right=""):
+        """Первая строка программы: название проекта, что показано и где."""
+        title = self.fit(title, self.width - 13)
+        gap = self.width - 13 - len(title) - len(right)
+        line = self.paint("KalimeraWG", "brand") + self.paint(" · ", "muted") + self.paint(title, "strong")
+        if right and gap >= 2:
+            line += " " * gap + self.paint(right, "muted")
+        return [line, self.paint("━" * self.width, "muted")]
+
+    def section(self, title, note="", tone="muted"):
+        """Заголовок раздела: пустая строка, название и линия до правого края."""
+        title = self.fit(title, self.width - 5)
+        note = self.fit(note, max(0, self.width - len(title) - 8))
+        tail = f" {note}" if note else ""
+        fill = max(2, self.width - len(title) - len(tail) - 3)
+        line = self.paint("▌ ", "brand") + self.paint(title, "title") + " " + self.paint("─" * fill, "muted")
+        if note:
+            line += " " + self.paint(note, tone)
+        return ["", line]
+
+    def rows(self, items, label_width=None):
+        """Строки «метка - значение». items: (метка, значение[, состояние])."""
+        items = [(tuple(item) + ("", ""))[:3] for item in items]
+        if label_width is None:
+            label_width = min(24, max((len(str(item[0])) for item in items), default=0))
+        lines = []
+        for label, value, status in items:
+            sign = self.mark(status)
+            lead = 2 if sign else 0
+            width = max(16, self.width - label_width - 4 - lead)
+            chunks = _ui_textwrap.wrap(str(value), width=width, break_on_hyphens=False) or [""]
+            for index, chunk in enumerate(chunks):
+                name = self.fit(label, label_width) if index == 0 else ""
+                prefix = (sign + " ") if sign and index == 0 else " " * lead
+                text = self.paint(chunk, status) if status in ("WARN", "FAIL", "REBOOT", "OFF") else chunk
+                lines.append("  " + self.paint(name.ljust(label_width), "muted") + "  " + prefix + text)
+        return lines
+
+    def table(self, headers, rows):
+        """Таблица без рамок. Ячейка - текст или пара (текст, состояние)."""
+        cells = [[cell if isinstance(cell, tuple) else (cell, "") for cell in row] for row in rows]
+        widths = [len(str(head)) for head in headers]
+        for row in cells:
+            for index, (text, _status) in enumerate(row):
+                widths[index] = max(widths[index], len(str(text)))
+        over = sum(widths) + 2 * (len(widths) - 1) + 2 - self.width
+        while over > 0 and max(widths) > 6:
+            # Ужимается самый широкий столбец: остальные остаются читаемыми.
+            index = widths.index(max(widths))
+            cut = min(over, widths[index] - 6)
+            widths[index] -= cut
+            over -= cut
+        head = "  ".join(self.fit(head, size).ljust(size) for head, size in zip(headers, widths))
+        lines = ["  " + self.paint(head.rstrip(), "muted")]
+        for row in cells:
+            parts = []
+            for (text, status), size in zip(row, widths):
+                shown = self.fit(text, size).ljust(size)
+                parts.append(self.paint(shown, status) if status else shown)
+            lines.append("  " + "  ".join(parts))
+        return lines
+
+    def box(self, status, title, lines=()):
+        """Итоговая рамка цветом состояния. Строка None - разделитель."""
+        code = self.FRAMES.get(status, self.FRAMES["INFO"]) if self.fancy else ""
+        reset = self.RESET if code else ""
+        inner = self.width - 4
+        rule = "─" * (self.width - 2)
+        result = [f"{code}┌{rule}┐{reset}"]
+        for chunk in _ui_textwrap.wrap(f"{status}  {title}", width=inner) or [""]:
+            result.append(f"{code}│ {chunk.ljust(inner)} │{reset}")
+        if lines:
+            result.append(f"{code}├{rule}┤{reset}")
+        for line in lines:
+            if line is None:
+                result.append(f"{code}├{rule}┤{reset}")
+                continue
+            text, tone = line if isinstance(line, tuple) else (line, "")
+            indent = " " * (len(text) - len(text.lstrip(" ")))
+            chunks = _ui_textwrap.wrap(
+                text, width=inner, subsequent_indent=indent + "  ", break_on_hyphens=False
+            ) or [""]
+            for chunk in chunks:
+                body = self.paint(chunk.ljust(inner), tone) if tone else chunk.ljust(inner)
+                result.append(f"{code}│{reset} {body} {code}│{reset}")
+        result.append(f"{code}└{rule}┘{reset}")
+        return result
+
+    def bar(self, percent, width):
+        filled = max(0, min(width, int(round(percent * width / 100))))
+        return self.paint("█" * filled, "brand") + self.paint("░" * (width - filled), "muted")
+
+    def hint(self, text):
+        return ["  " + self.paint("→ " + str(text), "muted")]
+
+    def out(self, lines):
+        for line in lines:
+            print(line, file=self.stream)
+# <<< kalimera-ui
+
+CONFIG_PATH = Path("/etc/kalimera-exit-warp/config.json")
+IPTABLES = ("iptables", "-w", "10")
+SO_BINDTODEVICE = getattr(socket, "SO_BINDTODEVICE", 25)
+KEY_PATTERN = re.compile(r"^[A-Za-z0-9+/]{43}=$")
+# Режимы: starting - после запуска, WARP ещё не включался; warp - трафик идёт
+# через WARP; direct - напрямую после отказа; off - напрямую по выбору оператора;
+# unregistered - сервер не зарегистрирован в WARP.
+MODES = ("starting", "warp", "direct", "off", "unregistered")
+EVENTS_KEPT = 20
+# Удвоение срока возврата: отказ в течение часа после предыдущего. Через шесть
+# часов без отказов срок возвращается к исходному.
+PENALTY_WINDOW_SECONDS = 3600
+PENALTY_RESET_SECONDS = 6 * 3600
+# Неотправленное сообщение повторяется при следующих проверках не дольше этого.
+NOTICE_KEEP_SECONDS = 6 * 3600
+NOTICES_KEPT = 4
+# Состояние старше этого срока значит, что сторож не работает.
+STALE_SECONDS = 180
+
+
+class Config:
+    def __init__(self, document: dict) -> None:
+        self.node = str(document.get("node", "EXIT"))
+        # «основной EXIT» или «резервный EXIT»; пусто, если EXIT в каскаде один.
+        self.server_label = str(document.get("server_label", ""))
+        self.interface = str(document["interface"])
+        self.table = int(document["table"])
+        # Четыре приоритета подряд: два постоянных правила и два переключаемых.
+        self.rule_priority = int(document["rule_priority"])
+        self.listen_port = int(document["listen_port"])
+        self.profile_path = Path(document["profile_path"])
+        self.transit_interface = str(document["transit_interface"])
+        self.transit_subnet = str(ipaddress.ip_network(str(document["transit_subnet"])))
+        self.peer_address = str(document.get("peer_address", ""))
+        # Пользователь резолвера EXIT; пусто, если резолвер не установлен.
+        self.resolver_user = str(document.get("resolver_user", ""))
+        self.mtu = int(document.get("mtu", 1280))
+        self.mss = int(document.get("mss", self.mtu - 40))
+        self.keepalive = int(document.get("keepalive", 25))
+        self.handshake_max_age = int(document.get("handshake_max_age", 180))
+        self.trace_hosts = [str(item) for item in document.get("trace_hosts", ["1.1.1.1", "1.0.0.1"])]
+        self.trace_timeout = float(document.get("trace_timeout", 6))
+        # Сколько секунд верить прежнему ответу проверочной страницы, пока
+        # остальные проверки проходят. 0 - спрашивать каждый раз.
+        self.trace_interval = int(document.get("trace_interval", 0))
+        self.targets = [(str(host), int(port)) for host, port in document["probe_targets"]]
+        self.quorum = int(document.get("probe_quorum", 2))
+        self.probe_timeout = float(document.get("probe_timeout", 4))
+        self.fail_threshold = int(document.get("fail_threshold", 3))
+        self.recover_seconds = int(document.get("recover_seconds", 300))
+        self.recover_max_seconds = int(document.get("recover_max_seconds", 3600))
+        # Первое включение после запуска сервера: отказа ещё не было, ждать
+        # полный срок возврата незачем.
+        self.start_seconds = int(document.get("start_seconds", 60))
+        self.endpoint_ports = [int(port) for port in document.get("endpoint_ports", [2408, 500, 1701, 4500])]
+        self.endpoint_rotate_ticks = int(document.get("endpoint_rotate_ticks", 4))
+        self.state_dir = Path(document["state_dir"])
+        self.data_dir = Path(document["data_dir"])
+        self.notify_command = [str(item) for item in document.get("notify_command", [])]
+        if not re.fullmatch(r"[a-z][a-z0-9_-]{0,14}", self.interface):
+            raise ValueError("имя интерфейса WARP задано неверно")
+        if not self.targets or not 1 <= self.quorum <= len(self.targets):
+            raise ValueError("число проверочных адресов меньше требуемого числа ответов")
+        if self.fail_threshold < 1 or self.recover_seconds < 1 or self.start_seconds < 0:
+            raise ValueError("пороги переключения должны быть положительными")
+        if self.recover_max_seconds < self.recover_seconds:
+            raise ValueError("наибольший срок возврата меньше исходного")
+        if not 1 <= self.listen_port <= 65535 or not self.endpoint_ports:
+            raise ValueError("порты туннеля WARP заданы неверно")
+
+    @property
+    def operator_file(self) -> Path:
+        return self.data_dir / "operator"
+
+    @property
+    def events_file(self) -> Path:
+        return self.data_dir / "events.json"
+
+    @property
+    def reported_file(self) -> Path:
+        """О какой причине, по которой WARP не настраивается, уже ушло сообщение."""
+        return self.data_dir / "reported"
+
+    @property
+    def priorities(self) -> list[int]:
+        return [self.rule_priority + offset for offset in range(4)]
+
+
+def load_config(path: Path = CONFIG_PATH) -> Config:
+    return Config(json.loads(path.read_text(encoding="utf-8")))
+
+
+def run(argv: list[str], timeout: int = 15) -> subprocess.CompletedProcess[str]:
+    try:
+        return subprocess.run(argv, capture_output=True, text=True, timeout=timeout, check=False)
+    except (OSError, subprocess.SubprocessError) as error:
+        return subprocess.CompletedProcess(argv, 1, "", str(error))
+
+
+def log(message: str) -> None:
+    logger = shutil.which("logger")
+    if logger:
+        run([logger, "-t", "kalimera-exit-warp", message])
+
+
+def atomic_write(path: Path, text: str, mode: int = 0o644) -> None:
+    temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    temporary.write_text(text, encoding="utf-8")
+    os.chmod(temporary, mode)
+    os.replace(temporary, path)
+
+
+# --- Состояние, выбор оператора и журнал переключений ---
+
+
+def empty_state(cfg: Config, now: int) -> dict:
+    return {
+        "mode": "starting",
+        "since": now,
+        "reason": "",
+        "fail": 0,
+        "healthy_since": None,
+        "recover_seconds": cfg.recover_seconds,
+        "last_fallback": None,
+        "checked": None,
+        "checks": {},
+        "trace": {"value": "", "at": 0},
+        "problem": "",
+        "configured": "",
+        "endpoint": {"index": 0, "stale_ticks": 0, "address": ""},
+        "notices": [],
+        "notified": "",
+    }
+
+
+def read_state(cfg: Config, now: int) -> dict:
+    state = empty_state(cfg, now)
+    try:
+        saved = json.loads((cfg.state_dir / "state.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return state
+    if not isinstance(saved, dict) or saved.get("mode") not in MODES:
+        return state
+    for key, default in list(state.items()):
+        value = saved.get(key, default)
+        if default is None:
+            # Отметки времени: число или «ещё не было».
+            state[key] = value if isinstance(value, int) else None
+        elif isinstance(value, type(default)):
+            state[key] = value
+    endpoint = state["endpoint"]
+    try:
+        state["endpoint"] = {
+            "index": int(endpoint.get("index") or 0),
+            "stale_ticks": int(endpoint.get("stale_ticks") or 0),
+            "address": str(endpoint.get("address") or ""),
+        }
+    except (TypeError, ValueError):
+        state["endpoint"] = empty_state(cfg, now)["endpoint"]
+    state["notices"] = [
+        item for item in state["notices"] if isinstance(item, dict) and isinstance(item.get("text"), str)
+    ]
+    return state
+
+
+def write_state(cfg: Config, state: dict) -> None:
+    cfg.state_dir.mkdir(mode=0o755, parents=True, exist_ok=True)
+    atomic_write(cfg.state_dir / "state.json", json.dumps(state, ensure_ascii=False) + "\n")
+
+
+def operator_off(cfg: Config) -> bool:
+    try:
+        return cfg.operator_file.read_text(encoding="utf-8").strip() == "off"
+    except OSError:
+        return False
+
+
+def write_operator(cfg: Config, off: bool) -> None:
+    if not off:
+        cfg.operator_file.unlink(missing_ok=True)
+        return
+    cfg.data_dir.mkdir(mode=0o755, parents=True, exist_ok=True)
+    atomic_write(cfg.operator_file, "off\n")
+
+
+def read_events(cfg: Config) -> list[dict]:
+    try:
+        events = json.loads(cfg.events_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    return [item for item in events if isinstance(item, dict)] if isinstance(events, list) else []
+
+
+def record_event(cfg: Config, now: int, target: str, reason: str, lasted: int | None = None) -> None:
+    """Записать переключение: когда, куда, почему и сколько длилось прежнее состояние."""
+    events = read_events(cfg)
+    events.append({"at": now, "to": target, "reason": reason, "lasted": lasted})
+    try:
+        cfg.data_dir.mkdir(mode=0o755, parents=True, exist_ok=True)
+        atomic_write(cfg.events_file, json.dumps(events[-EVENTS_KEPT:], ensure_ascii=False) + "\n")
+    except OSError as error:
+        log(f"журнал переключений не записан: {error}")
+
+
+# --- Профиль WARP ---
+
+
+def parse_profile(text: str) -> dict:
+    """Разобрать профиль WireGuard, который создаёт wgcf.
+
+    Берутся закрытый ключ, адрес IPv4, открытый ключ и адрес сервера Cloudflare.
+    IPv6 на серверах каскада выключен, адрес IPv6 профиля не используется.
+    """
+    section = ""
+    values: dict[tuple[str, str], str] = {}
+    for raw in text.splitlines():
+        line = raw.split("#", 1)[0].strip()
+        if line.startswith("[") and line.endswith("]"):
+            section = line[1:-1].strip().lower()
+            continue
+        key, separator, value = line.partition("=")
+        if separator:
+            values[(section, key.strip().lower())] = value.strip()
+    private_key = values.get(("interface", "privatekey"), "")
+    public_key = values.get(("peer", "publickey"), "")
+    if not KEY_PATTERN.match(private_key) or not KEY_PATTERN.match(public_key):
+        raise ValueError("в профиле WARP нет ключей")
+    address = ""
+    for item in values.get(("interface", "address"), "").split(","):
+        try:
+            candidate = ipaddress.ip_interface(item.strip())
+        except ValueError:
+            continue
+        if candidate.version == 4:
+            address = f"{candidate.ip}/32"
+            break
+    if not address:
+        raise ValueError("в профиле WARP нет адреса IPv4")
+    host, separator, port = values.get(("peer", "endpoint"), "").rpartition(":")
+    if not separator or not port.isdigit() or not 1 <= int(port) <= 65535:
+        raise ValueError("в профиле WARP нет адреса сервера Cloudflare")
+    if not re.fullmatch(r"[A-Za-z0-9.-]{1,253}", host):
+        raise ValueError("адрес сервера Cloudflare в профиле WARP не имя и не адрес IPv4")
+    return {
+        "private_key": private_key,
+        "public_key": public_key,
+        "address": address,
+        "host": host,
+        "port": int(port),
+    }
+
+
+def read_profile(cfg: Config) -> tuple[dict | None, str]:
+    """Профиль и причина, по которой его нет."""
+    try:
+        text = cfg.profile_path.read_text(encoding="utf-8")
+    except OSError:
+        return None, "сервер не зарегистрирован в Cloudflare WARP"
+    try:
+        return parse_profile(text), ""
+    except ValueError as error:
+        return None, f"профиль WARP не читается: {error}"
+
+
+def profile_digest(cfg: Config, profile: dict) -> str:
+    material = json.dumps([profile, cfg.listen_port, cfg.keepalive], sort_keys=True)
+    return hashlib.sha256(material.encode("utf-8")).hexdigest()
+
+
+def endpoint_ports(cfg: Config, profile: dict) -> list[int]:
+    """Порты сервера Cloudflare по порядку перебора: первым - порт из профиля."""
+    ports = [int(profile["port"])]
+    return ports + [port for port in cfg.endpoint_ports if port not in ports]
+
+
+def resolve_ipv4(host: str, timeout: float = 8.0) -> str:
+    """Адрес IPv4 имени; пустая строка, если имя не разрешилось за отведённое время."""
+    try:
+        return str(ipaddress.IPv4Address(host))
+    except ValueError:
+        pass
+
+    def lookup() -> str:
+        records = socket.getaddrinfo(host, None, socket.AF_INET, socket.SOCK_DGRAM)
+        return str(records[0][4][0]) if records else ""
+
+    pool = ThreadPoolExecutor(max_workers=1)
+    try:
+        return pool.submit(lookup).result(timeout=timeout)
+    except (OSError, FutureTimeout):
+        return ""
+    finally:
+        pool.shutdown(wait=False)
+
+
+# --- Интерфейс, таблица маршрутов и правила ---
+
+
+def interface_exists(cfg: Config) -> bool:
+    return run(["ip", "link", "show", "dev", cfg.interface]).returncode == 0
+
+
+def tunnel_configured(cfg: Config, profile: dict) -> bool:
+    """Тот ли узел и тот ли порт у интерфейса, что требуют профиль и настройки."""
+    peers = run(["wg", "show", cfg.interface, "peers"])
+    port = run(["wg", "show", cfg.interface, "listen-port"])
+    return (
+        peers.returncode == 0
+        and profile["public_key"] in peers.stdout.split()
+        and port.returncode == 0
+        and port.stdout.strip() == str(cfg.listen_port)
+    )
+
+
+def endpoint_address(cfg: Config, profile: dict, state: dict) -> str:
+    """Адрес сервера Cloudflare; при сбое DNS - тот, что был разрешён раньше."""
+    address = resolve_ipv4(profile["host"])
+    if address:
+        state["endpoint"]["address"] = address
+    return address or str(state["endpoint"].get("address") or "")
+
+
+def configure_tunnel(cfg: Config, profile: dict, state: dict) -> str:
+    """Передать интерфейсу ключи, узел и порт. Возвращает причину неудачи или ''."""
+    address = endpoint_address(cfg, profile, state)
+    if not address:
+        return f"имя сервера Cloudflare {profile['host']} не разрешается"
+    ports = endpoint_ports(cfg, profile)
+    port = ports[int(state["endpoint"]["index"]) % len(ports)]
+    text = (
+        "[Interface]\n"
+        f"PrivateKey = {profile['private_key']}\n"
+        f"ListenPort = {cfg.listen_port}\n"
+        "[Peer]\n"
+        f"PublicKey = {profile['public_key']}\n"
+        "AllowedIPs = 0.0.0.0/0\n"
+        f"Endpoint = {address}:{port}\n"
+        f"PersistentKeepalive = {cfg.keepalive}\n"
+    )
+    cfg.state_dir.mkdir(mode=0o755, parents=True, exist_ok=True)
+    path = cfg.state_dir / "wg.conf"
+    try:
+        # Файл с закрытым ключом создаётся сразу с правами 0600 и живёт, пока
+        # его читает wg.
+        descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+            handle.write(text)
+        os.chmod(path, 0o600)
+        result = run(["wg", "setconf", cfg.interface, str(path)])
+    except OSError as error:
+        return f"настройки туннеля WARP не записаны: {error}"
+    finally:
+        path.unlink(missing_ok=True)
+    return "" if result.returncode == 0 else "интерфейс WARP не принял настройки туннеля"
+
+
+def read_rules() -> dict[int, list[list[str]]] | None:
+    """Правила маршрутизации по приоритетам; None, если список не получен."""
+    listing = run(["ip", "-4", "rule", "show"])
+    if listing.returncode != 0:
+        return None
+    rules: dict[int, list[list[str]]] = {}
+    for line in listing.stdout.splitlines():
+        head, separator, rest = line.partition(":")
+        if separator and head.strip().isdigit():
+            # Отметку [detached] ядро ставит, пока интерфейса из правила нет.
+            rules.setdefault(int(head), []).append([word for word in rest.split() if word != "[detached]"])
+    return rules
+
+
+def delete_rule(priority: int, count: int = 1) -> None:
+    for _ in range(max(1, count) + 1):
+        if run(["ip", "-4", "rule", "del", "priority", str(priority)]).returncode != 0:
+            break
+
+
+def ensure_rules(wanted: list[tuple[int, list[str]]]) -> tuple[bool, bool]:
+    """Привести правила с этими приоритетами к нужному виду.
+
+    Возвращает два признака: все ли правила на месте и пришлось ли что-то менять.
+    """
+    present = read_rules()
+    if present is None:
+        return False, False
+    ready, changed = True, False
+    for priority, selector in wanted:
+        if present.get(priority) == [["from", "all", *selector]]:
+            continue
+        if priority in present:
+            delete_rule(priority, len(present[priority]))
+        changed = True
+        if run(["ip", "-4", "rule", "add", "priority", str(priority), *selector]).returncode != 0:
+            ready = False
+    return ready, changed
+
+
+def remove_rules(priorities: list[int]) -> bool:
+    """Удалить правила с этими приоритетами; True, если хоть одно было."""
+    present = read_rules() or {}
+    removed = False
+    for priority in priorities:
+        if priority in present:
+            delete_rule(priority, len(present[priority]))
+            removed = True
+    return removed
+
+
+def permanent_rules(cfg: Config) -> list[tuple[int, list[str]]]:
+    """Правила, которые есть всегда.
+
+    Первое не даёт отправить в WARP ничего, что адресовано подсети туннеля до
+    ENTRY: без него туда ушли бы ответы резолвера EXIT. Второе даёт маршрут
+    проверкам, привязанным к интерфейсу WARP.
+    """
+    return [
+        (cfg.rule_priority, ["to", cfg.transit_subnet, "lookup", "main"]),
+        (cfg.rule_priority + 1, ["oif", cfg.interface, "lookup", str(cfg.table)]),
+    ]
+
+
+def resolver_uid(cfg: Config) -> int | None:
+    if not cfg.resolver_user:
+        return None
+    try:
+        return pwd.getpwnam(cfg.resolver_user).pw_uid
+    except KeyError:
+        return None
+
+
+def switch_rules(cfg: Config) -> list[tuple[int, list[str]]]:
+    """Правила, которые существуют, только пока трафик идёт через WARP.
+
+    Первое - пересылаемый трафик клиентов из туннеля до ENTRY, второе - запросы
+    самого резолвера EXIT. Трафика остальных программ сервера здесь нет.
+    """
+    rules = [(cfg.rule_priority + 2, ["iif", cfg.transit_interface, "lookup", str(cfg.table)])]
+    uid = resolver_uid(cfg)
+    if uid is not None:
+        rules.append((cfg.rule_priority + 3, ["uidrange", f"{uid}-{uid}", "lookup", str(cfg.table)]))
+    return rules
+
+
+def switch_priorities(cfg: Config) -> list[int]:
+    return cfg.priorities[2:]
+
+
+def firewall_rules(cfg: Config) -> list[tuple[str, str, list[str]]]:
+    """Подмена адреса и ограничение MSS для трафика через интерфейс WARP.
+
+    TCPMSS --set-mss не увеличивает MSS, который уже меньше: вместе с
+    ограничением туннеля до ENTRY действует меньшее из двух значений.
+    """
+    clamp = ["-p", "tcp", "--tcp-flags", "SYN,RST", "SYN", "-j", "TCPMSS", "--set-mss", str(cfg.mss)]
+    return [
+        ("nat", "POSTROUTING", ["-s", cfg.transit_subnet, "-o", cfg.interface, "-j", "MASQUERADE"]),
+        ("mangle", "FORWARD", ["-o", cfg.interface, *clamp]),
+        ("mangle", "FORWARD", ["-i", cfg.interface, *clamp]),
+    ]
+
+
+def ensure_firewall(cfg: Config) -> bool:
+    ready = True
+    for table, chain, rule in firewall_rules(cfg):
+        if run([*IPTABLES, "-t", table, "-C", chain, *rule]).returncode == 0:
+            continue
+        if run([*IPTABLES, "-t", table, "-A", chain, *rule]).returncode != 0:
+            ready = False
+    return ready
+
+
+def remove_firewall(cfg: Config) -> None:
+    for table, chain, rule in firewall_rules(cfg):
+        for _ in range(5):
+            if run([*IPTABLES, "-t", table, "-D", chain, *rule]).returncode != 0:
+                break
+
+
+def ensure_tunnel(cfg: Config, profile: dict, state: dict) -> str:
+    """Интерфейс, адрес, таблица и постоянные правила. Возвращает причину неудачи или ''."""
+    created = False
+    if not interface_exists(cfg):
+        if run(["ip", "link", "add", "dev", cfg.interface, "type", "wireguard"]).returncode != 0:
+            return f"интерфейс {cfg.interface} не создаётся: модуль ядра wireguard недоступен"
+        created = True
+    digest = profile_digest(cfg, profile)
+    if created or state.get("configured") != digest or not tunnel_configured(cfg, profile):
+        problem = configure_tunnel(cfg, profile, state)
+        if problem:
+            return problem
+        state["configured"] = digest
+    addresses = run(["ip", "-4", "-o", "address", "show", "dev", cfg.interface])
+    if profile["address"] not in addresses.stdout.split():
+        if run(["ip", "-4", "address", "replace", profile["address"], "dev", cfg.interface]).returncode != 0:
+            return f"адрес интерфейса {cfg.interface} не назначен"
+    link = run(["ip", "-o", "link", "show", "dev", cfg.interface]).stdout
+    flags = link.partition("<")[2].partition(">")[0].split(",")
+    if f" mtu {cfg.mtu} " not in link or "UP" not in flags:
+        if run(["ip", "link", "set", "dev", cfg.interface, "mtu", str(cfg.mtu), "up"]).returncode != 0:
+            return f"интерфейс {cfg.interface} не поднимается"
+    route = run(["ip", "-4", "route", "show", "table", str(cfg.table)])
+    wanted = ["default", "dev", cfg.interface]
+    if not any(line.split()[:3] == wanted for line in route.stdout.splitlines()):
+        added = run(["ip", "-4", "route", "replace", "default", "dev", cfg.interface, "table", str(cfg.table)])
+        if added.returncode != 0:
+            return f"маршрут через {cfg.interface} в таблице {cfg.table} не создаётся"
+    ready, _changed = ensure_rules(permanent_rules(cfg))
+    if not ready:
+        return "постоянные правила маршрутизации WARP не создаются"
+    if not ensure_firewall(cfg):
+        return "правила подмены адреса и MSS для WARP не создаются"
+    return ""
+
+
+def tear_down(cfg: Config) -> None:
+    """Убрать всё, что программа создала в сети сервера: правила, таблицу, интерфейс."""
+    remove_rules(cfg.priorities)
+    remove_firewall(cfg)
+    run(["ip", "-4", "route", "flush", "table", str(cfg.table)])
+    if interface_exists(cfg):
+        run(["ip", "link", "delete", "dev", cfg.interface])
+
+
+def flush_connections(cfg: Config) -> None:
+    """Забыть соединения клиентов, открытые через прежний выход.
+
+    Запись conntrack продолжала бы подставлять адрес прежнего выхода, и такие
+    пакеты терялись бы до тайм-аута. Без записи следующий пакет выходит уже с
+    новым адресом, сайт отвечает сбросом, и приложение открывает соединение
+    заново. Резолвер заодно забывает, какие серверы имён считал недоступными.
+    """
+    conntrack = shutil.which("conntrack")
+    if conntrack:
+        run([conntrack, "-D", "--orig-src", cfg.transit_subnet])
+        if cfg.peer_address:
+            run([conntrack, "-D", "--orig-src", cfg.peer_address])
+    control = shutil.which("unbound-control") if cfg.resolver_user else None
+    if control:
+        run([control, "flush_infra", "all"])
+
+
+# --- Проверки ---
+
+
+def handshake_age(cfg: Config, now: int) -> int | None:
+    """Сколько секунд назад туннель обменялся ключами с Cloudflare; None - ни разу."""
+    result = run(["wg", "show", cfg.interface, "latest-handshakes"])
+    if result.returncode != 0:
+        return None
+    stamps = [
+        int(words[1])
+        for words in (line.split() for line in result.stdout.splitlines())
+        if len(words) == 2 and words[1].isdigit() and int(words[1]) > 0
+    ]
+    return max(0, now - max(stamps)) if stamps else None
+
+
+def tcp_connect(interface: str | None, host: str, port: int, timeout: float) -> bool:
+    """Открыть TCP-соединение и сразу закрыть: через интерфейс или напрямую."""
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as connection:
+            if interface:
+                connection.setsockopt(
+                    socket.SOL_SOCKET, SO_BINDTODEVICE, interface.encode("ascii") + b"\0"
+                )
+            connection.settimeout(timeout)
+            connection.connect((host, port))
+    except (OSError, OverflowError, ValueError):
+        return False
+    return True
+
+
+def fetch_trace(interface: str, host: str, timeout: float) -> str | None:
+    """Запросить https://АДРЕС/cdn-cgi/trace через интерфейс; None - ответа нет.
+
+    Сертификат проверяется: он выдан на сам адрес. Без проверки строку warp=on
+    мог бы подставить кто угодно на пути.
+    """
+    request = f"GET /cdn-cgi/trace HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n".encode("ascii")
+    try:
+        context = ssl.create_default_context()
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as raw:
+            raw.setsockopt(socket.SOL_SOCKET, SO_BINDTODEVICE, interface.encode("ascii") + b"\0")
+            raw.settimeout(timeout)
+            raw.connect((host, 443))
+            with context.wrap_socket(raw, server_hostname=host) as secured:
+                secured.sendall(request)
+                received = b""
+                while len(received) < 16384:
+                    chunk = secured.recv(4096)
+                    if not chunk:
+                        break
+                    received += chunk
+    except (OSError, ValueError):
+        return None
+    return received.decode("utf-8", "replace")
+
+
+def trace_value(text: str | None) -> str:
+    """Значение строки warp= из ответа проверочной страницы: on, plus, off или ''."""
+    for line in (text or "").splitlines():
+        if line.startswith("warp="):
+            return line[len("warp="):].strip()
+    return ""
+
+
+def read_trace(cfg: Config) -> str:
+    """Что проверочная страница Cloudflare говорит о запросе через туннель."""
+    for host in cfg.trace_hosts:
+        value = trace_value(fetch_trace(cfg.interface, host, cfg.trace_timeout))
+        if value:
+            return value
+    return ""
+
+
+def count_answers(cfg: Config, interface: str | None) -> int:
+    """Сколько проверочных адресов ответило: через интерфейс или напрямую."""
+    with ThreadPoolExecutor(max_workers=len(cfg.targets)) as pool:
+        answers = list(
+            pool.map(lambda target: tcp_connect(interface, target[0], target[1], cfg.probe_timeout), cfg.targets)
+        )
+    return sum(1 for answer in answers if answer)
+
+
+def current_trace(cfg: Config, state: dict | None, now: int) -> str:
+    """Ответ проверочной страницы: свежий либо недавний, если он был хорошим.
+
+    Страницу незачем спрашивать при каждой проверке: мёртвый туннель сразу
+    видят проверочные адреса, а её дело - заметить, что запросы идут мимо WARP.
+    """
+    saved = state.get("trace") if isinstance(state, dict) else None
+    if (
+        cfg.trace_interval > 0
+        and isinstance(saved, dict)
+        and saved.get("value") in ("on", "plus")
+        and 0 <= now - int(saved.get("at") or 0) < cfg.trace_interval
+    ):
+        return str(saved["value"])
+    value = read_trace(cfg)
+    if isinstance(state, dict):
+        state["trace"] = {"value": value, "at": now}
+    return value
+
+
+def check_health(cfg: Config, now: int, state: dict | None = None) -> dict:
+    """Выполнить все проверки туннеля. Ключ ok - исправен ли он; reason - что не так.
+
+    Проверочную страницу спрашивают последней и только когда остальное в
+    порядке: при мёртвом туннеле её тайм-ауты лишь затянули бы переключение.
+    """
+    age = handshake_age(cfg, now)
+    reached = count_answers(cfg, cfg.interface)
+    alive = age is not None and age <= cfg.handshake_max_age and reached >= cfg.quorum
+    trace = current_trace(cfg, state, now) if alive else ""
+    if not alive and isinstance(state, dict):
+        state["trace"] = {"value": "", "at": 0}
+    checks = {
+        "handshake_age": age,
+        "trace": trace,
+        "trace_asked": alive,
+        "reached": reached,
+        "total": len(cfg.targets),
+        "uplink": None,
+        "ok": False,
+        "reason": "",
+    }
+    if age is None:
+        checks["reason"] = "рукопожатия с Cloudflare ещё не было"
+    elif age > cfg.handshake_max_age:
+        checks["reason"] = f"последнее рукопожатие с Cloudflare было {format_age(age)} назад"
+    elif reached < cfg.quorum:
+        checks["reason"] = (
+            f"через WARP отвечают {reached} из {len(cfg.targets)} проверочных адресов вне сети Cloudflare"
+        )
+    elif trace not in ("on", "plus"):
+        checks["reason"] = (
+            f"проверочная страница Cloudflare отвечает warp={trace}: запрос идёт не через WARP"
+            if trace
+            else "проверочная страница Cloudflare через туннель не отвечает"
+        )
+    else:
+        checks["ok"] = True
+    if not checks["ok"]:
+        # Те же адреса напрямую: отличить отказ WARP от потери связи сервером.
+        checks["uplink"] = count_answers(cfg, None) >= cfg.quorum
+    return checks
+
+
+# --- Сообщения ---
+
+
+def server_note(cfg: Config) -> str:
+    return f" Сервер: {cfg.server_label}." if cfg.server_label else ""
+
+
+def fallback_message(cfg: Config, reason: str, recover_seconds: int, started: bool) -> str:
+    head = "выход через WARP отключён" if started else "выход через WARP не включился"
+    return (
+        f"AWG {cfg.node}: {head}. Причина: {reason}. Зарубежный трафик выходит с собственного "
+        f"адреса сервера. Выход через WARP вернётся сам, когда туннель будет исправен "
+        f"{format_age(recover_seconds)} подряд.{server_note(cfg)}"
+    )
+
+
+def recovery_message(cfg: Config, lasted: int) -> str:
+    return (
+        f"AWG {cfg.node}: выход через WARP восстановлен. Перерыв длился {format_age(lasted)}: "
+        f"всё это время зарубежный трафик выходил с собственного адреса сервера.{server_note(cfg)}"
+    )
+
+
+def setup_message(cfg: Config, problem: str) -> str:
+    return (
+        f"AWG {cfg.node}: выход через WARP не работает: {problem}. Зарубежный трафик выходит с "
+        f"собственного адреса сервера. Исправить: kalimera-deploy --resume на ENTRY.{server_note(cfg)}"
+    )
+
+
+def queue_notice(state: dict, text: str, now: int) -> None:
+    state["notices"] = (state["notices"] + [{"text": text, "at": now}])[-NOTICES_KEPT:]
+
+
+def send_notices(cfg: Config, state: dict, now: int) -> None:
+    """Отправить накопленные сообщения; неотправленные остаются до следующей проверки.
+
+    Код возврата 3 - Telegram на сервере не настроен: это не ошибка, повторять нечего.
+    """
+    if not cfg.notify_command:
+        state["notices"] = []
+        return
+    kept: list[dict] = []
+    for notice in state["notices"]:
+        if now - int(notice.get("at") or 0) > NOTICE_KEEP_SECONDS:
+            continue
+        # После первой неудачи остальные сообщения ждут следующей проверки: на
+        # всю проверку у службы полторы минуты.
+        if kept or run(cfg.notify_command + [str(notice["text"])], timeout=45).returncode not in (0, 3):
+            kept.append(notice)
+    state["notices"] = kept
+
+
+# --- Переключение ---
+
+
+def enter_direct(cfg: Config, state: dict, mode: str, reason: str, now: int) -> None:
+    """Перевести трафик на собственный адрес сервера и записать, почему."""
+    previous = state["mode"]
+    lasted = now - int(state["since"])
+    if remove_rules(switch_priorities(cfg)):
+        flush_connections(cfg)
+    state.update({"mode": mode, "since": now, "reason": reason, "healthy_since": None})
+    if previous != mode:
+        record_event(cfg, now, mode, reason, lasted)
+
+
+def fall_back(cfg: Config, state: dict, reason: str, now: int) -> None:
+    """Отказ WARP: трафик идёт напрямую, срок возврата растёт при повторных отказах."""
+    started = state["mode"] == "warp"
+    last = state.get("last_fallback")
+    if last is not None and now - int(last) <= PENALTY_WINDOW_SECONDS:
+        state["recover_seconds"] = min(cfg.recover_max_seconds, int(state["recover_seconds"]) * 2)
+    state["last_fallback"] = now
+    enter_direct(cfg, state, "direct", reason, now)
+    message = fallback_message(cfg, reason, int(state["recover_seconds"]), started)
+    log(message)
+    # О туннеле, который не настраивается, уже ушло отдельное сообщение с этой причиной.
+    if state.get("notified") != reason:
+        queue_notice(state, message, now)
+
+
+def switch_on(cfg: Config, state: dict, now: int) -> bool:
+    """Направить трафик через WARP. False, если правила не создались."""
+    ready, _changed = ensure_rules(switch_rules(cfg))
+    if not ready:
+        remove_rules(switch_priorities(cfg))
+        return False
+    previous = state["mode"]
+    lasted = now - int(state["since"])
+    flush_connections(cfg)
+    state.update({"mode": "warp", "since": now, "reason": "", "fail": 0})
+    if previous == "direct":
+        record_event(cfg, now, "warp", "туннель снова исправен", lasted)
+        message = recovery_message(cfg, lasted)
+        log(message)
+        queue_notice(state, message, now)
+    else:
+        record_event(cfg, now, "warp", "туннель исправен", None)
+        log("зарубежный трафик направлен через WARP")
+    return True
+
+
+def rotate_endpoint(cfg: Config, profile: dict, state: dict, age: int | None) -> None:
+    """Пока трафик идёт напрямую, а рукопожатия нет, пробовать другой порт Cloudflare.
+
+    Один шаг раз в несколько проверок: рукопожатию нужно время. Порт, на котором
+    туннель заработал, остаётся до перезагрузки сервера.
+    """
+    endpoint = state["endpoint"]
+    if age is not None and age <= cfg.handshake_max_age:
+        endpoint["stale_ticks"] = 0
+        return
+    endpoint["stale_ticks"] = int(endpoint["stale_ticks"]) + 1
+    if endpoint["stale_ticks"] < cfg.endpoint_rotate_ticks:
+        return
+    ports = endpoint_ports(cfg, profile)
+    address = endpoint_address(cfg, profile, state)
+    endpoint["stale_ticks"] = 0
+    if len(ports) < 2 or not address:
+        return
+    endpoint["index"] = (int(endpoint["index"]) + 1) % len(ports)
+    port = ports[endpoint["index"]]
+    changed = run(
+        ["wg", "set", cfg.interface, "peer", profile["public_key"], "endpoint", f"{address}:{port}"]
+    )
+    if changed.returncode == 0:
+        log(f"рукопожатия с Cloudflare нет: туннель WARP переведён на порт {port}")
+
+
+def reported_problem(cfg: Config, state: dict) -> str:
+    """О какой причине уже сообщено. Отметка в /var/lib переживает перезагрузку."""
+    try:
+        return cfg.reported_file.read_text(encoding="utf-8").strip()
+    except OSError:
+        return str(state.get("notified") or "")
+
+
+def remember_problem(cfg: Config, state: dict, problem: str) -> None:
+    state["notified"] = problem
+    try:
+        if problem:
+            cfg.data_dir.mkdir(mode=0o755, parents=True, exist_ok=True)
+            atomic_write(cfg.reported_file, problem + "\n")
+        else:
+            cfg.reported_file.unlink(missing_ok=True)
+    except OSError as error:
+        log(f"отметка о сообщении не записана: {error}")
+
+
+def report_setup_problem(cfg: Config, state: dict, problem: str, now: int) -> None:
+    """Сообщить один раз, что WARP не настраивается; повтор - только о новой причине."""
+    known = reported_problem(cfg, state)
+    if known == problem:
+        # Отметка в состоянии нужна fall_back: о той же причине он не сообщает снова.
+        state["notified"] = problem
+        return
+    remember_problem(cfg, state, problem)
+    message = setup_message(cfg, problem)
+    log(message)
+    queue_notice(state, message, now)
+
+
+def tick(cfg: Config, now: int | None = None) -> dict:
+    now = int(time.time()) if now is None else now
+    state = read_state(cfg, now)
+    state["checked"] = now
+    last = state.get("last_fallback")
+    if last is not None and now - int(last) >= PENALTY_RESET_SECONDS:
+        state["recover_seconds"] = cfg.recover_seconds
+
+    profile, problem = read_profile(cfg)
+    if profile is None:
+        # Без регистрации туннеля нет: остаётся только прямой выход.
+        if state["mode"] != "unregistered":
+            enter_direct(cfg, state, "unregistered", problem, now)
+        state.update({"reason": problem, "problem": problem, "checks": {}})
+        report_setup_problem(cfg, state, problem, now)
+        send_notices(cfg, state, now)
+        write_state(cfg, state)
+        return state
+
+    problem = ensure_tunnel(cfg, profile, state)
+    state["problem"] = problem
+    if problem:
+        checks = {"ok": False, "reason": problem, "uplink": True}
+        report_setup_problem(cfg, state, problem, now)
+    else:
+        remember_problem(cfg, state, "")
+        checks = check_health(cfg, now, state)
+    state["checks"] = checks
+
+    if checks["ok"]:
+        state["fail"] = 0
+        if state["healthy_since"] is None:
+            state["healthy_since"] = now
+    else:
+        state["healthy_since"] = None
+        # Сервер сам без связи: отказ WARP отсюда не определить, счёт не растёт.
+        if checks.get("uplink") is not False:
+            state["fail"] = int(state["fail"]) + 1
+
+    if operator_off(cfg):
+        if state["mode"] != "off":
+            enter_direct(cfg, state, "off", "выключен командой exit-warp off", now)
+            log("выход через WARP выключен оператором: зарубежный трафик выходит напрямую")
+        state["fail"] = 0
+    else:
+        if state["mode"] in ("off", "unregistered"):
+            # Оператор вернул автоматику или регистрация появилась: как после запуска.
+            cause = (
+                "включён командой exit-warp on"
+                if state["mode"] == "off"
+                else "сервер зарегистрирован в WARP"
+            )
+            record_event(cfg, now, "starting", cause, now - int(state["since"]))
+            state.update({"mode": "starting", "since": now, "reason": "", "fail": 0})
+            state["healthy_since"] = now if checks["ok"] else None
+        if state["mode"] == "warp":
+            if state["fail"] >= cfg.fail_threshold:
+                fall_back(cfg, state, checks["reason"], now)
+            else:
+                # Правила могли пропасть, например при перезапуске сетевой службы.
+                ready, changed = ensure_rules(switch_rules(cfg))
+                if changed and ready:
+                    flush_connections(cfg)
+                    log("переключаемые правила маршрутизации WARP восстановлены")
+        else:
+            wait = int(state["recover_seconds"]) if state["mode"] == "direct" else cfg.start_seconds
+            healthy_for = now - int(state["healthy_since"]) if state["healthy_since"] is not None else -1
+            if checks["ok"] and healthy_for >= wait:
+                if not switch_on(cfg, state, now):
+                    state["problem"] = "переключаемые правила маршрутизации WARP не создаются"
+            elif state["mode"] == "starting" and state["fail"] >= cfg.fail_threshold:
+                fall_back(cfg, state, checks["reason"], now)
+
+    if state["mode"] != "warp":
+        # Вне режима WARP переключаемых правил быть не должно ни при каких сбоях.
+        remove_rules(switch_priorities(cfg))
+        if not problem:
+            rotate_endpoint(cfg, profile, state, checks.get("handshake_age"))
+    send_notices(cfg, state, now)
+    write_state(cfg, state)
+    return state
+
+
+# --- Вывод ---
+
+
+def format_age(seconds: int) -> str:
+    seconds = max(0, int(seconds))
+    if seconds < 90:
+        return f"{seconds} с"
+    if seconds < 5400:
+        return f"{seconds // 60} мин"
+    if seconds < 172800:
+        return f"{seconds // 3600} ч"
+    return f"{seconds // 86400} дн"
+
+
+def format_time(stamp: int) -> str:
+    return time.strftime("%m-%d %H:%M UTC", time.gmtime(int(stamp)))
+
+
+def is_stale(state: dict, now: int) -> bool:
+    """Сторож не работает: проверки не было совсем или она была слишком давно."""
+    return state.get("checked") is None or now - int(state["checked"]) > STALE_SECONDS
+
+
+def stale_text(state: dict) -> str:
+    return (
+        "сторож WARP ещё не выполнял проверку"
+        if state.get("checked") is None
+        else "сторож WARP не выполнял проверку последние три минуты и дольше"
+    )
+
+
+def exit_text(state: dict) -> tuple[str, str]:
+    """Состояние и одна фраза о том, как трафик выходит в интернет."""
+    mode = state["mode"]
+    if mode == "warp":
+        return "OK", "через WARP"
+    if mode == "off":
+        return "INFO", "напрямую, WARP выключен командой exit-warp off"
+    if mode == "starting":
+        return "INFO", "напрямую, WARP включается после запуска"
+    if mode == "unregistered":
+        return "WARN", "напрямую, сервер не зарегистрирован в WARP"
+    return "WARN", "напрямую, WARP не отвечает"
+
+
+def check_rows(cfg: Config, state: dict) -> list[tuple[str, str, str]]:
+    """Результаты последней проверки: метка, значение, состояние."""
+    checks = state.get("checks") or {}
+    if state.get("problem"):
+        return [("Туннель", str(state["problem"]), "FAIL")]
+    if "handshake_age" not in checks:
+        return []
+    age = checks["handshake_age"]
+    trace = checks.get("trace") or ""
+    reached, total = int(checks.get("reached") or 0), int(checks.get("total") or len(cfg.targets))
+    rows = [
+        (
+            "Рукопожатие",
+            "ещё не было" if age is None else f"{format_age(age)} назад",
+            "OK" if age is not None and age <= cfg.handshake_max_age else "FAIL",
+        ),
+        (
+            "Адреса вне Cloudflare",
+            f"через WARP отвечают {reached} из {total}, нужно {cfg.quorum}",
+            "OK" if reached >= cfg.quorum else "FAIL",
+        ),
+    ]
+    if checks.get("trace_asked", True):
+        rows.append((
+            "Страница Cloudflare",
+            f"warp={trace}" if trace else "не отвечает через туннель",
+            "OK" if trace in ("on", "plus") else "FAIL",
+        ))
+    else:
+        # Страницу спрашивают последней и только у туннеля, прошедшего остальное.
+        rows.append(("Страница Cloudflare", "не запрашивалась: туннель не прошёл проверки выше", "INFO"))
+    if checks.get("uplink") is not None:
+        rows.append((
+            "Связь сервера",
+            "напрямую те же адреса отвечают" if checks["uplink"] else "напрямую те же адреса не отвечают: сервер без связи",
+            "OK" if checks["uplink"] else "FAIL",
+        ))
+    return rows
+
+
+def state_rows(cfg: Config, state: dict, now: int) -> list[tuple[str, str, str]]:
+    level, text = exit_text(state)
+    mode = state["mode"]
+    rows = [("Выход в интернет", f"{text} · {format_age(now - int(state['since']))}", level)]
+    if mode in ("direct", "unregistered") and state.get("reason"):
+        rows.append(("Причина", str(state["reason"]), "WARN"))
+    if mode == "direct":
+        wait = int(state["recover_seconds"])
+        since = state.get("healthy_since")
+        progress = f"исправен {format_age(now - int(since))}" if since is not None else "сейчас не исправен"
+        rows.append(("Возврат на WARP", f"сам, когда туннель исправен {format_age(wait)} подряд; {progress}", ""))
+    elif mode == "starting":
+        rows.append(("Включение", f"когда туннель исправен {format_age(cfg.start_seconds)} подряд", ""))
+    elif mode == "off":
+        rows.append(("Включить", "exit-warp on", ""))
+    elif mode == "unregistered":
+        rows.append(("Регистрация", "повторяется при каждом kalimera-deploy --resume на ENTRY", ""))
+    if mode == "warp" and int(state.get("fail") or 0) > 0:
+        rows.append((
+            "Неудачных проверок",
+            f"{state['fail']} подряд из {cfg.fail_threshold} до перехода на прямой выход",
+            "WARN",
+        ))
+    rows.append((
+        "Что идёт через WARP",
+        "трафик клиентов каскада" + (" и запросы резолвера EXIT" if cfg.resolver_user else "")
+        + "; трафик самого сервера - всегда напрямую",
+        "",
+    ))
+    if is_stale(state, now):
+        rows.append(("Сторож", f"{stale_text(state)}: sudo systemctl status kalimera-exit-warp.timer", "FAIL"))
+    else:
+        rows.append(("Последняя проверка", f"{format_age(now - int(state['checked']))} назад", ""))
+    return rows
+
+
+EVENT_TITLES = {
+    "warp": "через WARP",
+    "direct": "напрямую",
+    "off": "напрямую, выключен оператором",
+    "starting": "напрямую, WARP включается",
+    "unregistered": "напрямую, нет регистрации",
+}
+
+
+def event_rows(cfg: Config, now: int, count: int = 5) -> list[list[str]]:
+    rows = []
+    for event in reversed(read_events(cfg)[-count:]):
+        lasted = event.get("lasted")
+        rows.append([
+            format_time(int(event.get("at") or 0)),
+            f"{format_age(now - int(event.get('at') or 0))} назад",
+            EVENT_TITLES.get(str(event.get("to")), str(event.get("to"))),
+            str(event.get("reason") or ""),
+            f"прежнее состояние длилось {format_age(int(lasted))}" if lasted is not None else "",
+        ])
+    return rows
+
+
+def status_lines(cfg: Config, state: dict, now: int) -> list[str]:
+    """exit-warp status без оформления: в файл, по конвейеру и другим программам."""
+    lines = [f"{label}: {value}" for label, value, _status in state_rows(cfg, state, now)]
+    lines += [f"Проверка, {label[:1].lower()}{label[1:]}: {value}" for label, value, _status in check_rows(cfg, state)]
+    for moment, ago, target, reason, lasted in event_rows(cfg, now):
+        tail = f"; {lasted}" if lasted else ""
+        lines.append(f"Переключение {moment} ({ago}): {target}; {reason}{tail}")
+    return lines
+
+
+def report_row(cfg: Config, state: dict, now: int) -> tuple[str, str, str, str]:
+    """Строка для cascade-check: состояние, проверка, значение, рекомендация."""
+    label = "выход в интернет: "
+    if is_stale(state, now):
+        return (
+            "WARN", label + "состояние неизвестно", stale_text(state),
+            "на этом сервере: sudo systemctl status kalimera-exit-warp.timer",
+        )
+    level, text = exit_text(state)
+    mode = state["mode"]
+    since = f"с {format_time(int(state['since']))}"
+    if mode == "warp":
+        return level, label + text, f"без перерыва {format_age(now - int(state['since']))}", ""
+    if mode == "off":
+        return level, label + text, since, "включить на этом сервере: exit-warp on"
+    if mode == "starting":
+        return level, label + text, since, ""
+    hint = (
+        "повторить регистрацию: kalimera-deploy --resume на ENTRY"
+        if mode == "unregistered"
+        else "вернётся само; состояние на этом сервере: exit-warp status"
+    )
+    reason = f": {state['reason']}" if state.get("reason") else ""
+    return level, label + text, since + reason, hint
+
+
+def status_screen(cfg: Config, state: dict, now: int, ui: KalimeraUi) -> list[str]:
+    """exit-warp status для терминала: разделы и итог внизу."""
+    out = ui.header("выход через WARP", cfg.node)
+    out += ui.section("СОСТОЯНИЕ") + ui.rows(state_rows(cfg, state, now), label_width=22)
+    checks = check_rows(cfg, state)
+    if checks:
+        out += ui.section("ПРОВЕРКИ") + ui.rows(checks, label_width=22)
+    events = event_rows(cfg, now)
+    if events:
+        out += ui.section("ПОСЛЕДНИЕ ПЕРЕКЛЮЧЕНИЯ")
+        out += ui.table(
+            ["Когда", "Давно ли", "Выход", "Причина"],
+            [[moment, ago, target, reason] for moment, ago, target, reason, _lasted in events],
+        )
+    level, label, value, hint = report_row(cfg, state, now)
+    box: list = [value] if value else []
+    if hint:
+        box.append((f"→ {hint}", "WARN" if level == "WARN" else ""))
+    return out + [""] + ui.box(level, f"exit-warp: {label}", box)
+
+
+# --- Команды ---
+
+
+def command_status(cfg: Config, args: argparse.Namespace) -> int:
+    now = int(time.time())
+    state = read_state(cfg, now)
+    if args.json:
+        print(json.dumps({"operator": "off" if operator_off(cfg) else "auto", "state": state}, ensure_ascii=False))
+    elif args.report:
+        print("\x1f".join(report_row(cfg, state, now)))
+    else:
+        ui = KalimeraUi()
+        # Разделы и итоговая рамка - только в терминале. В файл, по конвейеру и
+        # другим программам уходит простой текст.
+        if ui.fancy:
+            ui.out(status_screen(cfg, state, now, ui))
+        else:
+            print("\n".join(status_lines(cfg, state, now)))
+    return 0
+
+
+def command_check(cfg: Config) -> int:
+    """Выполнить все проверки сейчас и напечатать каждую; состояние не меняется."""
+    profile, problem = read_profile(cfg)
+    if profile is None:
+        print(f"Проверять нечего: {problem}.")
+        return 1
+    if not interface_exists(cfg):
+        print(f"Проверять нечего: интерфейса {cfg.interface} нет. Его создаёт очередная проверка сторожа.")
+        return 1
+    now = int(time.time())
+    checks = check_health(cfg, now)
+    rows = check_rows(cfg, {"checks": checks, "problem": ""})
+    verdict = "туннель WARP исправен" if checks["ok"] else f"туннель WARP неисправен: {checks['reason']}"
+    ui = KalimeraUi()
+    if ui.fancy:
+        ui.out(
+            ui.header("проверка туннеля WARP", cfg.node)
+            + ui.section("ПРОВЕРКИ")
+            + ui.rows(rows, label_width=22)
+            + [""]
+            + ui.box("OK" if checks["ok"] else "FAIL", f"exit-warp: {verdict}")
+        )
+    else:
+        for label, value, status in rows:
+            print(f"{'OK' if status == 'OK' else 'FAIL'}\t{label}: {value}")
+        print(verdict[:1].upper() + verdict[1:] + ".")
+    return 0 if checks["ok"] else 1
+
+
+def command_operator(cfg: Config, off: bool) -> int:
+    write_operator(cfg, off)
+    state = tick(cfg)
+    if off:
+        print(
+            "Выход через WARP выключен: зарубежный трафик выходит с собственного адреса "
+            "сервера, пока не выполнена команда exit-warp on."
+        )
+    elif state["mode"] == "warp":
+        print("Выход через WARP включён: зарубежный трафик идёт через WARP.")
+    else:
+        print(
+            "Автоматика включена: трафик перейдёт на WARP, когда туннель будет исправен "
+            f"{format_age(cfg.start_seconds)} подряд. Состояние: exit-warp status."
+        )
+    return 0
+
+
+def command_down(cfg: Config) -> int:
+    tear_down(cfg)
+    flush_connections(cfg)
+    (cfg.state_dir / "state.json").unlink(missing_ok=True)
+    return 0
+
+
+def main(argv: list[str] | None = None, config_path: Path = CONFIG_PATH) -> int:
+    # Путь к настройкам задаётся только в коде (тестами), а не командной строкой:
+    # программу без пароля вызывает ограниченный администратор, а из настроек
+    # берутся интерфейс, таблица маршрутов и команда уведомления, которые
+    # использует root.
+    parser = argparse.ArgumentParser(
+        prog="exit-warp",
+        description="Выход в интернет через Cloudflare WARP на этом EXIT.",
+        allow_abbrev=False,
+    )
+    commands = parser.add_subparsers(dest="command")
+    commands.add_parser("tick", help=argparse.SUPPRESS)
+    commands.add_parser("down", help=argparse.SUPPRESS)
+    status = commands.add_parser("status", help="как трафик выходит в интернет и почему")
+    status.add_argument("--json", action="store_true", help=argparse.SUPPRESS)
+    status.add_argument("--report", action="store_true", help=argparse.SUPPRESS)
+    commands.add_parser("check", help="выполнить все проверки туннеля сейчас")
+    commands.add_parser("on", help="вернуть автоматический выход через WARP")
+    commands.add_parser("off", help="выходить напрямую, пока не выполнена команда on")
+    args = parser.parse_args(argv)
+    if args.command is None:
+        args = parser.parse_args(["status"])
+    try:
+        cfg = load_config(config_path)
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        print(f"Настройки сторожа WARP не читаются: {error}", file=sys.stderr)
+        return 2
+    if args.command == "status":
+        return command_status(cfg, args)
+    if os.geteuid() != 0:
+        print("Команда меняет маршрутизацию и требует прав root.", file=sys.stderr)
+        return 2
+    if args.command == "check":
+        return command_check(cfg)
+    cfg.state_dir.mkdir(mode=0o755, parents=True, exist_ok=True)
+    with open(cfg.state_dir / "lock", "w", encoding="utf-8") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | (fcntl.LOCK_NB if args.command == "tick" else 0))
+        except OSError:
+            return 0
+        if args.command == "tick":
+            tick(cfg)
+            return 0
+        if args.command == "down":
+            return command_down(cfg)
+        return command_operator(cfg, args.command == "off")
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

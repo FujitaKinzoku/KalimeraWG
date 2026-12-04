@@ -74,6 +74,8 @@ CONFIG = {
     "fallback_transport": {{ 'True' if (transit_tls_enabled | default(false) | bool) else 'False' }},
     "telegram": {{ 'True' if (awg_telegram_monitor_enabled | default(false) | bool) else 'False' }},
     "front_site": {{ 'True' if (terminal_summary_front_site | default(false) | bool) else 'False' }},
+    "exit_warp": {{ 'True' if (exit_warp_enabled | default(false) | bool) else 'False' }},
+    "reverse_probe": {{ 'True' if (exit_reverse_probe_enabled | default(false) | bool) else 'False' }},
 }
 
 # >>> kalimera-ui: общий блок оформления вывода программ KalimeraWG.
@@ -633,6 +635,52 @@ def exit_paths() -> dict | None:
         return None
 
 
+def exit_warp_row() -> tuple[str, str, str] | None:
+    """Как зарубежный трафик выходит в интернет: только EXIT с выходом через WARP.
+
+    Строку собирает сторож WARP: та же, что получает cascade-check.
+    """
+    if ROLE != "exit" or not CONFIG["exit_warp"]:
+        return None
+    result = run(["/usr/local/sbin/exit-warp", "status", "--report"], timeout=6)
+    if result is None or result.returncode != 0 or not result.stdout.strip():
+        return "Выход в интернет", "сторож WARP не сообщил состояние; подробно: exit-warp status", "WARN"
+    fields = (result.stdout.strip().splitlines()[0].split("\x1f") + ["", ""])[:3]
+    level = fields[0] if fields[0] in LEVELS else "INFO"
+    text = fields[1].removeprefix("выход в интернет: ")
+    if fields[2]:
+        # «напрямую, WARP не отвечает с 12-04 10:15 UTC: причина» читается одной фразой.
+        text += (" " if fields[2].startswith("с ") else " · ") + fields[2]
+    return "Выход в интернет", text, level
+
+
+def reverse_probe_row() -> tuple[str, str, str] | None:
+    """Обратная проверка на EXIT: строка есть, только пока ENTRY не слышен.
+
+    Пока ENTRY слышен, запросы не отправляются и показывать нечего. Строку
+    собирает сама программа: та же, что получает cascade-check.
+    """
+    if ROLE != "exit" or not CONFIG["reverse_probe"]:
+        return None
+    result = run(["/usr/local/sbin/reverse-probe", "status", "--json"], timeout=6)
+    if result is None or result.returncode != 0:
+        return None
+    try:
+        silent = json.loads(result.stdout).get("silent") is True
+    except (ValueError, AttributeError):
+        return None
+    if not silent:
+        return None
+    result = run(["/usr/local/sbin/reverse-probe", "status", "--report"], timeout=6)
+    if result is None or result.returncode != 0 or not result.stdout.strip():
+        return None
+    fields = (result.stdout.strip().splitlines()[0].split("\x1f") + ["", ""])[:3]
+    text = fields[1].removeprefix("обратная проверка: ")
+    if fields[2]:
+        text += " · " + fields[2]
+    return "Обратная проверка", text + "; подробно: reverse-probe status", "INFO"
+
+
 def path_state(state: dict, name: str) -> tuple[str, str]:
     """Состояние одного пути до EXIT словами переключателя путей."""
     entry = state["paths"].get(name) or {}
@@ -714,11 +762,18 @@ def cascade_rows(in_boot_grace: bool) -> list[tuple[str, str, str]]:
         return rows
     position = "резервный" if CONFIG["exit_position"] == "standby" else "основной"
     level, text = transit_state(in_boot_grace)
-    return [
+    rows = [
         ("EXIT · этот сервер", f"{position} · {uptime}", "OK"),
         ("Канал ENTRY–EXIT", f"от {CONFIG['entry_host']} · {CONFIG['transit_engine']}; {text}", level),
-        ("SSH ENTRY", f"{CONFIG['entry_user']}@{CONFIG['entry_host']}:{CONFIG['entry_ssh_port']}", "INFO"),
     ]
+    warp = exit_warp_row()
+    if warp is not None:
+        rows.append(warp)
+    reverse = reverse_probe_row()
+    if reverse is not None:
+        rows.append(reverse)
+    rows.append(("SSH ENTRY", f"{CONFIG['entry_user']}@{CONFIG['entry_host']}:{CONFIG['entry_ssh_port']}", "INFO"))
+    return rows
 
 
 def client_rows() -> list[tuple[str, str, str]]:
@@ -750,8 +805,11 @@ def route_rows() -> list[tuple[str, str, str]]:
     transit_mtu = interface_mtu(local_transit) or saved_mtu.get("transit_mtu")
     mtu = [f"внешний PMTU {format_mtu(saved_mtu.get('shared_outer_pmtu'))}", f"туннель {format_mtu(transit_mtu)}"]
     if ROLE != "entry":
+        transit = "ENTRY → EXIT → Интернет"
+        if CONFIG["exit_warp"]:
+            transit = "ENTRY → EXIT → Cloudflare WARP → Интернет; пока WARP неисправен - напрямую с EXIT"
         return [
-            ("Транзит", "ENTRY → EXIT → Интернет", "INFO"),
+            ("Транзит", transit, "INFO"),
             ("RU-трафик и DNS", "управляются и проверяются на ENTRY", "INFO"),
             ("MTU", " · ".join(mtu), "OK" if transit_mtu else "WARN"),
         ]
@@ -884,6 +942,8 @@ def command_catalogue() -> list[tuple[str, list[tuple[str, str]]]]:
     proxy = entry and CONFIG["proxy_configured"]
     has_front = entry and CONFIG["front_present"]
     fallback = CONFIG["fallback_transport"]
+    warp = CONFIG["exit_warp"]
+    reverse = CONFIG["reverse_probe"]
     sections: list[tuple[str, list[tuple[str, str, bool]]]] = [
         ("СОСТОЯНИЕ И ПРОВЕРКА", [
             ("kalimera", "сводный экран: серверы, пути, защита и итог самодиагностики", True),
@@ -916,6 +976,13 @@ def command_catalogue() -> list[tuple[str, list[tuple[str, str]]]]:
             ("exit-path transport-drill", "учебный переход туннеля на запасной транспорт", standby and fallback),
             ("exit-path retest", "проверить прямой транспорт пути, идущего запасным", standby and fallback),
             ("transport-guard status", "какой транспорт туннеля открыт на этом EXIT", exit_ and fallback),
+            ("reverse-probe status", "обратная проверка: слышен ли ENTRY и что ему отправлено", exit_ and reverse),
+        ]),
+        ("ВЫХОД ЧЕРЕЗ WARP", [
+            ("exit-warp status", "как трафик выходит в интернет: через WARP или напрямую, и почему", exit_ and warp),
+            ("exit-warp check", "выполнить все проверки туннеля WARP сейчас", exit_ and warp),
+            ("exit-warp off", "выходить напрямую, пока не выполнена команда exit-warp on", exit_ and warp),
+            ("exit-warp on", "вернуть автоматический выход через WARP", exit_ and warp),
         ]),
         ("VPN-КЛИЕНТЫ", [
             ("vpn-user list", "пользователи, профили и последний handshake", entry),
@@ -972,10 +1039,12 @@ def command_catalogue() -> list[tuple[str, list[tuple[str, str]]]]:
             ("--replace-exit", "заменить основной EXIT новым сервером (пароль sudo)", standby),
             ("--enable-cold-standby | --disable-…", "холодный резерв: туннель запасного пути закрыт", standby),
             ("--enable-loss-switch | --disable-…", "уход с пути, который теряет пакеты", standby),
+            ("--enable-reverse-probe | --disable-…", "обратная проверка: запросы EXIT к ENTRY", standby),
             ("--enable-fallback-transport | --disable-…", "запасной транспорт туннеля внутри TLS", entry),
             ("--enable-size-masking | --disable-…", "маскировка размеров пакетов", entry),
             ("--enable-dns-signature | --disable-…", "первый пакет в форме ответа DNS", entry),
             ("--enable-dns-via-exit | --disable-…", "зарубежный DNS через резолвер EXIT", entry),
+            ("--enable-exit-warp | --disable-…", "выход EXIT в интернет через Cloudflare WARP", entry),
             ("--enable-ru-proxy | --disable-…", "российский SOCKS5-прокси", entry),
             ("--enable-telegram | --disable-…", "уведомления и сводка в Telegram", entry),
         ]),

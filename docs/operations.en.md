@@ -49,6 +49,8 @@ The cascade can be left alone for months. What happens without a human:
 | Reboot after an update | once a week | ENTRY reboots FRONT, the EXIT servers and itself one at a time and checks the cascade after each |
 | Path to EXIT | every 10 seconds | the path selector on ENTRY: moving to the standby EXIT and back, the fallback transport, a new source port, the cause of a failure ([standby-exit.md](standby-exit.md), in Russian) |
 | Standby EXIT | a heartbeat every 3-9 minutes, a tunnel check every 2-6 hours | cold standby: the delays are random, the tunnel opens by itself when the working path fails |
+| Exit through WARP | every 10 seconds, when enabled (`kalimera-deploy --resume --enable-exit-warp`) | the watchdog on every EXIT: while WARP is down, foreign traffic leaves directly from the server's own address and returns to WARP by itself; a Telegram message on every switch ([exit-warp.md](exit-warp.md), in Russian) |
+| Reverse probe | every 30 seconds on EXIT and every 10 seconds on ENTRY, when enabled (`kalimera-deploy --resume --enable-reverse-probe`) | an EXIT that cannot hear ENTRY sends it short requests; the path selector counts them and records in the path failure whether they arrived and whether the answers got back. Routing is not changed. On EXIT: `reverse-probe status` ([reverse-probe.md](reverse-probe.md), in Russian) |
 | Disk swap | at deploy and at every boot | switched off when the server has enough memory |
 | Local faults | every 5 minutes | `self-heal`: the action for the exact check that failed |
 | FRONT certificate | when due | certbot, saved into the encrypted bundle |

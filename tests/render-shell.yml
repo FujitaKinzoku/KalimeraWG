@@ -789,6 +789,102 @@
           ansible.builtin.set_fact:
             transit_tls_enabled: false
 
+        # Выход через WARP: ветви шаблонов EXIT со сторожем WARP. В примерном
+        # inventory функция выключена, поэтому они формируются отдельно.
+        - name: Включение выхода через WARP для проверки шаблонов EXIT
+          ansible.builtin.set_fact:
+            exit_warp_enabled: true
+
+        - name: Формирование программ EXIT с выходом через WARP
+          ansible.builtin.template:
+            src: "{{ playbook_dir }}/../{{ item.src }}"
+            dest: "{{ rendered_shell_root }}/{{ item.dest }}"
+            mode: "0700"
+          loop:
+            - src: roles/health/templates/awg-health.sh.j2
+              dest: awg-health-exit-warp
+            - src: roles/health/templates/awg-self-heal.sh.j2
+              dest: self-heal-exit-warp
+            - src: roles/operations/templates/server-audit.sh.j2
+              dest: server-audit-exit-warp
+            - src: roles/operations/templates/awg-managed-integrity.sh.j2
+              dest: awg-managed-integrity-exit-warp
+            - src: roles/cascade_check/templates/kalimera-report.sh.j2
+              dest: kalimera-report-exit-warp
+            - src: roles/terminal/templates/kalimera-status.py.j2
+              dest: kalimera-status-exit-warp
+
+        - name: Проверка ветвей выхода через WARP в сформированных программах
+          ansible.builtin.shell: |
+            set -Eeuo pipefail
+            grep -Fxq "check 'таймер сторожа WARP' exit_warp_timer_ready" {{ rendered_shell_root }}/awg-health-exit-warp
+            grep -Fxq "check 'программа и настройки сторожа WARP установлены' exit_warp_files_present" {{ rendered_shell_root }}/awg-health-exit-warp
+            ! grep -Fq 'WARP' {{ rendered_shell_root }}/awg-health-exit
+            grep -Fq 'timer_exit_warp) systemctl enable --now kalimera-exit-warp.timer' {{ rendered_shell_root }}/self-heal-exit-warp
+            ! grep -Fq 'timer_exit_warp) systemctl' {{ rendered_shell_root }}/self-heal-exit
+            grep -Fq 'known_udp="$known_udp 51871"' {{ rendered_shell_root }}/server-audit-exit-warp
+            grep -Fxq '/etc/kalimera-warp/profile.conf' {{ rendered_shell_root }}/server-audit-exit-warp
+            grep -Fxq '/usr/local/sbin/kalimera-exit-warp' {{ rendered_shell_root }}/awg-managed-integrity-exit-warp
+            grep -Fxq '/usr/local/libexec/kalimera/wgcf' {{ rendered_shell_root }}/awg-managed-integrity-exit-warp
+            grep -Fxq 'readonly exit_warp=/usr/local/sbin/exit-warp' {{ rendered_shell_root }}/kalimera-report-exit-warp
+            grep -Fxq "readonly exit_warp=''" {{ rendered_shell_root }}/kalimera-report-entry-standby
+            python3 -m py_compile {{ rendered_shell_root }}/kalimera-status-exit-warp
+            grep -Fq '"exit_warp": True,' {{ rendered_shell_root }}/kalimera-status-exit-warp
+            grep -Fq '"exit_warp": False,' {{ rendered_shell_root }}/kalimera-status-exit
+          args:
+            executable: /bin/bash
+          changed_when: false
+
+        - name: Отключение выхода через WARP после проверки шаблонов
+          ansible.builtin.set_fact:
+            exit_warp_enabled: false
+
+        # Обратная проверка: ветви шаблонов EXIT с программой reverse-probe. В
+        # примерном inventory функция выключена, поэтому они формируются отдельно.
+        - name: Включение обратной проверки для проверки шаблонов EXIT
+          ansible.builtin.set_fact:
+            exit_reverse_probe_enabled: true
+
+        - name: Формирование программ EXIT с обратной проверкой
+          ansible.builtin.template:
+            src: "{{ playbook_dir }}/../{{ item.src }}"
+            dest: "{{ rendered_shell_root }}/{{ item.dest }}"
+            mode: "0700"
+          loop:
+            - src: roles/health/templates/awg-health.sh.j2
+              dest: awg-health-exit-reverse
+            - src: roles/health/templates/awg-self-heal.sh.j2
+              dest: self-heal-exit-reverse
+            - src: roles/operations/templates/awg-managed-integrity.sh.j2
+              dest: awg-managed-integrity-exit-reverse
+            - src: roles/cascade_check/templates/kalimera-report.sh.j2
+              dest: kalimera-report-exit-reverse
+            - src: roles/terminal/templates/kalimera-status.py.j2
+              dest: kalimera-status-exit-reverse
+
+        - name: Проверка ветвей обратной проверки в сформированных программах
+          ansible.builtin.shell: |
+            set -Eeuo pipefail
+            grep -Fxq "check 'таймер обратной проверки' reverse_probe_timer_ready" {{ rendered_shell_root }}/awg-health-exit-reverse
+            grep -Fxq "check 'программа и настройки обратной проверки установлены' reverse_probe_files_present" {{ rendered_shell_root }}/awg-health-exit-reverse
+            ! grep -Fq 'reverse_probe' {{ rendered_shell_root }}/awg-health-exit
+            grep -Fq 'timer_reverse_probe) systemctl enable --now kalimera-reverse-probe.timer' {{ rendered_shell_root }}/self-heal-exit-reverse
+            ! grep -Fq 'timer_reverse_probe) systemctl' {{ rendered_shell_root }}/self-heal-exit
+            grep -Fxq '/usr/local/sbin/kalimera-reverse-probe' {{ rendered_shell_root }}/awg-managed-integrity-exit-reverse
+            grep -Fxq '/etc/systemd/system/kalimera-reverse-probe.timer' {{ rendered_shell_root }}/awg-managed-integrity-exit-reverse
+            grep -Fxq 'readonly reverse_probe=/usr/local/sbin/reverse-probe' {{ rendered_shell_root }}/kalimera-report-exit-reverse
+            grep -Fxq "readonly reverse_probe=''" {{ rendered_shell_root }}/kalimera-report-entry-standby
+            python3 -m py_compile {{ rendered_shell_root }}/kalimera-status-exit-reverse
+            grep -Fq '"reverse_probe": True,' {{ rendered_shell_root }}/kalimera-status-exit-reverse
+            grep -Fq '"reverse_probe": False,' {{ rendered_shell_root }}/kalimera-status-exit
+          args:
+            executable: /bin/bash
+          changed_when: false
+
+        - name: Отключение обратной проверки после проверки шаблонов
+          ansible.builtin.set_fact:
+            exit_reverse_probe_enabled: false
+
         - name: Загрузка defaults и безопасных переменных FRONT
           ansible.builtin.include_vars:
             file: "{{ playbook_dir }}/../{{ item }}"
@@ -931,6 +1027,14 @@
               - "{{ rendered_shell_root }}/server-audit-exit-transit"
               - "{{ rendered_shell_root }}/awg-health-exit-transit"
               - "{{ rendered_shell_root }}/self-heal-exit-transit"
+              - "{{ rendered_shell_root }}/awg-health-exit-warp"
+              - "{{ rendered_shell_root }}/self-heal-exit-warp"
+              - "{{ rendered_shell_root }}/awg-managed-integrity-exit-warp"
+              - "{{ rendered_shell_root }}/kalimera-report-exit-warp"
+              - "{{ rendered_shell_root }}/awg-health-exit-reverse"
+              - "{{ rendered_shell_root }}/self-heal-exit-reverse"
+              - "{{ rendered_shell_root }}/awg-managed-integrity-exit-reverse"
+              - "{{ rendered_shell_root }}/kalimera-report-exit-reverse"
               - "{{ rendered_shell_root }}/awg-managed-integrity-entry"
               - "{{ rendered_shell_root }}/telegram-monitor-entry"
               - "{{ rendered_shell_root }}/awg-kernel-guard"

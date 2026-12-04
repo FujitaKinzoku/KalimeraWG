@@ -161,6 +161,8 @@ features at once:
 | Packet-size masking | the same shared question, default "yes" | `--enable-size-masking` |
 | Foreign DNS through the EXIT resolver | the same shared question, default "yes" | `--enable-dns-via-exit` |
 | First packet shaped as a DNS response | always | `--enable-dns-signature` |
+| EXIT leaves to the internet through Cloudflare WARP | a separate installer question, default "no": it needs consent to the Cloudflare terms | `--enable-exit-warp` |
+| Reverse probe: EXIT sends requests to ENTRY while it cannot hear ENTRY (`reverse-probe status` on EXIT) | a separate installer question, default "no"; only with a standby EXIT | `--enable-reverse-probe` |
 
 ### What KalimeraWG does not do
 
@@ -474,6 +476,8 @@ The guides are in Russian unless marked otherwise.
 | [docs/interactive-deploy.md](docs/interactive-deploy.md) | installation stages and installer answers |
 | [docs/standby-exit.md](docs/standby-exit.md) | standby EXIT, cold standby, the cause of a path failure, replacing the primary EXIT |
 | [docs/fallback-transport.md](docs/fallback-transport.md) | the fallback tunnel transport inside TLS |
+| [docs/exit-warp.md](docs/exit-warp.md) | EXIT leaving to the internet through Cloudflare WARP, with a return to the direct exit while WARP is down |
+| [docs/reverse-probe.md](docs/reverse-probe.md) | the reverse probe: whether connections started by EXIT reach ENTRY when the address of EXIT is blocked |
 | [docs/front-relay.md](docs/front-relay.md) | FRONT, CDN and allowlist mode |
 | [docs/awg3.md](docs/awg3.md) | the inter-server AWG 3.1 channel, packet-size masking and the first packet before a handshake |
 | [docs/dns.md](docs/dns.md) | cascade DNS and foreign names through the EXIT resolver |
