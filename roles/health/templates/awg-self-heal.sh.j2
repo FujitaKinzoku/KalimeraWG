@@ -129,6 +129,8 @@ classify() {
             plan_action=timer_exit_warp ;;
         'программа и настройки сторожа WARP установлены')
             plan_reason=deploy ;;
+        'программа и служба туннеля MASQUE установлены')
+            plan_reason=deploy ;;
         'таймер обратной проверки')
             plan_action=timer_reverse_probe ;;
         'программа и настройки обратной проверки установлены')
@@ -224,6 +226,10 @@ classify_unit() {
             # переключатель путей на ENTRY, и только когда транспорт нужен. Здесь
             # лишь снимается отметка о сбое: запуск открыл бы закрытый транспорт.
             plan_action="unit_reset:$1" ;;
+        kalimera-exit-warp-masque.service)
+            # Службу туннеля MASQUE запускает сторож WARP, и только когда WireGuard
+            # не отвечает. Здесь лишь снимается отметка о сбое.
+            plan_action="unit_reset:$1" ;;
         *)
             plan_reason="manual:причина: sudo journalctl -u $1 -b --no-pager" ;;
     esac
@@ -233,9 +239,16 @@ classify_unit() {
 # путей (exit-path); без резервного EXIT ответ всегда отрицательный.
 exit_path_uses_standby() {
 {% if awg_node_role | default('') == 'entry' and (entry_standby_exit_enabled | default(false) | bool) %}
-    local active=""
+    local active="" prefer=""
     if [[ -r {{ entry_exit_path_active_file | default('/run/kalimera-exit-path/active') | quote }} ]]; then
         read -r active <{{ entry_exit_path_active_file | default('/run/kalimera-exit-path/active') | quote }} || active=""
+    elif [[ -r {{ entry_exit_path_prefer_file | default('/var/lib/kalimera-exit-path/prefer') | quote }} ]]; then
+        # До первой проверки переключателя после перезагрузки трафик идёт по
+        # предпочитаемому пути (exit-path prefer).
+        read -r prefer <{{ entry_exit_path_prefer_file | default('/var/lib/kalimera-exit-path/prefer') | quote }} || prefer=""
+        if [[ "$prefer" == standby ]]; then
+            active={{ entry_standby_exit_interface | default('awg4') | quote }}
+        fi
     fi
     [[ "$active" == {{ entry_standby_exit_interface | default('awg4') | quote }} ]]
 {% else %}

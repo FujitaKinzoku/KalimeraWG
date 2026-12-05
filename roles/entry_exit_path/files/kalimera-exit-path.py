@@ -35,9 +35,15 @@ EXIT. Проверка - TCP-соединения через сам туннел
 запросы и вернулись ли ответы. Это измерение: на выбор пути оно не влияет (раздел
 "Обратная проверка" ниже).
 
-Состояние лежит в /run и после перезагрузки начинается с основного пути.
-Закрепление пути командой use и журнал отказов хранятся в /var/lib и
-перезагрузку переживают.
+Предпочитаемый путь (команда prefer): какой из двух путей обычный, а какой -
+резерв. По умолчанию обычный - основной, и правила выше написаны для этого
+случая. После exit-path prefer standby роли меняются: трафик идёт через резервный
+EXIT и возвращается на него, а основной EXIT становится резервом (раздел
+"Предпочитаемый путь" ниже).
+
+Состояние лежит в /run и после перезагрузки начинается с предпочитаемого пути.
+Закрепление пути командой use, предпочитаемый путь и журнал отказов хранятся в
+/var/lib и перезагрузку переживают.
 """
 
 from __future__ import annotations
@@ -236,6 +242,10 @@ PRIMARY = "primary"
 STANDBY = "standby"
 PATH_NAMES = (PRIMARY, STANDBY)
 MODES = ("auto", PRIMARY, STANDBY)
+# Слова для причин переключения и для отчётов. Они называют сам путь и сам
+# сервер, а не роль: после команды prefer обычным может быть и резервный путь.
+PATH_SUBJECT = {PRIMARY: "основной путь", STANDBY: "резервный путь"}
+SERVER_WORDS = {PRIMARY: "основной EXIT", STANDBY: "резервный EXIT"}
 SO_BINDTODEVICE = getattr(socket, "SO_BINDTODEVICE", 25)
 # Счёт потерь ведётся по минутам за последний час; вывод о потерях делается не
 # раньше, чем наберётся столько проверок.
@@ -294,6 +304,13 @@ class Config:
         self.table = int(document["table"])
         self.state_dir = Path(document["state_dir"])
         self.mode_file = Path(document["mode_file"])
+        # Предпочитаемый путь (см. раздел "Предпочитаемый путь" ниже). Файл лежит
+        # рядом с закреплением пути; значение читается при загрузке настроек и
+        # перед каждой проверкой. prefer_now - команда prefer только что сменила
+        # предпочитаемый путь и переводит трафик на него сразу.
+        self.prefer_file = self.mode_file.with_name("prefer")
+        self.preferred = PRIMARY
+        self.prefer_now = False
         self.hold_file = Path(document["hold_file"]) if document.get("hold_file") else None
         self.dns_via_exit = bool(document.get("dns_via_exit", False))
         # Пересылать зарубежные имена резолверам обоих EXIT, а не одному -
@@ -382,6 +399,11 @@ class Config:
             raise ValueError("число ответивших адресов должно быть от 1 до числа адресов")
         if self.fail_threshold < 1 or self.failback_seconds < 0:
             raise ValueError("порог неудач и время возврата заданы неверно")
+
+    @property
+    def reserve(self) -> str:
+        """Путь, который сейчас служит резервом: второй после предпочитаемого."""
+        return STANDBY if self.preferred == PRIMARY else PRIMARY
 
     def interface(self, name: str) -> str:
         return str(self.paths[name]["interface"])
@@ -481,7 +503,9 @@ class Config:
 
 
 def load_config(path: Path = CONFIG_PATH) -> Config:
-    return Config(json.loads(path.read_text(encoding="utf-8")))
+    cfg = Config(json.loads(path.read_text(encoding="utf-8")))
+    cfg.preferred = read_prefer(cfg)
+    return cfg
 
 
 def empty_state() -> dict:
@@ -580,6 +604,8 @@ def empty_state() -> dict:
 
 def read_state(cfg: Config) -> dict:
     state = empty_state()
+    # Пока состояния нет (после перезагрузки), трафик идёт предпочитаемым путём.
+    state["active"] = cfg.preferred
     try:
         saved = json.loads((cfg.state_dir / "state.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -640,6 +666,66 @@ def write_mode(cfg: Config, mode: str) -> None:
         return
     cfg.mode_file.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
     atomic_write(cfg.mode_file, mode + "\n")
+
+
+# --- Предпочитаемый путь ---
+#
+# У переключателя две роли: обычный путь, по которому трафик идёт, пока всё
+# исправно, и на который он возвращается, и резерв, куда трафик уходит при отказе
+# и который отдыхает в холодном резерве. По умолчанию обычный путь - основной
+# EXIT. Команда exit-path prefer standby меняет роли местами: обычным становится
+# резервный EXIT, резервом - основной. Нужно это, когда серверы неравноценны:
+# например, выход через WARP работает только на резервном.
+#
+# Это не закрепление пути (exit-path use): автоматика работает как прежде, и при
+# отказе предпочитаемого пути трафик уходит на второй и возвращается обратно по
+# тем же правилам и срокам. Меняется только то, какой путь считается обычным:
+#
+#   * правила выбора пути (decide), возврат, уход из-за потерь, сравнение
+#     транспортов и учебное переключение - оно идёт на резерв;
+#   * холодный резерв: отдыхает путь, который не несёт трафик, то есть резерв;
+#   * замечание «трафик идёт через резервный EXIT» в exit-path status и
+#     cascade-check: при предпочитаемом резервном EXIT это обычное состояние, а
+#     замечанием становится трафик на основном.
+#
+# Имена путей, подписи серверов, состояние и журнал отказов остаются прежними:
+# основной EXIT по-прежнему называется основным, записи не переименовываются.
+#
+# Команда prefer переводит трафик на новый предпочитаемый путь сразу, как учебное
+# переключение, если путь отвечает сейчас: он не отказывал, и ждать срока
+# возврата незачем. Если не отвечает, действует обычное правило возврата.
+
+
+def read_prefer(cfg: Config) -> str:
+    """Предпочитаемый путь; без файла или с неверным значением - основной."""
+    try:
+        value = cfg.prefer_file.read_text(encoding="utf-8").strip()
+    except (OSError, ValueError):
+        # ValueError - файл не в UTF-8: повреждён или записан вручную иначе.
+        return PRIMARY
+    return value if value in PATH_NAMES else PRIMARY
+
+
+def write_prefer(cfg: Config, name: str) -> None:
+    if name == PRIMARY:
+        cfg.prefer_file.unlink(missing_ok=True)
+        return
+    cfg.prefer_file.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+    atomic_write(cfg.prefer_file, name + "\n")
+
+
+def prefer_text(cfg: Config) -> str:
+    """Предпочитаемый путь для строк состояния: сервер и команда, которой он назначен."""
+    return f"{cfg.label(cfg.preferred)} (exit-path prefer {cfg.preferred})"
+
+
+def prefer_reason(name: str) -> str:
+    return f"{SERVER_WORDS[name]} назначен предпочитаемым путём командой exit-path prefer {name}"
+
+
+def failback_reason(name: str) -> str:
+    """Причина возврата на обычный путь; для основного совпадает с REASON_FAILBACK."""
+    return f"{PATH_SUBJECT[name]} снова устойчиво отвечает"
 
 
 def probe_target(interface: str, host: str, port: int, timeout: float) -> float | None:
@@ -828,22 +914,24 @@ def loss_move_reason(cfg: Config, state: dict, active: str, other: str, now: int
         return ""
     if not path_is_clean(cfg, state, other, now, cfg.loss_switch_minutes):
         return ""
-    subject = "основной путь" if active == PRIMARY else "резервный путь"
     return (
-        f"{subject} теряет пакеты: за {cfg.loss_switch_minutes} мин "
+        f"{PATH_SUBJECT[active]} теряет пакеты: за {cfg.loss_switch_minutes} мин "
         f"{format_number(share)}% проверок прошли со второй попытки или без ответа"
     )
 
 
 def primary_may_return(cfg: Config, state: dict, now: int) -> bool:
-    """Можно ли вернуть трафик на основной путь с точки зрения потерь.
+    """Можно ли вернуть трафик на обычный путь с точки зрения потерь.
 
+    Обычный путь - предпочитаемый, по умолчанию основной: отсюда имя функции.
     Считаются только проверки, на которые путь отвечал: после отказа сервера
     минуты отказа возврат не задерживают, как и раньше.
     """
     if cfg.loss_switch_percent <= 0:
         return True
-    _covered, total, lost, _down = window_counts(state["paths"][PRIMARY], now, cfg.loss_return_minutes)
+    _covered, total, lost, _down = window_counts(
+        state["paths"][cfg.preferred], now, cfg.loss_return_minutes
+    )
     return total >= QUALITY_MIN_PROBES and lost * 100 <= cfg.loss_clean_percent * total
 
 
@@ -2183,7 +2271,9 @@ def reverse_arrival_text(cfg: Config, state: dict, name: str, now: int) -> str:
 #   * deploy, учения, команда check и команды, которые сами идут через туннель.
 #
 # Роли симметричны: после перехода на резервный сервер отдыхает основной и
-# проверяется так же. Пока он не отвечает, его туннель открывается всё реже:
+# проверяется так же. Так же и после exit-path prefer standby: обычным путём
+# становится резервный EXIT, и отдыхает основной (раздел "Предпочитаемый путь").
+# Пока отдыхающий путь не отвечает, его туннель открывается всё реже:
 # через несколько минут, затем с удвоением срока до обычного. Попыток
 # рукопожатия к недоступному адресу между проверками нет совсем.
 #
@@ -2295,11 +2385,11 @@ def warm_reason(cfg: Config, state: dict, mode: str, name: str, now: int, held: 
         return ""
     my_rank = transport_rank(cfg, state, active)
     its_rank = transport_rank(cfg, state, name)
-    if name == PRIMARY:
+    if name == cfg.preferred:
         if state.get("drill_return") or its_rank <= my_rank:
             return "проверяется перед возвратом трафика"
     elif my_rank > its_rank:
-        return "основной путь идёт запасным транспортом"
+        return f"{PATH_SUBJECT[active]} идёт запасным транспортом"
     if cfg.loss_switch_percent > 0 and its_rank <= my_rank:
         share = loss_share(mine, now, cfg.loss_switch_minutes)
         if share is not None and share >= cfg.loss_switch_percent:
@@ -2615,55 +2705,73 @@ def cold_rows(cfg: Config, state: dict, name: str, now: int) -> list[tuple[str, 
 
 
 def decide(state: dict, mode: str, cfg: Config, now: int) -> tuple[str, str]:
-    """Выбрать путь. Возвращает имя пути и причину; причина пуста, если путь прежний."""
+    """Выбрать путь. Возвращает имя пути и причину; причина пуста, если путь прежний.
+
+    Правила написаны для двух ролей: обычный путь (home) - предпочитаемый, по
+    умолчанию основной, - и резерв (away). Причина называет сам путь по имени.
+    """
     active = state["active"]
     if mode in PATH_NAMES:
         return mode, ("закреплён командой exit-path use" if mode != active else "")
-    primary = state["paths"][PRIMARY]
-    standby = state["paths"][STANDBY]
-    # Учебное переключение держит резервный путь, пока тот отвечает. Если он
-    # перестал отвечать, действует обычное правило ниже и учение прекращается.
-    if int(state.get("drill_until") or 0) > now and int(standby["fail"]) < cfg.fail_threshold:
-        return STANDBY, ("учебное переключение" if active != STANDBY else "")
-    primary_rank = transport_rank(cfg, state, PRIMARY)
-    standby_rank = transport_rank(cfg, state, STANDBY)
-    if active == PRIMARY:
-        if int(primary["fail"]) >= cfg.fail_threshold and path_is_healthy(state, STANDBY):
-            return STANDBY, "основной путь не отвечает"
-        # Основной путь держится на запасном транспорте, а резервный сервер
+    home, away = cfg.preferred, cfg.reserve
+    usual = state["paths"][home]
+    spare = state["paths"][away]
+    # Учебное переключение держит резерв, пока тот отвечает. Если он перестал
+    # отвечать, действует обычное правило ниже и учение прекращается.
+    if int(state.get("drill_until") or 0) > now and int(spare["fail"]) < cfg.fail_threshold:
+        return away, ("учебное переключение" if active != away else "")
+    home_rank = transport_rank(cfg, state, home)
+    away_rank = transport_rank(cfg, state, away)
+    if active == home:
+        if int(usual["fail"]) >= cfg.fail_threshold and path_is_healthy(state, away):
+            return away, f"{PATH_SUBJECT[home]} не отвечает"
+        # Обычный путь держится на запасном транспорте, а сервер резерва
         # устойчиво отвечает по прямому: прямой быстрее.
         if (
-            primary_rank > standby_rank
-            and path_is_healthy(state, STANDBY)
-            and now - int(standby["healthy_since"]) >= cfg.failback_seconds
+            home_rank > away_rank
+            and path_is_healthy(state, away)
+            and now - int(spare["healthy_since"]) >= cfg.failback_seconds
         ):
-            return STANDBY, "основной путь работает через запасной транспорт"
-        # Основной путь отвечает, но устойчиво теряет пакеты, а резервный чист.
-        reason = loss_move_reason(cfg, state, PRIMARY, STANDBY, now)
+            return away, f"{PATH_SUBJECT[home]} работает через запасной транспорт"
+        # Обычный путь отвечает, но устойчиво теряет пакеты, а резерв чист.
+        reason = loss_move_reason(cfg, state, home, away, now)
         if reason:
-            return STANDBY, reason
-        return PRIMARY, ""
-    if int(standby["fail"]) >= cfg.fail_threshold and path_is_healthy(state, PRIMARY):
-        return PRIMARY, "резервный путь не отвечает"
-    healthy_since = primary["healthy_since"]
+            return away, reason
+        return home, ""
+    if int(spare["fail"]) >= cfg.fail_threshold and path_is_healthy(state, home):
+        return home, f"{PATH_SUBJECT[away]} не отвечает"
+    # Команда prefer только что назначила этот путь предпочитаемым: трафик
+    # переходит на него сразу, как при учебном переключении, если путь отвечает
+    # сейчас. Он не отказывал, и срок возврата ему не нужен. Путь на запасном
+    # транспорте при прямом у другого трафик не получает и здесь: иначе правило
+    # выше увело бы трафик обратно. По той же причине его не получает путь,
+    # который сейчас теряет пакеты.
+    if (
+        cfg.prefer_now
+        and path_is_healthy(state, home)
+        and home_rank <= away_rank
+        and not loss_move_reason(cfg, state, home, away, now)
+    ):
+        return home, prefer_reason(home)
+    healthy_since = usual["healthy_since"]
     if (
         healthy_since is not None
         and now - int(healthy_since) >= cfg.failback_seconds
-        and primary_rank <= standby_rank
-        # Основной путь, с которого трафик ушёл из-за потерь, «устойчиво отвечал»
+        and home_rank <= away_rank
+        # Обычный путь, с которого трафик ушёл из-за потерь, «устойчиво отвечал»
         # всё это время: без этой проверки трафик вернулся бы на него сразу.
         # После учения эта проверка не нужна: трафик уводили не потери. С ней путь
         # с потерями ниже порога ухода, но выше порога «чистого» не принимал
         # трафик обратно часами, хотя до учения нёс его.
         and (state.get("drill_return") or primary_may_return(cfg, state, now))
     ):
-        return PRIMARY, REASON_FAILBACK
-    # Теперь пакеты теряет резервный путь, а основной чист: ждать полного срока
+        return home, failback_reason(home)
+    # Теперь пакеты теряет резерв, а обычный путь чист: ждать полного срока
     # возврата незачем.
-    reason = loss_move_reason(cfg, state, STANDBY, PRIMARY, now)
+    reason = loss_move_reason(cfg, state, away, home, now)
     if reason:
-        return PRIMARY, reason
-    return STANDBY, ""
+        return home, reason
+    return away, ""
 
 
 def deploy_in_progress(cfg: Config, now: int) -> bool:
@@ -2835,7 +2943,7 @@ def apply_path(cfg: Config, state: dict, target: str, reason: str, now: int) -> 
     state["active"] = target
     state["since"] = now
     state["reason"] = reason
-    if target != STANDBY:
+    if target != cfg.reserve:
         state["drill_until"] = 0
         state["drill_return"] = False
     state["last_switch"] = {"at": now, "from": previous, "to": target, "reason": reason}
@@ -2853,6 +2961,8 @@ def apply_path(cfg: Config, state: dict, target: str, reason: str, now: int) -> 
 
 def tick(cfg: Config, now: int | None = None) -> dict:
     now = int(time.time()) if now is None else now
+    # Предпочитаемый путь читается до состояния: с него оно начинается.
+    cfg.preferred = read_prefer(cfg)
     state = read_state(cfg)
     mode = read_mode(cfg)
     was_failing = int(state["paths"][state["active"]]["fail"]) > 0
@@ -2880,17 +2990,17 @@ def tick(cfg: Config, now: int | None = None) -> dict:
     drill_ended = 0 < int(state.get("drill_until") or 0) <= now
     if drill_ended:
         state["drill_until"] = 0
-        state["drill_return"] = state["active"] == STANDBY
-    if state["active"] == PRIMARY:
+        state["drill_return"] = state["active"] == cfg.reserve
+    if state["active"] == cfg.preferred:
         state["drill_return"] = False
     if not state.get("since"):
         state["since"] = now
     if cfg.cold_standby:
         cfg.dns_both_exits = reserve_resolver_usable(cfg, state)
     target, reason = decide(state, mode, cfg, now)
-    # Во время учения основной путь не отказывал: возврат с него называется своим
-    # именем, а не восстановлением основного пути.
-    if drill_ended and reason == REASON_FAILBACK:
+    # Во время учения обычный путь не отказывал: возврат с него называется своим
+    # именем, а не восстановлением пути.
+    if drill_ended and reason == failback_reason(cfg.preferred):
         reason = REASON_DRILL_END
     # Трафик не переводится на путь, туннель которого в эту проверку не
     # проверялся: сначала проверка туннеля, решение - по её итогу.
@@ -3013,22 +3123,25 @@ def status_lines(cfg: Config, state: dict, mode: str, now: int) -> list[str]:
                 f"  уход с теряющего пути: при {format_number(cfg.loss_switch_percent)}% "
                 f"проверок с потерей за {cfg.loss_switch_minutes} мин, если другой путь чист"
             )
-            # Основной путь отвечает давно, но трафик на него не возвращается: без
+            # Обычный путь отвечает давно, но трафик на него не возвращается: без
             # этой строки статус не объяснял бы, чего ждёт переключатель.
-            primary = state["paths"][PRIMARY]
+            home = cfg.preferred
             if (
-                active == STANDBY
+                active != home
                 and not int(state.get("drill_until") or 0) > now
-                and path_is_healthy(state, PRIMARY)
-                and now - int(primary["healthy_since"]) >= cfg.failback_seconds
+                and path_is_healthy(state, home)
+                and now - int(state["paths"][home]["healthy_since"]) >= cfg.failback_seconds
                 and not primary_may_return(cfg, state, now)
             ):
                 lines.append(
-                    f"  возврат на основной EXIT: когда за {cfg.loss_return_minutes} мин потерь "
-                    f"на нём будет не больше {format_number(cfg.loss_clean_percent)}%"
+                    f"  возврат на {SERVER_WORDS[home]}: когда за {cfg.loss_return_minutes} мин "
+                    f"потерь на нём будет не больше {format_number(cfg.loss_clean_percent)}%"
                 )
     else:
         lines.append(f"Режим: закреплён {cfg.label(mode)}; вернуть автоматику: exit-path auto")
+    # Строка есть, только когда обычным назначен не основной путь.
+    if cfg.preferred != PRIMARY:
+        lines.append(f"Предпочитаемый путь: {prefer_text(cfg)}")
     if cfg.cold_standby:
         beat, check = cfg.cold_heartbeat_range, cfg.cold_check_range
         lines.append(
@@ -3154,7 +3267,12 @@ def status_screen(cfg: Config, state: dict, mode: str, now: int, ui: KalimeraUi)
     out = ui.header("пути до EXIT", "ENTRY")
 
     rows: list[tuple[str, str, str]] = [
-        ("Трафик идёт через", f"{cfg.label(active)} ({cfg.interface(active)})", "OK" if active == PRIMARY else "WARN"),
+        # Замечание - трафик не на обычном пути; какой путь обычный, задаёт prefer.
+        (
+            "Трафик идёт через",
+            f"{cfg.label(active)} ({cfg.interface(active)})",
+            "OK" if active == cfg.preferred else "WARN",
+        ),
     ]
     if state.get("since"):
         rows.append(("На этом пути", f"{format_age(now - int(state['since']))} без переключений", ""))
@@ -3167,22 +3285,24 @@ def status_screen(cfg: Config, state: dict, mode: str, now: int, ui: KalimeraUi)
                 f"{cfg.loss_switch_minutes} мин, если другой путь чист",
                 "",
             ))
-            primary = state["paths"][PRIMARY]
+            home = cfg.preferred
             if (
-                active == STANDBY
+                active != home
                 and not drill
-                and path_is_healthy(state, PRIMARY)
-                and now - int(primary["healthy_since"]) >= cfg.failback_seconds
+                and path_is_healthy(state, home)
+                and now - int(state["paths"][home]["healthy_since"]) >= cfg.failback_seconds
                 and not primary_may_return(cfg, state, now)
             ):
                 rows.append((
-                    "Возврат на основной",
+                    f"Возврат на {SERVER_WORDS[home].split()[0]}",
                     f"когда за {cfg.loss_return_minutes} мин потерь на нём будет не больше "
                     f"{format_number(cfg.loss_clean_percent)}%",
                     "WARN",
                 ))
     else:
         rows.append(("Режим", f"закреплён {cfg.label(mode)}; вернуть автоматику: exit-path auto", "WARN"))
+    if cfg.preferred != PRIMARY:
+        rows.append(("Предпочитаемый путь", prefer_text(cfg), ""))
     if drill:
         rows.append(("Учебное переключение", f"ещё {format_age(int(state['drill_until']) - now)}", "WARN"))
     if cfg.cold_standby:
@@ -3417,8 +3537,17 @@ def report_rows(cfg: Config, state: dict, mode: str, now: int) -> list[tuple[str
     stamps = [int(state["paths"][name]["checked"] or 0) for name in PATH_NAMES]
     if cfg.cold_standby and state.get("tick_at"):
         stamps = [int(state["tick_at"]), int(state["paths"][active]["checked"] or 0)]
+    # Предпочитаемый путь, когда он не основной: сведения, а не замечание. По
+    # этой строке cascade-check узнаёт, какой EXIT обычный.
+    prefer = (
+        [("INFO", f"предпочитаемый путь: {prefer_text(cfg)}")]
+        if cfg.preferred != PRIMARY
+        else []
+    )
     if not all(stamp and now - stamp <= 120 for stamp in stamps):
-        return [("WARN", "переключатель путей EXIT не проверял туннели последние две минуты")]
+        return prefer + [
+            ("WARN", "переключатель путей EXIT не проверял туннели последние две минуты")
+        ]
     for name in PATH_NAMES:
         entry = state["paths"][name]
         if entry.get("cold"):
@@ -3475,14 +3604,20 @@ def report_rows(cfg: Config, state: dict, mode: str, now: int) -> list[tuple[str
                     f"{retest_note(cfg, state, name, now)}",
                 )
             )
+    # Итог - последней строкой: она же заголовок рамки exit-path status. Замечание
+    # - трафик не на обычном пути; при предпочитаемом резервном EXIT это основной.
+    rows.extend(prefer)
     if int(state.get("drill_until") or 0) > now:
-        rows.append(("WARN", "идёт учебное переключение на резервный EXIT"))
+        rows.append(("WARN", f"идёт учебное переключение на {SERVER_WORDS[cfg.reserve]}"))
     elif mode != "auto":
         rows.append(("WARN", f"путь закреплён вручную: {cfg.label(mode)}; автоматика: exit-path auto"))
-    elif active == STANDBY:
-        rows.append(("WARN", "зарубежный трафик идёт через резервный EXIT"))
     else:
-        rows.append(("OK", "зарубежный трафик идёт через основной EXIT"))
+        rows.append(
+            (
+                "OK" if active == cfg.preferred else "WARN",
+                f"зарубежный трафик идёт через {SERVER_WORDS[active]}",
+            )
+        )
     return rows
 
 
@@ -3496,7 +3631,9 @@ def command_status(cfg: Config, args: argparse.Namespace) -> int:
     state = read_state(cfg)
     mode = read_mode(cfg)
     if args.json:
-        print(json.dumps({"mode": mode, "state": state}, ensure_ascii=False))
+        print(
+            json.dumps({"mode": mode, "prefer": cfg.preferred, "state": state}, ensure_ascii=False)
+        )
     elif args.report:
         for level, text in report_rows(cfg, state, mode, now):
             print(f"{level}\t{text}")
@@ -3531,7 +3668,7 @@ def command_auto(cfg: Config, _args: argparse.Namespace) -> int:
     write_mode(cfg, "auto")
     state = read_state(cfg)
     # Прерванное учение получает отметку в прошлом: проверка ниже увидит его
-    # завершённым и так и назовёт возврат на основной путь.
+    # завершённым и так и назовёт возврат на обычный путь.
     if int(state.get("drill_until") or 0):
         state["drill_until"] = 1
     write_state(cfg, state)
@@ -3540,19 +3677,90 @@ def command_auto(cfg: Config, _args: argparse.Namespace) -> int:
     return 0
 
 
+def command_prefer(cfg: Config, args: argparse.Namespace) -> int:
+    """Назначить предпочитаемый путь: по нему трафик идёт обычно и на него возвращается.
+
+    Автоматика не выключается, в отличие от закрепления пути командой use. Трафик
+    переводится на новый предпочитаемый путь сразу, если тот отвечает сейчас.
+    """
+    target = args.path
+    label = cfg.label(target)
+    previous = read_prefer(cfg)
+    if previous == target:
+        print(f"Предпочитаемый путь уже {label}: ничего не изменено. Состояние: exit-path status")
+        return 0
+    write_prefer(cfg, target)
+    cfg.preferred = target
+    log(
+        f"предпочитаемый путь: {cfg.label(previous)} → {label} "
+        f"(команда exit-path prefer {target})"
+    )
+    state = read_state(cfg)
+    carried = state["active"]
+    # Учебное переключение шло на путь, который был резервом: с новыми ролями оно
+    # повело бы трафик в обратную сторону, поэтому оно прекращается.
+    state["drill_until"] = 0
+    state["drill_return"] = False
+    write_state(cfg, state)
+    mode = read_mode(cfg)
+    cfg.prefer_now = True
+    try:
+        state = tick(cfg)
+        # Холодный резерв: туннель нового предпочитаемого пути закрыт, и о нём
+        # известно по последней проверке. Он открывается и проверяется заново.
+        if (
+            state["active"] != target
+            and mode == "auto"
+            and cfg.cold_standby
+            and not deploy_in_progress(cfg, int(time.time()))
+        ):
+            state = open_path(cfg, target, hold=60)
+    finally:
+        cfg.prefer_now = False
+    print(
+        f"Предпочитаемый путь: {label}. Зарубежный трафик обычно идёт через него и сам на "
+        f"него возвращается; {cfg.label(cfg.reserve)} теперь резерв. Автоматика работает как "
+        f"прежде. Вернуть: exit-path prefer {cfg.reserve}"
+    )
+    if state["active"] == target:
+        print(
+            "Трафик уже идёт через него."
+            if carried == target
+            else "Трафик переведён на него. Открытые соединения клиентов оборвались, внешний "
+            "адрес сменился."
+        )
+    elif mode != "auto":
+        print(
+            f"Сейчас путь закреплён командой exit-path use ({cfg.label(mode)}): трафик перейдёт "
+            "на предпочитаемый путь после exit-path auto."
+        )
+    else:
+        print(
+            f"Сейчас трафик остался на прежнем пути: {label} не отвечает, теряет пакеты, идёт "
+            "запасным транспортом либо выполняется deploy. Трафик перейдёт на него сам, когда путь "
+            f"будет непрерывно отвечать {format_age(cfg.failback_seconds)}. Состояние: "
+            "exit-path status"
+        )
+    return 0
+
+
 def command_drill(cfg: Config, args: argparse.Namespace) -> int:
     if read_mode(cfg) != "auto":
         print("Путь закреплён вручную. Сначала: exit-path auto", file=sys.stderr)
         return 1
     state = tick(cfg)
-    # Холодный резерв: туннель резервного пути закрыт, о нём известно по последней
+    # Учение идёт на резерв: по умолчанию это резервный EXIT, после exit-path
+    # prefer standby - основной.
+    away = cfg.reserve
+    server = SERVER_WORDS[away]
+    # Холодный резерв: туннель резерва закрыт, о нём известно по последней
     # проверке. Перед учением он проверяется заново.
-    if cfg.cold_standby and state["active"] != STANDBY:
-        state = open_path(cfg, STANDBY, hold=60)
-    if not path_is_healthy(state, STANDBY):
+    if cfg.cold_standby and state["active"] != away:
+        state = open_path(cfg, away, hold=60)
+    if not path_is_healthy(state, away):
         print(
-            "Резервный EXIT не отвечает: учебное переключение отменено, трафик остался "
-            "на прежнем пути.",
+            f"{server[:1].upper()}{server[1:]} не отвечает: учебное переключение отменено, "
+            "трафик остался на прежнем пути.",
             file=sys.stderr,
         )
         return 1
@@ -3560,11 +3768,11 @@ def command_drill(cfg: Config, args: argparse.Namespace) -> int:
     state["drill_until"] = int(time.time()) + seconds
     write_state(cfg, state)
     state = tick(cfg)
-    if state["active"] != STANDBY:
-        print("Переключить маршрут на резервный EXIT не удалось.", file=sys.stderr)
+    if state["active"] != away:
+        print(f"Переключить маршрут на {server} не удалось.", file=sys.stderr)
         return 1
     print(
-        f"Трафик переведён на резервный EXIT на {format_age(seconds)}. Открытые соединения "
+        f"Трафик переведён на {server} на {format_age(seconds)}. Открытые соединения "
         "клиентов оборвались, внешний адрес сменился. Возврат произойдёт сам; "
         "прервать раньше: exit-path auto"
     )
@@ -3601,7 +3809,8 @@ def command_transport_drill(cfg: Config, args: argparse.Namespace) -> int:
     прямым транспортом и стучится в запасной. Сторож на EXIT видит то же, что при
     настоящей блокировке: открытый транспорт молчит, в закрытый стучатся.
     """
-    name = args.path
+    # Без имени - путь, который сейчас служит резервом.
+    name = args.path or cfg.reserve
     if not cfg.transport_names(name):
         print("Запасной транспорт не включён: учебный переход невозможен.", file=sys.stderr)
         return 1
@@ -3618,7 +3827,7 @@ def command_transport_drill(cfg: Config, args: argparse.Namespace) -> int:
     # несёт трафик, трафик должен на это время уйти на другой сервер; когда
     # уйти некуда, учение оставило бы каскад без зарубежного трафика.
     if state["active"] == name:
-        other = STANDBY if name == PRIMARY else PRIMARY
+        other = other_path(name)
         if read_mode(cfg) in PATH_NAMES:
             print(
                 f"{cfg.label(name)} несёт трафик и закреплён командой exit-path use: на время "
@@ -3833,13 +4042,20 @@ def main(argv: list[str] | None = None, config_path: Path = CONFIG_PATH) -> int:
     use = commands.add_parser("use", help="закрепить путь: primary или standby")
     use.add_argument("path", choices=PATH_NAMES)
     commands.add_parser("auto", help="вернуть автоматический выбор пути")
-    drill = commands.add_parser("drill", help="учебное переключение на резервный EXIT")
+    prefer = commands.add_parser(
+        "prefer",
+        help="назначить предпочитаемый путь: трафик идёт через него и возвращается на него",
+    )
+    prefer.add_argument("path", choices=PATH_NAMES)
+    drill = commands.add_parser("drill", help="учебное переключение на путь, который в резерве")
     drill.add_argument("--minutes", type=int, default=0, help="длительность, минут")
     commands.add_parser("retest", help="проверить прямой транспорт, если туннель идёт запасным")
     transport_drill = commands.add_parser(
         "transport-drill", help="учебный переход пути на запасной транспорт и обратно"
     )
-    transport_drill.add_argument("path", nargs="?", choices=PATH_NAMES, default=STANDBY)
+    transport_drill.add_argument(
+        "path", nargs="?", choices=PATH_NAMES, help="без имени - путь, который в резерве"
+    )
     transport_drill.add_argument("--minutes", type=int, default=0, help="длительность, минут")
     speed = commands.add_parser(
         "speed", help="скорость и объём через путь: загрузка файла через туннель"
@@ -3893,6 +4109,7 @@ def main(argv: list[str] | None = None, config_path: Path = CONFIG_PATH) -> int:
             "tick": command_tick,
             "use": command_use,
             "auto": command_auto,
+            "prefer": command_prefer,
             "drill": command_drill,
             "retest": command_retest,
             "transport-drill": command_transport_drill,

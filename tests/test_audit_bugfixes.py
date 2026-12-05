@@ -294,8 +294,10 @@ class PathSelectorTests(unittest.TestCase):
         self.assertIn('"drill_return", "last_switch"', source)
         self.assertIn('and (state.get("drill_return") or primary_may_return(cfg, state, now))', source)
         tick = source[source.index("def tick(cfg: Config"):source.index("def transport_text(")]
-        self.assertIn('state["drill_return"] = state["active"] == STANDBY', tick)
-        self.assertIn('if state["active"] == PRIMARY:\n        state["drill_return"] = False', tick)
+        # Учение идёт на резерв, возврат - на обычный путь: какой из путей кто,
+        # задаёт exit-path prefer, по умолчанию резерв - резервный EXIT.
+        self.assertIn('state["drill_return"] = state["active"] == cfg.reserve', tick)
+        self.assertIn('if state["active"] == cfg.preferred:\n        state["drill_return"] = False', tick)
 
     def test_silent_standby_is_a_remark_not_a_failure(self) -> None:
         text = read("roles/cascade_check/templates/kalimera-report.sh.j2")

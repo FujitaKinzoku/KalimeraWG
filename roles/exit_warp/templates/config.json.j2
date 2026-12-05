@@ -1,5 +1,6 @@
 {#
-  Настройки сторожа WARP. Секретов здесь нет: ключи лежат в профиле WARP.
+  Настройки сторожа WARP. Секретов здесь нет: ключи лежат в профиле WARP и в
+  настройках usque.
   Подпись сервера появляется, только когда EXIT в каскаде два: по ней сообщения
   основного и резервного отличаются друг от друга.
 #}
@@ -41,6 +42,16 @@
   'endpoint_rotate_ticks': exit_warp_endpoint_rotate_ticks | int,
   'state_dir': exit_warp_state_dir,
   'data_dir': exit_warp_data_dir,
+  'masque': {
+    'enabled': exit_warp_masque_enabled | bool,
+    'binary': exit_warp_masque_path,
+    'config': exit_warp_masque_config_path,
+    'unit': exit_warp_masque_service_name,
+    'unit_dir': '/etc/systemd/system',
+    'port': exit_warp_masque_port | int,
+    'give_up_seconds': exit_warp_masque_give_up_seconds | int,
+    'retry_wireguard_seconds': exit_warp_masque_retry_wireguard_seconds | int
+  },
   'notify_command': ([awg_telegram_monitor_path | default('/usr/local/sbin/awg-telegram-monitor'), '--notify']
                      if (awg_telegram_monitor_enabled | default(false) | bool) else [])
 } | to_nice_json(ensure_ascii=False) }}

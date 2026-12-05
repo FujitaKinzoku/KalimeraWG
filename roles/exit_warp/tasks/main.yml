@@ -2,8 +2,11 @@
 # Выход через WARP на EXIT (docs/exit-warp.md). Роль действует только на EXIT.
 # Включена - ставит инструменты WireGuard, регистрирует устройство WARP (если оно
 # ещё не зарегистрировано) и сторожа, который направляет трафик клиентов через
-# WARP и возвращает его на прямой выход, пока WARP неисправен. Выключена -
-# снимает сторожа, правила и интерфейс; регистрация остаётся.
+# WARP и возвращает его на прямой выход, пока WARP неисправен. Вместе с этим
+# ставится запасной протокол WARP, MASQUE: программа usque, её регистрация и
+# служба туннеля, которую сторож запускает, когда WireGuard не отвечает.
+# Выключена - снимает сторожа, правила, интерфейс и службу MASQUE; обе
+# регистрации остаются.
 #
 # Правило UFW для пересылки в интерфейс WARP ведёт роль security: отпечаток
 # управляемой политики UFW фиксируется в её конце.
@@ -30,6 +33,15 @@
       - ansible_architecture in exit_warp_wgcf_packages
       - exit_warp_wgcf_packages[ansible_architecture].url is match('^https://github.com/ViRb3/wgcf/releases/download/')
       - exit_warp_wgcf_packages[ansible_architecture].checksum is match('^sha256:[0-9a-f]{64}$')
+      - >-
+        not (exit_warp_masque_enabled | bool)
+        or (ansible_architecture in exit_warp_masque_packages
+            and exit_warp_masque_packages[ansible_architecture].url is match('^https://github.com/Diniboy1123/usque/releases/download/')
+            and exit_warp_masque_packages[ansible_architecture].checksum is match('^sha256:[0-9a-f]{64}$'))
+      - exit_warp_masque_give_up_seconds | int >= 1
+      - exit_warp_masque_retry_wireguard_seconds | int >= 1
+      - exit_warp_masque_service_name is match('^[A-Za-z0-9@_.-]+[.]service$')
+      - exit_warp_masque_service_name != exit_warp_service_name
     fail_msg: >-
       Параметры выхода через WARP заданы неверно. Проверьте переменные
       exit_warp_* в inventory или выключите функцию:
@@ -70,10 +82,11 @@
     - awg_node_role == 'exit'
     - exit_warp_enabled | bool
 
-- name: Загрузка модуля wireguard при запуске сервера
+# Модуль tun нужен программе usque: она создаёт интерфейс туннеля MASQUE.
+- name: Загрузка модулей wireguard и tun при запуске сервера
   ansible.builtin.copy:
     dest: "{{ exit_warp_modules_load_path }}"
-    content: "wireguard\n"
+    content: "wireguard\n{% if exit_warp_masque_enabled | bool %}tun\n{% endif %}"
     owner: root
     group: root
     mode: "0644"
@@ -103,6 +116,18 @@
     - awg_node_role == 'exit'
     - exit_warp_enabled | bool
     - exit_warp_module.rc | default(0) != 0
+
+# Без модуля tun служба MASQUE не создаст интерфейс: сторож останется на
+# WireGuard либо на прямом выходе. Каскад при этом работает.
+- name: Загрузка модуля tun для туннеля MASQUE
+  ansible.builtin.command:
+    argv: [/usr/sbin/modprobe, tun]
+  changed_when: false
+  failed_when: false
+  when:
+    - awg_node_role == 'exit'
+    - exit_warp_enabled | bool
+    - exit_warp_masque_enabled | bool
 
 # Без этого перезапуск systemd-networkd (после обновления библиотек) удаляет
 # правила маршрутизации сторожа, и до его следующей проверки трафик выходит с
@@ -145,9 +170,85 @@
     - "{{ exit_warp_config_dir }}"
     - "{{ exit_warp_data_dir }}"
     - "{{ exit_warp_wgcf_path | dirname }}"
+    - "{{ exit_warp_masque_path | dirname }}"
   when:
     - awg_node_role == 'exit'
     - exit_warp_enabled | bool
+
+# --- Включено: программа usque для запасного протокола MASQUE ---
+
+- name: Каталог загруженных выпусков для usque
+  ansible.builtin.file:
+    path: "{{ exit_warp_masque_archive_path | dirname }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+  when:
+    - awg_node_role == 'exit'
+    - exit_warp_enabled | bool
+    - exit_warp_masque_enabled | bool
+
+- name: Загрузка закреплённого выпуска usque
+  ansible.builtin.get_url:
+    url: "{{ exit_warp_masque_packages[ansible_architecture].url }}"
+    dest: "{{ exit_warp_masque_archive_path }}"
+    checksum: "{{ exit_warp_masque_packages[ansible_architecture].checksum }}"
+    owner: root
+    group: root
+    mode: "0644"
+  register: exit_warp_masque_download
+  retries: 3
+  delay: 10
+  until: exit_warp_masque_download is succeeded
+  when:
+    - awg_node_role == 'exit'
+    - exit_warp_enabled | bool
+    - exit_warp_masque_enabled | bool
+
+- name: Каталог распаковки usque
+  ansible.builtin.file:
+    path: "{{ exit_warp_masque_unpack_dir }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0700"
+  when:
+    - awg_node_role == 'exit'
+    - exit_warp_enabled | bool
+    - exit_warp_masque_enabled | bool
+
+# Архив выпуска - zip. Его распаковывает Python, который есть на каждом
+# сервере: пакет unzip ради одного файла не ставится.
+- name: Распаковка выпуска usque
+  ansible.builtin.command:
+    argv:
+      - /usr/bin/python3
+      - -I
+      - -m
+      - zipfile
+      - -e
+      - "{{ exit_warp_masque_archive_path }}"
+      - "{{ exit_warp_masque_unpack_dir }}"
+    creates: "{{ exit_warp_masque_unpack_dir }}/usque"
+  when:
+    - awg_node_role == 'exit'
+    - exit_warp_enabled | bool
+    - exit_warp_masque_enabled | bool
+
+- name: Установка программы usque
+  ansible.builtin.copy:
+    src: "{{ exit_warp_masque_unpack_dir }}/usque"
+    dest: "{{ exit_warp_masque_path }}"
+    remote_src: true
+    owner: root
+    group: root
+    mode: "0755"
+  register: exit_warp_masque_binary
+  when:
+    - awg_node_role == 'exit'
+    - exit_warp_enabled | bool
+    - exit_warp_masque_enabled | bool
 
 # --- Включено: регистрация устройства WARP ---
 
@@ -192,6 +293,66 @@
     - awg_node_role == 'exit'
     - exit_warp_enabled | bool
     - not (exit_warp_registered | bool)
+
+# --- Включено: регистрация устройства WARP для MASQUE ---
+
+# У MASQUE свой ключ устройства, поэтому и регистрация своя: второе бесплатное
+# устройство WARP с этого сервера. Правило то же, что у wgcf: неудача deploy не
+# останавливает, следующий kalimera-deploy --resume пробует снова.
+- name: Поиск настроек MASQUE
+  ansible.builtin.stat:
+    path: "{{ exit_warp_masque_config_path }}"
+  register: exit_warp_masque_config
+  when:
+    - awg_node_role == 'exit'
+    - exit_warp_enabled | bool
+    - exit_warp_masque_enabled | bool
+
+- name: Состояние регистрации MASQUE
+  ansible.builtin.set_fact:
+    exit_warp_masque_registered: "{{ exit_warp_masque_config.stat.exists | default(false) }}"
+  when:
+    - awg_node_role == 'exit'
+    - exit_warp_enabled | bool
+    - exit_warp_masque_enabled | bool
+
+# Пауза нужна, только когда в этом запуске уже обращались к Cloudflare за
+# регистрацией wgcf.
+- name: Пауза между двумя регистрациями в Cloudflare WARP
+  ansible.builtin.wait_for:
+    timeout: "{{ exit_warp_masque_register_pause_seconds | int }}"
+  when:
+    - awg_node_role == 'exit'
+    - exit_warp_enabled | bool
+    - exit_warp_masque_enabled | bool
+    - not (exit_warp_masque_registered | bool)
+    - not (exit_warp_profile.stat.exists | default(false))
+
+- name: Регистрация устройства WARP для MASQUE
+  ansible.builtin.include_tasks: register_masque.yml
+  loop: "{{ range(1, exit_warp_register_attempts | int + 1) | list }}"
+  loop_control:
+    loop_var: exit_warp_attempt
+    label: "попытка {{ exit_warp_attempt }}"
+  when:
+    - awg_node_role == 'exit'
+    - exit_warp_enabled | bool
+    - exit_warp_masque_enabled | bool
+    - not (exit_warp_masque_registered | bool)
+
+- name: Предупреждение о несостоявшейся регистрации MASQUE
+  ansible.builtin.debug:
+    msg: >-
+      ВНИМАНИЕ: устройство WARP для запасного протокола MASQUE не
+      зарегистрировано после {{ exit_warp_register_attempts }} попыток. Выход
+      через WARP работает по WireGuard, как раньше; если WireGuard этому серверу
+      не ответит, перейти на MASQUE сторож не сможет. Регистрацию повторит
+      следующий запуск kalimera-deploy --resume.
+  when:
+    - awg_node_role == 'exit'
+    - exit_warp_enabled | bool
+    - exit_warp_masque_enabled | bool
+    - not (exit_warp_masque_registered | bool)
 
 # --- Включено: сторож ---
 
@@ -242,8 +403,76 @@
     - awg_node_role == 'exit'
     - exit_warp_enabled | bool
 
+# Служба только ставится: при запуске сервера она не включается и ролью не
+# запускается. Её запускает сторож, когда WireGuard не отвечает.
+- name: Модуль systemd туннеля MASQUE
+  ansible.builtin.template:
+    src: kalimera-exit-warp-masque.service.j2
+    dest: "/etc/systemd/system/{{ exit_warp_masque_service_name }}"
+    owner: root
+    group: root
+    mode: "0644"
+  register: exit_warp_masque_unit
+  notify: Перечитать модули systemd сторожа WARP
+  when:
+    - awg_node_role == 'exit'
+    - exit_warp_enabled | bool
+    - exit_warp_masque_enabled | bool
+
 - name: Применение модулей systemd сторожа WARP
   ansible.builtin.meta: flush_handlers
+
+# try-restart перезапускает только работающую службу: остановленную сторожем он
+# не трогает.
+- name: Перезапуск работающего туннеля MASQUE после обновления программы или модуля
+  ansible.builtin.command:
+    argv: [/usr/bin/systemctl, try-restart, "{{ exit_warp_masque_service_name }}"]
+  changed_when: true
+  when:
+    - awg_node_role == 'exit'
+    - exit_warp_enabled | bool
+    - exit_warp_masque_enabled | bool
+    - exit_warp_masque_binary is changed or exit_warp_masque_unit is changed
+
+# --- Включено, но MASQUE выключен: снять службу и программу usque ---
+
+- name: Поиск службы выключенного туннеля MASQUE
+  ansible.builtin.stat:
+    path: "/etc/systemd/system/{{ exit_warp_masque_service_name }}"
+  register: exit_warp_masque_stale
+  when:
+    - awg_node_role == 'exit'
+    - exit_warp_enabled | bool
+    - not (exit_warp_masque_enabled | bool)
+
+# Сторож с новыми настройками сам возвращается к WireGuard и удаляет интерфейс,
+# оставшийся от MASQUE.
+- name: Остановка выключенного туннеля MASQUE
+  ansible.builtin.systemd_service:
+    name: "{{ exit_warp_masque_service_name }}"
+    state: stopped
+  failed_when: false
+  when:
+    - awg_node_role == 'exit'
+    - exit_warp_enabled | bool
+    - not (exit_warp_masque_enabled | bool)
+    - exit_warp_masque_stale.stat.exists
+
+# Настройки usque с регистрацией остаются в каталоге секретов.
+- name: Удаление файлов выключенного туннеля MASQUE
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: absent
+  loop:
+    - "/etc/systemd/system/{{ exit_warp_masque_service_name }}"
+    - "{{ exit_warp_masque_path }}"
+    - "{{ exit_warp_masque_archive_path }}"
+    - "{{ exit_warp_masque_unpack_dir }}"
+  notify: Перечитать модули systemd сторожа WARP
+  when:
+    - awg_node_role == 'exit'
+    - exit_warp_enabled | bool
+    - not (exit_warp_masque_enabled | bool)
 
 - name: Включение таймера сторожа WARP
   ansible.builtin.systemd_service:
@@ -291,9 +520,11 @@
     name: "{{ item }}"
     enabled: false
     state: stopped
+  # Сначала сторож, потом служба MASQUE: иначе сторож запустил бы её снова.
   loop:
     - "{{ exit_warp_timer_name }}"
     - "{{ exit_warp_service_name }}"
+    - "{{ exit_warp_masque_service_name }}"
   failed_when: false
   when:
     - awg_node_role == 'exit'
@@ -314,7 +545,7 @@
     - exit_warp_stale_config.stat.exists
 
 # Каталог секретов WARP не удаляется: повторное включение не должно
-# регистрировать устройство заново.
+# регистрировать устройства заново.
 - name: Удаление файлов выключенного выхода через WARP
   ansible.builtin.file:
     path: "{{ item }}"
@@ -322,12 +553,16 @@
   loop:
     - "/etc/systemd/system/{{ exit_warp_timer_name }}"
     - "/etc/systemd/system/{{ exit_warp_service_name }}"
+    - "/etc/systemd/system/{{ exit_warp_masque_service_name }}"
     - "{{ exit_warp_command_path }}"
     - "{{ exit_warp_script_path }}"
     - "{{ exit_warp_config_dir }}"
     - "{{ exit_warp_state_dir }}"
     - "{{ exit_warp_data_dir }}"
     - "{{ exit_warp_wgcf_path }}"
+    - "{{ exit_warp_masque_path }}"
+    - "{{ exit_warp_masque_archive_path }}"
+    - "{{ exit_warp_masque_unpack_dir }}"
     - "{{ exit_warp_modules_load_path }}"
     - "{{ exit_warp_networkd_dropin_path }}"
   notify: Перечитать модули systemd сторожа WARP

@@ -826,6 +826,14 @@
             grep -Fxq '/etc/kalimera-warp/profile.conf' {{ rendered_shell_root }}/server-audit-exit-warp
             grep -Fxq '/usr/local/sbin/kalimera-exit-warp' {{ rendered_shell_root }}/awg-managed-integrity-exit-warp
             grep -Fxq '/usr/local/libexec/kalimera/wgcf' {{ rendered_shell_root }}/awg-managed-integrity-exit-warp
+            grep -Fxq "check 'программа и служба туннеля MASQUE установлены' exit_warp_masque_files_present" {{ rendered_shell_root }}/awg-health-exit-warp
+            grep -Fq "'программа и служба туннеля MASQUE установлены')" {{ rendered_shell_root }}/self-heal-exit-warp
+            grep -Fxq '/etc/kalimera-warp/usque.json' {{ rendered_shell_root }}/server-audit-exit-warp
+            grep -Fxq '    local -a outbound_units=(kalimera-exit-warp-masque.service)' {{ rendered_shell_root }}/server-audit-exit-warp
+            grep -Fxq '    local -a outbound_units=(kalimera-transit-tls.service)' {{ rendered_shell_root }}/server-audit-exit-transit
+            ! grep -Fq 'kalimera-exit-warp-masque.service' {{ rendered_shell_root }}/server-audit-exit-transit
+            grep -Fxq '/usr/local/libexec/kalimera/usque' {{ rendered_shell_root }}/awg-managed-integrity-exit-warp
+            grep -Fxq '/etc/systemd/system/kalimera-exit-warp-masque.service' {{ rendered_shell_root }}/awg-managed-integrity-exit-warp
             grep -Fxq 'readonly exit_warp=/usr/local/sbin/exit-warp' {{ rendered_shell_root }}/kalimera-report-exit-warp
             grep -Fxq "readonly exit_warp=''" {{ rendered_shell_root }}/kalimera-report-entry-standby
             python3 -m py_compile {{ rendered_shell_root }}/kalimera-status-exit-warp

@@ -647,9 +647,16 @@ handshake_recent_or_awaited() {
 # Туннель, в который сейчас ведёт маршрут таблицы EXIT: его выбирает переключатель
 # путей (exit-path). Пока он ничего не выбрал - основной.
 active_exit_if() {
-    local candidate=""
+    local candidate="" prefer=""
     if [[ -r {{ entry_exit_path_active_file | default('/run/kalimera-exit-path/active') | quote }} ]]; then
         read -r candidate <{{ entry_exit_path_active_file | default('/run/kalimera-exit-path/active') | quote }} || candidate=""
+    elif [[ -r {{ entry_exit_path_prefer_file | default('/var/lib/kalimera-exit-path/prefer') | quote }} ]]; then
+        # До первой проверки переключателя после перезагрузки маршрут стоит в
+        # туннеле предпочитаемого пути: так его ставит служба маршрутизации.
+        read -r prefer <{{ entry_exit_path_prefer_file | default('/var/lib/kalimera-exit-path/prefer') | quote }} || prefer=""
+        if [[ "$prefer" == standby ]]; then
+            candidate={{ entry_standby_exit_interface | default('awg4') | quote }}
+        fi
     fi
     if [[ "$candidate" == {{ entry_standby_exit_interface | default('awg4') | quote }} ]] &&
             ip link show "$candidate" >/dev/null 2>&1; then
@@ -1287,6 +1294,16 @@ exit_warp_files_present() {
 }
 check 'таймер сторожа WARP' exit_warp_timer_ready
 check 'программа и настройки сторожа WARP установлены' exit_warp_files_present
+{% if exit_warp_masque_enabled | default(true) | bool %}
+# Запасной протокол WARP, MASQUE: служба не включена при запуске сервера и
+# обычно не работает - её запускает сторож. Проверяется только, что она и её
+# программа установлены.
+exit_warp_masque_files_present() {
+    [[ -x {{ exit_warp_masque_path | default('/usr/local/libexec/kalimera/usque') | quote }} ]] &&
+        [[ -r {{ ('/etc/systemd/system/' ~ (exit_warp_masque_service_name | default('kalimera-exit-warp-masque.service'))) | quote }} ]]
+}
+check 'программа и служба туннеля MASQUE установлены' exit_warp_masque_files_present
+{% endif %}
 {% endif %}
 {% if exit_reverse_probe_enabled | default(false) | bool %}
 # Обратная проверка: здесь проверяется только то, что установлено на сервере.

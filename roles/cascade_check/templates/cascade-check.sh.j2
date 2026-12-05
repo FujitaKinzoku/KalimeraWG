@@ -32,6 +32,9 @@ exit_code=0
 sum_verdict=OK
 sum_title=''
 plain_line=''
+# Какой EXIT переключатель путей считает обычным: primary, пока командой
+# exit-path prefer standby обычным не назначен резервный.
+preferred_exit=primary
 declare -A counts=()
 # Строки итоговой сводки: цвет (или SEP - разделитель групп) и текст.
 sum_color=()
@@ -347,8 +350,11 @@ section_absent() {
 }
 
 # Состояние путей до EXIT по данным переключателя: отвечает ли каждый туннель и
-# через какой сейчас идёт зарубежный трафик. Работа на резервном пути и не
-# отвечающий резерв - замечания: каскад работает, но запаса больше нет.
+# через какой сейчас идёт зарубежный трафик. Работа не на обычном пути и не
+# отвечающий резерв - замечания: каскад работает, но запаса больше нет. Какой
+# путь обычный, решает переключатель: по умолчанию основной EXIT, после
+# exit-path prefer standby - резервный, и тогда трафик на нём замечанием не
+# считается. Об этом переключатель сообщает отдельной строкой сведений.
 path_rows() {
     local level text seen=0
     if [[ ! -x "$exit_path_bin" ]]; then
@@ -360,6 +366,9 @@ path_rows() {
         # в отчёте это обычная строка без замечания.
         [[ "$level" == OK || "$level" == WARN || "$level" == INFO ]] || continue
         seen=$((seen + 1))
+        if [[ "$text" == 'предпочитаемый путь: '*'(exit-path prefer standby)' ]]; then
+            preferred_exit=standby
+        fi
         if [[ "$level" != WARN ]]; then
             emit_row ENTRY OK "пути до EXIT: $text" '' ''
         else
@@ -369,6 +378,37 @@ path_rows() {
     if (( seen == 0 )); then
         emit_row ENTRY WARN 'пути до EXIT' 'переключатель путей не сообщил состояние' 'на ENTRY: systemctl --no-pager status kalimera-exit-path.timer'
     fi
+}
+
+# Статус и название строки «выход в интернет» из отчёта EXIT: её собирает сторож
+# WARP на самом сервере. Пусто, если такой строки нет.
+warp_row_of() {
+    awk -F'\t' -v wanted="$1" '$1 == wanted && index($3, "выход в интернет: ") == 1 { print $2 "\t" $3; exit }' "$rows_file"
+}
+
+# Выход через WARP на обоих EXIT и предпочитаемый путь. Когда на обычном EXIT
+# WARP не отвечает, а на втором работает, зарубежный трафик выходит с
+# собственного адреса сервера, хотя рядом есть сервер, где он шёл бы через
+# WARP: отчёт предлагает поменять серверы ролями и называет команду. Строки
+# нет, если WARP работает на обоих серверах, не отвечает на обоих, выключен
+# оператором или ещё включается, а также если обычным уже назначен сервер, на
+# котором он работает. Вызывается после получения отчётов обоих EXIT.
+warp_prefer_row() {
+    local usual=EXIT other=EXIT2 usual_label='основной EXIT' other_label='резервный EXIT'
+    local other_place='резервном EXIT' target=standby
+    if [[ "$preferred_exit" == standby ]]; then
+        usual=EXIT2
+        other=EXIT
+        usual_label='резервный EXIT'
+        other_label='основной EXIT'
+        other_place='основном EXIT'
+        target=primary
+    fi
+    [[ "$(warp_row_of "$usual")" == $'WARN\tвыход в интернет: напрямую'* ]] || return 0
+    [[ "$(warp_row_of "$other")" == $'OK\tвыход в интернет: через WARP'* ]] || return 0
+    emit_row ENTRY WARN "выход через WARP работает только на $other_place" \
+        "предпочитаемый путь - $usual_label, и зарубежный трафик выходит с его собственного адреса" \
+        "сделать $other_label предпочитаемым, на ENTRY: exit-path prefer $target; описание: docs/standby-exit.md"
 }
 
 link_rows() {
@@ -929,6 +969,7 @@ main() {
     collect_remote EXIT "$exit_host" "$exit_port"
     if [[ "$standby_present" == true ]]; then
         collect_remote EXIT2 "$standby_host" "$standby_port"
+        warp_prefer_row
     fi
     if [[ "$front_present" == true ]]; then
         collect_remote FRONT "$front_host" "$front_port"

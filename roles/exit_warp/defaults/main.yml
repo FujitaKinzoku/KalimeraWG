@@ -6,8 +6,10 @@
 # Роль выполняется на каждом EXIT, основном и резервном.
 exit_warp_enabled: false
 
-# Интерфейс WireGuard до Cloudflare. Его создаёт и настраивает сторож, а не
-# wg-quick: маршрут по умолчанию сервера не меняется.
+# Интерфейс туннеля до Cloudflare. При WireGuard его создаёт и настраивает
+# сторож, а не wg-quick; при MASQUE - программа usque. Имя одно для обоих
+# протоколов: от него зависят таблица маршрутов, правила и межсетевой экран.
+# Маршрут по умолчанию сервера не меняется.
 exit_warp_interface: kwarp
 # Таблица маршрутов с единственным маршрутом через интерфейс WARP.
 exit_warp_table: 4100
@@ -100,6 +102,48 @@ exit_warp_register_unit: kalimera-wgcf-register
 exit_warp_register_attempts: 3
 exit_warp_register_timeout_seconds: 120
 
+# Запасной протокол WARP - MASQUE (HTTP/3 поверх UDP 443). Части серверов
+# Cloudflare на WireGuard не отвечает совсем: когда полный круг по серверам
+# Cloudflare прошёл без ответа, сторож переходит на MASQUE сам. Отдельного ключа
+# установщика нет: MASQUE - часть выхода через WARP и включается вместе с ним.
+exit_warp_masque_enabled: true
+# usque - неофициальный клиент WARP по протоколу MASQUE
+# (github.com/Diniboy1123/usque, MIT). Регистрирует своё устройство WARP и держит
+# туннель; в отличие от wgcf работает постоянно, пока туннель идёт через MASQUE.
+exit_warp_masque_version: "4.2.1"
+exit_warp_masque_path: /usr/local/libexec/kalimera/usque
+exit_warp_masque_packages:
+  x86_64:
+    url: "https://github.com/Diniboy1123/usque/releases/download/v{{ exit_warp_masque_version }}/usque_{{ exit_warp_masque_version }}_linux_amd64.zip"
+    checksum: sha256:4117e20695078af9c11edecd1a826c009bbc7ea0b7f64458612b4198910bc313
+  aarch64:
+    url: "https://github.com/Diniboy1123/usque/releases/download/v{{ exit_warp_masque_version }}/usque_{{ exit_warp_masque_version }}_linux_arm64.zip"
+    checksum: sha256:c88b061c2a567f30813d7505637d1fb6fe7ec5898b5b61fd05122409fa5ad925
+# Архив выпуска и каталог, в который он распаковывается. Версия в имени: новая
+# версия скачивается и ставится заново, прежняя - нет.
+exit_warp_masque_archive_path: "/var/cache/ansible/usque-{{ exit_warp_masque_version }}.zip"
+exit_warp_masque_unpack_dir: "/var/cache/ansible/usque-{{ exit_warp_masque_version }}"
+# Настройки usque с ключом устройства MASQUE: в том же защищённом каталоге, что
+# и регистрация wgcf, и так же остаются при выключении функции.
+exit_warp_masque_config_path: "{{ exit_warp_secret_dir }}/usque.json"
+# Служба туннеля MASQUE. При запуске сервера не включается: её запускает и
+# останавливает сторож.
+exit_warp_masque_service_name: kalimera-exit-warp-masque.service
+exit_warp_masque_port: 443
+# Пауза перед перезапуском usque после сбоя.
+exit_warp_masque_restart_seconds: 15
+# Сколько секунд туннель MASQUE может быть неисправен, прежде чем сторож снова
+# пробует WireGuard: один круг по серверам Cloudflare, затем опять MASQUE.
+exit_warp_masque_give_up_seconds: 900
+# Когда не отвечают оба протокола, сторож остаётся на MASQUE и пробует
+# WireGuard не чаще, чем раз в этот срок.
+exit_warp_masque_retry_wireguard_seconds: 21600
+# Временный каталог и одноразовая служба регистрации устройства MASQUE.
+exit_warp_masque_register_state: kalimera-usque
+exit_warp_masque_register_unit: kalimera-usque-register
+# Две регистрации с одного адреса подряд Cloudflare может отклонить.
+exit_warp_masque_register_pause_seconds: 10
+
 # Сторож: программа, настройки, состояние, журнал переключений.
 exit_warp_script_path: /usr/local/sbin/kalimera-exit-warp
 exit_warp_command_path: /usr/local/sbin/exit-warp
@@ -111,7 +155,7 @@ exit_warp_timer_name: kalimera-exit-warp.timer
 # Пользователь, от имени которого работает резолвер EXIT. Его запросы идут через
 # WARP, только если резолвер установлен (entry_dns_default_via_exit).
 exit_warp_resolver_user: unbound
-# Модуль ядра wireguard загружается при запуске сервера, а systemd-networkd при
-# перезапуске не удаляет правила маршрутизации сторожа.
+# Модули ядра wireguard и tun (для MASQUE) загружаются при запуске сервера, а
+# systemd-networkd при перезапуске не удаляет правила маршрутизации сторожа.
 exit_warp_modules_load_path: /etc/modules-load.d/kalimera-exit-warp.conf
 exit_warp_networkd_dropin_path: /etc/systemd/networkd.conf.d/60-kalimera-exit-warp.conf

@@ -57,3 +57,12 @@ EXIT закреплённый выпуск [ViRb3/wgcf](https://github.com/ViRb3
 и не изменяется; лицензия MIT и уведомления правообладателей остаются за
 проектом wgcf. Проект wgcf не связан с Cloudflare. Версия и контрольные суммы
 указаны в `docs/upstream.md`.
+
+## usque
+
+Когда включён выход через WARP (`docs/exit-warp.md`), KalimeraWG загружает на
+EXIT закреплённый выпуск [Diniboy1123/usque](https://github.com/Diniboy1123/usque) -
+неофициальный клиент Cloudflare WARP по протоколу MASQUE. Программа не
+включается в этот репозиторий и не изменяется; лицензия MIT и уведомления
+правообладателей остаются за проектом usque. Проект usque не связан с
+Cloudflare. Версия и контрольные суммы указаны в `docs/upstream.md`.

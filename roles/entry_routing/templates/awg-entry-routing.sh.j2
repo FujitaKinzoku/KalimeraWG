@@ -10,6 +10,7 @@ readonly EXIT_IF={{ entry_exit_interface | quote }}
 # путей (exit-path). Пока он ничего не выбрал или резервного EXIT нет - в основной.
 readonly -a EXIT_IFS=("$EXIT_IF"{% if entry_standby_exit_enabled | default(false) | bool %} {{ entry_standby_exit_interface | default('awg4') | quote }}{% endif %})
 readonly EXIT_PATH_ACTIVE_FILE={{ entry_exit_path_active_file | default('/run/kalimera-exit-path/active') | quote }}
+readonly EXIT_PATH_PREFER_FILE={{ entry_exit_path_prefer_file | default('/var/lib/kalimera-exit-path/prefer') | quote }}
 readonly PROXY_IF={{ entry_ru_proxy_interface | quote }}
 readonly WAN_IF={{ entry_wan_interface | quote }}
 readonly EXIT_MARK={{ entry_exit_mark | quote }}
@@ -62,9 +63,18 @@ interface_is_up() {
 }
 
 active_exit_if() {
-    local candidate="" known
+    local candidate="" known prefer=""
     if [[ -r "$EXIT_PATH_ACTIVE_FILE" ]]; then
         read -r candidate <"$EXIT_PATH_ACTIVE_FILE" || candidate=""
+    elif [[ -n "${EXIT_IFS[1]:-}" && -r "$EXIT_PATH_PREFER_FILE" ]]; then
+        # После перезагрузки ENTRY переключатель путей ещё не работал, и файла с
+        # действующим путём нет. Маршрут сразу ставится в туннель предпочитаемого
+        # пути (exit-path prefer): иначе трафик первые секунды шёл бы через другой
+        # сервер, и первая проверка переключателя переводила бы его на ходу.
+        read -r prefer <"$EXIT_PATH_PREFER_FILE" || prefer=""
+        if [[ "$prefer" == standby ]]; then
+            candidate="${EXIT_IFS[1]}"
+        fi
     fi
     for known in "${EXIT_IFS[@]}"; do
         if [[ "$candidate" == "$known" ]] && ip link show "$known" >/dev/null 2>&1; then

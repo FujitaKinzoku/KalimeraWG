@@ -2,10 +2,17 @@
 """Сторож выхода через WARP на EXIT.
 
 Трафик клиентов каскада и запросы резолвера EXIT уходят в интернет не с
-собственного адреса сервера, а через туннель WireGuard до Cloudflare WARP:
-адрес, с которым соединяется ENTRY, и адрес, который видят сайты, - разные.
-Собственный трафик сервера (SSH, туннель до ENTRY, обновления, Telegram, обмен
-долями ключа хранилища) через WARP не идёт никогда.
+собственного адреса сервера, а через туннель до Cloudflare WARP: адрес, с
+которым соединяется ENTRY, и адрес, который видят сайты, - разные. Собственный
+трафик сервера (SSH, туннель до ENTRY, обновления, Telegram, обмен долями ключа
+хранилища) через WARP не идёт никогда.
+
+У WARP два протокола. Основной - WireGuard из ядра. Запасной - MASQUE (HTTP/3
+поверх UDP 443): его держит отдельная служба с программой usque, а сторож её
+запускает и останавливает. Части серверов Cloudflare на WireGuard не отвечает
+совсем: когда полный круг по серверам Cloudflare прошёл без ответа, сторож
+переходит на MASQUE. Интерфейс у обоих протоколов называется одинаково, поэтому
+таблица маршрутов, правила и межсетевой экран от протокола не зависят.
 
 WARP - сторонняя бесплатная служба, и её отказ не должен останавливать клиентов.
 Программа раз в несколько секунд проверяет туннель и решает, куда направить
@@ -19,18 +26,20 @@ WARP - сторонняя бесплатная служба, и её отказ 
     должен метаться между двумя адресами.
 
 Туннель исправен, когда выполнены все три условия: свежее рукопожатие с
-Cloudflare; проверочная страница Cloudflare, запрошенная через туннель, отвечает
-warp=on; через туннель отвечают адреса вне сети Cloudflare. Одного рукопожатия
-мало: оно есть и тогда, когда через туннель ничего не проходит. Если те же
-адреса не отвечают и напрямую, у сервера нет связи совсем: тогда ничего не
-меняется и сообщение не отправляется.
+Cloudflare (у MASQUE вместо него - работающая служба и её интерфейс);
+проверочная страница Cloudflare, запрошенная через туннель, отвечает warp=on;
+через туннель отвечают адреса вне сети Cloudflare. Одного рукопожатия мало: оно
+есть и тогда, когда через туннель ничего не проходит. Если те же адреса не
+отвечают и напрямую, у сервера нет связи совсем: тогда ничего не меняется и
+сообщение не отправляется.
 
 Направление задают два правила маршрутизации, которые существуют, только пока
 трафик идёт через WARP. Интерфейс, таблица маршрутов, подмена адреса и ограничение
 MSS остаются всегда: без переключаемых правил через них ничего не идёт.
 
 Состояние лежит в /run и после перезагрузки начинается заново. Выбор оператора
-(exit-warp off) и журнал переключений хранятся в /var/lib.
+(exit-warp off), журнал переключений и протокол, на котором туннель работал в
+последний раз, хранятся в /var/lib.
 """
 
 from __future__ import annotations
@@ -248,6 +257,11 @@ NOTICE_KEEP_SECONDS = 6 * 3600
 NOTICES_KEPT = 4
 # Состояние старше этого срока значит, что сторож не работает.
 STALE_SECONDS = 180
+# Протоколы туннеля WARP: WireGuard из ядра и MASQUE, который держит usque.
+TRANSPORTS = ("wireguard", "masque")
+TRANSPORT_TITLES = {"wireguard": "WireGuard", "masque": "MASQUE"}
+# Сведения ядра об интерфейсах: вид интерфейса и счётчики байт.
+SYSFS_NET = Path("/sys/class/net")
 
 
 class Config:
@@ -294,6 +308,25 @@ class Config:
         self.state_dir = Path(document["state_dir"])
         self.data_dir = Path(document["data_dir"])
         self.notify_command = [str(item) for item in document.get("notify_command", [])]
+        # Запасной протокол WARP. Без этого раздела сторож знает только WireGuard.
+        masque = document.get("masque") or {}
+        if not isinstance(masque, dict):
+            raise ValueError("настройки MASQUE заданы неверно")
+        self.masque_enabled = bool(masque.get("enabled", False))
+        self.masque_binary = Path(masque.get("binary", "/usr/local/libexec/kalimera/usque"))
+        self.masque_config = Path(masque.get("config", "/etc/kalimera-warp/usque.json"))
+        self.masque_unit = str(masque.get("unit", "kalimera-exit-warp-masque.service"))
+        self.masque_unit_dir = Path(masque.get("unit_dir", "/etc/systemd/system"))
+        self.masque_port = int(masque.get("port", 443))
+        # Сколько секунд туннель MASQUE может быть неисправен, прежде чем сторож
+        # снова попробует WireGuard, и как редко он пробует WireGuard, когда не
+        # отвечают оба протокола.
+        self.masque_give_up = int(masque.get("give_up_seconds", 900))
+        self.masque_retry_wireguard = int(masque.get("retry_wireguard_seconds", 21600))
+        if not re.fullmatch(r"[A-Za-z0-9@_.-]{1,200}\.service", self.masque_unit):
+            raise ValueError("имя службы MASQUE задано неверно")
+        if self.masque_give_up < 1 or self.masque_retry_wireguard < 1 or not 1 <= self.masque_port <= 65535:
+            raise ValueError("сроки и порт MASQUE должны быть положительными")
         if not re.fullmatch(r"[a-z][a-z0-9_-]{0,14}", self.interface):
             raise ValueError("имя интерфейса WARP задано неверно")
         if not self.targets or not 1 <= self.quorum <= len(self.targets):
@@ -322,6 +355,16 @@ class Config:
     def reported_file(self) -> Path:
         """О какой причине, по которой WARP не настраивается, уже ушло сообщение."""
         return self.data_dir / "reported"
+
+    @property
+    def transport_file(self) -> Path:
+        """Протокол, на котором трафик шёл через WARP в последний раз."""
+        return self.data_dir / "transport"
+
+    @property
+    def transport_reported_file(self) -> Path:
+        """О каком событии с протоколами уже ушло сообщение: masque или nothing."""
+        return self.data_dir / "transport-reported"
 
     @property
     def priorities(self) -> list[int]:
@@ -372,6 +415,16 @@ def empty_state(cfg: Config, now: int) -> dict:
         "endpoint": {"index": 0, "stale_ticks": 0, "address": "", "chosen": False, "steps": 0, "count": 0},
         "notices": [],
         "notified": "",
+        # Протокол туннеля. После перезагрузки - тот, на котором WARP работал.
+        "transport": remembered_transport(cfg),
+        # С какого времени нынешний протокол не даёт исправного туннеля.
+        "unanswered_since": None,
+        # Что не ответило с последнего успеха. Оба сразу - «ничего не отвечает».
+        "wireguard_silent": False,
+        "masque_silent": False,
+        "nothing_answers": False,
+        # Когда закончился последний круг WireGuard без ответа.
+        "wireguard_tried": None,
     }
 
 
@@ -405,12 +458,42 @@ def read_state(cfg: Config, now: int) -> dict:
     state["notices"] = [
         item for item in state["notices"] if isinstance(item, dict) and isinstance(item.get("text"), str)
     ]
+    if state["transport"] not in TRANSPORTS:
+        state["transport"] = "wireguard"
     return state
 
 
 def write_state(cfg: Config, state: dict) -> None:
     cfg.state_dir.mkdir(mode=0o755, parents=True, exist_ok=True)
     atomic_write(cfg.state_dir / "state.json", json.dumps(state, ensure_ascii=False) + "\n")
+
+
+def read_word(path: Path) -> str:
+    """Одно слово из файла-отметки; пустая строка, если файла нет."""
+    try:
+        return path.read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
+
+
+def write_word(cfg: Config, path: Path, word: str) -> None:
+    """Записать файл-отметку в /var/lib; пустое слово удаляет файл."""
+    if read_word(path) == word:
+        return
+    try:
+        if word:
+            cfg.data_dir.mkdir(mode=0o755, parents=True, exist_ok=True)
+            atomic_write(path, word + "\n")
+        else:
+            path.unlink(missing_ok=True)
+    except OSError as error:
+        log(f"отметка {path.name} не записана: {error}")
+
+
+def remembered_transport(cfg: Config) -> str:
+    """Протокол, с которого начинать после перезагрузки: тот, что работал."""
+    word = read_word(cfg.transport_file)
+    return word if word in TRANSPORTS else "wireguard"
 
 
 def operator_off(cfg: Config) -> bool:
@@ -543,6 +626,74 @@ def resolve_ipv4(host: str, timeout: float = 8.0) -> str:
 
 def interface_exists(cfg: Config) -> bool:
     return run(["ip", "link", "show", "dev", cfg.interface]).returncode == 0
+
+
+def read_sysfs(interface: str, name: str) -> str | None:
+    """Строка из /sys/class/net/ИНТЕРФЕЙС; None, если интерфейса или файла нет."""
+    try:
+        return (SYSFS_NET / interface / name).read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+
+
+def interface_kind(cfg: Config) -> str:
+    """Чей это интерфейс: wireguard, tun (его создаёт usque), other или '' - его нет."""
+    described = read_sysfs(cfg.interface, "uevent")
+    if described is None:
+        return ""
+    if read_sysfs(cfg.interface, "tun_flags") is not None:
+        return "tun"
+    return "wireguard" if "DEVTYPE=wireguard" in described.split() else "other"
+
+
+# --- Запасной протокол MASQUE ---
+
+
+def masque_available(cfg: Config) -> bool:
+    """Можно ли перейти на MASQUE: есть программа, регистрация и служба."""
+    try:
+        return (
+            cfg.masque_enabled
+            and cfg.masque_binary.is_file()
+            and cfg.masque_config.is_file()
+            and (cfg.masque_unit_dir / cfg.masque_unit).is_file()
+        )
+    except OSError:
+        return False
+
+
+def masque_service_state(cfg: Config) -> str:
+    """Состояние службы MASQUE словами systemd: active, activating, inactive, failed."""
+    shown = run(["systemctl", "is-active", cfg.masque_unit])
+    words = shown.stdout.split()
+    return words[0] if words else "unknown"
+
+
+def stop_masque(cfg: Config) -> None:
+    """Остановить службу MASQUE, если она работает или перезапускается."""
+    # От настроек это не зависит: службу, оставшуюся от выключенного MASQUE,
+    # тоже нужно остановить раньше, чем удалять её интерфейс. Сервер, на котором
+    # службы нет вовсе, systemd не опрашивает.
+    try:
+        installed = (cfg.masque_unit_dir / cfg.masque_unit).is_file()
+    except OSError:
+        installed = False
+    if installed and masque_service_state(cfg) not in ("inactive", "failed", "unknown"):
+        run(["systemctl", "stop", cfg.masque_unit], timeout=30)
+
+
+def masque_endpoint(cfg: Config) -> str:
+    """Сервер Cloudflare для MASQUE: «адрес:порт».
+
+    Из настроек usque берётся одно открытое поле с адресом; ключи и токен
+    учётной записи сторож не читает.
+    """
+    try:
+        document = json.loads(cfg.masque_config.read_text(encoding="utf-8"))
+        address = ipaddress.IPv4Address(str(document["endpoint_v4"]))
+    except (OSError, ValueError, KeyError, TypeError):
+        return ""
+    return f"{address}:{cfg.masque_port}"
 
 
 def tunnel_configured(cfg: Config, profile: dict) -> bool:
@@ -757,9 +908,69 @@ def remove_firewall(cfg: Config) -> None:
                 break
 
 
+def ensure_routing(cfg: Config) -> str:
+    """Таблица маршрутов, постоянные правила и межсетевой экран: одни для обоих протоколов."""
+    route = run(["ip", "-4", "route", "show", "table", str(cfg.table)])
+    wanted = ["default", "dev", cfg.interface]
+    if not any(line.split()[:3] == wanted for line in route.stdout.splitlines()):
+        added = run(["ip", "-4", "route", "replace", "default", "dev", cfg.interface, "table", str(cfg.table)])
+        if added.returncode != 0:
+            return f"маршрут через {cfg.interface} в таблице {cfg.table} не создаётся"
+    ready, _changed = ensure_rules(permanent_rules(cfg))
+    if not ready:
+        return "постоянные правила маршрутизации WARP не создаются"
+    if not ensure_firewall(cfg):
+        return "правила подмены адреса и MSS для WARP не создаются"
+    return ""
+
+
+def tunnel_intact(cfg: Config, transport: str) -> bool:
+    """На месте ли интерфейс туннеля нынешнего протокола и маршрут через него.
+
+    Когда интерфейс исчезает, ядро убирает и маршрут из таблицы WARP: трафик
+    клиентов, который правила туда направляют, выходит с собственного адреса
+    сервера. Интерфейс, созданный заново, - уже другой туннель.
+    """
+    if interface_kind(cfg) != ("tun" if transport == "masque" else "wireguard"):
+        return False
+    route = run(["ip", "-4", "route", "show", "table", str(cfg.table)])
+    wanted = ["default", "dev", cfg.interface]
+    return any(line.split()[:3] == wanted for line in route.stdout.splitlines())
+
+
+def ensure_masque(cfg: Config, state: dict) -> str:
+    """Туннель MASQUE: служба usque и её интерфейс. Возвращает причину неудачи или ''.
+
+    Интерфейс, его адрес и MTU создаёт сама usque. Пока она его не создала,
+    причины неудачи нет: о том, что туннель ещё не готов, скажет проверка.
+    """
+    kind = interface_kind(cfg)
+    if kind == "wireguard":
+        # Интерфейс остался от WireGuard: usque не создаст свой с тем же именем.
+        if run(["ip", "link", "delete", "dev", cfg.interface]).returncode != 0:
+            return f"интерфейс {cfg.interface} от WireGuard не удаляется"
+        state["configured"] = ""
+        kind = ""
+    elif kind == "other":
+        return f"интерфейс {cfg.interface} занят: его создал не сторож WARP"
+    service = masque_service_state(cfg)
+    if service not in ("active", "activating"):
+        # Запуск без ожидания: проверка не должна стоять, пока usque соединяется.
+        if run(["systemctl", "start", "--no-block", cfg.masque_unit]).returncode != 0:
+            return f"служба туннеля MASQUE {cfg.masque_unit} не запускается"
+    if kind != "tun":
+        return ""
+    return ensure_routing(cfg)
+
+
 def ensure_tunnel(cfg: Config, profile: dict, state: dict) -> str:
     """Интерфейс, адрес, таблица и постоянные правила. Возвращает причину неудачи или ''."""
     created = False
+    # Служба MASQUE при WireGuard не работает: иначе она пыталась бы создать
+    # интерфейс с тем же именем. Её интерфейс, если он остался, удаляется.
+    stop_masque(cfg)
+    if interface_kind(cfg) == "tun":
+        run(["ip", "link", "delete", "dev", cfg.interface])
     if not interface_exists(cfg):
         if run(["ip", "link", "add", "dev", cfg.interface, "type", "wireguard"]).returncode != 0:
             return f"интерфейс {cfg.interface} не создаётся: модуль ядра wireguard недоступен"
@@ -779,18 +990,7 @@ def ensure_tunnel(cfg: Config, profile: dict, state: dict) -> str:
     if f" mtu {cfg.mtu} " not in link or "UP" not in flags:
         if run(["ip", "link", "set", "dev", cfg.interface, "mtu", str(cfg.mtu), "up"]).returncode != 0:
             return f"интерфейс {cfg.interface} не поднимается"
-    route = run(["ip", "-4", "route", "show", "table", str(cfg.table)])
-    wanted = ["default", "dev", cfg.interface]
-    if not any(line.split()[:3] == wanted for line in route.stdout.splitlines()):
-        added = run(["ip", "-4", "route", "replace", "default", "dev", cfg.interface, "table", str(cfg.table)])
-        if added.returncode != 0:
-            return f"маршрут через {cfg.interface} в таблице {cfg.table} не создаётся"
-    ready, _changed = ensure_rules(permanent_rules(cfg))
-    if not ready:
-        return "постоянные правила маршрутизации WARP не создаются"
-    if not ensure_firewall(cfg):
-        return "правила подмены адреса и MSS для WARP не создаются"
-    return ""
+    return ensure_routing(cfg)
 
 
 def tear_down(cfg: Config) -> None:
@@ -798,6 +998,8 @@ def tear_down(cfg: Config) -> None:
     remove_rules(cfg.priorities)
     remove_firewall(cfg)
     run(["ip", "-4", "route", "flush", "table", str(cfg.table)])
+    # Интерфейс MASQUE исчезает вместе со своей службой.
+    stop_masque(cfg)
     if interface_exists(cfg):
         run(["ip", "link", "delete", "dev", cfg.interface])
 
@@ -849,6 +1051,15 @@ def tunnel_counters(cfg: Config) -> tuple[str, int, int]:
         if len(words) >= 3 and words[1].isdigit() and words[2].isdigit():
             received, sent = int(words[1]), int(words[2])
     return endpoint, received, sent
+
+
+def masque_counters(cfg: Config) -> tuple[str, int, int]:
+    """То же для MASQUE: сервер из настроек usque, байты - со счётчиков интерфейса."""
+    counts = []
+    for name in ("statistics/rx_bytes", "statistics/tx_bytes"):
+        value = read_sysfs(cfg.interface, name) or ""
+        counts.append(int(value) if value.isdigit() else 0)
+    return masque_endpoint(cfg), counts[0], counts[1]
 
 
 def tcp_connect(interface: str | None, host: str, port: int, timeout: float) -> bool:
@@ -938,12 +1149,14 @@ def current_trace(cfg: Config, state: dict | None, now: int) -> str:
     return value
 
 
-def check_health(cfg: Config, now: int, state: dict | None = None) -> dict:
+def check_health(cfg: Config, now: int, state: dict | None = None, transport: str = "wireguard") -> dict:
     """Выполнить все проверки туннеля. Ключ ok - исправен ли он; reason - что не так.
 
     Проверочную страницу спрашивают последней и только когда остальное в
     порядке: при мёртвом туннеле её тайм-ауты лишь затянули бы переключение.
     """
+    if transport == "masque":
+        return check_masque_health(cfg, now, state)
     age = handshake_age(cfg, now)
     endpoint, received, sent = tunnel_counters(cfg)
     reached = count_answers(cfg, cfg.interface)
@@ -952,6 +1165,7 @@ def check_health(cfg: Config, now: int, state: dict | None = None) -> dict:
     if not alive and isinstance(state, dict):
         state["trace"] = {"value": "", "at": 0}
     checks = {
+        "transport": "wireguard",
         "handshake_age": age,
         "trace": trace,
         "trace_asked": alive,
@@ -986,6 +1200,57 @@ def check_health(cfg: Config, now: int, state: dict | None = None) -> dict:
     return checks
 
 
+def check_masque_health(cfg: Config, now: int, state: dict | None = None) -> dict:
+    """Проверки туннеля MASQUE.
+
+    Рукопожатия, которое можно было бы спросить у ядра, у MASQUE нет: вместо него
+    проверяется, что служба usque работает и её интерфейс существует. Остальные
+    проверки те же, что у WireGuard.
+    """
+    service = masque_service_state(cfg)
+    present = interface_kind(cfg) == "tun"
+    endpoint, received, sent = masque_counters(cfg)
+    reached = count_answers(cfg, cfg.interface) if present else 0
+    alive = service == "active" and present and reached >= cfg.quorum
+    trace = current_trace(cfg, state, now) if alive else ""
+    if not alive and isinstance(state, dict):
+        state["trace"] = {"value": "", "at": 0}
+    checks = {
+        "transport": "masque",
+        "service": service,
+        "interface": present,
+        "trace": trace,
+        "trace_asked": alive,
+        "endpoint": endpoint,
+        "received": received,
+        "sent": sent,
+        "reached": reached,
+        "total": len(cfg.targets),
+        "uplink": None,
+        "ok": False,
+        "reason": "",
+    }
+    if service != "active":
+        checks["reason"] = "служба туннеля MASQUE не работает"
+    elif not present:
+        checks["reason"] = f"служба туннеля MASQUE ещё не создала интерфейс {cfg.interface}"
+    elif reached < cfg.quorum:
+        checks["reason"] = (
+            f"через WARP отвечают {reached} из {len(cfg.targets)} проверочных адресов вне сети Cloudflare"
+        )
+    elif trace not in ("on", "plus"):
+        checks["reason"] = (
+            f"проверочная страница Cloudflare отвечает warp={trace}: запрос идёт не через WARP"
+            if trace
+            else "проверочная страница Cloudflare через туннель не отвечает"
+        )
+    else:
+        checks["ok"] = True
+    if not checks["ok"]:
+        checks["uplink"] = count_answers(cfg, None) >= cfg.quorum
+    return checks
+
+
 # --- Сообщения ---
 
 
@@ -1013,6 +1278,61 @@ def setup_message(cfg: Config, problem: str) -> str:
     return (
         f"AWG {cfg.node}: выход через WARP не работает: {problem}. Зарубежный трафик выходит с "
         f"собственного адреса сервера. Исправить: kalimera-deploy --resume на ENTRY.{server_note(cfg)}"
+    )
+
+
+def masque_message(cfg: Config) -> str:
+    return (
+        f"AWG {cfg.node}: вариант WireGuard этому серверу не отвечает: включён второй протокол "
+        f"WARP, MASQUE. Трафик перейдёт на WARP, когда туннель MASQUE подтвердит исправность."
+        f"{server_note(cfg)}"
+    )
+
+
+def nothing_answers_text(extra: str = "") -> str:
+    """Не отвечают оба протокола WARP: одна фраза для сообщения и для строки состояния.
+
+    extra - необязательное продолжение без точки в конце, например рекомендация,
+    что делать дальше.
+    """
+    text = (
+        "ни WireGuard, ни MASQUE не отвечают: зарубежный трафик этого сервера выходит с его "
+        "собственного адреса"
+    )
+    extra = extra.strip().rstrip(".")
+    return f"{text}. {extra}" if extra else text
+
+
+# Подпись сервера в настройках и второй EXIT каскада: его путь в команде
+# exit-path prefer и его название в предложном падеже.
+OTHER_EXIT = {
+    "основной EXIT": ("standby", "резервном EXIT"),
+    "резервный EXIT": ("primary", "основном EXIT"),
+}
+
+
+def prefer_advice(cfg: Config) -> str:
+    """Совет поменять серверы ролями, когда на этом EXIT не отвечает ни один протокол WARP.
+
+    Сторож не знает, работает ли WARP на втором EXIT и какой путь сейчас
+    предпочитаемый: это видно только с ENTRY, поэтому совет условный. Точный ответ
+    даёт cascade-check: он сравнивает строки обоих серверов. Когда EXIT в каскаде
+    один, подписи сервера нет и советовать нечего.
+    """
+    other = OTHER_EXIT.get(cfg.server_label)
+    if other is None:
+        return ""
+    name, place = other
+    return (
+        f"Если на {place} выход через WARP работает, сделайте его предпочитаемым: "
+        f"на ENTRY выполните exit-path prefer {name}"
+    )
+
+
+def nothing_message(cfg: Config, extra: str = "") -> str:
+    return (
+        f"AWG {cfg.node}: {nothing_answers_text(extra)}. Сторож продолжает попытки: MASQUE - "
+        f"постоянно, WireGuard - раз в {format_age(cfg.masque_retry_wireguard)}.{server_note(cfg)}"
     )
 
 
@@ -1078,6 +1398,7 @@ def switch_on(cfg: Config, state: dict, now: int) -> bool:
     lasted = now - int(state["since"])
     flush_connections(cfg)
     state.update({"mode": "warp", "since": now, "reason": "", "fail": 0})
+    transport_works(cfg, state)
     if previous == "direct":
         record_event(cfg, now, "warp", "туннель снова исправен", lasted)
         message = recovery_message(cfg, lasted)
@@ -1137,6 +1458,99 @@ def nobody_answers(state: dict) -> bool:
     return count > 0 and int(endpoint.get("steps") or 0) >= count
 
 
+# --- Выбор протокола туннеля ---
+
+
+def set_transport(state: dict, transport: str, now: int) -> None:
+    state.update({"transport": transport, "unanswered_since": now, "healthy_since": None})
+    state["trace"] = {"value": "", "at": 0}
+
+
+def current_transport(cfg: Config, state: dict, now: int) -> str:
+    """Протокол этой проверки. MASQUE, которого на сервере больше нет, заменяет WireGuard."""
+    if state["transport"] == "masque" and not masque_available(cfg):
+        set_transport(state, "wireguard", now)
+        log("туннель MASQUE на этом сервере не установлен: сторож вернулся к WireGuard")
+    if state["unanswered_since"] is None:
+        state["unanswered_since"] = now
+    return str(state["transport"])
+
+
+def transport_works(cfg: Config, state: dict) -> None:
+    """Трафик пошёл через WARP: протокол запоминается, отметки о молчании снимаются."""
+    state.update({"wireguard_silent": False, "masque_silent": False, "nothing_answers": False})
+    write_word(cfg, cfg.transport_file, str(state["transport"]))
+    # MASQUE работает потому, что WireGuard не ответил: это сообщение остаётся в
+    # силе. Отметка «ничего не отвечает» снимается: следующий такой случай - новый.
+    write_word(cfg, cfg.transport_reported_file, "masque" if state["transport"] == "masque" else "")
+
+
+def report_transport(cfg: Config, state: dict, fact: str, message: str, now: int) -> None:
+    """Сообщить о событии с протоколами один раз; отметка в /var/lib переживает перезагрузку.
+
+    Событий два: masque - WireGuard не ответил, включён MASQUE; nothing - не
+    отвечают оба. После второго о первом сообщать уже незачем.
+    """
+    log(message)
+    known = read_word(cfg.transport_reported_file)
+    if known == fact or known == "nothing" or state["mode"] == "off":
+        # Пока WARP выключен оператором, о его протоколах не сообщается.
+        return
+    write_word(cfg, cfg.transport_reported_file, fact)
+    queue_notice(state, message, now)
+
+
+def declare_nothing_answers(cfg: Config, state: dict, now: int) -> None:
+    state["nothing_answers"] = True
+    report_transport(cfg, state, "nothing", nothing_message(cfg, prefer_advice(cfg)), now)
+
+
+def choose_transport(cfg: Config, state: dict, checks: dict, now: int) -> None:
+    """Сменить протокол туннеля, когда нынешний не отвечает. Трафик при этом идёт напрямую.
+
+    WireGuard уступает MASQUE после полного круга по серверам Cloudflare без
+    ответа. MASQUE уступает WireGuard на один круг, когда туннель неисправен
+    дольше заданного срока. Когда так не ответили оба, сторож остаётся на MASQUE
+    и пробует WireGuard редко: MASQUE переподключается сам и серверы Cloudflare
+    запросами не перебирает.
+    """
+    if checks.get("ok") or checks.get("uplink") is False:
+        return
+    if state["transport"] == "wireguard":
+        # Проба WireGuard после отказа MASQUE кончается и тогда, когда WireGuard
+        # отвечает на рукопожатие, а туннель всё равно неисправен: иначе сторож
+        # остался бы на нём навсегда и не узнал бы, что MASQUE снова работает.
+        trial_over = (
+            bool(state["masque_silent"])
+            and now - int(state["unanswered_since"]) >= cfg.masque_give_up
+        )
+        if not (nobody_answers(state) or trial_over) or not masque_available(cfg):
+            return
+        state.update({"wireguard_silent": True, "wireguard_tried": now})
+        # Следующий круг WireGuard считается с начала и идёт в обычном темпе.
+        state["endpoint"].update({"steps": 0, "stale_ticks": 0})
+        set_transport(state, "masque", now)
+        if not state["masque_silent"]:
+            report_transport(cfg, state, "masque", masque_message(cfg), now)
+        elif not state["nothing_answers"]:
+            declare_nothing_answers(cfg, state, now)
+        return
+    if now - int(state["unanswered_since"]) < cfg.masque_give_up:
+        return
+    state["masque_silent"] = True
+    if state["wireguard_silent"] and not state["nothing_answers"]:
+        declare_nothing_answers(cfg, state, now)
+    if state["nothing_answers"]:
+        tried = state.get("wireguard_tried")
+        if tried is not None and now - int(tried) < cfg.masque_retry_wireguard:
+            return
+    set_transport(state, "wireguard", now)
+    log(
+        f"туннель MASQUE неисправен {format_age(cfg.masque_give_up)} и дольше: "
+        "сторож снова пробует WireGuard, один круг по серверам Cloudflare"
+    )
+
+
 def reported_problem(cfg: Config, state: dict) -> str:
     """О какой причине уже сообщено. Отметка в /var/lib переживает перезагрузку."""
     try:
@@ -1189,21 +1603,35 @@ def tick(cfg: Config, now: int | None = None) -> dict:
         write_state(cfg, state)
         return state
 
-    problem = ensure_tunnel(cfg, profile, state)
+    transport = current_transport(cfg, state, now)
+    if state["mode"] == "warp" and not tunnel_intact(cfg, transport):
+        # Туннель пропал, пока нёс трафик: служба MASQUE перезапустилась, сменился
+        # протокол, интерфейс удалили. Это отказ, а не повод молча создать туннель
+        # заново: соединения клиентов уже пошли с другого адреса. Трафик сразу
+        # переводится на прямой выход, а вернётся обычным порядком.
+        fall_back(cfg, state, "туннель WARP пропал: его интерфейс создаётся заново", now)
+    problem = ensure_masque(cfg, state) if transport == "masque" else ensure_tunnel(cfg, profile, state)
     state["problem"] = problem
     if problem:
         checks = {"ok": False, "reason": problem, "uplink": True}
         report_setup_problem(cfg, state, problem, now)
     else:
         remember_problem(cfg, state, "")
-        checks = check_health(cfg, now, state)
+        checks = check_health(cfg, now, state, transport)
     state["checks"] = checks
+    if checks["ok"] or checks.get("uplink") is False:
+        # Туннель исправен либо сервер сам без связи: срок, после которого сторож
+        # оставляет нынешний протокол, отсчитывается заново.
+        state["unanswered_since"] = now
 
     if checks["ok"]:
         state["fail"] = 0
         if state["healthy_since"] is None:
             state["healthy_since"] = now
-        remember_endpoint(cfg, str(checks.get("endpoint") or ""))
+        if transport == "wireguard":
+            # У MASQUE сервер один и в переборе не участвует: записав его, сторож
+            # забыл бы сервер, на котором работал WireGuard.
+            remember_endpoint(cfg, str(checks.get("endpoint") or ""))
     else:
         state["healthy_since"] = None
         # Сервер сам без связи: отказ WARP отсюда не определить, счёт не растёт.
@@ -1225,6 +1653,10 @@ def tick(cfg: Config, now: int | None = None) -> dict:
             )
             record_event(cfg, now, "starting", cause, now - int(state["since"]))
             state.update({"mode": "starting", "since": now, "reason": "", "fail": 0})
+            # О протоколах, которые не ответили, пока WARP был выключен, сторож
+            # узнаёт и сообщает заново.
+            state.update({"wireguard_silent": False, "masque_silent": False, "nothing_answers": False})
+            state["unanswered_since"] = now
             state["healthy_since"] = now if checks["ok"] else None
         if state["mode"] == "warp":
             if state["fail"] >= cfg.fail_threshold:
@@ -1247,8 +1679,11 @@ def tick(cfg: Config, now: int | None = None) -> dict:
     if state["mode"] != "warp":
         # Вне режима WARP переключаемых правил быть не должно ни при каких сбоях.
         remove_rules(switch_priorities(cfg))
-        if not problem:
+        # Без связи у самого сервера молчание Cloudflare ничего не значит: круг
+        # по серверам не считается, иначе обрыв связи увёл бы туннель на MASQUE.
+        if transport == "wireguard" and not problem and checks.get("uplink") is not False:
             rotate_endpoint(cfg, profile, state, checks.get("handshake_age"))
+        choose_transport(cfg, state, checks, now)
     send_notices(cfg, state, now)
     write_state(cfg, state)
     return state
@@ -1296,7 +1731,7 @@ def exit_text(state: dict) -> tuple[str, str]:
     """Состояние и одна фраза о том, как трафик выходит в интернет."""
     mode = state["mode"]
     if mode == "warp":
-        return "OK", "через WARP"
+        return "OK", "через WARP (MASQUE)" if state.get("transport") == "masque" else "через WARP"
     if mode == "off":
         return "INFO", "напрямую, WARP выключен командой exit-warp off"
     if mode == "starting":
@@ -1311,17 +1746,30 @@ def check_rows(cfg: Config, state: dict) -> list[tuple[str, str, str]]:
     checks = state.get("checks") or {}
     if state.get("problem"):
         return [("Туннель", str(state["problem"]), "FAIL")]
-    if "handshake_age" not in checks:
+    masque = checks.get("transport") == "masque"
+    if "handshake_age" not in checks and not masque:
         return []
-    age = checks["handshake_age"]
     trace = checks.get("trace") or ""
     reached, total = int(checks.get("reached") or 0), int(checks.get("total") or len(cfg.targets))
-    rows = [
-        (
+    if masque:
+        # У MASQUE рукопожатие не спросить: исправность видна по службе и её интерфейсу.
+        working = checks.get("service") == "active" and bool(checks.get("interface"))
+        first = (
+            "Служба MASQUE",
+            "работает, интерфейс создан" if working
+            else "не работает" if checks.get("service") != "active"
+            else f"работает, интерфейс {cfg.interface} ещё не создан",
+            "OK" if working else "FAIL",
+        )
+    else:
+        age = checks["handshake_age"]
+        first = (
             "Рукопожатие",
             "ещё не было" if age is None else f"{format_age(age)} назад",
             "OK" if age is not None and age <= cfg.handshake_max_age else "FAIL",
-        ),
+        )
+    rows = [
+        first,
         (
             "Адреса вне Cloudflare",
             f"через WARP отвечают {reached} из {total}, нужно {cfg.quorum}",
@@ -1355,12 +1803,34 @@ def check_rows(cfg: Config, state: dict) -> list[tuple[str, str, str]]:
     return rows
 
 
+def transport_rows(cfg: Config, state: dict, now: int) -> list[tuple[str, str, str]]:
+    """Каким протоколом держится туннель WARP и что не ответило."""
+    transport = str(state.get("transport") or "wireguard")
+    title = TRANSPORT_TITLES.get(transport, transport)
+    if state.get("nothing_answers"):
+        rows = [("Протокол WARP", nothing_answers_text(prefer_advice(cfg)), "WARN")]
+        tried = state.get("wireguard_tried")
+        if transport == "masque" and tried is not None:
+            wait = max(0, int(tried) + cfg.masque_retry_wireguard - now)
+            rows.append(("Сейчас пробуется", f"MASQUE; следующая попытка WireGuard через {format_age(wait)}", ""))
+        else:
+            rows.append(("Сейчас пробуется", title, ""))
+        return rows
+    if transport == "masque":
+        return [("Протокол WARP", "MASQUE, запасной: WireGuard не отвечает", "INFO")]
+    if state.get("masque_silent"):
+        return [("Протокол WARP", "WireGuard, пробуется снова: MASQUE не отвечает", "WARN")]
+    return [("Протокол WARP", "WireGuard", "")]
+
+
 def state_rows(cfg: Config, state: dict, now: int) -> list[tuple[str, str, str]]:
     level, text = exit_text(state)
     mode = state["mode"]
     rows = [("Выход в интернет", f"{text} · {format_age(now - int(state['since']))}", level)]
     if mode in ("direct", "unregistered") and state.get("reason"):
         rows.append(("Причина", str(state["reason"]), "WARN"))
+    if mode != "unregistered":
+        rows += transport_rows(cfg, state, now)
     if mode in ("direct", "starting") and nobody_answers(state):
         rows.append((
             "Серверы Cloudflare",
@@ -1455,6 +1925,14 @@ def report_row(cfg: Config, state: dict, now: int) -> tuple[str, str, str, str]:
         else "вернётся само; состояние на этом сервере: exit-warp status"
     )
     reason = f": {state['reason']}" if state.get("reason") else ""
+    if mode == "direct" and state.get("nothing_answers"):
+        # Причина последней проверки здесь говорит меньше, чем общий итог.
+        reason = ": ни WireGuard, ни MASQUE не отвечают"
+        # Этот сервер WARP получить не может: если может второй EXIT, серверы
+        # стоит поменять ролями.
+        advice = prefer_advice(cfg)
+        if advice:
+            hint = f"{hint}. {advice}"
     return level, label + text, since + reason, hint
 
 
@@ -1510,7 +1988,8 @@ def command_check(cfg: Config) -> int:
         print(f"Проверять нечего: интерфейса {cfg.interface} нет. Его создаёт очередная проверка сторожа.")
         return 1
     now = int(time.time())
-    checks = check_health(cfg, now)
+    # Проверяется тот туннель, который сейчас есть: вид интерфейса называет протокол.
+    checks = check_health(cfg, now, None, "masque" if interface_kind(cfg) == "tun" else "wireguard")
     rows = check_rows(cfg, {"checks": checks, "problem": ""})
     verdict = "туннель WARP исправен" if checks["ok"] else f"туннель WARP неисправен: {checks['reason']}"
     ui = KalimeraUi()

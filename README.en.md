@@ -350,7 +350,7 @@ proxy-address add 203.0.113.0/24   # an address or a network through the Russian
 | VLESS clients (on FRONT) | one profile for several cascades: `vless-user auto NAME FILE`, see [docs/front-relay.md](docs/front-relay.md) |
 | Russian proxy | `ru-proxy`, `ru-proxy-set`, `ru-direct-ports`; selected addresses only through the proxy: `proxy-domain add`, `proxy-address add` |
 | Switching features on | the resilience flags are in the table under Features; besides them `kalimera-deploy --resume --enable-ru-proxy`, `--enable-telegram`, `--enable-front-site`. Off: the same names with `--disable-`. `--enable-standby-exit` asks for the sudo password. One command per run |
-| Paths to EXIT (on ENTRY) | `exit-path use standby`, `exit-path use primary`, `exit-path auto`, `exit-path speed`; fallback transport: `exit-path transport-drill`, `exit-path retest` |
+| Paths to EXIT (on ENTRY) | `exit-path use standby`, `exit-path use primary`, `exit-path auto`, `exit-path speed`; swap the roles of the two servers and keep the automation: `exit-path prefer standby`, back with `exit-path prefer primary`; fallback transport: `exit-path transport-drill`, `exit-path retest` |
 | Replacing the primary EXIT | `kalimera-deploy --resume --replace-exit` (asks for the sudo password) |
 | Replacing FRONT | `kalimera-deploy --resume --replace-front` (asks for the sudo password), then `--commit-front-replacement` |
 | DNS | `dns-status`, `dot-switch`, `doh-switch` |

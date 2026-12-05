@@ -266,5 +266,8 @@
     # резервный сервер заменяют отключением и повторным подключением - как раз
     # после отказа, запись о котором иначе пропала бы.
     - "{{ entry_exit_path_mode_file }}"
+    # И предпочитаемый путь (exit-path prefer): без резервного EXIT выбирать не
+    # из чего, а вновь подключённый сервер начинает резервом, как при установке.
+    - "{{ entry_exit_path_mode_file | dirname }}/prefer"
   notify: Перечитать модули systemd для переключателя путей EXIT
   when: not (entry_standby_exit_enabled | default(false) | bool)

@@ -58,7 +58,7 @@ case "$command_name" in
         for argument in "$@"; do
             case "$argument" in
                 tick|--config|--config=*)
-                    echo 'Разрешено: exit-path status, use primary|standby, auto, drill, retest, transport-drill, speed, check' >&2
+                    echo 'Разрешено: exit-path status, use primary|standby, prefer primary|standby, auto, drill, retest, transport-drill, speed, check' >&2
                     exit 2
                     ;;
             esac

@@ -396,6 +396,7 @@ sensitive_modes_ok() {
 {% if awg_node_role == 'exit' %}
 {{ exit_warp_account_path | default('/etc/kalimera-warp/account.toml') }}
 {{ exit_warp_profile_path | default('/etc/kalimera-warp/profile.conf') }}
+{{ exit_warp_masque_config_path | default('/etc/kalimera-warp/usque.json') }}
 {% endif %}
 {% if awg_node_role == 'front' %}
 {{ front_vless_users_path | default('/usr/local/etc/xray/users.json') }}
@@ -564,13 +565,27 @@ unexpected_public_listeners() {
 {% endif %}
 {% endif %}
     local process
+{% set exit_outbound_units = [] %}
 {% if awg_node_role == 'exit' and (transit_tls_enabled | default(false) | bool) %}
+{% set _ = exit_outbound_units.append(transit_tls_service_name | default('kalimera-transit-tls.service')) %}
+{% endif %}
+{% if awg_node_role == 'exit' and (exit_warp_enabled | default(false) | bool) and (exit_warp_masque_enabled | default(true) | bool) %}
+{% set _ = exit_outbound_units.append(exit_warp_masque_service_name | default('kalimera-exit-warp-masque.service')) %}
+{% endif %}
+{% if exit_outbound_units %}
     # Служба запасного транспорта передаёт пакеты туннеля интерфейсу AmneziaWG на
-    # этом же сервере и держит для этого UDP-сокет на временном порту. ss
-    # показывает его как слушателя; входящие на него закрыты UFW.
-    local pid outbound_pids='' port_low=32768 port_high=60999
-    pid="$(systemctl show -p MainPID --value {{ transit_tls_service_name | default('kalimera-transit-tls.service') | quote }} 2>/dev/null || true)"
-    [[ ! "$pid" =~ ^[1-9][0-9]*$ ]] || outbound_pids="$pid"
+    # этом же сервере и держит для этого UDP-сокет на временном порту. Так же
+    # поступает usque, программа туннеля WARP по протоколу MASQUE: её сокет до
+    # Cloudflare открыт на временном порту, пока туннель идёт через MASQUE. ss
+    # показывает такие сокеты как слушателей; входящие на них закрыты UFW.
+    # Пропускаются только UDP-сокеты этих служб (по MainPID) в диапазоне
+    # временных портов ядра.
+    local unit pid outbound_pids='' port_low=32768 port_high=60999
+    local -a outbound_units=({{ exit_outbound_units | map('quote') | join(' ') }})
+    for unit in "${outbound_units[@]}"; do
+        pid="$(systemctl show -p MainPID --value "$unit" 2>/dev/null || true)"
+        [[ ! "$pid" =~ ^[1-9][0-9]*$ ]] || outbound_pids="$outbound_pids $pid"
+    done
     read -r port_low port_high </proc/sys/net/ipv4/ip_local_port_range || true
 {% endif %}
 {% if awg_node_role == 'entry' %}
@@ -612,7 +627,7 @@ unexpected_public_listeners() {
         case "$address" in
             127.*|::1|10.*|192.168.*|172.1[6-9].*|172.2[0-9].*|172.3[01].*) continue ;;
         esac
-{% if awg_node_role == 'entry' or (awg_node_role == 'exit' and (transit_tls_enabled | default(false) | bool)) %}
+{% if awg_node_role == 'entry' or exit_outbound_units %}
         if [[ "$proto" == udp && "$process" =~ pid=([0-9]+), ]] &&
             [[ " $outbound_pids " == *" ${BASH_REMATCH[1]} "* ]] &&
             (( port >= port_low && port <= port_high )); then

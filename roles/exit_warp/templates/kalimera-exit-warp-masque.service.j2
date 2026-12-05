@@ -1,0 +1,44 @@
+[Unit]
+Description=KalimeraWG: туннель WARP по протоколу MASQUE
+# Службу запускает и останавливает сторож выхода через WARP, когда WireGuard
+# этому серверу не отвечает. При запуске сервера она не включается.
+After=network-online.target
+Wants=network-online.target
+{% if runtime_secrets_enabled | default(false) | bool %}
+# Настройки usque с ключом устройства лежат в защищённом хранилище.
+Requires={{ runtime_secrets_service_name | default('kalimera-secrets-unlock.service') }}
+After={{ runtime_secrets_service_name | default('kalimera-secrets-unlock.service') }}
+{% endif %}
+ConditionPathExists={{ exit_warp_masque_config_path }}
+# Перезапуск после сбоя ничем не ограничен: решение оставить MASQUE принимает сторож.
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+# -S: без IPv6 внутри туннеля, на серверах каскада он выключен. Маршруты usque
+# не создаёт: таблицу, правила и межсетевой экран ведёт сторож. Без --persist
+# интерфейс исчезает вместе со службой.
+ExecStart={{ exit_warp_masque_path }} nativetun -c {{ exit_warp_masque_config_path }} -n {{ exit_warp_interface }} -P {{ exit_warp_masque_port | int }} -S -m {{ exit_warp_mtu | int }} --always-reconnect
+Restart=on-failure
+RestartSec={{ exit_warp_masque_restart_seconds | int }}
+TimeoutStopSec=10
+User=root
+Group=root
+# usque - сторонняя программа. Из прав root ей оставлено одно: управление сетью,
+# без которого не создать интерфейс. Из устройств доступно только /dev/net/tun.
+CapabilityBoundingSet=CAP_NET_ADMIN
+DeviceAllow=/dev/net/tun rw
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+ProtectClock=true
+ProtectControlGroups=true
+ProtectKernelModules=true
+ProtectKernelTunables=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_NETLINK AF_UNIX
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+SystemCallArchitectures=native
+UMask=0077

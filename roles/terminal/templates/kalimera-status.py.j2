@@ -629,8 +629,13 @@ def exit_paths() -> dict | None:
     if result is None or result.returncode != 0:
         return None
     try:
-        state = json.loads(result.stdout)["state"]
-        return state if isinstance(state.get("paths"), dict) else None
+        document = json.loads(result.stdout)
+        state = document["state"]
+        if not isinstance(state.get("paths"), dict):
+            return None
+        # Предпочитаемый путь (exit-path prefer): по умолчанию основной.
+        state["prefer"] = "standby" if document.get("prefer") == "standby" else "primary"
+        return state
     except (ValueError, KeyError, TypeError, AttributeError):
         return None
 
@@ -694,7 +699,10 @@ def path_state(state: dict, name: str) -> tuple[str, str]:
         return "WARN", "ещё не проверялся"
     if int(entry.get("fail") or 0) > 0:
         return ("FAIL" if active else "WARN"), "НЕ ОТВЕЧАЕТ" + spare
-    return "OK", ("несёт трафик" if active else "отвечает, в резерве") + delay + spare
+    # Резервный EXIT, назначенный предпочитаемым, несёт трафик в обычном
+    # состоянии: это не замечание, и строка говорит об этом прямо.
+    preferred = " · предпочитаемый путь" if name == "standby" and state.get("prefer") == "standby" else ""
+    return "OK", ("несёт трафик" if active else "отвечает, в резерве") + preferred + delay + spare
 
 
 def transit_state(in_boot_grace: bool) -> tuple[str, str]:
@@ -969,8 +977,9 @@ def command_catalogue() -> list[tuple[str, list[tuple[str, str]]]]:
         ("ПУТИ ДО EXIT", [
             ("exit-path status", "через какой EXIT идёт трафик и состояние обоих туннелей", standby),
             ("exit-path check", "проверить туннель холодного резерва сейчас", standby and CONFIG["cold_standby"]),
-            ("exit-path drill", "учебное переключение на резервный EXIT на 5 минут", standby),
+            ("exit-path drill", "учебное переключение на резервный путь на 5 минут", standby),
             ("exit-path use standby|primary", "закрепить путь на время работ с сервером", standby),
+            ("exit-path prefer standby|primary", "какой EXIT обычный: трафик идёт и возвращается на него", standby),
             ("exit-path auto", "вернуть автоматический выбор пути", standby),
             ("exit-path speed", "скорость через каждый путь", standby),
             ("exit-path transport-drill", "учебный переход туннеля на запасной транспорт", standby and fallback),

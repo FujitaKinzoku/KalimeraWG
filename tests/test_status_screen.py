@@ -257,6 +257,44 @@ class EntryScreenTests(unittest.TestCase):
         text = " ".join(server.screen().split())
         self.assertRegex(text, r"EXIT основной ○ \S+ · AmneziaWG kernel · холодный резерв, туннель закрыт")
         self.assertRegex(text, r"EXIT резервный ✓ \S+ · awg4 · несёт трафик · задержка 38 мс · запасной транспорт внутри TLS")
+        self.assertNotIn("предпочитаемый", text)
+
+    def test_preferred_standby_exit_carrying_traffic_is_not_a_remark(self) -> None:
+        # exit-path prefer standby: резервный EXIT несёт трафик в обычном состоянии,
+        # основной отдыхает в холодном резерве. Замечаний на экране нет.
+        server = Server("entry")
+        server.paths = json.loads(json.dumps(PATHS))
+        server.paths["prefer"] = "standby"
+        server.paths["state"]["active"] = "standby"
+        server.paths["state"]["paths"]["primary"].update(cold=True)
+        server.paths["state"]["paths"]["standby"].update(cold=False)
+        screen = server.screen()
+        text = " ".join(screen.split())
+        self.assertRegex(text, r"EXIT резервный ✓ \S+ · awg4 · несёт трафик · предпочитаемый путь · задержка 38 мс")
+        self.assertRegex(text, r"EXIT основной ○ \S+ · AmneziaWG kernel · холодный резерв, туннель закрыт")
+        self.assertIn("OK  ENTRY: все проверки пройдены", screen)
+        # Трафик ушёл на основной EXIT: пометка остаётся у резервного, пока он отвечает.
+        server.paths["state"]["active"] = "primary"
+        server.paths["state"]["paths"]["primary"].update(cold=False)
+        text = " ".join(server.screen().split())
+        self.assertRegex(text, r"EXIT резервный ✓ \S+ · awg4 · отвечает, в резерве · предпочитаемый путь")
+        self.assertRegex(text, r"EXIT основной ✓ \S+ · AmneziaWG kernel · несёт трафик · задержка 168 мс")
+        # Неизвестное значение читается как основной путь.
+        server.paths["prefer"] = "sideways"
+        self.assertNotIn("предпочитаемый", server.screen())
+
+    def test_catalogue_lists_the_prefer_command_next_to_use(self) -> None:
+        sections = dict(Server("entry").namespace["command_catalogue"]())
+        paths = dict(sections["ПУТИ ДО EXIT"])
+        self.assertEqual(
+            paths["exit-path prefer standby|primary"], "какой EXIT обычный: трафик идёт и возвращается на него"
+        )
+        names = list(paths)
+        self.assertEqual(names.index("exit-path prefer standby|primary"), names.index("exit-path use standby|primary") + 1)
+        self.assertNotIn("exit-path prefer standby|primary", Server("exit").names())
+        self.assertNotIn(
+            "exit-path prefer standby|primary", Server("entry", entry_standby_exit_enabled=False).names()
+        )
 
     def test_login_screen_is_the_short_one(self) -> None:
         server = Server("entry")
