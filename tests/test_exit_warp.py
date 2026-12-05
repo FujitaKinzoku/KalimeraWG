@@ -3088,7 +3088,7 @@ class DocumentationTests(unittest.TestCase):
         self.assertIn("## usque", notices)
         self.assertIn("лицензия MIT", notices[notices.index("## usque"):])
         changelog = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
-        start = changelog.index("## [Не выпущено]")
+        start = changelog.index("## [3.12.0]")
         unreleased = changelog[start:changelog.index("\n## [", start + 5)]
         self.assertIn("Запасной протокол WARP, MASQUE", unreleased)
         self.assertIn("регистрируется второе бесплатное", unreleased)

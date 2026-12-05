@@ -1909,7 +1909,7 @@ class DocumentationTests(unittest.TestCase):
                 link = "(reverse-probe.md)" if name.startswith("docs/") else "docs/reverse-probe.md"
                 self.assertIn(link, text)
         changelog = self.read("CHANGELOG.md")
-        unreleased = changelog[changelog.index("## [Не выпущено]"):]
+        unreleased = changelog[changelog.index("## [3.12.0]"):]
         unreleased = unreleased[:unreleased.index("\n## [", 10)]
         self.assertIn("--enable-reverse-probe", unreleased)
 

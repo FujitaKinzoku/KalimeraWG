@@ -1,0 +1,150 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="390" height="596" viewBox="0 0 390 596" role="img" aria-labelledby="title desc">
+  <title id="title">Exit through Cloudflare WARP</title>
+  <desc id="desc">Client traffic goes from ENTRY to EXIT and from there to the internet through a Cloudflare WARP tunnel: sites see a Cloudflare address, not the EXIT address. The server's own traffic goes directly. A watchdog checks the tunnel every 10 seconds: after two failures traffic leaves directly, after five healthy minutes it returns. If Cloudflare does not answer WireGuard, MASQUE is used.</desc>
+  <style>
+    text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans", Helvetica, Arial, sans-serif; }
+    .bg { fill: #ffffff; stroke: #d0d7de; }
+    .tile { fill: #f6f8fa; stroke: #d8dee4; }
+    .title { fill: #1f2328; font-size: 22px; font-weight: 600; }
+    .titlem { fill: #1f2328; font-size: 19px; font-weight: 600; }
+    .sub { fill: #59636e; font-size: 14px; }
+    .name { fill: #1f2328; font-size: 14px; font-weight: 600; }
+    .cap { fill: #1f2328; font-size: 14px; font-weight: 600; }
+    .capm { fill: #1f2328; font-size: 12px; font-weight: 600; }
+    .det { fill: #59636e; font-size: 12.5px; }
+    .detm { fill: #59636e; font-size: 11.5px; }
+    .big { fill: #7b2cbf; font-size: 24px; font-weight: 700; }
+    .bigm { fill: #7b2cbf; font-size: 19px; font-weight: 700; }
+    .pre { fill: #59636e; font-size: 11.5px; letter-spacing: 0.6px; }
+    .on { fill: #ffffff; font-size: 13px; font-weight: 600; }
+    .ok { fill: #1a7f37; }
+    .okl { fill: #dafbe1; stroke: #1a7f37; stroke-width: 1.5; }
+    .okt { fill: #1a7f37; font-size: 13px; font-weight: 600; }
+    .bad { fill: #ffebe9; stroke: #cf222e; stroke-width: 1.5; stroke-dasharray: 5 4; }
+    .badt { fill: #cf222e; font-size: 13px; font-weight: 600; }
+    .cold { fill: none; stroke: #8c959f; stroke-width: 1.5; stroke-dasharray: 6 5; }
+    .coldt { fill: #59636e; font-size: 13px; }
+    .jump { fill: none; stroke: #0969da; stroke-width: 2.4; stroke-linecap: round; }
+    .jh { fill: #0969da; }
+    .tick { stroke: #8c959f; stroke-width: 1.2; }
+    .flow { fill: none; stroke: #8c959f; stroke-width: 2; stroke-linecap: round; }
+    .fh { fill: #8c959f; }
+    .num { fill: #7b2cbf; }
+    .numt { fill: #ffffff; font-size: 13px; font-weight: 700; }
+    .ico { fill: none; stroke: #7b2cbf; stroke-width: 2.4; stroke-linecap: round; stroke-linejoin: round; }
+    .icf { fill: #7b2cbf; }
+    .icw { fill: none; stroke: #e8590c; stroke-width: 2.4; stroke-linecap: round; stroke-linejoin: round; }
+    .icwf { fill: #e8590c; }
+    @media (prefers-color-scheme: dark) {
+      .bg { fill: #0d1117; stroke: #30363d; }
+      .tile { fill: #151b23; stroke: #30363d; }
+      .title, .titlem, .name, .cap, .capm { fill: #f0f6fc; }
+      .sub, .det, .detm, .coldt, .pre { fill: #9198a1; }
+      .big, .bigm { fill: #c297f0; }
+      .ok { fill: #238636; }
+      .okl { fill: #12261e; stroke: #3fb950; }
+      .okt { fill: #3fb950; }
+      .bad { fill: #2a1416; stroke: #f85149; }
+      .badt { fill: #f85149; }
+      .cold { stroke: #656c76; }
+      .jump { stroke: #4493f8; }
+      .jh { fill: #4493f8; }
+      .tick, .flow { stroke: #656c76; }
+      .fh { fill: #656c76; }
+      .num { fill: #8a3fd1; }
+      .ico { stroke: #b77bea; }
+      .icf { fill: #b77bea; }
+      .icw { stroke: #fcaf45; }
+      .icwf { fill: #fcaf45; }
+    }
+
+    .node { fill: #ffffff; stroke: #d0d7de; stroke-width: 1.2; }
+    .nodet { fill: #1f2328; font-size: 12.5px; font-weight: 600; }
+    .nok { fill: #dafbe1; stroke: #1a7f37; stroke-width: 1.5; }
+    .nokt { fill: #116329; font-size: 12.5px; font-weight: 600; }
+    .nbad { fill: #ffebe9; stroke: #cf222e; stroke-width: 1.5; stroke-dasharray: 5 4; }
+    .nbadt { fill: #a40e26; font-size: 12.5px; font-weight: 600; }
+    .nwarn { fill: #fff8c5; stroke: #9a6700; stroke-width: 1.5; }
+    .nwarnt { fill: #7d4e00; font-size: 12.5px; font-weight: 600; }
+    .lok { fill: none; stroke: #1a7f37; stroke-width: 2.2; stroke-linecap: round; }
+    .lbad { fill: none; stroke: #cf222e; stroke-width: 1.8; stroke-dasharray: 4 4; stroke-linecap: round; }
+    .lwarn { fill: none; stroke: #9a6700; stroke-width: 1.8; stroke-dasharray: 4 4; stroke-linecap: round; }
+    .lidle { fill: none; stroke: #8c959f; stroke-width: 1.4; stroke-dasharray: 3 5; stroke-linecap: round; }
+    .gh { fill: #1a7f37; }
+    .xm { fill: none; stroke: #cf222e; stroke-width: 2.2; stroke-linecap: round; }
+    .cm { fill: none; stroke: #1a7f37; stroke-width: 2.2; stroke-linecap: round; stroke-linejoin: round; }
+    .wm { fill: none; stroke: #9a6700; stroke-width: 2.2; stroke-linecap: round; }
+    .chip { fill: #f5edff; stroke: #d8b9f5; }
+    .chipt { fill: #6f2aad; font-size: 11.5px; font-weight: 600; }
+    .zone { fill: none; stroke: #8c959f; stroke-width: 1.2; stroke-dasharray: 6 5; }
+    .zonet { fill: #59636e; font-size: 11.5px; letter-spacing: 0.5px; }
+    .code { fill: #1f2328; font-family: ui-monospace, SFMono-Regular, Consolas, "Liberation Mono", Menlo, monospace; font-size: 11.5px; }
+    @media (prefers-color-scheme: dark) {
+      .node { fill: #0d1117; stroke: #3d444d; }
+      .nodet { fill: #f0f6fc; }
+      .nok { fill: #12261e; stroke: #3fb950; }
+      .nokt { fill: #56d364; }
+      .nbad { fill: #2a1416; stroke: #f85149; }
+      .nbadt { fill: #ff7b72; }
+      .nwarn { fill: #2b2209; stroke: #d29922; }
+      .nwarnt { fill: #e3b341; }
+      .lok { stroke: #3fb950; }
+      .lbad { stroke: #f85149; }
+      .lwarn { stroke: #d29922; }
+      .lidle { stroke: #656c76; }
+      .gh { fill: #3fb950; }
+      .xm { stroke: #f85149; }
+      .cm { stroke: #3fb950; }
+      .wm { stroke: #d29922; }
+      .chip { fill: #21162e; stroke: #5a3a86; }
+      .chipt { fill: #c297f0; }
+      .zone { stroke: #656c76; }
+      .zonet { fill: #9198a1; }
+      .code { fill: #f0f6fc; }
+    }
+  </style>
+  <defs>
+    <marker id="jump" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="jh"/></marker>
+    <marker id="flow" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="fh"/></marker>
+  </defs>
+  <rect x="0.5" y="0.5" width="389" height="595" rx="14" class="bg"/>
+  <defs><marker id="go" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="5.5" markerHeight="5.5" orient="auto"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="gh"/></marker></defs>
+  <text x="16" y="38" text-anchor="start" class="titlem">Exit through Cloudflare WARP</text>
+  <text x="16" y="60" text-anchor="start" class="sub">sites never see the EXIT address</text>
+  <rect x="150" y="80" width="90" height="30" rx="15.0" class="node"/>
+  <text x="195.0" y="99.3" text-anchor="middle" class="nodet">ENTRY</text>
+  <path d="M195,112 L195,133" class="lok" marker-end="url(#go)"/>
+  <rect x="150" y="136" width="90" height="30" rx="15.0" class="node"/>
+  <text x="195.0" y="155.3" text-anchor="middle" class="nodet">EXIT</text>
+  <rect x="34" y="206" width="164" height="30" rx="8" class="nok"/>
+  <path d="M44.5,221.5 L47.8,224.8 L53.8,217.4" class="cm"/>
+  <text x="62" y="225.3" text-anchor="start" class="nokt">Cloudflare WARP</text>
+  <path d="M176,168 C146.0,168 146.0,204 113,204" class="lok" marker-end="url(#go)"/>
+  <text x="232" y="216" text-anchor="start" class="det">directly on failure</text>
+  <path d="M214,168 C250,190 290,230 240,283" class="lidle"/>
+  <path d="M116,254 L160,283" class="lok" marker-end="url(#go)"/>
+  <rect x="150" y="286" width="90" height="30" rx="15.0" class="node"/>
+  <text x="195.0" y="305.3" text-anchor="middle" class="nodet">Internet</text>
+  <text x="195" y="336" text-anchor="middle" class="okt">sites see a Cloudflare address</text>
+  <text x="195" y="356" text-anchor="middle" class="det">the server's own traffic - direct</text>
+  <rect x="14" y="376" width="362" height="46" rx="8" class="tile"/>
+  <circle cx="36" cy="399" r="11" class="num"/>
+  <text x="36" y="403.5" text-anchor="middle" class="numt">1</text>
+  <text x="56" y="396" text-anchor="start" class="capm">A check every 10 seconds</text>
+  <text x="56" y="412" text-anchor="start" class="detm">handshake, outside addresses, the check page</text>
+  <rect x="14" y="430" width="362" height="46" rx="8" class="tile"/>
+  <circle cx="36" cy="453" r="11" class="num"/>
+  <text x="36" y="457.5" text-anchor="middle" class="numt">2</text>
+  <text x="56" y="450" text-anchor="start" class="capm">Two failures - direct exit</text>
+  <text x="56" y="466" text-anchor="start" class="detm">about 30 seconds, a Telegram message</text>
+  <rect x="14" y="484" width="362" height="46" rx="8" class="tile"/>
+  <circle cx="36" cy="507" r="11" class="num"/>
+  <text x="36" y="511.5" text-anchor="middle" class="numt">3</text>
+  <text x="56" y="504" text-anchor="start" class="capm">Five healthy minutes - back</text>
+  <text x="56" y="520" text-anchor="start" class="detm">the wait doubles on repeated failures</text>
+  <rect x="14" y="538" width="362" height="46" rx="8" class="tile"/>
+  <circle cx="36" cy="561" r="11" class="num"/>
+  <text x="36" y="565.5" text-anchor="middle" class="numt">4</text>
+  <text x="56" y="558" text-anchor="start" class="capm">WireGuard silent - MASQUE</text>
+  <text x="56" y="574" text-anchor="start" class="detm">the second WARP protocol starts by itself</text>
+</svg>

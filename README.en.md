@@ -54,6 +54,11 @@ AmneziaWG itself is blocked or the carrier switches to allowlist mode (only an
 approved list of sites stays reachable), FRONT remains: clients reach it over
 VLESS, directly or through a cloud CDN.
 
+**Which address websites see.** The EXIT address, or a Cloudflare address when
+the exit through Cloudflare WARP is switched on. Then the address ENTRY connects
+to is not visible to websites. While WARP is down, traffic leaves directly by
+itself.
+
 ## How it works
 
 <p align="center">
@@ -96,7 +101,57 @@ Through a CDN, client-to-server data travels in request headers, so upload is
 limited to about 2.2 Mbit/s; download is not limited. Details and CDN settings:
 [docs/front-relay.md](docs/front-relay.md) (in Russian).
 
+### Internet exit through Cloudflare WARP
+
+<p align="center">
+  <picture>
+    <source media="(max-width: 600px)" srcset="assets/warp-en-mobile.svg">
+    <img src="assets/warp-en.svg" alt="Exit through Cloudflare WARP: client traffic goes from ENTRY to EXIT and on to the internet through a WARP tunnel, websites see a Cloudflare address; when WARP fails traffic leaves directly, and the server's own traffic always goes directly" width="760">
+  </picture>
+</p>
+
+Normally websites see the EXIT address, the same one ENTRY connects to. The exit
+through WARP separates the two: if the address websites see gets blocked, the
+tunnel between ENTRY and EXIT is not affected. Only client traffic and the
+queries of the EXIT resolver go through WARP. SSH, the tunnel to ENTRY, updates
+and Telegram keep using the server's own address.
+
+- A watchdog on every EXIT checks the tunnel every 10 seconds. After two
+  failures in a row traffic leaves directly, after five healthy minutes it
+  returns. Every switch sends a Telegram message.
+- If Cloudflare does not answer the server's WireGuard, the watchdog tries spare
+  addresses and ports and then switches to the second WARP protocol, MASQUE, by
+  itself.
+- If WARP works on only one of the two EXIT servers, that server can be made the
+  preferred one with `exit-path prefer standby`. Automatic failover stays on.
+
+The feature is off until you switch it on. WARP is a third-party free service
+with a personal licence, and the installer asks you to accept its terms. Some
+websites show Cloudflare addresses an "are you a robot" check. See
+[docs/exit-warp.md](docs/exit-warp.md) (in Russian).
+
 ### What happens on a failure or a block
+
+The cascade moves traffic away from the broken part by itself. In the diagrams
+the red dashed line is what stopped working and the green line is the path
+traffic takes afterwards.
+
+<p align="center">
+  <picture>
+    <source media="(max-width: 600px)" srcset="assets/scenarios-paths-en-mobile.svg">
+    <img src="assets/scenarios-paths-en.svg" alt="A failure on the way to EXIT, four diagrams: the primary EXIT is silent - traffic goes through the standby; the direct tunnel is blocked - the same tunnel runs inside TLS; a path loses packets - traffic moves to the clean path; neither EXIT answers - foreign traffic is rejected" width="760">
+  </picture>
+</p>
+
+<p align="center">
+  <picture>
+    <source media="(max-width: 600px)" srcset="assets/scenarios-edges-en-mobile.svg">
+    <img src="assets/scenarios-edges-en.svg" alt="A block at the entrance or at the exit, four diagrams: AmneziaWG is blocked for the client - VLESS through a CDN and FRONT; WARP stops answering - exit from the EXIT address; no answer to WireGuard - the second WARP protocol, MASQUE; the EXIT address is blocked - the standby EXIT and a one-command replacement" width="760">
+  </picture>
+</p>
+
+This is how a switch looks over time, with a failure of the primary EXIT as the
+example:
 
 <p align="center">
   <picture>
@@ -113,12 +168,15 @@ limited to about 2.2 Mbit/s; download is not limited. Details and CDN settings:
 | A path answers but loses packets | switches to the other path if that one is clean | 10 minutes of observation |
 | Neither EXIT responds | routing is not changed: foreign traffic is rejected and never leaves from the ENTRY address | immediately |
 | AmneziaWG is blocked for the client | the client connects to FRONT over VLESS, in allowlist mode through a cloud CDN | the profile is issued in advance |
+| WARP on EXIT stops answering | traffic leaves from the EXIT address and a Telegram message arrives; it returns to WARP after 5 healthy minutes | about 30 seconds |
+| Cloudflare does not answer the server's WireGuard | the watchdog tries spare Cloudflare addresses and ports, then switches to the second WARP protocol, MASQUE | about 13 minutes |
+| WARP works on only one EXIT | `cascade-check` and a Telegram message name the command that makes this server the preferred one: `exit-path prefer standby` | one command |
 | A server hung or the kernel crashed | after a kernel panic the server reboots by itself; a hung server is rebooted by the kernel watchdog, when the server has one | from 10 seconds to 2 minutes |
 | A service stopped, a rule is gone | the server restarts the service or restores the rule by itself | a check every 5 minutes |
 | ENTRY is lost | restored on a new server from an encrypted copy: `./deploy --restore-entry FILE` | by hand |
 
-The rows about the standby EXIT, the fallback transport and FRONT apply to a
-cascade that has them installed. A standby EXIT does not replace ENTRY and does
+The rows about the standby EXIT, the fallback transport, FRONT and the exit
+through WARP apply to a cascade that has them installed or switched on. A standby EXIT does not replace ENTRY and does
 not help when the tunnel protocol is blocked on both paths at once: that is what
 the fallback transport is for. FRONT covers a different case: AmneziaWG blocked
 between the client and ENTRY. See
@@ -140,6 +198,7 @@ between the client and ENTRY. See
 | **Resistance to blocking** | A standby EXIT with automatic failover and return, cold standby, the fallback transport inside TLS, a new source port for the tunnel, replacing the primary EXIT with one command. When a path fails, ENTRY names the cause: a blocked address, a blocked tunnel with a reachable address, or a server failure |
 | **Masking** | The full set of AmneziaWG 3.1 fields, a profile structure of its own for every installation, packet-size masking, a first packet shaped as a DNS response |
 | **Fallback entry** | FRONT accepts VLESS/XHTTP directly or through a cloud CDN. A VLESS client connects only to FRONT or the CDN: the ENTRY address is not in its profile. FRONT can serve a site at the domain root instead of a 404 |
+| **Internet exit** | Optionally, client traffic leaves EXIT through Cloudflare WARP: websites see a Cloudflare address instead of the address ENTRY connects to. When WARP fails the watchdog restores the direct exit by itself, and when Cloudflare does not answer WireGuard it switches to the second protocol, MASQUE |
 | **Routing** | Russian networks and domains leave directly from ENTRY or through your SOCKS5 proxy, the rest goes through EXIT. Domain and address lists change with one command. If the proxy fails, traffic goes direct by itself |
 | **Leak-free DNS** | Clients are answered only by the ENTRY resolver inside the tunnel. Russian names are resolved by a Russian resolver over DoT or DoH, foreign names by the EXIT resolver inside the tunnel or by DoT servers abroad |
 | **Clients** | The `balanced`, `performance`, `masking`, `mobile/AWG3+` profiles and `old` for KeeneticOS 4.2-5.0. The external port of a profile is open only while it has clients. The MTU of every segment and of client configs is negotiated automatically |
@@ -230,7 +289,7 @@ By then the installer's settings already take precedence over this file.
 On ENTRY as root (`sudo -i` if you logged in as a regular user):
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/FujitaKinzoku/KalimeraWG/v3.11.0/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/FujitaKinzoku/KalimeraWG/v3.12.0/install.sh | bash
 ```
 
 <p align="center">
@@ -240,7 +299,7 @@ curl -fsSL https://raw.githubusercontent.com/FujitaKinzoku/KalimeraWG/v3.11.0/in
   </picture>
 </p>
 
-The command installs the pinned `v3.11.0` release rather than the moving `main`
+The command installs the pinned `v3.12.0` release rather than the moving `main`
 branch. The installer asks for server addresses and SSH ports, your public SSH
 key, the routing mode for Russian traffic, DNS, and whether you want a standby
 EXIT, the fallback transport, FRONT, SOCKS5 and Telegram. Enter EXIT and FRONT
@@ -254,7 +313,7 @@ choose is installed in the same run. See
 ```bash
 apt-get -o DPkg::Lock::Timeout=600 update
 apt-get -o DPkg::Lock::Timeout=600 install -y git
-git clone --branch v3.11.0 --depth 1 \
+git clone --branch v3.12.0 --depth 1 \
   https://github.com/FujitaKinzoku/KalimeraWG.git /root/KalimeraWG
 cd /root/KalimeraWG
 ./deploy
@@ -322,6 +381,17 @@ and the self-check summary; the full screen is `kalimera`. After installation th
 called on ENTRY as `kalimera-deploy`: the same `./deploy`, run through `sudo`.
 Full reference: `kalimera-help`.
 
+<p align="center">
+  <picture>
+    <source media="(max-width: 600px)" srcset="assets/terminal-status-mobile.svg">
+    <img src="assets/terminal-status.svg" alt="Terminal: the kalimera command shows the server's place in the cascade, the internet exit, how traffic flows, protection and the self-check summary in one box at the bottom" width="760">
+  </picture>
+</p>
+
+The rows and the commands depend on the role of the server and on the features
+that are switched on: ENTRY, EXIT and FRONT each show their own screen. The
+screens are in Russian.
+
 | Task | Commands |
 |---|---|
 | Verify the whole cascade (on ENTRY) | `cascade-check` |
@@ -330,6 +400,7 @@ Full reference: `kalimera-help`.
 | VLESS clients (on FRONT) | `vless-user create NAME cdn`, `list`, `export`, `delete` |
 | Domain routing | `ru-domain add`, `se-domain add`, `entry-domain add` |
 | Paths to EXIT (on ENTRY) | `exit-path status`, `exit-path check`, `exit-path drill` |
+| Exit through WARP (on EXIT) | `exit-warp status`, `exit-warp check`, `exit-warp off`, `exit-warp on` |
 | Apply the current release again | `kalimera-deploy --resume` |
 | Updates | `kalimera-updates` |
 
@@ -340,6 +411,13 @@ entry-domain add example.org   # direct, bypassing the Russian proxy
 proxy-domain add example.net   # through the Russian proxy (SOCKS5)
 proxy-address add 203.0.113.0/24   # an address or a network through the Russian proxy
 ```
+
+<p align="center">
+  <picture>
+    <source media="(max-width: 600px)" srcset="assets/terminal-warp-mobile.svg">
+    <img src="assets/terminal-warp.svg" alt="Terminal: exit-warp status shows that traffic leaves through WARP, the tunnel checks, the latest switches and the summary in a box" width="760">
+  </picture>
+</p>
 
 <details>
 <summary><b>More commands</b></summary>
@@ -382,7 +460,7 @@ what to send through it - all Russian traffic or only the `proxy-domain` and
 
 ```bash
 sudo git --no-pager -C /root/KalimeraWG fetch origin --tags --force
-sudo git --no-pager -C /root/KalimeraWG switch --detach v3.11.0
+sudo git --no-pager -C /root/KalimeraWG switch --detach v3.12.0
 kalimera-deploy --resume
 ```
 
@@ -458,12 +536,16 @@ ENTRY on a new server are described in
 | Russian SOCKS5 | TCP/UDP, watchdog, automatic fallback to the direct route and recovery |
 | Cloud CDN | clean install and working VLESS connections through a CDN at two providers |
 | Allowlist mode | a new session through cloud CDN → FRONT → ENTRY |
+| Exit through WARP | switching it on for a running cascade, the WireGuard tunnel on both EXIT servers, trying spare Cloudflare addresses (one server was answered only by a spare one), switching off and on by hand |
+| Deploy screen and commands | the new deploy screen and the common style of command output on a running cascade |
 
 Not yet run on real servers: a clean installation with every feature in one
 run, replacing the primary EXIT, a complete restore of ENTRY, a move to the cold
 standby on a real failure, working out the cause of a failure and changing the
-source port, a switch away from a path on real packet loss, and the
-`--disable-...` commands. The table records scenarios that actually passed and does not
+source port, a switch away from a path on real packet loss, the
+`--disable-...` commands, a switch to the second WARP protocol (MASQUE), a WARP
+failure under traffic, the `exit-path prefer` command, and the reverse probe on
+a real path failure. The table records scenarios that actually passed and does not
 guarantee identical behaviour across carriers, hosting providers and client
 versions.
 
@@ -491,8 +573,9 @@ The guides are in Russian unless marked otherwise.
 
 ## Releases
 
-The current release is **v3.11.0**: cold standby, the cause of an EXIT path
-failure, and a fix for frequent disconnects with the mobile/AWG3+ profile. Notes for every release are on the
+The current release is **v3.12.0**: internet exit through Cloudflare WARP with
+an automatic return to the direct exit, a preferred path to EXIT, the reverse
+probe, a new deploy screen and one style for command output. Notes for every release are on the
 [Releases](https://github.com/FujitaKinzoku/KalimeraWG/releases) page, the full
 history is in [CHANGELOG.md](CHANGELOG.md).
 
