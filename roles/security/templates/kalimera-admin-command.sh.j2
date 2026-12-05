@@ -45,13 +45,13 @@ case "$command_name" in
     exit-warp)
         # tick и down выполняют только таймер сторожа и deploy.
         case "${*:-}" in
-            ''|'status'|'status --json'|'status --report'|'check'|'on'|'off')
+            ''|'status'|'status --json'|'status --report'|'check'|'on'|'off'|'transport wireguard'|'transport masque'|'transport auto')
                 executable=/usr/local/sbin/exit-warp
                 [[ -x "$executable" ]] || { echo 'Команда exit-warp не установлена на этом сервере: выход через WARP не включён.' >&2; exit 127; }
                 exec "$executable" "$@"
                 ;;
         esac
-        echo 'Разрешено: exit-warp status, check, on, off' >&2
+        echo 'Разрешено: exit-warp status, check, on, off, transport wireguard|masque|auto' >&2
         exit 2
         ;;
     exit-path)

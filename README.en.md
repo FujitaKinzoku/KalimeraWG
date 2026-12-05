@@ -485,7 +485,7 @@ screens are in Russian.
 | VLESS clients (on FRONT) | `vless-user create NAME cdn`, `list`, `export`, `delete` |
 | Domain routing | `ru-domain add`, `se-domain add`, `entry-domain add` |
 | Paths to EXIT (on ENTRY) | `exit-path status`, `exit-path check`, `exit-path drill` |
-| Exit through WARP (on EXIT) | `exit-warp status`, `exit-warp check`, `exit-warp off`, `exit-warp on` |
+| Exit through WARP (on EXIT) | `exit-warp status`, `exit-warp check`, `exit-warp off`, `exit-warp on`, `exit-warp transport masque|wireguard|auto` |
 | Apply the current release again | `kalimera-deploy --resume` |
 | Updates | `kalimera-updates` |
 

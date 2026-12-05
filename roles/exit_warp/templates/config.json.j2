@@ -33,6 +33,7 @@
   'probe_targets': targets,
   'probe_quorum': exit_warp_probe_quorum | int,
   'probe_timeout': exit_warp_probe_timeout_seconds | int,
+  'probe_slow': [exit_warp_probe_slow_seconds | float, exit_warp_probe_timeout_seconds | int] | min,
   'fail_threshold': exit_warp_fail_threshold | int,
   'recover_seconds': exit_warp_recover_seconds | int,
   'recover_max_seconds': exit_warp_recover_max_seconds | int,
