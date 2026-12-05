@@ -64,9 +64,12 @@ itself.
 <p align="center">
   <picture>
     <source media="(max-width: 600px)" srcset="assets/cascade-en-mobile.svg">
-    <img src="assets/cascade-en.svg" alt="Map of a KalimeraWG cascade: clients, ENTRY, FRONT with an optional cloud CDN in front, the primary and the standby EXIT" width="760">
+    <img src="assets/cascade-en.svg" alt="Map of a KalimeraWG cascade: clients, ENTRY, FRONT with an optional cloud CDN in front, the primary and the standby EXIT; optionally your SOCKS5 proxy for selected Russian addresses and the exit from EXIT through Cloudflare WARP" width="760">
   </picture>
 </p>
+
+Purple marks what is optional: your SOCKS5 proxy for selected Russian addresses
+and the exit from EXIT to the internet through Cloudflare WARP.
 
 | Server | What it does | Needed |
 |---|---|---|
@@ -132,31 +135,80 @@ websites show Cloudflare addresses an "are you a robot" check. See
 
 ### What happens on a failure or a block
 
-The cascade moves traffic away from the broken part by itself. In the diagrams
-the red dashed line is what stopped working and the green line is the path
-traffic takes afterwards.
+The cascade moves traffic away from the broken part by itself. In every
+diagram time runs from left to right. A green bar carries traffic, a red dashed
+bar is what stopped working, a grey dashed bar is closed or not in use. A blue
+arrow is traffic moving.
 
-<p align="center">
-  <picture>
-    <source media="(max-width: 600px)" srcset="assets/scenarios-paths-en-mobile.svg">
-    <img src="assets/scenarios-paths-en.svg" alt="A failure on the way to EXIT, four diagrams: the primary EXIT is silent - traffic goes through the standby; the direct tunnel is blocked - the same tunnel runs inside TLS; a path loses packets - traffic moves to the clean path; neither EXIT answers - foreign traffic is rejected" width="760">
-  </picture>
-</p>
-
-<p align="center">
-  <picture>
-    <source media="(max-width: 600px)" srcset="assets/scenarios-edges-en-mobile.svg">
-    <img src="assets/scenarios-edges-en.svg" alt="A block at the entrance or at the exit, four diagrams: AmneziaWG is blocked for the client - VLESS through a CDN and FRONT; WARP stops answering - exit from the EXIT address; no answer to WireGuard - the second WARP protocol, MASQUE; the EXIT address is blocked - the standby EXIT and a one-command replacement" width="760">
-  </picture>
-</p>
-
-This is how a switch looks over time, with a failure of the primary EXIT as the
-example:
+**The primary EXIT stops answering**
 
 <p align="center">
   <picture>
     <source media="(max-width: 600px)" srcset="assets/failover-en-mobile.svg">
     <img src="assets/failover-en.svg" alt="The primary EXIT fails: in 30-40 seconds traffic goes through the standby EXIT, and after 15 minutes of stable answers it moves back to the primary" width="760">
+  </picture>
+</p>
+
+**The direct tunnel to EXIT is blocked**
+
+<p align="center">
+  <picture>
+    <source media="(max-width: 600px)" srcset="assets/fail-transport-en-mobile.svg">
+    <img src="assets/fail-transport-en.svg" alt="The direct UDP tunnel is blocked: in about a minute and a half the same tunnel runs inside TLS over TCP" width="760">
+  </picture>
+</p>
+
+**A path answers but loses packets**
+
+<p align="center">
+  <picture>
+    <source media="(max-width: 600px)" srcset="assets/fail-loss-en-mobile.svg">
+    <img src="assets/fail-loss-en.svg" alt="The primary EXIT loses packets: after 10 minutes traffic moves to the standby EXIT and returns once the primary path has been clean for 30 minutes" width="760">
+  </picture>
+</p>
+
+**The EXIT address is blocked**
+
+<p align="center">
+  <picture>
+    <source media="(max-width: 600px)" srcset="assets/fail-address-en-mobile.svg">
+    <img src="assets/fail-address-en.svg" alt="The address of the primary EXIT is blocked: traffic goes through the standby EXIT, ENTRY names the cause, the server is replaced with one command" width="760">
+  </picture>
+</p>
+
+**Neither EXIT answers**
+
+<p align="center">
+  <picture>
+    <source media="(max-width: 600px)" srcset="assets/fail-both-en-mobile.svg">
+    <img src="assets/fail-both-en.svg" alt="Neither EXIT answers: foreign traffic is rejected on ENTRY and never leaves from its address" width="760">
+  </picture>
+</p>
+
+**AmneziaWG is blocked for the client**
+
+<p align="center">
+  <picture>
+    <source media="(max-width: 600px)" srcset="assets/fail-client-en-mobile.svg">
+    <img src="assets/fail-client-en.svg" alt="AmneziaWG is blocked by the client's carrier: the client turns on the VLESS profile and connects through a cloud CDN and FRONT" width="760">
+  </picture>
+</p>
+
+**WARP stops answering**
+
+<p align="center">
+  <picture>
+    <source media="(max-width: 600px)" srcset="assets/fail-warp-en-mobile.svg">
+    <img src="assets/fail-warp-en.svg" alt="WARP stops answering: in 30 seconds traffic leaves from the EXIT address and returns to WARP after 5 healthy minutes" width="760">
+  </picture>
+</p>
+
+**Cloudflare does not answer the server's WireGuard**
+
+<p align="center">
+  <picture>
+    <source media="(max-width: 600px)" srcset="assets/fail-masque-en-mobile.svg">
+    <img src="assets/fail-masque-en.svg" alt="Cloudflare does not answer WireGuard: after a round over addresses and ports the watchdog switches to the second WARP protocol, MASQUE" width="760">
   </picture>
 </p>
 
@@ -182,6 +234,39 @@ the fallback transport is for. FRONT covers a different case: AmneziaWG blocked
 between the client and ENTRY. See
 [docs/standby-exit.md](docs/standby-exit.md) and
 [docs/fallback-transport.md](docs/fallback-transport.md) (in Russian).
+
+### The reverse probe: is the block one-way
+
+<p align="center">
+  <picture>
+    <source media="(max-width: 600px)" srcset="assets/reverse-probe-en-mobile.svg">
+    <img src="assets/reverse-probe-en.svg" alt="The reverse probe: the EXIT address is closed to connections from Russia, EXIT itself sends requests to ENTRY, the answers get back - the block is one-way" width="760">
+  </picture>
+</p>
+
+When the EXIT address is blocked, connections from Russia do not reach it. But
+a block can be one-way: connections that EXIT itself starts still get through.
+The reverse probe measures this and writes the result into the failure
+description.
+
+```bash
+kalimera-deploy --resume --enable-reverse-probe
+```
+
+- It needs a standby EXIT. On a clean install it is a separate question of the
+  installer, "no" by default.
+- While EXIT hears ENTRY it stays silent. After 90 seconds of silence it sends
+  short TCP and UDP requests to ENTRY: every 30-60 seconds for the first 10
+  minutes, then every 3-9 minutes.
+- ENTRY answers the requests and counts them. On a second port EXIT reports
+  that the answer reached it.
+- The result goes into `exit-path status`, `cascade-check` and the Telegram
+  message: requests arrive and answers get back; requests arrive without a
+  confirmation; nothing arrived.
+- On EXIT the state is shown by `reverse-probe status`.
+
+It is a measurement: routes and transport do not change. See
+[docs/reverse-probe.md](docs/reverse-probe.md) (in Russian).
 
 ## Features
 

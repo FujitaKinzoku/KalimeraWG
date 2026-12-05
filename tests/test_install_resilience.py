@@ -28,10 +28,10 @@ class InstallResilienceTests(unittest.TestCase):
             ),
         }
         expected_viewboxes = {
-            "cascade-ru.svg": "0 0 760 540",
-            "cascade-en.svg": "0 0 760 540",
-            "cascade-ru-mobile.svg": "0 0 390 770",
-            "cascade-en-mobile.svg": "0 0 390 770",
+            "cascade-ru.svg": "0 0 760 622",
+            "cascade-en.svg": "0 0 760 622",
+            "cascade-ru-mobile.svg": "0 0 390 852",
+            "cascade-en-mobile.svg": "0 0 390 852",
             "whitelist-cascade-ru.svg": "0 0 760 400",
             "whitelist-cascade-en.svg": "0 0 760 400",
             "whitelist-cascade-ru-mobile.svg": "0 0 390 600",

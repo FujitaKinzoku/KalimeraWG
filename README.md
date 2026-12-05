@@ -61,9 +61,13 @@ WARP - адрес Cloudflare. Тогда адрес, с которым соед�
 <p align="center">
   <picture>
     <source media="(max-width: 600px)" srcset="assets/cascade-ru-mobile.svg">
-    <img src="assets/cascade-ru.svg" alt="Карта каскада KalimeraWG: клиенты, ENTRY, FRONT и облачный CDN перед ним, основной и резервный EXIT" width="760">
+    <img src="assets/cascade-ru.svg" alt="Карта каскада KalimeraWG: клиенты, ENTRY, FRONT и облачный CDN перед ним, основной и резервный EXIT; по желанию - ваш SOCKS5-прокси для выбранных российских адресов и выход с EXIT через Cloudflare WARP" width="760">
   </picture>
 </p>
+
+Фиолетовым на схеме показано то, что включается по желанию: ваш SOCKS5-прокси
+для выбранных российских адресов и выход с EXIT в интернет через Cloudflare
+WARP.
 
 | Сервер | Что делает | Нужен |
 |---|---|---|
@@ -130,30 +134,80 @@ Telegram идут с адреса сервера, как раньше.
 
 ### Что происходит при сбое или блокировке
 
-Каскад сам уводит трафик с неисправного участка. На схемах красный пунктир -
-то, что перестало работать, зелёная линия - путь, которым трафик идёт после
-этого.
+Каскад сам уводит трафик с неисправного участка. На каждой схеме время идёт
+слева направо. Зелёная полоса несёт трафик, красный пунктир - то, что перестало
+работать, серый пунктир - то, что закрыто или не используется. Синяя стрелка -
+переход трафика.
 
-<p align="center">
-  <picture>
-    <source media="(max-width: 600px)" srcset="assets/scenarios-paths-ru-mobile.svg">
-    <img src="assets/scenarios-paths-ru.svg" alt="Сбой на пути до EXIT, четыре схемы: основной EXIT не отвечает - трафик идёт через резервный; прямой туннель заблокирован - тот же туннель идёт внутри TLS; путь теряет пакеты - трафик уходит на чистый путь; не отвечают оба EXIT - зарубежный трафик отклоняется" width="760">
-  </picture>
-</p>
-
-<p align="center">
-  <picture>
-    <source media="(max-width: 600px)" srcset="assets/scenarios-edges-ru-mobile.svg">
-    <img src="assets/scenarios-edges-ru.svg" alt="Блокировка на входе и на выходе, четыре схемы: у клиента закрыт AmneziaWG - VLESS через CDN и FRONT; WARP перестал отвечать - выход с адреса EXIT; WireGuard без ответа - второй протокол WARP, MASQUE; адрес EXIT заблокирован - резервный EXIT и замена сервера одной командой" width="760">
-  </picture>
-</p>
-
-Так переход выглядит во времени, на примере отказа основного EXIT:
+**Основной EXIT перестал отвечать**
 
 <p align="center">
   <picture>
     <source media="(max-width: 600px)" srcset="assets/failover-ru-mobile.svg">
     <img src="assets/failover-ru.svg" alt="Отказ основного EXIT: через 30-40 секунд трафик идёт через резервный EXIT, а после 15 минут устойчивых ответов возвращается на основной" width="760">
+  </picture>
+</p>
+
+**Прямой туннель до EXIT заблокирован**
+
+<p align="center">
+  <picture>
+    <source media="(max-width: 600px)" srcset="assets/fail-transport-ru-mobile.svg">
+    <img src="assets/fail-transport-ru.svg" alt="Прямой туннель по UDP заблокирован: примерно через полторы минуты тот же туннель идёт внутри TLS по TCP" width="760">
+  </picture>
+</p>
+
+**Путь отвечает, но теряет пакеты**
+
+<p align="center">
+  <picture>
+    <source media="(max-width: 600px)" srcset="assets/fail-loss-ru-mobile.svg">
+    <img src="assets/fail-loss-ru.svg" alt="Основной EXIT теряет пакеты: через 10 минут трафик уходит на резервный EXIT и возвращается, когда основной путь 30 минут чист" width="760">
+  </picture>
+</p>
+
+**Адрес EXIT заблокирован**
+
+<p align="center">
+  <picture>
+    <source media="(max-width: 600px)" srcset="assets/fail-address-ru-mobile.svg">
+    <img src="assets/fail-address-ru.svg" alt="Адрес основного EXIT заблокирован: трафик идёт через резервный EXIT, ENTRY называет причину, сервер заменяется одной командой" width="760">
+  </picture>
+</p>
+
+**Не отвечают оба EXIT**
+
+<p align="center">
+  <picture>
+    <source media="(max-width: 600px)" srcset="assets/fail-both-ru-mobile.svg">
+    <img src="assets/fail-both-ru.svg" alt="Не отвечают оба EXIT: зарубежный трафик отклоняется на ENTRY и с его адреса не выходит" width="760">
+  </picture>
+</p>
+
+**AmneziaWG заблокирован у клиента**
+
+<p align="center">
+  <picture>
+    <source media="(max-width: 600px)" srcset="assets/fail-client-ru-mobile.svg">
+    <img src="assets/fail-client-ru.svg" alt="AmneziaWG заблокирован у оператора клиента: клиент включает профиль VLESS и подключается через облачный CDN и FRONT" width="760">
+  </picture>
+</p>
+
+**WARP перестал отвечать**
+
+<p align="center">
+  <picture>
+    <source media="(max-width: 600px)" srcset="assets/fail-warp-ru-mobile.svg">
+    <img src="assets/fail-warp-ru.svg" alt="WARP перестал отвечать: через 30 секунд трафик выходит с адреса EXIT, после 5 исправных минут возвращается на WARP" width="760">
+  </picture>
+</p>
+
+**Cloudflare не отвечает серверу по WireGuard**
+
+<p align="center">
+  <picture>
+    <source media="(max-width: 600px)" srcset="assets/fail-masque-ru-mobile.svg">
+    <img src="assets/fail-masque-ru.svg" alt="Cloudflare не отвечает по WireGuard: после круга по адресам и портам сторож включает второй протокол WARP, MASQUE" width="760">
   </picture>
 </p>
 
@@ -178,6 +232,38 @@ Telegram идут с адреса сервера, как раньше.
 FRONT закрывает другой случай - блокировку AmneziaWG между клиентом и ENTRY.
 Подробнее: [docs/standby-exit.md](docs/standby-exit.md),
 [docs/fallback-transport.md](docs/fallback-transport.md).
+
+### Обратная проверка: односторонняя ли блокировка
+
+<p align="center">
+  <picture>
+    <source media="(max-width: 600px)" srcset="assets/reverse-probe-ru-mobile.svg">
+    <img src="assets/reverse-probe-ru.svg" alt="Обратная проверка: адрес EXIT закрыт для соединений из России, EXIT сам шлёт запросы на ENTRY, ответы возвращаются - блокировка односторонняя" width="760">
+  </picture>
+</p>
+
+Когда адрес EXIT заблокирован, соединения из России до него не доходят. Но
+блокировка бывает односторонней: соединения, которые начинает сам EXIT,
+проходят. Обратная проверка это измеряет и записывает итог в описание отказа.
+
+```bash
+kalimera-deploy --resume --enable-reverse-probe
+```
+
+- Нужен резервный EXIT. При чистой установке это отдельный вопрос установщика,
+  по умолчанию «нет».
+- Пока EXIT слышит ENTRY, он молчит. Через 90 секунд тишины он шлёт на ENTRY
+  короткие запросы TCP и UDP: первые 10 минут раз в 30-60 секунд, затем раз в
+  3-9 минут.
+- ENTRY отвечает на запросы и считает их. По второму порту EXIT сообщает, что
+  ответ до него дошёл.
+- Итог попадает в `exit-path status`, `cascade-check` и сообщение в Telegram:
+  запросы доходят и ответы возвращаются; доходят без подтверждения; ничего не
+  приходило.
+- На EXIT состояние показывает `reverse-probe status`.
+
+Это измерение: маршруты и транспорт оно не меняет. Подробнее:
+[docs/reverse-probe.md](docs/reverse-probe.md).
 
 ## Возможности
 
