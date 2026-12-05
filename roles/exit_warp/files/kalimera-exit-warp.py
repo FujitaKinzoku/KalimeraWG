@@ -283,6 +283,11 @@ class Config:
         self.start_seconds = int(document.get("start_seconds", 60))
         self.endpoint_ports = [int(port) for port in document.get("endpoint_ports", [2408, 500, 1701, 4500])]
         self.endpoint_rotate_ticks = int(document.get("endpoint_rotate_ticks", 4))
+        # Другие адреса серверов Cloudflare: их пробуют, когда адрес из профиля
+        # не отвечает на рукопожатие.
+        self.endpoint_addresses = [
+            str(ipaddress.IPv4Address(str(item))) for item in document.get("endpoint_addresses", [])
+        ]
         self.state_dir = Path(document["state_dir"])
         self.data_dir = Path(document["data_dir"])
         self.notify_command = [str(item) for item in document.get("notify_command", [])]
@@ -304,6 +309,11 @@ class Config:
     @property
     def events_file(self) -> Path:
         return self.data_dir / "events.json"
+
+    @property
+    def endpoint_file(self) -> Path:
+        """Сервер Cloudflare, на котором туннель работал в последний раз."""
+        return self.data_dir / "endpoint"
 
     @property
     def reported_file(self) -> Path:
@@ -356,7 +366,7 @@ def empty_state(cfg: Config, now: int) -> dict:
         "trace": {"value": "", "at": 0},
         "problem": "",
         "configured": "",
-        "endpoint": {"index": 0, "stale_ticks": 0, "address": ""},
+        "endpoint": {"index": 0, "stale_ticks": 0, "address": "", "chosen": False},
         "notices": [],
         "notified": "",
     }
@@ -383,6 +393,7 @@ def read_state(cfg: Config, now: int) -> dict:
             "index": int(endpoint.get("index") or 0),
             "stale_ticks": int(endpoint.get("stale_ticks") or 0),
             "address": str(endpoint.get("address") or ""),
+            "chosen": bool(endpoint.get("chosen")),
         }
     except (TypeError, ValueError):
         state["endpoint"] = empty_state(cfg, now)["endpoint"]
@@ -549,13 +560,50 @@ def endpoint_address(cfg: Config, profile: dict, state: dict) -> str:
     return address or str(state["endpoint"].get("address") or "")
 
 
+def endpoint_candidates(cfg: Config, profile: dict, state: dict) -> list[str]:
+    """Серверы Cloudflare в порядке перебора: «адрес:порт».
+
+    Сначала все адреса на порту из профиля, потом они же на следующем порту:
+    чаще не отвечает адрес, чем закрыт порт. Первым идёт адрес из профиля.
+    """
+    addresses: list[str] = []
+    for address in [endpoint_address(cfg, profile, state), *cfg.endpoint_addresses]:
+        if address and address not in addresses:
+            addresses.append(address)
+    return [f"{address}:{port}" for port in endpoint_ports(cfg, profile) for address in addresses]
+
+
+def remembered_endpoint(cfg: Config) -> str:
+    try:
+        return cfg.endpoint_file.read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
+
+
+def remember_endpoint(cfg: Config, endpoint: str) -> None:
+    """Запомнить сервер, на котором туннель исправен: после перезагрузки начать с него."""
+    if not endpoint or remembered_endpoint(cfg) == endpoint:
+        return
+    try:
+        cfg.data_dir.mkdir(mode=0o755, parents=True, exist_ok=True)
+        atomic_write(cfg.endpoint_file, endpoint + "\n")
+    except OSError as error:
+        log(f"сервер Cloudflare не запомнен: {error}")
+
+
 def configure_tunnel(cfg: Config, profile: dict, state: dict) -> str:
     """Передать интерфейсу ключи, узел и порт. Возвращает причину неудачи или ''."""
-    address = endpoint_address(cfg, profile, state)
-    if not address:
+    candidates = endpoint_candidates(cfg, profile, state)
+    if not candidates:
         return f"имя сервера Cloudflare {profile['host']} не разрешается"
-    ports = endpoint_ports(cfg, profile)
-    port = ports[int(state["endpoint"]["index"]) % len(ports)]
+    endpoint = state["endpoint"]
+    if not endpoint.get("chosen"):
+        # Первая настройка после запуска сервера: с того сервера Cloudflare, на
+        # котором туннель работал в прошлый раз.
+        known = remembered_endpoint(cfg)
+        endpoint["index"] = candidates.index(known) if known in candidates else 0
+        endpoint["chosen"] = True
+    target = candidates[int(endpoint["index"]) % len(candidates)]
     text = (
         "[Interface]\n"
         f"PrivateKey = {profile['private_key']}\n"
@@ -563,7 +611,7 @@ def configure_tunnel(cfg: Config, profile: dict, state: dict) -> str:
         "[Peer]\n"
         f"PublicKey = {profile['public_key']}\n"
         "AllowedIPs = 0.0.0.0/0\n"
-        f"Endpoint = {address}:{port}\n"
+        f"Endpoint = {target}\n"
         f"PersistentKeepalive = {cfg.keepalive}\n"
     )
     cfg.state_dir.mkdir(mode=0o755, parents=True, exist_ok=True)
@@ -783,6 +831,21 @@ def handshake_age(cfg: Config, now: int) -> int | None:
     return max(0, now - max(stamps)) if stamps else None
 
 
+def tunnel_counters(cfg: Config) -> tuple[str, int, int]:
+    """Сервер Cloudflare туннеля и сколько байт от него получено и ему отправлено."""
+    endpoint, received, sent = "", 0, 0
+    shown = run(["wg", "show", cfg.interface, "endpoints"])
+    if shown.returncode == 0:
+        words = shown.stdout.split()
+        endpoint = words[1] if len(words) >= 2 and words[1] != "(none)" else ""
+    shown = run(["wg", "show", cfg.interface, "transfer"])
+    if shown.returncode == 0:
+        words = shown.stdout.split()
+        if len(words) >= 3 and words[1].isdigit() and words[2].isdigit():
+            received, sent = int(words[1]), int(words[2])
+    return endpoint, received, sent
+
+
 def tcp_connect(interface: str | None, host: str, port: int, timeout: float) -> bool:
     """Открыть TCP-соединение и сразу закрыть: через интерфейс или напрямую."""
     try:
@@ -877,6 +940,7 @@ def check_health(cfg: Config, now: int, state: dict | None = None) -> dict:
     порядке: при мёртвом туннеле её тайм-ауты лишь затянули бы переключение.
     """
     age = handshake_age(cfg, now)
+    endpoint, received, sent = tunnel_counters(cfg)
     reached = count_answers(cfg, cfg.interface)
     alive = age is not None and age <= cfg.handshake_max_age and reached >= cfg.quorum
     trace = current_trace(cfg, state, now) if alive else ""
@@ -886,6 +950,9 @@ def check_health(cfg: Config, now: int, state: dict | None = None) -> dict:
         "handshake_age": age,
         "trace": trace,
         "trace_asked": alive,
+        "endpoint": endpoint,
+        "received": received,
+        "sent": sent,
         "reached": reached,
         "total": len(cfg.targets),
         "uplink": None,
@@ -1018,10 +1085,10 @@ def switch_on(cfg: Config, state: dict, now: int) -> bool:
 
 
 def rotate_endpoint(cfg: Config, profile: dict, state: dict, age: int | None) -> None:
-    """Пока трафик идёт напрямую, а рукопожатия нет, пробовать другой порт Cloudflare.
+    """Пока трафик идёт напрямую, а рукопожатия нет, пробовать другой сервер Cloudflare.
 
-    Один шаг раз в несколько проверок: рукопожатию нужно время. Порт, на котором
-    туннель заработал, остаётся до перезагрузки сервера.
+    Один шаг раз в несколько проверок: рукопожатию нужно время. Сервер, на
+    котором туннель заработал, остаётся и запоминается до следующего отказа.
     """
     endpoint = state["endpoint"]
     if age is not None and age <= cfg.handshake_max_age:
@@ -1030,18 +1097,15 @@ def rotate_endpoint(cfg: Config, profile: dict, state: dict, age: int | None) ->
     endpoint["stale_ticks"] = int(endpoint["stale_ticks"]) + 1
     if endpoint["stale_ticks"] < cfg.endpoint_rotate_ticks:
         return
-    ports = endpoint_ports(cfg, profile)
-    address = endpoint_address(cfg, profile, state)
+    candidates = endpoint_candidates(cfg, profile, state)
     endpoint["stale_ticks"] = 0
-    if len(ports) < 2 or not address:
+    if len(candidates) < 2:
         return
-    endpoint["index"] = (int(endpoint["index"]) + 1) % len(ports)
-    port = ports[endpoint["index"]]
-    changed = run(
-        ["wg", "set", cfg.interface, "peer", profile["public_key"], "endpoint", f"{address}:{port}"]
-    )
+    endpoint["index"] = (int(endpoint["index"]) + 1) % len(candidates)
+    target = candidates[endpoint["index"]]
+    changed = run(["wg", "set", cfg.interface, "peer", profile["public_key"], "endpoint", target])
     if changed.returncode == 0:
-        log(f"рукопожатия с Cloudflare нет: туннель WARP переведён на порт {port}")
+        log(f"рукопожатия с Cloudflare нет: туннель WARP переведён на сервер Cloudflare {target}")
 
 
 def reported_problem(cfg: Config, state: dict) -> str:
@@ -1110,6 +1174,7 @@ def tick(cfg: Config, now: int | None = None) -> dict:
         state["fail"] = 0
         if state["healthy_since"] is None:
             state["healthy_since"] = now
+        remember_endpoint(cfg, str(checks.get("endpoint") or ""))
     else:
         state["healthy_since"] = None
         # Сервер сам без связи: отказ WARP отсюда не определить, счёт не растёт.
@@ -1161,6 +1226,13 @@ def tick(cfg: Config, now: int | None = None) -> dict:
 
 
 # --- Вывод ---
+
+
+def format_bytes(count: int) -> str:
+    for limit, unit in ((1 << 30, "ГБ"), (1 << 20, "МБ"), (1 << 10, "КБ")):
+        if count >= limit:
+            return f"{count / limit:.1f} {unit}"
+    return f"{count} Б"
 
 
 def format_age(seconds: int) -> str:
@@ -1227,6 +1299,15 @@ def check_rows(cfg: Config, state: dict) -> list[tuple[str, str, str]]:
             "OK" if reached >= cfg.quorum else "FAIL",
         ),
     ]
+    if checks.get("endpoint"):
+        received, sent = int(checks.get("received") or 0), int(checks.get("sent") or 0)
+        silent = sent > 0 and received == 0
+        rows.insert(1, (
+            "Сервер Cloudflare",
+            f"{checks['endpoint']} · отправлено {format_bytes(sent)}, получено {format_bytes(received)}"
+            + (": на запросы никто не отвечает" if silent else ""),
+            "FAIL" if silent else "INFO",
+        ))
     if checks.get("trace_asked", True):
         rows.append((
             "Страница Cloudflare",
@@ -1406,7 +1487,8 @@ def command_check(cfg: Config) -> int:
         )
     else:
         for label, value, status in rows:
-            print(f"{'OK' if status == 'OK' else 'FAIL'}\t{label}: {value}")
+            # Строка-справка (сервер, счётчики) - не отказ: её состояние INFO.
+            print(f"{status if status in ('OK', 'INFO') else 'FAIL'}\t{label}: {value}")
         print(verdict[:1].upper() + verdict[1:] + ".")
     return 0 if checks["ok"] else 1
 

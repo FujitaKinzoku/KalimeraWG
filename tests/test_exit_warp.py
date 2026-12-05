@@ -188,6 +188,12 @@ class FakeServer:
         if args[0] == "show" and args[2] == "latest-handshakes":
             stamp = 0 if self.handshake_age is None else self.now - self.handshake_age
             return done(0, "".join(f"{key}\t{stamp}\n" for key in link["peers"]))
+        if args[0] == "show" and args[2] == "endpoints":
+            return done(0, "".join(f"{key}\t{peer['endpoint']}\n" for key, peer in link["peers"].items()))
+        if args[0] == "show" and args[2] == "transfer":
+            # Без рукопожатия сервер Cloudflare не прислал ни байта.
+            received = 0 if self.handshake_age is None else 9216
+            return done(0, "".join(f"{key}\t{received}\t15540\n" for key in link["peers"]))
         if args[0] == "setconf":
             path = Path(args[2])
             text = path.read_text(encoding="utf-8")
@@ -828,6 +834,82 @@ class RegistrationTests(WarpCase):
         self.assertEqual(self.server.endpoint(), f"{ENDPOINT_ADDRESS}:2408")
 
 
+class EndpointAddressTests(WarpCase):
+    """Адрес из профиля отвечает не всем сетям: сторож пробует и другие адреса Cloudflare."""
+
+    OTHER = ["198.51.100.7", "198.51.100.8"]
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.cfg.endpoint_addresses = list(self.OTHER)
+        self.cfg.endpoint_rotate_ticks = 1
+
+    def test_all_addresses_are_tried_on_the_profile_port_before_the_next_port(self) -> None:
+        self.server.handshake_age = None
+        seen = []
+        for index in range(5):
+            self.tick(1000 + index * 10)
+            seen.append(self.server.endpoint())
+        self.assertEqual(seen, [
+            f"{self.OTHER[0]}:2408", f"{self.OTHER[1]}:2408",
+            f"{ENDPOINT_ADDRESS}:500", f"{self.OTHER[0]}:500", f"{self.OTHER[1]}:500",
+        ])
+        self.assertIn(
+            f"рукопожатия с Cloudflare нет: туннель WARP переведён на сервер Cloudflare {self.OTHER[0]}:2408",
+            self.logged,
+        )
+
+    def test_working_server_is_remembered_and_used_first_after_a_reboot(self) -> None:
+        self.server.handshake_age = None
+        self.tick(1000)
+        self.assertEqual(self.server.endpoint(), f"{self.OTHER[0]}:2408")
+        self.server.handshake_age = 20
+        state = self.ticks(1010, 8, step=10)
+        self.assertEqual(state["mode"], "warp")
+        self.assertEqual(self.cfg.endpoint_file.read_text(encoding="utf-8"), f"{self.OTHER[0]}:2408\n")
+        # Перезагрузка: состояния в /run и интерфейса больше нет.
+        (self.cfg.state_dir / "state.json").unlink()
+        self.server.interfaces.clear()
+        self.tick(5000)
+        self.assertEqual(self.server.endpoint(), f"{self.OTHER[0]}:2408")
+
+    def test_remembered_server_that_stopped_answering_is_left_like_any_other(self) -> None:
+        self.cfg.data_dir.mkdir(parents=True, exist_ok=True)
+        self.cfg.endpoint_file.write_text(f"{self.OTHER[1]}:2408\n", encoding="utf-8")
+        self.server.handshake_age = None
+        self.tick(1000)
+        # Первая настройка взяла запомненный сервер, проверка той же минуты уже ушла дальше.
+        self.assertEqual(self.server.configs[0][1].count(f"Endpoint = {self.OTHER[1]}:2408"), 1)
+        self.assertEqual(self.server.endpoint(), f"{ENDPOINT_ADDRESS}:500")
+
+    def test_other_addresses_keep_the_tunnel_possible_when_the_name_does_not_resolve(self) -> None:
+        self.server.handshake_age = None
+        with mock.patch.object(warp, "resolve_ipv4", lambda host, timeout=8.0: ""):
+            state = self.tick(1000)
+        self.assertEqual(state["problem"], "")
+        self.assertIn(self.server.endpoint().rsplit(":", 1)[0], self.OTHER)
+
+    def test_status_names_the_server_and_says_when_nobody_answers(self) -> None:
+        self.server.handshake_age = None
+        self.cfg.endpoint_rotate_ticks = 1000
+        state = self.tick(1000)
+        rows = {label: (value, level) for label, value, level in warp.check_rows(self.cfg, state)}
+        self.assertEqual(rows["Сервер Cloudflare"], (
+            f"{ENDPOINT_ADDRESS}:2408 · отправлено 15.2 КБ, получено 0 Б: на запросы никто не отвечает", "FAIL",
+        ))
+        self.server.handshake_age = 20
+        state = self.tick(1010)
+        rows = {label: (value, level) for label, value, level in warp.check_rows(self.cfg, state)}
+        self.assertEqual(rows["Сервер Cloudflare"], (
+            f"{ENDPOINT_ADDRESS}:2408 · отправлено 15.2 КБ, получено 9.0 КБ", "INFO",
+        ))
+
+    def test_addresses_must_be_addresses(self) -> None:
+        document = {**self.document, "endpoint_addresses": ["engage.example"]}
+        with self.assertRaises(ValueError):
+            warp.Config(document)
+
+
 class EndpointTests(WarpCase):
     def test_ports_are_tried_in_turn_while_the_handshake_is_missing(self) -> None:
         self.server.handshake_age = None
@@ -837,7 +919,10 @@ class EndpointTests(WarpCase):
             seen.append(self.server.endpoint().rsplit(":", 1)[1])
         # Шаг раз в две проверки, после последнего порта - снова первый.
         self.assertEqual(seen, ["2408", "500", "500", "1701", "1701", "4500", "4500", "2408", "2408", "500"])
-        self.assertIn("рукопожатия с Cloudflare нет: туннель WARP переведён на порт 500", self.logged)
+        self.assertIn(
+            f"рукопожатия с Cloudflare нет: туннель WARP переведён на сервер Cloudflare {ENDPOINT_ADDRESS}:500",
+            self.logged,
+        )
 
     def test_working_port_is_kept(self) -> None:
         self.server.handshake_age = None
@@ -1070,6 +1155,7 @@ class CommandLineTests(WarpCase):
         self.assertEqual(
             text,
             "OK\tРукопожатие: 20 с назад\n"
+            f"INFO\tСервер Cloudflare: {ENDPOINT_ADDRESS}:2408 · отправлено 15.2 КБ, получено 9.0 КБ\n"
             "OK\tАдреса вне Cloudflare: через WARP отвечают 3 из 3, нужно 2\n"
             "OK\tСтраница Cloudflare: warp=on\n"
             "Туннель WARP исправен.\n",
@@ -1178,7 +1264,10 @@ class TemplateTests(unittest.TestCase):
         self.assertEqual((cfg.interface, cfg.table, cfg.rule_priority, cfg.listen_port), (IFACE, 4100, 4090, 51871))
         self.assertEqual((cfg.mtu, cfg.mss, cfg.keepalive), (1280, 1240, 25))
         self.assertEqual((cfg.fail_threshold, cfg.recover_seconds, cfg.recover_max_seconds), (2, 300, 3600))
-        self.assertEqual((cfg.trace_interval, cfg.endpoint_rotate_ticks), (60, 12))
+        self.assertEqual((cfg.trace_interval, cfg.endpoint_rotate_ticks), (60, 4))
+        # Другие адреса Cloudflare: адрес из профиля отвечает не всем сетям.
+        self.assertEqual(len(cfg.endpoint_addresses), 4)
+        self.assertEqual(len(set(cfg.endpoint_addresses)), 4)
         self.assertEqual(cfg.handshake_max_age, 180)
         self.assertEqual(cfg.endpoint_ports, [2408, 500, 1701, 4500])
         self.assertEqual(cfg.trace_hosts, ["1.1.1.1", "1.0.0.1"])
