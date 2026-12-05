@@ -284,7 +284,7 @@ sudo rm /etc/ssh/sshd_config.d/01-bootstrap.conf && sudo systemctl restart ssh
 На ENTRY от root (`sudo -i`, если вы вошли обычным пользователем):
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/FujitaKinzoku/KalimeraWG/v3.12.0/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/FujitaKinzoku/KalimeraWG/v3.12.1/install.sh | bash
 ```
 
 <p align="center">
@@ -294,7 +294,7 @@ curl -fsSL https://raw.githubusercontent.com/FujitaKinzoku/KalimeraWG/v3.12.0/in
   </picture>
 </p>
 
-Команда устанавливает закреплённый выпуск `v3.12.0`, а не текущее состояние
+Команда устанавливает закреплённый выпуск `v3.12.1`, а не текущее состояние
 ветки `main`. Установщик спросит адреса и SSH-порты серверов, ваш публичный
 SSH-ключ, режим маршрута для российского трафика, DNS, а также нужны ли
 резервный EXIT, запасной транспорт, FRONT, SOCKS5 и Telegram. Адреса EXIT и
@@ -308,7 +308,7 @@ FRONT указывайте как IPv4, а не DNS-имена. Закрытый
 ```bash
 apt-get -o DPkg::Lock::Timeout=600 update
 apt-get -o DPkg::Lock::Timeout=600 install -y git
-git clone --branch v3.12.0 --depth 1 \
+git clone --branch v3.12.1 --depth 1 \
   https://github.com/FujitaKinzoku/KalimeraWG.git /root/KalimeraWG
 cd /root/KalimeraWG
 ./deploy
@@ -452,7 +452,7 @@ proxy-address add 203.0.113.0/24   # адрес или сеть через ро�
 
 ```bash
 sudo git --no-pager -C /root/KalimeraWG fetch origin --tags --force
-sudo git --no-pager -C /root/KalimeraWG switch --detach v3.12.0
+sudo git --no-pager -C /root/KalimeraWG switch --detach v3.12.1
 kalimera-deploy --resume
 ```
 
@@ -562,7 +562,7 @@ sing-box обновляются отдельными командами с пр�
 
 ## Выпуски
 
-Текущий выпуск - **v3.12.0**: выход в интернет через Cloudflare WARP с
+Текущий выпуск - **v3.12.1**: выход в интернет через Cloudflare WARP с
 автоматическим возвратом на прямой, предпочитаемый путь до EXIT, обратная
 проверка, новый экран deploy и единый стиль вывода команд.
 Описания всех выпусков - на странице

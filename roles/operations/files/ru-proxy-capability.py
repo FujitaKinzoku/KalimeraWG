@@ -134,6 +134,39 @@ def udp_supported(config: Path, timeout: int = TIMEOUT) -> bool:
         return len(dns_response) >= 12 and dns_response[:2] == transaction and bool(dns_response[2] & 0x80)
 
 
+class ExpectedAddressMismatch(RuntimeError):
+    """Внешний адрес прокси не тот, что задан: другой проверочный адрес этого не изменит."""
+
+
+def tcp_https_probe_any(
+    config: Path, probe_urls: list[str], expected_ip: str = "", timeout: int = TIMEOUT
+) -> str:
+    """Проверить SOCKS5 по нескольким адресам: достаточно ответа одного.
+
+    Проверочный адрес - чужая служба у чужого хостера. Из сети, через которую
+    выходит прокси, он может быть недоступен, хотя сам прокси исправен: так было с
+    адресом за Cloudflare. Отказ авторизации и несовпадение внешнего адреса от
+    проверочного адреса не зависят и сообщаются сразу.
+    """
+    failures: list[str] = []
+    last: Exception | None = None
+    for url in probe_urls:
+        try:
+            return tcp_https_probe(config, url, expected_ip, timeout)
+        except (PermissionError, ExpectedAddressMismatch, ValueError):
+            raise
+        except (OSError, RuntimeError) as error:
+            last = error
+            failures.append(f"{urlsplit(url).hostname}: {error}")
+    if last is None:
+        raise ValueError("не задан ни один адрес TCP-проверки")
+    if len(failures) == 1:
+        raise last
+    raise RuntimeError(
+        f"через SOCKS5 не ответил ни один из {len(failures)} проверочных адресов ({'; '.join(failures)})"
+    )
+
+
 def tcp_https_probe(
     config: Path, probe_url: str, expected_ip: str = "", timeout: int = TIMEOUT
 ) -> str:
@@ -193,7 +226,8 @@ def tcp_https_probe(
         raise RuntimeError("HTTPS-проверка не вернула код состояния") from error
     if not 200 <= status < 300:
         raise RuntimeError(f"HTTPS-проверка вернула код {status}")
-    public_ip = body.decode("ascii").strip()
+    # Часть служб отдаёт адрес строкой JSON, в кавычках.
+    public_ip = body.decode("ascii").strip().strip('"')
     try:
         parsed_ip = ipaddress.ip_address(public_ip)
     except ValueError as error:
@@ -201,7 +235,7 @@ def tcp_https_probe(
     if parsed_ip.version != 4:
         raise RuntimeError("HTTPS-проверка не вернула IPv4")
     if expected_ip and public_ip != expected_ip:
-        raise RuntimeError("внешний IP SOCKS5 не совпадает с ожидаемым")
+        raise ExpectedAddressMismatch("внешний IP SOCKS5 не совпадает с ожидаемым")
     return public_ip
 
 
@@ -222,13 +256,17 @@ def main() -> int:
     parser.add_argument("--config", type=Path, default=Path("/etc/sing-box/config.json"))
     parser.add_argument("--state", type=Path, default=Path("/var/lib/awg-routing/proxy-udp.mode"))
     parser.add_argument("--update-state", action="store_true", help="сохранить proxy или direct")
-    parser.add_argument("--tcp-probe-url", help="дополнительно проверить SOCKS5 TCP/TLS/HTTPS")
+    parser.add_argument(
+        "--tcp-probe-url",
+        action="append",
+        help="дополнительно проверить SOCKS5 TCP/TLS/HTTPS; можно задать несколько адресов, хватит ответа одного",
+    )
     parser.add_argument("--expected-ip", default="", help="ожидаемый внешний IPv4")
     arguments = parser.parse_args()
     try:
         supported = udp_supported(arguments.config)
         if arguments.tcp_probe_url:
-            tcp_https_probe(
+            tcp_https_probe_any(
                 arguments.config,
                 arguments.tcp_probe_url,
                 arguments.expected_ip,

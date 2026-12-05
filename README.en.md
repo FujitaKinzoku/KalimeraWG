@@ -289,7 +289,7 @@ By then the installer's settings already take precedence over this file.
 On ENTRY as root (`sudo -i` if you logged in as a regular user):
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/FujitaKinzoku/KalimeraWG/v3.12.0/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/FujitaKinzoku/KalimeraWG/v3.12.1/install.sh | bash
 ```
 
 <p align="center">
@@ -299,7 +299,7 @@ curl -fsSL https://raw.githubusercontent.com/FujitaKinzoku/KalimeraWG/v3.12.0/in
   </picture>
 </p>
 
-The command installs the pinned `v3.12.0` release rather than the moving `main`
+The command installs the pinned `v3.12.1` release rather than the moving `main`
 branch. The installer asks for server addresses and SSH ports, your public SSH
 key, the routing mode for Russian traffic, DNS, and whether you want a standby
 EXIT, the fallback transport, FRONT, SOCKS5 and Telegram. Enter EXIT and FRONT
@@ -313,7 +313,7 @@ choose is installed in the same run. See
 ```bash
 apt-get -o DPkg::Lock::Timeout=600 update
 apt-get -o DPkg::Lock::Timeout=600 install -y git
-git clone --branch v3.12.0 --depth 1 \
+git clone --branch v3.12.1 --depth 1 \
   https://github.com/FujitaKinzoku/KalimeraWG.git /root/KalimeraWG
 cd /root/KalimeraWG
 ./deploy
@@ -460,7 +460,7 @@ what to send through it - all Russian traffic or only the `proxy-domain` and
 
 ```bash
 sudo git --no-pager -C /root/KalimeraWG fetch origin --tags --force
-sudo git --no-pager -C /root/KalimeraWG switch --detach v3.12.0
+sudo git --no-pager -C /root/KalimeraWG switch --detach v3.12.1
 kalimera-deploy --resume
 ```
 
@@ -573,7 +573,7 @@ The guides are in Russian unless marked otherwise.
 
 ## Releases
 
-The current release is **v3.12.0**: internet exit through Cloudflare WARP with
+The current release is **v3.12.1**: internet exit through Cloudflare WARP with
 an automatic return to the direct exit, a preferred path to EXIT, the reverse
 probe, a new deploy screen and one style for command output. Notes for every release are on the
 [Releases](https://github.com/FujitaKinzoku/KalimeraWG/releases) page, the full

@@ -114,6 +114,14 @@ awg_controller_backup_enabled: >-
      ((runtime_secrets_controller_vault_password_path | default('')) | length > 0) }}
 awg_domain_policy_dir: /etc/awg/domain-policy
 awg_client_output_dir: /root/awg-client-configs
+# Запасные проверочные адреса российского прокси. Прокси считается исправным,
+# если через него ответил хотя бы один адрес: основной (entry_ru_proxy_probe_url)
+# или запасной. Адрес за Cloudflare из сетей части российских провайдеров
+# недоступен, и исправный прокси из-за него выглядел отказавшим. Каждый адрес
+# должен отдавать IPv4 клиента текстом; кавычки вокруг него допускаются.
+entry_ru_proxy_probe_fallback_urls:
+  - https://ipv4-internet.yandex.net/api/v0/ip
+  - https://checkip.amazonaws.com
 entry_ru_proxy_capability_path: /usr/local/sbin/ru-proxy-capability
 awg_local_peer_dir: /etc/awg/client-peers
 awg_legacy_local_peer_dir: /etc/awg/legacy-client-peers
