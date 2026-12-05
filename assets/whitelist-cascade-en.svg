@@ -24,6 +24,9 @@
     .l-tun { stroke: #1a7f37; }
     .l-cold { stroke: #1a7f37; stroke-dasharray: 7 5; }
     .l-plain { stroke: #59636e; }
+    .l-opt { stroke: #8250df; stroke-dasharray: 5 5; }
+    .opt { fill: #fbefff; stroke: #8250df; stroke-width: 1.5; }
+    .h-opt { fill: #8250df; }
     .h-main { fill: #0969da; }
     .h-res { fill: #9a6700; }
     .h-tun { fill: #1a7f37; }
@@ -47,9 +50,12 @@
       .h-res { fill: #d29922; }
       .h-tun, .h-cold { fill: #3fb950; }
       .h-plain { fill: #9198a1; }
+      .l-opt { stroke: #a371f7; }
+      .opt { fill: #1f1630; stroke: #a371f7; }
+      .h-opt { fill: #a371f7; }
     }
   </style>
-  <defs><marker id="a-main" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="h-main"/></marker><marker id="a-res" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="h-res"/></marker><marker id="a-tun" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="h-tun"/></marker><marker id="a-cold" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="h-cold"/></marker><marker id="a-plain" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="h-plain"/></marker></defs>
+  <defs><marker id="a-main" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="h-main"/></marker><marker id="a-res" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="h-res"/></marker><marker id="a-tun" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="h-tun"/></marker><marker id="a-cold" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="h-cold"/></marker><marker id="a-plain" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="h-plain"/></marker><marker id="a-opt" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="h-opt"/></marker></defs>
   <rect x="0.5" y="0.5" width="759" height="399" rx="14" class="bg"/>
   <text x="28" y="42" text-anchor="start" class="title">Three ways to connect</text>
   <text x="732" y="42" text-anchor="end" class="sub">one route after ENTRY</text>

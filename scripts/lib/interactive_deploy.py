@@ -927,6 +927,15 @@ def prompt_proxy_scope(default: str = "all") -> str:
     return "selected" if choice == "1" else "all"
 
 
+# Проверочные адреса для SOCKS5: хватит ответа одного. Первый стоит за Cloudflare
+# и из сетей части российских провайдеров недоступен.
+SOCKS5_PROBE_URLS = (
+    "https://api.ipify.org",
+    "https://ipv4-internet.yandex.net/api/v0/ip",
+    "https://checkip.amazonaws.com",
+)
+
+
 def probe_socks5_proxy(host: str, port: int, username: str, password: str) -> str | None:
     """Вернуть внешний IPv4 прокси или None, если запрос через него не прошёл.
 
@@ -936,12 +945,21 @@ def probe_socks5_proxy(host: str, port: int, username: str, password: str) -> st
     curl = shutil.which("curl")
     if curl is None:
         return None
+    for url in SOCKS5_PROBE_URLS:
+        answer = socks5_probe_answer(curl, host, port, username, password, url)
+        if answer is not None:
+            return answer
+    return None
+
+
+def socks5_probe_answer(curl: str, host: str, port: int, username: str, password: str, url: str) -> str | None:
+    """Внешний IPv4 прокси по ответу одного проверочного адреса или None."""
     lines = [
         "silent",
         "ipv4",
         "max-time = 15",
         f'proxy = "socks5h://{host}:{port}"',
-        'url = "https://api.ipify.org"',
+        f'url = "{url}"',
     ]
     if username:
         escaped = f"{username}:{password}".replace("\\", "\\\\").replace('"', '\\"')
@@ -957,7 +975,8 @@ def probe_socks5_proxy(host: str, port: int, username: str, password: str) -> st
         )
     except (OSError, subprocess.SubprocessError):
         return None
-    answer = result.stdout.strip()
+    # Часть служб отдаёт адрес строкой JSON, в кавычках.
+    answer = result.stdout.strip().strip('"')
     try:
         return str(ipaddress.IPv4Address(answer))
     except ValueError:

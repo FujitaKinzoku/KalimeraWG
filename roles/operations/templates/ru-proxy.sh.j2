@@ -6,21 +6,34 @@ manual_flag={{ entry_ru_proxy_manual_disabled_flag | quote }}
 routing={{ entry_routing_script_path | quote }}
 capability={{ entry_ru_proxy_capability_path | quote }}
 state_dir={{ entry_ru_proxy_watch_state_dir | quote }}
-probe_url={{ entry_ru_proxy_probe_url | quote }}
+# Проверочные адреса: прокси исправен, если через него ответил хотя бы один.
+probe_urls=({% for url in ([entry_ru_proxy_probe_url] + (entry_ru_proxy_probe_fallback_urls | default([]))) | unique %}{{ url | quote }} {% endfor %})
 expected_ip={{ entry_ru_proxy_expected_ip | default('') | quote }}
 proxy_if={{ entry_ru_proxy_interface | quote }}
 connect_timeout={{ entry_ru_proxy_connect_timeout }}
 max_probe_time={{ entry_ru_proxy_max_probe_time }}
 
 probe_proxy() {
-    local probe_ip
-    probe_ip="$(curl --fail --silent --show-error --ipv4 \
-        --interface "$proxy_if" \
-        --connect-timeout "$connect_timeout" \
-        --max-time "$max_probe_time" \
-        "$probe_url" 2>/dev/null || true)"
-    [[ "$probe_ip" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] && \
-        { [[ -z "$expected_ip" ]] || [[ "$probe_ip" == "$expected_ip" ]]; }
+    local probe_ip url connect="$connect_timeout" limit="$max_probe_time"
+    for url in "${probe_urls[@]}"; do
+        probe_ip="$(curl --fail --silent --show-error --ipv4 \
+            --interface "$proxy_if" \
+            --connect-timeout "$connect" \
+            --max-time "$limit" \
+            "$url" 2>/dev/null || true)"
+        # Часть служб отдаёт адрес строкой JSON, в кавычках.
+        probe_ip="${probe_ip//\"/}"
+        if [[ "$probe_ip" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
+            # Прокси ответил. Не тот внешний адрес другой проверочный адрес не исправит.
+            [[ -z "$expected_ip" || "$probe_ip" == "$expected_ip" ]]
+            return
+        fi
+        # Запасным адресам времени меньше: неисправный прокси не должен
+        # растягивать проверку втрое.
+        if (( connect > 5 )); then connect=5; fi
+        if (( limit > 8 )); then limit=8; fi
+    done
+    return 1
 }
 
 reset_watchdog_counters() {
@@ -41,8 +54,13 @@ case "${1:-status}" in
 {% else %}
     if [[ -e "$flag" || -e "$manual_flag" ]]; then
         echo 'Маршрутизация через RU-прокси: ВЫКЛЮЧЕНА (напрямую через ENTRY)'
-        [[ ! -e "$manual_flag" ]] || echo 'Причина: ручное отключение'
-        [[ ! -e "$flag" ]] || echo 'Причина: автоматический fail-open'
+        # Причина одна: ручное отключение важнее отметки сторожа, оставшейся с тех
+        # пор, когда прокси ещё был включён.
+        if [[ -e "$manual_flag" ]]; then
+            echo 'Причина: ручное отключение'
+        else
+            echo 'Причина: автоматический fail-open'
+        fi
     else
         echo 'Маршрутизация через RU-прокси: ВКЛЮЧЕНА'
     fi
@@ -85,9 +103,13 @@ case "${1:-status}" in
   on)
     [[ $# -eq 1 ]] || { echo 'Использование: ru-proxy {on|off|status}' >&2; exit 2; }
 {% if entry_ru_proxy_enabled | bool %}
+    probe_arguments=()
+    for url in "${probe_urls[@]}"; do
+        probe_arguments+=(--tcp-probe-url "$url")
+    done
     "$capability" --config {{ sing_box_config_path | quote }} \
         --state {{ entry_ru_proxy_udp_mode_path | quote }} --update-state \
-        --tcp-probe-url "$probe_url" --expected-ip "$expected_ip"
+        "${probe_arguments[@]}" --expected-ip "$expected_ip"
     systemctl enable --now sing-box.service
     systemctl stop {{ entry_ru_proxy_watch_timer_name | quote }} {{ entry_ru_proxy_watch_service_name | quote }} >/dev/null 2>&1 || true
     # Сторож возвращается при любом исходе. Раньше ошибка маршрутизации или

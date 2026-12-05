@@ -126,7 +126,9 @@ sing-box check --config "$tmp" >/dev/null
 # Ошибка подключения или авторизации запрещает изменение. Только явный ответ
 # SOCKS5 «UDP не поддерживается» безопасно выбирает direct для RU UDP.
 "$capability" --config "$tmp" --state "$mode_tmp" --update-state \
-  --tcp-probe-url {{ entry_ru_proxy_probe_url | quote }} \
+{% for url in ([entry_ru_proxy_probe_url] + (entry_ru_proxy_probe_fallback_urls | default([]))) | unique %}
+  --tcp-probe-url {{ url | quote }} \
+{% endfor %}
   --expected-ip {{ entry_ru_proxy_expected_ip | default('') | quote }}
 
 install -d -m 0700 "$(dirname "$override")"

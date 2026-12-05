@@ -28,10 +28,10 @@ class InstallResilienceTests(unittest.TestCase):
             ),
         }
         expected_viewboxes = {
-            "cascade-ru.svg": "0 0 760 540",
-            "cascade-en.svg": "0 0 760 540",
-            "cascade-ru-mobile.svg": "0 0 390 770",
-            "cascade-en-mobile.svg": "0 0 390 770",
+            "cascade-ru.svg": "0 0 760 622",
+            "cascade-en.svg": "0 0 760 622",
+            "cascade-ru-mobile.svg": "0 0 390 852",
+            "cascade-en-mobile.svg": "0 0 390 852",
             "whitelist-cascade-ru.svg": "0 0 760 400",
             "whitelist-cascade-en.svg": "0 0 760 400",
             "whitelist-cascade-ru-mobile.svg": "0 0 390 600",
@@ -87,8 +87,8 @@ class InstallResilienceTests(unittest.TestCase):
         installer = (ROOT / "install.sh").read_text(encoding="utf-8")
         deploy = (ROOT / "deploy").read_text(encoding="utf-8")
 
-        self.assertEqual(version, "3.12.0")
-        self.assertIn('REPOSITORY_REF="${KALIMERA_VERSION:-v3.12.0}"', installer)
+        self.assertEqual(version, "3.12.1")
+        self.assertIn('REPOSITORY_REF="${KALIMERA_VERSION:-v3.12.1}"', installer)
         self.assertIn('installed_version', installer)
         self.assertIn('if [[ $# -eq 1 && $1 == --version ]]', deploy)
 

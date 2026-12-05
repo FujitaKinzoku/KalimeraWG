@@ -1,6 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="760" height="540" viewBox="0 0 760 540" role="img" aria-labelledby="title desc">
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="622" viewBox="0 0 760 622" role="img" aria-labelledby="title desc">
   <title id="title">How the cascade works</title>
-  <desc id="desc">Clients connect to ENTRY over AmneziaWG or, as a fallback entry, over VLESS through FRONT, directly or via a cloud CDN. ENTRY sends Russian traffic out directly and foreign traffic through a tunnel to the primary EXIT; the standby EXIT opens when the primary fails.</desc>
+  <desc id="desc">Clients connect to ENTRY over AmneziaWG or, as a fallback entry, over VLESS through FRONT, directly or via a cloud CDN. ENTRY sends Russian traffic out directly and foreign traffic through a tunnel to the primary EXIT; the standby EXIT opens when the primary fails. Optionally, Russian addresses from the selected lists go through your SOCKS5 proxy, and client traffic leaves EXIT for the internet through Cloudflare WARP.</desc>
   <style>
     text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans", Helvetica, Arial, sans-serif; }
     .bg { fill: #ffffff; stroke: #d0d7de; }
@@ -24,6 +24,9 @@
     .l-tun { stroke: #1a7f37; }
     .l-cold { stroke: #1a7f37; stroke-dasharray: 7 5; }
     .l-plain { stroke: #59636e; }
+    .l-opt { stroke: #8250df; stroke-dasharray: 5 5; }
+    .opt { fill: #fbefff; stroke: #8250df; stroke-width: 1.5; }
+    .h-opt { fill: #8250df; }
     .h-main { fill: #0969da; }
     .h-res { fill: #9a6700; }
     .h-tun { fill: #1a7f37; }
@@ -47,10 +50,13 @@
       .h-res { fill: #d29922; }
       .h-tun, .h-cold { fill: #3fb950; }
       .h-plain { fill: #9198a1; }
+      .l-opt { stroke: #a371f7; }
+      .opt { fill: #1f1630; stroke: #a371f7; }
+      .h-opt { fill: #a371f7; }
     }
   </style>
-  <defs><marker id="a-main" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="h-main"/></marker><marker id="a-res" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="h-res"/></marker><marker id="a-tun" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="h-tun"/></marker><marker id="a-cold" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="h-cold"/></marker><marker id="a-plain" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="h-plain"/></marker></defs>
-  <rect x="0.5" y="0.5" width="759" height="539" rx="14" class="bg"/>
+  <defs><marker id="a-main" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="h-main"/></marker><marker id="a-res" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="h-res"/></marker><marker id="a-tun" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="h-tun"/></marker><marker id="a-cold" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="h-cold"/></marker><marker id="a-plain" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="h-plain"/></marker><marker id="a-opt" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="h-opt"/></marker></defs>
+  <rect x="0.5" y="0.5" width="759" height="621" rx="14" class="bg"/>
   <text x="28" y="42" text-anchor="start" class="title">How the cascade works</text>
   <text x="732" y="42" text-anchor="end" class="sub">foreign via EXIT, Russian sites directly</text>
   <rect x="24" y="62" width="150" height="338" rx="10" class="zone"/>
@@ -79,12 +85,20 @@
   <rect x="536" y="236" width="186" height="80" rx="8" class="exit"/>
   <text x="629.0" y="272.7" text-anchor="middle" class="name">Primary EXIT</text>
   <text x="629.0" y="291.7" text-anchor="middle" class="det">foreign traffic</text>
-  <rect x="282" y="426" width="204" height="58" rx="8" class="node"/>
-  <text x="384.0" y="450.7" text-anchor="middle" class="small">Russian sites</text>
-  <text x="384.0" y="468.7" text-anchor="middle" class="det">directly from ENTRY</text>
-  <rect x="536" y="426" width="186" height="58" rx="8" class="node"/>
-  <text x="629.0" y="450.7" text-anchor="middle" class="small">Foreign sites</text>
-  <text x="629.0" y="468.7" text-anchor="middle" class="det">see the EXIT address</text>
+  <rect x="282" y="478" width="204" height="66" rx="8" class="node"/>
+  <text x="384.0" y="497.7" text-anchor="middle" class="small">Russian sites</text>
+  <text x="384.0" y="515.7" text-anchor="middle" class="det">directly from ENTRY</text>
+  <text x="384.0" y="533.7" text-anchor="middle" class="det">or through the proxy</text>
+  <rect x="536" y="478" width="186" height="66" rx="8" class="node"/>
+  <text x="629.0" y="497.7" text-anchor="middle" class="small">Foreign sites</text>
+  <text x="629.0" y="515.7" text-anchor="middle" class="det">see the EXIT address</text>
+  <text x="629.0" y="533.7" text-anchor="middle" class="det">or Cloudflare</text>
+  <rect x="36" y="478" width="200" height="66" rx="8" class="opt"/>
+  <text x="136.0" y="506.7" text-anchor="middle" class="small">SOCKS5 proxy</text>
+  <text x="136.0" y="524.7" text-anchor="middle" class="det">optional</text>
+  <rect x="606" y="418" width="116" height="44" rx="8" class="opt"/>
+  <text x="664.0" y="435.7" text-anchor="middle" class="small">WARP</text>
+  <text x="664.0" y="453.7" text-anchor="middle" class="det">optional</text>
   <path d="M162,276 L280,276" class="l l-main" marker-end="url(#a-main)"/>
   <text x="222" y="266" text-anchor="middle" class="lab">AmneziaWG</text>
   <path d="M99,226 L99,130 L208,130" class="l l-res" marker-end="url(#a-res)"/>
@@ -94,14 +108,21 @@
   <path d="M426,170 L426,224" class="l l-res" marker-end="url(#a-res)"/>
   <path d="M486,290 L534,290" class="l l-tun" marker-end="url(#a-tun)"/>
   <path d="M486,252 L510,252 L510,142 L534,142" class="l l-cold" marker-end="url(#a-cold)"/>
-  <path d="M384,326 L384,424" class="l l-plain" marker-end="url(#a-plain)"/>
-  <path d="M629,316 L629,424" class="l l-plain" marker-end="url(#a-plain)"/>
-  <path d="M28,512 L58,512" class="l l-main"/>
-  <text x="66" y="516" text-anchor="start" class="det">AmneziaWG</text>
-  <path d="M160,512 L190,512" class="l l-res"/>
-  <text x="198" y="516" text-anchor="start" class="det">VLESS, fallback entry</text>
-  <path d="M368,512 L398,512" class="l l-tun"/>
-  <text x="406" y="516" text-anchor="start" class="det">tunnel to EXIT</text>
-  <path d="M540,512 L570,512" class="l l-cold"/>
-  <text x="578" y="516" text-anchor="start" class="det">opens on failure</text>
+  <path d="M420,326 L420,476" class="l l-plain" marker-end="url(#a-plain)"/>
+  <path d="M571,316 L571,476" class="l l-plain" marker-end="url(#a-plain)"/>
+  <path d="M330,326 L330,440 L136,440 L136,476" class="l l-opt" marker-end="url(#a-opt)"/>
+  <text x="233" y="432" text-anchor="middle" class="lab">selected addresses</text>
+  <path d="M236,511 L280,511" class="l l-opt" marker-end="url(#a-opt)"/>
+  <path d="M664,316 L664,416" class="l l-opt" marker-end="url(#a-opt)"/>
+  <path d="M664,462 L664,476" class="l l-opt" marker-end="url(#a-opt)"/>
+  <path d="M28,570 L58,570" class="l l-main"/>
+  <text x="66" y="574" text-anchor="start" class="det">AmneziaWG</text>
+  <path d="M160,570 L190,570" class="l l-res"/>
+  <text x="198" y="574" text-anchor="start" class="det">VLESS, fallback entry</text>
+  <path d="M368,570 L398,570" class="l l-tun"/>
+  <text x="406" y="574" text-anchor="start" class="det">tunnel to EXIT</text>
+  <path d="M28,596 L58,596" class="l l-cold"/>
+  <text x="66" y="600" text-anchor="start" class="det">opens on failure</text>
+  <path d="M240,596 L270,596" class="l l-opt"/>
+  <text x="278" y="600" text-anchor="start" class="det">optional</text>
 </svg>
