@@ -2984,11 +2984,12 @@ class DeployWiringTests(unittest.TestCase):
         password = self.GATEWAY[self.GATEWAY.index("'--resume --replace-front'|"):self.GATEWAY.index("password_only \"kalimera-deploy")]
         self.assertNotIn("exit-warp", password)
 
-    def test_flags_need_resume_and_a_run_of_their_own(self) -> None:
+    def test_flags_need_resume_and_do_not_join_other_kinds_of_runs(self) -> None:
+        # С командами других функций флаг объединяется (tests/test_combined_flags.py);
+        # с обновлениями, операциями FRONT и заменой EXIT - по-прежнему нет.
         self.assertEqual(self.run_main("--enable-exit-warp"), 2)
         self.assertEqual(self.run_main("--disable-exit-warp"), 2)
-        for other in ("--disable-exit-warp", "--enable-dns-via-exit", "--update-sing-box",
-                      "--enable-fallback-transport", "--enable-front"):
+        for other in ("--disable-exit-warp", "--update-sing-box", "--enable-front", "--replace-exit"):
             self.assertEqual(self.run_main("--resume", "--enable-exit-warp", other), 2, other)
 
     def test_catalogue_and_dashboard_know_the_feature(self) -> None:

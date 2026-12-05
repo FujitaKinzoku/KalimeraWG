@@ -87,6 +87,30 @@ def boolean(value: object) -> bool:
     return value is True or str(value).strip().lower() in ("true", "yes", "1", "on")
 
 
+def without_components(text: str) -> str:
+    """Экран без раздела «КОМПОНЕНТЫ»: о нём говорят тесты ComponentTests.
+
+    Раздел называет каждый компонент каскада, включён он или нет. Тесты о строках
+    состояния («Выход в интернет», «Обратная проверка», FRONT) смотрят остальной
+    экран.
+    """
+    lines = text.splitlines()
+    start = next((index for index, line in enumerate(lines) if line.startswith("▌ КОМПОНЕНТЫ")), None)
+    if start is None:
+        return text
+    end = next(index for index in range(start + 1, len(lines)) if lines[index].startswith("▌ "))
+    return "\n".join(lines[:start] + lines[end:])
+
+
+def gateway_deploy_flags() -> set[str]:
+    """Флаги kalimera-deploy, которые называет шлюз администратора в своей ветви deploy."""
+    gateway = GATEWAY.read_text(encoding="utf-8")
+    start = gateway.index("\n    kalimera-deploy)\n")
+    branch = gateway[start:gateway.index("\n    cascade-reboot)\n", start)]
+    # Флаг назван целиком: «--enable-...» в пояснении флагом не считается.
+    return set(re.findall(r"(?<![a-z0-9-])--[a-z][a-z0-9-]*[a-z0-9](?![a-z0-9-])", branch)) - {"--resume"}
+
+
 def render(role: str, **overrides: object) -> str:
     environment = jinja2.Environment(undefined=jinja2.StrictUndefined, keep_trailing_newline=True)
     environment.filters["to_json"] = lambda value: json.dumps(value, ensure_ascii=False)
@@ -193,8 +217,9 @@ class EntryScreenTests(unittest.TestCase):
     def test_screen_goes_from_cascade_to_the_summary_at_the_bottom(self) -> None:
         text = Server("entry").screen()
         order = [
-            "KalimeraWG · состояние сервера", "▌ КАСКАД", "▌ КЛИЕНТЫ", "▌ МАРШРУТЫ И DNS", "▌ ЗАЩИТА",
-            "┌", "OK  ENTRY: все проверки пройдены", "└", "→ весь каскад: cascade-check · команды: kalimera-help",
+            "KalimeraWG · состояние сервера", "▌ КАСКАД", "▌ КЛИЕНТЫ", "▌ МАРШРУТЫ И DNS", "▌ КОМПОНЕНТЫ",
+            "▌ ЗАЩИТА", "┌", "OK  ENTRY: все проверки пройдены", "└",
+            "→ весь каскад: cascade-check · команды: kalimera-help",
         ]
         positions = [text.index(fragment) for fragment in order]
         self.assertEqual(positions, sorted(positions))
@@ -301,7 +326,7 @@ class EntryScreenTests(unittest.TestCase):
         text = server.screen(login=True)
         self.assertIn("▌ КАСКАД", text)
         self.assertIn("OK  ENTRY: все проверки пройдены", text)
-        for absent in ("▌ КЛИЕНТЫ", "▌ МАРШРУТЫ И DNS", "▌ ЗАЩИТА"):
+        for absent in ("▌ КЛИЕНТЫ", "▌ МАРШРУТЫ И DNS", "▌ КОМПОНЕНТЫ", "▌ ЗАЩИТА"):
             self.assertNotIn(absent, text)
         self.assertIn("→ подробно: kalimera · весь каскад: cascade-check · команды: kalimera-help", text)
         self.assertLess(len(text.splitlines()), 20)
@@ -314,7 +339,7 @@ class EntryScreenTests(unittest.TestCase):
             transit_tls_enabled=False, awg_telegram_monitor_enabled=False,
             groups={"entry": ["entry-managed"], "exit": ["exit-managed"]},
         )
-        text = server.screen()
+        text = without_components(server.screen())
         self.assertRegex(text, r"Канал ENTRY–EXIT +✓ 198\.51\.100\.20:443 · AmneziaWG kernel; активен; handshake подтверждён")
         for absent in ("EXIT резервный", "FRONT", "CDN", "mobile/AWG3+", "old (KeeneticOS)", "VLESS"):
             self.assertNotIn(absent, text)
@@ -386,7 +411,7 @@ class OtherRolesTests(unittest.TestCase):
     def test_reverse_probe_row_is_shown_only_while_entry_is_silent(self) -> None:
         server = Server("exit")
         # Пока ENTRY слышен, запросы не отправляются и показывать нечего.
-        self.assertNotIn("Обратная проверка", server.screen())
+        self.assertNotIn("Обратная проверка", without_components(server.screen()))
         server.entry_silent = True
         text = " ".join(server.screen().split())
         self.assertIn(
@@ -398,18 +423,18 @@ class OtherRolesTests(unittest.TestCase):
         self.assertIn("OK EXIT: все проверки пройдены", text)
         # Программа не ответила: строки нет, экран не ломается.
         server.reverse = None
-        self.assertNotIn("Обратная проверка", server.screen())
+        self.assertNotIn("Обратная проверка", without_components(server.screen()))
 
     def test_cascade_without_the_reverse_probe_has_no_such_row_and_no_such_command(self) -> None:
         server = Server("exit", exit_reverse_probe_enabled=False)
         server.entry_silent = True
-        self.assertNotIn("Обратная проверка", server.screen())
+        self.assertNotIn("Обратная проверка", without_components(server.screen()))
         self.assertFalse([name for name in server.names() if name.startswith("reverse-probe")])
         # На ENTRY и FRONT строки нет и при включённой функции; флаг deploy - на ENTRY.
         for role in ("entry", "front"):
             other = Server(role)
             other.entry_silent = True
-            self.assertNotIn("Обратная проверка", other.screen())
+            self.assertNotIn("Обратная проверка", without_components(other.screen()))
             self.assertFalse([name for name in other.names() if name.startswith("reverse-probe")])
         self.assertIn("--enable-reverse-probe | --disable-…", Server("entry").names())
         self.assertNotIn("--enable-reverse-probe | --disable-…", Server("exit").names())
@@ -419,7 +444,8 @@ class OtherRolesTests(unittest.TestCase):
         server = Server("exit", exit_warp_enabled=False)
         text = server.screen()
         self.assertNotIn("Выход в интернет", text)
-        self.assertNotIn("WARP", text)
+        # О выключенном WARP говорит только раздел «КОМПОНЕНТЫ».
+        self.assertNotIn("WARP", without_components(text))
         self.assertRegex(text, r"Транзит +ENTRY → EXIT → Интернет")
         self.assertFalse([name for name in server.names() if name.startswith("exit-warp")])
         # На ENTRY и FRONT строки нет и при включённой функции.
@@ -436,6 +462,393 @@ class OtherRolesTests(unittest.TestCase):
         self.assertRegex(text, r"Firewall +✓ UFW активен · TCP/56777 SSH; TCP/80 ACME; TCP/443 VLESS")
         self.assertIn("OK  FRONT: все проверки пройдены", text)
         self.assertNotIn("MTU", text)
+
+
+# Переменная inventory, по которой экран судит о каждом компоненте. Ключ - флаг
+# установщика без «--enable-».
+SWITCHES = {
+    "standby-exit": "entry_standby_exit_enabled",
+    "cold-standby": "entry_exit_path_cold_standby",
+    "fallback-transport": "transit_tls_enabled",
+    "loss-switch": "entry_exit_path_loss_switch_enabled",
+    "reverse-probe": "exit_reverse_probe_enabled",
+    "size-masking": "terminal_summary_size_masking",
+    "dns-signature": "terminal_summary_dns_signature",
+    "dns-via-exit": "entry_dns_default_via_exit",
+    "exit-warp": "exit_warp_enabled",
+    "ru-proxy": "terminal_summary_proxy_configured",
+    "telegram": "awg_telegram_monitor_enabled",
+    "front": "terminal_summary_front_present",
+    "front-site": "terminal_summary_front_site",
+    "mobile": "terminal_summary_mobile_available",
+}
+NAMES = {
+    "standby-exit": "Резервный EXIT",
+    "cold-standby": "Холодный резерв",
+    "fallback-transport": "Запасной транспорт внутри TLS",
+    "loss-switch": "Уход с пути, который теряет пакеты",
+    "reverse-probe": "Обратная проверка",
+    "size-masking": "Маскировка размеров пакетов",
+    "dns-signature": "Первый пакет в форме ответа DNS",
+    "dns-via-exit": "Зарубежный DNS через резолвер EXIT",
+    "exit-warp": "Выход через Cloudflare WARP",
+    "ru-proxy": "Российский SOCKS5-прокси",
+    "telegram": "Уведомления в Telegram",
+    "front": "Резервный вход VLESS через FRONT",
+    "front-site": "Сайт в корне FRONT",
+    "mobile": "Профиль mobile/AWG3+",
+}
+ALL_ON = {name: True for name in SWITCHES.values()}
+ALL_OFF = {name: False for name in SWITCHES.values()}
+ESCAPE = re.compile(r"\x1b\[[0-9;]*m")
+GREY, RESET = "\x1b[90m", "\x1b[0m"
+
+
+def component_lines(server: Server, width: int = 99, fancy: bool = False) -> list[str]:
+    ui = server.namespace["KalimeraUi"](io.StringIO(), fancy=fancy, width=width)
+    return server.namespace["component_lines"](ui)
+
+
+def component_table(server: Server, width: int = 99) -> list[tuple[str, str, str, str]]:
+    """Строки раздела по порядку экрана: отметка, название, слово состояния, вторая строка."""
+    rows: list[list[str]] = []
+    for line in component_lines(server, width)[2:]:
+        if line.startswith("      "):
+            rows[-1][3] = (rows[-1][3] + " " + line.strip()).strip()
+            continue
+        name, word = re.split(r" {2,}", line[4:].rstrip())
+        rows.append([line[2], name, word, ""])
+    return [(mark, name, word, detail) for mark, name, word, detail in rows]
+
+
+class ComponentTests(unittest.TestCase):
+    """Раздел «КОМПОНЕНТЫ»: что в каскаде включено, что нет и какой командой включить.
+
+    Требование владельца: включённые компоненты показаны отдельным разделом,
+    невключённые - серым; компонент назван по-человечески, а не флагом, и рядом
+    стоит полная команда, которая его включает.
+    """
+
+    def test_section_stands_between_the_scheme_and_the_protection(self) -> None:
+        for role, before in (("entry", "▌ МАРШРУТЫ И DNS"), ("exit", "▌ СХЕМА РАБОТЫ"), ("front", "▌ СХЕМА РАБОТЫ")):
+            text = Server(role).screen()
+            with self.subTest(role=role):
+                self.assertLess(text.index(before), text.index("▌ КОМПОНЕНТЫ"))
+                self.assertLess(text.index("▌ КОМПОНЕНТЫ"), text.index("▌ ЗАЩИТА"))
+        entry = Server("entry").screen()
+        self.assertRegex(entry, r"▌ КОМПОНЕНТЫ ─+ включено 9 из 14\n")
+        self.assertRegex(entry, r"\n  ✓ Выход через Cloudflare WARP +включён\n")
+        self.assertRegex(
+            entry,
+            r"\n  ○ Маскировка размеров пакетов +выключена\n"
+            r"      kalimera-deploy --resume --enable-size-masking\n",
+        )
+
+    def test_enabled_components_come_first_and_disabled_carry_the_full_command(self) -> None:
+        rows = component_table(Server("entry"))
+        marks = [mark for mark, _name, _word, _detail in rows]
+        self.assertEqual(marks, ["✓"] * 9 + ["○"] * 5)
+        self.assertEqual(
+            [name for _mark, name, _word, _detail in rows],
+            [NAMES[flag] for flag in (
+                "standby-exit", "cold-standby", "fallback-transport", "reverse-probe", "exit-warp",
+                "ru-proxy", "telegram", "front", "mobile",
+                "loss-switch", "size-masking", "dns-signature", "dns-via-exit", "front-site",
+            )],
+        )
+        for mark, name, word, detail in rows:
+            with self.subTest(name=name):
+                if mark == "✓":
+                    self.assertIn(word, ("включён", "включена", "включены"))
+                    self.assertEqual(detail, "")
+                else:
+                    self.assertIn(word, ("выключен", "выключена", "выключены"))
+                    flag = next(key for key, value in NAMES.items() if value == name)
+                    self.assertEqual(detail, f"kalimera-deploy --resume --enable-{flag}")
+        # Слово согласовано с названием.
+        words = {name: word for _mark, name, word, _detail in rows}
+        self.assertEqual(words["Обратная проверка"], "включена")
+        self.assertEqual(words["Уведомления в Telegram"], "включены")
+        self.assertEqual(words["Маскировка размеров пакетов"], "выключена")
+        # Всё включено и всё выключено: раздел остаётся одним списком.
+        self.assertEqual({mark for mark, *_rest in component_table(Server("entry", **ALL_ON))}, {"✓"})
+        self.assertEqual({mark for mark, *_rest in component_table(Server("entry", **ALL_OFF))}, {"○"})
+        self.assertIn("включено 14 из 14", component_lines(Server("entry", **ALL_ON))[1])
+        self.assertIn("включено 0 из 14", component_lines(Server("entry", **ALL_OFF))[1])
+
+    def test_every_component_follows_its_inventory_variable(self) -> None:
+        def marks(role: str, **overrides: object) -> dict[str, str]:
+            return {name: mark for mark, name, _word, _detail in component_table(Server(role, **overrides))}
+
+        self.assertEqual(set(marks("entry", **ALL_ON).values()), {"✓"})
+        # Вместе с резервным EXIT и с FRONT гаснет то, что без них не работает.
+        dependants = {
+            "standby-exit": ("cold-standby", "fallback-transport", "loss-switch", "reverse-probe"),
+            "front": ("front-site",),
+        }
+        for flag, variable in SWITCHES.items():
+            with self.subTest(flag=flag):
+                # Выключена одна переменная inventory - выключен её компонент и только он.
+                off = {name for name, mark in marks("entry", **{**ALL_ON, variable: False}).items() if mark == "○"}
+                self.assertEqual(off, {NAMES[flag], *(NAMES[other] for other in dependants.get(flag, ()))})
+        # Резервный EXIT - признак каскада: EXIT и FRONT получают его от ENTRY, в их
+        # собственном inventory переменной entry_standby_exit_enabled нет.
+        self.assertEqual(marks("exit", terminal_summary_standby_exit=False)["Резервный EXIT"], "○")
+        self.assertEqual(
+            marks("exit", entry_standby_exit_enabled=False, terminal_summary_standby_exit=True)["Резервный EXIT"], "✓"
+        )
+        # То же с уходом с теряющего пути: значение приходит от ENTRY.
+        self.assertEqual(
+            marks("entry", terminal_summary_loss_switch=True)["Уход с пути, который теряет пакеты"], "✓"
+        )
+
+    def test_disabled_components_are_grey_in_a_terminal(self) -> None:
+        server = Server("entry")
+        fancy = component_lines(server, fancy=True)[2:]
+        plain = component_lines(server)[2:]
+        self.assertEqual(len(fancy), len(plain))
+        seen = {"on": 0, "off": 0, "detail": 0}
+        for painted, text in zip(fancy, plain):
+            with self.subTest(line=text):
+                # Тот же текст, что без терминала: отличаются только цвет и знак отметки.
+                self.assertEqual(ESCAPE.sub("", painted).replace("●", "✓"), text)
+                self.assertNotIn("\x1b", text)
+                if text.startswith("      "):
+                    self.assertEqual(painted, f"      {GREY}{text.strip()}{RESET}")
+                    seen["detail"] += 1
+                elif text.startswith("  ○ "):
+                    self.assertEqual(painted, f"  {GREY}○{RESET} {GREY}{text[4:]}{RESET}")
+                    seen["off"] += 1
+                else:
+                    # Включённый: зелёная отметка, название и слово обычным цветом.
+                    self.assertEqual(painted, f"  \x1b[32m●{RESET} {text[4:]}")
+                    seen["on"] += 1
+        self.assertEqual(seen, {"on": 9, "off": 5, "detail": 5})
+
+    def test_other_servers_show_their_own_components_and_name_entry_in_the_command(self) -> None:
+        exit_rows = component_table(Server("exit", **ALL_OFF, terminal_summary_standby_exit=False))
+        self.assertEqual(
+            [name for _mark, name, _word, _detail in exit_rows],
+            [NAMES[flag] for flag in (
+                "standby-exit", "cold-standby", "fallback-transport", "reverse-probe", "size-masking",
+                "dns-signature", "dns-via-exit", "exit-warp", "telegram",
+            )],
+        )
+        details = {name: detail for _mark, name, _word, detail in exit_rows}
+        self.assertEqual(details["Резервный EXIT"], "на ENTRY: kalimera-deploy --resume --enable-standby-exit")
+        self.assertEqual(details["Выход через Cloudflare WARP"], "на ENTRY: kalimera-deploy --resume --enable-exit-warp")
+        self.assertEqual(details["Уведомления в Telegram"], "на ENTRY: kalimera-deploy --resume --enable-telegram")
+        front_rows = component_table(Server("front", **{**ALL_OFF, "terminal_summary_front_present": True}))
+        self.assertEqual(
+            front_rows,
+            [
+                ("○", "Уведомления в Telegram", "выключены", "на ENTRY: kalimera-deploy --resume --enable-telegram"),
+                ("○", "Сайт в корне FRONT", "выключен", "на ENTRY: kalimera-deploy --resume --enable-front-site"),
+            ],
+        )
+        # На ENTRY команда пишется без пометки, на остальных серверах - только с ней.
+        for role, prefixed in (("entry", False), ("exit", True), ("front", True)):
+            for _mark, name, _word, detail in component_table(Server(role, **ALL_OFF)):
+                if "kalimera-deploy" in detail:
+                    with self.subTest(role=role, name=name):
+                        self.assertEqual(detail.startswith("на ENTRY: kalimera-deploy --resume --enable-"), prefixed)
+                        self.assertEqual(detail.startswith("kalimera-deploy --resume --enable-"), not prefixed)
+        # Компоненты одного ENTRY на других серверах не показаны.
+        for role in ("exit", "front"):
+            names = {name for _mark, name, _word, _detail in component_table(Server(role))}
+            for foreign in ("loss-switch", "ru-proxy", "front", "mobile"):
+                self.assertNotIn(NAMES[foreign], names)
+
+    def test_component_that_lacks_its_prerequisite_shows_the_reason_instead_of_a_command(self) -> None:
+        bare = {
+            name: detail for _mark, name, _word, detail in component_table(Server("entry", **ALL_OFF))
+        }
+        for flag in ("cold-standby", "fallback-transport", "loss-switch", "reverse-probe"):
+            self.assertEqual(bare[NAMES[flag]], "сначала нужен резервный EXIT", flag)
+        self.assertEqual(bare["Сайт в корне FRONT"], "сначала нужен FRONT")
+        self.assertEqual(bare["Резервный EXIT"], "kalimera-deploy --resume --enable-standby-exit")
+        # Значение в inventory без резервного EXIT ничего не включает: установщик
+        # такую команду отклоняет, экран не обещает обратного.
+        orphan = {name: (mark, detail) for mark, name, _word, detail in component_table(
+            Server("entry", **{**ALL_ON, "entry_standby_exit_enabled": False}))}
+        for flag in ("cold-standby", "fallback-transport", "loss-switch", "reverse-probe"):
+            self.assertEqual(orphan[NAMES[flag]], ("○", "сначала нужен резервный EXIT"), flag)
+        # С резервным EXIT причины нет, есть команда.
+        ready = {name: detail for _mark, name, _word, detail in component_table(Server(
+            "entry", **{**ALL_OFF, "entry_standby_exit_enabled": True, "terminal_summary_front_present": True}))}
+        for flag in ("cold-standby", "fallback-transport", "loss-switch", "reverse-probe", "front-site"):
+            self.assertEqual(ready[NAMES[flag]], f"kalimera-deploy --resume --enable-{flag}", flag)
+        # Холодный резерв: условия установщика (set_cold_standby).
+        userspace = dict(
+            (name, (mark, detail)) for mark, name, _word, detail in component_table(
+                Server("entry", terminal_summary_transit_engine="AWG 3+ userspace"))
+        )
+        self.assertEqual(
+            userspace["Холодный резерв"], ("○", "работает только с kernel-движком туннеля ENTRY–EXIT")
+        )
+        # Проверка адреса выключена хотя бы у одного сервера каскада: экран любого
+        # сервера, ENTRY или EXIT, называет причину, а не «включён».
+        for role in ("entry", "exit"):
+            blind = dict(
+                (name, (mark, detail)) for mark, name, _word, detail in component_table(
+                    Server(role, terminal_summary_liveness=False))
+            )
+            self.assertEqual(
+                blind["Холодный резерв"], ("○", "нужна проверка адреса сервера, а в inventory она выключена"), role
+            )
+        tasks = (ROOT / "roles" / "terminal" / "tasks" / "main.yml").read_text(encoding="utf-8")
+        fact = tasks[tasks.index("terminal_summary_liveness:"):]
+        fact = fact[:fact.index("\n    # ")] if "\n    # " in fact else fact
+        for piece in ("groups['exit']", "security_liveness_enabled", "entry_exit_path_diagnosis_enabled", "sameas', false"):
+            self.assertIn(piece, fact)
+        template = (ROOT / "roles" / "terminal" / "templates" / "kalimera-status.py.j2").read_text(encoding="utf-8")
+        self.assertIn('"liveness": {{ \'True\' if (terminal_summary_liveness', template)
+        # Путь к установщику с пробелом печатается в кавычках оболочки.
+        self.assertIn("cd {shlex.quote(CONFIG['deploy_directory'])} && ./deploy", template)
+        source = DEPLOY.read_text(encoding="utf-8")
+        for refusal in (
+            "Уход с теряющего пути работает только с резервным EXIT",
+            "Обратная проверка работает только с резервным EXIT",
+            "Холодный резерв работает только с резервным EXIT",
+            "Запасной транспорт подключается к каскаду с резервным EXIT",
+            "Холодный резерв работает только с kernel-движком туннеля ENTRY-EXIT",
+            "Холодному резерву нужна проверка адреса сервера",
+            "Сайт размещается на FRONT, а FRONT в каскаде нет",
+        ):
+            self.assertIn(refusal, source)
+
+    def test_every_switch_of_the_installer_has_a_row(self) -> None:
+        source = DEPLOY.read_text(encoding="utf-8")
+        enable = set(re.findall(r'add_argument\(\s*"--enable-([a-z0-9-]+)"', source))
+        disable = set(re.findall(r'add_argument\(\s*"--disable-([a-z0-9-]+)"', source))
+        self.assertGreater(len(disable), 10)
+        self.assertLessEqual(disable, enable)
+        table = Server("entry").namespace["COMPONENTS"]
+        flags = [row[0] for row in table]
+        # Новый флаг установщика без строки на экране - ошибка: владелец не узнал бы
+        # о компоненте из команды kalimera.
+        self.assertEqual(sorted(flags), sorted(enable))
+        self.assertEqual({row[0]: row[1] for row in table}, NAMES)
+        self.assertEqual(set(SWITCHES), set(flags))
+        allowed = {flag[len("--enable-"):] for flag in gateway_deploy_flags() if flag.startswith("--enable-")}
+        for flag, _name, gender, fact, needs, roles, through_gateway in table:
+            with self.subTest(flag=flag):
+                # Команда kalimera-deploy показана только для флага, который шлюз
+                # администратора пропускает; остальным нужен ./deploy.
+                self.assertEqual(through_gateway, flag in allowed)
+                self.assertIn(gender, ("m", "f", "p"))
+                self.assertIn(needs, ("", "standby", "front"))
+                self.assertIn("entry", roles)
+                self.assertLessEqual(set(roles), {"entry", "exit", "front"})
+                self.assertIn(f'    "{fact}": ', TEMPLATE.read_text(encoding="utf-8"))
+        direct = {
+            name: detail for _mark, name, _word, detail in component_table(Server("entry", **ALL_OFF))
+        }
+        self.assertEqual(
+            direct["Резервный вход VLESS через FRONT"],
+            "под root: cd /root/KalimeraWG && ./deploy --resume --enable-front",
+        )
+        self.assertEqual(
+            direct["Профиль mobile/AWG3+"], "под root: cd /root/KalimeraWG && ./deploy --resume --enable-mobile"
+        )
+        moved = dict(
+            (name, detail) for _mark, name, _word, detail in component_table(
+                Server("entry", **ALL_OFF, security_controller_repo_path="/srv/kalimera"))
+        )
+        self.assertEqual(
+            moved["Профиль mobile/AWG3+"], "под root: cd /srv/kalimera && ./deploy --resume --enable-mobile"
+        )
+        # Экран называет только команды включения: о выключении он не обещает
+        # ничего, и компонент без флага --disable не выглядит выключаемым.
+        for role in ("entry", "exit", "front"):
+            for overrides in (ALL_ON, ALL_OFF, {}):
+                self.assertNotIn("--disable-", Server(role, **overrides).screen())
+
+    def test_names_agree_with_the_catalogue_of_commands(self) -> None:
+        source = DEPLOY.read_text(encoding="utf-8")
+        disable = set(re.findall(r'add_argument\(\s*"--disable-([a-z0-9-]+)"', source))
+        rows: dict[str, str] = {}
+        for standby in (True, False):
+            for _title, section in Server("entry", entry_standby_exit_enabled=standby).namespace["command_catalogue"]():
+                rows.update(section)
+
+        def words(text: str) -> list[str]:
+            return re.findall(r"[0-9a-zа-яё+/-]+", text.lower())
+
+        checked = 0
+        for flag, name, _gender, _fact, _needs, _roles, through_gateway in Server("entry").namespace["COMPONENTS"]:
+            if not through_gateway:
+                continue
+            command = next(
+                (key for key in rows if key.split()[0] == f"--enable-{flag}"), None
+            )
+            with self.subTest(flag=flag):
+                self.assertIsNotNone(command)
+                # Пояснение в справочнике содержит название компонента слово в слово.
+                remaining = iter(words(rows[command]))
+                self.assertTrue(all(word in remaining for word in words(name)), (name, rows[command]))
+                checked += 1
+        self.assertEqual(checked, 12)
+        # Пара «включить | выключить» записана только у флага, который есть у установщика.
+        for command in rows:
+            if "--disable-" in command:
+                flag = command.split()[0][len("--enable-"):] if command.startswith("--enable-") \
+                    else command.split()[0][len("--disable-"):]
+                self.assertIn(flag, disable, command)
+        self.assertEqual(
+            rows["ФЛАГ ФЛАГ ..."], "флаги --enable-… и --disable-… можно указывать по нескольку в одном запуске"
+        )
+        self.assertIn("раздел «КОМПОНЕНТЫ» сводного экрана", rows["kalimera"])
+        for role in ("exit", "front"):
+            self.assertNotIn("ФЛАГ ФЛАГ ...", Server(role).names())
+
+    def test_login_screen_has_no_components(self) -> None:
+        for role in ("entry", "exit", "front"):
+            for overrides in (ALL_ON, ALL_OFF):
+                text = Server(role, **overrides).screen(login=True)
+                with self.subTest(role=role):
+                    self.assertNotIn("КОМПОНЕНТЫ", text)
+                    self.assertNotIn("--enable-", text)
+                    for name in NAMES.values():
+                        self.assertNotIn(name, text)
+        # Состояние компонентов на короткий экран не влияет.
+        self.assertEqual(
+            Server("front", **ALL_ON).screen(login=True), Server("front", **ALL_OFF).screen(login=True)
+        )
+
+    def test_components_do_not_change_the_summary(self) -> None:
+        # Выключенный компонент - не замечание: итог остаётся зелёным, в рамке его нет.
+        server = Server("entry", terminal_summary_size_masking=False, entry_dns_default_via_exit=False)
+        text = server.screen()
+        self.assertIn("OK  ENTRY: все проверки пройдены", text)
+        box = text[text.index("┌"):]
+        self.assertNotIn("Маскировка размеров", box)
+        self.assertNotIn("--enable-", box)
+
+    def test_section_fits_the_terminal_and_keeps_every_flag_whole(self) -> None:
+        for role in ("entry", "exit", "front"):
+            for overrides in (ALL_ON, ALL_OFF, {}):
+                server = Server(role, **overrides)
+                for width in (60, 80, 100):
+                    lines = server.screen(width=width).splitlines()
+                    with self.subTest(role=role, width=width, off=overrides is ALL_OFF):
+                        for line in lines:
+                            self.assertLessEqual(len(line), width, line)
+                        # Перенос идёт только по пробелам: флаг команды не разорван.
+                        whole = component_table(server, width=99)
+                        narrow = component_lines(server, width=width)
+                        for _mark, _name, _word, detail in whole:
+                            for token in detail.split():
+                                self.assertTrue(any(token in line.split() for line in narrow), token)
+        # В самом узком окне длинное название переносится, а слово состояния
+        # остаётся в первой строке.
+        narrow = component_lines(Server("entry", **ALL_OFF), width=48)
+        for line in narrow:
+            self.assertLessEqual(len(line), 48, line)
+        index = next(i for i, line in enumerate(narrow) if line.startswith("  ○ Уход с пути, который теряет"))
+        self.assertTrue(narrow[index].endswith("  выключен"))
+        self.assertEqual(narrow[index + 1], "    пакеты")
+        self.assertEqual(narrow[index + 2], "      сначала нужен резервный EXIT")
 
 
 class CatalogueTests(unittest.TestCase):
@@ -468,9 +881,11 @@ class CatalogueTests(unittest.TestCase):
                     self.assertEqual(command in words, expected)
 
     def test_every_deploy_flag_the_gateway_allows_is_listed_on_entry(self) -> None:
-        gateway = GATEWAY.read_text(encoding="utf-8")
-        allowed = set(re.findall(r"'--resume (--[a-z0-9-]+)'", gateway)) | {"--summary", "--terminal-only"}
+        # Флаги берутся из всей ветви deploy шлюза: и когда он перечисляет команды
+        # по одной, и когда принимает несколько флагов за запуск.
+        allowed = gateway_deploy_flags()
         self.assertGreater(len(allowed), 25)
+        self.assertLessEqual({"--summary", "--terminal-only", "--update-xray", "--enable-exit-warp"}, allowed)
         # Сверяются сами записи справочника: на экране длинная команда переносится.
         text = "\n".join(
             sorted(Server("entry", entry_standby_exit_enabled=True).names()
@@ -660,8 +1075,32 @@ class WiringTests(unittest.TestCase):
     def test_terminal_role_passes_release_standby_and_front_site(self) -> None:
         tasks = (ROOT / "roles" / "terminal" / "tasks" / "main.yml").read_text(encoding="utf-8")
         for name in ("terminal_summary_release", "terminal_summary_standby_exit_host",
-                     "terminal_summary_standby_exit_interface", "terminal_summary_front_site"):
+                     "terminal_summary_standby_exit_interface", "terminal_summary_front_site",
+                     "terminal_summary_standby_exit", "terminal_summary_loss_switch",
+                     "terminal_summary_size_masking", "terminal_summary_dns_signature"):
             self.assertIn(f"    {name}: >-", tasks)
+        # Сведения о компонентах берутся у ENTRY: их показывают и EXIT, и FRONT.
+        self.assertIn("hostvars[groups['entry'][0]].entry_standby_exit_enabled | default(false) | bool", tasks)
+        self.assertIn("hostvars[groups['entry'][0]].entry_exit_path_loss_switch_enabled | default(false) | bool", tasks)
+        # Маскировка размеров включена, когда установщик ответил бы «уже включена»:
+        # на канале до EXIT и в профиле mobile/AWG3+, если профиль есть.
+        self.assertIn(
+            "      {{ (source.awg3_random_trailers | default(false) | bool)\n"
+            "         and ((source.awg3_mobile_random_trailers | default(false) | bool)\n"
+            "              or (source.entry_mobile_awg_obfuscation | default('', true)) is not mapping) }}\n",
+            tasks,
+        )
+        installer = DEPLOY.read_text(encoding="utf-8")
+        self.assertIn('active = state["transit"] and (state["mobile"] or not has_mobile)', installer)
+        self.assertIn('has_mobile = isinstance(entry_vars.get("entry_mobile_awg_obfuscation"), dict)', installer)
+        # Вид первого пакета I1 роль определяет тем же правилом, что установщик,
+        # а сам пакет в программу, доступную всем пользователям сервера, не попадает.
+        signature = "<r 2><b 0x8[15]800001"
+        self.assertIn(f"reject('match', '{signature}')", tasks)
+        self.assertIn(f're.match(r"{signature}", text)', DEPLOY.read_text(encoding="utf-8"))
+        template = TEMPLATE.read_text(encoding="utf-8")
+        self.assertNotIn("obfuscation", template)
+        self.assertNotIn(".i1", template)
         # Без этих сведений шаблон остаётся рабочим: так он рендерится в tests/render-shell.yml.
         slim = {key: value for key, value in BASE.items() if key not in (
             "terminal_summary_release", "terminal_summary_standby_exit_host",

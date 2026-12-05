@@ -104,6 +104,10 @@ if [[ $EUID -ne 0 && -x /usr/local/libexec/kalimera-admin-command ]]; then
         case "$*" in
             '--resume --replace-front'|'--resume --enable-standby-exit'|'--resume --replace-exit')
                 _kalimera_admin_password kalimera-deploy "$@" ;;
+            # Несколько функций одним запуском, и среди них резервный EXIT: новый
+            # сервер получает учётную запись, поэтому весь запуск идёт с паролем sudo.
+            '--resume --enable-standby-exit '*|'--resume '*' --enable-standby-exit'|'--resume '*' --enable-standby-exit '*)
+                _kalimera_admin_password kalimera-deploy "$@" ;;
             *) _kalimera_admin kalimera-deploy "$@" ;;
         esac
     }

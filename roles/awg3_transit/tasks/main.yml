@@ -15,11 +15,13 @@
     - not (awg3_transit_enabled | bool)
     - awg3_transit_unit.stat.exists
 
+# Вывод задачи не скрыт: она удаляет файл по его пути и содержимого не читает.
+# Со скрытым выводом её ошибка на экране deploy была без причины, хотя причиной
+# оказался тайм-аут sudo на сервере.
 - name: "Удаление невыбранной конфигурации межсерверного AWG 3+"
   ansible.builtin.file:
     path: "{{ awg3_transit_config_path }}"
     state: absent
-  no_log: true
   when: not (awg3_transit_enabled | bool)
 
 - name: "Проверка параметров межсерверного AWG 3+"

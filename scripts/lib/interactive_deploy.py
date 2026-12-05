@@ -30,6 +30,7 @@ import time
 import urllib.request
 import uuid
 import zoneinfo
+from collections.abc import Callable
 from pathlib import Path
 from typing import NamedTuple
 
@@ -906,6 +907,44 @@ def finish_initial_clients(production: Path, vault_password: Path, clients_dir: 
     return names
 
 
+class StagedRun:
+    """Общий запуск нескольких функций: что ждёт записи в production inventory.
+
+    В таком запуске функции меняют не сам inventory, а его копию: пока владелец не
+    ответил на последний вопрос, настоящие файлы остаются прежними. Сообщение об
+    изменении, действие вне inventory и установка ключа на новый сервер поэтому
+    откладываются до записи.
+    """
+
+    def __init__(self) -> None:
+        self.notes: list[str] = []
+        self.actions: list[tuple[Callable[..., object], tuple[object, ...]]] = []
+        self.standby: StandbyExitServer | None = None
+
+
+# Не None, только пока apply_feature_switches задаёт вопросы общего запуска.
+STAGED_RUN: StagedRun | None = None
+
+
+def inventory_updated(message: str) -> None:
+    """Сообщить, что production inventory изменён.
+
+    В общем запуске нескольких функций сообщение печатается после настоящей записи.
+    """
+    if STAGED_RUN is None:
+        print(message)
+    else:
+        STAGED_RUN.notes.append(message)
+
+
+def outside_inventory(action: Callable[..., object], *arguments: object) -> None:
+    """Выполнить действие вне inventory: сразу, а в общем запуске - после записи."""
+    if STAGED_RUN is None:
+        action(*arguments)
+    else:
+        STAGED_RUN.actions.append((action, arguments))
+
+
 PROXY_SCOPES = ("all", "selected")
 _PROXY_HOST_RE = re.compile(r"^[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$")
 
@@ -1056,12 +1095,12 @@ def enable_ru_proxy(production: Path, vault_password: Path) -> bool:
         entry_vars.update(updates)
         yaml_write(entry_path, entry_vars)
     if scope == "selected":
-        print(
+        inventory_updated(
             "Production inventory обновлён: RU-прокси включён для выбранных адресов. "
             "После deploy добавьте их на ENTRY: proxy-domain add ДОМЕН, proxy-address add АДРЕС."
         )
     else:
-        print("Production inventory обновлён: RU-прокси включён для всего российского трафика.")
+        inventory_updated("Production inventory обновлён: RU-прокси включён для всего российского трафика.")
     return entry_changed or vault_changed
 
 
@@ -1076,7 +1115,7 @@ def disable_ru_proxy(production: Path) -> bool:
         return False
     entry_vars["entry_ru_proxy_enabled"] = False
     yaml_write(entry_path, entry_vars)
-    print(
+    inventory_updated(
         "Production inventory обновлён: RU-прокси выключен. Списки proxy-domain и "
         "proxy-address сохраняются на ENTRY и снова начнут действовать после включения."
     )
@@ -1175,7 +1214,7 @@ def enable_telegram_monitor(production: Path, vault_password: Path) -> bool:
     if vars_changed:
         all_vars["awg_telegram_monitor_enabled"] = True
         yaml_write(all_vars_path, all_vars)
-    print(
+    inventory_updated(
         "Production inventory обновлён: Telegram-уведомления включены. "
         "После deploy проверьте отправку командой telegram-test."
     )
@@ -1198,7 +1237,7 @@ def disable_telegram_monitor(production: Path, vault_password: Path) -> bool:
         remove=("vault_telegram_bot_token", "vault_telegram_chat_id"),
     )
     if vars_changed or vault_changed:
-        print("Production inventory обновлён: Telegram-уведомления выключены, токен бота удалён из Vault.")
+        inventory_updated("Production inventory обновлён: Telegram-уведомления выключены, токен бота удалён из Vault.")
     else:
         print("Telegram-уведомления уже выключены.")
     return vars_changed or vault_changed
@@ -1225,7 +1264,7 @@ def set_dns_via_exit(production: Path, enabled: bool) -> bool:
         return False
     all_vars["entry_dns_default_via_exit"] = enabled
     yaml_write(all_vars_path, all_vars)
-    print(
+    inventory_updated(
         "Production inventory обновлён: зарубежные имена будет разрешать резолвер EXIT "
         "внутри туннеля."
         if enabled
@@ -1291,7 +1330,7 @@ def set_exit_warp(production: Path, enabled: bool) -> bool:
         return False
     all_vars[EXIT_WARP_KEY] = enabled
     yaml_write(all_vars_path, all_vars)
-    print(
+    inventory_updated(
         "Production inventory обновлён: выход через WARP включён; устройство WARP на "
         "каждом EXIT зарегистрирует и сторожа поставит текущий deploy."
         if enabled
@@ -1356,7 +1395,7 @@ def set_loss_switch(production: Path, enabled: bool) -> bool:
     else:
         del entry_vars[LOSS_SWITCH_KEY]
     yaml_write(entry_path, entry_vars)
-    print(
+    inventory_updated(
         "Production inventory обновлён: трафик будет уходить с пути до EXIT, который "
         "устойчиво теряет пакеты, если другой путь чист."
         if enabled
@@ -1404,7 +1443,7 @@ def set_reverse_probe(production: Path, enabled: bool) -> bool:
     else:
         del all_vars[REVERSE_PROBE_KEY]
     yaml_write(all_vars_path, all_vars)
-    print(
+    inventory_updated(
         "Production inventory обновлён: обратная проверка включена; программу на каждом "
         "EXIT и правила на ENTRY поставит текущий deploy."
         if enabled
@@ -1466,7 +1505,7 @@ def set_cold_standby(production: Path, enabled: bool) -> bool:
     else:
         all_vars[COLD_STANDBY_KEY] = False
     yaml_write(all_vars_path, all_vars)
-    print(
+    inventory_updated(
         "Production inventory обновлён: туннель до EXIT, который не несёт трафик, будет "
         "закрыт между проверками."
         if enabled
@@ -1563,7 +1602,7 @@ def enable_front_site(production: Path) -> bool:
     else:
         front_vars.update(ask_front_site())
     yaml_write(front_path, front_vars)
-    print("Production inventory обновлён: сайт в корне FRONT будет собран текущим deploy.")
+    inventory_updated("Production inventory обновлён: сайт в корне FRONT будет собран текущим deploy.")
     return True
 
 
@@ -1582,7 +1621,7 @@ def disable_front_site(production: Path) -> bool:
         return False
     del front_vars["front_site_enabled"]
     yaml_write(front_path, front_vars)
-    print(
+    inventory_updated(
         "Production inventory обновлён: FRONT снова будет отвечать 404 на всё, кроме пути "
         "VLESS; каталог сайта будет удалён текущим deploy."
     )
@@ -2154,7 +2193,12 @@ def enable_standby_exit(
             confirm_standby_route(standby_ipv4, server.port)
         else:
             print("Маршрут от ENTRY до нового сервера не проверен: установщик запущен не на ENTRY.")
-        server = prepare_standby_exit_server(server, ssh_public, ssh_private)
+        if STAGED_RUN is None:
+            server = prepare_standby_exit_server(server, ssh_public, ssh_private)
+        else:
+            # Общий запуск нескольких функций: ключ ставится на сервер после
+            # последнего вопроса запуска (finish_staged_standby_exit).
+            STAGED_RUN.standby = server
     standby_user = server.user
     standby_port = server.port
     standby_new_port = server.new_port
@@ -2244,11 +2288,34 @@ def enable_standby_exit(
         all_vars["security_finalize_admin_access"] = False
         yaml_write(all_path, all_vars)
 
-    print(
+    inventory_updated(
         "Production inventory обновлён: добавлен резервный EXIT "
         f"({standby_ipv4}); он будет установлен текущим deploy."
     )
     return True
+
+
+def finish_staged_standby_exit(
+    production: Path, vault_password: Path, server: StandbyExitServer
+) -> None:
+    """Поставить ключ на резервный EXIT, названный в общем запуске нескольких функций.
+
+    enable_standby_exit в таком запуске записывает сервер в копию inventory, не
+    трогая его самого. Здесь на сервер ставится управляющий ключ, и в ту же копию
+    дописывается то, что выясняется только на нём: исходный адрес управляющего
+    SSH-сеанса и пароль, если при установке ключа его пришлось ввести заново.
+    """
+    ssh_private = Path.home() / ".ssh" / "awg-iac-production"
+    prepared = prepare_standby_exit_server(server, Path(str(ssh_private) + ".pub"), ssh_private)
+    hosts_path = production / "hosts.yml"
+    hosts_document = load_yaml(hosts_path)
+    standby = hosts_document["all"]["children"]["exit"]["hosts"][STANDBY_EXIT_HOST]
+    standby["security_automation_source_ipv4"] = prepared.automation_source_ipv4
+    yaml_write(hosts_path, hosts_document)
+    if prepared.user != "root":
+        update_production_vault(
+            production, vault_password, {"vault_exit_standby_become_password": prepared.password}
+        )
 
 
 STANDBY_EXIT_VAULT_KEYS = (
@@ -2376,8 +2443,8 @@ def disable_standby_exit(production: Path, vault_password: Path) -> bool:
     ports = {
         int(standby.get(key) or 22) for key in ("ansible_port", "ssh_listen_port")
     }
-    forget_ssh_host(address, ports)
-    print(
+    outside_inventory(forget_ssh_host, address, ports)
+    inventory_updated(
         f"Production inventory обновлён: резервный EXIT ({address}) отключён; второй "
         "туннель и переключатель путей на ENTRY снимет текущий deploy."
     )
@@ -2561,7 +2628,7 @@ def enable_fallback_transport(
     all_vars["transit_tls_enabled"] = True
     all_vars["transit_tls_port"] = port
     yaml_write(all_path, all_vars)
-    print(
+    inventory_updated(
         "Production inventory обновлён: запасной транспорт туннеля включён; серверы "
         "настроит текущий deploy."
     )
@@ -2820,7 +2887,7 @@ def disable_fallback_transport(production: Path, vault_password: Path) -> bool:
             values.pop("transit_tls_server_name", None)
     yaml_write(hosts_path, hosts_document)
     update_production_vault(production, vault_password, remove=(TRANSIT_TLS_VAULT_KEY,))
-    print(
+    inventory_updated(
         "Production inventory обновлён: запасной транспорт выключен; службы и сторожа "
         "транспорта на серверах снимет текущий deploy."
     )
@@ -4983,7 +5050,7 @@ def set_size_masking(production: Path, enabled: bool) -> bool:
                 entry_vars[key] = "0" if isinstance(value, str) else False
         yaml_write(all_path, all_vars)
         yaml_write(entry_path, entry_vars)
-        print("Production inventory обновлён: маскировка размеров пакетов выключена.")
+        inventory_updated("Production inventory обновлён: маскировка размеров пакетов выключена.")
         return True
 
     # Канал до основного EXIT: одни и те же H на обеих сторонах.
@@ -5022,7 +5089,7 @@ def set_size_masking(production: Path, enabled: bool) -> bool:
     yaml_write(exit_path, exit_vars)
     yaml_write(entry_path, entry_vars)
     yaml_write(all_path, all_vars)
-    print("Production inventory обновлён: маскировка размеров пакетов включена.")
+    inventory_updated("Production inventory обновлён: маскировка размеров пакетов включена.")
     return True
 
 
@@ -5159,7 +5226,7 @@ def set_dns_signature(production: Path, dns: bool) -> bool:
     yaml_write(hosts_path, hosts_document)
     yaml_write(exit_path, exit_vars)
     yaml_write(entry_path, entry_vars)
-    print(f"Production inventory обновлён: I1 - {title}.")
+    inventory_updated(f"Production inventory обновлён: I1 - {title}.")
     return True
 
 
@@ -8064,6 +8131,485 @@ def require_restored_access(hosts_document: dict) -> None:
         )
 
 
+# Функции каскада, которые включаются и выключаются на работающем каскаде: как
+# функция названа в списке перед deploy.
+FEATURE_TITLES = {
+    "standby-exit": "резервный EXIT",
+    "fallback-transport": "запасной транспорт туннеля",
+    "loss-switch": "уход с теряющего пути",
+    "cold-standby": "холодный резерв",
+    "reverse-probe": "обратная проверка",
+    "size-masking": "маскировка размеров пакетов",
+    "dns-signature": "первый пакет I1 в форме ответа DNS",
+    "dns-via-exit": "зарубежный DNS через резолвер EXIT",
+    "exit-warp": "выход через WARP",
+    "ru-proxy": "RU-прокси",
+    "telegram": "Telegram-уведомления",
+    "front-site": "сайт в корне FRONT",
+}
+# Функции, которые работают только с резервным EXIT.
+FEATURES_NEEDING_STANDBY_EXIT = ("fallback-transport", "loss-switch", "cold-standby", "reverse-probe")
+
+
+class FeatureSwitch(NamedTuple):
+    """Команда --enable-... или --disable-..., которая меняет одну функцию каскада.
+
+    apply получает inventory и пароль Vault, задаёт вопросы функции и записывает
+    её в inventory; True - inventory изменён.
+    """
+
+    flag: str
+    apply: Callable[[Path, Path], bool]
+
+    @property
+    def enable(self) -> bool:
+        return self.flag.startswith("--enable-")
+
+    @property
+    def feature(self) -> str:
+        return self.flag.split("-", 3)[3]
+
+    @property
+    def title(self) -> str:
+        return FEATURE_TITLES[self.feature]
+
+    @property
+    def attribute(self) -> str:
+        """Имя признака этой команды в разобранных аргументах запуска."""
+        return self.flag[2:].replace("-", "_")
+
+
+# Порядок общего запуска нескольких функций: в нём задаются вопросы и в нём же
+# изменения попадают в inventory. Сначала выключается то, что работает только с
+# резервным EXIT, затем он сам; после его включения включается то, чему он
+# нужен. Маскировка размеров и вид I1 идут после резервного EXIT: они меняют
+# профиль и его туннеля.
+FEATURE_SWITCHES: tuple[FeatureSwitch, ...] = (
+    FeatureSwitch("--disable-reverse-probe", lambda production, _vault: set_reverse_probe(production, False)),
+    FeatureSwitch("--disable-cold-standby", lambda production, _vault: set_cold_standby(production, False)),
+    FeatureSwitch("--disable-loss-switch", lambda production, _vault: set_loss_switch(production, False)),
+    FeatureSwitch(
+        "--disable-fallback-transport",
+        lambda production, vault: disable_fallback_transport(production, vault),
+    ),
+    FeatureSwitch("--disable-standby-exit", lambda production, vault: disable_standby_exit(production, vault)),
+    FeatureSwitch("--enable-standby-exit", lambda production, vault: enable_standby_exit(production, vault)),
+    FeatureSwitch(
+        "--enable-fallback-transport",
+        lambda production, vault: enable_fallback_transport(production, vault),
+    ),
+    FeatureSwitch("--enable-loss-switch", lambda production, _vault: set_loss_switch(production, True)),
+    FeatureSwitch("--enable-cold-standby", lambda production, _vault: set_cold_standby(production, True)),
+    FeatureSwitch("--enable-reverse-probe", lambda production, _vault: set_reverse_probe(production, True)),
+    FeatureSwitch("--enable-size-masking", lambda production, _vault: set_size_masking(production, True)),
+    FeatureSwitch("--disable-size-masking", lambda production, _vault: set_size_masking(production, False)),
+    FeatureSwitch("--enable-dns-signature", lambda production, _vault: set_dns_signature(production, True)),
+    FeatureSwitch("--disable-dns-signature", lambda production, _vault: set_dns_signature(production, False)),
+    FeatureSwitch("--enable-dns-via-exit", lambda production, _vault: set_dns_via_exit(production, True)),
+    FeatureSwitch("--disable-dns-via-exit", lambda production, _vault: set_dns_via_exit(production, False)),
+    FeatureSwitch("--enable-exit-warp", lambda production, _vault: enable_exit_warp(production)),
+    FeatureSwitch("--disable-exit-warp", lambda production, _vault: set_exit_warp(production, False)),
+    FeatureSwitch("--enable-ru-proxy", lambda production, vault: enable_ru_proxy(production, vault)),
+    FeatureSwitch("--disable-ru-proxy", lambda production, _vault: disable_ru_proxy(production)),
+    FeatureSwitch("--enable-telegram", lambda production, vault: enable_telegram_monitor(production, vault)),
+    FeatureSwitch("--disable-telegram", lambda production, vault: disable_telegram_monitor(production, vault)),
+    FeatureSwitch("--enable-front-site", lambda production, _vault: enable_front_site(production)),
+    FeatureSwitch("--disable-front-site", lambda production, _vault: disable_front_site(production)),
+)
+
+
+def feature_switch_conflict(flags: list[str]) -> str:
+    """Почему названные команды нельзя выполнить одним запуском; пустая строка - можно.
+
+    Проверяется до первого вопроса: команды, которые противоречат друг другу,
+    не должны дойти до ввода адресов и паролей.
+    """
+    chosen = set(flags)
+    for feature in FEATURE_TITLES:
+        if {f"--enable-{feature}", f"--disable-{feature}"} <= chosen:
+            return f"--enable-{feature} и --disable-{feature} нельзя указывать вместе"
+    if "--disable-standby-exit" in chosen:
+        for feature in FEATURES_NEEDING_STANDBY_EXIT:
+            if f"--enable-{feature}" in chosen:
+                return (
+                    f"--disable-standby-exit и --enable-{feature} нельзя указывать вместе: "
+                    f"{FEATURE_TITLES[feature]} работает только с резервным EXIT. Уберите одну "
+                    "из команд"
+                )
+    return ""
+
+
+def feature_switch_summary(changed: list[FeatureSwitch], unchanged: list[FeatureSwitch]) -> str:
+    """Что изменит deploy общего запуска: названия функций, а не имена команд."""
+    parts: list[str] = []
+    for label, enable in (("будет включено", True), ("будет выключено", False)):
+        titles = [switch.title for switch in changed if switch.enable == enable]
+        if titles:
+            parts.append(f"{label}: {', '.join(titles)}")
+    if not parts:
+        return (
+            "Изменений нет: названные функции уже в нужном состоянии. Deploy применит "
+            "текущую конфигурацию заново."
+        )
+    text = "; ".join(parts)
+    text = text[0].upper() + text[1:] + "."
+    if unchanged:
+        text += " Уже в нужном состоянии: " + ", ".join(switch.title for switch in unchanged) + "."
+    return text + " Все изменения применит один deploy."
+
+
+class StagedWriteError(Exception):
+    """Запись inventory прервана, и часть уже заменённых файлов вернуть не удалось."""
+
+    def __init__(self, unrestored: list[Path]) -> None:
+        super().__init__(", ".join(str(path) for path in unrestored))
+        self.unrestored = unrestored
+
+
+def write_staged_inventory(staged: Path, production: Path) -> list[Path]:
+    """Перенести изменённые файлы копии inventory в production inventory.
+
+    Каждый файл заменяется одним переименованием. Если запись прервана, уже
+    заменённые файлы возвращаются к прежнему содержимому: inventory не остаётся
+    изменённым наполовину. Возвращать пробуют каждый файл, даже если какой-то не
+    вернулся; такие файлы перечисляет StagedWriteError. Возвращает заменённые файлы.
+    """
+    previous: dict[Path, tuple[bytes | None, int]] = {}
+    try:
+        for source in sorted(staged.rglob("*")):
+            if source.is_symlink() or not source.is_file():
+                continue
+            target = production / source.relative_to(staged)
+            content = source.read_bytes()
+            before = target.read_bytes() if target.is_file() else None
+            if before == content:
+                continue
+            previous[target] = (
+                before,
+                stat.S_IMODE(target.stat().st_mode) if before is not None else 0o600,
+            )
+            target.parent.mkdir(parents=True, exist_ok=True)
+            restore_file(target, content)
+            target.chmod(stat.S_IMODE(source.stat().st_mode))
+    except BaseException as error:
+        unrestored: list[Path] = []
+        for target, (content, mode) in previous.items():
+            try:
+                restore_file(target, content)
+                if content is not None:
+                    target.chmod(mode)
+            except OSError:
+                unrestored.append(target)
+        if unrestored:
+            raise StagedWriteError(unrestored) from error
+        raise
+    return list(previous)
+
+
+def apply_feature_switches(
+    production: Path, vault_password: Path, state_root: Path, flags: list[str]
+) -> list[FeatureSwitch]:
+    """Включить и выключить несколько функций каскада одним запуском.
+
+    Каждую функцию ведёт та же программа, что и её отдельную команду, со всеми
+    её проверками и вопросами. Но работает она с копией inventory: настоящий
+    inventory заменяется один раз, когда получен ответ на последний вопрос.
+    Отказ на любом подтверждении, ошибка в ответе и Ctrl+C оставляют его таким,
+    каким он был перед первым вопросом. Функция, от которой зависят другие, идёт
+    раньше них, поэтому проверка «нужен резервный EXIT» видит сервер, названный
+    в этом же запуске. Ключ на новый резервный EXIT ставится после вопросов и до
+    записи. Возвращает команды в порядке применения; deploy запускает вызывающий,
+    один раз.
+    """
+    global STAGED_RUN
+    switches = [switch for switch in FEATURE_SWITCHES if switch.flag in flags]
+    ui = kalimera_ui()
+    print(
+        f"Функций в этом запуске: {len(switches)}. Сначала задаются вопросы по каждой из "
+        "них, затем изменения записываются в inventory и выполняется один deploy. Пока "
+        "не получен ответ на последний вопрос, inventory и серверы остаются прежними."
+    )
+    state_root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    # Копия, оставшаяся от запуска, который оборвало выключение сервера.
+    for stale in state_root.glob("feature-switches-*"):
+        with contextlib.suppress(OSError):
+            if time.time() - stale.stat().st_mtime > 86400:
+                shutil.rmtree(stale, ignore_errors=True)
+    workspace = Path(tempfile.mkdtemp(prefix="feature-switches-", dir=state_root))
+    staged = workspace / "production"
+    run = StagedRun()
+    changed: list[FeatureSwitch] = []
+    unchanged: list[FeatureSwitch] = []
+    stopped_note = (
+        "Запуск остановлен до записи: ни одна из названных функций не включена и не "
+        "выключена, их изменения в inventory не записаны, серверы не менялись."
+    )
+    # Обрыв SSH и остановка процесса идут тем же путём, что Ctrl+C: копия удаляется.
+    handlers: dict[int, object] = {}
+    for interrupting in (signal.SIGHUP, signal.SIGTERM):
+        with contextlib.suppress(OSError, ValueError):
+            handlers[interrupting] = signal.signal(interrupting, _raise_keyboard_interrupt)
+    try:
+        shutil.copytree(production, staged, symlinks=True)
+        STAGED_RUN = run
+        try:
+            for number, switch in enumerate(switches, start=1):
+                action = "включение" if switch.enable else "выключение"
+                heading = f"{number} из {len(switches)} · {action}: {switch.title}"
+                print()
+                print(f"  {ui.paint('▶', 'title')} {ui.paint(heading, 'strong')}")
+                (changed if switch.apply(staged, vault_password) else unchanged).append(switch)
+            if run.standby is not None:
+                stopped_note = (
+                    "Запуск остановлен до записи: ни одна из названных функций не включена "
+                    "и не выключена, их изменения в inventory не записаны. На новый "
+                    f"резервный EXIT ({run.standby.ipv4}) мог быть поставлен управляющий "
+                    "SSH-ключ; больше на этом сервере ничего не изменено."
+                )
+                print()
+                finish_staged_standby_exit(staged, vault_password, run.standby)
+        except SystemExit as stopped:
+            if isinstance(stopped.code, str):
+                raise SystemExit(f"{stopped.code}\n{stopped_note}") from None
+            print(stopped_note)
+            raise
+        except BaseException:
+            # При обрыве SSH терминала уже нет: печать не должна заслонить причину.
+            with contextlib.suppress(OSError, ValueError):
+                print("\n" + stopped_note)
+            raise
+        finally:
+            STAGED_RUN = None
+        try:
+            write_staged_inventory(staged, production)
+        except StagedWriteError as error:
+            with contextlib.suppress(OSError, ValueError):
+                print(
+                    "\nЗапись в inventory прервана, и эти файлы вернуть к прежнему содержимому "
+                    "не удалось: " + ", ".join(str(path) for path in error.unrestored) + ". "
+                    "Inventory изменён наполовину. Не запускайте kalimera-deploy --resume, пока "
+                    "эти файлы не исправлены: deploy применил бы несогласованные настройки. "
+                    "Чаще всего причина - закончилось место на диске ENTRY (df -h)."
+                )
+            raise
+        except BaseException:
+            with contextlib.suppress(OSError, ValueError):
+                print(
+                    "\nЗапись в inventory прервана: уже заменённые файлы возвращены к "
+                    "прежнему содержимому, функции не включены и не выключены."
+                )
+            raise
+    finally:
+        shutil.rmtree(workspace, ignore_errors=True)
+        for interrupting, handler in handlers.items():
+            with contextlib.suppress(OSError, ValueError, TypeError):
+                signal.signal(interrupting, handler)
+    for action_after_write, arguments in run.actions:
+        action_after_write(*arguments)
+    for note in run.notes:
+        print(note)
+    print(feature_switch_summary(changed, unchanged))
+    return switches
+
+
+def single_switch_arguments(switch: FeatureSwitch) -> argparse.Namespace:
+    """Аргументы запуска, в котором названа одна эта команда: для итога после deploy."""
+    values = {known.attribute: False for known in FEATURE_SWITCHES}
+    values["replace_exit"] = False
+    values[switch.attribute] = True
+    return argparse.Namespace(**values)
+
+
+def report_feature_completion(runs: list[argparse.Namespace]) -> bool:
+    """Сообщить после deploy итог каждой команды, которая меняла функции каскада.
+
+    runs - аргументы запуска. В общем запуске нескольких функций это по одному
+    набору на команду, в порядке применения: итог получает каждая. False - таких
+    команд в запуске не было.
+    """
+    reported = False
+    for args in runs:
+        if args.enable_standby_exit:
+            # Пароли показываются один раз при установке и здесь не появляются:
+            # без этой строки владелец искал бы отдельный пароль нового сервера.
+            print(
+                "Резервный EXIT подключён, каскад проверен. Учётные записи на нём те же, "
+                "что на основном EXIT: вход kalimera по тому же SSH-ключу, пароль sudo тот "
+                "же, отдельный пароль не создаётся. Состояние путей: exit-path status; "
+                "учебное переключение: exit-path drill."
+            )
+        elif args.disable_standby_exit:
+            print(
+                "Резервный EXIT отключён, каскад проверен. Зарубежный трафик идёт только "
+                "через основной EXIT. Отключённый сервер удалите у хостера или "
+                "переустановите на нём систему."
+            )
+        elif args.replace_exit:
+            print(
+                "Основной EXIT заменён, каскад проверен. Туннель до нового сервера работает "
+                "с новыми ключами; клиентские конфиги не изменились. Если трафик шёл через "
+                "резервный EXIT, он вернётся на основной сам через 15 минут; если путь был "
+                "закреплён командой exit-path use, верните автоматику: exit-path auto. "
+                "Прежний сервер удалите у хостера: на нём остались прежние ключи туннеля, его "
+                "доля ключа хранилища и копия состояния контроллера."
+            )
+        elif args.enable_fallback_transport:
+            print(
+                "Запасной транспорт туннеля установлен, каскад проверен. Сейчас туннель "
+                "идёт прямым транспортом: запасной не слушает и закрыт, пока прямой "
+                "работает. Состояние на ENTRY: exit-path status; на EXIT: transport-guard "
+                "status. Описание и проверка: docs/fallback-transport.md."
+            )
+        elif args.disable_fallback_transport:
+            print(
+                "Запасной транспорт туннеля выключен, каскад проверен. На EXIT остался "
+                "один прямой транспорт."
+            )
+        elif args.enable_front_site:
+            print(
+                "Сайт в корне FRONT включён, каскад проверен. Откройте в браузере "
+                "origin-домен FRONT и домен CDN: оба должны показать главную страницу. "
+                "Если CDN ещё отвечает 404, он отдаёт прежний ответ из своего кэша: "
+                "очистите кэш ресурса в панели CDN. Проверка: cascade-check. Описание: "
+                "docs/front-relay.md."
+            )
+        elif args.disable_front_site:
+            print(
+                "Сайт в корне FRONT выключен, каскад проверен. На всё, кроме пути VLESS, "
+                "FRONT снова отвечает 404."
+            )
+        elif args.enable_size_masking:
+            print(
+                "Маскировка размеров пакетов включена, каскад проверен. Клиентские конфиги "
+                "mobile/AWG3+ теперь другие, прежние не подключатся. Создайте каждого такого "
+                "клиента заново: vpn-user delete ИМЯ --yes, затем vpn-user ИМЯ mobile, и "
+                "замените конфиг на устройстве. Клиенты обычного AmneziaWG, KeeneticOS и "
+                "VLESS работают как раньше. Потери на канале: exit-path status. Описание: "
+                "docs/awg3.md."
+            )
+        elif args.disable_size_masking:
+            print(
+                "Маскировка размеров пакетов выключена, каскад проверен. Клиентов mobile/AWG3+ "
+                "создайте заново (vpn-user delete ИМЯ --yes, затем vpn-user ИМЯ mobile): "
+                "прежние конфиги не подключатся."
+            )
+        elif args.enable_dns_signature:
+            print(
+                "I1 заменён пакетом в форме ответа DNS на канале до EXIT и в клиентских "
+                "профилях, каскад проверен. Выданные клиентские конфиги работают как "
+                "раньше, но шлют прежний первый пакет. Чтобы устройство перешло на "
+                "новый, выдайте его конфиг заново (vpn-user export ИМЯ) и замените на "
+                "устройстве; ключи и адрес прежние. На KeeneticOS достаточно заменить "
+                "параметр I1 подключения. Состояние путей: exit-path status. Описание: "
+                "docs/awg3.md."
+            )
+        elif args.disable_dns_signature:
+            print(
+                "QUIC-подобный I1 возвращён на канал до EXIT и в клиентские профили, "
+                "каскад проверен. Выданные клиентские конфиги работают как раньше; "
+                "конфиг, выданный заново (vpn-user export ИМЯ), несёт QUIC-подобный I1."
+            )
+        elif args.enable_exit_warp:
+            print(
+                "Выход через WARP установлен, каскад проверен. Трафик переходит на WARP не "
+                "сразу: сторож на каждом EXIT сначала убеждается, что туннель до Cloudflare "
+                "исправен. Если регистрация в Cloudflare не удалась, сервер остаётся на "
+                "прямом выходе, а следующий kalimera-deploy --resume повторит её. "
+                "Состояние на каждом EXIT: exit-warp status; по всему каскаду: "
+                "cascade-check. Описание: docs/exit-warp.md."
+            )
+        elif args.disable_exit_warp:
+            print(
+                "Выход через WARP выключен, каскад проверен. Зарубежный трафик снова "
+                "выходит с собственного адреса каждого EXIT. Регистрация WARP на серверах "
+                "сохранена: повторное включение не регистрирует устройства заново."
+            )
+        elif (
+            args.enable_ru_proxy
+            or args.disable_ru_proxy
+            or args.enable_telegram
+            or args.disable_telegram
+            or args.enable_dns_via_exit
+            or args.disable_dns_via_exit
+            or args.enable_loss_switch
+            or args.disable_loss_switch
+            or args.enable_cold_standby
+            or args.disable_cold_standby
+            or args.enable_reverse_probe
+            or args.disable_reverse_probe
+        ):
+            # Итог называет то, что изменилось: общее "повторно применена" не говорило,
+            # включилась ли функция.
+            if args.enable_loss_switch:
+                print(
+                    "Уход с теряющего пути включён, каскад проверен. Трафик уйдёт на другой "
+                    "EXIT, когда действующий путь устойчиво теряет пакеты, а второй чист; "
+                    "внешний адрес клиентов при этом сменится. Состояние: exit-path status."
+                )
+            if args.disable_loss_switch:
+                print(
+                    "Уход с теряющего пути выключен, каскад проверен. Путь до EXIT меняется, "
+                    "только когда перестал отвечать."
+                )
+            if args.enable_cold_standby:
+                print(
+                    "Холодный резерв включён, каскад проверен. Туннель до EXIT, который не "
+                    "несёт трафик, закрыт: о сервере сообщает сердцебиение, туннель "
+                    "проверяется раз в несколько часов в случайное время. Состояние: "
+                    "exit-path status; проверить туннель сейчас: exit-path check."
+                )
+            if args.disable_cold_standby:
+                print(
+                    "Холодный резерв выключен, каскад проверен. Туннели до обоих EXIT снова "
+                    "работают постоянно."
+                )
+            if args.enable_reverse_probe:
+                print(
+                    "Обратная проверка включена, каскад проверен. EXIT, который перестал "
+                    "слышать ENTRY, отправляет ему короткие запросы; дошли ли они и вернулись "
+                    "ли ответы, показывает exit-path status на ENTRY, а что отправлено - "
+                    "reverse-probe status на EXIT. Маршруты от этого не меняются. Описание: "
+                    "docs/reverse-probe.md."
+                )
+            if args.disable_reverse_probe:
+                print(
+                    "Обратная проверка выключена, каскад проверен. Программа на каждом EXIT и "
+                    "правила на ENTRY сняты; записи о прошлых отказах сохранены."
+                )
+            if args.enable_dns_via_exit:
+                print(
+                    "Зарубежные имена разрешает резолвер EXIT внутри туннеля, каскад проверен. "
+                    "С ENTRY наружу запросы DNS о зарубежных узлах не уходят; российские "
+                    "имена по-прежнему разрешает российский резолвер. Состояние: dns-status."
+                )
+            if args.disable_dns_via_exit:
+                print(
+                    "Зарубежные имена снова разрешают серверы DoT, запросы идут с ENTRY; "
+                    "каскад проверен. Состояние: dns-status."
+                )
+            if args.enable_ru_proxy:
+                print(
+                    "RU-прокси включён, каскад проверен. Состояние: ru-proxy status; "
+                    "адреса для прокси: proxy-domain add ДОМЕН, proxy-address add АДРЕС."
+                )
+            if args.disable_ru_proxy:
+                print(
+                    "RU-прокси выключен, каскад проверен. Российский трафик выходит "
+                    "напрямую с ENTRY; списки proxy-domain и proxy-address сохранены."
+                )
+            if args.enable_telegram:
+                print(
+                    "Telegram-уведомления включены, каскад проверен. Проверка доставки "
+                    "на каждом сервере: telegram-test."
+                )
+            if args.disable_telegram:
+                print("Telegram-уведомления выключены, каскад проверен.")
+        else:
+            continue
+        reported = True
+    return reported
+
+
 def main() -> None:
     configure_line_editing()
     parser = argparse.ArgumentParser()
@@ -8554,14 +9100,15 @@ def main() -> None:
         or args.rollback_front_replacement
     ):
         parser.error("команды обслуживания нельзя объединять с другими режимами deploy")
-    # Команды, которые спрашивают данные или подтверждение: каждая выполняется
-    # отдельным запуском.
-    exclusive_flags = [
+    # Команды, которые спрашивают данные или подтверждение. Как и feature_flags,
+    # они включают и выключают функции каскада, и несколько таких команд
+    # выполняются одним запуском: вопросы по каждой, одна запись в inventory, один
+    # deploy (apply_feature_switches).
+    asking_flags = [
         name
         for name, value in (
             ("--enable-standby-exit", args.enable_standby_exit),
             ("--disable-standby-exit", args.disable_standby_exit),
-            ("--replace-exit", args.replace_exit),
             ("--enable-fallback-transport", args.enable_fallback_transport),
             ("--disable-fallback-transport", args.disable_fallback_transport),
             ("--enable-front-site", args.enable_front_site),
@@ -8575,25 +9122,54 @@ def main() -> None:
         )
         if value
     ]
-    if exclusive_flags and (
-        not args.resume
-        or len(exclusive_flags) > 1
-        or any(service_commands)
-        or args.summary
-        or args.terminal_only
-        or args.restore_entry
-        or update_flags
-        or feature_flags
-        or args.enable_mobile
-        or args.enable_front
-        or args.replace_front
-        or args.commit_front_replacement
-        or args.rollback_front_replacement
-    ):
-        parser.error(
-            f"{exclusive_flags[0]} выполняется отдельным запуском: "
-            f"kalimera-deploy --resume {exclusive_flags[0]}"
+    switch_flags = feature_flags + asking_flags
+    # Замена основного EXIT выполняется отдельным запуском: она ставит новый сервер
+    # на место прежнего и заново создаёт ключи и профиль его туннеля, а функции
+    # каскада читают и меняют эти же значения.
+    alone_flags = [
+        name
+        for name, value in (
+            ("--replace-exit", args.replace_exit),
         )
+        if value
+    ]
+    # Остальные режимы, которые не объединяются с включением и выключением
+    # функций: у обновлений и операций FRONT свой порядок шагов и свой откат
+    # inventory, --enable-mobile создаёт профиль и ключи после общих шагов запуска,
+    # остальные команды deploy не выполняют.
+    separate_modes = update_flags + [
+        name
+        for name, value in (
+            ("--enable-front", args.enable_front),
+            ("--replace-front", args.replace_front),
+            ("--commit-front-replacement", args.commit_front_replacement),
+            ("--rollback-front-replacement", args.rollback_front_replacement),
+            ("--enable-mobile", args.enable_mobile),
+            ("--summary", args.summary),
+            ("--terminal-only", args.terminal_only),
+            ("--restore-entry", args.restore_entry),
+            ("команда обслуживания", any(service_commands)),
+        )
+        if value
+    ]
+    if alone_flags and (not args.resume or separate_modes or switch_flags):
+        parser.error(
+            f"{alone_flags[0]} выполняется отдельным запуском: "
+            f"kalimera-deploy --resume {alone_flags[0]}. Команда ставит новый сервер на "
+            "место основного EXIT и заново создаёт ключи его туннеля, поэтому с другими "
+            "командами не объединяется"
+        )
+    if asking_flags and not args.resume:
+        parser.error(f"{asking_flags[0]} используется только вместе с --resume")
+    if switch_flags and separate_modes:
+        parser.error(
+            f"{separate_modes[0]} выполняется отдельным запуском, без {switch_flags[0]}: "
+            "у этой команды свой порядок шагов. Одним запуском объединяются только "
+            "команды --enable-... и --disable-... функций каскада"
+        )
+    switch_conflict = feature_switch_conflict(switch_flags)
+    if switch_conflict:
+        parser.error(switch_conflict)
     if any(service_commands) and not (production / "hosts.yml").is_file():
         fail(
             "Не найден production inventory: установка не дошла до его создания. "
@@ -8718,6 +9294,17 @@ def main() -> None:
             rollback_front_replacement(production)
         if args.enable_front:
             enable_front_profile(production, vault_password)
+        # Несколько функций одним запуском: все вопросы, одна запись в inventory и
+        # один deploy ниже. Одна команда идёт прежним путём, своим обработчиком.
+        completion_runs: list[argparse.Namespace] = []
+        if len(switch_flags) > 1:
+            for switch in apply_feature_switches(
+                production, vault_password, state_root, switch_flags
+            ):
+                # Функция уже записана в inventory: её обработчик ниже не
+                # повторяется, а итог после deploy печатается по каждой команде.
+                completion_runs.append(single_switch_arguments(switch))
+                setattr(args, switch.attribute, False)
         if args.enable_standby_exit:
             enable_standby_exit(production, vault_password)
         if args.disable_standby_exit:
@@ -9102,182 +9689,7 @@ def main() -> None:
                 "переключите CDN origin и выполните "
                 "'kalimera-deploy --resume --commit-front-replacement'."
             )
-        elif args.enable_standby_exit:
-            # Пароли показываются один раз при установке и здесь не появляются:
-            # без этой строки владелец искал бы отдельный пароль нового сервера.
-            print(
-                "Резервный EXIT подключён, каскад проверен. Учётные записи на нём те же, "
-                "что на основном EXIT: вход kalimera по тому же SSH-ключу, пароль sudo тот "
-                "же, отдельный пароль не создаётся. Состояние путей: exit-path status; "
-                "учебное переключение: exit-path drill."
-            )
-        elif args.disable_standby_exit:
-            print(
-                "Резервный EXIT отключён, каскад проверен. Зарубежный трафик идёт только "
-                "через основной EXIT. Отключённый сервер удалите у хостера или "
-                "переустановите на нём систему."
-            )
-        elif args.replace_exit:
-            print(
-                "Основной EXIT заменён, каскад проверен. Туннель до нового сервера работает "
-                "с новыми ключами; клиентские конфиги не изменились. Если трафик шёл через "
-                "резервный EXIT, он вернётся на основной сам через 15 минут; если путь был "
-                "закреплён командой exit-path use, верните автоматику: exit-path auto. "
-                "Прежний сервер удалите у хостера: на нём остались прежние ключи туннеля, его "
-                "доля ключа хранилища и копия состояния контроллера."
-            )
-        elif args.enable_fallback_transport:
-            print(
-                "Запасной транспорт туннеля установлен, каскад проверен. Сейчас туннель "
-                "идёт прямым транспортом: запасной не слушает и закрыт, пока прямой "
-                "работает. Состояние на ENTRY: exit-path status; на EXIT: transport-guard "
-                "status. Описание и проверка: docs/fallback-transport.md."
-            )
-        elif args.disable_fallback_transport:
-            print(
-                "Запасной транспорт туннеля выключен, каскад проверен. На EXIT остался "
-                "один прямой транспорт."
-            )
-        elif args.enable_front_site:
-            print(
-                "Сайт в корне FRONT включён, каскад проверен. Откройте в браузере "
-                "origin-домен FRONT и домен CDN: оба должны показать главную страницу. "
-                "Если CDN ещё отвечает 404, он отдаёт прежний ответ из своего кэша: "
-                "очистите кэш ресурса в панели CDN. Проверка: cascade-check. Описание: "
-                "docs/front-relay.md."
-            )
-        elif args.disable_front_site:
-            print(
-                "Сайт в корне FRONT выключен, каскад проверен. На всё, кроме пути VLESS, "
-                "FRONT снова отвечает 404."
-            )
-        elif args.enable_size_masking:
-            print(
-                "Маскировка размеров пакетов включена, каскад проверен. Клиентские конфиги "
-                "mobile/AWG3+ теперь другие, прежние не подключатся. Создайте каждого такого "
-                "клиента заново: vpn-user delete ИМЯ --yes, затем vpn-user ИМЯ mobile, и "
-                "замените конфиг на устройстве. Клиенты обычного AmneziaWG, KeeneticOS и "
-                "VLESS работают как раньше. Потери на канале: exit-path status. Описание: "
-                "docs/awg3.md."
-            )
-        elif args.disable_size_masking:
-            print(
-                "Маскировка размеров пакетов выключена, каскад проверен. Клиентов mobile/AWG3+ "
-                "создайте заново (vpn-user delete ИМЯ --yes, затем vpn-user ИМЯ mobile): "
-                "прежние конфиги не подключатся."
-            )
-        elif args.enable_dns_signature:
-            print(
-                "I1 заменён пакетом в форме ответа DNS на канале до EXIT и в клиентских "
-                "профилях, каскад проверен. Выданные клиентские конфиги работают как "
-                "раньше, но шлют прежний первый пакет. Чтобы устройство перешло на "
-                "новый, выдайте его конфиг заново (vpn-user export ИМЯ) и замените на "
-                "устройстве; ключи и адрес прежние. На KeeneticOS достаточно заменить "
-                "параметр I1 подключения. Состояние путей: exit-path status. Описание: "
-                "docs/awg3.md."
-            )
-        elif args.disable_dns_signature:
-            print(
-                "QUIC-подобный I1 возвращён на канал до EXIT и в клиентские профили, "
-                "каскад проверен. Выданные клиентские конфиги работают как раньше; "
-                "конфиг, выданный заново (vpn-user export ИМЯ), несёт QUIC-подобный I1."
-            )
-        elif args.enable_exit_warp:
-            print(
-                "Выход через WARP установлен, каскад проверен. Трафик переходит на WARP не "
-                "сразу: сторож на каждом EXIT сначала убеждается, что туннель до Cloudflare "
-                "исправен. Если регистрация в Cloudflare не удалась, сервер остаётся на "
-                "прямом выходе, а следующий kalimera-deploy --resume повторит её. "
-                "Состояние на каждом EXIT: exit-warp status; по всему каскаду: "
-                "cascade-check. Описание: docs/exit-warp.md."
-            )
-        elif args.disable_exit_warp:
-            print(
-                "Выход через WARP выключен, каскад проверен. Зарубежный трафик снова "
-                "выходит с собственного адреса каждого EXIT. Регистрация WARP на серверах "
-                "сохранена: повторное включение не регистрирует устройства заново."
-            )
-        elif (
-            args.enable_ru_proxy
-            or args.disable_ru_proxy
-            or args.enable_telegram
-            or args.disable_telegram
-            or args.enable_dns_via_exit
-            or args.disable_dns_via_exit
-            or args.enable_loss_switch
-            or args.disable_loss_switch
-            or args.enable_cold_standby
-            or args.disable_cold_standby
-            or args.enable_reverse_probe
-            or args.disable_reverse_probe
-        ):
-            # Итог называет то, что изменилось: общее "повторно применена" не говорило,
-            # включилась ли функция.
-            if args.enable_loss_switch:
-                print(
-                    "Уход с теряющего пути включён, каскад проверен. Трафик уйдёт на другой "
-                    "EXIT, когда действующий путь устойчиво теряет пакеты, а второй чист; "
-                    "внешний адрес клиентов при этом сменится. Состояние: exit-path status."
-                )
-            if args.disable_loss_switch:
-                print(
-                    "Уход с теряющего пути выключен, каскад проверен. Путь до EXIT меняется, "
-                    "только когда перестал отвечать."
-                )
-            if args.enable_cold_standby:
-                print(
-                    "Холодный резерв включён, каскад проверен. Туннель до EXIT, который не "
-                    "несёт трафик, закрыт: о сервере сообщает сердцебиение, туннель "
-                    "проверяется раз в несколько часов в случайное время. Состояние: "
-                    "exit-path status; проверить туннель сейчас: exit-path check."
-                )
-            if args.disable_cold_standby:
-                print(
-                    "Холодный резерв выключен, каскад проверен. Туннели до обоих EXIT снова "
-                    "работают постоянно."
-                )
-            if args.enable_reverse_probe:
-                print(
-                    "Обратная проверка включена, каскад проверен. EXIT, который перестал "
-                    "слышать ENTRY, отправляет ему короткие запросы; дошли ли они и вернулись "
-                    "ли ответы, показывает exit-path status на ENTRY, а что отправлено - "
-                    "reverse-probe status на EXIT. Маршруты от этого не меняются. Описание: "
-                    "docs/reverse-probe.md."
-                )
-            if args.disable_reverse_probe:
-                print(
-                    "Обратная проверка выключена, каскад проверен. Программа на каждом EXIT и "
-                    "правила на ENTRY сняты; записи о прошлых отказах сохранены."
-                )
-            if args.enable_dns_via_exit:
-                print(
-                    "Зарубежные имена разрешает резолвер EXIT внутри туннеля, каскад проверен. "
-                    "С ENTRY наружу запросы DNS о зарубежных узлах не уходят; российские "
-                    "имена по-прежнему разрешает российский резолвер. Состояние: dns-status."
-                )
-            if args.disable_dns_via_exit:
-                print(
-                    "Зарубежные имена снова разрешают серверы DoT, запросы идут с ENTRY; "
-                    "каскад проверен. Состояние: dns-status."
-                )
-            if args.enable_ru_proxy:
-                print(
-                    "RU-прокси включён, каскад проверен. Состояние: ru-proxy status; "
-                    "адреса для прокси: proxy-domain add ДОМЕН, proxy-address add АДРЕС."
-                )
-            if args.disable_ru_proxy:
-                print(
-                    "RU-прокси выключен, каскад проверен. Российский трафик выходит "
-                    "напрямую с ENTRY; списки proxy-domain и proxy-address сохранены."
-                )
-            if args.enable_telegram:
-                print(
-                    "Telegram-уведомления включены, каскад проверен. Проверка доставки "
-                    "на каждом сервере: telegram-test."
-                )
-            if args.disable_telegram:
-                print("Telegram-уведомления выключены, каскад проверен.")
-        else:
+        elif not report_feature_completion(completion_runs or [args]):
             print("Существующая конфигурация повторно применена и успешно проверена.")
         if not (args.update_sing_box or args.update_components):
             notice = sing_box_update_notice(repo, production)

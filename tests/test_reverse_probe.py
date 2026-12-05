@@ -1812,7 +1812,9 @@ class DeployWiringTests(unittest.TestCase):
         self.assertEqual(self.run_main("--enable-reverse-probe"), 2)
         self.assertEqual(self.run_main("--disable-reverse-probe"), 2)
         self.assertEqual(self.run_main("--resume", "--enable-reverse-probe", "--disable-reverse-probe"), 2)
-        for other in ("--update-sing-box", "--enable-front", "--enable-exit-warp", "--enable-standby-exit"):
+        # С командами других функций флаг объединяется (tests/test_combined_flags.py);
+        # с обновлениями, операциями FRONT и заменой EXIT - по-прежнему нет.
+        for other in ("--update-sing-box", "--enable-front", "--replace-exit"):
             self.assertEqual(self.run_main("--resume", "--enable-reverse-probe", other), 2, other)
 
     def test_summary_names_the_state_and_the_flag(self) -> None:
