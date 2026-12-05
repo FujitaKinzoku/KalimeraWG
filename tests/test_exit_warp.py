@@ -904,6 +904,58 @@ class EndpointAddressTests(WarpCase):
             f"{ENDPOINT_ADDRESS}:2408 · отправлено 15.2 КБ, получено 9.0 КБ", "INFO",
         ))
 
+    def test_rotation_slows_down_after_every_full_round_without_an_answer(self) -> None:
+        self.server.handshake_age = None
+        candidates = 3 * 4
+        now = 1000
+        # Первый круг: шаг при каждой проверке, о каждом шаге строка в журнале.
+        for _ in range(candidates):
+            state = self.tick(now)
+            now += 10
+        self.assertEqual(state["endpoint"]["steps"], candidates)
+        steps = [line for line in self.logged if "переведён на сервер Cloudflare" in line]
+        self.assertEqual(len(steps), candidates)
+        self.assertIn(
+            "ни один из 12 серверов Cloudflare не ответил на рукопожатие; "
+            "перебор продолжается реже, шаг раз в 2 проверок",
+            self.logged,
+        )
+        rows = dict((label, value) for label, value, _level in warp.state_rows(self.cfg, state, now))
+        self.assertIn("ни один из 12 не ответил на рукопожатие", rows["Серверы Cloudflare"])
+        self.assertIn("UDP-порт 51871", rows["Серверы Cloudflare"])
+        # Второй круг: шаг раз в две проверки, журнал о шагах молчит.
+        seen = []
+        for _ in range(6):
+            self.tick(now)
+            now += 10
+            seen.append(self.server.endpoint())
+        self.assertEqual(len(set(seen)), 4)
+        self.assertEqual(len([line for line in self.logged if "переведён на сервер Cloudflare" in line]), candidates)
+
+    def test_slowdown_has_a_limit(self) -> None:
+        # После сорока кругов без ответа шаг всё ещё делается: раз в 16 проверок.
+        self.server.handshake_age = None
+        state = self.tick(1000)
+        state["endpoint"].update({"steps": 12 * 40, "count": 12, "stale_ticks": 0})
+        warp.write_state(self.cfg, state)
+        before = self.server.endpoint()
+        self.ticks(1010, warp.ROTATE_SLOWDOWN_LIMIT - 1, step=10)
+        self.assertEqual(self.server.endpoint(), before)
+        self.tick(1010 + 10 * warp.ROTATE_SLOWDOWN_LIMIT)
+        self.assertNotEqual(self.server.endpoint(), before)
+
+    def test_an_answer_returns_the_rotation_to_its_usual_pace(self) -> None:
+        self.server.handshake_age = None
+        now = 1000
+        for _ in range(14):
+            self.tick(now)
+            now += 10
+        self.server.handshake_age = 20
+        state = self.tick(now)
+        self.assertEqual((state["endpoint"]["steps"], state["endpoint"]["stale_ticks"]), (0, 0))
+        rows = dict((label, value) for label, value, _level in warp.state_rows(self.cfg, state, now))
+        self.assertNotIn("Серверы Cloudflare", rows)
+
     def test_addresses_must_be_addresses(self) -> None:
         document = {**self.document, "endpoint_addresses": ["engage.example"]}
         with self.assertRaises(ValueError):
@@ -917,8 +969,9 @@ class EndpointTests(WarpCase):
         for index in range(10):
             self.tick(1000 + index * 30)
             seen.append(self.server.endpoint().rsplit(":", 1)[1])
-        # Шаг раз в две проверки, после последнего порта - снова первый.
-        self.assertEqual(seen, ["2408", "500", "500", "1701", "1701", "4500", "4500", "2408", "2408", "500"])
+        # Шаг раз в две проверки, после последнего порта - снова первый; после
+        # полного круга без ответа шаг вдвое реже.
+        self.assertEqual(seen, ["2408", "500", "500", "1701", "1701", "4500", "4500", "2408", "2408", "2408"])
         self.assertIn(
             f"рукопожатия с Cloudflare нет: туннель WARP переведён на сервер Cloudflare {ENDPOINT_ADDRESS}:500",
             self.logged,

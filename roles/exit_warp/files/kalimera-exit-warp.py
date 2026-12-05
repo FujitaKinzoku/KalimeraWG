@@ -240,6 +240,9 @@ EVENTS_KEPT = 20
 # часов без отказов срок возвращается к исходному.
 PENALTY_WINDOW_SECONDS = 3600
 PENALTY_RESET_SECONDS = 6 * 3600
+# Во сколько раз самое большее замедляется перебор серверов Cloudflare, когда
+# не отвечает ни один: при шаге в 4 проверки по 10 секунд это около 11 минут.
+ROTATE_SLOWDOWN_LIMIT = 16
 # Неотправленное сообщение повторяется при следующих проверках не дольше этого.
 NOTICE_KEEP_SECONDS = 6 * 3600
 NOTICES_KEPT = 4
@@ -366,7 +369,7 @@ def empty_state(cfg: Config, now: int) -> dict:
         "trace": {"value": "", "at": 0},
         "problem": "",
         "configured": "",
-        "endpoint": {"index": 0, "stale_ticks": 0, "address": "", "chosen": False},
+        "endpoint": {"index": 0, "stale_ticks": 0, "address": "", "chosen": False, "steps": 0, "count": 0},
         "notices": [],
         "notified": "",
     }
@@ -394,6 +397,8 @@ def read_state(cfg: Config, now: int) -> dict:
             "stale_ticks": int(endpoint.get("stale_ticks") or 0),
             "address": str(endpoint.get("address") or ""),
             "chosen": bool(endpoint.get("chosen")),
+            "steps": int(endpoint.get("steps") or 0),
+            "count": int(endpoint.get("count") or 0),
         }
     except (TypeError, ValueError):
         state["endpoint"] = empty_state(cfg, now)["endpoint"]
@@ -1089,23 +1094,47 @@ def rotate_endpoint(cfg: Config, profile: dict, state: dict, age: int | None) ->
 
     Один шаг раз в несколько проверок: рукопожатию нужно время. Сервер, на
     котором туннель заработал, остаётся и запоминается до следующего отказа.
+
+    После каждого полного круга без единого ответа шаг становится вдвое реже,
+    до ROTATE_SLOWDOWN_LIMIT раз: серверу, которому Cloudflare не отвечает
+    совсем, незачем часто стучаться и писать об этом в журнал.
     """
     endpoint = state["endpoint"]
     if age is not None and age <= cfg.handshake_max_age:
-        endpoint["stale_ticks"] = 0
+        endpoint.update({"stale_ticks": 0, "steps": 0})
         return
+    rounds = int(endpoint["steps"]) // int(endpoint["count"]) if int(endpoint["count"]) > 0 else 0
+    slowdown = min(2 ** rounds, ROTATE_SLOWDOWN_LIMIT)
     endpoint["stale_ticks"] = int(endpoint["stale_ticks"]) + 1
-    if endpoint["stale_ticks"] < cfg.endpoint_rotate_ticks:
+    if endpoint["stale_ticks"] < cfg.endpoint_rotate_ticks * slowdown:
         return
     candidates = endpoint_candidates(cfg, profile, state)
     endpoint["stale_ticks"] = 0
     if len(candidates) < 2:
         return
     endpoint["index"] = (int(endpoint["index"]) + 1) % len(candidates)
+    endpoint["count"] = len(candidates)
+    endpoint["steps"] = int(endpoint["steps"]) + 1
     target = candidates[endpoint["index"]]
     changed = run(["wg", "set", cfg.interface, "peer", profile["public_key"], "endpoint", target])
-    if changed.returncode == 0:
+    if changed.returncode != 0:
+        return
+    if rounds == 0:
         log(f"рукопожатия с Cloudflare нет: туннель WARP переведён на сервер Cloudflare {target}")
+    if endpoint["steps"] % len(candidates) == 0:
+        # Круг пройден. Дальше о каждом шаге журнал молчит: довольно одной строки на круг.
+        slower = min(2 ** (endpoint["steps"] // len(candidates)), ROTATE_SLOWDOWN_LIMIT)
+        log(
+            f"ни один из {len(candidates)} серверов Cloudflare не ответил на рукопожатие; "
+            f"перебор продолжается реже, шаг раз в {cfg.endpoint_rotate_ticks * slower} проверок"
+        )
+
+
+def nobody_answers(state: dict) -> bool:
+    """Пройден ли полный круг серверов Cloudflare без единого ответа."""
+    endpoint = state.get("endpoint") or {}
+    count = int(endpoint.get("count") or 0)
+    return count > 0 and int(endpoint.get("steps") or 0) >= count
 
 
 def reported_problem(cfg: Config, state: dict) -> str:
@@ -1332,6 +1361,14 @@ def state_rows(cfg: Config, state: dict, now: int) -> list[tuple[str, str, str]]
     rows = [("Выход в интернет", f"{text} · {format_age(now - int(state['since']))}", level)]
     if mode in ("direct", "unregistered") and state.get("reason"):
         rows.append(("Причина", str(state["reason"]), "WARN"))
+    if mode in ("direct", "starting") and nobody_answers(state):
+        rows.append((
+            "Серверы Cloudflare",
+            f"ни один из {state['endpoint']['count']} не ответил на рукопожатие: хостер не пропускает "
+            f"ответы на UDP-порт {cfg.listen_port} либо Cloudflare не отвечает адресу этого сервера "
+            "(docs/exit-warp.md)",
+            "WARN",
+        ))
     if mode == "direct":
         wait = int(state["recover_seconds"])
         since = state.get("healthy_since")
