@@ -1,0 +1,103 @@
+---
+# Одна попытка регистрации устройства WARP с ключом MASQUE. Устроена так же, как
+# регистрация wgcf в register.yml: файл подключается в цикле, и следующая попытка
+# выполняется, только если предыдущая не удалась.
+#
+# usque - сторонняя программа, которая обращается к серверам Cloudflare. Для
+# регистрации она запускается одноразовой службой systemd от одноразового
+# пользователя: без прав root, без доступа к домашним каталогам и устройствам,
+# с записью только в собственный временный каталог. Root после неё лишь
+# переносит готовый файл настроек.
+
+- name: Попытка регистрации устройства WARP для MASQUE
+  when: not (exit_warp_masque_registered | bool)
+  block:
+    - name: Очистка временного каталога регистрации MASQUE
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - "/var/lib/{{ exit_warp_masque_register_state }}"
+        - "/var/lib/private/{{ exit_warp_masque_register_state }}"
+      changed_when: false
+
+    # --accept-tos принимает условия использования Cloudflare: согласие владельца
+    # установщик получил до включения функции (kalimera-deploy --enable-exit-warp).
+    # Файла настроек во временном каталоге ещё нет, поэтому usque ни о чём не
+    # спрашивает.
+    - name: Регистрация устройства WARP с ключом MASQUE
+      ansible.builtin.command:
+        argv:
+          - /usr/bin/systemd-run
+          - --wait
+          - --collect
+          - --pipe
+          - --quiet
+          - "--unit={{ exit_warp_masque_register_unit }}"
+          - --property=DynamicUser=yes
+          - "--property=StateDirectory={{ exit_warp_masque_register_state }}"
+          - "--property=WorkingDirectory=/var/lib/{{ exit_warp_masque_register_state }}"
+          - --property=NoNewPrivileges=yes
+          - --property=ProtectSystem=strict
+          - --property=ProtectHome=yes
+          - --property=PrivateDevices=yes
+          - --property=PrivateTmp=yes
+          - --property=ProtectKernelModules=yes
+          - --property=ProtectKernelTunables=yes
+          - --property=ProtectControlGroups=yes
+          - --property=RestrictSUIDSGID=yes
+          - --property=CapabilityBoundingSet=
+          - --property=UMask=0077
+          - "--property=RuntimeMaxSec={{ exit_warp_register_timeout_seconds | int }}"
+          - "{{ exit_warp_masque_path }}"
+          - register
+          - --accept-tos
+          - -c
+          - "/var/lib/{{ exit_warp_masque_register_state }}/usque.json"
+      changed_when: true
+      # Вывод usque содержит сведения об учётной записи WARP.
+      no_log: true
+
+    - name: Проверка файла регистрации MASQUE
+      ansible.builtin.stat:
+        path: "/var/lib/private/{{ exit_warp_masque_register_state }}/usque.json"
+      register: exit_warp_masque_register_file
+      failed_when: >-
+        not exit_warp_masque_register_file.stat.exists
+        or exit_warp_masque_register_file.stat.size | int == 0
+
+    - name: Перенос настроек MASQUE в каталог секретов
+      ansible.builtin.copy:
+        src: "/var/lib/private/{{ exit_warp_masque_register_state }}/usque.json"
+        dest: "{{ exit_warp_masque_config_path }}"
+        remote_src: true
+        owner: root
+        group: root
+        mode: "0600"
+      no_log: true
+
+    - name: Отметка состоявшейся регистрации MASQUE
+      ansible.builtin.set_fact:
+        exit_warp_masque_registered: true
+
+  rescue:
+    # Неполный файл хуже отсутствия: сторож принял бы его за регистрацию.
+    - name: Удаление неполных настроек MASQUE
+      ansible.builtin.file:
+        path: "{{ exit_warp_masque_config_path }}"
+        state: absent
+
+    - name: Пауза перед следующей попыткой регистрации MASQUE
+      ansible.builtin.wait_for:
+        timeout: 10
+      when: exit_warp_attempt | int < exit_warp_register_attempts | int
+
+  always:
+    - name: Удаление временного каталога регистрации MASQUE
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - "/var/lib/{{ exit_warp_masque_register_state }}"
+        - "/var/lib/private/{{ exit_warp_masque_register_state }}"
+      changed_when: false

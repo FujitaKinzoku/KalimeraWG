@@ -3,13 +3,18 @@
 Требование владельца: установка и --resume показывают, сколько сделано и сколько
 осталось, хотя бы приблизительно, и показывают это постоянно: строку в потоке
 вывода Ansible уносит вверх раньше, чем её удаётся прочитать. Поэтому в
-терминале строка закреплена внизу экрана.
+терминале шаг deploy показывается экраном, который перерисовывается на месте:
+шаги, текущая задача, серверы, последние изменения, процент и время. В терминал
+при этом пишет только установщик, вывод Ansible идёт в журнал. Прежняя строка,
+закреплённая внизу экрана самим процессом Ansible, в части терминалов
+размножалась и налезала на вывод задач.
 
 Расчёты (scripts/lib/deploy_progress.py) проверяются напрямую. Плагин Ansible
 запускается настоящим ansible-playbook на локальном плейбуке: только так видно,
 что план задач строится до начала этапа, ход показывается и во время одной
-долгой задачи, а журнал времени записывается. Закреплённая строка проверяется
-тем же запуском в псевдотерминале.
+долгой задачи, а журнал времени записывается. Экран проверяется тем же
+запуском в псевдотерминале: записанное в него проходит через маленький эмулятор
+терминала, и сверяется то, что осталось на экране.
 """
 
 from __future__ import annotations
@@ -28,6 +33,7 @@ import subprocess
 import sys
 import tempfile
 import termios
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -112,205 +118,272 @@ class FakeTerminal:
         return self.rows, self.columns
 
 
-class FooterTextTests(unittest.TestCase):
-    VALUE = progress.Estimate(41, 432, 540)
-    LABEL = "шаг 2 из 6: установка серверов"
+class Screen:
+    """Маленький эмулятор терминала: только то, чем пользуется экран хода deploy.
 
+    Перевод курсора вверх, стирание строки и стирание до конца экрана. Строка
+    шире терминала - ошибка: настоящий терминал перенёс бы её, и счёт строк
+    при следующей перерисовке сбился бы.
+    """
+
+    def __init__(self, columns: int = 100) -> None:
+        self.columns = columns
+        self.lines: list[str] = [""]
+        self.row = 0
+        self.column = 0
+        self.cursor_visible = True
+
+    def feed(self, text: str) -> "Screen":
+        for token in re.findall(r"\x1b\[[0-9;?]*[A-Za-z]|\r|\n|[^\x1b\r\n]+", text):
+            if token == "\r":
+                self.column = 0
+            elif token == "\n":
+                self.row += 1
+                self.column = 0
+                if self.row == len(self.lines):
+                    self.lines.append("")
+            elif token.startswith("\x1b["):
+                body, final = token[2:-1], token[-1]
+                if final == "A":
+                    assert self.row - int(body or 1) >= 0, "курсор ушёл выше начала экрана"
+                    self.row -= int(body or 1)
+                elif final == "K":
+                    self.lines[self.row] = ""
+                elif final == "J":
+                    del self.lines[self.row + 1:]
+                    self.lines[self.row] = self.lines[self.row][: self.column]
+                elif final in "hl" and body == "?25":
+                    self.cursor_visible = final == "h"
+                elif final != "m":
+                    raise AssertionError(f"неожиданная управляющая последовательность: {token!r}")
+            else:
+                line = self.lines[self.row]
+                line = line[: self.column].ljust(self.column) + token + line[self.column + len(token):]
+                assert len(line) <= self.columns, f"строка шире терминала: {len(line)} > {self.columns}"
+                self.lines[self.row] = line
+                self.column += len(token)
+        return self
+
+    def text(self) -> str:
+        return "\n".join(self.lines)
+
+
+def plain(text: str) -> str:
+    return re.sub(r"\x1b\[[0-9;]*m", "", text)
+
+
+class ClockTests(unittest.TestCase):
     def test_clock_ticks_by_the_second(self) -> None:
         self.assertEqual(progress.format_clock(0), "00:00")
         self.assertEqual(progress.format_clock(432.9), "07:12")
         self.assertEqual(progress.format_clock(4032), "1:07:12")
 
-    def test_bar_is_filled_in_proportion(self) -> None:
-        self.assertEqual(progress.progress_bar(0, 12), "░" * 12)
-        self.assertEqual(progress.progress_bar(50, 12), "█" * 6 + "░" * 6)
-        self.assertEqual(progress.progress_bar(100, 12), "█" * 12)
-        self.assertEqual(len(progress.progress_bar(250, 12)), 12)
 
-    def test_wide_terminal_gets_bar_step_and_both_times(self) -> None:
-        text = progress.footer_text(self.LABEL, self.VALUE, 130)
-        self.assertEqual(
-            text,
-            "  41% " + progress.progress_bar(41, 24)
-            + " шаг 2 из 6: установка серверов · прошло 07:12 · осталось около 9 мин",
+class StageViewTests(unittest.TestCase):
+    """Экран шага: что на нём показано и как он ужимается в маленьком терминале."""
+
+    TITLES = ["аудит серверов", "установка серверов", "настройка серверов", "проверка каскада"]
+
+    def view(self, **kwargs) -> progress.StageView:
+        now = [1000.0]
+        view = progress.StageView(
+            self.TITLES, 1, [58.0, None, None, None], percent=12, elapsed_before=58.0,
+            log_path=Path("/run/kalimera-deploy/deploy-x.log"), clock=lambda: now[0],
+            wall=lambda _format: "12:04:31", **kwargs,
         )
+        view.now = now
+        return view
 
-    def test_narrower_terminal_drops_the_bar_then_the_step(self) -> None:
-        self.assertEqual(
-            progress.footer_text(self.LABEL, self.VALUE, 80),
-            "  41% шаг 2 из 6: установка серверов · прошло 07:12 · осталось около 9 мин",
-        )
-        # Процент, «прошло» и «осталось» остаются при любой ширине.
-        self.assertEqual(
-            progress.footer_text(self.LABEL, self.VALUE, 45), "  41% прошло 07:12 · осталось около 9 мин"
-        )
+    def feed(self, view: progress.StageView) -> None:
+        for event in (
+            {"e": "play", "name": "Настройка ENTRY"},
+            {"e": "task", "name": "health : Установка: самовосстановление - модули systemd"},
+            {"e": "result", "host": "entry-managed", "status": "ok", "task": "health : первая"},
+            {"e": "result", "host": "entry-managed", "status": "changed", "task": "fail2ban : Включение"},
+            {"e": "result", "host": "exit-managed", "status": "skipped", "task": "x"},
+            {"e": "result", "host": "exit-managed", "status": "ignored", "task": "y : проба", "message": "rc 1"},
+            {"e": "progress", "percent": 41, "elapsed": 432.0, "remaining": 540.0},
+        ):
+            view.apply(event)
+        view.now[0] += 374.0
 
-    def test_text_never_exceeds_the_terminal_width(self) -> None:
-        for columns in (0, 5, 20, 39, 44, 79, 89, 90, 119, 120, 300):
-            with self.subTest(columns=columns):
-                self.assertLessEqual(len(progress.footer_text(self.LABEL, self.VALUE, columns)), columns)
+    def lines(self, view: progress.StageView, rows: int = 40, width: int = 99) -> list[str]:
+        return view.lines(progress.KalimeraUi(fancy=False, width=width), rows)
 
-    def test_line_without_a_step_label_has_no_stray_separator(self) -> None:
-        self.assertEqual(progress.footer_text("", self.VALUE, 60), "  41% прошло 07:12 · осталось около 9 мин")
+    def test_screen_names_steps_task_servers_changes_and_time(self) -> None:
+        view = self.view()
+        self.feed(view)
+        text = "\n".join(self.lines(view))
+        self.assertIn("KalimeraWG · deploy", text)
+        self.assertIn("шаг 2 из 4", text)
+        self.assertRegex(text, r"✓ 1  аудит серверов +58 с")
+        self.assertRegex(text, r"▶ 2  установка серверов +06:14")
+        self.assertIn("· 3  настройка серверов", text)
+        self.assertRegex(text, r"Раздел +Настройка ENTRY")
+        self.assertRegex(text, r"Задача +health · Установка: самовосстановление - модули systemd")
+        self.assertRegex(text, r"entry-managed +2 +1 +0 +0")
+        self.assertRegex(text, r"exit-managed +1 +0 +1 +0")
+        self.assertRegex(text, r"12:04:31 +entry-managed +изменено +fail2ban : Включение")
+        self.assertRegex(text, r"12:04:31 +exit-managed +ошибка пропущена +y : проба")
+        # Общее время: прежние шаги плюс этот шаг; остаток - из события плагина.
+        self.assertRegex(text, r" 41% [█░]+  прошло 07:12 · осталось около 9 мин")
+        self.assertIn("Полный журнал: /run/kalimera-deploy/deploy-x.log", text)
+
+    def test_percent_never_goes_back(self) -> None:
+        view = self.view()
+        view.apply({"e": "progress", "percent": 41, "remaining": 100})
+        view.apply({"e": "progress", "percent": 30, "remaining": 100})
+        view.apply({"e": "progress", "percent": "мусор"})
+        self.assertEqual(view.percent, 41)
+
+    def test_no_line_is_wider_than_the_terminal(self) -> None:
+        view = self.view()
+        self.feed(view)
+        view.apply({"e": "task", "name": "роль : " + "очень длинное название задачи " * 12})
+        view.apply({"e": "result", "host": "h" * 60, "status": "changed", "task": "z" * 300})
+        for width in (48, 60, 80, 99):
+            for line in self.lines(view, width=width):
+                self.assertLessEqual(len(line), width, line)
+
+    def test_small_terminal_drops_changes_then_servers_then_other_steps(self) -> None:
+        view = self.view()
+        self.feed(view)
+        full = self.lines(view, rows=40)
+        for rows in (40, 24, 18, 14, 12):
+            with self.subTest(rows=rows):
+                lines = self.lines(view, rows=rows)
+                # Экран всегда ниже терминала: иначе курсор не вернулся бы к его началу.
+                self.assertLess(len(lines), rows)
+                text = "\n".join(lines)
+                self.assertIn("▶ 2  установка серверов", text)
+                self.assertRegex(text, r" 41% ")
+        self.assertIn("ИЗМЕНЕНИЯ И ОШИБКИ", "\n".join(full))
+        small = "\n".join(self.lines(view, rows=12))
+        self.assertNotIn("ИЗМЕНЕНИЯ И ОШИБКИ", small)
+        self.assertNotIn("СЕРВЕРЫ", small)
+        self.assertNotIn("аудит серверов", small)
+
+    def test_finished_step_leaves_one_line(self) -> None:
+        view = self.view()
+        self.feed(view)
+        summary = view.summary(progress.KalimeraUi(fancy=False, width=99), ok=True)
+        self.assertEqual(summary, ["  ✓ шаг 2 из 4 · установка серверов · 6 мин · изменений: 1"])
+        calm = self.view()
+        self.assertIn("без изменений", calm.summary(progress.KalimeraUi(fancy=False, width=99), ok=True)[0])
+
+    def test_failed_step_names_server_task_reason_and_log(self) -> None:
+        view = self.view()
+        self.feed(view)
+        view.apply({
+            "e": "result", "host": "exit-managed", "status": "failed",
+            "task": "awg3_transit : Сборка", "message": "non-zero return code",
+        })
+        text = "\n".join(view.summary(progress.KalimeraUi(fancy=False, width=99), ok=False))
+        self.assertIn("✗ шаг 2 из 4 · установка серверов", text)
+        self.assertRegex(text, r"Сервер +exit-managed · задача не выполнена")
+        self.assertRegex(text, r"Задача +awg3_transit : Сборка")
+        self.assertRegex(text, r"Ошибка +✗ non-zero return code")
+        self.assertRegex(text, r"Журнал +/run/kalimera-deploy/deploy-x.log")
+        gone = self.view()
+        gone.apply({"e": "result", "host": "front-managed", "status": "unreachable", "task": "t", "message": "timeout"})
+        self.assertIn("front-managed · сервер недоступен", "\n".join(gone.summary(progress.KalimeraUi(fancy=False), ok=False)))
+
+    def test_failure_before_the_first_task_shows_the_end_of_the_log(self) -> None:
+        view = self.view()
+        text = "\n".join(view.summary(
+            progress.KalimeraUi(fancy=False, width=99), ok=False, log_tail=["ERROR! the playbook could not be found"]
+        ))
+        self.assertRegex(text, r"Вывод +✗ ERROR! the playbook could not be found")
 
 
-class FooterTests(unittest.TestCase):
-    """Закреплённая строка: что именно уходит в терминал."""
+class LivePainterTests(unittest.TestCase):
+    """Перерисовка на месте: что уходит в терминал и что остаётся на экране."""
 
-    def footer(self, terminal: FakeTerminal, **kwargs) -> progress.Footer:
-        return progress.Footer(terminal, size=terminal.size, **kwargs)
+    def test_repaint_replaces_the_block_and_leaves_no_old_lines(self) -> None:
+        terminal = FakeTerminal()
+        painter = progress.LivePainter(terminal)
+        painter.paint(["первая", "вторая", "третья"])
+        painter.paint(["новая первая", "новая вторая"])
+        screen = Screen().feed(terminal.data)
+        self.assertEqual(screen.lines, ["новая первая", "новая вторая", ""])
+        # Ни области прокрутки, ни сохранения курсора: только то, что умеет любой терминал.
+        self.assertNotRegex(terminal.data, r"\x1b\[\d*;\d*r|\x1b7|\x1b8|\x1b\[\d+;\d+H")
 
-    def test_open_takes_the_last_row_out_of_the_scrolling_area(self) -> None:
-        terminal = FakeTerminal(rows=24)
-        footer = self.footer(terminal)
-        self.assertTrue(footer.open())
-        # Перевод строки освобождает последнюю строку; курсор сохраняется, потому
-        # что установка области прокрутки уводит его в угол экрана.
-        self.assertEqual(terminal.data, "\n\x1b7\x1b[1;23r\x1b8\x1b[1A")
-        self.assertTrue(footer.active)
-
-    def test_line_left_by_the_previous_step_is_taken_over_without_a_new_row(self) -> None:
-        # Строку уже закрепил предыдущий шаг: курсор внутри области прокрутки,
-        # перевод строки оставлял бы пустую строку на каждой смене шага.
-        terminal = FakeTerminal(rows=24)
-        footer = self.footer(terminal)
-        self.assertTrue(footer.open(held=True))
-        self.assertEqual(terminal.data, "\x1b7\x1b[1;23r\x1b8")
-        self.assertTrue(footer.active)
-
-    def test_detached_line_stays_on_the_screen(self) -> None:
-        terminal = FakeTerminal(rows=24)
-        footer = self.footer(terminal)
-        footer.open()
-        footer.draw(lambda _width: "шаг 1 из 4")
+    def test_same_lines_are_not_written_again(self) -> None:
+        terminal = FakeTerminal()
+        painter = progress.LivePainter(terminal)
+        painter.paint(["а", "б"])
         written = terminal.data
-        footer.detach()
-        self.assertFalse(footer.active)
-        # Ни сброса области прокрутки, ни стирания строки: её подхватит следующий шаг.
-        footer.close()
-        footer.draw(lambda _width: "поздно")
+        painter.paint(["а", "б"])
         self.assertEqual(terminal.data, written)
-        self.assertNotIn(progress.FOOTER_RESET, terminal.data)
 
-    def test_draw_writes_on_the_last_row_and_puts_the_cursor_back(self) -> None:
-        terminal = FakeTerminal(rows=24, columns=100)
-        footer = self.footer(terminal)
-        footer.open()
-        terminal.data = ""
-        widths = []
-        footer.draw(lambda width: widths.append(width) or "41% прошло 07:12")
-        self.assertEqual(widths, [99])
-        self.assertEqual(
-            terminal.data,
-            "\x1b7\x1b[24;1H\x1b[30;46m" + "41% прошло 07:12".ljust(99) + "\x1b[0m\x1b[K\x1b8",
-        )
-
-    def test_one_draw_is_one_write(self) -> None:
-        # Одна запись не может перемешаться с текстом Ansible посередине.
+    def test_one_paint_is_one_write(self) -> None:
         terminal = FakeTerminal()
-        footer = self.footer(terminal)
-        footer.open()
-        with mock.patch.object(terminal, "write", wraps=terminal.write) as write:
-            footer.draw(lambda _width: "text")
-        self.assertEqual(write.call_count, 1)
-
-    def test_text_longer_than_the_row_is_cut(self) -> None:
-        terminal = FakeTerminal(columns=60)
-        footer = self.footer(terminal, color=False)
-        footer.open()
-        terminal.data = ""
-        footer.draw(lambda _width: "x" * 500)
-        self.assertEqual(terminal.data, "\x1b7\x1b[24;1H" + "x" * 59 + "\x1b[K\x1b8")
-
-    def test_writes_go_under_the_shared_output_lock(self) -> None:
-        terminal = FakeTerminal()
-        lock = mock.MagicMock()
-        footer = self.footer(terminal, lock=lock)
-        footer.open()
-        footer.draw(lambda _width: "text")
-        footer.close()
-        self.assertEqual(lock.__enter__.call_count, 3)
-        self.assertEqual(lock.__exit__.call_count, 3)
-
-    def test_close_gives_the_whole_screen_back(self) -> None:
-        terminal = FakeTerminal()
-        footer = self.footer(terminal)
-        footer.open()
-        terminal.data = ""
-        footer.close()
-        self.assertEqual(terminal.data, "\x1b7\x1b[r\x1b8\x1b[J")
-        self.assertEqual(terminal.data, progress.FOOTER_RESET)
-        # Повторное закрытие и рисование после него ничего не пишут.
-        footer.close()
-        footer.draw(lambda _width: "late")
-        self.assertEqual(terminal.data, progress.FOOTER_RESET)
-
-    def test_small_terminal_is_left_alone(self) -> None:
-        for rows, columns in ((progress.FOOTER_MIN_ROWS - 1, 100), (24, progress.FOOTER_MIN_COLUMNS - 1), (0, 0)):
-            with self.subTest(rows=rows, columns=columns):
-                terminal = FakeTerminal(rows=rows, columns=columns)
-                footer = self.footer(terminal)
-                self.assertFalse(footer.open())
-                self.assertEqual(terminal.data, "")
-                footer.draw(lambda _width: "text")
-                self.assertEqual(terminal.data, "")
-
-    def test_resized_window_gets_the_line_on_its_new_last_row(self) -> None:
-        terminal = FakeTerminal(rows=24, columns=100)
-        footer = self.footer(terminal, color=False)
-        footer.open()
-        terminal.data = ""
-        terminal.rows, terminal.columns = 30, 120
-        footer.draw(lambda _width: "text")
-        self.assertEqual(
-            terminal.data,
-            progress.FOOTER_RESET + "\n\x1b7\x1b[1;29r\x1b8\x1b[1A"
-            + "\x1b7\x1b[30;1H" + "text".ljust(119) + "\x1b[K\x1b8",
-        )
-
-    def test_window_that_became_too_small_drops_the_line(self) -> None:
-        terminal = FakeTerminal(rows=24)
-        footer = self.footer(terminal)
-        footer.open()
-        terminal.data = ""
-        terminal.rows = 5
-        footer.draw(lambda _width: "text")
-        self.assertEqual(terminal.data, progress.FOOTER_RESET)
-        self.assertFalse(footer.active)
-
-    def test_terminal_that_went_away_does_not_raise(self) -> None:
-        terminal = FakeTerminal()
-        footer = self.footer(terminal)
-        footer.open()
-        terminal.broken = True
-        footer.draw(lambda _width: "text")
-        self.assertFalse(footer.active)
-        footer.close()
-        closed = FakeTerminal()
-        closed.broken = True
-        self.assertFalse(self.footer(closed).open())
-
-    def test_line_is_pinned_only_in_a_real_terminal(self) -> None:
-        terminal = FakeTerminal()
-        self.assertTrue(progress.terminal_supports_footer(terminal, {"TERM": "xterm-256color"}))
-        # Вывод в файл или через tee, терминал без управления курсором, отказ владельца.
-        self.assertFalse(progress.terminal_supports_footer(FakeTerminal(tty=False), {"TERM": "xterm"}))
-        self.assertFalse(progress.terminal_supports_footer(terminal, {"TERM": "dumb"}))
-        self.assertFalse(progress.terminal_supports_footer(terminal, {}))
-        self.assertFalse(progress.terminal_supports_footer(terminal, {"TERM": "xterm", progress.ENV_FOOTER: "0"}))
-        self.assertFalse(progress.terminal_supports_footer(object(), {"TERM": "xterm"}))
-
-    def test_installer_can_reset_a_terminal_left_by_an_interrupted_run(self) -> None:
-        terminal = FakeTerminal()
-        progress.reset_terminal(terminal, {"TERM": "xterm"})
-        self.assertEqual(terminal.data, progress.FOOTER_RESET)
+        painter = progress.LivePainter(terminal)
+        painter.paint(["а", "б"])
         self.assertEqual(terminal.flushes, 1)
-        silent = FakeTerminal(tty=False)
-        progress.reset_terminal(silent, {"TERM": "xterm"})
-        self.assertEqual(silent.data, "")
-        gone = FakeTerminal()
-        gone.broken = True
-        progress.reset_terminal(gone, {"TERM": "xterm"})
+
+    def test_released_block_stays_and_the_next_one_goes_below(self) -> None:
+        terminal = FakeTerminal()
+        painter = progress.LivePainter(terminal)
+        painter.paint(["шаг 1: много", "строк"])
+        painter.paint(["✓ шаг 1"])
+        painter.release()
+        self.assertTrue(Screen().feed(terminal.data).cursor_visible)
+        second = progress.LivePainter(terminal)
+        second.paint(["шаг 2", "идёт"])
+        screen = Screen().feed(terminal.data)
+        self.assertEqual(screen.lines, ["✓ шаг 1", "шаг 2", "идёт", ""])
+        self.assertFalse(screen.cursor_visible)
+        second.release()
+        self.assertTrue(Screen().feed(terminal.data).cursor_visible)
+
+    def test_screen_is_only_for_a_real_terminal_of_enough_size(self) -> None:
+        terminal = FakeTerminal()
+        terminal.fileno = lambda: 1
+        size = os.terminal_size((100, 24))
+        with mock.patch.object(progress.os, "get_terminal_size", return_value=size):
+            self.assertTrue(progress.live_view_supported(terminal, {"TERM": "xterm"}))
+            self.assertFalse(progress.live_view_supported(terminal, {"TERM": "dumb"}))
+            self.assertFalse(progress.live_view_supported(terminal, {}))
+            # Владелец может вернуть прежний вывод Ansible; прежнее имя переключателя действует.
+            self.assertFalse(progress.live_view_supported(terminal, {"TERM": "xterm", progress.ENV_VIEW: "plain"}))
+            self.assertFalse(progress.live_view_supported(terminal, {"TERM": "xterm", progress.ENV_FOOTER: "0"}))
+            terminal.tty = False
+            self.assertFalse(progress.live_view_supported(terminal, {"TERM": "xterm"}))
+        terminal.tty = True
+        for small in (os.terminal_size((100, 11)), os.terminal_size((59, 24))):
+            with mock.patch.object(progress.os, "get_terminal_size", return_value=small):
+                self.assertFalse(progress.live_view_supported(terminal, {"TERM": "xterm"}))
+
+    def test_events_are_read_line_by_line_and_a_half_written_line_waits(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "events"
+            path.write_text('{"e": "play", "name": "A"}\nмусор\n[1]\n{"e": "task", "na', encoding="utf-8")
+            with open(path, encoding="utf-8") as handle:
+                self.assertEqual(progress.read_events(handle), [{"e": "play", "name": "A"}])
+                with open(path, "a", encoding="utf-8") as writer:
+                    writer.write('me": "B"}\n')
+                self.assertEqual(progress.read_events(handle), [{"e": "task", "name": "B"}])
+
+    def test_log_is_private_kept_in_memory_and_old_ones_are_removed(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = progress.log_directory({progress.ENV_LOG_DIR: str(Path(temporary) / "logs")})
+            self.assertEqual(directory, Path(temporary) / "logs")
+            if os.name == "posix":
+                self.assertEqual(directory.stat().st_mode & 0o777, 0o700)
+            for number in range(5):
+                (directory / f"deploy-2026010{number}-000000-aaaa.log").write_text("x", encoding="utf-8")
+            created = progress.new_log_file(directory)
+            names = sorted(item.name for item in directory.glob("deploy-*.log"))
+            self.assertEqual(len(names), progress.LOGS_KEPT)
+            self.assertIn(created.name, names)
+            self.assertNotIn("deploy-20260100-000000-aaaa.log", names)
+            if os.name == "posix":
+                self.assertEqual(created.stat().st_mode & 0o777, 0o600)
+        # Без переменной журнал root лежит в /run: в памяти, до перезагрузки.
+        source = (ROOT / "scripts" / "lib" / "deploy_progress.py").read_text(encoding="utf-8")
+        self.assertIn('Path("/run/kalimera-deploy")', source)
 
 
 class TimelineTests(unittest.TestCase):
@@ -618,62 +691,167 @@ class InstallerWiringTests(unittest.TestCase):
         self.assertEqual(deploy.DEPLOY_PROGRESS.cursor, 0)
         self.assertIsNone(deploy.DEPLOY_PROGRESS.current)
 
-    def tracked_run(self, kind: str, outcome: BaseException | None = None) -> tuple[str, dict[str, str]]:
-        """Что установщик записал в терминал за один шаг и с каким окружением его запустил."""
-        terminal = FakeTerminal()
-        with mock.patch.dict(os.environ, {"TERM": "xterm"}), \
-                mock.patch.object(deploy.sys, "stdout", terminal), \
-                mock.patch.object(deploy, "run", side_effect=outcome) as run:
-            os.environ.pop(progress.ENV_FOOTER, None)
-            if outcome is None:
-                deploy.run_playbook(["ansible-playbook"], kind)
-            else:
-                with self.assertRaises(type(outcome)):
-                    deploy.run_playbook(["ansible-playbook"], kind)
-        return terminal.data, run.call_args.kwargs["env"]
+    def screen_run(self, kind: str, code: int | None) -> tuple[mock.Mock, mock.Mock]:
+        """Шаг в терминале: экран хода возвращает code (None - экран не завёлся)."""
+        tracker = deploy.DEPLOY_PROGRESS
 
-    def test_line_stays_pinned_between_the_steps_and_is_released_after_the_last(self) -> None:
-        # Раньше терминал сбрасывался после каждого шага, и на смене шага (1 -> 2,
-        # 2 -> 3, 3 -> 4) строка пропадала, пока запускался следующий ansible-playbook.
+        def stage_run(_argv, stage_kind, _env, _stream):
+            # Настоящий run_stage начинает шаг сам, как только экран завёлся.
+            if code is not None:
+                tracker.begin(stage_kind)
+            return code
+
+        with mock.patch.object(progress, "live_view_supported", return_value=True), \
+                mock.patch.object(tracker, "run_stage", side_effect=stage_run) as stage, \
+                mock.patch.object(deploy, "run") as run:
+            deploy.run_playbook(["ansible-playbook"], kind)
+        return stage, run
+
+    def test_step_in_a_terminal_goes_through_the_screen(self) -> None:
         deploy.start_deploy_progress(list(deploy.RESUME_STAGES), self.state, self.hosts)
-        kinds = list(deploy.RESUME_STAGES)
-        for index, kind in enumerate(kinds):
-            written, env = self.tracked_run(kind)
-            last = index == len(kinds) - 1
-            with self.subTest(step=index + 1):
-                # Шаг оставляет строку следующему; последний снимает её сам.
-                self.assertEqual(env[progress.ENV_HOLD], "0" if last else "1")
-                # Каждый шаг после первого знает, что строка уже закреплена.
-                self.assertEqual(env[progress.ENV_HELD], "1" if index else "0")
-                self.assertEqual(written, progress.FOOTER_RESET if last else "")
-                self.assertIs(deploy.DEPLOY_PROGRESS.footer_held, not last)
+        stage, run = self.screen_run("apply:site.yml", 0)
+        run.assert_not_called()
+        self.assertEqual(stage.call_args.args[:2], (["ansible-playbook"], "apply:site.yml"))
+        self.assertEqual(deploy.DEPLOY_PROGRESS.cursor, 1)
 
-    def test_failed_or_interrupted_step_releases_the_line(self) -> None:
-        for outcome in (SystemExit("boom"), KeyboardInterrupt()):
-            deploy.start_deploy_progress(list(deploy.RESUME_STAGES), self.state, self.hosts)
-            self.assertEqual(self.tracked_run("apply:site.yml")[0], "")
-            with self.subTest(outcome=type(outcome).__name__):
-                written, _env = self.tracked_run("verify.yml", outcome)
-                self.assertEqual(written, progress.FOOTER_RESET)
-                self.assertIs(deploy.DEPLOY_PROGRESS.footer_held, False)
-                # Повтор шага после сбоя начинает закрепление заново.
-                self.assertEqual(self.tracked_run("verify.yml")[1][progress.ENV_HELD], "0")
-
-    def test_installer_releases_the_line_when_it_stops_between_the_steps(self) -> None:
+    def test_failed_step_stops_the_deploy_and_names_the_log(self) -> None:
         deploy.start_deploy_progress(list(deploy.RESUME_STAGES), self.state, self.hosts)
-        self.tracked_run("apply:site.yml")
+        deploy.DEPLOY_PROGRESS.log_path = Path("/run/kalimera-deploy/deploy-x.log")
+        with self.assertRaises(SystemExit) as raised:
+            self.screen_run("apply:site.yml", 2)
+        self.assertIn("deploy-x.log", str(raised.exception))
+        self.assertIn("секретные данные не показаны", str(raised.exception))
+        self.assertEqual(deploy.DEPLOY_PROGRESS.cursor, 0)
+
+    def test_screen_that_cannot_start_falls_back_to_the_plain_run(self) -> None:
+        deploy.start_deploy_progress(list(deploy.RESUME_STAGES), self.state, self.hosts)
+        _stage, run = self.screen_run("apply:site.yml", None)
+        self.assertEqual(run.call_args.kwargs["env"][progress.ENV_STAGE], "apply:site.yml")
+        self.assertEqual(deploy.DEPLOY_PROGRESS.cursor, 1)
+
+    def test_without_a_terminal_the_step_runs_as_before(self) -> None:
+        deploy.start_deploy_progress(list(deploy.RESUME_STAGES), self.state, self.hosts)
+        with mock.patch.object(deploy.DEPLOY_PROGRESS, "run_stage") as stage, mock.patch.object(deploy, "run") as run:
+            deploy.run_playbook(["ansible-playbook"], "apply:site.yml")
+        stage.assert_not_called()
+        run.assert_called_once()
+
+    def test_installer_gives_the_cursor_back_however_it_stops(self) -> None:
+        deploy.start_deploy_progress(list(deploy.RESUME_STAGES), self.state, self.hosts)
         for release in (deploy.release_progress_footer, deploy.finish_deploy_progress):
-            deploy.DEPLOY_PROGRESS.footer_held = True
             terminal = FakeTerminal()
-            with self.subTest(release=release.__name__), \
-                    mock.patch.dict(os.environ, {"TERM": "xterm"}), \
-                    mock.patch.object(deploy.sys, "stdout", terminal), \
-                    mock.patch("builtins.print"):
-                os.environ.pop(progress.ENV_FOOTER, None)
+            painter = progress.LivePainter(terminal)
+            painter.paint(["идёт шаг"])
+            tracker = deploy.DEPLOY_PROGRESS or progress.DeployProgress([], None, environment={})
+            deploy.DEPLOY_PROGRESS = tracker
+            tracker.painter = painter
+            with self.subTest(release=release.__name__), mock.patch("builtins.print"):
                 release()
-            self.assertEqual(terminal.data, progress.FOOTER_RESET)
+            self.assertTrue(Screen().feed(terminal.data).cursor_visible)
+            self.assertIsNone(tracker.painter)
         source = Path(deploy.__file__).read_text(encoding="utf-8")
         self.assertIn("atexit.register(release_progress_footer)", source)
+
+    def test_cleanup_after_the_steps_is_one_line_and_its_output_goes_to_the_log(self) -> None:
+        # Завершающая очистка печатала задачи Ansible прямо в терминал и уносила
+        # экран deploy вверх.
+        deploy.start_deploy_progress(list(deploy.RESUME_STAGES), self.state, self.hosts)
+        log = Path(self.tmp.name) / "deploy.log"
+        log.write_text("", encoding="utf-8")
+        deploy.DEPLOY_PROGRESS.log_path = log
+        for code, expected in ((0, r"^  ✓ завершение · \d+ с$"), (3, r"^  ! завершение: не выполнено$")):
+            terminal = FakeTerminal()
+            argv = [sys.executable, "-c", f"import sys, time; print('TASK [секрет экрана]'); time.sleep(0.4); sys.exit({code})"]
+            with self.subTest(code=code), \
+                    mock.patch.object(progress, "live_view_supported", return_value=True), \
+                    mock.patch.object(deploy, "color_output_enabled", return_value=False), \
+                    mock.patch.object(deploy.sys, "stdout", terminal):
+                self.assertTrue(deploy.run_quiet_step(argv, "завершение"))
+            screen = Screen().feed(terminal.data)
+            self.assertRegex(screen.lines[0], expected)
+            self.assertNotIn("TASK [", terminal.data)
+            self.assertIn("▶ завершение", terminal.data)
+            self.assertTrue(screen.cursor_visible)
+            if code:
+                self.assertIn(f"Журнал: {log}", screen.lines[1])
+        text = log.read_text(encoding="utf-8")
+        self.assertEqual(text.count("=== завершение ==="), 2)
+        self.assertEqual(text.count("TASK [секрет экрана]"), 2)
+        # Без терминала запуск остаётся прежним: его выполняет вызывающий.
+        self.assertFalse(deploy.run_quiet_step(["true"], "завершение"))
+        source = Path(deploy.__file__).read_text(encoding="utf-8")
+        self.assertIn('if not run_quiet_step(argv, "завершение: таймеры обновлений Ubuntu и отметки deploy"):', source)
+
+    def test_final_messages_are_one_box_at_the_bottom(self) -> None:
+        terminal = FakeTerminal()
+        report = deploy.FinalReport()
+        with mock.patch.object(deploy, "color_output_enabled", return_value=True), \
+                mock.patch.object(deploy.sys, "stdout", terminal):
+            report.begin()
+            print("Резервная копия контроллера сохранена: EXIT, FRONT.")
+            print("Deploy занял 14 мин. Шаги: настройка серверов 13 мин · проверка каскада 6 с.")
+            print()
+            print("sing-box 1.14.7 установлен и проверен; клиентские конфиги и профили не изменились.")
+            self.assertEqual(terminal.data, "")
+            with mock.patch.object(deploy, "color_output_enabled", return_value=False):
+                self.assertTrue(report.show("deploy завершён"))
+        lines = terminal.data.strip("\n").splitlines()
+        self.assertEqual((lines[0][0], lines[-1][0]), ("┌", "└"))
+        self.assertIn("│ OK  deploy завершён", lines[1])
+        text = "\n".join(lines)
+        for fragment in ("Резервная копия контроллера сохранена: EXIT, FRONT.", "Deploy занял 14 мин.",
+                         "sing-box 1.14.7 установлен и проверен"):
+            self.assertIn(fragment, text)
+        self.assertTrue(all(len(line) == len(lines[0]) for line in lines))
+        # Сбой копии состояния делает рамку жёлтой.
+        terminal = FakeTerminal()
+        with mock.patch.object(deploy, "color_output_enabled", return_value=True), \
+                mock.patch.object(deploy.sys, "stdout", terminal):
+            report.begin()
+            print("Резервная копия контроллера не обновлена: нет связи с EXIT")
+            with mock.patch.object(deploy, "color_output_enabled", return_value=False):
+                report.show("deploy завершён")
+        self.assertIn("│ WARN  deploy завершён", terminal.data)
+
+    def test_final_messages_are_printed_as_before_without_a_terminal(self) -> None:
+        report = deploy.FinalReport()
+        stream = FakeTerminal(tty=False)
+        with mock.patch.object(deploy.sys, "stdout", stream):
+            report.begin()
+            print("Deploy занял 14 мин.")
+            self.assertFalse(report.show("deploy завершён"))
+        self.assertEqual(stream.data, "Deploy занял 14 мин.\n")
+
+    def test_installer_that_stops_before_the_box_gives_the_output_back(self) -> None:
+        terminal = FakeTerminal()
+        report = deploy.FinalReport()
+        with mock.patch.object(deploy, "color_output_enabled", return_value=True), \
+                mock.patch.object(deploy.sys, "stdout", terminal):
+            report.begin()
+            print("Резервная копия контроллера сохранена: EXIT.")
+            report.restore()
+            self.assertIs(deploy.sys.stdout, terminal)
+            print("после")
+        self.assertEqual(terminal.data, "Резервная копия контроллера сохранена: EXIT.\nпосле\n")
+        self.assertFalse(report.show("deploy завершён"))
+
+    def test_box_is_the_last_thing_on_the_screen_after_the_summary(self) -> None:
+        terminal = FakeTerminal()
+        report = deploy.FinalReport()
+        with mock.patch.object(deploy, "color_output_enabled", return_value=True), \
+                mock.patch.object(deploy.sys, "stdout", terminal):
+            report.begin()
+            print("Deploy занял 14 мин.")
+            self.assertTrue(report.stop())
+            print("сводка конфигурации")
+            with mock.patch.object(deploy, "color_output_enabled", return_value=False):
+                self.assertTrue(report.emit("deploy завершён"))
+        self.assertTrue(terminal.data.startswith("сводка конфигурации\n"))
+        self.assertEqual(terminal.data.rstrip("\n").splitlines()[-1][0], "└")
+        self.assertIn("Deploy занял 14 мин.", terminal.data.split("┌", 1)[1])
+        source = Path(deploy.__file__).read_text(encoding="utf-8")
+        resume = source[source.index("DEPLOY_FINAL.stop()\n        show_deployment_summary(production)"):]
+        self.assertLess(resume.index("show_generated_account_passwords"), resume.index("DEPLOY_FINAL.emit("))
 
     def test_untracked_run_writes_nothing_to_the_terminal(self) -> None:
         deploy.DEPLOY_PROGRESS = None
@@ -795,149 +973,155 @@ class LabCase(unittest.TestCase):
 
 
 @unittest.skipUnless(shutil.which("ansible-playbook"), "нужен ansible-playbook")
-class PinnedLineTests(LabCase):
-    """Закреплённая строка в настоящем запуске: ansible-playbook в псевдотерминале.
+class LiveScreenTests(LabCase):
+    """Экран хода в настоящем запуске: установщик пишет в псевдотерминал.
 
-    Проверяется то, что уходит в терминал. Что из этого получается на экране,
-    проверено отдельно эмулятором терминала: строка стоит в последней строке, а
-    вывод прокручивается над ней.
+    Всё записанное в терминал проходит через эмулятор Screen: он ловит строки
+    шире терминала и курсор, ушедший выше начала экрана, и показывает, что
+    осталось на экране.
     """
 
-    ROWS, COLUMNS = 24, 110
+    ROWS, COLUMNS = 30, 110
 
-    def play_in_terminal(self, extra: list[str] | None = None, interrupt: bool = False,
-                         environment: dict[str, str] | None = None,
-                         tracker: progress.DeployProgress | None = None,
-                         kind: str = "apply:site.yml") -> tuple[int, str]:
-        tracker = tracker or progress.DeployProgress(
-            ["apply:site.yml"], self.profile, groups=["entry", "exit"], baseline_path=None, environment={}
+    def tracker(self, stages: list[str]) -> progress.DeployProgress:
+        return progress.DeployProgress(
+            stages, self.profile, groups=["entry", "exit"], baseline_path=None, environment={}
         )
-        base = {
-            **os.environ, "TERM": "xterm", "ANSIBLE_NOCOLOR": "1", "ANSIBLE_BECOME": "false",
-            "ANSIBLE_LOCALHOST_WARNING": "False", "ANSIBLE_RETRY_FILES_ENABLED": "False", **(environment or {}),
-        }
-        for name in (progress.ENV_SWITCH, progress.ENV_FOOTER, progress.ENV_INTERVAL, "NO_COLOR", "ANSIBLE_FORCE_COLOR"):
-            if name not in (environment or {}):
-                base.pop(name, None)
+
+    def step(self, tracker: progress.DeployProgress, kind: str, extra: list[str] | None = None,
+             rows: int | None = None) -> tuple[int, str]:
+        """Один шаг через run_stage; возвращает код и всё, что ушло в терминал."""
         master, slave = pty.openpty()
-        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", self.ROWS, self.COLUMNS, 0, 0))
-        process = subprocess.Popen(
-            ["ansible-playbook", "-i", str(self.dir / "hosts.yml"), str(self.dir / "lab.yml"), *(extra or [])],
-            stdin=subprocess.DEVNULL, stdout=slave, stderr=slave,
-            env=tracker.environment(base, kind), cwd=str(self.dir), close_fds=True,
-        )
-        os.close(slave)
-        data = bytearray()
-        deadline = time.monotonic() + 120
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", rows or self.ROWS, self.COLUMNS, 0, 0))
+        stream = os.fdopen(slave, "w", encoding="utf-8")
+        chunks: list[bytes] = []
+
+        def reader() -> None:
+            while True:
+                try:
+                    data = os.read(master, 65536)
+                except OSError:
+                    return
+                if not data:
+                    return
+                chunks.append(data)
+
+        thread = threading.Thread(target=reader, daemon=True)
+        thread.start()
+        base = {
+            **os.environ, "TERM": "xterm", "ANSIBLE_BECOME": "false", "ANSIBLE_LOCALHOST_WARNING": "False",
+            "ANSIBLE_RETRY_FILES_ENABLED": "False", progress.ENV_LOG_DIR: str(self.dir / "logs"),
+        }
+        for name in (progress.ENV_SWITCH, progress.ENV_FOOTER, progress.ENV_VIEW, progress.ENV_INTERVAL):
+            base.pop(name, None)
+        started = time.monotonic()
+        previous = os.getcwd()
+        os.chdir(self.dir)
         try:
-            while time.monotonic() < deadline:
-                ready, _, _ = select.select([master], [], [], 0.2)
-                if ready:
-                    try:
-                        chunk = os.read(master, 65536)
-                    except OSError:
-                        break
-                    if not chunk:
-                        break
-                    data.extend(chunk)
-                    # Прерывание - когда строка уже закреплена и идёт долгая задача.
-                    if interrupt and b"\x1b[24;1H" in data and "Долгая задача".encode() in data:
-                        process.send_signal(signal.SIGINT)
-                        interrupt = False
-                elif process.poll() is not None:
-                    break
-            else:
-                process.kill()
-                self.fail("ansible-playbook не завершился за две минуты")
+            code = tracker.run_stage(
+                ["ansible-playbook", "-i", "hosts.yml", "lab.yml", *(extra or [])], kind, base, stream
+            )
         finally:
-            process.wait()
-            os.close(master)
-        return process.returncode, data.decode("utf-8", "replace")
+            os.chdir(previous)
+        tracker.end(time.monotonic() - started, ok=code == 0)
+        stream.close()
+        thread.join(timeout=5)
+        os.close(master)
+        return code, b"".join(chunks).decode("utf-8", "replace")
 
-    def draws(self, text: str) -> list[str]:
-        return re.findall(r"\x1b7\x1b\[24;1H([^\x1b]*)\x1b\[K\x1b8", text)
-
-    def test_line_is_pinned_to_the_last_row_and_redrawn_every_second(self) -> None:
-        code, text = self.play_in_terminal()
-        self.assertEqual(code, 0, text[-2000:])
-        # Область прокрутки - все строки, кроме последней.
-        self.assertEqual(re.findall(r"\x1b\[1;(\d+)r", text), ["23"])
-        draws = self.draws(text)
-        self.assertGreaterEqual(len(draws), 4, text[-2000:])
-        for line in draws:
-            self.assertEqual(len(line), self.COLUMNS - 1)
-            self.assertRegex(line, r"^ +\d+% .*шаг 1 из 1: настройка серверов · прошло \d\d:\d\d · осталось ")
-        percents = [int(re.match(r" +(\d+)%", line).group(1)) for line in draws]
+    def test_step_is_drawn_in_place_and_leaves_one_line(self) -> None:
+        tracker = self.tracker(["apply:site.yml", "verify.yml"])
+        code, raw = self.step(tracker, "apply:site.yml")
+        self.assertEqual(code, 0, raw[-2000:])
+        # Ни области прокрутки, ни сохранения курсора, ни абсолютных координат.
+        self.assertNotRegex(raw, r"\x1b\[\d*;\d*r|\x1b7|\x1b8|\x1b\[\d+;\d+H")
+        screen = Screen(self.COLUMNS).feed(plain(raw))
+        self.assertRegex(screen.lines[0], r"^  ✓ шаг 1 из 2 · настройка серверов · \d+ с · без изменений$")
+        self.assertEqual(screen.lines[1:], [""])
+        self.assertTrue(screen.cursor_visible)
+        # Во время шага экран показывал шаги, задачу, серверы и растущий процент.
+        text = plain(raw)
+        for fragment in ("KalimeraWG · deploy", "шаг 1 из 2", "▶ 1  настройка серверов", "· 2  проверка каскада",
+                         "Первый play", "Долгая задача", "Сервер", "Полный журнал: "):
+            self.assertIn(fragment, text)
+        for host in ("a", "b", "c"):
+            self.assertRegex(text, rf"\n\x1b\[2K  {host} +\d+ +0 +\d+ +0")
+        percents = [int(value) for value in re.findall(r" +(\d+)% [█░]", text)]
+        self.assertGreaterEqual(len(percents), 4)
         self.assertEqual(percents, sorted(percents))
         self.assertGreater(percents[-1], percents[0])
-        # Долгая задача идёт 2,6 с: время в строке успевает смениться.
-        self.assertGreaterEqual(len({re.search(r"прошло (\d\d:\d\d)", line).group(1) for line in draws}), 3)
+        # Долгая задача идёт 2,6 с: время на экране успевает смениться.
+        self.assertGreaterEqual(len(set(re.findall(r"прошло (\d\d:\d\d)", text))), 3)
 
-    def test_stream_keeps_only_the_first_and_the_last_line(self) -> None:
-        # Закреплённая строка заменяет строки в потоке: там остаются начало и итог этапа.
-        code, text = self.play_in_terminal()
-        self.assertEqual(code, 0, text[-2000:])
-        self.assertEqual(len(re.findall(r"Выполнено \d+% · ", text)), 2)
+    def test_ansible_output_goes_to_the_log_not_to_the_terminal(self) -> None:
+        tracker = self.tracker(["apply:site.yml"])
+        code, raw = self.step(tracker, "apply:site.yml")
+        self.assertEqual(code, 0, raw[-2000:])
+        for fragment in ("TASK [", "PLAY RECAP", "ok: [a]", "Выполнено "):
+            self.assertNotIn(fragment, raw)
+        log = tracker.log_path.read_text(encoding="utf-8")
+        for fragment in ("=== шаг 1 из 1: настройка серверов ===", "TASK [Долгая задача]", "PLAY RECAP", "Выполнено "):
+            self.assertIn(fragment, log)
+        self.assertNotIn("\x1b[", log)
+        self.assertEqual(tracker.log_path.stat().st_mode & 0o777, 0o600)
+        # Файл событий нужен только на время шага.
+        self.assertEqual(list(tracker.log_path.parent.glob("*.events")), [])
+        # Журнал времени пишется как раньше.
+        self.assertIn("apply:site.yml", progress.load_profile(self.profile)["stages"])
 
-    def test_terminal_gets_its_whole_screen_back_at_the_end(self) -> None:
-        code, text = self.play_in_terminal()
-        self.assertEqual(code, 0, text[-2000:])
-        self.assertEqual(text.count(progress.FOOTER_RESET), 1)
-        self.assertGreater(text.index(progress.FOOTER_RESET), text.rindex("\x1b[24;1H"))
-        # Итоги Ansible печатаются ещё с закреплённой строкой, итог этапа - уже после неё.
-        self.assertLess(text.index("PLAY RECAP"), text.index(progress.FOOTER_RESET))
-        self.assertGreater(text.rindex("Выполнено "), text.index(progress.FOOTER_RESET))
-
-    def test_line_survives_the_change_of_step(self) -> None:
-        tracker = progress.DeployProgress(
-            ["apply:site.yml", "verify.yml"], self.profile, groups=["entry", "exit"],
-            baseline_path=None, environment={},
-        )
-        code, first = self.play_in_terminal(tracker=tracker, kind="apply:site.yml")
+    def test_next_step_starts_below_the_line_of_the_previous_one(self) -> None:
+        tracker = self.tracker(["apply:site.yml", "verify.yml"])
+        code, first = self.step(tracker, "apply:site.yml")
         self.assertEqual(code, 0, first[-2000:])
-        # Первый шаг не возвращает терминалу последнюю строку: в ней остаётся итог шага.
-        self.assertNotIn(progress.FOOTER_RESET, first)
-        self.assertGreater(first.rindex("\x1b[24;1H"), first.index("PLAY RECAP"))
-        self.assertRegex(self.draws(first)[-1], r"шаг 1 из 2: настройка серверов")
-        tracker.end(1.0)
-        self.assertTrue(tracker.footer_held)
-        code, second = self.play_in_terminal(tracker=tracker, kind="verify.yml")
+        code, second = self.step(tracker, "verify.yml")
         self.assertEqual(code, 0, second[-2000:])
-        # Второй шаг занимает уже закреплённую строку без перевода строки...
-        region = second.index("\x1b[1;23r")
-        self.assertEqual(second[region - 2:region + len("\x1b[1;23r") + 2], "\x1b7\x1b[1;23r\x1b8")
-        self.assertNotIn("\x1b[1A", second)
-        self.assertRegex(self.draws(second)[0], r"шаг 2 из 2: проверка каскада")
-        # ...и, как последний, снимает её.
-        self.assertEqual(second.count(progress.FOOTER_RESET), 1)
+        screen = Screen(self.COLUMNS).feed(plain(first + second))
+        self.assertRegex(screen.lines[0], r"^  ✓ шаг 1 из 2 · настройка серверов")
+        self.assertRegex(screen.lines[1], r"^  ✓ шаг 2 из 2 · проверка каскада")
+        self.assertEqual(screen.lines[2:], [""])
+        # Второй шаг показывал первый выполненным, с его временем, и общий процент не падал.
+        self.assertRegex(plain(second), r"✓ 1  настройка серверов +\d+ с")
+        first_percents = [int(value) for value in re.findall(r" +(\d+)% [█░]", plain(first))]
+        second_percents = [int(value) for value in re.findall(r" +(\d+)% [█░]", plain(second))]
+        self.assertGreaterEqual(second_percents[0], first_percents[-1])
+        # Журнал один на весь deploy.
+        self.assertEqual(len(list(tracker.log_path.parent.glob("deploy-*.log"))), 1)
+        self.assertIn("=== шаг 2 из 2: проверка каскада ===", tracker.log_path.read_text(encoding="utf-8"))
 
-    def test_failed_step_releases_the_line_even_when_more_steps_were_planned(self) -> None:
-        tracker = progress.DeployProgress(
-            ["apply:site.yml", "verify.yml"], self.profile, groups=["entry", "exit"],
-            baseline_path=None, environment={},
-        )
-        code, text = self.play_in_terminal(["-e", "final_command=false"], tracker=tracker)
+    def test_failed_step_names_the_server_the_task_and_the_log(self) -> None:
+        tracker = self.tracker(["apply:site.yml", "verify.yml"])
+        code, raw = self.step(tracker, "apply:site.yml", ["-e", "final_command=false"])
         self.assertNotEqual(code, 0)
-        self.assertEqual(text.count(progress.FOOTER_RESET), 1)
+        screen = Screen(self.COLUMNS).feed(plain(raw))
+        text = screen.text()
+        self.assertRegex(screen.lines[0], r"^  ✗ шаг 1 из 2 · настройка серверов · \d+ с$")
+        self.assertRegex(text, r"Сервер +[abc] · задача не выполнена")
+        self.assertRegex(text, r"Задача +Финальная задача")
+        # Отметка состояния: цветная точка в цветном терминале, знак - без цвета
+        # (в CI переменная TERM не задана).
+        self.assertRegex(text, r"Ошибка +[●✗] non-zero return code")
+        self.assertIn(str(tracker.log_path), text)
+        self.assertTrue(screen.cursor_visible)
+        self.assertEqual(tracker.cursor, 0)
 
-    def test_interrupted_run_does_not_leave_the_terminal_cut(self) -> None:
-        code, text = self.play_in_terminal(interrupt=True)
+    def test_run_that_cannot_start_shows_the_end_of_the_log(self) -> None:
+        tracker = self.tracker(["apply:site.yml"])
+        (self.dir / "lab.yml").unlink()
+        code, raw = self.step(tracker, "apply:site.yml")
         self.assertNotEqual(code, 0)
-        self.assertIn("\x1b[1;23r", text)
-        self.assertIn(progress.FOOTER_RESET, text)
-        self.assertGreater(text.rindex(progress.FOOTER_RESET), text.rindex("\x1b[24;1H"))
+        text = Screen(self.COLUMNS).feed(plain(raw)).text()
+        self.assertIn("✗ шаг 1 из 1 · настройка серверов", text)
+        self.assertRegex(text, r"Вывод +[●✗] .*lab\.yml")
+        self.assertNotIn("=== шаг", text)
 
-    def test_failed_run_also_frees_the_last_row(self) -> None:
-        code, text = self.play_in_terminal(["-e", "final_command=false"])
-        self.assertNotEqual(code, 0)
-        self.assertEqual(text.count(progress.FOOTER_RESET), 1)
-
-    def test_owner_can_keep_plain_lines_in_a_terminal(self) -> None:
-        code, text = self.play_in_terminal(environment={progress.ENV_FOOTER: "0", progress.ENV_INTERVAL: "1"})
-        self.assertEqual(code, 0, text[-2000:])
-        self.assertNotIn("\x1b[1;23r", text)
-        self.assertNotIn(progress.FOOTER_RESET, text)
-        self.assertGreaterEqual(len(re.findall(r"Выполнено \d+% · ", text)), 4)
+    def test_screen_fits_a_small_terminal(self) -> None:
+        tracker = self.tracker(["apply:site.yml", "verify.yml"])
+        code, raw = self.step(tracker, "apply:site.yml", rows=12)
+        self.assertEqual(code, 0, raw[-2000:])
+        # Эмулятор упал бы, если бы экран оказался выше терминала или строка шире.
+        screen = Screen(self.COLUMNS).feed(plain(raw))
+        self.assertRegex(screen.lines[0], r"^  ✓ шаг 1 из 2")
+        self.assertLess(max(int(count) for count in re.findall(r"\x1b\[(\d+)A", raw)), 12)
 
 
 @unittest.skipUnless(shutil.which("ansible-playbook"), "нужен ansible-playbook")
@@ -1017,6 +1201,59 @@ class RealAnsibleTests(LabCase):
         self.assertEqual(self.lines, [])
         self.assertFalse(self.profile.exists())
 
+    def test_plugin_reports_events_for_the_screen(self) -> None:
+        events_path = self.dir / "events"
+        events_path.write_text("", encoding="utf-8")
+        tracker = progress.DeployProgress(
+            ["apply:site.yml"], self.profile, groups=["entry", "exit"], baseline_path=None, environment={}
+        )
+        base = {
+            **os.environ, "ANSIBLE_NOCOLOR": "1", "ANSIBLE_BECOME": "false", "ANSIBLE_LOCALHOST_WARNING": "False",
+            "ANSIBLE_RETRY_FILES_ENABLED": "False", progress.ENV_EVENTS: str(events_path),
+        }
+        result = subprocess.run(
+            ["ansible-playbook", "-i", str(self.dir / "hosts.yml"), str(self.dir / "lab.yml"),
+             "-e", "final_command=false"],
+            env=tracker.environment(base, "apply:site.yml"), cwd=str(self.dir), capture_output=True, text=True, timeout=120,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        events = [json.loads(line) for line in events_path.read_text(encoding="utf-8").splitlines()]
+        kinds = [event["e"] for event in events]
+        self.assertEqual(kinds[0], "progress")
+        self.assertEqual(kinds[-1], "end")
+        self.assertTrue(events[-1]["failed"])
+        self.assertIn({"e": "play", "name": "Первый play"}, events)
+        self.assertIn({"e": "task", "name": "Долгая задача"}, events)
+        results = [event for event in events if event["e"] == "result"]
+        self.assertEqual({event["host"] for event in results}, {"a", "b", "c"})
+        self.assertIn("ok", {event["status"] for event in results})
+        failed = [event for event in results if event["status"] == "failed"]
+        self.assertEqual({event["task"] for event in failed}, {"Финальная задача"})
+        self.assertTrue(all(event["message"] == "non-zero return code" for event in failed))
+        # Процент идёт каждую секунду и во время одной долгой задачи.
+        long_task = kinds.index("task", kinds.index("task") + 1)
+        self.assertGreaterEqual(kinds[long_task:].count("progress"), 3)
+        percents = [event["percent"] for event in events if event["e"] == "progress"]
+        self.assertEqual(percents, sorted(percents))
+
+    def test_failure_text_never_shows_the_output_of_a_no_log_task(self) -> None:
+        spec = importlib.util.spec_from_file_location(
+            "kalimera_progress_plugin_text", progress.PLUGIN_DIR / "kalimera_progress.py"
+        )
+        plugin = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(plugin)
+        text = plugin.CallbackModule._failure_text
+        secret = mock.Mock(_result={"msg": "пароль hunter2"}, _task=mock.Mock(no_log=True))
+        self.assertNotIn("hunter2", text(secret))
+        censored = mock.Mock(_result={"censored": "hidden", "msg": "x"}, _task=mock.Mock(no_log=False))
+        self.assertIn("no_log", text(censored))
+        usual = mock.Mock(_result={"msg": "  первая\n  вторая  ", "stderr": "не это"}, _task=mock.Mock(no_log=False))
+        self.assertEqual(text(usual), "первая вторая")
+        listed = mock.Mock(_result={"msg": ["одно", "другое"]}, _task=mock.Mock(no_log=False))
+        self.assertEqual(text(listed), "одно; другое")
+        long = mock.Mock(_result={"stderr": "э" * 900}, _task=mock.Mock(no_log=False))
+        self.assertEqual(len(text(long)), 400)
+
     def test_plugin_without_the_installer_variables_does_nothing(self) -> None:
         env = {
             **os.environ, "ANSIBLE_NOCOLOR": "1", "ANSIBLE_BECOME": "false",
@@ -1087,7 +1324,8 @@ class DocumentationTests(unittest.TestCase):
 
     def test_docs_describe_the_lines_and_the_switch(self) -> None:
         text = (ROOT / "docs" / "interactive-deploy.md").read_text(encoding="utf-8")
-        for fragment in ("Выполнено 41%", "KALIMERA_PROGRESS=0", progress.PROFILE_NAME, "приблизительн"):
+        for fragment in ("Выполнено 41%", "KALIMERA_PROGRESS=0", "KALIMERA_DEPLOY_VIEW=plain",
+                         "/run/kalimera-deploy", progress.PROFILE_NAME, "приблизительн"):
             self.assertIn(fragment, text)
 
 

@@ -72,10 +72,10 @@ class AutoProfileTests(unittest.TestCase):
         profile = self.ns["auto_config"](RECORD, self.settings, [self.load(self.reserve_export)])
         tags = [item["tag"] for item in profile["outbounds"]]
         self.assertEqual(tags, ["kalimera-main", "kalimera-reserve-1", "direct", "block"])
-        addresses = [item["settings"]["vnext"][0]["address"] for item in profile["outbounds"][:2]]
+        addresses = [item["settings"]["address"] for item in profile["outbounds"][:2]]
         self.assertEqual(addresses, ["edge.example.invalid", "edge2.example.invalid"])
-        self.assertEqual(profile["outbounds"][0]["settings"]["vnext"][0]["users"][0]["id"], RECORD["id"])
-        self.assertEqual(profile["outbounds"][1]["settings"]["vnext"][0]["users"][0]["id"], str(uuid.UUID(int=4)))
+        self.assertEqual(profile["outbounds"][0]["settings"]["id"], RECORD["id"])
+        self.assertEqual(profile["outbounds"][1]["settings"]["id"], str(uuid.UUID(int=4)))
 
     def test_balancer_prefers_main_cascade(self) -> None:
         profile = self.ns["auto_config"](RECORD, self.settings, [self.load(self.reserve_export)])
@@ -131,7 +131,7 @@ class AutoProfileTests(unittest.TestCase):
         reserve = self.load(self.reserve_export, direct_only)
         profile = self.ns["auto_config"](RECORD, direct_only, [reserve])
         self.assertEqual([item["tag"] for item in profile["outbounds"][:2]], ["kalimera-main", "kalimera-reserve-1"])
-        self.assertEqual(profile["outbounds"][0]["settings"]["vnext"][0]["address"], "origin.example.invalid")
+        self.assertEqual(profile["outbounds"][0]["settings"]["address"], "origin.example.invalid")
 
     def test_reserve_from_same_front_is_rejected(self) -> None:
         own = self.ns["client_config"](RECORD, self.settings)
@@ -152,6 +152,35 @@ class AutoProfileTests(unittest.TestCase):
                 self.ns["load_reserve_outbound"](str(path), self.settings, "kalimera-reserve-1")
         self.assertIn("не JSON", message.getvalue())
         broken = json.loads(json.dumps(self.reserve_export))
+        del broken["outbounds"][0]["settings"]["id"]
+        self.assertIn("повреждён", self.rejected(broken))
+
+    def test_outbound_uses_flat_form_only(self) -> None:
+        # Вложенную settings.vnext[] Xray-core убирает: профиль с ней не запустится.
+        single = self.ns["client_config"](RECORD, self.settings)
+        profile = self.ns["auto_config"](RECORD, self.settings, [self.load(self.reserve_export)])
+        for outbound in [single["outbounds"][0], *profile["outbounds"][:2]]:
+            self.assertEqual(
+                sorted(outbound["settings"]), ["address", "encryption", "flow", "id", "port"]
+            )
+            self.assertEqual(outbound["settings"]["port"], 443)
+
+    def test_reserve_in_old_nested_form_is_converted(self) -> None:
+        # Резервный каскад ещё на прежнем выпуске и выдал профиль со вложенной записью.
+        old = json.loads(json.dumps(self.reserve_export))
+        flat = old["outbounds"][0]["settings"]
+        old["outbounds"][0]["settings"] = {
+            "vnext": [
+                {
+                    "address": flat["address"],
+                    "port": flat["port"],
+                    "users": [{"id": flat["id"], "encryption": flat["encryption"], "flow": ""}],
+                }
+            ]
+        }
+        reserve = self.load(old)
+        self.assertEqual(reserve["settings"], flat)
+        broken = json.loads(json.dumps(old))
         del broken["outbounds"][0]["settings"]["vnext"][0]["users"]
         self.assertIn("повреждён", self.rejected(broken))
 
@@ -170,7 +199,7 @@ class AutoProfileTests(unittest.TestCase):
             mangled = json.loads(json.dumps(self.reserve_export))
             stream = mangled["outbounds"][0]["streamSettings"]
             if field == "address":
-                mangled["outbounds"][0]["settings"]["vnext"][0]["address"] = link
+                mangled["outbounds"][0]["settings"]["address"] = link
             elif field == "serverName":
                 stream["tlsSettings"]["serverName"] = link
             else:
@@ -207,7 +236,7 @@ class AutoProfileTests(unittest.TestCase):
         tags = ["kalimera-main", "kalimera-reserve-1", "kalimera-reserve-2", "kalimera-reserve-3"]
         self.assertEqual([item["tag"] for item in profile["outbounds"][:4]], tags)
         self.assertEqual(
-            [item["settings"]["vnext"][0]["address"] for item in profile["outbounds"][1:4]],
+            [item["settings"]["address"] for item in profile["outbounds"][1:4]],
             ["edge-r1.example.invalid", "edge-r2.example.invalid", "edge-r3.example.invalid"],
         )
         self.assertEqual(profile["burstObservatory"]["subjectSelector"], tags)

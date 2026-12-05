@@ -14,6 +14,180 @@ import tempfile
 import uuid
 from pathlib import Path
 
+# >>> kalimera-ui: общий блок оформления вывода программ KalimeraWG.
+# Блок одинаков во всех Python-программах проекта, совпадение проверяет
+# tests/test_ui_style.py. Оформление (цвет, разделы, итоговая рамка) выводится
+# только в терминал; в файл, журнал и другим программам уходит текст без
+# управляющих символов. KALIMERA_REPORT_STYLE=fancy|plain нужен тестам. Блок
+# вставляется и в шаблоны Jinja, поэтому в нём нет двойных фигурных скобок.
+import os as _ui_os
+import shutil as _ui_shutil
+import sys as _ui_sys
+import textwrap as _ui_textwrap
+
+
+class KalimeraUi:
+    """Заголовок, разделы, строки «метка - значение», таблицы и итоговая рамка."""
+
+    RESET = "\033[0m"
+    TONES = {
+        "brand": "\033[1;35m",
+        "title": "\033[1;36m",
+        "strong": "\033[1;37m",
+        "muted": "\033[90m",
+        "OK": "\033[32m",
+        "WARN": "\033[33m",
+        "FAIL": "\033[31m",
+        "INFO": "\033[36m",
+        "UPD": "\033[36m",
+        "OFF": "\033[90m",
+        "REBOOT": "\033[35m",
+    }
+    FRAMES = {"OK": "\033[1;32m", "WARN": "\033[1;33m", "FAIL": "\033[1;31m", "INFO": "\033[1;36m"}
+    # Отметка состояния: в терминале цветная точка, без цвета - знак.
+    MARKS = {"OK": "✓", "WARN": "!", "FAIL": "✗", "INFO": "·", "UPD": "↑", "OFF": "○", "REBOOT": "!"}
+
+    def __init__(self, stream=None, fancy=None, width=None):
+        self.stream = stream if stream is not None else _ui_sys.stdout
+        if fancy is None:
+            style = _ui_os.environ.get("KALIMERA_REPORT_STYLE", "auto")
+            if style in ("fancy", "plain"):
+                fancy = style == "fancy"
+            else:
+                try:
+                    terminal = self.stream.isatty()
+                except (AttributeError, ValueError):
+                    terminal = False
+                fancy = (
+                    terminal
+                    and not _ui_os.environ.get("NO_COLOR")
+                    and _ui_os.environ.get("TERM", "dumb") != "dumb"
+                )
+        self.fancy = bool(fancy)
+        if width is None:
+            width = _ui_shutil.get_terminal_size((100, 24)).columns - 1
+        self.width = max(48, min(100, int(width)))
+
+    def paint(self, text, tone):
+        code = self.TONES.get(tone, "") if self.fancy else ""
+        return f"{code}{text}{self.RESET}" if code else str(text)
+
+    @staticmethod
+    def fit(text, width):
+        """Обрезать строку до ширины: длинное значение не должно ломать вёрстку."""
+        text = str(text)
+        if width <= 0:
+            return ""
+        return text if len(text) <= width else text[: max(0, width - 1)] + "…"
+
+    def mark(self, status):
+        if status not in self.MARKS:
+            return ""
+        if not self.fancy:
+            return self.MARKS[status]
+        sign = "○" if status == "OFF" else "↑" if status == "UPD" else "●"
+        return self.paint(sign, status)
+
+    def header(self, title, right=""):
+        """Первая строка программы: название проекта, что показано и где."""
+        title = self.fit(title, self.width - 13)
+        gap = self.width - 13 - len(title) - len(right)
+        line = self.paint("KalimeraWG", "brand") + self.paint(" · ", "muted") + self.paint(title, "strong")
+        if right and gap >= 2:
+            line += " " * gap + self.paint(right, "muted")
+        return [line, self.paint("━" * self.width, "muted")]
+
+    def section(self, title, note="", tone="muted"):
+        """Заголовок раздела: пустая строка, название и линия до правого края."""
+        title = self.fit(title, self.width - 5)
+        note = self.fit(note, max(0, self.width - len(title) - 8))
+        tail = f" {note}" if note else ""
+        fill = max(2, self.width - len(title) - len(tail) - 3)
+        line = self.paint("▌ ", "brand") + self.paint(title, "title") + " " + self.paint("─" * fill, "muted")
+        if note:
+            line += " " + self.paint(note, tone)
+        return ["", line]
+
+    def rows(self, items, label_width=None):
+        """Строки «метка - значение». items: (метка, значение[, состояние])."""
+        items = [(tuple(item) + ("", ""))[:3] for item in items]
+        if label_width is None:
+            label_width = min(24, max((len(str(item[0])) for item in items), default=0))
+        lines = []
+        for label, value, status in items:
+            sign = self.mark(status)
+            lead = 2 if sign else 0
+            width = max(16, self.width - label_width - 4 - lead)
+            chunks = _ui_textwrap.wrap(str(value), width=width, break_on_hyphens=False) or [""]
+            for index, chunk in enumerate(chunks):
+                name = self.fit(label, label_width) if index == 0 else ""
+                prefix = (sign + " ") if sign and index == 0 else " " * lead
+                text = self.paint(chunk, status) if status in ("WARN", "FAIL", "REBOOT", "OFF") else chunk
+                lines.append("  " + self.paint(name.ljust(label_width), "muted") + "  " + prefix + text)
+        return lines
+
+    def table(self, headers, rows):
+        """Таблица без рамок. Ячейка - текст или пара (текст, состояние)."""
+        cells = [[cell if isinstance(cell, tuple) else (cell, "") for cell in row] for row in rows]
+        widths = [len(str(head)) for head in headers]
+        for row in cells:
+            for index, (text, _status) in enumerate(row):
+                widths[index] = max(widths[index], len(str(text)))
+        over = sum(widths) + 2 * (len(widths) - 1) + 2 - self.width
+        while over > 0 and max(widths) > 6:
+            # Ужимается самый широкий столбец: остальные остаются читаемыми.
+            index = widths.index(max(widths))
+            cut = min(over, widths[index] - 6)
+            widths[index] -= cut
+            over -= cut
+        head = "  ".join(self.fit(head, size).ljust(size) for head, size in zip(headers, widths))
+        lines = ["  " + self.paint(head.rstrip(), "muted")]
+        for row in cells:
+            parts = []
+            for (text, status), size in zip(row, widths):
+                shown = self.fit(text, size).ljust(size)
+                parts.append(self.paint(shown, status) if status else shown)
+            lines.append("  " + "  ".join(parts))
+        return lines
+
+    def box(self, status, title, lines=()):
+        """Итоговая рамка цветом состояния. Строка None - разделитель."""
+        code = self.FRAMES.get(status, self.FRAMES["INFO"]) if self.fancy else ""
+        reset = self.RESET if code else ""
+        inner = self.width - 4
+        rule = "─" * (self.width - 2)
+        result = [f"{code}┌{rule}┐{reset}"]
+        for chunk in _ui_textwrap.wrap(f"{status}  {title}", width=inner) or [""]:
+            result.append(f"{code}│ {chunk.ljust(inner)} │{reset}")
+        if lines:
+            result.append(f"{code}├{rule}┤{reset}")
+        for line in lines:
+            if line is None:
+                result.append(f"{code}├{rule}┤{reset}")
+                continue
+            text, tone = line if isinstance(line, tuple) else (line, "")
+            indent = " " * (len(text) - len(text.lstrip(" ")))
+            chunks = _ui_textwrap.wrap(
+                text, width=inner, subsequent_indent=indent + "  ", break_on_hyphens=False
+            ) or [""]
+            for chunk in chunks:
+                body = self.paint(chunk.ljust(inner), tone) if tone else chunk.ljust(inner)
+                result.append(f"{code}│{reset} {body} {code}│{reset}")
+        result.append(f"{code}└{rule}┘{reset}")
+        return result
+
+    def bar(self, percent, width):
+        filled = max(0, min(width, int(round(percent * width / 100))))
+        return self.paint("█" * filled, "brand") + self.paint("░" * (width - filled), "muted")
+
+    def hint(self, text):
+        return ["  " + self.paint("→ " + str(text), "muted")]
+
+    def out(self, lines):
+        for line in lines:
+            print(line, file=self.stream)
+# <<< kalimera-ui
+
 BASE_CONFIG = Path({{ front_xray_base_config_path | to_json }})
 ACTIVE_CONFIG = Path({{ front_xray_config_path | to_json }})
 USERS_FILE = Path({{ front_vless_users_path | to_json }})
@@ -206,23 +380,17 @@ def proxy_outbound(record: dict, settings: dict, mode: str, tag: str) -> dict:
     encryption = settings.get("encryption", "none")
     xhttp_settings = copy.deepcopy(xhttp)
     xhttp_settings["host"] = domain
+    # Плоская запись выхода: вложенную settings.vnext[] Xray-core убирает
+    # (XTLS/Xray-core PR #7505), плоскую принимает с v25.9.11.
     return {
         "tag": tag,
         "protocol": "vless",
         "settings": {
-            "vnext": [
-                {
-                    "address": domain,
-                    "port": 443,
-                    "users": [
-                        {
-                            "id": record["id"],
-                            "encryption": encryption,
-                            "flow": "",
-                        }
-                    ],
-                }
-            ]
+            "address": domain,
+            "port": 443,
+            "id": record["id"],
+            "encryption": encryption,
+            "flow": "",
         },
         "streamSettings": {
             "network": "xhttp",
@@ -384,6 +552,27 @@ def reserve_costs(count: int) -> list:
     ]
 
 
+def list_screen(ui: KalimeraUi, users: list, settings: dict) -> list:
+    """vless-user list для терминала: таблица пользователей и итог внизу."""
+    domains = settings.get("domains", {})
+    domains = domains if isinstance(domains, dict) else {}
+    words = {"direct": "напрямую", "cdn": "через CDN"}
+    out = ui.header("пользователи VLESS", "FRONT") + ui.section("ПОЛЬЗОВАТЕЛИ")
+    if users:
+        out += ui.table(
+            ["Имя", "Режим", "Адрес входа"],
+            [
+                [record["name"], words.get(record["mode"], record["mode"]), domains.get(record["mode"], "-")]
+                for record in users
+            ],
+        )
+    else:
+        out += ["  " + ui.paint("пользователей нет", "muted")]
+    hints = ["профиль для импорта: vless-user export ИМЯ", "новый пользователь: vless-user create ИМЯ [direct|cdn]"]
+    status = "OK" if users else "WARN"
+    return out + [""] + ui.box(status, f"vless-user: пользователей {len(users)}", hints)
+
+
 def load_reserves(sources: list, settings: dict) -> list:
     if len(sources) > AUTO_MAX_RESERVES:
         fail(
@@ -398,7 +587,7 @@ def load_reserves(sources: list, settings: dict) -> list:
         load_reserve_outbound(source, settings, reserve_tag(position))
         for position, source in enumerate(sources, 1)
     ]
-    addresses = [item["settings"]["vnext"][0]["address"] for item in reserves]
+    addresses = [item["settings"]["address"] for item in reserves]
     if len(set(addresses)) != len(addresses):
         fail("Один и тот же каскад указан резервом дважды", 2)
     return reserves
@@ -442,9 +631,21 @@ def load_reserve_outbound(source: str, settings: dict, tag: str) -> dict:
             2,
         )
     try:
-        vnext = reserve["settings"]["vnext"][0]
-        address = vnext["address"]
-        uuid.UUID(str(vnext["users"][0]["id"]))
+        flat = reserve["settings"]
+        if "vnext" in flat:
+            # Профиль выдан выпуском KalimeraWG со вложенной записью выхода. В общий
+            # профиль он идёт уже в плоской: вложенную новые Xray-core не принимают.
+            vnext = flat["vnext"][0]
+            user = vnext["users"][0]
+            flat = {
+                "address": vnext["address"],
+                "port": vnext["port"],
+                "id": user["id"],
+                "encryption": user.get("encryption", "none"),
+                "flow": user.get("flow", ""),
+            }
+        address = flat["address"]
+        uuid.UUID(str(flat["id"]))
         stream = reserve["streamSettings"]
     except (KeyError, IndexError, TypeError, ValueError):
         fail("Профиль резерва повреждён: нет адреса, UUID или streamSettings", 2)
@@ -482,6 +683,7 @@ def load_reserve_outbound(source: str, settings: dict, tag: str) -> dict:
             2,
         )
     reserve = copy.deepcopy(reserve)
+    reserve["settings"] = copy.deepcopy(flat)
     reserve["tag"] = tag
     return reserve
 
@@ -637,8 +839,14 @@ def main() -> int:
         users = validate_state(state, settings)
 
         if args.command == "list":
-            for record in users:
-                print(f"{record['name']}\t{record['mode']}")
+            ui = KalimeraUi()
+            # Таблица и итог - только в терминале; другим программам (deploy,
+            # проверки) идёт прежняя строка «имя<TAB>режим».
+            if ui.fancy:
+                ui.out(list_screen(ui, users, settings))
+            else:
+                for record in users:
+                    print(f"{record['name']}\t{record['mode']}")
             return 0
         if args.command == "backup":
             print(json.dumps({"schema": 1, "users": users}, ensure_ascii=False))

@@ -89,6 +89,41 @@
     - security_liveness_enabled | default(true) | bool
     - not (awg3_transit_enabled | default(false) | bool)
 
+# Обратная проверка (docs/reverse-probe.md): на портах запроса и подтверждения
+# ENTRY отвечает отказом адресам EXIT. Порт не может совпадать с портом, на
+# который EXIT обращается к ENTRY по делу: правило отказа стоит раньше правил
+# UFW и перекрыло бы его.
+- name: "Проверка параметров обратной проверки на ENTRY"
+  ansible.builtin.assert:
+    quiet: true
+    that:
+      - exit_reverse_probe_entry_chain | default('KALIMERA-REVERSE') is match('^[A-Za-z0-9_-]{1,28}$')
+      - >-
+        (exit_reverse_probe_entry_chain | default('KALIMERA-REVERSE'))
+        != (transit_tls_entry_chain | default('KALIMERA-TRANSIT'))
+      - exit_reverse_probe_port | default(4436) | int >= 1024
+      - exit_reverse_probe_port | default(4436) | int <= 65535
+      - exit_reverse_probe_confirm_port | default(4437) | int >= 1024
+      - exit_reverse_probe_confirm_port | default(4437) | int <= 65535
+      - >-
+        (exit_reverse_probe_port | default(4436) | int)
+        != (exit_reverse_probe_confirm_port | default(4437) | int)
+      - >-
+        [exit_reverse_probe_port | default(4436) | int,
+         exit_reverse_probe_confirm_port | default(4437) | int]
+        | intersect([ssh_listen_port | default(22) | int, ansible_port | default(22) | int,
+                     security_liveness_port | default(4434) | int,
+                     security_interserver_listen_port | default(0) | int])
+        | length == 0
+    fail_msg: >-
+      Параметры обратной проверки заданы неверно. exit_reverse_probe_port и
+      exit_reverse_probe_confirm_port - разные порты от 1024 до 65535, не порт
+      SSH, не порт проверки адреса сервера и не порт туннеля ENTRY-EXIT.
+      Выключить функцию: kalimera-deploy --resume --disable-reverse-probe.
+  when:
+    - entry_standby_exit_enabled | default(false) | bool
+    - exit_reverse_probe_enabled | default(false) | bool
+
 # conntrack забывает соединения прежнего туннеля при переключении. Без него
 # открытые соединения клиентов висели бы до тайм-аута вместо быстрого обрыва.
 - name: "Установка conntrack для переключателя путей EXIT"
@@ -195,6 +230,27 @@
     - not (entry_standby_exit_enabled | default(false) | bool)
     - entry_exit_path_stale_timer.stat.exists
 
+# Обратная проверка выключена или снят сам переключатель: цепочку, которой он
+# считал запросы EXIT, переключатель удаляет сам при первой же проверке. Здесь -
+# на случай, если она всё же осталась, например вместе с потерянным состоянием
+# переключателя. Без цепочки межсетевой экран ENTRY такой же, как до включения.
+- name: "Удаление цепочки выключенной обратной проверки на ENTRY"
+  ansible.builtin.shell: |
+    set -u
+    chain={{ exit_reverse_probe_entry_chain | default('KALIMERA-REVERSE') | quote }}
+    iptables -w 10 -S "$chain" >/dev/null 2>&1 || exit 0
+    while iptables -w 10 -D INPUT -j "$chain" 2>/dev/null; do :; done
+    iptables -w 10 -F "$chain" 2>/dev/null || true
+    iptables -w 10 -X "$chain" 2>/dev/null || true
+    echo removed
+  args:
+    executable: /bin/bash
+  register: entry_exit_path_reverse_chain
+  changed_when: "'removed' in entry_exit_path_reverse_chain.stdout"
+  when: >-
+    not (entry_standby_exit_enabled | default(false) | bool)
+    or not (exit_reverse_probe_enabled | default(false) | bool)
+
 - name: "Удаление файлов отключённого переключателя путей EXIT"
   ansible.builtin.file:
     path: "{{ item }}"
@@ -210,5 +266,8 @@
     # резервный сервер заменяют отключением и повторным подключением - как раз
     # после отказа, запись о котором иначе пропала бы.
     - "{{ entry_exit_path_mode_file }}"
+    # И предпочитаемый путь (exit-path prefer): без резервного EXIT выбирать не
+    # из чего, а вновь подключённый сервер начинает резервом, как при установке.
+    - "{{ entry_exit_path_mode_file | dirname }}/prefer"
   notify: Перечитать модули systemd для переключателя путей EXIT
   when: not (entry_standby_exit_enabled | default(false) | bool)

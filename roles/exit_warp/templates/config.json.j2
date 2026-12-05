@@ -1,0 +1,57 @@
+{#
+  Настройки сторожа WARP. Секретов здесь нет: ключи лежат в профиле WARP и в
+  настройках usque.
+  Подпись сервера появляется, только когда EXIT в каскаде два: по ней сообщения
+  основного и резервного отличаются друг от друга.
+#}
+{% set exits = (groups | default({})).get('exit', []) %}
+{% set server_label = '' if exits | length < 2
+   else ('основной EXIT' if (inventory_hostname | default('')) == exits[0] else 'резервный EXIT') %}
+{% set targets = [] %}
+{% for target in exit_warp_probe_targets %}
+{% set _ = targets.append([target[0] | string, target[1] | int]) %}
+{% endfor %}
+{{ {
+  'node': 'EXIT',
+  'server_label': server_label,
+  'interface': exit_warp_interface,
+  'table': exit_warp_table | int,
+  'rule_priority': exit_warp_rule_priority | int,
+  'listen_port': exit_warp_listen_port | int,
+  'profile_path': exit_warp_profile_path,
+  'transit_interface': exit_awg_interface,
+  'transit_subnet': exit_awg_subnet,
+  'peer_address': awg3_peer_tunnel_address | default(''),
+  'resolver_user': (exit_warp_resolver_user
+                    if (entry_dns_default_via_exit | default(false) | bool) else ''),
+  'mtu': exit_warp_mtu | int,
+  'mss': exit_warp_mss | int,
+  'keepalive': exit_warp_keepalive | int,
+  'handshake_max_age': exit_warp_handshake_max_age_seconds | int,
+  'trace_hosts': exit_warp_trace_hosts,
+  'trace_interval': exit_warp_trace_interval_seconds | int,
+  'probe_targets': targets,
+  'probe_quorum': exit_warp_probe_quorum | int,
+  'probe_timeout': exit_warp_probe_timeout_seconds | int,
+  'fail_threshold': exit_warp_fail_threshold | int,
+  'recover_seconds': exit_warp_recover_seconds | int,
+  'recover_max_seconds': exit_warp_recover_max_seconds | int,
+  'start_seconds': exit_warp_start_seconds | int,
+  'endpoint_ports': exit_warp_endpoint_ports,
+  'endpoint_addresses': exit_warp_endpoint_addresses,
+  'endpoint_rotate_ticks': exit_warp_endpoint_rotate_ticks | int,
+  'state_dir': exit_warp_state_dir,
+  'data_dir': exit_warp_data_dir,
+  'masque': {
+    'enabled': exit_warp_masque_enabled | bool,
+    'binary': exit_warp_masque_path,
+    'config': exit_warp_masque_config_path,
+    'unit': exit_warp_masque_service_name,
+    'unit_dir': '/etc/systemd/system',
+    'port': exit_warp_masque_port | int,
+    'give_up_seconds': exit_warp_masque_give_up_seconds | int,
+    'retry_wireguard_seconds': exit_warp_masque_retry_wireguard_seconds | int
+  },
+  'notify_command': ([awg_telegram_monitor_path | default('/usr/local/sbin/awg-telegram-monitor'), '--notify']
+                     if (awg_telegram_monitor_enabled | default(false) | bool) else [])
+} | to_nice_json(ensure_ascii=False) }}

@@ -644,7 +644,7 @@ class StatusPanelTests(unittest.TestCase):
         # DoH показывается только когда через прокси идёт весь российский трафик.
         self.assertIn(
             'if CONFIG["proxy_configured"] and not CONFIG["proxy_selected"]:\n'
-            '            ru_dns = f"{doh_note}: {current_doh()}"',
+            '        ru_dns = f"{doh_note}: {current_doh()}"',
             text,
         )
 

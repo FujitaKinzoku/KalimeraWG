@@ -1136,22 +1136,24 @@ class InstallerColdTests(InstallerCase):
         self.assertIn("нет · действует вместе с резервным EXIT", source)
 
     def test_clean_install_has_the_mode_without_a_question(self) -> None:
-        with mock.patch.object(deploy, "prompt_bool", side_effect=[True, False, True]) as asked, \
+        with mock.patch.object(deploy, "prompt_bool", side_effect=[True, False, True, False, False]) as asked, \
                 mock.patch.object(deploy, "ask_install_standby_exit", return_value=object()), \
                 mock.patch.object(deploy, "ui_panel"), mock.patch("builtins.print"):
             result = deploy.ask_install_resilience("exit.invalid", {22}, set(), True)
         self.assertTrue(result.cold_standby)
-        self.assertIn("холодный резерв", asked.call_args_list[-1].args[0])
+        # Последние вопросы мастера - обратная проверка и выход через WARP, перед
+        # ними - общий о функциях.
+        self.assertIn("холодный резерв", asked.call_args_list[-3].args[0])
 
     def test_clean_install_writes_only_a_refusal(self) -> None:
         # Отказаться можно в подробных вопросах мастера.
-        answers = [True, False, False, True, True, True, False]
+        answers = [True, False, False, True, True, True, False, False, False]
         with mock.patch.object(deploy, "prompt_bool", side_effect=answers) as asked, \
                 mock.patch.object(deploy, "ask_install_standby_exit", return_value=object()), \
                 mock.patch.object(deploy, "ui_panel"), mock.patch("builtins.print"):
             result = deploy.ask_install_resilience("exit.invalid", {22}, set(), True)
         self.assertFalse(result.cold_standby)
-        self.assertTrue(asked.call_args_list[-1].args[0].startswith("Холодный резерв"))
+        self.assertTrue(asked.call_args_list[-3].args[0].startswith("Холодный резерв"))
         self.enable()
         calls: list[bool] = []
         with mock.patch.object(deploy, "enable_standby_exit"), \

@@ -1,0 +1,10 @@
+[Unit]
+Description=KalimeraWG: проверка выхода через WARP
+
+[Timer]
+OnBootSec=30s
+OnUnitActiveSec={{ exit_warp_interval }}
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target

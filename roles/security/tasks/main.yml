@@ -1072,6 +1072,50 @@
     comment: Маршрутизация AmneziaWG
   when: awg_node_role == 'exit'
 
+# Выход через WARP (roles/exit_warp, docs/exit-warp.md): пересылка из туннеля в
+# интерфейс WARP. Правило стоит здесь, а не в роли exit_warp: отпечаток
+# управляемой политики UFW фиксируется в конце этой роли, и правило, добавленное
+# позже, делало бы строгую проверку UFW постоянно устаревшей. Запреты пересылки
+# из туннеля в metadata и частные сети хостера ниже заданы без исходящего
+# интерфейса и действуют и на этом пути.
+- name: "Разрешение пересылки из туннеля в интерфейс WARP на EXIT"
+  community.general.ufw:
+    rule: allow
+    route: true
+    interface_in: "{{ exit_awg_interface }}"
+    interface_out: "{{ exit_warp_interface | default('kwarp') }}"
+    from_ip: "{{ exit_awg_subnet }}"
+    comment: Выход через WARP
+  when:
+    - awg_node_role == 'exit'
+    - exit_warp_enabled | default(false) | bool
+
+# Правило ниже снимается раньше, чем роль exit_warp убирает сторожа. До этого
+# трафик клиентов ещё направлен в интерфейс WARP и без правила был бы отброшен.
+# Команда off сразу возвращает его на прямой выход, и сторож не направит его в
+# WARP снова, пока роль exit_warp его не снимет. Если сторожа на сервере нет,
+# задача пропускается.
+- name: "Перевод трафика EXIT на прямой выход перед снятием правила WARP"
+  ansible.builtin.command:
+    argv: ["{{ exit_warp_script_path | default('/usr/local/sbin/kalimera-exit-warp') }}", "off"]
+    removes: "{{ exit_warp_script_path | default('/usr/local/sbin/kalimera-exit-warp') }}"
+  failed_when: false
+  when:
+    - awg_node_role == 'exit'
+    - not (exit_warp_enabled | default(false) | bool)
+
+- name: "Удаление правила пересылки в интерфейс WARP при выключении"
+  community.general.ufw:
+    rule: allow
+    route: true
+    interface_in: "{{ exit_awg_interface }}"
+    interface_out: "{{ exit_warp_interface | default('kwarp') }}"
+    from_ip: "{{ exit_awg_subnet }}"
+    delete: true
+  when:
+    - awg_node_role == 'exit'
+    - not (exit_warp_enabled | default(false) | bool)
+
 - name: "Разрешение: безопасность - этап 10"
   community.general.ufw:
     rule: allow

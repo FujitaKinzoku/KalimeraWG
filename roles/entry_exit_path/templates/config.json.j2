@@ -42,10 +42,28 @@
 {# Без правила на EXIT проверять нечего: оба выключателя действуют вместе. #}
 {% set diagnosis = (entry_exit_path_diagnosis_enabled | default(true) | bool)
                    and (security_liveness_enabled | default(true) | bool) %}
+{#
+  Обратная проверка (roles/exit_reverse_probe): EXIT, который перестал слышать
+  ENTRY, отправляет на его адрес запросы; переключатель считает их правилами
+  межсетевого экрана. Ему нужны адреса обоих серверов, даже когда причина отказа
+  не определяется. Сроки - те же, что у программы на EXIT.
+#}
+{% set reverse = exit_reverse_probe_enabled | default(false) | bool %}
+{% set reverse_fast = exit_reverse_probe_fast_interval_seconds | default([30, 60]) %}
+{% set reverse_slow = exit_reverse_probe_slow_interval_seconds | default([180, 540]) %}
+{% set reverse_extra = {'reverse_probe': {
+  'chain': exit_reverse_probe_entry_chain | default('KALIMERA-REVERSE'),
+  'port': exit_reverse_probe_port | default(4436) | int,
+  'confirm_port': exit_reverse_probe_confirm_port | default(4437) | int,
+  'quiet_seconds': exit_reverse_probe_quiet_seconds | default(90) | int,
+  'fast_interval_seconds': [reverse_fast[0] | int, reverse_fast[1] | int],
+  'slow_interval_seconds': [reverse_slow[0] | int, reverse_slow[1] | int],
+  'tick_seconds': (exit_reverse_probe_interval | default('30s') | string | replace('s', '')) | int
+}} if reverse else {} %}
 {% set primary_address = {'server_address': security_interserver_peer_ipv4}
-   if (diagnosis and (security_interserver_peer_ipv4 | default('') | length > 0)) else {} %}
+   if ((diagnosis or reverse) and (security_interserver_peer_ipv4 | default('') | length > 0)) else {} %}
 {% set standby_address = {'server_address': entry_standby_exit_public_ipv4}
-   if (diagnosis and (entry_standby_exit_public_ipv4 | default('') | length > 0)) else {} %}
+   if ((diagnosis or reverse) and (entry_standby_exit_public_ipv4 | default('') | length > 0)) else {} %}
 {% set diagnosis_extra = {
   'liveness_port': security_liveness_port | default(4434) | int,
   'diagnosis_after_seconds': entry_exit_path_diagnosis_after_seconds | default(120) | int,
@@ -133,4 +151,4 @@
   'dns_both_exits': entry_dns_via_exit_both | default(true) | bool,
   'notify_command': ([awg_telegram_monitor_path | default('/usr/local/sbin/awg-telegram-monitor'), '--notify']
                      if (awg_telegram_monitor_enabled | default(false) | bool) else [])
-}, **dict(dict(dict(transport_extra, **loss_extra), **failure_extra), **cold_extra)) | to_nice_json(ensure_ascii=False) }}
+}, **dict(dict(dict(dict(transport_extra, **loss_extra), **failure_extra), **cold_extra), **reverse_extra)) | to_nice_json(ensure_ascii=False) }}

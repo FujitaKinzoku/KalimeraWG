@@ -1,0 +1,4 @@
+---
+- name: Перечитать модули systemd обратной проверки
+  ansible.builtin.systemd_service:
+    daemon_reload: true

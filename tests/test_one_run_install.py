@@ -37,7 +37,9 @@ ADDRESSES = {
     "lm-9vu8g1.example.com": "203.0.113.7",
 }
 # Раздел устойчивости, все ответы по умолчанию: резервный EXIT, запасной
-# транспорт на 443 и функции без вопросов.
+# транспорт на 443 и функции без вопросов. Два последних ответа - обратная
+# проверка (измерение, по умолчанию «нет») и выход через WARP: по умолчанию
+# «нет», он принимает условия сторонней службы.
 EVERYTHING = [
     "",
     "standby.invalid",
@@ -49,8 +51,10 @@ EVERYTHING = [
     "st-4k7m2x.example.com",
     "lm-9vu8g1.example.com",
     "",
+    "",
+    "",
 ]
-NOTHING = ["n", "n", "n", "n"]
+NOTHING = ["n", "n", "n", "n", "n"]
 CLEAN_ROUTE = {"count": 100, "clean": 100, "slow": 0, "failed": 0, "rtt_ms": 90}
 
 
@@ -394,7 +398,7 @@ class PartialChoiceTests(WizardCase):
 
     def test_without_a_second_server_the_rest_is_still_enabled(self) -> None:
         # Второго сервера нет: маскировка и DNS через EXIT включаются одним ответом.
-        self.install(["n", ""])
+        self.install(["n", "", ""])
         self.assertEqual(list(self.exit_hosts()), ["exit-managed"])
         all_vars = self.load("group_vars", "all", "main.yml")
         self.assertIs(all_vars["awg3_random_trailers"], True)
@@ -405,7 +409,7 @@ class PartialChoiceTests(WizardCase):
         self.assertIn("Вместе с каскадом ставится: маскировка размеров пакетов", self.printed)
 
     def test_standby_without_the_fallback_transport(self) -> None:
-        self.install(["", "standby.invalid", "root", "22", "", "n", ""])
+        self.install(["", "standby.invalid", "root", "22", "", "n", "", "", ""])
         self.assertEqual(list(self.exit_hosts()), ["exit-managed", STANDBY])
         self.assertFalse(self.load("group_vars", "all", "main.yml").get("transit_tls_enabled"))
         self.assertNotIn("vault_transit_tls", self.vault())
@@ -413,7 +417,7 @@ class PartialChoiceTests(WizardCase):
 
     def test_functions_can_be_chosen_one_by_one(self) -> None:
         # Отказ от общего ответа: маскировка - нет, DNS через EXIT - да.
-        self.install(["n", "n", "n", "y"])
+        self.install(["n", "n", "n", "y", ""])
         all_vars = self.load("group_vars", "all", "main.yml")
         self.assertFalse(all_vars.get("awg3_random_trailers"))
         self.assertIs(all_vars["entry_dns_default_via_exit"], True)
@@ -550,25 +554,30 @@ class SectionTests(unittest.TestCase):
     def test_every_default_is_yes(self) -> None:
         server = StandbyQuestionTests.SERVER
         transport = deploy.TransitTlsAnswers(443, {"exit-managed": "a.example.com", STANDBY: "b.example.com"})
-        result = self.ask([True, True, True], server, transport)
+        result = self.ask([True, True, True, False, False], server, transport)
         # С резервным EXIT тем же ответом включается и холодный резерв.
         self.assertEqual(result, deploy.InstallResilience(server, transport, True, True, True, True))
-        self.assertEqual([call.args[1] for call in self.asked.call_args_list], [True, True, True])
+        # Обратная проверка и выход через WARP спрашиваются последними, и ответ
+        # по умолчанию у обоих - «нет».
+        self.assertEqual(
+            [call.args[1] for call in self.asked.call_args_list], [True, True, True, False, False]
+        )
+        self.assertEqual(self.asked.call_args_list[-2].args[0], deploy.REVERSE_PROBE_QUESTION)
         # Имена сверяются с адресами обоих EXIT, порт - с их портами SSH.
         self.tls.assert_called_once_with(
             {"exit-managed": "exit.invalid", STANDBY: "203.0.113.7"}, {22, 56777}
         )
 
     def test_without_a_standby_the_transport_and_the_loss_switch_are_not_offered(self) -> None:
-        result = self.ask([False, True], None)
+        result = self.ask([False, True, False], None)
         self.assertEqual(result, deploy.InstallResilience(None, None, True, True, False))
         self.server.assert_not_called()
         self.tls.assert_not_called()
-        self.assertNotIn("теряющего пути", self.asked.call_args_list[-1].args[0])
+        self.assertNotIn("теряющего пути", self.asked.call_args_list[-2].args[0])
 
     def test_server_that_was_not_named_turns_the_transport_off_too(self) -> None:
         # Владелец согласился на резервный EXIT, но в итоге сервер не назвал.
-        result = self.ask([True, True], None)
+        result = self.ask([True, True, False], None)
         self.assertIsNone(result.standby)
         self.assertIsNone(result.transit_tls)
         self.assertFalse(result.loss_switch)

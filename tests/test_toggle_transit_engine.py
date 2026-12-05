@@ -518,12 +518,15 @@ class FreshInstallTransitEngineTests(unittest.TestCase):
         status = (
             self.REPO / "roles" / "terminal" / "templates" / "kalimera-status.py.j2"
         ).read_text(encoding="utf-8")
-        transit_row = next(
-            line for line in status.splitlines() if "Канал ENTRY–EXIT" in line
-        )
-        self.assertIn("CONFIG['transit_engine']", transit_row)
-        self.assertNotIn("userspace", transit_row)
-        self.assertNotIn("kernel", transit_row)
+        transit_rows = [
+            line for line in status.splitlines()
+            if "Канал ENTRY–EXIT" in line or "exit_address = " in line or '"EXIT основной"' in line
+        ]
+        self.assertGreaterEqual(len(transit_rows), 4)
+        self.assertTrue(any("CONFIG['transit_engine']" in line for line in transit_rows))
+        for transit_row in transit_rows:
+            self.assertNotIn("userspace", transit_row)
+            self.assertNotIn("kernel", transit_row)
 
         tasks = (
             self.REPO / "roles" / "terminal" / "tasks" / "main.yml"

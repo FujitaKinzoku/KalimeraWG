@@ -75,6 +75,17 @@
       {{ 'AWG 3+ userspace'
          if hostvars[groups['entry'][0]].awg3_transit_enabled | default(false) | bool
          else 'AmneziaWG kernel' }}
+    # Выпуск KalimeraWG, резервный EXIT и сайт FRONT: для сводного экрана и
+    # справочника команд, которые показывают только то, что есть в этом каскаде.
+    terminal_summary_release: >-
+      {{ lookup('ansible.builtin.file', role_path ~ '/../../VERSION', errors='ignore') | default('', true) | trim }}
+    terminal_summary_standby_exit_host: >-
+      {{ hostvars[groups['entry'][0]].entry_standby_exit_public_ipv4 | default('') }}
+    terminal_summary_standby_exit_interface: >-
+      {{ hostvars[groups['entry'][0]].entry_standby_exit_interface | default('awg4') }}
+    terminal_summary_front_site: >-
+      {{ hostvars[groups['front'][0]].front_site_enabled | default(false) | bool
+         if groups['front'] | default([]) | length > 0 else false }}
   when: terminal_enabled | bool
 
 - name: Установка пакетов интерактивного терминала

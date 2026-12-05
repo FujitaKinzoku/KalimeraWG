@@ -1,6 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="760" height="214" viewBox="0 0 760 214" role="img" aria-labelledby="title desc">
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="488" viewBox="0 0 760 488" role="img" aria-labelledby="title desc">
   <title id="title">Установка KalimeraWG одной командой</title>
-  <desc id="desc">Окно терминала на ENTRY: одна команда запускает установщик, а строка, закреплённая внизу экрана, показывает процент выполнения, номер шага, сколько прошло и сколько осталось.</desc>
+  <desc id="desc">Окно терминала на ENTRY: одна команда запускает установщик. Экран хода deploy показывает шаги с отметками, текущую задачу, счёт по серверам, процент выполнения и оставшееся время.</desc>
   <style>
     text { font-family: ui-monospace, SFMono-Regular, "Cascadia Mono", "Segoe UI Mono", Consolas, "Liberation Mono", Menlo, monospace; font-size: 12.5px; }
     .win { fill: #0d1117; stroke: #30363d; }
@@ -15,37 +15,70 @@
     .foot { fill: #39c5cf; }
     .ft { fill: #04141a; font-weight: 600; }
     .pf { fill: #04141a; }
-    .pe { fill: #04141a; opacity: 0.28; }
+    .pe { fill: #30363d; }
     .box { fill: none; stroke: #3fb950; stroke-width: 1.3; }
+    .b { fill: #d2a8ff; font-weight: 700; }
+    .bf { fill: #a371f7; }
+    .cb { fill: #f0f6fc; font-weight: 700; }
+    .rule { stroke: #484f58; stroke-width: 1; }
+    .rule2 { stroke: #6e7681; stroke-width: 2; }
   </style>
   <defs>
     <marker id="jump" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="jh"/></marker>
     <marker id="flow" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="fh"/></marker>
   </defs>
-  <clipPath id="win"><rect x="0.5" y="0.5" width="759" height="213" rx="12"/></clipPath>
-  <rect x="0.5" y="0.5" width="759" height="213" rx="12" class="win"/>
+  <clipPath id="win"><rect x="0.5" y="0.5" width="759" height="487" rx="12"/></clipPath>
+  <rect x="0.5" y="0.5" width="759" height="487" rx="12" class="win"/>
   <path d="M1,34 V12 A11,11 0 0 1 12,1 H748 A11,11 0 0 1 759,12 V34 Z" class="bar"/>
   <circle cx="20" cy="18" r="5.5" fill="#ff5f57"/>
   <circle cx="38" cy="18" r="5.5" fill="#febc2e"/>
   <circle cx="56" cy="18" r="5.5" fill="#28c840"/>
   <text x="380.0" y="22" text-anchor="middle" class="ttl">root@entry: ~</text>
   <text x="24" y="62"><tspan class="p"># </tspan><tspan class="c">curl -fsSL https://raw.githubusercontent.com/FujitaKinzoku/KalimeraWG/…/install.sh | bash</tspan></text>
-  <text x="24" y="90" class="d" opacity="0.55">TASK [awg3_transit : Проверка параметров межсерверного AWG 3+]</text>
-  <text x="24" y="112" class="d" opacity="0.75">TASK [entry_exit_path : Установка переключателя путей EXIT]</text>
-  <text x="24" y="134" class="d" opacity="1">TASK [entry_exit_path : Включение таймера переключателя путей EXIT]</text>
-  <rect x="1" y="184" width="758" height="30" class="foot" clip-path="url(#win)"/>
-  <text x="24" y="204" text-anchor="start" class="ft">41%</text>
-  <rect x="58.0" y="193" width="6.5" height="14" class="pf"/>
-  <rect x="65.5" y="193" width="6.5" height="14" class="pf"/>
-  <rect x="73.0" y="193" width="6.5" height="14" class="pf"/>
-  <rect x="80.5" y="193" width="6.5" height="14" class="pf"/>
-  <rect x="88.0" y="193" width="6.5" height="14" class="pf"/>
-  <rect x="95.5" y="193" width="6.5" height="14" class="pe"/>
-  <rect x="103.0" y="193" width="6.5" height="14" class="pe"/>
-  <rect x="110.5" y="193" width="6.5" height="14" class="pe"/>
-  <rect x="118.0" y="193" width="6.5" height="14" class="pe"/>
-  <rect x="125.5" y="193" width="6.5" height="14" class="pe"/>
-  <rect x="133.0" y="193" width="6.5" height="14" class="pe"/>
-  <rect x="140.5" y="193" width="6.5" height="14" class="pe"/>
-  <text x="156.0" y="204" text-anchor="start" class="ft">шаг 2 из 6: установка серверов · прошло 07:12 · осталось около 9 мин</text>
+  <text x="24" y="95"><tspan class="b">KalimeraWG</tspan><tspan class="d"> · </tspan><tspan class="cb">deploy</tspan></text>
+  <text x="736" y="95" text-anchor="end" class="d">шаг 2 из 6</text>
+  <line x1="24" y1="104" x2="736" y2="104" class="rule2"/>
+  <text x="39.0" y="123"><tspan class="g">✓</tspan><tspan class="c"> 1  аудит серверов</tspan></text>
+  <text x="324.0" y="123" text-anchor="start" class="d">58 с</text>
+  <text x="39.0" y="144"><tspan class="h">▶</tspan><tspan class="cb"> 2  установка серверов</tspan></text>
+  <text x="324.0" y="144" text-anchor="start" class="h">06:14</text>
+  <text x="39.0" y="165"><tspan class="d">·</tspan><tspan class="d"> 3  настройка серверов</tspan></text>
+  <text x="39.0" y="186"><tspan class="d">·</tspan><tspan class="d"> 4  проверка каскада</tspan></text>
+  <rect x="24" y="201.5" width="4.1" height="14.5" class="bf"/>
+  <text x="39.0" y="213" text-anchor="start" class="h">СЕЙЧАС</text>
+  <line x1="91.5" y1="209" x2="736" y2="209" class="rule"/>
+  <text x="39.0" y="234"><tspan class="d">Раздел</tspan><tspan class="c" dx="22.5">Настройка ENTRY</tspan></text>
+  <text x="39.0" y="255"><tspan class="d">Задача</tspan><tspan class="c" dx="22.5">health · Установка: самовосстановление - модули systemd</tspan></text>
+  <rect x="24" y="270.5" width="4.1" height="14.5" class="bf"/>
+  <text x="39.0" y="282" text-anchor="start" class="h">СЕРВЕРЫ</text>
+  <line x1="99.0" y1="278" x2="736" y2="278" class="rule"/>
+  <text x="39.0" y="303" text-anchor="start" class="d">Сервер</text>
+  <text x="204.0" y="303" text-anchor="start" class="d">Готово</text>
+  <text x="264.0" y="303" text-anchor="start" class="d">Изменено</text>
+  <text x="339.0" y="303" text-anchor="start" class="d">Пропущено</text>
+  <text x="421.5" y="303" text-anchor="start" class="d">Ошибки</text>
+  <text x="39.0" y="324" text-anchor="start" class="c">entry-managed</text>
+  <text x="204.0" y="324" text-anchor="start" class="c">212</text>
+  <text x="264.0" y="324" text-anchor="start" class="h">4</text>
+  <text x="339.0" y="324" text-anchor="start" class="d">31</text>
+  <text x="421.5" y="324" text-anchor="start" class="d">0</text>
+  <text x="39.0" y="345" text-anchor="start" class="c">exit-managed</text>
+  <text x="204.0" y="345" text-anchor="start" class="c">180</text>
+  <text x="264.0" y="345" text-anchor="start" class="h">2</text>
+  <text x="339.0" y="345" text-anchor="start" class="d">12</text>
+  <text x="421.5" y="345" text-anchor="start" class="d">0</text>
+  <text x="39.0" y="366" text-anchor="start" class="c">exit-standby-managed</text>
+  <text x="204.0" y="366" text-anchor="start" class="c">180</text>
+  <text x="264.0" y="366" text-anchor="start" class="h">2</text>
+  <text x="339.0" y="366" text-anchor="start" class="d">12</text>
+  <text x="421.5" y="366" text-anchor="start" class="d">0</text>
+  <text x="39.0" y="387" text-anchor="start" class="c">front-managed</text>
+  <text x="204.0" y="387" text-anchor="start" class="c">96</text>
+  <text x="264.0" y="387" text-anchor="start" class="d">0</text>
+  <text x="339.0" y="387" text-anchor="start" class="d">8</text>
+  <text x="421.5" y="387" text-anchor="start" class="d">0</text>
+  <text x="39.0" y="418" text-anchor="start" class="cb">41%</text>
+  <rect x="76.5" y="408" width="300" height="12" rx="2" class="pe"/>
+  <rect x="76.5" y="408" width="123.0" height="12" rx="2" class="bf"/>
+  <text x="391.5" y="418" text-anchor="start" class="c">прошло 07:12 · осталось около 9 мин</text>
 </svg>

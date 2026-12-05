@@ -170,7 +170,7 @@
       - -e
       - >-
         .outbounds[] | select(.tag == "proxy") |
-        .settings.vnext[0].users[0].encryption |
+        .settings.encryption |
         startswith("mlkem768x25519plus.native.0rtt.")
       - "{{ front_vless_export_dir }}/{{ front_client_export_test_name }}.json"
   changed_when: false

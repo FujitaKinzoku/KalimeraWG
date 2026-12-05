@@ -108,6 +108,32 @@ class GatewayTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 2, result.stderr)
                 self.assertIn("Разрешено:", result.stderr)
 
+    def test_preferred_path_is_chosen_the_same_way_as_a_pinned_one(self) -> None:
+        # exit-path prefer - команда оператора, как exit-path use: без пароля, но
+        # без служебных аргументов.
+        tool = self.root / "exit-path"
+        tool.write_text('#!/usr/bin/env bash\nprintf "exit-path %s\\n" "$*"\n', encoding="utf-8")
+        tool.chmod(0o755)
+        gateway = self.gateway("open")
+        gateway.write_text(
+            gateway.read_text(encoding="utf-8").replace("/usr/local/sbin/exit-path", str(tool)), encoding="utf-8"
+        )
+
+        def call(*arguments: str) -> subprocess.CompletedProcess[str]:
+            return subprocess.run(
+                [BASH, str(gateway), "exit-path", *arguments], capture_output=True, text=True, timeout=30
+            )
+
+        for arguments in (("prefer", "standby"), ("prefer", "primary"), ("use", "standby"), ("status",)):
+            with self.subTest(arguments=arguments):
+                result = call(*arguments)
+                self.assertEqual((result.returncode, result.stdout), (0, f"exit-path {' '.join(arguments)}\n"))
+        for arguments in (("prefer", "standby", "--config", "/tmp/x"), ("prefer", "tick"), ("--config=/tmp/x", "prefer", "standby")):
+            with self.subTest(arguments=arguments):
+                result = call(*arguments)
+                self.assertEqual((result.returncode, result.stdout), (2, ""))
+                self.assertIn("use primary|standby, prefer primary|standby, auto", result.stderr)
+
     def test_operations_that_hand_out_secrets_need_the_password(self) -> None:
         for arguments in (
             ("kalimera-deploy", "--resume", "--replace-exit"),

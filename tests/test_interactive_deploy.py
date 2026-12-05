@@ -1913,7 +1913,7 @@ class InteractiveDeployTests(unittest.TestCase):
         self.assertIn("kalimera-help.sh.j2", terminal_tasks)
         self.assertIn("kalimera-status.py.j2", terminal_tasks)
         self.assertIn("/usr/local/sbin/kalimera-status", terminal_help)
-        self.assertIn("--with-commands", terminal_help)
+        self.assertIn("kalimera-status --commands", terminal_help)
         self.assertIn("/var/lib/awg-iac/mtu.yml", terminal_status)
         self.assertIn("server-audit", terminal_status)
         self.assertIn("BOOT_GRACE_SECONDS = 120", terminal_status)
@@ -3030,7 +3030,9 @@ class InteractiveDeployTests(unittest.TestCase):
                     "exit.invalid",
                     "entry.invalid",
                     # Раздел устойчивости: без резервного EXIT, маскировки
-                    # размеров и DNS через EXIT - прежний базовый каскад.
+                    # размеров, DNS через EXIT и выхода через WARP - прежний
+                    # базовый каскад.
+                    "n",
                     "n",
                     "n",
                     "n",

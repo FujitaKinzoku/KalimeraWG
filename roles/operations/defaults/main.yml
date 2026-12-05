@@ -41,6 +41,9 @@ kalimera_updates_state_dir: /run/kalimera-updates
 kalimera_updates_apt_lock_path: /run/awg-apt-maintenance.lock
 kalimera_updates_calendar: "*-*-* 06:10:00"
 kalimera_updates_xray_releases_api: https://api.github.com/repos/XTLS/Xray-core/releases/latest
+# Новые версии sing-box: ENTRY только сообщает о них. Ставится по-прежнему версия,
+# с которой проверен выпуск KalimeraWG (kalimera-deploy --resume --update-sing-box).
+kalimera_updates_sing_box_releases_api: https://api.github.com/repos/SagerNet/sing-box/releases/latest
 # TLS-сертификаты каскада (origin-домен FRONT и домен CDN): замечание в
 # cascade-check и сообщение в Telegram, когда до конца срока осталось меньше
 # стольких дней. Срок каждого сертификата cascade-check показывает всегда.

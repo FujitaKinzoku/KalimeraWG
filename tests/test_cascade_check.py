@@ -607,6 +607,152 @@ class CascadeCheckTests(unittest.TestCase):
             shared_block(AWG_HEALTH.read_text(encoding="utf-8")),
         )
 
+    # Строка «выход в интернет» из отчёта EXIT, какой её собирает сторож WARP.
+    WARP_WORKS = ("OK", "выход в интернет: через WARP", "без перерыва 3 ч", "")
+    WARP_MASQUE = ("OK", "выход в интернет: через WARP (MASQUE)", "без перерыва 40 мин", "")
+    WARP_SILENT = (
+        "WARN", "выход в интернет: напрямую, WARP не отвечает",
+        "с 12-04 10:15 UTC: ни WireGuard, ни MASQUE не отвечают",
+        "вернётся само; состояние на этом сервере: exit-warp status",
+    )
+    WARP_UNREGISTERED = (
+        "WARN", "выход в интернет: напрямую, сервер не зарегистрирован в WARP", "с 12-04 10:15 UTC",
+        "повторить регистрацию: kalimera-deploy --resume на ENTRY",
+    )
+    WARP_OFF = (
+        "OK", "выход в интернет: напрямую, WARP выключен командой exit-warp off", "с 12-04 10:15 UTC",
+        "включить на этом сервере: exit-warp on",
+    )
+    WARP_STARTING = ("OK", "выход в интернет: напрямую, WARP включается после запуска", "с 12-04 10:15 UTC", "")
+    WARP_STALE = ("WARN", "выход в интернет: состояние неизвестно", "сторож не работает", "")
+
+    def warp_rows(self, primary: tuple | None, standby: tuple | None, prefer: str = "primary") -> list[list[str]]:
+        """Строки, которые добавляет сравнение выхода через WARP на двух EXIT."""
+        before = row("ENTRY", "OK", "служба") + row("EXIT", "OK", "служба") + row("EXIT2", "OK", "служба")
+        # Строка связи с похожим названием к выходу через WARP не относится.
+        before += row("LINK", "OK", "выход в Интернет с EXIT: example.com", "HTTP 200", "", "54")
+        if primary is not None:
+            before += row("EXIT", *primary)
+        if standby is not None:
+            before += row("EXIT2", *standby)
+        self.rows.write_text(before, encoding="utf-8")
+        result = self.run_body(f'preferred_exit={prefer}\nwarp_prefer_row\ncat "$rows_file"\n')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(result.stdout.startswith(before), result.stdout)
+        return [line.split("\t") for line in result.stdout[len(before):].splitlines()]
+
+    def test_warp_only_on_the_standby_exit_offers_to_prefer_it(self) -> None:
+        for working in (self.WARP_WORKS, self.WARP_MASQUE):
+            for silent in (self.WARP_SILENT, self.WARP_UNREGISTERED):
+                with self.subTest(working=working[1], silent=silent[1]):
+                    self.assertEqual(
+                        self.warp_rows(silent, working),
+                        [[
+                            "ENTRY", "WARN", "выход через WARP работает только на резервном EXIT",
+                            "предпочитаемый путь - основной EXIT, и зарубежный трафик выходит с его "
+                            "собственного адреса",
+                            "сделать резервный EXIT предпочитаемым, на ENTRY: exit-path prefer standby; "
+                            "описание: docs/standby-exit.md",
+                            "",
+                        ]],
+                    )
+
+    def test_warp_only_on_the_primary_exit_offers_to_prefer_it_back(self) -> None:
+        # Предпочитаемым назначен резервный EXIT, а WARP работает только на основном.
+        self.assertEqual(
+            self.warp_rows(self.WARP_WORKS, self.WARP_SILENT, prefer="standby"),
+            [[
+                "ENTRY", "WARN", "выход через WARP работает только на основном EXIT",
+                "предпочитаемый путь - резервный EXIT, и зарубежный трафик выходит с его "
+                "собственного адреса",
+                "сделать основной EXIT предпочитаемым, на ENTRY: exit-path prefer primary; "
+                "описание: docs/standby-exit.md",
+                "",
+            ]],
+        )
+
+    def test_no_advice_when_the_preferred_exit_already_has_warp(self) -> None:
+        self.assertEqual(self.warp_rows(self.WARP_SILENT, self.WARP_WORKS, prefer="standby"), [])
+        self.assertEqual(self.warp_rows(self.WARP_WORKS, self.WARP_SILENT), [])
+
+    def test_no_advice_when_warp_works_on_both_or_on_neither(self) -> None:
+        for primary, standby in (
+            (self.WARP_WORKS, self.WARP_MASQUE),
+            (self.WARP_SILENT, self.WARP_SILENT),
+            (self.WARP_SILENT, self.WARP_UNREGISTERED),
+            # Отчёт второго сервера не получен или WARP на нём не установлен.
+            (self.WARP_SILENT, None),
+            (None, self.WARP_WORKS),
+            (None, None),
+            (self.WARP_SILENT, self.WARP_STALE),
+        ):
+            for prefer in ("primary", "standby"):
+                with self.subTest(primary=primary, standby=standby, prefer=prefer):
+                    self.assertEqual(self.warp_rows(primary, standby, prefer), [])
+
+    def test_no_advice_for_a_choice_of_the_operator_or_a_start(self) -> None:
+        # WARP выключен командой или включается после перезагрузки: это не отказ,
+        # и новое замечание в отчёте без замечаний не появляется.
+        for state in (self.WARP_OFF, self.WARP_STARTING, self.WARP_STALE):
+            with self.subTest(state=state[1]):
+                self.assertEqual(self.warp_rows(state, self.WARP_WORKS), [])
+                self.assertEqual(self.warp_rows(self.WARP_WORKS, state, prefer="standby"), [])
+
+    def test_advice_reaches_the_recommendations_of_the_report(self) -> None:
+        self.rows.write_text(
+            row("EXIT", *self.WARP_SILENT) + row("EXIT2", *self.WARP_WORKS), encoding="utf-8"
+        )
+        result = self.run_body('warp_prefer_row\nrender\nexit "$exit_code"\n')
+        self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
+        self.assertIn(
+            "WARN выход через WARP работает только на резервном EXIT: предпочитаемый путь - основной EXIT",
+            result.stdout,
+        )
+        self.assertIn(
+            "→ сделать резервный EXIT предпочитаемым, на ENTRY: exit-path prefer standby", result.stdout
+        )
+        self.assertIn("ENTRY: OK 0 · WARN 1 · FAIL 0", result.stdout)
+
+    def test_preferred_exit_comes_from_the_selector_report(self) -> None:
+        tool = self.dir / "exit-path"
+        values = cascade_values(self.dir, self.key)
+        values.update(cascade_check_standby_present=True, entry_exit_path_command_path=str(tool))
+        self.script.write_text(render(CASCADE, **values), encoding="utf-8")
+        body = 'path_rows\nprintf \'%s\\n\' "$preferred_exit"\n'
+        report = (
+            "#!/bin/sh\n"
+            "printf 'OK\\tосновной EXIT: отвечает 3 из 3 проверочных адресов\\n'\n"
+            "printf 'OK\\tрезервный EXIT: отвечает 3 из 3 проверочных адресов\\n'\n"
+            "{prefer}"
+            "printf 'OK\\tзарубежный трафик идёт через {server}\\n'\n"
+        )
+        tool.write_text(report.format(prefer="", server="основной EXIT"), encoding="utf-8")
+        tool.chmod(0o755)
+        self.assertEqual(self.run_body(body).stdout, "primary\n")
+        tool.write_text(
+            report.format(
+                prefer="printf 'INFO\\tпредпочитаемый путь: резервный EXIT (exit-path prefer standby)\\n'\n",
+                server="резервный EXIT",
+            ),
+            encoding="utf-8",
+        )
+        self.rows.write_text("", encoding="utf-8")
+        result = self.run_body(body + 'cat "$rows_file"\n')
+        self.assertEqual(result.stdout.splitlines()[0], "standby")
+        rows = [line.split("\t") for line in result.stdout.splitlines()[1:]]
+        # Трафик на предпочитаемом резервном EXIT - обычное состояние: замечаний нет.
+        self.assertEqual([item[1] for item in rows], ["OK", "OK", "OK", "OK"])
+        self.assertEqual(rows[2][2], "пути до EXIT: предпочитаемый путь: резервный EXIT (exit-path prefer standby)")
+        self.assertEqual(rows[3][2], "пути до EXIT: зарубежный трафик идёт через резервный EXIT")
+
+    def test_warp_comparison_runs_after_both_exit_reports(self) -> None:
+        text = self.script.read_text(encoding="utf-8")
+        main = text[text.index("\nmain() {"):]
+        self.assertLess(main.index('collect_remote EXIT "$exit_host"'), main.index("warp_prefer_row"))
+        self.assertLess(main.index('collect_remote EXIT2 "$standby_host"'), main.index("warp_prefer_row"))
+        self.assertLess(main.index("collect_local"), main.index("warp_prefer_row"))
+        self.assertLess(main.index("warp_prefer_row"), main.index("print_rows"))
+
 
 class KalimeraReportTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -1149,8 +1295,8 @@ class CascadeRolePolicyTests(unittest.TestCase):
         status = (ROOT / "roles" / "terminal" / "templates" / "kalimera-status.py.j2").read_text(
             encoding="utf-8"
         )
-        self.assertIn('"ПЕРЕЗАГРУЗКА"', status)
-        self.assertIn('("Статус", "перезагрузка не требуется", "OK")', status)
+        self.assertIn('items.append(("Перезагрузка", reboot_text, reboot_level))', status)
+        self.assertIn('return "OK", "перезагрузка не требуется"', status)
 
     def test_menu_colours_follow_the_scheme(self) -> None:
         # Зелёный - OK, синий - информация, жёлтый - действие или несоответствие,
@@ -1158,12 +1304,15 @@ class CascadeRolePolicyTests(unittest.TestCase):
         status = (ROOT / "roles" / "terminal" / "templates" / "kalimera-status.py.j2").read_text(
             encoding="utf-8"
         )
-        self.assertIn('RED = "\\033[1;31m"', status)
-        self.assertIn('else RED if level == "FAIL"', status)
-        self.assertIn('else YELLOW if level in {"WARN", "UPD", "NOTE"}', status)
-        self.assertIn('rows.append(("", "→ " + fields[3], "NOTE"))', status)
+        # Цвета задаёт общий блок оформления (tests/test_ui_style.py): он один у
+        # всех программ, поэтому схема одинакова на каждом экране.
+        self.assertIn('"OK": "\\033[32m"', status)
+        self.assertIn('"WARN": "\\033[33m"', status)
+        self.assertIn('"FAIL": "\\033[31m"', status)
+        self.assertIn('"INFO": "\\033[36m"', status)
+        self.assertIn('text += " → " + fields[3]', status)
         self.assertIn(
-            '"выключите No Limit Mode, иначе резерв не включится", "INFO"', status
+            '("Happ для iOS", "выключите No Limit Mode, иначе резерв не включится", front)', status
         )
 
     def test_admin_gateway_allows_only_the_named_command(self) -> None:

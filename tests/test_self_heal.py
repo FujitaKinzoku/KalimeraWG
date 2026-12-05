@@ -741,6 +741,16 @@ class FailedUnitTests(SelfHealCase):
         self.run_heal("--scheduled")
         self.assertEqual(self.changes(), ["systemctl start --no-block awg-ru-zone-update.service"])
 
+    def test_failed_warp_watchdog_run_is_started_again(self) -> None:
+        self.failed_units("kalimera-exit-warp.service")
+        self.run_heal("--scheduled", role="exit", exit_warp_enabled=True)
+        self.assertEqual(self.changes(), ["systemctl start --no-block kalimera-exit-warp.service"])
+
+    def test_failed_reverse_probe_run_is_started_again(self) -> None:
+        self.failed_units("kalimera-reverse-probe.service")
+        self.run_heal("--scheduled", role="exit", exit_reverse_probe_enabled=True)
+        self.assertEqual(self.changes(), ["systemctl start --no-block kalimera-reverse-probe.service"])
+
     def test_unknown_failed_unit_is_only_reported(self) -> None:
         self.failed_units("something-else.service")
         self.run_heal("--scheduled")
@@ -791,6 +801,31 @@ class RoleTests(SelfHealCase):
         self.health(2, "служба AWG 3+ до EXIT сервера")
         self.run_heal("--scheduled", awg3_transit_enabled=True)
         self.assertEqual(self.changes()[0], "systemctl restart awg3-transit.service")
+
+    def test_exit_enables_the_timer_of_the_warp_watchdog(self) -> None:
+        self.health(1, "таймер сторожа WARP")
+        self.health(2, "таймер сторожа WARP")
+        self.run_heal("--scheduled", role="exit", exit_warp_enabled=True)
+        self.assertEqual(self.changes(), ["systemctl enable --now kalimera-exit-warp.timer"])
+
+    def test_missing_warp_watchdog_files_are_left_to_the_deploy(self) -> None:
+        self.health("last", "программа и настройки сторожа WARP установлены")
+        self.run_heal("--scheduled", role="exit", exit_warp_enabled=True)
+        self.assertEqual(self.changes(), [])
+        self.assertIn("программа и настройки сторожа WARP установлены", self.state()[3])
+
+
+    def test_exit_enables_the_timer_of_the_reverse_probe(self) -> None:
+        self.health(1, "таймер обратной проверки")
+        self.health(2, "таймер обратной проверки")
+        self.run_heal("--scheduled", role="exit", exit_reverse_probe_enabled=True)
+        self.assertEqual(self.changes(), ["systemctl enable --now kalimera-reverse-probe.timer"])
+
+    def test_missing_reverse_probe_files_are_left_to_the_deploy(self) -> None:
+        self.health("last", "программа и настройки обратной проверки установлены")
+        self.run_heal("--scheduled", role="exit", exit_reverse_probe_enabled=True)
+        self.assertEqual(self.changes(), [])
+        self.assertIn("программа и настройки обратной проверки установлены", self.state()[3])
 
 
 class TableTests(SelfHealCase):

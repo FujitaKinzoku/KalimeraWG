@@ -24,12 +24,12 @@ upstream-исходников должно закреплять точный com
 
 Роль прокси ENTRY использует официальный артефакт выпуска SagerNet:
 
-- релиз: `v1.14.6`;
-- файлы: `sing-box_1.14.6_linux_amd64.deb` (SHA-256
-  `2e1c5c0f1e5d9323ea7cdecd41cd2f1cb68685e4161c4cb24068abd5248f0f31`) и
-  `sing-box_1.14.6_linux_arm64.deb` (SHA-256
-  `33fd6b3e2f2bce8cff52f81d71d43877fcd56871196c76754a56977f4c01163d`);
-- источник: https://github.com/SagerNet/sing-box/releases/tag/v1.14.6.
+- релиз: `v1.14.7`;
+- файлы: `sing-box_1.14.7_linux_amd64.deb` (SHA-256
+  `152cf57e8a1bea7d492cd65e849e67320ce6b047c189d7a1f13ce55ed984d9e1`) и
+  `sing-box_1.14.7_linux_arm64.deb` (SHA-256
+  `40c615b5ad3ec44704751825bb6910f6084b639f18a62a275f94327dc5951b06`);
+- источник: https://github.com/SagerNet/sing-box/releases/tag/v1.14.7.
 
 Тот же пакет ставится на EXIT, когда включён запасной транспорт туннеля. На
 установленном каскаде версия закреплена в inventory и меняется командой
@@ -96,3 +96,43 @@ userspace-движок выбран, исходники скачиваются �
 Ревизия совпадает с проверенным деревом в предоставленном пользователем
 `ubuntu-server-bootstrap-v15`. Из архива не переносились SSH-ключи, сетевые
 настройки или иные файлы состояния.
+
+## Регистрация Cloudflare WARP: wgcf
+
+Роль `exit_warp` (выход через WARP, [exit-warp.md](exit-warp.md)) использует
+официальный артефакт выпуска [ViRb3/wgcf](https://github.com/ViRb3/wgcf):
+
+- релиз: `v2.3.1` от 11 октября 2026 года;
+- файлы: `wgcf_2.3.1_linux_amd64` (SHA-256
+  `4fb7a136aa470ece11d17949c7db07b040ec9c604742dc8680bcf1889f85d0c8`) и
+  `wgcf_2.3.1_linux_arm64` (SHA-256
+  `710ab2d8ac145d81a4cf0c11bdb0e05914f77ae2a45f67b87e718d84b4cb7301`);
+- источник: https://github.com/ViRb3/wgcf/releases/tag/v2.3.1;
+- лицензия: MIT.
+
+Программа загружается, только когда функция включена и устройство ещё не
+зарегистрировано, и запускается один раз: без прав root, в изолированном
+окружении systemd. Версия и суммы заданы в `roles/exit_warp/defaults/main.yml`.
+Сам туннель держит модуль WireGuard из ядра Ubuntu и пакет `wireguard-tools`.
+
+## Запасной протокол Cloudflare WARP, MASQUE: usque
+
+Та же роль использует официальный артефакт выпуска
+[Diniboy1123/usque](https://github.com/Diniboy1123/usque):
+
+- релиз: `v4.2.1` от 20 июля 2026 года;
+- файлы: `usque_4.2.1_linux_amd64.zip` (SHA-256
+  `4117e20695078af9c11edecd1a826c009bbc7ea0b7f64458612b4198910bc313`) и
+  `usque_4.2.1_linux_arm64.zip` (SHA-256
+  `c88b061c2a567f30813d7505637d1fb6fe7ec5898b5b61fd05122409fa5ad925`);
+- источник: https://github.com/Diniboy1123/usque/releases/tag/v4.2.1;
+- лицензия: MIT.
+
+Архив загружается на каждый EXIT, когда выход через WARP включён, и
+распаковывается модулем `zipfile` из Python сервера. Программа запускается
+дважды по-разному. Для регистрации устройства - один раз, без прав root, в том
+же изолированном окружении systemd, что и wgcf. Для туннеля - службой
+`kalimera-exit-warp-masque.service` от root, которому оставлено только
+управление сетью; служба работает, лишь пока сторож держит туннель на MASQUE.
+Автор usque предупреждает, что API Cloudflare, которым пользуется программа,
+может измениться, и что управление перегрузкой в ней простое (reno).

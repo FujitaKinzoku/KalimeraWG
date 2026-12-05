@@ -162,26 +162,36 @@ def styled(value: object, tone: str) -> str:
 
 def ui_width() -> int:
     columns = shutil.get_terminal_size((88, 24)).columns
-    return max(44, min(96, columns - 2))
+    return max(48, min(100, columns - 1))
+
+
+def kalimera_ui() -> deploy_progress.KalimeraUi:
+    """Общий стиль вывода KalimeraWG: тот же, что у команд на серверах."""
+    return deploy_progress.KalimeraUi(sys.stdout, fancy=color_output_enabled(), width=ui_width())
+
+
+# Тон панели прежнего оформления -> состояние строк в общем стиле. Жёлтая панель
+# предупреждает, красная сообщает об ошибке; остальные цвета были украшением.
+_PANEL_STATUS = {"yellow": "WARN", "red": "FAIL"}
 
 
 def ui_panel(title: str, lines: list[str], tone: str = "blue") -> None:
-    """Показать компактную панель с переносом длинных строк."""
-    width = ui_width()
-    inner = width - 2
-    title_text = f" {title} "
-    top_fill = max(0, inner - len(title_text))
-    print(styled(f"┌{title_text}{'─' * top_fill}┐", tone))
+    """Показать раздел: заголовок и строки с переносом длинных."""
+    ui = kalimera_ui()
+    status = _PANEL_STATUS.get(tone, "")
+    output = ui.section(title)
     for raw_line in lines or [""]:
+        raw = str(raw_line)
+        indent = " " * (len(raw) - len(raw.lstrip(" ")))
         wrapped = textwrap.wrap(
-            str(raw_line),
-            width=max(10, inner - 2),
+            raw,
+            width=max(10, ui.width - 2),
+            subsequent_indent=indent,
             replace_whitespace=False,
-            drop_whitespace=False,
+            break_on_hyphens=False,
         ) or [""]
-        for line in wrapped:
-            print(f"{styled('│', tone)} {line:<{inner - 2}} {styled('│', tone)}")
-    print(styled(f"└{'─' * inner}┘", tone))
+        output.extend("  " + (ui.paint(line, status) if status else line) for line in wrapped)
+    ui.out(output)
 
 
 def ui_rows(title: str, rows: list[tuple[str, object]], tone: str = "blue") -> None:
@@ -189,16 +199,9 @@ def ui_rows(title: str, rows: list[tuple[str, object]], tone: str = "blue") -> N
     if not rows:
         ui_panel(title, ["Нет данных"], tone)
         return
-    label_width = min(28, max(len(label) for label, _ in rows))
-    available = max(12, ui_width() - label_width - 7)
-    lines: list[str] = []
-    for label, value in rows:
-        chunks = textwrap.wrap(
-            str(value), width=available, replace_whitespace=False
-        ) or [""]
-        lines.append(f"{label:<{label_width}} │ {chunks[0]}")
-        lines.extend(f"{'':<{label_width}} │ {chunk}" for chunk in chunks[1:])
-    ui_panel(title, lines, tone)
+    ui = kalimera_ui()
+    label_width = min(28, max(len(str(label)) for label, _ in rows))
+    ui.out(ui.section(title) + ui.rows([(label, value) for label, value in rows], label_width=label_width))
 
 
 # Число разделов мастера чистой установки.
@@ -207,34 +210,34 @@ INSTALL_SECTIONS = 7
 
 def ui_section(number: int, title: str, description: str = "") -> None:
     """Заголовок раздела. number 0 - отдельная команда вне мастера, без счётчика."""
-    print()
-    heading = f"[{number}/{INSTALL_SECTIONS}] {title}" if number else title
-    print(styled(f"┌── {heading} {'─' * max(0, ui_width() - len(heading) - 5)}", "cyan"))
+    ui = kalimera_ui()
+    note = f"раздел {number} из {INSTALL_SECTIONS}" if number else ""
+    output = ui.section(title, note)
     if description:
-        print(styled(f"└─ {description}", "dim"))
+        output.append("  " + ui.paint(description, "muted"))
+    ui.out(output)
 
 
 def ui_step(title: str, description: str) -> None:
+    ui = kalimera_ui()
     print()
-    print(styled(f"[▶] {title}", "cyan"))
-    print(styled(f"    {description}", "dim"))
+    print(f"  {ui.paint('▶', 'title')} {ui.paint(title, 'strong')}")
+    print("    " + ui.paint(description, "muted"))
 
 
 def ui_success(message: str) -> None:
-    ui_panel("ГОТОВО", [f"✓ {message}"], "green")
+    ui = kalimera_ui()
+    ui.out([""] + ui.box("OK", message))
 
 
 def show_installer_banner() -> None:
-    ui_panel(
-        "KALIMERAWG · ИНТЕРАКТИВНАЯ УСТАНОВКА",
-        [
-            "ENTRY сервер  →  AWG 3+  →  EXIT сервер",
-            "Управляемый DNS · маршрутизация RU · SOAX/SOCKS5 · защита SSH",
-            "Значение в [квадратных скобках] принимается клавишей Enter.",
-            "Секреты вводятся без отображения и сохраняются в Ansible Vault.",
-        ],
-        "magenta",
-    )
+    ui = kalimera_ui()
+    ui.out(ui.header("установка каскада", "ENTRY → EXIT"))
+    ui.out([
+        "  Управляемый DNS · маршрутизация RU · SOCKS5 · резервный EXIT · защита SSH",
+        "  " + ui.paint("Значение в [квадратных скобках] принимается клавишей Enter.", "muted"),
+        "  " + ui.paint("Секреты вводятся без отображения и сохраняются в Ansible Vault.", "muted"),
+    ])
 
 
 def migrate_production_inventory(production: Path) -> bool:
@@ -1212,6 +1215,97 @@ def set_dns_via_exit(production: Path, enabled: bool) -> bool:
     return True
 
 
+EXIT_WARP_KEY = "exit_warp_enabled"
+# Что владелец должен знать до включения выхода через WARP. Эти же строки
+# показывает мастер чистой установки.
+EXIT_WARP_NOTICE = [
+    "Зарубежный трафик клиентов и запросы резолвера на каждом EXIT будут уходить в",
+    "интернет через Cloudflare WARP, а не с собственного адреса сервера: адрес, с",
+    "которым соединяется ENTRY, и адрес, который видят сайты, станут разными.",
+    "WARP - сторонняя бесплатная служба. С каждого EXIT в Cloudflare регистрируется",
+    "устройство, а для запасного протокола MASQUE - второе, и от вашего имени",
+    "принимаются условия использования Cloudflare.",
+    "Лицензия WARP личная. Общий выход нескольких людей через неофициальный клиент",
+    "ею не предусмотрен: Cloudflare может ограничить или прекратить обслуживание",
+    "без предупреждения.",
+    "Сайты увидят адреса Cloudflare. Часть сайтов показывает таким адресам проверку",
+    "«вы не робот» или отказывает во входе.",
+    "Пока WARP неисправен, трафик сам идёт напрямую, с собственного адреса сервера,",
+    "и возвращается на WARP, когда тот снова работает. О каждом таком переходе",
+    "приходит уведомление в Telegram, если оно настроено. Описание: docs/exit-warp.md.",
+]
+EXIT_WARP_QUESTION = "Принять условия Cloudflare WARP и включить выход через WARP"
+
+
+def stdin_is_terminal() -> bool:
+    """Есть ли у установщика терминал, в котором владелец может ответить сам."""
+    try:
+        return sys.stdin.isatty()
+    except (AttributeError, ValueError):
+        return False
+
+
+def confirm_exit_warp() -> bool:
+    """Показать условия выхода через WARP и получить явное согласие владельца."""
+    ui_panel("ВЫХОД ЧЕРЕЗ CLOUDFLARE WARP", EXIT_WARP_NOTICE, "yellow")
+    return prompt_bool(EXIT_WARP_QUESTION, False)
+
+
+def set_exit_warp(production: Path, enabled: bool) -> bool:
+    """Записать в inventory, включён ли выход через WARP на EXIT.
+
+    Меняется одна переменная, общая для всех серверов: по ней роль exit_warp
+    ставит или снимает сторожа на каждом EXIT, а роль security - правило UFW.
+    Согласие владельца эта функция не спрашивает: его получают enable_exit_warp
+    и мастер чистой установки.
+    """
+    all_vars_path = production / "group_vars" / "all" / "main.yml"
+    if not all_vars_path.is_file():
+        fail("Для настройки выхода через WARP нужен production inventory")
+    all_vars = load_yaml(all_vars_path)
+    if bool(all_vars.get(EXIT_WARP_KEY, False)) == enabled:
+        print(
+            "Выход через WARP уже включён."
+            if enabled
+            else "Выход через WARP уже выключен."
+        )
+        return False
+    all_vars[EXIT_WARP_KEY] = enabled
+    yaml_write(all_vars_path, all_vars)
+    print(
+        "Production inventory обновлён: выход через WARP включён; устройство WARP на "
+        "каждом EXIT зарегистрирует и сторожа поставит текущий deploy."
+        if enabled
+        else "Production inventory обновлён: выход через WARP выключен; сторожа, правила и "
+        "интерфейс на каждом EXIT снимет текущий deploy. Регистрация WARP на серверах остаётся."
+    )
+    return True
+
+
+def enable_exit_warp(production: Path) -> bool:
+    """Включить выход через WARP на работающем каскаде после согласия владельца.
+
+    Без терминала согласие получить не от кого, поэтому команда отказывает: чужие
+    условия использования не принимаются молча.
+    """
+    all_vars_path = production / "group_vars" / "all" / "main.yml"
+    if not all_vars_path.is_file():
+        fail("Для настройки выхода через WARP нужен production inventory")
+    if load_yaml(all_vars_path).get(EXIT_WARP_KEY, False):
+        print("Выход через WARP уже включён.")
+        return False
+    if not stdin_is_terminal():
+        fail(
+            "Выход через WARP включается только с согласия владельца: установщик "
+            "показывает условия Cloudflare WARP и ждёт ответа. Запустите команду в "
+            "терминале: kalimera-deploy --resume --enable-exit-warp"
+        )
+    if not confirm_exit_warp():
+        print("Выход через WARP оставлен выключенным.")
+        raise SystemExit(0)
+    return set_exit_warp(production, True)
+
+
 LOSS_SWITCH_KEY = "entry_exit_path_loss_switch_enabled"
 
 
@@ -1249,6 +1343,54 @@ def set_loss_switch(production: Path, enabled: bool) -> bool:
         if enabled
         else "Production inventory обновлён: путь до EXIT меняется, только когда перестал "
         "отвечать."
+    )
+    return True
+
+
+REVERSE_PROBE_KEY = "exit_reverse_probe_enabled"
+REVERSE_PROBE_QUESTION = (
+    "Обратная проверка: EXIT, который перестал слышать ENTRY, сам отправляет ему запросы"
+)
+
+
+def set_reverse_probe(production: Path, enabled: bool) -> bool:
+    """Включить или выключить обратную проверку (docs/reverse-probe.md).
+
+    Меняется одна переменная, общая для всех серверов: по ней роль
+    exit_reverse_probe ставит или снимает программу на каждом EXIT, а
+    переключатель путей на ENTRY считает её запросы и отвечает на них. Результат
+    читает переключатель путей, а он работает только с резервным EXIT, поэтому
+    включение без него отклоняется.
+    """
+    all_vars_path = production / "group_vars" / "all" / "main.yml"
+    entry_path = production / "group_vars" / "entry.yml"
+    if not all_vars_path.is_file() or not entry_path.is_file():
+        fail("Для настройки обратной проверки нужен production inventory")
+    all_vars = load_yaml(all_vars_path)
+    if enabled and not load_yaml(entry_path).get("entry_standby_exit_enabled"):
+        fail(
+            "Обратная проверка работает только с резервным EXIT: её результат записывает "
+            "переключатель путей, которого без резервного сервера нет. Сначала подключите "
+            "его: kalimera-deploy --resume --enable-standby-exit"
+        )
+    if bool(all_vars.get(REVERSE_PROBE_KEY, False)) == enabled:
+        print(
+            "Обратная проверка уже включена."
+            if enabled
+            else "Обратная проверка уже выключена."
+        )
+        return False
+    if enabled:
+        all_vars[REVERSE_PROBE_KEY] = True
+    else:
+        del all_vars[REVERSE_PROBE_KEY]
+    yaml_write(all_vars_path, all_vars)
+    print(
+        "Production inventory обновлён: обратная проверка включена; программу на каждом "
+        "EXIT и правила на ENTRY поставит текущий deploy."
+        if enabled
+        else "Production inventory обновлён: обратная проверка выключена; программу на "
+        "каждом EXIT и правила на ENTRY снимет текущий deploy."
     )
     return True
 
@@ -2202,10 +2344,14 @@ def disable_standby_exit(production: Path, vault_password: Path) -> bool:
         yaml_write(entry_path, entry_vars)
     # Холодный резерв без резервного EXIT не имеет смысла, а на основном EXIT по
     # этой переменной awg-health перестал бы ждать свежего рукопожатия.
+    # Обратную проверку читает переключатель путей: без него программа на
+    # основном EXIT отправляла бы запросы, которые никто не считает.
     if all_vars_path.is_file():
         all_vars = load_yaml(all_vars_path)
-        if COLD_STANDBY_KEY in all_vars:
-            del all_vars[COLD_STANDBY_KEY]
+        stale_keys = [key for key in (COLD_STANDBY_KEY, REVERSE_PROBE_KEY) if key in all_vars]
+        if stale_keys:
+            for key in stale_keys:
+                del all_vars[key]
             yaml_write(all_vars_path, all_vars)
     update_production_vault(production, vault_password, remove=STANDBY_EXIT_VAULT_KEYS)
     ports = {
@@ -2413,6 +2559,11 @@ class InstallResilience(NamedTuple):
     loss_switch: bool
     # Действует вместе с резервным EXIT, пока от него не отказались.
     cold_standby: bool = True
+    # Выход через WARP: только после явного согласия владельца.
+    exit_warp: bool = False
+    # Обратная проверка: измерение, которое добавляет трафик; только с резервным
+    # EXIT и только по отдельному ответу.
+    reverse_probe: bool = False
 
 
 def ask_install_standby_exit(
@@ -2516,6 +2667,9 @@ def ask_install_resilience(
             "Холодный резерв - туннель до сервера, который не несёт трафик, закрыт между",
             "проверками: постоянного второго канала с адреса ENTRY нет. Действует вместе",
             "с резервным EXIT; выключается командой --disable-cold-standby.",
+            "Обратная проверка - измерение для каскада с резервным EXIT: сервер,",
+            "который перестал слышать ENTRY, сам отправляет ему короткие запросы, и по",
+            "ним видно, односторонняя ли блокировка. Спрашивается отдельно.",
             "Всё ставится этим же запуском. Отказаться можно от любой части: позже она",
             "включается командой kalimera-deploy --resume.",
         ],
@@ -2543,8 +2697,16 @@ def ask_install_resilience(
             cold_standby = prompt_bool(
                 "Холодный резерв: туннель до EXIT без трафика закрыт между проверками", True
             )
+    # Обратная проверка - измерение, а не защита, и она добавляет исходящий
+    # трафик EXIT: общий ответ «включить всё» на неё не распространяется. Без
+    # резервного EXIT её результат некому записать, и вопрос не задаётся.
+    reverse_probe = standby is not None and prompt_bool(REVERSE_PROBE_QUESTION, False)
+    # Отдельный вопрос с ответом «нет» по умолчанию: функция принимает условия
+    # сторонней службы, и общий ответ «включить всё» на неё не распространяется.
+    exit_warp = confirm_exit_warp()
     return InstallResilience(
-        standby, transit_tls, size_masking, dns_via_exit, loss_switch, cold_standby
+        standby, transit_tls, size_masking, dns_via_exit, loss_switch, cold_standby, exit_warp,
+        reverse_probe,
     )
 
 
@@ -2559,10 +2721,14 @@ def install_resilience_summary(resilience: InstallResilience) -> str:
             parts.append("уход с теряющего пути")
         if resilience.cold_standby:
             parts.append("холодный резерв")
+        if resilience.reverse_probe:
+            parts.append("обратная проверка")
     if resilience.size_masking:
         parts.append("маскировка размеров пакетов")
     if resilience.dns_via_exit:
         parts.append("зарубежный DNS через резолвер EXIT")
+    if resilience.exit_warp:
+        parts.append("выход через WARP")
     return ", ".join(parts)
 
 
@@ -2596,8 +2762,13 @@ def apply_install_resilience(
         # Холодный резерв действует сам; записывается только отказ от него.
         if not resilience.cold_standby:
             set_cold_standby(inventory, False)
+        if resilience.reverse_probe:
+            set_reverse_probe(inventory, True)
     if resilience.dns_via_exit:
         set_dns_via_exit(inventory, True)
+    # Согласие владельца получено в мастере: здесь только запись в inventory.
+    if resilience.exit_warp:
+        set_exit_warp(inventory, True)
 
 
 def disable_fallback_transport(production: Path, vault_password: Path) -> bool:
@@ -3618,18 +3789,17 @@ def cleanup_deployment(repo: Path, hosts: Path, vault_password: Path) -> None:
     except (KeyError, OSError, TypeError, ValueError, yaml.YAMLError):
         # Cleanup остаётся best-effort даже для частично записанного inventory.
         pass
+    argv = [
+        ansible_playbook,
+        "-i",
+        str(hosts),
+        str(repo / "playbooks" / "cleanup.yml"),
+        "--vault-password-file",
+        str(vault_password),
+    ]
     try:
-        subprocess.run(
-            [
-            ansible_playbook,
-            "-i",
-            str(hosts),
-            str(repo / "playbooks" / "cleanup.yml"),
-            "--vault-password-file",
-            str(vault_password),
-            ],
-            check=False,
-        )
+        if not run_quiet_step(argv, "завершение: таймеры обновлений Ubuntu и отметки deploy"):
+            subprocess.run(argv, check=False)
     except OSError:
         # Аварийная очистка не должна скрывать исходную ошибку установки.
         return
@@ -6042,9 +6212,35 @@ def show_deployment_summary(production: Path) -> None:
         resilience_rows.append(("Первый пакет I1", "QUIC-подобный · --enable-dns-signature"))
     elif signatures == {"dns"}:
         resilience_rows.append(("Первый пакет I1", "ответ DNS, свой у этой установки"))
+    resilience_rows.append(
+        (
+            "Обратная проверка",
+            (
+                "EXIT, который не слышит ENTRY, отправляет ему запросы; итог: exit-path status"
+                if all_vars.get(REVERSE_PROBE_KEY)
+                else "нет · --enable-reverse-probe"
+            )
+            if isinstance(standby_node, dict)
+            else "нет · нужен резервный EXIT",
+        )
+    )
+    exit_warp_on = bool(all_vars.get(EXIT_WARP_KEY, False))
+    resilience_rows.append(
+        (
+            "Выход через WARP",
+            "на каждом EXIT; пока WARP неисправен, трафик идёт напрямую"
+            if exit_warp_on
+            else "нет · --enable-exit-warp",
+        )
+    )
 
     architecture_rows: list[tuple[str, object]] = [
-        ("Основной маршрут", "VPN-клиент → ENTRY → EXIT → Интернет"),
+        (
+            "Основной маршрут",
+            "VPN-клиент → ENTRY → EXIT → Cloudflare WARP → Интернет"
+            if exit_warp_on
+            else "VPN-клиент → ENTRY → EXIT → Интернет",
+        ),
     ]
     if front_nodes:
         architecture_rows.append(
@@ -6256,9 +6452,8 @@ def start_deploy_progress(stages: list[str], state_root: Path, hosts_path: Path)
         DEPLOY_PROGRESS = deploy_progress.DeployProgress(
             stages, state_root / deploy_progress.PROFILE_NAME, groups=groups
         )
-        # Между шагами строка остаётся закреплённой. Если установщик завершится
-        # в это время (ошибка, Ctrl+C), терминал не должен остаться с урезанной
-        # областью прокрутки.
+        # Экран хода прячет курсор. Если установщик завершится посреди шага
+        # (ошибка, Ctrl+C), терминал должен получить его обратно.
         atexit.register(release_progress_footer)
     except (OSError, AttributeError, TypeError, ValueError, yaml.YAMLError):
         DEPLOY_PROGRESS = None
@@ -6269,29 +6464,135 @@ def _raise_keyboard_interrupt(_number: int, _frame: object) -> None:
 
 
 def release_progress_footer() -> None:
-    """Вернуть терминалу обычную прокрутку при любом выходе из установщика."""
+    """Вернуть терминалу курсор при любом выходе из установщика."""
     tracker = DEPLOY_PROGRESS
-    if tracker is not None and tracker.footer_held:
-        tracker.footer_held = False
-        deploy_progress.reset_terminal(sys.stdout)
+    if tracker is not None:
+        tracker.release_view()
 
 
 def finish_deploy_progress() -> None:
     """Сообщить, сколько занял deploy, и закончить счёт."""
     global DEPLOY_PROGRESS
     tracker, DEPLOY_PROGRESS = DEPLOY_PROGRESS, None
+    if tracker is not None:
+        tracker.release_view()
     if tracker is not None and tracker.active and tracker.runs:
-        # Строка могла остаться закреплённой после шага, за которым по плану шёл
-        # ещё один: итог печатается уже в обычный терминал.
-        deploy_progress.reset_terminal(sys.stdout)
         print(tracker.summary())
+        if tracker.log_path is not None:
+            print(f"Полный вывод Ansible: {tracker.log_path} (в памяти, до перезагрузки сервера).")
+
+
+def run_quiet_step(argv: list[str], title: str) -> bool:
+    """Служебный запуск ansible-playbook после шагов deploy: на экране одна строка.
+
+    Вывод Ansible идёт в журнал deploy, как у шагов. Раньше завершающая очистка
+    печатала свои задачи прямо в терминал и уносила экран deploy вверх. False -
+    экрана нет (вывод идёт не в терминал): вызывающий запускает команду как раньше.
+    """
+    if not deploy_progress.live_view_supported(sys.stdout):
+        return False
+    tracker = DEPLOY_PROGRESS
+    log_path = tracker.log_path if tracker is not None else None
+    if log_path is None:
+        directory = deploy_progress.log_directory()
+        log_path = deploy_progress.new_log_file(directory) if directory is not None else None
+    if log_path is None:
+        return False
+    ui = kalimera_ui()
+    painter = deploy_progress.LivePainter(sys.stdout)
+    started = time.monotonic()
+    env = {**os.environ, "ANSIBLE_NOCOLOR": "1", "ANSIBLE_FORCE_COLOR": "0"}
+    try:
+        with open(log_path, "ab") as log:
+            log.write(f"\n=== {title} ===\n".encode("utf-8"))
+            log.flush()
+            process = subprocess.Popen(argv, env=env, stdout=log, stderr=subprocess.STDOUT)
+            while process.poll() is None:
+                clock = deploy_progress.format_clock(time.monotonic() - started)
+                painter.paint([f"  {ui.paint('▶', 'title')} {ui.fit(title, ui.width - 12)} {ui.paint(clock, 'muted')}"])
+                time.sleep(deploy_progress.VIEW_INTERVAL_SECONDS)
+        took = deploy_progress.format_duration(time.monotonic() - started)
+        if process.returncode == 0:
+            painter.paint([f"  {ui.paint('✓', 'OK')} {ui.fit(title, ui.width - 12)} · {took}"])
+        else:
+            painter.paint([
+                "  " + ui.paint(ui.fit(f"! {title}: не выполнено", ui.width - 2), "WARN"),
+                "  " + ui.paint(ui.fit(f"Журнал: {log_path}", ui.width - 2), "muted"),
+            ])
+    finally:
+        painter.release()
+    return True
+
+
+class FinalReport:
+    """Итог deploy одной рамкой внизу экрана.
+
+    После последнего шага установщик печатает несколько отдельных сообщений:
+    копия состояния контроллера, сколько занял deploy, где журнал, что именно
+    сделано. В терминале они собираются и выводятся рамкой в общем стиле. Без
+    терминала сообщения печатаются как раньше, строка за строкой.
+    """
+
+    TROUBLE = ("не обновлена", "не сохранена", "не создана", "не выполнено")
+
+    def __init__(self) -> None:
+        self.buffer: io.StringIO | None = None
+        self.stream = None
+        self.lines: list[str] | None = None
+
+    def begin(self) -> None:
+        if self.buffer is not None or not color_output_enabled():
+            return
+        self.stream = sys.stdout
+        self.buffer = io.StringIO()
+        sys.stdout = self.buffer
+        # Установщик может остановиться до итога: терминал получает свой вывод обратно.
+        atexit.register(self.restore)
+
+    def restore(self) -> None:
+        """Вернуть вывод в терминал; собранное, но не показанное печатается как есть."""
+        self.stop()
+        lines, self.lines = self.lines, None
+        atexit.unregister(self.restore)
+        for line in lines or []:
+            print(line)
+
+    def stop(self) -> bool:
+        """Закончить сбор: дальнейший вывод идёт в терминал. False - сбор не вёлся."""
+        buffer, self.buffer = self.buffer, None
+        if buffer is None:
+            return self.lines is not None
+        if sys.stdout is buffer:
+            sys.stdout = self.stream
+        self.lines = [line.strip() for line in buffer.getvalue().splitlines() if line.strip()]
+        return True
+
+    def emit(self, title: str) -> bool:
+        """Показать рамку с собранными сообщениями: она последняя на экране."""
+        lines, self.lines = self.lines, None
+        if lines is None:
+            return False
+        atexit.unregister(self.restore)
+        status = "WARN" if any(mark in line for line in lines for mark in self.TROUBLE) else "OK"
+        ui = kalimera_ui()
+        ui.out([""] + ui.box(status, title, lines))
+        return True
+
+    def show(self, title: str) -> bool:
+        """Закончить сбор и сразу показать рамку. False - сбор не вёлся."""
+        return self.stop() and self.emit(title)
+
+
+DEPLOY_FINAL = FinalReport()
 
 
 def run_playbook(argv: list[str], kind: str) -> None:
     """Запустить ansible-playbook как этап deploy.
 
-    Если счёт хода ведётся, запуск получает окружение с включённым плагином: тот
-    печатает проценты выполнения и приблизительное время до конца.
+    Если счёт хода ведётся, запуск получает окружение с включённым плагином. В
+    терминале шаг показывается экраном хода: шаги, текущая задача, серверы,
+    последние изменения, процент и время; вывод Ansible при этом идёт в журнал.
+    Без терминала плагин печатает проценты строками в потоке вывода.
     """
     tracker = DEPLOY_PROGRESS
     if tracker is None or not tracker.active:
@@ -6300,7 +6601,16 @@ def run_playbook(argv: list[str], kind: str) -> None:
     started = time.monotonic()
     finished = False
     try:
-        run(argv, env=tracker.environment(dict(os.environ), kind))
+        code: int | None = None
+        if deploy_progress.live_view_supported(sys.stdout):
+            code = tracker.run_stage(argv, kind, dict(os.environ), sys.stdout)
+        if code is None:
+            run(argv, env=tracker.environment(dict(os.environ), kind))
+        elif code != 0:
+            fail(
+                "Шаг deploy завершился с ошибкой; секретные данные не показаны. "
+                f"Полный вывод Ansible: {tracker.log_path}"
+            )
         finished = True
     except SystemExit:
         tracker.end(time.monotonic() - started, ok=False)
@@ -6308,13 +6618,7 @@ def run_playbook(argv: list[str], kind: str) -> None:
     finally:
         if finished:
             tracker.end(time.monotonic() - started)
-        # Строку о ходе плагин закрепляет внизу терминала. После успешного шага,
-        # за которым идёт следующий, она остаётся на месте: иначе на каждой смене
-        # шага строка пропадала бы. После последнего шага, ошибки или прерванного
-        # запуска терминал возвращается к обычной прокрутке.
-        if not (finished and tracker.footer_held):
-            tracker.footer_held = False
-            deploy_progress.reset_terminal(sys.stdout)
+        tracker.release_view()
 
 
 def ansible(
@@ -7845,6 +8149,23 @@ def main() -> None:
         help="при --resume вернуть зарубежные имена на серверы DoT, запросы идут с ENTRY",
     )
     parser.add_argument(
+        "--enable-exit-warp",
+        action="store_true",
+        help=(
+            "при --resume направить зарубежный трафик каждого EXIT в интернет через "
+            "Cloudflare WARP: сайты видят адрес Cloudflare, а не адрес сервера; пока WARP "
+            "неисправен, трафик сам идёт напрямую; покажет условия и спросит согласие"
+        ),
+    )
+    parser.add_argument(
+        "--disable-exit-warp",
+        action="store_true",
+        help=(
+            "при --resume выключить выход через WARP: трафик снова выходит с собственного "
+            "адреса каждого EXIT, сторож и его правила снимаются"
+        ),
+    )
+    parser.add_argument(
         "--enable-loss-switch",
         action="store_true",
         help=(
@@ -7856,6 +8177,24 @@ def main() -> None:
         "--disable-loss-switch",
         action="store_true",
         help="при --resume менять путь до EXIT, только когда он перестал отвечать",
+    )
+    parser.add_argument(
+        "--enable-reverse-probe",
+        action="store_true",
+        help=(
+            "при --resume включить обратную проверку: EXIT, который перестал слышать "
+            "ENTRY, отправляет ему короткие запросы по TCP и UDP, а переключатель путей "
+            "записывает в отказ пути, дошли ли они и вернулись ли ответы; маршруты не "
+            "меняются; нужен резервный EXIT"
+        ),
+    )
+    parser.add_argument(
+        "--disable-reverse-probe",
+        action="store_true",
+        help=(
+            "при --resume выключить обратную проверку: программа на каждом EXIT и "
+            "правила на ENTRY снимаются"
+        ),
     )
     parser.add_argument(
         "--enable-cold-standby",
@@ -8073,6 +8412,8 @@ def main() -> None:
             ("--disable-loss-switch", args.disable_loss_switch),
             ("--enable-cold-standby", args.enable_cold_standby),
             ("--disable-cold-standby", args.disable_cold_standby),
+            ("--enable-reverse-probe", args.enable_reverse_probe),
+            ("--disable-reverse-probe", args.disable_reverse_probe),
         )
         if value
     ]
@@ -8084,6 +8425,8 @@ def main() -> None:
         parser.error("--enable-loss-switch и --disable-loss-switch нельзя указывать вместе")
     if args.enable_cold_standby and args.disable_cold_standby:
         parser.error("--enable-cold-standby и --disable-cold-standby нельзя указывать вместе")
+    if args.enable_reverse_probe and args.disable_reverse_probe:
+        parser.error("--enable-reverse-probe и --disable-reverse-probe нельзя указывать вместе")
     if args.enable_ru_proxy and args.disable_ru_proxy:
         parser.error("--enable-ru-proxy и --disable-ru-proxy нельзя указывать вместе")
     if args.enable_telegram and args.disable_telegram:
@@ -8208,6 +8551,8 @@ def main() -> None:
             ("--disable-size-masking", args.disable_size_masking),
             ("--enable-dns-signature", args.enable_dns_signature),
             ("--disable-dns-signature", args.disable_dns_signature),
+            ("--enable-exit-warp", args.enable_exit_warp),
+            ("--disable-exit-warp", args.disable_exit_warp),
         )
         if value
     ]
@@ -8285,11 +8630,13 @@ def main() -> None:
             fail("Не найден production inventory или внешний пароль Ansible Vault")
         start_deploy_progress(["terminal.yml"], state_root, hosts_path)
         ansible(repo, hosts_path, vault_password, "playbooks/terminal.yml")
+        DEPLOY_FINAL.begin()
         finish_deploy_progress()
         print(
             "Терминальный интерфейс всех активных серверов обновлён без изменения SSH, "
             "AWG, UFW, DNS и маршрутизации."
         )
+        DEPLOY_FINAL.show("deploy завершён")
         return
     if args.resume:
         hosts_path = production / "hosts.yml"
@@ -8374,6 +8721,10 @@ def main() -> None:
             set_dns_signature(production, True)
         if args.disable_dns_signature:
             set_dns_signature(production, False)
+        if args.enable_exit_warp:
+            enable_exit_warp(production)
+        if args.disable_exit_warp:
+            set_exit_warp(production, False)
         if args.replace_front:
             prepare_front_replacement(production, vault_password)
         show_front_deploy_state(production)
@@ -8411,6 +8762,10 @@ def main() -> None:
             set_cold_standby(production, True)
         if args.disable_cold_standby:
             set_cold_standby(production, False)
+        if args.enable_reverse_probe:
+            set_reverse_probe(production, True)
+        if args.disable_reverse_probe:
+            set_reverse_probe(production, False)
         update_saved_client_configs_cps(state_root / "clients")
         signature_entry_path = production / "group_vars" / "entry.yml"
         if signature_entry_path.is_file():
@@ -8683,6 +9038,7 @@ def main() -> None:
         seal_local_controller_state(production)
         cleanup_deployment(repo, hosts_path, vault_password)
         atexit.unregister(cleanup_callback)
+        DEPLOY_FINAL.begin()
         # Копия состояния контроллера обновляется после каждого применения. Её
         # неудача не отменяет успешный deploy: о ней сообщит cascade-check.
         try:
@@ -8807,6 +9163,21 @@ def main() -> None:
                 "каскад проверен. Выданные клиентские конфиги работают как раньше; "
                 "конфиг, выданный заново (vpn-user export ИМЯ), несёт QUIC-подобный I1."
             )
+        elif args.enable_exit_warp:
+            print(
+                "Выход через WARP установлен, каскад проверен. Трафик переходит на WARP не "
+                "сразу: сторож на каждом EXIT сначала убеждается, что туннель до Cloudflare "
+                "исправен. Если регистрация в Cloudflare не удалась, сервер остаётся на "
+                "прямом выходе, а следующий kalimera-deploy --resume повторит её. "
+                "Состояние на каждом EXIT: exit-warp status; по всему каскаду: "
+                "cascade-check. Описание: docs/exit-warp.md."
+            )
+        elif args.disable_exit_warp:
+            print(
+                "Выход через WARP выключен, каскад проверен. Зарубежный трафик снова "
+                "выходит с собственного адреса каждого EXIT. Регистрация WARP на серверах "
+                "сохранена: повторное включение не регистрирует устройства заново."
+            )
         elif (
             args.enable_ru_proxy
             or args.disable_ru_proxy
@@ -8818,6 +9189,8 @@ def main() -> None:
             or args.disable_loss_switch
             or args.enable_cold_standby
             or args.disable_cold_standby
+            or args.enable_reverse_probe
+            or args.disable_reverse_probe
         ):
             # Итог называет то, что изменилось: общее "повторно применена" не говорило,
             # включилась ли функция.
@@ -8843,6 +9216,19 @@ def main() -> None:
                 print(
                     "Холодный резерв выключен, каскад проверен. Туннели до обоих EXIT снова "
                     "работают постоянно."
+                )
+            if args.enable_reverse_probe:
+                print(
+                    "Обратная проверка включена, каскад проверен. EXIT, который перестал "
+                    "слышать ENTRY, отправляет ему короткие запросы; дошли ли они и вернулись "
+                    "ли ответы, показывает exit-path status на ENTRY, а что отправлено - "
+                    "reverse-probe status на EXIT. Маршруты от этого не меняются. Описание: "
+                    "docs/reverse-probe.md."
+                )
+            if args.disable_reverse_probe:
+                print(
+                    "Обратная проверка выключена, каскад проверен. Программа на каждом EXIT и "
+                    "правила на ENTRY сняты; записи о прошлых отказах сохранены."
                 )
             if args.enable_dns_via_exit:
                 print(
@@ -8878,11 +9264,14 @@ def main() -> None:
             notice = sing_box_update_notice(repo, production)
             if notice:
                 print(notice)
+        # Итог - последним на экране: после сводки конфигурации и паролей.
+        DEPLOY_FINAL.stop()
         show_deployment_summary(production)
         if pending_account_passwords:
             show_generated_account_passwords(pending_account_passwords)
             mark_account_passwords_delivered(production)
             pending_account_passwords.clear()
+        DEPLOY_FINAL.emit("deploy завершён: каскад настроен и проверен")
         return
     if production.exists():
         fail(
@@ -10084,17 +10473,22 @@ def main() -> None:
     seal_local_controller_state(production)
     cleanup_deployment(repo, hosts_path, vault_password)
     atexit.unregister(cleanup_callback)
+    DEPLOY_FINAL.begin()
     try:
         run_controller_backup(repo, production, vault_password)
     except SystemExit as backup_error:
         print(f"Резервная копия контроллера не создана: {backup_error}")
 
     finish_deploy_progress()
-    ui_success("Все активные серверы настроены, проверены и готовы к работе.")
+    collected = DEPLOY_FINAL.stop()
+    if not collected:
+        ui_success("Все активные серверы настроены, проверены и готовы к работе.")
     show_deployment_summary(production)
     show_generated_account_passwords(account_passwords)
     mark_account_passwords_delivered(production)
     account_passwords.clear()
+    # Итог - последним на экране: после сводки конфигурации и паролей.
+    DEPLOY_FINAL.emit("установка завершена: все активные серверы настроены, проверены и готовы к работе")
 
 
 if __name__ == "__main__":

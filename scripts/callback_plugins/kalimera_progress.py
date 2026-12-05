@@ -3,22 +3,22 @@
 Включается только установщиком (scripts/lib/interactive_deploy.py) через
 переменные окружения; без них ничего не делает. Расчёты лежат в
 scripts/lib/deploy_progress.py, здесь - только связь с Ansible: план задач до
-начала этапа, отметка начавшейся задачи и показ хода. В терминале это строка,
-закреплённая внизу экрана и обновляемая каждую секунду; когда вывод идёт в
-файл - обычная строка в потоке раз в четверть минуты.
+начала этапа, отметка начавшейся задачи и показ хода. Экран хода рисует сам
+установщик: ему плагин передаёт события (задача началась, сервер ответил,
+процент и остаток времени) через файл. В поток вывода Ansible - в журнал deploy
+или в терминал, когда экрана нет, - идёт обычная строка раз в четверть минуты.
 """
 
 from __future__ import annotations
 
-import atexit
 import importlib.util
+import json
 import os
 import sys
 import threading
 import time
 from pathlib import Path
 
-from ansible import constants as C
 from ansible.playbook.block import Block
 from ansible.plugins.callback import CallbackBase
 
@@ -106,9 +106,13 @@ class CallbackModule(CallbackBase):
         self.elapsed_before = _number(deploy_progress.ENV_ELAPSED)
         self.floor = int(_number(deploy_progress.ENV_FLOOR))
         self.interval = max(1.0, _number(deploy_progress.ENV_INTERVAL, deploy_progress.LINE_INTERVAL_SECONDS))
-        self.footer: deploy_progress.Footer | None = None
-        self.hold = os.environ.get(deploy_progress.ENV_HOLD, "") == "1"
-        self.held = os.environ.get(deploy_progress.ENV_HELD, "") == "1"
+        # Файл событий для экрана установщика; без него плагин только печатает строки.
+        self.events_path = os.environ.get(deploy_progress.ENV_EVENTS, "")
+        self.events = None
+        self.events_lock = threading.Lock()
+        # Сообщение об ошибке элемента цикла: итог задачи называет только «One or
+        # more items failed».
+        self.item_failures: dict[str, str] = {}
         profile = os.environ.get(deploy_progress.ENV_PROFILE, "")
         self.profile_path = Path(profile) if profile else None
         self.groups = {name for name in os.environ.get(deploy_progress.ENV_GROUPS, "").split(",") if name}
@@ -133,28 +137,93 @@ class CallbackModule(CallbackBase):
             self.active = False
             self._display.vv(f"kalimera_progress: план этапа не построен: {error}")
             return
+        self._open_events()
         self._line(force=True)
-        self._open_footer()
+        self._emit_progress()
         self.heartbeat = threading.Thread(target=self._beat, name="kalimera-progress", daemon=True)
         self.heartbeat.start()
 
-    def _open_footer(self) -> None:
-        """Закрепить строку о ходе внизу терминала, если вывод идёт в терминал.
+    # События для экрана установщика.
 
-        Поток задач Ansible быстро уносит обычную строку вверх. Закреплённая
-        остаётся на месте и обновляется каждую секунду. В файл или через tee
-        управляющие последовательности не пишутся: там остаются обычные строки.
-        """
-        if not deploy_progress.terminal_supports_footer(sys.stdout):
+    def _open_events(self) -> None:
+        if not self.events_path:
             return
-        footer = deploy_progress.Footer(sys.stdout, self._display._lock, color=not C.ANSIBLE_NOCOLOR)
-        if not footer.open(held=self.held):
+        try:
+            self.events = open(self.events_path, "a", encoding="utf-8")  # noqa: SIM115 - живёт до конца запуска
+        except OSError:
+            self.events = None
+
+    def _emit(self, **event) -> None:
+        """Одно событие - одна строка JSON. Ошибка записи deploy не останавливает."""
+        if self.events is None:
             return
-        self.footer = footer
-        # Запуск, прерванный до итогов (Ctrl+C), не должен оставить терминал с
-        # урезанной областью прокрутки.
-        atexit.register(footer.close)
-        self._draw_footer()
+        try:
+            with self.events_lock:
+                self.events.write(json.dumps(event, ensure_ascii=False) + "\n")
+                self.events.flush()
+        except (OSError, ValueError):
+            self.events = None
+
+    def _emit_progress(self) -> None:
+        if self.events is None or not self.active or self.timeline is None:
+            return
+        with self.lock:
+            value = self._estimate(time.monotonic())
+        self._emit(e="progress", percent=value.percent, elapsed=round(value.elapsed, 1), remaining=round(value.remaining, 1))
+
+    @staticmethod
+    def _failure_text(result) -> str:
+        """Короткая причина ошибки для экрана. Вывод задач no_log не показывается."""
+        data = getattr(result, "_result", None) or {}
+        if data.get("censored") or getattr(getattr(result, "_task", None), "no_log", False):
+            return "вывод скрыт: задача отмечена no_log"
+        for key in ("msg", "stderr", "module_stderr", "stdout"):
+            value = data.get(key)
+            if isinstance(value, (list, tuple)):
+                value = "; ".join(str(item) for item in value)
+            if isinstance(value, str) and value.strip():
+                return " ".join(value.split())[:400]
+        return ""
+
+    def _result(self, result, status: str, message: str = "") -> None:
+        if self.events is None:
+            return
+        try:
+            host = str(result._host.get_name())
+            task = str(result._task.get_name())
+        except AttributeError:
+            return
+        self._emit(e="result", host=host, status=status, task=task, message=message)
+
+    def v2_runner_on_ok(self, result) -> None:
+        changed = bool((getattr(result, "_result", None) or {}).get("changed"))
+        self._result(result, "changed" if changed else "ok")
+
+    def v2_runner_on_skipped(self, result) -> None:
+        self._result(result, "skipped")
+
+    def v2_runner_on_unreachable(self, result) -> None:
+        self._result(result, "unreachable", self._failure_text(result))
+
+    def v2_runner_item_on_failed(self, result) -> None:
+        if self.events is None:
+            return
+        try:
+            self.item_failures[str(result._host.get_name())] = self._failure_text(result)
+        except AttributeError:
+            pass
+
+    def v2_runner_on_failed(self, result, ignore_errors=False) -> None:
+        if self.events is None:
+            return
+        message = self._failure_text(result)
+        try:
+            item_message = self.item_failures.pop(str(result._host.get_name()), "")
+        except AttributeError:
+            item_message = ""
+        if item_message and (not message or "items failed" in message):
+            message = item_message
+        self._result(result, "ignored" if ignore_errors else "failed", message)
 
     def _plan(self, playbook) -> None:
         names: list[tuple[str, str]] = []
@@ -182,11 +251,15 @@ class CallbackModule(CallbackBase):
     # События Ansible.
 
     def v2_playbook_on_play_start(self, play) -> None:
+        if self.events is not None:
+            self._emit(e="play", name=str(play.get_name()))
         index = self.first_index_of_play.get(str(getattr(play, "_uuid", "")))
         if index is not None:
             self._advance(index)
 
     def v2_playbook_on_task_start(self, task, is_conditional) -> None:
+        if self.events is not None:
+            self._emit(e="task", name=str(task.get_name()))
         index = self.index_by_uuid.get(str(getattr(task, "_uuid", "")))
         if index is not None:
             self._advance(index)
@@ -201,15 +274,8 @@ class CallbackModule(CallbackBase):
             self.timeline.finish(now)
             durations = dict(self.timeline.durations)
             final = self._estimate(now)
-        footer, self.footer = self.footer, None
-        if footer is not None:
-            if self.hold and not failed:
-                # Впереди следующий шаг: строка остаётся на экране с итогом этого
-                # шага, а не пропадает на время запуска следующего ansible-playbook.
-                footer.draw(lambda columns: deploy_progress.footer_text(self.label, final, columns))
-                footer.detach()
-            else:
-                footer.close()
+        self._emit(e="progress", percent=final.percent, elapsed=round(final.elapsed, 1), remaining=round(final.remaining, 1))
+        self._emit(e="end", failed=failed)
         if failed:
             return
         deploy_progress.save_stage(self.profile_path, self.kind, now - self.started, durations)
@@ -224,26 +290,16 @@ class CallbackModule(CallbackBase):
             self.timeline.start(index, time.monotonic())
         self._show()
 
-    def _footer_shown(self) -> bool:
-        footer = self.footer
-        return footer is not None and footer.active
-
     def _show(self) -> None:
-        """Обновить то, что видит оператор: закреплённую строку либо строку в потоке.
-
-        Окно, ставшее слишком маленьким, закреплённую строку снимает: тогда ход
-        снова печатается обычными строками.
-        """
-        if self._footer_shown():
-            self._draw_footer()
-        else:
-            self._line()
+        """Обновить то, что видит оператор: событие для экрана и строку в потоке."""
+        self._emit_progress()
+        self._line()
 
     def _beat(self) -> None:
         # Отдельный поток: событий Ansible нет, пока идёт одна долгая задача.
         # Любая ошибка здесь только прекращает строки, deploy идёт дальше.
         while not self.stop.wait(
-            deploy_progress.FOOTER_INTERVAL_SECONDS if self._footer_shown() else self.interval
+            deploy_progress.EVENT_INTERVAL_SECONDS if self.events is not None else self.interval
         ):
             try:
                 self._show()
@@ -264,14 +320,6 @@ class CallbackModule(CallbackBase):
         )
         self.floor = max(self.floor, value.percent)
         return value
-
-    def _draw_footer(self) -> None:
-        footer = self.footer
-        if footer is None or not self.active or self.timeline is None:
-            return
-        with self.lock:
-            value = self._estimate(time.monotonic())
-        footer.draw(lambda columns: deploy_progress.footer_text(self.label, value, columns))
 
     def _line(self, force: bool = False) -> None:
         if not self.active or self.timeline is None:

@@ -1,0 +1,161 @@
+---
+# Выход через WARP на EXIT (docs/exit-warp.md): трафик клиентов каскада и запросы
+# резолвера EXIT уходят в интернет через туннель WireGuard до Cloudflare WARP, а
+# не с собственного адреса сервера. Включается командой
+# kalimera-deploy --resume --enable-exit-warp, выключается --disable-exit-warp.
+# Роль выполняется на каждом EXIT, основном и резервном.
+exit_warp_enabled: false
+
+# Интерфейс туннеля до Cloudflare. При WireGuard его создаёт и настраивает
+# сторож, а не wg-quick; при MASQUE - программа usque. Имя одно для обоих
+# протоколов: от него зависят таблица маршрутов, правила и межсетевой экран.
+# Маршрут по умолчанию сервера не меняется.
+exit_warp_interface: kwarp
+# Таблица маршрутов с единственным маршрутом через интерфейс WARP.
+exit_warp_table: 4100
+# Четыре приоритета правил маршрутизации подряд, начиная с этого: два правила
+# постоянных и два, которые существуют, только пока трафик идёт через WARP.
+exit_warp_rule_priority: 4090
+# UDP-порт интерфейса WARP на этом сервере. Снаружи закрыт UFW: ответы
+# Cloudflare приходят как ответы на исходящие пакеты. Постоянный, чтобы
+# server-audit знал этот порт.
+exit_warp_listen_port: 51871
+# MTU из профиля WARP и наибольший размер сегмента TCP через него: MTU минус 40.
+exit_warp_mtu: 1280
+exit_warp_mss: 1240
+exit_warp_keepalive: 25
+
+# Как часто сторож проверяет туннель. Переключатель путей на ENTRY проверяет путь
+# раз в 10 секунд и уводит трафик на другой EXIT после трёх неудач: сторож должен
+# успеть вернуть прямой выход раньше.
+exit_warp_interval: 10s
+# Рукопожатие старше этого срока - туннель не работает. WireGuard обновляет ключ
+# раз в две минуты, пока через туннель идут пакеты.
+exit_warp_handshake_max_age_seconds: 180
+# Проверочная страница Cloudflare: запрос через туннель к каждому адресу по
+# очереди, до первого ответа. Сертификат выдан на сами адреса и проверяется.
+exit_warp_trace_hosts:
+  - 1.1.1.1
+  - 1.0.0.1
+# Пока рукопожатие свежее и проверочные адреса отвечают, прежнему хорошему ответу
+# страницы верят столько секунд и заново её не спрашивают.
+exit_warp_trace_interval_seconds: 60
+# Адреса вне сети Cloudflare: TCP-соединение через туннель без передачи данных.
+# Известный отказ WARP - сайты самой Cloudflare открываются, остальной интернет
+# нет: проверочная страница его не видит. Те же адреса проверяются напрямую,
+# чтобы отличить отказ WARP от потери связи самим сервером.
+exit_warp_probe_targets:
+  - [8.8.8.8, 443]
+  - [9.9.9.9, 443]
+  - [208.67.222.222, 443]
+exit_warp_probe_quorum: 2
+exit_warp_probe_timeout_seconds: 4
+# Сколько неудачных проверок подряд переводят трафик на собственный адрес сервера.
+exit_warp_fail_threshold: 2
+# Сколько секунд туннель должен быть исправен без перерыва, чтобы трафик вернулся
+# на WARP. Срок удваивается после каждого отказа, случившегося в течение часа
+# после предыдущего, до exit_warp_recover_max_seconds, и возвращается к исходному
+# через шесть часов без отказов.
+exit_warp_recover_seconds: 300
+exit_warp_recover_max_seconds: 3600
+# То же для первого включения после запуска сервера и после команды exit-warp on.
+exit_warp_start_seconds: 60
+# Порты WireGuard, которые документирует Cloudflare. Пока трафик идёт напрямую, а
+# рукопожатия нет, сторож перебирает их: шаг раз в exit_warp_endpoint_rotate_ticks
+# проверок.
+exit_warp_endpoint_ports: [2408, 500, 1701, 4500]
+# Другие адреса серверов Cloudflare. Адрес из профиля отвечает не всем сетям:
+# на первом настоящем EXIT рукопожатия с ним не было ни на одном порту. Сторож
+# пробует адреса по очереди: сначала все на порту из профиля, потом на
+# следующем. Сети 162.159.192.0/24 и 162.159.193.0/24 для WireGuard называет
+# документация Cloudflare; остальные адреса - из наблюдений пользователей WARP.
+exit_warp_endpoint_addresses:
+  - 162.159.193.1
+  - 162.159.192.9
+  - 162.159.195.1
+  - 188.114.97.1
+# Сторож проверяет туннель раз в 10 секунд; рукопожатие WireGuard повторяет
+# попытку каждые 5 секунд, так что четырёх проверок на один сервер хватает.
+exit_warp_endpoint_rotate_ticks: 4
+
+# Регистрация устройства WARP: учётная запись и профиль WireGuard от wgcf.
+# Каталог входит в защищённое хранилище (roles/runtime_secrets) и при выключении
+# функции остаётся: повторное включение не регистрирует устройство заново.
+exit_warp_secret_dir: /etc/kalimera-warp
+exit_warp_account_path: "{{ exit_warp_secret_dir }}/account.toml"
+exit_warp_profile_path: "{{ exit_warp_secret_dir }}/profile.conf"
+# wgcf - неофициальный клиент регистрации WARP (github.com/ViRb3/wgcf, MIT).
+# Запускается только для регистрации, без прав root и в изолированном окружении.
+exit_warp_wgcf_version: "2.3.1"
+exit_warp_wgcf_path: /usr/local/libexec/kalimera/wgcf
+exit_warp_wgcf_packages:
+  x86_64:
+    url: "https://github.com/ViRb3/wgcf/releases/download/v{{ exit_warp_wgcf_version }}/wgcf_{{ exit_warp_wgcf_version }}_linux_amd64"
+    checksum: sha256:4fb7a136aa470ece11d17949c7db07b040ec9c604742dc8680bcf1889f85d0c8
+  aarch64:
+    url: "https://github.com/ViRb3/wgcf/releases/download/v{{ exit_warp_wgcf_version }}/wgcf_{{ exit_warp_wgcf_version }}_linux_arm64"
+    checksum: sha256:710ab2d8ac145d81a4cf0c11bdb0e05914f77ae2a45f67b87e718d84b4cb7301
+# Временный каталог регистрации: systemd создаёт его в /var/lib/private для
+# одноразового пользователя, роль удаляет после переноса файлов.
+exit_warp_register_state: kalimera-wgcf
+exit_warp_register_unit: kalimera-wgcf-register
+exit_warp_register_attempts: 3
+exit_warp_register_timeout_seconds: 120
+
+# Запасной протокол WARP - MASQUE (HTTP/3 поверх UDP 443). Части серверов
+# Cloudflare на WireGuard не отвечает совсем: когда полный круг по серверам
+# Cloudflare прошёл без ответа, сторож переходит на MASQUE сам. Отдельного ключа
+# установщика нет: MASQUE - часть выхода через WARP и включается вместе с ним.
+exit_warp_masque_enabled: true
+# usque - неофициальный клиент WARP по протоколу MASQUE
+# (github.com/Diniboy1123/usque, MIT). Регистрирует своё устройство WARP и держит
+# туннель; в отличие от wgcf работает постоянно, пока туннель идёт через MASQUE.
+exit_warp_masque_version: "4.2.1"
+exit_warp_masque_path: /usr/local/libexec/kalimera/usque
+exit_warp_masque_packages:
+  x86_64:
+    url: "https://github.com/Diniboy1123/usque/releases/download/v{{ exit_warp_masque_version }}/usque_{{ exit_warp_masque_version }}_linux_amd64.zip"
+    checksum: sha256:4117e20695078af9c11edecd1a826c009bbc7ea0b7f64458612b4198910bc313
+  aarch64:
+    url: "https://github.com/Diniboy1123/usque/releases/download/v{{ exit_warp_masque_version }}/usque_{{ exit_warp_masque_version }}_linux_arm64.zip"
+    checksum: sha256:c88b061c2a567f30813d7505637d1fb6fe7ec5898b5b61fd05122409fa5ad925
+# Архив выпуска и каталог, в который он распаковывается. Версия в имени: новая
+# версия скачивается и ставится заново, прежняя - нет.
+exit_warp_masque_archive_path: "/var/cache/ansible/usque-{{ exit_warp_masque_version }}.zip"
+exit_warp_masque_unpack_dir: "/var/cache/ansible/usque-{{ exit_warp_masque_version }}"
+# Настройки usque с ключом устройства MASQUE: в том же защищённом каталоге, что
+# и регистрация wgcf, и так же остаются при выключении функции.
+exit_warp_masque_config_path: "{{ exit_warp_secret_dir }}/usque.json"
+# Служба туннеля MASQUE. При запуске сервера не включается: её запускает и
+# останавливает сторож.
+exit_warp_masque_service_name: kalimera-exit-warp-masque.service
+exit_warp_masque_port: 443
+# Пауза перед перезапуском usque после сбоя.
+exit_warp_masque_restart_seconds: 15
+# Сколько секунд туннель MASQUE может быть неисправен, прежде чем сторож снова
+# пробует WireGuard: один круг по серверам Cloudflare, затем опять MASQUE.
+exit_warp_masque_give_up_seconds: 900
+# Когда не отвечают оба протокола, сторож остаётся на MASQUE и пробует
+# WireGuard не чаще, чем раз в этот срок.
+exit_warp_masque_retry_wireguard_seconds: 21600
+# Временный каталог и одноразовая служба регистрации устройства MASQUE.
+exit_warp_masque_register_state: kalimera-usque
+exit_warp_masque_register_unit: kalimera-usque-register
+# Две регистрации с одного адреса подряд Cloudflare может отклонить.
+exit_warp_masque_register_pause_seconds: 10
+
+# Сторож: программа, настройки, состояние, журнал переключений.
+exit_warp_script_path: /usr/local/sbin/kalimera-exit-warp
+exit_warp_command_path: /usr/local/sbin/exit-warp
+exit_warp_config_dir: /etc/kalimera-exit-warp
+exit_warp_state_dir: /run/kalimera-exit-warp
+exit_warp_data_dir: /var/lib/kalimera-exit-warp
+exit_warp_service_name: kalimera-exit-warp.service
+exit_warp_timer_name: kalimera-exit-warp.timer
+# Пользователь, от имени которого работает резолвер EXIT. Его запросы идут через
+# WARP, только если резолвер установлен (entry_dns_default_via_exit).
+exit_warp_resolver_user: unbound
+# Модули ядра wireguard и tun (для MASQUE) загружаются при запуске сервера, а
+# systemd-networkd при перезапуске не удаляет правила маршрутизации сторожа.
+exit_warp_modules_load_path: /etc/modules-load.d/kalimera-exit-warp.conf
+exit_warp_networkd_dropin_path: /etc/systemd/networkd.conf.d/60-kalimera-exit-warp.conf

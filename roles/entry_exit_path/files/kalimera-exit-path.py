@@ -29,18 +29,32 @@ EXIT. Проверка - TCP-соединения через сам туннел
 моменты, - а сам туннель открывается для проверки раз в несколько часов, тоже в
 случайное время (раздел "Холодный резерв" ниже).
 
-Состояние лежит в /run и после перезагрузки начинается с основного пути.
-Закрепление пути командой use и журнал отказов хранятся в /var/lib и
-перезагрузку переживают.
+Обратная проверка (reverse_probe): EXIT, который перестал слышать ENTRY,
+отправляет на адрес ENTRY короткие запросы. Переключатель считает их правилами
+межсетевого экрана, отвечает на них отказом и записывает в отказ пути, дошли ли
+запросы и вернулись ли ответы. Это измерение: на выбор пути оно не влияет (раздел
+"Обратная проверка" ниже).
+
+Предпочитаемый путь (команда prefer): какой из двух путей обычный, а какой -
+резерв. По умолчанию обычный - основной, и правила выше написаны для этого
+случая. После exit-path prefer standby роли меняются: трафик идёт через резервный
+EXIT и возвращается на него, а основной EXIT становится резервом (раздел
+"Предпочитаемый путь" ниже).
+
+Состояние лежит в /run и после перезагрузки начинается с предпочитаемого пути.
+Закрепление пути командой use, предпочитаемый путь и журнал отказов хранятся в
+/var/lib и перезагрузку переживают.
 """
 
 from __future__ import annotations
 
 import argparse
 import fcntl
+import ipaddress
 import json
 import os
 import random
+import re
 import shutil
 import socket
 import subprocess
@@ -49,11 +63,189 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+# >>> kalimera-ui: общий блок оформления вывода программ KalimeraWG.
+# Блок одинаков во всех Python-программах проекта, совпадение проверяет
+# tests/test_ui_style.py. Оформление (цвет, разделы, итоговая рамка) выводится
+# только в терминал; в файл, журнал и другим программам уходит текст без
+# управляющих символов. KALIMERA_REPORT_STYLE=fancy|plain нужен тестам. Блок
+# вставляется и в шаблоны Jinja, поэтому в нём нет двойных фигурных скобок.
+import os as _ui_os
+import shutil as _ui_shutil
+import sys as _ui_sys
+import textwrap as _ui_textwrap
+
+
+class KalimeraUi:
+    """Заголовок, разделы, строки «метка - значение», таблицы и итоговая рамка."""
+
+    RESET = "\033[0m"
+    TONES = {
+        "brand": "\033[1;35m",
+        "title": "\033[1;36m",
+        "strong": "\033[1;37m",
+        "muted": "\033[90m",
+        "OK": "\033[32m",
+        "WARN": "\033[33m",
+        "FAIL": "\033[31m",
+        "INFO": "\033[36m",
+        "UPD": "\033[36m",
+        "OFF": "\033[90m",
+        "REBOOT": "\033[35m",
+    }
+    FRAMES = {"OK": "\033[1;32m", "WARN": "\033[1;33m", "FAIL": "\033[1;31m", "INFO": "\033[1;36m"}
+    # Отметка состояния: в терминале цветная точка, без цвета - знак.
+    MARKS = {"OK": "✓", "WARN": "!", "FAIL": "✗", "INFO": "·", "UPD": "↑", "OFF": "○", "REBOOT": "!"}
+
+    def __init__(self, stream=None, fancy=None, width=None):
+        self.stream = stream if stream is not None else _ui_sys.stdout
+        if fancy is None:
+            style = _ui_os.environ.get("KALIMERA_REPORT_STYLE", "auto")
+            if style in ("fancy", "plain"):
+                fancy = style == "fancy"
+            else:
+                try:
+                    terminal = self.stream.isatty()
+                except (AttributeError, ValueError):
+                    terminal = False
+                fancy = (
+                    terminal
+                    and not _ui_os.environ.get("NO_COLOR")
+                    and _ui_os.environ.get("TERM", "dumb") != "dumb"
+                )
+        self.fancy = bool(fancy)
+        if width is None:
+            width = _ui_shutil.get_terminal_size((100, 24)).columns - 1
+        self.width = max(48, min(100, int(width)))
+
+    def paint(self, text, tone):
+        code = self.TONES.get(tone, "") if self.fancy else ""
+        return f"{code}{text}{self.RESET}" if code else str(text)
+
+    @staticmethod
+    def fit(text, width):
+        """Обрезать строку до ширины: длинное значение не должно ломать вёрстку."""
+        text = str(text)
+        if width <= 0:
+            return ""
+        return text if len(text) <= width else text[: max(0, width - 1)] + "…"
+
+    def mark(self, status):
+        if status not in self.MARKS:
+            return ""
+        if not self.fancy:
+            return self.MARKS[status]
+        sign = "○" if status == "OFF" else "↑" if status == "UPD" else "●"
+        return self.paint(sign, status)
+
+    def header(self, title, right=""):
+        """Первая строка программы: название проекта, что показано и где."""
+        title = self.fit(title, self.width - 13)
+        gap = self.width - 13 - len(title) - len(right)
+        line = self.paint("KalimeraWG", "brand") + self.paint(" · ", "muted") + self.paint(title, "strong")
+        if right and gap >= 2:
+            line += " " * gap + self.paint(right, "muted")
+        return [line, self.paint("━" * self.width, "muted")]
+
+    def section(self, title, note="", tone="muted"):
+        """Заголовок раздела: пустая строка, название и линия до правого края."""
+        title = self.fit(title, self.width - 5)
+        note = self.fit(note, max(0, self.width - len(title) - 8))
+        tail = f" {note}" if note else ""
+        fill = max(2, self.width - len(title) - len(tail) - 3)
+        line = self.paint("▌ ", "brand") + self.paint(title, "title") + " " + self.paint("─" * fill, "muted")
+        if note:
+            line += " " + self.paint(note, tone)
+        return ["", line]
+
+    def rows(self, items, label_width=None):
+        """Строки «метка - значение». items: (метка, значение[, состояние])."""
+        items = [(tuple(item) + ("", ""))[:3] for item in items]
+        if label_width is None:
+            label_width = min(24, max((len(str(item[0])) for item in items), default=0))
+        lines = []
+        for label, value, status in items:
+            sign = self.mark(status)
+            lead = 2 if sign else 0
+            width = max(16, self.width - label_width - 4 - lead)
+            chunks = _ui_textwrap.wrap(str(value), width=width, break_on_hyphens=False) or [""]
+            for index, chunk in enumerate(chunks):
+                name = self.fit(label, label_width) if index == 0 else ""
+                prefix = (sign + " ") if sign and index == 0 else " " * lead
+                text = self.paint(chunk, status) if status in ("WARN", "FAIL", "REBOOT", "OFF") else chunk
+                lines.append("  " + self.paint(name.ljust(label_width), "muted") + "  " + prefix + text)
+        return lines
+
+    def table(self, headers, rows):
+        """Таблица без рамок. Ячейка - текст или пара (текст, состояние)."""
+        cells = [[cell if isinstance(cell, tuple) else (cell, "") for cell in row] for row in rows]
+        widths = [len(str(head)) for head in headers]
+        for row in cells:
+            for index, (text, _status) in enumerate(row):
+                widths[index] = max(widths[index], len(str(text)))
+        over = sum(widths) + 2 * (len(widths) - 1) + 2 - self.width
+        while over > 0 and max(widths) > 6:
+            # Ужимается самый широкий столбец: остальные остаются читаемыми.
+            index = widths.index(max(widths))
+            cut = min(over, widths[index] - 6)
+            widths[index] -= cut
+            over -= cut
+        head = "  ".join(self.fit(head, size).ljust(size) for head, size in zip(headers, widths))
+        lines = ["  " + self.paint(head.rstrip(), "muted")]
+        for row in cells:
+            parts = []
+            for (text, status), size in zip(row, widths):
+                shown = self.fit(text, size).ljust(size)
+                parts.append(self.paint(shown, status) if status else shown)
+            lines.append("  " + "  ".join(parts))
+        return lines
+
+    def box(self, status, title, lines=()):
+        """Итоговая рамка цветом состояния. Строка None - разделитель."""
+        code = self.FRAMES.get(status, self.FRAMES["INFO"]) if self.fancy else ""
+        reset = self.RESET if code else ""
+        inner = self.width - 4
+        rule = "─" * (self.width - 2)
+        result = [f"{code}┌{rule}┐{reset}"]
+        for chunk in _ui_textwrap.wrap(f"{status}  {title}", width=inner) or [""]:
+            result.append(f"{code}│ {chunk.ljust(inner)} │{reset}")
+        if lines:
+            result.append(f"{code}├{rule}┤{reset}")
+        for line in lines:
+            if line is None:
+                result.append(f"{code}├{rule}┤{reset}")
+                continue
+            text, tone = line if isinstance(line, tuple) else (line, "")
+            indent = " " * (len(text) - len(text.lstrip(" ")))
+            chunks = _ui_textwrap.wrap(
+                text, width=inner, subsequent_indent=indent + "  ", break_on_hyphens=False
+            ) or [""]
+            for chunk in chunks:
+                body = self.paint(chunk.ljust(inner), tone) if tone else chunk.ljust(inner)
+                result.append(f"{code}│{reset} {body} {code}│{reset}")
+        result.append(f"{code}└{rule}┘{reset}")
+        return result
+
+    def bar(self, percent, width):
+        filled = max(0, min(width, int(round(percent * width / 100))))
+        return self.paint("█" * filled, "brand") + self.paint("░" * (width - filled), "muted")
+
+    def hint(self, text):
+        return ["  " + self.paint("→ " + str(text), "muted")]
+
+    def out(self, lines):
+        for line in lines:
+            print(line, file=self.stream)
+# <<< kalimera-ui
+
 CONFIG_PATH = Path("/etc/kalimera-exit-path/config.json")
 PRIMARY = "primary"
 STANDBY = "standby"
 PATH_NAMES = (PRIMARY, STANDBY)
 MODES = ("auto", PRIMARY, STANDBY)
+# Слова для причин переключения и для отчётов. Они называют сам путь и сам
+# сервер, а не роль: после команды prefer обычным может быть и резервный путь.
+PATH_SUBJECT = {PRIMARY: "основной путь", STANDBY: "резервный путь"}
+SERVER_WORDS = {PRIMARY: "основной EXIT", STANDBY: "резервный EXIT"}
 SO_BINDTODEVICE = getattr(socket, "SO_BINDTODEVICE", 25)
 # Счёт потерь ведётся по минутам за последний час; вывод о потерях делается не
 # раньше, чем наберётся столько проверок.
@@ -112,6 +304,13 @@ class Config:
         self.table = int(document["table"])
         self.state_dir = Path(document["state_dir"])
         self.mode_file = Path(document["mode_file"])
+        # Предпочитаемый путь (см. раздел "Предпочитаемый путь" ниже). Файл лежит
+        # рядом с закреплением пути; значение читается при загрузке настроек и
+        # перед каждой проверкой. prefer_now - команда prefer только что сменила
+        # предпочитаемый путь и переводит трафик на него сразу.
+        self.prefer_file = self.mode_file.with_name("prefer")
+        self.preferred = PRIMARY
+        self.prefer_now = False
         self.hold_file = Path(document["hold_file"]) if document.get("hold_file") else None
         self.dns_via_exit = bool(document.get("dns_via_exit", False))
         # Пересылать зарубежные имена резолверам обоих EXIT, а не одному -
@@ -191,10 +390,20 @@ class Config:
             self.liveness_valid_seconds = max(
                 self.liveness_valid_seconds, self.cold_check_range[1] + 3600
             )
+        # Обратная проверка (см. раздел "Обратная проверка" ниже). Без ключа
+        # выключена; неверное значение выключает только её.
+        self.reverse: dict | None = None
+        if document.get("reverse_probe") is not None:
+            self.reverse = self._load_reverse(document["reverse_probe"])
         if not self.targets or not (1 <= self.quorum <= len(self.targets)):
             raise ValueError("число ответивших адресов должно быть от 1 до числа адресов")
         if self.fail_threshold < 1 or self.failback_seconds < 0:
             raise ValueError("порог неудач и время возврата заданы неверно")
+
+    @property
+    def reserve(self) -> str:
+        """Путь, который сейчас служит резервом: второй после предпочитаемого."""
+        return STANDBY if self.preferred == PRIMARY else PRIMARY
 
     def interface(self, name: str) -> str:
         return str(self.paths[name]["interface"])
@@ -257,9 +466,46 @@ class Config:
         self.cold_check_range = (check[0], check[1])
         return True
 
+    def _load_reverse(self, document: object) -> dict | None:
+        """Прочитать настройки обратной проверки; None, если включить её нельзя."""
+        try:
+            if not isinstance(document, dict):
+                raise ValueError
+            chain = str(document.get("chain", "KALIMERA-REVERSE"))
+            port = int(document["port"])
+            confirm_port = int(document["confirm_port"])
+            quiet = int(document.get("quiet_seconds", 90))
+            fast = [int(value) for value in document.get("fast_interval_seconds", [30, 60])]
+            slow = [int(value) for value in document.get("slow_interval_seconds", [180, 540])]
+            period = int(document.get("tick_seconds", 30))
+            if not re.fullmatch(r"[A-Za-z0-9_-]{1,28}", chain) or chain == self.transport_chain:
+                raise ValueError
+            if not (1 <= port <= 65535 and 1 <= confirm_port <= 65535 and port != confirm_port):
+                raise ValueError
+            if len(fast) != 2 or len(slow) != 2 or quiet < 1 or period < 1:
+                raise ValueError
+            if not (1 <= fast[0] <= fast[1] and 1 <= slow[0] <= slow[1]):
+                raise ValueError
+        except (KeyError, TypeError, ValueError):
+            self.problems.append("обратная проверка задана неверно: она выключена")
+            return None
+        return {
+            "chain": chain,
+            "port": port,
+            "confirm_port": confirm_port,
+            # Сроки программы на EXIT: по ним видно, сколько должен длиться отказ,
+            # чтобы молчание EXIT что-то значило.
+            "quiet_seconds": quiet,
+            "fast_interval": (fast[0], fast[1]),
+            "slow_interval": (slow[0], slow[1]),
+            "tick_seconds": period,
+        }
+
 
 def load_config(path: Path = CONFIG_PATH) -> Config:
-    return Config(json.loads(path.read_text(encoding="utf-8")))
+    cfg = Config(json.loads(path.read_text(encoding="utf-8")))
+    cfg.preferred = read_prefer(cfg)
+    return cfg
 
 
 def empty_state() -> dict:
@@ -333,6 +579,14 @@ def empty_state() -> dict:
                 "beat_at": 0,
                 "beat_ok": None,
                 "beat_misses": 0,
+                # Обратная проверка: к какому адресу сервера относятся отметки и
+                # когда от него в последний раз пришёл запрос каждого вида - на порт
+                # запроса и на порт подтверждения, по TCP и по UDP (0 - не приходил).
+                "reverse_address": None,
+                "reverse_tcp_probe_at": 0,
+                "reverse_udp_probe_at": 0,
+                "reverse_tcp_confirm_at": 0,
+                "reverse_udp_confirm_at": 0,
             }
             for name in PATH_NAMES
         },
@@ -340,11 +594,18 @@ def empty_state() -> dict:
         # Время последней проверки и стоят ли на ENTRY правила, закрывающие туннель.
         "tick_at": 0,
         "closed": False,
+        # Обратная проверка: имя цепочки, которую переключатель создал на ENTRY
+        # (пусто - цепочки нет), её правила и не удалось ли их применить.
+        "reverse_chain": "",
+        "reverse_rules": [],
+        "reverse_failed": False,
     }
 
 
 def read_state(cfg: Config) -> dict:
     state = empty_state()
+    # Пока состояния нет (после перезагрузки), трафик идёт предпочитаемым путём.
+    state["active"] = cfg.preferred
     try:
         saved = json.loads((cfg.state_dir / "state.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -353,7 +614,7 @@ def read_state(cfg: Config) -> dict:
         return state
     for key in (
         "active", "since", "reason", "drill_until", "drill_return", "last_switch",
-        "tick_at", "closed",
+        "tick_at", "closed", "reverse_chain", "reverse_rules", "reverse_failed",
     ):
         if key in saved:
             state[key] = saved[key]
@@ -405,6 +666,66 @@ def write_mode(cfg: Config, mode: str) -> None:
         return
     cfg.mode_file.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
     atomic_write(cfg.mode_file, mode + "\n")
+
+
+# --- Предпочитаемый путь ---
+#
+# У переключателя две роли: обычный путь, по которому трафик идёт, пока всё
+# исправно, и на который он возвращается, и резерв, куда трафик уходит при отказе
+# и который отдыхает в холодном резерве. По умолчанию обычный путь - основной
+# EXIT. Команда exit-path prefer standby меняет роли местами: обычным становится
+# резервный EXIT, резервом - основной. Нужно это, когда серверы неравноценны:
+# например, выход через WARP работает только на резервном.
+#
+# Это не закрепление пути (exit-path use): автоматика работает как прежде, и при
+# отказе предпочитаемого пути трафик уходит на второй и возвращается обратно по
+# тем же правилам и срокам. Меняется только то, какой путь считается обычным:
+#
+#   * правила выбора пути (decide), возврат, уход из-за потерь, сравнение
+#     транспортов и учебное переключение - оно идёт на резерв;
+#   * холодный резерв: отдыхает путь, который не несёт трафик, то есть резерв;
+#   * замечание «трафик идёт через резервный EXIT» в exit-path status и
+#     cascade-check: при предпочитаемом резервном EXIT это обычное состояние, а
+#     замечанием становится трафик на основном.
+#
+# Имена путей, подписи серверов, состояние и журнал отказов остаются прежними:
+# основной EXIT по-прежнему называется основным, записи не переименовываются.
+#
+# Команда prefer переводит трафик на новый предпочитаемый путь сразу, как учебное
+# переключение, если путь отвечает сейчас: он не отказывал, и ждать срока
+# возврата незачем. Если не отвечает, действует обычное правило возврата.
+
+
+def read_prefer(cfg: Config) -> str:
+    """Предпочитаемый путь; без файла или с неверным значением - основной."""
+    try:
+        value = cfg.prefer_file.read_text(encoding="utf-8").strip()
+    except (OSError, ValueError):
+        # ValueError - файл не в UTF-8: повреждён или записан вручную иначе.
+        return PRIMARY
+    return value if value in PATH_NAMES else PRIMARY
+
+
+def write_prefer(cfg: Config, name: str) -> None:
+    if name == PRIMARY:
+        cfg.prefer_file.unlink(missing_ok=True)
+        return
+    cfg.prefer_file.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+    atomic_write(cfg.prefer_file, name + "\n")
+
+
+def prefer_text(cfg: Config) -> str:
+    """Предпочитаемый путь для строк состояния: сервер и команда, которой он назначен."""
+    return f"{cfg.label(cfg.preferred)} (exit-path prefer {cfg.preferred})"
+
+
+def prefer_reason(name: str) -> str:
+    return f"{SERVER_WORDS[name]} назначен предпочитаемым путём командой exit-path prefer {name}"
+
+
+def failback_reason(name: str) -> str:
+    """Причина возврата на обычный путь; для основного совпадает с REASON_FAILBACK."""
+    return f"{PATH_SUBJECT[name]} снова устойчиво отвечает"
 
 
 def probe_target(interface: str, host: str, port: int, timeout: float) -> float | None:
@@ -593,22 +914,24 @@ def loss_move_reason(cfg: Config, state: dict, active: str, other: str, now: int
         return ""
     if not path_is_clean(cfg, state, other, now, cfg.loss_switch_minutes):
         return ""
-    subject = "основной путь" if active == PRIMARY else "резервный путь"
     return (
-        f"{subject} теряет пакеты: за {cfg.loss_switch_minutes} мин "
+        f"{PATH_SUBJECT[active]} теряет пакеты: за {cfg.loss_switch_minutes} мин "
         f"{format_number(share)}% проверок прошли со второй попытки или без ответа"
     )
 
 
 def primary_may_return(cfg: Config, state: dict, now: int) -> bool:
-    """Можно ли вернуть трафик на основной путь с точки зрения потерь.
+    """Можно ли вернуть трафик на обычный путь с точки зрения потерь.
 
+    Обычный путь - предпочитаемый, по умолчанию основной: отсюда имя функции.
     Считаются только проверки, на которые путь отвечал: после отказа сервера
     минуты отказа возврат не задерживают, как и раньше.
     """
     if cfg.loss_switch_percent <= 0:
         return True
-    _covered, total, lost, _down = window_counts(state["paths"][PRIMARY], now, cfg.loss_return_minutes)
+    _covered, total, lost, _down = window_counts(
+        state["paths"][cfg.preferred], now, cfg.loss_return_minutes
+    )
     return total >= QUALITY_MIN_PROBES and lost * 100 <= cfg.loss_clean_percent * total
 
 
@@ -1158,21 +1481,30 @@ def classify_failure(cfg: Config, entry: dict, direct: str, outside: str, since:
     return "unknown"
 
 
-def diagnosis_message(cfg: Config, name: str, code: str) -> str:
+def diagnosis_message(cfg: Config, name: str, code: str, reverse: object = None) -> str:
+    """Сообщение о подтверждённой причине отказа пути.
+
+    reverse - итог обратной проверки к этому моменту; без неё сообщение прежнее.
+    """
     text = f"{cfg.label(name)}: {DIAGNOSIS_TEXT[code]}."
     if code == "uplink":
-        return f"{text} Проверьте сервер: awg-health --strict на нём и его сеть в панели хостера"
-    if code == "protocol":
-        return (
+        text = f"{text} Проверьте сервер: awg-health --strict на нём и его сеть в панели хостера"
+    elif code == "protocol":
+        text = (
             f"{text} Запустите cascade-check: если проверки самого сервера в порядке, это "
             "фильтр, и переключатель сам пробует другой транспорт и новый исходный порт"
         )
-    if code == "address":
-        return f"{text} Сервер нужно заменить: {REPLACE_ADVICE[name]}"
-    if code == "alive":
-        return f"{text} Если связь не вернётся, сервер нужно заменить: {REPLACE_ADVICE[name]}"
-    if code == "server":
-        return f"{text} Проверьте сервер в панели хостера"
+    elif code == "address":
+        text = f"{text} Сервер нужно заменить: {REPLACE_ADVICE[name]}"
+    elif code == "alive":
+        text = f"{text} Если связь не вернётся, сервер нужно заменить: {REPLACE_ADVICE[name]}"
+    elif code == "server":
+        text = f"{text} Проверьте сервер в панели хостера"
+    measured = reverse_text(reverse)
+    if measured:
+        text = f"{text.rstrip('.')}. Обратная проверка: {measured}"
+        if reverse_one_way(code, reverse):
+            text += f". {REVERSE_ONE_WAY[:1].upper()}{REVERSE_ONE_WAY[1:]}"
     return text
 
 
@@ -1274,12 +1606,15 @@ def close_episode(cfg: Config, state: dict, name: str, now: int) -> str:
         ports = int(episode.get("ports") or 0)
         codes = [code for code in episode.get("codes") or [] if code in DIAGNOSIS_TEXT]
         direct = transport_rank(cfg, state, name) == 0
+        # Итог обратной проверки за весь отказ; без неё поля в записи нет.
+        reverse = reverse_verdict(cfg, episode, now)
         # Короткий сбой без подтверждённой причины в журнал не идёт: такие бывают
         # при каждой перезагрузке сервера.
         if codes or episode.get("unknown") or now - started >= cfg.diagnosis_after_seconds:
             record_episode(
                 cfg,
                 {
+                    **({"reverse": reverse} if reverse is not None else {}),
                     "path": name,
                     "started": started,
                     "ended": now,
@@ -1304,6 +1639,9 @@ def close_episode(cfg: Config, state: dict, name: str, now: int) -> str:
                 f"{cfg.label(name)}: путь снова отвечает, отказ длился "
                 f"{format_age(now - started)}. Причина была: {EPISODE_CAUSE[notified]}."
             )
+            measured = reverse_text(reverse, past=True)
+            if measured:
+                farewell += f" Обратная проверка за время отказа: {measured}."
     entry.update(
         {
             "episode": None,
@@ -1382,6 +1720,9 @@ def diagnose_paths(cfg: Config, state: dict, now: int, held: bool) -> list[str]:
             continue
         if not isinstance(entry.get("episode"), dict):
             entry["episode"] = {"started": int(since), "codes": [], "ports": 0}
+            # Запросы EXIT, пришедшие до того, как отказ был открыт, уже записаны
+            # в состоянии пути: они входят в счёт этого отказа.
+            track_reverse(cfg, state, name, now, opened=True)
         episode = entry["episode"]
         if not diagnosis_enabled(cfg, name) or now - int(since) < cfg.diagnosis_after_seconds:
             continue
@@ -1460,7 +1801,11 @@ def send_notices(cfg: Config, state: dict, now: int, farewells: list[str]) -> No
             or now < int(entry.get("notice_retry_at") or 0)
         ):
             continue
-        message = diagnosis_message(cfg, name, confirmed["code"])
+        episode = entry.get("episode")
+        message = diagnosis_message(
+            cfg, name, confirmed["code"],
+            episode.get("reverse") if isinstance(episode, dict) else None,
+        )
         log(message)
         if notify_cause(cfg, message):
             entry["diagnosis_notified"] = confirmed["code"]
@@ -1469,6 +1814,421 @@ def send_notices(cfg: Config, state: dict, now: int, farewells: list[str]) -> No
         write_state(cfg, state)
         # Не больше одного сообщения о причине за проверку.
         return
+
+
+# --- Обратная проверка ---
+#
+# Туннель всегда начинает ENTRY, и все проверки выше идут от ENTRY к EXIT. Когда
+# адрес EXIT заблокирован, по ним не видно, закрыто ли обратное направление:
+# проходят ли соединения, которые начинает сам EXIT. От этого зависит, поможет
+# ли обратный туннель. При reverse_probe это измеряется.
+#
+# Программа на EXIT (reverse-probe), перестав слышать ENTRY, отправляет на его
+# адрес короткие запросы по TCP и UDP. На ENTRY их никто не слушает: запросы
+# считают правила отдельной цепочки межсетевого экрана, которая стоит раньше
+# правил UFW. Правило отвечает отказом, и только адресу своего EXIT, чтобы EXIT
+# получил ответ: на TCP - сбросом соединения, на UDP - сообщением «порт
+# недоступен». Остальные правила ENTRY не меняются.
+#
+# Портов два. Запрос идёт на порт запроса; когда на предыдущий запрос того же
+# протокола ENTRY ответил, следующий идёт на порт подтверждения. Пакет на порту
+# подтверждения означает, что ответ ENTRY дошёл до EXIT. Подтверждением для
+# отказа пути считается только пакет, перед которым в этом же отказе уже
+# приходил запрос: первый пакет на порту подтверждения говорит об ответе,
+# полученном ещё до отказа.
+#
+# Счётчики правил читаются и обнуляются при каждой проверке. Время последнего
+# прихода каждого из четырёх видов пакетов хранится в состоянии пути. В запись
+# об отказе пути попадает итог по каждому протоколу:
+#
+#   confirmed - пришло подтверждение: запросы доходят, и ответы возвращаются;
+#   reached   - запросы приходили, подтверждения не было;
+#   silent    - не пришло ничего, хотя отказ длился дольше, чем EXIT нужно на
+#               несколько запросов (reverse_minimum);
+#   unknown   - отказ слишком короткий, либо EXIT всё это время слышал ENTRY и
+#               запросов не отправлял (причина «сервер потерял выход в интернет»).
+#
+# Для UDP «запросы приходили, подтверждения не было» потерю ответов не
+# доказывает: сообщения «порт недоступен» часто отбрасывают по дороге.
+#
+# Сервер холодного резерва не слышит ENTRY часами и шлёт запросы всё это время,
+# редко: время последнего запроса от него - постоянная проверка обратного
+# направления.
+#
+# Это только измерение: ни путь, ни транспорт, ни исходный порт от него не
+# зависят.
+
+REVERSE_PROTOCOLS = ("tcp", "udp")
+REVERSE_KINDS = ("probe", "confirm")
+REVERSE_HOOK = "INPUT"
+REVERSE_VERDICTS = ("confirmed", "reached", "silent", "unknown")
+# Итог обратной проверки словами: пока отказ длится и когда он закончился.
+REVERSE_TEXT = {
+    "confirmed": (
+        "обратное направление работает: запросы EXIT доходят до ENTRY, и ответы возвращаются",
+        "обратное направление работало: запросы EXIT доходили до ENTRY, и ответы возвращались",
+    ),
+    "reached": (
+        "запросы EXIT доходят до ENTRY, подтверждения ответов нет",
+        "запросы EXIT доходили до ENTRY, подтверждения ответов не было",
+    ),
+    "silent": ("от EXIT ничего не приходит", "от EXIT ничего не приходило"),
+}
+REVERSE_ONE_WAY = (
+    "блокировка похожа на одностороннюю: соединения, начатые с адреса сервера, проходят"
+)
+# Итог одним словом для таблицы отказов.
+REVERSE_SHORT = {"confirmed": "работает", "reached": "доходит", "silent": "молчит"}
+
+
+def reverse_key(protocol: str, kind: str) -> str:
+    """Ключ состояния пути: когда пришёл последний пакет этого вида."""
+    return f"reverse_{protocol}_{kind}_at"
+
+
+def reverse_address(cfg: Config, name: str) -> str:
+    """Адрес сервера пути, от которого ждут запросы; пусто, если он не задан."""
+    address = str(cfg.paths[name].get("server_address") or "")
+    try:
+        return str(ipaddress.IPv4Address(address))
+    except ValueError:
+        return ""
+
+
+def reverse_rules(cfg: Config) -> list[tuple[str, list[str]]]:
+    """Правила цепочки обратной проверки: метка счётчика и само правило."""
+    rules: list[tuple[str, list[str]]] = []
+    if cfg.reverse is None:
+        return rules
+    for name in PATH_NAMES:
+        address = reverse_address(cfg, name)
+        if not address:
+            continue
+        for kind in REVERSE_KINDS:
+            port = cfg.reverse["confirm_port" if kind == "confirm" else "port"]
+            for protocol in REVERSE_PROTOCOLS:
+                marker = f"reverse:{name}:{protocol}:{kind}"
+                answer = "tcp-reset" if protocol == "tcp" else "icmp-port-unreachable"
+                rules.append(
+                    (
+                        marker,
+                        [
+                            "-s", address, "-p", protocol, "--dport", str(port),
+                            "-m", "comment", "--comment", marker,
+                            "-j", "REJECT", "--reject-with", answer,
+                        ],
+                    )
+                )
+    return rules
+
+
+def read_reverse_counters(chain: str) -> tuple[dict[str, int], int] | None:
+    """Счётчики пакетов правил цепочки по меткам и число правил; None, если цепочки нет."""
+    try:
+        result = subprocess.run(
+            [*IPTABLES, "-nvxL", chain], capture_output=True, text=True, timeout=15, check=False
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if result.returncode != 0:
+        return None
+    counters: dict[str, int] = {}
+    count = 0
+    for line in result.stdout.splitlines():
+        words = line.split()
+        if not words or not words[0].isdigit():
+            continue
+        count += 1
+        # В выводе метка окружена "/* ... */".
+        marker = next((word for word in words if word.startswith("reverse:")), "")
+        if marker:
+            counters[marker] = counters.get(marker, 0) + int(words[0])
+    return counters, count
+
+
+def reverse_hook_matches(cfg: Config, chain: str) -> bool:
+    """Подключена ли цепочка один раз и раньше правил UFW.
+
+    Перед ней может стоять только цепочка, которой переключатель закрывает
+    прямой транспорт: та требует первого места, и спор двух цепочек за него
+    пересобирал бы обе при каждой проверке.
+    """
+    hooked = chain_rules(REVERSE_HOOK)
+    if not hooked:
+        return False
+    jump = ["-A", REVERSE_HOOK, "-j", chain]
+    places = [index for index, line in enumerate(hooked) if line.split() == jump]
+    if len(places) != 1:
+        return False
+    return places[0] == 0 or (
+        places[0] == 1 and hooked[0].split() == ["-A", REVERSE_HOOK, "-j", cfg.transport_chain]
+    )
+
+
+def apply_reverse_firewall(cfg: Config, chain: str, rules: list[tuple[str, list[str]]]) -> bool:
+    """Собрать цепочку заново. Счётчики при этом начинаются с нуля."""
+    run_quiet([*IPTABLES, "-N", chain])
+    done = run_quiet([*IPTABLES, "-F", chain]) == 0
+    for _marker, rule in rules:
+        done = run_quiet([*IPTABLES, "-A", chain, *rule]) == 0 and done
+    unhook_chain(REVERSE_HOOK, chain)
+    hooked = chain_rules(REVERSE_HOOK) or []
+    behind = bool(hooked) and hooked[0].split() == ["-A", REVERSE_HOOK, "-j", cfg.transport_chain]
+    place = "2" if behind else "1"
+    return run_quiet([*IPTABLES, "-I", REVERSE_HOOK, place, "-j", chain]) == 0 and done
+
+
+def remove_reverse_firewall(chain: str) -> None:
+    unhook_chain(REVERSE_HOOK, chain)
+    run_quiet([*IPTABLES, "-F", chain])
+    run_quiet([*IPTABLES, "-X", chain])
+
+
+def sync_reverse_firewall(cfg: Config, state: dict) -> dict[str, int] | None:
+    """Привести цепочку обратной проверки к настройкам и прочитать её счётчики.
+
+    Возвращает число пакетов по меткам правил, пришедших с прошлой проверки;
+    None, если правила применить не удалось. Выполняется при каждой проверке:
+    цепочку могла сбросить пересборка межсетевого экрана. Когда функция
+    выключена, цепочка удаляется. Имя созданной цепочки хранится в состоянии:
+    удаляется именно она, даже если в настройках имя уже другое.
+    """
+    rules = reverse_rules(cfg)
+    chain = cfg.reverse["chain"] if cfg.reverse is not None else ""
+    built = str(state.get("reverse_chain") or "")
+    if built and (not rules or built != chain):
+        remove_reverse_firewall(built)
+        state.update({"reverse_chain": "", "reverse_rules": []})
+    if not rules:
+        return {}
+    signature = [" ".join(rule) for _marker, rule in rules]
+    listing = read_reverse_counters(chain)
+    same_rules = state.get("reverse_rules") == signature
+    # Счётчики читаются до сверки: пакеты, пришедшие к цепочке, которую сейчас
+    # придётся собрать заново, не теряются. Счётчики правил для прежнего адреса
+    # сервера к новому не относятся.
+    counters = dict(listing[0]) if listing is not None and same_rules else {}
+    intact = (
+        listing is not None
+        and same_rules
+        and listing[1] == len(rules)
+        and set(listing[0]) == {marker for marker, _rule in rules}
+        and reverse_hook_matches(cfg, chain)
+    )
+    if intact:
+        # Счётчики обнуляются, только когда в них что-то есть.
+        if any(counters.values()):
+            run_quiet([*IPTABLES, "-Z", chain])
+        return counters
+    # Отметка ставится до сборки: цепочку, собранную наполовину, тоже нужно
+    # уметь удалить.
+    state["reverse_chain"] = chain
+    if not apply_reverse_firewall(cfg, chain, rules):
+        state["reverse_rules"] = []
+        return None
+    state["reverse_rules"] = signature
+    return counters
+
+
+def reverse_minimum(cfg: Config, resting: bool) -> int:
+    """Сколько секунд должен длиться отказ, чтобы молчание EXIT что-то значило.
+
+    За это время EXIT успевает отправить не меньше двух запросов. Сервер, который
+    до отказа нёс трафик, начинает после quiet_seconds молчания ENTRY и шлёт
+    запросы часто. Сервер, который отдыхал в холодном резерве, не слышит ENTRY
+    давно и шлёт их редко.
+    """
+    reverse = cfg.reverse or {}
+    period = int(reverse.get("tick_seconds", 30))
+    if resting:
+        return 2 * (int(reverse.get("slow_interval", (180, 540))[1]) + period)
+    return int(reverse.get("quiet_seconds", 90)) + 2 * (
+        int(reverse.get("fast_interval", (30, 60))[1]) + period
+    )
+
+
+def reverse_verdict(cfg: Config, episode: dict, ended: int) -> dict[str, str] | None:
+    """Итог обратной проверки за отказ по каждому протоколу; None, если её не было."""
+    seen = episode.get("reverse_seen")
+    if cfg.reverse is None or not isinstance(seen, dict):
+        return None
+    # Срок считается с начала отказа либо с момента, когда обратную проверку
+    # включили посреди него: до этого запросы никто не считал.
+    started = max(int(episode.get("started") or ended), int(episode.get("reverse_from") or 0))
+    long_enough = ended - started >= reverse_minimum(cfg, bool(episode.get("resting")))
+    # Туннель работал, а сервер был без выхода в интернет: EXIT слышал ENTRY и
+    # запросов не отправлял. Их отсутствие тогда ничего не значит.
+    codes = episode.get("codes") if isinstance(episode.get("codes"), list) else []
+    heard = bool(codes) and codes[-1] == "uplink"
+    verdict: dict[str, str] = {}
+    for protocol in REVERSE_PROTOCOLS:
+        item = seen.get(protocol) if isinstance(seen.get(protocol), dict) else {}
+        if int(item.get("confirmed") or 0):
+            verdict[protocol] = "confirmed"
+        elif int(item.get("first") or 0):
+            verdict[protocol] = "reached"
+        else:
+            verdict[protocol] = "silent" if long_enough and not heard else "unknown"
+    return verdict
+
+
+def track_reverse(cfg: Config, state: dict, name: str, now: int, opened: bool = False) -> None:
+    """Вести в открытом отказе пути счёт запросов, пришедших от его сервера.
+
+    opened - отказ открыт этой же проверкой: запросы считались с самого его
+    начала. Иначе счёт начат позже, например функцию включили посреди отказа.
+    """
+    entry = state["paths"][name]
+    episode = entry.get("episode")
+    if cfg.reverse is None or not isinstance(episode, dict) or not reverse_address(cfg, name):
+        return
+    seen = episode.get("reverse_seen")
+    if not isinstance(seen, dict):
+        seen = episode["reverse_seen"] = {}
+        if not opened:
+            episode["reverse_from"] = now
+        # Отдыхал ли сервер в холодном резерве, когда отказ начался: от этого
+        # зависит, как часто он шлёт запросы.
+        episode["resting"] = bool(cfg.cold_standby and name != state["active"])
+    started = int(episode.get("started") or now)
+    for protocol in REVERSE_PROTOCOLS:
+        item = seen.get(protocol)
+        if not isinstance(item, dict):
+            item = seen[protocol] = {"first": 0, "confirmed": 0}
+        confirm = int(entry.get(reverse_key(protocol, "confirm")) or 0)
+        arrived = [
+            stamp
+            for stamp in (int(entry.get(reverse_key(protocol, "probe")) or 0), confirm)
+            if stamp >= started
+        ]
+        if arrived and not int(item.get("first") or 0):
+            item["first"] = min(arrived)
+        # Подтверждение - пакет на порту подтверждения, пришедший позже первого
+        # запроса этого отказа: он говорит об ответе, отправленном уже в отказе.
+        first = int(item.get("first") or 0)
+        if first and confirm > first:
+            item["confirmed"] = confirm
+    episode["reverse"] = reverse_verdict(cfg, episode, now)
+
+
+def forget_reverse(entry: dict, address: str) -> None:
+    """Забыть запросы прежнего сервера: к новому адресу они не относятся."""
+    entry["reverse_address"] = address
+    for protocol in REVERSE_PROTOCOLS:
+        for kind in REVERSE_KINDS:
+            entry[reverse_key(protocol, kind)] = 0
+
+
+def manage_reverse(cfg: Config, state: dict, now: int) -> None:
+    """Обратная проверка: правила на ENTRY и время прихода запросов от каждого EXIT."""
+    if cfg.reverse is None and not state.get("reverse_chain"):
+        return
+    counters = sync_reverse_firewall(cfg, state)
+    if cfg.reverse is None:
+        state["reverse_failed"] = False
+        return
+    failed = counters is None
+    # В журнал - один раз, а не при каждой проверке, пока правила не применяются.
+    if failed and not state.get("reverse_failed"):
+        log("правила обратной проверки на ENTRY применить не удалось")
+    state["reverse_failed"] = failed
+    for name in PATH_NAMES:
+        entry = state["paths"][name]
+        address = reverse_address(cfg, name)
+        if entry.get("reverse_address") != address:
+            forget_reverse(entry, address)
+        for protocol in REVERSE_PROTOCOLS:
+            for kind in REVERSE_KINDS:
+                if (counters or {}).get(f"reverse:{name}:{protocol}:{kind}", 0) > 0:
+                    entry[reverse_key(protocol, kind)] = now
+        track_reverse(cfg, state, name, now)
+
+
+def reverse_text(reverse: object, past: bool = False) -> str:
+    """Итог обратной проверки одной фразой; пусто, если сказать нечего."""
+    if not isinstance(reverse, dict):
+        return ""
+    tense = 1 if past else 0
+    groups = {
+        verdict: [name.upper() for name in REVERSE_PROTOCOLS if reverse.get(name) == verdict]
+        for verdict in REVERSE_TEXT
+    }
+    parts: list[str] = []
+    if groups["confirmed"]:
+        parts.append(f"{REVERSE_TEXT['confirmed'][tense]} ({' и '.join(groups['confirmed'])})")
+    if groups["reached"]:
+        names = " и ".join(groups["reached"])
+        if parts:
+            tail = "подтверждения ответов не было" if past else "подтверждения ответов нет"
+            verb = "доходили" if past else "доходят"
+            parts.append(f"по {names} запросы {verb}, {tail}")
+        else:
+            both = len(groups["reached"]) == len(REVERSE_PROTOCOLS)
+            parts.append(REVERSE_TEXT["reached"][tense] + ("" if both else f" ({names})"))
+    if groups["silent"]:
+        names = " и ".join(groups["silent"])
+        if parts:
+            parts.append(f"по {names} " + ("ничего не приходило" if past else "ничего не приходит"))
+        else:
+            both = len(groups["silent"]) == len(REVERSE_PROTOCOLS)
+            parts.append(REVERSE_TEXT["silent"][tense] + ("" if both else f" ({names})"))
+    return "; ".join(parts)
+
+
+def reverse_confirmed(reverse: object) -> bool:
+    return isinstance(reverse, dict) and "confirmed" in reverse.values()
+
+
+def reverse_one_way(code: object, reverse: object) -> bool:
+    """Адрес из России закрыт, а соединения, начатые сервером, проходят в обе стороны."""
+    return code == "address" and reverse_confirmed(reverse)
+
+
+def reverse_short(reverse: object) -> str:
+    """Лучший из итогов по двум протоколам одним словом для таблицы отказов."""
+    if isinstance(reverse, dict):
+        for verdict, word in REVERSE_SHORT.items():
+            if verdict in reverse.values():
+                return word
+    return "-"
+
+
+def reverse_arrival_text(cfg: Config, state: dict, name: str, now: int) -> str:
+    """Когда от сервера пути в последний раз приходил запрос обратной проверки.
+
+    Продолжение фразы «запросы от сервера: ...». Пусто, если обратная проверка
+    выключена или адрес сервера не задан.
+    """
+    if cfg.reverse is None or not reverse_address(cfg, name):
+        return ""
+    if state.get("reverse_failed"):
+        return "правила на ENTRY применить не удалось, запросы не считаются"
+    entry = state["paths"][name]
+    stamps = {
+        (protocol, kind): int(entry.get(reverse_key(protocol, kind)) or 0)
+        for protocol in REVERSE_PROTOCOLS
+        for kind in REVERSE_KINDS
+    }
+    latest = max(stamps.values())
+    if not latest:
+        text = "не приходили"
+        # Пока сервер слышит ENTRY, запросы он не отправляет: их отсутствие у
+        # работающего пути - обычное состояние.
+        if int(entry["fail"]) == 0 and not entry.get("cold"):
+            text += "; пока сервер слышит ENTRY, он их не отправляет"
+        return text
+    names = " и ".join(
+        protocol.upper()
+        for protocol in REVERSE_PROTOCOLS
+        if latest - max(stamps[(protocol, kind)] for kind in REVERSE_KINDS) <= 15
+    )
+    text = f"последний {format_age(now - latest)} назад ({names})"
+    confirmed = max(stamps[(protocol, "confirm")] for protocol in REVERSE_PROTOCOLS)
+    if confirmed:
+        text += f"; ответ ENTRY до сервера дошёл, подтверждение {format_age(now - confirmed)} назад"
+    else:
+        text += "; подтверждений ответа ENTRY не было"
+    return text
 
 
 # --- Холодный резерв ---
@@ -1511,7 +2271,9 @@ def send_notices(cfg: Config, state: dict, now: int, farewells: list[str]) -> No
 #   * deploy, учения, команда check и команды, которые сами идут через туннель.
 #
 # Роли симметричны: после перехода на резервный сервер отдыхает основной и
-# проверяется так же. Пока он не отвечает, его туннель открывается всё реже:
+# проверяется так же. Так же и после exit-path prefer standby: обычным путём
+# становится резервный EXIT, и отдыхает основной (раздел "Предпочитаемый путь").
+# Пока отдыхающий путь не отвечает, его туннель открывается всё реже:
 # через несколько минут, затем с удвоением срока до обычного. Попыток
 # рукопожатия к недоступному адресу между проверками нет совсем.
 #
@@ -1623,11 +2385,11 @@ def warm_reason(cfg: Config, state: dict, mode: str, name: str, now: int, held: 
         return ""
     my_rank = transport_rank(cfg, state, active)
     its_rank = transport_rank(cfg, state, name)
-    if name == PRIMARY:
+    if name == cfg.preferred:
         if state.get("drill_return") or its_rank <= my_rank:
             return "проверяется перед возвратом трафика"
     elif my_rank > its_rank:
-        return "основной путь идёт запасным транспортом"
+        return f"{PATH_SUBJECT[active]} идёт запасным транспортом"
     if cfg.loss_switch_percent > 0 and its_rank <= my_rank:
         share = loss_share(mine, now, cfg.loss_switch_minutes)
         if share is not None and share >= cfg.loss_switch_percent:
@@ -1943,55 +2705,73 @@ def cold_rows(cfg: Config, state: dict, name: str, now: int) -> list[tuple[str, 
 
 
 def decide(state: dict, mode: str, cfg: Config, now: int) -> tuple[str, str]:
-    """Выбрать путь. Возвращает имя пути и причину; причина пуста, если путь прежний."""
+    """Выбрать путь. Возвращает имя пути и причину; причина пуста, если путь прежний.
+
+    Правила написаны для двух ролей: обычный путь (home) - предпочитаемый, по
+    умолчанию основной, - и резерв (away). Причина называет сам путь по имени.
+    """
     active = state["active"]
     if mode in PATH_NAMES:
         return mode, ("закреплён командой exit-path use" if mode != active else "")
-    primary = state["paths"][PRIMARY]
-    standby = state["paths"][STANDBY]
-    # Учебное переключение держит резервный путь, пока тот отвечает. Если он
-    # перестал отвечать, действует обычное правило ниже и учение прекращается.
-    if int(state.get("drill_until") or 0) > now and int(standby["fail"]) < cfg.fail_threshold:
-        return STANDBY, ("учебное переключение" if active != STANDBY else "")
-    primary_rank = transport_rank(cfg, state, PRIMARY)
-    standby_rank = transport_rank(cfg, state, STANDBY)
-    if active == PRIMARY:
-        if int(primary["fail"]) >= cfg.fail_threshold and path_is_healthy(state, STANDBY):
-            return STANDBY, "основной путь не отвечает"
-        # Основной путь держится на запасном транспорте, а резервный сервер
+    home, away = cfg.preferred, cfg.reserve
+    usual = state["paths"][home]
+    spare = state["paths"][away]
+    # Учебное переключение держит резерв, пока тот отвечает. Если он перестал
+    # отвечать, действует обычное правило ниже и учение прекращается.
+    if int(state.get("drill_until") or 0) > now and int(spare["fail"]) < cfg.fail_threshold:
+        return away, ("учебное переключение" if active != away else "")
+    home_rank = transport_rank(cfg, state, home)
+    away_rank = transport_rank(cfg, state, away)
+    if active == home:
+        if int(usual["fail"]) >= cfg.fail_threshold and path_is_healthy(state, away):
+            return away, f"{PATH_SUBJECT[home]} не отвечает"
+        # Обычный путь держится на запасном транспорте, а сервер резерва
         # устойчиво отвечает по прямому: прямой быстрее.
         if (
-            primary_rank > standby_rank
-            and path_is_healthy(state, STANDBY)
-            and now - int(standby["healthy_since"]) >= cfg.failback_seconds
+            home_rank > away_rank
+            and path_is_healthy(state, away)
+            and now - int(spare["healthy_since"]) >= cfg.failback_seconds
         ):
-            return STANDBY, "основной путь работает через запасной транспорт"
-        # Основной путь отвечает, но устойчиво теряет пакеты, а резервный чист.
-        reason = loss_move_reason(cfg, state, PRIMARY, STANDBY, now)
+            return away, f"{PATH_SUBJECT[home]} работает через запасной транспорт"
+        # Обычный путь отвечает, но устойчиво теряет пакеты, а резерв чист.
+        reason = loss_move_reason(cfg, state, home, away, now)
         if reason:
-            return STANDBY, reason
-        return PRIMARY, ""
-    if int(standby["fail"]) >= cfg.fail_threshold and path_is_healthy(state, PRIMARY):
-        return PRIMARY, "резервный путь не отвечает"
-    healthy_since = primary["healthy_since"]
+            return away, reason
+        return home, ""
+    if int(spare["fail"]) >= cfg.fail_threshold and path_is_healthy(state, home):
+        return home, f"{PATH_SUBJECT[away]} не отвечает"
+    # Команда prefer только что назначила этот путь предпочитаемым: трафик
+    # переходит на него сразу, как при учебном переключении, если путь отвечает
+    # сейчас. Он не отказывал, и срок возврата ему не нужен. Путь на запасном
+    # транспорте при прямом у другого трафик не получает и здесь: иначе правило
+    # выше увело бы трафик обратно. По той же причине его не получает путь,
+    # который сейчас теряет пакеты.
+    if (
+        cfg.prefer_now
+        and path_is_healthy(state, home)
+        and home_rank <= away_rank
+        and not loss_move_reason(cfg, state, home, away, now)
+    ):
+        return home, prefer_reason(home)
+    healthy_since = usual["healthy_since"]
     if (
         healthy_since is not None
         and now - int(healthy_since) >= cfg.failback_seconds
-        and primary_rank <= standby_rank
-        # Основной путь, с которого трафик ушёл из-за потерь, «устойчиво отвечал»
+        and home_rank <= away_rank
+        # Обычный путь, с которого трафик ушёл из-за потерь, «устойчиво отвечал»
         # всё это время: без этой проверки трафик вернулся бы на него сразу.
         # После учения эта проверка не нужна: трафик уводили не потери. С ней путь
         # с потерями ниже порога ухода, но выше порога «чистого» не принимал
         # трафик обратно часами, хотя до учения нёс его.
         and (state.get("drill_return") or primary_may_return(cfg, state, now))
     ):
-        return PRIMARY, REASON_FAILBACK
-    # Теперь пакеты теряет резервный путь, а основной чист: ждать полного срока
+        return home, failback_reason(home)
+    # Теперь пакеты теряет резерв, а обычный путь чист: ждать полного срока
     # возврата незачем.
-    reason = loss_move_reason(cfg, state, STANDBY, PRIMARY, now)
+    reason = loss_move_reason(cfg, state, away, home, now)
     if reason:
-        return PRIMARY, reason
-    return STANDBY, ""
+        return home, reason
+    return away, ""
 
 
 def deploy_in_progress(cfg: Config, now: int) -> bool:
@@ -2163,7 +2943,7 @@ def apply_path(cfg: Config, state: dict, target: str, reason: str, now: int) -> 
     state["active"] = target
     state["since"] = now
     state["reason"] = reason
-    if target != STANDBY:
+    if target != cfg.reserve:
         state["drill_until"] = 0
         state["drill_return"] = False
     state["last_switch"] = {"at": now, "from": previous, "to": target, "reason": reason}
@@ -2181,6 +2961,8 @@ def apply_path(cfg: Config, state: dict, target: str, reason: str, now: int) -> 
 
 def tick(cfg: Config, now: int | None = None) -> dict:
     now = int(time.time()) if now is None else now
+    # Предпочитаемый путь читается до состояния: с него оно начинается.
+    cfg.preferred = read_prefer(cfg)
     state = read_state(cfg)
     mode = read_mode(cfg)
     was_failing = int(state["paths"][state["active"]]["fail"]) > 0
@@ -2199,23 +2981,26 @@ def tick(cfg: Config, now: int | None = None) -> dict:
     if cfg.cold_standby:
         finish_checks(cfg, state, now, probed)
         beat_paths(cfg, state, now)
+    # Обратная проверка - до причины отказа: в запись о закончившемся отказе
+    # попадают и запросы EXIT, пришедшие с прошлой проверки.
+    manage_reverse(cfg, state, now)
     # Сначала причина и журнал отказов: смена порта записывается в уже открытый отказ.
     farewells = diagnose_paths(cfg, state, now, held)
     manage_source_ports(cfg, state, now, held)
     drill_ended = 0 < int(state.get("drill_until") or 0) <= now
     if drill_ended:
         state["drill_until"] = 0
-        state["drill_return"] = state["active"] == STANDBY
-    if state["active"] == PRIMARY:
+        state["drill_return"] = state["active"] == cfg.reserve
+    if state["active"] == cfg.preferred:
         state["drill_return"] = False
     if not state.get("since"):
         state["since"] = now
     if cfg.cold_standby:
         cfg.dns_both_exits = reserve_resolver_usable(cfg, state)
     target, reason = decide(state, mode, cfg, now)
-    # Во время учения основной путь не отказывал: возврат с него называется своим
-    # именем, а не восстановлением основного пути.
-    if drill_ended and reason == REASON_FAILBACK:
+    # Во время учения обычный путь не отказывал: возврат с него называется своим
+    # именем, а не восстановлением пути.
+    if drill_ended and reason == failback_reason(cfg.preferred):
         reason = REASON_DRILL_END
     # Трафик не переводится на путь, туннель которого в эту проверку не
     # проверялся: сначала проверка туннеля, решение - по её итогу.
@@ -2338,22 +3123,25 @@ def status_lines(cfg: Config, state: dict, mode: str, now: int) -> list[str]:
                 f"  уход с теряющего пути: при {format_number(cfg.loss_switch_percent)}% "
                 f"проверок с потерей за {cfg.loss_switch_minutes} мин, если другой путь чист"
             )
-            # Основной путь отвечает давно, но трафик на него не возвращается: без
+            # Обычный путь отвечает давно, но трафик на него не возвращается: без
             # этой строки статус не объяснял бы, чего ждёт переключатель.
-            primary = state["paths"][PRIMARY]
+            home = cfg.preferred
             if (
-                active == STANDBY
+                active != home
                 and not int(state.get("drill_until") or 0) > now
-                and path_is_healthy(state, PRIMARY)
-                and now - int(primary["healthy_since"]) >= cfg.failback_seconds
+                and path_is_healthy(state, home)
+                and now - int(state["paths"][home]["healthy_since"]) >= cfg.failback_seconds
                 and not primary_may_return(cfg, state, now)
             ):
                 lines.append(
-                    f"  возврат на основной EXIT: когда за {cfg.loss_return_minutes} мин потерь "
-                    f"на нём будет не больше {format_number(cfg.loss_clean_percent)}%"
+                    f"  возврат на {SERVER_WORDS[home]}: когда за {cfg.loss_return_minutes} мин "
+                    f"потерь на нём будет не больше {format_number(cfg.loss_clean_percent)}%"
                 )
     else:
         lines.append(f"Режим: закреплён {cfg.label(mode)}; вернуть автоматику: exit-path auto")
+    # Строка есть, только когда обычным назначен не основной путь.
+    if cfg.preferred != PRIMARY:
+        lines.append(f"Предпочитаемый путь: {prefer_text(cfg)}")
     if cfg.cold_standby:
         beat, check = cfg.cold_heartbeat_range, cfg.cold_check_range
         lines.append(
@@ -2376,6 +3164,7 @@ def status_lines(cfg: Config, state: dict, mode: str, now: int) -> list[str]:
             if transport:
                 lines.append(f"  {transport}")
             lines.extend(f"  {line}" for line in diagnosis_lines(cfg, state, name, now))
+            lines.extend(f"  {line}" for line in reverse_lines(cfg, state, name, now))
             continue
         if entry["reached"] is None:
             verdict = "ещё не проверялся"
@@ -2399,6 +3188,7 @@ def status_lines(cfg: Config, state: dict, mode: str, now: int) -> list[str]:
         if transport:
             lines.append(f"  {transport}")
         lines.extend(f"  {line}" for line in diagnosis_lines(cfg, state, name, now))
+        lines.extend(f"  {line}" for line in reverse_lines(cfg, state, name, now))
     last = state.get("last_switch")
     if isinstance(last, dict) and last.get("at"):
         lines.append(
@@ -2411,6 +3201,229 @@ def status_lines(cfg: Config, state: dict, mode: str, now: int) -> list[str]:
         lines.extend(f"  {episode_text(cfg, item, now)}" for item in reversed(episodes))
     lines.extend(f"Настройки: {problem}" for problem in cfg.problems)
     return lines
+
+
+# Ширина столбца меток на экране: одна во всех разделах, значения стоят в ряд.
+SCREEN_LABEL_WIDTH = 20
+# Короткие метки строк экрана для текстов «ключ: значение» из status_lines.
+SCREEN_LABELS = {
+    "последняя проверка туннеля": "Последняя проверка",
+    "следующая проверка туннеля": "Следующая проверка",
+    "сердцебиение": "Сердцебиение",
+    "транспорт": "Транспорт",
+    "проверка адреса сервера": "Адрес сервера",
+    "причина": "Причина",
+    "причина (предварительно)": "Причина (предв.)",
+    "исходный порт туннеля сменён за этот отказ": "Смен порта за отказ",
+    "обратная проверка": "Обратная проверка",
+    "запросы от сервера": "Запросы от сервера",
+}
+
+
+def screen_row(line: str) -> tuple[str, str, str]:
+    """Строка «ключ: значение» -> метка, значение и состояние для экрана."""
+    key, separator, value = line.partition(": ")
+    if not separator:
+        return "", line, ""
+    label = SCREEN_LABELS.get(key, key[:1].upper() + key[1:])
+    alarming = ("НЕ ОТВЕЧАЕТ", "теряет пакеты", "не отвечал совсем", "(запасной)", "не удастся")
+    status = "WARN" if key.startswith("причина") or any(mark in value for mark in alarming) else ""
+    return label, value, status
+
+
+def path_summary(cfg: Config, state: dict, name: str, now: int) -> tuple[str, str, str, str, str]:
+    """Состояние пути одной строкой итоговой таблицы: ответ, туннель, транспорт, задержка."""
+    entry = state["paths"][name]
+    if entry["reached"] is None:
+        answer, status = "не проверялся", "WARN"
+    elif int(entry["fail"]) == 0:
+        answer, status = "отвечает", "OK"
+    else:
+        answer, status = "НЕ ОТВЕЧАЕТ", "FAIL" if name == state["active"] else "WARN"
+    if entry.get("cold"):
+        tunnel = "закрыт, резерв"
+    elif name == state["active"]:
+        tunnel = "несёт трафик"
+    else:
+        tunnel = "открыт"
+    transport = entry.get("transport")
+    names = cfg.transport_names(name)
+    if transport in names:
+        carrier = cfg.transport_label(name, transport) + ("" if transport == names[0] else " (запасной)")
+    else:
+        carrier = "прямой"
+    delay = f"{int(entry['rtt_ms'])} мс" if entry.get("rtt_ms") is not None else "-"
+    return answer, status, tunnel, carrier, delay
+
+
+def status_screen(cfg: Config, state: dict, mode: str, now: int, ui: KalimeraUi) -> list[str]:
+    """exit-path status для терминала: разделы по путям, отказы таблицей, итог внизу.
+
+    Тексты те же, что в status_lines: в файл и другим программам по-прежнему
+    уходит тот вывод, а этот только раскладывает его по разделам.
+    """
+    active = state["active"]
+    drill = int(state.get("drill_until") or 0) > now
+    out = ui.header("пути до EXIT", "ENTRY")
+
+    rows: list[tuple[str, str, str]] = [
+        # Замечание - трафик не на обычном пути; какой путь обычный, задаёт prefer.
+        (
+            "Трафик идёт через",
+            f"{cfg.label(active)} ({cfg.interface(active)})",
+            "OK" if active == cfg.preferred else "WARN",
+        ),
+    ]
+    if state.get("since"):
+        rows.append(("На этом пути", f"{format_age(now - int(state['since']))} без переключений", ""))
+    if mode == "auto":
+        rows.append(("Режим", "автоматический", ""))
+        if cfg.loss_switch_percent > 0:
+            rows.append((
+                "Уход при потерях",
+                f"при {format_number(cfg.loss_switch_percent)}% проверок с потерей за "
+                f"{cfg.loss_switch_minutes} мин, если другой путь чист",
+                "",
+            ))
+            home = cfg.preferred
+            if (
+                active != home
+                and not drill
+                and path_is_healthy(state, home)
+                and now - int(state["paths"][home]["healthy_since"]) >= cfg.failback_seconds
+                and not primary_may_return(cfg, state, now)
+            ):
+                rows.append((
+                    f"Возврат на {SERVER_WORDS[home].split()[0]}",
+                    f"когда за {cfg.loss_return_minutes} мин потерь на нём будет не больше "
+                    f"{format_number(cfg.loss_clean_percent)}%",
+                    "WARN",
+                ))
+    else:
+        rows.append(("Режим", f"закреплён {cfg.label(mode)}; вернуть автоматику: exit-path auto", "WARN"))
+    if cfg.preferred != PRIMARY:
+        rows.append(("Предпочитаемый путь", prefer_text(cfg), ""))
+    if drill:
+        rows.append(("Учебное переключение", f"ещё {format_age(int(state['drill_until']) - now)}", "WARN"))
+    if cfg.cold_standby:
+        beat, check = cfg.cold_heartbeat_range, cfg.cold_check_range
+        rows.append((
+            "Холодный резерв",
+            f"включён · сердцебиение раз в {format_age(beat[0])}-{format_age(beat[1])} · проверка "
+            f"туннеля раз в {format_age(check[0])}-{format_age(check[1])} · сроки случайные",
+            "",
+        ))
+    out += ui.section("ДЕЙСТВУЮЩИЙ ПУТЬ") + ui.rows(rows, label_width=SCREEN_LABEL_WIDTH)
+
+    for name in PATH_NAMES:
+        entry = state["paths"][name]
+        answer, status, tunnel, _carrier, _delay = path_summary(cfg, state, name, now)
+        rows = []
+        if entry.get("cold"):
+            rows.append(("Туннель", "закрыт: холодный резерв", "OFF"))
+            details = cold_lines(cfg, state, name, now)
+        else:
+            if entry["reached"] is None:
+                verdict = "ещё не проверялся"
+            elif int(entry["fail"]) == 0:
+                verdict = (
+                    f"отвечает ({entry['reached']} из {len(cfg.targets)}) · без сбоев "
+                    f"{format_age(now - int(entry['healthy_since'] or now))}"
+                )
+            else:
+                verdict = (
+                    f"НЕ ОТВЕЧАЕТ ({entry['reached']} из {len(cfg.targets)}) · неудачных проверок "
+                    f"подряд: {entry['fail']}"
+                )
+            rows.append(("Состояние", verdict, status))
+            if cfg.cold_standby and name != active and entry.get("warm_reason"):
+                rows.append(("Туннель открыт", str(entry["warm_reason"]), ""))
+            details = []
+            if entry["reached"] is not None:
+                for part in quality_text(cfg, entry, now).split("; "):
+                    if part.startswith("задержка "):
+                        details.append("Задержка: " + part[len("задержка "):])
+                    else:
+                        details.append("Проверки: " + part)
+        transport = transport_text(cfg, state, name, now)
+        if transport:
+            details.append(transport)
+        details.extend(diagnosis_lines(cfg, state, name, now))
+        details.extend(reverse_lines(cfg, state, name, now))
+        for line in details:
+            label, value, row_status = screen_row(line)
+            # Вторая строка о том же не повторяет метку.
+            rows.append(("" if rows and rows[-1][0] == label else label, value, row_status))
+        note_tone = "OK" if name == active else "OFF"
+        out += ui.section(f"{cfg.label(name).upper()} · {cfg.interface(name)}", tunnel, note_tone)
+        out += ui.rows(rows, label_width=SCREEN_LABEL_WIDTH)
+
+    last = state.get("last_switch")
+    episodes = read_episodes(cfg)[-5:]
+    if (isinstance(last, dict) and last.get("at")) or episodes:
+        out += ui.section("ПЕРЕКЛЮЧЕНИЯ И ОТКАЗЫ")
+    if isinstance(last, dict) and last.get("at"):
+        out += ui.rows([(
+            "Переключение",
+            f"{format_age(now - int(last['at']))} назад · {cfg.label(last['from'])} → "
+            f"{cfg.label(last['to'])} · {last['reason']}",
+            "",
+        )], label_width=SCREEN_LABEL_WIDTH)
+    if episodes:
+        table = []
+        # Столбец обратной проверки есть, только когда хоть в одном отказе она
+        # что-то показала: без неё таблица прежняя.
+        measured = any(reverse_short(episode.get("reverse")) != "-" for episode in episodes)
+        for episode in reversed(episodes):
+            name = episode.get("path") if episode.get("path") in PATH_NAMES else PRIMARY
+            started = int(episode.get("started") or 0)
+            ended = int(episode.get("ended") or started)
+            # Причина и приписки - из того же текста, что печатает обычный вывод.
+            # Итог обратной проверки стоит в своём столбце одним словом.
+            cause = episode_text(cfg, episode, now, reverse=False).split(", ", 2)[-1]
+            row = [
+                time.strftime("%m-%d %H:%M", time.gmtime(started)),
+                f"{format_age(now - ended)} назад",
+                cfg.label(name),
+                format_age(ended - started),
+            ]
+            if measured:
+                word = reverse_short(episode.get("reverse"))
+                row.append((word, "OK" if word == REVERSE_SHORT["confirmed"] else ""))
+            row.append((cause, "WARN" if episode.get("codes") else ""))
+            table.append(row)
+        headers = ["Начало, UTC", "Закончился", "Путь", "Длился"]
+        out += ui.table(headers + (["Обратно"] if measured else []) + ["Причина"], table)
+        if measured:
+            out += ui.rows([(
+                "Столбец «Обратно»",
+                "работает - запросы EXIT доходили до ENTRY, и ответы возвращались; доходит - "
+                "запросы доходили, подтверждения ответов не было; молчит - от EXIT ничего не "
+                "приходило",
+                "",
+            )], label_width=SCREEN_LABEL_WIDTH)
+
+    report = report_rows(cfg, state, mode, now)
+    warnings = [message for level, message in report if level == "WARN"] + [
+        f"настройки: {problem}" for problem in cfg.problems
+    ]
+    worst = "WARN" if warnings else "OK"
+    if any(path_summary(cfg, state, name, now)[1] == "FAIL" for name in PATH_NAMES):
+        worst = "FAIL"
+    plain = KalimeraUi(ui.stream, fancy=False, width=ui.width - 2)
+    summary = plain.table(
+        ["Путь", "Состояние", "Туннель", "Транспорт", "Задержка"],
+        [
+            [cfg.label(name), *[path_summary(cfg, state, name, now)[index] for index in (0, 2, 3, 4)]]
+            for name in PATH_NAMES
+        ],
+    )
+    box: list = [line[2:] for line in summary]
+    if warnings:
+        box.append(None)
+        box.extend((f"! {message}", "WARN") for message in warnings)
+    title = report[-1][1] if report else "состояние путей неизвестно"
+    return out + [""] + ui.box(worst, f"exit-path: {title}", box)
 
 
 EPISODE_CAUSE = {
@@ -2446,6 +3459,14 @@ def diagnosis_lines(cfg: Config, state: dict, name: str, now: int) -> list[str]:
         episode = entry.get("episode")
         if isinstance(episode, dict) and int(episode.get("ports") or 0):
             lines.append(f"исходный порт туннеля сменён за этот отказ: {int(episode['ports'])} раз")
+        # Что за время отказа пришло от самого сервера.
+        reverse = episode.get("reverse") if isinstance(episode, dict) else None
+        measured = reverse_text(reverse)
+        if measured:
+            code = confirmed.get("code") if isinstance(confirmed, dict) else None
+            if reverse_one_way(code, reverse):
+                measured += f"; {REVERSE_ONE_WAY}"
+            lines.append(f"обратная проверка: {measured}")
         return lines
     answers = entry.get("address_answers")
     if not diagnosis_enabled(cfg, name) or not isinstance(answers, list) or len(answers) != 2:
@@ -2467,8 +3488,18 @@ def diagnosis_lines(cfg: Config, state: dict, name: str, now: int) -> list[str]:
     return lines
 
 
-def episode_text(cfg: Config, episode: dict, now: int) -> str:
-    """Строка о закончившемся отказе пути для exit-path status."""
+def reverse_lines(cfg: Config, state: dict, name: str, now: int) -> list[str]:
+    """Строка exit-path status о запросах обратной проверки от сервера пути."""
+    text = reverse_arrival_text(cfg, state, name, now)
+    return [f"запросы от сервера: {text}"] if text else []
+
+
+def episode_text(cfg: Config, episode: dict, now: int, reverse: bool = True) -> str:
+    """Строка о закончившемся отказе пути для exit-path status.
+
+    reverse=False - без итога обратной проверки: в таблице отказов у него свой
+    столбец.
+    """
     name = episode.get("path") if episode.get("path") in PATH_NAMES else PRIMARY
     started = int(episode.get("started") or 0)
     ended = int(episode.get("ended") or started)
@@ -2489,6 +3520,11 @@ def episode_text(cfg: Config, episode: dict, now: int) -> str:
             text += f", путь ответил через {format_age(after)} после смены"
     if episode.get("direct") is False:
         text += "; путь ответил через запасной транспорт"
+    measured = reverse_text(episode.get("reverse"), past=True) if reverse else ""
+    if measured:
+        text += f"; обратная проверка: {measured}"
+        if reverse_one_way(codes[-1] if codes else None, episode.get("reverse")):
+            text += f"; {REVERSE_ONE_WAY}"
     return text
 
 
@@ -2501,8 +3537,17 @@ def report_rows(cfg: Config, state: dict, mode: str, now: int) -> list[tuple[str
     stamps = [int(state["paths"][name]["checked"] or 0) for name in PATH_NAMES]
     if cfg.cold_standby and state.get("tick_at"):
         stamps = [int(state["tick_at"]), int(state["paths"][active]["checked"] or 0)]
+    # Предпочитаемый путь, когда он не основной: сведения, а не замечание. По
+    # этой строке cascade-check узнаёт, какой EXIT обычный.
+    prefer = (
+        [("INFO", f"предпочитаемый путь: {prefer_text(cfg)}")]
+        if cfg.preferred != PRIMARY
+        else []
+    )
     if not all(stamp and now - stamp <= 120 for stamp in stamps):
-        return [("WARN", "переключатель путей EXIT не проверял туннели последние две минуты")]
+        return prefer + [
+            ("WARN", "переключатель путей EXIT не проверял туннели последние две минуты")
+        ]
     for name in PATH_NAMES:
         entry = state["paths"][name]
         if entry.get("cold"):
@@ -2534,6 +3579,12 @@ def report_rows(cfg: Config, state: dict, mode: str, now: int) -> list[tuple[str
             and confirmed.get("code") in DIAGNOSIS_TEXT
         ):
             rows.append(("WARN", f"{cfg.label(name)}: {DIAGNOSIS_TEXT[confirmed['code']]}"))
+    # Обратная проверка: когда от каждого сервера в последний раз пришёл запрос.
+    # Это сведения, а не замечание: измерение о неисправности каскада не говорит.
+    for name in PATH_NAMES:
+        arrival = reverse_arrival_text(cfg, state, name, now)
+        if arrival:
+            rows.append(("INFO", f"{cfg.label(name)}: запросы обратной проверки: {arrival}"))
     # Запасной транспорт - работающий каскад, но уже без запаса: прямой транспорт
     # до этого сервера перестал отвечать.
     for name in PATH_NAMES:
@@ -2553,14 +3604,20 @@ def report_rows(cfg: Config, state: dict, mode: str, now: int) -> list[tuple[str
                     f"{retest_note(cfg, state, name, now)}",
                 )
             )
+    # Итог - последней строкой: она же заголовок рамки exit-path status. Замечание
+    # - трафик не на обычном пути; при предпочитаемом резервном EXIT это основной.
+    rows.extend(prefer)
     if int(state.get("drill_until") or 0) > now:
-        rows.append(("WARN", "идёт учебное переключение на резервный EXIT"))
+        rows.append(("WARN", f"идёт учебное переключение на {SERVER_WORDS[cfg.reserve]}"))
     elif mode != "auto":
         rows.append(("WARN", f"путь закреплён вручную: {cfg.label(mode)}; автоматика: exit-path auto"))
-    elif active == STANDBY:
-        rows.append(("WARN", "зарубежный трафик идёт через резервный EXIT"))
     else:
-        rows.append(("OK", "зарубежный трафик идёт через основной EXIT"))
+        rows.append(
+            (
+                "OK" if active == cfg.preferred else "WARN",
+                f"зарубежный трафик идёт через {SERVER_WORDS[active]}",
+            )
+        )
     return rows
 
 
@@ -2574,12 +3631,20 @@ def command_status(cfg: Config, args: argparse.Namespace) -> int:
     state = read_state(cfg)
     mode = read_mode(cfg)
     if args.json:
-        print(json.dumps({"mode": mode, "state": state}, ensure_ascii=False))
+        print(
+            json.dumps({"mode": mode, "prefer": cfg.preferred, "state": state}, ensure_ascii=False)
+        )
     elif args.report:
         for level, text in report_rows(cfg, state, mode, now):
             print(f"{level}\t{text}")
     else:
-        print("\n".join(status_lines(cfg, state, mode, now)))
+        ui = KalimeraUi()
+        # Разделы и итоговая таблица - только в терминале. В файл, по конвейеру и
+        # другим программам уходит прежний текст.
+        if ui.fancy:
+            ui.out(status_screen(cfg, state, mode, now, ui))
+        else:
+            print("\n".join(status_lines(cfg, state, mode, now)))
     return 0
 
 
@@ -2603,7 +3668,7 @@ def command_auto(cfg: Config, _args: argparse.Namespace) -> int:
     write_mode(cfg, "auto")
     state = read_state(cfg)
     # Прерванное учение получает отметку в прошлом: проверка ниже увидит его
-    # завершённым и так и назовёт возврат на основной путь.
+    # завершённым и так и назовёт возврат на обычный путь.
     if int(state.get("drill_until") or 0):
         state["drill_until"] = 1
     write_state(cfg, state)
@@ -2612,19 +3677,90 @@ def command_auto(cfg: Config, _args: argparse.Namespace) -> int:
     return 0
 
 
+def command_prefer(cfg: Config, args: argparse.Namespace) -> int:
+    """Назначить предпочитаемый путь: по нему трафик идёт обычно и на него возвращается.
+
+    Автоматика не выключается, в отличие от закрепления пути командой use. Трафик
+    переводится на новый предпочитаемый путь сразу, если тот отвечает сейчас.
+    """
+    target = args.path
+    label = cfg.label(target)
+    previous = read_prefer(cfg)
+    if previous == target:
+        print(f"Предпочитаемый путь уже {label}: ничего не изменено. Состояние: exit-path status")
+        return 0
+    write_prefer(cfg, target)
+    cfg.preferred = target
+    log(
+        f"предпочитаемый путь: {cfg.label(previous)} → {label} "
+        f"(команда exit-path prefer {target})"
+    )
+    state = read_state(cfg)
+    carried = state["active"]
+    # Учебное переключение шло на путь, который был резервом: с новыми ролями оно
+    # повело бы трафик в обратную сторону, поэтому оно прекращается.
+    state["drill_until"] = 0
+    state["drill_return"] = False
+    write_state(cfg, state)
+    mode = read_mode(cfg)
+    cfg.prefer_now = True
+    try:
+        state = tick(cfg)
+        # Холодный резерв: туннель нового предпочитаемого пути закрыт, и о нём
+        # известно по последней проверке. Он открывается и проверяется заново.
+        if (
+            state["active"] != target
+            and mode == "auto"
+            and cfg.cold_standby
+            and not deploy_in_progress(cfg, int(time.time()))
+        ):
+            state = open_path(cfg, target, hold=60)
+    finally:
+        cfg.prefer_now = False
+    print(
+        f"Предпочитаемый путь: {label}. Зарубежный трафик обычно идёт через него и сам на "
+        f"него возвращается; {cfg.label(cfg.reserve)} теперь резерв. Автоматика работает как "
+        f"прежде. Вернуть: exit-path prefer {cfg.reserve}"
+    )
+    if state["active"] == target:
+        print(
+            "Трафик уже идёт через него."
+            if carried == target
+            else "Трафик переведён на него. Открытые соединения клиентов оборвались, внешний "
+            "адрес сменился."
+        )
+    elif mode != "auto":
+        print(
+            f"Сейчас путь закреплён командой exit-path use ({cfg.label(mode)}): трафик перейдёт "
+            "на предпочитаемый путь после exit-path auto."
+        )
+    else:
+        print(
+            f"Сейчас трафик остался на прежнем пути: {label} не отвечает, теряет пакеты, идёт "
+            "запасным транспортом либо выполняется deploy. Трафик перейдёт на него сам, когда путь "
+            f"будет непрерывно отвечать {format_age(cfg.failback_seconds)}. Состояние: "
+            "exit-path status"
+        )
+    return 0
+
+
 def command_drill(cfg: Config, args: argparse.Namespace) -> int:
     if read_mode(cfg) != "auto":
         print("Путь закреплён вручную. Сначала: exit-path auto", file=sys.stderr)
         return 1
     state = tick(cfg)
-    # Холодный резерв: туннель резервного пути закрыт, о нём известно по последней
+    # Учение идёт на резерв: по умолчанию это резервный EXIT, после exit-path
+    # prefer standby - основной.
+    away = cfg.reserve
+    server = SERVER_WORDS[away]
+    # Холодный резерв: туннель резерва закрыт, о нём известно по последней
     # проверке. Перед учением он проверяется заново.
-    if cfg.cold_standby and state["active"] != STANDBY:
-        state = open_path(cfg, STANDBY, hold=60)
-    if not path_is_healthy(state, STANDBY):
+    if cfg.cold_standby and state["active"] != away:
+        state = open_path(cfg, away, hold=60)
+    if not path_is_healthy(state, away):
         print(
-            "Резервный EXIT не отвечает: учебное переключение отменено, трафик остался "
-            "на прежнем пути.",
+            f"{server[:1].upper()}{server[1:]} не отвечает: учебное переключение отменено, "
+            "трафик остался на прежнем пути.",
             file=sys.stderr,
         )
         return 1
@@ -2632,11 +3768,11 @@ def command_drill(cfg: Config, args: argparse.Namespace) -> int:
     state["drill_until"] = int(time.time()) + seconds
     write_state(cfg, state)
     state = tick(cfg)
-    if state["active"] != STANDBY:
-        print("Переключить маршрут на резервный EXIT не удалось.", file=sys.stderr)
+    if state["active"] != away:
+        print(f"Переключить маршрут на {server} не удалось.", file=sys.stderr)
         return 1
     print(
-        f"Трафик переведён на резервный EXIT на {format_age(seconds)}. Открытые соединения "
+        f"Трафик переведён на {server} на {format_age(seconds)}. Открытые соединения "
         "клиентов оборвались, внешний адрес сменился. Возврат произойдёт сам; "
         "прервать раньше: exit-path auto"
     )
@@ -2673,7 +3809,8 @@ def command_transport_drill(cfg: Config, args: argparse.Namespace) -> int:
     прямым транспортом и стучится в запасной. Сторож на EXIT видит то же, что при
     настоящей блокировке: открытый транспорт молчит, в закрытый стучатся.
     """
-    name = args.path
+    # Без имени - путь, который сейчас служит резервом.
+    name = args.path or cfg.reserve
     if not cfg.transport_names(name):
         print("Запасной транспорт не включён: учебный переход невозможен.", file=sys.stderr)
         return 1
@@ -2690,7 +3827,7 @@ def command_transport_drill(cfg: Config, args: argparse.Namespace) -> int:
     # несёт трафик, трафик должен на это время уйти на другой сервер; когда
     # уйти некуда, учение оставило бы каскад без зарубежного трафика.
     if state["active"] == name:
-        other = STANDBY if name == PRIMARY else PRIMARY
+        other = other_path(name)
         if read_mode(cfg) in PATH_NAMES:
             print(
                 f"{cfg.label(name)} несёт трафик и закреплён командой exit-path use: на время "
@@ -2905,13 +4042,20 @@ def main(argv: list[str] | None = None, config_path: Path = CONFIG_PATH) -> int:
     use = commands.add_parser("use", help="закрепить путь: primary или standby")
     use.add_argument("path", choices=PATH_NAMES)
     commands.add_parser("auto", help="вернуть автоматический выбор пути")
-    drill = commands.add_parser("drill", help="учебное переключение на резервный EXIT")
+    prefer = commands.add_parser(
+        "prefer",
+        help="назначить предпочитаемый путь: трафик идёт через него и возвращается на него",
+    )
+    prefer.add_argument("path", choices=PATH_NAMES)
+    drill = commands.add_parser("drill", help="учебное переключение на путь, который в резерве")
     drill.add_argument("--minutes", type=int, default=0, help="длительность, минут")
     commands.add_parser("retest", help="проверить прямой транспорт, если туннель идёт запасным")
     transport_drill = commands.add_parser(
         "transport-drill", help="учебный переход пути на запасной транспорт и обратно"
     )
-    transport_drill.add_argument("path", nargs="?", choices=PATH_NAMES, default=STANDBY)
+    transport_drill.add_argument(
+        "path", nargs="?", choices=PATH_NAMES, help="без имени - путь, который в резерве"
+    )
     transport_drill.add_argument("--minutes", type=int, default=0, help="длительность, минут")
     speed = commands.add_parser(
         "speed", help="скорость и объём через путь: загрузка файла через туннель"
@@ -2965,6 +4109,7 @@ def main(argv: list[str] | None = None, config_path: Path = CONFIG_PATH) -> int:
             "tick": command_tick,
             "use": command_use,
             "auto": command_auto,
+            "prefer": command_prefer,
             "drill": command_drill,
             "retest": command_retest,
             "transport-drill": command_transport_drill,

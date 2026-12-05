@@ -113,3 +113,21 @@ runtime_secrets_ctl_path: /usr/local/sbin/kalimera-secretctl
 # DoH, без прокси - через российский DoT прямо с ENTRY. По умолчанию выключено
 # ради обратной совместимости.
 entry_dns_default_via_exit: false
+
+# Выход через WARP (docs/exit-warp.md): трафик клиентов и запросы резолвера на
+# каждом EXIT уходят в интернет через Cloudflare WARP, а не с собственного адреса
+# сервера; пока WARP неисправен, трафик сам идёт напрямую. Если Cloudflare не
+# отвечает на WireGuard, сторож переходит на второй протокол WARP, MASQUE
+# (exit_warp_masque_enabled в roles/exit_warp/defaults/main.yml). WARP -
+# сторонняя бесплатная служба с личной лицензией, поэтому функция выключена и
+# включается только после явного согласия владельца:
+# kalimera-deploy --resume --enable-exit-warp.
+exit_warp_enabled: false
+
+# Обратная проверка (docs/reverse-probe.md): EXIT, который перестал слышать
+# ENTRY, отправляет на его адрес короткие запросы по TCP и UDP, а переключатель
+# путей на ENTRY записывает в отказ пути, дошли ли они и вернулись ли ответы.
+# Так видно, односторонняя ли блокировка адреса EXIT. Это измерение: маршруты
+# оно не меняет. Нужен резервный EXIT. Включается командой
+# kalimera-deploy --resume --enable-reverse-probe.
+exit_reverse_probe_enabled: false

@@ -99,6 +99,23 @@ managed_files() {
 {{ front_site_command_path | default('/usr/local/libexec/kalimera-front-site') }}
 {{ front_site_config_path | default('/etc/kalimera-front-site/config.json') }}
 {% endif %}
+{% if awg_node_role == 'exit' and (exit_warp_enabled | default(false) | bool) %}
+{{ exit_warp_script_path | default('/usr/local/sbin/kalimera-exit-warp') }}
+{{ exit_warp_wgcf_path | default('/usr/local/libexec/kalimera/wgcf') }}
+{{ exit_warp_config_dir | default('/etc/kalimera-exit-warp') }}/config.json
+/etc/systemd/system/{{ exit_warp_service_name | default('kalimera-exit-warp.service') }}
+/etc/systemd/system/{{ exit_warp_timer_name | default('kalimera-exit-warp.timer') }}
+{% if exit_warp_masque_enabled | default(true) | bool %}
+{{ exit_warp_masque_path | default('/usr/local/libexec/kalimera/usque') }}
+/etc/systemd/system/{{ exit_warp_masque_service_name | default('kalimera-exit-warp-masque.service') }}
+{% endif %}
+{% endif %}
+{% if awg_node_role == 'exit' and (exit_reverse_probe_enabled | default(false) | bool) %}
+{{ exit_reverse_probe_script_path | default('/usr/local/sbin/kalimera-reverse-probe') }}
+{{ exit_reverse_probe_config_dir | default('/etc/kalimera-reverse-probe') }}/config.json
+/etc/systemd/system/{{ exit_reverse_probe_service_name | default('kalimera-reverse-probe.service') }}
+/etc/systemd/system/{{ exit_reverse_probe_timer_name | default('kalimera-reverse-probe.timer') }}
+{% endif %}
 {% if awg3_transit_enabled | default(false) | bool %}
 {{ awg3_transit_setup_path }}
 {{ awg3_transit_restart_path | default('/usr/local/sbin/awg3-transit-restart') }}

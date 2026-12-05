@@ -65,19 +65,11 @@
       "tag": "to-entry",
       "protocol": "vless",
       "settings": {
-        "vnext": [
-          {
-            "address": "{{ front_entry_address }}",
-            "port": {{ front_entry_reality_port }},
-            "users": [
-              {
-                "id": "{{ front_entry_reality_front_client_uuid }}",
-                "flow": "{{ front_reality_flow }}",
-                "encryption": "none"
-              }
-            ]
-          }
-        ]
+        "address": "{{ front_entry_address }}",
+        "port": {{ front_entry_reality_port }},
+        "id": "{{ front_entry_reality_front_client_uuid }}",
+        "flow": "{{ front_reality_flow }}",
+        "encryption": "none"
       },
       "streamSettings": {
         "network": "tcp",
