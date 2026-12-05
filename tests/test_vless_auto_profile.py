@@ -118,8 +118,19 @@ class AutoProfileTests(unittest.TestCase):
         for outbound in profile["outbounds"][:2]:
             self.assertEqual(outbound["streamSettings"]["sockopt"], {"domainStrategy": "UseIPv4"})
         servers = profile["dns"]["servers"]
-        self.assertTrue(servers)
-        self.assertTrue(all(server.startswith("tcp+local://") for server in servers))
+        direct = [server for server in servers if isinstance(server, dict)]
+        self.assertTrue(direct)
+        names = sorted({outbound["settings"]["address"] for outbound in profile["outbounds"][:2]})
+        for server in direct:
+            # Напрямую, мимо туннеля, - только имена серверов каскадов.
+            self.assertTrue(server["address"].startswith("tcp+local://"))
+            self.assertIs(server["skipFallback"], True)
+            self.assertEqual(sorted(server["domains"]), [f"full:{name}" for name in names])
+        # Любое другое имя идёт через туннель: напрямую к российскому резолверу
+        # уходило любое имя, и зарубежный сайт видел Yandex.
+        tunnel = [server for server in servers if isinstance(server, str)]
+        self.assertTrue(tunnel)
+        self.assertFalse(any("://" in server for server in tunnel))
         # Обычный профиль и выгрузка резерва не меняются.
         single = self.ns["client_config"](RECORD, self.settings)
         self.assertNotIn("sockopt", single["outbounds"][0]["streamSettings"])
