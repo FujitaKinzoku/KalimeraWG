@@ -515,7 +515,11 @@ def client_config(record: dict, settings: dict) -> dict:
 #   DNS по TCP напрямую (tcp+local), минуя маршрутизацию. Без этого имя
 #   сервера разрешает система, а системный DNS телефона идёт в туннель, то
 #   есть через балансировщик и основной каскад, и при его отказе имя
-#   резервного сервера может не разрешиться.
+#   резервного сервера может не разрешиться. Напрямую разрешаются ТОЛЬКО имена
+#   серверов каскадов (domains и skipFallback): раньше напрямую, мимо туннеля,
+#   к российскому резолверу уходило любое имя, которое попадало в DNS Xray, и
+#   проверка DNS на зарубежном сайте показывала Yandex. Остальные имена идут
+#   через туннель, и backend на ENTRY отвечает на них через свой резолвер.
 # * Клиент должен пускать мимо туннеля соединения Xray к обоим серверам.
 #   Happ для iOS с включённым No Limit Mode пропускает только основной:
 #   соединения к резерву возвращались в туннель через основной каскад
@@ -688,17 +692,36 @@ def load_reserve_outbound(source: str, settings: dict, tag: str) -> dict:
     return reserve
 
 
+def cascade_dns_servers(servers: list, cascades: list) -> list:
+    """DNS Xray для профиля с резервом.
+
+    Имена серверов каскадов разрешаются напрямую по TCP, мимо туннеля: туннель
+    до них ещё не поднят, а при отказе основного каскада системный DNS через
+    него не ответит. Эти серверы ограничены именами каскадов (skipFallback):
+    любое другое имя они не разрешают. Остальные имена идут прежними серверами
+    через маршрутизацию, то есть через туннель, где их перехватывает backend.
+    """
+    names = []
+    for outbound in cascades:
+        address = str(outbound.get("settings", {}).get("address") or "")
+        if address and not re.fullmatch(r"[0-9.]+|[0-9a-fA-F:]+", address) and address not in names:
+            names.append(address)
+    plain = [server for server in servers if isinstance(server, str) and "://" not in server]
+    direct = [
+        {"address": f"tcp+local://{server}", "domains": [f"full:{name}" for name in names], "skipFallback": True}
+        for server in plain
+    ] if names else []
+    return [*direct, *servers]
+
+
 def auto_config(record: dict, settings: dict, reserves: list) -> dict:
     # Основной путь - CDN этого каскада; прямой путь только у FRONT без CDN.
     mode = "cdn" if "cdn" in settings["access_modes"] else "direct"
     profile = base_profile(settings)
-    profile["dns"]["servers"] = [
-        server if not isinstance(server, str) or "://" in server else f"tcp+local://{server}"
-        for server in profile["dns"].get("servers", [])
-    ]
     main = proxy_outbound(record, settings, mode, AUTO_MAIN_TAG)
     cascades = [main, *reserves]
     tags = [outbound["tag"] for outbound in cascades]
+    profile["dns"]["servers"] = cascade_dns_servers(profile["dns"].get("servers", []), cascades)
     for outbound in cascades:
         sockopt = outbound["streamSettings"].setdefault("sockopt", {})
         sockopt["domainStrategy"] = "UseIPv4"

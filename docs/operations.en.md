@@ -39,6 +39,14 @@ A new AmneziaWG or Xray version is also announced in Telegram: once per version,
 with the install command. They are not updated automatically: an old version
 does not break the cascade, and a new one may need attention.
 
+A component update takes a run of its own, one at a time: on failure it brings
+the previous version back. Switching cascade features on and off, on the
+contrary, can be combined:
+`kalimera-deploy --resume --enable-exit-warp --enable-reverse-probe` asks the
+questions of every feature and runs one deploy
+([interactive-deploy.md](interactive-deploy.md#несколько-функций-одним-запуском),
+in Russian).
+
 ## What happens without a human
 
 The cascade can be left alone for months. What happens without a human:

@@ -505,7 +505,7 @@ proxy-address add 203.0.113.0/24   # адрес или сеть через ро�
 | Самовосстановление | `self-heal status`: итог за неделю, что исправлено и что нет; `self-heal run`, `self-heal off`, `self-heal on` |
 | Клиенты VLESS (на FRONT) | один профиль на несколько каскадов: `vless-user auto ИМЯ ФАЙЛ`, см. [docs/front-relay.md](docs/front-relay.md) |
 | Российский прокси | `ru-proxy`, `ru-proxy-set`, `ru-direct-ports`; только выбранные адреса через прокси: `proxy-domain add`, `proxy-address add` |
-| Включение функций | флаги устойчивости - в таблице раздела «Возможности»; кроме них `kalimera-deploy --resume --enable-ru-proxy`, `--enable-telegram`, `--enable-front-site`. Выключение: те же имена с `--disable-`. `--enable-standby-exit` спросит пароль sudo. Одна команда за запуск |
+| Включение функций | флаги устойчивости - в таблице раздела «Возможности»; кроме них `kalimera-deploy --resume --enable-ru-proxy`, `--enable-telegram`, `--enable-front-site`. Выключение: те же имена с `--disable-`. `--enable-standby-exit` спросит пароль sudo. Несколько флагов можно указать в одном запуске: `kalimera-deploy --resume --enable-exit-warp --enable-reverse-probe`; что включено и что можно включить, показывает раздел «КОМПОНЕНТЫ» на экране `kalimera` |
 | Пути до EXIT (на ENTRY) | `exit-path use standby`, `exit-path use primary`, `exit-path auto`, `exit-path speed`; поменять серверы ролями без выключения автоматики: `exit-path prefer standby`, обратно `exit-path prefer primary`; запасной транспорт: `exit-path transport-drill`, `exit-path retest` |
 | Замена основного EXIT | `kalimera-deploy --resume --replace-exit` (спросит пароль sudo) |
 | Замена FRONT | `kalimera-deploy --resume --replace-front` (спросит пароль sudo), затем `--commit-front-replacement` |

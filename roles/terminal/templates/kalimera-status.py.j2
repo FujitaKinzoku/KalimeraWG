@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Сводный экран состояния сервера KalimeraWG и справочник команд по роли сервера.
 
-kalimera-status            сводный экран: серверы и пути, настройки, защита, итог внизу
+kalimera-status            сводный экран: серверы и пути, настройки, компоненты, защита, итог внизу
 kalimera-status --login    короткий экран при входе: серверы, пути и итог
 kalimera-status --commands справочник команд этого сервера (его показывает kalimera-help)
 
@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shlex
 import signal
 import subprocess
 import sys
@@ -76,6 +77,16 @@ CONFIG = {
     "front_site": {{ 'True' if (terminal_summary_front_site | default(false) | bool) else 'False' }},
     "exit_warp": {{ 'True' if (exit_warp_enabled | default(false) | bool) else 'False' }},
     "reverse_probe": {{ 'True' if (exit_reverse_probe_enabled | default(false) | bool) else 'False' }},
+    # Состояние необязательных компонентов по inventory: раздел «КОМПОНЕНТЫ».
+    # Резервный EXIT здесь - признак всего каскада: его видят и EXIT, и FRONT.
+    "cascade_standby_exit": {{ 'True' if (terminal_summary_standby_exit | default(entry_standby_exit_enabled | default(false)) | bool) else 'False' }},
+    "cold_standby_wanted": {{ 'True' if (entry_exit_path_cold_standby | default(true) | bool) else 'False' }},
+    "liveness": {{ 'True' if (terminal_summary_liveness | default(true) | bool) else 'False' }},
+    "loss_switch": {{ 'True' if (terminal_summary_loss_switch | default(entry_exit_path_loss_switch_enabled | default(false)) | bool) else 'False' }},
+    "size_masking": {{ 'True' if (terminal_summary_size_masking | default(false) | bool) else 'False' }},
+    "dns_signature": {{ 'True' if (terminal_summary_dns_signature | default(false) | bool) else 'False' }},
+    "dns_via_exit": {{ 'True' if (entry_dns_default_via_exit | default(false) | bool) else 'False' }},
+    "deploy_directory": {{ security_controller_repo_path | default('/root/KalimeraWG') | to_json }},
 }
 
 # >>> kalimera-ui: общий блок оформления вывода программ KalimeraWG.
@@ -874,6 +885,113 @@ def protection_rows() -> list[tuple[str, str, str]]:
     ]
 
 
+# Необязательные компоненты каскада: по одной записи на каждый флаг установщика
+# --enable-ФЛАГ (scripts/lib/interactive_deploy.py); полноту списка сверяет
+# tests/test_status_screen.py. Поля записи:
+#   флаг без «--enable-»;
+#   название;
+#   род названия (m, f или p): от него зависит слово «включён»;
+#   ключ CONFIG, в котором лежит состояние из inventory;
+#   что должно быть в каскаде до включения: standby - резервный EXIT, front - FRONT;
+#   роли серверов, которых компонент касается;
+#   принимает ли флаг команда kalimera-deploy: остальные флаги установщик
+#   принимает только при запуске ./deploy из своего каталога.
+COMPONENTS: tuple[tuple[str, str, str, str, str, tuple[str, ...], bool], ...] = (
+    ("standby-exit", "Резервный EXIT", "m", "cascade_standby_exit", "", ("entry", "exit"), True),
+    ("cold-standby", "Холодный резерв", "m", "cold_standby_wanted", "standby", ("entry", "exit"), True),
+    ("fallback-transport", "Запасной транспорт внутри TLS", "m", "fallback_transport", "standby", ("entry", "exit"), True),
+    ("loss-switch", "Уход с пути, который теряет пакеты", "m", "loss_switch", "standby", ("entry",), True),
+    ("reverse-probe", "Обратная проверка", "f", "reverse_probe", "standby", ("entry", "exit"), True),
+    ("size-masking", "Маскировка размеров пакетов", "f", "size_masking", "", ("entry", "exit"), True),
+    ("dns-signature", "Первый пакет в форме ответа DNS", "m", "dns_signature", "", ("entry", "exit"), True),
+    ("dns-via-exit", "Зарубежный DNS через резолвер EXIT", "m", "dns_via_exit", "", ("entry", "exit"), True),
+    ("exit-warp", "Выход через Cloudflare WARP", "m", "exit_warp", "", ("entry", "exit"), True),
+    ("ru-proxy", "Российский SOCKS5-прокси", "m", "proxy_configured", "", ("entry",), True),
+    ("telegram", "Уведомления в Telegram", "p", "telegram", "", ("entry", "exit", "front"), True),
+    ("front", "Резервный вход VLESS через FRONT", "m", "front_present", "", ("entry",), False),
+    ("front-site", "Сайт в корне FRONT", "m", "front_site", "front", ("entry", "front"), True),
+    ("mobile", "Профиль mobile/AWG3+", "m", "mobile_available", "", ("entry",), False),
+)
+STATE_WORDS = {"m": ("включён", "выключен"), "f": ("включена", "выключена"), "p": ("включены", "выключены")}
+
+
+def component_state(flag: str, fact: str, needs: str) -> tuple[bool, str]:
+    """Включён ли компонент и почему его сейчас нельзя включить.
+
+    Причина - пустая строка, когда включить можно. Условия те же, что проверяет
+    установщик: вместо команды, в которой он откажет, экран называет причину.
+    """
+    if needs == "standby" and not CONFIG["cascade_standby_exit"]:
+        return False, "сначала нужен резервный EXIT"
+    if needs == "front" and not CONFIG["front_present"]:
+        return False, "сначала нужен FRONT"
+    if flag == "cold-standby":
+        if "userspace" in CONFIG["transit_engine"]:
+            return False, "работает только с kernel-движком туннеля ENTRY–EXIT"
+        if not CONFIG["liveness"]:
+            return False, "нужна проверка адреса сервера, а в inventory она выключена"
+        # Без проверки адреса переключатель путей холодный резерв не ведёт, даже если
+        # он выбран: включённым он считается только вместе с ней.
+        return bool(CONFIG[fact]) and bool(CONFIG["liveness"]), ""
+    return bool(CONFIG[fact]), ""
+
+
+def component_rows() -> list[tuple[str, bool, str, str]]:
+    """Компоненты этого сервера: название, включён ли, слово состояния, вторая строка.
+
+    Сначала идут включённые, за ними выключенные. Вторая строка есть только у
+    выключенного: полная команда, которая его включает, или причина, по которой
+    включить его сейчас нельзя. Состояние берётся из inventory, записанного при
+    deploy: новых обращений к системе раздел не делает.
+    """
+    enabled: list[tuple[str, bool, str, str]] = []
+    disabled: list[tuple[str, bool, str, str]] = []
+    for flag, name, gender, fact, needs, roles, through_gateway in COMPONENTS:
+        if ROLE not in roles:
+            continue
+        active, reason = component_state(flag, fact, needs)
+        if active:
+            enabled.append((name, True, STATE_WORDS[gender][0], ""))
+            continue
+        if reason:
+            detail = reason
+        elif through_gateway:
+            # Команда kalimera-deploy есть только на ENTRY.
+            detail = ("" if ROLE == "entry" else "на ENTRY: ") + f"kalimera-deploy --resume --enable-{flag}"
+        else:
+            detail = f"под root: cd {shlex.quote(CONFIG['deploy_directory'])} && ./deploy --resume --enable-{flag}"
+        disabled.append((name, False, STATE_WORDS[gender][1], detail))
+    return enabled + disabled
+
+
+def component_lines(ui: KalimeraUi) -> list[str]:
+    """Раздел «КОМПОНЕНТЫ»: включённые обычным цветом, выключенные серым."""
+    rows = component_rows()
+    if not rows:
+        return []
+    active = sum(1 for _name, on, _word, _detail in rows if on)
+    out = ui.section("КОМПОНЕНТЫ", f"включено {active} из {len(rows)}")
+    word_width = max(len(word) for _name, _on, word, _detail in rows)
+    longest = max(len(name) for name, _on, _word, _detail in rows)
+    # В узком окне длинное название переносится: слово состояния остаётся в строке.
+    name_width = max(16, min(longest, ui.width - 6 - word_width))
+    for name, on, word, detail in rows:
+        chunks = textwrap.wrap(name, width=name_width, break_on_hyphens=False) or [""]
+        for index, chunk in enumerate(chunks):
+            if index == 0:
+                lead, text = ui.mark("OK" if on else "OFF") + " ", chunk.ljust(name_width) + "  " + word
+            else:
+                lead, text = "  ", chunk
+            out.append("  " + lead + (text if on else ui.paint(text, "OFF")))
+        if detail:
+            # Команда переносится только по пробелам: флаг остаётся целым.
+            for chunk in textwrap.wrap(
+                detail, width=ui.width - 6, break_long_words=False, break_on_hyphens=False
+            ):
+                out.append("      " + ui.paint(chunk, "OFF"))
+    return out
+
+
 def summary_box(ui: KalimeraUi, in_boot_grace: bool, rows: list[tuple[str, str, str]]) -> list[str]:
     """Итог самодиагностики одним блоком внизу экрана."""
     audit_level, audit_text = audit_state(in_boot_grace)
@@ -935,6 +1053,8 @@ def dashboard(ui: KalimeraUi, login: bool = False) -> list[str]:
             label_width=LABEL_WIDTH,
         )
         shown += routes
+        # Компоненты - сведение о настройке каскада: в итог самодиагностики не входят.
+        out += component_lines(ui)
         protection = protection_rows()
         out += ui.section("ЗАЩИТА") + ui.rows(protection, label_width=LABEL_WIDTH)
         shown += protection
@@ -1056,6 +1176,8 @@ def command_catalogue() -> list[tuple[str, list[tuple[str, str]]]]:
             ("--enable-exit-warp | --disable-…", "выход EXIT в интернет через Cloudflare WARP", entry),
             ("--enable-ru-proxy | --disable-…", "российский SOCKS5-прокси", entry),
             ("--enable-telegram | --disable-…", "уведомления и сводка в Telegram", entry),
+            ("ФЛАГ ФЛАГ ...", "флаги --enable-… и --disable-… можно указывать по нескольку в одном запуске", entry),
+            ("kalimera", "что включено сейчас: раздел «КОМПОНЕНТЫ» сводного экрана, названия те же", entry),
         ]),
         ("УПРАВЛЕНИЕ FRONT · kalimera-deploy --resume ФЛАГ", [
             ("--replace-front", "подготовить новый FRONT с сохранением прежнего (пароль sudo)", has_front),

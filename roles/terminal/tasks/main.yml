@@ -86,6 +86,48 @@
     terminal_summary_front_site: >-
       {{ hostvars[groups['front'][0]].front_site_enabled | default(false) | bool
          if groups['front'] | default([]) | length > 0 else false }}
+    # Состояние необязательных компонентов для раздела «КОМПОНЕНТЫ» сводного
+    # экрана. Эти переменные лежат в inventory ENTRY, а раздел показывают и EXIT,
+    # и FRONT, поэтому значения берутся у ENTRY.
+    terminal_summary_standby_exit: >-
+      {{ hostvars[groups['entry'][0]].entry_standby_exit_enabled | default(false) | bool }}
+    terminal_summary_loss_switch: >-
+      {{ hostvars[groups['entry'][0]].entry_exit_path_loss_switch_enabled | default(false) | bool }}
+    # Проверка адреса сервера (сердцебиение холодного резерва): правило то же, что
+    # у установщика (set_cold_standby). Она выключена, если хотя бы у ENTRY или у
+    # одного из EXIT задано false; иначе EXIT считал бы холодный резерв включённым,
+    # когда переключатель путей на ENTRY его не ведёт.
+    terminal_summary_liveness: >-
+      {%- set sources = [hostvars[groups['entry'][0]]]
+            + (groups['exit'] | default([]) | map('extract', hostvars) | list) -%}
+      {{ sources | selectattr('security_liveness_enabled', 'defined')
+                 | selectattr('security_liveness_enabled', 'sameas', false) | list | length == 0
+         and sources | selectattr('entry_exit_path_diagnosis_enabled', 'defined')
+                 | selectattr('entry_exit_path_diagnosis_enabled', 'sameas', false) | list | length == 0 }}
+    # Маскировка размеров пакетов: правило то же, что у установщика
+    # (set_size_masking). Она включена, когда включена на канале до EXIT и в
+    # профиле mobile/AWG3+, если такой профиль в каскаде есть.
+    terminal_summary_size_masking: >-
+      {%- set source = hostvars[groups['entry'][0]] -%}
+      {{ (source.awg3_random_trailers | default(false) | bool)
+         and ((source.awg3_mobile_random_trailers | default(false) | bool)
+              or (source.entry_mobile_awg_obfuscation | default('', true)) is not mapping) }}
+    # Первый пакет I1 в форме ответа DNS: правило то же, что у установщика
+    # (signature_state в scripts/lib/interactive_deploy.py). Канал до каждого EXIT
+    # учитывается всегда, клиентский профиль - когда I1 у него есть. Компонент
+    # включён, когда вид «ответ DNS» у всех. Сами пакеты в программу не попадают.
+    terminal_summary_dns_signature: >-
+      {%- set source = hostvars[groups['entry'][0]] -%}
+      {%- set transit = source.entry_awg1_obfuscation
+            | default(source.awg3_transit_obfuscation | default({}, true), true) -%}
+      {%- set standby = source.entry_standby_exit_obfuscation | default({}, true) -%}
+      {%- set clients = (source.entry_awg0_obfuscation | default({}, true)).i1 | default('', true) -%}
+      {%- set mobile = (source.entry_mobile_awg_obfuscation | default({}, true)).i1 | default('', true) -%}
+      {%- set packets = [transit.i1 | default('', true)]
+            + ([standby.i1 | default('', true)] if standby else [])
+            + ([clients] if clients else [])
+            + ([mobile] if mobile else []) -%}
+      {{ packets | map('string') | reject('match', '<r 2><b 0x8[15]800001') | list | length == 0 }}
   when: terminal_enabled | bool
 
 - name: Установка пакетов интерактивного терминала
