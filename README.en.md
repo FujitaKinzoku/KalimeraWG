@@ -489,7 +489,7 @@ failure.
 | Leaks | foreign traffic never leaves from the ENTRY address, even when the tunnel to EXIT is gone; clients cannot reach each other or the private networks behind the servers |
 | Memory | disk swap is turned off automatically when the server has enough memory (900 MB or more): otherwise secrets held in RAM could be written to disk |
 | Updates | candidate checks, pinned versions and automatic rollback |
-| Repository | Gitleaks, a custom secret scan, YAML, Ansible, Shell and Python checks in CI |
+| Repository | Gitleaks, a custom secret scan, YAML, Ansible, Shell and Python checks in CI; bandit looks for vulnerabilities in the Python code and zizmor in CI itself; actions are pinned to commits, and Dependabot proposes a new dependency version only a week after its release |
 
 Threat model and vulnerability reporting: [SECURITY.md](SECURITY.md),
 [docs/security-boundary.md](docs/security-boundary.md) and

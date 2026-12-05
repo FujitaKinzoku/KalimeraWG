@@ -1,0 +1,5 @@
+# Инструменты проверки безопасности только для CI. На серверы и управляющий
+# компьютер не ставятся: deploy устанавливает requirements.lock.
+# Хеши: pip-compile --generate-hashes --output-file=requirements-ci.lock requirements-ci.txt
+bandit==1.9.4
+zizmor==1.33.1

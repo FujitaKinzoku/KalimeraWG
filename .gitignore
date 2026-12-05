@@ -41,6 +41,7 @@ qr/
 *.sock
 *.lock
 !requirements.lock
+!requirements-ci.lock
 *.retry
 *.bak
 *.backup
