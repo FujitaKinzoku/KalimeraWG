@@ -1641,5 +1641,79 @@ class DocumentationTests(unittest.TestCase):
             self.assertEqual(len(block.strip().splitlines()), 1, block)
 
 
+class DirectoryTests(unittest.TestCase):
+    """Роль не пишет файл в каталог, которого на сервере может не быть.
+
+    Первый запуск на настоящем EXIT остановился на файле в
+    /etc/systemd/networkd.conf.d: такого каталога на свежем сервере нет.
+    """
+
+    # Каталоги, которые есть на любом сервере каскада: их создают пакеты Ubuntu.
+    PRESENT = {"/etc/systemd/system", "/usr/local/sbin"}
+    WRITERS = ("ansible.builtin.copy", "ansible.builtin.template", "ansible.builtin.get_url")
+
+    def environment(self, role: Path) -> tuple[jinja2.Environment, dict]:
+        environment = jinja2.Environment(undefined=jinja2.StrictUndefined)
+        environment.filters["dirname"] = os.path.dirname
+        values = yaml.safe_load((role / "defaults" / "main.yml").read_text(encoding="utf-8"))
+        # Значения по умолчанию ссылаются друг на друга: раскрываются за несколько проходов.
+        for _ in range(4):
+            for key, value in values.items():
+                if isinstance(value, str) and "{{" in value:
+                    values[key] = environment.from_string(value).render(**values)
+        return environment, values
+
+    def paths(self, environment: jinja2.Environment, values: dict, task: dict, text: str) -> list[str]:
+        """Путь задачи для каждого элемента её цикла."""
+        loop = task.get("loop")
+        if not isinstance(loop, list):
+            return [environment.from_string(text).render(**values)]
+        found = []
+        for item in loop:
+            if isinstance(item, str):
+                item = environment.from_string(item).render(**values)
+            elif isinstance(item, dict):
+                item = {
+                    key: environment.from_string(value).render(**values) if isinstance(value, str) else value
+                    for key, value in item.items()
+                }
+            found.append(environment.from_string(text).render(item=item, **values))
+        return found
+
+    def check_role(self, name: str, files: tuple[str, ...]) -> None:
+        role = ROOT / "roles" / name
+        environment, values = self.environment(role)
+        for file in files:
+            created = set(self.PRESENT)
+            tasks = yaml.safe_load((role / "tasks" / file).read_text(encoding="utf-8"))
+            # Блок регистрации: его задачи идут подряд, как и остальные.
+            flat = []
+            for task in tasks:
+                flat.extend(task.get("block", [task]))
+            for task in flat:
+                options = task.get("ansible.builtin.file")
+                if isinstance(options, dict) and options.get("state") == "directory":
+                    created.update(self.paths(environment, values, task, options["path"]))
+                for writer in self.WRITERS:
+                    options = task.get(writer)
+                    if not isinstance(options, dict) or options.get("remote_src"):
+                        continue
+                    for path in self.paths(environment, values, task, options["dest"]):
+                        with self.subTest(role=name, task=task["name"], path=path):
+                            self.assertIn(os.path.dirname(path), created)
+
+    def test_every_file_goes_into_a_directory_that_exists_or_is_created_first(self) -> None:
+        self.check_role("exit_warp", ("main.yml",))
+        self.check_role("exit_reverse_probe", ("main.yml",))
+
+    def test_networkd_settings_directory_is_created_before_the_file(self) -> None:
+        tasks = yaml.safe_load((ROLE / "tasks" / "main.yml").read_text(encoding="utf-8"))
+        names = [task["name"] for task in tasks]
+        directory = names.index("Системные каталоги для настроек выхода через WARP")
+        self.assertLess(directory, names.index("Запрет systemd-networkd удалять правила маршрутизации сторожа WARP"))
+        self.assertIn("{{ exit_warp_networkd_dropin_path | dirname }}", tasks[directory]["loop"])
+        self.assertEqual(tasks[directory]["when"], ["awg_node_role == 'exit'", "exit_warp_enabled | bool"])
+
+
 if __name__ == "__main__":
     unittest.main()

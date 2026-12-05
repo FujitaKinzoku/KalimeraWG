@@ -54,6 +54,22 @@
     - awg_node_role == 'exit'
     - exit_warp_enabled | bool
 
+# Каталога настроек systemd-networkd на свежем сервере нет: его создаёт тот, кто
+# первым кладёт туда файл. На ENTRY это делает роль entry_routing, на EXIT - эта.
+- name: Системные каталоги для настроек выхода через WARP
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+  loop:
+    - "{{ exit_warp_modules_load_path | dirname }}"
+    - "{{ exit_warp_networkd_dropin_path | dirname }}"
+  when:
+    - awg_node_role == 'exit'
+    - exit_warp_enabled | bool
+
 - name: Загрузка модуля wireguard при запуске сервера
   ansible.builtin.copy:
     dest: "{{ exit_warp_modules_load_path }}"
