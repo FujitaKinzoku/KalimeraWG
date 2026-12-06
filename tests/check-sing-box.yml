@@ -305,6 +305,21 @@
               override: {}
               reality_enabled: true
               ru_outbound: direct-entry
+            # Автонастройка SOAX: вход в постоянную сессию stateful-<имя>.
+            - name: soax-auto
+              username: rules-user
+              password: example-value
+              override: {}
+              reality_enabled: false
+              soax_auto: true
+            # Автонастройка включена, но сессия не подтверждена: прежний вход.
+            - name: soax-auto-pending
+              username: rules-user
+              password: example-value
+              override: {}
+              reality_enabled: false
+              soax_auto: true
+              soax_ready: false
           no_log: true
 
         - name: Семантическая проверка конфигураций закреплённой версией sing-box
@@ -320,7 +335,39 @@
             - runtime-override
             - reality-enabled
             - reality-ru-failover
+            - soax-auto
+            - soax-auto-pending
           changed_when: false
+          no_log: true
+
+        - name: Чтение конфигураций со статистикой трафика и сессией SOAX
+          ansible.builtin.slurp:
+            src: "{{ sing_box_test_root }}/config-{{ item }}.json"
+          loop:
+            - authenticated
+            - soax-auto
+            - soax-auto-pending
+          register: sing_box_test_stats_raw
+
+        - name: "Проверка: clash_api только локально, вход SOAX под именем сессии"
+          vars:
+            sing_box_test_plain: "{{ sing_box_test_stats_raw.results[0].content | b64decode | from_json }}"
+            sing_box_test_soax: "{{ sing_box_test_stats_raw.results[1].content | b64decode | from_json }}"
+            sing_box_test_soax_pending: "{{ sing_box_test_stats_raw.results[2].content | b64decode | from_json }}"
+          ansible.builtin.assert:
+            quiet: true
+            that:
+              - sing_box_test_plain.experimental.clash_api.external_controller == '127.0.0.1:9097'
+              - sing_box_test_plain.route.rules[0].inbound == ['ru-tun']
+              - sing_box_test_plain.route.rules[0].action == 'sniff'
+              - (sing_box_test_soax.outbounds | selectattr('tag', 'equalto', 'ru-socks') | first).username == 'stateful-kwcheck'
+              - (sing_box_test_soax.outbounds | selectattr('tag', 'equalto', 'ru-socks') | first).server == 'proxy.soax.com'
+              - (sing_box_test_soax_pending.outbounds | selectattr('tag', 'equalto', 'ru-socks') | first).username == 'rules-user'
+            fail_msg: >-
+              clash_api должен слушать только 127.0.0.1:9097, правило sniff входа
+              ru-tun - стоять первым, а при автонастройке SOAX sing-box должен
+              входить под именем stateful-<имя сессии> только с подтверждённой
+              сессией, иначе - под прежним именем RU-прокси.
           no_log: true
 
         # Запасной транспорт туннеля ENTRY - EXIT (роль transit_tls). Его
@@ -451,9 +498,13 @@
             sing_box_test_reality_rules: "{{ sing_box_test_reality_config.route.rules }}"
           ansible.builtin.assert:
             that:
-              - sing_box_test_reality_rules[1].inbound == ["reality-in"]
-              - sing_box_test_reality_rules[1].action == "sniff"
-              - sing_box_test_reality_rules[3].domain_suffix == [".ru", ".xn--p1ai"]
+              # Первое правило - sniff входа ru-tun для статистики трафика
+              # RU-прокси (docs/proxy-traffic.md), затем hijack-dns.
+              - sing_box_test_reality_rules[0].inbound == ["ru-tun"]
+              - sing_box_test_reality_rules[0].action == "sniff"
+              - sing_box_test_reality_rules[2].inbound == ["reality-in"]
+              - sing_box_test_reality_rules[2].action == "sniff"
+              - sing_box_test_reality_rules[4].domain_suffix == [".ru", ".xn--p1ai"]
             fail_msg: >-
               Правило sniff должно стоять сразу после hijack-dns и раньше
               доменных RU-правил REALITY, иначе клиент, присылающий уже
@@ -473,10 +524,10 @@
             sing_box_test_reality_rules: "{{ sing_box_test_reality_config.route.rules }}"
           ansible.builtin.assert:
             that:
-              - sing_box_test_reality_rules[2].rule_set == ["reality-se-domains"]
-              - sing_box_test_reality_rules[2].outbound == "direct-exit"
-              - sing_box_test_reality_rules[4].rule_set == ["reality-ru-domains"]
-              - sing_box_test_reality_rules[5].rule_set == ["reality-ru-zone"]
+              - sing_box_test_reality_rules[3].rule_set == ["reality-se-domains"]
+              - sing_box_test_reality_rules[3].outbound == "direct-exit"
+              - sing_box_test_reality_rules[5].rule_set == ["reality-ru-domains"]
+              - sing_box_test_reality_rules[6].rule_set == ["reality-ru-zone"]
             fail_msg: >-
               Правило se-domain должно стоять раньше всех RU-правил REALITY и
               вести в direct-exit, иначе операторское исключение «всегда через

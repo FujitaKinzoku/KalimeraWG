@@ -751,6 +751,13 @@ class FailedUnitTests(SelfHealCase):
         self.run_heal("--scheduled", role="exit", exit_reverse_probe_enabled=True)
         self.assertEqual(self.changes(), ["systemctl start --no-block kalimera-reverse-probe.service"])
 
+    def test_failed_soax_auto_run_is_started_again(self) -> None:
+        # Одна проверка сессии SOAX не удалась: повторный запуск - то же, что
+        # сделал бы таймер, а не «действие не задано».
+        self.failed_units("kalimera-soax-auto.service")
+        self.run_heal("--scheduled", entry_soax_auto_enabled=True, entry_ru_proxy_enabled=True)
+        self.assertEqual(self.changes(), ["systemctl start --no-block kalimera-soax-auto.service"])
+
     def test_unknown_failed_unit_is_only_reported(self) -> None:
         self.failed_units("something-else.service")
         self.run_heal("--scheduled")
@@ -826,6 +833,25 @@ class RoleTests(SelfHealCase):
         self.run_heal("--scheduled", role="exit", exit_reverse_probe_enabled=True)
         self.assertEqual(self.changes(), [])
         self.assertIn("программа и настройки обратной проверки установлены", self.state()[3])
+
+    def test_entry_enables_the_timer_of_soax_auto(self) -> None:
+        self.health(1, "таймер автонастройки SOAX")
+        self.health(2, "таймер автонастройки SOAX")
+        self.run_heal("--scheduled", entry_soax_auto_enabled=True, entry_ru_proxy_enabled=True)
+        self.assertEqual(self.changes(), ["systemctl enable --now kalimera-soax-auto.timer"])
+
+    def test_soax_auto_timer_is_not_touched_without_the_ru_proxy(self) -> None:
+        # Без RU-прокси автонастройка не ставится: включать нечего.
+        self.health(1, "таймер автонастройки SOAX")
+        self.health(2, "таймер автонастройки SOAX")
+        self.run_heal("--scheduled", entry_soax_auto_enabled=True, entry_ru_proxy_enabled=False)
+        self.assertEqual(self.changes(), [])
+
+    def test_missing_soax_auto_files_are_left_to_the_deploy(self) -> None:
+        self.health("last", "программа и настройки автонастройки SOAX установлены")
+        self.run_heal("--scheduled", entry_soax_auto_enabled=True, entry_ru_proxy_enabled=True)
+        self.assertEqual(self.changes(), [])
+        self.assertIn("программа и настройки автонастройки SOAX установлены", self.state()[3])
 
 
 class TableTests(SelfHealCase):

@@ -30,6 +30,8 @@ BLOCK_FILES = (
     "roles/front/templates/vless-user.py.j2",
     "roles/exit_warp/files/kalimera-exit-warp.py",
     "roles/exit_reverse_probe/files/kalimera-reverse-probe.py",
+    "roles/sing_box/files/kalimera-proxy-stats.py",
+    "roles/entry_soax_auto/files/kalimera-soax-auto.py",
 )
 START, END = "# >>> kalimera-ui", "# <<< kalimera-ui"
 Ui = deploy_progress.KalimeraUi

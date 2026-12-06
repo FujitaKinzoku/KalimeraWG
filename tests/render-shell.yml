@@ -271,6 +271,8 @@
               dest: awg-ru-dns-sync
             - src: roles/operations/templates/proxy-address.sh.j2
               dest: proxy-address
+            - src: roles/operations/templates/proxy-trackers.sh.j2
+              dest: proxy-trackers
             - src: roles/awg3_transit/templates/transit-setup.sh.j2
               dest: awg3-transit-setup
             - src: roles/awg3_transit/templates/transit-restart.sh.j2

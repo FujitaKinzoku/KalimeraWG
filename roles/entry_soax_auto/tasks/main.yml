@@ -1,0 +1,747 @@
+---
+# Автонастройка сессии SOAX на ENTRY (docs/soax-auto.md). Включена - ставит
+# программу soax-auto, её настройки, ключ API, пароль пакета для входа в сессию
+# и таймер, а затем сразу выполняет первую проверку: роль стоит в playbook
+# раньше sing_box, и сессия у SOAX появляется до того, как sing-box начнёт
+# подключаться под её именем. Под именем сессии sing-box входит в SOAX, только
+# если deploy подтвердил и сессию, и сам вход в неё с тем паролем и шлюзом,
+# которые получит sing-box (soax-auto choose-login, entry_soax_auto_session_ready);
+# иначе рабочее подключение deploy не обрывает. Выключена или выключен
+# RU-прокси - снимает программу, таймер, настройки, ключ и пароль (и их копию в
+# защищённом хранилище) и состояние; если sing-box в сессии, сначала проверяет
+# прежний вход RU-прокси, на который он вернётся. Сессия у SOAX остаётся: она
+# не тарифицируется, а повторное включение находит её по имени.
+#
+# Отказ SOAX deploy не останавливает: пока прокси не работает, сторож RU-прокси
+# сам переводит трафик напрямую с ENTRY.
+#
+# Правило входа sing-box (docs/soax-auto.md, «Какой вход получает sing-box»):
+# deploy не меняет вход, с которым sing-box работает сейчас, на вход, который
+# только что не прошёл настоящую проверку через SOCKS5, - разве что и нынешний
+# не проходит. Решение (entry_soax_auto_login_choice: session, legacy или keep)
+# принимает служебная команда soax-auto choose-login; keep - шаблон sing-box
+# подставляет ровно нынешний вход (entry_soax_auto_live_login).
+
+# --- Вход sing-box в RU-прокси: нужен и при включённой, и при выключенной
+# автонастройке. Пароли - только в фактах с no_log и в stdin программы.
+
+- name: Действующий вход sing-box в RU-прокси
+  ansible.builtin.command:
+    argv:
+      - python3
+      - -I
+      - -c
+      - |
+        import json, sys
+        login = {}
+        try:
+            with open(sys.argv[1], encoding="utf-8") as handle:
+                document = json.load(handle)
+            for item in document.get("outbounds") or []:
+                if isinstance(item, dict) and item.get("tag") == "ru-socks":
+                    server, port = str(item.get("server") or ""), int(item.get("server_port") or 0)
+                    if server and 0 < port < 65536:
+                        login = {"server": server, "server_port": port,
+                                 "username": str(item.get("username") or ""),
+                                 "password": str(item.get("password") or "")}
+                    break
+        except Exception:
+            login = {}
+        print(json.dumps(login))
+      - "{{ sing_box_config_path | default('/etc/sing-box/config.json') }}"
+  register: entry_soax_auto_live_raw
+  changed_when: false
+  failed_when: false
+  no_log: true
+  when: entry_ru_proxy_enabled | default(false) | bool
+
+- name: Разбор действующего входа sing-box в RU-прокси
+  ansible.builtin.set_fact:
+    entry_soax_auto_live_login: >-
+      {{ (entry_soax_auto_live_raw.stdout | from_json)
+         if (entry_soax_auto_live_raw.rc | default(1) == 0
+             and (entry_soax_auto_live_raw.stdout | default('') | trim) is match('^[{]'))
+         else {} }}
+  no_log: true
+  when: entry_ru_proxy_enabled | default(false) | bool
+
+- name: Входит ли sing-box сейчас в постоянную сессию SOAX
+  ansible.builtin.set_fact:
+    entry_soax_auto_live_on_session: >-
+      {{ (entry_soax_auto_live_login.username | default('') | string) is match('^stateful-') }}
+  when: entry_ru_proxy_enabled | default(false) | bool
+
+- name: Локальное переопределение для прежнего входа RU-прокси
+  ansible.builtin.stat:
+    path: "{{ sing_box_runtime_override_path | default('/etc/awg/ru-proxy-override.json') }}"
+  register: entry_soax_auto_override_file
+  when: entry_ru_proxy_enabled | default(false) | bool
+
+- name: Загрузка переопределения для прежнего входа RU-прокси
+  ansible.builtin.slurp:
+    path: "{{ sing_box_runtime_override_path | default('/etc/awg/ru-proxy-override.json') }}"
+  register: entry_soax_auto_override_content
+  no_log: true
+  when:
+    - entry_ru_proxy_enabled | default(false) | bool
+    - entry_soax_auto_override_file.stat.exists | default(false) | bool
+
+# Ровно те выражения, что в ветке прежнего входа шаблона sing-box
+# (roles/sing_box/templates/config.json.j2); меняются только вместе, совпадение
+# проверяет tests/test_soax_auto.py.
+- name: Прежний вход RU-прокси, как его подставит sing-box
+  ansible.builtin.set_fact:
+    entry_soax_auto_legacy_override: >-
+      {{ (entry_soax_auto_override_content.content | b64decode | from_json)
+         if (entry_soax_auto_override_file.stat.exists | default(false) | bool) else {} }}
+  no_log: true
+  when: entry_ru_proxy_enabled | default(false) | bool
+
+- name: Значения прежнего входа RU-прокси для проверки
+  ansible.builtin.set_fact:
+    entry_soax_auto_legacy_login:
+      server: "{{ entry_soax_auto_legacy_override.server | default(entry_proxy_server | default(entry_soax_server | default(''))) }}"
+      port: "{{ entry_soax_auto_legacy_override.server_port | default(entry_proxy_port | default(entry_soax_port | default(0))) }}"
+      username: "{{ entry_soax_auto_legacy_override.username | default(vault_proxy_username | default(vault_soax_username | default(''))) }}"
+      password: "{{ entry_soax_auto_legacy_override.password | default(vault_proxy_password | default(vault_soax_password | default(''))) }}"
+  no_log: true
+  when: entry_ru_proxy_enabled | default(false) | bool
+
+# Имя сессии не задано в inventory (собран вручную): случайное имя создаётся на
+# самом ENTRY один раз и дальше берётся оттуда. Имя из имени узла у всех
+# каскадов совпало бы (ENTRY везде entry-managed), а одну сессию делить нельзя.
+- name: Имя сессии SOAX на ENTRY
+  ansible.builtin.shell:
+    cmd: |
+      set -Eeuo pipefail
+      path={{ entry_soax_auto_session_name_path | quote }}
+      name=""
+      [[ ! -s "$path" ]] || name="$(head -n 1 "$path")"
+      if [[ ! "$name" =~ ^[a-z0-9]{1,16}$ ]]; then
+        umask 077
+        install -d -m 0755 "$(dirname "$path")"
+        temporary="$(mktemp "${path}.XXXXXX")"
+        trap 'rm -f "$temporary"' EXIT
+        python3 -I -c 'import secrets, string; print("kw" + "".join(secrets.choice(string.ascii_lowercase + string.digits) for _ in range(10)))' >"$temporary"
+        grep -Eqx 'kw[a-z0-9]{10}' "$temporary"
+        mv -f "$temporary" "$path"
+        name="$(head -n 1 "$path")"
+        echo created
+      fi
+      chown root:root "$path"
+      chmod 0600 "$path"
+      printf '%s\n' "$name"
+    executable: /bin/bash
+  register: entry_soax_auto_session_name_file
+  changed_when: "'created' in entry_soax_auto_session_name_file.stdout_lines"
+  when:
+    - entry_soax_auto_active | bool
+    - entry_soax_auto_session_name | default('', true) | string | trim | length == 0
+
+- name: Имя сессии SOAX из файла на ENTRY
+  ansible.builtin.set_fact:
+    entry_soax_auto_session_name: "{{ entry_soax_auto_session_name_file.stdout_lines | last }}"
+  when:
+    - entry_soax_auto_active | bool
+    - entry_soax_auto_session_name_file.stdout_lines is defined
+
+- name: Проверка параметров автонастройки SOAX
+  ansible.builtin.assert:
+    quiet: true
+    that:
+      - entry_soax_auto_package_id | string is match('^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$')
+      - entry_soax_auto_session_name | string is match('^[a-z0-9]{1,16}$')
+      - entry_soax_auto_network in ['mobile', 'wifi', 'any']
+      - entry_soax_auto_placement_region in ['eu', 'na', 'se']
+      - entry_soax_auto_country | string is match('^[a-z]{2}$')
+      - entry_soax_auto_region | default('', true) | string is match('^([A-Za-z0-9_.-]{1,64})?$')
+      - entry_soax_auto_cities | default([], true) is iterable
+      - entry_soax_auto_cities | default([], true) is not string
+      - entry_soax_auto_cities | default([], true) | reject('mapping') | map('string') | reject('match', '^[A-Za-z0-9_.-]{1,64}$') | list | length == 0
+      - entry_soax_auto_cities | default([], true) | select('mapping') | map(attribute='code', default='') | map('string') | reject('match', '^[A-Za-z0-9_.-]{1,64}$') | list | length == 0
+      - entry_soax_auto_cities | default([], true) | select('mapping') | map(attribute='isps', default=[]) | reject('sequence') | list | length == 0
+      - entry_soax_auto_cities | default([], true) | select('mapping') | map(attribute='isps', default=[]) | select('string') | list | length == 0
+      - entry_soax_auto_cities | default([], true) | select('mapping') | map(attribute='isps', default=[]) | flatten | map('string') | reject('match', '^[A-Za-z0-9_.-]{1,64}$') | list | length == 0
+      - entry_soax_auto_isps | default([], true) is iterable
+      - entry_soax_auto_isps | default([], true) is not string
+      - entry_soax_auto_isps | default([], true) | map('string') | reject('match', '^[A-Za-z0-9_.-]{1,64}$') | list | length == 0
+      - (entry_soax_auto_cities | default([], true) | length == 0) or (entry_soax_auto_region | default('', true) | string | length > 0)
+      - entry_soax_auto_labels | default({}, true) is mapping
+      - entry_soax_auto_interval | int >= 10
+      - entry_soax_auto_upgrade_after | int >= 0
+      - entry_soax_auto_settle_seconds | int >= 0
+      - entry_soax_auto_watch_failures | int >= 1
+      - entry_soax_auto_rotate_cooldown | int >= 0
+      - entry_soax_auto_max_api_calls | int >= 3
+      - entry_soax_auto_analytics_interval | int >= 60
+      - entry_soax_auto_api_base is match('^https://')
+      - entry_soax_auto_state_dir is match('^/run/[a-z0-9-]+$')
+      - entry_soax_auto_data_dir is match('^/var/lib/[a-z0-9-]+$')
+      - entry_soax_auto_proxy_server | string is match('^[A-Za-z0-9.-]{1,253}$')
+      - entry_soax_auto_proxy_port | int >= 1
+      - entry_soax_auto_proxy_port | int <= 65535
+      - (entry_soax_auto_key_path | dirname) == entry_soax_auto_secret_dir
+      - (entry_soax_auto_password_path | dirname) == entry_soax_auto_secret_dir
+    fail_msg: >-
+      Параметры автонастройки SOAX заданы неверно. entry_soax_auto_package_id -
+      UUID пакета строчными буквами; имя сессии - строчные латинские буквы и
+      цифры, до 16 символов; тип сети - mobile, wifi или any; регион, города и
+      операторы - коды SOAX (soax-auto locations), город - код или {code,
+      isps}, города - только вместе с регионом; интервал - от 10 секунд; шлюз
+      SOAX - имя узла и порт; ключ и пароль - в каталоге
+      entry_soax_auto_secret_dir. Задать заново:
+      kalimera-deploy --resume --enable-soax-auto; выключить:
+      kalimera-deploy --resume --disable-soax-auto.
+  when: entry_soax_auto_active | bool
+
+# Значения ключа и пароля в выводе не появляются: в условиях только имена
+# переменных, а assert печатает условия, а не значения.
+- name: Проверка ключа API SOAX в зашифрованном inventory
+  ansible.builtin.assert:
+    quiet: true
+    that:
+      - vault_soax_api_key is defined
+      - vault_soax_api_key | string | trim | length > 0
+      - vault_soax_api_key | string | trim is not search('\s')
+    fail_msg: >-
+      В зашифрованном inventory нет ключа API SOAX (vault_soax_api_key). Задайте
+      его: kalimera-deploy --resume --enable-soax-auto.
+  when: entry_soax_auto_active | bool
+
+# Пароль пакета для входа в сессию - отдельная переменная: пароль прежнего входа
+# RU-прокси (vault_proxy_password) автонастройка не трогает, и по нему sing-box
+# работает, пока сессия не подтверждена, и после --disable-soax-auto.
+- name: Проверка пароля пакета SOAX для входа в сессию
+  ansible.builtin.assert:
+    quiet: true
+    that:
+      - vault_soax_auto_password is defined
+      - vault_soax_auto_password | string | length > 0
+      - vault_soax_auto_password | string | length <= 255
+      - vault_soax_auto_password | string is not search('\s')
+    fail_msg: >-
+      В зашифрованном inventory нет пароля пакета SOAX для входа в постоянную
+      сессию (vault_soax_auto_password) или он не в одну строку. Задайте его:
+      kalimera-deploy --resume --enable-soax-auto.
+  when: entry_soax_auto_active | bool
+
+# --- Включено ---
+
+- name: Каталоги автонастройки SOAX
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "{{ item.mode }}"
+  loop:
+    - {path: "{{ entry_soax_auto_config_dir }}", mode: "0755"}
+    - {path: "{{ entry_soax_auto_data_dir }}", mode: "0755"}
+  loop_control:
+    label: "{{ item.path }}"
+  when: entry_soax_auto_active | bool
+
+- name: Установка программы soax-auto
+  ansible.builtin.copy:
+    src: kalimera-soax-auto.py
+    dest: "{{ entry_soax_auto_script_path }}"
+    owner: root
+    group: root
+    mode: "0755"
+  when: entry_soax_auto_active | bool
+
+- name: Установка команды soax-auto
+  ansible.builtin.file:
+    src: "{{ entry_soax_auto_script_path }}"
+    dest: "{{ entry_soax_auto_command_path }}"
+    state: link
+    force: true
+  when: entry_soax_auto_active | bool
+
+# Каталог ключа и пароля входит в защищённое хранилище (roles/runtime_secrets,
+# цель soax-auto). Пока хранилище есть на ENTRY, секреты пишутся сразу в его
+# копию в tmpfs, хранилище тут же сохраняется, и только потом каталог
+# становится ссылкой на копию. Обычного каталога без копии в хранилище не
+# бывает ни на миг: после перезагрузки kalimera-secretctl link отказал бы, и
+# хранилище не открылось бы целиком. До установки хранилища (первый deploy)
+# каталог обычный, его переносит в хранилище роль runtime_secrets.
+- name: Поиск защищённого хранилища для ключа API SOAX
+  ansible.builtin.stat:
+    path: "{{ runtime_secrets_ctl_path | default('/usr/local/sbin/kalimera-secretctl') }}"
+  register: entry_soax_auto_secretctl
+  when:
+    - entry_soax_auto_active | bool
+    - runtime_secrets_enabled | default(false) | bool
+
+- name: Состояние защищённого хранилища для ключа API SOAX
+  ansible.builtin.stat:
+    path: "{{ runtime_secrets_runtime_root | default('/run/kalimera-secrets') }}/.unlocked"
+  register: entry_soax_auto_secrets_unlocked
+  when:
+    - entry_soax_auto_active | bool
+    - runtime_secrets_enabled | default(false) | bool
+
+- name: Каталог ключа API SOAX на ENTRY
+  ansible.builtin.stat:
+    path: "{{ entry_soax_auto_secret_dir }}"
+    follow: false
+  register: entry_soax_auto_secret_dir_state
+  when: entry_soax_auto_active | bool
+
+- name: Куда записывать ключ и пароль SOAX
+  ansible.builtin.set_fact:
+    entry_soax_auto_secret_store: >-
+      {{ (runtime_secrets_enabled | default(false) | bool)
+         and (entry_soax_auto_secretctl.stat.exists | default(false) | bool) }}
+    entry_soax_auto_secret_target: >-
+      {{ ((runtime_secrets_runtime_root | default('/run/kalimera-secrets')) ~ '/soax-auto')
+         if ((runtime_secrets_enabled | default(false) | bool)
+             and (entry_soax_auto_secretctl.stat.exists | default(false) | bool))
+         else entry_soax_auto_secret_dir }}
+  when: entry_soax_auto_active | bool
+
+- name: Проверка, что защищённое хранилище ENTRY открыто
+  ansible.builtin.assert:
+    quiet: true
+    that:
+      - entry_soax_auto_secrets_unlocked.stat.exists | default(false) | bool
+    fail_msg: >-
+      Защищённое хранилище секретов ENTRY закрыто: ключ API и пароль пакета SOAX
+      записать в него нельзя, а обычный каталог без копии в хранилище после
+      перезагрузки не дал бы открыть хранилище. Откройте хранилище (systemctl
+      start {{ runtime_secrets_service_name | default('kalimera-secrets-unlock.service') }})
+      и повторите deploy.
+  when:
+    - entry_soax_auto_active | bool
+    - entry_soax_auto_secret_store | bool
+
+- name: Каталог ключа и пароля SOAX только для root
+  ansible.builtin.file:
+    path: "{{ entry_soax_auto_secret_target }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0700"
+  register: entry_soax_auto_secret_target_dir
+  when: entry_soax_auto_active | bool
+
+- name: Ключ API SOAX только для root
+  ansible.builtin.copy:
+    content: "{{ vault_soax_api_key | string | trim }}\n"
+    dest: "{{ entry_soax_auto_secret_target }}/{{ entry_soax_auto_key_path | basename }}"
+    owner: root
+    group: root
+    mode: "0600"
+  register: entry_soax_auto_key_written
+  no_log: true
+  when: entry_soax_auto_active | bool
+
+# Ровно то значение, которое шаблон sing-box подставит паролем при входе в
+# сессию: программа проверяет вход с ним до перехода sing-box на сессию.
+- name: Пароль пакета SOAX для входа в сессию только для root
+  ansible.builtin.copy:
+    content: "{{ vault_soax_auto_password | string }}\n"
+    dest: "{{ entry_soax_auto_secret_target }}/{{ entry_soax_auto_password_path | basename }}"
+    owner: root
+    group: root
+    mode: "0600"
+  register: entry_soax_auto_password_written
+  no_log: true
+  when: entry_soax_auto_active | bool
+
+# Новый ключ или пароль сохраняется в хранилище сразу: иначе после перезагрузки
+# ENTRY вернулся бы прежний (или, при первом включении, его не было бы вовсе).
+- name: Сохранение ключа API SOAX в защищённом хранилище
+  ansible.builtin.command:
+    argv: ["{{ runtime_secrets_ctl_path | default('/usr/local/sbin/kalimera-secretctl') }}", seal]
+  register: entry_soax_auto_key_sealed
+  changed_when: "'changed' in entry_soax_auto_key_sealed.stdout_lines"
+  no_log: true
+  when:
+    - entry_soax_auto_active | bool
+    - entry_soax_auto_secret_store | bool
+    - >-
+      (entry_soax_auto_key_written is changed) or (entry_soax_auto_password_written is changed)
+      or (entry_soax_auto_secret_target_dir is changed)
+      or not (entry_soax_auto_secret_dir_state.stat.islnk | default(false) | bool)
+
+# Только после сохранения: обычный каталог (с прошлого запуска) заменяется
+# ссылкой на копию в хранилище. Так делает и kalimera-secretctl link.
+- name: Замена каталога ключа API SOAX ссылкой на хранилище
+  ansible.builtin.file:
+    path: "{{ entry_soax_auto_secret_dir }}"
+    state: absent
+  when:
+    - entry_soax_auto_active | bool
+    - entry_soax_auto_secret_store | bool
+    - entry_soax_auto_secret_dir_state.stat.exists | default(false) | bool
+    - not (entry_soax_auto_secret_dir_state.stat.islnk | default(false) | bool)
+
+- name: Ссылка на ключ API SOAX в защищённом хранилище
+  ansible.builtin.file:
+    src: "{{ entry_soax_auto_secret_target }}"
+    dest: "{{ entry_soax_auto_secret_dir }}"
+    state: link
+  when:
+    - entry_soax_auto_active | bool
+    - entry_soax_auto_secret_store | bool
+    - not (entry_soax_auto_secret_dir_state.stat.islnk | default(false) | bool)
+
+- name: Настройки автонастройки SOAX
+  ansible.builtin.template:
+    src: config.json.j2
+    dest: "{{ entry_soax_auto_config_dir }}/config.json"
+    owner: root
+    group: root
+    mode: "0644"
+  when: entry_soax_auto_active | bool
+
+- name: Модули systemd автонастройки SOAX
+  ansible.builtin.template:
+    src: "{{ item.src }}"
+    dest: "/etc/systemd/system/{{ item.dest }}"
+    owner: root
+    group: root
+    mode: "0644"
+  loop:
+    - {src: kalimera-soax-auto.service.j2, dest: "{{ entry_soax_auto_service_name }}"}
+    - {src: kalimera-soax-auto.timer.j2, dest: "{{ entry_soax_auto_timer_name }}"}
+  notify: Перечитать модули systemd автонастройки SOAX
+  when: entry_soax_auto_active | bool
+
+- name: Применение модулей systemd автонастройки SOAX
+  ansible.builtin.meta: flush_handlers
+
+# Первая проверка сразу: она создаёт сессию у SOAX или приводит её правила к
+# настройкам. Ошибка SOAX deploy не останавливает - её показывает следующая
+# задача и soax-auto status.
+- name: Первая проверка сессии SOAX
+  ansible.builtin.command:
+    argv: ["{{ entry_soax_auto_script_path }}", tick]
+  changed_when: false
+  failed_when: false
+  when: entry_soax_auto_active | bool
+
+# Какой вход получит sing-box (soax-auto choose-login). Сессия - только с
+# подтверждённой сессией и проверенным входом: сессия есть, включена, у неё
+# адрес выхода в нужной стране, и шлюз SOAX принял вход stateful-<имя> с
+# паролем пакета из Vault, а запрос через сессию прошёл. Если sing-box уже
+# входит в сессию с этим же паролем, он остаётся в ней, пока SOAX вход не
+# отклонит: недоступный API, перезагрузка ENTRY, узел без адреса или сбой шлюза
+# его не уводят. Иначе проверяются нынешний вход sing-box, прежний вход
+# RU-прокси и новый вход в сессию, и берётся лучший; при равенстве - нынешний
+# вход без изменений (keep). Вход, который проверку не прошёл, не ставится
+# вместо прошедшего. Пароль прежнего входа программа получает в stdin, а не в
+# командной строке; legacy_override - прежний вход из переопределения ru-proxy-set.
+- name: Выбор входа sing-box в SOAX
+  ansible.builtin.command:
+    argv: ["{{ entry_soax_auto_script_path }}", choose-login]
+    stdin: >-
+      {{ {'legacy': entry_soax_auto_legacy_login,
+          'legacy_override': entry_soax_auto_override_file.stat.exists | default(false) | bool} | to_json }}
+  register: entry_soax_auto_choice_json
+  changed_when: false
+  failed_when: false
+  no_log: true
+  when: entry_soax_auto_active | bool
+
+# Вывод не в терминал - простой текст; последняя строка - итог. Идёт после
+# проверки входа: итог показывает и её результат.
+- name: Итог первой проверки сессии SOAX
+  ansible.builtin.command:
+    argv: ["{{ entry_soax_auto_script_path }}", status]
+  register: entry_soax_auto_first_status
+  changed_when: false
+  failed_when: false
+  when: entry_soax_auto_active | bool
+
+- name: Предупреждение о сессии SOAX
+  ansible.builtin.debug:
+    msg: >-
+      {{ (entry_soax_auto_first_status.stdout_lines | default(['Итог: неизвестен'], true))[-1] }}.
+      Пока сессия не работает, адреса RU-прокси идут напрямую с ENTRY. Подробно:
+      soax-auto status.
+  when:
+    - entry_soax_auto_active | bool
+    - (entry_soax_auto_first_status.stdout_lines | default([''], true))[-1] is not match('^Итог: (OK|INFO) ')
+
+# Ответ программы без паролей. Программа не ответила (замок занят дольше
+# срока, ошибка): sing-box в сессии остаётся в ней как есть (keep), иначе -
+# прежний вход, на котором он и так работает.
+- name: Ответ soax-auto о входе sing-box
+  ansible.builtin.set_fact:
+    entry_soax_auto_choice_answer: >-
+      {{ (entry_soax_auto_choice_json.stdout | from_json)
+         if (entry_soax_auto_choice_json.rc | default(1) == 0
+             and (entry_soax_auto_choice_json.stdout | default('') | trim) is match('^[{]'))
+         else {} }}
+  when: entry_soax_auto_active | bool
+
+- name: Решение о входе sing-box в сессию SOAX
+  ansible.builtin.set_fact:
+    entry_soax_auto_session_ready: >-
+      {{ (entry_soax_auto_choice_answer.ready | default(false) | bool)
+         and (entry_soax_auto_choice_answer.login | default('') == 'session') }}
+    entry_soax_auto_ready_reason: >-
+      {{ entry_soax_auto_choice_answer.ready_reason | default('программа soax-auto не ответила', true) | string }}
+    entry_soax_auto_login_choice: >-
+      {{ entry_soax_auto_choice_answer.login
+         if (entry_soax_auto_choice_answer.login | default('')) in ['session', 'legacy', 'keep']
+         else ('keep' if (entry_soax_auto_live_on_session | default(false) | bool) else 'legacy') }}
+    entry_soax_auto_login_reason: >-
+      {{ entry_soax_auto_choice_answer.login_reason
+         | default('программа soax-auto не ответила: вход sing-box не меняется', true) | string }}
+  when: entry_soax_auto_active | bool
+
+- name: Предупреждение о входе sing-box в SOAX без сессии
+  ansible.builtin.debug:
+    msg: >-
+      Сессия SOAX или вход в неё не подтверждены ({{ entry_soax_auto_ready_reason }}).
+      {{ 'sing-box остаётся на нынешнем входе без изменений'
+         if entry_soax_auto_login_choice == 'keep' else 'sing-box остаётся на прежнем входе RU-прокси из Vault' }}
+      ({{ entry_soax_auto_login_reason }}), подключение не обрывается. Когда
+      сессия заработает (soax-auto status), sing-box перейдёт на неё при следующем
+      deploy: kalimera-deploy --resume.
+  when:
+    - entry_soax_auto_active | bool
+    - not (entry_soax_auto_session_ready | bool)
+
+- name: Включение таймера автонастройки SOAX
+  ansible.builtin.systemd_service:
+    name: "{{ entry_soax_auto_timer_name }}"
+    enabled: true
+    state: started
+  when: entry_soax_auto_active | bool
+
+# --- Выключено: снять всё ---
+
+- name: Поиск программы выключенной автонастройки SOAX
+  ansible.builtin.stat:
+    path: "{{ entry_soax_auto_script_path }}"
+  register: entry_soax_auto_stale
+  when: not (entry_soax_auto_active | bool)
+
+- name: Каталог ключа выключенной автонастройки SOAX
+  ansible.builtin.stat:
+    path: "{{ entry_soax_auto_secret_dir }}"
+    follow: false
+  register: entry_soax_auto_stale_secret_dir
+  when: not (entry_soax_auto_active | bool)
+
+- name: Поиск защищённого хранилища для выключенной автонастройки SOAX
+  ansible.builtin.stat:
+    path: "{{ runtime_secrets_ctl_path | default('/usr/local/sbin/kalimera-secretctl') }}"
+  register: entry_soax_auto_stale_secretctl
+  when:
+    - not (entry_soax_auto_active | bool)
+    - runtime_secrets_enabled | default(false) | bool
+
+- name: Состояние защищённого хранилища для выключенной автонастройки SOAX
+  ansible.builtin.stat:
+    path: "{{ runtime_secrets_runtime_root | default('/run/kalimera-secrets') }}/.unlocked"
+  register: entry_soax_auto_stale_unlocked
+  when:
+    - not (entry_soax_auto_active | bool)
+    - runtime_secrets_enabled | default(false) | bool
+
+# Как при включении: из закрытого хранилища копию ключа и пароля не удалить, а
+# сохранённый пакет с ней вернул бы /etc/kalimera-soax при следующем открытии.
+- name: Проверка, что защищённое хранилище ENTRY открыто для выключения SOAX
+  ansible.builtin.assert:
+    quiet: true
+    that:
+      - entry_soax_auto_stale_unlocked.stat.exists | default(false) | bool
+    fail_msg: >-
+      Защищённое хранилище секретов ENTRY закрыто: ключ API и пароль пакета SOAX
+      из него не удалить, и при следующем открытии они вернулись бы. Откройте
+      хранилище (systemctl start {{ runtime_secrets_service_name | default('kalimera-secrets-unlock.service') }})
+      и повторите deploy.
+  when:
+    - not (entry_soax_auto_active | bool)
+    - runtime_secrets_enabled | default(false) | bool
+    - entry_soax_auto_stale_secretctl.stat.exists | default(false) | bool
+    - >-
+      (entry_soax_auto_stale.stat.exists | default(false) | bool)
+      or (entry_soax_auto_stale_secret_dir.stat.exists | default(false) | bool)
+      or (entry_soax_auto_stale_secret_dir.stat.islnk | default(false) | bool)
+
+# sing-box сейчас входит в постоянную сессию, и её вела автонастройка (программа
+# soax-auto ещё стоит; сессию, заданную вручную, а не автонастройкой, роль не
+# трогает - вход sing-box как без автонастройки): прежде чем что-то снимать,
+# проверяется прежний вход RU-прокси, на который он вернётся. Проверяет та же
+# программа (её копия из роли во временном каталоге только для root: на ENTRY
+# она может быть старой или уже снятой); пароли - в stdin.
+- name: Временный каталог проверки прежнего входа RU-прокси
+  ansible.builtin.tempfile:
+    state: directory
+    suffix: .soax-auto
+  register: entry_soax_auto_disable_tmp
+  when:
+    - not (entry_soax_auto_active | bool)
+    - entry_ru_proxy_enabled | default(false) | bool
+    - entry_soax_auto_live_on_session | default(false) | bool
+    - entry_soax_auto_stale.stat.exists | default(false) | bool
+
+- name: Программа проверки прежнего входа RU-прокси
+  ansible.builtin.copy:
+    src: kalimera-soax-auto.py
+    dest: "{{ entry_soax_auto_disable_tmp.path }}/kalimera-soax-auto.py"
+    owner: root
+    group: root
+    mode: "0700"
+  when:
+    - not (entry_soax_auto_active | bool)
+    - entry_soax_auto_disable_tmp.path is defined
+
+- name: Проверка прежнего входа RU-прокси перед выключением SOAX
+  ansible.builtin.command:
+    argv:
+      - python3
+      - -I
+      - "{{ entry_soax_auto_disable_tmp.path }}/kalimera-soax-auto.py"
+      - choose-login
+      - --disable
+    stdin: >-
+      {{ {'legacy': entry_soax_auto_legacy_login, 'live': entry_soax_auto_live_login,
+          'legacy_override': entry_soax_auto_override_file.stat.exists | default(false) | bool} | to_json }}
+  register: entry_soax_auto_disable_choice_json
+  changed_when: false
+  failed_when: false
+  no_log: true
+  when:
+    - not (entry_soax_auto_active | bool)
+    - entry_soax_auto_disable_tmp.path is defined
+
+- name: Удаление временного каталога проверки прежнего входа
+  ansible.builtin.file:
+    path: "{{ entry_soax_auto_disable_tmp.path }}"
+    state: absent
+  when:
+    - not (entry_soax_auto_active | bool)
+    - entry_soax_auto_disable_tmp.path is defined
+
+# Ответ без паролей. Программа не ответила - вход sing-box не меняется (keep).
+- name: Ответ о прежнем входе RU-прокси
+  ansible.builtin.set_fact:
+    entry_soax_auto_choice_answer: >-
+      {{ (entry_soax_auto_disable_choice_json.stdout | from_json)
+         if (entry_soax_auto_disable_choice_json.rc | default(1) == 0
+             and (entry_soax_auto_disable_choice_json.stdout | default('') | trim) is match('^[{]'))
+         else {} }}
+  when:
+    - not (entry_soax_auto_active | bool)
+    - entry_ru_proxy_enabled | default(false) | bool
+
+- name: Вход sing-box после выключения SOAX
+  ansible.builtin.set_fact:
+    entry_soax_auto_login_choice: >-
+      {{ ('legacy' if not ((entry_soax_auto_live_on_session | default(false) | bool)
+                              and (entry_soax_auto_stale.stat.exists | default(false) | bool))
+          else entry_soax_auto_choice_answer.login
+          if (entry_soax_auto_choice_answer.login | default('')) in ['legacy', 'keep', 'refuse']
+          else 'keep') }}
+    entry_soax_auto_login_reason: >-
+      {{ entry_soax_auto_choice_answer.login_reason
+         | default('программа проверки входа не ответила: вход sing-box не меняется', true) | string }}
+  when:
+    - not (entry_soax_auto_active | bool)
+    - entry_ru_proxy_enabled | default(false) | bool
+
+# Прежний вход SOAX не принимает, а нынешний вход в сессию работает: deploy
+# останавливается раньше, чем что-то снято и чем изменён sing-box. Если прежний
+# вход задан переопределением ru-proxy-set, --enable-ru-proxy его не исправит
+# (переопределение выше Vault): выход - ru-proxy-set reset или ru-proxy-set.
+- name: Отказ выключить SOAX с неработающим прежним входом
+  ansible.builtin.fail:
+    msg: >-
+      Автонастройка SOAX не выключена, sing-box не изменён: {{ entry_soax_auto_login_reason }}.
+      {% if entry_soax_auto_override_file.stat.exists | default(false) | bool %}
+      После выключения sing-box вернулся бы к прежнему входу RU-прокси, а он задан
+      локальным переопределением ru-proxy-set на ENTRY - оно выше Vault, и
+      kalimera-deploy --resume --enable-ru-proxy его не меняет, - и его SOAX не
+      принимает (чаще всего - пароль пакета сменили в кабинете SOAX). Удалите
+      переопределение: ru-proxy-set reset (тогда прежним входом станет вход из
+      Vault; если и в нём пароль старый, введите нынешний: kalimera-deploy --resume
+      --enable-ru-proxy) или задайте в нём нынешний пароль пакета SOAX: ru-proxy-set
+      (sing-box при этом остаётся в сессии). Затем повторите
+      kalimera-deploy --resume --disable-soax-auto.
+      {% else %}
+      После выключения sing-box вернулся бы к прежнему входу RU-прокси из Vault, а
+      его SOAX не принимает (чаще всего - пароль пакета сменили в кабинете SOAX).
+      Введите нынешний пароль пакета SOAX для прежнего входа:
+      kalimera-deploy --resume --enable-ru-proxy - и повторите
+      kalimera-deploy --resume --disable-soax-auto.
+      {% endif %}
+      Или оставьте автонастройку включённой: kalimera-deploy --resume --enable-soax-auto.
+  when:
+    - not (entry_soax_auto_active | bool)
+    - entry_ru_proxy_enabled | default(false) | bool
+    - entry_soax_auto_login_choice | default('legacy') == 'refuse'
+
+- name: Предупреждение о входе sing-box после выключения SOAX
+  ansible.builtin.debug:
+    msg: >-
+      sing-box остаётся на нынешнем входе в постоянную сессию SOAX без изменений:
+      {{ entry_soax_auto_login_reason }}. Автонастройка снята, сессию у SOAX
+      больше никто не ведёт. Проверьте пароль пакета в кабинете SOAX и введите его
+      для прежнего входа:
+      {{ 'ru-proxy-set (прежний вход задан локальным переопределением, оно выше Vault; удалить его - ru-proxy-set reset)'
+         if (entry_soax_auto_override_file.stat.exists | default(false) | bool)
+         else 'kalimera-deploy --resume --enable-ru-proxy' }}.
+  when:
+    - not (entry_soax_auto_active | bool)
+    - entry_ru_proxy_enabled | default(false) | bool
+    - entry_soax_auto_login_choice | default('legacy') == 'keep'
+
+- name: Остановка таймера выключенной автонастройки SOAX
+  ansible.builtin.systemd_service:
+    name: "{{ item }}"
+    enabled: false
+    state: stopped
+  loop:
+    - "{{ entry_soax_auto_timer_name }}"
+    - "{{ entry_soax_auto_service_name }}"
+  failed_when: false
+  when:
+    - not (entry_soax_auto_active | bool)
+    - entry_soax_auto_stale.stat.exists
+
+- name: Удаление файлов выключенной автонастройки SOAX
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: absent
+  loop:
+    - "/etc/systemd/system/{{ entry_soax_auto_timer_name }}"
+    - "/etc/systemd/system/{{ entry_soax_auto_service_name }}"
+    - "{{ entry_soax_auto_command_path }}"
+    - "{{ entry_soax_auto_script_path }}"
+    - "{{ entry_soax_auto_config_dir }}"
+    - "{{ entry_soax_auto_secret_dir }}"
+    - "{{ entry_soax_auto_state_dir }}"
+    - "{{ entry_soax_auto_data_dir }}"
+  notify: Перечитать модули systemd автонастройки SOAX
+  when: not (entry_soax_auto_active | bool)
+
+# Каталог ключа в защищённом хранилище - ссылка на копию в tmpfs. Удаление
+# ссылки копию не трогает, и при следующем открытии хранилища ключ и пароль
+# вернулись бы: копия удаляется, и хранилище сохраняется без неё.
+- name: Удаление ключа API SOAX из защищённого хранилища
+  ansible.builtin.file:
+    path: "{{ runtime_secrets_runtime_root | default('/run/kalimera-secrets') }}/soax-auto"
+    state: absent
+  register: entry_soax_auto_runtime_copy
+  when:
+    - not (entry_soax_auto_active | bool)
+    - runtime_secrets_enabled | default(false) | bool
+
+- name: Сохранение защищённого хранилища без ключа API SOAX
+  ansible.builtin.command:
+    argv: ["{{ runtime_secrets_ctl_path | default('/usr/local/sbin/kalimera-secretctl') }}", seal]
+    removes: "{{ runtime_secrets_ctl_path | default('/usr/local/sbin/kalimera-secretctl') }}"
+  register: entry_soax_auto_runtime_sealed
+  changed_when: "'changed' in entry_soax_auto_runtime_sealed.stdout_lines"
+  no_log: true
+  when:
+    - not (entry_soax_auto_active | bool)
+    - runtime_secrets_enabled | default(false) | bool
+    - entry_soax_auto_runtime_copy is changed

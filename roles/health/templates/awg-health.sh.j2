@@ -290,6 +290,12 @@ health_hint() {
         'таймер обратной проверки')
             hint='sudo systemctl enable --now {{ exit_reverse_probe_timer_name | default("kalimera-reverse-probe.timer") }}; если не помогло - на ENTRY: kalimera-deploy --resume' ;;
 {% endif %}
+{% if (awg_node_role | default('')) == 'entry' and (entry_soax_auto_enabled | default(false) | bool) and (entry_ru_proxy_enabled | default(false) | bool) %}
+        'таймер автонастройки SOAX')
+            hint='sudo systemctl enable --now {{ entry_soax_auto_timer_name | default("kalimera-soax-auto.timer") }}; если не помогло - kalimera-deploy --resume' ;;
+        'программа и настройки автонастройки SOAX установлены')
+            hint='kalimera-deploy --resume установит программу и настройки заново' ;;
+{% endif %}
         *'завершилась с ошибкой'*)
             hint='служба видна в sudo systemctl --failed; причина: sudo journalctl -u ИМЯ -b --no-pager; затем на ENTRY: kalimera-deploy --resume' ;;
         *networkd*)
@@ -1183,6 +1189,23 @@ check 'sing-box намеренно отключён' service_inactive {{ sing_bo
 check 'watchdog российского прокси намеренно отключён' service_inactive {{ entry_ru_proxy_watch_timer_name | quote }}
 check 'правило policy routing для mark 0x2 отсутствует' rule_absent {{ entry_ru_mark | quote }} {{ entry_ru_table }} {{ entry_ru_rule_priority }}
 check 'российские назначения идут напрямую через ENTRY сервер' route_uses_interface {{ entry_dns_doh_server | quote }} 0x0 {{ entry_wan_interface | quote }}
+{% endif %}
+{% if (entry_soax_auto_enabled | default(false) | bool) and (entry_ru_proxy_enabled | default(false) | bool) %}
+# Автонастройка SOAX: здесь проверяется только то, что установлено на сервере.
+# Есть ли у SOAX сессия, свободные узлы и связь с API, от сервера не зависит;
+# об этом сообщают soax-auto status и cascade-check, а в строгой проверке,
+# которую требует deploy, этого нет: при отказе SOAX сторож RU-прокси сам
+# переводит трафик напрямую с ENTRY. Ручное ru-proxy off таймер не останавливает.
+soax_auto_timer_ready() {
+    local timer={{ entry_soax_auto_timer_name | default('kalimera-soax-auto.timer') | quote }}
+    systemctl is-enabled --quiet "$timer" && systemctl is-active --quiet "$timer"
+}
+soax_auto_files_present() {
+    [[ -x {{ entry_soax_auto_script_path | default('/usr/local/sbin/kalimera-soax-auto') | quote }} ]] &&
+        [[ -r {{ ((entry_soax_auto_config_dir | default('/etc/kalimera-soax-auto')) ~ '/config.json') | quote }} ]]
+}
+check 'таймер автонастройки SOAX' soax_auto_timer_ready
+check 'программа и настройки автонастройки SOAX установлены' soax_auto_files_present
 {% endif %}
 {% if reality_fallback_enabled | default(false) | bool %}
 check 'rule-set REALITY для ru-domain/se-domain корректен' jq -e . {{ reality_fallback_ru_rule_set_path | quote }}

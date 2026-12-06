@@ -36,6 +36,31 @@ if [[ "${1:-}" == reset ]]; then
     exit 0
 fi
 [[ $# -eq 0 ]] || { echo 'Использование: ru-proxy-set [reset]' >&2; exit 2; }
+save_only=false
+{% if (entry_soax_auto_enabled | default(false) | bool) and (entry_ru_proxy_enabled | default(false) | bool) %}
+# Включена автонастройка SOAX (docs/soax-auto.md). Пока sing-box входит в
+# постоянную сессию SOAX (имя stateful-... в действующих настройках), его вход
+# здесь не меняется: записанное имя увело бы sing-box из сессии до следующего
+# deploy, а soax-auto чинил бы сессию, которой никто не пользуется. Сохраняется
+# только переопределение - прежний вход RU-прокси, на который sing-box вернётся
+# при --disable-soax-auto (и который deploy ставит вместо сессии, только если он
+# проверку прошёл, а сессия - нет). Так прежний вход из переопределения можно
+# исправить, не выходя из сессии: иначе --disable-soax-auto отказывал бы, пока
+# переопределение со старым паролем. Пока сессия не подтверждена и sing-box на
+# прежнем входе, ru-proxy-set работает как обычно.
+live_user="$(jq -r '[.outbounds[]? | select(.tag == "ru-socks") | .username // ""][0] // ""' "$config" 2>/dev/null || true)"
+if [[ "$live_user" == stateful-* ]]; then
+save_only=true
+cat <<'MESSAGE'
+Включена автонастройка SOAX, sing-box входит в постоянную сессию SOAX и в ней
+останется. Здесь задаётся только прежний вход RU-прокси (локальное
+переопределение, оно выше Vault): на него sing-box вернётся при
+kalimera-deploy --resume --disable-soax-auto. Новый адрес сессии: soax-auto
+rotate; состояние: soax-auto status; другие регион, города и операторы:
+kalimera-deploy --resume --enable-soax-auto.
+MESSAGE
+fi
+{% endif %}
 
 read -r -p 'Адрес SOCKS5: ' host
 read -r -p 'Порт SOCKS5: ' port
@@ -92,7 +117,11 @@ resume_watchdog() {
 
 cleanup() {
     rc=$?
-    if (( rc != 0 )) && [[ "$committed" == true ]]; then
+    if (( rc != 0 )) && [[ "$committed" == true && "$save_only" == true ]]; then
+        # sing-box не менялся: вернуть только прежнее переопределение.
+        if [[ -f "$override_backup" ]]; then install -m 0600 "$override_backup" "$override" || true; else rm -f "$override"; fi
+        echo 'Неудачное изменение прежнего входа автоматически отменено.' >&2
+    elif (( rc != 0 )) && [[ "$committed" == true ]]; then
         install -m 0600 "$config_backup" "$config" || true
         if [[ -f "$override_backup" ]]; then install -m 0600 "$override_backup" "$override" || true; else rm -f "$override"; fi
         if [[ -f "$udp_backup" ]]; then install -m 0644 "$udp_backup" "$udp_state" || true; else rm -f "$udp_state"; fi
@@ -132,6 +161,18 @@ sing-box check --config "$tmp" >/dev/null
   --expected-ip {{ entry_ru_proxy_expected_ip | default('') | quote }}
 
 install -d -m 0700 "$(dirname "$override")"
+if [[ "$save_only" == true ]]; then
+    # sing-box остаётся в сессии: его настройки, режим UDP и сторож не меняются.
+    committed=true
+    install -m 0600 "$override_tmp" "$override"
+{% if runtime_secrets_enabled | default(false) | bool %}
+    "$secretctl" seal
+{% endif %}
+    committed=false
+    echo 'Прежний вход RU-прокси проверен и сохранён; sing-box остаётся в сессии SOAX.'
+    echo 'Вернуть sing-box на этот вход: kalimera-deploy --resume --disable-soax-auto.'
+    exit 0
+fi
 committed=true
 install -m 0600 "$tmp" "$config"
 install -m 0600 "$override_tmp" "$override"

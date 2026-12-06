@@ -66,6 +66,8 @@ BASE = {
     "transit_tls_enabled": True,
     "exit_warp_enabled": True,
     "exit_reverse_probe_enabled": True,
+    "entry_soax_auto_enabled": True,
+    "entry_ru_proxy_enabled": True,
     "awg_telegram_monitor_enabled": True,
     "entry_dns_dot_upstreams_resolved": [{"address": "10.77.0.1@53"}],
     "groups": {"entry": ["entry-managed"], "exit": ["exit-managed", "exit-standby-managed"], "front": ["front-managed"]},
@@ -351,6 +353,20 @@ class EntryScreenTests(unittest.TestCase):
         # Резервный EXIT можно добавить: команда для этого остаётся.
         self.assertIn("--enable-standby-exit", names)
 
+    def test_proxy_traffic_and_soax_auto_follow_the_ru_proxy(self) -> None:
+        # Справочник называет ru-proxy traffic рядом с ru-proxy status, пока
+        # прокси настроен. Автонастройка SOAX включена только вместе с RU-прокси:
+        # одна entry_soax_auto_enabled её не включает.
+        server = Server("entry")
+        self.assertIn("ru-proxy traffic [--hosts] [--top N]", server.names())
+        self.assertTrue(server.namespace["CONFIG"]["soax_auto"])
+        self.assertIn("soax-auto status", server.names())
+        without_proxy = Server("entry", entry_ru_proxy_enabled=False)
+        self.assertFalse(without_proxy.namespace["CONFIG"]["soax_auto"])
+        self.assertNotIn("soax-auto status", without_proxy.names())
+        self.assertFalse(Server("entry", entry_soax_auto_enabled=False).namespace["CONFIG"]["soax_auto"])
+        self.assertNotIn("ru-proxy traffic [--hosts] [--top N]", Server("entry", terminal_summary_proxy_configured=False).names())
+
     def test_nothing_is_wider_than_the_terminal(self) -> None:
         for role in ("entry", "exit", "front"):
             server = Server(role)
@@ -477,6 +493,7 @@ SWITCHES = {
     "dns-via-exit": "entry_dns_default_via_exit",
     "exit-warp": "exit_warp_enabled",
     "ru-proxy": "terminal_summary_proxy_configured",
+    "soax-auto": "entry_soax_auto_enabled",
     "telegram": "awg_telegram_monitor_enabled",
     "front": "terminal_summary_front_present",
     "front-site": "terminal_summary_front_site",
@@ -493,6 +510,7 @@ NAMES = {
     "dns-via-exit": "Зарубежный DNS через резолвер EXIT",
     "exit-warp": "Выход через Cloudflare WARP",
     "ru-proxy": "Российский SOCKS5-прокси",
+    "soax-auto": "Автонастройка SOAX",
     "telegram": "Уведомления в Telegram",
     "front": "Резервный вход VLESS через FRONT",
     "front-site": "Сайт в корне FRONT",
@@ -536,7 +554,7 @@ class ComponentTests(unittest.TestCase):
                 self.assertLess(text.index(before), text.index("▌ КОМПОНЕНТЫ"))
                 self.assertLess(text.index("▌ КОМПОНЕНТЫ"), text.index("▌ ЗАЩИТА"))
         entry = Server("entry").screen()
-        self.assertRegex(entry, r"▌ КОМПОНЕНТЫ ─+ включено 9 из 14\n")
+        self.assertRegex(entry, r"▌ КОМПОНЕНТЫ ─+ включено 10 из 15\n")
         self.assertRegex(entry, r"\n  ✓ Выход через Cloudflare WARP +включён\n")
         self.assertRegex(
             entry,
@@ -547,12 +565,12 @@ class ComponentTests(unittest.TestCase):
     def test_enabled_components_come_first_and_disabled_carry_the_full_command(self) -> None:
         rows = component_table(Server("entry"))
         marks = [mark for mark, _name, _word, _detail in rows]
-        self.assertEqual(marks, ["✓"] * 9 + ["○"] * 5)
+        self.assertEqual(marks, ["✓"] * 10 + ["○"] * 5)
         self.assertEqual(
             [name for _mark, name, _word, _detail in rows],
             [NAMES[flag] for flag in (
                 "standby-exit", "cold-standby", "fallback-transport", "reverse-probe", "exit-warp",
-                "ru-proxy", "telegram", "front", "mobile",
+                "ru-proxy", "soax-auto", "telegram", "front", "mobile",
                 "loss-switch", "size-masking", "dns-signature", "dns-via-exit", "front-site",
             )],
         )
@@ -573,8 +591,8 @@ class ComponentTests(unittest.TestCase):
         # Всё включено и всё выключено: раздел остаётся одним списком.
         self.assertEqual({mark for mark, *_rest in component_table(Server("entry", **ALL_ON))}, {"✓"})
         self.assertEqual({mark for mark, *_rest in component_table(Server("entry", **ALL_OFF))}, {"○"})
-        self.assertIn("включено 14 из 14", component_lines(Server("entry", **ALL_ON))[1])
-        self.assertIn("включено 0 из 14", component_lines(Server("entry", **ALL_OFF))[1])
+        self.assertIn("включено 15 из 15", component_lines(Server("entry", **ALL_ON))[1])
+        self.assertIn("включено 0 из 15", component_lines(Server("entry", **ALL_OFF))[1])
 
     def test_every_component_follows_its_inventory_variable(self) -> None:
         def marks(role: str, **overrides: object) -> dict[str, str]:
@@ -585,6 +603,7 @@ class ComponentTests(unittest.TestCase):
         dependants = {
             "standby-exit": ("cold-standby", "fallback-transport", "loss-switch", "reverse-probe"),
             "front": ("front-site",),
+            "ru-proxy": ("soax-auto",),
         }
         for flag, variable in SWITCHES.items():
             with self.subTest(flag=flag):
@@ -623,7 +642,7 @@ class ComponentTests(unittest.TestCase):
                     # Включённый: зелёная отметка, название и слово обычным цветом.
                     self.assertEqual(painted, f"  \x1b[32m●{RESET} {text[4:]}")
                     seen["on"] += 1
-        self.assertEqual(seen, {"on": 9, "off": 5, "detail": 5})
+        self.assertEqual(seen, {"on": 10, "off": 5, "detail": 5})
 
     def test_other_servers_show_their_own_components_and_name_entry_in_the_command(self) -> None:
         exit_rows = component_table(Server("exit", **ALL_OFF, terminal_summary_standby_exit=False))
@@ -656,7 +675,7 @@ class ComponentTests(unittest.TestCase):
         # Компоненты одного ENTRY на других серверах не показаны.
         for role in ("exit", "front"):
             names = {name for _mark, name, _word, _detail in component_table(Server(role))}
-            for foreign in ("loss-switch", "ru-proxy", "front", "mobile"):
+            for foreign in ("loss-switch", "ru-proxy", "soax-auto", "front", "mobile"):
                 self.assertNotIn(NAMES[foreign], names)
 
     def test_component_that_lacks_its_prerequisite_shows_the_reason_instead_of_a_command(self) -> None:
@@ -666,6 +685,18 @@ class ComponentTests(unittest.TestCase):
         for flag in ("cold-standby", "fallback-transport", "loss-switch", "reverse-probe"):
             self.assertEqual(bare[NAMES[flag]], "сначала нужен резервный EXIT", flag)
         self.assertEqual(bare["Сайт в корне FRONT"], "сначала нужен FRONT")
+        # Автонастройка SOAX подстраивает российский прокси: без него включать нечего.
+        self.assertEqual(bare["Автонастройка SOAX"], "сначала нужен российский прокси")
+        self.assertEqual(
+            {name: (mark, detail) for mark, name, _word, detail in component_table(
+                Server("entry", **{**ALL_ON, "terminal_summary_proxy_configured": False}))}["Автонастройка SOAX"],
+            ("○", "сначала нужен российский прокси"),
+        )
+        self.assertEqual(
+            {name: detail for _mark, name, _word, detail in component_table(
+                Server("entry", **{**ALL_OFF, "terminal_summary_proxy_configured": True}))}["Автонастройка SOAX"],
+            "kalimera-deploy --resume --enable-soax-auto",
+        )
         self.assertEqual(bare["Резервный EXIT"], "kalimera-deploy --resume --enable-standby-exit")
         # Значение в inventory без резервного EXIT ничего не включает: установщик
         # такую команду отклоняет, экран не обещает обратного.
@@ -737,7 +768,7 @@ class ComponentTests(unittest.TestCase):
                 # администратора пропускает; остальным нужен ./deploy.
                 self.assertEqual(through_gateway, flag in allowed)
                 self.assertIn(gender, ("m", "f", "p"))
-                self.assertIn(needs, ("", "standby", "front"))
+                self.assertIn(needs, ("", "standby", "front", "proxy"))
                 self.assertIn("entry", roles)
                 self.assertLessEqual(set(roles), {"entry", "exit", "front"})
                 self.assertIn(f'    "{fact}": ', TEMPLATE.read_text(encoding="utf-8"))
@@ -788,7 +819,7 @@ class ComponentTests(unittest.TestCase):
                 remaining = iter(words(rows[command]))
                 self.assertTrue(all(word in remaining for word in words(name)), (name, rows[command]))
                 checked += 1
-        self.assertEqual(checked, 12)
+        self.assertEqual(checked, 13)
         # Пара «включить | выключить» записана только у флага, который есть у установщика.
         for command in rows:
             if "--disable-" in command:
@@ -864,6 +895,7 @@ class CatalogueTests(unittest.TestCase):
         "doh-switch": {"entry"}, "reality-dest-switch": {"entry"}, "ru-domain": {"entry"},
         "se-domain": {"entry"}, "entry-domain": {"entry"}, "proxy-domain": {"entry"},
         "proxy-address": {"entry"}, "ru-proxy": {"entry"}, "ru-proxy-set": {"entry"}, "ru-direct-ports": {"entry"},
+        "proxy-trackers": {"entry"}, "soax-auto": {"entry"},
     }
 
     def shell_commands(self) -> set[str]:

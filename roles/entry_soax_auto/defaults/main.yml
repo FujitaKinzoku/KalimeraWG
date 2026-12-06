@@ -1,0 +1,108 @@
+---
+# Автонастройка сессии SOAX (docs/soax-auto.md). Программа soax-auto на ENTRY
+# держит у SOAX одну именованную постоянную сессию (stateful session) с регионом,
+# городом и оператором из настроек, пока она работает. Когда проход через прокси
+# перестаёт работать, программа сначала просит у SOAX новый адрес на том же
+# уровне, затем расширяет правила по шагам: другой оператор того же города ->
+# другой город региона -> любой город региона -> любой адрес в стране. Через
+# entry_soax_auto_upgrade_after секунд исправной работы на широком уровне она
+# пробует вернуться к первому.
+#
+# Включается командой kalimera-deploy --resume --enable-soax-auto, выключается
+# --disable-soax-auto. Действует только вместе с RU-прокси
+# (entry_ru_proxy_enabled). Пока функция включена и deploy подтвердил сессию у
+# SOAX и сам вход в неё (entry_soax_auto_session_ready, задаёт роль командой
+# soax-auto choose-login), sing-box подключается к SOAX под именем stateful-<имя
+# сессии> с паролем пакета (vault_soax_auto_password). Без подтверждения
+# sing-box остаётся на прежнем входе RU-прокси из Vault (vault_proxy_username,
+# vault_proxy_password). Если он уже в сессии, проверяются нынешний вход,
+# прежний вход и новый вход в сессию, и берётся лучший; при равенстве - нынешний
+# вход без изменений (entry_soax_auto_login_choice: session, legacy или keep;
+# docs/soax-auto.md).
+entry_soax_auto_enabled: false
+# Действует ли функция на самом деле: без RU-прокси сессия не нужна.
+entry_soax_auto_active: "{{ (entry_soax_auto_enabled | bool) and (entry_ru_proxy_enabled | default(false) | bool) }}"
+
+# Пакет SOAX: идентификатор (UUID строчными буквами) из кабинета или из списка,
+# который показывает установщик.
+entry_soax_auto_package_id: ""
+
+# Ключ API SOAX (s_live_...) хранится только в зашифрованном inventory:
+# vault_soax_api_key. Пароль пакета для входа в постоянную сессию - там же,
+# отдельной переменной vault_soax_auto_password (её записывает установщик; с
+# паролем прежнего входа RU-прокси она не связана). Здесь значений по
+# умолчанию нет и быть не должно.
+
+# Страна выхода, двухбуквенный код строчными буквами.
+entry_soax_auto_country: ru
+# Тип сети узлов: mobile - мобильные операторы, wifi - домашние подключения,
+# any - любые.
+entry_soax_auto_network: mobile
+# Регион, города и операторы - коды из списков SOAX (soax-auto locations).
+# Города и операторы - в порядке предпочтения. Пустое значение - любой.
+# Город - код строкой или {code: КОД, isps: [КОДЫ]}: операторы именно этого
+# города (так записывает установщик, он берёт их у SOAX по каждому городу).
+# Для города строкой берутся общие операторы entry_soax_auto_isps.
+entry_soax_auto_region: ""
+entry_soax_auto_cities: []
+entry_soax_auto_isps: []
+# Названия кодов для экрана soax-auto status: {код: название}. Заполняет
+# установщик; без них экран показывает коды.
+entry_soax_auto_labels: {}
+
+# Точка присутствия SOAX, ближайшая к ENTRY (eu, na или se). Не место выхода.
+# Сменить её у существующей сессии нельзя: SOAX её не меняет.
+entry_soax_auto_placement_region: eu
+
+# Имя сессии у SOAX: строчные латинские буквы и цифры, не длиннее 16 символов.
+# По нему программа находит свою сессию, а sing-box подключается под именем
+# stateful-<имя>. Установщик при включении один раз записывает в inventory
+# случайное имя ("kw" и 10 случайных знаков) и дальше его не меняет. Имя,
+# вычисленное из имени узла, у всех каскадов было бы одинаковым (ENTRY везде
+# называется entry-managed), а одну сессию нельзя делить между каскадами.
+# Пустое значение (inventory собран вручную): роль один раз создаёт случайное
+# имя на самом ENTRY, в файле только для root entry_soax_auto_session_name_path,
+# и дальше берёт его оттуда. Файл остаётся и после выключения функции: при
+# повторном включении программа находит прежнюю сессию.
+entry_soax_auto_session_name: ""
+entry_soax_auto_session_name_path: /var/lib/kalimera-soax-auto-session-name
+
+# Адрес и порт шлюза SOAX для входа в постоянную сессию по имени и паролю
+# (документация SOAX: stateful-<имя>, пароль пакета, proxy.soax.com:1337). Тот же
+# адрес программа проверяет перед переходом sing-box на сессию.
+entry_soax_auto_proxy_server: proxy.soax.com
+entry_soax_auto_proxy_port: 1337
+
+# Как часто программа проверяет сессию, секунд.
+entry_soax_auto_interval: 30
+# Через сколько секунд исправной работы на широком уровне пробовать вернуться к
+# первому; 0 - не возвращаться.
+entry_soax_auto_upgrade_after: 21600
+# Сколько секунд ждать после действия, прежде чем судить о его результате по
+# проверкам сторожа RU-прокси (он проверяет прокси раз в 10 секунд).
+entry_soax_auto_settle_seconds: 25
+# Сколько неудачных проверок сторожа RU-прокси подряд считаются отказом прохода
+# через прокси.
+entry_soax_auto_watch_failures: 2
+# На самом широком уровне новый адрес просится не чаще, чем раз в столько секунд.
+entry_soax_auto_rotate_cooldown: 300
+# Сколько обращений к API SOAX допускается за одну проверку.
+entry_soax_auto_max_api_calls: 10
+# Как часто обновлять сведения о трафике за сегодня, секунд.
+entry_soax_auto_analytics_interval: 3600
+
+# Программа, настройки, ключ и состояние на ENTRY. Каталог состояния лежит в
+# /run, каталог данных - в /var/lib: systemd создаёт их сам (RuntimeDirectory,
+# StateDirectory), поэтому их имена без вложенных каталогов.
+entry_soax_auto_api_base: https://api.platform.soax.com/v1
+entry_soax_auto_script_path: /usr/local/sbin/kalimera-soax-auto
+entry_soax_auto_command_path: /usr/local/sbin/soax-auto
+entry_soax_auto_config_dir: /etc/kalimera-soax-auto
+entry_soax_auto_secret_dir: /etc/kalimera-soax
+entry_soax_auto_key_path: "{{ entry_soax_auto_secret_dir }}/api-key"
+# Пароль пакета для входа в сессию, файл только для root рядом с ключом.
+entry_soax_auto_password_path: "{{ entry_soax_auto_secret_dir }}/session-password"
+entry_soax_auto_state_dir: /run/kalimera-soax-auto
+entry_soax_auto_data_dir: /var/lib/kalimera-soax-auto
+entry_soax_auto_service_name: kalimera-soax-auto.service
+entry_soax_auto_timer_name: kalimera-soax-auto.timer

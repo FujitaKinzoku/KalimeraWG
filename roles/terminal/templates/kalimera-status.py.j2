@@ -77,6 +77,8 @@ CONFIG = {
     "front_site": {{ 'True' if (terminal_summary_front_site | default(false) | bool) else 'False' }},
     "exit_warp": {{ 'True' if (exit_warp_enabled | default(false) | bool) else 'False' }},
     "reverse_probe": {{ 'True' if (exit_reverse_probe_enabled | default(false) | bool) else 'False' }},
+    # Автонастройка SOAX работает только вместе с RU-прокси: роль entry_soax_auto.
+    "soax_auto": {{ 'True' if ((entry_soax_auto_enabled | default(false) | bool) and (entry_ru_proxy_enabled | default(false) | bool)) else 'False' }},
     # Состояние необязательных компонентов по inventory: раздел «КОМПОНЕНТЫ».
     # Резервный EXIT здесь - признак всего каскада: его видят и EXIT, и FRONT.
     "cascade_standby_exit": {{ 'True' if (terminal_summary_standby_exit | default(entry_standby_exit_enabled | default(false)) | bool) else 'False' }},
@@ -892,7 +894,8 @@ def protection_rows() -> list[tuple[str, str, str]]:
 #   название;
 #   род названия (m, f или p): от него зависит слово «включён»;
 #   ключ CONFIG, в котором лежит состояние из inventory;
-#   что должно быть в каскаде до включения: standby - резервный EXIT, front - FRONT;
+#   что должно быть в каскаде до включения: standby - резервный EXIT, front - FRONT,
+#   proxy - российский прокси;
 #   роли серверов, которых компонент касается;
 #   принимает ли флаг команда kalimera-deploy: остальные флаги установщик
 #   принимает только при запуске ./deploy из своего каталога.
@@ -907,6 +910,7 @@ COMPONENTS: tuple[tuple[str, str, str, str, str, tuple[str, ...], bool], ...] = 
     ("dns-via-exit", "Зарубежный DNS через резолвер EXIT", "m", "dns_via_exit", "", ("entry", "exit"), True),
     ("exit-warp", "Выход через Cloudflare WARP", "m", "exit_warp", "", ("entry", "exit"), True),
     ("ru-proxy", "Российский SOCKS5-прокси", "m", "proxy_configured", "", ("entry",), True),
+    ("soax-auto", "Автонастройка SOAX", "f", "soax_auto", "proxy", ("entry",), True),
     ("telegram", "Уведомления в Telegram", "p", "telegram", "", ("entry", "exit", "front"), True),
     ("front", "Резервный вход VLESS через FRONT", "m", "front_present", "", ("entry",), False),
     ("front-site", "Сайт в корне FRONT", "m", "front_site", "front", ("entry", "front"), True),
@@ -925,6 +929,8 @@ def component_state(flag: str, fact: str, needs: str) -> tuple[bool, str]:
         return False, "сначала нужен резервный EXIT"
     if needs == "front" and not CONFIG["front_present"]:
         return False, "сначала нужен FRONT"
+    if needs == "proxy" and not CONFIG["proxy_configured"]:
+        return False, "сначала нужен российский прокси"
     if flag == "cold-standby":
         if "userspace" in CONFIG["transit_engine"]:
             return False, "работает только с kernel-движком туннеля ENTRY–EXIT"
@@ -1072,6 +1078,7 @@ def command_catalogue() -> list[tuple[str, list[tuple[str, str]]]]:
     fallback = CONFIG["fallback_transport"]
     warp = CONFIG["exit_warp"]
     reverse = CONFIG["reverse_probe"]
+    soax = proxy and CONFIG["soax_auto"]
     sections: list[tuple[str, list[tuple[str, str, bool]]]] = [
         ("СОСТОЯНИЕ И ПРОВЕРКА", [
             ("kalimera", "сводный экран: серверы, пути, защита и итог самодиагностики", True),
@@ -1145,10 +1152,20 @@ def command_catalogue() -> list[tuple[str, list[tuple[str, str]]]]:
         ]),
         ("RU-ПРОКСИ И МАРШРУТИЗАЦИЯ", [
             ("ru-proxy status|on|off", "состояние и переключение SOCKS5/fail-open", proxy),
+            ("ru-proxy traffic [--hosts] [--top N]", "трафик через RU-прокси по доменам с запуска сборщика", proxy),
             ("ru-proxy-set", "замена SOCKS5 с проверкой и автоматическим откатом", proxy),
             ("ru-direct-ports list", "TCP-порты RU, обходящие SOCKS5", proxy),
             ("proxy-domain list|add|delete", "домены, которые идут через RU-прокси", proxy),
             ("proxy-address list|add|delete", "адреса и сети, которые идут через RU-прокси", proxy),
+            ("proxy-trackers list", "домены трекеров и проверок адреса и в каком они списке", proxy),
+            ("proxy-trackers apply [--banks] [--heavy]", "направить их через RU-прокси; с --dry-run только показать", proxy),
+            ("proxy-trackers remove [--banks] [--heavy]", "убрать домены этого списка из proxy-domain", proxy),
+        ]),
+        ("АВТОНАСТРОЙКА SOAX", [
+            ("soax-auto status", "уровень настройки, адрес выхода SOAX, последняя смена и её причина", soax),
+            ("soax-auto run", "одна проверка и подстройка сейчас", soax),
+            ("soax-auto rotate", "новый адрес SOAX на том же уровне", soax),
+            ("soax-auto locations [--region КОД]", "регионы SOAX; с --region - города, с --city КОД - операторы", soax),
         ]),
         ("ОБНОВЛЕНИЯ", [
             ("kalimera-updates", "проверить и показать обновления ядра и компонентов", True),
@@ -1176,6 +1193,7 @@ def command_catalogue() -> list[tuple[str, list[tuple[str, str]]]]:
             ("--enable-dns-via-exit | --disable-…", "зарубежный DNS через резолвер EXIT", entry),
             ("--enable-exit-warp | --disable-…", "выход EXIT в интернет через Cloudflare WARP", entry),
             ("--enable-ru-proxy | --disable-…", "российский SOCKS5-прокси", entry),
+            ("--enable-soax-auto | --disable-…", "автонастройка SOAX: город и оператор с запасными уровнями", proxy),
             ("--enable-telegram | --disable-…", "уведомления и сводка в Telegram", entry),
             ("ФЛАГ ФЛАГ ...", "флаги --enable-… и --disable-… можно указывать по нескольку в одном запуске", entry),
             ("kalimera", "что включено сейчас: раздел «КОМПОНЕНТЫ» сводного экрана, названия те же", entry),

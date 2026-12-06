@@ -388,10 +388,15 @@ sensitive_modes_ok() {
 /etc/awg-telegram-monitor.env
 /etc/sing-box/config.json
 /etc/sing-box/front-backend.json
+{{ sing_box_clash_api_secret_path | default('/etc/sing-box/clash-api.secret') }}
 {% if transit_tls_enabled | default(false) | bool %}
 {{ transit_tls_server_config_path | default('/etc/sing-box/transit-server.json') }}
 {{ transit_tls_config_dir | default('/etc/sing-box') }}/transit-primary.json
 {{ transit_tls_config_dir | default('/etc/sing-box') }}/transit-standby.json
+{% endif %}
+{% if awg_node_role == 'entry' %}
+{{ entry_soax_auto_key_path | default((entry_soax_auto_secret_dir | default('/etc/kalimera-soax')) ~ '/api-key') }}
+{{ entry_soax_auto_password_path | default((entry_soax_auto_secret_dir | default('/etc/kalimera-soax')) ~ '/session-password') }}
 {% endif %}
 {% if awg_node_role == 'exit' %}
 {{ exit_warp_account_path | default('/etc/kalimera-warp/account.toml') }}
