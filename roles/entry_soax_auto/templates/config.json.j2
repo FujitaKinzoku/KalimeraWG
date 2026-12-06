@@ -1,0 +1,40 @@
+{#
+  Настройки soax-auto на ENTRY. Секретов здесь нет: ключ API и пароль пакета
+  для входа в сессию лежат отдельно, в файлах только для root (key_path,
+  password_path). Шлюз сессии (session_server, session_port) - тот же, что
+  подставит шаблон sing-box: программа проверяет вход ровно с ним. Города -
+  коды или {code, isps}: операторы этого города.
+#}
+{{ {
+  'api_base': entry_soax_auto_api_base,
+  'package_id': entry_soax_auto_package_id | string | trim,
+  'key_path': entry_soax_auto_key_path,
+  'password_path': entry_soax_auto_password_path,
+  'session_name': entry_soax_auto_session_name | string | trim,
+  'session_server': entry_soax_auto_proxy_server | string,
+  'session_port': entry_soax_auto_proxy_port | int,
+  'placement_region': entry_soax_auto_placement_region,
+  'country': entry_soax_auto_country | string | lower,
+  'network': entry_soax_auto_network,
+  'region': entry_soax_auto_region | default('', true) | string,
+  'cities': entry_soax_auto_cities | default([], true) | list,
+  'isps': entry_soax_auto_isps | default([], true) | map('string') | list,
+  'labels': entry_soax_auto_labels | default({}, true),
+  'interval': entry_soax_auto_interval | int,
+  'upgrade_after': entry_soax_auto_upgrade_after | int,
+  'settle_seconds': entry_soax_auto_settle_seconds | int,
+  'watch_failures': entry_soax_auto_watch_failures | int,
+  'rotate_cooldown': entry_soax_auto_rotate_cooldown | int,
+  'max_api_calls': entry_soax_auto_max_api_calls | int,
+  'analytics_interval': entry_soax_auto_analytics_interval | int,
+  'state_dir': entry_soax_auto_state_dir,
+  'data_dir': entry_soax_auto_data_dir,
+  'watch_state_dir': entry_ru_proxy_watch_state_dir | default('/run/awg-ru-proxy-watch'),
+  'manual_off_flag': entry_ru_proxy_manual_disabled_flag | default('/var/lib/awg-routing/ru-proxy.manual-off'),
+  'timer_name': entry_soax_auto_timer_name,
+  'singbox_config': sing_box_config_path | default('/etc/sing-box/config.json'),
+  'singbox_service': sing_box_service_name | default('sing-box.service'),
+  'proxy_interface': entry_ru_proxy_interface | default('sb-ru'),
+  'secrets_unit': (runtime_secrets_service_name | default('kalimera-secrets-unlock.service'))
+    if (runtime_secrets_enabled | default(false) | bool) else ''
+} | to_nice_json(ensure_ascii=False) }}

@@ -12,6 +12,8 @@ expected_ip={{ entry_ru_proxy_expected_ip | default('') | quote }}
 proxy_if={{ entry_ru_proxy_interface | quote }}
 connect_timeout={{ entry_ru_proxy_connect_timeout }}
 max_probe_time={{ entry_ru_proxy_max_probe_time }}
+stats_program={{ entry_proxy_stats_script_path | default('/usr/local/sbin/kalimera-proxy-stats') | quote }}
+usage='Использование: ru-proxy {on|off|status|traffic [--hosts] [--top N]}'
 
 probe_proxy() {
     local probe_ip url connect="$connect_timeout" limit="$max_probe_time"
@@ -44,7 +46,7 @@ reset_watchdog_counters() {
 
 case "${1:-status}" in
   status)
-    [[ $# -le 1 ]] || { echo 'Использование: ru-proxy {on|off|status}' >&2; exit 2; }
+    [[ $# -le 1 ]] || { echo "$usage" >&2; exit 2; }
     printf 'sing-box: %s\n' "$(systemctl is-active sing-box.service 2>/dev/null || true)"
     printf 'watchdog: %s\n' "$(systemctl is-active {{ entry_ru_proxy_watch_timer_name | quote }} 2>/dev/null || true)"
 {% if not entry_ru_proxy_enabled | bool %}
@@ -73,7 +75,7 @@ case "${1:-status}" in
 {% endif %}
     ;;
   off)
-    [[ $# -eq 1 ]] || { echo 'Использование: ru-proxy {on|off|status}' >&2; exit 2; }
+    [[ $# -eq 1 ]] || { echo "$usage" >&2; exit 2; }
 {% if not entry_ru_proxy_enabled | bool %}
     # Прокси не выбран при установке: выключать нечего, и сообщение о смене
     # маршрута было бы неправдой.
@@ -101,7 +103,7 @@ case "${1:-status}" in
 {% endif %}
     ;;
   on)
-    [[ $# -eq 1 ]] || { echo 'Использование: ru-proxy {on|off|status}' >&2; exit 2; }
+    [[ $# -eq 1 ]] || { echo "$usage" >&2; exit 2; }
 {% if entry_ru_proxy_enabled | bool %}
     probe_arguments=()
     for url in "${probe_urls[@]}"; do
@@ -135,6 +137,44 @@ case "${1:-status}" in
     echo 'Учётные данные или конфигурация прокси не были выбраны во время deploy.' >&2; exit 1
 {% endif %}
     ;;
-  --help|-h) [[ $# -eq 1 ]] || { echo 'Использование: ru-proxy {on|off|status}' >&2; exit 2; }; echo 'Использование: ru-proxy {on|off|status}' ;;
-  *) echo 'Использование: ru-proxy {on|off|status}' >&2; exit 2 ;;
+  traffic)
+    # Трафик через RU-прокси по доменам с запуска сборщика (docs/proxy-traffic.md).
+    # Считает служба kalimera-proxy-stats; здесь только проверка аргументов и вывод.
+    shift
+    traffic_arguments=()
+    hosts_given=false
+    top_given=false
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --hosts)
+                [[ "$hosts_given" == false ]] || { echo "$usage" >&2; exit 2; }
+                hosts_given=true
+                traffic_arguments+=(--hosts)
+                ;;
+            --top)
+                [[ "$top_given" == false && $# -ge 2 && "$2" =~ ^[0-9]{1,5}$ ]] || {
+                    echo 'ru-proxy traffic --top N: N - целое число от 0; 0 - показать все.' >&2
+                    exit 2
+                }
+                top_given=true
+                traffic_arguments+=(--top "$2")
+                shift
+                ;;
+            *) echo "$usage" >&2; exit 2 ;;
+        esac
+        shift
+    done
+{% if not entry_ru_proxy_enabled | bool %}
+    echo 'RU-прокси не настроен: через него ничего не идёт, статистики нет.'
+    exit 1
+{% else %}
+    if [[ ! -x "$stats_program" ]]; then
+        echo 'Сборщик статистики RU-прокси не установлен. Установить: на ENTRY kalimera-deploy --resume' >&2
+        exit 1
+    fi
+    exec "$stats_program" show "${traffic_arguments[@]}"
+{% endif %}
+    ;;
+  --help|-h) [[ $# -eq 1 ]] || { echo "$usage" >&2; exit 2; }; echo "$usage" ;;
+  *) echo "$usage" >&2; exit 2 ;;
 esac

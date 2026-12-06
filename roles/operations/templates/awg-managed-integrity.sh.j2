@@ -82,6 +82,11 @@ managed_files() {
 /usr/local/sbin/cascade-check
 /etc/systemd/system/awg-entry-routing.service
 /etc/systemd/system/awg-local-peer-apply.service
+{% if entry_ru_proxy_enabled | default(false) | bool %}
+{{ entry_proxy_stats_script_path | default('/usr/local/sbin/kalimera-proxy-stats') }}
+{{ entry_proxy_stats_config_dir | default('/etc/kalimera-proxy-stats') }}/config.json
+/etc/systemd/system/{{ entry_proxy_stats_service_name | default('kalimera-proxy-stats.service') }}
+{% endif %}
 {% if front_backend_enabled | default(false) | bool %}
 /etc/systemd/system/{{ front_backend_service_name | default('kalimera-front-backend.service') }}
 {{ front_backend_config_path | default('/etc/sing-box/front-backend.json') }}
@@ -115,6 +120,14 @@ managed_files() {
 {{ exit_reverse_probe_config_dir | default('/etc/kalimera-reverse-probe') }}/config.json
 /etc/systemd/system/{{ exit_reverse_probe_service_name | default('kalimera-reverse-probe.service') }}
 /etc/systemd/system/{{ exit_reverse_probe_timer_name | default('kalimera-reverse-probe.timer') }}
+{% endif %}
+{# Ключ API SOAX сюда не входит: он меняется при --enable-soax-auto, а его
+   права проверяет server-audit. #}
+{% if awg_node_role == 'entry' and (entry_soax_auto_enabled | default(false) | bool) and (entry_ru_proxy_enabled | default(false) | bool) %}
+{{ entry_soax_auto_script_path | default('/usr/local/sbin/kalimera-soax-auto') }}
+{{ entry_soax_auto_config_dir | default('/etc/kalimera-soax-auto') }}/config.json
+/etc/systemd/system/{{ entry_soax_auto_service_name | default('kalimera-soax-auto.service') }}
+/etc/systemd/system/{{ entry_soax_auto_timer_name | default('kalimera-soax-auto.timer') }}
 {% endif %}
 {% if awg3_transit_enabled | default(false) | bool %}
 {{ awg3_transit_setup_path }}

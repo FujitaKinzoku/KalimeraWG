@@ -49,6 +49,9 @@ usage() {
 
   --merge    добавить недостающие значения, сохранив существующие (по умолчанию)
   --replace  заменить доменные списки и прямые RU-порты готовым профилем
+
+Список proxy-domain профиль не меняет ни в одном режиме: домен, который стоит в
+нём сам или через родительский домен, пропускается с сообщением.
 EOF
 }
 
@@ -101,13 +104,39 @@ contains_value() {
     return 1
 }
 
+# Запись proxy-domain, которая действует на домен: он сам или его родитель.
+# Печатает её или ничего. Снимок взят до изменений, а сам профиль proxy-domain не
+# меняет.
+proxy_domain_entry() {
+    local candidate=$1
+    while [[ $candidate == *.* ]]; do
+        if grep -Fxq -- "$candidate" "$snapshot_dir/proxy-domain"; then
+            printf '%s' "$candidate"
+            return 0
+        fi
+        candidate=${candidate#*.}
+    done
+    return 0
+}
+
 add_missing_values() {
     local command_name=$1
     shift
-    local value
+    local value proxied
 
     for value in "$@"; do
-        if contains_value "$command_name" "$value"; then
+        # Домен, который владелец направил через RU-прокси (сам или через
+        # родителя, например командой proxy-trackers apply), профиль не трогает:
+        # add перенёс бы его из proxy-domain, а более точная запись в другом
+        # списке действовала бы вместо правила родителя.
+        proxied="$(proxy_domain_entry "$value")"
+        if [[ -n $proxied && $proxied == "$value" ]]; then
+            printf 'Пропущено: %s → %s: домен в proxy-domain, профиль его оттуда не забирает. Перенести вручную: %s add %s\n' \
+                "$value" "$command_name" "$command_name" "$value"
+        elif [[ -n $proxied ]]; then
+            printf 'Пропущено: %s → %s: %s в proxy-domain, а более точная запись увела бы домен мимо прокси. Добавить вручную: %s add %s\n' \
+                "$value" "$command_name" "$proxied" "$command_name" "$value"
+        elif contains_value "$command_name" "$value"; then
             printf 'Уже настроено: %s → %s\n' "$value" "$command_name"
         else
             "$command_name" add "$value" --defer || return

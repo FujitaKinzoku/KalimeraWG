@@ -615,3 +615,34 @@
     - not awg_telegram_monitor_enabled | bool
     - runtime_secrets_enabled | default(false) | bool
   no_log: true
+
+# --- Домены трекеров и проверок адреса: команда proxy-trackers ---
+# Команда ставится на каждый ENTRY, как ru-proxy: без включённого RU-прокси она
+# показывает список и отказывает в apply понятным сообщением, а не пропадает.
+# Сам список - файл выпуска, из интернета он не загружается.
+- name: "Каталог списка доменов трекеров"
+  ansible.builtin.file:
+    path: "{{ (awg_proxy_trackers_data_path | default('/etc/kalimera/proxy-trackers.txt')) | dirname }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+  when: awg_node_role == 'entry'
+
+- name: "Установка списка доменов трекеров"
+  ansible.builtin.copy:
+    src: proxy-trackers.txt
+    dest: "{{ awg_proxy_trackers_data_path | default('/etc/kalimera/proxy-trackers.txt') }}"
+    owner: root
+    group: root
+    mode: "0644"
+  when: awg_node_role == 'entry'
+
+- name: "Установка команды proxy-trackers"
+  ansible.builtin.template:
+    src: proxy-trackers.sh.j2
+    dest: /usr/local/sbin/proxy-trackers
+    owner: root
+    group: root
+    mode: "0750"
+  when: awg_node_role == 'entry'

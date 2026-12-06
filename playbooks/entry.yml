@@ -36,6 +36,10 @@
       when: awg_adoption_mode == 'apply'
     - role: awg3_mobile
       when: awg_adoption_mode == 'apply'
+    # До sing_box: сессия SOAX создаётся раньше, чем sing-box начнёт
+    # подключаться под её именем (docs/soax-auto.md).
+    - role: entry_soax_auto
+      when: awg_adoption_mode == 'apply'
     - role: sing_box
       when: awg_adoption_mode == 'apply'
     - role: entry_routing

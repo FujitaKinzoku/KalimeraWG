@@ -10,6 +10,7 @@ import binascii
 import contextlib
 import getpass
 import hashlib
+import importlib.util
 import io
 import ipaddress
 import json
@@ -1362,6 +1363,653 @@ def enable_exit_warp(production: Path) -> bool:
         print("Выход через WARP оставлен выключенным.")
         raise SystemExit(0)
     return set_exit_warp(production, True)
+
+
+# Автонастройка сессии SOAX (roles/entry_soax_auto, docs/soax-auto.md). С API
+# SOAX установщик работает тем же клиентом, что программа soax-auto на ENTRY:
+# она загружается из каталога роли.
+SOAX_AUTO_KEY = "entry_soax_auto_enabled"
+SOAX_AUTO_VAULT_KEY = "vault_soax_api_key"
+# Пароль пакета для входа в постоянную сессию: отдельно от пароля прежнего
+# входа RU-прокси (vault_proxy_password), который автонастройка не трогает.
+SOAX_AUTO_PASSWORD_KEY = "vault_soax_auto_password"
+SOAX_AUTO_PROGRAM = (
+    Path(__file__).resolve().parents[2] / "roles" / "entry_soax_auto" / "files" / "kalimera-soax-auto.py"
+)
+SOAX_API_BASE = "https://api.platform.soax.com/v1"
+SOAX_KEY_RE = re.compile(r"^s_live_[A-Za-z0-9_-]{8,200}$")
+SOAX_NETWORKS = (
+    ("mobile", "мобильные операторы"),
+    ("wifi", "домашние подключения"),
+    ("any", "любые сети"),
+)
+SOAX_AUTO_NOTICE = [
+    "У SOAX создаётся одна постоянная сессия с выбранными регионом, городом и",
+    "оператором; sing-box подключается к ней под именем stateful-<имя> с паролем",
+    "пакета. Адрес выхода не меняется, пока узел SOAX работает.",
+    "Когда проход через прокси перестаёт работать, программа soax-auto на ENTRY",
+    "просит новый адрес, затем по шагам расширяет правила: другой оператор, другой",
+    "город, любой город региона, любой адрес в стране. Через несколько часов",
+    "исправной работы она пробует вернуться к первому уровню.",
+    "Нужен ключ API SOAX с правами proxy:packages:read и proxy:packages:write",
+    "(proxy:analytics:read - для трафика за сегодня, не обязательно); лучше -",
+    "ограниченный одним пакетом. Ключ хранится в Vault, на ENTRY - в защищённом",
+    "файле только для root. Описание: docs/soax-auto.md.",
+]
+SOAX_REQUIRED_SCOPES = ("proxy:packages:read", "proxy:packages:write")
+SOAX_OPTIONAL_SCOPE = "proxy:analytics:read"
+SOAX_SESSION_NAME_RE = re.compile(r"^[a-z0-9]{1,16}$")
+SOAX_SESSION_ALPHABET = "abcdefghijklmnopqrstuvwxyz0123456789"
+# Файл с именем сессии, которое роль entry_soax_auto создаёт на самом ENTRY,
+# когда в inventory имени нет (entry_soax_auto_session_name_path).
+SOAX_SESSION_NAME_FILE = Path("/var/lib/kalimera-soax-auto-session-name")
+# Локальное переопределение ru-proxy-set на ENTRY (sing_box_runtime_override_path).
+RU_PROXY_OVERRIDE_FILE = Path("/etc/awg/ru-proxy-override.json")
+_SOAX_MODULE = None
+
+
+def soax_program():
+    """Программа soax-auto как модуль: её клиент API и цепочка уровней."""
+    global _SOAX_MODULE
+    if _SOAX_MODULE is None:
+        spec = importlib.util.spec_from_file_location("kalimera_soax_auto", SOAX_AUTO_PROGRAM)
+        if spec is None or spec.loader is None:
+            fail(f"Не найдена программа soax-auto: {SOAX_AUTO_PROGRAM}")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        _SOAX_MODULE = module
+    return _SOAX_MODULE
+
+
+def soax_api_client(key: str, package_id: str = ""):
+    """Клиент API SOAX. Ключ уходит только в заголовке запроса."""
+    return soax_program().SoaxApi(SOAX_API_BASE, key, package_id, max_calls=200)
+
+
+def soax_location_line(number: int, item: dict) -> str:
+    volume = item.get("volume_level")
+    tail = f" · объём {volume}" if volume not in (None, "") else ""
+    return f"  {number:>3} · {item.get('name', '')} ({item.get('code', '')}){tail}"
+
+
+def soax_pick_one(title: str, items: list[dict], current: str = "") -> dict | None:
+    """Выбрать один пункт списка мест SOAX; Enter - любой."""
+    print()
+    print(styled(title, "cyan"))
+    for number, item in enumerate(items, start=1):
+        print(soax_location_line(number, item))
+    codes = [str(item.get("code", "")) for item in items]
+    default = str(codes.index(current) + 1) if current in codes else ""
+    while True:
+        answer = prompt("Номер; 0 или Enter - любой", default or None)
+        if answer in ("", "0"):
+            return None
+        if answer.isdigit() and 1 <= int(answer) <= len(items):
+            return items[int(answer) - 1]
+        print(f"Введите номер от 1 до {len(items)} или 0.")
+
+
+def soax_pick_many(title: str, items: list[dict], current: list[str]) -> list[dict]:
+    """Выбрать несколько пунктов в порядке предпочтения; Enter - любой."""
+    print()
+    print(styled(title, "cyan"))
+    for number, item in enumerate(items, start=1):
+        print(soax_location_line(number, item))
+    codes = [str(item.get("code", "")) for item in items]
+    default = " ".join(str(codes.index(code) + 1) for code in current if code in codes)
+    while True:
+        answer = prompt(
+            "Номера в порядке предпочтения через пробел или запятую; 0 или Enter - любой",
+            default or None,
+        )
+        if answer in ("", "0"):
+            return []
+        words = [word for word in re.split(r"[\s,;]+", answer) if word]
+        if words and all(word.isdigit() and 1 <= int(word) <= len(items) for word in words):
+            chosen: list[dict] = []
+            for word in words:
+                item = items[int(word) - 1]
+                if item not in chosen:
+                    chosen.append(item)
+            return chosen
+        print(f"Введите номера от 1 до {len(items)} через пробел или 0.")
+
+
+def soax_choose_package(packages: list[dict], current: str) -> dict:
+    """Пакет SOAX: единственный берётся сам, из нескольких выбирает владелец."""
+    if len(packages) == 1:
+        package = packages[0]
+        print(f"Пакет SOAX: {package.get('name') or package.get('id')} ({package.get('status', '')}).")
+        return package
+    print()
+    print(styled("Пакеты SOAX, доступные ключу", "cyan"))
+    for number, package in enumerate(packages, start=1):
+        types = ", ".join(str(kind) for kind in package.get("types") or [])
+        print(f"  {number:>3} · {package.get('name') or 'без названия'} · {package.get('status', '')}"
+              + (f" · {types}" if types else ""))
+    ids = [str(package.get("id", "")) for package in packages]
+    default = str(ids.index(current) + 1) if current in ids else None
+    while True:
+        answer = prompt("Номер пакета", default)
+        if answer.isdigit() and 1 <= int(answer) <= len(packages):
+            return packages[int(answer) - 1]
+        print(f"Введите номер от 1 до {len(packages)}.")
+
+
+def soax_key_scopes(info: object) -> list[str] | None:
+    """Права ключа из ответа GET /v1/api-keys/me; None - определить нельзя.
+
+    По документации scopes - список строк. Принимается и строка через пробел
+    или запятую, и список объектов с именем права (name, scope). Всё прочее -
+    отсутствие поля, другой тип, объект без имени - значит, что права
+    неизвестны: тогда установщик отказывает, а не гадает.
+    """
+    scopes = info.get("scopes") if isinstance(info, dict) else None
+    if isinstance(scopes, str):
+        return [word for word in re.split(r"[\s,]+", scopes) if word]
+    if not isinstance(scopes, list):
+        return None
+    result: list[str] = []
+    for item in scopes:
+        if isinstance(item, dict):
+            item = item.get("name", item.get("scope"))
+        if not isinstance(item, str) or not item.strip():
+            return None
+        result.append(item.strip())
+    return result
+
+
+def soax_check_key(info: dict) -> None:
+    """Права ключа: без чтения и записи пакетов автонастройка не работает."""
+    scopes = soax_key_scopes(info)
+    if scopes is None:
+        fail(
+            "API SOAX не сообщил права ключа: в ответе GET /v1/api-keys/me нет списка scopes "
+            "или он в незнакомом виде. Без прав proxy:packages:read и proxy:packages:write "
+            "программа не создаст сессию, а проверить их нельзя, поэтому автонастройка не "
+            "включена. Проверьте права ключа в кабинете SOAX (Settings → API keys) и "
+            "повторите: kalimera-deploy --resume --enable-soax-auto"
+        )
+    missing = [scope for scope in SOAX_REQUIRED_SCOPES if scope not in scopes]
+    if missing:
+        fail(
+            "У ключа API SOAX нет прав " + ", ".join(missing) + ": без них программа не "
+            "создаст и не изменит сессию, а sing-box остался бы без неё. Создайте ключ с "
+            "правами proxy:packages:read и proxy:packages:write (кабинет SOAX, Settings → "
+            "API keys) и повторите: kalimera-deploy --resume --enable-soax-auto"
+        )
+    if SOAX_OPTIONAL_SCOPE not in scopes:
+        print(
+            "У ключа нет права proxy:analytics:read: автонастройка работает, но трафик за "
+            "сегодня soax-auto status не покажет."
+        )
+
+
+def soax_check_package(client, info: dict, package: dict, api_error) -> None:
+    """Ключ должен доставать до выбранного пакета: список пакетов этого не обещает."""
+    package_id = str(package.get("id"))
+    allowed = info.get("package_ids")
+    if isinstance(allowed, list) and package_id not in [str(item) for item in allowed]:
+        fail(
+            f"Ключ API SOAX ограничен другими пакетами, а не «{package.get('name') or package_id}». "
+            "Разрешите ключу этот пакет в кабинете SOAX или выберите другой пакет"
+        )
+    try:
+        details = client.package(package_id)
+    except api_error as error:
+        fail(f"Ключ API SOAX не открывает пакет «{package.get('name') or package_id}»: {error}")
+    status = str(details.get("status") or package.get("status") or "")
+    if status and status != "active":
+        print(
+            f"Пакет SOAX сейчас в состоянии {status}: сессия заработает, когда пакет станет "
+            "активным. До этого sing-box остаётся на прежнем имени пользователя RU-прокси."
+        )
+    package["password"] = details.get("password")
+
+
+def soax_entry_session_name(production: Path, entry_vars: dict) -> str:
+    """Имя сессии, которое роль уже создала на самом ENTRY (inventory без имени).
+
+    Файл только для root лежит на ENTRY; прочитать его можно, только когда
+    установщик работает на самом ENTRY (обычная схема, kalimera-deploy от
+    root). Иначе или если файл не читается - пустая строка.
+    """
+    hosts_path = production / "hosts.yml"
+    try:
+        hosts = yaml.safe_load(hosts_path.read_text(encoding="utf-8")) if hosts_path.is_file() else None
+    except (OSError, yaml.YAMLError, UnicodeDecodeError):
+        hosts = None
+    if not isinstance(hosts, dict) or not controller_runs_on_entry(hosts):
+        return ""
+    path = Path(str(entry_vars.get("entry_soax_auto_session_name_path") or SOAX_SESSION_NAME_FILE))
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeDecodeError):
+        return ""
+    name = lines[0].strip() if lines else ""
+    return name if SOAX_SESSION_NAME_RE.fullmatch(name) else ""
+
+
+def soax_session_name(client, current: str, api_error, on_entry: str = "") -> str:
+    """Имя сессии: прежнее из inventory, имя с ENTRY или новое случайное, свободное в пакете.
+
+    on_entry - имя, которое роль уже создала на самом ENTRY (inventory был
+    собран вручную): оно и берётся, иначе прежняя сессия осталась бы у SOAX
+    без хозяина и занимала бы место в пакете. Имя из имени узла у всех
+    каскадов совпало бы (ENTRY везде entry-managed), а одну сессию делить
+    нельзя: каскады мешали бы друг другу.
+    """
+    if SOAX_SESSION_NAME_RE.fullmatch(current):
+        return current
+    if SOAX_SESSION_NAME_RE.fullmatch(on_entry):
+        print(f"Имя сессии SOAX взято с ENTRY: {on_entry} (его создал прежний deploy).")
+        return on_entry
+    for _attempt in range(5):
+        name = "kw" + "".join(secrets.choice(SOAX_SESSION_ALPHABET) for _ in range(10))
+        try:
+            if client.find_session(name) is None:
+                return name
+        except api_error as error:
+            fail(f"Список сессий SOAX не получен: {error}")
+    fail("Не удалось подобрать свободное имя сессии SOAX; повторите команду")
+    return ""
+
+
+def soax_password_ok(value: str) -> bool:
+    """Пароль пакета для входа SOCKS5: одна строка без пробелов, до 255 байт (RFC 1929)."""
+    return bool(value) and len(value.encode("utf-8")) <= 255 and not any(
+        char.isspace() or ord(char) < 32 for char in value
+    )
+
+
+def soax_host(server: object) -> bool:
+    """Узел SOAX: soax.com или его поддомен (proxy.soax.com)."""
+    host = str(server or "").strip().lower().rstrip(".")
+    return host == "soax.com" or host.endswith(".soax.com")
+
+
+def ru_proxy_override_state(production: Path, entry_vars: dict) -> str:
+    """Локальное переопределение ru-proxy-set на ENTRY: soax, other или none; "" - не узнать.
+
+    Переопределение выше Vault: пока оно есть, прежним входом RU-прокси служит
+    оно. Файл только для root лежит на ENTRY; прочитать его можно, только когда
+    установщик работает на самом ENTRY. Пароль из файла не берётся.
+    """
+    hosts_path = production / "hosts.yml"
+    try:
+        hosts = yaml.safe_load(hosts_path.read_text(encoding="utf-8")) if hosts_path.is_file() else None
+    except (OSError, yaml.YAMLError, UnicodeDecodeError):
+        hosts = None
+    if not isinstance(hosts, dict) or not controller_runs_on_entry(hosts):
+        return ""
+    path = Path(str(entry_vars.get("sing_box_runtime_override_path") or RU_PROXY_OVERRIDE_FILE))
+    try:
+        document = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return "none"
+    except (OSError, UnicodeDecodeError, ValueError):
+        return ""
+    server = document.get("server") if isinstance(document, dict) else None
+    return "soax" if soax_host(server) else "other"
+
+
+SOAX_OVERRIDE_NOTICE = (
+    "На ENTRY задано локальное переопределение ru-proxy-set со шлюзом SOAX: прежним входом "
+    "RU-прокси служит оно, а не Vault, и запись в Vault его не меняет. Если в нём старый пароль "
+    "пакета, задайте нынешний: ru-proxy-set (sing-box при этом остаётся в сессии) - или удалите "
+    "переопределение: ru-proxy-set reset."
+)
+SOAX_OVERRIDE_MAYBE = (
+    " Если на ENTRY задано локальное переопределение ru-proxy-set, прежним входом служит оно (оно "
+    "выше Vault), и запись в Vault его не меняет: исправить его - ru-proxy-set, удалить - "
+    "ru-proxy-set reset."
+)
+
+
+def soax_legacy_password_update(
+    new_password: str, vault: dict, entry_vars: dict, package_id: str, override: str = ""
+) -> dict:
+    """Предложить тот же пароль пакета и прежнему входу RU-прокси (vault_proxy_password).
+
+    Прежний вход - запасной: на него sing-box возвращается при выключении
+    автонастройки, а deploy ставит его вместо сессии, только если он прошёл
+    проверку. С паролем, который SOAX уже сменил, запасного входа нет. Пароль
+    меняется только с согласия владельца и только если ясно, что это тот же
+    пакет: шлюз soax.com и имя с правилами этого пакета (package-<id>-...) или
+    прежний пароль совпадал с прежним паролем для сессии. Иначе не трогается.
+
+    override - ru_proxy_override_state: переопределение ru-proxy-set выше Vault,
+    и запись в Vault его не исправит. Со шлюзом SOAX - об этом говорится всегда;
+    не узнать ("") - вместе с предложением.
+    """
+    if new_password and override == "soax":
+        print(SOAX_OVERRIDE_NOTICE)
+    maybe = SOAX_OVERRIDE_MAYBE if override == "" else ""
+    legacy_password = str(vault.get("vault_proxy_password") or "")
+    username = str(vault.get("vault_proxy_username") or "")
+    if not username or not new_password or legacy_password == new_password:
+        return {}
+    if not soax_host(entry_vars.get("entry_proxy_server")):
+        return {}
+    saved = str(vault.get(SOAX_AUTO_PASSWORD_KEY) or "")
+    prefix = f"package-{package_id}".lower()
+    lowered = username.lower()
+    same_package = lowered == prefix or lowered.startswith(prefix + "-") or (
+        bool(saved) and legacy_password == saved
+    )
+    if not same_package:
+        print(
+            "Пароль прежнего входа RU-прокси (vault_proxy_password) не совпадает с паролем "
+            "пакета, но установщик не может определить, тот же ли это пакет SOAX: пароль "
+            "прежнего входа не изменён. На него sing-box вернётся при --disable-soax-auto; "
+            "deploy проверит его перед этим. Задать его: kalimera-deploy --resume --enable-ru-proxy"
+        )
+        return {}
+    print(
+        "Прежний вход RU-прокси - тот же пакет SOAX, а пароль у него в Vault прежний: SOAX "
+        "принимает только нынешний пароль пакета. Прежний вход - запасной: на него sing-box "
+        "вернётся при --disable-soax-auto." + maybe
+    )
+    if prompt_bool("Записать нынешний пароль пакета и для прежнего входа RU-прокси", True):
+        return {"vault_proxy_password": new_password}
+    print(
+        "Пароль прежнего входа не изменён. Если SOAX его не примет, deploy оставит sing-box "
+        "на сессии, а --disable-soax-auto откажет, пока пароль не исправлен."
+    )
+    return {}
+
+
+def soax_session_password(from_api: object, vault: dict, proxy_server: str = "") -> str:
+    """Пароль пакета для входа в постоянную сессию (vault_soax_auto_password).
+
+    Пароль прежнего входа RU-прокси (vault_proxy_password) не меняется: по нему
+    sing-box работает, пока сессия не подтверждена, и после выключения. Если
+    API вернул пароль пакета, берётся он; отличие от сохранённого владелец
+    подтверждает, а отказ останавливает включение: с прежним паролем SOAX не
+    примет вход. Без пароля в ответе API пароль спрашивается скрытым вводом.
+    Вход с ним проверит deploy, прежде чем sing-box перейдёт на сессию.
+    Пароль прежнего входа RU-прокси предлагается по Enter, только если и
+    прежний вход идёт к SOAX (proxy_server - узел soax.com): пароль другого
+    поставщика не должен уйти шлюзу SOAX.
+    """
+    saved = str(vault.get(SOAX_AUTO_PASSWORD_KEY) or "")
+    if isinstance(from_api, str) and from_api:
+        if not soax_password_ok(from_api):
+            fail(
+                "SOAX вернул пароль пакета, который нельзя использовать для входа SOCKS5 "
+                "(пробелы или длиннее 255 байт). Смените пароль пакета в кабинете SOAX и "
+                "повторите: kalimera-deploy --resume --enable-soax-auto"
+            )
+        if saved and saved != from_api:
+            print(
+                "Пароль пакета в SOAX не совпадает с паролем для сессии, сохранённым в Vault "
+                "(его, вероятно, сменили в кабинете SOAX). Сессия SOAX принимает только "
+                "нынешний пароль пакета."
+            )
+            if not prompt_bool("Записать в Vault нынешний пароль пакета", True):
+                fail(
+                    "Автонастройка SOAX не включена: с прежним паролем SOAX не примет вход в "
+                    "сессию. Inventory и Vault не изменены."
+                )
+        elif not saved:
+            print(
+                "Пароль пакета для входа в сессию записывается в Vault отдельно "
+                f"({SOAX_AUTO_PASSWORD_KEY}); пароль RU-прокси не меняется."
+            )
+        return from_api
+    print(
+        "API SOAX не вернул пароль пакета. Он есть в кабинете SOAX: пакет → Access; "
+        "тот же пароль подходит и для входа с правилами в имени пользователя."
+    )
+    legacy = str(vault.get("vault_proxy_password") or "") if soax_host(proxy_server) else ""
+    default = saved or legacy
+    hint = (
+        "; Enter - сохранённый пароль для сессии" if saved
+        else "; Enter - пароль RU-прокси из Vault" if legacy else ""
+    )
+    value = prompt_secret(f"Пароль пакета SOAX для входа в сессию (ввод скрыт{hint}): ").strip() or default
+    if not soax_password_ok(value):
+        fail(
+            "Пароль пакета SOAX - одна строка без пробелов, не длиннее 255 байт. Автонастройка "
+            "SOAX не включена; повторите: kalimera-deploy --resume --enable-soax-auto"
+        )
+    print(
+        "Вход с этим паролем проверит deploy: sing-box перейдёт на сессию, только если SOAX "
+        "его примет."
+    )
+    return value
+
+
+def soax_chain_preview(entry_values: dict) -> list[str]:
+    """Уровни правил, как их построит soax-auto: строки для экрана установщика."""
+    program = soax_program()
+    cfg = program.Config({
+        "package_id": entry_values["entry_soax_auto_package_id"],
+        "key_path": "/nonexistent",
+        "session_name": "preview",
+        "country": entry_values.get("entry_soax_auto_country", "ru"),
+        "network": entry_values["entry_soax_auto_network"],
+        "region": entry_values["entry_soax_auto_region"],
+        "cities": entry_values["entry_soax_auto_cities"],
+        "isps": entry_values["entry_soax_auto_isps"],
+        "labels": entry_values["entry_soax_auto_labels"],
+        "state_dir": "/nonexistent",
+        "data_dir": "/nonexistent",
+    })
+    return [
+        f"{number} · {program.describe_level(cfg, level)}"
+        for number, level in enumerate(program.build_chain(cfg), start=1)
+    ]
+
+
+def enable_soax_auto(production: Path, vault_password: Path) -> bool:
+    """Включить автонастройку сессии SOAX или заменить её параметры.
+
+    Меняются только inventory и Vault; программу на ENTRY ставит обычный deploy.
+    Списки регионов, городов и операторов берутся у SOAX по ключу владельца.
+    """
+    entry_path = production / "group_vars" / "entry.yml"
+    if not entry_path.is_file():
+        fail("Для автонастройки SOAX нужен production inventory")
+    entry_vars = load_yaml(entry_path)
+    if not entry_vars.get("entry_ru_proxy_enabled", False):
+        fail(
+            "Автонастройка SOAX работает только вместе с RU-прокси, а он выключен. "
+            "Включите оба одним запуском: kalimera-deploy --resume --enable-ru-proxy "
+            "--enable-soax-auto"
+        )
+    ui_section(
+        0,
+        "АВТОНАСТРОЙКА SOAX",
+        "Постоянная сессия SOAX с отступлением по шагам. Клиентские конфиги не меняются.",
+    )
+    ui_panel("ЧТО ИЗМЕНИТСЯ", SOAX_AUTO_NOTICE, "cyan")
+    if entry_vars.get(SOAX_AUTO_KEY):
+        print("Автонастройка SOAX уже включена: выбранные значения заменят текущие.")
+    vault = read_production_vault(production, vault_password)
+    saved_key = str(vault.get(SOAX_AUTO_VAULT_KEY) or "")
+    key = prompt_secret(
+        "Ключ API SOAX, s_live_... (ввод скрыт"
+        + ("; Enter - оставить сохранённый" if saved_key else "")
+        + "): "
+    ).strip()
+    if not key and saved_key:
+        key = saved_key
+    if not SOAX_KEY_RE.fullmatch(key):
+        fail(
+            "Ключ API SOAX начинается с s_live_ и состоит из латинских букв, цифр, '_' и "
+            "'-'. Его показывают один раз при создании: кабинет SOAX, Settings → API keys"
+        )
+    api_error = soax_program().ApiError
+    try:
+        key_info = soax_api_client(key).key_info()
+    except api_error as error:
+        fail(f"API SOAX не принял ключ или недоступен: {error}")
+    soax_check_key(key_info)
+    try:
+        packages = soax_api_client(key).packages()
+    except api_error as error:
+        fail(f"API SOAX не принял ключ или недоступен: {error}")
+    packages = [package for package in packages if package.get("id")]
+    if not packages:
+        fail("Ключу не доступен ни один пакет SOAX: проверьте ограничение ключа по пакетам в кабинете SOAX")
+    package = soax_choose_package(packages, str(entry_vars.get("entry_soax_auto_package_id") or ""))
+    package_id = str(package["id"])
+    client = soax_api_client(key, package_id)
+    soax_check_package(client, key_info, package, api_error)
+    current_name = str(entry_vars.get("entry_soax_auto_session_name") or "")
+    session_name = soax_session_name(
+        client, current_name, api_error,
+        "" if SOAX_SESSION_NAME_RE.fullmatch(current_name) else soax_entry_session_name(production, entry_vars),
+    )
+
+    api_password = package.pop("password", None)
+    session_password = soax_session_password(api_password, vault, str(entry_vars.get("entry_proxy_server") or ""))
+    vault_updates: dict[str, object] = {
+        SOAX_AUTO_VAULT_KEY: key,
+        SOAX_AUTO_PASSWORD_KEY: session_password,
+    }
+    # Прежнему входу RU-прокси предлагается только пароль, который сообщил сам
+    # API SOAX: введённый вручную (или взятый по Enter) никто ещё не проверил.
+    if isinstance(api_password, str) and api_password == session_password:
+        vault_updates.update(soax_legacy_password_update(
+            session_password, vault, entry_vars, package_id, ru_proxy_override_state(production, entry_vars)))
+
+    current_network = str(entry_vars.get("entry_soax_auto_network") or "mobile")
+    ui_panel(
+        "ТИП СЕТИ УЗЛОВ",
+        [f"{number} · {words}" for number, (_name, words) in enumerate(SOAX_NETWORKS, start=1)],
+        "cyan",
+    )
+    names = [name for name, _words in SOAX_NETWORKS]
+    while True:
+        answer = prompt("Выберите вариант", str(names.index(current_network) + 1) if current_network in names else "1")
+        if answer in {"1", "2", "3"}:
+            network = names[int(answer) - 1]
+            break
+        print("Выберите 1, 2 или 3.")
+
+    country = str(entry_vars.get("entry_soax_auto_country") or "ru")
+    labels: dict[str, str] = {}
+
+    def remember(items: list[dict]) -> list[str]:
+        codes = []
+        for item in items:
+            code = str(item.get("code", ""))
+            name = str(item.get("name", ""))
+            if not soax_program().CODE_RE.fullmatch(code):
+                fail(f"SOAX вернул код места, который нельзя сохранить: {code!r}")
+            if name and not template_marker_problem(name):
+                labels[code] = name
+            codes.append(code)
+        return codes
+
+    def places(kind: str, title: str, region: str = "", city: str = "") -> list[dict]:
+        try:
+            return client.locations(kind, country, network, region, city)
+        except api_error as error:
+            fail(f"Список «{title}» не получен: {error}")
+        return []
+
+    regions = places("regions", "регионы")
+    if not regions:
+        fail(f"SOAX не вернул ни одного региона страны {country.upper()} для этого пакета и типа сети")
+    region_item = soax_pick_one(
+        f"Регионы ({country.upper()}): выберите один", regions, str(entry_vars.get("entry_soax_auto_region") or "")
+    )
+    region = remember([region_item])[0] if region_item else ""
+    # Прежний выбор: город - код или {code, isps}.
+    previous_cities: list[str] = []
+    previous_isps: dict[str, list[str]] = {}
+    for item in entry_vars.get("entry_soax_auto_cities") or []:
+        code = str(item.get("code", "")) if isinstance(item, dict) else str(item)
+        previous_cities.append(code)
+        own = item.get("isps") if isinstance(item, dict) else None
+        previous_isps[code] = [str(isp) for isp in own] if isinstance(own, list) else [
+            str(isp) for isp in entry_vars.get("entry_soax_auto_isps") or []
+        ]
+    city_codes: list[str] = []
+    if region:
+        city_items = places("cities", "города", region)
+        if city_items:
+            city_codes = remember(soax_pick_many(
+                "Города региона: можно несколько, первый - самый желанный",
+                city_items,
+                previous_cities,
+            ))
+    # Операторы выбираются для каждого города из списка SOAX именно этого
+    # города: оператор, которого в городе нет, SOAX не примет в правилах.
+    cities: list[dict] = []
+    for city in city_codes:
+        isp_items = places("isps", f"операторы города {labels.get(city, city)}", region, city)
+        chosen: list[str] = []
+        if isp_items:
+            chosen = remember(soax_pick_many(
+                f"Операторы города {labels.get(city, city)}: можно несколько, первый - самый желанный",
+                isp_items,
+                previous_isps.get(city, []),
+            ))
+        cities.append({"code": city, "isps": chosen})
+    isps: list[str] = []
+    if not cities:
+        isp_items = places("isps", "операторы", region)
+        if isp_items:
+            isps = remember(soax_pick_many(
+                "Операторы" + (" региона" if region else "") + ": можно несколько, первый - самый желанный",
+                isp_items,
+                [str(code) for code in entry_vars.get("entry_soax_auto_isps") or []],
+            ))
+
+    updates: dict[str, object] = {
+        SOAX_AUTO_KEY: True,
+        "entry_soax_auto_package_id": package_id,
+        "entry_soax_auto_session_name": session_name,
+        "entry_soax_auto_network": network,
+        "entry_soax_auto_region": region,
+        "entry_soax_auto_cities": cities,
+        "entry_soax_auto_isps": isps,
+        "entry_soax_auto_labels": labels,
+    }
+    ui_panel("ПОРЯДОК УРОВНЕЙ", soax_chain_preview({**updates, "entry_soax_auto_country": country}), "cyan")
+    if entry_vars.get("entry_ru_proxy_expected_ip"):
+        # Адрес сессии меняется при каждом отступлении: проверка одного адреса
+        # заставила бы сторожа считать исправный прокси отказавшим.
+        updates["entry_ru_proxy_expected_ip"] = ""
+        print(
+            "Проверка ожидаемого внешнего адреса RU-прокси снята: у сессии SOAX адрес "
+            "меняется при каждой смене узла."
+        )
+    entry_changed = any(entry_vars.get(name) != value for name, value in updates.items())
+    vault_changed = update_production_vault(production, vault_password, vault_updates)
+    if entry_changed:
+        entry_vars.update(updates)
+        yaml_write(entry_path, entry_vars)
+    inventory_updated(
+        "Production inventory обновлён: автонастройка SOAX включена. Сессию у SOAX создаст "
+        "и программу soax-auto на ENTRY поставит текущий deploy."
+    )
+    return entry_changed or vault_changed
+
+
+def disable_soax_auto(production: Path) -> bool:
+    """Выключить автонастройку SOAX; выбранные значения и ключ остаются."""
+    entry_path = production / "group_vars" / "entry.yml"
+    if not entry_path.is_file():
+        fail("Для автонастройки SOAX нужен production inventory")
+    entry_vars = load_yaml(entry_path)
+    if not entry_vars.get(SOAX_AUTO_KEY, False):
+        print("Автонастройка SOAX уже выключена.")
+        return False
+    entry_vars[SOAX_AUTO_KEY] = False
+    yaml_write(entry_path, entry_vars)
+    inventory_updated(
+        "Production inventory обновлён: автонастройка SOAX выключена. Программу и таймер "
+        "на ENTRY снимет текущий deploy, sing-box вернётся к имени пользователя RU-прокси "
+        "из Vault: deploy сначала проверит этот вход и, если SOAX его не принимает, а "
+        "сессия работает, остановится, ничего не меняя. Регион, города, операторы и ключ "
+        "API сохранены; сессия у SOAX остаётся."
+    )
+    return True
 
 
 LOSS_SWITCH_KEY = "entry_exit_path_loss_switch_enabled"
@@ -6310,6 +6958,15 @@ def show_deployment_summary(production: Path) -> None:
             else "нет · нужен резервный EXIT",
         )
     )
+    if proxy_enabled:
+        resilience_rows.append(
+            (
+                "Автонастройка SOAX",
+                "постоянная сессия с отступлением по шагам; состояние: soax-auto status"
+                if entry_vars.get(SOAX_AUTO_KEY)
+                else "нет · --enable-soax-auto",
+            )
+        )
     exit_warp_on = bool(all_vars.get(EXIT_WARP_KEY, False))
     resilience_rows.append(
         (
@@ -8144,6 +8801,7 @@ FEATURE_TITLES = {
     "dns-via-exit": "зарубежный DNS через резолвер EXIT",
     "exit-warp": "выход через WARP",
     "ru-proxy": "RU-прокси",
+    "soax-auto": "автонастройка SOAX",
     "telegram": "Telegram-уведомления",
     "front-site": "сайт в корне FRONT",
 }
@@ -8210,6 +8868,10 @@ FEATURE_SWITCHES: tuple[FeatureSwitch, ...] = (
     FeatureSwitch("--enable-exit-warp", lambda production, _vault: enable_exit_warp(production)),
     FeatureSwitch("--disable-exit-warp", lambda production, _vault: set_exit_warp(production, False)),
     FeatureSwitch("--enable-ru-proxy", lambda production, vault: enable_ru_proxy(production, vault)),
+    # После RU-прокси: автонастройка SOAX проверяет, что он включён, и видит
+    # прокси, включённый в этом же запуске.
+    FeatureSwitch("--enable-soax-auto", lambda production, vault: enable_soax_auto(production, vault)),
+    FeatureSwitch("--disable-soax-auto", lambda production, _vault: disable_soax_auto(production)),
     FeatureSwitch("--disable-ru-proxy", lambda production, _vault: disable_ru_proxy(production)),
     FeatureSwitch("--enable-telegram", lambda production, vault: enable_telegram_monitor(production, vault)),
     FeatureSwitch("--disable-telegram", lambda production, vault: disable_telegram_monitor(production, vault)),
@@ -8228,6 +8890,11 @@ def feature_switch_conflict(flags: list[str]) -> str:
     for feature in FEATURE_TITLES:
         if {f"--enable-{feature}", f"--disable-{feature}"} <= chosen:
             return f"--enable-{feature} и --disable-{feature} нельзя указывать вместе"
+    if {"--enable-soax-auto", "--disable-ru-proxy"} <= chosen:
+        return (
+            "--disable-ru-proxy и --enable-soax-auto нельзя указывать вместе: "
+            f"{FEATURE_TITLES['soax-auto']} работает только с RU-прокси. Уберите одну из команд"
+        )
     if "--disable-standby-exit" in chosen:
         for feature in FEATURES_NEEDING_STANDBY_EXIT:
             if f"--enable-{feature}" in chosen:
@@ -8518,6 +9185,19 @@ def report_feature_completion(runs: list[argparse.Namespace]) -> bool:
                 "Состояние на каждом EXIT: exit-warp status; по всему каскаду: "
                 "cascade-check. Описание: docs/exit-warp.md."
             )
+        elif args.enable_soax_auto:
+            print(
+                "Автонастройка SOAX установлена, каскад проверен. sing-box подключается к "
+                "постоянной сессии SOAX, если deploy подтвердил вход в неё (иначе остаётся "
+                "на прежнем входе RU-прокси, причина - в выводе deploy); при отказе прохода "
+                "программа сама просит новый адрес и расширяет правила по шагам. Состояние: "
+                "soax-auto status; места пакета: soax-auto locations. Описание: docs/soax-auto.md."
+            )
+        elif args.disable_soax_auto:
+            print(
+                "Автонастройка SOAX выключена, каскад проверен. sing-box снова подключается "
+                "к SOAX с именем пользователя RU-прокси из Vault; сессия у SOAX сохранена."
+            )
         elif args.disable_exit_warp:
             print(
                 "Выход через WARP выключен, каскад проверен. Зарубежный трафик снова "
@@ -8728,6 +9408,23 @@ def main() -> None:
         help=(
             "при --resume выключить выход через WARP: трафик снова выходит с собственного "
             "адреса каждого EXIT, сторож и его правила снимаются"
+        ),
+    )
+    parser.add_argument(
+        "--enable-soax-auto",
+        action="store_true",
+        help=(
+            "при --resume держать у SOAX постоянную сессию с выбранными регионом, городом "
+            "и оператором и при отказе отступать по шагам; нужен RU-прокси; спросит ключ "
+            "API SOAX и покажет места пакета"
+        ),
+    )
+    parser.add_argument(
+        "--disable-soax-auto",
+        action="store_true",
+        help=(
+            "при --resume выключить автонастройку SOAX: sing-box снова подключается с "
+            "именем пользователя RU-прокси из Vault, выбранные значения сохраняются"
         ),
     )
     parser.add_argument(
@@ -9119,6 +9816,8 @@ def main() -> None:
             ("--disable-dns-signature", args.disable_dns_signature),
             ("--enable-exit-warp", args.enable_exit_warp),
             ("--disable-exit-warp", args.disable_exit_warp),
+            ("--enable-soax-auto", args.enable_soax_auto),
+            ("--disable-soax-auto", args.disable_soax_auto),
         )
         if value
     ]
@@ -9331,6 +10030,10 @@ def main() -> None:
             enable_exit_warp(production)
         if args.disable_exit_warp:
             set_exit_warp(production, False)
+        if args.enable_soax_auto:
+            enable_soax_auto(production, vault_password)
+        if args.disable_soax_auto:
+            disable_soax_auto(production)
         if args.replace_front:
             prepare_front_replacement(production, vault_password)
         show_front_deploy_state(production)

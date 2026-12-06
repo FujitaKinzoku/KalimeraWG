@@ -157,6 +157,20 @@ entry_proxy_port: "{{ entry_soax_port }}"
 entry_ru_tun_address: 172.19.0.1/30
 entry_ru_tun_mtu: 1380
 entry_ru_proxy_enabled: true
+# Автонастройка сессии SOAX (docs/soax-auto.md): постоянная сессия с регионом,
+# городом и оператором и отступлением по шагам. Включается установщиком:
+# kalimera-deploy --resume --enable-soax-auto (он же записывает пакет, места и
+# случайное имя сессии). Ключ API и пароль пакета для входа в сессию - только в
+# Vault: vault_soax_api_key и vault_soax_auto_password. Пароль прежнего входа
+# RU-прокси (vault_proxy_password) автонастройка не меняет: по нему sing-box
+# работает, пока вход в сессию не проверен, и после --disable-soax-auto.
+entry_soax_auto_enabled: false
+# Имя сессии у SOAX; пустое - роль один раз создаёт случайное на ENTRY
+# (/var/lib/kalimera-soax-auto-session-name). У каждого каскада - своё.
+# entry_soax_auto_session_name: ""
+# Шлюз SOAX для входа в постоянную сессию по имени и паролю.
+# entry_soax_auto_proxy_server: proxy.soax.com
+# entry_soax_auto_proxy_port: 1337
 
 entry_ru_zone_primary_url: https://www.ipdeny.com/ipblocks/data/aggregated/ru-aggregated.zone
 entry_ru_zone_fallback_url: https://raw.githubusercontent.com/bivlked/amneziawg-installer/2c86966f59d54c0fd0bcf66639c537558a1a0c25/cascade/ru.zone

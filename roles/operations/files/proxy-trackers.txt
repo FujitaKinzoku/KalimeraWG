@@ -1,0 +1,111 @@
+# Домены трекеров, проверок адреса и проверок VPN для команды proxy-trackers.
+#
+# proxy-trackers apply добавляет домены в proxy-domain: эти службы видят адрес
+# российского прокси, а не адрес ENTRY в дата-центре. Список ведётся вручную в
+# репозитории; из интернета команда ничего не загружает. У каждой группы указан
+# источник. Один домен на строку, поддомены входят в него сами.
+#
+# Группы ip-check, telemetry, max и apps применяются по умолчанию. Группы banks и
+# heavy - только с флагами --banks и --heavy.
+#
+# Клиенты AmneziaWG идут через прокси по адресу, а не по имени: dnsmasq кладёт
+# адреса из ответа DNS в набор ipset (на сутки), и через прокси идёт всё, что
+# соединяется с этими адресами. Домен на общих адресах CDN уводит в прокси и
+# чужие сайты на тех же адресах. Поэтому в списке нет one.one.one.one и
+# www.cloudflare.com: с ними через платный прокси пошли бы сайты на общих адресах
+# Cloudflare и DoH устройств к 1.1.1.1 (его ставит приложение AmneziaVPN), а UDP
+# к 1.1.1.1 при прокси без UDP отклонялся бы. Часть проверок адреса сама стоит
+# за CDN: вместе с ними через прокси идут сайты на тех же адресах. Новые домены
+# на общих адресах CDN сюда не добавляются.
+#
+# Поддомен домена из списка в ru-domain, entry-domain или se-domain действует
+# вместо правила самого домена: dnsmasq выбирает самое длинное совпадение имени.
+# Такие записи команда находит и переносит по тем же правилам, что и домены.
+
+[ip-check]
+# Проверки внешнего адреса. Российские адреса проверяет MAX (Habr, статья 1006666;
+# RKNHardering, коммит 6014117). Зарубежные проверки включены намеренно: все
+# проверки адреса должны показывать один и тот же адрес. Иначе сравнение ответов
+# российской и зарубежной проверки выдаёт раздельную маршрутизацию.
+# redirector.googlevideo.com сюда не входит: YouTube через российский домашний
+# адрес замедляется.
+ipv4-internet.yandex.net
+ipv6-internet.yandex.net
+ip.mail.ru
+ifconfig.me
+ipify.org
+checkip.amazonaws.com
+ip.sb
+2ip.ru
+2ip.io
+sypexgeo.net
+ipapi.is
+iplocate.io
+ipquery.io
+iplookup.it
+ipbot.com
+beacondb.net
+icanhazip.com
+ipinfo.io
+ip-api.com
+whoer.net
+
+[telemetry]
+# Телеметрия и счётчики в приложениях. В SDK AppMetrica зашит только
+# startup.mobile.yandex.net: адреса для отчётов приложение получает от него при
+# запуске. Остальное - Яндекс Метрика, MyTracker и AppTracer от VK, счётчики
+# Mediascope (tns-counter) и Top@Mail.ru.
+startup.mobile.yandex.net
+appmetrica.yandex.net
+analytics.mobile.yandex.net
+mc.yandex.ru
+tracker-api.my.com
+apptracer.ru
+tns-counter.ru
+top-fwz1.mail.ru
+
+[max]
+# Мессенджер MAX (Habr, статья 1006666).
+oneme.ru
+max.ru
+
+[apps]
+# Приложения, которые определяют VPN, по отчёту RKS Global (апрель 2026), и
+# Госуслуги: они видят адрес вместе с личностью пользователя.
+vk.com
+vk.ru
+vkvideo.ru
+ok.ru
+yandex.ru
+ya.ru
+kinopoisk.ru
+api.music.yandex.net
+ozon.ru
+wildberries.ru
+wb.ru
+avito.ru
+megamarket.ru
+samokat.ru
+mts.ru
+gosuslugi.ru
+
+[banks]
+# Банки: только с флагом --banks. Обычно они стоят в entry-domain, на прямом
+# выходе с ENTRY (так их ставит профиль политики). Домен из entry-domain команда
+# переносит в proxy-domain только с флагом --banks.
+sberbank.ru
+online.sberbank.ru
+tbank.ru
+tinkoff.ru
+vtb.ru
+alfabank.ru
+
+[heavy]
+# Объёмный трафик: звонки, магазин приложений, видео, карты, почта. Только с
+# флагом --heavy: весь этот трафик пойдёт через платный прокси.
+calls.okcdn.ru
+rustore.ru
+rutube.ru
+2gis.ru
+2gis.com
+mail.ru
