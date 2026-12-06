@@ -17,6 +17,15 @@ security_ifupdown_ipv6_hook_regexp_parts:
   - '-[ \t]*6[ \t]+route[ \t]+(?:add|del|replace)[ \t]+.*))$'
 security_fail2ban_file: /etc/fail2ban/jail.d/zz-awg-sshd.local
 security_manage_ssh: false
+# Стандартное приветствие Ubuntu при входе (Welcome to Ubuntu, реклама, ESM,
+# новости Canonical) не выводится: при входе показывается сводка kalimera.
+# Строки pam_motd в PAM закомментированы, загрузка новостей с серверов
+# Canonical (motd-news) выключена. Обновления пакетов этого не возвращают:
+# deploy применяет настройку при каждом запуске.
+security_hide_login_motd: true
+security_login_motd_pam_files:
+  - /etc/pam.d/sshd
+  - /etc/pam.d/login
 security_allow_ssh_port_change: false
 security_manage_admin_account: false
 security_admin_user: kalimera

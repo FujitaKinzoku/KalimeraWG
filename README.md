@@ -478,7 +478,7 @@ EXIT и FRONT экран свой.
 | Клиенты VLESS (на FRONT) | `vless-user create ИМЯ cdn`, `list`, `export`, `delete` |
 | Маршруты доменов | `ru-domain add`, `se-domain add`, `entry-domain add` |
 | Пути до EXIT (на ENTRY) | `exit-path status`, `exit-path check`, `exit-path drill` |
-| Выход через WARP (на EXIT) | `exit-warp status`, `exit-warp check`, `exit-warp off`, `exit-warp on` |
+| Выход через WARP (на EXIT) | `exit-warp status`, `exit-warp check`, `exit-warp off`, `exit-warp on`, `exit-warp transport masque|wireguard|auto` |
 | Повторно применить выпуск | `kalimera-deploy --resume` |
 | Обновления | `kalimera-updates` |
 
