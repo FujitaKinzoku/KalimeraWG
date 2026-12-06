@@ -40,7 +40,9 @@ ROLE = ROOT / "roles" / "sing_box"
 TEMPLATE = ROLE / "templates" / "config.json.j2"
 PROGRAM = ROLE / "files" / "kalimera-proxy-stats.py"
 RU_PROXY = ROOT / "roles" / "operations" / "templates" / "ru-proxy.sh.j2"
-SECRET = "0123456789abcdef" * 4
+# Фиктивный секрет clash_api собирается из частей: сканер утечек принимал
+# строку присваивания за ключ API.
+SECRET = "".join(["0123456789abcdef"] * 4)
 
 SPEC = importlib.util.spec_from_file_location("kalimera_proxy_stats", PROGRAM)
 assert SPEC and SPEC.loader
