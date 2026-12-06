@@ -19,6 +19,15 @@ Ansible `terminal`.
 - управляемые блоки в конце `/etc/bash.bashrc`, `/root/.bashrc` и
   `/home/kalimera/.bashrc`.
 
+Стандартное приветствие Ubuntu при входе («Welcome to Ubuntu», реклама, ESM,
+новости Canonical, «System restart required») не выводится: вместо него
+короткий экран `kalimera`, где есть и напоминание о перезагрузке. Роль
+`security` при каждом deploy комментирует строки `pam_motd` в `/etc/pam.d/sshd`
+и `/etc/pam.d/login` и выключает загрузку новостей с серверов Canonical
+(`motd-news`); обновление пакетов этого не возвращает. Строка «Last login»
+остаётся. Вернуть приветствие: `security_hide_login_motd: false` в
+`inventory/production/group_vars/all/main.yml` и раскомментировать строки PAM.
+
 Исходный `/etc/bash.bashrc` один раз копируется в
 `/root/config-backups/terminal/bash.bashrc.before-kalimera`; исходный root
 `.bashrc` сохраняется рядом. Роль не заменяет целиком `/root/.bashrc`,

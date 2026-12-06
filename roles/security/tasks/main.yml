@@ -1804,6 +1804,60 @@
     - awg_node_role == 'front'
     - front_enabled | default(front_relay_enabled | default(false)) | bool
 
+# Стандартное приветствие Ubuntu при входе выводит pam_motd: его строки в PAM
+# закомментированы. Исполняемость сценариев /etc/update-motd.d не трогается:
+# обновление пакетов вернуло бы её, а закомментированную строку PAM dpkg
+# оставляет как изменённый файл настроек. sshd сам приветствие не печатает
+# (PrintMotd no в Ubuntu по умолчанию); строка «Last login» остаётся.
+- name: "Проверка файлов PAM со стандартным приветствием"
+  ansible.builtin.stat:
+    path: "{{ item }}"
+  loop: "{{ security_login_motd_pam_files }}"
+  register: security_login_motd_pam
+  when: security_hide_login_motd | bool
+
+- name: "Отключение стандартного приветствия Ubuntu при входе"
+  ansible.builtin.replace:
+    path: "{{ item.item }}"
+    regexp: '^(\s*session\s+optional\s+pam_motd\.so\b.*)$'
+    replace: '# KalimeraWG: приветствие Ubuntu отключено: \1'
+  loop: "{{ security_login_motd_pam.results | default([]) }}"
+  loop_control:
+    label: "{{ item.item }}"
+  when:
+    - security_hide_login_motd | bool
+    - item.stat is defined
+    - item.stat.exists
+
+- name: "Проверка настроек новостей Canonical в приветствии"
+  ansible.builtin.stat:
+    path: /etc/default/motd-news
+  register: security_motd_news_config
+  when: security_hide_login_motd | bool
+
+# motd-news раз в сутки обращается к серверам Canonical за текстом рекламы.
+- name: "Отключение загрузки новостей Canonical"
+  ansible.builtin.lineinfile:
+    path: /etc/default/motd-news
+    regexp: '^\s*ENABLED\s*='
+    line: ENABLED=0
+  when:
+    - security_hide_login_motd | bool
+    - security_motd_news_config.stat.exists
+
+- name: "Остановка таймера новостей Canonical"
+  ansible.builtin.systemd_service:
+    name: motd-news.timer
+    enabled: false
+    state: stopped
+  register: security_motd_news_timer
+  failed_when:
+    - security_motd_news_timer is failed
+    - "'Could not find the requested service' not in (security_motd_news_timer.msg | default(''))"
+  when:
+    - security_hide_login_motd | bool
+    - security_motd_news_config.stat.exists
+
 # При первоначальном переносе SSH на управляемый порт переходное правило
 # прежнего порта удаляется только в конце SSH-блока. Снимок, сделанный до
 # этого удаления, немедленно становился устаревшим и строгая проверка UFW
