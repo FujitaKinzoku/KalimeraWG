@@ -1784,6 +1784,26 @@ class ChooseLoginTests(unittest.TestCase):
         with mock.patch.object(soax, "log"):
             self.assertEqual(soax.choose_login(None, live, lambda _l: dict(self.RESULTS["ok"]))["login"], "keep")
 
+    def test_disable_outside_a_session_checks_a_new_legacy_password(self) -> None:
+        # Round-3: выключение, sing-box не в сессии, а в Vault пароль нового пакета,
+        # которого никто не проверял. Раньше - legacy без проверки.
+        live = {**self.LEGACY, "password": "P2"}
+        cases = {
+            (("ok",), "ok"): ("legacy", ["legacy"]),
+            (("node",), "auth"): ("legacy", ["legacy"]),
+            (("auth", "auth"), "ok"): ("keep", ["legacy", "legacy", "live"]),
+            (("auth", "auth"), "auth"): ("keep", ["legacy", "legacy", "live"]),
+        }
+        for (legacy_results, live_result), (login, calls_expected) in cases.items():
+            with self.subTest(legacy=legacy_results, live=live_result):
+                answer, calls = self.choose(list(legacy_results), live_result, live=live, disable=True)
+                self.assertEqual((answer["login"], calls), (login, calls_expected))
+        # Тот же вход или нынешнего нет - legacy без проверки, как прежде.
+        answer, calls = self.choose("auth", "auth", live=dict(self.LEGACY), disable=True)
+        self.assertEqual((answer["login"], calls), ("legacy", []))
+        with mock.patch.object(soax, "log"):
+            self.assertEqual(soax.choose_login(self.LEGACY, None, lambda _l: {}, disable=True)["login"], "legacy")
+
     def test_not_ready_on_a_session(self) -> None:
         # Лучший ранг; при равенстве - нынешний вход без изменений (keep).
         cases = {
@@ -2089,16 +2109,16 @@ class RotationScenarioTests(SoaxCase):
         text = out.getvalue()
         for secret in (self.P1, self.P2, PACKAGE_PASSWORD):
             self.assertNotIn(secret, text)
-        on_session = self.role.facts("Входит ли sing-box сейчас в постоянную сессию SOAX",
-                                     {"entry_soax_auto_live_login": live})["entry_soax_auto_live_on_session"]
+        live_facts = self.live_facts(live)
         answer = json.loads(text)
         self.answer = answer
         if enabled:
-            facts = self.role.facts("Решение о входе sing-box в сессию SOAX", {
-                "entry_soax_auto_choice_answer": answer, "entry_soax_auto_live_on_session": on_session})
+            facts = self.role.facts("Решение о входе sing-box в сессию SOAX",
+                                    {"entry_soax_auto_choice_answer": answer, **live_facts})
         else:
             facts = self.role.facts("Вход sing-box после выключения SOAX", {
-                "entry_soax_auto_choice_answer": answer, "entry_soax_auto_live_on_session": on_session,
+                "entry_soax_auto_choice_answer": answer,
+                "entry_soax_auto_live_present": live_facts["entry_soax_auto_live_present"],
                 "entry_soax_auto_stale": {"stat": {"exists": True}}})
         self.decision = facts["entry_soax_auto_login_choice"]
         if self.decision == "refuse":
@@ -2108,6 +2128,11 @@ class RotationScenarioTests(SoaxCase):
                             entry_soax_auto_live_login=live)
         self.install(login)
         return login
+
+    def live_facts(self, live: dict) -> dict:
+        """Факты роли о действующем входе sing-box (в сессии ли он, есть ли он вообще)."""
+        return self.role.facts("Входит ли sing-box сейчас в постоянную сессию SOAX",
+                               {"entry_soax_auto_live_login": live})
 
     def rotate_and_reenable(self) -> None:
         installer = deploy
@@ -2168,11 +2193,42 @@ class RotationScenarioTests(SoaxCase):
         live = self.live_fact()
         # Программа не ответила (замок занят дольше срока): решение роли - keep.
         facts = self.role.facts("Решение о входе sing-box в сессию SOAX", {
-            "entry_soax_auto_choice_answer": {}, "entry_soax_auto_live_on_session": True})
+            "entry_soax_auto_choice_answer": {}, **self.live_facts(live)})
         self.assertEqual(facts["entry_soax_auto_login_choice"], "keep")
         login = self.render(entry_soax_auto_enabled=True, entry_soax_auto_login_choice="keep",
                             entry_soax_auto_session_ready=False, entry_soax_auto_live_login=live)
         self.assertTrue(self.accepted(login))
+
+    def test_unanswered_choice_never_puts_an_unchecked_vault_login(self) -> None:
+        # Round-2 P5: sing-box на прежнем входе (не в сессии). Установщик вне ENTRY
+        # выпустил новый пакет, и в Vault теперь его пароль - его никто не проверял.
+        legacy = self.render()
+        self.install(legacy)
+        self.assertTrue(self.accepted(legacy))
+        self.vault["vault_proxy_password"] = "Unchecked" + "Pkg7"
+        self.assertFalse(self.accepted(self.render()), "новый пароль шлюз не принимает")
+        live = self.live_fact()
+        facts = self.live_facts(live)
+        self.assertEqual((facts["entry_soax_auto_live_on_session"], facts["entry_soax_auto_live_present"]),
+                         (False, True))
+        for broken in ({"rc": 2, "stdout": ""}, {"rc": 0, "stdout": "Traceback"}, {}):
+            with self.subTest(result=broken):
+                answer = self.role.facts("Ответ soax-auto о входе sing-box",
+                                         {"entry_soax_auto_choice_json": broken})["entry_soax_auto_choice_answer"]
+                decision = self.role.facts("Решение о входе sing-box в сессию SOAX", {
+                    "entry_soax_auto_choice_answer": answer, **facts})
+                self.assertEqual(decision["entry_soax_auto_login_choice"], "keep")
+                login = self.render(entry_soax_auto_enabled=True, entry_soax_auto_login_choice="keep",
+                                    entry_soax_auto_session_ready=False, entry_soax_auto_live_login=live)
+                self.assertEqual(login, legacy, "ровно нынешний вход sing-box")
+                self.assertTrue(self.accepted(login))
+        # Первая установка: настроек sing-box ещё нет - прежний вход, как в PR #89.
+        self.cfg.singbox_config.unlink()
+        facts = self.live_facts(self.live_fact())
+        self.assertIs(facts["entry_soax_auto_live_present"], False)
+        decision = self.role.facts("Решение о входе sing-box в сессию SOAX", {
+            "entry_soax_auto_choice_answer": {}, **facts})
+        self.assertEqual(decision["entry_soax_auto_login_choice"], "legacy")
 
     def test_disable_with_a_stale_legacy_login_is_refused_before_sing_box_changes(self) -> None:
         self.rotate_and_reenable()
@@ -2202,6 +2258,24 @@ class RotationScenarioTests(SoaxCase):
         login = self.deploy(self.now + 60, enabled=False)
         self.assertEqual(self.decision, "keep")
         self.assertEqual(login, before)
+
+    def test_disable_outside_a_session_never_puts_an_unchecked_vault_login(self) -> None:
+        # Round-3: sing-box на прежнем входе (не в сессии), в Vault - пароль нового
+        # пакета, которого никто не проверял. --disable-soax-auto раньше ставил его
+        # без проверки; теперь вход sing-box не меняется.
+        legacy = self.render()
+        self.install(legacy)
+        self.assertTrue(self.accepted(legacy))
+        self.vault["vault_proxy_password"] = "Unchecked" + "Pkg7"
+        login = self.deploy(self.now + 60, enabled=False)
+        self.assertEqual(self.decision, "keep")
+        self.assertEqual(login, legacy, "ровно нынешний вход sing-box")
+        self.assertTrue(self.accepted(login))
+        # Новый пароль SOAX принимает - прежний вход с ним и ставится.
+        self.gateway.password = self.vault["vault_proxy_password"]
+        login = self.deploy(self.now + 120, enabled=False)
+        self.assertEqual(self.decision, "legacy")
+        self.assertTrue(self.accepted(login))
 
     def test_blank_legacy_login_does_not_stop_the_deploy(self) -> None:
         # Первый общий запуск --enable-ru-proxy --enable-soax-auto с пустым прежним входом,
@@ -2847,12 +2921,20 @@ class RoleTests(unittest.TestCase):
         self.assertLess(names.index(query["name"]), names.index(decide["name"]))
         self.assertLess(names.index("Пароль пакета SOAX для входа в сессию только для root"), names.index(query["name"]))
 
-        def decide_for(result: dict, on_session: bool) -> dict:
+        live_on_session = {"server": "proxy.soax.com", "server_port": 1337, "username": f"stateful-{NAME}",
+                           "password": PACKAGE_PASSWORD}
+        live_legacy = {"server": "gw.example.net", "server_port": 1080, "username": "package-1-country-ru",
+                       "password": "Old" + "Pass1"}
+
+        def decide_for(result: dict, on_session: bool, live: dict | None = None) -> dict:
             answer = self.facts("Ответ soax-auto о входе sing-box", {"entry_soax_auto_choice_json": result})
             answer = answer["entry_soax_auto_choice_answer"]
             self.assertIsInstance(answer, dict)
-            return self.facts(decide["name"], {"entry_soax_auto_choice_answer": answer,
-                                               "entry_soax_auto_live_on_session": on_session})
+            live = (live_on_session if on_session else {}) if live is None else live
+            live_facts = self.facts("Входит ли sing-box сейчас в постоянную сессию SOAX",
+                                    {"entry_soax_auto_live_login": live})
+            self.assertIs(live_facts["entry_soax_auto_live_on_session"], on_session)
+            return self.facts(decide["name"], {"entry_soax_auto_choice_answer": answer, **live_facts})
 
         ok = {"rc": 0, "stdout": json.dumps({"ready": True, "ready_reason": "вход в сессию проверен",
                                              "login": "session", "login_reason": "вход в сессию проверен"})}
@@ -2865,11 +2947,16 @@ class RoleTests(unittest.TestCase):
         facts = decide_for(kept, True)
         self.assertEqual((facts["entry_soax_auto_session_ready"], facts["entry_soax_auto_login_choice"]),
                          (False, "keep"))
-        # Программа не ответила (замок, ошибка): sing-box в сессии - keep, иначе - прежний вход.
+        # Программа не ответила (замок, ошибка): у sing-box есть действующий вход - keep
+        # (в сессии или на прежнем входе: пароль в Vault мог смениться без проверки);
+        # действующего входа нет (первая установка) - прежний вход.
         for broken in ({"rc": 2, "stdout": ""}, {"rc": 1, "stdout": ""}, {"rc": 0, "stdout": "Traceback"}, {}):
             with self.subTest(result=broken):
-                for on_session, expected in ((True, "keep"), (False, "legacy")):
-                    facts = decide_for(broken, on_session)
+                for on_session, live, expected in ((True, None, "keep"), (False, live_legacy, "keep"),
+                                                   (False, {}, "legacy"),
+                                                   (False, {"server": "", "server_port": 1080}, "legacy"),
+                                                   (False, {"server": "gw", "server_port": 0}, "legacy")):
+                    facts = decide_for(broken, on_session, live)
                     self.assertEqual(facts["entry_soax_auto_login_choice"], expected)
                     self.assertIs(facts["entry_soax_auto_session_ready"], False)
                     self.assertEqual(facts["entry_soax_auto_ready_reason"], "программа soax-auto не ответила")
@@ -2984,7 +3071,8 @@ class RoleTests(unittest.TestCase):
         copy = by_name["Программа проверки прежнего входа RU-прокси"]["ansible.builtin.copy"]
         self.assertEqual((copy["src"], copy["mode"]), ("kalimera-soax-auto.py", "0700"))
         temporary = by_name["Временный каталог проверки прежнего входа RU-прокси"]
-        self.assertIn("entry_soax_auto_live_on_session | default(false) | bool", temporary["when"])
+        # Round-3: проверка и вне сессии - достаточно действующего входа sing-box.
+        self.assertIn("entry_soax_auto_live_present | default(false) | bool", temporary["when"])
         refuse = by_name["Отказ выключить SOAX с неработающим прежним входом"]
         message = refuse["ansible.builtin.fail"]["msg"]
         for words in ("--enable-ru-proxy", "--disable-soax-auto", "--enable-soax-auto", "sing-box не изменён"):
@@ -2999,9 +3087,9 @@ class RoleTests(unittest.TestCase):
         ]
         self.assertEqual(order, sorted(order, key=names.index))
 
-        def choice(answer: dict, on_session: bool, managed: bool = True) -> str:
+        def choice(answer: dict, live_present: bool, managed: bool = True) -> str:
             return self.facts("Вход sing-box после выключения SOAX", {
-                "entry_soax_auto_choice_answer": answer, "entry_soax_auto_live_on_session": on_session,
+                "entry_soax_auto_choice_answer": answer, "entry_soax_auto_live_present": live_present,
                 "entry_soax_auto_stale": {"stat": {"exists": managed}},
             })["entry_soax_auto_login_choice"]
 
@@ -3012,7 +3100,7 @@ class RoleTests(unittest.TestCase):
             self.assertEqual(choice({"login": login}, True, managed=False), "legacy")
 
         self.assertEqual(choice({}, False), "legacy")
-        self.assertEqual(choice({"login": "refuse"}, False), "legacy", "не в сессии - проверять нечего")
+        self.assertEqual(choice({"login": "refuse"}, False), "legacy", "нет действующего входа - менять нечего")
         for login in ("legacy", "keep", "refuse"):
             self.assertEqual(choice({"login": login}, True), login)
         self.assertEqual(choice({}, True), "keep", "программа не ответила - вход не меняется")

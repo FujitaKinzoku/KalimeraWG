@@ -91,6 +91,30 @@ entry_soax_auto_max_api_calls: 10
 # Как часто обновлять сведения о трафике за сегодня, секунд.
 entry_soax_auto_analytics_interval: 3600
 
+# Баланс аккаунта SOAX (docs/soax-auto.md, «Баланс аккаунта»): раз в
+# entry_soax_auto_balance_interval секунд программа читает кредиты аккаунта
+# (нужно право ключа account:read), считает расход и на сколько хватит, и
+# сообщает о низком остатке в Telegram. Баланс общий для всех пакетов аккаунта.
+entry_soax_auto_balance_enabled: true
+entry_soax_auto_balance_interval: 3600
+# Остаток «на исходе»: хватит меньше чем на столько дней или кредитов меньше
+# стольких (0 - не учитывать). «Почти исчерпан» - вторая пара порогов.
+entry_soax_auto_balance_low_days: 7
+entry_soax_auto_balance_critical_days: 2
+entry_soax_auto_balance_low_credits: 10
+entry_soax_auto_balance_critical_credits: 2
+# За какой срок считать расход по изменению баланса, секунд (не меньше 12 часов).
+entry_soax_auto_balance_burn_window: 259200
+# Напоминание, пока остаток низкий, не чаще раза в столько часов.
+entry_soax_auto_balance_remind_hours: 24
+# Сообщать ли в Telegram с этого каскада. Если несколько каскадов пользуются
+# одним аккаунтом SOAX, сообщения можно оставить только на одном.
+entry_soax_auto_balance_notify: true
+# Записывает установщик при создании отдельного пакета (docs/soax-package.md):
+# название пакета (для экрана) и идентификатор выпущенного ключа (не секрет).
+entry_soax_auto_package_name: ""
+entry_soax_auto_key_id: ""
+
 # Программа, настройки, ключ и состояние на ENTRY. Каталог состояния лежит в
 # /run, каталог данных - в /var/lib: systemd создаёт их сам (RuntimeDirectory,
 # StateDirectory), поэтому их имена без вложенных каталогов.

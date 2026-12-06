@@ -635,7 +635,7 @@ proxy-trackers remove              # убрать домены этого спи
 |---|---|
 | `kalimera-deploy --resume --enable-ru-proxy` | спрашивает адрес, порт и учётные данные SOCKS5 и область (`selected` или `all`); проверяет прокси запросом через него |
 | `kalimera-deploy --resume --disable-ru-proxy` | выключает прокси; списки `proxy-*` сохраняются |
-| `kalimera-deploy --resume --enable-soax-auto` | только с RU-прокси SOAX: спрашивает ключ API, пакет, регион, города, операторов и тип сети (пароль пакета - только если API его не вернул); sing-box подключается к постоянной сессии SOAX, когда deploy проверил вход в неё, программа `soax-auto` держит её и при сбоях расширяет правила по шагам, см. [soax-auto.md](soax-auto.md) |
+| `kalimera-deploy --resume --enable-soax-auto` | только с RU-прокси SOAX: спрашивает ключ API, пакет, регион, города, операторов и тип сети (пароль пакета - только если API его не вернул); sing-box подключается к постоянной сессии SOAX, когда deploy проверил вход в неё, программа `soax-auto` держит её и при сбоях расширяет правила по шагам, см. [soax-auto.md](soax-auto.md); с ключом администратора - отдельный пакет SOAX для каскада или ключ только к существующему пакету, см. [soax-package.md](soax-package.md) |
 | `kalimera-deploy --resume --disable-soax-auto` | выключает автонастройку; sing-box возвращается к прежнему имени пользователя SOAX, если deploy проверил этот вход (иначе останавливается, ничего не меняя, и объясняет, как исправить), настройки в inventory сохраняются |
 | `kalimera-deploy --resume --enable-telegram` | спрашивает токен собственного бота и chat ID |
 | `kalimera-deploy --resume --disable-telegram` | выключает уведомления и удаляет токен из Vault |
@@ -649,7 +649,8 @@ proxy-trackers remove              # убрать домены этого спи
 область, `cascade-check` - строку «RU-прокси (sing-box)». Сколько трафика ушло
 через прокси по доменам с запуска сборщика: `ru-proxy traffic`, см.
 [proxy-traffic.md](proxy-traffic.md). После включения автонастройки SOAX:
-`soax-auto status`. После включения Telegram: `telegram-test`.
+`soax-auto status`, баланс аккаунта SOAX - `soax-auto balance`. После включения
+Telegram: `telegram-test`.
 
 Команда `ru-proxy-set` создаёт постоянное локальное переопределение endpoint и
 учётных данных, проверяет конфигурацию, восстанавливает `sb-ru` и таблицу `200`,
@@ -719,7 +720,7 @@ EXIT, ключ мог остаться на этом сервере; в inventor
 | 8 | `--enable-dns-signature`, `--disable-dns-signature` | подтверждение |
 | 9 | `--enable-dns-via-exit`, `--disable-dns-via-exit` | ничего |
 | 10 | `--enable-exit-warp`, `--disable-exit-warp` | при включении - согласие с условиями Cloudflare WARP |
-| 11 | `--enable-ru-proxy`, `--enable-soax-auto`, `--disable-soax-auto`, `--disable-ru-proxy` | при включении прокси - адрес, порт, учётные данные SOCKS5 и область; при включении автонастройки SOAX - ключ API, пакет, регион, города, операторы и тип сети |
+| 11 | `--enable-ru-proxy`, `--enable-soax-auto`, `--disable-soax-auto`, `--disable-ru-proxy` | при включении прокси - адрес, порт, учётные данные SOCKS5 и область; при включении автонастройки SOAX - ключ API (или ключ администратора и отдельный пакет), пакет, регион, города, операторы и тип сети |
 | 12 | `--enable-telegram`, `--disable-telegram` | при включении - токен бота и chat ID |
 | 13 | `--enable-front-site`, `--disable-front-site` | при включении - язык и название сайта |
 

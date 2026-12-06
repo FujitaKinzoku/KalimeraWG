@@ -58,7 +58,14 @@ API, перезагрузка ENTRY, узел без адреса или сбо�
 
 Состояние лежит в /run и после перезагрузки начинается заново; в /var/lib -
 только последний исправный уровень, отпечаток настроек и уровень, который
-программа последней записала у SOAX.
+программа последней записала у SOAX, и сведения о балансе аккаунта.
+
+Баланс аккаунта SOAX (кредиты общие для всех пакетов) программа читает раз в
+час, после работы с сессией и только если на это хватает обращений к API:
+остаток, расход в сутки по тому, как убывает баланс, и на сколько хватит с
+учётом сроков блоков кредитов. Когда остаток на исходе, она один раз сообщает
+об этом в Telegram (awg-telegram-monitor --notify), напоминает не чаще раза в
+сутки и сообщает о пополнении. Ошибки баланса и отправки на сессию не влияют.
 """
 
 from __future__ import annotations
@@ -68,7 +75,9 @@ import calendar
 import fcntl
 import hashlib
 import hmac
+import http.client
 import json
+import math
 import os
 import re
 import shutil
@@ -76,10 +85,12 @@ import socket
 import ssl
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from datetime import datetime, timezone
 from pathlib import Path
 
 # >>> kalimera-ui: общий блок оформления вывода программ KalimeraWG.
@@ -311,6 +322,57 @@ API_TIMEOUT = 15.0
 TICK_TIMEOUT = 120
 NO_NODE_400 = re.compile(r"region|city|isp|operator|carrier|location|parent|node", re.IGNORECASE)
 ACCOUNT_400 = re.compile(r"limit|suspend|paus|credit|traffic|balance|quota", re.IGNORECASE)
+# Баланс аккаунта SOAX (раздел «Баланс аккаунта»). Расход по изменению баланса
+# считается, когда наблюдений не меньше 12 часов; история - 8 суток.
+BALANCE_MIN_SPAN = 43200
+BALANCE_HISTORY = 8 * 86400
+# Из «на исходе» в «в порядке» - только с запасом в полтора порога: уровень не
+# мечется у границы.
+BALANCE_RECOVER_FACTOR = 1.5
+# Неотправленное сообщение повторяется через 10 минут, а не каждую проверку.
+BALANCE_NOTICE_RETRY = 600
+# Нет связи или сбой API: следующая попытка через 10 минут. Нет права
+# account:read: через сутки или сразу после смены ключа.
+BALANCE_ERROR_RETRY = 600
+BALANCE_SCOPE_RETRY = 86400
+# Отметка «сделано тогда-то» (сообщение, чтение сведений, проверка баланса)
+# позже нынешнего времени больше чем на 10 минут - сделано, пока часы спешили
+# (например, до синхронизации времени после загрузки): такая отметка считается
+# отсутствующей, иначе она держала бы напоминания и перечитывание сведений,
+# пока часы её не догонят, - хоть годы.
+BALANCE_FUTURE_MARGIN = 600
+# Права ключа, сведения об аккаунте и подписке - раз в сутки; аналитика SOAX за
+# 7 дней - раз в 6 часов.
+BALANCE_DAILY = 86400
+BALANCE_ANALYTICS = 21600
+BALANCE_ANALYTICS_DAYS = 7
+# Кредиты, которые сгорят неизрасходованными в ближайшие 14 дней, называются.
+BALANCE_EXPIRY_NOTE_DAYS = 14
+# После 60 секунд проверки баланс откладывается до следующей (её обрывают через
+# TICK_TIMEOUT), и нужно не меньше 4 свободных обращений к API.
+BALANCE_TICK_BUDGET = 60
+BALANCE_CALLS = 4
+# Всё, что делает шаг баланса, кончается к 105-й секунде проверки: запас 15 с до
+# TICK_TIMEOUT на запись файлов. Обращение к API начинается, только если успеет
+# до этого срока (API_TIMEOUT, с паузой после 429 - и она), иначе обновление
+# продолжается в следующей проверке. Начатое обращение срок тоже не переживёт:
+# его ждут не дольше, чем осталось до срока (bounded_call), вместе с поиском
+# адреса, соединением, TLS и медленным телом ответа.
+BALANCE_DEADLINE = 105
+# Сообщение в Telegram: awg-telegram-monitor ждёт ответа до 30 с (curl
+# --max-time 30), программа ждёт его до 40 с, чтобы медленная, но удачная
+# отправка не считалась неудачной и не повторялась. Меньше 35 с до срока -
+# сообщение уходит в следующей проверке.
+NOTIFY_TIMEOUT = 40
+NOTIFY_MIN_TIME = 35
+# Состояния блоков кредитов, которые уже нельзя потратить. Список SOAX не описан.
+BALANCE_SPENT_STATUSES = frozenset({
+    "expired", "inactive", "cancelled", "canceled", "void", "depleted", "exhausted", "used", "refunded",
+})
+BALANCE_ORDER = {"ok": 0, "low": 1, "critical": 2, "empty": 3}
+TELEGRAM_LIMIT = 4000
+# Часы для срока проверки таймера; тесты подменяют.
+clock = time.monotonic
 
 
 class ConfigError(ValueError):
@@ -399,6 +461,37 @@ class Config:
         self.probe_timeout = float(document.get("probe_timeout", 8))
         self.package_check_interval = int(document.get("package_check_interval", 120))
         self.probe_cache = int(document.get("probe_cache", 90))
+        self.balance_settings(document)
+
+    def balance_settings(self, document: dict) -> None:
+        """Баланс аккаунта. Нет ключа balance_enabled - баланс не отслеживается, как раньше."""
+        self.balance_enabled = document.get("balance_enabled", False) is True
+        try:
+            self.balance_interval = int(document.get("balance_interval", 3600))
+            self.balance_low_days = float(document.get("balance_low_days", 7))
+            self.balance_critical_days = float(document.get("balance_critical_days", 2))
+            self.balance_low_credits = float(document.get("balance_low_credits", 10))
+            self.balance_critical_credits = float(document.get("balance_critical_credits", 2))
+            self.balance_burn_window = int(document.get("balance_burn_window", 259200))
+            self.balance_remind_seconds = int(document.get("balance_remind_seconds", 86400))
+        except (TypeError, ValueError):
+            raise ConfigError("пороги и сроки баланса SOAX: числа") from None
+        if self.balance_interval < 600 or self.balance_burn_window < BALANCE_MIN_SPAN or self.balance_remind_seconds < 3600:
+            raise ConfigError(
+                "баланс SOAX: обновление не чаще раза в 10 минут, расход - за срок от 12 часов, "
+                "напоминание - не чаще раза в час"
+            )
+        if not self.balance_low_days >= self.balance_critical_days >= 0 or                 not self.balance_low_credits >= self.balance_critical_credits >= 0:
+            raise ConfigError("пороги баланса SOAX: «на исходе» не меньше «почти исчерпан», оба не меньше нуля")
+        command = document.get("balance_notify_command", [])
+        if not isinstance(command, list) or not all(isinstance(part, str) and part for part in command):
+            raise ConfigError("команда сообщений о балансе SOAX: список строк")
+        self.balance_notify_command = list(command)
+        self.balance_telegram = str(document.get("balance_telegram", "none"))
+        if self.balance_telegram not in ("on", "off", "none"):
+            raise ConfigError("сообщения о балансе SOAX в Telegram: on, off или none")
+        self.balance_label = document.get("balance_label", True) is True
+        self.package_name = str(document.get("package_name", "") or "")[:50]
 
     @staticmethod
     def city_list(value: object) -> tuple[list[str], dict[str, list[str] | None]]:
@@ -607,11 +700,23 @@ class ApiError(Exception):
         return f"API SOAX ответил {self.status}: {self.detail}"
 
 
+class ApiNotJson(ApiError):
+    """Удачный код, но ответ не в формате JSON (например, страница обслуживания
+    CDN вместо API): сбой, который может пройти сам, а не перемена в ответах SOAX."""
+
+
 class ApiBudgetError(ApiError):
     """Обращений к API за одну проверку больше, чем разрешено."""
 
     def __init__(self) -> None:
         super().__init__(-1, "лимит обращений к API за одну проверку исчерпан")
+
+
+class ApiDeadlineError(ApiBudgetError):
+    """Обращение не успело бы до срока проверки (SoaxApi.deadline): продолжение в следующей."""
+
+    def __init__(self) -> None:
+        ApiError.__init__(self, -1, "время проверки на исходе; продолжение в следующей")
 
 
 class SessionGone(Exception):
@@ -681,6 +786,36 @@ def urllib_transport(method: str, url: str, headers: dict, data: bytes | None, t
         return error.code, {k.lower(): v for k, v in (error.headers or {}).items()}, body
 
 
+def bounded_call(call, seconds: float):
+    """call() не дольше seconds секунд по часам: иначе ApiDeadlineError.
+
+    Тайм-аут urllib - на каждую операцию с сокетом, а поиск адреса им не
+    ограничен вовсе: медленный DNS, несколько адресов, каждый до тайм-аута, или
+    тело, которое приходит по байту, тянут обращение сколько угодно. Поэтому
+    обращение идёт в отдельном потоке, а ждут его не дольше срока. Опоздавший
+    поток бросается (daemon): запросы шага баланса только читают, его ответ
+    никому не нужен, а процесс проверки вскоре кончается. Не SIGALRM: сигнал не
+    прерывает getaddrinfo (обработчик выполняется, только когда libc вернёт
+    управление) и мог бы сработать посреди записи файлов.
+    """
+    result: dict = {}
+
+    def run() -> None:
+        try:
+            result["value"] = call()
+        except BaseException as error:  # noqa: BLE001 - передаётся в вызывающий поток
+            result["error"] = error
+
+    worker = threading.Thread(target=run, name="soax-api", daemon=True)
+    worker.start()
+    worker.join(max(0.0, seconds))
+    if worker.is_alive():
+        raise ApiDeadlineError()
+    if "error" in result:
+        raise result["error"]
+    return result["value"]
+
+
 def error_detail(body: bytes) -> str:
     """Текст ошибки API: detail, error или список ошибок проверки полей."""
     try:
@@ -727,6 +862,10 @@ class SoaxApi:
         self.max_calls = max_calls
         self.timeout = timeout
         self.calls = 0
+        # Срок по часам clock, после которого обращение не начинается и до
+        # которого начатое ждут (None - без срока), и был ли в этой проверке ответ 429.
+        self.deadline: float | None = None
+        self.rate_limited = False
 
     def __repr__(self) -> str:  # ключ не должен попасть в вывод даже случайно
         return f"SoaxApi(base={self.base!r}, calls={self.calls})"
@@ -738,6 +877,10 @@ class SoaxApi:
     @property
     def calls_left(self) -> int:
         return max(0, self.max_calls - self.calls)
+
+    def in_time(self, pause: float = 0.0) -> bool:
+        """Успеет ли обращение (после паузы pause) до срока проверки."""
+        return self.deadline is None or clock() + pause + self.timeout <= self.deadline
 
     def request(self, method: str, path: str, query: dict | None = None, body: object = None):
         query = {key: value for key, value in (query or {}).items() if value not in (None, "")}
@@ -753,15 +896,32 @@ class SoaxApi:
         for attempt in (1, 2):
             if self.calls >= self.max_calls:
                 raise ApiBudgetError()
+            # Со сроком (шаг баланса) обращение ждут не дольше, чем до срока
+            # (bounded_call); без срока (работа с сессией) - как прежде.
+            left = None if self.deadline is None else self.deadline - clock()
+            if left is not None and left < self.timeout:
+                raise ApiDeadlineError()
             self.calls += 1
             try:
-                status, answer_headers, payload = self.transport(method, url, headers, data, self.timeout)
-            except (urllib.error.URLError, OSError, ValueError) as error:
+                if left is None:
+                    status, answer_headers, payload = self.transport(method, url, headers, data, self.timeout)
+                else:
+                    wait = min(self.timeout, left)
+                    status, answer_headers, payload = bounded_call(
+                        lambda: self.transport(method, url, headers, data, wait), left)
+            except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError) as error:
+                # HTTPException - оборванный или искажённый ответ (IncompleteRead,
+                # LineTooLong, BadStatusLine): такой же сбой связи, как обрыв соединения.
                 reason = getattr(error, "reason", error)
                 raise ApiError(0, f"нет связи с API SOAX: {type(reason).__name__}") from None
+            if status == 429:
+                self.rate_limited = True
             if status == 429 and attempt == 1:
                 # Ограничение частоты: подождать, сколько просит SOAX, и повторить один раз.
-                self.sleep(min(retry_after(answer_headers) or 1.0, 10.0))
+                pause = min(retry_after(answer_headers) or 1.0, 10.0)
+                if not self.in_time(pause):
+                    raise ApiDeadlineError()
+                self.sleep(pause)
                 continue
             if 300 <= status < 400:
                 raise ApiError(status, "API SOAX перенаправил запрос; ключ по новому адресу не отправлялся")
@@ -772,7 +932,7 @@ class SoaxApi:
             try:
                 return json.loads(payload.decode("utf-8"))
             except (UnicodeDecodeError, ValueError):
-                raise ApiError(status, "ответ не в формате JSON") from None
+                raise ApiNotJson(status, "ответ не в формате JSON") from None
         raise ApiError(429, "превышена частота обращений")  # pragma: no cover
 
     # Пути API.
@@ -848,6 +1008,59 @@ class SoaxApi:
         if not isinstance(value, (int, float)) or isinstance(value, bool):
             raise ApiError(200, "в ответе нет объёма трафика")
         return float(value)
+
+    # Баланс аккаунта (право account:read) и расход кредитов (proxy:analytics:read).
+
+    def key_tag(self) -> str:
+        """Отпечаток ключа: сменился ключ - сведения о его правах читаются заново."""
+        return hmac.new(self._key.encode("utf-8"), b"kalimera-soax-balance\0", hashlib.sha256).hexdigest()[:16]
+
+    def account_credits(self) -> list:
+        """Блоки кредитов аккаунта: остаток и срок каждого (разбирает normalize_blocks)."""
+        answer = self.request("GET", "/account/credits")
+        if not isinstance(answer, list):
+            raise ApiError(200, "в ответе нет списка блоков кредитов")
+        return answer
+
+    def account_info(self) -> dict:
+        answer = self.request("GET", "/account")
+        return answer if isinstance(answer, dict) else {}
+
+    def account_subscription(self) -> dict:
+        answer = self.request("GET", "/account/subscription")
+        return answer if isinstance(answer, dict) else {}
+
+    def usage_summary(self, from_ts: int, to_ts: int) -> dict:
+        """Расход кредитов и трафик пакета этого каскада за срок (selected_period)."""
+        body = {"from_date": api_time(from_ts), "to_date": api_time(to_ts), "package_ids": [self.package_id]}
+        answer = self.request("POST", "/proxy/analytics/summary", body=body)
+        period = answer.get("selected_period") if isinstance(answer, dict) else None
+        return period if isinstance(period, dict) else {}
+
+    def credits_burned(self, from_ts: int, to_ts: int, package_ids: list[str] | None = None) -> float:
+        """Сколько кредитов потрачено за срок: сумма по дням и уровням."""
+        body: dict = {"from_date": api_time(from_ts), "to_date": api_time(to_ts)}
+        if package_ids is not None:
+            body["package_ids"] = list(package_ids)
+        answer = self.request("POST", "/proxy/analytics/credits-burned", body=body)
+        if not isinstance(answer, list):
+            raise ApiError(200, "в ответе нет расхода кредитов")
+        total = 0.0
+        for item in answer:
+            data = item.get("data") if isinstance(item, dict) else None
+            for entry in data if isinstance(data, list) else []:
+                value = entry.get("value") if isinstance(entry, dict) else None
+                if is_number(value):
+                    total += float(value)
+        return total
+
+
+def api_time(stamp: int) -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(int(stamp)))
+
+
+def is_number(value: object) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
 
 
 def read_key(path: Path) -> str:
@@ -940,6 +1153,16 @@ def run_command(argv: list[str], timeout: int = 10) -> subprocess.CompletedProce
         return subprocess.run(argv, capture_output=True, text=True, timeout=timeout, check=False)
     except (OSError, subprocess.SubprocessError) as error:
         return subprocess.CompletedProcess(argv, 1, "", str(error))
+
+
+def run_quiet(argv: list[str], timeout: int = 15) -> int:
+    """Код возврата команды без её вывода (отправка сообщения в Telegram)."""
+    try:
+        return subprocess.run(
+            argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=timeout, check=False
+        ).returncode
+    except (OSError, subprocess.SubprocessError):
+        return 1
 
 
 def log(message: str) -> None:
@@ -1698,6 +1921,1040 @@ def maybe_analytics(cfg: Config, api: SoaxApi, state: dict, now: int) -> None:
         state["analytics"] = {"at": now, "day": day, "error": text}
 
 
+# --- Баланс аккаунта ---
+#
+# Кредиты SOAX общие для всех пакетов аккаунта, и при нуле SOAX останавливает
+# все пакеты (407 PACKAGE_NO_CREDITS). Ключ, ограниченный пакетом, в аналитике
+# видит только свой пакет, поэтому расход всего аккаунта программа считает сама:
+# по тому, как между чтениями убывают блоки кредитов. Сгоревшие по сроку блоки
+# расходом не считаются, пополнение замечается отдельно. Аналитика SOAX - только
+# пока наблюдений меньше 12 часов. Состояние - /var/lib/kalimera-soax-auto/
+# balance.json, без секретов: переживает перезагрузку, и вместе с ним - то, о
+# чём уже сообщено в Telegram.
+
+
+def empty_balance() -> dict:
+    return {
+        "version": 1,
+        # Отпечаток ключа (SoaxApi.key_tag): по нему видно, что deploy поставил новый ключ.
+        "key_tag": "",
+        "key": None,
+        # Последнее удачное чтение кредитов и когда обновлять дальше.
+        "checked": None,
+        "next_at": 0,
+        "forced_at": 0,
+        "error": None,
+        "warning": "",
+        "blocks": [],
+        "usable": 0.0,
+        # Счётчик потраченного с начала наблюдений и его значения по времени.
+        "burned_total": 0.0,
+        "samples": [],
+        "rate": None,
+        "package_burn": None,
+        "bootstrap": None,
+        "runway": None,
+        "account": None,
+        "subscription": None,
+        "topped_up_at": None,
+        "level": "unknown",
+        "alert": empty_alert(),
+    }
+
+
+def empty_alert() -> dict:
+    return {"episode_level": None, "since": None, "notified_at": None, "last": None, "pending": None}
+
+
+def balance_path(cfg: Config) -> Path:
+    return cfg.data_dir / "balance.json"
+
+
+# Вид записей balance.json: поле - допустимые типы (i - целое, t - время в
+# секундах от 1970 года, от 0 до 2**33 (год 2242), n - конечное число, s -
+# строка, b - да/нет, z - null, d - объект, l - список). Испорченный файл не
+# должен ронять ни проверку, ни экраны: запись не того вида считается
+# отсутствующей, а испорченные цифры - неизвестными.
+TIME_LIMIT = 2 ** 33
+SHAPE_KINDS = {
+    "i": lambda value: isinstance(value, int) and not isinstance(value, bool),
+    "t": lambda value: isinstance(value, int) and not isinstance(value, bool) and 0 <= value < TIME_LIMIT,
+    "n": lambda value: is_number(value) and math.isfinite(float(value)),
+    "s": lambda value: isinstance(value, str),
+    "b": lambda value: isinstance(value, bool),
+    "z": lambda value: value is None,
+    "d": lambda value: isinstance(value, dict),
+    "l": lambda value: isinstance(value, list),
+}
+BLOCK_SHAPE = {"id": "s", "balance": "n", "initial": "nz", "expiry": "tz", "effective": "tz", "status": "s",
+               "usable": "b"}
+RATE_SHAPE = {"per_day": "n", "source": "s", "span": "i"}
+RUNWAY_SHAPE = {"days_left": "nz", "runs_out_at": "tz", "expiring": "dz"}
+EXPIRING_SHAPE = {"amount": "n", "lost": "nz", "at": "t"}
+KEY_SHAPE = {"at": "t", "restricted": "bz", "scopes": "lz"}
+ERROR_SHAPE = {"kind": "s", "text": "s", "at": "t"}
+DETAIL_SHAPES = {
+    "account": {"status": "s", "plan": "s"},
+    "subscription": {"plan": "s", "status": "s", "period_end": "tz", "end_date": "tz"},
+    "package_burn": {"per_day": "n", "traffic_gb": "nz", "days": "i"},
+    "bootstrap": {"per_day": "n"},
+}
+ALERT_SHAPE = {"since": "tz", "notified_at": "tz", "last": "dz", "pending": "dz"}
+LAST_SHAPE = {"kind": "s", "level": "s", "at": "t", "title": "s", "sent": "b"}
+PENDING_SHAPE = {"kind": "s", "retry_at": "t"}
+BALANCE_FIGURES = ("checked", "blocks", "usable", "burned_total", "samples", "rate", "runway", "topped_up_at", "level")
+
+
+def shaped(value: object, shape: dict, required: tuple = ()) -> bool:
+    """Объект этого вида: обязательные поля есть, у каждого поля допустимый тип."""
+    if not isinstance(value, dict) or any(field not in value for field in required):
+        return False
+    return all(field not in value or any(SHAPE_KINDS[kind](value[field]) for kind in kinds)
+               for field, kinds in shape.items())
+
+
+def balance_figures_ok(data: dict) -> bool:
+    runway_ = data.get("runway")
+    return (
+        data.get("checked") is None or SHAPE_KINDS["t"](data.get("checked"))
+    ) and (
+        isinstance(data.get("blocks"), list)
+        and all(shaped(item, BLOCK_SHAPE, ("balance", "usable")) for item in data["blocks"])
+    ) and SHAPE_KINDS["n"](data.get("usable")) and SHAPE_KINDS["n"](data.get("burned_total")) and (
+        data.get("rate") is None or shaped(data["rate"], RATE_SHAPE, ("per_day",))
+    ) and (
+        runway_ is None or (shaped(runway_, RUNWAY_SHAPE) and (
+            runway_.get("expiring") is None or shaped(runway_["expiring"], EXPIRING_SHAPE, ("amount", "at"))))
+    ) and (
+        data.get("topped_up_at") is None or SHAPE_KINDS["t"](data.get("topped_up_at"))
+    ) and data.get("level") in (*BALANCE_ORDER, "unknown")
+
+
+def clean_balance(data: dict) -> dict:
+    """Привести прочитанный balance.json к ожидаемому виду (см. SHAPE_KINDS)."""
+    blank = empty_balance()
+    if not balance_figures_ok(data):
+        for key in BALANCE_FIGURES:
+            data[key] = blank[key]
+    data["samples"] = [item for item in data.get("samples") or []
+                       if isinstance(item, list) and len(item) == 2 and SHAPE_KINDS["t"](item[0])
+                       and SHAPE_KINDS["n"](item[1])] if isinstance(data.get("samples"), list) else []
+    for key in ("key_tag", "warning"):
+        if not isinstance(data.get(key), str):
+            data[key] = blank[key]
+    for key in ("next_at", "forced_at"):
+        if not SHAPE_KINDS["t"](data.get(key)):
+            data[key] = 0
+    if not (data.get("key") is None or shaped(data["key"], KEY_SHAPE)) or not all(
+            isinstance(scope, str) for scope in (data["key"] or {}).get("scopes") or []):
+        data["key"] = None
+    if not (data.get("error") is None or shaped(data["error"], ERROR_SHAPE)):
+        data["error"] = None
+    for name, shape in DETAIL_SHAPES.items():
+        record = data.get(name)
+        if record is not None and not shaped(record, {"at": "t", "error": "s", "retry_at": "t", **shape}, ("at",)):
+            data[name] = None
+    alert = data.get("alert")
+    if not shaped(alert, ALERT_SHAPE) or alert.get("episode_level") not in (*BALANCE_ORDER, None) or not (
+        alert.get("last") is None or shaped(alert["last"], LAST_SHAPE)
+    ) or not (alert.get("pending") is None or shaped(alert["pending"], PENDING_SHAPE)):
+        data["alert"] = empty_alert()
+    for key, value in empty_alert().items():
+        data["alert"].setdefault(key, value)
+    return data
+
+
+def load_balance(cfg: Config) -> tuple[dict, bool]:
+    """Сведения balance.json и признак, что файл был испорчен и приведён к виду."""
+    data = empty_balance()
+    try:
+        saved = json.loads(balance_path(cfg).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return data, False
+    if not isinstance(saved, dict) or saved.get("version") != 1:
+        return data, False
+    for key in data:
+        if key in saved:
+            data[key] = saved[key]
+    before = json.dumps(data, sort_keys=True, default=repr)
+    data = clean_balance(data)
+    return data, json.dumps(data, sort_keys=True, default=repr) != before
+
+
+def read_balance(cfg: Config) -> dict:
+    return load_balance(cfg)[0]
+
+
+def write_balance(cfg: Config, data: dict) -> None:
+    atomic_write(balance_path(cfg), json.dumps(data, ensure_ascii=False, sort_keys=True) + "\n")
+
+
+def scope_names(value: object) -> list[str] | None:
+    """Права ключа из ответа /api-keys/me; None - определить нельзя."""
+    if isinstance(value, str):
+        items: list = re.split(r"[\s,]+", value)
+    elif isinstance(value, list):
+        items = [item.get("name") if isinstance(item, dict) else item for item in value]
+    else:
+        return None
+    names = [item.strip() for item in items if isinstance(item, str) and item.strip()]
+    return names or None
+
+
+def parse_time(value: object) -> int | None:
+    """Дата ISO 8601 (Z или смещение) в секундах; без пояса - UTC; не разобрать - None."""
+    if not isinstance(value, str) or not value.strip():
+        return None
+    text = value.strip()
+    if text[-1:] in ("Z", "z"):
+        text = text[:-1] + "+00:00"
+    try:
+        stamp = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if stamp.tzinfo is None:
+        stamp = stamp.replace(tzinfo=timezone.utc)
+    try:
+        return int(stamp.timestamp())
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
+def credit_number(value: object) -> float | None:
+    """Число кредитов: число или строка с конечным числом («120.0»); иначе None."""
+    if isinstance(value, str):
+        try:
+            value = float(value.strip())
+        except ValueError:
+            return None
+    if not is_number(value) or not math.isfinite(float(value)):
+        return None
+    return float(value)
+
+
+BLOCK_UNREADABLE = "SOAX вернул блок кредитов без числа"
+
+
+def normalize_blocks(raw: list, now: int) -> tuple[list[dict], str]:
+    """Блоки кредитов в своём виде и ошибка, если какой-то блок не разобран.
+
+    Тратить можно блок с остатком больше нуля, сроком позже нынешнего (или без
+    срока) и не в одном из состояний «потрачен», «истёк» и подобных. Блок, срок
+    действия которого ещё не начался, тоже считается: так проще, а SOAX его
+    состояния не описывает. Блок без числа остатка не пропускается молча:
+    без него сумма была бы меньше настоящей, вплоть до ложного «кредиты
+    кончились», поэтому такой ответ целиком считается неудачным чтением.
+    Начальный остаток (initial_balance) в расчётах не участвует и может
+    отсутствовать.
+    """
+    blocks: list[dict] = []
+    for index, item in enumerate(raw):
+        balance = credit_number(item.get("balance")) if isinstance(item, dict) else None
+        if balance is None:
+            return [], BLOCK_UNREADABLE
+        expiry = parse_time(item.get("expiry_date"))
+        status = normal(item.get("status"))
+        block = {
+            "id": str(item.get("id") or f"#{index}")[:64],
+            "balance": max(0.0, balance),
+            "initial": credit_number(item.get("initial_balance")),
+            "expiry": expiry,
+            "effective": parse_time(item.get("effective_date")),
+            "status": status[:32],
+        }
+        block["usable"] = (
+            block["balance"] > 0 and (expiry is None or expiry > now) and status not in BALANCE_SPENT_STATUSES
+        )
+        blocks.append(block)
+    return blocks, ""
+
+
+def usable_total(blocks: list[dict]) -> float:
+    return round(sum(float(block.get("balance") or 0) for block in blocks if block.get("usable")), 6)
+
+
+def burn_increment(previous: list[dict], blocks: list[dict], now: int) -> float:
+    """Сколько кредитов потрачено между двумя чтениями.
+
+    Блок есть в обоих: убыль остатка (если блок не истёк - сгоревшее по сроку не
+    расход). Блок пропал: истёк его срок (не позже чем через час) - не расход,
+    иначе потрачен весь остаток. Новые блоки и рост остатка - пополнение.
+    """
+    current = {str(block.get("id")): block for block in blocks}
+    burned = 0.0
+    for old in previous:
+        if not isinstance(old, dict):
+            continue
+        before = float(old.get("balance") or 0)
+        expiry = old.get("expiry")
+        new = current.get(str(old.get("id")))
+        if new is None:
+            if isinstance(expiry, int) and expiry <= now + 3600:
+                continue
+            burned += before
+            continue
+        expired = (isinstance(new.get("expiry"), int) and new["expiry"] <= now + 3600) or \
+            new.get("status") in BALANCE_SPENT_STATUSES - {"depleted", "exhausted", "used"}
+        if not expired:
+            burned += max(0.0, before - float(new.get("balance") or 0))
+    return round(burned, 6)
+
+
+def balance_span(cfg: Config, data: dict, now: int) -> tuple[int, float] | None:
+    """Самое раннее наблюдение в окне расхода: (секунд назад, счётчик тогда)."""
+    start = now - cfg.balance_burn_window
+    for sample in data.get("samples") or []:
+        if isinstance(sample, list) and len(sample) == 2 and isinstance(sample[0], int) and sample[0] >= start:
+            return now - sample[0], float(sample[1])
+    return None
+
+
+def burn_rate(cfg: Config, data: dict, now: int) -> dict | None:
+    """Расход в сутки: по изменению баланса, аналитика аккаунта или пакета; None - неизвестен."""
+    first = balance_span(cfg, data, now)
+    if first is not None and first[0] >= BALANCE_MIN_SPAN:
+        span, burned_then = first
+        per_day = max(0.0, float(data.get("burned_total") or 0) - burned_then) / span * 86400
+        return {"per_day": round(per_day, 4), "source": "balance", "span": span}
+    key = data.get("key") if isinstance(data.get("key"), dict) else {}
+    boot = data.get("bootstrap") if isinstance(data.get("bootstrap"), dict) else {}
+    if key.get("restricted") is False and is_number(boot.get("per_day")):
+        return {"per_day": float(boot["per_day"]), "source": "analytics_account", "span": BALANCE_ANALYTICS_DAYS * 86400}
+    package = data.get("package_burn") if isinstance(data.get("package_burn"), dict) else {}
+    if is_number(package.get("per_day")):
+        return {"per_day": float(package["per_day"]), "source": "analytics_package",
+                "span": BALANCE_ANALYTICS_DAYS * 86400}
+    return None
+
+
+def runway(blocks: list[dict], per_day: float | None, now: int) -> dict:
+    """На сколько хватит кредитов, если тратить их в порядке SOAX.
+
+    SOAX сначала тратит блок, срок которого кончается раньше; блоки без срока -
+    последними. Остаток блока, срок которого кончится раньше, чем его потратят,
+    сгорает: такие кредиты не продлевают срок, и первый такой блок называется.
+    """
+    usable = sorted(
+        ((float(block["balance"]), block.get("expiry")) for block in blocks if block.get("usable")),
+        key=lambda item: (item[1] is None, item[1] or 0),
+    )
+    note_until = now + BALANCE_EXPIRY_NOTE_DAYS * 86400
+    if not per_day or per_day <= 0:
+        expiring = next(
+            ({"amount": round(amount, 4), "lost": None, "at": expiry}
+             for amount, expiry in usable if expiry is not None and expiry <= note_until),
+            None,
+        )
+        return {"days_left": None, "runs_out_at": None, "expiring": expiring}
+    rate = per_day / 86400
+    moment = float(now)
+    expiring: dict | None = None
+    for amount, expiry in usable:
+        if expiry is not None and expiry <= moment:
+            lost = amount
+        elif expiry is None or moment + amount / rate <= expiry:
+            moment += amount / rate
+            continue
+        else:
+            lost = amount - (expiry - moment) * rate
+            moment = float(expiry)
+        if expiring is None:
+            expiring = {"amount": round(amount, 4), "lost": round(lost, 4), "at": expiry}
+    if expiring is not None and expiring["at"] > note_until:
+        expiring = None
+    return {"days_left": round((moment - now) / 86400, 4), "runs_out_at": int(moment), "expiring": expiring}
+
+
+def balance_level(cfg: Config, data: dict, previous: str | None) -> str:
+    """ok, low (на исходе), critical (почти исчерпан), empty (кончились) или unknown."""
+    if data.get("checked") is None:
+        return "unknown"
+    usable = float(data.get("usable") or 0)
+    days = (data.get("runway") or {}).get("days_left")
+    if usable <= 0.005:
+        return "empty"
+    if (days is not None and days < cfg.balance_critical_days) or (
+        cfg.balance_critical_credits > 0 and usable < cfg.balance_critical_credits
+    ):
+        return "critical"
+    if (days is not None and days < cfg.balance_low_days) or (
+        cfg.balance_low_credits > 0 and usable < cfg.balance_low_credits
+    ):
+        return "low"
+    if previous in ("low", "critical", "empty"):
+        days_ok = days is None or days >= cfg.balance_low_days * BALANCE_RECOVER_FACTOR
+        credits_ok = cfg.balance_low_credits == 0 or usable >= cfg.balance_low_credits * BALANCE_RECOVER_FACTOR
+        if not (days_ok and credits_ok):
+            return "low"
+    return "ok"
+
+
+def balance_error(cfg: Config, data: dict, error: ApiError, now: int) -> None:
+    """Чтение не удалось: прежние цифры остаются, с пометкой об ошибке."""
+    if error.status == 403:
+        detail = error.detail if "account" in error.detail.lower() else ""
+        text = f"у ключа нет права account:read ({detail})" if detail else "у ключа нет права account:read"
+        data["error"] = {"kind": "scope", "text": text[:200], "at": now}
+        data["next_at"] = now + BALANCE_SCOPE_RETRY
+        return
+    if error.status == 401:
+        data["error"] = {"kind": "key", "text": str(error)[:200], "at": now}
+        data["next_at"] = now + cfg.balance_interval
+        return
+    kind = "network" if error.status == 0 else "api"
+    data["error"] = {"kind": kind, "text": str(error)[:200], "at": now}
+    data["next_at"] = now + BALANCE_ERROR_RETRY
+
+
+def has_scope(data: dict, scope: str) -> bool:
+    """Есть ли у ключа право; права неизвестны - считается, что есть (ответ скажет)."""
+    scopes = (data.get("key") or {}).get("scopes")
+    return not isinstance(scopes, list) or scope in scopes
+
+
+def past_stamp(value: object, now: int) -> int | None:
+    """Отметка времени, если она не впереди часов (см. BALANCE_FUTURE_MARGIN); иначе None."""
+    if isinstance(value, int) and not isinstance(value, bool) and value <= now + BALANCE_FUTURE_MARGIN:
+        return value
+    return None
+
+
+def is_fresh(record: object, now: int, seconds: int) -> bool:
+    stamp = past_stamp(record.get("at"), now) if isinstance(record, dict) else None
+    return stamp is not None and now - stamp < seconds
+
+
+def refresh_balance(cfg: Config, api: SoaxApi, data: dict, now: int, tag: str) -> None:
+    """Прочитать у SOAX кредиты и всё, что нужно для расхода; посчитать уровень.
+
+    Обязательны два обращения: права ключа (раз в сутки) и кредиты. Остальные
+    (аккаунт, подписка, аналитика) - только если на них хватает обращений: иначе
+    они будут при следующем обновлении.
+    """
+    if data.get("key_tag") != tag:
+        data["key_tag"] = tag
+        data["key"] = None
+    if not is_fresh(data.get("key"), now, BALANCE_DAILY):
+        try:
+            info = api.key_info()
+        except ApiBudgetError:
+            raise
+        except ApiError as error:
+            balance_error(cfg, data, error, now)
+            return
+        data["key"] = {"at": now, "restricted": info.get("package_ids") is not None,
+                       "scopes": scope_names(info.get("scopes"))}
+    scopes = data["key"].get("scopes")
+    if isinstance(scopes, list) and "account:read" not in scopes:
+        data["error"] = {"kind": "scope", "text": "у ключа нет права account:read", "at": now}
+        data["next_at"] = now + BALANCE_SCOPE_RETRY
+        return
+    try:
+        raw = api.account_credits()
+    except ApiBudgetError:
+        raise
+    except ApiError as error:
+        balance_error(cfg, data, error, now)
+        return
+    blocks, problem = normalize_blocks(raw, now)
+    if problem:
+        # Прежние цифры и уровень остаются, сообщения нет; повтор через 10 минут.
+        data["error"] = {"kind": "api", "text": problem, "at": now}
+        data["next_at"] = now + BALANCE_ERROR_RETRY
+        return
+    usable = usable_total(blocks)
+    if data.get("checked") is not None:
+        data["burned_total"] = round(float(data.get("burned_total") or 0)
+                                     + burn_increment(data.get("blocks") or [], blocks, now), 6)
+        before = float(data.get("usable") or 0)
+        if usable - before >= max(1.0, before * 0.05):
+            data["topped_up_at"] = now
+    samples = [item for item in data.get("samples") or []
+               if isinstance(item, list) and len(item) == 2 and isinstance(item[0], int)
+               and now - BALANCE_HISTORY <= item[0] < now]
+    data["samples"] = (samples + [[now, float(data.get("burned_total") or 0)]])[-500:]
+    data.update(blocks=blocks, usable=usable, warning="", error=None)
+    retry = refresh_details(cfg, api, data, now)
+    data["rate"] = burn_rate(cfg, data, now)
+    data["runway"] = runway(blocks, (data["rate"] or {}).get("per_day"), now)
+    data["checked"] = now
+    data["level"] = balance_level(cfg, data, data.get("level"))
+    data["next_at"] = now + {"tick": 0, "soon": BALANCE_ERROR_RETRY}.get(retry, cfg.balance_interval)
+
+
+def detail_fresh(record: object, now: int, seconds: int) -> bool:
+    """Свежи ли сведения; после временного сбоя - до срока повтора (retry_at).
+
+    Срок повтора дальше 10 минут вперёд (часы перевели назад или файл испорчен)
+    сведения не держит: они читаются снова.
+    """
+    if isinstance(record, dict) and isinstance(record.get("retry_at"), int):
+        return now < record["retry_at"] <= now + BALANCE_ERROR_RETRY + BALANCE_FUTURE_MARGIN
+    return is_fresh(record, now, seconds)
+
+
+def detail_error_passes(error: ApiError) -> bool:
+    """Сбой, который может пройти сам: нет связи (и тайм-аут), 408, 429, 5xx или
+    ответ не в формате JSON (страница обслуживания). Ответ JSON без нужных полей -
+    перемена в ответах SOAX: сам не пройдёт."""
+    return isinstance(error, ApiNotJson) or error.status in (0, 408, 429) or 500 <= error.status < 600
+
+
+def refresh_details(cfg: Config, api: SoaxApi, data: dict, now: int) -> str:
+    """Аккаунт и подписка раз в сутки, аналитика раз в 6 часов; ошибки - у каждого свои.
+
+    Ответ: "" - всё прочитано или ждёт своего срока; "tick" - обращения или время
+    этой проверки кончились, продолжение в следующей; "soon" - временный сбой
+    (408, 429, 5xx, нет связи, ответ не JSON), повтор через 10 минут. Остальные
+    ошибки (400, 401, 403, 404, ответ JSON не того вида) сами не пройдут: долгий
+    перерыв, сутки или 6 часов.
+    """
+    week = BALANCE_ANALYTICS_DAYS * 86400
+    steps: list[tuple[str, int, object]] = [
+        ("account", BALANCE_DAILY, lambda: account_record(api.account_info(), now)),
+        ("subscription", BALANCE_DAILY, lambda: subscription_record(api.account_subscription(), now)),
+    ]
+    if has_scope(data, "proxy:analytics:read"):
+        steps.append(("package_burn", BALANCE_ANALYTICS, lambda: package_burn_record(api.usage_summary(now - week, now), now)))
+        first = balance_span(cfg, data, now)
+        if (data.get("key") or {}).get("restricted") is False and (first is None or first[0] < BALANCE_MIN_SPAN):
+            steps.append(("bootstrap", BALANCE_ANALYTICS, lambda: {
+                "at": now, "per_day": round(api.credits_burned(now - week, now) / BALANCE_ANALYTICS_DAYS, 4),
+            }))
+    retry = ""
+    for name, seconds, read in steps:
+        if detail_fresh(data.get(name), now, seconds):
+            continue
+        if api.calls_left < 1 or not api.in_time():
+            return "tick"
+        try:
+            data[name] = read()
+        except ApiBudgetError:
+            return "tick"
+        except ApiError as error:
+            if error.status == 404 and name == "subscription":
+                data[name] = {"at": now, "error": "подписки нет"}
+            elif error.status == 403:
+                data[name] = {"at": now, "error": "у ключа нет права " + (
+                    "account:read" if name in ("account", "subscription") else "proxy:analytics:read")}
+            elif detail_error_passes(error):
+                # Временный сбой: прежние удачные сведения остаются (они уже не
+                # свежи и читаются снова при следующем обновлении), повтор через 10 минут.
+                previous = data.get(name)
+                if not isinstance(previous, dict) or previous.get("error"):
+                    data[name] = {"at": now, "error": str(error)[:200], "retry_at": now + BALANCE_ERROR_RETRY}
+                retry = "soon"
+            else:
+                # 400, 401, 404, прочие 4xx и ответ JSON не того вида (код 200): сами не
+                # пройдут, повтор - в свой срок (сутки или 6 часов), кредиты из-за
+                # них не перечитываются каждые 10 минут.
+                data[name] = {"at": now, "error": str(error)[:200]}
+    return retry
+
+
+def account_record(info: dict, now: int) -> dict:
+    return {"at": now, "status": normal(info.get("status"))[:32], "plan": str(info.get("plan") or "")[:60]}
+
+
+def subscription_record(info: dict, now: int) -> dict:
+    return {
+        "at": now, "plan": str(info.get("plan") or "")[:60], "status": normal(info.get("status"))[:32],
+        "period_end": parse_time(info.get("current_billing_period_end_date")),
+        "end_date": parse_time(info.get("end_date")),
+    }
+
+
+def package_burn_record(period: dict, now: int) -> dict:
+    burned, traffic = period.get("credits_burned"), period.get("traffic_gb")
+    if not is_number(burned):
+        raise ApiError(200, "в ответе нет расхода кредитов пакета")
+    return {
+        "at": now, "per_day": round(float(burned) / BALANCE_ANALYTICS_DAYS, 4),
+        "traffic_gb": float(traffic) if is_number(traffic) else None, "days": BALANCE_ANALYTICS_DAYS,
+    }
+
+
+def balance_due(
+    cfg: Config, data: dict, now: int, tag: str, state: dict | None = None, api: SoaxApi | None = None,
+    started: float | None = None, force: bool = False,
+) -> bool:
+    """Пора ли обновлять баланс в этой проверке.
+
+    Никогда - если свободных обращений к API меньше BALANCE_CALLS, в этой
+    проверке SOAX уже ответил 429 (ограничение частоты) или проверка идёт
+    дольше BALANCE_TICK_BUDGET секунд. Без force - ещё и если эта проверка уже
+    чинила сессию. Иначе - по сроку или сразу после смены ключа.
+    """
+    if api is not None and (api.calls_left < BALANCE_CALLS or api.rate_limited):
+        return False
+    if started is not None and clock() - started > BALANCE_TICK_BUDGET:
+        return False
+    if force:
+        return True
+    last = (state or {}).get("last_action") or {}
+    if isinstance(last, dict) and last.get("at") == now:
+        return False
+    if data.get("key_tag") != tag:
+        return True
+    next_at = int(data.get("next_at") or 0)
+    # Срок дальше самого долгого перерыва (часы перевели назад или файл испорчен)
+    # не откладывает обновление навсегда.
+    return now >= next_at or next_at > now + max(cfg.balance_interval, BALANCE_SCOPE_RETRY)
+
+
+def credit_signal(state: dict, now: int) -> bool:
+    """Эта проверка увидела ответ SOAX о кредитах: баланс стоит проверить сразу."""
+    package = state.get("package") if isinstance(state.get("package"), dict) else {}
+    error = state.get("last_error") if isinstance(state.get("last_error"), dict) else {}
+    texts = []
+    if package.get("at") == now:
+        texts.append(str(package.get("reason") or ""))
+    if error.get("at") == now:
+        texts.append(str(error.get("text") or ""))
+    return any(re.search(r"credit", text, re.IGNORECASE) for text in texts)
+
+
+def maybe_balance(
+    cfg: Config, api: SoaxApi, state: dict, now: int, started: float | None = None, force: bool = False,
+) -> None:
+    """Обновить баланс, если пора, и решить, сообщать ли о нём. Ничего не выбрасывает.
+
+    Всё, включая отправку сообщения, кончается к BALANCE_DEADLINE секунд от
+    начала проверки (started): обращение к API, которое не успеет, переносится
+    в следующую проверку, прежние цифры при этом остаются.
+    """
+    if not cfg.balance_enabled:
+        return
+    deadline = None if started is None else started + BALANCE_DEADLINE
+    try:
+        data, repaired = load_balance(cfg)
+        if repaired:
+            # Испорченный файл переписывается сразу, а не при следующем обновлении:
+            # иначе испорченное держалось бы в нём, пока баланс не положено обновлять.
+            write_balance(cfg, data)
+        tag = api.key_tag()
+        # Ответ SOAX о кредитах (в том числе отказ 403 с ним) - повод обновить баланс
+        # сразу, не чаще раза в 10 минут. Без такого ответа сбой сети или ключа
+        # в этой проверке баланс пропускает.
+        forced_at = int(data.get("forced_at") or 0)
+        signal = (not force and credit_signal(state, now)
+                  and (now - forced_at >= BALANCE_ERROR_RETRY or forced_at > now))
+        if not force and not signal and state.get("error_kind") in ("network", "key"):
+            return
+        if signal:
+            force = True
+            data["forced_at"] = now
+        if balance_due(cfg, data, now, tag, state, api, started, force):
+            api.deadline = deadline
+            try:
+                refresh_balance(cfg, api, data, now, tag)
+            except ApiBudgetError:
+                # Обращения или время кончились посреди обновления: прежние цифры
+                # остаются, продолжение в следующей проверке.
+                data["next_at"] = now
+            finally:
+                api.deadline = None
+            write_balance(cfg, data)
+        send_balance_notice(cfg, data, now, deadline)
+    except Exception as error:  # noqa: BLE001 - баланс не должен ломать проверку сессии
+        log(f"баланс SOAX: {type(error).__name__}: {str(error)[:200]}")
+        try:
+            data = read_balance(cfg)
+            data["error"] = {"kind": "api", "text": f"сбой программы: {type(error).__name__}", "at": now}
+            data["next_at"] = now + BALANCE_ERROR_RETRY
+            write_balance(cfg, data)
+        except Exception:  # noqa: BLE001
+            pass
+
+
+# Сообщения в Telegram. Метку каскада (awg_telegram_label) ставит в начало сама
+# awg-telegram-monitor --notify; адресов, ключа и пароля в тексте нет.
+
+BALANCE_TITLES = {
+    "low": "баланс SOAX на исходе",
+    "critical": "баланс SOAX почти исчерпан",
+    "empty": "кредиты SOAX кончились",
+}
+BALANCE_REMIND_TITLES = {
+    "low": "напоминание - баланс SOAX на исходе",
+    "critical": "напоминание - баланс SOAX почти исчерпан",
+    "empty": "напоминание - кредиты SOAX всё ещё не пополнены",
+}
+
+
+def balance_decision(cfg: Config, data: dict, now: int) -> tuple[str, str] | None:
+    """Какое сообщение положено сейчас: (enter|remind|recover, уровень) или None.
+
+    Неизвестный уровень или неудачное последнее обновление - ничего. Начало
+    эпизода и подъём выше уже сообщённого уровня - по одному сообщению; пока
+    остаток низкий - напоминание не чаще remind_seconds; возврат к «в порядке» -
+    одно сообщение. Спуск, не дошедший до «в порядке», - тишина.
+    """
+    level = data.get("level")
+    if level not in BALANCE_ORDER or data.get("error"):
+        return None
+    alert = data.get("alert") or {}
+    episode = alert.get("episode_level")
+    if episode not in BALANCE_ORDER or episode == "ok":
+        return ("enter", level) if BALANCE_ORDER[level] > 0 else None
+    if level == "ok":
+        return "recover", level
+    if BALANCE_ORDER[level] > BALANCE_ORDER[episode]:
+        return "enter", level
+    # Отметка последнего сообщения впереди часов (BALANCE_FUTURE_MARGIN) напоминания не держит.
+    if now - (past_stamp(alert.get("notified_at"), now) or 0) >= cfg.balance_remind_seconds:
+        return "remind", level
+    return None
+
+
+def notice_title(data: dict, kind: str, level: str, now: int | None = None) -> str:
+    if kind == "recover":
+        # Отметки впереди часов (BALANCE_FUTURE_MARGIN) - как отсутствующие.
+        clock_now = TIME_LIMIT if now is None else now
+        alert = data.get("alert") or {}
+        topped = past_stamp(data.get("topped_up_at"), clock_now)
+        if topped is not None and topped >= (past_stamp(alert.get("since"), clock_now) or 0):
+            return "баланс SOAX пополнен"
+        return "баланс SOAX больше не на исходе"
+    return (BALANCE_REMIND_TITLES if kind == "remind" else BALANCE_TITLES)[level]
+
+
+def balance_notice(cfg: Config, data: dict, now: int) -> tuple[str, str] | None:
+    """Сообщение, которое положено отправить сейчас: (вид, текст) или None."""
+    decision = balance_decision(cfg, data, now)
+    if decision is None:
+        return None
+    kind, level = decision
+    return kind, balance_message(cfg, data, now, kind, level)
+
+
+def balance_message(cfg: Config, data: dict, now: int, kind: str, level: str) -> str:
+    title = "AWG ENTRY: " + notice_title(data, kind, level, now)
+    if kind == "recover":
+        body = balance_recovery_body(data)
+    else:
+        body = balance_message_body(cfg, data, now, level)
+    return (title + "\n" + body)[:TELEGRAM_LIMIT]
+
+
+def credits(value: object) -> str:
+    return f"{float(value or 0):.1f}"
+
+
+def day_stamp(stamp: object) -> str:
+    try:
+        return time.strftime("%m-%d UTC", time.gmtime(int(stamp or 0)))
+    except (TypeError, ValueError, OverflowError, OSError):
+        return "дата неизвестна"
+
+
+def plural(count: int, one: str, few: str, many: str) -> str:
+    tail = count % 100
+    if 11 <= tail <= 14:
+        return many
+    return {1: one, 2: few, 3: few, 4: few}.get(count % 10, many)
+
+
+def days_words(days: float, upper: bool = False) -> str:
+    """«примерно на 4 дн.» или, если это верхняя граница, «не больше чем на 4 дн.»."""
+    if days < 1:
+        return "не больше суток" if upper else "меньше чем на сутки"
+    return f"{'не больше чем' if upper else 'примерно'} на {int(days)} дн."
+
+
+def span_words(seconds: int) -> str:
+    return f"{int(seconds) // 3600} ч" if seconds < 2 * 86400 else f"{int(seconds) // 86400} сут."
+
+
+def rate_source(rate: dict) -> str:
+    return {
+        "balance": f"по изменению баланса за {span_words(int(rate.get('span') or 0))}",
+        "analytics_account": f"аналитика SOAX за {BALANCE_ANALYTICS_DAYS} сут., весь аккаунт",
+        "analytics_package": "только пакет этого каскада; аккаунт может тратить больше",
+    }.get(str(rate.get("source")), "")
+
+
+def balance_message_body(cfg: Config, data: dict, now: int, level: str) -> str:  # noqa: ARG001
+    lines = [f"Остаток кредитов на аккаунте SOAX (общий для всех пакетов): {credits(data.get('usable'))}."]
+    rate = data.get("rate") if isinstance(data.get("rate"), dict) else None
+    way = data.get("runway") if isinstance(data.get("runway"), dict) else {}
+    days = way.get("days_left")
+    if rate is None:
+        lines.append("Расход ещё не измерен: нужно 12 ч наблюдений.")
+    elif rate.get("source") == "analytics_package":
+        tail = f" - хватит {days_words(days, upper=True)}" if days is not None else ""
+        lines.append(f"Расход пакета этого каскада {credits(rate['per_day'])} в сутки{tail}; "
+                     "другие пакеты аккаунта тратят тот же баланс.")
+    else:
+        tail = (f" - хватит {days_words(days)}, до {day_stamp(way.get('runs_out_at'))}"
+                if days is not None else "")
+        lines.append(f"Расход {credits(rate['per_day'])} в сутки ({rate_source(rate)}){tail}.")
+    package = data.get("package_burn") if isinstance(data.get("package_burn"), dict) else {}
+    if is_number(package.get("per_day")) and (rate or {}).get("source") != "analytics_package":
+        lines.append(f"Пакет этого каскада тратит {credits(package['per_day'])} в сутки.")
+    expiring = way.get("expiring") if isinstance(way.get("expiring"), dict) else None
+    if expiring:
+        if is_number(expiring.get("lost")):
+            lines.append(f"{credits(expiring['lost'])} кредита сгорят {day_stamp(expiring['at'])} неизрасходованными: "
+                         "срок блока кончается раньше.")
+        else:
+            lines.append(f"{credits(expiring['amount'])} кредита могут сгореть {day_stamp(expiring['at'])}: "
+                         "срок блока кончается.")
+    if level == "empty":
+        lines.append("SOAX остановил пакеты аккаунта; RU-прокси работает напрямую с ENTRY. "
+                     "После пополнения пакеты возобновятся сами.")
+    else:
+        lines.append("Без кредитов SOAX останавливает все пакеты аккаунта; RU-прокси тогда работает напрямую с ENTRY.")
+    lines.append("→ пополнить: кабинет SOAX, Settings → Credits (там же Auto Top-Up); подробно: soax-auto balance")
+    return "\n".join(lines)
+
+
+def balance_recovery_body(data: dict) -> str:
+    days = (data.get("runway") or {}).get("days_left")
+    tail = f"; при нынешнем расходе хватит {days_words(days)}" if days is not None else ""
+    return f"Остаток кредитов: {credits(data.get('usable'))}{tail}."
+
+
+def send_balance_notice(cfg: Config, data: dict, now: int, deadline: float | None = None) -> None:
+    """Отправить положенное сообщение и записать, о чём сообщено.
+
+    Перед отправкой записывается отложенная попытка: если проверку оборвут
+    посреди отправки, повтор будет не раньше чем через 10 минут. Не отправилось
+    (в том числе код 3 - Telegram не настроен или хранилище закрыто) - повтор
+    через 10 минут, текст тогда собирается заново по свежим цифрам. Без команды
+    отправки (Telegram выключен или сообщения с этого каскада выключены) эпизод
+    всё равно ведётся: экран его показывает. До срока проверки (deadline) меньше
+    NOTIFY_MIN_TIME секунд - сообщение ждёт следующей проверки.
+    """
+    alert = data["alert"]
+    pending = alert.get("pending") if isinstance(alert.get("pending"), dict) else None
+    # Срок повтора дальше 10 минут вперёд (часы перевели назад или файл испорчен)
+    # не держит сообщение: попытка - сейчас.
+    if pending and now < int(pending.get("retry_at") or 0) <= now + BALANCE_NOTICE_RETRY:
+        return
+    notice = balance_notice(cfg, data, now)
+    if notice is None:
+        if pending:
+            alert["pending"] = None
+            write_balance(cfg, data)
+        return
+    kind, text = notice
+    level = str(data.get("level"))
+    title = notice_title(data, kind, level, now)
+    if cfg.balance_notify_command:
+        timeout = NOTIFY_TIMEOUT
+        if deadline is not None:
+            left = deadline - clock()
+            if left < NOTIFY_MIN_TIME:
+                return
+            timeout = int(min(timeout, left))
+        alert["pending"] = {"kind": kind, "retry_at": now + BALANCE_NOTICE_RETRY}
+        write_balance(cfg, data)
+        if run_quiet(cfg.balance_notify_command + [text], timeout=timeout) != 0:
+            log(f"баланс SOAX: сообщение «{title}» не отправлено; повтор через 10 мин")
+            return
+        alert["last"] = {"kind": kind, "level": level, "at": now, "title": title, "sent": True}
+    else:
+        alert["last"] = {"kind": kind, "level": level, "at": now, "title": title, "sent": False}
+    alert["pending"] = None
+    if kind == "enter":
+        if alert.get("episode_level") not in BALANCE_ORDER or alert.get("episode_level") == "ok":
+            alert["since"] = now
+        alert["episode_level"] = level
+        alert["notified_at"] = now
+    elif kind == "remind":
+        alert["notified_at"] = now
+    else:
+        alert.update(episode_level=None, since=None, notified_at=now)
+    log(f"баланс SOAX: {title}" + ("" if cfg.balance_notify_command else " (в Telegram с этого каскада не сообщается)"))
+    write_balance(cfg, data)
+
+
+# Экран баланса: soax-auto balance, раздел «БАЛАНС SOAX» в soax-auto status и
+# строка для kalimera и cascade-check (balance --report).
+
+BALANCE_CHECKS = {
+    "low": "баланс SOAX: на исходе",
+    "critical": "баланс SOAX: почти исчерпан",
+    "empty": "баланс SOAX: кредиты кончились",
+}
+BALANCE_WORDS = {"ok": "в порядке", "low": "на исходе", "critical": "почти исчерпан", "empty": "кредиты кончились"}
+BALANCE_TOPUP_HINT = "пополнить: кабинет SOAX, Settings → Credits"
+BALANCE_SCOPE_HINT = (
+    "ключ без права account:read: новый ключ с этим правом - kalimera-deploy --resume --enable-soax-auto "
+    "(см. docs/soax-package.md: ключ можно выпустить установщиком)"
+)
+
+
+def balance_stale(cfg: Config, data: dict, now: int) -> bool:
+    """Сведения старше трёх сроков обновления или проверены впереди часов (BALANCE_FUTURE_MARGIN)."""
+    checked = past_stamp(data.get("checked"), now)
+    return checked is None or now - checked > 3 * cfg.balance_interval
+
+
+def balance_value(data: dict) -> str:
+    """«12.4 кредита, хватит примерно на 4 дн.»"""
+    text = f"{credits(data.get('usable'))} кредита"
+    days = (data.get("runway") or {}).get("days_left")
+    if days is not None:
+        upper = (data.get("rate") or {}).get("source") == "analytics_package"
+        text += f", хватит {days_words(days, upper)}"
+    return text
+
+
+def balance_summary(cfg: Config, data: dict, now: int) -> tuple[str, str, str, str]:
+    """Итог одной строкой: состояние, проверка, значение, подсказка. FAIL не бывает.
+
+    Сведения старше трёх сроков обновления (balance_stale) или ключ без права
+    account:read - «устарели» или «неизвестен» с последним известным остатком,
+    а не прежнее «на исходе» как нынешнее.
+    """
+    if not cfg.balance_enabled:
+        return "INFO", "баланс SOAX: не отслеживается", "", "entry_soax_auto_balance_enabled"
+    level = data.get("level")
+    error = data.get("error") if isinstance(data.get("error"), dict) else {}
+    checked = data.get("checked")
+    if level not in BALANCE_ORDER or not isinstance(checked, int):
+        hint = BALANCE_SCOPE_HINT if error.get("kind") == "scope" else "soax-auto balance --refresh"
+        return "INFO", "баланс SOAX: неизвестен", str(error.get("text") or "сведений ещё нет"), hint
+    # Старые цифры не выдаются за нынешние: ключ без права account:read их уже не
+    # обновит, устаревшие могли измениться. Прежний низкий остаток остаётся
+    # замечанием, с пометкой, что это последнее известное.
+    tone = "WARN" if level in BALANCE_CHECKS else "INFO"
+    last = f"последнее известное ({format_age(now - checked)} назад): {BALANCE_WORDS[level]}, {balance_value(data)}"
+    if error.get("kind") == "scope":
+        return tone, "баланс SOAX: неизвестен, у ключа нет права account:read", last, BALANCE_SCOPE_HINT
+    if balance_stale(cfg, data, now):
+        return tone, "баланс SOAX: сведения устарели", last, "soax-auto balance --refresh"
+    if level in BALANCE_CHECKS:
+        return "WARN", BALANCE_CHECKS[level], balance_value(data), BALANCE_TOPUP_HINT
+    days = (data.get("runway") or {}).get("days_left")
+    if days is None:
+        return "OK", f"баланс SOAX: {credits(data.get('usable'))} кредита", "", ""
+    upper = (data.get("rate") or {}).get("source") == "analytics_package"
+    return "OK", f"баланс SOAX: хватит {days_words(days, upper)}", f"{credits(data.get('usable'))} кредита", ""
+
+
+def balance_rows(cfg: Config, data: dict, now: int) -> list[tuple[str, str, str]]:
+    if not cfg.balance_enabled:
+        return [("Баланс аккаунта", "не отслеживается (entry_soax_auto_balance_enabled: false)", "")]
+    rows: list[tuple[str, str, str]] = []
+    level = str(data.get("level"))
+    tone = "WARN" if level in BALANCE_CHECKS else "OK" if level == "ok" else "INFO"
+    error = data.get("error") if isinstance(data.get("error"), dict) else {}
+    if data.get("checked") is None:
+        if error.get("kind") == "scope":
+            text = "неизвестен: у ключа нет права account:read"
+        else:
+            text = f"неизвестен: {error.get('text') or 'сведений ещё нет'}"
+        rows.append(("Баланс аккаунта", text, "INFO"))
+    else:
+        count = len([block for block in data.get("blocks") or [] if block.get("usable")])
+        rows.append((
+            "Баланс аккаунта",
+            f"{credits(data.get('usable'))} кредита · {count} {plural(count, 'блок', 'блока', 'блоков')} · "
+            "общий для всех пакетов",
+            tone,
+        ))
+        rate = data.get("rate") if isinstance(data.get("rate"), dict) else None
+        rows.append((
+            "Расход",
+            f"{credits(rate['per_day'])} в сутки ({rate_source(rate)})" if rate
+            else "ещё не измерен: нужно 12 ч наблюдений",
+            "",
+        ))
+        way = data.get("runway") if isinstance(data.get("runway"), dict) else {}
+        if way.get("days_left") is not None:
+            upper = (rate or {}).get("source") == "analytics_package"
+            rows.append(("Хватит", f"{days_words(way['days_left'], upper)}, до {day_stamp(way.get('runs_out_at'))}",
+                         "WARN" if level in BALANCE_CHECKS else ""))
+        elif rate is not None:
+            rows.append(("Хватит", "расхода за последнее время нет", ""))
+        expiring = way.get("expiring") if isinstance(way.get("expiring"), dict) else None
+        if expiring:
+            lost = (f" (неизрасходованными ~{credits(expiring['lost'])})" if is_number(expiring.get("lost"))
+                    else " (может сгореть)")
+            rows.append(("Сгорит", f"{credits(expiring['amount'])} кредита {day_stamp(expiring['at'])}{lost}", ""))
+        if data.get("warning"):
+            rows.append(("Внимание", str(data["warning"]), ""))
+    package = data.get("package_burn") if isinstance(data.get("package_burn"), dict) else None
+    if package is not None or cfg.package_name:
+        name = f"«{cfg.package_name}» · " if cfg.package_name else ""
+        if package is None:
+            text = name + "расход ещё не читался"
+        elif package.get("error"):
+            text = name + str(package["error"])
+        else:
+            traffic = (f", трафик {float(package['traffic_gb']):.3f} ГБ за {BALANCE_ANALYTICS_DAYS} сут."
+                       if is_number(package.get("traffic_gb")) else "")
+            text = f"{name}{credits(package.get('per_day'))} в сутки{traffic}"
+        rows.append(("Пакет каскада", text, ""))
+    subscription = data.get("subscription") if isinstance(data.get("subscription"), dict) else None
+    if subscription is not None:
+        if subscription.get("error"):
+            text = str(subscription["error"])
+        else:
+            parts = [part for part in (subscription.get("plan"), subscription.get("status")) if part]
+            end = subscription.get("period_end") or subscription.get("end_date")
+            if isinstance(end, int):
+                parts.append(f"период до {day_stamp(end).removesuffix(' UTC')}")
+            text = ", ".join(parts) or "сведений нет"
+        rows.append(("Подписка", text, ""))
+    account = data.get("account") if isinstance(data.get("account"), dict) else {}
+    if account.get("status") and account["status"] != "active":
+        rows.append(("Аккаунт", str(account["status"]), "WARN"))
+    rows.append((
+        "Пороги",
+        f"на исходе: < {cfg.balance_low_days:g} дн. или < {credits(cfg.balance_low_credits)}; "
+        f"почти исчерпан: < {cfg.balance_critical_days:g} дн. или < {credits(cfg.balance_critical_credits)}",
+        "",
+    ))
+    rows.extend(telegram_rows(cfg, data, now))
+    rows.append(updated_row(cfg, data, now))
+    return rows
+
+
+def telegram_rows(cfg: Config, data: dict, now: int) -> list[tuple[str, str, str]]:
+    if cfg.balance_telegram == "off":
+        return [("Telegram", "с этого каскада не сообщает (entry_soax_auto_balance_notify)", "")]
+    if cfg.balance_telegram != "on":
+        return [("Telegram", "не настроен: kalimera-deploy --resume --enable-telegram", "")]
+    alert = data.get("alert") or {}
+    text = "сообщает"
+    last = alert.get("last") if isinstance(alert.get("last"), dict) else None
+    if last and last.get("at"):
+        text += f"; последнее: «{last.get('title', '')}» {format_time(int(last['at']))}"
+    pending = alert.get("pending") if isinstance(alert.get("pending"), dict) else None
+    if pending and pending.get("retry_at"):
+        text += f"; не отправлено, повтор после {format_time(int(pending['retry_at']))}"
+    rows = [("Telegram", text, "WARN" if pending else "")]
+    if not cfg.balance_label:
+        rows.append(("Метка каскада", "Метка каскада в Telegram не задана (awg_telegram_label): "
+                     "сообщения двух каскадов не различить", "INFO"))
+    return rows
+
+
+def updated_row(cfg: Config, data: dict, now: int) -> tuple[str, str, str]:
+    error = data.get("error") if isinstance(data.get("error"), dict) else {}
+    checked = data.get("checked")
+    failed = (f"; попытка {format_age(now - int(error.get('at') or now))} назад не удалась: {error.get('text', '')}"
+              if error and isinstance(checked, int) else "")
+    if isinstance(checked, int) and balance_stale(cfg, data, now):
+        return ("Обновлено", f"{format_age(now - checked)} назад: сведения устарели: soax-auto balance --refresh"
+                + failed, "WARN")
+    upcoming = max(0, int(data.get("next_at") or 0) - now)
+    following = f"следующее через {format_age(upcoming)}" if upcoming else "следующее - при ближайшей проверке"
+    if not isinstance(checked, int):
+        return ("Обновлено", f"ещё не обновлялось; {following}", "")
+    return ("Обновлено", f"{format_age(now - checked)} назад; {following}{failed}", "")
+
+
+def balance_json(cfg: Config) -> dict:
+    data = read_balance(cfg)
+    data.pop("samples", None)
+    return {"enabled": cfg.balance_enabled, "level": data.get("level"), "data": data}
+
+
 def run_cycle(
     cfg: Config, api: SoaxApi, now: int | None = None, watch: dict | None = None, action: str = "", probe=None
 ) -> dict:
@@ -1706,6 +2963,7 @@ def run_cycle(
     action == "rotate": по команде владельца попросить новый адрес на том же уровне.
     """
     now = int(time.time()) if now is None else now
+    started = clock()
     state = read_state(cfg)
     chain = build_chain(cfg)
     identity = chain_id(cfg, chain)
@@ -1767,6 +3025,10 @@ def run_cycle(
     state["api_checked"] = now
     write_state(cfg, state)
     save_control(cfg, state)
+    # Баланс - после сессии и вне её обработки ошибок: сбой баланса или отправки
+    # сообщения на сессию и её итог не влияет.
+    if cfg.balance_enabled:
+        maybe_balance(cfg, api, state, now, started)
     return state
 
 
@@ -2059,16 +3321,17 @@ def choose_login(
     нынешний вход SOAX уже не принимает (ранг 0): принятый пароль лучше
     отклонённого, а узел soax-auto починит сам.
 
-    Выключение (disable): см. choose_disable.
+    sing-box не в сессии (и при включении, и при выключении): см.
+    choose_outside_session. Выключение, sing-box в сессии: см. choose_disable.
     """
     if ready and not disable:
         return {"login": "session", "login_reason": "вход в сессию проверен"}
-    if not on_some_session(live) and not disable:
+    if not on_some_session(live):
+        # И при выключении: прежний вход, отличный от нынешнего (в Vault мог
+        # появиться пароль нового пакета), ставится только после проверки.
         answer = choose_outside_session(legacy, live, probe, override)
         log(f"deploy: вход sing-box - {answer['login']}: {answer['login_reason']}")
         return answer
-    if not on_some_session(live):
-        return {"login": "legacy", "login_reason": "sing-box не входит в сессию SOAX: прежний вход RU-прокси"}
     if disable:
         answer = choose_disable(legacy, live, probe, override)
         log(f"deploy: вход sing-box - {answer['login']}: {answer['login_reason']}")
@@ -2256,7 +3519,10 @@ def format_age(seconds: int) -> str:
 
 
 def format_time(stamp: int) -> str:
-    return time.strftime("%m-%d %H:%M UTC", time.gmtime(int(stamp)))
+    try:
+        return time.strftime("%m-%d %H:%M UTC", time.gmtime(int(stamp)))
+    except (TypeError, ValueError, OverflowError, OSError):
+        return "время неизвестно"
 
 
 def format_bound(value: object, now: int) -> str:
@@ -2506,6 +3772,9 @@ def status_lines(cfg: Config, state: dict, now: int) -> list[str]:
     for index, level in enumerate(chain):
         mark = " (сейчас)" if state.get("level") == index else ""
         lines.append(f"Уровень {index + 1}: {describe_level(cfg, level)}{mark}")
+    if cfg.balance_enabled:
+        data = read_balance(cfg)
+        lines += [f"{label_}: {value}" for label_, value, _ in balance_rows(cfg, data, now)]
     level_, check, value, hint = summary(cfg, state, now)
     lines.append(f"Итог: {level_} {check}" + (f"; {value}" if value else ""))
     return lines
@@ -2516,13 +3785,39 @@ def status_screen(cfg: Config, state: dict, now: int, ui: KalimeraUi) -> list[st
     out += ui.section("СЕССИЯ") + ui.rows(state_rows(cfg, state, now), label_width=18)
     out += ui.section("ИЗМЕНЕНИЯ") + ui.rows(change_rows(cfg, state, now), label_width=18)
     out += ui.section("API И ТРАФИК") + ui.rows(api_rows(cfg, state, now), label_width=18)
+    money: tuple[str, str, str, str] | None = None
+    if cfg.balance_enabled:
+        data = read_balance(cfg)
+        out += ui.section("БАЛАНС SOAX", "общий для всех пакетов") + ui.rows(balance_rows(cfg, data, now), label_width=18)
+        money = balance_summary(cfg, data, now)
     headers, rows = level_table(cfg, state)
     out += ui.section("УРОВНИ", "от точного к широкому") + ui.table(headers, rows)
     level, check, value, hint = summary(cfg, state, now)
     box: list = [value] if value else []
     if hint:
         box.append(f"→ {hint}")
+    # Деньги в итог сессии не входят (её отчёт не становится WARN), но низкий
+    # остаток виден и здесь.
+    if money is not None and money[0] == "WARN":
+        box.append((f"! {money[1]}" + (f": {money[2]}" if money[2] else ""), "WARN"))
     return out + [""] + ui.box(level, check, box)
+
+
+def show_balance(cfg: Config, data: dict) -> None:
+    now = int(time.time())
+    ui = KalimeraUi()
+    level, check, value, hint = balance_summary(cfg, data, now)
+    if ui.fancy:
+        out = ui.header("баланс SOAX", "ENTRY")
+        out += ui.section("БАЛАНС SOAX", "общий для всех пакетов") + ui.rows(balance_rows(cfg, data, now), label_width=18)
+        box: list = [value] if value else []
+        if hint:
+            box.append(f"→ {hint}")
+        ui.out(out + [""] + ui.box(level, check, box))
+        return
+    lines = [f"{label_}: {text}" for label_, text, _ in balance_rows(cfg, data, now)]
+    lines.append(f"Итог: {level} {check}" + (f"; {value}" if value else "") + (f" ({hint})" if hint else ""))
+    print("\n".join(lines))
 
 
 def show_state(cfg: Config, state: dict) -> None:
@@ -2554,7 +3849,7 @@ def command_status(cfg: Config, args: argparse.Namespace) -> int:
         ready, why = session_ready(cfg, state, now, login, fingerprints)
         print(json.dumps({
             "ready": ready, "ready_reason": why, "uses_session": uses_session(cfg, login),
-            "stale": is_stale(cfg, state, now), "state": state,
+            "stale": is_stale(cfg, state, now), "state": state, "balance": balance_json(cfg),
         }, ensure_ascii=False))
     elif args.report:
         print("\x1f".join(summary(cfg, state, now)))
@@ -2594,6 +3889,40 @@ def command_locations(cfg: Config, args: argparse.Namespace, api: SoaxApi) -> in
         "«объём» и «место» - оценки SOAX, наличие узла в каждую минуту они не обещают"
     )
     ui.out(out)
+    return 0
+
+
+def command_balance(cfg: Config, args: argparse.Namespace, api_factory=None) -> int:
+    """soax-auto balance: сохранённые сведения о балансе; --refresh - обновить у SOAX сейчас (root)."""
+    if args.refresh:
+        if os.geteuid() != 0:
+            print("Команда выполняется от root. Администратор каскада запускает её без sudo: "
+                  "soax-auto balance --refresh", file=sys.stderr)
+            return 2
+        if not cfg.balance_enabled:
+            print("Баланс SOAX не отслеживается: entry_soax_auto_balance_enabled: false.", file=sys.stderr)
+            return 1
+        try:
+            api = (api_factory or make_api)(cfg)
+        except ConfigError as error:
+            print(str(error), file=sys.stderr)
+            return 2
+        api.max_calls = 6
+
+        def work() -> int:
+            maybe_balance(cfg, api, read_state(cfg), int(time.time()), clock(), force=True)
+            return 0
+
+        code = run_locked(cfg, work, wait=True)
+        if code != 0:
+            return code
+    data = read_balance(cfg)
+    if args.json:
+        print(json.dumps(balance_json(cfg), ensure_ascii=False))
+    elif args.report:
+        print("\x1f".join(balance_summary(cfg, data, int(time.time()))))
+    else:
+        show_balance(cfg, data)
     return 0
 
 
@@ -2639,6 +3968,10 @@ def main(argv: list[str] | None = None, config_path: Path = CONFIG_PATH, api_fac
     locations = commands.add_parser("locations", help="регионы, города и операторы пакета")
     locations.add_argument("--region", metavar="КОД")
     locations.add_argument("--city", metavar="КОД")
+    balance = commands.add_parser("balance", help="баланс аккаунта SOAX, расход и на сколько хватит")
+    balance.add_argument("--refresh", action="store_true", help="обновить сведения у SOAX сейчас")
+    balance.add_argument("--json", action="store_true", help=argparse.SUPPRESS)
+    balance.add_argument("--report", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     if args.command is None:
         args = parser.parse_args(["status"])
@@ -2658,6 +3991,9 @@ def main(argv: list[str] | None = None, config_path: Path = CONFIG_PATH, api_fac
         return 2
     if args.command == "status":
         return command_status(cfg, args)
+    if args.command == "balance":
+        # Без --refresh - только сохранённые сведения: работает и без root.
+        return command_balance(cfg, args, api_factory)
     if os.geteuid() != 0:
         print(
             f"Команда выполняется от root. Администратор каскада запускает её без sudo: soax-auto {args.command}",

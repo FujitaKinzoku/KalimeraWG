@@ -103,16 +103,18 @@ case "$command_name" in
         exit 2
         ;;
     soax-auto)
-        # Служебных форм у команды нет: таймер вызывает её сам, от root.
+        # Служебные формы (tick, choose-login, status --json, balance --json и
+        # --report) не пропускаются: их вызывают таймер, deploy и экраны сами, от root.
         soax_code='^[A-Za-z0-9_.-]{1,64}$'
-        if [[ $# -le 1 && "${1:-status}" =~ ^(status|run|rotate|locations)$ ]] ||
+        if [[ $# -le 1 && "${1:-status}" =~ ^(status|run|rotate|locations|balance)$ ]] ||
+                [[ $# -eq 2 && $1 == balance && $2 == --refresh ]] ||
                 [[ $# -eq 3 && $1 == locations && $2 == --region && $3 =~ $soax_code ]] ||
                 [[ $# -eq 5 && $1 == locations && $2 == --region && $3 =~ $soax_code && $4 == --city && $5 =~ $soax_code ]]; then
             executable=/usr/local/sbin/soax-auto
             [[ -x "$executable" ]] || { echo 'Команда soax-auto не установлена на этом сервере: автонастройка SOAX не включена (kalimera-deploy --resume --enable-soax-auto).' >&2; exit 127; }
             exec "$executable" "$@"
         fi
-        echo 'Разрешено: soax-auto status, run, rotate, locations [--region КОД [--city КОД]]' >&2
+        echo 'Разрешено: soax-auto status, run, rotate, balance [--refresh], locations [--region КОД [--city КОД]]' >&2
         exit 2
         ;;
     telegram-test)

@@ -1196,6 +1196,9 @@ check 'российские назначения идут напрямую че�
 # об этом сообщают soax-auto status и cascade-check, а в строгой проверке,
 # которую требует deploy, этого нет: при отказе SOAX сторож RU-прокси сам
 # переводит трафик напрямую с ENTRY. Ручное ru-proxy off таймер не останавливает.
+# Баланс аккаунта SOAX сообщают soax-auto balance, экран kalimera, cascade-check и
+# сообщения в Telegram самой программы: деньги сервер не исправит, а проверка
+# здесь останавливала бы deploy и давала бы второй поток сообщений.
 soax_auto_timer_ready() {
     local timer={{ entry_soax_auto_timer_name | default('kalimera-soax-auto.timer') | quote }}
     systemctl is-enabled --quiet "$timer" && systemctl is-active --quiet "$timer"
