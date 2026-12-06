@@ -713,7 +713,7 @@ class GatewayTests(unittest.TestCase):
 
     def test_soax_auto_forms(self) -> None:
         for arguments in (
-            (), ("status",), ("run",), ("rotate",), ("locations",),
+            (), ("status",), ("run",), ("rotate",), ("locations",), ("balance",), ("balance", "--refresh"),
             ("locations", "--region", "moscow"), ("locations", "--region", "RU-MOW", "--city", "moscow_1.a"),
         ):
             with self.subTest(arguments=arguments):
@@ -726,11 +726,14 @@ class GatewayTests(unittest.TestCase):
             ("locations", "--region", "a" * 65), ("locations", "--region", ""),
             ("locations", "--region", "moscow", "--city"), ("locations", "--region", "m", "--isp", "x"),
             ("locations", "--region", "m", "--city", "c", "extra"), ("--config", "/tmp/x"), ("status", "status"),
+            # Служебные формы баланса вызывают экран kalimera и cascade-check сами, от root.
+            ("balance", "--json"), ("balance", "--report"), ("balance", "foo"), ("balance", "--refresh", "--json"),
+            ("balance", "--refresh", "--refresh"), ("--refresh",), ("refresh",),
         ):
             with self.subTest(arguments=arguments):
                 result = self.run_gateway("soax-auto", *arguments)
                 self.assertEqual((result.returncode, result.stdout), (2, ""), result.stderr)
-                self.assertIn("Разрешено: soax-auto status, run, rotate, locations", result.stderr)
+                self.assertIn("Разрешено: soax-auto status, run, rotate, balance [--refresh], locations", result.stderr)
         missing = self.run_gateway("soax-auto", installed=False)
         self.assertEqual(missing.returncode, 127)
         self.assertIn("kalimera-deploy --resume --enable-soax-auto", missing.stderr)

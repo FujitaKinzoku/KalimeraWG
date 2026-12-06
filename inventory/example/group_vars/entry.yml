@@ -171,6 +171,13 @@ entry_soax_auto_enabled: false
 # Шлюз SOAX для входа в постоянную сессию по имени и паролю.
 # entry_soax_auto_proxy_server: proxy.soax.com
 # entry_soax_auto_proxy_port: 1337
+# Баланс аккаунта SOAX и сообщение о низком остатке (нужно право ключа
+# account:read): пороги и прочее - roles/entry_soax_auto/defaults/main.yml.
+# Если аккаунтом пользуются несколько каскадов, сообщать может один:
+# entry_soax_auto_balance_notify: true
+# Отдельный пакет каскада (docs/soax-package.md) записывает установщик:
+# entry_soax_auto_package_name: ""
+# entry_soax_auto_key_id: ""
 
 entry_ru_zone_primary_url: https://www.ipdeny.com/ipblocks/data/aggregated/ru-aggregated.zone
 entry_ru_zone_fallback_url: https://raw.githubusercontent.com/bivlked/amneziawg-installer/2c86966f59d54c0fd0bcf66639c537558a1a0c25/cascade/ru.zone

@@ -66,6 +66,7 @@ The cascade can be left alone for months. What happens without a human:
 | Hung kernel | at once | the server reboots itself after a panic; a hung system is rebooted by the watchdog, when the kernel has one |
 | Controller state backup | once a day and after a deploy | an encrypted file on EXIT and FRONT: ENTRY is restored from it on a new server |
 | Telegram digest | once a week | cascade state, self-healing count, new versions, reboot |
+| SOAX balance | once an hour, when SOAX auto-tuning is on and the key has the `account:read` scope | `soax-auto` on ENTRY reads the account credits, the daily spend and how long they last; when the balance runs low, a Telegram message (once, a reminder at most once a day, a message after a top-up). On ENTRY: `soax-auto balance` ([soax-auto.md](soax-auto.md#баланс-аккаунта-и-сообщения-в-telegram), in Russian) |
 
 **Reboot guards.** A server is not rebooted if it might not come back or not
 rejoin the cascade:

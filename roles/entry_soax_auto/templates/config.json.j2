@@ -3,8 +3,12 @@
   для входа в сессию лежат отдельно, в файлах только для root (key_path,
   password_path). Шлюз сессии (session_server, session_port) - тот же, что
   подставит шаблон sing-box: программа проверяет вход ровно с ним. Города -
-  коды или {code, isps}: операторы этого города.
+  коды или {code, isps}: операторы этого города. Сообщения о балансе уходят
+  через awg-telegram-monitor --notify (balance_notify_command), только если
+  Telegram включён и сообщения с этого каскада не выключены.
 #}
+{% set soax_telegram = awg_telegram_monitor_enabled | default(false) | bool %}
+{% set soax_notify = soax_telegram and (entry_soax_auto_balance_notify | bool) %}
 {{ {
   'api_base': entry_soax_auto_api_base,
   'package_id': entry_soax_auto_package_id | string | trim,
@@ -27,6 +31,19 @@
   'rotate_cooldown': entry_soax_auto_rotate_cooldown | int,
   'max_api_calls': entry_soax_auto_max_api_calls | int,
   'analytics_interval': entry_soax_auto_analytics_interval | int,
+  'balance_enabled': entry_soax_auto_balance_enabled | bool,
+  'balance_interval': entry_soax_auto_balance_interval | int,
+  'balance_low_days': entry_soax_auto_balance_low_days | float,
+  'balance_critical_days': entry_soax_auto_balance_critical_days | float,
+  'balance_low_credits': entry_soax_auto_balance_low_credits | float,
+  'balance_critical_credits': entry_soax_auto_balance_critical_credits | float,
+  'balance_burn_window': entry_soax_auto_balance_burn_window | int,
+  'balance_remind_seconds': (entry_soax_auto_balance_remind_hours | int) * 3600,
+  'balance_notify_command': ([awg_telegram_monitor_path | default('/usr/local/sbin/awg-telegram-monitor'), '--notify']
+                             if soax_notify else []),
+  'balance_telegram': 'on' if soax_notify else ('off' if soax_telegram else 'none'),
+  'balance_label': (awg_telegram_label | default('', true) | string | trim | length) > 0,
+  'package_name': entry_soax_auto_package_name | default('', true) | string | trim,
   'state_dir': entry_soax_auto_state_dir,
   'data_dir': entry_soax_auto_data_dir,
   'watch_state_dir': entry_ru_proxy_watch_state_dir | default('/run/awg-ru-proxy-watch'),

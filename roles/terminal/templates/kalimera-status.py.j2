@@ -79,6 +79,8 @@ CONFIG = {
     "reverse_probe": {{ 'True' if (exit_reverse_probe_enabled | default(false) | bool) else 'False' }},
     # Автонастройка SOAX работает только вместе с RU-прокси: роль entry_soax_auto.
     "soax_auto": {{ 'True' if ((entry_soax_auto_enabled | default(false) | bool) and (entry_ru_proxy_enabled | default(false) | bool)) else 'False' }},
+    # Баланс аккаунта SOAX: строка «Баланс SOAX» на ENTRY (soax-auto balance --report).
+    "soax_balance": {{ 'True' if ((entry_soax_auto_enabled | default(false) | bool) and (entry_ru_proxy_enabled | default(false) | bool) and (entry_soax_auto_balance_enabled | default(true) | bool)) else 'False' }},
     # Состояние необязательных компонентов по inventory: раздел «КОМПОНЕНТЫ».
     # Резервный EXIT здесь - признак всего каскада: его видят и EXIT, и FRONT.
     "cascade_standby_exit": {{ 'True' if (terminal_summary_standby_exit | default(entry_standby_exit_enabled | default(false)) | bool) else 'False' }},
@@ -672,6 +674,28 @@ def exit_warp_row() -> tuple[str, str, str] | None:
     return "Выход в интернет", text, level
 
 
+def soax_balance_row() -> tuple[str, str, str] | None:
+    """Баланс аккаунта SOAX: только ENTRY с автонастройкой SOAX.
+
+    Строку собирает soax-auto по сохранённым сведениям, без обращения к SOAX:
+    та же, что получает cascade-check. Нет сведений - INFO: деньги - не
+    неисправность сервера, а низкий остаток программа называет сама (WARN).
+    """
+    if ROLE != "entry" or not CONFIG["soax_balance"]:
+        return None
+    result = run(["/usr/local/sbin/soax-auto", "balance", "--report"], timeout=6)
+    if result is None or result.returncode != 0 or not result.stdout.strip():
+        return "Баланс SOAX", "сведения недоступны; подробно: soax-auto balance", "INFO"
+    fields = (result.stdout.strip().splitlines()[0].split("\x1f") + ["", "", ""])[:4]
+    level = fields[0] if fields[0] in ("OK", "WARN", "INFO") else "INFO"
+    text = fields[1].removeprefix("баланс SOAX: ")
+    if fields[2]:
+        text += " · " + fields[2]
+    if level == "WARN" and fields[3]:
+        text += " → " + fields[3]
+    return "Баланс SOAX", text, level
+
+
 def reverse_probe_row() -> tuple[str, str, str] | None:
     """Обратная проверка на EXIT: строка есть, только пока ENTRY не слышен.
 
@@ -780,6 +804,9 @@ def cascade_rows(in_boot_grace: bool) -> list[tuple[str, str, str]]:
             ))
             if CONFIG["front_cdn_enabled"]:
                 rows.append(("CDN", f"{CONFIG['front_cdn_domain']} · состояние {CONFIG['front_cdn_state']}", "INFO"))
+        balance = soax_balance_row()
+        if balance is not None:
+            rows.append(balance)
         return rows
     position = "резервный" if CONFIG["exit_position"] == "standby" else "основной"
     level, text = transit_state(in_boot_grace)
@@ -1166,6 +1193,7 @@ def command_catalogue() -> list[tuple[str, list[tuple[str, str]]]]:
             ("soax-auto run", "одна проверка и подстройка сейчас", soax),
             ("soax-auto rotate", "новый адрес SOAX на том же уровне", soax),
             ("soax-auto locations [--region КОД]", "регионы SOAX; с --region - города, с --city КОД - операторы", soax),
+            ("soax-auto balance [--refresh]", "баланс аккаунта SOAX, расход и на сколько хватит; --refresh - обновить сейчас", soax),
         ]),
         ("ОБНОВЛЕНИЯ", [
             ("kalimera-updates", "проверить и показать обновления ядра и компонентов", True),

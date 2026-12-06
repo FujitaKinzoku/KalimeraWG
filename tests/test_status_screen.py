@@ -331,7 +331,9 @@ class EntryScreenTests(unittest.TestCase):
         for absent in ("▌ КЛИЕНТЫ", "▌ МАРШРУТЫ И DNS", "▌ КОМПОНЕНТЫ", "▌ ЗАЩИТА"):
             self.assertNotIn(absent, text)
         self.assertIn("→ подробно: kalimera · весь каскад: cascade-check · команды: kalimera-help", text)
-        self.assertLess(len(text.splitlines()), 20)
+        # С автонастройкой SOAX в разделе «КАСКАД» есть ещё строка «Баланс SOAX».
+        self.assertLess(len(text.splitlines()), 21)
+        self.assertLess(len(Server("entry", entry_soax_auto_enabled=False).screen(login=True).splitlines()), 20)
 
     def test_cascade_without_optional_servers_shows_only_what_exists(self) -> None:
         server = Server(

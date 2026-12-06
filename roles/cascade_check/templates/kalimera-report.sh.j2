@@ -37,6 +37,9 @@ readonly self_heal={{ (awg_self_heal_path | default('/usr/local/sbin/self-heal')
 readonly exit_warp={{ ((exit_warp_command_path | default('/usr/local/sbin/exit-warp')) if ((awg_node_role | default('')) == 'exit' and (exit_warp_enabled | default(false) | bool)) else '') | quote }}
 # Обратная проверка на EXIT: команда программы; пусто, если функция выключена.
 readonly reverse_probe={{ ((exit_reverse_probe_command_path | default('/usr/local/sbin/reverse-probe')) if ((awg_node_role | default('')) == 'exit' and (exit_reverse_probe_enabled | default(false) | bool)) else '') | quote }}
+# Баланс аккаунта SOAX на ENTRY: команда soax-auto; пусто, если автонастройка
+# SOAX или отслеживание баланса выключены.
+readonly soax_balance={{ ((entry_soax_auto_command_path | default('/usr/local/sbin/soax-auto')) if ((awg_node_role | default('')) == 'entry' and (entry_soax_auto_enabled | default(false) | bool) and (entry_ru_proxy_enabled | default(false) | bool) and (entry_soax_auto_balance_enabled | default(true) | bool)) else '') | quote }}
 readonly auto_reboot={{ 'true' if (awg_auto_reboot_enabled | default(true) | bool) else 'false' }}
 readonly auto_reboot_block={{ ((awg_auto_reboot_state_dir | default('/var/lib/kalimera/cascade-reboot')) ~ '/auto-blocked') | quote }}
 readonly reboot_overdue_days={{ (awg_auto_reboot_overdue_days | default(21)) | int }}
@@ -148,6 +151,22 @@ check_self_heal() {
     IFS=$'\x1f' read -r status label value hint <<<"$line" || true
     case "$status" in
         OK|WARN|FAIL) add "$status" "$label" "$value" "$hint" ;;
+    esac
+}
+
+# Баланс аккаунта SOAX: строку собирает soax-auto по сохранённым сведениям (balance
+# --report, поля через US). Низкий остаток - замечание: при нуле SOAX
+# останавливает пакеты, и RU-прокси работает напрямую с ENTRY. Неизвестный
+# баланс (нет права account:read, ещё не читался) - сведение; нет ответа - строки
+# нет: это не неисправность каскада.
+check_soax_balance() {
+    local line status='' label='' value='' hint=''
+    [[ -n "$soax_balance" && -x "$soax_balance" ]] || return 0
+    line="$("$soax_balance" balance --report 2>/dev/null || true)"
+    IFS=$'\x1f' read -r status label value hint <<<"$line" || true
+    case "$status" in
+        WARN) add WARN "$label" "$value" "$hint" ;;
+        OK|INFO) add OK "$label" "$value" "$hint" ;;
     esac
 }
 
@@ -585,6 +604,7 @@ main() {
         ENTRY)
             check_controller_backup
             check_ru_proxy
+            check_soax_balance
             check_dns
             # Холодный резерв: туннель отдыхающего пути открывается на время
             # проверок ниже. Команда ждёт его ответа; если путь не отвечает,

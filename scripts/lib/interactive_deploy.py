@@ -28,6 +28,7 @@ import sys
 import tempfile
 import textwrap
 import time
+import urllib.parse
 import urllib.request
 import uuid
 import zoneinfo
@@ -703,9 +704,20 @@ def update_production_vault(
     try:
         secure_write(temporary, encrypted)
         os.replace(temporary, vault_path)
-        vault_path.chmod(0o600)
     finally:
         temporary.unlink(missing_ok=True)
+    # Файл уже заменён: новое содержимое в Vault, и ошибка прав его не отменяет
+    # (временный файл создан с правами 0600, так что они и так прежние).
+    try:
+        vault_path.chmod(0o600)
+    except OSError as error:
+        # Терминала уже может не быть (обрыв SSH): ошибка печати не должна
+        # выглядеть как незаписанный Vault - ключ в нём уже новый.
+        with contextlib.suppress(OSError, ValueError):
+            print(
+                f"Vault записан, но права 0600 на {vault_path} не установлены ({error.strerror or error}): "
+                f"проверьте их - chmod 600 {vault_path}."
+            )
     return True
 
 
@@ -921,6 +933,19 @@ class StagedRun:
         self.notes: list[str] = []
         self.actions: list[tuple[Callable[..., object], tuple[object, ...]]] = []
         self.standby: StandbyExitServer | None = None
+        # Ключи SOAX, выпущенные в этом запуске (docs/soax-package.md): их секрет
+        # только в копии inventory, и при остановке до записи они остаются у SOAX.
+        self.soax_keys: list[str] = []
+
+    def stop_note(self, note: str) -> str:
+        """Сообщение об остановке до записи и о том, что уже сделано у SOAX."""
+        if not self.soax_keys:
+            return note
+        return (
+            note + " У SOAX в этом запуске уже выпущен " + "; ".join(self.soax_keys) + ". Его секрет "
+            "был только в копии inventory и удалён вместе с ней, повторный запуск выпустит новый "
+            "ключ: этот отзовите в кабинете SOAX → Settings → API keys."
+        ).strip()
 
 
 # Не None, только пока apply_feature_switches задаёт вопросы общего запуска.
@@ -1391,13 +1416,39 @@ SOAX_AUTO_NOTICE = [
     "просит новый адрес, затем по шагам расширяет правила: другой оператор, другой",
     "город, любой город региона, любой адрес в стране. Через несколько часов",
     "исправной работы она пробует вернуться к первому уровню.",
-    "Нужен ключ API SOAX с правами proxy:packages:read и proxy:packages:write",
-    "(proxy:analytics:read - для трафика за сегодня, не обязательно); лучше -",
-    "ограниченный одним пакетом. Ключ хранится в Vault, на ENTRY - в защищённом",
-    "файле только для root. Описание: docs/soax-auto.md.",
+    "Нужен ключ API SOAX с правами proxy:packages:read и proxy:packages:write;",
+    "proxy:analytics:read - трафик пакета, account:read - баланс аккаунта и",
+    "сообщение о низком остатке (по желанию). Лучше - ключ, ограниченный одним",
+    "пакетом. Ключ хранится в Vault, на ENTRY - в защищённом файле только для",
+    "root. Описание: docs/soax-auto.md.",
+    "Отдельный пакет для этого каскада: введите разовый ключ администратора",
+    "(дополнительно api-keys:write, без ограничения по пакетам). Установщик",
+    "создаст пакет с настройками нынешнего, выпустит для каскада ключ только к",
+    "нему и сохранит этот ключ; ключ администратора не сохраняется. Описание:",
+    "docs/soax-package.md.",
 ]
 SOAX_REQUIRED_SCOPES = ("proxy:packages:read", "proxy:packages:write")
 SOAX_OPTIONAL_SCOPE = "proxy:analytics:read"
+SOAX_BALANCE_SCOPE = "account:read"
+# Ключ администратора (docs/soax-package.md): создаёт пакеты и ключи и не
+# ограничен пакетами. Он нужен один раз и не сохраняется.
+SOAX_ADMIN_SCOPES = ("proxy:packages:read", "proxy:packages:write", "api-keys:write")
+# Права выпущенного ключа каскада: обязательные и те из необязательных, что есть
+# у ключа администратора (права нового ключа - подмножество прав выпускающего).
+SOAX_KEY_SCOPES_MINT = SOAX_REQUIRED_SCOPES + (SOAX_OPTIONAL_SCOPE, SOAX_BALANCE_SCOPE)
+# Поля запроса создания пакета (PackageCreateRequest, additionalProperties: false),
+# которые копируются из прежнего пакета как есть, если у значения нужный тип.
+SOAX_PACKAGE_COPY_FIELDS = {
+    "tiers": list, "allowed_countries": list, "allowed_users": list, "dns_resolver": str,
+    "http_allowed": bool, "https_allowed": bool, "socks5_tcp_allowed": bool,
+    "socks5_udp_allowed": bool, "allowed_ips": list, "allowed_target_types": list,
+}
+SOAX_PACKAGE_PORT_FIELDS = ("tcp_allowed_ports", "udp_allowed_ports", "tcp_blocked_ports", "udp_blocked_ports")
+SOAX_PACKAGE_TARGET_FIELDS = ("allowed_targets", "blocked_targets")
+SOAX_SLUG_RE = re.compile(r"^[a-z0-9]{1,16}$")
+SOAX_KEY_ID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+SOAX_OWN_SESSION_RE = re.compile(r"^kw[a-z0-9]{10}$")
+SOAX_PACKAGE_PAGES = 20
 SOAX_SESSION_NAME_RE = re.compile(r"^[a-z0-9]{1,16}$")
 SOAX_SESSION_ALPHABET = "abcdefghijklmnopqrstuvwxyz0123456789"
 # Файл с именем сессии, которое роль entry_soax_auto создаёт на самом ENTRY,
@@ -1542,6 +1593,12 @@ def soax_check_key(info: dict) -> None:
         print(
             "У ключа нет права proxy:analytics:read: автонастройка работает, но трафик за "
             "сегодня soax-auto status не покажет."
+        )
+    if SOAX_BALANCE_SCOPE not in scopes:
+        print(
+            "У ключа нет права account:read: баланс аккаунта SOAX и сообщение о низком "
+            "остатке soax-auto не покажет. Ключ с этим правом можно выпустить установщиком "
+            "(docs/soax-package.md)."
         )
 
 
@@ -1802,79 +1859,13 @@ def soax_chain_preview(entry_values: dict) -> list[str]:
     ]
 
 
-def enable_soax_auto(production: Path, vault_password: Path) -> bool:
-    """Включить автонастройку сессии SOAX или заменить её параметры.
+def soax_choose_places(entry_vars: dict, fetch, api_error) -> tuple[dict, str]:
+    """Тип сети, регион, города и операторы: вопросы по спискам мест SOAX.
 
-    Меняются только inventory и Vault; программу на ENTRY ставит обычный deploy.
-    Списки регионов, городов и операторов берутся у SOAX по ключу владельца.
+    fetch(kind, country, network, region, city) - список мест пакета (метод
+    locations клиента или его замена). Возвращает значения inventory без пакета
+    и имени сессии и код страны.
     """
-    entry_path = production / "group_vars" / "entry.yml"
-    if not entry_path.is_file():
-        fail("Для автонастройки SOAX нужен production inventory")
-    entry_vars = load_yaml(entry_path)
-    if not entry_vars.get("entry_ru_proxy_enabled", False):
-        fail(
-            "Автонастройка SOAX работает только вместе с RU-прокси, а он выключен. "
-            "Включите оба одним запуском: kalimera-deploy --resume --enable-ru-proxy "
-            "--enable-soax-auto"
-        )
-    ui_section(
-        0,
-        "АВТОНАСТРОЙКА SOAX",
-        "Постоянная сессия SOAX с отступлением по шагам. Клиентские конфиги не меняются.",
-    )
-    ui_panel("ЧТО ИЗМЕНИТСЯ", SOAX_AUTO_NOTICE, "cyan")
-    if entry_vars.get(SOAX_AUTO_KEY):
-        print("Автонастройка SOAX уже включена: выбранные значения заменят текущие.")
-    vault = read_production_vault(production, vault_password)
-    saved_key = str(vault.get(SOAX_AUTO_VAULT_KEY) or "")
-    key = prompt_secret(
-        "Ключ API SOAX, s_live_... (ввод скрыт"
-        + ("; Enter - оставить сохранённый" if saved_key else "")
-        + "): "
-    ).strip()
-    if not key and saved_key:
-        key = saved_key
-    if not SOAX_KEY_RE.fullmatch(key):
-        fail(
-            "Ключ API SOAX начинается с s_live_ и состоит из латинских букв, цифр, '_' и "
-            "'-'. Его показывают один раз при создании: кабинет SOAX, Settings → API keys"
-        )
-    api_error = soax_program().ApiError
-    try:
-        key_info = soax_api_client(key).key_info()
-    except api_error as error:
-        fail(f"API SOAX не принял ключ или недоступен: {error}")
-    soax_check_key(key_info)
-    try:
-        packages = soax_api_client(key).packages()
-    except api_error as error:
-        fail(f"API SOAX не принял ключ или недоступен: {error}")
-    packages = [package for package in packages if package.get("id")]
-    if not packages:
-        fail("Ключу не доступен ни один пакет SOAX: проверьте ограничение ключа по пакетам в кабинете SOAX")
-    package = soax_choose_package(packages, str(entry_vars.get("entry_soax_auto_package_id") or ""))
-    package_id = str(package["id"])
-    client = soax_api_client(key, package_id)
-    soax_check_package(client, key_info, package, api_error)
-    current_name = str(entry_vars.get("entry_soax_auto_session_name") or "")
-    session_name = soax_session_name(
-        client, current_name, api_error,
-        "" if SOAX_SESSION_NAME_RE.fullmatch(current_name) else soax_entry_session_name(production, entry_vars),
-    )
-
-    api_password = package.pop("password", None)
-    session_password = soax_session_password(api_password, vault, str(entry_vars.get("entry_proxy_server") or ""))
-    vault_updates: dict[str, object] = {
-        SOAX_AUTO_VAULT_KEY: key,
-        SOAX_AUTO_PASSWORD_KEY: session_password,
-    }
-    # Прежнему входу RU-прокси предлагается только пароль, который сообщил сам
-    # API SOAX: введённый вручную (или взятый по Enter) никто ещё не проверил.
-    if isinstance(api_password, str) and api_password == session_password:
-        vault_updates.update(soax_legacy_password_update(
-            session_password, vault, entry_vars, package_id, ru_proxy_override_state(production, entry_vars)))
-
     current_network = str(entry_vars.get("entry_soax_auto_network") or "mobile")
     ui_panel(
         "ТИП СЕТИ УЗЛОВ",
@@ -1906,7 +1897,7 @@ def enable_soax_auto(production: Path, vault_password: Path) -> bool:
 
     def places(kind: str, title: str, region: str = "", city: str = "") -> list[dict]:
         try:
-            return client.locations(kind, country, network, region, city)
+            return fetch(kind, country, network, region, city)
         except api_error as error:
             fail(f"Список «{title}» не получен: {error}")
         return []
@@ -1959,17 +1950,17 @@ def enable_soax_auto(production: Path, vault_password: Path) -> bool:
                 isp_items,
                 [str(code) for code in entry_vars.get("entry_soax_auto_isps") or []],
             ))
-
-    updates: dict[str, object] = {
-        SOAX_AUTO_KEY: True,
-        "entry_soax_auto_package_id": package_id,
-        "entry_soax_auto_session_name": session_name,
+    return {
         "entry_soax_auto_network": network,
         "entry_soax_auto_region": region,
         "entry_soax_auto_cities": cities,
         "entry_soax_auto_isps": isps,
         "entry_soax_auto_labels": labels,
-    }
+    }, country
+
+
+def soax_preview_and_expected_ip(entry_vars: dict, updates: dict, country: str) -> None:
+    """Порядок уровней на экран; проверка одного внешнего адреса снимается."""
     ui_panel("ПОРЯДОК УРОВНЕЙ", soax_chain_preview({**updates, "entry_soax_auto_country": country}), "cyan")
     if entry_vars.get("entry_ru_proxy_expected_ip"):
         # Адрес сессии меняется при каждом отступлении: проверка одного адреса
@@ -1979,15 +1970,1454 @@ def enable_soax_auto(production: Path, vault_password: Path) -> bool:
             "Проверка ожидаемого внешнего адреса RU-прокси снята: у сессии SOAX адрес "
             "меняется при каждой смене узла."
         )
+
+
+SOAX_ENABLED_NOTE = (
+    "Production inventory обновлён: автонастройка SOAX включена. Сессию у SOAX создаст "
+    "и программу soax-auto на ENTRY поставит текущий deploy."
+)
+
+
+def soax_balance_notify_question(all_vars: dict, scopes: list[str] | None, entry_vars: dict) -> bool | None:
+    """Сообщать ли о низком балансе SOAX с этого каскада; None - вопрос не задаётся.
+
+    Спрашивается, только если Telegram-уведомления включены и у сохраняемого
+    ключа есть право account:read: без него баланс не узнать.
+    """
+    if not all_vars.get("awg_telegram_monitor_enabled") or SOAX_BALANCE_SCOPE not in (scopes or []):
+        return None
+    if not str(all_vars.get("awg_telegram_label") or "").strip():
+        print(
+            "Метка каскада в Telegram (awg_telegram_label) не задана: сообщения двух каскадов "
+            "не различить. Задать: docs/operations.md."
+        )
+    current = entry_vars.get("entry_soax_auto_balance_notify")
+    return prompt_bool(
+        "Сообщать в Telegram о низком балансе SOAX с этого каскада (баланс общий для всех "
+        "пакетов аккаунта; если сообщает другой каскад, здесь можно выключить)",
+        current if isinstance(current, bool) else True,
+    )
+
+
+def soax_controller_on_entry(production: Path) -> bool:
+    """Установщик запущен на самом ENTRY (по hosts.yml production inventory)."""
+    hosts_path = production / "hosts.yml"
+    try:
+        hosts = yaml.safe_load(hosts_path.read_text(encoding="utf-8")) if hosts_path.is_file() else None
+    except (OSError, yaml.YAMLError, UnicodeDecodeError):
+        hosts = None
+    return isinstance(hosts, dict) and controller_runs_on_entry(hosts)
+
+
+def soax_admin_capable(info: object) -> bool:
+    """Ключ администратора: создаёт пакеты и ключи и не ограничен пакетами.
+
+    Права не узнать (soax_key_scopes вернул None) или поле package_ids
+    отсутствует - не ключ администратора: тогда идёт обычное включение.
+    """
+    scopes = soax_key_scopes(info)
+    return (
+        scopes is not None
+        and all(scope in scopes for scope in SOAX_ADMIN_SCOPES)
+        and isinstance(info, dict)
+        and "package_ids" in info
+        and info["package_ids"] is None
+    )
+
+
+def soax_admin_choice(typed: bool) -> str:
+    """Что сделать с ключом администратора: 1 - новый пакет, 2 - ключ к пакету, 3 - сохранить."""
+    ui_panel(
+        "КЛЮЧ АДМИНИСТРАТОРА",
+        [
+            "Этот ключ может создавать пакеты и ключи и не ограничен пакетами. Хранить такой",
+            "ключ на ENTRY не нужно: установщик выпустит для каскада ключ только к одному пакету.",
+            "1 · создать отдельный пакет SOAX для этого каскада (рекомендуется)",
+            "2 · взять существующий пакет и выпустить для каскада ключ только к нему",
+            "3 · сохранить этот ключ как есть (не рекомендуется)",
+        ],
+        "cyan",
+    )
+    while True:
+        answer = prompt("Выберите вариант", "1" if typed else "3")
+        if answer in {"1", "2", "3"}:
+            return answer
+        print("Выберите 1, 2 или 3.")
+
+
+def soax_admin_packages(client) -> list[dict]:
+    """Все пакеты аккаунта по ключу администратора, постранично; удалённые не берутся."""
+    result: list[dict] = []
+    cursor = ""
+    for _page in range(SOAX_PACKAGE_PAGES):
+        answer = client.request("GET", "/proxy/packages", {"limit": 100, "cursor": cursor})
+        if not isinstance(answer, dict):
+            break
+        items = answer.get("data")
+        for item in items if isinstance(items, list) else []:
+            if isinstance(item, dict) and item.get("id") and str(item.get("status") or "") != "deleted":
+                result.append(item)
+        meta = answer.get("pagination_metadata") if isinstance(answer.get("pagination_metadata"), dict) else answer
+        cursor = str(meta.get("next_cursor") or "") if meta.get("has_more") else ""
+        if not cursor:
+            break
+    return result
+
+
+def soax_cascade_slug(label: object) -> str:
+    """Метка каскада для названия пакета: строчные латинские буквы и цифры, до 16."""
+    return re.sub(r"[^a-z0-9]", "", str(label or "").lower())[:16]
+
+
+def soax_label_looks_like_host(label: object) -> bool:
+    """Метка похожа на домен или адрес (точка или двоеточие): в SOAX она не уходит."""
+    text = str(label or "").strip()
+    return "." in text or ":" in text
+
+
+def soax_label_slug(label: object) -> str:
+    """Метка из awg_telegram_label, которая берётся без вопроса; "" - спросить.
+
+    Без вопроса - только метка, которая уже сама годится в название пакета:
+    латинские буквы (регистр не важен) и цифры, до 16 знаков. Всё прочее -
+    домен, адрес, дефисы, точки, кириллица, слишком длинная - установщик
+    спрашивает: иначе в название пакета у SOAX молча ушло бы то, чего владелец
+    не видел (например, домен каскада без точек).
+    """
+    text = str(label or "").strip().lower()
+    return text if SOAX_SLUG_RE.fullmatch(text) else ""
+
+
+def soax_slug_default(label: object) -> str:
+    """Подсказка вопроса о метке: только очищенная метка каскада; "" - подсказки нет.
+
+    Домен или адрес не подсказывается (в SOAX он не уходит), а общей подсказки
+    вроде «cascade» нет: у двух каскадов на одном аккаунте SOAX с метками-доменами
+    она совпала бы, и Enter на каждом вопросе отдал бы второму каскаду пакет и
+    сессию первого.
+    """
+    if soax_label_looks_like_host(label):
+        return ""
+    return soax_cascade_slug(label)
+
+
+SOAX_OWN_PACKAGE_RE = re.compile(r"^kalimera-([a-z0-9]{1,16})-(kw[a-z0-9]{10})$")
+
+
+def soax_inventory_slug(package_name: object) -> str:
+    """Метка из названия пакета каскада (kalimera-<метка>-kw...); "" - не такое название."""
+    match = SOAX_OWN_PACKAGE_RE.fullmatch(str(package_name or ""))
+    return match.group(1) if match else ""
+
+
+def soax_own_session_suffix(package_name: object) -> str:
+    """Имя сессии из названия пакета каскада (kalimera-<метка>-kw...); "" - не такое название."""
+    match = SOAX_OWN_PACKAGE_RE.fullmatch(str(package_name or ""))
+    return match.group(2) if match else ""
+
+
+def soax_choose_slug(label: object, inventory_name: object = "") -> tuple[str, str]:
+    """Метка для названия пакета и ключа: (метка, откуда она).
+
+    inventory_name - название пакета каскада из inventory: метка прошлого запуска
+    называется подсказкой в тексте, но по Enter не берётся.
+    """
+    slug = soax_label_slug(label)
+    if slug:
+        return slug, "из awg_telegram_label"
+    default = soax_slug_default(label)
+    if soax_label_looks_like_host(label):
+        print(
+            "Метка каскада (awg_telegram_label) похожа на домен или адрес сервера: в название "
+            "пакета SOAX она не берётся. Введите метку сами - ответа по умолчанию нет."
+        )
+    elif default:
+        print(
+            "В метке каскада (awg_telegram_label) есть знаки, кроме латинских букв и цифр, "
+            "или она длиннее 16 знаков: подтвердите метку для названия пакета SOAX."
+        )
+    else:
+        print(
+            "Метки каскада (awg_telegram_label) нет или в ней нет латинских букв и цифр: "
+            "введите метку для названия пакета SOAX - ответа по умолчанию нет."
+        )
+    previous = soax_inventory_slug(inventory_name)
+    if previous and not default:
+        print(f"Прошлый запуск этого каскада взял метку «{previous}» (пакет «{inventory_name}»).")
+    return soax_ask_slug(default or None), "введена вручную"
+
+
+# Общее слово, которое владельцы разных каскадов ввели бы одинаково (раньше оно
+# было подсказкой): с ним второй каскад на том же аккаунте принял бы пакет
+# первого за свой.
+SOAX_GENERIC_SLUGS = frozenset({"cascade"})
+
+
+def soax_ask_slug(default: str | None = None) -> str:
+    """Метка, введённая владельцем; без default Enter спрашивает снова."""
+    print(
+        "Метка нужна для названия пакета: у каждого каскада своя, иначе установщик "
+        "второго каскада примет пакет первого за свой."
+    )
+    while True:
+        answer = prompt(
+            "Метка каскада для названия пакета SOAX (латиница и цифры, до 16; без имён серверов и доменов)",
+            default,
+        ).lower()
+        if not answer:
+            print("Введите метку: подсказки нет, чтобы два каскада на одном аккаунте SOAX не получили одну и ту же.")
+        elif answer in SOAX_GENERIC_SLUGS:
+            print(
+                f"«{answer}» - общее слово: владелец другого каскада на этом же аккаунте SOAX мог "
+                "ввести его же, и каскады приняли бы пакеты друг друга за свои. Выберите метку, "
+                "свою для этого каскада (например, cas1 и cas2)."
+            )
+        elif SOAX_SLUG_RE.fullmatch(answer):
+            return answer
+        else:
+            print("Только строчные латинские буквы и цифры, от 1 до 16 знаков.")
+
+
+def soax_new_session_name() -> str:
+    return "kw" + "".join(secrets.choice(SOAX_SESSION_ALPHABET) for _ in range(10))
+
+
+def soax_package_copy_body(detail: dict, name: str, traffic_limit: int | None) -> dict:
+    """Тело POST /v1/proxy/packages с настройками прежнего пакета.
+
+    Берутся только поля запроса создания (лишнее поле SOAX отклоняет с 422) и
+    только значения нужного типа. Поля только для чтения (id, status, password,
+    traffic_*, *_available_ports, special_allowed_targets, max_connections) и
+    ограничение трафика прежнего пакета не копируются.
+    """
+    body: dict[str, object] = {"name": name}
+    types: list[str] = []
+    for kind in detail.get("types") if isinstance(detail.get("types"), list) else []:
+        for item in ("wifi", "mobile") if kind == "mix" else (kind,):
+            if item in ("wifi", "mobile") and item not in types:
+                types.append(item)
+    if types:
+        body["types"] = types
+    for field, kind in SOAX_PACKAGE_COPY_FIELDS.items():
+        value = detail.get(field)
+        if isinstance(value, kind) and (kind is bool or not isinstance(value, bool)):
+            body[field] = value
+    if body.get("dns_resolver") not in (None, "node", "server"):
+        del body["dns_resolver"]
+    target_types = body.get("allowed_target_types")
+    if isinstance(target_types, list) and sorted(set(map(str, target_types))) == ["hostname", "ipv4", "ipv6"]:
+        del body["allowed_target_types"]
+    auth = detail.get("auth_method")
+    if auth == "ip":
+        print(
+            "У прежнего пакета вход по адресу (auth_method ip), а sing-box входит в сессию "
+            "с паролем: новый пакет создаётся со входом по паролю."
+        )
+        body["auth_method"] = "pwd"
+    elif auth == "pwd":
+        body["auth_method"] = "pwd"
+    for mode_field, lists in (("ports_mode", SOAX_PACKAGE_PORT_FIELDS), ("targets_mode", SOAX_PACKAGE_TARGET_FIELDS)):
+        mode = detail.get(mode_field)
+        if mode not in ("inherit", "blocklist", "allowlist"):
+            continue
+        body[mode_field] = mode
+        if mode != "inherit":
+            for field in lists:
+                if isinstance(detail.get(field), list):
+                    body[field] = detail[field]
+    if traffic_limit:
+        body["traffic_limit"] = int(traffic_limit)
+    return body
+
+
+def soax_package_summary(body: dict, slug: str = "", slug_source: str = "") -> list[str]:
+    """Строки панели НОВЫЙ ПАКЕТ: что получит пакет каскада.
+
+    slug - метка каскада: она уходит в SOAX в названии пакета и ключа, поэтому
+    панель называет её отдельно и говорит, откуда она взята.
+    """
+    protocols = [
+        title for title, field in (
+            ("SOCKS5 TCP", "socks5_tcp_allowed"), ("SOCKS5 UDP", "socks5_udp_allowed"),
+            ("HTTP", "http_allowed"), ("HTTPS", "https_allowed"),
+        ) if body.get(field, True)
+    ]
+    limit = body.get("traffic_limit")
+    lines = [f"Название: {body['name']}"]
+    if slug:
+        source = f" ({slug_source})" if slug_source else ""
+        lines.append(f"Метка каскада: {slug}{source} - её видит SOAX в названии пакета и ключа")
+    lines += [
+        "Типы сети: " + (", ".join(body.get("types") or []) or "wifi, mobile (по умолчанию)"),
+        "Уровни: " + (", ".join(str(tier) for tier in body["tiers"]) if "tiers" in body else "1, 2, 3 (по умолчанию)"),
+        "Страны: " + (", ".join(str(code).upper() for code in body["allowed_countries"])
+                      if body.get("allowed_countries") else "любые"),
+        "Протоколы: " + (", ".join(protocols) or "нет"),
+        "DNS: " + {"server": "на сервере SOAX (server)"}.get(str(body.get("dns_resolver")), "на узле (node)"),
+        f"Порты: {body.get('ports_mode', 'inherit')}; адреса назначения: {body.get('targets_mode', 'inherit')}",
+        "Ограничение трафика: " + (f"{limit / 1024**3:g} ГБ" if limit else "нет"),
+        "Плата за сам пакет в документации SOAX не указана: кредиты общие для всех пакетов "
+        "аккаунта (docs/soax-package.md).",
+    ]
+    if not body.get("socks5_tcp_allowed", True):
+        lines.append("В прежнем пакете запрещён SOCKS5 TCP: sing-box через такой пакет не подключится.")
+    return lines
+
+
+def soax_traffic_limit_question() -> int | None:
+    """Ограничение трафика нового пакета в байтах (ГБ - гибибайты, как в примере SOAX)."""
+    print("При исчерпании SOAX отвечает TRAFFIC_LIMIT_EXCEEDED, и RU-прокси уходит напрямую с ENTRY.")
+    while True:
+        answer = prompt("Ограничение трафика нового пакета, ГБ (Enter - без ограничения)").replace(",", ".")
+        if not answer:
+            return None
+        try:
+            value = float(answer)
+        except ValueError:
+            value = 0.0
+        if 0 < value < 10**9:
+            return max(1, int(value * 1024**3))
+        print("Введите число больше нуля или нажмите Enter.")
+
+
+def soax_leftover_packages(packages: list[dict], slug: str, source_id: str) -> list[dict]:
+    """Пакеты kalimera-<метка>-..., кроме образца: их, вероятно, создали прошлые запуски."""
+    prefix = f"kalimera-{slug}-"
+    return [
+        package for package in packages
+        if str(package.get("name") or "").startswith(prefix) and str(package.get("id")) != source_id
+    ]
+
+
+def soax_pending_path() -> Path:
+    """Названия пакетов, отправленных этим установщиком на создание (docs/soax-package.md).
+
+    Файл 0600 в каталоге состояния установщика, рядом с конфигурациями клиентов.
+    Название записывается до запроса создания: ответ SOAX может не дойти (сеть,
+    обрыв SSH), а inventory пишется только после выпуска ключа. По этой записи
+    повторный запуск узнаёт свой пакет и отличает его от пакета другого каскада
+    с той же меткой. В общем запуске нескольких функций файл тоже пишется сразу:
+    пакет у SOAX остаётся и тогда, когда копия inventory удаляется.
+    """
+    return Path.home() / ".local" / "share" / "awg-iac" / "production" / "soax-pending-packages.json"
+
+
+SOAX_PENDING_LIMIT = 8
+
+
+def soax_pending_packages() -> list[str]:
+    try:
+        document = json.loads(soax_pending_path().read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError):
+        return []
+    names = document.get("names") if isinstance(document, dict) else None
+    return [name for name in names if isinstance(name, str) and name] if isinstance(names, list) else []
+
+
+def soax_write_pending(names: list[str]) -> None:
+    path = soax_pending_path()
+    if not names:
+        path.unlink(missing_ok=True)
+        return
+    data = json.dumps({"names": names[-SOAX_PENDING_LIMIT:]}, ensure_ascii=False).encode("utf-8")
+    temporary = path.with_name(f".{path.name}.{secrets.token_hex(8)}.tmp")
+    try:
+        secure_write(temporary, data)
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def soax_remember_pending(name: str) -> None:
+    """Записать название до запроса создания; ошибка записи не останавливает."""
+    try:
+        soax_write_pending([item for item in soax_pending_packages() if item != name] + [name])
+    except OSError as error:
+        print(
+            f"Название нового пакета не записано в {soax_pending_path()} ({error.strerror or error}): "
+            "если ответ SOAX на создание не дойдёт, повторный запуск спросит о пакете без ответа "
+            "по умолчанию."
+        )
+
+
+def soax_forget_pending(name: str) -> None:
+    """Пакет записан в inventory или не создан: запись о нём больше не нужна."""
+    with contextlib.suppress(OSError):
+        names = soax_pending_packages()
+        if name in names:
+            soax_write_pending([item for item in names if item != name])
+
+
+def soax_find_own_package(
+    packages: list[dict], slug: str, inventory_name: str, source_id: str, pending: list[str] | tuple[str, ...] = (),
+) -> tuple[dict | None, str]:
+    """Пакет этого каскада, уже созданный раньше: (пакет, вид) или (None, "").
+
+    inventory - название из inventory (пакет прошлого удачного запуска);
+    pending - название, которое этот установщик отправил на создание, а ответ
+    не дошёл или ключ не выпущен (soax_pending_path). Оба - точно свои.
+    leftover - единственный пакет kalimera-<метка>-..., кроме образца, которого
+    не называют ни inventory, ни запись: его мог создать и другой каскад на этом
+    же аккаунте с той же меткой. Несколько таких - (None, "several"): какой из
+    них свой, решает владелец (soax_pick_leftover).
+    """
+    if inventory_name:
+        for package in packages:
+            if str(package.get("name") or "") == inventory_name:
+                return package, "inventory"
+    for name in reversed(list(pending)):
+        for package in packages:
+            if str(package.get("name") or "") == name and str(package.get("id")) != source_id:
+                return package, "pending"
+    matches = soax_leftover_packages(packages, slug, source_id)
+    if len(matches) > 1:
+        return None, "several"
+    return (matches[0], "leftover") if matches else (None, "")
+
+
+# Состояния ключа в ответе GET /v1/api-keys/, при которых он уже не работает
+# (в описании API поле status - строка без перечня значений).
+SOAX_KEY_DEAD_STATUSES = frozenset({"revoked", "deleted", "inactive", "disabled", "expired"})
+
+
+def soax_admin_keys(admin, api_error) -> tuple[list[dict] | None, str]:
+    """Ключи аккаунта (GET /v1/api-keys/: id, name, package_ids, status, без секретов).
+
+    (None, причина) - список не получен: право на него в описании API не
+    названо, и ключ администратора может его не иметь. Это не останавливает.
+    """
+    try:
+        answer = admin.request("GET", "/api-keys/")
+    except api_error as error:
+        return None, str(error)
+    if isinstance(answer, dict):
+        answer = answer.get("data", answer.get("items"))
+    if not isinstance(answer, list):
+        return None, "ответ в незнакомом виде"
+    return [item for item in answer if isinstance(item, dict)], ""
+
+
+def soax_package_key_users(keys: list[dict] | None, package_id: str, own_key_id: str) -> list[dict]:
+    """Действующие ключи, ограниченные этим пакетом, кроме ключа этого каскада."""
+    users = []
+    for item in keys or []:
+        allowed = item.get("package_ids")
+        if not isinstance(allowed, list) or package_id not in [str(value) for value in allowed]:
+            continue
+        if str(item.get("status") or "").lower() in SOAX_KEY_DEAD_STATUSES:
+            continue
+        if own_key_id and str(item.get("id") or "").lower() == own_key_id.lower():
+            continue
+        users.append(item)
+    return users
+
+
+def soax_key_users_text(users: list[dict]) -> str:
+    return ", ".join(f"«{item.get('name') or 'без названия'}» (id {item.get('id')})" for item in users)
+
+
+def soax_leftover_line(package: dict) -> str:
+    created = package.get("created_at")
+    when = f" · создан {created[:10]}" if isinstance(created, str) and created[:10] else ""
+    status = f" · {package.get('status')}" if package.get("status") else ""
+    return f"{package.get('name')} · id {package.get('id')}{when}{status}"
+
+
+SOAX_FOREIGN_WARNING = [
+    "Ни inventory, ни запись прошлых запусков этого установщика его не называют: возможно,",
+    "его создал другой каскад на этом же аккаунте SOAX с той же меткой. Взяв чужой пакет,",
+    "этот каскад войдёт в ту же сессию, и каскады будут менять её друг другу.",
+]
+
+
+def soax_confirm_leftover(package: dict, users: list[dict] | None, keys_why: str) -> bool:
+    """Один пакет kalimera-<метка>-..., которого не называют ни inventory, ни запись.
+
+    По умолчанию - не брать: Enter ведёт к созданию нового пакета (после
+    обычного подтверждения). Взять его можно только явным ответом y.
+    """
+    lines = [soax_leftover_line(package), *SOAX_FOREIGN_WARNING]
+    if users:
+        lines.append("Пакетом уже пользуется другой ключ: " + soax_key_users_text(users) + ".")
+    elif users is None:
+        lines.append(f"Список ключей SOAX не получен ({keys_why}): пользуется ли пакетом другой ключ, не проверено.")
+    lines.append("Enter - не брать: будет создан новый пакет (после подтверждения).")
+    ui_panel("НАЙДЕН ПАКЕТ С ТАКОЙ ЖЕ МЕТКОЙ", lines, "yellow")
+    return prompt_bool(f"Взять пакет «{package.get('name')}», хотя он может быть пакетом другого каскада", False)
+
+
+def soax_pick_leftover(matches: list[dict], key_users: dict[str, list[dict]] | None = None,
+                       keys_why: str = "") -> dict | None:
+    """Несколько пакетов kalimera-<метка>-...: какой взять или None - создать новый.
+
+    Ответа по умолчанию нет: Enter спрашивает снова, а без терминала (EOF)
+    установщик останавливается до любых изменений - ни лишний пакет, ни выбор
+    наугад не получаются молча. key_users - действующие ключи других каскадов
+    по пакетам; None - список ключей не получен (keys_why).
+    """
+    lines = [
+        "Ни inventory, ни запись прошлых запусков этого установщика их не называют: возможно,",
+        "их создал другой каскад на этом же аккаунте SOAX с той же меткой. Берите пакет, только",
+        "если уверены, что он этого каскада; лишние можно удалить: кабинет SOAX → Packages.",
+    ]
+    if key_users is None:
+        lines.append(f"Список ключей SOAX не получен ({keys_why}): пользуются ли пакетами другие ключи, не проверено.")
+    for number, package in enumerate(matches, start=1):
+        users = (key_users or {}).get(str(package.get("id")))
+        busy = f" · им пользуется ключ {soax_key_users_text(users)}" if users else ""
+        lines.append(f"{number} · {soax_leftover_line(package)}{busy}")
+    lines.append("0 · создать новый пакет")
+    ui_panel("ПАКЕТЫ С МЕТКОЙ ЭТОГО КАСКАДА", lines, "yellow")
+    while True:
+        answer = prompt("Номер пакета, который взять, или 0 - создать новый")
+        if answer == "0":
+            return None
+        if answer.isdigit() and 1 <= int(answer) <= len(matches):
+            return matches[int(answer) - 1]
+        print(f"Введите номер от 1 до {len(matches)} или 0.")
+
+
+def soax_create_package(client, body: dict, api_error) -> dict:
+    """Создать пакет; ответ без идентификатора или без ответа - отказ с подсказкой повтора."""
+    name = body["name"]
+    rerun = (
+        "Повторите kalimera-deploy --resume --enable-soax-auto с тем же ключом администратора: "
+        f"установщик найдёт пакет по названию «{name}» и не создаст второй."
+    )
+    soax_remember_pending(name)
+    try:
+        answer = client.request("POST", "/proxy/packages", body=body)
+    except api_error as error:
+        if error.status <= 0 or error.status >= 500:
+            fail(f"Нет ответа API SOAX на создание пакета ({error}): пакет мог создаться. {rerun}")
+        soax_forget_pending(name)
+        fail(f"Пакет не создан: {error}. Inventory и Vault не изменены.")
+    package_id = str(answer.get("id") or "") if isinstance(answer, dict) else ""
+    if not soax_program().PACKAGE_RE.fullmatch(package_id):
+        fail(f"API SOAX не вернул идентификатор нового пакета: пакет мог создаться. {rerun}")
+    print(f"Пакет создан: «{name}».")
+    return answer
+
+
+def soax_package_password(client, package_id: str, created: dict | None, api_error) -> tuple[str, str]:
+    """Пароль пакета: (пароль, причина отказа).
+
+    Из ответа на создание, иначе из GET пакета, иначе - только для пакета,
+    созданного в этом запуске, - новый пароль (rotate-password): этим пакетом
+    ещё никто не пользуется.
+    """
+    value = created.get("password") if isinstance(created, dict) else None
+    if isinstance(value, str) and value:
+        return value, ""
+    why = "API SOAX не вернул пароль пакета"
+    try:
+        value = client.package(package_id).get("password")
+    except api_error as error:
+        value, why = None, f"пакет не открылся: {error}"
+    if isinstance(value, str) and value:
+        return value, ""
+    if created is None:
+        return "", why
+    try:
+        answer = client.request("POST", f"/proxy/packages/{package_id}/rotate-password")
+    except api_error as error:
+        return "", f"новый пароль не выдан: {error}"
+    value = answer.get("password") if isinstance(answer, dict) else None
+    return (value, "") if isinstance(value, str) and value else ("", "в ответе на смену пароля его нет")
+
+
+def soax_mint_key(client, name: str, scopes: list[str], package_id: str, api_error) -> tuple[str, str]:
+    """Выпустить ключ каскада только к одному пакету: (секрет, идентификатор)."""
+    answer = client.request(
+        "POST", "/api-keys/", body={"name": name, "scopes": list(scopes), "package_ids": [package_id]}
+    )
+    secret = answer.get("secret") if isinstance(answer, dict) else None
+    key_id = str(answer.get("id") or "") if isinstance(answer, dict) else ""
+    if not isinstance(secret, str) or not SOAX_KEY_RE.fullmatch(secret) or not key_id:
+        if key_id:
+            soax_revoke_key(client, key_id, api_error)
+        raise api_error(200, "в ответе нет ключа или его идентификатора")
+    return secret, key_id
+
+
+def soax_scope_too_strong(scope: str) -> bool:
+    """Право, которого у ключа каскада не должно быть: выпуск ключей или запись в аккаунт."""
+    return scope.startswith("api-keys:") or (scope.startswith("account:") and scope != SOAX_BALANCE_SCOPE)
+
+
+def soax_verify_minted(secret: str, package_id: str, api_error, mint_scopes: list[str] | tuple[str, ...]) -> str:
+    """Проверить выпущенный ключ его же запросами; "" - в порядке, иначе причина.
+
+    Права должны быть подмножеством запрошенных (mint_scopes) и без права
+    выпускать ключи или менять аккаунт: ключ с лишними правами, даже если SOAX
+    выдал их сам, на ENTRY не попадает. Если права в ответе не названы вовсе,
+    отказ - как и раньше, из-за отсутствия обязательных.
+    """
+    try:
+        info = soax_api_client(secret).key_info()
+    except api_error as error:
+        return f"ключ не принят: {error}"
+    allowed = info.get("package_ids")
+    if not isinstance(allowed, list) or [str(item) for item in allowed] != [package_id]:
+        return "ключ не ограничен одним пакетом каскада"
+    reported = soax_key_scopes(info)
+    scopes = reported or []
+    missing = [scope for scope in SOAX_REQUIRED_SCOPES if scope not in scopes]
+    if missing:
+        return "у ключа нет прав " + ", ".join(missing)
+    extra = sorted({scope for scope in scopes if scope not in mint_scopes or soax_scope_too_strong(scope)})
+    if extra:
+        return "у ключа лишние права " + ", ".join(extra) + " - ключ каскада получает только запрошенные"
+    try:
+        soax_api_client(secret, package_id).package(package_id)
+    except api_error as error:
+        return f"ключ не открывает пакет: {error}"
+    return ""
+
+
+def soax_revoke_key(client, key_id: str, api_error) -> bool:
+    """Отозвать выпущенный ключ, если что-то пошло не так; ошибка не останавливает."""
+    try:
+        client.request("DELETE", f"/api-keys/{urllib.parse.quote(key_id, safe='')}")
+    except api_error:
+        return False
+    return True
+
+
+SOAX_REVOKE_TIMEOUT = 5.0
+
+
+def soax_revoke_after_interrupt(client, key_id: str, api_error) -> bool:
+    """Отзыв ключа после Ctrl+C или обрыва SSH: одна попытка с коротким ожиданием.
+
+    Ожидание ограничено SOAX_REVOKE_TIMEOUT, любая ошибка прекращает попытку:
+    установщик должен завершиться, а не ждать API. Повторный Ctrl+C на это
+    время не действует (soax_admin_interrupted).
+    """
+    if not key_id or client is None:
+        return False
+    with contextlib.suppress(AttributeError, TypeError):
+        client.timeout = min(float(client.timeout), SOAX_REVOKE_TIMEOUT)
+    try:
+        return soax_revoke_key(client, key_id, api_error)
+    except (Exception, KeyboardInterrupt):  # noqa: BLE001 - отзыв по возможности
+        return False
+
+
+def soax_interrupt_signals() -> dict[int, object]:
+    """Обрыв SSH (SIGHUP) и остановка (SIGTERM) - тем же путём, что Ctrl+C.
+
+    Возвращает прежние обработчики для soax_restore_signals. Не в главном потоке
+    обработчик не ставится (ValueError) - тогда остаётся только Ctrl+C.
+    """
+    handlers: dict[int, object] = {}
+    for name in ("SIGHUP", "SIGTERM"):
+        number = getattr(signal, name, None)
+        if number is None:
+            continue
+        with contextlib.suppress(OSError, ValueError):
+            handlers[number] = signal.signal(number, _raise_keyboard_interrupt)
+    return handlers
+
+
+def soax_restore_signals(handlers: dict[int, object]) -> None:
+    for number, handler in handlers.items():
+        with contextlib.suppress(OSError, ValueError, TypeError):
+            signal.signal(number, signal.SIG_DFL if handler is None else handler)
+
+
+@contextlib.contextmanager
+def soax_signals_ignored():
+    """Ctrl+C, SIGHUP и SIGTERM не прерывают короткую запись файла после прерывания."""
+    saved: dict[int, object] = {}
+    for name in ("SIGINT", "SIGHUP", "SIGTERM"):
+        number = getattr(signal, name, None)
+        if number is None:
+            continue
+        with contextlib.suppress(OSError, ValueError):
+            saved[number] = signal.signal(number, signal.SIG_IGN)
+    try:
+        yield
+    finally:
+        soax_restore_signals(saved)
+
+
+def soax_inventory_recovery(prefix: str, package_name: str, legacy_from: str = "") -> str:
+    """Vault уже с ключом нового пакета, а inventory прежний: как закончить переход.
+
+    Обычный путь с сохранённым ключом (Enter) сам берёт пакет, к которому
+    ограничен ключ, и идентификатор ключа, а у пакета этого каскада - и его
+    название (enable_soax_auto).
+    """
+    text = (
+        f"{prefix} В Vault уже ключ и пароль пакета «{package_name}», а inventory прежний; прежний вход "
+        "RU-прокси не менялся, sing-box остаётся на рабочем входе. Закончить переход: "
+        "kalimera-deploy --resume --enable-soax-auto, на вопросе о ключе - Enter (сохранённый ключ "
+        f"открывает только пакет «{package_name}»): установщик запишет в inventory этот пакет и "
+        "идентификатор ключа, а у пакета, созданного для этого каскада, и его название."
+    )
+    if legacy_from:
+        text += (
+            f" Перевод прежнего входа RU-прокси на новый пакет не записан: он остаётся на пакете «{legacy_from}»."
+        )
+    return text
+
+
+def soax_admin_interrupted(
+    production: Path,
+    vault_password: Path,
+    admin,
+    api_error,
+    progress: dict,
+    key_name: str,
+    package_name: str,
+    create: bool,
+) -> None:
+    """Ctrl+C, обрыв SSH или EOF между выпуском ключа каскада и концом записи.
+
+    Весь разбор прерывания идёт с Ctrl+C, SIGHUP и SIGTERM без действия: второй
+    сигнал (двойное нажатие, повтор SIGHUP после обрыва SSH) не оставляет
+    выпущенный ключ без отзыва или подсказки. Прежние обработчики возвращаются
+    при выходе; сама причина поднимается дальше вызывающим.
+    """
+    with soax_signals_ignored():
+        _soax_admin_interrupted(
+            production, vault_password, admin, api_error, progress, key_name, package_name, create)
+
+
+def _soax_admin_interrupted(
+    production: Path,
+    vault_password: Path,
+    admin,
+    api_error,
+    progress: dict,
+    key_name: str,
+    package_name: str,
+    create: bool,
+) -> None:
+    """Разбор прерывания для soax_admin_interrupted (сигналы уже не действуют).
+
+    progress: stage - mint (ключ выпускается, его идентификатор не известен),
+    verify (выпущен, Vault не записан), vault (Vault пишется), inventory (Vault
+    записан, inventory пишется), legacy (inventory записан, пишется перевод
+    прежнего входа), done; key_id, secret, package_id, package_name,
+    key_id_value, write_inventory, write_legacy, legacy_from.
+    Ключ, которого нет в Vault, отзывается (одна короткая попытка). Если Vault
+    уже с новым ключом, он не отзывается: установщик один раз дописывает
+    inventory (локальный файл пишется и после обрыва SSH), затем перевод
+    прежнего входа, если владелец согласился. Не вышло - печатается, как
+    закончить переход. Inventory уже был записан целиком - называется только
+    прежний ключ каскада, если он был. В общем запуске нескольких функций
+    Vault и inventory - во временной копии, которая при прерывании удаляется:
+    ключ отзывается всегда.
+    """
+    stage = str(progress.get("stage") or "")
+    if stage == "done":
+        return
+    staged = STAGED_RUN is not None
+    target = str(progress.get("package_name") or package_name)
+    legacy_from = str(progress.get("legacy_from") or "")
+    write_legacy = progress.get("write_legacy")
+    rerun = "Повторите kalimera-deploy --resume --enable-soax-auto с ключом администратора" + (
+        f": установщик возьмёт пакет «{package_name}», второй не создаст." if create else "."
+    )
+    written: bool | None = False
+    if stage == "legacy" and not staged:
+        written = True
+    elif stage in ("vault", "inventory") and not staged:
+        try:
+            written = read_production_vault(production, vault_password).get(SOAX_AUTO_VAULT_KEY) == progress.get("secret")
+        except BaseException:  # noqa: BLE001 - Vault не прочитан: не узнать
+            # Стадия inventory ставится только после записи Vault: ключ в нём.
+            written = True if stage == "inventory" else None
+    inventory_done = stage == "legacy"
+    already_written = False
+    if written and stage == "inventory":
+        key_id_value = str(progress.get("key_id_value") or "")
+        with contextlib.suppress(Exception):
+            entry_vars = load_yaml(production / "group_vars" / "entry.yml")
+            inventory_done = already_written = bool(
+                key_id_value
+                and entry_vars.get("entry_soax_auto_key_id") == key_id_value
+                and entry_vars.get("entry_soax_auto_package_id") == progress.get("package_id")
+            )
+    message = ""
+    if stage == "mint":
+        message = (
+            "Прервано при выпуске ключа каскада. Inventory и Vault не изменены: каскад работает "
+            f"как прежде. Если ключ «{key_name}» всё же появился в кабинете SOAX (Settings → API "
+            f"keys), отзовите его. {rerun}"
+        )
+    elif written:
+        lead = "Прервано после записи inventory"
+        if not inventory_done:
+            error: BaseException | None = None
+            try:
+                progress["write_inventory"]()
+            except (Exception, SystemExit, KeyboardInterrupt) as caught:  # noqa: BLE001 - сказать, как закончить
+                error = caught
+            if error is not None:
+                message = soax_inventory_recovery(
+                    f"Прервано после записи Vault; inventory дописать не удалось ({str(error) or type(error).__name__}).",
+                    target, legacy_from if callable(write_legacy) else "",
+                )
+            else:
+                lead = "Прервано после записи Vault; inventory дописан"
+                inventory_done = True
+        if inventory_done:
+            if create:
+                # Пакет уже в inventory: запись о нём как об отправленном на создание не нужна.
+                soax_forget_pending(package_name)
+            legacy_note = ""
+            previous = str(progress.get("previous_key_note") or "")
+            if callable(write_legacy):
+                failure = ""
+                try:
+                    write_legacy()
+                except (Exception, SystemExit, KeyboardInterrupt) as caught:  # noqa: BLE001
+                    failure = str(caught) or type(caught).__name__
+                legacy_note = (
+                    " Прежний вход RU-прокси переведён на новый пакет." if not failure else
+                    f" Перевод прежнего входа RU-прокси на новый пакет не записан ({failure}): он остаётся "
+                    f"на пакете «{legacy_from}»."
+                )
+            elif already_written and not previous:
+                # Inventory уже был записан целиком: прерывать было нечего.
+                return
+            message = (
+                f"{lead}: переход на пакет «{target}» записан. Следующий kalimera-deploy --resume "
+                "применит его: sing-box перейдёт в новую сессию только после проверки входа."
+                + legacy_note + (" " + previous if previous else "")
+            )
+    elif written is None:
+        message = (
+            "Прервано во время записи Vault, и проверить, записан ли он, не удалось; ключ "
+            f"«{key_name}» не отозван, inventory не изменён. Повторите kalimera-deploy --resume "
+            "--enable-soax-auto до следующего deploy, на вопросе о ключе - Enter: если в Vault уже "
+            f"ключ пакета «{target}», установщик закончит переход - запишет в inventory этот пакет и "
+            "идентификатор ключа. Если ключ каскада в Vault остался прежним, "
+            f"отзовите ключ «{key_name}» в кабинете SOAX (Settings → API keys)."
+        )
+    else:
+        revoked = soax_revoke_after_interrupt(admin, str(progress.get("key_id") or ""), api_error)
+        message = (
+            "Прервано: выпущенный ключ "
+            + ("отозван" if revoked else
+               f"отозвать не удалось - отзовите ключ «{key_name}» в кабинете SOAX (Settings → API keys)")
+            + f". Inventory и Vault не изменены: каскад работает как прежде. {rerun}"
+        )
+    # После обрыва SSH терминала уже нет: печать не должна заслонить причину.
+    with contextlib.suppress(OSError, ValueError):
+        print("\n" + message)
+
+
+SOAX_PACKAGE_TOKEN_RE = re.compile(r"(^|-)package-")
+SOAX_SUBACCOUNT_TOKEN_RE = re.compile(r"(^|-)(subaccount|sa)(-|$)")
+
+
+def soax_legacy_package_switch(
+    vault: dict,
+    entry_vars: dict,
+    source: dict,
+    source_password: object,
+    target_password: str,
+    override: str,
+    on_entry: bool,
+) -> dict:
+    """Перевести прежний вход RU-прокси на пакет каскада (только пароль), если можно.
+
+    На новой платформе SOAX имя пользователя содержит только правила, а пакет
+    определяется паролем: перевод - запись пароля нового пакета в
+    vault_proxy_password. Предлагается, только если вход идёт к SOAX, имя без
+    идентификатора пакета или субаккаунта и пароль входа - пароль пакета source.
+    По умолчанию - нет: запасной вход не зависит от нового пакета.
+    """
+    username = str(vault.get("vault_proxy_username") or "")
+    legacy = str(vault.get("vault_proxy_password") or "")
+    server = entry_vars.get("entry_proxy_server")
+    if not soax_host(server) or not username or not legacy or legacy == target_password:
+        return {}
+    source_id = str(source.get("id") or "")
+    source_name = str(source.get("name") or source_id)
+    lowered = username.lower()
+    if SOAX_PACKAGE_TOKEN_RE.search(lowered) or SOAX_SUBACCOUNT_TOKEN_RE.search(lowered):
+        print(
+            "Прежний вход RU-прокси содержит идентификатор пакета или субаккаунта: такого вида "
+            "имени нет в документации новой платформы SOAX, перевести его на новый пакет "
+            f"правильно нельзя. Он остаётся на пакете «{source_name}»: на него sing-box вернётся "
+            "при --disable-soax-auto, deploy проверит его перед этим."
+        )
+        return {}
+    saved = str(vault.get(SOAX_AUTO_PASSWORD_KEY) or "")
+    if isinstance(source_password, str) and source_password:
+        on_source = legacy == source_password
+    else:
+        on_source = bool(saved) and legacy == saved and (
+            str(entry_vars.get("entry_soax_auto_package_id") or "") == source_id
+        )
+    if not on_source:
+        print("Не понять, к какому пакету относится прежний вход RU-прокси: он не изменён.")
+        return {}
+    if override == "soax":
+        print(SOAX_OVERRIDE_NOTICE)
+    if on_entry:
+        program = soax_program()
+        try:
+            port = int(entry_vars.get("entry_proxy_port") or 0)
+        except (TypeError, ValueError):
+            port = 0
+        result = program.probe_session(
+            {"server": str(server), "port": port, "username": username, "password": target_password}
+        )
+        if program.login_rank(result) == 0:
+            why = str(result.get("why") or "") if isinstance(result, dict) else ""
+            print(
+                "Шлюз SOAX не принял прежнее имя с паролем нового пакета"
+                + (f" ({why})" if why else "") + ": вход не переведён."
+            )
+            return {}
+    print(
+        "Имя прежнего входа RU-прокси содержит только правила, пакет определяется паролем. "
+        "Перевести вход на новый пакет - записать пароль нового пакета."
+    )
+    print(
+        f"Нет (по умолчанию): запасной вход останется на пакете «{source_name}» - он не зависит "
+        f"от ограничений и смены пароля нового пакета; его трафик учитывается в «{source_name}»."
+    )
+    print("Да: весь трафик каскада - в своём пакете.")
+    if prompt_bool("Перевести прежний вход RU-прокси на новый пакет", False):
+        return {"vault_proxy_password": target_password}
+    return {}
+
+
+def enable_soax_auto(production: Path, vault_password: Path) -> bool:
+    """Включить автонастройку сессии SOAX или заменить её параметры.
+
+    Меняются только inventory и Vault; программу на ENTRY ставит обычный deploy.
+    Списки регионов, городов и операторов берутся у SOAX по ключу владельца.
+    С ключом администратора (docs/soax-package.md) установщик создаёт пакет
+    каскада или выпускает ключ только к существующему пакету.
+    """
+    entry_path = production / "group_vars" / "entry.yml"
+    if not entry_path.is_file():
+        fail("Для автонастройки SOAX нужен production inventory")
+    entry_vars = load_yaml(entry_path)
+    if not entry_vars.get("entry_ru_proxy_enabled", False):
+        fail(
+            "Автонастройка SOAX работает только вместе с RU-прокси, а он выключен. "
+            "Включите оба одним запуском: kalimera-deploy --resume --enable-ru-proxy "
+            "--enable-soax-auto"
+        )
+    ui_section(
+        0,
+        "АВТОНАСТРОЙКА SOAX",
+        "Постоянная сессия SOAX с отступлением по шагам. Клиентские конфиги не меняются.",
+    )
+    ui_panel("ЧТО ИЗМЕНИТСЯ", SOAX_AUTO_NOTICE, "cyan")
+    if entry_vars.get(SOAX_AUTO_KEY):
+        print("Автонастройка SOAX уже включена: выбранные значения заменят текущие.")
+    vault = read_production_vault(production, vault_password)
+    all_path = production / "group_vars" / "all" / "main.yml"
+    all_vars = load_yaml(all_path) if all_path.is_file() else {}
+    saved_key = str(vault.get(SOAX_AUTO_VAULT_KEY) or "")
+    typed_key = prompt_secret(
+        "Ключ API SOAX, s_live_... (ввод скрыт"
+        + ("; Enter - оставить сохранённый" if saved_key else "")
+        + "): "
+    ).strip()
+    key = typed_key or saved_key
+    if not SOAX_KEY_RE.fullmatch(key):
+        fail(
+            "Ключ API SOAX начинается с s_live_ и состоит из латинских букв, цифр, '_' и "
+            "'-'. Его показывают один раз при создании: кабинет SOAX, Settings → API keys"
+        )
+    api_error = soax_program().ApiError
+    try:
+        key_info = soax_api_client(key).key_info()
+    except api_error as error:
+        fail(f"API SOAX не принял ключ или недоступен: {error}")
+    choice = soax_admin_choice(bool(typed_key)) if soax_admin_capable(key_info) else ""
+    if choice in ("1", "2"):
+        return soax_enable_with_admin_key(
+            production, vault_password, entry_vars, all_vars, vault, key, key_info, create=choice == "1"
+        )
+    if choice == "3":
+        print(
+            "Ключ сохраняется как есть: если ENTRY скомпрометирован, этим ключом можно "
+            "создавать и удалять пакеты и ключи аккаунта."
+        )
+    extra = sorted({scope for scope in soax_key_scopes(key_info) or [] if soax_scope_too_strong(scope)})
+    if not choice and extra:
+        # Например, ключ ограничен пакетами, но с api-keys:write: ключом
+        # администратора он не считается, а лишнее право остаётся на ENTRY.
+        print(
+            "У ключа есть права, которые автонастройке не нужны: " + ", ".join(extra) + ". Если "
+            "ENTRY скомпрометирован, с ними можно выпускать и отзывать ключи или менять аккаунт "
+            "SOAX. Лучше ключ без них: кабинет SOAX, Settings → API keys, или установщик с ключом "
+            "администратора (docs/soax-package.md)."
+        )
+    soax_check_key(key_info)
+    try:
+        packages = soax_api_client(key).packages()
+    except api_error as error:
+        fail(f"API SOAX не принял ключ или недоступен: {error}")
+    packages = [package for package in packages if package.get("id")]
+    if not packages:
+        fail("Ключу не доступен ни один пакет SOAX: проверьте ограничение ключа по пакетам в кабинете SOAX")
+    package = soax_choose_package(packages, str(entry_vars.get("entry_soax_auto_package_id") or ""))
+    package_id = str(package["id"])
+    client = soax_api_client(key, package_id)
+    soax_check_package(client, key_info, package, api_error)
+    inventory_package = str(entry_vars.get("entry_soax_auto_package_id") or "")
+    previous_key_id = str(entry_vars.get("entry_soax_auto_key_id") or "")
+    # Сохранённый ключ ограничен одним пакетом, а inventory называет другой:
+    # ключ выпустил установщик, а inventory не дописан (прерывание после записи
+    # Vault, docs/soax-package.md). Inventory переводится на пакет ключа - с его
+    # названием и идентификатором ключа, а не с пустым названием и чужим ключом.
+    allowed = key_info.get("package_ids")
+    adopt = (
+        bool(saved_key) and (not typed_key or typed_key == saved_key)
+        and isinstance(allowed, list) and [str(item) for item in allowed] == [package_id]
+        and package_id != inventory_package
+    )
+    package_title = str(package.get("name") or package_id)
+    # Название и имя сессии из него берутся только у пакета этого каскада: его
+    # название в inventory или в записи об отправленных на создание. Пакет,
+    # выбранный в варианте 2, может быть пакетом другого каскада - его сессию
+    # (kalimera-<метка>-<сессия>) этот каскад занимать не должен.
+    own_package = adopt and bool(package.get("name")) and (
+        package.get("name") == entry_vars.get("entry_soax_auto_package_name")
+        or package.get("name") in soax_pending_packages()
+    )
+    own_suffix = soax_own_session_suffix(package.get("name")) if own_package else ""
+    key_id_value = str(key_info.get("id") or "").lower() if adopt else ""
+    if not SOAX_KEY_ID_RE.fullmatch(key_id_value):
+        key_id_value = ""
+    if adopt:
+        taken = [part for part, ok in (("названием пакета", own_suffix), ("идентификатором ключа", key_id_value)) if ok]
+        print(
+            f"Сохранённый ключ открывает только пакет «{package_title}», а в inventory "
+            + (f"другой пакет ({inventory_package})" if inventory_package else "пакета нет")
+            + f": inventory переводится на «{package_title}»"
+            + (" - с " + " и ".join(taken) + " из SOAX." if taken else ".")
+        )
+    current_name = str(entry_vars.get("entry_soax_auto_session_name") or "")
+    # Имя сессии остаётся, пока пакет тот же (как в варианте 2): в другом пакете
+    # прежнюю сессию soax-auto приняла бы за свою.
+    keep = not adopt or not inventory_package
+    session_name = own_suffix or soax_session_name(
+        client, current_name if keep else "", api_error,
+        soax_entry_session_name(production, entry_vars)
+        if keep and not SOAX_SESSION_NAME_RE.fullmatch(current_name) else "",
+    )
+
+    api_password = package.pop("password", None)
+    session_password = soax_session_password(api_password, vault, str(entry_vars.get("entry_proxy_server") or ""))
+    vault_updates: dict[str, object] = {
+        SOAX_AUTO_VAULT_KEY: key,
+        SOAX_AUTO_PASSWORD_KEY: session_password,
+    }
+    # Прежнему входу RU-прокси предлагается только пароль, который сообщил сам
+    # API SOAX: введённый вручную (или взятый по Enter) никто ещё не проверил.
+    if isinstance(api_password, str) and api_password == session_password:
+        vault_updates.update(soax_legacy_password_update(
+            session_password, vault, entry_vars, package_id, ru_proxy_override_state(production, entry_vars)))
+
+    values, country = soax_choose_places(entry_vars, client.locations, api_error)
+    updates: dict[str, object] = {
+        SOAX_AUTO_KEY: True,
+        "entry_soax_auto_package_id": package_id,
+        "entry_soax_auto_session_name": session_name,
+        **values,
+    }
+    # Название отдельного пакета и идентификатор выпущенного ключа записал прошлый
+    # запуск с ключом администратора (docs/soax-package.md). Для другого пакета
+    # или другого ключа они уже неверны: по названию повторный запуск с ключом
+    # администратора узнаёт пакет каскада, а чужой пакет им не должен считаться.
+    if own_suffix:
+        updates["entry_soax_auto_package_name"] = package_title
+    elif entry_vars.get("entry_soax_auto_package_name") and package_id != inventory_package:
+        updates["entry_soax_auto_package_name"] = ""
+    if key_id_value:
+        updates["entry_soax_auto_key_id"] = key_id_value
+    elif entry_vars.get("entry_soax_auto_key_id") and typed_key and typed_key != saved_key:
+        updates["entry_soax_auto_key_id"] = ""
+    soax_preview_and_expected_ip(entry_vars, updates, country)
+    notify = soax_balance_notify_question(all_vars, soax_key_scopes(key_info), entry_vars)
+    if notify is not None:
+        updates["entry_soax_auto_balance_notify"] = notify
     entry_changed = any(entry_vars.get(name) != value for name, value in updates.items())
     vault_changed = update_production_vault(production, vault_password, vault_updates)
     if entry_changed:
         entry_vars.update(updates)
         yaml_write(entry_path, entry_vars)
-    inventory_updated(
-        "Production inventory обновлён: автонастройка SOAX включена. Сессию у SOAX создаст "
-        "и программу soax-auto на ENTRY поставит текущий deploy."
+    inventory_updated(SOAX_ENABLED_NOTE)
+    if key_id_value and previous_key_id and previous_key_id != key_id_value:
+        inventory_updated(
+            f"Прежний ключ API этого каскада ({previous_key_id}) больше не используется: если им "
+            "не пользуется другой каскад, отзовите его в Settings → API keys."
+        )
+    return entry_changed or vault_changed
+
+
+def soax_enable_with_admin_key(
+    production: Path,
+    vault_password: Path,
+    entry_vars: dict,
+    all_vars: dict,
+    vault: dict,
+    admin_key: str,
+    admin_info: dict,
+    create: bool,
+) -> bool:
+    """Включение с разовым ключом администратора (docs/soax-package.md).
+
+    create - создать отдельный пакет каскада с настройками выбранного (или взять
+    созданный прошлым запуском), иначе - выбранный пакет как есть. В обоих
+    случаях для каскада выпускается ключ только к этому пакету; в Vault
+    записывается он, а ключ администратора не сохраняется нигде. Ключ
+    выпускается последним, после всех вопросов: при любом отказе раньше inventory
+    и Vault не меняются, а созданный пакет повторный запуск находит по названию.
+    """
+    entry_path = production / "group_vars" / "entry.yml"
+    api_error = soax_program().ApiError
+    admin_scopes = soax_key_scopes(admin_info) or []
+    admin = soax_api_client(admin_key)
+    try:
+        packages = soax_admin_packages(admin)
+    except api_error as error:
+        fail(f"API SOAX не принял ключ или недоступен: {error}")
+    if not packages:
+        fail(
+            "В аккаунте SOAX нет ни одного пакета: создайте первый в кабинете SOAX (Packages) "
+            "и повторите. Inventory и Vault не изменены."
+        )
+    inventory_package = str(entry_vars.get("entry_soax_auto_package_id") or "")
+    previous_key_id = str(entry_vars.get("entry_soax_auto_key_id") or "")
+    print(
+        "Выберите пакет-образец: его настройки получит новый пакет каскада." if create
+        else "Выберите пакет, к которому будет выпущен ключ каскада."
     )
+    source = soax_choose_package(packages, inventory_package)
+    source_id = str(source["id"])
+    source_name = str(source.get("name") or source_id)
+    try:
+        source_detail = admin.package(source_id)
+    except api_error as error:
+        fail(f"Пакет «{source_name}» не открывается ключом администратора: {error}. Inventory и Vault не изменены.")
+    inventory_name = str(entry_vars.get("entry_soax_auto_package_name") or "")
+    slug, slug_source = soax_choose_slug(all_vars.get("awg_telegram_label"), inventory_name)
+    current_name = str(entry_vars.get("entry_soax_auto_session_name") or "")
+    created: dict | None = None
+    reused = ""
+    if create:
+        session_name = soax_new_session_name()
+        package_name = f"kalimera-{slug}-{session_name}"
+        own, kind = soax_find_own_package(packages, slug, inventory_name, source_id, soax_pending_packages())
+        take = False
+        if kind in ("several", "leftover"):
+            # Пакет только с той же меткой может быть пакетом другого каскада на
+            # этом же аккаунте: он не берётся без явного ответа.
+            leftovers = soax_leftover_packages(packages, slug, source_id)
+            keys, keys_why = soax_admin_keys(admin, api_error)
+            key_users = None if keys is None else {
+                str(item.get("id")): soax_package_key_users(keys, str(item.get("id")), previous_key_id)
+                for item in leftovers
+            }
+            if kind == "several":
+                own = soax_pick_leftover(leftovers, key_users, keys_why)
+                take = own is not None
+            else:
+                take = soax_confirm_leftover(
+                    own, None if key_users is None else key_users.get(str(own.get("id")), []), keys_why)
+            kind = "leftover"
+        elif own is not None and kind == "inventory":
+            take = prompt_bool(f"Пакет этого каскада уже создан: «{own.get('name')}». Взять его (новый не создаётся)", True)
+        elif own is not None:
+            take = prompt_bool(
+                f"Найден пакет «{own.get('name')}» - его отправил на создание прошлый запуск этого "
+                "установщика, который не выпустил ключ. Взять его (новый не создаётся)", True)
+        if own is not None and take:
+            package_id = str(own["id"])
+            package_name = str(own.get("name"))
+            suffix = soax_own_session_suffix(package_name)
+            if suffix:
+                session_name = suffix
+            elif kind == "inventory" and SOAX_SESSION_NAME_RE.fullmatch(current_name):
+                session_name = current_name
+            reused = kind
+            print(f"Берётся пакет «{package_name}»; новый не создаётся.")
+        else:
+            limit = soax_traffic_limit_question()
+            body = soax_package_copy_body(source_detail, package_name, limit)
+            ui_panel("НОВЫЙ ПАКЕТ", soax_package_summary(body, slug, slug_source), "cyan")
+            if not prompt_bool("Создать пакет у SOAX", True):
+                print("Ничего не создано; inventory и Vault не изменены.")
+                raise SystemExit(0)
+            created = soax_create_package(admin, body, api_error)
+            package_id = str(created["id"])
+    else:
+        package_id = source_id
+        # Название пакета каскада остаётся, только пока пакет тот же: по нему
+        # повторный запуск с ключом администратора узнаёт свой пакет.
+        package_name = (str(entry_vars.get("entry_soax_auto_package_name") or "")
+                        if package_id == inventory_package else "")
+        status = str(source_detail.get("status") or source.get("status") or "")
+        if status and status != "active":
+            print(
+                f"Пакет SOAX сейчас в состоянии {status}: сессия заработает, когда пакет станет "
+                "активным. До этого sing-box остаётся на прежнем имени пользователя RU-прокси."
+            )
+        # Имя сессии остаётся, пока пакет тот же. В другом пакете - новое: иначе
+        # soax-auto приняла бы прежнюю сессию (в прежнем пакете) за свою.
+        keep = package_id == inventory_package or not inventory_package
+        session_name = soax_session_name(
+            soax_api_client(admin_key, package_id), current_name if keep else "", api_error,
+            soax_entry_session_name(production, entry_vars)
+            if keep and not SOAX_SESSION_NAME_RE.fullmatch(current_name) else "",
+        )
+
+    # Пароль пакета каскада для входа в сессию.
+    server = str(entry_vars.get("entry_proxy_server") or "")
+    if package_id == inventory_package:
+        password = soax_session_password(
+            soax_package_password(admin, package_id, created, api_error)[0] or None, vault, server)
+    else:
+        password, why = soax_package_password(admin, package_id, created, api_error)
+        if password and not soax_password_ok(password):
+            fail(
+                "SOAX вернул пароль пакета, который нельзя использовать для входа SOCKS5 "
+                "(пробелы или длиннее 255 байт). Смените пароль пакета в кабинете SOAX и "
+                "повторите: kalimera-deploy --resume --enable-soax-auto"
+            )
+        if not password and created is not None:
+            fail(
+                f"Пароль нового пакета не получен: {why}. Повторите команду: установщик возьмёт "
+                f"уже созданный пакет «{package_name}»."
+            )
+        if not password:
+            # Пароль другого пакета (сохранённый или прежнего входа) здесь не предлагается.
+            password = soax_session_password(None, {}, "")
+
+    # Списки мест: у нового пакета их может ещё не быть - тогда у образца
+    # (коды мест - по стране, а страны и уровни у копии те же).
+    target_client = soax_api_client(admin_key, package_id)
+    source_client = soax_api_client(admin_key, source_id)
+    fallback = create and package_id != source_id and reused != "inventory"
+    told: list[bool] = []
+
+    def fetch(kind: str, country: str, network: str, region: str, city: str) -> list[dict]:
+        if not fallback:
+            return target_client.locations(kind, country, network, region, city)
+        try:
+            items = target_client.locations(kind, country, network, region, city)
+        except api_error as error:
+            if not 400 <= error.status < 500:
+                raise
+            items = []
+        if items:
+            return items
+        if not told:
+            print(f"Списки мест взяты у пакета «{source_name}»: новый пакет их ещё не отдаёт.")
+            told.append(True)
+        return source_client.locations(kind, country, network, region, city)
+
+    values, country = soax_choose_places(entry_vars, fetch, api_error)
+    updates: dict[str, object] = {
+        SOAX_AUTO_KEY: True,
+        "entry_soax_auto_package_id": package_id,
+        "entry_soax_auto_package_name": package_name,
+        "entry_soax_auto_session_name": session_name,
+        **values,
+    }
+    soax_preview_and_expected_ip(entry_vars, updates, country)
+
+    # Прежний вход RU-прокси: пакет, на котором он, скорее всего, - образец
+    # (новый пакет) или пакет из inventory (ключ к другому пакету).
+    # Перевод прежнего входа пишется в Vault отдельно и только после inventory
+    # с включённой автонастройкой: тогда deploy возьмёт новый пароль прежнего
+    # входа лишь через choose-login с проверкой входа (roles/entry_soax_auto).
+    legacy_updates: dict[str, object] = {}
+    legacy_source: dict | None = None
+    legacy_password: object = None
+    if create:
+        legacy_source, legacy_password = source, source_detail.get("password")
+    elif inventory_package and inventory_package != package_id:
+        legacy_source = next(
+            (item for item in packages if str(item.get("id")) == inventory_package), {"id": inventory_package})
+        try:
+            legacy_password = admin.package(inventory_package).get("password")
+        except api_error:
+            legacy_password = None
+    if legacy_source is not None and str(legacy_source.get("id")) != package_id:
+        legacy_updates.update(soax_legacy_package_switch(
+            vault, entry_vars, legacy_source, legacy_password, password,
+            ru_proxy_override_state(production, entry_vars), soax_controller_on_entry(production)))
+
+    mint_scopes = [scope for scope in SOAX_KEY_SCOPES_MINT if scope in SOAX_REQUIRED_SCOPES or scope in admin_scopes]
+    if SOAX_OPTIONAL_SCOPE not in mint_scopes:
+        print(
+            "Ключ администратора без права proxy:analytics:read: выпущенный ключ его тоже не "
+            "получит, трафик пакета soax-auto status не покажет."
+        )
+    if SOAX_BALANCE_SCOPE not in mint_scopes:
+        print(
+            "Ключ администратора без права account:read: выпущенный ключ его тоже не получит, "
+            "баланс аккаунта soax-auto не покажет."
+        )
+    notify = soax_balance_notify_question(all_vars, mint_scopes, entry_vars)
+    if notify is not None:
+        updates["entry_soax_auto_balance_notify"] = notify
+
+    # Ключ каскада - последнее изменение у SOAX. От выпуска ключа до записи
+    # inventory Ctrl+C, обрыв SSH (SIGHUP), остановка (SIGTERM) или EOF не
+    # оставляют молча ключ без хозяина или Vault без inventory:
+    # soax_admin_interrupted отзывает ключ либо дописывает inventory сам.
+    key_name = package_name or f"kalimera-{slug}-{session_name}"
+    legacy_from = str((legacy_source or {}).get("name") or (legacy_source or {}).get("id") or "")
+    entry_changed = False
+    vault_changed = False
+
+    def write_inventory() -> None:
+        if entry_changed:
+            entry_vars.update(updates)
+            yaml_write(entry_path, entry_vars)
+
+    def write_legacy() -> bool:
+        return bool(legacy_updates) and update_production_vault(production, vault_password, legacy_updates)
+
+    old_key = str(vault.get(SOAX_AUTO_VAULT_KEY) or "")
+    previous_key_note = (
+        f"Прежний ключ API этого каскада ({previous_key_id or 'из Vault'}) больше не используется: если им "
+        "не пользуется другой каскад, отзовите его в Settings → API keys."
+    ) if old_key else ""
+    progress: dict[str, object] = {
+        "stage": "mint", "package_id": package_id, "package_name": package_name or source_name,
+        "write_inventory": write_inventory, "write_legacy": write_legacy if legacy_updates else None,
+        "legacy_from": legacy_from, "previous_key_note": previous_key_note,
+    }
+    handlers = soax_interrupt_signals()
+    try:
+        try:
+            secret, key_id = soax_mint_key(admin, key_name, mint_scopes, package_id, api_error)
+        except api_error as error:
+            maybe = (
+                f" Если ключ «{key_name}» всё же появился в кабинете SOAX (Settings → API keys), отзовите его."
+                if error.status <= 0 or error.status >= 500 else ""
+            )
+            if create:
+                fail(
+                    f"Пакет «{package_name}» есть, но ключ для него не выпущен: {error}. Inventory и Vault "
+                    "не изменены: каскад работает как прежде. Повторите kalimera-deploy --resume "
+                    "--enable-soax-auto с ключом администратора - установщик возьмёт этот пакет, второй "
+                    "не создаст. Удалить пакет: кабинет SOAX → Packages." + maybe
+                )
+            fail(f"Ключ не выпущен: {error}. Inventory и Vault не изменены." + maybe)
+        progress.update(stage="verify", key_id=key_id, secret=secret)
+        revoke_hint = f"отозвать его не удалось - отзовите ключ «{key_name}» в кабинете SOAX (Settings → API keys)"
+        why = soax_verify_minted(secret, package_id, api_error, mint_scopes)
+        if why:
+            revoked = soax_revoke_key(admin, key_id, api_error)
+            progress["stage"] = "done"
+            fail(
+                f"Выпущенный ключ не прошёл проверку ({why}) "
+                + ("и отозван" if revoked else "и " + revoke_hint)
+                + ". Inventory и Vault не изменены."
+            )
+
+        vault_updates: dict[str, object] = {SOAX_AUTO_VAULT_KEY: secret, SOAX_AUTO_PASSWORD_KEY: password}
+        if admin_key in vault_updates.values() or admin_key in legacy_updates.values():
+            soax_revoke_key(admin, key_id, api_error)
+            progress["stage"] = "done"
+            fail("Ключ администратора не должен попасть в Vault. Inventory и Vault не изменены.")
+        # Идентификатор ключа нужен только для подсказок; роль принимает лишь UUID,
+        # поэтому значение другого вида в inventory не попадает.
+        key_id_value = key_id.lower()
+        updates["entry_soax_auto_key_id"] = key_id_value if SOAX_KEY_ID_RE.fullmatch(key_id_value) else ""
+        progress["key_id_value"] = str(updates["entry_soax_auto_key_id"])
+        entry_changed = any(entry_vars.get(name) != value for name, value in updates.items())
+        progress["stage"] = "vault"
+        try:
+            vault_changed = update_production_vault(production, vault_password, vault_updates)
+        except (Exception, SystemExit) as error:  # noqa: BLE001 - выпущенный ключ отзывается, если его нет в Vault
+            # Ошибка могла случиться и после замены файла: тогда ключ уже в Vault,
+            # отзывать его нельзя - запись идёт дальше, как после удачной.
+            try:
+                in_vault = read_production_vault(production, vault_password).get(SOAX_AUTO_VAULT_KEY) == secret
+            except (Exception, SystemExit):  # noqa: BLE001 - Vault не прочитан: в нём ключа нет
+                in_vault = False
+            if not in_vault:
+                revoked = soax_revoke_key(admin, key_id, api_error)
+                progress["stage"] = "done"
+                fail(
+                    f"Vault не записан: {error}. "
+                    + ("Выпущенный ключ отозван" if revoked else "Выпущенный ключ " + revoke_hint)
+                    + (f"; пакет «{package_name}» остался - повторный запуск возьмёт его." if create else ".")
+                )
+            vault_changed = True
+            with contextlib.suppress(OSError, ValueError):
+                print(f"Vault записан, хотя запись закончилась ошибкой ({error}); ключ каскада не отзывается.")
+        progress["stage"] = "inventory"
+        try:
+            write_inventory()
+        except (Exception, SystemExit) as error:  # noqa: BLE001
+            progress["stage"] = "done"
+            fail(soax_inventory_recovery(
+                f"Inventory не записан: {error}.", package_name or source_name, legacy_from if legacy_updates else ""))
+        progress["stage"] = "legacy"
+        if legacy_updates:
+            try:
+                vault_changed = write_legacy() or vault_changed
+            except (Exception, SystemExit) as error:  # noqa: BLE001 - переход уже записан
+                print(
+                    f"Перевод прежнего входа RU-прокси на новый пакет не записан ({error}): он остаётся "
+                    f"на пакете «{legacy_from}». Переход на пакет каскада записан."
+                )
+        progress["stage"] = "done"
+    except (KeyboardInterrupt, EOFError):
+        soax_admin_interrupted(
+            production, vault_password, admin, api_error, progress, key_name, package_name, create)
+        raise
+    finally:
+        soax_restore_signals(handlers)
+    if create:
+        # Пакет записан в inventory: запись о нём как о созданном больше не нужна.
+        outside_inventory(soax_forget_pending, package_name)
+    if isinstance(STAGED_RUN, StagedRun):
+        STAGED_RUN.soax_keys.append(
+            f"ключ SOAX «{key_name}» (id {key_id}) для пакета «{package_name or source_name}»"
+        )
+    del admin_key
+    admin = target_client = source_client = None
+
+    inventory_updated(SOAX_ENABLED_NOTE)
+    if create:
+        inventory_updated(
+            f"Пакет каскада: «{package_name}». Ключ API каскада открывает только его; ключ "
+            "администратора не сохранён - если он больше не нужен, отзовите его: кабинет SOAX, "
+            "Settings → API keys."
+        )
+    else:
+        inventory_updated(
+            f"Ключ API каскада открывает только пакет «{source_name}»; ключ администратора не "
+            "сохранён - если он больше не нужен, отзовите его: кабинет SOAX, Settings → API keys."
+        )
+    if (
+        inventory_package and SOAX_SESSION_NAME_RE.fullmatch(current_name)
+        and (inventory_package != package_id or current_name != session_name)
+    ):
+        old_package = next(
+            (str(item.get("name") or inventory_package) for item in packages if str(item.get("id")) == inventory_package),
+            inventory_package,
+        )
+        inventory_updated(
+            f"Прежняя сессия stateful-{current_name} в пакете «{old_package}» оставлена: sing-box "
+            "уходит с неё, только когда deploy проверит вход в новую. После этого (soax-auto "
+            "status: вход в сессию принят) её можно удалить: кабинет SOAX → Packages → "
+            f"«{old_package}» → Stateful sessions. Сессии не тарифицируются."
+        )
+    if previous_key_note and old_key != secret:
+        inventory_updated(previous_key_note)
     return entry_changed or vault_changed
 
 
@@ -9037,13 +10467,13 @@ def apply_feature_switches(
                 finish_staged_standby_exit(staged, vault_password, run.standby)
         except SystemExit as stopped:
             if isinstance(stopped.code, str):
-                raise SystemExit(f"{stopped.code}\n{stopped_note}") from None
-            print(stopped_note)
+                raise SystemExit(f"{stopped.code}\n{run.stop_note(stopped_note)}") from None
+            print(run.stop_note(stopped_note))
             raise
         except BaseException:
             # При обрыве SSH терминала уже нет: печать не должна заслонить причину.
             with contextlib.suppress(OSError, ValueError):
-                print("\n" + stopped_note)
+                print("\n" + run.stop_note(stopped_note))
             raise
         finally:
             STAGED_RUN = None
@@ -9057,6 +10487,7 @@ def apply_feature_switches(
                     "Inventory изменён наполовину. Не запускайте kalimera-deploy --resume, пока "
                     "эти файлы не исправлены: deploy применил бы несогласованные настройки. "
                     "Чаще всего причина - закончилось место на диске ENTRY (df -h)."
+                    + (" " + run.stop_note("")).rstrip()
                 )
             raise
         except BaseException:
@@ -9064,6 +10495,7 @@ def apply_feature_switches(
                 print(
                     "\nЗапись в inventory прервана: уже заменённые файлы возвращены к "
                     "прежнему содержимому, функции не включены и не выключены."
+                    + (" " + run.stop_note("")).rstrip()
                 )
             raise
     finally:

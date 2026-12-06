@@ -65,10 +65,18 @@
   no_log: true
   when: entry_ru_proxy_enabled | default(false) | bool
 
+# entry_soax_auto_live_present - у sing-box есть действующий вход (адрес и порт
+# в его настройках): его шаблон sing-box может подставить как есть (keep). Те же
+# условия, что в проверке роли sing_box перед рендером; меняются только вместе.
 - name: Входит ли sing-box сейчас в постоянную сессию SOAX
   ansible.builtin.set_fact:
     entry_soax_auto_live_on_session: >-
       {{ (entry_soax_auto_live_login.username | default('') | string) is match('^stateful-') }}
+    entry_soax_auto_live_present: >-
+      {{ (entry_soax_auto_live_login | default({})) is mapping
+         and ((entry_soax_auto_live_login | default({})).server | default('') | string | length > 0)
+         and ((entry_soax_auto_live_login | default({})).server_port | default(0) | int >= 1)
+         and ((entry_soax_auto_live_login | default({})).server_port | default(0) | int <= 65535) }}
   when: entry_ru_proxy_enabled | default(false) | bool
 
 - name: Локальное переопределение для прежнего входа RU-прокси
@@ -182,6 +190,15 @@
       - entry_soax_auto_proxy_port | int <= 65535
       - (entry_soax_auto_key_path | dirname) == entry_soax_auto_secret_dir
       - (entry_soax_auto_password_path | dirname) == entry_soax_auto_secret_dir
+      - entry_soax_auto_balance_interval | int >= 600
+      - entry_soax_auto_balance_low_days | float >= entry_soax_auto_balance_critical_days | float
+      - entry_soax_auto_balance_critical_days | float >= 0
+      - entry_soax_auto_balance_low_credits | float >= entry_soax_auto_balance_critical_credits | float
+      - entry_soax_auto_balance_critical_credits | float >= 0
+      - entry_soax_auto_balance_burn_window | int >= 43200
+      - entry_soax_auto_balance_remind_hours | int >= 1
+      - entry_soax_auto_package_name | default('', true) | string | length <= 50
+      - entry_soax_auto_key_id | default('', true) | string is match('^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})?$')
     fail_msg: >-
       Параметры автонастройки SOAX заданы неверно. entry_soax_auto_package_id -
       UUID пакета строчными буквами; имя сессии - строчные латинские буквы и
@@ -189,7 +206,10 @@
       операторы - коды SOAX (soax-auto locations), город - код или {code,
       isps}, города - только вместе с регионом; интервал - от 10 секунд; шлюз
       SOAX - имя узла и порт; ключ и пароль - в каталоге
-      entry_soax_auto_secret_dir. Задать заново:
+      entry_soax_auto_secret_dir. Баланс: обновление - не чаще раза в 600
+      секунд, порог «на исходе» не меньше порога «почти исчерпан», оба не
+      меньше нуля, расход - за срок от 43200 секунд, напоминание - от 1 часа;
+      название пакета - до 50 знаков, идентификатор ключа - UUID. Задать заново:
       kalimera-deploy --resume --enable-soax-auto; выключить:
       kalimera-deploy --resume --disable-soax-auto.
   when: entry_soax_auto_active | bool
@@ -466,8 +486,12 @@
     - (entry_soax_auto_first_status.stdout_lines | default([''], true))[-1] is not match('^Итог: (OK|INFO) ')
 
 # Ответ программы без паролей. Программа не ответила (замок занят дольше
-# срока, ошибка): sing-box в сессии остаётся в ней как есть (keep), иначе -
-# прежний вход, на котором он и так работает.
+# срока, ошибка, ответ не JSON): sing-box остаётся на нынешнем входе как есть
+# (keep) - в сессии или на прежнем входе, всё равно. Прежний вход из Vault без
+# проверки не ставится: после выпуска ключа и пакета установщиком вне ENTRY
+# vault_proxy_password может быть уже паролем нового пакета, который никто не
+# проверял. Прежний вход (legacy) - только если действующего входа у sing-box
+# нет совсем (первая установка, настроек sing-box ещё нет).
 - name: Ответ soax-auto о входе sing-box
   ansible.builtin.set_fact:
     entry_soax_auto_choice_answer: >-
@@ -487,7 +511,7 @@
     entry_soax_auto_login_choice: >-
       {{ entry_soax_auto_choice_answer.login
          if (entry_soax_auto_choice_answer.login | default('')) in ['session', 'legacy', 'keep']
-         else ('keep' if (entry_soax_auto_live_on_session | default(false) | bool) else 'legacy') }}
+         else ('keep' if (entry_soax_auto_live_present | default(false) | bool) else 'legacy') }}
     entry_soax_auto_login_reason: >-
       {{ entry_soax_auto_choice_answer.login_reason
          | default('программа soax-auto не ответила: вход sing-box не меняется', true) | string }}
@@ -565,10 +589,12 @@
       or (entry_soax_auto_stale_secret_dir.stat.exists | default(false) | bool)
       or (entry_soax_auto_stale_secret_dir.stat.islnk | default(false) | bool)
 
-# sing-box сейчас входит в постоянную сессию, и её вела автонастройка (программа
-# soax-auto ещё стоит; сессию, заданную вручную, а не автонастройкой, роль не
-# трогает - вход sing-box как без автонастройки): прежде чем что-то снимать,
-# проверяется прежний вход RU-прокси, на который он вернётся. Проверяет та же
+# У sing-box есть действующий вход, и автонастройка здесь стояла (программа
+# soax-auto ещё стоит; без неё роль не трогает вход - как без автонастройки):
+# прежде чем что-то снимать, проверяется прежний вход RU-прокси, на который он
+# вернётся. sing-box в сессии - legacy, refuse или keep (choose_disable); не в
+# сессии - legacy, только если прежний вход совпадает с нынешним или прошёл
+# проверку, иначе keep (в Vault мог появиться непроверенный пароль нового пакета). Проверяет та же
 # программа (её копия из роли во временном каталоге только для root: на ENTRY
 # она может быть старой или уже снятой); пароли - в stdin.
 - name: Временный каталог проверки прежнего входа RU-прокси
@@ -579,7 +605,7 @@
   when:
     - not (entry_soax_auto_active | bool)
     - entry_ru_proxy_enabled | default(false) | bool
-    - entry_soax_auto_live_on_session | default(false) | bool
+    - entry_soax_auto_live_present | default(false) | bool
     - entry_soax_auto_stale.stat.exists | default(false) | bool
 
 - name: Программа проверки прежнего входа RU-прокси
@@ -635,7 +661,7 @@
 - name: Вход sing-box после выключения SOAX
   ansible.builtin.set_fact:
     entry_soax_auto_login_choice: >-
-      {{ ('legacy' if not ((entry_soax_auto_live_on_session | default(false) | bool)
+      {{ ('legacy' if not ((entry_soax_auto_live_present | default(false) | bool)
                               and (entry_soax_auto_stale.stat.exists | default(false) | bool))
           else entry_soax_auto_choice_answer.login
           if (entry_soax_auto_choice_answer.login | default('')) in ['legacy', 'keep', 'refuse']
