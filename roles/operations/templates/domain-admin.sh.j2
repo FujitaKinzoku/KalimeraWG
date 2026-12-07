@@ -14,6 +14,9 @@ readonly -a policy_sets=(force_ru force_exit force_entry_bank force_proxy)
 # proxy-address, поэтому ru-domain разрешается и выходит как без прокси.
 readonly PROXY_ENABLED={{ 'true' if (entry_ru_proxy_enabled | default(false) | bool) else 'false' }}
 readonly PROXY_SCOPE={{ 'selected' if ((entry_ru_proxy_enabled | default(false) | bool) and (entry_ru_proxy_scope | default('all')) == 'selected') else 'all' }}
+# Проверка домена через SOAX перед proxy-domain add (docs/proxy-refusals.md):
+# программа обхода отказов SOAX; пусто, если обход выключен.
+readonly REFUSALS={{ ((entry_proxy_refusals_script_path | default('/usr/local/sbin/kalimera-proxy-refusals')) if ((entry_ru_proxy_enabled | default(false) | bool) and (entry_proxy_refusal_fallback_enabled | default(true) | bool)) else '') | quote }}
 {% if runtime_secrets_enabled | default(false) | bool %}
 # Списки лежат в каталоге runtime-секретов. Это tmpfs: при загрузке сервера он
 # восстанавливается из зашифрованного пакета, и без seal изменение действовало бы
@@ -43,14 +46,31 @@ case "$command_name" in
 esac
 
 usage() {
-    echo "Использование: $command_name [list|clear|sync|add DOMAIN|del DOMAIN] [--defer]"
+    if [[ "$command_name" == proxy-domain ]]; then
+        echo "Использование: $command_name [list|clear|sync|add DOMAIN [--force] [--no-check]|del DOMAIN] [--defer]"
+    else
+        echo "Использование: $command_name [list|clear|sync|add DOMAIN|del DOMAIN] [--defer]"
+    fi
 }
 
 action="${1:-list}"
 defer=false
+force=false
+no_check=false
 if (( $# > 0 )) && [[ "${!#}" == --defer ]]; then
     defer=true
     set -- "${@:1:$(($# - 1))}"
+fi
+# proxy-domain add: флаги проверки через SOAX после домена, до --defer.
+if [[ "$command_name" == proxy-domain && "$action" == add ]]; then
+    while (( $# > 2 )); do
+        case "${!#}" in
+            --force) [[ "$force" == false ]] || { usage >&2; exit 2; }; force=true ;;
+            --no-check) [[ "$no_check" == false ]] || { usage >&2; exit 2; }; no_check=true ;;
+            *) break ;;
+        esac
+        set -- "${@:1:$(($# - 1))}"
+    done
 fi
 
 case "$action" in
@@ -81,6 +101,43 @@ done
 if [[ "$action" == list ]]; then
     sed '/^[[:space:]]*#/d; /^[[:space:]]*$/d' "$file"
     exit 0
+fi
+
+# SOAX по своим правилам отказывает части назначений (финансы, государственные
+# зоны и другие категории). Домен, которому он отказывает, в proxy-domain не
+# добавляется: через прокси сайт не откроется. Проверка - до замка списков: она
+# идёт несколько секунд. Отложенное добавление (--defer) не проверяется: его
+# делает proxy-trackers, который проверил домены сам.
+refused_reason=''
+if [[ "$command_name" == proxy-domain && "$action" == add && "$defer" == false && "$no_check" == false &&
+      "$PROXY_ENABLED" == true && -n "$REFUSALS" && -x "$REFUSALS" ]] && ! grep -Fxq -- "$domain" "$file"; then
+    probe_hosts=("$domain")
+    # Длина через wc: решётка после фигурной скобки в шаблоне Jinja начинает комментарий.
+    if [[ "$domain" != www.* ]] && (( $(printf '%s' "$domain" | wc -c) <= 249 )); then
+        probe_hosts+=("www.$domain")
+    fi
+    probe_output="$("$REFUSALS" probe --tsv "${probe_hosts[@]}" 2>/dev/null)" || probe_output=''
+    probe_state=unknown
+    probe_note='SOAX не ответил на проверку'
+    while IFS=$'\t' read -r _host probe_verdict probe_why_reason _proxy _direct probe_why; do
+        case "$probe_verdict" in
+            refused) probe_state=refused; refused_reason="$probe_why_reason"; probe_note="$probe_why"; break ;;
+            ok|down|no-address) [[ "$probe_state" == refused ]] || probe_state=checked ;;
+            unknown) [[ "$probe_state" != unknown ]] || probe_note="$probe_why" ;;
+        esac
+    done <<<"$probe_output"
+    if [[ "$probe_state" == refused ]]; then
+        if [[ "$force" == false ]]; then
+            echo "SOAX отказывает $domain: $probe_note. Через прокси сайт не откроется; без proxy-domain он идёт напрямую с ENTRY." >&2
+            echo "Добавить всё равно: proxy-domain add $domain --force (сайт останется на прямом выходе, пока SOAX отказывает)" >&2
+            exit 1
+        fi
+    else
+        refused_reason=''
+        if [[ "$probe_state" == unknown ]]; then
+            echo "Проверить $domain через SOAX не удалось ($probe_note): домен добавляется без проверки. Если SOAX откажет, сайт сам пойдёт напрямую с ENTRY (ru-proxy refused)." >&2
+        fi
+    fi
 fi
 
 exec 9>/run/awg-domain-policy.lock
@@ -338,7 +395,18 @@ elif [[ -n "$other_list" ]]; then
 else
     echo "$domain не найден в $command_name."
 fi
-if [[ "$command_name" == proxy-domain && "$action" == add && "$was_listed" == false ]]; then
+if [[ -n "$refused_reason" ]]; then
+    # --force: домен в proxy-domain, но SOAX ему отказывает. Служба обхода
+    # отказов ведёт его напрямую с ENTRY с первого соединения. learn проверяет
+    # сайт и сам SOAX ещё раз и пишет только подтверждённый отказ; его вывод
+    # говорит, что вышло.
+    learn_rc=0
+    learn_output="$("$REFUSALS" learn "$domain" --source proxy-domain --reason "$refused_reason" 2>&1)" || learn_rc=$?
+    echo "${learn_output:-$domain: программа обхода отказов не ответила, сайт не записан в автоматический список.}"
+    if (( learn_rc != 0 )); then
+        echo "Пока SOAX отказывает, через прокси $domain не откроется. Напрямую с ENTRY: proxy-domain del $domain"
+    fi
+elif [[ "$command_name" == proxy-domain && "$action" == add && "$was_listed" == false ]]; then
     if [[ "$PROXY_ENABLED" == false ]]; then
         echo 'RU-прокси не включён: список начнёт действовать после kalimera-deploy --resume --enable-ru-proxy.'
     else

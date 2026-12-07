@@ -139,6 +139,10 @@ classify() {
             plan_action=timer_soax_auto ;;
         'программа и настройки автонастройки SOAX установлены')
             plan_reason=deploy ;;
+        'служба обхода отказов SOAX')
+            # Служба трафика не несёт: её достаточно запустить снова, список
+            # она берёт из /run и из копии в /etc/awg.
+            plan_action=proxy_refusals ;;
         'служба AWG 3+ EXIT сервера'|'служба AWG EXIT сервера'|'интерфейс AWG EXIT сервера'|'состояние AWG 3+ EXIT сервера доступно'|'состояние AWG EXIT сервера доступно'|'свежий handshake EXIT–ENTRY')
             plan_action=transit ;;
         'ограниченный NAT EXIT сервера'|'изоляция клиентов EXIT сервера'|'исходящий TCP MSS EXIT сервера'|'входящий TCP MSS EXIT сервера')
@@ -233,6 +237,10 @@ classify_unit() {
             # Одна проверка сессии SOAX: повторный запуск - то же, что сделал бы
             # её таймер через полминуты.
             plan_action="unit_rerun:$1" ;;
+        kalimera-proxy-refusals.service|kalimera-proxy-refusals-persist.service)
+            # Обход отказов SOAX трафика не несёт; копия списка - одна запись в
+            # /etc/awg. Повторный запуск - то же, что сделал бы systemd.
+            plan_action="unit_rerun:$1" ;;
         kalimera-transit-tls.service|kalimera-transit-tls@*.service)
             # Службу запасного транспорта запускают сторож транспорта на EXIT и
             # переключатель путей на ENTRY, и только когда транспорт нужен. Здесь
@@ -277,7 +285,7 @@ readonly -a action_order=(
     domain_sync dnsmasq
     front_backend xray vless_sync front_site nginx certbot
     timer_audit timer_telegram timer_self timer_proxy_watch timer_exit_path
-    timer_transport_guard transport_guard_run timer_exit_warp timer_reverse_probe timer_soax_auto unit_maintenance
+    timer_transport_guard transport_guard_run timer_exit_warp timer_reverse_probe timer_soax_auto proxy_refusals unit_maintenance
 )
 
 action_title() {
@@ -316,6 +324,7 @@ action_title() {
         certbot) echo 'продление TLS-сертификата' ;;
         timer_audit|timer_telegram|timer_self|timer_proxy_watch|timer_exit_path|timer_transport_guard|timer_exit_warp|timer_reverse_probe|timer_soax_auto) echo 'включение таймера' ;;
         transport_guard_run) echo 'запуск сторожа транспорта' ;;
+        proxy_refusals) echo 'перезапуск службы обхода отказов SOAX' ;;
         unit_maintenance) echo 'повторный запуск ночного обслуживания' ;;
         unit_rerun:*) echo "повторный запуск ${1#unit_rerun:}" ;;
         unit_reset:*) echo "снятие отметки о сбое ${1#unit_reset:}" ;;
@@ -431,6 +440,9 @@ run_action() {
         timer_proxy_watch) systemctl enable --now {{ entry_ru_proxy_watch_timer_name | default('awg-ru-proxy-watch.timer') | quote }} ;;
 {% if (entry_soax_auto_enabled | default(false) | bool) and (entry_ru_proxy_enabled | default(false) | bool) %}
         timer_soax_auto) systemctl enable --now {{ entry_soax_auto_timer_name | default('kalimera-soax-auto.timer') | quote }} ;;
+{% endif %}
+{% if (entry_proxy_refusal_fallback_enabled | default(true) | bool) and (entry_ru_proxy_enabled | default(false) | bool) %}
+        proxy_refusals) restart_unit {{ entry_proxy_refusals_service_name | default('kalimera-proxy-refusals.service') | quote }} ;;
 {% endif %}
 {% if entry_standby_exit_enabled | default(false) | bool %}
         transit_standby) restart_unit awg-quick@{{ entry_standby_exit_interface | default('awg4') }}.service ;;

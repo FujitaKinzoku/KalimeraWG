@@ -303,6 +303,7 @@ kalimera-deploy --resume --enable-reverse-probe
 | Первый пакет в форме ответа DNS | всегда | `--enable-dns-signature` |
 | Выход EXIT в интернет через Cloudflare WARP | отдельный вопрос установщика, по умолчанию «нет»: нужно согласие с условиями Cloudflare | `--enable-exit-warp` |
 | Обратная проверка: запросы EXIT к ENTRY, пока ENTRY не слышен (команда `reverse-probe status` на EXIT) | отдельный вопрос установщика, по умолчанию «нет»; только с резервным EXIT | `--enable-reverse-probe` |
+| Обход отказов SOAX: сайт, которому SOAX отказывает, идёт напрямую с ENTRY (команда `ru-proxy refused`) | вместе с RU-прокси | включается сам; выключить: `--disable-proxy-refusal-fallback` |
 
 ### Чего KalimeraWG не делает
 
@@ -505,7 +506,7 @@ proxy-address add 203.0.113.0/24   # адрес или сеть через ро�
 |---|---|
 | Самовосстановление | `self-heal status`: итог за неделю, что исправлено и что нет; `self-heal run`, `self-heal off`, `self-heal on` |
 | Клиенты VLESS (на FRONT) | один профиль на несколько каскадов: `vless-user auto ИМЯ ФАЙЛ`, см. [docs/front-relay.md](docs/front-relay.md) |
-| Российский прокси | `ru-proxy`, `ru-proxy-set`, `ru-direct-ports`; только выбранные адреса через прокси: `proxy-domain add`, `proxy-address add`; трекеры и проверки адреса одной командой: `proxy-trackers apply`, см. [docs/interactive-deploy.md](docs/interactive-deploy.md#трекеры-и-проверки-адреса-proxy-trackers); трафик через прокси по доменам: `ru-proxy traffic`, см. [docs/proxy-traffic.md](docs/proxy-traffic.md) |
+| Российский прокси | `ru-proxy`, `ru-proxy-set`, `ru-direct-ports`; только выбранные адреса через прокси: `proxy-domain add`, `proxy-address add`; трекеры и проверки адреса одной командой: `proxy-trackers apply`, см. [docs/interactive-deploy.md](docs/interactive-deploy.md#трекеры-и-проверки-адреса-proxy-trackers); трафик через прокси по доменам: `ru-proxy traffic`, см. [docs/proxy-traffic.md](docs/proxy-traffic.md); сайты, которым SOAX отказывает по своим правилам, сами идут напрямую с ENTRY: `ru-proxy refused`, проверка без изменений: `proxy-trackers check`, см. [docs/proxy-refusals.md](docs/proxy-refusals.md) |
 | Автонастройка SOAX | `kalimera-deploy --resume --enable-soax-auto`: постоянная сессия SOAX с городом и оператором и запасными уровнями; `soax-auto status`, `soax-auto locations`; баланс аккаунта и на сколько хватит: `soax-auto balance`, о низком остатке - сообщение в Telegram; отдельный пакет SOAX для каждого каскада - тот же запуск с ключом администратора, см. [docs/soax-auto.md](docs/soax-auto.md) и [docs/soax-package.md](docs/soax-package.md) |
 | Включение функций | флаги устойчивости - в таблице раздела «Возможности»; кроме них `kalimera-deploy --resume --enable-ru-proxy`, `--enable-telegram`, `--enable-front-site`. Выключение: те же имена с `--disable-`. `--enable-standby-exit` спросит пароль sudo. Несколько флагов можно указать в одном запуске: `kalimera-deploy --resume --enable-exit-warp --enable-reverse-probe`; что включено и что можно включить, показывает раздел «КОМПОНЕНТЫ» на экране `kalimera` |
 | Пути до EXIT (на ENTRY) | `exit-path use standby`, `exit-path use primary`, `exit-path auto`, `exit-path speed`; поменять серверы ролями без выключения автоматики: `exit-path prefer standby`, обратно `exit-path prefer primary`; запасной транспорт: `exit-path transport-drill`, `exit-path retest` |

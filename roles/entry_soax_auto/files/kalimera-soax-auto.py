@@ -461,6 +461,9 @@ class Config:
         self.probe_timeout = float(document.get("probe_timeout", 8))
         self.package_check_interval = int(document.get("package_check_interval", 120))
         self.probe_cache = int(document.get("probe_cache", 90))
+        # Обход отказов SOAX (docs/proxy-refusals.md): его программа даёт строку
+        # для экрана состояния. Пусто - обход выключен, строки нет.
+        self.refusals_command = str(document.get("refusals_command", "") or "")
         self.balance_settings(document)
 
     def balance_settings(self, document: dict) -> None:
@@ -3647,6 +3650,26 @@ def summary(cfg: Config, state: dict, now: int) -> tuple[str, str, str, str]:
     return "OK", f"soax-auto: исправен, {where}", describe_level(cfg, chain[level]), ""
 
 
+def refusals_row(cfg: Config) -> tuple[str, str, str] | None:
+    """Строка «Отказы SOAX»: сколько сайтов SOAX не пускает и они идут напрямую с ENTRY.
+
+    SOAX по своим правилам отказывает части назначений (финансы, государственные
+    зоны); смена адреса и уровня правил этого не исправит. Строку собирает
+    программа обхода отказов (report, поля через US).
+    """
+    if not cfg.refusals_command or not os.access(cfg.refusals_command, os.X_OK):
+        return None
+    result = run_command([cfg.refusals_command, "report"])
+    # Без strip(): Python считает US (\x1f) пробелом и срезал бы пустые поля в конце.
+    lines = [line for line in result.stdout.splitlines() if line.strip()]
+    fields = (lines[0] if lines else "").split("\x1f")
+    if result.returncode != 0 or len(fields) < 3 or fields[0] not in ("OK", "WARN"):
+        return ("Отказы SOAX", "состояние не прочитано: ru-proxy refused", "WARN")
+    label = fields[1].removeprefix("отказы SOAX: ")
+    text = f"{label}; подробно: ru-proxy refused" + (f"; {fields[3]}" if len(fields) > 3 and fields[3] else "")
+    return ("Отказы SOAX", text, "WARN" if fields[0] == "WARN" else "")
+
+
 def state_rows(cfg: Config, state: dict, now: int) -> list[tuple[str, str, str]]:
     chain = build_chain(cfg)
     rows: list[tuple[str, str, str]] = []
@@ -3677,6 +3700,9 @@ def state_rows(cfg: Config, state: dict, now: int) -> list[tuple[str, str, str]]
         "failing": f"проход через прокси не работает ({watch.get('failures', 0)} неудачных проверок подряд)",
     }.get(str(watch.get("state")), f"не судим: {watch.get('why') or 'сторож не проверял прокси'}")
     rows.append(("Сторож RU-прокси", watch_text, "OK" if watch.get("state") == "ok" else "WARN" if watch.get("state") == "failing" else ""))
+    refusals = refusals_row(cfg)
+    if refusals:
+        rows.append(refusals)
     if state.get("exhausted"):
         rows.append(("Цепочка", "все уровни перепробованы, сессия на самом широком", "WARN"))
     if state.get("warning"):

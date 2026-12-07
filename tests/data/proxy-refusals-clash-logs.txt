@@ -1,0 +1,28 @@
+{"type":"info","payload":"[2802526598 1ms] inbound/mixed[ru-tun]: inbound connection from 192.0.2.1:43610"}
+{"type":"info","payload":"[2802526598 2ms] inbound/mixed[ru-tun]: inbound connection to 192.0.2.1:18081"}
+{"type":"debug","payload":"[2802526598 2ms] router: match[0] inbound=ru-tun =\u003e sniff"}
+{"type":"debug","payload":"[2802526598 3ms] router: sniffed protocol: http, domain: www.gov.example.org"}
+{"type":"info","payload":"[2802526598 4ms] outbound/socks[ru-socks]: outbound connection to 192.0.2.1:18081"}
+{"type":"error","payload":"[2802526598 2.1s] connection: open connection to 192.0.2.1:18081 using outbound/socks[ru-socks]: socks5: request rejected, code=2"}
+{"type":"info","payload":"[624349207 0ms] inbound/mixed[ru-tun]: inbound connection from 192.0.2.1:43618"}
+{"type":"info","payload":"[624349207 2ms] inbound/mixed[ru-tun]: inbound connection to 192.0.2.1:18081"}
+{"type":"debug","payload":"[624349207 2ms] router: match[0] inbound=ru-tun =\u003e sniff"}
+{"type":"debug","payload":"[624349207 3ms] router: sniffed protocol: http, domain: www.learned.example.org"}
+{"type":"debug","payload":"[624349207 3ms] router: match[1] domain_suffix=learned.example.org =\u003e route(direct-entry)"}
+{"type":"info","payload":"[624349207 4ms] outbound/direct[direct-entry]: outbound connection to 192.0.2.1:18081"}
+{"type":"debug","payload":"[624349207 9ms] connection: connection download finished"}
+{"type":"debug","payload":"[624349207 10ms] connection: connection upload finished"}
+{"type":"info","payload":"[4256766079 0ms] inbound/mixed[ru-tun]: inbound connection from 192.0.2.1:43624"}
+{"type":"info","payload":"[4256766079 1ms] inbound/mixed[ru-tun]: inbound connection to 192.0.2.1:18082"}
+{"type":"debug","payload":"[4256766079 1ms] router: match[0] inbound=ru-tun =\u003e sniff"}
+{"type":"debug","payload":"[4256766079 2ms] router: sniffed protocol: http, domain: drop.example.org"}
+{"type":"info","payload":"[4256766079 3ms] outbound/socks[ru-socks]: outbound connection to 192.0.2.1:18082"}
+{"type":"debug","payload":"[4256766079 2.1s] connection: connection download finished"}
+{"type":"debug","payload":"[4256766079 2.1s] connection: connection upload finished"}
+{"type":"info","payload":"[3687424296 1ms] inbound/mixed[ru-tun]: inbound connection from 192.0.2.1:43630"}
+{"type":"info","payload":"[3687424296 1ms] inbound/mixed[ru-tun]: inbound connection to 192.0.2.1:18080"}
+{"type":"debug","payload":"[3687424296 2ms] router: match[0] inbound=ru-tun =\u003e sniff"}
+{"type":"debug","payload":"[3687424296 3ms] router: sniffed protocol: http, domain: ok.example.org"}
+{"type":"info","payload":"[3687424296 3ms] outbound/socks[ru-socks]: outbound connection to 192.0.2.1:18080"}
+{"type":"debug","payload":"[3687424296 6ms] connection: connection download finished"}
+{"type":"debug","payload":"[3687424296 7ms] connection: connection upload finished"}

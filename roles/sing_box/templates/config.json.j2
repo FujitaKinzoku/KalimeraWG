@@ -3,10 +3,30 @@
 {% set doh_port = dns_override.server_port | default(443) %}
 {% set doh_path = dns_override.path | default(entry_dns_doh_path) %}
 {% set doh_tls_name = dns_override.tls_name | default(entry_dns_doh_tls_name) %}
+{#
+  Обход отказов SOAX (docs/proxy-refusals.md): сайт, которому SOAX отказывает,
+  идёт напрямую с ENTRY. Значение по умолчанию роли - true; здесь false, чтобы
+  шаблон без переменной давал прежнюю конфигурацию байт в байт.
+#}
+{% set refusals_on = entry_proxy_refusal_fallback_enabled | default(false) | bool %}
 {
+{% if refusals_on %}
+{#
+  Журнал не пишется ни на диск, ни в journald: output - /dev/null. Строки есть
+  только в потоке /logs локального clash_api (ключ только у root): из него
+  служба kalimera-proxy-refusals узнаёт об отказах SOAX (SOCKS5 код 2) и имя
+  сайта из строки sniff. С disabled: true поток пуст (проверено на 1.14.7).
+#}
+  "log": {
+    "level": "debug",
+    "output": "/dev/null",
+    "timestamp": false
+  },
+{% else %}
   "log": {
     "disabled": true
   },
+{% endif %}
   "inbounds": [
     {
       "type": "tun",
@@ -117,7 +137,20 @@
         "server": "bootstrap-unbound",
         "strategy": "ipv4_only"
       }
-    }{% if reality_fallback_enabled | default(false) | bool and not (front_backend_enabled | default(false) | bool) %},
+    }{% if refusals_on %},
+{#
+  Сайты, которым SOAX отказывает: напрямую с ENTRY (route.default_interface -
+  WAN), без отметки маршрутизации. Тот же выход, что даёт fail-open сторожа
+  RU-прокси и ручное proxy-domain del.
+#}
+    {
+      "type": "direct",
+      "tag": "ru-refused-direct",
+      "domain_resolver": {
+        "server": "bootstrap-unbound",
+        "strategy": "ipv4_only"
+      }
+    }{% endif %}{% if reality_fallback_enabled | default(false) | bool and not (front_backend_enabled | default(false) | bool) %},
     {
       "type": "direct",
       "tag": "direct-exit",
@@ -142,6 +175,14 @@
 {% if reality_fallback_enabled | default(false) | bool and not (front_backend_enabled | default(false) | bool) %}
     "default_domain_resolver": "bootstrap-unbound",
     "rule_set": [
+{% if refusals_on %}
+      {
+        "type": "local",
+        "tag": "ru-proxy-refused",
+        "format": "source",
+        "path": {{ (entry_proxy_refusals_rule_set_path | default('/run/kalimera-proxy-refusals/rule-set.json')) | to_json }}
+      },
+{% endif %}
       {
         "type": "local",
         "tag": "reality-ru-domains",
@@ -161,6 +202,15 @@
         "path": "{{ reality_fallback_se_rule_set_path }}"
       }
     ],
+{% elif refusals_on %}
+    "rule_set": [
+      {
+        "type": "local",
+        "tag": "ru-proxy-refused",
+        "format": "source",
+        "path": {{ (entry_proxy_refusals_rule_set_path | default('/run/kalimera-proxy-refusals/rule-set.json')) | to_json }}
+      }
+    ],
 {% endif %}
     "rules": [
 {#
@@ -177,7 +227,17 @@
       {
         "inbound": ["dns-in"],
         "action": "hijack-dns"
-      }{% if reality_fallback_enabled | default(false) | bool and not (front_backend_enabled | default(false) | bool) %},
+      }{% if refusals_on and not (reality_fallback_enabled | default(false) | bool and not (front_backend_enabled | default(false) | bool)) %},
+{#
+  Отказы SOAX: имя сайта из sniff (TLS SNI, HTTP Host) в автоматическом списке -
+  напрямую с ENTRY. Ключа inbound у правила нет намеренно: сторож RU-прокси при
+  переключении REALITY переписывает выход правил, у которых inbound содержит
+  reality-in, а это правило он трогать не должен.
+#}
+      {
+        "rule_set": ["ru-proxy-refused"],
+        "outbound": "ru-refused-direct"
+      }{% endif %}{% if reality_fallback_enabled | default(false) | bool and not (front_backend_enabled | default(false) | bool) %},
       {
         "inbound": ["reality-in"],
         "action": "sniff"
@@ -200,6 +260,47 @@
         "rule_set": ["reality-se-domains"],
         "outbound": "direct-exit"
       },
+{% if refusals_on %}
+{#
+  Отказы SOAX - после se-domain и до российских правил REALITY. Для ru-tun -
+  как без REALITY. Для reality-in - только то, что иначе ушло бы в SOAX
+  (российский домен или адрес): зарубежные адреса сайта из списка по-прежнему
+  идут через EXIT. У логического правила нет ключа inbound на верхнем уровне,
+  поэтому сторож RU-прокси его не переписывает (проверено на sing-box 1.14.7:
+  российский адрес - ru-refused-direct, зарубежный - direct-exit).
+#}
+      {
+        "inbound": ["ru-tun"],
+        "rule_set": ["ru-proxy-refused"],
+        "outbound": "ru-refused-direct"
+      },
+      {
+        "type": "logical",
+        "mode": "and",
+        "rules": [
+          {
+            "inbound": ["reality-in"],
+            "rule_set": ["ru-proxy-refused"]
+          },
+          {
+            "type": "logical",
+            "mode": "or",
+            "rules": [
+              {
+                "domain_suffix": [".ru", ".xn--p1ai"]
+              },
+              {
+                "rule_set": ["reality-ru-domains"]
+              },
+              {
+                "rule_set": ["reality-ru-zone"]
+              }
+            ]
+          }
+        ],
+        "outbound": "ru-refused-direct"
+      },
+{% endif %}
       {
         "inbound": ["reality-in"],
         "domain_suffix": [".ru", ".xn--p1ai"],

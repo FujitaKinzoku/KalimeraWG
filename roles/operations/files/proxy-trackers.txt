@@ -21,6 +21,14 @@
 # Поддомен домена из списка в ru-domain, entry-domain или se-domain действует
 # вместо правила самого домена: dnsmasq выбирает самое длинное совпадение имени.
 # Такие записи команда находит и переносит по тем же правилам, что и домены.
+#
+# SOAX по своим правилам отказывает части назначений: по документации SOAX это
+# финансовые сервисы, государственные зоны и другие категории (ответ шлюза 403
+# DESTINATION_BLOCKED, по SOCKS5 - код 2 «запрещено правилами»). Смена адреса
+# выхода не помогает. proxy-trackers apply проверяет каждый домен через прокси
+# (сам домен и www.) и не переносит те, которым SOAX отказывает; proxy-trackers
+# check показывает проверку без изменений. Если SOAX откажет сайту позже, сайт
+# сам пойдёт напрямую с ENTRY: ru-proxy refused.
 
 [ip-check]
 # Проверки внешнего адреса. Российские адреса проверяет MAX (Habr, статья 1006666;
@@ -63,6 +71,29 @@ tracker-api.my.com
 apptracer.ru
 tns-counter.ru
 top-fwz1.mail.ru
+# Яндекс Метрика и Вебвизор, отчёты AppMetrica, счётчик кликов, рекламные
+# системы Яндекса (ADFOX, рекламная биржа) и их счётчики.
+metrika.yandex.net
+mc.yandex.net
+clck.yandex.net
+report.ap.yandex-net.ru
+yandex-metrica.ru
+yandexmetrica.com
+webvisor.com
+webvisor.org
+admetrica.ru
+adfox.ru
+yandexadexchange.net
+# Счётчики и реклама VK: аналитика, рекламная сеть VK (myTarget), портал VK.
+vk-analytics.ru
+# r.mradx.net отдаёт и картинки, и видео рекламы VK: трафик заметнее
+# счётчиков, смотрите ru-proxy traffic.
+mradx.net
+vk-portal.net
+# Huawei HMS в России (RKS Global: в 9 приложениях из 30): российские адреса,
+# поэтому идут через ENTRY, а не через EXIT. Нужно только телефонам Huawei,
+# остальным не мешает: трафик служебный.
+dbankcloud.ru
 
 [max]
 # Мессенджер MAX (Habr, статья 1006666).
@@ -70,8 +101,11 @@ oneme.ru
 max.ru
 
 [apps]
-# Приложения, которые определяют VPN, по отчёту RKS Global (апрель 2026), и
-# Госуслуги: они видят адрес вместе с личностью пользователя.
+# Приложения, которые определяют VPN, по отчёту RKS Global (апрель 2026).
+# gosuslugi.ru здесь нет: SOAX отказывает ему по своим правилам. Живая проверка
+# 2026-12-07: www.gosuslugi.ru и esia.gosuslugi.ru через вход sing-box в SOAX -
+# SOCKS5 код 2 «запрещено правилами» за 0.2 с; через прокси приложение Госуслуг
+# предупреждало о VPN и не работало, напрямую с ENTRY работает.
 vk.com
 vk.ru
 vkvideo.ru
@@ -87,25 +121,94 @@ avito.ru
 megamarket.ru
 samokat.ru
 mts.ru
-gosuslugi.ru
+# Экосистема VK: Дзен, короткие ссылки, мини-приложения, мессенджеры.
+dzen.ru
+vk.me
+vk-apps.com
+vk-apps.ru
+vkmessenger.com
+vkmessenger.app
+tamtam.chat
+# Международный домен Яндекса и Мегамаркет под прежним именем.
+yandex.com
+sbermegamarket.ru
+# Rutube: API с VpnStatusResponse; само видео идёт с rtbcdn.ru напрямую, поэтому
+# rutube.ru не тяжёлый (раньше стоял в heavy).
+rutube.ru
+# Операторы связи: приложения операторов (Мой МТС - MTS GEO SDK и Group-IB SDK
+# по RKS Global).
+mymts.ru
+megafon.ru
+t2.ru
+tele2.ru
+beeline.ru
+rt.ru
+rostelecom.ru
+yota.ru
+dom.ru
+# Москва: портал и ЕМИАС (вход на mos.ru свой, не через ЕСИА).
+mos.ru
+emias.info
+# Госключ и Единая биометрическая система: SOAX их пропускает (живая проверка
+# 2026-12-07), владелец каскада ведёт их через прокси. Вход в них идёт через
+# ЕСИА (gosuslugi.ru), которой SOAX отказывает и которая идёт напрямую с ENTRY.
+# Если приложение Госключа начнёт сообщать о VPN, верните домены на прямой
+# выход: proxy-domain del goskey.ru и proxy-domain del ebs.ru.
+goskey.ru
+ebs.ru
+#
+# gov.ru и nalog.ru здесь нет: SOAX им отказывает (код 2), как и gosuslugi.ru.
 
 [banks]
 # Банки: только с флагом --banks. Обычно они стоят в entry-domain, на прямом
 # выходе с ENTRY (так их ставит профиль политики). Домен из entry-domain команда
 # переносит в proxy-domain только с флагом --banks.
-sberbank.ru
-online.sberbank.ru
+# SOAX по умолчанию отказывает финансовым сервисам: apply --banks проверяет
+# каждый банк и отказанные не переносит.
+#
+# Банк идёт либо целиком через прокси, либо целиком напрямую: если SOAX
+# отказывает хотя бы одному домену банка, приложение видело бы в одной сессии
+# два адреса (прокси и ENTRY), а это для антифрода хуже, чем один адрес ENTRY.
+# Живая проверка 2026-12-07 через SOAX:
+# - Сбер не включён: SOAX отказывает online.sberbank.ru (код 2), а sberbank.ru,
+#   sber.ru, sbrf.ru, sbol.ru и sberbank.com пропускает - весь Сбер напрямую;
+# - Альфа-Банк не включён: SOAX отказывает alfabank.ru, пропускает alfa-bank.ru;
+# - Газпромбанк, ПСБ и Россельхозбанк не включены: SOAX им отказывает.
+# После apply --banks проверьте вход и платёж в каждом приложении; если
+# приложение сообщает о VPN, верните домены банка: proxy-domain del ДОМЕН.
+# Т-Банк
 tbank.ru
 tinkoff.ru
+tbank-online.com
+tinkoffpay.com
+# ВТБ
 vtb.ru
-alfabank.ru
+vtb.com
+vtb24.ru
+# Яндекс Банк, ОТП Банк, МТС Деньги
+yandex-bank.net
+otpbank.ru
+mtsdengi.ru
+# СБП и Mir Pay (НСПК)
+nspk.ru
+mirpayonline.ru
+# Платёжные шлюзы: видят адрес при оплате на сайтах.
+cloudpayments.com
+robokassa.com
+paymaster.pro
+# Антифрод F.A.C.C.T. (бывший Group-IB в России) и опросы в приложениях банков.
+facct.ru
+uxfeedback.ru
 
 [heavy]
-# Объёмный трафик: звонки, магазин приложений, видео, карты, почта. Только с
-# флагом --heavy: весь этот трафик пойдёт через платный прокси.
+# Объёмный трафик: звонки, карты, почта. Только с флагом --heavy: весь этот
+# трафик пойдёт через платный прокси.
+# Звонки MAX и OK: UDP и много трафика; без него сервер звонков видит адрес ENTRY.
 calls.okcdn.ru
-rustore.ru
-rutube.ru
+# 2ГИС: в 2gis.com входят тайлы карт.
 2gis.ru
 2gis.com
+# Почта Mail.ru: в mail.ru входит Облако с загрузками.
 mail.ru
+# RuStore сюда не входит: через него идут загрузки и обновления всех
+# приложений, а адрес ENTRY ему не важен. Добавить вручную: proxy-domain add rustore.ru

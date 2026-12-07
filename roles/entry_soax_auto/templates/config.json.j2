@@ -52,6 +52,8 @@
   'singbox_config': sing_box_config_path | default('/etc/sing-box/config.json'),
   'singbox_service': sing_box_service_name | default('sing-box.service'),
   'proxy_interface': entry_ru_proxy_interface | default('sb-ru'),
+  'refusals_command': (entry_proxy_refusals_script_path | default('/usr/local/sbin/kalimera-proxy-refusals'))
+    if (entry_proxy_refusal_fallback_enabled | default(true) | bool) else '',
   'secrets_unit': (runtime_secrets_service_name | default('kalimera-secrets-unlock.service'))
     if (runtime_secrets_enabled | default(false) | bool) else ''
 } | to_nice_json(ensure_ascii=False) }}

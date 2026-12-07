@@ -80,3 +80,30 @@ entry_proxy_stats_service_name: kalimera-proxy-stats.service
 # Как часто спрашивать sing-box и как часто записывать итог, секунд.
 entry_proxy_stats_poll_seconds: 5
 entry_proxy_stats_write_seconds: 30
+
+# Обход отказов SOAX (docs/proxy-refusals.md). SOAX по своим правилам отказывает
+# части сайтов (финансы, государственные зоны и другие категории). Служба
+# kalimera-proxy-refusals замечает отказы в потоке журнала и в списке соединений
+# sing-box (clash_api), проверяет сайт своим входом в SOAX и заносит его в свой
+# автоматический список: sing-box ведёт такие сайты по имени (TLS SNI, Host)
+# напрямую с ENTRY, тем же выходом, что и fail-open сторожа RU-прокси. Списки
+# владельца не меняются. Действует только вместе с RU-прокси; выключить:
+# kalimera-deploy --resume --disable-proxy-refusal-fallback.
+entry_proxy_refusal_fallback_enabled: true
+entry_proxy_refusals_script_path: /usr/local/sbin/kalimera-proxy-refusals
+entry_proxy_refusals_config_dir: /etc/kalimera-proxy-refusals
+# Рабочее состояние и rule-set - в /run (только root); копия списка - в каталоге
+# runtime-секретов, её пишет и запечатывает служба копии.
+entry_proxy_refusals_state_dir: /run/kalimera-proxy-refusals
+entry_proxy_refusals_rule_set_path: "{{ entry_proxy_refusals_state_dir }}/rule-set.json"
+entry_proxy_refusals_list_path: /etc/awg/proxy-refusals.json
+entry_proxy_refusals_service_name: kalimera-proxy-refusals.service
+entry_proxy_refusals_persist_name: kalimera-proxy-refusals-persist
+# Запись проверяется заново раз в столько часов; без соединений клиентов
+# столько дней - убирается (если SOAX снова откажет, запомнится заново).
+entry_proxy_refusals_recheck_hours: 24
+entry_proxy_refusals_idle_days: 30
+entry_proxy_refusals_max_entries: 500
+# Больше новых сайтов за 10 минут - похоже на сбой SOAX, а не на отказы по
+# правилам: запоминание останавливается на час.
+entry_proxy_refusals_learn_limit: 10

@@ -40,6 +40,9 @@ readonly reverse_probe={{ ((exit_reverse_probe_command_path | default('/usr/loca
 # Баланс аккаунта SOAX на ENTRY: команда soax-auto; пусто, если автонастройка
 # SOAX или отслеживание баланса выключены.
 readonly soax_balance={{ ((entry_soax_auto_command_path | default('/usr/local/sbin/soax-auto')) if ((awg_node_role | default('')) == 'entry' and (entry_soax_auto_enabled | default(false) | bool) and (entry_ru_proxy_enabled | default(false) | bool) and (entry_soax_auto_balance_enabled | default(true) | bool)) else '') | quote }}
+# Обход отказов SOAX на ENTRY: программа автоматического списка; пусто, если
+# RU-прокси или обход выключены.
+readonly proxy_refusals={{ ((entry_proxy_refusals_script_path | default('/usr/local/sbin/kalimera-proxy-refusals')) if ((awg_node_role | default('')) == 'entry' and (entry_ru_proxy_enabled | default(false) | bool) and (entry_proxy_refusal_fallback_enabled | default(true) | bool)) else '') | quote }}
 readonly auto_reboot={{ 'true' if (awg_auto_reboot_enabled | default(true) | bool) else 'false' }}
 readonly auto_reboot_block={{ ((awg_auto_reboot_state_dir | default('/var/lib/kalimera/cascade-reboot')) ~ '/auto-blocked') | quote }}
 readonly reboot_overdue_days={{ (awg_auto_reboot_overdue_days | default(21)) | int }}
@@ -167,6 +170,26 @@ check_soax_balance() {
     case "$status" in
         WARN) add WARN "$label" "$value" "$hint" ;;
         OK|INFO) add OK "$label" "$value" "$hint" ;;
+    esac
+}
+
+# Обход отказов SOAX: сколько сайтов идёт напрямую с ENTRY, потому что SOAX им
+# отказывает (ru-proxy refused). Строку собирает программа (report, поля через
+# US). Остановленная служба, предохранитель, заполненный или несохранённый
+# список - замечание: клиенты работают, но сайт с отказом SOAX может не
+# открываться. Нет ответа программы - замечание, что состояние неизвестно.
+check_proxy_refusals() {
+    local line status='' label='' value='' hint=''
+    [[ -n "$proxy_refusals" ]] || return 0
+    if [[ ! -x "$proxy_refusals" ]]; then
+        add WARN 'отказы SOAX: служба обхода не установлена' '' 'kalimera-deploy --resume'
+        return 0
+    fi
+    line="$("$proxy_refusals" report 2>/dev/null || true)"
+    IFS=$'\x1f' read -r status label value hint <<<"$line" || true
+    case "$status" in
+        OK|WARN) add "$status" "$label" "$value" "$hint" ;;
+        *) add WARN 'отказы SOAX: состояние не прочитано' '' 'ru-proxy refused' ;;
     esac
 }
 
@@ -604,6 +627,7 @@ main() {
         ENTRY)
             check_controller_backup
             check_ru_proxy
+            check_proxy_refusals
             check_soax_balance
             check_dns
             # Холодный резерв: туннель отдыхающего пути открывается на время

@@ -86,6 +86,14 @@ managed_files() {
 {{ entry_proxy_stats_script_path | default('/usr/local/sbin/kalimera-proxy-stats') }}
 {{ entry_proxy_stats_config_dir | default('/etc/kalimera-proxy-stats') }}/config.json
 /etc/systemd/system/{{ entry_proxy_stats_service_name | default('kalimera-proxy-stats.service') }}
+{% if entry_proxy_refusal_fallback_enabled | default(true) | bool %}
+{{ entry_proxy_refusals_script_path | default('/usr/local/sbin/kalimera-proxy-refusals') }}
+{{ entry_proxy_refusals_config_dir | default('/etc/kalimera-proxy-refusals') }}/config.json
+/etc/systemd/system/{{ entry_proxy_refusals_service_name | default('kalimera-proxy-refusals.service') }}
+/etc/systemd/system/{{ entry_proxy_refusals_persist_name | default('kalimera-proxy-refusals-persist') }}.path
+/etc/systemd/system/{{ entry_proxy_refusals_persist_name | default('kalimera-proxy-refusals-persist') }}.service
+/etc/systemd/system/{{ sing_box_service_name | default('sing-box.service') }}.d/60-proxy-refusals.conf
+{% endif %}
 {% endif %}
 {% if front_backend_enabled | default(false) | bool %}
 /etc/systemd/system/{{ front_backend_service_name | default('kalimera-front-backend.service') }}

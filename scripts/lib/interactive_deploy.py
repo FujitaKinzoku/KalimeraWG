@@ -3447,6 +3447,45 @@ def disable_soax_auto(production: Path) -> bool:
     return True
 
 
+PROXY_REFUSAL_FALLBACK_KEY = "entry_proxy_refusal_fallback_enabled"
+
+
+def set_proxy_refusal_fallback(production: Path, enabled: bool) -> bool:
+    """Выключить обход отказов SOAX или включить его снова (docs/proxy-refusals.md).
+
+    Сайт, которому SOAX по своим правилам отказывает, служба на ENTRY ведёт
+    напрямую с ENTRY. Обход действует вместе с RU-прокси, пока не выключен:
+    выключение записывает false в переменную ENTRY, включение убирает эту строку.
+    Остальное делает обычный deploy; сохранённый список на ENTRY остаётся.
+    """
+    entry_path = production / "group_vars" / "entry.yml"
+    if not entry_path.is_file():
+        fail("Для настройки обхода отказов SOAX нужен production inventory")
+    entry_vars = load_yaml(entry_path)
+    if enabled and not entry_vars.get("entry_ru_proxy_enabled"):
+        fail(
+            "Обход отказов SOAX работает только с RU-прокси: без него отказывать некому. "
+            "Сначала включите прокси: kalimera-deploy --resume --enable-ru-proxy"
+        )
+    if bool(entry_vars.get(PROXY_REFUSAL_FALLBACK_KEY, True)) == enabled:
+        print("Обход отказов SOAX уже включён." if enabled else "Обход отказов SOAX уже выключен.")
+        return False
+    if enabled:
+        del entry_vars[PROXY_REFUSAL_FALLBACK_KEY]
+    else:
+        entry_vars[PROXY_REFUSAL_FALLBACK_KEY] = False
+    yaml_write(entry_path, entry_vars)
+    inventory_updated(
+        "Production inventory обновлён: обход отказов SOAX включён; службу на ENTRY поставит "
+        "текущий deploy. Сайт, которому SOAX отказывает, пойдёт напрямую с ENTRY."
+        if enabled
+        else "Production inventory обновлён: обход отказов SOAX выключен; службу на ENTRY "
+        "снимет текущий deploy. Сайты, которым SOAX отказывает, снова пойдут в прокси; "
+        "сохранённый список на ENTRY остаётся до повторного включения."
+    )
+    return True
+
+
 LOSS_SWITCH_KEY = "entry_exit_path_loss_switch_enabled"
 
 
@@ -8465,6 +8504,14 @@ def show_deployment_summary(production: Path) -> None:
                 else "нет · --enable-soax-auto",
             )
         )
+        resilience_rows.append(
+            (
+                "Обход отказов SOAX",
+                "сайт, которому SOAX отказывает, идёт напрямую с ENTRY; список: ru-proxy refused"
+                if entry_vars.get(PROXY_REFUSAL_FALLBACK_KEY, True)
+                else "нет · --enable-proxy-refusal-fallback",
+            )
+        )
     exit_warp_on = bool(all_vars.get(EXIT_WARP_KEY, False))
     resilience_rows.append(
         (
@@ -10436,6 +10483,7 @@ FEATURE_TITLES = {
     "exit-warp": "выход через WARP",
     "ru-proxy": "RU-прокси",
     "soax-auto": "автонастройка SOAX",
+    "proxy-refusal-fallback": "обход отказов SOAX",
     "telegram": "Telegram-уведомления",
     "front-site": "сайт в корне FRONT",
 }
@@ -10506,6 +10554,14 @@ FEATURE_SWITCHES: tuple[FeatureSwitch, ...] = (
     # прокси, включённый в этом же запуске.
     FeatureSwitch("--enable-soax-auto", lambda production, vault: enable_soax_auto(production, vault)),
     FeatureSwitch("--disable-soax-auto", lambda production, _vault: disable_soax_auto(production)),
+    FeatureSwitch(
+        "--enable-proxy-refusal-fallback",
+        lambda production, _vault: set_proxy_refusal_fallback(production, True),
+    ),
+    FeatureSwitch(
+        "--disable-proxy-refusal-fallback",
+        lambda production, _vault: set_proxy_refusal_fallback(production, False),
+    ),
     FeatureSwitch("--disable-ru-proxy", lambda production, _vault: disable_ru_proxy(production)),
     FeatureSwitch("--enable-telegram", lambda production, vault: enable_telegram_monitor(production, vault)),
     FeatureSwitch("--disable-telegram", lambda production, vault: disable_telegram_monitor(production, vault)),
@@ -10524,11 +10580,12 @@ def feature_switch_conflict(flags: list[str]) -> str:
     for feature in FEATURE_TITLES:
         if {f"--enable-{feature}", f"--disable-{feature}"} <= chosen:
             return f"--enable-{feature} и --disable-{feature} нельзя указывать вместе"
-    if {"--enable-soax-auto", "--disable-ru-proxy"} <= chosen:
-        return (
-            "--disable-ru-proxy и --enable-soax-auto нельзя указывать вместе: "
-            f"{FEATURE_TITLES['soax-auto']} работает только с RU-прокси. Уберите одну из команд"
-        )
+    for feature in ("soax-auto", "proxy-refusal-fallback"):
+        if {f"--enable-{feature}", "--disable-ru-proxy"} <= chosen:
+            return (
+                f"--disable-ru-proxy и --enable-{feature} нельзя указывать вместе: "
+                f"{FEATURE_TITLES[feature]} работает только с RU-прокси. Уберите одну из команд"
+            )
     if "--disable-standby-exit" in chosen:
         for feature in FEATURES_NEEDING_STANDBY_EXIT:
             if f"--enable-{feature}" in chosen:
@@ -10853,6 +10910,8 @@ def report_feature_completion(runs: list[argparse.Namespace]) -> bool:
             or args.disable_cold_standby
             or args.enable_reverse_probe
             or args.disable_reverse_probe
+            or args.enable_proxy_refusal_fallback
+            or args.disable_proxy_refusal_fallback
         ):
             # Итог называет то, что изменилось: общее "повторно применена" не говорило,
             # включилась ли функция.
@@ -10912,6 +10971,17 @@ def report_feature_completion(runs: list[argparse.Namespace]) -> bool:
                 print(
                     "RU-прокси выключен, каскад проверен. Российский трафик выходит "
                     "напрямую с ENTRY; списки proxy-domain и proxy-address сохранены."
+                )
+            if args.enable_proxy_refusal_fallback:
+                print(
+                    "Обход отказов SOAX включён, каскад проверен. Сайт, которому SOAX по своим "
+                    "правилам отказывает, идёт напрямую с ENTRY. Список и состояние: ru-proxy "
+                    "refused. Описание: docs/proxy-refusals.md."
+                )
+            if args.disable_proxy_refusal_fallback:
+                print(
+                    "Обход отказов SOAX выключен, каскад проверен. Сайты, которым SOAX отказывает, "
+                    "снова идут в прокси; сохранённый список на ENTRY остаётся."
                 )
             if args.enable_telegram:
                 print(
@@ -11122,6 +11192,23 @@ def run_installer() -> None:
         help=(
             "при --resume выключить обратную проверку: программа на каждом EXIT и "
             "правила на ENTRY снимаются"
+        ),
+    )
+    parser.add_argument(
+        "--enable-proxy-refusal-fallback",
+        action="store_true",
+        help=(
+            "при --resume снова включить обход отказов SOAX после --disable-proxy-refusal-fallback: "
+            "сайт, которому SOAX по своим правилам отказывает, идёт напрямую с ENTRY. С RU-прокси "
+            "обход действует сам"
+        ),
+    )
+    parser.add_argument(
+        "--disable-proxy-refusal-fallback",
+        action="store_true",
+        help=(
+            "при --resume выключить обход отказов SOAX: сайты, которым SOAX отказывает, идут в "
+            "прокси, как остальные"
         ),
     )
     parser.add_argument(
@@ -11348,6 +11435,8 @@ def run_installer() -> None:
             ("--disable-cold-standby", args.disable_cold_standby),
             ("--enable-reverse-probe", args.enable_reverse_probe),
             ("--disable-reverse-probe", args.disable_reverse_probe),
+            ("--enable-proxy-refusal-fallback", args.enable_proxy_refusal_fallback),
+            ("--disable-proxy-refusal-fallback", args.disable_proxy_refusal_fallback),
         )
         if value
     ]
@@ -11361,6 +11450,10 @@ def run_installer() -> None:
         parser.error("--enable-cold-standby и --disable-cold-standby нельзя указывать вместе")
     if args.enable_reverse_probe and args.disable_reverse_probe:
         parser.error("--enable-reverse-probe и --disable-reverse-probe нельзя указывать вместе")
+    if args.enable_proxy_refusal_fallback and args.disable_proxy_refusal_fallback:
+        parser.error(
+            "--enable-proxy-refusal-fallback и --disable-proxy-refusal-fallback нельзя указывать вместе"
+        )
     if args.enable_ru_proxy and args.disable_ru_proxy:
         parser.error("--enable-ru-proxy и --disable-ru-proxy нельзя указывать вместе")
     if args.enable_telegram and args.disable_telegram:
@@ -11785,6 +11878,10 @@ def run_installer() -> None:
             set_reverse_probe(production, True)
         if args.disable_reverse_probe:
             set_reverse_probe(production, False)
+        if args.enable_proxy_refusal_fallback:
+            set_proxy_refusal_fallback(production, True)
+        if args.disable_proxy_refusal_fallback:
+            set_proxy_refusal_fallback(production, False)
         update_saved_client_configs_cps(state_root / "clients")
         signature_entry_path = production / "group_vars" / "entry.yml"
         if signature_entry_path.is_file():

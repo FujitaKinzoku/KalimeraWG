@@ -13,7 +13,10 @@ proxy_if={{ entry_ru_proxy_interface | quote }}
 connect_timeout={{ entry_ru_proxy_connect_timeout }}
 max_probe_time={{ entry_ru_proxy_max_probe_time }}
 stats_program={{ entry_proxy_stats_script_path | default('/usr/local/sbin/kalimera-proxy-stats') | quote }}
-usage='Использование: ru-proxy {on|off|status|traffic [--hosts] [--top N]}'
+# Обход отказов SOAX (docs/proxy-refusals.md): программа автоматического списка.
+refusals_program={{ entry_proxy_refusals_script_path | default('/usr/local/sbin/kalimera-proxy-refusals') | quote }}
+refusals_on={{ 'true' if ((entry_ru_proxy_enabled | default(false) | bool) and (entry_proxy_refusal_fallback_enabled | default(true) | bool)) else 'false' }}
+usage='Использование: ru-proxy {on|off|status|traffic [--hosts] [--top N]|refused [list|check [ДОМЕН...|--lists]|forget ДОМЕН|keep-proxy ДОМЕН|unkeep ДОМЕН]}'
 
 probe_proxy() {
     local probe_ip url connect="$connect_timeout" limit="$max_probe_time"
@@ -72,6 +75,9 @@ case "${1:-status}" in
     echo 'Область: весь российский трафик и списки proxy-domain, proxy-address'
 {% endif %}
     [[ -e {{ sing_box_runtime_override_path | quote }} ]] && echo 'Источник настроек: локальное переопределение ru-proxy-set' || echo 'Источник настроек: зашифрованный inventory'
+    if [[ "$refusals_on" == true && -x "$refusals_program" ]]; then
+        "$refusals_program" status --line 2>/dev/null || echo 'Отказы SOAX: состояние не прочитано (ru-proxy refused)'
+    fi
 {% endif %}
     ;;
   off)
@@ -174,6 +180,42 @@ case "${1:-status}" in
     fi
     exec "$stats_program" show "${traffic_arguments[@]}"
 {% endif %}
+    ;;
+  refused)
+    # Сайты, которым SOAX отказывает: служба kalimera-proxy-refusals ведёт их
+    # напрямую с ENTRY (docs/proxy-refusals.md). Здесь только проверка аргументов.
+    shift
+    refusals_domain='^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$'
+    case "${1:-list}" in
+        list) [[ $# -le 1 ]] || { echo "$usage" >&2; exit 2; }; set -- list ;;
+        check)
+            if [[ "${2:-}" == --lists ]]; then
+                # Все домены proxy-domain через SOAX: только показ, списки не меняются.
+                [[ $# -eq 2 ]] || { echo "$usage" >&2; exit 2; }
+            else
+                for refusals_name in "${@:2}"; do
+                    [[ "${refusals_name,,}" =~ $refusals_domain ]] || { echo "Некорректный домен: $refusals_name" >&2; exit 2; }
+                done
+            fi
+            ;;
+        forget|keep-proxy|unkeep)
+            [[ $# -eq 2 && "${2,,}" =~ $refusals_domain ]] || { echo "$usage" >&2; exit 2; }
+            ;;
+        *) echo "$usage" >&2; exit 2 ;;
+    esac
+    if [[ "$refusals_on" != true ]]; then
+{% if not entry_ru_proxy_enabled | bool %}
+        echo 'RU-прокси не настроен: обходить нечего.'
+{% else %}
+        echo 'Обход отказов SOAX выключен. Включить: на ENTRY kalimera-deploy --resume --enable-proxy-refusal-fallback'
+{% endif %}
+        exit 1
+    fi
+    if [[ ! -x "$refusals_program" ]]; then
+        echo 'Служба обхода отказов SOAX не установлена. Установить: на ENTRY kalimera-deploy --resume' >&2
+        exit 1
+    fi
+    exec "$refusals_program" "$@"
     ;;
   --help|-h) [[ $# -eq 1 ]] || { echo "$usage" >&2; exit 2; }; echo "$usage" ;;
   *) echo "$usage" >&2; exit 2 ;;

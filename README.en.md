@@ -307,6 +307,7 @@ features at once:
 | First packet shaped as a DNS response | always | `--enable-dns-signature` |
 | EXIT leaves to the internet through Cloudflare WARP | a separate installer question, default "no": it needs consent to the Cloudflare terms | `--enable-exit-warp` |
 | Reverse probe: EXIT sends requests to ENTRY while it cannot hear ENTRY (`reverse-probe status` on EXIT) | a separate installer question, default "no"; only with a standby EXIT | `--enable-reverse-probe` |
+| SOAX refusal fallback: a site that SOAX refuses goes directly from ENTRY (`ru-proxy refused`) | together with the RU proxy | switches on by itself; off: `--disable-proxy-refusal-fallback` |
 
 ### What KalimeraWG does not do
 
@@ -512,7 +513,7 @@ proxy-address add 203.0.113.0/24   # an address or a network through the Russian
 |---|---|
 | Self-healing | `self-heal status`: weekly summary, what was fixed and what was not; `self-heal run`, `self-heal off`, `self-heal on` |
 | VLESS clients (on FRONT) | one profile for several cascades: `vless-user auto NAME FILE`, see [docs/front-relay.md](docs/front-relay.md) |
-| Russian proxy | `ru-proxy`, `ru-proxy-set`, `ru-direct-ports`; selected addresses only through the proxy: `proxy-domain add`, `proxy-address add`; trackers and IP checks in one command: `proxy-trackers apply` (`list`, `remove`, `--dry-run`); traffic through the proxy by domain: `ru-proxy traffic`, see [docs/proxy-traffic.md](docs/proxy-traffic.md) |
+| Russian proxy | `ru-proxy`, `ru-proxy-set`, `ru-direct-ports`; selected addresses only through the proxy: `proxy-domain add`, `proxy-address add`; trackers and IP checks in one command: `proxy-trackers apply` (`list`, `remove`, `--dry-run`); traffic through the proxy by domain: `ru-proxy traffic`, see [docs/proxy-traffic.md](docs/proxy-traffic.md); sites that SOAX refuses by its own policy go directly from ENTRY by themselves: `ru-proxy refused`, check without changes: `proxy-trackers check`, see [docs/proxy-refusals.md](docs/proxy-refusals.md) |
 | SOAX auto-tuning | `kalimera-deploy --resume --enable-soax-auto`: one stateful SOAX session with a city and an operator and fallback levels; `soax-auto status`, `soax-auto locations`; account balance and how long it lasts: `soax-auto balance`, a Telegram message when it runs low; a separate SOAX package per cascade - the same run with an admin key, see [docs/soax-auto.md](docs/soax-auto.md) and [docs/soax-package.md](docs/soax-package.md) (Russian) |
 | Switching features on | the resilience flags are in the table under Features; besides them `kalimera-deploy --resume --enable-ru-proxy`, `--enable-telegram`, `--enable-front-site`. Off: the same names with `--disable-`. `--enable-standby-exit` asks for the sudo password. Several flags can go into one run: `kalimera-deploy --resume --enable-exit-warp --enable-reverse-probe`; the КОМПОНЕНТЫ section of the `kalimera` screen shows what is on and what can be switched on |
 | Paths to EXIT (on ENTRY) | `exit-path use standby`, `exit-path use primary`, `exit-path auto`, `exit-path speed`; swap the roles of the two servers and keep the automation: `exit-path prefer standby`, back with `exit-path prefer primary`; fallback transport: `exit-path transport-drill`, `exit-path retest` |

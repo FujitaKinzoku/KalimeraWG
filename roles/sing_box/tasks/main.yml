@@ -717,6 +717,63 @@
   changed_when: false
   when: reality_fallback_enabled | default(false) | bool
 
+# --- Обход отказов SOAX (docs/proxy-refusals.md), до проверки конфигурации ---
+#
+# Конфигурация sing-box с обходом ссылается на локальный rule-set в /run: без
+# файла sing-box check и запуск sing-box завершаются FATAL. Поэтому программа,
+# её настройки и каталог ставятся до проверки кандидата, а restore пишет
+# rule-set из сохранённого списка (или пустой). Дальше rule-set перед каждым
+# запуском sing-box пишет та же команда (дополнение 60-proxy-refusals.conf).
+
+- name: "Обход отказов SOAX: действует ли"
+  ansible.builtin.set_fact:
+    sing_box_refusals_on: >-
+      {{ (entry_ru_proxy_enabled | bool) and (entry_proxy_refusal_fallback_enabled | bool) }}
+
+- name: "Обход отказов SOAX: каталог настроек"
+  ansible.builtin.file:
+    path: "{{ entry_proxy_refusals_config_dir }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+  when: sing_box_refusals_on | bool
+
+- name: "Обход отказов SOAX: программа"
+  ansible.builtin.copy:
+    src: kalimera-proxy-refusals.py
+    dest: "{{ entry_proxy_refusals_script_path }}"
+    owner: root
+    group: root
+    mode: "0755"
+  register: sing_box_refusals_program
+  when: sing_box_refusals_on | bool
+
+- name: "Обход отказов SOAX: настройки"
+  ansible.builtin.template:
+    src: kalimera-proxy-refusals.json.j2
+    dest: "{{ entry_proxy_refusals_config_dir }}/config.json"
+    owner: root
+    group: root
+    mode: "0644"
+  register: sing_box_refusals_config
+  when: sing_box_refusals_on | bool
+
+- name: "Обход отказов SOAX: каталог состояния после перезагрузки"
+  ansible.builtin.template:
+    src: kalimera-proxy-refusals.tmpfiles.j2
+    dest: /etc/tmpfiles.d/kalimera-proxy-refusals.conf
+    owner: root
+    group: root
+    mode: "0644"
+  when: sing_box_refusals_on | bool
+
+- name: "Обход отказов SOAX: rule-set из сохранённого списка"
+  ansible.builtin.command:
+    argv: ["{{ entry_proxy_refusals_script_path }}", restore]
+  changed_when: false
+  when: sing_box_refusals_on | bool
+
 - name: "Проверка: прокси sing-box - этап 7"
   ansible.builtin.stat:
     path: "{{ sing_box_config_path }}"
@@ -831,12 +888,31 @@
   register: sing_box_routing_dropin
   when: entry_ru_proxy_enabled | bool
 
+- name: "Обход отказов SOAX: rule-set перед каждым запуском sing-box"
+  ansible.builtin.template:
+    src: 60-proxy-refusals.conf.j2
+    dest: "/etc/systemd/system/{{ sing_box_service_name }}.d/60-proxy-refusals.conf"
+    owner: root
+    group: root
+    mode: "0644"
+  register: sing_box_refusals_dropin
+  when: sing_box_refusals_on | bool
+
+# Конфигурация без обхода на rule-set не ссылается: дополнение не нужно, а
+# сохранённый список остаётся на случай повторного включения.
+- name: "Обход отказов SOAX: дополнение sing-box без обхода"
+  ansible.builtin.file:
+    path: "/etc/systemd/system/{{ sing_box_service_name }}.d/60-proxy-refusals.conf"
+    state: absent
+  register: sing_box_refusals_dropin_removed
+  when: not (sing_box_refusals_on | bool)
+
 - name: "Перезагрузка systemd после изменения связи sing-box"
   ansible.builtin.systemd_service:
     daemon_reload: true
-  when:
-    - entry_ru_proxy_enabled | bool
-    - sing_box_routing_dropin.changed
+  when: >-
+    (entry_ru_proxy_enabled | bool and sing_box_routing_dropin is changed) or
+    sing_box_refusals_dropin is changed or sing_box_refusals_dropin_removed is changed
 
 - name: "Применение: прокси sing-box - этап 17"
   ansible.builtin.meta: flush_handlers
@@ -962,3 +1038,98 @@
   when:
     - not entry_ru_proxy_enabled | bool
     - sing_box_proxy_stats_removed is changed
+
+# --- Обход отказов SOAX: служба и копия списка (docs/proxy-refusals.md) ---
+#
+# Служба не несёт трафика: она только меняет rule-set. Её остановка возвращает
+# прежнее поведение (сайты из списка остаются напрямую до следующего запуска
+# sing-box без программы). Копию списка в /etc/awg пишет отдельная служба по
+# изменению рабочего списка: ей нужна запись в каталог runtime-секретов.
+
+- name: "Обход отказов SOAX: модули systemd"
+  ansible.builtin.template:
+    src: "{{ item.src }}"
+    dest: "/etc/systemd/system/{{ item.dest }}"
+    owner: root
+    group: root
+    mode: "0644"
+  loop:
+    - {src: kalimera-proxy-refusals.service.j2, dest: "{{ entry_proxy_refusals_service_name }}"}
+    - {src: kalimera-proxy-refusals-persist.path.j2, dest: "{{ entry_proxy_refusals_persist_name }}.path"}
+    - {src: kalimera-proxy-refusals-persist.service.j2, dest: "{{ entry_proxy_refusals_persist_name }}.service"}
+  loop_control:
+    label: "{{ item.dest }}"
+  notify: Перезапустить службу обхода отказов RU-прокси
+  when: sing_box_refusals_on | bool
+
+- name: "Применение изменений службы обхода отказов SOAX"
+  ansible.builtin.meta: flush_handlers
+
+- name: "Обход отказов SOAX: включение копии списка"
+  ansible.builtin.systemd_service:
+    name: "{{ entry_proxy_refusals_persist_name }}.path"
+    enabled: true
+    state: started
+    daemon_reload: true
+  when: sing_box_refusals_on | bool
+
+- name: "Обход отказов SOAX: включение службы"
+  ansible.builtin.systemd_service:
+    name: "{{ entry_proxy_refusals_service_name }}"
+    enabled: true
+    state: started
+    daemon_reload: true
+  when: sing_box_refusals_on | bool
+
+# Программа и настройки ставятся до проверки конфигурации sing-box, когда
+# модуля службы может ещё не быть: перезапуск - здесь, после него.
+- name: "Обход отказов SOAX: перезапуск службы после обновления"
+  ansible.builtin.systemd_service:
+    name: "{{ entry_proxy_refusals_service_name }}"
+    state: restarted
+  when:
+    - sing_box_refusals_on | bool
+    - sing_box_refusals_program is changed or sing_box_refusals_config is changed
+
+- name: "Обход отказов SOAX: поиск службы выключенного обхода"
+  ansible.builtin.stat:
+    path: "/etc/systemd/system/{{ entry_proxy_refusals_service_name }}"
+  register: sing_box_refusals_stale
+  when: not (sing_box_refusals_on | bool)
+
+- name: "Обход отказов SOAX: остановка службы выключенного обхода"
+  ansible.builtin.systemd_service:
+    name: "{{ item }}"
+    enabled: false
+    state: stopped
+  loop:
+    - "{{ entry_proxy_refusals_persist_name }}.path"
+    - "{{ entry_proxy_refusals_service_name }}"
+  failed_when: false
+  when:
+    - not (sing_box_refusals_on | bool)
+    - sing_box_refusals_stale.stat.exists
+
+# Сохранённый список (entry_proxy_refusals_list_path) остаётся: владелец может
+# включить обход снова, и записи вернутся.
+- name: "Обход отказов SOAX: удаление выключенного обхода"
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: absent
+  loop:
+    - "/etc/systemd/system/{{ entry_proxy_refusals_service_name }}"
+    - "/etc/systemd/system/{{ entry_proxy_refusals_persist_name }}.path"
+    - "/etc/systemd/system/{{ entry_proxy_refusals_persist_name }}.service"
+    - /etc/tmpfiles.d/kalimera-proxy-refusals.conf
+    - "{{ entry_proxy_refusals_script_path }}"
+    - "{{ entry_proxy_refusals_config_dir }}"
+    - "{{ entry_proxy_refusals_state_dir }}"
+  register: sing_box_refusals_removed
+  when: not (sing_box_refusals_on | bool)
+
+- name: "Перезагрузка systemd после удаления обхода отказов SOAX"
+  ansible.builtin.systemd_service:
+    daemon_reload: true
+  when:
+    - not (sing_box_refusals_on | bool)
+    - sing_box_refusals_removed is changed
