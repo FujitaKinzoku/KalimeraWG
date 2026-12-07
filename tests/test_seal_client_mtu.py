@@ -85,11 +85,13 @@ class SealOrderTests(unittest.TestCase):
     """Seal идёт после каждой правки MTU и до завершения deploy."""
 
     def calls_in_main(self) -> list[str]:
+        # Ход установки - в run_installer; main() только записывает его итог в
+        # файл состояния deploy (kalimera-deploy --attach).
         tree = ast.parse(MODULE_PATH.read_text(encoding="utf-8"))
         main = next(
             node
             for node in tree.body
-            if isinstance(node, ast.FunctionDef) and node.name == "main"
+            if isinstance(node, ast.FunctionDef) and node.name == "run_installer"
         )
         calls = [
             node

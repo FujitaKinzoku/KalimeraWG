@@ -110,6 +110,9 @@ if [[ $EUID -ne 0 && -x /usr/local/libexec/kalimera-admin-command ]]; then
             # сервер получает учётную запись, поэтому весь запуск идёт с паролем sudo.
             '--resume --enable-standby-exit '*|'--resume '*' --enable-standby-exit'|'--resume '*' --enable-standby-exit '*)
                 _kalimera_admin_password kalimera-deploy "$@" ;;
+            # Вернуться к идущему deploy (например, после обрыва SSH): только
+            # чтение, без пароля sudo и без пароля Vault.
+            '--attach') _kalimera_admin kalimera-deploy --attach ;;
             *) _kalimera_admin kalimera-deploy "$@" ;;
         esac
     }

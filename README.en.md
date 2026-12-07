@@ -487,6 +487,7 @@ screens are in Russian.
 | Paths to EXIT (on ENTRY) | `exit-path status`, `exit-path check`, `exit-path drill` |
 | Exit through WARP (on EXIT) | `exit-warp status`, `exit-warp check`, `exit-warp off`, `exit-warp on`, `exit-warp transport masque|wireguard|auto` |
 | Apply the current release again | `kalimera-deploy --resume` |
+| Return to a running deploy (it carries on by itself after an SSH drop) | `kalimera-deploy --attach` |
 | Updates | `kalimera-updates` |
 
 ```bash
