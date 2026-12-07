@@ -27,6 +27,7 @@ import shlex
 import shutil
 import socket
 import struct
+import re
 import subprocess
 import sys
 import tempfile
@@ -1511,6 +1512,29 @@ def reality(root: Path, private_key: str = "x") -> dict:
 
 
 class TemplateTests(unittest.TestCase):
+    def test_strict_health_accepts_both_rendered_logs_and_nothing_else(self) -> None:
+        # Живой deploy: обход отказов включил журнал sing-box (debug в /dev/null),
+        # а строгая проверка awg-health требовала log.disabled и остановила deploy.
+        if JQ is None:
+            self.skipTest("нужен jq")
+        health = (ROOT / "roles" / "health" / "templates" / "awg-health.sh.j2").read_text(encoding="utf-8")
+        body = health.split("sing_box_no_logs_policy_is_active() {", 1)[1].split("\n}", 1)[0]
+        expression = re.search(r"jq -e '(.*?)'", body, re.S).group(1)
+
+        def passes(config: dict) -> bool:
+            return subprocess.run([JQ, "-e", expression], input=json.dumps(config), capture_output=True,
+                                  text=True, check=False).returncode == 0
+
+        off = render_config()
+        on = render_config(entry_proxy_refusal_fallback_enabled=True)
+        self.assertTrue(passes(off))
+        self.assertTrue(passes(on))
+        for log in ({"level": "debug", "output": "/var/log/sing-box.log"}, {"level": "info"},
+                    {"disabled": False, "output": "/var/log/x"}, {}):
+            with self.subTest(log=log):
+                self.assertFalse(passes({**on, "log": log}))
+        self.assertFalse(passes({**on, "dns": {**on.get("dns", {}), "disable_cache": False}}))
+
     def test_off_keeps_the_previous_configuration(self) -> None:
         config = render_config()
         self.assertEqual(config["log"], {"disabled": True})
