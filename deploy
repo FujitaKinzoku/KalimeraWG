@@ -10,6 +10,15 @@ if [[ $# -eq 1 && $1 == --version ]]; then
     exit 0
 fi
 
+# kalimera-deploy --attach только читает файл состояния и журнал идущего deploy:
+# ни пакетов управляющего окружения, ни пароля Vault ему не нужно, и окружение,
+# которым пользуется идущий deploy, он не трогает.
+if [[ $# -eq 1 && $1 == --attach ]]; then
+    attach_python=python3
+    [[ -x "$controller_venv/bin/python" ]] && attach_python="$controller_venv/bin/python"
+    exec "$attach_python" -I "$repo_root/scripts/lib/deploy_detach.py" --attach
+fi
+
 install_controller_packages() {
     packages=(python3 python3-venv openssh-client openssl sshpass ssss)
     if [[ "$(id -u)" -eq 0 ]]; then
@@ -49,10 +58,19 @@ if [[ ! -x "$controller_venv/bin/python" ]]; then
     python3 -m venv "$controller_venv"
 fi
 
-"$controller_venv/bin/python" -m pip install --disable-pip-version-check -q \
-    --require-hashes -r "$repo_root/requirements.lock"
-"$controller_venv/bin/ansible-galaxy" collection install \
-    -r "$repo_root/requirements.yml" >/dev/null
+# Пока идёт другой kalimera-deploy (с терминалом или уже без него), его окружение
+# не обновляется: pip и ansible-galaxy поменяли бы пакеты под работающим
+# ansible-playbook. Блокировку держат и перезагрузка каскада, еженедельное окно и
+# резервная копия контроллера: проверка называет, что именно идёт. Сам установщик
+# дальше скажет, можно ли ему запуститься.
+if running="$("$controller_venv/bin/python" -I "$repo_root/scripts/lib/deploy_detach.py" --deploy-running)"; then
+    printf 'Идёт %s: управляющее окружение не обновляется.\n' "${running:-другой kalimera-deploy}" >&2
+else
+    "$controller_venv/bin/python" -m pip install --disable-pip-version-check -q \
+        --require-hashes -r "$repo_root/requirements.lock"
+    "$controller_venv/bin/ansible-galaxy" collection install \
+        -r "$repo_root/requirements.yml" >/dev/null
+fi
 
 # Ansible формирует шаблоны и модули во временном каталоге управляющего узла, и
 # в них попадают секреты: ключи туннелей, доли ключа хранилища. По умолчанию это

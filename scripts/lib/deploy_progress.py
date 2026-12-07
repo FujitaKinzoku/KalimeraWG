@@ -25,6 +25,7 @@ import collections
 import json
 import os
 import secrets
+import stat
 import subprocess
 import tempfile
 import time
@@ -620,8 +621,8 @@ def live_view_supported(stream, environment: dict[str, str] | None = None) -> bo
     return size.lines >= VIEW_MIN_ROWS and size.columns >= VIEW_MIN_COLUMNS
 
 
-def log_directory(environment: dict[str, str] | None = None) -> Path | None:
-    """Каталог журналов deploy: в памяти (/run), доступен только владельцу."""
+def log_directory_candidates(environment: dict[str, str] | None = None) -> list[Path]:
+    """Где может лежать каталог журналов deploy, по порядку предпочтения."""
     env = os.environ if environment is None else environment
     candidates: list[Path] = []
     if env.get(ENV_LOG_DIR):
@@ -630,9 +631,33 @@ def log_directory(environment: dict[str, str] | None = None) -> Path | None:
         candidates.append(Path("/run/kalimera-deploy"))
     owner = os.getuid() if hasattr(os, "getuid") else 0
     candidates.append(Path(tempfile.gettempdir()) / f"kalimera-deploy-{owner}")
-    for path in candidates:
+    return candidates
+
+
+def owned_directory(path: Path, private: bool = False) -> bool:
+    """Каталог (не ссылка) принадлежит этому пользователю; private - и закрыт от других.
+
+    Запасной каталог в /tmp мог заранее создать другой пользователь или оставить
+    там ссылку: root не должен ни писать туда журналы, ни менять права по ссылке.
+    """
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return False
+    if not stat.S_ISDIR(info.st_mode):
+        return False
+    if hasattr(os, "geteuid") and info.st_uid != os.geteuid():
+        return False
+    return not (private and hasattr(os, "geteuid") and info.st_mode & 0o077)
+
+
+def log_directory(environment: dict[str, str] | None = None) -> Path | None:
+    """Каталог журналов deploy: в памяти (/run), доступен только владельцу."""
+    for path in log_directory_candidates(environment):
         try:
             path.mkdir(mode=0o700, parents=True, exist_ok=True)
+            if not owned_directory(path):
+                continue
             os.chmod(path, 0o700)
             return path
         except OSError:
@@ -972,6 +997,9 @@ class DeployProgress:
         # Экран хода: журнал один на весь deploy, рисовальщик - на текущий шаг.
         self.log_path: Path | None = None
         self.painter: LivePainter | None = None
+        # Защищённая фаза deploy (deploy_detach.DeploySession): запускает шаг в
+        # собственном сеансе, передаёт ему Ctrl+C и знает, жив ли терминал.
+        self.supervisor = None
 
     def seconds(self, kind: str) -> float:
         return stage_seconds(kind, self.profile, self.baseline)
@@ -1035,7 +1063,19 @@ class DeployProgress:
         None - экран завести не удалось (нет места для журнала): шаг не запускался,
         вызывающий выполняет его прежним способом. Вывод ansible-playbook идёт в
         журнал, в терминал пишет только этот метод.
+
+        Если связь с терминалом оборвалась (supervisor.detached), экран не
+        рисуется: шаг идёт дальше, ход пишет плагин строками в журнал, а итог шага
+        печатается одной строкой без управляющих символов.
         """
+        supervisor = self.supervisor
+
+        def detached() -> bool:
+            return supervisor is not None and bool(supervisor.detached)
+
+        if self.log_path is None and supervisor is not None and supervisor.log_path is not None:
+            # Установщик уже отсоединился и пишет в свой журнал: шаги идут туда же.
+            self.log_path = Path(supervisor.log_path)
         if self.log_path is None:
             directory = log_directory(base_env)
             self.log_path = new_log_file(directory) if directory is not None else None
@@ -1059,8 +1099,17 @@ class DeployProgress:
             elapsed_before=self.elapsed,
             log_path=self.log_path,
         )
-        ui = KalimeraUi(stream)
-        painter = self.painter = LivePainter(stream)
+        ui = KalimeraUi(stream, fancy=False, width=100) if detached() else KalimeraUi(stream)
+        painter = self.painter = None if detached() else LivePainter(stream)
+
+        def drop_painter() -> None:
+            # Терминала уже нет: курсор возвращать некому, а в журнал не должны
+            # попасть управляющие последовательности.
+            nonlocal painter, ui
+            if painter is not None:
+                painter.cursor_hidden = False
+            painter = self.painter = None
+            ui = KalimeraUi(stream, fancy=False, width=100)
 
         def screen() -> tuple[int, int]:
             try:
@@ -1074,33 +1123,69 @@ class DeployProgress:
             with open(self.log_path, "ab") as log, open(events_path, encoding="utf-8") as events:
                 log.write(f"\n=== {env[ENV_LABEL]} ===\n".encode("utf-8"))
                 log.flush()
-                process = subprocess.Popen(argv, env=env, stdout=log, stderr=subprocess.STDOUT)
+                if supervisor is not None:
+                    process = supervisor.start(argv, env=env, stdout=log)
+                else:
+                    process = subprocess.Popen(argv, env=env, stdout=log, stderr=subprocess.STDOUT)
                 try:
+                    if supervisor is not None:
+                        # Граница шага: файл состояния называет новый шаг сразу. Уже
+                        # внутри try: Ctrl+C во время этой записи тоже передаётся
+                        # шагу, иначе ansible-playbook в своём сеансе остался бы
+                        # работать без установщика.
+                        supervisor.tick(view, force=True)
                     while True:
                         code = process.poll()
                         for event in read_events(events):
                             view.apply(event)
-                        rows, columns = screen()
-                        ui.width = max(48, min(100, columns - 1))
-                        painter.paint(view.lines(ui, rows))
+                        if supervisor is not None:
+                            supervisor.tick(view)
+                        if painter is not None and detached():
+                            drop_painter()
+                        if painter is not None:
+                            rows, columns = screen()
+                            ui.width = max(48, min(100, columns - 1))
+                            try:
+                                painter.paint(view.lines(ui, rows))
+                            except OSError:
+                                if supervisor is None:
+                                    raise
+                                supervisor.detach()
+                                drop_painter()
                         if code is not None:
                             break
                         time.sleep(VIEW_INTERVAL_SECONDS)
                 except BaseException:
-                    # Ctrl+C получает и ansible-playbook: дать ему завершиться самому.
-                    try:
-                        process.wait(timeout=15)
-                    except (subprocess.TimeoutExpired, KeyboardInterrupt):
-                        process.terminate()
+                    if supervisor is not None:
+                        # Шаг идёт в своём сеансе: Ctrl+C и SIGTERM ему передаёт установщик.
+                        supervisor.stop_child(process)
+                    else:
+                        # Ctrl+C получает и ansible-playbook: дать ему завершиться самому.
+                        try:
+                            process.wait(timeout=15)
+                        except (subprocess.TimeoutExpired, KeyboardInterrupt):
+                            process.terminate()
                     raise
         finally:
             ok = code == 0
             self.floor = max(self.floor, view.percent)
-            try:
-                painter.paint(view.summary(ui, ok, None if ok else tail_lines(self.log_path)))
-            except (OSError, ValueError):
-                pass
-            painter.release()
+            if supervisor is not None:
+                supervisor.tick(view, force=True)
+            if painter is not None and detached():
+                drop_painter()
+            summary = view.summary(ui, ok, None if ok else tail_lines(self.log_path))
+            if painter is not None:
+                try:
+                    painter.paint(summary)
+                except (OSError, ValueError):
+                    pass
+                painter.release()
+            else:
+                try:
+                    stream.write("\n".join(summary) + "\n")
+                    stream.flush()
+                except (OSError, ValueError):
+                    pass
             self.painter = None
             try:
                 events_path.unlink()

@@ -46,7 +46,12 @@ from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
 # поэтому каталог добавляется в путь поиска явно.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import controller_backup  # noqa: E402
+import deploy_detach  # noqa: E402
 import deploy_progress  # noqa: E402
+
+# Запуск установщика: блокировка, файл состояния для kalimera-deploy --attach и
+# защищённая фаза, в которой обрыв SSH не останавливает deploy (deploy_detach).
+SESSION = deploy_detach.SESSION
 
 
 def fail(message: str) -> None:
@@ -5697,11 +5702,43 @@ def template_marker_problem(value: object) -> str:
     return ""
 
 
+def answer_input(text: str) -> str | None:
+    """input() вопроса; None - ответить некому: связь с терминалом deploy оборвалась.
+
+    В защищённой фазе deploy stdin после обрыва ведёт в /dev/null, и вопрос не
+    должен ни ждать, ни принять ответ по умолчанию за владельца. До неё EOF
+    обрабатывается как раньше.
+    """
+    if SESSION.detached:
+        return None
+    try:
+        return input(text)
+    except EOFError:
+        if SESSION.protected:
+            return None
+        raise
+
+
+def unanswered(label: str) -> str:
+    if SESSION.detached and SESSION.detach_reason:
+        # Терминал на месте, но не принимал вывод: SSH завис или вывод остановлен.
+        reason = f"{SESSION.detach_reason} - завис SSH или вывод остановлен клавишами Ctrl+S"
+    elif SESSION.detached:
+        reason = "связь с терминалом, из которого запущен deploy, оборвалась"
+    else:
+        # Терминал на месте, но ввод закончился: stdin закрыт или нажато Ctrl+D.
+        reason = "ввод закончился (stdin закрыт или нажато Ctrl+D)"
+    return f"Вопрос «{label}» остался без ответа: {reason}"
+
+
 def prompt(label: str, default: str | None = None) -> str:
     suffix = f" [{default}]" if default is not None else ""
     marker = styled("◆", "cyan")
     while True:
-        value = input(f"{marker} {label}{styled(suffix, 'dim')}: ").strip()
+        answered = answer_input(f"{marker} {label}{styled(suffix, 'dim')}: ")
+        if answered is None:
+            fail(f"{unanswered(label)}. Deploy остановлен; повторите команду из терминала")
+        value = answered.strip()
         problem = template_marker_problem(value)
         if not problem:
             return value or (default or "")
@@ -5711,6 +5748,8 @@ def prompt(label: str, default: str | None = None) -> str:
 def prompt_secret(label: str) -> str:
     """Скрытый ввод значения, которое попадёт в Vault."""
     while True:
+        if SESSION.detached:
+            fail(f"{unanswered(label.strip().rstrip(':'))}. Deploy остановлен; повторите команду из терминала")
         value = getpass.getpass(label)
         problem = template_marker_problem(value)
         if not problem:
@@ -5724,9 +5763,15 @@ def prompt_secret(label: str) -> str:
 def prompt_bool(label: str, default: bool = True) -> bool:
     marker = "Y/n" if default else "y/N"
     while True:
-        value = input(
-            f"{styled('◆', 'cyan')} {label}{styled(f' [{marker}]', 'dim')}: "
-        ).strip().lower()
+        answered = answer_input(f"{styled('◆', 'cyan')} {label}{styled(f' [{marker}]', 'dim')}: ")
+        if answered is None:
+            # Без владельца принимается только «нет»: так вопрос ничего не меняет.
+            # Вопрос, где по умолчанию «да», останавливает deploy.
+            if default:
+                fail(f"{unanswered(label)}. Deploy остановлен: ответ «да» без владельца не принимается")
+            print(f"{unanswered(label)}; принят ответ «нет».")
+            return False
+        value = answered.strip().lower()
         if not value:
             return default
         if value in {"y", "yes", "д", "да"}:
@@ -5749,7 +5794,10 @@ def prompt_port(label: str, default: int) -> int:
 def prompt_admin_public_key() -> str:
     allowed_prefixes = ("ssh-ed25519", "ssh-rsa", "ecdsa-sha2-")
     while True:
-        value = input("Административный публичный SSH-ключ (одна строка): ").strip()
+        answered = answer_input("Административный публичный SSH-ключ (одна строка): ")
+        if answered is None:
+            fail(f"{unanswered('Административный публичный SSH-ключ')}. Deploy остановлен; повторите команду из терминала")
+        value = answered.strip()
         fields = value.split()
         if len(fields) < 2 or not fields[0].startswith(allowed_prefixes):
             print("Введите публичный ключ OpenSSH, например ssh-ed25519 AAAA...")
@@ -5801,19 +5849,35 @@ def hash_account_password(password: str) -> str:
     return password_hash
 
 
-def show_generated_account_passwords(passwords: dict[str, str]) -> None:
-    ui_panel(
-        "ПАРОЛИ УЧЁТНЫХ ЗАПИСЕЙ · ПОКАЗЫВАЮТСЯ ОДИН РАЗ",
-        [
-            "Сохраните значения сейчас в менеджере паролей.",
-            "SSH использует ключи; эти пароли предназначены для sudo и аварийной консоли.",
-            "",
-            *[f"{label}: {value}" for label, value in passwords.items()],
-            "",
-            "В inventory сохраняются только необратимые хеши; повторный показ невозможен.",
-        ],
-        "yellow",
-    )
+# Пароли показываются один раз и только в терминале: в журнал deploy они не пишутся.
+ACCOUNT_PASSWORDS_HELD = (
+    "Пароли учётных записей не показаны: связь с терминалом оборвалась, а в журнал "
+    "deploy они не пишутся. Следующий kalimera-deploy --resume покажет их один раз: "
+    "пароль kalimera прежний, root получит новый."
+)
+
+
+def show_generated_account_passwords(passwords: dict[str, str]) -> bool:
+    """Показать пароли один раз. False - не показаны: терминала deploy уже нет."""
+    if SESSION.detached:
+        return False
+    # Только в терминал: если связь оборвётся посреди показа, оставшиеся строки
+    # пропадут, а не уйдут в журнал deploy.
+    with SESSION.terminal_only():
+        ui_panel(
+            "ПАРОЛИ УЧЁТНЫХ ЗАПИСЕЙ · ПОКАЗЫВАЮТСЯ ОДИН РАЗ",
+            [
+                "Сохраните значения сейчас в менеджере паролей.",
+                "SSH использует ключи; эти пароли предназначены для sudo и аварийной консоли.",
+                "",
+                *[f"{label}: {value}" for label, value in passwords.items()],
+                "",
+                "В inventory сохраняются только необратимые хеши; повторный показ невозможен.",
+            ],
+            "yellow",
+        )
+    # Связь оборвалась во время показа: владелец мог их не увидеть.
+    return not SESSION.detached
 
 
 def require_public_endpoint(value: str, label: str) -> None:
@@ -5930,7 +5994,9 @@ def require_command(name: str) -> str:
 
 def run(argv: list[str], *, env: dict[str, str] | None = None) -> None:
     try:
-        subprocess.run(argv, check=True, env=env)
+        # В защищённой фазе deploy программа идёт в своём сеансе, её вывод
+        # передаёт установщик (SESSION.run); до неё это обычный subprocess.run.
+        SESSION.run(argv, check=True, env=env)
     except subprocess.CalledProcessError:
         fail(f"Команда завершилась с ошибкой; секретные данные не показаны: {argv[0]}")
 
@@ -5962,8 +6028,10 @@ def cleanup_deployment(repo: Path, hosts: Path, vault_password: Path) -> None:
         str(vault_password),
     ]
     try:
-        if not run_quiet_step(argv, "завершение: таймеры обновлений Ubuntu и отметки deploy"):
-            subprocess.run(argv, check=False)
+        # Очистка идёт и из atexit, после main(): обрыв SSH её тоже не прерывает.
+        with SESSION.shielded():
+            if not run_quiet_step(argv, "завершение: таймеры обновлений Ubuntu и отметки deploy"):
+                SESSION.run(argv, check=False)
     except OSError:
         # Аварийная очистка не должна скрывать исходную ошибку установки.
         return
@@ -7464,7 +7532,7 @@ def seal_local_controller_state(production: Path) -> None:
         all_vars.get("runtime_secrets_ctl_path") or "/usr/local/sbin/kalimera-secretctl"
     )
     try:
-        subprocess.run([secretctl, "seal"], check=True, stdout=subprocess.DEVNULL)
+        SESSION.run([secretctl, "seal"], check=True, stdout=subprocess.DEVNULL)
     except (OSError, subprocess.CalledProcessError):
         fail(
             "Не удалось сохранить согласованный MTU клиентских конфигов в "
@@ -7972,7 +8040,7 @@ def check_ssh(host: str, user: str, port: int, private_key: Path) -> None:
 
 def ssh_connection_works(host: str, user: str, port: int, private_key: Path) -> bool:
     """Проверить управляющий SSH без вывода диагностики и изменения сервера."""
-    result = subprocess.run(
+    result = SESSION.run(
         [
             require_command("ssh"),
             "-o",
@@ -8636,6 +8704,43 @@ def _raise_keyboard_interrupt(_number: int, _frame: object) -> None:
     raise KeyboardInterrupt
 
 
+def deploy_marker_path(production: Path | None) -> Path:
+    """Отметка идущего deploy на ENTRY: kalimera_deploy_marker_path из inventory, если
+    его там переопределили, иначе путь по умолчанию роли health."""
+    if production is not None:
+        for name in ("all/main.yml", "entry.yml"):
+            path = production / "group_vars" / name
+            try:
+                document = yaml.safe_load(path.read_text(encoding="utf-8")) if path.is_file() else None
+            except (OSError, UnicodeDecodeError, yaml.YAMLError):
+                document = None
+            value = document.get("kalimera_deploy_marker_path") if isinstance(document, dict) else None
+            if isinstance(value, str) and value.startswith("/") and "{{" not in value:
+                return Path(value)
+    return deploy_detach.DEPLOY_MARKER
+
+
+def begin_protected_phase(production: Path | None = None) -> None:
+    """Ответы получены, inventory записан: дальше deploy меняет серверы.
+
+    С этого места обрыв SSH не прерывает deploy, а отсоединяет его: установщик
+    доводит работу до конца, его вывод идёт в журнал, а ход и итог показывает
+    kalimera-deploy --attach. Ansible-playbook и другие долгие программы идут в
+    собственном сеансе; Ctrl+C и SIGTERM им передаёт установщик, и прерывание
+    идёт прежним путём (возврат inventory, аварийная очистка). Вызывается после
+    start_deploy_progress: экрану хода нужен тот же надзор.
+    """
+    tracker = DEPLOY_PROGRESS
+    if tracker is not None:
+        tracker.supervisor = SESSION
+    SESSION.marker_path = deploy_marker_path(production)
+    SESSION.enter_protected(
+        lambda: DEPLOY_PROGRESS.log_path if DEPLOY_PROGRESS is not None else None
+    )
+    if stdin_is_terminal() and deploy_detach.over_ssh():
+        print(deploy_detach.HINT)
+
+
 def release_progress_footer() -> None:
     """Вернуть терминалу курсор при любом выходе из установщика."""
     tracker = DEPLOY_PROGRESS
@@ -8661,39 +8766,70 @@ def run_quiet_step(argv: list[str], title: str) -> bool:
     Вывод Ansible идёт в журнал deploy, как у шагов. Раньше завершающая очистка
     печатала свои задачи прямо в терминал и уносила экран deploy вверх. False -
     экрана нет (вывод идёт не в терминал): вызывающий запускает команду как раньше.
+    После обрыва связи с терминалом шаг тоже идёт в журнал, а итог печатается
+    строкой без перерисовки.
     """
-    if not deploy_progress.live_view_supported(sys.stdout):
+    if not SESSION.detached and not deploy_progress.live_view_supported(sys.stdout):
         return False
     tracker = DEPLOY_PROGRESS
     log_path = tracker.log_path if tracker is not None else None
+    if log_path is None:
+        log_path = SESSION.log_path
     if log_path is None:
         directory = deploy_progress.log_directory()
         log_path = deploy_progress.new_log_file(directory) if directory is not None else None
     if log_path is None:
         return False
     ui = kalimera_ui()
-    painter = deploy_progress.LivePainter(sys.stdout)
+    painter = None if SESSION.detached else deploy_progress.LivePainter(sys.stdout)
+    supervised = SESSION.protected
+    SESSION.update(stage=title, percent=None, task="")
     started = time.monotonic()
     env = {**os.environ, "ANSIBLE_NOCOLOR": "1", "ANSIBLE_FORCE_COLOR": "0"}
     try:
         with open(log_path, "ab") as log:
             log.write(f"\n=== {title} ===\n".encode("utf-8"))
             log.flush()
-            process = subprocess.Popen(argv, env=env, stdout=log, stderr=subprocess.STDOUT)
-            while process.poll() is None:
-                clock = deploy_progress.format_clock(time.monotonic() - started)
-                painter.paint([f"  {ui.paint('▶', 'title')} {ui.fit(title, ui.width - 12)} {ui.paint(clock, 'muted')}"])
-                time.sleep(deploy_progress.VIEW_INTERVAL_SECONDS)
+            if supervised:
+                process = SESSION.start(argv, env=env, stdout=log)
+            else:
+                process = subprocess.Popen(argv, env=env, stdout=log, stderr=subprocess.STDOUT)
+            try:
+                while process.poll() is None:
+                    if painter is not None and SESSION.detached:
+                        painter.cursor_hidden = False
+                        painter = None
+                        ui = kalimera_ui()
+                    if painter is not None:
+                        clock = deploy_progress.format_clock(time.monotonic() - started)
+                        painter.paint([f"  {ui.paint('▶', 'title')} {ui.fit(title, ui.width - 12)} {ui.paint(clock, 'muted')}"])
+                    if supervised:
+                        SESSION.tick()
+                    time.sleep(deploy_progress.VIEW_INTERVAL_SECONDS)
+            except BaseException:
+                if supervised:
+                    SESSION.stop_child(process)
+                raise
         took = deploy_progress.format_duration(time.monotonic() - started)
+        if painter is not None and SESSION.detached:
+            painter.cursor_hidden = False
+            painter = None
+            ui = kalimera_ui()
         if process.returncode == 0:
-            painter.paint([f"  {ui.paint('✓', 'OK')} {ui.fit(title, ui.width - 12)} · {took}"])
+            lines = [f"  {ui.paint('✓', 'OK')} {ui.fit(title, ui.width - 12)} · {took}"]
         else:
-            painter.paint([
+            lines = [
                 "  " + ui.paint(ui.fit(f"! {title}: не выполнено", ui.width - 2), "WARN"),
                 "  " + ui.paint(ui.fit(f"Журнал: {log_path}", ui.width - 2), "muted"),
-            ])
+            ]
+        if painter is not None:
+            painter.paint(lines)
+        else:
+            for line in lines:
+                print(line)
     finally:
-        painter.release()
+        if painter is not None:
+            painter.release()
     return True
 
 
@@ -8712,9 +8848,24 @@ class FinalReport:
         self.buffer: io.StringIO | None = None
         self.stream = None
         self.lines: list[str] | None = None
+        # Без терминала сообщения печатаются строками, как раньше, а их копия
+        # нужна файлу состояния deploy: kalimera-deploy --attach показывает итог.
+        self.copy: io.StringIO | None = None
+        self.plain: list[str] | None = None
+
+    @classmethod
+    def status_of(cls, lines: list[str]) -> str:
+        return "WARN" if any(mark in line for line in lines for mark in cls.TROUBLE) else "OK"
 
     def begin(self) -> None:
-        if self.buffer is not None or not color_output_enabled():
+        if self.buffer is not None or self.copy is not None:
+            return
+        if not color_output_enabled():
+            if SESSION.protected:
+                self.stream = sys.stdout
+                self.copy = io.StringIO()
+                sys.stdout = deploy_detach.Tee(self.stream, self.copy)
+                atexit.register(self.restore)
             return
         self.stream = sys.stdout
         self.buffer = io.StringIO()
@@ -8727,11 +8878,21 @@ class FinalReport:
         self.stop()
         lines, self.lines = self.lines, None
         atexit.unregister(self.restore)
+        if lines:
+            SESSION.set_report("", self.status_of(lines), lines)
         for line in lines or []:
             print(line)
 
     def stop(self) -> bool:
         """Закончить сбор: дальнейший вывод идёт в терминал. False - сбор не вёлся."""
+        copy, self.copy = self.copy, None
+        if copy is not None:
+            if isinstance(sys.stdout, deploy_detach.Tee) and sys.stdout.copy is copy:
+                sys.stdout = self.stream
+            atexit.unregister(self.restore)
+            self.plain = [line.strip() for line in copy.getvalue().splitlines() if line.strip()]
+            SESSION.set_report("", self.status_of(self.plain), self.plain)
+            return False
         buffer, self.buffer = self.buffer, None
         if buffer is None:
             return self.lines is not None
@@ -8743,17 +8904,35 @@ class FinalReport:
     def emit(self, title: str) -> bool:
         """Показать рамку с собранными сообщениями: она последняя на экране."""
         lines, self.lines = self.lines, None
+        plain, self.plain = self.plain, None
         if lines is None:
+            if plain is not None:
+                SESSION.set_report(title, self.status_of(plain), plain)
             return False
         atexit.unregister(self.restore)
-        status = "WARN" if any(mark in line for line in lines for mark in self.TROUBLE) else "OK"
+        status = self.status_of(lines)
+        SESSION.set_report(title, status, lines)
         ui = kalimera_ui()
         ui.out([""] + ui.box(status, title, lines))
         return True
 
+    def add(self, line: str) -> None:
+        """Дописать строку в итог после stop(): в рамку, в файл состояния deploy или,
+        если итог не собирался, просто напечатать."""
+        if self.lines is not None:
+            self.lines.append(line)
+            return
+        if self.plain is not None:
+            self.plain.append(line)
+        print(line)
+
     def show(self, title: str) -> bool:
         """Закончить сбор и сразу показать рамку. False - сбор не вёлся."""
-        return self.stop() and self.emit(title)
+        if not self.stop():
+            # Без терминала рамки нет; заголовок итога всё равно идёт в файл состояния.
+            self.emit(title)
+            return False
+        return self.emit(title)
 
 
 DEPLOY_FINAL = FinalReport()
@@ -8775,10 +8954,14 @@ def run_playbook(argv: list[str], kind: str) -> None:
     finished = False
     try:
         code: int | None = None
-        if deploy_progress.live_view_supported(sys.stdout):
+        # После обрыва связи шаг тоже идёт через run_stage, но без экрана: вывод
+        # Ansible - в журнал, ход шага - в файл состояния deploy.
+        if deploy_progress.live_view_supported(sys.stdout) or SESSION.detached:
             code = tracker.run_stage(argv, kind, dict(os.environ), sys.stdout)
         if code is None:
-            run(argv, env=tracker.environment(dict(os.environ), kind))
+            env = tracker.environment(dict(os.environ), kind)
+            SESSION.update(stage=env.get(deploy_progress.ENV_LABEL, ""), percent=None, task="")
+            run(argv, env=env)
         elif code != 0:
             fail(
                 "Шаг deploy завершился с ошибкой; секретные данные не показаны. "
@@ -9149,7 +9332,7 @@ def ansible_adhoc(
     if become:
         argv.append("-b")
     try:
-        return subprocess.run(
+        return SESSION.run(
             argv,
             capture_output=True,
             text=True,
@@ -9266,6 +9449,10 @@ AUTO_LAST_FILE = CASCADE_VERIFY_DIR / "auto-last"
 AUTO_PENDING_FILE = CASCADE_VERIFY_DIR / "auto-pending"
 AUTO_STATUS_FILE = CASCADE_VERIFY_DIR / "auto-status"
 WEEKLY_TIMER = "kalimera-weekly.timer"
+# Блокировку deploy при запуске еженедельного окна могла держать короткая резервная
+# копия контроллера (её таймер стоит рядом, со случайной задержкой): перед
+# перезагрузкой окно ждёт её столько секунд, а не откладывает перезагрузку на неделю.
+WEEKLY_LOCK_WAIT_SECONDS = 300.0
 DEFAULT_AUTO_REBOOT_INTERVAL_DAYS = 6
 GUARD_WAIT_ATTEMPTS = 20
 GUARD_WAIT_SECONDS = 120
@@ -9775,8 +9962,16 @@ def execute_auto_reboot(
     )
 
 
-def run_cascade_weekly(repo: Path, production: Path, vault_password: Path) -> None:
-    """Еженедельное окно ENTRY: сводка в Telegram и перезагрузка, если она нужна."""
+def run_cascade_weekly(
+    repo: Path, production: Path, vault_password: Path, *,
+    deploy_busy: bool | str | Callable[[], str] = False,
+) -> None:
+    """Еженедельное окно ENTRY: сводка в Telegram и перезагрузка, если она нужна.
+
+    deploy_busy - блокировка deploy занята: True, что идёт («резервная копия
+    контроллера») или функция, которая перед перезагрузкой пробует занять
+    блокировку снова и возвращает, что идёт ("" - блокировка теперь наша).
+    """
     hosts_path = production / "hosts.yml"
     vault_path = production / "group_vars" / "all" / "vault.yml"
     if not hosts_path.is_file() or not vault_path.is_file() or not vault_password.is_file():
@@ -9788,6 +9983,15 @@ def run_cascade_weekly(repo: Path, production: Path, vault_password: Path) -> No
         decision = decide_auto_reboot(repo, hosts_path, vault_password, plan, settings, rows)
     except SystemExit as error:
         decision = AutoRebootDecision("deferred", f"проверка серверов прервана: {error}")
+    if decision.action == "reboot" and deploy_busy:
+        # Идёт kalimera-deploy (возможно, уже без терминала): перезагрузка посреди
+        # него оставила бы серверы настроенными наполовину. Короткий запуск
+        # (резервная копия контроллера) мог уже закончиться: блокировка
+        # проверяется снова.
+        busy = deploy_busy() if callable(deploy_busy) else deploy_busy
+        if busy:
+            activity = busy if isinstance(busy, str) else "kalimera-deploy"
+            decision = AutoRebootDecision("deferred", f"идёт {activity}", decision.groups)
     print(f"Перезагрузка: {decision.line()}")
     if decision.action != "blocked":
         write_auto_state(AUTO_STATUS_FILE, f"{utc_now_text()}: {decision.line()}")
@@ -9951,7 +10155,7 @@ def controller_recovery_key(*, create: bool) -> bytes | None:
     secure_write(CONTROLLER_BACKUP_KEY, (controller_backup.format_recovery_key(key) + "\n").encode("ascii"))
     # Каталог лежит в tmpfs. Без сохранения пакета ключ пропал бы при перезагрузке
     # ENTRY, а копии, зашифрованные им, стало бы нечем открыть.
-    sealed = subprocess.run([str(SECRETCTL_PATH), "seal"], check=False, capture_output=True, text=True)
+    sealed = SESSION.run([str(SECRETCTL_PATH), "seal"], check=False, capture_output=True, text=True)
     if sealed.returncode != 0:
         CONTROLLER_BACKUP_KEY.unlink(missing_ok=True)
         fail(
@@ -10723,6 +10927,28 @@ def report_feature_completion(runs: list[argparse.Namespace]) -> bool:
 
 
 def main() -> None:
+    """Точка входа. Итог запуска записывается в файл состояния deploy (--attach)."""
+    SESSION.reset()
+    try:
+        run_installer()
+    except SystemExit as stopped:
+        SESSION.set_outcome_from_exit(stopped)
+        raise
+    except KeyboardInterrupt:
+        SESSION.set_outcome(130, "interrupted", "Deploy прерван: Ctrl+C или сигнал остановки.")
+        raise
+    except BaseException as error:
+        SESSION.set_outcome(1, "failed", f"Внутренняя ошибка установщика: {type(error).__name__}")
+        raise
+    else:
+        SESSION.set_outcome(0, "finished")
+    finally:
+        # Обрыв SSH и после main() (обработчики atexit: аварийная очистка, итог в
+        # файле состояния) отсоединяет, а не убивает процесс.
+        SESSION.leave_protected(until_exit=True)
+
+
+def run_installer() -> None:
     configure_line_editing()
     parser = argparse.ArgumentParser()
     parser.add_argument("--repo-root", required=True, type=Path)
@@ -10731,6 +10957,14 @@ def main() -> None:
     )
     parser.add_argument(
         "--summary", action="store_true", help="показать безопасную итоговую конфигурацию"
+    )
+    parser.add_argument(
+        "--attach",
+        action="store_true",
+        help=(
+            "показать идущий deploy и следить за ним до конца (Ctrl+C - перестать "
+            "следить, deploy продолжится), а если он уже закончился - его итог"
+        ),
     )
     parser.add_argument(
         "--terminal-only",
@@ -11064,6 +11298,12 @@ def main() -> None:
         help="файл с ключом восстановления для --restore-entry; без него ключ запрашивается",
     )
     args = parser.parse_args()
+    if args.attach:
+        named = deploy_detach.argument_names(sys.argv[1:])
+        if named != ["--attach"]:
+            parser.error("--attach выполняется отдельно: kalimera-deploy --attach")
+        # Обычно ./deploy запускает --attach сам, без пакетов управляющего окружения.
+        raise SystemExit(deploy_detach.main(["--attach"]))
     update_flags = [
         name
         for name, value in (
@@ -11301,6 +11541,32 @@ def main() -> None:
     switch_conflict = feature_switch_conflict(switch_flags)
     if switch_conflict:
         parser.error(switch_conflict)
+    # Режимы, которые меняют серверы, идут по одному: второй deploy, пока идёт
+    # первый (с терминалом или уже без него), отказывается и называет --attach.
+    read_only = (
+        args.summary
+        or args.maintenance_show
+        or args.cascade_reboot_status
+        or args.cascade_reboot_auto
+        or args.controller_backup_key
+    )
+    # Перезагрузка каскада, еженедельное окно и резервная копия контроллера тоже
+    # не идут одновременно с deploy, но файл состояния deploy (--attach) не трогают.
+    lock_only = args.cascade_reboot or args.cascade_weekly or args.controller_backup
+    lock_holder = (
+        "cascade-reboot" if args.cascade_reboot
+        else "cascade-weekly" if args.cascade_weekly
+        else "controller-backup"
+    )
+    deploy_busy = ""
+    if lock_only:
+        deploy_busy = SESSION.acquire(sys.argv[1:], record=False, holder=lock_holder) or ""
+        if deploy_busy and args.cascade_reboot:
+            fail(deploy_busy)
+    elif not read_only:
+        busy = SESSION.acquire(sys.argv[1:])
+        if busy:
+            fail(busy)
     if any(service_commands) and not (production / "hosts.yml").is_file():
         fail(
             "Не найден production inventory: установка не дошла до его создания. "
@@ -11327,9 +11593,20 @@ def main() -> None:
         set_auto_reboot(args.cascade_reboot_auto == "on")
         return
     if args.cascade_weekly:
-        run_cascade_weekly(repo, production, vault_password)
+        def retry_lock() -> str:
+            if SESSION.acquire(sys.argv[1:], record=False, holder=lock_holder, wait=WEEKLY_LOCK_WAIT_SECONDS):
+                return deploy_detach.holder_activity(SESSION.busy_holder)
+            return ""
+
+        busy = retry_lock if deploy_busy else False
+        run_cascade_weekly(repo, production, vault_password, deploy_busy=busy)
         return
     if args.controller_backup:
+        if deploy_busy:
+            # Копия посреди deploy могла бы взять inventory, записанный наполовину;
+            # deploy сам сохраняет копию в конце.
+            print(f"Резервная копия контроллера не сохранена: {deploy_busy}")
+            raise SystemExit(1)
         if not run_controller_backup(repo, production, vault_password):
             raise SystemExit(1)
         return
@@ -11355,6 +11632,7 @@ def main() -> None:
         if not hosts_path.is_file() or not vault_path.is_file() or not vault_password.is_file():
             fail("Не найден production inventory или внешний пароль Ansible Vault")
         start_deploy_progress(["terminal.yml"], state_root, hosts_path)
+        begin_protected_phase(production)
         ansible(repo, hosts_path, vault_password, "playbooks/terminal.yml")
         DEPLOY_FINAL.begin()
         finish_deploy_progress()
@@ -11575,6 +11853,7 @@ def main() -> None:
             state_root,
             hosts_path,
         )
+        begin_protected_phase(production)
         transition_completed = complete_ssh_transition(
             repo,
             hosts_path,
@@ -11586,12 +11865,9 @@ def main() -> None:
         if awg_package_lock.is_file() and not package_update:
             pin_resolved_awg_packages(all_vars_path, awg_package_lock)
         component_backup: dict[Path, bytes | None] = {}
-        # Обрыв SSH присылает SIGHUP, остановка - SIGTERM: без обработчика процесс
-        # завершился бы молча, не вернув inventory. Оба сигнала идут тем же путём,
-        # что Ctrl+C.
-        for interrupting in (signal.SIGHUP, signal.SIGTERM):
-            with contextlib.suppress(OSError, ValueError):
-                signal.signal(interrupting, _raise_keyboard_interrupt)
+        # Остановка (SIGTERM) идёт тем же путём, что Ctrl+C, и возвращает inventory
+        # ниже. Обрыв SSH (SIGHUP) deploy не прерывает: с begin_protected_phase он
+        # продолжается без терминала (deploy_detach).
         if package_update:
             entry_vars_path = production / "group_vars" / "entry.yml"
             exit_vars_path = production / "group_vars" / "exit.yml"
@@ -11834,8 +12110,12 @@ def main() -> None:
         DEPLOY_FINAL.stop()
         show_deployment_summary(production)
         if pending_account_passwords:
-            show_generated_account_passwords(pending_account_passwords)
-            mark_account_passwords_delivered(production)
+            # Не показанные пароли не отмечаются выданными: их покажет следующий
+            # запуск, а итог (и kalimera-deploy --attach) говорит почему.
+            if show_generated_account_passwords(pending_account_passwords):
+                mark_account_passwords_delivered(production)
+            else:
+                DEPLOY_FINAL.add(ACCOUNT_PASSWORDS_HELD)
             pending_account_passwords.clear()
         DEPLOY_FINAL.emit("deploy завершён: каскад настроен и проверен")
         return
@@ -12931,6 +13211,7 @@ def main() -> None:
     show_front_deploy_state(production)
 
     start_deploy_progress(CLEAN_INSTALL_STAGES, state_root, hosts_path)
+    begin_protected_phase(production)
     ui_step(
         "ПРЕДВАРИТЕЛЬНЫЙ АУДИТ",
         "Проверяем Ubuntu, сеть и доступ без изменения конфигурации серверов.",
@@ -13050,8 +13331,10 @@ def main() -> None:
     if not collected:
         ui_success("Все активные серверы настроены, проверены и готовы к работе.")
     show_deployment_summary(production)
-    show_generated_account_passwords(account_passwords)
-    mark_account_passwords_delivered(production)
+    if show_generated_account_passwords(account_passwords):
+        mark_account_passwords_delivered(production)
+    else:
+        DEPLOY_FINAL.add(ACCOUNT_PASSWORDS_HELD)
     account_passwords.clear()
     # Итог - последним на экране: после сводки конфигурации и паролей.
     DEPLOY_FINAL.emit("установка завершена: все активные серверы настроены, проверены и готовы к работе")

@@ -1201,6 +1201,7 @@ def command_catalogue() -> list[tuple[str, list[tuple[str, str]]]]:
             ("maintenance", "проверка обновлений и восстановление готовности DKMS", True),
             ("update-all", "обновления ОС и подготовка DKMS", True),
             ("kalimera-deploy --resume", "повторно применить текущий выпуск ко всем серверам", entry),
+            ("kalimera-deploy --attach", "ход идущего deploy и его итог, в том числе после обрыва SSH", entry),
             ("kalimera-deploy --resume --update-amneziawg", "пакеты AmneziaWG на ENTRY и EXIT, клиенты не меняются", entry),
             ("kalimera-deploy --resume --update-xray", "последний стабильный Xray на FRONT с откатом", has_front),
             ("kalimera-deploy --resume --update-sing-box", "версия sing-box этого выпуска на ENTRY и EXIT с откатом", entry),

@@ -150,10 +150,17 @@ class InstallerTests(unittest.TestCase):
         self.assertIn("for path, content in component_backup.items():", handler)
         self.assertIn("restore_file(path, content)", handler)
         self.assertIn("raise\n", handler)
-        # Обрыв SSH и остановка идут тем же путём, что Ctrl+C.
+        # Пока идут вопросы общего запуска, обрыв SSH и остановка идут тем же
+        # путём, что Ctrl+C.
         self.assertIn("for interrupting in (signal.SIGHUP, signal.SIGTERM):", source)
         with self.assertRaises(KeyboardInterrupt):
             DEPLOY._raise_keyboard_interrupt(1, None)
+        # Когда deploy меняет серверы, остановка (SIGTERM) - тоже прерывание, а
+        # обрыв SSH отсоединяет deploy: он доводит работу до конца
+        # (tests/test_deploy_detach.py).
+        main = source[source.index("def run_installer() -> None:"):]
+        self.assertIn("begin_protected_phase(production)", main)
+        self.assertNotIn("signal.signal(interrupting, _raise_keyboard_interrupt)", main)
 
     def test_wizard_checks_the_proxy_address(self) -> None:
         source = read("scripts/lib/interactive_deploy.py")
