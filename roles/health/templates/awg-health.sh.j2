@@ -596,7 +596,7 @@ ru_dot_dns_is_active() {
 {% endif %}
 
 # Журнал sing-box выключен или идёт только в /dev/null: обход отказов SOAX
-# (docs/proxy-refusals.md) читает поток журнала через clash_api на loopback, а
+# (docs/proxy-refusals.md) читает поток журнала через локальный API sing-box, а
 # на диск и в journald sing-box не пишет ничего. Любой другой output - нарушение.
 sing_box_no_logs_policy_is_active() {
     [[ ! -e /etc/sing-box/config.json ]] ||

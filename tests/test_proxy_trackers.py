@@ -37,7 +37,7 @@ DOMAIN = re.compile(r"^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9]([a-z0-9-]
 # по трафику прокси. Суффиксы CDN и сами объёмные службы.
 HEAVY_SUFFIXES = (
     "okcdn.ru", "mycdn.me", "userapi.com", "vkuser.net", "vk-cdn.net", "googlevideo.com", "ytimg.com",
-    "rutube.ru", "rustore.ru", "2gis.ru", "2gis.com", "strm.yandex.net",
+    "rtbcdn.ru", "rustore.ru", "2gis.ru", "2gis.com", "strm.yandex.net",
 )
 HEAVY_EXACT = ("mail.ru", "yandex.net")
 
@@ -114,10 +114,27 @@ class DataFileTests(unittest.TestCase):
         self.assertEqual(by_group["max"], ["oneme.ru", "max.ru"])
         for domain in ("vk.com", "ok.ru", "yandex.ru", "ozon.ru", "wildberries.ru"):
             self.assertIn(domain, by_group["apps"])
-        self.assertEqual(
-            by_group["banks"], ["sberbank.ru", "online.sberbank.ru", "tbank.ru", "tinkoff.ru", "vtb.ru", "alfabank.ru"]
-        )
-        self.assertEqual(by_group["heavy"], ["calls.okcdn.ru", "rustore.ru", "rutube.ru", "2gis.ru", "2gis.com", "mail.ru"])
+        for domain in ("rutube.ru", "dzen.ru", "beeline.ru", "mos.ru"):
+            self.assertIn(domain, by_group["apps"])
+        self.assertEqual(by_group["banks"], [
+            "tbank.ru", "tinkoff.ru", "tbank-online.com", "tinkoffpay.com", "vtb.ru", "vtb.com", "vtb24.ru",
+            "yandex-bank.net", "otpbank.ru", "mtsdengi.ru", "nspk.ru", "mirpayonline.ru", "cloudpayments.com",
+            "robokassa.com", "paymaster.pro", "facct.ru", "uxfeedback.ru",
+        ])
+        self.assertEqual(by_group["heavy"], ["calls.okcdn.ru", "2gis.ru", "2gis.com", "mail.ru"])
+
+    def test_live_soax_refusals_and_split_services_stay_out(self) -> None:
+        # Живая проверка 2026-12-07: SOAX отказывает госсегменту и части банков
+        # (код 2). Банк, которому SOAX отказывает хотя бы в одном домене (Сбер:
+        # online.sberbank.ru, Альфа: alfabank.ru), не входит в список целиком:
+        # иначе приложение видело бы два адреса в одной сессии. Госключ и ЕБС
+        # входят через ЕСИА (gosuslugi.ru напрямую) - тоже не входят.
+        domains = {domain for _group, domain in self.entries}
+        for absent in ("gosuslugi.ru", "gov.ru", "nalog.ru", "goskey.ru", "ebs.ru",
+                       "sberbank.ru", "online.sberbank.ru", "sber.ru", "sbrf.ru", "sbol.ru", "sberbank.com",
+                       "alfabank.ru", "alfa-bank.ru", "gazprombank.ru", "psbank.ru", "rshb.ru", "rustore.ru"):
+            with self.subTest(absent=absent):
+                self.assertNotIn(absent, domains)
 
     def test_no_names_on_shared_anycast_addresses(self) -> None:
         # Клиенты AmneziaWG идут через прокси по адресу из ответа DNS (ipset).
@@ -323,13 +340,13 @@ class CommandTests(unittest.TestCase):
 
     def test_more_specific_entries_of_unselected_groups_stay(self) -> None:
         # Поддомен банка в ru-domain без --banks не трогается, как и сам банк.
-        self.put("ru-domain", "api.sberbank.ru", "cdn.rutube.ru")
+        self.put("ru-domain", "api.tbank.ru", "maps.2gis.ru")
         result = self.run_command("apply")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.listed("ru-domain"), ["api.sberbank.ru", "cdn.rutube.ru"])
+        self.assertEqual(self.listed("ru-domain"), ["api.tbank.ru", "maps.2gis.ru"])
         heavy = self.run_command("apply", "--heavy")
-        self.assertIn("  cdn.rutube.ru: перенесён из ru-domain (более точная запись для rutube.ru)", heavy.stdout)
-        self.assertEqual(self.listed("ru-domain"), ["api.sberbank.ru"])
+        self.assertIn("  maps.2gis.ru: перенесён из ru-domain (более точная запись для 2gis.ru)", heavy.stdout)
+        self.assertEqual(self.listed("ru-domain"), ["api.tbank.ru"])
 
     def test_list_shows_more_specific_entries_under_their_domain(self) -> None:
         self.put("proxy-domain", "ipify.org")
@@ -368,8 +385,8 @@ class CommandTests(unittest.TestCase):
         self.assertIn("  mc.yandex.ru: добавлен", result.stdout)
         self.assertEqual(set(self.listed("proxy-domain")), {*defaults, "example.net"})
         # Группы по флагам не тронуты.
-        self.assertNotIn("sberbank.ru", self.listed("proxy-domain"))
-        self.assertNotIn("rutube.ru", self.listed("proxy-domain"))
+        self.assertNotIn("tbank.ru", self.listed("proxy-domain"))
+        self.assertNotIn("2gis.ru", self.listed("proxy-domain"))
         self.assertIn(
             f"Итог: добавлено и перенесено в proxy-domain {len(defaults) - 1}, уже были там 1, пропущено 0.",
             result.stdout,
@@ -378,14 +395,14 @@ class CommandTests(unittest.TestCase):
         self.assertNotIn("Область RU-прокси all", result.stdout)
 
     def test_entry_domain_moves_only_with_banks_and_se_domain_is_skipped(self) -> None:
-        self.put("entry-domain", "sberbank.ru", "ozon.ru")
+        self.put("entry-domain", "tbank.ru", "ozon.ru")
         self.put("se-domain", "ifconfig.me")
         result = self.run_command("apply")
         self.assertEqual(result.returncode, 0, result.stderr)
         added = [call.split()[1] for call in self.calls() if call.startswith("add ")]
         self.assertNotIn("ozon.ru", added)
         self.assertNotIn("ifconfig.me", added)
-        self.assertEqual(self.listed("entry-domain"), ["sberbank.ru", "ozon.ru"])
+        self.assertEqual(self.listed("entry-domain"), ["tbank.ru", "ozon.ru"])
         self.assertEqual(self.listed("se-domain"), ["ifconfig.me"])
         self.assertIn(
             "  пропущен ozon.ru: в entry-domain, прямой выход с ENTRY. "
@@ -402,9 +419,9 @@ class CommandTests(unittest.TestCase):
         banks = self.run_command("apply", "--banks")
         self.assertEqual(banks.returncode, 0, banks.stderr)
         self.assertEqual(self.listed("entry-domain"), [])
-        self.assertIn("  sberbank.ru: перенесён из entry-domain", banks.stdout)
+        self.assertIn("  tbank.ru: перенесён из entry-domain", banks.stdout)
         self.assertIn("  ozon.ru: перенесён из entry-domain", banks.stdout)
-        self.assertIn("online.sberbank.ru", self.listed("proxy-domain"))
+        self.assertIn("tinkoff.ru", self.listed("proxy-domain"))
         self.assertEqual(self.listed("se-domain"), ["ifconfig.me"])
         self.assertRegex(banks.stdout, r"пропущено 1\.")
         self.assertEqual(self.calls().count("sync"), 1)
@@ -449,23 +466,23 @@ class CommandTests(unittest.TestCase):
             return [line for line in text.splitlines() if line.startswith("  ")]
 
         self.assertEqual(plan(dry.stdout), plan(real.stdout))
-        self.assertIn("rutube.ru", self.listed("proxy-domain"))
+        self.assertIn("2gis.ru", self.listed("proxy-domain"))
 
     def test_remove_takes_out_only_domains_of_the_list(self) -> None:
-        self.put("proxy-domain", "2ip.ru", "vk.com", "example.net", "rutube.ru")
+        self.put("proxy-domain", "2ip.ru", "vk.com", "example.net", "2gis.ru")
         self.put("ru-domain", "yandex.ru")
         result = self.run_command("remove")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.calls(), ["del 2ip.ru --defer", "del vk.com --defer", "sync"])
         # Домены вне списка и группы без флага остаются; другие списки не тронуты.
-        self.assertEqual(self.listed("proxy-domain"), ["example.net", "rutube.ru"])
+        self.assertEqual(self.listed("proxy-domain"), ["example.net", "2gis.ru"])
         self.assertEqual(self.listed("ru-domain"), ["yandex.ru"])
         self.assertIn(f"Итог: убрано из proxy-domain 2, не было там {len(self.defaults()) - 2}.", result.stdout)
         self.assertIn("ru-domain add ДОМЕН", result.stdout)
         heavy = self.run_command("remove", "--heavy", "--dry-run")
         self.assertEqual(heavy.returncode, 0, heavy.stderr)
-        self.assertIn("  rutube.ru: убран из proxy-domain", heavy.stdout)
-        self.assertEqual(self.listed("proxy-domain"), ["example.net", "rutube.ru"])
+        self.assertIn("  2gis.ru: убран из proxy-domain", heavy.stdout)
+        self.assertEqual(self.listed("proxy-domain"), ["example.net", "2gis.ru"])
         self.run_command("remove", "--heavy")
         self.assertEqual(self.listed("proxy-domain"), ["example.net"])
 
@@ -473,14 +490,14 @@ class CommandTests(unittest.TestCase):
         # Профиль политики ставит банки в entry-domain. После apply --banks и
         # remove --banks банк не стоит ни в одном списке и теряет прямой выход с
         # ENTRY: подсказка называет entry-domain add, а не только ru-domain add.
-        self.put("entry-domain", "sberbank.ru", "online.sberbank.ru")
+        self.put("entry-domain", "tbank.ru", "vtb.ru")
         self.assertEqual(self.run_command("apply", "--banks").returncode, 0)
         self.assertEqual(self.listed("entry-domain"), [])
         result = self.run_command("remove", "--banks")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("ru-domain add ДОМЕН", result.stdout)
         self.assertIn("банки обычно стоят в entry-domain", result.stdout)
-        for bank in ("sberbank.ru", "online.sberbank.ru", "tbank.ru", "tinkoff.ru", "vtb.ru", "alfabank.ru"):
+        for bank in [domain for group, domain in parse(DATA.read_text(encoding="utf-8")) if group == "banks"]:
             self.assertIn(f"\n  entry-domain add {bank}\n", result.stdout)
         # Без банков подсказки про entry-domain нет.
         self.run_command("apply")
@@ -537,7 +554,7 @@ class CommandTests(unittest.TestCase):
     def test_list_shows_group_and_place_of_every_domain(self) -> None:
         self.put("proxy-domain", "2ip.ru")
         self.put("ru-domain", "yandex.ru")
-        self.put("entry-domain", "sberbank.ru")
+        self.put("entry-domain", "vtb.ru")
         self.put("se-domain", "mail.ru")
         before = self.state()
         for arguments in ((), ("list",)):
@@ -552,7 +569,7 @@ class CommandTests(unittest.TestCase):
             self.assertEqual(rows["2ip.ru"], ["ip-check", "proxy-domain"])
             self.assertEqual(rows["yandex.ru"], ["apps", "ru-domain"])
             self.assertEqual(rows["mc.yandex.ru"], ["telemetry", "ru-domain через yandex.ru"])
-            self.assertEqual(rows["online.sberbank.ru"], ["banks", "entry-domain через sberbank.ru"])
+            self.assertEqual(rows["vtb.ru"], ["banks", "entry-domain"])
             self.assertEqual(rows["ip.mail.ru"], ["ip-check", "se-domain через mail.ru"])
             self.assertEqual(rows["ifconfig.me"], ["ip-check", "нет ни в одном списке"])
             total = len(parse(DATA.read_text(encoding="utf-8")))

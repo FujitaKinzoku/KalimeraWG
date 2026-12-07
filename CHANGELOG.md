@@ -150,11 +150,18 @@ RU-прокси SOAX (`docs/soax-auto.md`, `docs/soax-package.md`,
   говорит, записан ли он), `--no-check` пропускает проверку. Новая
   `proxy-trackers check [--banks] [--heavy]` показывает проверку без изменений и
   предупреждает об общих адресах с объёмными службами.
-- Список трекеров: gosuslugi.ru убран из группы apps (SOAX отказывает ему по
-  правилам); в telemetry добавлены счётчики и рекламные системы Яндекса и VK
+- Список трекеров собран заново по живой проверке через SOAX: gosuslugi.ru
+  убран из группы apps (SOAX отказывает ему по правилам); в apps добавлены
+  экосистема VK (Дзен, мессенджеры, мини-приложения), Rutube (из heavy: видео
+  идёт с отдельного rtbcdn.ru), операторы связи и портал Москвы; banks - только
+  банки и платёжные сервисы, которые SOAX пропускает целиком (Сбер и Альфа-Банк
+  убраны: SOAX отказывает online.sberbank.ru и alfabank.ru, и приложение видело
+  бы два адреса); RuStore убран из heavy; в telemetry добавлены Huawei HMS
+  (dbankcloud.ru), счётчики и рекламные системы Яндекса и VK
   (metrika.yandex.net, mc.yandex.net, clck.yandex.net, report.ap.yandex-net.ru,
-  yandex-metrica.ru, yandexmetrica.com, webvisor.com, webvisor.org, admetrica.ru,
-  adfox.ru, yandexadexchange.net, vk-analytics.ru, mradx.net, vk-portal.net).
+  yandex-metrica.ru, yandexmetrica.com, webvisor.com, webvisor.org,
+  admetrica.ru, adfox.ru, yandexadexchange.net, vk-analytics.ru, mradx.net,
+  vk-portal.net).
 
 Deploy и обрыв SSH (`docs/interactive-deploy.md`):
 
