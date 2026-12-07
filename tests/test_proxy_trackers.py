@@ -128,9 +128,11 @@ class DataFileTests(unittest.TestCase):
         # (код 2). Банк, которому SOAX отказывает хотя бы в одном домене (Сбер:
         # online.sberbank.ru, Альфа: alfabank.ru), не входит в список целиком:
         # иначе приложение видело бы два адреса в одной сессии. Госключ и ЕБС
-        # входят через ЕСИА (gosuslugi.ru напрямую) - тоже не входят.
+        # SOAX пропускает: владелец ведёт их через прокси (группа apps).
         domains = {domain for _group, domain in self.entries}
-        for absent in ("gosuslugi.ru", "gov.ru", "nalog.ru", "goskey.ru", "ebs.ru",
+        by_group = {domain: group for group, domain in self.entries}
+        self.assertEqual((by_group.get("goskey.ru"), by_group.get("ebs.ru")), ("apps", "apps"))
+        for absent in ("gosuslugi.ru", "gov.ru", "nalog.ru",
                        "sberbank.ru", "online.sberbank.ru", "sber.ru", "sbrf.ru", "sbol.ru", "sberbank.com",
                        "alfabank.ru", "alfa-bank.ru", "gazprombank.ru", "psbank.ru", "rshb.ru", "rustore.ru"):
             with self.subTest(absent=absent):
