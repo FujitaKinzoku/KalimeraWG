@@ -1,0 +1,53 @@
+[Unit]
+Description=KalimeraWG: сайты, которым RU-прокси отказывает, идут напрямую с ENTRY
+After=network-online.target {{ sing_box_service_name }}
+Wants=network-online.target
+{% if runtime_secrets_enabled | default(false) | bool %}
+# Сохранённый список лежит в защищённом хранилище (/etc/awg): до его открытия
+# служба не запускается. Иначе restore прочитал бы пустой список, а первая же
+# новая запись заменила бы им сохранённую копию.
+Requires={{ runtime_secrets_service_name | default('kalimera-secrets-unlock.service') }}
+After={{ runtime_secrets_service_name | default('kalimera-secrets-unlock.service') }}
+{% endif %}
+ConditionPathExists={{ entry_proxy_refusals_config_dir }}/config.json
+
+[Service]
+Type=simple
+# rule-set из сохранённого списка до запуска службы (то же делает sing-box
+# перед своим запуском). «+» - с правами root вне ограничений ниже.
+ExecStartPre=+{{ entry_proxy_refusals_script_path }} restore
+ExecStart={{ entry_proxy_refusals_script_path }} run
+# Ключ clash_api и вход sing-box в SOAX доступны только root: служба идёт от
+# root, но без привилегий (пустой набор capabilities). Пишет она только в свой
+# каталог в /run. Сеть нужна: проверки идут к шлюзу SOAX и, для сравнения,
+# напрямую к проверяемым сайтам.
+User=root
+Group=root
+Restart=always
+RestartSec=5
+UMask=0077
+CapabilityBoundingSet=
+AmbientCapabilities=
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectHome=true
+ProtectSystem=strict
+ReadWritePaths={{ entry_proxy_refusals_state_dir }}
+ProtectClock=true
+ProtectControlGroups=true
+ProtectHostname=true
+ProtectKernelLogs=true
+ProtectKernelModules=true
+ProtectKernelTunables=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+MemoryMax=128M
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,10 @@
+[Unit]
+Description=KalimeraWG: копия списка отказов RU-прокси в каталоге runtime-секретов
+ConditionPathExists={{ entry_proxy_refusals_config_dir }}/config.json
+
+[Service]
+Type=oneshot
+# Без ограничений: служба пишет каталог runtime-секретов (/etc/awg) и
+# запечатывает пакет, как команды управления списками.
+ExecStart={{ entry_proxy_refusals_script_path }} persist
+TimeoutStartSec=360

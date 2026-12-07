@@ -21,6 +21,14 @@
 # Поддомен домена из списка в ru-domain, entry-domain или se-domain действует
 # вместо правила самого домена: dnsmasq выбирает самое длинное совпадение имени.
 # Такие записи команда находит и переносит по тем же правилам, что и домены.
+#
+# SOAX по своим правилам отказывает части назначений: по документации SOAX это
+# финансовые сервисы, государственные зоны и другие категории (ответ шлюза 403
+# DESTINATION_BLOCKED, по SOCKS5 - код 2 «запрещено правилами»). Смена адреса
+# выхода не помогает. proxy-trackers apply проверяет каждый домен через прокси
+# (сам домен и www.) и не переносит те, которым SOAX отказывает; proxy-trackers
+# check показывает проверку без изменений. Если SOAX откажет сайту позже, сайт
+# сам пойдёт напрямую с ENTRY: ru-proxy refused.
 
 [ip-check]
 # Проверки внешнего адреса. Российские адреса проверяет MAX (Habr, статья 1006666;
@@ -63,6 +71,25 @@ tracker-api.my.com
 apptracer.ru
 tns-counter.ru
 top-fwz1.mail.ru
+# Яндекс Метрика и Вебвизор, отчёты AppMetrica, счётчик кликов, рекламные
+# системы Яндекса (ADFOX, рекламная биржа) и их счётчики.
+metrika.yandex.net
+mc.yandex.net
+clck.yandex.net
+report.ap.yandex-net.ru
+yandex-metrica.ru
+yandexmetrica.com
+webvisor.com
+webvisor.org
+admetrica.ru
+adfox.ru
+yandexadexchange.net
+# Счётчики и реклама VK: аналитика, рекламная сеть VK (myTarget), портал VK.
+vk-analytics.ru
+# r.mradx.net отдаёт и картинки, и видео рекламы VK: трафик заметнее
+# счётчиков, смотрите ru-proxy traffic.
+mradx.net
+vk-portal.net
 
 [max]
 # Мессенджер MAX (Habr, статья 1006666).
@@ -70,8 +97,11 @@ oneme.ru
 max.ru
 
 [apps]
-# Приложения, которые определяют VPN, по отчёту RKS Global (апрель 2026), и
-# Госуслуги: они видят адрес вместе с личностью пользователя.
+# Приложения, которые определяют VPN, по отчёту RKS Global (апрель 2026).
+# gosuslugi.ru здесь нет: SOAX отказывает ему по своим правилам. Живая проверка
+# 2026-12-07: www.gosuslugi.ru и esia.gosuslugi.ru через вход sing-box в SOAX -
+# SOCKS5 код 2 «запрещено правилами» за 0.2 с; через прокси приложение Госуслуг
+# предупреждало о VPN и не работало, напрямую с ENTRY работает.
 vk.com
 vk.ru
 vkvideo.ru
@@ -87,12 +117,13 @@ avito.ru
 megamarket.ru
 samokat.ru
 mts.ru
-gosuslugi.ru
 
 [banks]
 # Банки: только с флагом --banks. Обычно они стоят в entry-domain, на прямом
 # выходе с ENTRY (так их ставит профиль политики). Домен из entry-domain команда
 # переносит в proxy-domain только с флагом --banks.
+# SOAX по умолчанию отказывает финансовым сервисам: apply --banks проверяет
+# каждый банк и отказанные не переносит.
 sberbank.ru
 online.sberbank.ru
 tbank.ru

@@ -79,6 +79,8 @@ CONFIG = {
     "reverse_probe": {{ 'True' if (exit_reverse_probe_enabled | default(false) | bool) else 'False' }},
     # Автонастройка SOAX работает только вместе с RU-прокси: роль entry_soax_auto.
     "soax_auto": {{ 'True' if ((entry_soax_auto_enabled | default(false) | bool) and (entry_ru_proxy_enabled | default(false) | bool)) else 'False' }},
+    # Обход отказов SOAX действует с RU-прокси, пока не выключен (роль sing_box).
+    "proxy_refusal_fallback": {{ 'True' if ((entry_proxy_refusal_fallback_enabled | default(true) | bool) and (entry_ru_proxy_enabled | default(false) | bool)) else 'False' }},
     # Баланс аккаунта SOAX: строка «Баланс SOAX» на ENTRY (soax-auto balance --report).
     "soax_balance": {{ 'True' if ((entry_soax_auto_enabled | default(false) | bool) and (entry_ru_proxy_enabled | default(false) | bool) and (entry_soax_auto_balance_enabled | default(true) | bool)) else 'False' }},
     # Состояние необязательных компонентов по inventory: раздел «КОМПОНЕНТЫ».
@@ -938,6 +940,7 @@ COMPONENTS: tuple[tuple[str, str, str, str, str, tuple[str, ...], bool], ...] = 
     ("exit-warp", "Выход через Cloudflare WARP", "m", "exit_warp", "", ("entry", "exit"), True),
     ("ru-proxy", "Российский SOCKS5-прокси", "m", "proxy_configured", "", ("entry",), True),
     ("soax-auto", "Автонастройка SOAX", "f", "soax_auto", "proxy", ("entry",), True),
+    ("proxy-refusal-fallback", "Обход отказов SOAX", "m", "proxy_refusal_fallback", "proxy", ("entry",), True),
     ("telegram", "Уведомления в Telegram", "p", "telegram", "", ("entry", "exit", "front"), True),
     ("front", "Резервный вход VLESS через FRONT", "m", "front_present", "", ("entry",), False),
     ("front-site", "Сайт в корне FRONT", "m", "front_site", "front", ("entry", "front"), True),
@@ -1180,11 +1183,15 @@ def command_catalogue() -> list[tuple[str, list[tuple[str, str]]]]:
         ("RU-ПРОКСИ И МАРШРУТИЗАЦИЯ", [
             ("ru-proxy status|on|off", "состояние и переключение SOCKS5/fail-open", proxy),
             ("ru-proxy traffic [--hosts] [--top N]", "трафик через RU-прокси по доменам с запуска сборщика", proxy),
+            ("ru-proxy refused", "сайты, которым SOAX отказывает: идут напрямую с ENTRY", proxy and CONFIG["proxy_refusal_fallback"]),
+            ("ru-proxy refused check ДОМЕН", "проверить сайт через SOAX и напрямую", proxy and CONFIG["proxy_refusal_fallback"]),
+            ("ru-proxy refused forget|keep-proxy ДОМЕН", "убрать из списка; keep-proxy - всегда через прокси", proxy and CONFIG["proxy_refusal_fallback"]),
             ("ru-proxy-set", "замена SOCKS5 с проверкой и автоматическим откатом", proxy),
             ("ru-direct-ports list", "TCP-порты RU, обходящие SOCKS5", proxy),
             ("proxy-domain list|add|delete", "домены, которые идут через RU-прокси", proxy),
             ("proxy-address list|add|delete", "адреса и сети, которые идут через RU-прокси", proxy),
             ("proxy-trackers list", "домены трекеров и проверок адреса и в каком они списке", proxy),
+            ("proxy-trackers check [--banks] [--heavy]", "проверить их через SOAX без изменений", proxy and CONFIG["proxy_refusal_fallback"]),
             ("proxy-trackers apply [--banks] [--heavy]", "направить их через RU-прокси; с --dry-run только показать", proxy),
             ("proxy-trackers remove [--banks] [--heavy]", "убрать домены этого списка из proxy-domain", proxy),
         ]),
@@ -1223,6 +1230,7 @@ def command_catalogue() -> list[tuple[str, list[tuple[str, str]]]]:
             ("--enable-exit-warp | --disable-…", "выход EXIT в интернет через Cloudflare WARP", entry),
             ("--enable-ru-proxy | --disable-…", "российский SOCKS5-прокси", entry),
             ("--enable-soax-auto | --disable-…", "автонастройка SOAX: город и оператор с запасными уровнями", proxy),
+            ("--enable-proxy-refusal-fallback | --disable-…", "обход отказов SOAX: такие сайты напрямую с ENTRY", proxy),
             ("--enable-telegram | --disable-…", "уведомления и сводка в Telegram", entry),
             ("ФЛАГ ФЛАГ ...", "флаги --enable-… и --disable-… можно указывать по нескольку в одном запуске", entry),
             ("kalimera", "что включено сейчас: раздел «КОМПОНЕНТЫ» сводного экрана, названия те же", entry),

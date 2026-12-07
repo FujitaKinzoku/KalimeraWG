@@ -1,0 +1,33 @@
+{#
+  Настройки службы обхода отказов SOAX. Секретов здесь нет: ключ clash_api и
+  вход sing-box в SOAX служба читает из файлов только для root. never_learn -
+  проверочные адреса сторожа RU-прокси и SOAX: если бы такой адрес пошёл
+  напрямую, сторож считал бы неисправный прокси исправным.
+#}
+{% set refusals_probe_hosts = ([entry_ru_proxy_probe_url | default('https://api.ipify.org')] + (entry_ru_proxy_probe_fallback_urls | default([])))
+     | map('regex_replace', '^[a-z]+://([^/:]+).*$', '\\1') | list %}
+{{ {
+  'api': sing_box_clash_api_listen ~ ':' ~ (sing_box_clash_api_port | string),
+  'secret_path': sing_box_clash_api_secret_path,
+  'singbox_config': sing_box_config_path,
+  'outbound': 'ru-socks',
+  'direct_outbound': 'ru-refused-direct',
+  'state_dir': entry_proxy_refusals_state_dir,
+  'rule_set': entry_proxy_refusals_rule_set_path,
+  'list_path': entry_proxy_refusals_list_path,
+  'policy_dir': awg_domain_policy_dir | default('/etc/awg/domain-policy'),
+  'disabled_flag': entry_ru_proxy_disabled_flag | default('/run/awg-ru-proxy.disabled'),
+  'manual_off_flag': entry_ru_proxy_manual_disabled_flag,
+  'watch_dir': entry_ru_proxy_watch_state_dir | default('/run/awg-ru-proxy-watch'),
+  'sing_box_binary': '/usr/bin/sing-box',
+  'never_learn': (refusals_probe_hosts + ['checker.soax.com', entry_soax_auto_proxy_server | default('proxy.soax.com')]) | unique | list,
+  'recheck_hours': entry_proxy_refusals_recheck_hours | int,
+  'idle_days': entry_proxy_refusals_idle_days | int,
+  'max_entries': entry_proxy_refusals_max_entries | int,
+  'learn_limit': entry_proxy_refusals_learn_limit | int,
+  'control_host': 'checker.soax.com',
+  'service': entry_proxy_refusals_service_name,
+  'seal': runtime_secrets_enabled | default(false) | bool,
+  'seal_pending': '/run/kalimera-lists.seal-pending',
+  'secretctl': runtime_secrets_ctl_path | default('/usr/local/sbin/kalimera-secretctl')
+} | to_nice_json(ensure_ascii=False) }}

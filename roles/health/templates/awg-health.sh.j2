@@ -296,6 +296,10 @@ health_hint() {
         'программа и настройки автонастройки SOAX установлены')
             hint='kalimera-deploy --resume установит программу и настройки заново' ;;
 {% endif %}
+{% if (awg_node_role | default('')) == 'entry' and (entry_ru_proxy_enabled | default(false) | bool) and (entry_proxy_refusal_fallback_enabled | default(true) | bool) %}
+        'служба обхода отказов SOAX')
+            hint='sudo systemctl restart {{ entry_proxy_refusals_service_name | default("kalimera-proxy-refusals.service") }}; если не помогло - kalimera-deploy --resume' ;;
+{% endif %}
         *'завершилась с ошибкой'*)
             hint='служба видна в sudo systemctl --failed; причина: sudo journalctl -u ИМЯ -b --no-pager; затем на ENTRY: kalimera-deploy --resume' ;;
         *networkd*)
@@ -1209,6 +1213,18 @@ soax_auto_files_present() {
 }
 check 'таймер автонастройки SOAX' soax_auto_timer_ready
 check 'программа и настройки автонастройки SOAX установлены' soax_auto_files_present
+{% endif %}
+{% if (entry_ru_proxy_enabled | default(false) | bool) and (entry_proxy_refusal_fallback_enabled | default(true) | bool) %}
+# Обход отказов SOAX (docs/proxy-refusals.md): здесь проверяется только, что
+# служба работает и программа на месте. Отказывает ли SOAX каким-то сайтам,
+# от сервера не зависит: это показывают ru-proxy refused и cascade-check.
+# Служба трафика не несёт; если она остановлена, сайты, которым SOAX
+# отказывает, снова идут в прокси и не открываются.
+proxy_refusals_ready() {
+    [[ -x {{ entry_proxy_refusals_script_path | default('/usr/local/sbin/kalimera-proxy-refusals') | quote }} ]] &&
+        systemctl is-active --quiet {{ entry_proxy_refusals_service_name | default('kalimera-proxy-refusals.service') | quote }}
+}
+check 'служба обхода отказов SOAX' proxy_refusals_ready
 {% endif %}
 {% if reality_fallback_enabled | default(false) | bool %}
 check 'rule-set REALITY для ru-domain/se-domain корректен' jq -e . {{ reality_fallback_ru_rule_set_path | quote }}

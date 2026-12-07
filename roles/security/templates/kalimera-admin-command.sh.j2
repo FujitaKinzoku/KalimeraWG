@@ -68,17 +68,26 @@ case "$command_name" in
         exec "$executable" "$@"
         ;;
     proxy-trackers)
-        # Флаги только из трёх, каждый не больше одного раза: так шлюз пропускает
-        # ровно те формы, которые разбирает сама команда.
+        # Флаги только известные команде, каждый не больше одного раза: так шлюз
+        # пропускает ровно те формы, которые разбирает сама команда.
         trackers_allowed=0
         if [[ $# -eq 0 ]] || [[ $# -eq 1 && ( $1 == list || $1 == --help ) ]]; then
             trackers_allowed=1
-        elif [[ $1 == apply || $1 == remove ]]; then
+        elif [[ $1 == apply || $1 == remove || $1 == check ]]; then
             trackers_allowed=1
             trackers_seen=' '
+            case "$1" in
+                apply) trackers_flags=' --banks --heavy --dry-run --no-check ' ;;
+                remove) trackers_flags=' --banks --heavy --dry-run ' ;;
+                *) trackers_flags=' --banks --heavy ' ;;
+            esac
             for argument in "${@:2}"; do
+                if [[ "$trackers_flags" != *" $argument "* ]]; then
+                    trackers_allowed=0
+                    break
+                fi
                 case "$argument" in
-                    --banks|--heavy|--dry-run)
+                    --banks|--heavy|--dry-run|--no-check)
                         if [[ "$trackers_seen" == *" $argument "* ]]; then
                             trackers_allowed=0
                             break
@@ -99,7 +108,7 @@ case "$command_name" in
             fi
             exec "$executable" "$@"
         fi
-        echo 'Разрешено: proxy-trackers list, proxy-trackers apply|remove [--banks] [--heavy] [--dry-run]' >&2
+        echo 'Разрешено: proxy-trackers list, proxy-trackers check [--banks] [--heavy], proxy-trackers apply [--banks] [--heavy] [--dry-run] [--no-check], proxy-trackers remove [--banks] [--heavy] [--dry-run]' >&2
         exit 2
         ;;
     soax-auto)
@@ -171,7 +180,7 @@ case "$command_name" in
             # свой сервер.
             '--resume --replace-front'|'--resume --enable-standby-exit'|'--resume --replace-exit')
                 password_only "kalimera-deploy $*" ;;
-            '--resume'|'--resume --update-components'|'--resume --update-amneziawg'|'--resume --update-xray'|'--resume --update-sing-box'|'--resume --rotate-front-disguise'|'--resume --commit-front-replacement'|'--resume --rollback-front-replacement'|'--resume --enable-ru-proxy'|'--resume --disable-ru-proxy'|'--resume --enable-telegram'|'--resume --disable-telegram'|'--resume --disable-standby-exit'|'--resume --enable-dns-via-exit'|'--resume --disable-dns-via-exit'|'--resume --enable-fallback-transport'|'--resume --disable-fallback-transport'|'--resume --enable-loss-switch'|'--resume --disable-loss-switch'|'--resume --enable-cold-standby'|'--resume --disable-cold-standby'|'--resume --enable-front-site'|'--resume --disable-front-site'|'--resume --enable-size-masking'|'--resume --disable-size-masking'|'--resume --enable-dns-signature'|'--resume --disable-dns-signature'|'--resume --enable-exit-warp'|'--resume --disable-exit-warp'|'--resume --enable-reverse-probe'|'--resume --disable-reverse-probe'|'--resume --enable-soax-auto'|'--resume --disable-soax-auto'|'--summary'|'--terminal-only') ;;
+            '--resume'|'--resume --update-components'|'--resume --update-amneziawg'|'--resume --update-xray'|'--resume --update-sing-box'|'--resume --rotate-front-disguise'|'--resume --commit-front-replacement'|'--resume --rollback-front-replacement'|'--resume --enable-ru-proxy'|'--resume --disable-ru-proxy'|'--resume --enable-telegram'|'--resume --disable-telegram'|'--resume --disable-standby-exit'|'--resume --enable-dns-via-exit'|'--resume --disable-dns-via-exit'|'--resume --enable-fallback-transport'|'--resume --disable-fallback-transport'|'--resume --enable-loss-switch'|'--resume --disable-loss-switch'|'--resume --enable-cold-standby'|'--resume --disable-cold-standby'|'--resume --enable-front-site'|'--resume --disable-front-site'|'--resume --enable-size-masking'|'--resume --disable-size-masking'|'--resume --enable-dns-signature'|'--resume --disable-dns-signature'|'--resume --enable-exit-warp'|'--resume --disable-exit-warp'|'--resume --enable-reverse-probe'|'--resume --disable-reverse-probe'|'--resume --enable-soax-auto'|'--resume --disable-soax-auto'|'--resume --enable-proxy-refusal-fallback'|'--resume --disable-proxy-refusal-fallback'|'--summary'|'--terminal-only') ;;
             # Только чтение: состояние идущего или последнего deploy, его ход и итог.
             '--attach') ;;
             *)
@@ -180,13 +189,13 @@ case "$command_name" in
                 # компонентов, операции FRONT и --replace-exit в такой запуск не входят.
                 # Если среди команд есть та, что одна требует пароль sudo, его требует
                 # и весь запуск. Сочетаются ли команды между собой, проверяет установщик.
-                deploy_allowed='Разрешено: kalimera-deploy --resume, обновления компонентов, операции FRONT, --enable-ru-proxy, --disable-ru-proxy, --enable-telegram, --disable-telegram, --enable-standby-exit, --disable-standby-exit, --replace-exit, --enable-dns-via-exit, --disable-dns-via-exit, --enable-fallback-transport, --disable-fallback-transport, --enable-loss-switch, --disable-loss-switch, --enable-cold-standby, --disable-cold-standby, --enable-front-site, --disable-front-site, --enable-size-masking, --disable-size-masking, --enable-dns-signature, --disable-dns-signature, --enable-exit-warp, --disable-exit-warp, --enable-reverse-probe, --disable-reverse-probe, --enable-soax-auto, --disable-soax-auto, --summary, --terminal-only или --attach. Команды --enable-... и --disable-... можно указывать вместе, например: kalimera-deploy --resume --enable-exit-warp --enable-reverse-probe'
+                deploy_allowed='Разрешено: kalimera-deploy --resume, обновления компонентов, операции FRONT, --enable-ru-proxy, --disable-ru-proxy, --enable-telegram, --disable-telegram, --enable-standby-exit, --disable-standby-exit, --replace-exit, --enable-dns-via-exit, --disable-dns-via-exit, --enable-fallback-transport, --disable-fallback-transport, --enable-loss-switch, --disable-loss-switch, --enable-cold-standby, --disable-cold-standby, --enable-front-site, --disable-front-site, --enable-size-masking, --disable-size-masking, --enable-dns-signature, --disable-dns-signature, --enable-exit-warp, --disable-exit-warp, --enable-reverse-probe, --disable-reverse-probe, --enable-soax-auto, --disable-soax-auto, --enable-proxy-refusal-fallback, --disable-proxy-refusal-fallback, --summary, --terminal-only или --attach. Команды --enable-... и --disable-... можно указывать вместе, например: kalimera-deploy --resume --enable-exit-warp --enable-reverse-probe'
                 [[ $# -ge 3 && $1 == '--resume' ]] || { echo "$deploy_allowed" >&2; exit 2; }
                 deploy_needs_password=0
                 for deploy_flag in "${@:2}"; do
                     case "$deploy_flag" in
                         --enable-standby-exit) deploy_needs_password=1 ;;
-                        --disable-standby-exit|--enable-ru-proxy|--disable-ru-proxy|--enable-telegram|--disable-telegram|--enable-dns-via-exit|--disable-dns-via-exit|--enable-fallback-transport|--disable-fallback-transport|--enable-loss-switch|--disable-loss-switch|--enable-cold-standby|--disable-cold-standby|--enable-front-site|--disable-front-site|--enable-size-masking|--disable-size-masking|--enable-dns-signature|--disable-dns-signature|--enable-exit-warp|--disable-exit-warp|--enable-reverse-probe|--disable-reverse-probe|--enable-soax-auto|--disable-soax-auto) ;;
+                        --disable-standby-exit|--enable-ru-proxy|--disable-ru-proxy|--enable-telegram|--disable-telegram|--enable-dns-via-exit|--disable-dns-via-exit|--enable-fallback-transport|--disable-fallback-transport|--enable-loss-switch|--disable-loss-switch|--enable-cold-standby|--disable-cold-standby|--enable-front-site|--disable-front-site|--enable-size-masking|--disable-size-masking|--enable-dns-signature|--disable-dns-signature|--enable-exit-warp|--disable-exit-warp|--enable-reverse-probe|--disable-reverse-probe|--enable-soax-auto|--disable-soax-auto|--enable-proxy-refusal-fallback|--disable-proxy-refusal-fallback) ;;
                         *) echo "$deploy_allowed" >&2; exit 2 ;;
                     esac
                 done

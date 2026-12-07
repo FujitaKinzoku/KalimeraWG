@@ -112,7 +112,7 @@ class DataFileTests(unittest.TestCase):
         for domain in ("startup.mobile.yandex.net", "mc.yandex.ru", "tracker-api.my.com", "tns-counter.ru"):
             self.assertIn(domain, by_group["telemetry"])
         self.assertEqual(by_group["max"], ["oneme.ru", "max.ru"])
-        for domain in ("vk.com", "ok.ru", "yandex.ru", "ozon.ru", "wildberries.ru", "gosuslugi.ru"):
+        for domain in ("vk.com", "ok.ru", "yandex.ru", "ozon.ru", "wildberries.ru"):
             self.assertIn(domain, by_group["apps"])
         self.assertEqual(
             by_group["banks"], ["sberbank.ru", "online.sberbank.ru", "tbank.ru", "tinkoff.ru", "vtb.ru", "alfabank.ru"]
@@ -378,18 +378,18 @@ class CommandTests(unittest.TestCase):
         self.assertNotIn("Область RU-прокси all", result.stdout)
 
     def test_entry_domain_moves_only_with_banks_and_se_domain_is_skipped(self) -> None:
-        self.put("entry-domain", "sberbank.ru", "gosuslugi.ru")
+        self.put("entry-domain", "sberbank.ru", "ozon.ru")
         self.put("se-domain", "ifconfig.me")
         result = self.run_command("apply")
         self.assertEqual(result.returncode, 0, result.stderr)
         added = [call.split()[1] for call in self.calls() if call.startswith("add ")]
-        self.assertNotIn("gosuslugi.ru", added)
+        self.assertNotIn("ozon.ru", added)
         self.assertNotIn("ifconfig.me", added)
-        self.assertEqual(self.listed("entry-domain"), ["sberbank.ru", "gosuslugi.ru"])
+        self.assertEqual(self.listed("entry-domain"), ["sberbank.ru", "ozon.ru"])
         self.assertEqual(self.listed("se-domain"), ["ifconfig.me"])
         self.assertIn(
-            "  пропущен gosuslugi.ru: в entry-domain, прямой выход с ENTRY. "
-            "Перенести: proxy-domain add gosuslugi.ru или proxy-trackers apply --banks",
+            "  пропущен ozon.ru: в entry-domain, прямой выход с ENTRY. "
+            "Перенести: proxy-domain add ozon.ru или proxy-trackers apply --banks",
             result.stdout,
         )
         self.assertIn(
@@ -403,7 +403,7 @@ class CommandTests(unittest.TestCase):
         self.assertEqual(banks.returncode, 0, banks.stderr)
         self.assertEqual(self.listed("entry-domain"), [])
         self.assertIn("  sberbank.ru: перенесён из entry-domain", banks.stdout)
-        self.assertIn("  gosuslugi.ru: перенесён из entry-domain", banks.stdout)
+        self.assertIn("  ozon.ru: перенесён из entry-domain", banks.stdout)
         self.assertIn("online.sberbank.ru", self.listed("proxy-domain"))
         self.assertEqual(self.listed("se-domain"), ["ifconfig.me"])
         self.assertRegex(banks.stdout, r"пропущено 1\.")

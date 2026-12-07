@@ -1635,7 +1635,7 @@ class ReportTests(unittest.TestCase):
         self.assertIn('WARN) add WARN "$label" "$value" "$hint" ;;', body)
         self.assertIn('OK|INFO) add OK "$label" "$value" "$hint" ;;', body)
         self.assertNotIn("FAIL", body, "деньги - замечание, а не отказ каскада")
-        self.assertIn("            check_ru_proxy\n            check_soax_balance\n", text)
+        self.assertIn("            check_ru_proxy\n            check_proxy_refusals\n            check_soax_balance\n", text)
 
     def test_command_is_empty_when_the_balance_is_off(self) -> None:
         line = next(item for item in REPORT.read_text(encoding="utf-8").splitlines()

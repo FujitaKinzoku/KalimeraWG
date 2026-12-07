@@ -1032,7 +1032,8 @@ class RuProxyTrafficTests(unittest.TestCase):
     def test_usage_names_the_new_subcommand(self) -> None:
         script = self.script()
         result = self.run_script(script, "--help")
-        self.assertEqual(result.stdout.strip(), "Использование: ru-proxy {on|off|status|traffic [--hosts] [--top N]}")
+        self.assertEqual(result.stdout.strip(), "Использование: ru-proxy {on|off|status|traffic [--hosts] [--top N]|refused [list|check "
+                         "[ДОМЕН...|--lists]|forget ДОМЕН|keep-proxy ДОМЕН|unkeep ДОМЕН]}")
         result = self.run_script(script, "nonsense")
         self.assertEqual(result.returncode, 2)
         self.assertIn("traffic [--hosts] [--top N]", result.stderr)
