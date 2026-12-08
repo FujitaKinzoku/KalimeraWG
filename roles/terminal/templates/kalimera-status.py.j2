@@ -1148,7 +1148,7 @@ def command_catalogue() -> list[tuple[str, list[tuple[str, str]]]]:
             ("exit-warp status", "как трафик выходит в интернет: через WARP или напрямую, и почему", exit_ and warp),
             ("exit-warp check", "выполнить все проверки туннеля WARP сейчас", exit_ and warp),
             ("exit-warp off", "выходить напрямую, пока не выполнена команда exit-warp on", exit_ and warp),
-            ("exit-warp on", "вернуть автоматический выход через WARP", exit_ and warp),
+            ("exit-warp on", "вернуть автоматический выход через WARP и переподключить туннель сейчас", exit_ and warp),
             ("exit-warp transport masque|wireguard|auto", "закрепить протокол WARP или вернуть автовыбор", exit_ and warp),
         ]),
         ("VPN-КЛИЕНТЫ", [

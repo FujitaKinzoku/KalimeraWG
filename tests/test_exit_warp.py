@@ -73,8 +73,35 @@ SWITCH = [
     (PRIORITY + 2, ["iif", TRANSIT, "lookup", str(TABLE)]),
     (PRIORITY + 3, ["uidrange", "109-109", "lookup", str(TABLE)]),
 ]
+# Соединение остаётся на своём пути: правила по отметке conntrack перед
+# четырьмя основными. Отметку получают только пакеты из туннеля до ENTRY.
+WARP_MARK = "0x100000/0x300000"
+DIRECT_MARK = "0x200000/0x300000"
+STICKY = [
+    (PRIORITY - 2, ["fwmark", WARP_MARK, "lookup", str(TABLE)]),
+    (PRIORITY - 1, ["fwmark", DIRECT_MARK, "lookup", "main"]),
+]
 CLAMP = ["-p", "tcp", "--tcp-flags", "SYN,RST", "SYN", "-j", "TCPMSS", "--set-mss", "1240"]
+UNMARKED = ["-m", "connmark", "--mark", "0x0/0x300000"]
+# Соединения клиентов без отметки забываются один раз (forget_unmarked).
+UNMARKED_FLUSH = [
+    ["/usr/sbin/conntrack", "-D", "--orig-src", "10.77.0.0/24", "--mark", "0x0/0x300000"],
+    ["/usr/sbin/conntrack", "-D", "--orig-src", "10.77.0.2", "--mark", "0x0/0x300000"],
+]
 FIREWALL = {
+    ("nat", "POSTROUTING"): [["-s", SUBNET, "-o", IFACE, "-j", "MASQUERADE"]],
+    ("mangle", "FORWARD"): [
+        ["-o", IFACE, *CLAMP],
+        ["-i", IFACE, *CLAMP],
+        ["-i", TRANSIT, "-o", IFACE, *UNMARKED, "-j", "CONNMARK", "--set-xmark", WARP_MARK],
+        ["-i", TRANSIT, "!", "-o", IFACE, *UNMARKED, "-j", "CONNMARK", "--set-xmark", DIRECT_MARK],
+    ],
+    ("mangle", "PREROUTING"): [
+        ["-i", TRANSIT, "-j", "CONNMARK", "--restore-mark", "--nfmask", "0x300000", "--ctmask", "0x300000"],
+    ],
+}
+# Прежний межсетевой экран: так он выглядит, когда conntrack не отбирает по отметке.
+LEGACY_FIREWALL = {
     ("nat", "POSTROUTING"): [["-s", SUBNET, "-o", IFACE, "-j", "MASQUERADE"]],
     ("mangle", "FORWARD"): [["-o", IFACE, *CLAMP], ["-i", IFACE, *CLAMP]],
 }
@@ -101,11 +128,27 @@ class FakeServer:
         # Сколько секунд занимает TLS-рукопожатие через WARP: на перегруженном
         # узле Cloudflare TCP-соединение открывается сразу, а данные стоят.
         self.warp_delay = 0.05
+        # То же для туннеля MASQUE; None - как у WireGuard.
+        self.masque_delay: float | None = None
         self.rule_add_fails = False
         self.detached = False
         self.notify_code = 0
         self.notices: list[str] = []
+        # Тайм-аут каждой отправки и что видно в момент отправки (вызов on_notify).
+        self.notify_timeouts: list[int] = []
+        self.on_notify = None
+        # Прежнее забывание всех соединений клиентов (--orig-src) и резолвера.
         self.flushes: list[list[str]] = []
+        # Обрывы соединений одного пути: conntrack -D -m ОТМЕТКА.
+        self.cuts: list[str] = []
+        # Умеет ли conntrack отбирать соединения по отметке (1.4.4 и новее).
+        self.conntrack_mark_supported = True
+        # Сколько соединений идёт каждым путём: для exit-warp status.
+        self.connections = {WARP_MARK: 0, DIRECT_MARK: 0}
+        # Время TLS-рукопожатия с каждым адресом через WARP; None - соединение
+        # не открылось. Пусто - как задают warp_answers и warp_delay.
+        self.tls_outcome: list[float | None] | None = None
+        self.masque_restarts = 0
         self.configs: list[tuple[int, str]] = []
         self.calls: list[list[str]] = []
         # Служба туннеля MASQUE: состояние словами systemd; запускается ли usque;
@@ -120,6 +163,10 @@ class FakeServer:
 
     def run(self, argv: list[str], timeout: int = 15) -> subprocess.CompletedProcess[str]:
         self.calls.append(list(argv))
+        if argv[0] == NOTIFY:
+            self.notify_timeouts.append(timeout)
+            if self.on_notify is not None:
+                self.on_notify(argv[-1])
         done = lambda code=0, out="": subprocess.CompletedProcess(argv, code, out, "")  # noqa: E731
         if argv[0] == "ip":
             return self.ip([word for word in argv[1:] if word not in ("-4", "-o")], done)
@@ -133,6 +180,14 @@ class FakeServer:
             if self.notify_code == 0:
                 self.notices.append(argv[-1])
             return done(self.notify_code)
+        if Path(argv[0]).name == "conntrack" and "-m" in argv:
+            mark = argv[argv.index("-m") + 1]
+            if not self.conntrack_mark_supported:
+                return done(2)
+            if "-D" in argv:
+                self.cuts.append(mark)
+                return done()
+            return done(0, "".join(f"tcp 6 431999 ESTABLISHED mark={index}\n" for index in range(self.connections.get(mark, 0))))
         if Path(argv[0]).name in ("conntrack", "unbound-control"):
             self.flushes.append(list(argv))
         return done()
@@ -216,6 +271,15 @@ class FakeServer:
             self.service = "inactive"
             if self.interfaces.get(IFACE, {}).get("kind") == "tun":
                 self.drop_link(IFACE)
+            return done()
+        if args[:2] == ["restart", "--no-block"]:
+            # usque перезапускается: интерфейс создаётся заново, маршрут через
+            # прежний исчезает вместе с ним.
+            self.masque_restarts += 1
+            if self.interfaces.get(IFACE, {}).get("kind") == "tun":
+                self.drop_link(IFACE)
+            self.service = "active"
+            self.interfaces[IFACE] = {"kind": "tun", "mtu": 1280, "up": True, "addresses": ["172.16.0.2/32"]}
             return done()
         raise AssertionError(f"неизвестная команда systemctl: {args}")
 
@@ -337,9 +401,7 @@ class WarpCase(unittest.TestCase):
             "resolver_user": "unbound",
             "probe_targets": TARGETS,
             "probe_quorum": 2,
-            "fail_threshold": 3,
-            "recover_seconds": 300,
-            "recover_max_seconds": 3600,
+            "fail_threshold": 2,
             "start_seconds": 60,
             "endpoint_ports": [2408, 500, 1701, 4500],
             "endpoint_rotate_ticks": 2,
@@ -368,9 +430,14 @@ class WarpCase(unittest.TestCase):
             self.assertEqual(interface, IFACE, "TLS-проверка идёт только через туннель")
             if not tcp_connect(interface, host, port, timeout):
                 return None
+            if server.tls_outcome is not None:
+                value = server.tls_outcome[[target[0] for target in TARGETS].index(host)]
+                return None if value is None else min(value, timeout)
             # Соединение открылось, а данные не успели: настоящая функция
             # возвращает затраченное время, не меньше тайм-аута.
-            return min(server.warp_delay, timeout)
+            link = server.interfaces[IFACE]
+            delay = server.masque_delay if link["kind"] == "tun" and server.masque_delay is not None else server.warp_delay
+            return min(delay, timeout)
 
         def fetch_trace(interface, host, timeout):
             self.assertEqual(interface, IFACE)
@@ -409,8 +476,12 @@ class WarpCase(unittest.TestCase):
         return state
 
     def bring_up(self, start: int = 1000) -> int:
-        """Довести сторожа до режима WARP; возвращает время последней проверки."""
-        state = self.ticks(start, 3)
+        """Довести сторожа до режима WARP; возвращает время последней проверки.
+
+        Свежий туннель начинает с оценки 0: семь проверок без задержек раз в 10
+        секунд дают оценку 91 и накопленные 70 секунд - больше срока включения.
+        """
+        state = self.ticks(start, 7, step=10)
         self.assertEqual(state["mode"], "warp")
         return start + 60
 
@@ -418,15 +489,27 @@ class WarpCase(unittest.TestCase):
         self.server.handshake_age = 900
 
     def assert_own_traffic_stays_direct(self) -> None:
-        """Через WARP идут только пересылаемый трафик клиентов и запросы резолвера."""
-        allowed = PERMANENT + SWITCH
+        """Через WARP идут только пересылаемый трафик клиентов и запросы резолвера.
+
+        Правила по отметке - ровно два: отметка WARP ведёт в таблицу WARP, отметка
+        прямого пути - в main. Отметку ставят и восстанавливают только правила с
+        -i ТУННЕЛЬ_ДО_ENTRY, цепочку OUTPUT сторож не трогает: трафик самого
+        сервера отметки не получает никогда.
+        """
+        allowed = STICKY + PERMANENT + SWITCH
         for rule in self.server.own_rules():
             self.assertIn(rule, allowed)
         for rule in self.server.rules:
-            # Правило без отбора или по отметке увело бы в WARP трафик самого сервера.
+            # Правило без отбора увело бы в WARP трафик самого сервера.
             if str(TABLE) in rule[1]:
-                self.assertIn(rule[1][0], ("oif", "iif", "uidrange"))
-            self.assertNotIn("fwmark", rule[1])
+                self.assertIn(rule[1][0], ("oif", "iif", "uidrange", "fwmark"))
+            if "fwmark" in rule[1]:
+                self.assertIn(rule, STICKY)
+        for (table, chain), rules in self.server.firewall.items():
+            self.assertNotEqual(chain, "OUTPUT")
+            for rule in rules:
+                if "CONNMARK" in rule:
+                    self.assertEqual(rule[:2], ["-i", TRANSIT])
         for table, lines in self.server.routes.items():
             self.assertEqual(table, str(TABLE), "маршруты меняются только в таблице WARP")
         for argv in self.server.calls:
@@ -444,12 +527,14 @@ class DecisionTests(WarpCase):
     def test_healthy_tunnel_takes_the_traffic_after_the_start_delay(self) -> None:
         state = self.tick(1000)
         self.assertEqual(state["mode"], "starting")
-        self.assertEqual(self.server.own_rules(), PERMANENT, "до подтверждения трафик идёт напрямую")
-        state = self.tick(1030)
-        self.assertEqual(state["mode"], "starting", "30 секунд исправности - меньше срока включения")
+        self.assertEqual(self.server.own_rules(), STICKY + PERMANENT, "до подтверждения трафик идёт напрямую")
+        state = self.ticks(1010, 5, step=10)
+        # Срок включения 60 с уже набран, но оценка свежего туннеля ещё ниже 90.
+        self.assertEqual((state["mode"], state["credit"]), ("starting", 60))
+        self.assertLess(state["quality"]["wireguard"], 90)
         state = self.tick(1060)
         self.assertEqual(state["mode"], "warp")
-        self.assertEqual(self.server.own_rules(), PERMANENT + SWITCH)
+        self.assertEqual(self.server.own_rules(), STICKY + PERMANENT + SWITCH)
         # Первое включение - не восстановление: уведомления нет.
         self.assertEqual(self.server.notices, [])
         self.assertEqual([event["to"] for event in self.events()], ["warp"])
@@ -474,30 +559,41 @@ class DecisionTests(WarpCase):
         self.assertFalse((self.dir / "run" / "wg.conf").exists())
         self.assertNotIn(PRIVATE_KEY, (self.dir / "run" / "state.json").read_text(encoding="utf-8"))
 
-    def test_stale_handshake_falls_back_after_exactly_three_failures(self) -> None:
+    def test_tunnel_without_answers_leaves_after_two_checks_and_cuts_warp_connections(self) -> None:
         now = self.bring_up()
         self.break_handshake()
-        state = self.ticks(now + 30, 2)
-        self.assertEqual(state["mode"], "warp", "две неудачи - ещё не отказ")
-        self.assertEqual(self.server.own_rules(), PERMANENT + SWITCH)
-        self.assertEqual(self.server.notices, [])
-        state = self.tick(now + 90)
+        state = self.tick(now + 10)
+        self.assertEqual(state["mode"], "warp", "одна проверка без ответа - ещё не отказ")
+        self.assertEqual(self.server.cuts, [])
+        state = self.tick(now + 20)
         self.assertEqual(state["mode"], "direct")
-        self.assertEqual(self.server.own_rules(), PERMANENT, "переключаемые правила сняты")
+        self.assertEqual(self.server.own_rules(), STICKY + PERMANENT, "переключаемые правила сняты")
         self.assertIn("последнее рукопожатие с Cloudflare было 15 мин назад", state["reason"])
-        self.assertEqual(len(self.server.notices), 1)
+        # Туннель не отвечает: соединения через него мертвы, их обрывают сразу.
+        self.assertEqual(self.server.cuts, [WARP_MARK])
+        self.assertIsNone(state["drain_until"])
+        # Отдельный уход сообщения не вызывает: о перебоях сообщается периодом.
+        self.assertEqual(self.server.notices, [])
         self.assertEqual(self.events()[-1]["to"], "direct")
 
-    def test_single_failure_between_good_checks_changes_nothing(self) -> None:
+    def test_one_slow_check_is_ridden_through_two_in_a_row_are_not(self) -> None:
         now = self.bring_up()
-        self.break_handshake()
-        self.ticks(now + 30, 2)
-        self.server.handshake_age = 20
-        state = self.tick(now + 90)
-        self.assertEqual((state["mode"], state["fail"]), ("warp", 0))
-        self.break_handshake()
-        state = self.ticks(now + 120, 2)
-        self.assertEqual(state["mode"], "warp", "счёт неудач начался заново")
+        self.ticks(now + 10, 6, step=10)
+        self.server.warp_delay = SLOW
+        state = self.tick(now + 70)
+        self.assertEqual(state["mode"], "warp")
+        self.assertGreater(state["quality"]["wireguard"], 55)
+        self.server.warp_delay = FAST
+        self.ticks(now + 80, 2, step=10)
+        self.server.warp_delay = SLOW
+        state = self.tick(now + 100)
+        self.assertEqual(state["mode"], "warp", "между медленными проверками туннель был исправен")
+        state = self.tick(now + 110)
+        self.assertEqual(state["mode"], "direct", "две медленные проверки подряд")
+        # Данные идут с задержкой, туннель жив: соединения через WARP ждут конца перебоя.
+        self.assertEqual(self.server.cuts, [])
+        self.assertEqual(state["drain_until"], now + 110 + 120)
+        self.assertTrue(state["warp_flows"])
 
     def test_trace_without_warp_is_a_failure(self) -> None:
         now = self.bring_up()
@@ -561,104 +657,179 @@ class DecisionTests(WarpCase):
         self.break_handshake()
         self.server.trace = None
         self.server.warp_answers = self.server.direct_answers = 0
+        before = warp.read_state(self.cfg, now)["quality"]["wireguard"]
         state = self.ticks(now + 30, 10)
         self.assertEqual(state["mode"], "warp")
-        self.assertEqual(state["fail"], 0, "без связи у сервера отказ WARP не считается")
+        self.assertEqual((state["fail"], state["hard_run"]), (0, 0), "без связи у сервера отказ WARP не считается")
+        self.assertEqual(state["quality"]["wireguard"], before, "оценка без связи не меняется")
         self.assertIs(state["checks"]["uplink"], False)
-        self.assertEqual(self.server.own_rules(), PERMANENT + SWITCH)
+        self.assertEqual(self.server.own_rules(), STICKY + PERMANENT + SWITCH)
         self.assertEqual(self.server.notices, [])
         # Связь вернулась, а WARP нет: с этого момента счёт идёт как обычно.
         self.server.direct_answers = 3
-        state = self.ticks(now + 330, 3)
+        state = self.ticks(now + 330, 2, step=10)
         self.assertEqual(state["mode"], "direct")
-        self.assertEqual(len(self.server.notices), 1)
 
-    def test_recovery_waits_for_the_whole_healthy_period(self) -> None:
+    def test_return_needs_ninety_seconds_of_clean_checks_and_a_good_score(self) -> None:
         now = self.bring_up()
         self.break_handshake()
-        self.ticks(now + 30, 3)
-        down_at = now + 90
+        state = self.ticks(now + 10, 2, step=10)
+        left = now + 20
+        self.assertEqual(state["mode"], "direct")
         self.server.handshake_age = 20
-        state = self.tick(down_at + 30)
-        self.assertEqual(state["healthy_since"], down_at + 30)
-        state = self.ticks(down_at + 60, 9)
-        self.assertEqual(state["mode"], "direct", "исправен 270 секунд из 300")
-        self.assertEqual(self.server.own_rules(), PERMANENT)
-        state = self.tick(down_at + 330)
+        state = self.ticks(left + 10, 8, step=10)
+        self.assertEqual((state["mode"], state["credit"]), ("direct", 80), "80 секунд проверок без задержек из 90")
+        self.assertEqual(self.server.own_rules(), STICKY + PERMANENT)
+        state = self.tick(left + 90)
         self.assertEqual(state["mode"], "warp")
-        self.assertEqual(self.server.own_rules(), PERMANENT + SWITCH)
-        self.assertEqual(len(self.server.notices), 2)
-        self.assertIn("выход через WARP восстановлен", self.server.notices[1])
-        self.assertIn("Перерыв длился 5 мин", self.server.notices[1])
+        self.assertGreaterEqual(state["quality"]["wireguard"], 90)
+        self.assertEqual(self.server.own_rules(), STICKY + PERMANENT + SWITCH)
+        self.assertEqual(self.events()[-1]["reason"], "туннель снова исправен")
+        # Короткий перебой: сообщения нет, при возврате соединения не обрываются;
+        # оставшиеся напрямую переводятся на WARP через 15 минут.
+        self.assertEqual(self.server.notices, [])
+        self.assertEqual(self.server.cuts, [WARP_MARK])
+        self.assertEqual(state["linger_at"], left + 90 + 900)
 
-    def test_failure_during_recovery_restarts_the_wait(self) -> None:
+    def test_slow_check_resets_the_credit_and_one_slow_address_does_not(self) -> None:
         now = self.bring_up()
         self.break_handshake()
-        self.ticks(now + 30, 3)
+        self.ticks(now + 10, 2, step=10)
         self.server.handshake_age = 20
-        self.ticks(now + 120, 9)
-        self.break_handshake()
-        self.tick(now + 390)
-        self.server.handshake_age = 20
-        state = self.ticks(now + 420, 10)
-        self.assertEqual(state["mode"], "direct", "срок исправности считается заново")
-        state = self.tick(now + 720)
-        self.assertEqual(state["mode"], "warp")
-        # Один отказ - одно сообщение об отказе и одно о восстановлении.
-        self.assertEqual(len(self.server.notices), 2)
+        state = self.ticks(now + 30, 5, step=10)
+        self.assertEqual(state["credit"], 50)
+        # Один медленный адрес из трёх: два нужных ответа быстрые, проверка чистая, счёт идёт.
+        self.server.tls_outcome = [SLOW, FAST, FAST]
+        state = self.ticks(now + 80, 3, step=10)
+        self.assertEqual((state["mode"], state["credit"]), ("direct", 80))
+        # Задержка: накопленное обнуляется.
+        self.server.tls_outcome = [SLOW, SLOW, FAST]
+        state = self.tick(now + 110)
+        self.assertEqual(state["credit"], 0)
+        self.server.tls_outcome = None
+        state = self.ticks(now + 120, 8, step=10)
+        self.assertEqual((state["mode"], state["credit"]), ("direct", 80))
 
-    def fail_and_recover(self, now: int) -> tuple[int, int]:
-        """Отказ и возврат; возвращает время возврата и срок, который пришлось ждать."""
+    def depart_and_return(self, moment: int) -> tuple[int, int]:
+        """Туннель отказывает в момент moment и потом исправен: время возврата и срок проверки при уходе."""
         self.break_handshake()
-        state = self.ticks(now + 30, 3)
+        state = self.ticks(moment, 2, step=10)
         self.assertEqual(state["mode"], "direct")
-        wait = state["recover_seconds"]
+        hold = state["recover_seconds"]
         self.server.handshake_age = 20
-        moment = now + 120
+        moment += 20
         while state["mode"] != "warp":
             state = self.tick(moment)
-            moment += 30
-        return moment - 30, wait
+            moment += 10
+        return moment - 10, hold
 
-    def test_repeated_failures_within_an_hour_double_the_wait_up_to_the_limit(self) -> None:
-        now = self.bring_up()
-        waits = []
+    def test_repeated_departures_lengthen_the_hold_and_calm_shortens_it(self) -> None:
+        moment = self.bring_up()
+        holds = []
         for _ in range(3):
-            now, wait = self.fail_and_recover(now)
-            waits.append(wait)
-        self.assertEqual(waits, [300, 600, 1200])
-        self.cfg.recover_max_seconds = 2000
-        now, wait = self.fail_and_recover(now)
-        self.assertEqual(wait, 2000, "срок не растёт выше наибольшего")
-        self.assertIn("будет исправен 33 мин подряд", self.server.notices[-2])
+            moment, hold = self.depart_and_return(moment + 300)
+            holds.append(hold)
+        self.assertEqual(holds[0], 90)
+        self.assertLess(holds[0], holds[1])
+        self.assertLess(holds[1], holds[2])
+        self.assertLessEqual(holds[2], 600)
+        # Два часа без перебоев: штраф убыл, срок снова обычный.
+        _moment, hold = self.depart_and_return(moment + 7200)
+        self.assertEqual(hold, 90)
 
-    def test_wait_is_not_doubled_by_a_failure_after_more_than_an_hour(self) -> None:
+    def test_state_of_the_previous_program_is_migrated(self) -> None:
+        folder = self.dir / "run"
+        folder.mkdir()
+        now = 100000
+        # Прежняя программа: удвоенный срок 1200 с после свежего отказа, туннель исправен 30 с.
+        (folder / "state.json").write_text(json.dumps({
+            "mode": "direct", "since": now - 600, "fail": 0, "healthy_since": now - 30,
+            "recover_seconds": 1200, "last_fallback": now, "degraded": {"wireguard": [now - 900, now], "masque": []},
+            "degraded_both": None, "transport": "wireguard",
+        }), encoding="utf-8")
+        state = warp.read_state(self.cfg, now)
+        self.assertEqual(state["logic"], 2)
+        self.assertEqual(round(state["penalty"]["wireguard"]), 2000)
+        self.assertEqual(state["credit"], 30)
+        self.assertEqual(state["departures"]["wireguard"], [now - 900, now])
+        self.assertEqual(warp.hold_seconds(self.cfg, state, "wireguard", now), (150, "penalty"))
+        self.assertFalse(state["warp_flows"])
+        # Тот же срок, но отказ был полчаса назад: штраф за это время убыл вчетверо.
+        (folder / "state.json").write_text(json.dumps({
+            "mode": "warp", "since": now - 600, "recover_seconds": 1200, "last_fallback": now - 1800,
+        }), encoding="utf-8")
+        state = warp.read_state(self.cfg, now)
+        self.assertEqual(round(state["penalty"]["wireguard"]), 500)
+        self.assertEqual((state["quality"]["wireguard"], state["warp_flows"]), (100.0, True))
+        # Прежние поля пишутся и дальше: откат версии читает разумное состояние.
+        state = self.tick(now + 10)
+        saved = json.loads((folder / "state.json").read_text(encoding="utf-8"))
+        for key in ("recover_seconds", "healthy_since", "fail", "degraded", "degraded_both", "last_fallback"):
+            self.assertIn(key, saved)
+        self.assertIsNone(saved["degraded_both"])
+        self.assertEqual(saved["logic"], 2)
+
+    def test_connections_of_the_previous_program_are_forgotten_once_at_the_first_switch(self) -> None:
+        # Обновление: соединения, открытые прежней программой, отметок не имеют, и
+        # их адрес выхода задан NAT прежнего режима. Первая смена режима их
+        # забывает (прежняя программа так делала при каждой), дальше - нет.
         now = self.bring_up()
-        now, wait = self.fail_and_recover(now)
-        self.assertEqual(wait, 300)
-        state = self.ticks(now + 30, 2)
-        # Следующий отказ через два часа после предыдущего.
-        now, wait = self.fail_and_recover(now + 7200)
-        self.assertEqual(wait, 300)
-        self.assertEqual(state["recover_seconds"], 300)
-
-    def test_wait_returns_to_the_base_after_six_hours_without_a_failure(self) -> None:
-        now = self.bring_up()
-        now, _wait = self.fail_and_recover(now)
-        now, wait = self.fail_and_recover(now)
-        self.assertEqual(wait, 600)
-        state = self.tick(now + 3 * 3600)
-        self.assertEqual(state["recover_seconds"], 600, "три часа - ещё не сброс")
-        state = self.tick(now + 6 * 3600 + 400)
-        self.assertEqual(state["recover_seconds"], 300)
-
-    def test_tunnel_that_never_came_up_is_reported_once(self) -> None:
+        unmarked = lambda: [argv for argv in self.server.flushes if "--mark" in argv]  # noqa: E731
+        self.assertEqual(unmarked(), UNMARKED_FLUSH)
+        self.server.flushes.clear()
+        (self.dir / "run" / "state.json").write_text(json.dumps({
+            "mode": "warp", "since": now - 600, "fail": 0, "transport": "wireguard",
+        }), encoding="utf-8")
+        state = self.tick(now + 10)
+        self.assertEqual((state["mode"], state["unmarked_flows"]), ("warp", True))
+        self.assertEqual(unmarked(), [], "пока режим тот же, соединения идут прежним путём")
         self.break_handshake()
-        state = self.ticks(1000, 3)
+        state = self.ticks(now + 20, 2, step=10)
+        self.assertEqual((state["mode"], state["unmarked_flows"]), ("direct", False))
+        self.assertEqual(unmarked(), UNMARKED_FLUSH)
+        self.server.handshake_age = 20
+        moment = now + 40
+        while state["mode"] != "warp":
+            moment += 10
+            state = self.tick(moment)
+        self.break_handshake()
+        state = self.ticks(moment + 10, 2, step=10)
         self.assertEqual(state["mode"], "direct")
-        self.assertEqual(len(self.server.notices), 1)
-        self.assertIn("выход через WARP не включился", self.server.notices[0])
-        self.ticks(1090, 20)
+        self.assertEqual(unmarked(), UNMARKED_FLUSH, "один раз: дальше соединения держатся своих отметок")
+
+    def test_old_six_hour_pause_becomes_a_masque_backoff(self) -> None:
+        now = 100000
+        self.cfg.data_dir.mkdir(parents=True, exist_ok=True)
+        self.cfg.degradation_file.write_text(
+            json.dumps({"masque_reason": "", "degraded_both": now - 600}), encoding="utf-8"
+        )
+        state = warp.empty_state(self.cfg, now)
+        # Пауза ставилась за перебои MASQUE: он отвечал, и молчащий WireGuard его не держит.
+        self.assertEqual(state["backoff"]["masque"], {"until": now - 600 + 1200, "len": 2400, "answered": True})
+        self.assertIsNone(state["degraded_both"])
+        # Пауза старше двух часов просто отбрасывается.
+        self.cfg.degradation_file.write_text(
+            json.dumps({"masque_reason": "", "degraded_both": now - 3 * 3600}), encoding="utf-8"
+        )
+        self.assertEqual(warp.empty_state(self.cfg, now)["backoff"]["masque"], {"until": 0, "len": 0, "answered": False})
+        # После проверки в /var/lib пауза пустая: прежняя версия после отката её не соблюдает.
+        self.tick(now)
+        document = json.loads(self.cfg.degradation_file.read_text(encoding="utf-8"))
+        self.assertIsNone(document["degraded_both"])
+
+    def test_tunnel_that_never_came_up_is_reported_once_after_ten_minutes(self) -> None:
+        self.break_handshake()
+        state = self.ticks(1000, 2, step=10)
+        self.assertEqual(state["mode"], "direct")
+        self.ticks(1020, 58, step=10)
+        self.assertEqual(self.server.notices, [], "меньше десяти минут напрямую - без сообщения")
+        self.tick(1600)
+        self.assertEqual(self.server.notices, [
+            "AWG EXIT: выход через WARP не включается: последнее рукопожатие с Cloudflare было 15 мин назад. "
+            "Зарубежный трафик выходит с собственного адреса сервера. Сторож продолжает проверки и включит "
+            "WARP сам: подробно - exit-warp status."
+        ])
+        self.ticks(1610, 60, step=10)
         self.assertEqual(len(self.server.notices), 1)
 
     def test_state_survives_between_checks_and_restarts_after_a_reboot(self) -> None:
@@ -673,7 +844,7 @@ class DecisionTests(WarpCase):
         self.server.firewall.clear()
         state = self.tick(now + 600)
         self.assertEqual(state["mode"], "starting")
-        self.assertEqual(self.server.own_rules(), PERMANENT)
+        self.assertEqual(self.server.own_rules(), STICKY + PERMANENT)
         self.assertEqual(self.server.firewall, FIREWALL)
 
 
@@ -690,6 +861,99 @@ class DecisionTests(WarpCase):
         self.assertEqual((state["mode"], state["since"], state["notices"]), ("direct", 1030, []))
         self.assertEqual(state["endpoint"]["index"], 0)
 
+    def test_error_in_the_decision_sends_the_traffic_direct_once(self) -> None:
+        now = self.bring_up()
+        with mock.patch.object(warp, "update_scores", side_effect=RuntimeError("сбой")):
+            state = self.tick(now + 10)
+            self.assertEqual(state["mode"], "direct")
+            self.assertEqual(self.server.own_rules(), STICKY + PERMANENT, "трафик напрямую")
+            self.assertEqual(state["logic_error"], "RuntimeError: сбой")
+            self.assertIn("ошибка в логике выбора пути: RuntimeError: сбой", state["reason"])
+            self.assertEqual(len(self.server.notices), 1)
+            self.assertIn("ошибка в логике выбора пути", self.server.notices[0])
+            # Та же ошибка при следующих проверках: сообщение не повторяется, туннель
+            # и правила отметок по-прежнему на месте.
+            state = self.ticks(now + 20, 3, step=10)
+            self.assertEqual(len(self.server.notices), 1)
+            self.assertEqual(self.server.firewall, FIREWALL)
+            rows = {label: (value, level) for label, value, level in warp.state_rows(self.cfg, state, now + 40)}
+            self.assertEqual(rows["Ошибка сторожа"][1], "FAIL")
+        state = self.tick(now + 50)
+        self.assertEqual(state["logic_error"], "")
+        self.assertIn("решение о пути WARP снова принимается без ошибок", self.logged)
+        moment = now + 60
+        while state["mode"] != "warp":
+            state = self.tick(moment)
+            moment += 10
+        self.assertLessEqual(moment - now, 200)
+
+    def test_error_after_the_switch_is_recorded_and_the_credit_starts_over(self) -> None:
+        # Ошибка в конце решения, уже после включения WARP: переход на прямой
+        # выход записан в историю, накопленный срок с нуля - туннель не
+        # включается и не выключается на каждой проверке.
+        state = self.ticks(1000, 6, step=10)
+        self.assertEqual(state["mode"], "starting")
+        with mock.patch.object(warp, "update_episode", side_effect=RuntimeError("сбой")):
+            state = self.tick(1060)
+            self.assertEqual((state["mode"], state["credit"]), ("direct", 0))
+            self.assertEqual(self.events()[-1]["to"], "direct")
+            self.assertIn("ошибка в логике выбора пути: RuntimeError: сбой", self.events()[-1]["reason"])
+            added = len([argv for argv in self.server.calls if argv[:3] == ["ip", "-4", "rule"] and "add" in argv])
+            self.ticks(1070, 5, step=10)
+            self.assertEqual(
+                len([argv for argv in self.server.calls if argv[:3] == ["ip", "-4", "rule"] and "add" in argv]), added,
+                "переключаемые правила не создаются и не удаляются при каждой проверке",
+            )
+
+    def test_same_error_is_reported_again_after_a_day(self) -> None:
+        state = warp.empty_state(self.cfg, 1000)
+        warp.logic_failure(self.cfg, state, RuntimeError("сбой"), 1000)
+        warp.logic_failure(self.cfg, state, RuntimeError("сбой"), 1010)
+        self.assertEqual(len(state["notices"]), 1)
+        warp.logic_failure(self.cfg, state, RuntimeError("сбой"), 1000 + 86400)
+        self.assertEqual(len(state["notices"]), 2, "та же ошибка через сутки - снова сообщение")
+        warp.logic_failure(self.cfg, state, KeyError("другой"), 1000 + 86410)
+        self.assertEqual(len(state["notices"]), 3, "новая ошибка - сразу")
+
+    def test_absurd_values_in_the_state_are_clamped(self) -> None:
+        folder = self.dir / "run"
+        folder.mkdir()
+        now = 100000
+        (folder / "state.json").write_text(json.dumps({
+            "logic": 2, "mode": "direct", "since": now - 60, "quality": {"wireguard": 1e9, "masque": "x"},
+            "credit": -5, "penalty": {"wireguard": 1e12, "masque": None, "at": "вчера"},
+            "lulls": [[now, 9999], ["x", 1], [now - 10, 40]], "drain_until": now + 10 ** 7,
+            "linger_at": True, "redial": {"step": 10 ** 6, "verifying": 99}, "samples": "много",
+            "backoff": {"wireguard": {"until": -1, "len": 10 ** 9}}, "episode": {"start": now + 999},
+            "hard_run": -3, "departures": {"wireguard": [now, "x", 1]},
+        }), encoding="utf-8")
+        state = warp.read_state(self.cfg, now)
+        self.assertEqual(state["quality"], {"wireguard": 100.0, "masque": 0.0})
+        self.assertEqual(state["credit"], 0)
+        self.assertEqual(state["penalty"]["wireguard"], warp.PENALTY_MAX)
+        self.assertEqual(state["penalty"]["at"], now)
+        self.assertEqual(state["lulls"], [[now - 10, 40]])
+        self.assertIsNone(state["drain_until"])
+        self.assertIsNone(state["linger_at"])
+        self.assertEqual((state["redial"]["step"], state["redial"]["verifying"]), (100, 3))
+        self.assertEqual(state["samples"], [])
+        self.assertEqual(state["backoff"]["wireguard"], {"until": 0, "len": 7200, "answered": False})
+        self.assertIsNone(state["episode"])
+        self.assertEqual(state["hard_run"], 0)
+        self.assertEqual(state["departures"]["wireguard"], [now])
+        # Неизвестный режим - как после запуска.
+        (folder / "state.json").write_text(json.dumps({"logic": 2, "mode": "chaos"}), encoding="utf-8")
+        self.assertEqual(warp.read_state(self.cfg, now)["mode"], "starting")
+
+    def test_settings_of_the_previous_role_are_noted_once(self) -> None:
+        self.cfg = warp.Config({**self.document, "recover_seconds": 300, "recover_max_seconds": 3600})
+        self.ticks(1000, 3, step=10)
+        noted = [line for line in self.logged if "больше не используются" in line]
+        self.assertEqual(noted, [
+            "настройки recover_seconds, recover_max_seconds больше не используются: срок возврата на WARP "
+            "считается по качеству туннеля"
+        ])
+
 
 class RuleTests(WarpCase):
     def test_second_check_changes_nothing(self) -> None:
@@ -697,7 +961,7 @@ class RuleTests(WarpCase):
         self.server.calls.clear()
         self.ticks(now + 30, 3)
         self.assertEqual(self.server.changes(), [])
-        self.assertEqual(self.server.own_rules(), PERMANENT + SWITCH)
+        self.assertEqual(self.server.own_rules(), STICKY + PERMANENT + SWITCH)
         self.assertEqual(len(self.server.configs), 1, "туннель настраивается один раз")
 
     def test_direct_mode_is_idempotent_too(self) -> None:
@@ -708,17 +972,19 @@ class RuleTests(WarpCase):
         self.server.calls.clear()
         self.ticks(now + 120, 3)
         self.assertEqual(self.server.changes(), [])
-        self.assertEqual(self.server.own_rules(), PERMANENT)
+        self.assertEqual(self.server.own_rules(), STICKY + PERMANENT)
 
-    def test_lost_rules_are_restored_and_connections_forgotten(self) -> None:
+    def test_lost_rules_are_restored_without_dropping_connections(self) -> None:
         # Правила может удалить перезапуск сетевой службы.
         now = self.bring_up()
         self.server.rules = list(SYSTEM_RULES)
         self.server.flushes.clear()
         state = self.tick(now + 30)
         self.assertEqual(state["mode"], "warp")
-        self.assertEqual(self.server.own_rules(), PERMANENT + SWITCH)
-        self.assertIn(["/usr/sbin/conntrack", "-D", "--orig-src", SUBNET], self.server.flushes)
+        self.assertEqual(self.server.own_rules(), STICKY + PERMANENT + SWITCH)
+        # Соединения держатся своих отметок: сбрасывать их незачем.
+        self.assertEqual(self.server.flushes, [["/usr/sbin/unbound-control", "flush_infra", "all"]])
+        self.assertEqual(self.server.cuts, [])
         self.assertIn("переключаемые правила маршрутизации WARP восстановлены", self.logged)
 
     def test_foreign_rule_at_our_priority_is_replaced(self) -> None:
@@ -727,7 +993,7 @@ class RuleTests(WarpCase):
         self.server.rules.append((PRIORITY, ["to", SUBNET, "lookup", "main"]))
         with mock.patch.object(WarpCase, "assert_own_traffic_stays_direct"):
             self.tick(1000)
-        self.assertEqual(self.server.own_rules(), PERMANENT)
+        self.assertEqual(self.server.own_rules(), STICKY + PERMANENT)
 
     def test_detached_transit_rule_is_recognised(self) -> None:
         # Пока интерфейс туннеля до ENTRY перезапускается, ядро помечает правило.
@@ -737,7 +1003,19 @@ class RuleTests(WarpCase):
         self.tick(now + 30)
         self.assertEqual(self.server.changes(), [])
 
-    def test_switching_forgets_client_connections_and_resolver_state(self) -> None:
+    def test_switching_keeps_connections_on_their_path_and_forgets_resolver_state(self) -> None:
+        now = self.bring_up()
+        resolver = [["/usr/sbin/unbound-control", "flush_infra", "all"]]
+        # Первое включение забывает соединения без отметки, открытые до правил отметок.
+        self.assertEqual(self.server.flushes, UNMARKED_FLUSH + resolver)
+        self.server.flushes.clear()
+        self.server.warp_delay = SLOW
+        self.ticks(now + 10, 2, step=10)
+        self.assertEqual(self.server.flushes, resolver)
+        self.assertEqual(self.server.cuts, [], "открытые через WARP соединения ждут конца перебоя")
+
+    def test_without_mark_filtering_switches_forget_all_connections_as_before(self) -> None:
+        self.server.conntrack_mark_supported = False
         now = self.bring_up()
         expected = [
             ["/usr/sbin/conntrack", "-D", "--orig-src", SUBNET],
@@ -745,24 +1023,34 @@ class RuleTests(WarpCase):
             ["/usr/sbin/unbound-control", "flush_infra", "all"],
         ]
         self.assertEqual(self.server.flushes, expected)
+        self.assertEqual({key: rules for key, rules in self.server.firewall.items() if rules}, LEGACY_FIREWALL)
+        self.assertEqual(self.server.own_rules(), PERMANENT + SWITCH)
         self.server.flushes.clear()
         self.break_handshake()
-        self.ticks(now + 30, 3)
+        state = self.ticks(now + 10, 2, step=10)
+        self.assertEqual(state["mode"], "direct")
         self.assertEqual(self.server.flushes, expected)
+        self.assertEqual(self.server.cuts, [])
+        rows = {label: (value, level) for label, value, level in warp.state_rows(self.cfg, state, now + 20)}
+        self.assertEqual(rows["Соединения клиентов"], (
+            "обрываются при каждом переключении: conntrack не отбирает соединения по отметке "
+            "(нужна версия 1.4.4 или новее)", "WARN",
+        ))
+        self.assertIn("conntrack не отбирает соединения по отметке", " ".join(self.logged))
 
     def test_server_without_the_resolver_routes_only_client_traffic(self) -> None:
         self.document["resolver_user"] = ""
         self.cfg = warp.Config(self.document)
         self.bring_up()
-        self.assertEqual(self.server.own_rules(), PERMANENT + SWITCH[:1])
+        self.assertEqual(self.server.own_rules(), STICKY + PERMANENT + SWITCH[:1])
         self.assertNotIn(["/usr/sbin/unbound-control", "flush_infra", "all"], self.server.flushes)
 
     def test_rules_that_cannot_be_created_leave_the_traffic_direct(self) -> None:
-        self.ticks(1000, 2)
+        self.ticks(1000, 6, step=10)
         self.server.rule_add_fails = True
         state = self.tick(1060)
         self.assertEqual(state["mode"], "starting")
-        self.assertEqual(self.server.own_rules(), PERMANENT)
+        self.assertEqual(self.server.own_rules(), STICKY + PERMANENT)
         self.assertEqual(state["problem"], "переключаемые правила маршрутизации WARP не создаются")
 
     def test_down_removes_everything_and_can_be_repeated(self) -> None:
@@ -790,10 +1078,10 @@ class OperatorTests(WarpCase):
         warp.write_operator(self.cfg, True)
         state = self.tick(now + 30)
         self.assertEqual(state["mode"], "off")
-        self.assertEqual(self.server.own_rules(), PERMANENT)
+        self.assertEqual(self.server.own_rules(), STICKY + PERMANENT)
         state = self.ticks(now + 60, 30)
         self.assertEqual(state["mode"], "off", "исправный туннель не включает WARP вопреки оператору")
-        self.assertEqual(self.server.own_rules(), PERMANENT)
+        self.assertEqual(self.server.own_rules(), STICKY + PERMANENT)
         # Выбор оператора - не отказ: уведомления нет.
         self.assertEqual(self.server.notices, [])
         self.assertEqual(self.events()[-1]["to"], "off")
@@ -802,12 +1090,13 @@ class OperatorTests(WarpCase):
     def test_on_returns_the_automatic_choice(self) -> None:
         now = self.bring_up()
         warp.write_operator(self.cfg, True)
-        self.ticks(now + 30, 4)
+        state = self.ticks(now + 30, 4)
+        self.assertEqual(self.server.cuts, [WARP_MARK], "выключение обрывает соединения через WARP")
         warp.write_operator(self.cfg, False)
         self.assertFalse((self.dir / "lib" / "operator").exists())
         state = self.tick(now + 150)
         self.assertEqual(state["mode"], "starting")
-        state = self.ticks(now + 180, 2)
+        state = self.ticks(now + 160, 5, step=10)
         self.assertEqual(state["mode"], "warp")
         self.assertEqual(self.server.notices, [])
 
@@ -815,7 +1104,7 @@ class OperatorTests(WarpCase):
         warp.write_operator(self.cfg, True)
         state = self.ticks(1000, 5)
         self.assertEqual(state["mode"], "off")
-        self.assertEqual(self.server.own_rules(), PERMANENT)
+        self.assertEqual(self.server.own_rules(), STICKY + PERMANENT)
 
     def test_commands_report_what_happened(self) -> None:
         out = io.StringIO()
@@ -825,8 +1114,66 @@ class OperatorTests(WarpCase):
             warp.command_operator(self.cfg, False)
         text = out.getvalue()
         self.assertIn("Выход через WARP выключен: зарубежный трафик выходит с собственного адреса", text)
-        self.assertIn("Автоматика включена: трафик перейдёт на WARP, когда туннель будет исправен 60 с подряд", text)
+        self.assertIn(
+            "Автоматика включена; туннель переподключён: трафик перейдёт на WARP после 60 с проверок без "
+            "задержек. Состояние: exit-warp status.", text,
+        )
 
+    def test_on_while_direct_redials_now_and_forgets_the_penalty(self) -> None:
+        moment = self.bring_up()
+        for _ in range(2):
+            self.break_handshake()
+            self.ticks(moment + 300, 2, step=10)
+            self.server.handshake_age = 20
+            moment += 320
+            state = self.tick(moment)
+            while state["mode"] != "warp":
+                moment += 10
+                state = self.tick(moment)
+        moment += 300
+        self.break_handshake()
+        state = self.ticks(moment, 2, step=10)
+        self.assertEqual(state["mode"], "direct")
+        self.assertGreater(state["penalty"]["wireguard"], 1000)
+        self.server.handshake_age = 20
+        self.server.now = moment + 20
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), mock.patch.object(warp.time, "time", return_value=moment + 20):
+            warp.command_operator(self.cfg, False)
+        self.assertIn("туннель переподключён", out.getvalue())
+        state = warp.read_state(self.cfg, moment + 20)
+        self.assertEqual(state["mode"], "starting")
+        self.assertEqual(state["penalty"]["wireguard"], 0)
+        self.assertEqual(state["departures"]["wireguard"], [])
+        self.assertEqual(state["redial"]["count"], 1)
+        self.assertEqual(self.server.endpoint(), f"{ENDPOINT_ADDRESS}:500")
+        self.assertEqual(self.events()[-1]["reason"], "включён командой exit-warp on")
+        state = self.ticks(moment + 30, 7, step=10)
+        self.assertEqual(state["mode"], "warp", "через 70 секунд проверок без задержек")
+
+    def test_on_while_direct_redials_even_without_a_fresh_handshake(self) -> None:
+        # exit-warp on обещает переподключить туннель сейчас: и когда рукопожатие
+        # устарело (раньше переподключение молча пропускалось).
+        moment = self.bring_up()
+        self.break_handshake()
+        state = self.ticks(moment + 10, 2, step=10)
+        self.assertEqual(state["mode"], "direct")
+        self.server.now = moment + 30
+        with contextlib.redirect_stdout(io.StringIO()), mock.patch.object(warp.time, "time", return_value=moment + 30):
+            warp.command_operator(self.cfg, False)
+        state = warp.read_state(self.cfg, moment + 30)
+        self.assertEqual((state["mode"], state["redial"]["count"]), ("starting", 1))
+        self.assertEqual(self.server.endpoint(), f"{ENDPOINT_ADDRESS}:500")
+
+    def test_on_while_on_warp_only_forgets_the_penalty(self) -> None:
+        now = self.bring_up()
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), mock.patch.object(warp.time, "time", return_value=now + 10):
+            self.server.now = now + 10
+            warp.command_operator(self.cfg, False)
+        self.assertIn("Выход через WARP уже работает", out.getvalue())
+        state = warp.read_state(self.cfg, now + 10)
+        self.assertEqual((state["mode"], state["redial"]["count"]), ("warp", 0))
 
 class RegistrationTests(WarpCase):
     def test_missing_registration_keeps_the_direct_exit_and_is_reported_once(self) -> None:
@@ -872,7 +1219,7 @@ class RegistrationTests(WarpCase):
         self.profile_path.write_text(PROFILE, encoding="utf-8")
         state = self.tick(1060)
         self.assertEqual(state["mode"], "starting")
-        state = self.ticks(1090, 2)
+        state = self.ticks(1070, 6, step=10)
         self.assertEqual(state["mode"], "warp")
         self.assertEqual([event["to"] for event in self.events()], ["unregistered", "starting", "warp"])
 
@@ -881,7 +1228,7 @@ class RegistrationTests(WarpCase):
         self.profile_path.unlink()
         state = self.tick(now + 30)
         self.assertEqual(state["mode"], "unregistered")
-        self.assertEqual(self.server.own_rules(), PERMANENT)
+        self.assertEqual(self.server.own_rules(), STICKY + PERMANENT)
 
     def test_broken_profile_is_named(self) -> None:
         self.profile_path.write_text("[Interface]\nPrivateKey = short\n", encoding="utf-8")
@@ -1071,7 +1418,7 @@ class EndpointTests(WarpCase):
         self.ticks(1000, 2)
         self.assertEqual(self.server.endpoint(), f"{ENDPOINT_ADDRESS}:500")
         self.server.handshake_age = 20
-        state = self.ticks(1060, 6)
+        state = self.ticks(1060, 8)
         self.assertEqual(state["mode"], "warp")
         self.assertEqual(self.server.endpoint(), f"{ENDPOINT_ADDRESS}:500")
 
@@ -1086,44 +1433,180 @@ class EndpointTests(WarpCase):
 
 
 class NoticeTests(WarpCase):
-    def test_fallback_message_says_why_what_now_and_what_next(self) -> None:
+    """Сообщения о перебоях WARP: одно в начале периода перебоев, одно в конце, не больше шести за сутки."""
+
+    def stall(self, start: int, seconds: int, step: int = 10) -> dict:
+        """Данные через WARP идут с задержкой seconds секунд; состояние после последней проверки."""
+        self.server.warp_delay = SLOW
+        state = self.ticks(start, seconds // step, step=step)
+        self.server.warp_delay = FAST
+        return state
+
+    def until_warp(self, moment: int) -> int:
+        state = self.tick(moment)
+        while state["mode"] != "warp":
+            moment += 10
+            state = self.tick(moment)
+        return moment
+
+    def test_single_short_stall_sends_nothing(self) -> None:
         now = self.bring_up()
-        self.break_handshake()
-        self.ticks(now + 30, 3)
-        self.assertEqual(
-            self.server.notices,
-            [
-                "AWG EXIT: выход через WARP отключён. Причина: последнее рукопожатие с Cloudflare "
-                "было 15 мин назад. Зарубежный трафик выходит с собственного адреса сервера. Выход "
-                "через WARP вернётся сам, когда туннель будет исправен 5 мин подряд."
-            ],
+        self.stall(now + 10, 240)
+        moment = self.until_warp(now + 250)
+        self.ticks(moment + 10, 200, step=10)
+        self.assertEqual(self.server.notices, [])
+        self.assertIsNone(warp.read_state(self.cfg, moment + 2000)["episode"], "период закрыт без сообщений")
+
+    def test_ten_minutes_direct_open_the_period_with_why_what_now_and_what_next(self) -> None:
+        now = self.bring_up()
+        self.stall(now + 10, 600)
+        self.assertEqual(self.server.notices, [])
+        self.stall(now + 610, 20)
+        self.assertEqual(self.server.notices, [
+            "AWG EXIT: WARP работает с перебоями: данные через туннель идут с задержкой в секунды уже 10 мин. "
+            "Пока перебои, новые соединения клиентов выходят с собственного адреса сервера; открытые "
+            "соединения не обрываются. На WARP трафик возвращается сам после 90 с проверок без задержек: "
+            "подробно - exit-warp status."
+        ])
+        # Итог - после получаса через WARP без перебоев, один раз.
+        moment = self.until_warp(now + 630)
+        self.ticks(moment + 10, 179, step=10)
+        self.assertEqual(len(self.server.notices), 1)
+        self.ticks(moment + 1800, 2, step=10)
+        self.assertEqual(len(self.server.notices), 2)
+        summary = self.server.notices[1]
+        self.assertTrue(summary.startswith("AWG EXIT: перебои WARP закончились. Длились 12 мин: трафик уходил на "
+                                           "прямой выход 1 раз, напрямую в сумме 12 мин"), summary)
+        self.assertTrue(summary.endswith("Сейчас: через WARP 30 мин без перебоев."), summary)
+
+    def test_third_departure_opens_the_period(self) -> None:
+        moment = self.bring_up()
+        for _ in range(3):
+            self.stall(moment + 10, 30)
+            moment = self.until_warp(moment + 40) + 300
+            self.ticks(moment - 290, 29, step=10)
+        notices = self.server.notices
+        self.assertEqual(len(notices), 1)
+        self.assertRegex(notices[0], r"^AWG EXIT: WARP работает с перебоями: за \d+ мин данные через туннель 3 раза "
+                                     r"шли с задержкой в секунды\.")
+
+    def test_reminder_every_six_hours_while_the_period_lasts(self) -> None:
+        now = self.bring_up()
+        self.stall(now + 10, 7 * 3600, step=60)
+        reminders = [text for text in self.server.notices if text.startswith("AWG EXIT: WARP всё ещё с перебоями")]
+        self.assertEqual(len(reminders), 1)
+        self.assertIn("трафик уходил на прямой выход 1 раз, напрямую в сумме 6 ч", reminders[0])
+        self.assertIn("Сейчас трафик идёт напрямую", reminders[0])
+
+    def test_daily_cap_counts_everything_but_setup_messages(self) -> None:
+        state = warp.empty_state(self.cfg, 1000)
+        for index in range(7):
+            warp.queue_notice(self.cfg, state, f"сообщение {index}", 1000 + index)
+        self.assertEqual([item["text"] for item in state["notices"]][-1], "сообщение 5",
+                         "в очереди не больше четырёх, но в счёт идут все шесть")
+        self.assertEqual(state["notices_day"], {"day": "1970-01-01", "count": 6, "dropped": 1})
+        self.assertTrue(warp.queue_notice(self.cfg, state, "не настраивается", 1010, kind="setup"))
+        self.assertIn("сообщение в Telegram не отправлено: за сутки их уже 6", self.logged)
+        # Новые сутки - новый счёт, и первое сообщение говорит о неотправленных вчера.
+        self.assertTrue(warp.queue_notice(self.cfg, state, "завтра", 1000 + 86400))
+        self.assertEqual(state["notices_day"]["count"], 1)
+        self.assertEqual(state["notices"][-1]["text"], (
+            "завтра 1970-01-01 не отправлено сообщений сверх 6 за сутки: 1; история переходов - в exit-warp status."
+        ))
+        self.assertTrue(warp.queue_notice(self.cfg, state, "ещё", 1000 + 86401))
+        self.assertEqual(state["notices"][-1]["text"], "ещё")
+
+    def test_hard_departure_does_not_claim_that_connections_survive(self) -> None:
+        # Туннель не отвечал: соединения через WARP оборваны сразу (depart).
+        state = warp.empty_state(self.cfg, 5000)
+        state["sticky"]["ok"] = True
+        episode = {"start": 4000, "departures": 1, "from_warp": True, "hard": True, "reason": "нет рукопожатия"}
+        text = warp.episode_open_message(self.cfg, state, episode, 5000)
+        self.assertIn("соединения, открытые через WARP, оборваны, и приложения открывают их заново напрямую", text)
+        self.assertNotIn("открытые соединения не обрываются", text)
+        episode["hard"] = False
+        self.assertIn("открытые соединения не обрываются", warp.episode_open_message(self.cfg, state, episode, 5000))
+
+    def test_alerts_go_beyond_the_daily_cap_but_not_without_limit(self) -> None:
+        state = warp.empty_state(self.cfg, 1000)
+        for index in range(6):
+            self.assertTrue(warp.queue_notice(self.cfg, state, f"сообщение {index}", 1000 + index))
+        self.assertFalse(warp.queue_notice(self.cfg, state, "сводка", 1010))
+        for index in range(warp.ALERT_EXTRA):
+            self.assertTrue(warp.queue_notice(self.cfg, state, f"важное {index}", 1020 + index, kind="alert"))
+        self.assertFalse(warp.queue_notice(self.cfg, state, "ещё важное", 1030, kind="alert"))
+        self.assertEqual(state["notices_day"], {"day": "1970-01-01", "count": 9, "dropped": 2})
+
+    def test_nothing_answers_is_reported_even_after_the_daily_cap(self) -> None:
+        # Шесть сообщений за сутки уже ушли (частые периоды перебоев). Сообщение
+        # «не отвечает ни один протокол» с советом exit-path prefer всё равно уходит,
+        # и отметка о нём ставится только тогда.
+        self.cfg.data_dir.mkdir(parents=True, exist_ok=True)
+        state = warp.empty_state(self.cfg, 5000)
+        state["notices_day"] = {"day": warp.utc_day(5000), "count": 6, "dropped": 0}
+        warp.declare_nothing_answers(self.cfg, state, 5000)
+        self.assertEqual(len(state["notices"]), 1)
+        self.assertIn("ни WireGuard, ни MASQUE не отвечают", state["notices"][0]["text"])
+        self.assertEqual(warp.read_word(self.cfg.transport_reported_file), "nothing")
+
+    def test_unqueued_transport_event_leaves_no_mark(self) -> None:
+        self.cfg.data_dir.mkdir(parents=True, exist_ok=True)
+        state = warp.empty_state(self.cfg, 5000)
+        state["notices_day"] = {"day": warp.utc_day(5000), "count": 6 + warp.ALERT_EXTRA, "dropped": 0}
+        warp.declare_nothing_answers(self.cfg, state, 5000)
+        self.assertEqual(state["notices"], [])
+        self.assertEqual(warp.read_word(self.cfg.transport_reported_file), "",
+                         "не ушедшее сообщение не помечено отправленным: о следующем таком случае сообщат")
+
+    def test_state_is_written_before_sending_and_one_message_goes_per_check(self) -> None:
+        now = self.bring_up()
+        seen = []
+        self.server.on_notify = lambda text: seen.append(
+            json.loads((self.dir / "run" / "state.json").read_text(encoding="utf-8"))["checked"]
         )
+        state = warp.read_state(self.cfg, now)
+        state["notices"] = [{"text": "первое", "at": now}, {"text": "второе", "at": now}]
+        warp.write_state(self.cfg, state)
+        self.tick(now + 10)
+        self.assertEqual((self.server.notices, seen), (["первое"], [now + 10]))
+        self.tick(now + 20)
+        self.assertEqual(self.server.notices, ["первое", "второе"])
+        self.assertEqual(self.server.notify_timeouts, [10, 10])
+
+    def test_period_survives_a_reboot(self) -> None:
+        now = self.bring_up()
+        self.stall(now + 10, 620)
+        self.assertEqual(len(self.server.notices), 1)
+        # Перезагрузка: /run пуст, период перебоев и счёт сообщений лежат в /var/lib.
+        (self.dir / "run" / "state.json").unlink()
+        state = self.stall(now + 1000, 300)
+        self.assertIsNotNone(state["episode"])
+        self.assertTrue(state["episode"]["opened"])
+        self.assertEqual(len(self.server.notices), 1, "о том же периоде заново не сообщается")
+        self.assertEqual(state["notices_day"]["count"], 1)
 
     def test_two_exits_sign_their_messages(self) -> None:
         self.document["server_label"] = "резервный EXIT"
         self.cfg = warp.Config(self.document)
         now = self.bring_up()
-        self.break_handshake()
-        self.ticks(now + 30, 3)
-        self.assertTrue(self.server.notices[0].endswith("5 мин подряд. Сервер: резервный EXIT."))
-        self.assertTrue(warp.recovery_message(self.cfg, 400).endswith("адреса сервера. Сервер: резервный EXIT."))
+        self.stall(now + 10, 620)
+        self.assertTrue(self.server.notices[0].endswith("подробно - exit-warp status. Сервер: резервный EXIT."))
+        self.assertTrue(warp.transport_line_message(self.cfg, "masque", 0).endswith("Сервер: резервный EXIT."))
 
     def test_unconfigured_telegram_is_not_an_error(self) -> None:
         self.server.notify_code = 3
         now = self.bring_up()
-        self.break_handshake()
-        state = self.ticks(now + 30, 3)
+        state = self.stall(now + 10, 630)
         self.assertEqual(state["notices"], [], "код 3: Telegram не настроен, повторять нечего")
 
     def test_undelivered_message_is_sent_again_later(self) -> None:
         now = self.bring_up()
         self.server.notify_code = 1
-        self.break_handshake()
-        state = self.ticks(now + 30, 4)
+        state = self.stall(now + 10, 630)
         self.assertEqual(len(state["notices"]), 1)
         self.assertEqual(self.server.notices, [])
         self.server.notify_code = 0
-        state = self.tick(now + 150)
+        state = self.tick(now + 700)
         self.assertEqual(state["notices"], [])
         self.assertEqual(len(self.server.notices), 1)
 
@@ -1131,16 +1614,20 @@ class NoticeTests(WarpCase):
         self.document["notify_command"] = []
         self.cfg = warp.Config(self.document)
         now = self.bring_up()
-        self.break_handshake()
-        state = self.ticks(now + 30, 3)
+        state = self.stall(now + 10, 630)
         self.assertEqual((state["mode"], state["notices"]), ("direct", []))
         self.assertFalse([argv for argv in self.server.calls if argv[0] == NOTIFY])
 
     def test_every_switch_is_logged(self) -> None:
         now = self.bring_up()
         self.break_handshake()
-        self.ticks(now + 30, 3)
-        self.assertTrue(any(line.startswith("AWG EXIT: выход через WARP отключён") for line in self.logged))
+        self.ticks(now + 10, 2, step=10)
+        self.assertTrue(any(line.startswith("зарубежный трафик переведён на прямой выход: последнее рукопожатие")
+                            for line in self.logged))
+        self.server.handshake_age = 20
+        self.until_warp(now + 30)
+        self.assertTrue(any(line.startswith("зарубежный трафик снова идёт через WARP: перерыв длился")
+                            for line in self.logged))
 
 
 class ReportTests(WarpCase):
@@ -1227,11 +1714,44 @@ class ScreenTests(WarpCase):
         order = [text.index(title) for title in ("▌ СОСТОЯНИЕ", "▌ ПРОВЕРКИ", "▌ ПОСЛЕДНИЕ ПЕРЕКЛЮЧЕНИЯ", "┌")]
         self.assertEqual(order, sorted(order))
         self.assertIn("WARN  exit-warp: выход в интернет: напрямую, WARP не отвечает", text)
-        self.assertRegex(text, r"Возврат на WARP +сам, когда туннель исправен 5 мин подряд; сейчас не исправен")
+        self.assertRegex(text, r"Возврат на WARP +сам, после 90 с проверок без задержек: накоплено 0 с;")
+        self.assertRegex(text, r"Срок проверки +90 с: обычный срок; за час уходов с WARP: 1")
         self.assertRegex(text, r"Связь сервера +● напрямую те же адреса отвечают")
         self.assertTrue(plain[-1].startswith("└"))
         for line in plain:
             self.assertLessEqual(len(line), 96, line)
+
+    def test_status_while_direct_explains_the_return_and_the_connections(self) -> None:
+        now = self.bring_up()
+        self.server.warp_delay = SLOW
+        state = self.ticks(now + 10, 2, step=10)
+        rows = {label: (value, level) for label, value, level in warp.state_rows(self.cfg, state, now + 20)}
+        self.assertTrue(rows["Причина"][0].startswith("через WARP данные идут с задержкой"))
+        self.assertEqual(rows["Соединения через WARP"][0], (
+            f"остаются до {warp.format_time(now + 140)}, затем обрываются, если перебой продолжается"
+        ))
+        self.assertRegex(rows["Качество WARP"][0], r"^\d+ из 100 · за минуту быстрые \d+ из \d+ проверок")
+        self.assertEqual(rows["Соединения клиентов"], ("каждое остаётся на своём пути при переключении", ""))
+        self.assertEqual(rows["Перебои"][1], "WARN")
+        self.assertIn("уходов с WARP 1", rows["Перебои"][0])
+        # На WARP: порог ухода и время, когда оставшиеся напрямую переходят на WARP.
+        self.server.warp_delay = FAST
+        moment = now + 30
+        while state["mode"] != "warp":
+            state = self.tick(moment)
+            moment += 10
+        rows = {label: (value, level) for label, value, level in warp.state_rows(self.cfg, state, moment)}
+        self.assertEqual(rows["Уход с WARP"][0], "если качество упадёт ниже 55 или туннель перестанет отвечать")
+        self.assertIn("оставшиеся напрямую переводятся на WARP в", rows["Соединения клиентов"][0])
+        # Число соединений по путям - только у root.
+        self.server.connections = {WARP_MARK: 3, DIRECT_MARK: 1}
+        with mock.patch.object(warp.os, "geteuid", return_value=0):
+            counts = warp.connection_counts(self.cfg, state)
+        self.assertEqual(counts, {"warp": 3, "direct": 1})
+        rows = {label: value for label, value, _level in warp.state_rows(self.cfg, state, moment, counts)}
+        self.assertTrue(rows["Соединения клиентов"].startswith("через WARP 3 · напрямую 1: каждое остаётся"))
+        with mock.patch.object(warp.os, "geteuid", return_value=1000):
+            self.assertIsNone(warp.connection_counts(self.cfg, state))
 
     def test_screen_differs_from_plain_elements_only_by_colour(self) -> None:
         now = self.bring_up()
@@ -1296,7 +1816,7 @@ class CommandLineTests(WarpCase):
 
     def test_tick_and_operator_commands_work_through_the_command_line(self) -> None:
         self.assertEqual(self.call("tick")[0], 0)
-        self.assertEqual(self.server.own_rules(), PERMANENT)
+        self.assertEqual(self.server.own_rules(), STICKY + PERMANENT)
         code, text, _ = self.call("off")
         self.assertEqual(code, 0)
         self.assertIn("Выход через WARP выключен", text)
@@ -1316,6 +1836,8 @@ class CommandLineTests(WarpCase):
             f"INFO\tСервер Cloudflare: {ENDPOINT_ADDRESS}:2408 · отправлено 15.2 КБ, получено 9.0 КБ\n"
             "OK\tАдреса вне Cloudflare: через WARP отвечают 3 из 3, нужно 2 · TLS 0.05 с, 0.05 с, 0.05 с\n"
             "OK\tСтраница Cloudflare: warp=on\n"
+            "OK\tКачество проверки: 100 из 100 (быстро, быстро, быстро): без задержки\n"
+            "INFO\tКачество WARP: 29 из 100 по проверкам сторожа\n"
             "Туннель WARP исправен.\n",
         )
         self.assertEqual(self.server.changes(), [])
@@ -1323,12 +1845,41 @@ class CommandLineTests(WarpCase):
         code, text, _ = self.call("check")
         self.assertEqual(code, 1)
         self.assertIn("FAIL\tСтраница Cloudflare: warp=off\n", text)
+        self.assertIn("FAIL\tКачество проверки: 0 из 100 (быстро, быстро, быстро): туннель не отвечает\n", text)
         self.assertIn("OK\tСвязь сервера: напрямую те же адреса отвечают\n", text)
+        self.server.trace = "on"
+        # Качество - по двум лучшим адресам из трёх: (1 + 0,5) / 2.
+        self.server.tls_outcome = [SLOW, 1.5, FAST]
+        code, text, _ = self.call("check")
+        self.assertIn("OK\tКачество проверки: 75 из 100 (медленно, с задержкой, быстро): без задержки\n", text)
+        # Задержка входит в оценку средним весом всех трёх: (0 + 0,5 + 0,5) / 3.
+        self.server.tls_outcome = [SLOW, 1.5, 1.5]
+        code, text, _ = self.call("check")
+        self.assertIn(
+            "FAIL\tКачество проверки: 33 из 100 (медленно, с задержкой, с задержкой): считается задержкой\n", text
+        )
         code, text, _ = self.call("check", style="fancy")
         self.assertIn("\x1b[", text)
         text = re.sub(r"\x1b\[[0-9;]*m", "", text)
         self.assertIn("▌ ПРОВЕРКИ", text)
-        self.assertIn("FAIL  exit-warp: туннель WARP неисправен", text)
+
+    def test_json_keeps_every_old_key_and_adds_the_decision(self) -> None:
+        for _ in range(3):
+            self.call("tick")
+        document = json.loads(self.call("status", "--json", root=False)[1])
+        state = document["state"]
+        for key in ("mode", "since", "reason", "fail", "healthy_since", "recover_seconds", "last_fallback",
+                    "checked", "checks", "transport", "degraded", "degraded_both", "masque_reason", "nothing_answers"):
+            self.assertIn(key, state)
+        self.assertIsNone(state["degraded_both"])
+        self.assertEqual(state["recover_seconds"], 60)
+        self.assertEqual((document["logic"], document["hold"], document["hold_reason"]), (2, 60, "start"))
+        for key in ("quality", "credit", "penalty", "connections"):
+            self.assertIn(key, document)
+        self.assertIsNone(document["connections"], "без root соединения не считаются")
+        for key in ("quality", "credit", "penalty", "lulls", "samples", "sticky", "episode", "backoff", "redial",
+                    "drain_until", "linger_at", "logic_error"):
+            self.assertIn(key, state)
 
     def test_check_without_a_tunnel_says_so(self) -> None:
         code, text, _ = self.call("check")
@@ -1348,11 +1899,13 @@ class CommandLineTests(WarpCase):
         self.assertIn("Настройки сторожа WARP не читаются", err.getvalue())
 
     def test_bad_settings_are_refused(self) -> None:
-        for key, value in (("probe_quorum", 4), ("interface", "bad name"), ("recover_max_seconds", 10),
-                           ("fail_threshold", 0), ("listen_port", 0)):
-            with self.subTest(key=key), self.assertRaises(ValueError):
+        for key, value in (("probe_quorum", 4), ("interface", "bad name"), ("fail_threshold", 0), ("listen_port", 0),
+                           ("quality_leave", 90), ("quality_return", 101), ("probe_good", 3), ("hold_base", 0),
+                           ("hold_max", 4000), ("redial_schedule", [300, 120]), ("redial_schedule", []),
+                           ("rule_priority", 2), ("lull_factor", 0.5), ("transport_backoff_seconds", 9000),
+                           ("notice_daily_cap", 0), ("drain_seconds", -1)):
+            with self.subTest(key=key, value=value), self.assertRaises(ValueError):
                 warp.Config({**self.document, key: value})
-
 
 class TraceTests(unittest.TestCase):
     def test_only_the_warp_line_counts(self) -> None:
@@ -1428,7 +1981,7 @@ class MasqueCase(WarpCase):
         self.document["masque"] = {
             "enabled": True, "binary": str(self.usque), "config": str(self.usque_config),
             "unit": MASQUE_UNIT, "unit_dir": str(self.unit_dir), "port": 443,
-            "give_up_seconds": self.GIVE_UP, "retry_wireguard_seconds": self.RETRY,
+            "retry_wireguard_seconds": self.RETRY,
         }
         self.cfg = warp.Config(self.document)
 
@@ -1449,10 +2002,12 @@ class MasqueCase(WarpCase):
         return moment
 
     def nothing_answers(self, start: int = 1000) -> int:
-        """Не отвечают оба протокола. Возвращает время, когда сторож это установил."""
+        """Не отвечают оба протокола. Возвращает время, когда сторож это установил и вернулся на MASQUE."""
         self.server.masque_works = False
         moment = self.silent_wireguard(start)
-        moment, _state = self.run_until(moment + 30, lambda state: state["nothing_answers"])
+        moment, _state = self.run_until(
+            moment + 30, lambda state: state["nothing_answers"] and state["transport"] == "masque"
+        )
         return moment
 
     def notices_about(self, phrase: str) -> list[str]:
@@ -1464,42 +2019,42 @@ class MasqueCase(WarpCase):
 
 
 class MasqueSwitchTests(MasqueCase):
-    def test_exactly_one_silent_wireguard_round_turns_masque_on(self) -> None:
+    def test_silent_wireguard_gives_way_to_masque_after_the_trial_time(self) -> None:
         self.server.handshake_age = None
-        state = self.ticks(1000, self.ROUND - 1)
-        self.assertEqual(state["transport"], "wireguard", "круг ещё не пройден")
+        state = self.ticks(1000, 2)
+        self.assertEqual(state["mode"], "direct")
+        state = self.ticks(1060, 9)
+        self.assertEqual(state["transport"], "wireguard", "пять минут на прямом выходе ещё не прошли")
         self.assertEqual(self.server.service, "inactive")
         self.assertFalse([argv for argv in self.server.calls if argv[:2] == ["systemctl", "start"]])
-        state = self.tick(1000 + 30 * (self.ROUND - 1))
+        state = self.tick(1330)
         self.assertEqual(state["transport"], "masque")
         self.assertEqual(
             (state["wireguard_silent"], state["masque_silent"], state["nothing_answers"]), (True, False, False)
         )
-        self.assertEqual(state["wireguard_tried"], 1210)
+        self.assertEqual((state["wireguard_tried"], state["masque_reason"]), (1330, "silent"))
+        self.assertEqual(state["backoff"]["wireguard"], {"until": 1330 + 1200, "len": 2400, "answered": False})
         # Следующая проверка убирает интерфейс WireGuard и запускает службу.
-        self.tick(1240)
+        self.tick(1360)
         self.assertEqual(self.server.service, "active")
         self.assertEqual(self.server.interfaces[IFACE]["kind"], "tun")
         self.assertIn(["systemctl", "start", "--no-block", MASQUE_UNIT], self.server.calls)
-        self.assertEqual(self.notices_about("включён второй протокол WARP, MASQUE"), [
-            "AWG EXIT: вариант WireGuard этому серверу не отвечает: включён второй протокол WARP, MASQUE. "
-            "Трафик перейдёт на WARP, когда туннель MASQUE подтвердит исправность."
-        ])
+        self.assertEqual(self.notices_about("MASQUE"), [], "о смене протокола сообщает итог периода")
 
     def test_healthy_masque_takes_the_traffic_with_the_same_rules_and_firewall(self) -> None:
         moment = self.silent_wireguard()
         moment, state = self.run_until(moment + 30, lambda state: state["mode"] == "warp")
         self.assertEqual(state["transport"], "masque")
-        self.assertEqual(self.server.own_rules(), PERMANENT + SWITCH)
+        self.assertEqual(self.server.own_rules(), STICKY + PERMANENT + SWITCH)
         self.assertEqual(self.server.firewall, FIREWALL)
         self.assertEqual(self.server.routes, {str(TABLE): [f"default dev {IFACE} scope link"]})
         self.assertEqual(self.marker("transport"), "masque\n")
         self.assertEqual(
             (state["wireguard_silent"], state["masque_silent"], state["nothing_answers"]), (False, False, False)
         )
-        # Трафик шёл напрямую после отказа WireGuard: возврат занял положенный срок.
-        self.assertEqual(moment - state["healthy_since"], 300)
-        self.assertIn("выход через WARP восстановлен", self.server.notices[-1])
+        # Свежий туннель другого протокола: обычный срок, без чужого штрафа.
+        self.assertEqual(state["recover_seconds"], 90)
+        self.assertEqual(state["penalty"]["masque"], 0)
 
     def test_rules_routes_and_firewall_do_not_depend_on_the_transport(self) -> None:
         def network() -> str:
@@ -1522,9 +2077,11 @@ class MasqueSwitchTests(MasqueCase):
         # assert_own_traffic_stays_direct выполнялась после каждой проверки; здесь
         # то же названо явно для туннеля MASQUE.
         selectors = [rule[1][0] for rule in self.server.own_rules() if str(TABLE) in rule[1]]
-        self.assertEqual(selectors, ["oif", "iif", "uidrange"])
+        self.assertEqual(selectors, ["fwmark", "oif", "iif", "uidrange"])
         for argv in self.server.calls:
-            self.assertNotIn("fwmark", argv)
+            if "fwmark" in argv:
+                self.assertEqual(argv[:4], ["ip", "-4", "rule", "add"])
+                self.assertIn((int(argv[5]), argv[6:]), STICKY)
             if argv[:4] == ["ip", "-4", "route", "replace"]:
                 self.assertEqual(argv[-2:], ["table", str(TABLE)])
 
@@ -1586,8 +2143,7 @@ class MasqueSwitchTests(MasqueCase):
         moment, state = self.run_until(moment + 610, lambda state: state["mode"] == "warp", step=10)
         self.assertEqual(state["transport"], "masque")
         self.assertEqual(self.server.wireguard_links_created(), 0)
-        # О протоколе уже сообщалось до перезагрузки.
-        self.assertEqual(len(self.notices_about("включён второй протокол")), 1)
+        self.assertEqual(self.marker("transport"), "masque\n")
 
     def test_remembered_transport_is_only_the_one_that_carried_traffic(self) -> None:
         # MASQUE включён, но трафик через него не пошёл: запоминать нечего.
@@ -1607,7 +2163,7 @@ class MasqueSwitchTests(MasqueCase):
         (self.dir / "lib").mkdir()
         (self.dir / "lib" / "transport").write_text("masque\n", encoding="utf-8")
         self.usque.unlink()
-        state = self.ticks(1000, 3)
+        state = self.ticks(1000, 7, step=10)
         self.assertEqual((state["mode"], state["transport"]), ("warp", "wireguard"))
         self.assertEqual(self.server.interfaces[IFACE]["kind"], "wireguard")
 
@@ -1616,14 +2172,17 @@ class MasqueSwitchTests(MasqueCase):
         self.server.handshake_age = None
         self.server.direct_answers = 0
         state = self.ticks(1000, self.ROUND * 3)
-        self.assertEqual((state["transport"], state["endpoint"]["steps"]), ("wireguard", 0))
+        self.assertEqual((state["mode"], state["transport"], state["endpoint"]["steps"]), ("starting", "wireguard", 0))
         self.assertEqual(self.server.endpoint(), f"{ENDPOINT_ADDRESS}:2408")
         self.server.direct_answers = 3
-        state = self.ticks(1000 + 30 * self.ROUND * 3, self.ROUND)
-        self.assertEqual(state["transport"], "masque", "связь вернулась: круг пройден, как обычно")
-
+        back = 1000 + 30 * self.ROUND * 3
+        moment, state = self.run_until(back, lambda state: state["transport"] == "masque")
+        # Связь вернулась: две проверки до прямого выхода, затем пять минут до пробы MASQUE.
+        self.assertLessEqual(moment - back, 30 + 300 + 30)
 
 class MasqueGiveUpTests(MasqueCase):
+    """MASQUE не отвечает: проба WireGuard; не отвечают оба - MASQUE и редкие попытки WireGuard."""
+
     def start_on_masque(self) -> None:
         """Сервер, на котором в прошлый раз работал MASQUE."""
         (self.dir / "lib").mkdir(exist_ok=True)
@@ -1631,37 +2190,49 @@ class MasqueGiveUpTests(MasqueCase):
         self.server.handshake_age = None
         self.server.masque_works = False
 
-    def test_unhealthy_masque_gives_way_to_one_wireguard_round_and_comes_back(self) -> None:
+    def test_unhealthy_masque_gives_way_to_wireguard_and_comes_back_after_its_backoff(self) -> None:
         self.start_on_masque()
-        state = self.ticks(1000, 30)
-        self.assertEqual(state["transport"], "masque", "870 секунд из 900")
+        state = self.ticks(1000, 11)
+        self.assertEqual(state["transport"], "masque", "пять минут на прямом выходе ещё не прошли")
         self.assertEqual(self.server.wireguard_links_created(), 0)
-        state = self.tick(1900)
+        state = self.tick(1330)
         self.assertEqual((state["transport"], state["masque_silent"]), ("wireguard", True))
         self.assertFalse(state["nothing_answers"], "WireGuard ещё не пробовали")
-        # Служба остановлена, интерфейс usque заменён интерфейсом WireGuard.
-        self.tick(1930)
+        # Следующая проверка останавливает службу и заменяет интерфейс usque интерфейсом WireGuard.
+        self.tick(1360)
         self.assertEqual(self.server.service, "inactive")
         self.assertEqual(self.server.interfaces[IFACE]["kind"], "wireguard")
         self.assertIn(["systemctl", "stop", MASQUE_UNIT], self.server.calls)
-        # Ровно один круг WireGuard, затем снова MASQUE.
-        state = self.ticks(1960, self.ROUND - 2)
-        self.assertEqual(state["transport"], "wireguard")
-        state = self.tick(1930 + 30 * (self.ROUND - 1))
-        self.assertEqual(state["transport"], "masque")
-        self.tick(1930 + 30 * self.ROUND)
+        # MASQUE отложен на 20 минут; WireGuard тоже молчит - потом снова MASQUE,
+        # и тогда уже известно, что не отвечают оба.
+        moment, state = self.run_until(1390, lambda state: state["transport"] == "masque")
+        self.assertEqual(moment, 1330 + 1200)
+        self.assertTrue(state["nothing_answers"])
+        self.tick(moment + 30)
         self.assertEqual(self.server.service, "active")
-        self.assertEqual(self.server.interfaces[IFACE]["kind"], "tun")
 
     def test_time_without_uplink_is_not_counted_against_masque(self) -> None:
         self.start_on_masque()
         self.server.direct_answers = 0
         state = self.ticks(1000, 60)
-        self.assertEqual((state["transport"], state["masque_silent"]), ("masque", False))
+        self.assertEqual((state["mode"], state["transport"], state["masque_silent"]), ("starting", "masque", False))
         self.server.direct_answers = 3
-        state = self.ticks(2800, 29)
-        self.assertEqual(state["transport"], "masque", "срок считается с последней проверки без связи")
-        self.assertEqual(self.tick(3670)["transport"], "wireguard")
+        state = self.ticks(2800, 11)
+        self.assertEqual(state["transport"], "masque", "срок считается с возвращения связи")
+        moment, _state = self.run_until(3130, lambda state: state["transport"] == "wireguard")
+        self.assertLessEqual(moment, 2830 + 300 + 30)
+
+    def test_offline_checks_pause_the_trial_clock(self) -> None:
+        self.start_on_masque()
+        state = self.ticks(1000, 5)
+        self.assertEqual(state["mode"], "direct")
+        since = state["attempt_since"]
+        self.server.direct_answers = 0
+        state = self.ticks(1150, 20)
+        self.assertEqual(state["attempt_since"], since + 600, "двадцать проверок без связи - 600 секунд паузы")
+        self.server.direct_answers = 3
+        moment, _state = self.run_until(1750, lambda state: state["transport"] == "wireguard")
+        self.assertEqual(moment, since + 600 + 300)
 
     def test_healthy_masque_is_never_left(self) -> None:
         moment = self.silent_wireguard()
@@ -1671,17 +2242,16 @@ class MasqueGiveUpTests(MasqueCase):
         self.assertEqual((state["mode"], state["transport"]), ("warp", "masque"))
         self.assertEqual(self.server.changes(), [])
 
-    def test_failure_after_days_of_work_gets_the_whole_give_up_time(self) -> None:
-        # Срок отсчитывается от последней исправной проверки, а не от включения MASQUE.
+    def test_failure_after_days_of_work_gets_the_whole_trial_time(self) -> None:
         moment = self.silent_wireguard()
         moment, _state = self.run_until(moment + 30, lambda state: state["mode"] == "warp")
         healthy = moment + 3 * 86400
         self.tick(healthy)
         self.server.masque_works = False
-        state = self.ticks(healthy + 30, 29)
+        state = self.ticks(healthy + 30, 2)
         self.assertEqual((state["mode"], state["transport"]), ("direct", "masque"))
-        left, _state = self.run_until(healthy + 900, lambda state: state["transport"] == "wireguard")
-        self.assertEqual(left, healthy + 900)
+        left, _state = self.run_until(healthy + 90, lambda state: state["transport"] == "wireguard")
+        self.assertEqual(left, healthy + 60 + 300)
 
     def test_both_silent_is_declared_once_and_wireguard_is_then_tried_rarely(self) -> None:
         declared = self.nothing_answers()
@@ -1698,10 +2268,9 @@ class MasqueGiveUpTests(MasqueCase):
         self.assertEqual(state["transport"], "masque")
         self.assertEqual(self.server.wireguard_links_created(), 0)
         moment, state = self.run_until(tried + self.RETRY, lambda state: state["transport"] == "wireguard")
-        self.assertEqual(moment, tried + self.RETRY)
-        # Круг WireGuard снова без ответа: обратно на MASQUE, срок отсчитывается заново.
+        self.assertLessEqual(moment - (tried + self.RETRY), 30)
+        # WireGuard снова без ответа: обратно на MASQUE, срок отсчитывается заново.
         moment, state = self.run_until(moment + 30, lambda state: state["transport"] == "masque")
-        self.assertEqual(moment, tried + self.RETRY + 30 * self.ROUND)
         self.assertEqual(state["wireguard_tried"], moment)
         state = self.ticks(moment + 600, 20, step=600)
         self.assertEqual(state["transport"], "masque")
@@ -1715,15 +2284,11 @@ class MasqueGiveUpTests(MasqueCase):
         self.assertEqual(len(self.notices_about("ни WireGuard, ни MASQUE не отвечают")), 1)
         self.assertEqual(self.notices_about("включён второй протокол"), [])
 
-    def test_switching_transports_does_not_repeat_the_fallback_notice(self) -> None:
+    def test_switching_transports_does_not_repeat_messages(self) -> None:
         declared = self.nothing_answers()
         self.ticks(declared + 600, 80, step=600)
-        fallbacks = [
-            text for text in self.server.notices
-            if "выход через WARP отключён" in text or "выход через WARP не включился" in text
-        ]
-        self.assertEqual(len(fallbacks), 1)
-        self.assertEqual(len(self.server.notices), 3, "отказ, включение MASQUE, не отвечает ничего")
+        self.assertEqual(len(self.notices_about("ни WireGuard, ни MASQUE не отвечают")), 1)
+        self.assertEqual(len(self.notices_about("выход через WARP не включается")), 1)
         self.assertEqual([event["to"] for event in self.events()], ["direct"])
 
     def test_nothing_is_reported_again_after_a_reboot(self) -> None:
@@ -1736,10 +2301,8 @@ class MasqueGiveUpTests(MasqueCase):
         self.server.routes.clear()
         self.server.firewall.clear()
         moment, state = self.run_until(declared + 3000, lambda state: state["nothing_answers"])
-        self.assertEqual(state["transport"], "masque")
-        # После перезагрузки заново приходит только сообщение о том, что WARP не включился.
-        self.assertEqual(len(self.server.notices), sent + 1)
-        self.assertIn("выход через WARP не включился", self.server.notices[-1])
+        # Период перебоев продолжается: он лежит в /var/lib, о нём уже сообщено.
+        self.assertEqual(len(self.server.notices), sent)
 
     def test_success_clears_the_flag_and_the_next_case_is_reported_again(self) -> None:
         declared = self.nothing_answers()
@@ -1757,8 +2320,7 @@ class MasqueGiveUpTests(MasqueCase):
         self.server.masque_works = False
         self.run_until(moment + 30, lambda state: state["nothing_answers"])
         self.assertEqual(len(self.notices_about("ни WireGuard, ни MASQUE не отвечают")), 2)
-        # О включении MASQUE второй раз не сообщается: он и так был включён.
-        self.assertEqual(len(self.notices_about("включён второй протокол")), 1)
+        self.assertEqual(self.notices_about("включён второй протокол"), [])
 
     def test_wireguard_that_answers_again_takes_the_traffic_back(self) -> None:
         declared = self.nothing_answers()
@@ -1775,12 +2337,12 @@ class MasqueGiveUpTests(MasqueCase):
         self.assertEqual(self.marker("transport-reported"), "")
         self.assertEqual(warp.report_row(self.cfg, state, moment)[1], "выход в интернет: через WARP")
 
-    def test_operator_off_sends_nothing_about_the_transports(self) -> None:
+    def test_operator_off_changes_and_sends_nothing_about_the_transports(self) -> None:
         warp.write_operator(self.cfg, True)
         self.server.masque_works = False
         self.server.handshake_age = None
-        _moment, state = self.run_until(1000, lambda state: state["nothing_answers"])
-        self.assertEqual(state["mode"], "off")
+        state = self.ticks(1000, 100)
+        self.assertEqual((state["mode"], state["transport"], state["nothing_answers"]), ("off", "wireguard", False))
         self.assertEqual(self.server.notices, [])
         self.assertEqual(self.marker("transport-reported"), "")
         # Оператор вернул автоматику: сторож узнаёт и сообщает заново.
@@ -1862,15 +2424,19 @@ class MasqueTunnelTests(MasqueCase):
     def test_service_that_dies_after_every_check_never_looks_like_a_working_tunnel(self) -> None:
         moment = self.silent_wireguard()
         moment, _state = self.run_until(moment + 30, lambda state: state["mode"] == "warp")
-        modes = []
+        modes, holds = [], []
         for index in range(60):
             # usque падает сразу после проверки и успевает подняться к следующей.
             self.server.routes.clear()
-            modes.append(self.tick(moment + 10 * (index + 1))["mode"])
+            state = self.tick(moment + 10 * (index + 1))
+            modes.append(state["mode"])
+            holds.append(state["recover_seconds"])
         self.assertEqual(modes[0], "direct")
-        # За десять минут трафик возвращался на WARP самое большее раз, после
-        # исправного срока, и следующая же проверка увела его обратно.
-        self.assertLessEqual(modes.count("warp"), 1)
+        # Каждый такой возврат обрывается при следующей проверке, и каждый уход
+        # удлиняет срок проверки: за десять минут не больше трёх возвратов.
+        self.assertLessEqual(modes.count("warp"), 3)
+        self.assertGreater(max(holds), 90)
+        self.assertEqual(len([cut for cut in self.server.cuts if cut == WARP_MARK]), modes.count("warp") + 1)
 
     def test_service_of_a_switched_off_masque_is_stopped_before_its_interface_is_deleted(self) -> None:
         moment = self.silent_wireguard()
@@ -1945,13 +2511,17 @@ class MasqueTunnelTests(MasqueCase):
             self.assertEqual(warp.masque_endpoint(self.cfg), "")
 
     def test_bad_masque_settings_are_refused(self) -> None:
-        for key, value in (("give_up_seconds", 0), ("retry_wireguard_seconds", 0), ("port", 70000),
+        for key, value in (("retry_wireguard_seconds", 0), ("port", 70000),
                            ("unit", "kalimera exit.service"), ("unit", "kalimera-exit-warp-masque.timer")):
             with self.subTest(key=key), self.assertRaises(ValueError):
                 warp.Config({**self.document, "masque": {**self.document["masque"], key: value}})
         with self.assertRaises(ValueError):
             warp.Config({**self.document, "masque": ["enabled"]})
-
+        # Срок прежней логики в старом файле настроек не мешает: он просто не используется.
+        self.assertEqual(
+            warp.Config({**self.document, "masque": {**self.document["masque"], "give_up_seconds": 900}}).obsolete,
+            ["masque.give_up_seconds"],
+        )
 
 class MasqueReportTests(MasqueCase):
     def on_masque(self) -> tuple[int, dict]:
@@ -1960,15 +2530,20 @@ class MasqueReportTests(MasqueCase):
 
     def test_report_row_names_masque_and_keeps_its_format(self) -> None:
         moment, state = self.on_masque()
+        # Период перебоев (WARP не включился на WireGuard) ещё открыт: строка говорит и о нём.
         self.assertEqual(
             list(warp.report_row(self.cfg, state, moment)),
-            ["OK", "выход в интернет: через WARP (MASQUE)", "без перерыва 0 с", ""],
+            ["OK", "выход в интернет: через WARP (MASQUE)", "без перерыва 0 с · с перебоями с 01-01 00:17 UTC", ""],
         )
         (self.dir / "config.json").write_text(json.dumps(self.document), encoding="utf-8")
         out = io.StringIO()
         with contextlib.redirect_stdout(out), mock.patch.object(warp.time, "time", return_value=moment + 10):
             self.assertEqual(warp.main(["status", "--report"], self.dir / "config.json"), 0)
-        self.assertEqual(out.getvalue(), "OK\x1fвыход в интернет: через WARP (MASQUE)\x1fбез перерыва 10 с\x1f\n")
+        self.assertEqual(
+            out.getvalue(),
+            "OK\x1fвыход в интернет: через WARP (MASQUE)\x1fбез перерыва 10 с · с перебоями с 01-01 00:17 UTC\x1f\n",
+        )
+        self.assertEqual(out.getvalue().count("\x1f"), 3)
 
     def test_json_carries_the_transport_and_the_flag(self) -> None:
         moment, _state = self.on_masque()
@@ -2107,7 +2682,11 @@ class MasqueReportTests(MasqueCase):
             f"AWG EXIT: {base}. Проверьте сервер. Сторож продолжает попытки: MASQUE - постоянно, "
             "WireGuard - раз в 6 ч. Сервер: резервный EXIT.",
         )
-        self.assertTrue(warp.masque_message(cfg).endswith("подтвердит исправность. Сервер: резервный EXIT."))
+        self.assertEqual(
+            warp.transport_line_message(cfg, "masque", 3600 * 14 + 240),
+            "AWG EXIT: выход через WARP идёт по MASQUE: WireGuard с 14:04 UTC работал с задержками данных. "
+            "Сервер: резервный EXIT.",
+        )
 
     def test_unhealthy_masque_checks_name_what_is_wrong(self) -> None:
         self.server.masque_works = False
@@ -2157,16 +2736,19 @@ class MasqueCommandTests(MasqueCase):
 
     def test_check_prints_the_masque_checks_and_changes_nothing(self) -> None:
         moment = self.silent_wireguard()
-        moment, _state = self.run_until(moment + 30, lambda state: state["mode"] == "warp")
+        moment, state = self.run_until(moment + 30, lambda state: state["mode"] == "warp")
         self.server.calls.clear()
         code, text = self.call("check", now=moment + 5)
         self.assertEqual(code, 0)
+        score = int(round(state["quality"]["masque"]))
         self.assertEqual(
             text,
             "OK\tСлужба MASQUE: работает, интерфейс создан\n"
             f"INFO\tСервер Cloudflare: {MASQUE_ENDPOINT}:443 · отправлено 20.0 КБ, получено 4.0 КБ\n"
             "OK\tАдреса вне Cloudflare: через WARP отвечают 3 из 3, нужно 2 · TLS 0.05 с, 0.05 с, 0.05 с\n"
             "OK\tСтраница Cloudflare: warp=on\n"
+            "OK\tКачество проверки: 100 из 100 (быстро, быстро, быстро): без задержки\n"
+            f"INFO\tКачество WARP: {score} из 100 по проверкам сторожа\n"
             "Туннель WARP исправен.\n",
         )
         self.assertEqual(self.server.changes(), [])
@@ -2203,16 +2785,19 @@ class SlowTunnelTests(WarpCase):
             "вне сети Cloudflare, ещё у 3 соединение открывается, а данные идут медленнее"
         ))
         self.assertIs(state["checks"]["degraded"], True)
+        self.assertEqual((state["checks"]["stall"], state["checks"]["hard"]), (True, False))
         self.assertEqual(state["checks"]["times"], [SLOW, SLOW, SLOW])
+        self.assertEqual(state["checks"]["classes"], ["S2", "S2", "S2"])
         rows = {label: (value, level) for label, value, level in warp.check_rows(self.cfg, state)}
         self.assertEqual(rows["Адреса вне Cloudflare"], (
             "через WARP отвечают 0 из 3, нужно 2 · TLS 3.00 с, 3.00 с, 3.00 с; дольше 2 с не считается",
             "FAIL",
         ))
-        state = self.ticks(moment + 60, 2)
+        state = self.tick(moment + 60)
         self.assertEqual(state["mode"], "direct")
-        self.assertEqual(state["degraded"]["wireguard"], [moment + 90])
-        self.assertIn("данные идут с задержкой", self.server.notices[-1])
+        self.assertEqual(state["departures"]["wireguard"], [moment + 60])
+        self.assertIn("данные идут с задержкой", state["reason"])
+        self.assertEqual(self.server.notices, [])
 
     def test_tcp_alone_no_longer_proves_a_working_tunnel(self) -> None:
         # Старая проверка открывала только TCP-соединение и такой туннель считала исправным.
@@ -2227,15 +2812,17 @@ class SlowTunnelTests(WarpCase):
         self.assertIn("TLS нет данных за 4 с, нет данных за 4 с, нет данных за 4 с", rows["Адреса вне Cloudflare"])
 
     def test_abrupt_outage_with_a_still_fresh_handshake_is_not_degraded(self) -> None:
-        # После обрыва рукопожатие остаётся «свежим» до трёх минут: это не перегрузка.
+        # После обрыва рукопожатие остаётся «свежим» до трёх минут: это не перегрузка,
+        # а туннель, который ничего не пропускает.
         moment = self.bring_up()
         self.server.warp_answers = 0
-        for index in range(3):
+        for index in range(2):
             self.server.handshake_age = 40 + 30 * index
             state = self.tick(moment + 30 * (index + 1))
         self.assertEqual(state["mode"], "direct")
         self.assertIs(state["checks"]["degraded"], False)
-        self.assertEqual(state["degraded"]["wireguard"], [])
+        self.assertIs(state["checks"]["hard"], True)
+        self.assertEqual(self.server.cuts, [WARP_MARK])
 
     def test_one_slow_address_is_within_the_quorum(self) -> None:
         moment = self.bring_up()
@@ -2251,10 +2838,10 @@ class SlowTunnelTests(WarpCase):
     def test_dead_tunnel_is_not_counted_as_degraded(self) -> None:
         moment = self.bring_up()
         self.break_handshake()
-        state = self.ticks(moment + 30, 3)
+        state = self.ticks(moment + 30, 2)
         self.assertEqual(state["mode"], "direct")
         self.assertIs(state["checks"]["degraded"], False)
-        self.assertEqual(state["degraded"]["wireguard"], [])
+        self.assertIs(state["checks"]["hard"], True)
 
     def test_without_masque_degraded_wireguard_keeps_its_transport(self) -> None:
         moment = self.bring_up()
@@ -2277,129 +2864,236 @@ class SlowTunnelTests(WarpCase):
                     warp.Config(dict(self.document, probe_timeout=4, probe_slow=value))
         self.assertEqual(warp.Config(dict(self.document, probe_timeout=1)).probe_slow, 1.0)
 
-
-class DegradedSwitchTests(MasqueCase):
-    """Протокол, который за час дважды ушёл с WARP при живом туннеле, уступает другому."""
-
-    def degrade(self, moment: int) -> tuple[int, dict]:
-        self.server.warp_delay = SLOW
-        return self.run_until(moment, lambda state: state["mode"] == "direct")
-
-    def heal(self, moment: int) -> tuple[int, dict]:
-        self.server.warp_delay = FAST
-        return self.run_until(moment, lambda state: state["mode"] == "warp")
-
-    def test_two_degraded_fallbacks_within_an_hour_turn_masque_on(self) -> None:
+    def test_medium_handshakes_count_half(self) -> None:
+        # 1-2 секунды - ещё ответ, но с задержкой: три таких адреса - задержка.
         moment = self.bring_up()
-        moment, state = self.degrade(moment)
-        self.assertEqual(state["transport"], "wireguard", "один уход с WARP - ещё не повод")
-        moment, state = self.heal(moment + 30)
-        self.assertEqual(state["transport"], "wireguard")
-        moment, state = self.degrade(moment + 30)
+        self.server.warp_delay = 1.5
+        state = self.tick(moment + 10)
+        self.assertEqual((state["checks"]["q"], state["checks"]["stall"]), (0.5, True))
+        self.assertEqual(state["checks"]["reason"], (
+            "через WARP данные идут с задержкой: TLS-рукопожатие быстрее 1 с завершают 0 из 3 адресов вне сети "
+            "Cloudflare, у 3 оно занимает 1-2 с"
+        ))
+        state = self.ticks(moment + 20, 6, step=10)
+        self.assertEqual(state["mode"], "direct", "ровная задержка 1,5 с уводит трафик")
+
+
+class TransportTrialTests(MasqueCase):
+    """Протокол, на котором трафик не возвращается на WARP, уступает другому; другой откладывается при неудаче."""
+
+    def slow_wireguard(self) -> None:
+        self.server.warp_delay = SLOW
+        self.server.masque_delay = FAST
+
+    def test_wireguard_that_stays_slow_gives_way_to_masque_after_five_minutes(self) -> None:
+        moment = self.bring_up()
+        self.slow_wireguard()
+        state = self.ticks(moment + 10, 2, step=10)
+        left = moment + 20
+        self.assertEqual(state["mode"], "direct")
+        state = self.ticks(left + 10, 28, step=10)
+        self.assertEqual(state["transport"], "wireguard", "290 секунд на прямом выходе")
+        state = self.tick(left + 300)
+        self.assertEqual((state["transport"], state["masque_reason"]), ("masque", "slow"))
+        self.assertEqual(state["backoff"]["wireguard"], {"until": left + 300 + 1200, "len": 2400, "answered": True})
+        # Свежий туннель другого протокола: оценка с нуля, свой штраф.
+        self.assertEqual((state["quality"]["masque"], state["penalty"]["masque"]), (0.0, 0.0))
+        moment, state = self.run_until(left + 310, lambda state: state["mode"] == "warp", step=10)
         self.assertEqual(state["transport"], "masque")
-        self.assertEqual(state["masque_reason"], "slow")
-        self.assertEqual(state["degraded"]["wireguard"], [])
-        self.assertEqual(self.notices_about("работает с перебоями"), [
-            "AWG EXIT: WARP по WireGuard работает с перебоями: за час 2 раза туннель был жив, а данные "
-            "через него не шли или шли с задержкой в секунды. Включён второй протокол WARP, MASQUE. "
-            "Трафик перейдёт на WARP, когда туннель MASQUE подтвердит исправность."
-        ])
+        self.assertLessEqual(moment - (left + 300), 100)
+        self.assertEqual(warp.exit_text(state), ("OK", "через WARP (MASQUE)"))
         rows = dict((label, value) for label, value, _level in warp.transport_rows(self.cfg, state, moment))
         self.assertEqual(rows["Протокол WARP"], "MASQUE, запасной: WireGuard работал с перебоями")
-        moment, state = self.heal(moment + 30)
-        self.assertEqual(state["transport"], "masque")
-        self.assertEqual(warp.exit_text(state), ("OK", "через WARP (MASQUE)"))
         self.assertEqual(self.marker("transport").strip(), "masque")
 
-    def test_degraded_fallbacks_more_than_an_hour_apart_change_nothing(self) -> None:
-        moment = self.bring_up()
-        moment, state = self.degrade(moment)
-        moment, state = self.heal(moment + 30)
-        moment, state = self.run_until(moment + 3700, lambda state: state["mode"] == "warp")
-        moment, state = self.degrade(moment + 30)
-        self.assertEqual(state["transport"], "wireguard")
-        self.assertEqual(len(state["degraded"]["wireguard"]), 1)
+    def test_silent_trial_transport_gives_way_back_to_the_one_that_answered(self) -> None:
+        # MASQUE работал с перебоями и отложен; WireGuard, на который ушёл сторож,
+        # не отвечает совсем. Раньше трафик ждал напрямую конца отсрочки MASQUE
+        # (20-80 минут); теперь MASQUE пробуется снова через срок пробы.
+        self.cfg.data_dir.mkdir(parents=True, exist_ok=True)
+        state = warp.empty_state(self.cfg, 1000)
+        state.update({"mode": "direct", "since": 1000, "transport": "wireguard", "attempt_since": 1000,
+                      "attempt_answered": False, "fail": 3})
+        state["backoff"]["masque"] = {"until": 1000 + 4800, "len": 7200, "answered": True}
+        self.assertFalse(warp.trial_due(self.cfg, state, "wireguard", 1000 + 290))
+        self.assertTrue(warp.trial_due(self.cfg, state, "wireguard", 1000 + 300))
+        # MASQUE тоже молчал: отсрочка держит, как раньше.
+        state["backoff"]["masque"]["answered"] = False
+        self.assertFalse(warp.trial_due(self.cfg, state, "wireguard", 1000 + 300))
+        # WireGuard отвечал (с перебоями): отсрочка MASQUE держит.
+        state["backoff"]["masque"]["answered"] = True
+        state["attempt_answered"] = True
+        self.assertFalse(warp.trial_due(self.cfg, state, "wireguard", 1000 + 300))
 
-    def test_when_masque_is_poor_too_wireguard_returns_and_switching_pauses(self) -> None:
+    def test_choppy_start_departs_and_tries_the_other_transport(self) -> None:
+        # Включение (перезагрузка, exit-warp on), WireGuard через проверку с
+        # задержкой: двух подряд нет. Раньше включение тянулось часами без пробы
+        # MASQUE и без сообщения.
+        self.server.masque_delay = FAST
+        moment = 1000
+        state = self.tick(moment)
+        while moment < 1000 + 900 and not (state["mode"] == "warp" and state["transport"] == "masque"):
+            moment += 10
+            self.server.warp_delay = SLOW if (moment // 10) % 2 else FAST
+            state = self.tick(moment)
+        self.assertEqual((state["mode"], state["transport"]), ("warp", "masque"))
+        self.assertLessEqual(moment - 1000, 500)
+        self.assertTrue(any(event["to"] == "direct" for event in self.events()))
+
+    def test_second_departure_within_an_hour_tries_masque_after_two_minutes(self) -> None:
         moment = self.bring_up()
-        for _ in range(2):
-            moment, state = self.degrade(moment + 30)
-            moment, state = self.heal(moment + 30)
-        self.assertEqual(state["transport"], "masque")
-        moment, state = self.degrade(moment + 30)
-        self.assertEqual(state["transport"], "masque")
-        moment, state = self.heal(moment + 30)
-        moment, state = self.degrade(moment + 30)
+        self.server.warp_delay = SLOW
+        self.ticks(moment + 10, 2, step=10)
+        self.server.warp_delay = FAST
+        moment, _state = self.run_until(moment + 30, lambda state: state["mode"] == "warp", step=10)
+        self.slow_wireguard()
+        state = self.ticks(moment + 300, 2, step=10)
+        left = moment + 310
+        self.assertEqual((state["mode"], state["switch_soon"]), ("direct", True))
+        state = self.ticks(left + 10, 11, step=10)
         self.assertEqual(state["transport"], "wireguard")
-        self.assertEqual(state["degraded_both"], moment)
-        self.assertTrue(any("MASQUE тоже работает с перебоями" in line for line in self.logged))
-        rows = dict((label, (value, level)) for label, value, level in warp.transport_rows(self.cfg, state, moment))
-        self.assertEqual(rows["Протокол WARP"][1], "WARN")
-        self.assertIn("MASQUE тоже работал с перебоями, протокол не меняется ещё 6 ч", rows["Протокол WARP"][0])
-        # Пауза: WireGuard с перебоями больше не меняется на MASQUE.
-        for _ in range(2):
-            moment, state = self.heal(moment + 30)
-            moment, state = self.degrade(moment + 30)
-        self.assertEqual(state["transport"], "wireguard")
+        state = self.tick(left + 120)
+        self.assertEqual(state["transport"], "masque")
+
+    def test_no_trial_while_the_current_transport_answers_without_delay(self) -> None:
+        moment = self.bring_up()
+        self.slow_wireguard()
+        self.ticks(moment + 10, 2, step=10)
+        # Один адрес из трёх не отвечает через WARP, два нужных отвечают быстро:
+        # проба MASQUE не нужна, трафик возвращается на тот же WireGuard.
+        self.server.warp_delay = FAST
+        self.server.warp_answers = 2
+        state = self.ticks(moment + 30, 60, step=10)
+        self.assertEqual((state["mode"], state["transport"]), ("warp", "wireguard"))
+        self.assertGreaterEqual(state["quality"]["wireguard"], 99)
+
+    def test_backoff_doubles_up_to_two_hours(self) -> None:
+        state = warp.empty_state(self.cfg, 1000)
+        state["sticky"]["ok"] = True
+        lengths = []
+        for index in range(5):
+            state["transport"] = "wireguard"
+            warp.start_trial(self.cfg, state, "wireguard", 1000 + index)
+            lengths.append(state["backoff"]["wireguard"]["until"] - (1000 + index))
+        self.assertEqual(lengths, [1200, 2400, 4800, 7200, 7200])
+
+    def test_transport_that_carried_traffic_long_before_the_stall_gets_the_base_backoff(self) -> None:
+        # Протоколы попадают в перебои по очереди (каждый на 40 минут): тот, что
+        # 33 минуты нёс трафик, не ненадёжен. Раньше его отсрочка удваивалась
+        # до 80 минут, и трафик ждал напрямую, пока он давно исправен.
+        state = warp.empty_state(self.cfg, 1000)
+        state["sticky"]["ok"] = True
+        state["transport"] = "wireguard"
+        state["backoff"]["wireguard"] = {"until": 0, "len": 4800, "answered": True}
+        state.update({"warp_span": 2000, "warp_span_transport": "wireguard"})
+        warp.start_trial(self.cfg, state, "wireguard", 5000)
+        # 4800 с вдвое за каждые 1200 с через WARP: 4800 / 2^(2000/1200) = 1511.
+        self.assertEqual(state["backoff"]["wireguard"], {"until": 5000 + 1511, "len": 3022, "answered": False})
+        # Тот же перебой, снова неудача: срок удваивается.
+        state["transport"] = "wireguard"
+        warp.start_trial(self.cfg, state, "wireguard", 6000)
+        self.assertEqual(state["backoff"]["wireguard"]["until"], 6000 + 3022)
+        # Через WARP 33 минуты: от удвоения почти ничего, обычный срок.
+        state.update({"transport": "wireguard", "warp_span": 2000, "warp_span_transport": "wireguard"})
+        warp.start_trial(self.cfg, state, "wireguard", 9000)
+        self.assertEqual(state["backoff"]["wireguard"]["until"], 9000 + 1903)
+        # Чужой отрезок не в счёт: удвоение, как раньше.
+        state.update({"transport": "wireguard", "warp_span": 5000, "warp_span_transport": "masque"})
+        warp.start_trial(self.cfg, state, "wireguard", 12000)
+        self.assertEqual(state["backoff"]["wireguard"]["until"], 12000 + 3806)
+        # Уход записывает отрезок.
+        state = warp.empty_state(self.cfg, 1000)
+        state.update({"mode": "warp", "since": 1000})
+        warp.depart(self.cfg, state, "masque", "soft", "перебой", 3000)
+        self.assertEqual((state["warp_span"], state["warp_span_transport"]), (2000, "masque"))
+
+    def test_backoffs_are_cleared_after_two_hours_on_warp(self) -> None:
+        moment = self.bring_up()
+        state = warp.read_state(self.cfg, moment)
+        state["backoff"]["masque"] = {"until": moment + 9000, "len": 4800}
+        warp.write_state(self.cfg, state)
+        state = self.tick(moment + 3600)
+        self.assertEqual(state["backoff"]["masque"]["len"], 4800)
+        state = self.tick(moment + 7200)
+        self.assertEqual(state["backoff"], warp.empty_backoff())
+        self.assertEqual(state["backoff"]["masque"], {"until": 0, "len": 0, "answered": False})
+
+    def test_both_transports_slow_alternate_with_backoff_and_never_freeze(self) -> None:
+        moment = self.bring_up()
+        self.server.warp_delay = SLOW
+        changes = []
+        state = self.tick(moment + 10)
+        transport = state["transport"]
+        for offset in range(20, 4 * 3600, 30):
+            state = self.tick(moment + offset)
+            if state["transport"] != transport:
+                changes.append(moment + offset)
+                transport = state["transport"]
+            self.assertIsNone(state["degraded_both"])
+        self.assertGreaterEqual(len(changes), 4)
+        gaps = [after - before for before, after in zip(changes, changes[1:])]
+        self.assertEqual(gaps, sorted(gaps), "отсрочки растут")
+        self.assertLessEqual(max(gaps), 7200 + 300 + 30)
 
     def test_operator_off_is_never_turned_into_a_transport_change(self) -> None:
-        # Два свежих ухода с WARP при живом туннеле: в режиме direct этого хватило бы.
         path = self.dir / "run" / "state.json"
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps({
-            "mode": "off", "since": 900, "degraded": {"wireguard": [950, 980], "masque": []},
+            "logic": 2, "mode": "off", "since": 900, "departures": {"wireguard": [950, 980], "masque": []},
+            "switch_soon": True, "attempt_since": 100,
         }), encoding="utf-8")
         warp.write_operator(self.cfg, True)
-        state = self.ticks(1000, 3)
-        self.assertEqual((state["mode"], state["transport"]), ("off", "wireguard"))
-        self.assertEqual(self.notices_about("работает с перебоями"), [])
-        # Тот же снимок в режиме direct переводит на MASQUE: проверка выше не пустая.
-        warp.write_operator(self.cfg, False)
-        path.write_text(json.dumps({
-            "mode": "direct", "since": 900, "degraded": {"wireguard": [950, 980], "masque": []},
-        }), encoding="utf-8")
         self.server.warp_delay = SLOW
-        state = self.tick(1100)
-        self.assertEqual(state["transport"], "masque")
+        state = self.ticks(1000, 30)
+        self.assertEqual((state["mode"], state["transport"]), ("off", "wireguard"))
+        self.assertEqual(self.server.notices, [])
 
-    def test_masque_that_never_works_after_a_slow_switch_pauses_switching(self) -> None:
+    def test_pinned_transport_gets_no_trial(self) -> None:
+        self.cfg.data_dir.mkdir(parents=True, exist_ok=True)
+        self.cfg.transport_pin_file.write_text("wireguard\n", encoding="utf-8")
         moment = self.bring_up()
-        self.server.masque_works = False
-        for _ in range(2):
-            moment, state = self.degrade(moment + 30)
-            if state["transport"] == "masque":
-                break
-            moment, state = self.heal(moment + 30)
-        self.assertEqual(state["transport"], "masque")
-        moment, state = self.run_until(moment + 30, lambda state: state["transport"] == "wireguard")
-        self.assertIsNotNone(state["degraded_both"])
-        # WireGuard снова работает с перебоями: на неработающий MASQUE сторож не уходит,
-        # второе такое же сообщение не приходит.
-        for _ in range(3):
-            moment, state = self.heal(moment + 30)
-            moment, state = self.degrade(moment + 30)
-        self.assertEqual(state["transport"], "wireguard")
-        self.assertEqual(len(self.notices_about("работает с перебоями")), 1)
+        self.slow_wireguard()
+        state = self.ticks(moment + 10, 120, step=10)
+        self.assertEqual((state["mode"], state["transport"]), ("direct", "wireguard"))
+        self.assertEqual(state["backoff"]["wireguard"], {"until": 0, "len": 0, "answered": False})
+        rows = dict((label, value) for label, value, _level in warp.transport_rows(self.cfg, state, moment + 1200))
+        self.assertNotIn("Другой протокол", rows)
 
-    def test_reason_and_pause_survive_a_reboot(self) -> None:
+    def test_reason_and_backoff_survive_a_reboot(self) -> None:
         moment = self.bring_up()
-        for _ in range(2):
-            moment, state = self.degrade(moment + 30)
-            moment, state = self.heal(moment + 30)
-        self.assertEqual((state["transport"], state["masque_reason"]), ("masque", "slow"))
+        self.slow_wireguard()
+        moment, state = self.run_until(moment + 10, lambda state: state["transport"] == "masque", step=10)
         (self.dir / "run" / "state.json").unlink()
-        state = self.tick(moment + 30)
-        self.assertEqual((state["transport"], state["masque_reason"]), ("masque", "slow"))
+        state = warp.read_state(self.cfg, moment + 30)
+        self.assertEqual((state["transport"], state["masque_reason"]), ("wireguard", "slow"))
+        self.assertEqual(state["backoff"]["wireguard"]["until"], moment + 1200)
         rows = dict((label, value) for label, value, _level in warp.transport_rows(self.cfg, state, moment + 30))
-        self.assertEqual(rows["Протокол WARP"], "MASQUE, запасной: WireGuard работал с перебоями")
-        moment, state = self.heal(moment + 30)
-        for _ in range(2):
-            moment, state = self.degrade(moment + 30)
-            moment, state = self.heal(moment + 30)
-        both = state["degraded_both"]
-        self.assertIsNotNone(both)
-        (self.dir / "run" / "state.json").unlink()
-        self.assertEqual(warp.read_state(self.cfg, moment)["degraded_both"], both)
+        self.assertEqual(rows["Протокол WARP"], "WireGuard")
+
+    def test_transport_change_without_an_opened_period_sends_one_line_a_day(self) -> None:
+        moment = self.bring_up()
+        self.slow_wireguard()
+        moment, state = self.run_until(moment + 10, lambda state: state["mode"] == "warp" and state["transport"] == "masque",
+                                       step=10)
+        self.assertEqual(self.server.notices, [])
+        self.ticks(moment + 1800, 2, step=10)
+        self.assertEqual(len(self.server.notices), 1)
+        self.assertRegex(self.server.notices[0], r"^AWG EXIT: выход через WARP идёт по MASQUE: WireGuard с "
+                                                 r"\d\d:\d\d UTC работал с задержками данных\.$")
+        # MASQUE с перебоями, снова WireGuard: о возвращении - своя строка; повтор в те же сутки - нет.
+        self.server.masque_delay = SLOW
+        self.server.warp_delay = FAST
+        moment, state = self.run_until(moment + 1830, lambda state: state["mode"] == "warp"
+                                       and state["transport"] == "wireguard", step=10)
+        self.ticks(moment + 1800, 2, step=10)
+        self.assertEqual(len(self.server.notices), 2)
+        self.assertIn("снова идёт по WireGuard", self.server.notices[1])
+        self.server.warp_delay = SLOW
+        self.server.masque_delay = FAST
+        moment, state = self.run_until(moment + 1830, lambda state: state["mode"] == "warp"
+                                       and state["transport"] == "masque", step=10, limit=4000)
+        self.ticks(moment + 1800, 2, step=10)
+        self.assertEqual(len(self.server.notices), 2, "строка о MASQUE уже была в эти сутки")
 
     def test_degraded_marks_survive_between_checks_and_bad_values_are_dropped(self) -> None:
         path = self.dir / "run" / "state.json"
@@ -2431,8 +3125,10 @@ class TransportCommandTests(MasqueCase):
         self.assertIn("Протокол WARP закреплён: MASQUE.", text)
         state = warp.read_state(self.cfg, moment + 30)
         self.assertEqual((state["mode"], state["transport"]), ("starting", "masque"))
-        self.assertEqual(state["recover_seconds"], 300)
+        self.assertEqual(state["recover_seconds"], 60)
+        self.assertEqual(state["penalty"]["masque"], 0)
         self.assertIsNone(state["last_fallback"])
+        self.assertIsNone(state["episode"])
         self.assertEqual(self.server.notices, [])
         self.assertEqual(self.events()[-1]["reason"], "протокол выбран командой exit-warp transport masque")
         self.assertEqual(self.marker("transport-pin").strip(), "masque")
@@ -2479,12 +3175,13 @@ class TransportCommandTests(MasqueCase):
             moment + 30, lambda state: state["mode"] == "warp" and state["transport"] == "wireguard"
         )
         notices = list(self.server.notices)
-        recover = state["recover_seconds"]
+        penalty = dict(state["penalty"])
         last = state["last_fallback"]
         self.usque.write_text("#!/bin/false\n", encoding="utf-8")
         state = self.tick(moment + 30)
         self.assertEqual((state["mode"], state["transport"]), ("starting", "masque"))
-        self.assertEqual((state["recover_seconds"], state["last_fallback"]), (recover, last))
+        self.assertEqual(state["last_fallback"], last)
+        self.assertLessEqual(state["penalty"]["masque"], penalty["masque"])
         self.assertEqual(self.server.notices, notices)
 
     def test_same_transport_changes_nothing(self) -> None:
@@ -2502,6 +3199,416 @@ class TransportCommandTests(MasqueCase):
         with contextlib.redirect_stdout(out):
             warp.command_status(self.cfg, mock.Mock(json=True, report=False))
         self.assertEqual(json.loads(out.getvalue())["transport_pin"], "masque")
+
+
+class HoldTests(WarpCase):
+    """Оценка проверки, оценка качества, накопленный срок и срок проверки - точные значения."""
+
+    def state(self, now: int = 100000, **values) -> dict:
+        state = warp.empty_state(self.cfg, now)
+        state["mode"] = "direct"
+        state.update(values)
+        return state
+
+    def test_each_address_is_weighed(self) -> None:
+        classify = lambda *times: warp.classify_times(self.cfg, list(times))  # noqa: E731
+        # Качество - средний вес двух лучших адресов из трёх (нужно 2 ответа):
+        # один молчащий или медленный адрес его не снижает.
+        self.assertEqual(classify(FAST, FAST, FAST), (1.0, ["G", "G", "G"]))
+        self.assertEqual(classify(FAST, FAST, 1.5), (1.0, ["G", "G", "S1"]))
+        self.assertEqual(classify(FAST, FAST, None), (1.0, ["G", "G", "F"]))
+        self.assertEqual(classify(FAST, 1.5, None), (0.75, ["G", "S1", "F"]))
+        self.assertEqual(classify(1.5, 1.5, 1.5), (0.5, ["S1", "S1", "S1"]))
+        self.assertEqual(classify(FAST, None, None), (0.5, ["G", "F", "F"]))
+        self.assertEqual(classify(SLOW, 4.0, None), (0.0, ["S2", "S2", "F"]))
+        # Проверка с задержкой входит в оценку средним весом всех адресов.
+        self.assertEqual(warp.mean_weight(["G", "F", "F"]), 0.3333)
+        # Все три нужны: качество - средний вес всех, как раньше.
+        strict = warp.Config(dict(self.document, probe_quorum=3))
+        self.assertEqual(warp.classify_times(strict, [FAST, FAST, None])[0], 0.6667)
+        # Ровно на границах: 1 с - ещё хорошо, 2 с - ещё наполовину.
+        self.assertEqual(classify(1.0, 2.0, 2.01)[1], ["G", "S1", "S2"])
+
+    def test_quality_follows_the_checks(self) -> None:
+        state = self.state()
+        state["quality"]["wireguard"] = 100.0
+        state["last_sample_at"] = 99990
+        checks = {"q": 0.0, "stall": True, "hard": False, "classes": ["S2"] * 3, "connected": 3}
+        warp.update_scores(self.cfg, state, "wireguard", checks, 100000)
+        self.assertAlmostEqual(state["quality"]["wireguard"], 70.711, places=2)
+        warp.update_scores(self.cfg, state, "wireguard", checks, 100010)
+        self.assertAlmostEqual(state["quality"]["wireguard"], 50.0, places=2)
+        # Проверка после пропущенного запуска таймера весит как одна, а не как три.
+        warp.update_scores(self.cfg, state, "wireguard", dict(checks, q=1.0, stall=False), 100040)
+        self.assertAlmostEqual(state["quality"]["wireguard"], 64.645, places=2)
+        # Проверки с качеством 0,67 без задержки (все три адреса нужны, один медленный):
+        # оценка сходится к 67 и трафик не уходит.
+        state["quality"]["wireguard"] = 100.0
+        for index in range(30):
+            warp.update_scores(self.cfg, state, "wireguard", dict(checks, q=0.6667, stall=False), 100050 + 10 * index)
+        self.assertGreater(state["quality"]["wireguard"], 66)
+        self.assertGreater(state["quality"]["wireguard"], self.cfg.quality_leave)
+
+    def test_hold_formula(self) -> None:
+        now = 100000
+        hold = lambda **values: warp.hold_seconds(self.cfg, self.state(now, **values), "wireguard", now)  # noqa: E731
+        penalty = lambda value: {"wireguard": float(value), "masque": 0.0, "at": now}  # noqa: E731
+        self.assertEqual(hold(), (90, "base"))
+        self.assertEqual(hold(penalty=penalty(1000)), (90, "base"))
+        self.assertEqual(hold(penalty=penalty(2000)), (150, "penalty"))
+        self.assertEqual(hold(penalty=penalty(20000)), (600, "penalty"))
+        self.assertEqual(hold(lulls=[[now - 100, 60], [now - 50, 30]]), (90, "base"))
+        self.assertEqual(hold(lulls=[[now - 100, 120]]), (180, "lull"))
+        self.assertEqual(hold(lulls=[[now - 100, 179]]), (269, "lull"))
+        self.assertEqual(hold(lulls=[[now - 1900, 120]]), (90, "base"), "затишье старше получаса забыто")
+        self.assertEqual(hold(lulls=[[now - 100, 120]], penalty=penalty(3000)), (210, "penalty"))
+        # Штраф убывает и пока трафик идёт напрямую: через 15 минут срок короче.
+        state = self.state(now, penalty={"wireguard": 3000.0, "masque": 0.0, "at": now - 900})
+        self.assertEqual(warp.hold_seconds(self.cfg, state, "wireguard", now), (120, "penalty"))
+        self.assertEqual(warp.hold_seconds(self.cfg, self.state(now, mode="starting"), "wireguard", now), (60, "start"))
+
+    def test_lulls_are_counted_between_real_stalls_only(self) -> None:
+        now = 100000
+        state = self.state(now)
+        bad = {"q": 0.0, "stall": True, "hard": False, "classes": [], "connected": 3}
+        good = {"q": 1.0, "stall": False, "hard": False, "classes": [], "connected": 3}
+        # Перебой (две проверки), затишье 60 с с одной медленной проверкой внутри, перебой.
+        sequence = [bad, bad] + [good] * 3 + [bad] + [good] * 2 + [bad, bad, bad, good]
+        for index, checks in enumerate(sequence):
+            warp.update_scores(self.cfg, state, "wireguard", checks, now + 10 * index)
+        self.assertEqual(state["lulls"], [[now + 90, 60]])
+        self.assertEqual(state["clean_since"], now + 110)
+        # Затишье длиннее 180 с не запоминается.
+        for index in range(20):
+            warp.update_scores(self.cfg, state, "wireguard", good, now + 120 + 10 * index)
+        warp.update_scores(self.cfg, state, "wireguard", bad, now + 330)
+        warp.update_scores(self.cfg, state, "wireguard", bad, now + 340)
+        self.assertEqual(state["lulls"], [[now + 90, 60]])
+
+    def test_owner_chaos_lulls_never_bounce_and_two_minute_lulls_are_learned(self) -> None:
+        state = self.state(100000, lulls=[[99900, 60], [99950, 30]])
+        self.assertEqual(warp.hold_seconds(self.cfg, state, "wireguard", 100000)[0], 90)
+        reason = warp.hold_reason_text(self.cfg, self.state(100000, lulls=[[99900, 120]]), "wireguard", 100000)
+        self.assertEqual(reason, "180 с: затишья между перебоями за 30 мин были по 120 с (×1,5)")
+
+
+class StickyPathTests(WarpCase):
+    """Соединение остаётся на пути, которым вышло: переключение меняет путь только новых соединений."""
+
+    def test_marks_rules_are_exactly_these_and_are_restored(self) -> None:
+        self.bring_up()
+        self.assertEqual(self.server.firewall[("mangle", "PREROUTING")], [
+            ["-i", TRANSIT, "-j", "CONNMARK", "--restore-mark", "--nfmask", "0x300000", "--ctmask", "0x300000"],
+        ])
+        self.assertIn(["-i", TRANSIT, "-o", IFACE, *UNMARKED, "-j", "CONNMARK", "--set-xmark", WARP_MARK],
+                      self.server.firewall[("mangle", "FORWARD")])
+        self.assertIn(["-i", TRANSIT, "!", "-o", IFACE, *UNMARKED, "-j", "CONNMARK", "--set-xmark", DIRECT_MARK],
+                      self.server.firewall[("mangle", "FORWARD")])
+        for table, chain, rule in warp.sticky_firewall(self.cfg):
+            self.assertEqual((table, rule[:2]), ("mangle", ["-i", TRANSIT]))
+            self.assertIn(chain, ("PREROUTING", "FORWARD"))
+        self.assertEqual(self.server.own_rules()[:2], STICKY)
+        # Правила удалены посторонней программой: следующая проверка их восстанавливает.
+        self.server.rules = [rule for rule in self.server.rules if rule not in STICKY]
+        self.server.firewall[("mangle", "PREROUTING")] = []
+        self.tick(1100)
+        self.assertEqual(self.server.own_rules()[:2], STICKY)
+        self.assertEqual(self.server.firewall, FIREWALL)
+        self.assertEqual(self.server.cuts, [])
+
+    def test_rules_the_server_does_not_echo_back_turn_marks_off_instead_of_piling_up(self) -> None:
+        real = self.server.iptables
+
+        def forgetful(args, done):
+            # iptables этого сервера не узнаёт правило CONNMARK, которое только что добавил.
+            if args[2] == "-C" and "CONNMARK" in args:
+                return done(1)
+            return real(args, done)
+
+        with mock.patch.object(self.server, "iptables", forgetful):
+            state = self.ticks(1000, 3, step=10)
+        self.assertFalse(state["sticky"]["ok"])
+        self.assertEqual(state["sticky"]["reason"], "iptables не узнаёт добавленное правило отметок")
+        self.assertEqual([rule for rules in self.server.firewall.values() for rule in rules if "CONNMARK" in rule], [])
+        self.assertEqual(self.server.own_rules(), PERMANENT)
+        # ip rule показывает правило по-своему: то же решение.
+        self.server.rules = list(SYSTEM_RULES)
+        (self.dir / "run" / "state.json").unlink()
+        real_ip = self.server.ip
+
+        def rewriting(args, done):
+            result = real_ip(args, done)
+            if args[:2] == ["rule", "show"]:
+                return done(0, result.stdout.replace("0x100000/0x300000", "0x100000/0x700000"))
+            return result
+
+        with mock.patch.object(self.server, "ip", rewriting):
+            state = self.tick(2000)
+        self.assertFalse(state["sticky"]["ok"])
+        self.assertIn("ip rule показывает правила отметок", state["sticky"]["reason"])
+        self.assertEqual([rule for rule in self.server.rules if "fwmark" in rule[1]], [])
+
+    def test_long_stall_cuts_warp_connections_after_two_minutes(self) -> None:
+        now = self.bring_up()
+        self.server.warp_delay = SLOW
+        self.ticks(now + 10, 2, step=10)
+        state = self.ticks(now + 30, 10, step=10)
+        self.assertEqual(self.server.cuts, [], "до конца срока ожидания соединения через WARP живы")
+        self.assertEqual(state["drain_until"], now + 140)
+        state = self.tick(now + 140)
+        self.assertEqual(self.server.cuts, [WARP_MARK])
+        self.assertEqual((state["warp_flows"], state["drain_until"]), (False, None))
+        self.assertIn("перебой WARP длится дольше срока ожидания: соединения клиентов через WARP оборваны",
+                      self.logged)
+
+    def test_warp_connections_survive_when_warp_returns_first(self) -> None:
+        now = self.bring_up()
+        self.server.warp_delay = SLOW
+        self.ticks(now + 10, 6, step=10)
+        self.server.warp_delay = FAST
+        moment = now + 70
+        state = self.tick(moment)
+        while state["mode"] != "warp":
+            moment += 10
+            state = self.tick(moment)
+        self.assertEqual(self.server.cuts, [])
+        self.assertTrue(state["warp_flows"])
+
+    def test_short_stalls_while_direct_do_not_cut(self) -> None:
+        now = self.bring_up()
+        self.server.warp_delay = SLOW
+        self.ticks(now + 10, 6, step=10)
+        # Затишье 30 с, перебой 100 с, затишье 30 с, перебой 100 с: ни один перебой
+        # не длится дольше двух минут от своего начала.
+        moment = now + 70
+        for kind, seconds in (("fast", 30), ("slow", 100), ("fast", 30), ("slow", 100)):
+            self.server.warp_delay = FAST if kind == "fast" else SLOW
+            state = self.ticks(moment, seconds // 10, step=10)
+            moment += seconds
+        self.assertEqual(state["mode"], "direct")
+        self.assertEqual(self.server.cuts, [])
+        self.assertTrue(state["warp_flows"])
+
+    def test_dead_tunnel_while_direct_cuts_warp_connections_at_once(self) -> None:
+        now = self.bring_up()
+        self.server.warp_delay = SLOW
+        self.ticks(now + 10, 2, step=10)
+        self.server.warp_answers = 0
+        state = self.ticks(now + 30, 2, step=10)
+        self.assertEqual(self.server.cuts, [WARP_MARK])
+        self.assertFalse(state["warp_flows"])
+
+    def test_direct_connections_move_to_warp_fifteen_minutes_after_the_return(self) -> None:
+        now = self.bring_up()
+        self.server.warp_delay = SLOW
+        self.ticks(now + 10, 2, step=10)
+        self.server.warp_delay = FAST
+        moment = now + 30
+        state = self.tick(moment)
+        while state["mode"] != "warp":
+            moment += 10
+            state = self.tick(moment)
+        self.assertEqual(self.server.cuts, [])
+        self.ticks(moment + 10, 89, step=10)
+        self.assertEqual(self.server.cuts, [])
+        state = self.tick(moment + 900)
+        self.assertEqual(self.server.cuts, [DIRECT_MARK])
+        self.assertIsNone(state["linger_at"])
+        self.assertIn("соединения клиентов, оставшиеся на прямом выходе после перебоя, переведены на WARP",
+                      self.logged)
+
+    def test_departure_before_the_linger_keeps_direct_connections(self) -> None:
+        now = self.bring_up()
+        self.server.warp_delay = SLOW
+        self.ticks(now + 10, 2, step=10)
+        self.server.warp_delay = FAST
+        moment = now + 30
+        state = self.tick(moment)
+        while state["mode"] != "warp":
+            moment += 10
+            state = self.tick(moment)
+        self.server.warp_delay = SLOW
+        state = self.ticks(moment + 300, 2, step=10)
+        self.assertIsNone(state["linger_at"])
+        # Перебой идёт и после того срока: переводить оставшихся напрямую некуда.
+        self.ticks(moment + 320, 70, step=10)
+        self.assertEqual(self.server.cuts, [WARP_MARK])
+
+    def test_off_cuts_warp_connections_and_down_removes_the_marks(self) -> None:
+        now = self.bring_up()
+        warp.write_operator(self.cfg, True)
+        self.tick(now + 10)
+        self.assertEqual(self.server.cuts, [WARP_MARK])
+        warp.command_down(self.cfg)
+        self.assertEqual(self.server.rules, SYSTEM_RULES)
+        self.assertEqual([rules for rules in self.server.firewall.values() if rules], [])
+
+    def test_upgrade_keeps_existing_connections(self) -> None:
+        # Состояние прежней программы с трафиком через WARP: новая ставит правила
+        # отметок и ничего не обрывает.
+        folder = self.dir / "run"
+        folder.mkdir()
+        now = 100000
+        self.server.now = now
+        self.tick(now - 100)
+        (folder / "state.json").write_text(json.dumps({"mode": "warp", "since": now - 3600, "checked": now - 10}),
+                                           encoding="utf-8")
+        self.server.firewall = {key: [rule for rule in rules if "CONNMARK" not in rule]
+                                for key, rules in self.server.firewall.items()}
+        self.server.rules = [rule for rule in self.server.rules if rule not in STICKY] + SWITCH
+        self.server.cuts.clear()
+        self.server.flushes.clear()
+        state = self.tick(now)
+        self.assertEqual(state["mode"], "warp")
+        self.assertEqual(self.server.firewall, FIREWALL)
+        self.assertEqual((self.server.cuts, self.server.flushes), ([], []))
+
+
+class RedialTests(WarpCase):
+    """Переподключение туннеля, пока трафик идёт напрямую, а перебои продолжаются."""
+
+    def test_wireguard_steps_the_port_on_schedule_and_keeps_its_own_port(self) -> None:
+        now = self.bring_up()
+        self.server.warp_delay = SLOW
+        self.ticks(now + 10, 2, step=10)
+        left = now + 20
+        moments, ports = [], []
+        endpoint = self.server.endpoint()
+        for offset in range(30, 3200, 30):
+            self.tick(left + offset - 20)
+            if self.server.endpoint() != endpoint:
+                endpoint = self.server.endpoint()
+                moments.append(left + offset - 20 - left)
+                ports.append(endpoint.rsplit(":", 1)[1])
+        self.assertEqual(moments[:4], [130, 430, 1330, 3130])
+        self.assertEqual(ports[:4], ["500", "1701", "4500", "2408"])
+        self.assertEqual(self.server.interfaces[IFACE]["listen_port"], 51871)
+        self.assertTrue(any(line.startswith(f"переподключение WARP: сервер Cloudflare {ENDPOINT_ADDRESS}:500 (качество до: ")
+                            for line in self.logged))
+        self.assertTrue(any(line.startswith("после переподключения WARP качество") for line in self.logged))
+
+    def test_no_redial_while_clean_checks_are_being_collected(self) -> None:
+        now = self.bring_up()
+        self.server.warp_delay = SLOW
+        self.ticks(now + 10, 2, step=10)
+        self.server.warp_answers = 2
+        self.server.warp_delay = FAST
+        self.ticks(now + 30, 60, step=10)
+        self.assertEqual(self.server.endpoint(), f"{ENDPOINT_ADDRESS}:2408")
+
+    def test_wireguard_redial_is_reverted_when_the_tunnel_stops_answering(self) -> None:
+        now = self.bring_up()
+        self.server.warp_delay = SLOW
+        self.ticks(now + 10, 2, step=10)
+        self.ticks(now + 30, 12, step=10)
+        self.assertEqual(self.server.endpoint(), f"{ENDPOINT_ADDRESS}:500")
+        self.server.warp_answers = 0
+        state = self.ticks(now + 150, 3, step=10)
+        self.assertEqual(self.server.endpoint(), f"{ENDPOINT_ADDRESS}:2408")
+        self.assertEqual(state["redial"]["verifying"], 0)
+        self.assertIn(
+            f"переподключение WARP не помогло: туннель не отвечал; возвращён сервер Cloudflare {ENDPOINT_ADDRESS}:2408",
+            self.logged,
+        )
+
+    def test_reverted_ports_are_skipped_by_the_next_redial(self) -> None:
+        # Туннель не отвечает: каждый шаг возвращается через три проверки, и
+        # следующий пробует уже другой порт, а не снова тот же.
+        now = self.bring_up()
+        self.server.warp_delay = SLOW
+        self.ticks(now + 10, 2, step=10)
+        self.server.warp_answers = 0
+        tried = []
+        endpoint = self.server.endpoint()
+        for offset in range(30, 4000, 10):
+            self.tick(now + offset)
+            if self.server.endpoint() != endpoint:
+                endpoint = self.server.endpoint()
+                tried.append(endpoint.rsplit(":", 1)[1])
+        stepped = [port for port in tried if port != "2408"]
+        self.assertEqual(stepped[:3], ["500", "1701", "4500"], tried)
+
+    def test_return_waits_while_the_redial_is_verified(self) -> None:
+        state = warp.empty_state(self.cfg, 1000)
+        state["redial"]["verifying"] = 2
+        state.update({"mode": "direct", "credit": 600})
+        state["quality"]["wireguard"] = 100.0
+        checks = {"q": 1.0, "stall": False, "hard": False, "ok": True, "classes": ["G"] * 3, "connected": 3,
+                  "handshake_age": 20, "endpoint": f"{ENDPOINT_ADDRESS}:500", "uplink": None, "reason": ""}
+        profile = warp.parse_profile(PROFILE)
+        warp.decide(self.cfg, state, profile, "wireguard", checks, 1010)
+        self.assertEqual(state["mode"], "direct")
+        warp.decide(self.cfg, state, profile, "wireguard", checks, 1020)
+        self.assertEqual(state["mode"], "warp")
+
+
+class MasqueRedialTests(MasqueCase):
+    def on_masque(self) -> int:
+        self.cfg.data_dir.mkdir(parents=True, exist_ok=True)
+        self.cfg.transport_pin_file.write_text("masque\n", encoding="utf-8")
+        moment, _state = self.run_until(1000, lambda state: state["mode"] == "warp", step=10)
+        return moment
+
+    def test_masque_restarts_only_when_no_warp_connection_is_left(self) -> None:
+        moment = self.on_masque()
+        self.server.masque_delay = SLOW
+        self.ticks(moment + 10, 2, step=10)
+        left = moment + 20
+        self.ticks(left + 10, 11, step=10)
+        self.assertEqual(self.server.masque_restarts, 0)
+        state = self.tick(left + 120)
+        # Перебой продлился две минуты: соединения через WARP оборваны, и только
+        # потом служба перезапущена.
+        self.assertEqual(self.server.cuts, [WARP_MARK])
+        self.assertEqual(self.server.masque_restarts, 1)
+        self.assertEqual(state["quality"]["masque"], 0.0)
+        self.assertTrue(any(line.startswith("переподключение WARP: служба MASQUE перезапущена (качество до: ")
+                            for line in self.logged))
+
+    def test_choppy_masque_is_restarted_once_the_drain_time_is_over(self) -> None:
+        # Перебои по 90 с с затишьями по 20 с: ни один не длиннее срока ожидания,
+        # и соединения через WARP по сроку не обрываются. Туннель, который лечит
+        # только перезапуск, их не ждёт без конца: после drain_seconds они
+        # обрываются, и служба перезапускается (раньше - никогда, 3 часа напрямую).
+        moment = self.on_masque()
+        self.server.masque_delay = SLOW
+        state = self.ticks(moment + 10, 2, step=10)
+        self.assertEqual(state["mode"], "direct")
+        left = moment + 20
+        first = None
+        for index in range(1, 40):
+            self.server.masque_delay = FAST if index % 11 in (9, 10) else SLOW
+            state = self.tick(left + 10 * index)
+            if first is None and self.server.masque_restarts:
+                first = left + 10 * index
+                self.assertEqual(self.server.cuts, [WARP_MARK])
+                self.assertFalse(state["warp_flows"])
+        self.assertEqual(first, left + self.cfg.drain_seconds)
+        self.assertIn("соединения клиентов через WARP оборваны перед перезапуском MASQUE", self.logged)
+
+    def test_exit_warp_on_restarts_masque_even_with_warp_connections(self) -> None:
+        # exit-warp on обещает переподключить туннель сейчас: открытые через WARP
+        # соединения его не держат (раньше forced молча сбрасывался).
+        state = warp.empty_state(self.cfg, 1000)
+        state.update({"mode": "starting", "since": 1000, "warp_flows": True, "transport": "masque"})
+        state["redial"]["forced"] = True
+        checks = {"service": "active", "stall": False}
+        self.assertTrue(warp.redial_due(self.cfg, state, "masque", checks, 1010))
+        state["redial"]["forced"] = False
+        self.assertFalse(warp.redial_due(self.cfg, state, "masque", checks, 1010))
+
+    def test_short_stalls_right_after_the_departure_keep_warp_connections(self) -> None:
+        # Первые drain_seconds после ухода соединения через WARP ждут: перезапуска нет.
+        moment = self.on_masque()
+        self.server.masque_delay = SLOW
+        self.ticks(moment + 10, 2, step=10)
+        left = moment + 20
+        for index in range(1, 12):
+            self.server.masque_delay = FAST if index % 3 == 0 else SLOW
+            state = self.tick(left + 10 * index)
+        self.assertEqual(state["mode"], "direct")
+        self.assertTrue(state["warp_flows"])
+        self.assertEqual(self.server.masque_restarts, 0)
 
 
 class TransportCommandWithoutMasqueTests(WarpCase):
@@ -2553,7 +3660,6 @@ class TemplateTests(unittest.TestCase):
         cfg = warp.Config(document)
         self.assertEqual((cfg.interface, cfg.table, cfg.rule_priority, cfg.listen_port), (IFACE, 4100, 4090, 51871))
         self.assertEqual((cfg.mtu, cfg.mss, cfg.keepalive), (1280, 1240, 25))
-        self.assertEqual((cfg.fail_threshold, cfg.recover_seconds, cfg.recover_max_seconds), (2, 300, 3600))
         self.assertEqual((cfg.trace_interval, cfg.endpoint_rotate_ticks), (60, 4))
         # Другие адреса Cloudflare: адрес из профиля отвечает не всем сетям.
         self.assertEqual(len(cfg.endpoint_addresses), 4)
@@ -2561,8 +3667,26 @@ class TemplateTests(unittest.TestCase):
         self.assertEqual(cfg.handshake_max_age, 180)
         self.assertEqual(cfg.endpoint_ports, [2408, 500, 1701, 4500])
         self.assertEqual(cfg.trace_hosts, ["1.1.1.1", "1.0.0.1"])
-        # TLS-рукопожатие через туннель дольше 2 с - не ответ, тайм-аут - 4 с.
-        self.assertEqual((cfg.probe_timeout, cfg.probe_slow), (4.0, 2.0))
+        # TLS-рукопожатие через туннель до 1 с - хорошо, до 2 с - наполовину, тайм-аут - 4 с.
+        self.assertEqual((cfg.probe_timeout, cfg.probe_slow, cfg.probe_good), (4.0, 2.0, 1.0))
+        # Логика выбора пути: значения в программе по умолчанию те же, что ставит роль.
+        defaults = warp.Config({key: document[key] for key in (
+            "interface", "table", "rule_priority", "listen_port", "profile_path", "transit_interface",
+            "transit_subnet", "probe_targets", "state_dir", "data_dir",
+        )})
+        for name in ("fail_threshold", "quality_half_life", "quality_leave", "quality_return", "hold_base", "hold_slope",
+                     "hold_max", "penalty_step", "penalty_half_life", "lull_factor", "lull_max", "lull_window",
+                     "start_seconds", "drain_seconds", "direct_linger_seconds", "redial_schedule",
+                     "transport_trial_seconds", "transport_trial_soon_seconds", "transport_backoff_seconds",
+                     "transport_backoff_max_seconds", "transport_backoff_reset_seconds", "episode_calm_seconds",
+                     "notice_direct_seconds", "notice_departures", "notice_reminder_seconds", "notice_daily_cap",
+                     "probe_good"):
+            with self.subTest(name=name):
+                self.assertEqual(getattr(cfg, name), getattr(defaults, name))
+        self.assertEqual((cfg.fail_threshold, cfg.quality_leave, cfg.quality_return, cfg.hold_base, cfg.hold_max),
+                         (2, 55, 90, 90, 600))
+        self.assertEqual(cfg.redial_schedule, [120, 300, 900, 1800])
+        self.assertEqual(cfg.obsolete, [])
         self.assertEqual((cfg.transit_interface, cfg.transit_subnet, cfg.peer_address), (TRANSIT, SUBNET, "10.77.0.2"))
         self.assertEqual(document["profile_path"], "/etc/kalimera-warp/profile.conf")
         self.assertEqual(document["state_dir"], "/run/kalimera-exit-warp")
@@ -2570,6 +3694,29 @@ class TemplateTests(unittest.TestCase):
         # Без резолвера EXIT и без Telegram этих частей нет.
         self.assertEqual((cfg.resolver_user, cfg.notify_command, cfg.server_label), ("", [], ""))
         self.assertNotIn("PrivateKey", json.dumps(document))
+        for removed in ("recover_seconds", "recover_max_seconds", "give_up_seconds"):
+            self.assertNotIn(removed, json.dumps(document))
+
+    def test_role_refuses_inconsistent_thresholds(self) -> None:
+        tasks = (ROLE / "tasks" / "main.yml").read_text(encoding="utf-8")
+        for condition in (
+            "exit_warp_probe_good_seconds | float < exit_warp_probe_slow_seconds | float",
+            "exit_warp_quality_leave | int < exit_warp_quality_return | int",
+            "exit_warp_hold_base_seconds | int <= exit_warp_hold_max_seconds | int",
+            "exit_warp_lull_factor | float >= 1",
+            "exit_warp_drain_seconds | int >= 0",
+            "exit_warp_notice_daily_cap | int >= 1",
+            "exit_warp_rule_priority | int >= 3",
+            "(exit_warp_redial_schedule_seconds | map('int') | list) == (exit_warp_redial_schedule_seconds | map('int') | sort)",
+        ):
+            self.assertIn(f"      - {condition}\n", tasks)
+        for removed in ("exit_warp_recover_seconds", "exit_warp_recover_max_seconds", "exit_warp_masque_give_up_seconds"):
+            self.assertNotIn(removed, tasks)
+            self.assertNotIn(removed, (ROLE / "defaults" / "main.yml").read_text(encoding="utf-8"))
+            self.assertNotIn(removed, (ROOT / "docs" / "exit-warp.md").read_text(encoding="utf-8"))
+        # Короткий тайм-аут проверки: порог быстрого рукопожатия не больше него.
+        cfg = warp.Config(json.loads(render_role("config.json.j2", exit_warp_probe_timeout_seconds=1)))
+        self.assertEqual((cfg.probe_good, cfg.probe_slow), (1.0, 1.0))
 
     def test_slow_limit_never_exceeds_a_short_timeout(self) -> None:
         # Тайм-аут проверки короче предела: настройки сторожа всё равно читаются.
@@ -2871,7 +4018,7 @@ class MasqueRoleTests(unittest.TestCase):
         defaults = role_defaults()
         self.assertIs(defaults["exit_warp_masque_enabled"], True)
         self.assertIs(defaults["exit_warp_enabled"], False)
-        self.assertEqual(defaults["exit_warp_masque_give_up_seconds"], 900)
+        self.assertNotIn("exit_warp_masque_give_up_seconds", defaults)
         self.assertEqual(defaults["exit_warp_masque_retry_wireguard_seconds"], 21600)
         installer = (ROOT / "scripts" / "lib" / "interactive_deploy.py").read_text(encoding="utf-8")
         self.assertNotIn("-masque", installer.lower())
@@ -3070,11 +4217,10 @@ class MasqueRoleTests(unittest.TestCase):
             "unit": "kalimera-exit-warp-masque.service",
             "unit_dir": "/etc/systemd/system",
             "port": 443,
-            "give_up_seconds": 900,
             "retry_wireguard_seconds": 21600,
         })
         cfg = warp.Config(document)
-        self.assertEqual((cfg.masque_enabled, cfg.masque_give_up, cfg.masque_retry_wireguard), (True, 900, 21600))
+        self.assertEqual((cfg.masque_enabled, cfg.masque_retry_wireguard, cfg.obsolete), (True, 21600, []))
         self.assertEqual(cfg.masque_unit, "kalimera-exit-warp-masque.service")
         off = warp.Config(json.loads(render_role("config.json.j2", exit_warp_masque_enabled=False)))
         self.assertIs(off.masque_enabled, False)
@@ -3314,9 +4460,11 @@ class DeployToggleTests(InstallerCase):
             "Сайты увидят адреса Cloudflare",
             "«вы не робот»",
             "трафик сам идёт напрямую, с собственного адреса сервера",
-            "уведомление в Telegram",
+            "О затяжных перебоях WARP приходит сообщение в Telegram",
         ):
             self.assertIn(phrase, text)
+        # Сообщения о каждом переходе больше нет: не обещать его.
+        self.assertNotIn("О каждом таком переходе", text)
 
     def test_refusal_changes_nothing_and_ends_the_run(self) -> None:
         with self.assertRaises(SystemExit) as raised:
@@ -3469,9 +4617,11 @@ class DocumentationTests(unittest.TestCase):
             self.assertIn(phrase, guide)
         # Сроки в описании те же, что в настройках по умолчанию.
         defaults = role_defaults()
-        self.assertEqual(defaults["exit_warp_masque_give_up_seconds"], 15 * 60)
+        self.assertEqual(defaults["exit_warp_transport_trial_seconds"], 5 * 60)
+        self.assertEqual(defaults["exit_warp_transport_backoff_seconds"], 20 * 60)
         self.assertEqual(defaults["exit_warp_masque_retry_wireguard_seconds"], 6 * 3600)
-        self.assertIn("туннель MASQUE неисправен 15 минут", guide)
+        self.assertIn("пробует другой протокол через 5 минут", guide)
+        self.assertIn("откладывается на 20 минут", guide)
         self.assertIn("пробует WireGuard раз в 6 часов", guide)
         upstream = (ROOT / "docs" / "upstream.md").read_text(encoding="utf-8")
         for package in defaults["exit_warp_masque_packages"].values():
@@ -3487,6 +4637,20 @@ class DocumentationTests(unittest.TestCase):
         self.assertIn("регистрируется второе бесплатное", unreleased)
         for name in ("docs/operations.md", "docs/operations.en.md"):
             self.assertIn("MASQUE", (ROOT / name).read_text(encoding="utf-8"), name)
+
+    def test_stable_warp_logic_is_documented(self) -> None:
+        guide = (ROOT / "docs" / "exit-warp.md").read_text(encoding="utf-8")
+        for phrase in (
+            "### Соединения при переключении", "### Сообщения о перебоях", "оценка качества", "0x100000",
+            "conntrack-tools 1.4.4", "exit_warp_hold_base_seconds", "exit_warp_drain_seconds",
+            "exit_warp_redial_schedule_seconds", "exit_warp_notice_daily_cap", "Переподключение",
+        ):
+            self.assertIn(phrase, guide)
+        changelog = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+        start = changelog.index("## [Не выпущено]")
+        unreleased = changelog[start:changelog.index("\n## [", start + 5)]
+        self.assertIn("оценке качества", unreleased)
+        self.assertIn("соединения клиентов остаются на своём пути", unreleased.lower())
 
     def test_every_command_in_the_guide_has_its_own_code_block(self) -> None:
         guide = (ROOT / "docs" / "exit-warp.md").read_text(encoding="utf-8")

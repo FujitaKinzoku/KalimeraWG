@@ -120,11 +120,12 @@ queries of the EXIT resolver go through WARP. SSH, the tunnel to ENTRY, updates
 and Telegram keep using the server's own address.
 
 - A watchdog on every EXIT checks the tunnel every 10 seconds. After two
-  failures in a row traffic leaves directly, after five healthy minutes it
-  returns. Every switch sends a Telegram message.
+  failures in a row new connections leave directly, after 90 seconds of checks
+  without delay they return to WARP. Lasting trouble sends one Telegram message
+  when it starts and one when it ends.
 - If Cloudflare does not answer the server's WireGuard, the watchdog tries spare
-  addresses and ports and then switches to the second WARP protocol, MASQUE, by
-  itself.
+  addresses and ports and after 5 minutes on the direct exit tries the second
+  WARP protocol, MASQUE, by itself.
 - If WARP works on only one of the two EXIT servers, that server can be made the
   preferred one with `exit-path prefer standby`. Automatic failover stays on.
 
@@ -199,7 +200,7 @@ arrow is traffic moving.
 <p align="center">
   <picture>
     <source media="(max-width: 600px)" srcset="assets/fail-warp-en-mobile.svg">
-    <img src="assets/fail-warp-en.svg" alt="WARP stops answering: in 30 seconds traffic leaves from the EXIT address and returns to WARP after 5 healthy minutes" width="760">
+    <img src="assets/fail-warp-en.svg" alt="WARP stops answering: in 10-20 seconds new connections leave from the EXIT address and return to WARP after 90 seconds of checks without delay" width="760">
   </picture>
 </p>
 
@@ -208,7 +209,7 @@ arrow is traffic moving.
 <p align="center">
   <picture>
     <source media="(max-width: 600px)" srcset="assets/fail-masque-en-mobile.svg">
-    <img src="assets/fail-masque-en.svg" alt="Cloudflare does not answer WireGuard: after a round over addresses and ports the watchdog switches to the second WARP protocol, MASQUE" width="760">
+    <img src="assets/fail-masque-en.svg" alt="Cloudflare does not answer WireGuard: after 5 minutes on the direct exit the watchdog tries the second WARP protocol, MASQUE" width="760">
   </picture>
 </p>
 
@@ -220,8 +221,8 @@ arrow is traffic moving.
 | A path answers but loses packets | switches to the other path if that one is clean | 10 minutes of observation |
 | Neither EXIT responds | routing is not changed: foreign traffic is rejected and never leaves from the ENTRY address | immediately |
 | AmneziaWG is blocked for the client | the client connects to FRONT over VLESS, in allowlist mode through a cloud CDN | the profile is issued in advance |
-| WARP on EXIT stops answering | traffic leaves from the EXIT address and a Telegram message arrives; it returns to WARP after 5 healthy minutes | about 30 seconds |
-| Cloudflare does not answer the server's WireGuard | the watchdog tries spare Cloudflare addresses and ports, then switches to the second WARP protocol, MASQUE | about 13 minutes |
+| WARP on EXIT stops answering or data through it stalls | new connections leave from the EXIT address, open ones stay on their path; traffic returns to WARP after 90 seconds of checks without delay, after 2-3 minutes when stalls are frequent. A long stretch of stalls brings one Telegram message at the start and one at the end | 10-20 seconds |
+| Cloudflare does not answer the server's WireGuard or WARP does not come back over it | the watchdog reconnects the tunnel and after 5 minutes on the direct exit tries the second WARP protocol, MASQUE | about 5 minutes |
 | WARP works on only one EXIT | `cascade-check` and a Telegram message name the command that makes this server the preferred one: `exit-path prefer standby` | one command |
 | A server hung or the kernel crashed | after a kernel panic the server reboots by itself; a hung server is rebooted by the kernel watchdog, when the server has one | from 10 seconds to 2 minutes |
 | A service stopped, a rule is gone | the server restarts the service or restores the rule by itself | a check every 5 minutes |

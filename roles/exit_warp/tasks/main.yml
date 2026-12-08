@@ -18,7 +18,7 @@
       - exit_warp_interface is match('^[a-z][a-z0-9_-]{0,14}$')
       - exit_warp_interface != exit_awg_interface
       - exit_warp_table | int >= 1
-      - exit_warp_rule_priority | int >= 1
+      - exit_warp_rule_priority | int >= 3
       - exit_warp_rule_priority | int + 3 < 32766
       - exit_warp_listen_port | int >= 1024
       - exit_warp_listen_port | int <= 65535
@@ -27,8 +27,36 @@
       - exit_warp_probe_targets | length >= exit_warp_probe_quorum | int
       - exit_warp_probe_quorum | int >= 1
       - exit_warp_fail_threshold | int >= 1
-      - exit_warp_recover_seconds | int >= 1
-      - exit_warp_recover_max_seconds | int >= exit_warp_recover_seconds | int
+      - exit_warp_probe_good_seconds | float > 0
+      - exit_warp_probe_good_seconds | float < exit_warp_probe_slow_seconds | float
+      - exit_warp_quality_half_life_seconds | int >= 1
+      - exit_warp_quality_leave | int > 0
+      - exit_warp_quality_leave | int < exit_warp_quality_return | int
+      - exit_warp_quality_return | int <= 100
+      - exit_warp_hold_base_seconds | int >= 1
+      - exit_warp_hold_base_seconds | int <= exit_warp_hold_max_seconds | int
+      - exit_warp_hold_max_seconds | int <= 3600
+      - exit_warp_hold_slope | float >= 0
+      - exit_warp_penalty_step | int >= 1
+      - exit_warp_penalty_half_life_seconds | int >= 1
+      - exit_warp_lull_factor | float >= 1
+      - exit_warp_lull_max_seconds | int >= 0
+      - exit_warp_lull_window_seconds | int >= 1
+      - exit_warp_drain_seconds | int >= 0
+      - exit_warp_direct_linger_seconds | int >= 0
+      - exit_warp_redial_schedule_seconds | length >= 1
+      - exit_warp_redial_schedule_seconds | map('int') | min >= 1
+      - (exit_warp_redial_schedule_seconds | map('int') | list) == (exit_warp_redial_schedule_seconds | map('int') | sort)
+      - exit_warp_transport_trial_seconds | int >= 1
+      - exit_warp_transport_trial_soon_seconds | int >= 1
+      - exit_warp_transport_backoff_seconds | int >= 1
+      - exit_warp_transport_backoff_seconds | int <= exit_warp_transport_backoff_max_seconds | int
+      - exit_warp_transport_backoff_reset_seconds | int >= 1
+      - exit_warp_notice_direct_seconds | int >= 1
+      - exit_warp_notice_departures | int >= 1
+      - exit_warp_episode_calm_seconds | int >= 1
+      - exit_warp_notice_reminder_seconds | int >= 1
+      - exit_warp_notice_daily_cap | int >= 1
       - (exit_awg_subnet | ansible.utils.ipv4) == exit_awg_subnet
       - ansible_architecture in exit_warp_wgcf_packages
       - exit_warp_wgcf_packages[ansible_architecture].url is match('^https://github.com/ViRb3/wgcf/releases/download/')
@@ -38,7 +66,6 @@
         or (ansible_architecture in exit_warp_masque_packages
             and exit_warp_masque_packages[ansible_architecture].url is match('^https://github.com/Diniboy1123/usque/releases/download/')
             and exit_warp_masque_packages[ansible_architecture].checksum is match('^sha256:[0-9a-f]{64}$'))
-      - exit_warp_masque_give_up_seconds | int >= 1
       - exit_warp_masque_retry_wireguard_seconds | int >= 1
       - exit_warp_masque_service_name is match('^[A-Za-z0-9@_.-]+[.]service$')
       - exit_warp_masque_service_name != exit_warp_service_name
