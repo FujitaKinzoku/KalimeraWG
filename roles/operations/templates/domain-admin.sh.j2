@@ -47,12 +47,17 @@ esac
 
 usage() {
     if [[ "$command_name" == proxy-domain ]]; then
-        echo "Использование: $command_name [list|clear|sync|add DOMAIN [--force] [--no-check]|del DOMAIN] [--defer]"
+        echo "Использование: $command_name [list|clear|sync|add DOMAIN... [--force] [--no-check]|del DOMAIN...] [--defer]"
     else
-        echo "Использование: $command_name [list|clear|sync|add DOMAIN|del DOMAIN] [--defer]"
+        echo "Использование: $command_name [list|clear|sync|add DOMAIN...|del DOMAIN...] [--defer]"
     fi
 }
 
+# Несколько доменов одной командой (add a.ru b.ru c.ru): одна проверка через
+# SOAX, одно изменение списков и один перезапуск dnsmasq. dnsmasq читает строки
+# ipset= и server= из /etc/dnsmasq.d только при запуске (SIGHUP их не
+# перечитывает), поэтому каждое применение - перезапуск; вместе он один.
+readonly MAX_DOMAINS=200
 action="${1:-list}"
 defer=false
 force=false
@@ -61,35 +66,57 @@ if (( $# > 0 )) && [[ "${!#}" == --defer ]]; then
     defer=true
     set -- "${@:1:$(($# - 1))}"
 fi
-# proxy-domain add: флаги проверки через SOAX после домена, до --defer.
-if [[ "$command_name" == proxy-domain && "$action" == add ]]; then
-    while (( $# > 2 )); do
-        case "${!#}" in
-            --force) [[ "$force" == false ]] || { usage >&2; exit 2; }; force=true ;;
-            --no-check) [[ "$no_check" == false ]] || { usage >&2; exit 2; }; no_check=true ;;
-            *) break ;;
-        esac
-        set -- "${@:1:$(($# - 1))}"
-    done
-fi
 
+raw_domains=()
+domain_count=0
 case "$action" in
     list) [[ $# -le 1 ]] || { usage >&2; exit 2; } ;;
     --help|-h) [[ $# -eq 1 && "$defer" == false ]] || { usage >&2; exit 2; }; usage; exit 0 ;;
     clear) [[ $# -eq 1 ]] || { usage >&2; exit 2; } ;;
     sync) [[ $# -eq 1 && "$defer" == false ]] || { usage >&2; exit 2; } ;;
-    add|del) [[ $# -eq 2 ]] || { usage >&2; exit 2; } ;;
+    add|del)
+        shift
+        for argument in "$@"; do
+            case "$argument" in
+                --force|--no-check)
+                    # Флаги проверки через SOAX - только у proxy-domain add.
+                    [[ "$command_name" == proxy-domain && "$action" == add ]] || { usage >&2; exit 2; }
+                    if [[ "$argument" == --force ]]; then
+                        [[ "$force" == false ]] || { usage >&2; exit 2; }
+                        force=true
+                    else
+                        [[ "$no_check" == false ]] || { usage >&2; exit 2; }
+                        no_check=true
+                    fi
+                    ;;
+                -*) usage >&2; exit 2 ;;
+                *) raw_domains+=("$argument"); domain_count=$((domain_count + 1)) ;;
+            esac
+        done
+        (( domain_count >= 1 && domain_count <= MAX_DOMAINS )) || { usage >&2; exit 2; }
+        ;;
     *) usage >&2; exit 2 ;;
 esac
 
-if [[ "$action" =~ ^(add|del)$ ]]; then
-    domain="${2,,}"
+# Все домены проверяются до любых изменений: один недопустимый - ничего не меняется.
+domains=()
+declare -A requested=()
+for raw_domain in "${raw_domains[@]}"; do
+    domain="${raw_domain,,}"
     domain="${domain%.}"
     [[ "$(printf '%s' "$domain" | wc -c)" -le 253 && "$domain" =~ ^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]] || {
-        echo 'Некорректный домен ASCII/IDNA' >&2
+        if (( domain_count > 1 )); then
+            echo "Некорректный домен ASCII/IDNA: $raw_domain; ни один домен не изменён" >&2
+        else
+            echo 'Некорректный домен ASCII/IDNA' >&2
+        fi
         exit 2
     }
-fi
+    if [[ -z "${requested[$domain]:-}" ]]; then
+        requested[$domain]=1
+        domains+=("$domain")
+    fi
+done
 
 # mkdir -p не меняет права существующего каталога: их задаёт deploy (0700). Раньше
 # каждая команда выставляла 0755, и каждый deploy возвращал 0700 обратно.
@@ -106,45 +133,97 @@ fi
 # SOAX по своим правилам отказывает части назначений (финансы, государственные
 # зоны и другие категории). Домен, которому он отказывает, в proxy-domain не
 # добавляется: через прокси сайт не откроется. Проверка - до замка списков: она
-# идёт несколько секунд. Отложенное добавление (--defer) не проверяется: его
-# делает proxy-trackers, который проверил домены сам.
-refused_reason=''
+# идёт несколько секунд, все домены одной проверкой; ход «проверено N из M»
+# программа проверки пишет в терминал сама. Ctrl+C во время проверки
+# останавливает команду, списки не меняются. Отложенное добавление (--defer)
+# не проверяется: его делает proxy-trackers, который проверил домены сам.
+declare -A refused_reason=() refused_skip=()
+refused_skipped=0
 if [[ "$command_name" == proxy-domain && "$action" == add && "$defer" == false && "$no_check" == false &&
-      "$PROXY_ENABLED" == true && -n "$REFUSALS" && -x "$REFUSALS" ]] && ! grep -Fxq -- "$domain" "$file"; then
-    probe_hosts=("$domain")
-    # Длина через wc: решётка после фигурной скобки в шаблоне Jinja начинает комментарий.
-    if [[ "$domain" != www.* ]] && (( $(printf '%s' "$domain" | wc -c) <= 249 )); then
-        probe_hosts+=("www.$domain")
-    fi
-    probe_output="$("$REFUSALS" probe --tsv "${probe_hosts[@]}" 2>/dev/null)" || probe_output=''
-    probe_state=unknown
-    probe_note='SOAX не ответил на проверку'
-    while IFS=$'\t' read -r _host probe_verdict probe_why_reason _proxy _direct probe_why; do
-        case "$probe_verdict" in
-            refused) probe_state=refused; refused_reason="$probe_why_reason"; probe_note="$probe_why"; break ;;
-            ok|down|no-address) [[ "$probe_state" == refused ]] || probe_state=checked ;;
-            unknown) [[ "$probe_state" != unknown ]] || probe_note="$probe_why" ;;
-        esac
-    done <<<"$probe_output"
-    if [[ "$probe_state" == refused ]]; then
-        if [[ "$force" == false ]]; then
-            echo "SOAX отказывает $domain: $probe_note. Через прокси сайт не откроется; без proxy-domain он идёт напрямую с ENTRY." >&2
-            echo "Добавить всё равно: proxy-domain add $domain --force (сайт останется на прямом выходе, пока SOAX отказывает)" >&2
-            exit 1
+      "$PROXY_ENABLED" == true && -n "$REFUSALS" && -x "$REFUSALS" ]]; then
+    probe_list=()
+    probe_count=0
+    declare -A probe_site=() probe_state=() probe_note=()
+    for domain in "${domains[@]}"; do
+        if ! grep -Fxq -- "$domain" "$file"; then
+            probe_list+=("$domain")
+            probe_count=$((probe_count + 1))
+            probe_site[$domain]="$domain"
+            probe_site[www.$domain]="${probe_site[www.$domain]:-$domain}"
+            probe_state[$domain]=unknown
+            probe_note[$domain]='SOAX не ответил на проверку'
         fi
-    else
-        refused_reason=''
-        if [[ "$probe_state" == unknown ]]; then
-            echo "Проверить $domain через SOAX не удалось ($probe_note): домен добавляется без проверки. Если SOAX откажет, сайт сам пойдёт напрямую с ENTRY (ru-proxy refused)." >&2
+    done
+    if (( probe_count > 0 )); then
+        trap 'echo "Прервано: $command_name не изменён." >&2; exit 130' INT
+        probe_rc=0
+        probe_output="$("$REFUSALS" probe --tsv --sites --progress "${probe_list[@]}")" || probe_rc=$?
+        if (( probe_rc >= 128 )); then
+            echo "Прервано: $command_name не изменён." >&2
+            exit 130
         fi
+        (( probe_rc == 0 )) || probe_output=''
+        while IFS=$'\t' read -r probe_host probe_verdict probe_why_reason _proxy _direct probe_why; do
+            [[ -n "$probe_host" ]] || continue
+            site="${probe_site[$probe_host]:-}"
+            [[ -n "$site" ]] || continue
+            case "$probe_verdict" in
+                refused)
+                    if [[ "${probe_state[$site]}" != refused ]]; then
+                        probe_state[$site]=refused
+                        refused_reason[$site]="$probe_why_reason"
+                        probe_note[$site]="$probe_why"
+                    fi
+                    ;;
+                ok|down|no-address|skipped) [[ "${probe_state[$site]}" == refused ]] || probe_state[$site]=checked ;;
+                unknown)
+                    if [[ "${probe_state[$site]}" == unknown ]]; then
+                        case "$probe_why_reason" in
+                            no-answer) probe_note[$site]='SOAX не ответил на проверку' ;;
+                            stopped) probe_note[$site]="проверка остановлена: $probe_why" ;;
+                            *) probe_note[$site]="$probe_why" ;;
+                        esac
+                    fi
+                    ;;
+            esac
+        done <<<"$probe_output"
+        for domain in "${probe_list[@]}"; do
+            if [[ "${probe_state[$domain]}" == refused ]]; then
+                if [[ "$force" == false ]]; then
+                    echo "SOAX отказывает $domain: ${probe_note[$domain]}. Через прокси сайт не откроется; без proxy-domain он идёт напрямую с ENTRY." >&2
+                    echo "Добавить всё равно: proxy-domain add $domain --force (сайт останется на прямом выходе, пока SOAX отказывает)" >&2
+                    refused_skip[$domain]=1
+                    refused_skipped=$((refused_skipped + 1))
+                    unset 'refused_reason[$domain]'
+                fi
+            else
+                unset 'refused_reason[$domain]'
+                if [[ "${probe_state[$domain]}" == unknown ]]; then
+                    echo "Проверить $domain через SOAX не удалось (${probe_note[$domain]}): домен добавляется без проверки. Если SOAX откажет, сайт сам пойдёт напрямую с ENTRY (ru-proxy refused)." >&2
+                fi
+            fi
+        done
+        trap - INT
     fi
+fi
+# Домены, которые меняются: без тех, которым SOAX отказывает (без --force).
+targets=()
+for domain in "${domains[@]}"; do
+    [[ -n "${refused_skip[$domain]:-}" ]] || targets+=("$domain")
+done
+if (( refused_skipped > 0 )) && [[ -z "${targets[*]}" ]]; then
+    exit 1
 fi
 
 exec 9>/run/awg-domain-policy.lock
 flock 9
+# Изменение списков, dnsmasq, Unbound и пакета секретов не прерывается Ctrl+C:
+# откат по EXIT не должен запускаться от нажатия клавиши посреди применения.
+trap '' INT
 
 snapshot="$(mktemp -d /run/awg-domain-policy-state.XXXXXX)"
 tmp="$(mktemp /run/awg-domain-policy.XXXXXX)"
+names="$(mktemp /run/awg-domain-policy-names.XXXXXX)"
 output_existed=false
 completed=false
 for policy_name in "${policy_names[@]}"; do
@@ -216,7 +295,7 @@ cleanup() {
         restore_state
         echo 'Изменение доменной политики отменено; предыдущая конфигурация восстановлена.' >&2
     fi
-    rm -f "$tmp"
+    rm -f "$tmp" "$names"
     rm -rf "$snapshot"
     return "$rc"
 }
@@ -225,36 +304,47 @@ trap cleanup EXIT
 # Что было до изменения: от этого зависит итоговое сообщение. Раньше команда
 # сообщала "удалён" и "добавлен" всегда, даже если домена в списке не было или он
 # уже там стоял, а del убирал домен и из чужих списков.
-was_listed=false
-other_list=''
+declare -A was_listed=() other_list=()
 was_empty=false
 if [[ "$action" =~ ^(add|del)$ ]]; then
-    if grep -Fxq -- "$domain" "$file"; then
-        was_listed=true
-    fi
-    for policy_name in "${policy_names[@]}"; do
-        if [[ "$policy_name" != "$command_name" ]] && grep -Fxq -- "$domain" "$DIR/$policy_name"; then
-            other_list="$policy_name"
-            break
+    for domain in "${targets[@]}"; do
+        if grep -Fxq -- "$domain" "$file"; then
+            was_listed[$domain]=true
         fi
+        for policy_name in "${policy_names[@]}"; do
+            if [[ "$policy_name" != "$command_name" ]] && grep -Fxq -- "$domain" "$DIR/$policy_name"; then
+                other_list[$domain]="$policy_name"
+                break
+            fi
+        done
     done
+    printf '%s\n' "${targets[@]}" >"$names"
 elif [[ "$action" == clear ]]; then
     if ! grep -Eq '^[[:space:]]*[^#[:space:]]' "$file"; then
         was_empty=true
     fi
 fi
 
+remove_names() {
+    # Убрать из списка $1 домены команды (строки целиком); права и файл те же.
+    local kept
+    kept="$(mktemp /run/awg-domain-policy-edit.XXXXXX)"
+    grep -Fxv -f "$names" -- "$1" >"$kept" || true
+    cat "$kept" >"$1"
+    rm -f "$kept"
+}
+
 if [[ "$action" == clear ]]; then
     : >"$file"
 elif [[ "$action" == add ]]; then
     # Домен может стоять только в одном списке: из остальных он убирается.
     for policy_name in "${policy_names[@]}"; do
-        sed -i "/^${domain//./\.}$/d" "$DIR/$policy_name"
+        remove_names "$DIR/$policy_name"
     done
-    printf '%s\n' "$domain" >>"$file"
+    cat "$names" >>"$file"
 elif [[ "$action" == del ]]; then
     # Только свой список: команда proxy-domain del не должна менять ru-domain.
-    sed -i "/^${domain//./\.}$/d" "$file"
+    remove_names "$file"
 fi
 
 for policy_name in "${policy_names[@]}"; do
@@ -284,9 +374,6 @@ if systemctl is-active --quiet {{ sing_box_service_name | quote }} &&
     proxy_dns=true
 fi
 
-# Циклы ниже читают списки в переменную domain. Домен из команды сохраняется:
-# иначе итоговое сообщение выводилось без его имени.
-requested_domain="${domain:-}"
 {
     echo '# Сформировано локальными командами управления доменами AWG.'
     while read -r domain; do
@@ -336,7 +423,6 @@ requested_domain="${domain:-}"
         }
     done <"$DIR/proxy-domain"
 } >"$tmp"
-domain="$requested_domain"
 
 changed=false
 if [[ ! -f "$OUT" ]] || ! cmp --silent "$tmp" "$OUT"; then
@@ -380,33 +466,75 @@ elif [[ "$action" == clear ]]; then
     else
         echo "Список $command_name очищен."
     fi
-elif [[ "$action" == add ]]; then
-    if [[ "$was_listed" == true ]]; then
-        echo "$domain уже есть в $command_name."
-    elif [[ -n "$other_list" ]]; then
-        echo "$domain перенесён из $other_list в $command_name."
-    else
-        echo "$domain добавлен в $command_name."
+elif [[ "$action" =~ ^(add|del)$ ]]; then
+    added=0
+    moved=0
+    present=0
+    removed=0
+    absent=0
+    new_proxy=false
+    for domain in "${domains[@]}"; do
+        if [[ -n "${refused_skip[$domain]:-}" ]]; then
+            continue
+        fi
+        if [[ "$action" == add ]]; then
+            if [[ -n "${was_listed[$domain]:-}" ]]; then
+                echo "$domain уже есть в $command_name."
+                present=$((present + 1))
+            elif [[ -n "${other_list[$domain]:-}" ]]; then
+                echo "$domain перенесён из ${other_list[$domain]} в $command_name."
+                moved=$((moved + 1))
+            else
+                echo "$domain добавлен в $command_name."
+                added=$((added + 1))
+            fi
+            if [[ -z "${was_listed[$domain]:-}" && -z "${refused_reason[$domain]:-}" ]]; then
+                new_proxy=true
+            fi
+        elif [[ -n "${was_listed[$domain]:-}" ]]; then
+            echo "$domain удалён из $command_name."
+            removed=$((removed + 1))
+        elif [[ -n "${other_list[$domain]:-}" ]]; then
+            echo "$domain не найден в $command_name: он в списке ${other_list[$domain]}. Удалить оттуда: ${other_list[$domain]} del $domain"
+            absent=$((absent + 1))
+        else
+            echo "$domain не найден в $command_name."
+            absent=$((absent + 1))
+        fi
+    done
+    if (( domain_count > 1 )); then
+        if [[ "$action" == add ]]; then
+            echo "Итог: добавлено $added, перенесено $moved, уже были $present, пропущено (SOAX отказывает) $refused_skipped."
+        else
+            echo "Итог: удалено $removed, не найдено $absent."
+        fi
     fi
-elif [[ "$was_listed" == true ]]; then
-    echo "$domain удалён из $command_name."
-elif [[ -n "$other_list" ]]; then
-    echo "$domain не найден в $command_name: он в списке $other_list. Удалить оттуда: $other_list del $domain"
-else
-    echo "$domain не найден в $command_name."
 fi
-if [[ -n "$refused_reason" ]]; then
-    # --force: домен в proxy-domain, но SOAX ему отказывает. Служба обхода
-    # отказов ведёт его напрямую с ENTRY с первого соединения. learn проверяет
-    # сайт и сам SOAX ещё раз и пишет только подтверждённый отказ; его вывод
-    # говорит, что вышло.
+# --force: домен в proxy-domain, но SOAX ему отказывает. Служба обхода отказов
+# ведёт его напрямую с ENTRY с первого соединения. learn проверяет сайт и сам
+# SOAX ещё раз и пишет только подтверждённый отказ; его вывод говорит, что вышло.
+# Списки уже применены: Ctrl+C здесь прерывает только эти проверки, запечатывание
+# списков ниже всё равно выполняется.
+learn_interrupted=false
+trap 'learn_interrupted=true' INT
+for domain in "${domains[@]}"; do
+    [[ -n "${refused_reason[$domain]:-}" && "$learn_interrupted" == false ]] || continue
     learn_rc=0
-    learn_output="$("$REFUSALS" learn "$domain" --source proxy-domain --reason "$refused_reason" 2>&1)" || learn_rc=$?
+    learn_output="$("$REFUSALS" learn "$domain" --source proxy-domain --reason "${refused_reason[$domain]}" 2>&1)" || learn_rc=$?
+    if [[ "$learn_interrupted" == true ]] || (( learn_rc >= 128 )); then
+        learn_interrupted=true
+        continue
+    fi
     echo "${learn_output:-$domain: программа обхода отказов не ответила, сайт не записан в автоматический список.}"
     if (( learn_rc != 0 )); then
         echo "Пока SOAX отказывает, через прокси $domain не откроется. Напрямую с ENTRY: proxy-domain del $domain"
     fi
-elif [[ "$command_name" == proxy-domain && "$action" == add && "$was_listed" == false ]]; then
+done
+trap '' INT
+if [[ "$learn_interrupted" == true ]]; then
+    echo "Прервано: $command_name изменён; запись отказов SOAX прервана." >&2
+fi
+if [[ "$command_name" == proxy-domain && "$action" == add && "${new_proxy:-false}" == true ]]; then
     if [[ "$PROXY_ENABLED" == false ]]; then
         echo 'RU-прокси не включён: список начнёт действовать после kalimera-deploy --resume --enable-ru-proxy.'
     else
@@ -420,3 +548,6 @@ if [[ "$lists_changed" == true || -e "$SEAL_PENDING" ]]; then
     persist_lists || exit 1
 fi
 {% endif %}
+[[ "$learn_interrupted" == false ]] || exit 130
+# Часть доменов не добавлена: SOAX им отказывает (сообщения выше).
+(( refused_skipped == 0 )) || exit 1

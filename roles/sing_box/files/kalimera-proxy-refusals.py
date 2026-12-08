@@ -19,15 +19,29 @@ ENTRY. Списки владельца она не меняет: у неё св�
     не получило ни байта, - SOAX принял соединение, но сайт не отвечает.
 
 Отказ по правилам учитывается сразу (точным именем). «Нет ответа» - только
-после двух своих проверок с паузой: программа сама соединяется через тот же
-вход SOAX, что и sing-box, сначала по имени, затем по адресу с TLS, и напрямую
-с ENTRY для сравнения. Сайт попадает в список, только если через прокси он не
-отвечает, а напрямую отвечает; обрыв через прокси отказом не считается.
-Каждая проверка, по которой что-то запоминается, заканчивается проверкой
-самого SOAX (checker.soax.com) тем же входом. Пока RU-прокси выключен, сторож
-RU-прокси видит сбои или SOAX не проходит проверку, программа ничего не
-запоминает: сбой SOAX не должен выглядеть отказом по правилам. Больше 10 новых
-сайтов за 10 минут - предохранитель на час.
+после двух своих проверок с паузой: программа сама соединяется через SOAX,
+сначала по имени, затем по адресу с TLS, и напрямую с ENTRY для сравнения.
+Сайт попадает в список, только если через прокси он не отвечает, а напрямую
+отвечает; обрыв через прокси отказом не считается. Каждая проверка, по которой
+что-то запоминается, заканчивается проверкой самого SOAX (checker.soax.com)
+тем же входом, что и проверка сайта. Пока RU-прокси выключен, сторож RU-прокси
+видит сбои или SOAX не проходит проверку, программа ничего не запоминает: сбой
+SOAX не должен выглядеть отказом по правилам. Больше 10 новых сайтов за 10
+минут - предохранитель на час.
+
+Каким входом проверяет. Вход sing-box в постоянную сессию SOAX - это один
+домашний или мобильный узел, через который идут все клиенты. Проверки его не
+нагружают: отказы SOAX по правилам действуют на весь пакет, одинаково на любом
+узле, поэтому вопросы о правилах идут отдельным входом того же пакета без
+сессии (тот же пароль, имя только с правилами: страна и тип сети). Каждое
+соединение такого входа получает случайный узел пула, узел клиентов он не
+трогает. Отдельный вход сначала проверяется на checker.soax.com; если SOAX его
+не принимает или имя входа sing-box не разбирается, проверки идут входом
+клиентов. Вопрос «молчит ли сайт через узел клиентов» задаётся только входом
+клиентов. Все проверки всех процессов идут через общую очередь: не больше двух
+соединений через SOAX сразу, входом клиентов - не больше одного и с паузой
+между проверками. Пока сторож RU-прокси видит сбои или прокси выключен,
+проверки ждут или останавливаются.
 
 Как отправляет. Список превращается в локальный rule-set sing-box (имена из TLS
 SNI или заголовка Host): правило ведёт такие соединения в выход
@@ -47,9 +61,10 @@ runtime-секретов /etc/awg (tmpfs из зашифрованного па�
 хранит; в журнал не пишутся ни имена сайтов, ни адреса.
 
 Команды: run - служба; restore - rule-set из сохранённого списка (перед запуском
-sing-box); persist - копия списка в /etc/awg; probe ИМЯ... - проверка через
-SOAX; status, report, list, entries, check, forget, keep-proxy, unkeep, learn,
-overlap.
+sing-box); persist - копия списка в /etc/awg; probe ИМЯ... [--sites]
+[--progress] [--skip-checked] - проверка через SOAX; status, report, list,
+entries, check, forget, keep-proxy, unkeep, learn, overlap. Ctrl+C во время
+проверки останавливает её сразу и ничего не печатает в стандартный вывод.
 """
 
 from __future__ import annotations
@@ -59,11 +74,14 @@ import collections
 import concurrent.futures
 import contextlib
 import fcntl
+import hashlib
+import inspect
 import ipaddress
 import json
 import os
 import queue
 import re
+import shutil
 import signal
 import socket
 import ssl
@@ -73,6 +91,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+import weakref
 from pathlib import Path
 
 # >>> kalimera-ui: общий блок оформления вывода программ KalimeraWG.
@@ -298,7 +317,34 @@ STATUS_EVERY = 15
 HOUSEKEEPING_EVERY = 60
 PROBE_TIMEOUT = 6.0
 SOCKS_TIMEOUT = 8.0
-PROBE_WORKERS = 8
+# Имена команды overlap разрешаются параллельно: это локальный резолвер, не SOAX.
+OVERLAP_WORKERS = 8
+# Общая очередь проверок через SOAX всех процессов (CLI и служба): столько
+# соединений сразу. Вход клиентов (сессия sing-box) берёт только первое место,
+# поэтому на узле клиентов не больше одной проверки. Пауза между проверками на
+# одном месте, секунд: входом клиентов и отдельным входом без сессии.
+PROBE_SLOTS = 2
+PROBE_SPACING_LIVE = 1.0
+PROBE_SPACING_RULES = 0.25
+# Проверки одновременно в одной команде: отдельным входом и входом клиентов.
+RULES_WORKERS = 2
+LIVE_WORKERS = 1
+# Служба ждёт места в очереди не дольше этого и тогда ничего не запоминает.
+SLOT_WAIT_DAEMON = 60
+# Сторож RU-прокси видит сбои: команда ждёт столько секунд, затем останавливается.
+WATCH_PAUSE = 30
+# Столько проверок подряд без ответа шлюза - пауза и одна проверка за раз;
+# вторая такая серия останавливает команду.
+NO_ANSWER_STREAK = 3
+STREAK_PAUSE = 20
+# Адреса без ответа проверяются ещё раз по одному после паузы, если их не больше RETRY_MAX.
+RETRY_PAUSE = 15
+RETRY_MAX = 40
+# Сколько секунд помнится проверка отдельного входа: принят, не принят, шлюз молчал.
+RULES_LOGIN_TTL = 600
+RULES_BAD_TTL = 3600
+RULES_SHAKY_TTL = 300
+PROBE_LOGIN_NAME = "probe-login.json"
 DAY = 86400
 # «Нет ответа через прокси» запоминается только после второй проверки через
 # столько секунд и с ожиданием ответа подольше: один медленный узел SOAX или
@@ -318,6 +364,11 @@ HEAVY_REFERENCES = ("yastatic.net", "strm.yandex.ru", "vkvideo.ru", "userapi.com
                     "rutube.ru")
 VERDICTS = ("refused", "ok", "down", "no-address", "unknown")
 REASONS = ("policy", "silent")
+# Причина вердикта unknown в выводе probe: шлюз не ответил, проверка остановлена,
+# SOAX не принял вход, ошибка проверки. skipped (только с --skip-checked):
+# проверен недавно или уже в автоматическом списке. Служба их не хранит.
+UNKNOWN_CAUSES = ("no-answer", "stopped", "login", "error")
+SKIP_REASONS = ("recent", "listed")
 SOURCES = ("clients", "list-check", "proxy-trackers", "proxy-domain")
 SOURCE_WORDS = {
     "clients": "соединения клиентов",
@@ -437,6 +488,16 @@ class Config:
         self.seal = bool(document.get("seal", False))
         self.seal_pending = Path(document.get("seal_pending") or "/run/kalimera-lists.seal-pending")
         self.secretctl = Path(document.get("secretctl") or "/usr/local/sbin/kalimera-secretctl")
+        # Отдельный вход для проверок (без сессии SOAX): правила для входа в
+        # постоянную сессию, где их в имени нет. Испорченное значение - вход
+        # клиентов, а не остановка службы.
+        rules = document.get("probe_rules")
+        rules = rules.strip() if isinstance(rules, str) else ""
+        self.probe_rules = rules if len(rules) <= 128 and RULES_PATTERN.fullmatch(rules) else ""
+        self.probe_login = "session" if document.get("probe_login") == "session" else "auto"
+        servers = document.get("soax_servers")
+        names = {clean_host(item) for item in servers} if isinstance(servers, list) else {"proxy.soax.com"}
+        self.soax_servers = tuple(sorted(names - {""}))
 
     def path(self, name: str) -> Path:
         return self.state_dir / name
@@ -680,6 +741,32 @@ def read_aux(cfg: Config, name: str) -> dict:
 
 def write_aux(cfg: Config, name: str, document: dict) -> None:
     atomic_write(cfg.path(name), json.dumps(document, ensure_ascii=False, sort_keys=True) + "\n")
+
+
+def read_checks(cfg: Config) -> dict[str, int]:
+    """Когда сайт из proxy-domain проверен (служба или команда): {имя: время}."""
+    checks = {}
+    for name, stamp in read_aux(cfg, CHECKS_NAME).items():
+        value = whole(stamp, None)
+        if site_name(name) == name and value is not None:
+            checks[name] = value
+    return checks
+
+
+def merge_checks(cfg: Config, updates: dict[str, int]) -> dict[str, int]:
+    """Дописать проверенные сайты под замком: служба и команды не затирают друг друга.
+
+    Записи старше четырёх сроков повторной проверки убираются: файл не растёт.
+    """
+    with state_lock(cfg):
+        checks = read_checks(cfg)
+        for name, stamp in updates.items():
+            if site_name(name) == name:
+                checks[name] = max(int(stamp), checks.get(name, 0))
+        newest = max(checks.values(), default=0)
+        checks = {name: stamp for name, stamp in checks.items() if stamp >= newest - 4 * LIST_RECHECK_SECONDS}
+        write_aux(cfg, CHECKS_NAME, checks)
+    return checks
 
 
 # --- rule-set для sing-box ---
@@ -951,11 +1038,16 @@ def read_login(cfg: Config) -> dict | None:
 
 
 class SocksFailure(Exception):
-    """Отказ шлюза до ответа на CONNECT: о сайте ничего не известно."""
+    """Отказ шлюза до ответа на CONNECT: о сайте ничего не известно.
 
-    def __init__(self, why: str) -> None:
+    kind: no-answer - шлюз не ответил или оборвал соединение (так выглядит и
+    перегруженный узел); login - не принят вход; error - ошибка самой проверки.
+    """
+
+    def __init__(self, why: str, kind: str = "no-answer") -> None:
         super().__init__(why)
         self.why = why
+        self.kind = kind
 
 
 def _read_exact(sock: socket.socket, size: int) -> bytes:
@@ -968,21 +1060,28 @@ def _read_exact(sock: socket.socket, size: int) -> bytes:
     return data
 
 
-def socks_open(login: dict, target: str, port: int, timeout: float = SOCKS_TIMEOUT) -> tuple[int, socket.socket | None]:
+def socks_open(login: dict, target: str, port: int, timeout: float | None = None,
+               gate: ProbeGate | None = None) -> tuple[int, socket.socket | None]:
     """CONNECT через SOCKS5, как sing-box: (код ответа, сокет при коде 0).
 
     target - имя (ATYP 3) или IPv4-адрес (ATYP 1). SocksFailure - шлюз
-    недоступен, не принял вход или ответил не по протоколу.
+    недоступен, не принял вход или ответил не по протоколу. gate - очередь
+    проверок: она закрывает свои сокеты, когда проверку прерывают.
     """
+    timeout = SOCKS_TIMEOUT if timeout is None else timeout
     username = login.get("username", "").encode("utf-8")
     password = login.get("password", "").encode("utf-8")
     no_auth = not username and not password
     if not no_auth and not (0 < len(username) < 256 and 0 < len(password) < 256):
-        raise SocksFailure("в настройках sing-box нет имени или пароля SOAX")
+        raise SocksFailure("в настройках sing-box нет имени или пароля SOAX", "login")
+    if gate is not None and gate.stop.is_set():
+        raise SocksFailure("проверка остановлена", "stopped")
     try:
         sock = socket.create_connection((login["server"], int(login["port"])), timeout=timeout)
     except OSError as error:
         raise SocksFailure(f"шлюз SOAX недоступен: {type(error).__name__}") from None
+    if gate is not None:
+        gate.track(sock)
     keep = False
     try:
         sock.settimeout(timeout)
@@ -990,18 +1089,18 @@ def socks_open(login: dict, target: str, port: int, timeout: float = SOCKS_TIMEO
             if no_auth:
                 sock.sendall(b"\x05\x01\x00")
                 if _read_exact(sock, 2) != b"\x05\x00":
-                    raise SocksFailure("прокси не пускает без имени и пароля")
+                    raise SocksFailure("прокси не пускает без имени и пароля", "login")
             else:
                 sock.sendall(b"\x05\x01\x02")
                 if _read_exact(sock, 2) != b"\x05\x02":
-                    raise SocksFailure("шлюз SOAX не принял вход по имени и паролю")
+                    raise SocksFailure("шлюз SOAX не принял вход по имени и паролю", "login")
                 sock.sendall(b"\x01" + bytes([len(username)]) + username + bytes([len(password)]) + password)
                 if _read_exact(sock, 2)[1] != 0:
-                    raise SocksFailure("SOAX не принял имя или пароль")
+                    raise SocksFailure("SOAX не принял имя или пароль", "login")
             if is_address(target):
                 address = ipaddress.ip_address(target)
                 if address.version != 4:
-                    raise SocksFailure("адрес не IPv4")
+                    raise SocksFailure("адрес не IPv4", "error")
                 request = b"\x05\x01\x00\x01" + address.packed
             else:
                 name = target.encode("idna")
@@ -1009,20 +1108,22 @@ def socks_open(login: dict, target: str, port: int, timeout: float = SOCKS_TIMEO
             sock.sendall(request + int(port).to_bytes(2, "big"))
             head = _read_exact(sock, 4)
             if head[0] != 5:
-                raise SocksFailure("непонятный ответ шлюза SOAX")
+                raise SocksFailure("непонятный ответ шлюза SOAX", "error")
             code = head[1]
             if code != 0:
                 return code, None
             kind = head[3]
             size = 4 if kind == 1 else 16 if kind == 4 else _read_exact(sock, 1)[0] if kind == 3 else -1
             if size < 0:
-                raise SocksFailure("непонятный ответ шлюза SOAX")
+                raise SocksFailure("непонятный ответ шлюза SOAX", "error")
             _read_exact(sock, size + 2)
         except (TimeoutError, socket.timeout):
             raise SocksFailure("шлюз SOAX не ответил вовремя") from None
         except UnicodeError:
-            raise SocksFailure("имя не кодируется в IDNA") from None
+            raise SocksFailure("имя не кодируется в IDNA", "error") from None
         except OSError as error:
+            if gate is not None and gate.stop.is_set():
+                raise SocksFailure("проверка остановлена", "stopped") from None
             raise SocksFailure(f"шлюз SOAX оборвал соединение: {type(error).__name__}") from None
         keep = True
         return 0, sock
@@ -1095,13 +1196,17 @@ def rep_text(code: int | None) -> str:
 
 
 def probe_host(login: dict | None, host: str, port: int = 443, resolver=None, direct=None,
-               timeout: float = PROBE_TIMEOUT) -> dict:
-    """Проверка сайта через вход sing-box в SOAX и напрямую с ENTRY.
+               timeout: float = PROBE_TIMEOUT, gate: ProbeGate | None = None, kind: str = "live") -> dict:
+    """Проверка сайта через вход в SOAX и напрямую с ENTRY.
 
     1. По имени: SOCKS5 CONNECT с именем. Код 2 - SOAX запрещает правилами,
        дальше не проверяется (по документации SOAX это решение постоянное).
     2. По адресу, как sing-box: CONNECT с адресом из резолвера ENTRY, затем TLS.
     3. Напрямую с ENTRY к тому же адресу - для сравнения.
+
+    gate - общая очередь проверок: шаги через SOAX идут на одном её месте
+    (kind: live - вход клиентов, rules - отдельный вход), прямая проверка - вне
+    очереди. У вердикта unknown в reason - причина (UNKNOWN_CAUSES).
     """
     resolver = resolver or system_resolve
     direct = direct or direct_tls
@@ -1113,68 +1218,366 @@ def probe_host(login: dict | None, host: str, port: int = 443, resolver=None, di
         return result
 
     if login is None:
-        return finish("unknown", "нет настроек входа sing-box в SOAX")
+        return finish("unknown", "нет настроек входа sing-box в SOAX", "login")
+    refused = "SOAX отказывает по своим правилам (SOCKS5 код 2 «запрещено правилами»)"
     try:
-        sock = None
-        if not is_address(host):
-            code, sock = socks_open(login, host, port)
-            result["name_rep"] = code
+        with gate.slot(kind) if gate is not None else contextlib.nullcontext():
+            sock = None
+            if not is_address(host):
+                code, sock = socks_open(login, host, port, gate=gate)
+                result["name_rep"] = code
+                if code == 2:
+                    return finish("refused", refused, "policy")
+            # Адрес ищется после ответа по имени: отказ по правилам виден за доли
+            # секунды, без ожидания резолвера.
+            addresses = resolver(host)
+            if sock is not None:
+                if addresses:
+                    sock.close()
+                else:
+                    result["name_tls"] = tls_hello(sock, host, timeout)
+            if not addresses:
+                if result["name_tls"] == "ok":
+                    return finish("ok", "через прокси сайт отвечает (имя не разрешается с ENTRY)")
+                return finish("no-address", "имя не разрешается с ENTRY")
+            address = addresses[0]
+            code, sock = socks_open(login, address, port, gate=gate)
+            result["ip_rep"] = code
             if code == 2:
-                return finish("refused", "SOAX отказывает по своим правилам (SOCKS5 код 2 «запрещено правилами»)",
-                              "policy")
-        # Адрес ищется после ответа по имени: отказ по правилам виден за доли
-        # секунды, без ожидания резолвера.
-        addresses = resolver(host)
-        if sock is not None:
-            if addresses:
-                sock.close()
-            else:
-                result["name_tls"] = tls_hello(sock, host, timeout)
-        if not addresses:
-            if result["name_tls"] == "ok":
-                return finish("ok", "через прокси сайт отвечает (имя не разрешается с ENTRY)")
-            return finish("no-address", "имя не разрешается с ENTRY")
-        address = addresses[0]
-        code, sock = socks_open(login, address, port)
-        result["ip_rep"] = code
-        if code == 2:
-            return finish("refused", "SOAX отказывает по своим правилам (SOCKS5 код 2 «запрещено правилами»)",
-                          "policy")
-        if sock is not None:
-            result["proxy_tls"] = tls_hello(sock, host, timeout)
+                return finish("refused", refused, "policy")
+            if sock is not None:
+                result["proxy_tls"] = tls_hello(sock, host, timeout)
     except SocksFailure as error:
-        return finish("unknown", error.why)
+        return finish("unknown", error.why, error.kind)
+    except SlotBusy as error:
+        return finish("unknown", error.why, error.cause)
+    if gate is not None and gate.stop.is_set():
+        return finish("unknown", "проверка остановлена", "stopped")
     result["direct_tls"] = direct(address, port, host, timeout)
     if result["proxy_tls"] == "ok":
         return finish("ok", "через прокси сайт отвечает")
     if result["ip_rep"] != 0:
         if result["direct_tls"] != "ok":
             return finish("down", f"SOAX не соединил ({rep_text(result['ip_rep'])}), и напрямую сайт не отвечает")
-        return finish("unknown", f"SOAX не соединил: {rep_text(result['ip_rep'])}")
+        return finish("unknown", f"SOAX не соединил: {rep_text(result['ip_rep'])}", "no-answer")
     if result["direct_tls"] != "ok":
         return finish("down", "сайт не отвечает и напрямую с ENTRY: дело не в прокси")
     if result["proxy_tls"] == "silent":
         return finish("refused", "через прокси соединение принимается, но сайт не отвечает; напрямую с ENTRY "
                       "отвечает", "silent")
     # Обрыв через прокси - не отказ: так выглядит и сбой узла SOAX.
-    return finish("unknown", "через прокси соединение оборвано, напрямую сайт отвечает: один обрыв - не отказ SOAX")
+    return finish("unknown", "через прокси соединение оборвано, напрямую сайт отвечает: один обрыв - не отказ SOAX",
+                  "no-answer")
 
 
-def call_prober(prober, login: dict | None, host: str, port: int, timeout: float | None = None) -> dict:
-    if timeout is None:
-        return prober(login, host, port)
-    return prober(login, host, port, timeout=timeout)
+def accepts_gate(prober) -> bool:
+    """Проверка сама держит место в очереди (probe_host): ей передаётся gate."""
+    try:
+        parameters = inspect.signature(prober).parameters
+    except (TypeError, ValueError):
+        return False
+    return "gate" in parameters or any(item.kind == item.VAR_KEYWORD for item in parameters.values())
 
 
-def probe_many(login: dict | None, hosts: list[str], port: int = 443, workers: int = PROBE_WORKERS,
-               prober=None, timeout: float | None = None) -> list[dict]:
-    prober = prober or probe_host
-    unique = list(dict.fromkeys(hosts))
-    if not unique:
-        return []
-    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, min(workers, len(unique)))) as pool:
-        results = list(pool.map(lambda host: call_prober(prober, login, host, port, timeout), unique))
-    return results
+def call_prober(prober, login: dict | None, host: str, port: int, timeout: float | None = None,
+                gate: ProbeGate | None = None, kind: str = "live") -> dict:
+    """Проверить имя; с gate - через общую очередь: probe_host держит место сам,
+    другая проверка (подставная в тестах) - целиком на месте очереди."""
+    extra = {} if timeout is None else {"timeout": timeout}
+    if gate is None:
+        return prober(login, host, port, **extra)
+    if accepts_gate(prober):
+        return prober(login, host, port, gate=gate, kind=kind, **extra)
+    try:
+        with gate.slot(kind):
+            return prober(login, host, port, **extra)
+    except SlotBusy as error:
+        return {"host": host, "port": port, "verdict": "unknown", "reason": error.cause, "name_rep": None,
+                "ip_rep": None, "name_tls": "skipped", "proxy_tls": "skipped", "direct_tls": "skipped",
+                "why": error.why}
+
+
+def unknown_cause(result: dict) -> str:
+    """Причина вердикта unknown: из reason, иначе по пояснению (подставные проверки)."""
+    reason = result.get("reason")
+    if reason in UNKNOWN_CAUSES:
+        return reason
+    why = str(result.get("why") or "")
+    if any(text in why for text in ("не принял", "нет имени или пароля", "без имени и пароля", "нет настроек входа")):
+        return "login"
+    if any(text in why for text in ("проверка не выполнена", "IDNA", "не IPv4", "непонятный ответ")):
+        return "error"
+    if "остановлена" in why:
+        return "stopped"
+    return "no-answer"
+
+
+def stalled(result: dict) -> bool:
+    """Шлюз SOAX не ответил или оборвал соединение: так выглядит перегруженный узел.
+    Отказ шлюза с кодом (узел недоступен и т.п.) - ответ, а не тишина."""
+    if result.get("verdict") != "unknown" or unknown_cause(result) != "no-answer":
+        return False
+    code = result.get("ip_rep")
+    return not (isinstance(code, int) and code not in (0, 2))
+
+
+# --- Вход для проверок и общая очередь ---
+
+
+# Имя входа SOAX (новая платформа: пары «имя-значение» через дефис; прежняя:
+# package-N, sessionid, sessionlength). Правила выхода остаются, признаки сессии
+# (привязка к одному узлу) убираются: так получается вход того же пакета без
+# сессии. Любое другое имя - не разбирается, проверки идут входом клиентов.
+RULES_PATTERN = re.compile(r"[a-z0-9_]+(?:-[a-z0-9_]+)*")
+RULE_TOKENS_KEPT = frozenset({"country", "c", "region", "r", "city", "ci", "isp", "i", "asn", "a", "zip", "z",
+                              "network", "n", "subaccount", "sa", "package"})
+RULE_TOKENS_STICKY = frozenset({"session", "s", "rotate", "onerror", "oe", "prefer", "bind", "sessionid",
+                                "sessionlength"})
+_RULES_LOCK = threading.Lock()
+
+
+def derive_rules_username(cfg: Config, username: str, server: str) -> tuple[str, str]:
+    """Имя входа без сессии того же пакета: (имя, "") или ("", почему нельзя).
+
+    Пароль пакета SOAX - единственный ключ: любое имя с правилами и тем же
+    паролем - вход того же пакета. Вход в постоянную сессию (stateful-ИМЯ)
+    правил в имени не несёт: они приходят из настроек (probe_rules).
+    """
+    if clean_host(server) not in cfg.soax_servers:
+        return "", "прокси - не шлюз SOAX"
+    if username.startswith("stateful-"):
+        if cfg.probe_rules:
+            return cfg.probe_rules, ""
+        return "", "для входа в сессию SOAX не заданы правила отдельного входа"
+    if not username or len(username) > 255 or not RULES_PATTERN.fullmatch(username):
+        return "", "имя входа SOAX не разобрано"
+    tokens = username.split("-")
+    if len(tokens) % 2:
+        return "", "имя входа SOAX не разобрано"
+    pairs = list(zip(tokens[::2], tokens[1::2]))
+    names = [name for name, _value in pairs]
+    if len(set(names)) != len(names) or any(name not in RULE_TOKENS_KEPT | RULE_TOKENS_STICKY for name in names):
+        return "", "имя входа SOAX не разобрано"
+    if not {"country", "c"} & set(names):
+        return "", "в имени входа SOAX нет страны"
+    return "-".join(f"{name}-{value}" for name, value in pairs if name in RULE_TOKENS_KEPT), ""
+
+
+def login_fingerprint(login: dict) -> str:
+    """Отпечаток входа без пароля: по нему запоминается проверка отдельного входа."""
+    text = f"{login.get('server')}|{login.get('port')}|{login.get('username')}"
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
+
+
+def remember_rules_login(cfg: Config, login: dict, ok: bool, why: str, ttl: int, now: float) -> None:
+    with contextlib.suppress(OSError):
+        ensure_state_dir(cfg)
+        write_aux(cfg, PROBE_LOGIN_NAME, {"fingerprint": login_fingerprint(login), "ok": ok, "at": int(now),
+                                          "ttl": int(ttl), "why": why})
+
+
+def rules_login_state(cfg: Config, login: dict, prober=None, gate: ProbeGate | None = None,
+                      clock=time.time) -> tuple[bool, str]:
+    """Принимает ли SOAX отдельный вход: проверка checker.soax.com этим входом.
+
+    Итог помнится в /run (без пароля): принят - RULES_LOGIN_TTL; не принят
+    (вход отвергнут, код SOCKS5 не 0, ошибка ответа) - RULES_BAD_TTL; шлюз
+    молчал, оборвал TLS или сайт проверки недоступен и напрямую -
+    RULES_SHAKY_TTL: случайный узел пула бывает медленным, это не ответ о входе.
+    Проверка не выполнялась (остановлена, очередь занята) - не запоминается.
+    """
+    with _RULES_LOCK:
+        now = clock()
+        cached = read_aux(cfg, PROBE_LOGIN_NAME)
+        if cached.get("fingerprint") == login_fingerprint(login):
+            age = now - float(cached.get("at") or 0)
+            if 0 <= age < float(cached.get("ttl") or 0):
+                return bool(cached.get("ok")), str(cached.get("why") or "")
+        try:
+            result = call_prober(prober or probe_host, login, cfg.control_host, cfg.control_port, gate=gate,
+                                 kind="rules")
+        except Exception as error:  # noqa: BLE001 - отдельный вход не обязателен
+            result = {"verdict": "unknown", "reason": "error", "why": f"проверка не выполнена: {type(error).__name__}"}
+        verdict = result.get("verdict")
+        why = str(result.get("why") or "")
+        if verdict == "ok":
+            remember_rules_login(cfg, login, True, "", RULES_LOGIN_TTL, now)
+            return True, ""
+        cause = unknown_cause(result) if verdict == "unknown" else ""
+        if cause == "stopped":
+            return False, why
+        code = result.get("ip_rep")
+        answered = isinstance(code, int) and code != 0
+        if cause == "login":
+            why = f"SOAX не принял отдельный вход ({why})"
+            remember_rules_login(cfg, login, False, why, RULES_BAD_TTL, now)
+        elif not answered and (cause == "no-answer" or verdict in ("down", "no-address")
+                               or (verdict == "refused" and result.get("reason") == "silent")):
+            why = f"шлюз SOAX не ответил на проверку отдельного входа ({why or verdict})"
+            remember_rules_login(cfg, login, False, why, RULES_SHAKY_TTL, now)
+        else:
+            why = f"отдельный вход не прошёл проверку {cfg.control_host} ({why or verdict})"
+            remember_rules_login(cfg, login, False, why, RULES_BAD_TTL, now)
+        return False, why
+
+
+def mark_rules_bad(cfg: Config, login: dict, why: str, clock=time.time) -> None:
+    with _RULES_LOCK:
+        remember_rules_login(cfg, login, False, why, RULES_BAD_TTL, clock())
+
+
+def probe_logins(cfg: Config, prober=None, gate: ProbeGate | None = None, clock=time.time) -> dict:
+    """Входы для проверок: live - вход sing-box (клиентов), rules - вход без сессии.
+
+    rules - None, если его нет (why - почему), и тот же словарь, что live, если
+    вход sing-box и так без сессии. Пароль в why не попадает.
+    """
+    live = read_login(cfg)
+    plan = {"live": live, "rules": None, "why": ""}
+    if live is None:
+        plan["why"] = "нет настроек входа sing-box в SOAX"
+        return plan
+    if cfg.probe_login == "session":
+        plan["why"] = "отдельный вход выключен (entry_proxy_refusals_probe_login: session)"
+        return plan
+    if not live.get("username") or not live.get("password"):
+        plan["why"] = "вход SOAX без имени и пароля"
+        return plan
+    username, why = derive_rules_username(cfg, live["username"], live["server"])
+    if not username:
+        plan["why"] = why
+        return plan
+    if username == live["username"]:
+        plan["rules"] = live
+        return plan
+    candidate = dict(live, username=username)
+    ok, why = rules_login_state(cfg, candidate, prober, gate, clock)
+    if ok:
+        plan["rules"] = candidate
+    else:
+        plan["why"] = why
+    return plan
+
+
+def proxy_health(cfg: Config, now: float) -> tuple[str, str]:
+    """Можно ли сейчас проверять через SOAX: ("", "") - да; ("stop", почему) -
+    прокси выключен; ("pause", почему) - сторож свежей проверкой видит сбои.
+
+    Нет файла сторожа или он давно не обновлялся - проверки идут: сторож может
+    быть не установлен, а очередь проверок действует и без него.
+    """
+    if cfg.manual_off_flag.exists():
+        return "stop", "RU-прокси выключен вручную: проверка остановлена"
+    if cfg.disabled_flag.exists():
+        return "stop", "RU-прокси выключен (fail-open сторожа): проверка остановлена"
+    path = cfg.watch_dir / "failure.count"
+    try:
+        text = path.read_text(encoding="utf-8").strip()
+        mtime = path.stat().st_mtime
+    except OSError:
+        return "", ""
+    if now - mtime > WATCH_FRESH_SECONDS:
+        return "", ""
+    if not text.isdigit() or int(text) > 0:
+        return "pause", "сторож RU-прокси видит сбои"
+    return "", ""
+
+
+class SlotBusy(Exception):
+    """Место в очереди проверок не получено: проверка не выполнялась."""
+
+    def __init__(self, why: str, cause: str) -> None:
+        super().__init__(why)
+        self.why = why
+        self.cause = cause
+
+
+class ProbeGate:
+    """Общая очередь проверок через SOAX для всех процессов на ENTRY.
+
+    Места - файлы probe-slot.N в каталоге состояния под flock: замок снимает
+    ядро, когда процесс завершается, так что зависших мест не бывает. Вход
+    клиентов берёт только место 0: на узле клиентов не больше одной проверки.
+    В файле места - время последнего освобождения: следующая проверка ждёт
+    паузу PROBE_SPACING_*. wait_limit - сколько ждать места (служба), None -
+    сколько нужно (команда, Ctrl+C прерывает ожидание).
+    """
+
+    def __init__(self, cfg: Config, wait_limit: float | None = None) -> None:
+        self.cfg = cfg
+        self.wait_limit = wait_limit
+        self.stop = threading.Event()
+        self.lock = threading.Lock()
+        self.sockets: weakref.WeakSet = weakref.WeakSet()
+        self.waiting = 0
+
+    def __repr__(self) -> str:
+        return f"ProbeGate({self.cfg.state_dir})"
+
+    @contextlib.contextmanager
+    def slot(self, kind: str):
+        indexes = (0,) if kind == "live" else tuple(range(PROBE_SLOTS))
+        spacing = PROBE_SPACING_LIVE if kind == "live" else PROBE_SPACING_RULES
+        descriptor = self.acquire(indexes)
+        try:
+            try:
+                last = float(os.pread(descriptor, 32, 0).decode("ascii").strip() or 0)
+            except (OSError, ValueError, UnicodeDecodeError):
+                last = 0.0
+            delay = min(spacing, last + spacing - time.time())
+            if delay > 0 and self.stop.wait(delay):
+                raise SlotBusy("проверка остановлена", "stopped")
+            yield
+        finally:
+            with contextlib.suppress(OSError):
+                stamp = f"{time.time():.3f}".encode("ascii")
+                os.ftruncate(descriptor, 0)
+                os.pwrite(descriptor, stamp, 0)
+            os.close(descriptor)
+
+    def acquire(self, indexes: tuple[int, ...]) -> int:
+        ensure_state_dir(self.cfg)
+        started = time.monotonic()
+        counted = False
+        try:
+            while True:
+                if self.stop.is_set():
+                    raise SlotBusy("проверка остановлена", "stopped")
+                for index in indexes:
+                    descriptor = os.open(self.cfg.path(f"probe-slot.{index}"),
+                                         os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+                    try:
+                        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except OSError:
+                        os.close(descriptor)
+                        continue
+                    return descriptor
+                if not counted:
+                    counted = True
+                    with self.lock:
+                        self.waiting += 1
+                if self.wait_limit is not None and time.monotonic() - started > self.wait_limit:
+                    raise SlotBusy("проверка не выполнялась: очередь проверок SOAX занята", "stopped")
+                self.stop.wait(0.05)
+        finally:
+            if counted:
+                with self.lock:
+                    self.waiting -= 1
+
+    def track(self, sock: socket.socket) -> None:
+        with self.lock:
+            self.sockets.add(sock)
+
+    def abort(self) -> None:
+        """Остановить проверки: ожидание места кончается, открытые сокеты закрываются."""
+        self.stop.set()
+        with self.lock:
+            sockets = list(self.sockets)
+        for sock in sockets:
+            with contextlib.suppress(OSError):
+                sock.shutdown(socket.SHUT_RDWR)
+            with contextlib.suppress(OSError):
+                sock.close()
 
 
 def refusal_target(domain: str, results: list[dict]) -> tuple[str, str, dict] | None:
@@ -1195,11 +1598,405 @@ def refusal_target(domain: str, results: list[dict]) -> tuple[str, str, dict] | 
 
 def combine(results: list[dict]) -> dict:
     """Итог по имени и www.имени для показа: отказ одного - отказ сайта."""
-    for verdict in ("refused", "ok", "down", "unknown", "no-address"):
+    for verdict in ("refused", "ok", "down", "unknown", "no-address", "skipped"):
         for result in results:
             if result["verdict"] == verdict:
                 return result
     return results[0]
+
+
+def site_hosts(name: str) -> list[str]:
+    """Имена проверки сайта: сам домен и www. (не для www.* и слишком длинных)."""
+    return [name] if name.startswith("www.") or len(name) > 249 else [name, "www." + name]
+
+
+class ProbeInterrupted(BaseException):
+    """Проверку прервали (Ctrl+C, SIGTERM, SIGHUP): процесс завершается этим сигналом.
+
+    BaseException, как KeyboardInterrupt: широкое «except Exception» (проверка
+    отдельного входа, разбор ответа) не должно глотать сигнал и продолжать
+    проверку без терминала.
+    """
+
+    def __init__(self, signum: int = signal.SIGINT) -> None:
+        super().__init__(signum)
+        self.signum = signum
+
+
+def unknown_result(host: str, port: int, cause: str, why: str) -> dict:
+    return {"host": host, "port": port, "verdict": "unknown", "reason": cause, "name_rep": None, "ip_rep": None,
+            "name_tls": "skipped", "proxy_tls": "skipped", "direct_tls": "skipped", "why": why}
+
+
+def format_left(seconds: float) -> str:
+    seconds = max(0, int(seconds))
+    return f"{seconds} с" if seconds < 90 else f"{(seconds + 59) // 60} мин"
+
+
+class ProbeRun:
+    """Проверка списка имён командой (probe, check, learn, keep-proxy).
+
+    Через SOAX - общей очередью проверок (ProbeGate): отдельным входом без
+    сессии по две проверки, входом клиентов - по одной с паузой. Перед каждой
+    проверкой смотрит на сторожа RU-прокси: прокси выключен - остановка,
+    сторож видит сбои - пауза до WATCH_PAUSE, затем остановка. Три ответа
+    «шлюз молчит» подряд - пауза STREAK_PAUSE и одна проверка за раз; вторая
+    такая серия - остановка. Адреса без ответа проверяются ещё раз по одному
+    после паузы RETRY_PAUSE. «Нет ответа через прокси» отдельного входа
+    подтверждается входом клиентов: случайный узел - не узел клиентов.
+
+    groups - списки номеров имён одного сайта (имя и www.): по ним считается
+    ход «проверено N из M». preset - готовые результаты (skipped), не
+    проверяются. Ход выводится в stream, только если это терминал.
+    """
+
+    def __init__(self, cfg: Config, hosts: list[str], port: int = 443, prober=None, timeout: float | None = None,
+                 groups: list[list[int]] | None = None, preset: dict[int, dict] | None = None, stream=None,
+                 progress: bool = False, retry: bool = True, notes: bool = True, gate: ProbeGate | None = None,
+                 clock=time.time) -> None:
+        self.cfg = cfg
+        self.hosts = list(hosts)
+        self.port = port
+        self.prober = prober or probe_host
+        self.timeout = timeout
+        self.groups = groups if groups is not None else [[index] for index in range(len(self.hosts))]
+        self.results: list[dict | None] = [None] * len(self.hosts)
+        for index, result in (preset or {}).items():
+            self.results[index] = result
+        self.stream = stream if stream is not None else sys.stderr
+        try:
+            terminal = bool(self.stream.isatty())
+        except (AttributeError, ValueError):
+            terminal = False
+        self.progress = progress and terminal
+        self.notes_enabled = notes and terminal
+        self.retry = retry
+        self.gate = gate or ProbeGate(cfg)
+        self.clock = clock
+        self.plan: dict = {"live": None, "rules": None, "why": ""}
+        self.kind = "live"
+        self.workers = LIVE_WORKERS
+        self.stopped = ""
+        self.rules_rejected = False
+        self.notes: list[str] = []
+        self.stage = ""
+        self.retrying: tuple[int, int] | None = None
+        self.started = time.monotonic()
+        self.last_render = 0.0
+        self.shown = False
+
+    # Входы
+
+    def login(self, kind: str) -> dict | None:
+        if kind == "rules" and self.plan["rules"] is not None:
+            return self.plan["rules"]
+        return self.plan["live"]
+
+    def separate(self) -> bool:
+        """Отдельный вход есть и он не вход клиентов."""
+        return self.plan["rules"] is not None and self.plan["rules"] is not self.plan["live"]
+
+    def use(self, kind: str) -> None:
+        self.kind = kind if kind == "live" or self.plan["rules"] is not None else "live"
+        self.workers = RULES_WORKERS if self.kind == "rules" else LIVE_WORKERS
+
+    # Вывод хода
+
+    def done_groups(self) -> int:
+        return sum(1 for group in self.groups if all(self.results[index] is not None for index in group))
+
+    def counts(self) -> tuple[int, int]:
+        refused = noanswer = 0
+        for group in self.groups:
+            found = [self.results[index] for index in group if self.results[index] is not None]
+            if len(found) != len(group) or not found:
+                continue
+            result = combine(found)
+            if result["verdict"] == "refused":
+                refused += 1
+            elif result["verdict"] == "unknown" and unknown_cause(result) == "no-answer":
+                noanswer += 1
+        return refused, noanswer
+
+    def progress_text(self) -> str:
+        total = len(self.groups)
+        done = self.done_groups()
+        refused, noanswer = self.counts()
+        parts = [f"проверено {done} из {total}"]
+        if self.retrying is not None:
+            parts = [f"повтор без ответа: {self.retrying[0]} из {self.retrying[1]}"]
+        if refused:
+            parts.append(f"SOAX отказывает {refused}")
+        if noanswer:
+            parts.append(f"не ответил {noanswer}")
+        elapsed = time.monotonic() - self.started
+        if 0 < done < total and elapsed > 3 and self.retrying is None:
+            parts.append(f"осталось ~{format_left(elapsed / done * (total - done))}")
+        if self.stage:
+            parts.append(self.stage)
+        elif self.gate.waiting:
+            parts.append("ждёт очереди проверок")
+        return " · ".join(parts)
+
+    def render(self, force: bool = False) -> None:
+        if not self.progress:
+            return
+        now = time.monotonic()
+        if not force and now - self.last_render < 0.25:
+            return
+        self.last_render = now
+        width = max(20, shutil.get_terminal_size((100, 24)).columns - 1)
+        text = self.progress_text()
+        text = text if len(text) <= width else text[: width - 1] + "…"
+        with contextlib.suppress(OSError, ValueError):
+            self.stream.write("\r\033[K" + text)
+            self.stream.flush()
+            self.shown = True
+
+    def clear(self) -> None:
+        if self.shown:
+            with contextlib.suppress(OSError, ValueError):
+                self.stream.write("\r\033[K")
+                self.stream.flush()
+            self.shown = False
+
+    def note(self, text: str) -> None:
+        if self.notes_enabled:
+            self.clear()
+            with contextlib.suppress(OSError, ValueError):
+                print(text, file=self.stream, flush=True)
+
+    # Проверка
+
+    def run(self) -> list[dict]:
+        try:
+            self.execute()
+        except (KeyboardInterrupt, ProbeInterrupted) as error:
+            self.gate.abort()
+            self.clear()
+            with contextlib.suppress(OSError, ValueError):
+                print(f"Проверка прервана: проверено {self.done_groups()} из {len(self.groups)}.", file=sys.stderr,
+                      flush=True)
+            raise ProbeInterrupted(getattr(error, "signum", signal.SIGINT)) from None
+        finally:
+            self.clear()
+        return [result if result is not None else
+                unknown_result(self.hosts[index], self.port, "error", "проверка не выполнена")
+                for index, result in enumerate(self.results)]
+
+    def execute(self) -> None:
+        todo = [index for index, result in enumerate(self.results) if result is None]
+        if not todo:
+            return
+        self.render(force=True)
+        state, why = proxy_health(self.cfg, self.clock())
+        if state == "stop":
+            self.stop_rest(collections.deque(todo), why)
+            return
+        self.plan = probe_logins(self.cfg, self.prober, self.gate, self.clock)
+        if self.plan["live"] is None:
+            self.stop_rest(collections.deque(todo), "нет настроек входа sing-box в SOAX", "login")
+            return
+        if self.separate():
+            self.note("Проверка идёт отдельным входом SOAX: узел клиентов не затрагивается.")
+            self.use("rules")
+        elif self.plan["rules"] is not None:
+            self.note("Проверка идёт входом SOAX без сессии: не больше двух проверок сразу, с паузами.")
+            self.use("rules")
+        else:
+            self.note(f"Проверка идёт входом клиентов: по одной, с паузами (отдельный вход SOAX недоступен: "
+                      f"{self.plan['why']}).")
+            self.use("live")
+        self.probe_pass(todo, self.timeout, lambda _index: self.kind, streak_pause=True)
+        self.second_pass()
+
+    def stop_rest(self, pending: collections.deque, why: str, cause: str = "stopped") -> None:
+        if not self.stopped:
+            self.stopped = why
+        while pending:
+            index = pending.popleft()
+            self.results[index] = unknown_result(self.hosts[index], self.port, cause, why)
+
+    def worker(self, index: int, kind: str, timeout: float | None, outbox: queue.Queue) -> None:
+        host = self.hosts[index]
+        try:
+            result = dict(call_prober(self.prober, self.login(kind), host, self.port, timeout, gate=self.gate,
+                                      kind=kind))
+        except Exception as error:  # noqa: BLE001 - результат проверки, а не падение команды
+            result = unknown_result(host, self.port, "error", f"проверка не выполнена: {error.__class__.__name__}")
+        if result.get("verdict") == "unknown":
+            result["reason"] = unknown_cause(result)
+        result["login"] = kind
+        outbox.put((index, result))
+
+    def probe_pass(self, indexes: list[int], timeout: float | None, kind_of, streak_pause: bool,
+                   keep_on_stop: bool = False) -> None:
+        """Один проход по именам. keep_on_stop - при остановке прежние результаты
+        остаются (повторный проход)."""
+        pending = collections.deque(indexes)
+        outbox: queue.Queue = queue.Queue()
+        active = 0
+        streak = streaks = 0
+        hold_until = 0.0
+        pause_started: float | None = None
+        while pending or active:
+            now = time.monotonic()
+            if pending and active < self.workers and not self.stopped and now >= hold_until:
+                state, why = proxy_health(self.cfg, self.clock())
+                if state == "stop" or (state == "pause" and pause_started is not None
+                                       and now - pause_started >= WATCH_PAUSE):
+                    if state == "pause":
+                        why = "сторож RU-прокси видит сбои: проверка остановлена, чтобы не мешать клиентам"
+                    if keep_on_stop:
+                        self.stopped = why
+                        pending.clear()
+                    else:
+                        self.stop_rest(pending, why)
+                    continue
+                if state == "pause":
+                    if pause_started is None:
+                        pause_started = now
+                    self.stage = f"пауза: сторож RU-прокси видит сбои ({format_left(WATCH_PAUSE - (now - pause_started))})"
+                else:
+                    pause_started = None
+                    self.stage = ""
+                    index = pending.popleft()
+                    kind = kind_of(index)
+                    active += 1
+                    threading.Thread(target=self.worker, args=(index, kind, timeout, outbox), daemon=True).start()
+                    continue
+            elif now < hold_until and pending and not self.stopped:
+                self.stage = f"пауза: SOAX не отвечает ({format_left(hold_until - now)})"
+            try:
+                index, result = outbox.get(timeout=0.2)
+            except queue.Empty:
+                self.render()
+                continue
+            active -= 1
+            if result.get("verdict") == "unknown" and unknown_cause(result) == "login":
+                if result.get("login") == "rules" and (self.separate() or self.rules_rejected):
+                    # Отдельный вход не принят: дальше входом клиентов, это имя - заново.
+                    if not self.rules_rejected:
+                        self.rules_rejected = True
+                        mark_rules_bad(self.cfg, self.plan["rules"],
+                                       f"SOAX не принял отдельный вход ({result.get('why')})", self.clock)
+                        self.plan = dict(self.plan, rules=None, why="SOAX не принял отдельный вход")
+                        self.use("live")
+                        self.note("Отдельный вход SOAX не принят: проверка продолжается входом клиентов, по одной.")
+                    kind_of = lambda _index: "live"  # noqa: E731 - дальше только вход клиентов
+                    pending.appendleft(index)
+                    continue
+                result["reason"] = "login"
+                self.results[index] = result
+                if not self.stopped:
+                    self.stop_rest(pending, "SOAX не принял имя или пароль: проверка остановлена", "login")
+                continue
+            if self.results[index] is None or not keep_on_stop or result.get("verdict") != "unknown" or \
+                    unknown_cause(result) != "stopped":
+                self.results[index] = result
+            if self.retrying is not None:
+                self.retrying = (self.retrying[0] + 1, self.retrying[1])
+            streak = streak + 1 if stalled(result) else 0
+            if streak >= NO_ANSWER_STREAK and pending and not self.stopped:
+                streak = 0
+                streaks += 1
+                if streaks >= 2 or not streak_pause:
+                    why = "SOAX перестал отвечать: проверка остановлена"
+                    if keep_on_stop:
+                        self.stopped = why
+                        pending.clear()
+                    else:
+                        self.stop_rest(pending, why)
+                else:
+                    hold_until = time.monotonic() + STREAK_PAUSE
+                    self.workers = 1
+            self.render()
+        self.stage = ""
+
+    def second_pass(self) -> None:
+        """Повтор адресов без ответа и подтверждение «нет ответа» входом клиентов."""
+        noanswer = [index for index, result in enumerate(self.results)
+                    if result is not None and result["verdict"] == "unknown" and unknown_cause(result) == "no-answer"
+                    and result.get("login")]
+        silent = [index for index, result in enumerate(self.results)
+                  if result is not None and result["verdict"] == "refused" and result.get("reason") == "silent"
+                  and result.get("login") == "rules" and self.separate()]
+        if self.stopped or not self.retry:
+            noanswer = []
+        elif len(noanswer) > RETRY_MAX:
+            self.notes.append(f"без ответа SOAX {len(noanswer)} {plural(len(noanswer), 'адрес', 'адреса', 'адресов')}: "
+                              "повтор не делался, похоже на сбой SOAX; повторите проверку позже")
+            noanswer = []
+        if noanswer and not self.wait_retry():
+            noanswer = []
+        todo = sorted(set(noanswer) | set(silent)) if not self.stopped else []
+        if todo:
+            self.retrying = (0, len(todo))
+            silent_set = set(silent)
+            self.workers = 1
+            self.probe_pass(todo, CONFIRM_TIMEOUT, lambda index: "live" if index in silent_set else self.kind,
+                            streak_pause=False, keep_on_stop=True)
+            self.retrying = None
+        # «Нет ответа» отдельного входа без подтверждения входом клиентов отказом не считается.
+        for index in silent:
+            result = self.results[index]
+            if result is not None and result.get("login") == "rules" and result["verdict"] == "refused":
+                self.results[index] = dict(result, verdict="unknown", reason="no-answer",
+                                           why="через отдельный вход SOAX сайт молчит; входом клиентов не проверен")
+
+    def wait_retry(self) -> bool:
+        """Пауза перед повтором; False - повтора не будет (прокси выключен или сторож видит сбои)."""
+        deadline = time.monotonic() + RETRY_PAUSE
+        while True:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                break
+            self.stage = f"повтор без ответа через {format_left(left)}"
+            self.render()
+            time.sleep(min(0.2, left))
+        self.stage = ""
+        state, why = proxy_health(self.cfg, self.clock())
+        if state:
+            self.stopped = why if state == "stop" else "сторож RU-прокси видит сбои: повтор не делался"
+            return False
+        return True
+
+
+def summary_counts(groups: list[list[dict]]) -> dict:
+    """Счёт по сайтам: работает, отказ (правилами, нет ответа), шлюз не ответил,
+    не проверено, сайт не отвечает, имя не разрешается, пропущено."""
+    counts = dict.fromkeys(("ok", "refused", "policy", "silent", "noanswer", "unchecked", "down", "noaddr",
+                            "skipped"), 0)
+    for results in groups:
+        if not results:
+            continue
+        result = combine(results)
+        verdict = result["verdict"]
+        if verdict == "refused":
+            counts["refused"] += 1
+            counts["silent" if result.get("reason") == "silent" else "policy"] += 1
+        elif verdict == "ok":
+            counts["ok"] += 1
+        elif verdict == "down":
+            counts["down"] += 1
+        elif verdict == "no-address":
+            counts["noaddr"] += 1
+        elif verdict == "skipped":
+            counts["skipped"] += 1
+        elif unknown_cause(result) == "no-answer":
+            counts["noanswer"] += 1
+        else:
+            counts["unchecked"] += 1
+    return counts
+
+
+def summary_text(counts: dict) -> str:
+    text = (f"Итог: работает через SOAX {counts['ok']} · SOAX отказывает {counts['refused']} (правилами "
+            f"{counts['policy']}, нет ответа {counts['silent']}) · SOAX не ответил {counts['noanswer']} · не проверено "
+            f"{counts['unchecked']} · сайт не отвечает {counts['down']} · имя не разрешается {counts['noaddr']}")
+    if counts["skipped"]:
+        text += f" · пропущено (проверен недавно или уже в списке) {counts['skipped']}"
+    return text
 
 
 def evidence_of(result: dict) -> dict:
@@ -1474,14 +2271,23 @@ class Detector:
 
     Всё состояние меняется только в главном цикле; проверки идут в пуле потоков
     и возвращают результат через очередь. Проверки, по которым что-то
-    запоминается, заканчиваются свежей проверкой самого SOAX (checker.soax.com):
-    сбой SOAX не должен выглядеть отказом сайтам.
+    запоминается, заканчиваются свежей проверкой самого SOAX (checker.soax.com)
+    тем же входом: сбой SOAX не должен выглядеть отказом сайтам.
+
+    Проверки идут общей очередью (ProbeGate) с командами: вопросы о правилах
+    SOAX (список proxy-domain, повторная проверка отказа по правилам, домен
+    целиком) - отдельным входом без сессии, вопросы об узле клиентов («нет
+    ответа», подтверждение, проверка SOAX для сигналов клиентов) - входом
+    клиентов. Перед каждым именем проверяется, не выключен ли прокси и не
+    видит ли сторож сбоев: тогда остальные имена группы не проверяются.
     """
 
-    def __init__(self, cfg: Config, api=None, prober=None, clock=time.time, validate=None) -> None:
+    def __init__(self, cfg: Config, api=None, prober=None, clock=time.time, validate=None,
+                 gate: ProbeGate | None = None) -> None:
         self.cfg = cfg
         self.api = api or ClashApi(cfg)
         self.prober = prober or probe_host
+        self.gate = gate or ProbeGate(cfg, wait_limit=SLOT_WAIT_DAEMON)
         self.clock = clock
         self.validate = validate
         self.parser = LogParser(cfg.outbound)
@@ -1512,7 +2318,7 @@ class Detector:
         self.blocked = ""
         self.rule_set_lag = False
         self.doc_cache: tuple = (None, None)
-        self.checks = read_aux(cfg, CHECKS_NAME)
+        self.checks = read_checks(cfg)
 
     # Список
 
@@ -1572,29 +2378,49 @@ class Detector:
         self.control_pending = True
         self.submit(("control",), self.cfg.control_host, self.cfg.control_port)
 
-    def submit(self, job: tuple, host: str, port: int, control: bool = False, timeout: float | None = None) -> None:
-        self.submit_group(job, [host], port, control, timeout)
+    def submit(self, job: tuple, host: str, port: int, control: bool = False, timeout: float | None = None,
+               kind: str = "live") -> None:
+        self.submit_group(job, [host], port, control, timeout, kind)
+
+    def probe_login(self, kind: str) -> tuple[dict | None, str]:
+        """Вход для проверки: rules - отдельный вход без сессии, если он есть и
+        SOAX его принимает, иначе вход клиентов."""
+        if kind == "rules":
+            plan = probe_logins(self.cfg, self.prober, self.gate, self.clock)
+            if plan["rules"] is not None:
+                return plan["rules"], "rules"
+            return plan["live"], "live"
+        return read_login(self.cfg), "live"
 
     def submit_group(self, job: tuple, names: list[str], port: int, control: bool = False,
-                     timeout: float | None = None) -> None:
+                     timeout: float | None = None, kind: str = "live") -> None:
         """Проверить имена; control - затем проверить сам SOAX тем же входом.
 
         Проверка SOAX идёт после проверки сайтов: сбой, начавшийся во время
         проверки сайта, виден и в ней, а не прячется за удачной проверкой
-        десятиминутной давности.
+        десятиминутной давности. kind - каким входом (см. probe_login).
         """
-        def one(login: dict | None, host: str, port_: int, wait: float | None) -> dict:
+        def one(login: dict | None, host: str, port_: int, wait: float | None, used: str) -> dict:
             try:
-                return call_prober(self.prober, login, host, port_, wait)
+                return call_prober(self.prober, login, host, port_, wait, gate=self.gate, kind=used)
             except Exception as error:  # noqa: BLE001 - результат проверки, а не падение службы
-                return {"host": host, "port": port_, "verdict": "unknown", "reason": "",
-                        "why": f"проверка не выполнена: {error.__class__.__name__}"}
+                return unknown_result(host, port_, "error", f"проверка не выполнена: {error.__class__.__name__}")
 
         def work() -> None:
-            login = read_login(self.cfg)
-            results = [one(login, name, port, timeout) for name in names]
-            checked = one(login, self.cfg.control_host, self.cfg.control_port, None) if control else None
-            self.events.put(("probe", job, results, checked))
+            login, used = self.probe_login(kind)
+            results = []
+            stop = ""
+            for name in names:
+                if not stop:
+                    state, why = proxy_health(self.cfg, self.clock())
+                    stop = (why if state == "stop" else f"{why}: проверка остановлена") if state else ""
+                results.append(unknown_result(name, port, "stopped", stop) if stop
+                               else one(login, name, port, timeout, used))
+            checked = None
+            if control:
+                checked = unknown_result(self.cfg.control_host, self.cfg.control_port, "stopped", stop) if stop \
+                    else one(login, self.cfg.control_host, self.cfg.control_port, None, used)
+            self.events.put(("probe", job, results, checked, used))
 
         self.pool.submit(work)
 
@@ -1790,9 +2616,13 @@ class Detector:
         if key in self.pending:
             return
         self.pending.add(key)
-        self.submit(key, domain, port or 443, control=True)
+        self.submit(key, domain, port or 443, control=True, kind="rules")
 
-    def handle_probe(self, job: tuple, results: list[dict], checked: dict | None, now: float) -> None:
+    def handle_probe(self, job: tuple, results: list[dict], checked: dict | None, now: float,
+                     login: str = "live") -> None:
+        """Итог группы проверок. login - каким входом она шла: проверка SOAX
+        отдельным входом решает только за свою группу, а состояние control
+        (разрешение сразу запоминать сигналы клиентов) - только о входе клиентов."""
         self.pending.discard(job)
         kind = job[0]
         if kind == "control":
@@ -1800,7 +2630,12 @@ class Detector:
             self.note_control(results[0], now)
             self.flush_waiting(now)
             return
-        control_ok = checked is not None and self.note_control(checked, now)
+        if checked is None:
+            control_ok = False
+        elif login == "live":
+            control_ok = self.note_control(checked, now)
+        else:
+            control_ok = checked.get("verdict") == "ok"
         if kind == "silent":
             _kind, host, port = job
             result = results[0]
@@ -1899,7 +2734,10 @@ class Detector:
                 if key in self.pending or not self.budget(self.recheck_times, RECHECKS_PER_HOUR, now):
                     continue
                 self.pending.add(key)
-                self.submit_group(key, names, entry["port"] or 443, control=True)
+                # Отказ по правилам действует на весь пакет: его проверяет
+                # отдельный вход; «нет ответа» - вопрос об узле клиентов.
+                self.submit_group(key, names, entry["port"] or 443, control=True,
+                                  kind="rules" if entry["reason"] == "policy" else "live")
         self.check_list(now, document)
         self.nudge_persist(now)
 
@@ -1946,6 +2784,9 @@ class Detector:
     def check_list(self, now: float, document: dict) -> None:
         if self.learning_block(now, need_control=False):
             return
+        # Файл читается заново: команды probe --sites и check тоже записывают в него
+        # проверенные сайты.
+        self.checks = read_checks(self.cfg)
         for name in self.proxy_domain_names():
             if now - float(self.checks.get(name) or 0) < LIST_RECHECK_SECONDS:
                 continue
@@ -1957,14 +2798,13 @@ class Detector:
             if not self.budget(self.list_times, LIST_CHECKS_PER_HOUR, now):
                 break
             self.pending.add(key)
-            self.submit_group(key, [name, "www." + name], 443, control=True)
+            self.submit_group(key, [name, "www." + name], 443, control=True, kind="rules")
 
     def finish_list_check(self, job: tuple, results: list[dict], now: float) -> None:
         name = job[1]
         if combine(results).get("verdict") in ("refused", "ok", "down", "no-address"):
-            self.checks[name] = int(now)
             with contextlib.suppress(OSError):
-                write_aux(self.cfg, CHECKS_NAME, self.checks)
+                self.checks = merge_checks(self.cfg, {name: int(now)})
         target = refusal_target(name, results)
         if target is None:
             return
@@ -2042,7 +2882,7 @@ class Detector:
             if item[0] == "log":
                 self.handle_log_event(item[1], now)
             elif item[0] == "probe":
-                self.handle_probe(item[1], item[2], item[3], now)
+                self.handle_probe(item[1], item[2], item[3], now, *item[4:])
 
     def step(self, now: float, poll: bool = True) -> None:
         """Одна итерация главного цикла: события, опрос соединений, решения."""
@@ -2360,8 +3200,13 @@ def command_entries(cfg: Config) -> int:
 def verdict_text(result: dict) -> str:
     words = {
         "refused": "SOAX отказывает", "ok": "через прокси работает", "down": "сайт не отвечает",
-        "no-address": "имя не разрешается", "unknown": "проверить не удалось",
+        "no-address": "имя не разрешается",
     }
+    if result["verdict"] == "unknown":
+        return {"no-answer": "SOAX не ответил", "stopped": "проверка остановлена", "login": "SOAX не принял вход",
+                "error": "проверить не удалось"}[unknown_cause(result)]
+    if result["verdict"] == "skipped":
+        return "уже в автоматическом списке" if result.get("reason") == "listed" else "проверен недавно"
     return words.get(result["verdict"], result["verdict"])
 
 
@@ -2369,7 +3214,9 @@ def direct_text(result: dict) -> str:
     return {"ok": "отвечает", "silent": "нет ответа", "closed": "обрыв"}.get(result.get("direct_tls"), "-")
 
 
-def print_results(results: list[dict], fmt: str) -> None:
+def print_results(results: list[dict], fmt: str, groups: list[list[int]] | None = None,
+                  notes: list[str] | tuple = ()) -> None:
+    """Вывод проверки. groups - номера результатов одного сайта: по ним итог в тексте."""
     if fmt == "json":
         for result in results:
             print(json.dumps(public_result(result), ensure_ascii=False, sort_keys=True))
@@ -2380,65 +3227,146 @@ def print_results(results: list[dict], fmt: str) -> None:
                 result["host"], result["verdict"], result.get("reason") or "-", result.get("proxy_tls") or "-",
                 result.get("direct_tls") or "-", result.get("why") or "-")))
         return
+    groups = groups if groups is not None else [[index] for index in range(len(results))]
+    summary = summary_text(summary_counts([[results[index] for index in group] for group in groups]))
     ui = KalimeraUi()
     rows = [[result["host"], verdict_text(result), direct_text(result), result.get("why") or ""] for result in results]
     if ui.fancy:
         out = ui.header("проверка сайтов через SOAX", "ENTRY")
         out += ui.section("ПРОВЕРКА", f"{len(rows)}")
         out += ui.table(["Сайт", "Через SOAX", "Напрямую", "Пояснение"], rows)
+        out += ["", "  " + summary] + ["  " + note for note in notes]
         ui.out(out)
         return
     for row in rows:
         print(f"{row[0]}: {row[1]}; напрямую: {row[2]}; {row[3]}")
+    print(summary)
+    for note in notes:
+        print(note)
 
 
-def command_probe(cfg: Config, hosts: list[str], port: int, fmt: str, prober=None) -> int:
+def plan_sites(names: list[str]) -> tuple[list[str], list[list[int]]]:
+    """Имена проверки и группы по сайтам: сам домен и www.; повторы убираются."""
+    hosts: list[str] = []
+    groups: list[list[int]] = []
+    for name in dict.fromkeys(names):
+        group = []
+        for host in site_hosts(name):
+            if host not in hosts:
+                hosts.append(host)
+            group.append(hosts.index(host))
+        groups.append(group)
+    return hosts, groups
+
+
+def skipped_results(cfg: Config, hosts: list[str], groups: list[list[int]], now: int) -> dict[int, dict]:
+    """--skip-checked: сайт уже в автоматическом списке или проверен за неделю - не проверяется."""
+    document = load_state(cfg)
+    checks = read_checks(cfg)
+    preset: dict[int, dict] = {}
+    for group in groups:
+        site = hosts[group[0]]
+        covered = document_covers(document, site)
+        stamp = checks.get(site, 0)
+        if covered is not None:
+            reason, why = "listed", f"уже в автоматическом списке: {entry_rule(covered)} (ru-proxy refused)"
+        elif 0 <= now - stamp < LIST_RECHECK_SECONDS:
+            reason, why = "recent", f"проверен службой или командой {format_age(now - stamp)} назад"
+        else:
+            continue
+        for index in group:
+            preset[index] = {"host": hosts[index], "port": 443, "verdict": "skipped", "reason": reason,
+                             "name_rep": None, "ip_rep": None, "name_tls": "skipped", "proxy_tls": "skipped",
+                             "direct_tls": "skipped", "why": why}
+    return preset
+
+
+def record_checks(cfg: Config, hosts: list[str], groups: list[list[int]], results: list[dict], now: int) -> None:
+    """Сайты с ответом (работает, сайт не отвечает, имя не разрешается) служба не
+    проверяет неделю. Отказ не записывается: его служба должна найти и запомнить сама."""
+    updates = {}
+    for group in groups:
+        result = combine([results[index] for index in group])
+        if result["verdict"] in ("ok", "down", "no-address") and site_name(hosts[group[0]]):
+            updates[hosts[group[0]]] = now
+    if updates:
+        with contextlib.suppress(OSError):
+            merge_checks(cfg, updates)
+
+
+def command_probe(cfg: Config, hosts: list[str], port: int, fmt: str, prober=None, sites: bool = False,
+                  progress: bool = False, skip_checked: bool = False, stream=None, now: int | None = None) -> int:
+    """Проверить имена через SOAX. sites - каждое имя - сайт: проверяются он и
+    www.; progress - ход «проверено N из M» в терминал (stderr); skip_checked -
+    сайты из автоматического списка и проверенные за неделю не проверяются."""
     names = []
     for host in hosts:
-        name = clean_host(host)
+        name = site_name(host) if sites else clean_host(host)
         if not name or (not is_address(name) and "." not in name):
-            print(f"Не имя сайта и не адрес: {host!r}", file=sys.stderr)
+            print(f"Не имя сайта{'' if sites else ' и не адрес'}: {host!r}", file=sys.stderr)
             return 2
         names.append(name)
-    login = read_login(cfg)
-    if login is None:
+    if read_login(cfg) is None:
         print("Настройки входа sing-box в SOAX не читаются: проверить через прокси нечем.", file=sys.stderr)
         return 3
-    print_results(probe_many(login, names, port, prober=prober), fmt)
+    now = int(now if now is not None else time.time())
+    if sites:
+        targets, groups = plan_sites(names)
+    else:
+        targets = list(dict.fromkeys(names))
+        groups = [[index] for index in range(len(targets))]
+    preset = skipped_results(cfg, targets, groups, now) if sites and skip_checked else {}
+    run = ProbeRun(cfg, targets, port, prober, groups=groups, preset=preset, stream=stream, progress=progress)
+    results = run.run()
+    if sites:
+        record_checks(cfg, targets, groups, results, now)
+    notes = run.notes + ([f"Проверка остановлена: {run.stopped}."] if run.stopped else [])
+    print_results(results, fmt, groups, notes)
     return 0
 
 
-def command_check(cfg: Config, names: list[str], lists: bool, prober=None, now: int | None = None) -> int:
+def command_check(cfg: Config, names: list[str], lists: bool, prober=None, now: int | None = None,
+                  stream=None) -> int:
     """Проверить сайты (или записи списка, или proxy-domain) и показать вердикты.
 
     Записи по итогу не меняются: их меняет служба по своим правилам повторной
     проверки и команды forget и keep-proxy.
     """
     now = int(now if now is not None else time.time())
+    sites = True
     if names:
-        hosts = []
+        clean = []
         for raw in names:
             name = site_name(raw)
             if not name:
                 print(f"Не имя сайта: {raw!r}", file=sys.stderr)
                 return 2
-            hosts += [name] if name.startswith("www.") else [name, "www." + name]
+            clean.append(name)
+        hosts, groups = plan_sites(clean)
     elif lists:
-        hosts = []
-        for name in sorted(proxy_domain_names(cfg)):
-            hosts += [name, "www." + name]
+        hosts, groups = plan_sites(sorted(proxy_domain_names(cfg)))
     else:
-        hosts = []
+        sites = False
+        hosts, groups = [], []
         for entry in load_state(cfg)["entries"]:
-            hosts += [entry["name"]] + (["www." + entry["name"]] if entry["match"] == "suffix" else [])
+            group = []
+            for host in [entry["name"]] + (["www." + entry["name"]] if entry["match"] == "suffix" else []):
+                if host not in hosts:
+                    hosts.append(host)
+                group.append(hosts.index(host))
+            groups.append(group)
     if not hosts:
         print("Проверять нечего: автоматический список пуст. Проверить сайт: ru-proxy refused check ДОМЕН")
         return 0
-    login = read_login(cfg)
-    if login is None:
+    if read_login(cfg) is None:
         print("Настройки входа sing-box в SOAX не читаются: проверить через прокси нечем.", file=sys.stderr)
         return 3
-    print_results(probe_many(login, hosts, 443, prober=prober), "text")
+    run = ProbeRun(cfg, hosts, 443, prober, groups=groups, stream=stream, progress=True)
+    results = run.run()
+    if sites:
+        record_checks(cfg, hosts, groups, results, now)
+    notes = run.notes + ([f"Проверка остановлена: {run.stopped}."] if run.stopped else [])
+    print_results(results, "text", groups, notes)
     return 0
 
 
@@ -2517,10 +3445,8 @@ def command_keep(cfg: Config, raw: str, keep: bool, prober=None) -> int:
     parents = [entry for entry in document["entries"] if name in kept_under(entry, document["keep_proxy"])]
     for entry in parents:
         print(f"Запись «{entry_rule(entry)}» остаётся: остальные имена домена идут напрямую, кроме {name}.")
-    login = read_login(cfg)
-    if login is not None:
-        hosts = [name] if name.startswith("www.") else [name, "www." + name]
-        result = combine(probe_many(login, hosts, 443, prober=prober))
+    if read_login(cfg) is not None:
+        result = combine(ProbeRun(cfg, site_hosts(name), 443, prober, retry=False, notes=False).run())
         if result["verdict"] == "refused":
             print(f"Внимание: SOAX сейчас отказывает {result['host']}: {result['why']}. Через прокси сайт "
                   f"не откроется. Вернуть обход: ru-proxy refused unkeep {name}")
@@ -2587,12 +3513,13 @@ def command_learn(cfg: Config, raw: str, source: str, reason: str, port: int | N
     if block:
         print(f"{lead}: {block}.")
         return 1
-    login = read_login(cfg)
-    if login is None:
+    if read_login(cfg) is None:
         print(f"{lead}: настройки входа sing-box в SOAX не читаются.")
         return 1
-    hosts = [name] if name.startswith("www.") else [name, "www." + name]
-    results = probe_many(login, hosts, port or 443, prober=prober, timeout=CONFIRM_TIMEOUT)
+    # Отказ по правилам проверяет отдельный вход без сессии, «нет ответа» -
+    # вход клиентов; проверка SOAX - тем же входом, что дал отказ.
+    run = ProbeRun(cfg, site_hosts(name), port or 443, prober, timeout=CONFIRM_TIMEOUT, retry=False, notes=False)
+    results = run.run()
     target = refusal_target(name, results)
     if target is None:
         result = combine(results)
@@ -2600,7 +3527,8 @@ def command_learn(cfg: Config, raw: str, source: str, reason: str, port: int | N
               f"{': ' + result['why'] if result.get('why') else ''}).")
         return 1
     host, match, result = target
-    control = call_prober(prober, login, cfg.control_host, cfg.control_port)
+    used = result.get("login") or "live"
+    control = call_prober(prober, run.login(used), cfg.control_host, cfg.control_port, gate=run.gate, kind=used)
     if control.get("verdict") != "ok":
         print(f"{lead}: SOAX не прошёл проверку {cfg.control_host} - похоже на сбой SOAX, а не на отказ по правилам.")
         return 1
@@ -2624,13 +3552,39 @@ def command_learn(cfg: Config, raw: str, source: str, reason: str, port: int | N
     return 0
 
 
+def resolve_many(resolver, names: list[str], workers: int = OVERLAP_WORKERS) -> list[list[str]]:
+    """Адреса имён параллельно, потоками-демонами: Ctrl+C не ждёт резолвер."""
+    results: list[list[str]] = [[] for _name in names]
+    pending: queue.Queue = queue.Queue()
+    for index in range(len(names)):
+        pending.put(index)
+    finished: queue.Queue = queue.Queue()
+
+    def work() -> None:
+        while True:
+            try:
+                index = pending.get_nowait()
+            except queue.Empty:
+                return
+            try:
+                results[index] = list(resolver(names[index]))
+            except Exception:  # noqa: BLE001 - имя без адреса
+                results[index] = []
+            finished.put(index)
+
+    for _worker in range(max(1, min(workers, len(names)))):
+        threading.Thread(target=work, daemon=True).start()
+    for _index in range(len(names)):
+        finished.get()
+    return results
+
+
 def command_overlap(names: list[str], resolver=None) -> int:
     """Имена, у которых адрес общий с объёмной службой: «имя<TAB>служба<TAB>адрес»."""
     resolver = resolver or system_resolve
     hosts = [name for name in (site_name(item) for item in names) if name]
-    with concurrent.futures.ThreadPoolExecutor(max_workers=PROBE_WORKERS) as pool:
-        references = dict(zip(HEAVY_REFERENCES, pool.map(resolver, HEAVY_REFERENCES)))
-        addresses = dict(zip(hosts, pool.map(resolver, hosts)))
+    references = dict(zip(HEAVY_REFERENCES, resolve_many(resolver, list(HEAVY_REFERENCES))))
+    addresses = dict(zip(hosts, resolve_many(resolver, hosts)))
     for host in hosts:
         for reference, known in references.items():
             if under(host, reference) or under(reference, host):
@@ -2666,6 +3620,10 @@ def build_parser() -> argparse.ArgumentParser:
     probe = commands.add_parser("probe", help="проверить имена через SOAX")
     probe.add_argument("hosts", nargs="+")
     probe.add_argument("--port", type=port_value, default=443)
+    probe.add_argument("--sites", action="store_true", help="каждое имя - сайт: проверяются он и www.")
+    probe.add_argument("--progress", action="store_true", help="ход проверки в терминал (stderr)")
+    probe.add_argument("--skip-checked", action="store_true",
+                       help="не проверять сайты из автоматического списка и проверенные за неделю (с --sites)")
     group = probe.add_mutually_exclusive_group()
     group.add_argument("--json", dest="fmt", action="store_const", const="json", default="text")
     group.add_argument("--tsv", dest="fmt", action="store_const", const="tsv")
@@ -2685,6 +3643,23 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def die_by_signal(signum: int) -> None:
+    """Завершиться тем же сигналом: вызвавший скрипт bash тоже останавливается."""
+    with contextlib.suppress(OSError, ValueError):
+        sys.stderr.flush()
+    signal.signal(signum, signal.SIG_DFL)
+    os.kill(os.getpid(), signum)
+    time.sleep(1)
+    os._exit(128 + signum)
+
+
+def interrupt_handler(signum: int, _frame) -> None:
+    raise ProbeInterrupted(signum)
+
+
+PROBING_COMMANDS = ("probe", "check", "learn", "keep-proxy")
+
+
 def main(argv: list[str] | None = None, config_path: Path = CONFIG_PATH) -> int:
     # Путь к настройкам задаётся только в коде (тестами), а не командной строкой:
     # из настроек берутся путь к ключу clash_api, вход в SOAX и каталог, куда пишет root.
@@ -2692,6 +3667,28 @@ def main(argv: list[str] | None = None, config_path: Path = CONFIG_PATH) -> int:
     args = parser.parse_args(argv)
     if args.command is None:
         args = parser.parse_args(["list"])
+    if args.command == "probe" and args.skip_checked and not args.sites:
+        parser.error("--skip-checked работает только с --sites")
+    if args.command not in PROBING_COMMANDS:
+        return dispatch(args, config_path)
+    # Проверка через SOAX прерывается первым Ctrl+C (а также SIGTERM и SIGHUP):
+    # потоки проверок - демоны, сокеты закрываются, в стандартный вывод ничего не
+    # печатается, и процесс завершается тем же сигналом.
+    if threading.current_thread() is threading.main_thread():
+        for signum in (signal.SIGTERM, signal.SIGHUP):
+            signal.signal(signum, interrupt_handler)
+    try:
+        return dispatch(args, config_path)
+    except ProbeInterrupted as interrupt:
+        die_by_signal(interrupt.signum)
+    except KeyboardInterrupt:
+        with contextlib.suppress(OSError, ValueError):
+            print("Проверка прервана.", file=sys.stderr, flush=True)
+        die_by_signal(signal.SIGINT)
+    return 130
+
+
+def dispatch(args: argparse.Namespace, config_path: Path) -> int:
     if args.command == "overlap":
         return command_overlap(args.names)
     try:
@@ -2722,7 +3719,8 @@ def main(argv: list[str] | None = None, config_path: Path = CONFIG_PATH) -> int:
         if args.command == "list":
             return command_list(cfg)
         if args.command == "probe":
-            return command_probe(cfg, args.hosts, args.port, args.fmt)
+            return command_probe(cfg, args.hosts, args.port, args.fmt, sites=args.sites, progress=args.progress,
+                                 skip_checked=args.skip_checked)
         if args.command == "check":
             return command_check(cfg, args.names, args.lists)
         if args.command == "forget":

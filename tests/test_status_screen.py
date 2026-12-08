@@ -131,6 +131,12 @@ class Server:
             "fail2ban.service", "awg-quick@awg-mobile.service", "kalimera-front-backend.service", "sing-box.service",
         }
         self.audit_code = 0
+        # Запуски server-audit по очереди: (код, вывод, строки файла серьёзности,
+        # секунд) или None - не уложился во время. Пусто - каждый раз audit_code.
+        self.audit_runs: list = []
+        self.audit_calls: list = []
+        self.audit_results: str | None = None
+        self.clock = 1000.0
         self.paths: dict | None = PATHS
         self.heal = "OK\x1fсамовосстановление: за 7 дней сбоев не было\x1f\x1f\n"
         self.warp: str | None = "OK\x1fвыход в интернет: через WARP\x1fбез перерыва 3 ч\x1f\n"
@@ -144,6 +150,9 @@ class Server:
         self.reboot = False
         ns = self.namespace
         ns["run"] = self.run
+        ns["audit_clock"] = lambda: self.clock
+        ns["audit_sleep"] = self.sleep
+        ns["audit_results_path"] = lambda: self.audit_results
         ns["service_active"] = lambda unit: unit in self.active_units
         ns["boot_uptime"] = lambda: 13 * 86400.0
         ns["interface_mtu"] = lambda interface: {"awg3": 1368, "awg0": 1368, "awg-mobile": 1368}.get(interface)
@@ -174,12 +183,28 @@ class Server:
         ns["Path"] = FakePath
         ns["UPDATES_STATE"] = FakePath("/run/kalimera-updates/state")
 
-    def run(self, argv: list[str], timeout: int = 5):
+    def sleep(self, seconds: float) -> None:
+        self.clock += seconds
+
+    def run(self, argv: list[str], timeout: float = 5, env: dict | None = None):
         name = Path(argv[0]).name
         if name == "ufw":
             return subprocess.CompletedProcess(argv, 0, "Status: active\n", "")
         if name == "server-audit":
-            return subprocess.CompletedProcess(argv, self.audit_code, "", "")
+            self.audit_calls.append({"argv": argv, "timeout": timeout, "env": env})
+            if not self.audit_runs:
+                return subprocess.CompletedProcess(argv, self.audit_code, "", "")
+            step = self.audit_runs.pop(0)
+            if step is None:
+                self.clock += timeout
+                return None
+            code, stdout, rows, seconds = step
+            self.clock += seconds
+            results = (env or {}).get("KALIMERA_REPORT_RESULTS")
+            if results:
+                with open(results, "w", encoding="utf-8") as handle:
+                    handle.write("".join(f"{row}\n" for row in rows))
+            return subprocess.CompletedProcess(argv, code, stdout, "")
         # Заглушки разбирают аргументы так же строго, как сами команды: вызов с
         # неизвестным аргументом у них кончается кодом 2 и пустым выводом.
         if name == "self-heal":
@@ -1147,6 +1172,189 @@ class WiringTests(unittest.TestCase):
         environment.filters["bool"] = boolean
         compile(environment.from_string(TEMPLATE.read_text(encoding="utf-8")).render(awg_node_role="exit", **slim),
                 "kalimera-status", "exec")
+
+
+AUDIT = ROOT / "roles" / "operations" / "templates" / "server-audit.sh.j2"
+DNSMASQ_LABEL = "строгая проверка роли сервера: служба dnsmasq"
+
+
+class AuditRetryTests(unittest.TestCase):
+    """Экран входа: сбой server-audit повторяется, непройденные проверки называются.
+
+    Живой случай 2026-12-08: экран входа попал на перезапуск dnsmasq после
+    изменения списков и показал «FAIL ENTRY: работа сервера нарушена ·
+    server-audit: обнаружены ошибки (код 1)», а ручной server-audit через секунды
+    прошёл.
+    """
+
+    def box(self, server: Server) -> str:
+        """Текст итоговой рамки без рамки и переносов строк."""
+        text = server.screen(login=True)
+        lines = [line.strip().strip("│").strip() for line in text[text.index("┌"):].splitlines()]
+        return " ".join(" ".join(lines).split())
+
+    def results_file(self, server: Server) -> Path:
+        import tempfile  # noqa: PLC0415
+
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        path = Path(directory.name) / "kalimera-status-audit.test"
+        path.write_text("", encoding="utf-8")
+        server.audit_results = str(path)
+        return path
+
+    def test_healthy_server_runs_the_audit_once(self) -> None:
+        server = Server("entry")
+        self.assertIn("✓ Полная проверка server-audit: все проверки пройдены", self.box(server))
+        self.assertEqual(len(server.audit_calls), 1)
+        self.assertEqual(server.audit_calls[0]["argv"], ["/usr/local/sbin/server-audit", "--quiet"])
+
+    def test_transient_failure_that_clears_is_ok_with_a_note(self) -> None:
+        server = Server("entry")
+        server.audit_runs = [(1, f"FAIL {DNSMASQ_LABEL}\n", [], 3), (0, "", [], 3)]
+        box = self.box(server)
+        self.assertIn("OK ENTRY: все проверки пройдены", box)
+        self.assertIn(f"✓ Полная проверка server-audit: все проверки пройдены (кратковременный сбой при первой "
+                      f"проверке: {DNSMASQ_LABEL})", box)
+        self.assertEqual(len(server.audit_calls), 2)
+        self.assertEqual(server.clock, 1000 + 3 + 2 + 3, "повтор через 2 с")
+
+    def test_persistent_failure_is_named_with_its_severity(self) -> None:
+        server = Server("entry")
+        path = self.results_file(server)
+        failing = (1, f"\x1b[33mFAIL {DNSMASQ_LABEL}\x1b[0m\n", [f"FAIL\t{DNSMASQ_LABEL}\tподробности"], 2)
+        server.audit_runs = [failing, failing]
+        box = self.box(server)
+        self.assertIn("FAIL ENTRY: работа сервера нарушена", box)
+        self.assertIn(f"✗ Полная проверка server-audit: {DNSMASQ_LABEL} (подробно: server-audit)", box)
+        self.assertEqual([call["env"]["KALIMERA_REPORT_RESULTS"] for call in server.audit_calls], [str(path)] * 2)
+        self.assertFalse(path.exists(), "файл серьёзности удаляется")
+        # Только замечания (WARN) - жёлтый итог, а не «работа нарушена».
+        server = Server("entry")
+        self.results_file(server)
+        minor = (1, "FAIL корневой раздел заполнен менее чем на 90%\n",
+                 ["WARN\tкорневой раздел заполнен менее чем на 90%\tосвободите место"], 1)
+        server.audit_runs = [minor, minor]
+        box = self.box(server)
+        self.assertIn("WARN ENTRY: сервер работает, есть замечания", box)
+        self.assertIn("! Полная проверка server-audit: корневой раздел заполнен менее чем на 90% (подробно: "
+                      "server-audit)", box)
+
+    def test_many_failures_are_shortened(self) -> None:
+        server = Server("entry")
+        lines = "".join(f"FAIL проверка {index}\n" for index in range(1, 5))
+        server.audit_runs = [(1, lines, [], 1), (1, lines, [], 1)]
+        self.assertIn("server-audit: проверка 1; проверка 2; проверка 3 и ещё 1 (подробно: server-audit)",
+                      self.box(server))
+
+    def test_retry_stays_within_the_budget(self) -> None:
+        # Первый запуск шёл 16 с: повтора нет, названы проверки первого запуска.
+        server = Server("entry")
+        server.audit_runs = [(1, f"FAIL {DNSMASQ_LABEL}\n", [], 16)]
+        self.assertIn(f"server-audit: {DNSMASQ_LABEL} (подробно: server-audit)", self.box(server))
+        self.assertEqual(len(server.audit_calls), 1)
+        # Повтор не уложился во время: итог первого запуска с его серьёзностью.
+        server = Server("entry")
+        server.audit_runs = [(1, f"FAIL {DNSMASQ_LABEL}\n", [], 4), None]
+        box = self.box(server)
+        self.assertIn("FAIL ENTRY: работа сервера нарушена", box)
+        self.assertIn(f"✗ Полная проверка server-audit: {DNSMASQ_LABEL} (повторная проверка не завершилась за "
+                      "отведённое время; подробно: server-audit)", box)
+        self.assertLessEqual(server.audit_calls[1]["timeout"], 20 - 4 - 2)
+        self.assertLessEqual(server.clock - 1000, 20)
+
+    def test_slow_persistent_failure_stays_fail(self) -> None:
+        # Неисправный сервер проверяется медленнее (DNS ждёт тайм-аутов): сбой,
+        # который не прошёл и повторно, остаётся FAIL при любой длительности запуска.
+        for seconds in (3, 6, 8, 9, 9.5, 10, 11, 11.9):
+            with self.subTest(seconds=seconds):
+                server = Server("entry")
+                self.results_file(server)
+                failing = (1, f"FAIL {DNSMASQ_LABEL}\n", [f"FAIL\t{DNSMASQ_LABEL}\tподробности"], seconds)
+                server.audit_runs = [failing, failing]
+                box = self.box(server)
+                self.assertIn("FAIL ENTRY: работа сервера нарушена", box)
+                self.assertIn(f"✗ Полная проверка server-audit: {DNSMASQ_LABEL}", box)
+                self.assertLessEqual(server.clock - 1000, 20 + 0.001)
+                # Повтор - только если второй запуск такой же длины успевает.
+                self.assertEqual(len(server.audit_calls), 2 if seconds * 2 + 2 <= 20 else 1)
+        # Замечание (WARN) первого запуска не становится FAIL, если повтор не успел.
+        server = Server("entry")
+        self.results_file(server)
+        server.audit_runs = [(1, "FAIL диск\n", ["WARN\tдиск\tосвободите место"], 5), None]
+        self.assertIn("! Полная проверка server-audit: диск (повторная проверка не завершилась за отведённое "
+                      "время; подробно: server-audit)", self.box(server))
+
+    def test_audit_timeout_text_is_not_doubled(self) -> None:
+        server = Server("entry")
+        server.audit_runs = [None]
+        box = self.box(server)
+        self.assertIn("! Полная проверка server-audit недоступен или не завершился за 12 секунд", box)
+        self.assertNotIn("Полная проверка полная проверка", box)
+
+    def test_without_names_the_code_is_shown_and_boot_grace_is_unchanged(self) -> None:
+        server = Server("entry")
+        server.audit_code = 1
+        self.assertIn("✗ Полная проверка server-audit: обнаружены ошибки (код 1)", self.box(server))
+        self.assertEqual(len(server.audit_calls), 2)
+        server = Server("entry")
+        server.audit_code = 1
+        server.namespace["boot_uptime"] = lambda: 30.0
+        server.namespace["wait_for_transit_startup"] = lambda *_args: True
+        self.assertIn("инициализация после загрузки; строгая проверка ещё не завершена", self.box(server))
+        self.assertEqual(len(server.audit_calls), 1)
+
+    def test_results_file_only_for_root(self) -> None:
+        import tempfile  # noqa: PLC0415
+        from unittest import mock  # noqa: PLC0415
+
+        namespace: dict = {"__name__": "kalimera_status_fresh"}
+        exec(compile(render("entry"), "kalimera-status", "exec"), namespace)
+        with mock.patch.object(namespace["os"], "geteuid", return_value=1000):
+            self.assertIsNone(namespace["audit_results_path"]())
+        with tempfile.TemporaryDirectory() as directory, \
+                mock.patch.object(namespace["os"], "geteuid", return_value=0):
+            namespace["AUDIT_RESULTS_DIR"] = directory
+            path = namespace["audit_results_path"]()
+            self.assertTrue(path.startswith(directory + "/kalimera-status-audit."))
+            self.assertTrue(Path(path).exists())
+
+    def test_server_audit_quiet_format_is_what_the_login_screen_reads(self) -> None:
+        import os  # noqa: PLC0415
+        import shutil  # noqa: PLC0415
+        import tempfile  # noqa: PLC0415
+
+        bash = shutil.which("bash")
+        if bash is None or os.name == "nt":
+            self.skipTest("нужен bash")
+        text = AUDIT.read_text(encoding="utf-8")
+        segment = text[text.index("{% raw %}"):text.index("# Строгая проверка роли")]
+        segment = segment.replace("{% raw %}", "").replace("{% endraw %}", "")
+        with tempfile.TemporaryDirectory() as directory:
+            results = Path(directory) / "results"
+            results.write_text("", encoding="utf-8")
+            script = Path(directory) / "audit.sh"
+            script.write_text(
+                "set -Eeuo pipefail\nquiet=true\nfailures=0\ncritical=0\nwarnings=0\n" + segment
+                + "audit_hint() { echo 'что сделать'; }\n"
+                + f"record '{DNSMASQ_LABEL}' false\nrecord_minor 'диск' false\nrecord 'ufw' true\n"
+                + "record_warn_result 'a' 'замечание' false\n",
+                encoding="utf-8")
+            result = subprocess.run([bash, str(script)], capture_output=True, text=True, timeout=30,
+                                    env={**os.environ, "KALIMERA_REPORT_RESULTS": str(results),
+                                         "KALIMERA_REPORT_STYLE": "plain"})
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout, f"FAIL {DNSMASQ_LABEL}\nFAIL диск\n")
+            self.assertEqual(results.read_text(encoding="utf-8").splitlines(),
+                             [f"FAIL\t{DNSMASQ_LABEL}\tчто сделать", "WARN\tдиск\tчто сделать",
+                              "WARN\tзамечание\tчто сделать"])
+        # Тот же разбор, что у экрана входа.
+        server = Server("entry")
+        path = self.results_file(server)
+        path.write_text("", encoding="utf-8")
+        rows = [f"FAIL\t{DNSMASQ_LABEL}\tчто сделать", "WARN\tдиск\tчто сделать"]
+        server.audit_runs = [(2, result.stdout, rows, 1), (2, result.stdout, rows, 1)]
+        self.assertIn(f"server-audit: {DNSMASQ_LABEL}; диск (подробно: server-audit)", self.box(server))
 
 
 if __name__ == "__main__":

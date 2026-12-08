@@ -497,6 +497,7 @@ ru-domain add example.ru       # open directly from ENTRY
 se-domain add example.com      # always through EXIT
 entry-domain add example.org   # direct, bypassing the Russian proxy
 proxy-domain add example.net   # through the Russian proxy (SOCKS5)
+proxy-domain add a.example b.example   # several domains: one check and one apply
 proxy-address add 203.0.113.0/24   # an address or a network through the Russian proxy
 ```
 

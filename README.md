@@ -491,6 +491,7 @@ ru-domain add example.ru       # открывать напрямую с ENTRY
 se-domain add example.com      # всегда через EXIT
 entry-domain add example.org   # напрямую, минуя российский прокси
 proxy-domain add example.net   # через российский прокси (SOCKS5)
+proxy-domain add a.example b.example   # несколько доменов: одна проверка и одно применение
 proxy-address add 203.0.113.0/24   # адрес или сеть через российский прокси
 ```
 

@@ -3,7 +3,16 @@
   вход sing-box в SOAX служба читает из файлов только для root. never_learn -
   проверочные адреса сторожа RU-прокси и SOAX: если бы такой адрес пошёл
   напрямую, сторож считал бы неисправный прокси исправным.
+
+  probe_rules - имя отдельного входа SOAX для проверок, когда sing-box входит в
+  постоянную сессию (stateful-<имя>, в имени нет правил): страна и тип сети
+  из настроек soax-auto, без сессии. Пароль тот же, его служба берёт из
+  настроек sing-box. Вопросы о правилах SOAX тогда не идут через узел
+  клиентов. Для прежнего входа RU-прокси имя без сессии служба выводит сама.
+  entry_proxy_refusals_probe_login: session - всегда вход клиентов.
 #}
+{% set refusals_probe_network = {'mobile': 'mob', 'wifi': 'res', 'any': 'any'} %}
+{% set refusals_probe_login = entry_proxy_refusals_probe_login | default('auto') %}
 {% set refusals_probe_hosts = ([entry_ru_proxy_probe_url | default('https://api.ipify.org')] + (entry_ru_proxy_probe_fallback_urls | default([])))
      | map('regex_replace', '^[a-z]+://([^/:]+).*$', '\\1') | list %}
 {{ {
@@ -29,5 +38,9 @@
   'service': entry_proxy_refusals_service_name,
   'seal': runtime_secrets_enabled | default(false) | bool,
   'seal_pending': '/run/kalimera-lists.seal-pending',
-  'secretctl': runtime_secrets_ctl_path | default('/usr/local/sbin/kalimera-secretctl')
+  'secretctl': runtime_secrets_ctl_path | default('/usr/local/sbin/kalimera-secretctl'),
+  'probe_login': ('session' if refusals_probe_login == 'session' else 'auto'),
+  'probe_rules': (('country-' ~ (entry_soax_auto_country | default('ru') | lower) ~ '-network-' ~ refusals_probe_network.get(entry_soax_auto_network | default('mobile'), 'any'))
+                  if ((entry_soax_auto_enabled | default(false) | bool) and refusals_probe_login != 'session') else ''),
+  'soax_servers': [entry_soax_auto_proxy_server | default('proxy.soax.com'), entry_soax_server | default('proxy.soax.com'), 'proxy.soax.com'] | unique | list
 } | to_nice_json(ensure_ascii=False) }}

@@ -19,6 +19,7 @@ import shlex
 import signal
 import subprocess
 import sys
+import tempfile
 import textwrap
 import time
 from pathlib import Path
@@ -275,7 +276,7 @@ LABEL_WIDTH = 20
 ROLE = CONFIG["role"]
 
 
-def run(argv: list[str], timeout: int = 5) -> subprocess.CompletedProcess[str] | None:
+def run(argv: list[str], timeout: float = 5, env: dict | None = None) -> subprocess.CompletedProcess[str] | None:
     process: subprocess.Popen[str] | None = None
     try:
         process = subprocess.Popen(
@@ -284,6 +285,7 @@ def run(argv: list[str], timeout: int = 5) -> subprocess.CompletedProcess[str] |
             stderr=subprocess.PIPE,
             text=True,
             start_new_session=True,
+            env=env,
         )
         stdout, stderr = process.communicate(timeout=timeout)
         return subprocess.CompletedProcess(argv, process.returncode, stdout, stderr)
@@ -430,17 +432,121 @@ def current_doh() -> str:
         )
 
 
+# Полная проверка при входе: один запуск server-audit, если всё в порядке. Сбой
+# повторяется один раз через AUDIT_RETRY_PAUSE (всё вместе - не дольше
+# AUDIT_BUDGET): короткий сбой, например перезапуск dnsmasq после proxy-domain
+# add, не должен выглядеть «работа сервера нарушена». Непройденные проверки
+# называются: в тихом режиме server-audit печатает строку «FAIL <проверка>» на
+# каждую, а их серьёзность (FAIL или WARN) пишет в файл KALIMERA_REPORT_RESULTS.
+AUDIT_TIMEOUT = 12
+AUDIT_RETRY_PAUSE = 2
+AUDIT_BUDGET = 20
+AUDIT_RESULTS_DIR = "/run"
+AUDIT_SHOWN = 3
+ANSI = re.compile(r"\x1b\[[0-9;]*m")
+audit_clock = time.monotonic
+audit_sleep = time.sleep
+
+
+def audit_results_path() -> str | None:
+    """Файл для серьёзности проверок; только у root (server-audit пишет в него от root)."""
+    if os.geteuid() != 0:
+        return None
+    try:
+        descriptor, path = tempfile.mkstemp(prefix="kalimera-status-audit.", dir=AUDIT_RESULTS_DIR)
+    except OSError:
+        return None
+    os.close(descriptor)
+    return path
+
+
+def audit_once(timeout: float, results: str | None) -> tuple[subprocess.CompletedProcess[str] | None, list[str], dict]:
+    """Один запуск server-audit --quiet: итог, названия непройденных проверок и их серьёзность."""
+    env = None
+    if results:
+        try:
+            with open(results, "w", encoding="utf-8"):
+                pass
+            env = {**os.environ, "KALIMERA_REPORT_RESULTS": results}
+        except OSError:
+            env = None
+    result = run(["/usr/local/sbin/server-audit", "--quiet"], timeout=timeout, env=env)
+    labels: list[str] = []
+    for line in (result.stdout if result is not None else "").splitlines():
+        match = re.match(r"^FAIL\s+(.+?)\s*$", ANSI.sub("", line))
+        if match and match.group(1) not in labels:
+            labels.append(match.group(1))
+    severity: dict = {}
+    if env is not None:
+        try:
+            with open(results, encoding="utf-8") as handle:
+                rows = handle.read().splitlines()
+            for row in rows:
+                parts = row.split("\t")
+                if len(parts) >= 2 and parts[0] in ("FAIL", "WARN"):
+                    severity.setdefault(parts[1], parts[0])
+        except (OSError, UnicodeDecodeError):
+            severity = {}
+    return result, labels, severity
+
+
+def audit_names(labels: list[str]) -> str:
+    shown = "; ".join(labels[:AUDIT_SHOWN])
+    if len(labels) > AUDIT_SHOWN:
+        shown += f" и ещё {len(labels) - AUDIT_SHOWN}"
+    return shown
+
+
+def audit_failure(labels: list[str], severity: dict, code: int, note: str = "") -> tuple[str, str]:
+    """Итог непройденной полной проверки: FAIL, если среди проверок есть серьёзная."""
+    if not labels:
+        text = f"server-audit: обнаружены ошибки (код {code})"
+        return "FAIL", text + (f"; {note}" if note else "")
+    # Без файла серьёзности (не root) любая непройденная проверка - FAIL, как раньше.
+    critical = not severity or any(severity.get(label, "FAIL") == "FAIL" for label in labels)
+    details = f"{note}; подробно: server-audit" if note else "подробно: server-audit"
+    return ("FAIL" if critical else "WARN"), f"server-audit: {audit_names(labels)} ({details})"
+
+
 def audit_state(in_boot_grace: bool) -> tuple[str, str]:
-    result = run(["/usr/local/sbin/server-audit", "--quiet"], timeout=12)
-    if result is None:
+    started = audit_clock()
+    results = audit_results_path()
+    try:
+        result, labels, severity = audit_once(AUDIT_TIMEOUT, results)
+        if result is None:
+            if in_boot_grace:
+                return "WARN", "службы завершают запуск после загрузки; повторите kalimera-status"
+            return "WARN", f"server-audit недоступен или не завершился за {AUDIT_TIMEOUT} секунд"
+        if result.returncode == 0:
+            return "OK", "server-audit: все проверки пройдены"
         if in_boot_grace:
-            return "WARN", "службы завершают запуск после загрузки; повторите kalimera-status"
-        return "WARN", "полная проверка недоступна или превысила 12 секунд"
-    if result.returncode == 0:
-        return "OK", "server-audit: все проверки пройдены"
-    if in_boot_grace:
-        return "WARN", "инициализация после загрузки; строгая проверка ещё не завершена"
-    return "FAIL", f"server-audit: обнаружены ошибки (код {result.returncode})"
+            return "WARN", "инициализация после загрузки; строгая проверка ещё не завершена"
+        first = (labels, severity, result.returncode)
+        elapsed = audit_clock() - started
+        # Повтор - только если он, скорее всего, успеет: второй запуск идёт не
+        # быстрее первого. Иначе - итог первого запуска, сбой не прячется.
+        if elapsed + AUDIT_RETRY_PAUSE + max(elapsed, 3) > AUDIT_BUDGET:
+            return audit_failure(*first)
+        audit_sleep(AUDIT_RETRY_PAUSE)
+        left = AUDIT_BUDGET - (audit_clock() - started)
+        result, labels, severity = audit_once(max(1.0, min(AUDIT_TIMEOUT, left)), results)
+        if result is None:
+            # Повтор не успел: итог первого запуска с его серьёзностью.
+            return audit_failure(*first, note="повторная проверка не завершилась за отведённое время")
+        if result.returncode == 0:
+            text = "server-audit: все проверки пройдены"
+            if first[0]:
+                text += f" (кратковременный сбой при первой проверке: {'; '.join(first[0][:2])})"
+            else:
+                text += " (кратковременный сбой при первой проверке)"
+            return "OK", text
+        return audit_failure(labels, severity, result.returncode or first[2])
+    finally:
+        if results:
+            try:
+                os.unlink(results)
+            except OSError:
+                pass
 
 
 def ssh_key_only() -> bool:
@@ -1189,6 +1295,7 @@ def command_catalogue() -> list[tuple[str, list[tuple[str, str]]]]:
             ("ru-proxy-set", "замена SOCKS5 с проверкой и автоматическим откатом", proxy),
             ("ru-direct-ports list", "TCP-порты RU, обходящие SOCKS5", proxy),
             ("proxy-domain list|add|delete", "домены, которые идут через RU-прокси", proxy),
+            ("proxy-domain add ДОМЕН ДОМЕН ...", "несколько доменов: одна проверка через SOAX и одно применение", proxy),
             ("proxy-address list|add|delete", "адреса и сети, которые идут через RU-прокси", proxy),
             ("proxy-trackers list", "домены трекеров и проверок адреса и в каком они списке", proxy),
             ("proxy-trackers check [--banks] [--heavy]", "проверить их через SOAX без изменений", proxy and CONFIG["proxy_refusal_fallback"]),
