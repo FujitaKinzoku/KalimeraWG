@@ -224,6 +224,7 @@
     owner: root
     group: root
     mode: "0644"
+    timeout: 30
   register: exit_warp_masque_download
   retries: 3
   delay: 10

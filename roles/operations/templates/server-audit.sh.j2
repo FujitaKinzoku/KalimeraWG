@@ -314,8 +314,11 @@ record_health() {
     rows="$(mktemp /run/server-audit.health.XXXXXX 2>/dev/null || true)"
     KALIMERA_REPORT_RESULTS="$rows" {{ awg_health_script_path | quote }} --strict >/dev/null 2>&1 || rc=$?
     if (( rc != 0 )) && [[ -n "$rows" && -s "$rows" ]]; then
-        failed="$(awk -F '\t' '$1 == "FAIL" || $1 == "WARN" { print $2 }' "$rows" |
-            head -n 5 | paste -sd ';' | sed 's/;/; /g')"
+        # Пять первых названий отбирает сам awk, читая файл до конца: head закрывал
+        # канал после пятой строки, и на сильно неисправном сервере awk получал
+        # SIGPIPE, а pipefail останавливал аудит без отчёта.
+        failed="$(awk -F '\t' '($1 == "FAIL" || $1 == "WARN") && count++ < 5 { print $2 }' "$rows" |
+            paste -sd ';' | sed 's/;/; /g')"
     fi
     [[ -z "$rows" ]] || rm -f "$rows"
     if (( rc == 0 )); then

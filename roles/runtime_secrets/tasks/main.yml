@@ -213,6 +213,10 @@
     - nginx.service
     - certbot.service
     - awg-telegram-monitor.service
+    - "{{ entry_proxy_refusals_service_name | default('kalimera-proxy-refusals.service') }}"
+    - "{{ entry_soax_auto_service_name | default('kalimera-soax-auto.service') }}"
+    - "{{ exit_warp_service_name | default('kalimera-exit-warp.service') }}"
+    - "{{ exit_warp_masque_service_name | default('kalimera-exit-warp-masque.service') }}"
   when: runtime_secrets_enabled | bool
 
 - name: Связывание служб с открытием секретов и systemd credentials
@@ -233,6 +237,15 @@
     - {unit: nginx.service, template: runtime-dependency.conf.j2}
     - {unit: certbot.service, template: runtime-dependency.conf.j2}
     - {unit: awg-telegram-monitor.service, template: telegram-credential.conf.j2}
+    # Службы ролей, которые выполняются раньше этой: зависимость от открытия
+    # хранилища добавляется здесь, а не в их модулях. На чистом сервере модуля
+    # открытия ещё нет, и Requires= в самом модуле отменял запуск службы
+    # («Unit kalimera-secrets-unlock.service not found»): deploy останавливался
+    # на роли sing_box, а таймеры SOAX и WARP падали до второго этапа установки.
+    - {unit: "{{ entry_proxy_refusals_service_name | default('kalimera-proxy-refusals.service') }}", template: runtime-dependency.conf.j2}
+    - {unit: "{{ entry_soax_auto_service_name | default('kalimera-soax-auto.service') }}", template: runtime-dependency.conf.j2}
+    - {unit: "{{ exit_warp_service_name | default('kalimera-exit-warp.service') }}", template: runtime-dependency.conf.j2}
+    - {unit: "{{ exit_warp_masque_service_name | default('kalimera-exit-warp-masque.service') }}", template: runtime-dependency.conf.j2}
   notify: Перечитать systemd после настройки runtime-секретов
   register: runtime_credential_dropins
   when: runtime_secrets_enabled | bool

@@ -3746,8 +3746,10 @@ class TemplateTests(unittest.TestCase):
 
     def test_service_waits_for_the_secret_store_and_runs_one_check(self) -> None:
         unit = render_role("kalimera-exit-warp.service.j2", runtime_secrets_enabled=True)
-        self.assertIn("Requires=kalimera-secrets-unlock.service\n", unit)
-        self.assertIn("After=kalimera-secrets-unlock.service\n", unit)
+        # Ожидание открытия хранилища добавляет роль runtime_secrets: на чистом
+        # сервере модуля открытия при включении таймера ещё нет.
+        self.assertNotIn("Requires=", unit)
+        self.assertNotIn("kalimera-secrets-unlock", unit)
         self.assertIn("After=network-online.target ufw.service awg-quick@awg0.service\n", unit)
         self.assertIn("Type=oneshot\nExecStart=/usr/local/sbin/kalimera-exit-warp tick\n", unit)
         for line in ("NoNewPrivileges=true", "ProtectSystem=strict", "ProtectHome=true", "PrivateTmp=true",
@@ -4189,8 +4191,8 @@ class MasqueRoleTests(unittest.TestCase):
             "kalimera-exit-warp-masque.service.j2", runtime_secrets_enabled=True, exit_warp_masque_port=4500
         )
         self.assertIn(" -P 4500 ", other)
+        self.assertNotIn("Requires=", unit, "ожидание хранилища добавляет роль runtime_secrets")
         for line in ("Type=simple", "Restart=on-failure", "RestartSec=15", "StartLimitIntervalSec=0",
-                     "Requires=kalimera-secrets-unlock.service", "After=kalimera-secrets-unlock.service",
                      "ConditionPathExists=/etc/kalimera-warp/usque.json",
                      "CapabilityBoundingSet=CAP_NET_ADMIN", "DeviceAllow=/dev/net/tun rw",
                      "NoNewPrivileges=true", "ProtectSystem=strict", "ProtectHome=true"):

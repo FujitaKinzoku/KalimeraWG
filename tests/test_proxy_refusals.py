@@ -1604,6 +1604,55 @@ class TemplateTests(unittest.TestCase):
                                check=True).stdout.strip()
         self.assertNotEqual(found, "ru-refused-direct")
 
+    def test_watchdog_sees_no_drift_and_keeps_se_domain_on_exit(self) -> None:
+        # Сторож брал состояние REALITY по первому правилу с rule_set, а это правило
+        # se-domain с выходом direct-exit. На исправной конфигурации он видел
+        # расхождение, переписывал все правила вместе с se-domain на ru-socks
+        # (в fail-open - на direct-entry) и перезапускал sing-box после каждого deploy.
+        script = WATCHDOG.read_text(encoding="utf-8")
+        start = script.index("        jq --arg outbound \"$reality_target_outbound\" '") + len(
+            "        jq --arg outbound \"$reality_target_outbound\" '")
+        rewrite = script[start:script.index("' \"$REALITY_CONFIG\" >\"$reality_tmp\"", start)]
+        current = script[script.index("reality_current_outbound=\"$(jq -r '") + len(
+            "reality_current_outbound=\"$(jq -r '"):script.index("' \"$REALITY_CONFIG\")\" || true")]
+        # То же правило, по которому судит awg-health: российские подсети.
+        self.assertIn('select((.rule_set? // []) | index("reality-ru-zone"))', current)
+        self.assertIn('and (.outbound == "ru-socks" or .outbound == "direct-entry")', rewrite)
+
+        def detector(config: dict) -> str:
+            if JQ is not None:
+                return subprocess.run([JQ, "-r", current], input=json.dumps(config), capture_output=True,
+                                      text=True, check=True).stdout.strip()
+            return next((rule.get("outbound", "") for rule in config["route"]["rules"]
+                         if "reality-ru-zone" in (rule.get("rule_set") or [])), "")
+
+        def rewritten(config: dict, outbound: str) -> dict:
+            if JQ is not None:
+                return json.loads(subprocess.run([JQ, "--arg", "outbound", outbound, rewrite],
+                                                 input=json.dumps(config), capture_output=True, text=True,
+                                                 check=True).stdout)
+            result = json.loads(json.dumps(config))
+            for rule in result["route"]["rules"]:
+                if ("reality-in" in (rule.get("inbound") or []) and (rule.get("rule_set") or rule.get("domain_suffix"))
+                        and rule.get("outbound") in ("ru-socks", "direct-entry")):
+                    rule["outbound"] = outbound
+            return result
+
+        se_rule = {"inbound": ["reality-in"], "rule_set": ["reality-se-domains"], "outbound": "direct-exit"}
+        for refusals in (False, True):
+            with self.subTest(refusals=refusals), tempfile.TemporaryDirectory() as directory:
+                config = render_config(entry_proxy_refusal_fallback_enabled=refusals, **reality(Path(directory)))
+                self.assertIn(se_rule, config["route"]["rules"])
+                self.assertEqual(detector(config), "ru-socks", "свежая конфигурация - без расхождения")
+                failopen = rewritten(config, "direct-entry")
+                self.assertIn(se_rule, failopen["route"]["rules"], "se-domain по-прежнему через EXIT")
+                self.assertEqual(detector(failopen), "direct-entry")
+                ru = [rule for rule in failopen["route"]["rules"]
+                      if rule.get("domain_suffix") == [".ru", ".xn--p1ai"] or
+                      rule.get("rule_set") in (["reality-ru-domains"], ["reality-ru-zone"])]
+                self.assertEqual({rule["outbound"] for rule in ru}, {"direct-entry"})
+                self.assertEqual(rewritten(failopen, "ru-socks"), config, "возврат даёт исходную конфигурацию")
+
     def test_real_sing_box_accepts_every_variant(self) -> None:
         binaries = sing_box_binaries()
         if not binaries:
@@ -1722,8 +1771,10 @@ class RoleTests(unittest.TestCase):
             self.assertIn(line + "\n", service)
         self.assertIn("After=network-online.target sing-box.service\n", service)
         # Без открытого хранилища служба не запускается: restore не прочитает
-        # пустой список вместо сохранённого.
-        self.assertIn("Requires=kalimera-secrets-unlock.service\nAfter=kalimera-secrets-unlock.service\n", service)
+        # пустой список вместо сохранённого. Зависимость добавляет роль
+        # runtime_secrets: на чистом сервере модуля открытия при запуске службы
+        # ещё нет, и Requires= в модуле отменял запуск (test_install_reliability).
+        self.assertNotIn("Requires=", service)
         self.assertNotIn("Requires=", self.render("kalimera-proxy-refusals.service.j2", runtime_secrets_enabled=False))
         self.assertNotIn("IPAddressDeny", service, "проверки идут к шлюзу SOAX и к сайтам")
         path = self.render("kalimera-proxy-refusals-persist.path.j2")

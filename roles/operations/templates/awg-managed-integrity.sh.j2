@@ -68,6 +68,10 @@ managed_files() {
 /etc/systemd/system/nginx.service.d/90-kalimerawg-runtime-secrets.conf
 /etc/systemd/system/certbot.service.d/90-kalimerawg-runtime-secrets.conf
 /etc/systemd/system/awg-telegram-monitor.service.d/90-kalimerawg-runtime-secrets.conf
+/etc/systemd/system/{{ entry_proxy_refusals_service_name | default('kalimera-proxy-refusals.service') }}.d/90-kalimerawg-runtime-secrets.conf
+/etc/systemd/system/{{ entry_soax_auto_service_name | default('kalimera-soax-auto.service') }}.d/90-kalimerawg-runtime-secrets.conf
+/etc/systemd/system/{{ exit_warp_service_name | default('kalimera-exit-warp.service') }}.d/90-kalimerawg-runtime-secrets.conf
+/etc/systemd/system/{{ exit_warp_masque_service_name | default('kalimera-exit-warp-masque.service') }}.d/90-kalimerawg-runtime-secrets.conf
 {% endif %}
 {% if awg_node_role == 'entry' %}
 /etc/dnsmasq.d/50-awg-base.conf

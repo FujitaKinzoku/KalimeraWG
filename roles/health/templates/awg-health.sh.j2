@@ -221,9 +221,11 @@ report_section() {
 # безопасности: её провал даёт красную рамку FAIL. check_minor - замечание:
 # трафик идёт, но нарушена гигиена (журналы, Fail2Ban, таймеры, срок
 # сертификата, синтаксис конфигурации работающей службы) - жёлтая рамка WARN.
-# Обе печатают FAIL и обе проваливают --strict: deploy по-прежнему требует
-# всех проверок. Код --strict: 1 - есть критичные ошибки, 3 - только
-# замечания; так server-audit отличает одно от другого.
+# Обе печатают FAIL и обе проваливают --strict. Код --strict: 1 - есть
+# критичные ошибки, 3 - только замечания; так server-audit отличает одно от
+# другого. Deploy ждёт кода 0, но код 3, который держится всё время ожидания,
+# не останавливает его: замечания выводятся в итоге, а остановку deploy
+# вызывают только критичные ошибки.
 check() { run_check FAIL "$@"; }
 check_minor() { run_check WARN "$@"; }
 
@@ -876,11 +878,34 @@ tcp_port_listening() {
 }
 
 reality_dest_tls13() {
-    local host="$1" port="$2"
-    # "Protocol  : TLSv1.3" эхом повторяет запрошенную версию даже при
-    # провале хендшейка - надёжен только "New, TLSv1.3, Cipher is TLS_...".
-    timeout 10 openssl s_client -connect "${host}:${port}" -servername "$host" -tls1_3 </dev/null 2>/dev/null |
-        grep -Eq 'New,[[:space:]]*TLSv1\.3,[[:space:]]*Cipher is[[:space:]]*TLS_'
+    local host="$1" port="$2" attempt output
+    # До трёх попыток: единственное потерянное рукопожатие с чужим сайтом давало
+    # FAIL, и deploy останавливался на рабочем каскаде.
+    for attempt in 1 2 3; do
+        output="$(timeout 10 openssl s_client -connect "${host}:${port}" -servername "$host" -tls1_3 \
+            </dev/null 2>/dev/null || true)"
+        # "Protocol  : TLSv1.3" эхом повторяет запрошенную версию даже при
+        # провале хендшейка - надёжен только "New, TLSv1.3, Cipher is TLS_...".
+        grep -Eq 'New,[[:space:]]*TLSv1\.3,[[:space:]]*Cipher is[[:space:]]*TLS_' <<<"$output" && return 0
+        (( attempt == 3 )) || sleep 2
+    done
+    return 1
+}
+
+# Проверяется сайт маскировки, с которым REALITY работает сейчас: его называет
+# действующая конфигурация. reality-dest-switch меняет его без deploy, а проверка
+# сайта из inventory после такой смены давала FAIL и останавливала deploy.
+# Без читаемой конфигурации - значение, с которым сформирована эта программа.
+reality_running_dest_tls13() {
+    local config="$1" tag="$2" host="$3" port="$4" running
+    running="$(jq -r --arg tag "$tag" '
+        [.inbounds[] | select(.tag == $tag) | .tls.reality.handshake | "\(.server) \(.server_port)"][0] // empty
+    ' "$config" 2>/dev/null || true)"
+    if [[ "$running" =~ ^([A-Za-z0-9.-]+)\ ([0-9]+)$ ]]; then
+        host="${BASH_REMATCH[1]}"
+        port="${BASH_REMATCH[2]}"
+    fi
+    reality_dest_tls13 "$host" "$port"
 }
 
 reality_ru_failover_synced() {
@@ -1141,6 +1166,13 @@ check 'почтовый порт 25 не обходится' mail_port_25_absent
 check 'исходящий TCP MSS clamp ENTRY сервера' iptables -w 10 -t mangle -C FORWARD -i {{ entry_client_interface | quote }} -s {{ entry_client_subnet | quote }} -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu
 check 'входящий TCP MSS clamp ENTRY сервера' iptables -w 10 -t mangle -C FORWARD -o {{ entry_client_interface | quote }} -d {{ entry_client_subnet | quote }} -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu
 {% if entry_ru_proxy_enabled | bool %}
+# Вывод ss читается целиком, без канала в grep -q.
+udp_port_listening() {
+    local port="$1" listeners
+    listeners="$(ss -H -lun "( sport = :${port} )")"
+    [[ -n "$listeners" ]]
+}
+
 # Сторож прокси может перейти в fail-open, пока идут проверки рабочего режима:
 # условие ветви уже проверено, а правила прокси сняты. Не прошедшая в этот момент
 # проверка ошибкой не считается: состояние покажет следующий запуск.
@@ -1164,12 +1196,16 @@ if [[ ! -e {{ entry_ru_proxy_disabled_flag | quote }} ]]; then
     check 'маршрут по умолчанию в таблице 200' unless_ru_proxy_failopen has_default_route {{ entry_ru_table }} {{ entry_ru_proxy_interface | quote }}
     check 'mark 0x2 направляется через российский TUN' unless_ru_proxy_failopen route_uses_interface {{ entry_dns_doh_server | quote }} {{ entry_ru_mark | quote }} {{ entry_ru_proxy_interface | quote }}
 {% if (entry_ru_proxy_scope | default('all')) == 'selected' %}
-    # Ответ идёт через внешний SOCKS5-прокси. В области selected через него
-    # направляются только выбранные домены и адреса: сбой прокси - замечание, а не
-    # отказ каскада. При длительном сбое сторож переводит их напрямую через ENTRY.
-    check_minor 'прослушивание российского DoH' dns_resolves_a 127.0.0.1 yandex.ru {{ entry_dns_ru_port | int }}
+    # Ответ на этом порту идёт через внешний SOCKS5-прокси, а клиенты в области
+    # selected его не используют: российские имена разрешает Unbound. Сторож
+    # судит о прокси по проверочным адресам, а не по DoH, поэтому отказ SOAX
+    # одному адресу DoH при исправных проверочных останавливал deploy на рабочем
+    # каскаде. В строгой проверке - только то, что зависит от сервера: sing-box
+    # принимает запросы. Ответ через прокси показывают cascade-check и dns-status.
+    check 'sing-box принимает запросы российского DoH' udp_port_listening {{ entry_dns_ru_port | int }}
+    [[ "$strict" == true ]] || check_minor 'прослушивание российского DoH' dns_resolves_a 127.0.0.1 yandex.ru {{ entry_dns_ru_port | int }}
 {% else %}
-    check 'прослушивание российского DoH' dns_resolves_a 127.0.0.1 yandex.ru {{ entry_dns_ru_port | int }}
+    check 'прослушивание российского DoH' unless_ru_proxy_failopen dns_resolves_a 127.0.0.1 yandex.ru {{ entry_dns_ru_port | int }}
 {% endif %}
     check 'списки proxy-domain и proxy-address направляются в RU-прокси' unless_ru_proxy_failopen proxy_lists_marked {{ entry_ru_mark | quote }}
     proxy_udp_mode="$(cat {{ entry_ru_proxy_udp_mode_path | quote }} 2>/dev/null || printf direct)"
@@ -1233,7 +1269,13 @@ check 'служба обхода отказов SOAX' proxy_refusals_ready
 {% if reality_fallback_enabled | default(false) | bool %}
 check 'rule-set REALITY для ru-domain/se-domain корректен' jq -e . {{ reality_fallback_ru_rule_set_path | quote }}
 check 'rule-set REALITY для российских подсетей корректен' jq -e . {{ reality_fallback_ru_zone_rule_set_path | quote }}
-check 'dest-сайт REALITY поддерживает TLS 1.3' reality_dest_tls13 {{ reality_fallback_dest | quote }} {{ reality_fallback_dest_port | int }}
+{% if front_backend_enabled | default(false) | bool %}
+check 'dest-сайт REALITY поддерживает TLS 1.3' reality_running_dest_tls13 {{ front_backend_config_path | default('/etc/sing-box/front-backend.json') | quote }} front-reality-in \
+    {{ (reality_fallback_effective_dest | default(reality_fallback_dest)) | quote }} {{ reality_fallback_effective_dest_port | default(reality_fallback_dest_port) | int }}
+{% else %}
+check 'dest-сайт REALITY поддерживает TLS 1.3' reality_running_dest_tls13 {{ sing_box_config_path | quote }} reality-in \
+    {{ (reality_fallback_effective_dest | default(reality_fallback_dest)) | quote }} {{ reality_fallback_effective_dest_port | default(reality_fallback_dest_port) | int }}
+{% endif %}
 {% if front_backend_enabled | default(false) | bool %}
 check 'отдельная служба backend FRONT активна' systemctl is-active --quiet {{ front_backend_service_name | default('kalimera-front-backend.service') | quote }}
 check 'backend FRONT прослушивает служебный порт' tcp_port_listening {{ reality_fallback_port | int }}

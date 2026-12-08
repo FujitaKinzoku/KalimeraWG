@@ -2,12 +2,10 @@
 Description=KalimeraWG: автонастройка сессии SOAX
 After=network-online.target
 Wants=network-online.target
-{% if runtime_secrets_enabled | default(false) | bool %}
 # Каталог ключа лежит в защищённом хранилище (kalimera-secretctl): ключ
-# появляется только после его открытия, до этого проверка не запускается.
-Requires={{ runtime_secrets_service_name | default('kalimera-secrets-unlock.service') }}
-After={{ runtime_secrets_service_name | default('kalimera-secrets-unlock.service') }}
-{% endif %}
+# появляется только после его открытия. Зависимость от открытия хранилища
+# добавляет роль runtime_secrets (90-kalimerawg-runtime-secrets.conf): на чистом
+# сервере модуля открытия при включении таймера ещё нет.
 ConditionPathExists={{ entry_soax_auto_config_dir }}/config.json
 
 [Service]

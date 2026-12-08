@@ -11,10 +11,14 @@
     - name: Сбор сведений о FRONT сервере
       ansible.builtin.setup:
 
+    # Интерфейс - слово после dev, а не пятое поле: у маршрутов вида
+    # «default dev eth0 scope link» и «default nhid 12 via ... dev eth0» на пятом
+    # месте стоят link и адрес шлюза. awk дочитывает вывод до конца (pipefail).
     - name: Определение внешнего интерфейса FRONT
       ansible.builtin.shell: |
         set -Eeuo pipefail
-        ip -4 route show default | awk 'NR == 1 {print $5}'
+        ip -4 route show default |
+          awk '!found {for (i = 1; i < NF; i++) if ($i == "dev") {print $(i + 1); found = 1; break}}'
       args:
         executable: /bin/bash
       register: front_wan_interface_probe
@@ -23,6 +27,18 @@
     - name: Выбор внешнего интерфейса FRONT
       ansible.builtin.set_fact:
         exit_wan_interface: "{{ front_wan_interface_probe.stdout | trim }}"
+
+    # До сброса UFW: правила SSH и 80/443 привязаны к этому интерфейсу, и с
+    # несуществующим именем доступ к серверу закрылся бы.
+    - name: Проверка внешнего интерфейса FRONT
+      ansible.builtin.assert:
+        quiet: true
+        that:
+          - exit_wan_interface | length > 0
+          - exit_wan_interface in ansible_facts.interfaces
+        fail_msg: >-
+          Не удалось определить пригодный WAN-интерфейс FRONT по основному маршруту
+          (ip -4 route show default): получено «{{ exit_wan_interface }}».
 
     - name: Проверка служб перед защищённой установкой
       ansible.builtin.service_facts:

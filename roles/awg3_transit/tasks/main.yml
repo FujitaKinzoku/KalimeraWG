@@ -81,6 +81,11 @@
     owner: root
     group: root
     mode: "0644"
+    timeout: 30
+  register: awg3_go_archive_download
+  retries: 3
+  delay: 10
+  until: awg3_go_archive_download is succeeded
   when: awg3_transit_enabled | bool
 
 - name: "Распаковка закреплённого компилятора Go"

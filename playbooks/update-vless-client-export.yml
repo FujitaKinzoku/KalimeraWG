@@ -62,7 +62,10 @@
       changed_when: false
       no_log: true
 
+    # Код 3 - только замечания: каскад работает, применение не останавливается.
     - name: Строгая проверка FRONT установленной версией проверки
       ansible.builtin.command:
         argv: [/usr/local/sbin/awg-health, --strict]
+      register: front_export_installed_health
       changed_when: false
+      failed_when: front_export_installed_health.rc not in [0, 3]

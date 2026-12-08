@@ -82,6 +82,12 @@ if [[ $EUID -eq 0 && -z "${ANSIBLE_LOCAL_TEMP:-}" && -d /run && -w /run ]]; then
     fi
 fi
 
+# Ожидание SSH и запроса sudo на сервере (по умолчанию 10 секунд, sudo ждут
+# timeout+2). На нагруженном сервере deploy падал с ошибкой «Timeout (12s)
+# waiting for privilege escalation prompt». ansible.cfg действует, только если
+# запуск идёт из каталога репозитория; здесь то же значение задаётся при любом
+# каталоге. ANSIBLE_TIMEOUT, заданный владельцем, не трогается.
+export ANSIBLE_TIMEOUT="${ANSIBLE_TIMEOUT:-30}"
 export PATH="$controller_venv/bin:$PATH"
 exec "$controller_venv/bin/python" \
     "$repo_root/scripts/lib/interactive_deploy.py" --repo-root "$repo_root" "$@"

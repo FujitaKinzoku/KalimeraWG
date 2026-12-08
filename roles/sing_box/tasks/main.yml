@@ -172,6 +172,11 @@
     owner: root
     group: root
     mode: "0644"
+    timeout: 30
+  register: sing_box_package_download
+  retries: 3
+  delay: 10
+  until: sing_box_package_download is succeeded
   when: entry_ru_proxy_enabled | bool or reality_fallback_enabled | default(false) | bool
 
 # Установленная версия всегда та, что закреплена в inventory. Без
@@ -386,13 +391,22 @@
     cmd: |
       host={{ reality_fallback_effective_dest | quote }}
       port={{ reality_fallback_effective_dest_port }}
-      output="$(timeout 10 openssl s_client -connect "${host}:${port}" -servername "$host" -tls1_3 </dev/null 2>/dev/null)"
       proto_ok=false
-      # "Protocol  : TLSv1.3" в блоке SSL-Session эхом повторяет ЗАПРОШЕННУЮ
-      # версию и присутствует даже при провале хендшейка (например, сервер
-      # ответил alert 70 "unsupported protocol version") - единственный
-      # надёжный признак успеха именно этот, с реальным именем шифра.
-      grep -Eq 'New,[[:space:]]*TLSv1\.3,[[:space:]]*Cipher is[[:space:]]*TLS_' <<<"$output" && proto_ok=true
+      # Каждая проба - до трёх попыток: одно потерянное или сброшенное
+      # рукопожатие с ENTRY давало «dest-сайт непригоден» и останавливало deploy
+      # рабочего каскада. Сайт без TLS 1.3 не проходит и после трёх попыток.
+      for attempt in 1 2 3; do
+        output="$(timeout 10 openssl s_client -connect "${host}:${port}" -servername "$host" -tls1_3 </dev/null 2>/dev/null)"
+        # "Protocol  : TLSv1.3" в блоке SSL-Session эхом повторяет ЗАПРОШЕННУЮ
+        # версию и присутствует даже при провале хендшейка (например, сервер
+        # ответил alert 70 "unsupported protocol version") - единственный
+        # надёжный признак успеха именно этот, с реальным именем шифра.
+        if grep -Eq 'New,[[:space:]]*TLSv1\.3,[[:space:]]*Cipher is[[:space:]]*TLS_' <<<"$output"; then
+          proto_ok=true
+          break
+        fi
+        (( attempt == 3 )) || sleep 2
+      done
       fingerprint="$(openssl x509 -noout -fingerprint -sha256 <<<"$output" 2>/dev/null | cut -d= -f2)"
       printf '%s|%s\n' "$proto_ok" "$fingerprint"
     executable: /bin/bash

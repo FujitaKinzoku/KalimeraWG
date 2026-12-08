@@ -68,14 +68,27 @@
       помещаться в front_xhttp_server_max_header_bytes.
   when: front_relay_enabled | default(false) | bool
 
+# До шести попыток с паузой: единственный сбой DNS или медленное рукопожатие с
+# узлом CDN останавливали весь deploy. Неверный сертификат по-прежнему
+# останавливает его после последней попытки.
 - name: Проверка DNS и TLS готового CDN-ресурса
   ansible.builtin.shell: |
     set -Eeuo pipefail
-    getent ahostsv4 {{ front_cdn_domain | quote }} >/dev/null
-    printf '' | timeout 10 openssl s_client \
-      -connect {{ (front_cdn_domain ~ ':443') | quote }} \
-      -servername {{ front_cdn_domain | quote }} \
-      -verify_return_error >/dev/null 2>&1
+    domain={{ front_cdn_domain | quote }}
+    step=''
+    for attempt in 1 2 3 4 5 6; do
+      if ! getent ahostsv4 "$domain" >/dev/null; then
+        step='имя ресурса не разрешается (DNS)'
+      elif ! printf '' | timeout 10 openssl s_client -connect "${domain}:443" -servername "$domain" \
+          -verify_return_error >/dev/null 2>&1; then
+        step='TLS-рукопожатие или проверка сертификата не прошли'
+      else
+        exit 0
+      fi
+      (( attempt == 6 )) || sleep 10
+    done
+    printf 'Ресурс CDN %s недоступен с FRONT после шести попыток: %s\n' "$domain" "$step" >&2
+    exit 1
   args:
     executable: /bin/bash
   changed_when: false
@@ -295,6 +308,11 @@
     owner: root
     group: root
     mode: "0644"
+    timeout: 30
+  register: front_xray_package_download
+  retries: 3
+  delay: 10
+  until: front_xray_package_download is succeeded
   when: front_relay_enabled | default(false) | bool
 
 - name: "Создание: временный каталог распаковки Xray-core"

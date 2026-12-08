@@ -1107,7 +1107,64 @@ class KalimeraReportTests(unittest.TestCase):
         start = text.index("check_minor 'прослушивание российского DoH' dns_resolves_a ")
         block = text[text.rindex("{% if", 0, start):text.index("{% endif %}", start)]
         self.assertIn("(entry_ru_proxy_scope | default('all')) == 'selected'", block)
-        self.assertIn("{% else %}\n    check 'прослушивание российского DoH' dns_resolves_a ", block)
+        self.assertIn("{% else %}\n    check 'прослушивание российского DoH' unless_ru_proxy_failopen dns_resolves_a ",
+                      block)
+
+    def proxy_dns_checks(self, scope: str, strict: bool, failopen: bool = False) -> str:
+        """Блок проверки DoH из awg-health с подставными dig и ss: SOAX отказывает адресу DoH."""
+        bash = shutil.which("bash")
+        if bash is None or os.name == "nt":
+            self.skipTest("нужен bash на Linux")
+        text = AWG_HEALTH.read_text(encoding="utf-8")
+        start = text.index("check_minor 'прослушивание российского DoH' dns_resolves_a ")
+        block = text[text.rindex("{% if", 0, start):text.index("{% endif %}", start) + len("{% endif %}")]
+
+        def function(name: str) -> str:
+            begin = text.index(f"{name}() {{")
+            return text[begin:text.index("\n}\n", begin) + 3]
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            flag = root / "proxy.disabled"
+            if failopen:
+                flag.write_text("", encoding="utf-8")
+            env = jinja2.Environment(undefined=jinja2.StrictUndefined)  # noqa: S701
+            env.filters["quote"] = lambda value: shlex.quote(str(value))
+            fragment = env.from_string(function("unless_ru_proxy_failopen") + block).render(
+                entry_ru_proxy_scope=scope, entry_dns_ru_port=5354, entry_ru_proxy_disabled_flag=str(flag))
+            for name, body in (("dig", "exit 0\n"),  # SERVFAIL: SOAX отказал адресу DoH
+                               ("ss", "echo 'UNCONN 0 0 127.0.0.1:5354 0.0.0.0:*'\n")):
+                tool = root / name
+                tool.write_text("#!/usr/bin/env bash\n" + body, encoding="utf-8")
+                tool.chmod(0o755)
+            script = ("set -Eeuo pipefail\n"
+                      f"strict={'true' if strict else 'false'}\n"
+                      "check() { if \"${@:2}\" >/dev/null 2>&1; then echo \"OK $1\"; else echo \"FAIL $1\"; fi; }\n"
+                      "check_minor() { if \"${@:2}\" >/dev/null 2>&1; then echo \"OK $1\"; else echo \"WARN $1\"; fi; }\n"
+                      "sleep() { :; }\n"
+                      + function("dns_resolves_a")
+                      + (function("udp_port_listening") if "udp_port_listening() {" in text else "")
+                      + fragment + "\n")
+            result = subprocess.run([bash, "-c", script], capture_output=True, text=True, check=False, timeout=60,
+                                    env={**os.environ, "PATH": f"{root}:{os.environ['PATH']}"})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return result.stdout
+
+    def test_strict_health_does_not_depend_on_soax_answering_doh_in_selected_scope(self) -> None:
+        # Клиенты в области selected порт RU DoH не используют, а сторож судит о
+        # SOAX по проверочным адресам. Отказ SOAX адресу DoH при исправных
+        # проверочных давал WARN, строгая проверка возвращала 3, и deploy
+        # останавливался на шаге «проверка каскада» на рабочем каскаде.
+        self.assertEqual(self.proxy_dns_checks("selected", strict=True),
+                         "OK sing-box принимает запросы российского DoH\n")
+        # Без --strict ответ через прокси по-прежнему виден как замечание.
+        self.assertEqual(self.proxy_dns_checks("selected", strict=False),
+                         "OK sing-box принимает запросы российского DoH\nWARN прослушивание российского DoH\n")
+        # В области all через этот DoH идут российские имена клиентов: отказ - ошибка,
+        # если сторож уже не перевёл прокси в fail-open.
+        self.assertEqual(self.proxy_dns_checks("all", strict=True), "FAIL прослушивание российского DoH\n")
+        self.assertEqual(self.proxy_dns_checks("all", strict=True, failopen=True),
+                         "OK прослушивание российского DoH\n")
 
     def test_telegram_delivery_is_checked_only_when_enabled(self) -> None:
         tool = self.dir / "telegram"

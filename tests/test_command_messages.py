@@ -409,6 +409,27 @@ class TelegramMessageTests(CommandCase):
         )
         self.assertNotIn("\\n", sent)
 
+    # Отчёт сильно неисправного сервера: строки FAIL в начале, затем сотни
+    # килобайт. printf писал отчёт в канал блоками, а awk выходил на восьмой
+    # строке FAIL: printf получал SIGPIPE, pipefail и errexit останавливали
+    # мониторинг, и сообщение об отказе не уходило.
+    LONG_TAIL = "".join(f"OK   проверка номер {number} пройдена, подробности в awg-health --strict\n"
+                        for number in range(4000))
+
+    def test_long_failed_report_still_sends_the_alarm(self) -> None:
+        failures = "".join(f"FAIL служба номер {number}\n" for number in range(20))
+        sent = self.monitor(failures + self.LONG_TAIL, 1)
+        self.assertEqual(
+            sent.splitlines(),
+            ["AWG ENTRY: проверка состояния не пройдена"] + [f"FAIL служба номер {n}" for n in range(8)],
+        )
+
+    def test_long_healthy_report_still_reports_a_foreign_root_key(self) -> None:
+        warning = "WARN root authorized_keys содержит посторонний ключ SHA256:example"
+        sent = self.monitor(warning + "\n" + self.LONG_TAIL + warning + "\n", 0)
+        self.assertIn(warning, sent)
+        self.assertEqual(sent.count("WARN root authorized_keys"), 1, "одна строка - первая найденная")
+
     def test_template_has_no_literal_backslash_n_in_messages(self) -> None:
         text = (TEMPLATES / "telegram-monitor.sh.j2").read_text(encoding="utf-8")
         for line in text.splitlines():
@@ -470,6 +491,41 @@ class CheckRunnerTests(CommandCase):
             "[[ -o pipefail ]] && echo 'pipefail включён'\n"
         )
         self.assertEqual(output, "PASS найдено\nFAIL не найдено\npipefail включён\n")
+
+    def test_audit_names_failures_of_a_badly_broken_server(self) -> None:
+        # На сильно неисправном сервере (например, после загрузки без открытого
+        # хранилища секретов) awg-health даёт десятки строк FAIL. head закрывал
+        # канал после пятой, awk получал SIGPIPE, и pipefail останавливал
+        # server-audit на первой проверке: ни отчёта, ни сообщения в Telegram.
+        rows = "".join(f"FAIL\tслужба номер {number} не работает, проверьте журнал\tподсказка\n"
+                       for number in range(6000))
+        health = self.dir / "awg-health"
+        health.write_text(
+            "#!/usr/bin/env bash\n"
+            f"cat >\"$KALIMERA_REPORT_RESULTS\" <<'EOF'\n{rows}EOF\n"
+            "exit 1\n",
+            encoding="utf-8",
+        )
+        health.chmod(0o755)
+        text = AUDIT.read_text(encoding="utf-8")
+        start = text.index("record_health() {")
+        function = text[start:text.index("\n}\n", start) + 3]
+        function = function.replace("{{ awg_health_script_path | quote }}", shlex.quote(str(health)))
+        function = function.replace("/run/", f"{self.run_dir}/")
+        self.assertNotIn("{{", function)
+        output = self.run_script(
+            "quiet=false\n"
+            "audit_passed() { echo \"PASS $1\"; }\n"
+            "audit_failed() { echo \"$1 $2\"; }\n"
+            + function
+            + "record_health\necho 'аудит продолжается'\n"
+        )
+        self.assertEqual(
+            output,
+            "FAIL строгая проверка роли сервера: "
+            + "; ".join(f"служба номер {n} не работает, проверьте журнал" for n in range(5))
+            + "\nаудит продолжается\n",
+        )
 
     def test_audit_runner_takes_the_result_of_the_last_command(self) -> None:
         output = self.run_script(

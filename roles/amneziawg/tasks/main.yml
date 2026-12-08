@@ -46,7 +46,11 @@
     group: root
     mode: "0644"
     force: true
+    timeout: 30
   register: amneziawg_ppa_key_download
+  retries: 3
+  delay: 10
+  until: amneziawg_ppa_key_download is succeeded
   when: >-
     amneziawg_ppa_key_existing.rc != 0 or
     ('fpr:::::::::' ~ amneziawg_ppa_fingerprint ~ ':') not in

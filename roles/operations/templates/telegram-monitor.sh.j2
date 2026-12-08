@@ -132,14 +132,15 @@ audit_output=''
 security_warning=''
 if ! audit_output="$({{ awg_server_audit_path | quote }} 2>&1)"; then
     current=failed
-    reason="$(printf '%s\n' "$audit_output" |
-        awk '/^FAIL / {print; count++} count == 8 {exit}' |
+    # awk читает отчёт целиком и сам ограничивает число строк. Прежний выход на
+    # восьмой строке FAIL закрывал канал, printf получал SIGPIPE, и при pipefail
+    # мониторинг завершался ошибкой без сообщения.
+    reason="$(awk '/^FAIL / && count++ < 8' <<<"$audit_output" |
         sed -E \
             -e 's/([0-9]{1,3}\.){3}[0-9]{1,3}/[IP]/g' \
             -e 's/[0-9]{6,20}:[A-Za-z0-9_-]{20,}/[BOT_TOKEN]/g')"
 else
-    security_warning="$(printf '%s\n' "$audit_output" |
-        awk '/^WARN root authorized_keys / {print; exit}')"
+    security_warning="$(awk '/^WARN root authorized_keys / && !seen++' <<<"$audit_output")"
     if [[ -n "$security_warning" ]]; then
         current=security
         reason="${security_warning}${newline}Проверьте fingerprint: ssh-key-audit status"
