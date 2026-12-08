@@ -32,8 +32,11 @@
       [ -n "$pid" ] || break
     done
     [ -n "$session" ] || exit 0
+    # awk дочитывает вывод ss до конца: при выходе на первом совпадении ss на
+    # нагруженном сервере (FRONT с трафиком CDN) получал SIGPIPE, и pipefail
+    # проваливал задачу, хотя адрес был найден.
     ss -Htnp state established \
-      | awk -v tag="pid=${session}," 'index($0, tag) { print $4; exit }' \
+      | awk -v tag="pid=${session}," '!found && index($0, tag) { print $4; found = 1 }' \
       | sed -E 's/:[0-9]+$//; s/^\[//; s/\]$//; s/^::ffff://'
   args:
     executable: /bin/bash

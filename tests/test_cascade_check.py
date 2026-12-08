@@ -19,6 +19,7 @@ import unittest
 from pathlib import Path
 
 import jinja2
+import yaml
 
 ROOT = Path(__file__).parents[1]
 REPORT = ROOT / "roles" / "cascade_check" / "templates" / "kalimera-report.sh.j2"
@@ -1260,6 +1261,33 @@ class CascadeRolePolicyTests(unittest.TestCase):
                 text = (ROOT / "playbooks" / name).read_text(encoding="utf-8")
                 self.assertNotIn("cascade_check_entry_source_ipv4", text)
                 self.assertNotIn("Проверка внешнего адреса ENTRY", text)
+
+    def test_report_source_survives_a_busy_server(self) -> None:
+        # Живой deploy 2026-12-08: на FRONT с трафиком CDN задача «Адрес ENTRY по
+        # TCP-соединению сессии деплоя» упала. awk выходил на первом совпадении,
+        # ss при большом выводе получал SIGPIPE, и pipefail проваливал задачу.
+        bash = shutil.which("bash")
+        if bash is None:
+            self.skipTest("нужен bash")
+        tasks = yaml.safe_load((ROOT / "roles" / "cascade_check" / "tasks" / "report_source.yml").read_text(
+            encoding="utf-8"))
+        script = next(task for task in tasks if task["name"] == "Адрес ENTRY по TCP-соединению сессии деплоя")[
+            "ansible.builtin.shell"]
+        pipeline = script[script.index("ss -Htnp"):]
+        with tempfile.TemporaryDirectory() as folder:
+            fake = Path(folder) / "ss"
+            # С фильтром «state established» ss не печатает столбец State: $4 - адрес собеседника.
+            fake.write_text(
+                "#!/bin/bash\n"
+                "echo '0 0 192.0.2.10:22 198.51.100.7:51234 users:((sshd-session,pid=4242,fd=4))'\n"
+                "for i in $(seq 1 200000); do echo \"0 0 192.0.2.10:443 203.0.113.9:$i users:((nginx,pid=9,fd=$i))\"; done\n",
+                encoding="utf-8")
+            fake.chmod(0o755)
+            result = subprocess.run(
+                [bash, "-c", "set -Eeuo pipefail\nsession=4242\n" + pipeline],
+                capture_output=True, text=True, env={**os.environ, "PATH": f"{folder}:{os.environ['PATH']}"},
+                check=False, timeout=120)
+        self.assertEqual((result.returncode, result.stdout.strip()), (0, "198.51.100.7"), result.stderr)
 
     def test_report_source_is_the_address_exit_and_front_see(self) -> None:
         source = (ROOT / "roles" / "cascade_check" / "tasks" / "report_source.yml").read_text(
