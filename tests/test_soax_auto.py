@@ -2717,10 +2717,12 @@ class RoleTests(unittest.TestCase):
         for line in ("ExecStart=/usr/local/sbin/kalimera-soax-auto tick", "Type=oneshot",
                      "RuntimeDirectory=kalimera-soax-auto", "StateDirectory=kalimera-soax-auto",
                      "RuntimeDirectoryPreserve=yes", "ProtectSystem=strict", "NoNewPrivileges=true",
-                     "CapabilityBoundingSet=", "After=kalimera-secrets-unlock.service",
-                     "Requires=kalimera-secrets-unlock.service",
+                     "CapabilityBoundingSet=",
                      "ConditionPathExists=/etc/kalimera-soax-auto/config.json"):
             self.assertIn(line + "\n", service)
+        # Ожидание открытия хранилища добавляет роль runtime_secrets: на чистом
+        # сервере модуля открытия при включении таймера ещё нет.
+        self.assertNotIn("Requires=", service)
         self.assertNotIn("ReadWritePaths=/run\n", service)
         self.assertNotIn("api-key", service)
         self.assertIn("OnUnitActiveSec=30s\n", timer)

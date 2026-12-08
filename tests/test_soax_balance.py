@@ -1563,13 +1563,13 @@ class StatusScreenTests(unittest.TestCase):
         original = server.run
         self.calls: list[list[str]] = []
 
-        def run(argv: list[str], timeout: int = 5):
+        def run(argv: list[str], timeout: float = 5, env: dict | None = None):
             if Path(argv[0]).name == "soax-auto":
                 self.calls.append(argv)
                 if report is None or argv[1:] != ["balance", "--report"]:
                     return subprocess.CompletedProcess(argv, 2, "", "")
                 return subprocess.CompletedProcess(argv, 0, report, "")
-            return original(argv, timeout)
+            return original(argv, timeout, env)
 
         server.namespace["run"] = run
         return server

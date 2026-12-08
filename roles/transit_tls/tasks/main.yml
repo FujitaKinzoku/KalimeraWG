@@ -78,6 +78,11 @@
     owner: root
     group: root
     mode: "0644"
+    timeout: 30
+  register: transit_tls_package_download
+  retries: 3
+  delay: 10
+  until: transit_tls_package_download is succeeded
   when: transit_tls_enabled | bool
 
 # allow_downgrade: версия всегда та, что закреплена в inventory, в том числе

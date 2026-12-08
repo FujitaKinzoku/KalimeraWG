@@ -1,0 +1,38 @@
+---
+# Отдельные плейбуки ENTRY и EXIT (подтверждение замены FRONT, ручной запуск) не
+# измеряют MTU, как site.yml. Без измеренного значения роли брали MTU из
+# inventory (межсерверный 1420, клиентский 1380) и перезапускали интерфейсы:
+# ENTRY расходился с EXIT, который работает на измеренном MTU, а awg-health
+# сверялся с тем же неверным источником и проходил. Здесь берётся результат
+# последнего согласования, сохранённый site.yml на этом же сервере. Если его
+# нет, MTU ещё ни разу не измерялся, и оба сервера работают на значениях
+# inventory - тогда ничего не меняется.
+- name: Чтение сохранённого результата согласования MTU
+  ansible.builtin.slurp:
+    src: "{{ awg_mtu_state_path | default('/var/lib/awg-iac/mtu.yml') }}"
+  register: awg_saved_mtu_file
+  failed_when: false
+  when:
+    - awg_adoption_mode == 'apply'
+    - awg_node_role | default('') in ['entry', 'exit']
+
+- name: Применение сохранённого MTU межсерверного канала
+  ansible.builtin.set_fact:
+    awg3_shared_effective_mtu: "{{ awg_saved_mtu.transit_mtu | int }}"
+  vars:
+    awg_saved_mtu: "{{ awg_saved_mtu_file.content | b64decode | from_yaml }}"
+  when:
+    - awg_saved_mtu_file.content is defined
+    - (awg_saved_mtu.transit_mtu | default(0) | int) > 0
+
+# Те же формулы, что в site.yml после измерения.
+- name: Согласование MTU клиентских интерфейсов с сохранённым MTU каскада
+  ansible.builtin.set_fact:
+    entry_awg0_mtu: "{{ [awg3_shared_effective_mtu | int, 1380] | min }}"
+    entry_awg_client_mtu: "{{ [awg3_shared_effective_mtu | int, 1380] | min }}"
+    entry_legacy_client_mtu: "{{ [awg3_shared_effective_mtu | int, 1280] | min }}"
+    entry_mobile_client_mtu: "{{ [awg3_shared_effective_mtu | int, 1380] | min }}"
+  when:
+    - awg_node_role | default('') == 'entry'
+    - awg_saved_mtu_file.content is defined
+    - awg3_shared_effective_mtu is defined

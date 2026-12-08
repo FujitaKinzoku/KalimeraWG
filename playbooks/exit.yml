@@ -11,6 +11,9 @@
     - name: Сбор сведений об EXIT сервере
       ansible.builtin.setup:
 
+    - name: MTU каскада по последнему согласованию
+      ansible.builtin.include_tasks: tasks/saved-mtu.yml
+
     - name: Проверка служб перед защищённой установкой
       ansible.builtin.service_facts:
       when: not (awg_enable_fail2ban | default(true) | bool)

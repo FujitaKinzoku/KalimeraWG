@@ -234,7 +234,10 @@
               /usr/bin/awg \
               /usr/bin/awg-quick \
               "{{ awg3_mobile_config_path }}" 2>&1 || true
-            lsmod | grep -q '^amneziawg' \
+            # awk дочитывает вывод lsmod до конца. grep -q закрывал канал на первом
+            # совпадении, lsmod получал SIGPIPE, и при pipefail загруженный модуль
+            # назывался отсутствующим.
+            lsmod | awk '$1 == "amneziawg" {found = 1} END {exit !found}' \
               && echo 'модуль amneziawg: загружен' \
               || echo 'модуль amneziawg: отсутствует'
           } 2>&1 | sed -E \

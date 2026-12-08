@@ -25,6 +25,7 @@ import json
 import os
 import shlex
 import shutil
+import signal
 import socket
 import struct
 import re
@@ -268,8 +269,18 @@ def closed_port() -> int:
 # --- Настройки и состояние во временном каталоге ---
 
 
+FAST_TIMINGS = {"PROBE_SPACING_LIVE": 0.0, "PROBE_SPACING_RULES": 0.0, "WATCH_PAUSE": 0.6, "STREAK_PAUSE": 0.3,
+                 "RETRY_PAUSE": 0.2}
+
+
 class Case(unittest.TestCase):
     def setUp(self) -> None:
+        # Паузы очереди проверок укорочены: решения те же, тесты быстрее.
+        # Тесты пауз задают свои значения.
+        for name, value in FAST_TIMINGS.items():
+            patcher = mock.patch.object(refusals, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
@@ -284,6 +295,9 @@ class Case(unittest.TestCase):
         self.cfg = self.config()
 
     def config(self, **extra: object) -> object:
+        return refusals.Config(self.config_document(**extra))
+
+    def config_document(self, **extra: object) -> dict:
         document = {
             "api": "127.0.0.1:9", "secret_path": str(self.root / "secret"),
             "singbox_config": str(self.root / "sing-box.json"), "outbound": "ru-socks",
@@ -299,7 +313,7 @@ class Case(unittest.TestCase):
             "secretctl": str(self.root / "secretctl"),
         }
         document.update(extra)
-        return refusals.Config(document)
+        return document
 
     def write_login(self, port: int, username: str = USERNAME, password: str = PASSWORD) -> None:
         outbound = {"type": "socks", "tag": "ru-socks", "server": "127.0.0.1", "server_port": port, "version": "5"}
@@ -1604,6 +1618,55 @@ class TemplateTests(unittest.TestCase):
                                check=True).stdout.strip()
         self.assertNotEqual(found, "ru-refused-direct")
 
+    def test_watchdog_sees_no_drift_and_keeps_se_domain_on_exit(self) -> None:
+        # Сторож брал состояние REALITY по первому правилу с rule_set, а это правило
+        # se-domain с выходом direct-exit. На исправной конфигурации он видел
+        # расхождение, переписывал все правила вместе с se-domain на ru-socks
+        # (в fail-open - на direct-entry) и перезапускал sing-box после каждого deploy.
+        script = WATCHDOG.read_text(encoding="utf-8")
+        start = script.index("        jq --arg outbound \"$reality_target_outbound\" '") + len(
+            "        jq --arg outbound \"$reality_target_outbound\" '")
+        rewrite = script[start:script.index("' \"$REALITY_CONFIG\" >\"$reality_tmp\"", start)]
+        current = script[script.index("reality_current_outbound=\"$(jq -r '") + len(
+            "reality_current_outbound=\"$(jq -r '"):script.index("' \"$REALITY_CONFIG\")\" || true")]
+        # То же правило, по которому судит awg-health: российские подсети.
+        self.assertIn('select((.rule_set? // []) | index("reality-ru-zone"))', current)
+        self.assertIn('and (.outbound == "ru-socks" or .outbound == "direct-entry")', rewrite)
+
+        def detector(config: dict) -> str:
+            if JQ is not None:
+                return subprocess.run([JQ, "-r", current], input=json.dumps(config), capture_output=True,
+                                      text=True, check=True).stdout.strip()
+            return next((rule.get("outbound", "") for rule in config["route"]["rules"]
+                         if "reality-ru-zone" in (rule.get("rule_set") or [])), "")
+
+        def rewritten(config: dict, outbound: str) -> dict:
+            if JQ is not None:
+                return json.loads(subprocess.run([JQ, "--arg", "outbound", outbound, rewrite],
+                                                 input=json.dumps(config), capture_output=True, text=True,
+                                                 check=True).stdout)
+            result = json.loads(json.dumps(config))
+            for rule in result["route"]["rules"]:
+                if ("reality-in" in (rule.get("inbound") or []) and (rule.get("rule_set") or rule.get("domain_suffix"))
+                        and rule.get("outbound") in ("ru-socks", "direct-entry")):
+                    rule["outbound"] = outbound
+            return result
+
+        se_rule = {"inbound": ["reality-in"], "rule_set": ["reality-se-domains"], "outbound": "direct-exit"}
+        for refusals in (False, True):
+            with self.subTest(refusals=refusals), tempfile.TemporaryDirectory() as directory:
+                config = render_config(entry_proxy_refusal_fallback_enabled=refusals, **reality(Path(directory)))
+                self.assertIn(se_rule, config["route"]["rules"])
+                self.assertEqual(detector(config), "ru-socks", "свежая конфигурация - без расхождения")
+                failopen = rewritten(config, "direct-entry")
+                self.assertIn(se_rule, failopen["route"]["rules"], "se-domain по-прежнему через EXIT")
+                self.assertEqual(detector(failopen), "direct-entry")
+                ru = [rule for rule in failopen["route"]["rules"]
+                      if rule.get("domain_suffix") == [".ru", ".xn--p1ai"] or
+                      rule.get("rule_set") in (["reality-ru-domains"], ["reality-ru-zone"])]
+                self.assertEqual({rule["outbound"] for rule in ru}, {"direct-entry"})
+                self.assertEqual(rewritten(failopen, "ru-socks"), config, "возврат даёт исходную конфигурацию")
+
     def test_real_sing_box_accepts_every_variant(self) -> None:
         binaries = sing_box_binaries()
         if not binaries:
@@ -1722,8 +1785,10 @@ class RoleTests(unittest.TestCase):
             self.assertIn(line + "\n", service)
         self.assertIn("After=network-online.target sing-box.service\n", service)
         # Без открытого хранилища служба не запускается: restore не прочитает
-        # пустой список вместо сохранённого.
-        self.assertIn("Requires=kalimera-secrets-unlock.service\nAfter=kalimera-secrets-unlock.service\n", service)
+        # пустой список вместо сохранённого. Зависимость добавляет роль
+        # runtime_secrets: на чистом сервере модуля открытия при запуске службы
+        # ещё нет, и Requires= в модуле отменял запуск (test_install_reliability).
+        self.assertNotIn("Requires=", service)
         self.assertNotIn("Requires=", self.render("kalimera-proxy-refusals.service.j2", runtime_secrets_enabled=False))
         self.assertNotIn("IPAddressDeny", service, "проверки идут к шлюзу SOAX и к сайтам")
         path = self.render("kalimera-proxy-refusals-persist.path.j2")
@@ -1794,8 +1859,34 @@ case "$1" in
     probe)
         shift
         [[ ! -e "$state/probe-fails" ]] || exit 3
+        # Долгая проверка: тест прерывает её сигналом.
+        if [[ -e "$state/probe-sleep" ]]; then
+            sleep "$(cat "$state/probe-sleep")"
+        fi
+        sites=false
+        skip=false
+        hosts=()
         for host in "$@"; do
-            [[ "$host" == --tsv ]] && continue
+            case "$host" in
+                --tsv|--progress) continue ;;
+                --sites) sites=true; continue ;;
+                --skip-checked) skip=true; continue ;;
+            esac
+            hosts+=("$host")
+            if [[ "$sites" == true && "$host" != www.* ]]; then
+                hosts+=("www.$host")
+            fi
+        done
+        for host in "${{hosts[@]}}"; do
+            site="${{host#www.}}"
+            if [[ "$skip" == true ]] && grep -Fxq -- "$site" "$state/recent" 2>/dev/null; then
+                printf '%s\\tskipped\\trecent\\tskipped\\tskipped\\tпроверен службой или командой 2 дн назад\\n' "$host"
+                continue
+            fi
+            if [[ "$skip" == true ]] && grep -Fxq -- "$site" "$state/listed" 2>/dev/null; then
+                printf '%s\\tskipped\\tlisted\\tskipped\\tskipped\\tуже в автоматическом списке\\n' "$host"
+                continue
+            fi
             line="$(awk -F'\\t' -v h="$host" '$1 == h {{print; exit}}' "$state/verdicts" 2>/dev/null || true)"
             if [[ -n "$line" ]]; then
                 printf '%s\\n' "$line"
@@ -1807,6 +1898,10 @@ case "$1" in
     entries) cat "$state/entries" 2>/dev/null || true ;;
     overlap) cat "$state/overlap" 2>/dev/null || true ;;
     learn)
+        # Долгая повторная проверка learn: тест прерывает её сигналом.
+        if [[ -e "$state/learn-sleep" ]]; then
+            sleep "$(cat "$state/learn-sleep")"
+        fi
         if [[ -e "$state/learn-refuse" ]]; then
             echo "$2 не записан в автоматический список: $(cat "$state/learn-refuse")."
             exit 1
@@ -1940,7 +2035,7 @@ class ProxyDomainProbeTests(ShellCase):
         self.assertIn("SOAX отказывает gosuslugi.ru", result.stderr)
         self.assertIn("proxy-domain add gosuslugi.ru --force", result.stderr)
         self.assertEqual(self.listed(), "")
-        self.assertEqual(self.calls(), ["probe --tsv gosuslugi.ru www.gosuslugi.ru"])
+        self.assertEqual(self.calls(), ["probe --tsv --sites --progress gosuslugi.ru"])
 
     def test_force_adds_and_records_the_entry(self) -> None:
         self.domain_admin()
@@ -1978,6 +2073,101 @@ class ProxyDomainProbeTests(ShellCase):
         self.assertEqual(self.run_command("ru-domain", "add", "rutube.ru").returncode, 0)
         self.assertEqual(len(self.calls()), before, "другие списки и флаги проверку не вызывают")
         self.assertEqual(self.run_command("ru-domain", "add", "x.ru", "--force").returncode, 2)
+
+    def restarts(self) -> int:
+        return len(self.shell.call_lines("systemctl restart dnsmasq"))
+
+    def test_several_domains_one_probe_one_restart(self) -> None:
+        self.domain_admin()
+        self.verdicts(REFUSED_GOV)
+        result = self.run_command("proxy-domain", "add", "a.ru", "gosuslugi.ru", "b.ru")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(self.calls(), ["probe --tsv --sites --progress a.ru gosuslugi.ru b.ru"])
+        self.assertEqual(self.listed(), "a.ru\nb.ru\n")
+        self.assertEqual(self.restarts(), 1)
+        self.assertIn("SOAX отказывает gosuslugi.ru", result.stderr)
+        self.assertIn("proxy-domain add gosuslugi.ru --force", result.stderr)
+        self.assertIn("a.ru добавлен в proxy-domain.\nb.ru добавлен в proxy-domain.\n"
+                      "Итог: добавлено 2, перенесено 0, уже были 0, пропущено (SOAX отказывает) 1.\n", result.stdout)
+        self.assertEqual(result.stdout.count("после нового DNS-запроса имени"), 1)
+
+    def test_several_domains_with_force_and_moves(self) -> None:
+        self.domain_admin()
+        self.verdicts(REFUSED_GOV)
+        self.assertEqual(self.run_command("ru-domain", "add", "b.ru").returncode, 0)
+        restarts = self.restarts()
+        result = self.run_command("proxy-domain", "add", "a.ru", "gosuslugi.ru", "B.ru.", "--force")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.listed(), "a.ru\nb.ru\ngosuslugi.ru\n")
+        self.assertEqual(self.restarts(), restarts + 1)
+        self.assertIn("b.ru перенесён из ru-domain в proxy-domain.", result.stdout)
+        self.assertIn("Итог: добавлено 2, перенесено 1, уже были 0, пропущено (SOAX отказывает) 0.", result.stdout)
+        self.assertIn("learn gosuslugi.ru --source proxy-domain --reason policy", self.calls())
+        self.assertEqual(self.run_command("ru-domain", "list").stdout, "")
+
+    def test_one_bad_domain_changes_nothing(self) -> None:
+        self.domain_admin()
+        result = self.run_command("proxy-domain", "add", "a.ru", "не домен", "b.ru")
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("Некорректный домен ASCII/IDNA: не домен; ни один домен не изменён", result.stderr)
+        listed = self.shell.policy / "proxy-domain"
+        self.assertEqual(listed.read_text(encoding="utf-8") if listed.exists() else "", "")
+        self.assertEqual(self.calls(), [])
+        self.assertEqual(self.restarts(), 0)
+
+    def test_several_removals_and_other_lists(self) -> None:
+        self.domain_admin()
+        self.assertEqual(self.run_command("ru-domain", "add", "x.ru", "y.ru").returncode, 0)
+        self.assertEqual(self.calls(), [], "ru-domain через SOAX не проверяется")
+        self.assertEqual(self.restarts(), 1)
+        result = self.run_command("ru-domain", "del", "x.ru", "y.ru", "z.ru")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.restarts(), 2)
+        self.assertEqual(result.stdout, "x.ru удалён из ru-domain.\ny.ru удалён из ru-domain.\nz.ru не найден в "
+                                        "ru-domain.\nИтог: удалено 2, не найдено 1.\n")
+
+    def test_ctrl_c_during_the_probe_leaves_the_list(self) -> None:
+        self.domain_admin()
+        (self.dir / "probe-sleep").write_text("10", encoding="utf-8")
+        env = {**os.environ, "PATH": f"{self.shell.fakebin}{os.pathsep}{os.environ['PATH']}"}
+        process = subprocess.Popen([self.shell.bash, str(self.shell.dir / "proxy-domain"), "add", "a.ru", "b.ru"],
+                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
+                                   start_new_session=True)
+        time.sleep(1.0)
+        os.killpg(process.pid, signal.SIGINT)
+        out, err = process.communicate(timeout=10)
+        self.assertEqual(process.returncode, 130, out + err)
+        self.assertIn("Прервано: proxy-domain не изменён.", err)
+        self.assertEqual(self.listed(), "")
+        self.assertEqual(self.restarts(), 0)
+
+    def test_ctrl_c_during_learn_after_force_stops_it(self) -> None:
+        # Списки уже применены: Ctrl+C прерывает только повторную проверку learn
+        # (раньше она шла с игнорируемым SIGINT, и нажатие ничего не делало).
+        self.domain_admin()
+        self.verdicts(REFUSED_GOV)
+        (self.dir / "learn-sleep").write_text("20", encoding="utf-8")
+        env = {**os.environ, "PATH": f"{self.shell.fakebin}{os.pathsep}{os.environ['PATH']}"}
+        process = subprocess.Popen([self.shell.bash, str(self.shell.dir / "proxy-domain"), "add", "gosuslugi.ru",
+                                    "a.ru", "--force"],
+                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
+                                   start_new_session=True)
+        self.addCleanup(lambda: process.poll() is not None or os.killpg(process.pid, signal.SIGKILL))
+        deadline = time.monotonic() + 15
+        while not any(call.startswith("learn ") for call in self.calls()):
+            self.assertLess(time.monotonic(), deadline, "learn не запустился")
+            self.assertIsNone(process.poll(), "команда завершилась раньше learn")
+            time.sleep(0.05)
+        time.sleep(0.3)
+        started = time.monotonic()
+        os.killpg(process.pid, signal.SIGINT)
+        out, err = process.communicate(timeout=10)
+        self.assertLess(time.monotonic() - started, 5, "Ctrl+C во время learn должен прерывать его сразу")
+        self.assertEqual(process.returncode, 130, out + err)
+        self.assertIn("Прервано: proxy-domain изменён; запись отказов SOAX прервана.", err)
+        self.assertNotIn("записан в автоматический список", out)
+        self.assertEqual(self.listed(), "a.ru\ngosuslugi.ru\n")
+        self.assertEqual(self.restarts(), 1)
 
 
 class ProxyTrackersProbeTests(ShellCase):
@@ -2041,9 +2231,12 @@ class ProxyTrackersProbeTests(ShellCase):
         self.assertIn("  пропущен ozon.ru: через прокси соединение принимается, но сайт не отвечает; напрямую с "
                       "ENTRY отвечает. Проверить снова: proxy-trackers check", result.stdout)
         self.assertRegex(result.stdout, r"уже были там 1, пропущено 2\.")
-        probe = next(call for call in self.calls() if call.startswith("probe"))
-        self.assertIn("gosuslugi.ru www.gosuslugi.ru", probe)
-        self.assertIn("2ip.io www.2ip.io", probe, "уже стоящие в proxy-domain тоже проверяются")
+        probes = [call for call in self.calls() if call.startswith("probe")]
+        self.assertEqual(len(probes), 2)
+        self.assertTrue(probes[0].startswith("probe --tsv --sites --progress "), probes[0])
+        self.assertIn(" gosuslugi.ru ", probes[0] + " ")
+        # Уже стоящие в proxy-domain тоже проверяются, кроме проверенных за неделю.
+        self.assertEqual(probes[1], "probe --tsv --sites --progress --skip-checked 2ip.io")
 
     def test_already_listed_refused_domain_is_recorded(self) -> None:
         self.verdicts(REFUSED_GOV)
@@ -2104,6 +2297,88 @@ class ProxyTrackersProbeTests(ShellCase):
         row = next(line for line in result.stdout.splitlines() if line.startswith("gosuslugi.ru "))
         self.assertIn("proxy-domain · SOAX отказывает: напрямую с ENTRY", row)
         self.assertIn("SOAX отказывает доменам: 1.", result.stdout)
+
+    def both(self, domain: str, *fields: str) -> tuple[tuple[str, ...], tuple[str, ...]]:
+        return (domain, *fields), ("www." + domain, *fields)
+
+    def test_check_summary_separates_refusal_no_answer_and_unchecked(self) -> None:
+        # Живой случай 2026-12-08: все неудачи печатались одним «SOAX не ответил на проверку».
+        stopped = "RU-прокси выключен (fail-open сторожа): проверка остановлена"
+        self.verdicts(REFUSED_GOV, ("www.ozon.ru", "refused", "silent", "silent", "ok", "нет ответа"),
+                      *self.both("max.ru", "unknown", "no-answer", "-", "-", "шлюз SOAX не ответил вовремя"),
+                      *self.both("mc.yandex.ru", "unknown", "stopped", "-", "-", stopped),
+                      *self.both("2ip.io", "down", "-", "silent", "silent", "сайт не отвечает"))
+        result = self.run_script("check")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        rows = {line.split()[0]: line for line in result.stdout.splitlines() if line and line.split()[0] in
+                ("gosuslugi.ru", "ozon.ru", "max.ru", "mc.yandex.ru", "2ip.io")}
+        self.assertIn("SOAX запрещает правилами", rows["gosuslugi.ru"])
+        self.assertIn("нет ответа через прокси", rows["ozon.ru"])
+        self.assertIn("SOAX не ответил", rows["max.ru"])
+        self.assertIn("не проверено", rows["mc.yandex.ru"])
+        self.assertIn("сайт не отвечает", rows["2ip.io"])
+        self.assertIn("Итог проверки: работает через SOAX 0; SOAX отказывает 2 (правилами 1, нет ответа 1); SOAX не "
+                      "ответил 1; не проверено 1; сайт не отвечает 1; имя не разрешается 0.", result.stdout)
+        self.assertIn("SOAX не ответил на проверку доменов: 1 (после повтора). Повторите позже: proxy-trackers check",
+                      result.stdout)
+        self.assertIn(f"Не проверено: 1 ({stopped}). Повторите позже: proxy-trackers check", result.stdout)
+        self.assertEqual([call for call in self.calls() if call.startswith("probe")],
+                         ["probe --tsv --sites --progress 2ip.io mc.yandex.ru max.ru gosuslugi.ru ozon.ru"])
+
+    def test_apply_does_not_probe_again_what_was_checked_or_listed(self) -> None:
+        (self.lists / "proxy-domain").write_text("2ip.io\nozon.ru\n", encoding="utf-8")
+        (self.dir / "recent").write_text("2ip.io\n", encoding="utf-8")
+        (self.dir / "listed").write_text("ozon.ru\n", encoding="utf-8")
+        self.verdicts(*self.both("max.ru", "unknown", "no-answer", "-", "-", "шлюз SOAX не ответил вовремя"))
+        result = self.run_script("apply")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("  ozon.ru: уже в proxy-domain, SOAX отказывает: уже идёт напрямую (ru-proxy refused)",
+                      result.stdout)
+        self.assertFalse([call for call in self.calls() if call.startswith("learn")])
+        self.assertIn("Итог проверки: работает через SOAX 2; SOAX отказывает 0 (правилами 0, нет ответа 0); SOAX не "
+                      "ответил 1; не проверено 0; сайт не отвечает 0; имя не разрешается 0; не проверялись снова "
+                      "(проверены за неделю или уже в автоматическом списке) 2.", result.stdout)
+        self.assertIn("  SOAX не ответил на проверку доменов: 1 (после повтора); если SOAX откажет, сайт сам пойдёт "
+                      "напрямую (ru-proxy refused)", result.stdout)
+        self.assertIn("max.ru", self.proxied(), "без ответа домен переносится, как раньше")
+
+    def start(self, *arguments: str) -> subprocess.Popen:
+        return subprocess.Popen([BASH, str(self.script()), *arguments], stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, text=True, start_new_session=True,
+                                env={**os.environ, "LC_ALL": "C.UTF-8"})
+
+    def test_ctrl_c_during_the_probe_changes_nothing(self) -> None:
+        (self.dir / "probe-sleep").write_text("10", encoding="utf-8")
+        process = self.start("apply")
+        time.sleep(1.0)
+        os.killpg(process.pid, signal.SIGINT)
+        out, err = process.communicate(timeout=10)
+        self.assertEqual(process.returncode, 130, out + err)
+        self.assertIn("Прервано: списки не изменены.", err)
+        self.assertEqual(self.proxied(), [])
+        self.assertFalse([call for call in self.calls() if call.startswith("proxy-domain")])
+
+    def test_ctrl_c_during_the_write_does_not_interrupt_it(self) -> None:
+        self.fake.write_text(
+            "#!/usr/bin/env bash\n"
+            f"dir={shlex.quote(str(self.lists))}\n"
+            f"log={shlex.quote(str(self.dir / 'refusals.log'))}\n"
+            "printf 'proxy-domain %s\\n' \"$*\" >>\"$log\"\n"
+            "case \"$1\" in\n"
+            "  add) printf '%s\\n' \"$2\" >>\"$dir/proxy-domain\" ;;\n"
+            "  sync) sleep 1.5; printf 'sync-done\\n' >>\"$log\" ;;\n"
+            "esac\n",
+            encoding="utf-8",
+        )
+        process = self.start("apply", "--no-check")
+        deadline = time.monotonic() + 10
+        while "proxy-domain sync" not in self.calls() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        os.killpg(process.pid, signal.SIGINT)
+        out, err = process.communicate(timeout=10)
+        self.assertEqual(process.returncode, 0, out + err)
+        self.assertIn("sync-done", self.calls(), "применение доведено до конца")
+        self.assertIn("mc.yandex.ru", self.proxied())
 
 
 # --- Содержимое списка трекеров ---

@@ -68,6 +68,16 @@ case "$action" in
     *) usage >&2; exit 2 ;;
 esac
 
+# Ctrl+C до записи списков останавливает команду сразу: проверка через SOAX
+# прерывается, списки не меняются. Запись (несколько секунд) не прерывается,
+# см. ниже.
+on_interrupt() {
+    trap - INT
+    echo 'Прервано: списки не изменены.' >&2
+    exit 130
+}
+trap on_interrupt INT
+
 # Список читается целиком до любых изменений. Ошибка в файле (неизвестная группа,
 # домен с недопустимыми знаками, повтор) останавливает команду: применять часть
 # испорченного списка нельзя.
@@ -180,27 +190,35 @@ specific_entries() {
 # --- Проверка через SOAX (docs/proxy-refusals.md) ---
 # SOAX по своим правилам отказывает части назначений (финансы, государственные
 # зоны и другие категории). Домен, которому он отказывает, переносить в
-# proxy-domain нельзя: через прокси сайт не откроется. Проверка идёт через тот
-# же вход в SOAX, что у sing-box: сам домен и www., по имени и по адресу с TLS.
+# proxy-domain нельзя: через прокси сайт не откроется. Проверяются сам домен и
+# www., по имени и по адресу с TLS. Программа проверки сама не нагружает узел
+# клиентов: вопросы о правилах SOAX идут отдельным входом без сессии, общая
+# очередь пускает не больше двух проверок сразу (входом клиентов - одну, с
+# паузой), а пока сторож RU-прокси видит сбои, проверки ждут. Ход «проверено N
+# из M» она пишет в терминал сама; Ctrl+C прерывает проверку сразу.
 declare -A probe_verdict=() probe_reason=() probe_direct=() probe_why=()
 probe_failure=''
+probe_stop=''
 
 probe_available() {
     [[ -n "$REFUSALS" && -x "$REFUSALS" ]]
 }
 
 probe_domains() {
-    # Проверить домены (и их www.); результат - в массивах probe_*.
-    local -a hosts=()
-    local domain output host verdict reason _proxy direct why rc=0
-    for domain in "$@"; do
-        hosts+=("$domain")
-        if [[ "$domain" != www.* ]] && (( ${#domain} <= 249 )); then
-            hosts+=("www.$domain")
-        fi
-    done
-    (( ${#hosts[@]} > 0 )) || return 0
-    output="$("$REFUSALS" probe --tsv "${hosts[@]}" 2>/dev/null)" || rc=$?
+    # Проверить домены (сам домен и www. добавляет программа); результат - в
+    # массивах probe_*. Первый аргумент --skip-checked: домены из
+    # автоматического списка и проверенные за неделю не проверяются.
+    local -a flags=(--tsv --sites --progress)
+    local output host verdict reason _proxy direct why rc=0
+    if [[ "${1:-}" == --skip-checked ]]; then
+        flags+=(--skip-checked)
+        shift
+    fi
+    (( $# > 0 )) || return 0
+    output="$("$REFUSALS" probe "${flags[@]}" "$@")" || rc=$?
+    if (( rc >= 128 )); then
+        on_interrupt
+    fi
     if (( rc != 0 )); then
         if (( rc == 3 )); then
             probe_failure='настройки входа sing-box в SOAX не читаются'
@@ -215,14 +233,18 @@ probe_domains() {
         probe_reason[$host]="$reason"
         probe_direct[$host]="$direct"
         probe_why[$host]="$why"
+        if [[ "$verdict" == unknown && "$reason" =~ ^(stopped|login)$ && -z "$probe_stop" ]]; then
+            probe_stop="$why"
+        fi
     done <<<"$output"
 }
 
 site_verdict() {
     # Итог по домену и его www.: отказ одного - отказ сайта. Печатает
-    # «вердикт<TAB>причина<TAB>напрямую<TAB>пояснение».
+    # «вердикт<TAB>причина<TAB>напрямую<TAB>пояснение». У unknown причина -
+    # no-answer (SOAX не ответил), stopped, login или error (не проверено).
     local domain="$1" host verdict
-    for verdict in refused ok down unknown no-address; do
+    for verdict in refused ok down unknown no-address skipped; do
         for host in "$domain" "www.$domain"; do
             if [[ "${probe_verdict[$host]:-}" == "$verdict" ]]; then
                 printf '%s\t%s\t%s\t%s' "$verdict" "${probe_reason[$host]:--}" "${probe_direct[$host]:--}" "${probe_why[$host]:--}"
@@ -231,6 +253,50 @@ site_verdict() {
         done
     done
     printf 'unknown\t-\t-\t%s' "${probe_failure:-проверка не выполнена}"
+}
+
+# Счёт по сайтам для итоговой строки.
+ok_total=0
+refused_total=0
+policy_total=0
+silent_total=0
+noanswer_total=0
+unchecked_total=0
+down_total=0
+noaddr_total=0
+skipped_total=0
+
+count_verdict() {
+    # $1 - вердикт, $2 - причина.
+    case "$1" in
+        refused)
+            refused_total=$((refused_total + 1))
+            if [[ "$2" == silent ]]; then silent_total=$((silent_total + 1)); else policy_total=$((policy_total + 1)); fi
+            ;;
+        ok) ok_total=$((ok_total + 1)) ;;
+        down) down_total=$((down_total + 1)) ;;
+        no-address) noaddr_total=$((noaddr_total + 1)) ;;
+        skipped) skipped_total=$((skipped_total + 1)) ;;
+        *)
+            if [[ "$2" == no-answer ]]; then
+                noanswer_total=$((noanswer_total + 1))
+            else
+                unchecked_total=$((unchecked_total + 1))
+            fi
+            ;;
+    esac
+}
+
+summary_line() {
+    local line="Итог проверки: работает через SOAX $ok_total; SOAX отказывает $refused_total (правилами $policy_total, нет ответа $silent_total); SOAX не ответил $noanswer_total; не проверено $unchecked_total; сайт не отвечает $down_total; имя не разрешается $noaddr_total"
+    if (( skipped_total > 0 )); then
+        line+="; не проверялись снова (проверены за неделю или уже в автоматическом списке) $skipped_total"
+    fi
+    printf '%s.\n' "$line"
+}
+
+unchecked_reason() {
+    printf '%s' "${probe_failure:-${probe_stop:-проверка не выполнена}}"
 }
 
 refusal_text() {
@@ -362,20 +428,21 @@ if [[ "$action" == check ]]; then
     done
     # Заголовки выравниваются вручную: printf считает ширину в байтах.
     printf '%s%*s  %s%*s  %s%*s  %s\n' 'ДОМЕН' $((width - 5)) '' 'ГРУППА' 3 '' 'ЧЕРЕЗ SOAX' 14 '' 'НАПРЯМУЮ'
-    refused_total=0
-    unknown_total=0
     for index in "${!selected_domains[@]}"; do
         domain="${selected_domains[$index]}"
         IFS=$'\t' read -r verdict reason direct why <<<"$(site_verdict "$domain")"
+        count_verdict "$verdict" "$reason"
         case "$verdict" in
             refused)
-                refused_total=$((refused_total + 1))
                 if [[ "$reason" == silent ]]; then shown='нет ответа через прокси'; else shown='SOAX запрещает правилами'; fi
                 ;;
             ok) shown='работает' ;;
             down) shown='сайт не отвечает' ;;
             no-address) shown='имя не разрешается' ;;
-            *) unknown_total=$((unknown_total + 1)); shown='не проверено' ;;
+            skipped) shown='проверен недавно' ;;
+            *)
+                if [[ "$reason" == no-answer ]]; then shown='SOAX не ответил'; else shown='не проверено'; fi
+                ;;
         esac
         case "$direct" in
             ok) direct_shown='отвечает' ;;
@@ -386,11 +453,15 @@ if [[ "$action" == check ]]; then
         printf "%-${width}s  %-9s  %s%*s  %s\n" "$domain" "${selected_groups[$index]}" "$shown" $((24 - ${#shown})) '' "$direct_shown"
     done
     echo
+    summary_line
     if (( refused_total > 0 )); then
         echo "SOAX отказывает доменам: $refused_total. proxy-trackers apply их не переносит; если такой домен уже идёт через прокси, служба обхода отказов ведёт его напрямую с ENTRY (ru-proxy refused)."
     fi
-    if (( unknown_total > 0 )); then
-        echo "Не проверено: $unknown_total (${probe_failure:-SOAX не ответил на проверку}). Повторите позже: proxy-trackers check"
+    if (( noanswer_total > 0 )); then
+        echo "SOAX не ответил на проверку доменов: $noanswer_total (после повтора). Повторите позже: proxy-trackers check"
+    fi
+    if (( unchecked_total > 0 )); then
+        echo "Не проверено: $unchecked_total ($(unchecked_reason)). Повторите позже: proxy-trackers check"
     fi
     # Общие адреса с объёмными службами: клиенты AmneziaWG идут через прокси по
     # адресу, и вместе с доменом через платный прокси пошёл бы их трафик.
@@ -535,17 +606,25 @@ learn_names=()
 learn_reasons=()
 learn_listed=()
 unchecked=0
+noanswer=0
+probed=false
 if [[ "$action" == apply && "$no_check" == false ]] && probe_available; then
-    probe_list=("${changes[@]}" "${already[@]}")
-    if (( ${#probe_list[@]} > 0 )); then
-        echo "Проверка через SOAX: доменов ${#probe_list[@]}, сам домен и www."
-        probe_domains "${probe_list[@]}"
+    probe_total=$(( ${#changes[@]} + ${#already[@]} ))
+    if (( probe_total > 0 )); then
+        # Уже стоящие в proxy-domain домены, которые служба или прежняя команда
+        # проверила за неделю (или которые уже в автоматическом списке), не
+        # проверяются снова: повторный apply почти ничего не проверяет.
+        echo "Проверка через SOAX: доменов $probe_total, сам домен и www."
+        probe_domains "${changes[@]}"
+        probe_domains --skip-checked "${already[@]}"
+        probed=true
     fi
     kept_changes=()
     kept_notes=()
     for index in "${!changes[@]}"; do
         domain="${changes[$index]}"
         IFS=$'\t' read -r verdict reason _direct _why <<<"$(site_verdict "$domain")"
+        count_verdict "$verdict" "$reason"
         if [[ "$verdict" == refused ]]; then
             skipped+=("$domain: $(refusal_text "$reason"). Проверить снова: proxy-trackers check")
             if [[ "${change_notes[$index]}" == *'уже шёл через прокси'* ]]; then
@@ -555,7 +634,11 @@ if [[ "$action" == apply && "$no_check" == false ]] && probe_available; then
             fi
             continue
         fi
-        [[ "$verdict" == unknown ]] && unchecked=$((unchecked + 1))
+        if [[ "$verdict" == unknown && "$reason" == no-answer ]]; then
+            noanswer=$((noanswer + 1))
+        elif [[ "$verdict" == unknown ]]; then
+            unchecked=$((unchecked + 1))
+        fi
         kept_changes+=("$domain")
         kept_notes+=("${change_notes[$index]}")
     done
@@ -563,6 +646,10 @@ if [[ "$action" == apply && "$no_check" == false ]] && probe_available; then
     change_notes=("${kept_notes[@]}")
     for domain in "${already[@]}"; do
         IFS=$'\t' read -r verdict reason _direct _why <<<"$(site_verdict "$domain")"
+        count_verdict "$verdict" "$reason"
+        if [[ "$verdict" == skipped && "$reason" == listed ]]; then
+            refused_notes+=("$domain: уже в proxy-domain, SOAX отказывает: уже идёт напрямую (ru-proxy refused)")
+        fi
         if [[ "$verdict" == refused ]]; then
             if [[ "$dry_run" == true ]]; then
                 refused_notes+=("$domain: уже в proxy-domain, но SOAX отказывает: apply проверит его ещё раз и запишет в автоматический список обхода (ru-proxy refused)")
@@ -576,11 +663,23 @@ if [[ "$action" == apply && "$no_check" == false ]] && probe_available; then
     done
 fi
 
+if [[ "$probed" == true ]]; then
+    summary_line
+fi
 if [[ "$dry_run" == true ]]; then
     echo 'Пробный запуск: списки не изменены.'
 fi
 failed=''
 done_count=0
+# Запись списков не прерывается: она идёт секунды, а прерванная на середине
+# оставила бы часть доменов перенесённой без применения. SIG_IGN наследуют и
+# команды proxy-domain.
+if [[ "$dry_run" == false ]] && (( ${#changes[@]} > 0 )); then
+    trap '' INT
+    if [[ -t 0 ]]; then
+        echo 'Изменения применяются, прервать нельзя: несколько секунд.'
+    fi
+fi
 for index in "${!changes[@]}"; do
     domain="${changes[$index]}"
     if [[ "$dry_run" == false ]]; then
@@ -604,6 +703,14 @@ sync_failed=false
 if [[ "$dry_run" == false ]] && (( done_count > 0 )); then
     "$PROXY_DOMAIN" sync || sync_failed=true
 fi
+on_interrupt_after() {
+    trap - INT
+    echo 'Списки применены; запись отказов SOAX прервана.' >&2
+    exit 130
+}
+if [[ "$dry_run" == false ]]; then
+    trap on_interrupt_after INT
+fi
 
 for line in "${skipped[@]}"; do
     printf '  пропущен %s\n' "$line"
@@ -624,8 +731,11 @@ if [[ "$dry_run" == false ]]; then
         fi
     done
 fi
+if (( noanswer > 0 )); then
+    echo "  SOAX не ответил на проверку доменов: $noanswer (после повтора); если SOAX откажет, сайт сам пойдёт напрямую (ru-proxy refused)"
+fi
 if (( unchecked > 0 )); then
-    echo "  проверить через прокси не удалось для доменов: $unchecked (${probe_failure:-SOAX не ответил на проверку}); если SOAX откажет, сайт сам пойдёт напрямую (ru-proxy refused)"
+    echo "  проверить через прокси не удалось для доменов: $unchecked ($(unchecked_reason)); если SOAX откажет, сайт сам пойдёт напрямую (ru-proxy refused)"
 fi
 
 if [[ "$dry_run" == true ]]; then

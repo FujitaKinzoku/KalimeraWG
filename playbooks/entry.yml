@@ -7,6 +7,9 @@
     - name: Сбор сведений об ENTRY сервере
       ansible.builtin.setup:
 
+    - name: MTU каскада по последнему согласованию
+      ansible.builtin.include_tasks: tasks/saved-mtu.yml
+
     - name: Проверка служб перед защищённой установкой
       ansible.builtin.service_facts:
       when: not (awg_enable_fail2ban | default(true) | bool)
@@ -51,6 +54,8 @@
     - role: entry_dns
       when: awg_adoption_mode == 'apply'
     - role: operations
+      when: awg_adoption_mode == 'apply'
+    - role: front_backend
       when: awg_adoption_mode == 'apply'
     - role: entry_watchdog
       when: awg_adoption_mode == 'apply'

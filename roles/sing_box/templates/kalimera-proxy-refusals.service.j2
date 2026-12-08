@@ -2,13 +2,11 @@
 Description=KalimeraWG: сайты, которым RU-прокси отказывает, идут напрямую с ENTRY
 After=network-online.target {{ sing_box_service_name }}
 Wants=network-online.target
-{% if runtime_secrets_enabled | default(false) | bool %}
 # Сохранённый список лежит в защищённом хранилище (/etc/awg): до его открытия
 # служба не запускается. Иначе restore прочитал бы пустой список, а первая же
-# новая запись заменила бы им сохранённую копию.
-Requires={{ runtime_secrets_service_name | default('kalimera-secrets-unlock.service') }}
-After={{ runtime_secrets_service_name | default('kalimera-secrets-unlock.service') }}
-{% endif %}
+# новая запись заменила бы им сохранённую копию. Зависимость от открытия
+# хранилища добавляет роль runtime_secrets (90-kalimerawg-runtime-secrets.conf):
+# на чистом сервере модуля открытия при запуске этой службы ещё нет.
 ConditionPathExists={{ entry_proxy_refusals_config_dir }}/config.json
 
 [Service]

@@ -158,16 +158,21 @@ readonly REALITY_SERVICE={{ sing_box_service_name | quote }}
 if [[ -f "$REALITY_CONFIG" ]] && jq -e '.inbounds[] | select(.tag == "reality-in")' "$REALITY_CONFIG" >/dev/null 2>&1; then
     reality_target_outbound=ru-socks
     [[ -e "$DISABLED_FLAG" ]] && reality_target_outbound=direct-entry
+    # Состояние читается по правилу российских подсетей, как в awg-health. Выше
+    # него стоит правило se-domain с выходом direct-exit: по позиции сторож брал
+    # его, видел расхождение на исправной конфигурации и переписывал все правила,
+    # отправляя список «всегда через EXIT» в SOAX или напрямую с ENTRY.
     reality_current_outbound="$(jq -r '
-        [.route.rules[] | select(
-            (.inbound? // []) as $in | ($in | index("reality-in")) and (.rule_set? or .domain_suffix?)
-        )][0].outbound // empty
+        [.route.rules[] | select((.rule_set? // []) | index("reality-ru-zone"))][0].outbound // empty
     ' "$REALITY_CONFIG")" || true
     if [[ -n "$reality_current_outbound" && "$reality_current_outbound" != "$reality_target_outbound" ]]; then
         reality_tmp="$(mktemp /run/sing-box-reality-failover.XXXXXX)"
+        # Меняется только российская ветка: правила с выходом ru-socks или
+        # direct-entry. se-domain (direct-exit) и обход отказов SOAX не трогаются.
         jq --arg outbound "$reality_target_outbound" '
             .route.rules |= map(
                 if ((.inbound? // []) | index("reality-in")) and (.rule_set? or .domain_suffix?)
+                    and (.outbound == "ru-socks" or .outbound == "direct-entry")
                 then .outbound = $outbound
                 else . end
             )

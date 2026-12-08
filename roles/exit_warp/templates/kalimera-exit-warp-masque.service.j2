@@ -4,11 +4,8 @@ Description=KalimeraWG: туннель WARP по протоколу MASQUE
 # этому серверу не отвечает. При запуске сервера она не включается.
 After=network-online.target
 Wants=network-online.target
-{% if runtime_secrets_enabled | default(false) | bool %}
-# Настройки usque с ключом устройства лежат в защищённом хранилище.
-Requires={{ runtime_secrets_service_name | default('kalimera-secrets-unlock.service') }}
-After={{ runtime_secrets_service_name | default('kalimera-secrets-unlock.service') }}
-{% endif %}
+# Настройки usque с ключом устройства лежат в защищённом хранилище. Зависимость
+# от его открытия добавляет роль runtime_secrets (90-kalimerawg-runtime-secrets.conf).
 ConditionPathExists={{ exit_warp_masque_config_path }}
 # Перезапуск после сбоя ничем не ограничен: решение оставить MASQUE принимает сторож.
 StartLimitIntervalSec=0

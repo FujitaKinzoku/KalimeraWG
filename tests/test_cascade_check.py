@@ -19,6 +19,7 @@ import unittest
 from pathlib import Path
 
 import jinja2
+import yaml
 
 ROOT = Path(__file__).parents[1]
 REPORT = ROOT / "roles" / "cascade_check" / "templates" / "kalimera-report.sh.j2"
@@ -1106,7 +1107,64 @@ class KalimeraReportTests(unittest.TestCase):
         start = text.index("check_minor 'прослушивание российского DoH' dns_resolves_a ")
         block = text[text.rindex("{% if", 0, start):text.index("{% endif %}", start)]
         self.assertIn("(entry_ru_proxy_scope | default('all')) == 'selected'", block)
-        self.assertIn("{% else %}\n    check 'прослушивание российского DoH' dns_resolves_a ", block)
+        self.assertIn("{% else %}\n    check 'прослушивание российского DoH' unless_ru_proxy_failopen dns_resolves_a ",
+                      block)
+
+    def proxy_dns_checks(self, scope: str, strict: bool, failopen: bool = False) -> str:
+        """Блок проверки DoH из awg-health с подставными dig и ss: SOAX отказывает адресу DoH."""
+        bash = shutil.which("bash")
+        if bash is None or os.name == "nt":
+            self.skipTest("нужен bash на Linux")
+        text = AWG_HEALTH.read_text(encoding="utf-8")
+        start = text.index("check_minor 'прослушивание российского DoH' dns_resolves_a ")
+        block = text[text.rindex("{% if", 0, start):text.index("{% endif %}", start) + len("{% endif %}")]
+
+        def function(name: str) -> str:
+            begin = text.index(f"{name}() {{")
+            return text[begin:text.index("\n}\n", begin) + 3]
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            flag = root / "proxy.disabled"
+            if failopen:
+                flag.write_text("", encoding="utf-8")
+            env = jinja2.Environment(undefined=jinja2.StrictUndefined)  # noqa: S701
+            env.filters["quote"] = lambda value: shlex.quote(str(value))
+            fragment = env.from_string(function("unless_ru_proxy_failopen") + block).render(
+                entry_ru_proxy_scope=scope, entry_dns_ru_port=5354, entry_ru_proxy_disabled_flag=str(flag))
+            for name, body in (("dig", "exit 0\n"),  # SERVFAIL: SOAX отказал адресу DoH
+                               ("ss", "echo 'UNCONN 0 0 127.0.0.1:5354 0.0.0.0:*'\n")):
+                tool = root / name
+                tool.write_text("#!/usr/bin/env bash\n" + body, encoding="utf-8")
+                tool.chmod(0o755)
+            script = ("set -Eeuo pipefail\n"
+                      f"strict={'true' if strict else 'false'}\n"
+                      "check() { if \"${@:2}\" >/dev/null 2>&1; then echo \"OK $1\"; else echo \"FAIL $1\"; fi; }\n"
+                      "check_minor() { if \"${@:2}\" >/dev/null 2>&1; then echo \"OK $1\"; else echo \"WARN $1\"; fi; }\n"
+                      "sleep() { :; }\n"
+                      + function("dns_resolves_a")
+                      + (function("udp_port_listening") if "udp_port_listening() {" in text else "")
+                      + fragment + "\n")
+            result = subprocess.run([bash, "-c", script], capture_output=True, text=True, check=False, timeout=60,
+                                    env={**os.environ, "PATH": f"{root}:{os.environ['PATH']}"})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return result.stdout
+
+    def test_strict_health_does_not_depend_on_soax_answering_doh_in_selected_scope(self) -> None:
+        # Клиенты в области selected порт RU DoH не используют, а сторож судит о
+        # SOAX по проверочным адресам. Отказ SOAX адресу DoH при исправных
+        # проверочных давал WARN, строгая проверка возвращала 3, и deploy
+        # останавливался на шаге «проверка каскада» на рабочем каскаде.
+        self.assertEqual(self.proxy_dns_checks("selected", strict=True),
+                         "OK sing-box принимает запросы российского DoH\n")
+        # Без --strict ответ через прокси по-прежнему виден как замечание.
+        self.assertEqual(self.proxy_dns_checks("selected", strict=False),
+                         "OK sing-box принимает запросы российского DoH\nWARN прослушивание российского DoH\n")
+        # В области all через этот DoH идут российские имена клиентов: отказ - ошибка,
+        # если сторож уже не перевёл прокси в fail-open.
+        self.assertEqual(self.proxy_dns_checks("all", strict=True), "FAIL прослушивание российского DoH\n")
+        self.assertEqual(self.proxy_dns_checks("all", strict=True, failopen=True),
+                         "OK прослушивание российского DoH\n")
 
     def test_telegram_delivery_is_checked_only_when_enabled(self) -> None:
         tool = self.dir / "telegram"
@@ -1260,6 +1318,33 @@ class CascadeRolePolicyTests(unittest.TestCase):
                 text = (ROOT / "playbooks" / name).read_text(encoding="utf-8")
                 self.assertNotIn("cascade_check_entry_source_ipv4", text)
                 self.assertNotIn("Проверка внешнего адреса ENTRY", text)
+
+    def test_report_source_survives_a_busy_server(self) -> None:
+        # Живой deploy 2026-12-08: на FRONT с трафиком CDN задача «Адрес ENTRY по
+        # TCP-соединению сессии деплоя» упала. awk выходил на первом совпадении,
+        # ss при большом выводе получал SIGPIPE, и pipefail проваливал задачу.
+        bash = shutil.which("bash")
+        if bash is None:
+            self.skipTest("нужен bash")
+        tasks = yaml.safe_load((ROOT / "roles" / "cascade_check" / "tasks" / "report_source.yml").read_text(
+            encoding="utf-8"))
+        script = next(task for task in tasks if task["name"] == "Адрес ENTRY по TCP-соединению сессии деплоя")[
+            "ansible.builtin.shell"]
+        pipeline = script[script.index("ss -Htnp"):]
+        with tempfile.TemporaryDirectory() as folder:
+            fake = Path(folder) / "ss"
+            # С фильтром «state established» ss не печатает столбец State: $4 - адрес собеседника.
+            fake.write_text(
+                "#!/bin/bash\n"
+                "echo '0 0 192.0.2.10:22 198.51.100.7:51234 users:((sshd-session,pid=4242,fd=4))'\n"
+                "for i in $(seq 1 200000); do echo \"0 0 192.0.2.10:443 203.0.113.9:$i users:((nginx,pid=9,fd=$i))\"; done\n",
+                encoding="utf-8")
+            fake.chmod(0o755)
+            result = subprocess.run(
+                [bash, "-c", "set -Eeuo pipefail\nsession=4242\n" + pipeline],
+                capture_output=True, text=True, env={**os.environ, "PATH": f"{folder}:{os.environ['PATH']}"},
+                check=False, timeout=120)
+        self.assertEqual((result.returncode, result.stdout.strip()), (0, "198.51.100.7"), result.stderr)
 
     def test_report_source_is_the_address_exit_and_front_see(self) -> None:
         source = (ROOT / "roles" / "cascade_check" / "tasks" / "report_source.yml").read_text(
