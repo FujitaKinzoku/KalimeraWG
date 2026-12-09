@@ -10,6 +10,8 @@ ip-check, telemetry, max, apps из proxy-trackers.txt), автоматичес�
 from __future__ import annotations
 
 import argparse
+import base64
+import binascii
 import contextlib
 import fcntl
 import hashlib
@@ -537,13 +539,22 @@ def record_receipt(receipt: dict | None, document: dict, reason: str = "") -> bo
     return True
 
 
-def command_receipt() -> int:
+def command_receipt(encoded: bool = False) -> int:
     """Ответ FRONT из deploy (vless-user client-direct-receive) - в состояние передачи.
 
     deploy передаёт список на FRONT сам, мимо push: без этой записи client-direct
     list до ближайшей передачи таймера показывал бы прежнюю или неудачную передачу.
+    encoded - ответ в base64: так его передаёт deploy, чтобы Ansible не разбирал
+    его вместо программы.
     """
-    text = sys.stdin.read(MAX_DOCUMENT_BYTES)
+    if encoded:
+        raw = sys.stdin.buffer.read(MAX_DOCUMENT_BYTES * 4 // 3 + 8)
+        try:
+            text = base64.b64decode(b"".join(raw.split()), validate=True).decode("utf-8")
+        except (binascii.Error, ValueError) as error:
+            fail(f"Ответ FRONT не разобран (не base64: {error}): состояние передачи не изменено.", 1)
+    else:
+        text = sys.stdin.read(MAX_DOCUMENT_BYTES)
     receipt = parse_receipt(text)
     if receipt is None:
         fail("Ответ FRONT не разобран: состояние передачи не изменено.", 1)
@@ -954,7 +965,8 @@ def main(argv: list | None = None) -> int:
     push_parser = sub.add_parser("push")
     push_parser.add_argument("--quiet", action="store_true")
     sub.add_parser("document", help=argparse.SUPPRESS)
-    sub.add_parser("receipt", help=argparse.SUPPRESS)
+    receipt_parser = sub.add_parser("receipt", help=argparse.SUPPRESS)
+    receipt_parser.add_argument("--base64", action="store_true")
     args = parser.parse_args(argv)
     if os.geteuid() != 0:
         fail("Команда должна запускаться через управление KalimeraWG")
@@ -968,7 +980,7 @@ def main(argv: list | None = None) -> int:
             return 0
         if args.command == "receipt":
             with changing():
-                return command_receipt()
+                return command_receipt(encoded=args.base64)
         if args.command == "push":
             with changing():
                 ok = push(build_document(), quiet=args.quiet)

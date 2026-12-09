@@ -580,10 +580,14 @@
     - front_client_direct_program.stat.exists | default(false)
     - front_client_direct_document.rc | default(0) != 0
 
+# Список и ответ идут в base64: строку вида {...} Ansible при подстановке
+# превращает в объект Python, и в stdin попадало его представление с
+# одинарными кавычками вместо JSON (живой deploy 2026-12-09 остановился на этой
+# задаче). Строку base64 Ansible передаёт как есть.
 - name: "Передача: список «напрямую с телефона» в vless-user"
   ansible.builtin.command:
-    argv: ["{{ front_vless_user_command_path }}", client-direct-receive, --no-seal]
-    stdin: "{{ front_client_direct_document.stdout }}"
+    argv: ["{{ front_vless_user_command_path }}", client-direct-receive, --no-seal, --base64]
+    stdin: "{{ front_client_direct_document.stdout | b64encode }}"
   register: front_client_direct_receive
   changed_when: "(front_client_direct_receive.stdout_lines | first | default('')).endswith('changed') and not (front_client_direct_receive.stdout_lines | first | default('')).endswith('unchanged')"
   when:
@@ -596,8 +600,8 @@
 # неудачную первую передачу, сделанную до установки ключа на FRONT.
 - name: "Запись: ответ FRONT в состояние передачи client-direct на ENTRY"
   ansible.builtin.command:
-    argv: [/usr/local/sbin/client-direct, receipt]
-    stdin: "{{ front_client_direct_receive.stdout }}"
+    argv: [/usr/local/sbin/client-direct, receipt, --base64]
+    stdin: "{{ front_client_direct_receive.stdout | b64encode }}"
   delegate_to: "{{ groups['entry'][0] }}"
   changed_when: false
   failed_when: false

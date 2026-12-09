@@ -141,7 +141,8 @@ class Case(unittest.TestCase):
         return code, out.getvalue(), err.getvalue()
 
     def run_with_stdin(self, text: str, *arguments: str) -> tuple[int, str, str]:
-        with mock.patch.object(sys, "stdin", io.StringIO(text)):
+        stdin = io.TextIOWrapper(io.BytesIO(text.encode("utf-8")), encoding="utf-8")
+        with mock.patch.object(sys, "stdin", stdin):
             return self.run_main(*arguments)
 
     def write_policy(self, **lists: list[str]) -> None:
@@ -543,6 +544,20 @@ class ReceiptTests(Case):
         self.assertIn("Устаревшие профили: phone (export)", out)
         # Запись ответа сама на FRONT не ходит.
         self.assertEqual(len(self.call_lines("ssh")), pushes)
+
+    def test_receipt_from_deploy_arrives_in_base64(self) -> None:
+        # deploy передаёт ответ FRONT в base64, чтобы Ansible не разбирал его сам.
+        import base64
+
+        revision = self.document()["revision"]
+        answer = f"ok\t{revision}\tchanged\nstale\tphone\texport\n"
+        code, _out, err = self.run_with_stdin(base64.b64encode(answer.encode()).decode() + "\n", "receipt", "--base64")
+        self.assertEqual(code, 0, err)
+        _code, out, _err = self.run_main("list")
+        self.assertIn("FRONT: получил нынешний список", out)
+        code, _out, err = self.run_with_stdin("not base64 at all!\n", "receipt", "--base64")
+        self.assertEqual(code, 1)
+        self.assertIn("не разобран", err)
 
     def test_foreign_or_broken_receipt_is_not_recorded_as_success(self) -> None:
         code, _out, err = self.run_with_stdin("ok\t" + "0" * 64 + "\tchanged\n", "receipt")

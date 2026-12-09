@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import argparse
+import base64
+import binascii
 import copy
 import fcntl
 import hashlib
@@ -1183,11 +1185,25 @@ def stale_report(users: list, document: dict | None) -> list:
     return lines
 
 
-def receive_client_direct(users: list, seal: bool) -> int:
-    """Принять список «напрямую» с ENTRY (stdin), записать, если он изменился."""
-    raw = sys.stdin.buffer.read(CLIENT_DIRECT_MAX_BYTES + 1)
-    if len(raw) > CLIENT_DIRECT_MAX_BYTES:
+def receive_client_direct(users: list, seal: bool, encoded: bool = False) -> int:
+    """Принять список «напрямую» с ENTRY (stdin), записать, если он изменился.
+
+    encoded - список в base64. Так его передаёт deploy: Ansible, подставляя в
+    stdin строку вида {...}, превращал её в объект Python, и в программу
+    приходило его представление с одинарными кавычками вместо JSON (живой deploy
+    2026-12-09). Строку base64 Ansible передаёт как есть.
+    """
+    limit = CLIENT_DIRECT_MAX_BYTES * 4 // 3 + 8 if encoded else CLIENT_DIRECT_MAX_BYTES
+    raw = sys.stdin.buffer.read(limit + 1)
+    if len(raw) > limit:
         fail("Список «напрямую» отклонён: больше 512 КиБ", 2)
+    if encoded:
+        try:
+            raw = base64.b64decode(b"".join(raw.split()), validate=True)
+        except (binascii.Error, ValueError) as error:
+            fail(f"Список «напрямую» отклонён: не base64 ({error})", 2)
+        if len(raw) > CLIENT_DIRECT_MAX_BYTES:
+            fail("Список «напрямую» отклонён: больше 512 КиБ", 2)
     try:
         document = clean_client_direct(json.loads(raw.decode("utf-8")))
     except (UnicodeDecodeError, ValueError) as error:
@@ -1245,6 +1261,7 @@ def main() -> int:
     auto.add_argument("--direct", type=direct_selection, default=None, help=direct_help)
     receive = subparsers.add_parser("client-direct-receive", help=argparse.SUPPRESS)
     receive.add_argument("--no-seal", action="store_true")
+    receive.add_argument("--base64", action="store_true")
     delete = subparsers.add_parser("delete")
     delete.add_argument("name")
     delete.add_argument("--yes", action="store_true")
@@ -1282,7 +1299,7 @@ def main() -> int:
             print_export(record, settings, args.direct)
             return 0
         if args.command == "client-direct-receive":
-            return receive_client_direct(users, seal=not args.no_seal)
+            return receive_client_direct(users, seal=not args.no_seal, encoded=args.base64)
         if args.command == "auto":
             record = next((item for item in users if item["name"] == args.name), None)
             if record is None:

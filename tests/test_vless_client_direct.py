@@ -95,13 +95,13 @@ class Case(unittest.TestCase):
                        atomic_write=atomic_write, write_export=write_export,
                        SECRETCTL=str(self.root / "missing-secretctl"))
 
-    def receive(self, raw: bytes | dict) -> tuple[int, str, str]:
+    def receive(self, raw: bytes | dict, encoded: bool = False) -> tuple[int, str, str]:
         data = raw if isinstance(raw, bytes) else json.dumps(raw).encode("utf-8")
         out, err = io.StringIO(), io.StringIO()
         with mock.patch.object(sys, "stdin", types.SimpleNamespace(buffer=io.BytesIO(data))), \
                 contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             try:
-                code = self.ns["receive_client_direct"](USERS, seal=False)
+                code = self.ns["receive_client_direct"](USERS, seal=False, encoded=encoded)
             except SystemExit as stop:
                 code = stop.code
         return code, out.getvalue(), err.getvalue()
@@ -140,6 +140,23 @@ class ReceiveTests(Case):
         code, out, _err = self.receive(document())
         self.assertEqual(out.splitlines()[0], f"ok\t{stored['revision']}\tunchanged")
         self.assertEqual(self.writes, [])
+
+    def test_base64_list_from_deploy_is_stored_like_plain_json(self) -> None:
+        # deploy передаёт список в base64: строку {...} Ansible портил при подстановке.
+        import base64
+
+        raw = json.dumps(document()).encode("utf-8")
+        code, out, err = self.receive(base64.b64encode(raw) + b"\n", encoded=True)
+        self.assertEqual(code, 0, err)
+        stored = self.ns["load_client_direct"]()
+        self.assertEqual(out.splitlines()[0], f"ok\t{stored['revision']}\tchanged")
+        for broken in (b"{'version': 1}", b"!!!not base64!!!", base64.b64encode(b"vless://x")):
+            with self.subTest(raw=broken[:20]):
+                self.writes.clear()
+                code, _out, err = self.receive(broken, encoded=True)
+                self.assertEqual(code, 2)
+                self.assertIn("отклонён", err)
+                self.assertEqual(self.writes, [])
 
     def test_broken_lists_are_refused_before_any_write(self) -> None:
         unknown_group = document()
@@ -402,7 +419,8 @@ class WiringTests(unittest.TestCase):
         self.assertLess(tasks.index("Установка: управление VLESS-пользователями"), read)
         self.assertLess(read, hand)
         self.assertIn("argv: [/usr/local/sbin/client-direct, document]", tasks)
-        self.assertIn("client-direct-receive, --no-seal]", tasks)
+        self.assertIn("client-direct-receive, --no-seal, --base64]", tasks)
+        self.assertIn('stdin: "{{ front_client_direct_document.stdout | b64encode }}"', tasks)
 
     def test_deploy_records_the_receipt_and_survives_a_broken_list(self) -> None:
         import yaml
@@ -417,8 +435,9 @@ class WiringTests(unittest.TestCase):
         warn = tasks["Предупреждение: список «напрямую с телефона» не собран на ENTRY"]
         self.assertIn("front_client_direct_document.rc | default(0) != 0", warn["when"])
         receipt = tasks["Запись: ответ FRONT в состояние передачи client-direct на ENTRY"]
-        self.assertEqual(receipt["ansible.builtin.command"]["argv"], ["/usr/local/sbin/client-direct", "receipt"])
-        self.assertEqual(receipt["ansible.builtin.command"]["stdin"], "{{ front_client_direct_receive.stdout }}")
+        self.assertEqual(receipt["ansible.builtin.command"]["argv"],
+                         ["/usr/local/sbin/client-direct", "receipt", "--base64"])
+        self.assertEqual(receipt["ansible.builtin.command"]["stdin"], "{{ front_client_direct_receive.stdout | b64encode }}")
         self.assertEqual(receipt["delegate_to"], "{{ groups['entry'][0] }}")
         self.assertEqual(receipt["failed_when"], False)
         names = list(tasks)
