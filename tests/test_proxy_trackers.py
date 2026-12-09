@@ -114,14 +114,17 @@ class DataFileTests(unittest.TestCase):
         self.assertEqual(by_group["max"], ["oneme.ru", "max.ru"])
         for domain in ("vk.com", "ok.ru", "yandex.ru", "ozon.ru", "wildberries.ru"):
             self.assertIn(domain, by_group["apps"])
-        for domain in ("rutube.ru", "dzen.ru", "beeline.ru", "mos.ru"):
+        for domain in ("dzen.ru", "beeline.ru", "mos.ru"):
             self.assertIn(domain, by_group["apps"])
+        # Владелец относит Rutube к объёмному трафику: группа heavy, как и у
+        # client-direct (телефон открывает его напрямую).
+        self.assertNotIn("rutube.ru", by_group["apps"])
         self.assertEqual(by_group["banks"], [
             "tbank.ru", "tinkoff.ru", "tbank-online.com", "tinkoffpay.com", "vtb.ru", "vtb.com", "vtb24.ru",
             "yandex-bank.net", "otpbank.ru", "mtsdengi.ru", "nspk.ru", "mirpayonline.ru", "cloudpayments.com",
             "robokassa.com", "paymaster.pro", "facct.ru", "uxfeedback.ru",
         ])
-        self.assertEqual(by_group["heavy"], ["calls.okcdn.ru", "2gis.ru", "2gis.com", "mail.ru"])
+        self.assertEqual(by_group["heavy"], ["calls.okcdn.ru", "2gis.ru", "2gis.com", "mail.ru", "rutube.ru"])
 
     def test_live_soax_refusals_and_split_services_stay_out(self) -> None:
         # Живая проверка 2026-12-07: SOAX отказывает госсегменту и части банков
@@ -905,6 +908,7 @@ class WiringTests(unittest.TestCase):
     def test_entry_installs_the_command_and_the_list(self) -> None:
         tasks = TASKS.read_text(encoding="utf-8")
         block = tasks[tasks.index("# --- Домены трекеров и проверок адреса: команда proxy-trackers ---"):]
+        block = block[:block.index("# --- Домены «напрямую с телефона»")]
         self.assertIn("    src: proxy-trackers.txt\n", block)
         self.assertIn("    dest: \"{{ awg_proxy_trackers_data_path | default('/etc/kalimera/proxy-trackers.txt') }}\"\n", block)
         self.assertIn("    src: proxy-trackers.sh.j2\n    dest: /usr/local/sbin/proxy-trackers\n", block)

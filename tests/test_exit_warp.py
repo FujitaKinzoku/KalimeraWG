@@ -107,6 +107,24 @@ LEGACY_FIREWALL = {
 }
 MASQUE_UNIT = "kalimera-exit-warp-masque.service"
 MASQUE_ENDPOINT = "203.0.113.77"
+# Мимо WARP: адреса серверов каскада (ENTRY, второй EXIT, FRONT) и соединения
+# по списку warp-bypass, которые ENTRY отмечает меткой DSCP 7.
+BYPASS_CHAIN = "KALIMERA-WARP-BYPASS"
+BYPASS_MARK = "0x300000/0x300000"
+SERVICE_ADDRESSES = ["192.0.2.10", "198.51.100.20", "203.0.113.30"]
+SERVICE = [(PRIORITY - 4, ["to", address, "lookup", "main"]) for address in SERVICE_ADDRESSES]
+BYPASS = [(PRIORITY - 3, ["fwmark", BYPASS_MARK, "lookup", "main"])]
+BYPASS_CHAIN_RULES = [
+    ["-m", "dscp", "--dscp", "7", "-m", "connmark", "--mark", "0x0/0x300000", "-j", "CONNMARK", "--set-xmark",
+     BYPASS_MARK],
+    ["-m", "connmark", "--mark", BYPASS_MARK, "-j", "MARK", "--set-xmark", BYPASS_MARK],
+    ["-m", "dscp", "--dscp", "7", "-j", "DSCP", "--set-dscp", "0"],
+]
+BYPASS_FIREWALL = {
+    ("mangle", BYPASS_CHAIN): BYPASS_CHAIN_RULES,
+    ("mangle", "PREROUTING"): [["-i", TRANSIT, "-j", BYPASS_CHAIN]],
+}
+BUILTIN_CHAINS = {"PREROUTING", "INPUT", "FORWARD", "OUTPUT", "POSTROUTING"}
 
 
 class FakeServer:
@@ -151,6 +169,9 @@ class FakeServer:
         self.masque_restarts = 0
         self.configs: list[tuple[int, str]] = []
         self.calls: list[list[str]] = []
+        # Свои цепочки iptables (таблица, цепочка) и нет ли в ядре модуля dscp.
+        self.chains: set[tuple[str, str]] = set()
+        self.dscp_missing = False
         # Служба туннеля MASQUE: состояние словами systemd; запускается ли usque;
         # проходит ли что-нибудь через её туннель; счётчики её интерфейса.
         self.service = "inactive"
@@ -340,7 +361,41 @@ class FakeServer:
 
     def iptables(self, args: list[str], done) -> subprocess.CompletedProcess[str]:
         table, action, chain, rule = args[1], args[2], args[3], args[4:]
-        rules = self.firewall.setdefault((table, chain), [])
+        key = (table, chain)
+        known = chain in BUILTIN_CHAINS or key in self.chains
+        if action == "-N":
+            if known:
+                return done(1)
+            self.chains.add(key)
+            self.firewall.setdefault(key, [])
+            return done()
+        if action == "-S":
+            if not known:
+                return done(1)
+            head = f"-N {chain}" if key in self.chains else f"-P {chain} ACCEPT"
+            return done(0, "".join(f"{line}\n" for line in [head] + [
+                f"-A {chain} {' '.join(self.shown(item))}" for item in self.firewall.get(key, [])
+            ]))
+        if action == "-F":
+            if not known:
+                return done(1)
+            self.firewall[key] = []
+            return done()
+        if action == "-X":
+            if key not in self.chains or self.firewall.get(key):
+                return done(1)
+            self.chains.discard(key)
+            self.firewall.pop(key, None)
+            return done()
+        if not known:
+            # Своей цепочки нет: iptables не находит её ни для -C, ни для -A.
+            return done(1)
+        target = rule[rule.index("-j") + 1] if "-j" in rule else ""
+        if target not in ("", "CONNMARK", "MARK", "DSCP", "MASQUERADE", "TCPMSS") and (table, target) not in self.chains:
+            return done(1)
+        if self.dscp_missing and "dscp" in rule:
+            return done(1 if action == "-C" else 2)
+        rules = self.firewall.setdefault(key, [])
         if action == "-C":
             return done(0 if rule in rules else 1)
         if action == "-A":
@@ -352,6 +407,15 @@ class FakeServer:
             rules.remove(rule)
             return done()
         raise AssertionError(f"неизвестная команда iptables: {args}")
+
+    @staticmethod
+    def shown(rule: list[str]) -> list[str]:
+        """Правило так, как его печатает iptables -S: метки DSCP шестнадцатеричные."""
+        words = list(rule)
+        for index, word in enumerate(words[:-1]):
+            if word in ("--dscp", "--set-dscp"):
+                words[index + 1] = f"0x{int(words[index + 1]):02x}"
+        return words
 
     # --- что видно снаружи ---
 
@@ -369,7 +433,7 @@ class FakeServer:
                 changing.append(argv)
             elif argv[0] == "wg" and argv[1] in ("set", "setconf"):
                 changing.append(argv)
-            elif argv[0] == "iptables" and argv[5] in ("-A", "-D"):
+            elif argv[0] == "iptables" and argv[5] in ("-A", "-D", "-N", "-F", "-X"):
                 changing.append(argv)
             elif argv[0] == "systemctl" and argv[1] in ("start", "stop"):
                 changing.append(argv)
@@ -412,6 +476,9 @@ class WarpCase(unittest.TestCase):
         self.cfg = warp.Config(self.document)
         self.server = FakeServer()
         self.logged: list[str] = []
+        # Правила, которые подставной сервер ещё допускает: мимо WARP (ExceptionCase).
+        self.extra_rules: list[tuple[int, list[str]]] = []
+        self.extra_firewall: dict[tuple[str, str], list[list[str]]] = {}
         server = self.server
 
         def tcp_connect(interface, host, port, timeout) -> bool:
@@ -496,7 +563,7 @@ class WarpCase(unittest.TestCase):
         -i ТУННЕЛЬ_ДО_ENTRY, цепочку OUTPUT сторож не трогает: трафик самого
         сервера отметки не получает никогда.
         """
-        allowed = STICKY + PERMANENT + SWITCH
+        allowed = STICKY + PERMANENT + SWITCH + self.extra_rules
         for rule in self.server.own_rules():
             self.assertIn(rule, allowed)
         for rule in self.server.rules:
@@ -504,11 +571,14 @@ class WarpCase(unittest.TestCase):
             if str(TABLE) in rule[1]:
                 self.assertIn(rule[1][0], ("oif", "iif", "uidrange", "fwmark"))
             if "fwmark" in rule[1]:
-                self.assertIn(rule, STICKY)
+                self.assertIn(rule, STICKY + [item for item in self.extra_rules if "fwmark" in item[1]])
         for (table, chain), rules in self.server.firewall.items():
             self.assertNotEqual(chain, "OUTPUT")
             for rule in rules:
-                if "CONNMARK" in rule:
+                if rule[-2:] == ["-j", BYPASS_CHAIN]:
+                    # В цепочку обхода попадают только пакеты из туннеля до ENTRY.
+                    self.assertEqual(rule[:2], ["-i", TRANSIT])
+                elif "CONNMARK" in rule and chain != BYPASS_CHAIN:
                     self.assertEqual(rule[:2], ["-i", TRANSIT])
         for table, lines in self.server.routes.items():
             self.assertEqual(table, str(TABLE), "маршруты меняются только в таблице WARP")
@@ -517,7 +587,7 @@ class WarpCase(unittest.TestCase):
                 self.assertEqual(argv[-2:], ["table", str(TABLE)])
         for key, rules in self.server.firewall.items():
             for rule in rules:
-                self.assertIn(rule, FIREWALL.get(key, []))
+                self.assertIn(rule, FIREWALL.get(key, []) + self.extra_firewall.get(key, []))
 
     def events(self) -> list[dict]:
         return warp.read_events(self.cfg)
@@ -1902,7 +1972,9 @@ class CommandLineTests(WarpCase):
         for key, value in (("probe_quorum", 4), ("interface", "bad name"), ("fail_threshold", 0), ("listen_port", 0),
                            ("quality_leave", 90), ("quality_return", 101), ("probe_good", 3), ("hold_base", 0),
                            ("hold_max", 4000), ("redial_schedule", [300, 120]), ("redial_schedule", []),
-                           ("rule_priority", 2), ("lull_factor", 0.5), ("transport_backoff_seconds", 9000),
+                           ("rule_priority", 2), ("rule_priority", 4), ("bypass_dscp", 64), ("bypass_dscp", -1),
+                           ("service_addresses", ["exit.example.invalid"]),
+                           ("lull_factor", 0.5), ("transport_backoff_seconds", 9000),
                            ("notice_daily_cap", 0), ("drain_seconds", -1)):
             with self.subTest(key=key, value=value), self.assertRaises(ValueError):
                 warp.Config({**self.document, key: value})
@@ -3628,6 +3700,193 @@ class TransportCommandWithoutMasqueTests(WarpCase):
 # --- Шаблоны роли и её связи с остальными ролями ---
 
 
+class ExceptionCase(WarpCase):
+    """EXIT с правилами мимо WARP: адреса серверов каскада и список warp-bypass."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.document.update(bypass_dscp=7, service_addresses=list(reversed(SERVICE_ADDRESSES)))
+        self.cfg = warp.Config(self.document)
+        self.extra_rules = SERVICE + BYPASS
+        self.extra_firewall = BYPASS_FIREWALL
+
+    def chain(self) -> list[list[str]]:
+        return self.server.firewall.get(("mangle", BYPASS_CHAIN), [])
+
+    def jumps(self) -> list[list[str]]:
+        return [rule for rule in self.server.firewall.get(("mangle", "PREROUTING"), []) if rule[-1] == BYPASS_CHAIN]
+
+
+class ExceptionTests(ExceptionCase):
+    def test_rules_come_first_on_the_very_first_check_even_without_registration(self) -> None:
+        self.profile_path.unlink()
+        state = self.tick(1000)
+        self.assertEqual(state["mode"], "unregistered")
+        self.assertEqual(self.server.own_rules(), SERVICE + BYPASS)
+        self.assertEqual(self.chain(), BYPASS_CHAIN_RULES)
+        self.assertEqual(self.jumps(), [["-i", TRANSIT, "-j", BYPASS_CHAIN]])
+        self.assertEqual(state["exceptions"], {"ok": True, "reason": ""})
+
+    def test_order_of_priorities_puts_them_before_every_rule_of_the_watchdog(self) -> None:
+        self.bring_up()
+        rules = self.server.own_rules()
+        self.assertEqual(rules, SERVICE + BYPASS + STICKY + PERMANENT + SWITCH)
+        # Служебные адреса раньше правила отметки WARP: соединение, открытое
+        # когда-то через WARP, к серверу каскада тоже уходит напрямую.
+        self.assertLess(max(priority for priority, _selector in SERVICE), STICKY[0][0])
+        self.assertLess(BYPASS[0][0], STICKY[0][0])
+        self.assertEqual((self.cfg.service_priority, self.cfg.bypass_priority), (PRIORITY - 4, PRIORITY - 3))
+
+    def test_second_check_changes_nothing(self) -> None:
+        moment = self.bring_up()
+        self.tick(moment + 10)
+        self.server.calls.clear()
+        self.tick(moment + 20)
+        self.assertEqual(self.server.changes(), [])
+        # -S печатает метку DSCP шестнадцатеричной: сверка от этого не ломается.
+        listing = self.server.run(["iptables", "-w", "10", "-t", "mangle", "-S", BYPASS_CHAIN]).stdout
+        self.assertIn("--dscp 0x07", listing)
+
+    def test_lost_and_foreign_rules_are_put_right(self) -> None:
+        moment = self.bring_up()
+        self.server.rules.remove(SERVICE[1])
+        self.server.rules.append((PRIORITY - 4, ["to", "192.0.2.99", "lookup", "main"]))
+        self.server.rules.remove(BYPASS[0])
+        self.extra_rules = SERVICE + BYPASS + [(PRIORITY - 4, ["to", "192.0.2.99", "lookup", "main"])]
+        self.tick(moment + 10)
+        self.assertEqual([rule for rule in self.server.own_rules() if rule[0] < STICKY[0][0]], SERVICE + BYPASS)
+
+    def test_chain_with_a_missing_or_misplaced_rule_is_rebuilt_in_order(self) -> None:
+        moment = self.bring_up()
+        del self.chain()[1]
+        self.tick(moment + 10)
+        self.assertEqual(self.chain(), BYPASS_CHAIN_RULES)
+        self.chain().reverse()
+        self.tick(moment + 20)
+        self.assertEqual(self.chain(), BYPASS_CHAIN_RULES)
+        self.server.firewall[("mangle", "PREROUTING")].remove(["-i", TRANSIT, "-j", BYPASS_CHAIN])
+        self.tick(moment + 30)
+        self.assertEqual(self.jumps(), [["-i", TRANSIT, "-j", BYPASS_CHAIN]])
+
+    def test_failure_is_logged_once_and_does_not_touch_switching(self) -> None:
+        self.server.dscp_missing = True
+        moment = self.bring_up()
+        state = self.tick(moment + 10)
+        self.assertEqual(state["mode"], "warp")
+        self.assertFalse(state["exceptions"]["ok"])
+        self.assertIn("нет модуля dscp", state["exceptions"]["reason"])
+        failures = [line for line in self.logged if line.startswith("соединения мимо WARP идут обычным путём")]
+        self.assertEqual(len(failures), 1)
+        # Половина цепочки соединения не отмечала бы: цепочка остаётся пустой.
+        self.assertEqual(self.chain(), [])
+        # Служебные адреса от модуля dscp не зависят.
+        self.assertEqual([rule for rule in self.server.own_rules() if rule[0] == PRIORITY - 4], SERVICE)
+        lines = "\n".join(warp.status_lines(self.cfg, state, moment + 10))
+        self.assertIn("Мимо WARP: не действует: правила обхода WARP не создаются", lines)
+        self.assertIn("мимо WARP не действует", warp.report_row(self.cfg, state, moment + 10)[2])
+        self.server.dscp_missing = False
+        state = self.tick(moment + 20)
+        self.assertTrue(state["exceptions"]["ok"])
+        self.assertEqual(self.chain(), BYPASS_CHAIN_RULES)
+        self.assertIn("правила мимо WARP (служебные адреса, список warp-bypass) снова на месте", self.logged)
+
+    def test_rules_stay_in_direct_mode_and_while_the_operator_keeps_warp_off(self) -> None:
+        moment = self.bring_up()
+        self.break_handshake()
+        state = self.ticks(moment + 10, 3, step=10)
+        self.assertEqual(state["mode"], "direct")
+        self.assertEqual(self.server.own_rules(), SERVICE + BYPASS + STICKY + PERMANENT)
+        self.assertEqual(self.chain(), BYPASS_CHAIN_RULES)
+
+    def test_cuts_of_either_path_never_touch_bypass_connections(self) -> None:
+        state = self.tick(1000)
+        warp.cut_connections(self.cfg, state, "warp")
+        warp.cut_connections(self.cfg, state, "direct")
+        self.assertNotIn(BYPASS_MARK, self.server.cuts)
+        self.assertEqual(sorted(set(self.server.cuts)), sorted({WARP_MARK, DIRECT_MARK}) if self.server.cuts else [])
+
+    def test_down_removes_every_rule_and_the_chain(self) -> None:
+        self.bring_up()
+        warp.command_down(self.cfg)
+        self.assertEqual(self.server.own_rules(), [])
+        self.assertNotIn(("mangle", BYPASS_CHAIN), self.server.chains)
+        self.assertEqual(self.jumps(), [])
+
+    def test_turning_the_bypass_off_removes_its_rule_and_chain_only(self) -> None:
+        moment = self.bring_up()
+        self.cfg = warp.Config(dict(self.document, bypass_dscp=0))
+        self.tick(moment + 10)
+        self.assertEqual(self.server.own_rules(), SERVICE + STICKY + PERMANENT + SWITCH)
+        self.assertNotIn(("mangle", BYPASS_CHAIN), self.server.chains)
+        self.assertEqual(self.jumps(), [])
+        self.cfg = warp.Config(dict(self.document, bypass_dscp=0, service_addresses=[]))
+        self.tick(moment + 20)
+        self.assertEqual(self.server.own_rules(), STICKY + PERMANENT + SWITCH)
+
+    def test_without_the_settings_nothing_is_created(self) -> None:
+        self.cfg = warp.Config({key: value for key, value in self.document.items()
+                                if key not in ("bypass_dscp", "service_addresses")})
+        self.assertEqual((self.cfg.bypass_dscp, self.cfg.service_addresses), (0, []))
+        self.bring_up()
+        self.assertEqual(self.server.own_rules(), STICKY + PERMANENT + SWITCH)
+        self.assertEqual(self.server.chains, set())
+        changing = [argv for argv in self.server.changes() if argv[0] == "iptables" and BYPASS_CHAIN in argv]
+        self.assertEqual(changing, [])
+
+    def test_status_names_the_rules_and_counts_bypass_connections(self) -> None:
+        moment = self.bring_up()
+        state = self.tick(moment + 10)
+        self.server.connections[BYPASS_MARK] = 4
+        with mock.patch.object(warp.os, "geteuid", return_value=0):
+            counts = warp.connection_counts(self.cfg, state)
+        self.assertEqual(counts["bypass"], 4)
+        lines = "\n".join(warp.status_lines(self.cfg, state, moment + 10, counts))
+        self.assertIn("Серверы каскада: напрямую, мимо WARP: 3 адреса (правило 4086)", lines)
+        self.assertIn(
+            "Обход WARP: сайты из списка warp-bypass на ENTRY - напрямую, с адреса этого сервера; соединений "
+            "сейчас: 4",
+            lines,
+        )
+        self.assertIn(
+            "Что идёт через WARP: трафик клиентов каскада и запросы резолвера EXIT, кроме соединений к серверам "
+            "каскада и сайтов из списка warp-bypass на ENTRY; трафик самого сервера - всегда напрямую",
+            lines,
+        )
+        # Без обхода строки и ключа в подсчёте нет.
+        plain = warp.Config({key: value for key, value in self.document.items()
+                             if key not in ("bypass_dscp", "service_addresses")})
+        with mock.patch.object(warp.os, "geteuid", return_value=0):
+            self.assertNotIn("bypass", warp.connection_counts(plain, state))
+        self.assertNotIn("Обход WARP", "\n".join(warp.status_lines(plain, state, moment + 10)))
+        self.assertEqual(warp.plural(1, "адрес", "адреса", "адресов"), "адрес")
+        self.assertEqual(warp.plural(11, "адрес", "адреса", "адресов"), "адресов")
+        self.assertEqual(warp.plural(22, "адрес", "адреса", "адресов"), "адреса")
+
+    def test_state_with_a_broken_record_reads_safely(self) -> None:
+        state = self.tick(1000)
+        state["exceptions"] = "сломано"
+        warp.write_state(self.cfg, state)
+        self.assertEqual(warp.read_state(self.cfg, 1010)["exceptions"], {"ok": True, "reason": ""})
+        state["exceptions"] = {"ok": False, "reason": "x" * 1000}
+        warp.write_state(self.cfg, state)
+        self.assertEqual(len(warp.read_state(self.cfg, 1010)["exceptions"]["reason"]), 300)
+
+
+class MasqueExceptionTests(MasqueCase):
+    """Правила мимо WARP от протокола не зависят: интерфейс и таблица у MASQUE те же."""
+
+    def test_masque_tunnel_keeps_the_same_rules(self) -> None:
+        self.document.update(bypass_dscp=7, service_addresses=SERVICE_ADDRESSES)
+        self.cfg = warp.Config(self.document)
+        self.extra_rules = SERVICE + BYPASS
+        self.extra_firewall = BYPASS_FIREWALL
+        moment = self.silent_wireguard()
+        _moment, state = self.run_until(moment, lambda current: current["mode"] == "warp", step=10)
+        self.assertEqual(state["transport"], "masque")
+        self.assertEqual([rule for rule in self.server.own_rules() if rule[0] < STICKY[0][0]], SERVICE + BYPASS)
+        self.assertEqual(self.server.firewall[("mangle", BYPASS_CHAIN)], BYPASS_CHAIN_RULES)
+
+
 def environment() -> jinja2.Environment:
     env = jinja2.Environment(undefined=jinja2.StrictUndefined, trim_blocks=True, keep_trailing_newline=True)
     env.filters["bool"] = lambda value: value is True or str(value).strip().lower() in ("true", "yes", "1", "on")
@@ -3697,6 +3956,47 @@ class TemplateTests(unittest.TestCase):
         for removed in ("recover_seconds", "recover_max_seconds", "give_up_seconds"):
             self.assertNotIn(removed, json.dumps(document))
 
+    def test_service_addresses_come_from_the_inventory(self) -> None:
+        """Мимо WARP - адреса ENTRY, второго EXIT и FRONT; свой адрес и имена - нет."""
+        hostvars = {
+            "entry-managed": {
+                "runtime_secrets_advertise_ipv4": "192.0.2.10", "front_public_ipv4": "203.0.113.30",
+                "front_previous_public_ipv4": "203.0.113.31", "front_replacement_state": "active",
+            },
+            "exit-managed": {"ansible_host": "198.51.100.10", "runtime_secrets_advertise_ipv4": "198.51.100.10"},
+            "exit-standby": {"ansible_host": "198.51.100.20"},
+            "front-managed": {"ansible_host": "front.example.invalid"},
+        }
+        groups = {"entry": ["entry-managed"], "exit": ["exit-managed", "exit-standby"], "front": ["front-managed"]}
+        common = dict(groups=groups, hostvars=hostvars, security_interserver_peer_ipv4="192.0.2.10")
+        primary = json.loads(render_role(
+            "config.json.j2", ansible_host="198.51.100.10", runtime_secrets_advertise_ipv4="198.51.100.10", **common
+        ))
+        self.assertEqual(primary["service_addresses"], ["192.0.2.10", "198.51.100.20", "203.0.113.30"])
+        self.assertEqual(primary["bypass_dscp"], 7)
+        cfg = warp.Config(primary)
+        self.assertEqual((cfg.service_priority, cfg.bypass_priority, cfg.bypass_dscp), (4086, 4087, 7))
+        # Резервный EXIT видит основной; свой адрес в список не попадает.
+        standby = json.loads(render_role(
+            "config.json.j2", inventory_hostname="exit-standby", ansible_host="198.51.100.20", **common
+        ))
+        self.assertEqual(standby["service_addresses"], ["192.0.2.10", "198.51.100.10", "203.0.113.30"])
+        # Пока FRONT заменяется, прежний адрес тоже свой.
+        hostvars["entry-managed"]["front_replacement_state"] = "prepared"
+        prepared = json.loads(render_role("config.json.j2", ansible_host="198.51.100.10", **common))
+        self.assertIn("203.0.113.31", prepared["service_addresses"])
+        # Один EXIT без FRONT: только ENTRY. Адрес с ведущим нулём и мусор отбрасываются.
+        single = json.loads(render_role(
+            "config.json.j2", security_interserver_peer_ipv4="192.0.2.010", ansible_host="198.51.100.10",
+        ))
+        self.assertEqual(single["service_addresses"], [])
+        alone = json.loads(render_role(
+            "config.json.j2", security_interserver_peer_ipv4="192.0.2.10", ansible_host="198.51.100.10",
+        ))
+        self.assertEqual(alone["service_addresses"], ["192.0.2.10"])
+        # Обход выключается одной переменной.
+        self.assertEqual(json.loads(render_role("config.json.j2", exit_warp_bypass_dscp=0))["bypass_dscp"], 0)
+
     def test_role_refuses_inconsistent_thresholds(self) -> None:
         tasks = (ROLE / "tasks" / "main.yml").read_text(encoding="utf-8")
         for condition in (
@@ -3706,7 +4006,8 @@ class TemplateTests(unittest.TestCase):
             "exit_warp_lull_factor | float >= 1",
             "exit_warp_drain_seconds | int >= 0",
             "exit_warp_notice_daily_cap | int >= 1",
-            "exit_warp_rule_priority | int >= 3",
+            "exit_warp_rule_priority | int >= 5",
+            "exit_warp_bypass_dscp | int <= 63",
             "(exit_warp_redial_schedule_seconds | map('int') | list) == (exit_warp_redial_schedule_seconds | map('int') | sort)",
         ):
             self.assertIn(f"      - {condition}\n", tasks)

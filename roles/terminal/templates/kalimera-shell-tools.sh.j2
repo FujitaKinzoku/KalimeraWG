@@ -62,6 +62,8 @@ if [[ $EUID -ne 0 && -x /usr/local/libexec/kalimera-admin-command ]]; then
     function maintenance-time { _kalimera_admin maintenance-time "$@"; }
     function exit-path { _kalimera_admin exit-path "$@"; }
     function proxy-trackers { _kalimera_admin proxy-trackers "$@"; }
+    function warp-bypass { _kalimera_admin warp-bypass "$@"; }
+    function client-direct { _kalimera_admin client-direct "$@"; }
     function soax-auto { _kalimera_admin soax-auto "$@"; }
 {% endif %}
 {% if awg_node_role | default('') == 'exit' %}

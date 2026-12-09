@@ -30,6 +30,8 @@
     reality_fallback_ru_rule_set_path: "{{ sing_box_test_root }}/reality-ru-domains.json"
     reality_fallback_ru_zone_rule_set_path: "{{ sing_box_test_root }}/reality-ru-zone.json"
     reality_fallback_se_rule_set_path: "{{ sing_box_test_root }}/reality-se-domains.json"
+    reality_fallback_entry_rule_set_path: "{{ sing_box_test_root }}/reality-entry-domains.json"
+    reality_fallback_warp_bypass_rule_set_path: "{{ sing_box_test_root }}/reality-warp-bypass.json"
     reality_fallback_ru_outbound: "{{ item.ru_outbound | default('ru-socks') }}"
     # Ключ clash_api на сервере создаётся при deploy; здесь подходит любая строка.
     sing_box_clash_api_secret: "{{ sing_box_test_reality_short_id }}"

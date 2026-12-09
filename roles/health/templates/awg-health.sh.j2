@@ -1269,6 +1269,11 @@ check 'служба обхода отказов SOAX' proxy_refusals_ready
 {% if reality_fallback_enabled | default(false) | bool %}
 check 'rule-set REALITY для ru-domain/se-domain корректен' jq -e . {{ reality_fallback_ru_rule_set_path | quote }}
 check 'rule-set REALITY для российских подсетей корректен' jq -e . {{ reality_fallback_ru_zone_rule_set_path | quote }}
+# entry-domain и warp-bypass для клиентов VLESS. Только замечание: файл создаёт
+# deploy до первой проверки, а испорченный файл уже ловят sing-box check и
+# проверка службы backend.
+check_minor 'rule-set REALITY для entry-domain корректен'     jq -e '.version == 1 and (.rules | type == "array")' {{ (reality_fallback_entry_rule_set_path | default('/etc/sing-box/reality/rules/entry-domains.json')) | quote }}
+check_minor 'rule-set REALITY для warp-bypass корректен'     jq -e '.version == 1 and (.rules | type == "array")' {{ (reality_fallback_warp_bypass_rule_set_path | default('/etc/sing-box/reality/rules/warp-bypass.json')) | quote }}
 {% if front_backend_enabled | default(false) | bool %}
 check 'dest-сайт REALITY поддерживает TLS 1.3' reality_running_dest_tls13 {{ front_backend_config_path | default('/etc/sing-box/front-backend.json') | quote }} front-reality-in \
     {{ (reality_fallback_effective_dest | default(reality_fallback_dest)) | quote }} {{ reality_fallback_effective_dest_port | default(reality_fallback_dest_port) | int }}

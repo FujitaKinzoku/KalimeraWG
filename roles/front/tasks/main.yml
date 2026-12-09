@@ -545,6 +545,67 @@
   no_log: true
   when: front_relay_enabled | default(false) | bool
 
+# Список «напрямую с телефона» (client-direct на ENTRY, docs/front-relay.md):
+# vless-user вставляет его домены в профили правилом «direct». Каждый deploy
+# передаёт нынешний список; между deploy его передаёт сама команда client-direct
+# и её ежечасный таймер. Пакет runtime-секретов запечатывает конец deploy.
+# Список необязателен для работы FRONT: если ENTRY не собрал его (испорченный
+# файл групп, слишком длинный список отказов), deploy предупреждает и идёт
+# дальше, а FRONT выпускает профили с прежним списком.
+- name: "Проверка: команда client-direct на ENTRY"
+  ansible.builtin.stat:
+    path: /usr/local/sbin/client-direct
+  delegate_to: "{{ groups['entry'][0] }}"
+  register: front_client_direct_program
+  when: front_relay_enabled | default(false) | bool
+
+- name: "Чтение: список «напрямую с телефона» на ENTRY"
+  ansible.builtin.command:
+    argv: [/usr/local/sbin/client-direct, document]
+  delegate_to: "{{ groups['entry'][0] }}"
+  register: front_client_direct_document
+  changed_when: false
+  failed_when: false
+  when:
+    - front_relay_enabled | default(false) | bool
+    - front_client_direct_program.stat.exists | default(false)
+
+- name: "Предупреждение: список «напрямую с телефона» не собран на ENTRY"
+  ansible.builtin.debug:
+    msg: >-
+      ENTRY не собрал список client-direct ({{ front_client_direct_document.stderr | default('') | trim }}).
+      FRONT выпускает профили с прежним списком; после исправления на ENTRY: client-direct push.
+  when:
+    - front_relay_enabled | default(false) | bool
+    - front_client_direct_program.stat.exists | default(false)
+    - front_client_direct_document.rc | default(0) != 0
+
+- name: "Передача: список «напрямую с телефона» в vless-user"
+  ansible.builtin.command:
+    argv: ["{{ front_vless_user_command_path }}", client-direct-receive, --no-seal]
+    stdin: "{{ front_client_direct_document.stdout }}"
+  register: front_client_direct_receive
+  changed_when: "(front_client_direct_receive.stdout_lines | first | default('')).endswith('changed') and not (front_client_direct_receive.stdout_lines | first | default('')).endswith('unchanged')"
+  when:
+    - front_relay_enabled | default(false) | bool
+    - front_client_direct_program.stat.exists | default(false)
+    - front_client_direct_document.rc | default(1) == 0
+
+# Ответ FRONT записывается в состояние передачи на ENTRY: иначе client-direct
+# list до ближайшей передачи таймера (до часа) показывал бы прежний список или
+# неудачную первую передачу, сделанную до установки ключа на FRONT.
+- name: "Запись: ответ FRONT в состояние передачи client-direct на ENTRY"
+  ansible.builtin.command:
+    argv: [/usr/local/sbin/client-direct, receipt]
+    stdin: "{{ front_client_direct_receive.stdout }}"
+  delegate_to: "{{ groups['entry'][0] }}"
+  changed_when: false
+  failed_when: false
+  when:
+    - front_relay_enabled | default(false) | bool
+    - front_client_direct_receive is not skipped
+    - front_client_direct_receive.rc | default(1) == 0
+
 - name: "Проверка конфигурации Xray-core перед применением"
   ansible.builtin.command:
     argv: ["{{ front_xray_binary_path }}", run, -test, -c, "{{ front_xray_config_path }}"]

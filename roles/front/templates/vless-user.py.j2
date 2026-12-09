@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import copy
 import fcntl
+import hashlib
 import json
 import os
 import pwd
@@ -11,6 +12,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 import uuid
 from pathlib import Path
 
@@ -202,6 +204,14 @@ XRAY_USER = {{ front_xray_user | to_json }}
 XRAY_GROUP = {{ front_xray_group | to_json }}
 ADMIN_USER = {{ security_admin_user | default('kalimera') | to_json }}
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$")
+# Список «напрямую с телефона» (client-direct на ENTRY, docs/front-relay.md):
+# домены, которые профиль отправляет мимо каскада правилом «direct».
+CLIENT_DIRECT_FILE = Path({{ front_vless_client_direct_path | default('/usr/local/etc/xray/client-direct.json') | to_json }})
+LEDGER_FILE = Path({{ front_vless_export_ledger_path | default('/usr/local/etc/xray/vless-exports.json') | to_json }})
+CLIENT_DIRECT_GROUPS = ("gov", "banks", "heavy", "ip-check", "telemetry", "max", "apps", "auto", "custom")
+CLIENT_DIRECT_MAX_BYTES = 524288
+CLIENT_DIRECT_MAX_ENTRIES = 4000
+DOMAIN_RE = re.compile(r"^(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$")
 
 
 def fail(message: str, code: int = 1) -> None:
@@ -442,6 +452,267 @@ def base_profile(settings: dict) -> dict:
     }
 
 
+def canonical(value: object) -> str:
+    return json.dumps(value, ensure_ascii=True, sort_keys=True, separators=(",", ":"))
+
+
+def document_revision(groups: dict, default: list, exceptions: list = ()) -> str:
+    """Контрольная сумма списка: та же формула у client-direct на ENTRY.
+
+    Исключения входят в сумму, только если они есть: без них сумма та же, что у
+    списка без поля except.
+    """
+    value = {"groups": groups, "default": default}
+    if exceptions:
+        value["except"] = list(exceptions)
+    return hashlib.sha256(canonical(value).encode("ascii")).hexdigest()
+
+
+def clean_client_direct(raw: object) -> dict:
+    """Проверенный список «напрямую» с ENTRY; ValueError - что с ним не так."""
+    if not isinstance(raw, dict) or raw.get("schema") != 1:
+        raise ValueError("неизвестная схема документа")
+    groups = raw.get("groups")
+    default = raw.get("default")
+    if not isinstance(groups, dict) or not isinstance(default, list):
+        raise ValueError("нет групп или выбора по умолчанию")
+    clean: dict = {}
+    total = 0
+    for group, entries in groups.items():
+        if group not in CLIENT_DIRECT_GROUPS:
+            raise ValueError(f"неизвестная группа {group}")
+        if not isinstance(entries, list):
+            raise ValueError(f"группа {group} - не список")
+        items: dict = {}
+        for entry in entries:
+            if not isinstance(entry, dict) or set(entry) != {"name", "match"}:
+                raise ValueError(f"повреждена запись группы {group}")
+            name, match = entry["name"], entry["match"]
+            if not isinstance(name, str) or not DOMAIN_RE.fullmatch(name) or match not in ("suffix", "exact"):
+                raise ValueError(f"недопустимое имя в группе {group}")
+            items[(name, match)] = {"name": name, "match": match}
+        total += len(items)
+        clean[group] = [items[key] for key in sorted(items)]
+    if total > CLIENT_DIRECT_MAX_ENTRIES:
+        raise ValueError(f"больше {CLIENT_DIRECT_MAX_ENTRIES} записей")
+    if any(not isinstance(group, str) or group not in CLIENT_DIRECT_GROUPS for group in default):
+        raise ValueError("неизвестная группа в выборе по умолчанию")
+    chosen = [group for group in CLIENT_DIRECT_GROUPS if group in default]
+    # Имена se-domain под доменами групп: на сервере они идут через EXIT (самое
+    # длинное совпадение), и профиль оставляет их на каскаде.
+    exceptions = raw.get("except", [])
+    if not isinstance(exceptions, list) or any(
+        not isinstance(name, str) or not DOMAIN_RE.fullmatch(name) for name in exceptions
+    ):
+        raise ValueError("недопустимое имя в исключениях")
+    exceptions = sorted(set(exceptions))
+    if total + len(exceptions) > CLIENT_DIRECT_MAX_ENTRIES:
+        raise ValueError(f"больше {CLIENT_DIRECT_MAX_ENTRIES} записей")
+    revision = document_revision(clean, chosen, exceptions)
+    if raw.get("revision") not in (None, revision):
+        raise ValueError("контрольная сумма не сходится")
+    return {"schema": 1, "revision": revision, "groups": clean, "default": chosen, "except": exceptions}
+
+
+def load_client_direct() -> dict | None:
+    """Список, полученный с ENTRY, или None: его ещё нет или он испорчен."""
+    try:
+        raw = CLIENT_DIRECT_FILE.read_bytes()
+    except OSError:
+        return None
+    if len(raw) > CLIENT_DIRECT_MAX_BYTES:
+        return None
+    try:
+        return clean_client_direct(json.loads(raw.decode("utf-8")))
+    except (UnicodeDecodeError, ValueError):
+        return None
+
+
+def direct_selection(text: str) -> list:
+    """--direct: all, none или группы через запятую."""
+    value = text.strip().lower()
+    if value == "all":
+        return list(CLIENT_DIRECT_GROUPS)
+    if value == "none":
+        return []
+    parts = [part.strip() for part in value.split(",") if part.strip()]
+    unknown = [part for part in parts if part not in CLIENT_DIRECT_GROUPS]
+    if unknown or not parts:
+        raise argparse.ArgumentTypeError(
+            f"Неизвестная группа {', '.join(unknown) or text!r}; доступны: "
+            f"{', '.join(CLIENT_DIRECT_GROUPS)}, all, none"
+        )
+    return [group for group in CLIENT_DIRECT_GROUPS if group in parts]
+
+
+def under(name: str, parent: str) -> bool:
+    return name == parent or name.endswith("." + parent)
+
+
+def pruned(chosen: dict, keys: list) -> list:
+    """Записи без повторов и без имён, которые покрывает домен выше из тех же записей."""
+    suffixes = {name for name, match in keys if match == "suffix"}
+
+    def covered(name: str, match: str) -> bool:
+        if match == "exact" and name in suffixes:
+            return True
+        labels = name.split(".")
+        return any(".".join(labels[index:]) in suffixes for index in range(1, len(labels)))
+
+    return [chosen[key] for key in sorted(keys) if not covered(*key)]
+
+
+def direct_plan(document: dict | None, groups: list) -> dict:
+    """Что профиль отправляет мимо каскада: {"first", "keep", "direct"}.
+
+    direct - записи выбранных групп. keep - имена se-domain под ними: на сервере
+    они идут через EXIT (самое длинное совпадение, как у dnsmasq), поэтому
+    профиль оставляет их на каскаде правилом перед «direct». first - записи
+    групп под такими именами: они длиннее исключения и снова идут напрямую.
+    Xray берёт первое совпавшее правило, поэтому порядок first, keep, direct.
+    """
+    plan: dict = {"first": [], "keep": [], "direct": []}
+    if document is None:
+        return plan
+    chosen: dict = {}
+    for group in groups:
+        for entry in document["groups"].get(group, []):
+            chosen[(entry["name"], entry["match"])] = entry
+    names = {name for name, _match in chosen}
+    suffixes = {name for name, match in chosen if match == "suffix"}
+    keep = [
+        name for name in document.get("except", [])
+        if name not in names and any(name != suffix and under(name, suffix) for suffix in suffixes)
+    ]
+    keep = sorted(name for name in keep if not any(name != other and under(name, other) for other in keep))
+    inner = [key for key in chosen if any(key[0] != name and under(key[0], name) for name in keep)]
+    plan["first"] = pruned(chosen, inner)
+    plan["keep"] = keep
+    plan["direct"] = pruned(chosen, [key for key in chosen if key not in inner])
+    return plan
+
+
+def direct_entries(document: dict | None, groups: list) -> list:
+    """Записи «напрямую» выбранных групп (без исключений)."""
+    plan = direct_plan(document, groups)
+    return plan["first"] + plan["direct"]
+
+
+def domain_list(entries: list) -> list:
+    """domain: - домен с поддоменами, full: - только имя.
+
+    Строка без префикса в Xray - совпадение по подстроке, поэтому префикс есть всегда.
+    """
+    return [("domain:" if entry["match"] == "suffix" else "full:") + entry["name"] for entry in entries]
+
+
+def direct_rule(entries: list) -> dict | None:
+    """Правило Xray «direct» для записей."""
+    if not entries:
+        return None
+    return {"domain": domain_list(entries), "outboundTag": "direct", "type": "field"}
+
+
+def with_direct_rule(profile: dict, plan: dict | list) -> dict:
+    """Вставить правила плана перед общим правилом профиля.
+
+    Исключения идут туда же, куда общее правило (proxy или балансировщик
+    профиля с резервом): его цель копируется.
+    """
+    if isinstance(plan, list):
+        plan = {"first": [], "keep": [], "direct": plan}
+    rules = []
+    if plan["first"]:
+        rules.append(direct_rule(plan["first"]))
+    if plan["keep"]:
+        catch_all = profile["routing"]["rules"][-1]
+        target = {key: catch_all[key] for key in ("outboundTag", "balancerTag") if key in catch_all}
+        rules.append({"domain": domain_list([{"name": name, "match": "suffix"} for name in plan["keep"]]),
+                      **target, "type": "field"})
+    if plan["direct"]:
+        rules.append(direct_rule(plan["direct"]))
+    profile["routing"]["rules"][0:0] = rules
+    return profile
+
+
+def selection_revision(plan: dict | list) -> str:
+    if isinstance(plan, list):
+        plan = {"first": [], "keep": [], "direct": plan}
+    value = plan["direct"] if not plan["first"] and not plan["keep"] else plan
+    return hashlib.sha256(canonical(value).encode("ascii")).hexdigest()
+
+
+def load_ledger() -> dict:
+    """Отметки о выпуске профилей: {имя: {"export"|"auto": {...}}}."""
+    try:
+        raw = json.loads(LEDGER_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError, UnicodeDecodeError):
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    ledger: dict = {}
+    for name, kinds in raw.items():
+        if not isinstance(name, str) or not NAME_RE.fullmatch(name) or not isinstance(kinds, dict):
+            continue
+        for kind, mark in kinds.items():
+            if kind in ("export", "auto") and isinstance(mark, dict) and isinstance(mark.get("groups"), list) \
+                    and isinstance(mark.get("revision"), str):
+                groups = [group for group in mark["groups"] if group in CLIENT_DIRECT_GROUPS]
+                ledger.setdefault(name, {})[kind] = {"groups": groups, "revision": mark["revision"],
+                                                     "default": mark.get("default") is True,
+                                                     "at": int(mark.get("at") or 0)}
+    return ledger
+
+
+def save_ledger(ledger: dict) -> None:
+    payload = (json.dumps(ledger, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    atomic_write(LEDGER_FILE, payload, 0o600, (0, 0))
+    # Отметки нужны только для подсказки «выпустить заново»: без пакета они
+    # пропадут после перезагрузки FRONT, профиль от этого не меняется.
+    try:
+        seal_runtime()
+    except (OSError, subprocess.CalledProcessError):
+        print(
+            "Отметка о выпуске не сохранена в пакете: после перезагрузки FRONT профиль "
+            "может показаться устаревшим.",
+            file=sys.stderr,
+        )
+
+
+def record_export(name: str, kind: str, groups: list, plan: dict, default: bool = False) -> None:
+    """Отметить выпуск. Сбой записи не отменяет выпуск: профиль уже выдан.
+
+    default - профиль выпущен без --direct, с выбором по умолчанию с ENTRY: он
+    устаревает и тогда, когда меняется сам этот выбор (client-direct apply/remove).
+    """
+    try:
+        ledger = load_ledger()
+        ledger.setdefault(name, {})[kind] = {"groups": groups, "revision": selection_revision(plan),
+                                             "default": default, "at": int(time.time())}
+        save_ledger(ledger)
+    except OSError as error:
+        print(f"Отметка о выпуске не записана: {type(error).__name__}.", file=sys.stderr)
+
+
+def forget_export(name: str) -> None:
+    try:
+        ledger = load_ledger()
+        if ledger.pop(name, None) is not None:
+            save_ledger(ledger)
+    except OSError:
+        pass
+
+
+def profile_states(ledger: dict, document: dict | None, name: str) -> dict:
+    """{"export"|"auto": "fresh"|"stale"} по отметкам; пусто - отметки нет."""
+    states = {}
+    for kind, mark in ledger.get(name, {}).items():
+        groups = chosen_groups(document, None) if mark.get("default") else mark["groups"]
+        current = selection_revision(direct_plan(document, groups))
+        states[kind] = "fresh" if current == mark["revision"] else "stale"
+    return states
+
+
 def client_config(record: dict, settings: dict) -> dict:
     profile = base_profile(settings)
     profile["outbounds"] = [
@@ -556,24 +827,45 @@ def reserve_costs(count: int) -> list:
     ]
 
 
-def list_screen(ui: KalimeraUi, users: list, settings: dict) -> list:
+def profile_cell(states: dict) -> tuple:
+    """Ячейка «Профиль»: совпадает ли выпущенный JSON с нынешним списком «напрямую»."""
+    if not states:
+        return ("до списка или не выпускался", "WARN")
+    stale = [kind for kind, state in states.items() if state == "stale"]
+    if stale:
+        names = {"export": "export", "auto": "auto"}
+        return ("устарел: " + ", ".join(names[kind] for kind in sorted(stale)), "WARN")
+    return ("актуален", "OK")
+
+
+def list_screen(ui: KalimeraUi, users: list, settings: dict, document: dict | None = None,
+                ledger: dict | None = None) -> list:
     """vless-user list для терминала: таблица пользователей и итог внизу."""
     domains = settings.get("domains", {})
     domains = domains if isinstance(domains, dict) else {}
     words = {"direct": "напрямую", "cdn": "через CDN"}
+    ledger = ledger or {}
     out = ui.header("пользователи VLESS", "FRONT") + ui.section("ПОЛЬЗОВАТЕЛИ")
+    cells = {record["name"]: profile_cell(profile_states(ledger, document, record["name"])) for record in users}
     if users:
         out += ui.table(
-            ["Имя", "Режим", "Адрес входа"],
+            ["Имя", "Режим", "Адрес входа", "Профиль"],
             [
-                [record["name"], words.get(record["mode"], record["mode"]), domains.get(record["mode"], "-")]
+                [record["name"], words.get(record["mode"], record["mode"]), domains.get(record["mode"], "-"),
+                 cells[record["name"]]]
                 for record in users
             ],
         )
     else:
         out += ["  " + ui.paint("пользователей нет", "muted")]
     hints = ["профиль для импорта: vless-user export ИМЯ", "новый пользователь: vless-user create ИМЯ [direct|cdn]"]
-    status = "OK" if users else "WARN"
+    outdated = [name for name, cell in cells.items() if cell[1] == "WARN"]
+    if document is None:
+        hints.append("список «напрямую с телефона» ещё не получен с ENTRY: на ENTRY client-direct push")
+    elif outdated:
+        hints.append("выпустить заново: vless-user export ИМЯ (профиль с резервом - vless-user auto): "
+                     + ", ".join(outdated))
+    status = "OK" if users and not outdated and document is not None else "WARN"
     return out + [""] + ui.box(status, f"vless-user: пользователей {len(users)}", hints)
 
 
@@ -772,8 +1064,9 @@ def json_payload(profile: dict) -> bytes:
     return (json.dumps(profile, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
 
 
-def export_payload(record: dict, settings: dict) -> bytes:
-    return json_payload(client_config(record, settings))
+def export_payload(record: dict, settings: dict, plan: dict | list = ()) -> bytes:
+    plan = plan if isinstance(plan, dict) else list(plan)
+    return json_payload(with_direct_rule(client_config(record, settings), plan))
 
 
 def write_export(filename: str, payload: bytes) -> Path:
@@ -786,15 +1079,56 @@ def write_export(filename: str, payload: bytes) -> Path:
     return path
 
 
-def save_export(record: dict, settings: dict) -> Path:
-    return write_export(f"{record['name']}.json", export_payload(record, settings))
-
-
 def emit_export(path: Path, payload: bytes) -> None:
     sys.stdout.buffer.write(payload)
     sys.stdout.flush()
     print(f"Файл JSON сохранён: {path}", file=sys.stderr)
     print(f"Открыть конфигурацию: nano {path}", file=sys.stderr)
+
+
+def chosen_groups(document: dict | None, selection: list | None) -> list:
+    """Группы профиля: --direct или выбор по умолчанию с ENTRY."""
+    if selection is not None:
+        return list(selection)
+    return list(document["default"]) if document is not None else []
+
+
+def explain_direct(document: dict | None, groups: list, plan: dict) -> None:
+    if document is None:
+        print(
+            "Список «напрямую» ещё не получен с ENTRY: профиль выпущен без него. "
+            "На ENTRY: client-direct push (или kalimera-deploy --resume).",
+            file=sys.stderr,
+        )
+        return
+    entries = plan["first"] + plan["direct"]
+    if not entries:
+        print(
+            "Доменов «напрямую с телефона» в профиле нет: весь трафик идёт через каскад.",
+            file=sys.stderr,
+        )
+        return
+    print(
+        f"Напрямую с телефона, мимо каскада: группы {', '.join(groups)} ({len(entries)} доменов): "
+        "эти сайты видят адрес телефона.",
+        file=sys.stderr,
+    )
+    if plan["keep"]:
+        print(
+            "Остаются на каскаде, как на сервере (se-domain внутри доменов групп): "
+            + ", ".join(plan["keep"]) + ".",
+            file=sys.stderr,
+        )
+    print(
+        "Правило действует по имени сайта (TLS, HTTP, QUIC). Голос и видео звонков "
+        "идут по UDP на адрес без имени и остаются на каскаде.",
+        file=sys.stderr,
+    )
+    print(
+        "Маршрут «напрямую» есть только в JSON-профиле: ссылка vless:// маршрутов не "
+        "переносит. Импортируйте этот JSON целиком.",
+        file=sys.stderr,
+    )
 
 
 def require_enabled_mode(record: dict, settings: dict) -> None:
@@ -806,19 +1140,78 @@ def require_enabled_mode(record: dict, settings: dict) -> None:
         )
 
 
-def print_export(record: dict, settings: dict) -> Path:
+def print_export(record: dict, settings: dict, selection: list | None = None) -> Path:
     require_enabled_mode(record, settings)
-    path = save_export(record, settings)
-    emit_export(path, export_payload(record, settings))
+    document = load_client_direct()
+    groups = chosen_groups(document, selection)
+    plan = direct_plan(document, groups)
+    payload = export_payload(record, settings, plan)
+    path = write_export(f"{record['name']}.json", payload)
+    emit_export(path, payload)
+    explain_direct(document, groups, plan)
+    if document is not None:
+        record_export(record["name"], "export", groups, plan, default=selection is None)
     return path
 
 
-def print_auto_export(record: dict, settings: dict, reserves: list) -> Path:
+def print_auto_export(record: dict, settings: dict, reserves: list, selection: list | None = None) -> Path:
     require_enabled_mode(record, settings)
-    payload = json_payload(auto_config(record, settings, reserves))
+    document = load_client_direct()
+    groups = chosen_groups(document, selection)
+    plan = direct_plan(document, groups)
+    payload = json_payload(with_direct_rule(auto_config(record, settings, reserves), plan))
     path = write_export(f"{record['name']}-auto.json", payload)
     emit_export(path, payload)
+    explain_direct(document, groups, plan)
+    if document is not None:
+        record_export(record["name"], "auto", groups, plan, default=selection is None)
     return path
+
+
+def stale_report(users: list, document: dict | None) -> list:
+    """Строки для ENTRY: профили, которые нужно выпустить заново."""
+    ledger = load_ledger()
+    lines = []
+    for record in users:
+        states = profile_states(ledger, document, record["name"])
+        if not states:
+            lines.append(f"never\t{record['name']}")
+            continue
+        for kind in sorted(states):
+            if states[kind] == "stale":
+                lines.append(f"stale\t{record['name']}\t{kind}")
+    return lines
+
+
+def receive_client_direct(users: list, seal: bool) -> int:
+    """Принять список «напрямую» с ENTRY (stdin), записать, если он изменился."""
+    raw = sys.stdin.buffer.read(CLIENT_DIRECT_MAX_BYTES + 1)
+    if len(raw) > CLIENT_DIRECT_MAX_BYTES:
+        fail("Список «напрямую» отклонён: больше 512 КиБ", 2)
+    try:
+        document = clean_client_direct(json.loads(raw.decode("utf-8")))
+    except (UnicodeDecodeError, ValueError) as error:
+        fail(f"Список «напрямую» отклонён: {error}", 2)
+    payload = json_payload(document)
+    try:
+        current = CLIENT_DIRECT_FILE.read_bytes()
+    except OSError:
+        current = None
+    changed = current != payload
+    sealed = True
+    if changed:
+        atomic_write(CLIENT_DIRECT_FILE, payload, 0o600, (0, 0))
+        if seal:
+            try:
+                seal_runtime()
+            except (OSError, subprocess.CalledProcessError):
+                sealed = False
+    print(f"ok\t{document['revision']}\t{'changed' if changed else 'unchanged'}")
+    if not sealed:
+        print("seal\tfailed")
+    for line in stale_report(users, document):
+        print(line)
+    return 0
 
 
 def main() -> int:
@@ -829,8 +1222,13 @@ def main() -> int:
     create = subparsers.add_parser("create")
     create.add_argument("name")
     create.add_argument("mode", nargs="?", choices=("direct", "cdn"))
+    direct_help = (
+        "домены «напрямую с телефона»: all, none или группы через запятую "
+        f"({', '.join(CLIENT_DIRECT_GROUPS)}); без ключа - выбор по умолчанию с ENTRY"
+    )
     export = subparsers.add_parser("export")
     export.add_argument("name")
+    export.add_argument("--direct", type=direct_selection, default=None, help=direct_help)
     auto = subparsers.add_parser(
         "auto",
         help="профиль с резервным каскадом и автоматическим переключением",
@@ -844,6 +1242,9 @@ def main() -> int:
             "- читать из stdin"
         ),
     )
+    auto.add_argument("--direct", type=direct_selection, default=None, help=direct_help)
+    receive = subparsers.add_parser("client-direct-receive", help=argparse.SUPPRESS)
+    receive.add_argument("--no-seal", action="store_true")
     delete = subparsers.add_parser("delete")
     delete.add_argument("name")
     delete.add_argument("--yes", action="store_true")
@@ -866,7 +1267,7 @@ def main() -> int:
             # Таблица и итог - только в терминале; другим программам (deploy,
             # проверки) идёт прежняя строка «имя<TAB>режим».
             if ui.fancy:
-                ui.out(list_screen(ui, users, settings))
+                ui.out(list_screen(ui, users, settings, load_client_direct(), load_ledger()))
             else:
                 for record in users:
                     print(f"{record['name']}\t{record['mode']}")
@@ -878,14 +1279,16 @@ def main() -> int:
             record = next((item for item in users if item["name"] == args.name), None)
             if record is None:
                 fail(f"Пользователь {args.name} не найден", 2)
-            print_export(record, settings)
+            print_export(record, settings, args.direct)
             return 0
+        if args.command == "client-direct-receive":
+            return receive_client_direct(users, seal=not args.no_seal)
         if args.command == "auto":
             record = next((item for item in users if item["name"] == args.name), None)
             if record is None:
                 fail(f"Пользователь {args.name} не найден", 2)
             reserves = load_reserves(args.reserve, settings)
-            print_auto_export(record, settings, reserves)
+            print_auto_export(record, settings, reserves, args.direct)
             print(
                 "Профиль с резервом: основной каскад - этот FRONT, резервные "
                 "включаются по очереди, только когда недоступны все каскады "
@@ -952,6 +1355,7 @@ def main() -> int:
             persist_protected_state()
             (EXPORT_DIR / f"{args.name}.json").unlink(missing_ok=True)
             (EXPORT_DIR / f"{args.name}-auto.json").unlink(missing_ok=True)
+            forget_export(args.name)
             print(f"Пользователь {args.name} удалён")
             return 0
         except BaseException:

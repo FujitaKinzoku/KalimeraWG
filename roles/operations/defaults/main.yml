@@ -137,3 +137,20 @@ awg_client_port_path: /usr/local/sbin/awg-client-port
 # peer-файлами, в том же зашифрованном состоянии сервера (/etc/awg).
 awg_initial_client_marker_dir: /etc/awg/initial-clients
 awg_dns_policy_path: /usr/local/sbin/awg-dns-policy
+
+# Домены «напрямую с телефона» для профилей VLESS (команда client-direct,
+# docs/front-relay.md). Группы gov, banks и heavy - файл выпуска; ip-check,
+# telemetry, max и apps берутся из списка proxy-trackers. FRONT получает список
+# по отдельному ключу пользователя отчёта cascade-check (роль cascade_check:
+# cascade_check_client_direct_key_path - тот же путь).
+awg_client_direct_data_path: /etc/kalimera/client-direct.txt
+awg_client_direct_key_path: /etc/kalimera/cascade-check/client-direct_ed25519
+awg_client_direct_known_hosts_path: /etc/kalimera/cascade-check/known_hosts
+awg_client_direct_front_present: "{{ (groups['front'] | default([])) | length > 0 }}"
+awg_client_direct_front_host: >-
+  {{ hostvars[groups['front'][0]].ansible_host
+     if (groups['front'] | default([]) | length > 0) else '' }}
+awg_client_direct_front_port: >-
+  {{ hostvars[groups['front'][0]].ssh_listen_port |
+     default(hostvars[groups['front'][0]].ansible_port | default(22))
+     if (groups['front'] | default([]) | length > 0) else 22 }}

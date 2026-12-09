@@ -368,6 +368,21 @@
               - "{{ playbook_dir }}/../roles/operations/files/ru-proxy-capability.py"
           changed_when: false
 
+        - name: Формирование команды client-direct ENTRY
+          ansible.builtin.template:
+            src: "{{ playbook_dir }}/../roles/operations/templates/client-direct.py.j2"
+            dest: "{{ rendered_shell_root }}/client-direct"
+            mode: "0600"
+
+        - name: Проверка синтаксиса команды client-direct ENTRY
+          ansible.builtin.command:
+            argv:
+              - python3
+              - -m
+              - py_compile
+              - "{{ rendered_shell_root }}/client-direct"
+          changed_when: false
+
         - name: Исполняемая проверка обнаружения постороннего root SSH-ключа
           ansible.builtin.shell: |
             set -Eeuo pipefail

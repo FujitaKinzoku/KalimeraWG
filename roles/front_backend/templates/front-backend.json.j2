@@ -48,6 +48,7 @@
 #}
 {% set front_proxy_enabled = entry_ru_proxy_enabled | default(false) | bool %}
 {% set front_proxy_selected = front_proxy_enabled and (entry_ru_proxy_scope | default('all')) == 'selected' %}
+{% set front_warp_bypass = exit_warp_enabled | default(false) | bool %}
     {
       "type": "direct",
 {% if not front_proxy_selected %}
@@ -67,10 +68,21 @@
         "server": "entry-split-dns",
         "strategy": "ipv4_only"
       }
+    }{% endif %},
+{#
+   entry-domain («напрямую с ENTRY»): без метки маршрутизации, то есть обычным
+   маршрутом через WAN ENTRY и мимо RU-прокси даже в области all, как набор
+   force_entry_bank у клиентов AmneziaWG. Имя разрешает dnsmasq ENTRY, как и
+   клиентам AmneziaWG. Выход стоит последним: номера прежних выходов не меняются.
+#}
+    {
+      "type": "direct",
+      "tag": "direct-entry",
+      "domain_resolver": {
+        "server": "entry-split-dns",
+        "strategy": "ipv4_only"
+      }
     }
-{% else %}
-
-{% endif %}
   ],
 {#
    Российские назначения разрешает dnsmasq ENTRY, тот же, что обслуживает
@@ -116,7 +128,19 @@
         "tag": "front-se-domains",
         "format": "source",
         "path": "{{ reality_fallback_se_rule_set_path }}"
-      }{% if front_proxy_enabled %},
+      },
+      {
+        "type": "local",
+        "tag": "front-entry-domains",
+        "format": "source",
+        "path": "{{ reality_fallback_entry_rule_set_path | default('/etc/sing-box/reality/rules/entry-domains.json') }}"
+      }{% if front_warp_bypass %},
+      {
+        "type": "local",
+        "tag": "front-warp-bypass",
+        "format": "source",
+        "path": "{{ reality_fallback_warp_bypass_rule_set_path | default('/etc/sing-box/reality/rules/warp-bypass.json') }}"
+      }{% endif %}{% if front_proxy_enabled %},
       {
         "type": "local",
         "tag": "front-proxy-domains",
@@ -157,8 +181,11 @@
    сайт вне .ru/.рф и вне списков уходил через EXIT, хотя тот же сайт у клиента
    AmneziaWG выходит с ENTRY, а имя, указывающее на внутренний адрес, обходило
    запрет. Имя разрешает тот же резолвер, который потом использует выход:
-   российские зоны и списки - dnsmasq ENTRY, остальное - Unbound.
+   российские зоны и списки - dnsmasq ENTRY, остальное - Unbound. Имена из
+   warp-bypass разрешает dnsmasq: он кладёт их адреса в набор warp_bypass, по
+   которому ENTRY помечает пакеты для выхода EXIT мимо WARP.
 #}
+{% set front_entry_resolved = ['front-ru-domains'] + (['front-proxy-domains'] if front_proxy_enabled else []) + ['front-entry-domains'] + (['front-warp-bypass'] if front_warp_bypass else []) %}
       {
         "inbound": ["front-reality-in"],
         "domain_suffix": [".ru", ".xn--p1ai"],
@@ -168,7 +195,7 @@
       },
       {
         "inbound": ["front-reality-in"],
-        "rule_set": ["front-ru-domains"{% if front_proxy_enabled %}, "front-proxy-domains"{% endif %}],
+        "rule_set": ["{{ front_entry_resolved | join('", "') }}"],
         "action": "resolve",
         "server": "entry-split-dns",
         "strategy": "ipv4_only"
@@ -183,7 +210,7 @@
             "invert": true
           },
           {
-            "rule_set": ["front-ru-domains"{% if front_proxy_enabled %}, "front-proxy-domains"{% endif %}],
+            "rule_set": ["{{ front_entry_resolved | join('", "') }}"],
             "invert": true
           }
         ],
@@ -207,6 +234,17 @@
         "inbound": ["front-reality-in"],
         "ip_cidr": ["0.0.0.0/8", "100.64.0.0/10", "198.18.0.0/15"{% if (ansible_default_ipv4 | default({})).address | default('') %}, "{{ ansible_default_ipv4.address }}/32"{% endif %}],
         "action": "reject"
+      },
+{#
+   Порядок списков - как у клиентов AmneziaWG (docs/interactive-deploy.md):
+   entry-domain, затем se-domain, затем proxy-*, затем российские сети. Имя,
+   вложенное в домен другого списка, rule-set этого домена исключает сам
+   (ru-domain sync): действует самое длинное совпадение, как в dnsmasq.
+#}
+      {
+        "inbound": ["front-reality-in"],
+        "rule_set": ["front-entry-domains"],
+        "outbound": "direct-entry"
       },
       {
         "inbound": ["front-reality-in"],

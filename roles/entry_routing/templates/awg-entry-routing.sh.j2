@@ -55,6 +55,17 @@ readonly PROXY_ENABLED={{ 'true' if (entry_ru_proxy_enabled | default(false) | b
 readonly PROXY_SCOPE={{ 'selected' if ((entry_ru_proxy_enabled | default(false) | bool) and (entry_ru_proxy_scope | default('all')) == 'selected') else 'all' }}
 readonly PROXY_ADDRESS_FILE={{ entry_ru_proxy_address_file | default('/etc/awg/domain-policy/proxy-address') | quote }}
 readonly -a PROXY_SETS=(force_proxy force_proxy_net)
+# Сайты из списка warp-bypass (docs/exit-warp.md, «Сайты мимо WARP»): пакетам к
+# их адресам, уходящим в туннель до EXIT, ставится метка DSCP во внутреннем
+# заголовке; EXIT по ней выпускает соединение со своего адреса, мимо WARP, и
+# стирает метку. Набор адресов наполняет dnsmasq. Метку, которую поставил сам
+# клиент, цепочка стирает. 0 - выход через WARP выключен: цепочки нет.
+readonly WARP_MARK_CHAIN=KALIMERA-WARP-MARK
+# Отметка о том, что цепочка меток поставлена: без функции правила снимаются,
+# только если она есть, а не при каждом применении. /run пустеет вместе с
+# правилами iptables при перезагрузке.
+readonly WARP_MARK_STATE=/run/awg-entry-routing.warp-mark
+readonly WARP_BYPASS_DSCP={{ (entry_warp_bypass_dscp | int) if (exit_warp_enabled | default(false) | bool) else 0 }}
 
 interface_is_up() {
     local link
@@ -190,6 +201,21 @@ remove_state() {
     ip route flush table "$RU_TABLE" 2>/dev/null || true
     iptables -w 10 -t mangle -F "$CHAIN" 2>/dev/null || true
     iptables -w 10 -t mangle -X "$CHAIN" 2>/dev/null || true
+    remove_warp_mark
+}
+
+# Переходы в цепочку меток warp-bypass и сама цепочка. Переходы снимаются для
+# обоих туннелей до EXIT, даже если резервного сейчас нет.
+remove_warp_mark() {
+    local out_if _
+    for out_if in "${EXIT_IFS[@]}"; do
+        for _ in 1 2 3 4 5; do
+            iptables -w 10 -t mangle -D POSTROUTING -o "$out_if" -j "$WARP_MARK_CHAIN" 2>/dev/null || break
+        done
+    done
+    iptables -w 10 -t mangle -F "$WARP_MARK_CHAIN" 2>/dev/null || true
+    iptables -w 10 -t mangle -X "$WARP_MARK_CHAIN" 2>/dev/null || true
+    rm -f "$WARP_MARK_STATE"
 }
 
 if [[ "${1:-apply}" == remove ]]; then
@@ -219,6 +245,9 @@ ipset create ru_tmp hash:net family inet maxelem 65536 -exist
 # ссылаются на них и без включённого прокси.
 ipset create force_proxy hash:ip family inet timeout 86400 maxelem 262144 -exist
 ipset create force_proxy_net hash:net family inet maxelem 65536 -exist
+# warp_bypass наполняет dnsmasq по списку warp-bypass. Набор есть всегда: строки
+# dnsmasq ссылаются на него и без выхода через WARP.
+ipset create warp_bypass hash:ip family inet timeout 86400 maxelem 262144 -exist
 # Наборы из файлов загружаются во временный набор и подменяют рабочий одной
 # операцией. Раньше рабочий набор очищался и наполнялся заново: пока он был пуст,
 # адреса из proxy-address шли мимо прокси, а российские сети считались зарубежными
@@ -332,6 +361,31 @@ fi
     printf '%s\n' "-A $CHAIN -j RETURN" 'COMMIT'
 } >"$restore_file"
 iptables-restore -w 10 --noflush <"$restore_file"
+
+# Метка warp-bypass ставится в POSTROUTING: туда приходят и пересылаемые пакеты
+# клиентов AmneziaWG, и соединения backend FRONT (VLESS), которые ENTRY открывает
+# сам. Не в цепочке $CHAIN: её строго разбирает awg-health. Сбой меток не мешает
+# трафику: без метки сайт просто идёт через WARP, как без списка.
+if (( WARP_BYPASS_DSCP > 0 )); then
+    if {
+        printf '*mangle\n:%s - [0:0]\n-F %s\n' "$WARP_MARK_CHAIN" "$WARP_MARK_CHAIN"
+        printf '%s\n' "-A $WARP_MARK_CHAIN -m dscp --dscp $WARP_BYPASS_DSCP -j DSCP --set-dscp 0"
+        printf '%s\n' "-A $WARP_MARK_CHAIN -m set --match-set warp_bypass dst -j DSCP --set-dscp $WARP_BYPASS_DSCP"
+        printf 'COMMIT\n'
+    } | iptables-restore -w 10 --noflush; then
+        : >"$WARP_MARK_STATE"
+        for out_if in "${EXIT_IFS[@]}"; do
+            rule_exists mangle POSTROUTING -o "$out_if" -j "$WARP_MARK_CHAIN" ||
+                iptables -w 10 -t mangle -A POSTROUTING -o "$out_if" -j "$WARP_MARK_CHAIN" ||
+                echo "Переход в цепочку меток warp-bypass для $out_if не создан: сайты из списка идут через WARP." >&2
+        done
+    else
+        echo 'Цепочка меток warp-bypass не создана: сайты из списка идут через WARP.' >&2
+        remove_warp_mark
+    fi
+elif [[ -e "$WARP_MARK_STATE" ]]; then
+    remove_warp_mark
+fi
 
 for index in "${!CLIENT_IFS[@]}"; do
     client_if="${CLIENT_IFS[$index]}"

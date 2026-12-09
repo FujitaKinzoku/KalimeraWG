@@ -111,6 +111,65 @@ case "$command_name" in
         echo 'Разрешено: proxy-trackers list, proxy-trackers check [--banks] [--heavy], proxy-trackers apply [--banks] [--heavy] [--dry-run] [--no-check], proxy-trackers remove [--banks] [--heavy] [--dry-run]' >&2
         exit 2
         ;;
+    client-direct)
+        # Список доменов, которые телефон открывает напрямую, мимо каскада
+        # (профили VLESS). Аргументы проверяются здесь же: домены - только
+        # латиница, цифры, точка и дефис, группы - короткие имена; --server не
+        # больше одного раза. Служебные формы (document, push --quiet) вызывают
+        # deploy и таймер от root.
+        direct_allowed=0
+        if [[ $# -eq 0 ]] || [[ $# -eq 1 && ( $1 == list || $1 == push ) ]]; then
+            direct_allowed=1
+        elif [[ $# -eq 2 && $1 == show && $2 =~ ^[a-z][a-z-]{0,19}$ ]]; then
+            direct_allowed=1
+        elif [[ $# -ge 2 && ( $1 == add || $1 == del || $1 == apply || $1 == remove ) ]]; then
+            direct_allowed=1
+            direct_server=0
+            direct_count=0
+            if [[ $1 == add || $1 == del ]]; then
+                direct_pattern='^[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$'
+                direct_limit=200
+            else
+                direct_pattern='^[a-z][a-z-]{0,19}$'
+                direct_limit=20
+            fi
+            for argument in "${@:2}"; do
+                if [[ "$argument" == --server ]]; then
+                    if [[ $direct_server -eq 1 ]]; then
+                        direct_allowed=0
+                        break
+                    fi
+                    direct_server=1
+                elif [[ "$argument" =~ $direct_pattern ]]; then
+                    direct_count=$((direct_count + 1))
+                else
+                    direct_allowed=0
+                    break
+                fi
+            done
+            if [[ $direct_count -lt 1 || $direct_count -gt $direct_limit ]]; then
+                direct_allowed=0
+            fi
+        fi
+        if [[ $direct_allowed -eq 1 ]]; then
+            executable=/usr/local/sbin/client-direct
+            [[ -x "$executable" ]] || { echo 'Команда client-direct не установлена на этом сервере.' >&2; exit 127; }
+            exec "$executable" "$@"
+        fi
+        echo 'Разрешено: client-direct list, show ГРУППА, add|del ДОМЕН... [--server], apply|remove ГРУППА...|all [--server], push' >&2
+        exit 2
+        ;;
+    vless-user)
+        # client-direct-receive принимает список «напрямую» с ENTRY по отдельному
+        # ключу (роль cascade_check); через шлюз его не вызывают.
+        if [[ "${1:-}" == client-direct-receive ]]; then
+            echo 'Разрешено: vless-user list, create, export, auto, delete' >&2
+            exit 2
+        fi
+        executable=/usr/local/sbin/vless-user
+        [[ -x "$executable" ]] || { echo 'Команда vless-user не установлена на этом сервере.' >&2; exit 127; }
+        exec "$executable" "$@"
+        ;;
     soax-auto)
         # Служебные формы (tick, choose-login, status --json, balance --json и
         # --report) не пропускаются: их вызывают таймер, deploy и экраны сами, от root.
@@ -135,7 +194,7 @@ case "$command_name" in
         [[ -x "$executable" ]] || { echo 'Команда telegram-test не установлена на этом сервере.' >&2; exit 127; }
         exec "$executable"
         ;;
-    kalimera-status|kalimera-test|awg-health|server-audit|maintenance|update-all|vpn-user|vless-user|awg-mobile|awg-old|dns-status|dot-switch|doh-switch|reality-dest-switch|ru-domain|se-domain|entry-domain|proxy-domain|proxy-address|ru-proxy|ru-proxy-set|ru-direct-ports|f2b-reset|ssh-key-audit|kalimera-secretctl|self-heal|cascade-check|kalimera-updates)
+    kalimera-status|kalimera-test|awg-health|server-audit|maintenance|update-all|vpn-user|awg-mobile|awg-old|dns-status|dot-switch|doh-switch|reality-dest-switch|ru-domain|se-domain|entry-domain|proxy-domain|warp-bypass|proxy-address|ru-proxy|ru-proxy-set|ru-direct-ports|f2b-reset|ssh-key-audit|kalimera-secretctl|self-heal|cascade-check|kalimera-updates)
         executable="/usr/local/sbin/$command_name"
         [[ -x "$executable" ]] || { echo "Команда $command_name не установлена на этом сервере." >&2; exit 127; }
         # Команды состояния и списков в терминале выводятся в общем стиле KalimeraWG:
@@ -148,7 +207,7 @@ case "$command_name" in
             'dns-status ') render_title='DNS каскада' ;;
             'ru-proxy '|'ru-proxy status') render_title='российский прокси' ;;
             'vpn-user list') render_title='клиенты AmneziaWG' ;;
-            'ru-domain list'|'se-domain list'|'entry-domain list'|'proxy-domain list'|'proxy-address list'|'ru-direct-ports list')
+            'ru-domain list'|'se-domain list'|'entry-domain list'|'proxy-domain list'|'warp-bypass list'|'proxy-address list'|'ru-direct-ports list')
                 render_title="список $command_name" ;;
             'awg-mobile status') render_title='профиль mobile/AWG3+' ;;
             'awg-old status') render_title='профиль old' ;;

@@ -50,6 +50,20 @@ Cloudflare. Рукопожатие до 1 секунды - хорошо, 1-2 с�
 существуют, только пока трафик идёт через WARP. Интерфейс, таблица маршрутов,
 подмена адреса, ограничение MSS и правила отметок остаются всегда.
 
+Мимо WARP, с собственного адреса сервера, всегда выходят две группы
+соединений клиентов (ensure_exceptions):
+
+  * к адресам серверов самого каскада: ENTRY, второго EXIT и FRONT. Так
+    проверка адреса сервера «из-за рубежа», которую ENTRY ведёт через туннель
+    второго пути, приходит к проверяемому EXIT с адреса этого сервера, а не с
+    адреса Cloudflare, которому тот не отвечает;
+  * к сайтам из списка warp-bypass на ENTRY. Сам список на EXIT не попадает:
+    ENTRY ставит пакетам к адресам из него метку DSCP во внутреннем заголовке,
+    EXIT по ней выпускает новое соединение напрямую и стирает метку.
+
+Эти правила стоят перед правилами режима и действуют в любом режиме; если они
+не создаются, трафик идёт как без них - через WARP или напрямую.
+
 Состояние лежит в /run и после перезагрузки начинается заново. Выбор оператора
 (exit-warp off), журнал переключений, протокол, на котором туннель работал в
 последний раз, отложенные протоколы и текущий период перебоев хранятся в
@@ -266,11 +280,18 @@ EVENTS_KEPT = 50
 # прежней программой и переводится при чтении.
 LOGIC_VERSION = 2
 # Отметки соединений клиентов в conntrack: каким путём соединение вышло в
-# интернет. Значение 0x300000 под той же маской оставлено для второго туннеля.
+# интернет. 0x300000 под той же маской - соединение по списку warp-bypass: оно
+# всегда идёт напрямую, и переключения WARP его не обрывают.
 MARK_WARP = 0x100000
 MARK_DIRECT = 0x200000
+MARK_BYPASS = 0x300000
 MARK_MASK = 0x300000
 PATH_MARKS = {"warp": MARK_WARP, "direct": MARK_DIRECT}
+# Цепочка mangle, которая узнаёт соединения по списку warp-bypass по метке DSCP
+# от ENTRY. Переход в неё - из PREROUTING для пакетов из туннеля до ENTRY.
+BYPASS_CHAIN = "KALIMERA-WARP-BYPASS"
+# Сколько самое большее адресов серверов каскада выходит мимо WARP.
+SERVICE_ADDRESSES_MAX = 64
 # Сколько секунд самое большее весит одна проверка в оценке качества и в
 # накопленном сроке: проверка после пропущенного запуска таймера говорит об
 # одном моменте, а не обо всём перерыве.
@@ -311,6 +332,14 @@ class Config:
         self.table = int(document["table"])
         # Четыре приоритета подряд: два постоянных правила и два переключаемых.
         self.rule_priority = int(document["rule_priority"])
+        # Метка DSCP, которой ENTRY отмечает пакеты к сайтам из списка
+        # warp-bypass; 0 - обхода нет. Значение одно с entry_warp_bypass_dscp.
+        self.bypass_dscp = int(document.get("bypass_dscp", 0))
+        # Адреса серверов каскада (ENTRY, второй EXIT, FRONT): соединения клиентов
+        # и проверки ENTRY к ним выходят напрямую, мимо WARP.
+        self.service_addresses = sorted({
+            str(ipaddress.IPv4Address(str(item))) for item in document.get("service_addresses", [])
+        })
         self.listen_port = int(document["listen_port"])
         self.profile_path = Path(document["profile_path"])
         self.transit_interface = str(document["transit_interface"])
@@ -459,8 +488,15 @@ class Config:
             or self.notice_reminder_seconds < 1 or self.notice_daily_cap < 1 or self.notice_timeout < 1
         ):
             raise ValueError("сроки сообщений о перебоях WARP заданы неверно")
-        if self.rule_priority < 3:
-            raise ValueError("приоритет правил WARP должен быть не меньше 3: два правила отметок стоят перед ним")
+        if self.rule_priority < 5:
+            raise ValueError(
+                "приоритет правил WARP должен быть не меньше 5: перед ним стоят правила служебных адресов, "
+                "обхода WARP и отметок"
+            )
+        if not 0 <= self.bypass_dscp <= 63:
+            raise ValueError("метка DSCP обхода WARP должна быть от 0 до 63")
+        if len(self.service_addresses) > SERVICE_ADDRESSES_MAX:
+            raise ValueError(f"служебных адресов каскада больше {SERVICE_ADDRESSES_MAX}")
         if not 1 <= self.listen_port <= 65535 or not self.endpoint_ports:
             raise ValueError("порты туннеля WARP заданы неверно")
 
@@ -510,6 +546,16 @@ class Config:
     def sticky_priorities(self) -> list[int]:
         """Два правила отметок соединений: прямо перед четырьмя основными."""
         return [self.rule_priority - 2, self.rule_priority - 1]
+
+    @property
+    def service_priority(self) -> int:
+        """Правила адресов серверов каскада: раньше всех правил сторожа."""
+        return self.rule_priority - 4
+
+    @property
+    def bypass_priority(self) -> int:
+        """Правило соединений по списку warp-bypass: перед правилами отметок."""
+        return self.rule_priority - 3
 
 
 def load_config(path: Path = CONFIG_PATH) -> Config:
@@ -629,6 +675,8 @@ def empty_state(cfg: Config, now: int) -> dict:
         "samples": [],
         # Держатся ли соединения своего пути: проверяется один раз после запуска.
         "sticky": {"checked": False, "ok": False, "reason": ""},
+        # Действуют ли правила мимо WARP: служебные адреса и список warp-bypass.
+        "exceptions": {"ok": True, "reason": ""},
         "logic_error": "",
         # О какой ошибке решения уже ушло сообщение.
         "notified_error": "",
@@ -903,7 +951,7 @@ def read_state(cfg: Config, now: int) -> dict:
         return state
     for key, default in list(state.items()):
         if key in ("quality", "penalty", "departures", "lulls", "redial", "samples", "sticky", "backoff",
-                   "episode", "notices_day", "transport_line"):
+                   "episode", "notices_day", "transport_line", "exceptions"):
             continue
         value = saved.get(key, default)
         if default is None:
@@ -943,6 +991,9 @@ def read_state(cfg: Config, now: int) -> dict:
         migrate_v1(cfg, state, saved, now)
     else:
         clamp_v2(cfg, state, saved, now)
+    exceptions = saved.get("exceptions") if isinstance(saved.get("exceptions"), dict) else {}
+    reason = str(exceptions.get("reason") or "")[:300]
+    state["exceptions"] = {"ok": not reason, "reason": reason}
     state["logic"] = LOGIC_VERSION
     return state
 
@@ -1487,9 +1538,10 @@ def ensure_tunnel(cfg: Config, profile: dict, state: dict) -> str:
 
 def tear_down(cfg: Config) -> None:
     """Убрать всё, что программа создала в сети сервера: правила, таблицу, интерфейс."""
-    remove_rules(cfg.sticky_priorities + cfg.priorities)
+    remove_rules([cfg.service_priority, cfg.bypass_priority] + cfg.sticky_priorities + cfg.priorities)
     remove_firewall(cfg)
     remove_sticky_firewall(cfg)
+    remove_bypass_chain(cfg)
     run(["ip", "-4", "route", "flush", "table", str(cfg.table)])
     # Интерфейс MASQUE исчезает вместе со своей службой.
     stop_masque(cfg)
@@ -1664,17 +1716,193 @@ def cut_connections(cfg: Config, state: dict, path: str) -> None:
 
 
 def connection_counts(cfg: Config, state: dict) -> dict | None:
-    """Сколько соединений клиентов идёт каждым путём; None, если не посчитать (нужен root)."""
+    """Сколько соединений клиентов идёт каждым путём; None, если не посчитать (нужен root).
+
+    Ключ bypass - соединения по списку warp-bypass; он есть, только когда обход
+    включён.
+    """
     conntrack = shutil.which("conntrack")
     if not conntrack or not (state.get("sticky") or {}).get("ok") or os.geteuid() != 0:
         return None
+    marks = dict(PATH_MARKS)
+    if cfg.bypass_dscp:
+        marks["bypass"] = MARK_BYPASS
     counts = {}
-    for path, mark in PATH_MARKS.items():
+    for path, mark in marks.items():
         listed = run([conntrack, "-L", "-m", mark_text(mark)], timeout=10)
         if listed.returncode != 0:
             return None
         counts[path] = len([line for line in listed.stdout.splitlines() if line.strip()])
     return counts
+
+
+# --- Мимо WARP: адреса серверов каскада и список warp-bypass ---
+
+
+def service_rules(cfg: Config) -> list[tuple[int, list[str]]]:
+    """Соединения к адресам серверов каскада выходят напрямую.
+
+    Проверка адреса сервера «из-за рубежа» идёт с ENTRY через туннель второго
+    пути: этот EXIT пересылает её проверяемому серверу. Через WARP она пришла бы
+    с адреса Cloudflare, а проверяемый сервер отвечает только адресам ENTRY и
+    второго EXIT: проверка молчала бы при исправном сервере. Правила стоят
+    раньше правил отметок: соединение, открытое когда-то через WARP, тоже
+    уходит напрямую. ip rule показывает адрес без /32, так он и задаётся.
+    """
+    return [(cfg.service_priority, ["to", address, "lookup", "main"]) for address in cfg.service_addresses]
+
+
+def bypass_rules(cfg: Config) -> list[tuple[int, list[str]]]:
+    """Пакеты соединений по списку warp-bypass (отметка 0x300000) - в основную таблицу.
+
+    Отметку 0x300000/0x300000 правила отметок (0x100000 и 0x200000 под той же
+    маской) не узнают.
+    """
+    if not cfg.bypass_dscp:
+        return []
+    return [(cfg.bypass_priority, ["fwmark", mark_text(MARK_BYPASS), "lookup", "main"])]
+
+
+def bypass_chain_rules(cfg: Config) -> list[list[str]]:
+    """Правила цепочки обхода по порядку; порядок важен.
+
+    Первое отмечает новое соединение с меткой DSCP от ENTRY: только соединение
+    без отметки, поэтому открытое через WARP так и остаётся на WARP (его адрес в
+    записи NAT уже задан), а открытое напрямую - напрямую. Второе ставит отметку
+    каждому пакету такого соединения: от того, работают ли правила отметок
+    режима, это не зависит. Третье стирает метку DSCP: за пределы EXIT она не
+    уходит.
+    """
+    dscp = str(cfg.bypass_dscp)
+    return [
+        ["-m", "dscp", "--dscp", dscp, "-m", "connmark", "--mark", mark_text(0),
+         "-j", "CONNMARK", "--set-xmark", mark_text(MARK_BYPASS)],
+        ["-m", "connmark", "--mark", mark_text(MARK_BYPASS), "-j", "MARK", "--set-xmark", mark_text(MARK_BYPASS)],
+        ["-m", "dscp", "--dscp", dscp, "-j", "DSCP", "--set-dscp", "0"],
+    ]
+
+
+# По какому слову iptables -S узнаётся правило цепочки обхода на своём месте:
+# -S печатает метку DSCP по-своему (0x07), поэтому строки целиком не сравниваются.
+BYPASS_CHAIN_WORDS = ("CONNMARK", "MARK", "DSCP")
+
+
+def bypass_jump(cfg: Config) -> list[str]:
+    return ["-i", cfg.transit_interface, "-j", BYPASS_CHAIN]
+
+
+def chain_listing(chain: str) -> list[str] | None:
+    """Правила цепочки mangle строками iptables -S; None, если цепочки нет."""
+    listed = run([*IPTABLES, "-t", "mangle", "-S", chain])
+    if listed.returncode != 0:
+        return None
+    return [line for line in listed.stdout.splitlines() if line.startswith(f"-A {chain} ")]
+
+
+def bypass_chain_intact(cfg: Config) -> bool:
+    lines = chain_listing(BYPASS_CHAIN)
+    wanted = bypass_chain_rules(cfg)
+    if lines is None or len(lines) != len(wanted):
+        return False
+    for line, word in zip(lines, BYPASS_CHAIN_WORDS):
+        words = line.split()
+        if "-j" not in words or words[words.index("-j") + 1] != word:
+            return False
+    return all(
+        run([*IPTABLES, "-t", "mangle", "-C", BYPASS_CHAIN, *rule]).returncode == 0 for rule in wanted
+    )
+
+
+def ensure_bypass_chain(cfg: Config) -> str:
+    """Цепочка обхода и переход в неё; причина неудачи или ''.
+
+    Цепочка, в которой не хватает правила или правила стоят не по порядку,
+    собирается заново: пока она пуста, соединения идут обычным путём.
+    """
+    if not bypass_chain_intact(cfg):
+        run([*IPTABLES, "-t", "mangle", "-N", BYPASS_CHAIN])
+        if run([*IPTABLES, "-t", "mangle", "-F", BYPASS_CHAIN]).returncode != 0:
+            return "цепочка обхода WARP не создаётся"
+        for rule in bypass_chain_rules(cfg):
+            if run([*IPTABLES, "-t", "mangle", "-A", BYPASS_CHAIN, *rule]).returncode != 0:
+                # Без метки DSCP правила не узнать: соединения идут через WARP.
+                run([*IPTABLES, "-t", "mangle", "-F", BYPASS_CHAIN])
+                return "правила обхода WARP не создаются: нет модуля dscp или connmark"
+        if not bypass_chain_intact(cfg):
+            # iptables не узнаёт только что добавленные правила: без этой
+            # проверки цепочка собиралась бы заново каждые 10 секунд.
+            return "iptables не узнаёт добавленные правила обхода WARP"
+    jump = bypass_jump(cfg)
+    if run([*IPTABLES, "-t", "mangle", "-C", "PREROUTING", *jump]).returncode == 0:
+        return ""
+    if run([*IPTABLES, "-t", "mangle", "-A", "PREROUTING", *jump]).returncode != 0:
+        return "переход в цепочку обхода WARP не создаётся"
+    return ""
+
+
+def remove_bypass_chain(cfg: Config) -> None:
+    """Убрать переход и цепочку обхода, если цепочка есть."""
+    if chain_listing(BYPASS_CHAIN) is None:
+        return
+    for _ in range(5):
+        if run([*IPTABLES, "-t", "mangle", "-D", "PREROUTING", *bypass_jump(cfg)]).returncode != 0:
+            break
+    run([*IPTABLES, "-t", "mangle", "-F", BYPASS_CHAIN])
+    run([*IPTABLES, "-t", "mangle", "-X", BYPASS_CHAIN])
+
+
+def ensure_rule_group(priority: int, selectors: list[list[str]]) -> bool:
+    """Несколько правил с одним приоритетом: на месте ровно эти, иначе все заново.
+
+    Пустой список убирает все правила с этим приоритетом. Возвращает, на месте ли
+    правила.
+    """
+    present = read_rules()
+    if present is None:
+        return False
+    wanted = sorted(["from", "all", *selector] for selector in selectors)
+    if sorted(present.get(priority, [])) == wanted:
+        return True
+    if priority in present:
+        delete_rule(priority, len(present[priority]))
+    ready = True
+    for selector in selectors:
+        if run(["ip", "-4", "rule", "add", "priority", str(priority), *selector]).returncode != 0:
+            ready = False
+    return ready
+
+
+def ensure_exceptions(cfg: Config, state: dict) -> None:
+    """Правила мимо WARP: адреса серверов каскада и список warp-bypass.
+
+    Выполняется в начале каждой проверки, в любом режиме и даже без регистрации:
+    без правил режима WARP они ничего не меняют. Неудача ничего не
+    останавливает: соединения идут как без этих правил, через WARP или
+    напрямую, а причина один раз попадает в журнал и в exit-warp status.
+    """
+    problems = []
+    try:
+        if not ensure_rule_group(cfg.service_priority, [selector for _priority, selector in service_rules(cfg)]):
+            problems.append("правила служебных адресов не создаются")
+        if not ensure_rule_group(cfg.bypass_priority, [selector for _priority, selector in bypass_rules(cfg)]):
+            problems.append("правило обхода WARP не создаётся")
+        if cfg.bypass_dscp:
+            problem = ensure_bypass_chain(cfg)
+            if problem:
+                problems.append(problem)
+        else:
+            remove_bypass_chain(cfg)
+    except Exception as error:  # noqa: BLE001 - сбой правил мимо WARP не должен останавливать сторожа
+        problems.append(f"{type(error).__name__}: {error}")
+    reason = "; ".join(problems)[:300]
+    previous = str((state.get("exceptions") or {}).get("reason") or "")
+    if reason != previous:
+        log(
+            f"соединения мимо WARP идут обычным путём: {reason}"
+            if reason
+            else "правила мимо WARP (служебные адреса, список warp-bypass) снова на месте"
+        )
+    state["exceptions"] = {"ok": not reason, "reason": reason}
 
 
 # --- Проверки ---
@@ -3050,6 +3278,8 @@ def tick(cfg: Config, now: int | None = None) -> dict:
     if noted and state.get("obsolete_noted") != noted:
         log(f"настройки {noted} больше не используются: срок возврата на WARP считается по качеству туннеля")
     state["obsolete_noted"] = noted
+    # Раньше всего остального: без регистрации и при сбое туннеля тоже.
+    ensure_exceptions(cfg, state)
 
     profile, problem = read_profile(cfg)
     if profile is None:
@@ -3449,9 +3679,17 @@ def state_rows(cfg: Config, state: dict, now: int, connections: dict | None = No
                 f"обрываются при каждом переключении: {sticky.get('reason') or 'отметки недоступны'}",
                 "WARN",
             ))
+    rows += exception_rows(cfg, state, mode, connections)
+    beside = [
+        part for part, wanted in (
+            ("соединений к серверам каскада", bool(cfg.service_addresses)),
+            ("сайтов из списка warp-bypass на ENTRY", bool(cfg.bypass_dscp)),
+        ) if wanted
+    ]
     rows.append((
         "Что идёт через WARP",
         "трафик клиентов каскада" + (" и запросы резолвера EXIT" if cfg.resolver_user else "")
+        + (f", кроме {' и '.join(beside)}" if beside else "")
         + "; трафик самого сервера - всегда напрямую",
         "",
     ))
@@ -3460,6 +3698,45 @@ def state_rows(cfg: Config, state: dict, now: int, connections: dict | None = No
     else:
         rows.append(("Последняя проверка", f"{format_age(now - int(state['checked']))} назад", ""))
     return rows
+
+
+def exception_rows(cfg: Config, state: dict, mode: str, connections: dict | None) -> list[tuple[str, str, str]]:
+    """Строки о соединениях мимо WARP: адреса серверов каскада и список warp-bypass."""
+    if not cfg.service_addresses and not cfg.bypass_dscp:
+        return []
+    exceptions = state.get("exceptions") or {}
+    if not exceptions.get("ok", True):
+        return [(
+            "Мимо WARP",
+            f"не действует: {exceptions.get('reason') or 'правила не созданы'}; эти соединения идут "
+            "обычным путём",
+            "WARN",
+        )]
+    rows = []
+    if cfg.service_addresses:
+        count = len(cfg.service_addresses)
+        rows.append((
+            "Серверы каскада",
+            f"напрямую, мимо WARP: {count} {plural(count, 'адрес', 'адреса', 'адресов')} "
+            f"(правило {cfg.service_priority})",
+            "",
+        ))
+    if cfg.bypass_dscp:
+        value = "сайты из списка warp-bypass на ENTRY - напрямую, с адреса этого сервера"
+        if connections is not None and "bypass" in connections:
+            value += f"; соединений сейчас: {connections['bypass']}"
+        if mode in ("direct", "off", "unregistered"):
+            value += "; сейчас и так весь трафик идёт напрямую"
+        rows.append(("Обход WARP", value, ""))
+    return rows
+
+
+def plural(count: int, one: str, few: str, many: str) -> str:
+    if count % 10 == 1 and count % 100 != 11:
+        return one
+    if 2 <= count % 10 <= 4 and not 12 <= count % 100 <= 14:
+        return few
+    return many
 
 
 EVENT_TITLES = {
@@ -3507,15 +3784,20 @@ def report_row(cfg: Config, state: dict, now: int) -> tuple[str, str, str, str]:
     mode = state["mode"]
     since = f"с {format_time(int(state['since']))}"
     episode = state.get("episode")
+    exceptions = state.get("exceptions") or {}
+    note = ""
+    if (cfg.service_addresses or cfg.bypass_dscp) and not exceptions.get("ok", True):
+        # Сведения, а не новый уровень строки: соединения идут обычным путём.
+        note = f"; мимо WARP не действует: {exceptions.get('reason') or 'правила не созданы'}"
     if mode == "warp":
         value = f"без перерыва {format_age(now - int(state['since']))}"
         if isinstance(episode, dict):
             value += f" · с перебоями с {format_time(int(episode['start']))}"
-        return level, label + text, value, ""
+        return level, label + text, value + note, ""
     if mode == "off":
-        return level, label + text, since, "включить на этом сервере: exit-warp on"
+        return level, label + text, since + note, "включить на этом сервере: exit-warp on"
     if mode == "starting":
-        return level, label + text, since, ""
+        return level, label + text, since + note, ""
     hint = (
         "повторить регистрацию: kalimera-deploy --resume на ENTRY"
         if mode == "unregistered"
@@ -3530,7 +3812,7 @@ def report_row(cfg: Config, state: dict, now: int) -> tuple[str, str, str, str]:
         advice = prefer_advice(cfg)
         if advice:
             hint = f"{hint}. {advice}"
-    return level, label + text, since + reason, hint
+    return level, label + text, since + reason + note, hint
 
 
 def status_screen(cfg: Config, state: dict, now: int, ui: KalimeraUi, connections: dict | None = None) -> list[str]:

@@ -8,6 +8,11 @@ cascade_check_script_path: /usr/local/sbin/cascade-check
 cascade_check_key_dir: /etc/kalimera/cascade-check
 cascade_check_key_path: /etc/kalimera/cascade-check/id_ed25519
 cascade_check_known_hosts_path: /etc/kalimera/cascade-check/known_hosts
+# Второй ключ ENTRY для пользователя отчёта на FRONT: только передача списка
+# «напрямую с телефона» (client-direct) в vless-user client-direct-receive. Тот
+# же путь задаёт awg_client_direct_key_path роли operations.
+cascade_check_client_direct_key_path: /etc/kalimera/cascade-check/client-direct_ed25519
+cascade_check_client_direct_command: /usr/local/sbin/vless-user client-direct-receive
 cascade_check_user: "{{ security_cascade_report_user }}"
 cascade_check_home: /var/lib/kalimera-report
 cascade_check_ssh_port: "{{ ssh_listen_port | default(ansible_port | default(22)) }}"

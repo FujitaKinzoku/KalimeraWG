@@ -54,6 +54,12 @@ reality_fallback_se_rule_set_path: "{{ reality_fallback_rule_set_dir }}/se-domai
 # Клиенты AmneziaWG получают то же через ipset force_proxy и force_proxy_net.
 reality_fallback_proxy_rule_set_path: "{{ reality_fallback_rule_set_dir }}/proxy-domains.json"
 reality_fallback_proxy_address_rule_set_path: "{{ reality_fallback_rule_set_dir }}/proxy-addresses.json"
+# entry-domain («напрямую с ENTRY») для клиентов VLESS: у клиентов AmneziaWG тот
+# же список работает через ipset force_entry_bank.
+reality_fallback_entry_rule_set_path: "{{ reality_fallback_rule_set_dir }}/entry-domains.json"
+# warp-bypass (сайты, которые EXIT выпускает мимо WARP): клиентам VLESS он нужен
+# только при разрешении имени - адрес попадает в набор warp_bypass на ENTRY.
+reality_fallback_warp_bypass_rule_set_path: "{{ reality_fallback_rule_set_dir }}/warp-bypass.json"
 
 # Служебный REALITY-клиент, зарезервированный за FRONT-релеем. Отдельный UUID
 # не распространяется конечным пользователям и применяется только на участке

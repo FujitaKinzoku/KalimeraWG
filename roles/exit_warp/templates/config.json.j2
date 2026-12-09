@@ -7,6 +7,37 @@
 {% set exits = (groups | default({})).get('exit', []) %}
 {% set server_label = '' if exits | length < 2
    else ('основной EXIT' if (inventory_hostname | default('')) == exits[0] else 'резервный EXIT') %}
+{#
+  Адреса серверов каскада: соединения к ним выходят с адреса этого EXIT, мимо
+  WARP. ENTRY - адрес, с которым он соединяется с EXIT; второй EXIT - адрес из
+  inventory, как в правиле ответа на проверку адреса сервера (роль security);
+  FRONT - адрес, который зафиксировал установщик, и прежний на время замены.
+  Свой адрес не нужен: собственный трафик сервера через WARP не идёт.
+#}
+{% set hv = hostvars | default({}) %}
+{% set entry_host = (groups | default({})).get('entry', []) | first | default('') %}
+{% set entry_vars = hv[entry_host] if entry_host in hv else {} %}
+{% set service = [security_interserver_peer_ipv4 | default(''),
+                  entry_vars.get('runtime_secrets_advertise_ipv4', '')] %}
+{% for peer in exits if peer != (inventory_hostname | default('')) and peer in hv %}
+{%   set _ = service.append(hv[peer].get('runtime_secrets_advertise_ipv4', hv[peer].get('ansible_host', ''))) %}
+{% endfor %}
+{% set _ = service.append(entry_vars.get('front_public_ipv4', '')) %}
+{% if entry_vars.get('front_replacement_state', 'active') == 'prepared' %}
+{%   set _ = service.append(entry_vars.get('front_previous_public_ipv4', '')) %}
+{% endif %}
+{% for front in (groups | default({})).get('front', []) if front in hv %}
+{%   set _ = service.append(hv[front].get('ansible_host', '')) %}
+{% endfor %}
+{% set own = [ansible_host | default(''), runtime_secrets_advertise_ipv4 | default('')] | map('string') | list %}
+{% set service_addresses = [] %}
+{% for item in service | map('string') | reject('in', own) | unique | sort %}
+{%   set parts = item.split('.') %}
+{%   if parts | length == 4 and (parts | map('int') | map('string') | join('.')) == item
+        and (parts | map('int') | max) <= 255 %}
+{%     set _ = service_addresses.append(item) %}
+{%   endif %}
+{% endfor %}
 {% set targets = [] %}
 {% for target in exit_warp_probe_targets %}
 {% set _ = targets.append([target[0] | string, target[1] | int]) %}
@@ -17,6 +48,8 @@
   'interface': exit_warp_interface,
   'table': exit_warp_table | int,
   'rule_priority': exit_warp_rule_priority | int,
+  'bypass_dscp': exit_warp_bypass_dscp | int,
+  'service_addresses': service_addresses,
   'listen_port': exit_warp_listen_port | int,
   'profile_path': exit_warp_profile_path,
   'transit_interface': exit_awg_interface,
