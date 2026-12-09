@@ -208,6 +208,8 @@
     - {name: entry-domain}
     - {name: proxy-domain}
     - {name: proxy-address}
+    - {name: warp-bypass}
+    - {name: client-direct}
   when: awg_node_role == 'entry'
 
 - name: "Установка: администрирование - этап 10"
@@ -369,7 +371,7 @@
     dest: "/usr/local/sbin/{{ item }}"
     state: link
     force: true
-  loop: [ru-domain, se-domain, entry-domain, proxy-domain]
+  loop: [ru-domain, se-domain, entry-domain, proxy-domain, warp-bypass]
   when: awg_node_role == 'entry'
 
 - name: "Синхронизация: администрирование - этап 13"
@@ -646,3 +648,72 @@
     group: root
     mode: "0750"
   when: awg_node_role == 'entry'
+
+# --- Домены «напрямую с телефона»: команда client-direct (docs/front-relay.md) ---
+# Список нужен только профилям VLESS, но команда ставится на каждый ENTRY: без
+# FRONT она показывает группы и говорит, что передавать некуда.
+- name: "Установка групп доменов «напрямую с телефона»"
+  ansible.builtin.copy:
+    src: client-direct.txt
+    dest: "{{ awg_client_direct_data_path }}"
+    owner: root
+    group: root
+    mode: "0644"
+  when: awg_node_role == 'entry'
+
+- name: "Установка команды client-direct"
+  ansible.builtin.template:
+    src: client-direct.py.j2
+    dest: /usr/local/sbin/client-direct
+    owner: root
+    group: root
+    mode: "0750"
+  when: awg_node_role == 'entry'
+
+- name: "Установка модулей systemd передачи списка client-direct на FRONT"
+  ansible.builtin.template:
+    src: "{{ item }}.j2"
+    dest: "/etc/systemd/system/{{ item }}"
+    owner: root
+    group: root
+    mode: "0644"
+  loop:
+    - kalimera-client-direct-push.service
+    - kalimera-client-direct-push.timer
+  when:
+    - awg_node_role == 'entry'
+    - awg_client_direct_front_present | bool
+  notify: Перезагрузить модули systemd для администрирования
+
+- name: "Включение ежечасной передачи списка client-direct на FRONT"
+  ansible.builtin.systemd_service:
+    name: kalimera-client-direct-push.timer
+    enabled: true
+    state: started
+    daemon_reload: true
+  when:
+    - awg_node_role == 'entry'
+    - awg_client_direct_front_present | bool
+
+# FRONT убран из каскада: таймер больше не нужен.
+- name: "Остановка передачи списка client-direct без FRONT"
+  ansible.builtin.systemd_service:
+    name: kalimera-client-direct-push.timer
+    enabled: false
+    state: stopped
+  failed_when: false
+  when:
+    - awg_node_role == 'entry'
+    - not (awg_client_direct_front_present | bool)
+
+- name: "Удаление модулей systemd передачи списка client-direct без FRONT"
+  ansible.builtin.file:
+    path: "/etc/systemd/system/{{ item }}"
+    state: absent
+  loop:
+    - kalimera-client-direct-push.service
+    - kalimera-client-direct-push.timer
+  when:
+    - awg_node_role == 'entry'
+    - not (awg_client_direct_front_present | bool)
+  notify: Перезагрузить модули systemd для администрирования

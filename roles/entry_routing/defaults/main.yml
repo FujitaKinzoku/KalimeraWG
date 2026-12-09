@@ -20,3 +20,7 @@ entry_ru_proxy_udp_mode_path: /var/lib/awg-routing/proxy-udp.mode
 # Списки proxy-domain и proxy-address направляются в прокси в обеих областях.
 entry_ru_proxy_scope: all
 entry_ru_proxy_address_file: "{{ awg_domain_policy_dir | default('/etc/awg/domain-policy') }}/proxy-address"
+# Метка DSCP для сайтов из списка warp-bypass (docs/exit-warp.md): ENTRY ставит
+# её пакетам к их адресам перед туннелем до EXIT, когда включён выход через WARP.
+# Значение одно с exit_warp_bypass_dscp на EXIT; 0 выключает обход.
+entry_warp_bypass_dscp: 7

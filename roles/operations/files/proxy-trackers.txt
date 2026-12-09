@@ -132,9 +132,6 @@ tamtam.chat
 # Международный домен Яндекса и Мегамаркет под прежним именем.
 yandex.com
 sbermegamarket.ru
-# Rutube: API с VpnStatusResponse; само видео идёт с rtbcdn.ru напрямую, поэтому
-# rutube.ru не тяжёлый (раньше стоял в heavy).
-rutube.ru
 # Операторы связи: приложения операторов (Мой МТС - MTS GEO SDK и Group-IB SDK
 # по RKS Global).
 mymts.ru
@@ -210,5 +207,10 @@ calls.okcdn.ru
 2gis.com
 # Почта Mail.ru: в mail.ru входит Облако с загрузками.
 mail.ru
+# Rutube: владелец каскада относит его к объёмному трафику (видео и API одним
+# приложением). У API есть VpnStatusResponse: без --heavy rutube.ru остаётся на
+# прямом выходе с ENTRY, а с телефона его открывает группа heavy команды
+# client-direct.
+rutube.ru
 # RuStore сюда не входит: через него идут загрузки и обновления всех
 # приложений, а адрес ENTRY ему не важен. Добавить вручную: proxy-domain add rustore.ru

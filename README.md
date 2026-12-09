@@ -479,7 +479,7 @@ EXIT и FRONT экран свой.
 | Состояние сервера | `kalimera-status`, `awg-health --strict`, `server-audit` |
 | Клиенты AmneziaWG | `vpn-user ИМЯ ПРОФИЛЬ`, `vpn-user list`, `vpn-user export ИМЯ`, `vpn-user delete ИМЯ` |
 | Клиенты VLESS (на FRONT) | `vless-user create ИМЯ cdn`, `list`, `export`, `delete` |
-| Маршруты доменов | `ru-domain add`, `se-domain add`, `entry-domain add` |
+| Маршруты доменов | `ru-domain add`, `se-domain add`, `entry-domain add` (и для клиентов VLESS) |
 | Пути до EXIT (на ENTRY) | `exit-path status`, `exit-path check`, `exit-path drill` |
 | Выход через WARP (на EXIT) | `exit-warp status`, `exit-warp check`, `exit-warp off`, `exit-warp on`, `exit-warp transport masque|wireguard|auto` |
 | Повторно применить выпуск | `kalimera-deploy --resume` |
@@ -508,7 +508,8 @@ proxy-address add 203.0.113.0/24   # адрес или сеть через ро�
 | Задача | Команды |
 |---|---|
 | Самовосстановление | `self-heal status`: итог за неделю, что исправлено и что нет; `self-heal run`, `self-heal off`, `self-heal on` |
-| Клиенты VLESS (на FRONT) | один профиль на несколько каскадов: `vless-user auto ИМЯ ФАЙЛ`, см. [docs/front-relay.md](docs/front-relay.md) |
+| Клиенты VLESS (на FRONT) | один профиль на несколько каскадов: `vless-user auto ИМЯ ФАЙЛ`, см. [docs/front-relay.md](docs/front-relay.md); домены напрямую с телефона, мимо каскада (госуслуги, банки, объёмный трафик): `vless-user export ИМЯ --direct gov,banks`, список ведёт `client-direct` на ENTRY, см. [docs/interactive-deploy.md](docs/interactive-deploy.md#сайты-напрямую-с-телефона-client-direct) |
+| Сайты мимо WARP (на ENTRY) | `warp-bypass add ДОМЕН`: EXIT выпускает сайт со своего адреса, мимо Cloudflare WARP, см. [docs/exit-warp.md](docs/exit-warp.md) |
 | Российский прокси | `ru-proxy`, `ru-proxy-set`, `ru-direct-ports`; только выбранные адреса через прокси: `proxy-domain add`, `proxy-address add`; трекеры и проверки адреса одной командой: `proxy-trackers apply`, см. [docs/interactive-deploy.md](docs/interactive-deploy.md#трекеры-и-проверки-адреса-proxy-trackers); трафик через прокси по доменам: `ru-proxy traffic`, см. [docs/proxy-traffic.md](docs/proxy-traffic.md); сайты, которым SOAX отказывает по своим правилам, сами идут напрямую с ENTRY: `ru-proxy refused`, проверка без изменений: `proxy-trackers check`, см. [docs/proxy-refusals.md](docs/proxy-refusals.md) |
 | Автонастройка SOAX | `kalimera-deploy --resume --enable-soax-auto`: постоянная сессия SOAX с городом и оператором и запасными уровнями; `soax-auto status`, `soax-auto locations`; баланс аккаунта и на сколько хватит: `soax-auto balance`, о низком остатке - сообщение в Telegram; отдельный пакет SOAX для каждого каскада - тот же запуск с ключом администратора, см. [docs/soax-auto.md](docs/soax-auto.md) и [docs/soax-package.md](docs/soax-package.md) |
 | Включение функций | флаги устойчивости - в таблице раздела «Возможности»; кроме них `kalimera-deploy --resume --enable-ru-proxy`, `--enable-telegram`, `--enable-front-site`. Выключение: те же имена с `--disable-`. `--enable-standby-exit` спросит пароль sudo. Несколько флагов можно указать в одном запуске: `kalimera-deploy --resume --enable-exit-warp --enable-reverse-probe`; что включено и что можно включить, показывает раздел «КОМПОНЕНТЫ» на экране `kalimera` |

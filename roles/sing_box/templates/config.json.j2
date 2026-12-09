@@ -167,6 +167,20 @@
         "server": "bootstrap-unbound",
         "strategy": "ipv4_only"
       }
+    },
+{#
+  entry-domain: напрямую с ENTRY, как набор force_entry_bank у клиентов
+  AmneziaWG. Отдельный тег, а не direct-entry: сторож RU-прокси переписывает
+  выход правил reality-in, у которых он ru-socks или direct-entry, и отправил
+  бы список в SOAX.
+#}
+    {
+      "type": "direct",
+      "tag": "entry-list-direct",
+      "domain_resolver": {
+        "server": "bootstrap-unbound",
+        "strategy": "ipv4_only"
+      }
     }{% endif %}
   ],
   "route": {
@@ -200,7 +214,20 @@
         "tag": "reality-se-domains",
         "format": "source",
         "path": "{{ reality_fallback_se_rule_set_path }}"
-      }
+      },
+      {
+        "type": "local",
+        "tag": "reality-entry-domains",
+        "format": "source",
+        "path": "{{ reality_fallback_entry_rule_set_path | default('/etc/sing-box/reality/rules/entry-domains.json') }}"
+      }{% if exit_warp_enabled | default(false) | bool %},
+      {
+        "type": "local",
+        "tag": "reality-warp-bypass",
+        "format": "source",
+        "path": "{{ reality_fallback_warp_bypass_rule_set_path | default('/etc/sing-box/reality/rules/warp-bypass.json') }}"
+      }{% endif %}
+
     ],
 {% elif refusals_on %}
     "rule_set": [
@@ -241,6 +268,30 @@
       {
         "inbound": ["reality-in"],
         "action": "sniff"
+      },
+{% if exit_warp_enabled | default(false) | bool %}
+{#
+  warp-bypass: имя разрешает dnsmasq ENTRY и кладёт адрес в набор warp_bypass,
+  по которому ENTRY помечает пакеты для выхода EXIT мимо WARP. У правила нет
+  выхода, поэтому сторож RU-прокси его не переписывает.
+#}
+      {
+        "inbound": ["reality-in"],
+        "rule_set": ["reality-warp-bypass"],
+        "action": "resolve",
+        "server": "entry-split-dns",
+        "strategy": "ipv4_only"
+      },
+{% endif %}
+{#
+  entry-domain - первым из списков, как у клиентов AmneziaWG
+  (docs/interactive-deploy.md): entry-domain, затем se-domain, затем российские
+  правила. Вложенное имя другого списка rule-set исключает сам.
+#}
+      {
+        "inbound": ["reality-in"],
+        "rule_set": ["reality-entry-domains"],
+        "outbound": "entry-list-direct"
       },
 {#
   se-domain - операторский список «всегда через EXIT». У клиентов AmneziaWG
@@ -329,7 +380,15 @@
         "tag": "bootstrap-unbound",
         "server": "127.0.0.1",
         "server_port": {{ entry_dns_default_port }}
-      },
+      },{% if exit_warp_enabled | default(false) | bool and reality_fallback_enabled | default(false) | bool and not (front_backend_enabled | default(false) | bool) %}
+
+      {
+        "type": "udp",
+        "tag": "entry-split-dns",
+        "server": "{{ entry_client_listen_address }}",
+        "server_port": 53
+      },{% endif %}
+
       {
         "type": "https",
         "tag": "yandex-doh-ru",

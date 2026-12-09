@@ -924,7 +924,7 @@ class CatalogueTests(unittest.TestCase):
         "doh-switch": {"entry"}, "reality-dest-switch": {"entry"}, "ru-domain": {"entry"},
         "se-domain": {"entry"}, "entry-domain": {"entry"}, "proxy-domain": {"entry"},
         "proxy-address": {"entry"}, "ru-proxy": {"entry"}, "ru-proxy-set": {"entry"}, "ru-direct-ports": {"entry"},
-        "proxy-trackers": {"entry"}, "soax-auto": {"entry"},
+        "proxy-trackers": {"entry"}, "soax-auto": {"entry"}, "warp-bypass": {"entry"}, "client-direct": {"entry"},
     }
 
     def shell_commands(self) -> set[str]:

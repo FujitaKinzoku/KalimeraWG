@@ -60,6 +60,12 @@
               content: '{"version": 1, "rules": [{"domain_suffix": ["example.org"]}]}'
             - name: proxy-addresses
               content: '{"version": 1, "rules": [{"ip_cidr": ["198.51.100.0/24", "203.0.113.7"]}]}'
+            # entry-domain с вложенным именем другого списка: логическое правило
+            # «домен и не это имя», как его пишет ru-domain sync.
+            - name: entry-domains
+              content: '{"version": 1, "rules": [{"domain_suffix": ["example.net"]}, {"type": "logical", "mode": "and", "rules": [{"domain_suffix": ["example.com"]}, {"domain_suffix": ["music.example.com"], "invert": true}]}]}'
+            - name: warp-bypass
+              content: '{"version": 1, "rules": [{"domain_suffix": ["example.edu"]}]}'
 
         # Генерируется закреплённым бинарником на каждом запуске, а не хранится в
         # репозитории как литерал - так же, как это делает роль sing_box в
@@ -126,6 +132,8 @@
             reality_fallback_se_rule_set_path: "{{ sing_box_test_root }}/reality-se-domains.json"
             reality_fallback_proxy_rule_set_path: "{{ sing_box_test_root }}/reality-proxy-domains.json"
             reality_fallback_proxy_address_rule_set_path: "{{ sing_box_test_root }}/reality-proxy-addresses.json"
+            reality_fallback_entry_rule_set_path: "{{ sing_box_test_root }}/reality-entry-domains.json"
+            reality_fallback_warp_bypass_rule_set_path: "{{ sing_box_test_root }}/reality-warp-bypass.json"
             entry_exit_mark: "0x1"
             entry_ru_mark: "0x2"
             entry_wan_interface: lo
@@ -161,7 +169,9 @@
               - sing_box_test_front_backend.inbounds[0].tag == 'front-reality-in'
               - sing_box_test_front_backend.inbounds[0].users | length == 1
               - sing_box_test_front_backend.inbounds[0].users[0].name == 'front-service'
-              - sing_box_test_front_backend.outbounds | length == 2
+              - sing_box_test_front_backend.outbounds | length == 3
+              - sing_box_test_front_backend.outbounds[2].tag == 'direct-entry'
+              - sing_box_test_front_backend.outbounds[2].routing_mark is not defined
               - sing_box_test_front_backend.outbounds[0].tag == 'direct-exit'
               - sing_box_test_front_backend.outbounds[0].routing_mark == '0x1'
               - sing_box_test_front_backend.outbounds[1].tag == 'direct-ru'
@@ -205,6 +215,8 @@
             reality_fallback_se_rule_set_path: "{{ sing_box_test_root }}/reality-se-domains.json"
             reality_fallback_proxy_rule_set_path: "{{ sing_box_test_root }}/reality-proxy-domains.json"
             reality_fallback_proxy_address_rule_set_path: "{{ sing_box_test_root }}/reality-proxy-addresses.json"
+            reality_fallback_entry_rule_set_path: "{{ sing_box_test_root }}/reality-entry-domains.json"
+            reality_fallback_warp_bypass_rule_set_path: "{{ sing_box_test_root }}/reality-warp-bypass.json"
             entry_exit_mark: "0x1"
             entry_ru_mark: "0x2"
             entry_wan_interface: lo
@@ -504,7 +516,7 @@
               - sing_box_test_reality_rules[0].action == "sniff"
               - sing_box_test_reality_rules[2].inbound == ["reality-in"]
               - sing_box_test_reality_rules[2].action == "sniff"
-              - sing_box_test_reality_rules[4].domain_suffix == [".ru", ".xn--p1ai"]
+              - sing_box_test_reality_rules[5].domain_suffix == [".ru", ".xn--p1ai"]
             fail_msg: >-
               Правило sniff должно стоять сразу после hijack-dns и раньше
               доменных RU-правил REALITY, иначе клиент, присылающий уже
@@ -524,10 +536,13 @@
             sing_box_test_reality_rules: "{{ sing_box_test_reality_config.route.rules }}"
           ansible.builtin.assert:
             that:
-              - sing_box_test_reality_rules[3].rule_set == ["reality-se-domains"]
-              - sing_box_test_reality_rules[3].outbound == "direct-exit"
-              - sing_box_test_reality_rules[5].rule_set == ["reality-ru-domains"]
-              - sing_box_test_reality_rules[6].rule_set == ["reality-ru-zone"]
+              # entry-domain - первым из списков, как у клиентов AmneziaWG.
+              - sing_box_test_reality_rules[3].rule_set == ["reality-entry-domains"]
+              - sing_box_test_reality_rules[3].outbound == "entry-list-direct"
+              - sing_box_test_reality_rules[4].rule_set == ["reality-se-domains"]
+              - sing_box_test_reality_rules[4].outbound == "direct-exit"
+              - sing_box_test_reality_rules[6].rule_set == ["reality-ru-domains"]
+              - sing_box_test_reality_rules[7].rule_set == ["reality-ru-zone"]
             fail_msg: >-
               Правило se-domain должно стоять раньше всех RU-правил REALITY и
               вести в direct-exit, иначе операторское исключение «всегда через

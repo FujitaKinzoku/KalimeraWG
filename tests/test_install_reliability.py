@@ -594,5 +594,64 @@ class AnsibleTimeoutTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout[-2000:])
 
 
+
+class AnsibleStdinTests(unittest.TestCase):
+    """Данные из вывода одной задачи в stdin другой доходят байт в байт.
+
+    Живой deploy 2026-12-09 остановился на задаче «Передача: список «напрямую с
+    телефона» в vless-user»: Ansible, подставляя строку вида {...} в stdin,
+    превращал её в объект Python, и программа получала его представление с
+    одинарными кавычками вместо JSON. Задачи передают такие данные в base64.
+    """
+
+    TASKS = (
+        ("Передача: список «напрямую с телефона» в vless-user", "front_client_direct_document"),
+        ("Запись: ответ FRONT в состояние передачи client-direct на ENTRY", "front_client_direct_receive"),
+    )
+
+    def test_no_task_feeds_registered_output_to_stdin_unencoded(self) -> None:
+        for path in sorted((ROOT / "roles").glob("*/tasks/*.yml")) + sorted((ROOT / "playbooks").glob("*.yml")):
+            for item in tasks_of(yaml.safe_load(path.read_text(encoding="utf-8"))):
+                for module in ("ansible.builtin.command", "ansible.builtin.shell"):
+                    body = item.get(module)
+                    stdin = body.get("stdin") if isinstance(body, dict) else None
+                    if isinstance(stdin, str) and re.search(r"\{\{\s*\w+\.stdout\s*\}\}", stdin):
+                        with self.subTest(task=item.get("name"), file=path.name):
+                            self.fail("вывод задачи в stdin без base64 или to_json")
+
+    def test_client_direct_documents_reach_the_programs_unchanged(self) -> None:
+        if PLAYBOOK is None or os.name == "nt":
+            self.skipTest("нужен ansible-playbook на Linux")
+        # Без true/false/null: такую строку Ansible разбирал как литерал Python.
+        document = json.dumps({"version": 1, "revision": "ab" * 32, "groups": {"gov": ["gosuslugi.ru"]},
+                               "default": ["gov"], "count": 3}, ensure_ascii=False)
+        steps = []
+        for name, registered in self.TASKS:
+            body = task("roles/front/tasks/main.yml", name)["ansible.builtin.command"]
+            self.assertIn("--base64", body["argv"], name)
+            steps.append({"ansible.builtin.command": {"argv": ["printf", "%s", document]},
+                          "register": registered, "changed_when": False})
+            steps.append({"name": name, "register": "received", "changed_when": False,
+                          "ansible.builtin.command": {"argv": ["base64", "-d"], "stdin": body["stdin"]}})
+            steps.append({"ansible.builtin.assert": {"that": ["received.stdout == " + json.dumps(document)]}})
+        steps.append({"ansible.builtin.command": {"argv": ["printf", "%s", document]},
+                      "register": "plain_source", "changed_when": False})
+        steps.append({"ansible.builtin.command": {"argv": ["cat"], "stdin": "{{ plain_source.stdout }}"},
+                      "register": "plain", "changed_when": False})
+        steps.append({"ansible.builtin.debug": {"msg": "PLAIN={{ plain.stdout }}"}})
+        play = [{"hosts": "localhost", "gather_facts": False, "tasks": steps}]
+        with tempfile.TemporaryDirectory() as folder:
+            book = Path(folder) / "play.yml"
+            book.write_text(yaml.safe_dump(play, allow_unicode=True), encoding="utf-8")
+            env = {key: value for key, value in os.environ.items() if not key.startswith("ANSIBLE_")}
+            env.update({"ANSIBLE_NOCOLOR": "1", "ANSIBLE_LOCALHOST_WARNING": "False",
+                        "ANSIBLE_LOCAL_TEMP": str(Path(folder) / "tmp")})
+            result = subprocess.run([PLAYBOOK, "-i", "localhost,", "-c", "local", str(book)], capture_output=True,
+                                    text=True, check=False, env=env, timeout=300)
+        self.assertEqual(result.returncode, 0, result.stdout[-3000:] + result.stderr[-2000:])
+        # Прежний способ действительно портит данные: это и остановило deploy.
+        self.assertIn("PLAIN={'version': 1", result.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()

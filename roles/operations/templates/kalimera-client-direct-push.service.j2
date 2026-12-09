@@ -1,0 +1,14 @@
+[Unit]
+Description=Передача списка «напрямую с телефона» на FRONT (client-direct)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+# Недоступный FRONT службу сбоем не помечает: причина видна в client-direct
+# list, следующая попытка - через час. Повтор нужен и после перезагрузки FRONT,
+# и для новых сайтов автоматического списка отказов SOAX.
+ExecStart=/usr/local/sbin/client-direct push --quiet
+TimeoutStartSec=2min
+Nice=10
+UMask=0077

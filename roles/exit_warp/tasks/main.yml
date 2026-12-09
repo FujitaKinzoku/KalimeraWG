@@ -18,7 +18,9 @@
       - exit_warp_interface is match('^[a-z][a-z0-9_-]{0,14}$')
       - exit_warp_interface != exit_awg_interface
       - exit_warp_table | int >= 1
-      - exit_warp_rule_priority | int >= 3
+      - exit_warp_rule_priority | int >= 5
+      - exit_warp_bypass_dscp | int >= 0
+      - exit_warp_bypass_dscp | int <= 63
       - exit_warp_rule_priority | int + 3 < 32766
       - exit_warp_listen_port | int >= 1024
       - exit_warp_listen_port | int <= 65535

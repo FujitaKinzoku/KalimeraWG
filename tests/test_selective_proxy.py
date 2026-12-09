@@ -719,7 +719,7 @@ class ProxyDomainTests(ShellCase):
         start = text.index("write_reality_rule_set() {")
         block = text[start:text.index("restore_state() {", start)]
         self.assertIn('write_reality_rule_set "$DIR/proxy-domain"', block)
-        self.assertIn('{"domain_suffix": $domains}', block)
+        self.assertIn('rules = [{"domain_suffix": plain}] if plain else []', block)
         self.assertIn("reality_fallback_proxy_rule_set_path", block)
         # Откат возвращает rule-set к восстановленным спискам и не очищает наборы ipset.
         restore = text[text.index("restore_state() {"):text.index("cleanup() {")]
@@ -920,10 +920,10 @@ class FrontBackendTests(unittest.TestCase):
 
     def test_without_proxy_nothing_changes(self) -> None:
         document = self.backend(entry_ru_proxy_enabled=False)
-        self.assertEqual([item["tag"] for item in document["outbounds"]], ["direct-exit", "direct-ru"])
+        self.assertEqual([item["tag"] for item in document["outbounds"]], ["direct-exit", "direct-ru", "direct-entry"])
         self.assertEqual(self.outbound(document, "direct-ru")["routing_mark"], "0x2")
         self.assertIsNone(self.proxy_rule(document))
-        self.assertEqual(len(document["route"]["rule_set"]), 3)
+        self.assertEqual(len(document["route"]["rule_set"]), 4)
 
     def test_missing_variables_mean_no_proxy(self) -> None:
         document = self.backend()
@@ -943,7 +943,7 @@ class FrontBackendTests(unittest.TestCase):
     def test_all_scope_sends_the_lists_with_the_russian_traffic(self) -> None:
         document = self.backend(entry_ru_proxy_enabled=True, entry_ru_proxy_scope="all")
         self.assertEqual(self.outbound(document, "direct-ru")["routing_mark"], "0x2")
-        self.assertEqual([item["tag"] for item in document["outbounds"]], ["direct-exit", "direct-ru"])
+        self.assertEqual([item["tag"] for item in document["outbounds"]], ["direct-exit", "direct-ru", "direct-entry"])
         self.assertEqual(self.proxy_rule(document)["outbound"], "direct-ru")
 
     def test_proxy_lists_stand_between_se_domain_and_russian_rules(self) -> None:
@@ -953,11 +953,13 @@ class FrontBackendTests(unittest.TestCase):
                 rules = document["route"]["rules"]
                 self.assertEqual(rules[0]["action"], "sniff")
                 self.assertEqual(rules[1]["action"], "hijack-dns")
-                # Дальше идут resolve и запрет внутренних адресов; порядок выходов прежний.
+                # Дальше идут resolve и запрет внутренних адресов; затем выходы в
+                # порядке AmneziaWG: entry-domain, se-domain, proxy-*, российские.
                 exits = [rule for rule in rules if "outbound" in rule]
-                self.assertEqual(exits[0]["rule_set"], ["front-se-domains"])
-                self.assertEqual(exits[1], self.proxy_rule(document))
-                self.assertEqual(exits[2]["domain_suffix"], [".ru", ".xn--p1ai"])
+                self.assertEqual(exits[0]["rule_set"], ["front-entry-domains"])
+                self.assertEqual(exits[1]["rule_set"], ["front-se-domains"])
+                self.assertEqual(exits[2], self.proxy_rule(document))
+                self.assertEqual(exits[3]["domain_suffix"], [".ru", ".xn--p1ai"])
                 tags = [item["tag"] for item in document["route"]["rule_set"]]
                 self.assertEqual(tags[-2:], ["front-proxy-domains", "front-proxy-addresses"])
 
@@ -1011,10 +1013,10 @@ class PolicyWiringTests(unittest.TestCase):
         self.assertIn("- {name: proxy-domain}", tasks)
         self.assertIn("- {name: proxy-address}", tasks)
         self.assertIn("- {src: proxy-address.sh.j2, dest: proxy-address}", tasks)
-        self.assertIn("loop: [ru-domain, se-domain, entry-domain, proxy-domain]", tasks)
+        self.assertIn("loop: [ru-domain, se-domain, entry-domain, proxy-domain, warp-bypass]", tasks)
         self.assertIn("argv: [/usr/local/sbin/proxy-address, sync]", tasks)
         gateway = GATEWAY.read_text(encoding="utf-8")
-        self.assertIn("|entry-domain|proxy-domain|proxy-address|ru-proxy|", gateway)
+        self.assertIn("|entry-domain|proxy-domain|warp-bypass|proxy-address|ru-proxy|", gateway)
         tools = SHELL_TOOLS.read_text(encoding="utf-8")
         self.assertIn('function proxy-domain { _kalimera_admin proxy-domain "$@"; }', tools)
         self.assertIn('function proxy-address { _kalimera_admin proxy-address "$@"; }', tools)

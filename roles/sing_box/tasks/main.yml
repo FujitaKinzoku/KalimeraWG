@@ -701,6 +701,26 @@
   changed_when: false
   when: reality_fallback_enabled | default(false) | bool
 
+# entry-domain и warp-bypass: на них ссылаются конфигурации backend FRONT и
+# прежнего REALITY, а sing-box check без файла локального rule-set завершается
+# ошибкой. Настоящее содержимое пишет ru-domain sync позже в этом же deploy.
+- name: "Проверка: заготовки rule-set REALITY для entry-domain и warp-bypass"
+  ansible.builtin.shell:
+    cmd: |
+      set -Eeuo pipefail
+      path={{ item | quote }}
+      if [[ ! -s "$path" ]] || ! jq -e '.version and (.rules != null)' "$path" >/dev/null 2>&1; then
+        printf '{"version": 1, "rules":[]}\n' >"$path"
+        chown root:root "$path"
+        chmod 0644 "$path"
+      fi
+    executable: /bin/bash
+  loop:
+    - "{{ reality_fallback_entry_rule_set_path }}"
+    - "{{ reality_fallback_warp_bypass_rule_set_path }}"
+  changed_when: false
+  when: reality_fallback_enabled | default(false) | bool
+
 # Область selected разделяет российские сети и списки proxy-* по разным выходам.
 # Прежний REALITY внутри общей службы sing-box этого не умеет: watchdog
 # переключает там все российские правила разом.

@@ -287,6 +287,7 @@ def reality_variables(root: Path, private_key: str = "x", uuid: str = "00000000-
         "reality_fallback_ru_rule_set_path": str(root / "ru.json"),
         "reality_fallback_ru_zone_rule_set_path": str(root / "zone.json"),
         "reality_fallback_se_rule_set_path": str(root / "se.json"),
+        "reality_fallback_entry_rule_set_path": str(root / "entry.json"),
     }
 
 
@@ -305,7 +306,7 @@ class RealSingBoxCheckTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
-        for name in ("ru.json", "zone.json", "se.json"):
+        for name in ("ru.json", "zone.json", "se.json", "entry.json"):
             (self.root / name).write_text('{"version": 1, "rules": []}\n', encoding="utf-8")
 
     def variants(self, binary: str) -> dict[str, dict]:

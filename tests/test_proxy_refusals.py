@@ -1522,6 +1522,7 @@ def reality(root: Path, private_key: str = "x") -> dict:
         "entry_exit_mark": "0x1", "reality_fallback_ru_rule_set_path": str(root / "ru.json"),
         "reality_fallback_ru_zone_rule_set_path": str(root / "zone.json"),
         "reality_fallback_se_rule_set_path": str(root / "se.json"),
+        "reality_fallback_entry_rule_set_path": str(root / "entry.json"),
     }
 
 
@@ -1673,7 +1674,7 @@ class TemplateTests(unittest.TestCase):
             self.skipTest("KALIMERA_TEST_SING_BOX не задан")
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            for name in ("ru.json", "zone.json", "se.json"):
+            for name in ("ru.json", "zone.json", "se.json", "entry.json"):
                 (root / name).write_text('{"version": 1, "rules": []}\n', encoding="utf-8")
             rule_set = root / "rule-set.json"
             rule_set.write_text(json.dumps({"version": 3, "rules": [{"domain_suffix": ["gosuslugi.ru"]},
@@ -2663,7 +2664,8 @@ class RealSingBoxRealityTests(unittest.TestCase):
         documents = {"refused.json": {"version": 3, "rules": [{"domain_suffix": ["gov.example.org"]}]},
                      "ru.json": {"version": 1, "rules": []},
                      "zone.json": {"version": 1, "rules": [{"ip_cidr": ["127.0.0.1/32"]}]},
-                     "se.json": {"version": 1, "rules": []}}
+                     "se.json": {"version": 1, "rules": []},
+                     "entry.json": {"version": 1, "rules": []}}
         for name, document in documents.items():
             (root / name).write_text(json.dumps(document), encoding="utf-8")
         rendered = render_config(entry_proxy_refusal_fallback_enabled=True,
@@ -2676,7 +2678,8 @@ class RealSingBoxRealityTests(unittest.TestCase):
                          {"type": "mixed", "tag": "ru-tun", "listen": "127.0.0.1", "listen_port": ru_tun}],
             "outbounds": [{"type": "socks", "tag": "ru-socks", "server": "127.0.0.1", "server_port": closed_port(),
                            "version": "5"},
-                          {"type": "direct", "tag": "ru-refused-direct"}, {"type": "direct", "tag": "direct-exit"}],
+                          {"type": "direct", "tag": "ru-refused-direct"}, {"type": "direct", "tag": "direct-exit"},
+                          {"type": "direct", "tag": "entry-list-direct"}],
             "route": {"final": "ru-socks", "rule_set": rendered["route"]["rule_set"], "rules": rules},
         }
         path = root / "config.json"

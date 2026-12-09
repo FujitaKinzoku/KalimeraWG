@@ -371,9 +371,10 @@ class FrontBackendRouteTests(unittest.TestCase):
                         self.assertEqual(rule["inbound"], ["front-reality-in"])
 
     def test_proxy_domains_use_the_entry_resolver_only_with_the_proxy(self) -> None:
-        self.assertEqual(self.rules()[3]["rule_set"], ["front-ru-domains"])
+        # entry-domain тоже разрешает dnsmasq ENTRY: тот же резолвер, что у AmneziaWG.
+        self.assertEqual(self.rules()[3]["rule_set"], ["front-ru-domains", "front-entry-domains"])
         self.assertEqual(self.rules(entry_ru_proxy_enabled=True)[3]["rule_set"],
-                         ["front-ru-domains", "front-proxy-domains"])
+                         ["front-ru-domains", "front-proxy-domains", "front-entry-domains"])
 
     def test_the_address_of_the_server_itself_is_refused(self) -> None:
         rules = self.rules(ansible_default_ipv4={"address": "203.0.113.7"})

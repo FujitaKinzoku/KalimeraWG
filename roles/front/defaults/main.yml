@@ -29,6 +29,10 @@ front_xray_group: xray
 # аутентифицированный пакет runtime-secrets.
 front_vless_users_path: "{{ front_xray_state_dir }}/users.json"
 front_vless_client_settings_path: "{{ front_xray_state_dir }}/client-settings.json"
+# Список «напрямую с телефона» с ENTRY (client-direct) и отметки о выпуске
+# профилей: по ним vless-user называет профили, которые нужно выпустить заново.
+front_vless_client_direct_path: "{{ front_xray_state_dir }}/client-direct.json"
+front_vless_export_ledger_path: "{{ front_xray_state_dir }}/vless-exports.json"
 front_vless_user_command_path: /usr/local/sbin/vless-user
 front_vless_export_dir: /run/kalimera-vless-exports
 front_vless_initial_user_name: initial

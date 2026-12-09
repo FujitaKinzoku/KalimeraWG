@@ -32,6 +32,7 @@ BLOCK_FILES = (
     "roles/exit_reverse_probe/files/kalimera-reverse-probe.py",
     "roles/sing_box/files/kalimera-proxy-stats.py",
     "roles/entry_soax_auto/files/kalimera-soax-auto.py",
+    "roles/operations/templates/client-direct.py.j2",
 )
 START, END = "# >>> kalimera-ui", "# <<< kalimera-ui"
 Ui = deploy_progress.KalimeraUi

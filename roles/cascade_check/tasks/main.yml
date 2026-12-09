@@ -33,6 +33,22 @@
     creates: "{{ cascade_check_key_path }}"
   when: awg_node_role == 'entry'
 
+- name: Ключ передачи списка client-direct на FRONT (только vless-user client-direct-receive)
+  ansible.builtin.command:
+    argv:
+      - /usr/bin/ssh-keygen
+      - -q
+      - -t
+      - ed25519
+      - -N
+      - ""
+      - -C
+      - kalimerawg-client-direct
+      - -f
+      - "{{ cascade_check_client_direct_key_path }}"
+    creates: "{{ cascade_check_client_direct_key_path }}"
+  when: awg_node_role == 'entry'
+
 - name: Файл доверенных ключей cascade-check на ENTRY
   ansible.builtin.file:
     path: "{{ cascade_check_known_hosts_path }}"
@@ -70,8 +86,10 @@
     group: root
     mode: "0440"
     content: |
-      # Управляется Ansible. Пользователь отчёта получает только одну команду.
+      # Управляется Ansible. Пользователь отчёта получает только одну команду,
+      # на FRONT - ещё приём списка «напрямую с телефона» от ENTRY (client-direct).
       {{ security_cascade_report_user }} ALL=(root) NOPASSWD: {{ cascade_check_report_path }} --tsv
+      {{ (security_cascade_report_user ~ ' ALL=(root) NOPASSWD: ' ~ cascade_check_client_direct_command) if awg_node_role == 'front' else '# Приём списка client-direct есть только на FRONT.' }}
     validate: /usr/sbin/visudo -cf %s
   when: awg_node_role in ['exit', 'front']
 
@@ -82,15 +100,53 @@
   register: cascade_check_entry_public_key_file
   when: awg_node_role in ['exit', 'front']
 
-- name: Ключ ENTRY только для отчёта - адрес ENTRY и одна команда
+# Тот же ключ создаёт play ENTRY; здесь - на случай отдельного запуска play FRONT.
+- name: Ключ передачи списка client-direct на ENTRY для FRONT
+  ansible.builtin.command:
+    argv:
+      - /usr/bin/ssh-keygen
+      - -q
+      - -t
+      - ed25519
+      - -N
+      - ""
+      - -C
+      - kalimerawg-client-direct
+      - -f
+      - "{{ cascade_check_client_direct_key_path }}"
+    creates: "{{ cascade_check_client_direct_key_path }}"
+  delegate_to: "{{ groups['entry'][0] }}"
+  when: awg_node_role == 'front'
+
+- name: Чтение публичного ключа передачи списка client-direct с ENTRY
+  ansible.builtin.slurp:
+    src: "{{ cascade_check_client_direct_key_path }}.pub"
+  delegate_to: "{{ groups['entry'][0] }}"
+  register: cascade_check_client_direct_public_key_file
+  when: awg_node_role == 'front'
+
+# Каждый ключ выполняет только свою команду: отчёт - kalimera-report, второй ключ
+# на FRONT - приём списка «напрямую с телефона». exclusive: в файле нет других
+# ключей, поэтому параметры записаны в строке каждого ключа.
+- name: Ключи ENTRY только для отчёта и списка client-direct - адрес ENTRY и одна команда
   ansible.posix.authorized_key:
     user: "{{ security_cascade_report_user }}"
-    key: "{{ cascade_check_entry_public_key_file.content | b64decode | trim }}"
-    key_options: >-
-      from="{{ security_cascade_report_source_ipv4 }}",command="sudo -n {{ cascade_check_report_path }} --tsv",no-agent-forwarding,no-port-forwarding,no-X11-forwarding,no-pty
+    key: >-
+      {{ ([cascade_check_report_key_line]
+          + ([cascade_check_client_direct_key_line] if awg_node_role == 'front' else []))
+         | join('\n') }}
     state: present
     exclusive: true
     manage_dir: true
+  vars:
+    cascade_check_key_restrictions: no-agent-forwarding,no-port-forwarding,no-X11-forwarding,no-pty
+    cascade_check_report_key_line: >-
+      from="{{ security_cascade_report_source_ipv4 }}",command="sudo -n {{ cascade_check_report_path }} --tsv",{{ cascade_check_key_restrictions }}
+      {{ cascade_check_entry_public_key_file.content | b64decode | trim }}
+    cascade_check_client_direct_key_line: >-
+      from="{{ security_cascade_report_source_ipv4 }}",command="sudo -n {{ cascade_check_client_direct_command }}",{{ cascade_check_key_restrictions }}
+      {{ cascade_check_client_direct_public_key_file.content | b64decode | trim
+         if awg_node_role == 'front' else '' }}
   when: awg_node_role in ['exit', 'front']
 
 - name: Чтение публичного ключа SSH этого сервера для cascade-check

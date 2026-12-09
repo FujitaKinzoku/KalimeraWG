@@ -1269,6 +1269,7 @@ def command_catalogue() -> list[tuple[str, list[tuple[str, str]]]]:
             ("vless-user list", "пользователи и режим direct или CDN", front),
             ("vless-user create ИМЯ [direct|cdn]", "создать пользователя и показать JSON", front),
             ("vless-user export ИМЯ", "повторно показать JSON для импорта", front),
+            ("vless-user export ИМЯ --direct gov,banks", "JSON с выбранными группами «напрямую с телефона»; none - без них", front),
             ("vless-user delete ИМЯ --yes", "отозвать пользователя с безопасным откатом", front),
         ]),
         ("ОДИН ПРОФИЛЬ НА НЕСКОЛЬКО КАСКАДОВ (АВТОПЕРЕКЛЮЧЕНИЕ)", [
@@ -1284,7 +1285,11 @@ def command_catalogue() -> list[tuple[str, list[tuple[str, str]]]]:
             ("doh-switch status", "просмотр или смена RU DNS-over-HTTPS", proxy),
             ("ru-domain list|add|delete", "домены российского маршрута", entry),
             ("se-domain list|add|delete", "домены принудительного маршрута через EXIT", entry),
-            ("entry-domain list|add|delete", "домены прямого выхода через ENTRY", entry),
+            ("entry-domain list|add|delete", "домены прямого выхода через ENTRY, и для VLESS", entry),
+            ("warp-bypass list|add|del", "сайты, которые EXIT выпускает со своего адреса, мимо WARP", entry and warp),
+            ("client-direct list", "домены, которые телефон с профилем VLESS открывает напрямую, и устаревшие профили", has_front),
+            ("client-direct add ДОМЕН [--server]", "добавить домен «напрямую с телефона»; --server - и в entry-domain для AmneziaWG, если его нет в других списках", has_front),
+            ("client-direct apply|remove ГРУППА", "группы по умолчанию для vless-user export: gov, banks, heavy и другие", has_front),
         ]),
         ("RU-ПРОКСИ И МАРШРУТИЗАЦИЯ", [
             ("ru-proxy status|on|off", "состояние и переключение SOCKS5/fail-open", proxy),

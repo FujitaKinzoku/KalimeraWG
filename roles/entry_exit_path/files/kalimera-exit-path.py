@@ -2193,11 +2193,30 @@ def reverse_short(reverse: object) -> str:
     return "-"
 
 
+def reverse_quiet_window(cfg: Config) -> int:
+    """Сколько секунд после начала устойчивой работы пути ещё могут прийти запросы.
+
+    EXIT начинает их после quiet_seconds молчания ENTRY; запрос, отправленный
+    перед самым возвратом связи, ENTRY засчитывает при следующей проверке.
+    """
+    reverse = cfg.reverse or {}
+    period = int(reverse.get("tick_seconds", 30))
+    return int(reverse.get("quiet_seconds", 90)) + int(reverse.get("fast_interval", (30, 60))[1]) + 2 * period
+
+
 def reverse_arrival_text(cfg: Config, state: dict, name: str, now: int) -> str:
-    """Когда от сервера пути в последний раз приходил запрос обратной проверки.
+    """Что сейчас значат запросы обратной проверки от сервера пути.
 
     Продолжение фразы «запросы от сервера: ...». Пусто, если обратная проверка
     выключена или адрес сервера не задан.
+
+    EXIT отправляет запросы, только когда 90 секунд не слышит ENTRY. У пути,
+    который отвечает, их нет - и это обычное состояние, а не отказ: строка
+    говорит это прямо, а не «последний 4 ч назад». Запросы, которые приходят,
+    хотя путь давно отвечает, - не отказ каскада, а признак того, что EXIT не
+    видит пакетов туннеля (счётчик интерфейса не растёт или не читается).
+    Путь, который отдыхает в холодном резерве, ENTRY не слышит часами: его
+    запросы - обычная проверка обратного направления.
     """
     if cfg.reverse is None or not reverse_address(cfg, name):
         return ""
@@ -2210,24 +2229,55 @@ def reverse_arrival_text(cfg: Config, state: dict, name: str, now: int) -> str:
         for kind in REVERSE_KINDS
     }
     latest = max(stamps.values())
-    if not latest:
-        text = "не приходили"
-        # Пока сервер слышит ENTRY, запросы он не отправляет: их отсутствие у
-        # работающего пути - обычное состояние.
-        if int(entry["fail"]) == 0 and not entry.get("cold"):
-            text += "; пока сервер слышит ENTRY, он их не отправляет"
-        return text
-    names = " и ".join(
-        protocol.upper()
-        for protocol in REVERSE_PROTOCOLS
-        if latest - max(stamps[(protocol, kind)] for kind in REVERSE_KINDS) <= 15
-    )
-    text = f"последний {format_age(now - latest)} назад ({names})"
     confirmed = max(stamps[(protocol, "confirm")] for protocol in REVERSE_PROTOCOLS)
-    if confirmed:
-        text += f"; ответ ENTRY до сервера дошёл, подтверждение {format_age(now - confirmed)} назад"
-    else:
-        text += "; подтверждений ответа ENTRY не было"
+    cold = bool(entry.get("cold"))
+    healthy = path_is_healthy(state, name) and not cold
+
+    def last_part() -> str:
+        names = " и ".join(
+            protocol.upper()
+            for protocol in REVERSE_PROTOCOLS
+            if latest - max(stamps[(protocol, kind)] for kind in REVERSE_KINDS) <= 15
+        )
+        return f"последний {format_age(now - latest)} назад ({names})"
+
+    def confirm_part() -> str:
+        if confirmed:
+            return f"ответ ENTRY до сервера дошёл, подтверждение {format_age(now - confirmed)} назад"
+        return "подтверждений ответа ENTRY не было"
+
+    if healthy:
+        steady = int(entry["healthy_since"]) + reverse_quiet_window(cfg)
+        if latest > steady:
+            return (
+                f"приходят, хотя путь отвечает: {last_part()}; EXIT не видит пакетов туннеля от ENTRY "
+                "(счётчик интерфейса не растёт или не читается) - reverse-probe status на этом EXIT"
+            )
+        text = "запросов нет: EXIT слышит ENTRY и не отправляет их"
+        if latest:
+            text += f"; {last_part()}, когда ENTRY молчал"
+            if confirmed >= latest - 15:
+                text += "; ответ ENTRY тогда дошёл"
+        return text
+    if not latest:
+        if cold:
+            return "не приходили; сервер отдыхает в холодном резерве, запросы начнутся, когда он не услышит ENTRY"
+        return "не приходили"
+    text = f"{last_part()}; {confirm_part()}"
+    if cold:
+        return (
+            f"сервер отдыхает в холодном резерве и ENTRY не слышит: запросы - обычная проверка обратного "
+            f"направления; {text}"
+        )
+    since = entry.get("fail_since")
+    if int(entry["fail"]) > 0 and since is not None:
+        # Запросы этого отказа дошли, а подтверждения после них нет, хотя EXIT
+        # успел бы его отправить: ответы ENTRY до сервера не доходят.
+        first = min((stamp for stamp in stamps.values() if stamp >= int(since)), default=0)
+        reverse = cfg.reverse or {}
+        enough = int(reverse.get("fast_interval", (30, 60))[1]) + 2 * int(reverse.get("tick_seconds", 30))
+        if first and confirmed <= first and now - first >= enough:
+            text += "; ответы ENTRY до сервера не доходят: похоже на блокировку направления ENTRY → EXIT"
     return text
 
 

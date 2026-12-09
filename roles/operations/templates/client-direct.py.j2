@@ -1,0 +1,999 @@
+#!/usr/bin/env python3
+"""client-direct: домены, которые телефон с профилем VLESS открывает напрямую.
+
+Список живёт на ENTRY: группы из файлов выпуска (client-direct.txt и группы
+ip-check, telemetry, max, apps из proxy-trackers.txt), автоматический список
+отказов SOAX и свои домены. FRONT получает его по отдельному ключу, и vless-user
+вставляет в профиль правило «direct» перед правилом «proxy» (docs/front-relay.md).
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import binascii
+import contextlib
+import fcntl
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+# >>> kalimera-ui: общий блок оформления вывода программ KalimeraWG.
+# Блок одинаков во всех Python-программах проекта, совпадение проверяет
+# tests/test_ui_style.py. Оформление (цвет, разделы, итоговая рамка) выводится
+# только в терминал; в файл, журнал и другим программам уходит текст без
+# управляющих символов. KALIMERA_REPORT_STYLE=fancy|plain нужен тестам. Блок
+# вставляется и в шаблоны Jinja, поэтому в нём нет двойных фигурных скобок.
+import os as _ui_os
+import shutil as _ui_shutil
+import sys as _ui_sys
+import textwrap as _ui_textwrap
+
+
+class KalimeraUi:
+    """Заголовок, разделы, строки «метка - значение», таблицы и итоговая рамка."""
+
+    RESET = "\033[0m"
+    TONES = {
+        "brand": "\033[1;35m",
+        "title": "\033[1;36m",
+        "strong": "\033[1;37m",
+        "muted": "\033[90m",
+        "OK": "\033[32m",
+        "WARN": "\033[33m",
+        "FAIL": "\033[31m",
+        "INFO": "\033[36m",
+        "UPD": "\033[36m",
+        "OFF": "\033[90m",
+        "REBOOT": "\033[35m",
+    }
+    FRAMES = {"OK": "\033[1;32m", "WARN": "\033[1;33m", "FAIL": "\033[1;31m", "INFO": "\033[1;36m"}
+    # Отметка состояния: в терминале цветная точка, без цвета - знак.
+    MARKS = {"OK": "✓", "WARN": "!", "FAIL": "✗", "INFO": "·", "UPD": "↑", "OFF": "○", "REBOOT": "!"}
+
+    def __init__(self, stream=None, fancy=None, width=None):
+        self.stream = stream if stream is not None else _ui_sys.stdout
+        if fancy is None:
+            style = _ui_os.environ.get("KALIMERA_REPORT_STYLE", "auto")
+            if style in ("fancy", "plain"):
+                fancy = style == "fancy"
+            else:
+                try:
+                    terminal = self.stream.isatty()
+                except (AttributeError, ValueError):
+                    terminal = False
+                fancy = (
+                    terminal
+                    and not _ui_os.environ.get("NO_COLOR")
+                    and _ui_os.environ.get("TERM", "dumb") != "dumb"
+                )
+        self.fancy = bool(fancy)
+        if width is None:
+            width = _ui_shutil.get_terminal_size((100, 24)).columns - 1
+        self.width = max(48, min(100, int(width)))
+
+    def paint(self, text, tone):
+        code = self.TONES.get(tone, "") if self.fancy else ""
+        return f"{code}{text}{self.RESET}" if code else str(text)
+
+    @staticmethod
+    def fit(text, width):
+        """Обрезать строку до ширины: длинное значение не должно ломать вёрстку."""
+        text = str(text)
+        if width <= 0:
+            return ""
+        return text if len(text) <= width else text[: max(0, width - 1)] + "…"
+
+    def mark(self, status):
+        if status not in self.MARKS:
+            return ""
+        if not self.fancy:
+            return self.MARKS[status]
+        sign = "○" if status == "OFF" else "↑" if status == "UPD" else "●"
+        return self.paint(sign, status)
+
+    def header(self, title, right=""):
+        """Первая строка программы: название проекта, что показано и где."""
+        title = self.fit(title, self.width - 13)
+        gap = self.width - 13 - len(title) - len(right)
+        line = self.paint("KalimeraWG", "brand") + self.paint(" · ", "muted") + self.paint(title, "strong")
+        if right and gap >= 2:
+            line += " " * gap + self.paint(right, "muted")
+        return [line, self.paint("━" * self.width, "muted")]
+
+    def section(self, title, note="", tone="muted"):
+        """Заголовок раздела: пустая строка, название и линия до правого края."""
+        title = self.fit(title, self.width - 5)
+        note = self.fit(note, max(0, self.width - len(title) - 8))
+        tail = f" {note}" if note else ""
+        fill = max(2, self.width - len(title) - len(tail) - 3)
+        line = self.paint("▌ ", "brand") + self.paint(title, "title") + " " + self.paint("─" * fill, "muted")
+        if note:
+            line += " " + self.paint(note, tone)
+        return ["", line]
+
+    def rows(self, items, label_width=None):
+        """Строки «метка - значение». items: (метка, значение[, состояние])."""
+        items = [(tuple(item) + ("", ""))[:3] for item in items]
+        if label_width is None:
+            label_width = min(24, max((len(str(item[0])) for item in items), default=0))
+        lines = []
+        for label, value, status in items:
+            sign = self.mark(status)
+            lead = 2 if sign else 0
+            width = max(16, self.width - label_width - 4 - lead)
+            chunks = _ui_textwrap.wrap(str(value), width=width, break_on_hyphens=False) or [""]
+            for index, chunk in enumerate(chunks):
+                name = self.fit(label, label_width) if index == 0 else ""
+                prefix = (sign + " ") if sign and index == 0 else " " * lead
+                text = self.paint(chunk, status) if status in ("WARN", "FAIL", "REBOOT", "OFF") else chunk
+                lines.append("  " + self.paint(name.ljust(label_width), "muted") + "  " + prefix + text)
+        return lines
+
+    def table(self, headers, rows):
+        """Таблица без рамок. Ячейка - текст или пара (текст, состояние)."""
+        cells = [[cell if isinstance(cell, tuple) else (cell, "") for cell in row] for row in rows]
+        widths = [len(str(head)) for head in headers]
+        for row in cells:
+            for index, (text, _status) in enumerate(row):
+                widths[index] = max(widths[index], len(str(text)))
+        over = sum(widths) + 2 * (len(widths) - 1) + 2 - self.width
+        while over > 0 and max(widths) > 6:
+            # Ужимается самый широкий столбец: остальные остаются читаемыми.
+            index = widths.index(max(widths))
+            cut = min(over, widths[index] - 6)
+            widths[index] -= cut
+            over -= cut
+        head = "  ".join(self.fit(head, size).ljust(size) for head, size in zip(headers, widths))
+        lines = ["  " + self.paint(head.rstrip(), "muted")]
+        for row in cells:
+            parts = []
+            for (text, status), size in zip(row, widths):
+                shown = self.fit(text, size).ljust(size)
+                parts.append(self.paint(shown, status) if status else shown)
+            lines.append("  " + "  ".join(parts))
+        return lines
+
+    def box(self, status, title, lines=()):
+        """Итоговая рамка цветом состояния. Строка None - разделитель."""
+        code = self.FRAMES.get(status, self.FRAMES["INFO"]) if self.fancy else ""
+        reset = self.RESET if code else ""
+        inner = self.width - 4
+        rule = "─" * (self.width - 2)
+        result = [f"{code}┌{rule}┐{reset}"]
+        for chunk in _ui_textwrap.wrap(f"{status}  {title}", width=inner) or [""]:
+            result.append(f"{code}│ {chunk.ljust(inner)} │{reset}")
+        if lines:
+            result.append(f"{code}├{rule}┤{reset}")
+        for line in lines:
+            if line is None:
+                result.append(f"{code}├{rule}┤{reset}")
+                continue
+            text, tone = line if isinstance(line, tuple) else (line, "")
+            indent = " " * (len(text) - len(text.lstrip(" ")))
+            chunks = _ui_textwrap.wrap(
+                text, width=inner, subsequent_indent=indent + "  ", break_on_hyphens=False
+            ) or [""]
+            for chunk in chunks:
+                body = self.paint(chunk.ljust(inner), tone) if tone else chunk.ljust(inner)
+                result.append(f"{code}│{reset} {body} {code}│{reset}")
+        result.append(f"{code}└{rule}┘{reset}")
+        return result
+
+    def bar(self, percent, width):
+        filled = max(0, min(width, int(round(percent * width / 100))))
+        return self.paint("█" * filled, "brand") + self.paint("░" * (width - filled), "muted")
+
+    def hint(self, text):
+        return ["  " + self.paint("→ " + str(text), "muted")]
+
+    def out(self, lines):
+        for line in lines:
+            print(line, file=self.stream)
+# <<< kalimera-ui
+
+DATA_FILE = Path({{ awg_client_direct_data_path | default('/etc/kalimera/client-direct.txt') | to_json }})
+TRACKERS_FILE = Path({{ awg_proxy_trackers_data_path | default('/etc/kalimera/proxy-trackers.txt') | to_json }})
+POLICY_DIR = Path({{ awg_domain_policy_dir | default('/etc/awg/domain-policy') | to_json }})
+CUSTOM_FILE = POLICY_DIR / "client-direct"
+GROUPS_FILE = POLICY_DIR / "client-direct.groups"
+# Домены, которые client-direct --server сам добавил в entry-domain: del и remove
+# с --server убирают из entry-domain только их.
+SERVER_FILE = POLICY_DIR / "client-direct.server"
+POLICY_LISTS = ("ru-domain", "se-domain", "entry-domain", "proxy-domain")
+# Сайты, которым SOAX отказывает (ru-proxy refused): рабочий список в /run и его
+# копия в /etc/awg. Пусто, если обход отказов выключен.
+REFUSALS_ENABLED = {{ 'True' if ((entry_ru_proxy_enabled | default(false) | bool) and (entry_proxy_refusal_fallback_enabled | default(true) | bool)) else 'False' }}
+REFUSAL_FILES = (
+    Path({{ ((entry_proxy_refusals_state_dir | default('/run/kalimera-proxy-refusals')) ~ '/state.json') | to_json }}),
+    Path({{ (entry_proxy_refusals_list_path | default('/etc/awg/proxy-refusals.json')) | to_json }}),
+)
+ENTRY_DOMAIN = "/usr/local/sbin/entry-domain"
+SECRETS_ENABLED = {{ 'True' if (runtime_secrets_enabled | default(false) | bool) else 'False' }}
+SECRETCTL = {{ (runtime_secrets_ctl_path | default('/usr/local/sbin/kalimera-secretctl')) | to_json }}
+SEAL_PENDING = Path("/run/kalimera-lists.seal-pending")
+STATE_DIR = Path("/run/kalimera-client-direct")
+STATE_FILE = STATE_DIR / "state.json"
+LOCK_FILE = Path("/run/kalimera-client-direct.lock")
+# FRONT принимает список по отдельному ключу пользователя kalimera-report: тот же
+# вход, что у cascade-check, но с одной командой vless-user client-direct-receive.
+FRONT_HOST = {{ awg_client_direct_front_host | default('') | to_json }}
+FRONT_PORT = {{ awg_client_direct_front_port | default(22) | int }}
+SSH_KEY = {{ awg_client_direct_key_path | default('/etc/kalimera/cascade-check/client-direct_ed25519') | to_json }}
+KNOWN_HOSTS = {{ awg_client_direct_known_hosts_path | default('/etc/kalimera/cascade-check/known_hosts') | to_json }}
+REPORT_USER = {{ security_cascade_report_user | default('kalimera-report') | to_json }}
+
+GROUPS = ("gov", "banks", "heavy", "ip-check", "telemetry", "max", "apps", "auto", "custom")
+FILE_GROUPS = ("gov", "banks", "heavy")
+TRACKER_GROUPS = ("ip-check", "telemetry", "max", "apps")
+# Проверки адреса и телеметрия общие для всех приложений: их домены не тянут за
+# собой приложение целиком (ipv4-internet.yandex.net не делает прямым весь Яндекс).
+SHARED_GROUPS = ("ip-check", "telemetry")
+APP_PREFIX = "app-"
+DESCRIPTIONS = {
+    "gov": "Госуслуги, ЕСИА, ФНС, госорганы",
+    "banks": "банки, платёжные шлюзы и их CDN",
+    "heavy": "видео, звонки, карты, облако, RuStore",
+    "ip-check": "проверки внешнего адреса",
+    "telemetry": "телеметрия и счётчики приложений",
+    "max": "мессенджер MAX",
+    "apps": "приложения, которые определяют VPN",
+    "auto": "сайты, которым SOAX отказывает (ru-proxy refused)",
+    "custom": "домены, добавленные client-direct add",
+}
+GROUP_RE = re.compile(r"^[a-z][a-z-]{0,19}$")
+DOMAIN_RE = re.compile(r"^(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$")
+MAX_DOMAINS = 200
+MAX_ENTRIES = 4000
+MAX_DOCUMENT_BYTES = 524288
+SSH_TIMEOUT = 30
+
+
+class DataError(Exception):
+    """Файл списка испорчен: команда не меняет ничего."""
+
+
+def fail(message: str, code: int = 1) -> None:
+    print(message, file=sys.stderr)
+    raise SystemExit(code)
+
+
+def read_group_file(path: Path, wanted: tuple) -> dict:
+    """Группы из файла формата proxy-trackers.txt: [группа], домен на строку."""
+    groups = read_sections(path)
+    missing = [group for group in wanted if group not in groups]
+    if missing:
+        raise DataError(f"{path}: нет групп {', '.join(missing)}")
+    return {group: groups[group] for group in wanted}
+
+
+def read_apps(path: Path) -> dict:
+    """Приложения целиком: разделы [app-ИМЯ] файла client-direct.txt."""
+    return {name[len(APP_PREFIX):]: names for name, names in read_sections(path).items()
+            if name.startswith(APP_PREFIX)}
+
+
+def read_sections(path: Path) -> dict:
+    """Все разделы файла: {раздел: [домены]}."""
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError as error:
+        raise DataError(f"не прочитан {path}: {type(error).__name__}") from None
+    groups: dict = {}
+    current = None
+    for number, raw in enumerate(lines, start=1):
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        header = re.fullmatch(r"\[([a-z][a-z-]*)\]", line)
+        if header:
+            current = header.group(1)
+            if current in groups:
+                raise DataError(f"{path}: группа {current} указана дважды")
+            groups[current] = []
+            continue
+        if current is None or not DOMAIN_RE.fullmatch(line):
+            raise DataError(f"{path}, строка {number}: недопустимая запись {line!r}")
+        if line in groups[current]:
+            raise DataError(f"{path}: {line} дважды в группе {current}")
+        groups[current].append(line)
+    return groups
+
+
+def read_custom() -> list:
+    try:
+        lines = CUSTOM_FILE.read_text(encoding="utf-8").splitlines()
+    except FileNotFoundError:
+        return []
+    except OSError as error:
+        raise DataError(f"не прочитан {CUSTOM_FILE}: {type(error).__name__}") from None
+    names = []
+    for line in lines:
+        name = line.strip()
+        if name and not name.startswith("#") and DOMAIN_RE.fullmatch(name) and name not in names:
+            names.append(name)
+    return names
+
+
+def under(name: str, parent: str) -> bool:
+    return name == parent or name.endswith("." + parent)
+
+
+def read_auto() -> list:
+    """Сайты из автоматического списка отказов SOAX: имя и вид совпадения.
+
+    Порт отбрасывается: правило Xray по имени действует на все порты. Домен, под
+    которым есть имена keep-proxy (всегда через прокси), пропускается: Xray не
+    умеет исключить их из правила домена, и такой сайт остаётся на пути сервера.
+    """
+    if not REFUSALS_ENABLED:
+        return []
+    for path in REFUSAL_FILES:
+        try:
+            raw = path.read_bytes()
+        except OSError:
+            continue
+        if len(raw) > 4 * MAX_DOCUMENT_BYTES:
+            continue
+        try:
+            document = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            continue
+        if not isinstance(document, dict) or not isinstance(document.get("entries"), list):
+            continue
+        keep = [item for item in document.get("keep_proxy") or [] if isinstance(item, str)]
+        found: dict = {}
+        for entry in document["entries"]:
+            if not isinstance(entry, dict):
+                continue
+            name, match = entry.get("name"), entry.get("match")
+            if not isinstance(name, str) or not DOMAIN_RE.fullmatch(name) or match not in ("suffix", "exact"):
+                continue
+            if match == "suffix" and any(kept != name and under(kept, name) for kept in keep):
+                continue
+            if any(under(name, kept) for kept in keep):
+                continue
+            found[(name, match)] = {"name": name, "match": match}
+        return [found[key] for key in sorted(found)]
+    return []
+
+
+def read_default() -> list:
+    """Группы по умолчанию для vless-user export; нет файла - все группы."""
+    try:
+        lines = GROUPS_FILE.read_text(encoding="utf-8").splitlines()
+    except FileNotFoundError:
+        return list(GROUPS)
+    except OSError as error:
+        raise DataError(f"не прочитан {GROUPS_FILE}: {type(error).__name__}") from None
+    chosen = {line.strip() for line in lines if line.strip() in GROUPS}
+    return [group for group in GROUPS if group in chosen]
+
+
+def touches(entry: dict, member: str) -> bool:
+    """Запись группы относится к домену приложения: сам домен, поддомен или домен выше."""
+    return under(entry["name"], member) or (entry["match"] == "suffix" and under(member, entry["name"]))
+
+
+def whole_apps(entries: list, apps: dict) -> list:
+    """Запись группы, которая касается приложения, добавляет все его домены.
+
+    Приложение идёт либо целиком напрямую, либо целиком через каскад: при группе
+    heavy (видео VK) и без группы apps (vk.com) VK шёл бы двумя путями. Добавленный
+    домен может касаться другого приложения, поэтому проход повторяется.
+    """
+    found = {(entry["name"], entry["match"]): entry for entry in entries}
+    pulled: set = set()
+    grown = True
+    while grown:
+        grown = False
+        for app in sorted(apps):
+            if app in pulled or not any(touches(entry, member) for entry in found.values() for member in apps[app]):
+                continue
+            pulled.add(app)
+            grown = True
+            for member in apps[app]:
+                found.setdefault((member, "suffix"), {"name": member, "match": "suffix"})
+    return [found[key] for key in sorted(found)]
+
+
+def collect() -> dict:
+    """Все группы: {группа: [{"name", "match"}]} в порядке GROUPS."""
+    names = read_group_file(DATA_FILE, FILE_GROUPS)
+    names.update(read_group_file(TRACKERS_FILE, TRACKER_GROUPS))
+    apps = read_apps(DATA_FILE)
+    groups: dict = {}
+    for group in FILE_GROUPS + TRACKER_GROUPS:
+        groups[group] = [{"name": name, "match": "suffix"} for name in sorted(set(names[group]))]
+    groups["auto"] = read_auto()
+    groups["custom"] = [{"name": name, "match": "suffix"} for name in sorted(read_custom())]
+    for group in GROUPS:
+        if group not in SHARED_GROUPS:
+            groups[group] = whole_apps(groups[group], apps)
+    total = sum(len(entries) for entries in groups.values())
+    if total > MAX_ENTRIES:
+        raise DataError(f"в группах {total} записей, больше {MAX_ENTRIES}")
+    return groups
+
+
+def canonical(value: object) -> str:
+    return json.dumps(value, ensure_ascii=True, sort_keys=True, separators=(",", ":"))
+
+
+def document_revision(groups: dict, default: list, exceptions: list = ()) -> str:
+    """Контрольная сумма списка: та же формула у vless-user на FRONT.
+
+    Исключения входят в сумму, только если они есть: без них сумма та же, что у
+    списка без поля except.
+    """
+    value = {"groups": groups, "default": default}
+    if exceptions:
+        value["except"] = list(exceptions)
+    return hashlib.sha256(canonical(value).encode("ascii")).hexdigest()
+
+
+def read_policy(name: str) -> list:
+    """Домены списка политики (ru-domain, se-domain, entry-domain, proxy-domain)."""
+    try:
+        lines = (POLICY_DIR / name).read_text(encoding="utf-8").splitlines()
+    except FileNotFoundError:
+        return []
+    except OSError as error:
+        raise DataError(f"не прочитан {POLICY_DIR / name}: {type(error).__name__}") from None
+    names = []
+    for line in lines:
+        value = line.strip().lower().rstrip(".")
+        if value and not value.startswith("#") and DOMAIN_RE.fullmatch(value) and value not in names:
+            names.append(value)
+    return names
+
+
+def exceptions(groups: dict) -> list:
+    """Имена se-domain внутри доменов групп: на сервере они идут через EXIT.
+
+    dnsmasq и rule-set выбирают самое длинное совпадение: при se-domain
+    music.yandex.ru и домене группы yandex.ru музыка идёт через EXIT. vless-user
+    оставляет такие имена на каскаде правилом перед «direct». Имя, которое само
+    стоит в группе, остаётся напрямую: группа названа явно.
+    """
+    names = {entry["name"] for entries in groups.values() for entry in entries}
+    suffixes = {entry["name"] for entries in groups.values() for entry in entries if entry["match"] == "suffix"}
+    return sorted(
+        name for name in read_policy("se-domain")
+        if name not in names and any(name != suffix and under(name, suffix) for suffix in suffixes)
+    )
+
+
+def build_document() -> dict:
+    groups = collect()
+    default = read_default()
+    kept = exceptions(groups)
+    total = sum(len(entries) for entries in groups.values()) + len(kept)
+    if total > MAX_ENTRIES:
+        raise DataError(f"в группах и исключениях {total} записей, больше {MAX_ENTRIES}")
+    return {"schema": 1, "revision": document_revision(groups, default, kept), "groups": groups,
+            "default": default, "except": kept}
+
+
+def document_bytes(document: dict) -> bytes:
+    data = (json.dumps(document, ensure_ascii=True, sort_keys=True) + "\n").encode("ascii")
+    if len(data) > MAX_DOCUMENT_BYTES:
+        raise DataError("список больше 512 КиБ")
+    return data
+
+
+# --- Состояние последней передачи на FRONT (только /run) ---
+
+
+def read_state() -> dict:
+    try:
+        value = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError, UnicodeDecodeError):
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def write_state(state: dict) -> None:
+    STATE_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+    temporary = STATE_FILE.with_name(f".{STATE_FILE.name}.{os.getpid()}")
+    temporary.write_text(json.dumps(state, ensure_ascii=False, sort_keys=True) + "\n", encoding="utf-8")
+    os.chmod(temporary, 0o600)
+    os.replace(temporary, STATE_FILE)
+
+
+def parse_receipt(text: str) -> dict | None:
+    """Ответ FRONT: ok, затем stale и never по профилям."""
+    receipt = {"revision": "", "changed": False, "stale": [], "never": [], "sealed": True}
+    seen = False
+    for line in text.splitlines():
+        fields = line.split("\t")
+        if fields[0] == "ok" and len(fields) == 3:
+            seen = True
+            receipt["revision"] = fields[1]
+            receipt["changed"] = fields[2] == "changed"
+        elif fields[0] == "stale" and len(fields) == 3 and fields[2] in ("export", "auto"):
+            receipt["stale"].append(f"{fields[1]} ({fields[2]})")
+        elif fields[0] == "never" and len(fields) == 2:
+            receipt["never"].append(fields[1])
+        elif fields == ["seal", "failed"]:
+            receipt["sealed"] = False
+    return receipt if seen else None
+
+
+def record_receipt(receipt: dict | None, document: dict, reason: str = "") -> bool:
+    """Записать в /run, что получил FRONT: так client-direct list видит итог передачи."""
+    state = read_state()
+    now = int(time.time())
+    if receipt is None or receipt["revision"] != document["revision"]:
+        state.update({"result": "failed", "reason": reason or "FRONT ответил другой контрольной суммой",
+                      "tried_at": now})
+        write_state(state)
+        return False
+    write_state({"result": "ok", "revision": receipt["revision"], "at": now, "tried_at": now,
+                 "stale": receipt["stale"], "never": receipt["never"], "sealed": receipt["sealed"]})
+    return True
+
+
+def command_receipt(encoded: bool = False) -> int:
+    """Ответ FRONT из deploy (vless-user client-direct-receive) - в состояние передачи.
+
+    deploy передаёт список на FRONT сам, мимо push: без этой записи client-direct
+    list до ближайшей передачи таймера показывал бы прежнюю или неудачную передачу.
+    encoded - ответ в base64: так его передаёт deploy, чтобы Ansible не разбирал
+    его вместо программы.
+    """
+    if encoded:
+        raw = sys.stdin.buffer.read(MAX_DOCUMENT_BYTES * 4 // 3 + 8)
+        try:
+            text = base64.b64decode(b"".join(raw.split()), validate=True).decode("utf-8")
+        except (binascii.Error, ValueError) as error:
+            fail(f"Ответ FRONT не разобран (не base64: {error}): состояние передачи не изменено.", 1)
+    else:
+        text = sys.stdin.read(MAX_DOCUMENT_BYTES)
+    receipt = parse_receipt(text)
+    if receipt is None:
+        fail("Ответ FRONT не разобран: состояние передачи не изменено.", 1)
+    if not record_receipt(receipt, build_document(), "FRONT получил другой список"):
+        print("FRONT получил не нынешний список: client-direct push передаст его снова.", file=sys.stderr)
+        return 1
+    print(f"Ответ FRONT записан: контрольная сумма {receipt['revision'][:12]}.")
+    return 0
+
+
+def push(document: dict, quiet: bool = False) -> bool:
+    """Передать список на FRONT. Сбой не отменяет изменение: повтор - таймер или push."""
+    if not FRONT_HOST:
+        if not quiet:
+            print("FRONT в каскаде нет: список нужен только профилям VLESS, передавать некуда.")
+        return True
+    data = document_bytes(document)
+    command = [
+        "ssh", "-F", "/dev/null", "-T",
+        "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=5",
+        "-o", "ServerAliveCountMax=3", "-o", "IdentitiesOnly=yes", "-o", "PasswordAuthentication=no",
+        "-o", "KbdInteractiveAuthentication=no", "-o", "StrictHostKeyChecking=yes",
+        "-o", f"UserKnownHostsFile={KNOWN_HOSTS}", "-o", "LogLevel=ERROR",
+        "-i", SSH_KEY, "-p", str(FRONT_PORT), f"{REPORT_USER}@{FRONT_HOST}",
+    ]
+    reason = ""
+    receipt = None
+    try:
+        result = subprocess.run(command, input=data, capture_output=True, timeout=SSH_TIMEOUT, check=False)
+        output = result.stdout.decode("utf-8", "replace")
+        receipt = parse_receipt(output) if result.returncode == 0 else None
+        if receipt is None:
+            lines = result.stderr.decode("utf-8", "replace").strip().splitlines()
+            reason = lines[-1][:200] if lines else f"код возврата {result.returncode}"
+    except subprocess.TimeoutExpired:
+        reason = f"FRONT не ответил за {SSH_TIMEOUT} с"
+    except OSError as error:
+        reason = f"ssh не запустился: {type(error).__name__}"
+    if not record_receipt(receipt, document, reason):
+        print(
+            f"FRONT не получил список ({read_state().get('reason', '')}): профили выпускаются с прежним; "
+            "повторится автоматически в течение часа или: client-direct push",
+            file=sys.stderr,
+        )
+        return False
+    if quiet:
+        return True
+    if receipt["changed"]:
+        print("FRONT получил новый список.")
+    if receipt["stale"]:
+        print("Профили, которые нужно выпустить заново (на FRONT: vless-user export ИМЯ, для профиля с "
+              "резервом - vless-user auto): " + ", ".join(receipt["stale"]))
+    if receipt["never"]:
+        print("Профили, выпущенные до списка или ещё не выпускавшиеся: " + ", ".join(receipt["never"])
+              + ". Выпустите их заново, чтобы домены «напрямую» попали в профиль.")
+    if not receipt["sealed"]:
+        print("FRONT не сохранил список в зашифрованном пакете: после его перезагрузки список вернётся "
+              "в течение часа (повтор с ENTRY).", file=sys.stderr)
+    return True
+
+
+# --- Изменения списков ---
+
+
+def normalize_domains(raw: list) -> list:
+    names = []
+    for value in raw:
+        name = value.strip().lower().rstrip(".")
+        if not DOMAIN_RE.fullmatch(name):
+            fail(f"Некорректный домен ASCII/IDNA: {value}; ни один домен не изменён", 2)
+        if name not in names:
+            names.append(name)
+    if not 1 <= len(names) <= MAX_DOMAINS:
+        fail(f"Доменов за раз: от 1 до {MAX_DOMAINS}", 2)
+    return names
+
+
+def normalize_groups(raw: list) -> list:
+    if any(value == "all" for value in raw):
+        return list(GROUPS)
+    unknown = [value for value in raw if value not in GROUPS]
+    if unknown:
+        fail(f"Неизвестная группа {', '.join(unknown)}; доступны: {', '.join(GROUPS)}, all", 2)
+    return [group for group in GROUPS if group in raw]
+
+
+def write_lines(path: Path, lines: list) -> None:
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    temporary = path.with_name(f".{path.name}.{os.getpid()}")
+    temporary.write_text("".join(f"{line}\n" for line in lines), encoding="utf-8")
+    os.chmod(temporary, 0o644)
+    os.replace(temporary, path)
+
+
+def seal_lists() -> bool:
+    """Сохранить списки в зашифрованном пакете runtime-секретов (как domain-admin)."""
+    if not SECRETS_ENABLED:
+        return True
+    SEAL_PENDING.touch()
+    if os.environ.get("KALIMERA_LISTS_NO_SEAL") == "1":
+        return True
+    result = subprocess.run([SECRETCTL, "seal"], stdout=subprocess.DEVNULL, check=False)
+    if result.returncode == 0:
+        SEAL_PENDING.unlink(missing_ok=True)
+        return True
+    print(
+        "ВНИМАНИЕ: изменение применено, но не сохранено в зашифрованном пакете.\n"
+        "После перезагрузки ENTRY список вернётся к прежнему состоянию.\n"
+        "Проверьте связь с EXIT и FRONT (cascade-check) и выполните: sudo kalimera-secretctl seal",
+        file=sys.stderr,
+    )
+    return False
+
+
+def read_server_names() -> list:
+    try:
+        lines = SERVER_FILE.read_text(encoding="utf-8").splitlines()
+    except FileNotFoundError:
+        return []
+    except OSError as error:
+        raise DataError(f"не прочитан {SERVER_FILE}: {type(error).__name__}") from None
+    return sorted({line.strip() for line in lines if DOMAIN_RE.fullmatch(line.strip())})
+
+
+def policy_owner(lists: dict, name: str) -> tuple | None:
+    """Список политики, который решает судьбу имени на сервере: (список, домен).
+
+    Самое длинное совпадение, как у dnsmasq: само имя, затем домены выше.
+    """
+    labels = name.split(".")
+    for index in range(len(labels) - 1):
+        candidate = ".".join(labels[index:])
+        for list_name in POLICY_LISTS:
+            if candidate in lists[list_name]:
+                return list_name, candidate
+    return None
+
+
+def run_entry_domain(action: str, names: list) -> bool:
+    for chunk_start in range(0, len(names), MAX_DOMAINS):
+        chunk = names[chunk_start:chunk_start + MAX_DOMAINS]
+        prepared = subprocess.run([ENTRY_DOMAIN, action, *chunk, "--defer"], check=False,
+                                  stdout=subprocess.PIPE, text=True)
+        if prepared.stdout.strip():
+            print(prepared.stdout.rstrip())
+        if prepared.returncode != 0:
+            print(f"entry-domain {action} не выполнен (код {prepared.returncode}).", file=sys.stderr)
+            return False
+    return True
+
+
+def mirror_entry_domain(action: str, names: list) -> tuple:
+    """--server: домены в entry-domain для клиентов AmneziaWG (напрямую с ENTRY).
+
+    add добавляет только имена, которых нет ни в одном списке политики (ни сами,
+    ни доменом выше): entry-domain add перенёс бы домен из proxy-domain, и сайт
+    увидел бы вместо адреса SOAX адрес ENTRY в дата-центре. Такие имена
+    называются и остаются, где были. del убирает из entry-domain только имена,
+    которые туда добавил сам client-direct --server: домены, поставленные в
+    entry-domain вручную или профилем политики, не трогаются.
+
+    Пометка отложенного сохранения ставится заранее: entry-domain sync запечатает
+    пакет вместе с изменением client-direct. Возвращает (успех, был ли entry-domain
+    sync, изменён ли файл client-direct.server).
+    """
+    lists = {list_name: set(read_policy(list_name)) for list_name in POLICY_LISTS}
+    recorded = read_server_names()
+    if action == "add":
+        chosen, present, listed, nested = [], [], {}, []
+        for name in names:
+            owner = policy_owner(lists, name)
+            if owner is None:
+                chosen.append(name)
+            elif owner == ("entry-domain", name):
+                present.append(name)
+            elif owner[1] == name:
+                listed.setdefault(owner[0], []).append(name)
+            else:
+                nested.append(f"{name} ({owner[0]} {owner[1]})")
+        if present:
+            print("Уже в entry-domain: " + ", ".join(present) + ".")
+        for list_name in POLICY_LISTS:
+            if listed.get(list_name):
+                print(f"Стоят в {list_name} и остаются там, в entry-domain не переносятся: "
+                      + ", ".join(listed[list_name]) + ".")
+        if nested:
+            print("Входят в домен другого списка и остаются на его пути: " + ", ".join(nested) + ".")
+        record = sorted(set(recorded) | set(chosen))
+    else:
+        chosen = [name for name in names if name in recorded and name in lists["entry-domain"]]
+        foreign = [name for name in names if name not in recorded and name in lists["entry-domain"]]
+        if foreign:
+            print("В entry-domain их поставила не команда client-direct --server, они остаются: "
+                  + ", ".join(foreign) + ".")
+        record = sorted(set(recorded) - set(names))
+    if not chosen:
+        if record != recorded:
+            write_lines(SERVER_FILE, record)
+        print("entry-domain не меняется.")
+        return True, False, record != recorded
+    if SECRETS_ENABLED:
+        SEAL_PENDING.touch()
+    # Отметка о добавленных пишется до add (лишнее имя безвредно: del проверяет
+    # entry-domain), а после del - только когда имена убраны: иначе сбой посреди
+    # списка оставил бы в entry-domain имена, которые del --server уже не уберёт.
+    if action == "add":
+        write_lines(SERVER_FILE, record)
+    if not run_entry_domain(action, chosen):
+        return False, False, True
+    write_lines(SERVER_FILE, record)
+    applied = subprocess.run([ENTRY_DOMAIN, "sync"], check=False)
+    if applied.returncode != 0:
+        print(f"entry-domain sync не выполнен (код {applied.returncode}).", file=sys.stderr)
+        return False, False, True
+    if action == "add":
+        print(
+            f"entry-domain: добавлено доменов: {len(chosen)}. Клиенты AmneziaWG идут на них напрямую с адреса "
+            "ENTRY в дата-центре; адрес российского прокси вместо него даёт proxy-domain."
+        )
+    else:
+        print(f"entry-domain: убрано доменов: {len(chosen)}.")
+    return True, True, True
+
+
+@contextlib.contextmanager
+def changing():
+    """Замок изменений: не тот, что у списков политики, - --server вызывает entry-domain."""
+    with LOCK_FILE.open("w", encoding="utf-8") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+def finish_change(changed: bool, server: tuple = (True, False, False)) -> int:
+    """Сохранить изменение в пакете и передать список на FRONT.
+
+    server - итог mirror_entry_domain. Если entry-domain sync уже запечатал пакет
+    (пометка снята), второй seal не нужен.
+    """
+    server_ok, synced, server_changed = server
+    changed = changed or server_changed
+    sealed = True
+    already = synced and not SEAL_PENDING.exists()
+    if SECRETS_ENABLED and not already and (changed or SEAL_PENDING.exists()):
+        sealed = seal_lists()
+    pushed = push(build_document())
+    return 0 if sealed and pushed and server_ok else 1
+
+
+def command_add_del(action: str, raw: list, server: bool) -> int:
+    names = normalize_domains(raw)
+    with changing():
+        collect()  # испорченный файл групп - отказ до любого изменения
+        custom = read_custom()
+        before = list(custom)
+        for name in names:
+            if action == "add":
+                if name in custom:
+                    print(f"{name} уже есть в client-direct.")
+                else:
+                    custom.append(name)
+                    print(f"{name} добавлен в client-direct.")
+            elif name in custom:
+                custom.remove(name)
+                print(f"{name} удалён из client-direct.")
+            else:
+                print(f"{name} не найден в client-direct.")
+        changed = custom != before
+        if changed:
+            write_lines(CUSTOM_FILE, sorted(custom))
+        mirrored = mirror_entry_domain(action, names) if server else (True, False, False)
+        return finish_change(changed, mirrored)
+
+
+def command_apply_remove(action: str, raw: list, server: bool) -> int:
+    groups = normalize_groups(raw)
+    with changing():
+        collect()  # испорченный файл групп - отказ до любого изменения
+        current = read_default()
+        if action == "apply":
+            wanted = [group for group in GROUPS if group in current or group in groups]
+        else:
+            wanted = [group for group in current if group not in groups]
+        changed = wanted != current or not GROUPS_FILE.exists()
+        if changed:
+            write_lines(GROUPS_FILE, wanted)
+        for group in groups:
+            word = "в выборе по умолчанию" if group in wanted else "не в выборе по умолчанию"
+            print(f"Группа {group} {word}.")
+        print("Выбор по умолчанию для vless-user export: " + (", ".join(wanted) or "нет групп") + ".")
+        mirrored = (True, False, False)
+        if server:
+            all_groups = collect()
+            names = sorted({entry["name"] for group in groups for entry in all_groups[group]
+                            if entry["match"] == "suffix"})
+            exact = sum(1 for group in groups for entry in all_groups[group] if entry["match"] == "exact")
+            if exact:
+                print(f"Имён без поддоменов из группы auto: {exact}; в entry-domain они не переносятся.")
+            mirrored = mirror_entry_domain("add" if action == "apply" else "del", names)
+        return finish_change(changed, mirrored)
+
+
+# --- Просмотр ---
+
+
+def ago(stamp: int) -> str:
+    seconds = max(0, int(time.time()) - int(stamp or 0))
+    if seconds < 90:
+        return f"{seconds} с назад"
+    if seconds < 5400:
+        return f"{seconds // 60} мин назад"
+    if seconds < 172800:
+        return f"{seconds // 3600} ч назад"
+    return f"{seconds // 86400} дн назад"
+
+
+def front_rows(document: dict) -> list:
+    if not FRONT_HOST:
+        return [("FRONT", "в каскаде нет: список нужен только профилям VLESS", "OFF")]
+    state = read_state()
+    if not state:
+        return [("FRONT", "список ещё не передавался с запуска ENTRY: client-direct push", "WARN")]
+    if state.get("result") != "ok":
+        return [("FRONT", f"передача не удалась {ago(state.get('tried_at', 0))}: {state.get('reason', '')}; "
+                          "повтор раз в час или client-direct push", "WARN")]
+    rows = []
+    if state.get("revision") == document["revision"]:
+        rows.append(("FRONT", f"получил нынешний список {ago(state.get('at', 0))}", "OK"))
+    else:
+        rows.append(("FRONT", "получил прежний список; нынешний будет передан в течение часа или: client-direct push",
+                     "WARN"))
+    if state.get("stale"):
+        rows.append(("Устаревшие профили", ", ".join(state["stale"]) + " - выпустить заново на FRONT", "WARN"))
+    if state.get("never"):
+        rows.append(("Без отметки", ", ".join(state["never"]) + " - выпущены до списка или не выпускались", "WARN"))
+    return rows
+
+
+def command_list() -> int:
+    document = build_document()
+    ui = KalimeraUi()
+    groups, default = document["groups"], document["default"]
+    if not ui.fancy:
+        for group in GROUPS:
+            mark = "default" if group in default else "-"
+            print(f"{group}\t{len(groups[group])}\t{mark}\t{DESCRIPTIONS[group]}")
+        for entry in groups["custom"]:
+            print(f"custom\t{entry['name']}")
+        for name in document["except"]:
+            print(f"except\t{name}")
+        for label, value, _status in front_rows(document):
+            print(f"{label}: {value}")
+        return 0
+    out = ui.header("напрямую с телефона", "ENTRY") + ui.section("ГРУППЫ")
+    out += ui.table(
+        ["Группа", "Доменов", "По умолчанию", "Что в ней"],
+        [[group, str(len(groups[group])), ("да", "OK") if group in default else ("нет", "OFF"), DESCRIPTIONS[group]]
+         for group in GROUPS],
+    )
+    out += ui.section("СВОИ ДОМЕНЫ", f"{len(groups['custom'])}")
+    if groups["custom"]:
+        out += ui.rows([(entry["name"], "") for entry in groups["custom"]])
+    else:
+        out += ["  " + ui.paint("нет: client-direct add ДОМЕН", "muted")]
+    if document["except"]:
+        # se-domain внутри доменов групп: на сервере они идут через EXIT, и
+        # профиль оставляет их на каскаде.
+        out += ui.section("НА КАСКАДЕ", "se-domain внутри доменов групп")
+        out += ui.rows([(name, "через EXIT, как на сервере") for name in document["except"]])
+    out += ui.section("FRONT")
+    rows = front_rows(document)
+    out += ui.rows(rows)
+    total = len({entry["name"] for group in default for entry in groups[group]})
+    status = "WARN" if any(row[2] == "WARN" for row in rows) else "OK"
+    hints = [
+        "на FRONT: vless-user export ИМЯ - профиль с группами по умолчанию",
+        "vless-user export ИМЯ --direct gov,banks - только эти группы; --direct none - без них",
+        "состав группы: client-direct show ГРУППА",
+    ]
+    ui.out(out + [""] + ui.box(status, f"client-direct: по умолчанию {len(default)} групп, {total} доменов", hints))
+    return 0
+
+
+def command_show(group: str) -> int:
+    if group not in GROUPS:
+        fail(f"Неизвестная группа {group}; доступны: {', '.join(GROUPS)}", 2)
+    document = build_document()
+    for entry in document["groups"][group]:
+        suffix = "" if entry["match"] == "suffix" else "\t(только это имя)"
+        print(f"{entry['name']}{suffix}")
+    return 0
+
+
+def main(argv: list | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="client-direct", description="Домены, которые телефон с профилем VLESS "
+                                     "открывает напрямую, мимо каскада.")
+    sub = parser.add_subparsers(dest="command")
+    sub.add_parser("list")
+    show = sub.add_parser("show")
+    show.add_argument("group")
+    for name in ("add", "del"):
+        item = sub.add_parser(name)
+        item.add_argument("domains", nargs="+")
+        item.add_argument("--server", action="store_true")
+    for name in ("apply", "remove"):
+        item = sub.add_parser(name)
+        item.add_argument("groups", nargs="+")
+        item.add_argument("--server", action="store_true")
+    push_parser = sub.add_parser("push")
+    push_parser.add_argument("--quiet", action="store_true")
+    sub.add_parser("document", help=argparse.SUPPRESS)
+    receipt_parser = sub.add_parser("receipt", help=argparse.SUPPRESS)
+    receipt_parser.add_argument("--base64", action="store_true")
+    args = parser.parse_args(argv)
+    if os.geteuid() != 0:
+        fail("Команда должна запускаться через управление KalimeraWG")
+    try:
+        if args.command in (None, "list"):
+            return command_list()
+        if args.command == "show":
+            return command_show(args.group)
+        if args.command == "document":
+            sys.stdout.buffer.write(document_bytes(build_document()))
+            return 0
+        if args.command == "receipt":
+            with changing():
+                return command_receipt(encoded=args.base64)
+        if args.command == "push":
+            with changing():
+                ok = push(build_document(), quiet=args.quiet)
+            # Таймер не помечает службу сбоем из-за недоступного FRONT: причина
+            # видна в client-direct list, повтор - через час.
+            return 0 if ok or args.quiet else 1
+        if args.command in ("add", "del"):
+            return command_add_del(args.command, args.domains, args.server)
+        return command_apply_remove(args.command, args.groups, args.server)
+    except DataError as error:
+        fail(f"Список «напрямую» не собран: {error}. Ничего не изменено.", 1)
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

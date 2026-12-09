@@ -1602,37 +1602,83 @@ class TextTests(ReverseCase):
     def test_rows_for_cascade_check_are_information(self) -> None:
         state = self.step()
         rows = selector.report_rows(self.cfg, state, "auto", self.now)
+        # Путь отвечает: EXIT слышит ENTRY, и запросов нет. Это обычное
+        # состояние, а не отказ, и строка говорит это прямо.
         self.assertIn(
-            ("INFO", "основной EXIT: запросы обратной проверки: не приходили; пока сервер слышит ENTRY, он их "
-                     "не отправляет"),
+            ("INFO", "основной EXIT: запросы обратной проверки: запросов нет: EXIT слышит ENTRY и не отправляет их"),
             rows,
         )
         self.assertEqual(len([level for level, _text in rows if level == "INFO"]), 2)
         # Последняя строка - по-прежнему итог о пути трафика: по ней назван экран.
         self.assertEqual(rows[-1], ("OK", "зарубежный трафик идёт через основной EXIT"))
+        # Запросы, которые приходят, хотя путь давно отвечает, - сведения о самом
+        # EXIT: он не видит пакетов туннеля. Замечанием они не становятся.
+        self.steps(25)
         self.probe_pair("probe", STANDBY)
         self.steps(3)
         self.arrive("tcp", "confirm", STANDBY)
         state = self.steps(2)
         rows = selector.report_rows(self.cfg, state, "auto", self.now)
-        self.assertIn(
-            ("INFO", "резервный EXIT: запросы обратной проверки: последний 10 с назад (TCP); ответ ENTRY до "
-                     "сервера дошёл, подтверждение 10 с назад"),
-            rows,
+        anomaly = (
+            "приходят, хотя путь отвечает: последний 10 с назад (TCP); EXIT не видит пакетов туннеля от ENTRY "
+            "(счётчик интерфейса не растёт или не читается) - reverse-probe status на этом EXIT"
         )
+        self.assertIn(("INFO", f"резервный EXIT: запросы обратной проверки: {anomaly}"), rows)
         self.assertNotIn("WARN", [level for level, _text in rows])
-        self.assertIn(
-            "  запросы от сервера: последний 10 с назад (TCP); ответ ENTRY до сервера дошёл, подтверждение "
-            "10 с назад",
-            self.status(state),
-        )
+        self.assertIn(f"  запросы от сервера: {anomaly}", self.status(state))
 
-    def test_arrival_without_a_confirmation_says_so(self) -> None:
+    def test_requests_from_the_silence_before_the_path_answered_are_not_an_anomaly(self) -> None:
+        # Путь открылся только что: запрос, отправленный, пока EXIT ещё не слышал
+        # ENTRY, приходит в первые минуты и аномалией не считается.
         self.step()
         state = self.probe_pair("probe", STANDBY)
         self.assertIn(
-            "  запросы от сервера: последний 0 с назад (TCP и UDP); подтверждений ответа ENTRY не было",
+            "  запросы от сервера: запросов нет: EXIT слышит ENTRY и не отправляет их; последний 0 с назад "
+            "(TCP и UDP), когда ENTRY молчал",
             self.status(state),
+        )
+        self.steps(3)
+        state = self.probe_pair("confirm", STANDBY)
+        self.assertIn(
+            "  запросы от сервера: запросов нет: EXIT слышит ENTRY и не отправляет их; последний 0 с назад "
+            "(TCP и UDP), когда ENTRY молчал; ответ ENTRY тогда дошёл",
+            self.status(state),
+        )
+
+    def test_failure_with_requests_and_no_confirmation_points_at_the_direction_to_exit(self) -> None:
+        # Запросы EXIT доходят, подтверждений нет: ответы ENTRY до сервера не
+        # доходят. Так выглядит блокировка направления ENTRY -> EXIT.
+        self.break_for(steps=10)
+        state = self.probe_pair("probe")
+        status = self.status(state)
+        self.assertIn("  запросы от сервера: последний 0 с назад (TCP и UDP); подтверждений ответа ENTRY не было",
+                      status)
+        # EXIT ещё не успел бы прислать подтверждение: вывода нет.
+        self.assertNotIn("не доходят", status)
+        state = self.steps(12)
+        self.assertIn(
+            "  запросы от сервера: последний 2 мин назад (TCP и UDP); подтверждений ответа ENTRY не было; "
+            "ответы ENTRY до сервера не доходят: похоже на блокировку направления ENTRY → EXIT",
+            self.status(state),
+        )
+        # Подтверждение пришло: ответы доходят, вывода о блокировке нет.
+        state = self.probe_pair("confirm")
+        self.assertNotIn("не доходят", self.status(state))
+
+    def test_resting_server_in_cold_standby_sends_requests_as_a_matter_of_course(self) -> None:
+        state = self.step()
+        entry = state["paths"][STANDBY]
+        entry["cold"] = True
+        self.assertEqual(
+            selector.reverse_arrival_text(self.cfg, state, STANDBY, self.now),
+            "не приходили; сервер отдыхает в холодном резерве, запросы начнутся, когда он не услышит ENTRY",
+        )
+        entry["reverse_tcp_probe_at"] = entry["reverse_udp_probe_at"] = self.now - 200
+        entry["reverse_tcp_confirm_at"] = self.now - 20
+        self.assertEqual(
+            selector.reverse_arrival_text(self.cfg, state, STANDBY, self.now),
+            "сервер отдыхает в холодном резерве и ENTRY не слышит: запросы - обычная проверка обратного "
+            "направления; последний 20 с назад (TCP); ответ ENTRY до сервера дошёл, подтверждение 20 с назад",
         )
 
     def screen(self, state: dict, width: int = 99) -> list[str]:
@@ -1655,7 +1701,9 @@ class TextTests(ReverseCase):
         text = "\n".join(self.screen(state))
         self.assertRegex(text, r"Начало, UTC +Закончился +Путь +Длился +Обратно +Причина")
         self.assertRegex(text, r"основной EXIT +\d+ (с|мин) +работает +блокировка по адресу")
-        self.assertRegex(text, r"Запросы от сервера +последний \d+ (с|мин) назад \(TCP и UDP\)")
+        self.assertRegex(
+            text, r"Запросы от сервера +запросов нет: EXIT слышит ENTRY и не отправляет их; последний \d+ (с|мин) назад"
+        )
         # Сведения обратной проверки замечанием в итоговой рамке не становятся.
         # Единственное замечание - трафик ещё на резервном пути.
         box = text[text.index("┌"):]
