@@ -122,9 +122,22 @@ server {
     index index.html;
     error_page 404 /404.html;
 
+    # Заголовки безопасности сайта. Content-Security-Policy согласован с тем,
+    # что сайт действительно использует: внешние CSS/JS и изображения только с
+    # самого домена, никаких inline-стилей и inline-обработчиков, никаких
+    # сторонних источников. Блоки JSON-LD (<script type="application/ld+json">)
+    # данным не являются кодом и под script-src не попадают. add_header не
+    # наследуется между location, поэтому тот же набор повторён для страницы 404,
+    # которую отдаёт location = /404.html. Заголовки стоят только в блоке сайта:
+    # ответы Xray на пути XHTTP их не получают (это проверяет тест).
     location = /404.html {
         internal;
         charset utf-8;
+        add_header X-Content-Type-Options nosniff always;
+        add_header Referrer-Policy strict-origin-when-cross-origin always;
+        add_header X-Frame-Options DENY always;
+        add_header Permissions-Policy "geolocation=(), camera=(), microphone=(), payment=()" always;
+        add_header Content-Security-Policy "default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'" always;
     }
 
     location / {
@@ -137,6 +150,9 @@ server {
         gzip_types text/css text/xml text/plain application/javascript image/svg+xml;
         add_header X-Content-Type-Options nosniff always;
         add_header Referrer-Policy strict-origin-when-cross-origin always;
+        add_header X-Frame-Options DENY always;
+        add_header Permissions-Policy "geolocation=(), camera=(), microphone=(), payment=()" always;
+        add_header Content-Security-Policy "default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'" always;
     }
 {% else %}
     location / {

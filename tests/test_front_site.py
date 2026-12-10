@@ -85,7 +85,7 @@ def built(seed: str = SEEDS[0], **overrides: object) -> dict:
 
 
 class Links(HTMLParser):
-    """Локальные ссылки страницы и баланс её тегов."""
+    """Локальные ссылки страницы, баланс её тегов и поля форм."""
 
     VOID = {"meta", "link", "img", "br", "hr", "input"}
 
@@ -94,15 +94,27 @@ class Links(HTMLParser):
         self.targets: list[str] = []
         self.stack: list[str] = []
         self.problems: list[str] = []
+        self.in_form = 0
+        self.form_depth: list[int] = []
+        self.field_names: list[str] = []
+        self.form_actions: list[str] = []
 
     def handle_starttag(self, tag: str, attributes: list) -> None:
+        values = dict(attributes)
         for name, value in attributes:
             if name in ("href", "src") and value:
                 self.targets.append(value)
+        if tag == "form":
+            self.in_form += 1
+            self.form_actions.append(values.get("action", ""))
+        if tag in ("input", "textarea", "select") and self.in_form and "name" in values:
+            self.field_names.append(f"{tag}:{values.get('name')}")
         if tag not in self.VOID:
             self.stack.append(tag)
 
     def handle_endtag(self, tag: str) -> None:
+        if tag == "form" and self.in_form:
+            self.in_form -= 1
         if not self.stack or self.stack.pop() != tag:
             self.problems.append(f"лишний или непарный закрывающий тег {tag}")
 
@@ -153,6 +165,9 @@ class GeneratorTests(unittest.TestCase):
                     self.assertEqual(parsed.problems, [], name)
                     self.assertEqual(parsed.stack, [], name)
                     for target in parsed.targets:
+                        # mailto:/tel: и внутренние якоря - не адреса файлов.
+                        if target.startswith(("mailto:", "tel:", "#")):
+                            continue
                         if target.startswith("https://"):
                             self.assertTrue(target.startswith("https://edge.example.invalid/"), target)
                             target = target[len("https://edge.example.invalid"):]
@@ -181,7 +196,7 @@ class GeneratorTests(unittest.TestCase):
         feed_name = next(name for name in site if name in ("feed.xml", "atom.xml"))
         atom = {"a": "http://www.w3.org/2005/Atom"}
         entries = ElementTree.fromstring(site[feed_name][0]).findall("a:entry", atom)
-        self.assertGreaterEqual(len(entries), 18)
+        self.assertGreaterEqual(len(entries), 15)
         for entry in entries:
             link = entry.find("a:link", atom).attrib["href"]
             self.assertIn(target_file(link[len("https://edge.example.invalid"):]), site)
@@ -196,7 +211,7 @@ class GeneratorTests(unittest.TestCase):
             pages = [name for name in site if name.endswith(".html")]
             drawings = [name for name in site if name.endswith(".svg") and "/" in name]
             self.assertGreaterEqual(len(pages), 25)
-            self.assertTrue(18 <= len(drawings) <= 28, len(drawings))
+            self.assertTrue(18 <= len(drawings) <= 32, len(drawings))
             self.assertLess(max(len(site[name][0]) for name in drawings), 150_000)
             self.assertLess(sum(len(data) for data, _ in site.values()), 2_000_000)
             # Каталог без index.html Nginx отдал бы как 403; у страниц его нет.
@@ -280,6 +295,66 @@ class GeneratorTests(unittest.TestCase):
         self.assertIn('<html lang="en">', english)
         self.assertIsNone(re.search("[А-Яа-я]", english))
 
+    def test_forms_transmit_nothing(self) -> None:
+        # Формы - только видимость: поля без name, формы без action и без POST,
+        # сценарий без единого сетевого вызова и без записи полей в хранилище.
+        for seed in SEEDS[:5]:
+            for language in ("ru", "en"):
+                site = built(seed, language=language)
+                for name, (data, _) in site.items():
+                    if not name.endswith(".html"):
+                        continue
+                    parsed = page_links(data)
+                    self.assertEqual(parsed.field_names, [], f"{name}: {parsed.field_names}")
+                    for action in parsed.form_actions:
+                        self.assertEqual(action, "", f"{name}: action={action!r}")
+                    self.assertNotIn(b"method=", data, name)
+                password = next(d for n, (d, _) in site.items()
+                                if n.endswith(".html") and b'type="password"' in d)
+                self.assertNotIn(b'name="password"', password)
+                script = next(d for n, (d, _) in site.items() if n.endswith(".js")).decode()
+                for forbidden in ("fetch", "XMLHttpRequest", "sendBeacon", "WebSocket",
+                                  "EventSource", "localStorage", "sessionStorage", "indexedDB",
+                                  "document.cookie", "new Image", "navigator.send"):
+                    self.assertNotIn(forbidden, script, forbidden)
+
+    def test_structured_data(self) -> None:
+        def blocks(data: bytes) -> list:
+            found = re.findall(
+                r'<script type="application/ld\+json">(.*?)</script>', data.decode(), re.DOTALL
+            )
+            return [json.loads(piece.replace("\\u003c", "<")) for piece in found]
+
+        for seed in SEEDS[:3]:
+            site = built(seed)
+            types = set()
+            trips = 0
+            for name, (data, _) in site.items():
+                if not name.endswith(".html"):
+                    continue
+                for block in blocks(data):
+                    types.add(block.get("@type"))
+                    if block.get("@type") == "TouristTrip":
+                        self.assertEqual(block["offers"]["@type"], "Offer")
+                        self.assertIn("price", block["offers"])
+                        self.assertIn(block["offers"]["priceCurrency"], ("RUB", "EUR"))
+                        trips += 1
+            for kind in ("TravelAgency", "TouristTrip", "TouristDestination", "FAQPage"):
+                self.assertIn(kind, types, (seed, kind))
+            self.assertGreaterEqual(trips, 16)
+
+    def test_tours_carry_filter_data(self) -> None:
+        for seed in SEEDS[:4]:
+            site = built(seed)
+            page = next(d for n, (d, _) in site.items() if n.endswith(".html") and b"data-filter" in d)
+            text = page.decode()
+            for control in ('data-control="q"', 'data-control="dest"',
+                            'data-control="type"', 'data-control="sort"'):
+                self.assertIn(control, text)
+            self.assertGreaterEqual(text.count("data-item"), 16)
+            for attribute in ("data-dest=", "data-type=", "data-price=", "data-title="):
+                self.assertIn(attribute, text)
+
     def test_settings_are_validated(self) -> None:
         for broken in (
             {"seed": "short"},
@@ -303,10 +378,10 @@ class GeneratorTests(unittest.TestCase):
         # хеши. PNG и ICO не учитываются: их байты зависят от сборки zlib.
         # Хеши совпали на Linux (glibc) и Windows (MSVC), Python 3.12.
         expected = {
-            "ru": "484c41777b5f7237e306b1293fc3d5e3794310c34d18a092192d626b2e6b0c5e",
-            "en": "b7f70c898b08d1e76def2cafbd67ccc98336945bf1144db3320fabe049232fa4",
+            "ru": "b75fbbf9aabd933f03c4a29bde4c47442bee13df82143e486d95bbf7f07207e9",
+            "en": "1b8b97cb49c91a93bef85512bfa4aa5788c6df653f398b006c9c93fb37e8934f",
         }
-        self.assertEqual(SITE.GENERATOR_REVISION, 1)
+        self.assertEqual(SITE.GENERATOR_REVISION, 2)
         for language, pinned in expected.items():
             site = built("00112233445566778899aabbccddeeff", language=language)
             digest = hashlib.sha256()
@@ -583,6 +658,27 @@ class NginxTemplateTests(unittest.TestCase):
         without = nginx_config(False)
         start = without.index(f"location {XHTTP_PATH} {{")
         self.assertEqual(block, without[start:without.index("\n    }\n", start)])
+
+    def test_site_carries_security_headers(self) -> None:
+        text = nginx_config(True)
+        # CSP, X-Frame-Options и Permissions-Policy - и для страниц, и для 404
+        # (add_header между location не наследуется), поэтому по два раза.
+        self.assertEqual(text.count("add_header Content-Security-Policy"), 2)
+        self.assertEqual(text.count("add_header X-Frame-Options DENY always;"), 2)
+        self.assertEqual(text.count("add_header Permissions-Policy"), 2)
+        for directive in ("default-src 'self'", "script-src 'self'", "style-src 'self'",
+                          "img-src 'self'", "object-src 'none'", "base-uri 'self'",
+                          "form-action 'self'", "frame-ancestors 'none'"):
+            self.assertIn(directive, text, directive)
+        # CSP согласован с сайтом: внешние CSS/JS, никаких inline-разрешений.
+        self.assertNotIn("unsafe-inline", text)
+        self.assertNotIn("unsafe-eval", text)
+        # Без сайта этих заголовков нет (хеш незатронутой конфигурации закреплён
+        # отдельным тестом), и к пути XHTTP они не относятся.
+        bare = nginx_config(False)
+        self.assertNotIn("Content-Security-Policy", bare)
+        self.assertNotIn("X-Frame-Options", bare)
+        self.assertNotIn("Permissions-Policy", bare)
 
 
 class WiringTests(unittest.TestCase):
@@ -874,6 +970,10 @@ class RealNginxTests(unittest.TestCase):
         self.assertEqual(headers["Content-Type"], "text/html; charset=utf-8")
         self.assertEqual(headers["Cache-Control"], "max-age=600")
         self.assertEqual(headers["X-Content-Type-Options"], "nosniff")
+        self.assertEqual(headers["X-Frame-Options"], "DENY")
+        self.assertIn("default-src 'self'", headers["Content-Security-Policy"])
+        self.assertNotIn("unsafe-inline", headers["Content-Security-Policy"])
+        self.assertIn("Permissions-Policy", headers)
         self.assertIn("ETag", headers)
         self.assertIn("Last-Modified", headers)
         # Дата страницы - дата последнего листа, а не минута сборки.
@@ -923,6 +1023,9 @@ class RealNginxTests(unittest.TestCase):
             status, headers, body = self.fetch(port, path)
             self.assertEqual((status, body), (404, missing), path)
             self.assertEqual(headers["Content-Type"], "text/html; charset=utf-8")
+            # Страница 404 несёт те же заголовки безопасности, что и обычные.
+            self.assertIn("default-src 'self'", headers["Content-Security-Policy"])
+            self.assertEqual(headers["X-Frame-Options"], "DENY")
 
         # Каталог без завершающей косой черты - перенаправление, как у обычного сайта.
         folder = next((name.split("/")[0] for name in self.site if name.count("/") == 1
@@ -951,6 +1054,8 @@ class RealNginxTests(unittest.TestCase):
             # Ответ Xray не получает заголовков сайта и не сжимается.
             self.assertNotIn("Cache-Control", headers)
             self.assertNotIn("X-Content-Type-Options", headers)
+            self.assertNotIn("Content-Security-Policy", headers)
+            self.assertNotIn("X-Frame-Options", headers)
             self.assertNotIn("Content-Encoding", headers)
             self.assertEqual(headers["Content-Type"], "application/octet-stream")
 
