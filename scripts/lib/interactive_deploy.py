@@ -5397,7 +5397,18 @@ def _read_front_users_over_ssh(host_vars: dict[str, object]) -> dict[str, object
         or not state["users"]
     ):
         fail("Реестр VLESS-пользователей старого FRONT не прошёл проверку")
-    return checked_front_users_state(state)
+    users_state = checked_front_users_state(state)
+    # От старого FRONT берётся только реестр. Ключи ссылок подписки, свои списки
+    # «напрямую» устройств и резервные каскады не переносятся: заменяют обычно
+    # сервер, которому перестали доверять. Молча ссылки при этом не пропадают.
+    links = state.get("subscriptions")
+    if isinstance(links, int) and not isinstance(links, bool) and links > 0:
+        print(
+            f"На прежнем FRONT выданы ссылки подписки: {links}. На новый сервер они не переносятся, как и свои "
+            "списки «напрямую» устройств и резервные каскады. После замены на новом FRONT выдайте ссылки "
+            "заново (vless-user subscription ИМЯ) и повторите свои правки (vless-user direct ИМЯ, vless-user auto)."
+        )
+    return users_state
 
 
 FRONT_USER_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$")

@@ -202,6 +202,10 @@ TRACKERS_FILE = Path({{ awg_proxy_trackers_data_path | default('/etc/kalimera/pr
 POLICY_DIR = Path({{ awg_domain_policy_dir | default('/etc/awg/domain-policy') | to_json }})
 CUSTOM_FILE = POLICY_DIR / "client-direct"
 GROUPS_FILE = POLICY_DIR / "client-direct.groups"
+# Домены, которые владелец оставил на каскаде у всех устройств (client-direct
+# exclude): из групп они убираются, а под оставшимся доменом группы идут в
+# исключения профиля, как se-domain.
+EXCLUDE_FILE = POLICY_DIR / "client-direct.exclude"
 # Домены, которые client-direct --server сам добавил в entry-domain: del и remove
 # с --server убирают из entry-domain только их.
 SERVER_FILE = POLICY_DIR / "client-direct.server"
@@ -306,19 +310,27 @@ def read_sections(path: Path) -> dict:
     return groups
 
 
-def read_custom() -> list:
+def read_names(path: Path) -> list:
     try:
-        lines = CUSTOM_FILE.read_text(encoding="utf-8").splitlines()
+        lines = path.read_text(encoding="utf-8").splitlines()
     except FileNotFoundError:
         return []
     except OSError as error:
-        raise DataError(f"не прочитан {CUSTOM_FILE}: {type(error).__name__}") from None
+        raise DataError(f"не прочитан {path}: {type(error).__name__}") from None
     names = []
     for line in lines:
         name = line.strip()
         if name and not name.startswith("#") and DOMAIN_RE.fullmatch(name) and name not in names:
             names.append(name)
     return names
+
+
+def read_custom() -> list:
+    return read_names(CUSTOM_FILE)
+
+
+def read_excluded() -> list:
+    return read_names(EXCLUDE_FILE)
 
 
 def under(name: str, parent: str) -> bool:
@@ -403,19 +415,84 @@ def whole_apps(entries: list, apps: dict) -> list:
     return [found[key] for key in sorted(found)]
 
 
-def collect() -> dict:
-    """Все группы: {группа: [{"name", "match"}]} в порядке GROUPS."""
+def excluded_names(excluded: list, apps: dict) -> tuple:
+    """Имена, оставленные на каскаде, и приложения, ушедшие на каскад целиком.
+
+    Имя, равное домену приложения или стоящее выше него, уводит на каскад всё
+    приложение: иначе одна его часть шла бы напрямую, а другая через каскад. Имя
+    ниже домена приложения - исключение внутри него, как se-domain: приложение
+    остаётся напрямую, на каскаде только это имя. То же правило у vless-user на
+    FRONT для своих исключений устройства.
+    """
+    names = set(excluded)
+    pulled: list = []
+    grown = bool(names)
+    while grown:
+        grown = False
+        for app in sorted(apps):
+            if app in pulled or not any(under(member, name) for member in apps[app] for name in names):
+                continue
+            pulled.append(app)
+            names.update(apps[app])
+            grown = True
+    return names, sorted(pulled)
+
+
+def touched_apps(names: list, apps: dict) -> list:
+    """Приложения, которые свои домены ведут за собой целиком (как whole_apps)."""
+    entries = whole_apps([{"name": name, "match": "suffix"} for name in names], apps)
+    return sorted(app for app, members in apps.items()
+                  if any(touches(entry, member) for entry in entries for member in members))
+
+
+def exclusion_state(apps: dict) -> tuple:
+    """Исключения владельца: (названные явно, все имена на каскаде, приложения целиком)."""
+    explicit = set(read_excluded())
+    dropped, gone = excluded_names(sorted(explicit), apps)
+    return explicit, dropped, gone
+
+
+def collect(exclusions: bool = True) -> dict:
+    """Все группы: {группа: [{"name", "match"}]} в порядке GROUPS.
+
+    Домены, исключённые владельцем (client-direct exclude), и всё, что под ними,
+    из групп убираются; свой домен из custom под исключённым остаётся - побеждает
+    более длинное имя. Приложение при этом не делится: исключение его домена
+    уводит на каскад все его домены, и свой домен, который относится к такому
+    приложению, не действует. Группы ip-check и telemetry общие для всех
+    приложений: их записи убирает только имя, исключённое явно. exclusions=False -
+    группы без исключений (для снятия зеркала в entry-domain).
+    """
     names = read_group_file(DATA_FILE, FILE_GROUPS)
     names.update(read_group_file(TRACKERS_FILE, TRACKER_GROUPS))
     apps = read_apps(DATA_FILE)
+    explicit, dropped, gone = exclusion_state(apps) if exclusions else (set(), set(), [])
+    gone_members = [member for app in gone for member in apps[app]]
+    custom = sorted(name for name in read_custom()
+                    if not any(touches({"name": name, "match": "suffix"}, member) for member in gone_members))
     groups: dict = {}
     for group in FILE_GROUPS + TRACKER_GROUPS:
         groups[group] = [{"name": name, "match": "suffix"} for name in sorted(set(names[group]))]
     groups["auto"] = read_auto()
-    groups["custom"] = [{"name": name, "match": "suffix"} for name in sorted(read_custom())]
+    groups["custom"] = [{"name": name, "match": "suffix"} for name in custom]
     for group in GROUPS:
         if group not in SHARED_GROUPS:
             groups[group] = whole_apps(groups[group], apps)
+
+    def stays(name: str, barred: set) -> bool:
+        for item in barred:
+            if under(name, item) and not any(
+                own != item and under(own, item) and under(name, own) for own in custom
+            ):
+                return False
+        return True
+
+    if dropped:
+        groups = {
+            group: [entry for entry in entries
+                    if stays(entry["name"], explicit if group in SHARED_GROUPS else dropped)]
+            for group, entries in groups.items()
+        }
     total = sum(len(entries) for entries in groups.values())
     if total > MAX_ENTRIES:
         raise DataError(f"в группах {total} записей, больше {MAX_ENTRIES}")
@@ -454,7 +531,7 @@ def read_policy(name: str) -> list:
     return names
 
 
-def exceptions(groups: dict) -> list:
+def exceptions(groups: dict, dropped: set | None = None) -> list:
     """Имена se-domain внутри доменов групп: на сервере они идут через EXIT.
 
     dnsmasq и rule-set выбирают самое длинное совпадение: при se-domain
@@ -466,8 +543,12 @@ def exceptions(groups: dict) -> list:
     отправлял его напрямую вместе с доменом выше, хотя сервер ведёт его через EXIT.
     """
     suffixes = {entry["name"] for entries in groups.values() for entry in entries if entry["match"] == "suffix"}
+    # Туда же идут домены, исключённые владельцем (client-direct exclude), если
+    # над ними остался домен группы: без этого правило домена выше отправило бы
+    # их напрямую.
+    held = set(read_policy("se-domain")) | (dropped if dropped is not None else set())
     return sorted(
-        name for name in read_policy("se-domain")
+        name for name in held
         if any(name != suffix and under(name, suffix) for suffix in suffixes)
     )
 
@@ -487,14 +568,28 @@ def resolver_names() -> list:
 
 
 def build_document() -> dict:
+    apps = read_apps(DATA_FILE)
+    _explicit, dropped, _gone = exclusion_state(apps)
     groups = collect()
     default = read_default()
-    kept = exceptions(groups)
+    kept = exceptions(groups, dropped)
     total = sum(len(entries) for entries in groups.values()) + len(kept)
     if total > MAX_ENTRIES:
         raise DataError(f"в группах и исключениях {total} записей, больше {MAX_ENTRIES}")
-    return {"schema": 1, "revision": document_revision(groups, default, kept), "groups": groups,
-            "default": default, "except": kept}
+    document = {"schema": 1, "revision": document_revision(groups, default, kept), "groups": groups,
+                "default": default, "except": kept}
+    # Приложения целиком и остальные имена, которые сервер ведёт через каскад
+    # (se-domain и исключения владельца вне доменов групп), - для своих правок
+    # устройств на FRONT (vless-user direct): правка не делит приложение и не
+    # уводит такое имя напрямую вместе со своим доменом выше него. В контрольную
+    # сумму не входят: FRONT прежнего выпуска считает её без них.
+    if apps:
+        document["apps"] = {app: sorted(set(members)) for app, members in sorted(apps.items()) if members}
+    listed = {entry["name"] for entries in groups.values() for entry in entries}
+    held = sorted((set(read_policy("se-domain")) | dropped) - set(kept) - listed)
+    if held and total + len(held) <= MAX_ENTRIES:
+        document["held"] = held
+    return document
 
 
 def document_bytes(document: dict) -> bytes:
@@ -525,7 +620,7 @@ def write_state(state: dict) -> None:
 
 def parse_receipt(text: str) -> dict | None:
     """Ответ FRONT: ok, затем stale и never по профилям."""
-    receipt = {"revision": "", "changed": False, "stale": [], "never": [], "sealed": True}
+    receipt = {"revision": "", "changed": False, "stale": [], "never": [], "sealed": True, "subscriptions": 0}
     seen = False
     for line in text.splitlines():
         fields = line.split("\t")
@@ -533,6 +628,9 @@ def parse_receipt(text: str) -> dict | None:
             seen = True
             receipt["revision"] = fields[1]
             receipt["changed"] = fields[2] == "changed"
+        elif fields[0] == "subscriptions" and len(fields) == 2 and fields[1].isdigit():
+            # Устройства с подпиской: их профиль FRONT уже пересобрал.
+            receipt["subscriptions"] = int(fields[1])
         elif fields[0] == "stale" and len(fields) == 3 and fields[2] in ("export", "auto"):
             receipt["stale"].append(f"{fields[1]} ({fields[2]})")
         elif fields[0] == "never" and len(fields) == 2:
@@ -552,7 +650,8 @@ def record_receipt(receipt: dict | None, document: dict, reason: str = "") -> bo
         write_state(state)
         return False
     write_state({"result": "ok", "revision": receipt["revision"], "at": now, "tried_at": now,
-                 "stale": receipt["stale"], "never": receipt["never"], "sealed": receipt["sealed"]})
+                 "stale": receipt["stale"], "never": receipt["never"], "sealed": receipt["sealed"],
+                 "subscriptions": receipt.get("subscriptions", 0)})
     return True
 
 
@@ -621,6 +720,9 @@ def push(document: dict, quiet: bool = False) -> bool:
         return True
     if receipt["changed"]:
         print("FRONT получил новый список.")
+    if receipt.get("subscriptions"):
+        print(f"Устройств с подпиской: {receipt['subscriptions']} - их профили FRONT пересобрал, приложение "
+              "получит список при обновлении подписки.")
     if receipt["stale"]:
         print("Профили, которые нужно выпустить заново (на FRONT: vless-user export ИМЯ, для профиля с "
               "резервом - vless-user auto): " + ", ".join(receipt["stale"]))
@@ -846,8 +948,15 @@ def command_add_del(action: str, raw: list, server: bool) -> int:
         collect()  # испорченный файл групп - отказ до любого изменения
         custom = read_custom()
         before = list(custom)
+        excluded = read_excluded()
+        kept_out = list(excluded)
         for name in names:
             if action == "add":
+                # Два решения об одном имени не хранятся: добавление снимает
+                # исключение того же домена.
+                if name in excluded:
+                    excluded.remove(name)
+                    print(f"{name}: исключение (client-direct exclude) убрано.")
                 if name in custom:
                     print(f"{name} уже есть в client-direct.")
                 else:
@@ -858,11 +967,79 @@ def command_add_del(action: str, raw: list, server: bool) -> int:
                 print(f"{name} удалён из client-direct.")
             else:
                 print(f"{name} не найден в client-direct.")
-        changed = custom != before
-        if changed:
+        if action == "add":
+            # О приложении действует последнее решение: свой домен приложения
+            # ведёт напрямую все его домены, поэтому исключение, которое уводило
+            # это приложение на каскад целиком, снимается и называется сразу.
+            apps = read_apps(DATA_FILE)
+            pulled = touched_apps(names, apps)
+            members = [member for app in pulled for member in apps[app]]
+            lifted = [item for item in excluded if any(under(member, item) for member in members)]
+            if lifted:
+                excluded = [item for item in excluded if item not in lifted]
+                print("Сняты исключения, которые уводили на каскад приложения этих доменов ("
+                      + ", ".join(pulled) + "): " + ", ".join(lifted) + ".")
+        changed = custom != before or excluded != kept_out
+        if custom != before:
             write_lines(CUSTOM_FILE, sorted(custom))
+        if excluded != kept_out:
+            write_lines(EXCLUDE_FILE, sorted(excluded))
         mirrored = mirror_entry_domain(action, names) if server else (True, False, False)
         return finish_change(changed, mirrored)
+
+
+def command_exclude_restore(action: str, raw: list) -> int:
+    """exclude - домен идёт через каскад у всех устройств; restore - вернуть как было.
+
+    Исключённый домен убирается из групп вместе со всем, что под ним. Свой домен
+    из client-direct add с тем же именем убирается из своих: два решения об одном
+    имени не хранятся. Маршрут клиентов AmneziaWG команда не меняет.
+    """
+    names = normalize_domains(raw)
+    with changing():
+        collect()  # испорченный файл групп - отказ до любого изменения
+        apps = read_apps(DATA_FILE)
+        excluded = read_excluded()
+        custom = read_custom()
+        before = (list(excluded), list(custom))
+        for name in names:
+            if action == "exclude":
+                if name in custom:
+                    custom.remove(name)
+                    print(f"{name} убран из своих доменов client-direct.")
+                if name in excluded:
+                    print(f"{name} уже оставлен на каскаде.")
+                else:
+                    excluded.append(name)
+                    print(f"{name} оставлен на каскаде: напрямую с телефона не идёт.")
+            elif name in excluded:
+                excluded.remove(name)
+                print(f"{name}: исключение убрано, действуют группы.")
+            else:
+                print(f"{name} не был исключён.")
+        if len(excluded) > MAX_DOMAINS:
+            fail(f"Исключённых доменов не больше {MAX_DOMAINS}; ничего не изменено", 2)
+        if action == "exclude":
+            # Приложение не делится между путями: исключение его домена уводит
+            # на каскад все его домены, и это называется сразу. О приложении
+            # действует последнее решение: свои домены такого приложения из
+            # client-direct add снимаются.
+            _names, gone = excluded_names(names, apps)
+            members = [member for app in gone for member in apps[app]]
+            lifted = [item for item in custom
+                      if any(touches({"name": item, "match": "suffix"}, member) for member in members)]
+            if gone:
+                print("Вместе с ними на каскад уходят все домены приложений: " + ", ".join(gone)
+                      + " (приложение не делится между путями).")
+            if lifted:
+                custom = [item for item in custom if item not in lifted]
+                print("Сняты свои домены этих приложений: " + ", ".join(lifted) + ".")
+        changed = (excluded, custom) != before
+        if changed:
+            write_lines(EXCLUDE_FILE, sorted(excluded))
+            if custom != before[1]:
+                write_lines(CUSTOM_FILE, sorted(custom))
+        return finish_change(changed)
 
 
 def command_apply_remove(action: str, raw: list, server: bool) -> int:
@@ -883,7 +1060,9 @@ def command_apply_remove(action: str, raw: list, server: bool) -> int:
         print("Выбор по умолчанию для vless-user export: " + (", ".join(wanted) or "нет групп") + ".")
         mirrored = (True, False, False)
         if server:
-            all_groups = collect()
+            # remove снимает зеркало и с доменов, исключённых позже (client-direct
+            # exclude): в entry-domain они попали, пока были в группе.
+            all_groups = collect(exclusions=action == "apply")
             names = sorted({entry["name"] for group in groups for entry in all_groups[group]
                             if entry["match"] == "suffix"})
             if action == "remove":
@@ -939,12 +1118,15 @@ def command_list() -> int:
     document = build_document()
     ui = KalimeraUi()
     groups, default = document["groups"], document["default"]
+    excluded = sorted(read_excluded())
     if not ui.fancy:
         for group in GROUPS:
             mark = "default" if group in default else "-"
             print(f"{group}\t{len(groups[group])}\t{mark}\t{DESCRIPTIONS[group]}")
         for entry in groups["custom"]:
             print(f"custom\t{entry['name']}")
+        for name in excluded:
+            print(f"exclude\t{name}")
         for name in document["except"]:
             print(f"except\t{name}")
         for label, value, _status in front_rows(document):
@@ -961,21 +1143,35 @@ def command_list() -> int:
         out += ui.rows([(entry["name"], "") for entry in groups["custom"]])
     else:
         out += ["  " + ui.paint("нет: client-direct add ДОМЕН", "muted")]
+    out += ui.section("ИСКЛЮЧЕНЫ", f"{len(excluded)}")
+    if excluded:
+        _names, gone = excluded_names(excluded, read_apps(DATA_FILE))
+        out += ui.rows([(name, "через каскад у всех устройств") for name in excluded])
+        if gone:
+            out += ["  " + ui.paint("приложения целиком на каскаде: " + ", ".join(gone), "muted")]
+    else:
+        out += ["  " + ui.paint("нет: client-direct exclude ДОМЕН - домен идёт через каскад", "muted")]
     if document["except"]:
         # se-domain внутри доменов групп: на сервере они идут через EXIT, и
-        # профиль оставляет их на каскаде.
-        out += ui.section("НА КАСКАДЕ", "se-domain внутри доменов групп")
-        out += ui.rows([(name, "через EXIT, как на сервере") for name in document["except"]])
+        # профиль оставляет их на каскаде. Сюда же входят исключённые домены,
+        # над которыми остался домен группы.
+        out += ui.section("НА КАСКАДЕ", "внутри доменов групп")
+        out += ui.rows([(name, "исключён владельцем" if name in excluded else "через EXIT, как на сервере")
+                        for name in document["except"]])
     out += ui.section("FRONT")
     rows = front_rows(document)
     out += ui.rows(rows)
     total = len({entry["name"] for group in default for entry in groups[group]})
     status = "WARN" if any(row[2] == "WARN" for row in rows) else "OK"
     hints = [
-        "на FRONT: vless-user export ИМЯ - профиль с группами по умолчанию",
-        "vless-user export ИМЯ --direct gov,banks - только эти группы; --direct none - без них",
+        "на FRONT: vless-user subscription ИМЯ - подписка, профиль устройства обновляется сам",
+        "vless-user direct ИМЯ - свой список устройства: группы, свои домены, домены на каскаде",
+        "vless-user export ИМЯ - профиль для ручного импорта (--direct gov,banks - только эти группы)",
         "состав группы: client-direct show ГРУППА",
     ]
+    state = read_state()
+    if state.get("result") == "ok" and state.get("subscriptions"):
+        hints.insert(0, f"устройств с подпиской: {state['subscriptions']} - изменения списка доходят до них сами")
     ui.out(out + [""] + ui.box(status, f"client-direct: по умолчанию {len(default)} групп, {total} доменов", hints))
     return 0
 
@@ -1001,6 +1197,9 @@ def main(argv: list | None = None) -> int:
         item = sub.add_parser(name)
         item.add_argument("domains", nargs="+")
         item.add_argument("--server", action="store_true")
+    for name in ("exclude", "restore"):
+        item = sub.add_parser(name)
+        item.add_argument("domains", nargs="+")
     for name in ("apply", "remove"):
         item = sub.add_parser(name)
         item.add_argument("groups", nargs="+")
@@ -1046,6 +1245,8 @@ def main(argv: list | None = None) -> int:
             return 0 if ok or args.quiet else 1
         if args.command in ("add", "del"):
             return command_add_del(args.command, args.domains, args.server)
+        if args.command in ("exclude", "restore"):
+            return command_exclude_restore(args.command, args.domains)
         return command_apply_remove(args.command, args.groups, args.server)
     except DataError as error:
         fail(f"Список «напрямую» не собран: {error}. Ничего не изменено.", 1)

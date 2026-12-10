@@ -11,6 +11,7 @@ import json
 import os
 import pwd
 import re
+import secrets
 import subprocess
 import sys
 import tempfile
@@ -211,9 +212,29 @@ NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$")
 CLIENT_DIRECT_FILE = Path({{ front_vless_client_direct_path | default('/usr/local/etc/xray/client-direct.json') | to_json }})
 LEDGER_FILE = Path({{ front_vless_export_ledger_path | default('/usr/local/etc/xray/vless-exports.json') | to_json }})
 CLIENT_DIRECT_GROUPS = ("gov", "banks", "heavy", "ip-check", "telemetry", "max", "apps", "auto", "custom")
+# Проверки адреса и телеметрия общие для всех приложений (как SHARED_GROUPS у
+# client-direct на ENTRY): исключение приложения целиком их записи не убирает.
+SHARED_DIRECT_GROUPS = ("ip-check", "telemetry")
 CLIENT_DIRECT_MAX_BYTES = 524288
 CLIENT_DIRECT_MAX_ENTRIES = 4000
 DOMAIN_RE = re.compile(r"^(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$")
+APP_RE = re.compile(r"^[a-z][a-z-]{0,39}$")
+# Свои правки списка «напрямую» по устройствам (vless-user direct): выбор
+# групп, свои домены и домены, оставленные на каскаде.
+DEVICE_DIRECT_FILE = Path({{ front_vless_device_direct_path | default('/usr/local/etc/xray/vless-direct.json') | to_json }})
+DEVICE_DIRECT_MAX_DOMAINS = 200
+# Резервные каскады устройства (vless-user auto): по ним подписка собирает
+# профиль с резервом заново без повторной передачи файлов.
+RESERVES_FILE = Path({{ front_vless_reserves_path | default('/usr/local/etc/xray/vless-reserves.json') | to_json }})
+# Подписка (docs/front-relay.md, «Подписка»). Ключи ссылок лежат в том же
+# зашифрованном каталоге, что реестр пользователей. Файлы, которые отдаёт nginx,
+# лежат в /run: в интернет они не выходят, nginx слушает их только на 127.0.0.1,
+# и попасть туда можно лишь через туннель этого FRONT. После перезагрузки их
+# собирает kalimera-front-subscription.service.
+SUBSCRIPTION_TOKENS_FILE = Path({{ front_tunnel_subscription_tokens_path | default('/usr/local/etc/xray/vless-subscriptions.json') | to_json }})
+SUBSCRIPTION_DIR = Path({{ front_tunnel_subscription_dir | default('/run/kalimera-front-subscription') | to_json }})
+SUBSCRIPTION_GROUP = {{ front_tunnel_subscription_nginx_group | default('www-data') | to_json }}
+SUBSCRIPTION_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{43}$")
 
 
 def fail(message: str, code: int = 1) -> None:
@@ -519,7 +540,38 @@ def clean_client_direct(raw: object) -> dict:
     revision = document_revision(clean, chosen, exceptions)
     if raw.get("revision") not in (None, revision):
         raise ValueError("контрольная сумма не сходится")
-    return {"schema": 1, "revision": revision, "groups": clean, "default": chosen, "except": exceptions}
+    result = {"schema": 1, "revision": revision, "groups": clean, "default": chosen, "except": exceptions}
+    # Приложения целиком (разделы [app-...] на ENTRY): по ним свои правки
+    # устройства не делят приложение между путями. В контрольную сумму не
+    # входят: FRONT прежнего выпуска считает её без них и такой список не
+    # отклоняет, а ENTRY прежнего выпуска приложений не передаёт вовсе.
+    apps = raw.get("apps", {})
+    if not isinstance(apps, dict):
+        raise ValueError("повреждён список приложений")
+    clean_apps: dict = {}
+    for app, members in apps.items():
+        if not isinstance(app, str) or not APP_RE.fullmatch(app) or not isinstance(members, list) or any(
+            not isinstance(member, str) or not DOMAIN_RE.fullmatch(member) for member in members
+        ):
+            raise ValueError("повреждён список приложений")
+        if members:
+            clean_apps[app] = sorted(set(members))
+    if sum(len(members) for members in clean_apps.values()) > CLIENT_DIRECT_MAX_ENTRIES:
+        raise ValueError(f"в приложениях больше {CLIENT_DIRECT_MAX_ENTRIES} доменов")
+    if clean_apps:
+        result["apps"] = clean_apps
+    # Остальные имена, которые сервер ведёт через каскад (se-domain и домены,
+    # исключённые владельцем), вне доменов групп. Они нужны своим правкам
+    # устройства: свой домен выше такого имени не должен увести его напрямую.
+    # В контрольную сумму тоже не входят.
+    held = raw.get("held", [])
+    if not isinstance(held, list) or len(held) > CLIENT_DIRECT_MAX_ENTRIES or any(
+        not isinstance(name, str) or not DOMAIN_RE.fullmatch(name) for name in held
+    ):
+        raise ValueError("недопустимое имя в списке имён на каскаде")
+    if held:
+        result["held"] = sorted(set(held))
+    return result
 
 
 def load_client_direct() -> dict | None:
@@ -570,7 +622,56 @@ def pruned(chosen: dict, keys: list) -> list:
     return [chosen[key] for key in sorted(keys) if not covered(*key)]
 
 
-def direct_plan(document: dict | None, groups: list) -> dict:
+def touches(name: str, match: str, member: str) -> bool:
+    """Запись относится к домену приложения: сам домен, поддомен или домен выше."""
+    return under(name, member) or (match == "suffix" and under(member, name))
+
+
+def pull_whole_apps(chosen: dict, added: list, apps: dict) -> list:
+    """Свой домен устройства, который касается приложения, добавляет все его домены.
+
+    То же правило, что у client-direct на ENTRY (whole_apps): приложение идёт либо
+    целиком напрямую, либо целиком через каскад. Возвращает названия приложений.
+    """
+    pending = [(name, "suffix") for name in added]
+    pulled: list = []
+    while pending:
+        name, match = pending.pop()
+        for app in sorted(apps):
+            if app in pulled or not any(touches(name, match, member) for member in apps[app]):
+                continue
+            pulled.append(app)
+            for member in apps[app]:
+                key = (member, "suffix")
+                if key not in chosen:
+                    chosen[key] = {"name": member, "match": "suffix"}
+                    pending.append(key)
+    return sorted(pulled)
+
+
+def excluded_names(excluded: list, apps: dict) -> tuple:
+    """Имена, которые устройство оставляет на каскаде, и приложения, ушедшие целиком.
+
+    Имя, равное домену приложения или стоящее выше него, уводит на каскад всё
+    приложение: иначе одна его часть шла бы напрямую, а другая через каскад. Имя
+    ниже домена приложения - исключение внутри него, как se-domain на сервере:
+    приложение остаётся напрямую, на каскаде только это имя.
+    """
+    names = set(excluded)
+    pulled: list = []
+    grown = bool(names)
+    while grown:
+        grown = False
+        for app in sorted(apps):
+            if app in pulled or not any(under(member, name) for member in apps[app] for name in names):
+                continue
+            pulled.append(app)
+            names.update(apps[app])
+            grown = True
+    return names, sorted(pulled)
+
+
+def direct_plan(document: dict | None, groups: list, edits: dict | None = None) -> dict:
     """Что профиль отправляет мимо каскада: {"first", "keep", "direct"}.
 
     direct - записи выбранных групп. keep - имена se-domain под ними: на сервере
@@ -578,32 +679,108 @@ def direct_plan(document: dict | None, groups: list) -> dict:
     профиль оставляет их на каскаде правилом перед «direct». first - записи
     групп под такими именами: они длиннее исключения и снова идут напрямую.
     Xray берёт первое совпавшее правило, поэтому порядок first, keep, direct.
+    Если вложение глубже (имя на каскаде под записью «first» и так далее), более
+    глубокие слои идут в "deeper" и ставятся раньше: так при любой глубине
+    побеждает самое длинное имя.
+
+    edits - свои правки устройства (vless-user direct): add добавляет домены,
+    exclude оставляет на каскаде. Приложение при этом не делится: исключение
+    домена приложения уводит на каскад все его домены, и свой домен, который
+    относится к такому приложению, не действует. Проверки адреса и телеметрия
+    (группы ip-check и telemetry) общие для всех приложений: их записи убирает
+    только имя, исключённое явно, а не приложение целиком.
     """
     plan: dict = {"first": [], "keep": [], "direct": []}
-    if document is None:
+    edits = edits or {}
+    apps = document.get("apps", {}) if document is not None else {}
+    explicit = set(edits.get("exclude") or [])
+    barred, gone = excluded_names(sorted(explicit), apps)
+    gone_members = [member for app in gone for member in apps[app]]
+    added = [name for name in edits.get("add") or []
+             if not any(touches(name, "suffix", member) for member in gone_members)]
+    if document is None and not added:
         return plan
     chosen: dict = {}
-    for group in groups:
+    shared: set = set()
+    plain: set = set()
+    for group in groups if document is not None else []:
         for entry in document["groups"].get(group, []):
-            chosen[(entry["name"], entry["match"])] = entry
+            key = (entry["name"], entry["match"])
+            chosen[key] = entry
+            (shared if group in SHARED_DIRECT_GROUPS else plain).add(key)
+    for name in added:
+        chosen[(name, "suffix")] = {"name": name, "match": "suffix"}
+        plain.add((name, "suffix"))
+    pull_whole_apps(chosen, added, apps)
+
+    def stays(key: tuple) -> bool:
+        """Запись не под исключённым именем либо под своим доменом ниже него."""
+        name = key[0]
+        for item in explicit if key in shared and key not in plain else barred:
+            if under(name, item) and not any(
+                own != item and under(own, item) and under(name, own) for own in added
+            ):
+                return False
+        return True
+
+    chosen = {key: entry for key, entry in chosen.items() if stays(key)}
     names = {name for name, _match in chosen}
-    suffixes = {name for name, match in chosen if match == "suffix"}
-    keep = [
-        name for name in document.get("except", [])
-        if name not in names and any(name != suffix and under(name, suffix) for suffix in suffixes)
-    ]
-    keep = sorted(name for name in keep if not any(name != other and under(name, other) for other in keep))
-    inner = [key for key in chosen if any(key[0] != name and under(key[0], name) for name in keep)]
-    plan["first"] = pruned(chosen, inner)
-    plan["keep"] = keep
-    plan["direct"] = pruned(chosen, [key for key in chosen if key not in inner])
+    held = set(barred)
+    if document is not None:
+        held.update(document.get("except", []))
+        held.update(document.get("held", []))
+    # Слои: запись напрямую без имени «на каскаде» над ней - слой 0, имя на
+    # каскаде под ней - слой 1, запись напрямую под ним - слой 2 и так далее.
+    # Решение, которое повторяет ближайшее решение выше, лишнее. Имена идут от
+    # коротких к длинным: ближайшее решение выше уже известно.
+    items = [(name, "direct", match) for name, match in chosen]
+    items += [(name, "cascade", "suffix") for name in held if name not in names]
+    acting: dict = {}
+    layers: dict = {}
+    for name, kind, match in sorted(items, key=lambda item: (item[0].count("."), item[0], item[2] != "suffix")):
+        labels = name.split(".")
+        above = next((acting[parent] for parent in (".".join(labels[index:]) for index in range(len(labels) - 1))
+                      if parent in acting), None)
+        if above is None:
+            if kind == "cascade":
+                continue
+            level = 0
+        elif above[0] == kind:
+            continue
+        else:
+            level = above[1] + 1
+        if kind == "cascade" or match == "suffix":
+            acting[name] = (kind, level)
+        layers.setdefault(level, []).append((name, match))
+
+    def layer(level: int) -> list:
+        keys = sorted(layers.get(level, []))
+        return [name for name, _match in keys] if level % 2 else [chosen[key] for key in keys]
+
+    plan["direct"], plan["keep"], plan["first"] = layer(0), layer(1), layer(2)
+    deeper = [{"keep" if level % 2 else "direct": layer(level)} for level in sorted(layers, reverse=True) if level > 2]
+    if deeper:
+        plan["deeper"] = deeper
     return plan
+
+
+def plan_layers(plan: dict) -> list:
+    """Слои плана в порядке правил профиля: [("direct"|"keep", записи или имена)]."""
+    layers = [next(iter(item.items())) for item in plan.get("deeper", [])]
+    return [*layers, ("direct", plan["first"]), ("keep", plan["keep"]), ("direct", plan["direct"])]
+
+
+def plan_direct_entries(plan: dict) -> list:
+    return [entry for kind, items in plan_layers(plan) if kind == "direct" for entry in items]
+
+
+def plan_kept_names(plan: dict) -> list:
+    return sorted(name for kind, items in plan_layers(plan) if kind == "keep" for name in items)
 
 
 def direct_entries(document: dict | None, groups: list) -> list:
     """Записи «напрямую» выбранных групп (без исключений)."""
-    plan = direct_plan(document, groups)
-    return plan["first"] + plan["direct"]
+    return plan_direct_entries(direct_plan(document, groups))
 
 
 def domain_list(entries: list) -> list:
@@ -629,16 +806,17 @@ def with_direct_rule(profile: dict, plan: dict | list) -> dict:
     """
     if isinstance(plan, list):
         plan = {"first": [], "keep": [], "direct": plan}
+    catch_all = profile["routing"]["rules"][-1]
+    target = {key: catch_all[key] for key in ("outboundTag", "balancerTag") if key in catch_all}
     rules = []
-    if plan["first"]:
-        rules.append(direct_rule(plan["first"]))
-    if plan["keep"]:
-        catch_all = profile["routing"]["rules"][-1]
-        target = {key: catch_all[key] for key in ("outboundTag", "balancerTag") if key in catch_all}
-        rules.append({"domain": domain_list([{"name": name, "match": "suffix"} for name in plan["keep"]]),
-                      **target, "type": "field"})
-    if plan["direct"]:
-        rules.append(direct_rule(plan["direct"]))
+    for kind, items in plan_layers(plan):
+        if not items:
+            continue
+        if kind == "direct":
+            rules.append(direct_rule(items))
+        else:
+            rules.append({"domain": domain_list([{"name": name, "match": "suffix"} for name in items]),
+                          **target, "type": "field"})
     profile["routing"]["rules"][0:0] = rules
     return profile
 
@@ -648,6 +826,97 @@ def selection_revision(plan: dict | list) -> str:
         plan = {"first": [], "keep": [], "direct": plan}
     value = plan["direct"] if not plan["first"] and not plan["keep"] else plan
     return hashlib.sha256(canonical(value).encode("ascii")).hexdigest()
+
+
+def read_state_file(path: Path, key: str) -> dict:
+    """Словарь по именам пользователей из файла состояния; нет файла или испорчен - пусто."""
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, UnicodeDecodeError):
+        return {}
+    value = raw.get(key) if isinstance(raw, dict) and raw.get("schema") == 1 else None
+    if not isinstance(value, dict):
+        return {}
+    return {name: item for name, item in value.items() if isinstance(name, str) and NAME_RE.fullmatch(name)}
+
+
+def write_state_file(path: Path, key: str, value: dict, what: str) -> None:
+    """Записать файл состояния и сохранить его в зашифрованном пакете."""
+    payload = (json.dumps({"schema": 1, key: value}, ensure_ascii=False, indent=2, sort_keys=True) + "\n")
+    atomic_write(path, payload.encode("utf-8"), 0o600, (0, 0))
+    try:
+        seal_runtime()
+    except (OSError, subprocess.CalledProcessError):
+        print(
+            f"ВНИМАНИЕ: {what} не сохранены в зашифрованном пакете: после перезагрузки FRONT "
+            "вернётся прежнее состояние. Проверьте: sudo kalimera-secretctl seal",
+            file=sys.stderr,
+        )
+
+
+def clean_domains(raw: object) -> list:
+    if not isinstance(raw, list):
+        return []
+    return sorted({name for name in raw if isinstance(name, str) and DOMAIN_RE.fullmatch(name)})
+
+
+def load_device_direct() -> dict:
+    """Свои правки по устройствам: {имя: {"groups": [...]|None, "add": [...], "exclude": [...]}}."""
+    devices: dict = {}
+    for name, item in read_state_file(DEVICE_DIRECT_FILE, "devices").items():
+        if not isinstance(item, dict):
+            continue
+        groups = item.get("groups")
+        if groups is not None:
+            groups = [group for group in CLIENT_DIRECT_GROUPS if isinstance(groups, list) and group in groups]
+        edits = {"groups": groups, "add": clean_domains(item.get("add")),
+                 "exclude": clean_domains(item.get("exclude"))}
+        if edits["groups"] is not None or edits["add"] or edits["exclude"]:
+            devices[name] = edits
+    return devices
+
+
+def save_device_direct(devices: dict) -> None:
+    write_state_file(DEVICE_DIRECT_FILE, "devices", devices, "правки списка «напрямую»")
+
+
+def device_edits(devices: dict | None, name: str) -> dict:
+    found = (devices if devices is not None else load_device_direct()).get(name)
+    return found or {"groups": None, "add": [], "exclude": []}
+
+
+def load_stored_reserves() -> dict:
+    """Резервные каскады по устройствам: {имя: [outbound, ...]} в порядке очереди."""
+    stored: dict = {}
+    for name, items in read_state_file(RESERVES_FILE, "reserves").items():
+        if not isinstance(items, list) or not 1 <= len(items) <= AUTO_MAX_RESERVES:
+            continue
+        reserves = []
+        for position, item in enumerate(items, 1):
+            if not isinstance(item, dict) or item.get("protocol") != "vless" \
+                    or not isinstance(item.get("settings"), dict) or not isinstance(item.get("streamSettings"), dict):
+                reserves = []
+                break
+            reserve = copy.deepcopy(item)
+            reserve["tag"] = reserve_tag(position)
+            reserves.append(reserve)
+        if reserves:
+            stored[name] = reserves
+    return stored
+
+
+def save_stored_reserves(stored: dict) -> None:
+    write_state_file(RESERVES_FILE, "reserves", stored, "резервные каскады")
+
+
+def load_tokens() -> dict:
+    """Ключи ссылок подписки: {имя: ключ}."""
+    return {name: token for name, token in read_state_file(SUBSCRIPTION_TOKENS_FILE, "tokens").items()
+            if isinstance(token, str) and SUBSCRIPTION_TOKEN_RE.fullmatch(token)}
+
+
+def save_tokens(tokens: dict) -> None:
+    write_state_file(SUBSCRIPTION_TOKENS_FILE, "tokens", tokens, "ссылки подписки")
 
 
 def load_ledger() -> dict:
@@ -711,12 +980,17 @@ def forget_export(name: str) -> None:
         pass
 
 
-def profile_states(ledger: dict, document: dict | None, name: str) -> dict:
-    """{"export"|"auto": "fresh"|"stale"} по отметкам; пусто - отметки нет."""
+def profile_states(ledger: dict, document: dict | None, name: str, devices: dict | None = None) -> dict:
+    """{"export"|"auto": "fresh"|"stale"} по отметкам; пусто - отметки нет.
+
+    Свои правки устройства входят в сравнение: профиль, выпущенный до них,
+    устарел так же, как выпущенный до изменения общего списка.
+    """
     states = {}
+    edits = device_edits(devices, name)
     for kind, mark in ledger.get(name, {}).items():
-        groups = chosen_groups(document, None) if mark.get("default") else mark["groups"]
-        current = selection_revision(direct_plan(document, groups))
+        groups = chosen_groups(document, None, edits) if mark.get("default") else mark["groups"]
+        current = selection_revision(direct_plan(document, groups, edits))
         states[kind] = "fresh" if current == mark["revision"] else "stale"
     return states
 
@@ -847,26 +1121,37 @@ def profile_cell(states: dict) -> tuple:
 
 
 def list_screen(ui: KalimeraUi, users: list, settings: dict, document: dict | None = None,
-                ledger: dict | None = None) -> list:
+                ledger: dict | None = None, subscribed: set | None = None, devices: dict | None = None) -> list:
     """vless-user list для терминала: таблица пользователей и итог внизу."""
     domains = settings.get("domains", {})
     domains = domains if isinstance(domains, dict) else {}
     words = {"direct": "напрямую", "cdn": "через CDN"}
     ledger = ledger or {}
+    subscribed = subscribed or set()
+    devices = devices or {}
     out = ui.header("пользователи VLESS", "FRONT") + ui.section("ПОЛЬЗОВАТЕЛИ")
-    cells = {record["name"]: profile_cell(profile_states(ledger, document, record["name"])) for record in users}
+    # Профиль устройства с подпиской приложение получает само: отметка о ручном
+    # выпуске ему не нужна. Подписка - это выданный ключ и собранный файл.
+    cells = {
+        record["name"]: ("по подписке", "OK") if record["name"] in subscribed
+        else profile_cell(profile_states(ledger, document, record["name"], devices))
+        for record in users
+    }
     if users:
         out += ui.table(
-            ["Имя", "Режим", "Адрес входа", "Профиль"],
+            ["Имя", "Режим", "Адрес входа", "Профиль", "Свой список"],
             [
                 [record["name"], words.get(record["mode"], record["mode"]), domains.get(record["mode"], "-"),
-                 cells[record["name"]]]
+                 cells[record["name"]], ("есть", "OK") if record["name"] in devices else ("общий", "OFF")]
                 for record in users
             ],
         )
     else:
         out += ["  " + ui.paint("пользователей нет", "muted")]
     hints = ["профиль для импорта: vless-user export ИМЯ", "новый пользователь: vless-user create ИМЯ [direct|cdn]"]
+    if subscription_domain(settings) is not None:
+        hints.append("подписка (профиль обновляется сам): vless-user subscription ИМЯ")
+    hints.append("свой список «напрямую» устройства: vless-user direct ИМЯ")
     outdated = [name for name, cell in cells.items() if cell[1] == "WARN"]
     if document is None:
         hints.append("список «напрямую с телефона» ещё не получен с ENTRY: на ENTRY client-direct push")
@@ -1068,13 +1353,120 @@ def auto_config(record: dict, settings: dict, reserves: list) -> dict:
     return profile
 
 
-def json_payload(profile: dict) -> bytes:
+def json_payload(profile: dict | list) -> bytes:
     return (json.dumps(profile, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+
+
+def subscription_domain(settings: dict) -> str | None:
+    """Домен ссылки подписки или None: подписка выключена либо у FRONT нет домена."""
+    value = settings.get("subscription")
+    if not isinstance(value, dict) or value.get("enabled") is not True:
+        return None
+    domain = value.get("domain")
+    return domain if isinstance(domain, str) and DOMAIN_RE.fullmatch(domain) else None
+
+
+def with_subscription_rule(profile: dict, settings: dict) -> dict:
+    """Первое правило профиля: запросы к адресу подписки идут через этот FRONT.
+
+    Файл подписки nginx отдаёт только на 127.0.0.1, и Xray FRONT заворачивает
+    туда запросы к своему домену, пришедшие через туннель. Правило стоит перед
+    правилами «direct» и в профиле с резервом ведёт на основной каскад, а не в
+    балансировщик: через резервный каскад запрос ушёл бы в интернет и получил
+    бы от сайта 404.
+    """
+    domain = subscription_domain(settings)
+    if domain is None:
+        return profile
+    tags = [outbound.get("tag") for outbound in profile["outbounds"]]
+    target = AUTO_MAIN_TAG if AUTO_MAIN_TAG in tags else "proxy"
+    profile["routing"]["rules"].insert(0, {"domain": [f"full:{domain}"], "network": "tcp", "port": "443",
+                                           "outboundTag": target, "type": "field"})
+    return profile
+
+
+def finished_profile(profile: dict, plan: dict | list, settings: dict) -> dict:
+    return with_subscription_rule(with_direct_rule(profile, plan), settings)
 
 
 def export_payload(record: dict, settings: dict, plan: dict | list = ()) -> bytes:
     plan = plan if isinstance(plan, dict) else list(plan)
-    return json_payload(with_direct_rule(client_config(record, settings), plan))
+    return json_payload(finished_profile(client_config(record, settings), plan, settings))
+
+
+def subscription_profiles(record: dict, settings: dict, document: dict | None, edits: dict,
+                          reserves: list | None) -> list:
+    """Профили подписки устройства: с резервом (если резервы заданы) и обычный."""
+    groups = chosen_groups(document, None, edits)
+    plan = direct_plan(document, groups, edits)
+    profiles = []
+    if reserves:
+        profiles.append(finished_profile(auto_config(record, settings, copy.deepcopy(reserves)), plan, settings))
+    profiles.append(finished_profile(client_config(record, settings), plan, settings))
+    return profiles
+
+
+def subscription_owner() -> tuple:
+    """Владелец файлов подписки: root и группа nginx, которая их читает."""
+    import grp
+
+    return 0, grp.getgrnam(SUBSCRIPTION_GROUP).gr_gid
+
+
+def refresh_subscriptions(users: list, settings: dict) -> int:
+    """Собрать файлы подписок заново; возвращает число устройств с подпиской.
+
+    Файл называется ключом ссылки. Лишние файлы удаляются: ссылка удалённого
+    пользователя или отозванная ссылка перестаёт отвечать сразу.
+    """
+    wanted: dict = {}
+    if subscription_domain(settings) is not None:
+        tokens = load_tokens()
+        document = load_client_direct()
+        devices = load_device_direct()
+        stored = load_stored_reserves()
+        for record in users:
+            token = tokens.get(record["name"])
+            if token is None or record["mode"] not in settings.get("access_modes", []):
+                continue
+            try:
+                profiles = subscription_profiles(record, settings, document, device_edits(devices, record["name"]),
+                                                 stored.get(record["name"]))
+            except SystemExit:
+                print(f"Подписка {record['name']} не собрана: профиль этого пользователя не выдаётся.",
+                      file=sys.stderr)
+                continue
+            wanted[token] = json_payload(profiles)
+    if not wanted and not SUBSCRIPTION_DIR.is_dir():
+        return 0
+    owner = subscription_owner()
+    SUBSCRIPTION_DIR.mkdir(parents=True, exist_ok=True)
+    os.chmod(SUBSCRIPTION_DIR, 0o750)
+    os.chown(SUBSCRIPTION_DIR, owner[0], owner[1])
+    # Удаляются только файлы с именем-ключом: ошибочный путь каталога в
+    # inventory не превращает пересборку в удаление чужих файлов.
+    for existing in SUBSCRIPTION_DIR.iterdir():
+        if existing.name not in wanted and SUBSCRIPTION_TOKEN_RE.fullmatch(existing.name):
+            existing.unlink(missing_ok=True)
+    for token, payload in wanted.items():
+        path = SUBSCRIPTION_DIR / token
+        try:
+            current = path.read_bytes()
+        except OSError:
+            current = None
+        if current != payload:
+            atomic_write(path, payload, 0o640, owner)
+    return len(wanted)
+
+
+def refresh_subscriptions_quietly(users: list, settings: dict) -> int | None:
+    """То же после другой команды: её итог не зависит от сбоя пересборки подписок."""
+    try:
+        return refresh_subscriptions(users, settings)
+    except (OSError, KeyError) as error:
+        print(f"Файлы подписок не пересобраны: {type(error).__name__}. Повторите: vless-user subscription ИМЯ",
+              file=sys.stderr)
+        return None
 
 
 def write_export(filename: str, payload: bytes) -> Path:
@@ -1094,22 +1486,24 @@ def emit_export(path: Path, payload: bytes) -> None:
     print(f"Открыть конфигурацию: nano {path}", file=sys.stderr)
 
 
-def chosen_groups(document: dict | None, selection: list | None) -> list:
-    """Группы профиля: --direct или выбор по умолчанию с ENTRY."""
+def chosen_groups(document: dict | None, selection: list | None, edits: dict | None = None) -> list:
+    """Группы профиля: --direct, свой выбор устройства или выбор по умолчанию с ENTRY."""
     if selection is not None:
         return list(selection)
+    if edits is not None and edits.get("groups") is not None:
+        return list(edits["groups"])
     return list(document["default"]) if document is not None else []
 
 
 def explain_direct(document: dict | None, groups: list, plan: dict) -> None:
-    if document is None:
+    entries = plan_direct_entries(plan)
+    if document is None and not entries:
         print(
             "Список «напрямую» ещё не получен с ENTRY: профиль выпущен без него. "
             "На ENTRY: client-direct push (или kalimera-deploy --resume).",
             file=sys.stderr,
         )
         return
-    entries = plan["first"] + plan["direct"]
     if not entries:
         print(
             "Доменов «напрямую с телефона» в профиле нет: весь трафик идёт через каскад.",
@@ -1117,14 +1511,14 @@ def explain_direct(document: dict | None, groups: list, plan: dict) -> None:
         )
         return
     print(
-        f"Напрямую с телефона, мимо каскада: группы {', '.join(groups)} ({len(entries)} доменов): "
+        f"Напрямую с телефона, мимо каскада: группы {', '.join(groups) or 'не выбраны'} ({len(entries)} доменов): "
         "эти сайты видят адрес телефона.",
         file=sys.stderr,
     )
-    if plan["keep"]:
+    if plan_kept_names(plan):
         print(
-            "Остаются на каскаде, как на сервере (se-domain внутри доменов групп): "
-            + ", ".join(plan["keep"]) + ".",
+            "Остаются на каскаде, как на сервере (se-domain внутри доменов групп) или по своему исключению: "
+            + ", ".join(plan_kept_names(plan)) + ".",
             file=sys.stderr,
         )
     print(
@@ -1151,8 +1545,9 @@ def require_enabled_mode(record: dict, settings: dict) -> None:
 def print_export(record: dict, settings: dict, selection: list | None = None) -> Path:
     require_enabled_mode(record, settings)
     document = load_client_direct()
-    groups = chosen_groups(document, selection)
-    plan = direct_plan(document, groups)
+    edits = device_edits(None, record["name"])
+    groups = chosen_groups(document, selection, edits)
+    plan = direct_plan(document, groups, edits)
     payload = export_payload(record, settings, plan)
     path = write_export(f"{record['name']}.json", payload)
     emit_export(path, payload)
@@ -1165,9 +1560,10 @@ def print_export(record: dict, settings: dict, selection: list | None = None) ->
 def print_auto_export(record: dict, settings: dict, reserves: list, selection: list | None = None) -> Path:
     require_enabled_mode(record, settings)
     document = load_client_direct()
-    groups = chosen_groups(document, selection)
-    plan = direct_plan(document, groups)
-    payload = json_payload(with_direct_rule(auto_config(record, settings, reserves), plan))
+    edits = device_edits(None, record["name"])
+    groups = chosen_groups(document, selection, edits)
+    plan = direct_plan(document, groups, edits)
+    payload = json_payload(finished_profile(auto_config(record, settings, copy.deepcopy(reserves)), plan, settings))
     path = write_export(f"{record['name']}-auto.json", payload)
     emit_export(path, payload)
     explain_direct(document, groups, plan)
@@ -1176,12 +1572,315 @@ def print_auto_export(record: dict, settings: dict, reserves: list, selection: l
     return path
 
 
-def stale_report(users: list, document: dict | None) -> list:
-    """Строки для ENTRY: профили, которые нужно выпустить заново."""
+def remember_reserves(name: str, reserves: list | None) -> None:
+    """Запомнить резервные каскады устройства (или забыть): их берёт подписка."""
+    stored = load_stored_reserves()
+    if reserves:
+        stored[name] = copy.deepcopy(reserves)
+    elif name not in stored:
+        return
+    else:
+        stored.pop(name)
+    save_stored_reserves(stored)
+
+
+def forget_device(name: str, users: list, settings: dict) -> None:
+    """Удалённый пользователь: его ссылка подписки, свои правки и резервы.
+
+    Сбой не отменяет удаление: пользователя в Xray уже нет, и его ссылка без
+    туннеля не открывается.
+    """
+    try:
+        tokens = load_tokens()
+        if tokens.pop(name, None) is not None:
+            save_tokens(tokens)
+        devices = load_device_direct()
+        if devices.pop(name, None) is not None:
+            save_device_direct(devices)
+        remember_reserves(name, None)
+    except OSError as error:
+        print(f"Состояние пользователя {name} убрано не полностью: {type(error).__name__}.", file=sys.stderr)
+    refresh_subscriptions_quietly(users, settings)
+
+
+def subscription_link(settings: dict, token: str) -> str:
+    return f"https://{subscription_domain(settings)}/{token}"
+
+
+def command_subscription(record: dict, users: list, settings: dict, new: bool, off: bool) -> int:
+    """Ссылка подписки устройства: выдать, заменить или отозвать."""
+    name = record["name"]
+    tokens = load_tokens()
+    if off:
+        if tokens.pop(name, None) is None:
+            print(f"У пользователя {name} нет подписки.", file=sys.stderr)
+            return 0
+        save_tokens(tokens)
+        refresh_subscriptions(users, settings)
+        print(f"Подписка {name} отозвана: прежняя ссылка больше не отвечает. Профили в приложении "
+              "остаются и работают, пока жив пользователь.", file=sys.stderr)
+        return 0
+    if subscription_domain(settings) is None:
+        fail("Подписка на этом FRONT выключена (front_tunnel_subscription_enabled) или у FRONT нет домена.", 2)
+    require_enabled_mode(record, settings)
+    replaced = new and name in tokens
+    if new or name not in tokens:
+        tokens[name] = secrets.token_urlsafe(32)
+        save_tokens(tokens)
+    refresh_subscriptions(users, settings)
+    print(subscription_link(settings, tokens[name]))
+    sys.stdout.flush()
+    notes = [
+        f"Ссылка подписки {name}. Добавьте её в Happ («+» -> вставить из буфера) при включённом "
+        "подключении к этому каскаду: файл подписки отдаётся только запросу, который пришёл через "
+        "туннель. Из интернета тот же адрес отвечает страницей 404 сайта.",
+        "В подписке всегда нынешний профиль устройства: список «напрямую», свои правки "
+        "(vless-user direct) и резервные каскады (vless-user auto). Приложение обновляет её само, "
+        "пока подключение включено; сразу - обновлением подписки в приложении.",
+        "Ссылку не пересылайте через мессенджеры: вместе с действующим профилем она открывает "
+        "весь профиль. Заменить: vless-user subscription ИМЯ --new, отозвать: --off.",
+    ]
+    if replaced:
+        notes.insert(0, "Прежняя ссылка больше не отвечает.")
+    for note in notes:
+        print(note, file=sys.stderr)
+    return 0
+
+
+def direct_view(ui: KalimeraUi, record: dict, document: dict | None, edits: dict, has_link: bool) -> list:
+    """vless-user direct ИМЯ: что устройство открывает мимо каскада."""
+    name = record["name"]
+    groups = chosen_groups(document, None, edits)
+    plan = direct_plan(document, groups, edits)
+    apps = document.get("apps", {}) if document is not None else {}
+    _names, gone = excluded_names(edits["exclude"], apps)
+    entries = plan_direct_entries(plan)
+    own_groups = edits["groups"] is not None
+    if not ui.fancy:
+        lines = [f"groups\t{'own' if own_groups else 'default'}\t{','.join(groups)}"]
+        lines += [f"add\t{domain}" for domain in edits["add"]]
+        lines += [f"exclude\t{domain}" for domain in edits["exclude"]]
+        lines += [f"direct\t{len(entries)}", f"cascade\t{len(plan_kept_names(plan))}"]
+        return lines
+    out = ui.header("напрямую с телефона", f"FRONT · {name}") + ui.section("ГРУППЫ")
+    out += ui.rows([("Выбор", ", ".join(groups) or "нет групп", "OK" if groups else "OFF"),
+                    ("Чей", "свой у устройства" if own_groups else "общий, с ENTRY (client-direct apply)", "")])
+    out += ui.section("СВОИ ДОМЕНЫ НАПРЯМУЮ", str(len(edits["add"])))
+    out += ui.rows([(domain, "") for domain in edits["add"]]) if edits["add"] else \
+        ["  " + ui.paint(f"нет: vless-user direct {name} add ДОМЕН", "muted")]
+    out += ui.section("ОСТАВЛЕНЫ НА КАСКАДЕ", str(len(edits["exclude"])))
+    out += ui.rows([(domain, "") for domain in edits["exclude"]]) if edits["exclude"] else \
+        ["  " + ui.paint(f"нет: vless-user direct {name} exclude ДОМЕН", "muted")]
+    if gone:
+        out += ["  " + ui.paint("приложения целиком на каскаде: " + ", ".join(gone), "muted")]
+    hints = [
+        f"вернуть общий список: vless-user direct {name} reset",
+        f"забыть своё решение о домене: vless-user direct {name} restore ДОМЕН",
+    ]
+    hints.append("устройство получит изменения по подписке" if has_link else
+                 f"доставка без повторного импорта: vless-user subscription {name}")
+    if document is None:
+        hints.insert(0, "общий список ещё не получен с ENTRY: на ENTRY client-direct push")
+    summary = f"{name}: напрямую {len(entries)} доменов, на каскаде оставлено {len(plan_kept_names(plan))}"
+    return out + [""] + ui.box("OK" if document is not None else "WARN", summary, hints)
+
+
+def normalize_domain_names(raw: list) -> list:
+    names = []
+    for value in raw:
+        name = value.strip().lower().rstrip(".")
+        if not DOMAIN_RE.fullmatch(name):
+            fail(f"Некорректный домен ASCII/IDNA: {value}; ничего не изменено", 2)
+        if name not in names:
+            names.append(name)
+    if not 1 <= len(names) <= DEVICE_DIRECT_MAX_DOMAINS:
+        fail(f"Доменов за раз: от 1 до {DEVICE_DIRECT_MAX_DOMAINS}", 2)
+    return names
+
+
+def route_of(plan: dict, name: str) -> tuple:
+    """Куда профиль ведёт имя: ("direct"|"cascade", домен правила или "").
+
+    Порядок тот же, что у правил профиля, а Xray берёт первое совпавшее: записи
+    под исключением, исключения, остальные записи.
+    """
+    for kind, items in plan_layers(plan):
+        if kind == "direct":
+            found = next((entry["name"] for entry in items
+                          if name == entry["name"] or (entry["match"] == "suffix" and under(name, entry["name"]))),
+                         None)
+        else:
+            found = next((item for item in items if under(name, item)), None)
+        if found is not None:
+            return ("direct" if kind == "direct" else "cascade"), found
+    return "cascade", ""
+
+
+def check_routes(name: str, document: dict | None, edits: dict, raw: list) -> int:
+    """vless-user direct ИМЯ check ДОМЕН...: каким путём устройство откроет домены.
+
+    Домены одного приложения берутся из журнала приложения на телефоне: команда
+    показывает, не делится ли оно между путями, и чем это исправить.
+    """
+    names = normalize_domain_names(raw)
+    apps = document.get("apps", {}) if document is not None else {}
+    plan = direct_plan(document, chosen_groups(document, None, edits), edits)
+    ways: dict = {"direct": [], "cascade": []}
+    for domain in names:
+        way, rule = route_of(plan, domain)
+        ways[way].append(domain)
+        owners = sorted(app for app, members in apps.items() if any(under(domain, member) for member in members))
+        if way == "direct":
+            text = f"напрямую с телефона (правило {rule})"
+        elif rule:
+            text = f"через каскад (исключение {rule})"
+        else:
+            text = "через каскад (в списке «напрямую» нет)"
+        print(f"{domain}: {text}" + (f"; приложение {', '.join(owners)}" if owners else ""))
+    if ways["direct"] and ways["cascade"]:
+        print(
+            f"Пути разные: напрямую {len(ways['direct'])}, через каскад {len(ways['cascade'])}. Если это одно "
+            f"приложение, сведите его к одному пути: vless-user direct {name} add "
+            + " ".join(ways["cascade"]) + f" - всё напрямую; vless-user direct {name} exclude "
+            + " ".join(ways["direct"]) + " - всё через каскад.",
+            file=sys.stderr,
+        )
+    return 0
+
+
+def normalize_device_domains(raw: list, settings: dict) -> list:
+    names = normalize_domain_names(raw)
+    own = settings.get("domains", {})
+    own = set(own.values()) if isinstance(own, dict) else set()
+    own.add(subscription_domain(settings))
+    mine = [name for name in names if any(isinstance(domain, str) and domain and under(domain, name) for domain in own)]
+    if mine:
+        fail("Домены самого каскада в список не входят: " + ", ".join(mine) + "; ничего не изменено", 2)
+    return names
+
+
+def command_direct(record: dict, users: list, settings: dict, action: str, values: list) -> int:
+    """Свой список «напрямую» устройства: просмотр и правки."""
+    name = record["name"]
+    devices = load_device_direct()
+    edits = copy.deepcopy(device_edits(devices, name))
+    document = load_client_direct()
+    apps = document.get("apps", {}) if document is not None else {}
+    if action == "show":
+        if values:
+            fail("vless-user direct ИМЯ: лишние аргументы", 2)
+        ui = KalimeraUi()
+        ui.out(direct_view(ui, record, document, edits, name in subscribed_names(settings)))
+        return 0
+    if action == "check":
+        return check_routes(name, document, edits, values)
+    before = copy.deepcopy(edits)
+    if action == "reset":
+        if values:
+            fail("vless-user direct ИМЯ reset: лишние аргументы", 2)
+        edits = {"groups": None, "add": [], "exclude": []}
+        print(f"Свои правки {name} убраны: устройство получает общий список.", file=sys.stderr)
+    elif action == "groups":
+        if len(values) != 1:
+            fail("vless-user direct ИМЯ groups СПИСОК: all, none, default или группы через запятую", 2)
+        if values[0].strip().lower() == "default":
+            edits["groups"] = None
+            print(f"{name}: группы общие, с ENTRY.", file=sys.stderr)
+        else:
+            try:
+                edits["groups"] = direct_selection(values[0])
+            except argparse.ArgumentTypeError as error:
+                fail(str(error), 2)
+            print(f"{name}: свои группы - {', '.join(edits['groups']) or 'нет групп'}.", file=sys.stderr)
+    else:
+        names = normalize_device_domains(values, settings)
+        target, other = ("add", "exclude") if action == "add" else ("exclude", "add")
+        for domain in names:
+            if action == "restore":
+                found = [key for key in ("add", "exclude") if domain in edits[key]]
+                for key in found:
+                    edits[key].remove(domain)
+                print(f"{domain}: своё решение убрано, действует общий список." if found
+                      else f"{domain}: своего решения не было.", file=sys.stderr)
+                continue
+            if domain in edits[other]:
+                edits[other].remove(domain)
+            if domain not in edits[target]:
+                edits[target].append(domain)
+            print(f"{domain}: " + ("напрямую с этого устройства." if action == "add"
+                                   else "через каскад с этого устройства."), file=sys.stderr)
+        # Приложение не делится между путями, и о приложении действует последнее
+        # решение: прежнее противоположное решение о нём снимается и называется
+        # сразу. Исключение ниже домена приложения (внутри него) остаётся.
+        if action == "add":
+            pulled = pull_whole_apps({}, names, apps)
+            members = [member for app in pulled for member in apps[app]]
+            lifted = [item for item in edits["exclude"] if any(under(member, item) for member in members)]
+            if pulled:
+                print("Вместе с ними напрямую идут все домены приложений: " + ", ".join(pulled)
+                      + " (приложение не делится между путями).", file=sys.stderr)
+            if lifted:
+                edits["exclude"] = [item for item in edits["exclude"] if item not in lifted]
+                print("Сняты прежние исключения, которые уводили эти приложения на каскад: "
+                      + ", ".join(lifted) + ".", file=sys.stderr)
+        elif action == "exclude":
+            _names, gone = excluded_names(names, apps)
+            members = [member for app in gone for member in apps[app]]
+            lifted = [item for item in edits["add"] if any(touches(item, "suffix", member) for member in members)]
+            if gone:
+                print("Вместе с ними на каскад уходят все домены приложений: " + ", ".join(gone)
+                      + " (приложение не делится между путями).", file=sys.stderr)
+            if lifted:
+                edits["add"] = [item for item in edits["add"] if item not in lifted]
+                print("Сняты прежние свои домены этих приложений: " + ", ".join(lifted) + ".", file=sys.stderr)
+        for key in ("add", "exclude"):
+            edits[key] = sorted(edits[key])
+            if len(edits[key]) > DEVICE_DIRECT_MAX_DOMAINS:
+                fail(f"Своих доменов у устройства не больше {DEVICE_DIRECT_MAX_DOMAINS}; ничего не изменено", 2)
+    if edits == before:
+        print("Изменений нет.", file=sys.stderr)
+        return 0
+    if edits["groups"] is None and not edits["add"] and not edits["exclude"]:
+        devices.pop(name, None)
+    else:
+        devices[name] = edits
+    save_device_direct(devices)
+    refreshed = refresh_subscriptions_quietly(users, settings)
+    if refreshed is not None and name in subscribed_names(settings):
+        print("Подписка устройства пересобрана: приложение получит изменения при обновлении подписки.",
+              file=sys.stderr)
+    else:
+        print(f"Профиль нужно выпустить заново (vless-user export {name}) или выдать подписку: "
+              f"vless-user subscription {name}.", file=sys.stderr)
+    return 0
+
+
+def subscribed_names(settings: dict | None, tokens: dict | None = None) -> set:
+    """Устройства, чей профиль приложение получает само: ключ выдан и файл собран.
+
+    Одного ключа мало: при выключенной подписке или выключенном режиме
+    пользователя файла нет, и такое устройство нужно называть устаревшим, как
+    любое другое.
+    """
+    if settings is None or subscription_domain(settings) is None:
+        return set()
+    tokens = load_tokens() if tokens is None else tokens
+    return {name for name, token in tokens.items() if (SUBSCRIPTION_DIR / token).is_file()}
+
+
+def stale_report(users: list, document: dict | None, settings: dict | None = None) -> list:
+    """Строки для ENTRY: профили, которые нужно выпустить заново.
+
+    Устройства с подпиской не называются: их профиль приложение обновляет само.
+    """
     ledger = load_ledger()
+    subscribed = subscribed_names(settings)
+    devices = load_device_direct()
     lines = []
     for record in users:
-        states = profile_states(ledger, document, record["name"])
+        if record["name"] in subscribed:
+            continue
+        states = profile_states(ledger, document, record["name"], devices)
         if not states:
             lines.append(f"never\t{record['name']}")
             continue
@@ -1206,7 +1905,8 @@ def read_client_direct_input(encoded: bool = False) -> bytes:
     return raw
 
 
-def receive_client_direct(users: list, seal: bool, encoded: bool = False, raw: bytes | None = None) -> int:
+def receive_client_direct(users: list, seal: bool, encoded: bool = False, raw: bytes | None = None,
+                          settings: dict | None = None) -> int:
     """Принять список «напрямую» с ENTRY (stdin), записать, если он изменился.
 
     encoded - список в base64. Так его передаёт deploy: Ansible, подставляя в
@@ -1241,11 +1941,17 @@ def receive_client_direct(users: list, seal: bool, encoded: bool = False, raw: b
                 seal_runtime()
             except (OSError, subprocess.CalledProcessError):
                 sealed = False
+    # Подписки пересобираются при каждой передаче, а не только при изменении:
+    # ежечасная передача с ENTRY заодно возвращает файлы, если их не стало. Сборка
+    # идёт до отчёта: устройство, чей файл собран, устаревшим не называется.
+    refreshed = refresh_subscriptions_quietly(users, settings) if settings is not None else None
     print(f"ok\t{document['revision']}\t{'changed' if changed else 'unchanged'}")
     if not sealed:
         print("seal\tfailed")
-    for line in stale_report(users, document):
+    for line in stale_report(users, document, settings):
         print(line)
+    if refreshed:
+        print(f"subscriptions\t{refreshed}")
     return 0
 
 
@@ -1271,13 +1977,32 @@ def main() -> int:
     auto.add_argument("name")
     auto.add_argument(
         "reserve",
-        nargs="+",
+        nargs="*",
         help=(
             "JSON от 'vless-user export ИМЯ' резервных каскадов в порядке очереди; "
             "- читать из stdin"
         ),
     )
     auto.add_argument("--direct", type=direct_selection, default=None, help=direct_help)
+    auto.add_argument("--forget", action="store_true",
+                      help="забыть резервные каскады устройства: в подписке останется обычный профиль")
+    subscription = subparsers.add_parser(
+        "subscription",
+        help="ссылка подписки: приложение само получает нынешний профиль устройства",
+    )
+    subscription.add_argument("name")
+    subscription_mode = subscription.add_mutually_exclusive_group()
+    subscription_mode.add_argument("--new", action="store_true", help="заменить ссылку: прежняя перестаёт отвечать")
+    subscription_mode.add_argument("--off", action="store_true", help="отозвать ссылку")
+    device = subparsers.add_parser(
+        "direct",
+        help="свой список «напрямую» устройства: группы, свои домены, домены на каскаде",
+    )
+    device.add_argument("name")
+    device.add_argument("action", nargs="?", default="show",
+                        choices=("show", "check", "add", "exclude", "restore", "groups", "reset"))
+    device.add_argument("values", nargs="*")
+    subparsers.add_parser("subscription-refresh", help=argparse.SUPPRESS)
     receive = subparsers.add_parser("client-direct-receive", help=argparse.SUPPRESS)
     receive.add_argument("--no-seal", action="store_true")
     receive.add_argument("--base64", action="store_true")
@@ -1305,13 +2030,20 @@ def main() -> int:
             # Таблица и итог - только в терминале; другим программам (deploy,
             # проверки) идёт прежняя строка «имя<TAB>режим».
             if ui.fancy:
-                ui.out(list_screen(ui, users, settings, load_client_direct(), load_ledger()))
+                ui.out(list_screen(ui, users, settings, load_client_direct(), load_ledger(),
+                                   subscribed_names(settings), load_device_direct()))
             else:
                 for record in users:
                     print(f"{record['name']}\t{record['mode']}")
             return 0
         if args.command == "backup":
-            print(json.dumps({"schema": 1, "users": users}, ensure_ascii=False))
+            # Реестр для замены FRONT. Ключи ссылок подписки, свои списки устройств
+            # и резервные каскады в него не входят: заменяют обычно сервер,
+            # которому перестали доверять. Число ссылок передаётся, чтобы
+            # установщик напомнил выдать их заново.
+            names = {record["name"] for record in users}
+            print(json.dumps({"schema": 1, "users": users,
+                              "subscriptions": len(names & set(load_tokens()))}, ensure_ascii=False))
             return 0
         if args.command == "export":
             record = next((item for item in users if item["name"] == args.name), None)
@@ -1320,11 +2052,41 @@ def main() -> int:
             print_export(record, settings, args.direct)
             return 0
         if args.command == "client-direct-receive":
-            return receive_client_direct(users, seal=not args.no_seal, encoded=args.base64, raw=received)
+            return receive_client_direct(users, seal=not args.no_seal, encoded=args.base64, raw=received,
+                                         settings=settings)
+        if args.command == "subscription-refresh":
+            # Сборка после перезагрузки (каталог в /run пуст) и из deploy.
+            try:
+                count = refresh_subscriptions(users, settings)
+            except KeyError:
+                fail(f"Файлы подписок не собраны: нет группы {SUBSCRIPTION_GROUP}, от имени которой "
+                     "читает nginx (front_tunnel_subscription_nginx_group).")
+            except OSError as error:
+                fail(f"Файлы подписок не собраны: {type(error).__name__}: {error.strerror or error}.")
+            print(f"subscriptions\t{count}")
+            return 0
+        if args.command in ("subscription", "direct"):
+            record = next((item for item in users if item["name"] == args.name), None)
+            if record is None:
+                fail(f"Пользователь {args.name} не найден", 2)
+            if args.command == "subscription":
+                return command_subscription(record, users, settings, args.new, args.off)
+            return command_direct(record, users, settings, args.action, args.values)
         if args.command == "auto":
             record = next((item for item in users if item["name"] == args.name), None)
             if record is None:
                 fail(f"Пользователь {args.name} не найден", 2)
+            if args.forget:
+                if args.reserve:
+                    fail("vless-user auto ИМЯ --forget: без файлов резервов", 2)
+                remember_reserves(record["name"], None)
+                (EXPORT_DIR / f"{record['name']}-auto.json").unlink(missing_ok=True)
+                refresh_subscriptions_quietly(users, settings)
+                print(f"Резервные каскады {record['name']} забыты: в подписке остаётся обычный профиль.",
+                      file=sys.stderr)
+                return 0
+            if not args.reserve:
+                fail("vless-user auto ИМЯ ФАЙЛ...: нужен хотя бы один профиль резервного каскада", 2)
             reserves = load_reserves(args.reserve, settings)
             print_auto_export(record, settings, reserves, args.direct)
             print(
@@ -1334,12 +2096,21 @@ def main() -> int:
                 "других каскадов.",
                 file=sys.stderr,
             )
+            # Резервы запоминаются: подписка устройства собирает профиль с
+            # резервом заново при каждом изменении списка, без повторной передачи
+            # файлов. Забыть: vless-user auto ИМЯ --forget.
+            remember_reserves(record["name"], reserves)
+            refresh_subscriptions_quietly(users, settings)
+            if record["name"] in subscribed_names(settings):
+                print("Подписка устройства пересобрана: в ней профиль с резервом и обычный.", file=sys.stderr)
             return 0
         if args.command == "sync":
             changed = sync_config(users)
             if changed and not args.no_restart:
                 restart_xray()
                 persist_protected_state()
+            # Параметры профиля могли измениться (deploy): подписки собираются заново.
+            refresh_subscriptions_quietly(users, settings)
             print("changed" if changed else "unchanged")
             return 0
 
@@ -1360,6 +2131,11 @@ def main() -> int:
                 mode = args.mode or ("cdn" if "cdn" in available_modes else "direct")
                 if mode not in available_modes:
                     fail(f"Режим {mode} не включён на FRONT", 2)
+                # Имя могло принадлежать пользователю, удаление которого оборвалось
+                # после перезапуска Xray: его ключ ссылки, свой список и резервы
+                # новому пользователю с тем же именем не достаются.
+                forget_export(args.name)
+                forget_device(args.name, users, settings)
                 record = {"name": args.name, "id": str(uuid.uuid4()), "mode": mode}
                 state["users"].append(record)
                 touched = True
@@ -1391,9 +2167,18 @@ def main() -> int:
             sync_config(validate_state(state, settings))
             restart_xray()
             persist_protected_state()
-            (EXPORT_DIR / f"{args.name}.json").unlink(missing_ok=True)
-            (EXPORT_DIR / f"{args.name}-auto.json").unlink(missing_ok=True)
+            # Удаление состоялось: пользователя нет ни в реестре, ни в Xray.
+            # Уборка его файлов и отметок ниже откат уже не вызывает: раньше
+            # прерывание на этом шаге возвращало пользователя, а его ссылка
+            # подписки и свой список к тому времени были стёрты.
+            touched = False
+            for leftover in (f"{args.name}.json", f"{args.name}-auto.json"):
+                try:
+                    (EXPORT_DIR / leftover).unlink(missing_ok=True)
+                except OSError:
+                    pass
             forget_export(args.name)
+            forget_device(args.name, remaining, settings)
             print(f"Пользователь {args.name} удалён")
             return 0
         except BaseException:
