@@ -1271,6 +1271,7 @@ def command_catalogue() -> list[tuple[str, list[tuple[str, str]]]]:
             ("vless-user export ИМЯ", "повторно показать JSON для импорта", front),
             ("vless-user export ИМЯ --direct gov,banks", "JSON с выбранными группами «напрямую с телефона»; none - без них", front),
             ("vless-user subscription ИМЯ", "ссылка подписки: приложение само получает нынешний профиль; открывается только через туннель", front),
+            ("vless-user subscription ИМЯ --open [ЧАСЫ]", "устройству без профиля: та же ссылка на час (до суток) отвечает и из интернета, одному устройству; --close закрывает", front),
             ("vless-user direct ИМЯ", "свой список «напрямую» устройства: add ДОМЕН, exclude ДОМЕН, groups, restore, reset; check ДОМЕН... - каким путём пойдут домены", front),
             ("vless-user delete ИМЯ --yes", "отозвать пользователя с безопасным откатом", front),
         ]),

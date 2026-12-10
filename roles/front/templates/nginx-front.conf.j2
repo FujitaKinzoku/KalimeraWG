@@ -29,6 +29,17 @@ map $sent_http_content_type $front_site_expires {
 }
 
 {% endif %}
+{% if front_tunnel_subscription_active | default(false) | bool %}
+# Одноразово открытая ссылка подписки отдаётся только прямому запросу. CDN и
+# любой другой посредник дописывают к запросу свои заголовки; приложение на
+# устройстве таких не шлёт. Набор шире, чем нужен одному CDN: какие именно
+# заголовки он передаёт на origin, зависит от его настроек.
+map "$http_x_forwarded_for$http_forwarded$http_via$http_x_real_ip$http_x_forwarded_proto$http_x_forwarded_host$http_x_forwarded_port$http_x_forwarded_server$http_cdn_loop$http_true_client_ip$http_x_original_forwarded_for$http_x_client_ip" $kalimera_subscription_relayed {
+    ""      0;
+    default 1;
+}
+
+{% endif %}
 {% endif %}
 server {
     listen 80;
@@ -150,7 +161,7 @@ server {
     }
 
     location / {
-        try_files $uri $uri/ =404;
+        try_files $uri $uri/ {% if front_tunnel_subscription_active | default(false) | bool %}@kalimera_subscription_open{% else %}=404{% endif %};
         charset utf-8;
         expires $front_site_expires;
         gzip on;
@@ -165,8 +176,67 @@ server {
     }
 {% else %}
     location / {
+{% if front_tunnel_subscription_active | default(false) | bool %}
+        root {{ front_tunnel_subscription_open_dir }};
+        try_files /.kalimera-none @kalimera_subscription_open;
+{% else %}
+        return 404;
+{% endif %}
+    }
+{% endif %}
+{% if front_tunnel_subscription_active | default(false) | bool %}
+
+    # Одноразовое открытие ссылки подписки (vless-user subscription ИМЯ --open):
+    # устройство без профиля забирает первый профиль напрямую с FRONT. Сюда
+    # попадает только адрес, которого на сайте нет. Файл отдаётся из отдельного
+    # каталога, где лежат копии одних лишь открытых ссылок, и только если
+    # привратник ответил 204: он пускает одно устройство до срока ссылки. На
+    # любой отказ ответ тот же, что на несуществующую страницу. Запрос через CDN
+    # файла не получает, чтобы CDN профиль не видел: отказ получает запрос не на
+    # origin-домен и запрос с заголовками посредника (map выше). Без отдельного
+    # location с регулярным выражением: такие location nginx проверяет раньше
+    # обычных, и путь XHTTP не должен от них зависеть.
+    location @kalimera_subscription_open {
+        root {{ front_tunnel_subscription_open_dir }};
+        if ($uri !~ "^/[A-Za-z0-9_-]{43}$") { return 404; }
+        if (!-f $request_filename) { return 404; }
+        if ($host != "{{ front_origin_domain }}") { return 404; }
+        if ($kalimera_subscription_relayed) { return 404; }
+        auth_request /_kalimera_subscription_gate;
+        default_type application/json;
+        add_header Cache-Control "no-store";
+{% for header in front_tunnel_subscription_headers | default({}) | dictsort %}
+        add_header {{ header[0] }} "{{ header[1] }}";
+{% endfor %}
+{% if front_site_active | default(false) | bool %}
+        # error_page этого блока заменяет унаследованный от сервера, поэтому
+        # страница 404 сайта названа и здесь: сюда приходит каждый адрес,
+        # которого на сайте нет.
+        error_page 404 /404.html;
+        error_page 401 403 500 502 503 504 =404 /404.html;
+{% else %}
+        error_page 401 403 500 502 503 504 =404 @kalimera_subscription_missing;
+{% endif %}
+    }
+
+    location = /_kalimera_subscription_gate {
+        internal;
+        proxy_pass http://127.0.0.1:{{ front_tunnel_subscription_gate_port | int }}$request_uri;
+        # Привратнику нужны только адрес запроса и адрес клиента: заголовки и
+        # тело запроса клиента до него не доходят.
+        proxy_pass_request_headers off;
+        proxy_pass_request_body off;
+        proxy_set_header Content-Length "";
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_connect_timeout 3s;
+        proxy_read_timeout 5s;
+    }
+{% if not (front_site_active | default(false) | bool) %}
+
+    location @kalimera_subscription_missing {
         return 404;
     }
+{% endif %}
 {% endif %}
 }
 {% if front_tunnel_subscription_active | default(false) | bool %}

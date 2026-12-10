@@ -83,6 +83,24 @@
       - front_tunnel_subscription_listen_port | int != front_xhttp_listen_port | int
       - front_tunnel_subscription_dir is match('^/run/kalimera-[a-z0-9-]+$')
       - front_tunnel_subscription_dir != front_vless_export_dir
+      # Одноразовое открытие ссылки: свой каталог копий, привратник на своём
+      # порту 127.0.0.1, запас после первого скачивания и предел срока.
+      - front_tunnel_subscription_open_dir is match('^/run/kalimera-[a-z0-9-]+$')
+      - front_tunnel_subscription_open_dir not in [front_tunnel_subscription_dir, front_vless_export_dir]
+      - front_tunnel_subscription_gate_port | int > 1023
+      - front_tunnel_subscription_gate_port | int < 65536
+      - >-
+        front_tunnel_subscription_gate_port | int not in
+        [front_xhttp_listen_port | int, front_tunnel_subscription_listen_port | int]
+      - front_tunnel_subscription_open_grace_seconds | int >= 0
+      - front_tunnel_subscription_open_grace_seconds | int <= 900
+      - front_tunnel_subscription_open_max_hours | int >= 1
+      - front_tunnel_subscription_open_max_hours | int <= 168
+      - front_tunnel_subscription_gate_user is match('^[a-z_][a-z0-9_-]{0,31}$')
+      - front_tunnel_subscription_gate_unit is match('^kalimera-[a-z0-9-]+$')
+      - front_tunnel_subscription_sweep_unit is match('^kalimera-[a-z0-9-]+$')
+      - front_tunnel_subscription_sweep_unit != front_tunnel_subscription_gate_unit
+      - front_tunnel_subscription_gate_path is match('^/usr/local/(libexec|sbin)/[A-Za-z0-9._-]+$')
       - front_tunnel_subscription_nginx_group is match('^[a-z_][a-z0-9_-]{0,31}$')
       - front_tunnel_subscription_headers is mapping
       - >-
@@ -114,7 +132,11 @@
       от 1024 и не порт Xray, каталог вида /run/kalimera-..., заголовки
       (front_tunnel_subscription_headers) - латиница без кавычек, знака $,
       квадратных скобок и обратной косой черты, profile-title не длиннее 25
-      символов.
+      символов. Одноразовое открытие ссылки: каталог
+      front_tunnel_subscription_open_dir вида /run/kalimera-... и не каталог
+      подписок, порт привратника front_tunnel_subscription_gate_port от 1024 и
+      не порт Xray или сервера подписки, запас после первого скачивания до 900
+      секунд, срок до 168 часов.
   when: front_relay_enabled | default(false) | bool
 
 # До шести попыток с паузой: единственный сбой DNS или медленное рукопожатие с
@@ -721,12 +743,73 @@
     daemon_reload: true
   when: front_tunnel_subscription_active | bool
 
-- name: "Отключение: служба сборки файлов подписок"
+# Привратник одноразовых ссылок (vless-user subscription ИМЯ --open): nginx
+# спрашивает его о каждом запросе файла подписки с открытого сервера. systemd
+# запускает его по соединению на 127.0.0.1; пока сокет не слушает, nginx
+# получает отказ и файл не отдаёт.
+- name: "Создание: каталог привратника одноразовых ссылок"
+  ansible.builtin.file:
+    path: "{{ front_tunnel_subscription_gate_path | dirname }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+  when: front_tunnel_subscription_active | bool
+
+- name: "Установка: привратник одноразовых ссылок подписки"
+  ansible.builtin.template:
+    src: kalimera-front-subscription-gate.py.j2
+    dest: "{{ front_tunnel_subscription_gate_path }}"
+    owner: root
+    group: root
+    mode: "0755"
+  when: front_tunnel_subscription_active | bool
+
+- name: "Установка: модули systemd привратника одноразовых ссылок"
+  ansible.builtin.template:
+    src: "{{ item.src }}"
+    dest: "/etc/systemd/system/{{ front_tunnel_subscription_gate_unit }}{{ item.suffix }}"
+    owner: root
+    group: root
+    mode: "0644"
+  loop:
+    - {src: kalimera-front-subscription-gate.socket.j2, suffix: ".socket"}
+    - {src: "kalimera-front-subscription-gate@.service.j2", suffix: "@.service"}
+  register: front_subscription_gate_units
+  when: front_tunnel_subscription_active | bool
+
+# Таймер уборки при загрузке не включается: его запускает vless-user, пока есть
+# открытые ссылки, и останавливает, когда их не осталось.
+- name: "Установка: уборка закрывшихся одноразовых ссылок"
+  ansible.builtin.template:
+    src: "{{ item.src }}"
+    dest: "/etc/systemd/system/{{ front_tunnel_subscription_sweep_unit }}{{ item.suffix }}"
+    owner: root
+    group: root
+    mode: "0644"
+  loop:
+    - {src: kalimera-front-subscription-sweep.service.j2, suffix: ".service"}
+    - {src: kalimera-front-subscription-sweep.timer.j2, suffix: ".timer"}
+  when: front_tunnel_subscription_active | bool
+
+- name: "Включение: сокет привратника одноразовых ссылок"
   ansible.builtin.systemd_service:
-    name: "{{ front_tunnel_subscription_service_name }}"
+    name: "{{ front_tunnel_subscription_gate_unit }}.socket"
+    enabled: true
+    state: "{{ 'restarted' if front_subscription_gate_units is changed else 'started' }}"
+    daemon_reload: true
+  when: front_tunnel_subscription_active | bool
+
+- name: "Отключение: служба сборки файлов подписок и привратник"
+  ansible.builtin.systemd_service:
+    name: "{{ item }}"
     enabled: false
     state: stopped
   failed_when: false
+  loop:
+    - "{{ front_tunnel_subscription_service_name }}"
+    - "{{ front_tunnel_subscription_gate_unit }}.socket"
+    - "{{ front_tunnel_subscription_sweep_unit }}.timer"
   when: not (front_tunnel_subscription_active | bool)
 
 # Пути проверяются и здесь: при выключенном FRONT общая проверка роли не
@@ -737,13 +820,20 @@
     state: absent
   loop:
     - "/etc/systemd/system/{{ front_tunnel_subscription_service_name }}"
+    - "/etc/systemd/system/{{ front_tunnel_subscription_gate_unit }}.socket"
+    - "/etc/systemd/system/{{ front_tunnel_subscription_gate_unit }}@.service"
+    - "/etc/systemd/system/{{ front_tunnel_subscription_sweep_unit }}.service"
+    - "/etc/systemd/system/{{ front_tunnel_subscription_sweep_unit }}.timer"
     - "{{ front_tunnel_subscription_dir }}"
+    - "{{ front_tunnel_subscription_open_dir }}"
+    - "{{ front_tunnel_subscription_gate_path }}"
   notify: Перезагрузить модули systemd для Xray-core FRONT
   when:
     - not (front_tunnel_subscription_active | bool)
     - >-
       item is match('^/run/kalimera-[a-z0-9-]+$')
-      or item is match('^/etc/systemd/system/kalimera-[a-z0-9-]+[.]service$')
+      or item is match('^/etc/systemd/system/kalimera-[a-z0-9-]+@?[.](service|socket|timer)$')
+      or item is match('^/usr/local/(libexec|sbin)/kalimera-[A-Za-z0-9._-]+$')
 
 - name: "Проверка конфигурации Xray-core перед применением"
   ansible.builtin.command:

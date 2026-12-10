@@ -235,6 +235,18 @@ SUBSCRIPTION_TOKENS_FILE = Path({{ front_tunnel_subscription_tokens_path | defau
 SUBSCRIPTION_DIR = Path({{ front_tunnel_subscription_dir | default('/run/kalimera-front-subscription') | to_json }})
 SUBSCRIPTION_GROUP = {{ front_tunnel_subscription_nginx_group | default('www-data') | to_json }}
 SUBSCRIPTION_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{43}$")
+# Одноразовое открытие ссылки (subscription ИМЯ --open): копии файлов открытых
+# ссылок и отметки о сроке. Отсюда файл отдаёт открытый сервер nginx, если
+# разрешил привратник (kalimera-front-subscription-gate). После перезагрузки
+# каталога нет: все ссылки закрыты.
+SUBSCRIPTION_OPEN_DIR = Path({{ front_tunnel_subscription_open_dir | default('/run/kalimera-front-subscription-open') | to_json }})
+SUBSCRIPTION_OPEN_GRACE = {{ front_tunnel_subscription_open_grace_seconds | default(180) | int }}
+SUBSCRIPTION_OPEN_MAX_HOURS = {{ front_tunnel_subscription_open_max_hours | default(24) | int }}
+# Привратник и таймер уборки ставит полный deploy. Пока ссылки открыты, таймер
+# раз в минуту запускает пересборку: копия профиля убирается, как только ссылка
+# закрылась, а не при следующей команде. Запускает и останавливает его vless-user.
+SUBSCRIPTION_GATE = {{ front_tunnel_subscription_gate_path | default('/usr/local/libexec/kalimera-front-subscription-gate') | to_json }}
+SUBSCRIPTION_SWEEP_TIMER = {{ (front_tunnel_subscription_sweep_unit | default('kalimera-front-subscription-sweep') ~ '.timer') | to_json }}
 
 
 def fail(message: str, code: int = 1) -> None:
@@ -1121,7 +1133,8 @@ def profile_cell(states: dict) -> tuple:
 
 
 def list_screen(ui: KalimeraUi, users: list, settings: dict, document: dict | None = None,
-                ledger: dict | None = None, subscribed: set | None = None, devices: dict | None = None) -> list:
+                ledger: dict | None = None, subscribed: set | None = None, devices: dict | None = None,
+                opened: dict | None = None) -> list:
     """vless-user list для терминала: таблица пользователей и итог внизу."""
     domains = settings.get("domains", {})
     domains = domains if isinstance(domains, dict) else {}
@@ -1137,6 +1150,11 @@ def list_screen(ui: KalimeraUi, users: list, settings: dict, document: dict | No
         else profile_cell(profile_states(ledger, document, record["name"], devices))
         for record in users
     }
+    # Ссылка, открытая для скачивания из интернета, видна сразу: закрывается она
+    # сама, но владелец должен о ней помнить.
+    for name, expires in (opened or {}).items():
+        if name in cells:
+            cells[name] = (f"ссылка открыта до {time.strftime('%H:%M', time.localtime(expires))}", "INFO")
     if users:
         out += ui.table(
             ["Имя", "Режим", "Адрес входа", "Профиль", "Свой список"],
@@ -1150,7 +1168,8 @@ def list_screen(ui: KalimeraUi, users: list, settings: dict, document: dict | No
         out += ["  " + ui.paint("пользователей нет", "muted")]
     hints = ["профиль для импорта: vless-user export ИМЯ", "новый пользователь: vless-user create ИМЯ [direct|cdn]"]
     if subscription_domain(settings) is not None:
-        hints.append("подписка (профиль обновляется сам): vless-user subscription ИМЯ")
+        hints.append("подписка (профиль обновляется сам): vless-user subscription ИМЯ; "
+                     "для устройства без профиля - с ключом --open")
     hints.append("свой список «напрямую» устройства: vless-user direct ИМЯ")
     outdated = [name for name, cell in cells.items() if cell[1] == "WARN"]
     if document is None:
@@ -1437,7 +1456,7 @@ def refresh_subscriptions(users: list, settings: dict) -> int:
                       file=sys.stderr)
                 continue
             wanted[token] = json_payload(profiles)
-    if not wanted and not SUBSCRIPTION_DIR.is_dir():
+    if not wanted and not SUBSCRIPTION_DIR.is_dir() and not SUBSCRIPTION_OPEN_DIR.is_dir():
         return 0
     owner = subscription_owner()
     SUBSCRIPTION_DIR.mkdir(parents=True, exist_ok=True)
@@ -1456,7 +1475,150 @@ def refresh_subscriptions(users: list, settings: dict) -> int:
             current = None
         if current != payload:
             atomic_write(path, payload, 0o640, owner)
+    sweep_windows(wanted, owner)
     return len(wanted)
+
+
+def load_window(token: str) -> dict | None:
+    """Отметка одноразово открытой ссылки или None: ссылка не открывалась."""
+    # Привратник переписывает отметку на месте под замком: без общего замка
+    # сюда попал бы пустой файл, и ссылка считалась бы закрытой.
+    try:
+        with open(SUBSCRIPTION_OPEN_DIR / f"{token}.state", encoding="utf-8") as handle:
+            fcntl.flock(handle, fcntl.LOCK_SH)
+            state = json.loads(handle.read())
+    except (OSError, ValueError, UnicodeDecodeError):
+        return None
+    expires = state.get("expires") if isinstance(state, dict) else None
+    return state if isinstance(expires, int) and not isinstance(expires, bool) else None
+
+
+def window_is_open(state: dict | None, now: int) -> bool:
+    """Ссылка ещё может ответить из интернета: срок не вышел и запас после
+    первого скачивания не кончился. То же правило у привратника."""
+    if state is None or state.get("closed") is True or now >= state["expires"]:
+        return False
+    used = state.get("used_at")
+    return used is None or (isinstance(used, int) and 0 <= now - used <= SUBSCRIPTION_OPEN_GRACE)
+
+
+def sweep_windows(wanted: dict, owner: tuple) -> dict:
+    """Убрать закрывшиеся ссылки и обновить копии открытых; {ключ: срок} открытых.
+
+    Копия лежит в отдельном каталоге, откуда файл отдаёт открытый сервер nginx.
+    Она убирается, когда вышел срок, кончился запас после первого скачивания,
+    ссылку отозвали или заменили. Чужие файлы каталога не трогаются.
+    """
+    if not SUBSCRIPTION_OPEN_DIR.is_dir():
+        return {}
+    now = int(time.time())
+    opened: dict = {}
+    for path in sorted(SUBSCRIPTION_OPEN_DIR.iterdir()):
+        token = path.name[:-len(".state")] if path.name.endswith(".state") else path.name
+        if not SUBSCRIPTION_TOKEN_RE.fullmatch(token):
+            continue
+        state = load_window(token)
+        if token in wanted and window_is_open(state, now):
+            opened[token] = state["expires"]
+        elif (path.name.endswith(".state") and token in wanted and state is not None and now < state["expires"]
+              and state.get("used_at") is not None):
+            # Ссылка закрылась после скачивания: копия профиля убирается сразу, а
+            # отметка (время и адрес первого скачивания) остаётся до срока, чтобы
+            # владелец видел, кто её скачал.
+            continue
+        else:
+            path.unlink(missing_ok=True)
+    for token in opened:
+        copy = SUBSCRIPTION_OPEN_DIR / token
+        try:
+            current = copy.read_bytes()
+        except OSError:
+            current = None
+        if current != wanted[token]:
+            atomic_write(copy, wanted[token], 0o640, owner)
+    # Ссылок не осталось: уборка останавливается, пустой каталог убирается, и
+    # следующая пересборка сюда уже не заходит.
+    if not any(path.name.endswith(".state") for path in SUBSCRIPTION_OPEN_DIR.iterdir()):
+        watch_windows(False)
+        try:
+            SUBSCRIPTION_OPEN_DIR.rmdir()
+        except OSError:
+            pass
+    return opened
+
+
+def watch_windows(active: bool) -> None:
+    """Запустить или остановить ежеминутную уборку открытых ссылок.
+
+    Привратник закрывает ссылку сам, но убрать копию профиля не может: права
+    записи в каталог у него нет. Пока есть открытые ссылки, таймер раз в минуту
+    запускает пересборку, и копия исчезает, как только ссылка закрылась. Сбой
+    не мешает: привратник файл закрытой ссылки не отдаёт, а копию уберёт
+    ближайшая передача списка с ENTRY (раз в час) или любая команда vless-user.
+    """
+    try:
+        subprocess.run([SYSTEMCTL, "start" if active else "stop", SUBSCRIPTION_SWEEP_TIMER], check=False,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except OSError:
+        pass
+
+
+def open_window(token: str, hours: int) -> int:
+    """Открыть ссылку для одного скачивания из интернета; возвращает срок (время Unix)."""
+    owner = subscription_owner()
+    payload = (SUBSCRIPTION_DIR / token).read_bytes()
+    SUBSCRIPTION_OPEN_DIR.mkdir(parents=True, exist_ok=True)
+    os.chmod(SUBSCRIPTION_OPEN_DIR, 0o750)
+    os.chown(SUBSCRIPTION_OPEN_DIR, owner[0], owner[1])
+    now = int(time.time())
+    expires = now + hours * 3600
+    atomic_write(SUBSCRIPTION_OPEN_DIR / token, payload, 0o640, owner)
+    # Отметку переписывает привратник (тот же пользователь, что у nginx):
+    # ему нужно право записи в файл, но не в каталог.
+    state = json.dumps({"expires": expires, "used_at": None, "address": None}) + "\n"
+    atomic_write(SUBSCRIPTION_OPEN_DIR / f"{token}.state", state.encode("ascii"), 0o660, owner)
+    watch_windows(True)
+    return expires
+
+
+def close_window(token: str) -> bool:
+    """Закрыть открытую ссылку сейчас; True - она была открыта."""
+    was_open = window_is_open(load_window(token), int(time.time()))
+    for name in (token, f"{token}.state"):
+        try:
+            (SUBSCRIPTION_OPEN_DIR / name).unlink(missing_ok=True)
+        except OSError:
+            pass
+    return was_open
+
+
+def open_windows(tokens: dict) -> dict:
+    """{имя устройства: срок} ссылок, открытых сейчас."""
+    now = int(time.time())
+    found = {}
+    for name, token in tokens.items():
+        state = load_window(token)
+        if window_is_open(state, now):
+            found[name] = state["expires"]
+    return found
+
+
+def download_note(token: str) -> str | None:
+    """Кто скачал открытую ссылку: строка для владельца или None, если не скачивали."""
+    state = load_window(token)
+    used = state.get("used_at") if state is not None else None
+    address = state.get("address") if state is not None else None
+    if not isinstance(used, int) or not isinstance(address, str) or not re.fullmatch(r"[0-9A-Fa-f:.]{2,45}", address):
+        return None
+    return (f"Открытую ссылку скачали в {time.strftime('%H:%M', time.localtime(used))} по часам сервера с адреса "
+            f"{address}. Если это не ваше устройство, замените ссылку (--new) и пользователя (vless-user delete, "
+            "create).")
+
+
+def clock(stamp: int) -> str:
+    """Время срока для сообщения: часы сервера и сколько осталось."""
+    left = max(0, stamp - int(time.time()))
+    return f"{time.strftime('%H:%M', time.localtime(stamp))} по часам сервера (ещё {left // 60} мин)"
 
 
 def refresh_subscriptions_quietly(users: list, settings: dict) -> int | None:
@@ -1607,8 +1769,9 @@ def subscription_link(settings: dict, token: str) -> str:
     return f"https://{subscription_domain(settings)}/{token}"
 
 
-def command_subscription(record: dict, users: list, settings: dict, new: bool, off: bool) -> int:
-    """Ссылка подписки устройства: выдать, заменить или отозвать."""
+def command_subscription(record: dict, users: list, settings: dict, new: bool, off: bool,
+                         open_hours: int | None = None, close: bool = False) -> int:
+    """Ссылка подписки устройства: выдать, заменить, отозвать, открыть на время или закрыть."""
     name = record["name"]
     tokens = load_tokens()
     if off:
@@ -1620,20 +1783,74 @@ def command_subscription(record: dict, users: list, settings: dict, new: bool, o
         print(f"Подписка {name} отозвана: прежняя ссылка больше не отвечает. Профили в приложении "
               "остаются и работают, пока жив пользователь.", file=sys.stderr)
         return 0
+    if close:
+        token = tokens.get(name)
+        # Отметка о скачивании показывается в последний раз и убирается: этой
+        # командой владелец подтверждает, что видел, кто скачал ссылку.
+        downloaded = download_note(token) if token is not None else None
+        if downloaded is not None:
+            print(downloaded, file=sys.stderr)
+        if token is None or not close_window(token):
+            print(f"Ссылка {name} из интернета и так не открывается."
+                  + (" Отметка о скачивании убрана." if downloaded is not None else ""), file=sys.stderr)
+            return 0
+        print(f"Ссылка {name} закрыта: из интернета она снова отвечает страницей 404. Через туннель "
+              "подписка обновляется по ней же.", file=sys.stderr)
+        return 0
     if subscription_domain(settings) is None:
         fail("Подписка на этом FRONT выключена (front_tunnel_subscription_enabled) или у FRONT нет домена.", 2)
+    if open_hours is not None and not 1 <= open_hours <= SUBSCRIPTION_OPEN_MAX_HOURS:
+        fail(f"vless-user subscription ИМЯ --open ЧАСЫ: от 1 до {SUBSCRIPTION_OPEN_MAX_HOURS}", 2)
     require_enabled_mode(record, settings)
+    if open_hours is not None and not (os.path.isfile(SUBSCRIPTION_GATE) and os.access(SUBSCRIPTION_GATE, os.X_OK)):
+        fail("Одноразовое открытие ссылки на этом FRONT ещё не установлено (нет привратника): выполните на "
+             "ENTRY kalimera-deploy --resume. Ничего не изменено.", 2)
+    if open_hours is not None and not new and name in tokens:
+        # Отметка о скачивании - единственный след того, что ссылку забрал кто-то
+        # другой. Повторное открытие её не стирает молча: владелец сначала видит,
+        # кто скачал, и подтверждает это командой --close.
+        downloaded = download_note(tokens[name])
+        if downloaded is not None:
+            fail(f"{downloaded}\nЭта ссылка уже была скачана, поэтому молча она снова не открывается. Если скачало "
+                 f"ваше устройство и ссылку нужно открыть ещё раз: vless-user subscription {name} --close, затем "
+                 f"--open. Если не ваше: vless-user subscription {name} --new --open и замените пользователя.", 2)
     replaced = new and name in tokens
     if new or name not in tokens:
         tokens[name] = secrets.token_urlsafe(32)
         save_tokens(tokens)
     refresh_subscriptions(users, settings)
+    if open_hours is not None and not (SUBSCRIPTION_DIR / tokens[name]).is_file():
+        fail(f"Подписка {name} не собрана: открывать нечего. Проверьте vless-user export {name}.", 1)
+    expires = open_window(tokens[name], open_hours) if open_hours is not None else None
     print(subscription_link(settings, tokens[name]))
     sys.stdout.flush()
-    notes = [
-        f"Ссылка подписки {name}. Добавьте её в Happ («+» -> вставить из буфера) при включённом "
-        "подключении к этому каскаду: файл подписки отдаётся только запросу, который пришёл через "
-        "туннель. Из интернета тот же адрес отвечает страницей 404 сайта.",
+    if expires is None:
+        opened = open_windows({name: tokens[name]}).get(name)
+        notes = [
+            f"Ссылка подписки {name}. Добавьте её в Happ («+» -> вставить из буфера) при включённом "
+            "подключении к этому каскаду: файл подписки отдаётся только запросу, который пришёл через "
+            "туннель. Из интернета тот же адрес отвечает страницей 404 сайта.",
+            f"На устройстве ещё нет профиля? Откройте ссылку на время: vless-user subscription {name} --open.",
+        ]
+        if opened is not None:
+            notes[1] = (f"Сейчас ссылка открыта и для запроса из интернета: до {clock(opened)} или до первого "
+                        f"скачивания. Закрыть: vless-user subscription {name} --close.")
+        downloaded = download_note(tokens[name])
+        if downloaded is not None:
+            notes.insert(2, downloaded)
+    else:
+        notes = [
+            f"Ссылка подписки {name} открыта для ОДНОГО скачивания из интернета до {clock(expires)}. "
+            "Добавьте её в Happ («+» -> вставить из буфера) на устройстве без профиля.",
+            "Устройство должно открывать сайт FRONT напрямую (Wi-Fi или обычная мобильная сеть): в режиме "
+            "белых списков и через CDN первый профиль не забирается, чтобы CDN его не видел.",
+            f"После первого скачивания (и ещё {SUBSCRIPTION_OPEN_GRACE // 60} мин на повторный запрос с того же "
+            "адреса) или по сроку ссылка закрывается сама: из интернета отвечает страницей 404, а приложение "
+            f"обновляет подписку по ней же через туннель. Закрыть раньше: vless-user subscription {name} --close.",
+            f"Приложение не смогло добавить подписку? Откройте ссылку ещё раз: vless-user subscription {name} "
+            f"--open. Кто и когда её скачал, покажет vless-user subscription {name}.",
+        ]
+    notes += [
         "В подписке всегда нынешний профиль устройства: список «напрямую», свои правки "
         "(vless-user direct) и резервные каскады (vless-user auto). Приложение обновляет её само, "
         "пока подключение включено; сразу - обновлением подписки в приложении.",
@@ -1991,9 +2208,14 @@ def main() -> int:
         help="ссылка подписки: приложение само получает нынешний профиль устройства",
     )
     subscription.add_argument("name")
-    subscription_mode = subscription.add_mutually_exclusive_group()
-    subscription_mode.add_argument("--new", action="store_true", help="заменить ссылку: прежняя перестаёт отвечать")
-    subscription_mode.add_argument("--off", action="store_true", help="отозвать ссылку")
+    subscription.add_argument("--new", action="store_true", help="заменить ссылку: прежняя перестаёт отвечать")
+    subscription.add_argument("--off", action="store_true", help="отозвать ссылку")
+    subscription.add_argument(
+        "--open", nargs="?", type=int, const=1, default=None, metavar="ЧАСЫ",
+        help="открыть ссылку для одного скачивания из интернета на столько часов (по умолчанию 1): "
+             "для устройства, на котором ещё нет профиля",
+    )
+    subscription.add_argument("--close", action="store_true", help="закрыть открытую ссылку сейчас")
     device = subparsers.add_parser(
         "direct",
         help="свой список «напрямую» устройства: группы, свои домены, домены на каскаде",
@@ -2031,7 +2253,7 @@ def main() -> int:
             # проверки) идёт прежняя строка «имя<TAB>режим».
             if ui.fancy:
                 ui.out(list_screen(ui, users, settings, load_client_direct(), load_ledger(),
-                                   subscribed_names(settings), load_device_direct()))
+                                   subscribed_names(settings), load_device_direct(), open_windows(load_tokens())))
             else:
                 for record in users:
                     print(f"{record['name']}\t{record['mode']}")
@@ -2070,7 +2292,10 @@ def main() -> int:
             if record is None:
                 fail(f"Пользователь {args.name} не найден", 2)
             if args.command == "subscription":
-                return command_subscription(record, users, settings, args.new, args.off)
+                # --off и --close выполняются сами по себе; --new и --open сочетаются.
+                if (args.off or args.close) and (args.new or args.open is not None or (args.off and args.close)):
+                    fail("vless-user subscription ИМЯ: --off и --close не сочетаются с другими ключами", 2)
+                return command_subscription(record, users, settings, args.new, args.off, args.open, args.close)
             return command_direct(record, users, settings, args.action, args.values)
         if args.command == "auto":
             record = next((item for item in users if item["name"] == args.name), None)

@@ -21,6 +21,7 @@ import io
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -60,10 +61,14 @@ class Case(direct.Case):
         super().setUp()
         self.settings = settings()
         self.sub = self.root / "subscription"
+        self.opened = self.root / "subscription-open"
+        self.watched: list = []
         self.ns.update(
             DEVICE_DIRECT_FILE=self.root / "vless-direct.json", RESERVES_FILE=self.root / "vless-reserves.json",
             SUBSCRIPTION_TOKENS_FILE=self.root / "vless-subscriptions.json", SUBSCRIPTION_DIR=self.sub,
-            EXPORT_DIR=self.root / "exports", subscription_owner=lambda: (os.getuid(), os.getgid()),
+            SUBSCRIPTION_OPEN_DIR=self.opened, EXPORT_DIR=self.root / "exports",
+            subscription_owner=lambda: (os.getuid(), os.getgid()),
+            watch_windows=self.watched.append, SUBSCRIPTION_GATE=sys.executable,
         )
         self.users = [dict(PHONE), dict(TABLET)]
 
@@ -85,8 +90,21 @@ class Case(direct.Case):
             self.ns["receive_client_direct"](self.users, seal=False, settings=self.settings)
         return out.getvalue()
 
-    def link(self, record: dict = PHONE, new: bool = False, off: bool = False) -> tuple[int, str, str]:
-        return self.call("command_subscription", record, self.users, self.settings, new, off)
+    def link(self, record: dict = PHONE, new: bool = False, off: bool = False, open_hours: int | None = None,
+             close: bool = False) -> tuple[int, str, str]:
+        return self.call("command_subscription", record, self.users, self.settings, new, off, open_hours, close)
+
+    def window(self, token: str) -> dict:
+        return json.loads((self.opened / f"{token}.state").read_text(encoding="utf-8"))
+
+    def open_files(self) -> list:
+        """Имена в каталоге открытых ссылок; пустой каталог уборка убирает."""
+        return sorted(path.name for path in self.opened.iterdir()) if self.opened.is_dir() else []
+
+    def set_window(self, token: str, **changes: object) -> None:
+        state = self.window(token)
+        state.update(changes)
+        (self.opened / f"{token}.state").write_text(json.dumps(state), encoding="utf-8")
 
     def token(self, record: dict = PHONE) -> str:
         code, out, err = self.link(record)
@@ -226,6 +244,314 @@ class LinkTests(Case):
         self.assertEqual(self.ns["load_tokens"](), {})
         self.assertEqual(self.ns["load_device_direct"](), {})
         self.assertEqual(self.ns["load_stored_reserves"](), {})
+
+
+class OpenLinkTests(Case):
+    """Одноразовое открытие ссылки: устройство без профиля забирает первый профиль
+    напрямую, а дальше обновляет подписку по той же ссылке через туннель."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.receive_list()
+        self.key = self.token()
+
+    def test_open_keeps_the_link_and_puts_a_copy_for_the_public_server(self) -> None:
+        self.assertFalse(self.opened.exists())
+        before = int(self.ns["time"].time())
+        code, out, err = self.link(open_hours=1)
+        self.assertEqual(code, 0, err)
+        # Ссылка та же: после закрытия приложение обновляет подписку по ней же.
+        self.assertEqual(out.strip(), f"https://{ORIGIN}/{self.key}")
+        self.assertIn("ОДНОГО скачивания", err)
+        self.assertIn("через CDN первый профиль не забирается", err)
+        self.assertNotIn(self.key, err)
+        self.assertEqual((self.opened / self.key).read_bytes(), (self.sub / self.key).read_bytes())
+        state = self.window(self.key)
+        self.assertEqual((state["used_at"], state["address"]), (None, None))
+        self.assertTrue(before + 3600 <= state["expires"] <= before + 3605)
+        # Ежеминутная уборка запущена: копия профиля не лежит дольше ссылки.
+        self.assertEqual(self.watched, [True])
+        self.assertEqual(self.ns["open_windows"](self.ns["load_tokens"]()), {"phone": state["expires"]})
+        # Ссылки других устройств не открываются.
+        other = self.token(TABLET)
+        self.assertFalse((self.opened / other).exists())
+        _code, _out, err = self.link()
+        self.assertIn("Сейчас ссылка открыта и для запроса из интернета", err)
+
+    def test_hours_are_limited(self) -> None:
+        for hours in (0, -1, 25):
+            with self.subTest(hours=hours):
+                code, out, err = self.link(open_hours=hours)
+                self.assertEqual((code, out), (2, ""))
+                self.assertIn("от 1 до 24", err)
+        self.assertFalse(self.opened.exists())
+        self.assertEqual(self.watched, [])
+        code, _out, _err = self.link(open_hours=24)
+        self.assertEqual(code, 0)
+        self.assertGreater(self.window(self.key)["expires"], int(self.ns["time"].time()) + 24 * 3600 - 5)
+
+    def test_open_needs_the_gatekeeper_installed_by_the_full_deploy(self) -> None:
+        # Точечное обновление ставит vless-user без привратника и без блока nginx:
+        # ссылка числилась бы открытой, а сервер отвечал бы 404.
+        self.ns["SUBSCRIPTION_GATE"] = str(self.root / "no-gate")
+        code, out, err = self.link(open_hours=1)
+        self.assertEqual((code, out), (2, ""))
+        self.assertIn("kalimera-deploy --resume", err)
+        self.assertFalse(self.opened.exists())
+        self.assertEqual(self.link()[0], 0, "обычная ссылка выдаётся и без привратника")
+
+    def test_reopening_never_erases_the_record_of_a_download(self) -> None:
+        # Отметка о скачивании - единственный след того, что ссылку забрал кто-то
+        # другой. Раньше повторное --open (его советовала сама команда) стирало её.
+        now = int(self.ns["time"].time())
+        self.link(open_hours=1)
+        self.set_window(self.key, used_at=now - 500, address="198.51.100.77", closed=True)
+        code, out, err = self.link(open_hours=1)
+        self.assertEqual((code, out), (2, ""))
+        self.assertIn("с адреса 198.51.100.77", err)
+        self.assertIn("--close, затем --open", err)
+        self.assertIn("--new --open", err)
+        self.assertEqual(self.window(self.key)["address"], "198.51.100.77", "отметка цела")
+        # Пока запас после первого скачивания идёт, правило то же.
+        self.set_window(self.key, used_at=now - 5, closed=False)
+        self.assertEqual(self.link(open_hours=1)[0], 2)
+        # --close показывает отметку в последний раз и убирает её: это подтверждение владельца.
+        code, _out, err = self.link(close=True)
+        self.assertEqual(code, 0)
+        self.assertIn("с адреса 198.51.100.77", err)
+        self.assertEqual(self.open_files(), [])
+        self.assertEqual(self.link(open_hours=1)[0], 0)
+        # Замена ссылки открывается сразу: у новой ссылки отметки нет.
+        self.set_window(self.key, used_at=now - 500, address="198.51.100.77")
+        code, out, _err = self.link(new=True, open_hours=1)
+        self.assertEqual(code, 0)
+        fresh = out.strip().rsplit("/", 1)[1]
+        self.assertNotEqual(fresh, self.key)
+        self.assertEqual(self.open_files(), sorted([fresh, f"{fresh}.state"]))
+
+    def test_sweep_timer_runs_only_while_links_are_open(self) -> None:
+        self.link(open_hours=1)
+        self.assertEqual(self.watched, [True])
+        self.ns["refresh_subscriptions"](self.users, self.settings)
+        self.assertEqual(self.watched, [True], "пока ссылка открыта, таймер не трогается")
+        self.link(close=True)
+        self.ns["refresh_subscriptions"](self.users, self.settings)
+        self.assertEqual(self.watched[-1], False)
+        # Отметка о скачивании держит уборку до срока: по сроку её убирает она же.
+        self.link(open_hours=1)
+        self.set_window(self.key, used_at=1, address="203.0.113.5")
+        before = len(self.watched)
+        self.ns["refresh_subscriptions"](self.users, self.settings)
+        self.assertEqual(len(self.watched), before)
+        self.set_window(self.key, expires=1)
+        self.ns["refresh_subscriptions"](self.users, self.settings)
+        self.assertEqual(self.watched[-1], False)
+
+    def test_close_and_new_and_off_close_the_link_at_once(self) -> None:
+        self.link(open_hours=1)
+        code, _out, err = self.link(close=True)
+        self.assertEqual(code, 0)
+        self.assertIn("закрыта", err)
+        self.assertEqual(self.open_files(), [])
+        self.assertIn("и так не открывается", self.link(close=True)[2])
+        self.assertTrue((self.sub / self.key).exists(), "закрытие не отзывает подписку через туннель")
+        self.link(open_hours=1)
+        _code, out, _err = self.link(new=True)
+        fresh = out.strip().rsplit("/", 1)[1]
+        self.assertNotEqual(fresh, self.key)
+        self.assertEqual(self.open_files(), [], "прежняя открытая ссылка закрыта вместе с заменой")
+        self.link(open_hours=1)
+        self.assertTrue((self.opened / fresh).exists())
+        self.link(off=True)
+        self.assertEqual(self.open_files(), [])
+
+    def test_expired_and_used_links_lose_their_copy(self) -> None:
+        refresh = self.ns["refresh_subscriptions"]
+        now = int(self.ns["time"].time())
+        self.link(open_hours=2)
+        # Скачана, запас после первого скачивания ещё идёт: копия на месте.
+        self.set_window(self.key, used_at=now - 10, address="203.0.113.5")
+        refresh(self.users, self.settings)
+        self.assertTrue((self.opened / self.key).exists())
+        # Запас кончился: копия убрана, отметка о скачивании остаётся до срока.
+        self.set_window(self.key, used_at=now - self.ns["SUBSCRIPTION_OPEN_GRACE"] - 5)
+        refresh(self.users, self.settings)
+        self.assertFalse((self.opened / self.key).exists())
+        self.assertEqual(self.window(self.key)["address"], "203.0.113.5")
+        self.assertEqual(self.ns["open_windows"](self.ns["load_tokens"]()), {})
+        _code, _out, err = self.link()
+        self.assertIn("с адреса 203.0.113.5", err)
+        self.assertIn("Если это не ваше устройство", err)
+        # Срок вышел: убирается и отметка.
+        self.set_window(self.key, expires=now - 1)
+        refresh(self.users, self.settings)
+        self.assertEqual(self.open_files(), [])
+        # Привратник закрыл ссылку (запрос с другого адреса): копия убирается.
+        self.link(open_hours=1)
+        self.set_window(self.key, used_at=now, address="203.0.113.5", closed=True)
+        refresh(self.users, self.settings)
+        self.assertFalse((self.opened / self.key).exists())
+        self.link(close=True)
+        # Срок вышел без скачивания: ничего не остаётся.
+        self.link(open_hours=1)
+        self.set_window(self.key, expires=now - 1)
+        refresh(self.users, self.settings)
+        self.assertEqual(self.open_files(), [])
+
+    def test_open_copy_follows_the_profile_and_foreign_files_stay(self) -> None:
+        self.link(open_hours=1)
+        note = self.opened / "README"
+        note.write_text("чужой файл", encoding="utf-8")
+        self.device("add", "example.org")
+        copy = json.loads((self.opened / self.key).read_text(encoding="utf-8"))
+        self.assertIn("domain:example.org", self.direct_names(copy[0]))
+        self.assertEqual((self.opened / self.key).read_bytes(), (self.sub / self.key).read_bytes())
+        self.assertTrue(note.exists())
+        # Подписку выключили: копии открытых ссылок исчезают вместе с файлами.
+        self.ns["refresh_subscriptions"](self.users, settings(front_tunnel_subscription_active=False))
+        self.assertEqual(self.open_files(), ["README"])
+
+    def test_list_shows_the_open_link(self) -> None:
+        self.link(open_hours=1)
+        ui = self.ns["KalimeraUi"](stream=io.StringIO(), fancy=True, width=200)
+        screen = "\n".join(self.ns["list_screen"](
+            ui, self.users, self.settings, self.ns["load_client_direct"](), {}, {"phone"},
+            {}, self.ns["open_windows"](self.ns["load_tokens"]())))
+        self.assertIn("ссылка открыта до", screen)
+        self.assertIn("--open", screen)
+
+
+class GateTests(unittest.TestCase):
+    """Привратник одноразовых ссылок: один адрес до срока, любой сбой - отказ."""
+
+    TEMPLATE = ROOT / "roles/front/templates/kalimera-front-subscription-gate.py.j2"
+    KEY = "k" * 43
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.ns: dict = {"__name__": "gate_under_test"}
+        exec(compile(uplink.render(self.TEMPLATE, uplink.context()), "gate", "exec"), self.ns)
+        self.ns["OPEN_DIR"] = self.root
+        self.now = 1_800_000_000
+
+    def state(self, **values: object) -> None:
+        state = {"expires": self.now + 3600, "used_at": None, "address": None}
+        state.update(values)
+        (self.root / f"{self.KEY}.state").write_text(json.dumps(state), encoding="utf-8")
+
+    def stored(self) -> dict:
+        return json.loads((self.root / f"{self.KEY}.state").read_text(encoding="utf-8"))
+
+    def ask(self, address: str = "203.0.113.5", shift: int = 0, path: str | None = None) -> bool:
+        return self.ns["allowed"](path if path is not None else f"/{self.KEY}", {"x-real-ip": address}, self.now + shift)
+
+    def test_first_address_gets_the_file_and_is_recorded(self) -> None:
+        self.state()
+        self.assertTrue(self.ask())
+        self.assertEqual((self.stored()["used_at"], self.stored()["address"]), (self.now, "203.0.113.5"))
+        # Повтор с того же адреса в пределах запаса отметку не меняет.
+        self.assertTrue(self.ask(shift=self.ns["GRACE_SECONDS"]))
+        self.assertEqual(self.stored()["used_at"], self.now)
+        self.assertNotIn("closed", self.stored())
+
+    def test_another_address_closes_the_link_for_everyone(self) -> None:
+        self.state()
+        self.assertTrue(self.ask())
+        self.assertFalse(self.ask("203.0.113.9", shift=5))
+        self.assertIs(self.stored()["closed"], True)
+        self.assertFalse(self.ask(shift=6), "после чужого запроса закрыта и для первого адреса")
+        # Адрес первого скачивания в отметке остаётся: владелец его увидит.
+        self.assertEqual(self.stored()["address"], "203.0.113.5")
+
+    def test_grace_and_expiry_end_the_link(self) -> None:
+        self.state()
+        self.assertTrue(self.ask())
+        self.assertFalse(self.ask(shift=self.ns["GRACE_SECONDS"] + 1))
+        self.assertFalse(self.ask(shift=1), "закрытая ссылка не открывается снова")
+        self.state(expires=self.now)
+        self.assertFalse(self.ask())
+        self.state(expires=self.now + 1)
+        self.assertTrue(self.ask())
+        self.state(used_at=self.now + 50, address="203.0.113.5")
+        self.assertFalse(self.ask(), "время первого скачивания в будущем - отказ")
+
+    def test_anything_unexpected_is_refused(self) -> None:
+        self.assertFalse(self.ask(), "нет отметки")
+        self.state()
+        for path in ("", "/", f"/{self.KEY}?x=1", f"/{self.KEY}.state", f"/../{self.KEY}", f"/{'k' * 42}", f"//{self.KEY}"):
+            with self.subTest(path=path):
+                self.assertFalse(self.ask(path=path))
+        for address in ("", "not an address", "203.0.113.5, 198.51.100.1", "x" * 60):
+            with self.subTest(address=address):
+                self.assertFalse(self.ask(address))
+        self.assertIsNone(self.stored()["used_at"], "отказы ссылку не расходуют")
+        for broken in ("not json", "[]", json.dumps({"expires": "soon"}), json.dumps({"expires": True})):
+            (self.root / f"{self.KEY}.state").write_text(broken, encoding="utf-8")
+            with self.subTest(state=broken):
+                self.assertFalse(self.ask())
+
+    def test_request_is_read_from_the_socket_and_always_answered(self) -> None:
+        read, write = os.pipe()
+        os.write(write, f"GET /{self.KEY} HTTP/1.0\r\nHost: 127.0.0.1\r\nX-Real-IP: 203.0.113.5\r\n\r\n".encode("ascii"))
+        os.close(write)
+        path, headers = self.ns["read_request"](read)
+        os.close(read)
+        self.assertEqual((path, headers["x-real-ip"]), (f"/{self.KEY}", "203.0.113.5"))
+        for raw in (b"", b"POST /x HTTP/1.1\r\n\r\n", b"GET /x\r\n\r\n", b"\x00\xff garbage"):
+            read, write = os.pipe()
+            os.write(write, raw)
+            os.close(write)
+            with self.subTest(raw=raw):
+                self.assertEqual(self.ns["read_request"](read)[0], "")
+            os.close(read)
+        source = self.TEMPLATE.read_text(encoding="utf-8")
+        # Привратник профилей не читает и журнала не ведёт.
+        self.assertNotIn("print(", source)
+        self.assertEqual(source.count("open("), 1)
+        self.assertIn('open(OPEN_DIR / f"{token}.state", "r+"', source)
+        self.assertIn("except Exception:", source)
+        self.assertIn("return 0", source[source.index("def main()"):])
+
+
+@unittest.skipUnless(direct.BASH and shutil.which("jq") and shutil.which("flock"), "нужны bash, jq и flock")
+class HealthExpiredLinksTests(unittest.TestCase):
+    """awg-health: копия профиля не должна лежать в каталоге открытых ссылок после срока."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        health = uplink.HEALTH_TEMPLATE.read_text(encoding="utf-8")
+        start = health.index("{% if (front_tunnel_subscription_enabled")
+        block = health[start:health.index("{% endif %}", start) + len("{% endif %}")]
+        script = uplink.environment().from_string(block).render(**uplink.context(
+            front_origin_domain=ORIGIN, front_tunnel_subscription_open_dir=str(self.root)))
+        (self.root / "health.sh").write_text(script, encoding="utf-8")
+        self.now = int(subprocess.run(["date", "+%s"], capture_output=True, text=True, check=True).stdout)
+
+    def check(self) -> int:
+        return subprocess.run(
+            [direct.BASH, "-c", f"set -u; source {self.root / 'health.sh'}; front_subscription_has_no_expired_links"],
+            capture_output=True, text=True, timeout=30, check=False).returncode
+
+    def state(self, name: str, text: str) -> None:
+        (self.root / f"{name * 43}.state").write_text(text, encoding="utf-8")
+
+    def test_open_and_recently_closed_links_pass_and_expired_ones_fail(self) -> None:
+        self.assertEqual(self.check(), 0, "каталог без отметок")
+        self.state("a", json.dumps({"expires": self.now + 3600, "used_at": None, "address": None}))
+        self.assertEqual(self.check(), 0)
+        # Срок только что вышел: запас на уборку (запас после скачивания и минута) ещё идёт.
+        self.state("b", json.dumps({"expires": self.now - 30, "used_at": None, "address": None}))
+        self.assertEqual(self.check(), 0)
+        self.state("b", json.dumps({"expires": self.now - 600, "used_at": None, "address": None}))
+        self.assertEqual(self.check(), 1)
+        for broken in ("", "not json", json.dumps({"expires": "soon"}), json.dumps([])):
+            self.state("b", broken)
+            with self.subTest(state=broken):
+                self.assertEqual(self.check(), 1)
 
 
 class ProfileTests(Case):
@@ -723,9 +1049,17 @@ class NginxTemplateTests(unittest.TestCase):
     def render(self, **overrides: object) -> str:
         values = {"front_tunnel_subscription_active": True, "front_tunnel_subscription_listen_port": 8444,
                   "front_tunnel_subscription_dir": "/run/kalimera-front-subscription",
+                  "front_tunnel_subscription_open_dir": "/run/kalimera-front-subscription-open",
+                  "front_tunnel_subscription_gate_port": 8445,
                   "front_tunnel_subscription_headers": {"profile-title": "Kalimera", "profile-update-interval": "1"}}
+        with_site = overrides.pop("with_site", True)
         values.update(overrides)
-        return site.nginx_config(True, **values)
+        return site.nginx_config(with_site, **values)
+
+    def block(self, text: str, opening: str) -> str:
+        """Блок location целиком: от открывающей строки до его закрывающей скобки."""
+        start = text.index(opening)
+        return text[start:text.index("\n    }\n", start)]
 
     def servers(self, text: str) -> list:
         """Блоки server в порядке следования (скобки внутри regex location учтены)."""
@@ -747,16 +1081,69 @@ class NginxTemplateTests(unittest.TestCase):
         text = self.render()
         servers = self.servers(text)
         self.assertEqual(len(servers), 3)
-        holders = [block for block in servers if "/run/kalimera-front-subscription" in block]
+        holders = [block for block in servers if "root /run/kalimera-front-subscription;" in block]
         self.assertEqual(len(holders), 1)
         inner = holders[0]
         self.assertEqual(re.findall(r"^\s*listen\s+([^;]+);", inner, flags=re.M), ["127.0.0.1:8444 ssl http2"])
         self.assertIn("access_log off;", inner)
         self.assertIn("error_log /dev/null crit;", inner)
-        # Открытый сервер (порт 443, он же origin для CDN) о подписке не знает.
+        # Открытый сервер (порт 443, он же origin для CDN) каталога подписок не
+        # знает: ему виден только каталог копий ссылок, открытых на время.
         public = next(block for block in servers if "listen 443 ssl http2;" in block)
-        for needle in ("kalimera-front-subscription", "8444", "profile-title", "A-Za-z0-9_-"):
+        for needle in ("root /run/kalimera-front-subscription;", "8444", "@front_site"):
             self.assertNotIn(needle, public)
+        self.assertEqual(public.count("/run/kalimera-front-subscription-open"), 1)
+
+    def test_public_server_gives_an_open_link_only_through_the_gate(self) -> None:
+        text = self.render()
+        public = next(block for block in self.servers(text) if "listen 443 ssl http2;" in block)
+        # Сюда попадает только адрес, которого нет на сайте; своего location с
+        # регулярным выражением нет: путь XHTTP от него не зависит.
+        self.assertIn("try_files $uri $uri/ @kalimera_subscription_open;", public)
+        self.assertNotIn("location ~", public)
+        opened = self.block(public, "location @kalimera_subscription_open {")
+        lines = [line.strip() for line in opened.splitlines()]
+        checks = [
+            "root /run/kalimera-front-subscription-open;",
+            'if ($uri !~ "^/[A-Za-z0-9_-]{43}$") { return 404; }',
+            "if (!-f $request_filename) { return 404; }",
+            'if ($host != "origin.example.invalid") { return 404; }',
+            "if ($kalimera_subscription_relayed) { return 404; }",
+            "auth_request /_kalimera_subscription_gate;",
+        ]
+        positions = [lines.index(line) for line in checks]
+        self.assertEqual(positions, sorted(positions), "отказы стоят до обращения к привратнику")
+        self.assertIn('add_header profile-update-interval "1";', lines)
+        self.assertIn('add_header Cache-Control "no-store";', lines)
+        # Любой отказ привратника и его сбой - та же страница 404, что у сайта; и
+        # сама страница 404 сайта названа здесь же: error_page блока заменяет
+        # унаследованный, а сюда приходит каждый несуществующий адрес.
+        self.assertIn("error_page 404 /404.html;", lines)
+        self.assertIn("error_page 401 403 500 502 503 504 =404 /404.html;", lines)
+        gate = self.block(public, "location = /_kalimera_subscription_gate {")
+        self.assertIn("internal;", gate)
+        self.assertIn("proxy_pass http://127.0.0.1:8445$request_uri;", gate)
+        self.assertIn("proxy_set_header X-Real-IP $remote_addr;", gate)
+        self.assertIn("proxy_pass_request_body off;", gate)
+        # Заголовки клиента до привратника не доходят.
+        self.assertIn("proxy_pass_request_headers off;", gate)
+        # Через CDN первый профиль не забирается: отказ получает запрос с любым
+        # заголовком посредника. Набор задан одной переменной на уровне http.
+        relayed = text[text.index("map \"$http_x_forwarded_for"):text.index("$kalimera_subscription_relayed {")]
+        for header in ("$http_x_forwarded_for", "$http_forwarded", "$http_via", "$http_x_real_ip",
+                       "$http_x_forwarded_proto", "$http_x_forwarded_host", "$http_cdn_loop", "$http_true_client_ip"):
+            self.assertIn(header, relayed)
+        self.assertLess(text.index("$kalimera_subscription_relayed {"), text.index("server {"))
+
+    def test_public_server_without_the_site_answers_like_before(self) -> None:
+        public = next(block for block in self.servers(self.render(with_site=False)) if "listen 443 ssl http2;" in block)
+        root = self.block(public, "location / {")
+        self.assertIn("root /run/kalimera-front-subscription-open;", root)
+        self.assertIn("try_files /.kalimera-none @kalimera_subscription_open;", root)
+        opened = self.block(public, "location @kalimera_subscription_open {")
+        self.assertIn("error_page 401 403 500 502 503 504 =404 @kalimera_subscription_missing;", opened)
+        self.assertNotIn("/404.html", public)
+        self.assertIn("return 404;", self.block(public, "location @kalimera_subscription_missing {"))
 
     def test_only_a_key_shaped_address_reaches_the_files(self) -> None:
         inner = self.servers(self.render())[-1]
@@ -775,6 +1162,9 @@ class NginxTemplateTests(unittest.TestCase):
     def test_without_the_feature_the_configuration_is_unchanged(self) -> None:
         self.assertEqual(self.render(front_tunnel_subscription_active=False), site.nginx_config(True))
         self.assertEqual(site.nginx_config(False, front_tunnel_subscription_active=False), site.nginx_config(False))
+        for text in (site.nginx_config(True), site.nginx_config(False)):
+            for needle in ("auth_request", "kalimera_subscription", "subscription-open", "8445", "relayed"):
+                self.assertNotIn(needle, text)
 
 
 class RoleTests(unittest.TestCase):
@@ -854,6 +1244,77 @@ class RoleTests(unittest.TestCase):
         self.assertIn('links = state.get("subscriptions")', installer)
         self.assertIn("На новый сервер они не переносятся", installer)
 
+    def test_gate_is_installed_started_by_a_socket_and_removed_with_the_feature(self) -> None:
+        tasks = uplink.yaml.safe_load(self.TASKS)
+        names = [task.get("name") for task in tasks]
+        script = tasks[names.index("Установка: привратник одноразовых ссылок подписки")]
+        self.assertEqual(script["ansible.builtin.template"]["dest"], "{{ front_tunnel_subscription_gate_path }}")
+        self.assertEqual(script["ansible.builtin.template"]["mode"], "0755")
+        socket = tasks[names.index("Включение: сокет привратника одноразовых ссылок")]["ansible.builtin.systemd_service"]
+        self.assertEqual(socket["name"], "{{ front_tunnel_subscription_gate_unit }}.socket")
+        self.assertIs(socket["enabled"], True)
+        removal = tasks[names.index("Удаление: служба и файлы подписок при отключении")]
+        for item in ("/etc/systemd/system/{{ front_tunnel_subscription_gate_unit }}.socket",
+                     "/etc/systemd/system/{{ front_tunnel_subscription_gate_unit }}@.service",
+                     "{{ front_tunnel_subscription_open_dir }}", "{{ front_tunnel_subscription_gate_path }}"):
+            self.assertIn(item, removal["loop"])
+        for needle in (
+            "front_tunnel_subscription_open_dir is match('^/run/kalimera-[a-z0-9-]+$')",
+            "front_tunnel_subscription_open_dir not in [front_tunnel_subscription_dir, front_vless_export_dir]",
+            "front_tunnel_subscription_open_max_hours | int <= 168",
+        ):
+            self.assertIn(needle, self.TASKS)
+        templates = ROOT / "roles/front/templates"
+        socket_unit = (templates / "kalimera-front-subscription-gate.socket.j2").read_text(encoding="utf-8")
+        self.assertIn("ListenStream=127.0.0.1:{{ front_tunnel_subscription_gate_port | int }}", socket_unit)
+        self.assertIn("Accept=yes", socket_unit)
+        service = (templates / "kalimera-front-subscription-gate@.service.j2").read_text(encoding="utf-8")
+        for needle in ("StandardInput=socket", "User={{ front_tunnel_subscription_gate_user }}", "PrivateNetwork=true",
+                       "ProtectSystem=strict", "ReadWritePaths=-{{ front_tunnel_subscription_open_dir }}",
+                       "InaccessiblePaths=-{{ front_tunnel_subscription_dir }}",
+                       "StandardError=null", "CapabilityBoundingSet=\n"):
+            self.assertIn(needle, service)
+        # Уборка закрывшихся ссылок: таймер не включён при загрузке, его запускает
+        # и останавливает vless-user; служба идёт, только пока каталог не пуст.
+        sweep = (templates / "kalimera-front-subscription-sweep.service.j2").read_text(encoding="utf-8")
+        self.assertIn("ConditionDirectoryNotEmpty={{ front_tunnel_subscription_open_dir }}", sweep)
+        self.assertIn("ExecStart={{ front_vless_user_command_path }} subscription-refresh", sweep)
+        timer = (templates / "kalimera-front-subscription-sweep.timer.j2").read_text(encoding="utf-8")
+        self.assertIn("OnUnitActiveSec=60", timer)
+        self.assertNotIn("[Install]", timer)
+        installed = tasks[names.index("Установка: уборка закрывшихся одноразовых ссылок")]
+        self.assertEqual([item["suffix"] for item in installed["loop"]], [".service", ".timer"])
+        self.assertIn("/etc/systemd/system/{{ front_tunnel_subscription_sweep_unit }}.timer", removal["loop"])
+        self.assertNotIn("front_systemd_run_path", uplink.load_defaults())
+        manifest = (ROOT / "roles/operations/templates/awg-managed-integrity.sh.j2").read_text(encoding="utf-8")
+        self.assertIn("front_tunnel_subscription_gate_path | default('/usr/local/libexec/kalimera-front-subscription-gate')",
+                      manifest)
+        defaults = uplink.load_defaults()
+        self.assertEqual(defaults["front_tunnel_subscription_open_grace_seconds"], 180)
+        self.assertEqual(defaults["front_tunnel_subscription_open_max_hours"], 24)
+        self.assertTrue(defaults["front_tunnel_subscription_open_dir"].startswith("/run/kalimera-"))
+
+    def test_health_does_not_spend_an_open_link(self) -> None:
+        health = (ROOT / "roles/health/templates/awg-health.sh.j2").read_text(encoding="utf-8")
+        probe = health[health.index("front_subscription_first_key() {"):]
+        probe = probe[:probe.index("\n}\n")]
+        # Запрос проверки привратник засчитал бы как единственное скачивание.
+        self.assertIn("front_tunnel_subscription_open_dir", probe)
+        self.assertIn("|| continue", probe.split("front_tunnel_subscription_open_dir")[1].splitlines()[0])
+        # Выбор ключа и запрос - под общим замком vless-user: ссылку не откроют между ними.
+        public = health[health.index("front_subscription_is_not_public() {"):]
+        public = public[:public.index("\n}\n")]
+        self.assertIn("flock -s -w 20 9", public)
+        self.assertIn(") 9>>/run/kalimera-vless-user.lock", public)
+        # Отметку привратник переписывает на месте: читается она под общим замком.
+        expired = health[health.index("front_subscription_has_no_expired_links() {"):]
+        self.assertIn('flock -s "$state" jq -e', expired[:expired.index("\n}\n")])
+        for needle in (
+            "check_minor 'подписка: привратник одноразовых ссылок принимает запросы'",
+            "check_minor 'подписка: открытых ссылок с истёкшим сроком нет' front_subscription_has_no_expired_links",
+        ):
+            self.assertIn(needle, health)
+
     def test_boot_service_waits_for_the_secrets_without_a_hard_dependency(self) -> None:
         unit = (ROOT / "roles/front/templates/kalimera-front-subscription.service.j2").read_text(encoding="utf-8")
         self.assertIn("ExecStart={{ front_vless_user_command_path }} subscription-refresh", unit)
@@ -904,7 +1365,9 @@ class ParserTests(unittest.TestCase):
             'subparsers.add_parser(\n        "subscription",',
             'choices=("show", "check", "add", "exclude", "restore", "groups", "reset")',
             'subparsers.add_parser("subscription-refresh", help=argparse.SUPPRESS)',
-            "return command_subscription(record, users, settings, args.new, args.off)",
+            "return command_subscription(record, users, settings, args.new, args.off, args.open, args.close)",
+            '"--open", nargs="?", type=int, const=1, default=None',
+            'subscription.add_argument("--close", action="store_true"',
             "return command_direct(record, users, settings, args.action, args.values)",
             "remember_reserves(record[\"name\"], reserves)",
             "forget_device(args.name, remaining, settings)",

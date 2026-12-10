@@ -1,0 +1,14 @@
+[Unit]
+Description=KalimeraWG: привратник одноразовых ссылок подписки FRONT (сокет)
+
+[Socket]
+# Только 127.0.0.1: спрашивает привратника nginx этого же сервера. На каждое
+# соединение systemd запускает отдельный короткий процесс.
+ListenStream=127.0.0.1:{{ front_tunnel_subscription_gate_port | int }}
+Accept=yes
+MaxConnections=16
+# Привратник отвечает сразу; частые запросы службу не выключают.
+TriggerLimitIntervalSec=0
+
+[Install]
+WantedBy=sockets.target

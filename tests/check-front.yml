@@ -247,7 +247,9 @@
             front_tunnel_subscription_addresses: ['203.0.113.10/32']
             front_tunnel_subscription_tokens_path: "{{ front_test_root }}/state/vless-subscriptions.json"
             front_tunnel_subscription_dir: "{{ front_test_root }}/subscription"
+            front_tunnel_subscription_open_dir: "{{ front_test_root }}/subscription-open"
             front_tunnel_subscription_nginx_group: root
+            front_tunnel_subscription_gate_path: "{{ front_test_root }}/subscription-gate"
             security_admin_user: root
             front_xray_user: root
             front_xray_group: root
@@ -538,6 +540,141 @@
             fail_msg: Ссылка или файл подписки не соответствуют проверяемой схеме
           no_log: true
 
+        # Одноразовое открытие ссылки: устройство без профиля забирает первый
+        # профиль напрямую. Ссылка та же; копия файла ложится в отдельный
+        # каталог открытого сервера вместе с отметкой о сроке, vless-user
+        # запускает ежеминутную уборку (подставной systemctl записывает вызов);
+        # --close убирает всё сразу, и уборка останавливается. Без привратника
+        # ссылка не открывается, поэтому его программа и модули systemd здесь же
+        # собираются из шаблонов роли.
+        - name: Рендер привратника одноразовых ссылок и его модулей systemd
+          ansible.builtin.template:
+            src: "{{ playbook_dir }}/../roles/front/templates/{{ item.src }}"
+            dest: "{{ item.dest }}"
+            mode: "{{ item.mode }}"
+          loop:
+            - {src: kalimera-front-subscription-gate.py.j2, dest: "{{ front_tunnel_subscription_gate_path }}", mode: "0755"}
+            - {src: kalimera-front-subscription-gate.socket.j2, dest: "{{ front_test_root }}/gate.socket", mode: "0644"}
+            - {src: "kalimera-front-subscription-gate@.service.j2", dest: "{{ front_test_root }}/gate@.service", mode: "0644"}
+            - {src: kalimera-front-subscription-sweep.service.j2, dest: "{{ front_test_root }}/sweep.service", mode: "0644"}
+            - {src: kalimera-front-subscription-sweep.timer.j2, dest: "{{ front_test_root }}/sweep.timer", mode: "0644"}
+            - {src: kalimera-front-subscription.service.j2, dest: "{{ front_test_root }}/subscription.service", mode: "0644"}
+
+        - name: Проверка синтаксиса привратника
+          ansible.builtin.command:
+            argv: [python3, -m, py_compile, "{{ front_tunnel_subscription_gate_path }}"]
+          changed_when: false
+
+        # Запрос от nginx приходит привратнику в stdin. Отметки для этого ключа
+        # нет, поэтому ответ - отказ; ответ обязан быть всегда.
+        - name: Привратник отвечает отказом на ключ без открытой ссылки
+          ansible.builtin.shell:
+            cmd: >-
+              printf 'GET /%s HTTP/1.0\r\nX-Real-IP: 203.0.113.5\r\n\r\n'
+              {{ (front_test_subscription.stdout | trim).split('/') | last | quote }}
+              | {{ front_tunnel_subscription_gate_path | quote }}
+          args:
+            executable: /bin/bash
+          register: front_test_gate_refusal
+          changed_when: false
+          failed_when: "'HTTP/1.1 403 Forbidden' not in front_test_gate_refusal.stdout"
+          no_log: true
+
+        - name: Открытие ссылки подписки на час
+          ansible.builtin.command:
+            argv: ["{{ front_vless_user_command_path }}", subscription, initial, --open]
+          register: front_test_subscription_open
+          changed_when: false
+          no_log: true
+
+        - name: Чтение копии открытой ссылки и отметки о сроке
+          ansible.builtin.slurp:
+            src: "{{ item }}"
+          loop:
+            - "{{ front_tunnel_subscription_open_dir }}/{{ (front_test_subscription.stdout | trim).split('/') | last }}"
+            - "{{ front_tunnel_subscription_open_dir }}/{{ (front_test_subscription.stdout | trim).split('/') | last }}.state"
+          register: front_test_subscription_open_files
+          no_log: true
+
+        # Привратник пускает первый запрос и записывает его время и адрес.
+        - name: Привратник пускает первый запрос к открытой ссылке
+          ansible.builtin.shell:
+            cmd: >-
+              printf 'GET /%s HTTP/1.0\r\nX-Real-IP: 203.0.113.5\r\n\r\n'
+              {{ (front_test_subscription.stdout | trim).split('/') | last | quote }}
+              | {{ front_tunnel_subscription_gate_path | quote }}
+          args:
+            executable: /bin/bash
+          register: front_test_gate_first
+          changed_when: false
+          failed_when: "'HTTP/1.1 204 No Content' not in front_test_gate_first.stdout"
+          no_log: true
+
+        - name: Привратник отказывает запросу с другого адреса
+          ansible.builtin.shell:
+            cmd: >-
+              printf 'GET /%s HTTP/1.0\r\nX-Real-IP: 203.0.113.9\r\n\r\n'
+              {{ (front_test_subscription.stdout | trim).split('/') | last | quote }}
+              | {{ front_tunnel_subscription_gate_path | quote }}
+          args:
+            executable: /bin/bash
+          register: front_test_gate_foreign
+          changed_when: false
+          failed_when: "'HTTP/1.1 403 Forbidden' not in front_test_gate_foreign.stdout"
+          no_log: true
+
+        # Ссылку уже скачали: повторное открытие без подтверждения владельца
+        # (--close) отметку о скачивании не стирает.
+        - name: Повторное открытие скачанной ссылки отклоняется
+          ansible.builtin.command:
+            argv: ["{{ front_vless_user_command_path }}", subscription, initial, --open]
+          register: front_test_subscription_reopen
+          changed_when: false
+          failed_when: front_test_subscription_reopen.rc != 2
+          no_log: true
+
+        - name: Права копии открытой ссылки и отметки
+          ansible.builtin.stat:
+            path: "{{ item }}"
+          loop:
+            - "{{ front_tunnel_subscription_open_dir }}"
+            - "{{ front_tunnel_subscription_open_dir }}/{{ (front_test_subscription.stdout | trim).split('/') | last }}"
+            - "{{ front_tunnel_subscription_open_dir }}/{{ (front_test_subscription.stdout | trim).split('/') | last }}.state"
+          register: front_test_subscription_open_modes
+          no_log: true
+
+        - name: Закрытие открытой ссылки
+          ansible.builtin.command:
+            argv: ["{{ front_vless_user_command_path }}", subscription, initial, --close]
+          register: front_test_subscription_close
+          changed_when: false
+          no_log: true
+
+        - name: Содержимое каталога открытых ссылок после закрытия
+          ansible.builtin.find:
+            paths: "{{ front_tunnel_subscription_open_dir }}"
+            hidden: true
+          register: front_test_subscription_open_left
+
+        - name: Проверка одноразового открытия ссылки
+          ansible.builtin.assert:
+            quiet: true
+            that:
+              - (front_test_subscription_open.stdout | trim) == (front_test_subscription.stdout | trim)
+              - "'ОДНОГО скачивания' in front_test_subscription_open.stderr"
+              - front_test_subscription_open_files.results[0].content == front_test_subscription_file.content
+              - (front_test_subscription_open_files.results[1].content | b64decode | from_json).used_at is none
+              - (front_test_subscription_open_files.results[1].content | b64decode | from_json).expires | int > ansible_date_time.epoch | int + 3000
+              - "'с адреса 203.0.113.5' in front_test_subscription_reopen.stderr"
+              - "'с адреса 203.0.113.5' in front_test_subscription_close.stderr"
+              - front_test_subscription_open_modes.results[0].stat.mode == '0750'
+              - front_test_subscription_open_modes.results[1].stat.mode == '0640'
+              - front_test_subscription_open_modes.results[2].stat.mode == '0660'
+              - "'Отметка о скачивании убрана' in front_test_subscription_close.stderr"
+              - front_test_subscription_open_left.matched == 0
+            fail_msg: Одноразовое открытие ссылки подписки не соответствует проверяемой схеме
+          no_log: true
+
         - name: Создание тестового CDN-пользователя
           ansible.builtin.command:
             argv: ["{{ front_vless_user_command_path }}", create, test-cdn, cdn]
@@ -605,7 +742,11 @@
             quiet: true
             that:
               - (front_test_final_files.results[0].content | b64decode | from_json).inbounds[0].settings.clients | length == 1
-              - (front_test_final_files.results[1].content | b64decode).splitlines() | length == 2
+              # Xray перезапускался дважды: при создании и при удалении пользователя.
+              - (front_test_final_files.results[1].content | b64decode).splitlines() | select("match", "^restart ") | list | length == 2
+              # Уборку открытых ссылок vless-user запустил при открытии и остановил, когда ссылок не осталось.
+              - (front_test_final_files.results[1].content | b64decode) is search("(?m)^start kalimera-front-subscription-sweep[.]timer$")
+              - (front_test_final_files.results[1].content | b64decode) is search("(?m)^stop kalimera-front-subscription-sweep[.]timer$")
           no_log: true
 
         # front_origin_domain/front_origin_cert_path/front_origin_key_path
@@ -700,10 +841,18 @@
             quiet: true
             that:
               - (front_test_nginx_text.content | b64decode) is search('listen 127\.0\.0\.1:8444 ssl http2;')
-              - (front_test_nginx_text.content | b64decode).count(front_tunnel_subscription_dir) == 1
+              - (front_test_nginx_text.content | b64decode).count('root ' ~ front_tunnel_subscription_dir ~ ';') == 1
+              # Открытый сервер каталога подписок не знает: ему виден только
+              # каталог копий открытых ссылок, и файл оттуда отдаётся с
+              # разрешения привратника.
+              - >-
+                ('root ' ~ front_tunnel_subscription_dir ~ ';') not in
+                (front_test_nginx_text.content | b64decode).split('# Подписка (front_tunnel_subscription_')[0]
               - >-
                 (front_test_nginx_text.content | b64decode).split('# Подписка (front_tunnel_subscription_')[0]
-                is not search('subscription')
+                .count('root ' ~ front_tunnel_subscription_open_dir ~ ';') == 2
+              - (front_test_nginx_text.content | b64decode) is search('auth_request /_kalimera_subscription_gate;')
+              - (front_test_nginx_text.content | b64decode) is search('proxy_pass http://127\.0\.0\.1:8445\$request_uri;')
               - >-
                 (front_test_nginx_text.content | b64decode).split('# Подписка (front_tunnel_subscription_')[1]
                 | regex_findall('(?m)^ *listen +([^;]+);') == ['127.0.0.1:8444 ssl http2']
