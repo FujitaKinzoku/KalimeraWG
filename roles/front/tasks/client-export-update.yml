@@ -85,9 +85,13 @@
 - name: Подготовка пары VLESS Encryption
   ansible.builtin.set_fact:
     front_vless_decryption: >-
-      {{ front_client_export_encryption_raw.results[0].content | b64decode | trim }}
+      {{ front_client_export_encryption_raw.results[0].content | b64decode | trim
+         | regex_replace('^(mlkem768x25519plus)[.](native|xorpub|random)[.]',
+                         '\1.' ~ front_vless_encryption_appearance ~ '.') }}
     front_vless_encryption: >-
-      {{ front_client_export_encryption_raw.results[1].content | b64decode | trim }}
+      {{ front_client_export_encryption_raw.results[1].content | b64decode | trim
+         | regex_replace('^(mlkem768x25519plus)[.](native|xorpub|random)[.]',
+                         '\1.' ~ front_vless_encryption_appearance ~ '.') }}
   no_log: true
 
 - name: Установка серверной конфигурации VLESS Encryption
@@ -171,7 +175,7 @@
       - >-
         .outbounds[] | select(.tag == "proxy") |
         .settings.encryption |
-        startswith("mlkem768x25519plus.native.0rtt.")
+        startswith("mlkem768x25519plus.{{ front_vless_encryption_appearance }}.0rtt.")
       - "{{ front_vless_export_dir }}/{{ front_client_export_test_name }}.json"
   changed_when: false
   no_log: true

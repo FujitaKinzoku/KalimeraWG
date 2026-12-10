@@ -159,8 +159,11 @@ class FrontReleasePackagesTest(unittest.TestCase):
         self.assertIn('resolved="$(readlink -f -- "$state_dir")"', health)
         self.assertIn('stat -Lc %U -- "$state_dir"', health)
         self.assertIn("front_vless_encryption_is_enabled", health)
-        self.assertIn("mlkem768x25519plus.native.600s.", health)
-        self.assertIn("mlkem768x25519plus.native.0rtt.", health)
+        # Второе слово строк - вид потока (front_vless_encryption_appearance
+        # роли front): сервер и профиль обязаны совпадать.
+        appearance = "{{ front_vless_encryption_appearance | default('random') }}"
+        self.assertIn(f"mlkem768x25519plus.{appearance}.600s.", health)
+        self.assertIn(f"mlkem768x25519plus.{appearance}.0rtt.", health)
         self.assertIn("VLESS Encryption ML-KEM-768 включён", health)
         self.assertIn(
             "security_admin_command_path | default('/usr/local/libexec/kalimera-admin-command')",

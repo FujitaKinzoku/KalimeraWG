@@ -58,6 +58,23 @@
       - >-
         ((front_xhttp_uplink_max_each_post_bytes | string).split('-') | map('int') | max)
         * 4 // 3 + 4096 <= front_xhttp_server_max_header_bytes | int
+      # Буферы nginx: поле аплинка занимает буфер целиком, ещё два буфера -
+      # остальным заголовкам запроса; поле не длиннее 8 КБ.
+      - front_nginx_large_client_header_buffers is match('^[0-9]+ [0-9]+k$')
+      - (front_nginx_large_client_header_buffers.split(' ')[1][:-1] | int) >= 8
+      - >-
+        (front_nginx_large_client_header_buffers.split(' ')[0] | int) >=
+        ((((front_xhttp_uplink_max_each_post_bytes | string).split('-') | map('int') | max) * 4 + 2) // 3
+          + ((front_xhttp_uplink_chunk_size | string).split('-') | map('int') | min) - 1)
+        // ((front_xhttp_uplink_chunk_size | string).split('-') | map('int') | min) + 2
+      - front_vless_encryption_appearance in ['native', 'xorpub', 'random']
+      - front_xhttp_client_headers is mapping
+      - >-
+        front_xhttp_client_headers | dict2items
+        | rejectattr('key', 'match', '^[A-Za-z][A-Za-z0-9-]{0,62}$') | list | length == 0
+      - >-
+        front_xhttp_client_headers | dict2items | map(attribute='value') | map('string')
+        | select('search', '[\r\n]') | list | length == 0
     fail_msg: >-
       Аплинк XHTTP должен идти в заголовках (header) или cookie, а не в теле
       GET-запроса: Yandex Cloud CDN отвечает 413 на любой GET с телом. Ключ -
@@ -65,7 +82,12 @@
       выбрасывает), кусок uplinkChunkSize - от 64 до 6000 символов (6000 -
       проверенный через CDN предел одного заголовка), интервал - больше нуля,
       а весь пакет в base64url вместе с 4 КБ прочих заголовков обязан
-      помещаться в front_xhttp_server_max_header_bytes.
+      помещаться в front_xhttp_server_max_header_bytes. Буферов nginx
+      (front_nginx_large_client_header_buffers, «число размерk») нужно не
+      меньше числа заголовков пакета плюс два, размером от 8k. Вид VLESS
+      Encryption - native, xorpub или random. Заголовки клиента
+      (front_xhttp_client_headers) - словарь «имя: значение» без переводов
+      строки.
   when: front_relay_enabled | default(false) | bool
 
 # До шести попыток с паузой: единственный сбой DNS или медленное рукопожатие с
@@ -500,10 +522,18 @@
     - front_relay_enabled | default(false) | bool
     - front_vless_encryption_enabled | default(false) | bool
 
+# Вид потока (front_vless_encryption_appearance) подставляется в обе строки:
+# файлы хранят пару так, как её выдал `xray vlessenc`, с видом native.
 - name: "Разбор: пара VLESS Encryption для конфигурации"
   ansible.builtin.set_fact:
-    front_vless_decryption: "{{ front_vless_encryption_raw.results[0].content | b64decode | trim }}"
-    front_vless_encryption: "{{ front_vless_encryption_raw.results[1].content | b64decode | trim }}"
+    front_vless_decryption: >-
+      {{ front_vless_encryption_raw.results[0].content | b64decode | trim
+         | regex_replace('^(mlkem768x25519plus)[.](native|xorpub|random)[.]',
+                         '\1.' ~ front_vless_encryption_appearance ~ '.') }}
+    front_vless_encryption: >-
+      {{ front_vless_encryption_raw.results[1].content | b64decode | trim
+         | regex_replace('^(mlkem768x25519plus)[.](native|xorpub|random)[.]',
+                         '\1.' ~ front_vless_encryption_appearance ~ '.') }}
   no_log: true
   when:
     - front_relay_enabled | default(false) | bool

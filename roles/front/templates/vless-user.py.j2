@@ -392,6 +392,12 @@ def proxy_outbound(record: dict, settings: dict, mode: str, tag: str) -> dict:
     encryption = settings.get("encryption", "none")
     xhttp_settings = copy.deepcopy(xhttp)
     xhttp_settings["host"] = domain
+    # Заголовки браузера из настроек (front_xhttp_client_headers): запрос
+    # fetch() своей же страницы несёт её адрес в Referer - главную страницу
+    # домена профиля. При наличии extra Xray-core берёт заголовки из него.
+    for level in (xhttp_settings, xhttp_settings.get("extra")):
+        if isinstance(level, dict) and isinstance(level.get("headers"), dict) and level["headers"]:
+            level["headers"].setdefault("Referer", f"https://{domain}/")
     # Плоская запись выхода: вложенную settings.vnext[] Xray-core убирает
     # (XTLS/Xray-core PR #7505), плоскую принимает с v25.9.11.
     return {

@@ -1452,12 +1452,12 @@ front_vless_encryption_is_enabled() {
     jq -e '
         .inbounds[0].settings.decryption |
         type == "string" and
-        startswith("mlkem768x25519plus.native.600s.")
+        startswith("mlkem768x25519plus.{{ front_vless_encryption_appearance | default('random') }}.600s.")
     ' {{ front_xray_config_path | quote }} >/dev/null 2>&1 &&
         jq -e '
             .encryption |
             type == "string" and
-            startswith("mlkem768x25519plus.native.0rtt.")
+            startswith("mlkem768x25519plus.{{ front_vless_encryption_appearance | default('random') }}.0rtt.")
         ' {{ front_vless_client_settings_path | quote }} >/dev/null 2>&1
 }
 
@@ -1531,6 +1531,7 @@ front_uplink_probe_request() {
     local padding_placement padding_key padding_header padding_bytes
     local padding_low padding_high now chrome
     local padding payload payload_len session nonce query='' cookies='' part i
+    local configured has_referer
     local -a fields=() headers=()
     [[ "$variant" == valid || "$variant" == invalid ]] || return 1
     [[ "$domain" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ ]] || return 1
@@ -1620,12 +1621,28 @@ front_uplink_probe_request() {
     # Версия Chrome по той же формуле, что у Xray (ChromeVersion: Chrome 144
     # от 13.01.2026 = день 20466 эпохи Unix, новая версия каждые 35 дней).
     chrome=$(( 144 + (now / 86400 - 20466 - 35) / 35 ))
+    # Заголовки браузера, заданные профилю (front_xhttp_client_headers роли
+    # front): с явным User-Agent Xray-core своих заголовков не добавляет, и
+    # клиент шлёт ровно эти, Referer на главную страницу домена и
+    # Accept-Encoding, который HTTP/2-транспорт Go (golang.org/x/net/http2)
+    # ставит сам. Проба несёт их же: иначе она была бы меньше настоящего пакета.
+    configured="$(jq -r '
+        ((.xhttp.extra // .xhttp).headers // {}) | to_entries[] | "\(.key): \(.value)"
+    ' "$settings")" || return 1
+    if [[ -n "$configured" ]]; then
+        mapfile -t headers <<<"$configured"
+        has_referer=0
+        for part in "${headers[@]}"; do
+            [[ "${part,,}" == referer:* ]] && has_referer=1
+        done
+        (( has_referer )) || headers+=("Referer: https://$domain/")
+        headers+=('Accept-Encoding: gzip')
+    else
     # Заголовки, которые Xray-core v26.7.28 без явного User-Agent добавляет к
     # каждому пакету: маскировка под fetch() из Chrome (common/utils/browser.go,
     # applyMasqueradedHeaders) и Accept-Encoding, который HTTP/2-транспорт Go
-    # (golang.org/x/net/http2) ставит сам. Без них проба была бы примерно на
-    # 0,5 КБ меньше настоящего пакета. Свои User-Agent и Accept curl при этом
-    # не добавляет.
+    # ставит сам. Без них проба была бы примерно на 0,5 КБ меньше настоящего
+    # пакета. Свои User-Agent и Accept curl при этом не добавляет.
     headers+=(
         "Sec-CH-UA: \"Not?A_Brand\";v=\"99\", \"Chromium\";v=\"$chrome\", \"Google Chrome\";v=\"$chrome\""
         'Sec-CH-UA-Mobile: ?0'
@@ -1642,6 +1659,7 @@ front_uplink_probe_request() {
         'Accept: */*'
         'Accept-Encoding: gzip'
     )
+    fi
 
     case "$session_placement" in
         path) path+="/$session" ;;

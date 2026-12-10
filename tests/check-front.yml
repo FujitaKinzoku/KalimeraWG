@@ -182,6 +182,32 @@
             fail_msg: Xray-core изменил формат согласованной пары VLESS Encryption
           no_log: true
 
+        # Роль хранит пару так, как её выдал xray (вид native), а в настройки
+        # сервера и профиля подставляет front_vless_encryption_appearance - тем
+        # же выражением, что roles/front/tasks/main.yml. Дальше проверяется
+        # именно такая пара: xray обязан принять её и в конфигурации сервера.
+        - name: "Проверка: вид потока VLESS Encryption подставлен в обе строки"
+          ansible.builtin.set_fact:
+            front_test_vless_decryption: >-
+              {{ front_test_vless_decryption
+                 | regex_replace('^(mlkem768x25519plus)[.](native|xorpub|random)[.]',
+                                 '\1.' ~ front_vless_encryption_appearance ~ '.') }}
+            front_test_vless_encryption: >-
+              {{ front_test_vless_encryption
+                 | regex_replace('^(mlkem768x25519plus)[.](native|xorpub|random)[.]',
+                                 '\1.' ~ front_vless_encryption_appearance ~ '.') }}
+          no_log: true
+
+        - name: "Проверка: вид потока по умолчанию - random"
+          ansible.builtin.assert:
+            quiet: true
+            that:
+              - front_vless_encryption_appearance == 'random'
+              - front_test_vless_decryption is match('^mlkem768x25519plus\.random\.600s\.')
+              - front_test_vless_encryption is match('^mlkem768x25519plus\.random\.0rtt\.')
+            fail_msg: Вид потока VLESS Encryption не подставлен в согласованную пару
+          no_log: true
+
         # front_entry_* - простые факты (не groups/hostvars, это служебные
         # переменные Ansible, их нельзя подменить через vars: в задаче) -
         # тот же набор, что roles/front/tasks/main.yml вычисляет один раз
@@ -310,7 +336,13 @@
               - (front_test_vless_export.stdout | from_json).outbounds[0].streamSettings.network == 'xhttp'
               - (front_test_vless_export.stdout | from_json).outbounds[0].settings.flow == ''
               - (front_test_vless_export.stdout | from_json).outbounds[0].settings.encryption == front_test_vless_encryption
-              - (front_test_vless_export.stdout | from_json).outbounds[0].settings.encryption is match('^mlkem768x25519plus\.native\.0rtt\.')
+              - (front_test_vless_export.stdout | from_json).outbounds[0].settings.encryption is match('^mlkem768x25519plus\.random\.0rtt\.')
+              # Заголовки браузера под отпечаток TLS firefox: без них Xray-core
+              # добавил бы заголовки Chrome. Referer - главная страница домена.
+              - (front_test_vless_export.stdout | from_json).outbounds[0].streamSettings.xhttpSettings.extra.headers['User-Agent'] is search('Firefox/')
+              - "'Sec-CH-UA' not in (front_test_vless_export.stdout | from_json).outbounds[0].streamSettings.xhttpSettings.extra.headers"
+              - (front_test_vless_export.stdout | from_json).outbounds[0].streamSettings.xhttpSettings.extra.headers.Referer == 'https://edge.example.invalid/'
+              - (front_test_vless_export.stdout | from_json).outbounds[0].streamSettings.xhttpSettings.headers.Referer == 'https://edge.example.invalid/'
               - (front_test_vless_export.stdout | from_json).outbounds[0].streamSettings.tlsSettings.alpn == ['h2', 'http/1.1']
               - (front_test_vless_export.stdout | from_json).outbounds[0].streamSettings.tlsSettings.fingerprint == 'firefox'
               - (front_test_vless_export.stdout | from_json).outbounds[0].streamSettings.tlsSettings.serverName == 'edge.example.invalid'
@@ -343,7 +375,7 @@
               - (front_test_active_initial.content | b64decode | from_json).inbounds[0].streamSettings.xhttpSettings.extra.scMaxBufferedPosts == front_xhttp_server_max_buffered_posts | int
               - (front_test_active_initial.content | b64decode | from_json).inbounds[0].settings.clients | length == 1
               - (front_test_active_initial.content | b64decode | from_json).inbounds[0].settings.decryption == front_test_vless_decryption
-              - (front_test_active_initial.content | b64decode | from_json).inbounds[0].settings.decryption is match('^mlkem768x25519plus\.native\.600s\.')
+              - (front_test_active_initial.content | b64decode | from_json).inbounds[0].settings.decryption is match('^mlkem768x25519plus\.random\.600s\.')
             fail_msg: >-
               Экспортированный CDN JSON или активный список VLESS-пользователей
               не соответствует проверяемому профилю
