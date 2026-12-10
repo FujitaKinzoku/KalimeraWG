@@ -1522,14 +1522,36 @@ front_subscription_answer() {
         <<<"url = \"https://{{ front_origin_domain }}:$port/$name\""
 }
 
+# Ссылку, открытую сейчас для скачивания из интернета (vless-user subscription
+# ИМЯ --open), проверки не трогают: запрос к ней засчитался бы привратником как
+# то самое единственное скачивание.
 front_subscription_first_key() {
     local path
     for path in {{ front_tunnel_subscription_dir | default('/run/kalimera-front-subscription') | quote }}/*; do
         [[ -f "$path" && "${path##*/}" =~ ^[A-Za-z0-9_-]{43}$ ]] || continue
+        [[ ! -e {{ front_tunnel_subscription_open_dir | default('/run/kalimera-front-subscription-open') | quote }}/"${path##*/}" ]] || continue
         printf '%s\n' "${path##*/}"
         return 0
     done
     return 1
+}
+
+# Ссылка с истёкшим сроком привратником уже закрыта, но копия профиля ещё лежит
+# в каталоге открытых ссылок: её убирает vless-user (отложенная уборка, передача
+# списка с ENTRY, любая команда). Минута запаса - на саму отложенную уборку.
+front_subscription_has_no_expired_links() {
+    local state limit
+    limit=$(( $(date +%s) - {{ front_tunnel_subscription_open_grace_seconds | default(180) | int }} - 60 ))
+    for state in {{ front_tunnel_subscription_open_dir | default('/run/kalimera-front-subscription-open') | quote }}/*.state; do
+        [[ -f "$state" ]] || continue
+        # Привратник переписывает отметку на месте под замком: без общего замка
+        # здесь мог бы прочитаться пустой файл. $limit в одинарных кавычках -
+        # переменная jq (--argjson), а не оболочки.
+        # shellcheck disable=SC2016
+        flock -s "$state" jq -e --argjson limit "$limit" \
+            '(.expires | type) == "number" and .expires > $limit' "$state" >/dev/null || return 1
+    done
+    return 0
 }
 
 front_subscription_listener_is_local() {
@@ -1541,11 +1563,22 @@ front_subscription_listener_is_local() {
 
 # Без выданных ссылок проверяется сам ответ открытого сервера на адрес вида
 # ключа: он обязан быть 404.
+#
+# Выбор ключа и сам запрос идут под общим замком vless-user: иначе ссылку могли
+# бы открыть (vless-user subscription ИМЯ --open) между выбором и запросом, и
+# запрос проверки стал бы тем единственным скачиванием. Если замок занят дольше
+# 20 секунд, проверяется адрес вида ключа, которого нет.
 front_subscription_is_not_public() {
     local key answer
-    key="$(front_subscription_first_key)" || key='kalimera-health-probe-000000000000000000000'
-    answer="$(front_subscription_answer 443 "$key")" || return 1
-    [[ "$answer" == 404* ]]
+    (
+        if flock -s -w 20 9; then
+            key="$(front_subscription_first_key)" || key='kalimera-health-probe-000000000000000000000'
+        else
+            key='kalimera-health-probe-000000000000000000000'
+        fi
+        answer="$(front_subscription_answer 443 "$key")" || exit 1
+        [[ "$answer" == 404* ]]
+    ) 9>>/run/kalimera-vless-user.lock
 }
 
 front_subscription_is_served_inside() {
@@ -1809,6 +1842,9 @@ check 'Nginx отдаёт главную страницу сайта FRONT' fron
 check 'подписка: открытый сервер Nginx не отдаёт файл по ключу (404)' front_subscription_is_not_public
 check_minor 'подписка: сервер файлов слушает только 127.0.0.1' front_subscription_listener_is_local
 check_minor 'подписка: сервер на 127.0.0.1 отдаёт файл по ключу' front_subscription_is_served_inside
+check_minor 'подписка: привратник одноразовых ссылок принимает запросы' \
+    systemctl is-active --quiet {{ (front_tunnel_subscription_gate_unit | default('kalimera-front-subscription-gate') ~ '.socket') | quote }}
+check_minor 'подписка: открытых ссылок с истёкшим сроком нет' front_subscription_has_no_expired_links
 {% endif %}
 {% if 'direct' in front_access_modes %}
 check 'прямой TLS endpoint FRONT доступен' front_tls_endpoint_ready {{ front_direct_domain | quote }}
