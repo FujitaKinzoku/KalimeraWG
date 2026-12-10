@@ -3701,7 +3701,7 @@ def front_site_title_problem(title: str) -> str:
     return ""
 
 
-def new_front_site(language: str = "ru", title: str = "") -> dict[str, object]:
+def new_front_site(language: str = "en", title: str = "") -> dict[str, object]:
     """Настройки сайта в корне FRONT для одной установки.
 
     Зерно случайное и нигде больше не используется: сборщик на FRONT выводит из
@@ -3711,7 +3711,7 @@ def new_front_site(language: str = "ru", title: str = "") -> dict[str, object]:
     сдвигаются.
     """
     if language not in FRONT_SITE_LANGUAGES:
-        fail("Язык сайта FRONT: ru или en")
+        fail("Язык сайта FRONT: en или ru")
     problem = front_site_title_problem(title)
     if problem:
         fail(problem)
@@ -3725,11 +3725,15 @@ def new_front_site(language: str = "ru", title: str = "") -> dict[str, object]:
 
 
 def ask_front_site() -> dict[str, object]:
-    """Спросить язык и название сайта; остальное выбирается случайно."""
-    language = prompt("Язык сайта: ru или en", "ru").lower()
+    """Спросить язык и название сайта; остальное выбирается случайно.
+
+    Язык по умолчанию - английский: сайт выглядит как сайт международного
+    агентства. Русский остаётся доступным.
+    """
+    language = prompt("Язык сайта: en или ru", "en").lower()
     if language not in FRONT_SITE_LANGUAGES:
-        fail("Язык сайта FRONT: ru или en")
-    title = prompt("Название сайта (Enter - выбрать автоматически)")
+        fail("Язык сайта FRONT: en или ru")
+    title = prompt("Название компании на сайте (Enter - выбрать автоматически)")
     return new_front_site(language, title)
 
 
@@ -3750,6 +3754,15 @@ def enable_front_site(production: Path) -> bool:
     if not front_vars.get("front_enabled"):
         fail("FRONT в inventory выключен: сайт размещать негде")
     if front_vars.get("front_site_enabled"):
+        # Сайт, включённый раньше на русском, одной командой переводится на
+        # английский: зерно, название и день включения остаются прежними.
+        if front_vars.get("front_site_language", "en") != "en" and prompt_bool(
+            "Сайт в корне FRONT уже включён, язык - русский. Переключить сайт на английский", True
+        ):
+            front_vars["front_site_language"] = "en"
+            yaml_write(front_path, front_vars)
+            inventory_updated("Production inventory обновлён: сайт в корне FRONT будет пересобран на английском.")
+            return True
         print("Сайт в корне FRONT уже включён.")
         return False
     ui_panel(
@@ -3757,8 +3770,8 @@ def enable_front_site(production: Path) -> bool:
         [
             "Сейчас FRONT отвечает 404 на всё, кроме пути VLESS: домен с настоящим",
             "сертификатом выглядит заглушкой. С сайтом тот же Nginx отдаёт сайт",
-            "вымышленного туристического агентства: главная, направления, туры с",
-            "поиском, услуги, контакты, вход и личный кабинет, своя страница 404.",
+            "вымышленного туристического агентства: первый экран с иллюстрацией,",
+            "направления, туры с поиском, услуги, контакты, вход и личный кабинет.",
             "Формы ничего не отправляют. Содержимое у каждой установки своё.",
             "VLESS и клиентские профили не меняются.",
         ],

@@ -71,7 +71,7 @@ def config(seed: str = SEEDS[0], **overrides: object):
     raw = {
         "seed": seed,
         "created": "2026-11-28",
-        "language": "ru",
+        "language": "en",
         "title": "",
         "domain": "edge.example.invalid",
         "reserved": [XHTTP_PATH],
@@ -289,11 +289,150 @@ class GeneratorTests(unittest.TestCase):
         self.assertEqual(script.count(b"*/"), 1)
 
     def test_languages(self) -> None:
-        russian = built()["index.html"][0].decode("utf-8")
-        english = built(language="en")["index.html"][0].decode("utf-8")
+        russian = built(language="ru")["index.html"][0].decode("utf-8")
         self.assertIn('<html lang="ru">', russian)
-        self.assertIn('<html lang="en">', english)
-        self.assertIsNone(re.search("[А-Яа-я]", english))
+        self.assertIsNotNone(re.search("[А-Яа-я]", russian))
+        # Английский - язык по умолчанию: без настройки language сайт английский,
+        # и ни на одной его странице нет кириллицы.
+        raw = {"seed": SEEDS[0], "created": "2026-11-28", "title": "", "domain": "edge.example.invalid",
+               "reserved": [XHTTP_PATH]}
+        self.assertEqual(SITE.parse_config(raw).language, "en")
+        for seed in SEEDS[:4]:
+            for name, (data, _) in built(seed, language="en").items():
+                if name.endswith((".html", ".xml", ".css", ".js")):
+                    text = data.decode("utf-8")
+                    self.assertIsNone(re.search("[А-Яа-яЁё]", text), name)
+                    if name.endswith(".html"):
+                        self.assertIn('<html lang="en">', text, name)
+
+    def test_palettes_meet_wcag_aa(self) -> None:
+        # Палитра выбирается из подобранного набора, и в каждой текст читается:
+        # контраст всех пар «текст на фоне» не ниже 4.5 (уровень AA).
+        self.assertGreaterEqual(len(SITE.PALETTES), 10)
+        self.assertEqual(len({entry[0] for entry in SITE.PALETTES}), len(SITE.PALETTES))
+        for key, primary, accent in SITE.PALETTES:
+            tokens = SITE.palette_tokens(primary, accent)
+            pairs = {
+                "ink/bg": (tokens["ink"], tokens["bg"]),
+                "ink/tint": (tokens["ink"], tokens["tint"]),
+                "muted/bg": (tokens["muted"], tokens["bg"]),
+                "muted/tint": (tokens["muted"], tokens["tint"]),
+                "muted/white": (tokens["muted"], "#ffffff"),
+                "primary/bg": (tokens["primary"], tokens["bg"]),
+                "primary/tint": (tokens["primary"], tokens["tint"]),
+                "on_primary/primary": (tokens["on_primary"], tokens["primary"]),
+                "on_primary/primary_strong": (tokens["on_primary"], tokens["primary_strong"]),
+                "on_accent/accent": (tokens["on_accent"], tokens["accent"]),
+                "on_accent/accent_strong": (tokens["on_accent"], tokens["accent_strong"]),
+                "accent_ink/bg": (tokens["accent_ink"], tokens["bg"]),
+                "accent_ink/tint": (tokens["accent_ink"], tokens["tint"]),
+                "deep_soft/deep": (tokens["deep_soft"], tokens["deep"]),
+                "white/deep": ("#ffffff", tokens["deep"]),
+            }
+            for name, (text, background) in pairs.items():
+                self.assertGreaterEqual(SITE.contrast(text, background), 4.5, f"{key}: {name}")
+        # Контраст считается по формуле WCAG: чёрный на белом - ровно 21.
+        self.assertAlmostEqual(SITE.contrast("#000000", "#ffffff"), 21.0, places=6)
+        self.assertAlmostEqual(SITE.contrast("#777777", "#777777"), 1.0, places=6)
+
+    def test_every_motif_renders_in_every_mood(self) -> None:
+        # Иллюстрации - слоистые пейзажи: у каждого сюжета небо с градиентом и
+        # не меньше десятка фигур. Каждый сюжет рисуется в каждом своём
+        # настроении и в формате первого экрана, результат - корректный SVG.
+        self.assertGreaterEqual(len(SITE.MOTIF_MOODS), 10)
+        for entry in SITE.DESTINATIONS:
+            self.assertIn(entry[4], SITE.MOTIF_MOODS, entry[0])
+        for motif, moods in SITE.MOTIF_MOODS.items():
+            for mood in moods:
+                for hero, (width, height) in ((False, (1600, 1000)), (True, (2400, 1200))):
+                    body = SITE.scene(SITE.Rng("ab" * 16, motif, mood, hero), motif, mood, width, height, hero)
+                    text = (f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width} {height}">'
+                            + "".join(body) + "</svg>")
+                    try:
+                        root = ElementTree.fromstring(text)
+                    except ElementTree.ParseError as error:
+                        self.fail(f"{motif}/{mood}: {error}")
+                    shapes = [node for node in root.iter() if node.tag.split("}")[-1] in
+                              ("path", "rect", "circle", "ellipse")]
+                    self.assertGreaterEqual(len(shapes), 10, f"{motif}/{mood}")
+                    self.assertIn('id="sky"', text, f"{motif}/{mood}")
+                    self.assertNotIn("style=", text, f"{motif}/{mood}")
+                    self.assertLess(len(text), 40_000, f"{motif}/{mood}")
+
+    def test_pages_fit_a_strict_content_security_policy(self) -> None:
+        # CSP сайта не разрешает ни inline-стили, ни inline-обработчики, ни
+        # сторонние источники: значит, их и не должно быть в разметке.
+        handler = re.compile(r"<[^>]+\son[a-z]+\s*=", re.IGNORECASE)
+        for seed in SEEDS[:4]:
+            for language in ("en", "ru"):
+                for name, (data, _) in built(seed, language=language).items():
+                    if name.endswith((".png", ".ico")):
+                        continue
+                    text = data.decode("utf-8")
+                    if name.endswith((".html", ".svg")):
+                        self.assertNotIn(" style=", text, name)
+                        self.assertIsNone(handler.search(text), name)
+                        self.assertNotIn("javascript:", text, name)
+                    if name.endswith(".html"):
+                        self.assertNotIn("<style", text, name)
+                        scripts = re.findall(r"<script\b([^>]*)>", text)
+                        for attributes in scripts:
+                            self.assertTrue("src=" in attributes or "application/ld+json" in attributes, name)
+                    if name.endswith(".css"):
+                        self.assertNotIn("@import", text, name)
+                        for target in re.findall(r"url\(([^)]+)\)", text):
+                            self.assertTrue(target.strip('"').startswith("data:image/svg+xml"), target)
+
+    def test_home_has_a_tall_hero_with_a_search_card(self) -> None:
+        for seed in SEEDS[:5]:
+            site = built(seed)
+            page = site["index.html"][0].decode("utf-8")
+            art = re.search(r'<img class="hero-art" src="([^"]+)" width="2400" height="1200" alt="">', page)
+            self.assertIsNotNone(art, seed)
+            self.assertIn(art.group(1).lstrip("/"), site)
+            self.assertIn("data-hero-search", page)
+            for key in ('data-key="dest"', 'data-key="type"', 'data-key="len"', "data-go"):
+                self.assertIn(key, page)
+            self.assertEqual(page.count("<h1"), 1)
+            # Поиск на первом экране - не форма: он лишь ведёт на витрину туров.
+            self.assertNotIn("<form", page)
+            style = next(data for name, (data, _) in site.items() if name.endswith(".css")).decode()
+            self.assertIn("prefers-reduced-motion", style)
+            self.assertIn("position: sticky", style)
+
+    def test_emblem_is_shared_by_header_and_icons(self) -> None:
+        for seed in SEEDS[:5]:
+            site = built(seed)
+            skin = SITE.pick_skin(config(seed))
+            icon = site["favicon.svg"][0].decode("utf-8")
+            ElementTree.fromstring(icon)
+            page = site["index.html"][0].decode("utf-8")
+            shapes = SITE.emblem_shapes(skin.emblem, "#ffffff", skin.values["accent"])
+            self.assertIn(shapes, icon)
+            self.assertIn(shapes, page)
+            self.assertIn(skin.values["primary"], icon)
+        for motif in SITE.EMBLEMS:
+            # Знак занимает заметную, но не всю площадь значка, и в PNG он тот же.
+            marks = sum(
+                1 for row in range(40) for column in range(40)
+                if SITE.emblem_class(motif, (column + 0.5) / 40, (row + 0.5) / 40)
+            )
+            self.assertTrue(80 <= marks <= 900, (motif, marks))
+
+    def test_tour_titles_are_unique_and_plausible(self) -> None:
+        allowed = {entry[0]: set(entry[9]) for entry in SITE.DESTINATIONS}
+        for seed in SEEDS:
+            site = SITE.Site(config(seed))
+            titles = [tour.title for tour in site.tours]
+            self.assertEqual(len(set(titles)), len(titles), seed)
+            self.assertTrue(16 <= len(site.tours) <= 22, len(site.tours))
+            self.assertTrue(6 <= len(site.destinations) <= 8)
+            for tour in site.tours:
+                # Тип тура допустим для направления: никакого пляжного отдыха в Исландии.
+                self.assertIn(tour.ttype[0], allowed[tour.dest.key], tour.title)
+                self.assertGreater(tour.price, 0)
+            for dest in site.destinations:
+                self.assertTrue(any(tour.dest is dest for tour in site.tours), dest.key)
 
     def test_forms_transmit_nothing(self) -> None:
         # Формы - только видимость: поля без name, формы без action и без POST,
@@ -337,7 +476,7 @@ class GeneratorTests(unittest.TestCase):
                     if block.get("@type") == "TouristTrip":
                         self.assertEqual(block["offers"]["@type"], "Offer")
                         self.assertIn("price", block["offers"])
-                        self.assertIn(block["offers"]["priceCurrency"], ("RUB", "EUR"))
+                        self.assertEqual(block["offers"]["priceCurrency"], "GBP")
                         trips += 1
             for kind in ("TravelAgency", "TouristTrip", "TouristDestination", "FAQPage"):
                 self.assertIn(kind, types, (seed, kind))
@@ -348,12 +487,17 @@ class GeneratorTests(unittest.TestCase):
             site = built(seed)
             page = next(d for n, (d, _) in site.items() if n.endswith(".html") and b"data-filter" in d)
             text = page.decode()
-            for control in ('data-control="q"', 'data-control="dest"',
-                            'data-control="type"', 'data-control="sort"'):
+            for control in ('data-control="q"', 'data-control="dest"', 'data-control="type"',
+                            'data-control="len"', 'data-control="sort"'):
                 self.assertIn(control, text)
             self.assertGreaterEqual(text.count("data-item"), 16)
-            for attribute in ("data-dest=", "data-type=", "data-price=", "data-title="):
+            for attribute in ("data-dest=", "data-type=", "data-price=", "data-nights=", "data-title="):
                 self.assertIn(attribute, text)
+            # Значения фильтров совпадают с данными карточек: фильтр не бывает пустым.
+            for role, attribute in (("dest", "data-dest"), ("type", "data-type")):
+                select = re.search(rf'<select id="f-{role}"[^>]*>(.*?)</select>', text, re.DOTALL).group(1)
+                options = set(re.findall(r'<option value="([^"]+)"', select))
+                self.assertEqual(options, set(re.findall(rf'{attribute}="([^"]+)"', text)), role)
 
     def test_settings_are_validated(self) -> None:
         for broken in (
@@ -376,12 +520,15 @@ class GeneratorTests(unittest.TestCase):
         # вывод без смены номера, дала бы после замены FRONT другой сайт под
         # тем же доменом. Изменили вывод намеренно - увеличьте номер и обновите
         # хеши. PNG и ICO не учитываются: их байты зависят от сборки zlib.
-        # Хеши совпали на Linux (glibc) и Windows (MSVC), Python 3.12.
+        # Номер 3 - новый облик сайта (подобранные палитры, слоистые иллюстрации,
+        # первый экран с поиском, английский по умолчанию): хеши сняты заново на
+        # Linux (glibc), Python 3.12. Все координаты и цвета округляются перед
+        # записью, поэтому вывод не зависит от последних знаков math.sin и pow.
         expected = {
-            "ru": "b75fbbf9aabd933f03c4a29bde4c47442bee13df82143e486d95bbf7f07207e9",
-            "en": "1b8b97cb49c91a93bef85512bfa4aa5788c6df653f398b006c9c93fb37e8934f",
+            "en": "008e02c92e0bd2cffb63483b9e98e7ff5f7bb70292c0a0fcca4e73f07e6adc51",
+            "ru": "caed39aa940e463a4399c71553bed322691afc9140bf904511eaf9fbe3a0c230",
         }
-        self.assertEqual(SITE.GENERATOR_REVISION, 2)
+        self.assertEqual(SITE.GENERATOR_REVISION, 3)
         for language, pinned in expected.items():
             site = built("00112233445566778899aabbccddeeff", language=language)
             digest = hashlib.sha256()
@@ -528,11 +675,33 @@ class InstallerTests(unittest.TestCase):
         values = self.read()
         self.assertEqual(values["front_xhttp_path"], "/kept")
         self.assertIs(values["front_site_enabled"], True)
-        self.assertEqual(values["front_site_language"], "ru")
+        # Пустой ответ на вопрос о языке - английский: он задан по умолчанию.
+        self.assertEqual(values["front_site_language"], "en")
         self.assertEqual(values["front_site_title"], "Малые формы")
         self.assertRegex(values["front_site_seed"], r"^[0-9a-f]{32}$")
         # Дата читается из YAML строкой, а не объектом даты.
         self.assertIsInstance(values["front_site_created"], str)
+        with mock.patch("builtins.print") as printed:
+            self.assertFalse(DEPLOY.enable_front_site(self.production))
+        self.assertIn("уже включён", printed.call_args[0][0])
+
+    def test_enabled_russian_site_can_be_switched_to_english(self) -> None:
+        self.write(front_enabled=True)
+        with self.answers("ru", ""), mock.patch("builtins.print"):
+            DEPLOY.enable_front_site(self.production)
+        before = self.read()
+        self.assertEqual(before["front_site_language"], "ru")
+        # Отказ ничего не меняет.
+        with self.answers("n"), mock.patch("builtins.print") as printed:
+            self.assertFalse(DEPLOY.enable_front_site(self.production))
+        self.assertIn("уже включён", printed.call_args[0][0])
+        self.assertEqual(self.read(), before)
+        # Согласие меняет только язык: зерно, название и день включения прежние,
+        # то есть сайт остаётся тем же, но на английском.
+        with self.answers(""), mock.patch("builtins.print"):
+            self.assertTrue(DEPLOY.enable_front_site(self.production))
+        after = self.read()
+        self.assertEqual(after, {**before, "front_site_language": "en"})
         with mock.patch("builtins.print") as printed:
             self.assertFalse(DEPLOY.enable_front_site(self.production))
         self.assertIn("уже включён", printed.call_args[0][0])
@@ -686,6 +855,9 @@ class WiringTests(unittest.TestCase):
         defaults = yaml.safe_load(FRONT_DEFAULTS.read_text(encoding="utf-8"))
         self.assertIs(defaults["front_site_enabled"], False)
         self.assertEqual(defaults["front_site_seed"], "")
+        # Язык по умолчанию - английский и в роли, и в установщике.
+        self.assertEqual(defaults["front_site_language"], "en")
+        self.assertEqual(DEPLOY.new_front_site()["front_site_language"], "en")
         # Домен сайта - домен CDN, когда сайт отдаётся через CDN, иначе домен
         # прямого подключения (поведение проверяет test_audit_bugfixes).
         self.assertIn("front_cdn_domain", defaults["front_site_domain"])
