@@ -36,6 +36,91 @@ front_vless_export_ledger_path: "{{ front_xray_state_dir }}/vless-exports.json"
 front_vless_user_command_path: /usr/local/sbin/vless-user
 front_vless_export_dir: /run/kalimera-vless-exports
 front_vless_initial_user_name: initial
+# Свои правки списка «напрямую» по устройствам (vless-user direct) и резервные
+# каскады устройств (vless-user auto): по ним подписка собирает профиль заново.
+front_vless_device_direct_path: "{{ front_xray_state_dir }}/vless-direct.json"
+front_vless_reserves_path: "{{ front_xray_state_dir }}/vless-reserves.json"
+
+# Подписка внутри туннеля: приложение (Happ) само получает нынешний профиль
+# устройства по ссылке https://<origin-домен>/<ключ> (vless-user subscription
+# ИМЯ), без повторного импорта JSON после каждой правки списка «напрямую».
+#
+# Это не прежняя HTTP-подписка (front_subscription_enabled ниже): та отдавала
+# файл с открытого сервера, была защищена только секретностью адреса и остаётся
+# запрещённой. В профиле лежит всё, что нужно для входа в каскад, поэтому здесь
+# файл подписки в интернет не выходит вовсе. nginx отдаёт его отдельным
+# сервером, который слушает только 127.0.0.1
+# (front_tunnel_subscription_listen_port). Попасть туда можно одним путём: Xray
+# FRONT заворачивает на этот порт запросы к своему origin-домену, которые
+# пришли ЧЕРЕЗ ТУННЕЛЬ, то есть от действующего пользователя VLESS. Открытый
+# сервер nginx (порт 443, он же origin для CDN) адреса подписки не знает и
+# отвечает на него страницей 404, как на любой несуществующий адрес; через
+# CDN-домен запрос приходит туда же. Замков, таким образом, два: действующий
+# профиль этого каскада и ключ ссылки (32 случайных байта, свой у каждого
+# устройства). CDN содержимого не видит: внутри туннеля запрос идёт по TLS до
+# nginx.
+#
+# Следствие: подписка обновляется только при включённом подключении к этому
+# каскаду. Запрос мимо туннеля получает 404 сайта, и приложение оставляет
+# прежние профили. Выключатель: front_tunnel_subscription_enabled: false -
+# правило Xray, сервер nginx и первое правило профиля исчезают, выданные ссылки
+# перестают отвечать.
+front_tunnel_subscription_enabled: true
+front_tunnel_subscription_active: >-
+  {{ (front_relay_enabled | default(false) | bool) and (front_tunnel_subscription_enabled | bool)
+     and (front_origin_domain | default('') | length > 0) }}
+front_tunnel_subscription_listen_port: 8444
+front_tunnel_subscription_dir: /run/kalimera-front-subscription
+front_tunnel_subscription_tokens_path: "{{ front_xray_state_dir }}/vless-subscriptions.json"
+front_tunnel_subscription_nginx_group: www-data
+front_tunnel_subscription_service_name: kalimera-front-subscription.service
+# Одноразовое открытие ссылки (vless-user subscription ИМЯ --open [ЧАСЫ]): на
+# устройстве ещё нет профиля, и через туннель ему подписку не получить. На
+# заданный срок (по умолчанию час, не больше суток) та же ссылка отвечает и с
+# открытого сервера - до первого скачивания. Закрывается она сама: по сроку
+# или через front_tunnel_subscription_open_grace_seconds после первого
+# скачивания (запас на повторный запрос приложения, только с того же адреса).
+# После этого адрес снова отвечает страницей 404, а приложение обновляет
+# подписку по нему же через туннель.
+#
+# Запросы проверяет привратник: nginx спрашивает его (auth_request) о каждом
+# запросе, systemd запускает его по соединению на 127.0.0.1. Он работает от
+# имени nginx, без сети; каталог подписок от него закрыт, заголовки клиента до
+# него не доходят, читает и пишет он только отметку о сроке. Открытый сервер
+# отдаёт файл из отдельного каталога, где лежат копии только открытых ссылок.
+# Через CDN первый профиль не забирается, только напрямую с FRONT: запрос не на
+# origin-домен или с заголовками, которые дописывает CDN или иной посредник
+# (X-Forwarded-*, Forwarded, Via, X-Real-IP, CDN-Loop и подобные), файла не
+# получает.
+front_tunnel_subscription_open_dir: /run/kalimera-front-subscription-open
+front_tunnel_subscription_open_grace_seconds: 180
+front_tunnel_subscription_open_max_hours: 24
+front_tunnel_subscription_gate_port: 8445
+front_tunnel_subscription_gate_user: www-data
+front_tunnel_subscription_gate_path: /usr/local/libexec/kalimera-front-subscription-gate
+front_tunnel_subscription_gate_unit: kalimera-front-subscription-gate
+# Уборка закрывшихся ссылок: привратник убрать копию профиля не может (права
+# записи в каталог у него нет), поэтому, пока есть открытые ссылки, таймер раз
+# в минуту запускает пересборку. Запускает и останавливает его vless-user.
+front_tunnel_subscription_sweep_unit: kalimera-front-subscription-sweep
+# Адреса FRONT для правила Xray по адресу. Обычно клиент присылает имя домена
+# (профиль определяет его по TLS), и срабатывает правило по имени; правило по
+# адресу - для клиента, который имени не определил. Берётся адрес, по которому
+# до FRONT ходит Ansible, если это открытый IPv4; иначе правила по адресу нет.
+front_tunnel_subscription_addresses: >-
+  {{ [ansible_host ~ '/32']
+     if ((ansible_host | default('') | string) is match('^[0-9]{1,3}([.][0-9]{1,3}){3}$')
+         and not ((ansible_host | string) is match('^(0|10|127)[.]|^169[.]254[.]|^192[.]168[.]|^172[.](1[6-9]|2[0-9]|3[01])[.]|^100[.](6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])[.]')))
+     else [] }}
+# Заголовки ответа подписки (параметры Happ). profile-title - название в
+# приложении, не длиннее 25 символов. profile-update-interval - через сколько
+# часов приложение обновляет подписку само (целое число часов). Запрос мимо
+# туннеля, когда подключение выключено, выглядит как заход на сайт FRONT и
+# получает 404; чем реже обновление, тем реже такие заходы. Сразу подписка
+# обновляется вручную в приложении.
+front_tunnel_subscription_headers:
+  profile-title: "Kalimera"
+  profile-update-interval: "1"
 
 # Закреплённые релизы Xray-core (XTLS/Xray-core) с проверенным checksum по
 # архитектуре - тот же паттерн, что entry_sing_box_packages в roles/sing_box.
@@ -315,9 +400,10 @@ front_xhttp_disguise_padding_key: mc_token
 # достаточно переопределить только эту переменную в group_vars/front.yml.
 front_client_domain: "{{ front_origin_domain }}"
 
-# Подписки не входят в модель FRONT. Клиентские данные будут выдаваться
-# отдельными защищёнными JSON-файлами в следующем пакете управления
-# пользователями.
+# Открытая HTTP-подписка (файл на открытом сервере nginx, защищённый только
+# секретностью адреса) в модель FRONT не входит и остаётся запрещённой: роль
+# отказывает при true. Профили выдаются защищёнными JSON-файлами (vless-user
+# export) и подпиской внутри туннеля (front_tunnel_subscription_* выше).
 front_subscription_enabled: false
 
 # Сайт в корне FRONT. Без него Nginx отвечает 404 на всё, кроме пути XHTTP:

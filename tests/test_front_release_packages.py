@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 import unittest
 from pathlib import Path
 
@@ -324,7 +325,23 @@ class FrontReleasePackagesTest(unittest.TestCase):
             encoding="utf-8"
         )
         self.assertIn("not (front_subscription_enabled", front_tasks)
-        self.assertNotIn("subscription", nginx.lower())
+        # Прежней открытой подписки нет. Каталог файлов подписки назван только
+        # в сервере, который слушает 127.0.0.1 (подписка внутри туннеля). Открытый
+        # сервер знает лишь каталог копий ссылок, открытых на время владельцем, и
+        # отдаёт файл оттуда только с разрешения привратника
+        # (tests/test_vless_subscription.py).
+        public, _sep, inner = nginx.partition("# Подписка (front_tunnel_subscription_* в defaults роли). Этот сервер")
+        self.assertTrue(inner)
+        self.assertNotIn("{{ front_tunnel_subscription_dir }}", public)
+        self.assertEqual(inner.count("root {{ front_tunnel_subscription_dir }};"), 1)
+        self.assertEqual(re.findall(r"^\s*listen\s+(\S+)", inner, flags=re.M), ["127.0.0.1:{{"])
+        opened = public[public.index("location @kalimera_subscription_open {"):]
+        opened = opened[:opened.index("\n    }\n")]
+        self.assertIn("root {{ front_tunnel_subscription_open_dir }};", opened)
+        self.assertIn("auth_request /_kalimera_subscription_gate;", opened)
+        # Без включённой подписки внутри туннеля открытый сервер о ней не знает вовсе.
+        before = public[:public.index("{% if front_tunnel_subscription_active")]
+        self.assertNotIn("subscription", before.lower())
         self.assertIn("reality_fallback_direct_client_enabled: false", entry)
 
     def test_ru_zone_updater_can_only_write_the_public_rule_set_directory(self) -> None:

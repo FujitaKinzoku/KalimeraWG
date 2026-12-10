@@ -516,7 +516,14 @@ class FrontReplacementTests(unittest.TestCase):
     def test_pair_is_read_through_become_and_not_through_the_passwordless_command(self) -> None:
         # Закрытая часть пары не должна быть доступна сеансу без пароля sudo.
         backup = (ROOT / "roles" / "front" / "templates" / "vless-user.py.j2").read_text(encoding="utf-8")
-        self.assertIn('print(json.dumps({"schema": 1, "users": users}, ensure_ascii=False))', backup)
+        # Реестр и число выданных ссылок подписки. Сами ключи ссылок, свои списки
+        # устройств и резервные каскады этой командой не выдаются.
+        block = backup[backup.index('if args.command == "backup":'):backup.index('if args.command == "export":')]
+        self.assertIn('print(json.dumps({"schema": 1, "users": users,', block)
+        self.assertIn('"subscriptions": len(names & set(load_tokens()))}, ensure_ascii=False))', block)
+        self.assertEqual(block.count("print("), 1)
+        for secret in ("load_device_direct", "load_stored_reserves", '"tokens"'):
+            self.assertNotIn(secret, block)
         self.assertNotIn("vless-decryption", backup)
 
 

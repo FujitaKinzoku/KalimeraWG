@@ -6,6 +6,13 @@
     "cdn": {{ front_cdn_domain | to_json }}
   },
   "encryption": {{ (front_vless_encryption if front_vless_encryption_enabled | default(false) | bool else 'none') | to_json }},
+{# Подписка (front_tunnel_subscription_* в defaults/main.yml): домен ссылки - origin-домен
+   FRONT, на него выдан сертификат. vless-user ставит в профиль первое правило:
+   запросы к этому домену идут через этот FRONT. #}
+  "subscription": {
+    "enabled": {{ (front_tunnel_subscription_active | default(false) | bool) | to_json }},
+    "domain": {{ front_origin_domain | default('') | to_json }}
+  },
   "dns": {
     "queryStrategy": "UseIP",
     "servers": [

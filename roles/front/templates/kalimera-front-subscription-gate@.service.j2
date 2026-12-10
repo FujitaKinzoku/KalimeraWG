@@ -1,0 +1,35 @@
+[Unit]
+Description=KalimeraWG: привратник одноразовых ссылок подписки FRONT (запрос)
+CollectMode=inactive-or-failed
+
+[Service]
+Type=simple
+ExecStart={{ front_tunnel_subscription_gate_path }}
+StandardInput=socket
+StandardOutput=socket
+StandardError=null
+# Тот же пользователь, что у nginx: в отметке о скачивании привратник пишет
+# только время и адрес первого запроса.
+User={{ front_tunnel_subscription_gate_user }}
+Group={{ front_tunnel_subscription_nginx_group }}
+TimeoutStartSec=10
+RuntimeMaxSec=10
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+PrivateNetwork=true
+ProtectHome=true
+ProtectSystem=strict
+ProtectClock=true
+ProtectControlGroups=true
+ProtectKernelModules=true
+ProtectKernelTunables=true
+RestrictAddressFamilies=AF_UNIX
+RestrictRealtime=true
+SystemCallArchitectures=native
+ReadWritePaths=-{{ front_tunnel_subscription_open_dir }}
+# Каталог подписок всех устройств привратнику не нужен и от него закрыт: ему
+# остаются отметки о сроке и копии ссылок, открытых сейчас.
+InaccessiblePaths=-{{ front_tunnel_subscription_dir }}
+CapabilityBoundingSet=
+AmbientCapabilities=
