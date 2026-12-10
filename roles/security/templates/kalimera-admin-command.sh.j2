@@ -122,11 +122,15 @@ case "$command_name" in
             direct_allowed=1
         elif [[ $# -eq 2 && $1 == show && $2 =~ ^[a-z][a-z-]{0,19}$ ]]; then
             direct_allowed=1
-        elif [[ $# -ge 2 && ( $1 == add || $1 == del || $1 == apply || $1 == remove ) ]]; then
+        elif [[ $# -ge 2 && ( $1 == add || $1 == del || $1 == apply || $1 == remove || $1 == exclude || $1 == restore ) ]]; then
             direct_allowed=1
             direct_server=0
             direct_count=0
-            if [[ $1 == add || $1 == del ]]; then
+            # exclude и restore - только домены: в entry-domain они не переносятся.
+            if [[ $1 == exclude || $1 == restore ]]; then
+                direct_server=1
+            fi
+            if [[ $1 == add || $1 == del || $1 == exclude || $1 == restore ]]; then
                 direct_pattern='^[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$'
                 direct_limit=200
             else
@@ -156,7 +160,7 @@ case "$command_name" in
             [[ -x "$executable" ]] || { echo 'Команда client-direct не установлена на этом сервере.' >&2; exit 127; }
             exec "$executable" "$@"
         fi
-        echo 'Разрешено: client-direct list, show ГРУППА, add|del ДОМЕН... [--server], apply|remove ГРУППА...|all [--server], push' >&2
+        echo 'Разрешено: client-direct list, show ГРУППА, add|del ДОМЕН... [--server], exclude|restore ДОМЕН..., apply|remove ГРУППА...|all [--server], push' >&2
         exit 2
         ;;
     vless-user)
@@ -167,7 +171,7 @@ case "$command_name" in
         # «vless-user -- client-direct-receive» не должна зависеть от версии.
         for argument in "$@"; do
             if [[ "$argument" == client-direct-receive ]]; then
-                echo 'Разрешено: vless-user list, create, export, auto, delete' >&2
+                echo 'Разрешено: vless-user list, create, export, auto, subscription, direct, delete' >&2
                 exit 2
             fi
         done

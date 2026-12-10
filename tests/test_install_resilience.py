@@ -276,7 +276,12 @@ class InstallResilienceTests(unittest.TestCase):
         self.assertIn("{unit: certbot.service, template: runtime-dependency.conf.j2}", runtime_tasks)
 
         self.assertIn("front_subscription_enabled", front_tasks)
-        self.assertNotIn("subscription", front_nginx.lower())
+        # Открытый сервер nginx о подписке не знает: всё о ней стоит ниже, в
+        # сервере на 127.0.0.1 (подписка внутри туннеля).
+        self.assertNotIn(
+            "subscription",
+            front_nginx.partition("{% if front_tunnel_subscription_active")[0].lower(),
+        )
         self.assertIn('"front_subscription_enabled": False', installer)
         self.assertIn('"front_cdn_state": front_cdn_state', installer)
         self.assertIn('"front_backend_enabled": front_enabled', installer)

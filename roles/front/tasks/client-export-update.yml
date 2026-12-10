@@ -94,6 +94,28 @@
                          '\1.' ~ front_vless_encryption_appearance ~ '.') }}
   no_log: true
 
+# Подписка внутри туннеля состоит из трёх частей: правило Xray, первое правило
+# профиля и сервер nginx на 127.0.0.1. Эта точечная задача nginx не трогает.
+# На FRONT, где полный deploy этого выпуска ещё не проходил, сервера nginx нет:
+# правило Xray заворачивало бы запросы туннеля к своему домену на порт, который
+# никто не слушает, а vless-user выдавал бы ссылки, которые не отвечают. Поэтому
+# здесь подписка включается только там, где сервер уже установлен.
+- name: Проверка сервера подписки в установленной конфигурации Nginx
+  ansible.builtin.command:
+    argv:
+      - /usr/bin/grep
+      - -Fq
+      - "listen 127.0.0.1:{{ front_tunnel_subscription_listen_port | int }} ssl"
+      - "{{ front_nginx_site_path }}"
+  register: front_client_export_subscription_server
+  changed_when: false
+  failed_when: front_client_export_subscription_server.rc not in [0, 1, 2]
+
+- name: Подписка внутри туннеля только при установленном сервере Nginx
+  ansible.builtin.set_fact:
+    front_tunnel_subscription_active: >-
+      {{ (front_tunnel_subscription_active | bool) and front_client_export_subscription_server.rc == 0 }}
+
 - name: Установка серверной конфигурации VLESS Encryption
   ansible.builtin.template:
     src: xray-config.json.j2

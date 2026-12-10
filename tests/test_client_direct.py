@@ -69,6 +69,7 @@ case "$(basename "$0")" in
         revision="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["revision"])' "$state/ssh-stdin.json")"
         printf 'ok\\t%s\\tchanged\\n' "$revision"
         [[ ! -e "$state/ssh-stale" ]] || printf 'stale\\tphone\\texport\\nnever\\ttablet\\n'
+        [[ ! -e "$state/ssh-subscriptions" ]] || printf 'subscriptions\\t2\\n'
         ;;
     entry-domain)
         # entry-domain sync запечатывает пакет и снимает пометку, как настоящий;
@@ -121,7 +122,7 @@ class Case(unittest.TestCase):
         ns.update(
             DATA_FILE=data, TRACKERS_FILE=trackers, POLICY_DIR=self.policy,
             CUSTOM_FILE=self.policy / "client-direct", GROUPS_FILE=self.policy / "client-direct.groups",
-            SERVER_FILE=self.policy / "client-direct.server",
+            SERVER_FILE=self.policy / "client-direct.server", EXCLUDE_FILE=self.policy / "client-direct.exclude",
             REFUSAL_FILES=(self.root / "missing-state.json", self.refusals),
             ENTRY_DOMAIN=str(self.bin / "entry-domain"), SECRETCTL=str(self.bin / "kalimera-secretctl"),
             SEAL_PENDING=self.root / "seal-pending", STATE_DIR=self.root / "state",
@@ -345,6 +346,228 @@ class ExceptionTests(Case):
         document = self.document()
         raw = json.loads(self.ns["document_bytes"](document))
         self.assertEqual(front.manager()["clean_client_direct"](raw), document)
+
+
+class ExcludeTests(Case):
+    """client-direct exclude: домен идёт через каскад у всех устройств.
+
+    Раньше убрать один домен из готовой группы было нельзя: владелец правил
+    выпущенный JSON вручную. Приложение при этом не делится между путями:
+    исключение его домена уводит на каскад все его домены.
+    """
+
+    def names(self, document: dict) -> set:
+        return {entry["name"] for entries in document["groups"].values() for entry in entries}
+
+    def test_single_domain_leaves_every_group(self) -> None:
+        self.assertIn("nalog.ru", self.names(self.document()))
+        code, out, err = self.run_main("exclude", "Nalog.RU.")
+        self.assertEqual(code, 0, err)
+        self.assertIn("nalog.ru оставлен на каскаде", out)
+        self.assertNotIn("уходят все домены приложений", out)
+        self.assertEqual((self.policy / "client-direct.exclude").read_text(encoding="utf-8"), "nalog.ru\n")
+        document = self.document()
+        self.assertNotIn("nalog.ru", self.names(document))
+        self.assertIn("gov.ru", self.names(document))
+        # Над ним нет домена группы: в исключения профиля он не идёт.
+        self.assertNotIn("nalog.ru", document["except"])
+        self.assertEqual(self.call_lines("kalimera-secretctl"), ["kalimera-secretctl seal"])
+        pushed = json.loads((self.root / "ssh-stdin.json").read_text(encoding="utf-8"))
+        self.assertEqual(pushed["revision"], document["revision"])
+        code, out, _err = self.run_main("list")
+        self.assertIn("exclude\tnalog.ru", out)
+        # Повтор ничего не меняет и пакет заново не запечатывает.
+        code, out, _err = self.run_main("exclude", "nalog.ru")
+        self.assertIn("nalog.ru уже оставлен на каскаде.", out)
+        self.assertEqual(len(self.call_lines("kalimera-secretctl")), 1)
+
+    def test_name_under_a_group_domain_becomes_a_profile_exception(self) -> None:
+        code, _out, err = self.run_main("exclude", "lk.nalog.ru", "x.y.gov.ru")
+        self.assertEqual(code, 0, err)
+        document = self.document()
+        self.assertEqual(document["except"], ["lk.nalog.ru", "x.y.gov.ru"])
+        self.assertIn("nalog.ru", self.names(document))
+        # Доменам списка se-domain место там же.
+        self.write_policy(se_domain=["music.yandex.ru"])
+        self.assertEqual(self.document()["except"], ["lk.nalog.ru", "music.yandex.ru", "x.y.gov.ru"])
+
+    def test_app_domain_takes_the_whole_app_to_the_cascade(self) -> None:
+        apps = self.ns["read_apps"](DATA)
+        self.assertTrue(set(apps["vk"]) <= self.names(self.document()))
+        code, out, err = self.run_main("exclude", "okcdn.ru")
+        self.assertEqual(code, 0, err)
+        self.assertIn("на каскад уходят все домены приложений: vk", out)
+        document = self.document()
+        self.assertEqual(set(apps["vk"]) & self.names(document), set())
+        # Другие приложения и группы не тронуты.
+        self.assertIn("yandex.ru", self.names(document))
+        self.assertIn("gosuslugi.ru", self.names(document))
+        # Имя ниже домена приложения - исключение внутри него: приложение остаётся.
+        self.run_main("restore", "okcdn.ru")
+        code, out, _err = self.run_main("exclude", "music.yandex.ru")
+        self.assertNotIn("уходят все домены приложений", out)
+        document = self.document()
+        self.assertIn("yandex.ru", self.names(document))
+        self.assertIn("music.yandex.ru", document["except"])
+
+    def test_restore_returns_the_domain(self) -> None:
+        before = self.document()
+        self.run_main("exclude", "nalog.ru")
+        code, out, err = self.run_main("restore", "nalog.ru", "absent.example.org")
+        self.assertEqual(code, 0, err)
+        self.assertIn("nalog.ru: исключение убрано, действуют группы.", out)
+        self.assertIn("absent.example.org не был исключён.", out)
+        self.assertEqual(self.document(), before)
+        self.assertEqual((self.policy / "client-direct.exclude").read_text(encoding="utf-8"), "")
+
+    def test_one_name_holds_one_decision(self) -> None:
+        self.run_main("add", "example.ru")
+        code, out, _err = self.run_main("exclude", "example.ru")
+        self.assertIn("example.ru убран из своих доменов client-direct.", out)
+        self.assertEqual((self.policy / "client-direct").read_text(encoding="utf-8"), "")
+        self.assertEqual(self.policy_list("client-direct.exclude"), ["example.ru"])
+        code, out, _err = self.run_main("add", "example.ru")
+        self.assertIn("example.ru: исключение (client-direct exclude) убрано.", out)
+        self.assertEqual(self.policy_list("client-direct.exclude"), [])
+        self.assertEqual(self.policy_list("client-direct"), ["example.ru"])
+
+    def test_own_domain_under_an_excluded_one_stays_direct(self) -> None:
+        self.run_main("exclude", "example.ru")
+        self.run_main("add", "pay.example.ru")
+        document = self.document()
+        self.assertEqual([entry["name"] for entry in document["groups"]["custom"]], ["pay.example.ru"])
+        self.assertNotIn("example.ru", document["except"])
+
+    def test_last_decision_about_an_app_wins(self) -> None:
+        # Раньше оба решения хранились: при exclude vk.com и add api.vk.com
+        # напрямую у всех устройств шёл один api.vk.com, остальной VK - через каскад.
+        apps = self.ns["read_apps"](DATA)
+        self.run_main("exclude", "vk.com")
+        code, out, err = self.run_main("add", "api.vk.com")
+        self.assertEqual(code, 0, err)
+        self.assertIn("Сняты исключения, которые уводили на каскад приложения этих доменов (vk): vk.com.", out)
+        self.assertEqual(self.policy_list("client-direct.exclude"), [])
+        self.assertTrue(set(apps["vk"]) <= {entry["name"] for entry in self.document()["groups"]["custom"]})
+        code, out, _err = self.run_main("exclude", "ok.ru")
+        self.assertIn("Сняты свои домены этих приложений: api.vk.com.", out)
+        self.assertEqual(self.policy_list("client-direct"), [])
+        self.assertEqual(set(apps["vk"]) & self.names(self.document()), set())
+        # Исключение внутри приложения (ниже его домена) добавлением не снимается.
+        self.run_main("restore", "ok.ru")
+        self.run_main("exclude", "music.yandex.ru")
+        code, out, _err = self.run_main("add", "yandex.ru")
+        self.assertNotIn("Сняты исключения", out)
+        self.assertIn("music.yandex.ru", self.document()["except"])
+
+    def test_contradictory_stored_decisions_never_split_an_app(self) -> None:
+        # Командами такое состояние не получить, но оно возможно после смены
+        # состава приложения в выпуске: приложение целиком уходит на каскад.
+        (self.policy / "client-direct").write_text("api.vk.com\nexample.ru\n", encoding="utf-8")
+        (self.policy / "client-direct.exclude").write_text("vk.com\n", encoding="utf-8")
+        document = self.document()
+        self.assertEqual([entry["name"] for entry in document["groups"]["custom"]], ["example.ru"])
+        self.assertEqual(set(self.ns["read_apps"](DATA)["vk"]) & self.names(document), set())
+
+    def test_app_exclusion_keeps_the_shared_address_checks(self) -> None:
+        # proxy-trackers.txt: все проверки адреса должны показывать один и тот же
+        # адрес. Группы ip-check и telemetry общие: приложение за собой не идут.
+        before = self.document()
+        shared = {group: [entry["name"] for entry in before["groups"][group]] for group in ("ip-check", "telemetry")}
+        yandex = [name for names in shared.values() for name in names if name.endswith(".yandex.net")]
+        self.assertTrue(yandex, "в общих группах нет имён под yandex.net")
+        code, out, err = self.run_main("exclude", "kinopoisk.ru")
+        self.assertEqual(code, 0, err)
+        self.assertIn("на каскад уходят все домены приложений: yandex", out)
+        document = self.document()
+        self.assertNotIn("yandex.net", self.names(document) - set(sum(shared.values(), [])))
+        for group, names in shared.items():
+            self.assertEqual([entry["name"] for entry in document["groups"][group]], names, group)
+        self.assertNotIn("yandex.ru", {entry["name"] for entry in document["groups"]["heavy"]})
+        # Имя, исключённое явно, убирает и общие записи под собой.
+        self.run_main("exclude", "yandex.net")
+        document = self.document()
+        left = [entry["name"] for group in shared for entry in document["groups"][group]]
+        self.assertFalse([name for name in left if name.endswith(".yandex.net")])
+
+    def test_names_held_by_the_server_are_passed_for_device_edits(self) -> None:
+        # se-domain и исключения вне доменов групп: FRONT оставит их на каскаде и
+        # под своим доменом устройства, стоящим выше.
+        self.write_policy(se_domain=["music.yandex.ru", "x.example.org"])
+        self.run_main("exclude", "nalog.ru", "y.example.org")
+        document = self.document()
+        self.assertEqual(document["except"], ["music.yandex.ru"])
+        self.assertEqual(document["held"], ["nalog.ru", "x.example.org", "y.example.org"])
+        expected = hashlib.sha256(json.dumps(
+            {"groups": document["groups"], "default": document["default"], "except": document["except"]},
+            ensure_ascii=True, sort_keys=True, separators=(",", ":")).encode("ascii")).hexdigest()
+        self.assertEqual(document["revision"], expected, "список имён на каскаде не входит в контрольную сумму")
+        sys.path.insert(0, str(Path(__file__).parent))
+        import test_vless_client_direct as front  # noqa: PLC0415
+
+        raw = json.loads(self.ns["document_bytes"](document))
+        self.assertEqual(front.manager()["clean_client_direct"](raw), document)
+
+    def test_remove_with_server_unmirrors_a_domain_excluded_later(self) -> None:
+        # Раньше домен, попавший в entry-domain до исключения, оставался там навсегда.
+        self.run_main("apply", "heavy", "--server")
+        self.assertIn("rutube.ru", self.policy_list("entry-domain"))
+        self.run_main("exclude", "rutube.ru")
+        code, _out, err = self.run_main("remove", "heavy", "--server")
+        self.assertEqual(code, 0, err)
+        self.assertNotIn("rutube.ru", self.policy_list("entry-domain"))
+        self.assertNotIn("rutube.ru", self.policy_list("client-direct.server"))
+        # apply с --server исключённый домен в entry-domain не возвращает.
+        self.run_main("apply", "heavy", "--server")
+        self.assertNotIn("rutube.ru", self.policy_list("entry-domain"))
+
+    def test_excluded_names_leave_the_resolver_zones(self) -> None:
+        self.assertIn("nalog.ru", self.ns["resolver_names"]())
+        self.run_main("exclude", "nalog.ru")
+        self.assertNotIn("nalog.ru", self.ns["resolver_names"]())
+
+    def test_wrong_domains_change_nothing(self) -> None:
+        for arguments in (("exclude", "exa mple.ru"), ("exclude", "ok.example.ru", "bad..ru"),
+                          ("restore", "exa mple.ru")):
+            with self.subTest(arguments=arguments):
+                code, _out, err = self.run_main(*arguments)
+                self.assertEqual(code, 2)
+                self.assertIn("ни один домен не изменён", err)
+        self.assertFalse((self.policy / "client-direct.exclude").exists())
+        self.assertEqual(self.call_lines("ssh"), [])
+
+
+class AppsDocumentTests(Case):
+    """Список приложений идёт на FRONT: свои правки устройств не делят приложение."""
+
+    def test_document_carries_whole_apps_outside_the_revision(self) -> None:
+        document = self.document()
+        apps = self.ns["read_apps"](DATA)
+        self.assertEqual(document["apps"], {name: sorted(set(members)) for name, members in sorted(apps.items())})
+        expected = hashlib.sha256(json.dumps({"groups": document["groups"], "default": document["default"]},
+                                             ensure_ascii=True, sort_keys=True,
+                                             separators=(",", ":")).encode("ascii")).hexdigest()
+        # FRONT прежнего выпуска считает сумму без приложений и список принимает.
+        self.assertEqual(document["revision"], expected)
+
+    def test_front_of_this_release_accepts_and_keeps_the_apps(self) -> None:
+        sys.path.insert(0, str(Path(__file__).parent))
+        import test_vless_client_direct as front  # noqa: PLC0415
+
+        self.run_main("exclude", "lk.nalog.ru")
+        document = self.document()
+        raw = json.loads(self.ns["document_bytes"](document))
+        cleaned = front.manager()["clean_client_direct"](raw)
+        self.assertEqual(cleaned, document)
+        self.assertIn("vk", cleaned["apps"])
+
+    def test_front_reports_the_devices_with_a_subscription(self) -> None:
+        (self.root / "ssh-subscriptions").write_text("", encoding="utf-8")
+        code, out, _err = self.run_main("push")
+        self.assertEqual(code, 0)
+        self.assertIn("Устройств с подпиской: 2", out)
+        state = json.loads((self.root / "state" / "state.json").read_text(encoding="utf-8"))
+        self.assertEqual(state["subscriptions"], 2)
+        self.assertEqual(self.ns["parse_receipt"]("ok\tabc\tunchanged\nsubscriptions\tx\n")["subscriptions"], 0)
 
 
 class ChangeTests(Case):
@@ -623,7 +846,8 @@ class GatewayTests(unittest.TestCase):
         for arguments in (
             (), ("list",), ("push",), ("show", "gov"), ("add", "example.ru"), ("del", "Example.RU", "a.example.org"),
             ("add", "example.ru", "--server"), ("add", "--server", "example.ru"), ("apply", "banks", "heavy"),
-            ("apply", "all"), ("remove", "ip-check", "--server"),
+            ("apply", "all"), ("remove", "ip-check", "--server"), ("exclude", "example.ru"),
+            ("exclude", "Example.RU", "a.example.org"), ("restore", "example.ru"),
         ):
             with self.subTest(arguments=arguments):
                 result = self.run_gateway(*arguments)
@@ -635,6 +859,9 @@ class GatewayTests(unittest.TestCase):
             ("add", "exa mple.ru"), ("add", "example.ru;id"), ("add", "../etc"), ("apply", "Banks"),
             ("apply", "banks", "--force"), ("remove",), ("add", ".example.ru"), ("del", "example.ru."),
             ("add", "x" * 300), ("apply", "a" * 21), ("--help",), ("tick",), ("receipt",),
+            # exclude и restore - только домены: в entry-domain они не переносятся.
+            ("exclude",), ("exclude", "example.ru", "--server"), ("restore", "--server", "example.ru"),
+            ("exclude", "example.ru;id"), ("restore", "../etc"),
         ):
             with self.subTest(arguments=arguments):
                 result = self.run_gateway(*arguments)

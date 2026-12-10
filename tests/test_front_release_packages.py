@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 import unittest
 from pathlib import Path
 
@@ -324,7 +325,13 @@ class FrontReleasePackagesTest(unittest.TestCase):
             encoding="utf-8"
         )
         self.assertIn("not (front_subscription_enabled", front_tasks)
-        self.assertNotIn("subscription", nginx.lower())
+        # Открытой подписки нет: всё, что в конфигурации nginx относится к
+        # подписке, стоит после открытого сервера, в сервере, который слушает
+        # только 127.0.0.1 (подписка внутри туннеля, tests/test_vless_subscription.py).
+        public, _sep, inner = nginx.partition("{% if front_tunnel_subscription_active")
+        self.assertNotIn("subscription", public.lower())
+        self.assertEqual(re.findall(r"^\s*listen\s+(\S+)", inner, flags=re.M),
+                         ["127.0.0.1:{{"])
         self.assertIn("reality_fallback_direct_client_enabled: false", entry)
 
     def test_ru_zone_updater_can_only_write_the_public_rule_set_directory(self) -> None:

@@ -75,6 +75,29 @@
       - >-
         front_xhttp_client_headers | dict2items | map(attribute='value') | map('string')
         | select('search', '[\r\n]') | list | length == 0
+      # Подписка внутри туннеля: сервер nginx только на 127.0.0.1, каталог
+      # файлов - свой в /run (vless-user удаляет в нём лишние файлы), заголовки
+      # ответа подставляются в конфигурацию nginx как есть.
+      - front_tunnel_subscription_listen_port | int > 1023
+      - front_tunnel_subscription_listen_port | int < 65536
+      - front_tunnel_subscription_listen_port | int != front_xhttp_listen_port | int
+      - front_tunnel_subscription_dir is match('^/run/kalimera-[a-z0-9-]+$')
+      - front_tunnel_subscription_dir != front_vless_export_dir
+      - front_tunnel_subscription_nginx_group is match('^[a-z_][a-z0-9_-]{0,31}$')
+      - front_tunnel_subscription_headers is mapping
+      - >-
+        front_tunnel_subscription_headers | dict2items
+        | rejectattr('key', 'match', '^[A-Za-z][A-Za-z0-9-]{0,62}$') | list | length == 0
+      - >-
+        front_tunnel_subscription_headers | dict2items | map(attribute='value') | map('string')
+        | reject('match', '^[ !#%-Z^-~]{0,200}$') | list | length == 0
+      # Знак $ в шаблоне выше совпадает и перед завершающим переводом строки
+      # (значение из блочного скаляра YAML): перевод строки проверяется отдельно.
+      - >-
+        (front_tunnel_subscription_headers | dict2items | map(attribute='key') | map('string') | list
+         + front_tunnel_subscription_headers | dict2items | map(attribute='value') | map('string') | list)
+        | select('search', '[\r\n]') | list | length == 0
+      - (front_tunnel_subscription_headers['profile-title'] | default('') | string | length) <= 25
     fail_msg: >-
       Аплинк XHTTP должен идти в заголовках (header) или cookie, а не в теле
       GET-запроса: Yandex Cloud CDN отвечает 413 на любой GET с телом. Ключ -
@@ -87,7 +110,11 @@
       меньше числа заголовков пакета плюс два, размером от 8k. Вид VLESS
       Encryption - native, xorpub или random. Заголовки клиента
       (front_xhttp_client_headers) - словарь «имя: значение» без переводов
-      строки.
+      строки. Подписка внутри туннеля: порт front_tunnel_subscription_listen_port
+      от 1024 и не порт Xray, каталог вида /run/kalimera-..., заголовки
+      (front_tunnel_subscription_headers) - латиница без кавычек, знака $,
+      квадратных скобок и обратной косой черты, profile-title не длиннее 25
+      символов.
   when: front_relay_enabled | default(false) | bool
 
 # До шести попыток с паузой: единственный сбой DNS или медленное рукопожатие с
@@ -664,10 +691,86 @@
     - front_client_direct_receive is not skipped
     - front_client_direct_receive.rc | default(1) == 0
 
+# Подписка внутри туннеля (front_tunnel_subscription_* в defaults роли). Файлы
+# подписок лежат в /run и называются ключами ссылок: их собирает vless-user при
+# каждом изменении, а после перезагрузки - служба ниже. Сборка здесь нужна,
+# чтобы устройства получили профиль с новыми параметрами сразу после deploy, и
+# чтобы сбой (нет группы nginx, испорченный файл) остановил deploy, а не
+# остался незамеченным. При выключенной подписке та же команда удаляет файлы.
+- name: "Сборка: файлы подписок внутри туннеля"
+  ansible.builtin.command:
+    argv: ["{{ front_vless_user_command_path }}", subscription-refresh]
+  changed_when: false
+  when: front_relay_enabled | default(false) | bool
+
+# Перечитывание модулей здесь же, а не обработчиком: общий сброс обработчиков
+# перезапустил бы Xray раньше проверки его конфигурации ниже.
+- name: "Установка: служба сборки файлов подписок после перезагрузки"
+  ansible.builtin.template:
+    src: kalimera-front-subscription.service.j2
+    dest: "/etc/systemd/system/{{ front_tunnel_subscription_service_name }}"
+    owner: root
+    group: root
+    mode: "0644"
+  when: front_tunnel_subscription_active | bool
+
+- name: "Включение: служба сборки файлов подписок после перезагрузки"
+  ansible.builtin.systemd_service:
+    name: "{{ front_tunnel_subscription_service_name }}"
+    enabled: true
+    daemon_reload: true
+  when: front_tunnel_subscription_active | bool
+
+- name: "Отключение: служба сборки файлов подписок"
+  ansible.builtin.systemd_service:
+    name: "{{ front_tunnel_subscription_service_name }}"
+    enabled: false
+    state: stopped
+  failed_when: false
+  when: not (front_tunnel_subscription_active | bool)
+
+# Пути проверяются и здесь: при выключенном FRONT общая проверка роли не
+# выполняется, и ошибочное значение в inventory не должно удалить чужое.
+- name: "Удаление: служба и файлы подписок при отключении"
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: absent
+  loop:
+    - "/etc/systemd/system/{{ front_tunnel_subscription_service_name }}"
+    - "{{ front_tunnel_subscription_dir }}"
+  notify: Перезагрузить модули systemd для Xray-core FRONT
+  when:
+    - not (front_tunnel_subscription_active | bool)
+    - >-
+      item is match('^/run/kalimera-[a-z0-9-]+$')
+      or item is match('^/etc/systemd/system/kalimera-[a-z0-9-]+[.]service$')
+
 - name: "Проверка конфигурации Xray-core перед применением"
   ansible.builtin.command:
     argv: ["{{ front_xray_binary_path }}", run, -test, -c, "{{ front_xray_config_path }}"]
   changed_when: false
+  when: front_relay_enabled | default(false) | bool
+
+# Перезапуск Xray - обработчик задачи синхронизации выше, и срабатывает он в
+# конце роли. Если прошлый deploy записал новую конфигурацию и остановился до
+# этого места, повторный запуск синхронизацию уже не меняет, обработчик не
+# вызывается, и Xray остаётся со старой конфигурацией в памяти: правило
+# подписки (и любое другое изменение) не действует, хотя файлы уже новые.
+# Поэтому здесь сравниваются время записи конфигурации и время запуска службы.
+- name: "Проверка: Xray-core запущен с нынешней конфигурацией"
+  ansible.builtin.shell:
+    cmd: |
+      set -Eeuo pipefail
+      started="$({{ front_systemctl_path | quote }} show --timestamp=unix --property=ActiveEnterTimestamp --value {{ front_xray_service_name | quote }})"
+      started="${started#@}"
+      # Служба не запущена или время не названо: её запустит задача ниже.
+      [[ "$started" =~ ^[0-9]+$ && "$started" -gt 0 ]] || exit 0
+      [[ "$(stat -c %Y {{ front_xray_config_path | quote }})" -le "$started" ]] || echo stale
+  args:
+    executable: /bin/bash
+  register: front_xray_config_age
+  changed_when: "'stale' in front_xray_config_age.stdout"
+  notify: Перезапустить Xray-core FRONT
   when: front_relay_enabled | default(false) | bool
 
 - name: "Установка: systemd-юнит Xray-core FRONT"
