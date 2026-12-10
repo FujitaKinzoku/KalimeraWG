@@ -531,7 +531,8 @@ if mode == "strip":
 elif mode == "drop-last" and chunks:
     del chunks[max(chunks)]
 elif mode == "truncate-last" and chunks:
-    chunks[max(chunks)] = chunks[max(chunks)][:-10]
+    cut = int(os.environ.get("FAKE_CURL_TRUNCATE", "10"))
+    chunks[max(chunks)] = chunks[max(chunks)][:-cut]
 # splithttp/hub.go: куски <ключ>-0, <ключ>-1, ... склеиваются до первого
 # отсутствующего и декодируются как base64 RawURLEncoding.
 joined, index = "", 0
@@ -558,6 +559,7 @@ class HealthProbeTests(unittest.TestCase):
         settings: dict,
         mode: str = "honest",
         domain: str = "edge.example.invalid",
+        truncate: int = 10,
     ) -> tuple[int, list[str]]:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -583,6 +585,7 @@ class HealthProbeTests(unittest.TestCase):
                     "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
                     "FAKE_CURL_LOG": str(log),
                     "FAKE_CURL_MODE": mode,
+                    "FAKE_CURL_TRUNCATE": str(truncate),
                 },
                 capture_output=True,
                 text=True,
@@ -678,12 +681,37 @@ class HealthProbeTests(unittest.TestCase):
 
     def test_probe_fails_when_a_later_header_chunk_is_lost(self) -> None:
         # Первый кусок декодируется сам по себе, поэтому испорченный символ в
-        # начале пропустил бы такую потерю.
-        for mode in ("drop-last", "truncate-last"):
-            with self.subTest(mode=mode):
-                status, configs = self.run_probe(client_settings(), mode=mode)
+        # начале пропустил бы такую потерю. Целый пакет без последнего куска
+        # получает 200, и потерю выдаёт только второй запрос: пакет с
+        # испорченным последним символом обязан был получить 400.
+        settings = client_settings()
+        _, chunk_high = range_bounds(effective(settings["xhttp"])["uplinkChunkSize"])
+        self.assertNotEqual(chunk_high % 4, 1, "первый кусок обязан декодироваться")
+        status, configs = self.run_probe(settings, mode="drop-last")
+        self.assertNotEqual(status, 0)
+        self.assertEqual(len(configs), 2)
+
+    def test_probe_fails_when_the_last_header_chunk_is_truncated(self) -> None:
+        # Обрезка на любое число символов ломает пробу, но двумя путями. Если
+        # остаток ещё декодируется, целый пакет получает 200, и обрезку выдаёт
+        # второй запрос: испорченный последний символ срезан, ответ 200 вместо
+        # 400. Если остаток не декодируется (длина base64 даёт остаток 1 при
+        # делении на 4), Xray отвечает 400 уже на целый пакет, и второй запрос
+        # не отправляется. Четыре обрезки подряд покрывают оба пути при любой
+        # длине пробы.
+        settings = client_settings()
+        active = effective(settings["xhttp"])
+        _, max_bytes = range_bounds(active["scMaxEachPostBytes"])
+        encoded = math.ceil((max_bytes + PROBE_EXTRA_BYTES) * 4 / 3)
+        requests = set()
+        for cut in (1, 2, 3, 4, 10):
+            with self.subTest(cut=cut):
+                status, configs = self.run_probe(settings, mode="truncate-last", truncate=cut)
                 self.assertNotEqual(status, 0)
-                self.assertEqual(len(configs), 2)
+                expected = 1 if (encoded - cut) % 4 == 1 else 2
+                self.assertEqual(len(configs), expected)
+                requests.add(expected)
+        self.assertEqual(requests, {1, 2})
 
 
 if __name__ == "__main__":
