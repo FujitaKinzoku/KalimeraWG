@@ -25,7 +25,11 @@
     "uplinkDataKey": {{ front_xhttp_uplink_data_key | to_json }},
     "uplinkChunkSize": {{ front_xhttp_uplink_chunk_size | to_json }},
     "scMaxEachPostBytes": {{ front_xhttp_uplink_max_each_post_bytes | to_json }},
-    "scMinPostsIntervalMs": {{ front_xhttp_uplink_min_posts_interval_ms | to_json }}{% endif %}{% if front_xhttp_disguise_enabled | default(false) | bool %},
+    "scMinPostsIntervalMs": {{ front_xhttp_uplink_min_posts_interval_ms | to_json }}{% endif %}{% if front_xhttp_client_headers | default({}) %},
+{# Заголовки браузера под отпечаток TLS профиля (front_xhttp_client_headers в
+   defaults/main.yml). С явным User-Agent Xray-core свои заголовки Chrome не
+   добавляет. Referer дописывает vless-user: он зависит от домена профиля. #}
+    "headers": {{ front_xhttp_client_headers | to_json }}{% endif %}{% if front_xhttp_disguise_enabled | default(false) | bool %},
     "extra": {
       "path": {{ front_xhttp_path | to_json }},
       "sessionIDKey": {{ front_xhttp_disguise_session_cookie | to_json }},
@@ -34,6 +38,9 @@
       "sessionIDTable": {{ front_xhttp_disguise_session_table | to_json }},
       "sessionKey": {{ front_xhttp_disguise_session_cookie | to_json }},
       "sessionPlacement": "cookie",
+{% if front_xhttp_client_headers | default({}) %}
+      "headers": {{ front_xhttp_client_headers | to_json }},
+{% endif %}
       "uplinkDataKey": {{ front_xhttp_uplink_data_key | to_json }},
 {% if front_xhttp_mode == 'packet-up' %}
       "uplinkHTTPMethod": "GET",
