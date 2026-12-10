@@ -352,6 +352,10 @@ BALANCE_EXPIRY_NOTE_DAYS = 14
 # TICK_TIMEOUT), и нужно не меньше 4 свободных обращений к API.
 BALANCE_TICK_BUDGET = 60
 BALANCE_CALLS = 4
+# Сколько секунд действует отметка о том, с какого уровня продолжить перевод
+# сессии, когда прошлой проверке не хватило обращений к API. Проверки идут раз в
+# полминуты; отметка старше - уже о другой неисправности.
+MOVE_RESUME_SECONDS = 600
 # Всё, что делает шаг баланса, кончается к 105-й секунде проверки: запас 15 с до
 # TICK_TIMEOUT на запись файлов. Обращение к API начинается, только если успеет
 # до этого срока (API_TIMEOUT, с паузой после 429 - и она), иначе обновление
@@ -1265,12 +1269,16 @@ class ProbeError(Exception):
         self.why = why
 
 
+class ProbeClosed(Exception):
+    """Прокси закрыл соединение. Чей это сбой, решает этап проверки (probe_session)."""
+
+
 def _read_exact(sock: socket.socket, size: int) -> bytes:
     data = b""
     while len(data) < size:
         chunk = sock.recv(size - len(data))
         if not chunk:
-            raise ProbeError("node", "прокси закрыл соединение")
+            raise ProbeClosed()
         data += chunk
     return data
 
@@ -1303,6 +1311,14 @@ def probe_session(login: dict, host: str = PROBE_HOST, timeout: float = 8.0) -> 
         sock = socket.create_connection((login["server"], int(login["port"])), timeout=timeout)
     except OSError as error:
         return {"ok": False, "kind": "gateway", "why": f"шлюз SOAX недоступен: {type(error).__name__}"}
+    # Этап проверки. Сбой относится к узлу сессии (node), только когда вход уже
+    # принят. До этого шлюз либо не ответил (gateway: соединение TCP установлено,
+    # а дальше тишина - перегруженный шлюз или замирание на пути к нему), либо
+    # закрыл соединение в ответ на имя и пароль (auth: так шлюзы отвечают и на
+    # неверный пароль вместо байта отказа). Раньше всё это называлось node, то
+    # есть «вход принят»: замерший шлюз расширял сессию уровень за уровнем, а
+    # неверный пароль прежнего входа считался проверенным.
+    stage = "gateway"
     try:
         sock.settimeout(timeout)
         try:
@@ -1315,8 +1331,10 @@ def probe_session(login: dict, host: str = PROBE_HOST, timeout: float = 8.0) -> 
                 if _read_exact(sock, 2) != b"\x05\x02":
                     raise ProbeError("auth", "шлюз SOAX не принял вход по имени и паролю")
                 sock.sendall(b"\x01" + bytes([len(username)]) + username + bytes([len(password)]) + password)
+                stage = "auth"
                 if _read_exact(sock, 2)[1] != 0:
                     raise ProbeError("auth", "SOAX не принял имя сессии или пароль пакета")
+            stage = "node"
             target = host.encode("idna")
             sock.sendall(b"\x05\x01\x00\x03" + bytes([len(target)]) + target + (443).to_bytes(2, "big"))
             head = _read_exact(sock, 4)
@@ -1341,8 +1359,20 @@ def probe_session(login: dict, host: str = PROBE_HOST, timeout: float = 8.0) -> 
                     answer += chunk
         except ProbeError:
             raise
+        except ProbeClosed:
+            if stage == "node":
+                raise ProbeError("node", "прокси закрыл соединение") from None
+            if stage == "auth":
+                raise ProbeError(
+                    "auth", "шлюз SOAX закрыл соединение в ответ на имя сессии и пароль пакета"
+                ) from None
+            raise ProbeError("gateway", "шлюз SOAX закрыл соединение до входа") from None
         except (OSError, ssl.SSLError, ValueError) as error:
-            raise ProbeError("node", f"через узел сессии проверка не прошла: {type(error).__name__}") from None
+            if stage == "node":
+                raise ProbeError(
+                    "node", f"через узел сессии проверка не прошла: {type(error).__name__}"
+                ) from None
+            raise ProbeError("gateway", f"шлюз SOAX не ответил на вход: {type(error).__name__}") from None
     except ProbeError as error:
         return {"ok": False, "kind": error.kind, "why": error.why}
     finally:
@@ -1397,6 +1427,9 @@ def empty_state() -> dict:
         # С какого уровня продолжить создание сессии, если прошлой проверке не
         # хватило обращений к API.
         "create_next": 0,
+        # С какого уровня продолжить перевод сессии на другой уровень, если прошлой
+        # проверке не хватило обращений к API: {"start", "index", "at"}.
+        "move_next": None,
         # Уровень, который программа сама последний раз успешно записала у SOAX.
         "applied": None,
         # Настройки изменились: следующая проверка переводит сессию на новый
@@ -1565,21 +1598,39 @@ def move_to_level(
     нет» (502, 503, 400 о месте). Остальные ошибки - нет связи, ключ, частота
     обращений, сбой SOAX - прерывают перебор: уровень тут ни при чём. 404 -
     сессии больше нет, она создаётся заново на нужном уровне.
+
+    Если обращений к API за проверку не хватило, перебор продолжается в следующей
+    с того же уровня (move_next), как при создании сессии (create_next). Раньше он
+    начинался заново: при длинной цепочке, где SOAX отказывает на каждом уровне,
+    до последних уровней перебор не доходил никогда и тратил весь запас
+    обращений в каждой проверке.
     """
-    for index in range(start, len(chain)):
+    begin = start
+    saved = state.get("move_next")
+    if (
+        isinstance(saved, dict) and saved.get("start") == start
+        and isinstance(saved.get("index"), int) and start < saved["index"] < len(chain)
+        and 0 <= now - int(saved.get("at") or 0) <= MOVE_RESUME_SECONDS
+    ):
+        begin = saved["index"]
+    for index in range(begin, len(chain)):
         body = {"ruleset": level_ruleset(cfg, chain[index], clear=True), **(extra or {})}
         try:
             answer = api.update_session(str(session["id"]), body)
         except ApiBudgetError:
+            state["move_next"] = {"start": start, "index": index, "at": now}
             raise
         except ApiError as error:
+            state["move_next"] = None
             if error.status == 404:
                 raise SessionGone(index) from None
             if not is_no_node(error):
                 raise
             continue
+        state["move_next"] = None
         applied(state, index, now)
         return answer, index
+    state["move_next"] = None
     raise NoNodeAnywhere()
 
 
@@ -1632,9 +1683,20 @@ def check_package(cfg: Config, api: SoaxApi, state: dict, now: int) -> str:
     каждые полминуты.
     """
     cached = state.get("package") if isinstance(state.get("package"), dict) else {}
-    if cached.get("at") is None or now - int(cached["at"]) >= cfg.package_check_interval:
+    # Отметка из будущего (часы перевели назад) ответ не продлевает.
+    if cached.get("at") is None or not 0 <= now - int(cached["at"]) < cfg.package_check_interval:
         info = api.package(cfg.package_id)
         left = info.get("traffic_left")
+        # У пакета без ограничения трафика (так установщик создаёт пакет по Enter)
+        # остаток ничего не значит: SOAX может отдавать для него и ноль. «Трафик
+        # кончился» - только у пакета с ограничением, иначе сессию такого пакета
+        # программа не чинила бы никогда.
+        limit = info.get("traffic_limit")
+        unlimited = "traffic_limit" in info and not (
+            isinstance(limit, (int, float)) and not isinstance(limit, bool) and limit > 0
+        )
+        if unlimited:
+            left = None
         cached = {
             "at": now,
             "status": normal(info.get("status")),
@@ -1768,12 +1830,26 @@ def maintain(
     state["health"] = {"ok": not reasons, "reasons": reasons}
     last = state.get("last_action") or {}
     last_at = int(last.get("at") or 0)
+    # Часы перевели назад (синхронизация времени после загрузки): действие «из
+    # будущего» считается давним. Иначе до тех пор, пока часы его не догонят,
+    # программа «ждала бы результата прошлого действия» и ничего не чинила.
+    if last_at > now:
+        last_at = 0
+    if int(state.get("exhausted_rotate_at") or 0) > now:
+        state["exhausted_rotate_at"] = None
 
     if not reasons:
         state["rotated_level"] = None
         state["exhausted"] = False
         state["exhausted_rotate_at"] = None
         state["blocked"] = None
+        # Прокси снова исправен, значит, sing-box в сессию входит: неудачная своя
+        # проверка входа или шлюза времён неисправности устарела. Без этого
+        # soax-auto status показывал «шлюз SOAX недоступен» до следующего deploy.
+        # Запись проверки при deploy остаётся: о ней решает выбор входа.
+        login = state.get("login") if isinstance(state.get("login"), dict) else None
+        if login and login.get("source") == "check" and login.get("ok") is False:
+            state["login"] = None
         save_last_good(cfg, state, chain, now)
         return maybe_upgrade(cfg, api, chain, state, session, now)
 
@@ -1821,10 +1897,7 @@ def maintain(
             record(state, "broaden", f"{reason}; на уровне {level + 1} узла нет", now, index)
         return session
     if state.get("rotated_level") != level:
-        state["rotated_level"] = level
-        if level + 1 >= len(chain):
-            state["exhausted_rotate_at"] = now
-        return rotate(cfg, api, state, session, reason, now, level)
+        return rotate_as_step(cfg, api, state, session, reason, now, level, level + 1 >= len(chain))
     if level + 1 < len(chain):
         session, index = move_to_level(cfg, api, state, session, chain, level + 1, now)
         set_level(cfg, state, index, chain, now)
@@ -1835,13 +1908,41 @@ def maintain(
     state["exhausted"] = True
     since = int(state.get("exhausted_rotate_at") or 0)
     if now - since >= cfg.rotate_cooldown:
-        state["exhausted_rotate_at"] = now
-        return rotate(cfg, api, state, session, f"все уровни перепробованы: {reason}", now, level)
+        return rotate_as_step(
+            cfg, api, state, session, f"все уровни перепробованы: {reason}", now, level, True, mark_level=False
+        )
     state["note"] = (
         "все уровни перепробованы; следующий новый адрес через "
         f"{format_age(cfg.rotate_cooldown - (now - since))}"
     )
     return session
+
+
+def rotate_as_step(
+    cfg: Config, api: SoaxApi, state: dict, session: dict, reason: str, now: int, level: int,
+    widest: bool, mark_level: bool = True,
+) -> dict:
+    """Новый адрес как шаг починки: отметки о нём остаются, только если шаг состоялся.
+
+    Отметки (на этом уровне адрес уже меняли; когда меняли на самом широком)
+    ставятся до обращения к API, а rotate() при сбое связи, ключа, частоты
+    обращений и при сбое SOAX поднимает исключение: шагом это не считается.
+    Раньше отметки при этом оставались, и следующая проверка расширяла сессию,
+    хотя нового адреса у SOAX так и не попросили, а на самом широком уровне
+    неудавшееся обращение отсчитывало срок до следующего.
+    """
+    before = (state.get("rotated_level"), state.get("exhausted_rotate_at"))
+    if mark_level:
+        state["rotated_level"] = level
+    if widest:
+        state["exhausted_rotate_at"] = now
+    try:
+        return rotate(cfg, api, state, session, reason, now, level)
+    except SessionGone:
+        raise
+    except ApiError:
+        state["rotated_level"], state["exhausted_rotate_at"] = before
+        raise
 
 
 def rotate(cfg: Config, api: SoaxApi, state: dict, session: dict, reason: str, now: int, level: int | None) -> dict:  # noqa: ARG001
@@ -1879,15 +1980,21 @@ def maybe_upgrade(cfg: Config, api: SoaxApi, chain: list[dict], state: dict, ses
         return session
     held = format_age(now - int(state.get("level_since") or now))
     reason = f"{held} исправной работы на уровне {level + 1}"
+    # Отметка о попытке возврата остаётся, только если SOAX ответил по существу.
+    # Сбой связи или SOAX попыткой не считается: иначе один ответ 5xx откладывал
+    # бы следующую попытку на весь срок upgrade_after.
+    previous_upgrade = state.get("upgrade")
     state["upgrade"] = {"from": level, "at": now}
     try:
         answer = api.update_session(str(session["id"]), {"ruleset": level_ruleset(cfg, chain[0], clear=True)})
     except ApiBudgetError:
+        state["upgrade"] = previous_upgrade
         raise
     except ApiError as error:
         if error.status == 404:
             raise SessionGone(level) from None
         if not is_no_node(error):
+            state["upgrade"] = previous_upgrade
             raise
         state["last_error"] = {"at": now, "text": str(error)}
         record(state, "upgrade", reason, now, 0, ok=False)
@@ -2982,6 +3089,7 @@ def run_cycle(
         state.update({
             "chain_id": identity, "level": None, "level_since": None, "rotated_level": None,
             "exhausted": False, "exhausted_rotate_at": None, "upgrade": None, "create_next": 0,
+            "move_next": None,
             "pending_fix": bool(state.get("pending_fix")) or (bool(previous) and previous != identity),
         })
     state["levels"] = len(chain)

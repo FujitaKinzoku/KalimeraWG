@@ -47,13 +47,22 @@ if [[ "$proxy_scope" == all ]] && systemctl is-active --quiet {{ sing_box_servic
     proxy_dns=true
 fi
 
+# У зоны одна строка server=. Раньше при работающем прокси их было две: российский
+# DoH через прокси и Unbound. dnsmasq выбирал между ними сам, обычно в пользу
+# более быстрого Unbound, и имя .ru получало ответ не от российского DoH: трафик
+# шёл через прокси, а место по ответу DNS не совпадало. Для ru-domain вторую
+# строку убрали раньше (ru-domain sync); зоны .ru и .рф записывает эта программа,
+# и здесь она оставалась. Пока прокси работает, зона идёт только в российский
+# DoH; когда он не отвечает, имя не разрешается, пока сторож не переведёт зону
+# на Unbound - там её разрешает российский DoT с ENTRY (awg-ru-dns-sync).
 {
     echo '# Сформировано awg-dns-policy. Явные правила EXIT имеют приоритет.'
     for zone in ru xn--p1ai; do
         if [[ "$proxy_dns" == true ]]; then
             echo "server=/$zone/127.0.0.1#$proxy_port"
+        else
+            echo "server=/$zone/127.0.0.1#$default_port"
         fi
-        echo "server=/$zone/127.0.0.1#$default_port"
     done
 } >"$temporary"
 

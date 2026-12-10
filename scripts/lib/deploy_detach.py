@@ -186,7 +186,11 @@ def deploy_running(environment: dict[str, str] | None = None) -> str:
         except OSError:
             continue
         try:
-            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            # Общий замок: проба только спрашивает, занят ли замок. С исключительным
+            # она сама на мгновение его занимала, и настоящий запуск (резервная
+            # копия по таймеру, еженедельное обслуживание), попавший в это
+            # мгновение, получал отказ «kalimera-deploy уже выполняется».
+            fcntl.flock(descriptor, fcntl.LOCK_SH | fcntl.LOCK_NB)
         except OSError:
             holder = lock_holder(descriptor)
             return "другой kalimera-deploy" if holder == "deploy" else holder_activity(holder)
@@ -835,7 +839,16 @@ class DeploySession:
             return
         self.protected = True
         handlers = [(signal.SIGTERM, _interrupt)]
-        if hasattr(signal, "SIGHUP"):
+        # Ctrl+\ - то же прерывание, что Ctrl+C. Шаги идут в своём сеансе и сигнала
+        # терминала не получают: без обработчика он убивал только установщик, а
+        # ansible-playbook продолжал менять серверы при свободном замке, и
+        # следующий kalimera-deploy запускал рядом второй.
+        if hasattr(signal, "SIGQUIT"):
+            handlers.append((signal.SIGQUIT, _interrupt))
+        # Запуск под nohup: SIGHUP уже игнорируется, вывод идёт в файл, и терять
+        # нечего. Свой обработчик перенёс бы вывод из файла владельца в журнал
+        # в /run на середине deploy.
+        if hasattr(signal, "SIGHUP") and signal.getsignal(signal.SIGHUP) is not signal.SIG_IGN:
             handlers.insert(0, (signal.SIGHUP, self._hangup))
         if ALARM is not None and hasattr(signal, "setitimer"):
             handlers.append((ALARM, self._stalled))
@@ -1022,11 +1035,21 @@ class DeploySession:
                 signal.signal(signal.SIGHUP, signal.SIG_IGN)
         if reason and self._stalled_terminal is None:
             # Терминал жив, но не принимал вывод: когда оживёт, ему - одна строка.
+            # Установщик остаётся его передним заданием, и Ctrl+C там прервал бы
+            # deploy посреди шага, хотя строка зовёт смотреть ход через --attach.
+            # Клавиши прерывания с этого терминала больше не действуют; остановить
+            # deploy можно сигналом SIGTERM. Курсор, скрытый экраном хода, возвращается.
+            for name in ("SIGINT", "SIGQUIT", "SIGTSTP"):
+                number = getattr(signal, name, None)
+                if number is not None:
+                    with contextlib.suppress(OSError, ValueError, TypeError):
+                        signal.signal(number, signal.SIG_IGN)
             with contextlib.suppress(OSError):
                 self._stalled_terminal = os.dup(1)
                 self._stall_note = (
-                    f"\r\n{MARK}Deploy продолжился без терминала: {reason} (завис SSH или "
-                    "вывод остановлен клавишами Ctrl+S). Ход и итог: kalimera-deploy --attach\r\n"
+                    f"\033[?25h\r\n{MARK}Deploy продолжился без терминала: {reason} (завис SSH или "
+                    "вывод остановлен клавишами Ctrl+S). Этот терминал занят до конца deploy; "
+                    "ход и итог - в новом сеансе: kalimera-deploy --attach\r\n"
                 ).encode("utf-8")
         log = self.current_log()
         if log is None:

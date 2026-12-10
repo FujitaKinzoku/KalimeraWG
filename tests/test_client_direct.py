@@ -419,7 +419,9 @@ class ChangeTests(Case):
         code, out, err = self.run_main("remove", "banks", "gov", "--server")
         self.assertEqual(code, 0, err)
         self.assertEqual(self.call_lines("entry-domain"), [])
-        self.assertIn("остаются: sberbank.ru", out)
+        # sberbank.ru входит и в группы, которые остались в выборе (приложение
+        # целиком), поэтому команда его не трогает вовсе.
+        self.assertIn("entry-domain не меняется.", out)
         self.assertEqual(self.policy_list("entry-domain"), ["sberbank.ru", "new.example.ru"])
         code, out, err = self.run_main("del", "new.example.ru", "sberbank.ru", "--server")
         self.assertEqual(code, 0, err)

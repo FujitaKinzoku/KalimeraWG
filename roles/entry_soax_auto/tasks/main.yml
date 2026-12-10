@@ -179,8 +179,14 @@
       - entry_soax_auto_upgrade_after | int >= 0
       - entry_soax_auto_settle_seconds | int >= 0
       - entry_soax_auto_watch_failures | int >= 1
+      # Сторож считает неудачные проверки не дальше своего порога: значение выше
+      # него не наступило бы никогда, и автонастройка молча ничего не чинила бы.
+      - entry_soax_auto_watch_failures | int <= entry_ru_proxy_fail_threshold | default(6) | int
       - entry_soax_auto_rotate_cooldown | int >= 0
       - entry_soax_auto_max_api_calls | int >= 3
+      # Обновление баланса требует четырёх обращений сверх поиска сессии: при
+      # меньшем запасе баланс не обновлялся бы никогда.
+      - (entry_soax_auto_max_api_calls | int >= 5) or not (entry_soax_auto_balance_enabled | default(true) | bool)
       - entry_soax_auto_analytics_interval | int >= 60
       - entry_soax_auto_api_base is match('^https://')
       - entry_soax_auto_state_dir is match('^/run/[a-z0-9-]+$')
@@ -434,10 +440,12 @@
 
 # Первая проверка сразу: она создаёт сессию у SOAX или приводит её правила к
 # настройкам. Ошибка SOAX deploy не останавливает - её показывает следующая
-# задача и soax-auto status.
+# задача и soax-auto status. Команда run, а не tick: tick при занятом замке
+# выходит сразу, и если в этот момент шла проверка по таймеру, начатая ещё с
+# прежними настройками, выбор входа ниже делался по её итогу.
 - name: Первая проверка сессии SOAX
   ansible.builtin.command:
-    argv: ["{{ entry_soax_auto_script_path }}", tick]
+    argv: ["{{ entry_soax_auto_script_path }}", run]
   changed_when: false
   failed_when: false
   when: entry_soax_auto_active | bool

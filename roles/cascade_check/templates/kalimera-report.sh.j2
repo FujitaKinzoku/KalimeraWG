@@ -173,6 +173,21 @@ check_soax_balance() {
     esac
 }
 
+# Сессия SOAX: есть ли она, принят ли ключ API, нашёлся ли узел, не ограничен ли
+# пакет (soax-auto status --report, те же поля через US). Раньше строка никем
+# не читалась: «API не принял ключ» или «нет узла ни на одном уровне» были видны
+# только в soax-auto status. Нет ответа - строки нет: это не неисправность каскада.
+check_soax_session() {
+    local line status='' label='' value='' hint=''
+    [[ -n "$soax_balance" && -x "$soax_balance" ]] || return 0
+    line="$("$soax_balance" status --report 2>/dev/null || true)"
+    IFS=$'\x1f' read -r status label value hint <<<"$line" || true
+    case "$status" in
+        WARN) add WARN "$label" "$value" "$hint" ;;
+        OK|INFO) add OK "$label" "$value" "$hint" ;;
+    esac
+}
+
 # Обход отказов SOAX: сколько сайтов идёт напрямую с ENTRY, потому что SOAX им
 # отказывает (ru-proxy refused). Строку собирает программа (report, поля через
 # US). Остановленная служба, предохранитель, заполненный или несохранённый
@@ -629,6 +644,7 @@ main() {
             check_ru_proxy
             check_proxy_refusals
             check_soax_balance
+            check_soax_session
             check_dns
             # Холодный резерв: туннель отдыхающего пути открывается на время
             # проверок ниже. Команда ждёт его ответа; если путь не отвечает,

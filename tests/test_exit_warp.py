@@ -756,10 +756,11 @@ class DecisionTests(WarpCase):
         self.assertEqual(self.server.own_rules(), STICKY + PERMANENT + SWITCH)
         self.assertEqual(self.events()[-1]["reason"], "туннель снова исправен")
         # Короткий перебой: сообщения нет, при возврате соединения не обрываются;
-        # оставшиеся напрямую переводятся на WARP через 15 минут.
+        # оставшиеся напрямую живут на прямом выходе до своего конца
+        # (direct_linger_seconds по умолчанию 0: перевод на WARP не назначается).
         self.assertEqual(self.server.notices, [])
         self.assertEqual(self.server.cuts, [WARP_MARK])
-        self.assertEqual(state["linger_at"], left + 90 + 900)
+        self.assertIsNone(state["linger_at"])
 
     def test_slow_check_resets_the_credit_and_one_slow_address_does_not(self) -> None:
         now = self.bring_up()
@@ -1792,6 +1793,9 @@ class ScreenTests(WarpCase):
             self.assertLessEqual(len(line), 96, line)
 
     def test_status_while_direct_explains_the_return_and_the_connections(self) -> None:
+        # Строка о переводе прямых соединений есть, только когда перевод включён.
+        self.document["direct_linger_seconds"] = 900
+        self.cfg = warp.Config(self.document)
         now = self.bring_up()
         self.server.warp_delay = SLOW
         state = self.ticks(now + 10, 2, step=10)
@@ -3367,6 +3371,13 @@ class HoldTests(WarpCase):
 class StickyPathTests(WarpCase):
     """Соединение остаётся на пути, которым вышло: переключение меняет путь только новых соединений."""
 
+    def setUp(self) -> None:
+        super().setUp()
+        # Перевод прямых соединений на WARP после возврата по умолчанию выключен
+        # (direct_linger_seconds: 0); здесь проверяется он сам, с прежним сроком.
+        self.document["direct_linger_seconds"] = 900
+        self.cfg = warp.Config(self.document)
+
     def test_marks_rules_are_exactly_these_and_are_restored(self) -> None:
         self.bring_up()
         self.assertEqual(self.server.firewall[("mangle", "PREROUTING")], [
@@ -4158,7 +4169,9 @@ class RoleTests(unittest.TestCase):
 
     def test_first_check_and_missing_module_do_not_fail_the_deploy(self) -> None:
         tasks = {task["name"]: task for task in yaml.safe_load(self.TASKS)}
-        self.assertIs(tasks["Первая проверка сторожа WARP"]["failed_when"], False)
+        # Отказ WARP deploy не останавливает. Останавливает только код 2: сторож не
+        # прочитал собственные настройки и не выполнит ни одной команды.
+        self.assertEqual(tasks["Первая проверка сторожа WARP"]["failed_when"], "exit_warp_first_tick.rc == 2")
         self.assertIs(tasks["Загрузка модуля wireguard"]["failed_when"], False)
         packages = tasks["Установка инструментов WireGuard и conntrack для выхода через WARP"]["ansible.builtin.apt"]
         self.assertEqual(packages["name"], ["wireguard-tools", "conntrack"])

@@ -670,6 +670,18 @@
     mode: "0750"
   when: awg_node_role == 'entry'
 
+# Домены, которые профили VLESS отправляют напрямую с телефона, разрешает
+# российский DoT: сборщик зон берёт их у команды client-direct, а роль entry_dns
+# собирала зоны до её установки.
+- name: "Российские зоны DNS: домены «напрямую с телефона»"
+  ansible.builtin.command:
+    argv: [/usr/local/sbin/awg-ru-dns-sync]
+  register: operations_client_direct_zones
+  changed_when: "'применены' in operations_client_direct_zones.stdout"
+  when:
+    - awg_node_role == 'entry'
+    - entry_dns_ru_dot_active | default(false) | bool
+
 - name: "Установка модулей systemd передачи списка client-direct на FRONT"
   ansible.builtin.template:
     src: "{{ item }}.j2"

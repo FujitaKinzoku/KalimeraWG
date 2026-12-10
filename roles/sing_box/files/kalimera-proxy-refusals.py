@@ -279,6 +279,9 @@ LOCK_NAME = "state.lock"
 # Сохранённый список больше этого не читается: испорченный файл не должен
 # занимать память службы, которую запускает sing-box перед стартом.
 MAX_LIST_BYTES = 1024 * 1024
+# Наибольшее число записей списка, при котором его файл заведомо меньше
+# MAX_LIST_BYTES (запись - около 420 байт).
+MAX_ENTRIES_LIMIT = 2000
 MAX_RESPONSE_BYTES = 32 * 1024 * 1024
 API_TIMEOUT_SECONDS = 4.0
 # Поток журнала без строк дольше этого переоткрывается.
@@ -309,6 +312,12 @@ BREAKER_SECONDS = 3600
 # Повторные проверки записей и проверки списка proxy-domain: не больше в час.
 RECHECKS_PER_HOUR = 20
 LIST_CHECKS_PER_HOUR = 20
+# Сколько проверок имён списка ставится в очередь за один проход и сколько их
+# может ждать одновременно. Очередь у службы общая: отказ SOAX клиенту ждёт
+# своей проверки позади уже поставленных. Весь часовой запас за один проход -
+# это шесть десятков проверок впереди: отказ ждал больше минуты, а со входом
+# клиентов - дольше, чем его помнят (SILENT_WINDOW), и терялся.
+LIST_CHECKS_PER_TICK = 2
 LIST_RECHECK_SECONDS = 7 * 86400
 OK_RETRY_SECONDS = 3600
 OK_STREAK_TO_REMOVE = 2
@@ -478,7 +487,11 @@ class Config:
         self.never_learn = tuple(sorted({clean_host(item) for item in document.get("never_learn") or []} - {""}))
         self.recheck_seconds = max(3600, int(document.get("recheck_hours", 24)) * 3600)
         self.idle_seconds = max(DAY, int(document.get("idle_days", 30)) * DAY)
-        self.max_entries = max(1, int(document.get("max_entries", 500)))
+        # Не больше MAX_ENTRIES_LIMIT: запись занимает около 420 байт, а список
+        # читается, только пока он не больше MAX_LIST_BYTES. Со значением выше
+        # файл перерастал предел, читался как пустой, и следующее изменение
+        # записывало поверх него список из одной записи.
+        self.max_entries = max(1, min(MAX_ENTRIES_LIMIT, int(document.get("max_entries", 500))))
         self.learn_limit = max(1, int(document.get("learn_limit", 10)))
         self.control_host = clean_host(document.get("control_host") or "checker.soax.com")
         if not self.control_host:
@@ -1884,6 +1897,15 @@ class ProbeRun:
                         self.use("live")
                         self.note("Отдельный вход SOAX не принят: проверка продолжается входом клиентов, по одной.")
                     kind_of = lambda _index: "live"  # noqa: E731 - дальше только вход клиентов
+                    if self.stopped:
+                        # Проверка уже остановлена (прокси выключили или сторож
+                        # видит сбои), и очередь никто не разбирает: имя, вернувшееся
+                        # в неё, осталось бы без результата, а цикл не закончился бы
+                        # никогда. Оно получает тот же итог, что и остальные.
+                        if self.results[index] is None or not keep_on_stop:
+                            self.results[index] = unknown_result(
+                                self.hosts[index], self.port, "stopped", self.stopped)
+                        continue
                     pending.appendleft(index)
                     continue
                 result["reason"] = "login"
@@ -2787,7 +2809,10 @@ class Detector:
         # Файл читается заново: команды probe --sites и check тоже записывают в него
         # проверенные сайты.
         self.checks = read_checks(self.cfg)
+        waiting = sum(1 for key in self.pending if key[0] == "list")
         for name in self.proxy_domain_names():
+            if waiting >= LIST_CHECKS_PER_TICK:
+                break
             if now - float(self.checks.get(name) or 0) < LIST_RECHECK_SECONDS:
                 continue
             if protected(self.cfg, document, name, "suffix") or document_covers(document, name) is not None:
@@ -2797,6 +2822,7 @@ class Detector:
                 continue
             if not self.budget(self.list_times, LIST_CHECKS_PER_HOUR, now):
                 break
+            waiting += 1
             self.pending.add(key)
             self.submit_group(key, [name, "www." + name], 443, control=True, kind="rules")
 
@@ -2951,6 +2977,11 @@ def command_run(cfg: Config, stop: threading.Event | None = None, detector: Dete
     last_status = last_house = last_poll = 0.0
     while not stop.is_set():
         now = detector.clock()
+        # Часы перевели назад (синхронизация времени после загрузки): отметки «из
+        # будущего» сбрасываются. Иначе до тех пор, пока часы их не догонят, служба
+        # не опрашивала бы sing-box, не вела список и не обновляла состояние.
+        if last_poll > now or last_house > now or last_status > now:
+            last_status = last_house = last_poll = 0.0
         poll = now - last_poll >= poll_seconds
         if poll:
             last_poll = now
@@ -3030,7 +3061,12 @@ def overview(cfg: Config, now: int, state: str | None = None) -> dict:
     stream_down = fresh and not stream.get("connected") and now - stream_since > STREAM_GRACE_SECONDS
     log_problem = singbox_log_problem(cfg) if state == "active" else ""
     level, phrase, action = "OK", "служба работает", ""
-    if state != "active":
+    if state == "active" and cfg.manual_off_flag.exists():
+        # RU-прокси выключен командой ru-proxy off: sing-box остановлен нарочно,
+        # потока его журнала нет, и это не неисправность. Раньше статус в этом
+        # состоянии советовал перезапустить службу и повторить deploy.
+        level, phrase = "OK", "RU-прокси выключен вручную: обход отказов ждёт его включения"
+    elif state != "active":
         level, phrase = "WARN", f"служба не работает ({state}): отказы SOAX не обходятся"
         action = f"sudo systemctl restart {cfg.service}; если не помогло - kalimera-deploy --resume"
     elif not fresh:

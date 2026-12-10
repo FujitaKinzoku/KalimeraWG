@@ -162,10 +162,15 @@ case "$command_name" in
     vless-user)
         # client-direct-receive принимает список «напрямую» с ENTRY по отдельному
         # ключу (роль cascade_check); через шлюз его не вызывают.
-        if [[ "${1:-}" == client-direct-receive ]]; then
-            echo 'Разрешено: vless-user list, create, export, auto, delete' >&2
-            exit 2
-        fi
+        # Проверяется каждый аргумент, а не только первый: разбор аргументов в
+        # Python 3.13 иначе обходится с «--» перед командой, и форма
+        # «vless-user -- client-direct-receive» не должна зависеть от версии.
+        for argument in "$@"; do
+            if [[ "$argument" == client-direct-receive ]]; then
+                echo 'Разрешено: vless-user list, create, export, auto, delete' >&2
+                exit 2
+            fi
+        done
         executable=/usr/local/sbin/vless-user
         [[ -x "$executable" ]] || { echo 'Команда vless-user не установлена на этом сервере.' >&2; exit 127; }
         exec "$executable" "$@"

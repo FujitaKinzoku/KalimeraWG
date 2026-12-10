@@ -7,6 +7,10 @@
 upstream front_xhttp_backend {
     server 127.0.0.1:{{ front_xhttp_listen_port }};
     keepalive 64;
+    # По умолчанию nginx закрывает соединение с upstream после 1000 запросов. В
+    # packet-up это до сотни запросов в секунду: соединение с Xray открывалось бы
+    # заново каждые десять секунд.
+    keepalive_requests {{ front_nginx_keepalive_requests | default(10000) | int }};
 }
 
 {% if front_site_active | default(false) | bool %}
@@ -62,6 +66,16 @@ server {
     ssl_certificate_key {{ front_origin_key_path }};
     ssl_protocols TLSv1.2 TLSv1.3;
     ssl_prefer_server_ciphers off;
+
+    # Сколько запросов nginx принимает по одному соединению, прежде чем закрыть
+    # его (для HTTP/2 - кадром GOAWAY). Встроенное значение - 1000, а профиль
+    # клиента рассчитывает на 2000-3000 запросов на соединение (hMaxRequestTimes
+    # в vless-client-settings.json.j2). В packet-up каждый пакет аплинка - запрос,
+    # до сотни в секунду на три соединения: при 1000 nginx рвал соединение
+    # примерно раз в полминуты, и каждый разрыв стоил клиенту нового TLS-
+    # рукопожатия и паузы в отправке. Значение выше клиентского: срок соединения
+    # выбирает клиент, а не сервер.
+    keepalive_requests {{ front_nginx_keepalive_requests | default(10000) | int }};
 
     location {{ front_xhttp_path }} {
         proxy_pass http://front_xhttp_backend;

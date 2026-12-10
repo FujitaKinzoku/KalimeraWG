@@ -336,7 +336,9 @@ class OneDeployTests(CombinedCase):
         self.assertEqual(vault["vault_proxy_password"], "secret")
         self.assertEqual(vault["vault_telegram_bot_token"], token)
         self.assertEqual(self.site_runs(), 1)
-        self.assertIn("Будет включено: RU-прокси, Telegram-уведомления.", text)
+        # Telegram идёт раньше прокси: автонастройка SOAX, включённая в том же
+        # запуске, спрашивает о сообщениях про баланс, только когда они уже включены.
+        self.assertIn("Будет включено: Telegram-уведомления, RU-прокси.", text)
 
 
 class NothingBeforeTheLastAnswerTests(CombinedCase):

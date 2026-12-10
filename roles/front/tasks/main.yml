@@ -170,6 +170,30 @@
   notify: Перезагрузить Nginx FRONT
   when: front_relay_enabled | default(false) | bool
 
+# В nginx.conf из пакета Ubuntu worker_connections 768, и в этот предел входят и
+# соединения с Xray. Клиент VLESS держит по долгому потоку на каждое открытое
+# приложением соединение, поэтому одного рабочего процесса хватало примерно на
+# семьсот соединений клиентов - полтора десятка активных телефонов на ядро. Сверх
+# предела новые потоки получали ошибку 500, а nginx сообщал о нём только в журнал
+# ошибок, который выключен. Предел на открытые файлы поднимается вместе с ним:
+# на соединение клиента приходится ещё одно - с Xray.
+- name: "Настройка: число соединений рабочего процесса Nginx"
+  ansible.builtin.replace:
+    path: /etc/nginx/nginx.conf
+    regexp: '(?m)^([ \t]*)worker_connections[ \t]+[0-9]+[ \t]*;'
+    replace: '\1worker_connections {{ front_nginx_worker_connections | int }};'
+  notify: Перезагрузить Nginx FRONT
+  when: front_relay_enabled | default(false) | bool
+
+- name: "Настройка: предел открытых файлов рабочего процесса Nginx"
+  ansible.builtin.lineinfile:
+    path: /etc/nginx/nginx.conf
+    regexp: '^[ \t]*worker_rlimit_nofile[ \t]'
+    line: "worker_rlimit_nofile {{ front_nginx_worker_rlimit_nofile | int }};"
+    insertafter: '^[ \t]*worker_processes[ \t]'
+  notify: Перезагрузить Nginx FRONT
+  when: front_relay_enabled | default(false) | bool
+
 - name: "Поиск: ранее созданные журналы Nginx"
   ansible.builtin.find:
     paths: /var/log/nginx

@@ -725,8 +725,11 @@ class HardeningTests(BalanceCase):
         monitor = (ROOT / "roles" / "operations" / "templates" / "telegram-monitor.sh.j2").read_text(encoding="utf-8")
         body = monitor[monitor.index("send_message() {"):]
         body = body[:body.index("\n}\n")]
-        limits = [int(value) for value in re.findall(r"--max-time (\d+)", body)]
-        self.assertEqual(len(limits), 1, body)
+        # Срок отправки - переменная: вызывающая программа может его укоротить
+        # (KALIMERA_NOTIFY_MAX_TIME), а без неё действует значение по умолчанию.
+        self.assertEqual(body.count('--max-time "$SEND_MAX_TIME"'), 1, body)
+        limits = [int(value) for value in re.findall(r"KALIMERA_NOTIFY_MAX_TIME:-(\d+)", monitor)]
+        self.assertEqual(len(limits), 1, monitor)
         self.assertGreater(soax.NOTIFY_MIN_TIME, limits[0])
         self.assertGreaterEqual(soax.NOTIFY_TIMEOUT, soax.NOTIFY_MIN_TIME)
         self.set_credits(8.0)

@@ -512,14 +512,18 @@
             - src: roles/entry_dns/templates/awg-ru-dns-sync.sh.j2
               dest: awg-ru-dns-sync-direct-ru
 
+        # Российские зоны Unbound собираются в любом режиме RU-прокси: в области
+        # all имена до Unbound доходят при отказе прокси и для entry-domain, и
+        # разрешать их должен российский DoT, а не зарубежная ветка.
         - name: Проверка ветвей российского DoT в сформированных программах
           ansible.builtin.shell: |
             set -Eeuo pipefail
             grep -Fxq 'readonly active=true' {{ rendered_shell_root }}/awg-ru-dns-sync-direct-ru
-            grep -Fxq 'readonly active=false' {{ rendered_shell_root }}/awg-ru-dns-sync
+            grep -Fxq 'readonly active=true' {{ rendered_shell_root }}/awg-ru-dns-sync
             grep -Fq "check 'российские имена разрешает российский DoT с ENTRY' ru_dot_dns_is_active" \
               {{ rendered_shell_root }}/awg-health-entry-direct-ru
-            ! grep -Fq 'ru_dot_dns_is_active' {{ rendered_shell_root }}/awg-health-entry
+            grep -Fq "check 'российские имена разрешает российский DoT с ENTRY' ru_dot_dns_is_active" \
+              {{ rendered_shell_root }}/awg-health-entry
           args:
             executable: /bin/bash
           changed_when: false
