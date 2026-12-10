@@ -91,6 +91,11 @@ XRAY_FETCH_HEADERS = {
 PROBE_EXTRA_BYTES = 48
 # Встроенный предел пакета на сервере Xray (GetNormalizedScMaxEachPostBytes).
 XRAY_DEFAULT_MAX_EACH_POST_BYTES = 1_000_000
+# Размер буфера Xray (common/buf, Size) и запись VLESS Encryption на полный
+# буфер данных: 5 байт заголовка + 8192 + 16 байт метки
+# (proxy/vless/encryption/common.go, CommonConn.Write).
+XRAY_BUFFER_BYTES = 8192
+VLESS_ENCRYPTION_RECORD_BYTES = 5 + XRAY_BUFFER_BYTES + 16
 
 
 def load_defaults() -> dict:
@@ -315,6 +320,44 @@ class RenderedUplinkTests(unittest.TestCase):
                 server["serverMaxHeaderBytes"],
             )
         self.assertIsInstance(server["serverMaxHeaderBytes"], int)
+
+    def test_packet_carries_a_whole_vless_encryption_record(self) -> None:
+        # Запись на 8192 байта данных XHTTP кладёт в очередь аплинка двумя
+        # кусками, 8192 и 21 байт, а очередь принимает следующий кусок, только
+        # пока в ней не больше scMaxEachPostBytes - 8192 байт
+        # (splithttp/dialer.go: pipe.WithSizeLimit). При пакете меньше записи
+        # хвост в 21 байт занимает отдельный запрос, и запись уходит тремя
+        # запросами вместо одного: на стенде с Xray 26.10.31 это 264 КБ/с
+        # против 770 КБ/с при той же частоте запросов.
+        for disguise in (True, False):
+            with self.subTest(disguise=disguise):
+                client = effective(client_settings(disguise=disguise)["xhttp"])
+                low, high = range_bounds(client["scMaxEachPostBytes"])
+                self.assertGreaterEqual(low, VLESS_ENCRYPTION_RECORD_BYTES)
+                self.assertGreaterEqual(low - XRAY_BUFFER_BYTES, 21)
+                # Больше записи пакет не нужен: каждый лишний байт - это
+                # заголовки запроса сверх проверенных через CDN.
+                self.assertEqual(high, VLESS_ENCRYPTION_RECORD_BYTES)
+
+    def test_largest_packet_always_takes_exactly_two_headers(self) -> None:
+        # Число заголовков не должно зависеть от случайной длины куска:
+        # третий короткий заголовок менял бы форму запроса от пакета к пакету.
+        for disguise in (True, False):
+            with self.subTest(disguise=disguise):
+                client = effective(client_settings(disguise=disguise)["xhttp"])
+                _, max_bytes = range_bounds(client["scMaxEachPostBytes"])
+                chunk_low, chunk_high = range_bounds(client["uplinkChunkSize"])
+                encoded = math.ceil(max_bytes * 4 / 3)
+                key = client["uplinkDataKey"]
+                payload = os.urandom(max_bytes)
+                for chunk in (chunk_low, chunk_high):
+                    self.assertEqual(len(xray_header_chunks(payload, chunk, key)), 2)
+                    self.assertEqual(math.ceil(encoded / chunk), 2)
+                # Проба awg-health несёт на PROBE_EXTRA_BYTES больше и режет
+                # нагрузку наибольшим куском: те же два заголовка, поэтому её
+                # проход через CDN означает проход настоящего пакета.
+                probe = os.urandom(max_bytes + PROBE_EXTRA_BYTES)
+                self.assertEqual(len(xray_header_chunks(probe, chunk_high, key)), 2)
 
     def test_server_reorder_queue_covers_small_get_uplink(self) -> None:
         # Мелкие GET аплинка идут до ~100 в секунду по нескольким соединениям
@@ -634,8 +677,8 @@ class HealthProbeTests(unittest.TestCase):
         self.assertEqual(len(configs), 2)
 
     def test_probe_fails_when_a_later_header_chunk_is_lost(self) -> None:
-        # Первый кусок в 3000 символов декодируется сам по себе, поэтому
-        # испорченный символ в начале пропустил бы такую потерю.
+        # Первый кусок декодируется сам по себе, поэтому испорченный символ в
+        # начале пропустил бы такую потерю.
         for mode in ("drop-last", "truncate-last"):
             with self.subTest(mode=mode):
                 status, configs = self.run_probe(client_settings(), mode=mode)

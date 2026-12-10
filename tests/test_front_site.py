@@ -539,7 +539,8 @@ class NginxTemplateTests(unittest.TestCase):
         # сайта (коммит 28db9cc) при тех же значениях: полный файл и заготовка
         # для получения сертификата. Хеш полного файла пересчитан после аудита
         # 2026-12-10: в блоках upstream и server 443 добавлена строка
-        # keepalive_requests, сайта она не касается.
+        # keepalive_requests, а в пояснении к location - новый размер пакета
+        # аплинка; сайта это не касается.
         current = nginx_config(False)
         self.assertEqual(current, nginx_config(False, front_site_active=False))
         self.assertEqual(current, nginx_config(False, front_site_active="False"))
@@ -548,7 +549,7 @@ class NginxTemplateTests(unittest.TestCase):
         self.assertNotIn("root ", current.replace("root /var/www/html;", ""))
         self.assertEqual(
             hashlib.sha256(current.encode("utf-8")).hexdigest(),
-            "a773d457fed2defb8007ac171452918bd2131e86529bf1f178f04ba5355b786c",
+            "6323f5d4fcdbf1e430905379d4c781a5766f3dbdbc4c980876515431bc8305c3",
         )
         for site in (False, True):
             stage = nginx_config(site, front_cert_present=False)
