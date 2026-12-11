@@ -97,7 +97,14 @@ class RevisionTests(Case):
         before = self.revision()["id"]
         for name in ("hosts.yml~", ".hosts.yml.swp", "main.yml.bak", ".DS_Store", "vault.yml.tmp"):
             (self.production / name).write_text("x", encoding="utf-8")
+        # Скрытый каталог целиком (например, .git, заведённый оператором в inventory).
+        (self.production / ".git" / "objects").mkdir(parents=True)
+        (self.production / ".git" / "objects" / "pack").write_text("x", encoding="utf-8")
+        (self.production / ".git" / "HEAD").write_text("ref", encoding="utf-8")
         self.assertEqual(self.revision()["id"], before)
+        copy = cascade_state.snapshot_inventory(self.production, self.state, self.revision())
+        self.assertFalse((copy / "inventory" / ".git").exists())
+        self.assertTrue((copy / "inventory" / "hosts.yml").is_file())
 
     def test_content_cannot_be_moved_between_files_without_a_new_revision(self) -> None:
         # Имя и длина входят в отпечаток: «ab» + «c» и «a» + «bc» - разные inventory.
@@ -212,6 +219,36 @@ class JournalTests(Case):
         self.assertEqual(cleaned[1], "a b c")
         self.assertEqual(len(cleaned[2]), cascade_state.ARGUMENT_LENGTH)
         self.assertEqual(len(cleaned), cascade_state.ARGUMENT_LIMIT)
+        # Служебный путь каталога проекта, который ./deploy добавляет к каждому запуску, в журнал не идёт.
+        self.assertEqual(cascade_state.clean_arguments(["--repo-root", "/root/KalimeraWG", "--resume",
+                                                        "--repo-root=/x", "--skip-unreachable"]),
+                         ["--resume", "--skip-unreachable"])
+
+    def test_damaged_journal_neither_stops_an_operation_nor_loses_the_next_record(self) -> None:
+        # Запись оборвана посреди русской буквы и без перевода строки: кончилось
+        # место или пропало питание. Журнал читается, операция начинается, а её
+        # запись встаёт на свою строку.
+        first = self.begin("--resume")
+        first.finish("ok")
+        path = self.state / "journal.jsonl"
+        cut = '{"schema":1,"run":"cut","event":"finish","message":"обры'.encode("utf-8")[:-1]
+        with path.open("ab") as handle:
+            handle.write(cut)
+        self.assertEqual(len(cascade_state.read_journal(self.state)), 2)
+        second = self.begin("--resume", "--enable-exit-warp")
+        second.finish("ok")
+        records = cascade_state.read_journal(self.state)
+        self.assertEqual([record["event"] for record in records], ["start", "finish", "start", "finish"])
+        self.assertEqual(records[2]["arguments"], ["--resume", "--enable-exit-warp"])
+        self.assertIn("Операции (последние внизу):", cascade_state.journal_lines(self.state))
+        # Любой сбой журнала, а не только ошибка файла, операцию не останавливает.
+        err = io.StringIO()
+        with mock.patch.object(cascade_state, "append_journal", side_effect=UnicodeDecodeError("utf-8", b"x", 0, 1, "y")), \
+                mock.patch.object(cascade_state, "applied_revision", side_effect=ValueError("испорчен")), \
+                mock.patch.object(sys, "stderr", err):
+            third = self.begin("--resume")
+            third.finish("ok")
+        self.assertIn("Журнал операций не записан: UnicodeDecodeError.", err.getvalue())
 
     def test_switched_off_journal_writes_nothing_but_the_revision_is_still_tracked(self) -> None:
         operation = self.begin("--resume", enabled=False)
@@ -320,8 +357,13 @@ class InstallerWiringTests(unittest.TestCase):
         self.assertLess(body.index("run_playbook(argv"), body.index("cascade_state.OPERATION.site_applied(revision)"))
 
     def test_operation_is_recorded_for_changing_runs_only(self) -> None:
-        self.assertIn("if not read_only and not args.controller_backup and not (lock_only and deploy_busy):", INSTALLER)
-        self.assertIn("cascade_state.OPERATION.begin(", INSTALLER)
+        self.assertIn("        not read_only and not args.controller_backup and not args.restore_entry\n"
+                      "        and not (lock_only and deploy_busy)\n", INSTALLER)
+        # Восстановление ENTRY заменяет каталог состояния вместе с журналом:
+        # запись о начале пишется после него.
+        restore = INSTALLER.index("        restore_entry(repo, production, vault_password, args.restore_entry")
+        self.assertEqual(INSTALLER.count("cascade_state.OPERATION.begin("), 2)
+        self.assertLess(restore, INSTALLER.rindex("cascade_state.OPERATION.begin("))
         self.assertTrue(INSTALLER.rstrip().endswith('if __name__ == "__main__":\n    cascade_state.run_recorded(main)'))
         # --journal только читает и выполняется отдельно, до блокировки deploy.
         journal = INSTALLER[INSTALLER.index("    if args.journal:"):]
@@ -451,6 +493,11 @@ class ReportRowTests(unittest.TestCase):
         # Пока deploy идёт, отметка «начато» - обычное дело.
         self.marker.touch()
         self.assertEqual(self.row()[1], "OK")
+        # Забытая отметка deploy (процесс контроллера убит) действует три часа,
+        # как у самовосстановления, и незавершённое применение не скрывает.
+        old = self.marker.stat().st_mtime - 10900
+        os.utime(self.marker, (old, old))
+        self.assertEqual(self.row()[1], "WARN")
         self.marker.unlink()
         # Та же ревизия в обеих отметках: применение прошло, отметку «начато» не успели убрать.
         self.mark(self.attempt, "0123456789ab")
@@ -523,9 +570,15 @@ class CascadeCheckTests(unittest.TestCase):
         # Сервера нет в каскаде - его раздел не сверяется, даже если строка осталась.
         rows = self.compare(front=False, standby=False, ENTRY=self.R2, EXIT=self.R2, EXIT2=self.R1, FRONT=self.R1)
         self.assertEqual(rows[0][3], "все серверы на ревизии ba9876543210")
-        # Сервер не ответил: о нём уже есть строка отказа отчёта, здесь он не повторяется.
+        # Сервер не ответил или его программа отчёта от прежнего выпуска: строки о
+        # ревизии нет, и сказать «все серверы на одной ревизии» нельзя.
         rows = self.compare(ENTRY=self.R2, EXIT=self.R2, EXIT2="", FRONT=self.R2)
-        self.assertEqual(rows[0][1], "OK")
+        self.assertEqual(rows[0][1:4], ["WARN", "ревизия конфигурации каскада",
+                                        "ENTRY на ревизии ba9876543210, не сверены (сервер не ответил или его "
+                                        "отчёт без ревизии): EXIT резервный"])
+        rows = self.compare(ENTRY=self.R2, EXIT=self.R1, EXIT2="", FRONT="")
+        self.assertEqual(rows[0][3], "ENTRY на ревизии ba9876543210, отстают: EXIT - 0123456789ab, не сверены "
+                                     "(сервер не ответил или его отчёт без ревизии): EXIT резервный, FRONT")
         # У ENTRY ещё нет отметки (первый deploy после обновления не выполнен): сверять не с чем.
         self.assertEqual(self.compare(ENTRY="нет: её запишет kalimera-deploy --resume", EXIT=self.R1), [])
         self.assertEqual(self.compare(ENTRY="", EXIT=self.R1), [])
@@ -562,8 +615,14 @@ class StatusRowTests(unittest.TestCase):
             self.assertRegex(shown, r"Конфигурация +! применение ревизии ba9876543210 начато 2027-01-16T09:30:00Z и не")
             self.assertIn("WARN  EXIT: сервер работает, есть замечания", shown)
         # Идёт deploy: отметка «начато» - не замечание.
-        (self.root / "deploy.active").touch()
-        self.assertNotIn("не завершено", self.server.screen(login=True).replace("\n", " "))
+        marker = self.root / "deploy.active"
+        marker.touch()
+        self.assertNotIn("Конфигурация", self.server.screen(login=True))
+        # Забытая отметка deploy старше трёх часов замечание не скрывает.
+        old = marker.stat().st_mtime - 10900
+        os.utime(marker, (old, old))
+        self.assertIn("и не", self.server.screen(login=True))
+        self.assertIn("WARN  EXIT: сервер работает, есть замечания", self.server.screen(login=True))
 
     def test_broken_mark_never_breaks_the_screen(self) -> None:
         for content in ("", "не JSON", "[1]", '{"id": "../../etc/passwd"}', '{"id": 5}'):

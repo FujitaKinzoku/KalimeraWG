@@ -64,9 +64,12 @@ def inventory_files(production: Path) -> list[Path]:
     """Файлы inventory в устойчивом порядке; каталоги и временные файлы пропущены."""
     if not production.is_dir():
         return []
+    # Скрытые файлы и всё внутри скрытых каталогов (например, .git, заведённый
+    # оператором в inventory) в отпечаток и в копии не входят.
     return sorted(
         path for path in production.rglob("*")
-        if path.is_file() and not path.is_symlink() and not path.name.startswith(".")
+        if path.is_file() and not path.is_symlink()
+        and not any(part.startswith(".") for part in path.relative_to(production).parts)
         and not path.name.endswith(SKIPPED_SUFFIXES)
     )
 
@@ -207,23 +210,41 @@ def history(state_root: Path) -> list[dict]:
 
 
 def clean_arguments(argv: list[str]) -> list[str]:
-    """Аргументы запуска для журнала: без переводов строк и не длиннее предела."""
+    """Аргументы запуска для журнала: без переводов строк и не длиннее предела.
+
+    Служебный --repo-root с путём каталога проекта, который ./deploy добавляет к
+    каждому запуску, в журнал не идёт: об операции он ничего не говорит.
+    """
     cleaned = []
-    for argument in argv[:ARGUMENT_LIMIT]:
+    skip = False
+    for argument in argv:
+        if skip:
+            skip = False
+            continue
+        if argument == "--repo-root":
+            skip = True
+            continue
+        if str(argument).startswith("--repo-root="):
+            continue
         text = "".join(char if char.isprintable() else " " for char in str(argument))
         cleaned.append(text[:ARGUMENT_LENGTH])
-    return cleaned
+    return cleaned[:ARGUMENT_LIMIT]
 
 
 def read_journal(state_root: Path) -> list[dict]:
+    """Записи журнала. Испорченная строка пропускается, остальные читаются.
+
+    Файл читается байтами: запись, оборванная посреди буквы (кончилось место,
+    пропало питание), иначе не давала бы прочитать весь журнал.
+    """
     try:
-        lines = (state_root / JOURNAL_NAME).read_text(encoding="utf-8").splitlines()
+        raw = (state_root / JOURNAL_NAME).read_bytes()
     except OSError:
         return []
     records = []
-    for line in lines:
+    for line in raw.split(b"\n"):
         try:
-            record = json.loads(line)
+            record = json.loads(line.decode("utf-8"))
         except ValueError:
             continue
         if isinstance(record, dict):
@@ -241,9 +262,23 @@ def append_journal(state_root: Path, record: dict) -> None:
         write_private(path, "\n".join([*kept, line]) + "\n")
         return
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    # Прежняя запись могла оборваться без перевода строки: новая начинается со
+    # своей строки, иначе обе слились бы в одну испорченную.
+    lead = ""
+    try:
+        with path.open("rb") as existing:
+            existing.seek(0, os.SEEK_END)
+            if existing.tell() > 0:
+                existing.seek(-1, os.SEEK_END)
+                if existing.read(1) != b"\n":
+                    lead = "\n"
+    except OSError:
+        lead = ""
     descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
     with os.fdopen(descriptor, "a", encoding="utf-8") as handle:
-        handle.write(line + "\n")
+        handle.write(lead + line + "\n")
+        handle.flush()
+        os.fsync(handle.fileno())
 
 
 class Operation:
@@ -275,7 +310,10 @@ class Operation:
         self.enabled = enabled
         self.applied = None
         self.notes = []
-        previous = applied_revision(state_root) or {}
+        try:
+            previous = applied_revision(state_root) or {}
+        except Exception:  # noqa: BLE001 - журнал не останавливает операцию
+            previous = {}
         self.before = str(previous.get("id", ""))
         self.write({"event": "start", "arguments": clean_arguments(argv), "revision": self.before})
 
@@ -285,7 +323,7 @@ class Operation:
         record = {"schema": SCHEMA, "run": self.run, "time": stamp(), **fields}
         try:
             append_journal(self.state_root, record)
-        except OSError as error:
+        except Exception as error:  # noqa: BLE001 - любой сбой журнала операцию не останавливает
             print(f"Журнал операций не записан: {type(error).__name__}.", file=sys.stderr)
 
     def revision(self) -> dict | None:
@@ -294,7 +332,7 @@ class Operation:
             return None
         try:
             return revision_of(self.repo, self.production)
-        except OSError:
+        except Exception:  # noqa: BLE001 - без ревизии запуск идёт как раньше
             return None
 
     def site_applied(self, revision: dict) -> None:
@@ -306,7 +344,7 @@ class Operation:
             remember_applied(self.state_root, revision, self.run)
             if self.production is not None and self.enabled:
                 snapshot_inventory(self.production, self.state_root, revision)
-        except OSError as error:
+        except Exception as error:  # noqa: BLE001
             print(f"Ревизия каскада не запомнена на контроллере: {type(error).__name__}.", file=sys.stderr)
 
     def note(self, text: str) -> None:

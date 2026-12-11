@@ -54,6 +54,14 @@ import deploy_progress  # noqa: E402
 # защищённая фаза, в которой обрыв SSH не останавливает deploy (deploy_detach).
 SESSION = deploy_detach.SESSION
 
+# Серверы, отложенные в этом запуске (--skip-unreachable): они не ответили по
+# SSH, и запуск идёт без них. Это могут быть только резервный EXIT и FRONT:
+# ENTRY и основной EXIT держат основной путь трафика, и без любого из них
+# применять нечего. Отложенный сервер остаётся на прежней ревизии и получает
+# нынешнюю при следующем обычном запуске; до тех пор cascade-check называет его
+# отставшим.
+DEFERRED_HOSTS: list[str] = []
+
 
 def fail(message: str) -> None:
     raise SystemExit(message)
@@ -6121,6 +6129,7 @@ def cleanup_deployment(repo: Path, hosts: Path, vault_password: Path) -> None:
         str(repo / "playbooks" / "cleanup.yml"),
         "--vault-password-file",
         str(vault_password),
+        *deferred_arguments(),
     ]
     try:
         # Очистка идёт и из atexit, после main(): обрыв SSH её тоже не прерывает.
@@ -8206,9 +8215,25 @@ def remote_observed_ssh_source_ipv4(
     return candidate if isinstance(address, ipaddress.IPv4Address) and address.is_global else ""
 
 
-def verify_saved_inventory_access(hosts_document: dict) -> None:
-    """Не запускать resume и cleanup через уже недоступную учётную запись."""
+def deferrable_host(group: str, variables: dict) -> bool:
+    """Можно ли применить конфигурацию каскада без этого сервера.
+
+    Без FRONT и без резервного EXIT основной путь трафика цел. ENTRY и основной
+    EXIT - два его конца: без любого из них запуск не имеет смысла.
+    """
+    return group == "front" or (group == "exit" and variables.get("exit_standby") is True)
+
+
+def verify_saved_inventory_access(hosts_document: dict, allow_deferred: bool = False) -> list[str]:
+    """Не запускать resume и cleanup через уже недоступную учётную запись.
+
+    Возвращает имена серверов, которые запуск пропустит. Список непуст только
+    с allow_deferred (--skip-unreachable) и только если не ответили одни лишь
+    резервный EXIT и FRONT; во всех остальных случаях запуск останавливается.
+    """
     inaccessible: list[str] = []
+    deferred: list[str] = []
+    required_missing = False
     children = hosts_document["all"]["children"]
     for group in ("entry", "exit", "front"):
         for name, variables in children.get(group, {}).get("hosts", {}).items():
@@ -8225,14 +8250,46 @@ def verify_saved_inventory_access(hosts_document: dict) -> None:
                     f"{name}: {variables['ansible_user']}@{variables['ansible_host']}:"
                     f"{variables['ansible_port']}"
                 )
+                if deferrable_host(group, variables):
+                    deferred.append(str(name))
+                else:
+                    required_missing = True
+    if inaccessible and allow_deferred and not required_missing:
+        return deferred
     if inaccessible:
+        hint = ""
+        if deferred and not required_missing:
+            hint = (
+                " Либо примените конфигурацию без этого сервера: "
+                "kalimera-deploy --resume --skip-unreachable - он останется на прежней "
+                "ревизии и получит нынешнюю при следующем запуске."
+            )
+        elif allow_deferred:
+            hint = (
+                " Ключ --skip-unreachable пропускает только резервный EXIT и FRONT: без "
+                "ENTRY или основного EXIT применять нечего."
+            )
         fail(
             "Сохранённый управляющий SSH-канал недоступен:\n  - "
             + "\n  - ".join(inaccessible)
             + "\nAnsible и аварийная очистка не запускались. "
             "Восстановите служебный ключ через консоль хостинга либо "
             "административный вход kalimera, затем повторите './deploy --resume'."
+            + hint
         )
+    return []
+
+
+def deferred_limit() -> str:
+    """Шаблон --limit для Ansible: все серверы, кроме отложенных."""
+    return ":".join(["all", *(f"!{name}" for name in DEFERRED_HOSTS)])
+
+
+def deferred_arguments() -> list[str]:
+    """Аргументы ansible-playbook для запуска без отложенных серверов."""
+    if not DEFERRED_HOSTS:
+        return []
+    return ["--limit", deferred_limit(), "-e", json.dumps({"kalimera_deferred_hosts": list(DEFERRED_HOSTS)})]
 
 
 def recover_saved_admin_access(
@@ -8314,7 +8371,7 @@ def refresh_saved_automation_sources(hosts_document: dict, hosts_path: Path) -> 
     children = hosts_document["all"]["children"]
     for group in ("entry", "exit", "front"):
         for name, variables in children.get(group, {}).get("hosts", {}).items():
-            if variables.get("ansible_connection") == "local":
+            if variables.get("ansible_connection") == "local" or name in DEFERRED_HOSTS:
                 continue
             observed = remote_observed_ssh_source_ipv4(
                 str(variables["ansible_host"]),
@@ -9100,6 +9157,7 @@ def ansible(
     for key, value in (extra_vars or {}).items():
         rendered = str(value).lower() if isinstance(value, bool) else str(value)
         argv.extend(["-e", f"{key}={rendered}"])
+    argv.extend(deferred_arguments())
     # Полное применение получает ревизию конфигурации: серверы записывают её в
     # начале и в конце site.yml (scripts/lib/cascade_state.py). Ревизия считается
     # перед каждым запуском: установщик мог изменить inventory в этом же прогоне.
@@ -9110,6 +9168,87 @@ def ansible(
     run_playbook(argv, deploy_progress.stage_kind(playbook, extra_vars))
     if revision is not None:
         cascade_state.OPERATION.site_applied(revision)
+
+
+# Операции, которые меняют сам отложенный сервер или общие с ним ключи: без
+# него они оставили бы каскад с разными ключами на двух концах связи.
+DEFERRAL_BLOCKING_FLAGS = (
+    ("--update-components", "update_components"), ("--update-amneziawg", "update_amneziawg"),
+    ("--update-xray", "update_xray"), ("--update-sing-box", "update_sing_box"),
+    ("--rotate-front-disguise", "rotate_front_disguise"), ("--replace-front", "replace_front"),
+    ("--commit-front-replacement", "commit_front_replacement"),
+    ("--rollback-front-replacement", "rollback_front_replacement"), ("--replace-exit", "replace_exit"),
+    ("--enable-standby-exit", "enable_standby_exit"), ("--disable-standby-exit", "disable_standby_exit"),
+    ("--enable-front", "enable_front"), ("--enable-mobile", "enable_mobile"),
+)
+
+
+def refuse_blocking_flags(args: argparse.Namespace, restoring: bool, subject: str) -> None:
+    blocking = [flag for flag, attribute in DEFERRAL_BLOCKING_FLAGS if getattr(args, attribute, False)]
+    if restoring:
+        blocking.append("--restore-entry")
+    if blocking:
+        fail(
+            subject + " " + ", ".join(blocking) + " не выполняется: она меняет сам пропускаемый "
+            "сервер или общие с ним ключи и версии. Верните сервер на связь и повторите команду "
+            "без --skip-unreachable; ключ годится для обычного kalimera-deploy --resume и для "
+            "включения и выключения функций. Ничего не изменено."
+        )
+
+
+def require_deferral_allowed(
+    args: argparse.Namespace,
+    restoring: bool,
+    hosts_document: dict,
+    all_vars: dict,
+    state_root: Path,
+    inventory_at_start: str,
+) -> None:
+    """Остановить запуск с отложенным сервером, если без него он небезопасен.
+
+    Мало проверить ключи этой команды: изменения могли остаться в inventory от
+    прежней операции - прерванной или остановленной из-за того же сервера
+    (замена EXIT уже записала новые ключи туннеля). Поэтому запуск без сервера
+    разрешён, только если inventory до этого запуска совпадал с последним
+    применённым целиком, и только когда переход SSH на серверах завершён: его
+    первый этап выключает Fail2Ban и ждёт входа на каждый сервер.
+    """
+    names = ", ".join(DEFERRED_HOSTS)
+    refuse_blocking_flags(args, restoring, f"Не отвечает по SSH: {names}. Без этого сервера операция")
+    if ssh_transition_pending(hosts_document, all_vars):
+        fail(
+            f"Не отвечает по SSH: {names}. На серверах не завершён переход SSH (новый сервер или "
+            "прерванная установка): его этап проверяет вход на каждый сервер, пропустить "
+            "сервер нельзя. Верните сервер на связь и выполните kalimera-deploy --resume."
+        )
+    applied = cascade_state.applied_revision(state_root) or {}
+    if not applied.get("inventory"):
+        fail(
+            f"Не отвечает по SSH: {names}. Контроллер ещё не записал, какая конфигурация применена "
+            "ко всем серверам: это делает первый полный kalimera-deploy --resume с этим выпуском. "
+            "До него пропускать сервер нельзя: неизвестно, что на нём стоит."
+        )
+    if applied["inventory"] != inventory_at_start:
+        fail(
+            f"Не отвечает по SSH: {names}. В inventory есть изменения, которые ещё не применены "
+            "целиком (прерванная или остановленная операция; что это было: kalimera-deploy "
+            "--journal). Среди них могут быть общие с этим сервером ключи, поэтому без него они "
+            "не применяются. Верните сервер на связь и выполните kalimera-deploy --resume."
+        )
+
+
+def announce_deferred_hosts() -> None:
+    """Сказать оператору, что запуск идёт без сервера, и записать это в журнал."""
+    names = ", ".join(DEFERRED_HOSTS)
+    message = (
+        f"Сервер не отвечает по SSH и пропущен: {names}. Остальные серверы получают "
+        "нынешнюю конфигурацию. Пропущенный остаётся на прежней ревизии; если в этом "
+        "запуске меняются общие с ним параметры, связь с ним заработает только после его "
+        "обновления. Когда он вернётся: kalimera-deploy --resume. До тех пор cascade-check "
+        "показывает, что его ревизия не сверена или отстаёт."
+    )
+    print(message)
+    cascade_state.OPERATION.note(f"отложен: {names}")
 
 
 def operation_journal_enabled(production: Path) -> bool:
@@ -11171,6 +11310,15 @@ def run_installer() -> None:
         ),
     )
     parser.add_argument(
+        "--skip-unreachable",
+        action="store_true",
+        help=(
+            "при --resume не останавливаться, если по SSH не отвечает резервный EXIT "
+            "или FRONT: такой сервер пропускается, остаётся на прежней ревизии и "
+            "получает нынешнюю при следующем запуске"
+        ),
+    )
+    parser.add_argument(
         "--terminal-only",
         action="store_true",
         help="обновить только оформление терминала и справку без изменения каскада",
@@ -11649,6 +11797,15 @@ def run_installer() -> None:
     repo = args.repo_root.resolve()
     production = repo / "inventory" / "production"
     state_root = Path.home() / ".local" / "share" / "awg-iac" / "production"
+    # Inventory, каким он был до этого запуска: по нему запуск с отложенным
+    # сервером узнаёт об изменениях, которые остались от прежней операции.
+    inventory_at_start = cascade_state.inventory_digest(production)
+    if args.skip_unreachable:
+        # Отказ до первой записи в inventory и Vault: операция, которая без
+        # сервера не выполняется, не должна оставить после себя изменений.
+        if not args.resume:
+            parser.error("--skip-unreachable работает только вместе с --resume")
+        refuse_blocking_flags(args, bool(args.restore_entry), "С ключом --skip-unreachable операция")
     mtu_result = state_root / "mtu.yml"
     awg_package_lock = state_root / "amneziawg-package-lock.txt"
     vault_password = Path.home() / ".config" / "awg-iac" / "production-vault.pass"
@@ -11801,7 +11958,10 @@ def run_installer() -> None:
             fail(busy)
     # Журнал операций: запись о начале; итог запишет cascade_state.run_recorded.
     # Ежедневная копия контроллера в журнал не идёт: это не действие оператора.
-    if not read_only and not args.controller_backup and not (lock_only and deploy_busy):
+    if (
+        not read_only and not args.controller_backup and not args.restore_entry
+        and not (lock_only and deploy_busy)
+    ):
         cascade_state.OPERATION.begin(
             sys.argv[1:], repo, production, state_root, enabled=operation_journal_enabled(production)
         )
@@ -11854,6 +12014,10 @@ def run_installer() -> None:
     restoring = False
     if args.restore_entry:
         restore_entry(repo, production, vault_password, args.restore_entry, args.recovery_key_file)
+        # Журнал восстановлен вместе с каталогом состояния: запись о начале - после него.
+        cascade_state.OPERATION.begin(
+            sys.argv[1:], repo, production, state_root, enabled=operation_journal_enabled(production)
+        )
         print("Применяю восстановленную конфигурацию к новому ENTRY...")
         args.resume = True
         restoring = True
@@ -12066,7 +12230,12 @@ def run_installer() -> None:
             str(all_vars.get("security_admin_user", "kalimera")),
             bool(all_vars.get("security_finalize_admin_access", False)),
         )
-        verify_saved_inventory_access(hosts_document)
+        DEFERRED_HOSTS[:] = verify_saved_inventory_access(hosts_document, args.skip_unreachable)
+        if DEFERRED_HOSTS:
+            require_deferral_allowed(
+                args, restoring, hosts_document, all_vars, state_root, inventory_at_start
+            )
+            announce_deferred_hosts()
         refresh_saved_automation_sources(hosts_document, hosts_path)
         if transactional:
             transitioning = [

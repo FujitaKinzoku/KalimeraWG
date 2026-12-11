@@ -1070,6 +1070,7 @@ def open_links_row() -> tuple[str, str, str] | None:
 
 
 DEPLOY_MARKER = {{ kalimera_deploy_marker_path | default('/run/kalimera-deploy.active') | to_json }}
+DEPLOY_MARKER_SECONDS = 10800
 REVISION_FILE = Path("/etc/kalimera/revision.json")
 REVISION_ATTEMPT_FILE = Path("/etc/kalimera/revision-attempt.json")
 REVISION_ID = re.compile(r"[0-9a-f]{12}")
@@ -1094,7 +1095,12 @@ def revision_row() -> tuple[str, str, str] | None:
     """
     applied = revision_mark(REVISION_FILE)
     attempt = revision_mark(REVISION_ATTEMPT_FILE)
-    running = Path(DEPLOY_MARKER).exists()
+    # Отметка идущего deploy действует три часа, как у самовосстановления:
+    # забытая (процесс контроллера убит) не скрывает незавершённое применение.
+    try:
+        running = 0 <= time.time() - Path(DEPLOY_MARKER).stat().st_mtime < DEPLOY_MARKER_SECONDS
+    except OSError:
+        running = False
     if attempt is not None and not running and (applied is None or attempt["id"] != applied["id"]):
         current = f"действует {applied['id']}" if applied else "прежняя ревизия не записана"
         return ("Конфигурация", f"применение ревизии {attempt['id']} начато {attempt['time']} и не завершено; "
@@ -1577,6 +1583,8 @@ def command_catalogue() -> list[tuple[str, list[tuple[str, str]]]]:
             ("maintenance", "проверка обновлений и восстановление готовности DKMS", True),
             ("update-all", "обновления ОС и подготовка DKMS", True),
             ("kalimera-deploy --resume", "повторно применить текущий выпуск ко всем серверам", entry),
+            ("kalimera-deploy --resume --skip-unreachable",
+             "то же без резервного EXIT или FRONT, если он не отвечает по SSH; он догонит позже", entry),
             ("kalimera-deploy --attach", "ход идущего deploy и его итог, в том числе после обрыва SSH", entry),
             ("kalimera-deploy --resume --update-amneziawg", "пакеты AmneziaWG на ENTRY и EXIT, клиенты не меняются", entry),
             ("kalimera-deploy --resume --update-xray", "последний стабильный Xray на FRONT с откатом", has_front),

@@ -402,7 +402,14 @@ check_revision() {
     [[ -r "$attempt" ]] && tried="$(revision_field "$attempt" id)"
     [[ "$id" =~ ^[0-9a-f]{12}$ ]] || id=''
     [[ "$tried" =~ ^[0-9a-f]{12}$ ]] || tried=''
-    if [[ -n "$tried" && "$tried" != "$id" && ! -e "$deploy_marker" ]]; then
+    # Отметка идущего deploy действует три часа, как у самовосстановления:
+    # забытая (процесс контроллера убит) не скрывает незавершённое применение.
+    local running=false age
+    if [[ -e "$deploy_marker" ]]; then
+        age=$(( $(date +%s) - $(stat -c %Y "$deploy_marker" 2>/dev/null || echo 0) ))
+        (( age >= 0 && age < 10800 )) && running=true
+    fi
+    if [[ -n "$tried" && "$tried" != "$id" && "$running" != true ]]; then
         add WARN 'ревизия конфигурации' "${id:-нет} действует; применение ревизии $tried начато $(revision_field "$attempt" time) и не завершено" \
             'на ENTRY: kalimera-deploy --resume'
         return 0
