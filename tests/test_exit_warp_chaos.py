@@ -28,7 +28,9 @@ import statistics
 import unittest
 from unittest import mock
 
-from test_exit_warp import IFACE, NOTIFY, SUBNET, TARGETS, MasqueCase, render_role, warp
+from test_exit_warp import (
+    IFACE, NOTIFY, RETURN_IFACE, RETURN_RULE, RETURN_TABLE, SUBNET, TARGETS, MasqueCase, render_role, warp,
+)
 
 GOOD, MEDIUM, SLOW = 0.05, 1.5, 3.0
 CALM = 600
@@ -144,6 +146,8 @@ class Trace:
     def __init__(self, chaos: Chaos):
         self.chaos = chaos
         self.rows: list[dict] = []
+        # Когда WireGuard проверялся на служебном интерфейсе (возврат с MASQUE).
+        self.side_probes: list[int] = []
 
     def add(self, **row) -> None:
         self.rows.append(row)
@@ -237,6 +241,16 @@ class ChaosCase(MasqueCase):
             return "masque" if link.get("kind") == "tun" else "wireguard"
 
         def tls_probe(interface, host, port, timeout):
+            if interface == RETURN_IFACE:
+                # Служебный интерфейс: на нём сторож проверяет WireGuard, пока
+                # трафик идёт через MASQUE. Отвечает он как WireGuard в эту
+                # секунду, а не как туннель с трафиком.
+                side = server.interfaces.get(RETURN_IFACE)
+                if side is None or str(RETURN_TABLE) not in server.routes or RETURN_RULE[0] not in server.rules:
+                    return None
+                trace.side_probes.append(current["t"])
+                value = chaos.outcome(current["t"], "wireguard", [item[0] for item in TARGETS].index(host))
+                return None if value is None else min(value, timeout)
             link = server.interfaces.get(IFACE)
             if link is None or "4100" not in server.routes:
                 return None
@@ -415,7 +429,12 @@ class RandomStallTests(ChaosCase):
         self.assertGreaterEqual(trace.good_warp_share(), 0.45, seed)
         self.assertLessEqual(trace.degraded() / (chaos.end - CALM), 0.04, seed)
         self.assertLessEqual(trace.return_after(trace.last_bad_end()), 240, seed)
-        self.assertLessEqual(trace.total("notices"), 2, seed)
+        # Начало и итог периода перебоев. Третье - строка о возврате на
+        # WireGuard, если перебои кончились на запасном MASQUE: без неё владелец
+        # считал бы, что сервер так и остался на медленном протоколе.
+        returned = sum(1 for text in self.server.notices if "сторож вернул трафик с запасного MASQUE" in text)
+        self.assertLessEqual(returned, 1, seed)
+        self.assertLessEqual(trace.total("notices"), 2 + returned, seed)
         return trace.summary()
 
     def test_c5_random_stalls(self) -> None:
@@ -688,6 +707,132 @@ class TransportStarvationTests(ChaosCase):
         self.assertLessEqual(longest, 400)
         self.assertLessEqual(waiting, 5400)
         self.assertGreaterEqual(trace.good_warp_share(), 0.75)
+
+
+class ReturnToWireguardTests(ChaosCase):
+    """Возврат с запасного MASQUE на WireGuard: когда перебои кончились, и без «качелей», пока они идут.
+
+    MASQUE в этих картинах исправен всё время, перебои - только у WireGuard.
+    Пока трафик идёт через MASQUE, сторож проверяет WireGuard на служебном
+    интерфейсе: проигрыватель отвечает через него так, как WireGuard работает в
+    эту секунду.
+    """
+
+    @staticmethod
+    def returns(trace: Trace) -> list[int]:
+        """Когда сторож сам вернул трафик с исправного MASQUE на WireGuard."""
+        return [
+            after["t"] for before, after in zip(trace.rows, trace.rows[1:])
+            if before["mode"] == "warp" and before["transport"] == "masque" and after["transport"] == "wireguard"
+        ]
+
+    @staticmethod
+    def fallbacks(trace: Trace) -> list[int]:
+        """Когда сторож ушёл с WireGuard на MASQUE."""
+        return [
+            after["t"] for before, after in zip(trace.rows, trace.rows[1:])
+            if before["transport"] == "wireguard" and after["transport"] == "masque"
+        ]
+
+    @staticmethod
+    def series(trace: Trace) -> list[tuple[int, int]]:
+        """Проверки WireGuard на служебном интерфейсе: начало и конец каждой серии."""
+        result: list[list[int]] = []
+        for moment in sorted(set(trace.side_probes)):
+            if result and moment - result[-1][1] <= 60:
+                result[-1][1] = moment
+            else:
+                result.append([moment, moment])
+        return [(start, end) for start, end in result]
+
+    @staticmethod
+    def direct_after(trace: Trace, moment: int) -> int:
+        """Сколько секунд после момента новые соединения шли напрямую, пока туннель не взял их снова."""
+        seconds = 0
+        for row in trace.rows:
+            if row["t"] < moment:
+                continue
+            if row["mode"] == "warp":
+                break
+            seconds += STEP
+        return seconds
+
+    def test_c25_wireguard_takes_the_traffic_back_when_the_chaos_is_over(self) -> None:
+        """C25. Картина владельца полтора часа только у WireGuard, затем затишье.
+        Измерено: MASQUE берёт трафик через 6,8 мин; за время перебоев две серии
+        проверок WireGuard, обе кончились на первой же проверке с задержкой;
+        третья серия началась через 39 мин после конца перебоев и после 30 минут
+        без задержек (срок удвоен: прошлые проверки были неудачными) вернула
+        трафик на WireGuard - через 69 мин после конца перебоев, один раз; на
+        время смены напрямую 70 с; хорошего WARP за всё время 95,3 %. Прежняя
+        логика: сервер оставался на MASQUE, пока тот работал."""
+        chaos = Chaos(pattern(OWNER_CHAOS, 90 * 60), CALM + 90 * 60 + 80 * 60, affects=("wireguard",))
+        trace = self.replay(chaos)
+        returns = self.returns(trace)
+        self.assertEqual(len(returns), 1, returns)
+        self.assertGreater(returns[0], chaos.end, "пока у WireGuard перебои, трафик остаётся на MASQUE")
+        self.assertLessEqual(returns[0] - chaos.end, 75 * 60)
+        self.assertEqual(self.fallbacks(trace)[1:], [], "после возврата WireGuard трафик держит")
+        self.assertEqual((trace.rows[-1]["mode"], trace.rows[-1]["transport"]), ("warp", "wireguard"))
+        self.assertLessEqual(self.direct_after(trace, returns[0]), 100)
+        series = self.series(trace)
+        during = [item for item in series if item[0] < chaos.end]
+        self.assertLessEqual(len(during), 3)
+        for start, end in during:
+            self.assertLessEqual(end - start, 150, "серия кончается на первой проверке с задержкой")
+        self.assertGreaterEqual(trace.good_warp_share(CALM, chaos.total), 0.93)
+        self.assertLessEqual(trace.total("notices"), 3)
+
+    def test_c26_six_hours_of_chaos_do_not_swing_the_traffic(self) -> None:
+        """C26. Картина владельца шесть часов только у WireGuard. Измерено: трафик
+        всё время после перехода идёт через MASQUE, возвратов нет; проверок
+        WireGuard четыре серии - через 30 мин, затем через 30 мин, 1 ч и 2 ч после
+        неудачи, - и каждая кончилась не позже чем через 60 с; хорошего WARP
+        98,1 %."""
+        chaos = Chaos(pattern(OWNER_CHAOS, 6 * 3600), CALM + 6 * 3600, affects=("wireguard",))
+        trace = self.replay(chaos)
+        self.assertEqual(self.returns(trace), [])
+        self.assertEqual(trace.transport_changes, 1)
+        on_masque = [row["t"] for row in trace.rows if row["mode"] == "warp" and row["transport"] == "masque"]
+        self.assertEqual([moment for moment in trace.departures if moment > on_masque[0]], [])
+        series = self.series(trace)
+        self.assertLessEqual(len(series), 5)
+        gaps = [after[0] - before[1] for before, after in zip(series, series[1:])]
+        self.assertEqual(gaps, sorted(gaps), "каждая следующая проверка - позже предыдущей")
+        for start, end in series:
+            self.assertLessEqual(end - start, 150)
+        self.assertGreaterEqual(trace.good_warp_share(), 0.95)
+
+    def test_c27_lull_between_two_waves_does_not_bring_the_traffic_back(self) -> None:
+        """C27. 40 минут перебоев WireGuard, 45 минут затишья, снова час перебоев,
+        затем затишье. Измерено: первая серия проверок попала в перебои; вторая
+        началась в затишье, шла 17 минут без задержек и кончилась на второй
+        волне - трафик с MASQUE не уходил. После конца перебоев третья серия за
+        30 минут вернула трафик на WireGuard - через 31 мин, один раз; хорошего
+        WARP за всё время 96,7 %, обрывов соединений через WARP два (переход на
+        MASQUE и возврат). С одинаковым сроком в 15 минут вторая серия
+        возвращала трафик за 100 с до второй волны: 470 с напрямую, ещё два
+        обрыва, хорошего WARP 93,5 % - поэтому после неудачной проверки срок
+        удвоен."""
+        spans = pattern(OWNER_CHAOS, 2400) + [("good", 2700)] + pattern(OWNER_CHAOS, 3600)
+        chaos = Chaos(spans, CALM + 2400 + 2700 + 3600 + 100 * 60, affects=("wireguard",))
+        trace = self.replay(chaos)
+        returns = self.returns(trace)
+        second_wave = CALM + 2400 + 2700
+        self.assertEqual(len(returns), 1, returns)
+        self.assertGreater(returns[0], chaos.end)
+        self.assertLessEqual(returns[0] - chaos.end, 45 * 60)
+        self.assertEqual(len(self.fallbacks(trace)), 1, "с WireGuard на MASQUE сторож ушёл один раз, в начале")
+        # Серия, начатая в затишье, дошла до второй волны и на ней кончилась.
+        lull = [item for item in self.series(trace) if CALM + 2400 <= item[0] < second_wave]
+        self.assertEqual(len(lull), 1, lull)
+        self.assertGreaterEqual(lull[0][1] - lull[0][0], 15 * 60)
+        self.assertLessEqual(lull[0][1] - second_wave, 60)
+        on_masque = [row["t"] for row in trace.rows if row["mode"] == "warp" and row["transport"] == "masque"]
+        self.assertEqual([moment for moment in trace.departures if on_masque[0] < moment < returns[0]], [])
+        self.assertEqual((trace.rows[-1]["mode"], trace.rows[-1]["transport"]), ("warp", "wireguard"))
+        self.assertLessEqual(trace.total("cuts_warp"), 2)
+        self.assertGreaterEqual(trace.good_warp_share(CALM, chaos.total), 0.95)
 
 
 if __name__ == "__main__":

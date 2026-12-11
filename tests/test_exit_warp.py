@@ -73,6 +73,13 @@ SWITCH = [
     (PRIORITY + 2, ["iif", TRANSIT, "lookup", str(TABLE)]),
     (PRIORITY + 3, ["uidrange", "109-109", "lookup", str(TABLE)]),
 ]
+# Служебный интерфейс WireGuard: на нём сторож проверяет основной протокол, пока
+# трафик идёт через запасной MASQUE. Своя таблица и одно правило для проверок,
+# привязанных к интерфейсу; трафик клиентов туда не попадает.
+RETURN_IFACE = "kwarp-wg"
+RETURN_TABLE = TABLE + 1
+RETURN_PORT = 51872
+RETURN_RULE = [(PRIORITY + 4, ["oif", RETURN_IFACE, "lookup", str(RETURN_TABLE)])]
 # Соединение остаётся на своём пути: правила по отметке conntrack перед
 # четырьмя основными. Отметку получают только пакеты из туннеля до ENTRY.
 WARP_MARK = "0x100000/0x300000"
@@ -143,6 +150,10 @@ class FakeServer:
         self.trace: str | None = "on"
         self.warp_answers = 3
         self.direct_answers = 3
+        # Сколько адресов отвечает через служебный интерфейс WireGuard и когда
+        # через него шли проверки.
+        self.wireguard_answers = 3
+        self.return_probes: list[int] = []
         # Сколько секунд занимает TLS-рукопожатие через WARP: на перегруженном
         # узле Cloudflare TCP-соединение открывается сразу, а данные стоят.
         self.warp_delay = 0.05
@@ -483,6 +494,18 @@ class WarpCase(unittest.TestCase):
 
         def tcp_connect(interface, host, port, timeout) -> bool:
             index = [target[0] for target in TARGETS].index(host)
+            if interface == RETURN_IFACE:
+                # Служебный туннель WireGuard: без интерфейса, своего маршрута,
+                # правила для привязанных проверок и рукопожатия с Cloudflare
+                # через него ничего не уходит.
+                link = server.interfaces.get(RETURN_IFACE)
+                if (
+                    link is None or link["kind"] != "wireguard" or not link["up"]
+                    or str(RETURN_TABLE) not in server.routes or RETURN_RULE[0] not in server.rules
+                    or server.handshake_age is None or server.handshake_age > 180
+                ):
+                    return False
+                return index < server.wireguard_answers
             if interface != IFACE:
                 return index < server.direct_answers
             link = server.interfaces.get(IFACE)
@@ -494,9 +517,12 @@ class WarpCase(unittest.TestCase):
             return index < server.warp_answers
 
         def tls_probe(interface, host, port, timeout):
-            self.assertEqual(interface, IFACE, "TLS-проверка идёт только через туннель")
+            self.assertIn(interface, (IFACE, RETURN_IFACE), "TLS-проверка идёт только через туннель")
             if not tcp_connect(interface, host, port, timeout):
                 return None
+            if interface == RETURN_IFACE:
+                server.return_probes.append(server.now)
+                return min(server.warp_delay, timeout)
             if server.tls_outcome is not None:
                 value = server.tls_outcome[[target[0] for target in TARGETS].index(host)]
                 return None if value is None else min(value, timeout)
@@ -507,7 +533,7 @@ class WarpCase(unittest.TestCase):
             return min(delay, timeout)
 
         def fetch_trace(interface, host, timeout):
-            self.assertEqual(interface, IFACE)
+            self.assertIn(interface, (IFACE, RETURN_IFACE))
             return None if server.trace is None else f"fl=0\nh={host}\nwarp={server.trace}\ngateway=off\n"
 
         tools = {"conntrack": "/usr/sbin/conntrack", "unbound-control": "/usr/sbin/unbound-control"}
@@ -563,13 +589,17 @@ class WarpCase(unittest.TestCase):
         -i ТУННЕЛЬ_ДО_ENTRY, цепочку OUTPUT сторож не трогает: трафик самого
         сервера отметки не получает никогда.
         """
-        allowed = STICKY + PERMANENT + SWITCH + self.extra_rules
+        allowed = STICKY + PERMANENT + SWITCH + RETURN_RULE + self.extra_rules
         for rule in self.server.own_rules():
             self.assertIn(rule, allowed)
         for rule in self.server.rules:
             # Правило без отбора увело бы в WARP трафик самого сервера.
             if str(TABLE) in rule[1]:
                 self.assertIn(rule[1][0], ("oif", "iif", "uidrange", "fwmark"))
+            # В таблицу служебного интерфейса ведёт одно правило: для проверок,
+            # привязанных к нему самому.
+            if str(RETURN_TABLE) in rule[1]:
+                self.assertEqual(rule, RETURN_RULE[0])
             if "fwmark" in rule[1]:
                 self.assertIn(rule, STICKY + [item for item in self.extra_rules if "fwmark" in item[1]])
         for (table, chain), rules in self.server.firewall.items():
@@ -581,10 +611,21 @@ class WarpCase(unittest.TestCase):
                 elif "CONNMARK" in rule and chain != BYPASS_CHAIN:
                     self.assertEqual(rule[:2], ["-i", TRANSIT])
         for table, lines in self.server.routes.items():
-            self.assertEqual(table, str(TABLE), "маршруты меняются только в таблице WARP")
+            self.assertIn(table, (str(TABLE), str(RETURN_TABLE)), "маршруты меняются только в таблицах WARP")
+            if table == str(RETURN_TABLE):
+                self.assertEqual(lines, [f"default dev {RETURN_IFACE} scope link"])
+            else:
+                self.assertEqual(lines, [f"default dev {IFACE} scope link"])
         for argv in self.server.calls:
             if argv[:4] == ["ip", "-4", "route", "replace"]:
-                self.assertEqual(argv[-2:], ["table", str(TABLE)])
+                self.assertIn(argv[-4:], (
+                    ["dev", IFACE, "table", str(TABLE)], ["dev", RETURN_IFACE, "table", str(RETURN_TABLE)],
+                ))
+        # Служебный интерфейс есть, только пока трафик идёт через MASQUE, и
+        # никогда - рядом с основным туннелем WireGuard: у них один ключ.
+        if RETURN_IFACE in self.server.interfaces:
+            self.assertEqual(self.server.interfaces.get(IFACE, {}).get("kind"), "tun")
+            self.assertEqual(self.server.interfaces[RETURN_IFACE]["listen_port"], RETURN_PORT)
         for key, rules in self.server.firewall.items():
             for rule in rules:
                 self.assertIn(rule, FIREWALL.get(key, []) + self.extra_firewall.get(key, []))
@@ -2310,13 +2351,24 @@ class MasqueGiveUpTests(MasqueCase):
         moment, _state = self.run_until(1750, lambda state: state["transport"] == "wireguard")
         self.assertEqual(moment, since + 600 + 300)
 
-    def test_healthy_masque_is_never_left(self) -> None:
+    def test_healthy_masque_is_not_left_for_a_silent_wireguard(self) -> None:
+        # Раньше сторож с исправного MASQUE не уходил никогда. Теперь он
+        # проверяет WireGuard в стороне (MasqueReturnTests), но пока тот молчит,
+        # трафик и служба MASQUE остаются как были.
         moment = self.silent_wireguard()
         moment, _state = self.run_until(moment + 30, lambda state: state["mode"] == "warp")
         self.server.calls.clear()
         state = self.ticks(moment + 600, 40, step=600)
         self.assertEqual((state["mode"], state["transport"]), ("warp", "masque"))
-        self.assertEqual(self.server.changes(), [])
+        self.assertEqual(self.server.interfaces[IFACE]["kind"], "tun")
+        for argv in self.server.changes():
+            # Меняется только служебный интерфейс проверки, его таблица и правило.
+            self.assertTrue(
+                RETURN_IFACE in argv or str(RETURN_TABLE) in argv or str(PRIORITY + 4) in argv
+                or (argv[0] == "wg" and argv[2] == RETURN_IFACE),
+                argv,
+            )
+        self.assertEqual(self.server.masque_restarts, 0)
 
     def test_failure_after_days_of_work_gets_the_whole_trial_time(self) -> None:
         moment = self.silent_wireguard()
@@ -3181,6 +3233,384 @@ class TransportTrialTests(MasqueCase):
         state = warp.read_state(self.cfg, 1000)
         self.assertEqual(state["degraded"], {"wireguard": [1], "masque": []})
         self.assertEqual(state["masque_reason"], "")
+
+
+class MasqueReturnTests(MasqueCase):
+    """С исправного MASQUE сторож возвращается на WireGuard, когда тот снова отвечает без задержек.
+
+    MASQUE - запасной протокол: его туннель держит программа, а не ядро, и он
+    заметно медленнее. WireGuard проверяется на служебном интерфейсе, пока
+    трафик идёт через MASQUE: первая проверка через 1800 с, затем раз в 30 с;
+    300 с без задержек - и трафик возвращается. Сроки заданы здесь явно: срок
+    проверок без задержек по умолчанию втрое длиннее (TemplateTests).
+    """
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.document["masque"].update({
+            "return_after_seconds": 1800, "return_hold_seconds": 300, "return_probe_interval_seconds": 30,
+            "return_backoff_max_seconds": 21600, "return_quiet_kbps": 1000, "return_wait_seconds": 3600,
+        })
+        self.cfg = warp.Config(self.document)
+
+    def on_masque(self, start: int = 1000) -> int:
+        """WireGuard замолчал, трафик идёт через MASQUE. Возвращает время, с которого он идёт."""
+        moment = self.silent_wireguard(start)
+        moment, state = self.run_until(moment + 10, lambda state: state["mode"] == "warp", step=10)
+        self.assertEqual(state["transport"], "masque")
+        return moment
+
+    def run_to(self, start: int, end: int, step: int = 10, before=None) -> dict:
+        """Проверки от start до end включительно; before(время) вызывается перед каждой."""
+        state: dict = {}
+        for moment in range(start, end + 1, step):
+            if before is not None:
+                before(moment)
+            state = self.tick(moment)
+        return state
+
+    def return_rows(self, state: dict, now: int) -> dict:
+        return dict((label, value) for label, value, _level in warp.transport_rows(self.cfg, state, now))
+
+    def return_configs(self) -> list[str]:
+        """Серверы Cloudflare, к которым подключался служебный интерфейс."""
+        return [
+            line.split(" = ", 1)[1]
+            for _mode, text in self.server.configs if f"ListenPort = {RETURN_PORT}" in text
+            for line in text.splitlines() if line.startswith("Endpoint = ")
+        ]
+
+    def test_wireguard_that_answers_again_takes_the_traffic_back(self) -> None:
+        since = self.on_masque()
+        self.server.handshake_age = 20
+        state = self.run_to(since + 10, since + 1790)
+        self.assertNotIn(RETURN_IFACE, self.server.interfaces, "первые полчаса на MASQUE WireGuard не проверяется")
+        self.assertEqual(self.server.return_probes, [])
+        self.assertEqual(self.return_rows(state, since + 1790)["Возврат на WireGuard"],
+                         f"проверка WireGuard в {warp.format_time(since + 1800)}")
+        # Служебный интерфейс: тот же ключ, свой порт, своя таблица и одно правило.
+        state = self.tick(since + 1800)
+        self.assertEqual(state["wg_return"]["phase"], "probing")
+        link = self.server.interfaces[RETURN_IFACE]
+        self.assertEqual((link["kind"], link["mtu"], link["up"], link["listen_port"]), ("wireguard", 1280, True, RETURN_PORT))
+        self.assertEqual((link["private"], link["addresses"]), (PRIVATE_KEY, ["172.16.0.2/32"]))
+        self.assertEqual(self.server.routes[str(RETURN_TABLE)], [f"default dev {RETURN_IFACE} scope link"])
+        self.assertEqual(self.server.own_rules(), STICKY + PERMANENT + SWITCH + RETURN_RULE)
+        self.assertEqual(self.server.firewall, FIREWALL, "подмены адреса и отметок на служебном интерфейсе нет")
+        # Трафик всё это время идёт через MASQUE.
+        state = self.run_to(since + 1810, since + 2120)
+        self.assertEqual((state["mode"], state["transport"]), ("warp", "masque"))
+        self.assertEqual(self.server.interfaces[IFACE]["kind"], "tun")
+        self.assertEqual(sorted(set(self.server.return_probes)), list(range(since + 1830, since + 2101, 30)))
+        self.assertEqual(self.return_rows(state, since + 2120)["Возврат на WireGuard"],
+                         "WireGuard проверяется на служебном интерфейсе: без задержек 4 мин из 5 мин")
+        self.assertEqual(self.notices_about("снова идёт по WireGuard"), [])
+        # Пять минут без задержек, трафика через туннель почти нет: возврат.
+        state = self.tick(since + 2130)
+        self.assertEqual((state["mode"], state["transport"], state["masque_reason"]), ("starting", "wireguard", ""))
+        self.assertNotIn(RETURN_IFACE, self.server.interfaces)
+        self.assertNotIn(str(RETURN_TABLE), self.server.routes)
+        self.assertEqual(self.server.own_rules(), STICKY + PERMANENT)
+        self.assertIn(WARP_MARK, self.server.cuts, "соединения через MASQUE обрываются: у WireGuard другой адрес выхода")
+        moment, state = self.run_until(since + 2140, lambda state: state["mode"] == "warp", step=10)
+        self.assertLessEqual(moment - (since + 2130), 80)
+        self.assertEqual(state["transport"], "wireguard")
+        self.assertEqual(self.server.interfaces[IFACE]["kind"], "wireguard")
+        self.assertEqual(self.server.service, "inactive")
+        self.assertEqual(self.marker("transport"), "wireguard\n")
+        # Возврат - не отказ: ни штрафа, ни ухода, одна строка о нём.
+        self.assertEqual((state["penalty"]["masque"], state["departures"]["masque"]), (0, []))
+        self.assertIn("возврат на WireGuard: основной протокол снова отвечает без задержек",
+                      [event["reason"] for event in self.events()])
+        self.tick(moment + 10)
+        self.assertEqual(self.notices_about("снова идёт по WireGuard"), [
+            "AWG EXIT: выход через WARP снова идёт по WireGuard: основной протокол отвечает без задержек, "
+            "сторож вернул трафик с запасного MASQUE."
+        ])
+        self.assertEqual(self.return_rows(state, moment)["Протокол WARP"], "WireGuard")
+
+    def test_silent_wireguard_is_checked_ever_more_rarely_and_masque_keeps_the_traffic(self) -> None:
+        since = self.on_masque()
+        self.server.calls.clear()
+        started = []
+        state: dict = {}
+        for moment in range(since + 30, since + 30000, 30):
+            present = RETURN_IFACE in self.server.interfaces
+            state = self.tick(moment)
+            if not present and RETURN_IFACE in self.server.interfaces:
+                started.append(moment - since)
+        # Через 30 минут, затем отсрочка 30 минут, 1, 2 и 4 часа после каждой неудачи.
+        self.assertEqual(started, [1800, 3630, 7260, 14490, 28920])
+        self.assertEqual(state["wg_return"]["len"], 21600, "дольше 6 часов отсрочка не растёт")
+        self.assertEqual((state["mode"], state["transport"]), ("warp", "masque"))
+        self.assertEqual(self.server.return_probes, [], "без рукопожатия через WireGuard ничего не уходит")
+        # После проверки без рукопожатия следующая идёт к следующему серверу Cloudflare.
+        self.assertEqual(self.return_configs(), [
+            f"{ENDPOINT_ADDRESS}:{port}" for port in (2408, 500, 1701, 4500, 2408)
+        ])
+        self.assertNotIn(RETURN_IFACE, self.server.interfaces)
+        self.assertEqual(self.server.own_rules(), STICKY + PERMANENT + SWITCH)
+        self.assertEqual(self.server.routes, {str(TABLE): [f"default dev {IFACE} scope link"]})
+        self.assertFalse([argv for argv in self.server.calls if argv[0] == "systemctl" and argv[1] != "is-active"])
+        self.assertEqual(self.notices_about("WireGuard, ни MASQUE"), [])
+        self.assertEqual(
+            self.return_rows(state, since + 30000)["Возврат на WireGuard"],
+            f"проверка WireGuard в {warp.format_time(since + 28950 + 21600)}; в прошлый раз: рукопожатия "
+            "WireGuard с Cloudflare нет",
+        )
+
+    def test_slow_wireguard_is_not_returned_to_until_it_is_fast(self) -> None:
+        since = self.on_masque()
+        self.server.handshake_age = 20
+        self.server.warp_delay, self.server.masque_delay = SLOW, FAST
+        state = self.run_to(since + 10, since + 1830)
+        self.assertEqual((state["mode"], state["transport"]), ("warp", "masque"))
+        self.assertNotIn(RETURN_IFACE, self.server.interfaces)
+        self.assertEqual((state["wg_return"]["until"], state["wg_return"]["len"]), (since + 1830 + 1800, 1800))
+        self.assertIn("через WireGuard данные идут с задержкой", state["wg_return"]["note"])
+        # Тот же сервер Cloudflare: рукопожатие было, дело не в нём.
+        self.assertEqual(state["wg_return"]["step"], 0)
+        self.server.warp_delay = FAST
+        # После неудачной проверки WireGuard должен отвечать без задержек вдвое
+        # дольше: перебои идут волнами, и обычного срока хватило бы на затишье
+        # между ними.
+        state = self.run_to(since + 1840, since + 3630 + 330)
+        self.assertEqual((state["mode"], state["transport"]), ("warp", "masque"))
+        self.assertEqual(self.return_rows(state, since + 3630 + 330)["Возврат на WireGuard"],
+                         "WireGuard проверяется на служебном интерфейсе: без задержек 5 мин из 10 мин")
+        state = self.run_to(since + 3630 + 340, since + 3630 + 620)
+        self.assertEqual((state["mode"], state["transport"]), ("warp", "masque"))
+        state = self.tick(since + 3630 + 630)
+        self.assertEqual((state["mode"], state["transport"]), ("starting", "wireguard"))
+
+    def test_one_slow_answer_during_the_five_minutes_starts_the_wait_again(self) -> None:
+        since = self.on_masque()
+        self.server.handshake_age = 20
+        self.server.masque_delay = FAST
+
+        def slow_once(moment: int) -> None:
+            self.server.warp_delay = SLOW if moment == since + 1980 else FAST
+
+        state = self.run_to(since + 10, since + 2200, before=slow_once)
+        self.assertEqual((state["mode"], state["transport"]), ("warp", "masque"))
+        self.assertEqual(state["wg_return"]["phase"], "")
+        self.assertEqual(state["wg_return"]["until"], since + 1980 + 1800)
+        self.assertNotIn(RETURN_IFACE, self.server.interfaces)
+
+    def test_unclean_masque_check_says_nothing_about_wireguard(self) -> None:
+        since = self.on_masque()
+        self.server.handshake_age = 20
+        self.server.masque_delay = FAST
+
+        def stumble(moment: int) -> None:
+            # Одна проверка самого MASQUE с задержкой: у сервера или у Cloudflare.
+            self.server.masque_delay = 1.5 if moment == since + 1860 else FAST
+
+        state = self.run_to(since + 10, since + 1900, before=stumble)
+        self.assertEqual((state["mode"], state["transport"]), ("warp", "masque"))
+        self.assertNotIn(since + 1860, self.server.return_probes)
+        self.assertEqual(sorted(set(self.server.return_probes)), [since + 1830, since + 1870, since + 1900])
+        self.assertEqual((state["wg_return"]["phase"], state["wg_return"]["clean_since"]), ("probing", since + 1830))
+
+    def test_busy_tunnel_delays_the_return_until_a_quiet_moment(self) -> None:
+        since = self.on_masque()
+        self.server.handshake_age = 20
+
+        def traffic(moment: int) -> None:
+            # 5 МБ за 10 секунд - 4 Мбит/с: клиенты пользуются туннелем.
+            if moment <= since + 2330:
+                self.server.tun_received += 5_000_000
+
+        state = self.run_to(since + 10, since + 2130, before=traffic)
+        self.assertEqual((state["mode"], state["transport"], state["wg_return"]["phase"]), ("warp", "masque", "ready"))
+        self.assertEqual(
+            self.return_rows(state, since + 2130)["Возврат на WireGuard"],
+            "WireGuard отвечает без задержек; сторож ждёт затишья в трафике (сейчас 4.0 Мбит/с), не позже "
+            f"{warp.format_time(since + 2130 + 3600)}",
+        )
+        state = self.run_to(since + 2140, since + 2360, before=traffic)
+        self.assertEqual((state["mode"], state["transport"]), ("warp", "masque"), "три тихие проверки ещё не прошли")
+        self.assertIn(RETURN_IFACE, self.server.interfaces)
+        state = self.tick(since + 2370)
+        self.assertEqual((state["mode"], state["transport"]), ("starting", "wireguard"))
+
+    def test_busy_tunnel_is_left_anyway_after_the_longest_wait(self) -> None:
+        self.document["masque"]["return_wait_seconds"] = 600
+        self.cfg = warp.Config(self.document)
+        since = self.on_masque()
+        self.server.handshake_age = 20
+
+        def traffic(_moment: int) -> None:
+            self.server.tun_received += 5_000_000
+
+        state = self.run_to(since + 10, since + 2720, before=traffic)
+        self.assertEqual((state["mode"], state["transport"], state["wg_return"]["phase"]), ("warp", "masque", "ready"))
+        traffic(0)
+        state = self.tick(since + 2730)
+        self.assertEqual((state["mode"], state["transport"]), ("starting", "wireguard"))
+
+    def test_wireguard_that_fails_right_after_the_return_gives_way_to_masque_at_once(self) -> None:
+        since = self.on_masque()
+        self.server.handshake_age = 20
+        state = self.run_to(since + 10, since + 2130)
+        self.assertEqual((state["mode"], state["transport"]), ("starting", "wireguard"))
+        # WireGuard не взял трафик: назад на MASQUE без пяти минут на прямом выходе.
+        self.server.handshake_age = None
+        moment, state = self.run_until(since + 2140, lambda state: state["transport"] == "masque", step=10)
+        self.assertLessEqual(moment - (since + 2130), 40)
+        self.assertEqual(
+            (state["wg_return"]["until"], state["wg_return"]["len"], state["wg_return"]["announce"]),
+            (moment + 3600, 3600, False),
+        )
+        again, state = self.run_until(moment + 10, lambda state: state["mode"] == "warp", step=10)
+        self.assertEqual(state["transport"], "masque")
+        self.assertLessEqual(again - moment, 100)
+        self.assertEqual(self.notices_about("снова идёт по WireGuard"), [])
+        # Следующая проверка WireGuard - вдвое позже обычной.
+        self.server.handshake_age = 20
+        state = self.run_to(again + 10, moment + 3590)
+        self.assertNotIn(RETURN_IFACE, self.server.interfaces)
+        self.tick(moment + 3600)
+        self.assertIn(RETURN_IFACE, self.server.interfaces)
+
+    def test_wireguard_that_breaks_soon_after_the_return_is_checked_later_next_time(self) -> None:
+        since = self.on_masque()
+        self.server.handshake_age = 20
+        self.run_to(since + 10, since + 2130)
+        moment, state = self.run_until(since + 2140, lambda state: state["mode"] == "warp", step=10)
+        self.assertEqual(state["transport"], "wireguard")
+        # Через десять минут WireGuard снова молчит: обычный переход на MASQUE.
+        self.run_to(moment + 10, moment + 600)
+        self.server.handshake_age = None
+        left, state = self.run_until(moment + 610, lambda state: state["transport"] == "masque", step=10)
+        self.assertEqual((state["wg_return"]["until"], state["wg_return"]["len"]), (left + 3600, 3600))
+        self.assertEqual(state["wg_return"]["note"], "после прошлого возврата WireGuard снова работал с перебоями")
+
+    def test_long_healthy_wireguard_forgets_the_failed_returns(self) -> None:
+        since = self.on_masque()
+        self.server.handshake_age = 20
+        self.server.warp_delay, self.server.masque_delay = SLOW, FAST
+        state = self.run_to(since + 10, since + 1830)
+        self.assertEqual(state["wg_return"]["len"], 1800)
+        self.server.warp_delay = FAST
+        state = self.run_to(since + 1840, since + 3630 + 630)
+        self.assertEqual((state["mode"], state["transport"]), ("starting", "wireguard"))
+        moment, state = self.run_until(since + 3630 + 640, lambda state: state["mode"] == "warp", step=10)
+        self.assertEqual((state["transport"], state["wg_return"]["len"]), ("wireguard", 1800))
+        state = self.run_to(moment + 600, moment + 7200, step=600)
+        self.assertEqual(
+            (state["wg_return"]["len"], state["wg_return"]["until"], state["wg_return"]["returned_at"]),
+            (0, 0, None),
+        )
+
+    def test_pinned_masque_is_never_checked_against_wireguard(self) -> None:
+        since = self.on_masque()
+        self.server.handshake_age = 20
+        (self.dir / "lib" / "transport-pin").write_text("masque\n", encoding="utf-8")
+        state = self.run_to(since + 30, since + 6000, step=30)
+        self.assertEqual((state["mode"], state["transport"]), ("warp", "masque"))
+        self.assertEqual(self.server.return_probes, [])
+        self.assertEqual(self.server.wireguard_links_created(), 1, "только первый туннель WireGuard до перехода")
+        self.assertNotIn("Возврат на WireGuard", self.return_rows(state, since + 6000))
+
+    def test_return_can_be_switched_off(self) -> None:
+        self.document["masque"]["return_enabled"] = False
+        self.cfg = warp.Config(self.document)
+        since = self.on_masque()
+        self.server.handshake_age = 20
+        state = self.run_to(since + 30, since + 6000, step=30)
+        self.assertEqual((state["mode"], state["transport"]), ("warp", "masque"))
+        self.assertEqual(self.server.return_probes, [])
+        self.assertNotIn(RETURN_IFACE, self.server.interfaces)
+        self.assertEqual(self.return_rows(state, since + 6000)["Возврат на WireGuard"],
+                         "выключен настройкой; вручную - exit-warp transport wireguard")
+
+    def test_error_in_the_check_never_moves_the_traffic(self) -> None:
+        since = self.on_masque()
+        self.server.handshake_age = 20
+        with mock.patch.object(warp, "probe_return_tunnel", side_effect=RuntimeError("сбой проверки")):
+            state = self.run_to(since + 10, since + 1830)
+        self.assertEqual((state["mode"], state["transport"], state["logic_error"]), ("warp", "masque", ""))
+        self.assertEqual(self.server.own_rules(), STICKY + PERMANENT + SWITCH)
+        self.assertNotIn(RETURN_IFACE, self.server.interfaces)
+        self.assertEqual(state["wg_return"]["until"], since + 1830 + 1800)
+        self.assertTrue([line for line in self.logged if "ошибка при проверке возврата на WireGuard" in line])
+
+    def test_masque_failure_during_the_check_ends_it_without_a_penalty(self) -> None:
+        since = self.on_masque()
+        self.server.handshake_age = 20
+        state = self.run_to(since + 10, since + 1900)
+        self.assertEqual(state["wg_return"]["phase"], "probing")
+        self.server.masque_works = False
+        _moment, state = self.run_until(since + 1910, lambda state: state["mode"] == "direct", step=10)
+        self.assertNotIn(RETURN_IFACE, self.server.interfaces)
+        self.assertEqual(self.server.own_rules(), STICKY + PERMANENT)
+        self.assertEqual((state["wg_return"]["phase"], state["wg_return"]["until"], state["wg_return"]["len"]), ("", 0, 0))
+
+    def test_operator_off_and_down_remove_the_check_interface(self) -> None:
+        since = self.on_masque()
+        self.server.handshake_age = 20
+        self.run_to(since + 10, since + 1830)
+        self.assertIn(RETURN_IFACE, self.server.interfaces)
+        (self.dir / "lib" / "operator").write_text("off\n", encoding="utf-8")
+        state = self.tick(since + 1840)
+        self.assertEqual(state["mode"], "off")
+        self.assertNotIn(RETURN_IFACE, self.server.interfaces)
+        self.assertNotIn(RETURN_RULE[0], self.server.rules)
+        # Команда down снимает и интерфейс, оставшийся без записи в состоянии.
+        self.server.run(["ip", "link", "add", "dev", RETURN_IFACE, "type", "wireguard"])
+        self.server.rules.append(RETURN_RULE[0])
+        self.server.routes[str(RETURN_TABLE)] = [f"default dev {RETURN_IFACE} scope link"]
+        warp.command_down(self.cfg)
+        self.assertNotIn(RETURN_IFACE, self.server.interfaces)
+        self.assertNotIn(RETURN_RULE[0], self.server.rules)
+        self.assertNotIn(str(RETURN_TABLE), self.server.routes)
+
+    def test_check_interface_left_by_a_lost_state_is_removed(self) -> None:
+        since = self.on_masque()
+        self.server.handshake_age = 20
+        self.run_to(since + 10, since + 1830)
+        self.assertIn(RETURN_IFACE, self.server.interfaces)
+        (self.dir / "run" / "state.json").unlink()
+        self.tick(since + 1840)
+        self.assertNotIn(RETURN_IFACE, self.server.interfaces)
+        self.assertNotIn(RETURN_RULE[0], self.server.rules)
+
+    def test_saved_return_state_is_cleaned(self) -> None:
+        path = self.dir / "run" / "state.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({
+            "mode": "warp", "since": 900, "logic": warp.LOGIC_VERSION, "transport": "masque",
+            "wg_return": {
+                "phase": "strange", "until": "soon", "len": 10 ** 9, "step": -5, "started": 990,
+                "clean_since": True, "ready_at": 2000, "note": "x" * 1000, "target": "rm -rf /",
+                "bytes": -1, "kbps": "fast", "quiet": 10 ** 9, "announce": 1,
+            },
+        }), encoding="utf-8")
+        state = warp.read_state(self.cfg, 1000)["wg_return"]
+        self.assertEqual(
+            (state["phase"], state["until"], state["len"], state["step"], state["started"]),
+            ("", 0, 21600, 0, 990),
+        )
+        self.assertEqual((state["clean_since"], state["ready_at"], state["target"]), (None, None, ""))
+        self.assertEqual((state["bytes"], state["kbps"], state["quiet"], state["announce"]), (None, None, 1000, False))
+        self.assertEqual(len(state["note"]), 300)
+        path.write_text(json.dumps({"mode": "warp", "since": 900, "logic": warp.LOGIC_VERSION, "wg_return": "bad"}),
+                        encoding="utf-8")
+        self.assertEqual(warp.read_state(self.cfg, 1000)["wg_return"], warp.empty_return())
+
+    def test_bad_return_settings_are_refused(self) -> None:
+        for key, value in (
+            ("return_after_seconds", 0), ("return_hold_seconds", 0), ("return_probe_interval_seconds", 0),
+            ("return_backoff_max_seconds", 60), ("return_quiet_kbps", -1), ("return_wait_seconds", -1),
+            ("return_interface", IFACE), ("return_interface", TRANSIT), ("return_interface", "Bad name"),
+            ("return_table", TABLE), ("return_listen_port", 51871), ("return_listen_port", 0),
+        ):
+            with self.subTest(key=key, value=value):
+                document = json.loads(json.dumps(self.document))
+                document["masque"][key] = value
+                with self.assertRaises(ValueError):
+                    warp.Config(document)
 
 
 class TransportCommandTests(MasqueCase):
@@ -4534,12 +4964,70 @@ class MasqueRoleTests(unittest.TestCase):
             "unit_dir": "/etc/systemd/system",
             "port": 443,
             "retry_wireguard_seconds": 21600,
+            # Возврат с исправного MASQUE на WireGuard (MasqueReturnTests).
+            "return_enabled": True,
+            "return_after_seconds": 1800,
+            "return_backoff_max_seconds": 21600,
+            "return_hold_seconds": 900,
+            "return_probe_interval_seconds": 30,
+            "return_quiet_kbps": 1000,
+            "return_wait_seconds": 3600,
+            "return_interface": RETURN_IFACE,
+            "return_table": RETURN_TABLE,
+            "return_listen_port": RETURN_PORT,
         })
         cfg = warp.Config(document)
         self.assertEqual((cfg.masque_enabled, cfg.masque_retry_wireguard, cfg.obsolete), (True, 21600, []))
         self.assertEqual(cfg.masque_unit, "kalimera-exit-warp-masque.service")
+        self.assertEqual(
+            (cfg.masque_return_enabled, cfg.masque_return_interface, cfg.masque_return_table, cfg.return_priority),
+            (True, RETURN_IFACE, RETURN_TABLE, PRIORITY + 4),
+        )
         off = warp.Config(json.loads(render_role("config.json.j2", exit_warp_masque_enabled=False)))
         self.assertIs(off.masque_enabled, False)
+        kept = warp.Config(json.loads(render_role("config.json.j2", exit_warp_masque_return_enabled=False)))
+        self.assertIs(kept.masque_return_enabled, False)
+        # Настройки прежней роли без раздела возврата: значения по умолчанию те же.
+        legacy = json.loads(render_role("config.json.j2"))
+        for key in [key for key in legacy["masque"] if key.startswith("return_")]:
+            del legacy["masque"][key]
+        old = warp.Config(legacy)
+        self.assertEqual(
+            (old.masque_return_enabled, old.masque_return_interface, old.masque_return_table,
+             old.masque_return_listen_port, old.masque_return_after, old.masque_return_hold),
+            (True, RETURN_IFACE, RETURN_TABLE, RETURN_PORT, 1800, 900),
+        )
+
+    def test_role_checks_the_return_settings_and_the_audit_knows_the_port(self) -> None:
+        defaults = role_defaults()
+        self.assertIs(defaults["exit_warp_masque_return_enabled"], True)
+        self.assertEqual(
+            (defaults["exit_warp_masque_return_after_seconds"], defaults["exit_warp_masque_return_hold_seconds"],
+             defaults["exit_warp_masque_return_wait_seconds"], defaults["exit_warp_masque_return_quiet_kbps"]),
+            (1800, 900, 3600, 1000),
+        )
+        # Срок из настроек роли доходит до сторожа.
+        self.assertEqual(warp.Config(json.loads(render_role("config.json.j2"))).masque_return_hold, 900)
+        checks = "\n".join(
+            str(item) for item in self.tasks()["Проверка параметров выхода через WARP"]["ansible.builtin.assert"]["that"]
+        )
+        for expected in (
+            "exit_warp_rule_priority | int + 4 < 32766",
+            "exit_warp_masque_return_interface not in [exit_warp_interface, exit_awg_interface]",
+            "exit_warp_masque_return_table | int != exit_warp_table | int",
+            "exit_warp_masque_return_backoff_max_seconds | int >= exit_warp_masque_return_after_seconds | int",
+        ):
+            self.assertIn(expected, checks)
+        audit = (ROOT / "roles" / "operations" / "templates" / "server-audit.sh.j2").read_text(encoding="utf-8")
+        self.assertIn(
+            'known_udp="$known_udp {{ exit_warp_masque_return_listen_port | default((exit_warp_listen_port | '
+            "default(51871) | int) + 1) | int }}\"",
+            audit,
+        )
+        # Смена имени служебного интерфейса или его таблицы снимает прежние, как смена остальных номеров.
+        teardown = str(self.tasks()["Снятие правил WARP, поставленных по прежним номерам"]["when"])
+        self.assertIn("return_interface", teardown)
+        self.assertIn("return_table", teardown)
 
     def test_tun_module_is_loaded_for_usque(self) -> None:
         tasks = self.tasks()
