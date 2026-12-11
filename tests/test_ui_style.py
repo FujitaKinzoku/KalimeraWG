@@ -131,6 +131,53 @@ class ElementTests(unittest.TestCase):
         self.assertTrue(all(line.startswith("  ") for line in lines))
         self.assertEqual(lines[1][:9].strip(), "")
 
+    def test_note_marks_the_first_line_and_keeps_line_breaks(self) -> None:
+        ui = Ui(io.StringIO(), fancy=False, width=48)
+        self.assertEqual(ui.note("OK", "сделано"), ["  ✓ сделано"])
+        self.assertEqual(ui.note("OFF", "уже так"), ["  ○ уже так"])
+        self.assertEqual(ui.note("", "пояснение"), ["    пояснение"])
+        wrapped = ui.note("WARN", "слово " * 16)
+        self.assertGreater(len(wrapped), 1)
+        self.assertTrue(wrapped[0].startswith("  ! слово"))
+        for line in wrapped[1:]:
+            self.assertTrue(line.startswith("    слово"), line)
+        for line in wrapped:
+            self.assertLessEqual(len(line), 48)
+        # Перевод строки в сообщении сохраняется: вторая мысль не сливается с первой.
+        self.assertEqual(ui.note("FAIL", "первая строка\nвторая строка"), ["  ✗ первая строка", "    вторая строка"])
+        fancy = Ui(io.StringIO(), fancy=True, width=48)
+        shown = fancy.note("WARN", "первая\nвторая")
+        self.assertEqual([plain(line) for line in shown], ["  ● первая", "    вторая"])
+        self.assertTrue(all("\x1b[33m" in line for line in shown))
+
+    def test_steps_are_numbered_and_wrap_under_their_text(self) -> None:
+        ui = Ui(io.StringIO(), fancy=False, width=48)
+        lines = ui.steps(["первый шаг", "слово " * 16, "третий"])
+        self.assertEqual(lines[0], "  1. первый шаг")
+        self.assertTrue(lines[1].startswith("  2. слово"))
+        self.assertTrue(lines[2].startswith("     слово"))
+        self.assertEqual(lines[-1], "  3. третий")
+        for line in lines:
+            self.assertLessEqual(len(line), 48)
+        self.assertEqual(ui.steps([]), [])
+
+    def test_width_comes_from_the_stream_the_output_goes_to(self) -> None:
+        # vless-user export ИМЯ > файл: пояснения идут в stderr, и ширина
+        # берётся у него, а не у stdout, которого на экране нет.
+        import os  # noqa: PLC0415
+        import types  # noqa: PLC0415
+        from unittest import mock  # noqa: PLC0415
+
+        stream = types.SimpleNamespace(isatty=lambda: True, fileno=lambda: 7, write=lambda text: None)
+        environment = {key: value for key, value in os.environ.items() if key != "COLUMNS"}
+        with mock.patch.dict(os.environ, environment, clear=True), \
+                mock.patch.object(os, "get_terminal_size", lambda fd: os.terminal_size((72, 20)) if fd == 7 else 1 / 0):
+            self.assertEqual(Ui(stream, fancy=False).width, 71)
+        # COLUMNS по-прежнему главнее; поток без дескриптора берёт ширину как раньше.
+        with mock.patch.dict(os.environ, {"COLUMNS": "64"}):
+            self.assertEqual(Ui(stream, fancy=False).width, 63)
+            self.assertEqual(Ui(io.StringIO(), fancy=False).width, 63)
+
     def test_box_is_closed_on_every_line(self) -> None:
         box = self.ui(width=60).box("WARN", "итог", ["первая", None, "вторая " * 20])
         self.assertTrue(all(len(line) == 60 for line in box))

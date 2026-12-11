@@ -143,7 +143,15 @@ class KalimeraUi:
                 )
         self.fancy = bool(fancy)
         if width is None:
-            width = _ui_shutil.get_terminal_size((100, 24)).columns - 1
+            # Ширина - у того потока, куда идёт вывод: при stdout в файл или
+            # конвейер пояснения в stderr иначе получали бы ширину по умолчанию.
+            columns = 0
+            if not _ui_os.environ.get("COLUMNS", "").isdigit():
+                try:
+                    columns = _ui_os.get_terminal_size(self.stream.fileno()).columns
+                except (AttributeError, OSError, ValueError):
+                    columns = 0
+            width = (columns or _ui_shutil.get_terminal_size((100, 24)).columns) - 1
         self.width = max(48, min(100, int(width)))
 
     def paint(self, text, tone):
@@ -260,6 +268,32 @@ class KalimeraUi:
 
     def hint(self, text):
         return ["  " + self.paint("→ " + str(text), "muted")]
+
+    def note(self, status, text):
+        """Одна мысль с отметкой состояния: итог действия, предупреждение, пояснение."""
+        sign = self.mark(status) or " "
+        tone = status if status in ("WARN", "FAIL", "REBOOT", "OFF") else ""
+        chunks = []
+        # Перевод строки в сообщении сохраняется: отметка стоит у первой строки.
+        for part in str(text).split("\n"):
+            chunks += _ui_textwrap.wrap(part, width=max(16, self.width - 4), break_on_hyphens=False) or [""]
+        lines = []
+        for index, chunk in enumerate(chunks):
+            lead = sign if index == 0 else " "
+            lines.append("  " + lead + " " + (self.paint(chunk, tone) if tone else chunk))
+        return lines
+
+    def steps(self, items):
+        """Что делать дальше, по порядку: номер и действие."""
+        lines = []
+        for number, item in enumerate(items, 1):
+            label = str(number) + "."
+            width = max(16, self.width - 3 - len(label))
+            chunks = _ui_textwrap.wrap(str(item), width=width, break_on_hyphens=False) or [""]
+            for index, chunk in enumerate(chunks):
+                lead = self.paint(label, "title") if index == 0 else " " * len(label)
+                lines.append("  " + lead + " " + chunk)
+        return lines
 
     def out(self, lines):
         for line in lines:

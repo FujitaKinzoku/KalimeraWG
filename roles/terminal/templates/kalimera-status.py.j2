@@ -147,7 +147,15 @@ class KalimeraUi:
                 )
         self.fancy = bool(fancy)
         if width is None:
-            width = _ui_shutil.get_terminal_size((100, 24)).columns - 1
+            # Ширина - у того потока, куда идёт вывод: при stdout в файл или
+            # конвейер пояснения в stderr иначе получали бы ширину по умолчанию.
+            columns = 0
+            if not _ui_os.environ.get("COLUMNS", "").isdigit():
+                try:
+                    columns = _ui_os.get_terminal_size(self.stream.fileno()).columns
+                except (AttributeError, OSError, ValueError):
+                    columns = 0
+            width = (columns or _ui_shutil.get_terminal_size((100, 24)).columns) - 1
         self.width = max(48, min(100, int(width)))
 
     def paint(self, text, tone):
@@ -264,6 +272,32 @@ class KalimeraUi:
 
     def hint(self, text):
         return ["  " + self.paint("→ " + str(text), "muted")]
+
+    def note(self, status, text):
+        """Одна мысль с отметкой состояния: итог действия, предупреждение, пояснение."""
+        sign = self.mark(status) or " "
+        tone = status if status in ("WARN", "FAIL", "REBOOT", "OFF") else ""
+        chunks = []
+        # Перевод строки в сообщении сохраняется: отметка стоит у первой строки.
+        for part in str(text).split("\n"):
+            chunks += _ui_textwrap.wrap(part, width=max(16, self.width - 4), break_on_hyphens=False) or [""]
+        lines = []
+        for index, chunk in enumerate(chunks):
+            lead = sign if index == 0 else " "
+            lines.append("  " + lead + " " + (self.paint(chunk, tone) if tone else chunk))
+        return lines
+
+    def steps(self, items):
+        """Что делать дальше, по порядку: номер и действие."""
+        lines = []
+        for number, item in enumerate(items, 1):
+            label = str(number) + "."
+            width = max(16, self.width - 3 - len(label))
+            chunks = _ui_textwrap.wrap(str(item), width=width, break_on_hyphens=False) or [""]
+            for index, chunk in enumerate(chunks):
+                lead = self.paint(label, "title") if index == 0 else " " * len(label)
+                lines.append("  " + lead + " " + chunk)
+        return lines
 
     def out(self, lines):
         for line in lines:
@@ -866,8 +900,13 @@ def transit_state(in_boot_grace: bool) -> tuple[str, str]:
     return "FAIL", "не обнаружен"
 
 
-def cascade_rows(in_boot_grace: bool) -> list[tuple[str, str, str]]:
-    """Серверы каскада и пути между ними, как их видит этот сервер."""
+def cascade_rows(in_boot_grace: bool, compact: bool = False) -> list[tuple[str, str, str]]:
+    """Серверы каскада и пути между ними, как их видит этот сервер.
+
+    compact - короткий экран при входе: соседние сведения стоят в одной строке
+    (вход клиентов на FRONT, FRONT и CDN на ENTRY), справочная строка «SSH
+    ENTRY» на EXIT не выводится.
+    """
     uptime = f"работает {format_span(boot_uptime())}"
     if ROLE == "front":
         direct = (
@@ -879,13 +918,21 @@ def cascade_rows(in_boot_grace: bool) -> list[tuple[str, str, str]]:
             else "не используется"
         )
         users = vless_user_count()
-        return [
+        rows = [
             ("FRONT · этот сервер", f"{CONFIG['front_user']}@{CONFIG['front_host']}:{CONFIG['front_ssh_port']} · {uptime}", "OK"),
             ("Прямой вход", direct, "OK" if CONFIG["front_direct_enabled"] else "OFF"),
             ("Вход через CDN", cdn, "OK" if CONFIG["front_cdn_enabled"] else "OFF"),
             ("ENTRY", f"{CONFIG['entry_host']}:{CONFIG['front_backend_port']}/TCP · служебный VLESS REALITY", "INFO"),
             ("VLESS-пользователи", str(users), "OK" if users > 0 else "FAIL"),
         ]
+        if compact:
+            ways = []
+            if CONFIG["front_cdn_enabled"]:
+                ways.append(f"через CDN {CONFIG['front_cdn_domain']} ({CONFIG['front_cdn_state']})")
+            if CONFIG["front_direct_enabled"]:
+                ways.append(f"напрямую {CONFIG['front_origin_domain']}")
+            rows[1:3] = [("Вход клиентов", " · ".join(ways) or "не включён", "OK" if ways else "OFF")]
+        return rows
     rows: list[tuple[str, str, str]] = []
     if ROLE == "entry":
         rows.append(("ENTRY · этот сервер", f"{CONFIG['entry_user']}@{CONFIG['entry_host']}:{CONFIG['entry_ssh_port']} · {uptime}", "OK"))
@@ -910,7 +957,16 @@ def cascade_rows(in_boot_grace: bool) -> list[tuple[str, str, str]]:
                 + ("активен" if backend else "НЕ АКТИВЕН"),
                 "OK" if backend else "FAIL",
             ))
-            if CONFIG["front_cdn_enabled"]:
+            if CONFIG["front_cdn_enabled"] and compact:
+                label, _value, level = rows[-1]
+                rows[-1] = (
+                    label,
+                    f"{CONFIG['front_origin_domain'] or CONFIG['front_host']} · приём "
+                    + ("активен" if backend else "НЕ АКТИВЕН")
+                    + f" · CDN {CONFIG['front_cdn_domain']} ({CONFIG['front_cdn_state']})",
+                    level,
+                )
+            elif CONFIG["front_cdn_enabled"]:
                 rows.append(("CDN", f"{CONFIG['front_cdn_domain']} · состояние {CONFIG['front_cdn_state']}", "INFO"))
         balance = soax_balance_row()
         if balance is not None:
@@ -928,7 +984,112 @@ def cascade_rows(in_boot_grace: bool) -> list[tuple[str, str, str]]:
     reverse = reverse_probe_row()
     if reverse is not None:
         rows.append(reverse)
-    rows.append(("SSH ENTRY", f"{CONFIG['entry_user']}@{CONFIG['entry_host']}:{CONFIG['entry_ssh_port']}", "INFO"))
+    if not compact:
+        rows.append(("SSH ENTRY", f"{CONFIG['entry_user']}@{CONFIG['entry_host']}:{CONFIG['entry_ssh_port']}", "INFO"))
+    return rows
+
+
+# --- Короткий экран при входе: что происходит на сервере сейчас ---
+
+ONLINE_SECONDS = 180
+DISK_WARN_PERCENT = 90
+SUBSCRIPTION_OPEN_DIR = Path({{ front_tunnel_subscription_open_dir | default('/run/kalimera-front-subscription-open') | to_json }})
+
+
+def resource_facts() -> dict | None:
+    """Нагрузка, занятая память и занятый диск в процентах; None - узнать не удалось."""
+    try:
+        memory = {}
+        with open("/proc/meminfo", encoding="ascii") as handle:
+            for line in handle:
+                key, _separator, value = line.partition(":")
+                if key in ("MemTotal", "MemAvailable"):
+                    memory[key] = int(value.split()[0])
+        disk = os.statvfs("/")
+        return {
+            "load": os.getloadavg()[0],
+            "cores": os.cpu_count() or 1,
+            "memory": round(100 * (1 - memory["MemAvailable"] / memory["MemTotal"])),
+            "disk": round(100 * (1 - disk.f_bavail / disk.f_blocks)),
+        }
+    except (OSError, KeyError, ValueError, IndexError, ZeroDivisionError):
+        return None
+
+
+def resource_row() -> tuple[str, str, str] | None:
+    """Ресурсы сервера одной строкой. Замечание - только о диске: он кончается насовсем."""
+    facts = resource_facts()
+    if facts is None:
+        return None
+    text = (f"нагрузка {facts['load']:.2f} на {facts['cores']} яд. · память {facts['memory']}% · "
+            f"диск {facts['disk']}%")
+    if facts["disk"] >= DISK_WARN_PERCENT:
+        return "Ресурсы", text + " - место на диске кончается", "WARN"
+    return "Ресурсы", text, "OK"
+
+
+def online_row() -> tuple[str, str, str] | None:
+    """Клиенты AmneziaWG на связи: рукопожатие не старше трёх минут. Только ENTRY."""
+    result = run(["awg", "show", "all", "latest-handshakes"], timeout=4)
+    if result is None or result.returncode != 0:
+        return None
+    profiles = [(CONFIG["entry_client_interface"], "основной")]
+    if CONFIG["mobile_available"]:
+        profiles.append((CONFIG["mobile_interface"], "mobile"))
+    if CONFIG["legacy_available"]:
+        profiles.append((CONFIG["legacy_interface"], "old"))
+    counts = {interface: [0, 0] for interface, _label in profiles}
+    now = time.time()
+    for line in result.stdout.splitlines():
+        fields = line.split()
+        if len(fields) != 3 or fields[0] not in counts:
+            continue
+        counts[fields[0]][1] += 1
+        if fields[2].isascii() and fields[2].isdigit() and 0 < now - int(fields[2]) <= ONLINE_SECONDS:
+            counts[fields[0]][0] += 1
+    online = sum(pair[0] for pair in counts.values())
+    total = sum(pair[1] for pair in counts.values())
+    detail = " · ".join(f"{label} {counts[interface][0]}/{counts[interface][1]}"
+                        for interface, label in profiles if counts[interface][1])
+    text = f"AmneziaWG: на связи {online} из {total}"
+    if len(profiles) > 1 and total:
+        text += f" ({detail})"
+    return "Клиенты", text, "INFO"
+
+
+def open_links_row() -> tuple[str, str, str] | None:
+    """Ссылки подписки, открытые из интернета: только FRONT и только пока они есть."""
+    try:
+        count = sum(1 for item in SUBSCRIPTION_OPEN_DIR.iterdir() if re.fullmatch(r"[A-Za-z0-9_-]{43}", item.name))
+    except OSError:
+        return None
+    if count == 0:
+        return None
+    return ("Подписка", f"ссылок, открытых из интернета: {count}; какие: vless-user list; закрыть: "
+                        "vless-user subscription ИМЯ --close", "WARN")
+
+
+def live_rows(full: bool = False) -> list[tuple[str, str, str]]:
+    """Строки о нынешней работе сервера: клиенты на связи, RU-трафик, ресурсы.
+
+    На коротком экране при входе они стоят в разделе «КАСКАД», на полном -
+    отдельным разделом «СЕЙЧАС» (без RU-трафика: он есть в «МАРШРУТАХ И DNS»).
+    Замечание из этих строк видно на обоих экранах и одинаково входит в итог.
+    """
+    rows: list[tuple[str, str, str]] = []
+    if ROLE == "entry":
+        online = online_row()
+        if online is not None:
+            rows.append(online)
+        if not full:
+            rows.append(("RU-трафик", proxy_route()[0], "INFO"))
+    if ROLE == "front":
+        opened = open_links_row()
+        if opened is not None:
+            rows.append(opened)
+    resources = resource_row()
+    if resources is not None:
+        rows.append(resources)
     return rows
 
 
@@ -1134,8 +1295,17 @@ def component_lines(ui: KalimeraUi) -> list[str]:
     return out
 
 
-def summary_box(ui: KalimeraUi, in_boot_grace: bool, rows: list[tuple[str, str, str]]) -> list[str]:
-    """Итог самодиагностики одним блоком внизу экрана."""
+# Обычные ответы проверок: на коротком экране они стоят одной строкой.
+QUIET_ANSWERS = ("server-audit: все проверки пройдены", "всё актуально", "перезагрузка не требуется")
+
+
+def summary_box(ui: KalimeraUi, in_boot_grace: bool, rows: list[tuple[str, str, str]],
+                brief: bool = False) -> list[str]:
+    """Итог самодиагностики одним блоком внизу экрана.
+
+    brief - короткий экран при входе: проверки без замечаний называются одной
+    строкой, отдельную строку получает только то, что требует внимания.
+    """
     audit_level, audit_text = audit_state(in_boot_grace)
     items: list[tuple[str, str, str]] = [("Полная проверка", audit_text, audit_level)]
     heal = self_heal_row()
@@ -1154,9 +1324,21 @@ def summary_box(ui: KalimeraUi, in_boot_grace: bool, rows: list[tuple[str, str, 
     title = ("все проверки пройдены", "сервер работает, есть замечания", "работа сервера нарушена")[worst]
     signs = {"OK": "✓", "WARN": "!", "REBOOT": "!", "FAIL": "✗", "UPD": "↑"}
     lines: list = []
+    calm: list[str] = []
     for label, text, level in items:
+        # Одной строкой называется только обычный ответ проверки: ответ с
+        # подробностью (например, сбой, который прошёл сам) остаётся строкой.
+        if brief and level == "OK" and (text in QUIET_ANSWERS or text.endswith("сбоев не было")):
+            name = "аудит" if label == "Полная проверка" else label.lower()
+            if name not in calm:
+                calm.append(name)
+            continue
         tone = level if LEVELS.get(level, 0) >= 1 or level == "UPD" else ""
         lines.append((f"{signs.get(level, '·')} {label.ljust(LABEL_WIDTH)}{text}", tone))
+    if calm and not lines:
+        return ui.box(status, f"{ROLE.upper()}: {title} · " + ", ".join(calm))
+    if calm:
+        lines.append(("✓ без замечаний: " + ", ".join(calm), ""))
     return ui.box(status, f"{ROLE.upper()}: {title}", lines)
 
 
@@ -1181,11 +1363,18 @@ def hint(ui: KalimeraUi, full: bool) -> list[str]:
 
 def dashboard(ui: KalimeraUi, login: bool = False) -> list[str]:
     in_boot_grace = boot_uptime() < BOOT_GRACE_SECONDS
-    cascade = cascade_rows(in_boot_grace)
+    cascade = cascade_rows(in_boot_grace, compact=login)
+    if login:
+        # Короткий экран: серверы каскада и что на этом сервере происходит сейчас.
+        cascade += live_rows()
     out = header(ui, "состояние сервера")
     out += ui.section("КАСКАД") + ui.rows(cascade, label_width=LABEL_WIDTH)
     shown = list(cascade)
     if not login:
+        live = live_rows(full=True)
+        if live:
+            out += ui.section("СЕЙЧАС") + ui.rows(live, label_width=LABEL_WIDTH)
+            shown += live
         if ROLE == "entry":
             clients = client_rows()
             out += ui.section("КЛИЕНТЫ") + ui.rows(clients, label_width=LABEL_WIDTH)
@@ -1206,7 +1395,7 @@ def dashboard(ui: KalimeraUi, login: bool = False) -> list[str]:
         protection = protection_rows()
         out += ui.section("ЗАЩИТА") + ui.rows(protection, label_width=LABEL_WIDTH)
         shown += protection
-    out += [""] + summary_box(ui, in_boot_grace, shown) + hint(ui, full=not login)
+    out += [""] + summary_box(ui, in_boot_grace, shown, brief=login) + hint(ui, full=not login)
     return out
 
 
@@ -1549,6 +1738,202 @@ def render_text(ui: KalimeraUi, title: str, lines: list[str]) -> list[str]:
     return out
 
 
+# --- Оформление итогов действий ---
+#
+# Команды, которые что-то меняют (ru-domain add, ru-proxy off, dot-switch и
+# другие), отвечают предложениями: тот же текст читают тесты и другие
+# программы. В терминале шлюз администратора пропускает его через
+# kalimera-status --decorate, и каждая строка получает отметку состояния по
+# смыслу: сделано, уже так и было, предупреждение, отказ. Имена команд в тексте
+# выделяются, строка «Итог: ...» становится рамкой. Текст не меняется и не
+# переставляется.
+#
+# Оформитель стоит в конвейере после команды, которая меняет состояние сервера,
+# поэтому он обязан дочитать её вывод до конца при любом сбое: иначе команда
+# получила бы SIGPIPE посреди изменения. Строки идут по мере поступления;
+# строка без перевода строки, которая простояла дольше DECORATE_IDLE, - это
+# приглашение к вводу, и она выводится как есть.
+
+DECORATE_IDLE = 0.08
+# Порядок проверки: отказ, «уже так и было», предупреждение, остальное «ничего не
+# изменилось», сделано. Отказ и откат стоят первыми: в них есть слова
+# «восстановлена», «выключен», которые иначе читались бы как успех.
+DECORATE_FAIL = re.compile(
+    r"^(FAIL|BAD|ОШИБКА|Ошибка)\b|не выполнен|завершил(ась|ся) ошибкой|из-за ошибки|^Не устранено|"
+    r"не прош[её]л|НЕ ОТВЕЧАЕТ|[Оо]тменено;|предыдущая конфигурация\b.*восстановлена|не запустил|"
+    r"не применен|не создан|не разрешается|недоступ|не установлен|[Кк]оманда \S+ не найдена"
+)
+DECORATE_CALM = re.compile(r"и так |уже (есть|пуст|был|была|выполняется|оставлен|включ|выключ)")
+DECORATE_WARN = re.compile(
+    r"^(ВНИМАНИЕ|Внимание|ВАЖНО|WARN)\b|не удалось|отказывает|не сохранен|не включён|не настроен|не подтвержд|"
+    r"не обновлён|Требуется перезагрузка|сейчас выключен|выключен в текущей конфигурации|не ответил|"
+    r"^Не проверено|не были|вернутся к прежнему|вернётся к прежнему|^Прервано"
+)
+DECORATE_SKIP = re.compile(
+    r"не найден|не был|[Оо]тменено\.|ничего не меняет|не меняется|Изменений нет|^Проверять нечего|"
+    r"^Пробный запуск|пропущен |^Идёт |^Локального переопределения нет"
+)
+# Слово после «не» успехом не считается: «не проверено», «не добавлен».
+DECORATE_DONE = re.compile(
+    r"^(OK|GOOD)\b|(?<![Нн]е )(?:добавлен|удал[её]н|убран|перенес[её]н|включ[её]н|выключен|примен[её]н|очищен|"
+    r"сохран[её]н|создан|проверен|синхронизирован|снят|восстановлен|пройден|подготовлен|закрыт|отозван|"
+    r"прошёл сам)",
+    re.IGNORECASE,
+)
+DECORATE_SUMMARY = re.compile(r"^(Итог(?: проверки)?|Будет|GOOD|BAD): (.+)$")
+# Итог с замечанием: что-то пропущено, отклонено или не найдено.
+DECORATE_TROUBLE = re.compile(
+    r"(?:пропущено|отказывает|не найдено|не было там|не проверено|не ответил|не отвечает)[^,.;]*?\b[1-9]"
+)
+# Имя команды и её аргументы. После имени не идёт продолжение слова или домена
+# (kalimera.uk, maintenance.example.ru - не команды); аргумент - ключ, слово,
+# домен, адрес или ЗАГЛАВНОЕ имя параметра и кончается буквой или цифрой.
+DECORATE_COMMAND = re.compile(
+    r"(?<![\w/.-])(?:sudo )?(?:kalimera(?:-[a-z]+)*|cascade-check|cascade-reboot|vless-user|vpn-user|client-direct|"
+    r"(?:proxy|ru|se|entry)-domain|warp-bypass|proxy-address|proxy-trackers|ru-proxy(?:-set)?|ru-direct-ports|"
+    r"soax-auto|exit-warp|exit-path|awg-[a-z0-9-]+|server-audit|self-heal|update-all|maintenance|"
+    r"dns-status|dot-switch|doh-switch|reality-dest-switch|f2b-reset|ssh-key-audit|domain-route|transport-guard|"
+    r"reverse-probe)(?![\w-]|\.\w)"
+    r"(?: (?:--?[a-z][a-z0-9-]*|[A-Za-z0-9](?:[A-Za-z0-9._:/-]*[A-Za-z0-9])?|[А-ЯЁ]{3,}))*"
+)
+# Строка хода выполнения стирает себя этими знаками: после них начинается новая строка.
+DECORATE_ERASE = "\r\x1b[K"
+
+
+def message_status(text: str) -> str:
+    """Состояние строки итога по её словам; пустое - обычное пояснение."""
+    for status, pattern in (("FAIL", DECORATE_FAIL), ("OFF", DECORATE_CALM), ("WARN", DECORATE_WARN),
+                            ("OFF", DECORATE_SKIP), ("OK", DECORATE_DONE)):
+        if pattern.search(text):
+            return status
+    return ""
+
+
+def emphasize(ui: KalimeraUi, text: str, tone: str) -> str:
+    """Раскрасить строку: команды - ярко, остальное - цветом состояния."""
+    if not ui.fancy:
+        return text
+    parts, last = [], 0
+    for match in DECORATE_COMMAND.finditer(text):
+        if match.start() > last:
+            parts.append(ui.paint(text[last:match.start()], tone) if tone else text[last:match.start()])
+        parts.append(ui.paint(match.group(0), "strong"))
+        last = match.end()
+    if last < len(text):
+        parts.append(ui.paint(text[last:], tone) if tone else text[last:])
+    return "".join(parts)
+
+
+def decorate_line(ui: KalimeraUi, line: str) -> list[str]:
+    """Одна строка вывода команды в общем стиле.
+
+    Строка не переносится: длинную переносит сам терминал, и команду из неё
+    можно скопировать целиком, а длинное значение (отпечаток) не рвётся.
+    """
+    erased = ""
+    while line.startswith(DECORATE_ERASE):
+        erased += DECORATE_ERASE
+        line = line[len(DECORATE_ERASE):]
+    if "\x1b" in line or "\r" in line or line.startswith(MARKUP):
+        # Команда оформила строку сама (цвет, ход выполнения): она идёт как есть.
+        return [erased + line]
+    if not line.strip():
+        return [erased]
+    summary = DECORATE_SUMMARY.match(line)
+    if summary:
+        word, body = summary.group(1), summary.group(2)
+        if word in ("GOOD", "BAD"):
+            box = ui.box("OK" if word == "GOOD" else "FAIL", body)
+        else:
+            trouble = TROUBLE.search(body) or DECORATE_TROUBLE.search(body)
+            box = ui.box("WARN" if trouble else "OK", f"{word.lower()}: {body}")
+        return [erased + box[0], *box[1:]]
+    indent = max(0, min(6, len(line) - len(line.lstrip(" "))))
+    text = line.strip()
+    status = message_status(text)
+    tone = status if status in ("WARN", "FAIL", "OFF") else ""
+    return [f"{erased}  {' ' * indent}{ui.mark(status) or ' '} {emphasize(ui, text, tone)}"]
+
+
+def decorate_stream(ui: KalimeraUi, source: int, target: int) -> None:
+    """Читать вывод команды и печатать его оформленным, строка за строкой."""
+    import select
+
+    pending = b""
+    raw_tail = False
+
+    def put(data: bytes) -> None:
+        while data:
+            data = data[os.write(target, data):]
+
+    def styled(raw: bytes) -> bytes:
+        # Сбой оформления одной строки её не теряет: она идёт как есть.
+        try:
+            line = raw.decode("utf-8", errors="replace").rstrip("\r")
+            return ("\n".join(decorate_line(ui, line)) + "\n").encode("utf-8")
+        except Exception:  # noqa: BLE001
+            return raw + b"\n"
+
+    while True:
+        ready, _, _ = select.select([source], [], [], DECORATE_IDLE if pending else None)
+        if not ready:
+            put(pending)
+            # После приглашения («...: », «...? ») строку завершает ответ человека,
+            # а строка хода выполнения стирает себя сама: дальше вывод команды идёт
+            # с новой строки. Иначе это начало строки, остаток которой придёт
+            # позже и тоже идёт как есть.
+            tail = pending.rstrip(b" ")
+            raw_tail = not (tail.endswith((b":", b"?", b">", b"]")) or pending.endswith((b"\r", b"\r\x1b[K")))
+            pending = b""
+            continue
+        chunk = os.read(source, 65536)
+        if not chunk:
+            break
+        pending += chunk
+        while b"\n" in pending:
+            line, pending = pending.split(b"\n", 1)
+            if raw_tail:
+                put(line + b"\n")
+                raw_tail = False
+            else:
+                put(styled(line))
+    if pending:
+        put(pending if raw_tail else styled(pending))
+
+
+def decorate() -> int:
+    """Служебный режим шлюза администратора: оформить итог действия другой команды."""
+    # Прерывание с клавиатуры получает вся группа процессов. Оформитель его не
+    # замечает и выходит только по концу вывода команды: её последние строки
+    # (что отменено, что осталось) должны дойти до экрана.
+    for name in ("SIGINT", "SIGHUP", "SIGQUIT", "SIGTERM"):
+        try:
+            signal.signal(getattr(signal, name), signal.SIG_IGN)
+        except (OSError, ValueError, AttributeError):
+            pass
+    source, target = sys.stdin.fileno(), sys.stdout.fileno()
+    try:
+        decorate_stream(KalimeraUi(), source, target)
+        return 0
+    except BaseException:  # noqa: BLE001 - команда выше по конвейеру не должна получить SIGPIPE
+        pass
+    # Сбой оформления или экран закрыт: вывод команды дочитывается до конца, по
+    # возможности - на экран без оформления.
+    alive = True
+    while True:
+        try:
+            chunk = os.read(source, 65536)
+        except OSError:
+            return 0
+        if not chunk:
+            return 0
+        if alive:
+            try:
+                os.write(target, chunk)
+            except OSError:
+                alive = False
+
+
 USAGE = "Использование: kalimera-status [--login | --commands | --with-commands]"
 
 
@@ -1568,6 +1953,8 @@ def main() -> int:
         # знак разметки.
         ui.out(render_text(ui, arguments[1][:60], sys.stdin.read().split("\n")))
         return 0
+    if arguments == ["--decorate"]:
+        return decorate()
     if len(arguments) > 1 or (arguments and arguments[0] not in ("--login", "--commands", "--with-commands")):
         print(USAGE, file=sys.stderr)
         return 2

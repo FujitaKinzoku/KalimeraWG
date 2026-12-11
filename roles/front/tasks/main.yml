@@ -119,6 +119,16 @@
       # Без кавычек YAML читает часть кодов стран как да/нет (NO - Норвегия):
       # такое значение сюда приходит не строкой из двух букв и отклоняется.
       - (front_vless_profile_flag | string) is match('^([A-Z]{2})?$')
+      # Пустое значение YAML (null, no, 0) читается как пустая строка: начало
+      # имён тогда отклоняется, а Provider ID считается незаданным.
+      - (front_vless_profile_prefix | default('', true) | string) is match('^[A-Za-z0-9][A-Za-z0-9._-]{0,23}$')
+      - (front_tunnel_subscription_provider_id | default('', true) | string) is match('^[A-Za-z0-9_-]{0,64}$')
+      # Как и у заголовков выше: знак $ совпадает и перед завершающим переводом
+      # строки, поэтому перевод строки проверяется отдельно.
+      - >-
+        [front_vless_profile_prefix | default('', true) | string,
+        front_tunnel_subscription_provider_id | default('', true) | string]
+        | select('search', '[\r\n]') | list | length == 0
     fail_msg: >-
       Аплинк XHTTP должен идти в заголовках (header) или cookie, а не в теле
       GET-запроса: Yandex Cloud CDN отвечает 413 на любой GET с телом. Ключ -
@@ -141,6 +151,10 @@
       не порт Xray или сервера подписки, запас после первого скачивания до 900
       секунд, срок до 168 часов. Значок профиля front_vless_profile_flag - код
       страны из двух заглавных латинских букв в кавычках или пустая строка.
+      Начало имён профилей front_vless_profile_prefix - латиница, цифры, точка,
+      дефис и подчёркивание, до 24 знаков. Provider ID
+      (front_tunnel_subscription_provider_id) - латиница, цифры, дефис и
+      подчёркивание, до 64 знаков, или пустая строка.
   when: front_relay_enabled | default(false) | bool
 
 # До шести попыток с паузой: единственный сбой DNS или медленное рукопожатие с
