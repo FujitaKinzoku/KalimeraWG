@@ -83,6 +83,11 @@
       {{ hostvars[groups['entry'][0]].entry_standby_exit_public_ipv4 | default('') }}
     terminal_summary_standby_exit_interface: >-
       {{ hostvars[groups['entry'][0]].entry_standby_exit_interface | default('awg4') }}
+    # Порт SSH резервного EXIT: карта каскада на ENTRY проверяет связь с ним.
+    terminal_summary_standby_exit_ssh_port: >-
+      {{ (hostvars[groups['exit'][1]].ssh_listen_port |
+          default(hostvars[groups['exit'][1]].ansible_port | default(22)))
+         if groups['exit'] | default([]) | length > 1 else 22 }}
     terminal_summary_front_site: >-
       {{ hostvars[groups['front'][0]].front_site_enabled | default(false) | bool
          if groups['front'] | default([]) | length > 0 else false }}
