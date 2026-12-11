@@ -19,6 +19,36 @@
       changed_when: false
       when: awg_adoption_mode == 'apply'
 
+    # Ревизия конфигурации (scripts/lib/cascade_state.py): установщик передаёт
+    # её при каждом полном применении. В начале сервер записывает, какую ревизию
+    # начал получать, в конце последнего play - что получил её целиком. Отметка
+    # «начато» с другой ревизией, чем «применено», значит, что запуск на этом
+    # сервере до конца не дошёл: это показывают cascade-check и kalimera-status.
+    - name: Каталог отметок ревизии конфигурации
+      ansible.builtin.file:
+        path: /etc/kalimera
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+      when:
+        - awg_adoption_mode == 'apply'
+        - kalimera_revision_id is defined
+        - awg_node_role | default('') in ['entry', 'exit', 'front']
+
+    - name: Отметка начатого применения ревизии конфигурации
+      ansible.builtin.copy:
+        dest: /etc/kalimera/revision-attempt.json
+        content: "{{ lookup('ansible.builtin.template', playbook_dir ~ '/tasks/revision-mark.json.j2') }}"
+        owner: root
+        group: root
+        mode: "0644"
+      changed_when: false
+      when:
+        - awg_adoption_mode == 'apply'
+        - kalimera_revision_id is defined
+        - awg_node_role | default('') in ['entry', 'exit', 'front']
+
     - name: Проверка системного DNS до изменения состояния серверов
       ansible.builtin.shell: |
         set -Eeuo pipefail
@@ -769,6 +799,31 @@
         - apt-daily.timer
         - apt-daily-upgrade.timer
       when: awg_restore_apt | default(true) | bool
+
+    # Все роли применены: сервер записывает ревизию как действующую и убирает
+    # отметку «начато».
+    - name: Отметка применённой ревизии конфигурации
+      ansible.builtin.copy:
+        dest: /etc/kalimera/revision.json
+        content: "{{ lookup('ansible.builtin.template', playbook_dir ~ '/tasks/revision-mark.json.j2') }}"
+        owner: root
+        group: root
+        mode: "0644"
+      changed_when: false
+      when:
+        - awg_adoption_mode | default('') == 'apply'
+        - kalimera_revision_id is defined
+        - awg_node_role | default('') in ['entry', 'exit', 'front']
+
+    - name: Снятие отметки начатого применения ревизии
+      ansible.builtin.file:
+        path: /etc/kalimera/revision-attempt.json
+        state: absent
+      changed_when: false
+      when:
+        - awg_adoption_mode | default('') == 'apply'
+        - kalimera_revision_id is defined
+        - awg_node_role | default('') in ['entry', 'exit', 'front']
 
     - name: Снятие отметки идущего deploy
       ansible.builtin.file:

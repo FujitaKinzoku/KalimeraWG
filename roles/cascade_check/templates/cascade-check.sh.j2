@@ -421,6 +421,42 @@ link_rows() {
     fi
 }
 
+# Сверка ревизий конфигурации. ENTRY участвует в каждом применении, поэтому его
+# отметка - нужная ревизия каскада; сервер с другой отметкой отстал (его не было
+# на связи при deploy или запуск на нём не дошёл до конца). Сервер, который не
+# ответил, уже назван строкой «удалённый отчёт по SSH» и здесь не повторяется.
+revision_of() {
+    awk -F'\t' -v s="$1" '$1 == s && $3 == "ревизия конфигурации" { print $4; exit }' "$rows_file"
+}
+
+revision_rows() {
+    local reference value id segment behind='' unfinished=''
+    value="$(revision_of ENTRY)"
+    reference="${value%% *}"
+    [[ "$reference" =~ ^[0-9a-f]{12}$ ]] || return 0
+    [[ "$value" == *'не завершено'* ]] && unfinished='ENTRY'
+    for segment in EXIT EXIT2 FRONT; do
+        section_absent "$segment" && continue
+        value="$(revision_of "$segment")"
+        [[ -n "$value" ]] || continue
+        id="${value%% *}"
+        if [[ "$value" == *'не завершено'* ]]; then
+            unfinished+="${unfinished:+, }$(section_name "$segment")"
+        elif [[ "$id" != "$reference" ]]; then
+            behind+="${behind:+, }$(section_name "$segment") - ${id}"
+        fi
+    done
+    if [[ -n "$unfinished" ]]; then
+        emit_row LINK WARN 'ревизия конфигурации каскада' "применение не завершено: $unfinished" \
+            'на ENTRY: kalimera-deploy --resume; что применялось: kalimera-deploy --journal'
+    elif [[ -n "$behind" ]]; then
+        emit_row LINK WARN 'ревизия конфигурации каскада' "ENTRY на ревизии $reference, отстают: $behind" \
+            'на ENTRY: kalimera-deploy --resume приведёт серверы к одной ревизии'
+    else
+        emit_row LINK OK 'ревизия конфигурации каскада' "все серверы на ревизии $reference"
+    fi
+}
+
 collect_local() {
     local raw="$work/entry.raw" rc=0
     if [[ ! -x "$report_bin" ]]; then
@@ -974,6 +1010,7 @@ main() {
     if [[ "$front_present" == true ]]; then
         collect_remote FRONT "$front_host" "$front_port"
     fi
+    revision_rows
     if [[ "$tsv" == true ]]; then
         print_rows
     else

@@ -1571,6 +1571,8 @@ def build_tree(s: Session) -> Node:
         act("Ход идущего deploy и его итог", "kalimera-deploy --attach", show=entry,
             note="в том числе после обрыва SSH; Ctrl+C - перестать следить"),
         act("Итоговая сводка установки", "kalimera-deploy --summary", show=entry),
+        act("Журнал операций и ревизия конфигурации", "kalimera-deploy --journal", show=entry,
+            note="что и когда применялось к каскаду, чем кончилось"),
         note="экраны состояния и проверки, ничего не меняют",
     )
 

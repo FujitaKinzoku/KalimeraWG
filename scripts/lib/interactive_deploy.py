@@ -45,6 +45,7 @@ from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
 # Соседний модуль: программа запускается как файл, а тесты загружают её по пути,
 # поэтому каталог добавляется в путь поиска явно.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import cascade_state  # noqa: E402
 import controller_backup  # noqa: E402
 import deploy_detach  # noqa: E402
 import deploy_progress  # noqa: E402
@@ -9099,7 +9100,70 @@ def ansible(
     for key, value in (extra_vars or {}).items():
         rendered = str(value).lower() if isinstance(value, bool) else str(value)
         argv.extend(["-e", f"{key}={rendered}"])
+    # Полное применение получает ревизию конфигурации: серверы записывают её в
+    # начале и в конце site.yml (scripts/lib/cascade_state.py). Ревизия считается
+    # перед каждым запуском: установщик мог изменить inventory в этом же прогоне.
+    revision = cascade_state.OPERATION.revision() if playbook == "playbooks/site.yml" else None
+    if revision is not None:
+        for key, value in cascade_state.extra_vars(revision, cascade_state.OPERATION.run).items():
+            argv.extend(["-e", f"{key}={value}"])
     run_playbook(argv, deploy_progress.stage_kind(playbook, extra_vars))
+    if revision is not None:
+        cascade_state.OPERATION.site_applied(revision)
+
+
+def operation_journal_enabled(production: Path) -> bool:
+    """Ведётся ли журнал операций: выключатель kalimera_operation_journal в group_vars/all."""
+    path = production / "group_vars" / "all" / "main.yml"
+    if not path.is_file():
+        return True
+    try:
+        value = load_yaml(path).get("kalimera_operation_journal", True)
+    except (OSError, ValueError, AttributeError, yaml.YAMLError):
+        return True
+    return value is not False
+
+
+def show_operation_journal(state_root: Path) -> None:
+    """kalimera-deploy --journal: ревизия каскада, история inventory и операции."""
+    lines = cascade_state.journal_lines(state_root)
+    ui = deploy_progress.KalimeraUi()
+    if not ui.fancy:
+        print("\n".join(lines))
+        return
+    out = ui.header("журнал операций", "контроллер")
+    applied = cascade_state.applied_revision(state_root)
+    saved = cascade_state.history(state_root)
+    out += ui.section("РЕВИЗИЯ КАСКАДА")
+    if applied:
+        out += ui.rows([
+            ("Ревизия", str(applied.get("id", "")), "OK"),
+            ("Версия проекта", str(applied.get("version", "")) or "неизвестна", ""),
+            ("Применена", str(applied.get("applied", "")), ""),
+            ("История inventory", f"копий: {len(saved)}"
+             + (f" · {Path(saved[-1]['path']).parent}" if saved else ""), ""),
+        ])
+    else:
+        out += ui.note("OFF", "ещё не записана: её запишет первый полный deploy")
+    items = cascade_state.operations(cascade_state.read_journal(state_root))[-20:]
+    out += ui.section("ОПЕРАЦИИ", "последние внизу")
+    if not items:
+        out += ui.note("OFF", "операций в журнале нет")
+    marks = {"ok": "OK", "failed": "FAIL", "interrupted": "WARN", "": "WARN"}
+    for item in items:
+        outcome = cascade_state.OUTCOMES.get(item["outcome"], item["outcome"])
+        parts = [item["started"] or "?", outcome]
+        if item["seconds"] is not None:
+            parts.append(f"{item['seconds'] // 60} мин {item['seconds'] % 60} с")
+        if item["after"] and item["after"] != item["before"]:
+            parts.append(f"ревизия {item['before'] or 'нет'} -> {item['after']}")
+        out += ui.note(marks.get(item["outcome"], "INFO"), " · ".join(parts))
+        out += ["      " + ui.paint(" ".join(item["arguments"]) or "(без аргументов)", "strong")]
+        if item["message"]:
+            out += ["      " + ui.paint("причина: " + item["message"], "muted")]
+        for note in item["notes"]:
+            out += ["      " + ui.paint(note, "muted")]
+    ui.out(out)
 
 
 def ssh_transition_pending(hosts_document: dict, all_vars: dict) -> bool:
@@ -11099,6 +11163,14 @@ def run_installer() -> None:
         ),
     )
     parser.add_argument(
+        "--journal",
+        action="store_true",
+        help=(
+            "показать журнал операций контроллера: запуски deploy, их итог и ревизию "
+            "конфигурации каскада; ничего не меняет"
+        ),
+    )
+    parser.add_argument(
         "--terminal-only",
         action="store_true",
         help="обновить только оформление терминала и справку без изменения каскада",
@@ -11453,6 +11525,11 @@ def run_installer() -> None:
             parser.error("--attach выполняется отдельно: kalimera-deploy --attach")
         # Обычно ./deploy запускает --attach сам, без пакетов управляющего окружения.
         raise SystemExit(deploy_detach.main(["--attach"]))
+    if args.journal:
+        if deploy_detach.argument_names(sys.argv[1:]) != ["--journal"]:
+            parser.error("--journal выполняется отдельно: kalimera-deploy --journal")
+        show_operation_journal(Path.home() / ".local" / "share" / "awg-iac" / "production")
+        return
     update_flags = [
         name
         for name, value in (
@@ -11722,6 +11799,12 @@ def run_installer() -> None:
         busy = SESSION.acquire(sys.argv[1:])
         if busy:
             fail(busy)
+    # Журнал операций: запись о начале; итог запишет cascade_state.run_recorded.
+    # Ежедневная копия контроллера в журнал не идёт: это не действие оператора.
+    if not read_only and not args.controller_backup and not (lock_only and deploy_busy):
+        cascade_state.OPERATION.begin(
+            sys.argv[1:], repo, production, state_root, enabled=operation_journal_enabled(production)
+        )
     if any(service_commands) and not (production / "hosts.yml").is_file():
         fail(
             "Не найден production inventory: установка не дошла до его создания. "
@@ -13500,4 +13583,4 @@ def run_installer() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    cascade_state.run_recorded(main)
