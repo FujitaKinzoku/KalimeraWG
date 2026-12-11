@@ -703,6 +703,17 @@ class WiringTests(unittest.TestCase):
 
     def test_each_entry_key_runs_one_command_from_the_entry_address(self) -> None:
         task = self.tasks()["Ключи ENTRY - у каждого адрес ENTRY и одна команда"]
+        self.assertEqual(task["ansible.posix.authorized_key"]["key"], "{{ cascade_check_authorized_key_text }}")
+        lines_task = yaml.safe_load(CASCADE_TASKS.with_name("entry_keys.yml").read_text(encoding="utf-8"))[0]
+        text_expression = lines_task["ansible.builtin.set_fact"]["cascade_check_authorized_key_text"]
+        # Разделитель строк - настоящий перевод строки, а не два знака «\n»: в
+        # блочной строке YAML Ansible оставлял бы их буквальными, ключи склеивались
+        # в одну строку, и sshd принимал только первый (так было с ключом client-direct).
+        self.assertIn("| join('\n') }}", text_expression)
+        self.assertNotIn("\\n", text_expression)
+        raw = CASCADE_TASKS.with_name("entry_keys.yml").read_text(encoding="utf-8")
+        self.assertIn('cascade_check_authorized_key_text: "{{', raw)
+        self.assertNotIn("join('\\n')", CASCADE_TASKS.read_text(encoding="utf-8"))
         env = environment()
         env.filters["b64decode"] = lambda value: base64.b64decode(value).decode()
         encode = lambda text: base64.b64encode(text.encode()).decode()  # noqa: E731
@@ -720,9 +731,9 @@ class WiringTests(unittest.TestCase):
         for role, known, count in (("front", True, 4), ("exit", True, 3), ("front", False, 2), ("exit", False, 1)):
             with self.subTest(role=role, known=known):
                 scope = dict(values, awg_node_role=role, cascade_check_remote_keys_known=known)
-                for key, expression in task["vars"].items():
+                for key, expression in lines_task["vars"].items():
                     scope[key] = env.from_string(expression).render(**scope)
-                lines = env.from_string(task["ansible.posix.authorized_key"]["key"]).render(**scope).split("\n")
+                lines = env.from_string(text_expression).render(**scope).split("\n")
                 self.assertEqual(len(lines), count)
                 for line in lines:
                     self.assertTrue(line.startswith('from="198.51.100.10",command="sudo -n /usr/local/'), line)
@@ -734,6 +745,16 @@ class WiringTests(unittest.TestCase):
                     self.assertEqual(lines[-1], 'from="198.51.100.10",command="sudo -n /usr/local/libexec/'
                                                 f'kalimera-remote serve admin",restrict {ADMIN_PUB} admin')
         self.assertTrue(task["ansible.posix.authorized_key"]["exclusive"])
+        # Перед записью роль сама проверяет, что строк столько, сколько ключей.
+        names = [item["name"] for item in yaml.safe_load(
+            CASCADE_TASKS.with_name("entry_keys.yml").read_text(encoding="utf-8"))]
+        self.assertEqual(names, ["Строки ключей ENTRY для пользователя отчёта",
+                                 "Проверка - каждая строка authorized_keys несёт один ключ ENTRY"])
+        order = list(self.tasks())
+        self.assertLess(order.index("Строки ключей ENTRY для пользователя отчёта и их проверка"),
+                        order.index("Ключи ENTRY - у каждого адрес ENTRY и одна команда"))
+        checks = (ROOT / "tests" / "check-ansible-filters.yml").read_text(encoding="utf-8")
+        self.assertIn("ansible.builtin.include_tasks: tasks/check-entry-keys.yml", checks)
 
     def test_report_user_may_run_exactly_the_two_serve_forms(self) -> None:
         sudoers = self.tasks()["Право пользователя отчёта - одна команда через sudo без пароля"]

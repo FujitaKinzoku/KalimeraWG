@@ -274,38 +274,21 @@
          and ((cascade_check_remote_admin_public_key_file.content | default('')) | length > 0) }}
   when: awg_node_role in ['exit', 'front']
 
-# Каждый ключ выполняет только свою команду: отчёт - kalimera-report, второй ключ
-# на FRONT - приём списка «напрямую с телефона», ещё два - команды, присланные
-# ENTRY: просмотр и изменения. exclusive: в файле нет других ключей, поэтому
-# параметры записаны в строке каждого ключа. У ключей команд - restrict: без
-# терминала, пробросов и файла rc, включая запреты будущих версий OpenSSH.
+# Каждый ключ выполняет только свою команду: строки собирает entry_keys.yml и там
+# же проверяет, что в каждой строке один ключ.
+- name: Строки ключей ENTRY для пользователя отчёта и их проверка
+  ansible.builtin.import_tasks: entry_keys.yml
+  when: awg_node_role in ['exit', 'front']
+
+# exclusive: в файле нет других ключей, поэтому параметры записаны в строке
+# каждого ключа.
 - name: Ключи ENTRY - у каждого адрес ENTRY и одна команда
   ansible.posix.authorized_key:
     user: "{{ security_cascade_report_user }}"
-    key: >-
-      {{ ([cascade_check_report_key_line]
-          + ([cascade_check_client_direct_key_line] if awg_node_role == 'front' else [])
-          + ([cascade_check_remote_view_key_line, cascade_check_remote_admin_key_line]
-             if (cascade_check_remote_keys_known | bool) else []))
-         | join('\n') }}
+    key: "{{ cascade_check_authorized_key_text }}"
     state: present
     exclusive: true
     manage_dir: true
-  vars:
-    cascade_check_key_restrictions: no-agent-forwarding,no-port-forwarding,no-X11-forwarding,no-pty
-    cascade_check_report_key_line: >-
-      from="{{ security_cascade_report_source_ipv4 }}",command="sudo -n {{ cascade_check_report_path }} --tsv",{{ cascade_check_key_restrictions }}
-      {{ cascade_check_entry_public_key_file.content | b64decode | trim }}
-    cascade_check_client_direct_key_line: >-
-      from="{{ security_cascade_report_source_ipv4 }}",command="sudo -n {{ cascade_check_client_direct_command }}",{{ cascade_check_key_restrictions }}
-      {{ cascade_check_client_direct_public_key_file.content | b64decode | trim
-         if awg_node_role == 'front' else '' }}
-    cascade_check_remote_view_key_line: >-
-      from="{{ security_cascade_report_source_ipv4 }}",command="sudo -n {{ cascade_check_remote_path }} serve view",restrict
-      {{ cascade_check_remote_view_public_key_file.content | default('') | b64decode | trim }}
-    cascade_check_remote_admin_key_line: >-
-      from="{{ security_cascade_report_source_ipv4 }}",command="sudo -n {{ cascade_check_remote_path }} serve admin",restrict
-      {{ cascade_check_remote_admin_public_key_file.content | default('') | b64decode | trim }}
   when: awg_node_role in ['exit', 'front']
 
 - name: Чтение публичного ключа SSH этого сервера для cascade-check

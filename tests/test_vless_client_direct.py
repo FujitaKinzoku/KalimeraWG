@@ -384,6 +384,11 @@ class WiringTests(unittest.TestCase):
         tasks = yaml.safe_load(CASCADE_TASKS.read_text(encoding="utf-8"))
         by_name = {task["name"]: task for task in tasks}
         task = by_name["Ключи ENTRY - у каждого адрес ENTRY и одна команда"]
+        self.assertEqual(task["ansible.posix.authorized_key"]["key"], "{{ cascade_check_authorized_key_text }}")
+        # Строки собирает отдельный файл задач; настоящим Ansible его проверяет
+        # tests/check-ansible-filters.yml.
+        lines_task = yaml.safe_load(CASCADE_TASKS.with_name("entry_keys.yml").read_text(encoding="utf-8"))[0]
+        text_expression = lines_task["ansible.builtin.set_fact"]["cascade_check_authorized_key_text"]
         env = uplink.environment()
         values = {
             "security_cascade_report_source_ipv4": "198.51.100.10",
@@ -401,9 +406,9 @@ class WiringTests(unittest.TestCase):
         for role, count in (("front", 2), ("exit", 1)):
             with self.subTest(role=role):
                 scope = dict(values, awg_node_role=role)
-                for key, expression in task["vars"].items():
+                for key, expression in lines_task["vars"].items():
                     scope[key] = env.from_string(expression).render(**scope)
-                key = env.from_string(task["ansible.posix.authorized_key"]["key"]).render(**scope)
+                key = env.from_string(text_expression).render(**scope)
                 lines = key.split("\n")
                 self.assertEqual(len(lines), count)
                 self.assertEqual(lines[0], 'from="198.51.100.10",command="sudo -n /usr/local/sbin/kalimera-report '

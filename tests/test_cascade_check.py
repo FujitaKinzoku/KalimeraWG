@@ -1234,7 +1234,8 @@ class KalimeraReportTests(unittest.TestCase):
 
 class CascadeRolePolicyTests(unittest.TestCase):
     def test_report_key_is_limited_to_entry_address_and_one_command(self) -> None:
-        tasks = (ROOT / "roles" / "cascade_check" / "tasks" / "main.yml").read_text(encoding="utf-8")
+        directory = ROOT / "roles" / "cascade_check" / "tasks"
+        tasks = "".join((directory / name).read_text(encoding="utf-8") for name in ("main.yml", "entry_keys.yml"))
         self.assertIn('from="{{ security_cascade_report_source_ipv4 }}"', tasks)
         self.assertIn(
             'command="sudo -n {{ cascade_check_report_path }} --tsv"', tasks
