@@ -1095,16 +1095,24 @@ def enable_ru_proxy(production: Path, vault_password: Path) -> bool:
     else:
         print(f"Прокси отвечает, внешний адрес: {external_ip}")
 
-    expected_ip = prompt(
-        "Ожидаемый внешний IPv4 прокси; пусто - не проверять (нужно для прокси со сменой адреса)",
-        "",
-    ).strip()
+    # С автонастройкой SOAX адрес выхода меняется при каждой смене узла сессии:
+    # заданный ожидаемый адрес проваливал бы каждую проверку сторожа, и прокси
+    # навсегда оставался бы в обходе. Вопрос не задаётся, значение пустое.
+    expected_ip = ""
+    if not entry_vars.get(SOAX_AUTO_KEY):
+        expected_ip = prompt(
+            "Ожидаемый внешний IPv4 прокси; пусто - не проверять (нужно для прокси со сменой адреса)",
+            "",
+        ).strip()
     if expected_ip:
         try:
             expected_ip = str(ipaddress.IPv4Address(expected_ip))
         except ValueError:
             fail("Ожидаемый внешний адрес должен быть IPv4-адресом")
-    current_scope = str(entry_vars.get("entry_ru_proxy_scope", "selected"))
+    # Без записи в inventory область - all, как в роли: каскад, установленный до
+    # появления областей, после смены пароля прокси не должен молча перейти с
+    # «весь российский трафик через прокси» на «только списки».
+    current_scope = str(entry_vars.get("entry_ru_proxy_scope", "all"))
     scope = prompt_proxy_scope(
         current_scope if already_enabled and current_scope in PROXY_SCOPES else "selected"
     )
@@ -1684,6 +1692,29 @@ def soax_password_ok(value: str) -> bool:
     )
 
 
+def soax_api_password_check(value: str) -> None:
+    """Пароль пакета из ответа API SOAX: годится и для входа SOCKS5, и для Vault.
+
+    Значение пришло с сервера, а не введено, и prompt_secret его не видел.
+    Пароль задаёт владелец аккаунта SOAX, поэтому последовательность шаблона
+    Ansible в нём проверяется так же, как во введённом: с ней значение
+    выполнилось бы на управляющем узле от root при первом чтении переменной,
+    а безобидное `{#` ломало бы каждый следующий deploy.
+    """
+    if not soax_password_ok(value):
+        fail(
+            "SOAX вернул пароль пакета, который нельзя использовать для входа SOCKS5 "
+            "(пробелы или длиннее 255 байт). Смените пароль пакета в кабинете SOAX и "
+            "повторите: kalimera-deploy --resume --enable-soax-auto"
+        )
+    if template_marker_problem(value):
+        fail(
+            "SOAX вернул пароль пакета с последовательностью {{, {% или {#: Ansible принимает "
+            "её за начало шаблона, и сохранить такой пароль в Vault нельзя. Смените пароль "
+            "пакета в кабинете SOAX и повторите: kalimera-deploy --resume --enable-soax-auto"
+        )
+
+
 def soax_host(server: object) -> bool:
     """Узел SOAX: soax.com или его поддомен (proxy.soax.com)."""
     host = str(server or "").strip().lower().rstrip(".")
@@ -1796,12 +1827,7 @@ def soax_session_password(from_api: object, vault: dict, proxy_server: str = "")
     """
     saved = str(vault.get(SOAX_AUTO_PASSWORD_KEY) or "")
     if isinstance(from_api, str) and from_api:
-        if not soax_password_ok(from_api):
-            fail(
-                "SOAX вернул пароль пакета, который нельзя использовать для входа SOCKS5 "
-                "(пробелы или длиннее 255 байт). Смените пароль пакета в кабинете SOAX и "
-                "повторите: kalimera-deploy --resume --enable-soax-auto"
-            )
+        soax_api_password_check(from_api)
         if saved and saved != from_api:
             print(
                 "Пароль пакета в SOAX не совпадает с паролем для сессии, сохранённым в Vault "
@@ -2286,11 +2312,19 @@ def soax_traffic_limit_question() -> int | None:
 
 
 def soax_leftover_packages(packages: list[dict], slug: str, source_id: str) -> list[dict]:
-    """Пакеты kalimera-<метка>-..., кроме образца: их, вероятно, создали прошлые запуски."""
+    """Пакеты kalimera-<метка>-..., кроме образца: их, вероятно, создали прошлые запуски.
+
+    Название пакета задаёт владелец аккаунта SOAX, и взятое название пишется в
+    inventory (entry_soax_auto_package_name). Установщик называет свои пакеты
+    только буквами, цифрами и дефисом, поэтому название с последовательностью
+    шаблона Ansible своим быть не может и в список не попадает: записанное в
+    inventory, оно выполнилось бы на управляющем узле от root.
+    """
     prefix = f"kalimera-{slug}-"
     return [
         package for package in packages
         if str(package.get("name") or "").startswith(prefix) and str(package.get("id")) != source_id
+        and not template_marker_problem(str(package.get("name") or ""))
     ]
 
 
@@ -2971,6 +3005,12 @@ def enable_soax_auto(production: Path, vault_password: Path) -> bool:
         fail("Ключу не доступен ни один пакет SOAX: проверьте ограничение ключа по пакетам в кабинете SOAX")
     package = soax_choose_package(packages, str(entry_vars.get("entry_soax_auto_package_id") or ""))
     package_id = str(package["id"])
+    # Идентификатор пришёл из API и пишется в inventory: только UUID, как требует роль.
+    if not soax_program().PACKAGE_RE.fullmatch(package_id):
+        fail(
+            "SOAX вернул идентификатор пакета в незнакомом виде; автонастройка SOAX не включена, "
+            "inventory и Vault не изменены."
+        )
     client = soax_api_client(key, package_id)
     soax_check_package(client, key_info, package, api_error)
     inventory_package = str(entry_vars.get("entry_soax_auto_package_id") or "")
@@ -3189,12 +3229,8 @@ def soax_enable_with_admin_key(
             soax_package_password(admin, package_id, created, api_error)[0] or None, vault, server)
     else:
         password, why = soax_package_password(admin, package_id, created, api_error)
-        if password and not soax_password_ok(password):
-            fail(
-                "SOAX вернул пароль пакета, который нельзя использовать для входа SOCKS5 "
-                "(пробелы или длиннее 255 байт). Смените пароль пакета в кабинете SOAX и "
-                "повторите: kalimera-deploy --resume --enable-soax-auto"
-            )
+        if password:
+            soax_api_password_check(password)
         if not password and created is not None:
             fail(
                 f"Пароль нового пакета не получен: {why}. Повторите команду: установщик возьмёт "
@@ -3228,6 +3264,14 @@ def soax_enable_with_admin_key(
         return source_client.locations(kind, country, network, region, city)
 
     values, country = soax_choose_places(entry_vars, fetch, api_error)
+    # Идентификатор и название пакета пришли из API SOAX. В inventory они
+    # пишутся только в том виде, который проверяет и роль: идентификатор -
+    # UUID, название - без последовательностей шаблона Ansible.
+    if not soax_program().PACKAGE_RE.fullmatch(package_id) or template_marker_problem(package_name):
+        fail(
+            "SOAX вернул идентификатор или название пакета в виде, который нельзя записать в "
+            "inventory. Inventory и Vault не изменены; проверьте пакет в кабинете SOAX → Packages."
+        )
     updates: dict[str, object] = {
         SOAX_AUTO_KEY: True,
         "entry_soax_auto_package_id": package_id,
@@ -9341,7 +9385,11 @@ def schedule_entry_reboot() -> None:
 
 
 BOOT_ID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
-ADHOC_TIMEOUT_SECONDS = 60
+# Больше, чем Ansible сам может прождать: соединение до 30 секунд (timeout в
+# ansible.cfg) и приглашение sudo до 32. При 60 команду на нагруженном сервере
+# обрывали раньше, чем Ansible успевал ответить, и перезагрузка считалась не
+# назначенной, хотя сервер мог её уже принять.
+ADHOC_TIMEOUT_SECONDS = 90
 
 
 def ansible_adhoc(
@@ -10549,6 +10597,11 @@ FEATURE_SWITCHES: tuple[FeatureSwitch, ...] = (
     FeatureSwitch("--disable-dns-via-exit", lambda production, _vault: set_dns_via_exit(production, False)),
     FeatureSwitch("--enable-exit-warp", lambda production, _vault: enable_exit_warp(production)),
     FeatureSwitch("--disable-exit-warp", lambda production, _vault: set_exit_warp(production, False)),
+    # Telegram - до RU-прокси и SOAX: включение автонастройки SOAX спрашивает,
+    # сообщать ли этому каскаду о балансе, только если сообщения уже включены.
+    # При обратном порядке вопрос в общем запуске пропускался.
+    FeatureSwitch("--enable-telegram", lambda production, vault: enable_telegram_monitor(production, vault)),
+    FeatureSwitch("--disable-telegram", lambda production, vault: disable_telegram_monitor(production, vault)),
     FeatureSwitch("--enable-ru-proxy", lambda production, vault: enable_ru_proxy(production, vault)),
     # После RU-прокси: автонастройка SOAX проверяет, что он включён, и видит
     # прокси, включённый в этом же запуске.
@@ -10563,8 +10616,6 @@ FEATURE_SWITCHES: tuple[FeatureSwitch, ...] = (
         lambda production, _vault: set_proxy_refusal_fallback(production, False),
     ),
     FeatureSwitch("--disable-ru-proxy", lambda production, _vault: disable_ru_proxy(production)),
-    FeatureSwitch("--enable-telegram", lambda production, vault: enable_telegram_monitor(production, vault)),
-    FeatureSwitch("--disable-telegram", lambda production, vault: disable_telegram_monitor(production, vault)),
     FeatureSwitch("--enable-front-site", lambda production, _vault: enable_front_site(production)),
     FeatureSwitch("--disable-front-site", lambda production, _vault: disable_front_site(production)),
 )

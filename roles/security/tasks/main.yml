@@ -347,6 +347,25 @@
   failed_when: false
   when: security_default_interface_networkd_unmanaged | default(false) | bool
 
+# Размер таблицы соединений задаётся в sysctl, а его ключ существует, только пока
+# загружен модуль nf_conntrack. При старте sysctl применяется раньше, чем UFW
+# загрузит модуль, и значение было бы пропущено: модуль загружается заранее.
+- name: "Загрузка модуля таблицы соединений при старте"
+  ansible.builtin.copy:
+    dest: /etc/modules-load.d/kalimera-conntrack.conf
+    content: |
+      # Управляется Ansible: модуль нужен до применения sysctl (nf_conntrack_max).
+      nf_conntrack
+    owner: root
+    group: root
+    mode: "0644"
+
+- name: "Загрузка модуля таблицы соединений сейчас"
+  ansible.builtin.command:
+    argv: [/usr/sbin/modprobe, nf_conntrack]
+  changed_when: false
+  failed_when: false
+
 - name: "Установка: безопасность - этап 3"
   ansible.builtin.template:
     src: sysctl.conf.j2
@@ -1099,6 +1118,7 @@
   ansible.builtin.command:
     argv: ["{{ exit_warp_script_path | default('/usr/local/sbin/kalimera-exit-warp') }}", "off"]
     removes: "{{ exit_warp_script_path | default('/usr/local/sbin/kalimera-exit-warp') }}"
+  register: security_exit_warp_off
   failed_when: false
   when:
     - awg_node_role == 'exit'
@@ -1115,6 +1135,25 @@
   when:
     - awg_node_role == 'exit'
     - not (exit_warp_enabled | default(false) | bool)
+
+# Команда off выше записывает выбор оператора, который переживает перезагрузку.
+# Её вызвал deploy, и отметка говорит об этом роли exit_warp: при следующем
+# включении она снимает выбор. Без отметки deploy, прерванный между этими
+# задачами и удалением файлов сторожа, оставлял выход через WARP «выключенным
+# командой exit-warp off» и после --enable-exit-warp.
+- name: "Отметка: выход через WARP выключил deploy, а не оператор"
+  ansible.builtin.copy:
+    dest: "{{ exit_warp_data_dir | default('/var/lib/kalimera-exit-warp') }}/off-by-deploy"
+    content: ""
+    owner: root
+    group: root
+    mode: "0644"
+  failed_when: false
+  when:
+    - awg_node_role == 'exit'
+    - not (exit_warp_enabled | default(false) | bool)
+    - security_exit_warp_off is not skipped
+    - security_exit_warp_off.rc | default(1) == 0
 
 - name: "Разрешение: безопасность - этап 10"
   community.general.ufw:

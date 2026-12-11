@@ -4,7 +4,9 @@ set -Eeuo pipefail
 readonly PROXY_IF={{ entry_ru_proxy_interface | quote }}
 # Проверочные адреса: прокси исправен, если через него ответил хотя бы один.
 readonly -a PROBE_URLS=({% for url in ([entry_ru_proxy_probe_url] + (entry_ru_proxy_probe_fallback_urls | default([]))) | unique %}{{ url | quote }} {% endfor %})
-readonly EXPECTED_IP={{ entry_ru_proxy_expected_ip | default('') | quote }}
+# С автонастройкой SOAX адрес выхода меняется при каждой смене узла сессии, и
+# ожидаемый адрес не сверяется: заданный, он проваливал бы каждую проверку.
+readonly EXPECTED_IP={{ ('' if (entry_soax_auto_enabled | default(false) | bool) else (entry_ru_proxy_expected_ip | default(''))) | quote }}
 readonly CONNECT_TIMEOUT={{ entry_ru_proxy_connect_timeout }}
 readonly MAX_TIME={{ entry_ru_proxy_max_probe_time }}
 readonly FAIL_THRESHOLD={{ entry_ru_proxy_fail_threshold }}
@@ -62,29 +64,75 @@ if systemctl is-active --quiet {{ sing_box_service_name | quote }} && \
     for url in "${PROBE_URLS[@]}"; do
         if [[ "$url" != "$last_url" ]]; then ordered+=("$url"); fi
     done
+    # Один запрос через прокси: печатает внешний адрес или ничего.
+    probe_address() {
+        local answer
+        answer="$(curl --fail --silent --show-error --ipv4 \
+            --interface "$PROXY_IF" --connect-timeout "$2" \
+            --max-time "$3" "$1" 2>/dev/null || true)"
+        # Часть служб отдаёт адрес строкой JSON, в кавычках.
+        answer="${answer//\"/}"
+        if [[ "$answer" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
+            printf '%s' "$answer"
+        fi
+    }
+    # Прокси ответил. Не тот внешний адрес другой проверочный адрес не исправит.
+    accept_address() {
+        probe_ip="$2"
+        if [[ -z "$EXPECTED_IP" || "$probe_ip" == "$EXPECTED_IP" ]]; then
+            probe_ok=true
+            if [[ "$1" != "$last_url" ]]; then
+                printf '%s\n' "$1" >"$STATE_DIR/probe.url"
+            fi
+        fi
+    }
+    # Сколько проверок подряд уже не прошло. Сторож считает неудачные проверки, а
+    # не секунды, поэтому длительность неудачной проверки и есть время до перехода
+    # на прямой выход. Адреса по очереди (15 + 8 + 8 секунд) растягивали его с
+    # полутора минут до трёх. Теперь по очереди идёт только первый адрес исправного
+    # прокси; запасные спрашиваются одновременно, а когда прошлая проверка уже не
+    # прошла - одновременно все, каждый с полным временем: одна проверка
+    # неисправного прокси длится столько же, сколько с одним адресом.
+    previous_failures=0
+    if [[ -r "$STATE_DIR/failure.count" ]]; then
+        read -r previous_failures <"$STATE_DIR/failure.count" || previous_failures=0
+    fi
+    [[ "$previous_failures" =~ ^[0-9]+$ ]] || previous_failures=0
     connect="$CONNECT_TIMEOUT"
     limit="$MAX_TIME"
-    for url in "${ordered[@]}"; do
-        probe_ip="$(curl --fail --silent --show-error --ipv4 \
-            --interface "$PROXY_IF" --connect-timeout "$connect" \
-            --max-time "$limit" "$url" 2>/dev/null || true)"
-        # Часть служб отдаёт адрес строкой JSON, в кавычках.
-        probe_ip="${probe_ip//\"/}"
-        if [[ "$probe_ip" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
-            # Прокси ответил. Не тот внешний адрес другой проверочный адрес не исправит.
-            if [[ -z "$EXPECTED_IP" || "$probe_ip" == "$EXPECTED_IP" ]]; then
-                probe_ok=true
-                if [[ "$url" != "$last_url" ]]; then
-                    printf '%s\n' "$url" >"$STATE_DIR/probe.url"
-                fi
-            fi
-            break
+    together=("${ordered[@]}")
+    if (( previous_failures == 0 )); then
+        first_answer="$(probe_address "${ordered[0]:-}" "$connect" "$limit")"
+        together=("${ordered[@]:1}")
+        if [[ -n "$first_answer" ]]; then
+            accept_address "${ordered[0]:-}" "$first_answer"
+            together=()
         fi
-        # Запасным адресам времени меньше: неисправный прокси не должен
-        # растягивать проверку втрое.
+        # Запасным адресам времени меньше.
         if (( connect > 5 )); then connect=5; fi
         if (( limit > 8 )); then limit=8; fi
-    done
+    fi
+    if [[ -n "${together[*]:-}" ]]; then
+        # Каталог прошлой проверки, если её оборвали посреди запросов.
+        rm -rf "$STATE_DIR"/probe.?????? 2>/dev/null || true
+        probe_dir="$(mktemp -d "$STATE_DIR/probe.XXXXXX")"
+        probe_index=0
+        for url in "${together[@]}"; do
+            probe_address "$url" "$connect" "$limit" >"$probe_dir/$probe_index" &
+            probe_index=$((probe_index + 1))
+        done
+        wait
+        probe_index=0
+        for url in "${together[@]}"; do
+            together_answer="$(cat "$probe_dir/$probe_index" 2>/dev/null || true)"
+            probe_index=$((probe_index + 1))
+            if [[ -n "$together_answer" ]]; then
+                accept_address "$url" "$together_answer"
+                break
+            fi
+        done
+        rm -rf "$probe_dir"
+    fi
 fi
 
 success_file="$STATE_DIR/success.count"

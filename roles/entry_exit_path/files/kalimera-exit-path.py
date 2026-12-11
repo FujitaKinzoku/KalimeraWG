@@ -1177,14 +1177,32 @@ def manage_transports(cfg: Config, state: dict, now: int) -> None:
         if drill_ended:
             entry["transport_drill_until"] = 0
             entry["retest_now"] = True
+        # Просьба проверить прямой транспорт относится к пути на запасном. Путь
+        # уже на прямом (учение не успело его перевести: шёл deploy или путь
+        # отдыхал) проверять нечем, а неснятая отметка считалась бы идущей
+        # проверкой транспорта и не давала закрыть туннель холодного резерва.
+        if entry["transport"] == names[0]:
+            entry["retest_now"] = False
         # Во время deploy интерфейсы перезапускаются: транспорт не меняется, только
         # восстанавливается. Не меняется он и у пути, который отдыхает в холодном
         # резерве: его туннель не проверяется, и судить о транспорте не по чему.
-        target, reason = (
-            (entry["transport"], "")
-            if held or entry.get("cold")
-            else choose_transport(cfg, state, name, now)
-        )
+        if entry.get("cold"):
+            target, reason = entry["transport"], ""
+        elif held:
+            target, reason = entry["transport"], ""
+            # Deploy застал путь на плановой проверке прямого транспорта: путь
+            # только что переведён на прямой, и отвечает ли тот, ещё неизвестно.
+            # Замереть на нём до конца deploy нельзя: если прямой заблокирован,
+            # путь молчал бы весь deploy, проверка handshake останавливала бы
+            # установку, а после неё путь уходил бы в холодный резерв на
+            # неработающем транспорте. Разрешён один переход - обратно на
+            # запасной, когда срок проверки прямого истёк без ответа.
+            if on_trial(entry, now) and len(names) > 1 and entry["transport"] == names[0]:
+                candidate, why = choose_transport(cfg, state, name, now)
+                if candidate != names[0]:
+                    target, reason = candidate, why
+        else:
+            target, reason = choose_transport(cfg, state, name, now)
         if drill_ended and reason == REASON_RETEST:
             reason = REASON_TRANSPORT_DRILL_END
         if target != entry["transport"]:
@@ -2248,7 +2266,10 @@ def reverse_arrival_text(cfg: Config, state: dict, name: str, now: int) -> str:
 
     if healthy:
         steady = int(entry["healthy_since"]) + reverse_quiet_window(cfg)
-        if latest > steady:
+        # Только пока запросы продолжают приходить. Раньше одна случайная пара
+        # запросов оставляла это замечание в exit-path status и cascade-check на
+        # всё время, пока путь работал без сбоев, - хоть на сутки.
+        if latest > steady and now - latest <= reverse_quiet_window(cfg):
             return (
                 f"приходят, хотя путь отвечает: {last_part()}; EXIT не видит пакетов туннеля от ENTRY "
                 "(счётчик интерфейса не растёт или не читается) - reverse-probe status на этом EXIT"
@@ -3739,6 +3760,13 @@ def command_prefer(cfg: Config, args: argparse.Namespace) -> int:
     if previous == target:
         print(f"Предпочитаемый путь уже {label}: ничего не изменено. Состояние: exit-path status")
         return 0
+    # Сразу после загрузки ENTRY состояния ещё нет, и «трафик идёт» читается как
+    # предпочитаемый путь - то есть как тот, что сейчас назначается. Команда
+    # отвечала бы «трафик уже идёт через него», а маршрут молча менялся следующей
+    # проверкой: без проверки нового пути, без сброса прежних соединений и без
+    # записи о переключении. Сначала выполняется обычная проверка.
+    if not (cfg.state_dir / "state.json").exists():
+        tick(cfg)
     write_prefer(cfg, target)
     cfg.preferred = target
     log(
@@ -3872,6 +3900,15 @@ def command_transport_drill(cfg: Config, args: argparse.Namespace) -> int:
         )
         return 1
     seconds = (args.minutes or 5) * 60
+    # Во время deploy транспорт не меняется: учение не началось бы, а его срок
+    # истёк бы впустую.
+    if deploy_in_progress(cfg, int(time.time())):
+        print(
+            "Идёт deploy: транспорт туннелей на это время не меняется. Повторите учебный "
+            "переход после его завершения.",
+            file=sys.stderr,
+        )
+        return 1
     state = read_state(cfg)
     # Учение закрывает прямой транспорт пути на полторы-две минуты. Если путь
     # несёт трафик, трафик должен на это время уйти на другой сервер; когда

@@ -537,7 +537,10 @@ class NginxTemplateTests(unittest.TestCase):
         # Существующие каскады получают прежний файл байт в байт: и без
         # переменной вовсе, и с явным false. Хеши сняты с шаблона до появления
         # сайта (коммит 28db9cc) при тех же значениях: полный файл и заготовка
-        # для получения сертификата.
+        # для получения сертификата. Хеш полного файла пересчитан после аудита
+        # 2026-12-10: в блоках upstream и server 443 добавлена строка
+        # keepalive_requests, а в пояснении к location - новый размер пакета
+        # аплинка; сайта это не касается.
         current = nginx_config(False)
         self.assertEqual(current, nginx_config(False, front_site_active=False))
         self.assertEqual(current, nginx_config(False, front_site_active="False"))
@@ -546,7 +549,7 @@ class NginxTemplateTests(unittest.TestCase):
         self.assertNotIn("root ", current.replace("root /var/www/html;", ""))
         self.assertEqual(
             hashlib.sha256(current.encode("utf-8")).hexdigest(),
-            "af8a359ed37a3e930b219d8bdf109993016ff60b690892fb203d0def53768fde",
+            "6323f5d4fcdbf1e430905379d4c781a5766f3dbdbc4c980876515431bc8305c3",
         )
         for site in (False, True):
             stage = nginx_config(site, front_cert_present=False)

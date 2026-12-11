@@ -262,19 +262,27 @@
           ansible.builtin.assert:
             quiet: true
             that:
-              - sing_box_test_selected.outbounds | map(attribute='tag') | list == ['direct-exit', 'direct-ru', 'proxy-ru']
+              # direct-entry - выход для entry-domain: сайт идёт с адреса ENTRY, мимо RU-прокси.
+              - >-
+                sing_box_test_selected.outbounds | map(attribute='tag') | list ==
+                ['direct-exit', 'direct-ru', 'proxy-ru', 'direct-entry']
               - sing_box_test_selected.outbounds[1].routing_mark is not defined
               - sing_box_test_selected.outbounds[2].routing_mark == '0x2'
               - sing_box_test_selected.outbounds[2].domain_resolver.server == 'entry-split-dns'
+              - sing_box_test_selected.outbounds[3].routing_mark is not defined
               - sing_box_test_selected_proxy_rules | length == 1
               - sing_box_test_selected_proxy_rules[0].outbound == 'proxy-ru'
               - sing_box_test_selected_proxy_rules[0].rule_set == ['front-proxy-domains', 'front-proxy-addresses']
-              - sing_box_test_selected_exits[0].rule_set == ['front-se-domains']
-              - sing_box_test_selected_exits[1].outbound == 'proxy-ru'
-              # Имя разрешается, а внутренний адрес отклоняется раньше любого выхода.
+              # Порядок выходов - как у клиентов AmneziaWG: entry-domain, se-domain, proxy-*.
+              - sing_box_test_selected_exits[0].rule_set == ['front-entry-domains']
+              - sing_box_test_selected_exits[0].outbound == 'direct-entry'
+              - sing_box_test_selected_exits[1].rule_set == ['front-se-domains']
+              - sing_box_test_selected_exits[2].outbound == 'proxy-ru'
+              # Имя разрешается, а внутренний адрес и DNS поверх TLS (порт 853)
+              # отклоняются раньше любого выхода.
               - >-
                 sing_box_test_selected_head ==
-                ['sniff', 'hijack-dns', 'resolve', 'resolve', 'resolve', 'reject', 'reject']
+                ['sniff', 'hijack-dns', 'resolve', 'resolve', 'resolve', 'reject', 'reject', 'reject']
               - >-
                 sing_box_test_selected.route.rules[-(sing_box_test_selected_exits | length):] ==
                 sing_box_test_selected_exits

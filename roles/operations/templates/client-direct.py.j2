@@ -214,6 +214,7 @@ REFUSAL_FILES = (
     Path({{ (entry_proxy_refusals_list_path | default('/etc/awg/proxy-refusals.json')) | to_json }}),
 )
 ENTRY_DOMAIN = "/usr/local/sbin/entry-domain"
+RU_DNS_SYNC = "/usr/local/sbin/awg-ru-dns-sync"
 SECRETS_ENABLED = {{ 'True' if (runtime_secrets_enabled | default(false) | bool) else 'False' }}
 SECRETCTL = {{ (runtime_secrets_ctl_path | default('/usr/local/sbin/kalimera-secretctl')) | to_json }}
 SEAL_PENDING = Path("/run/kalimera-lists.seal-pending")
@@ -459,14 +460,30 @@ def exceptions(groups: dict) -> list:
     dnsmasq и rule-set выбирают самое длинное совпадение: при se-domain
     music.yandex.ru и домене группы yandex.ru музыка идёт через EXIT. vless-user
     оставляет такие имена на каскаде правилом перед «direct». Имя, которое само
-    стоит в группе, остаётся напрямую: группа названа явно.
+    стоит в группе, остаётся напрямую, только если профиль эту группу выбрал: это
+    решает vless-user по выбору групп профиля (direct_plan), поэтому сюда такое
+    имя тоже попадает. Раньше оно пропускалось, и профиль без этой группы
+    отправлял его напрямую вместе с доменом выше, хотя сервер ведёт его через EXIT.
     """
-    names = {entry["name"] for entries in groups.values() for entry in entries}
     suffixes = {entry["name"] for entries in groups.values() for entry in entries if entry["match"] == "suffix"}
     return sorted(
         name for name in read_policy("se-domain")
-        if name not in names and any(name != suffix and under(name, suffix) for suffix in suffixes)
+        if any(name != suffix and under(name, suffix) for suffix in suffixes)
     )
+
+
+def resolver_names() -> list:
+    """Имена групп по умолчанию для российских зон DNS на ENTRY (awg-ru-dns-sync).
+
+    Профиль отправляет эти домены напрямую с телефона, а запрос DNS о них
+    приходит через туннель на ENTRY. Исключения se-domain внутри них сборщик зон
+    оставляет на зарубежной ветке сам. Без FRONT профилей VLESS нет, и имён нет:
+    каскаду только с AmneziaWG список DNS не меняет.
+    """
+    if not FRONT_HOST:
+        return []
+    groups = collect()
+    return sorted({entry["name"] for group in read_default() for entry in groups.get(group, [])})
 
 
 def build_document() -> dict:
@@ -787,6 +804,24 @@ def changing():
         yield
 
 
+def sync_resolver_zones() -> None:
+    """Пересобрать российские зоны DNS: в них входят имена групп по умолчанию.
+
+    Сбой не отменяет изменение списка: зоны пересоберёт следующий deploy или
+    изменение любого списка политики.
+    """
+    if not Path(RU_DNS_SYNC).exists():
+        return
+    try:
+        result = subprocess.run([RU_DNS_SYNC], capture_output=True, text=True, timeout=120, check=False)
+    except (OSError, subprocess.SubprocessError) as error:
+        print(f"Зоны DNS для списка не пересобраны: {type(error).__name__}.", file=sys.stderr)
+        return
+    if result.returncode != 0:
+        reason = (result.stderr or result.stdout).strip().splitlines()[-1:] or ["причина не названа"]
+        print(f"Зоны DNS для списка не пересобраны: {reason[0]}", file=sys.stderr)
+
+
 def finish_change(changed: bool, server: tuple = (True, False, False)) -> int:
     """Сохранить изменение в пакете и передать список на FRONT.
 
@@ -799,6 +834,8 @@ def finish_change(changed: bool, server: tuple = (True, False, False)) -> int:
     already = synced and not SEAL_PENDING.exists()
     if SECRETS_ENABLED and not already and (changed or SEAL_PENDING.exists()):
         sealed = seal_lists()
+    if changed:
+        sync_resolver_zones()
     pushed = push(build_document())
     return 0 if sealed and pushed and server_ok else 1
 
@@ -849,6 +886,12 @@ def command_apply_remove(action: str, raw: list, server: bool) -> int:
             all_groups = collect()
             names = sorted({entry["name"] for group in groups for entry in all_groups[group]
                             if entry["match"] == "suffix"})
+            if action == "remove":
+                # Имя остаётся в entry-domain, пока оно есть в группе, которая в выборе
+                # осталась: приложение целиком входит в несколько групп, и снятие
+                # одной из них убирало домены VK и OK у остальных.
+                kept = {entry["name"] for group in wanted for entry in all_groups[group]}
+                names = [name for name in names if name not in kept]
             exact = sum(1 for group in groups for entry in all_groups[group] if entry["match"] == "exact")
             if exact:
                 print(f"Имён без поддоменов из группы auto: {exact}; в entry-domain они не переносятся.")
@@ -965,6 +1008,7 @@ def main(argv: list | None = None) -> int:
     push_parser = sub.add_parser("push")
     push_parser.add_argument("--quiet", action="store_true")
     sub.add_parser("document", help=argparse.SUPPRESS)
+    sub.add_parser("names", help=argparse.SUPPRESS)
     receipt_parser = sub.add_parser("receipt", help=argparse.SUPPRESS)
     receipt_parser.add_argument("--base64", action="store_true")
     args = parser.parse_args(argv)
@@ -978,10 +1022,23 @@ def main(argv: list | None = None) -> int:
         if args.command == "document":
             sys.stdout.buffer.write(document_bytes(build_document()))
             return 0
+        if args.command == "names":
+            # Только чтение: сборщик зон DNS вызывает команду и из песочницы сторожа.
+            sys.stdout.write("".join(name + "\n" for name in resolver_names()))
+            return 0
         if args.command == "receipt":
             with changing():
                 return command_receipt(encoded=args.base64)
         if args.command == "push":
+            # Пока пакет секретов не разблокирован (первые минуты после перезагрузки
+            # или сбой разблокировки), каталога списков нет, и каждый список читался
+            # бы как пустой: на FRONT ушёл бы список по умолчанию - без своих доменов
+            # и исключений se-domain, со всеми группами.
+            if not POLICY_DIR.is_dir():
+                if args.quiet:
+                    return 0
+                fail(f"Каталог списков {POLICY_DIR} недоступен: секреты ENTRY ещё не разблокированы. "
+                     "Список на FRONT не отправлен.")
             with changing():
                 ok = push(build_document(), quiet=args.quiet)
             # Таймер не помечает службу сбоем из-за недоступного FRONT: причина

@@ -542,6 +542,39 @@ fi
     done <"$DIR/warp-bypass"
 } >"$tmp"
 
+# Очищенный набор заново наполняют только запросы клиентов, а устройство хранит
+# прежний ответ до часа: всё это время остальные имена списка шли бы мимо правила
+# (сайт из proxy-domain - с адреса ENTRY, а не прокси). Поэтому после очистки
+# оставшиеся в наборе имена сразу спрашиваются у dnsmasq - само имя и www. -
+# и их адреса возвращаются в набор. Поддомены, которых здесь не угадать,
+# вернутся с первым запросом клиента. Сбой или нехватка времени не ошибка:
+# наполнение - ускорение, а не условие работы списка.
+readonly REFILL_DNS={{ (entry_client_listen_address | default('')) | quote }}
+flushed_sets=()
+flushed_any=false
+refill_flushed_sets() {
+    [[ -n "$REFILL_DNS" && "$flushed_any" == true ]] || return 0
+    command -v dig >/dev/null 2>&1 || return 0
+    local wanted names
+    wanted=",$(IFS=,; printf '%s' "${flushed_sets[*]}"),"
+    # awk сам ограничивает число имён: head в конвейере оборвал бы его по SIGPIPE.
+    names="$(awk -F/ -v wanted="$wanted" '
+        $1 == "ipset=" {
+            count = split($3, sets, ",")
+            for (i = 1; i <= count; i++)
+                if (index(wanted, "," sets[i] ",") > 0) {
+                    if (++seen > 200) exit
+                    print $2
+                    print "www." $2
+                    break
+                }
+        }' "$OUT")" || return 0
+    [[ -n "$names" ]] || return 0
+    sleep 1
+    timeout 30 xargs -r -P 8 -I '{}' dig +short +time=2 +tries=1 "@$REFILL_DNS" '{}' A \
+        <<<"$names" >/dev/null 2>&1 || true
+}
+
 changed=false
 if [[ ! -f "$OUT" ]] || ! cmp --silent "$tmp" "$OUT"; then
     # Набор адресов очищается, только когда из него убрано имя: его адреса больше
@@ -579,6 +612,8 @@ if [[ ! -f "$OUT" ]] || ! cmp --silent "$tmp" "$OUT"; then
     for policy_set in "${flush_sets[@]}"; do
         if grep -Fxq -- "$policy_set" <<<"$stale_sets"; then
             ipset flush "$policy_set" 2>/dev/null || true
+            flushed_sets+=("$policy_set")
+            flushed_any=true
         fi
     done
     systemctl reset-failed dnsmasq.service 2>/dev/null || true
@@ -593,6 +628,7 @@ sync_reality_rule_sets
 if [[ -x /usr/local/sbin/awg-ru-dns-sync ]]; then
     /usr/local/sbin/awg-ru-dns-sync
 fi
+refill_flushed_sets
 completed=true
 
 if [[ "$action" == sync ]]; then

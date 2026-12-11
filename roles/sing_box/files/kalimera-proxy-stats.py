@@ -31,6 +31,7 @@ ru-proxy traffic).
 from __future__ import annotations
 
 import argparse
+import http.client
 import ipaddress
 import json
 import os
@@ -506,7 +507,10 @@ def fetch(cfg: Config, timeout: float = API_TIMEOUT_SECONDS) -> dict:
         if isinstance(reason, ConnectionRefusedError):
             raise CollectorError(f"sing-box не принимает соединения на {cfg.api}: служба остановлена") from None
         raise CollectorError(f"sing-box недоступен на {cfg.api}: {reason}") from None
-    except (TimeoutError, OSError) as error:
+    except (TimeoutError, OSError, http.client.HTTPException) as error:
+        # HTTPException: ответ оборвался на полуслове (IncompleteRead) - sing-box
+        # перезапускался, пока отдавал список. Это не OSError; без него сборщик
+        # падал, и счётчики за время до перезапуска службы терялись.
         raise CollectorError(f"sing-box не ответил на {cfg.api}: {error.__class__.__name__}") from None
     if len(body) > MAX_RESPONSE_BYTES:
         raise CollectorError("ответ sing-box слишком большой")

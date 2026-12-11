@@ -350,8 +350,10 @@ class FrontBackendRouteTests(unittest.TestCase):
                 rules = self.rules(**variables)
                 first_exit = next(index for index, rule in enumerate(rules) if "outbound" in rule)
                 head = rules[:first_exit]
+                # Последний отказ - DNS поверх TLS (порт 853), как у клиентов AmneziaWG.
                 self.assertEqual([rule.get("action") for rule in head],
-                                 ["sniff", "hijack-dns", "resolve", "resolve", "resolve", "reject", "reject"])
+                                 ["sniff", "hijack-dns", "resolve", "resolve", "resolve", "reject", "reject", "reject"])
+                self.assertEqual(head[7]["port"], 853)
                 private, listed = head[5], head[6]
                 self.assertIs(private["ip_is_private"], True)
                 # ip_is_private не включает адреса операторского NAT.

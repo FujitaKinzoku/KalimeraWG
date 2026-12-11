@@ -19,6 +19,27 @@
   no_log: true
   when: entry_ru_proxy_enabled | bool or reality_fallback_enabled | default(false) | bool
 
+# Прежний совмещённый режим: REALITY принимает сам sing-box RU-прокси, без backend
+# FRONT. Установщик его не создаёт (reality_fallback_enabled и
+# front_backend_enabled он включает вместе с FRONT), а ветка шаблона для него не
+# работает: выход direct-exit помечен меткой EXIT, но все сокеты sing-box
+# привязаны к внешнему интерфейсу (route.default_interface), и зарубежный трафик
+# клиентов REALITY не попадает в туннель до EXIT - его отклоняет защита от выхода
+# с адреса ENTRY. Ту же ошибку в backend FRONT исправили раньше (CHANGELOG, раздел
+# о routing_mark). В этой ветке нет и списков proxy-domain, а имена российских
+# сайтов разрешает зарубежная ветка DNS. Такая настройка останавливается здесь,
+# а не молча ставит неработающий вход.
+- name: "Проверка: REALITY без backend FRONT не поддерживается"
+  ansible.builtin.assert:
+    quiet: true
+    that:
+      - not ((reality_fallback_enabled | default(false) | bool) and not (front_backend_enabled | default(false) | bool))
+    fail_msg: >-
+      В inventory включён reality_fallback_enabled без front_backend_enabled: это прежний
+      совмещённый вход REALITY в sing-box RU-прокси, он не поддерживается (зарубежный трафик
+      его клиентов не доходит до EXIT). Клиентам VLESS нужен FRONT: kalimera-deploy
+      --resume и вопрос о FRONT, либо reality_fallback_enabled: false в group_vars/entry.yml.
+
 - name: "Проверка постоянного локального переопределения RU-прокси"
   ansible.builtin.stat:
     path: "{{ sing_box_runtime_override_path }}"

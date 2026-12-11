@@ -109,10 +109,18 @@ entry_dns_dot_upstreams_resolved: "{{ entry_dns_default_dot_upstreams if ((entry
 # Российские имена в режиме без RU-прокси разрешает Yandex DNS по DoT прямо с ENTRY:
 # их трафик выходит с ENTRY, поэтому и резолвер российский. Это зоны .ru и .рф и списки
 # ru-domain и entry-domain; имена se-domain внутри этих зон остаются на серверах DoT по
-# умолчанию. Остальные имена идут к серверам DoT по умолчанию, как и раньше. С
-# RU-прокси в области all этот путь не используется: там российский DoH идёт через
-# прокси. В области selected российские сети выходят напрямую с ENTRY, поэтому путь
-# работает так же, как без прокси, и имена proxy-domain разрешаются им же.
+# умолчанию. Остальные имена идут к серверам DoT по умолчанию, как и раньше. В
+# области selected российские сети выходят напрямую с ENTRY, поэтому путь работает
+# так же, как без прокси, и имена proxy-domain разрешаются им же.
+# С RU-прокси в области all dnsmasq, пока прокси работает, отправляет российские
+# имена в российский DoH через прокси, и до Unbound они не доходят. Но доходят во
+# всех остальных случаях, и трафик в каждом из них выходит с ENTRY: прокси отказал
+# или выключен командой ru-proxy off (dnsmasq переводит зоны и списки на Unbound);
+# имя из entry-domain вне .ru и .рф (строки server= у списка нет); sing-box сам
+# открывает прямое соединение с ENTRY по имени. Раньше в этой области российских
+# зон в Unbound не было, и такие имена разрешала зарубежная ветка: серверы DoT за
+# рубежом или резолвер EXIT, то есть сайт получал запрос от адреса EXIT или WARP,
+# а соединение - с ENTRY. Поэтому зоны собираются в любой области.
 # Зоны собирает awg-ru-dns-sync в файл 91-awg-ru-dot.conf. Значение false возвращает
 # прежнее поведение: все имена через серверы DoT по умолчанию.
 entry_dns_ru_dot_enabled: true
@@ -126,7 +134,33 @@ entry_dns_ru_dot_upstreams:
     tls_name: common.dot.dns.yandex.net
 # Российское имя для проверки после сборки зон и в awg-health.
 entry_dns_ru_dot_probe_name: yandex.ru
-entry_dns_ru_dot_active: "{{ (entry_dns_ru_dot_enabled | bool) and ((not (entry_ru_proxy_enabled | default(false) | bool)) or ((entry_ru_proxy_scope | default('all')) == 'selected')) }}"
+entry_dns_ru_dot_active: "{{ entry_dns_ru_dot_enabled | bool }}"
+# Имена, к которым ENTRY обращается сам и со своего адреса: шлюз RU-прокси,
+# адреса, по которым сторож проверяет прокси, API SOAX. Их тоже разрешает
+# российский DoT с ENTRY. Раньше они шли зарубежной веткой, а в режиме «DNS через
+# EXIT» - резолвером EXIT: когда оба пути до EXIT недоступны дольше срока кэша,
+# sing-box не мог найти шлюз SOAX, сторож - свои проверочные адреса, и исправный
+# российский прокси считался отказавшим. Адреса IP в список не попадают.
+entry_dns_ru_dot_service_names: >-
+  {{
+    (
+      (
+        [entry_proxy_server | default('', true) | string]
+        + (([entry_ru_proxy_probe_url | default('', true)] + (entry_ru_proxy_probe_fallback_urls | default([], true)))
+           | map('string') | map('urlsplit', 'hostname') | list)
+        if (entry_ru_proxy_enabled | default(false) | bool) else []
+      )
+      + (
+        [entry_soax_auto_api_base | default('', true) | string | urlsplit('hostname')]
+        if (entry_soax_auto_enabled | default(false) | bool) else []
+      )
+    )
+    | select('string') | map('lower')
+    | select('match', '^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?[.])+[a-z][a-z0-9-]*$')
+    | unique | list
+  }}
+# Наибольший срок жизни ответа DNS у клиента, секунд (cache-max-ttl Unbound).
+entry_dns_cache_max_ttl: 3600
 # Шифрованный DNS клиентов (DoH). Браузер, который видит в системе адрес известного
 # публичного резолвера (приложение AmneziaVPN ставит 1.1.1.1), сам переходит на DoH
 # и спрашивает имена у этого резолвера, а не у ENTRY. Тогда на него не действуют

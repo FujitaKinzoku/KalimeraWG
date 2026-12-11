@@ -137,7 +137,7 @@
   'probe_targets': entry_exit_path_probe_targets,
   'probe_quorum': entry_exit_path_probe_quorum | int,
   'probe_timeout_seconds': entry_exit_path_probe_timeout_seconds | int,
-  'fail_threshold': entry_exit_path_fail_threshold | int,
+  'fail_threshold': ([entry_exit_path_fail_threshold | int, entry_exit_path_fail_threshold_with_warp | default(4) | int] | max) if (exit_warp_enabled | default(false) | bool) else (entry_exit_path_fail_threshold | int),
   'failback_seconds': entry_exit_path_failback_seconds | int,
   'drill_seconds': entry_exit_path_drill_seconds | int,
   'slow_probe_seconds': entry_exit_path_slow_probe_seconds | float,

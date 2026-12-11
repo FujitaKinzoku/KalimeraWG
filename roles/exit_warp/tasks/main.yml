@@ -25,6 +25,17 @@
       - exit_warp_listen_port | int >= 1024
       - exit_warp_listen_port | int <= 65535
       - exit_warp_listen_port | int != exit_awg_listen_port | default(443) | int
+      # То, что сторож сам отвергает при чтении настроек. Без этих проверок
+      # deploy проходил, а сторож с таким значением завершал каждую команду с
+      # ошибкой: правила WARP оставались без присмотра, и exit-warp off не работал.
+      - exit_warp_endpoint_addresses | default([]) | map('string') | map('ansible.utils.ipv4') | select | list | length == exit_warp_endpoint_addresses | default([]) | length
+      - exit_warp_endpoint_ports | default([]) | length >= 1
+      - exit_warp_endpoint_ports | map('int') | select('lt', 1) | list | length == 0
+      - exit_warp_endpoint_ports | map('int') | select('gt', 65535) | list | length == 0
+      - exit_warp_start_seconds | int >= 0
+      - exit_warp_masque_port | int >= 1
+      - exit_warp_masque_port | int <= 65535
+      - exit_warp_probe_timeout_seconds | float > 0
       - exit_warp_mss | int <= exit_warp_mtu | int - 40
       - exit_warp_probe_targets | length >= exit_warp_probe_quorum | int
       - exit_warp_probe_quorum | int >= 1
@@ -407,6 +418,57 @@
     - awg_node_role == 'exit'
     - exit_warp_enabled | bool
 
+# Правила и маршруты сторож ставит и снимает по номерам из своих настроек. Если
+# номера или интерфейсы в inventory изменились, прежние правила остались бы
+# ничьими и стояли раньше новых: при отказе WARP сторож сообщал бы «напрямую»,
+# а трафик клиентов и запросы резолвера шли бы в неработающий туннель. Поэтому
+# до записи новых настроек всё снимается по прежним; сторож ставит заново.
+- name: Прежние настройки сторожа WARP
+  ansible.builtin.slurp:
+    src: "{{ exit_warp_config_dir }}/config.json"
+  register: exit_warp_previous_config
+  failed_when: false
+  when:
+    - awg_node_role == 'exit'
+    - exit_warp_enabled | bool
+
+- name: Снятие правил WARP, поставленных по прежним номерам
+  ansible.builtin.command:
+    argv: ["{{ exit_warp_script_path }}", down]
+  vars:
+    exit_warp_previous: "{{ exit_warp_previous_config.content | b64decode | from_json }}"
+  when:
+    - awg_node_role == 'exit'
+    - exit_warp_enabled | bool
+    - exit_warp_previous_config.content is defined
+    - >-
+      (exit_warp_previous.rule_priority | default(exit_warp_rule_priority) | int != exit_warp_rule_priority | int)
+      or (exit_warp_previous.table | default(exit_warp_table) | int != exit_warp_table | int)
+      or (exit_warp_previous.interface | default(exit_warp_interface) != exit_warp_interface)
+      or (exit_warp_previous.transit_interface | default(exit_awg_interface) != exit_awg_interface)
+
+# Выход через WARP мог выключить не оператор, а прерванный deploy (роль security,
+# задача перед снятием правила пересылки): его отметка снимает этот выбор.
+- name: Поиск отметки о выключении выхода через WARP при deploy
+  ansible.builtin.stat:
+    path: "{{ exit_warp_data_dir }}/off-by-deploy"
+  register: exit_warp_off_by_deploy
+  when:
+    - awg_node_role == 'exit'
+    - exit_warp_enabled | bool
+
+- name: Снятие выключения, которое оставил прерванный deploy
+  ansible.builtin.file:
+    path: "{{ exit_warp_data_dir }}/{{ item }}"
+    state: absent
+  loop:
+    - operator
+    - off-by-deploy
+  when:
+    - awg_node_role == 'exit'
+    - exit_warp_enabled | bool
+    - exit_warp_off_by_deploy.stat.exists | default(false)
+
 - name: Настройки сторожа WARP
   ansible.builtin.template:
     src: config.json.j2
@@ -515,12 +577,14 @@
 
 # Первая проверка выполняется сразу: интерфейс и постоянные правила появляются
 # до конца deploy. Трафик переходит на WARP позже, когда туннель подтвердит
-# исправность. Код возврата не проверяется: отказ WARP deploy не останавливает.
+# исправность. Отказ WARP deploy не останавливает; останавливает только код 2 -
+# сторож не принял собственные настройки и не выполнит ни одной команды.
 - name: Первая проверка сторожа WARP
   ansible.builtin.command:
     argv: ["{{ exit_warp_script_path }}", tick]
+  register: exit_warp_first_tick
   changed_when: false
-  failed_when: false
+  failed_when: exit_warp_first_tick.rc == 2
   when:
     - awg_node_role == 'exit'
     - exit_warp_enabled | bool

@@ -3,6 +3,11 @@ security_sysctl_file: /etc/sysctl.d/90-awg-managed.conf
 # Через сколько секунд после panic ядро перезагружает сервер. 0 - не перезагружать
 # (поведение Ubuntu по умолчанию: сервер висит до ручного сброса).
 security_kernel_panic_reboot_seconds: 10
+# Размер таблицы соединений ядра (net.netfilter.nf_conntrack_max). 0 - выбрать по
+# памяти сервера: 65536 записей до 900 МБ, 131072 до 4 ГБ, 262144 выше. Ядро само
+# на сервере с 1 ГБ берёт около 7,5 тысячи, и таблицу заполняет один клиент с
+# торрентами (roles/security/templates/sysctl.conf.j2).
+security_conntrack_max: 0
 security_disable_ipv6: true
 security_ifupdown_backup_dir: "{{ awg_backup_root }}/security/network"
 security_disable_unmanaged_networkd_wait_online: true

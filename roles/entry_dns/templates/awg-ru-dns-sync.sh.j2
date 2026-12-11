@@ -12,6 +12,12 @@
 # напрямую с ENTRY. Имена proxy-domain dnsmasq в этой области тоже отправляет сюда,
 # поэтому они входят в российские зоны: ответ даёт тот же Yandex DNS, но с кэшем.
 #
+# С RU-прокси в области all зоны тоже собираются. Пока прокси работает, dnsmasq
+# отправляет российские имена в российский DoH через прокси, и сюда они не
+# доходят. Доходят, когда прокси отказал или выключен, когда имя из entry-domain
+# лежит вне .ru и .рф и когда sing-box сам открывает прямое соединение с ENTRY по
+# имени: во всех этих случаях трафик выходит с ENTRY, и резолвер нужен российский.
+#
 # Файл зон отдельный от 90-awg-dot.conf: dot-switch удаляет в том файле все строки
 # forward-addr и дописывает новые в конец, то есть в последнюю зону.
 set -Eeuo pipefail
@@ -40,6 +46,23 @@ readonly runtime_dir={{ (entry_dns_ru_dot_runtime_dir | default('/run')) | quote
 readonly dns_port={{ entry_dns_default_port | int }}
 readonly probe_name={{ (entry_dns_ru_dot_probe_name | default('yandex.ru')) | quote }}
 readonly -a static_zones=({% for zone in entry_dns_ru_dot_zones %}{{ zone | quote }}{{ '' if loop.last else ' ' }}{% endfor %})
+{# Имена серверов каскада в профилях VLESS: телефон в России разрешает их через
+   туннель (так устроен клиент), и ответ должен быть для России, а не для места
+   EXIT. Берутся у первого FRONT, как в kalimera-dns-warm. #}
+{% set front_host = hostvars[(groups | default({})).get('front', [])[0]] if ((groups | default({})).get('front', []) | length > 0) else {} %}
+{% set service_names = ((entry_dns_ru_dot_service_names | default([])) + [front_host.front_cdn_domain | default('', true), front_host.front_direct_domain | default('', true)]) | select('string') | map('lower') | select | unique | list %}
+# Имена, к которым ENTRY и клиенты VLESS обращаются из России: шлюз и API
+# RU-прокси, проверочные адреса сторожа (entry_dns_ru_dot_service_names), домены
+# FRONT из профилей клиентов. Разрешаются российским DoT, как списки ниже.
+readonly -a service_names=({% for name in service_names %}{{ name | quote }}{{ '' if loop.last else ' ' }}{% endfor %})
+# Домены, которые профили VLESS отправляют напрямую с телефона (client-direct):
+# запрос DNS о них всё равно приходит через туннель на ENTRY, а соединение идёт с
+# российского адреса телефона. Резолвер для них - российский, иначе сайт получает
+# запрос от зарубежного резолвера и выдаёт телефону узел для места EXIT.
+readonly client_direct={{ (awg_client_direct_path | default('/usr/local/sbin/client-direct')) | quote }}
+# Переключатель путей до EXIT: он направляет Unbound на резолвер рабочего пути.
+readonly path_service={{ (entry_exit_path_service_name | default('kalimera-exit-path.service')) | quote }}
+readonly path_timer={{ (entry_exit_path_timer_name | default('kalimera-exit-path.timer')) | quote }}
 readonly -a ru_upstreams=({% for upstream in entry_dns_ru_dot_upstreams %}{{ (upstream.address ~ '@853#' ~ upstream.tls_name) | quote }}{{ '' if loop.last else ' ' }}{% endfor %})
 
 {# Дальше обычный bash без подстановок. Блок raw нужен из-за выражений вида
@@ -103,6 +126,24 @@ collect() {
         while IFS= read -r name; do
             russian["$name"]=1
         done < <(list_names proxy-domain)
+    fi
+    # Адрес IP вместо имени (шлюз прокси задан адресом) зоной не становится.
+    for name in "${service_names[@]}"; do
+        [[ "$name" =~ ^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]*$ ]] || continue
+        russian["$name"]=1
+    done
+    # Список client-direct отдаёт сама команда: в нём и группы из файлов выпуска,
+    # и свои домены. Её сбой зоны не срывает: они собираются без этих имён.
+    if [[ -x "$client_direct" ]]; then
+        local direct_names=''
+        if direct_names="$("$client_direct" names 2>/dev/null)"; then
+            while IFS= read -r name; do
+                [[ "$name" =~ ^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]] || continue
+                russian["$name"]=1
+            done <<<"$direct_names"
+        else
+            echo 'Список client-direct не прочитан: зоны собраны без его имён.' >&2
+        fi
     fi
 
     mapfile -t se_names < <(list_names se-domain | sort -u)
@@ -240,12 +281,19 @@ if [[ "$restart" == true ]] && systemctl is-active --quiet unbound.service; then
         fi
         exit 1
     }
+    # После перезапуска Unbound снова смотрит на серверы из файла, а при холодном
+    # резерве это резолвер только основного EXIT. Если трафик идёт через резервный,
+    # зарубежные имена не разрешались бы до следующей проверки переключателя путей
+    # (до десяти секунд, с пустым кэшем): проверка запускается сразу.
+    if systemctl is-active --quiet "$path_timer" 2>/dev/null; then
+        systemctl start --no-block "$path_service" 9>&- 2>/dev/null || true
+    fi
 fi
 committed=false
 
 if [[ "$active" == true ]]; then
     echo "Зоны российских имён применены: ${#russian[@]} через российский DoT, исключений se-domain: ${#exceptions[@]}."
 else
-    echo 'Зоны российских имён удалены: работает RU-прокси или режим выключен.'
+    echo 'Зоны российских имён удалены: режим выключен (entry_dns_ru_dot_enabled: false).'
 fi
 {% endraw %}

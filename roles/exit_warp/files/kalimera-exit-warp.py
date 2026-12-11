@@ -396,7 +396,7 @@ class Config:
         # WARP; через сколько секунд после возврата соединения, оставшиеся на
         # прямом выходе, переводятся на WARP (0 - не переводить).
         self.drain_seconds = int(document.get("drain_seconds", 120))
-        self.direct_linger_seconds = int(document.get("direct_linger_seconds", 900))
+        self.direct_linger_seconds = int(document.get("direct_linger_seconds", 0))
         # Переподключение туннеля, пока трафик идёт напрямую, а перебои
         # продолжаются: через столько секунд после ухода и после каждого
         # предыдущего переподключения; последний срок повторяется.
@@ -660,6 +660,8 @@ def empty_state(cfg: Config, now: int) -> dict:
         "linger_at": None,
         # С какого времени нынешний протокол пробуется на прямом выходе.
         "attempt_since": None,
+        # С какого момента проверки вне WARP идут без единой чистой (decide).
+        "unclean_since": None,
         # Ответил ли протокол хоть раз за эту попытку.
         "attempt_answered": False,
         # Второй уход за час: второй протокол пробуется раньше.
@@ -674,7 +676,7 @@ def empty_state(cfg: Config, now: int) -> dict:
                    "forced": False, "what": "", "before": None, "measure_at": None, "skip": 0},
         "samples": [],
         # Держатся ли соединения своего пути: проверяется один раз после запуска.
-        "sticky": {"checked": False, "ok": False, "reason": ""},
+        "sticky": {"checked": False, "ok": False, "reason": "", "retry": False},
         # Действуют ли правила мимо WARP: служебные адреса и список warp-bypass.
         "exceptions": {"ok": True, "reason": ""},
         "logic_error": "",
@@ -699,8 +701,14 @@ EPISODE_KEYS = {
 }
 
 
-def clean_episode(value, now: int) -> dict | None:
-    """Период перебоев из состояния или /var/lib; None, если его нет или он испорчен."""
+def clean_episode(value, now: int, live: bool = False) -> dict | None:
+    """Период перебоев из состояния или /var/lib; None, если его нет или он испорчен.
+
+    Срок давности в неделю - только для записи из /var/lib после перезагрузки.
+    Период из рабочего состояния (live) не устаревает: на сервере, где WARP не
+    работает дольше недели, напоминания прекращались на седьмой день, а сообщение
+    о восстановлении не приходило вовсе.
+    """
     if not isinstance(value, dict):
         return None
     episode: dict = {}
@@ -711,13 +719,13 @@ def clean_episode(value, now: int) -> dict | None:
         elif kind is not int and not isinstance(item, kind):
             item = kind()
         episode[key] = item
-    if not 0 < episode["start"] <= now or now - episode["start"] > 7 * STATE_MAX_AGE:
+    if not 0 < episode["start"] <= now or (not live and now - episode["start"] > 7 * STATE_MAX_AGE):
         return None
     episode["transports"] = [name for name in episode["transports"] if name in TRANSPORTS][:4]
     if episode["transport_at_start"] not in TRANSPORTS:
         episode["transport_at_start"] = "wireguard"
     for key in ("departures", "direct_seconds", "degraded_seconds"):
-        episode[key] = max(0, min(int(episode[key]), 7 * STATE_MAX_AGE))
+        episode[key] = max(0, min(int(episode[key]), (366 if live else 7) * STATE_MAX_AGE))
     return episode
 
 
@@ -883,8 +891,18 @@ def clamp_v2(cfg: Config, state: dict, saved: dict, now: int) -> None:
         ):
             lulls.append([int(item[0]), int(item[1])])
     state["lulls"] = lulls[-LULLS_KEPT:]
-    for key in ("clean_since", "stall_since", "last_sample_at", "attempt_since", "frozen_at"):
+    for key in ("clean_since", "stall_since", "last_sample_at", "frozen_at"):
         state[key] = stamp(saved.get(key), now)
+    # Начало попытки на нынешнем протоколе не устаревает: от него отсчитывается
+    # срок до пробы другого протокола, а на прямом выходе оно не обновляется.
+    # Через сутки отметка считалась несуществующей, срок каждый раз отсчитывался
+    # от нынешней проверки, и другой протокол не пробовался уже никогда.
+    # Отбрасывается только отметка из будущего (часы перевели назад).
+    for key in ("attempt_since", "unclean_since"):
+        value = saved.get(key)
+        state[key] = (
+            value if isinstance(value, int) and not isinstance(value, bool) and 0 < value <= now + 1 else None
+        )
     state["drain_until"] = future_stamp(saved.get("drain_until"), now, cfg.drain_seconds + 60)
     state["linger_at"] = future_stamp(saved.get("linger_at"), now, cfg.direct_linger_seconds + 60)
     state["attempt_answered"] = saved.get("attempt_answered") is True
@@ -923,12 +941,15 @@ def clamp_v2(cfg: Config, state: dict, saved: dict, now: int) -> None:
         "checked": sticky.get("checked") is True,
         "ok": sticky.get("ok") is True,
         "reason": str(sticky.get("reason") or "")[:200],
+        # Правила не создались из-за разового сбоя команды: следующая проверка
+        # пробует снова (ensure_sticky).
+        "retry": sticky.get("retry") is True,
     }
     state["logic_error"] = str(saved.get("logic_error") or "")[:300]
     state["obsolete_noted"] = str(saved.get("obsolete_noted") or "")[:200]
     state["backoff"] = clean_backoff(saved.get("backoff", state["backoff"]), cfg)
     if "episode" in saved:
-        state["episode"] = clean_episode(saved.get("episode"), now)
+        state["episode"] = clean_episode(saved.get("episode"), now, live=True)
     day = saved.get("notices_day")
     if isinstance(day, dict) and isinstance(day.get("day"), str):
         state["notices_day"] = {
@@ -1475,6 +1496,11 @@ def tunnel_intact(cfg: Config, transport: str) -> bool:
     if interface_kind(cfg) != ("tun" if transport == "masque" else "wireguard"):
         return False
     route = run(["ip", "-4", "route", "show", "table", str(cfg.table)])
+    # Команда не выполнилась (разовый сбой, тайм-аут): о маршруте ничего не
+    # известно, и это не повод сразу уводить трафик с WARP и обрывать соединения.
+    # Пропавший маршрут покажут и следующая проверка, и проверки связи.
+    if route.returncode != 0:
+        return True
     wanted = ["default", "dev", cfg.interface]
     return any(line.split()[:3] == wanted for line in route.stdout.splitlines())
 
@@ -1646,14 +1672,21 @@ def ensure_sticky(cfg: Config, state: dict) -> None:
     sticky = state["sticky"]
     if not sticky["checked"]:
         reason = sticky_supported(cfg)
-        sticky.update({"checked": True, "ok": not reason, "reason": reason})
+        sticky.update({"checked": True, "ok": not reason, "reason": reason, "retry": False})
         if reason:
             log(f"соединения клиентов при переключении WARP обрываются: {reason}")
-    if not sticky["ok"]:
+    # Правила не создались в прошлую проверку: это мог быть разовый сбой команды
+    # (нехватка памяти, тайм-аут ip или iptables), и попытка повторяется. Раньше
+    # один такой сбой выключал отметки до перезагрузки сервера: каждое
+    # переключение WARP потом обрывало все соединения клиентов. Навсегда отметки
+    # выключаются, только если ip rule или iptables не узнают собственное правило.
+    retrying = bool(sticky.get("retry")) and not sticky["ok"]
+    if not sticky["ok"] and not retrying:
         remove_sticky(cfg)
         return
+    created = "правила отметок соединений не создаются"
     ready, changed = ensure_rules(sticky_rules(cfg))
-    reason = "" if ready else "правила отметок соединений не создаются"
+    reason = "" if ready else created
     if ready and changed:
         # Правило, которое ip rule показывает не так, как его добавили, сторож
         # добавлял бы заново при каждой проверке.
@@ -1666,15 +1699,22 @@ def ensure_sticky(cfg: Config, state: dict) -> None:
         if run([*IPTABLES, "-t", table, "-C", chain, *rule]).returncode == 0:
             continue
         if run([*IPTABLES, "-t", table, "-A", chain, *rule]).returncode != 0:
-            reason = "правила отметок соединений не создаются"
+            reason = created
         elif run([*IPTABLES, "-t", table, "-C", chain, *rule]).returncode != 0:
             # iptables не узнаёт только что добавленное правило: без этой
             # проверки копии копились бы каждые 10 секунд.
             reason = "iptables не узнаёт добавленное правило отметок"
     if reason:
-        sticky.update({"ok": False, "reason": reason})
-        log(f"соединения клиентов при переключении WARP обрываются: {reason}")
+        if sticky["ok"] or not retrying:
+            log(f"соединения клиентов при переключении WARP обрываются: {reason}")
+        sticky.update({"ok": False, "reason": reason, "retry": reason == created})
         remove_sticky(cfg)
+    elif retrying:
+        # Отметки снова ставятся. Соединения, открытые без них, первая смена
+        # режима забудет, как после запуска сервера.
+        sticky.update({"ok": True, "reason": "", "retry": False})
+        state["unmarked_flows"] = True
+        log("правила отметок соединений восстановлены")
 
 
 def forget_unmarked(cfg: Config, state: dict) -> None:
@@ -2496,6 +2536,10 @@ def send_notices(cfg: Config, state: dict, now: int) -> bool:
         return bool(before)
     kept = [notice for notice in before if now - int(notice.get("at") or 0) <= NOTICE_KEEP_SECONDS]
     if kept:
+        # Отправитель ждёт Telegram не дольше, чем сторож ждёт его самого: иначе
+        # оборванная здесь отправка могла всё же дойти, а следующая проверка слала
+        # то же сообщение снова.
+        os.environ["KALIMERA_NOTIFY_MAX_TIME"] = str(max(1, cfg.notice_timeout - 2))
         code = run(cfg.notify_command + [str(kept[0]["text"])], timeout=cfg.notice_timeout).returncode
         if code in (0, 3):
             kept = kept[1:]
@@ -2941,8 +2985,13 @@ def trial_due(cfg: Config, state: dict, transport: str, now: int) -> bool:
     since = state["attempt_since"] if state["attempt_since"] is not None else now
     wait = cfg.transport_trial_soon_seconds if state["switch_soon"] else cfg.transport_trial_seconds
     # Нынешняя проверка тоже с задержкой: пока протокол снова работает, накопленный
-    # срок на нём ближе к возврату, чем проба другого с нуля.
-    if now - int(since) < wait or not (int(state["fail"]) > 0 or state["problem"]):
+    # срок на нём ближе к возврату, чем проба другого с нуля. Задержкой считается и
+    # проверка, которая не сбой, но и не чистая, если чистых не было весь срок:
+    # иначе «наполовину медленный» туннель держал бы трафик на прямом выходе
+    # сколько угодно, не давая попробовать другой протокол.
+    unclean = state.get("unclean_since")
+    lingering = unclean is not None and now - int(unclean) >= wait
+    if now - int(since) < wait or not (int(state["fail"]) > 0 or state["problem"] or lingering):
         return False
     other = other_transport(transport)
     if state["nothing_answers"]:
@@ -2994,6 +3043,7 @@ def start_trial(cfg: Config, state: dict, transport: str, now: int) -> None:
     set_transport(state, other, now)
     state.update({
         "credit": 0, "attempt_since": now, "attempt_answered": False, "switch_soon": False, "lulls": [],
+        "unclean_since": None,
         "clean_since": None, "hard_run": 0, "fail": 0,
     })
     state["redial"].update({"at": now, "step": 0, "verifying": 0})
@@ -3120,6 +3170,7 @@ def decide(cfg: Config, state: dict, profile: dict, transport: str, checks: dict
     follow_redial(cfg, state, profile, transport, checks, now)
     score = float(state["quality"][transport])
     if mode == "warp":
+        state["unclean_since"] = None
         if int(state["hard_run"]) >= cfg.fail_threshold:
             depart(cfg, state, transport, "hard", str(checks.get("reason") or ""), now)
         elif score < cfg.quality_leave:
@@ -3148,6 +3199,19 @@ def decide(cfg: Config, state: dict, profile: dict, transport: str, checks: dict
             state["credit"] = 0
         elif quality >= 1:
             state["credit"] = min(cfg.hold_max, int(state["credit"]) + step)
+        # С какого момента проверки идут без единой чистой. Туннель, который
+        # часами «наполовину медленный» (часть адресов отвечает с задержкой), не
+        # копит срок до возврата, но и сбоем не считается: fail остаётся нулём.
+        # Раньше в таком состоянии не пробовался другой протокол, а включение
+        # после запуска тянулось без конца и без сообщения (см. trial_due).
+        if quality >= 1 and checks.get("ok"):
+            state["unclean_since"] = None
+        elif state.get("unclean_since") is None:
+            state["unclean_since"] = now
+        lingering = (
+            state["unclean_since"] is not None
+            and now - int(state["unclean_since"]) >= cfg.transport_trial_seconds
+        )
         follow_warp_flows(cfg, state, checks, now)
         hold, _why = hold_seconds(cfg, state, transport, now)
         verifying = int(state["redial"]["verifying"]) > 0
@@ -3162,7 +3226,7 @@ def decide(cfg: Config, state: dict, profile: dict, transport: str, checks: dict
             depart(cfg, state, transport, kind, str(checks.get("reason") or ""), now)
         elif (
             mode == "starting" and now - int(state["since"]) >= cfg.transport_trial_seconds
-            and recent_stalls(state) >= 2
+            and (recent_stalls(state) >= 2 or lingering)
         ):
             # Проверки с задержкой чередуются с исправными: двух подряд нет, и
             # включение тянулось бы без конца, без пробы другого протокола и без

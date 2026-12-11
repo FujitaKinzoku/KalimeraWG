@@ -971,11 +971,14 @@ class PolicyWiringTests(unittest.TestCase):
         tasks = (ROOT / "roles" / "entry_routing" / "tasks" / "main.yml").read_text(encoding="utf-8")
         self.assertIn("entry_ru_proxy_scope in ['all', 'selected']", tasks)
 
-    def test_russian_dot_is_active_without_proxy_and_in_selected_scope(self) -> None:
+    def test_russian_dot_is_active_in_every_proxy_scope(self) -> None:
+        # В области all зоны тоже нужны: при отказе прокси, после ru-proxy off и для
+        # имён entry-domain вне .ru российское имя доходит до Unbound, а трафик
+        # выходит с ENTRY. Без зон его разрешала зарубежная ветка.
         expression = yaml.safe_load(DNS_DEFAULTS.read_text(encoding="utf-8"))["entry_dns_ru_dot_active"]
         cases = {
             (False, "all"): "True",
-            (True, "all"): "False",
+            (True, "all"): "True",
             (True, "selected"): "True",
             (False, "selected"): "True",
         }

@@ -1185,7 +1185,22 @@ def stale_report(users: list, document: dict | None) -> list:
     return lines
 
 
-def receive_client_direct(users: list, seal: bool, encoded: bool = False) -> int:
+def read_client_direct_input(encoded: bool = False) -> bytes:
+    """Прочитать список «напрямую» из stdin - до общего замка команды.
+
+    Список приходит по SSH с ENTRY. Раньше он читался уже под замком: передача,
+    которая зависла после входа, держала замок, пока соединение не оборвёт
+    TCP-keepalive (около двух часов), и всё это время на FRONT не работала ни
+    одна команда vless-user, включая задачи deploy.
+    """
+    limit = CLIENT_DIRECT_MAX_BYTES * 4 // 3 + 8 if encoded else CLIENT_DIRECT_MAX_BYTES
+    raw = sys.stdin.buffer.read(limit + 1)
+    if len(raw) > limit:
+        fail("Список «напрямую» отклонён: больше 512 КиБ", 2)
+    return raw
+
+
+def receive_client_direct(users: list, seal: bool, encoded: bool = False, raw: bytes | None = None) -> int:
     """Принять список «напрямую» с ENTRY (stdin), записать, если он изменился.
 
     encoded - список в base64. Так его передаёт deploy: Ansible, подставляя в
@@ -1193,10 +1208,8 @@ def receive_client_direct(users: list, seal: bool, encoded: bool = False) -> int
     приходило его представление с одинарными кавычками вместо JSON (живой deploy
     2026-12-09). Строку base64 Ansible передаёт как есть.
     """
-    limit = CLIENT_DIRECT_MAX_BYTES * 4 // 3 + 8 if encoded else CLIENT_DIRECT_MAX_BYTES
-    raw = sys.stdin.buffer.read(limit + 1)
-    if len(raw) > limit:
-        fail("Список «напрямую» отклонён: больше 512 КиБ", 2)
+    if raw is None:
+        raw = read_client_direct_input(encoded)
     if encoded:
         try:
             raw = base64.b64decode(b"".join(raw.split()), validate=True)
@@ -1272,6 +1285,8 @@ def main() -> int:
     if os.geteuid() != 0:
         fail("Команда должна запускаться через управление KalimeraWG")
 
+    # Список с ENTRY читается из сети до замка (read_client_direct_input).
+    received = read_client_direct_input(args.base64) if args.command == "client-direct-receive" else None
     lock_path = Path("/run/kalimera-vless-user.lock")
     with lock_path.open("w", encoding="utf-8") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
@@ -1299,7 +1314,7 @@ def main() -> int:
             print_export(record, settings, args.direct)
             return 0
         if args.command == "client-direct-receive":
-            return receive_client_direct(users, seal=not args.no_seal, encoded=args.base64)
+            return receive_client_direct(users, seal=not args.no_seal, encoded=args.base64, raw=received)
         if args.command == "auto":
             record = next((item for item in users if item["name"] == args.name), None)
             if record is None:
