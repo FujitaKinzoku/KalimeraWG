@@ -116,6 +116,9 @@
          + front_tunnel_subscription_headers | dict2items | map(attribute='value') | map('string') | list)
         | select('search', '[\r\n]') | list | length == 0
       - (front_tunnel_subscription_headers['profile-title'] | default('') | string | length) <= 25
+      # Без кавычек YAML читает часть кодов стран как да/нет (NO - Норвегия):
+      # такое значение сюда приходит не строкой из двух букв и отклоняется.
+      - (front_vless_profile_flag | string) is match('^([A-Z]{2})?$')
     fail_msg: >-
       Аплинк XHTTP должен идти в заголовках (header) или cookie, а не в теле
       GET-запроса: Yandex Cloud CDN отвечает 413 на любой GET с телом. Ключ -
@@ -136,7 +139,8 @@
       front_tunnel_subscription_open_dir вида /run/kalimera-... и не каталог
       подписок, порт привратника front_tunnel_subscription_gate_port от 1024 и
       не порт Xray или сервера подписки, запас после первого скачивания до 900
-      секунд, срок до 168 часов.
+      секунд, срок до 168 часов. Значок профиля front_vless_profile_flag - код
+      страны из двух заглавных латинских букв в кавычках или пустая строка.
   when: front_relay_enabled | default(false) | bool
 
 # До шести попыток с паузой: единственный сбой DNS или медленное рукопожатие с

@@ -207,6 +207,10 @@ XRAY_USER = {{ front_xray_user | to_json }}
 XRAY_GROUP = {{ front_xray_group | to_json }}
 ADMIN_USER = {{ security_admin_user | default('kalimera') | to_json }}
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$")
+# Значок сервера в приложении: Happ показывает флаг страны, если имя профиля
+# начинается с эмодзи-флага; своей картинки не принимает. Код страны из двух
+# заглавных латинских букв (front_vless_profile_flag); пустой - без флага.
+PROFILE_FLAG_CODE = {{ front_vless_profile_flag | default('FM') | string | to_json }}
 # Список «напрямую с телефона» (client-direct на ENTRY, docs/front-relay.md):
 # домены, которые профиль отправляет мимо каскада правилом «direct».
 CLIENT_DIRECT_FILE = Path({{ front_vless_client_direct_path | default('/usr/local/etc/xray/client-direct.json') | to_json }})
@@ -1007,6 +1011,18 @@ def profile_states(ledger: dict, document: dict | None, name: str, devices: dict
     return states
 
 
+def profile_name(text: str) -> str:
+    """Имя профиля для приложения: эмодзи-флаг, если он задан, и само имя.
+
+    Флаг - это две буквы кода страны, записанные знаками «региональный
+    индикатор» (U+1F1E6 - буква A). Код иного вида флага не даёт.
+    """
+    if not re.fullmatch(r"[A-Z]{2}", PROFILE_FLAG_CODE):
+        return text
+    flag = "".join(chr(0x1F1E6 + ord(letter) - ord("A")) for letter in PROFILE_FLAG_CODE)
+    return f"{flag} {text}"
+
+
 def client_config(record: dict, settings: dict) -> dict:
     profile = base_profile(settings)
     profile["outbounds"] = [
@@ -1017,7 +1033,7 @@ def client_config(record: dict, settings: dict) -> dict:
     # V3: аплинк GET без тела, нагрузка в заголовках. Новое имя профиля
     # позволяет в клиенте отличить перевыпущенный JSON от старого V2,
     # который через CDN больше не работает.
-    profile["remarks"] = "Kalimera-FRONT-disguiseV3"
+    profile["remarks"] = profile_name("Kalimera-FRONT-disguiseV3")
     profile["routing"] = {
         "domainStrategy": "AsIs",
         "rules": [
@@ -1406,7 +1422,7 @@ def auto_config(record: dict, settings: dict, reserves: list) -> dict:
             "timeout": "5s",
         },
     }
-    profile["remarks"] = f"Kalimera-AUTO {record['name']}"
+    profile["remarks"] = profile_name(f"Kalimera-AUTO {record['name']}")
     profile["routing"] = {
         "domainStrategy": "AsIs",
         "balancers": [

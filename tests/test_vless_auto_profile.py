@@ -292,7 +292,7 @@ class AutoProfileTests(unittest.TestCase):
         self.assertEqual([item["tag"] for item in exported["outbounds"]], ["proxy", "direct", "block"])
         self.assertEqual(exported["routing"]["rules"], [{"network": "tcp,udp", "outboundTag": "proxy", "type": "field"}])
         self.assertNotIn("burstObservatory", exported)
-        self.assertEqual(exported["remarks"], "Kalimera-FRONT-disguiseV3")
+        self.assertEqual(exported["remarks"], "\U0001F1EB\U0001F1F2 Kalimera-FRONT-disguiseV3")
 
 
 if __name__ == "__main__":
