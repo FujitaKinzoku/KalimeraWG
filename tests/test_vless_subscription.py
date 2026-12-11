@@ -189,6 +189,15 @@ class LinkTests(Case):
         self.assertEqual(self.profiles(other)[0]["outbounds"][0]["settings"]["id"], TABLET["id"])
         self.assertEqual(self.profiles(token)[0]["outbounds"][0]["settings"]["id"], PHONE["id"])
 
+    def test_plain_notes_name_the_profiles_of_the_subscription(self) -> None:
+        self.receive_list()
+        code, _out, err = self.link()
+        self.assertEqual(code, 0)
+        self.assertIn("В подписке профили: Kalimera-FRONT-MAIN. В них всегда нынешнее состояние устройства", err)
+        self.ns["remember_reserves"]("phone", [self.reserve()])
+        _code, _out, err = self.link()
+        self.assertIn("В подписке профили: Kalimera-FRONT-AUTO, Kalimera-FRONT-MAIN, Kalimera-FRONT-RESERVE.", err)
+
     def test_link_explains_that_it_opens_only_through_the_tunnel(self) -> None:
         _code, out, err = self.link()
         self.assertEqual(len(out.splitlines()), 1)
@@ -590,7 +599,7 @@ class ProfileTests(Case):
         self.receive_list()
         token = self.token()
         profiles = self.profiles(token)
-        self.assertEqual([profile["remarks"] for profile in profiles], [f"{FLAG} Kalimera-FRONT-disguiseV3"])
+        self.assertEqual([profile["remarks"] for profile in profiles], [f"{FLAG} Kalimera-FRONT-MAIN"])
         # Флаг лежит в файле самим знаком в UTF-8, а не escape-последовательностью.
         self.assertIn(FLAG.encode("utf-8"), (self.sub / token).read_bytes())
         exported, _err = self.export()
@@ -613,23 +622,111 @@ class ProfileTests(Case):
         self.assertIn("stale\tphone\texport", lines)
         self.assertFalse([line for line in lines if "tablet" in line])
 
-    def test_remembered_reserves_put_the_reserve_profile_first(self) -> None:
+    def test_remembered_reserves_give_the_auto_main_and_reserve_profiles(self) -> None:
+        # Требование владельца: одна ссылка приносит на устройство все профили
+        # сразу - с переключением, этот каскад и резервный каскад.
         self.receive_list()
         token = self.token()
         self.ns["remember_reserves"]("phone", [self.reserve()])
         self.ns["refresh_subscriptions"](self.users, self.settings)
         profiles = self.profiles(token)
         self.assertEqual([profile["remarks"] for profile in profiles],
-                         [f"{FLAG} Kalimera-AUTO phone", f"{FLAG} Kalimera-FRONT-disguiseV3"])
+                         [f"{FLAG} Kalimera-FRONT-AUTO", f"{FLAG} Kalimera-FRONT-MAIN",
+                          f"{FLAG} Kalimera-FRONT-RESERVE"])
         tags = [outbound.get("tag") for outbound in profiles[0]["outbounds"]]
         self.assertEqual(tags[:2], ["kalimera-main", "kalimera-reserve-1"])
-        self.assertEqual(self.direct_names(profiles[0]), self.direct_names(profiles[1]))
+        # Список «напрямую» одинаков во всех профилях набора.
+        for profile in profiles[1:]:
+            self.assertEqual(self.direct_names(profile), self.direct_names(profiles[0]))
         # Файл резервов пережил чтение: теги назначаются по порядку заново.
         stored = self.ns["load_stored_reserves"]()
         self.assertEqual([item["tag"] for item in stored["phone"]], ["kalimera-reserve-1"])
         self.ns["remember_reserves"]("phone", None)
         self.ns["refresh_subscriptions"](self.users, self.settings)
-        self.assertEqual(len(self.profiles(token)), 1)
+        self.assertEqual([profile["remarks"] for profile in self.profiles(token)], [f"{FLAG} Kalimera-FRONT-MAIN"])
+
+    def test_reserve_profile_sends_everything_through_the_reserve_cascade(self) -> None:
+        self.receive_list()
+        token = self.token()
+        self.device("exclude", "lk.gosuslugi.ru")
+        self.ns["remember_reserves"]("phone", [self.reserve()])
+        self.ns["refresh_subscriptions"](self.users, self.settings)
+        _auto, main, reserve = self.profiles(token)
+        rules = reserve["routing"]["rules"]
+        # Весь трафик - через резервный каскад: без балансировщика и наблюдателя.
+        self.assertEqual(rules[-1], {"network": "tcp,udp", "outboundTag": "kalimera-reserve-1", "type": "field"})
+        self.assertNotIn("balancers", reserve["routing"])
+        self.assertNotIn("burstObservatory", reserve)
+        # Файл подписки отдаёт только этот FRONT: её адрес идёт через основной
+        # каскад, иначе запрос получил бы страницу 404.
+        self.assertEqual(rules[0], {"domain": [f"full:{ORIGIN}"], "network": "tcp", "port": "443",
+                                    "outboundTag": "kalimera-main", "type": "field"})
+        # Исключения устройства идут туда же, куда весь трафик профиля.
+        self.assertEqual(self.kept_names(reserve), self.kept_names(main))
+        self.assertTrue(self.kept_names(reserve))
+        kept = [rule for rule in rules[1:-1] if "domain" in rule and rule.get("outboundTag") != "direct"]
+        self.assertEqual({rule["outboundTag"] for rule in kept}, {"kalimera-reserve-1"})
+        # Выход резервного каскада стоит первым: Happ для iOS в No Limit Mode
+        # пускает мимо туннеля соединения только к первому серверу профиля.
+        self.assertEqual([outbound.get("tag") for outbound in reserve["outbounds"]],
+                         ["kalimera-reserve-1", "kalimera-main", "direct", "block"])
+        # Имена обоих каскадов Xray разрешает сам, мимо туннеля.
+        local = [server for server in reserve["dns"]["servers"]
+                 if isinstance(server, dict) and str(server.get("address", "")).startswith("tcp+local://")]
+        self.assertTrue(local)
+        for server in local:
+            self.assertEqual(set(server["domains"]),
+                             {f"full:{self.settings['domains']['cdn']}", "full:edge2.example.invalid"})
+            self.assertIs(server["skipFallback"], True)
+        for outbound in reserve["outbounds"][:2]:
+            self.assertEqual(outbound["streamSettings"]["sockopt"]["domainStrategy"], "UseIPv4")
+
+    def test_front_without_cdn_keeps_the_reserve_profile_free_of_a_loop(self) -> None:
+        # У FRONT без CDN основной каскад - сам адрес подписки. В No Limit Mode
+        # соединение ко второму серверу профиля возвращается в туннель и попало
+        # бы под правило подписки, то есть в тот же выход, по кругу. Поэтому в
+        # -RESERVE такого FRONT нет ни выхода основного каскада, ни правила подписки.
+        direct_only = settings(front_access_modes=["direct"])
+        record = {"name": "phone", "id": PHONE["id"], "mode": "direct"}
+        reserve = self.reserve()
+        profile = self.ns["finished_profile"](self.ns["reserve_config"](record, direct_only, reserve, 1), [],
+                                              direct_only)
+        self.assertEqual([outbound.get("tag") for outbound in profile["outbounds"]],
+                         ["kalimera-reserve-1", "direct", "block"])
+        self.assertEqual(profile["routing"]["rules"],
+                         [{"network": "tcp,udp", "outboundTag": "kalimera-reserve-1", "type": "field"}])
+        names = {name for server in profile["dns"]["servers"] if isinstance(server, dict)
+                 for name in server.get("domains", [])}
+        self.assertEqual(names, {"full:edge2.example.invalid"})
+        # Профили -MAIN и -AUTO того же FRONT правило подписки сохраняют.
+        main = self.ns["finished_profile"](self.ns["client_config"](record, direct_only), [], direct_only)
+        self.assertEqual(main["routing"]["rules"][0]["outboundTag"], "proxy")
+        auto = self.ns["finished_profile"](self.ns["auto_config"](record, direct_only, [self.reserve()]), [],
+                                           direct_only)
+        self.assertEqual(auto["routing"]["rules"][0]["outboundTag"], "kalimera-main")
+
+    def test_every_reserve_cascade_gets_its_own_numbered_profile(self) -> None:
+        self.receive_list()
+        token = self.token()
+        first = self.reserve()
+        second = json.loads(json.dumps(first).replace("edge2.example.invalid", "edge3.example.invalid"))
+        second["tag"] = "kalimera-reserve-2"
+        self.ns["remember_reserves"]("phone", [first, second])
+        self.ns["refresh_subscriptions"](self.users, self.settings)
+        profiles = self.profiles(token)
+        self.assertEqual([profile["remarks"] for profile in profiles],
+                         [f"{FLAG} Kalimera-FRONT-AUTO", f"{FLAG} Kalimera-FRONT-MAIN",
+                          f"{FLAG} Kalimera-FRONT-RESERVE", f"{FLAG} Kalimera-FRONT-RESERVE-2"])
+        last = profiles[3]
+        self.assertEqual(last["routing"]["rules"][-1]["outboundTag"], "kalimera-reserve-2")
+        self.assertEqual([outbound.get("tag") for outbound in last["outbounds"]],
+                         ["kalimera-reserve-2", "kalimera-main", "direct", "block"])
+        self.assertEqual(last["outbounds"][0]["settings"]["address"], "edge3.example.invalid")
+        described = self.ns["subscription_set"](PHONE, self.settings, self.ns["load_stored_reserves"]()["phone"])
+        self.assertEqual([name for name, _about in described],
+                         ["Kalimera-FRONT-AUTO", "Kalimera-FRONT-MAIN", "Kalimera-FRONT-RESERVE",
+                          "Kalimera-FRONT-RESERVE-2"])
+        self.assertIn("edge3.example.invalid", described[3][1])
 
     def test_real_xray_accepts_the_subscription_profiles(self) -> None:
         binaries = direct.xray_binaries()
@@ -646,7 +743,15 @@ class ProfileTests(Case):
         self.device("exclude", "lk.gosuslugi.ru")
         self.ns["remember_reserves"]("phone", [self.reserve()])
         self.ns["refresh_subscriptions"](self.users, self.settings)
-        for index, profile in enumerate(self.profiles(token)):
+        profiles = self.profiles(token)
+        self.assertEqual(len(profiles), 3)
+        # И профиль -RESERVE у FRONT без CDN: в нём нет выхода основного каскада.
+        direct_only = settings(front_vless_encryption=encryption, front_access_modes=["direct"])
+        record = {"name": "phone", "id": PHONE["id"], "mode": "direct"}
+        profiles.append(self.ns["finished_profile"](
+            self.ns["reserve_config"](record, direct_only, self.reserve(), 1), [], direct_only))
+        self.assertEqual(len(profiles[3]["outbounds"]), 3)
+        for index, profile in enumerate(profiles):
             path = self.root / f"profile-{index}.json"
             path.write_text(json.dumps(profile), encoding="utf-8")
             for binary in binaries:
@@ -654,6 +759,149 @@ class ProfileTests(Case):
                     result = subprocess.run([binary, "run", "-test", "-c", str(path)], capture_output=True,
                                             text=True, timeout=120, check=False)
                     self.assertEqual(result.returncode, 0, result.stdout[-600:] + result.stderr[-600:])
+
+
+def without_colour(text: str) -> str:
+    return re.sub(r"\x1b\[[0-9;]*m", "", text)
+
+
+class ScreenTests(Case):
+    """В терминале команда отвечает экраном общего стиля, а не сплошным текстом."""
+
+    def fancy(self, function: str, *arguments: object) -> tuple[int, str, str]:
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err), \
+                mock.patch.dict(os.environ, {"KALIMERA_REPORT_STYLE": "fancy", "COLUMNS": "100"}):
+            try:
+                code = self.ns[function](*arguments)
+            except SystemExit as stop:
+                code = stop.code
+        return code, without_colour(out.getvalue()), without_colour(err.getvalue())
+
+    def subscription(self, *flags: object) -> tuple[int, str, str]:
+        return self.fancy("command_subscription", PHONE, self.users, self.settings, *flags)
+
+    def test_link_is_shown_in_one_screen_with_access_contents_and_steps(self) -> None:
+        self.receive_list()
+        token = self.token()
+        self.ns["remember_reserves"]("phone", [self.reserve()])
+        self.ns["refresh_subscriptions"](self.users, self.settings)
+        code, out, err = self.subscription(False, False, None, False)
+        self.assertEqual((code, err), (0, ""))
+        lines = out.splitlines()
+        # Ссылка стоит целиком на своей строке: её копируют.
+        self.assertIn(f"  https://{ORIGIN}/{token}", lines)
+        self.assertEqual(out.count(token), 1)
+        titles = [line.split()[1] + (" " + line.split()[2] if line.split()[2] != "─" * len(line.split()[2]) else "")
+                  for line in lines if line.startswith("▌ ")]
+        self.assertEqual([title.split(" ─")[0] for title in titles], ["ССЫЛКА", "ДОСТУП", "В ПОДПИСКЕ", "ЧТО ДАЛЬШЕ"])
+        self.assertIn("подписка устройства", lines[0])
+        self.assertIn("FRONT · phone", lines[0])
+        for needle in ("Через туннель", "раз в 1 ч", "закрыта: тот же адрес отвечает страницей 404",
+                       "Kalimera-FRONT-AUTO", "Kalimera-FRONT-MAIN", "Kalimera-FRONT-RESERVE",
+                       "edge2.example.invalid", "Защита настроек", "Provider ID", "профилей: 3",
+                       "1. На устройстве с профилем этого каскада", "vless-user subscription phone --open",
+                       "Ссылку не пересылайте через мессенджеры"):
+            self.assertIn(needle, out)
+        # Итог стоит внизу, в рамке.
+        self.assertTrue(lines[-1].startswith("└"))
+        self.assertIn("OK  ссылка phone действует, из интернета закрыта", out)
+        # Строки не шире терминала; длиннее может быть только сама ссылка.
+        for line in lines:
+            if token not in line:
+                self.assertLessEqual(len(line), 99, line)
+
+    def test_open_link_is_named_first_and_marked_as_a_warning(self) -> None:
+        self.receive_list()
+        code, out, err = self.subscription(False, False, 1, False)
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("ОТКРЫТА до", out)
+        self.assertIn("WARN  ссылка phone открыта для ОДНОГО скачивания из интернета до", out)
+        for needle in ("1. На устройстве без профиля", "через CDN первый профиль не забирается",
+                       "закрыть раньше: vless-user subscription phone --close", "профилей: 1",
+                       "Нужны профили -AUTO и -RESERVE"):
+            self.assertIn(needle, out) if "Нужны" not in needle else self.assertNotIn(needle, out)
+        # Повторный показ называет срок и то, что ссылка всё ещё открыта.
+        code, out, _err = self.subscription(False, False, None, False)
+        self.assertEqual(code, 0)
+        self.assertIn("ОТКРЫТА до", out)
+        self.assertIn("закрыть ссылку сейчас: vless-user subscription phone --close", out)
+        self.assertIn("Нужны профили -AUTO и -RESERVE: vless-user auto phone ФАЙЛ", out)
+
+    def test_piped_link_goes_alone_and_the_screen_never_repeats_the_key(self) -> None:
+        # vless-user subscription ИМЯ | программа: в stdout только ссылка; экран
+        # идёт в stderr без ключа ссылки.
+        self.receive_list()
+        token = self.token()
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err), \
+                mock.patch.dict(os.environ, {"KALIMERA_REPORT_STYLE": "auto", "TERM": "xterm"}), \
+                mock.patch.object(err, "isatty", lambda: True):
+            os.environ.pop("NO_COLOR", None)
+            code = self.ns["command_subscription"](PHONE, self.users, self.settings, False, False, None, False)
+        self.assertEqual(code, 0)
+        self.assertEqual(out.getvalue(), f"https://{ORIGIN}/{token}\n")
+        shown = without_colour(err.getvalue())
+        self.assertNotIn(token, shown)
+        self.assertIn("передана в stdout", shown)
+        self.assertIn("ЧТО ДАЛЬШЕ", shown)
+
+    def test_action_messages_carry_a_state_mark(self) -> None:
+        self.receive_list()
+        self.token()
+        code, out, err = self.fancy("command_direct", PHONE, self.users, self.settings, "add", ["example.org"])
+        self.assertEqual((code, out), (0, ""))
+        lines = err.splitlines()
+        self.assertEqual(lines[0], "  ● example.org: напрямую с этого устройства.")
+        self.assertTrue(lines[-1].startswith("  ● Подписка устройства пересобрана"))
+        code, _out, err = self.fancy("command_direct", PHONE, self.users, self.settings, "add", ["example.org"])
+        self.assertEqual(code, 0)
+        self.assertEqual(err.splitlines()[-1], "  ○ Изменений нет.")
+        # Отказ - той же строкой с отметкой; без терминала текст прежний.
+        code, _out, err = self.fancy("command_subscription", PHONE, self.users, self.settings, False, False, 99, False)
+        self.assertEqual(code, 2)
+        self.assertTrue(err.startswith("  ● vless-user subscription ИМЯ --open ЧАСЫ"))
+        code, _out, err = self.link(open_hours=99)
+        self.assertTrue(err.startswith("vless-user subscription ИМЯ --open ЧАСЫ"))
+
+    def test_long_profile_names_stay_distinct_on_the_screen(self) -> None:
+        # Начало имён до 24 знаков: имена -RESERVE-2 ... не обрезаются до одинаковых.
+        self.receive_list()
+        self.token()
+        first = self.reserve()
+        second = json.loads(json.dumps(first).replace("edge2.example.invalid", "edge3.example.invalid"))
+        self.ns["remember_reserves"]("phone", [first, second])
+        self.ns["PROFILE_PREFIX"] = "Kalimera-FRONT-Yandex-01"
+        _code, out, _err = self.subscription(False, False, None, False)
+        for name in ("Kalimera-FRONT-Yandex-01-AUTO ", "Kalimera-FRONT-Yandex-01-MAIN ",
+                     "Kalimera-FRONT-Yandex-01-RESERVE ", "Kalimera-FRONT-Yandex-01-RESERVE-2 "):
+            self.assertEqual(out.count("  " + name), 1, name)
+        self.assertNotIn("…", out)
+
+    def test_message_with_several_lines_keeps_them(self) -> None:
+        # Отказ из двух строк (кто скачал ссылку и что делать) в терминале
+        # остаётся двумя строками: отметка стоит у первой.
+        self.receive_list()
+        token = self.token()
+        self.link(open_hours=1)
+        self.set_window(token, used_at=int(self.ns["time"].time()) - 500, address="203.0.113.9", closed=True)
+        code, _out, err = self.subscription(False, False, 1, False)
+        self.assertEqual(code, 2)
+        lines = err.splitlines()
+        self.assertTrue(lines[0].startswith("  ● Открытую ссылку скачали"), lines[0])
+        follow = next(index for index, line in enumerate(lines) if "Эта ссылка уже была скачана" in line)
+        self.assertGreater(follow, 0)
+        self.assertTrue(lines[follow].startswith("    Эта ссылка уже была скачана"), lines[follow])
+
+    def test_protection_row_follows_the_settings(self) -> None:
+        self.receive_list()
+        self.token()
+        for hide, provider, expected in ((True, True, "подписка включает её сама: Provider ID задан"),
+                                         (False, False, "не запрашивается")):
+            with self.subTest(hide=hide, provider=provider):
+                self.ns.update(SUBSCRIPTION_HIDE_SETTINGS=hide, SUBSCRIPTION_PROVIDER_ID_SET=provider)
+                _code, out, _err = self.subscription(False, False, None, False)
+                self.assertIn(expected, out)
 
 
 class DeviceDirectTests(Case):
@@ -1193,6 +1441,40 @@ class NginxTemplateTests(unittest.TestCase):
         self.assertNotIn("macro", self.render())
         self.assertNotIn("\n\n\n", self.render())
 
+    def test_settings_protection_is_requested_by_headers(self) -> None:
+        # Happ: «Скрыть настройки серверов» подписка включает заголовком
+        # hide-settings; по документации приложение выполняет его только вместе
+        # с Provider ID (заголовок providerid). Оба сервера отдают одно и то же.
+        text = self.render()
+        self.assertEqual(text.count('add_header hide-settings "1";'), 2)
+        self.assertNotIn("providerid", text)
+        with_id = self.render(front_tunnel_subscription_provider_id="Ab3_x-9")
+        self.assertEqual(with_id.count('add_header providerid "Ab3_x-9";'), 2)
+        self.assertEqual(with_id.count('add_header hide-settings "1";'), 2)
+        off = self.render(front_tunnel_subscription_hide_settings=False,
+                          front_tunnel_subscription_provider_id="Ab3_x-9")
+        self.assertNotIn("hide-settings", off)
+        self.assertEqual(off.count('add_header providerid "Ab3_x-9";'), 2)
+        # Заголовок с тем же именем из словаря владельца главнее.
+        own = self.render(front_tunnel_subscription_headers={"Hide-Settings": "0", "ProviderID": "mine"},
+                          front_tunnel_subscription_provider_id="Ab3_x-9")
+        self.assertEqual(own.count('add_header Hide-Settings "0";'), 2)
+        self.assertEqual(own.count('add_header ProviderID "mine";'), 2)
+        self.assertNotIn('add_header hide-settings "1";', own)
+        self.assertNotIn("Ab3_x-9", own)
+        # Пустое значение в YAML (null, no, 0) - это «не задан», а не строка «None».
+        for empty in (None, False, 0, ""):
+            with self.subTest(provider=empty):
+                cleared = self.render(front_tunnel_subscription_provider_id=empty)
+                self.assertNotIn("providerid", cleared)
+                self.assertEqual(cleared, text)
+        for rendered in (text, with_id, off, own):
+            self.assertNotIn("\n\n\n", rendered)
+            self.assertNotIn("kalimera_subscription_extra", rendered)
+        defaults = uplink.load_defaults()
+        self.assertIs(defaults["front_tunnel_subscription_hide_settings"], True)
+        self.assertEqual(defaults["front_tunnel_subscription_provider_id"], "")
+
     def test_without_the_feature_the_configuration_is_unchanged(self) -> None:
         self.assertEqual(self.render(front_tunnel_subscription_active=False), site.nginx_config(True))
         self.assertEqual(site.nginx_config(False, front_tunnel_subscription_active=False), site.nginx_config(False))
@@ -1224,6 +1506,69 @@ class ProfileFlagTests(unittest.TestCase):
                 self.assertEqual(self.name(code), "Kalimera")
         tasks = (ROOT / "roles/front/tasks/main.yml").read_text(encoding="utf-8")
         self.assertIn("(front_vless_profile_flag | string) is match('^([A-Z]{2})?$')", tasks)
+
+
+class ProfileNameTests(unittest.TestCase):
+    """Имена профилей: общее начало из inventory и окончание по назначению."""
+
+    def namespace(self, **overrides: object) -> dict:
+        rendered = uplink.render(uplink.MANAGER_TEMPLATE, uplink.context(**overrides))
+        namespace: dict = {"__name__": "vless_user_names_under_test"}
+        exec(compile(rendered, "vless-user", "exec"), namespace)
+        return namespace
+
+    def test_prefix_comes_from_the_inventory(self) -> None:
+        self.assertEqual(uplink.load_defaults()["front_vless_profile_prefix"], "Kalimera-FRONT")
+        default = self.namespace()
+        self.assertEqual(default["PROFILE_PREFIX"], "Kalimera-FRONT")
+        self.assertEqual(default["reserve_profile_name"](1), "Kalimera-FRONT-RESERVE")
+        own = self.namespace(front_vless_profile_prefix="Home.VPN")
+        self.assertEqual([own["reserve_profile_name"](position) for position in (1, 2, 5)],
+                         ["Home.VPN-RESERVE", "Home.VPN-RESERVE-2", "Home.VPN-RESERVE-5"])
+
+    def test_screen_facts_follow_what_nginx_really_sends(self) -> None:
+        # Экран vless-user subscription называет защиту настроек, Provider ID и
+        # срок обновления по тем же правилам, по которым nginx собирает
+        # заголовки: словарь владельца главнее переменных, имя - без учёта регистра.
+        def facts(**overrides: object) -> tuple:
+            namespace = self.namespace(**overrides)
+            return (namespace["SUBSCRIPTION_HIDE_SETTINGS"], namespace["SUBSCRIPTION_PROVIDER_ID_SET"],
+                    namespace["SUBSCRIPTION_UPDATE_HOURS"])
+
+        self.assertEqual(facts(), (True, False, "1"))
+        self.assertEqual(facts(front_tunnel_subscription_provider_id="Ab3_x-9"), (True, True, "1"))
+        self.assertEqual(facts(front_tunnel_subscription_hide_settings=False), (False, False, "1"))
+        for empty in (None, False, 0, ""):
+            with self.subTest(provider=empty):
+                self.assertEqual(facts(front_tunnel_subscription_provider_id=empty), (True, False, "1"))
+        own = {"Hide-Settings": "0", "ProviderID": "mine", "Profile-Update-Interval": 12, "profile-title": "X"}
+        self.assertEqual(facts(front_tunnel_subscription_headers=own), (False, True, "12"))
+        self.assertEqual(facts(front_tunnel_subscription_headers={"hide-settings": True},
+                               front_tunnel_subscription_hide_settings=False), (True, False, ""))
+        # Пустое начало имён в YAML - имена по умолчанию (роль такое значение отклоняет).
+        self.assertEqual(self.namespace(front_vless_profile_prefix=None)["PROFILE_PREFIX"], "Kalimera-FRONT")
+
+    def test_role_refuses_a_prefix_or_provider_id_that_would_break_the_files(self) -> None:
+        tasks = (ROOT / "roles/front/tasks/main.yml").read_text(encoding="utf-8")
+        prefix = re.search(r"\(front_vless_profile_prefix \| default\('', true\) \| string\) is match\('([^']+)'\)",
+                           tasks).group(1)
+        provider = re.search(
+            r"\(front_tunnel_subscription_provider_id \| default\('', true\) \| string\) is match\('([^']+)'\)",
+            tasks).group(1)
+        for good in ("Kalimera-FRONT", "Home.VPN", "a", "x" * 24):
+            self.assertRegex(good, prefix)
+        for bad in ("", "-Home", "Мой", 'a"b', "a b", "x" * 25, "a$b"):
+            with self.subTest(prefix=bad):
+                self.assertIsNone(re.match(prefix, bad))
+        for good in ("", "Ab3_x-9", "x" * 64):
+            self.assertRegex(good, provider)
+        for bad in ('a"b', "a b", "a;b", "a$b", "x" * 65, "ключ"):
+            with self.subTest(provider=bad):
+                self.assertIsNone(re.match(provider, bad))
+        # Знак $ совпадает и перед завершающим переводом строки: он проверяется отдельно.
+        block = tasks[tasks.index("[front_vless_profile_prefix | default('', true) | string,"):]
+        self.assertIn("front_tunnel_subscription_provider_id | default('', true) | string]", block[:200])
+        self.assertIn(r"| select('search', '[\r\n]') | list | length == 0", block[:260])
 
 
 class RoleTests(unittest.TestCase):

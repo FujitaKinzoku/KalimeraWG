@@ -18,6 +18,36 @@ password_only() {
     exit 2
 }
 
+# Итог действия в терминале проходит через оформитель: строки получают отметки
+# состояния, строка «Итог» - рамку (kalimera-status --decorate). Потоки вывода и
+# ошибок идут через него вместе, чтобы строки не менялись местами. Отметка
+# ставится по словам строки, поэтому исход команды называет её код возврата:
+# при отказе шлюз печатает его отдельной строкой. Без терминала, при
+# выключенном оформлении (terminal_decorate_actions: false) и без самого
+# оформителя команда выполняется как раньше; код возврата всегда её.
+readonly decorate_actions={{ '1' if (terminal_decorate_actions | default(true) | bool) else '0' }}
+decorated() {
+    local code
+    if [[ $decorate_actions -eq 1 && -t 1 && -t 2 && "${TERM:-dumb}" != dumb && -x /usr/local/sbin/kalimera-status ]]; then
+        set +e
+        # KALIMERA_UI_PROGRESS: проверка через SOAX показывает ход, только когда
+        # её поток ошибок - терминал; здесь он идёт через оформитель на тот же экран.
+        KALIMERA_UI_PROGRESS=1 "$@" 2>&1 | /usr/local/sbin/kalimera-status --decorate
+        code="${PIPESTATUS[0]}"
+        if [[ $code -eq 130 ]]; then
+            # Команда прервана с клавиатуры. Шлюз завершается тем же сигналом, как
+            # при прямом запуске: цикл или список команд в оболочке на этом останавливается.
+            trap - INT
+            kill -INT "$$"
+        fi
+        if [[ $code -ne 0 ]]; then
+            printf '  \033[31m✗ команда завершилась с ошибкой: код %s\033[0m\n' "$code" >&2
+        fi
+        exit "$code"
+    fi
+    exec "$@"
+}
+
 case "$command_name" in
     # Служебные действия этих программ (tick, отправка произвольного текста)
     # выполняют только их таймеры и службы, поэтому аргументы здесь ограничены.
@@ -106,7 +136,7 @@ case "$command_name" in
                 "$executable" "$@" | /usr/local/sbin/kalimera-status --render 'домены трекеров'
                 exit "${PIPESTATUS[0]}"
             fi
-            exec "$executable" "$@"
+            decorated "$executable" "$@"
         fi
         echo 'Разрешено: proxy-trackers list, proxy-trackers check [--banks] [--heavy], proxy-trackers apply [--banks] [--heavy] [--dry-run] [--no-check], proxy-trackers remove [--banks] [--heavy] [--dry-run]' >&2
         exit 2
@@ -232,6 +262,27 @@ case "$command_name" in
             set +e
             KALIMERA_UI_MARKUP=1 "$executable" "$@" | /usr/local/sbin/kalimera-status --render "$render_title"
             exit "${PIPESTATUS[0]}"
+        fi
+        # Итоги действий: команда отвечает предложениями, оформитель ставит им
+        # отметки состояния (функция decorated выше). Сюда не входят команды,
+        # которые показывают секреты, спрашивают пароль или сами оформляют вывод.
+        decorate=0
+        case "$command_name" in
+            ru-domain|se-domain|entry-domain|proxy-domain|warp-bypass|proxy-address)
+                case "${1:-}" in add|del|clear|sync) decorate=1 ;; esac ;;
+            ru-direct-ports)
+                case "${1:-}" in add|del|clear|apply) decorate=1 ;; esac ;;
+            ru-proxy|awg-mobile|awg-old)
+                case "${1:-}" in on|off) decorate=1 ;; esac ;;
+            self-heal)
+                case "${1:-}" in on|off|run) decorate=1 ;; esac ;;
+            dot-switch|doh-switch|f2b-reset)
+                case "${1:-}" in ''|status) ;; *) decorate=1 ;; esac ;;
+            reality-dest-switch)
+                decorate=1 ;;
+        esac
+        if [[ $decorate -eq 1 ]]; then
+            decorated "$executable" "$@"
         fi
         exec "$executable" "$@"
         ;;

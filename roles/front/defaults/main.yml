@@ -47,6 +47,11 @@ front_vless_reserves_path: "{{ front_xray_state_dir }}/vless-reserves.json"
 # голубое поле с четырьмя белыми звёздами: это знак проекта, о стране выхода он
 # ничего не говорит. Пустая строка - без флага, значком остаётся глобус.
 front_vless_profile_flag: "FM"
+# Общее начало имён профилей. Окончание добавляет vless-user: -MAIN - этот
+# каскад, -AUTO - этот каскад с резервными и переключением между ними,
+# -RESERVE (-RESERVE-2, ...) - резервный каскад сам по себе. Латиница, цифры,
+# точка, дефис и подчёркивание, до 24 знаков.
+front_vless_profile_prefix: "Kalimera-FRONT"
 
 # Подписка внутри туннеля: приложение (Happ) само получает нынешний профиль
 # устройства по ссылке https://<origin-домен>/<ключ> (vless-user subscription
@@ -129,6 +134,19 @@ front_tunnel_subscription_addresses: >-
 front_tunnel_subscription_headers:
   profile-title: "Kalimera PRO"
   profile-update-interval: "1"
+# Защита настроек в приложении (в Happ - «Скрыть настройки серверов»): профили
+# подписки нельзя открыть, изменить и переслать с устройства. Подписка просит
+# об этом заголовком hide-settings. По документации Happ заголовок относится к
+# параметрам, которые действуют только вместе с Provider ID: это идентификатор
+# учётной записи владельца подписки на сайте happ-proxy.com. Без него
+# приложение заголовок не выполняет, и переключатель остаётся ручным.
+# Provider ID записывается сюда (латиница, цифры, дефис и подчёркивание) и
+# уходит заголовком providerid. Цена: по той же документации приложение с
+# Provider ID раз в сутки обращается к check.happ-proxy.com и передаёт сам
+# идентификатор, хэш домена подписки, идентификатор устройства (HWID) и версию
+# системы. Поэтому по умолчанию Provider ID пуст.
+front_tunnel_subscription_hide_settings: true
+front_tunnel_subscription_provider_id: ""
 
 # Закреплённые релизы Xray-core (XTLS/Xray-core) с проверенным checksum по
 # архитектуре - тот же паттерн, что entry_sing_box_packages в roles/sing_box.

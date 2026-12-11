@@ -52,7 +52,7 @@ class FrontReleasePackagesTest(unittest.TestCase):
         self.assertIn("path = EXPORT_DIR / filename", manager)
         self.assertIn("write_export(f\"{record['name']}.json\"", manager)
         self.assertIn("write_export(f\"{record['name']}-auto.json\"", manager)
-        self.assertIn('print(f"Открыть конфигурацию: nano {path}"', manager)
+        self.assertIn('say("INFO", f"Открыть конфигурацию: nano {path}"', manager)
         self.assertIn("0o600", manager)
         self.assertIn('"protocol": "socks"', manager)
         self.assertIn('"port": 10809', manager)
@@ -60,7 +60,7 @@ class FrontReleasePackagesTest(unittest.TestCase):
         self.assertIn('"fingerprint": "firefox"', manager)
         self.assertIn('"protocol": "blackhole"', manager)
         self.assertIn('"domainStrategy": "AsIs"', manager)
-        self.assertIn('profile["remarks"] = profile_name("Kalimera-FRONT-disguiseV3")', manager)
+        self.assertIn('profile["remarks"] = profile_name(f"{PROFILE_PREFIX}-MAIN")', manager)
 
     def test_client_export_has_isolated_update_playbook(self) -> None:
         playbook = (

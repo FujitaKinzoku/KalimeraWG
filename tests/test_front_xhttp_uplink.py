@@ -539,7 +539,7 @@ class ManagerExportGuardTests(unittest.TestCase):
         self.assertEqual(xhttp["host"], "edge.example.invalid")
         self.assertEqual(effective(xhttp)["uplinkDataPlacement"], "header")
         # Перед именем - флаг front_vless_profile_flag (FM): значок сервера в Happ.
-        self.assertEqual(exported["remarks"], "\U0001F1EB\U0001F1F2 Kalimera-FRONT-disguiseV3")
+        self.assertEqual(exported["remarks"], "\U0001F1EB\U0001F1F2 Kalimera-FRONT-MAIN")
 
     def test_exported_profile_names_the_site_page_in_referer(self) -> None:
         # Запрос fetch() своей же страницы несёт её адрес: главная страница

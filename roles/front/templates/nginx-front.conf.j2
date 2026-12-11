@@ -38,6 +38,17 @@ map $sent_http_content_type $front_site_expires {
 {% macro kalimera_subscription_header(name, value) -%}
 {{ ('base64:' ~ (value | string | b64encode)) if ((name | lower) == 'profile-title' and (value | string | length) > 0) else value }}
 {%- endmacro %}
+{# Заголовки сверх словаря front_tunnel_subscription_headers: защита настроек
+   (hide-settings) и Provider ID. Заголовок с тем же именем из словаря главнее.
+   Пустое значение Provider ID в YAML (null, no, 0) - это «не задан». #}
+{% set kalimera_subscription_named = front_tunnel_subscription_headers | default({}) | map('string') | map('lower') | list %}
+{% set kalimera_subscription_extra =
+     ([('hide-settings', '1')]
+      if ((front_tunnel_subscription_hide_settings | default(true) | bool)
+          and 'hide-settings' not in kalimera_subscription_named) else [])
+     + ([('providerid', front_tunnel_subscription_provider_id | string)]
+        if ((front_tunnel_subscription_provider_id | default('', true) | string | length) > 0
+            and 'providerid' not in kalimera_subscription_named) else []) %}
 # Одноразово открытая ссылка подписки отдаётся только прямому запросу. CDN и
 # любой другой посредник дописывают к запросу свои заголовки; приложение на
 # устройстве таких не шлёт. Набор шире, чем нужен одному CDN: какие именно
@@ -197,7 +208,7 @@ server {
         auth_request /_kalimera_subscription_gate;
         default_type application/json;
         add_header Cache-Control "no-store";
-{% for header in front_tunnel_subscription_headers | default({}) | dictsort %}
+{% for header in (front_tunnel_subscription_headers | default({}) | dictsort | list) + kalimera_subscription_extra %}
         add_header {{ header[0] }} "{{ kalimera_subscription_header(header[0], header[1]) }}";
 {% endfor %}
 {% if front_site_active | default(false) | bool %}
@@ -258,7 +269,7 @@ server {
     location ~ "^/[A-Za-z0-9_-]{43}$" {
         default_type application/json;
         add_header Cache-Control "no-store";
-{% for header in front_tunnel_subscription_headers | default({}) | dictsort %}
+{% for header in (front_tunnel_subscription_headers | default({}) | dictsort | list) + kalimera_subscription_extra %}
         add_header {{ header[0] }} "{{ kalimera_subscription_header(header[0], header[1]) }}";
 {% endfor %}
         try_files $uri @front_site;
