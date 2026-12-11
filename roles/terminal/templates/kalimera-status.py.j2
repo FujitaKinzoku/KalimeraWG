@@ -1166,10 +1166,16 @@ def header(ui: KalimeraUi, title: str) -> list[str]:
 
 
 def hint(ui: KalimeraUi, full: bool) -> list[str]:
-    parts = [] if full else ["подробно: kalimera"]
-    if ROLE == "entry":
+    # Строка не переносится, поэтому в ней два адреса и она входит в окно шириной
+    # 60: меню - всегда; на коротком экране при входе - полный экран, на полном -
+    # проверка всего каскада (ENTRY) или справочник команд.
+    parts = ["меню: kalimera"]
+    if not full:
+        parts.append("подробно: kalimera-status")
+    elif ROLE == "entry":
         parts.append("весь каскад: cascade-check")
-    parts.append("команды: kalimera-help")
+    else:
+        parts.append("команды: kalimera-help")
     return ui.hint(" · ".join(parts))
 
 
@@ -1215,9 +1221,15 @@ def command_catalogue() -> list[tuple[str, list[tuple[str, str]]]]:
     warp = CONFIG["exit_warp"]
     reverse = CONFIG["reverse_probe"]
     soax = proxy and CONFIG["soax_auto"]
+    # Команды EXIT и FRONT есть и в справочнике ENTRY: оттуда они выполняются
+    # на нужном сервере (kalimera-on).
+    on_exit = exit_ or entry
+    on_front = front or has_front
     sections: list[tuple[str, list[tuple[str, str, bool]]]] = [
         ("СОСТОЯНИЕ И ПРОВЕРКА", [
-            ("kalimera", "сводный экран: серверы, пути, защита и итог самодиагностики", True),
+            ("kalimera", "меню действий: задача выбирается из списка, параметры меню спрашивает само"
+                         + ("; FRONT и EXIT управляются отсюда же" if entry else ""), True),
+            ("kalimera-status", "сводный экран: серверы, пути, защита и итог самодиагностики", True),
             ("kalimera-status --login", "короткий экран, который показывается при входе", True),
             ("kalimera-help", "этот справочник команд сервера", True),
             ("kalimera-test", "полная проверка с учётом роли текущего сервера", True),
@@ -1250,12 +1262,21 @@ def command_catalogue() -> list[tuple[str, list[tuple[str, str]]]]:
             ("transport-guard status", "какой транспорт туннеля открыт на этом EXIT", exit_ and fallback),
             ("reverse-probe status", "обратная проверка: слышен ли ENTRY и что ему отправлено", exit_ and reverse),
         ]),
-        ("ВЫХОД ЧЕРЕЗ WARP", [
-            ("exit-warp status", "как трафик выходит в интернет: через WARP или напрямую, и почему", exit_ and warp),
-            ("exit-warp check", "выполнить все проверки туннеля WARP сейчас", exit_ and warp),
-            ("exit-warp off", "выходить напрямую, пока не выполнена команда exit-warp on", exit_ and warp),
-            ("exit-warp on", "вернуть автоматический выход через WARP и переподключить туннель сейчас", exit_ and warp),
-            ("exit-warp transport masque|wireguard|auto", "закрепить протокол WARP или вернуть автовыбор", exit_ and warp),
+        ("ВЫХОД ЧЕРЕЗ WARP" + (" · команды выполняются на основном EXIT" if entry else ""), [
+            ("exit-warp status", "как трафик выходит в интернет: через WARP или напрямую, и почему", on_exit and warp),
+            ("exit-warp check", "выполнить все проверки туннеля WARP сейчас", on_exit and warp),
+            ("exit-warp off", "выходить напрямую, пока не выполнена команда exit-warp on", on_exit and warp),
+            ("exit-warp on", "вернуть автоматический выход через WARP и переподключить туннель сейчас", on_exit and warp),
+            ("exit-warp transport masque|wireguard|auto", "закрепить протокол WARP или вернуть автовыбор", on_exit and warp),
+        ]),
+        # На ENTRY команды FRONT и EXIT вводятся так же, как на самих серверах:
+        # их передаёт туда kalimera-on (роль cascade_check, программа kalimera-remote).
+        ("ДРУГИЕ СЕРВЕРЫ КАСКАДА · команды выполняются отсюда", [
+            ("kalimera-on front|exit КОМАНДА", "команда на FRONT или EXIT: просмотр без пароля, изменения, "
+             "профили и ссылки - с паролем sudo; exit2 - резервный EXIT", entry),
+            ("kalimera-on front awg-health --strict", "пример: строгая проверка FRONT, не заходя на него", has_front),
+            ("transport-guard status", "какой транспорт туннеля открыт на основном EXIT", entry and fallback),
+            ("reverse-probe status", "обратная проверка на основном EXIT: слышен ли ENTRY", entry and reverse),
         ]),
         ("VPN-КЛИЕНТЫ", [
             ("vpn-user list", "пользователи, профили и последний handshake", entry),
@@ -1265,15 +1286,17 @@ def command_catalogue() -> list[tuple[str, list[tuple[str, str]]]]:
             ("awg-mobile status", "состояние mobile/AWG3+ на UDP/8443", entry and CONFIG["mobile_available"]),
             ("awg-old status", "состояние legacy-интерфейса", entry and CONFIG["legacy_available"]),
         ]),
-        ("VLESS-ПОЛЬЗОВАТЕЛИ", [
-            ("vless-user list", "пользователи и режим direct или CDN", front),
-            ("vless-user create ИМЯ [direct|cdn]", "создать пользователя и показать JSON", front),
-            ("vless-user export ИМЯ", "повторно показать JSON для импорта", front),
-            ("vless-user export ИМЯ --direct gov,banks", "JSON с выбранными группами «напрямую с телефона»; none - без них", front),
-            ("vless-user subscription ИМЯ", "ссылка подписки: приложение само получает нынешний профиль; открывается только через туннель", front),
-            ("vless-user subscription ИМЯ --open [ЧАСЫ]", "устройству без профиля: та же ссылка на час (до суток) отвечает и из интернета, одному устройству; --close закрывает", front),
-            ("vless-user direct ИМЯ", "свой список «напрямую» устройства: add ДОМЕН, exclude ДОМЕН, groups, restore, reset; check ДОМЕН... - каким путём пойдут домены", front),
-            ("vless-user delete ИМЯ --yes", "отозвать пользователя с безопасным откатом", front),
+        ("VLESS-ПОЛЬЗОВАТЕЛИ" + (" · команды выполняются на FRONT" if entry else ""), [
+            ("vless-user list", "пользователи и режим direct или CDN", on_front),
+            ("vless-user create ИМЯ [direct|cdn]", "создать пользователя и показать JSON", on_front),
+            ("vless-user export ИМЯ", "повторно показать JSON для импорта", on_front),
+            ("vless-user export ИМЯ --direct gov,banks", "JSON с выбранными группами «напрямую с телефона»; none - без них", on_front),
+            ("vless-user subscription ИМЯ", "ссылка подписки: приложение само получает нынешний профиль; открывается только через туннель", on_front),
+            ("vless-user subscription ИМЯ --open [ЧАСЫ]", "устройству без профиля: та же ссылка на час (до суток) отвечает и из интернета, одному устройству; --close закрывает", on_front),
+            ("vless-user direct ИМЯ", "свой список «напрямую» устройства: add ДОМЕН, exclude ДОМЕН, groups, restore, reset; check ДОМЕН... - каким путём пойдут домены", on_front),
+            ("vless-user route ДОМЕН...", "каким путём домен пойдёт с каждого устройства: напрямую с телефона или через каскад", on_front),
+            ("vless-user delete ИМЯ --yes", "отозвать пользователя с безопасным откатом", on_front),
+            ("vless-user auto ИМЯ - < r1.json", "профиль с резервным каскадом: JSON резерва передаётся в stdin (несколько - одним JSON-списком); удобнее через меню kalimera", has_front),
         ]),
         ("ОДИН ПРОФИЛЬ НА НЕСКОЛЬКО КАСКАДОВ (АВТОПЕРЕКЛЮЧЕНИЕ)", [
             ("vless-user export ИМЯ", "1. на FRONT каждого резервного каскада: скопировать JSON целиком", front),
@@ -1286,9 +1309,10 @@ def command_catalogue() -> list[tuple[str, list[tuple[str, str]]]]:
             ("dns-status", "активные DoT/DoH, источники и тесты DNS", entry),
             ("dot-switch status", "просмотр или смена основного DNS-over-TLS", entry),
             ("doh-switch status", "просмотр или смена RU DNS-over-HTTPS", proxy),
-            ("ru-domain list|add|delete", "домены российского маршрута", entry),
-            ("se-domain list|add|delete", "домены принудительного маршрута через EXIT", entry),
-            ("entry-domain list|add|delete", "домены прямого выхода через ENTRY, и для VLESS", entry),
+            ("domain-route ДОМЕН...", "куда идёт сайт у AmneziaWG и у VLESS и какой список это решил", entry),
+            ("ru-domain list|add|del", "домены российского маршрута", entry),
+            ("se-domain list|add|del", "домены принудительного маршрута через EXIT", entry),
+            ("entry-domain list|add|del", "домены прямого выхода через ENTRY, и для VLESS", entry),
             ("warp-bypass list|add|del", "сайты, которые EXIT выпускает со своего адреса, мимо WARP", entry and warp),
             ("client-direct list", "домены, которые телефон с профилем VLESS открывает напрямую, и устаревшие профили", has_front),
             ("client-direct add ДОМЕН [--server]", "добавить домен «напрямую с телефона»; --server - и в entry-domain для AmneziaWG, если его нет в других списках", has_front),
@@ -1303,9 +1327,9 @@ def command_catalogue() -> list[tuple[str, list[tuple[str, str]]]]:
             ("ru-proxy refused forget|keep-proxy ДОМЕН", "убрать из списка; keep-proxy - всегда через прокси", proxy and CONFIG["proxy_refusal_fallback"]),
             ("ru-proxy-set", "замена SOCKS5 с проверкой и автоматическим откатом", proxy),
             ("ru-direct-ports list", "TCP-порты RU, обходящие SOCKS5", proxy),
-            ("proxy-domain list|add|delete", "домены, которые идут через RU-прокси", proxy),
+            ("proxy-domain list|add|del", "домены, которые идут через RU-прокси", proxy),
             ("proxy-domain add ДОМЕН ДОМЕН ...", "несколько доменов: одна проверка через SOAX и одно применение", proxy),
-            ("proxy-address list|add|delete", "адреса и сети, которые идут через RU-прокси", proxy),
+            ("proxy-address list|add|del", "адреса и сети, которые идут через RU-прокси", proxy),
             ("proxy-trackers list", "домены трекеров и проверок адреса и в каком они списке", proxy),
             ("proxy-trackers check [--banks] [--heavy]", "проверить их через SOAX без изменений", proxy and CONFIG["proxy_refusal_fallback"]),
             ("proxy-trackers apply [--banks] [--heavy]", "направить их через RU-прокси; с --dry-run только показать", proxy),
@@ -1349,7 +1373,7 @@ def command_catalogue() -> list[tuple[str, list[tuple[str, str]]]]:
             ("--enable-proxy-refusal-fallback | --disable-…", "обход отказов SOAX: такие сайты напрямую с ENTRY", proxy),
             ("--enable-telegram | --disable-…", "уведомления и сводка в Telegram", entry),
             ("ФЛАГ ФЛАГ ...", "флаги --enable-… и --disable-… можно указывать по нескольку в одном запуске", entry),
-            ("kalimera", "что включено сейчас: раздел «КОМПОНЕНТЫ» сводного экрана, названия те же", entry),
+            ("kalimera-status", "что включено сейчас: раздел «КОМПОНЕНТЫ» сводного экрана, названия те же", entry),
         ]),
         ("УПРАВЛЕНИЕ FRONT · kalimera-deploy --resume ФЛАГ", [
             ("--replace-front", "подготовить новый FRONT с сохранением прежнего (пароль sudo)", has_front),
@@ -1392,7 +1416,27 @@ def catalogue(ui: KalimeraUi, with_header: bool = True) -> list[str]:
                 name = name_lines[index] if index < len(name_lines) else ""
                 chunk = chunks[index] if index < len(chunks) else ""
                 out.append("  " + ui.paint(name.ljust(command_width), "strong") + "  " + ui.paint(chunk, "muted"))
-    return out + [""] + ui.hint("состояние сервера: kalimera" + (" · весь каскад: cascade-check" if ROLE == "entry" else ""))
+    return out + [""] + ui.hint("меню: kalimera · состояние сервера: kalimera-status")
+
+
+# Меню kalimera (kalimera-menu) работает от имени администратора и само ничего
+# о каскаде не знает: роль сервера, включённые функции и справочник команд оно
+# берёт здесь. Секретов в этих сведениях нет, как и на самих экранах.
+MENU_KEYS = (
+    "role", "release", "entry_host", "exit_host", "front_host", "standby_exit_host", "front_present",
+    "front_direct_enabled", "front_cdn_enabled", "standby_exit", "cascade_standby_exit", "cold_standby",
+    "proxy_configured", "proxy_selected", "legacy_available", "mobile_available", "fallback_transport",
+    "telegram", "front_site", "exit_warp", "reverse_probe", "soax_auto", "proxy_refusal_fallback",
+    "loss_switch", "size_masking", "dns_signature", "dns_via_exit", "exit_position",
+)
+
+
+def menu_data() -> dict:
+    return {
+        "version": 1,
+        "config": {key: CONFIG[key] for key in MENU_KEYS},
+        "catalogue": [[title, [[command, text] for command, text in rows]] for title, rows in command_catalogue()],
+    }
 
 
 # --- Оформление вывода других команд ---
@@ -1512,6 +1556,10 @@ def main() -> int:
     arguments = sys.argv[1:]
     if arguments in (["-h"], ["--help"]):
         print(USAGE)
+        return 0
+    if arguments == ["--menu-data"]:
+        # Служебный режим меню kalimera: роль, функции каскада и справочник в JSON.
+        print(json.dumps(menu_data(), ensure_ascii=False))
         return 0
     if len(arguments) == 2 and arguments[0] == "--render":
         # Служебный режим шлюза администратора: оформить вывод другой команды.

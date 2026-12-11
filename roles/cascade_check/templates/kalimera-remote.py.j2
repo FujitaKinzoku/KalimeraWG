@@ -1,0 +1,675 @@
+#!/usr/bin/env python3
+"""kalimera-remote: команды FRONT и EXIT, которые владелец вводит на ENTRY.
+
+На ENTRY команду другого сервера (vless-user, exit-warp, kalimera-on front
+awg-health) шлюз администратора передаёт сюда. Программа сверяет форму команды
+со списком ниже, открывает SSH к пользователю отчёта того сервера и передаёт
+запрос в stdin: в командной строке SSH аргументов нет, в журналы и в список
+процессов они не попадают. На FRONT и EXIT ту же программу запускает ключ ENTRY
+одной командой - serve view или serve admin. Она снова сверяет форму со своим
+списком и выполняет её через местный шлюз администратора: он проверяет
+аргументы так же, как у команды, введённой на самом сервере.
+
+Два ключа - два уровня. Ключ просмотра лежит на диске ENTRY, как ключ отчёта
+cascade-check: им выполняются только формы состояния и списков. Ключ изменений
+лежит в защищённом хранилище ENTRY, и шлюз ENTRY берёт его только после пароля
+sudo. Сервер различает уровни по ключу, поэтому ошибка разбора на ENTRY не даёт
+ключу просмотра выполнить изменение.
+"""
+
+from __future__ import annotations
+
+import base64
+import binascii
+import codecs
+import json
+import os
+import re
+import select
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+ROLE = {{ awg_node_role | default('') | to_json }}
+ENABLED = {{ 'True' if (cascade_check_remote_enabled | default(true) | bool) else 'False' }}
+GATEWAY = "/usr/local/libexec/kalimera-admin-command"
+PASSWORD_GATEWAY = {{ security_admin_password_command_path | default('/usr/local/libexec/kalimera-admin-password') | to_json }}
+STATUS = "/usr/local/sbin/kalimera-status"
+REPORT_USER = {{ security_cascade_report_user | default('kalimera-report') | to_json }}
+KNOWN_HOSTS = {{ cascade_check_known_hosts_path | default('/etc/kalimera/cascade-check/known_hosts') | to_json }}
+VIEW_KEY = Path({{ cascade_check_remote_view_key_path | default('/etc/kalimera/cascade-check/remote-view_ed25519') | to_json }})
+ADMIN_KEY = Path({{ cascade_check_remote_admin_key_path | default('/etc/awg/remote-control/id_ed25519') | to_json }})
+# Отметки «канал установлен»: их пишет deploy на ENTRY после того, как ключи
+# приняты сервером. Без отметки программа не открывает SSH: отказ в ключе на том
+# сервере - это неудачный вход, а их считает Fail2Ban.
+READY_DIR = Path({{ cascade_check_remote_ready_dir | default('/etc/kalimera/cascade-check/remote') | to_json }})
+DENIED_DIR = Path("/run/kalimera-remote")
+{% if awg_node_role | default('') == 'entry' %}
+TARGETS = {
+    "exit": ({{ cascade_check_exit_host | default('') | trim | to_json }}, {{ cascade_check_exit_port | default(22) | int }}),
+{% if cascade_check_standby_present | default(false) | bool %}
+    "exit2": ({{ cascade_check_standby_host | default('') | trim | to_json }}, {{ cascade_check_standby_port | default(22) | int }}),
+{% endif %}
+{% if cascade_check_front_present | default(false) | bool %}
+    "front": ({{ cascade_check_front_host | default('') | trim | to_json }}, {{ cascade_check_front_port | default(22) | int }}),
+{% endif %}
+}
+{% else %}
+TARGETS = {}
+{% endif %}
+TARGET_NAMES = ("front", "exit", "exit2")
+TARGET_ALIASES = {"standby": "exit2", "exit1": "exit", "primary": "exit"}
+
+MAX_REQUEST_BYTES = 1572864
+MAX_INPUT_BYTES = 1048576
+MAX_ARGUMENTS = 220
+MAX_ARGUMENT_BYTES = 512
+CONNECT_TIMEOUT = 10
+# Сколько ждать команду: проверки идут минуты, обновления ОС - десятки минут.
+DEFAULT_TIMEOUT = 240
+TIMEOUTS = {
+    "kalimera-test": 900,
+    "kalimera-updates": 3600,
+    "maintenance": 3600,
+    "update-all": 5400,
+    "self-heal": 900,
+    "awg-health": 600,
+    "server-audit": 600,
+}
+
+NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$")
+DOMAIN_RE = re.compile(r"^[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$")
+SELECTION_RE = re.compile(r"^[a-z][a-z,-]{0,199}$")
+IPV4_RE = re.compile(r"^(25[0-5]|2[0-4][0-9]|1?[0-9]?[0-9])(\.(25[0-5]|2[0-4][0-9]|1?[0-9]?[0-9])){3}$")
+HOURS_RE = re.compile(r"^[0-9]{1,2}$")
+MAX_DOMAINS = 200
+
+# Формы просмотра: состояние и списки, ничего не меняют и секретов не печатают.
+VIEW_FORMS = {
+    "kalimera-status": {(), ("--login",), ("--commands",), ("--with-commands",)},
+    "kalimera-test": {()},
+    "awg-health": {(), ("--strict",)},
+    "server-audit": {(), ("--quiet",)},
+    "self-heal": {(), ("status",)},
+    "kalimera-updates": {(), ("check",)},
+    "fail2ban-client": {("status",), ("status", "sshd")},
+    "f2b-reset": {(), ("status",)},
+    "ssh-key-audit": {(), ("status",)},
+    "kalimera-secretctl": {("check",), ("status",), ("verify",)},
+    "transport-guard": {(), ("status",)},
+    "reverse-probe": {(), ("status",)},
+    "exit-warp": {(), ("status",), ("check",)},
+}
+# Формы изменений и выдачи секретов: только ключом изменений, после пароля sudo.
+ADMIN_FORMS = {
+    "self-heal": {("run",), ("on",), ("off",)},
+    "kalimera-updates": {("install", "kernel")},
+    "maintenance": {()},
+    "update-all": {()},
+    "f2b-reset": {("--all",)},
+    "kalimera-secretctl": {("seal",)},
+    "exit-warp": {("on",), ("off",), ("transport", "wireguard"), ("transport", "masque"), ("transport", "auto")},
+    "telegram-test": {()},
+    "controller-backup": {("export",)},
+}
+# Вывод этих форм в терминале ENTRY оформляется так же, как у местных команд.
+RENDER_TITLES = {
+    ("self-heal",): "самовосстановление",
+    ("self-heal", "status"): "самовосстановление",
+    ("f2b-reset",): "блокировки Fail2Ban",
+    ("f2b-reset", "status"): "блокировки Fail2Ban",
+    ("ssh-key-audit",): "ключи SSH root",
+    ("ssh-key-audit", "status"): "ключи SSH root",
+}
+FORMS_TEXT = """\
+Просмотр, без пароля:
+  kalimera-status [--login|--commands], kalimera-test, awg-health [--strict], server-audit [--quiet],
+  self-heal [status], kalimera-updates, fail2ban-client status [sshd], f2b-reset [status],
+  ssh-key-audit [status], kalimera-secretctl check|status|verify,
+  exit-warp [status|check], transport-guard [status], reverse-probe [status],
+  vless-user list, vless-user route ДОМЕН..., vless-user direct ИМЯ [check ДОМЕН...]
+Изменения, профили и ссылки - с паролем sudo:
+  vless-user create ИМЯ [direct|cdn], export ИМЯ [--direct СПИСОК], subscription ИМЯ [--new] [--open [ЧАСЫ]],
+  subscription ИМЯ --close|--off, auto ИМЯ - [--direct СПИСОК] (профили резервов в stdin), auto ИМЯ --forget,
+  direct ИМЯ add|exclude|restore ДОМЕН..., direct ИМЯ groups СПИСОК, direct ИМЯ reset, delete ИМЯ --yes,
+  exit-warp on|off|transport wireguard|masque|auto, self-heal run|on|off, kalimera-updates install kernel,
+  maintenance, update-all, f2b-reset IP|--all, kalimera-secretctl seal, telegram-test,
+  controller-backup export > ФАЙЛ"""
+
+
+def fail(message: str, code: int = 1) -> None:
+    print(message, file=sys.stderr)
+    raise SystemExit(code)
+
+
+# --- Какие формы команд идут через канал ---
+
+
+def _domains(values: tuple) -> bool:
+    return 1 <= len(values) <= MAX_DOMAINS and all(DOMAIN_RE.fullmatch(value) for value in values)
+
+
+def _selection(values: tuple) -> bool:
+    """Хвост «--direct СПИСОК» либо ничего."""
+    return values == () or (len(values) == 2 and values[0] == "--direct" and bool(SELECTION_RE.fullmatch(values[1])))
+
+
+def classify_vless(rest: tuple) -> tuple | None:
+    if rest in (("list",), ("list", "--json")):
+        return "view", False
+    if not rest:
+        return None
+    action, values = rest[0], rest[1:]
+    if action == "route":
+        if values[:1] == ("--json",):
+            values = values[1:]
+        return ("view", False) if _domains(values) else None
+    if not values or not NAME_RE.fullmatch(values[0]):
+        return None
+    tail = values[1:]
+    if action == "direct":
+        if tail in ((), ("show",)):
+            return "view", False
+        if tail[0] == "check":
+            return ("view", False) if _domains(tail[1:]) else None
+        if tail[0] in ("add", "exclude", "restore"):
+            return ("admin", False) if _domains(tail[1:]) else None
+        if tail[0] == "groups":
+            return ("admin", False) if len(tail) == 2 and SELECTION_RE.fullmatch(tail[1]) else None
+        return ("admin", False) if tail == ("reset",) else None
+    if action == "create":
+        return ("admin", False) if tail in ((), ("direct",), ("cdn",)) else None
+    if action == "export":
+        return ("admin", False) if _selection(tail) else None
+    if action == "delete":
+        return ("admin", False) if tail in ((), ("--yes",)) else None
+    if action == "auto":
+        if tail == ("--forget",):
+            return "admin", False
+        # Профили резервных каскадов идут в stdin: пути файлов другого сервера
+        # через канал не передаются.
+        if tail[:1] == ("-",) and _selection(tail[1:]):
+            return "admin", True
+        return None
+    if action == "subscription":
+        seen: set = set()
+        index = 0
+        while index < len(tail):
+            flag = tail[index]
+            if flag not in ("--new", "--off", "--close", "--open") or flag in seen:
+                return None
+            seen.add(flag)
+            index += 1
+            if flag == "--open" and index < len(tail) and HOURS_RE.fullmatch(tail[index]):
+                index += 1
+        return "admin", False
+    return None
+
+
+def classify(argv: list) -> tuple | None:
+    """("view"|"admin", читает ли команда stdin) либо None: через канал не идёт."""
+    if not argv:
+        return None
+    command, rest = argv[0], tuple(argv[1:])
+    if rest in VIEW_FORMS.get(command, ()):
+        return "view", False
+    if rest in ADMIN_FORMS.get(command, ()):
+        return "admin", False
+    if command == "f2b-reset" and len(rest) == 1 and IPV4_RE.fullmatch(rest[0]):
+        return "admin", False
+    if command == "vless-user":
+        return classify_vless(rest)
+    return None
+
+
+def valid_arguments(argv: object) -> bool:
+    if not isinstance(argv, list) or not 1 <= len(argv) <= MAX_ARGUMENTS:
+        return False
+    for value in argv:
+        if not isinstance(value, str) or not value or len(value.encode("utf-8", "replace")) > MAX_ARGUMENT_BYTES:
+            return False
+        if any(ord(char) < 32 or ord(char) == 127 for char in value):
+            return False
+    return True
+
+
+# --- Вывод другого сервера ---
+
+SGR_RE = re.compile(r"\x1b\[[0-9;]{0,32}m")
+ESCAPE_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]?|\][^\x07\x1b]*(?:\x07|\x1b\\)?|[ -/]*[0-~]?)")
+CONTROL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
+
+
+def clean_text(text: str) -> str:
+    """Текст другого сервера для терминала: цвет остаётся, прочие управляющие знаки убираются."""
+    kept = []
+    position = 0
+    for match in ESCAPE_RE.finditer(text):
+        kept.append(CONTROL_RE.sub("", text[position:match.start()]))
+        if SGR_RE.fullmatch(match.group()):
+            kept.append(match.group())
+        position = match.end()
+    kept.append(CONTROL_RE.sub("", text[position:]))
+    return "".join(kept)
+
+
+class Relay:
+    """Поток другого сервера: в терминал - очищенный текст, в файл или конвейер - как есть."""
+
+    def __init__(self, sink, terminal: bool, collect: bool = False) -> None:
+        self.sink = sink
+        self.terminal = terminal
+        self.collect = collect
+        self.decoder = codecs.getincrementaldecoder("utf-8")("replace")
+        self.pending = ""
+        self.kept: list = []
+        self.tail = ""
+        self.broken = False
+
+    def _write(self, data: bytes) -> None:
+        if self.broken or not data:
+            return
+        try:
+            self.sink.write(data)
+            self.sink.flush()
+        except (BrokenPipeError, OSError):
+            self.broken = True
+
+    def _emit(self, text: str) -> None:
+        self.tail = (self.tail + text)[-4000:]
+        if self.collect:
+            self.kept.append(text)
+        else:
+            self._write(clean_text(text).encode("utf-8", "replace"))
+
+    def feed(self, data: bytes) -> None:
+        if not self.terminal and not self.collect:
+            self.tail = (self.tail + data.decode("utf-8", "replace"))[-4000:]
+            self._write(data)
+            return
+        self.pending += self.decoder.decode(data)
+        head, separator, rest = self.pending.rpartition("\n")
+        if separator:
+            self._emit(head + "\n")
+            self.pending = rest
+
+    def idle(self) -> None:
+        # Строка без перевода (ход проверки) показывается, когда в ней нет
+        # начатой управляющей последовательности.
+        if self.pending and "\x1b" not in self.pending:
+            self._emit(self.pending)
+            self.pending = ""
+
+    def close(self) -> None:
+        self.pending += self.decoder.decode(b"", final=True)
+        if self.pending:
+            self._emit(self.pending)
+            self.pending = ""
+
+    def text(self) -> str:
+        return "".join(self.kept)
+
+
+def pump(process: subprocess.Popen, relays: dict, timeout: float, stop_when_broken: bool) -> int | None:
+    """Читать stdout и stderr процесса до конца; None - время вышло."""
+    streams = {stream.fileno(): relay for stream, relay in relays.items()}
+    deadline = time.monotonic() + timeout
+    try:
+        while streams:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None
+            ready, _write, _error = select.select(list(streams), [], [], min(remaining, 0.3))
+            if not ready:
+                for relay in streams.values():
+                    relay.idle()
+                continue
+            for descriptor in ready:
+                data = os.read(descriptor, 65536)
+                if data:
+                    streams[descriptor].feed(data)
+                else:
+                    streams.pop(descriptor).close()
+            if stop_when_broken and any(relay.broken for relay in relays.values()):
+                return None
+        try:
+            return process.wait(timeout=max(1.0, deadline - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            return None
+    finally:
+        # Недочитанное показывается, каналы закрываются: процесс, который ещё
+        # пишет, после этого останавливает вызывающий.
+        for stream, relay in relays.items():
+            if stream.fileno() in streams:
+                relay.close()
+            try:
+                stream.close()
+            except OSError:
+                pass
+
+
+def feed_input(stream, data: bytes) -> threading.Thread:
+    def write() -> None:
+        try:
+            stream.write(data)
+        except (BrokenPipeError, OSError):
+            pass
+        finally:
+            try:
+                stream.close()
+            except (BrokenPipeError, OSError):
+                pass
+
+    thread = threading.Thread(target=write, daemon=True)
+    thread.start()
+    return thread
+
+
+def stop(process: subprocess.Popen, group: bool = False) -> None:
+    for signal_number in (signal.SIGTERM, signal.SIGKILL):
+        if process.poll() is not None:
+            return
+        try:
+            if group:
+                os.killpg(process.pid, signal_number)
+            else:
+                process.send_signal(signal_number)
+        except (ProcessLookupError, PermissionError):
+            return
+        try:
+            process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            continue
+
+
+# --- ENTRY: отправить команду на другой сервер ---
+
+
+def target_title(target: str) -> str:
+    if target == "front":
+        return "FRONT"
+    if target == "exit2":
+        return "резервный EXIT"
+    return "основной EXIT" if "exit2" in TARGETS else "EXIT"
+
+
+def public_key(path: Path) -> str:
+    """Тип и ключ из файла .pub: то, что записано в authorized_keys сервера."""
+    try:
+        fields = Path(str(path) + ".pub").read_text(encoding="ascii").split()
+    except (OSError, UnicodeDecodeError):
+        return ""
+    return " ".join(fields[:2]) if len(fields) >= 2 else ""
+
+
+def channel_problem(target: str, kind: str, key: Path) -> str | None:
+    """Почему SSH открывать нельзя; None - канал установлен этим ключом."""
+    host, port = TARGETS[target]
+    title = target_title(target)
+    advice = "Выполните kalimera-deploy --resume: он установит канал на всех серверах."
+    if not key.is_file():
+        if kind == "admin":
+            return (f"Ключа изменений на ENTRY нет: он лежит в защищённом хранилище (kalimera-secretctl status) "
+                    f"и создаётся при deploy. {advice}")
+        return f"Ключа просмотра на ENTRY нет. {advice}"
+    try:
+        lines = (READY_DIR / target).read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeDecodeError):
+        return f"Канал до сервера {title} ещё не установлен. {advice}"
+    if not lines or lines[0].split() != [host, str(port)]:
+        return f"Канал установлен до прежнего адреса сервера {title}. {advice}"
+    accepted = {line.split(" ", 1)[0]: line.split(" ", 1)[1].strip() for line in lines[1:] if " " in line}
+    mine = public_key(key)
+    if not mine or accepted.get(kind) != mine:
+        return f"{title} принимает другой ключ ENTRY, не нынешний. {advice}"
+    if (DENIED_DIR / f"{target}.{kind}").exists():
+        return (f"{title} недавно отказал ключу ENTRY. Повторные попытки считает Fail2Ban и может закрыть ENTRY "
+                f"доступ к серверу, поэтому команда не отправлена. {advice}")
+    return None
+
+
+def remember_denial(target: str, kind: str) -> None:
+    try:
+        DENIED_DIR.mkdir(mode=0o700, exist_ok=True)
+        (DENIED_DIR / f"{target}.{kind}").write_text(str(int(time.time())) + "\n", encoding="ascii")
+    except OSError:
+        pass
+
+
+def ssh_command(target: str, key: Path) -> list:
+    host, port = TARGETS[target]
+    return [
+        "ssh", "-F", "/dev/null", "-T",
+        "-o", "BatchMode=yes", "-o", f"ConnectTimeout={CONNECT_TIMEOUT}", "-o", "ConnectionAttempts=1",
+        "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=4",
+        "-o", "IdentitiesOnly=yes", "-o", "PasswordAuthentication=no",
+        "-o", "KbdInteractiveAuthentication=no", "-o", "StrictHostKeyChecking=yes",
+        "-o", f"UserKnownHostsFile={KNOWN_HOSTS}", "-o", "LogLevel=ERROR",
+        "-i", str(key), "-p", str(port), f"{REPORT_USER}@{host}",
+    ]
+
+
+def explain_ssh_failure(target: str, kind: str, text: str) -> str:
+    title = target_title(target)
+    lowered = text.lower()
+    if "permission denied" in lowered:
+        remember_denial(target, kind)
+        return (f"{title} не принял ключ ENTRY. Не повторяйте команду: неудачные входы считает Fail2Ban. "
+                "Выполните kalimera-deploy --resume, он заново установит канал.")
+    if "host key verification failed" in lowered or "host key" in lowered:
+        return (f"Ключ SSH сервера {title} не совпал с записанным на ENTRY: сервер заменён или переустановлен. "
+                "Команда не выполнена. Если это ожидаемо, выполните kalimera-deploy --resume.")
+    if "timed out" in lowered or "no route" in lowered or "refused" in lowered or "unreachable" in lowered:
+        return f"{title} не отвечает по SSH: сервер недоступен или закрыт для ENTRY. Проверка: cascade-check."
+    lines = [line for line in text.strip().splitlines() if line.strip()]
+    return f"Соединение с сервером {title} не удалось" + (f": {clean_text(lines[-1])[:200]}" if lines else ".")
+
+
+def call(tier: str, target: str, argv: list) -> int:
+    if os.geteuid() != 0:
+        fail("Команда выполняется через управление KalimeraWG.")
+    if ROLE != "entry":
+        fail("Команды других серверов каскада выполняются с ENTRY.", 2)
+    target = TARGET_ALIASES.get(target, target)
+    if target not in TARGET_NAMES:
+        fail("Сервер: front, exit или exit2 (резервный EXIT). Пример: kalimera-on front awg-health --strict", 2)
+    if not ENABLED:
+        fail("Команды других серверов с ENTRY выключены (cascade_check_remote_enabled).", 2)
+    if target not in TARGETS:
+        fail("В каскаде нет FRONT." if target == "front" else "В каскаде нет резервного EXIT.", 2)
+    verdict = classify(argv) if valid_arguments(argv) else None
+    if verdict is None:
+        fail("С ENTRY на другом сервере выполняются такие команды:\n" + FORMS_TEXT, 2)
+    kind, takes_input = verdict
+    title = target_title(target)
+    if kind == "admin" and tier != "password":
+        print(f"Эта команда меняет {title} или выдаёт его профили и ссылки, поэтому выполняется с паролем sudo:",
+              file=sys.stderr)
+        print(f"  sudo {PASSWORD_GATEWAY} kalimera-on {target} " + " ".join(argv), file=sys.stderr)
+        return 2
+    key = ADMIN_KEY if kind == "admin" else VIEW_KEY
+    problem = channel_problem(target, kind, key)
+    if problem is not None:
+        fail(problem, 1)
+    data = b""
+    if takes_input:
+        if sys.stdin.isatty():
+            print("Вставьте текст и завершите ввод сочетанием Ctrl+D на пустой строке.", file=sys.stderr)
+        data = sys.stdin.buffer.read(MAX_INPUT_BYTES + 1)
+        if len(data) > MAX_INPUT_BYTES:
+            fail("Переданных данных слишком много.", 2)
+    out_terminal = sys.stdout.isatty() and os.environ.get("TERM", "dumb") != "dumb"
+    terminal = None
+    if out_terminal:
+        size = shutil.get_terminal_size((100, 24))
+        terminal = {"columns": size.columns, "lines": size.lines}
+    request = json.dumps({
+        "version": 1,
+        "argv": argv,
+        "input": base64.b64encode(data).decode("ascii"),
+        "terminal": terminal,
+    }, ensure_ascii=False).encode("utf-8")
+    render = RENDER_TITLES.get(tuple(argv)) if out_terminal and os.access(STATUS, os.X_OK) else None
+    out = Relay(sys.stdout.buffer, out_terminal, collect=render is not None)
+    err = Relay(sys.stderr.buffer, sys.stderr.isatty())
+    try:
+        process = subprocess.Popen(ssh_command(target, key), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                   stderr=subprocess.PIPE)
+    except OSError as error:
+        fail(f"ssh не запустился: {type(error).__name__}", 1)
+    feed_input(process.stdin, request)
+    timeout = CONNECT_TIMEOUT + TIMEOUTS.get(argv[0], DEFAULT_TIMEOUT)
+    try:
+        code = pump(process, {process.stdout: out, process.stderr: err}, timeout, stop_when_broken=False)
+    except KeyboardInterrupt:
+        stop(process)
+        if kind == "admin":
+            print(f"\nСвязь прервана. Команда на сервере {title} могла уже начаться: она доработает до конца сама.",
+                  file=sys.stderr)
+        return 130
+    if code is None:
+        stop(process)
+        print(f"{title} не закончил команду за {timeout} с: связь закрыта."
+              + (" Изменение на сервере доработает до конца само; проверьте его состояние." if kind == "admin" else ""),
+              file=sys.stderr)
+        return 124
+    if code == 255:
+        print(explain_ssh_failure(target, kind, err.tail), file=sys.stderr)
+        return 1
+    if render is not None:
+        text = out.text()
+        if code == 0 and text.strip():
+            subprocess.run([STATUS, "--render", f"{render} · {title}"], input=clean_text(text).encode("utf-8"),
+                           check=False)
+        else:
+            sys.stdout.write(clean_text(text))
+            sys.stdout.flush()
+    return code
+
+
+# --- FRONT и EXIT: выполнить команду, присланную ENTRY ---
+
+
+def child_environment(terminal: object) -> dict:
+    environment = {
+        "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+        "HOME": "/root",
+        "LOGNAME": "root",
+        "USER": "root",
+        "LANG": "C.UTF-8",
+        "LESSHISTFILE": "-",
+        "TERM": "dumb",
+    }
+    # На ENTRY вывод читает человек в терминале: программы каскада печатают тот
+    # же экран, что в терминале самого сервера. Без терминала - прежний текст.
+    if isinstance(terminal, dict):
+        columns, lines = terminal.get("columns"), terminal.get("lines")
+        if isinstance(columns, int) and isinstance(lines, int) and 20 <= columns <= 500 and 5 <= lines <= 500:
+            environment.update({
+                "TERM": "xterm-256color",
+                "COLUMNS": str(columns),
+                "LINES": str(lines),
+                "KALIMERA_REPORT_STYLE": "fancy",
+            })
+    return environment
+
+
+def read_request() -> dict:
+    raw = sys.stdin.buffer.read(MAX_REQUEST_BYTES + 1)
+    if len(raw) > MAX_REQUEST_BYTES:
+        fail("Запрос ENTRY слишком большой.", 2)
+    try:
+        request = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        fail("Запрос ENTRY не разобран.", 2)
+    if not isinstance(request, dict) or request.get("version") != 1 or not valid_arguments(request.get("argv")):
+        fail("Запрос ENTRY не разобран.", 2)
+    return request
+
+
+def serve(mode: str) -> int:
+    if os.geteuid() != 0:
+        fail("Команду запускает ключ ENTRY через sudo.")
+    if ROLE not in ("exit", "front"):
+        fail("Команды ENTRY принимают только FRONT и EXIT.", 2)
+    if not ENABLED:
+        fail("Команды с ENTRY на этом сервере выключены (cascade_check_remote_enabled).", 2)
+    request = read_request()
+    argv = request["argv"]
+    verdict = classify(argv)
+    if verdict is None:
+        fail("Эта форма команды с ENTRY не выполняется.", 2)
+    kind, takes_input = verdict
+    if kind == "admin" and mode != "admin":
+        fail("Эта команда выполняется только ключом изменений ENTRY (с паролем sudo на ENTRY).", 2)
+    try:
+        data = base64.b64decode(request.get("input") or "", validate=True)
+    except (binascii.Error, ValueError, TypeError):
+        fail("Запрос ENTRY не разобран.", 2)
+    if len(data) > MAX_INPUT_BYTES or (data and not takes_input):
+        fail("Запрос ENTRY не разобран.", 2)
+    if not os.access(GATEWAY, os.X_OK):
+        fail("Шлюз администратора на этом сервере не установлен.", 127)
+    # Изменение не должно оборваться вместе со связью: команда уходит в свою
+    # сессию, а программа дочитывает её вывод, даже когда ENTRY уже не слушает.
+    if kind == "admin":
+        signal.signal(signal.SIGHUP, signal.SIG_IGN)
+    try:
+        process = subprocess.Popen(
+            [GATEWAY, *argv],
+            stdin=subprocess.PIPE if takes_input else subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            env=child_environment(request.get("terminal")), cwd="/", start_new_session=True,
+        )
+    except OSError as error:
+        fail(f"Команда не запустилась: {type(error).__name__}", 126)
+    if takes_input:
+        feed_input(process.stdin, data)
+    out = Relay(sys.stdout.buffer, False)
+    err = Relay(sys.stderr.buffer, False)
+    timeout = TIMEOUTS.get(argv[0], DEFAULT_TIMEOUT)
+    code = pump(process, {process.stdout: out, process.stderr: err}, timeout, stop_when_broken=kind != "admin")
+    if code is None:
+        stop(process, group=True)
+        if not (out.broken or err.broken):
+            print(f"Команда не закончилась за {timeout} с и остановлена.", file=sys.stderr)
+        return 124
+    if code < 0:
+        return 128 - code
+    # 255 - код самого ssh на стороне ENTRY: команде он не отдаётся.
+    return 254 if code == 255 else code
+
+
+USAGE = """\
+Использование:
+  kalimera-remote classify КОМАНДА [АРГУМЕНТЫ]     view, admin или refused
+  kalimera-remote forms                             какие команды идут через канал
+Остальные формы вызывают шлюз администратора ENTRY и ключ ENTRY на FRONT и EXIT."""
+
+
+def main() -> int:
+    arguments = sys.argv[1:]
+    if arguments[:1] == ["classify"]:
+        verdict = classify(arguments[1:]) if valid_arguments(arguments[1:]) else None
+        print(verdict[0] if verdict else "refused")
+        return 0 if verdict else 2
+    if arguments == ["forms"]:
+        print(FORMS_TEXT)
+        return 0
+    if len(arguments) == 2 and arguments[0] == "serve" and arguments[1] in ("view", "admin"):
+        return serve(arguments[1])
+    if len(arguments) >= 4 and arguments[0] == "call" and arguments[1] == "--tier" \
+            and arguments[2] in ("open", "password") and arguments[3] == "--":
+        if len(arguments) < 6:
+            fail("Использование: kalimera-on front|exit|exit2 КОМАНДА [АРГУМЕНТЫ]\n" + FORMS_TEXT, 2)
+        return call(arguments[2], arguments[4], arguments[5:])
+    print(USAGE, file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

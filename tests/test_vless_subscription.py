@@ -1354,7 +1354,7 @@ class RoleTests(unittest.TestCase):
 
     def test_gateway_names_the_new_commands(self) -> None:
         gateway = (ROOT / "roles/security/templates/kalimera-admin-command.sh.j2").read_text(encoding="utf-8")
-        self.assertIn("Разрешено: vless-user list, create, export, auto, subscription, direct, delete", gateway)
+        self.assertIn("Разрешено: vless-user list, create, export, auto, subscription, direct, route, delete", gateway)
 
 
 class ParserTests(unittest.TestCase):

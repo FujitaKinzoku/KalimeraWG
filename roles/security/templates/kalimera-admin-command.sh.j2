@@ -171,7 +171,7 @@ case "$command_name" in
         # «vless-user -- client-direct-receive» не должна зависеть от версии.
         for argument in "$@"; do
             if [[ "$argument" == client-direct-receive ]]; then
-                echo 'Разрешено: vless-user list, create, export, auto, subscription, direct, delete' >&2
+                echo 'Разрешено: vless-user list, create, export, auto, subscription, direct, route, delete' >&2
                 exit 2
             fi
         done
@@ -203,7 +203,7 @@ case "$command_name" in
         [[ -x "$executable" ]] || { echo 'Команда telegram-test не установлена на этом сервере.' >&2; exit 127; }
         exec "$executable"
         ;;
-    kalimera-status|kalimera-test|awg-health|server-audit|maintenance|update-all|vpn-user|awg-mobile|awg-old|dns-status|dot-switch|doh-switch|reality-dest-switch|ru-domain|se-domain|entry-domain|proxy-domain|warp-bypass|proxy-address|ru-proxy|ru-proxy-set|ru-direct-ports|f2b-reset|ssh-key-audit|kalimera-secretctl|self-heal|cascade-check|kalimera-updates)
+    kalimera-status|kalimera-test|awg-health|server-audit|maintenance|update-all|vpn-user|awg-mobile|awg-old|dns-status|dot-switch|doh-switch|reality-dest-switch|ru-domain|se-domain|entry-domain|proxy-domain|warp-bypass|proxy-address|ru-proxy|ru-proxy-set|ru-direct-ports|domain-route|f2b-reset|ssh-key-audit|kalimera-secretctl|self-heal|cascade-check|kalimera-updates)
         executable="/usr/local/sbin/$command_name"
         [[ -x "$executable" ]] || { echo "Команда $command_name не установлена на этом сервере." >&2; exit 127; }
         # Команды состояния и списков в терминале выводятся в общем стиле KalimeraWG:
@@ -213,6 +213,9 @@ case "$command_name" in
         render_title=''
         case "$command_name ${*:-}" in
             'self-heal '|'self-heal status') render_title='самовосстановление' ;;
+            # Ответ в JSON читает меню kalimera: его оформление не касается.
+            'domain-route '*' --json'*|'domain-route --json'*) ;;
+            'domain-route '?*) render_title='куда идёт сайт' ;;
             'dns-status ') render_title='DNS каскада' ;;
             'ru-proxy '|'ru-proxy status') render_title='российский прокси' ;;
             'vpn-user list') render_title='клиенты AmneziaWG' ;;
@@ -352,6 +355,22 @@ case "$command_name" in
         exec {{ (security_controller_repo_path ~ '/deploy') | quote }} "${maintenance_args[@]}"
 {% else %}
         echo 'maintenance-time запускается только на ENTRY сервере.' >&2
+        exit 2
+{% endif %}
+        ;;
+    kalimera-on)
+{% if awg_node_role == 'entry' %}
+        # Команда другого сервера каскада: kalimera-on front|exit|exit2 КОМАНДА.
+        # Формы сверяет kalimera-remote, и ещё раз - шлюз того сервера. Просмотр
+        # идёт без пароля ключом просмотра. Изменения, профили и ссылки - только
+        # под вторым именем шлюза, то есть после пароля sudo: иначе владелец одного
+        # SSH-ключа ENTRY управлял бы и другими серверами. Уровень передаёт шлюз,
+        # из аргументов команды он не берётся: они идут после «--».
+        executable=/usr/local/libexec/kalimera-remote
+        [[ -x "$executable" ]] || { echo 'Команды других серверов с ENTRY ещё не установлены: выполните kalimera-deploy --resume.' >&2; exit 127; }
+        exec "$executable" call --tier "$tier" -- "$@"
+{% else %}
+        echo 'Команды других серверов каскада выполняются с ENTRY.' >&2
         exit 2
 {% endif %}
         ;;

@@ -246,7 +246,7 @@ class EntryScreenTests(unittest.TestCase):
         order = [
             "KalimeraWG · состояние сервера", "▌ КАСКАД", "▌ КЛИЕНТЫ", "▌ МАРШРУТЫ И DNS", "▌ КОМПОНЕНТЫ",
             "▌ ЗАЩИТА", "┌", "OK  ENTRY: все проверки пройдены", "└",
-            "→ весь каскад: cascade-check · команды: kalimera-help",
+            "→ меню: kalimera · весь каскад: cascade-check",
         ]
         positions = [text.index(fragment) for fragment in order]
         self.assertEqual(positions, sorted(positions))
@@ -355,7 +355,10 @@ class EntryScreenTests(unittest.TestCase):
         self.assertIn("OK  ENTRY: все проверки пройдены", text)
         for absent in ("▌ КЛИЕНТЫ", "▌ МАРШРУТЫ И DNS", "▌ КОМПОНЕНТЫ", "▌ ЗАЩИТА"):
             self.assertNotIn(absent, text)
-        self.assertIn("→ подробно: kalimera · весь каскад: cascade-check · команды: kalimera-help", text)
+        # Вход называет меню и полный экран; сама команда kalimera теперь открывает меню.
+        self.assertIn("→ меню: kalimera · подробно: kalimera-status", text)
+        for role in ("exit", "front"):
+            self.assertIn("→ меню: kalimera · команды: kalimera-help", Server(role).screen())
         # С автонастройкой SOAX в разделе «КАСКАД» есть ещё строка «Баланс SOAX».
         self.assertLess(len(text.splitlines()), 21)
         self.assertLess(len(Server("entry", entry_soax_auto_enabled=False).screen(login=True).splitlines()), 20)
@@ -478,7 +481,10 @@ class OtherRolesTests(unittest.TestCase):
             other = Server(role)
             other.entry_silent = True
             self.assertNotIn("Обратная проверка", without_components(other.screen()))
-            self.assertFalse([name for name in other.names() if name.startswith("reverse-probe")])
+        self.assertFalse([name for name in Server("front").names() if name.startswith("reverse-probe")])
+        # Команда EXIT есть и в справочнике ENTRY: оттуда она выполняется на EXIT.
+        self.assertIn("reverse-probe status", Server("entry").names())
+        self.assertNotIn("reverse-probe status", Server("entry", exit_reverse_probe_enabled=False).names())
         self.assertIn("--enable-reverse-probe | --disable-…", Server("entry").names())
         self.assertNotIn("--enable-reverse-probe | --disable-…", Server("exit").names())
         self.assertIn("reverse-probe status", Server("exit").names())
@@ -494,7 +500,11 @@ class OtherRolesTests(unittest.TestCase):
         # На ENTRY и FRONT строки нет и при включённой функции.
         for role in ("entry", "front"):
             self.assertNotIn("Выход в интернет", Server(role).screen())
-            self.assertFalse([name for name in Server(role).names() if name.startswith("exit-warp")])
+        self.assertFalse([name for name in Server("front").names() if name.startswith("exit-warp")])
+        # Команды EXIT есть и в справочнике ENTRY: оттуда они выполняются на EXIT.
+        self.assertIn("exit-warp status", Server("entry").names())
+        self.assertFalse([name for name in Server("entry", exit_warp_enabled=False).names()
+                          if name.startswith("exit-warp")])
 
     def test_front_shows_entrances_and_users(self) -> None:
         text = Server("front").screen()
@@ -858,7 +868,8 @@ class ComponentTests(unittest.TestCase):
         self.assertEqual(
             rows["ФЛАГ ФЛАГ ..."], "флаги --enable-… и --disable-… можно указывать по нескольку в одном запуске"
         )
-        self.assertIn("раздел «КОМПОНЕНТЫ» сводного экрана", rows["kalimera"])
+        self.assertIn("раздел «КОМПОНЕНТЫ» сводного экрана", rows["kalimera-status"])
+        self.assertIn("меню действий", rows["kalimera"])
         for role in ("exit", "front"):
             self.assertNotIn("ФЛАГ ФЛАГ ...", Server(role).names())
 
@@ -914,10 +925,12 @@ class ComponentTests(unittest.TestCase):
 class CatalogueTests(unittest.TestCase):
     """Справочник: все команды сервера и ничего лишнего."""
 
-    # Команды из kalimera-shell-tools, которых нет на сервере этой роли.
+    # Команды из kalimera-shell-tools, которых нет на сервере этой роли. Команды
+    # FRONT и EXIT есть и на ENTRY: оттуда они выполняются на нужном сервере.
     ONLY = {
-        "vless-user": {"front"},
-        "transport-guard": {"exit"}, "exit-warp": {"exit"}, "reverse-probe": {"exit"},
+        "vless-user": {"entry", "front"},
+        "transport-guard": {"entry", "exit"}, "exit-warp": {"entry", "exit"}, "reverse-probe": {"entry", "exit"},
+        "kalimera-on": {"entry"}, "domain-route": {"entry"},
         "cascade-check": {"entry"}, "cascade-reboot": {"entry"}, "maintenance-time": {"entry"},
         "exit-path": {"entry"}, "kalimera-deploy": {"entry"}, "vpn-user": {"entry"},
         "awg-mobile": {"entry"}, "awg-old": {"entry"}, "dns-status": {"entry"}, "dot-switch": {"entry"},
@@ -1100,7 +1113,18 @@ class WiringTests(unittest.TestCase):
     def test_help_shows_the_catalogue_and_login_the_short_screen(self) -> None:
         self.assertEqual(HELP.read_text(encoding="utf-8").count("kalimera-status --commands"), 2)
         tools = SHELL_TOOLS.read_text(encoding="utf-8")
-        self.assertIn("alias kalimera='kalimera-status'", tools)
+        # kalimera в терминале открывает меню, иначе - прежний сводный экран.
+        self.assertNotIn("alias kalimera=", tools)
+        self.assertIn(
+            "function kalimera {\n"
+            "    if [[ $# -eq 0 && -t 0 && -t 1 && -x /usr/local/sbin/kalimera-menu ]]; then\n"
+            "        /usr/local/sbin/kalimera-menu\n"
+            "    else\n"
+            "        kalimera-status \"$@\"\n"
+            "    fi\n"
+            "}\n",
+            tools,
+        )
         self.assertIn("kalimera-admin-command kalimera-status --login", tools)
         self.assertIn("/usr/local/sbin/kalimera-status --login", tools)
         # Шлюз администратора пропускает kalimera-status с любыми аргументами.

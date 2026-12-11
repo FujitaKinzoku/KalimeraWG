@@ -34,8 +34,17 @@ elif [[ -r /etc/bash_completion ]]; then
     source /etc/bash_completion
 fi
 
-# kalimera - сводный экран состояния сервера; справочник команд - kalimera-help.
-alias kalimera='kalimera-status'
+# kalimera - меню действий: задача выбирается из списка, меню само спрашивает
+# параметры и выполняет команду на нужном сервере. Без терминала и с аргументами
+# имя по-прежнему показывает сводный экран (kalimera-status): так его вызывают
+# сценарии. Справочник команд - kalimera-help.
+function kalimera {
+    if [[ $# -eq 0 && -t 0 && -t 1 && -x /usr/local/sbin/kalimera-menu ]]; then
+        /usr/local/sbin/kalimera-menu
+    else
+        kalimera-status "$@"
+    fi
+}
 
 # Рабочий администратор вызывает только заранее разрешённые root-команды.
 # Это не предоставляет NOPASSWD: ALL и не позволяет выполнить произвольный shell.
@@ -64,7 +73,26 @@ if [[ $EUID -ne 0 && -x /usr/local/libexec/kalimera-admin-command ]]; then
     function proxy-trackers { _kalimera_admin proxy-trackers "$@"; }
     function warp-bypass { _kalimera_admin warp-bypass "$@"; }
     function client-direct { _kalimera_admin client-direct "$@"; }
+    function domain-route { _kalimera_admin domain-route "$@"; }
     function soax-auto { _kalimera_admin soax-auto "$@"; }
+    # Команды FRONT и EXIT вводятся здесь же, заходить на эти серверы не нужно.
+    # Просмотр идёт без пароля; изменения, профили и ссылки - с паролем sudo.
+    # Какая это форма, говорит сама программа канала (classify).
+    _kalimera_remote() {
+        if [[ ! -x /usr/local/libexec/kalimera-remote ]]; then
+            echo 'Команды других серверов с ENTRY ещё не установлены: выполните kalimera-deploy --resume.' >&2
+            return 127
+        fi
+        case "$(/usr/local/libexec/kalimera-remote classify "${@:2}" 2>/dev/null)" in
+            admin) _kalimera_admin_password kalimera-on "$@" ;;
+            *) _kalimera_admin kalimera-on "$@" ;;
+        esac
+    }
+    function kalimera-on { _kalimera_remote "$@"; }
+    function vless-user { _kalimera_remote front vless-user "$@"; }
+    function exit-warp { _kalimera_remote exit exit-warp "$@"; }
+    function transport-guard { _kalimera_remote exit transport-guard "$@"; }
+    function reverse-probe { _kalimera_remote exit reverse-probe "$@"; }
 {% endif %}
 {% if awg_node_role | default('') == 'exit' %}
     function transport-guard { _kalimera_admin transport-guard "$@"; }
@@ -83,7 +111,9 @@ if [[ $EUID -ne 0 && -x /usr/local/libexec/kalimera-admin-command ]]; then
     function maintenance { _kalimera_admin maintenance "$@"; }
     function update-all { _kalimera_admin update-all "$@"; }
     function vpn-user { _kalimera_admin vpn-user "$@"; }
+{% if awg_node_role | default('') != 'entry' %}
     function vless-user { _kalimera_admin vless-user "$@"; }
+{% endif %}
     function awg-mobile { _kalimera_admin awg-mobile "$@"; }
     function awg-old { _kalimera_admin awg-old "$@"; }
     function dns-status { _kalimera_admin dns-status "$@"; }
@@ -121,8 +151,8 @@ if [[ $EUID -ne 0 && -x /usr/local/libexec/kalimera-admin-command ]]; then
 fi
 
 # Короткий экран состояния показывается один раз для каждого нового SSH/терминального
-# сеанса: серверы каскада, пути и итог самодиагностики. Полный экран - kalimera,
-# справочник команд - kalimera-help.
+# сеанса: серверы каскада, пути и итог самодиагностики. Меню - kalimera, полный
+# экран - kalimera-status, справочник команд - kalimera-help.
 if [[ -t 1 && -z ${KALIMERA_HELP_SHOWN:-} && -x /usr/local/sbin/kalimera-status ]]; then
     export KALIMERA_HELP_SHOWN=1
     if [[ $EUID -ne 0 && -x /usr/local/libexec/kalimera-admin-command ]]; then

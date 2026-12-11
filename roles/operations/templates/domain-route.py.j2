@@ -1,0 +1,471 @@
+#!/usr/bin/env python3
+"""domain-route: куда идёт сайт у устройств AmneziaWG и VLESS и какое правило это решило.
+
+Команда только читает: списки политики (ru-domain, se-domain, entry-domain,
+proxy-domain, warp-bypass, proxy-address), состояние RU-прокси, список отказов
+SOAX и общий список «напрямую с телефона». Адрес сайта она спрашивает у того же
+резолвера ENTRY, что и клиенты, и смотрит, в каких наборах адресов он лежит:
+для AmneziaWG путь пакета решает адрес, а не имя.
+
+Порядок правил тот же, что у маршрутизации ENTRY (awg-entry-routing) и у
+backend FRONT (front-backend.json): entry-domain, se-domain, proxy-domain и
+proxy-address, российские домены и сети, остальное - через EXIT.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import socket
+import struct
+import subprocess
+import sys
+from pathlib import Path
+
+POLICY_DIR = Path({{ awg_domain_policy_dir | default('/etc/awg/domain-policy') | to_json }})
+POLICY_LISTS = ("ru-domain", "se-domain", "entry-domain", "proxy-domain")
+PROXY_ENABLED = {{ 'True' if (entry_ru_proxy_enabled | default(false) | bool) else 'False' }}
+PROXY_SCOPE = {{ ('selected' if ((entry_ru_proxy_enabled | default(false) | bool) and (entry_ru_proxy_scope | default('all')) == 'selected') else 'all') | to_json }}
+PROXY_INTERFACE = {{ entry_ru_proxy_interface | default('sb-ru') | to_json }}
+PROXY_DISABLED_FLAG = Path({{ entry_ru_proxy_disabled_flag | default('/run/awg-ru-proxy.disabled') | to_json }})
+PROXY_MANUAL_FLAG = Path({{ entry_ru_proxy_manual_disabled_flag | default('/var/lib/awg-routing/ru-proxy.manual-off') | to_json }})
+PROXY_ADDRESS_FILE = Path({{ entry_ru_proxy_address_file | default('/etc/awg/domain-policy/proxy-address') | to_json }})
+REFUSALS_ENABLED = {{ 'True' if ((entry_ru_proxy_enabled | default(false) | bool) and (entry_proxy_refusal_fallback_enabled | default(true) | bool)) else 'False' }}
+REFUSAL_FILES = (
+    Path({{ ((entry_proxy_refusals_state_dir | default('/run/kalimera-proxy-refusals')) ~ '/state.json') | to_json }}),
+    Path({{ (entry_proxy_refusals_list_path | default('/etc/awg/proxy-refusals.json')) | to_json }}),
+)
+WARP_ENABLED = {{ 'True' if (exit_warp_enabled | default(false) | bool) else 'False' }}
+FRONT_PRESENT = {{ 'True' if ((awg_client_direct_front_host | default('')) | length > 0) else 'False' }}
+CLIENT_DIRECT = "/usr/local/sbin/client-direct"
+# Резолвер, которому задают вопросы клиенты AmneziaWG: dnsmasq на адресе ENTRY
+# внутри клиентской сети. Он же заносит адреса в наборы списков.
+RESOLVER = {{ entry_client_listen_address | default('') | to_json }}
+RESOLVER_PORT = 53
+NET_DIR = Path("/sys/class/net")
+
+DOMAIN_RE = re.compile(r"^(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$")
+MAX_DOMAINS = 20
+MAX_ADDRESSES = 4
+RU_ZONES = ("ru", "xn--p1ai")
+# Наборы адресов в порядке правил цепочки AWG_RU_PROXY: первое совпадение решает.
+SETS = ("force_entry_bank", "force_exit", "force_proxy", "force_proxy_net", "force_ru", "ru")
+SET_NAMES = {
+    "force_entry_bank": "entry-domain",
+    "force_exit": "se-domain",
+    "force_proxy": "proxy-domain",
+    "force_proxy_net": "proxy-address",
+    "force_ru": "ru-domain",
+    "ru": "российские сети",
+    "warp_bypass": "warp-bypass",
+}
+LIST_MEANING = {
+    "ru-domain": "российский маршрут",
+    "se-domain": "через EXIT",
+    "entry-domain": "напрямую с ENTRY",
+    "proxy-domain": "через RU-прокси",
+}
+
+
+def fail(message: str, code: int = 1) -> None:
+    print(message, file=sys.stderr)
+    raise SystemExit(code)
+
+
+def under(name: str, parent: str) -> bool:
+    return name == parent or name.endswith("." + parent)
+
+
+def read_names(path: Path) -> list:
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return []
+    names = []
+    for line in lines:
+        value = line.strip().lower().rstrip(".")
+        if value and not value.startswith("#") and DOMAIN_RE.fullmatch(value) and value not in names:
+            names.append(value)
+    return names
+
+
+def read_lists() -> dict:
+    lists = {name: read_names(POLICY_DIR / name) for name in POLICY_LISTS}
+    lists["warp-bypass"] = read_names(POLICY_DIR / "warp-bypass")
+    return lists
+
+
+def owner_of(lists: dict, name: str) -> tuple | None:
+    """Список, чья запись решает судьбу имени: само имя, затем каждый домен выше."""
+    labels = name.split(".")
+    for start in range(len(labels) - 1):
+        candidate = ".".join(labels[start:])
+        for policy in POLICY_LISTS:
+            if candidate in lists[policy]:
+                return policy, candidate
+    return None
+
+
+def children_of(lists: dict, name: str) -> list:
+    """Более длинные имена под этим доменом в списках: они идут своим путём."""
+    found = []
+    for policy in POLICY_LISTS + ("warp-bypass",):
+        for item in lists[policy]:
+            if item != name and under(item, name):
+                found.append({"list": policy, "name": item})
+    return sorted(found, key=lambda item: (item["name"], item["list"]))
+
+
+def warp_mark(lists: dict, name: str) -> str:
+    """Запись warp-bypass, которая действует на имя: само имя или домен выше."""
+    labels = name.split(".")
+    for start in range(len(labels) - 1):
+        candidate = ".".join(labels[start:])
+        if candidate in lists["warp-bypass"]:
+            return candidate
+    return ""
+
+
+def proxy_state() -> str:
+    """off - прокси не включён; ready - работает; manual, failopen, down - сейчас не работает."""
+    if not PROXY_ENABLED:
+        return "off"
+    if PROXY_MANUAL_FLAG.exists():
+        return "manual"
+    if PROXY_DISABLED_FLAG.exists():
+        return "failopen"
+    try:
+        flags = (NET_DIR / PROXY_INTERFACE / "flags").read_text(encoding="ascii").strip()
+        return "ready" if int(flags, 16) & 1 else "down"
+    except (OSError, ValueError):
+        return "down"
+
+
+PROXY_WORDS = {
+    "manual": "RU-прокси выключен вручную (ru-proxy on - включить)",
+    "failopen": "RU-прокси сейчас не отвечает, сторож перевёл трафик в обход",
+    "down": "RU-прокси сейчас не работает",
+}
+
+
+def read_refusals() -> tuple:
+    """Автоматический список сайтов, которым SOAX отказывает, и имена keep-proxy."""
+    if not REFUSALS_ENABLED:
+        return [], []
+    for path in REFUSAL_FILES:
+        try:
+            raw = path.read_bytes()
+        except OSError:
+            continue
+        if len(raw) > 4194304:
+            continue
+        try:
+            document = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            continue
+        if not isinstance(document, dict) or not isinstance(document.get("entries"), list):
+            continue
+        entries = [
+            entry for entry in document["entries"]
+            if isinstance(entry, dict) and isinstance(entry.get("name"), str)
+            and entry.get("match") in ("suffix", "exact")
+        ]
+        keep = [item for item in document.get("keep_proxy") or [] if isinstance(item, str)]
+        return entries, keep
+    return [], []
+
+
+def refusal_of(name: str, refusals: tuple) -> dict | None:
+    entries, keep = refusals
+    if any(under(name, kept) for kept in keep):
+        return None
+    for entry in entries:
+        if name == entry["name"] or (entry["match"] == "suffix" and under(name, entry["name"])):
+            return entry
+    return None
+
+
+# --- Адрес сайта: тот же резолвер и те же наборы, что у клиентов ---
+
+
+def resolve(name: str, timeout: float = 3.0) -> list:
+    """Адреса IPv4 имени от резолвера клиентов; пусто, если ответа нет."""
+    if not RESOLVER:
+        return []
+    identifier = int.from_bytes(os.urandom(2), "big")
+    question = b"".join(bytes([len(label)]) + label.encode("ascii") for label in name.split(".")) + b"\x00"
+    packet = struct.pack(">HHHHHH", identifier, 0x0100, 1, 0, 0, 0) + question + struct.pack(">HH", 1, 1)
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as connection:
+            connection.settimeout(timeout)
+            connection.sendto(packet, (RESOLVER, RESOLVER_PORT))
+            answer, _peer = connection.recvfrom(4096)
+    except OSError:
+        return []
+    return parse_answer(answer, identifier)
+
+
+def skip_name(data: bytes, position: int) -> int:
+    while position < len(data):
+        length = data[position]
+        if length == 0:
+            return position + 1
+        if length & 0xC0 == 0xC0:
+            return position + 2
+        position += 1 + length
+    raise ValueError("имя обрезано")
+
+
+def parse_answer(data: bytes, identifier: int) -> list:
+    try:
+        got, flags, questions, answers = struct.unpack(">HHHH", data[:8])
+        if got != identifier or not flags & 0x8000 or flags & 0x000F:
+            return []
+        position = 12
+        for _ in range(questions):
+            position = skip_name(data, position) + 4
+        addresses = []
+        for _ in range(answers):
+            position = skip_name(data, position)
+            kind, _class, _ttl, length = struct.unpack(">HHIH", data[position:position + 10])
+            position += 10
+            if kind == 1 and length == 4:
+                address = socket.inet_ntoa(data[position:position + 4])
+                if address not in addresses:
+                    addresses.append(address)
+            position += length
+        return addresses[:MAX_ADDRESSES]
+    except (ValueError, struct.error, IndexError, OSError):
+        # Обрезанный или чужой ответ: адреса нет, команда отвечает по спискам.
+        return []
+
+
+def sets_of(address: str) -> list:
+    found = []
+    for name in SETS + ("warp_bypass",):
+        try:
+            result = subprocess.run(["ipset", "test", name, address], capture_output=True, timeout=3, check=False)
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        if result.returncode == 0:
+            found.append(name)
+    return found
+
+
+# --- Путь ---
+
+
+def exit_text(bypass: str) -> str:
+    if not WARP_ENABLED:
+        return "через EXIT, в интернет с адреса EXIT"
+    if bypass:
+        return f"через EXIT, в интернет с адреса EXIT, мимо WARP (warp-bypass: {bypass})"
+    return "через EXIT, дальше через Cloudflare WARP (пока EXIT держит выход на WARP: exit-warp status)"
+
+
+def proxied(name: str, state: str, refusals: tuple, reason: str) -> dict:
+    """Имя направлено в RU-прокси: что с ним происходит на самом деле."""
+    if state != "ready":
+        return {"path": "entry", "text": "напрямую с ENTRY", "why": f"{reason}, но {PROXY_WORDS[state]}"}
+    refused = refusal_of(name, refusals)
+    if refused is not None:
+        port = f", порт {refused['port']}" if refused.get("port") else ""
+        return {"path": "entry", "text": "напрямую с ENTRY",
+                "why": f"{reason}, но SOAX этому сайту отказывает (ru-proxy refused: {refused['name']}{port})"}
+    return {"path": "proxy", "text": "через RU-прокси (российский адрес прокси)", "why": reason}
+
+
+def russian(name: str, state: str, refusals: tuple, reason: str) -> dict:
+    """Российский маршрут: прокси в области all, иначе адрес ENTRY."""
+    if PROXY_ENABLED and PROXY_SCOPE == "all":
+        return proxied(name, state, refusals, reason + "; RU-прокси ведёт весь российский трафик")
+    tail = "; RU-прокси ведёт только proxy-domain и proxy-address" if PROXY_ENABLED else ""
+    return {"path": "entry", "text": "напрямую с ENTRY", "why": reason + tail}
+
+
+def by_address(name: str, addresses: list, state: str, refusals: tuple, bypass: str, vless: bool) -> dict:
+    """Имени нет в списках: решает адрес. Первое совпавшее правило цепочки."""
+    if not addresses:
+        return {"path": "address",
+                "text": "решает адрес сайта: российский адрес - российский маршрут, остальные - через EXIT",
+                "why": "в списках сайта нет, адрес узнать не удалось"}
+    seen = [member for item in addresses for member in item["sets"]]
+    shown = ", ".join(item["address"] for item in addresses)
+    if not vless:
+        for set_name, path in (("force_entry_bank", "entry"), ("force_exit", "exit")):
+            if set_name in seen:
+                why = (f"в списках сайта нет, но его адрес ({shown}) занесён в набор {SET_NAMES[set_name]} "
+                       "другим сайтом на том же адресе")
+                text = "напрямую с ENTRY" if path == "entry" else exit_text(bypass)
+                return {"path": path, "text": text, "why": why}
+    if PROXY_ENABLED and ("force_proxy_net" in seen or (not vless and "force_proxy" in seen)):
+        which = "proxy-address" if "force_proxy_net" in seen else "proxy-domain (другой сайт на том же адресе)"
+        return proxied(name, state, refusals, f"адрес сайта ({shown}) в списке {which}")
+    if "ru" in seen or (not vless and "force_ru" in seen):
+        return russian(name, state, refusals, f"в списках сайта нет, адрес российский ({shown})")
+    return {"path": "exit", "text": exit_text(bypass), "why": f"в списках сайта нет, адрес зарубежный ({shown})"}
+
+
+def server_path(name: str, owner: tuple | None, addresses: list, state: str, refusals: tuple, bypass: str,
+                vless: bool) -> dict:
+    if owner is not None:
+        policy, entry = owner
+        reason = f"список {policy}" + (f" (запись {entry})" if entry != name else "")
+        if policy == "entry-domain":
+            return {"path": "entry", "text": "напрямую с ENTRY", "why": reason}
+        if policy == "se-domain":
+            return {"path": "exit", "text": exit_text(bypass), "why": reason}
+        if policy == "proxy-domain" and PROXY_ENABLED:
+            return proxied(name, state, refusals, reason)
+        if policy == "ru-domain":
+            if vless and name.rsplit(".", 1)[-1] in RU_ZONES:
+                reason += "; для VLESS домены .ru и .рф идут российским маршрутом и без списка"
+            return russian(name, state, refusals, reason)
+    if vless and name.rsplit(".", 1)[-1] in RU_ZONES:
+        return russian(name, state, refusals, "домены .ru и .рф у VLESS идут российским маршрутом по имени")
+    answer = by_address(name, addresses, state, refusals, bypass, vless)
+    if owner is not None:
+        # proxy-domain без RU-прокси хранится, но на маршрут не влияет.
+        answer["why"] = "список proxy-domain без RU-прокси не действует; " + answer["why"]
+    return answer
+
+
+def phone_document() -> dict | None:
+    """Общий список «напрямую с телефона»: его же получает FRONT."""
+    if not FRONT_PRESENT or not os.access(CLIENT_DIRECT, os.X_OK):
+        return None
+    try:
+        result = subprocess.run([CLIENT_DIRECT, "document"], capture_output=True, timeout=30, check=False)
+        document = json.loads(result.stdout.decode("utf-8")) if result.returncode == 0 else None
+    except (OSError, subprocess.TimeoutExpired, UnicodeDecodeError, ValueError):
+        return None
+    return document if isinstance(document, dict) and isinstance(document.get("groups"), dict) else None
+
+
+def phone_path(name: str, document: dict | None) -> dict | None:
+    """Путь на телефоне VLESS с общим списком: правило профиля действует до каскада."""
+    if document is None:
+        return None
+    default = [group for group in document.get("default", []) if group in document["groups"]]
+    direct = ("", "")
+    other = []
+    for group, entries in document["groups"].items():
+        for entry in entries:
+            if name == entry.get("name") or (entry.get("match") == "suffix" and under(name, entry.get("name", ""))):
+                if group in default:
+                    if len(entry["name"]) > len(direct[1]):
+                        direct = (group, entry["name"])
+                elif group not in other:
+                    other.append(group)
+    kept = max((item for item in list(document.get("except", [])) + list(document.get("held", []))
+                if isinstance(item, str) and under(name, item)), key=len, default="")
+    if direct[1] and len(direct[1]) >= len(kept):
+        return {"way": "direct", "rule": direct[1], "group": direct[0], "other_groups": other,
+                "text": f"напрямую с телефона, мимо каскада (группа {direct[0]}, запись {direct[1]})"}
+    text = "через каскад"
+    if kept:
+        text += f" (на каскаде его держит запись {kept})"
+    elif other:
+        text += " (есть в группах " + ", ".join(other) + ", но они не выбраны по умолчанию)"
+    return {"way": "cascade", "rule": kept, "group": "", "other_groups": other, "text": text}
+
+
+def explain(name: str, lists: dict, state: str, refusals: tuple, document: dict | None, look_up: bool) -> dict:
+    owner = owner_of(lists, name)
+    bypass = warp_mark(lists, name) if WARP_ENABLED else ""
+    addresses = [{"address": address, "sets": sets_of(address)} for address in resolve(name)] if look_up else []
+    awg = server_path(name, owner, addresses, state, refusals, bypass, vless=False)
+    vless = server_path(name, owner, addresses, state, refusals, bypass, vless=True) if FRONT_PRESENT else None
+    phone = phone_path(name, document)
+    notes = []
+    if owner is not None and addresses:
+        # Пакеты AmneziaWG идут по адресу: набор с большим старшинством перекрывает список имени.
+        expected = {"ru-domain": "force_ru", "se-domain": "force_exit", "entry-domain": "force_entry_bank",
+                    "proxy-domain": "force_proxy"}[owner[0]]
+        for item in addresses:
+            earlier = [member for member in SETS[:SETS.index(expected)] if member in item["sets"]]
+            if earlier and not (earlier[0] in ("force_proxy", "force_proxy_net") and not PROXY_ENABLED):
+                notes.append(
+                    f"адрес {item['address']} есть и в наборе {SET_NAMES[earlier[0]]}: у AmneziaWG пакеты к нему "
+                    f"идут по этому набору (его занёс другой сайт на том же адресе)")
+    if phone is not None and phone["way"] == "direct":
+        notes.append("устройства VLESS с общим списком открывают сайт с телефона: до каскада запрос не доходит, "
+                     "серверные списки на них не действуют")
+    if lists["warp-bypass"] and warp_mark(lists, name) and not WARP_ENABLED:
+        notes.append("сайт есть в warp-bypass, но выход через WARP выключен: пометка не действует")
+    return {
+        "domain": name,
+        "owner": {"list": owner[0], "name": owner[1]} if owner else None,
+        "warp_bypass": bypass,
+        "children": children_of(lists, name),
+        "addresses": addresses,
+        "awg": awg,
+        "vless": vless,
+        "phone": phone,
+        "notes": notes,
+    }
+
+
+def print_answer(answer: dict) -> None:
+    print(f"{answer['domain']}:")
+    print(f"AmneziaWG: {answer['awg']['text']}")
+    print(f"  почему: {answer['awg']['why']}")
+    if answer["vless"] is not None:
+        print(f"VLESS через каскад: {answer['vless']['text']}")
+        print(f"  почему: {answer['vless']['why']}")
+    if answer["phone"] is not None:
+        print(f"VLESS на телефоне: {answer['phone']['text']}")
+    if answer["addresses"]:
+        shown = []
+        for item in answer["addresses"]:
+            names = [SET_NAMES[name] for name in item["sets"]]
+            shown.append(item["address"] + (f" ({', '.join(names)})" if names else ""))
+        print("Адреса: " + ", ".join(shown))
+    for child in answer["children"]:
+        print(f"Под ним: {child['name']} - список {child['list']}, идёт своим путём")
+    for note in answer["notes"]:
+        print(f"Учтите: {note}")
+    print("")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        prog="domain-route",
+        description="Куда идёт сайт у устройств AmneziaWG и VLESS и какое правило это решило. Ничего не меняет.",
+    )
+    parser.add_argument("domains", nargs="+", metavar="ДОМЕН")
+    parser.add_argument("--json", action="store_true", help="ответ в JSON (для меню kalimera)")
+    parser.add_argument("--no-resolve", action="store_true",
+                        help="не спрашивать адрес сайта у резолвера: только списки")
+    args = parser.parse_args()
+    if os.geteuid() != 0:
+        fail("Команда должна запускаться через управление KalimeraWG")
+    names = []
+    for value in args.domains:
+        name = value.strip().lower().rstrip(".")
+        if not DOMAIN_RE.fullmatch(name):
+            fail(f"Некорректный домен ASCII/IDNA: {value}", 2)
+        if name not in names:
+            names.append(name)
+    if len(names) > MAX_DOMAINS:
+        fail(f"Доменов за раз не больше {MAX_DOMAINS}", 2)
+    lists = read_lists()
+    state = proxy_state()
+    refusals = read_refusals()
+    document = phone_document()
+    answers = [explain(name, lists, state, refusals, document, not args.no_resolve) for name in names]
+    if args.json:
+        print(json.dumps({"schema": 1, "proxy": {"enabled": PROXY_ENABLED, "scope": PROXY_SCOPE, "state": state},
+                          "warp": WARP_ENABLED, "front": FRONT_PRESENT, "answers": answers}, ensure_ascii=False))
+        return 0
+    for answer in answers:
+        print_answer(answer)
+    print("Изменить путь: меню kalimera, раздел «Сайты и маршруты», или команды se-domain, entry-domain, "
+          "ru-domain, proxy-domain, warp-bypass, client-direct (kalimera-help).")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

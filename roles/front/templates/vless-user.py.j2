@@ -1132,17 +1132,9 @@ def profile_cell(states: dict) -> tuple:
     return ("актуален", "OK")
 
 
-def list_screen(ui: KalimeraUi, users: list, settings: dict, document: dict | None = None,
-                ledger: dict | None = None, subscribed: set | None = None, devices: dict | None = None,
-                opened: dict | None = None) -> list:
-    """vless-user list для терминала: таблица пользователей и итог внизу."""
-    domains = settings.get("domains", {})
-    domains = domains if isinstance(domains, dict) else {}
-    words = {"direct": "напрямую", "cdn": "через CDN"}
-    ledger = ledger or {}
-    subscribed = subscribed or set()
-    devices = devices or {}
-    out = ui.header("пользователи VLESS", "FRONT") + ui.section("ПОЛЬЗОВАТЕЛИ")
+def profile_cells(users: list, document: dict | None, ledger: dict, subscribed: set, devices: dict,
+                  opened: dict | None) -> dict:
+    """Ячейка «Профиль» каждого пользователя: (текст, состояние)."""
     # Профиль устройства с подпиской приложение получает само: отметка о ручном
     # выпуске ему не нужна. Подписка - это выданный ключ и собранный файл.
     cells = {
@@ -1155,6 +1147,53 @@ def list_screen(ui: KalimeraUi, users: list, settings: dict, document: dict | No
     for name, expires in (opened or {}).items():
         if name in cells:
             cells[name] = (f"ссылка открыта до {time.strftime('%H:%M', time.localtime(expires))}", "INFO")
+    return cells
+
+
+def list_document(users: list, settings: dict) -> dict:
+    """vless-user list --json: те же сведения, что в таблице, для меню на ENTRY.
+
+    Идентификаторов пользователей и ключей ссылок здесь нет: это список имён
+    и состояний, а не реестр.
+    """
+    domains = settings.get("domains", {})
+    domains = domains if isinstance(domains, dict) else {}
+    document = load_client_direct()
+    devices = load_device_direct()
+    subscribed = subscribed_names(settings)
+    cells = profile_cells(users, document, load_ledger(), subscribed, devices, open_windows(load_tokens()))
+    return {
+        "schema": 1,
+        "list_received": document is not None,
+        "subscription": subscription_domain(settings) is not None,
+        "modes": list(settings.get("access_modes", [])),
+        "users": [
+            {
+                "name": record["name"],
+                "mode": record["mode"],
+                "address": domains.get(record["mode"], ""),
+                "profile": cells[record["name"]][0],
+                "status": cells[record["name"]][1],
+                "subscribed": record["name"] in subscribed,
+                "own_list": record["name"] in devices,
+            }
+            for record in users
+        ],
+    }
+
+
+def list_screen(ui: KalimeraUi, users: list, settings: dict, document: dict | None = None,
+                ledger: dict | None = None, subscribed: set | None = None, devices: dict | None = None,
+                opened: dict | None = None) -> list:
+    """vless-user list для терминала: таблица пользователей и итог внизу."""
+    domains = settings.get("domains", {})
+    domains = domains if isinstance(domains, dict) else {}
+    words = {"direct": "напрямую", "cdn": "через CDN"}
+    ledger = ledger or {}
+    subscribed = subscribed or set()
+    devices = devices or {}
+    out = ui.header("пользователи VLESS", "FRONT") + ui.section("ПОЛЬЗОВАТЕЛИ")
+    cells = profile_cells(users, document, ledger, subscribed, devices, opened)
     if users:
         out += ui.table(
             ["Имя", "Режим", "Адрес входа", "Профиль", "Свой список"],
@@ -1191,9 +1230,12 @@ def load_reserves(sources: list, settings: dict) -> list:
         )
     if sources.count("-") > 1:
         fail("Из stdin можно передать только один резерв", 2)
+    profiles = [profile for source in sources for profile in read_reserve_profiles(source)]
+    if len(profiles) > AUTO_MAX_RESERVES:
+        fail(f"Резервов не больше {AUTO_MAX_RESERVES} (всего {AUTO_MAX_RESERVES + 1} каскадов).", 2)
     reserves = [
-        load_reserve_outbound(source, settings, reserve_tag(position))
-        for position, source in enumerate(sources, 1)
+        reserve_outbound(profile, settings, reserve_tag(position))
+        for position, profile in enumerate(profiles, 1)
     ]
     addresses = [item["settings"]["address"] for item in reserves]
     if len(set(addresses)) != len(addresses):
@@ -1201,17 +1243,22 @@ def load_reserves(sources: list, settings: dict) -> list:
     return reserves
 
 
-def load_reserve_outbound(source: str, settings: dict, tag: str) -> dict:
-    """Основной outbound из JSON, выданного 'vless-user export' другого каскада."""
+def read_reserve_profiles(source: str) -> list:
+    """Профили резерва из файла или из stdin.
+
+    В stdin профилей может быть несколько - JSON-списком, по порядку очереди:
+    так резервы передаёт меню kalimera с ENTRY, где файлов этого сервера нет.
+    """
+    limit = AUTO_MAX_RESERVE_BYTES * (AUTO_MAX_RESERVES if source == "-" else 1)
     try:
         if source == "-":
-            raw = sys.stdin.buffer.read(AUTO_MAX_RESERVE_BYTES + 1)
+            raw = sys.stdin.buffer.read(limit + 1)
         else:
             with open(source, "rb") as handle:
-                raw = handle.read(AUTO_MAX_RESERVE_BYTES + 1)
+                raw = handle.read(limit + 1)
     except OSError as error:
         fail(f"Не удалось прочитать профиль резерва: {type(error).__name__}", 2)
-    if len(raw) > AUTO_MAX_RESERVE_BYTES:
+    if len(raw) > limit:
         fail("Профиль резерва слишком большой для клиентского JSON", 2)
     try:
         profile = json.loads(raw.decode("utf-8"))
@@ -1221,6 +1268,22 @@ def load_reserve_outbound(source: str, settings: dict, tag: str) -> dict:
             "резервного каскада и передайте полученный JSON целиком.",
             2,
         )
+    if source == "-" and isinstance(profile, list):
+        if not profile or not all(isinstance(item, dict) for item in profile):
+            fail("Список резервов в stdin должен состоять из JSON-профилей 'vless-user export'.", 2)
+        return profile
+    return [profile]
+
+
+def load_reserve_outbound(source: str, settings: dict, tag: str) -> dict:
+    """Основной outbound из JSON, выданного 'vless-user export' другого каскада."""
+    profiles = read_reserve_profiles(source)
+    if len(profiles) != 1:
+        fail("Ожидался один профиль резерва", 2)
+    return reserve_outbound(profiles[0], settings, tag)
+
+
+def reserve_outbound(profile: object, settings: dict, tag: str) -> dict:
     outbounds = profile.get("outbounds") if isinstance(profile, dict) else None
     reserve = None
     if isinstance(outbounds, list):
@@ -1965,6 +2028,65 @@ def check_routes(name: str, document: dict | None, edits: dict, raw: list) -> in
     return 0
 
 
+def route_document(users: list, settings: dict, names: list) -> dict:
+    """Каким путём каждое устройство откроет домены: по своему списку и общему."""
+    document = load_client_direct()
+    devices = load_device_direct()
+    ledger = load_ledger()
+    subscribed = subscribed_names(settings)
+    result = {}
+    for record in users:
+        name = record["name"]
+        edits = device_edits(devices, name)
+        plan = direct_plan(document, chosen_groups(document, None, edits), edits)
+        states = profile_states(ledger, document, name, devices)
+        if name in subscribed:
+            profile = "subscription"
+        elif not states:
+            profile = "never"
+        else:
+            profile = "stale" if "stale" in states.values() else "fresh"
+        result[name] = {
+            "routes": {domain: list(route_of(plan, domain)) for domain in names},
+            "profile": profile,
+            "own_list": name in devices,
+        }
+    return {"schema": 1, "list_received": document is not None, "domains": names, "devices": result}
+
+
+def command_route(users: list, settings: dict, raw: list, as_json: bool) -> int:
+    """vless-user route ДОМЕН...: путь домена у каждого устройства."""
+    names = normalize_domain_names(raw)
+    answer = route_document(users, settings, names)
+    if as_json:
+        print(json.dumps(answer, ensure_ascii=False))
+        return 0
+    notes = {
+        "subscription": "",
+        "fresh": "",
+        "stale": " · профиль выпущен до последних изменений списка: на устройстве действует прежний",
+        "never": " · профиль выпущен до списка или не выпускался: правила «напрямую» в нём может не быть",
+    }
+    width = max((len(name) for name in answer["devices"]), default=0)
+    for domain in names:
+        print(f"{domain}:")
+        for name, device in answer["devices"].items():
+            way, rule = device["routes"][domain]
+            if way == "direct":
+                text = f"напрямую с телефона (правило {rule})"
+            elif rule:
+                text = f"через каскад (исключение {rule})"
+            else:
+                text = "через каскад (в списке «напрямую» нет)"
+            print(f"  {name.ljust(width)}  {text}{notes[device['profile']]}")
+        if not answer["devices"]:
+            print("  пользователей нет")
+    if not answer["list_received"]:
+        print("Общий список «напрямую с телефона» ещё не получен с ENTRY: на ENTRY client-direct push.",
+              file=sys.stderr)
+    return 0
+
+
 def normalize_device_domains(raw: list, settings: dict) -> list:
     names = normalize_domain_names(raw)
     own = settings.get("domains", {})
@@ -2175,8 +2297,15 @@ def receive_client_direct(users: list, seal: bool, encoded: bool = False, raw: b
 def main() -> int:
     parser = argparse.ArgumentParser(prog="vless-user")
     subparsers = parser.add_subparsers(dest="command", required=True)
-    subparsers.add_parser("list")
+    listing = subparsers.add_parser("list")
+    listing.add_argument("--json", action="store_true", help=argparse.SUPPRESS)
     subparsers.add_parser("backup", help=argparse.SUPPRESS)
+    route = subparsers.add_parser(
+        "route",
+        help="каким путём домены пойдут с каждого устройства: напрямую с телефона или через каскад",
+    )
+    route.add_argument("--json", action="store_true", help=argparse.SUPPRESS)
+    route.add_argument("domains", nargs="+", metavar="ДОМЕН")
     create = subparsers.add_parser("create")
     create.add_argument("name")
     create.add_argument("mode", nargs="?", choices=("direct", "cdn"))
@@ -2247,6 +2376,11 @@ def main() -> int:
         settings = load_json(SETTINGS_FILE)
         users = validate_state(state, settings)
 
+        if args.command == "list" and args.json:
+            print(json.dumps(list_document(users, settings), ensure_ascii=False))
+            return 0
+        if args.command == "route":
+            return command_route(users, settings, args.domains, args.json)
         if args.command == "list":
             ui = KalimeraUi()
             # Таблица и итог - только в терминале; другим программам (deploy,

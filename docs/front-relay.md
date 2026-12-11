@@ -139,7 +139,10 @@ cd /root/KalimeraWG
 ## Управление VLESS-пользователями
 
 Команды выполняются на FRONT под пользователем `kalimera` без написания
-`sudo`:
+`sudo`. Те же команды вводятся и на ENTRY: там они выполняются на FRONT
+(просмотр без пароля; создание, удаление, профили и ссылки - с паролем sudo), а
+меню `kalimera` показывает устройства VLESS в одном списке с AmneziaWG, см.
+[docs/terminal.md](terminal.md).
 
 ```bash
 vless-user list
@@ -339,6 +342,7 @@ vless-user direct phone restore example.ru        # забыть своё реш
 vless-user direct phone groups gov,banks          # свои группы (all, none, default - общие)
 vless-user direct phone reset                     # вернуть общий список целиком
 vless-user direct phone check api.example.ru cdn.example.net   # каким путём пойдут домены
+vless-user route api.example.ru                   # то же у каждого устройства сразу
 ```
 
 - `check` ничего не меняет: для каждого домена называет путь (напрямую, через

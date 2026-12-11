@@ -464,9 +464,18 @@ After installation, log in to the servers as `kalimera`. Project commands work
 without `sudo` and without a password; the sudo password is asked only by
 commands that reveal secrets or hand the account to a new server. At login
 every server shows a short status screen: the servers of the cascade, the paths
-and the self-check summary; the full screen is `kalimera`. After installation the installer is
-called on ENTRY as `kalimera-deploy`: the same `./deploy`, run through `sudo`.
-Full reference: `kalimera-help`.
+and the self-check summary; the full screen is `kalimera-status`.
+
+There is no need to remember commands: `kalimera` opens a menu of tasks. You
+pick a task from the list (devices, sites and routes, internet exit, updates,
+cascade features); the menu asks for the parameters and shows the command it
+runs. The whole cascade is managed from ENTRY: FRONT and EXIT commands
+(`vless-user`, `exit-warp`, `kalimera-on front|exit COMMAND`) are typed there
+and run on the right server - viewing without a password, changes and issuing
+profiles with the sudo password. Details: [docs/terminal.md](docs/terminal.md).
+
+After installation the installer is called on ENTRY as `kalimera-deploy`: the
+same `./deploy`, run through `sudo`. Full reference: `kalimera-help`.
 
 <p align="center">
   <picture>
@@ -518,7 +527,7 @@ proxy-address add 203.0.113.0/24   # an address or a network through the Russian
 | Sites bypassing WARP (on ENTRY) | `warp-bypass add DOMAIN`: EXIT sends the site from its own address, bypassing Cloudflare WARP, see [docs/exit-warp.md](docs/exit-warp.md) (Russian) |
 | Russian proxy | `ru-proxy`, `ru-proxy-set`, `ru-direct-ports`; selected addresses only through the proxy: `proxy-domain add`, `proxy-address add`; trackers and IP checks in one command: `proxy-trackers apply` (`list`, `remove`, `--dry-run`); traffic through the proxy by domain: `ru-proxy traffic`, see [docs/proxy-traffic.md](docs/proxy-traffic.md); sites that SOAX refuses by its own policy go directly from ENTRY by themselves: `ru-proxy refused`, check without changes: `proxy-trackers check`, see [docs/proxy-refusals.md](docs/proxy-refusals.md) |
 | SOAX auto-tuning | `kalimera-deploy --resume --enable-soax-auto`: one stateful SOAX session with a city and an operator and fallback levels; `soax-auto status`, `soax-auto locations`; account balance and how long it lasts: `soax-auto balance`, a Telegram message when it runs low; a separate SOAX package per cascade - the same run with an admin key, see [docs/soax-auto.md](docs/soax-auto.md) and [docs/soax-package.md](docs/soax-package.md) (Russian) |
-| Switching features on | the resilience flags are in the table under Features; besides them `kalimera-deploy --resume --enable-ru-proxy`, `--enable-telegram`, `--enable-front-site`. Off: the same names with `--disable-`. `--enable-standby-exit` asks for the sudo password. Several flags can go into one run: `kalimera-deploy --resume --enable-exit-warp --enable-reverse-probe`; the КОМПОНЕНТЫ section of the `kalimera` screen shows what is on and what can be switched on |
+| Switching features on | the resilience flags are in the table under Features; besides them `kalimera-deploy --resume --enable-ru-proxy`, `--enable-telegram`, `--enable-front-site`. Off: the same names with `--disable-`. `--enable-standby-exit` asks for the sudo password. Several flags can go into one run: `kalimera-deploy --resume --enable-exit-warp --enable-reverse-probe`; the КОМПОНЕНТЫ section of the `kalimera-status` screen and the "Функции каскада" section of the `kalimera` menu show what is on and what can be switched on |
 | Paths to EXIT (on ENTRY) | `exit-path use standby`, `exit-path use primary`, `exit-path auto`, `exit-path speed`; swap the roles of the two servers and keep the automation: `exit-path prefer standby`, back with `exit-path prefer primary`; fallback transport: `exit-path transport-drill`, `exit-path retest` |
 | Replacing the primary EXIT | `kalimera-deploy --resume --replace-exit` (asks for the sudo password) |
 | Replacing FRONT | `kalimera-deploy --resume --replace-front` (asks for the sudo password), then `--commit-front-replacement` |
