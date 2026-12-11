@@ -383,6 +383,57 @@
               - "{{ rendered_shell_root }}/client-direct"
           changed_when: false
 
+        # Команды FRONT и EXIT с ENTRY, «куда идёт сайт» и меню kalimera.
+        - name: Формирование команд domain-route и kalimera-remote ENTRY
+          ansible.builtin.template:
+            src: "{{ playbook_dir }}/../roles/{{ item.src }}"
+            dest: "{{ rendered_shell_root }}/{{ item.dest }}"
+            mode: "0700"
+          loop:
+            - src: operations/templates/domain-route.py.j2
+              dest: domain-route
+            - src: cascade_check/templates/kalimera-remote.py.j2
+              dest: kalimera-remote
+
+        - name: Проверка синтаксиса команд domain-route, kalimera-remote и меню kalimera
+          ansible.builtin.command:
+            argv:
+              - python3
+              - -m
+              - py_compile
+              - "{{ item }}"
+          loop:
+            - "{{ rendered_shell_root }}/domain-route"
+            - "{{ rendered_shell_root }}/kalimera-remote"
+            - "{{ playbook_dir }}/../roles/terminal/files/kalimera-menu.py"
+          changed_when: false
+
+        - name: Исполняемая проверка - какие формы команд идут с ENTRY на другой сервер
+          ansible.builtin.shell: |
+            set -Eeuo pipefail
+            remote={{ (rendered_shell_root ~ '/kalimera-remote') | quote }}
+            test "$(python3 "$remote" classify vless-user list)" = view
+            test "$(python3 "$remote" classify exit-warp status)" = view
+            test "$(python3 "$remote" classify vless-user export phone)" = admin
+            test "$(python3 "$remote" classify exit-warp off)" = admin
+            for refused in 'vless-user backup' 'vless-user client-direct-receive' 'kalimera-secretctl unlock' 'bash'; do
+                # shellcheck disable=SC2086
+                if python3 "$remote" classify $refused >/dev/null; then
+                    echo "Форма «$refused» не должна идти через канал." >&2
+                    exit 1
+                fi
+            done
+            python3 "$remote" forms | grep -Fq 'vless-user route ДОМЕН...'
+            # Без прав root и без FRONT в каскаде программа ничего не отправляет.
+            if python3 "$remote" call --tier open -- front vless-user list 2>call.err; then
+                echo 'kalimera-remote call выполнился без установленного канала.' >&2
+                exit 1
+            fi
+          args:
+            chdir: "{{ rendered_shell_root }}"
+            executable: /bin/bash
+          changed_when: false
+
         - name: Исполняемая проверка обнаружения постороннего root SSH-ключа
           ansible.builtin.shell: |
             set -Eeuo pipefail

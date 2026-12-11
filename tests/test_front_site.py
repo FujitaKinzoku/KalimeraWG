@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import base64
 import gzip
 import hashlib
 import http.client
@@ -758,6 +759,7 @@ def render(template: Path, **variables: object) -> str:
     )
     environment.filters["quote"] = lambda value: shlex.quote(str(value))
     environment.filters["bool"] = lambda value: str(value).lower() in ("true", "yes", "1")
+    environment.filters["b64encode"] = lambda value: base64.b64encode(str(value).encode("utf-8")).decode("ascii")
     return environment.from_string(template.read_text(encoding="utf-8")).render(**variables)
 
 

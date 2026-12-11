@@ -670,6 +670,18 @@
     mode: "0750"
   when: awg_node_role == 'entry'
 
+# Куда идёт сайт у AmneziaWG и у VLESS и какой список это решил: только чтение.
+# Общий список «напрямую с телефона» команда берёт у client-direct.
+- name: "Установка команды domain-route"
+  ansible.builtin.template:
+    src: domain-route.py.j2
+    dest: /usr/local/sbin/domain-route
+    owner: root
+    group: root
+    mode: "0750"
+    validate: /usr/bin/python3 -I -m py_compile %s
+  when: awg_node_role == 'entry'
+
 # Домены, которые профили VLESS отправляют напрямую с телефона, разрешает
 # российский DoT: сборщик зон берёт их у команды client-direct, а роль entry_dns
 # собирала зоны до её установки.

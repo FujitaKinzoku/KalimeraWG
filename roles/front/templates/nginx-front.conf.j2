@@ -30,6 +30,14 @@ map $sent_http_content_type $front_site_expires {
 
 {% endif %}
 {% if front_tunnel_subscription_active | default(false) | bool %}
+{# Значение заголовка подписки. Название (profile-title) уходит в виде
+   «base64:...», как его передают панели подписок: Happ принимает название и
+   простым текстом, и в base64, а название из одних букв и цифр длиной, кратной
+   четырём (прежнее «Kalimera»), само выглядит как base64 - приложение его
+   раскодировало, получало не текст и показывало вместо названия адрес ссылки. #}
+{% macro kalimera_subscription_header(name, value) -%}
+{{ ('base64:' ~ (value | string | b64encode)) if ((name | lower) == 'profile-title' and (value | string | length) > 0) else value }}
+{%- endmacro %}
 # Одноразово открытая ссылка подписки отдаётся только прямому запросу. CDN и
 # любой другой посредник дописывают к запросу свои заголовки; приложение на
 # устройстве таких не шлёт. Набор шире, чем нужен одному CDN: какие именно
@@ -206,7 +214,7 @@ server {
         default_type application/json;
         add_header Cache-Control "no-store";
 {% for header in front_tunnel_subscription_headers | default({}) | dictsort %}
-        add_header {{ header[0] }} "{{ header[1] }}";
+        add_header {{ header[0] }} "{{ kalimera_subscription_header(header[0], header[1]) }}";
 {% endfor %}
 {% if front_site_active | default(false) | bool %}
         # error_page этого блока заменяет унаследованный от сервера, поэтому
@@ -267,7 +275,7 @@ server {
         default_type application/json;
         add_header Cache-Control "no-store";
 {% for header in front_tunnel_subscription_headers | default({}) | dictsort %}
-        add_header {{ header[0] }} "{{ header[1] }}";
+        add_header {{ header[0] }} "{{ kalimera_subscription_header(header[0], header[1]) }}";
 {% endfor %}
         try_files $uri @front_site;
     }

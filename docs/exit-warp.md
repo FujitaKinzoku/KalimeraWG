@@ -429,7 +429,7 @@ exit-warp on
 sudo journalctl -t kalimera-exit-warp -b --no-pager
 ```
 
-Экран `kalimera` на EXIT показывает строку «Выход в интернет», `cascade-check` на
+Экран `kalimera-status` на EXIT показывает строку «Выход в интернет», `cascade-check` на
 ENTRY - строку «выход в интернет» для каждого EXIT:
 
 | Строка | Что значит |

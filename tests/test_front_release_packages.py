@@ -60,7 +60,7 @@ class FrontReleasePackagesTest(unittest.TestCase):
         self.assertIn('"fingerprint": "firefox"', manager)
         self.assertIn('"protocol": "blackhole"', manager)
         self.assertIn('"domainStrategy": "AsIs"', manager)
-        self.assertIn('profile["remarks"] = "Kalimera-FRONT-disguiseV3"', manager)
+        self.assertIn('profile["remarks"] = profile_name("Kalimera-FRONT-disguiseV3")', manager)
 
     def test_client_export_has_isolated_update_playbook(self) -> None:
         playbook = (

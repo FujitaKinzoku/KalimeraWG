@@ -384,7 +384,8 @@
               - (front_test_vless_export.stdout | from_json).routing.rules[0].port == '443'
               - (front_test_vless_export.stdout | from_json).routing.rules[0].outboundTag == 'proxy'
               - (front_test_vless_export.stdout | from_json).routing.rules[-1].outboundTag == 'proxy'
-              - (front_test_vless_export.stdout | from_json).remarks == 'Kalimera-FRONT-disguiseV3'
+              # Перед именем - флаг front_vless_profile_flag (FM): значок в Happ.
+              - (front_test_vless_export.stdout | from_json).remarks == '🇫🇲 Kalimera-FRONT-disguiseV3'
               # Xray FRONT заворачивает запросы туннеля к своему домену на
               # сервер nginx, который слушает только 127.0.0.1.
               - >-
@@ -531,7 +532,7 @@
               - (front_test_subscription.stdout | trim) is match('^https://origin\.example\.invalid/[A-Za-z0-9_-]{43}$')
               - >-
                 (front_test_subscription_file.content | b64decode | from_json) | map(attribute='remarks') | list
-                == ['Kalimera-AUTO initial', 'Kalimera-FRONT-disguiseV3']
+                == ['🇫🇲 Kalimera-AUTO initial', '🇫🇲 Kalimera-FRONT-disguiseV3']
               - (front_test_subscription_file.content | b64decode | from_json)[0].routing.rules[0].outboundTag == 'kalimera-main'
               - (front_test_subscription_file.content | b64decode | from_json)[1].routing.rules[0].outboundTag == 'proxy'
               - front_test_subscription_modes.results[0].stat.mode == '0750'
@@ -857,6 +858,11 @@
                 (front_test_nginx_text.content | b64decode).split('# Подписка (front_tunnel_subscription_')[1]
                 | regex_findall('(?m)^ *listen +([^;]+);') == ['127.0.0.1:8444 ssl http2']
               - (front_test_nginx_text.content | b64decode) is search('add_header profile-update-interval "1";')
+              # Название подписки уходит с пометкой base64 (причина - в шаблоне).
+              - >-
+                ('add_header profile-title "base64:'
+                 ~ (front_tunnel_subscription_headers['profile-title'] | b64encode) ~ '";')
+                in (front_test_nginx_text.content | b64decode)
             fail_msg: Сервер подписки в конфигурации Nginx не соответствует проверяемой схеме
 
       always:

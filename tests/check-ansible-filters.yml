@@ -8,6 +8,32 @@
     test_ipv4_network: 10.77.0.0/24
     test_apt_madison_line: " amneziawg-dkms | 1.2.3-ubuntu24.04.1 | https://example.invalid noble/main amd64 Packages"
   tasks:
+    # Строки authorized_keys пользователя отчёта собирает настоящий Ansible, а не
+    # обычный Jinja: в блочной строке YAML Ansible оставляет «\n» двумя знаками,
+    # ключи склеивались в одну строку, и sshd принимал только первый.
+    - name: Строки ключей ENTRY собраны по одной на ключ
+      ansible.builtin.include_tasks: tasks/check-entry-keys.yml
+      loop:
+        - {role: front, known: true, lines: 4}
+        - {role: exit, known: true, lines: 3}
+        - {role: front, known: false, lines: 2}
+        - {role: exit, known: false, lines: 1}
+      loop_control:
+        loop_var: entry_keys_case
+      vars:
+        security_cascade_report_source_ipv4: 192.0.2.10
+        cascade_check_report_path: /usr/local/sbin/kalimera-report
+        cascade_check_client_direct_command: /usr/local/sbin/vless-user client-direct-receive
+        cascade_check_remote_path: /usr/local/libexec/kalimera-remote
+        cascade_check_entry_public_key_file:
+          content: "{{ 'ssh-ed25519 AAAAREPORT report\n' | b64encode }}"
+        cascade_check_client_direct_public_key_file:
+          content: "{{ 'ssh-ed25519 AAAADIRECT direct\n' | b64encode }}"
+        cascade_check_remote_view_public_key_file:
+          content: "{{ 'ssh-ed25519 AAAAVIEW view\n' | b64encode }}"
+        cascade_check_remote_admin_public_key_file:
+          content: "{{ 'ssh-ed25519 AAAAADMIN admin\n' | b64encode }}"
+
     - name: Проверка поддержки фильтра IPv4-интерфейсов
       ansible.builtin.assert:
         that:
