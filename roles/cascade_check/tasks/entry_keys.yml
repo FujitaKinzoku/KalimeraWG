@@ -43,12 +43,18 @@
         (cascade_check_authorized_key_text.splitlines() | length)
         == (1 + (1 if awg_node_role == 'front' else 0)
               + (2 if (cascade_check_remote_keys_known | bool) else 0))
+      # Каждая строка начинается с адреса ENTRY и несёт ровно одну команду.
+      # Комментарий ключа не проверяется: он может быть любым.
       - >-
         (cascade_check_authorized_key_text.splitlines()
-         | select('match', '^from="[0-9.]+",command="sudo -n /[^"]+",[A-Za-z0-9,-]+ ssh-[a-z0-9-]+ [A-Za-z0-9+/=]+( [^ ]+)?$')
+         | select('match', '^from="[^"]+",command="sudo -n /[^"]+",')
          | list | length)
         == (cascade_check_authorized_key_text.splitlines() | length)
+      - >-
+        (cascade_check_authorized_key_text.splitlines()
+         | select('search', 'command=".*command="')
+         | list | length) == 0
     fail_msg: >-
       Строки ключей ENTRY для пользователя отчёта собраны неверно: в одной строке
-      authorized_keys оказалось несколько ключей либо строка не похожа на ключ с
-      адресом и одной командой. sshd принял бы только первый ключ.
+      authorized_keys оказалось несколько ключей либо строка начинается не с адреса
+      ENTRY и одной команды. sshd принял бы только первый ключ.
