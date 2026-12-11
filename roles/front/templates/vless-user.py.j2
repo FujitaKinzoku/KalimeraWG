@@ -70,7 +70,15 @@ class KalimeraUi:
                 )
         self.fancy = bool(fancy)
         if width is None:
-            width = _ui_shutil.get_terminal_size((100, 24)).columns - 1
+            # Ширина - у того потока, куда идёт вывод: при stdout в файл или
+            # конвейер пояснения в stderr иначе получали бы ширину по умолчанию.
+            columns = 0
+            if not _ui_os.environ.get("COLUMNS", "").isdigit():
+                try:
+                    columns = _ui_os.get_terminal_size(self.stream.fileno()).columns
+                except (AttributeError, OSError, ValueError):
+                    columns = 0
+            width = (columns or _ui_shutil.get_terminal_size((100, 24)).columns) - 1
         self.width = max(48, min(100, int(width)))
 
     def paint(self, text, tone):
@@ -188,6 +196,32 @@ class KalimeraUi:
     def hint(self, text):
         return ["  " + self.paint("→ " + str(text), "muted")]
 
+    def note(self, status, text):
+        """Одна мысль с отметкой состояния: итог действия, предупреждение, пояснение."""
+        sign = self.mark(status) or " "
+        tone = status if status in ("WARN", "FAIL", "REBOOT", "OFF") else ""
+        chunks = []
+        # Перевод строки в сообщении сохраняется: отметка стоит у первой строки.
+        for part in str(text).split("\n"):
+            chunks += _ui_textwrap.wrap(part, width=max(16, self.width - 4), break_on_hyphens=False) or [""]
+        lines = []
+        for index, chunk in enumerate(chunks):
+            lead = sign if index == 0 else " "
+            lines.append("  " + lead + " " + (self.paint(chunk, tone) if tone else chunk))
+        return lines
+
+    def steps(self, items):
+        """Что делать дальше, по порядку: номер и действие."""
+        lines = []
+        for number, item in enumerate(items, 1):
+            label = str(number) + "."
+            width = max(16, self.width - 3 - len(label))
+            chunks = _ui_textwrap.wrap(str(item), width=width, break_on_hyphens=False) or [""]
+            for index, chunk in enumerate(chunks):
+                lead = self.paint(label, "title") if index == 0 else " " * len(label)
+                lines.append("  " + lead + " " + chunk)
+        return lines
+
     def out(self, lines):
         for line in lines:
             print(line, file=self.stream)
@@ -211,6 +245,10 @@ NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$")
 # начинается с эмодзи-флага; своей картинки не принимает. Код страны из двух
 # заглавных латинских букв (front_vless_profile_flag); пустой - без флага.
 PROFILE_FLAG_CODE = {{ front_vless_profile_flag | default('FM') | string | to_json }}
+# Общее начало имён профилей (front_vless_profile_prefix). Имена различаются
+# окончанием: -MAIN - этот каскад, -AUTO - этот каскад с резервными и
+# переключением, -RESERVE - резервный каскад сам по себе.
+PROFILE_PREFIX = {{ front_vless_profile_prefix | default('Kalimera-FRONT', true) | string | to_json }}
 # Список «напрямую с телефона» (client-direct на ENTRY, docs/front-relay.md):
 # домены, которые профиль отправляет мимо каскада правилом «direct».
 CLIENT_DIRECT_FILE = Path({{ front_vless_client_direct_path | default('/usr/local/etc/xray/client-direct.json') | to_json }})
@@ -253,8 +291,56 @@ SUBSCRIPTION_GATE = {{ front_tunnel_subscription_gate_path | default('/usr/local
 SUBSCRIPTION_SWEEP_TIMER = {{ (front_tunnel_subscription_sweep_unit | default('kalimera-front-subscription-sweep') ~ '.timer') | to_json }}
 
 
+# Что подписка просит у приложения заголовками ответа (nginx-front.conf.j2):
+# экран vless-user subscription называет это оператору.
+# Правила те же, что в шаблоне nginx: заголовок из словаря владельца
+# (front_tunnel_subscription_headers) главнее переменных, имя - без учёта регистра.
+SUBSCRIPTION_HEADERS = {
+    str(key).lower(): str(value)
+    for key, value in json.loads({{ front_tunnel_subscription_headers | default({}) | to_json | to_json }}).items()
+}
+SUBSCRIPTION_UPDATE_HOURS = SUBSCRIPTION_HEADERS.get("profile-update-interval", "").strip()
+SUBSCRIPTION_HIDE_SETTINGS = (
+    SUBSCRIPTION_HEADERS["hide-settings"].strip().lower() in ("1", "true")
+    if "hide-settings" in SUBSCRIPTION_HEADERS
+    else {{ 'True' if (front_tunnel_subscription_hide_settings | default(true) | bool) else 'False' }}
+)
+SUBSCRIPTION_PROVIDER_ID_SET = (
+    bool(SUBSCRIPTION_HEADERS["providerid"].strip())
+    if "providerid" in SUBSCRIPTION_HEADERS
+    else {{ 'True' if ((front_tunnel_subscription_provider_id | default('', true) | string | length) > 0) else 'False' }}
+)
+
+
+def side_ui() -> KalimeraUi:
+    """Оформление пояснений: они идут в stderr, stdout занят данными (ссылка, JSON)."""
+    return KalimeraUi(stream=sys.stderr)
+
+
+def say(status: str, text: str) -> None:
+    """Пояснение оператору в stderr.
+
+    В терминале это строка с отметкой состояния (KalimeraUi.note). В файл, в
+    журнал и другим программам уходит прежний текст без оформления.
+    """
+    ui = side_ui()
+    if ui.fancy:
+        ui.out(ui.note(status, text))
+    else:
+        print(text, file=sys.stderr)
+
+
+def tell(status: str, text: str) -> None:
+    """То же для итога, который команда печатает в stdout."""
+    ui = KalimeraUi()
+    if ui.fancy:
+        ui.out(ui.note(status, text))
+    else:
+        print(text)
+
+
 def fail(message: str, code: int = 1) -> None:
-    print(message, file=sys.stderr)
+    say("FAIL", message)
     raise SystemExit(code)
 
 
@@ -863,11 +949,10 @@ def write_state_file(path: Path, key: str, value: dict, what: str) -> None:
     try:
         seal_runtime()
     except (OSError, subprocess.CalledProcessError):
-        print(
+        say(
+            "WARN",
             f"ВНИМАНИЕ: {what} не сохранены в зашифрованном пакете: после перезагрузки FRONT "
-            "вернётся прежнее состояние. Проверьте: sudo kalimera-secretctl seal",
-            file=sys.stderr,
-        )
+            "вернётся прежнее состояние. Проверьте: sudo kalimera-secretctl seal")
 
 
 def clean_domains(raw: object) -> list:
@@ -965,11 +1050,10 @@ def save_ledger(ledger: dict) -> None:
     try:
         seal_runtime()
     except (OSError, subprocess.CalledProcessError):
-        print(
+        say(
+            "WARN",
             "Отметка о выпуске не сохранена в пакете: после перезагрузки FRONT профиль "
-            "может показаться устаревшим.",
-            file=sys.stderr,
-        )
+            "может показаться устаревшим.")
 
 
 def record_export(name: str, kind: str, groups: list, plan: dict, default: bool = False) -> None:
@@ -984,7 +1068,7 @@ def record_export(name: str, kind: str, groups: list, plan: dict, default: bool 
                                              "default": default, "at": int(time.time())}
         save_ledger(ledger)
     except OSError as error:
-        print(f"Отметка о выпуске не записана: {type(error).__name__}.", file=sys.stderr)
+        say("WARN", f"Отметка о выпуске не записана: {type(error).__name__}.")
 
 
 def forget_export(name: str) -> None:
@@ -1030,10 +1114,7 @@ def client_config(record: dict, settings: dict) -> dict:
         {"protocol": "freedom", "tag": "direct"},
         {"protocol": "blackhole", "tag": "block"},
     ]
-    # V3: аплинк GET без тела, нагрузка в заголовках. Новое имя профиля
-    # позволяет в клиенте отличить перевыпущенный JSON от старого V2,
-    # который через CDN больше не работает.
-    profile["remarks"] = profile_name("Kalimera-FRONT-disguiseV3")
+    profile["remarks"] = profile_name(f"{PROFILE_PREFIX}-MAIN")
     profile["routing"] = {
         "domainStrategy": "AsIs",
         "rules": [
@@ -1397,13 +1478,16 @@ def cascade_dns_servers(servers: list, cascades: list) -> list:
     return [*direct, *servers]
 
 
-def auto_config(record: dict, settings: dict, reserves: list) -> dict:
+def cascade_profile(record: dict, settings: dict, reserves: list) -> tuple:
+    """Общая часть профиля с несколькими каскадами: выходы и разрешение их имён.
+
+    Возвращает профиль без маршрутов и теги выходов: основной, затем резервные.
+    """
     # Основной путь - CDN этого каскада; прямой путь только у FRONT без CDN.
     mode = "cdn" if "cdn" in settings["access_modes"] else "direct"
     profile = base_profile(settings)
     main = proxy_outbound(record, settings, mode, AUTO_MAIN_TAG)
     cascades = [main, *reserves]
-    tags = [outbound["tag"] for outbound in cascades]
     profile["dns"]["servers"] = cascade_dns_servers(profile["dns"].get("servers", []), cascades)
     for outbound in cascades:
         sockopt = outbound["streamSettings"].setdefault("sockopt", {})
@@ -1413,6 +1497,58 @@ def auto_config(record: dict, settings: dict, reserves: list) -> dict:
         {"protocol": "freedom", "tag": "direct"},
         {"protocol": "blackhole", "tag": "block"},
     ]
+    return profile, [outbound["tag"] for outbound in cascades]
+
+
+def reserve_profile_name(position: int) -> str:
+    """Имя профиля резервного каскада: первый без номера, дальше -2, -3."""
+    return f"{PROFILE_PREFIX}-RESERVE" + (f"-{position}" if position > 1 else "")
+
+
+def reserve_config(record: dict, settings: dict, reserve: dict, position: int) -> dict:
+    """Профиль одного резервного каскада: весь трафик идёт через него.
+
+    Его выбирают в приложении сами, когда основной каскад нужно обойти: в
+    профиле с переключением (auto_config) резерв включается только при отказе
+    основного. Выход резервного каскада стоит первым: Happ для iOS в режиме
+    No Limit Mode пускает мимо туннеля соединения только к первому серверу
+    профиля, и соединения к резерву на втором месте вернулись бы в туннель,
+    то есть в этот же выход.
+
+    Основной каскад остаётся вторым выходом ради одного адреса - подписки
+    (with_subscription_rule): её файл отдаёт только этот FRONT и только
+    запросу из своего туннеля, через резервный каскад запрос получил бы
+    страницу 404. Пока основной каскад недоступен, подписка из этого профиля
+    не обновляется, и на устройстве остаются прежние профили.
+    """
+    profile, _tags = cascade_profile(record, settings, [reserve])
+    profile["outbounds"].sort(key=lambda outbound: outbound.get("tag") != reserve["tag"])
+    main = next(outbound for outbound in profile["outbounds"] if outbound.get("tag") == AUTO_MAIN_TAG)
+    if main["settings"]["address"] == subscription_domain(settings):
+        # FRONT без CDN: основной каскад - сам адрес подписки. В No Limit Mode
+        # соединение ко второму серверу возвращается в туннель и попало бы под
+        # правило подписки, то есть снова в этот же выход, по кругу. Поэтому
+        # здесь основного выхода и правила подписки нет: пока выбран профиль
+        # -RESERVE, подписка не обновляется (запрос через резервный каскад
+        # получает страницу 404, приложение оставляет прежние профили).
+        profile["outbounds"].remove(main)
+        profile["dns"]["servers"] = cascade_dns_servers(base_profile(settings)["dns"].get("servers", []), [reserve])
+    profile["remarks"] = profile_name(reserve_profile_name(position))
+    profile["routing"] = {
+        "domainStrategy": "AsIs",
+        "rules": [
+            {
+                "network": "tcp,udp",
+                "outboundTag": reserve["tag"],
+                "type": "field",
+            },
+        ],
+    }
+    return profile
+
+
+def auto_config(record: dict, settings: dict, reserves: list) -> dict:
+    profile, tags = cascade_profile(record, settings, reserves)
     profile["burstObservatory"] = {
         "subjectSelector": tags,
         "pingConfig": {
@@ -1422,7 +1558,7 @@ def auto_config(record: dict, settings: dict, reserves: list) -> dict:
             "timeout": "5s",
         },
     }
-    profile["remarks"] = profile_name(f"Kalimera-AUTO {record['name']}")
+    profile["remarks"] = profile_name(f"{PROFILE_PREFIX}-AUTO")
     profile["routing"] = {
         "domainStrategy": "AsIs",
         "balancers": [
@@ -1477,6 +1613,9 @@ def with_subscription_rule(profile: dict, settings: dict) -> dict:
     if domain is None:
         return profile
     tags = [outbound.get("tag") for outbound in profile["outbounds"]]
+    if AUTO_MAIN_TAG not in tags and "proxy" not in tags:
+        # Профиль без выхода этого каскада (reserve_config у FRONT без CDN).
+        return profile
     target = AUTO_MAIN_TAG if AUTO_MAIN_TAG in tags else "proxy"
     profile["routing"]["rules"].insert(0, {"domain": [f"full:{domain}"], "network": "tcp", "port": "443",
                                            "outboundTag": target, "type": "field"})
@@ -1494,14 +1633,40 @@ def export_payload(record: dict, settings: dict, plan: dict | list = ()) -> byte
 
 def subscription_profiles(record: dict, settings: dict, document: dict | None, edits: dict,
                           reserves: list | None) -> list:
-    """Профили подписки устройства: с резервом (если резервы заданы) и обычный."""
+    """Профили подписки устройства: приложение получает их все одной ссылкой.
+
+    Без резервных каскадов профиль один: -MAIN. С резервными (vless-user auto)
+    набор такой: -AUTO (все каскады с переключением), -MAIN (только этот
+    каскад) и по профилю -RESERVE на каждый резервный каскад в порядке очереди.
+    Список «напрямую» и свои правки устройства одинаковы во всех профилях.
+    """
     groups = chosen_groups(document, None, edits)
     plan = direct_plan(document, groups, edits)
     profiles = []
     if reserves:
         profiles.append(finished_profile(auto_config(record, settings, copy.deepcopy(reserves)), plan, settings))
     profiles.append(finished_profile(client_config(record, settings), plan, settings))
+    for position, reserve in enumerate(reserves or [], 1):
+        profiles.append(finished_profile(reserve_config(record, settings, copy.deepcopy(reserve), position),
+                                         plan, settings))
     return profiles
+
+
+def subscription_set(record: dict, settings: dict, reserves: list | None) -> list:
+    """Что лежит в подписке устройства: пары (имя профиля, что это), по порядку."""
+    own = settings.get("domains", {})
+    main = own.get(record["mode"], "") if isinstance(own, dict) else ""
+    items = []
+    if reserves:
+        count = len(reserves)
+        items.append((f"{PROFILE_PREFIX}-AUTO", "этот каскад и " + ("резервный" if count == 1 else
+                                                                 f"резервные ({count})")
+                      + ": переключение само при отказе"))
+    items.append((f"{PROFILE_PREFIX}-MAIN", "только этот каскад" + (f" · {main}" if main else "")))
+    for position, reserve in enumerate(reserves or [], 1):
+        address = str(reserve.get("settings", {}).get("address") or "")
+        items.append((reserve_profile_name(position), "только резервный каскад" + (f" · {address}" if address else "")))
+    return items
 
 
 def subscription_owner() -> tuple:
@@ -1531,8 +1696,7 @@ def refresh_subscriptions(users: list, settings: dict) -> int:
                 profiles = subscription_profiles(record, settings, document, device_edits(devices, record["name"]),
                                                  stored.get(record["name"]))
             except SystemExit:
-                print(f"Подписка {record['name']} не собрана: профиль этого пользователя не выдаётся.",
-                      file=sys.stderr)
+                say("WARN", f"Подписка {record['name']} не собрана: профиль этого пользователя не выдаётся.")
                 continue
             wanted[token] = json_payload(profiles)
     if not wanted and not SUBSCRIPTION_DIR.is_dir() and not SUBSCRIPTION_OPEN_DIR.is_dir():
@@ -1705,8 +1869,7 @@ def refresh_subscriptions_quietly(users: list, settings: dict) -> int | None:
     try:
         return refresh_subscriptions(users, settings)
     except (OSError, KeyError) as error:
-        print(f"Файлы подписок не пересобраны: {type(error).__name__}. Повторите: vless-user subscription ИМЯ",
-              file=sys.stderr)
+        say("WARN", f"Файлы подписок не пересобраны: {type(error).__name__}. Повторите: vless-user subscription ИМЯ")
         return None
 
 
@@ -1723,8 +1886,8 @@ def write_export(filename: str, payload: bytes) -> Path:
 def emit_export(path: Path, payload: bytes) -> None:
     sys.stdout.buffer.write(payload)
     sys.stdout.flush()
-    print(f"Файл JSON сохранён: {path}", file=sys.stderr)
-    print(f"Открыть конфигурацию: nano {path}", file=sys.stderr)
+    say("OK", f"Файл JSON сохранён: {path}")
+    say("INFO", f"Открыть конфигурацию: nano {path}")
 
 
 def chosen_groups(document: dict | None, selection: list | None, edits: dict | None = None) -> list:
@@ -1739,39 +1902,33 @@ def chosen_groups(document: dict | None, selection: list | None, edits: dict | N
 def explain_direct(document: dict | None, groups: list, plan: dict) -> None:
     entries = plan_direct_entries(plan)
     if document is None and not entries:
-        print(
+        say(
+            "WARN",
             "Список «напрямую» ещё не получен с ENTRY: профиль выпущен без него. "
-            "На ENTRY: client-direct push (или kalimera-deploy --resume).",
-            file=sys.stderr,
-        )
+            "На ENTRY: client-direct push (или kalimera-deploy --resume).")
         return
     if not entries:
-        print(
-            "Доменов «напрямую с телефона» в профиле нет: весь трафик идёт через каскад.",
-            file=sys.stderr,
-        )
+        say(
+            "INFO",
+            "Доменов «напрямую с телефона» в профиле нет: весь трафик идёт через каскад.")
         return
-    print(
+    say(
+        "INFO",
         f"Напрямую с телефона, мимо каскада: группы {', '.join(groups) or 'не выбраны'} ({len(entries)} доменов): "
-        "эти сайты видят адрес телефона.",
-        file=sys.stderr,
-    )
+        "эти сайты видят адрес телефона.")
     if plan_kept_names(plan):
-        print(
+        say(
+            "INFO",
             "Остаются на каскаде, как на сервере (se-domain внутри доменов групп) или по своему исключению: "
-            + ", ".join(plan_kept_names(plan)) + ".",
-            file=sys.stderr,
-        )
-    print(
+            + ", ".join(plan_kept_names(plan)) + ".")
+    say(
+        "INFO",
         "Правило действует по имени сайта (TLS, HTTP, QUIC). Голос и видео звонков "
-        "идут по UDP на адрес без имени и остаются на каскаде.",
-        file=sys.stderr,
-    )
-    print(
+        "идут по UDP на адрес без имени и остаются на каскаде.")
+    say(
+        "INFO",
         "Маршрут «напрямую» есть только в JSON-профиле: ссылка vless:// маршрутов не "
-        "переносит. Импортируйте этот JSON целиком.",
-        file=sys.stderr,
-    )
+        "переносит. Импортируйте этот JSON целиком.")
 
 
 def require_enabled_mode(record: dict, settings: dict) -> None:
@@ -1840,7 +1997,7 @@ def forget_device(name: str, users: list, settings: dict) -> None:
             save_device_direct(devices)
         remember_reserves(name, None)
     except OSError as error:
-        print(f"Состояние пользователя {name} убрано не полностью: {type(error).__name__}.", file=sys.stderr)
+        say("WARN", f"Состояние пользователя {name} убрано не полностью: {type(error).__name__}.")
     refresh_subscriptions_quietly(users, settings)
 
 
@@ -1855,12 +2012,12 @@ def command_subscription(record: dict, users: list, settings: dict, new: bool, o
     tokens = load_tokens()
     if off:
         if tokens.pop(name, None) is None:
-            print(f"У пользователя {name} нет подписки.", file=sys.stderr)
+            say("OFF", f"У пользователя {name} нет подписки.")
             return 0
         save_tokens(tokens)
         refresh_subscriptions(users, settings)
-        print(f"Подписка {name} отозвана: прежняя ссылка больше не отвечает. Профили в приложении "
-              "остаются и работают, пока жив пользователь.", file=sys.stderr)
+        say("OK", f"Подписка {name} отозвана: прежняя ссылка больше не отвечает. Профили в приложении "
+              "остаются и работают, пока жив пользователь.")
         return 0
     if close:
         token = tokens.get(name)
@@ -1868,13 +2025,13 @@ def command_subscription(record: dict, users: list, settings: dict, new: bool, o
         # командой владелец подтверждает, что видел, кто скачал ссылку.
         downloaded = download_note(token) if token is not None else None
         if downloaded is not None:
-            print(downloaded, file=sys.stderr)
+            say("WARN", downloaded)
         if token is None or not close_window(token):
-            print(f"Ссылка {name} из интернета и так не открывается."
-                  + (" Отметка о скачивании убрана." if downloaded is not None else ""), file=sys.stderr)
+            say("OFF", f"Ссылка {name} из интернета и так не открывается."
+                  + (" Отметка о скачивании убрана." if downloaded is not None else ""))
             return 0
-        print(f"Ссылка {name} закрыта: из интернета она снова отвечает страницей 404. Через туннель "
-              "подписка обновляется по ней же.", file=sys.stderr)
+        say("OK", f"Ссылка {name} закрыта: из интернета она снова отвечает страницей 404. Через туннель "
+              "подписка обновляется по ней же.")
         return 0
     if subscription_domain(settings) is None:
         fail("Подписка на этом FRONT выключена (front_tunnel_subscription_enabled) или у FRONT нет домена.", 2)
@@ -1901,10 +2058,24 @@ def command_subscription(record: dict, users: list, settings: dict, new: bool, o
     if open_hours is not None and not (SUBSCRIPTION_DIR / tokens[name]).is_file():
         fail(f"Подписка {name} не собрана: открывать нечего. Проверьте vless-user export {name}.", 1)
     expires = open_window(tokens[name], open_hours) if open_hours is not None else None
-    print(subscription_link(settings, tokens[name]))
+    link = subscription_link(settings, tokens[name])
+    opened = open_windows({name: tokens[name]}).get(name) if expires is None else None
+    downloaded = download_note(tokens[name]) if expires is None else None
+    # В терминале - один экран: ссылка, доступ, состав подписки и что делать
+    # дальше. Другой программе stdout отдаёт только ссылку, как раньше; пояснения
+    # идут в stderr - экраном без ссылки, если там терминал, иначе прежним текстом.
+    ui = KalimeraUi()
+    reserves = load_stored_reserves().get(name)
+    if ui.fancy:
+        ui.out(subscription_screen(ui, record, settings, link, reserves, expires, opened, downloaded, replaced))
+        return 0
+    print(link)
     sys.stdout.flush()
+    side = side_ui()
+    if side.fancy:
+        side.out(subscription_screen(side, record, settings, None, reserves, expires, opened, downloaded, replaced))
+        return 0
     if expires is None:
-        opened = open_windows({name: tokens[name]}).get(name)
         notes = [
             f"Ссылка подписки {name}. Добавьте её в Happ («+» -> вставить из буфера) при включённом "
             "подключении к этому каскаду: файл подписки отдаётся только запросу, который пришёл через "
@@ -1914,7 +2085,6 @@ def command_subscription(record: dict, users: list, settings: dict, new: bool, o
         if opened is not None:
             notes[1] = (f"Сейчас ссылка открыта и для запроса из интернета: до {clock(opened)} или до первого "
                         f"скачивания. Закрыть: vless-user subscription {name} --close.")
-        downloaded = download_note(tokens[name])
         if downloaded is not None:
             notes.insert(2, downloaded)
     else:
@@ -1930,7 +2100,8 @@ def command_subscription(record: dict, users: list, settings: dict, new: bool, o
             f"--open. Кто и когда её скачал, покажет vless-user subscription {name}.",
         ]
     notes += [
-        "В подписке всегда нынешний профиль устройства: список «напрямую», свои правки "
+        "В подписке профили: " + ", ".join(item[0] for item in subscription_set(record, settings, reserves))
+        + ". В них всегда нынешнее состояние устройства: список «напрямую», свои правки "
         "(vless-user direct) и резервные каскады (vless-user auto). Приложение обновляет её само, "
         "пока подключение включено; сразу - обновлением подписки в приложении.",
         "Ссылку не пересылайте через мессенджеры: вместе с действующим профилем она открывает "
@@ -1941,6 +2112,81 @@ def command_subscription(record: dict, users: list, settings: dict, new: bool, o
     for note in notes:
         print(note, file=sys.stderr)
     return 0
+
+
+def subscription_screen(ui: KalimeraUi, record: dict, settings: dict, link: str | None, reserves: list | None,
+                        expires: int | None, opened: int | None, downloaded: str | None, replaced: bool) -> list:
+    """vless-user subscription ИМЯ в терминале: ссылка, доступ, состав, что дальше.
+
+    link - None, когда ссылка уже ушла в stdout другой программе: в stderr ключ
+    ссылки не попадает. expires - срок только что открытой ссылки, opened - срок
+    ссылки, открытой раньше.
+    """
+    name = record["name"]
+    window = expires if expires is not None else opened
+    out = ui.header("подписка устройства", f"FRONT · {name}")
+    out += ui.section("ССЫЛКА")
+    # Ссылка не переносится и не обрезается: её копируют целиком.
+    out += ["  " + (ui.paint(link, "strong") if link is not None else ui.paint("передана в stdout", "muted"))]
+    rows = [("Через туннель", "всегда" + (f"; приложение обновляет подписку само раз в {SUBSCRIPTION_UPDATE_HOURS} ч"
+                                         if SUBSCRIPTION_UPDATE_HOURS else ""), "OK")]
+    if window is not None:
+        rows.append(("Из интернета", f"ОТКРЫТА до {clock(window)}, на одно скачивание", "WARN"))
+    else:
+        rows.append(("Из интернета", "закрыта: тот же адрес отвечает страницей 404 сайта", "OFF"))
+    if downloaded is not None:
+        rows.append(("Скачивание", downloaded, "WARN"))
+    if replaced:
+        rows.append(("Прежняя ссылка", "больше не отвечает", "INFO"))
+    out += ui.section("ДОСТУП") + ui.rows(rows)
+    items = subscription_set(record, settings, reserves)
+    if not SUBSCRIPTION_HIDE_SETTINGS:
+        protection = ("не запрашивается (front_tunnel_subscription_hide_settings)", "OFF")
+    elif SUBSCRIPTION_PROVIDER_ID_SET:
+        protection = ("подписка включает её сама: Provider ID задан", "OK")
+    else:
+        protection = ("запрошена, но Happ выполняет её только с Provider ID "
+                      "(front_tunnel_subscription_provider_id); без него включите в приложении "
+                      "«Скрыть настройки серверов»", "INFO")
+    out += ui.section("В ПОДПИСКЕ", f"профилей: {len(items)}")
+    listed = [(title, about, "") for title, about in items] + [("Защита настроек", *protection)]
+    out += ui.rows(listed, label_width=max(len(row[0]) for row in listed))
+    if expires is not None:
+        steps = [
+            "На устройстве без профиля: Happ, «+», вставить из буфера.",
+            "Устройство должно открывать сайт FRONT напрямую (Wi-Fi или обычная мобильная сеть): в режиме "
+            "белых списков и через CDN первый профиль не забирается, чтобы CDN его не видел.",
+            f"После первого скачивания (и ещё {SUBSCRIPTION_OPEN_GRACE // 60} мин на повторный запрос с того же "
+            "адреса) или по сроку ссылка закроется сама. Дальше приложение обновляет подписку по ней же "
+            "через туннель.",
+        ]
+        hints = [f"закрыть раньше: vless-user subscription {name} --close",
+                 f"не добавилась - открыть ещё раз: vless-user subscription {name} --open",
+                 f"кто и когда скачал: vless-user subscription {name}"]
+    else:
+        steps = ["На устройстве с профилем этого каскада: включите подключение, затем Happ, «+», вставить из "
+                 "буфера. Файл подписки отдаётся только запросу, который пришёл через туннель."]
+        if window is None:
+            steps.append(f"На устройстве ещё нет профиля: vless-user subscription {name} --open - ссылка "
+                         "откроется из интернета на одно скачивание.")
+            hints = []
+        else:
+            hints = [f"закрыть ссылку сейчас: vless-user subscription {name} --close"]
+        if not reserves:
+            steps.append(f"Нужны профили -AUTO и -RESERVE: vless-user auto {name} ФАЙЛ, где ФАЙЛ - JSON от "
+                         "vless-user export на FRONT другого каскада.")
+    hints += [f"домены устройства: vless-user direct {name} · приложение получит изменения само",
+              f"заменить ссылку: vless-user subscription {name} --new · отозвать: --off"]
+    out += ui.section("ЧТО ДАЛЬШЕ") + ui.steps(steps)
+    for hint in hints:
+        out += ui.hint(hint)
+    title = (f"ссылка {name} открыта для ОДНОГО скачивания из интернета до {clock(window)}" if window is not None
+             else f"ссылка {name} действует, из интернета закрыта")
+    out += [""] + ui.box("WARN" if window is not None or downloaded is not None else "OK", title, [
+        ("Ссылку не пересылайте через мессенджеры: вместе с действующим профилем она открывает весь профиль.",
+         "WARN"),
+    ])
+    return out
 
 
 def direct_view(ui: KalimeraUi, record: dict, document: dict | None, edits: dict, has_link: bool) -> list:
@@ -2034,13 +2280,12 @@ def check_routes(name: str, document: dict | None, edits: dict, raw: list) -> in
             text = "через каскад (в списке «напрямую» нет)"
         print(f"{domain}: {text}" + (f"; приложение {', '.join(owners)}" if owners else ""))
     if ways["direct"] and ways["cascade"]:
-        print(
+        say(
+            "WARN",
             f"Пути разные: напрямую {len(ways['direct'])}, через каскад {len(ways['cascade'])}. Если это одно "
             f"приложение, сведите его к одному пути: vless-user direct {name} add "
             + " ".join(ways["cascade"]) + f" - всё напрямую; vless-user direct {name} exclude "
-            + " ".join(ways["direct"]) + " - всё через каскад.",
-            file=sys.stderr,
-        )
+            + " ".join(ways["direct"]) + " - всё через каскад.")
     return 0
 
 
@@ -2083,6 +2328,29 @@ def command_route(users: list, settings: dict, raw: list, as_json: bool) -> int:
         "stale": " · профиль выпущен до последних изменений списка: на устройстве действует прежний",
         "never": " · профиль выпущен до списка или не выпускался: правила «напрямую» в нём может не быть",
     }
+    ui = KalimeraUi()
+    if ui.fancy:
+        out = ui.header("путь доменов с устройств", "FRONT")
+        for domain in names:
+            rows = []
+            for name, device in answer["devices"].items():
+                way, rule = device["routes"][domain]
+                if way == "direct":
+                    shown = f"напрямую с телефона (правило {rule})"
+                elif rule:
+                    shown = f"через каскад (исключение {rule})"
+                else:
+                    shown = "через каскад (в списке «напрямую» нет)"
+                stale = device["profile"] in ("stale", "never")
+                rows.append((name, shown + notes[device["profile"]], "WARN" if stale else
+                             "INFO" if way == "direct" else "OK"))
+            out += ui.section(domain)
+            out += ui.rows(rows) if rows else ["  " + ui.paint("пользователей нет", "muted")]
+        if not answer["list_received"]:
+            out += [""] + ui.note("WARN", "Общий список «напрямую с телефона» ещё не получен с ENTRY: "
+                                          "на ENTRY client-direct push.")
+        ui.out(out)
+        return 0
     width = max((len(name) for name in answer["devices"]), default=0)
     for domain in names:
         print(f"{domain}:")
@@ -2098,8 +2366,7 @@ def command_route(users: list, settings: dict, raw: list, as_json: bool) -> int:
         if not answer["devices"]:
             print("  пользователей нет")
     if not answer["list_received"]:
-        print("Общий список «напрямую с телефона» ещё не получен с ENTRY: на ENTRY client-direct push.",
-              file=sys.stderr)
+        say("WARN", "Общий список «напрямую с телефона» ещё не получен с ENTRY: на ENTRY client-direct push.")
     return 0
 
 
@@ -2134,19 +2401,19 @@ def command_direct(record: dict, users: list, settings: dict, action: str, value
         if values:
             fail("vless-user direct ИМЯ reset: лишние аргументы", 2)
         edits = {"groups": None, "add": [], "exclude": []}
-        print(f"Свои правки {name} убраны: устройство получает общий список.", file=sys.stderr)
+        say("OK", f"Свои правки {name} убраны: устройство получает общий список.")
     elif action == "groups":
         if len(values) != 1:
             fail("vless-user direct ИМЯ groups СПИСОК: all, none, default или группы через запятую", 2)
         if values[0].strip().lower() == "default":
             edits["groups"] = None
-            print(f"{name}: группы общие, с ENTRY.", file=sys.stderr)
+            say("OK", f"{name}: группы общие, с ENTRY.")
         else:
             try:
                 edits["groups"] = direct_selection(values[0])
             except argparse.ArgumentTypeError as error:
                 fail(str(error), 2)
-            print(f"{name}: свои группы - {', '.join(edits['groups']) or 'нет групп'}.", file=sys.stderr)
+            say("OK", f"{name}: свои группы - {', '.join(edits['groups']) or 'нет групп'}.")
     else:
         names = normalize_device_domains(values, settings)
         target, other = ("add", "exclude") if action == "add" else ("exclude", "add")
@@ -2155,15 +2422,15 @@ def command_direct(record: dict, users: list, settings: dict, action: str, value
                 found = [key for key in ("add", "exclude") if domain in edits[key]]
                 for key in found:
                     edits[key].remove(domain)
-                print(f"{domain}: своё решение убрано, действует общий список." if found
-                      else f"{domain}: своего решения не было.", file=sys.stderr)
+                say("OK" if found else "OFF", f"{domain}: своё решение убрано, действует общий список." if found
+                      else f"{domain}: своего решения не было.")
                 continue
             if domain in edits[other]:
                 edits[other].remove(domain)
             if domain not in edits[target]:
                 edits[target].append(domain)
-            print(f"{domain}: " + ("напрямую с этого устройства." if action == "add"
-                                   else "через каскад с этого устройства."), file=sys.stderr)
+            say("OK", f"{domain}: " + ("напрямую с этого устройства." if action == "add"
+                                   else "через каскад с этого устройства."))
         # Приложение не делится между путями, и о приложении действует последнее
         # решение: прежнее противоположное решение о нём снимается и называется
         # сразу. Исключение ниже домена приложения (внутри него) остаётся.
@@ -2172,28 +2439,28 @@ def command_direct(record: dict, users: list, settings: dict, action: str, value
             members = [member for app in pulled for member in apps[app]]
             lifted = [item for item in edits["exclude"] if any(under(member, item) for member in members)]
             if pulled:
-                print("Вместе с ними напрямую идут все домены приложений: " + ", ".join(pulled)
-                      + " (приложение не делится между путями).", file=sys.stderr)
+                say("WARN", "Вместе с ними напрямую идут все домены приложений: " + ", ".join(pulled)
+                      + " (приложение не делится между путями).")
             if lifted:
                 edits["exclude"] = [item for item in edits["exclude"] if item not in lifted]
-                print("Сняты прежние исключения, которые уводили эти приложения на каскад: "
-                      + ", ".join(lifted) + ".", file=sys.stderr)
+                say("WARN", "Сняты прежние исключения, которые уводили эти приложения на каскад: "
+                      + ", ".join(lifted) + ".")
         elif action == "exclude":
             _names, gone = excluded_names(names, apps)
             members = [member for app in gone for member in apps[app]]
             lifted = [item for item in edits["add"] if any(touches(item, "suffix", member) for member in members)]
             if gone:
-                print("Вместе с ними на каскад уходят все домены приложений: " + ", ".join(gone)
-                      + " (приложение не делится между путями).", file=sys.stderr)
+                say("WARN", "Вместе с ними на каскад уходят все домены приложений: " + ", ".join(gone)
+                      + " (приложение не делится между путями).")
             if lifted:
                 edits["add"] = [item for item in edits["add"] if item not in lifted]
-                print("Сняты прежние свои домены этих приложений: " + ", ".join(lifted) + ".", file=sys.stderr)
+                say("WARN", "Сняты прежние свои домены этих приложений: " + ", ".join(lifted) + ".")
         for key in ("add", "exclude"):
             edits[key] = sorted(edits[key])
             if len(edits[key]) > DEVICE_DIRECT_MAX_DOMAINS:
                 fail(f"Своих доменов у устройства не больше {DEVICE_DIRECT_MAX_DOMAINS}; ничего не изменено", 2)
     if edits == before:
-        print("Изменений нет.", file=sys.stderr)
+        say("OFF", "Изменений нет.")
         return 0
     if edits["groups"] is None and not edits["add"] and not edits["exclude"]:
         devices.pop(name, None)
@@ -2202,11 +2469,10 @@ def command_direct(record: dict, users: list, settings: dict, action: str, value
     save_device_direct(devices)
     refreshed = refresh_subscriptions_quietly(users, settings)
     if refreshed is not None and name in subscribed_names(settings):
-        print("Подписка устройства пересобрана: приложение получит изменения при обновлении подписки.",
-              file=sys.stderr)
+        say("OK", "Подписка устройства пересобрана: приложение получит изменения при обновлении подписки.")
     else:
-        print(f"Профиль нужно выпустить заново (vless-user export {name}) или выдать подписку: "
-              f"vless-user subscription {name}.", file=sys.stderr)
+        say("WARN", f"Профиль нужно выпустить заново (vless-user export {name}) или выдать подписку: "
+              f"vless-user subscription {name}.")
     return 0
 
 
@@ -2457,27 +2723,26 @@ def main() -> int:
                 remember_reserves(record["name"], None)
                 (EXPORT_DIR / f"{record['name']}-auto.json").unlink(missing_ok=True)
                 refresh_subscriptions_quietly(users, settings)
-                print(f"Резервные каскады {record['name']} забыты: в подписке остаётся обычный профиль.",
-                      file=sys.stderr)
+                say("OK", f"Резервные каскады {record['name']} забыты: в подписке остаётся обычный профиль.")
                 return 0
             if not args.reserve:
                 fail("vless-user auto ИМЯ ФАЙЛ...: нужен хотя бы один профиль резервного каскада", 2)
             reserves = load_reserves(args.reserve, settings)
             print_auto_export(record, settings, reserves, args.direct)
-            print(
+            say(
+                "INFO",
                 "Профиль с резервом: основной каскад - этот FRONT, резервные "
                 "включаются по очереди, только когда недоступны все каскады "
                 "перед ними. Для CDN-профиля резервы должны быть CDN-экспортами "
-                "других каскадов.",
-                file=sys.stderr,
-            )
+                "других каскадов.")
             # Резервы запоминаются: подписка устройства собирает профиль с
             # резервом заново при каждом изменении списка, без повторной передачи
             # файлов. Забыть: vless-user auto ИМЯ --forget.
             remember_reserves(record["name"], reserves)
             refresh_subscriptions_quietly(users, settings)
             if record["name"] in subscribed_names(settings):
-                print("Подписка устройства пересобрана: в ней профиль с резервом и обычный.", file=sys.stderr)
+                say("OK", "Подписка устройства пересобрана: в ней профили "
+                          + ", ".join(item[0] for item in subscription_set(record, settings, reserves)) + ".")
             return 0
         if args.command == "sync":
             changed = sync_config(users)
@@ -2518,10 +2783,9 @@ def main() -> int:
                 sync_config(validate_state(state, settings))
                 restart_xray()
                 persist_protected_state()
-                print(
-                    f"Пользователь {args.name} создан. JSON передан в stdout.",
-                    file=sys.stderr,
-                )
+                say(
+                    "OK",
+                    f"Пользователь {args.name} создан. JSON передан в stdout.")
                 print_export(record, settings)
                 return 0
 
@@ -2554,7 +2818,7 @@ def main() -> int:
                     pass
             forget_export(args.name)
             forget_device(args.name, remaining, settings)
-            print(f"Пользователь {args.name} удалён")
+            tell("OK", f"Пользователь {args.name} удалён")
             return 0
         except BaseException:
             if not touched:

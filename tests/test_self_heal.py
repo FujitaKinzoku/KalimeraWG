@@ -947,6 +947,10 @@ class WiringTests(unittest.TestCase):
             self.skipTest("функции команд создаются только для обычного пользователя")
         environment = jinja2.Environment(trim_blocks=True, keep_trailing_newline=True)
         environment.filters["quote"] = lambda value: shlex.quote(str(value))
+        # Выключатель оформления итогов (terminal_decorate_actions) шлюз читает
+        # фильтром bool. Здесь вывод идёт не в терминал: программа запускается
+        # напрямую, как и раньше.
+        environment.filters["bool"] = lambda value: str(value).strip().lower() in {"true", "yes", "on", "1"}
         with tempfile.TemporaryDirectory() as temporary:
             directory = Path(temporary)
             sbin = directory / "sbin"

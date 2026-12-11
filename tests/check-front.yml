@@ -385,7 +385,7 @@
               - (front_test_vless_export.stdout | from_json).routing.rules[0].outboundTag == 'proxy'
               - (front_test_vless_export.stdout | from_json).routing.rules[-1].outboundTag == 'proxy'
               # Перед именем - флаг front_vless_profile_flag (FM): значок в Happ.
-              - (front_test_vless_export.stdout | from_json).remarks == '🇫🇲 Kalimera-FRONT-disguiseV3'
+              - (front_test_vless_export.stdout | from_json).remarks == '🇫🇲 Kalimera-FRONT-MAIN'
               # Xray FRONT заворачивает запросы туннеля к своему домену на
               # сервер nginx, который слушает только 127.0.0.1.
               - >-
@@ -479,8 +479,10 @@
             fail_msg: Профиль с резервом не соответствует проверяемой схеме
 
         # Подписка внутри туннеля: настоящая команда выдаёт ссылку и собирает
-        # файл, названный ключом. В файле - профиль с резервом (резервы запомнены
-        # командой auto выше) и обычный; оба принимает закреплённый Xray-core.
+        # файл, названный ключом. В файле - профиль с переключением (резервы
+        # запомнены командой auto выше), профиль этого каскада и по профилю на
+        # каждый из двух резервных каскадов; все четыре принимает закреплённый
+        # Xray-core.
         - name: Ссылка подписки тестового пользователя
           ansible.builtin.command:
             argv: ["{{ front_vless_user_command_path }}", subscription, initial]
@@ -512,7 +514,7 @@
               - -test
               - -c
               - "{{ front_test_root }}/subscription-profile-{{ item }}.json"
-          loop: [0, 1]
+          loop: [0, 1, 2, 3]
           changed_when: false
           no_log: true
 
@@ -532,9 +534,21 @@
               - (front_test_subscription.stdout | trim) is match('^https://origin\.example\.invalid/[A-Za-z0-9_-]{43}$')
               - >-
                 (front_test_subscription_file.content | b64decode | from_json) | map(attribute='remarks') | list
-                == ['🇫🇲 Kalimera-AUTO initial', '🇫🇲 Kalimera-FRONT-disguiseV3']
+                == ['🇫🇲 Kalimera-FRONT-AUTO', '🇫🇲 Kalimera-FRONT-MAIN', '🇫🇲 Kalimera-FRONT-RESERVE',
+                    '🇫🇲 Kalimera-FRONT-RESERVE-2']
               - (front_test_subscription_file.content | b64decode | from_json)[0].routing.rules[0].outboundTag == 'kalimera-main'
               - (front_test_subscription_file.content | b64decode | from_json)[1].routing.rules[0].outboundTag == 'proxy'
+              - (front_test_subscription_file.content | b64decode | from_json)[2].outbounds[0].tag == 'kalimera-reserve-1'
+              - (front_test_subscription_file.content | b64decode | from_json)[2].routing.rules[0].outboundTag == 'kalimera-main'
+              # Профиль резервного каскада: его выход первый, весь трафик идёт в
+              # него, а адрес подписки - через основной каскад.
+              - (front_test_subscription_file.content | b64decode | from_json)[2].outbounds[0].settings.address == 'edge-reserve.example.invalid'
+              - (front_test_subscription_file.content | b64decode | from_json)[2].outbounds[1].tag == 'kalimera-main'
+              - ((front_test_subscription_file.content | b64decode | from_json)[2].routing.rules | last).outboundTag == 'kalimera-reserve-1'
+              - (front_test_subscription_file.content | b64decode | from_json)[3].outbounds[0].tag == 'kalimera-reserve-2'
+              - (front_test_subscription_file.content | b64decode | from_json)[3].outbounds[0].settings.address == 'edge-reserve2.example.invalid'
+              - ((front_test_subscription_file.content | b64decode | from_json)[3].routing.rules | last).outboundTag == 'kalimera-reserve-2'
+              - (front_test_subscription_file.content | b64decode | from_json)[3].outbounds | map(attribute='tag') | list == ['kalimera-reserve-2', 'kalimera-main', 'direct', 'block']
               - front_test_subscription_modes.results[0].stat.mode == '0750'
               - front_test_subscription_modes.results[1].stat.mode == '0640'
               - "'только запросу, который пришёл через туннель' in front_test_subscription.stderr"
