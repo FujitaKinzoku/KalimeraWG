@@ -1571,6 +1571,8 @@ def build_tree(s: Session) -> Node:
         act("Ход идущего deploy и его итог", "kalimera-deploy --attach", show=entry,
             note="в том числе после обрыва SSH; Ctrl+C - перестать следить"),
         act("Итоговая сводка установки", "kalimera-deploy --summary", show=entry),
+        act("Журнал операций и ревизия конфигурации", "kalimera-deploy --journal", show=entry,
+            note="что и когда применялось к каскаду, чем кончилось"),
         note="экраны состояния и проверки, ничего не меняют",
     )
 
@@ -1809,6 +1811,9 @@ def build_tree(s: Session) -> Node:
             "Выпуск и компоненты каскада (deploy)",
             act("Повторно применить текущий выпуск ко всем серверам", "kalimera-deploy --resume",
                 confirm=DEPLOY_CONFIRM),
+            act("То же без сервера, который не отвечает по SSH", "kalimera-deploy --resume --skip-unreachable",
+                confirm=DEPLOY_CONFIRM,
+                note="пропустить можно только резервный EXIT и FRONT; он получит конфигурацию при следующем запуске"),
             act("Пакеты AmneziaWG на ENTRY и EXIT", "kalimera-deploy --resume --update-amneziawg",
                 confirm=DEPLOY_CONFIRM, note="клиенты не меняются"),
             act("Xray на FRONT", "kalimera-deploy --resume --update-xray", confirm=DEPLOY_CONFIRM, show=has_front,

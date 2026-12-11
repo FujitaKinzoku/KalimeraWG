@@ -1069,6 +1069,47 @@ def open_links_row() -> tuple[str, str, str] | None:
                         "vless-user subscription ИМЯ --close", "WARN")
 
 
+DEPLOY_MARKER = {{ kalimera_deploy_marker_path | default('/run/kalimera-deploy.active') | to_json }}
+DEPLOY_MARKER_SECONDS = 10800
+REVISION_FILE = Path("/etc/kalimera/revision.json")
+REVISION_ATTEMPT_FILE = Path("/etc/kalimera/revision-attempt.json")
+REVISION_ID = re.compile(r"[0-9a-f]{12}")
+
+
+def revision_mark(path: Path) -> dict | None:
+    """Отметка ревизии конфигурации; None - файла нет или он не разобран."""
+    try:
+        record = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(record, dict) or not REVISION_ID.fullmatch(str(record.get("id", ""))):
+        return None
+    return {key: str(record.get(key, ""))[:40] for key in ("id", "version", "time")}
+
+
+def revision_row() -> tuple[str, str, str] | None:
+    """Какая ревизия конфигурации применена на этом сервере.
+
+    Отметку ставит deploy: в начале применения и в конце. Отметка «начато» с
+    другой ревизией значит, что последнее применение до конца не дошло.
+    """
+    applied = revision_mark(REVISION_FILE)
+    attempt = revision_mark(REVISION_ATTEMPT_FILE)
+    # Отметка идущего deploy действует три часа, как у самовосстановления:
+    # забытая (процесс контроллера убит) не скрывает незавершённое применение.
+    try:
+        running = 0 <= time.time() - Path(DEPLOY_MARKER).stat().st_mtime < DEPLOY_MARKER_SECONDS
+    except OSError:
+        running = False
+    if attempt is not None and not running and (applied is None or attempt["id"] != applied["id"]):
+        current = f"действует {applied['id']}" if applied else "прежняя ревизия не записана"
+        return ("Конфигурация", f"применение ревизии {attempt['id']} начато {attempt['time']} и не завершено; "
+                                f"{current}; на ENTRY: kalimera-deploy --resume", "WARN")
+    if applied is None:
+        return None
+    return "Конфигурация", f"ревизия {applied['id']} · версия {applied['version']} · применена {applied['time']}", "INFO"
+
+
 def live_rows(full: bool = False) -> list[tuple[str, str, str]]:
     """Строки о нынешней работе сервера: клиенты на связи, RU-трафик, ресурсы.
 
@@ -1090,6 +1131,11 @@ def live_rows(full: bool = False) -> list[tuple[str, str, str]]:
     resources = resource_row()
     if resources is not None:
         rows.append(resources)
+    # Ревизия конфигурации: на полном экране всегда, при входе - только если
+    # последнее применение не завершено.
+    revision = revision_row()
+    if revision is not None and (full or revision[2] == "WARN"):
+        rows.append(revision)
     return rows
 
 
@@ -1537,12 +1583,15 @@ def command_catalogue() -> list[tuple[str, list[tuple[str, str]]]]:
             ("maintenance", "проверка обновлений и восстановление готовности DKMS", True),
             ("update-all", "обновления ОС и подготовка DKMS", True),
             ("kalimera-deploy --resume", "повторно применить текущий выпуск ко всем серверам", entry),
+            ("kalimera-deploy --resume --skip-unreachable",
+             "то же без резервного EXIT или FRONT, если он не отвечает по SSH; он догонит позже", entry),
             ("kalimera-deploy --attach", "ход идущего deploy и его итог, в том числе после обрыва SSH", entry),
             ("kalimera-deploy --resume --update-amneziawg", "пакеты AmneziaWG на ENTRY и EXIT, клиенты не меняются", entry),
             ("kalimera-deploy --resume --update-xray", "последний стабильный Xray на FRONT с откатом", has_front),
             ("kalimera-deploy --resume --update-sing-box", "версия sing-box этого выпуска на ENTRY и EXIT с откатом", entry),
             ("kalimera-deploy --resume --update-components", "все компоненты и новые профили; клиентов выпустить заново", entry),
             ("kalimera-deploy --summary", "итоговая сводка установки без изменений", entry),
+            ("kalimera-deploy --journal", "журнал операций контроллера и ревизия конфигурации каскада", entry),
             ("kalimera-deploy --terminal-only", "обновить только оформление терминала", entry),
         ]),
         ("ФУНКЦИИ КАСКАДА · kalimera-deploy --resume ФЛАГ", [
