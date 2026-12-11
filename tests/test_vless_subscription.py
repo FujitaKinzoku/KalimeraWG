@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import base64
 import contextlib
 import io
 import json
@@ -40,7 +41,9 @@ ROOT = Path(__file__).parents[1]
 ORIGIN = "origin.example.invalid"
 PHONE, TABLET = direct.USERS
 TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{43}$")
-APPS = {"vk": ["vk.com", "userapi.com", "okcdn.ru"], "yandex": ["yandex.ru", "yandex.net"]}
+# Флаг Микронезии (код FM, front_vless_profile_flag): значок сервера в Happ.
+FLAG = "\U0001F1EB\U0001F1F2"
+APPS ={"vk": ["vk.com", "userapi.com", "okcdn.ru"], "yandex": ["yandex.ru", "yandex.net"]}
 
 
 def settings(**overrides: object) -> dict:
@@ -587,7 +590,9 @@ class ProfileTests(Case):
         self.receive_list()
         token = self.token()
         profiles = self.profiles(token)
-        self.assertEqual([profile["remarks"] for profile in profiles], ["Kalimera-FRONT-disguiseV3"])
+        self.assertEqual([profile["remarks"] for profile in profiles], [f"{FLAG} Kalimera-FRONT-disguiseV3"])
+        # Флаг лежит в файле самим знаком в UTF-8, а не escape-последовательностью.
+        self.assertIn(FLAG.encode("utf-8"), (self.sub / token).read_bytes())
         exported, _err = self.export()
         self.assertEqual(profiles[0], exported)
         # Новый список с ENTRY доходит до файла подписки без команд на FRONT.
@@ -615,7 +620,7 @@ class ProfileTests(Case):
         self.ns["refresh_subscriptions"](self.users, self.settings)
         profiles = self.profiles(token)
         self.assertEqual([profile["remarks"] for profile in profiles],
-                         ["Kalimera-AUTO phone", "Kalimera-FRONT-disguiseV3"])
+                         [f"{FLAG} Kalimera-AUTO phone", f"{FLAG} Kalimera-FRONT-disguiseV3"])
         tags = [outbound.get("tag") for outbound in profiles[0]["outbounds"]]
         self.assertEqual(tags[:2], ["kalimera-main", "kalimera-reserve-1"])
         self.assertEqual(self.direct_names(profiles[0]), self.direct_names(profiles[1]))
@@ -1051,7 +1056,8 @@ class NginxTemplateTests(unittest.TestCase):
                   "front_tunnel_subscription_dir": "/run/kalimera-front-subscription",
                   "front_tunnel_subscription_open_dir": "/run/kalimera-front-subscription-open",
                   "front_tunnel_subscription_gate_port": 8445,
-                  "front_tunnel_subscription_headers": {"profile-title": "Kalimera", "profile-update-interval": "1"}}
+                  "front_tunnel_subscription_headers": {"profile-title": "Kalimera PRO",
+                                                        "profile-update-interval": "1"}}
         with_site = overrides.pop("with_site", True)
         values.update(overrides)
         return site.nginx_config(with_site, **values)
@@ -1114,6 +1120,7 @@ class NginxTemplateTests(unittest.TestCase):
         positions = [lines.index(line) for line in checks]
         self.assertEqual(positions, sorted(positions), "отказы стоят до обращения к привратнику")
         self.assertIn('add_header profile-update-interval "1";', lines)
+        self.assertIn('add_header profile-title "base64:S2FsaW1lcmEgUFJP";', lines)
         self.assertIn('add_header Cache-Control "no-store";', lines)
         # Любой отказ привратника и его сбой - та же страница 404, что у сайта; и
         # сама страница 404 сайта названа здесь же: error_page блока заменяет
@@ -1151,7 +1158,7 @@ class NginxTemplateTests(unittest.TestCase):
         location = inner[inner.index('location ~ "^/[A-Za-z0-9_-]{43}$"'):]
         location = location[:location.index("}\n") + 1]
         self.assertIn("default_type application/json;", location)
-        self.assertIn('add_header profile-title "Kalimera";', location)
+        self.assertIn('add_header profile-title "base64:S2FsaW1lcmEgUFJP";', location)
         self.assertIn('add_header profile-update-interval "1";', location)
         self.assertIn('add_header Cache-Control "no-store";', location)
         # Неверный ключ и любой другой адрес получают ответ открытого сайта.
@@ -1159,12 +1166,64 @@ class NginxTemplateTests(unittest.TestCase):
         self.assertEqual(inner.count("proxy_pass https://127.0.0.1:443;"), 2)
         self.assertNotIn("autoindex on", inner)
 
+    def test_the_title_is_sent_as_base64_and_other_headers_as_is(self) -> None:
+        # Happ принимает название и текстом, и в base64. Название из одних букв и
+        # цифр длиной, кратной четырём, само выглядит как base64: «Kalimera»
+        # приложение раскодировало в шесть байт, которые не являются текстом
+        # UTF-8, и показывало вместо названия адрес ссылки. Поэтому название
+        # уходит с пометкой base64 при любом значении, в обоих серверах.
+        garbage = base64.b64decode("Kalimera", validate=True)
+        with self.assertRaises(UnicodeDecodeError):
+            garbage.decode("utf-8")
+        for title in ("Kalimera", "Kalimera PRO", "VPN2"):
+            with self.subTest(title=title):
+                text = self.render(front_tunnel_subscription_headers={"Profile-Title": title,
+                                                                      "profile-update-interval": "12"})
+                sent = re.findall(r'add_header Profile-Title "([^"]*)";', text)
+                self.assertEqual(len(sent), 2)
+                for value in sent:
+                    self.assertTrue(value.startswith("base64:"))
+                    self.assertEqual(base64.b64decode(value[len("base64:"):], validate=True).decode("utf-8"), title)
+                self.assertEqual(text.count('add_header profile-update-interval "12";'), 2)
+        # Пустое название заголовка не даёт: nginx пустой заголовок не отправляет.
+        empty = self.render(front_tunnel_subscription_headers={"profile-title": ""})
+        self.assertEqual(empty.count('add_header profile-title "";'), 2)
+        self.assertNotIn("base64:", empty)
+        # Определение значения заголовка строк в конфигурации не оставляет.
+        self.assertNotIn("macro", self.render())
+        self.assertNotIn("\n\n\n", self.render())
+
     def test_without_the_feature_the_configuration_is_unchanged(self) -> None:
         self.assertEqual(self.render(front_tunnel_subscription_active=False), site.nginx_config(True))
         self.assertEqual(site.nginx_config(False, front_tunnel_subscription_active=False), site.nginx_config(False))
         for text in (site.nginx_config(True), site.nginx_config(False)):
             for needle in ("auth_request", "kalimera_subscription", "subscription-open", "8445", "relayed"):
                 self.assertNotIn(needle, text)
+
+
+class ProfileFlagTests(unittest.TestCase):
+    """Значок сервера в Happ - флаг страны в начале имени профиля."""
+
+    def name(self, code: object) -> str:
+        rendered = uplink.render(uplink.MANAGER_TEMPLATE, uplink.context(front_vless_profile_flag=code))
+        namespace: dict = {"__name__": "vless_user_flag_under_test"}
+        exec(compile(rendered, "vless-user", "exec"), namespace)
+        return namespace["profile_name"]("Kalimera")
+
+    def test_flag_is_built_from_the_country_code(self) -> None:
+        self.assertEqual(uplink.load_defaults()["front_vless_profile_flag"], "FM")
+        self.assertEqual(self.name("FM"), f"{FLAG} Kalimera")
+        self.assertEqual(self.name("SE"), "\U0001F1F8\U0001F1EA Kalimera")
+
+    def test_without_a_valid_code_the_name_is_as_before(self) -> None:
+        # Пустой код - без флага (значок-глобус). Код иного вида, в том числе
+        # «NO» без кавычек (YAML читает его как false) и сам эмодзи, флага не
+        # даёт; роль такое значение отклоняет ещё до установки.
+        for code in ("", "fm", "FMX", "F", "F1", False, FLAG):
+            with self.subTest(code=code):
+                self.assertEqual(self.name(code), "Kalimera")
+        tasks = (ROOT / "roles/front/tasks/main.yml").read_text(encoding="utf-8")
+        self.assertIn("(front_vless_profile_flag | string) is match('^([A-Z]{2})?$')", tasks)
 
 
 class RoleTests(unittest.TestCase):
@@ -1354,7 +1413,7 @@ class RoleTests(unittest.TestCase):
 
     def test_gateway_names_the_new_commands(self) -> None:
         gateway = (ROOT / "roles/security/templates/kalimera-admin-command.sh.j2").read_text(encoding="utf-8")
-        self.assertIn("Разрешено: vless-user list, create, export, auto, subscription, direct, delete", gateway)
+        self.assertIn("Разрешено: vless-user list, create, export, auto, subscription, direct, route, delete", gateway)
 
 
 class ParserTests(unittest.TestCase):

@@ -26,6 +26,7 @@ managed_files() {
 /usr/local/sbin/awg-health
 /usr/local/sbin/kalimera-test
 /usr/local/sbin/kalimera-report
+{{ cascade_check_remote_path | default('/usr/local/libexec/kalimera-remote') }}
 /usr/local/sbin/server-audit
 /usr/local/sbin/awg-managed-integrity
 /usr/local/sbin/awg-kernel-guard

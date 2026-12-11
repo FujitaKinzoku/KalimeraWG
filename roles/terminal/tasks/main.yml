@@ -297,6 +297,19 @@
     validate: /usr/bin/python3 -I -m py_compile %s
   when: terminal_enabled | bool
 
+# Меню действий: его открывает команда kalimera в терминале. Программа работает
+# от имени администратора и каждое действие запускает через шлюз, как оболочка;
+# роль сервера и включённые функции она берёт у kalimera-status --menu-data.
+- name: Установка меню действий KalimeraWG
+  ansible.builtin.copy:
+    src: kalimera-menu.py
+    dest: /usr/local/sbin/kalimera-menu
+    owner: root
+    group: root
+    mode: "0755"
+    validate: /usr/bin/python3 -I -m py_compile %s
+  when: terminal_enabled | bool
+
 - name: Установка полной проверки с учётом роли сервера
   ansible.builtin.template:
     src: kalimera-test.sh.j2

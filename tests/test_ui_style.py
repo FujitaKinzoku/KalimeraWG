@@ -33,6 +33,7 @@ BLOCK_FILES = (
     "roles/sing_box/files/kalimera-proxy-stats.py",
     "roles/entry_soax_auto/files/kalimera-soax-auto.py",
     "roles/operations/templates/client-direct.py.j2",
+    "roles/terminal/files/kalimera-menu.py",
 )
 START, END = "# >>> kalimera-ui", "# <<< kalimera-ui"
 Ui = deploy_progress.KalimeraUi

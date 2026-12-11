@@ -13,6 +13,24 @@ cascade_check_known_hosts_path: /etc/kalimera/cascade-check/known_hosts
 # же путь задаёт awg_client_direct_key_path роли operations.
 cascade_check_client_direct_key_path: /etc/kalimera/cascade-check/client-direct_ed25519
 cascade_check_client_direct_command: /usr/local/sbin/vless-user client-direct-receive
+# Команды FRONT и EXIT с ENTRY (kalimera-on, vless-user, exit-warp на ENTRY и
+# меню kalimera). Ещё два ключа ENTRY для того же пользователя отчёта, у каждого
+# одна команда: kalimera-remote serve view (состояние и списки) и serve admin
+# (изменения, профили и ссылки). Ключ просмотра лежит рядом с ключом отчёта.
+# Ключ изменений - в каталоге защищённого хранилища ENTRY (/etc/awg): на диске
+# его нет, а шлюз ENTRY берёт его только после пароля sudo. false убирает ключи
+# и права с FRONT и EXIT при следующем deploy.
+cascade_check_remote_enabled: true
+cascade_check_remote_path: /usr/local/libexec/kalimera-remote
+cascade_check_remote_view_key_path: /etc/kalimera/cascade-check/remote-view_ed25519
+cascade_check_remote_admin_key_dir: /etc/awg/remote-control
+cascade_check_remote_admin_key_path: /etc/awg/remote-control/id_ed25519
+cascade_check_remote_ready_dir: /etc/kalimera/cascade-check/remote
+# Имя этого сервера для ENTRY: front, exit (основной EXIT) или exit2 (резервный).
+cascade_check_remote_target: >-
+  {{ 'front' if awg_node_role == 'front'
+     else ('exit2' if ((groups['exit'] | default([])) | length > 1
+                       and inventory_hostname == groups['exit'][1]) else 'exit') }}
 cascade_check_user: "{{ security_cascade_report_user }}"
 cascade_check_home: /var/lib/kalimera-report
 cascade_check_ssh_port: "{{ ssh_listen_port | default(ansible_port | default(22)) }}"

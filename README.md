@@ -425,7 +425,7 @@ cd /root/KalimeraWG && ./deploy --resume
 vpn-user list              # клиенты и порты профилей
 vpn-user export ИМЯ        # конфиг клиента
 vpn-user phone mobile      # новый клиент с профилем mobile/AWG3+
-vless-user export initial  # на FRONT: первый VLESS-профиль
+vless-user export initial  # первый VLESS-профиль; на ENTRY команда выполняется на FRONT
 ```
 
 ### 4. Проверьте
@@ -459,9 +459,18 @@ cascade-check
 без `sudo` и без пароля; пароль sudo спросят только команды, которые раскрывают
 секреты или передают учётную запись новому серверу. При входе каждый сервер
 показывает короткий экран состояния: серверы каскада, пути и итог
-самодиагностики; полный экран - `kalimera`. Установщик после установки
-вызывается на ENTRY командой `kalimera-deploy`: это тот же `./deploy`,
-запущенный через `sudo`. Полная справка: `kalimera-help`.
+самодиагностики; полный экран - `kalimera-status`.
+
+Команды помнить не нужно: `kalimera` открывает меню действий. Задача выбирается
+из списка (устройства, сайты и маршруты, выход в интернет, обновления, функции
+каскада), параметры меню спрашивает само и показывает команду, которую
+выполняет. Весь каскад управляется с ENTRY: команды FRONT и EXIT (`vless-user`,
+`exit-warp`, `kalimera-on front|exit КОМАНДА`) вводятся там же и выполняются на
+нужном сервере - просмотр без пароля, изменения и выдача профилей с паролем
+sudo. Подробно: [docs/terminal.md](docs/terminal.md).
+
+Установщик после установки вызывается на ENTRY командой `kalimera-deploy`: это
+тот же `./deploy`, запущенный через `sudo`. Полная справка: `kalimera-help`.
 
 <p align="center">
   <picture>
@@ -512,7 +521,7 @@ proxy-address add 203.0.113.0/24   # адрес или сеть через ро�
 | Сайты мимо WARP (на ENTRY) | `warp-bypass add ДОМЕН`: EXIT выпускает сайт со своего адреса, мимо Cloudflare WARP, см. [docs/exit-warp.md](docs/exit-warp.md) |
 | Российский прокси | `ru-proxy`, `ru-proxy-set`, `ru-direct-ports`; только выбранные адреса через прокси: `proxy-domain add`, `proxy-address add`; трекеры и проверки адреса одной командой: `proxy-trackers apply`, см. [docs/interactive-deploy.md](docs/interactive-deploy.md#трекеры-и-проверки-адреса-proxy-trackers); трафик через прокси по доменам: `ru-proxy traffic`, см. [docs/proxy-traffic.md](docs/proxy-traffic.md); сайты, которым SOAX отказывает по своим правилам, сами идут напрямую с ENTRY: `ru-proxy refused`, проверка без изменений: `proxy-trackers check`, см. [docs/proxy-refusals.md](docs/proxy-refusals.md) |
 | Автонастройка SOAX | `kalimera-deploy --resume --enable-soax-auto`: постоянная сессия SOAX с городом и оператором и запасными уровнями; `soax-auto status`, `soax-auto locations`; баланс аккаунта и на сколько хватит: `soax-auto balance`, о низком остатке - сообщение в Telegram; отдельный пакет SOAX для каждого каскада - тот же запуск с ключом администратора, см. [docs/soax-auto.md](docs/soax-auto.md) и [docs/soax-package.md](docs/soax-package.md) |
-| Включение функций | флаги устойчивости - в таблице раздела «Возможности»; кроме них `kalimera-deploy --resume --enable-ru-proxy`, `--enable-telegram`, `--enable-front-site`. Выключение: те же имена с `--disable-`. `--enable-standby-exit` спросит пароль sudo. Несколько флагов можно указать в одном запуске: `kalimera-deploy --resume --enable-exit-warp --enable-reverse-probe`; что включено и что можно включить, показывает раздел «КОМПОНЕНТЫ» на экране `kalimera` |
+| Включение функций | флаги устойчивости - в таблице раздела «Возможности»; кроме них `kalimera-deploy --resume --enable-ru-proxy`, `--enable-telegram`, `--enable-front-site`. Выключение: те же имена с `--disable-`. `--enable-standby-exit` спросит пароль sudo. Несколько флагов можно указать в одном запуске: `kalimera-deploy --resume --enable-exit-warp --enable-reverse-probe`; что включено и что можно включить, показывает раздел «КОМПОНЕНТЫ» на экране `kalimera-status` и раздел «Функции каскада» меню `kalimera` |
 | Пути до EXIT (на ENTRY) | `exit-path use standby`, `exit-path use primary`, `exit-path auto`, `exit-path speed`; поменять серверы ролями без выключения автоматики: `exit-path prefer standby`, обратно `exit-path prefer primary`; запасной транспорт: `exit-path transport-drill`, `exit-path retest` |
 | Замена основного EXIT | `kalimera-deploy --resume --replace-exit` (спросит пароль sudo) |
 | Замена FRONT | `kalimera-deploy --resume --replace-front` (спросит пароль sudo), затем `--commit-front-replacement` |
