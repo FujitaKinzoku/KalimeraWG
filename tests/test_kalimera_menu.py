@@ -76,11 +76,13 @@ class FakeRunner:
         self.cascade: dict | None = None
         self.cascade_requests = 0
 
-    def run(self, line: list, capture: bool = False, data: bytes | None = None) -> tuple:
+    def run(self, line: list, capture: bool = False, data: bytes | None = None, timeout: float | None = None) -> tuple:
         if self.command(line) == ["kalimera-status", "--cascade", "--json"]:
             self.cascade_requests += 1
             if self.cascade is None:
                 return 2, "", "Использование: kalimera-status"
+            if isinstance(self.cascade, tuple):
+                return self.cascade
             return 0, json.dumps(self.cascade, ensure_ascii=False), ""
         self.lines.append(list(line))
         self.data.append(data)
