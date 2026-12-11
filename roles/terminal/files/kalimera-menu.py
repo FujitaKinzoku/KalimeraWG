@@ -20,6 +20,7 @@ import re
 import subprocess
 import sys
 import textwrap
+import time
 from dataclasses import dataclass, field
 
 # >>> kalimera-ui: общий блок оформления вывода программ KalimeraWG.
@@ -314,6 +315,8 @@ class Node:
     text: str = ""
     preview: str = ""
     everywhere: bool = False
+    # Сервер действия задан разделом (раздел «Серверы каскада»): выбор не спрашивается.
+    at: str = ""
 
     def shown_command(self) -> str:
         """Команда пункта так, как её пишут в справочнике: для поиска и для подсказки."""
@@ -339,11 +342,11 @@ def section(title: str, *children: object, note: str = "") -> Node | None:
 
 
 def act(title: str, command: object, note: str = "", where: str = "local", ask: tuple = (), confirm: str = "",
-        show: bool = True, preview: str = "", everywhere: bool = False) -> Node | None:
+        show: bool = True, preview: str = "", everywhere: bool = False, at: str = "") -> Node | None:
     if not show:
         return None
     return Node(title, note, command=command, where=where, ask=tuple(ask), confirm=confirm, preview=preview,
-                everywhere=everywhere)
+                everywhere=everywhere, at=at)
 
 
 def scenario(title: str, function: object, note: str = "", show: bool = True, preview: str = "") -> Node | None:
@@ -607,8 +610,23 @@ class Menu:
         self.finished = False
         # Выдаёт ли FRONT ссылки подписки: известно после первого списка устройств VLESS.
         self.subscription = True
+        # Карта каскада для первого экрана: запрашивается заново после действия
+        # и не чаще раза в CASCADE_SECONDS.
+        self.cascade: dict | None = None
+        self.cascade_time: float | None = None
 
     # Ввод и вывод.
+
+    def tree(self, fresh: bool = False) -> Node:
+        """Дерево меню с нынешней картой каскада."""
+        now = time.monotonic()
+        # Неудачный запрос (сервер ещё без карты) тоже запоминается: меню не
+        # повторяет его при каждой перерисовке.
+        if fresh or self.cascade_time is None or now - self.cascade_time > CASCADE_SECONDS:
+            self.cascade = load_cascade(self.session)
+            self.cascade_time = now
+        self.session.cascade = self.cascade
+        return build_tree(self.session)
 
     def out(self, *lines: str) -> None:
         self.ui.out(list(lines))
@@ -788,6 +806,8 @@ class Menu:
             fresh = self.reload()
             if fresh:
                 self.session = Session(fresh, session.runner)
+        # После действия карта каскада запрашивается заново: состояние могло измениться.
+        self.cascade_time = None
         if pause:
             self.pause()
         return code
@@ -795,6 +815,8 @@ class Menu:
     def place(self, node: Node) -> list | None:
         """На каких серверах выполнить действие: список кодов; None - отказ."""
         session = self.session
+        if node.at:
+            return [node.at]
         if node.where in ("local", "front"):
             return [node.where]
         options = session.exits() if node.where == "exit" else session.servers()
@@ -843,12 +865,14 @@ class Menu:
         """Показать раздел и выполнять выбранное, пока не выбран выход."""
         while not self.finished:
             # Раздел собирается заново: после действия состав меню мог измениться.
-            current = self.find(path) if path else build_tree(self.session)
+            current = self.find(path) if path else self.tree()
             if current is None or not current.children:
                 return
             release = self.session.config.get("release", "")
             self.out("", *self.ui.header("меню" + "".join(f" › {title}" for title in path),
                                          self.session.role.upper() + (f" · v{release}" if release else "")))
+            if not path and self.cascade is not None:
+                self.out(*cascade_brief(self.ui, self.cascade))
             self.out("")
             for index, child in enumerate(current.children, 1):
                 mark = " ›" if child.children else ""
@@ -882,7 +906,7 @@ class Menu:
                 self.perform(child)
 
     def find(self, path: tuple) -> Node | None:
-        node = build_tree(self.session)
+        node = self.tree()
         for title in path:
             node = next((child for child in node.children if child.title == title), None)
             if node is None:
@@ -895,7 +919,7 @@ class Menu:
             return
         # Действия с устройством в общем дереве не стоят: у них есть имя устройства.
         # В поиске они показаны с именем «ИМЯ», устройство меню спросит после выбора.
-        candidates = [(path, node, "") for path, node in walk(build_tree(self.session))]
+        candidates = [(path, node, "") for path, node in walk(self.tree())]
         if self.session.vless:
             candidates += [(path, node, "vless") for path, node in
                            walk(vless_device_menu("ИМЯ", self.session), ("Устройства", "устройство VLESS"))]
@@ -1920,8 +1944,167 @@ def build_tree(s: Session) -> Node:
         + "Поиск: введите слово или /слово, например /подписка, /warp, /домен.")
 
     return Node("меню", children=[item for item in (
-        state, devices, sites, internet, dns, updates, features, front_menu, security, reference,
+        cascade_section(s), state, devices, sites, internet, dns, updates, features, front_menu, security, reference,
     ) if item is not None])
+
+
+# --- Карта каскада ---
+#
+# Первый экран меню показывает всю цепочку: путь трафика, серверы с их связью,
+# трафиком и ревизией, число проблем. Сведения даёт kalimera-status --cascade
+# --json; раздел «Серверы каскада» ведёт к каждому серверу и его действиям.
+CASCADE_SECONDS = 60
+CASCADE_PLACES = {"entry": "local", "front": "front", "exit": "exit", "exit2": "exit2"}
+
+
+def load_cascade(session: Session) -> dict | None:
+    """Карта каскада от kalimera-status; None - сервер её ещё не умеет или не ответил."""
+    line, _password = session.command_line(["kalimera-status", "--cascade", "--json"], "local")
+    code, out, _err = session.runner.run(line, capture=True)
+    if code != 0:
+        return None
+    try:
+        document = json.loads(out)
+    except ValueError:
+        return None
+    if not isinstance(document, dict) or document.get("schema") != 1 or not isinstance(document.get("nodes"), list):
+        return None
+    return document
+
+
+def node_place(session: Session, node: dict) -> str:
+    """Код сервера для запуска команд: этот сервер или адрес канала с ENTRY."""
+    return "local" if node.get("local") else CASCADE_PLACES.get(str(node.get("id")), "local")
+
+
+def node_summary(node: dict) -> tuple[str, str]:
+    """Одна строка о сервере для списка и её состояние."""
+    management = node.get("management", {})
+    traffic = node.get("traffic", {})
+    revision = node.get("revision", {})
+    parts = []
+    level = "OK"
+    if management.get("state") == "down":
+        parts.append("НЕ ОТВЕЧАЕТ по SSH")
+        level = "FAIL"
+    elif management.get("state") == "up":
+        parts.append(f"отвечает {management.get('ms', '?')} мс")
+    elif management.get("state") == "local":
+        parts.append("этот сервер")
+    text = str(traffic.get("text", ""))
+    if text and not (management.get("state") == "local" and text.startswith("этот сервер")):
+        parts.append("трафик: " + text)
+    if traffic.get("level") == "FAIL":
+        level = "FAIL"
+    elif traffic.get("level") == "WARN" and level == "OK":
+        level = "WARN"
+    if revision.get("applied"):
+        parts.append("ревизия " + str(revision["applied"])[:12] + (" (отстаёт)" if revision.get("aligned") is False else ""))
+    else:
+        parts.append("ревизия неизвестна")
+    if revision.get("aligned") is False and level == "OK":
+        level = "WARN"
+    problems = int(node.get("problems") or 0)
+    if problems and level == "OK":
+        level = "WARN"
+    if problems:
+        parts.append(f"замечаний: {problems}")
+    return " · ".join(parts), level
+
+
+def cascade_brief(ui: KalimeraUi, document: dict) -> list:
+    """Сводка каскада для первого экрана меню."""
+    lines = ui.section("КАСКАД", "связь проверена " + str(document.get("generated", ""))[11:])
+    path = document.get("path", {})
+    rows = [("Путь трафика", " → ".join(str(step) for step in path.get("foreign", [])), "")]
+    for node in document["nodes"]:
+        text, level = node_summary(node)
+        rows.append((str(node.get("title", "")), text, level))
+    controller = document.get("controller", {})
+    if controller.get("available") is False:
+        rows.append(("Управление", "контроллер НЕДОСТУПЕН: нет " + ", ".join(controller.get("missing", []))
+                     + ". Трафик от него не зависит; изменения применить нельзя", "FAIL"))
+    elif controller.get("deploying"):
+        rows.append(("Управление", "идёт deploy: kalimera-deploy --attach", "INFO"))
+    full = document.get("full_check", {})
+    problems = document.get("problems", [])
+    tail = f"проблем: {len(problems)}" if problems else "проблем нет"
+    if document.get("role") == "entry":
+        if full.get("time"):
+            minutes = int((full.get("age_seconds") or 0) // 60)
+            tail += f" · отчёты серверов: {minutes} мин назад" + (" (устарели)" if full.get("stale") else "")
+        else:
+            tail += " · отчётов серверов ещё нет: «Серверы каскада» → полная проверка"
+    else:
+        tail += " · полная карта и управление каскадом - на ENTRY"
+    rows.append(("Итог", tail, "WARN" if problems else "OK"))
+    return lines + ui.rows(rows)
+
+
+def server_problems_text(document: dict, node: dict) -> str:
+    found = [problem for problem in document.get("problems", []) if problem.get("node") == node.get("id")]
+    if not found:
+        return "Замечаний к этому серверу нет."
+    lines = []
+    for problem in found:
+        line = f"{problem.get('level', '')}: {problem.get('what', '')}"
+        if problem.get("detail"):
+            line += f" - {problem['detail']}"
+        if problem.get("seen"):
+            line += f" (замечено {problem['seen']})"
+        lines.append(line)
+        if problem.get("advice"):
+            lines.append(f"   что сделать: {problem['advice']}")
+    return "\n".join(lines)
+
+
+def server_node(s: Session, document: dict, node: dict) -> Node | None:
+    """Раздел одного сервера: его состояние и действия, которые на нём поддерживаются."""
+    place = node_place(s, node)
+    if not s.entry and not node.get("local"):
+        return None
+    summary, _level = node_summary(node)
+    is_exit = str(node.get("id", "")).startswith("exit")
+    warp = s.flag("exit_warp")
+    children = [
+        info("Замечания к серверу", server_problems_text(document, node),
+             note=f"замечаний: {int(node.get('problems') or 0)}"),
+        act("Сводный экран сервера", "kalimera-status", at=place, note="серверы, пути, защита, итог самодиагностики"),
+        act("Строгая проверка туннелей, маршрутов, DNS и UFW", "awg-health --strict", at=place),
+        act("Службы, диск, systemd и целостность файлов", "server-audit", at=place),
+        act("Полная проверка сервера", "kalimera-test", at=place),
+        act("Самовосстановление: что исправлено и что нет", "self-heal status", at=place),
+        act("Проверить и исправить сейчас", "self-heal run", at=place,
+            note="запускает проверки и возвращает службы и правила"),
+        act("Обновления: что доступно", "kalimera-updates", at=place),
+        act("Выход через WARP: состояние", "exit-warp status", at=place, show=is_exit and warp),
+        act("Пользователи VLESS", "vless-user list", at=place, show=node.get("id") == "front"),
+        act("Увести трафик с этого EXIT перед работами",
+            "exit-path use " + ("primary" if node.get("id") == "exit2" else "standby"),
+            show=s.entry and s.standby and is_exit,
+            confirm="Зарубежный трафик перейдёт на другой EXIT; открытые соединения разорвутся, внешний адрес сменится. "
+                    "Продолжить?",
+            note="путь закрепляется до команды «вернуть автоматический выбор»"),
+        act("Вернуть автоматический выбор пути", "exit-path auto", show=s.entry and s.standby and is_exit),
+    ]
+    return Node(str(node.get("title", "")), summary, children=[child for child in children if child is not None])
+
+
+def cascade_section(s: Session) -> Node | None:
+    """Раздел «Серверы каскада»: карта, полная проверка и переход к серверу."""
+    document = getattr(s, "cascade", None)
+    if not isinstance(document, dict):
+        return None
+    servers = [server_node(s, document, node) for node in document["nodes"] if isinstance(node, dict)]
+    return section(
+        "Серверы каскада",
+        act("Карта каскада подробно", "kalimera-status --cascade",
+            note="путь трафика, серверы, управление, проблемы с названием сервера"),
+        act("Полная проверка каскада и обновление карты", "kalimera-status --cascade --refresh", show=s.entry,
+            note="опрашивает каждый сервер: ревизии и замечания; до двух минут"),
+        *servers,
+        note="состояние всей цепочки и действия на каждом сервере",
+    )
 
 
 def main() -> int:
@@ -1943,7 +2126,7 @@ def main() -> int:
         return 1
     menu = Menu(Session(data, runner), reload=lambda: load_data(runner))
     try:
-        menu.open(build_tree(menu.session))
+        menu.open(menu.tree())
     except KeyboardInterrupt:
         print("")
     return 0

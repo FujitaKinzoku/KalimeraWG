@@ -71,8 +71,17 @@ class FakeRunner:
         self.outputs: dict = {}
         self.is_root = root
         self.remote = remote.program("front")
+        # Карта каскада (kalimera-status --cascade --json): None - сервер её ещё
+        # не умеет. Служебный запрос карты в список запусков не входит.
+        self.cascade: dict | None = None
+        self.cascade_requests = 0
 
     def run(self, line: list, capture: bool = False, data: bytes | None = None) -> tuple:
+        if self.command(line) == ["kalimera-status", "--cascade", "--json"]:
+            self.cascade_requests += 1
+            if self.cascade is None:
+                return 2, "", "Использование: kalimera-status"
+            return 0, json.dumps(self.cascade, ensure_ascii=False), ""
         self.lines.append(list(line))
         self.data.append(data)
         return self.outputs.get(tuple(self.command(line)), (0, "", ""))

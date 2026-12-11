@@ -17,10 +17,12 @@ import os
 import re
 import shlex
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
 import textwrap
+import threading
 import time
 from pathlib import Path
 
@@ -73,6 +75,7 @@ CONFIG = {
     "exit_position": {{ ('standby' if ((awg_node_role | default('')) == 'exit' and (groups | default({})).get('exit', []) | length > 1 and inventory_hostname | default('') != (groups | default({})).get('exit', [''])[0]) else 'primary') | to_json }},
     "standby_exit_host": {{ terminal_summary_standby_exit_host | default('') | to_json }},
     "standby_exit_interface": {{ terminal_summary_standby_exit_interface | default('awg4') | to_json }},
+    "standby_exit_ssh_port": {{ terminal_summary_standby_exit_ssh_port | default(22) | int | to_json }},
     "fallback_transport": {{ 'True' if (transit_tls_enabled | default(false) | bool) else 'False' }},
     "telegram": {{ 'True' if (awg_telegram_monitor_enabled | default(false) | bool) else 'False' }},
     "front_site": {{ 'True' if (terminal_summary_front_site | default(false) | bool) else 'False' }},
@@ -1465,6 +1468,8 @@ def command_catalogue() -> list[tuple[str, list[tuple[str, str]]]]:
             ("kalimera", "меню действий: задача выбирается из списка, параметры меню спрашивает само"
                          + ("; FRONT и EXIT управляются отсюда же" if entry else ""), True),
             ("kalimera-status", "сводный экран: серверы, пути, защита и итог самодиагностики", True),
+            ("kalimera-status --cascade", "карта каскада: путь трафика, серверы, управление, проблемы по серверам", True),
+            ("kalimera-status --cascade --refresh", "то же после полной проверки всех серверов", entry),
             ("kalimera-status --login", "короткий экран, который показывается при входе", True),
             ("kalimera-help", "этот справочник команд сервера", True),
             ("kalimera-test", "полная проверка с учётом роли текущего сервера", True),
@@ -1675,6 +1680,446 @@ def menu_data() -> dict:
         "config": {key: CONFIG[key] for key in MENU_KEYS},
         "catalogue": [[title, [[command, text] for command, text in rows]] for title, rows in command_catalogue()],
     }
+
+
+# --- Карта каскада ---
+#
+# Один экран о всей цепочке: состав каскада и связи, путь трафика сейчас,
+# доступность каждого сервера со временем проверки, ожидаемая и применённая
+# ревизии, проблемы с названием сервера. Его показывает меню kalimera, а
+# kalimera-status --cascade --json отдаёт те же данные программам.
+#
+# У сервера два независимых состояния, и карта их не смешивает:
+#   управление - отвечает ли сервер на SSH и на запрос отчёта с ENTRY;
+#   трафик     - идёт ли через него трафик (туннель, приём от FRONT).
+# Трафик не зависит от управления: сервер, до которого не достучаться по SSH,
+# может исправно нести трафик, и наоборот. Не зависит он и от контроллера
+# (каталог проекта, inventory, Vault): без него нельзя применить изменения, а
+# каскад работает как работал.
+#
+# Быстрые сведения (связь по SSH, путь трафика, своя ревизия) собираются при
+# каждом показе. Отчёты серверов (ревизии, замечания) - из последней полной
+# проверки cascade-check: она идёт дольше и открывает отдыхающий туннель, поэтому
+# сама по расписанию не запускается; её время стоит на экране.
+CASCADE_CACHE = Path({{ terminal_cascade_cache_path | default('/run/kalimera-cascade/last.json') | to_json }})
+CASCADE_CHECK = "/usr/local/sbin/cascade-check"
+CASCADE_PROBE_SECONDS = 2.5
+CASCADE_CHECK_SECONDS = 420
+CASCADE_STALE_SECONDS = 1800
+CASCADE_SEGMENTS = {"entry": "ENTRY", "exit": "EXIT", "exit2": "EXIT2", "front": "FRONT"}
+CONTROLLER_STATE = Path({{ terminal_controller_state_dir | default('/root/.local/share/awg-iac/production') | to_json }})
+CONTROLLER_VAULT_PASSWORD = Path({{ terminal_controller_vault_password | default('/root/.config/awg-iac/production-vault.pass') | to_json }})
+
+
+def utc_clock(moment: float | None = None) -> str:
+    return time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(time.time() if moment is None else moment))
+
+
+def cascade_nodes() -> list[dict]:
+    """Серверы каскада по inventory, в порядке прохождения трафика."""
+    standby = bool(CONFIG["cascade_standby_exit"] and CONFIG["standby_exit_host"])
+    nodes = []
+    if CONFIG["front_present"]:
+        nodes.append({"id": "front", "title": "FRONT", "host": CONFIG["front_host"], "port": CONFIG["front_ssh_port"]})
+    nodes.append({"id": "entry", "title": "ENTRY", "host": CONFIG["entry_host"], "port": CONFIG["entry_ssh_port"]})
+    nodes.append({"id": "exit", "title": "EXIT основной" if standby else "EXIT", "host": CONFIG["exit_host"],
+                  "port": CONFIG["exit_ssh_port"]})
+    if standby:
+        nodes.append({"id": "exit2", "title": "EXIT резервный", "host": CONFIG["standby_exit_host"],
+                      "port": CONFIG["standby_exit_ssh_port"]})
+    local = "exit2" if (ROLE == "exit" and CONFIG["exit_position"] == "standby") else ROLE
+    for node in nodes:
+        node["local"] = node["id"] == local
+        node["segment"] = CASCADE_SEGMENTS[node["id"]]
+    return nodes
+
+
+def tcp_probe(host: str, port: int, timeout: float = CASCADE_PROBE_SECONDS) -> dict:
+    """Отвечает ли порт: соединение без входа, как в cascade-check."""
+    started = time.monotonic()
+    try:
+        with socket.create_connection((host, int(port)), timeout=timeout):
+            pass
+    except socket.timeout:
+        return {"state": "down", "reason": f"нет ответа за {timeout:g} с", "checked": utc_clock()}
+    except (OSError, ValueError) as error:
+        reason = error.strerror if isinstance(error, OSError) and error.strerror else type(error).__name__
+        return {"state": "down", "reason": str(reason), "checked": utc_clock()}
+    return {"state": "up", "ms": int((time.monotonic() - started) * 1000), "checked": utc_clock()}
+
+
+def cascade_probes(nodes: list[dict]) -> dict:
+    """Связь с серверами по SSH, всеми сразу. Только с ENTRY: остальные серверы
+    по SSH друг к другу не ходят, и лишние соединения считал бы Fail2Ban."""
+    if ROLE != "entry":
+        return {}
+    targets = [node for node in nodes if not node["local"] and node["host"]]
+    results: dict = {}
+
+    def probe(node: dict) -> None:
+        results[node["id"]] = tcp_probe(node["host"], node["port"])
+
+    threads = [threading.Thread(target=probe, args=(node,), daemon=True) for node in targets]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(CASCADE_PROBE_SECONDS + 2)
+    for node in targets:
+        results.setdefault(node["id"], {"state": "down", "reason": "проверка не завершилась", "checked": utc_clock()})
+    return results
+
+
+def cascade_cache() -> dict | None:
+    """Строки последней полной проверки каскада; None - её ещё не было."""
+    try:
+        cache = json.loads(CASCADE_CACHE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(cache, dict) or not isinstance(cache.get("rows"), list) or not isinstance(cache.get("time"), (int, float)):
+        return None
+    rows = [row for row in cache["rows"] if isinstance(row, list) and len(row) == 6 and all(isinstance(cell, str) for cell in row)]
+    return {"time": float(cache["time"]), "code": cache.get("code"), "rows": rows}
+
+
+def cascade_refresh() -> tuple[dict | None, str]:
+    """Выполнить полную проверку каскада и запомнить её строки. (кэш, причина отказа)."""
+    if ROLE != "entry":
+        return None, "полная проверка каскада выполняется на ENTRY"
+    if os.geteuid() != 0:
+        return None, "полная проверка требует прав: запустите через kalimera или kalimera-status"
+    result = run([CASCADE_CHECK, "--tsv"], timeout=CASCADE_CHECK_SECONDS)
+    if result is None:
+        return None, "cascade-check не ответил за отведённое время или не установлен"
+    rows = [line.split("\t") for line in result.stdout.splitlines()]
+    rows = [row for row in rows if len(row) == 6 and row[1] in ("OK", "WARN", "FAIL")]
+    if not rows:
+        return None, f"cascade-check не дал строк отчёта (код {result.returncode})"
+    cache = {"schema": 1, "time": time.time(), "code": result.returncode, "rows": rows}
+    try:
+        CASCADE_CACHE.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        temporary = CASCADE_CACHE.with_name(f".{CASCADE_CACHE.name}.{os.getpid()}")
+        temporary.write_text(json.dumps(cache, ensure_ascii=False), encoding="utf-8")
+        os.chmod(temporary, 0o600)
+        os.replace(temporary, CASCADE_CACHE)
+    except OSError:
+        pass
+    return {"time": cache["time"], "code": cache["code"], "rows": rows}, ""
+
+
+def cache_rows(cache: dict | None, segment: str) -> list[list[str]]:
+    return [row for row in (cache or {}).get("rows", []) if row[0] == segment]
+
+
+def cached_revision(cache: dict | None, segment: str) -> str:
+    """Ревизия сервера из его отчёта в последней полной проверке; пусто - неизвестна."""
+    for row in cache_rows(cache, segment):
+        if row[2] == "ревизия конфигурации":
+            identity = row[3].split(" ", 1)[0]
+            return identity if REVISION_ID.fullmatch(identity) else ""
+    return ""
+
+
+def controller_state() -> dict:
+    """Доступно ли управление каскадом с этого сервера: каталог проекта, inventory, Vault."""
+    directory = Path(CONFIG["deploy_directory"])
+    state: dict = {"directory": str(directory), "available": None, "missing": [], "deploying": False, "last": None}
+    if ROLE != "entry":
+        state["detail"] = "управление каскадом - на ENTRY"
+        return state
+    if os.geteuid() != 0:
+        state["detail"] = "без прав не узнать: откройте через kalimera"
+        return state
+    needed = (("программы установщика", directory / "deploy"),
+              ("inventory", directory / "inventory" / "production" / "hosts.yml"),
+              ("пароля Vault", CONTROLLER_VAULT_PASSWORD))
+    state["missing"] = [name for name, path in needed if not os.path.exists(str(path))]
+    state["available"] = not state["missing"]
+    try:
+        state["deploying"] = 0 <= time.time() - os.stat(DEPLOY_MARKER).st_mtime < DEPLOY_MARKER_SECONDS
+    except OSError:
+        state["deploying"] = False
+    state["last"] = last_operation()
+    return state
+
+
+def last_operation() -> dict | None:
+    """Последняя операция из журнала контроллера: читается хвост файла."""
+    try:
+        with (CONTROLLER_STATE / "journal.jsonl").open("rb") as handle:
+            handle.seek(0, os.SEEK_END)
+            handle.seek(max(0, handle.tell() - 8192))
+            lines = handle.read().split(b"\n")
+    except OSError:
+        return None
+    start: dict = {}
+    finish: dict = {}
+    for line in lines:
+        try:
+            record = json.loads(line.decode("utf-8"))
+        except ValueError:
+            continue
+        if not isinstance(record, dict):
+            continue
+        if record.get("event") == "start":
+            start, finish = record, {}
+        elif record.get("event") == "finish" and record.get("run") == start.get("run"):
+            finish = record
+    if not start:
+        return None
+    arguments = [str(item)[:60] for item in start.get("arguments", []) if isinstance(item, str)][:8]
+    return {"time": str(start.get("time", ""))[:32], "arguments": arguments,
+            "outcome": str(finish.get("outcome", ""))[:16] if finish else ""}
+
+
+def expected_revision() -> dict:
+    """Какая ревизия должна стоять на серверах: по контроллеру, иначе по отметке ENTRY."""
+    try:
+        record = json.loads((CONTROLLER_STATE / "revision.json").read_text(encoding="utf-8"))
+        identity = str(record.get("id", "")) if isinstance(record, dict) else ""
+    except (OSError, ValueError):
+        identity = ""
+    if REVISION_ID.fullmatch(identity):
+        return {"id": identity, "source": "контроллер"}
+    if ROLE == "entry":
+        mark = revision_mark(REVISION_FILE)
+        if mark is not None:
+            return {"id": mark["id"], "source": "отметка ENTRY"}
+    return {"id": "", "source": ""}
+
+
+def node_traffic(node: dict, paths: dict | None) -> dict:
+    """Идёт ли трафик через сервер: по туннелю и приёму, без обращения к самому серверу."""
+    if ROLE != "entry":
+        if node["local"]:
+            return {"level": "OK", "text": "этот сервер", "active": True}
+        if node["id"] == "entry" and ROLE == "exit":
+            level, text = transit_state(False)
+            return {"level": level, "text": "туннель ENTRY-EXIT: " + text, "active": level == "OK"}
+        if node["id"] == "entry" and ROLE == "front":
+            probe = tcp_probe(CONFIG["entry_host"], CONFIG["front_backend_port"])
+            if probe["state"] == "up":
+                return {"level": "OK", "text": f"ENTRY принимает от FRONT · {probe['ms']} мс", "active": True}
+            return {"level": "FAIL", "text": "ENTRY не принимает от FRONT: " + probe["reason"], "active": False}
+        return {"level": "INFO", "text": "с этого сервера не видно: карта - на ENTRY", "active": None}
+    if node["id"] == "entry":
+        return {"level": "OK", "text": f"этот сервер · работает {format_span(boot_uptime())}", "active": True}
+    if node["id"] == "front":
+        active = service_active("kalimera-front-backend.service")
+        return {"level": "OK" if active else "FAIL",
+                "text": "приём от FRONT на ENTRY " + ("активен" if active else "НЕ АКТИВЕН"), "active": active}
+    name = "standby" if node["id"] == "exit2" else "primary"
+    if paths is not None:
+        level, text = path_state(paths, name)
+        return {"level": level, "text": text, "active": paths.get("active") == name}
+    if node["id"] == "exit2":
+        return {"level": "INFO", "text": "состояние путей: exit-path status", "active": None}
+    level, text = transit_state(False)
+    return {"level": level, "text": "туннель: " + text, "active": level == "OK"}
+
+
+def cascade_document(refresh: bool = False) -> dict:
+    """Все сведения карты каскада одним документом."""
+    nodes = cascade_nodes()
+    note = ""
+    cache = cascade_cache()
+    if refresh:
+        fresh, note = cascade_refresh()
+        cache = fresh or cache
+    probes = cascade_probes(nodes)
+    paths = exit_paths()
+    expected = expected_revision()
+    problems: list[dict] = []
+    titles = {node["segment"]: node["title"] for node in nodes}
+    checked = utc_clock(cache["time"]) if cache else ""
+    for node in nodes:
+        segment = node["segment"]
+        if node["local"]:
+            mark = revision_mark(REVISION_FILE)
+            node["revision"] = {"applied": mark["id"] if mark else "", "checked": utc_clock()}
+            node["management"] = {"state": "local", "checked": utc_clock()}
+        else:
+            node["revision"] = {"applied": cached_revision(cache, segment), "checked": checked}
+            node["management"] = probes.get(node["id"], {"state": "unknown", "checked": ""})
+        node["revision"]["aligned"] = (
+            None if not expected["id"] or not node["revision"]["applied"]
+            else node["revision"]["applied"] == expected["id"]
+        )
+        node["traffic"] = node_traffic(node, paths)
+        management = node["management"]
+        if management["state"] == "down":
+            problems.append({"server": node["title"], "node": node["id"], "level": "FAIL", "kind": "management",
+                             "what": "не отвечает по SSH", "detail": management.get("reason", ""),
+                             "advice": "сервер и его сеть: консоль хостинга; трафик - строка «Трафик»",
+                             "seen": management["checked"]})
+        if node["traffic"]["level"] in ("WARN", "FAIL"):
+            problems.append({"server": node["title"], "node": node["id"], "level": node["traffic"]["level"],
+                             "kind": "traffic", "what": "трафик", "detail": node["traffic"]["text"],
+                             "advice": "exit-path status" if node["id"].startswith("exit") else "awg-health --strict",
+                             "seen": utc_clock()})
+        if node["revision"]["aligned"] is False:
+            problems.append({"server": node["title"], "node": node["id"], "level": "WARN", "kind": "revision",
+                             "what": "ревизия отстаёт", "detail": f"{node['revision']['applied']} вместо {expected['id']}",
+                             "advice": "на ENTRY: kalimera-deploy --resume", "seen": node["revision"]["checked"]})
+    for row in (cache or {}).get("rows", []):
+        segment, level, label, value, advice, _ms = row
+        if level not in ("WARN", "FAIL"):
+            continue
+        node = next((item for item in nodes if item["segment"] == segment), None)
+        # Свежая проверка связи главнее строки отказа отчёта из прошлой проверки.
+        if node is not None and label == "удалённый отчёт по SSH" and node["management"]["state"] in ("down", "up"):
+            if node["management"]["state"] == "down":
+                continue
+        if label == "ревизия конфигурации каскада":
+            continue
+        problems.append({"server": titles.get(segment, {"LINK": "связи", "CDN": "CDN"}.get(segment, segment)),
+                         "node": node["id"] if node else "", "level": level, "kind": "report", "what": label,
+                         "detail": value, "advice": advice, "seen": checked})
+    for node in nodes:
+        node["problems"] = sum(1 for problem in problems if problem["node"] == node["id"])
+    active_exit = next((node for node in nodes if node["id"].startswith("exit") and node["traffic"].get("active")), None)
+    exit_title = active_exit["title"] if active_exit else ("EXIT" if ROLE != "entry" else "EXIT (путь не отвечает)")
+    tail = ["WARP", "интернет"] if CONFIG["exit_warp"] else ["интернет"]
+    # Трафик идёт, если путь, который его несёт, отвечает. С EXIT и FRONT о пути
+    # каскада судить нельзя: там видна только своя связь с ENTRY.
+    if ROLE == "entry":
+        carrying = active_exit is not None and active_exit["traffic"]["level"] != "FAIL"
+    else:
+        carrying = all(node["traffic"]["level"] != "FAIL" for node in nodes)
+    path = {"foreign": ["клиент AmneziaWG", "ENTRY", exit_title, *tail],
+            "active_exit": active_exit["id"] if active_exit else "", "carrying": carrying}
+    if CONFIG["front_present"]:
+        head = ["клиент VLESS"]
+        if CONFIG["front_cdn_enabled"]:
+            head.append(f"CDN {CONFIG['front_cdn_domain']}")
+        path["vless"] = [*head, "FRONT", "ENTRY", exit_title, *tail]
+    if ROLE == "entry":
+        path["ru"] = proxy_route()[0]
+    age = int(time.time() - cache["time"]) if cache else None
+    return {
+        "schema": 1,
+        "generated": utc_clock(),
+        "role": ROLE,
+        "release": CONFIG["release"],
+        "nodes": nodes,
+        "links": cascade_links(nodes),
+        "path": path,
+        "revision": expected,
+        "controller": controller_state(),
+        "full_check": {"time": checked, "age_seconds": age, "stale": age is None or age > CASCADE_STALE_SECONDS,
+                       "note": note},
+        "problems": problems,
+    }
+
+
+def cascade_links(nodes: list[dict]) -> list[dict]:
+    """Связи между серверами: кто к кому обращается и чем."""
+    present = {node["id"] for node in nodes}
+    links = [{"from": "clients", "to": "entry", "kind": "AmneziaWG"}]
+    if "front" in present:
+        if CONFIG["front_cdn_enabled"]:
+            links.append({"from": "cdn", "to": "front", "kind": "VLESS XHTTP через CDN"})
+        links.append({"from": "front", "to": "entry", "kind": "VLESS REALITY"})
+    links.append({"from": "entry", "to": "exit", "kind": CONFIG["transit_engine"]})
+    if "exit2" in present:
+        links.append({"from": "entry", "to": "exit2", "kind": CONFIG["transit_engine"] + ", резерв"})
+    links.append({"from": "exit", "to": "internet", "kind": "WARP" if CONFIG["exit_warp"] else "напрямую"})
+    return links
+
+
+def management_cell(node: dict) -> tuple[str, str]:
+    state = node["management"]
+    if state["state"] == "local":
+        return "этот сервер", "OK"
+    if state["state"] == "up":
+        return f"отвечает · {state['ms']} мс", "OK"
+    if state["state"] == "down":
+        return "НЕ ОТВЕЧАЕТ", "FAIL"
+    return "не проверялось", "OFF"
+
+
+def cascade_screen(ui: KalimeraUi, document: dict) -> list[str]:
+    """Карта каскада на экране."""
+    out = header(ui, "карта каскада")
+    path = document["path"]
+    rows = [("AmneziaWG", " → ".join(path["foreign"]), "")]
+    if "vless" in path:
+        rows.append(("VLESS", " → ".join(path["vless"]), ""))
+    if "ru" in path:
+        rows.append(("RU-трафик", path["ru"], ""))
+    out += ui.section("ПУТЬ ТРАФИКА", "сейчас") + ui.rows(rows)
+    table = []
+    for node in document["nodes"]:
+        management, tone = management_cell(node)
+        revision = node["revision"]["applied"] or "неизвестна"
+        aligned = node["revision"]["aligned"]
+        traffic = node["traffic"]
+        table.append([
+            node["title"] + (" ·" if node["local"] else ""),
+            (management, tone if tone != "OK" else ""),
+            (traffic["text"], traffic["level"] if traffic["level"] in ("WARN", "FAIL", "OFF") else ""),
+            (revision, "WARN" if aligned is False else "OFF" if not node["revision"]["applied"] else ""),
+        ])
+    out += ui.section("СЕРВЕРЫ", "связь проверена " + document["generated"][11:])
+    out += ui.table(["Сервер", "Управление (SSH)", "Трафик", "Ревизия"], table)
+    controller = document["controller"]
+    rows = []
+    if controller["available"] is True:
+        rows.append(("Контроллер", "доступен · " + controller["directory"]
+                     + (" · идёт deploy" if controller["deploying"] else ""), "OK"))
+    elif controller["available"] is False:
+        rows.append(("Контроллер", "НЕДОСТУПЕН: нет " + ", ".join(controller["missing"]) + " ("
+                     + controller["directory"] + "). Трафик от него не зависит; изменения применить нельзя", "FAIL"))
+    else:
+        rows.append(("Контроллер", controller.get("detail", "неизвестно"), "INFO"))
+    last = controller.get("last")
+    if last:
+        outcome = {"ok": "выполнено", "failed": "ОТКАЗ", "interrupted": "прервано", "": "не завершена"}.get(
+            last["outcome"], last["outcome"])
+        rows.append(("Последняя операция", f"{last['time']} · {outcome} · " + (" ".join(last["arguments"]) or "без аргументов"),
+                     "WARN" if last["outcome"] in ("failed", "interrupted") else ""))
+    expected = document["revision"]
+    rows.append(("Ожидаемая ревизия", (f"{expected['id']} · {expected['source']}" if expected["id"]
+                                      else "ещё не записана: её запишет kalimera-deploy --resume"), ""))
+    full = document["full_check"]
+    if full["time"]:
+        age = full["age_seconds"] or 0
+        rows.append(("Отчёты серверов", f"полная проверка {full['time']} · {format_span(age)} назад"
+                     + (" - устарела: cascade-check" if full["stale"] else ""), "WARN" if full["stale"] else ""))
+    else:
+        rows.append(("Отчёты серверов", "полной проверки ещё не было: ревизии и замечания серверов покажет cascade-check",
+                     "WARN" if document["role"] == "entry" else "INFO"))
+    if full["note"]:
+        rows.append(("Проверка сейчас", full["note"], "WARN"))
+    out += ui.section("УПРАВЛЕНИЕ") + ui.rows(rows)
+    problems = document["problems"]
+    out += ui.section("ПРОБЛЕМЫ", str(len(problems)) if problems else "нет")
+    if not problems:
+        out += ui.note("OK", "замечаний нет")
+    for problem in problems:
+        text = f"{problem['server']}: {problem['what']}"
+        if problem["detail"]:
+            text += " - " + problem["detail"]
+        if problem["seen"]:
+            text += f" (замечено {problem['seen'][11:19]})"
+        out += ui.note(problem["level"], text)
+        if problem["advice"]:
+            out += ["      " + ui.paint("→ " + problem["advice"], "muted")]
+    fails = sum(1 for problem in problems if problem["level"] == "FAIL")
+    silent = [node["title"] for node in document["nodes"] if node["management"]["state"] == "down"]
+    carrying = document["path"]["carrying"]
+    if not problems:
+        status, title = "OK", "каскад: серверы отвечают, замечаний нет"
+    else:
+        status = "FAIL" if fails else "WARN"
+        parts = []
+        if silent:
+            parts.append("не отвечают по SSH: " + ", ".join(silent))
+        parts.append(f"замечаний: {len(problems)}")
+        parts.append("трафик идёт" if carrying else "ТРАФИК НЕ ИДЁТ")
+        title = "каскад: " + " · ".join(parts)
+    out += [""] + ui.box(status, title)
+    out += ui.hint("полная проверка: cascade-check · действия: kalimera")
+    return out
 
 
 # --- Оформление вывода других команд ---
@@ -1983,7 +2428,7 @@ def decorate() -> int:
                 alive = False
 
 
-USAGE = "Использование: kalimera-status [--login | --commands | --with-commands]"
+USAGE = "Использование: kalimera-status [--login | --commands | --with-commands | --cascade [--json] [--refresh]]"
 
 
 def main() -> int:
@@ -2004,6 +2449,17 @@ def main() -> int:
         return 0
     if arguments == ["--decorate"]:
         return decorate()
+    if arguments[:1] == ["--cascade"] and set(arguments[1:]) <= {"--json", "--refresh"} \
+            and len(set(arguments)) == len(arguments):
+        # Карта каскада: экран или JSON для меню; --refresh сначала выполняет
+        # полную проверку каскада (cascade-check) и запоминает её строки.
+        document = cascade_document(refresh="--refresh" in arguments)
+        if "--json" in arguments:
+            print(json.dumps(document, ensure_ascii=False))
+        else:
+            ui = KalimeraUi()
+            ui.out(cascade_screen(ui, document))
+        return 0
     if len(arguments) > 1 or (arguments and arguments[0] not in ("--login", "--commands", "--with-commands")):
         print(USAGE, file=sys.stderr)
         return 2
