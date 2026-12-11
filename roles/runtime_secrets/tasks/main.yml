@@ -56,6 +56,47 @@
   no_log: true
   when: runtime_secrets_enabled | bool
 
+# Отложенный держатель доли (kalimera-deploy --resume --skip-unreachable) в этом
+# запуске не участвует и свой ключ узла не сообщил. Его прежняя закреплённая
+# строка сохраняется; без неё обмен долями с ним настроить нельзя, и запуск
+# останавливается до изменения файла.
+- name: Чтение прежних host keys держателей долей
+  ansible.builtin.slurp:
+    path: "{{ runtime_secrets_known_hosts_path }}"
+  register: runtime_secrets_previous_known_hosts_file
+  failed_when: false
+  when:
+    - runtime_secrets_enabled | bool
+    - (runtime_secrets_peer_inventory_hosts | intersect(kalimera_deferred_hosts | default([]))) | length > 0
+
+- name: Прежние строки host keys отложенных держателей
+  ansible.builtin.set_fact:
+    runtime_secrets_previous_known_hosts: >-
+      {{ (runtime_secrets_previous_known_hosts_file.content | b64decode).splitlines()
+         if (runtime_secrets_previous_known_hosts_file.content is defined) else [] }}
+  when:
+    - runtime_secrets_enabled | bool
+    - (runtime_secrets_peer_inventory_hosts | intersect(kalimera_deferred_hosts | default([]))) | length > 0
+
+- name: У каждого отложенного держателя есть прежний закреплённый ключ
+  ansible.builtin.assert:
+    quiet: true
+    that:
+      - >-
+        (runtime_secrets_previous_known_hosts | default([]))
+        | select('match', '^' ~ (('[' ~ (hostvars[item].runtime_secrets_advertise_ipv4
+                                         | default(hostvars[item].ansible_host | default(item))) ~ ']:'
+                                  ~ (hostvars[item].ssh_listen_port
+                                     | default(hostvars[item].ansible_port | default(22)))) | regex_escape)
+                         ~ ' ssh-ed25519 [A-Za-z0-9+/=]+$')
+        | list | length == 1
+    fail_msg: >-
+      Сервер {{ item }} пропущен в этом запуске, а его ключ узла на этом сервере
+      ещё не закреплён: без него обмен долями хранилища не настроить. Верните
+      сервер на связь и выполните kalimera-deploy --resume без --skip-unreachable.
+  loop: "{{ runtime_secrets_peer_inventory_hosts | intersect(kalimera_deferred_hosts | default([])) }}"
+  when: runtime_secrets_enabled | bool
+
 - name: Установка проверенных host keys держателей долей
   ansible.builtin.template:
     src: known_hosts.j2

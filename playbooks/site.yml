@@ -19,6 +19,36 @@
       changed_when: false
       when: awg_adoption_mode == 'apply'
 
+    # Ревизия конфигурации (scripts/lib/cascade_state.py): установщик передаёт
+    # её при каждом полном применении. В начале сервер записывает, какую ревизию
+    # начал получать, в конце последнего play - что получил её целиком. Отметка
+    # «начато» с другой ревизией, чем «применено», значит, что запуск на этом
+    # сервере до конца не дошёл: это показывают cascade-check и kalimera-status.
+    - name: Каталог отметок ревизии конфигурации
+      ansible.builtin.file:
+        path: /etc/kalimera
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+      when:
+        - awg_adoption_mode == 'apply'
+        - kalimera_revision_id is defined
+        - awg_node_role | default('') in ['entry', 'exit', 'front']
+
+    - name: Отметка начатого применения ревизии конфигурации
+      ansible.builtin.copy:
+        dest: /etc/kalimera/revision-attempt.json
+        content: "{{ lookup('ansible.builtin.template', playbook_dir ~ '/tasks/revision-mark.json.j2') }}"
+        owner: root
+        group: root
+        mode: "0644"
+      changed_when: false
+      when:
+        - awg_adoption_mode == 'apply'
+        - kalimera_revision_id is defined
+        - awg_node_role | default('') in ['entry', 'exit', 'front']
+
     - name: Проверка системного DNS до изменения состояния серверов
       ansible.builtin.shell: |
         set -Eeuo pipefail
@@ -124,13 +154,21 @@
     # ENTRY с резервным EXIT измеряет путь до обоих серверов и отвечает на ICMP
     # каждому из них. Общий MTU каскада - наименьший из всех измерений: размер
     # пакета клиента обязан проходить по любому из двух путей.
+    # Запуск с отложенным сервером (kalimera-deploy --resume --skip-unreachable):
+    # резервный EXIT не отвечает, в измерении он не участвует. Иначе ENTRY измерил
+    # бы до него наименьший размер и занизил MTU всего каскада.
+    awg_mtu_standby_deferred: >-
+      {{ ((groups['exit'] | default([]))[1:] | intersect(kalimera_deferred_hosts | default([]))) | length > 0 }}
     awg_mtu_peer_ipv4s: >-
       {{ [security_interserver_peer_ipv4] +
          ([entry_standby_exit_public_ipv4]
           if (awg_node_role | default('') == 'entry' and
-              entry_standby_exit_enabled | default(false) | bool) else []) }}
+              entry_standby_exit_enabled | default(false) | bool and
+              not (awg_mtu_standby_deferred | bool)) else []) }}
+    # reject, а не difference: порядок серверов остаётся прежним.
     awg_mtu_participants: >-
-      {{ (groups['entry'] | default([])) + (groups['exit'] | default([])) }}
+      {{ ((groups['entry'] | default([])) + (groups['exit'] | default([])))
+         | reject('in', kalimera_deferred_hosts | default([])) | list }}
   tasks:
     - name: Установка средства безопасного измерения MTU
       ansible.builtin.apt:
@@ -384,6 +422,47 @@
       when:
         - awg_adoption_mode == 'apply'
         - awg_node_role | default('') in ['entry', 'exit']
+
+    # Путь до отложенного резервного EXIT в этом запуске не измерен. Прежний общий
+    # MTU учитывал и его, поэтому новый не поднимается выше прежнего: иначе после
+    # возврата резервного EXIT пакеты клиента могли бы не пройти по его пути.
+    - name: Чтение прежнего согласованного MTU при отложенном резервном EXIT
+      ansible.builtin.slurp:
+        path: /var/lib/awg-iac/mtu.yml
+      register: awg_mtu_previous_file
+      failed_when: false
+      when:
+        - awg_adoption_mode == 'apply'
+        - awg_node_role | default('') in ['entry', 'exit']
+        - awg_mtu_standby_deferred | bool
+
+    - name: Прежний согласованный MTU этого сервера
+      ansible.builtin.set_fact:
+        awg_mtu_previous_transit: >-
+          {{ ((awg_mtu_previous_file.content | b64decode | from_yaml).transit_mtu | default(0) | int)
+             if (awg_mtu_previous_file.content is defined) else 0 }}
+        awg_mtu_previous_outer: >-
+          {{ ((awg_mtu_previous_file.content | b64decode | from_yaml).shared_outer_pmtu | default(0) | int)
+             if (awg_mtu_previous_file.content is defined) else 0 }}
+      when:
+        - awg_adoption_mode == 'apply'
+        - awg_node_role | default('') in ['entry', 'exit']
+        - awg_mtu_standby_deferred | bool
+
+    - name: Общий MTU не выше прежнего при отложенном резервном EXIT
+      ansible.builtin.set_fact:
+        awg3_shared_effective_mtu: >-
+          {{ ([awg3_shared_effective_mtu | int] +
+              (awg_mtu_participants | map('extract', hostvars, 'awg_mtu_previous_transit')
+               | map('int') | select('gt', 0) | list)) | min }}
+        awg3_shared_outer_pmtu: >-
+          {{ ([awg3_shared_outer_pmtu | int] +
+              (awg_mtu_participants | map('extract', hostvars, 'awg_mtu_previous_outer')
+               | map('int') | select('gt', 0) | list)) | min }}
+      when:
+        - awg_adoption_mode == 'apply'
+        - awg_node_role | default('') in ['entry', 'exit']
+        - awg_mtu_standby_deferred | bool
 
     - name: Создание каталога состояния MTU
       ansible.builtin.file:
@@ -769,6 +848,31 @@
         - apt-daily.timer
         - apt-daily-upgrade.timer
       when: awg_restore_apt | default(true) | bool
+
+    # Все роли применены: сервер записывает ревизию как действующую и убирает
+    # отметку «начато».
+    - name: Отметка применённой ревизии конфигурации
+      ansible.builtin.copy:
+        dest: /etc/kalimera/revision.json
+        content: "{{ lookup('ansible.builtin.template', playbook_dir ~ '/tasks/revision-mark.json.j2') }}"
+        owner: root
+        group: root
+        mode: "0644"
+      changed_when: false
+      when:
+        - awg_adoption_mode | default('') == 'apply'
+        - kalimera_revision_id is defined
+        - awg_node_role | default('') in ['entry', 'exit', 'front']
+
+    - name: Снятие отметки начатого применения ревизии
+      ansible.builtin.file:
+        path: /etc/kalimera/revision-attempt.json
+        state: absent
+      changed_when: false
+      when:
+        - awg_adoption_mode | default('') == 'apply'
+        - kalimera_revision_id is defined
+        - awg_node_role | default('') in ['entry', 'exit', 'front']
 
     - name: Снятие отметки идущего deploy
       ansible.builtin.file:

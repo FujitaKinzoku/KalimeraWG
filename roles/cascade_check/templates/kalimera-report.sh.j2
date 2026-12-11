@@ -56,6 +56,10 @@ readonly meminfo_file={{ (awg_memory_meminfo_path | default('/proc/meminfo')) | 
 readonly controller_backup={{ 'true' if ((runtime_secrets_enabled | default(false) | bool) and ((runtime_secrets_controller_vault_password_path | default('')) | length > 0)) else 'false' }}
 readonly controller_backup_status={{ ((awg_controller_backup_dir | default('/var/lib/kalimera/controller-backup')) ~ '/status') | quote }}
 readonly controller_backup_stale_days={{ (awg_controller_backup_stale_days | default(3)) | int }}
+# Отметки ревизии конфигурации (playbooks/site.yml) и отметка идущего deploy.
+readonly revision_file={{ (kalimera_revision_path | default('/etc/kalimera/revision.json')) | quote }}
+readonly revision_attempt_file={{ (kalimera_revision_attempt_path | default('/etc/kalimera/revision-attempt.json')) | quote }}
+readonly deploy_marker={{ (kalimera_deploy_marker_path | default('/run/kalimera-deploy.active')) | quote }}
 
 {% raw %}
 usage() { echo 'Использование: kalimera-report --tsv'; }
@@ -385,6 +389,40 @@ cert_row() {
 # Новые версии AmneziaWG и Xray из последней проверки kalimera-updates. Это не
 # ошибка: строка идёт со статусом OK и попадает в группу «ОБНОВЛЕНИЯ» сводки.
 # Новое ядро сюда не входит: его ставит ночное обслуживание.
+# Ревизия конфигурации: отметки ставит deploy в начале и в конце применения
+# (playbooks/site.yml). Значение строки начинается с ревизии: по ней
+# cascade-check на ENTRY сверяет серверы между собой.
+revision_field() {
+    sed -n "s/.*\"$2\": *\"\([A-Za-z0-9._:TZ-]*\)\".*/\1/p" "$1" 2>/dev/null | head -n 1
+}
+
+check_revision() {
+    local applied="$revision_file" attempt="$revision_attempt_file" id='' tried='' version time
+    [[ -r "$applied" ]] && id="$(revision_field "$applied" id)"
+    [[ -r "$attempt" ]] && tried="$(revision_field "$attempt" id)"
+    [[ "$id" =~ ^[0-9a-f]{12}$ ]] || id=''
+    [[ "$tried" =~ ^[0-9a-f]{12}$ ]] || tried=''
+    # Отметка идущего deploy действует три часа, как у самовосстановления:
+    # забытая (процесс контроллера убит) не скрывает незавершённое применение.
+    local running=false age
+    if [[ -e "$deploy_marker" ]]; then
+        age=$(( $(date +%s) - $(stat -c %Y "$deploy_marker" 2>/dev/null || echo 0) ))
+        (( age >= 0 && age < 10800 )) && running=true
+    fi
+    if [[ -n "$tried" && "$tried" != "$id" && "$running" != true ]]; then
+        add WARN 'ревизия конфигурации' "${id:-нет} действует; применение ревизии $tried начато $(revision_field "$attempt" time) и не завершено" \
+            'на ENTRY: kalimera-deploy --resume'
+        return 0
+    fi
+    if [[ -z "$id" ]]; then
+        add OK 'ревизия конфигурации' 'нет: её запишет kalimera-deploy --resume'
+        return 0
+    fi
+    version="$(revision_field "$applied" version)"
+    time="$(revision_field "$applied" time)"
+    add OK 'ревизия конфигурации' "$id · версия ${version:-неизвестна} · применена ${time:-неизвестно когда}"
+}
+
 check_updates() {
     local level component message action
     [[ -r "$updates_state" ]] || return 0
@@ -634,6 +672,7 @@ main() {
     check_watchdog
     check_memory
     check_self_heal
+    check_revision
     check_updates
     check_telegram
     check_health
