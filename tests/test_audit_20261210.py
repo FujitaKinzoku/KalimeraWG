@@ -253,7 +253,8 @@ class ProbeRunEndsAfterAStop(unittest.TestCase):
     def test_run_returns_when_the_proxy_is_switched_off_mid_run(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
             cfg = self.config(Path(folder))
-            release, first_done = threading.Event(), threading.Event()
+            release, flag_written = threading.Event(), threading.Event()
+            fast_started, slow_started = threading.Event(), threading.Event()
 
             def answer(host: str, port: int, verdict: str, reason: str = "", why: str = "") -> dict:
                 return {
@@ -264,8 +265,13 @@ class ProbeRunEndsAfterAStop(unittest.TestCase):
 
             def prober(_login: dict, host: str, port: int, **_kwargs: object) -> dict:
                 if host == "fast.example.ru":
-                    first_done.set()
+                    fast_started.set()
+                    # Проверка не заканчивается, пока прокси не выключен: иначе программа
+                    # могла начать следующую раньше, чем тест успевал поставить флаг, и
+                    # итог зависел от того, какой поток проснулся первым.
+                    flag_written.wait(10)
                 if host == "slow.example.ru":
+                    slow_started.set()
                     release.wait(10)
                     # Пока эта проверка шла, SOAX перестал принимать отдельный вход.
                     return answer(host, port, "unknown", "login", "SOAX не принял имя или пароль")
@@ -276,15 +282,23 @@ class ProbeRunEndsAfterAStop(unittest.TestCase):
             outcome: dict = {}
             thread = threading.Thread(target=lambda: outcome.update(results=run.run()), daemon=True)
             thread.start()
-            self.assertTrue(first_done.wait(5))
+            # Обе первые проверки идут (отдельный вход - по две сразу): прокси
+            # выключают посреди прохода.
+            self.assertTrue(fast_started.wait(5))
+            self.assertTrue(slow_started.wait(5))
             cfg.manual_off_flag.write_text("", encoding="utf-8")  # владелец выполнил ru-proxy off
-            time.sleep(0.6)
+            flag_written.set()
+            # Программа замечает выключение перед следующей проверкой. Отказ отдельного
+            # входа должен прийти уже после остановки: в этом и состоит случай.
+            deadline = time.monotonic() + 5
+            while not run.stopped and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertTrue(run.stopped, "остановка не замечена")
             release.set()
             thread.join(6)
             # Раньше имя возвращалось в очередь, которую после остановки никто не разбирает.
             self.assertFalse(thread.is_alive(), "проверка не закончилась")
-            self.assertTrue(run.stopped)
-            self.assertEqual([item["verdict"] for item in outcome["results"]][1:], ["unknown"] * 3)
+            self.assertEqual([item["verdict"] for item in outcome["results"]], ["ok"] + ["unknown"] * 3)
 
 
 class SoaxSmallFixes(soax_base.SoaxCase):
