@@ -128,33 +128,12 @@
     - awg_node_role == 'entry'
     - cascade_check_remote_enabled | bool
 
-- name: Поиск защищённого хранилища для ключа изменений
-  ansible.builtin.stat:
-    path: "{{ runtime_secrets_ctl_path | default('/usr/local/sbin/kalimera-secretctl') }}"
-  register: cascade_check_remote_secretctl
-  when:
-    - awg_node_role == 'entry'
-    - cascade_check_remote_enabled | bool
-    - runtime_secrets_enabled | default(false) | bool
-
-# Полный deploy сохраняет хранилище в конце сам (роль runtime_secrets). Отдельный
-# запуск play ENTRY этой роли не выполняет, поэтому новый ключ сохраняется сразу.
-# Сбой не останавливает deploy: несохранённый ключ пропадёт при перезагрузке
-# ENTRY, программа скажет об этом и не откроет SSH, а следующий deploy создаст
-# и установит новый.
-- name: Сохранение ключа изменений в защищённом хранилище ENTRY
-  ansible.builtin.command:
-    argv: ["{{ runtime_secrets_ctl_path | default('/usr/local/sbin/kalimera-secretctl') }}", seal]
-  register: cascade_check_remote_key_sealed
-  changed_when: "'changed' in (cascade_check_remote_key_sealed.stdout_lines | default([]))"
-  failed_when: false
-  no_log: true
-  when:
-    - awg_node_role == 'entry'
-    - cascade_check_remote_enabled | bool
-    - cascade_check_remote_admin_key_created is changed
-    - runtime_secrets_enabled | default(false) | bool
-    - cascade_check_remote_secretctl.stat.exists | default(false) | bool
+# Новый ключ сохраняет в зашифрованном пакете полный deploy: роль runtime_secrets
+# идёт последней. Посреди play хранилище не сохраняется: в пакет попало бы
+# наполовину применённое состояние. После отдельного запуска play ENTRY ключ
+# сохранит следующая команда управления списками или следующий deploy; если
+# ENTRY перезагрузится раньше, ключа не станет, программа скажет об этом и SSH
+# не откроет.
 
 - name: Каталог отметок установленного канала на ENTRY
   ansible.builtin.file:
@@ -163,6 +142,19 @@
     owner: root
     group: root
     mode: "0750"
+  when:
+    - awg_node_role == 'entry'
+    - cascade_check_remote_enabled | bool
+
+# Отметки серверов, которых в каскаде больше нет (резервный EXIT отключён, FRONT
+# убран): программа таких серверов не знает, отметки не должны оставаться.
+- name: Удаление отметок канала для серверов, которых нет в каскаде
+  ansible.builtin.file:
+    path: "{{ cascade_check_remote_ready_dir }}/{{ item.name }}{{ item.suffix }}"
+    state: absent
+  loop: >-
+    {{ ([] if (cascade_check_front_present | bool) else [{'name': 'front', 'suffix': ''}, {'name': 'front', 'suffix': '.blocked'}])
+       + ([] if (cascade_check_standby_present | bool) else [{'name': 'exit2', 'suffix': ''}, {'name': 'exit2', 'suffix': '.blocked'}]) }}
   when:
     - awg_node_role == 'entry'
     - cascade_check_remote_enabled | bool
@@ -285,7 +277,8 @@
 # Каждый ключ выполняет только свою команду: отчёт - kalimera-report, второй ключ
 # на FRONT - приём списка «напрямую с телефона», ещё два - команды, присланные
 # ENTRY: просмотр и изменения. exclusive: в файле нет других ключей, поэтому
-# параметры записаны в строке каждого ключа.
+# параметры записаны в строке каждого ключа. У ключей команд - restrict: без
+# терминала, пробросов и файла rc, включая запреты будущих версий OpenSSH.
 - name: Ключи ENTRY - у каждого адрес ENTRY и одна команда
   ansible.posix.authorized_key:
     user: "{{ security_cascade_report_user }}"
@@ -308,10 +301,10 @@
       {{ cascade_check_client_direct_public_key_file.content | b64decode | trim
          if awg_node_role == 'front' else '' }}
     cascade_check_remote_view_key_line: >-
-      from="{{ security_cascade_report_source_ipv4 }}",command="sudo -n {{ cascade_check_remote_path }} serve view",{{ cascade_check_key_restrictions }}
+      from="{{ security_cascade_report_source_ipv4 }}",command="sudo -n {{ cascade_check_remote_path }} serve view",restrict
       {{ cascade_check_remote_view_public_key_file.content | default('') | b64decode | trim }}
     cascade_check_remote_admin_key_line: >-
-      from="{{ security_cascade_report_source_ipv4 }}",command="sudo -n {{ cascade_check_remote_path }} serve admin",{{ cascade_check_key_restrictions }}
+      from="{{ security_cascade_report_source_ipv4 }}",command="sudo -n {{ cascade_check_remote_path }} serve admin",restrict
       {{ cascade_check_remote_admin_public_key_file.content | default('') | b64decode | trim }}
   when: awg_node_role in ['exit', 'front']
 
@@ -364,11 +357,13 @@
     - awg_node_role in ['exit', 'front']
     - cascade_check_remote_keys_known | bool
 
-- name: Снятие на ENTRY отметки об отказе ключу - канал установлен заново
+# Отметку «сервер отказал» программа ставит после отказа в ключе или смены
+# ключа сервера и больше SSH не открывает: неудачные входы считает Fail2Ban.
+# Снимает её только эта задача - после того, как сервер принял нынешние ключи.
+- name: Снятие на ENTRY отметки об отказе сервера - канал установлен заново
   ansible.builtin.file:
-    path: "/run/kalimera-remote/{{ cascade_check_remote_target }}.{{ item }}"
+    path: "{{ cascade_check_remote_ready_dir }}/{{ cascade_check_remote_target }}.blocked"
     state: absent
-  loop: [view, admin]
   delegate_to: "{{ groups['entry'][0] }}"
   when:
     - awg_node_role in ['exit', 'front']
@@ -376,8 +371,9 @@
 
 - name: Снятие отметки канала на ENTRY - ключи команд ENTRY на этом сервере не стоят
   ansible.builtin.file:
-    path: "{{ cascade_check_remote_ready_dir }}/{{ cascade_check_remote_target }}"
+    path: "{{ cascade_check_remote_ready_dir }}/{{ cascade_check_remote_target }}{{ item }}"
     state: absent
+  loop: ['', '.blocked']
   delegate_to: "{{ groups['entry'][0] }}"
   when:
     - awg_node_role in ['exit', 'front']

@@ -390,8 +390,10 @@
             dest: "{{ rendered_shell_root }}/{{ item.dest }}"
             mode: "0700"
           loop:
-            - { src: operations/templates/domain-route.py.j2, dest: domain-route }
-            - { src: cascade_check/templates/kalimera-remote.py.j2, dest: kalimera-remote }
+            - src: operations/templates/domain-route.py.j2
+              dest: domain-route
+            - src: cascade_check/templates/kalimera-remote.py.j2
+              dest: kalimera-remote
 
         - name: Проверка синтаксиса команд domain-route, kalimera-remote и меню kalimera
           ansible.builtin.command:

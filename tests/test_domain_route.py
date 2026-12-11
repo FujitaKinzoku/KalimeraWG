@@ -65,6 +65,8 @@ class Case(unittest.TestCase):
         self.root = Path(directory.name)
         self.ns = program(**self.variables)
         self.ns["POLICY_DIR"] = self.root
+        self.ns["UDP_MODE_FILE"] = self.root / "proxy-udp.mode"
+        self.ns["DIRECT_PORTS_FILE"] = self.root / "ru-direct-ports"
         self.sets: dict = {}
         self.addresses: dict = {}
         self.ns["resolve"] = lambda name: list(self.addresses.get(name, [FOREIGN]))
@@ -172,12 +174,18 @@ class OrderTests(Case):
         self.assertEqual(self.explain("bank.example")["warp_bypass"], "")
 
     def test_shared_address_is_reported_for_amneziawg(self) -> None:
-        # У AmneziaWG путь пакета решает адрес: набор старше перекрывает список имени.
+        # У AmneziaWG путь пакета решает адрес: набор старше перекрывает список имени,
+        # и ответ называет настоящий путь, а не тот, что обещает список.
         self.lists(ru_domain=["ru.example"])
         self.addresses["ru.example"] = [RUSSIAN]
         self.sets[RUSSIAN] = ["force_entry_bank", "force_ru", "ru"]
-        notes = " ".join(self.explain("ru.example")["notes"])
-        self.assertIn(f"адрес {RUSSIAN} есть и в наборе entry-domain", notes)
+        answer = self.explain("ru.example")
+        self.assertEqual(answer["awg"]["path"], "entry")
+        self.assertIn(f"адрес сайта ({RUSSIAN}) занесён в набор entry-domain другим сайтом на том же адресе",
+                      answer["awg"]["why"])
+        self.assertIn("это правило стоит раньше списка ru-domain", answer["awg"]["why"])
+        # VLESS решает по имени: тот же сайт у него идёт по своему списку.
+        self.assertEqual((answer["vless"]["path"], answer["vless"]["why"][:17]), ("proxy", "список ru-domain;"))
         # Сайт вне списков на адресе, который занёс другой сайт.
         self.addresses["cdn.example.org"] = [FOREIGN]
         self.sets[FOREIGN] = ["force_exit"]
@@ -192,8 +200,85 @@ class OrderTests(Case):
         self.assertIn("в списке proxy-address", answer["vless"]["why"])
 
 
+class AddressTests(Case):
+    def test_site_with_addresses_of_both_kinds_gets_both_paths(self) -> None:
+        self.addresses["example.com"] = [RUSSIAN, FOREIGN, "203.0.113.6"]
+        self.sets[RUSSIAN] = ["ru"]
+        answer = self.explain("example.com")
+        for kind in ("awg", "vless"):
+            with self.subTest(kind=kind):
+                self.assertEqual(answer[kind]["path"], "mixed")
+                self.assertEqual(
+                    answer[kind]["text"],
+                    f"зависит от адреса: {RUSSIAN} - через RU-прокси (российский адрес прокси); "
+                    f"{FOREIGN}, 203.0.113.6 - через EXIT, дальше через Cloudflare WARP "
+                    "(пока EXIT держит выход на WARP: exit-warp status)")
+                self.assertEqual([part["addresses"] for part in answer[kind]["parts"]],
+                                 [[RUSSIAN], [FOREIGN, "203.0.113.6"]])
+        # Одинаковый путь у всех адресов - один ответ.
+        self.sets[FOREIGN] = ["ru"]
+        self.sets["203.0.113.6"] = ["ru"]
+        self.assertEqual(self.explain("example.com")["awg"]["path"], "proxy")
+
+    def test_listed_site_is_put_into_its_set_by_the_first_question(self) -> None:
+        # Набор списка может быть ещё пуст: адрес попадёт в него при первом вопросе устройства.
+        self.lists(se_domain=["example.com"])
+        self.addresses["example.com"] = [RUSSIAN]
+        self.sets[RUSSIAN] = ["ru"]
+        answer = self.explain("example.com")
+        self.assertEqual((answer["awg"]["path"], answer["awg"]["why"]), ("exit", "список se-domain"))
+
+    def test_proxy_exceptions_for_amneziawg_are_named(self) -> None:
+        self.lists(ru_domain=["ru.example"], proxy_domain=["proxy.example"], se_domain=["se.example"])
+        notes = " ".join(self.explain("ru.example")["notes"])
+        self.assertIn("UDP и QUIC к этому сайту идут напрямую с ENTRY", notes)
+        notes = " ".join(self.explain("proxy.example")["notes"])
+        self.assertIn("UDP и QUIC к этому сайту отклоняются, приложение переходит на TCP через прокси", notes)
+        self.assertNotIn("ru-direct-ports", notes)
+        (self.root / "ru-direct-ports").write_text("465\n587\nмусор\n", encoding="utf-8")
+        (self.root / "proxy-udp.mode").write_text("proxy\n", encoding="ascii")
+        notes = self.explain("proxy.example")["notes"]
+        self.assertEqual(notes, ["у AmneziaWG TCP-порты 465, 587 к этому сайту идут напрямую с ENTRY "
+                                 "(ru-direct-ports)"])
+        # Сайт, который в прокси не идёт, оговорок о прокси не получает.
+        self.assertEqual(self.explain("se.example")["notes"], [])
+        self.assertEqual(self.explain("ru.example", state="failopen")["notes"], [])
+
+    def test_address_marked_by_another_site_bypasses_warp(self) -> None:
+        self.sets[FOREIGN] = ["warp_bypass"]
+        notes = " ".join(self.explain("example.com")["notes"])
+        self.assertIn(f"адрес {FOREIGN} занесён в набор warp-bypass другим сайтом", notes)
+        self.lists(warp_bypass=["example.com"])
+        self.assertNotIn("другим сайтом", " ".join(self.explain("example.com")["notes"]))
+
+    def test_closed_secret_store_is_not_reported_as_empty_lists(self) -> None:
+        self.ns["POLICY_DIR"] = self.root / "missing"
+        with contextlib.redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit) as stop:
+            self.ns["read_lists"]()
+        self.assertEqual(stop.exception.code, 1)
+        self.assertIn("Списки доменов недоступны", err.getvalue())
+
+
 class ScopeTests(Case):
     variables = {"entry_ru_proxy_scope": "selected"}
+
+    def test_proxy_address_comes_before_the_russian_rules(self) -> None:
+        # Правило proxy-address стоит раньше российских у обоих видов подключения:
+        # в области selected сайт .ru или сайт из ru-domain с таким адресом идёт в прокси.
+        self.lists(ru_domain=["listed.example"])
+        for name in ("shop.example.ru", "listed.example"):
+            self.addresses[name] = [RUSSIAN]
+        self.sets[RUSSIAN] = ["force_proxy_net", "ru"]
+        for name in ("shop.example.ru", "listed.example"):
+            answer = self.explain(name)
+            with self.subTest(name=name):
+                self.assertEqual((answer["awg"]["path"], answer["vless"]["path"]), ("proxy", "proxy"))
+                self.assertIn("в списке proxy-address", answer["vless"]["why"])
+                self.assertIn("в списке proxy-address", answer["awg"]["why"])
+        # Без такого адреса те же сайты в области selected выходят с ENTRY.
+        self.sets[RUSSIAN] = ["ru"]
+        answer = self.explain("shop.example.ru")
+        self.assertEqual((answer["awg"]["path"], answer["vless"]["path"]), ("entry", "entry"))
 
     def test_selected_scope_keeps_russian_sites_on_entry(self) -> None:
         self.lists(ru_domain=["ru.example"], proxy_domain=["proxy.example"])
@@ -366,6 +451,10 @@ class CommandTests(Case):
         self.assertIn("VLESS на телефоне: напрямую с телефона, мимо каскада (группа banks, запись bank.example)",
                       lines)
         self.assertTrue(lines[-1].startswith("Изменить путь: меню kalimera"))
+        # Упрощения ответа названы: от чего он зависит и чего не показывает.
+        self.assertIn("Ответ для AmneziaWG верен, пока устройство спрашивает DNS у каскада: свой DoH в приложении "
+                      "списки обходит.", lines)
+        self.assertIn("«Через EXIT» - через тот EXIT, который сейчас несёт трафик (exit-path status).", lines)
         self.assertNotIn("\x1b", out)
 
     def test_json_is_what_the_menu_reads(self) -> None:
@@ -374,6 +463,7 @@ class CommandTests(Case):
         value = json.loads(out)
         self.assertEqual(code, 0)
         self.assertEqual(value["proxy"], {"enabled": True, "scope": "all", "state": "ready"})
+        self.assertEqual(len(value["assumptions"]), 2)
         self.assertEqual((value["warp"], value["front"]), (True, True))
         answer = value["answers"][0]
         self.assertEqual(set(answer), {"domain", "owner", "warp_bypass", "children", "addresses", "awg", "vless",

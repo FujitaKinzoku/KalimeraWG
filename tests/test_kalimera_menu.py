@@ -87,6 +87,9 @@ class FakeRunner:
     def password_gateway(self) -> bool:
         return True
 
+    def remote_installed(self) -> bool:
+        return True
+
     @staticmethod
     def command(line: list) -> list:
         """Аргументы шлюза: без sudo и имени шлюза."""
@@ -149,7 +152,8 @@ def path_keys(session: object, *names: str) -> list:
 
 
 TEXT_SAMPLES = ("phone", "203.0.113.7", "203.0.113.0/24", "dns.example.net", "1.1.1.1,1.0.0.1", "02:20",
-                "Asia/Manila", "ru", "SHA256:" + "A" * 43, "/dns-query")
+                "Asia/Manila", "ru", "SHA256:" + "A" * 43, "/dns-query",
+                "1.1.1.1:cloudflare-dns.com,9.9.9.9:dns.quad9.net")
 
 
 def samples(question: object) -> list:
@@ -194,6 +198,7 @@ def leaves(session: object) -> list:
     found = menu_module.walk(menu_module.build_tree(session))
     if session.vless:
         found += menu_module.walk(menu_module.vless_device_menu("phone", session), ("Устройства", "phone"))
+        found += menu_module.walk(menu_module.vless_device_menu("phone", session, False), ("Устройства", "без подписки"))
     if session.entry:
         found += menu_module.walk(menu_module.awg_device_menu("phone"), ("Устройства", "phone"))
     return found
@@ -451,6 +456,9 @@ class EngineTests(unittest.TestCase):
                          ["exit-path", "check", "standby"])
         self.assertEqual(expand("exit-path check {path} {hold:--hold}", {"path": "standby", "hold": 60}),
                          ["exit-path", "check", "standby", "--hold", "60"])
+        # Ноль - значение, а не «не задано».
+        self.assertEqual(expand("ru-proxy traffic {hosts?--hosts} {top:--top}", {"hosts": False, "top": 0}),
+                         ["ru-proxy", "traffic", "--top", "0"])
         # Значение с пробелом остаётся одним аргументом: оболочка в запуске не участвует.
         self.assertEqual(expand("x {value}", {"value": "a b; id"}), ["x", "a b; id"])
         self.assertNotIn("shell=True", MENU.read_text(encoding="utf-8"))
@@ -476,6 +484,73 @@ class EngineTests(unittest.TestCase):
         # Справочник команд участвует в поиске.
         screen = Screen("entry", ["/kalimera-help", ""]).run()
         self.assertIn("В СПРАВОЧНИКЕ КОМАНД", screen.text)
+
+    def test_odd_input_does_not_break_the_menu(self) -> None:
+        # «²» и арабские цифры считаются цифрами, но числом не являются.
+        picked = menu_module.picked
+        self.assertEqual(picked("3", 5), 3)
+        for bad in ("²", "٣", "0", "6", "", None, "1.0", "-1", " 1"):
+            self.assertIsNone(picked(bad, 5), bad)
+        screen = Screen("entry", ["²", "٣", "1", "²", ""]).run()
+        self.assertEqual(screen.runner.lines, [])
+        self.assertGreaterEqual(screen.text.count("Введите номер пункта."), 3)
+        # Ctrl+C и байты не в UTF-8 в ответе - шаг назад или повтор вопроса, а не аварийный выход.
+        events = iter([KeyboardInterrupt, UnicodeDecodeError("utf-8", b"\xff", 0, 1, "x"), "q"])
+
+        def reader(_prompt: str) -> str:
+            event = next(events)
+            if isinstance(event, str):
+                return event
+            raise event
+
+        session = menu_module.Session(data("entry"), FakeRunner())
+        ui = menu_module.KalimeraUi(stream=io.StringIO(), fancy=False, width=99)
+        menu = menu_module.Menu(session, ui=ui, reader=reader)
+        self.assertIsNone(menu.read("? "))
+        self.assertEqual(menu.read("? "), "\ufffd")
+
+    def test_numbers_a_command_refuses_are_refused_by_the_menu(self) -> None:
+        screen = Screen("entry", [])
+        keys = path_keys(screen.session, "Выход в интернет", "Российский прокси (RU-прокси)",
+                         "TCP-порты мимо прокси: ru-direct-ports", "Добавить порт")
+        screen.answers = keys + ["25", "587", ""]
+        screen.run()
+        self.assertEqual(screen.commands, [["ru-direct-ports", "add", "587"]])
+        self.assertIn("Значение 25 команда не принимает.", screen.text)
+        # Учебный переход на запасной транспорт короче трёх минут программа не принимает.
+        screen = Screen("entry", [])
+        keys = path_keys(screen.session, "Выход в интернет", "Пути до EXIT", "Учебный переход на запасной транспорт")
+        screen.answers = keys + ["1", "2", "3", ""]
+        screen.run()
+        self.assertEqual(screen.commands, [["exit-path", "transport-drill", "--minutes", "3"]])
+
+    def test_refusal_covers_every_server(self) -> None:
+        # Отказ от подтверждения относится ко всем серверам, а не только к первому.
+        screen = Screen("entry", ["5", "н"])
+        node = menu_module.Node("Проверка", command="awg-health --strict", where="any", everywhere=True,
+                                confirm="Продолжить?")
+        screen.menu.perform(node)
+        self.assertEqual(screen.runner.lines, [])
+        self.assertEqual(screen.text.count("Отменено."), 1)
+
+    def test_other_servers_wait_for_the_full_deploy(self) -> None:
+        # После обновления только терминала программы канала ещё нет: меню говорит,
+        # что сделать, вместо отказа шлюза «команда не входит в список».
+        screen = Screen("entry", [])
+        screen.runner.remote_installed = lambda: False
+        screen.answers = path_keys(screen.session, "Состояние и проверка", "Строгая проверка") + ["2", ""]
+        screen.run()
+        self.assertEqual(screen.runner.lines, [])
+        self.assertIn("ещё не установлены: выполните kalimera-deploy --resume", screen.text)
+        # О частичном обновлении главное меню ENTRY говорит сразу.
+        self.assertIn("Сервер обновлён не полностью", " ".join(screen.text.split()))
+        self.assertNotIn("Сервер обновлён не полностью", " ".join(Screen("entry", []).run().text.split()))
+        # Действие этого сервера выполняется как обычно.
+        screen = Screen("entry", [])
+        screen.runner.remote_installed = lambda: False
+        screen.answers = path_keys(screen.session, "Состояние и проверка", "Строгая проверка") + ["1", ""]
+        screen.run()
+        self.assertEqual(screen.commands, [["awg-health", "--strict"]])
 
     def test_leaving_the_menu(self) -> None:
         for answers in (["q"], ["0"], [""], []):
@@ -581,22 +656,48 @@ class DeviceTests(unittest.TestCase):
         self.assertNotIn("laptop", screen.text)
 
     def test_new_vless_device_gets_a_link_for_the_first_setup(self) -> None:
-        screen = self.screen("entry", ["Добавить устройство", "2", "iphone", "", ""]).run()
+        listing = OPEN + ["kalimera-on", "front", "vless-user", "list", "--json"]
+        screen = self.screen("entry", ["Добавить устройство", "2", "iphone", "д", ""]).run()
         self.assertEqual(screen.runner.lines, [
             ["sudo", PASSWORD, "kalimera-on", "front", "vless-user", "create", "iphone"],
+            listing,
             ["sudo", PASSWORD, "kalimera-on", "front", "vless-user", "subscription", "iphone", "--open", "1"],
         ])
+        # Enter после вывода команды ссылку в интернет не открывает: нужно явное «да».
+        screen = self.screen("entry", ["Добавить устройство", "2", "iphone", "", ""]).run()
+        self.assertEqual(screen.runner.lines[1:], [listing])
         # Когда включены оба входа, меню спрашивает, каким пользоваться.
         screen = self.screen("entry", ["Добавить устройство", "2", "iphone", "2", "н", ""],
                              front_direct_enabled=True, front_cdn_enabled=True).run()
-        self.assertEqual(screen.commands, [["kalimera-on", "front", "vless-user", "create", "iphone", "direct"]])
+        self.assertEqual(screen.commands[0], ["kalimera-on", "front", "vless-user", "create", "iphone", "direct"])
         # Недопустимое имя спрашивается снова.
         screen = self.screen("entry", ["Добавить устройство", "2", "мой телефон", "iphone", "н", ""]).run()
-        self.assertEqual(screen.commands, [["kalimera-on", "front", "vless-user", "create", "iphone"]])
+        self.assertEqual(screen.commands[0], ["kalimera-on", "front", "vless-user", "create", "iphone"])
+
+    def test_front_without_subscription_offers_no_link_actions(self) -> None:
+        off = json.dumps({"schema": 1, "subscription": False, "users": json.loads(VLESS_USERS)["users"]})
+        screen = self.screen("entry", ["Добавить устройство", "2", "iphone", ""])
+        screen.runner.outputs[("kalimera-on", "front", "vless-user", "list", "--json")] = (0, off, "")
+        screen.run()
+        self.assertNotIn("subscription", " ".join(map(str, screen.commands)))
+        self.assertIn("Подписка на этом FRONT выключена", screen.text)
+        self.assertNotIn("Открыть ссылку подписки на час", screen.text)
+        # В действиях устройства вместо ссылок - пояснение; профиль файлом остаётся.
+        screen = self.screen("entry", ["Все устройства", "3", "1", ""])
+        screen.runner.outputs[("kalimera-on", "front", "vless-user", "list", "--json")] = (0, off, "")
+        screen.run()
+        self.assertIn("Подписка на этом FRONT выключена", screen.text)
+        self.assertNotIn("Открыть ссылку подписки для настройки нового телефона", screen.text)
+        self.assertIn("Профиль JSON для импорта вручную", screen.text)
+        self.assertNotIn("subscription", " ".join(map(str, screen.commands)))
 
     def test_new_amneziawg_device_gets_a_profile(self) -> None:
         screen = self.screen("entry", ["Добавить устройство", "1", "laptop2", "1", ""]).run()
         self.assertEqual(screen.runner.lines, [OPEN + ["vpn-user", "laptop2", "balanced"]])
+        # Имя-команду vpn-user принял бы за действие: «delete balanced» вместо нового устройства.
+        screen = self.screen("entry", ["Добавить устройство", "1", "delete", "--help", "-x", "laptop2", "1", ""]).run()
+        self.assertEqual(screen.commands, [["vpn-user", "laptop2", "balanced"]])
+        self.assertIn("«delete» - слово команды, так назвать нельзя.", screen.text)
         screen = self.screen("entry", ["Добавить устройство", "1", "laptop2", "4", ""]).run()
         self.assertEqual(screen.commands, [["vpn-user", "laptop2", "mobile"]])
         # Без FRONT вопроса о виде подключения нет.
@@ -606,13 +707,19 @@ class DeviceTests(unittest.TestCase):
     def test_reserve_cascade_profiles_are_pasted_and_sent_in_stdin(self) -> None:
         profile = {"outbounds": [{"tag": "proxy", "protocol": "vless"}], "remarks": "резерв"}
         pasted = json.dumps(profile, ensure_ascii=False, indent=2).splitlines()
-        answers = ["Все устройства", "3", "8", *pasted, "д", "{", '"обрыв": 1', "", *pasted, "н", ""]
+        answers = ["Все устройства", "3", "8", *pasted, "д", "{", '"обрыв": 1', "", *pasted, "н", "н", ""]
         screen = self.screen("entry", answers).run()
         line = ["sudo", PASSWORD, "kalimera-on", "front", "vless-user", "auto", "phone", "-"]
         self.assertIn(line, screen.runner.lines)
         sent = screen.runner.data[screen.runner.lines.index(line)]
         self.assertEqual(json.loads(sent.decode("utf-8")), [profile, profile])
         self.assertIn("Это не JSON профиля", screen.text)
+        # Свой выбор групп для профиля с резервом: ключ --direct.
+        screen = self.screen("entry", ["Все устройства", "3", "8", *pasted, "н", "д", "3 4", ""]).run()
+        self.assertIn(["kalimera-on", "front", "vless-user", "auto", "phone", "-", "--direct", "gov,banks"],
+                      screen.commands)
+        # Ctrl+C во время вставки отменяет действие, а не закрывает меню.
+        self.assertIsNone(menu_module.read_json_paste(lambda _prompt: (_ for _ in ()).throw(KeyboardInterrupt)))
         # Пустая строка вместо JSON отменяет действие.
         screen = self.screen("entry", ["Все устройства", "3", "8", ""]).run()
         self.assertNotIn("auto", " ".join(map(str, screen.commands)))
@@ -641,7 +748,7 @@ class DeviceTests(unittest.TestCase):
 def route(**changes: object) -> dict:
     answer = {
         "domain": "example.com", "owner": None, "warp_bypass": "", "children": [], "addresses": [
-            {"address": "203.0.113.5", "sets": []}],
+            {"address": "203.0.113.5", "sets": []}, {"address": "198.51.100.77", "sets": ["force_ru", "ru"]}],
         "awg": {"path": "exit", "text": "через EXIT, дальше через Cloudflare WARP", "why": "адрес зарубежный"},
         "vless": {"path": "exit", "text": "через EXIT, дальше через Cloudflare WARP", "why": "адрес зарубежный"},
         "phone": {"way": "cascade", "rule": "", "group": "", "other_groups": [], "text": "через каскад"},
@@ -655,7 +762,9 @@ class RouteTests(unittest.TestCase):
     def screen(self, answer: dict, answers: list, devices: dict | None = None, **changes: object) -> Screen:
         screen = Screen("entry", [], **changes)
         screen.answers = path_keys(screen.session, "Сайты и маршруты", "Куда идёт сайт и как") + answers
-        screen.runner.outputs[("domain-route", "--json", "example.com")] = (0, json.dumps({"answers": [answer]}), "")
+        screen.runner.outputs[("domain-route", "--json", "example.com")] = (0, json.dumps({
+            "answers": [answer], "assumptions": ["Ответ для AmneziaWG верен, пока устройство спрашивает DNS у каскада."],
+        }), "")
         screen.runner.outputs[("kalimera-on", "front", "vless-user", "route", "--json", "example.com")] = (
             0, json.dumps({"devices": devices if devices is not None else {
                 "phone": {"routes": {"example.com": ["direct", "example.com"]}, "profile": "subscription"},
@@ -679,6 +788,9 @@ class RouteTests(unittest.TestCase):
         self.assertRegex(text, r"VLESS на телефоне +через каскад")
         self.assertRegex(text, r"phone +· напрямую с телефона \(example\.com\)")
         self.assertRegex(text, r"tablet +через каскад · профиль устарел")
+        # Адреса показаны с наборами, в которых лежат, и оговорки ответа названы.
+        self.assertRegex(text, r"Адреса +203\.0\.113\.5, 198\.51\.100\.77 \(ru-domain, российские сети\)")
+        self.assertIn("Ответ для AmneziaWG верен, пока устройство спрашивает DNS у каскада.", text)
         # Оба ответа получены без пароля.
         self.assertEqual(screen.runner.lines, [
             OPEN + ["domain-route", "--json", "example.com"],

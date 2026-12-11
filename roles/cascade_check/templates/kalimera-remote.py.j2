@@ -22,14 +22,18 @@ from __future__ import annotations
 import base64
 import binascii
 import codecs
+import fcntl
 import json
 import os
+import pty
 import re
 import select
 import shutil
 import signal
+import struct
 import subprocess
 import sys
+import termios
 import threading
 import time
 from pathlib import Path
@@ -38,16 +42,17 @@ ROLE = {{ awg_node_role | default('') | to_json }}
 ENABLED = {{ 'True' if (cascade_check_remote_enabled | default(true) | bool) else 'False' }}
 GATEWAY = "/usr/local/libexec/kalimera-admin-command"
 PASSWORD_GATEWAY = {{ security_admin_password_command_path | default('/usr/local/libexec/kalimera-admin-password') | to_json }}
-STATUS = "/usr/local/sbin/kalimera-status"
+SSH = "/usr/bin/ssh"
 REPORT_USER = {{ security_cascade_report_user | default('kalimera-report') | to_json }}
 KNOWN_HOSTS = {{ cascade_check_known_hosts_path | default('/etc/kalimera/cascade-check/known_hosts') | to_json }}
 VIEW_KEY = Path({{ cascade_check_remote_view_key_path | default('/etc/kalimera/cascade-check/remote-view_ed25519') | to_json }})
 ADMIN_KEY = Path({{ cascade_check_remote_admin_key_path | default('/etc/awg/remote-control/id_ed25519') | to_json }})
 # Отметки «канал установлен»: их пишет deploy на ENTRY после того, как ключи
 # приняты сервером. Без отметки программа не открывает SSH: отказ в ключе на том
-# сервере - это неудачный вход, а их считает Fail2Ban.
+# сервере - это неудачный вход, а их считает Fail2Ban. Там же лежит отметка
+# «сервер отказал»: она закрывает оба ключа, переживает перезагрузку ENTRY и
+# снимается только новой установкой канала.
 READY_DIR = Path({{ cascade_check_remote_ready_dir | default('/etc/kalimera/cascade-check/remote') | to_json }})
-DENIED_DIR = Path("/run/kalimera-remote")
 {% if awg_node_role | default('') == 'entry' %}
 TARGETS = {
     "exit": ({{ cascade_check_exit_host | default('') | trim | to_json }}, {{ cascade_check_exit_port | default(22) | int }}),
@@ -68,8 +73,13 @@ MAX_REQUEST_BYTES = 1572864
 MAX_INPUT_BYTES = 1048576
 MAX_ARGUMENTS = 220
 MAX_ARGUMENT_BYTES = 512
+# Строка без перевода длиннее этого показывается, не дожидаясь перевода: сервер
+# не может заставить ENTRY копить вывод в памяти.
+MAX_PENDING_CHARS = 65536
 CONNECT_TIMEOUT = 10
-# Сколько ждать команду: проверки идут минуты, обновления ОС - десятки минут.
+# Сколько ENTRY ждёт команду: проверки идут минуты, обновления ОС - десятки
+# минут. Просмотр по истечении срока останавливается и на сервере; изменение
+# сервер не обрывает никогда: оно дорабатывает до конца, как при запуске на месте.
 DEFAULT_TIMEOUT = 240
 TIMEOUTS = {
     "kalimera-test": 900,
@@ -80,6 +90,9 @@ TIMEOUTS = {
     "awg-health": 600,
     "server-audit": 600,
 }
+# После непонятного сбоя до входа (обрыв при обмене ключами) канал до сервера
+# закрыт на это время: такие обрывы Fail2Ban сервера тоже считает.
+HANDSHAKE_BLOCK_SECONDS = 43200
 
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$")
 DOMAIN_RE = re.compile(r"^[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$")
@@ -115,15 +128,6 @@ ADMIN_FORMS = {
     "exit-warp": {("on",), ("off",), ("transport", "wireguard"), ("transport", "masque"), ("transport", "auto")},
     "telegram-test": {()},
     "controller-backup": {("export",)},
-}
-# Вывод этих форм в терминале ENTRY оформляется так же, как у местных команд.
-RENDER_TITLES = {
-    ("self-heal",): "самовосстановление",
-    ("self-heal", "status"): "самовосстановление",
-    ("f2b-reset",): "блокировки Fail2Ban",
-    ("f2b-reset", "status"): "блокировки Fail2Ban",
-    ("ssh-key-audit",): "ключи SSH root",
-    ("ssh-key-audit", "status"): "ключи SSH root",
 }
 FORMS_TEXT = """\
 Просмотр, без пароля:
@@ -260,13 +264,11 @@ def clean_text(text: str) -> str:
 class Relay:
     """Поток другого сервера: в терминал - очищенный текст, в файл или конвейер - как есть."""
 
-    def __init__(self, sink, terminal: bool, collect: bool = False) -> None:
+    def __init__(self, sink, terminal: bool) -> None:
         self.sink = sink
         self.terminal = terminal
-        self.collect = collect
         self.decoder = codecs.getincrementaldecoder("utf-8")("replace")
         self.pending = ""
-        self.kept: list = []
         self.tail = ""
         self.broken = False
 
@@ -281,13 +283,10 @@ class Relay:
 
     def _emit(self, text: str) -> None:
         self.tail = (self.tail + text)[-4000:]
-        if self.collect:
-            self.kept.append(text)
-        else:
-            self._write(clean_text(text).encode("utf-8", "replace"))
+        self._write(clean_text(text).encode("utf-8", "replace"))
 
     def feed(self, data: bytes) -> None:
-        if not self.terminal and not self.collect:
+        if not self.terminal:
             self.tail = (self.tail + data.decode("utf-8", "replace"))[-4000:]
             self._write(data)
             return
@@ -296,6 +295,9 @@ class Relay:
         if separator:
             self._emit(head + "\n")
             self.pending = rest
+        if len(self.pending) > MAX_PENDING_CHARS:
+            self._emit(self.pending)
+            self.pending = ""
 
     def idle(self) -> None:
         # Строка без перевода (ход проверки) показывается, когда в ней нет
@@ -310,46 +312,47 @@ class Relay:
             self._emit(self.pending)
             self.pending = ""
 
-    def text(self) -> str:
-        return "".join(self.kept)
 
+def pump(process: subprocess.Popen, streams: dict, timeout: float | None, stop_when_broken: bool) -> int | None:
+    """Читать вывод процесса до конца: {дескриптор: Relay}. None - время вышло или слушать некому.
 
-def pump(process: subprocess.Popen, relays: dict, timeout: float, stop_when_broken: bool) -> int | None:
-    """Читать stdout и stderr процесса до конца; None - время вышло."""
-    streams = {stream.fileno(): relay for stream, relay in relays.items()}
-    deadline = time.monotonic() + timeout
+    Дескрипторы закрывает вызывающий. Когда сам процесс закончился, а его вывод
+    держит открытым оставленный им фоновый процесс, чтение прекращается, как
+    только вывод затих.
+    """
+    relays = list(streams.values())
+    left = dict(streams)
+    deadline = None if timeout is None else time.monotonic() + timeout
     try:
-        while streams:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
+        while left:
+            if deadline is not None and time.monotonic() >= deadline:
                 return None
-            ready, _write, _error = select.select(list(streams), [], [], min(remaining, 0.3))
+            ready, _write, _error = select.select(list(left), [], [], 0.3)
             if not ready:
-                for relay in streams.values():
+                for relay in left.values():
                     relay.idle()
+                if process.poll() is not None:
+                    break
                 continue
             for descriptor in ready:
-                data = os.read(descriptor, 65536)
+                try:
+                    data = os.read(descriptor, 65536)
+                except OSError:
+                    # Псевдотерминал отвечает ошибкой, когда его закрыла команда.
+                    data = b""
                 if data:
-                    streams[descriptor].feed(data)
+                    left[descriptor].feed(data)
                 else:
-                    streams.pop(descriptor).close()
-            if stop_when_broken and any(relay.broken for relay in relays.values()):
+                    left.pop(descriptor).close()
+            if stop_when_broken and any(relay.broken for relay in relays):
                 return None
         try:
-            return process.wait(timeout=max(1.0, deadline - time.monotonic()))
+            return process.wait(timeout=None if deadline is None else max(1.0, deadline - time.monotonic()))
         except subprocess.TimeoutExpired:
             return None
     finally:
-        # Недочитанное показывается, каналы закрываются: процесс, который ещё
-        # пишет, после этого останавливает вызывающий.
-        for stream, relay in relays.items():
-            if stream.fileno() in streams:
-                relay.close()
-            try:
-                stream.close()
-            except OSError:
-                pass
+        for relay in left.values():
+            relay.close()
 
 
 def feed_input(stream, data: bytes) -> threading.Thread:
@@ -386,7 +389,25 @@ def stop(process: subprocess.Popen, group: bool = False) -> None:
             continue
 
 
+def close_all(*streams: object) -> None:
+    for stream in streams:
+        try:
+            if isinstance(stream, int):
+                os.close(stream)
+            elif stream is not None:
+                stream.close()
+        except OSError:
+            pass
+
+
 # --- ENTRY: отправить команду на другой сервер ---
+
+ADVICE = "Выполните kalimera-deploy --resume: он установит канал на всех серверах."
+# Строки самого ssh. Вывод команды сервера в них не попадает по началу строки.
+DENIED_RE = re.compile(r"(?m)^\S+@\S+: Permission denied \(")
+HOST_KEY_RE = re.compile(r"(?m)^(Host key verification failed\.|No \S+ host key is known for |@ +WARNING: REMOTE HOST)")
+UNREACHABLE_RE = re.compile(r"(?m)^ssh: (connect to host \S+ port \d+: |Could not resolve hostname )")
+SESSION_RE = re.compile(r"(?m)^(client_loop: |Timeout, server \S+ not responding|Connection to \S+ closed)")
 
 
 def target_title(target: str) -> str:
@@ -406,44 +427,76 @@ def public_key(path: Path) -> str:
     return " ".join(fields[:2]) if len(fields) >= 2 else ""
 
 
+def blocked(target: str) -> str | None:
+    """Отметка «сервер отказал»: почему канал закрыт, или None."""
+    path = READY_DIR / f"{target}.blocked"
+    try:
+        record = json.loads(path.read_text(encoding="utf-8"))
+        reason, until = str(record["reason"]), int(record["until"])
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError, KeyError, TypeError):
+        # Отметка не читается: канал закрыт, пока deploy не установит его заново.
+        reason, until = "denied", 0
+    title = target_title(target)
+    if until and time.time() >= until:
+        try:
+            path.unlink()
+        except OSError:
+            pass
+        return None
+    if reason == "host-key":
+        return (f"Ключ SSH сервера {title} не совпал с записанным на ENTRY: сервер заменён или переустановлен. "
+                f"Канал до него закрыт до новой установки. {ADVICE}")
+    if reason == "handshake":
+        return (f"Соединение с сервером {title} недавно оборвалось до входа. Такие обрывы считает Fail2Ban, "
+                f"поэтому канал закрыт на несколько часов. Состояние сервера: cascade-check. Открыть канал "
+                f"раньше: kalimera-deploy --resume.")
+    return (f"{title} отказал ключу ENTRY. Повторные попытки считает Fail2Ban и может закрыть ENTRY доступ к "
+            f"серверу, поэтому канал до него закрыт. {ADVICE}")
+
+
+def block(target: str, reason: str, seconds: int = 0) -> None:
+    """Закрыть канал до сервера для обоих ключей; seconds=0 - до новой установки канала."""
+    record = {"reason": reason, "since": int(time.time()), "until": int(time.time()) + seconds if seconds else 0}
+    try:
+        READY_DIR.mkdir(mode=0o750, parents=True, exist_ok=True)
+        temporary = READY_DIR / f".{target}.blocked.{os.getpid()}"
+        temporary.write_text(json.dumps(record) + "\n", encoding="utf-8")
+        os.replace(temporary, READY_DIR / f"{target}.blocked")
+    except OSError:
+        pass
+
+
 def channel_problem(target: str, kind: str, key: Path) -> str | None:
     """Почему SSH открывать нельзя; None - канал установлен этим ключом."""
     host, port = TARGETS[target]
     title = target_title(target)
-    advice = "Выполните kalimera-deploy --resume: он установит канал на всех серверах."
+    refused = blocked(target)
+    if refused is not None:
+        return refused
     if not key.is_file():
         if kind == "admin":
             return (f"Ключа изменений на ENTRY нет: он лежит в защищённом хранилище (kalimera-secretctl status) "
-                    f"и создаётся при deploy. {advice}")
-        return f"Ключа просмотра на ENTRY нет. {advice}"
+                    f"и создаётся при deploy. {ADVICE}")
+        return f"Ключа просмотра на ENTRY нет. {ADVICE}"
     try:
         lines = (READY_DIR / target).read_text(encoding="utf-8").splitlines()
     except (OSError, UnicodeDecodeError):
-        return f"Канал до сервера {title} ещё не установлен. {advice}"
+        return f"Канал до сервера {title} ещё не установлен. {ADVICE}"
     if not lines or lines[0].split() != [host, str(port)]:
-        return f"Канал установлен до прежнего адреса сервера {title}. {advice}"
+        return f"Канал установлен до прежнего адреса сервера {title}. {ADVICE}"
     accepted = {line.split(" ", 1)[0]: line.split(" ", 1)[1].strip() for line in lines[1:] if " " in line}
     mine = public_key(key)
     if not mine or accepted.get(kind) != mine:
-        return f"{title} принимает другой ключ ENTRY, не нынешний. {advice}"
-    if (DENIED_DIR / f"{target}.{kind}").exists():
-        return (f"{title} недавно отказал ключу ENTRY. Повторные попытки считает Fail2Ban и может закрыть ENTRY "
-                f"доступ к серверу, поэтому команда не отправлена. {advice}")
+        return f"{title} принимает другой ключ ENTRY, не нынешний. {ADVICE}"
     return None
-
-
-def remember_denial(target: str, kind: str) -> None:
-    try:
-        DENIED_DIR.mkdir(mode=0o700, exist_ok=True)
-        (DENIED_DIR / f"{target}.{kind}").write_text(str(int(time.time())) + "\n", encoding="ascii")
-    except OSError:
-        pass
 
 
 def ssh_command(target: str, key: Path) -> list:
     host, port = TARGETS[target]
     return [
-        "ssh", "-F", "/dev/null", "-T",
+        SSH, "-F", "/dev/null", "-T",
         "-o", "BatchMode=yes", "-o", f"ConnectTimeout={CONNECT_TIMEOUT}", "-o", "ConnectionAttempts=1",
         "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=4",
         "-o", "IdentitiesOnly=yes", "-o", "PasswordAuthentication=no",
@@ -453,20 +506,25 @@ def ssh_command(target: str, key: Path) -> list:
     ]
 
 
-def explain_ssh_failure(target: str, kind: str, text: str) -> str:
+def explain_ssh_failure(target: str, text: str) -> str:
+    """Причина сбоя ssh (код 255) и, если сервер мог счесть его неудачным входом, закрытие канала."""
     title = target_title(target)
-    lowered = text.lower()
-    if "permission denied" in lowered:
-        remember_denial(target, kind)
+    if DENIED_RE.search(text):
+        block(target, "denied")
         return (f"{title} не принял ключ ENTRY. Не повторяйте команду: неудачные входы считает Fail2Ban. "
-                "Выполните kalimera-deploy --resume, он заново установит канал.")
-    if "host key verification failed" in lowered or "host key" in lowered:
+                f"Канал до сервера закрыт до новой установки. {ADVICE}")
+    if HOST_KEY_RE.search(text):
+        block(target, "host-key")
         return (f"Ключ SSH сервера {title} не совпал с записанным на ENTRY: сервер заменён или переустановлен. "
-                "Команда не выполнена. Если это ожидаемо, выполните kalimera-deploy --resume.")
-    if "timed out" in lowered or "no route" in lowered or "refused" in lowered or "unreachable" in lowered:
+                f"Команда не выполнена, канал до сервера закрыт до новой установки. {ADVICE}")
+    if UNREACHABLE_RE.search(text):
         return f"{title} не отвечает по SSH: сервер недоступен или закрыт для ENTRY. Проверка: cascade-check."
+    if SESSION_RE.search(text):
+        return f"Связь с сервером {title} прервалась во время команды. Проверьте её итог на сервере."
+    block(target, "handshake", HANDSHAKE_BLOCK_SECONDS)
     lines = [line for line in text.strip().splitlines() if line.strip()]
-    return f"Соединение с сервером {title} не удалось" + (f": {clean_text(lines[-1])[:200]}" if lines else ".")
+    return (f"Соединение с сервером {title} оборвалось до входа" + (f": {clean_text(lines[-1])[:200]}" if lines else "")
+            + ". Такие обрывы считает Fail2Ban, поэтому канал закрыт на несколько часов. Проверка: cascade-check.")
 
 
 def call(tier: str, target: str, argv: list) -> int:
@@ -491,6 +549,9 @@ def call(tier: str, target: str, argv: list) -> int:
               file=sys.stderr)
         print(f"  sudo {PASSWORD_GATEWAY} kalimera-on {target} " + " ".join(argv), file=sys.stderr)
         return 2
+    if argv == ["controller-backup", "export"] and sys.stdout.isatty():
+        # Копия - двоичный файл: в терминал она не печатается, как и на самом сервере.
+        fail(f"Перенаправьте вывод в файл: kalimera-on {target} controller-backup export > controller.kbk", 2)
     key = ADMIN_KEY if kind == "admin" else VIEW_KEY
     problem = channel_problem(target, kind, key)
     if problem is not None:
@@ -513,8 +574,7 @@ def call(tier: str, target: str, argv: list) -> int:
         "input": base64.b64encode(data).decode("ascii"),
         "terminal": terminal,
     }, ensure_ascii=False).encode("utf-8")
-    render = RENDER_TITLES.get(tuple(argv)) if out_terminal and os.access(STATUS, os.X_OK) else None
-    out = Relay(sys.stdout.buffer, out_terminal, collect=render is not None)
+    out = Relay(sys.stdout.buffer, out_terminal)
     err = Relay(sys.stderr.buffer, sys.stderr.isatty())
     try:
         process = subprocess.Popen(ssh_command(target, key), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -523,38 +583,43 @@ def call(tier: str, target: str, argv: list) -> int:
         fail(f"ssh не запустился: {type(error).__name__}", 1)
     feed_input(process.stdin, request)
     timeout = CONNECT_TIMEOUT + TIMEOUTS.get(argv[0], DEFAULT_TIMEOUT)
+    finishes = " Изменение на сервере дорабатывает до конца само; проверьте его итог." if kind == "admin" else ""
     try:
-        code = pump(process, {process.stdout: out, process.stderr: err}, timeout, stop_when_broken=False)
+        code = pump(process, {process.stdout.fileno(): out, process.stderr.fileno(): err}, timeout,
+                    stop_when_broken=False)
     except KeyboardInterrupt:
         stop(process)
-        if kind == "admin":
-            print(f"\nСвязь прервана. Команда на сервере {title} могла уже начаться: она доработает до конца сама.",
-                  file=sys.stderr)
+        close_all(process.stdout, process.stderr)
+        print(f"\nСвязь с сервером {title} закрыта." + finishes, file=sys.stderr)
         return 130
     if code is None:
         stop(process)
-        print(f"{title} не закончил команду за {timeout} с: связь закрыта."
-              + (" Изменение на сервере доработает до конца само; проверьте его состояние." if kind == "admin" else ""),
-              file=sys.stderr)
+        close_all(process.stdout, process.stderr)
+        print(f"{title} не закончил команду за {timeout} с: связь закрыта." + finishes, file=sys.stderr)
         return 124
+    close_all(process.stdout, process.stderr)
     if code == 255:
-        print(explain_ssh_failure(target, kind, err.tail), file=sys.stderr)
+        print(explain_ssh_failure(target, err.tail), file=sys.stderr)
         return 1
-    if render is not None:
-        text = out.text()
-        if code == 0 and text.strip():
-            subprocess.run([STATUS, "--render", f"{render} · {title}"], input=clean_text(text).encode("utf-8"),
-                           check=False)
-        else:
-            sys.stdout.write(clean_text(text))
-            sys.stdout.flush()
-    return code
+    return 128 - code if code < 0 else code
 
 
 # --- FRONT и EXIT: выполнить команду, присланную ENTRY ---
 
 
-def child_environment(terminal: object) -> dict:
+def terminal_size(terminal: object) -> tuple | None:
+    """(столбцы, строки) терминала ENTRY или None: вывод читает программа."""
+    if not isinstance(terminal, dict):
+        return None
+    columns, lines = terminal.get("columns"), terminal.get("lines")
+    if isinstance(columns, int) and isinstance(lines, int) and not isinstance(columns, bool) \
+            and 20 <= columns <= 500 and 5 <= lines <= 500:
+        return columns, lines
+    return None
+
+
+def child_environment(size: tuple | None) -> dict:
+    """Окружение команды собирается заново: от ключа ENTRY и sudo в него ничего не попадает."""
     environment = {
         "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
         "HOME": "/root",
@@ -562,19 +627,12 @@ def child_environment(terminal: object) -> dict:
         "USER": "root",
         "LANG": "C.UTF-8",
         "LESSHISTFILE": "-",
+        "PAGER": "cat",
+        "SYSTEMD_PAGER": "cat",
         "TERM": "dumb",
     }
-    # На ENTRY вывод читает человек в терминале: программы каскада печатают тот
-    # же экран, что в терминале самого сервера. Без терминала - прежний текст.
-    if isinstance(terminal, dict):
-        columns, lines = terminal.get("columns"), terminal.get("lines")
-        if isinstance(columns, int) and isinstance(lines, int) and 20 <= columns <= 500 and 5 <= lines <= 500:
-            environment.update({
-                "TERM": "xterm-256color",
-                "COLUMNS": str(columns),
-                "LINES": str(lines),
-                "KALIMERA_REPORT_STYLE": "fancy",
-            })
+    if size is not None:
+        environment.update({"TERM": "xterm-256color", "COLUMNS": str(size[0]), "LINES": str(size[1])})
     return environment
 
 
@@ -584,11 +642,42 @@ def read_request() -> dict:
         fail("Запрос ENTRY слишком большой.", 2)
     try:
         request = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError):
+    except (UnicodeDecodeError, ValueError, RecursionError):
         fail("Запрос ENTRY не разобран.", 2)
     if not isinstance(request, dict) or request.get("version") != 1 or not valid_arguments(request.get("argv")):
         fail("Запрос ENTRY не разобран.", 2)
     return request
+
+
+def start(argv: list, takes_input: bool, size: tuple | None) -> tuple:
+    """Запустить команду через шлюз: (процесс, {дескриптор: Relay}, что закрыть после).
+
+    На ENTRY вывод читает человек - команда получает псевдотерминал и печатает
+    тот же экран, что в терминале самого сервера; вложенные в неё конвейеры
+    остаются конвейерами. Иначе у неё обычные каналы и прежний текст для программ.
+    Вопросов команда не задаёт: stdin закрыт или несёт присланные данные.
+    """
+    options = {
+        "stdin": subprocess.PIPE if takes_input else subprocess.DEVNULL,
+        "env": child_environment(size), "cwd": "/", "start_new_session": True,
+    }
+    out = Relay(sys.stdout.buffer, False)
+    if size is None:
+        process = subprocess.Popen([GATEWAY, *argv], stdout=subprocess.PIPE, stderr=subprocess.PIPE, **options)
+        return (process, {process.stdout.fileno(): out, process.stderr.fileno(): Relay(sys.stderr.buffer, False)},
+                (process.stdout, process.stderr))
+    master, slave = pty.openpty()
+    try:
+        attributes = termios.tcgetattr(slave)
+        attributes[1] &= ~termios.OPOST
+        termios.tcsetattr(slave, termios.TCSANOW, attributes)
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", size[1], size[0], 0, 0))
+        process = subprocess.Popen([GATEWAY, *argv], stdout=slave, stderr=slave, **options)
+    except BaseException:
+        close_all(master, slave)
+        raise
+    os.close(slave)
+    return process, {master: out}, (master,)
 
 
 def serve(mode: str) -> int:
@@ -614,30 +703,29 @@ def serve(mode: str) -> int:
         fail("Запрос ENTRY не разобран.", 2)
     if not os.access(GATEWAY, os.X_OK):
         fail("Шлюз администратора на этом сервере не установлен.", 127)
-    # Изменение не должно оборваться вместе со связью: команда уходит в свою
-    # сессию, а программа дочитывает её вывод, даже когда ENTRY уже не слушает.
+    # Изменение не должно оборваться вместе со связью и по времени: команда
+    # уходит в свою сессию, а программа дочитывает её вывод, даже когда ENTRY
+    # уже не слушает. Обработчик, а не SIG_IGN: команде он не наследуется.
     if kind == "admin":
-        signal.signal(signal.SIGHUP, signal.SIG_IGN)
+        signal.signal(signal.SIGHUP, lambda *_arguments: None)
     try:
-        process = subprocess.Popen(
-            [GATEWAY, *argv],
-            stdin=subprocess.PIPE if takes_input else subprocess.DEVNULL,
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            env=child_environment(request.get("terminal")), cwd="/", start_new_session=True,
-        )
+        process, streams, owned = start(argv, takes_input, terminal_size(request.get("terminal")))
     except OSError as error:
         fail(f"Команда не запустилась: {type(error).__name__}", 126)
     if takes_input:
         feed_input(process.stdin, data)
-    out = Relay(sys.stdout.buffer, False)
-    err = Relay(sys.stderr.buffer, False)
-    timeout = TIMEOUTS.get(argv[0], DEFAULT_TIMEOUT)
-    code = pump(process, {process.stdout: out, process.stderr: err}, timeout, stop_when_broken=kind != "admin")
-    if code is None:
-        stop(process, group=True)
-        if not (out.broken or err.broken):
-            print(f"Команда не закончилась за {timeout} с и остановлена.", file=sys.stderr)
-        return 124
+    timeout = None if kind == "admin" else TIMEOUTS.get(argv[0], DEFAULT_TIMEOUT)
+    try:
+        code = pump(process, streams, timeout, stop_when_broken=kind != "admin")
+        if code is None:
+            # Только просмотр: время вышло или ENTRY перестал слушать.
+            silent = any(relay.broken for relay in streams.values())
+            stop(process, group=True)
+            if not silent:
+                print(f"Команда не закончилась за {timeout} с и остановлена.", file=sys.stderr)
+            return 124
+    finally:
+        close_all(*owned)
     if code < 0:
         return 128 - code
     # 255 - код самого ssh на стороне ENTRY: команде он не отдаётся.

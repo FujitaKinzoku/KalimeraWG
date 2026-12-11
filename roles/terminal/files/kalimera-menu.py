@@ -196,13 +196,17 @@ class KalimeraUi:
             print(line, file=self.stream)
 # <<< kalimera-ui
 
+REMOTE_MISSING = ("Команды других серверов с ENTRY ещё не установлены: выполните kalimera-deploy --resume "
+                  "(обновление только терминала их не ставит).")
 GATEWAY = "/usr/local/libexec/kalimera-admin-command"
 PASSWORD_GATEWAY = "/usr/local/libexec/kalimera-admin-password"
 REMOTE = "/usr/local/libexec/kalimera-remote"
 STATUS = "/usr/local/sbin/kalimera-status"
 
 VLESS_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$")
-AWG_NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
+AWG_NAME_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_-]{0,31}$")
+# Слова, которые vpn-user принимает за свои действия: именем устройства они быть не могут.
+AWG_RESERVED_NAMES = ("list", "export", "show", "delete", "del", "remove")
 DOMAIN_RE = re.compile(r"^(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$")
 IPV4_RE = re.compile(r"^(25[0-5]|2[0-4][0-9]|1?[0-9]?[0-9])(\.(25[0-5]|2[0-4][0-9]|1?[0-9]?[0-9])){3}$")
 NETWORK_RE = re.compile(r"^(25[0-5]|2[0-4][0-9]|1?[0-9]?[0-9])(\.(25[0-5]|2[0-4][0-9]|1?[0-9]?[0-9])){3}(/([0-9]|[12][0-9]|3[0-2]))?$")
@@ -224,12 +228,20 @@ DIRECT_GROUPS = (
 MAX_PASTE_BYTES = 262144
 MAX_RESERVES = 5
 BACK = object()
+# Код «действие не подтверждено»: команда не запускалась.
+DECLINED = -1
+# Наборы адресов ENTRY в словах списков (как печатает domain-route).
+SET_NAMES = {
+    "force_entry_bank": "entry-domain", "force_exit": "se-domain", "force_proxy": "proxy-domain",
+    "force_proxy_net": "proxy-address", "force_ru": "ru-domain", "ru": "российские сети",
+    "warp_bypass": "warp-bypass",
+}
 # Как параметры команд называются в справочнике.
 PLACEHOLDERS = {
     "domain": "ДОМЕН", "domains": "ДОМЕН...", "name": "ИМЯ", "hours": "ЧАСЫ", "group": "ГРУППА",
     "groups": "ГРУППА...", "path": "primary|standby", "address": "АДРЕС", "port": "ПОРТ", "time": "ЧЧ:ММ",
     "zone": "ЗОНА", "transport": "wireguard|masque|auto", "region": "КОД", "city": "КОД", "tls": "TLS-ИМЯ",
-    "servers": "IP[,IP]", "fingerprint": "SHA256:…",
+    "servers": "IP[,IP]", "pairs": "IP:TLS-ИМЯ[,IP:TLS-ИМЯ]", "urlpath": "ПУТЬ", "fingerprint": "SHA256:…",
 }
 
 
@@ -250,6 +262,7 @@ class Ask:
     hint: str = ""
     low: int = 0
     high: int = 0
+    forbidden: tuple = ()
 
 
 @dataclass
@@ -319,7 +332,8 @@ def expand(template: str, answers: dict) -> list:
         if match.group(2) == "?":
             if value:
                 argv.append(match.group(3))
-        elif value in (None, "", [], False):
+        elif value is None or value is False or (isinstance(value, (str, list, tuple)) and len(value) == 0):
+            # Число 0 - значение, а не «не задано»: ru-proxy traffic --top 0.
             continue
         elif match.group(2) == ":":
             argv.extend([match.group(3), str(value)])
@@ -348,7 +362,13 @@ class Runner:
     def run(self, line: list, capture: bool = False, data: bytes | None = None) -> tuple:
         try:
             if capture:
-                result = subprocess.run(line, capture_output=True, input=data, check=False)
+                # Вывод читает меню, вопросов такая команда не задаёт: stdin закрыт.
+                options = {"input": data} if data is not None else {"stdin": subprocess.DEVNULL}
+                try:
+                    result = subprocess.run(line, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False,
+                                            **options)
+                except KeyboardInterrupt:
+                    return 130, "", "Прервано."
                 return (result.returncode, result.stdout.decode("utf-8", "replace"),
                         result.stderr.decode("utf-8", "replace"))
             process = subprocess.Popen(line, stdin=subprocess.PIPE if data is not None else None)
@@ -356,7 +376,7 @@ class Runner:
                 try:
                     process.stdin.write(data)
                     process.stdin.close()
-                except (BrokenPipeError, OSError):
+                except (BrokenPipeError, OSError, KeyboardInterrupt):
                     pass
             while True:
                 # Ctrl+C получает и команда: меню ждёт, пока она закончится сама.
@@ -381,6 +401,10 @@ class Runner:
     def password_gateway(self) -> bool:
         """Есть ли второе имя шлюза, под которым sudo спрашивает пароль."""
         return os.access(PASSWORD_GATEWAY, os.X_OK)
+
+    def remote_installed(self) -> bool:
+        """Установлена ли программа команд других серверов (её ставит полный deploy)."""
+        return os.access(REMOTE, os.X_OK)
 
 
 class Session:
@@ -498,6 +522,13 @@ def clean_domain(value: str) -> str | None:
     return name if DOMAIN_RE.fullmatch(name) else None
 
 
+def picked(answer: str | None, count: int) -> int | None:
+    """Номер из ответа: только обычные цифры и только в пределах списка."""
+    if answer and answer.isascii() and answer.isdigit() and 1 <= int(answer) <= count:
+        return int(answer)
+    return None
+
+
 def split_words(value: str) -> list:
     return [word for word in re.split(r"[\s,;]+", value.strip()) if word]
 
@@ -512,7 +543,7 @@ def read_json_paste(read_line: object, limit: int = MAX_PASTE_BYTES) -> object:
     while True:
         try:
             line = read_line("")
-        except EOFError:
+        except (EOFError, KeyboardInterrupt, UnicodeError):
             line = None
         if line is None or (not line.strip() and not lines):
             return None
@@ -540,6 +571,8 @@ class Menu:
         self.reader = reader or input
         self.reload = reload
         self.finished = False
+        # Выдаёт ли FRONT ссылки подписки: известно после первого списка устройств VLESS.
+        self.subscription = True
 
     # Ввод и вывод.
 
@@ -554,12 +587,12 @@ class Menu:
         """Строка ответа; None - Ctrl+D или Ctrl+C: шаг назад."""
         try:
             return self.reader(prompt).strip()
-        except EOFError:
+        except (EOFError, KeyboardInterrupt):
             self.out("")
             return None
-        except KeyboardInterrupt:
-            self.out("")
-            return None
+        except UnicodeError:
+            # Байты не в UTF-8: ответ не разобран, вопрос будет задан снова.
+            return "\ufffd"
 
     def pause(self) -> None:
         self.read("  " + self.ui.paint("Enter - вернуться в меню ", "muted"))
@@ -581,8 +614,9 @@ class Menu:
             answer = self.read("  Номер (Enter - назад): ")
             if answer in (None, "", "0"):
                 return BACK
-            if answer.isdigit() and 1 <= int(answer) <= len(options):
-                return options[int(answer) - 1][0]
+            number = picked(answer, len(options))
+            if number is not None:
+                return options[number - 1][0]
             self.say("Введите номер из списка.", "WARN")
 
     def option_line(self, index: int, label: str, note: str) -> None:
@@ -650,12 +684,18 @@ class Menu:
                 return None
             return names
         if kind == "number":
-            if not answer.isdigit() or not question.low <= int(answer) <= question.high:
+            if not (answer.isascii() and answer.isdigit()) or not question.low <= int(answer) <= question.high:
                 self.say(f"Нужно число от {question.low} до {question.high}.", "WARN")
+                return None
+            if int(answer) in question.forbidden:
+                self.say(f"Значение {answer} команда не принимает.", "WARN")
                 return None
             return int(answer)
         if question.pattern is not None and not question.pattern.fullmatch(answer):
             self.say("Значение не подходит" + (f": {question.hint}." if question.hint else "."), "WARN")
+            return None
+        if answer.lower() in question.forbidden:
+            self.say(f"«{answer}» - слово команды, так назвать нельзя.", "WARN")
             return None
         return answer
 
@@ -668,7 +708,7 @@ class Menu:
             if answer in (None, ""):
                 return BACK
             words = split_words(answer)
-            if words and all(word.isdigit() and 1 <= int(word) <= len(options) for word in words):
+            if words and all(picked(word, len(options)) is not None for word in words):
                 chosen = []
                 for word in words:
                     value = options[int(word) - 1][0]
@@ -681,6 +721,8 @@ class Menu:
 
     def capture(self, argv: list, where: str) -> tuple:
         """Вывод команды просмотра: (код, stdout, stderr). Пароль такие команды не спрашивают."""
+        if not self.session.local(where) and not self.session.runner.remote_installed():
+            return 127, "", REMOTE_MISSING
         line, _password = self.session.command_line(argv, where)
         return self.session.runner.run(line, capture=True)
 
@@ -691,9 +733,12 @@ class Menu:
         place = "" if session.local(where) else f"  ·  на сервере {session.server_title(where)}"
         self.out("", "  " + self.ui.paint("Команда: ", "muted") + self.ui.paint(" ".join(argv), "strong")
                  + self.ui.paint(place, "muted"))
+        if not session.local(where) and not session.runner.remote_installed():
+            self.say(REMOTE_MISSING, "WARN")
+            return 127
         if confirm and not self.yes(confirm):
             self.say("Отменено.", "muted")
-            return 1
+            return DECLINED
         if password:
             self.say("Действие требует пароль sudo учётной записи администратора.", "muted")
         self.out("")
@@ -754,7 +799,11 @@ class Menu:
         for index, where in enumerate(places):
             if len(places) > 1:
                 self.out(*self.ui.section(self.session.server_title(where)))
-            self.execute(argv, where, confirm=node.confirm if index == 0 else "", pause=index == len(places) - 1)
+            code = self.execute(argv, where, confirm=node.confirm if index == 0 else "",
+                                pause=index == len(places) - 1)
+            if code == DECLINED:
+                # Отказ от действия относится ко всем серверам, а не к первому.
+                return
 
     def open(self, node: Node, path: tuple = ()) -> None:
         """Показать раздел и выполнять выбранное, пока не выбран выход."""
@@ -771,6 +820,11 @@ class Menu:
                 mark = " ›" if child.children else ""
                 self.option_line(index, child.title + mark, child.note)
             self.out("")
+            if not path and self.session.entry and not self.session.runner.remote_installed():
+                # Меню ставит и обновление только терминала, а команды других серверов и
+                # новые команды ENTRY - полный deploy: без него часть действий ответит отказом.
+                self.say("Сервер обновлён не полностью: действия других серверов и «куда идёт сайт» заработают "
+                         "после kalimera-deploy --resume.", "WARN")
             self.say("номер - выбрать · /слово - поиск · Enter - назад · q - выход", "muted")
             answer = self.read("  > ")
             if answer is None or answer.lower() in ("q", "й", "exit", "quit", "выход"):
@@ -780,13 +834,14 @@ class Menu:
                 if not path:
                     self.finished = True
                 return
-            if answer.startswith("/") or (not answer.isdigit() and len(answer) > 1):
-                self.search(answer.lstrip("/"))
+            number = picked(answer, len(current.children))
+            if number is None:
+                if answer.startswith("/") or (len(answer) > 1 and not answer.isdigit()):
+                    self.search(answer.lstrip("/"))
+                else:
+                    self.say("Введите номер пункта.", "WARN")
                 continue
-            if not answer.isdigit() or not 1 <= int(answer) <= len(current.children):
-                self.say("Введите номер пункта.", "WARN")
-                continue
-            child = current.children[int(answer) - 1]
+            child = current.children[number - 1]
             if child.children:
                 self.open(child, path + (child.title,))
             else:
@@ -839,13 +894,15 @@ class Menu:
             self.pause()
             return
         answer = self.read("  Номер действия (Enter - назад): ")
-        if answer and answer.isdigit() and 1 <= int(answer) <= min(len(found), 30):
-            path, node, kind = found[int(answer) - 1]
+        number = picked(answer, min(len(found), 30))
+        if number is not None:
+            path, node, kind = found[number - 1]
             if kind:
                 name = self.pick_device(kind, "Устройство")
                 if name is BACK:
                     return
-                real = vless_device_menu(name, self.session) if kind == "vless" else awg_device_menu(name)
+                real = vless_device_menu(name, self.session, self.subscription) if kind == "vless" \
+                    else awg_device_menu(name)
                 node = next((item for way, item in walk(real, path[:2])
                              if way[2:] == path[2:] and item.title == node.title), None)
                 if node is None:
@@ -872,6 +929,7 @@ class Menu:
                 notes.append("Список VLESS с FRONT не получен: " + first_line(error or out))
             else:
                 found += users
+                self.subscription = subscription_enabled(out)
         return found, notes
 
     def device_table(self, devices: list) -> None:
@@ -942,6 +1000,14 @@ def parse_vless_users(text: str) -> list | None:
     return found
 
 
+def subscription_enabled(text: str) -> bool:
+    """Выдаёт ли FRONT ссылки подписки (поле subscription ответа vless-user list --json)."""
+    try:
+        return bool(json.loads(text).get("subscription", True))
+    except (ValueError, AttributeError):
+        return True
+
+
 def walk(node: Node, path: tuple = ()) -> list:
     found = []
     for child in node.children:
@@ -955,8 +1021,12 @@ def walk(node: Node, path: tuple = ()) -> list:
 # --- Сценарии: устройства ---
 
 
-def vless_device_menu(name: str, session: Session) -> Node:
-    """Действия с устройством VLESS: все формы vless-user для одного имени."""
+def vless_device_menu(name: str, session: Session, subscription: bool = True) -> Node:
+    """Действия с устройством VLESS: все формы vless-user для одного имени.
+
+    subscription=False - FRONT ссылок подписки не выдаёт: вместо действий со
+    ссылкой стоит пояснение, профиль переносится файлом.
+    """
     groups = Ask("groups", "Группы «напрямую с телефона»", "multi", options=[
         ("all", "все группы"), ("none", "без групп: всё через каскад"), *DIRECT_GROUPS])
     domains = Ask("domains", "Домены", "domains", hint="через пробел")
@@ -968,17 +1038,23 @@ def vless_device_menu(name: str, session: Session) -> Node:
                 return whole
         return ",".join(chosen)
 
+    links = subscription
     return Node(name, children=[item for item in (
-        act("Ссылка подписки и её состояние", f"vless-user subscription {name}", where="front",
+        info("Подписка на этом FRONT выключена",
+             "Ссылки подписки FRONT не выдаёт: подписка выключена (front_tunnel_subscription_enabled) или у FRONT "
+             "нет домена. Профиль переносится файлом: «Профиль JSON для импорта вручную».", show=not links),
+        act("Ссылка подписки и её состояние", f"vless-user subscription {name}", where="front", show=links,
             note="приложение само получает нынешний профиль; ссылка отвечает только через туннель"),
         act("Открыть ссылку подписки для настройки нового телефона",
             f"vless-user subscription {name} --open {{hours}}",
             where="front", ask=(Ask("hours", "На сколько часов открыть", "number", default=1, low=1, high=24),),
+            show=links,
             note="та же ссылка на время отвечает и из интернета, одному устройству; после скачивания закрывается"),
-        act("Закрыть открытую ссылку подписки сейчас", f"vless-user subscription {name} --close", where="front"),
-        act("Заменить ссылку подписки", f"vless-user subscription {name} --new", where="front",
+        act("Закрыть открытую ссылку подписки сейчас", f"vless-user subscription {name} --close", where="front",
+            show=links),
+        act("Заменить ссылку подписки", f"vless-user subscription {name} --new", where="front", show=links,
             confirm="Прежняя ссылка перестанет отвечать, в приложении её придётся заменить. Продолжить?"),
-        act("Отозвать ссылку подписки", f"vless-user subscription {name} --off", where="front",
+        act("Отозвать ссылку подписки", f"vless-user subscription {name} --off", where="front", show=links,
             confirm="Приложение перестанет получать обновления профиля. Продолжить?"),
         act("Профиль JSON для импорта вручную", f"vless-user export {name}", where="front",
             note="для приложения без подписки; в профиле ключи устройства"),
@@ -1038,11 +1114,12 @@ def devices_flow(menu: Menu) -> None:
         if answer == "+":
             add_device_flow(menu)
             continue
-        if not answer.isdigit() or not 1 <= int(answer) <= len(devices):
+        number = picked(answer, len(devices))
+        if number is None:
             menu.say("Введите номер устройства из таблицы.", "WARN")
             continue
-        device = devices[int(answer) - 1]
-        node = vless_device_menu(device["name"], menu.session) if device["kind"] == "vless" \
+        device = devices[number - 1]
+        node = vless_device_menu(device["name"], menu.session, menu.subscription) if device["kind"] == "vless" \
             else awg_device_menu(device["name"])
         device_actions(menu, node, device)
         if menu.finished:
@@ -1057,10 +1134,11 @@ def device_actions(menu: Menu, node: Node, device: dict) -> None:
         answer = menu.read("  Номер (Enter - назад): ")
         if answer in (None, "", "0"):
             return
-        if not answer.isdigit() or not 1 <= int(answer) <= len(node.children):
+        number = picked(answer, len(node.children))
+        if number is None:
             menu.say("Введите номер пункта.", "WARN")
             continue
-        child = node.children[int(answer) - 1]
+        child = node.children[number - 1]
         if child.children:
             device_actions(menu, child, device)
         else:
@@ -1080,7 +1158,8 @@ def add_device_flow(menu: Menu) -> None:
     if kind is BACK:
         return
     if kind == "awg":
-        name = menu.ask(Ask("name", "Имя устройства", pattern=AWG_NAME_RE, hint="латиница, цифры, _ и -"), {})
+        name = menu.ask(Ask("name", "Имя устройства", pattern=AWG_NAME_RE, hint="латиница, цифры, _ и -",
+                            forbidden=AWG_RESERVED_NAMES), {})
         if name is BACK:
             return
         profiles = [
@@ -1112,7 +1191,14 @@ def add_device_flow(menu: Menu) -> None:
     if menu.execute(argv, "front", pause=False) != 0:
         menu.pause()
         return
-    if menu.yes("Открыть ссылку подписки на час, чтобы настроить телефон по ней?", True):
+    # Выдаёт ли FRONT подписки, говорит его список; заодно видно, что устройство создано.
+    menu.devices(("vless",))
+    if not menu.subscription:
+        menu.say("Подписка на этом FRONT выключена: профиль переносится файлом (JSON выше).", "muted")
+        menu.pause()
+        return
+    # По умолчанию «нет»: Enter после вывода команды не должен открывать ссылку в интернет.
+    if menu.yes("Открыть ссылку подписки на час, чтобы настроить телефон по ней?"):
         menu.execute(["vless-user", "subscription", name, "--open", "1"], "front")
     else:
         menu.pause()
@@ -1139,8 +1225,16 @@ def reserve_flow(menu: Menu, name: str) -> None:
     if not reserves:
         menu.say("Отменено.", "muted")
         return
-    menu.execute(["vless-user", "auto", name, "-"], "front",
-                 data=json.dumps(reserves, ensure_ascii=False).encode("utf-8"))
+    argv = ["vless-user", "auto", name, "-"]
+    if menu.yes("Задать для этого профиля свой выбор групп «напрямую с телефона»?"):
+        chosen = menu.ask(Ask("groups", "Группы «напрямую с телефона»", "multi", options=[
+            ("all", "все группы"), ("none", "без групп: всё через каскад"), *DIRECT_GROUPS]), {})
+        if chosen is BACK:
+            menu.say("Отменено.", "muted")
+            return
+        whole = next((item for item in ("all", "none") if item in chosen), "")
+        argv += ["--direct", whole or ",".join(chosen)]
+    menu.execute(argv, "front", data=json.dumps(reserves, ensure_ascii=False).encode("utf-8"))
 
 
 # --- Сценарии: сайты ---
@@ -1155,12 +1249,14 @@ AWG_PATHS = {
 def route_answer(menu: Menu, domain: str) -> dict | None:
     code, out, error = menu.capture(["domain-route", "--json", domain], "local")
     try:
-        answer = json.loads(out)["answers"][0] if code == 0 else None
+        document = json.loads(out) if code == 0 else {}
+        answer = document["answers"][0]
     except (ValueError, KeyError, IndexError, TypeError):
         answer = None
     if not isinstance(answer, dict):
         menu.say("Путь сайта не получен: " + first_line(error or out), "FAIL")
         return None
+    answer["assumptions"] = [text for text in document.get("assumptions", []) if isinstance(text, str)]
     return answer
 
 
@@ -1188,7 +1284,11 @@ def show_route(menu: Menu, domain: str, answer: dict, devices: dict, note: str) 
         rows.append(("VLESS на телефоне", answer["phone"]["text"],
                      "INFO" if answer["phone"].get("way") == "direct" else ""))
     if answer.get("addresses"):
-        rows.append(("Адреса", ", ".join(item["address"] for item in answer["addresses"]), ""))
+        shown = []
+        for item in answer["addresses"]:
+            names = [SET_NAMES[name] for name in item.get("sets", []) if name in SET_NAMES]
+            shown.append(item["address"] + (f" ({', '.join(names)})" if names else ""))
+        rows.append(("Адреса", ", ".join(shown), ""))
     menu.out(*ui.rows(rows, label_width=20))
     for child in answer.get("children", []):
         menu.say(f"Под ним: {child['name']} - список {child['list']}, идёт своим путём.", "muted")
@@ -1208,6 +1308,8 @@ def show_route(menu: Menu, domain: str, answer: dict, devices: dict, note: str) 
         menu.out(*ui.rows(rows, label_width=20))
     if note:
         menu.say(note, "WARN")
+    for text in answer.get("assumptions", []):
+        menu.say(text, "muted")
 
 
 def route_flow(menu: Menu) -> None:
@@ -1405,6 +1507,11 @@ def build_tree(s: Session) -> Node:
     domain = Ask("domain", "Домен", "domain")
     group_choice = Ask("groups", "Группы", "multi", options=[*DIRECT_GROUPS, ("all", "все группы")])
     path_choice = Ask("path", "Путь", "choice", options=[("primary", "основной EXIT"), ("standby", "резервный EXIT")])
+    # Без имени пути программа берёт путь сама: проверка и учебный переход - тот, что в резерве.
+    spare_path = Ask("path", "Путь", "choice", options=[
+        ("", "по выбору программы: путь, который сейчас в резерве"), ("primary", "основной EXIT"),
+        ("standby", "резервный EXIT")])
+    server_too = "Сделать то же в entry-domain для устройств AmneziaWG (--server)?"
     banks = Ask("banks", "Включить домены банков (--banks)?", "yes")
     heavy = Ask("heavy", "Включить видео, карты и облака (--heavy)?", "yes")
 
@@ -1463,7 +1570,8 @@ def build_tree(s: Session) -> Node:
         scenario("Куда идёт сайт и как направить его иначе", route_flow,
                  note="путь у AmneziaWG и у VLESS, какое правило его решило, и одно действие, чтобы изменить",
                  preview="domain-route ДОМЕН"),
-        act("Куда идут несколько сайтов", "domain-route {domains}", ask=(domains,)),
+        act("Куда идут несколько сайтов", "domain-route {domains}",
+            ask=(Ask("domains", "Домены", "domains", hint="через пробел, до 20", high=20),)),
         section("Через EXIT: список se-domain", *list_nodes("se-domain", "se-domain"),
                 note="сайты, которые всегда идут через EXIT"),
         section("Напрямую с ENTRY: список entry-domain", *list_nodes("entry-domain", "entry-domain"),
@@ -1492,8 +1600,10 @@ def build_tree(s: Session) -> Node:
             act("Оставить на каскаде домен готовой группы", "client-direct exclude {domains}", ask=(domains,),
                 note="у всех устройств"),
             act("Вернуть исключённый домен", "client-direct restore {domains}", ask=(domains,)),
-            act("Добавить группы в выбор по умолчанию", "client-direct apply {groups}", ask=(group_choice,)),
-            act("Убрать группы из выбора по умолчанию", "client-direct remove {groups}", ask=(group_choice,)),
+            act("Добавить группы в выбор по умолчанию", "client-direct apply {groups} {server?--server}",
+                ask=(group_choice, Ask("server", server_too, "yes"))),
+            act("Убрать группы из выбора по умолчанию", "client-direct remove {groups} {server?--server}",
+                ask=(group_choice, Ask("server", server_too, "yes"))),
             act("Передать список на FRONT сейчас", "client-direct push"),
             note="сайты, которые телефон открывает сам, мимо каскада",
         ) if has_front else None,
@@ -1543,7 +1653,7 @@ def build_tree(s: Session) -> Node:
             "TCP-порты мимо прокси: ru-direct-ports",
             act("Показать", "ru-direct-ports list"),
             act("Добавить порт", "ru-direct-ports add {port}",
-                ask=(Ask("port", "Порт TCP", "number", low=1, high=65535),)),
+                ask=(Ask("port", "Порт TCP", "number", low=1, high=65535, forbidden=(25,), hint="кроме 25"),)),
             act("Убрать порт", "ru-direct-ports del {port}",
                 ask=(Ask("port", "Порт TCP", "number", low=1, high=65535),)),
             act("Очистить", "ru-direct-ports clear", confirm="Все порты будут убраны из списка. Продолжить?"),
@@ -1572,7 +1682,7 @@ def build_tree(s: Session) -> Node:
             "Пути до EXIT",
             act("Через какой EXIT идёт трафик", "exit-path status"),
             act("Проверить туннель холодного резерва", "exit-path check {path} {hold:--hold}",
-                ask=(path_choice, Ask("hold", "Держать туннель открытым, секунд", "number", optional=True, low=0,
+                ask=(spare_path, Ask("hold", "Держать туннель открытым, секунд", "number", optional=True, low=0,
                                       high=900, hint="Enter - не держать")),
                 show=s.flag("cold_standby")),
             act("Учебное переключение на резервный путь", "exit-path drill {minutes:--minutes}",
@@ -1581,10 +1691,13 @@ def build_tree(s: Session) -> Node:
             act("Выбрать обычный EXIT", "exit-path prefer {path}", ask=(path_choice,),
                 note="трафик идёт и возвращается на него"),
             act("Вернуть автоматический выбор пути", "exit-path auto"),
-            act("Скорость через каждый путь", "exit-path speed {mb:--mb}",
-                ask=(Ask("mb", "Размер загрузки, МБ", "number", default=10, low=1, high=50),)),
+            act("Скорость через пути", "exit-path speed {path} {mb:--mb}",
+                ask=(Ask("path", "Путь", "choice", options=[("", "оба пути"), ("primary", "основной EXIT"),
+                                                             ("standby", "резервный EXIT")]),
+                     Ask("mb", "Размер загрузки, МБ", "number", default=10, low=1, high=50))),
             act("Учебный переход на запасной транспорт", "exit-path transport-drill {path} {minutes:--minutes}",
-                ask=(path_choice, Ask("minutes", "На сколько минут", "number", default=5, low=1, high=240)),
+                ask=(spare_path, Ask("minutes", "На сколько минут", "number", default=5, low=3, high=240,
+                                     hint="не меньше 3")),
                 show=fallback),
             act("Проверить прямой транспорт пути, идущего запасным", "exit-path retest", show=fallback),
             note="основной и резервный EXIT",
@@ -1618,16 +1731,21 @@ def build_tree(s: Session) -> Node:
                 ask=(Ask("servers", "Адреса серверов", pattern=re.compile(r"^[0-9.,]{7,200}$"),
                          hint="через запятую, например 1.1.1.1,1.0.0.1"),
                      Ask("tls", "TLS-имя серверов", pattern=TLS_NAME_RE, hint="например cloudflare-dns.com"))),
+            act("Задать серверы, у каждого своё TLS-имя", "dot-switch custom {pairs}",
+                ask=(Ask("pairs", "Серверы", pattern=re.compile(
+                    r"^[0-9.]{7,15}:[A-Za-z0-9.-]{1,253}(,[0-9.]{7,15}:[A-Za-z0-9.-]{1,253}){0,7}$"),
+                    hint="через запятую, например 1.1.1.1:cloudflare-dns.com,9.9.9.9:dns.quad9.net"),)),
             act("Вернуть серверы из inventory", "dot-switch reset"),
         ),
         section(
             "Российский DNS-over-HTTPS",
             act("Показать", "doh-switch status"),
             act("DoH Яндекса", "doh-switch yandex"),
-            act("Свой сервер", "doh-switch custom {address} {tls} {path}",
+            act("Свой сервер", "doh-switch custom {address} {tls} {urlpath}",
                 ask=(Ask("address", "Адрес IPv4", pattern=IPV4_RE),
                      Ask("tls", "TLS-имя", pattern=TLS_NAME_RE),
-                     Ask("path", "Путь", pattern=re.compile(r"^/[A-Za-z0-9._~/-]{0,200}$"), default="/dns-query"))),
+                     Ask("urlpath", "Путь", pattern=re.compile(r"^/[A-Za-z0-9._~/-]{0,200}$"),
+                         default="/dns-query"))),
             act("Вернуть сервер из inventory", "doh-switch reset"),
         ) if proxy else None,
         note="резолверы каскада",
@@ -1738,7 +1856,7 @@ def build_tree(s: Session) -> Node:
             confirm="Все заблокированные адреса снова смогут подключаться. Продолжить?"),
         act("Посторонние ключи SSH root", "ssh-key-audit status", where="any", everywhere=True),
         act("Удалить ключ SSH root по fingerprint", "ssh-key-audit delete {fingerprint}",
-            ask=(Ask("fingerprint", "Fingerprint", pattern=re.compile(r"^SHA256:[A-Za-z0-9+/=]{20,64}$"),
+            ask=(Ask("fingerprint", "Fingerprint", pattern=re.compile(r"^SHA256:[A-Za-z0-9+/]{43}$"),
                      hint="SHA256:… из списка ключей"),),
             note="только на этом сервере: команда попросит набрать DELETE"),
         section(
