@@ -179,6 +179,11 @@
     awg_mtu_hold_ceiling: >-
       {{ (awg_mtu_standby_deferred | bool) or
          ((awg_mtu_keep_stable | default(true) | bool) and not (awg_mtu_raise | default(false) | bool)) }}
+    # Запуск через туннель (--via-tunnel): публичный адрес EXIT, к которому идёт
+    # измерение, как раз не отвечает, и оно дало бы заниженное значение. Общий
+    # MTU остаётся действующим: меньший MTU применился бы сразу и остался бы
+    # после возврата публичного пути.
+    awg_mtu_frozen: "{{ (kalimera_tunnel_managed_hosts | default([])) | length > 0 }}"
     # Чьё действующее значение служит потолком. При пропущенном резервном EXIT -
     # всех участников, как и раньше. Для правила «сам только вниз» - одного ENTRY:
     # на EXIT, который раньше стоял в другом каскаде, мог остаться чужой файл с
@@ -462,7 +467,7 @@
       when:
         - awg_adoption_mode == 'apply'
         - awg_node_role | default('') in ['entry', 'exit']
-        - awg_mtu_hold_ceiling | bool
+        - (awg_mtu_hold_ceiling | bool) or (awg_mtu_frozen | bool)
 
     # Файл читается построчно, а не как YAML: теперь он нужен при каждом обычном
     # запуске, и повреждённый файл не должен останавливать deploy. Строка, которую
@@ -480,22 +485,32 @@
       when:
         - awg_adoption_mode == 'apply'
         - awg_node_role | default('') in ['entry', 'exit']
-        - awg_mtu_hold_ceiling | bool
+        - (awg_mtu_hold_ceiling | bool) or (awg_mtu_frozen | bool)
 
     - name: Общий MTU не выше действующего
       ansible.builtin.set_fact:
         awg3_shared_effective_mtu: >-
-          {{ ([awg3_shared_effective_mtu | int] +
-              (awg_mtu_ceiling_hosts | map('extract', hostvars, 'awg_mtu_previous_transit')
-               | map('int') | select('gt', 0) | list)) | min }}
+          {{ ((awg_mtu_ceiling_hosts | map('extract', hostvars, 'awg_mtu_previous_transit')
+               | map('int') | select('gt', 0) | list) | min)
+             if ((awg_mtu_frozen | bool) and
+                 (awg_mtu_ceiling_hosts | map('extract', hostvars, 'awg_mtu_previous_transit')
+                  | map('int') | select('gt', 0) | list | length > 0))
+             else (([awg3_shared_effective_mtu | int] +
+                    (awg_mtu_ceiling_hosts | map('extract', hostvars, 'awg_mtu_previous_transit')
+                     | map('int') | select('gt', 0) | list)) | min) }}
         awg3_shared_outer_pmtu: >-
-          {{ ([awg3_shared_outer_pmtu | int] +
-              (awg_mtu_ceiling_hosts | map('extract', hostvars, 'awg_mtu_previous_outer')
-               | map('int') | select('gt', 0) | list)) | min }}
+          {{ ((awg_mtu_ceiling_hosts | map('extract', hostvars, 'awg_mtu_previous_outer')
+               | map('int') | select('gt', 0) | list) | min)
+             if ((awg_mtu_frozen | bool) and
+                 (awg_mtu_ceiling_hosts | map('extract', hostvars, 'awg_mtu_previous_outer')
+                  | map('int') | select('gt', 0) | list | length > 0))
+             else (([awg3_shared_outer_pmtu | int] +
+                    (awg_mtu_ceiling_hosts | map('extract', hostvars, 'awg_mtu_previous_outer')
+                     | map('int') | select('gt', 0) | list)) | min) }}
       when:
         - awg_adoption_mode == 'apply'
         - awg_node_role | default('') in ['entry', 'exit']
-        - awg_mtu_hold_ceiling | bool
+        - (awg_mtu_hold_ceiling | bool) or (awg_mtu_frozen | bool)
 
     - name: Создание каталога состояния MTU
       ansible.builtin.file:

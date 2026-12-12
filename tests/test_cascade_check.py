@@ -1236,7 +1236,10 @@ class CascadeRolePolicyTests(unittest.TestCase):
     def test_report_key_is_limited_to_entry_address_and_one_command(self) -> None:
         directory = ROOT / "roles" / "cascade_check" / "tasks"
         tasks = "".join((directory / name).read_text(encoding="utf-8") for name in ("main.yml", "entry_keys.yml"))
-        self.assertIn('from="{{ security_cascade_report_source_ipv4 }}"', tasks)
+        # Адрес ENTRY и, на EXIT с запасным путём управления, его адрес внутри туннеля.
+        self.assertEqual(tasks.count('from="{{ cascade_check_key_sources }}",command="sudo -n '), 4)
+        self.assertIn("([security_cascade_report_source_ipv4 | string]", tasks)
+        self.assertNotIn('from="{{ security_cascade_report_source_ipv4 }}"', tasks)
         self.assertIn(
             'command="sudo -n {{ cascade_check_report_path }} --tsv"', tasks
         )

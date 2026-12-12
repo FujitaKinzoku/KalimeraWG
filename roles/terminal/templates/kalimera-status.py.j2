@@ -1658,6 +1658,8 @@ def command_catalogue() -> list[tuple[str, list[tuple[str, str]]]]:
             ("kalimera-deploy --resume", "повторно применить текущий выпуск ко всем серверам", entry),
             ("kalimera-deploy --resume --skip-unreachable",
              "то же без резервного EXIT или FRONT, если он не отвечает по SSH; он догонит позже", entry),
+            ("kalimera-deploy --resume --via-tunnel",
+             "то же, когда публичный адрес EXIT по SSH не отвечает, а туннель работает: управление через туннель", entry),
             ("kalimera-deploy --resume --raise-mtu",
              "то же и поднять общий MTU до измеренного; без ключа MTU сам меняется только вниз", entry),
             ("kalimera-deploy --attach", "ход идущего deploy и его итог, в том числе после обрыва SSH", entry),

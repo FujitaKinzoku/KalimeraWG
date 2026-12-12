@@ -21,6 +21,7 @@ import secrets
 import shutil
 import signal
 import socket
+import threading
 import ssl
 import stat
 import subprocess
@@ -61,6 +62,39 @@ SESSION = deploy_detach.SESSION
 # нынешнюю при следующем обычном запуске; до тех пор cascade-check называет его
 # отставшим.
 DEFERRED_HOSTS: list[str] = []
+# Серверы EXIT, которыми в этом запуске управляют через туннель (--via-tunnel):
+# имя сервера в inventory и его адрес внутри туннеля. Публичный адрес такого
+# сервера по SSH не отвечает (бан адреса, заморозка TCP к сети хостера), а туннель
+# работает. Ansible и проверки установщика входят на него по адресу внутри
+# туннеля; ключ узла сверяется с записанным для публичного адреса.
+TUNNEL_HOSTS: dict[str, str] = {}
+# Настройка ssh для Ansible на время такого запуска.
+TUNNEL_SSH_CONFIG = Path("/run/kalimera-deploy-tunnel.ssh")
+EXIT_PATH_SCRIPT = Path("/usr/local/sbin/kalimera-exit-path")
+# Туннель пути в холодном резерве открывается на 180 секунд; пока идёт запуск
+# через туннель, он открывается заново раз в две минуты.
+TUNNEL_HOLD_REFRESH_SECONDS = 120
+# Отметка роли ENTRY: конфигурация туннеля изменилась, но в запуске через туннель
+# не установлена (entry_awg_deferred_marker).
+TUNNEL_CONFIG_DEFERRED = Path("/var/lib/awg-iac/tunnel-config-deferred")
+# С ключом --via-tunnel выполняется только обычное применение: эти параметры
+# запуска операцией не являются и сами ничего не записывают. --skip-unreachable
+# нужен, когда вместе с публичным адресом EXIT не отвечает ещё и другой сервер.
+VIA_TUNNEL_PLAIN_ARGUMENTS = frozenset(
+    {"help", "repo_root", "resume", "via_tunnel", "no_address_check", "skip_unreachable"}
+)
+# Проверка адреса EXIT объёмом. К сетям части зарубежных хостеров соединение
+# открывается и молча замирает после первых ~16 КБ, а адрес может быть закрыт
+# целиком ещё с прежнего владельца. Короткая команда по SSH при этом проходит.
+# Поэтому по SSH передаётся столько байт в каждую сторону, сколько заведомо
+# больше порога. Выключатель - ключ --no-address-check. Проверка - свойство одного
+# запуска: её включает run_installer() по своим ключам и выключает конец main().
+# Функции установщика, вызванные не из запуска, сами в сеть не ходят.
+ADDRESS_CHECK_BYTES = 262144
+ADDRESS_CHECK_ENABLED = False
+# Сколько секунд ждать передачу в одну сторону. Замершее соединение ssh закрывает
+# сам через 15 секунд тишины; срок нужен на случай, когда молчит сама команда.
+ADDRESS_CHECK_TIMEOUT = 90
 
 
 def fail(message: str) -> None:
@@ -4271,6 +4305,7 @@ def prepare_standby_exit_server(
     )
     if not automation_source_ipv4:
         fail("Резервный EXIT не подтвердил исходный IPv4 управляющего SSH-сеанса")
+    require_exit_address_usable(server.host, server.user, server.port, ssh_private, "резервный EXIT")
     return server._replace(password=password, automation_source_ipv4=automation_source_ipv4)
 
 
@@ -5265,6 +5300,7 @@ def replace_exit(production: Path, vault_password: Path) -> bool:
     )
     if not automation_source_ipv4:
         fail("Новый EXIT не подтвердил исходный IPv4 управляющего SSH-сеанса")
+    require_exit_address_usable(new_host, new_user, new_port, ssh_private, "новый основной EXIT")
 
     # До этой строки inventory и Vault не менялись: отказ на любом шаге выше
     # оставляет каскад как был.
@@ -8158,7 +8194,25 @@ def check_ssh(host: str, user: str, port: int, private_key: Path) -> None:
     )
 
 
-def ssh_connection_works(host: str, user: str, port: int, private_key: Path) -> bool:
+def ssh_host_key_name(host: str, port: int) -> str:
+    """Имя, под которым ключ узла сервера записан в known_hosts."""
+    return host if int(port) == 22 else f"[{host}]:{int(port)}"
+
+
+def tunnel_ssh_options(host: str, port: int, tunnel_address: str) -> list[str]:
+    """Параметры ssh для входа по адресу внутри туннеля.
+
+    Соединение идёт на адрес туннеля, а ключ узла сверяется с тем, что записан
+    для публичного адреса: это тот же сервер, и чужой под этим адресом не пройдёт.
+    """
+    if not tunnel_address:
+        return []
+    return ["-o", f"HostName={tunnel_address}", "-o", f"HostKeyAlias={ssh_host_key_name(host, port)}"]
+
+
+def ssh_connection_works(
+    host: str, user: str, port: int, private_key: Path, tunnel_address: str = ""
+) -> bool:
     """Проверить управляющий SSH без вывода диагностики и изменения сервера."""
     result = SESSION.run(
         [
@@ -8166,11 +8220,13 @@ def ssh_connection_works(host: str, user: str, port: int, private_key: Path) -> 
             "-o",
             "BatchMode=yes",
             "-o",
-            "StrictHostKeyChecking=accept-new",
+            # Через туннель ключ узла уже должен быть записан: новый не принимается.
+            "StrictHostKeyChecking=yes" if tunnel_address else "StrictHostKeyChecking=accept-new",
             "-o",
             "ConnectTimeout=10",
             "-o",
             "ConnectionAttempts=1",
+            *tunnel_ssh_options(host, port, tunnel_address),
             "-i",
             str(private_key),
             "-p",
@@ -8183,6 +8239,82 @@ def ssh_connection_works(host: str, user: str, port: int, private_key: Path) -> 
         stderr=subprocess.DEVNULL,
     )
     return result.returncode == 0
+
+
+def ssh_volume_check(
+    host: str,
+    user: str,
+    port: int,
+    private_key: Path,
+    tunnel_address: str = "",
+    size: int = ADDRESS_CHECK_BYTES,
+) -> tuple[int, int]:
+    """Сколько байт прошло по SSH от сервера и к серверу; в каждую сторону запрошено size.
+
+    Сервер не меняется: он отдаёт нули и считает полученные байты. Соединение,
+    которое замерло, ssh закрывает сам через 15 секунд тишины.
+    """
+    base = [
+        require_command("ssh"), "-o", "BatchMode=yes",
+        "-o", "StrictHostKeyChecking=yes" if tunnel_address else "StrictHostKeyChecking=accept-new",
+        "-o", "ConnectTimeout=10", "-o", "ConnectionAttempts=1",
+        "-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=3",
+        *tunnel_ssh_options(host, port, tunnel_address),
+        "-i", str(private_key), "-p", str(port), f"{user}@{host}",
+    ]
+    received = sent = 0
+    try:
+        result = subprocess.run(
+            [*base, f"head -c {int(size)} /dev/zero"], stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=ADDRESS_CHECK_TIMEOUT, check=False,
+        )
+        received = len(result.stdout)
+    except subprocess.TimeoutExpired as error:
+        received = len(error.stdout or b"")
+    except OSError:
+        pass
+    try:
+        result = subprocess.run(
+            [*base, "wc -c"], input=b"\0" * int(size),
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=ADDRESS_CHECK_TIMEOUT, check=False,
+        )
+        counted = result.stdout.decode("ascii", "replace").strip()
+        sent = int(counted) if counted.isdigit() else 0
+    except (subprocess.TimeoutExpired, OSError):
+        pass
+    return received, sent
+
+
+def volume_problem(received: int, sent: int, size: int = ADDRESS_CHECK_BYTES) -> str:
+    """Что не прошло по объёму; пусто - объём проходит в обе стороны."""
+    parts = []
+    if received < size:
+        parts.append(f"от сервера пришло {received} из {size} байт")
+    if sent < size:
+        parts.append(f"сервер получил {sent} из {size} байт")
+    return "; ".join(parts)
+
+
+def require_exit_address_usable(host: str, user: str, port: int, private_key: Path, label: str) -> None:
+    """Остановить ввод нового EXIT, если к его адресу не проходит объём.
+
+    Вызывается после первого входа на сервер и до первой записи в inventory:
+    отказ оставляет каскад как был.
+    """
+    if not ADDRESS_CHECK_ENABLED:
+        return
+    print(f"Проверка адреса: {label} - объём по SSH в обе стороны...")
+    problem = volume_problem(*ssh_volume_check(host, user, port, private_key))
+    if not problem:
+        print(f"Адрес {label} пропускает объём в обе стороны.")
+        return
+    fail(
+        f"К адресу {host} ({label}) соединение открывается, но объём не проходит: {problem}. "
+        "Так выглядит заморозка TCP к сети хостера или адрес, закрытый ещё с прежнего владельца: "
+        "по такому адресу не пройдут ни deploy, ни запасной транспорт туннеля. Возьмите другой "
+        "адрес или другого хостера (как проверить сеть хостера заранее: docs/standby-exit.md). "
+        "Ввести сервер несмотря на это: добавьте ключ --no-address-check. Ничего не изменено."
+    )
 
 
 def remote_observed_ssh_source_ipv4(
@@ -8240,15 +8372,227 @@ def deferrable_host(group: str, variables: dict) -> bool:
     return group == "front" or (group == "exit" and variables.get("exit_standby") is True)
 
 
-def verify_saved_inventory_access(hosts_document: dict, allow_deferred: bool = False) -> list[str]:
+def exit_tunnel_addresses(production: Path, hosts_document: dict) -> dict[str, str]:
+    """Адрес каждого EXIT внутри туннеля, как его видит ENTRY: {имя сервера: адрес}.
+
+    Пусто, если запасной путь управления выключен (security_tunnel_management_enabled)
+    или адрес туннеля в настройках ENTRY не задан.
+    """
+    exit_hosts = hosts_document.get("all", {}).get("children", {}).get("exit", {}).get("hosts", {})
+    if not isinstance(exit_hosts, dict):
+        return {}
+    entry_path = production / "group_vars" / "entry.yml"
+    all_path = production / "group_vars" / "all" / "main.yml"
+    entry_vars = load_yaml(entry_path) if entry_path.is_file() else {}
+    all_vars = load_yaml(all_path) if all_path.is_file() else {}
+    found: dict[str, str] = {}
+    keys = ("awg3_peer_tunnel_address", "entry_standby_exit_peer_tunnel_address")
+    for name, key in zip(list(exit_hosts)[:2], keys):
+        variables = exit_hosts[name] if isinstance(exit_hosts[name], dict) else {}
+        enabled = variables.get(
+            "security_tunnel_management_enabled", all_vars.get("security_tunnel_management_enabled", True)
+        )
+        if str(enabled).strip().lower() in ("false", "no", "0", "off"):
+            continue
+        address = str(entry_vars.get(key) or "").strip()
+        if re.fullmatch(r"[0-9]{1,3}(\.[0-9]{1,3}){3}", address):
+            found[str(name)] = address
+    return found
+
+
+def open_resting_tunnels() -> None:
+    """Открыть туннель пути, который отдыхает в холодном резерве: иначе адрес внутри него не ответит."""
+    if not EXIT_PATH_SCRIPT.is_file():
+        return
+    try:
+        subprocess.run(
+            [str(EXIT_PATH_SCRIPT), "check", "--hold", "180"], stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=120, check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+def keep_resting_tunnels_open() -> None:
+    """Держать открытым туннель пути в холодном резерве, пока идёт запуск через туннель.
+
+    Во время применения туннели держит открытыми сам переключатель путей, но
+    проверки после него (verify, очистка, резервная копия) идут уже без этой
+    отметки: туннель пути, который не несёт трафик, закрылся бы посреди запуска.
+    """
+    if not EXIT_PATH_SCRIPT.is_file():
+        return
+
+    def refresh() -> None:
+        while True:
+            time.sleep(TUNNEL_HOLD_REFRESH_SECONDS)
+            open_resting_tunnels()
+
+    threading.Thread(target=refresh, name="kalimera-tunnel-hold", daemon=True).start()
+
+
+def refuse_operations_with_tunnel(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
+    """С ключом --via-tunnel выполняется только обычное применение; отказ до первой записи.
+
+    Любая операция сначала записывает свои изменения в inventory и Vault. Если
+    бы запуск через туннель отказал после этого, изменения остались бы
+    неприменёнными, и следующий запуск через туннель отказывал бы уже из-за них.
+    """
+    others = sorted(
+        action.option_strings[0]
+        for action in parser._actions  # noqa: SLF001 - перечень параметров запуска
+        if action.option_strings
+        and action.dest not in VIA_TUNNEL_PLAIN_ARGUMENTS
+        and getattr(args, action.dest, None) not in (None, False)
+        and getattr(args, action.dest, None) != action.default
+    )
+    if others:
+        fail(
+            "С ключом --via-tunnel выполняется только обычное применение (kalimera-deploy --resume "
+            "--via-tunnel): " + ", ".join(others) + " меняет inventory, а через туннель применяется "
+            "только то, что уже применено целиком. Выполните операцию, когда публичный адрес EXIT "
+            "ответит по SSH. Ничего не изменено."
+        )
+
+
+def forget_tunnel_config_deferral() -> None:
+    """Снять отметку прошлого запуска: новую ставят роли, если конфигурация туннеля отложена и в этом."""
+    try:
+        TUNNEL_CONFIG_DEFERRED.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def tunnel_config_deferred_notice() -> str:
+    """Что сказать после запуска через туннель, если конфигурация туннеля изменилась и не применена.
+
+    В отметке - что отложено: entry:ИНТЕРФЕЙС (роль ENTRY) и exit:СЕРВЕР (роль EXIT).
+    """
+    try:
+        tokens = TUNNEL_CONFIG_DEFERRED.read_text(encoding="utf-8").split()
+    except OSError:
+        return ""
+    sides = []
+    for prefix, title in (("entry:", "на ENTRY"), ("exit:", "на EXIT")):
+        names = sorted({token[len(prefix):] for token in tokens if token.startswith(prefix) and token != prefix})
+        if names:
+            sides.append(f"{title}: {', '.join(names[:4])}")
+    if not sides:
+        return ""
+    return (
+        "Конфигурация туннеля до EXIT в этом выпуске изменилась, но не установлена (" + "; ".join(sides) + "): "
+        "этим EXIT управляли через сам туннель, и его перезапуск оборвал бы управление. "
+        "Туннель работает на прежней конфигурации. Она применится обычным kalimera-deploy --resume, "
+        "когда публичный адрес EXIT ответит по SSH."
+    )
+
+
+def write_tunnel_ssh_config(hosts_document: dict) -> None:
+    """Направить Ansible на адреса внутри туннеля для серверов из TUNNEL_HOSTS.
+
+    Inventory не меняется: ansible_host остаётся публичным адресом, по которому
+    роли настраивают серверы. Меняется только то, куда ssh открывает соединение
+    (HostName) и под каким именем сверяет ключ узла (HostKeyAlias). Настройка
+    действует на этот запуск через ANSIBLE_SSH_ARGS; остальные параметры ssh -
+    те же, что в ansible.cfg.
+    """
+    exit_hosts = hosts_document["all"]["children"]["exit"]["hosts"]
+    lines: list[str] = []
+    for name, address in TUNNEL_HOSTS.items():
+        variables = exit_hosts[name]
+        host, port = str(variables["ansible_host"]), int(variables["ansible_port"])
+        lines += [f"Host {host}", f"    HostName {address}", f"    HostKeyAlias {ssh_host_key_name(host, port)}"]
+    TUNNEL_SSH_CONFIG.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    os.chmod(TUNNEL_SSH_CONFIG, 0o600)
+    os.environ["ANSIBLE_SSH_ARGS"] = f"-F {TUNNEL_SSH_CONFIG} -o ControlMaster=auto -o ControlPersist=60s"
+
+
+def require_tunnel_allowed(
+    args: argparse.Namespace,
+    restoring: bool,
+    hosts_document: dict,
+    all_vars: dict,
+    state_root: Path,
+    inventory_at_start: str,
+    production: Path | None = None,
+) -> None:
+    """Остановить запуск через туннель, если он может оставить EXIT без управления.
+
+    Через туннель применяется только то, что самого туннеля не касается. Поэтому
+    запрещены операции, которые меняют ключи, версии и состав серверов (любую
+    операцию с этим ключом отклоняет ещё refuse_operations_with_tunnel, до первой
+    записи), и запуск поверх inventory с неприменёнными изменениями: среди них
+    могут быть новые ключи туннеля. Конфигурацию туннеля, которую меняет сам
+    выпуск, роли ENTRY и EXIT в таком запуске не устанавливают.
+    """
+    names = ", ".join(sorted(TUNNEL_HOSTS))
+    if not controller_runs_on_entry(hosts_document):
+        fail("Ключ --via-tunnel работает только на ENTRY: адрес EXIT внутри туннеля виден только с него.")
+    # Userspace-движок межсерверного канала ведёт конфигурацию туннеля отдельной
+    # ролью: в ней отложения конфигурации нет, и запуск мог бы перезапустить туннель.
+    for name in ("entry.yml", "exit.yml"):
+        group_path = (production / "group_vars" / name) if production is not None else None
+        if group_path is not None and group_path.is_file() and load_yaml(group_path).get("awg3_transit_enabled", False):
+            fail(
+                "Запуск через туннель работает только с kernel-модулем AmneziaWG. Межсерверный канал "
+                "этого каскада на userspace-движке: его конфигурация туннеля в таком запуске не "
+                "откладывается. Ничего не изменено."
+            )
+    blocking = [flag for flag, attribute in DEFERRAL_BLOCKING_FLAGS if getattr(args, attribute, False)]
+    if restoring:
+        blocking.append("--restore-entry")
+    if blocking:
+        fail(
+            f"EXIT управляется через туннель ({names}): операция " + ", ".join(blocking) + " не "
+            "выполняется - она меняет ключи, версии или состав серверов и может оборвать туннель, "
+            "через который идёт управление. Ключ --via-tunnel годится только для обычного "
+            "kalimera-deploy --resume. Ничего не изменено."
+        )
+    if ssh_transition_pending(hosts_document, all_vars):
+        fail(
+            f"EXIT управляется через туннель ({names}), а на серверах не завершён переход SSH: его "
+            "этап меняет порт и ключи входа. Завершите его по публичному адресу. Ничего не изменено."
+        )
+    applied = cascade_state.applied_revision(state_root) or {}
+    if not applied.get("inventory") or applied["inventory"] != inventory_at_start:
+        fail(
+            f"EXIT управляется через туннель ({names}), а в inventory есть изменения, которые ещё не "
+            "применены целиком (что это было: kalimera-deploy --journal). Среди них могут быть "
+            "новые ключи туннеля: их применение оборвало бы управление. Ничего не изменено."
+        )
+
+
+def announce_tunnel_hosts() -> None:
+    names = ", ".join(f"{name} ({address})" for name, address in sorted(TUNNEL_HOSTS.items()))
+    print(
+        f"Публичный адрес по SSH не отвечает, управление идёт через туннель: {names}. "
+        "Конфигурация самого туннеля и общий MTU в этом запуске не меняются; если выпуск "
+        "меняет конфигурацию туннеля, она будет отложена до запуска по публичному адресу."
+    )
+    cascade_state.OPERATION.note(f"через туннель: {', '.join(sorted(TUNNEL_HOSTS))}")
+
+
+def verify_saved_inventory_access(
+    hosts_document: dict,
+    allow_deferred: bool = False,
+    tunnel_addresses: dict[str, str] | None = None,
+    allow_tunnel: bool = False,
+) -> list[str]:
     """Не запускать resume и cleanup через уже недоступную учётную запись.
 
     Возвращает имена серверов, которые запуск пропустит. Список непуст только
     с allow_deferred (--skip-unreachable) и только если не ответили одни лишь
     резервный EXIT и FRONT; во всех остальных случаях запуск останавливается.
+
+    tunnel_addresses - адреса EXIT внутри туннеля. EXIT, который не ответил по
+    публичному адресу, проверяется по адресу внутри туннеля: с allow_tunnel
+    (--via-tunnel) он записывается в TUNNEL_HOSTS и остаётся в запуске, без
+    него запуск останавливается и называет этот ключ.
     """
     inaccessible: list[str] = []
     deferred: list[str] = []
+    through_tunnel: list[str] = []
+    resting_opened = False
     required_missing = False
     children = hosts_document["all"]["children"]
     for group in ("entry", "exit", "front"):
@@ -8256,15 +8600,45 @@ def verify_saved_inventory_access(hosts_document: dict, allow_deferred: bool = F
             if variables.get("ansible_connection") == "local":
                 continue
             private_key = Path(str(variables["ansible_ssh_private_key_file"]))
-            if not ssh_connection_works(
+            answers = ssh_connection_works(
                 str(variables["ansible_host"]),
                 str(variables["ansible_user"]),
                 int(variables["ansible_port"]),
                 private_key,
-            ):
+            )
+            frozen = ""
+            if answers and group == "exit" and ADDRESS_CHECK_ENABLED:
+                # Короткая команда прошла. Deploy передаёт по SSH мегабайты: если
+                # соединение замирает после первых килобайт, он повис бы посреди работы.
+                frozen = volume_problem(*ssh_volume_check(
+                    str(variables["ansible_host"]),
+                    str(variables["ansible_user"]),
+                    int(variables["ansible_port"]),
+                    private_key,
+                ))
+            if not answers or frozen:
+                # Запасной путь: тот же сервер по адресу внутри туннеля.
+                tunnel_address = (tunnel_addresses or {}).get(str(name), "") if group == "exit" else ""
+                if tunnel_address:
+                    if not resting_opened:
+                        open_resting_tunnels()
+                        resting_opened = True
+                    if ssh_connection_works(
+                        str(variables["ansible_host"]),
+                        str(variables["ansible_user"]),
+                        int(variables["ansible_port"]),
+                        private_key,
+                        tunnel_address,
+                    ):
+                        if allow_tunnel:
+                            TUNNEL_HOSTS[str(name)] = tunnel_address
+                            continue
+                        through_tunnel.append(str(name))
                 inaccessible.append(
                     f"{name}: {variables['ansible_user']}@{variables['ansible_host']}:"
                     f"{variables['ansible_port']}"
+                    + (f" - отвечает, но объём не проходит ({frozen}): так выглядит заморозка TCP "
+                       "к сети хостера; проверку отключает ключ --no-address-check" if frozen else "")
                 )
                 if deferrable_host(group, variables):
                     deferred.append(str(name))
@@ -8285,6 +8659,12 @@ def verify_saved_inventory_access(hosts_document: dict, allow_deferred: bool = F
                 " Ключ --skip-unreachable пропускает только резервный EXIT и FRONT: без "
                 "ENTRY или основного EXIT применять нечего."
             )
+        if through_tunnel:
+            hint += (
+                " По адресу внутри туннеля отвечает: " + ", ".join(through_tunnel) + ". Применить "
+                "конфигурацию через туннель: kalimera-deploy --resume --via-tunnel (конфигурация "
+                "самого туннеля при этом не меняется)."
+            )
         fail(
             "Сохранённый управляющий SSH-канал недоступен:\n  - "
             + "\n  - ".join(inaccessible)
@@ -8302,10 +8682,17 @@ def deferred_limit() -> str:
 
 
 def deferred_arguments() -> list[str]:
-    """Аргументы ansible-playbook для запуска без отложенных серверов."""
-    if not DEFERRED_HOSTS:
-        return []
-    return ["--limit", deferred_limit(), "-e", json.dumps({"kalimera_deferred_hosts": list(DEFERRED_HOSTS)})]
+    """Аргументы ansible-playbook: запуск без отложенных серверов и с EXIT, управляемым через туннель."""
+    arguments: list[str] = []
+    if DEFERRED_HOSTS:
+        arguments += [
+            "--limit", deferred_limit(), "-e", json.dumps({"kalimera_deferred_hosts": list(DEFERRED_HOSTS)})
+        ]
+    if TUNNEL_HOSTS:
+        # Роли ENTRY и EXIT останавливают запуск, если конфигурация туннеля до
+        # такого сервера изменилась: её применение оборвало бы управление.
+        arguments += ["-e", json.dumps({"kalimera_tunnel_managed_hosts": sorted(TUNNEL_HOSTS)})]
+    return arguments
 
 
 def recover_saved_admin_access(
@@ -8388,6 +8775,11 @@ def refresh_saved_automation_sources(hosts_document: dict, hosts_path: Path) -> 
     for group in ("entry", "exit", "front"):
         for name, variables in children.get(group, {}).get("hosts", {}).items():
             if variables.get("ansible_connection") == "local" or name in DEFERRED_HOSTS:
+                continue
+            # Сеанс через туннель приходит с адреса ENTRY внутри туннеля. Записать
+            # его в inventory вместо публичного нельзя: сервер ограничил бы им и
+            # ключи, и сам туннель. Остаётся сохранённый адрес.
+            if name in TUNNEL_HOSTS:
                 continue
             observed = remote_observed_ssh_source_ipv4(
                 str(variables["ansible_host"]),
@@ -11462,6 +11854,7 @@ def report_feature_completion(runs: list[argparse.Namespace]) -> bool:
 
 def main() -> None:
     """Точка входа. Итог запуска записывается в файл состояния deploy (--attach)."""
+    global ADDRESS_CHECK_ENABLED
     SESSION.reset()
     try:
         run_installer()
@@ -11477,6 +11870,8 @@ def main() -> None:
     else:
         SESSION.set_outcome(0, "finished")
     finally:
+        # Проверка адреса объёмом действует только внутри запуска, который её включил.
+        ADDRESS_CHECK_ENABLED = False
         # Обрыв SSH и после main() (обработчики atexit: аварийная очистка, итог в
         # файле состояния) отсоединяет, а не убивает процесс.
         SESSION.leave_protected(until_exit=True)
@@ -11506,6 +11901,23 @@ def run_installer() -> None:
         help=(
             "показать журнал операций контроллера: запуски deploy, их итог и ревизию "
             "конфигурации каскада; ничего не меняет"
+        ),
+    )
+    parser.add_argument(
+        "--no-address-check",
+        action="store_true",
+        help=(
+            "не проверять объёмом по SSH адрес EXIT: новый сервер при --enable-standby-exit и "
+            "--replace-exit и публичный путь перед deploy"
+        ),
+    )
+    parser.add_argument(
+        "--via-tunnel",
+        action="store_true",
+        help=(
+            "при --resume управлять EXIT через туннель, если его публичный адрес по SSH не "
+            "отвечает, а туннель работает (бан адреса, заморозка TCP к сети хостера); "
+            "конфигурация самого туннеля при этом не меняется"
         ),
     )
     parser.add_argument(
@@ -12010,6 +12422,12 @@ def run_installer() -> None:
     # Inventory, каким он был до этого запуска: по нему запуск с отложенным
     # сервером узнаёт об изменениях, которые остались от прежней операции.
     inventory_at_start = cascade_state.inventory_digest(production)
+    if args.via_tunnel:
+        if not args.resume:
+            parser.error("--via-tunnel работает только вместе с --resume")
+        refuse_operations_with_tunnel(parser, args)
+    global ADDRESS_CHECK_ENABLED
+    ADDRESS_CHECK_ENABLED = not args.no_address_check
     if args.skip_unreachable:
         # Отказ до первой записи в inventory и Vault: операция, которая без
         # сервера не выполняется, не должна оставить после себя изменений.
@@ -12440,7 +12858,21 @@ def run_installer() -> None:
             str(all_vars.get("security_admin_user", "kalimera")),
             bool(all_vars.get("security_finalize_admin_access", False)),
         )
-        DEFERRED_HOSTS[:] = verify_saved_inventory_access(hosts_document, args.skip_unreachable)
+        TUNNEL_HOSTS.clear()
+        DEFERRED_HOSTS[:] = verify_saved_inventory_access(
+            hosts_document,
+            args.skip_unreachable,
+            exit_tunnel_addresses(production, hosts_document),
+            args.via_tunnel,
+        )
+        if TUNNEL_HOSTS:
+            require_tunnel_allowed(
+                args, restoring, hosts_document, all_vars, state_root, inventory_at_start, production
+            )
+            write_tunnel_ssh_config(hosts_document)
+            forget_tunnel_config_deferral()
+            keep_resting_tunnels_open()
+            announce_tunnel_hosts()
         if DEFERRED_HOSTS:
             require_deferral_allowed(
                 args, restoring, hosts_document, all_vars, state_root, inventory_at_start
@@ -12677,8 +13109,13 @@ def run_installer() -> None:
         mtu_notice = mtu_raise_notice(mtu_result)
         # С пропущенным резервным EXIT ключ --raise-mtu не поможет: путь до него
         # не измерен, и общий MTU в таком запуске не поднимается.
-        if mtu_notice and not DEFERRED_HOSTS:
+        if mtu_notice and not DEFERRED_HOSTS and not TUNNEL_HOSTS:
             print(mtu_notice)
+        if TUNNEL_HOSTS:
+            deferred_notice = tunnel_config_deferred_notice()
+            if deferred_notice:
+                print(deferred_notice)
+                cascade_state.OPERATION.note("конфигурация туннеля отложена")
         # Deploy прошёл: клиент установки уже записан на ENTRY как клиент vpn-user.
         finish_initial_clients(production, vault_password, state_root / "clients")
         seal_local_controller_state(production)

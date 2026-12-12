@@ -20,19 +20,26 @@
           if (cascade_check_remote_keys_known | bool) else []))
       | join('\n') }}"
   vars:
+    # Откуда сервер принимает ключи ENTRY: его адрес и, на EXIT с запасным путём
+    # управления, его адрес внутри туннеля (cascade_check_tunnel_source_ipv4).
+    cascade_check_key_sources: >-
+      {{ ([security_cascade_report_source_ipv4 | string]
+          + ([cascade_check_tunnel_source_ipv4 | string]
+             if (cascade_check_tunnel_source_ipv4 | default('') | string | length > 0) else []))
+         | join(',') }}
     cascade_check_key_restrictions: no-agent-forwarding,no-port-forwarding,no-X11-forwarding,no-pty
     cascade_check_report_key_line: >-
-      from="{{ security_cascade_report_source_ipv4 }}",command="sudo -n {{ cascade_check_report_path }} --tsv",{{ cascade_check_key_restrictions }}
+      from="{{ cascade_check_key_sources }}",command="sudo -n {{ cascade_check_report_path }} --tsv",{{ cascade_check_key_restrictions }}
       {{ cascade_check_entry_public_key_file.content | b64decode | trim }}
     cascade_check_client_direct_key_line: >-
-      from="{{ security_cascade_report_source_ipv4 }}",command="sudo -n {{ cascade_check_client_direct_command }}",{{ cascade_check_key_restrictions }}
+      from="{{ cascade_check_key_sources }}",command="sudo -n {{ cascade_check_client_direct_command }}",{{ cascade_check_key_restrictions }}
       {{ cascade_check_client_direct_public_key_file.content | b64decode | trim
          if awg_node_role == 'front' else '' }}
     cascade_check_remote_view_key_line: >-
-      from="{{ security_cascade_report_source_ipv4 }}",command="sudo -n {{ cascade_check_remote_path }} serve view",restrict
+      from="{{ cascade_check_key_sources }}",command="sudo -n {{ cascade_check_remote_path }} serve view",restrict
       {{ cascade_check_remote_view_public_key_file.content | default('') | b64decode | trim }}
     cascade_check_remote_admin_key_line: >-
-      from="{{ security_cascade_report_source_ipv4 }}",command="sudo -n {{ cascade_check_remote_path }} serve admin",restrict
+      from="{{ cascade_check_key_sources }}",command="sudo -n {{ cascade_check_remote_path }} serve admin",restrict
       {{ cascade_check_remote_admin_public_key_file.content | default('') | b64decode | trim }}
 
 - name: Проверка - каждая строка authorized_keys несёт один ключ ENTRY

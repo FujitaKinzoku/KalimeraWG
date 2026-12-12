@@ -408,7 +408,8 @@ class InstallerFlagTests(unittest.TestCase):
         # С пропущенным резервным EXIT ключ --raise-mtu MTU не поднимет: совет был бы ложным.
         source = (ROOT / "scripts/lib/interactive_deploy.py").read_text(encoding="utf-8")
         self.assertIn("        mtu_notice = mtu_raise_notice(mtu_result)\n", source)
-        self.assertIn("        if mtu_notice and not DEFERRED_HOSTS:\n", source)
+        # То же в запуске через туннель: общий MTU в нём не меняется вовсе.
+        self.assertIn("        if mtu_notice and not DEFERRED_HOSTS and not TUNNEL_HOSTS:\n", source)
 
     def test_raise_flag_needs_resume(self) -> None:
         with tempfile.TemporaryDirectory() as directory, \

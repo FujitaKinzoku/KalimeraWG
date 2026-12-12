@@ -226,6 +226,86 @@ A mark that you set yourself is neither changed nor removed by the reboot. To
 switch the move off: `cascade_reboot_drain_enabled: false` in
 `group_vars/all/main.yml`.
 
+## Managing EXIT through the tunnel
+
+ENTRY manages EXIT over SSH to its public address: that is how the deploy,
+`cascade-check`, `kalimera-on exit ...` commands and the works mark travel. A
+ban of the address or a TCP freeze towards the hoster's network closes that
+path, while the UDP tunnel may still work: traffic flows, but the server cannot
+be managed. For that case EXIT has a reserve management path - its address
+inside the tunnel.
+
+What is installed on EXIT for this (by an ordinary deploy, while the public
+path works):
+
+- UFW allows SSH on the tunnel interface only from ENTRY's address inside the
+  tunnel;
+- ENTRY's keys and the report user are accepted from two addresses: ENTRY's
+  public address and its address inside the tunnel;
+- Fail2Ban does not count logins from ENTRY's address inside the tunnel.
+
+The port, keys and commands are the same as on the public address. EXIT's host
+key is checked against the one recorded for its public address: a foreign
+server behind the tunnel address is refused. Cascade clients cannot reach
+EXIT's address inside the tunnel: ENTRY does not let them into the ENTRY-EXIT
+service network.
+
+What ENTRY does:
+
+- **`cascade-check` and the cascade map.** If the public address does not
+  answer over SSH or the report is cut short, the report is requested through
+  the tunnel. The server gets the remark "управление через туннель": it is
+  alive, but cannot be managed over its public address.
+- **`kalimera-on exit ...` commands.** Before a command, ENTRY checks whether
+  the SSH port of the public address opens. If it does not, and the port inside
+  the tunnel does, the command goes through the tunnel and says so in one line.
+  For 15 minutes after that, commands go through the tunnel at once; then the
+  public address is checked again. A refusal inside the tunnel does not close
+  the command channel.
+- **The deploy** does not go through the tunnel by itself. An ordinary
+  `kalimera-deploy --resume` stops before Ansible and names the flag:
+
+  ```bash
+  kalimera-deploy --resume --via-tunnel
+  ```
+
+  With the flag, an EXIT that does not answer on its public address (or
+  answers but does not pass volume) stays in the run and is managed through
+  the tunnel. The inventory is not changed.
+
+Limits of a run through the tunnel - everything that could break the tunnel
+itself:
+
+- only on ENTRY, only an ordinary apply, and only with the AmneziaWG kernel
+  module on the inter-server link. Together with any other operation
+  (component updates, switching features, replacing or adding servers) the
+  flag is refused before the first change. It combines only with
+  `--skip-unreachable`, for the case when the standby EXIT or FRONT does not
+  answer at all at the same time;
+- only on top of an inventory that has been applied in full: unapplied changes
+  may contain new tunnel keys;
+- the configuration of the tunnel itself is not changed. If the release
+  changes it, such a run installs it neither on ENTRY nor on EXIT: the tunnel
+  keeps working on the previous one, everything else is applied, and the
+  installer says so at the end. It is applied by an ordinary
+  `kalimera-deploy --resume` once the public address answers again;
+- the shared MTU is not changed: it is measured towards the public address,
+  which is exactly what does not answer.
+
+The tunnel of a path in cold standby is opened automatically and kept open
+while the command or the run lasts. If neither the public address nor the
+address inside the tunnel answers, everything works as before: the run stops
+and `cascade-check` shows a failure.
+
+Switch: `security_tunnel_management_enabled: false` in
+`group_vars/all/main.yml` or for one server in `hosts.yml`. It removes the UFW
+rule and the tunnel address from the key restrictions; ENTRY stops trying this
+path.
+
+The reserve path does not help when EXIT's address is closed entirely,
+together with UDP: then the tunnel does not work either, the other EXIT
+carries the traffic, and the server is replaced.
+
 ## Failures of the server itself
 
 - *Kernel panic.* The server reboots after 10 seconds

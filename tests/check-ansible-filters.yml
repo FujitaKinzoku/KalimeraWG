@@ -18,6 +18,7 @@
         - {role: exit, known: true, lines: 3}
         - {role: front, known: false, lines: 2}
         - {role: exit, known: false, lines: 1}
+        - {role: exit, known: true, lines: 3, tunnel: 10.77.0.2}
       loop_control:
         loop_var: entry_keys_case
       vars:

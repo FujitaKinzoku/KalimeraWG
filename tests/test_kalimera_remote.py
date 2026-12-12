@@ -620,7 +620,11 @@ class ChannelTests(unittest.TestCase):
             self.assertIn("kalimera-deploy --resume", err)
         self.assertEqual(len(self.log("ssh-calls.log")), 1)
         # Отметка лежит рядом с отметкой канала, а не в /run: перезагрузка ENTRY её не снимает.
-        self.assertNotIn("/run/", PROGRAM.read_text(encoding="utf-8").split("def serve")[0].split("READY_DIR = ")[1])
+        # В /run живёт только память о том, что публичный путь до сервера недавно не работал.
+        source = PROGRAM.read_text(encoding="utf-8").split("def serve")[0].split("READY_DIR = ")[1]
+        self.assertEqual([line for line in source.splitlines() if "/run/" in line],
+                         ['ROUTE_DIR = Path("/run/kalimera-remote")'])
+        self.assertIn('os.replace(temporary, READY_DIR / f"{target}.blocked")', source)
         # Другой сервер отказ не затрагивает; новая установка канала отметку снимает.
         self.assertEqual(self.call("open", "exit", "exit-warp", "status")[0], 0)
         (self.ready / "front.blocked").unlink()
@@ -764,7 +768,8 @@ class WiringTests(unittest.TestCase):
         limits = "no-agent-forwarding,no-port-forwarding,no-X11-forwarding,no-pty"
         for role, known, count in (("front", True, 4), ("exit", True, 3), ("front", False, 2), ("exit", False, 1)):
             with self.subTest(role=role, known=known):
-                scope = dict(values, awg_node_role=role, cascade_check_remote_keys_known=known)
+                scope = dict(values, awg_node_role=role, cascade_check_remote_keys_known=known,
+                             cascade_check_tunnel_source_ipv4="")
                 for key, expression in lines_task["vars"].items():
                     scope[key] = env.from_string(expression).render(**scope)
                 lines = env.from_string(text_expression).render(**scope).split("\n")

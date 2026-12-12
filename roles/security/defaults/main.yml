@@ -65,6 +65,29 @@ security_automation_source_ipv4: >-
     if awg_node_role == 'exit'
     else ''
   }}
+# Запасной путь управления EXIT через туннель (docs/operations.md, «Управление
+# EXIT через туннель»). Бан адреса EXIT или заморозка TCP к сети его хостера
+# закрывают SSH на публичный адрес, а туннель по UDP при этом может работать.
+# Поэтому EXIT принимает SSH от ENTRY и на своём адресе внутри туннеля: тот же
+# порт, те же ключи, только с адреса ENTRY в туннеле. Клиенты каскада до этого
+# адреса не доходят: ENTRY не пропускает их в служебную сеть ENTRY-EXIT.
+# Выключатель убирает правило UFW и адрес туннеля из ограничений ключей.
+security_tunnel_management_enabled: true
+# Адрес ENTRY внутри туннеля этого EXIT; пусто - путь не настраивается (ENTRY,
+# FRONT, выключатель, адрес туннеля не задан).
+security_tunnel_management_source_ipv4: >-
+  {{ (awg3_peer_tunnel_address | default('') | string | trim)
+     if (awg_node_role | default('') == 'exit'
+         and (security_tunnel_management_enabled | bool)
+         and (awg3_peer_tunnel_address | default('') | string | trim)
+             is match('^[0-9]{1,3}(\.[0-9]{1,3}){3}$'))
+     else '' }}
+# Список адресов для ограничения from= ключей ENTRY: публичный адрес и, если
+# запасной путь настроен, адрес ENTRY внутри туннеля.
+security_automation_source_patterns: >-
+  {{ ([security_automation_source_ipv4 | string]
+      + ([security_tunnel_management_source_ipv4] if security_tunnel_management_source_ipv4 | length > 0 else []))
+     | join(',') }}
 security_ssh_dropin_path: /etc/ssh/sshd_config.d/00-awg-managed.conf
 security_ssh_legacy_dropin_path: /etc/ssh/sshd_config.d/99-awg-managed.conf
 security_ssh_candidate_path: /run/ansible-sshd-awg.conf.candidate
