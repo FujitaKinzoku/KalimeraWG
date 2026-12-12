@@ -9279,6 +9279,28 @@ def operation_journal_enabled(production: Path) -> bool:
     return value is not False
 
 
+def mtu_raise_notice(mtu_result: Path) -> str:
+    """Строка о том, что путь между серверами позволяет MTU больше действующего; иначе пусто."""
+    try:
+        values = yaml.safe_load(mtu_result.read_text(encoding="utf-8"))
+    except (OSError, yaml.YAMLError):
+        return ""
+    if not isinstance(values, dict):
+        return ""
+    try:
+        measured = int(values.get("measured_transit_mtu") or 0)
+        applied = int(values.get("transit_mtu") or 0)
+    except (TypeError, ValueError):
+        return ""
+    if applied <= 0 or measured <= applied:
+        return ""
+    return (
+        f"Путь между серверами сейчас позволяет MTU {measured}, действует {applied}: сам MTU вверх не "
+        "меняется, чтобы не перезапускать интерфейсы AmneziaWG без нужды. Поднять: "
+        "kalimera-deploy --resume --raise-mtu"
+    )
+
+
 def show_operation_journal(state_root: Path) -> None:
     """kalimera-deploy --journal: ревизия каскада, история inventory и операции."""
     lines = cascade_state.journal_lines(state_root)
@@ -9903,6 +9925,126 @@ def telegram_notify(text: str) -> bool:
     return result.returncode == 0
 
 
+# Увод трафика перед перезагрузкой EXIT. Без него трафик уходит на второй EXIT,
+# только когда переключатель путей заметит отказ: полминуты без зарубежного
+# трафика. С ним это одно запланированное переключение. Срок отметки работ - с
+# запасом на загрузку сервера и проверку каскада; если cascade-reboot оборвётся,
+# отметка перестанет действовать сама.
+EXIT_PATH_COMMAND = Path("/usr/local/sbin/exit-path")
+REBOOT_DRAIN_MINUTES = 30
+REBOOT_DRAIN_TIMEOUT_SECONDS = 240
+
+
+def reboot_drain_enabled(production: Path) -> bool:
+    """Уводить ли трафик с EXIT перед его перезагрузкой (cascade_reboot_drain_enabled)."""
+    all_path = production / "group_vars" / "all" / "main.yml"
+    try:
+        document = yaml.safe_load(all_path.read_text(encoding="utf-8"))
+    except (OSError, yaml.YAMLError):
+        return True
+    value = document.get("cascade_reboot_drain_enabled", True) if isinstance(document, dict) else True
+    return value if isinstance(value, bool) else str(value).strip().lower() not in ("false", "no", "0", "off")
+
+
+def reboot_exit_path(hosts_document: dict, group: str) -> str:
+    """Путь переключателя для сервера из плана перезагрузки: primary или standby.
+
+    Пусто - сервер не EXIT либо EXIT в каскаде один: уводить трафик некуда.
+    """
+    children = (hosts_document.get("all") or {}).get("children") or {}
+    exit_hosts = (children.get("exit") or {}).get("hosts") or {}
+    if len(exit_hosts) < 2 or group not in exit_hosts:
+        return ""
+    values = exit_hosts[group]
+    return "standby" if isinstance(values, dict) and values.get("exit_standby") else "primary"
+
+
+def exit_path_answer(arguments: list[str]) -> tuple[int, str]:
+    """Код и последняя строка ответа exit-path; код 127 - программы нет или она не ответила."""
+    try:
+        result = subprocess.run(
+            [str(EXIT_PATH_COMMAND), *arguments],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=REBOOT_DRAIN_TIMEOUT_SECONDS,
+        )
+    except (OSError, subprocess.TimeoutExpired) as error:
+        return 127, type(error).__name__
+    lines = [line.strip() for line in (result.stdout + "\n" + result.stderr).splitlines() if line.strip()]
+    return result.returncode, lines[-1] if lines else ""
+
+
+MAINTENANCE_COMMAND = Path("/usr/local/sbin/cascade-maintenance")
+
+
+def json_answer(argv: list[str], timeout: int = 60) -> dict | None:
+    """Ответ программы в JSON; None - программы нет, она не ответила или ответ не разобран."""
+    try:
+        result = subprocess.run(argv, capture_output=True, text=True, check=False, timeout=timeout)
+        document = json.loads(result.stdout) if result.returncode == 0 else None
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        return None
+    return document if isinstance(document, dict) else None
+
+
+def exit_path_works() -> str:
+    """Путь, с сервера которого трафик уведён отметкой работ (exit-path works); пусто - отметки нет."""
+    if not EXIT_PATH_COMMAND.is_file():
+        return ""
+    works = (json_answer([str(EXIT_PATH_COMMAND), "status", "--json"]) or {}).get("works")
+    path = works.get("path") if isinstance(works, dict) else ""
+    return {"primary": "основной EXIT", "standby": "резервный EXIT"}.get(str(path), "")
+
+
+def works_in_progress() -> str:
+    """Где идут плановые работы: сервер по записи cascade-maintenance либо по отметке переключателя путей.
+
+    Перезагрузка каскада во время работ опасна: работы на одном EXIT означают,
+    что весь зарубежный трафик идёт через второй, и его перезагрузка остановила
+    бы трафик. Пусто - работ нет (или узнать о них нечем).
+    """
+    if MAINTENANCE_COMMAND.is_file():
+        document = json_answer([str(MAINTENANCE_COMMAND), "status", "--json"]) or {}
+        works, local = document.get("works"), document.get("local")
+        if isinstance(works, dict) and not works.get("expired"):
+            return str(works.get("title") or works.get("server") or "сервер каскада")
+        if isinstance(local, dict) and local.get("active") is True:
+            return "ENTRY"
+    return exit_path_works()
+
+
+def drain_exit_before_reboot(path: str) -> bool:
+    """Увести трафик с пути EXIT, который сейчас перезагрузится; True - отметка поставлена.
+
+    Отказ не останавливает перезагрузку: трафик тогда перейдёт сам, как раньше.
+    """
+    if not path or not EXIT_PATH_COMMAND.is_file():
+        return False
+    # Отметку плановых работ, которую поставил оператор, перезагрузка не трогает:
+    # повторная команда изменила бы её срок, а снятие после перезагрузки вернуло
+    # бы трафик на сервер, где работы ещё идут.
+    marked = exit_path_works()
+    if marked:
+        print(f"  отметка плановых работ уже стоит ({marked}): перезагрузка её не меняет")
+        return False
+    code, answer = exit_path_answer(["works", path, "--minutes", str(REBOOT_DRAIN_MINUTES)])
+    if code == 0:
+        print(f"  выбор пути: {answer}")
+        return True
+    print(
+        f"  трафик заранее не уведён ({answer or f'код {code}'}): он перейдёт на второй EXIT сам, "
+        "когда переключатель путей заметит отказ"
+    )
+    return False
+
+
+def restore_path_after_reboot() -> None:
+    """Снять отметку работ после перезагрузки EXIT: выбор пути возвращается к обычным правилам."""
+    code, answer = exit_path_answer(["works", "off"])
+    print(f"  выбор пути: {answer or f'код {code}'}")
+
+
 def run_cascade_reboot(
     repo: Path, production: Path, vault_password: Path, *, confirmed: bool, force: bool = False
 ) -> None:
@@ -9910,7 +10052,9 @@ def run_cascade_reboot(
     vault_path = production / "group_vars" / "all" / "vault.yml"
     if not hosts_path.is_file() or not vault_path.is_file() or not vault_password.is_file():
         fail("Не найден production inventory или внешний пароль Ansible Vault")
-    plan = cascade_reboot_plan(load_yaml(hosts_path))
+    hosts_document = load_yaml(hosts_path)
+    drain = reboot_drain_enabled(production)
+    plan = cascade_reboot_plan(hosts_document)
     print("Порядок перезагрузки: " + " → ".join(plan))
     # Полная проверка каскада здесь не нужна: ошибка может быть как раз той
     # причиной, по которой перезагрузка нужна. До первого шага проверяется только,
@@ -9934,6 +10078,20 @@ def run_cascade_reboot(
         status_line("FAIL", "ночное обслуживание выполняется сейчас")
         fail("Повторите позже, когда обслуживание завершится.")
     status_line("OK", "ночное обслуживание не выполняется")
+    # Плановые работы: сервер под работами выключен или перенастраивается, а
+    # трафик, возможно, идёт через единственный оставшийся EXIT.
+    busy = works_in_progress()
+    if busy:
+        status_line("FAIL", f"идут плановые работы: {busy}")
+        if not force:
+            fail(
+                "Перезагрузка не начата: во время плановых работ каскад не перезагружается. Закончите "
+                "работы (cascade-maintenance finish; увод трафика, поставленный командой exit-path works, "
+                "снимает exit-path works off) или дождитесь конца их срока. Перезагрузить несмотря на это: "
+                "cascade-reboot --yes --force"
+            )
+    else:
+        status_line("OK", "плановые работы не идут")
     if LIST_SEAL_PENDING.exists():
         if not save_pending_list_changes(production):
             status_line("FAIL", "изменения списков не сохранены в зашифрованном пакете")
@@ -9989,10 +10147,16 @@ def run_cascade_reboot(
                 f"{group} не перезагружен: подготовка не пройдена ({'; '.join(problems)}). "
                 "Остальные серверы не перезагружались."
             )
+        # EXIT, через который идёт трафик: трафик уводится на второй EXIT заранее.
+        drained = drain and drain_exit_before_reboot(reboot_exit_path(hosts_document, group))
         if not schedule_host_reboot(repo, hosts_path, vault_password, group):
+            if drained:
+                restore_path_after_reboot()
             fail(
                 f"Не удалось запланировать перезагрузку {group}. Остальные серверы не перезагружались."
             )
+        # Сервер не вернулся или каскад не прошёл проверку: отметка работ остаётся
+        # до конца своего срока, и трафик на этот сервер пока не возвращается.
         if not wait_for_host_reboot(repo, hosts_path, vault_password, group, boot_before):
             fail(
                 f"{group} не вернулся после перезагрузки за отведённое время. Остальные "
@@ -10000,6 +10164,8 @@ def run_cascade_reboot(
             )
         print(f"{group}: проверяю каскад после перезагрузки...")
         if wait_for_cascade():
+            if drained:
+                restore_path_after_reboot()
             continue
         if not force:
             fail(
@@ -10125,6 +10291,10 @@ def decide_auto_reboot(
     if AUTO_BLOCK_FILE.exists():
         reason = AUTO_BLOCK_FILE.read_text(encoding="utf-8").strip().splitlines()
         return AutoRebootDecision("blocked", reason[0] if reason else "причина не записана")
+    # Плановые работы на любом сервере каскада: перезагрузка ждёт их конца.
+    busy = works_in_progress()
+    if busy:
+        return AutoRebootDecision("deferred", f"идут плановые работы: {busy}")
 
     reports: dict[str, GuardReport] = {}
     for attempt in range(1, GUARD_WAIT_ATTEMPTS + 1):
@@ -10246,6 +10416,11 @@ def execute_auto_reboot(
     """Перезагрузить серверы по одному; остановиться на первой неудаче."""
     write_auto_state(AUTO_LAST_FILE, str(int(time.time())))
     done: list[str] = []
+    drain = reboot_drain_enabled(hosts_path.parent)
+    try:
+        hosts_document = load_yaml(hosts_path)
+    except (OSError, yaml.YAMLError, SystemExit):
+        hosts_document = {}
     for group in groups:
         name = SERVER_NAMES.get(group, group)
         problems = guard_blockers(
@@ -10271,15 +10446,23 @@ def execute_auto_reboot(
         if boot_before is None:
             block_auto_reboot(f"{name} перестал отвечать перед перезагрузкой")
             return
+        # EXIT, через который идёт трафик: трафик уводится на второй EXIT заранее.
+        drained = drain and drain_exit_before_reboot(reboot_exit_path(hosts_document, group))
         if not schedule_host_reboot(repo, hosts_path, vault_password, group):
+            if drained:
+                restore_path_after_reboot()
             block_auto_reboot(f"не удалось запланировать перезагрузку {name}")
             return
+        # При неудаче отметка работ остаётся до конца своего срока: трафик на
+        # сервер, который не вернулся или не прошёл проверку, пока не возвращается.
         if not wait_for_host_reboot(repo, hosts_path, vault_password, group, boot_before):
             block_auto_reboot(f"{name} не вернулся после перезагрузки")
             return
         if not wait_for_cascade():
             block_auto_reboot(f"после перезагрузки {name} каскад не прошёл проверку: cascade-check")
             return
+        if drained:
+            restore_path_after_reboot()
         done.append(name)
     write_auto_state(AUTO_STATUS_FILE, f"{utc_now_text()}: выполнена ({', '.join(done)}), каскад исправен")
     telegram_notify(
@@ -11335,6 +11518,15 @@ def run_installer() -> None:
         ),
     )
     parser.add_argument(
+        "--raise-mtu",
+        action="store_true",
+        help=(
+            "при --resume поднять общий MTU каскада до измеренного, если путь между серверами "
+            "его позволяет; интерфейсы AmneziaWG при этом перезапускаются. Без ключа MTU сам "
+            "меняется только вниз"
+        ),
+    )
+    parser.add_argument(
         "--terminal-only",
         action="store_true",
         help="обновить только оформление терминала и справку без изменения каскада",
@@ -11694,6 +11886,8 @@ def run_installer() -> None:
             parser.error("--journal выполняется отдельно: kalimera-deploy --journal")
         show_operation_journal(Path.home() / ".local" / "share" / "awg-iac" / "production")
         return
+    if args.raise_mtu and not args.resume:
+        parser.error("--raise-mtu работает только вместе с --resume")
     update_flags = [
         name
         for name, value in (
@@ -12326,6 +12520,9 @@ def run_installer() -> None:
         if package_update:
             final_variables["awg_package_refresh"] = True
             final_variables["awg_package_transaction_id"] = secrets.token_hex(12)
+        if args.raise_mtu:
+            # Без ключа общий MTU сам меняется только вниз (playbooks/site.yml).
+            final_variables["awg_mtu_raise"] = True
         if transition_completed:
             final_variables.update({"awg_prepare_apt": False, "awg_restore_apt": True})
         try:
@@ -12477,6 +12674,11 @@ def run_installer() -> None:
             atexit.unregister(cleanup_callback)
             fail(f"{update_error}\nПредыдущая рабочая версия компонентов восстановлена.")
         update_saved_client_configs_mtu(state_root / "clients", mtu_result)
+        mtu_notice = mtu_raise_notice(mtu_result)
+        # С пропущенным резервным EXIT ключ --raise-mtu не поможет: путь до него
+        # не измерен, и общий MTU в таком запуске не поднимается.
+        if mtu_notice and not DEFERRED_HOSTS:
+            print(mtu_notice)
         # Deploy прошёл: клиент установки уже записан на ENTRY как клиент vpn-user.
         finish_initial_clients(production, vault_password, state_root / "clients")
         seal_local_controller_state(production)

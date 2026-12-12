@@ -169,6 +169,23 @@
     awg_mtu_participants: >-
       {{ ((groups['entry'] | default([])) + (groups['exit'] | default([])))
          | reject('in', kalimera_deferred_hosts | default([])) | list }}
+    # Общий MTU сам меняется только вниз. Измеренное значение выше действующего
+    # ничего не чинит, а его применение перезапускает все интерфейсы AmneziaWG
+    # на ENTRY и туннель на EXIT: клиенты теряют связь из-за обычного запуска.
+    # Вниз - сразу: путь, который перестал пропускать прежний размер, рвёт
+    # крупные пакеты. Поднять MTU до измеренного: kalimera-deploy --resume
+    # --raise-mtu (awg_mtu_raise). awg_mtu_keep_stable: false - как раньше,
+    # применяется любое измеренное значение.
+    awg_mtu_hold_ceiling: >-
+      {{ (awg_mtu_standby_deferred | bool) or
+         ((awg_mtu_keep_stable | default(true) | bool) and not (awg_mtu_raise | default(false) | bool)) }}
+    # Чьё действующее значение служит потолком. При пропущенном резервном EXIT -
+    # всех участников, как и раньше. Для правила «сам только вниз» - одного ENTRY:
+    # на EXIT, который раньше стоял в другом каскаде, мог остаться чужой файл с
+    # меньшим значением, и оно занизило бы MTU всего каскада.
+    awg_mtu_ceiling_hosts: >-
+      {{ awg_mtu_participants if (awg_mtu_standby_deferred | bool)
+         else (awg_mtu_participants | select('in', groups['entry'] | default([])) | list) }}
   tasks:
     - name: Установка средства безопасного измерения MTU
       ansible.builtin.apt:
@@ -423,10 +440,21 @@
         - awg_adoption_mode == 'apply'
         - awg_node_role | default('') in ['entry', 'exit']
 
-    # Путь до отложенного резервного EXIT в этом запуске не измерен. Прежний общий
-    # MTU учитывал и его, поэтому новый не поднимается выше прежнего: иначе после
-    # возврата резервного EXIT пакеты клиента могли бы не пройти по его пути.
-    - name: Чтение прежнего согласованного MTU при отложенном резервном EXIT
+    # Измеренное значение запоминается до ограничения ниже: по нему установщик
+    # сообщает, что путь позволяет MTU больше действующего.
+    - name: Измеренный общий MTU до ограничения прежним значением
+      ansible.builtin.set_fact:
+        awg_mtu_measured_effective: "{{ awg3_shared_effective_mtu | int }}"
+      when:
+        - awg_adoption_mode == 'apply'
+        - awg_node_role | default('') in ['entry', 'exit']
+
+    # Новый общий MTU не поднимается выше действующего в двух случаях. Первый:
+    # MTU сам меняется только вниз (awg_mtu_hold_ceiling выше). Второй: путь до
+    # отложенного резервного EXIT в этом запуске не измерен, а прежний общий MTU
+    # учитывал и его - после возврата резервного EXIT пакеты клиента могли бы не
+    # пройти по его пути; здесь не помогает и --raise-mtu.
+    - name: Чтение действующего согласованного MTU
       ansible.builtin.slurp:
         path: /var/lib/awg-iac/mtu.yml
       register: awg_mtu_previous_file
@@ -434,35 +462,40 @@
       when:
         - awg_adoption_mode == 'apply'
         - awg_node_role | default('') in ['entry', 'exit']
-        - awg_mtu_standby_deferred | bool
+        - awg_mtu_hold_ceiling | bool
 
-    - name: Прежний согласованный MTU этого сервера
+    # Файл читается построчно, а не как YAML: теперь он нужен при каждом обычном
+    # запуске, и повреждённый файл не должен останавливать deploy. Строка, которую
+    # разобрать нельзя, значит «действующего значения нет».
+    - name: Действующий согласованный MTU этого сервера
       ansible.builtin.set_fact:
         awg_mtu_previous_transit: >-
-          {{ ((awg_mtu_previous_file.content | b64decode | from_yaml).transit_mtu | default(0) | int)
-             if (awg_mtu_previous_file.content is defined) else 0 }}
+          {{ ((awg_mtu_previous_file.content | b64decode
+               | regex_findall('(?m)^transit_mtu:[ ]*([0-9]{1,5})[ ]*$') | first | default(0))
+              | int) if (awg_mtu_previous_file.content is defined) else 0 }}
         awg_mtu_previous_outer: >-
-          {{ ((awg_mtu_previous_file.content | b64decode | from_yaml).shared_outer_pmtu | default(0) | int)
-             if (awg_mtu_previous_file.content is defined) else 0 }}
+          {{ ((awg_mtu_previous_file.content | b64decode
+               | regex_findall('(?m)^shared_outer_pmtu:[ ]*([0-9]{1,5})[ ]*$') | first | default(0))
+              | int) if (awg_mtu_previous_file.content is defined) else 0 }}
       when:
         - awg_adoption_mode == 'apply'
         - awg_node_role | default('') in ['entry', 'exit']
-        - awg_mtu_standby_deferred | bool
+        - awg_mtu_hold_ceiling | bool
 
-    - name: Общий MTU не выше прежнего при отложенном резервном EXIT
+    - name: Общий MTU не выше действующего
       ansible.builtin.set_fact:
         awg3_shared_effective_mtu: >-
           {{ ([awg3_shared_effective_mtu | int] +
-              (awg_mtu_participants | map('extract', hostvars, 'awg_mtu_previous_transit')
+              (awg_mtu_ceiling_hosts | map('extract', hostvars, 'awg_mtu_previous_transit')
                | map('int') | select('gt', 0) | list)) | min }}
         awg3_shared_outer_pmtu: >-
           {{ ([awg3_shared_outer_pmtu | int] +
-              (awg_mtu_participants | map('extract', hostvars, 'awg_mtu_previous_outer')
+              (awg_mtu_ceiling_hosts | map('extract', hostvars, 'awg_mtu_previous_outer')
                | map('int') | select('gt', 0) | list)) | min }}
       when:
         - awg_adoption_mode == 'apply'
         - awg_node_role | default('') in ['entry', 'exit']
-        - awg_mtu_standby_deferred | bool
+        - awg_mtu_hold_ceiling | bool
 
     - name: Создание каталога состояния MTU
       ansible.builtin.file:
@@ -494,6 +527,7 @@
           transit_mtu: {{ awg3_shared_effective_mtu }}
           client_mtu: {{ [awg3_shared_effective_mtu | int, 1380] | min }}
           mobile_client_mtu: {{ [awg3_shared_effective_mtu | int, 1380] | min }}
+          measured_transit_mtu: {{ awg_mtu_measured_effective }}
         owner: root
         group: root
         mode: "0644"
@@ -510,6 +544,7 @@
           client_mtu: {{ [awg3_shared_effective_mtu | int, 1380] | min }}
           legacy_client_mtu: {{ [awg3_shared_effective_mtu | int, 1280] | min }}
           mobile_client_mtu: {{ [awg3_shared_effective_mtu | int, 1380] | min }}
+          measured_transit_mtu: {{ awg_mtu_measured_effective }}
         mode: "0600"
       delegate_to: localhost
       become: false
@@ -585,6 +620,10 @@
     # для FRONT из роли front) известны и попадают в отчёт kalimera-report.
     - role: cascade_check
       when: awg_adoption_mode == 'apply'
+    # Последней: к этому моменту известны переменные всех ролей сервера, и значения
+    # конфигурации записываются такими, какими их получили сами роли (kalimera-settings).
+    - role: settings
+      when: awg_adoption_mode == 'apply'
   post_tasks:
     - name: Передача закреплённых версий AmneziaWG управляющему компьютеру
       ansible.builtin.fetch:
@@ -648,6 +687,10 @@
     - role: health
       when: awg_adoption_mode == 'apply'
     - role: cascade_check
+      when: awg_adoption_mode == 'apply'
+    # Последней: к этому моменту известны переменные всех ролей сервера, и значения
+    # конфигурации записываются такими, какими их получили сами роли (kalimera-settings).
+    - role: settings
       when: awg_adoption_mode == 'apply'
 
 # Опциональный третий узел (docs/front-relay.md) - группа `front` в inventory
@@ -725,6 +768,10 @@
     - role: health
       when: awg_adoption_mode == 'apply'
     - role: cascade_check
+      when: awg_adoption_mode == 'apply'
+    # Последней: к этому моменту известны переменные всех ролей сервера, и значения
+    # конфигурации записываются такими, какими их получили сами роли (kalimera-settings).
+    - role: settings
       when: awg_adoption_mode == 'apply'
 
 - name: Проверка DNS зарубежной ветки через рекурсивный резолвер EXIT

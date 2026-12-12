@@ -17,6 +17,10 @@ readonly LABEL={{ (awg_telegram_label | default('')) | string | quote }}
 # этого срока: за это время служба самовосстановления успевает её устранить и
 # сообщить об этом сама. Разовый сбой проверки тревогу не поднимает.
 readonly FAIL_DELAY={{ awg_telegram_monitor_fail_delay | default(480) | int }}
+# Отметка плановых работ на этом сервере (cascade-maintenance): первая строка -
+# срок в секундах эпохи. Пока срок не вышел, сервер своих сообщений не шлёт:
+# оператор сам останавливает службы и перезагружает сервер.
+readonly WORKS_MARK={{ kalimera_maintenance_mark_path | default('/var/lib/kalimera/maintenance/mark') | quote }}
 {% if awg_node_role == 'entry' and entry_ru_proxy_enabled | bool %}
 readonly PROXY_MONITORED=true
 readonly PROXY_DISABLED_FLAG={{ entry_ru_proxy_disabled_flag | quote }}
@@ -109,10 +113,31 @@ if [[ "$check_mode" == true ]]; then
     exit 1
 fi
 
+# Идут ли на этом сервере плановые работы. Отметка с истёкшим сроком, пустая или
+# записанная иначе не действует: забытые работы кончаются сами.
+works_active() {
+    local until='' now
+    [[ -r "$WORKS_MARK" ]] || return 1
+    IFS= read -r until <"$WORKS_MARK" || true
+    [[ "$until" =~ ^[0-9]{1,12}$ ]] || return 1
+    now="$(date +%s)"
+    # Срок дальше наибольшего (720 минут и запас на расхождение часов) не
+    # действует: такая отметка не могла быть поставлена командой.
+    (( until > now && until - now <= 43500 ))
+}
+
 # Готовое сообщение уходит без общей блокировки: оно не должно пропасть из-за
 # того, что в этот момент идёт очередная проверка состояния. Адреса и токены
 # вырезаются так же, как из строк аудита.
 if [[ -n "$notify_text" ]]; then
+    # Плановые работы: сообщение не уходит. Код 75 - «задержано, повторите позже»:
+    # для отправителя это неудачная доставка, как при недоступном Telegram, и
+    # служба, которая ждёт доставки, повторит её после работ. Код 3 здесь не
+    # годится: он значит «Telegram не настроен», и отправитель после него
+    # сообщение забывает. Сообщения о начале и конце самих работ идут всегда.
+    if [[ "${KALIMERA_NOTIFY_ALWAYS:-}" != 1 ]] && works_active; then
+        exit 75
+    fi
     send_message "$(sed -E \
         -e 's/([0-9]{1,3}\.){3}[0-9]{1,3}/[IP]/g' \
         -e 's/[0-9]{6,20}:[A-Za-z0-9_-]{20,}/[BOT_TOKEN]/g' <<<"$notify_text")"
@@ -147,6 +172,9 @@ if ! audit_output="$({{ awg_server_audit_path | quote }} 2>&1)"; then
         sed -E \
             -e 's/([0-9]{1,3}\.){3}[0-9]{1,3}/[IP]/g' \
             -e 's/[0-9]{6,20}:[A-Za-z0-9_-]{20,}/[BOT_TOKEN]/g')"
+    # Посторонний root-ключ запоминается и при непройденной проверке: во время
+    # плановых работ о нём сообщается отдельно (см. ниже).
+    security_warning="$(awk '/^WARN root authorized_keys / && !seen++' <<<"$audit_output")"
 else
     security_warning="$(awk '/^WARN root authorized_keys / && !seen++' <<<"$audit_output")"
     if [[ -n "$security_warning" ]]; then
@@ -158,13 +186,33 @@ else
         reason='RU-прокси недоступен; активирован fail-open напрямую через ENTRY'
     fi
 fi
-unset audit_output security_warning
+unset audit_output
+
+failed_since_file="$STATE_DIR/failed-since"
+
+# Плановые работы: ни отказ проверки, ни перезагрузка сообщением не становятся.
+# Запоминается только загрузка, чтобы после работ не пришло «сервер перезапущен»
+# о перезагрузке, которую делал оператор. Прежнее состояние остаётся: если после
+# работ сервер неисправен, сообщение придёт обычным порядком. Посторонний
+# root-ключ SSH - не следствие работ: о нём сообщение уходит и во время них,
+# причём и при непройденной проверке (во время работ она как раз не проходит) и
+# без выдержки FAIL_DELAY.
+if works_active; then
+    if [[ -z "$security_warning" ]]; then
+        rm -f "$failed_since_file"
+        cat /proc/sys/kernel/random/boot_id >"$STATE_DIR/boot-id"
+        chmod 0600 "$STATE_DIR/boot-id" "$STATE_DIR/lock"
+        exit 0
+    fi
+    current=security
+    reason="${security_warning}${newline}Проверьте fingerprint: ssh-key-audit status"
+fi
+unset security_warning
 
 # Ошибка проверки подтверждается временем: пока она моложе FAIL_DELAY, состояние
 # не меняется и сообщение не уходит. Запись о загрузке тоже не трогается, поэтому
 # после перезагрузки сообщение «сервер перезапущен» придёт уже с итогом: служба
 # могла ещё не успеть запуститься.
-failed_since_file="$STATE_DIR/failed-since"
 if [[ "$current" == failed ]]; then
     now="$(date +%s)"
     failed_since="$(cat "$failed_since_file" 2>/dev/null || true)"

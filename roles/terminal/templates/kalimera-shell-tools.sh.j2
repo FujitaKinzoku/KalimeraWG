@@ -94,6 +94,16 @@ if [[ $EUID -ne 0 && -x /usr/local/libexec/kalimera-admin-command ]]; then
     function transport-guard { _kalimera_remote exit transport-guard "$@"; }
     function reverse-probe { _kalimera_remote exit reverse-probe "$@"; }
 {% endif %}
+    # Плановые работы на сервере каскада. Начало и конец работ приостанавливают
+    # сообщения сервера в Telegram и его самовосстановление, поэтому на любом
+    # сервере идут с паролем sudo; состояние - без.
+    function cascade-maintenance {
+        case "${1:-}" in
+            start|finish) _kalimera_admin_password cascade-maintenance "$@" ;;
+            *) _kalimera_admin cascade-maintenance "$@" ;;
+        esac
+    }
+    function kalimera-settings { _kalimera_admin kalimera-settings "$@"; }
 {% if awg_node_role | default('') == 'exit' %}
     function transport-guard { _kalimera_admin transport-guard "$@"; }
     function exit-warp { _kalimera_admin exit-warp "$@"; }

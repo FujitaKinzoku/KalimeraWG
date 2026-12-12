@@ -19,6 +19,34 @@ if [[ $# -eq 1 && $1 == --attach ]]; then
     exec "$attach_python" -I "$repo_root/scripts/lib/deploy_detach.py" --attach
 fi
 
+# deploy --settings [ИМЯ | --all] только читает inventory: слои настроек каскада
+# (kalimera-settings layers). Ни пакетов управляющего окружения, ни блокировки
+# deploy, ни пароля Vault ему не нужно, и окружение идущего deploy он не трогает.
+if [[ ${1:-} == --settings ]]; then
+    settings_python=python3
+    [[ -x "$controller_venv/bin/python" ]] && settings_python="$controller_venv/bin/python"
+    settings_arguments=()
+    case "$#:${2:-}" in
+        1:) ;;
+        2:--all|2:--json) settings_arguments=("$2") ;;
+        2:-*)
+            printf 'Использование: deploy --settings [ИМЯ | --all]\n' >&2
+            exit 2
+            ;;
+        2:*) settings_arguments=(--name "$2") ;;
+        *)
+            printf 'Использование: deploy --settings [ИМЯ | --all]\n' >&2
+            exit 2
+            ;;
+    esac
+    if [[ ! -f "$repo_root/inventory/production/hosts.yml" ]]; then
+        printf 'Не найден production inventory: слои настроек показывает контроллер каскада после установки.\n' >&2
+        exit 1
+    fi
+    exec "$settings_python" -I "$repo_root/scripts/lib/settings_layers.py" \
+        --inventory "$repo_root/inventory/production" --roles "$repo_root/roles" "${settings_arguments[@]}"
+fi
+
 install_controller_packages() {
     packages=(python3 python3-venv openssh-client openssl sshpass ssss)
     if [[ "$(id -u)" -eq 0 ]]; then

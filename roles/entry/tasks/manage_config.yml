@@ -93,6 +93,15 @@
       notify: Перезапустить интерфейсы AWG ENTRY сервера
       no_log: true
 
+    # Перезапускается только интерфейс, конфигурация которого изменилась:
+    # обработчик читает этот список. Раньше изменение одного файла перезапускало
+    # все интерфейсы ENTRY сразу и обрывало клиентов, которых оно не касалось.
+    - name: "Определение: ENTRY сервер - интерфейс с изменённой конфигурацией"
+      ansible.builtin.set_fact:
+        entry_awg_changed_interfaces: >-
+          {{ ((entry_awg_changed_interfaces | default([])) + [entry_awg_config_item.interface]) | unique }}
+      when: entry_awg_requires_install | bool
+
   always:
     - name: "Удаление: ENTRY сервер - этап 11"
       ansible.builtin.file:

@@ -1,0 +1,1100 @@
+#!/usr/bin/env python3
+"""cascade-maintenance: плановые работы на сервере каскада.
+
+cascade-maintenance                       идут ли работы, на каком сервере и до какого времени
+cascade-maintenance start СЕРВЕР          начать работы: entry, exit, exit2 (резервный EXIT), front
+    [--minutes N] [--reason ТЕКСТ] [--keep-traffic]
+cascade-maintenance finish [--force]      проверить сервер после работ и закончить их
+
+Работы на другом сервере начинают и заканчивают на ENTRY: он выбирает путь
+трафика. Начало работ:
+
+  * проверяет сервер (awg-health --strict) и запоминает, что было до работ;
+  * уводит зарубежный трафик с EXIT на второй EXIT, если тот отвечает
+    (exit-path works): одно запланированное переключение вместо обрыва;
+  * ставит на сервере отметку работ: пока она действует, сервер не шлёт свои
+    сообщения в Telegram, служба самовосстановления ничего не исправляет, а
+    автоматическая перезагрузка каскада откладывается.
+
+Конец работ проверяет сервер снова и сравнивает с тем, что было до работ. Если
+появились новые ошибки, работы не заканчиваются: трафик остаётся уведённым, пока
+ошибки не исправлены или не указан --force. Затем отметка снимается, и выбор
+пути возвращается к обычным правилам.
+
+У работ всегда есть срок (по умолчанию 60 минут). Забытые работы кончаются сами:
+отметка на сервере и увод трафика перестают действовать по истечении срока.
+
+На EXIT и FRONT команда start ставит только отметку этого сервера: трафик с него
+уводит ENTRY.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shlex
+import socket
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+CONFIG = {
+    "role": {{ awg_node_role | default('') | to_json }},
+    "position": {{ ('standby' if ((awg_node_role | default('')) == 'exit' and (groups | default({})).get('exit', []) | length > 1 and inventory_hostname | default('') != (groups | default({})).get('exit', [''])[0]) else 'primary') | to_json }},
+    # Два EXIT в каскаде: на ENTRY это его настройка, на EXIT и FRONT - состав группы.
+    "standby_exit": {{ 'True' if ((entry_standby_exit_enabled | default(false) | bool) or ((groups | default({})).get('exit', []) | length > 1)) else 'False' }},
+    "front_present": {{ 'True' if ((groups | default({})).get('front', []) | length > 0) else 'False' }},
+    "state_dir": {{ kalimera_maintenance_dir | default('/var/lib/kalimera/maintenance') | to_json }},
+    "exit_path": {{ entry_exit_path_command_path | default('/usr/local/sbin/exit-path') | to_json }},
+    "remote": "/usr/local/libexec/kalimera-remote",
+    "health": "/usr/local/sbin/awg-health",
+    "notifier": {{ awg_telegram_monitor_path | default('/usr/local/sbin/awg-telegram-monitor') | to_json }},
+    "deploy_marker": {{ kalimera_deploy_marker_path | default('/run/kalimera-deploy.active') | to_json }},
+    "password_gateway": {{ security_admin_password_command_path | default('/usr/local/libexec/kalimera-admin-password') | to_json }},
+}
+
+# >>> kalimera-ui: общий блок оформления вывода программ KalimeraWG.
+# Блок одинаков во всех Python-программах проекта, совпадение проверяет
+# tests/test_ui_style.py. Оформление (цвет, разделы, итоговая рамка) выводится
+# только в терминал; в файл, журнал и другим программам уходит текст без
+# управляющих символов. KALIMERA_REPORT_STYLE=fancy|plain нужен тестам. Блок
+# вставляется и в шаблоны Jinja, поэтому в нём нет двойных фигурных скобок.
+import os as _ui_os
+import shutil as _ui_shutil
+import sys as _ui_sys
+import textwrap as _ui_textwrap
+
+
+class KalimeraUi:
+    """Заголовок, разделы, строки «метка - значение», таблицы и итоговая рамка."""
+
+    RESET = "\033[0m"
+    TONES = {
+        "brand": "\033[1;35m",
+        "title": "\033[1;36m",
+        "strong": "\033[1;37m",
+        "muted": "\033[90m",
+        "OK": "\033[32m",
+        "WARN": "\033[33m",
+        "FAIL": "\033[31m",
+        "INFO": "\033[36m",
+        "UPD": "\033[36m",
+        "OFF": "\033[90m",
+        "REBOOT": "\033[35m",
+    }
+    FRAMES = {"OK": "\033[1;32m", "WARN": "\033[1;33m", "FAIL": "\033[1;31m", "INFO": "\033[1;36m"}
+    # Отметка состояния: в терминале цветная точка, без цвета - знак.
+    MARKS = {"OK": "✓", "WARN": "!", "FAIL": "✗", "INFO": "·", "UPD": "↑", "OFF": "○", "REBOOT": "!"}
+
+    def __init__(self, stream=None, fancy=None, width=None):
+        self.stream = stream if stream is not None else _ui_sys.stdout
+        if fancy is None:
+            style = _ui_os.environ.get("KALIMERA_REPORT_STYLE", "auto")
+            if style in ("fancy", "plain"):
+                fancy = style == "fancy"
+            else:
+                try:
+                    terminal = self.stream.isatty()
+                except (AttributeError, ValueError):
+                    terminal = False
+                fancy = (
+                    terminal
+                    and not _ui_os.environ.get("NO_COLOR")
+                    and _ui_os.environ.get("TERM", "dumb") != "dumb"
+                )
+        self.fancy = bool(fancy)
+        if width is None:
+            # Ширина - у того потока, куда идёт вывод: при stdout в файл или
+            # конвейер пояснения в stderr иначе получали бы ширину по умолчанию.
+            columns = 0
+            if not _ui_os.environ.get("COLUMNS", "").isdigit():
+                try:
+                    columns = _ui_os.get_terminal_size(self.stream.fileno()).columns
+                except (AttributeError, OSError, ValueError):
+                    columns = 0
+            width = (columns or _ui_shutil.get_terminal_size((100, 24)).columns) - 1
+        self.width = max(48, min(100, int(width)))
+
+    def paint(self, text, tone):
+        code = self.TONES.get(tone, "") if self.fancy else ""
+        return f"{code}{text}{self.RESET}" if code else str(text)
+
+    @staticmethod
+    def fit(text, width):
+        """Обрезать строку до ширины: длинное значение не должно ломать вёрстку."""
+        text = str(text)
+        if width <= 0:
+            return ""
+        return text if len(text) <= width else text[: max(0, width - 1)] + "…"
+
+    def mark(self, status):
+        if status not in self.MARKS:
+            return ""
+        if not self.fancy:
+            return self.MARKS[status]
+        sign = "○" if status == "OFF" else "↑" if status == "UPD" else "●"
+        return self.paint(sign, status)
+
+    def header(self, title, right=""):
+        """Первая строка программы: название проекта, что показано и где."""
+        title = self.fit(title, self.width - 13)
+        gap = self.width - 13 - len(title) - len(right)
+        line = self.paint("KalimeraWG", "brand") + self.paint(" · ", "muted") + self.paint(title, "strong")
+        if right and gap >= 2:
+            line += " " * gap + self.paint(right, "muted")
+        return [line, self.paint("━" * self.width, "muted")]
+
+    def section(self, title, note="", tone="muted"):
+        """Заголовок раздела: пустая строка, название и линия до правого края."""
+        title = self.fit(title, self.width - 5)
+        note = self.fit(note, max(0, self.width - len(title) - 8))
+        tail = f" {note}" if note else ""
+        fill = max(2, self.width - len(title) - len(tail) - 3)
+        line = self.paint("▌ ", "brand") + self.paint(title, "title") + " " + self.paint("─" * fill, "muted")
+        if note:
+            line += " " + self.paint(note, tone)
+        return ["", line]
+
+    def rows(self, items, label_width=None):
+        """Строки «метка - значение». items: (метка, значение[, состояние])."""
+        items = [(tuple(item) + ("", ""))[:3] for item in items]
+        if label_width is None:
+            label_width = min(24, max((len(str(item[0])) for item in items), default=0))
+        lines = []
+        for label, value, status in items:
+            sign = self.mark(status)
+            lead = 2 if sign else 0
+            width = max(16, self.width - label_width - 4 - lead)
+            chunks = _ui_textwrap.wrap(str(value), width=width, break_on_hyphens=False) or [""]
+            for index, chunk in enumerate(chunks):
+                name = self.fit(label, label_width) if index == 0 else ""
+                prefix = (sign + " ") if sign and index == 0 else " " * lead
+                text = self.paint(chunk, status) if status in ("WARN", "FAIL", "REBOOT", "OFF") else chunk
+                lines.append("  " + self.paint(name.ljust(label_width), "muted") + "  " + prefix + text)
+        return lines
+
+    def table(self, headers, rows):
+        """Таблица без рамок. Ячейка - текст или пара (текст, состояние)."""
+        cells = [[cell if isinstance(cell, tuple) else (cell, "") for cell in row] for row in rows]
+        widths = [len(str(head)) for head in headers]
+        for row in cells:
+            for index, (text, _status) in enumerate(row):
+                widths[index] = max(widths[index], len(str(text)))
+        over = sum(widths) + 2 * (len(widths) - 1) + 2 - self.width
+        while over > 0 and max(widths) > 6:
+            # Ужимается самый широкий столбец: остальные остаются читаемыми.
+            index = widths.index(max(widths))
+            cut = min(over, widths[index] - 6)
+            widths[index] -= cut
+            over -= cut
+        head = "  ".join(self.fit(head, size).ljust(size) for head, size in zip(headers, widths))
+        lines = ["  " + self.paint(head.rstrip(), "muted")]
+        for row in cells:
+            parts = []
+            for (text, status), size in zip(row, widths):
+                shown = self.fit(text, size).ljust(size)
+                parts.append(self.paint(shown, status) if status else shown)
+            lines.append("  " + "  ".join(parts))
+        return lines
+
+    def box(self, status, title, lines=()):
+        """Итоговая рамка цветом состояния. Строка None - разделитель."""
+        code = self.FRAMES.get(status, self.FRAMES["INFO"]) if self.fancy else ""
+        reset = self.RESET if code else ""
+        inner = self.width - 4
+        rule = "─" * (self.width - 2)
+        result = [f"{code}┌{rule}┐{reset}"]
+        for chunk in _ui_textwrap.wrap(f"{status}  {title}", width=inner) or [""]:
+            result.append(f"{code}│ {chunk.ljust(inner)} │{reset}")
+        if lines:
+            result.append(f"{code}├{rule}┤{reset}")
+        for line in lines:
+            if line is None:
+                result.append(f"{code}├{rule}┤{reset}")
+                continue
+            text, tone = line if isinstance(line, tuple) else (line, "")
+            indent = " " * (len(text) - len(text.lstrip(" ")))
+            chunks = _ui_textwrap.wrap(
+                text, width=inner, subsequent_indent=indent + "  ", break_on_hyphens=False
+            ) or [""]
+            for chunk in chunks:
+                body = self.paint(chunk.ljust(inner), tone) if tone else chunk.ljust(inner)
+                result.append(f"{code}│{reset} {body} {code}│{reset}")
+        result.append(f"{code}└{rule}┘{reset}")
+        return result
+
+    def bar(self, percent, width):
+        filled = max(0, min(width, int(round(percent * width / 100))))
+        return self.paint("█" * filled, "brand") + self.paint("░" * (width - filled), "muted")
+
+    def hint(self, text):
+        return ["  " + self.paint("→ " + str(text), "muted")]
+
+    def note(self, status, text):
+        """Одна мысль с отметкой состояния: итог действия, предупреждение, пояснение."""
+        sign = self.mark(status) or " "
+        tone = status if status in ("WARN", "FAIL", "REBOOT", "OFF") else ""
+        chunks = []
+        # Перевод строки в сообщении сохраняется: отметка стоит у первой строки.
+        for part in str(text).split("\n"):
+            chunks += _ui_textwrap.wrap(part, width=max(16, self.width - 4), break_on_hyphens=False) or [""]
+        lines = []
+        for index, chunk in enumerate(chunks):
+            lead = sign if index == 0 else " "
+            lines.append("  " + lead + " " + (self.paint(chunk, tone) if tone else chunk))
+        return lines
+
+    def steps(self, items):
+        """Что делать дальше, по порядку: номер и действие."""
+        lines = []
+        for number, item in enumerate(items, 1):
+            label = str(number) + "."
+            width = max(16, self.width - 3 - len(label))
+            chunks = _ui_textwrap.wrap(str(item), width=width, break_on_hyphens=False) or [""]
+            for index, chunk in enumerate(chunks):
+                lead = self.paint(label, "title") if index == 0 else " " * len(label)
+                lines.append("  " + lead + " " + chunk)
+        return lines
+
+    def out(self, lines):
+        for line in lines:
+            print(line, file=self.stream)
+# <<< kalimera-ui
+
+DEFAULT_MINUTES = 60
+MAX_MINUTES = 720
+CLOCK_SLACK_SECONDS = 300
+# Отметка идущего deploy действует три часа, как у самовосстановления.
+DEPLOY_MARKER_SECONDS = 10800
+HEALTH_SECONDS = 300
+REMOTE_SECONDS = 120
+PATH_SECONDS = 180
+NOTICE_SECONDS = 45
+REASON_MAX = 120
+# Сколько замечаний проверки помнить и показывать.
+PROBLEMS_MAX = 12
+SERVERS = ("entry", "exit", "exit2", "front")
+ALIASES = {"standby": "exit2", "primary": "exit", "exit1": "exit"}
+# Путь переключателя для каждого EXIT.
+PATHS = {"exit": "primary", "exit2": "standby"}
+UNSAFE_TEXT = re.compile("[\x00-\x1f\x7f-\x9f -‮⁦-⁩]")
+ANSI = re.compile(r"\x1b\[[0-9;]*m")
+PROBLEM_LINE = re.compile(r"^\s*(FAIL|WARN)\s+(.+?)\s*$")
+
+clock = time.time
+
+
+def state_dir() -> Path:
+    return Path(CONFIG["state_dir"])
+
+
+def mark_path() -> Path:
+    """Отметка работ на этом сервере: её читают сторожа и оповещения."""
+    return state_dir() / "mark"
+
+
+def record_path() -> Path:
+    """Запись ENTRY о работах, которые он начал: сервер, срок, что было до работ."""
+    return state_dir() / "works.json"
+
+
+def this_server() -> str:
+    role = CONFIG["role"]
+    if role == "exit":
+        return "exit2" if CONFIG["position"] == "standby" else "exit"
+    return role if role in SERVERS else ""
+
+
+def title(server: str) -> str:
+    if server == "entry":
+        return "ENTRY"
+    if server == "front":
+        return "FRONT"
+    if server == "exit2":
+        return "EXIT резервный"
+    # Основным EXIT зовётся, только когда в каскаде есть и резервный.
+    return "EXIT основной" if CONFIG["standby_exit"] else "EXIT"
+
+
+def known_servers() -> list[str]:
+    """Серверы каскада, о которых знает этот сервер."""
+    if CONFIG["role"] != "entry":
+        return [this_server()] if this_server() else []
+    found = ["entry", "exit"]
+    if CONFIG["standby_exit"]:
+        found.append("exit2")
+    if CONFIG["front_present"]:
+        found.append("front")
+    return found
+
+
+def clean(text: object, limit: int = 300) -> str:
+    return UNSAFE_TEXT.sub(" ", ANSI.sub("", str(text))).strip()[:limit]
+
+
+def clock_text(moment: float) -> str:
+    return time.strftime("%H:%M", time.localtime(moment))
+
+
+def span_text(seconds: float) -> str:
+    minutes = max(0, int(seconds + 59) // 60)
+    if minutes < 60:
+        return f"{minutes} мин"
+    return f"{minutes // 60} ч" + (f" {minutes % 60} мин" if minutes % 60 else "")
+
+
+def atomic_write(path: Path, text: str) -> None:
+    path.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+    temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    try:
+        temporary.write_text(text, encoding="utf-8")
+        os.chmod(temporary, 0o644)
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+# --- Отметка работ на этом сервере ---
+#
+# Обычный текст из четырёх строк: срок (секунды эпохи), начало, кто поставил
+# (entry - командой с ENTRY, local - на самом сервере) и причина. Первую строку
+# читают программы на bash: самовосстановление, оповещения, предохранители
+# перезагрузки и отчёт cascade-check. Отметка с истёкшим сроком не действует.
+
+
+def read_mark(now: float | None = None) -> dict | None:
+    """Отметка работ этого сервера; None - отметки нет или она не читается."""
+    try:
+        lines = mark_path().read_text(encoding="utf-8").splitlines()
+    except (OSError, ValueError):
+        return None
+    if not lines or not re.fullmatch(r"[0-9]{1,12}", lines[0]):
+        return None
+    now = clock() if now is None else now
+    until = int(lines[0])
+    started = int(lines[1]) if len(lines) > 1 and re.fullmatch(r"[0-9]{1,12}", lines[1]) else 0
+    return {
+        "until": until,
+        "started": started,
+        "origin": lines[2] if len(lines) > 2 and lines[2] in ("entry", "local") else "local",
+        "reason": clean(lines[3], REASON_MAX) if len(lines) > 3 else "",
+        # Срок дальше наибольшего не действует: такая отметка не могла быть
+        # поставлена командой (убежавшие вперёд часы, ручная запись).
+        "active": now < until <= now + MAX_MINUTES * 60 + CLOCK_SLACK_SECONDS,
+    }
+
+
+def write_mark(until: int, origin: str, reason: str, started: int | None = None) -> None:
+    previous = read_mark()
+    # Продление срока начало работ не сдвигает.
+    if started is None:
+        started = int(previous["started"]) if previous and previous["active"] and previous["started"] else int(clock())
+    atomic_write(mark_path(), f"{until}\n{started}\n{origin}\n{clean(reason, REASON_MAX)}\n")
+
+
+def clear_mark() -> bool:
+    existed = mark_path().exists()
+    mark_path().unlink(missing_ok=True)
+    return existed
+
+
+# --- Запись ENTRY о начатых работах ---
+
+
+def read_record() -> dict | None:
+    try:
+        record = json.loads(record_path().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(record, dict) or record.get("server") not in SERVERS:
+        return None
+    for key in ("started", "until"):
+        value = record.get(key)
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 <= value < 10 ** 12:
+            return None
+    record["before"] = normal_check(record.get("before"))
+    return record
+
+
+def normal_check(value: object) -> dict:
+    """Итог проверки сервера, прочитанный из файла: известные поля известных типов.
+
+    Файл могли править руками. Запись, которую программа не может разобрать,
+    не должна мешать ни показать состояние, ни закончить работы. Пустой словарь
+    значит «проверки до работ не было».
+    """
+    if not isinstance(value, dict) or not value:
+        return {}
+    state = value.get("state")
+    problems = value.get("problems")
+    more = value.get("more")
+    checked = value.get("checked")
+    result = {
+        "state": state if state in ("ok", "warn", "fail", "unknown") else "unknown",
+        "problems": [clean(item, 220) for item in problems if isinstance(item, str)][:PROBLEMS_MAX]
+        if isinstance(problems, list) else [],
+        "more": more if isinstance(more, int) and not isinstance(more, bool) and 0 <= more < 10 ** 6 else 0,
+        "checked": int(checked) if isinstance(checked, (int, float)) and not isinstance(checked, bool)
+        and 0 <= checked < 10 ** 12 else 0,
+    }
+    if isinstance(value.get("detail"), str):
+        result["detail"] = clean(value["detail"], 300)
+    return result
+
+
+def write_record(record: dict) -> None:
+    atomic_write(record_path(), json.dumps(record, ensure_ascii=False, indent=1) + "\n")
+
+
+# --- Запуск команд ---
+
+
+def run(argv: list[str], timeout: float, environment: dict | None = None) -> tuple[int, str, str]:
+    """Код возврата, вывод и ошибки; 127 - программа не запустилась, 124 - не успела."""
+    try:
+        result = subprocess.run(
+            argv, capture_output=True, timeout=timeout, check=False, stdin=subprocess.DEVNULL,
+            env={**os.environ, **(environment or {})},
+        )
+    except subprocess.TimeoutExpired:
+        return 124, "", f"нет ответа за {int(timeout)} с"
+    except OSError as error:
+        return 127, "", type(error).__name__
+    return (result.returncode, result.stdout.decode("utf-8", "replace"),
+            result.stderr.decode("utf-8", "replace"))
+
+
+def remote(tier: str, server: str, command: list[str], timeout: float = REMOTE_SECONDS) -> tuple[int, str, str]:
+    """Команда на другом сервере через канал ENTRY (kalimera-remote)."""
+    return run([CONFIG["remote"], "call", "--tier", tier, "--", server, *command], timeout)
+
+
+def last_line(text: str) -> str:
+    lines = [clean(line) for line in text.splitlines() if line.strip()]
+    return lines[-1] if lines else ""
+
+
+def deploy_running() -> bool:
+    try:
+        return 0 <= clock() - os.stat(CONFIG["deploy_marker"]).st_mtime < DEPLOY_MARKER_SECONDS
+    except OSError:
+        return False
+
+
+def notify(text: str) -> None:
+    """Сообщение в Telegram о начале и конце работ: оно идёт и при действующей отметке."""
+    if os.access(CONFIG["notifier"], os.X_OK):
+        run([CONFIG["notifier"], "--notify", text], NOTICE_SECONDS, {"KALIMERA_NOTIFY_ALWAYS": "1"})
+
+
+# --- Проверка сервера до и после работ ---
+
+
+def check_server(server: str) -> dict:
+    """Итог awg-health --strict на сервере: ok, warn, fail или unknown, и замечания.
+
+    unknown - проверку получить не удалось (сервер не отвечает, канал не
+    установлен): это не «ошибок нет».
+    """
+    if server == this_server():
+        code, out, err = run([CONFIG["health"], "--strict"], HEALTH_SECONDS, {"KALIMERA_REPORT_STYLE": "plain"})
+    else:
+        code, out, err = remote("open", server, ["awg-health", "--strict"], HEALTH_SECONDS)
+    problems = []
+    for line in out.splitlines():
+        match = PROBLEM_LINE.match(ANSI.sub("", line))
+        if match:
+            problems.append(f"{match.group(1)} {clean(match.group(2), 200)}")
+    result = {"checked": int(clock()), "problems": problems[:PROBLEMS_MAX], "more": max(0, len(problems) - PROBLEMS_MAX)}
+    if code == 0:
+        result["state"] = "ok"
+    elif code == 3:
+        result["state"] = "warn"
+    elif code == 1 and problems:
+        result["state"] = "fail"
+    else:
+        # Код не от самой проверки: канал, ssh, отсутствующая программа, срок.
+        result.update({"state": "unknown", "problems": [], "more": 0,
+                       "detail": last_line(err) or last_line(out) or f"код {code}"})
+    return result
+
+
+def check_text(check: dict) -> tuple[str, str]:
+    """Текст и уровень итога проверки сервера."""
+    state = check.get("state")
+    count = len(check.get("problems") or []) + int(check.get("more") or 0)
+    if state == "ok":
+        return "awg-health: все проверки пройдены", "OK"
+    if state == "warn":
+        return f"awg-health: работает, замечаний: {count}", "WARN"
+    if state == "fail":
+        return f"awg-health: есть ошибки, замечаний и ошибок: {count}", "FAIL"
+    return "проверку получить не удалось" + (f": {check['detail']}" if check.get("detail") else ""), "WARN"
+
+
+def failures(check: dict) -> set[str]:
+    return {line[5:] for line in check.get("problems") or [] if line.startswith("FAIL ")}
+
+
+def new_failures(before: dict, after: dict) -> list[str]:
+    """Ошибки, которых до работ не было. Если проверка до работ не получена - все."""
+    known = failures(before) if before.get("state") in ("ok", "warn", "fail") else set()
+    return sorted(failures(after) - known)
+
+
+def path_state() -> dict | None:
+    """Ответ exit-path status --json: что несёт трафик и идут ли работы на пути."""
+    code, out, _err = run([CONFIG["exit_path"], "status", "--json"], 20)
+    if code != 0:
+        return None
+    try:
+        document = json.loads(out)
+    except ValueError:
+        return None
+    return document if isinstance(document, dict) and isinstance(document.get("state"), dict) else None
+
+
+# --- Команды ---
+
+
+def refuse(message: str, code: int = 1) -> int:
+    print(message, file=sys.stderr)
+    return code
+
+
+def repeat_text(args: argparse.Namespace) -> str:
+    """Команда так, как её нужно повторить с паролем sudo: со всеми своими ключами."""
+    words = [args.command]
+    if args.command == "start":
+        if args.server:
+            words.append(args.server)
+        if args.minutes:
+            words += ["--minutes", str(args.minutes)]
+        if args.reason:
+            words += ["--reason", shlex.quote(clean(args.reason, REASON_MAX))]
+        if args.keep_traffic:
+            words.append("--keep-traffic")
+    elif args.command == "finish" and args.force:
+        words.append("--force")
+    return " ".join(words)
+
+
+def need_password(args: argparse.Namespace) -> int:
+    print("Начало и конец плановых работ приостанавливают сообщения сервера в Telegram и его "
+          "самовосстановление, поэтому выполняются с паролем sudo:", file=sys.stderr)
+    print(f"  sudo {CONFIG['password_gateway']} cascade-maintenance {repeat_text(args)}", file=sys.stderr)
+    return 2
+
+
+def effects(server: str) -> str:
+    """Что работы на этом сервере значат для трафика, когда уводить его некуда."""
+    if server == "entry":
+        return ("ENTRY несёт весь трафик каскада: пока он не работает, клиенты AmneziaWG и VLESS этого каскада "
+                "без связи; профили с резервом уходят на другой каскад сами")
+    if server == "front":
+        return ("FRONT принимает клиентов VLESS: пока он не работает, они без связи через этот каскад; клиенты "
+                "AmneziaWG работают как обычно")
+    return "второго EXIT нет: пока сервер не работает, зарубежный трафик каскада стоит"
+
+
+def traffic_state(record: dict) -> dict:
+    """Где сейчас зарубежный трафик относительно сервера под работами.
+
+    Берётся из ответа переключателя путей, а не из записи о начале работ: увод
+    могли снять (exit-path auto, works off), его срок мог выйти, а трафик -
+    вынужденно вернуться на сервер под работами. state: none - сервер не EXIT,
+    here - трафик идёт через этот сервер, away - уведён отметкой работ, released
+    - увод снят, elsewhere - идёт через другой сервер без отметки, unknown.
+    """
+    server = record["server"]
+    if server not in PATHS:
+        return {"state": "none", "text": ""}
+    if not CONFIG["standby_exit"]:
+        return {"state": "here", "text": "идёт через этот сервер: второго EXIT нет"}
+    live = path_state()
+    active = ((live or {}).get("state") or {}).get("active")
+    if live is None or active not in PATHS.values():
+        return {"state": "unknown", "text": "состояние пути не прочитано: exit-path status"}
+    path = PATHS[server]
+    other = title("exit2" if server == "exit" else "exit")
+    marked = (live.get("works") or {}).get("path") == path
+    if active == path:
+        if marked:
+            return {"state": "here", "text": "идёт через этот сервер: второй путь не отвечает; уйдёт сам, "
+                                             "когда тот ответит устойчиво"}
+        return {"state": "here", "text": "идёт через этот сервер"}
+    if marked:
+        return {"state": "away", "text": f"уведён с этого сервера, идёт через {other}"}
+    if record.get("moved") is True and record["until"] > clock():
+        return {"state": "released", "text": f"идёт через {other}, но увод снят (exit-path auto или works off): "
+                                             "путь выбирается по обычным правилам и может вернуться на этот сервер"}
+    return {"state": "elsewhere", "text": f"идёт через {other}; отметки увода нет"}
+
+
+def start_local(args: argparse.Namespace, minutes: int, reason: str) -> int:
+    """Отметка работ на этом сервере, без увода трафика (EXIT и FRONT)."""
+    server = this_server()
+    until = int(clock()) + minutes * 60
+    previous = read_mark()
+    extended = bool(previous and previous["active"])
+    write_mark(until, "local", reason)
+    name = title(server)
+    notify(f"AWG {name}: плановые работы на этом сервере, " + ("срок продлён до " if extended else "до ")
+           + clock_text(until) + (f". Причина: {reason}" if reason else ""))
+    print(f"Плановые работы на этом сервере ({name}): до {clock_text(until)}"
+          + (" (срок продлён)." if extended else "."))
+    print("Пока отметка действует: сервер не шлёт свои сообщения в Telegram, самовосстановление ничего не "
+          "исправляет, автоматическая перезагрузка каскада откладывается.")
+    print(f"Трафик с этого сервера уводит ENTRY. Чтобы он это сделал, начните работы там: "
+          f"cascade-maintenance start {server}")
+    print("Закончить: cascade-maintenance finish; по истечении срока отметка снимется сама.")
+    return 0
+
+
+def command_start(args: argparse.Namespace, tier: str) -> int:
+    here = this_server()
+    server = ALIASES.get(args.server or here, args.server or here)
+    minutes = args.minutes or DEFAULT_MINUTES
+    reason = clean(args.reason or "", REASON_MAX)
+    if CONFIG["role"] != "entry":
+        if server != here:
+            return refuse("Работы на другом сервере начинают на ENTRY: он выбирает путь трафика. Здесь - только "
+                          "на этом сервере: cascade-maintenance start", 2)
+        if tier != "password":
+            return need_password(args)
+        return start_local(args, minutes, reason)
+    if server not in known_servers():
+        if server == "exit2":
+            return refuse("В каскаде нет резервного EXIT.", 2)
+        if server == "front":
+            return refuse("В каскаде нет FRONT.", 2)
+        return refuse("Сервер: entry, exit, exit2 (резервный EXIT) или front. Пример: cascade-maintenance start exit", 2)
+    if tier != "password":
+        return need_password(args)
+    if deploy_running():
+        return refuse("Идёт deploy: он сам перезапускает службы и проверяет серверы. Начните работы после "
+                      "его завершения (ход: kalimera-deploy --attach).")
+    record = read_record()
+    now = int(clock())
+    if record and record["server"] != server and record["until"] > now:
+        return refuse(f"Работы уже идут на сервере {title(record['server'])} (до {clock_text(record['until'])}). "
+                      "Серверы выводятся по одному. Сначала: cascade-maintenance finish")
+    extending = bool(record and record["server"] == server and record["until"] > now)
+    name = title(server)
+    until = now + minutes * 60
+    ui = KalimeraUi()
+    rows: list[tuple[str, str, str]] = []
+
+    # Что было до работ: с этим сравнивается проверка после них. При продлении
+    # срока прежняя запись остаётся: сервер уже в работе.
+    before = record["before"] if extending else check_server(server)
+    text, level = check_text(before)
+    rows.append(("Проверка до работ", text + (" (записана при начале работ)" if extending else ""), level))
+
+    # Запись появляется до первого изменения: прерванная команда оставляет след,
+    # по которому cascade-maintenance покажет и закончит начатое.
+    fresh = {
+        "server": server,
+        "started": int(record["started"]) if extending else now,
+        "until": until,
+        "reason": reason or (record.get("reason", "") if extending else ""),
+        "moved": record.get("moved") if extending else None,
+        "mark": record.get("mark", "none") if extending else "none",
+        "mark_detail": record.get("mark_detail", "") if extending else "",
+        "entry_mark": bool(record.get("entry_mark")) if extending else False,
+        "stage": "starting",
+        "before": before,
+    }
+    write_record(fresh)
+
+    two_exits = server in PATHS and CONFIG["standby_exit"]
+    other = "exit2" if server == "exit" else "exit"
+    active = None
+    if two_exits and not args.keep_traffic:
+        # Нёс ли сервер трафик до работ: «переведён» говорится только об этом случае.
+        carried = ((path_state() or {}).get("state") or {}).get("active") == PATHS[server]
+        code, out, err = run(
+            [CONFIG["exit_path"], "works", PATHS[server], "--minutes", str(minutes)], PATH_SECONDS
+        )
+        if code == 124:
+            return refuse(
+                "Переключатель путей не ответил за отведённое время: увёл ли он трафик, неизвестно. Запись о "
+                "начале работ оставлена. Проверьте: exit-path status; затем повторите команду или закончите "
+                "работы: cascade-maintenance finish"
+            )
+        if code != 0:
+            # Отказ переключателя: он ничего не изменил, запись возвращается к прежней.
+            if extending:
+                write_record(record)
+            else:
+                record_path().unlink(missing_ok=True)
+            print(clean(err.strip() or out.strip(), 600) or f"exit-path works: код {code}", file=sys.stderr)
+            return refuse(
+                ("Срок работ не продлён: прежний срок действует. " if extending else
+                 "Работы не начаты: увести трафик с этого сервера не удалось, ничего не изменено. ")
+                + f"Начать без увода трафика: cascade-maintenance start {server} --keep-traffic"
+            )
+        active = ((path_state() or {}).get("state") or {}).get("active")
+        if active == PATHS[other]:
+            fresh["moved"] = True if carried else bool(fresh["moved"])
+            traffic = (f"переведён на {title(other)}" if carried else f"идёт через {title(other)}, как и до работ") \
+                + "; на этот сервер не перейдёт, пока тот отвечает"
+        elif active == PATHS[server]:
+            fresh["moved"] = bool(fresh["moved"])
+            traffic = f"остался на этом сервере: {last_line(out) or 'второй EXIT не отвечает'}"
+        else:
+            fresh["moved"] = bool(fresh["moved"])
+            traffic = "состояние пути не прочитано: exit-path status"
+        rows.append(("Зарубежный трафик", traffic, "OK" if active == PATHS[other] else "WARN"))
+    elif two_exits:
+        active = ((path_state() or {}).get("state") or {}).get("active")
+        fresh["moved"] = bool(fresh["moved"])
+        rows.append(("Зарубежный трафик", "не уводился (--keep-traffic): выбор пути работает как обычно", "WARN"))
+    else:
+        rows.append(("Трафик", effects(server), "WARN"))
+
+    # Отметка на самом сервере: его оповещения и самовосстановление.
+    mark, mark_detail = "set", ""
+    if server == here:
+        write_mark(until, "local", reason)
+    else:
+        code, out, err = remote("password", server, ["cascade-maintenance", "mark", "begin", str(minutes)])
+        if code != 0:
+            mark, mark_detail = "failed", last_line(err) or last_line(out) or f"код {code}"
+    if mark == "set":
+        rows.append(("Отметка на сервере", "поставлена: его сообщения в Telegram и самовосстановление "
+                     f"приостановлены до {clock_text(until)}", "OK"))
+    else:
+        rows.append(("Отметка на сервере", f"НЕ поставлена ({mark_detail}): его сообщения в Telegram и "
+                     "самовосстановление работают как обычно", "WARN"))
+
+    # Трафик остаётся на сервере под работами (второго EXIT нет либо увод не
+    # состоялся): пока тот не работает, проверки самого ENTRY не проходят, и он
+    # перезапускал бы свой туннель и слал сообщения об отказе. Поэтому отметка
+    # ставится и на ENTRY.
+    through = server in PATHS and (not CONFIG["standby_exit"] or active != PATHS[other])
+    if through and server != here:
+        write_mark(until, "local", reason)
+        fresh["entry_mark"] = True
+        rows.append(("Отметка на ENTRY", "поставлена: зарубежный трафик идёт через сервер под работами, поэтому "
+                     "сообщения и самовосстановление ENTRY тоже приостановлены", "WARN"))
+    elif fresh["entry_mark"] and server != here:
+        # Трафик с сервера уже ушёл: ENTRY снова следит за собой.
+        clear_mark()
+        fresh["entry_mark"] = False
+
+    fresh.update({"mark": mark, "mark_detail": mark_detail, "stage": "started"})
+    write_record(fresh)
+    notify(f"AWG ENTRY: плановые работы: {name}, "
+           + (f"срок продлён до {clock_text(until)}" if extending else f"срок {span_text(minutes * 60)}")
+           + (f". Зарубежный трафик переведён на {title(other)}" if fresh["moved"] and not extending else "")
+           + (f". Причина: {reason}" if reason else ""))
+
+    head = f"работы начаты: {name}, до {clock_text(until)}" + (" (срок продлён)" if extending else "")
+    tail = ["Закончить и проверить сервер: cascade-maintenance finish",
+            "По истечении срока отметка и увод трафика перестают действовать сами."]
+    if ui.fancy:
+        out_lines = ui.header("плановые работы", name) + ui.rows(rows)
+        for line in before.get("problems") or []:
+            out_lines += ui.note("WARN" if line.startswith("WARN") else "FAIL", "до работ: " + line[5:])
+        out_lines += ui.box("OK" if mark == "set" else "WARN", head, tail)
+        ui.out(out_lines)
+    else:
+        print(head[:1].upper() + head[1:] + ".")
+        for label, value, _level in rows:
+            print(f"{label}: {value}")
+        for line in before.get("problems") or []:
+            print(f"  до работ: {line}")
+        for line in tail:
+            print(line)
+    return 0
+
+
+def finish_local(force: bool) -> int:
+    """Снять отметку этого сервера и сказать, что показывает его проверка."""
+    server = this_server()
+    mark = read_mark()
+    if not mark:
+        print("Плановые работы на этом сервере не отмечены: ничего не изменено.")
+        # Увод трафика без записи о работах ставят exit-path works и cascade-reboot.
+        if CONFIG["role"] == "entry" and CONFIG["standby_exit"]:
+            works = ((path_state() or {}).get("works") or {}).get("path")
+            if works in PATHS.values():
+                print("Отметка увода трафика с EXIT при этом стоит (exit-path works или cascade-reboot). "
+                      "Снять её: exit-path works off")
+        return 0
+    if mark["origin"] == "entry" and CONFIG["role"] != "entry":
+        print("Эти работы начаты с ENTRY: там же их заканчивают (cascade-maintenance finish) - ENTRY проверит "
+              "сервер и вернёт выбор пути. Здесь снимается только отметка этого сервера.")
+    check = check_server(server)
+    text, level = check_text(check)
+    if check.get("state") == "fail" and not force:
+        print(f"Проверка после работ: {text}", file=sys.stderr)
+        for line in check["problems"]:
+            print(f"  {line}", file=sys.stderr)
+        return refuse("Работы не закончены: отметка оставлена. Исправьте ошибки или закончите несмотря на них: "
+                      "cascade-maintenance finish --force")
+    clear_mark()
+    notify(f"AWG {title(server)}: плановые работы на этом сервере закончены. Проверка после работ: {text}")
+    print(f"Плановые работы на этом сервере ({title(server)}) закончены. Проверка после работ: {text}.")
+    print("Сообщения в Telegram и самовосстановление снова работают.")
+    return 0 if level != "FAIL" else 1
+
+
+def command_finish(args: argparse.Namespace, tier: str) -> int:
+    here = this_server()
+    if tier != "password":
+        return need_password(args)
+    if CONFIG["role"] != "entry":
+        return finish_local(args.force)
+    record = read_record()
+    if record is None:
+        return finish_local(args.force)
+    server = record["server"]
+    name = title(server)
+    now = int(clock())
+    ui = KalimeraUi()
+    rows: list[tuple[str, str, str]] = []
+    before = record["before"]
+
+    after = check_server(server)
+    text, level = check_text(after)
+    rows.append(("Проверка после работ", text, level))
+    fresh = new_failures(before, after)
+    blocked = ""
+    if after["state"] == "unknown":
+        blocked = "сервер не ответил на проверку"
+    elif fresh:
+        blocked = "после работ появились ошибки, которых до них не было"
+    if blocked and not args.force:
+        print(f"Работы на сервере {name} не закончены: {blocked}.", file=sys.stderr)
+        print(f"  проверка после работ: {text}", file=sys.stderr)
+        for line in fresh[:PROBLEMS_MAX]:
+            print(f"  новая ошибка: {line}", file=sys.stderr)
+        left = record["until"] - now
+        print(
+            ("Отметка и увод трафика действуют ещё " + span_text(left) if left > 0
+             else "Срок работ уже вышел: отметка и увод трафика не действуют")
+            + ". Исправьте сервер и повторите команду, либо закончите несмотря на это: "
+            "cascade-maintenance finish --force",
+            file=sys.stderr,
+        )
+        return 1
+
+    # Отметка на сервере снимается первой: с этого момента он снова сообщает о себе.
+    if server == here:
+        clear_mark()
+        rows.append(("Отметка на сервере", "снята", "OK"))
+    elif record.get("mark") == "set" or record["until"] > now:
+        code, out, err = remote("password", server, ["cascade-maintenance", "mark", "end"])
+        if code == 0:
+            rows.append(("Отметка на сервере", "снята", "OK"))
+        else:
+            rows.append(("Отметка на сервере", f"снять не удалось ({last_line(err) or last_line(out) or code}): "
+                         f"она перестанет действовать сама в {clock_text(record['until'])}", "WARN"))
+    if record.get("entry_mark") and server != here:
+        clear_mark()
+        rows.append(("Отметка на ENTRY", "снята", "OK"))
+
+    if server in PATHS and CONFIG["standby_exit"]:
+        state = path_state()
+        if state and (state.get("works") or {}).get("path") == PATHS[server]:
+            code, out, err = run([CONFIG["exit_path"], "works", "off"], PATH_SECONDS)
+            answer = last_line(out) or last_line(err) or f"код {code}"
+            rows.append(("Выбор пути", answer, "OK" if code == 0 else "WARN"))
+        elif state is None:
+            rows.append(("Выбор пути", "состояние не прочитано: exit-path status", "WARN"))
+        else:
+            rows.append(("Выбор пути", "работает по обычным правилам", "OK"))
+
+    record_path().unlink(missing_ok=True)
+    forced = bool(blocked)
+    lasted = span_text(now - int(record["started"]))
+    notify(f"AWG ENTRY: плановые работы закончены: {name}, шли {lasted}. Проверка после работ: {text}"
+           + (" (закончены с --force)" if forced else ""))
+    head = f"работы закончены: {name}, шли {lasted}"
+    verdict = "WARN" if forced or level != "OK" else "OK"
+    tail = [("ошибки остались: " + blocked + " (закончено с --force)") if forced else
+            "новых ошибок после работ нет" if before.get("state") in ("ok", "warn", "fail") else
+            "проверки до работ не было: сравнивать не с чем, итог - по нынешней проверке",
+            "Полная проверка всего каскада: cascade-check"]
+    if ui.fancy:
+        out_lines = ui.header("плановые работы", name) + ui.rows(rows)
+        for line in (fresh if forced else []):
+            out_lines += ui.note("FAIL", "новая ошибка: " + line)
+        out_lines += ui.box(verdict, head, tail)
+        ui.out(out_lines)
+    else:
+        print(head[:1].upper() + head[1:] + ".")
+        for label, value, _level in rows:
+            print(f"{label}: {value}")
+        for line in (fresh if forced else []):
+            print(f"  новая ошибка: {line}")
+        for line in tail:
+            print(line)
+    return 0 if not forced else 3
+
+
+def status_document() -> dict:
+    now = clock()
+    mark = read_mark(now)
+    document: dict = {"schema": 1, "role": CONFIG["role"], "server": this_server(), "local": mark, "works": None}
+    if CONFIG["role"] == "entry":
+        record = read_record()
+        if record:
+            record["expired"] = record["until"] <= now
+            record["title"] = title(record["server"])
+            # Где трафик сейчас - по ответу переключателя путей, а не по записи.
+            traffic = traffic_state(record)
+            record["traffic"], record["traffic_text"] = traffic["state"], traffic["text"]
+            document["works"] = record
+    return document
+
+
+def status_rows(document: dict) -> tuple[list[tuple[str, str, str]], str, str]:
+    """Строки состояния, итог одной строкой и его уровень."""
+    rows: list[tuple[str, str, str]] = []
+    now = clock()
+    works = document["works"]
+    mark = document["local"]
+    summary, level = "плановые работы не идут", "OK"
+    if works:
+        name = works["title"]
+        if works["expired"]:
+            summary, level = (f"срок работ на сервере {name} вышел в {clock_text(works['until'])}: отметка и увод "
+                              "трафика уже не действуют, проверка после работ не проводилась"), "WARN"
+        else:
+            summary, level = (f"идут работы: {name}, до {clock_text(works['until'])} "
+                              f"(ещё {span_text(works['until'] - now)})"), "WARN"
+        rows.append(("Сервер", name, ""))
+        rows.append(("Начаты", f"{clock_text(works['started'])}, идут {span_text(now - works['started'])}", ""))
+        rows.append(("Срок", f"до {clock_text(works['until'])}" + (" - ВЫШЕЛ" if works["expired"] else ""),
+                     "WARN" if works["expired"] else ""))
+        if works.get("stage") == "starting":
+            rows.append(("Начало работ", "не завершено: команду прервали. Что успело измениться, покажут строки "
+                         "ниже; повторите cascade-maintenance start или закончите: cascade-maintenance finish",
+                         "WARN"))
+        if works.get("reason"):
+            rows.append(("Причина", clean(works["reason"], REASON_MAX), ""))
+        if works["traffic"] != "none":
+            rows.append(("Зарубежный трафик", works["traffic_text"],
+                         "" if works["traffic"] in ("away", "elsewhere") else "WARN"))
+        if works.get("mark") == "failed":
+            rows.append(("Отметка на сервере", f"не поставлена: {clean(works.get('mark_detail', ''), 160)}", "WARN"))
+        text, check_level = check_text(works["before"]) if works["before"] else ("не проводилась", "WARN")
+        rows.append(("Проверка до работ", text, check_level if check_level != "OK" else ""))
+    if mark and mark["active"]:
+        rows.append(("Отметка этого сервера", f"до {clock_text(mark['until'])}: сообщения в Telegram и "
+                     "самовосстановление приостановлены"
+                     + ("; поставлена с ENTRY" if mark["origin"] == "entry" and CONFIG["role"] != "entry" else ""),
+                     "WARN"))
+        if not works:
+            summary, level = (f"идут работы на этом сервере, до {clock_text(mark['until'])} "
+                              f"(ещё {span_text(mark['until'] - now)})"), "WARN"
+    elif mark and not works:
+        rows.append(("Отметка этого сервера", f"срок вышел в {clock_text(mark['until'])}: не действует", ""))
+    return rows, summary, level
+
+
+def command_status(args: argparse.Namespace, _tier: str) -> int:
+    document = status_document()
+    if args.json:
+        print(json.dumps(document, ensure_ascii=False))
+        return 0
+    rows, summary, level = status_rows(document)
+    hints = []
+    if document["works"] or (document["local"] and document["local"]["active"]):
+        hints.append("закончить и проверить сервер: cascade-maintenance finish")
+    else:
+        hints.append("начать: cascade-maintenance start СЕРВЕР [--minutes N]"
+                     if CONFIG["role"] == "entry" else "начать на этом сервере: cascade-maintenance start")
+    ui = KalimeraUi()
+    if ui.fancy:
+        lines = ui.header("плановые работы", CONFIG["role"].upper())
+        if rows:
+            lines += ui.rows(rows)
+        lines += ui.box(level, summary, hints)
+        ui.out(lines)
+    else:
+        print(summary[:1].upper() + summary[1:] + ".")
+        for label, value, _level in rows:
+            print(f"{label}: {value}")
+        for line in hints:
+            print(line[:1].upper() + line[1:])
+    return 0
+
+
+def command_mark(args: argparse.Namespace, tier: str) -> int:
+    """Отметка этого сервера по команде ENTRY (канал kalimera-on, ключ изменений)."""
+    if tier != "password":
+        return refuse("Отметку плановых работ ставит и снимает ENTRY: cascade-maintenance start СЕРВЕР и "
+                      "cascade-maintenance finish на ENTRY.", 2)
+    if args.action == "end":
+        print("Отметка плановых работ снята." if clear_mark() else "Отметки плановых работ не было.")
+        return 0
+    minutes = args.minutes or DEFAULT_MINUTES
+    until = int(clock()) + minutes * 60
+    write_mark(until, "entry", "")
+    print(f"Отметка плановых работ поставлена до {clock_text(until)}.")
+    return 0
+
+
+def command_active(_args: argparse.Namespace, _tier: str) -> int:
+    """Код 0, если на этом сервере идут плановые работы: для программ на bash."""
+    mark = read_mark()
+    if mark and mark["active"]:
+        print(mark["until"])
+        return 0
+    return 1
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="cascade-maintenance",
+        description="Плановые работы на сервере каскада: увод трафика, пауза оповещений, проверки до и после.",
+        allow_abbrev=False,
+    )
+    commands = parser.add_subparsers(dest="command")
+    status = commands.add_parser("status", help="идут ли работы и на каком сервере")
+    status.add_argument("--json", action="store_true", help=argparse.SUPPRESS)
+    start = commands.add_parser("start", help="начать работы на сервере")
+    start.add_argument("server", nargs="?", help="entry, exit, exit2 (резервный EXIT), front; без имени - этот сервер")
+    start.add_argument("--minutes", type=int, default=0, help=f"срок работ, минут (по умолчанию {DEFAULT_MINUTES})")
+    start.add_argument("--reason", default="", help="зачем: текст попадёт в состояние и в сообщение")
+    start.add_argument("--keep-traffic", action="store_true", help="не уводить трафик с EXIT")
+    finish = commands.add_parser("finish", help="проверить сервер после работ и закончить их")
+    finish.add_argument("--force", action="store_true", help="закончить, даже если проверка нашла новые ошибки")
+    mark = commands.add_parser("mark", help=argparse.SUPPRESS)
+    mark.add_argument("action", choices=("begin", "end"))
+    mark.add_argument("minutes", nargs="?", type=int, default=0)
+    commands.add_parser("active", help=argparse.SUPPRESS)
+    args = parser.parse_args(argv)
+    if args.command is None:
+        args = parser.parse_args(["status"])
+    if not 0 <= getattr(args, "minutes", 0) <= MAX_MINUTES:
+        parser.error(f"срок плановых работ: от 1 до {MAX_MINUTES} минут")
+    if args.command == "mark" and args.action == "end" and args.minutes:
+        parser.error("срок задаётся только при начале работ")
+    if args.command == "start" and args.server is not None and ALIASES.get(args.server, args.server) not in SERVERS:
+        parser.error("сервер: entry, exit, exit2 (резервный EXIT) или front")
+    if args.command in ("status", "active"):
+        return {"status": command_status, "active": command_active}[args.command](args, "open")
+    if os.geteuid() != 0:
+        print("Команда меняет состояние сервера и выполняется через управление KalimeraWG.", file=sys.stderr)
+        return 2
+    # Уровень шлюза: начало и конец работ выполняются только с паролем sudo либо
+    # по каналу ENTRY, открытому ключом изменений.
+    tier = "password" if os.environ.get("KALIMERA_GATEWAY_TIER") == "password" else "open"
+    handler = {"start": command_start, "finish": command_finish, "mark": command_mark}[args.command]
+    try:
+        return handler(args, tier)
+    except KeyboardInterrupt:
+        print("\nПрервано. Что успело измениться, покажет: cascade-maintenance status", file=sys.stderr)
+        return 130
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

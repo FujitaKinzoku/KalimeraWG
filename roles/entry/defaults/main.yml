@@ -9,6 +9,9 @@ entry_required_ipsets:
   - ru
   - ru_tmp
 entry_manage_awg_configs: false
+# Перезапускать только интерфейс AmneziaWG, конфигурация которого изменилась.
+# false - как раньше: любое изменение перезапускает все интерфейсы ENTRY.
+entry_awg_restart_changed_only: true
 entry_awg_config_dir: /etc/amnezia/amneziawg
 entry_awg_backup_root: /root/config-backups/entry/awg
 entry_awg_candidate_root: /run/awg-ansible
