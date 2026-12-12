@@ -99,6 +99,7 @@ DOMAIN_RE = re.compile(r"^[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$")
 SELECTION_RE = re.compile(r"^[a-z][a-z,-]{0,199}$")
 IPV4_RE = re.compile(r"^(25[0-5]|2[0-4][0-9]|1?[0-9]?[0-9])(\.(25[0-5]|2[0-4][0-9]|1?[0-9]?[0-9])){3}$")
 HOURS_RE = re.compile(r"^[0-9]{1,2}$")
+MINUTES_RE = re.compile(r"^[1-9][0-9]{0,2}$")
 MAX_DOMAINS = 200
 
 # Формы просмотра: состояние и списки, ничего не меняют и секретов не печатают.
@@ -116,6 +117,8 @@ VIEW_FORMS = {
     "transport-guard": {(), ("status",)},
     "reverse-probe": {(), ("status",)},
     "exit-warp": {(), ("status",), ("check",)},
+    "cascade-maintenance": {(), ("status",), ("status", "--json")},
+    "kalimera-settings": {(), ("--json",)},
 }
 # Формы изменений и выдачи секретов: только ключом изменений, после пароля sudo.
 ADMIN_FORMS = {
@@ -128,6 +131,9 @@ ADMIN_FORMS = {
     "exit-warp": {("on",), ("off",), ("transport", "wireguard"), ("transport", "masque"), ("transport", "auto")},
     "telegram-test": {()},
     "controller-backup": {("export",)},
+    # Отметка плановых работ на сервере: её ставит и снимает cascade-maintenance на
+    # ENTRY (start и finish). Срок в минутах сверяет classify.
+    "cascade-maintenance": {("mark", "end")},
 }
 FORMS_TEXT = """\
 Просмотр, без пароля:
@@ -135,6 +141,7 @@ FORMS_TEXT = """\
   self-heal [status], kalimera-updates, fail2ban-client status [sshd], f2b-reset [status],
   ssh-key-audit [status], kalimera-secretctl check|status|verify,
   exit-warp [status|check], transport-guard [status], reverse-probe [status],
+  cascade-maintenance [status], kalimera-settings,
   vless-user list, vless-user route ДОМЕН..., vless-user direct ИМЯ [check ДОМЕН...]
 Изменения, профили и ссылки - с паролем sudo:
   vless-user create ИМЯ [direct|cdn], export ИМЯ [--direct СПИСОК], subscription ИМЯ [--new] [--open [ЧАСЫ]],
@@ -224,6 +231,9 @@ def classify(argv: list) -> tuple | None:
     if rest in ADMIN_FORMS.get(command, ()):
         return "admin", False
     if command == "f2b-reset" and len(rest) == 1 and IPV4_RE.fullmatch(rest[0]):
+        return "admin", False
+    if command == "cascade-maintenance" and len(rest) == 3 and rest[:2] == ("mark", "begin") \
+            and MINUTES_RE.fullmatch(rest[2]):
         return "admin", False
     if command == "vless-user":
         return classify_vless(rest)
@@ -618,9 +628,16 @@ def terminal_size(terminal: object) -> tuple | None:
     return None
 
 
-def child_environment(size: tuple | None) -> dict:
-    """Окружение команды собирается заново: от ключа ENTRY и sudo в него ничего не попадает."""
+def child_environment(size: tuple | None, kind: str = "view") -> dict:
+    """Окружение команды собирается заново: от ключа ENTRY и sudo в него ничего не попадает.
+
+    KALIMERA_REMOTE_KIND говорит шлюзу, каким ключом ENTRY открыт канал: команду,
+    которую шлюз выполняет только с паролем sudo, ключ изменений выполнить может
+    (на ENTRY он выдаётся после пароля sudo), ключ просмотра - нет. Оператор этого
+    сервера переменную подставить не может: sudo его окружение сбрасывает.
+    """
     environment = {
+        "KALIMERA_REMOTE_KIND": "admin" if kind == "admin" else "view",
         "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
         "HOME": "/root",
         "LOGNAME": "root",
@@ -649,7 +666,7 @@ def read_request() -> dict:
     return request
 
 
-def start(argv: list, takes_input: bool, size: tuple | None) -> tuple:
+def start(argv: list, takes_input: bool, size: tuple | None, kind: str = "view") -> tuple:
     """Запустить команду через шлюз: (процесс, {дескриптор: Relay}, что закрыть после).
 
     На ENTRY вывод читает человек - команда получает псевдотерминал и печатает
@@ -659,7 +676,7 @@ def start(argv: list, takes_input: bool, size: tuple | None) -> tuple:
     """
     options = {
         "stdin": subprocess.PIPE if takes_input else subprocess.DEVNULL,
-        "env": child_environment(size), "cwd": "/", "start_new_session": True,
+        "env": child_environment(size, kind), "cwd": "/", "start_new_session": True,
     }
     out = Relay(sys.stdout.buffer, False)
     if size is None:
@@ -709,7 +726,9 @@ def serve(mode: str) -> int:
     if kind == "admin":
         signal.signal(signal.SIGHUP, lambda *_arguments: None)
     try:
-        process, streams, owned = start(argv, takes_input, terminal_size(request.get("terminal")))
+        # Вид команды, а не ключа: команда просмотра, присланная ключом изменений,
+        # прав изменения не получает.
+        process, streams, owned = start(argv, takes_input, terminal_size(request.get("terminal")), kind)
     except OSError as error:
         fail(f"Команда не запустилась: {type(error).__name__}", 126)
     if takes_input:

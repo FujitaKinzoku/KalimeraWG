@@ -1,0 +1,101 @@
+---
+# Роль выполняется последней на сервере: к этому времени известны переменные всех
+# ролей его сценария, и значения конфигурации записываются такими, какими их
+# получили сами роли.
+#
+# Роль справочная: она ничего не настраивает, а только записывает, что задаёт
+# конфигурация. Поэтому ни одна её неудача deploy не останавливает: все задачи
+# стоят в общем блоке, и при ошибке выполнение продолжается с предупреждением.
+- name: "Настройки сервера: файл настроек и программа kalimera-settings"
+  when: kalimera_settings_enabled | bool
+  block:
+    # Слой и файл, где задана каждая настройка, знает только управляющий узел: на
+    # сервере inventory нет. При неудаче файл настроек останется без слоёв, и
+    # kalimera-settings скажет, что источник не записан.
+    - name: "Настройки сервера: слои конфигурации на управляющем узле"
+      ansible.builtin.command:
+        argv:
+          - "{{ ansible_playbook_python }}"
+          - "{{ settings_layers_script }}"
+          - --inventory
+          - "{{ inventory_dir | default('', true) }}"
+          - --roles
+          - "{{ settings_roles_dir }}"
+          - --host
+          - "{{ inventory_hostname }}"
+          - --names
+          - "{{ settings_layer_names | join(',') }}"
+          - --json
+      vars:
+        settings_here: "{{ settings_registry | selectattr('roles', 'contains', awg_node_role | default('')) | list }}"
+        settings_layer_names: >-
+          {{ ((settings_here | selectattr('layer_vars', 'defined') | map(attribute='layer_vars') | flatten)
+              + (settings_here | selectattr('config_vars', 'defined') | map(attribute='config_vars') | flatten))
+             | unique | sort }}
+      delegate_to: localhost
+      become: false
+      changed_when: false
+      failed_when: false
+      check_mode: false
+      register: settings_layers_run
+
+    # Ответ программы - JSON. Что-то другое не разбирается: тогда слоёв в файле нет.
+    - name: "Настройки сервера: разбор слоёв конфигурации"
+      when: settings_layers_run.rc | default(1) == 0
+      block:
+        - name: "Настройки сервера: слои конфигурации этого сервера"
+          ansible.builtin.set_fact:
+            settings_layers_data: "{{ settings_layers_run.stdout | from_json }}"
+      rescue:
+        - name: "Настройки сервера: слои конфигурации не определены"
+          ansible.builtin.set_fact:
+            settings_layers_data: {}
+
+    - name: "Настройки сервера: каталог файла настроек"
+      ansible.builtin.file:
+        path: "{{ settings_manifest_path | dirname }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
+    # Значения вычисляет Ansible по списку settings_registry. Если какое-то из них
+    # вычислить нельзя, файл записывается без значений, а kalimera-settings
+    # сообщит, что значения не записаны. В файле адрес российского прокси и
+    # серверы DNS, а читает его только программа, запущенная от root: другим
+    # пользователям сервера он закрыт.
+    - name: "Настройки сервера: что задаёт конфигурация"
+      block:
+        - name: "Настройки сервера: запись значений конфигурации"
+          ansible.builtin.template:
+            src: settings.json.j2
+            dest: "{{ settings_manifest_path }}"
+            owner: root
+            group: root
+            mode: "0640"
+      rescue:
+        - name: "Настройки сервера: запись без значений конфигурации"
+          ansible.builtin.template:
+            src: settings.json.j2
+            dest: "{{ settings_manifest_path }}"
+            owner: root
+            group: root
+            mode: "0640"
+          vars:
+            settings_record_values: false
+
+    - name: "Настройки сервера: программа kalimera-settings"
+      ansible.builtin.template:
+        src: kalimera-settings.py.j2
+        dest: "{{ settings_program_path }}"
+        owner: root
+        group: root
+        mode: "0755"
+        validate: /usr/bin/python3 -I -m py_compile %s
+  rescue:
+    - name: "Настройки сервера: не записаны, deploy продолжается"
+      ansible.builtin.debug:
+        msg: >-
+          Файл настроек сервера или программа kalimera-settings не обновлены:
+          {{ (ansible_failed_result | default({})).msg | default('причина не сообщена') }}.
+          На работу каскада это не влияет; kalimera-settings покажет то, что было записано раньше.

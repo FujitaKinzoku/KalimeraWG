@@ -88,13 +88,65 @@ case "$command_name" in
         for argument in "$@"; do
             case "$argument" in
                 tick|--config|--config=*)
-                    echo 'Разрешено: exit-path status, use primary|standby, prefer primary|standby, auto, drill, retest, transport-drill, speed, check' >&2
+                    echo 'Разрешено: exit-path status, use primary|standby, prefer primary|standby, auto, works primary|standby|off, drill, retest, transport-drill, speed, check' >&2
                     exit 2
                     ;;
             esac
         done
         executable=/usr/local/sbin/exit-path
         [[ -x "$executable" ]] || { echo 'Команда exit-path не установлена на этом сервере.' >&2; exit 127; }
+        exec "$executable" "$@"
+        ;;
+    cascade-maintenance)
+        # Плановые работы на сервере. Состояние шлюз показывает сразу. Начало и
+        # конец работ приостанавливают сообщения сервера в Telegram и его
+        # самовосстановление, поэтому выполняются только с паролем sudo: программе
+        # передаётся уровень шлюза, и без пароля она откажет сама, ничего не
+        # изменив. Тот же уровень даёт канал ENTRY, открытый ключом изменений: на
+        # ENTRY этот ключ выдаётся после пароля sudo. Аргументы разбирает программа.
+        executable={{ kalimera_maintenance_command_path | default('/usr/local/sbin/cascade-maintenance') | quote }}
+        [[ -x "$executable" ]] || { echo 'Команда cascade-maintenance не установлена на этом сервере: на ENTRY kalimera-deploy --resume' >&2; exit 127; }
+        case "${1:-status}" in
+            status|start|finish|mark|active|-h|--help) ;;
+            *)
+                echo 'Разрешено: cascade-maintenance [status], start [СЕРВЕР] [--minutes N] [--reason ТЕКСТ] [--keep-traffic], finish [--force]' >&2
+                exit 2
+                ;;
+        esac
+        if [[ "$tier" == password || "${KALIMERA_REMOTE_KIND:-}" == admin ]]; then
+            export KALIMERA_GATEWAY_TIER=password
+        else
+            export KALIMERA_GATEWAY_TIER=open
+        fi
+        exec "$executable" "$@"
+        ;;
+    kalimera-settings)
+        # Что действует на этом сервере и откуда. Слои inventory всего каскада
+        # (kalimera-settings layers) показывает контроллер на ENTRY: только чтение.
+        if [[ "${1:-}" == layers ]]; then
+{% if awg_node_role == 'entry' %}
+            shift
+            if [[ $# -eq 0 ]] || [[ $# -eq 1 && ( $1 == --all || $1 == --json || $1 =~ ^[A-Za-z_][A-Za-z0-9_]{0,80}$ ) ]]; then
+                [[ -x {{ (security_controller_repo_path ~ '/deploy') | quote }} ]] || {
+                    echo 'Управляющий репозиторий не найден: слои настроек показывает контроллер каскада.' >&2
+                    exit 127
+                }
+                cd {{ security_controller_repo_path | quote }}
+                exec {{ (security_controller_repo_path ~ '/deploy') | quote }} --settings "$@"
+            fi
+            echo 'Разрешено: kalimera-settings layers, kalimera-settings layers ИМЯ, kalimera-settings layers --all' >&2
+            exit 2
+{% else %}
+            echo 'Слои настроек каскада показывает ENTRY: kalimera-settings layers' >&2
+            exit 2
+{% endif %}
+        fi
+        case "${*:-}" in
+            ''|'--json'|'--report'|'-h'|'--help') ;;
+            *) echo 'Разрешено: kalimera-settings, kalimera-settings layers [ИМЯ|--all]' >&2; exit 2 ;;
+        esac
+        executable=/usr/local/sbin/kalimera-settings
+        [[ -x "$executable" ]] || { echo 'Команда kalimera-settings не установлена на этом сервере: на ENTRY kalimera-deploy --resume' >&2; exit 127; }
         exec "$executable" "$@"
         ;;
     proxy-trackers)
@@ -310,6 +362,9 @@ case "$command_name" in
             # Обычное применение без сервера, который не отвечает по SSH: пропустить
             # можно только резервный EXIT и FRONT, это проверяет сам установщик.
             '--resume --skip-unreachable') ;;
+            # Обычное применение, которому разрешено поднять общий MTU до измеренного:
+            # без ключа MTU сам меняется только вниз.
+            '--resume --raise-mtu') ;;
             *)
                 # Несколько функций одним запуском: после --resume идут две и больше
                 # команд --enable-... и --disable-..., каждая из списка ниже. Обновления
