@@ -2625,7 +2625,13 @@ class RealSingBoxTests(Case):
         print(f"\n[замер] «нет ответа» -> соединения закрыты: {released:.2f} с", file=sys.stderr)
         self.assertLess(released, 15, "клиент не ждал своих 25 с")
         self.assertEqual([(e["name"], e["reason"]) for e in self.entries()], [("www.silent.example.org", "silent")])
-        self.assertGreaterEqual(self.detector.counts["closed"], 1)
+        # Клиент освобождается в ту же секунду, когда служба закрывает его соединение,
+        # а счётчик она записывает после того, как закрыла все: читать его сразу -
+        # значит читать раньше записи.
+        deadline = time.monotonic() + 3
+        while self.detector.counts["closed"] < 2 and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertEqual(self.detector.counts["closed"], 2, "служба закрыла оба зависших соединения")
 
 
 class RealSingBoxRealityTests(unittest.TestCase):
