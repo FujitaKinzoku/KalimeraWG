@@ -78,6 +78,26 @@
     - {src: reboot-guard.sh.j2, dest: kalimera-reboot-guard}
     - {src: kalimera-swap.sh.j2, dest: kalimera-swap}
 
+# Плановые работы на сервере (cascade-maintenance): отметку работ читают служба
+# самовосстановления, оповещения, предохранители перезагрузки и отчёт
+# cascade-check, поэтому каталог открыт на чтение. Отметка должна пережить
+# перезагрузку: сервер перезагружают как раз во время работ.
+- name: "Создание каталога состояния плановых работ"
+  ansible.builtin.file:
+    path: "{{ kalimera_maintenance_dir }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: "Установка программы плановых работ"
+  ansible.builtin.template:
+    src: cascade-maintenance.py.j2
+    dest: "{{ kalimera_maintenance_command_path }}"
+    owner: root
+    group: root
+    mode: "0750"
+
 # Еженедельное окно ENTRY: сводка в Telegram и автоматическая перезагрузка
 # каскада. Состояние автоматики хранится на диске: оно должно пережить
 # перезагрузку ENTRY, которой автоматика и управляет.
@@ -668,6 +688,18 @@
     owner: root
     group: root
     mode: "0750"
+  when: awg_node_role == 'entry'
+
+# Куда идёт сайт у AmneziaWG и у VLESS и какой список это решил: только чтение.
+# Общий список «напрямую с телефона» команда берёт у client-direct.
+- name: "Установка команды domain-route"
+  ansible.builtin.template:
+    src: domain-route.py.j2
+    dest: /usr/local/sbin/domain-route
+    owner: root
+    group: root
+    mode: "0750"
+    validate: /usr/bin/python3 -I -m py_compile %s
   when: awg_node_role == 'entry'
 
 # Домены, которые профили VLESS отправляют напрямую с телефона, разрешает

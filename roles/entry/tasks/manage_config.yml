@@ -56,6 +56,29 @@
              (entry_awg_compare.rc | default(1) == 1) }}
       no_log: true
 
+    # Deploy через туннель (--via-tunnel): конфигурация туннеля до EXIT, которым
+    # управляют через этот же туннель, в таком запуске не устанавливается. Новая
+    # конфигурация на одной стороне оборвала бы туннель раньше, чем её получит
+    # вторая, а другого пути к этому EXIT сейчас нет. Файл на сервере остаётся
+    # прежним, поэтому обычный запуск по публичному адресу увидит ту же разницу
+    # и применит её. Запуск при этом не останавливается: остальное применяется.
+    - name: "Отложение: конфигурация туннеля до EXIT, управляемого через туннель"
+      ansible.builtin.set_fact:
+        entry_awg_requires_install: false
+        entry_awg_deferred_interfaces: >-
+          {{ ((entry_awg_deferred_interfaces | default([])) + [entry_awg_config_item.interface]) | unique }}
+      when:
+        - entry_awg_requires_install | bool
+        - entry_awg_live_stat.stat.exists
+        - >-
+          entry_awg_config_item.interface in
+          (([entry_exit_interface | default('')]
+            if ((groups['exit'] | default([]))[:1] | intersect(kalimera_tunnel_managed_hosts | default([])) | length > 0)
+            else [])
+           + ([entry_standby_exit_interface | default('awg4')]
+              if ((groups['exit'] | default([]))[1:2] | intersect(kalimera_tunnel_managed_hosts | default([])) | length > 0)
+              else []))
+
     - name: "Создание: ENTRY сервер - этап 8"
       ansible.builtin.file:
         path: "{{ entry_awg_backup_dir }}"
@@ -92,6 +115,15 @@
       when: entry_awg_requires_install | bool
       notify: Перезапустить интерфейсы AWG ENTRY сервера
       no_log: true
+
+    # Перезапускается только интерфейс, конфигурация которого изменилась:
+    # обработчик читает этот список. Раньше изменение одного файла перезапускало
+    # все интерфейсы ENTRY сразу и обрывало клиентов, которых оно не касалось.
+    - name: "Определение: ENTRY сервер - интерфейс с изменённой конфигурацией"
+      ansible.builtin.set_fact:
+        entry_awg_changed_interfaces: >-
+          {{ ((entry_awg_changed_interfaces | default([])) + [entry_awg_config_item.interface]) | unique }}
+      when: entry_awg_requires_install | bool
 
   always:
     - name: "Удаление: ENTRY сервер - этап 11"

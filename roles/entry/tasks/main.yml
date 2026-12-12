@@ -177,6 +177,25 @@
     - entry_manage_awg_configs | bool
     - entry_awg_config_item.enabled | bool
 
+- name: "Отметка: конфигурация туннеля отложена до запуска по публичному адресу EXIT"
+  ansible.builtin.copy:
+    dest: "{{ entry_awg_deferred_marker }}"
+    content: "{{ (entry_awg_deferred_interfaces | default([])) | map('regex_replace', '^', 'entry:') | join(' ') }}\n"
+    owner: root
+    group: root
+    mode: "0644"
+  when:
+    - entry_manage_awg_configs | bool
+    - (entry_awg_deferred_interfaces | default([])) | length > 0
+
+- name: "Снятие отметки отложенной конфигурации туннеля"
+  ansible.builtin.file:
+    path: "{{ entry_awg_deferred_marker }}"
+    state: absent
+  when:
+    - entry_manage_awg_configs | bool
+    - (entry_awg_deferred_interfaces | default([])) | length == 0
+
 - name: "Включение: ENTRY сервер - этап 4"
   ansible.builtin.systemd_service:
     name: "awg-quick@{{ item }}.service"

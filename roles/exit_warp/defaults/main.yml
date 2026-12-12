@@ -221,6 +221,44 @@ exit_warp_masque_restart_seconds: 15
 # Когда не отвечают оба протокола, сторож остаётся на MASQUE и пробует
 # WireGuard не чаще, чем раз в этот срок.
 exit_warp_masque_retry_wireguard_seconds: 21600
+# Возврат с исправного MASQUE на WireGuard. MASQUE - запасной протокол: его
+# туннель держит программа usque, а не ядро, и на том же сервере он заметно
+# медленнее (замер 10.12.2026: usque занимает почти целое ядро на 100 Мбит/с).
+# Раньше сторож с исправного MASQUE сам не уходил, и после любого перебоя
+# WireGuard сервер оставался на запасном протоколе сколько угодно. Теперь, пока
+# трафик идёт через MASQUE, сторож проверяет WireGuard на отдельном служебном
+# интерфейсе, не трогая трафик, и возвращается, когда тот отвечает без задержек.
+# false - прежнее поведение: вернуть WireGuard можно только командой
+# exit-warp transport wireguard.
+exit_warp_masque_return_enabled: true
+# Через сколько секунд после перехода на MASQUE начинается первая проверка
+# WireGuard. Неудачная проверка и новый уход с WireGuard вскоре после возврата
+# откладывают следующую: вдвое дольше прежнего, но не дольше предела.
+exit_warp_masque_return_after_seconds: 1800
+exit_warp_masque_return_backoff_max_seconds: 21600
+# Сколько секунд подряд WireGuard должен отвечать без задержек и как часто он
+# проверяется. Проверки те же, что у туннеля с трафиком: рукопожатие, TLS с
+# адресами вне Cloudflare, проверочная страница. Четверть часа, а не пять
+# минут: перебои на перегруженном узле Cloudflare шли волнами по 10-20 минут, и
+# короткое окно вернуло бы трафик между двумя волнами. После неудачной
+# проверки и после неудачного возврата срок вдвое дольше (tests/
+# test_exit_warp_chaos.py, C27: затишье в 45 минут между двумя волнами).
+exit_warp_masque_return_hold_seconds: 900
+exit_warp_masque_return_probe_interval_seconds: 30
+# Смена протокола обрывает соединения клиентов через WARP (у туннелей разные
+# адреса выхода), а новые около минуты идут напрямую. Поэтому сторож ждёт
+# затишья: трафик через туннель не больше стольких кбит/с три проверки подряд.
+# Дольше exit_warp_masque_return_wait_seconds он не ждёт и возвращается при
+# любом трафике; 0 - не ждать совсем.
+exit_warp_masque_return_quiet_kbps: 1000
+exit_warp_masque_return_wait_seconds: 3600
+# Служебный интерфейс WireGuard для этих проверок, его таблица маршрутов и
+# UDP-порт. Интерфейс существует, только пока идёт проверка; его правило
+# маршрутизации - exit_warp_rule_priority + 4. Трафик клиентов через него не
+# идёт: правило отбирает только проверки сторожа, привязанные к интерфейсу.
+exit_warp_masque_return_interface: "{{ exit_warp_interface[:12] }}-wg"
+exit_warp_masque_return_table: "{{ exit_warp_table | int + 1 }}"
+exit_warp_masque_return_listen_port: "{{ exit_warp_listen_port | int + 1 }}"
 # Временный каталог и одноразовая служба регистрации устройства MASQUE.
 exit_warp_masque_register_state: kalimera-usque
 exit_warp_masque_register_unit: kalimera-usque-register

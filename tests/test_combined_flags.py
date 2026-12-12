@@ -182,6 +182,10 @@ class CombinedCase(InstallerCase):
                 side_effect=lambda value, _label: self.addresses.get(value, value),
             ))
             self.bootstrap = enter(mock.patch.object(deploy, "bootstrap_key", side_effect=bootstrap))
+            # Проверка адреса объёмом идёт по SSH на настоящий сервер; сама она
+            # проверена на настоящем sshd в tests/test_tunnel_management.py.
+            self.volume = enter(mock.patch.object(
+                deploy, "ssh_volume_check", return_value=(deploy.ADDRESS_CHECK_BYTES, deploy.ADDRESS_CHECK_BYTES)))
             enter(mock.patch.object(deploy, "remote_observed_ssh_source_ipv4", return_value="192.0.2.10"))
             enter(mock.patch.object(
                 deploy, "probe_tcp_route",
@@ -291,6 +295,9 @@ class OneDeployTests(CombinedCase):
         )
         self.assertIsNone(self.stopped, self.stopped)
         self.assertEqual(list(self.exit_hosts()), ["exit-managed", STANDBY])
+        # Адрес нового сервера проверен объёмом: один раз, под той учётной записью, что назвал владелец.
+        self.assertEqual([call.args[:3] for call in self.volume.call_args_list], [("203.0.113.7", "root", 22)])
+        self.assertFalse(deploy.ADDRESS_CHECK_ENABLED, "после запуска проверка снова выключена")
         entry = deploy.load_yaml(self.entry_path)
         self.assertIs(entry["entry_standby_exit_enabled"], True)
         self.assertIs(entry[deploy.LOSS_SWITCH_KEY], True)

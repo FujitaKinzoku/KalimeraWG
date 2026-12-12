@@ -36,6 +36,20 @@ jobs:
             sudo find /etc/apt \( -name '*.sources' -o -name '*.list' \) -print0 |
               xargs -0r sudo sed -E -i 's#https?://([a-z0-9.-]+\.)?ubuntu\.com/ubuntu/?#https://mirrors.edge.kernel.org/ubuntu/#g'
           }
+          # На раннере заранее подключены сторонние репозитории (packages.microsoft.com
+          # и другие). Отказ любого из них (403, истёкшая подпись) обрывает apt-get
+          # update, хотя все нужные пакеты берутся из Ubuntu. После первой неудачи
+          # такие репозитории отключаются: файл с другим окончанием apt не читает.
+          disable_foreign_repositories() {
+            echo 'Сторонние репозитории раннера отключены: для установки они не нужны'
+            for file in /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do
+              [ -f "$file" ] || continue
+              if grep -Eq 'ubuntu\.com|mirrors\.edge\.kernel\.org|mirror\+file' "$file"; then
+                continue
+              fi
+              sudo mv "$file" "$file.disabled"
+            done
+          }
           if ! getent hosts azure.archive.ubuntu.com >/dev/null; then
             use_fallback_mirror
           fi
@@ -45,6 +59,7 @@ jobs:
               break
             fi
             [ "$attempt" -lt 3 ] || exit 1
+            [ "$attempt" -gt 1 ] || disable_foreign_repositories
             [ "$attempt" -gt 1 ] || use_fallback_mirror
             echo "Установка инструментов не удалась, повтор через 30 секунд ($attempt/3)"
             sleep 30

@@ -1,0 +1,22 @@
+[Unit]
+Description=KalimeraWG: файлы подписок FRONT после перезагрузки
+# Файлы подписок лежат в /run и после перезагрузки исчезают. Их собирает
+# vless-user из реестра пользователей, который лежит в зашифрованном пакете:
+# служба ждёт его открытия. Только порядок (After), без Requires: добавление
+# зависимости через роль runtime_secrets перезапускало бы при deploy все
+# защищённые службы каскада. Если пакет к этому часу не открыт, реестра нет, и
+# запуск пропускается по условию (служба не остаётся в состоянии failed), а
+# файлы возвращает ближайшая передача списка «напрямую» с ENTRY (раз в час) или
+# любая команда vless-user.
+After=local-fs.target {{ runtime_secrets_service_name | default('kalimera-secrets-unlock.service') }}
+ConditionPathExists={{ front_vless_user_command_path }}
+ConditionPathExists={{ front_vless_users_path }}
+
+[Service]
+Type=oneshot
+ExecStart={{ front_vless_user_command_path }} subscription-refresh
+StandardOutput=null
+StandardError=null
+
+[Install]
+WantedBy=multi-user.target

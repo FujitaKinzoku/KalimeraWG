@@ -26,6 +26,7 @@ managed_files() {
 /usr/local/sbin/awg-health
 /usr/local/sbin/kalimera-test
 /usr/local/sbin/kalimera-report
+{{ cascade_check_remote_path | default('/usr/local/libexec/kalimera-remote') }}
 /usr/local/sbin/server-audit
 /usr/local/sbin/awg-managed-integrity
 /usr/local/sbin/awg-kernel-guard
@@ -41,6 +42,8 @@ managed_files() {
 /etc/systemd/system/awg-self-heal.service
 /etc/systemd/system/awg-self-heal.timer
 /usr/local/sbin/kalimera-reboot-guard
+{{ kalimera_maintenance_command_path | default('/usr/local/sbin/cascade-maintenance') }}
+{{ kalimera_settings_command_path | default('/usr/local/sbin/kalimera-settings') }}
 /usr/local/sbin/kalimera-swap
 /etc/systemd/system/kalimera-swap.service
 {{ kalimera_weekly_path | default('/usr/local/libexec/kalimera-weekly') }}
@@ -111,6 +114,12 @@ managed_files() {
 {{ front_vless_users_path | default('/usr/local/etc/xray/users.json') }}
 {{ front_vless_client_settings_path | default('/usr/local/etc/xray/client-settings.json') }}
 {{ front_vless_user_command_path | default('/usr/local/sbin/vless-user') }}
+/etc/systemd/system/{{ front_tunnel_subscription_service_name | default('kalimera-front-subscription.service') }}
+/etc/systemd/system/{{ front_tunnel_subscription_gate_unit | default('kalimera-front-subscription-gate') }}.socket
+/etc/systemd/system/{{ front_tunnel_subscription_gate_unit | default('kalimera-front-subscription-gate') }}@.service
+/etc/systemd/system/{{ front_tunnel_subscription_sweep_unit | default('kalimera-front-subscription-sweep') }}.service
+/etc/systemd/system/{{ front_tunnel_subscription_sweep_unit | default('kalimera-front-subscription-sweep') }}.timer
+{{ front_tunnel_subscription_gate_path | default('/usr/local/libexec/kalimera-front-subscription-gate') }}
 {{ front_nginx_site_path | default('/etc/nginx/sites-available/front-relay.conf') }}
 /etc/letsencrypt/renewal-hooks/deploy/90-kalimerawg-front
 {{ front_site_command_path | default('/usr/local/libexec/kalimera-front-site') }}

@@ -1,0 +1,1062 @@
+#!/usr/bin/env python3
+"""Настройки сервера KalimeraWG: что действует сейчас и откуда взято значение.
+
+kalimera-settings           экран: настройки, их значение, источник и локальные изменения
+kalimera-settings --json    те же сведения для программ
+kalimera-settings --report  одна строка для cascade-check
+
+Значение настройки задают слои конфигурации каскада: выпуск, каскад, роль,
+сервер. Часть настроек оператор меняет командой на самом сервере, и тогда
+действует локальное значение. Программа показывает его рядом с тем, что задаёт
+конфигурация, называет команду возврата и говорит, что сделает с ним следующий
+deploy. Что задаёт конфигурация, записывает deploy в файл настроек; сама
+программа читает только локальное состояние и не утверждает того, чего не
+прочитала. Имена входа и пароли не читаются и не выводятся.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import signal
+import subprocess
+import sys
+import textwrap
+from pathlib import Path
+from typing import NamedTuple
+
+
+CONFIG = {
+    "role": {{ awg_node_role | default('') | to_json }},
+    # Файл настроек: что задаёт конфигурация и каким слоем (пишет роль settings).
+    "manifest": {{ settings_manifest_path | to_json }},
+    "integrity": {{ settings_integrity_path | to_json }},
+    # Файлы и модули systemd локального состояния: пути - из переменных ролей,
+    # которым они принадлежат.
+    "paths": json.loads({{ settings_paths | to_json | to_json }}),
+    "units": json.loads({{ settings_units | to_json | to_json }}),
+    # Включённые функции каскада: от них зависит, какие настройки есть на сервере.
+    "features": json.loads({{ settings_features | to_json | to_json }}),
+}
+# Список настроек один на программу и на файл настроек: оба получают его из
+# roles/settings/defaults/main.yml, там же описаны поля и источники правил.
+REGISTRY = json.loads({{ settings_registry | to_json | to_json }})
+# Сведения, которые есть только на сервере и в конфигурации каскада не хранятся.
+LOCAL_ONLY = json.loads({{ settings_local_only | to_json | to_json }})
+
+# >>> kalimera-ui: общий блок оформления вывода программ KalimeraWG.
+# Блок одинаков во всех Python-программах проекта, совпадение проверяет
+# tests/test_ui_style.py. Оформление (цвет, разделы, итоговая рамка) выводится
+# только в терминал; в файл, журнал и другим программам уходит текст без
+# управляющих символов. KALIMERA_REPORT_STYLE=fancy|plain нужен тестам. Блок
+# вставляется и в шаблоны Jinja, поэтому в нём нет двойных фигурных скобок.
+import os as _ui_os
+import shutil as _ui_shutil
+import sys as _ui_sys
+import textwrap as _ui_textwrap
+
+
+class KalimeraUi:
+    """Заголовок, разделы, строки «метка - значение», таблицы и итоговая рамка."""
+
+    RESET = "\033[0m"
+    TONES = {
+        "brand": "\033[1;35m",
+        "title": "\033[1;36m",
+        "strong": "\033[1;37m",
+        "muted": "\033[90m",
+        "OK": "\033[32m",
+        "WARN": "\033[33m",
+        "FAIL": "\033[31m",
+        "INFO": "\033[36m",
+        "UPD": "\033[36m",
+        "OFF": "\033[90m",
+        "REBOOT": "\033[35m",
+    }
+    FRAMES = {"OK": "\033[1;32m", "WARN": "\033[1;33m", "FAIL": "\033[1;31m", "INFO": "\033[1;36m"}
+    # Отметка состояния: в терминале цветная точка, без цвета - знак.
+    MARKS = {"OK": "✓", "WARN": "!", "FAIL": "✗", "INFO": "·", "UPD": "↑", "OFF": "○", "REBOOT": "!"}
+
+    def __init__(self, stream=None, fancy=None, width=None):
+        self.stream = stream if stream is not None else _ui_sys.stdout
+        if fancy is None:
+            style = _ui_os.environ.get("KALIMERA_REPORT_STYLE", "auto")
+            if style in ("fancy", "plain"):
+                fancy = style == "fancy"
+            else:
+                try:
+                    terminal = self.stream.isatty()
+                except (AttributeError, ValueError):
+                    terminal = False
+                fancy = (
+                    terminal
+                    and not _ui_os.environ.get("NO_COLOR")
+                    and _ui_os.environ.get("TERM", "dumb") != "dumb"
+                )
+        self.fancy = bool(fancy)
+        if width is None:
+            # Ширина - у того потока, куда идёт вывод: при stdout в файл или
+            # конвейер пояснения в stderr иначе получали бы ширину по умолчанию.
+            columns = 0
+            if not _ui_os.environ.get("COLUMNS", "").isdigit():
+                try:
+                    columns = _ui_os.get_terminal_size(self.stream.fileno()).columns
+                except (AttributeError, OSError, ValueError):
+                    columns = 0
+            width = (columns or _ui_shutil.get_terminal_size((100, 24)).columns) - 1
+        self.width = max(48, min(100, int(width)))
+
+    def paint(self, text, tone):
+        code = self.TONES.get(tone, "") if self.fancy else ""
+        return f"{code}{text}{self.RESET}" if code else str(text)
+
+    @staticmethod
+    def fit(text, width):
+        """Обрезать строку до ширины: длинное значение не должно ломать вёрстку."""
+        text = str(text)
+        if width <= 0:
+            return ""
+        return text if len(text) <= width else text[: max(0, width - 1)] + "…"
+
+    def mark(self, status):
+        if status not in self.MARKS:
+            return ""
+        if not self.fancy:
+            return self.MARKS[status]
+        sign = "○" if status == "OFF" else "↑" if status == "UPD" else "●"
+        return self.paint(sign, status)
+
+    def header(self, title, right=""):
+        """Первая строка программы: название проекта, что показано и где."""
+        title = self.fit(title, self.width - 13)
+        gap = self.width - 13 - len(title) - len(right)
+        line = self.paint("KalimeraWG", "brand") + self.paint(" · ", "muted") + self.paint(title, "strong")
+        if right and gap >= 2:
+            line += " " * gap + self.paint(right, "muted")
+        return [line, self.paint("━" * self.width, "muted")]
+
+    def section(self, title, note="", tone="muted"):
+        """Заголовок раздела: пустая строка, название и линия до правого края."""
+        title = self.fit(title, self.width - 5)
+        note = self.fit(note, max(0, self.width - len(title) - 8))
+        tail = f" {note}" if note else ""
+        fill = max(2, self.width - len(title) - len(tail) - 3)
+        line = self.paint("▌ ", "brand") + self.paint(title, "title") + " " + self.paint("─" * fill, "muted")
+        if note:
+            line += " " + self.paint(note, tone)
+        return ["", line]
+
+    def rows(self, items, label_width=None):
+        """Строки «метка - значение». items: (метка, значение[, состояние])."""
+        items = [(tuple(item) + ("", ""))[:3] for item in items]
+        if label_width is None:
+            label_width = min(24, max((len(str(item[0])) for item in items), default=0))
+        lines = []
+        for label, value, status in items:
+            sign = self.mark(status)
+            lead = 2 if sign else 0
+            width = max(16, self.width - label_width - 4 - lead)
+            chunks = _ui_textwrap.wrap(str(value), width=width, break_on_hyphens=False) or [""]
+            for index, chunk in enumerate(chunks):
+                name = self.fit(label, label_width) if index == 0 else ""
+                prefix = (sign + " ") if sign and index == 0 else " " * lead
+                text = self.paint(chunk, status) if status in ("WARN", "FAIL", "REBOOT", "OFF") else chunk
+                lines.append("  " + self.paint(name.ljust(label_width), "muted") + "  " + prefix + text)
+        return lines
+
+    def table(self, headers, rows):
+        """Таблица без рамок. Ячейка - текст или пара (текст, состояние)."""
+        cells = [[cell if isinstance(cell, tuple) else (cell, "") for cell in row] for row in rows]
+        widths = [len(str(head)) for head in headers]
+        for row in cells:
+            for index, (text, _status) in enumerate(row):
+                widths[index] = max(widths[index], len(str(text)))
+        over = sum(widths) + 2 * (len(widths) - 1) + 2 - self.width
+        while over > 0 and max(widths) > 6:
+            # Ужимается самый широкий столбец: остальные остаются читаемыми.
+            index = widths.index(max(widths))
+            cut = min(over, widths[index] - 6)
+            widths[index] -= cut
+            over -= cut
+        head = "  ".join(self.fit(head, size).ljust(size) for head, size in zip(headers, widths))
+        lines = ["  " + self.paint(head.rstrip(), "muted")]
+        for row in cells:
+            parts = []
+            for (text, status), size in zip(row, widths):
+                shown = self.fit(text, size).ljust(size)
+                parts.append(self.paint(shown, status) if status else shown)
+            lines.append("  " + "  ".join(parts))
+        return lines
+
+    def box(self, status, title, lines=()):
+        """Итоговая рамка цветом состояния. Строка None - разделитель."""
+        code = self.FRAMES.get(status, self.FRAMES["INFO"]) if self.fancy else ""
+        reset = self.RESET if code else ""
+        inner = self.width - 4
+        rule = "─" * (self.width - 2)
+        result = [f"{code}┌{rule}┐{reset}"]
+        for chunk in _ui_textwrap.wrap(f"{status}  {title}", width=inner) or [""]:
+            result.append(f"{code}│ {chunk.ljust(inner)} │{reset}")
+        if lines:
+            result.append(f"{code}├{rule}┤{reset}")
+        for line in lines:
+            if line is None:
+                result.append(f"{code}├{rule}┤{reset}")
+                continue
+            text, tone = line if isinstance(line, tuple) else (line, "")
+            indent = " " * (len(text) - len(text.lstrip(" ")))
+            chunks = _ui_textwrap.wrap(
+                text, width=inner, subsequent_indent=indent + "  ", break_on_hyphens=False
+            ) or [""]
+            for chunk in chunks:
+                body = self.paint(chunk.ljust(inner), tone) if tone else chunk.ljust(inner)
+                result.append(f"{code}│{reset} {body} {code}│{reset}")
+        result.append(f"{code}└{rule}┘{reset}")
+        return result
+
+    def bar(self, percent, width):
+        filled = max(0, min(width, int(round(percent * width / 100))))
+        return self.paint("█" * filled, "brand") + self.paint("░" * (width - filled), "muted")
+
+    def hint(self, text):
+        return ["  " + self.paint("→ " + str(text), "muted")]
+
+    def note(self, status, text):
+        """Одна мысль с отметкой состояния: итог действия, предупреждение, пояснение."""
+        sign = self.mark(status) or " "
+        tone = status if status in ("WARN", "FAIL", "REBOOT", "OFF") else ""
+        chunks = []
+        # Перевод строки в сообщении сохраняется: отметка стоит у первой строки.
+        for part in str(text).split("\n"):
+            chunks += _ui_textwrap.wrap(part, width=max(16, self.width - 4), break_on_hyphens=False) or [""]
+        lines = []
+        for index, chunk in enumerate(chunks):
+            lead = sign if index == 0 else " "
+            lines.append("  " + lead + " " + (self.paint(chunk, tone) if tone else chunk))
+        return lines
+
+    def steps(self, items):
+        """Что делать дальше, по порядку: номер и действие."""
+        lines = []
+        for number, item in enumerate(items, 1):
+            label = str(number) + "."
+            width = max(16, self.width - 3 - len(label))
+            chunks = _ui_textwrap.wrap(str(item), width=width, break_on_hyphens=False) or [""]
+            for index, chunk in enumerate(chunks):
+                lead = self.paint(label, "title") if index == 0 else " " * len(label)
+                lines.append("  " + lead + " " + chunk)
+        return lines
+
+    def out(self, lines):
+        for line in lines:
+            print(line, file=self.stream)
+# <<< kalimera-ui
+
+ROLE = CONFIG["role"]
+PATHS = CONFIG["paths"]
+UNITS = CONFIG["units"]
+ROLE_TITLES = {"entry": "ENTRY", "exit": "EXIT", "front": "FRONT"}
+# Слои конфигурации: от ближнего к серверу до значения выпуска.
+LAYER_RANK = ("host", "role", "cascade", "default", "unset")
+LAYER_WORDS = {"host": "сервер", "role": "роль", "cascade": "каскад", "default": "выпуск", "unset": "не задано"}
+MANIFEST_SCHEMA = 1
+LABEL = "настройки сервера"
+KEEP = "сохранится"
+REVERT = "следующий deploy вернёт значение конфигурации"
+UNREAD = "не прочитано"
+BY_CONFIG = "задаёт конфигурация"
+RELEASE_DEFAULT = "значение выпуска по умолчанию"
+HIDDEN = "скрыто"
+NOT_RECORDED = "что задаёт конфигурация, не записано"
+RESUME = "на ENTRY kalimera-deploy --resume"
+NO_LOCAL = "локальных изменений нет: действует конфигурация каскада"
+MANAGED_OK = "совпадают с применённой конфигурацией"
+LAYERS_HINT = "слои конфигурации каскада: kalimera-settings layers (на ENTRY)"
+LAYERS_ELSEWHERE = "Слои настроек каскада показывает ENTRY: kalimera-settings layers"
+ROOT_ONLY = "kalimera-settings запускается от root."
+MANAGED_TIMEOUT = 20
+MANAGED_SHOWN = 8
+# Разделитель полей строки для cascade-check: как у self-heal --report.
+US = "\x1f"
+USAGE = "Использование: kalimera-settings [--json | --report]"
+HELP = USAGE + """
+
+  kalimera-settings           что действует на этом сервере и откуда взято значение
+  kalimera-settings --json    те же сведения для программ
+  kalimera-settings --report  одна строка для cascade-check
+  kalimera-settings layers    слои конфигурации каскада: только на ENTRY"""
+
+
+class Unread(Exception):
+    """Локальное состояние не прочитано; текст - причина для оператора."""
+
+
+class Shown(NamedTuple):
+    """Значение настройки: для сравнения, коротко для таблицы и полностью."""
+
+    value: object
+    short: str
+    full: str
+
+
+def run(argv: list[str], timeout: float = 5, env: dict | None = None) -> subprocess.CompletedProcess[str] | None:
+    """Запустить программу; None - не запустилась или не уложилась во время."""
+    process: subprocess.Popen[str] | None = None
+    try:
+        process = subprocess.Popen(
+            argv,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            # Вывод другой программы может содержать байты вне UTF-8.
+            errors="replace",
+            start_new_session=True,
+            env=env,
+        )
+        stdout, stderr = process.communicate(timeout=timeout)
+        return subprocess.CompletedProcess(argv, process.returncode, stdout, stderr)
+    except KeyboardInterrupt:
+        # Программа запущена в своём сеансе, и Ctrl+C терминала до неё не доходит.
+        if process is not None:
+            try:
+                os.killpg(process.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+        raise
+    except subprocess.TimeoutExpired:
+        if process is not None:
+            try:
+                os.killpg(process.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            process.communicate()
+        return None
+    except OSError:
+        return None
+
+
+def truthy(value: object) -> bool:
+    return value is True or str(value).strip().lower() in ("true", "yes", "on", "1")
+
+
+def feature(name: str) -> bool:
+    return truthy(CONFIG["features"].get(name, False))
+
+
+def applies(item: dict) -> bool:
+    """Есть ли настройка на этом сервере: по его роли и по функциям каскада."""
+    return (
+        ROLE in item.get("roles", [])
+        and all(feature(name) for name in item.get("needs", []))
+        and not any(feature(name) for name in item.get("without", []))
+    )
+
+
+# --- Чтение локального состояния ---
+#
+# Файл, которого нет, и файл, который не удалось прочитать, - разные ответы: о
+# втором программа говорит «не прочитано», а не «не изменено».
+
+
+def missing(path: str) -> None:
+    """Файла нет. Но если каталог на пути к нему - ссылка в никуда, это неизвестно.
+
+    Каталоги с ключами и переопределениями (/etc/awg и другие) при защите секретов -
+    ссылки в tmpfs. Пока зашифрованное хранилище сервера не открыто, они никуда не
+    ведут, и о файлах внутри сказать нечего.
+    """
+    current = os.path.dirname(path)
+    while current and current != os.path.dirname(current):
+        if os.path.islink(current) and not os.path.exists(current):
+            raise Unread(f"каталог {current} недоступен: зашифрованное хранилище сервера не открыто")
+        current = os.path.dirname(current)
+
+
+def read_text(path: str) -> str | None:
+    """Содержимое файла; None - файла нет."""
+    try:
+        return Path(path).read_text(encoding="utf-8")
+    except (FileNotFoundError, NotADirectoryError):
+        missing(path)
+        return None
+    except (OSError, UnicodeDecodeError) as error:
+        raise Unread(f"файл {path} не читается") from error
+
+
+def present(path: str) -> bool:
+    try:
+        os.stat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        missing(path)
+        return False
+    except OSError as error:
+        raise Unread(f"файл {path} не читается") from error
+    return True
+
+
+def read_json(path: str) -> dict | None:
+    """Словарь из файла JSON; None - файла нет."""
+    text = read_text(path)
+    if text is None:
+        return None
+    try:
+        data = json.loads(text)
+    except ValueError:
+        data = None
+    if not isinstance(data, dict):
+        raise Unread(f"файл {path} повреждён")
+    return data
+
+
+def unit_enabled(unit: str) -> bool:
+    """Включён ли автозапуск модуля systemd: по коду systemctl is-enabled, как судит deploy."""
+    result = run(["systemctl", "is-enabled", unit], timeout=5)
+    if result is None:
+        raise Unread(f"systemctl не ответил о модуле {unit}")
+    if result.returncode == 0:
+        return True
+    if result.stdout.strip() in ("disabled", "masked", "masked-runtime", "linked", "linked-runtime", "not-found"):
+        return False
+    raise Unread(f"состояние модуля {unit} не определено")
+
+
+# --- Значения: одинаковый вид у локального и у заданного конфигурацией ---
+
+
+def shown_dot(items: object) -> Shown | None:
+    """Серверы DoT: адрес и имя TLS каждого."""
+    if not isinstance(items, list) or not items:
+        return None
+    pairs = []
+    for entry in items:
+        if not isinstance(entry, dict):
+            return None
+        address, name = entry.get("address"), entry.get("tls_name")
+        if not (isinstance(address, str) and address and isinstance(name, str) and name):
+            return None
+        pairs.append((address, name))
+    return Shown(
+        tuple(pairs),
+        ", ".join(address for address, _ in pairs),
+        ", ".join(f"{address} ({name})" for address, name in pairs),
+    )
+
+
+def shown_doh(server: object, name: object, path: object, port: object = 443) -> Shown | None:
+    """Сервер DoH: адрес, путь, имя TLS и порт."""
+    if not all(isinstance(part, str) and part for part in (server, name, path)):
+        return None
+    port = str(port)
+    full = f"{server}{path} (TLS: {name})" + ("" if port == "443" else f", порт {port}")
+    return Shown((server, name, path, port), f"{server}{path}", full)
+
+
+def shown_endpoint(host: object, port: object) -> Shown | None:
+    """Адрес и порт. Ничего другого из файла не берётся: рядом лежат имя входа и пароль."""
+    if not (isinstance(host, str) and host) or isinstance(port, bool) or not isinstance(port, (int, str)):
+        return None
+    if not str(port).strip().isdigit():
+        return None
+    text = f"{host}:{str(port).strip()}"
+    return Shown((host, str(port).strip()), text, text)
+
+
+def shown_switch(item: dict, enabled: bool) -> Shown:
+    state = "enabled" if enabled else "disabled"
+    return Shown(state, item["words"][state], item["words"][state])
+
+
+def config_shown(item: dict, recorded: object) -> Shown | None:
+    """Что задаёт конфигурация; None - значение не записано."""
+    kind = item["config"]
+    if kind == "fixed":
+        # Переменной в конфигурации каскада нет: значение задаёт сам выпуск.
+        return Shown("fixed", item["config_text"], item["config_text"])
+    values = recorded.get("config") if isinstance(recorded, dict) else None
+    if not isinstance(values, dict):
+        return None
+    names = item.get("config_vars", [])
+    given = [values.get(name) for name in names]
+    if kind == "switch":
+        return None if given[0] is None else shown_switch(item, truthy(given[0]))
+    if kind == "dot":
+        return shown_dot(given[0])
+    if kind == "doh":
+        return shown_doh(*given[:3])
+    if kind == "endpoint":
+        # Вторая пара имён - прежние названия тех же переменных.
+        host = given[0] if given[0] is not None or len(given) < 3 else given[2]
+        port = given[1] if given[1] is not None or len(given) < 4 else given[3]
+        return shown_endpoint(host, port)
+    return None
+
+
+def local_dot(item: dict, config: Shown | None) -> tuple[str, Shown | None] | None:
+    path = PATHS[item["source"]]
+    data = read_json(path)
+    if not data:
+        return None
+    shown = shown_dot(data.get("upstreams"))
+    if shown is None:
+        raise Unread(f"файл {path} повреждён")
+    return "set", shown
+
+
+def local_doh(item: dict, config: Shown | None) -> tuple[str, Shown | None] | None:
+    path = PATHS[item["source"]]
+    data = read_json(path)
+    if not data:
+        return None
+    shown = shown_doh(data.get("server"), data.get("tls_name"), data.get("path"), data.get("server_port", 443))
+    if shown is None:
+        raise Unread(f"файл {path} повреждён")
+    return "set", shown
+
+
+def local_endpoint(item: dict, config: Shown | None) -> tuple[str, Shown | None] | None:
+    path = PATHS[item["source"]]
+    data = read_json(path)
+    if not data:
+        return None
+    host_field, port_field = item["fields"]
+    shown = shown_endpoint(data.get(host_field), data.get(port_field))
+    if shown is None:
+        raise Unread(f"файл {path} повреждён")
+    return "set", shown
+
+
+def local_flag(item: dict, config: Shown | None) -> tuple[str, Shown | None] | None:
+    """Файлы-отметки: состояние называет первая найденная."""
+    for flag in item["flags"]:
+        if present(PATHS[flag["source"]]):
+            return flag["state"], None
+    unit = item.get("unit")
+    if unit and config is not None and config.value == "disabled" and unit_enabled(UNITS[unit]):
+        # Отметки нет, настройка в конфигурации выключена, а модуль включён:
+        # включить его могла только команда на сервере.
+        return "enabled", None
+    return None
+
+
+def local_word(item: dict, config: Shown | None) -> tuple[str, Shown | None] | None:
+    """Слово в файле называет состояние; другое содержимое программы каскада не учитывают."""
+    text = read_text(PATHS[item["source"]])
+    if text is None:
+        return None
+    word = text.strip()
+    return (word, None) if word in item["states"] else None
+
+
+def local_unit(item: dict, config: Shown | None) -> tuple[str, Shown | None] | None:
+    return ("enabled" if unit_enabled(UNITS[item["source"]]) else "disabled"), None
+
+
+READERS = {
+    "dot": local_dot,
+    "doh": local_doh,
+    "endpoint": local_endpoint,
+    "flag": local_flag,
+    "word": local_word,
+    "unit": local_unit,
+}
+
+
+# --- Что задаёт конфигурация ---
+
+
+def load_manifest() -> tuple[dict | None, str]:
+    """Файл настроек и причина, по которой им нельзя пользоваться: missing или unread."""
+    try:
+        text = Path(CONFIG["manifest"]).read_text(encoding="utf-8")
+    except (FileNotFoundError, NotADirectoryError):
+        return None, "missing"
+    except (OSError, UnicodeDecodeError):
+        return None, "unread"
+    try:
+        document = json.loads(text)
+    except ValueError:
+        return None, "unread"
+    usable = (
+        isinstance(document, dict)
+        and document.get("schema") == MANIFEST_SCHEMA
+        and document.get("role") == ROLE
+        and isinstance(document.get("settings"), dict)
+    )
+    return (document, "") if usable else (None, "unread")
+
+
+def manifest_note(problem: str) -> str:
+    if problem == "missing":
+        return f"{NOT_RECORDED}: {RESUME}"
+    return f"{NOT_RECORDED}: файл {CONFIG['manifest']} не прочитан; {RESUME}"
+
+
+def layer_of(item: dict, manifest: dict | None) -> tuple[str | None, str | None, bool]:
+    """Слой и файл, которые задают настройку, и признак секрета.
+
+    У настройки из нескольких переменных берётся слой, ближний к серверу: он и
+    решает, какое значение получит сервер. Без сведений о слоях - None.
+    """
+    names = item.get("layer_vars", [])
+    if not names:
+        return "default", None, False
+    layers = manifest.get("layers") if manifest else None
+    records = layers.get("settings") if isinstance(layers, dict) else None
+    if not isinstance(records, dict):
+        return None, None, False
+    found = [records[name] for name in names if isinstance(records.get(name), dict)]
+    secret = any(truthy(record.get("secret")) for record in found)
+    known = [record for record in found if record.get("layer") in LAYER_RANK]
+    if not known:
+        return None, None, secret
+    best = min(known, key=lambda record: LAYER_RANK.index(record["layer"]))
+    return best["layer"], (str(best["file"]) if best.get("file") else None), secret
+
+
+def build_row(item: dict, manifest: dict | None) -> dict:
+    """Одна настройка: что действует, откуда значение и что с ним будет."""
+    recorded = manifest["settings"].get(item["key"]) if manifest else None
+    layer, file, secret = layer_of(item, manifest)
+    config = None if secret else config_shown(item, recorded)
+    if secret:
+        config_text = HIDDEN
+    elif config is not None:
+        config_text = config.full
+    elif isinstance(recorded, dict) and layer in ("default", "unset"):
+        # Настройка записана, а значения нет, и в inventory оно не задано:
+        # действует значение выпуска, которое роль settings на этом сервере не видит.
+        config_text = RELEASE_DEFAULT
+    else:
+        config_text = None
+    row = {
+        "key": item["key"],
+        "title": item["title"],
+        "effective": config_text or BY_CONFIG,
+        "source": layer or "unknown",
+        "layer": layer,
+        "file": file,
+        "config": config_text,
+        "differs": False,
+        "after_deploy": None,
+        "command": None,
+        "back": None,
+        "level": "OK",
+        "note": None,
+        "_short": config.short if config is not None else (config_text or BY_CONFIG),
+        "_brief": item["title"],
+        "_program": item.get("program", ""),
+    }
+    try:
+        local = READERS[item["local"]](item, config)
+    except Unread as error:
+        row.update(effective=UNREAD, source="unknown", differs=None, level="WARN", note=str(error), _short=UNREAD)
+        return row
+    if local is None:
+        return row
+    state, shown = local
+    spec = item["states"][state]
+    if shown is None:
+        shown = Shown(spec.get("value", state), spec["text"], spec["text"])
+    if item["local"] == "unit":
+        # Автозапуск модуля известен всегда. Локальное изменение - только его
+        # отличие от конфигурации; без её значения источник назвать нельзя.
+        if config is None:
+            row.update(effective=shown.full, source="unknown", _short=shown.short)
+            return row
+        if shown.value == config.value:
+            return row
+    if spec.get("usual"):
+        # Обычный ход работы, а не локальное изменение: это состояние ведёт сам
+        # сервер, deploy его не трогает. Источник - «на сервере» (server), строка
+        # не считается изменением и в отчёт cascade-check не попадает.
+        row.update(
+            effective=shown.full,
+            source="server",
+            note=f"{shown.full} на сервере: {spec['usual']}",
+            _short=shown.short,
+            _usual=spec["usual"],
+        )
+        return row
+    revert = spec.get("deploy") == "revert" and (not spec.get("deploy_if") or feature(spec["deploy_if"]))
+    row.update(
+        effective=shown.full,
+        source="local",
+        differs=None if config is None else shown.value != config.value,
+        after_deploy=REVERT if revert else KEEP,
+        command=spec.get("command") or None,
+        back=spec.get("back") or None,
+        level="WARN" if revert else "INFO",
+        note=spec.get("note") or None,
+        _short=shown.short,
+        _brief=spec.get("brief") or item["title"],
+    )
+    return row
+
+
+# --- Сведения, которых в конфигурации каскада нет ---
+
+
+def count_lines(path: str, item: dict) -> int | None:
+    text = read_text(path)
+    if text is None:
+        return None
+    return sum(1 for line in text.splitlines() if line.strip() and not line.lstrip().startswith("#"))
+
+
+def count_peers(path: str, item: dict) -> int | None:
+    try:
+        names = os.listdir(path)
+    except (FileNotFoundError, NotADirectoryError):
+        # Сам каталог клиентов тоже может стоять за ссылкой в никуда.
+        missing(os.path.join(path, "x"))
+        return None
+    except OSError as error:
+        raise Unread(f"каталог {path} не читается") from error
+    return sum(1 for name in names if name.endswith(".peer") and os.path.isfile(os.path.join(path, name)))
+
+
+def count_json(path: str, item: dict) -> int | None:
+    data = read_json(path)
+    if data is None:
+        return None
+    entries = data.get(item["field"])
+    if not isinstance(entries, list):
+        raise Unread(f"файл {path} повреждён")
+    return len(entries)
+
+
+COUNTERS = {"lines": count_lines, "peers": count_peers, "json": count_json}
+
+
+def local_only_rows() -> list[dict]:
+    """Списки, клиенты и пользователи этого сервера: что есть и сколько."""
+    rows = []
+    for item in LOCAL_ONLY:
+        if ROLE not in item.get("roles", []):
+            continue
+        path = PATHS[item["source"]]
+        if item.get("name"):
+            path = os.path.join(path, item["name"])
+        row = {"key": item["key"], "title": item["title"], "count": None, "command": item["command"]}
+        try:
+            count = COUNTERS[item["count"]](path, item)
+        except Unread as error:
+            rows.append({**row, "note": str(error)})
+            continue
+        if count is None:
+            continue
+        # Функция каскада выключена: пустой список не показывается, непустой - да.
+        if count == 0 and not all(feature(name) for name in item.get("needs", [])):
+            continue
+        rows.append({**row, "count": count})
+    return rows
+
+
+# --- Управляемые файлы ---
+
+
+def managed_state() -> dict:
+    """Совпадают ли управляемые файлы с записанными при последнем применении конфигурации."""
+    program = CONFIG["integrity"]
+    if not os.path.isfile(program):
+        return {"state": "unknown", "files": [], "reason": "программа awg-managed-integrity не установлена"}
+    if not os.access(program, os.X_OK):
+        return {"state": "unknown", "files": [], "reason": "программа awg-managed-integrity не запускается"}
+    # Строки sha256sum разбираются по слову FAILED: оно такое только без перевода.
+    result = run([program, "check"], timeout=MANAGED_TIMEOUT, env={**os.environ, "LC_ALL": "C", "LANGUAGE": "C"})
+    if result is None:
+        return {
+            "state": "unknown", "files": [],
+            "reason": f"awg-managed-integrity не ответила за {MANAGED_TIMEOUT} с",
+        }
+    if result.returncode == 0:
+        return {"state": "ok", "files": []}
+    files = []
+    for line in result.stdout.splitlines():
+        name, separator, outcome = line.rpartition(": ")
+        if separator and name and outcome.startswith("FAILED") and name not in files:
+            files.append(name)
+    if files:
+        return {"state": "changed", "files": files}
+    lines = [line.strip() for line in (result.stderr + "\n" + result.stdout).splitlines() if line.strip()]
+    reason = lines[0].rstrip(".") if lines else f"код завершения {result.returncode}"
+    return {"state": "unknown", "files": [], "reason": reason}
+
+
+# --- Итог ---
+
+
+def briefs(rows: list[dict]) -> str:
+    return ", ".join(row["_brief"] for row in rows)
+
+
+def verdict(rows: list[dict], problem: str, local_only: list[dict], managed: dict) -> dict:
+    """Итог экрана: уровень, одна строка и пояснения к замечаниям."""
+    reverts = [row for row in rows if row["after_deploy"] == REVERT]
+    unread = [row for row in rows if row["effective"] == UNREAD]
+    unread += [row for row in local_only if row["count"] is None]
+    local = [row for row in rows if row["source"] == "local"]
+    notes, details = [], []
+    if reverts:
+        notes.append(f"{REVERT}: {len(reverts)}")
+        for row in reverts:
+            back = f"; вернуть сейчас: {row['back']}" if row["back"] else ""
+            details.append(f"{row['title']}: {row['effective']} - {REVERT}{back}")
+    if unread:
+        notes.append(f"{UNREAD}: {len(unread)}")
+        details += [f"{row['title']}: {UNREAD} - {row.get('note') or 'причина неизвестна'}" for row in unread]
+    if problem:
+        notes.append(NOT_RECORDED)
+        details.append(manifest_note(problem))
+    if managed["state"] == "changed":
+        notes.append(f"изменены управляемые файлы: {len(managed['files'])}")
+    elif managed["state"] != "ok":
+        notes.append("управляемые файлы не проверены")
+    if notes:
+        if local:
+            details.append(f"локально изменено: {len(local)} — эти значения действуют вместо конфигурации")
+        return {"level": "WARN", "text": "; ".join(notes), "details": details}
+    if local:
+        text = f"локально изменено: {len(local)} — эти значения действуют вместо конфигурации"
+        return {"level": "INFO", "text": text, "details": []}
+    return {"level": "OK", "text": NO_LOCAL, "details": []}
+
+
+def collect() -> dict:
+    """Все сведения экрана. Ключи с подчёркиванием - служебные, в JSON не попадают."""
+    manifest, problem = load_manifest()
+    rows = [build_row(item, manifest) for item in REGISTRY if applies(item)]
+    local_only = local_only_rows()
+    managed = managed_state()
+    return {
+        "schema": 1,
+        "role": ROLE,
+        "manifest": manifest is not None,
+        "settings": rows,
+        "local_only": local_only,
+        "managed": managed,
+        "changed": sum(1 for row in rows if row["source"] == "local"),
+        "verdict": verdict(rows, problem, local_only, managed),
+        "_problem": problem,
+    }
+
+
+def public(document: dict) -> dict:
+    """Документ для программ: без служебных ключей."""
+    result = {key: value for key, value in document.items() if not key.startswith("_")}
+    result["settings"] = [
+        {key: value for key, value in row.items() if not key.startswith("_")} for row in document["settings"]
+    ]
+    return result
+
+
+def report_line() -> str:
+    """Строка для cascade-check: состояние, название, значение и подсказка через US.
+
+    Управляемые файлы сюда не входят: о них сообщает server-audit.
+    """
+    manifest, problem = load_manifest()
+    rows = [build_row(item, manifest) for item in REGISTRY if applies(item)]
+    reverts = [row for row in rows if row["after_deploy"] == REVERT]
+    unread = [row for row in rows if row["effective"] == UNREAD]
+    kept = [row for row in rows if row["source"] == "local" and row["after_deploy"] != REVERT]
+    parts = []
+    if reverts:
+        parts.append(f"{REVERT}: {briefs(reverts)}")
+    if unread:
+        parts.append(f"{UNREAD}: {briefs(unread)}")
+    if problem:
+        parts.append(NOT_RECORDED)
+    if parts:
+        if kept:
+            parts.append(f"локально изменено: {briefs(kept)}")
+        hint = f"{RESUME}; подробности: kalimera-settings" if problem else "kalimera-settings"
+        fields = ("WARN", LABEL, "; ".join(parts), hint)
+    elif kept:
+        fields = ("OK", LABEL, f"локально изменено: {briefs(kept)} — действуют вместо конфигурации", "kalimera-settings")
+    else:
+        fields = ("OK", LABEL, "совпадают с конфигурацией каскада", "")
+    return US.join(" ".join(str(field).replace(US, " ").split()) for field in fields)
+
+
+# --- Вывод ---
+
+
+def config_note(row: dict) -> str:
+    """Что задаёт конфигурация и каким слоем: пояснение к локальному значению."""
+    layer = row["layer"]
+    where = ""
+    if layer in LAYER_WORDS:
+        where = f" (слой «{LAYER_WORDS[layer]}»" + (f", {row['file']}" if row["file"] else "") + ")"
+    if row["source"] == "local" and row["differs"] is False:
+        return "локально, совпадает с конфигурацией" + where
+    return f"в конфигурации: {row['config'] or 'не записано'}{where}"
+
+
+def detail_parts(row: dict, table: bool = False) -> list[str]:
+    """Пояснение к настройке, где действует не значение конфигурации или оно не прочитано.
+
+    table - строка под таблицей: в самой таблице значение и источник показаны коротко.
+    """
+    if row["source"] == "server":
+        # Состояние ведёт сам сервер: чем оно вызвано и что записано в конфигурации.
+        return ([row["note"]] if table else []) + [config_note(row)]
+    if row["source"] != "local":
+        if row["effective"] != UNREAD:
+            return []
+        return [row["note"] or "причина неизвестна"] + ([config_note(row)] if row["config"] else [])
+    parts = []
+    if table and row["effective"] != row["_short"]:
+        parts.append(f"полностью: {row['effective']}")
+    parts.append(config_note(row))
+    if row["command"] and row["command"] != row["_program"]:
+        parts.append(f"изменено: {row['command']}")
+    if row["back"]:
+        parts.append(f"вернуть: {row['back']}")
+    parts.append(REVERT if row["after_deploy"] == REVERT else f"после deploy: {KEEP}")
+    if row["note"]:
+        parts.append(row["note"])
+    return parts
+
+
+def source_text(row: dict) -> str:
+    if row["source"] == "local":
+        return f"локально: {row['_program']}"
+    if row["source"] == "server":
+        return "на сервере"
+    if row["effective"] == UNREAD:
+        return "не определён"
+    return LAYER_WORDS.get(row["source"], "не записано")
+
+
+def managed_lines(managed: dict) -> list[tuple[str, str]]:
+    """Строки раздела об управляемых файлах: состояние и текст."""
+    if managed["state"] == "ok":
+        return [("OK", MANAGED_OK)]
+    if managed["state"] != "changed":
+        return [("WARN", f"проверка не выполнена: {managed.get('reason') or 'причина неизвестна'}")]
+    files = managed["files"]
+    lines = [("WARN", f"изменены после последнего применения конфигурации: {len(files)}")]
+    lines += [("", name) for name in files[:MANAGED_SHOWN]]
+    if len(files) > MANAGED_SHOWN:
+        lines.append(("", f"и ещё {len(files) - MANAGED_SHOWN}"))
+    return lines
+
+
+def hint_lines(ui: KalimeraUi, text: str) -> list[str]:
+    """Подсказка, которая на узком экране переносится, а не уходит за край."""
+    chunks = textwrap.wrap(text, width=max(16, ui.width - 4), break_on_hyphens=False) or [""]
+    return ui.hint(chunks[0]) + [ui.paint("    " + chunk, "muted") for chunk in chunks[1:]]
+
+
+def screen(ui: KalimeraUi, document: dict) -> list[str]:
+    """Экран для терминала: настройки таблицей, сведения сервера, файлы и итог внизу."""
+    rows = document["settings"]
+    lines = ui.header(LABEL, ROLE_TITLES.get(ROLE, ROLE.upper()))
+    lines += ui.section("ЧТО ДЕЙСТВУЕТ И ОТКУДА")
+    cells = []
+    for row in rows:
+        level = row["level"]
+        source: object = source_text(row)
+        if row["source"] == "local":
+            source = (("●" if ui.fancy else ui.MARKS[level]) + " " + source, level)
+        elif level == "WARN":
+            source = (source, "WARN")
+        cells.append([row["title"], (row["_short"], "WARN") if level == "WARN" else row["_short"], source])
+    table = ui.table(["Настройка", "Действует", "Источник"], cells)
+    lines.append(table[0])
+    for row, line in zip(rows, table[1:]):
+        lines.append(line)
+        detail = " · ".join(detail_parts(row, table=True))
+        for chunk in textwrap.wrap(detail, width=max(24, ui.width - 6), break_on_hyphens=False):
+            lines.append(ui.paint(" " * 6 + chunk, "muted"))
+    if document["_problem"]:
+        lines += ui.note("WARN", manifest_note(document["_problem"]))
+    if document["local_only"]:
+        lines += ui.section("ТОЛЬКО НА ЭТОМ СЕРВЕРЕ", "в конфигурации каскада не хранится")
+        lines += ui.table(
+            ["Что", "Сколько", "Управление"],
+            [
+                [row["title"], (UNREAD, "WARN") if row["count"] is None else str(row["count"]), row["command"]]
+                for row in document["local_only"]
+            ],
+        )
+    lines += ui.section("УПРАВЛЯЕМЫЕ ФАЙЛЫ")
+    for status, text in managed_lines(document["managed"]):
+        lines += ui.note(status, text) if status else ["      " + ui.fit(text, ui.width - 6)]
+    if document["managed"]["state"] == "changed":
+        lines += hint_lines(ui, f"вернуть к конфигурации: {RESUME}")
+    result = document["verdict"]
+    lines.append("")
+    lines += ui.box(
+        result["level"],
+        result["text"],
+        [detail if detail.startswith("локально изменено") else (detail, "WARN") for detail in result["details"]],
+    )
+    lines += hint_lines(ui, LAYERS_HINT)
+    return lines
+
+
+def plain_lines(document: dict) -> list[str]:
+    """Те же сведения простыми строками: для файла, журнала и других программ."""
+    lines = [f"Настройки сервера {ROLE_TITLES.get(ROLE, ROLE.upper())}"]
+    for row in document["settings"]:
+        if row["source"] == "local":
+            source = f"локально ({row['_program']})"
+        elif row["source"] == "server":
+            source = f"на сервере - {row['_usual']}"
+        else:
+            # Файл называется только у слоя конфигурации, который задаёт значение.
+            source = source_text(row) + (f" ({row['file']})" if row["file"] and row["source"] in LAYER_WORDS else "")
+        parts = [f"{row['title']}: {row['effective']}", f"источник: {source}"] + detail_parts(row)
+        lines.append("; ".join(parts))
+    if document["_problem"]:
+        note = manifest_note(document["_problem"])
+        lines.append(note[:1].upper() + note[1:])
+    if document["local_only"]:
+        lines.append("Только на этом сервере, в конфигурации каскада не хранится:")
+        for row in document["local_only"]:
+            count = UNREAD if row["count"] is None else row["count"]
+            lines.append(f"{row['title']}: {count}; управление: {row['command']}")
+    states = managed_lines(document["managed"])
+    lines.append(f"Управляемые файлы: {states[0][1]}")
+    lines += [f"  {text}" for _, text in states[1:]]
+    result = document["verdict"]
+    lines.append(f"Итог: {result['level']} {result['text']}")
+    lines += [f"  {detail}" for detail in result["details"]]
+    lines.append(LAYERS_HINT[:1].upper() + LAYERS_HINT[1:])
+    return lines
+
+
+def main(argv: list[str] | None = None) -> int:
+    arguments = sys.argv[1:] if argv is None else list(argv)
+    if arguments in (["-h"], ["--help"]):
+        print(HELP)
+        return 0
+    if arguments[:1] == ["layers"]:
+        # Слои всего каскада видны только там, где лежит inventory.
+        print(LAYERS_ELSEWHERE, file=sys.stderr)
+        return 2
+    if arguments not in ([], ["--json"], ["--report"]):
+        print(USAGE, file=sys.stderr)
+        return 2
+    if os.geteuid() != 0:
+        print(ROOT_ONLY, file=sys.stderr)
+        return 1
+    if arguments == ["--report"]:
+        try:
+            print(report_line())
+        except Exception as error:  # noqa: BLE001 - cascade-check получает строку, а не трассировку
+            print(US.join(("WARN", LABEL, f"не прочитаны ({type(error).__name__})", "kalimera-settings")))
+        return 0
+    document = collect()
+    if arguments == ["--json"]:
+        print(json.dumps(public(document), ensure_ascii=False))
+        return 0
+    ui = KalimeraUi()
+    ui.out(screen(ui, document) if ui.fancy else plain_lines(document))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

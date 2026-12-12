@@ -30,7 +30,7 @@ awg3_transit_enabled: false
 # front_site_enabled: true
 # front_site_seed: "<32 шестнадцатеричных символа>"
 # front_site_created: "2026-01-15"
-# front_site_language: ru
+# front_site_language: en
 # front_site_title: ""
 
 runtime_secrets_share_index: 3

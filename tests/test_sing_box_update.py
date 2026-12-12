@@ -39,7 +39,7 @@ SING_BOX_HANDLERS = ROOT / "roles" / "sing_box" / "handlers" / "main.yml"
 TRANSIT_TASKS = ROOT / "roles" / "transit_tls" / "tasks" / "main.yml"
 TRANSIT_HANDLERS = ROOT / "roles" / "transit_tls" / "handlers" / "main.yml"
 CHECK_PLAYBOOK = ROOT / "tests" / "check-sing-box.yml"
-PINNED = "1.14.7"
+PINNED = "1.14.9"
 OLD_PACKAGES = {
     "x86_64": {
         "url": "https://github.com/SagerNet/sing-box/releases/download/v1.13.19/sing-box_1.13.19_linux_amd64.deb",
@@ -137,13 +137,13 @@ class PendingUpdateTests(unittest.TestCase):
         self.assertIsNone(MODULE.pending_sing_box_update(ROOT, self.production))
 
     def test_same_and_newer_pins_are_left_alone(self) -> None:
-        for version in (PINNED, "1.14.7", "1.15.0", "9.0"):
+        for version in (PINNED, "1.14.10", "1.15.0", "9.0"):
             self.write(version)
             self.assertIsNone(MODULE.pending_sing_box_update(ROOT, self.production), version)
             self.assertEqual(MODULE.sing_box_update_notice(ROOT, self.production), "")
 
     def test_older_minor_and_patch_versions_are_pending(self) -> None:
-        for version in ("1.13.19", "1.14.5", "1.14", "1.9.99"):
+        for version in ("1.13.19", "1.14.5", "1.14.7", "1.14.8", "1.14", "1.9.99"):
             self.write(version)
             pending = MODULE.pending_sing_box_update(ROOT, self.production)
             self.assertIsNotNone(pending, version)

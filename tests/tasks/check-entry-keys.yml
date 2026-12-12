@@ -1,0 +1,28 @@
+---
+# Один случай проверки строк ключей ENTRY: роль сервера и известны ли ключи команд.
+- name: "Строки ключей ENTRY - {{ entry_keys_case.role }}, ключи команд известны: {{ entry_keys_case.known }}"
+  ansible.builtin.include_tasks: "{{ playbook_dir }}/../roles/cascade_check/tasks/entry_keys.yml"
+  vars:
+    awg_node_role: "{{ entry_keys_case.role }}"
+    cascade_check_remote_keys_known: "{{ entry_keys_case.known }}"
+    cascade_check_tunnel_source_ipv4: "{{ entry_keys_case.tunnel | default('') }}"
+
+- name: "Проверка числа и вида строк - {{ entry_keys_case.role }}"
+  ansible.builtin.assert:
+    quiet: true
+    that:
+      - (cascade_check_authorized_key_text.splitlines() | length) == (entry_keys_case.lines | int)
+      - cascade_check_authorized_key_text.splitlines()[0] is search('kalimera-report --tsv",no-agent-forwarding')
+      - cascade_check_authorized_key_text.splitlines()[0] is search(' ssh-ed25519 AAAAREPORT report$')
+      # Каждый ключ принимается с адреса ENTRY и, при запасном пути управления, с его адреса в туннеле.
+      - >-
+        (cascade_check_authorized_key_text.splitlines()
+         | select('match', '^from="192\.0\.2\.10' ~ ((',' ~ entry_keys_case.tunnel) if entry_keys_case.tunnel is defined else '') ~ '",command=')
+         | list | length) == (entry_keys_case.lines | int)
+      - >-
+        (cascade_check_authorized_key_text.splitlines() | select('search', 'serve (view|admin)",restrict ssh-ed25519 ')
+         | list | length) == (2 if entry_keys_case.known else 0)
+      - >-
+        (cascade_check_authorized_key_text.splitlines() | select('search', 'client-direct-receive",no-agent-forwarding')
+         | list | length) == (1 if entry_keys_case.role == 'front' else 0)
+    fail_msg: "Строки ключей ENTRY склеены или собраны не так: {{ cascade_check_authorized_key_text }}"

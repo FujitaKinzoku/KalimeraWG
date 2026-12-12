@@ -58,6 +58,77 @@
       - >-
         ((front_xhttp_uplink_max_each_post_bytes | string).split('-') | map('int') | max)
         * 4 // 3 + 4096 <= front_xhttp_server_max_header_bytes | int
+      # Буферы nginx: поле аплинка занимает буфер целиком, ещё два буфера -
+      # остальным заголовкам запроса; поле не длиннее 8 КБ.
+      - front_nginx_large_client_header_buffers is match('^[0-9]+ [0-9]+k$')
+      - (front_nginx_large_client_header_buffers.split(' ')[1][:-1] | int) >= 8
+      - >-
+        (front_nginx_large_client_header_buffers.split(' ')[0] | int) >=
+        ((((front_xhttp_uplink_max_each_post_bytes | string).split('-') | map('int') | max) * 4 + 2) // 3
+          + ((front_xhttp_uplink_chunk_size | string).split('-') | map('int') | min) - 1)
+        // ((front_xhttp_uplink_chunk_size | string).split('-') | map('int') | min) + 2
+      - front_vless_encryption_appearance in ['native', 'xorpub', 'random']
+      - front_xhttp_client_headers is mapping
+      - >-
+        front_xhttp_client_headers | dict2items
+        | rejectattr('key', 'match', '^[A-Za-z][A-Za-z0-9-]{0,62}$') | list | length == 0
+      - >-
+        front_xhttp_client_headers | dict2items | map(attribute='value') | map('string')
+        | select('search', '[\r\n]') | list | length == 0
+      # Подписка внутри туннеля: сервер nginx только на 127.0.0.1, каталог
+      # файлов - свой в /run (vless-user удаляет в нём лишние файлы), заголовки
+      # ответа подставляются в конфигурацию nginx как есть.
+      - front_tunnel_subscription_listen_port | int > 1023
+      - front_tunnel_subscription_listen_port | int < 65536
+      - front_tunnel_subscription_listen_port | int != front_xhttp_listen_port | int
+      - front_tunnel_subscription_dir is match('^/run/kalimera-[a-z0-9-]+$')
+      - front_tunnel_subscription_dir != front_vless_export_dir
+      # Одноразовое открытие ссылки: свой каталог копий, привратник на своём
+      # порту 127.0.0.1, запас после первого скачивания и предел срока.
+      - front_tunnel_subscription_open_dir is match('^/run/kalimera-[a-z0-9-]+$')
+      - front_tunnel_subscription_open_dir not in [front_tunnel_subscription_dir, front_vless_export_dir]
+      - front_tunnel_subscription_gate_port | int > 1023
+      - front_tunnel_subscription_gate_port | int < 65536
+      - >-
+        front_tunnel_subscription_gate_port | int not in
+        [front_xhttp_listen_port | int, front_tunnel_subscription_listen_port | int]
+      - front_tunnel_subscription_open_grace_seconds | int >= 0
+      - front_tunnel_subscription_open_grace_seconds | int <= 900
+      - front_tunnel_subscription_open_max_hours | int >= 1
+      - front_tunnel_subscription_open_max_hours | int <= 168
+      - front_tunnel_subscription_gate_user is match('^[a-z_][a-z0-9_-]{0,31}$')
+      - front_tunnel_subscription_gate_unit is match('^kalimera-[a-z0-9-]+$')
+      - front_tunnel_subscription_sweep_unit is match('^kalimera-[a-z0-9-]+$')
+      - front_tunnel_subscription_sweep_unit != front_tunnel_subscription_gate_unit
+      - front_tunnel_subscription_gate_path is match('^/usr/local/(libexec|sbin)/[A-Za-z0-9._-]+$')
+      - front_tunnel_subscription_nginx_group is match('^[a-z_][a-z0-9_-]{0,31}$')
+      - front_tunnel_subscription_headers is mapping
+      - >-
+        front_tunnel_subscription_headers | dict2items
+        | rejectattr('key', 'match', '^[A-Za-z][A-Za-z0-9-]{0,62}$') | list | length == 0
+      - >-
+        front_tunnel_subscription_headers | dict2items | map(attribute='value') | map('string')
+        | reject('match', '^[ !#%-Z^-~]{0,200}$') | list | length == 0
+      # Знак $ в шаблоне выше совпадает и перед завершающим переводом строки
+      # (значение из блочного скаляра YAML): перевод строки проверяется отдельно.
+      - >-
+        (front_tunnel_subscription_headers | dict2items | map(attribute='key') | map('string') | list
+         + front_tunnel_subscription_headers | dict2items | map(attribute='value') | map('string') | list)
+        | select('search', '[\r\n]') | list | length == 0
+      - (front_tunnel_subscription_headers['profile-title'] | default('') | string | length) <= 25
+      # Без кавычек YAML читает часть кодов стран как да/нет (NO - Норвегия):
+      # такое значение сюда приходит не строкой из двух букв и отклоняется.
+      - (front_vless_profile_flag | string) is match('^([A-Z]{2})?$')
+      # Пустое значение YAML (null, no, 0) читается как пустая строка: начало
+      # имён тогда отклоняется, а Provider ID считается незаданным.
+      - (front_vless_profile_prefix | default('', true) | string) is match('^[A-Za-z0-9][A-Za-z0-9._-]{0,23}$')
+      - (front_tunnel_subscription_provider_id | default('', true) | string) is match('^[A-Za-z0-9_-]{0,64}$')
+      # Как и у заголовков выше: знак $ совпадает и перед завершающим переводом
+      # строки, поэтому перевод строки проверяется отдельно.
+      - >-
+        [front_vless_profile_prefix | default('', true) | string,
+        front_tunnel_subscription_provider_id | default('', true) | string]
+        | select('search', '[\r\n]') | list | length == 0
     fail_msg: >-
       Аплинк XHTTP должен идти в заголовках (header) или cookie, а не в теле
       GET-запроса: Yandex Cloud CDN отвечает 413 на любой GET с телом. Ключ -
@@ -65,7 +136,25 @@
       выбрасывает), кусок uplinkChunkSize - от 64 до 6000 символов (6000 -
       проверенный через CDN предел одного заголовка), интервал - больше нуля,
       а весь пакет в base64url вместе с 4 КБ прочих заголовков обязан
-      помещаться в front_xhttp_server_max_header_bytes.
+      помещаться в front_xhttp_server_max_header_bytes. Буферов nginx
+      (front_nginx_large_client_header_buffers, «число размерk») нужно не
+      меньше числа заголовков пакета плюс два, размером от 8k. Вид VLESS
+      Encryption - native, xorpub или random. Заголовки клиента
+      (front_xhttp_client_headers) - словарь «имя: значение» без переводов
+      строки. Подписка внутри туннеля: порт front_tunnel_subscription_listen_port
+      от 1024 и не порт Xray, каталог вида /run/kalimera-..., заголовки
+      (front_tunnel_subscription_headers) - латиница без кавычек, знака $,
+      квадратных скобок и обратной косой черты, profile-title не длиннее 25
+      символов. Одноразовое открытие ссылки: каталог
+      front_tunnel_subscription_open_dir вида /run/kalimera-... и не каталог
+      подписок, порт привратника front_tunnel_subscription_gate_port от 1024 и
+      не порт Xray или сервера подписки, запас после первого скачивания до 900
+      секунд, срок до 168 часов. Значок профиля front_vless_profile_flag - код
+      страны из двух заглавных латинских букв в кавычках или пустая строка.
+      Начало имён профилей front_vless_profile_prefix - латиница, цифры, точка,
+      дефис и подчёркивание, до 24 знаков. Provider ID
+      (front_tunnel_subscription_provider_id) - латиница, цифры, дефис и
+      подчёркивание, до 64 знаков, или пустая строка.
   when: front_relay_enabled | default(false) | bool
 
 # До шести попыток с паузой: единственный сбой DNS или медленное рукопожатие с
@@ -500,10 +589,18 @@
     - front_relay_enabled | default(false) | bool
     - front_vless_encryption_enabled | default(false) | bool
 
+# Вид потока (front_vless_encryption_appearance) подставляется в обе строки:
+# файлы хранят пару так, как её выдал `xray vlessenc`, с видом native.
 - name: "Разбор: пара VLESS Encryption для конфигурации"
   ansible.builtin.set_fact:
-    front_vless_decryption: "{{ front_vless_encryption_raw.results[0].content | b64decode | trim }}"
-    front_vless_encryption: "{{ front_vless_encryption_raw.results[1].content | b64decode | trim }}"
+    front_vless_decryption: >-
+      {{ front_vless_encryption_raw.results[0].content | b64decode | trim
+         | regex_replace('^(mlkem768x25519plus)[.](native|xorpub|random)[.]',
+                         '\1.' ~ front_vless_encryption_appearance ~ '.') }}
+    front_vless_encryption: >-
+      {{ front_vless_encryption_raw.results[1].content | b64decode | trim
+         | regex_replace('^(mlkem768x25519plus)[.](native|xorpub|random)[.]',
+                         '\1.' ~ front_vless_encryption_appearance ~ '.') }}
   no_log: true
   when:
     - front_relay_enabled | default(false) | bool
@@ -634,10 +731,154 @@
     - front_client_direct_receive is not skipped
     - front_client_direct_receive.rc | default(1) == 0
 
+# Подписка внутри туннеля (front_tunnel_subscription_* в defaults роли). Файлы
+# подписок лежат в /run и называются ключами ссылок: их собирает vless-user при
+# каждом изменении, а после перезагрузки - служба ниже. Сборка здесь нужна,
+# чтобы устройства получили профиль с новыми параметрами сразу после deploy, и
+# чтобы сбой (нет группы nginx, испорченный файл) остановил deploy, а не
+# остался незамеченным. При выключенной подписке та же команда удаляет файлы.
+- name: "Сборка: файлы подписок внутри туннеля"
+  ansible.builtin.command:
+    argv: ["{{ front_vless_user_command_path }}", subscription-refresh]
+  changed_when: false
+  when: front_relay_enabled | default(false) | bool
+
+# Перечитывание модулей здесь же, а не обработчиком: общий сброс обработчиков
+# перезапустил бы Xray раньше проверки его конфигурации ниже.
+- name: "Установка: служба сборки файлов подписок после перезагрузки"
+  ansible.builtin.template:
+    src: kalimera-front-subscription.service.j2
+    dest: "/etc/systemd/system/{{ front_tunnel_subscription_service_name }}"
+    owner: root
+    group: root
+    mode: "0644"
+  when: front_tunnel_subscription_active | bool
+
+- name: "Включение: служба сборки файлов подписок после перезагрузки"
+  ansible.builtin.systemd_service:
+    name: "{{ front_tunnel_subscription_service_name }}"
+    enabled: true
+    daemon_reload: true
+  when: front_tunnel_subscription_active | bool
+
+# Привратник одноразовых ссылок (vless-user subscription ИМЯ --open): nginx
+# спрашивает его о каждом запросе файла подписки с открытого сервера. systemd
+# запускает его по соединению на 127.0.0.1; пока сокет не слушает, nginx
+# получает отказ и файл не отдаёт.
+- name: "Создание: каталог привратника одноразовых ссылок"
+  ansible.builtin.file:
+    path: "{{ front_tunnel_subscription_gate_path | dirname }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+  when: front_tunnel_subscription_active | bool
+
+- name: "Установка: привратник одноразовых ссылок подписки"
+  ansible.builtin.template:
+    src: kalimera-front-subscription-gate.py.j2
+    dest: "{{ front_tunnel_subscription_gate_path }}"
+    owner: root
+    group: root
+    mode: "0755"
+  when: front_tunnel_subscription_active | bool
+
+- name: "Установка: модули systemd привратника одноразовых ссылок"
+  ansible.builtin.template:
+    src: "{{ item.src }}"
+    dest: "/etc/systemd/system/{{ front_tunnel_subscription_gate_unit }}{{ item.suffix }}"
+    owner: root
+    group: root
+    mode: "0644"
+  loop:
+    - {src: kalimera-front-subscription-gate.socket.j2, suffix: ".socket"}
+    - {src: "kalimera-front-subscription-gate@.service.j2", suffix: "@.service"}
+  register: front_subscription_gate_units
+  when: front_tunnel_subscription_active | bool
+
+# Таймер уборки при загрузке не включается: его запускает vless-user, пока есть
+# открытые ссылки, и останавливает, когда их не осталось.
+- name: "Установка: уборка закрывшихся одноразовых ссылок"
+  ansible.builtin.template:
+    src: "{{ item.src }}"
+    dest: "/etc/systemd/system/{{ front_tunnel_subscription_sweep_unit }}{{ item.suffix }}"
+    owner: root
+    group: root
+    mode: "0644"
+  loop:
+    - {src: kalimera-front-subscription-sweep.service.j2, suffix: ".service"}
+    - {src: kalimera-front-subscription-sweep.timer.j2, suffix: ".timer"}
+  when: front_tunnel_subscription_active | bool
+
+- name: "Включение: сокет привратника одноразовых ссылок"
+  ansible.builtin.systemd_service:
+    name: "{{ front_tunnel_subscription_gate_unit }}.socket"
+    enabled: true
+    state: "{{ 'restarted' if front_subscription_gate_units is changed else 'started' }}"
+    daemon_reload: true
+  when: front_tunnel_subscription_active | bool
+
+- name: "Отключение: служба сборки файлов подписок и привратник"
+  ansible.builtin.systemd_service:
+    name: "{{ item }}"
+    enabled: false
+    state: stopped
+  failed_when: false
+  loop:
+    - "{{ front_tunnel_subscription_service_name }}"
+    - "{{ front_tunnel_subscription_gate_unit }}.socket"
+    - "{{ front_tunnel_subscription_sweep_unit }}.timer"
+  when: not (front_tunnel_subscription_active | bool)
+
+# Пути проверяются и здесь: при выключенном FRONT общая проверка роли не
+# выполняется, и ошибочное значение в inventory не должно удалить чужое.
+- name: "Удаление: служба и файлы подписок при отключении"
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: absent
+  loop:
+    - "/etc/systemd/system/{{ front_tunnel_subscription_service_name }}"
+    - "/etc/systemd/system/{{ front_tunnel_subscription_gate_unit }}.socket"
+    - "/etc/systemd/system/{{ front_tunnel_subscription_gate_unit }}@.service"
+    - "/etc/systemd/system/{{ front_tunnel_subscription_sweep_unit }}.service"
+    - "/etc/systemd/system/{{ front_tunnel_subscription_sweep_unit }}.timer"
+    - "{{ front_tunnel_subscription_dir }}"
+    - "{{ front_tunnel_subscription_open_dir }}"
+    - "{{ front_tunnel_subscription_gate_path }}"
+  notify: Перезагрузить модули systemd для Xray-core FRONT
+  when:
+    - not (front_tunnel_subscription_active | bool)
+    - >-
+      item is match('^/run/kalimera-[a-z0-9-]+$')
+      or item is match('^/etc/systemd/system/kalimera-[a-z0-9-]+@?[.](service|socket|timer)$')
+      or item is match('^/usr/local/(libexec|sbin)/kalimera-[A-Za-z0-9._-]+$')
+
 - name: "Проверка конфигурации Xray-core перед применением"
   ansible.builtin.command:
     argv: ["{{ front_xray_binary_path }}", run, -test, -c, "{{ front_xray_config_path }}"]
   changed_when: false
+  when: front_relay_enabled | default(false) | bool
+
+# Перезапуск Xray - обработчик задачи синхронизации выше, и срабатывает он в
+# конце роли. Если прошлый deploy записал новую конфигурацию и остановился до
+# этого места, повторный запуск синхронизацию уже не меняет, обработчик не
+# вызывается, и Xray остаётся со старой конфигурацией в памяти: правило
+# подписки (и любое другое изменение) не действует, хотя файлы уже новые.
+# Поэтому здесь сравниваются время записи конфигурации и время запуска службы.
+- name: "Проверка: Xray-core запущен с нынешней конфигурацией"
+  ansible.builtin.shell:
+    cmd: |
+      set -Eeuo pipefail
+      started="$({{ front_systemctl_path | quote }} show --timestamp=unix --property=ActiveEnterTimestamp --value {{ front_xray_service_name | quote }})"
+      started="${started#@}"
+      # Служба не запущена или время не названо: её запустит задача ниже.
+      [[ "$started" =~ ^[0-9]+$ && "$started" -gt 0 ]] || exit 0
+      [[ "$(stat -c %Y {{ front_xray_config_path | quote }})" -le "$started" ]] || echo stale
+  args:
+    executable: /bin/bash
+  register: front_xray_config_age
+  changed_when: "'stale' in front_xray_config_age.stdout"
+  notify: Перезапустить Xray-core FRONT
   when: front_relay_enabled | default(false) | bool
 
 - name: "Установка: systemd-юнит Xray-core FRONT"

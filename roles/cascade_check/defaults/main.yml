@@ -13,7 +13,35 @@ cascade_check_known_hosts_path: /etc/kalimera/cascade-check/known_hosts
 # же путь задаёт awg_client_direct_key_path роли operations.
 cascade_check_client_direct_key_path: /etc/kalimera/cascade-check/client-direct_ed25519
 cascade_check_client_direct_command: /usr/local/sbin/vless-user client-direct-receive
+# Команды FRONT и EXIT с ENTRY (kalimera-on, vless-user, exit-warp на ENTRY и
+# меню kalimera). Ещё два ключа ENTRY для того же пользователя отчёта, у каждого
+# одна команда: kalimera-remote serve view (состояние и списки) и serve admin
+# (изменения, профили и ссылки). Ключ просмотра лежит рядом с ключом отчёта.
+# Ключ изменений - в каталоге защищённого хранилища ENTRY (/etc/awg): на диске
+# его нет, а шлюз ENTRY берёт его только после пароля sudo. false убирает ключи
+# и права с FRONT и EXIT при следующем deploy.
+cascade_check_remote_enabled: true
+cascade_check_remote_path: /usr/local/libexec/kalimera-remote
+cascade_check_remote_view_key_path: /etc/kalimera/cascade-check/remote-view_ed25519
+cascade_check_remote_admin_key_dir: /etc/awg/remote-control
+cascade_check_remote_admin_key_path: /etc/awg/remote-control/id_ed25519
+cascade_check_remote_ready_dir: /etc/kalimera/cascade-check/remote
+# Имя этого сервера для ENTRY: front, exit (основной EXIT) или exit2 (резервный).
+cascade_check_remote_target: >-
+  {{ 'front' if awg_node_role == 'front'
+     else ('exit2' if ((groups['exit'] | default([])) | length > 1
+                       and inventory_hostname == groups['exit'][1]) else 'exit') }}
 cascade_check_user: "{{ security_cascade_report_user }}"
+# Запасной путь управления EXIT через туннель (roles/security/defaults/main.yml):
+# адрес ENTRY внутри туннеля этого EXIT. Считается по переменным inventory, а не
+# по значениям роли security: ключи отчёта ставят и сценарии, где её нет.
+cascade_check_tunnel_source_ipv4: >-
+  {{ (awg3_peer_tunnel_address | default('') | string | trim)
+     if (awg_node_role | default('') == 'exit'
+         and (security_tunnel_management_enabled | default(true) | bool)
+         and (awg3_peer_tunnel_address | default('') | string | trim)
+             is match('^[0-9]{1,3}(\.[0-9]{1,3}){3}$'))
+     else '' }}
 cascade_check_home: /var/lib/kalimera-report
 cascade_check_ssh_port: "{{ ssh_listen_port | default(ansible_port | default(22)) }}"
 cascade_check_host_spec: >-
@@ -33,6 +61,20 @@ cascade_check_standby_port: >-
   {{ hostvars[groups['exit'][1]].ssh_listen_port |
      default(hostvars[groups['exit'][1]].ansible_port | default(22))
      if (groups['exit'] | default([]) | length > 1) else 22 }}
+# Адреса EXIT внутри туннеля: запасной путь управления с ENTRY, когда публичный
+# адрес сервера по SSH не отвечает. Выключатель читается у самого EXIT: путь
+# должен быть разрешён на его стороне (roles/security/defaults/main.yml).
+cascade_check_exit_tunnel_host: >-
+  {{ (awg3_peer_tunnel_address | default('') | string | trim)
+     if (awg_node_role | default('') == 'entry'
+         and (hostvars[groups['exit'][0]].security_tunnel_management_enabled | default(true) | bool))
+     else '' }}
+cascade_check_standby_tunnel_host: >-
+  {{ (entry_standby_exit_peer_tunnel_address | default('') | string | trim)
+     if (awg_node_role | default('') == 'entry'
+         and (groups['exit'] | default([]) | length > 1)
+         and (hostvars[groups['exit'][1]].security_tunnel_management_enabled | default(true) | bool))
+     else '' }}
 cascade_check_front_present: "{{ (groups['front'] | default([])) | length > 0 }}"
 cascade_check_front_host: >-
   {{ hostvars[groups['front'][0]].ansible_host

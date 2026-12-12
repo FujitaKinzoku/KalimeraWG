@@ -333,7 +333,8 @@ class RoleTests(unittest.TestCase):
         self.assertNotIn("не включён на FRONT", validate)
         self.assertIn('if mode not in ("direct", "cdn"):', validate)
         self.assertIn("def require_enabled_mode(record: dict, settings: dict) -> None:", text)
-        self.assertEqual(text.count("    require_enabled_mode(record, settings)\n"), 2)
+        # Профиль выдают три пути: export, auto и ссылка подписки.
+        self.assertEqual(text.count("    require_enabled_mode(record, settings)\n"), 3)
 
     def test_disabling_front_reloads_nginx(self) -> None:
         self.assertEqual(

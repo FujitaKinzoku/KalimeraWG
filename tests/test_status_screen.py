@@ -14,7 +14,11 @@ import io
 import json
 import re
 import subprocess
+import sys
+import time
+import types
 import unittest
+from unittest import mock
 from pathlib import Path
 
 import jinja2
@@ -121,6 +125,13 @@ def render(role: str, **overrides: object) -> str:
     return environment.from_string(TEMPLATE.read_text(encoding="utf-8")).render(**values)
 
 
+def render_namespace(role: str) -> dict:
+    """Программа как есть, без подставных ответов: для функций, которые читают систему сами."""
+    namespace: dict = {"__name__": "kalimera_status_real"}
+    exec(compile(render(role), "kalimera-status", "exec"), namespace)
+    return namespace
+
+
 class Server:
     """Отрендеренная программа с подставными ответами системы."""
 
@@ -148,8 +159,13 @@ class Server:
         )
         self.updates = "#checked\t2026-12-04 06:10 UTC\nOK\tkernel\tядро актуально\t\n"
         self.reboot = False
+        # Короткий экран: ресурсы сервера и рукопожатия клиентов AmneziaWG
+        # (интерфейс, ключ, время в секундах; 0 - рукопожатия не было).
+        self.resources: dict | None = {"load": 0.12, "cores": 2, "memory": 41, "disk": 23}
+        self.handshakes: str | None = None
         ns = self.namespace
         ns["run"] = self.run
+        ns["resource_facts"] = lambda: self.resources
         ns["audit_clock"] = lambda: self.clock
         ns["audit_sleep"] = self.sleep
         ns["audit_results_path"] = lambda: self.audit_results
@@ -225,6 +241,10 @@ class Server:
             if argv[1:] != ["status", "--report"]:
                 return subprocess.CompletedProcess(argv, 2, "", "Использование: reverse-probe")
             return subprocess.CompletedProcess(argv, 0, self.reverse, "")
+        if name == "awg" and self.handshakes is not None:
+            if argv[1:] != ["show", "all", "latest-handshakes"]:
+                return subprocess.CompletedProcess(argv, 2, "", "Usage: awg")
+            return subprocess.CompletedProcess(argv, 0, self.handshakes, "")
         return None
 
     def ui(self, width: int = 99):
@@ -246,7 +266,7 @@ class EntryScreenTests(unittest.TestCase):
         order = [
             "KalimeraWG · состояние сервера", "▌ КАСКАД", "▌ КЛИЕНТЫ", "▌ МАРШРУТЫ И DNS", "▌ КОМПОНЕНТЫ",
             "▌ ЗАЩИТА", "┌", "OK  ENTRY: все проверки пройдены", "└",
-            "→ весь каскад: cascade-check · команды: kalimera-help",
+            "→ меню: kalimera · весь каскад: cascade-check",
         ]
         positions = [text.index(fragment) for fragment in order]
         self.assertEqual(positions, sorted(positions))
@@ -355,10 +375,78 @@ class EntryScreenTests(unittest.TestCase):
         self.assertIn("OK  ENTRY: все проверки пройдены", text)
         for absent in ("▌ КЛИЕНТЫ", "▌ МАРШРУТЫ И DNS", "▌ КОМПОНЕНТЫ", "▌ ЗАЩИТА"):
             self.assertNotIn(absent, text)
-        self.assertIn("→ подробно: kalimera · весь каскад: cascade-check · команды: kalimera-help", text)
-        # С автонастройкой SOAX в разделе «КАСКАД» есть ещё строка «Баланс SOAX».
-        self.assertLess(len(text.splitlines()), 21)
-        self.assertLess(len(Server("entry", entry_soax_auto_enabled=False).screen(login=True).splitlines()), 20)
+        # Вход называет меню и полный экран; сама команда kalimera теперь открывает меню.
+        self.assertIn("→ меню: kalimera · подробно: kalimera-status", text)
+        for role in ("exit", "front"):
+            self.assertIn("→ меню: kalimera · команды: kalimera-help", Server(role).screen())
+        # Требование владельца: сводка при входе информативнее и при этом короче.
+        # В одном разделе - серверы каскада, клиенты на связи, путь RU-трафика и
+        # ресурсы; итог без замечаний - одна строка рамки.
+        server.handshakes = (
+            f"awg0\tkeyA=\t{int(time.time()) - 20}\nawg0\tkeyB=\t{int(time.time()) - 4000}\nawg0\tkeyC=\t0\n"
+            f"awg-mobile\tkeyD=\t{int(time.time()) - 60}\nawg2\tkeyE=\t{int(time.time()) - 5}\n"
+        )
+        text = server.screen(login=True)
+        lines = text.splitlines()
+        self.assertLess(len(lines), 19)
+        self.assertEqual(sum(1 for line in lines if line.startswith("▌ ")), 1)
+        self.assertRegex(text, r"Клиенты +· AmneziaWG: на связи 2 из 4 \(основной 1/3 · mobile 1/1\)\n")
+        self.assertRegex(text, r"RU-трафик +· VPN-клиент → ENTRY")
+        self.assertRegex(text, r"Ресурсы +✓ нагрузка 0\.12 на 2 яд\. · память 41% · диск 23%")
+        self.assertRegex(text, r"FRONT +✓ origin\.example\.invalid · приём активен · CDN cdn\.example\.invalid \(ready\)")
+        self.assertNotRegex(text, r"\n  CDN ")
+        self.assertEqual(lines[-4:-1], ["┌" + "─" * 97 + "┐", "│ OK  ENTRY: все проверки пройдены · аудит, "
+                         "самовосстановление, обновления, перезагрузка".ljust(98) + "│", "└" + "─" * 97 + "┘"])
+        # Полный экран: строки CDN и проверок стоят отдельно, а сведения «сейчас» -
+        # своим разделом (без RU-трафика: он есть в «МАРШРУТАХ И DNS»).
+        full = server.screen()
+        self.assertRegex(full, r"\n  CDN +· cdn\.example\.invalid · состояние ready")
+        now = full[full.index("▌ СЕЙЧАС"):full.index("▌ КЛИЕНТЫ")]
+        self.assertRegex(now, r"Клиенты +· AmneziaWG: на связи 2 из 4")
+        self.assertRegex(now, r"Ресурсы +✓ нагрузка 0\.12")
+        self.assertNotIn("RU-трафик", now)
+        # Диск на исходе - замечание, и оно попадает в итог; память и нагрузка - нет.
+        server.resources = {"load": 9.5, "cores": 2, "memory": 97, "disk": 93}
+        text = server.screen(login=True)
+        self.assertIn("WARN  ENTRY: сервер работает, есть замечания", text)
+        self.assertRegex(text, r"! Ресурсы +нагрузка 9\.50 на 2 яд\. · память 97% · диск 93% - место на диске кончается")
+        self.assertIn("✓ без замечаний: аудит, самовосстановление, обновления, перезагрузка", text)
+        # Замечание не живёт только на экране входа: полный экран говорит то же.
+        full = server.screen()
+        self.assertIn("WARN  ENTRY: сервер работает, есть замечания", full)
+        self.assertRegex(full, r"Ресурсы +! нагрузка 9\.50")
+        server.resources = None
+        self.assertNotIn("Ресурсы", server.screen(login=True))
+        # Без прав (awg show не отвечает) строки о клиентах нет, экран цел.
+        server.handshakes = None
+        self.assertNotIn("Клиенты", server.screen(login=True))
+        # EXIT и FRONT: строка SSH ENTRY не выводится, вход клиентов - одной строкой.
+        self.assertNotIn("SSH ENTRY", Server("exit").screen(login=True))
+        self.assertIn("SSH ENTRY", Server("exit").screen())
+        front = Server("front").screen(login=True)
+        self.assertRegex(front, r"Вход клиентов +✓ через CDN cdn\.example\.invalid \(ready\)")
+        self.assertNotIn("Подписка", front)
+        # Ссылка подписки, открытая из интернета, видна на обоих экранах FRONT.
+        import tempfile  # noqa: PLC0415
+
+        with tempfile.TemporaryDirectory() as temporary:
+            opened = Path(temporary)
+            (opened / ("k" * 43)).write_text("[]", encoding="utf-8")
+            (opened / ("k" * 43 + ".state")).write_text("{}", encoding="utf-8")
+            (opened / "README").write_text("", encoding="utf-8")
+            exposed = Server("front")
+            exposed.namespace["SUBSCRIPTION_OPEN_DIR"] = opened
+            for shown in (exposed.screen(login=True), exposed.screen()):
+                self.assertRegex(shown, r"Подписка +! ссылок, открытых из интернета: 1; какие: vless-user list")
+                self.assertIn("WARN  FRONT: сервер работает, есть замечания", shown)
+        # Настоящие сведения о ресурсах читаются без ошибок и в своих пределах.
+        facts = render_namespace("exit")["resource_facts"]()
+        self.assertIsNotNone(facts)
+        self.assertGreaterEqual(facts["cores"], 1)
+        for key in ("memory", "disk"):
+            self.assertTrue(0 <= facts[key] <= 100, facts)
+        self.assertNotIn("Прямой вход", front)
+        self.assertIn("Прямой вход", Server("front").screen())
 
     def test_cascade_without_optional_servers_shows_only_what_exists(self) -> None:
         server = Server(
@@ -478,7 +566,10 @@ class OtherRolesTests(unittest.TestCase):
             other = Server(role)
             other.entry_silent = True
             self.assertNotIn("Обратная проверка", without_components(other.screen()))
-            self.assertFalse([name for name in other.names() if name.startswith("reverse-probe")])
+        self.assertFalse([name for name in Server("front").names() if name.startswith("reverse-probe")])
+        # Команда EXIT есть и в справочнике ENTRY: оттуда она выполняется на EXIT.
+        self.assertIn("reverse-probe status", Server("entry").names())
+        self.assertNotIn("reverse-probe status", Server("entry", exit_reverse_probe_enabled=False).names())
         self.assertIn("--enable-reverse-probe | --disable-…", Server("entry").names())
         self.assertNotIn("--enable-reverse-probe | --disable-…", Server("exit").names())
         self.assertIn("reverse-probe status", Server("exit").names())
@@ -494,7 +585,11 @@ class OtherRolesTests(unittest.TestCase):
         # На ENTRY и FRONT строки нет и при включённой функции.
         for role in ("entry", "front"):
             self.assertNotIn("Выход в интернет", Server(role).screen())
-            self.assertFalse([name for name in Server(role).names() if name.startswith("exit-warp")])
+        self.assertFalse([name for name in Server("front").names() if name.startswith("exit-warp")])
+        # Команды EXIT есть и в справочнике ENTRY: оттуда они выполняются на EXIT.
+        self.assertIn("exit-warp status", Server("entry").names())
+        self.assertFalse([name for name in Server("entry", exit_warp_enabled=False).names()
+                          if name.startswith("exit-warp")])
 
     def test_front_shows_entrances_and_users(self) -> None:
         text = Server("front").screen()
@@ -858,7 +953,8 @@ class ComponentTests(unittest.TestCase):
         self.assertEqual(
             rows["ФЛАГ ФЛАГ ..."], "флаги --enable-… и --disable-… можно указывать по нескольку в одном запуске"
         )
-        self.assertIn("раздел «КОМПОНЕНТЫ» сводного экрана", rows["kalimera"])
+        self.assertIn("раздел «КОМПОНЕНТЫ» сводного экрана", rows["kalimera-status"])
+        self.assertIn("меню действий", rows["kalimera"])
         for role in ("exit", "front"):
             self.assertNotIn("ФЛАГ ФЛАГ ...", Server(role).names())
 
@@ -914,10 +1010,12 @@ class ComponentTests(unittest.TestCase):
 class CatalogueTests(unittest.TestCase):
     """Справочник: все команды сервера и ничего лишнего."""
 
-    # Команды из kalimera-shell-tools, которых нет на сервере этой роли.
+    # Команды из kalimera-shell-tools, которых нет на сервере этой роли. Команды
+    # FRONT и EXIT есть и на ENTRY: оттуда они выполняются на нужном сервере.
     ONLY = {
-        "vless-user": {"front"},
-        "transport-guard": {"exit"}, "exit-warp": {"exit"}, "reverse-probe": {"exit"},
+        "vless-user": {"entry", "front"},
+        "transport-guard": {"entry", "exit"}, "exit-warp": {"entry", "exit"}, "reverse-probe": {"entry", "exit"},
+        "kalimera-on": {"entry"}, "domain-route": {"entry"},
         "cascade-check": {"entry"}, "cascade-reboot": {"entry"}, "maintenance-time": {"entry"},
         "exit-path": {"entry"}, "kalimera-deploy": {"entry"}, "vpn-user": {"entry"},
         "awg-mobile": {"entry"}, "awg-old": {"entry"}, "dns-status": {"entry"}, "dot-switch": {"entry"},
@@ -1096,11 +1194,443 @@ class RenderTests(unittest.TestCase):
         self.assertIn('exec "$executable" "$@"', block)
 
 
+class ActionResultTests(unittest.TestCase):
+    """Итоги действий в терминале: отметка состояния у строки, рамка у итога.
+
+    Требование владельца: вывод команд - не сплошной текст, а общее оформление
+    со структурой, цветом и выделением важного. Команды отвечают прежними
+    предложениями (их читают тесты и другие программы), а в терминале шлюз
+    пропускает их через kalimera-status --decorate.
+    """
+
+    def setUp(self) -> None:
+        self.ns = Server("entry").namespace
+        self.ui = self.ns["KalimeraUi"](io.StringIO(), fancy=False, width=99)
+
+    def line(self, text: str) -> list[str]:
+        return self.ns["decorate_line"](self.ui, text)
+
+    def test_real_messages_get_the_mark_of_their_meaning(self) -> None:
+        # Сообщения взяты из самих команд: domain-admin, proxy-address, ru-proxy,
+        # self-heal, awg-mobile, dot-switch, doh-switch, reality-dest-switch,
+        # f2b-reset, proxy-trackers и программ, которые они вызывают.
+        expected = {
+            "OK": (
+                "example.org добавлен в proxy-domain.", "example.org перенесён из ru-domain в proxy-domain.",
+                "example.org удалён из proxy-domain.", "Список proxy-domain очищен.",
+                "Локальная доменная политика синхронизирована.", "192.0.2.0/24 добавлен в proxy-address.",
+                "TCP-порт 8443 добавлен в прямой RU-маршрут.",
+                "RU-прокси включён; сквозная проверка TCP/HTTPS пройдена.",
+                "RU-прокси выключен: адреса из proxy-domain и proxy-address теперь выходят напрямую через ENTRY.",
+                "Самовосстановление включено.", "Самовосстановление выключено. Включить: self-heal on",
+                "Все проверки пройдены, вмешательство не требуется.",
+                "Сбой был разовым и прошёл сам; вмешательство не потребовалось.", "Восстановлено: dnsmasq; sing-box",
+                "Мобильный интерфейс awg-mobile включён на публичном UDP/8443.",
+                "Старый интерфейс awg-old выключен; клиентские файлы сохранены.",
+                "Upstream-серверы DoT проверены и применены.", "DoH проверен через активный RU-прокси и применён.",
+                "dest-сайт REALITY применён.", "Все блокировки Fail2Ban сняты по явному запросу.",
+                "Адрес 203.0.113.7 удалён из блокировок jail sshd.", "OK   www.example.org  AB:CD",
+            ),
+            "OFF": (
+                "example.org уже есть в proxy-domain.", "example.org не найден в proxy-domain.",
+                "Список proxy-domain уже пуст.", "Удаление отменено.",
+                "Идёт kalimera-deploy: самовосстановление ничего не меняет.",
+                "Адрес 203.0.113.7 не был заблокирован в jail sshd.", "Пробный запуск: списки не изменены.",
+                "RU-прокси уже был выключен вручную; состояние применено повторно.",
+                # «Не настроен» здесь не замечание: трафик и так идёт напрямую.
+                "RU-прокси не настроен: российский трафик и так выходит напрямую через ENTRY.",
+            ),
+            "WARN": (
+                "ВНИМАНИЕ: изменение применено, но не сохранено в зашифрованном пакете.",
+                "SOAX отказывает example.org: REP=2. Через прокси сайт не откроется; без proxy-domain он идёт "
+                "напрямую с ENTRY.",
+                "Проверить example.org через SOAX не удалось (нет ответа): домен добавляется без проверки.",
+                "WARP не включён: список начнёт действовать после kalimera-deploy --resume --enable-exit-warp.",
+                "ВАЖНО: SNI на клиентах (serverName в конфиге VLESS+REALITY) нужно обновить на новое значение вручную.",
+                "RU-прокси сейчас выключен (ru-proxy status): домены пойдут через прокси, когда он снова включится.",
+                "Прервано: proxy-domain не изменён.", "REALITY выключен в текущей конфигурации.",
+                "Учётные данные прокси не были выбраны: сначала ru-proxy-set.",
+            ),
+            # Отказ и откат: в них есть слова «восстановлена», «выключенным»,
+            # «не найдена», которые сами по себе читались бы как успех или «уже так».
+            "FAIL": (
+                "Изменение proxy-address отменено из-за ошибки маршрутизации.",
+                "RU-прокси не включён: сквозная проверка TCP/HTTPS завершилась ошибкой. Активирован fail-open через ENTRY.",
+                "Не устранено: dnsmasq - служба не запускается",
+                "FAIL www.example.org  не прошёл проверку (TLS 1.3 не согласован или сертификат нестабилен)",
+                "Изменение DoT отменено; предыдущая конфигурация восстановлена.",
+                "Изменение DoH отменено; предыдущая конфигурация восстановлена.",
+                "Зоны российских имён не применены; предыдущая конфигурация Unbound восстановлена.",
+                "Интерфейс awg-mobile не запустился и оставлен выключенным. Причина: journalctl -u awg-quick@awg-mobile",
+                "Проверка через SOAX недоступна: обход отказов SOAX выключен или не установлен.",
+                "Цепочка меток warp-bypass не создана: нет таблицы mangle.",
+                "После удаления зон имя example.ru не разрешается.", "Команда proxy-domain не найдена",
+                "DoH через RU-прокси недоступен: sing-box не был настроен.",
+            ),
+            "": (
+                "Клиенты AmneziaWG пойдут через прокси после нового DNS-запроса имени: прежний ответ устройство "
+                "хранит до часа.",
+                "Изменения применяются, прервать нельзя: несколько секунд.",
+                "Проверка через SOAX: доменов 12, сам домен и www.",
+                # Строка таблицы proxy-trackers check: «не проверено» - не успех.
+                "example.org      banks   не проверено   не проверено",
+            ),
+        }
+        marks = {"OK": "✓", "OFF": "○", "WARN": "!", "FAIL": "✗", "": " "}
+        for status, messages in expected.items():
+            for message in messages:
+                with self.subTest(message=message):
+                    self.assertEqual(self.ns["message_status"](message), status)
+                    # Текст не меняется и не переносится: только отступ и отметка.
+                    self.assertEqual(self.line(message), [f"  {marks[status]} {message}"])
+
+    def test_summary_becomes_the_box_and_nested_lines_keep_their_indent(self) -> None:
+        box = self.line("Итог: добавлено 1, перенесено 0, уже были 1, пропущено (SOAX отказывает) 0.")
+        self.assertEqual(box[0], "┌" + "─" * 97 + "┐")
+        self.assertIn("OK  итог: добавлено 1, перенесено 0", box[1])
+        # Итог, в котором что-то пропущено или не найдено, зелёным не бывает.
+        for trouble in ("Итог: добавлено 1, перенесено 0, уже были 0, пропущено (SOAX отказывает) 2.",
+                        "Итог: удалено 0, не найдено 3.", "Итог: не устранено 1",
+                        "Итог проверки: работает через SOAX 4; SOAX отказывает 2 (правилами 2, нет ответа 0)."):
+            with self.subTest(summary=trouble):
+                self.assertIn("WARN  итог", self.line(trouble)[1])
+        self.assertIn("OK  итог: удалено 2, не найдено 0.", self.line("Итог: удалено 2, не найдено 0.")[1])
+        self.assertIn("OK  полная проверка роли entry пройдена", self.line("GOOD: полная проверка роли entry пройдена")[1])
+        self.assertIn("FAIL  роль entry, ошибок: 2", self.line("BAD: роль entry, ошибок: 2")[1])
+        self.assertIn("OK  будет: убрано из proxy-domain 3", self.line("Будет: убрано из proxy-domain 3, не было там 0.")[1])
+        self.assertEqual(self.line("  example.org: добавлен"), ["    ✓ example.org: добавлен"])
+        self.assertEqual(self.line(""), [""])
+        # Длинная строка не переносится: команду и отпечаток из неё копируют целиком.
+        fingerprint = "OK   www.example.org  " + ":".join(["AB"] * 32) + " " + "слово " * 30
+        self.assertEqual(self.line(fingerprint), ["  ✓ " + fingerprint.strip()])
+
+    def test_lines_styled_by_the_command_pass_untouched(self) -> None:
+        for raw in ("\x1b[1;32mOK\x1b[0m уже оформлено", "ход 1\rход 2", "\x1eS\tраздел"):
+            self.assertEqual(self.line(raw), [raw])
+        # Строка хода выполнения стирает себя сама: следующая строка оформляется
+        # как обычная, знаки стирания остаются перед ней.
+        self.assertEqual(self.line("\r\x1b[Kexample.org добавлен в proxy-domain."),
+                         ["\r\x1b[K  ✓ example.org добавлен в proxy-domain."])
+        erased = self.line("\r\x1b[KИтог: добавлено 1.")
+        self.assertEqual(erased[0], "\r\x1b[K┌" + "─" * 97 + "┐")
+        self.assertEqual(self.line("\r\x1b[K"), ["\r\x1b[K"])
+
+    def test_commands_in_the_text_are_highlighted_in_a_terminal(self) -> None:
+        fancy = self.ns["KalimeraUi"](io.StringIO(), fancy=True, width=99)
+
+        def bold(text: str) -> list[str]:
+            shown = "\n".join(self.ns["decorate_line"](fancy, text))
+            return re.findall(r"\x1b\[1;37m(.*?)\x1b\[0m", shown)
+
+        self.assertEqual(bold("Проверьте связь с EXIT и FRONT (cascade-check) и выполните: sudo kalimera-secretctl seal"),
+                         ["cascade-check", "sudo kalimera-secretctl seal"])
+        warned = "\n".join(self.ns["decorate_line"](
+            fancy, "WARP не включён: список начнёт действовать после kalimera-deploy --resume --enable-exit-warp."))
+        self.assertIn("\x1b[1;37mkalimera-deploy --resume --enable-exit-warp\x1b[0m", warned)
+        self.assertIn("\x1b[33mWARP не включён", warned)
+        # Аргумент-домен выделяется целиком, точка в конце предложения - нет.
+        self.assertEqual(bold("example.ru не найден в proxy-domain: он в списке ru-domain. Удалить оттуда: "
+                              "ru-domain del example.ru."), ["proxy-domain", "ru-domain", "ru-domain del example.ru"])
+        self.assertEqual(bold("Вернуть их туда: entry-domain add online.sberbank.ru"),
+                         ["entry-domain add online.sberbank.ru"])
+        self.assertEqual(bold("Добавить всё равно: proxy-domain add example.org --force (сайт останется)"),
+                         ["proxy-domain add example.org --force"])
+        # Домен, который начинается с имени команды, командой не считается.
+        self.assertEqual(bold("kalimera.uk добавлен в proxy-domain."), ["proxy-domain"])
+        self.assertEqual(bold("maintenance.example.ru уже есть в ru-domain."), ["ru-domain"])
+        self.assertEqual(bold("Клиенты VLESS переходят сразу."), [])
+
+    def run_stream(self, feed, breaking: bool = False, keep_target: bool = True) -> tuple[bytes, bool]:
+        """Оформитель между двумя настоящими каналами; feed(запись, чтение экрана) пишет вывод команды.
+
+        Возвращает то, что дошло до экрана, и дописала ли «команда» свой вывод
+        до конца (не заблокировалась ли на записи).
+        """
+        import os  # noqa: PLC0415
+        import threading  # noqa: PLC0415
+
+        source_read, source_write = os.pipe()
+        target_read, target_write = os.pipe()
+        shown: list[bytes] = []
+        finished = threading.Event()
+        gone: list[bool] = []
+
+        def close_screen() -> None:
+            gone.append(True)
+            os.close(target_read)
+
+        def reader() -> None:
+            while True:
+                try:
+                    chunk = os.read(target_read, 65536)
+                except OSError:
+                    return
+                if not chunk:
+                    return
+                shown.append(chunk)
+
+        def writer() -> None:
+            try:
+                feed(source_write, lambda: b"".join(shown), close_screen)
+            finally:
+                os.close(source_write)
+                finished.set()
+
+        if keep_target:
+            screen = threading.Thread(target=reader, daemon=True)
+            screen.start()
+        command = threading.Thread(target=writer, daemon=True)
+        command.start()
+        stdin = types.SimpleNamespace(fileno=lambda: source_read)
+        stdout = types.SimpleNamespace(fileno=lambda: target_write, isatty=lambda: False)
+        broken = mock.Mock(side_effect=RuntimeError("сбой оформления"))
+        with mock.patch.object(self.ns["sys"], "stdin", stdin), mock.patch.object(self.ns["sys"], "stdout", stdout), \
+                mock.patch.dict(self.ns, {"decorate_line": broken} if breaking else {}), \
+                mock.patch.object(self.ns["signal"], "signal"):
+            code = self.ns["decorate"]()
+        self.assertEqual(code, 0)
+        done = finished.wait(timeout=10)
+        os.close(target_write)
+        os.close(source_read)
+        if keep_target:
+            screen.join(timeout=10)
+        if not gone:
+            os.close(target_read)
+        return b"".join(shown), done
+
+    def test_prompt_without_a_newline_reaches_the_screen_before_the_answer(self) -> None:
+        import os  # noqa: PLC0415
+
+        seen: dict = {}
+
+        def command(write: int, screen, _close) -> None:
+            os.write(write, "Будут удалены записи.\nПродолжить? [y/N]: ".encode("utf-8"))
+            deadline = time.time() + 5
+            while time.time() < deadline and "Продолжить? [y/N]: ".encode("utf-8") not in screen():
+                time.sleep(0.02)
+            seen["prompt"] = screen()
+            # Ответ человека завершил строку приглашения: дальше - обычные строки.
+            os.write(write, "Удалено записей: 2.\n".encode("utf-8"))
+
+        data, done = self.run_stream(command)
+        self.assertTrue(done)
+        self.assertTrue(seen["prompt"].decode("utf-8").endswith("Продолжить? [y/N]: "), seen["prompt"])
+        self.assertIn("  ✓ Удалено записей: 2.\n", data.decode("utf-8"))
+        self.assertEqual(self.ns["message_status"]("Удалено записей: 2."), "OK")
+
+    def test_progress_line_is_shown_raw_and_the_next_line_is_styled(self) -> None:
+        import os  # noqa: PLC0415
+
+        def command(write: int, screen, _close) -> None:
+            os.write(write, "\r\x1b[Kпроверено 1 из 3 · осталось ~12 с".encode("utf-8"))
+            deadline = time.time() + 5
+            while time.time() < deadline and "проверено 1 из 3".encode("utf-8") not in screen():
+                time.sleep(0.02)
+            os.write(write, "\r\x1b[K".encode("utf-8"))
+            time.sleep(0.3)
+            os.write(write, "Итог проверки: работает через SOAX 3.\n".encode("utf-8"))
+
+        data, done = self.run_stream(command)
+        text = data.decode("utf-8")
+        self.assertTrue(done)
+        self.assertIn("\r\x1b[Kпроверено 1 из 3 · осталось ~12 с", text)
+        self.assertIn("│ OK  итог проверки: работает через SOAX 3.", text)
+
+    def test_command_output_is_read_to_the_end_whatever_happens(self) -> None:
+        # Оформитель стоит в конвейере после команды, которая меняет сервер. При
+        # сбое оформления и при закрытом экране он дочитывает её вывод: иначе
+        # команда получила бы SIGPIPE или повисла на записи посреди изменения.
+        import os  # noqa: PLC0415
+
+        tail = ("строка добавлена\n" * 20000).encode("utf-8")  # больше буфера канала
+        self.assertGreater(len(tail), 300000)
+
+        def steady(write: int, _screen, _close) -> None:
+            os.write(write, "example.org добавлен в proxy-domain.\nИтог: добавлено 1.\n".encode("utf-8"))
+
+        data, done = self.run_stream(steady)
+        self.assertTrue(done)
+        self.assertIn("✓ example.org добавлен в proxy-domain.", data.decode("utf-8"))
+        self.assertIn("OK  итог: добавлено 1.", data.decode("utf-8"))
+        # Сбой оформления: строки доходят до экрана как есть, ни одна не потеряна.
+        data, done = self.run_stream(steady, breaking=True)
+        self.assertTrue(done)
+        self.assertEqual(data.decode("utf-8"), "example.org добавлен в proxy-domain.\nИтог: добавлено 1.\n")
+
+        def after_the_screen_is_gone(write: int, screen, close) -> None:
+            os.write(write, "первая строка добавлена\n".encode("utf-8"))
+            deadline = time.time() + 5
+            while time.time() < deadline and not screen():
+                time.sleep(0.02)
+            close()  # экран закрыт посреди вывода
+            view = memoryview(tail)
+            while view:
+                view = view[os.write(write, view[:65536]):]
+
+        _data, done = self.run_stream(after_the_screen_is_gone)
+        self.assertTrue(done, "команда не смогла дописать вывод: оформитель перестал читать")
+
+    def gateway_function(self) -> str:
+        gateway = GATEWAY.read_text(encoding="utf-8")
+        start = gateway.index("readonly decorate_actions=")
+        return gateway[start:gateway.index('case "$command_name" in', start)]
+
+    def run_gateway(self, body: str, terminal: bool, enabled: bool = True) -> tuple[int, str]:
+        """Функция decorated шлюза в настоящем bash: с терминалом (pty) или без него."""
+        import os  # noqa: PLC0415
+        import pty  # noqa: PLC0415
+        import select  # noqa: PLC0415
+        import tempfile  # noqa: PLC0415
+
+        bash = "/bin/bash"
+        if not os.access(bash, os.X_OK):
+            self.skipTest("нет bash")
+        function = self.gateway_function()
+        self.assertEqual(function.count("{{"), 1)
+        function = re.sub(r"\{\{.*?\}\}", "1" if enabled else "0", function)
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            program = directory / "kalimera-status.py"
+            program.write_text(render("entry"), encoding="utf-8")
+            wrapper = directory / "kalimera-status"
+            wrapper.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{program}" "$@"\n', encoding="utf-8")
+            wrapper.chmod(0o755)
+            command = directory / "command.sh"
+            command.write_text("#!/bin/bash\n" + body, encoding="utf-8")
+            command.chmod(0o755)
+            script = directory / "gateway.sh"
+            script.write_text("#!/bin/bash\nset -Eeuo pipefail\n"
+                              + function.replace("/usr/local/sbin/kalimera-status", str(wrapper))
+                              + f'decorated "{command}" one "two words"\n', encoding="utf-8")
+            environment = {key: value for key, value in os.environ.items()
+                           if key not in ("NO_COLOR", "KALIMERA_REPORT_STYLE", "COLUMNS")}
+            environment["TERM"] = "xterm-256color"
+            if not terminal:
+                result = subprocess.run([bash, str(script)], capture_output=True, text=True, timeout=60,
+                                        env=environment, check=False)
+                return result.returncode, result.stdout + result.stderr
+            master, slave = pty.openpty()
+            process = subprocess.Popen([bash, str(script)], stdin=slave, stdout=slave, stderr=slave, env=environment,
+                                       close_fds=True, start_new_session=True)
+            os.close(slave)
+            seen = b""
+            deadline = time.time() + 60
+            while time.time() < deadline:
+                ready, _, _ = select.select([master], [], [], 0.2)
+                if ready:
+                    try:
+                        chunk = os.read(master, 65536)
+                    except OSError:
+                        break
+                    if not chunk:
+                        break
+                    seen += chunk
+                elif process.poll() is not None:
+                    break
+            code = process.wait(timeout=30)
+            os.close(master)
+            return code, seen.decode("utf-8", errors="replace").replace("\r\n", "\n")
+
+    BODY = (
+        'echo "аргументы: $1|$2"\n'
+        'echo "example.org добавлен в proxy-domain."\n'
+        'echo "ВНИМАНИЕ: изменение применено, но не сохранено в зашифрованном пакете." >&2\n'
+        'echo "Проверьте: sudo kalimera-secretctl seal" >&2\n'
+        'echo "ход: ${KALIMERA_UI_PROGRESS:-нет}"\n'
+        'echo "Итог: добавлено 1, пропущено 0."\n'
+    )
+
+    def test_gateway_function_decorates_in_a_terminal_and_keeps_the_exit_code(self) -> None:
+        code, text = self.run_gateway(self.BODY + "exit 3\n", terminal=True)
+        shown = re.sub(r"\x1b\[[0-9;]*m", "", text)
+        lines = shown.splitlines()
+        self.assertEqual(code, 3)
+        # Строки обоих потоков идут в исходном порядке, каждая со своей отметкой.
+        self.assertEqual(lines[:5], [
+            "    аргументы: one|two words",
+            "  ● example.org добавлен в proxy-domain.",
+            "  ● ВНИМАНИЕ: изменение применено, но не сохранено в зашифрованном пакете.",
+            "    Проверьте: sudo kalimera-secretctl seal",
+            "    ход: 1",
+        ])
+        self.assertIn("\x1b[33mВНИМАНИЕ", text)
+        self.assertIn("\x1b[1;37msudo kalimera-secretctl seal\x1b[0m", text)
+        self.assertTrue(any(line.startswith("│ OK  итог: добавлено 1, пропущено 0.") for line in lines))
+        # Отметки ставятся по словам строки; исход называет код возврата.
+        self.assertEqual(lines[-1], "  ✗ команда завершилась с ошибкой: код 3")
+        code, text = self.run_gateway(self.BODY, terminal=True)
+        self.assertEqual(code, 0)
+        self.assertNotIn("завершилась с ошибкой", text)
+
+    def test_gateway_function_changes_nothing_without_a_terminal_or_when_switched_off(self) -> None:
+        plain_text = ("аргументы: one|two words\nexample.org добавлен в proxy-domain.\n"
+                      "ход: нет\nИтог: добавлено 1, пропущено 0.\n"
+                      "ВНИМАНИЕ: изменение применено, но не сохранено в зашифрованном пакете.\n"
+                      "Проверьте: sudo kalimera-secretctl seal\n")
+        code, text = self.run_gateway(self.BODY + "exit 3\n", terminal=False)
+        self.assertEqual((code, text), (3, plain_text))
+        # Выключатель terminal_decorate_actions: и в терминале команда печатает сама.
+        code, text = self.run_gateway(self.BODY + "exit 3\n", terminal=True, enabled=False)
+        self.assertEqual(code, 3)
+        self.assertEqual(sorted(text.splitlines()), sorted(plain_text.splitlines()))
+
+    def test_gateway_decorates_only_the_listed_actions(self) -> None:
+        gateway = GATEWAY.read_text(encoding="utf-8")
+        self.assertIn("readonly decorate_actions={{ '1' if (terminal_decorate_actions | default(true) | bool) "
+                      "else '0' }}", gateway)
+        function = self.gateway_function()
+        self.assertIn('[[ $decorate_actions -eq 1 && -t 1 && -t 2 && "${TERM:-dumb}" != dumb '
+                      "&& -x /usr/local/sbin/kalimera-status ]]", function)
+        self.assertIn('KALIMERA_UI_PROGRESS=1 "$@" 2>&1 | /usr/local/sbin/kalimera-status --decorate', function)
+        self.assertIn('code="${PIPESTATUS[0]}"', function)
+        # Прерывание с клавиатуры: шлюз завершается тем же сигналом, как при прямом запуске.
+        self.assertIn('kill -INT "$$"', function)
+        self.assertTrue(function.rstrip().endswith('exec "$@"\n}'))
+        block = gateway[gateway.index("        decorate=0"):gateway.index("    fail2ban-client)")]
+        arms = dict(re.findall(r"^            ([a-z0-9|-]+)\)\n\s+(.+)$", block, flags=re.M))
+        self.assertEqual(arms, {
+            "ru-domain|se-domain|entry-domain|proxy-domain|warp-bypass|proxy-address":
+                'case "${1:-}" in add|del|clear|sync) decorate=1 ;; esac ;;',
+            "ru-direct-ports": 'case "${1:-}" in add|del|clear|apply) decorate=1 ;; esac ;;',
+            "ru-proxy|awg-mobile|awg-old": 'case "${1:-}" in on|off) decorate=1 ;; esac ;;',
+            "self-heal": 'case "${1:-}" in on|off|run) decorate=1 ;; esac ;;',
+            "dot-switch|doh-switch|f2b-reset": "case \"${1:-}\" in ''|status) ;; *) decorate=1 ;; esac ;;",
+            "reality-dest-switch": "decorate=1 ;;",
+        })
+        # Формы и вправду есть у программ: ru-direct-ports применяет список словом apply.
+        ports = (ROOT / "roles/operations/templates/ru-direct-ports.sh.j2").read_text(encoding="utf-8")
+        self.assertIn("clear|apply|add|del) ;;", ports)
+        # Команды, которые показывают секреты, спрашивают пароль или сами
+        # оформляют отчёт, идут в общей ветке шлюза мимо оформителя.
+        generic = gateway[gateway.index("    kalimera-status|kalimera-test|"):gateway.index("        decorate=0")]
+        for name in ("vpn-user", "kalimera-secretctl", "ru-proxy-set", "awg-health", "server-audit", "cascade-check",
+                     "kalimera-test", "maintenance", "update-all", "kalimera-updates", "ssh-key-audit"):
+            self.assertIn(name, generic.splitlines()[0])
+            self.assertNotIn(name, " ".join(arms))
+        defaults = (ROOT / "roles/security/defaults/main.yml").read_text(encoding="utf-8")
+        self.assertIn("terminal_decorate_actions: true", defaults)
+        # Проверка через SOAX показывает ход и через оформитель.
+        refusals = (ROOT / "roles/sing_box/files/kalimera-proxy-refusals.py").read_text(encoding="utf-8")
+        self.assertIn('terminal = terminal or (stream is None and os.environ.get("KALIMERA_UI_PROGRESS") == "1")',
+                      refusals)
+
+
 class WiringTests(unittest.TestCase):
     def test_help_shows_the_catalogue_and_login_the_short_screen(self) -> None:
         self.assertEqual(HELP.read_text(encoding="utf-8").count("kalimera-status --commands"), 2)
         tools = SHELL_TOOLS.read_text(encoding="utf-8")
-        self.assertIn("alias kalimera='kalimera-status'", tools)
+        # kalimera в терминале открывает меню, иначе - прежний сводный экран.
+        self.assertNotIn("alias kalimera=", tools)
+        self.assertIn(
+            "function kalimera {\n"
+            "    if [[ $# -eq 0 && -t 0 && -t 1 && -x /usr/local/sbin/kalimera-menu ]]; then\n"
+            "        /usr/local/sbin/kalimera-menu\n"
+            "    else\n"
+            "        kalimera-status \"$@\"\n"
+            "    fi\n"
+            "}\n",
+            tools,
+        )
         self.assertIn("kalimera-admin-command kalimera-status --login", tools)
         self.assertIn("/usr/local/sbin/kalimera-status --login", tools)
         # Шлюз администратора пропускает kalimera-status с любыми аргументами.
@@ -1205,8 +1735,12 @@ class AuditRetryTests(unittest.TestCase):
 
     def test_healthy_server_runs_the_audit_once(self) -> None:
         server = Server("entry")
-        self.assertIn("✓ Полная проверка server-audit: все проверки пройдены", self.box(server))
-        self.assertEqual(len(server.audit_calls), 1)
+        # Короткий экран: проверки без замечаний названы одной строкой.
+        self.assertEqual(self.box(server), "┌" + "─" * 97 + "┐ OK ENTRY: все проверки пройдены · аудит, "
+                         "самовосстановление, обновления, перезагрузка └" + "─" * 97 + "┘ → меню: kalimera · "
+                         "подробно: kalimera-status")
+        self.assertIn("✓ Полная проверка     server-audit: все проверки пройдены", server.screen())
+        self.assertEqual(len(server.audit_calls), 2)
         self.assertEqual(server.audit_calls[0]["argv"], ["/usr/local/sbin/server-audit", "--quiet"])
 
     def test_transient_failure_that_clears_is_ok_with_a_note(self) -> None:
@@ -1216,6 +1750,8 @@ class AuditRetryTests(unittest.TestCase):
         self.assertIn("OK ENTRY: все проверки пройдены", box)
         self.assertIn(f"✓ Полная проверка server-audit: все проверки пройдены (кратковременный сбой при первой "
                       f"проверке: {DNSMASQ_LABEL})", box)
+        # Остальные проверки без замечаний стоят под ней одной строкой.
+        self.assertIn("✓ без замечаний: самовосстановление, обновления, перезагрузка", box)
         self.assertEqual(len(server.audit_calls), 2)
         self.assertEqual(server.clock, 1000 + 3 + 2 + 3, "повтор через 2 с")
 

@@ -152,6 +152,12 @@ class WizardCase(unittest.TestCase):
                 ),
                 mock.patch.object(deploy, "cleanup_deployment"),
                 mock.patch.object(deploy, "bootstrap_key", side_effect=bootstrap),
+                # Проверка адреса объёмом идёт по SSH на настоящий сервер; сама она
+                # проверена на настоящем sshd в tests/test_tunnel_management.py.
+                mock.patch.object(
+                    deploy, "ssh_volume_check",
+                    return_value=(deploy.ADDRESS_CHECK_BYTES, deploy.ADDRESS_CHECK_BYTES),
+                ),
                 mock.patch.object(deploy, "require_public_endpoint"),
                 mock.patch.object(
                     deploy,

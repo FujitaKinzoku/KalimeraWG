@@ -1,0 +1,67 @@
+---
+# Строки authorized_keys пользователя отчёта: ключи ENTRY, у каждого адрес ENTRY и
+# одна команда. Отчёт - kalimera-report; на FRONT - приём списка «напрямую с
+# телефона»; ещё два - команды, присланные ENTRY: просмотр и изменения. У ключей
+# команд - restrict: без терминала, пробросов и файла rc, включая запреты будущих
+# версий OpenSSH.
+#
+# Строки соединяются настоящим переводом строки, поэтому выражение стоит в
+# двойных кавычках YAML: там «\n» - знак перевода строки. В блочной строке (>-)
+# Ansible оставляет «\n» внутри выражения двумя знаками: строки склеивались в
+# одну, sshd принимал только первый ключ, а остальные читал как его комментарий.
+# Так с выпуска client-direct не действовал ключ передачи списка на FRONT:
+# список доходил только при deploy. Проверка ниже не даёт этому повториться.
+- name: Строки ключей ENTRY для пользователя отчёта
+  ansible.builtin.set_fact:
+    cascade_check_authorized_key_text: "{{
+      ([cascade_check_report_key_line]
+       + ([cascade_check_client_direct_key_line] if awg_node_role == 'front' else [])
+       + ([cascade_check_remote_view_key_line, cascade_check_remote_admin_key_line]
+          if (cascade_check_remote_keys_known | bool) else []))
+      | join('\n') }}"
+  vars:
+    # Откуда сервер принимает ключи ENTRY: его адрес и, на EXIT с запасным путём
+    # управления, его адрес внутри туннеля (cascade_check_tunnel_source_ipv4).
+    cascade_check_key_sources: >-
+      {{ ([security_cascade_report_source_ipv4 | string]
+          + ([cascade_check_tunnel_source_ipv4 | string]
+             if (cascade_check_tunnel_source_ipv4 | default('') | string | length > 0) else []))
+         | join(',') }}
+    cascade_check_key_restrictions: no-agent-forwarding,no-port-forwarding,no-X11-forwarding,no-pty
+    cascade_check_report_key_line: >-
+      from="{{ cascade_check_key_sources }}",command="sudo -n {{ cascade_check_report_path }} --tsv",{{ cascade_check_key_restrictions }}
+      {{ cascade_check_entry_public_key_file.content | b64decode | trim }}
+    cascade_check_client_direct_key_line: >-
+      from="{{ cascade_check_key_sources }}",command="sudo -n {{ cascade_check_client_direct_command }}",{{ cascade_check_key_restrictions }}
+      {{ cascade_check_client_direct_public_key_file.content | b64decode | trim
+         if awg_node_role == 'front' else '' }}
+    cascade_check_remote_view_key_line: >-
+      from="{{ cascade_check_key_sources }}",command="sudo -n {{ cascade_check_remote_path }} serve view",restrict
+      {{ cascade_check_remote_view_public_key_file.content | default('') | b64decode | trim }}
+    cascade_check_remote_admin_key_line: >-
+      from="{{ cascade_check_key_sources }}",command="sudo -n {{ cascade_check_remote_path }} serve admin",restrict
+      {{ cascade_check_remote_admin_public_key_file.content | default('') | b64decode | trim }}
+
+- name: Проверка - каждая строка authorized_keys несёт один ключ ENTRY
+  ansible.builtin.assert:
+    quiet: true
+    that:
+      - >-
+        (cascade_check_authorized_key_text.splitlines() | length)
+        == (1 + (1 if awg_node_role == 'front' else 0)
+              + (2 if (cascade_check_remote_keys_known | bool) else 0))
+      # Каждая строка начинается с адреса ENTRY и несёт ровно одну команду.
+      # Комментарий ключа не проверяется: он может быть любым.
+      - >-
+        (cascade_check_authorized_key_text.splitlines()
+         | select('match', '^from="[^"]+",command="sudo -n /[^"]+",')
+         | list | length)
+        == (cascade_check_authorized_key_text.splitlines() | length)
+      - >-
+        (cascade_check_authorized_key_text.splitlines()
+         | select('search', 'command=".*command="')
+         | list | length) == 0
+    fail_msg: >-
+      Строки ключей ENTRY для пользователя отчёта собраны неверно: в одной строке
+      authorized_keys оказалось несколько ключей либо строка начинается не с адреса
+      ENTRY и одной команды. sshd принял бы только первый ключ.

@@ -96,6 +96,9 @@ XRAY_DEFAULT_MAX_EACH_POST_BYTES = 1_000_000
 # (proxy/vless/encryption/common.go, CommonConn.Write).
 XRAY_BUFFER_BYTES = 8192
 VLESS_ENCRYPTION_RECORD_BYTES = 5 + XRAY_BUFFER_BYTES + 16
+# Пакет аплинка несёт две записи в четырёх заголовках.
+UPLINK_RECORDS_PER_PACKET = 2
+UPLINK_HEADERS_PER_PACKET = 4
 
 
 def load_defaults() -> dict:
@@ -327,21 +330,27 @@ class RenderedUplinkTests(unittest.TestCase):
         # пока в ней не больше scMaxEachPostBytes - 8192 байт
         # (splithttp/dialer.go: pipe.WithSizeLimit). При пакете меньше записи
         # хвост в 21 байт занимает отдельный запрос, и запись уходит тремя
-        # запросами вместо одного: на стенде с Xray 26.10.31 это 264 КБ/с
-        # против 770 КБ/с при той же частоте запросов.
+        # запросами вместо одного. Пакет вмещает целое число записей: на
+        # стенде с Xray 26.10.31 при той же частоте запросов 4096 байт дают
+        # 264 КБ/с, одна запись (8213) - 773 КБ/с, две (16426) - 1582 КБ/с.
         for disguise in (True, False):
             with self.subTest(disguise=disguise):
                 client = effective(client_settings(disguise=disguise)["xhttp"])
                 low, high = range_bounds(client["scMaxEachPostBytes"])
-                self.assertGreaterEqual(low, VLESS_ENCRYPTION_RECORD_BYTES)
-                self.assertGreaterEqual(low - XRAY_BUFFER_BYTES, 21)
-                # Больше записи пакет не нужен: каждый лишний байт - это
-                # заголовки запроса сверх проверенных через CDN.
-                self.assertEqual(high, VLESS_ENCRYPTION_RECORD_BYTES)
+                self.assertEqual(low, high)
+                records, rest = divmod(high, VLESS_ENCRYPTION_RECORD_BYTES)
+                # Лишние байты сверх целых записей ничего не вмещают: это только
+                # заголовки запроса сверх нужного.
+                self.assertEqual((records, rest), (UPLINK_RECORDS_PER_PACKET, 0))
+                # Очередь принимает кусок, пока в ней не больше limit байт:
+                # последний кусок последней записи обязан войти после всех
+                # предыдущих, то есть после (records - 1) записей и хвоста.
+                limit = high - XRAY_BUFFER_BYTES
+                self.assertEqual(limit, (records - 1) * VLESS_ENCRYPTION_RECORD_BYTES + 21)
 
-    def test_largest_packet_always_takes_exactly_two_headers(self) -> None:
-        # Число заголовков не должно зависеть от случайной длины куска:
-        # третий короткий заголовок менял бы форму запроса от пакета к пакету.
+    def test_largest_packet_always_takes_the_same_number_of_headers(self) -> None:
+        # Число заголовков не должно зависеть от случайной длины куска: лишний
+        # короткий заголовок менял бы форму запроса от пакета к пакету.
         for disguise in (True, False):
             with self.subTest(disguise=disguise):
                 client = effective(client_settings(disguise=disguise)["xhttp"])
@@ -351,13 +360,13 @@ class RenderedUplinkTests(unittest.TestCase):
                 key = client["uplinkDataKey"]
                 payload = os.urandom(max_bytes)
                 for chunk in (chunk_low, chunk_high):
-                    self.assertEqual(len(xray_header_chunks(payload, chunk, key)), 2)
-                    self.assertEqual(math.ceil(encoded / chunk), 2)
+                    self.assertEqual(len(xray_header_chunks(payload, chunk, key)), UPLINK_HEADERS_PER_PACKET)
+                    self.assertEqual(math.ceil(encoded / chunk), UPLINK_HEADERS_PER_PACKET)
                 # Проба awg-health несёт на PROBE_EXTRA_BYTES больше и режет
-                # нагрузку наибольшим куском: те же два заголовка, поэтому её
+                # нагрузку наибольшим куском: столько же заголовков, поэтому её
                 # проход через CDN означает проход настоящего пакета.
                 probe = os.urandom(max_bytes + PROBE_EXTRA_BYTES)
-                self.assertEqual(len(xray_header_chunks(probe, chunk_high, key)), 2)
+                self.assertEqual(len(xray_header_chunks(probe, chunk_high, key)), UPLINK_HEADERS_PER_PACKET)
 
     def test_server_reorder_queue_covers_small_get_uplink(self) -> None:
         # Мелкие GET аплинка идут до ~100 в секунду по нескольким соединениям
@@ -380,14 +389,91 @@ class RenderedUplinkTests(unittest.TestCase):
                     self.assertEqual(extra["sessionIDTable"], "hex")
                     self.assertEqual(extra["sessionIDLength"], "32")
 
-    def test_nginx_header_buffers_are_not_narrowed(self) -> None:
-        nginx = NGINX_TEMPLATE.read_text(encoding="utf-8")
-        # Размер пакета рассчитан на штатные large_client_header_buffers
-        # 4 8k; переопределение допустимо только в сторону увеличения.
-        for size in re.findall(
-            r"^\s*large_client_header_buffers\s+\d+\s+(\d+)k\s*;", nginx, re.M
+    def test_nginx_header_buffers_hold_the_packet_with_a_margin(self) -> None:
+        # Поле аплинка занимает буфер nginx целиком (два по ~5,6 КБ в 8 КБ не
+        # входят). Четыре поля заняли бы все четыре встроенных буфера: сам
+        # запрос клиента в них помещается, но на nginx 1.24 тот же запрос по
+        # HTTP/1.1 с 3 КБ добавочных заголовков (их дописывает CDN) получал
+        # 400. Буферов - не меньше числа полей плюс два.
+        values = context()
+        nginx = render(NGINX_TEMPLATE, dict(
+            values, front_cert_present=True, front_origin_domain="origin.example.invalid",
+            front_origin_cert_path="/c", front_origin_key_path="/k", front_xhttp_listen_port=8080,
+        ))
+        found = re.findall(r"^\s*large_client_header_buffers\s+(\d+)\s+(\d+)k\s*;", nginx, re.M)
+        self.assertEqual(len(found), 1, "одна директива, в блоке server 443")
+        count, size = (int(item) for item in found[0])
+        self.assertEqual(f"{count} {size}k", values["front_nginx_large_client_header_buffers"])
+        self.assertGreaterEqual(size, 8)
+        self.assertGreaterEqual(count, UPLINK_HEADERS_PER_PACKET + 2)
+        # Директива стоит в блоке server с TLS, а не в location: там nginx её не принимает.
+        server = nginx[nginx.index("listen 443 ssl http2;"):]
+        self.assertLess(server.index("large_client_header_buffers"), server.index("location "))
+        # Роль не даёт задать меньше.
+        tasks = (FRONT / "tasks" / "main.yml").read_text(encoding="utf-8")
+        self.assertIn("front_nginx_large_client_header_buffers is match('^[0-9]+ [0-9]+k$')", tasks)
+        self.assertIn("(front_nginx_large_client_header_buffers.split(' ')[1][:-1] | int) >= 8", tasks)
+
+    def test_client_headers_match_the_tls_fingerprint(self) -> None:
+        # Отпечаток TLS профиля - Firefox. Без явного User-Agent Xray-core сам
+        # добавляет заголовки Chrome (Chrome/NNN и клиентские подсказки
+        # sec-ch-ua): CDN видел рукопожатие Firefox с заголовками Chrome.
+        manager = MANAGER_TEMPLATE.read_text(encoding="utf-8")
+        self.assertIn('"fingerprint": "firefox"', manager)
+        for mode, disguise in itertools.product(MODES, (True, False)):
+            with self.subTest(mode=mode, disguise=disguise):
+                headers = effective(client_settings(mode, disguise)["xhttp"])["headers"]
+                self.assertRegex(
+                    headers["User-Agent"],
+                    r"^Mozilla/5\.0 \(Windows NT 10\.0; Win64; x64; rv:(\d+)\.0\) Gecko/20100101 Firefox/\1\.0$",
+                )
+                # Того, что шлёт только Chrome, в запросе нет.
+                self.assertFalse([name for name in headers if name.lower().startswith("sec-ch-")])
+                self.assertEqual(
+                    (headers["Sec-Fetch-Mode"], headers["Sec-Fetch-Dest"], headers["Sec-Fetch-Site"]),
+                    ("cors", "empty", "same-origin"),
+                )
+                # Accept-Encoding ставит HTTP/2-транспорт Go: только объявленное
+                # им сжатие он умеет распаковать.
+                self.assertNotIn("Accept-Encoding", headers)
+                for name, value in headers.items():
+                    self.assertRegex(name, HEADER_NAME_RE)
+                    self.assertNotRegex(str(value), r"[\r\n]")
+        # Пустой словарь возвращает прежнее поведение: поля headers в профиле нет.
+        plain = client_settings(front_xhttp_client_headers={})["xhttp"]
+        self.assertNotIn("headers", plain)
+        self.assertNotIn("headers", plain["extra"])
+
+    def test_vless_encryption_appearance_is_random_on_both_sides(self) -> None:
+        # В виде native каждая запись начинается с заголовка записи TLS, и CDN,
+        # завершающий TLS, видит в заголовках аплинка одну и ту же строку в
+        # одном и том же месте (замер 10.12.2026: `FwMDIB` в 91% запросов).
+        self.assertEqual(load_defaults()["front_vless_encryption_appearance"], "random")
+        replace = (
+            "regex_replace('^(mlkem768x25519plus)[.](native|xorpub|random)[.]',\n"
+            "                         '\\1.' ~ front_vless_encryption_appearance ~ '.')"
+        )
+        for name in ("main.yml", "client-export-update.yml"):
+            tasks = (FRONT / "tasks" / name).read_text(encoding="utf-8")
+            # Вид подставляется в обе строки пары: сервер и клиент обязаны совпадать.
+            self.assertEqual(tasks.count(replace), 2, name)
+        self.assertIn("front_vless_encryption_appearance in ['native', 'xorpub', 'random']",
+                      (FRONT / "tasks" / "main.yml").read_text(encoding="utf-8"))
+        # То же выражение на настоящих строках xray.
+        pattern = re.compile(r"^(mlkem768x25519plus)[.](native|xorpub|random)[.]")
+        for raw, expected in (
+            ("mlkem768x25519plus.native.600s.KEY", "mlkem768x25519plus.random.600s.KEY"),
+            ("mlkem768x25519plus.native.0rtt.KEY.native.", "mlkem768x25519plus.random.0rtt.KEY.native."),
+            ("mlkem768x25519plus.random.0rtt.KEY", "mlkem768x25519plus.random.0rtt.KEY"),
         ):
-            self.assertGreaterEqual(int(size), 8)
+            self.assertEqual(pattern.sub(r"\1.random.", raw), expected)
+        health = HEALTH_TEMPLATE.read_text(encoding="utf-8")
+        for suffix in ("600s", "0rtt"):
+            self.assertIn(
+                "startswith(\"mlkem768x25519plus.{{ front_vless_encryption_appearance | default('random') }}."
+                f"{suffix}.\")",
+                health,
+            )
 
     def test_probe_margin_is_accepted_by_the_server(self) -> None:
         # Проба несёт на PROBE_EXTRA_BYTES больше наибольшего пакета клиента;
@@ -452,7 +538,28 @@ class ManagerExportGuardTests(unittest.TestCase):
         xhttp = exported["outbounds"][0]["streamSettings"]["xhttpSettings"]
         self.assertEqual(xhttp["host"], "edge.example.invalid")
         self.assertEqual(effective(xhttp)["uplinkDataPlacement"], "header")
-        self.assertEqual(exported["remarks"], "Kalimera-FRONT-disguiseV3")
+        # Перед именем - флаг front_vless_profile_flag (FM): значок сервера в Happ.
+        self.assertEqual(exported["remarks"], "\U0001F1EB\U0001F1F2 Kalimera-FRONT-MAIN")
+
+    def test_exported_profile_names_the_site_page_in_referer(self) -> None:
+        # Запрос fetch() своей же страницы несёт её адрес: главная страница
+        # домена профиля. При наличии extra Xray-core берёт заголовки из него.
+        for mode, domain in (("cdn", "edge.example.invalid"), ("direct", "origin.example.invalid")):
+            with self.subTest(mode=mode):
+                settings = client_settings()
+                exported = self.client_config(self.record(mode), settings)
+                xhttp = exported["outbounds"][0]["streamSettings"]["xhttpSettings"]
+                for level in (xhttp, xhttp["extra"]):
+                    self.assertEqual(level["headers"]["Referer"], f"https://{domain}/")
+                    self.assertIn("Firefox/", level["headers"]["User-Agent"])
+                # Настройки, общие для всех профилей, экспорт не меняет.
+                self.assertNotIn("Referer", settings["xhttp"]["headers"])
+                self.assertNotIn("Referer", settings["xhttp"]["extra"]["headers"])
+        # Без заголовков в настройках экспорт их не выдумывает.
+        plain = self.client_config(self.record("cdn"), client_settings(front_xhttp_client_headers={}))
+        xhttp = plain["outbounds"][0]["streamSettings"]["xhttpSettings"]
+        self.assertNotIn("headers", xhttp)
+        self.assertNotIn("headers", xhttp["extra"])
 
     def test_stale_get_body_settings_cannot_be_exported_for_cdn(self) -> None:
         stale = client_settings()
@@ -620,18 +727,20 @@ class HealthProbeTests(unittest.TestCase):
         self.assertRegex(cookie, rf"(^|; )mc_token=X{{{padding_high}}}(;|$)")
 
         headers = dict(header.split(": ", 1) for header in curl_config_values(valid, "header"))
-        # Те же заголовки браузера, что Xray-core добавляет к каждому пакету.
-        self.assertLessEqual(XRAY_FETCH_HEADERS, set(headers))
-        version = re.fullmatch(
-            r"Mozilla/5\.0 \(Windows NT 10\.0; Win64; x64\) AppleWebKit/537\.36 "
-            r"\(KHTML, like Gecko\) Chrome/(\d+)\.0\.0\.0 Safari/537\.36",
-            headers["User-Agent"],
-        ).group(1)
-        # common/utils/browser.go, ChromeVersion без случайного сдвига.
-        today = int(time.time()) // 86400
-        self.assertEqual(int(version), 144 + (today - 20466 - 35) // 35)
-        self.assertIn(f'"Chromium";v="{version}"', headers["Sec-CH-UA"])
-        self.assertEqual(headers["Sec-CH-UA-Platform"], '"Windows"')
+        # Те же заголовки браузера, что задаёт профиль (front_xhttp_client_headers),
+        # Referer на главную страницу домена и Accept-Encoding транспорта Go:
+        # с явным User-Agent Xray-core своих заголовков Chrome не добавляет.
+        self.assertTrue(active["headers"])
+        for name, value in active["headers"].items():
+            self.assertEqual(headers[name], value)
+        self.assertEqual(headers["Referer"], "https://edge.example.invalid/")
+        self.assertEqual(headers["Accept-Encoding"], "gzip")
+        self.assertIn("Firefox/", headers["User-Agent"])
+        self.assertFalse([name for name in headers if name.lower().startswith("sec-ch-")])
+        self.assertEqual(
+            {name for name in headers if not name.startswith("X-Client-State-")},
+            set(active["headers"]) | {"Referer", "Accept-Encoding"},
+        )
 
         uplink = {name: value for name, value in headers.items() if name.startswith("X-Client-State-")}
         _, max_bytes = range_bounds(active["scMaxEachPostBytes"])
@@ -650,6 +759,33 @@ class HealthProbeTests(unittest.TestCase):
         # убирает его, и Xray отвечает 200 вместо 400.
         self.assertTrue(broken_joined.endswith("."))
         self.assertRegex(broken_joined[:-1], r"^[A-Za-z0-9_-]+$")
+
+    def test_probe_without_profile_headers_keeps_the_chrome_set_of_xray(self) -> None:
+        # Настройки без заголовков (front_xhttp_client_headers: {} или файл от
+        # прежней роли): клиент Xray-core добавляет свои заголовки Chrome, и
+        # проба несёт их же.
+        status, configs = self.run_probe(client_settings(front_xhttp_client_headers={}))
+        self.assertEqual(status, 0)
+        headers = dict(header.split(": ", 1) for header in curl_config_values(configs[0], "header"))
+        self.assertLessEqual(XRAY_FETCH_HEADERS, set(headers))
+        self.assertNotIn("Referer", headers)
+        version = re.fullmatch(
+            r"Mozilla/5\.0 \(Windows NT 10\.0; Win64; x64\) AppleWebKit/537\.36 "
+            r"\(KHTML, like Gecko\) Chrome/(\d+)\.0\.0\.0 Safari/537\.36",
+            headers["User-Agent"],
+        ).group(1)
+        # common/utils/browser.go, ChromeVersion без случайного сдвига.
+        today = int(time.time()) // 86400
+        self.assertEqual(int(version), 144 + (today - 20466 - 35) // 35)
+        self.assertIn(f'"Chromium";v="{version}"', headers["Sec-CH-UA"])
+        self.assertEqual(headers["Sec-CH-UA-Platform"], '"Windows"')
+
+    def test_probe_keeps_a_referer_set_in_the_profile(self) -> None:
+        custom = dict(load_defaults()["front_xhttp_client_headers"], Referer="https://edge.example.invalid/tours/")
+        status, configs = self.run_probe(client_settings(front_xhttp_client_headers=custom))
+        self.assertEqual(status, 0)
+        referers = [item for item in curl_config_values(configs[0], "header") if item.lower().startswith("referer:")]
+        self.assertEqual(referers, ["Referer: https://edge.example.invalid/tours/"])
 
     def test_probe_goes_to_the_given_domain(self) -> None:
         # Пока замена FRONT не подтверждена, health передаёт origin-домен.

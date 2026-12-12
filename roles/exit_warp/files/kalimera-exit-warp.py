@@ -143,7 +143,15 @@ class KalimeraUi:
                 )
         self.fancy = bool(fancy)
         if width is None:
-            width = _ui_shutil.get_terminal_size((100, 24)).columns - 1
+            # Ширина - у того потока, куда идёт вывод: при stdout в файл или
+            # конвейер пояснения в stderr иначе получали бы ширину по умолчанию.
+            columns = 0
+            if not _ui_os.environ.get("COLUMNS", "").isdigit():
+                try:
+                    columns = _ui_os.get_terminal_size(self.stream.fileno()).columns
+                except (AttributeError, OSError, ValueError):
+                    columns = 0
+            width = (columns or _ui_shutil.get_terminal_size((100, 24)).columns) - 1
         self.width = max(48, min(100, int(width)))
 
     def paint(self, text, tone):
@@ -260,6 +268,32 @@ class KalimeraUi:
 
     def hint(self, text):
         return ["  " + self.paint("→ " + str(text), "muted")]
+
+    def note(self, status, text):
+        """Одна мысль с отметкой состояния: итог действия, предупреждение, пояснение."""
+        sign = self.mark(status) or " "
+        tone = status if status in ("WARN", "FAIL", "REBOOT", "OFF") else ""
+        chunks = []
+        # Перевод строки в сообщении сохраняется: отметка стоит у первой строки.
+        for part in str(text).split("\n"):
+            chunks += _ui_textwrap.wrap(part, width=max(16, self.width - 4), break_on_hyphens=False) or [""]
+        lines = []
+        for index, chunk in enumerate(chunks):
+            lead = sign if index == 0 else " "
+            lines.append("  " + lead + " " + (self.paint(chunk, tone) if tone else chunk))
+        return lines
+
+    def steps(self, items):
+        """Что делать дальше, по порядку: номер и действие."""
+        lines = []
+        for number, item in enumerate(items, 1):
+            label = str(number) + "."
+            width = max(16, self.width - 3 - len(label))
+            chunks = _ui_textwrap.wrap(str(item), width=width, break_on_hyphens=False) or [""]
+            for index, chunk in enumerate(chunks):
+                lead = self.paint(label, "title") if index == 0 else " " * len(label)
+                lines.append("  " + lead + " " + chunk)
+        return lines
 
     def out(self, lines):
         for line in lines:
@@ -450,10 +484,45 @@ class Config:
         self.masque_port = int(masque.get("port", 443))
         # Как редко сторож пробует WireGuard, когда не отвечают оба протокола.
         self.masque_retry_wireguard = int(masque.get("retry_wireguard_seconds", 21600))
+        # Возврат с исправного MASQUE на WireGuard. MASQUE - запасной протокол:
+        # его туннель держит программа, а не ядро, и он заметно медленнее. Пока
+        # трафик идёт через MASQUE, сторож проверяет WireGuard на отдельном
+        # служебном интерфейсе, не трогая трафик: через return_after_seconds
+        # после перехода, раз в return_probe_interval_seconds. Когда WireGuard
+        # return_hold_seconds подряд отвечает без задержек, трафик возвращается
+        # на него: в затишье (трафик через туннель не больше return_quiet_kbps)
+        # либо через return_wait_seconds ожидания затишья. Неудачная проверка
+        # и скорый новый уход с WireGuard откладывают следующую: вдвое дольше,
+        # до return_backoff_max_seconds.
+        self.masque_return_enabled = bool(masque.get("return_enabled", True))
+        self.masque_return_after = int(masque.get("return_after_seconds", 1800))
+        self.masque_return_hold = int(masque.get("return_hold_seconds", 900))
+        self.masque_return_interval = int(masque.get("return_probe_interval_seconds", 30))
+        self.masque_return_backoff_max = int(masque.get("return_backoff_max_seconds", 21600))
+        self.masque_return_quiet_kbps = int(masque.get("return_quiet_kbps", 1000))
+        self.masque_return_wait = int(masque.get("return_wait_seconds", 3600))
+        self.masque_return_interface = str(masque.get("return_interface", f"{self.interface[:12]}-wg"))
+        self.masque_return_table = int(masque.get("return_table", self.table + 1))
+        # Постоянный UDP-порт служебного интерфейса: server-audit знает и его.
+        self.masque_return_listen_port = int(masque.get("return_listen_port", self.listen_port + 1))
         if not re.fullmatch(r"[A-Za-z0-9@_.-]{1,200}\.service", self.masque_unit):
             raise ValueError("имя службы MASQUE задано неверно")
         if self.masque_retry_wireguard < 1 or not 1 <= self.masque_port <= 65535:
             raise ValueError("сроки и порт MASQUE должны быть положительными")
+        if (
+            self.masque_return_after < 1 or self.masque_return_hold < 1 or self.masque_return_interval < 1
+            or self.masque_return_backoff_max < self.masque_return_after
+            or self.masque_return_quiet_kbps < 0 or self.masque_return_wait < 0
+        ):
+            raise ValueError("сроки возврата с MASQUE на WireGuard заданы неверно")
+        if (
+            not re.fullmatch(r"[a-z][a-z0-9_-]{0,14}", self.masque_return_interface)
+            or self.masque_return_interface in (self.interface, self.transit_interface)
+            or self.masque_return_table == self.table or not 1 <= self.masque_return_table <= 2147483647
+            or not 1 <= self.masque_return_listen_port <= 65535
+            or self.masque_return_listen_port == int(document["listen_port"])
+        ):
+            raise ValueError("служебный интерфейс, таблица или порт проверки WireGuard заданы неверно")
         if not re.fullmatch(r"[a-z][a-z0-9_-]{0,14}", self.interface):
             raise ValueError("имя интерфейса WARP задано неверно")
         if not self.targets or not 1 <= self.quorum <= len(self.targets):
@@ -557,6 +626,11 @@ class Config:
         """Правило соединений по списку warp-bypass: перед правилами отметок."""
         return self.rule_priority - 3
 
+    @property
+    def return_priority(self) -> int:
+        """Правило проверок через служебный интерфейс WireGuard: сразу за четырьмя основными."""
+        return self.rule_priority + 4
+
 
 def load_config(path: Path = CONFIG_PATH) -> Config:
     return Config(json.loads(path.read_text(encoding="utf-8")))
@@ -589,6 +663,55 @@ def empty_backoff() -> dict:
     # answered - отложенный протокол отвечал, только с перебоями: молчащий
     # протокол его не держит (trial_due).
     return {name: {"until": 0, "len": 0, "answered": False} for name in TRANSPORTS}
+
+
+def empty_return() -> dict:
+    """Возврат с MASQUE на WireGuard (follow_return).
+
+    phase: '' - проверка не идёт, probing - WireGuard проверяется на служебном
+    интерфейсе, ready - он отвечает без задержек нужный срок, сторож ждёт
+    затишья. until и len - отсрочка следующей проверки и её нынешняя длина.
+    """
+    return {
+        "phase": "", "until": 0, "len": 0, "step": 0,
+        "started": None, "probed_at": None, "clean_since": None, "ready_at": None,
+        # Сервер Cloudflare, к которому подключён служебный интерфейс.
+        "target": "",
+        # Когда трафик в последний раз возвращён на WireGuard и сообщено ли об этом.
+        "returned_at": None, "announce": False,
+        # Чем кончилась прошлая проверка: строка для exit-warp status.
+        "note": "",
+        # Счётчик байт туннеля MASQUE на прошлой проверке, скорость трафика
+        # через него и сколько проверок подряд она не выше порога затишья.
+        "bytes": None, "bytes_at": None, "kbps": None, "quiet": 0,
+    }
+
+
+def clean_return(value, cfg: Config, now: int) -> dict:
+    """То же из сохранённого состояния: неверные значения заменяются безопасными."""
+    result = empty_return()
+    if not isinstance(value, dict):
+        return result
+    phase = value.get("phase")
+    result["phase"] = phase if phase in ("probing", "ready") else ""
+    result["until"] = int(max(0.0, min(float(now + cfg.masque_return_backoff_max), number(value.get("until")))))
+    result["len"] = int(max(0.0, min(float(cfg.masque_return_backoff_max), number(value.get("len")))))
+    result["step"] = int(max(0.0, min(1000.0, number(value.get("step")))))
+    for key in ("started", "probed_at", "clean_since", "ready_at", "returned_at", "bytes_at"):
+        result[key] = stamp(value.get(key), now)
+    result["announce"] = value.get("announce") is True
+    result["note"] = str(value.get("note") or "")[:300]
+    target = str(value.get("target") or "")
+    result["target"] = target if re.fullmatch(r"[0-9.]{7,15}:[0-9]{1,5}", target) else ""
+    counted = value.get("bytes")
+    result["bytes"] = counted if isinstance(counted, int) and not isinstance(counted, bool) and counted >= 0 else None
+    rate = value.get("kbps")
+    if isinstance(rate, (int, float)) and not isinstance(rate, bool) and rate >= 0:
+        result["kbps"] = round(float(rate), 1)
+    result["quiet"] = int(max(0.0, min(1000.0, number(value.get("quiet")))))
+    if result["phase"] and result["started"] is None:
+        result["phase"] = ""
+    return result
 
 
 def empty_state(cfg: Config, now: int) -> dict:
@@ -690,6 +813,7 @@ def empty_state(cfg: Config, now: int) -> dict:
         "episode": remembered.get("episode"),
         "notices_day": remembered.get("notices_day", {"day": "", "count": 0, "dropped": 0}),
         "transport_line": remembered.get("transport_line", {name: 0 for name in TRANSPORTS}),
+        "wg_return": empty_return(),
     }
 
 
@@ -960,6 +1084,7 @@ def clamp_v2(cfg: Config, state: dict, saved: dict, now: int) -> None:
     line = saved.get("transport_line")
     if isinstance(line, dict):
         state["transport_line"] = {name: int(max(0.0, number(line.get(name)))) for name in TRANSPORTS}
+    state["wg_return"] = clean_return(saved.get("wg_return"), cfg, now)
 
 
 def read_state(cfg: Config, now: int) -> dict:
@@ -972,7 +1097,7 @@ def read_state(cfg: Config, now: int) -> dict:
         return state
     for key, default in list(state.items()):
         if key in ("quality", "penalty", "departures", "lulls", "redial", "samples", "sticky", "backoff",
-                   "episode", "notices_day", "transport_line", "exceptions"):
+                   "episode", "notices_day", "transport_line", "exceptions", "wg_return"):
             continue
         value = saved.get(key, default)
         if default is None:
@@ -1198,12 +1323,16 @@ def read_sysfs(interface: str, name: str) -> str | None:
         return None
 
 
-def interface_kind(cfg: Config) -> str:
-    """Чей это интерфейс: wireguard, tun (его создаёт usque), other или '' - его нет."""
-    described = read_sysfs(cfg.interface, "uevent")
+def interface_kind(cfg: Config, interface: str | None = None) -> str:
+    """Чей это интерфейс: wireguard, tun (его создаёт usque), other или '' - его нет.
+
+    Без имени - интерфейс туннеля WARP; с именем - служебный интерфейс проверки.
+    """
+    name = interface or cfg.interface
+    described = read_sysfs(name, "uevent")
     if described is None:
         return ""
-    if read_sysfs(cfg.interface, "tun_flags") is not None:
+    if read_sysfs(name, "tun_flags") is not None:
         return "tun"
     return "wireguard" if "DEVTYPE=wireguard" in described.split() else "other"
 
@@ -1322,10 +1451,18 @@ def configure_tunnel(cfg: Config, profile: dict, state: dict) -> str:
         endpoint["index"] = candidates.index(known) if known in candidates else 0
         endpoint["chosen"] = True
     target = candidates[int(endpoint["index"]) % len(candidates)]
+    return apply_wireguard_config(cfg, profile, cfg.interface, target, cfg.listen_port)
+
+
+def apply_wireguard_config(cfg: Config, profile: dict, interface: str, target: str, listen_port: int) -> str:
+    """Передать интерфейсу WireGuard ключи, свой UDP-порт, узел Cloudflare и сервер target.
+
+    Так настраиваются и туннель с трафиком, и служебный интерфейс проверки.
+    """
     text = (
         "[Interface]\n"
         f"PrivateKey = {profile['private_key']}\n"
-        f"ListenPort = {cfg.listen_port}\n"
+        f"ListenPort = {listen_port}\n"
         "[Peer]\n"
         f"PublicKey = {profile['public_key']}\n"
         "AllowedIPs = 0.0.0.0/0\n"
@@ -1333,7 +1470,7 @@ def configure_tunnel(cfg: Config, profile: dict, state: dict) -> str:
         f"PersistentKeepalive = {cfg.keepalive}\n"
     )
     cfg.state_dir.mkdir(mode=0o755, parents=True, exist_ok=True)
-    path = cfg.state_dir / "wg.conf"
+    path = cfg.state_dir / ("wg.conf" if interface == cfg.interface else "wg-return.conf")
     try:
         # Файл с закрытым ключом создаётся сразу с правами 0600 и живёт, пока
         # его читает wg.
@@ -1341,7 +1478,7 @@ def configure_tunnel(cfg: Config, profile: dict, state: dict) -> str:
         with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
             handle.write(text)
         os.chmod(path, 0o600)
-        result = run(["wg", "setconf", cfg.interface, str(path)])
+        result = run(["wg", "setconf", interface, str(path)])
     except OSError as error:
         return f"настройки туннеля WARP не записаны: {error}"
     finally:
@@ -1569,6 +1706,7 @@ def tear_down(cfg: Config) -> None:
     remove_sticky_firewall(cfg)
     remove_bypass_chain(cfg)
     run(["ip", "-4", "route", "flush", "table", str(cfg.table)])
+    remove_return_tunnel(cfg)
     # Интерфейс MASQUE исчезает вместе со своей службой.
     stop_masque(cfg)
     if interface_exists(cfg):
@@ -1948,9 +2086,9 @@ def ensure_exceptions(cfg: Config, state: dict) -> None:
 # --- Проверки ---
 
 
-def handshake_age(cfg: Config, now: int) -> int | None:
+def handshake_age(cfg: Config, now: int, interface: str | None = None) -> int | None:
     """Сколько секунд назад туннель обменялся ключами с Cloudflare; None - ни разу."""
-    result = run(["wg", "show", cfg.interface, "latest-handshakes"])
+    result = run(["wg", "show", interface or cfg.interface, "latest-handshakes"])
     if result.returncode != 0:
         return None
     stamps = [
@@ -2070,10 +2208,10 @@ def trace_value(text: str | None) -> str:
     return ""
 
 
-def read_trace(cfg: Config) -> str:
+def read_trace(cfg: Config, interface: str | None = None) -> str:
     """Что проверочная страница Cloudflare говорит о запросе через туннель."""
     for host in cfg.trace_hosts:
-        value = trace_value(fetch_trace(cfg.interface, host, cfg.trace_timeout))
+        value = trace_value(fetch_trace(interface or cfg.interface, host, cfg.trace_timeout))
         if value:
             return value
     return ""
@@ -2088,11 +2226,12 @@ def count_answers(cfg: Config, interface: str | None) -> int:
     return sum(1 for answer in answers if answer)
 
 
-def probe_tunnel(cfg: Config) -> list[float | None]:
+def probe_tunnel(cfg: Config, interface: str | None = None) -> list[float | None]:
     """Время TLS-рукопожатия с каждым проверочным адресом через туннель; None - нет ответа."""
+    name = interface or cfg.interface
     with ThreadPoolExecutor(max_workers=len(cfg.targets)) as pool:
         return list(
-            pool.map(lambda target: tls_probe(cfg.interface, target[0], target[1], cfg.probe_timeout), cfg.targets)
+            pool.map(lambda target: tls_probe(name, target[0], target[1], cfg.probe_timeout), cfg.targets)
         )
 
 
@@ -2982,6 +3121,12 @@ def trial_due(cfg: Config, state: dict, transport: str, now: int) -> bool:
     """
     if state["mode"] != "direct" or transport_pin(cfg) or not masque_available(cfg):
         return False
+    if transport == "wireguard" and state["wg_return"].get("announce") and (
+        int(state["fail"]) > 0 or state["problem"]
+    ):
+        # Сторож сам вернул трафик с исправного MASQUE, а WireGuard его так и не
+        # взял: назад на MASQUE сразу, без срока на прямом выходе и отсрочки.
+        return True
     since = state["attempt_since"] if state["attempt_since"] is not None else now
     wait = cfg.transport_trial_soon_seconds if state["switch_soon"] else cfg.transport_trial_seconds
     # Нынешняя проверка тоже с задержкой: пока протокол снова работает, накопленный
@@ -3037,6 +3182,7 @@ def start_trial(cfg: Config, state: dict, transport: str, now: int) -> None:
         state["masque_reason"] = "slow" if answered else "silent"
         # Следующий круг WireGuard считается с начала и идёт в обычном темпе.
         state["endpoint"].update({"steps": 0, "stale_ticks": 0})
+        note_wireguard_left(cfg, state, now)
     if state["warp_flows"]:
         # Туннель сменится: соединения через прежний пропадут вместе с ним.
         cut_connections(cfg, state, "warp")
@@ -3128,6 +3274,337 @@ def update_episode(cfg: Config, state: dict, transport: str, checks: dict, step:
         queue_notice(cfg, state, episode_reminder_message(cfg, state, episode, now), now)
 
 
+# --- Возврат с MASQUE на WireGuard ---
+
+# Сколько проверок подряд трафик через туннель не выше порога, чтобы это было затишьем.
+RETURN_QUIET_TICKS = 3
+
+
+def return_rules(cfg: Config) -> list[tuple[int, list[str]]]:
+    """Маршрут проверкам, привязанным к служебному интерфейсу WireGuard, и только им."""
+    return [(cfg.return_priority, ["oif", cfg.masque_return_interface, "lookup", str(cfg.masque_return_table)])]
+
+
+def return_target(cfg: Config, profile: dict, state: dict) -> str:
+    """Сервер Cloudflare для проверки WireGuard: «адрес:порт» или ''.
+
+    Первым - тот, на котором WireGuard работал в последний раз; после каждой
+    проверки без рукопожатия - следующий по кругу.
+    """
+    candidates = endpoint_candidates(cfg, profile, state)
+    if not candidates:
+        return ""
+    known = remembered_endpoint(cfg)
+    start = candidates.index(known) if known in candidates else 0
+    return candidates[(start + int(state["wg_return"].get("step") or 0)) % len(candidates)]
+
+
+def ensure_return_tunnel(cfg: Config, profile: dict, state: dict) -> str:
+    """Служебный туннель WireGuard рядом с работающим MASQUE. Возвращает причину неудачи или ''.
+
+    Через него идут только проверки сторожа, привязанные к интерфейсу: своё
+    правило и своя таблица, ни подмены адреса, ни трафика клиентов. Ключ у него
+    тот же, что у основного туннеля WireGuard: пока работает MASQUE, основной
+    туннель снят, и два туннеля с одним ключом не спорят за ответы Cloudflare.
+    """
+    name = cfg.masque_return_interface
+    kind = interface_kind(cfg, name)
+    if kind not in ("", "wireguard"):
+        return f"интерфейс {name} занят: его создал не сторож WARP"
+    if not kind:
+        target = return_target(cfg, profile, state)
+        if not target:
+            return f"имя сервера Cloudflare {profile['host']} не разрешается"
+        if run(["ip", "link", "add", "dev", name, "type", "wireguard"]).returncode != 0:
+            return f"интерфейс {name} не создаётся: модуль ядра wireguard недоступен"
+        problem = apply_wireguard_config(cfg, profile, name, target, cfg.masque_return_listen_port)
+        if problem:
+            return problem
+        state["wg_return"]["target"] = target
+    addresses = run(["ip", "-4", "-o", "address", "show", "dev", name])
+    if profile["address"] not in addresses.stdout.split():
+        if run(["ip", "-4", "address", "replace", profile["address"], "dev", name]).returncode != 0:
+            return f"адрес интерфейса {name} не назначен"
+    link = run(["ip", "-o", "link", "show", "dev", name]).stdout
+    flags = link.partition("<")[2].partition(">")[0].split(",")
+    if f" mtu {cfg.mtu} " not in link or "UP" not in flags:
+        if run(["ip", "link", "set", "dev", name, "mtu", str(cfg.mtu), "up"]).returncode != 0:
+            return f"интерфейс {name} не поднимается"
+    table = str(cfg.masque_return_table)
+    route = run(["ip", "-4", "route", "show", "table", table])
+    wanted = ["default", "dev", name]
+    if not any(line.split()[:3] == wanted for line in route.stdout.splitlines()):
+        if run(["ip", "-4", "route", "replace", "default", "dev", name, "table", table]).returncode != 0:
+            return f"маршрут через {name} в таблице {table} не создаётся"
+    ready, _changed = ensure_rules(return_rules(cfg))
+    return "" if ready else "правило маршрутизации проверок WireGuard не создаётся"
+
+
+def remove_return_tunnel(cfg: Config) -> None:
+    """Убрать служебный туннель проверки: правило, таблицу и интерфейс."""
+    remove_rules([cfg.return_priority])
+    table = str(cfg.masque_return_table)
+    if run(["ip", "-4", "route", "show", "table", table]).stdout.strip():
+        run(["ip", "-4", "route", "flush", "table", table])
+    if interface_kind(cfg, cfg.masque_return_interface) == "wireguard":
+        run(["ip", "link", "delete", "dev", cfg.masque_return_interface])
+
+
+def probe_return_tunnel(cfg: Config, now: int) -> dict:
+    """Проверить WireGuard через служебный интерфейс теми же проверками, что и туннель с трафиком.
+
+    clean - проверка чистая: рукопожатие свежее, нужное число адресов вне
+    Cloudflare завершает TLS-рукопожатие быстро, проверочная страница
+    подтверждает WARP. silent - WireGuard не ответил вовсе.
+    """
+    name = cfg.masque_return_interface
+    times = probe_tunnel(cfg, name)
+    quality, classes = classify_times(cfg, times)
+    connected = sum(1 for value in times if value is not None)
+    # Рукопожатие спрашивается после проверок: его вызывают их же пакеты.
+    age = handshake_age(cfg, now, name)
+    if age is None or age > cfg.handshake_max_age:
+        reason = (
+            "рукопожатия WireGuard с Cloudflare нет" if age is None
+            else f"последнее рукопожатие WireGuard с Cloudflare было {format_age(age)} назад"
+        )
+        return {"clean": False, "silent": True, "reason": reason, "classes": classes}
+    if connected == 0:
+        reason = "через WireGuard не отвечает ни один проверочный адрес вне сети Cloudflare"
+        return {"clean": False, "silent": True, "reason": reason, "classes": classes}
+    if quality < 1:
+        reason = probe_failure(cfg, fast_answers(cfg, times), slow_answers(cfg, times), classes)
+        return {
+            "clean": False, "silent": False, "reason": reason.replace("через WARP", "через WireGuard"),
+            "classes": classes,
+        }
+    trace = read_trace(cfg, name)
+    if trace not in ("on", "plus"):
+        reason = (
+            f"проверочная страница Cloudflare через WireGuard отвечает warp={trace}" if trace
+            else "проверочная страница Cloudflare через WireGuard не отвечает"
+        )
+        return {"clean": False, "silent": False, "reason": reason, "classes": classes}
+    return {"clean": True, "silent": False, "reason": "", "classes": classes}
+
+
+def track_return_traffic(cfg: Config, state: dict, checks: dict, now: int) -> None:
+    """Скорость трафика через туннель MASQUE между двумя проверками и счёт затишья."""
+    ret = state["wg_return"]
+    total = int(checks.get("received") or 0) + int(checks.get("sent") or 0)
+    previous, at = ret.get("bytes"), ret.get("bytes_at")
+    ret["bytes"], ret["bytes_at"] = total, now
+    if previous is None or at is None or not 0 < now - int(at) <= 120 or total < int(previous):
+        # Первая проверка, пропуск или счётчик начат заново (usque перезапущена).
+        ret["kbps"], ret["quiet"] = None, 0
+        return
+    rate = (total - int(previous)) * 8 / 1000 / (now - int(at))
+    ret["kbps"] = round(rate, 1)
+    ret["quiet"] = min(1000, int(ret.get("quiet") or 0) + 1) if rate <= cfg.masque_return_quiet_kbps else 0
+
+
+def return_allowed(cfg: Config, state: dict, transport: str) -> bool:
+    """Идёт ли трафик через MASQUE, который сторож вправе сменить на WireGuard."""
+    return (
+        cfg.masque_return_enabled and transport == "masque" and state["transport"] == "masque"
+        and state["mode"] == "warp" and not transport_pin(cfg)
+    )
+
+
+def return_not_before(cfg: Config, state: dict) -> int:
+    """Раньше какого времени WireGuard не проверяется: срок на MASQUE и отсрочки."""
+    return max(
+        int(state["since"]) + cfg.masque_return_after,
+        int(state["wg_return"].get("until") or 0),
+        int(state["backoff"]["wireguard"].get("until") or 0),
+    )
+
+
+def return_hold(cfg: Config, state: dict) -> int:
+    """Сколько секунд подряд WireGuard должен отвечать без задержек до возврата.
+
+    После неудачной проверки и после неудачного возврата - вдвое дольше: тогда
+    WireGuard ещё недавно работал с перебоями, а они идут волнами. На картине
+    «40 минут перебоев, 45 минут затишья, снова час перебоев» обычного срока
+    хватало, чтобы вернуть трафик за полторы минуты до второй волны.
+    """
+    doubled = int(state["wg_return"].get("len") or 0) > 0
+    return cfg.masque_return_hold * (2 if doubled else 1)
+
+
+def stop_return(cfg: Config, state: dict) -> None:
+    """Прервать проверку WireGuard без отсрочки: условий для возврата больше нет."""
+    ret = state["wg_return"]
+    if ret["phase"] or interface_kind(cfg, cfg.masque_return_interface):
+        remove_return_tunnel(cfg)
+    ret.update({"phase": "", "started": None, "probed_at": None, "clean_since": None, "ready_at": None})
+
+
+def fail_return(cfg: Config, state: dict, reason: str, now: int, silent: bool = False) -> None:
+    """Проверка не прошла: следующая - через return_after_seconds, при повторе вдвое позже."""
+    ret = state["wg_return"]
+    remove_return_tunnel(cfg)
+    length = min(cfg.masque_return_backoff_max, max(cfg.masque_return_after, 2 * int(ret.get("len") or 0)))
+    ret.update({
+        "phase": "", "started": None, "probed_at": None, "clean_since": None, "ready_at": None,
+        "until": now + length, "len": length, "note": reason[:300],
+        # Без рукопожатия следующая проверка идёт к следующему серверу Cloudflare.
+        "step": (int(ret.get("step") or 0) + 1) % 1000 if silent else int(ret.get("step") or 0),
+    })
+    log(f"возврат на WireGuard отложен до {format_time(now + length)}: {reason}")
+
+
+def note_wireguard_left(cfg: Config, state: dict, now: int) -> None:
+    """Сторож уходит с WireGuard на MASQUE: если WireGuard подвёл вскоре после возврата, следующая
+    проверка откладывается вдвое дольше прежней."""
+    ret = state["wg_return"]
+    returned = ret.get("returned_at")
+    if returned is not None and now - int(returned) < cfg.transport_backoff_reset_seconds:
+        length = min(
+            cfg.masque_return_backoff_max,
+            2 * max(cfg.masque_return_after, int(ret.get("len") or 0)),
+        )
+        ret.update({
+            "until": now + length, "len": length,
+            "note": "после прошлого возврата WireGuard снова работал с перебоями",
+        })
+    ret.update({"returned_at": None, "announce": False})
+
+
+def return_message(cfg: Config) -> str:
+    return (
+        f"AWG {cfg.node}: выход через WARP снова идёт по WireGuard: основной протокол отвечает без "
+        f"задержек, сторож вернул трафик с запасного MASQUE.{server_note(cfg)}"
+    )
+
+
+def announce_return(cfg: Config, state: dict, now: int) -> None:
+    """Трафик пошёл через WireGuard после возврата: одна строка, не чаще раза в сутки."""
+    ret = state["wg_return"]
+    if not ret.get("announce"):
+        return
+    ret["announce"] = False
+    sent = state["transport_line"]
+    last = int(sent.get("wireguard") or 0)
+    if last and now - last < 86400:
+        log("выход через WARP снова идёт по WireGuard: сторож вернул трафик с запасного MASQUE")
+    elif queue_notice(cfg, state, return_message(cfg), now):
+        sent["wireguard"] = now
+
+
+def return_to_wireguard(cfg: Config, state: dict, now: int) -> None:
+    """Вернуть трафик на WireGuard: как смена протокола командой exit-warp transport.
+
+    Новые соединения на время смены идут напрямую и возвращаются в туннель
+    после start_seconds проверок без задержек; штрафа и периода перебоев нет:
+    это не отказ. Соединения через MASQUE обрываются: у туннеля WireGuard
+    другой адрес выхода.
+    """
+    ret = state["wg_return"]
+    lasted = now - int(state["since"])
+    held = return_hold(cfg, state)
+    remove_return_tunnel(cfg)
+    enter_direct(
+        cfg, state, "starting",
+        "возврат на WireGuard: основной протокол снова отвечает без задержек", now,
+    )
+    state["fail"] = 0
+    state["masque_reason"] = ""
+    set_transport(state, "wireguard", now)
+    # Основной туннель начинает с сервера Cloudflare, на котором прошла проверка.
+    target = str(ret.get("target") or "")
+    if target:
+        remember_endpoint(cfg, target)
+        state["endpoint"].update({"chosen": False, "steps": 0, "stale_ticks": 0})
+    ret.update({
+        "phase": "", "started": None, "probed_at": None, "clean_since": None, "ready_at": None,
+        "returned_at": now, "announce": True, "note": "", "quiet": 0,
+    })
+    log(
+        f"WireGuard {format_age(held)} отвечал без задержек на служебном интерфейсе: "
+        f"сторож возвращает трафик с MASQUE (нёс его {format_age(lasted)}) на WireGuard"
+    )
+
+
+def follow_return(cfg: Config, state: dict, profile: dict, transport: str, checks: dict, now: int) -> None:
+    """Пока трафик идёт через исправный MASQUE, проверять WireGuard в стороне и вернуться на него.
+
+    MASQUE - запасной протокол: сторож переходит на него, когда WireGuard не
+    отвечает или работает с перебоями. Раньше с исправного MASQUE он уже не
+    уходил, и сервер оставался на медленном протоколе, сколько бы ни прошло
+    после перебоя. Трафик при проверке не трогается: WireGuard поднимается на
+    отдельном интерфейсе, и о нём судят те же проверки, что о туннеле с
+    трафиком.
+    """
+    ret = state["wg_return"]
+    if transport == "wireguard" and state["mode"] == "warp":
+        announce_return(cfg, state, now)
+        if (ret["len"] or ret["until"] or ret["returned_at"] is not None) \
+                and now - int(state["since"]) >= cfg.transport_backoff_reset_seconds:
+            # WireGuard несёт трафик давно: прежние неудачи возврата забыты.
+            ret.update({"len": 0, "until": 0, "step": 0, "returned_at": None, "note": ""})
+    if not return_allowed(cfg, state, transport):
+        stop_return(cfg, state)
+        return
+    track_return_traffic(cfg, state, checks, now)
+    name = cfg.masque_return_interface
+    if not ret["phase"]:
+        if interface_kind(cfg, name):
+            # Остался от проверки, прерванной перезапуском сторожа.
+            remove_return_tunnel(cfg)
+        if now < return_not_before(cfg, state):
+            return
+        problem = ensure_return_tunnel(cfg, profile, state)
+        if problem:
+            fail_return(cfg, state, f"служебный туннель WireGuard не создан: {problem}", now)
+            return
+        ret.update({"phase": "probing", "started": now, "probed_at": now, "clean_since": None, "ready_at": None})
+        log(f"трафик идёт через запасной MASQUE: сторож проверяет WireGuard на служебном интерфейсе {name}")
+        return
+    if not (checks.get("ok") and float(checks.get("q") or 0.0) >= 1):
+        # Проверка самого MASQUE прошла с задержкой: перебои могут быть у сервера
+        # или у Cloudflare целиком, и о WireGuard по такой проверке не судят.
+        return
+    if now - int(ret["probed_at"] or 0) < cfg.masque_return_interval:
+        return
+    problem = ensure_return_tunnel(cfg, profile, state)
+    if problem:
+        fail_return(cfg, state, f"служебный туннель WireGuard пропал: {problem}", now)
+        return
+    result = probe_return_tunnel(cfg, now)
+    ret["probed_at"] = now
+    if not result["clean"]:
+        fail_return(cfg, state, str(result["reason"]), now, silent=bool(result["silent"]))
+        return
+    if ret["clean_since"] is None:
+        ret["clean_since"] = now
+    if now - int(ret["clean_since"]) < return_hold(cfg, state):
+        return
+    if ret["phase"] != "ready":
+        ret.update({"phase": "ready", "ready_at": now})
+    quiet = int(ret.get("quiet") or 0) >= RETURN_QUIET_TICKS
+    if quiet or now - int(ret["ready_at"]) >= cfg.masque_return_wait:
+        return_to_wireguard(cfg, state, now)
+
+
+def return_failure(cfg: Config, state: dict, error: BaseException, now: int) -> None:
+    """Ошибка в проверке возврата: трафик остаётся на MASQUE, проверка откладывается.
+
+    Отсюда исключение не уходит: иначе tick счёл бы его ошибкой решения и
+    перевёл бы трафик с исправного туннеля на прямой выход.
+    """
+    text = f"{type(error).__name__}: {error}"[:200]
+    try:
+        log(f"ошибка при проверке возврата на WireGuard: {text}")
+        fail_return(cfg, state, f"ошибка проверки: {text}", now)
+    except Exception:  # noqa: BLE001
+        try:
+            state["wg_return"] = empty_return()
+            state["wg_return"]["until"] = now + cfg.masque_return_after
+        except Exception:  # noqa: BLE001
+            pass
+
+
 # --- Решение ---
 
 
@@ -3144,6 +3621,7 @@ def decide(cfg: Config, state: dict, profile: dict, transport: str, checks: dict
             # Оператор взял выход на себя: о прежних перебоях больше не сообщается.
             state["episode"] = None
         state.update({"fail": 0, "hard_run": 0})
+        stop_return(cfg, state)
         return
     if state["mode"] in ("off", "unregistered"):
         # Оператор вернул автоматику или регистрация появилась: как после запуска.
@@ -3242,6 +3720,10 @@ def decide(cfg: Config, state: dict, profile: dict, transport: str, checks: dict
         elif redial_due(cfg, state, transport, checks, now):
             redial(cfg, state, profile, transport, checks, now)
         state["redial"]["forced"] = False
+    try:
+        follow_return(cfg, state, profile, transport, checks, now)
+    except Exception as error:  # noqa: BLE001 - проверка возврата не уводит трафик с исправного туннеля
+        return_failure(cfg, state, error, now)
     update_episode(cfg, state, str(state["transport"]), checks, elapsed, now)
 
 
@@ -3350,6 +3832,7 @@ def tick(cfg: Config, now: int | None = None) -> dict:
         # Без регистрации туннеля нет: остаётся только прямой выход.
         if state["mode"] != "unregistered":
             enter_direct(cfg, state, "unregistered", problem, now)
+        stop_return(cfg, state)
         state.update({"reason": problem, "problem": problem, "checks": {}})
         report_setup_problem(cfg, state, problem, now)
         finish_tick(cfg, state, now)
@@ -3587,19 +4070,53 @@ def transport_rows(cfg: Config, state: dict, now: int) -> list[tuple[str, str, s
         if state.get("masque_reason") == "slow":
             rows = [("Протокол WARP", "MASQUE, запасной: WireGuard работал с перебоями", "INFO")]
         elif state.get("masque_reason") == "operator":
-            rows = [(
-                "Протокол WARP",
-                "MASQUE, выбран командой exit-warp transport; сам на WireGuard сторож не вернётся, "
-                "пока MASQUE работает",
-                "INFO",
-            )]
+            rows = [("Протокол WARP", "MASQUE, выбран командой exit-warp transport", "INFO")]
         else:
             rows = [("Протокол WARP", "MASQUE, запасной: WireGuard не отвечает", "INFO")]
+        rows += return_rows(cfg, state, now)
     elif state.get("masque_silent"):
         rows = [("Протокол WARP", "WireGuard, пробуется снова: MASQUE не отвечает", "WARN")]
     else:
         rows = [("Протокол WARP", "WireGuard", "")]
     return rows + trial_rows(cfg, state, transport, now)
+
+
+def return_rows(cfg: Config, state: dict, now: int) -> list[tuple[str, str, str]]:
+    """Когда сторож вернёт трафик с запасного MASQUE на WireGuard или почему не раньше."""
+    label = "Возврат на WireGuard"
+    if not cfg.masque_return_enabled:
+        return [(label, "выключен настройкой; вручную - exit-warp transport wireguard", "")]
+    if state.get("mode") != "warp":
+        # Пока трафик идёт напрямую, протокол выбирает проба (trial_rows).
+        return []
+    ret = state.get("wg_return") or {}
+    hold = cfg.masque_return_hold * (2 if int(ret.get("len") or 0) > 0 else 1)
+    if ret.get("phase") == "probing":
+        clean = ret.get("clean_since")
+        got = 0 if clean is None else max(0, min(hold, now - int(clean)))
+        return [(
+            label,
+            f"WireGuard проверяется на служебном интерфейсе: без задержек {format_age(got)} из {format_age(hold)}",
+            "",
+        )]
+    if ret.get("phase") == "ready":
+        limit = int(ret.get("ready_at") or now) + cfg.masque_return_wait
+        rate = ret.get("kbps")
+        traffic = "" if rate is None else f" (сейчас {float(rate) / 1000:.1f} Мбит/с)"
+        return [(
+            label,
+            f"WireGuard отвечает без задержек; сторож ждёт затишья в трафике{traffic}, не позже {format_time(limit)}",
+            "",
+        )]
+    try:
+        moment = return_not_before(cfg, state)
+    except (KeyError, TypeError, ValueError):
+        return []
+    text = f"проверка WireGuard в {format_time(moment)}" if moment > now else "проверка WireGuard начнётся сейчас"
+    note = str(ret.get("note") or "")
+    if note:
+        text += f"; в прошлый раз: {note}"
+    return [(label, text, "")]
 
 
 def trial_rows(cfg: Config, state: dict, transport: str, now: int) -> list[tuple[str, str, str]]:
@@ -4060,7 +4577,8 @@ def command_transport(cfg: Config, choice: str) -> int:
     if choice == "auto":
         print(
             "Протокол WARP выбирается автоматически: сторож пробует другой протокол, когда нынешний "
-            "не отвечает или работает с перебоями. Состояние: exit-warp status."
+            "не отвечает или работает с перебоями, а с исправного MASQUE сам возвращается на WireGuard, "
+            "когда тот снова отвечает без задержек. Состояние: exit-warp status."
         )
         return 0
     state = read_state(cfg, now)

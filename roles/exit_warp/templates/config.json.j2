@@ -107,7 +107,17 @@
     'unit': exit_warp_masque_service_name,
     'unit_dir': '/etc/systemd/system',
     'port': exit_warp_masque_port | int,
-    'retry_wireguard_seconds': exit_warp_masque_retry_wireguard_seconds | int
+    'retry_wireguard_seconds': exit_warp_masque_retry_wireguard_seconds | int,
+    'return_enabled': exit_warp_masque_return_enabled | bool,
+    'return_after_seconds': exit_warp_masque_return_after_seconds | int,
+    'return_backoff_max_seconds': exit_warp_masque_return_backoff_max_seconds | int,
+    'return_hold_seconds': exit_warp_masque_return_hold_seconds | int,
+    'return_probe_interval_seconds': exit_warp_masque_return_probe_interval_seconds | int,
+    'return_quiet_kbps': exit_warp_masque_return_quiet_kbps | int,
+    'return_wait_seconds': exit_warp_masque_return_wait_seconds | int,
+    'return_interface': exit_warp_masque_return_interface,
+    'return_table': exit_warp_masque_return_table | int,
+    'return_listen_port': exit_warp_masque_return_listen_port | int
   },
   'notify_command': ([awg_telegram_monitor_path | default('/usr/local/sbin/awg-telegram-monitor'), '--notify']
                      if (awg_telegram_monitor_enabled | default(false) | bool) else [])

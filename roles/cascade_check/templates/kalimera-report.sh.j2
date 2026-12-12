@@ -56,6 +56,15 @@ readonly meminfo_file={{ (awg_memory_meminfo_path | default('/proc/meminfo')) | 
 readonly controller_backup={{ 'true' if ((runtime_secrets_enabled | default(false) | bool) and ((runtime_secrets_controller_vault_password_path | default('')) | length > 0)) else 'false' }}
 readonly controller_backup_status={{ ((awg_controller_backup_dir | default('/var/lib/kalimera/controller-backup')) ~ '/status') | quote }}
 readonly controller_backup_stale_days={{ (awg_controller_backup_stale_days | default(3)) | int }}
+# Отметки ревизии конфигурации (playbooks/site.yml) и отметка идущего deploy.
+readonly revision_file={{ (kalimera_revision_path | default('/etc/kalimera/revision.json')) | quote }}
+readonly revision_attempt_file={{ (kalimera_revision_attempt_path | default('/etc/kalimera/revision-attempt.json')) | quote }}
+readonly deploy_marker={{ (kalimera_deploy_marker_path | default('/run/kalimera-deploy.active')) | quote }}
+# Отметка плановых работ на этом сервере (cascade-maintenance): первая строка -
+# срок в секундах эпохи.
+readonly works_mark={{ (kalimera_maintenance_mark_path | default('/var/lib/kalimera/maintenance/mark')) | quote }}
+# Что действует на сервере и откуда: строку отчёта собирает kalimera-settings.
+readonly settings_command={{ (kalimera_settings_command_path | default('/usr/local/sbin/kalimera-settings')) | quote }}
 
 {% raw %}
 usage() { echo 'Использование: kalimera-report --tsv'; }
@@ -385,6 +394,70 @@ cert_row() {
 # Новые версии AmneziaWG и Xray из последней проверки kalimera-updates. Это не
 # ошибка: строка идёт со статусом OK и попадает в группу «ОБНОВЛЕНИЯ» сводки.
 # Новое ядро сюда не входит: его ставит ночное обслуживание.
+# Ревизия конфигурации: отметки ставит deploy в начале и в конце применения
+# (playbooks/site.yml). Значение строки начинается с ревизии: по ней
+# cascade-check на ENTRY сверяет серверы между собой.
+revision_field() {
+    sed -n "s/.*\"$2\": *\"\([A-Za-z0-9._:TZ-]*\)\".*/\1/p" "$1" 2>/dev/null | head -n 1
+}
+
+check_revision() {
+    local applied="$revision_file" attempt="$revision_attempt_file" id='' tried='' version time
+    [[ -r "$applied" ]] && id="$(revision_field "$applied" id)"
+    [[ -r "$attempt" ]] && tried="$(revision_field "$attempt" id)"
+    [[ "$id" =~ ^[0-9a-f]{12}$ ]] || id=''
+    [[ "$tried" =~ ^[0-9a-f]{12}$ ]] || tried=''
+    # Отметка идущего deploy действует три часа, как у самовосстановления:
+    # забытая (процесс контроллера убит) не скрывает незавершённое применение.
+    local running=false age
+    if [[ -e "$deploy_marker" ]]; then
+        age=$(( $(date +%s) - $(stat -c %Y "$deploy_marker" 2>/dev/null || echo 0) ))
+        (( age >= 0 && age < 10800 )) && running=true
+    fi
+    if [[ -n "$tried" && "$tried" != "$id" && "$running" != true ]]; then
+        add WARN 'ревизия конфигурации' "${id:-нет} действует; применение ревизии $tried начато $(revision_field "$attempt" time) и не завершено" \
+            'на ENTRY: kalimera-deploy --resume'
+        return 0
+    fi
+    if [[ -z "$id" ]]; then
+        add OK 'ревизия конфигурации' 'нет: её запишет kalimera-deploy --resume'
+        return 0
+    fi
+    version="$(revision_field "$applied" version)"
+    time="$(revision_field "$applied" time)"
+    add OK 'ревизия конфигурации' "$id · версия ${version:-неизвестна} · применена ${time:-неизвестно когда}"
+}
+
+# Плановые работы на этом сервере: замечание, а не отказ. Пока отметка действует,
+# сервер не шлёт свои сообщения и самовосстановление ничего не исправляет: это
+# должно быть видно в отчёте вместе с названием сервера. Отметка с истёкшим
+# сроком, пустая или записанная иначе не действует.
+check_works() {
+    local until=''
+    [[ -r "$works_mark" ]] || return 0
+    IFS= read -r until <"$works_mark" || true
+    [[ "$until" =~ ^[0-9]{1,12}$ ]] || return 0
+    # Срок дальше наибольшего (720 минут и запас на расхождение часов) не действует.
+    (( until > $(date +%s) && until - $(date +%s) <= 43500 )) || return 0
+    add WARN 'идут плановые работы' \
+        "до $(date -d "@$until" '+%H:%M'): сообщения сервера в Telegram и самовосстановление приостановлены" \
+        'закончить и проверить сервер: на ENTRY cascade-maintenance finish'
+}
+
+# Локальные настройки сервера: что действует вместо конфигурации каскада. Строку
+# собирает kalimera-settings --report (поля через US, как у самовосстановления):
+# правила «локальное главнее» описаны в одном месте.
+check_settings() {
+    local line status='' label='' value='' hint=''
+    [[ -x "$settings_command" ]] || return 0
+    line="$("$settings_command" --report 2>/dev/null || true)"
+    [[ -n "$line" ]] || return 0
+    IFS=$'\x1f' read -r status label value hint <<<"$line" || true
+    case "$status" in
+        OK|WARN) add "$status" "$label" "$value" "$hint" ;;
+    esac
+}
+
 check_updates() {
     local level component message action
     [[ -r "$updates_state" ]] || return 0
@@ -634,6 +707,9 @@ main() {
     check_watchdog
     check_memory
     check_self_heal
+    check_revision
+    check_works
+    check_settings
     check_updates
     check_telegram
     check_health

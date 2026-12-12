@@ -21,6 +21,7 @@ import secrets
 import shutil
 import signal
 import socket
+import threading
 import ssl
 import stat
 import subprocess
@@ -45,6 +46,7 @@ from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
 # Соседний модуль: программа запускается как файл, а тесты загружают её по пути,
 # поэтому каталог добавляется в путь поиска явно.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import cascade_state  # noqa: E402
 import controller_backup  # noqa: E402
 import deploy_detach  # noqa: E402
 import deploy_progress  # noqa: E402
@@ -52,6 +54,47 @@ import deploy_progress  # noqa: E402
 # Запуск установщика: блокировка, файл состояния для kalimera-deploy --attach и
 # защищённая фаза, в которой обрыв SSH не останавливает deploy (deploy_detach).
 SESSION = deploy_detach.SESSION
+
+# Серверы, отложенные в этом запуске (--skip-unreachable): они не ответили по
+# SSH, и запуск идёт без них. Это могут быть только резервный EXIT и FRONT:
+# ENTRY и основной EXIT держат основной путь трафика, и без любого из них
+# применять нечего. Отложенный сервер остаётся на прежней ревизии и получает
+# нынешнюю при следующем обычном запуске; до тех пор cascade-check называет его
+# отставшим.
+DEFERRED_HOSTS: list[str] = []
+# Серверы EXIT, которыми в этом запуске управляют через туннель (--via-tunnel):
+# имя сервера в inventory и его адрес внутри туннеля. Публичный адрес такого
+# сервера по SSH не отвечает (бан адреса, заморозка TCP к сети хостера), а туннель
+# работает. Ansible и проверки установщика входят на него по адресу внутри
+# туннеля; ключ узла сверяется с записанным для публичного адреса.
+TUNNEL_HOSTS: dict[str, str] = {}
+# Настройка ssh для Ansible на время такого запуска.
+TUNNEL_SSH_CONFIG = Path("/run/kalimera-deploy-tunnel.ssh")
+EXIT_PATH_SCRIPT = Path("/usr/local/sbin/kalimera-exit-path")
+# Туннель пути в холодном резерве открывается на 180 секунд; пока идёт запуск
+# через туннель, он открывается заново раз в две минуты.
+TUNNEL_HOLD_REFRESH_SECONDS = 120
+# Отметка роли ENTRY: конфигурация туннеля изменилась, но в запуске через туннель
+# не установлена (entry_awg_deferred_marker).
+TUNNEL_CONFIG_DEFERRED = Path("/var/lib/awg-iac/tunnel-config-deferred")
+# С ключом --via-tunnel выполняется только обычное применение: эти параметры
+# запуска операцией не являются и сами ничего не записывают. --skip-unreachable
+# нужен, когда вместе с публичным адресом EXIT не отвечает ещё и другой сервер.
+VIA_TUNNEL_PLAIN_ARGUMENTS = frozenset(
+    {"help", "repo_root", "resume", "via_tunnel", "no_address_check", "skip_unreachable"}
+)
+# Проверка адреса EXIT объёмом. К сетям части зарубежных хостеров соединение
+# открывается и молча замирает после первых ~16 КБ, а адрес может быть закрыт
+# целиком ещё с прежнего владельца. Короткая команда по SSH при этом проходит.
+# Поэтому по SSH передаётся столько байт в каждую сторону, сколько заведомо
+# больше порога. Выключатель - ключ --no-address-check. Проверка - свойство одного
+# запуска: её включает run_installer() по своим ключам и выключает конец main().
+# Функции установщика, вызванные не из запуска, сами в сеть не ходят.
+ADDRESS_CHECK_BYTES = 262144
+ADDRESS_CHECK_ENABLED = False
+# Сколько секунд ждать передачу в одну сторону. Замершее соединение ssh закрывает
+# сам через 15 секунд тишины; срок нужен на случай, когда молчит сама команда.
+ADDRESS_CHECK_TIMEOUT = 90
 
 
 def fail(message: str) -> None:
@@ -3701,16 +3744,17 @@ def front_site_title_problem(title: str) -> str:
     return ""
 
 
-def new_front_site(language: str = "ru", title: str = "") -> dict[str, object]:
+def new_front_site(language: str = "en", title: str = "") -> dict[str, object]:
     """Настройки сайта в корне FRONT для одной установки.
 
     Зерно случайное и нигде больше не используется: сборщик на FRONT выводит из
-    него листы, палитры, адреса страниц и оформление, поэтому у каждой установки
-    сайт свой. День включения записывается один раз: от него отсчитываются даты
-    листов, и при следующих обновлениях каскада они не сдвигаются.
+    него название агентства, палитру, адреса страниц, направления и туры,
+    поэтому у каждой установки сайт свой. День включения записывается один раз:
+    от него отсчитываются даты туров, и при следующих обновлениях каскада они не
+    сдвигаются.
     """
     if language not in FRONT_SITE_LANGUAGES:
-        fail("Язык сайта FRONT: ru или en")
+        fail("Язык сайта FRONT: en или ru")
     problem = front_site_title_problem(title)
     if problem:
         fail(problem)
@@ -3724,11 +3768,15 @@ def new_front_site(language: str = "ru", title: str = "") -> dict[str, object]:
 
 
 def ask_front_site() -> dict[str, object]:
-    """Спросить язык и название сайта; остальное выбирается случайно."""
-    language = prompt("Язык сайта: ru или en", "ru").lower()
+    """Спросить язык и название сайта; остальное выбирается случайно.
+
+    Язык по умолчанию - английский: сайт выглядит как сайт международного
+    агентства. Русский остаётся доступным.
+    """
+    language = prompt("Язык сайта: en или ru", "en").lower()
     if language not in FRONT_SITE_LANGUAGES:
-        fail("Язык сайта FRONT: ru или en")
-    title = prompt("Название сайта (Enter - выбрать автоматически)")
+        fail("Язык сайта FRONT: en или ru")
+    title = prompt("Название компании на сайте (Enter - выбрать автоматически)")
     return new_front_site(language, title)
 
 
@@ -3749,15 +3797,26 @@ def enable_front_site(production: Path) -> bool:
     if not front_vars.get("front_enabled"):
         fail("FRONT в inventory выключен: сайт размещать негде")
     if front_vars.get("front_site_enabled"):
+        # Сайт, включённый раньше на русском, одной командой переводится на
+        # английский: зерно, название и день включения остаются прежними.
+        if front_vars.get("front_site_language", "en") != "en" and prompt_bool(
+            "Сайт в корне FRONT уже включён, язык - русский. Переключить сайт на английский", True
+        ):
+            front_vars["front_site_language"] = "en"
+            yaml_write(front_path, front_vars)
+            inventory_updated("Production inventory обновлён: сайт в корне FRONT будет пересобран на английском.")
+            return True
         print("Сайт в корне FRONT уже включён.")
         return False
     ui_panel(
         "САЙТ В КОРНЕ FRONT",
         [
             "Сейчас FRONT отвечает 404 на всё, кроме пути VLESS: домен с настоящим",
-            "сертификатом выглядит заглушкой. С сайтом тот же Nginx отдаёт небольшой",
-            "альбом генеративной графики: главную, страницы листов, ленту, значок.",
-            "Содержимое у каждой установки своё. VLESS и клиентские профили не меняются.",
+            "сертификатом выглядит заглушкой. С сайтом тот же Nginx отдаёт сайт",
+            "вымышленного туристического агентства: первый экран с иллюстрацией,",
+            "направления, туры с поиском, услуги, контакты, вход и личный кабинет.",
+            "Формы ничего не отправляют. Содержимое у каждой установки своё.",
+            "VLESS и клиентские профили не меняются.",
         ],
         "cyan",
     )
@@ -4246,6 +4305,7 @@ def prepare_standby_exit_server(
     )
     if not automation_source_ipv4:
         fail("Резервный EXIT не подтвердил исходный IPv4 управляющего SSH-сеанса")
+    require_exit_address_usable(server.host, server.user, server.port, ssh_private, "резервный EXIT")
     return server._replace(password=password, automation_source_ipv4=automation_source_ipv4)
 
 
@@ -5240,6 +5300,7 @@ def replace_exit(production: Path, vault_password: Path) -> bool:
     )
     if not automation_source_ipv4:
         fail("Новый EXIT не подтвердил исходный IPv4 управляющего SSH-сеанса")
+    require_exit_address_usable(new_host, new_user, new_port, ssh_private, "новый основной EXIT")
 
     # До этой строки inventory и Vault не менялись: отказ на любом шаге выше
     # оставляет каскад как был.
@@ -5397,7 +5458,18 @@ def _read_front_users_over_ssh(host_vars: dict[str, object]) -> dict[str, object
         or not state["users"]
     ):
         fail("Реестр VLESS-пользователей старого FRONT не прошёл проверку")
-    return checked_front_users_state(state)
+    users_state = checked_front_users_state(state)
+    # От старого FRONT берётся только реестр. Ключи ссылок подписки, свои списки
+    # «напрямую» устройств и резервные каскады не переносятся: заменяют обычно
+    # сервер, которому перестали доверять. Молча ссылки при этом не пропадают.
+    links = state.get("subscriptions")
+    if isinstance(links, int) and not isinstance(links, bool) and links > 0:
+        print(
+            f"На прежнем FRONT выданы ссылки подписки: {links}. На новый сервер они не переносятся, как и свои "
+            "списки «напрямую» устройств и резервные каскады. После замены на новом FRONT выдайте ссылки "
+            "заново (vless-user subscription ИМЯ) и повторите свои правки (vless-user direct ИМЯ, vless-user auto)."
+        )
+    return users_state
 
 
 FRONT_USER_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$")
@@ -6109,6 +6181,7 @@ def cleanup_deployment(repo: Path, hosts: Path, vault_password: Path) -> None:
         str(repo / "playbooks" / "cleanup.yml"),
         "--vault-password-file",
         str(vault_password),
+        *deferred_arguments(),
     ]
     try:
         # Очистка идёт и из atexit, после main(): обрыв SSH её тоже не прерывает.
@@ -8121,7 +8194,25 @@ def check_ssh(host: str, user: str, port: int, private_key: Path) -> None:
     )
 
 
-def ssh_connection_works(host: str, user: str, port: int, private_key: Path) -> bool:
+def ssh_host_key_name(host: str, port: int) -> str:
+    """Имя, под которым ключ узла сервера записан в known_hosts."""
+    return host if int(port) == 22 else f"[{host}]:{int(port)}"
+
+
+def tunnel_ssh_options(host: str, port: int, tunnel_address: str) -> list[str]:
+    """Параметры ssh для входа по адресу внутри туннеля.
+
+    Соединение идёт на адрес туннеля, а ключ узла сверяется с тем, что записан
+    для публичного адреса: это тот же сервер, и чужой под этим адресом не пройдёт.
+    """
+    if not tunnel_address:
+        return []
+    return ["-o", f"HostName={tunnel_address}", "-o", f"HostKeyAlias={ssh_host_key_name(host, port)}"]
+
+
+def ssh_connection_works(
+    host: str, user: str, port: int, private_key: Path, tunnel_address: str = ""
+) -> bool:
     """Проверить управляющий SSH без вывода диагностики и изменения сервера."""
     result = SESSION.run(
         [
@@ -8129,11 +8220,13 @@ def ssh_connection_works(host: str, user: str, port: int, private_key: Path) -> 
             "-o",
             "BatchMode=yes",
             "-o",
-            "StrictHostKeyChecking=accept-new",
+            # Через туннель ключ узла уже должен быть записан: новый не принимается.
+            "StrictHostKeyChecking=yes" if tunnel_address else "StrictHostKeyChecking=accept-new",
             "-o",
             "ConnectTimeout=10",
             "-o",
             "ConnectionAttempts=1",
+            *tunnel_ssh_options(host, port, tunnel_address),
             "-i",
             str(private_key),
             "-p",
@@ -8146,6 +8239,82 @@ def ssh_connection_works(host: str, user: str, port: int, private_key: Path) -> 
         stderr=subprocess.DEVNULL,
     )
     return result.returncode == 0
+
+
+def ssh_volume_check(
+    host: str,
+    user: str,
+    port: int,
+    private_key: Path,
+    tunnel_address: str = "",
+    size: int = ADDRESS_CHECK_BYTES,
+) -> tuple[int, int]:
+    """Сколько байт прошло по SSH от сервера и к серверу; в каждую сторону запрошено size.
+
+    Сервер не меняется: он отдаёт нули и считает полученные байты. Соединение,
+    которое замерло, ssh закрывает сам через 15 секунд тишины.
+    """
+    base = [
+        require_command("ssh"), "-o", "BatchMode=yes",
+        "-o", "StrictHostKeyChecking=yes" if tunnel_address else "StrictHostKeyChecking=accept-new",
+        "-o", "ConnectTimeout=10", "-o", "ConnectionAttempts=1",
+        "-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=3",
+        *tunnel_ssh_options(host, port, tunnel_address),
+        "-i", str(private_key), "-p", str(port), f"{user}@{host}",
+    ]
+    received = sent = 0
+    try:
+        result = subprocess.run(
+            [*base, f"head -c {int(size)} /dev/zero"], stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=ADDRESS_CHECK_TIMEOUT, check=False,
+        )
+        received = len(result.stdout)
+    except subprocess.TimeoutExpired as error:
+        received = len(error.stdout or b"")
+    except OSError:
+        pass
+    try:
+        result = subprocess.run(
+            [*base, "wc -c"], input=b"\0" * int(size),
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=ADDRESS_CHECK_TIMEOUT, check=False,
+        )
+        counted = result.stdout.decode("ascii", "replace").strip()
+        sent = int(counted) if counted.isdigit() else 0
+    except (subprocess.TimeoutExpired, OSError):
+        pass
+    return received, sent
+
+
+def volume_problem(received: int, sent: int, size: int = ADDRESS_CHECK_BYTES) -> str:
+    """Что не прошло по объёму; пусто - объём проходит в обе стороны."""
+    parts = []
+    if received < size:
+        parts.append(f"от сервера пришло {received} из {size} байт")
+    if sent < size:
+        parts.append(f"сервер получил {sent} из {size} байт")
+    return "; ".join(parts)
+
+
+def require_exit_address_usable(host: str, user: str, port: int, private_key: Path, label: str) -> None:
+    """Остановить ввод нового EXIT, если к его адресу не проходит объём.
+
+    Вызывается после первого входа на сервер и до первой записи в inventory:
+    отказ оставляет каскад как был.
+    """
+    if not ADDRESS_CHECK_ENABLED:
+        return
+    print(f"Проверка адреса: {label} - объём по SSH в обе стороны...")
+    problem = volume_problem(*ssh_volume_check(host, user, port, private_key))
+    if not problem:
+        print(f"Адрес {label} пропускает объём в обе стороны.")
+        return
+    fail(
+        f"К адресу {host} ({label}) соединение открывается, но объём не проходит: {problem}. "
+        "Так выглядит заморозка TCP к сети хостера или адрес, закрытый ещё с прежнего владельца: "
+        "по такому адресу не пройдут ни deploy, ни запасной транспорт туннеля. Возьмите другой "
+        "адрес или другого хостера (как проверить сеть хостера заранее: docs/standby-exit.md). "
+        "Ввести сервер несмотря на это: добавьте ключ --no-address-check. Ничего не изменено."
+    )
 
 
 def remote_observed_ssh_source_ipv4(
@@ -8194,33 +8363,336 @@ def remote_observed_ssh_source_ipv4(
     return candidate if isinstance(address, ipaddress.IPv4Address) and address.is_global else ""
 
 
-def verify_saved_inventory_access(hosts_document: dict) -> None:
-    """Не запускать resume и cleanup через уже недоступную учётную запись."""
+def deferrable_host(group: str, variables: dict) -> bool:
+    """Можно ли применить конфигурацию каскада без этого сервера.
+
+    Без FRONT и без резервного EXIT основной путь трафика цел. ENTRY и основной
+    EXIT - два его конца: без любого из них запуск не имеет смысла.
+    """
+    return group == "front" or (group == "exit" and variables.get("exit_standby") is True)
+
+
+def exit_tunnel_addresses(production: Path, hosts_document: dict) -> dict[str, str]:
+    """Адрес каждого EXIT внутри туннеля, как его видит ENTRY: {имя сервера: адрес}.
+
+    Пусто, если запасной путь управления выключен (security_tunnel_management_enabled)
+    или адрес туннеля в настройках ENTRY не задан.
+    """
+    exit_hosts = hosts_document.get("all", {}).get("children", {}).get("exit", {}).get("hosts", {})
+    if not isinstance(exit_hosts, dict):
+        return {}
+    entry_path = production / "group_vars" / "entry.yml"
+    all_path = production / "group_vars" / "all" / "main.yml"
+    entry_vars = load_yaml(entry_path) if entry_path.is_file() else {}
+    all_vars = load_yaml(all_path) if all_path.is_file() else {}
+    found: dict[str, str] = {}
+    keys = ("awg3_peer_tunnel_address", "entry_standby_exit_peer_tunnel_address")
+    for name, key in zip(list(exit_hosts)[:2], keys):
+        variables = exit_hosts[name] if isinstance(exit_hosts[name], dict) else {}
+        enabled = variables.get(
+            "security_tunnel_management_enabled", all_vars.get("security_tunnel_management_enabled", True)
+        )
+        if str(enabled).strip().lower() in ("false", "no", "0", "off"):
+            continue
+        address = str(entry_vars.get(key) or "").strip()
+        if re.fullmatch(r"[0-9]{1,3}(\.[0-9]{1,3}){3}", address):
+            found[str(name)] = address
+    return found
+
+
+def open_resting_tunnels() -> None:
+    """Открыть туннель пути, который отдыхает в холодном резерве: иначе адрес внутри него не ответит."""
+    if not EXIT_PATH_SCRIPT.is_file():
+        return
+    try:
+        subprocess.run(
+            [str(EXIT_PATH_SCRIPT), "check", "--hold", "180"], stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=120, check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+def keep_resting_tunnels_open() -> None:
+    """Держать открытым туннель пути в холодном резерве, пока идёт запуск через туннель.
+
+    Во время применения туннели держит открытыми сам переключатель путей, но
+    проверки после него (verify, очистка, резервная копия) идут уже без этой
+    отметки: туннель пути, который не несёт трафик, закрылся бы посреди запуска.
+    """
+    if not EXIT_PATH_SCRIPT.is_file():
+        return
+
+    def refresh() -> None:
+        while True:
+            time.sleep(TUNNEL_HOLD_REFRESH_SECONDS)
+            open_resting_tunnels()
+
+    threading.Thread(target=refresh, name="kalimera-tunnel-hold", daemon=True).start()
+
+
+def refuse_operations_with_tunnel(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
+    """С ключом --via-tunnel выполняется только обычное применение; отказ до первой записи.
+
+    Любая операция сначала записывает свои изменения в inventory и Vault. Если
+    бы запуск через туннель отказал после этого, изменения остались бы
+    неприменёнными, и следующий запуск через туннель отказывал бы уже из-за них.
+    """
+    others = sorted(
+        action.option_strings[0]
+        for action in parser._actions  # noqa: SLF001 - перечень параметров запуска
+        if action.option_strings
+        and action.dest not in VIA_TUNNEL_PLAIN_ARGUMENTS
+        and getattr(args, action.dest, None) not in (None, False)
+        and getattr(args, action.dest, None) != action.default
+    )
+    if others:
+        fail(
+            "С ключом --via-tunnel выполняется только обычное применение (kalimera-deploy --resume "
+            "--via-tunnel): " + ", ".join(others) + " меняет inventory, а через туннель применяется "
+            "только то, что уже применено целиком. Выполните операцию, когда публичный адрес EXIT "
+            "ответит по SSH. Ничего не изменено."
+        )
+
+
+def forget_tunnel_config_deferral() -> None:
+    """Снять отметку прошлого запуска: новую ставят роли, если конфигурация туннеля отложена и в этом."""
+    try:
+        TUNNEL_CONFIG_DEFERRED.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def tunnel_config_deferred_notice() -> str:
+    """Что сказать после запуска через туннель, если конфигурация туннеля изменилась и не применена.
+
+    В отметке - что отложено: entry:ИНТЕРФЕЙС (роль ENTRY) и exit:СЕРВЕР (роль EXIT).
+    """
+    try:
+        tokens = TUNNEL_CONFIG_DEFERRED.read_text(encoding="utf-8").split()
+    except OSError:
+        return ""
+    sides = []
+    for prefix, title in (("entry:", "на ENTRY"), ("exit:", "на EXIT")):
+        names = sorted({token[len(prefix):] for token in tokens if token.startswith(prefix) and token != prefix})
+        if names:
+            sides.append(f"{title}: {', '.join(names[:4])}")
+    if not sides:
+        return ""
+    return (
+        "Конфигурация туннеля до EXIT в этом выпуске изменилась, но не установлена (" + "; ".join(sides) + "): "
+        "этим EXIT управляли через сам туннель, и его перезапуск оборвал бы управление. "
+        "Туннель работает на прежней конфигурации. Она применится обычным kalimera-deploy --resume, "
+        "когда публичный адрес EXIT ответит по SSH."
+    )
+
+
+def write_tunnel_ssh_config(hosts_document: dict) -> None:
+    """Направить Ansible на адреса внутри туннеля для серверов из TUNNEL_HOSTS.
+
+    Inventory не меняется: ansible_host остаётся публичным адресом, по которому
+    роли настраивают серверы. Меняется только то, куда ssh открывает соединение
+    (HostName) и под каким именем сверяет ключ узла (HostKeyAlias). Настройка
+    действует на этот запуск через ANSIBLE_SSH_ARGS; остальные параметры ssh -
+    те же, что в ansible.cfg.
+    """
+    exit_hosts = hosts_document["all"]["children"]["exit"]["hosts"]
+    lines: list[str] = []
+    for name, address in TUNNEL_HOSTS.items():
+        variables = exit_hosts[name]
+        host, port = str(variables["ansible_host"]), int(variables["ansible_port"])
+        lines += [f"Host {host}", f"    HostName {address}", f"    HostKeyAlias {ssh_host_key_name(host, port)}"]
+    TUNNEL_SSH_CONFIG.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    os.chmod(TUNNEL_SSH_CONFIG, 0o600)
+    os.environ["ANSIBLE_SSH_ARGS"] = f"-F {TUNNEL_SSH_CONFIG} -o ControlMaster=auto -o ControlPersist=60s"
+
+
+def require_tunnel_allowed(
+    args: argparse.Namespace,
+    restoring: bool,
+    hosts_document: dict,
+    all_vars: dict,
+    state_root: Path,
+    inventory_at_start: str,
+    production: Path | None = None,
+) -> None:
+    """Остановить запуск через туннель, если он может оставить EXIT без управления.
+
+    Через туннель применяется только то, что самого туннеля не касается. Поэтому
+    запрещены операции, которые меняют ключи, версии и состав серверов (любую
+    операцию с этим ключом отклоняет ещё refuse_operations_with_tunnel, до первой
+    записи), и запуск поверх inventory с неприменёнными изменениями: среди них
+    могут быть новые ключи туннеля. Конфигурацию туннеля, которую меняет сам
+    выпуск, роли ENTRY и EXIT в таком запуске не устанавливают.
+    """
+    names = ", ".join(sorted(TUNNEL_HOSTS))
+    if not controller_runs_on_entry(hosts_document):
+        fail("Ключ --via-tunnel работает только на ENTRY: адрес EXIT внутри туннеля виден только с него.")
+    # Userspace-движок межсерверного канала ведёт конфигурацию туннеля отдельной
+    # ролью: в ней отложения конфигурации нет, и запуск мог бы перезапустить туннель.
+    for name in ("entry.yml", "exit.yml"):
+        group_path = (production / "group_vars" / name) if production is not None else None
+        if group_path is not None and group_path.is_file() and load_yaml(group_path).get("awg3_transit_enabled", False):
+            fail(
+                "Запуск через туннель работает только с kernel-модулем AmneziaWG. Межсерверный канал "
+                "этого каскада на userspace-движке: его конфигурация туннеля в таком запуске не "
+                "откладывается. Ничего не изменено."
+            )
+    blocking = [flag for flag, attribute in DEFERRAL_BLOCKING_FLAGS if getattr(args, attribute, False)]
+    if restoring:
+        blocking.append("--restore-entry")
+    if blocking:
+        fail(
+            f"EXIT управляется через туннель ({names}): операция " + ", ".join(blocking) + " не "
+            "выполняется - она меняет ключи, версии или состав серверов и может оборвать туннель, "
+            "через который идёт управление. Ключ --via-tunnel годится только для обычного "
+            "kalimera-deploy --resume. Ничего не изменено."
+        )
+    if ssh_transition_pending(hosts_document, all_vars):
+        fail(
+            f"EXIT управляется через туннель ({names}), а на серверах не завершён переход SSH: его "
+            "этап меняет порт и ключи входа. Завершите его по публичному адресу. Ничего не изменено."
+        )
+    applied = cascade_state.applied_revision(state_root) or {}
+    if not applied.get("inventory") or applied["inventory"] != inventory_at_start:
+        fail(
+            f"EXIT управляется через туннель ({names}), а в inventory есть изменения, которые ещё не "
+            "применены целиком (что это было: kalimera-deploy --journal). Среди них могут быть "
+            "новые ключи туннеля: их применение оборвало бы управление. Ничего не изменено."
+        )
+
+
+def announce_tunnel_hosts() -> None:
+    names = ", ".join(f"{name} ({address})" for name, address in sorted(TUNNEL_HOSTS.items()))
+    print(
+        f"Публичный адрес по SSH не отвечает, управление идёт через туннель: {names}. "
+        "Конфигурация самого туннеля и общий MTU в этом запуске не меняются; если выпуск "
+        "меняет конфигурацию туннеля, она будет отложена до запуска по публичному адресу."
+    )
+    cascade_state.OPERATION.note(f"через туннель: {', '.join(sorted(TUNNEL_HOSTS))}")
+
+
+def verify_saved_inventory_access(
+    hosts_document: dict,
+    allow_deferred: bool = False,
+    tunnel_addresses: dict[str, str] | None = None,
+    allow_tunnel: bool = False,
+) -> list[str]:
+    """Не запускать resume и cleanup через уже недоступную учётную запись.
+
+    Возвращает имена серверов, которые запуск пропустит. Список непуст только
+    с allow_deferred (--skip-unreachable) и только если не ответили одни лишь
+    резервный EXIT и FRONT; во всех остальных случаях запуск останавливается.
+
+    tunnel_addresses - адреса EXIT внутри туннеля. EXIT, который не ответил по
+    публичному адресу, проверяется по адресу внутри туннеля: с allow_tunnel
+    (--via-tunnel) он записывается в TUNNEL_HOSTS и остаётся в запуске, без
+    него запуск останавливается и называет этот ключ.
+    """
     inaccessible: list[str] = []
+    deferred: list[str] = []
+    through_tunnel: list[str] = []
+    resting_opened = False
+    required_missing = False
     children = hosts_document["all"]["children"]
     for group in ("entry", "exit", "front"):
         for name, variables in children.get(group, {}).get("hosts", {}).items():
             if variables.get("ansible_connection") == "local":
                 continue
             private_key = Path(str(variables["ansible_ssh_private_key_file"]))
-            if not ssh_connection_works(
+            answers = ssh_connection_works(
                 str(variables["ansible_host"]),
                 str(variables["ansible_user"]),
                 int(variables["ansible_port"]),
                 private_key,
-            ):
+            )
+            frozen = ""
+            if answers and group == "exit" and ADDRESS_CHECK_ENABLED:
+                # Короткая команда прошла. Deploy передаёт по SSH мегабайты: если
+                # соединение замирает после первых килобайт, он повис бы посреди работы.
+                frozen = volume_problem(*ssh_volume_check(
+                    str(variables["ansible_host"]),
+                    str(variables["ansible_user"]),
+                    int(variables["ansible_port"]),
+                    private_key,
+                ))
+            if not answers or frozen:
+                # Запасной путь: тот же сервер по адресу внутри туннеля.
+                tunnel_address = (tunnel_addresses or {}).get(str(name), "") if group == "exit" else ""
+                if tunnel_address:
+                    if not resting_opened:
+                        open_resting_tunnels()
+                        resting_opened = True
+                    if ssh_connection_works(
+                        str(variables["ansible_host"]),
+                        str(variables["ansible_user"]),
+                        int(variables["ansible_port"]),
+                        private_key,
+                        tunnel_address,
+                    ):
+                        if allow_tunnel:
+                            TUNNEL_HOSTS[str(name)] = tunnel_address
+                            continue
+                        through_tunnel.append(str(name))
                 inaccessible.append(
                     f"{name}: {variables['ansible_user']}@{variables['ansible_host']}:"
                     f"{variables['ansible_port']}"
+                    + (f" - отвечает, но объём не проходит ({frozen}): так выглядит заморозка TCP "
+                       "к сети хостера; проверку отключает ключ --no-address-check" if frozen else "")
                 )
+                if deferrable_host(group, variables):
+                    deferred.append(str(name))
+                else:
+                    required_missing = True
+    if inaccessible and allow_deferred and not required_missing:
+        return deferred
     if inaccessible:
+        hint = ""
+        if deferred and not required_missing:
+            hint = (
+                " Либо примените конфигурацию без этого сервера: "
+                "kalimera-deploy --resume --skip-unreachable - он останется на прежней "
+                "ревизии и получит нынешнюю при следующем запуске."
+            )
+        elif allow_deferred:
+            hint = (
+                " Ключ --skip-unreachable пропускает только резервный EXIT и FRONT: без "
+                "ENTRY или основного EXIT применять нечего."
+            )
+        if through_tunnel:
+            hint += (
+                " По адресу внутри туннеля отвечает: " + ", ".join(through_tunnel) + ". Применить "
+                "конфигурацию через туннель: kalimera-deploy --resume --via-tunnel (конфигурация "
+                "самого туннеля при этом не меняется)."
+            )
         fail(
             "Сохранённый управляющий SSH-канал недоступен:\n  - "
             + "\n  - ".join(inaccessible)
             + "\nAnsible и аварийная очистка не запускались. "
             "Восстановите служебный ключ через консоль хостинга либо "
             "административный вход kalimera, затем повторите './deploy --resume'."
+            + hint
         )
+    return []
+
+
+def deferred_limit() -> str:
+    """Шаблон --limit для Ansible: все серверы, кроме отложенных."""
+    return ":".join(["all", *(f"!{name}" for name in DEFERRED_HOSTS)])
+
+
+def deferred_arguments() -> list[str]:
+    """Аргументы ansible-playbook: запуск без отложенных серверов и с EXIT, управляемым через туннель."""
+    arguments: list[str] = []
+    if DEFERRED_HOSTS:
+        arguments += [
+            "--limit", deferred_limit(), "-e", json.dumps({"kalimera_deferred_hosts": list(DEFERRED_HOSTS)})
+        ]
+    if TUNNEL_HOSTS:
+        # Роли ENTRY и EXIT останавливают запуск, если конфигурация туннеля до
+        # такого сервера изменилась: её применение оборвало бы управление.
+        arguments += ["-e", json.dumps({"kalimera_tunnel_managed_hosts": sorted(TUNNEL_HOSTS)})]
+    return arguments
 
 
 def recover_saved_admin_access(
@@ -8302,7 +8774,12 @@ def refresh_saved_automation_sources(hosts_document: dict, hosts_path: Path) -> 
     children = hosts_document["all"]["children"]
     for group in ("entry", "exit", "front"):
         for name, variables in children.get(group, {}).get("hosts", {}).items():
-            if variables.get("ansible_connection") == "local":
+            if variables.get("ansible_connection") == "local" or name in DEFERRED_HOSTS:
+                continue
+            # Сеанс через туннель приходит с адреса ENTRY внутри туннеля. Записать
+            # его в inventory вместо публичного нельзя: сервер ограничил бы им и
+            # ключи, и сам туннель. Остаётся сохранённый адрес.
+            if name in TUNNEL_HOSTS:
                 continue
             observed = remote_observed_ssh_source_ipv4(
                 str(variables["ansible_host"]),
@@ -9088,7 +9565,174 @@ def ansible(
     for key, value in (extra_vars or {}).items():
         rendered = str(value).lower() if isinstance(value, bool) else str(value)
         argv.extend(["-e", f"{key}={rendered}"])
+    argv.extend(deferred_arguments())
+    # Полное применение получает ревизию конфигурации: серверы записывают её в
+    # начале и в конце site.yml (scripts/lib/cascade_state.py). Ревизия считается
+    # перед каждым запуском: установщик мог изменить inventory в этом же прогоне.
+    revision = cascade_state.OPERATION.revision() if playbook == "playbooks/site.yml" else None
+    if revision is not None:
+        for key, value in cascade_state.extra_vars(revision, cascade_state.OPERATION.run).items():
+            argv.extend(["-e", f"{key}={value}"])
     run_playbook(argv, deploy_progress.stage_kind(playbook, extra_vars))
+    if revision is not None:
+        cascade_state.OPERATION.site_applied(revision)
+
+
+# Операции, которые меняют сам отложенный сервер или общие с ним ключи: без
+# него они оставили бы каскад с разными ключами на двух концах связи.
+DEFERRAL_BLOCKING_FLAGS = (
+    ("--update-components", "update_components"), ("--update-amneziawg", "update_amneziawg"),
+    ("--update-xray", "update_xray"), ("--update-sing-box", "update_sing_box"),
+    ("--rotate-front-disguise", "rotate_front_disguise"), ("--replace-front", "replace_front"),
+    ("--commit-front-replacement", "commit_front_replacement"),
+    ("--rollback-front-replacement", "rollback_front_replacement"), ("--replace-exit", "replace_exit"),
+    ("--enable-standby-exit", "enable_standby_exit"), ("--disable-standby-exit", "disable_standby_exit"),
+    ("--enable-front", "enable_front"), ("--enable-mobile", "enable_mobile"),
+)
+
+
+def refuse_blocking_flags(args: argparse.Namespace, restoring: bool, subject: str) -> None:
+    blocking = [flag for flag, attribute in DEFERRAL_BLOCKING_FLAGS if getattr(args, attribute, False)]
+    if restoring:
+        blocking.append("--restore-entry")
+    if blocking:
+        fail(
+            subject + " " + ", ".join(blocking) + " не выполняется: она меняет сам пропускаемый "
+            "сервер или общие с ним ключи и версии. Верните сервер на связь и повторите команду "
+            "без --skip-unreachable; ключ годится для обычного kalimera-deploy --resume и для "
+            "включения и выключения функций. Ничего не изменено."
+        )
+
+
+def require_deferral_allowed(
+    args: argparse.Namespace,
+    restoring: bool,
+    hosts_document: dict,
+    all_vars: dict,
+    state_root: Path,
+    inventory_at_start: str,
+) -> None:
+    """Остановить запуск с отложенным сервером, если без него он небезопасен.
+
+    Мало проверить ключи этой команды: изменения могли остаться в inventory от
+    прежней операции - прерванной или остановленной из-за того же сервера
+    (замена EXIT уже записала новые ключи туннеля). Поэтому запуск без сервера
+    разрешён, только если inventory до этого запуска совпадал с последним
+    применённым целиком, и только когда переход SSH на серверах завершён: его
+    первый этап выключает Fail2Ban и ждёт входа на каждый сервер.
+    """
+    names = ", ".join(DEFERRED_HOSTS)
+    refuse_blocking_flags(args, restoring, f"Не отвечает по SSH: {names}. Без этого сервера операция")
+    if ssh_transition_pending(hosts_document, all_vars):
+        fail(
+            f"Не отвечает по SSH: {names}. На серверах не завершён переход SSH (новый сервер или "
+            "прерванная установка): его этап проверяет вход на каждый сервер, пропустить "
+            "сервер нельзя. Верните сервер на связь и выполните kalimera-deploy --resume."
+        )
+    applied = cascade_state.applied_revision(state_root) or {}
+    if not applied.get("inventory"):
+        fail(
+            f"Не отвечает по SSH: {names}. Контроллер ещё не записал, какая конфигурация применена "
+            "ко всем серверам: это делает первый полный kalimera-deploy --resume с этим выпуском. "
+            "До него пропускать сервер нельзя: неизвестно, что на нём стоит."
+        )
+    if applied["inventory"] != inventory_at_start:
+        fail(
+            f"Не отвечает по SSH: {names}. В inventory есть изменения, которые ещё не применены "
+            "целиком (прерванная или остановленная операция; что это было: kalimera-deploy "
+            "--journal). Среди них могут быть общие с этим сервером ключи, поэтому без него они "
+            "не применяются. Верните сервер на связь и выполните kalimera-deploy --resume."
+        )
+
+
+def announce_deferred_hosts() -> None:
+    """Сказать оператору, что запуск идёт без сервера, и записать это в журнал."""
+    names = ", ".join(DEFERRED_HOSTS)
+    message = (
+        f"Сервер не отвечает по SSH и пропущен: {names}. Остальные серверы получают "
+        "нынешнюю конфигурацию. Пропущенный остаётся на прежней ревизии; если в этом "
+        "запуске меняются общие с ним параметры, связь с ним заработает только после его "
+        "обновления. Когда он вернётся: kalimera-deploy --resume. До тех пор cascade-check "
+        "показывает, что его ревизия не сверена или отстаёт."
+    )
+    print(message)
+    cascade_state.OPERATION.note(f"отложен: {names}")
+
+
+def operation_journal_enabled(production: Path) -> bool:
+    """Ведётся ли журнал операций: выключатель kalimera_operation_journal в group_vars/all."""
+    path = production / "group_vars" / "all" / "main.yml"
+    if not path.is_file():
+        return True
+    try:
+        value = load_yaml(path).get("kalimera_operation_journal", True)
+    except (OSError, ValueError, AttributeError, yaml.YAMLError):
+        return True
+    return value is not False
+
+
+def mtu_raise_notice(mtu_result: Path) -> str:
+    """Строка о том, что путь между серверами позволяет MTU больше действующего; иначе пусто."""
+    try:
+        values = yaml.safe_load(mtu_result.read_text(encoding="utf-8"))
+    except (OSError, yaml.YAMLError):
+        return ""
+    if not isinstance(values, dict):
+        return ""
+    try:
+        measured = int(values.get("measured_transit_mtu") or 0)
+        applied = int(values.get("transit_mtu") or 0)
+    except (TypeError, ValueError):
+        return ""
+    if applied <= 0 or measured <= applied:
+        return ""
+    return (
+        f"Путь между серверами сейчас позволяет MTU {measured}, действует {applied}: сам MTU вверх не "
+        "меняется, чтобы не перезапускать интерфейсы AmneziaWG без нужды. Поднять: "
+        "kalimera-deploy --resume --raise-mtu"
+    )
+
+
+def show_operation_journal(state_root: Path) -> None:
+    """kalimera-deploy --journal: ревизия каскада, история inventory и операции."""
+    lines = cascade_state.journal_lines(state_root)
+    ui = deploy_progress.KalimeraUi()
+    if not ui.fancy:
+        print("\n".join(lines))
+        return
+    out = ui.header("журнал операций", "контроллер")
+    applied = cascade_state.applied_revision(state_root)
+    saved = cascade_state.history(state_root)
+    out += ui.section("РЕВИЗИЯ КАСКАДА")
+    if applied:
+        out += ui.rows([
+            ("Ревизия", str(applied.get("id", "")), "OK"),
+            ("Версия проекта", str(applied.get("version", "")) or "неизвестна", ""),
+            ("Применена", str(applied.get("applied", "")), ""),
+            ("История inventory", f"копий: {len(saved)}"
+             + (f" · {Path(saved[-1]['path']).parent}" if saved else ""), ""),
+        ])
+    else:
+        out += ui.note("OFF", "ещё не записана: её запишет первый полный deploy")
+    items = cascade_state.operations(cascade_state.read_journal(state_root))[-20:]
+    out += ui.section("ОПЕРАЦИИ", "последние внизу")
+    if not items:
+        out += ui.note("OFF", "операций в журнале нет")
+    marks = {"ok": "OK", "failed": "FAIL", "interrupted": "WARN", "": "WARN"}
+    for item in items:
+        outcome = cascade_state.OUTCOMES.get(item["outcome"], item["outcome"])
+        parts = [item["started"] or "?", outcome]
+        if item["seconds"] is not None:
+            parts.append(f"{item['seconds'] // 60} мин {item['seconds'] % 60} с")
+        if item["after"] and item["after"] != item["before"]:
+            parts.append(f"ревизия {item['before'] or 'нет'} -> {item['after']}")
+        out += ui.note(marks.get(item["outcome"], "INFO"), " · ".join(parts))
+        out += ["      " + ui.paint(" ".join(item["arguments"]) or "(без аргументов)", "strong")]
+        if item["message"]:
+            out += ["      " + ui.paint("причина: " + item["message"], "muted")]
+        for note in item["notes"]:
+            out += ["      " + ui.paint(note, "muted")]
+    ui.out(out)
 
 
 def ssh_transition_pending(hosts_document: dict, all_vars: dict) -> bool:
@@ -9673,6 +10317,126 @@ def telegram_notify(text: str) -> bool:
     return result.returncode == 0
 
 
+# Увод трафика перед перезагрузкой EXIT. Без него трафик уходит на второй EXIT,
+# только когда переключатель путей заметит отказ: полминуты без зарубежного
+# трафика. С ним это одно запланированное переключение. Срок отметки работ - с
+# запасом на загрузку сервера и проверку каскада; если cascade-reboot оборвётся,
+# отметка перестанет действовать сама.
+EXIT_PATH_COMMAND = Path("/usr/local/sbin/exit-path")
+REBOOT_DRAIN_MINUTES = 30
+REBOOT_DRAIN_TIMEOUT_SECONDS = 240
+
+
+def reboot_drain_enabled(production: Path) -> bool:
+    """Уводить ли трафик с EXIT перед его перезагрузкой (cascade_reboot_drain_enabled)."""
+    all_path = production / "group_vars" / "all" / "main.yml"
+    try:
+        document = yaml.safe_load(all_path.read_text(encoding="utf-8"))
+    except (OSError, yaml.YAMLError):
+        return True
+    value = document.get("cascade_reboot_drain_enabled", True) if isinstance(document, dict) else True
+    return value if isinstance(value, bool) else str(value).strip().lower() not in ("false", "no", "0", "off")
+
+
+def reboot_exit_path(hosts_document: dict, group: str) -> str:
+    """Путь переключателя для сервера из плана перезагрузки: primary или standby.
+
+    Пусто - сервер не EXIT либо EXIT в каскаде один: уводить трафик некуда.
+    """
+    children = (hosts_document.get("all") or {}).get("children") or {}
+    exit_hosts = (children.get("exit") or {}).get("hosts") or {}
+    if len(exit_hosts) < 2 or group not in exit_hosts:
+        return ""
+    values = exit_hosts[group]
+    return "standby" if isinstance(values, dict) and values.get("exit_standby") else "primary"
+
+
+def exit_path_answer(arguments: list[str]) -> tuple[int, str]:
+    """Код и последняя строка ответа exit-path; код 127 - программы нет или она не ответила."""
+    try:
+        result = subprocess.run(
+            [str(EXIT_PATH_COMMAND), *arguments],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=REBOOT_DRAIN_TIMEOUT_SECONDS,
+        )
+    except (OSError, subprocess.TimeoutExpired) as error:
+        return 127, type(error).__name__
+    lines = [line.strip() for line in (result.stdout + "\n" + result.stderr).splitlines() if line.strip()]
+    return result.returncode, lines[-1] if lines else ""
+
+
+MAINTENANCE_COMMAND = Path("/usr/local/sbin/cascade-maintenance")
+
+
+def json_answer(argv: list[str], timeout: int = 60) -> dict | None:
+    """Ответ программы в JSON; None - программы нет, она не ответила или ответ не разобран."""
+    try:
+        result = subprocess.run(argv, capture_output=True, text=True, check=False, timeout=timeout)
+        document = json.loads(result.stdout) if result.returncode == 0 else None
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        return None
+    return document if isinstance(document, dict) else None
+
+
+def exit_path_works() -> str:
+    """Путь, с сервера которого трафик уведён отметкой работ (exit-path works); пусто - отметки нет."""
+    if not EXIT_PATH_COMMAND.is_file():
+        return ""
+    works = (json_answer([str(EXIT_PATH_COMMAND), "status", "--json"]) or {}).get("works")
+    path = works.get("path") if isinstance(works, dict) else ""
+    return {"primary": "основной EXIT", "standby": "резервный EXIT"}.get(str(path), "")
+
+
+def works_in_progress() -> str:
+    """Где идут плановые работы: сервер по записи cascade-maintenance либо по отметке переключателя путей.
+
+    Перезагрузка каскада во время работ опасна: работы на одном EXIT означают,
+    что весь зарубежный трафик идёт через второй, и его перезагрузка остановила
+    бы трафик. Пусто - работ нет (или узнать о них нечем).
+    """
+    if MAINTENANCE_COMMAND.is_file():
+        document = json_answer([str(MAINTENANCE_COMMAND), "status", "--json"]) or {}
+        works, local = document.get("works"), document.get("local")
+        if isinstance(works, dict) and not works.get("expired"):
+            return str(works.get("title") or works.get("server") or "сервер каскада")
+        if isinstance(local, dict) and local.get("active") is True:
+            return "ENTRY"
+    return exit_path_works()
+
+
+def drain_exit_before_reboot(path: str) -> bool:
+    """Увести трафик с пути EXIT, который сейчас перезагрузится; True - отметка поставлена.
+
+    Отказ не останавливает перезагрузку: трафик тогда перейдёт сам, как раньше.
+    """
+    if not path or not EXIT_PATH_COMMAND.is_file():
+        return False
+    # Отметку плановых работ, которую поставил оператор, перезагрузка не трогает:
+    # повторная команда изменила бы её срок, а снятие после перезагрузки вернуло
+    # бы трафик на сервер, где работы ещё идут.
+    marked = exit_path_works()
+    if marked:
+        print(f"  отметка плановых работ уже стоит ({marked}): перезагрузка её не меняет")
+        return False
+    code, answer = exit_path_answer(["works", path, "--minutes", str(REBOOT_DRAIN_MINUTES)])
+    if code == 0:
+        print(f"  выбор пути: {answer}")
+        return True
+    print(
+        f"  трафик заранее не уведён ({answer or f'код {code}'}): он перейдёт на второй EXIT сам, "
+        "когда переключатель путей заметит отказ"
+    )
+    return False
+
+
+def restore_path_after_reboot() -> None:
+    """Снять отметку работ после перезагрузки EXIT: выбор пути возвращается к обычным правилам."""
+    code, answer = exit_path_answer(["works", "off"])
+    print(f"  выбор пути: {answer or f'код {code}'}")
+
+
 def run_cascade_reboot(
     repo: Path, production: Path, vault_password: Path, *, confirmed: bool, force: bool = False
 ) -> None:
@@ -9680,7 +10444,9 @@ def run_cascade_reboot(
     vault_path = production / "group_vars" / "all" / "vault.yml"
     if not hosts_path.is_file() or not vault_path.is_file() or not vault_password.is_file():
         fail("Не найден production inventory или внешний пароль Ansible Vault")
-    plan = cascade_reboot_plan(load_yaml(hosts_path))
+    hosts_document = load_yaml(hosts_path)
+    drain = reboot_drain_enabled(production)
+    plan = cascade_reboot_plan(hosts_document)
     print("Порядок перезагрузки: " + " → ".join(plan))
     # Полная проверка каскада здесь не нужна: ошибка может быть как раз той
     # причиной, по которой перезагрузка нужна. До первого шага проверяется только,
@@ -9704,6 +10470,20 @@ def run_cascade_reboot(
         status_line("FAIL", "ночное обслуживание выполняется сейчас")
         fail("Повторите позже, когда обслуживание завершится.")
     status_line("OK", "ночное обслуживание не выполняется")
+    # Плановые работы: сервер под работами выключен или перенастраивается, а
+    # трафик, возможно, идёт через единственный оставшийся EXIT.
+    busy = works_in_progress()
+    if busy:
+        status_line("FAIL", f"идут плановые работы: {busy}")
+        if not force:
+            fail(
+                "Перезагрузка не начата: во время плановых работ каскад не перезагружается. Закончите "
+                "работы (cascade-maintenance finish; увод трафика, поставленный командой exit-path works, "
+                "снимает exit-path works off) или дождитесь конца их срока. Перезагрузить несмотря на это: "
+                "cascade-reboot --yes --force"
+            )
+    else:
+        status_line("OK", "плановые работы не идут")
     if LIST_SEAL_PENDING.exists():
         if not save_pending_list_changes(production):
             status_line("FAIL", "изменения списков не сохранены в зашифрованном пакете")
@@ -9759,10 +10539,16 @@ def run_cascade_reboot(
                 f"{group} не перезагружен: подготовка не пройдена ({'; '.join(problems)}). "
                 "Остальные серверы не перезагружались."
             )
+        # EXIT, через который идёт трафик: трафик уводится на второй EXIT заранее.
+        drained = drain and drain_exit_before_reboot(reboot_exit_path(hosts_document, group))
         if not schedule_host_reboot(repo, hosts_path, vault_password, group):
+            if drained:
+                restore_path_after_reboot()
             fail(
                 f"Не удалось запланировать перезагрузку {group}. Остальные серверы не перезагружались."
             )
+        # Сервер не вернулся или каскад не прошёл проверку: отметка работ остаётся
+        # до конца своего срока, и трафик на этот сервер пока не возвращается.
         if not wait_for_host_reboot(repo, hosts_path, vault_password, group, boot_before):
             fail(
                 f"{group} не вернулся после перезагрузки за отведённое время. Остальные "
@@ -9770,6 +10556,8 @@ def run_cascade_reboot(
             )
         print(f"{group}: проверяю каскад после перезагрузки...")
         if wait_for_cascade():
+            if drained:
+                restore_path_after_reboot()
             continue
         if not force:
             fail(
@@ -9895,6 +10683,10 @@ def decide_auto_reboot(
     if AUTO_BLOCK_FILE.exists():
         reason = AUTO_BLOCK_FILE.read_text(encoding="utf-8").strip().splitlines()
         return AutoRebootDecision("blocked", reason[0] if reason else "причина не записана")
+    # Плановые работы на любом сервере каскада: перезагрузка ждёт их конца.
+    busy = works_in_progress()
+    if busy:
+        return AutoRebootDecision("deferred", f"идут плановые работы: {busy}")
 
     reports: dict[str, GuardReport] = {}
     for attempt in range(1, GUARD_WAIT_ATTEMPTS + 1):
@@ -10016,6 +10808,11 @@ def execute_auto_reboot(
     """Перезагрузить серверы по одному; остановиться на первой неудаче."""
     write_auto_state(AUTO_LAST_FILE, str(int(time.time())))
     done: list[str] = []
+    drain = reboot_drain_enabled(hosts_path.parent)
+    try:
+        hosts_document = load_yaml(hosts_path)
+    except (OSError, yaml.YAMLError, SystemExit):
+        hosts_document = {}
     for group in groups:
         name = SERVER_NAMES.get(group, group)
         problems = guard_blockers(
@@ -10041,15 +10838,23 @@ def execute_auto_reboot(
         if boot_before is None:
             block_auto_reboot(f"{name} перестал отвечать перед перезагрузкой")
             return
+        # EXIT, через который идёт трафик: трафик уводится на второй EXIT заранее.
+        drained = drain and drain_exit_before_reboot(reboot_exit_path(hosts_document, group))
         if not schedule_host_reboot(repo, hosts_path, vault_password, group):
+            if drained:
+                restore_path_after_reboot()
             block_auto_reboot(f"не удалось запланировать перезагрузку {name}")
             return
+        # При неудаче отметка работ остаётся до конца своего срока: трафик на
+        # сервер, который не вернулся или не прошёл проверку, пока не возвращается.
         if not wait_for_host_reboot(repo, hosts_path, vault_password, group, boot_before):
             block_auto_reboot(f"{name} не вернулся после перезагрузки")
             return
         if not wait_for_cascade():
             block_auto_reboot(f"после перезагрузки {name} каскад не прошёл проверку: cascade-check")
             return
+        if drained:
+            restore_path_after_reboot()
         done.append(name)
     write_auto_state(AUTO_STATUS_FILE, f"{utc_now_text()}: выполнена ({', '.join(done)}), каскад исправен")
     telegram_notify(
@@ -11049,6 +11854,7 @@ def report_feature_completion(runs: list[argparse.Namespace]) -> bool:
 
 def main() -> None:
     """Точка входа. Итог запуска записывается в файл состояния deploy (--attach)."""
+    global ADDRESS_CHECK_ENABLED
     SESSION.reset()
     try:
         run_installer()
@@ -11064,6 +11870,8 @@ def main() -> None:
     else:
         SESSION.set_outcome(0, "finished")
     finally:
+        # Проверка адреса объёмом действует только внутри запуска, который её включил.
+        ADDRESS_CHECK_ENABLED = False
         # Обрыв SSH и после main() (обработчики atexit: аварийная очистка, итог в
         # файле состояния) отсоединяет, а не убивает процесс.
         SESSION.leave_protected(until_exit=True)
@@ -11085,6 +11893,49 @@ def run_installer() -> None:
         help=(
             "показать идущий deploy и следить за ним до конца (Ctrl+C - перестать "
             "следить, deploy продолжится), а если он уже закончился - его итог"
+        ),
+    )
+    parser.add_argument(
+        "--journal",
+        action="store_true",
+        help=(
+            "показать журнал операций контроллера: запуски deploy, их итог и ревизию "
+            "конфигурации каскада; ничего не меняет"
+        ),
+    )
+    parser.add_argument(
+        "--no-address-check",
+        action="store_true",
+        help=(
+            "не проверять объёмом по SSH адрес EXIT: новый сервер при --enable-standby-exit и "
+            "--replace-exit и публичный путь перед deploy"
+        ),
+    )
+    parser.add_argument(
+        "--via-tunnel",
+        action="store_true",
+        help=(
+            "при --resume управлять EXIT через туннель, если его публичный адрес по SSH не "
+            "отвечает, а туннель работает (бан адреса, заморозка TCP к сети хостера); "
+            "конфигурация самого туннеля при этом не меняется"
+        ),
+    )
+    parser.add_argument(
+        "--skip-unreachable",
+        action="store_true",
+        help=(
+            "при --resume не останавливаться, если по SSH не отвечает резервный EXIT "
+            "или FRONT: такой сервер пропускается, остаётся на прежней ревизии и "
+            "получает нынешнюю при следующем запуске"
+        ),
+    )
+    parser.add_argument(
+        "--raise-mtu",
+        action="store_true",
+        help=(
+            "при --resume поднять общий MTU каскада до измеренного, если путь между серверами "
+            "его позволяет; интерфейсы AmneziaWG при этом перезапускаются. Без ключа MTU сам "
+            "меняется только вниз"
         ),
     )
     parser.add_argument(
@@ -11442,6 +12293,13 @@ def run_installer() -> None:
             parser.error("--attach выполняется отдельно: kalimera-deploy --attach")
         # Обычно ./deploy запускает --attach сам, без пакетов управляющего окружения.
         raise SystemExit(deploy_detach.main(["--attach"]))
+    if args.journal:
+        if deploy_detach.argument_names(sys.argv[1:]) != ["--journal"]:
+            parser.error("--journal выполняется отдельно: kalimera-deploy --journal")
+        show_operation_journal(Path.home() / ".local" / "share" / "awg-iac" / "production")
+        return
+    if args.raise_mtu and not args.resume:
+        parser.error("--raise-mtu работает только вместе с --resume")
     update_flags = [
         name
         for name, value in (
@@ -11561,6 +12419,21 @@ def run_installer() -> None:
     repo = args.repo_root.resolve()
     production = repo / "inventory" / "production"
     state_root = Path.home() / ".local" / "share" / "awg-iac" / "production"
+    # Inventory, каким он был до этого запуска: по нему запуск с отложенным
+    # сервером узнаёт об изменениях, которые остались от прежней операции.
+    inventory_at_start = cascade_state.inventory_digest(production)
+    if args.via_tunnel:
+        if not args.resume:
+            parser.error("--via-tunnel работает только вместе с --resume")
+        refuse_operations_with_tunnel(parser, args)
+    global ADDRESS_CHECK_ENABLED
+    ADDRESS_CHECK_ENABLED = not args.no_address_check
+    if args.skip_unreachable:
+        # Отказ до первой записи в inventory и Vault: операция, которая без
+        # сервера не выполняется, не должна оставить после себя изменений.
+        if not args.resume:
+            parser.error("--skip-unreachable работает только вместе с --resume")
+        refuse_blocking_flags(args, bool(args.restore_entry), "С ключом --skip-unreachable операция")
     mtu_result = state_root / "mtu.yml"
     awg_package_lock = state_root / "amneziawg-package-lock.txt"
     vault_password = Path.home() / ".config" / "awg-iac" / "production-vault.pass"
@@ -11711,6 +12584,15 @@ def run_installer() -> None:
         busy = SESSION.acquire(sys.argv[1:])
         if busy:
             fail(busy)
+    # Журнал операций: запись о начале; итог запишет cascade_state.run_recorded.
+    # Ежедневная копия контроллера в журнал не идёт: это не действие оператора.
+    if (
+        not read_only and not args.controller_backup and not args.restore_entry
+        and not (lock_only and deploy_busy)
+    ):
+        cascade_state.OPERATION.begin(
+            sys.argv[1:], repo, production, state_root, enabled=operation_journal_enabled(production)
+        )
     if any(service_commands) and not (production / "hosts.yml").is_file():
         fail(
             "Не найден production inventory: установка не дошла до его создания. "
@@ -11760,6 +12642,10 @@ def run_installer() -> None:
     restoring = False
     if args.restore_entry:
         restore_entry(repo, production, vault_password, args.restore_entry, args.recovery_key_file)
+        # Журнал восстановлен вместе с каталогом состояния: запись о начале - после него.
+        cascade_state.OPERATION.begin(
+            sys.argv[1:], repo, production, state_root, enabled=operation_journal_enabled(production)
+        )
         print("Применяю восстановленную конфигурацию к новому ENTRY...")
         args.resume = True
         restoring = True
@@ -11972,7 +12858,26 @@ def run_installer() -> None:
             str(all_vars.get("security_admin_user", "kalimera")),
             bool(all_vars.get("security_finalize_admin_access", False)),
         )
-        verify_saved_inventory_access(hosts_document)
+        TUNNEL_HOSTS.clear()
+        DEFERRED_HOSTS[:] = verify_saved_inventory_access(
+            hosts_document,
+            args.skip_unreachable,
+            exit_tunnel_addresses(production, hosts_document),
+            args.via_tunnel,
+        )
+        if TUNNEL_HOSTS:
+            require_tunnel_allowed(
+                args, restoring, hosts_document, all_vars, state_root, inventory_at_start, production
+            )
+            write_tunnel_ssh_config(hosts_document)
+            forget_tunnel_config_deferral()
+            keep_resting_tunnels_open()
+            announce_tunnel_hosts()
+        if DEFERRED_HOSTS:
+            require_deferral_allowed(
+                args, restoring, hosts_document, all_vars, state_root, inventory_at_start
+            )
+            announce_deferred_hosts()
         refresh_saved_automation_sources(hosts_document, hosts_path)
         if transactional:
             transitioning = [
@@ -12047,6 +12952,9 @@ def run_installer() -> None:
         if package_update:
             final_variables["awg_package_refresh"] = True
             final_variables["awg_package_transaction_id"] = secrets.token_hex(12)
+        if args.raise_mtu:
+            # Без ключа общий MTU сам меняется только вниз (playbooks/site.yml).
+            final_variables["awg_mtu_raise"] = True
         if transition_completed:
             final_variables.update({"awg_prepare_apt": False, "awg_restore_apt": True})
         try:
@@ -12198,6 +13106,16 @@ def run_installer() -> None:
             atexit.unregister(cleanup_callback)
             fail(f"{update_error}\nПредыдущая рабочая версия компонентов восстановлена.")
         update_saved_client_configs_mtu(state_root / "clients", mtu_result)
+        mtu_notice = mtu_raise_notice(mtu_result)
+        # С пропущенным резервным EXIT ключ --raise-mtu не поможет: путь до него
+        # не измерен, и общий MTU в таком запуске не поднимается.
+        if mtu_notice and not DEFERRED_HOSTS and not TUNNEL_HOSTS:
+            print(mtu_notice)
+        if TUNNEL_HOSTS:
+            deferred_notice = tunnel_config_deferred_notice()
+            if deferred_notice:
+                print(deferred_notice)
+                cascade_state.OPERATION.note("конфигурация туннеля отложена")
         # Deploy прошёл: клиент установки уже записан на ENTRY как клиент vpn-user.
         finish_initial_clients(production, vault_password, state_root / "clients")
         seal_local_controller_state(production)
@@ -13489,4 +14407,4 @@ def run_installer() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    cascade_state.run_recorded(main)

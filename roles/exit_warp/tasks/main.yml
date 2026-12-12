@@ -80,6 +80,22 @@
             and exit_warp_masque_packages[ansible_architecture].url is match('^https://github.com/Diniboy1123/usque/releases/download/')
             and exit_warp_masque_packages[ansible_architecture].checksum is match('^sha256:[0-9a-f]{64}$'))
       - exit_warp_masque_retry_wireguard_seconds | int >= 1
+      # Возврат с MASQUE на WireGuard: сроки, служебный интерфейс, его таблица,
+      # правило (exit_warp_rule_priority + 4) и UDP-порт.
+      - exit_warp_masque_return_after_seconds | int >= 1
+      - exit_warp_masque_return_hold_seconds | int >= 1
+      - exit_warp_masque_return_probe_interval_seconds | int >= 1
+      - exit_warp_masque_return_backoff_max_seconds | int >= exit_warp_masque_return_after_seconds | int
+      - exit_warp_masque_return_quiet_kbps | int >= 0
+      - exit_warp_masque_return_wait_seconds | int >= 0
+      - exit_warp_masque_return_interface is match('^[a-z][a-z0-9_-]{0,14}$')
+      - exit_warp_masque_return_interface not in [exit_warp_interface, exit_awg_interface]
+      - exit_warp_masque_return_table | int >= 1
+      - exit_warp_masque_return_table | int != exit_warp_table | int
+      - exit_warp_rule_priority | int + 4 < 32766
+      - exit_warp_masque_return_listen_port | int >= 1024
+      - exit_warp_masque_return_listen_port | int <= 65535
+      - exit_warp_masque_return_listen_port | int not in [exit_warp_listen_port | int, exit_awg_listen_port | default(443) | int]
       - exit_warp_masque_service_name is match('^[A-Za-z0-9@_.-]+[.]service$')
       - exit_warp_masque_service_name != exit_warp_service_name
     fail_msg: >-
@@ -446,6 +462,10 @@
       or (exit_warp_previous.table | default(exit_warp_table) | int != exit_warp_table | int)
       or (exit_warp_previous.interface | default(exit_warp_interface) != exit_warp_interface)
       or (exit_warp_previous.transit_interface | default(exit_awg_interface) != exit_awg_interface)
+      or ((exit_warp_previous.masque | default({})).return_interface | default(exit_warp_masque_return_interface)
+          != exit_warp_masque_return_interface)
+      or ((exit_warp_previous.masque | default({})).return_table | default(exit_warp_masque_return_table) | int
+          != exit_warp_masque_return_table | int)
 
 # Выход через WARP мог выключить не оператор, а прерванный deploy (роль security,
 # задача перед снятием правила пересылки): его отметка снимает этот выбор.

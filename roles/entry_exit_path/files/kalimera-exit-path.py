@@ -41,9 +41,13 @@ EXIT. Проверка - TCP-соединения через сам туннел
 EXIT и возвращается на него, а основной EXIT становится резервом (раздел
 "Предпочитаемый путь" ниже).
 
+Плановые работы (команда works): перед работами на EXIT трафик заранее уходит с
+его пути на второй, если тот отвечает, и до конца срока на него не возвращается;
+простой пути под работами отказом не считается (раздел "Плановые работы" ниже).
+
 Состояние лежит в /run и после перезагрузки начинается с предпочитаемого пути.
-Закрепление пути командой use, предпочитаемый путь и журнал отказов хранятся в
-/var/lib и перезагрузку переживают.
+Закрепление пути командой use, предпочитаемый путь, отметка плановых работ и
+журнал отказов хранятся в /var/lib и перезагрузку переживают.
 """
 
 from __future__ import annotations
@@ -114,7 +118,15 @@ class KalimeraUi:
                 )
         self.fancy = bool(fancy)
         if width is None:
-            width = _ui_shutil.get_terminal_size((100, 24)).columns - 1
+            # Ширина - у того потока, куда идёт вывод: при stdout в файл или
+            # конвейер пояснения в stderr иначе получали бы ширину по умолчанию.
+            columns = 0
+            if not _ui_os.environ.get("COLUMNS", "").isdigit():
+                try:
+                    columns = _ui_os.get_terminal_size(self.stream.fileno()).columns
+                except (AttributeError, OSError, ValueError):
+                    columns = 0
+            width = (columns or _ui_shutil.get_terminal_size((100, 24)).columns) - 1
         self.width = max(48, min(100, int(width)))
 
     def paint(self, text, tone):
@@ -232,6 +244,32 @@ class KalimeraUi:
     def hint(self, text):
         return ["  " + self.paint("→ " + str(text), "muted")]
 
+    def note(self, status, text):
+        """Одна мысль с отметкой состояния: итог действия, предупреждение, пояснение."""
+        sign = self.mark(status) or " "
+        tone = status if status in ("WARN", "FAIL", "REBOOT", "OFF") else ""
+        chunks = []
+        # Перевод строки в сообщении сохраняется: отметка стоит у первой строки.
+        for part in str(text).split("\n"):
+            chunks += _ui_textwrap.wrap(part, width=max(16, self.width - 4), break_on_hyphens=False) or [""]
+        lines = []
+        for index, chunk in enumerate(chunks):
+            lead = sign if index == 0 else " "
+            lines.append("  " + lead + " " + (self.paint(chunk, tone) if tone else chunk))
+        return lines
+
+    def steps(self, items):
+        """Что делать дальше, по порядку: номер и действие."""
+        lines = []
+        for number, item in enumerate(items, 1):
+            label = str(number) + "."
+            width = max(16, self.width - 3 - len(label))
+            chunks = _ui_textwrap.wrap(str(item), width=width, break_on_hyphens=False) or [""]
+            for index, chunk in enumerate(chunks):
+                lead = self.paint(label, "title") if index == 0 else " " * len(label)
+                lines.append("  " + lead + " " + chunk)
+        return lines
+
     def out(self, lines):
         for line in lines:
             print(line, file=self.stream)
@@ -253,6 +291,14 @@ QUALITY_MINUTES = 60
 QUALITY_MIN_PROBES = 60
 REASON_FAILBACK = "основной путь снова устойчиво отвечает"
 REASON_DRILL_END = "учебное переключение завершено"
+REASON_WORKS_END = "плановые работы закончены"
+# Начало причины перехода, который вызвали сами работы: за ним - сервер.
+REASON_WORKS_PREFIX = "плановые работы: "
+# Срок плановых работ: по умолчанию и наибольший, минут. Срок обязателен:
+# забытая отметка перестаёт действовать сама.
+WORKS_DEFAULT_MINUTES = 60
+WORKS_MAX_MINUTES = 720
+WORKS_CLOCK_SLACK_SECONDS = 300
 REASON_RETEST = "проверка прямого транспорта"
 REASON_TRANSPORT_DRILL = "учебный переход на запасной транспорт"
 REASON_TRANSPORT_DRILL_END = "учебный переход на запасной транспорт завершён"
@@ -311,6 +357,10 @@ class Config:
         self.prefer_file = self.mode_file.with_name("prefer")
         self.preferred = PRIMARY
         self.prefer_now = False
+        # Плановые работы на сервере пути (см. раздел "Плановые работы" ниже):
+        # отметка лежит там же; путь под работами читается перед каждой проверкой.
+        self.works_file = self.mode_file.with_name("works")
+        self.works = ""
         self.hold_file = Path(document["hold_file"]) if document.get("hold_file") else None
         self.dns_via_exit = bool(document.get("dns_via_exit", False))
         # Пересылать зарубежные имена резолверам обоих EXIT, а не одному -
@@ -514,8 +564,17 @@ def empty_state() -> dict:
         "since": 0,
         "reason": "",
         "drill_until": 0,
-        # Трафик стоит на резервном пути после учения, а не из-за потерь.
+        # Трафик стоит на резервном пути после учения или плановых работ, а не
+        # из-за потерь.
         "drill_return": False,
+        # Плановые работы: путь и срок, какими их видела последняя проверка, и
+        # ждёт ли трафик планового увода с этого пути (отметка появилась, а
+        # трафик ещё на нём).
+        "works": "",
+        "works_until": 0,
+        "works_pending": False,
+        # Трафик с пути увели именно плановые работы, а не отказ или потери.
+        "works_moved": False,
         "paths": {
             name: {
                 "fail": 0,
@@ -615,6 +674,7 @@ def read_state(cfg: Config) -> dict:
     for key in (
         "active", "since", "reason", "drill_until", "drill_return", "last_switch",
         "tick_at", "closed", "reverse_chain", "reverse_rules", "reverse_failed",
+        "works", "works_until", "works_pending", "works_moved",
     ):
         if key in saved:
             state[key] = saved[key]
@@ -726,6 +786,73 @@ def prefer_reason(name: str) -> str:
 def failback_reason(name: str) -> str:
     """Причина возврата на обычный путь; для основного совпадает с REASON_FAILBACK."""
     return f"{PATH_SUBJECT[name]} снова устойчиво отвечает"
+
+
+# --- Плановые работы ---
+#
+# Перед работами на EXIT (перезагрузка, обновление, правка настроек) трафик
+# заранее уводится с его пути: одно запланированное переключение вместо обрыва на
+# то время, пока переключатель замечает отказ. Отметка работ называет путь и срок.
+# Пока срок не вышел:
+#
+#   * трафик уходит с этого пути, если второй путь отвечает, и не возвращается на
+#     него ни по сроку возврата, ни из-за потерь, ни учебным переключением;
+#   * если второй путь перестал отвечать, а путь под работами отвечает, трафик
+#     идёт на него: отметка - не закрепление, без выхода каскад не остаётся.
+#     Обратно на второй путь он уходит, когда тот устойчиво отвечает, как при
+#     обычном возврате, - иначе трафик метался бы между путями;
+#   * простой пути под работами отказом не считается: причина не определяется,
+#     записи в журнале отказов и сообщения нет, исходный порт туннеля не меняется.
+#
+# Срок обязателен: забытая отметка перестаёт действовать сама, и выбор пути
+# возвращается к обычным правилам. Закрепление пути командой use сильнее отметки.
+# Трафик, который работы увели, возвращается на обычный путь как после учения:
+# когда тот устойчиво отвечает; проверка потерь для этого не нужна.
+
+
+def read_works(cfg: Config, now: int) -> tuple[str, int]:
+    """Путь, на сервере которого идут плановые работы, и их срок; ("", 0) - работ нет.
+
+    Отметка с истёкшим сроком, неверная или записанная вручную иначе не действует.
+    """
+    try:
+        words = cfg.works_file.read_text(encoding="utf-8").split()
+    except (OSError, ValueError):
+        return "", 0
+    if len(words) != 2 or words[0] not in PATH_NAMES or not re.fullmatch(r"[0-9]{1,12}", words[1]):
+        return "", 0
+    until = int(words[1])
+    # Срок дальше наибольшего не действует: так выглядит отметка, записанная при
+    # убежавших вперёд часах ENTRY, и без этой границы она держалась бы сутками.
+    if not now < until <= now + WORKS_MAX_MINUTES * 60 + WORKS_CLOCK_SLACK_SECONDS:
+        return "", 0
+    return words[0], until
+
+
+def write_works(cfg: Config, name: str, until: int) -> None:
+    if not name:
+        cfg.works_file.unlink(missing_ok=True)
+        return
+    cfg.works_file.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+    atomic_write(cfg.works_file, f"{name} {until}\n")
+
+
+def planned_silence(cfg: Config, state: dict, name: str) -> bool:
+    """Молчит ли путь намеренно: на его сервере идут плановые работы, и трафика он не несёт.
+
+    Пока трафик идёт через сервер под работами (второй путь отказывал), его отказ
+    настоящий: он записывается в журнал, а транспорт туннеля и исходный порт
+    меняются, как у любого пути с трафиком.
+    """
+    return bool(cfg.works) and cfg.works == name and state.get("active") != name
+
+
+def works_text(cfg: Config, name: str, until: int, now: int) -> str:
+    """Строка состояния о плановых работах: сервер, сколько осталось, как закончить."""
+    return (
+        f"{cfg.label(name)}, ещё {format_age(max(0, until - now))}; трафик на него не "
+        "переводится, пока второй путь отвечает. Закончить: exit-path works off"
+    )
 
 
 def probe_target(interface: str, host: str, port: int, timeout: float) -> float | None:
@@ -1188,6 +1315,12 @@ def manage_transports(cfg: Config, state: dict, now: int) -> None:
         # резерве: его туннель не проверяется, и судить о транспорте не по чему.
         if entry.get("cold"):
             target, reason = entry["transport"], ""
+        elif planned_silence(cfg, state, name) and not int(entry.get("transport_drill_until") or 0):
+            # На сервере пути идут плановые работы: он молчит намеренно, и по этому
+            # молчанию о транспорте судить нельзя. Иначе путь весь срок работ
+            # перебирал бы транспорты, сообщал об этом и после работ ждал бы
+            # проверки прямого транспорта вместо обычного возврата.
+            target, reason = entry["transport"], ""
         elif held:
             target, reason = entry["transport"], ""
             # Deploy застал путь на плановой проверке прямого транспорта: путь
@@ -1586,7 +1719,8 @@ def manage_source_ports(cfg: Config, state: dict, now: int, held: bool) -> None:
         entry = state["paths"][name]
         since = entry.get("fail_since")
         # Туннель пути, который отдыхает в холодном резерве, закрыт: менять нечего.
-        if int(entry["fail"]) == 0 or since is None or entry.get("cold"):
+        # На сервере пути идут плановые работы: он молчит не из-за блокировки.
+        if int(entry["fail"]) == 0 or since is None or entry.get("cold") or planned_silence(cfg, state, name):
             continue
         # Учение, плановая проверка и запасной транспорт: порт прямого ни при чём.
         if (
@@ -1725,13 +1859,14 @@ def diagnose_paths(cfg: Config, state: dict, now: int, held: bool) -> list[str]:
                 )
             continue
         since = entry.get("fail_since")
-        # Deploy, учение и плановая проверка прямого транспорта останавливают
-        # туннель намеренно: это не отказ.
+        # Deploy, учение, плановая проверка прямого транспорта и плановые работы
+        # на сервере останавливают туннель намеренно: это не отказ.
         if (
             since is None
             or held
             or int(entry.get("transport_drill_until") or 0)
             or on_trial(entry, now)
+            or planned_silence(cfg, state, name)
         ):
             continue
         if int(entry["fail"]) < cfg.fail_threshold:
@@ -2450,9 +2585,19 @@ def warm_reason(cfg: Config, state: dict, mode: str, name: str, now: int, held: 
     # Путь закреплён командой: трафик на другой не уйдёт, готовить его незачем.
     if mode != "auto":
         return ""
+    # Трафик вынужденно идёт через сервер под работами (второй путь отказывал).
+    # Второй путь проверяется каждый раз, как без холодного резерва: у пути,
+    # который отдыхает, срок устойчивых ответов не набирается, и трафик не ушёл
+    # бы с сервера, который оператор собирается выключить.
+    if cfg.works and cfg.works == active:
+        return "трафик ждёт увода с сервера под работами"
     if int(mine["fail"]) > 0:
         return "действующий путь не отвечает"
     if not path_is_healthy(state, name):
+        return ""
+    # На сервере этого пути идут плановые работы: пока действующий путь отвечает,
+    # трафик сюда не вернётся, и держать туннель открытым незачем.
+    if cfg.works == name:
         return ""
     my_rank = transport_rank(cfg, state, active)
     its_rank = transport_rank(cfg, state, name)
@@ -2784,6 +2929,28 @@ def decide(state: dict, mode: str, cfg: Config, now: int) -> tuple[str, str]:
     active = state["active"]
     if mode in PATH_NAMES:
         return mode, ("закреплён командой exit-path use" if mode != active else "")
+    # Плановые работы на сервере пути: трафик уходит с него заранее и до конца
+    # срока не возвращается. Уходит только на путь, который отвечает; обратно -
+    # только если второй путь отказал, а этот отвечает.
+    if cfg.works:
+        busy, free = cfg.works, other_path(cfg.works)
+        there = state["paths"][free]
+        if active == busy:
+            # Сервер под работами перестал отвечать: трафик уходит, как при любом отказе.
+            if int(state["paths"][busy]["fail"]) >= cfg.fail_threshold and path_is_healthy(state, free):
+                return free, f"{PATH_SUBJECT[busy]} не отвечает"
+            # Плановый увод. По отметке, которая только что появилась, - сразу, как
+            # только второй путь отвечает. Если же трафик вернулся сюда вынужденно
+            # (второй путь отказывал), обратно он уходит по обычному правилу
+            # возврата: иначе при неустойчивом втором пути трафик метался бы.
+            if path_is_healthy(state, free) and (
+                state.get("works_pending") or now - int(there["healthy_since"]) >= cfg.failback_seconds
+            ):
+                return free, f"{REASON_WORKS_PREFIX}{SERVER_WORDS[busy]}"
+            return busy, ""
+        if int(there["fail"]) >= cfg.fail_threshold and path_is_healthy(state, busy):
+            return busy, f"{PATH_SUBJECT[free]} не отвечает"
+        return free, ""
     home, away = cfg.preferred, cfg.reserve
     usual = state["paths"][home]
     spare = state["paths"][away]
@@ -3039,6 +3206,30 @@ def tick(cfg: Config, now: int | None = None) -> dict:
     was_failing = int(state["paths"][state["active"]]["fail"]) > 0
     held = deploy_in_progress(cfg, now)
     state["tick_at"] = now
+    # Плановые работы: отметка читается при каждой проверке, истёкшая или
+    # неверная - убирается. Работы кончились (срок вышел либо команда works off):
+    # трафик уводили не потери, и возвращается он как после учения.
+    works, works_until = read_works(cfg, now)
+    if not works:
+        cfg.works_file.unlink(missing_ok=True)
+    works_ended = bool(state.get("works")) and not works
+    if works_ended:
+        log(f"плановые работы закончены: {cfg.label(str(state['works']))}")
+        # Возврат без проверки потерь - только трафику, который увели сами работы.
+        # На резерве он мог оказаться и раньше, из-за отказа или потерь обычного
+        # пути: тогда действуют обычные правила возврата.
+        state["drill_return"] = bool(state.get("works_moved")) and state["active"] == cfg.reserve
+        state["works_moved"] = False
+    # Отметка появилась или названа для другого сервера (в том числе после
+    # перезагрузки ENTRY, когда состояние начинается заново): трафик ждёт увода.
+    if works != str(state.get("works") or ""):
+        state["works_pending"] = bool(works)
+        state["works_moved"] = False
+    # Увод состоялся (или уводить нечего): дальше действует обычное правило возврата.
+    if not works or state["active"] != works:
+        state["works_pending"] = False
+    cfg.works = works
+    state["works"], state["works_until"] = works, works_until
     # Холодный резерв: путь, который не несёт трафик, проверяется не каждый раз.
     # Отметка "закрыт" в состоянии при выключенном режиме - он только что
     # выключен, и туннель нужно открыть.
@@ -3062,6 +3253,9 @@ def tick(cfg: Config, now: int | None = None) -> dict:
     if drill_ended:
         state["drill_until"] = 0
         state["drill_return"] = state["active"] == cfg.reserve
+    # Учение на путь, где начались плановые работы, прекращается.
+    if works and int(state.get("drill_until") or 0):
+        state["drill_until"] = 0
     if state["active"] == cfg.preferred:
         state["drill_return"] = False
     if not state.get("since"):
@@ -3073,6 +3267,8 @@ def tick(cfg: Config, now: int | None = None) -> dict:
     # именем, а не восстановлением пути.
     if drill_ended and reason == failback_reason(cfg.preferred):
         reason = REASON_DRILL_END
+    elif works_ended and reason == failback_reason(cfg.preferred):
+        reason = REASON_WORKS_END
     # Трафик не переводится на путь, туннель которого в эту проверку не
     # проверялся: сначала проверка туннеля, решение - по её итогу.
     if target != state["active"] and target not in probed:
@@ -3086,7 +3282,14 @@ def tick(cfg: Config, now: int | None = None) -> dict:
     ):
         target = state["active"]
     if target != state["active"]:
+        # Запоминается, что трафик увели сами работы: после них он возвращается
+        # как после учения (см. works_ended выше).
+        by_works = bool(cfg.works) and reason.startswith(REASON_WORKS_PREFIX)
+        if by_works:
+            state["works_moved"] = True
         if not apply_path(cfg, state, target, reason, now):
+            if by_works:
+                state["works_moved"] = False
             write_state(cfg, state)
         send_notices(cfg, state, now, farewells)
         return state
@@ -3213,6 +3416,9 @@ def status_lines(cfg: Config, state: dict, mode: str, now: int) -> list[str]:
     # Строка есть, только когда обычным назначен не основной путь.
     if cfg.preferred != PRIMARY:
         lines.append(f"Предпочитаемый путь: {prefer_text(cfg)}")
+    works, works_until = read_works(cfg, now)
+    if works:
+        lines.append(f"Плановые работы: {works_text(cfg, works, works_until, now)}")
     if cfg.cold_standby:
         beat, check = cfg.cold_heartbeat_range, cfg.cold_check_range
         lines.append(
@@ -3374,6 +3580,9 @@ def status_screen(cfg: Config, state: dict, mode: str, now: int, ui: KalimeraUi)
         rows.append(("Режим", f"закреплён {cfg.label(mode)}; вернуть автоматику: exit-path auto", "WARN"))
     if cfg.preferred != PRIMARY:
         rows.append(("Предпочитаемый путь", prefer_text(cfg), ""))
+    works, works_until = read_works(cfg, now)
+    if works:
+        rows.append(("Плановые работы", works_text(cfg, works, works_until, now), "WARN"))
     if drill:
         rows.append(("Учебное переключение", f"ещё {format_age(int(state['drill_until']) - now)}", "WARN"))
     if cfg.cold_standby:
@@ -3678,10 +3887,20 @@ def report_rows(cfg: Config, state: dict, mode: str, now: int) -> list[tuple[str
     # Итог - последней строкой: она же заголовок рамки exit-path status. Замечание
     # - трафик не на обычном пути; при предпочитаемом резервном EXIT это основной.
     rows.extend(prefer)
+    works, works_until = read_works(cfg, now)
     if int(state.get("drill_until") or 0) > now:
         rows.append(("WARN", f"идёт учебное переключение на {SERVER_WORDS[cfg.reserve]}"))
     elif mode != "auto":
         rows.append(("WARN", f"путь закреплён вручную: {cfg.label(mode)}; автоматика: exit-path auto"))
+    elif works:
+        # Замечание, а не сведение: пока идут работы, запасного пути у каскада нет.
+        rows.append(
+            (
+                "WARN",
+                f"плановые работы: {SERVER_WORDS[works]}, ещё {format_age(works_until - now)}; "
+                f"зарубежный трафик идёт через {SERVER_WORDS[active]}",
+            )
+        )
     else:
         rows.append(
             (
@@ -3702,8 +3921,19 @@ def command_status(cfg: Config, args: argparse.Namespace) -> int:
     state = read_state(cfg)
     mode = read_mode(cfg)
     if args.json:
+        # Плановые работы читаются из отметки, а не из состояния: команда works
+        # действует сразу, до следующей проверки.
+        works, works_until = read_works(cfg, now)
         print(
-            json.dumps({"mode": mode, "prefer": cfg.preferred, "state": state}, ensure_ascii=False)
+            json.dumps(
+                {
+                    "mode": mode,
+                    "prefer": cfg.preferred,
+                    "works": {"path": works, "until": works_until} if works else None,
+                    "state": state,
+                },
+                ensure_ascii=False,
+            )
         )
     elif args.report:
         for level, text in report_rows(cfg, state, mode, now):
@@ -3737,6 +3967,13 @@ def command_use(cfg: Config, args: argparse.Namespace) -> int:
 
 def command_auto(cfg: Config, _args: argparse.Namespace) -> int:
     write_mode(cfg, "auto")
+    # Команда возвращает обычные правила целиком: отметка плановых работ тоже
+    # снимается, иначе трафик остался бы уведённым, а команда ответила бы
+    # «режим автоматический».
+    works, _until = read_works(cfg, int(time.time()))
+    write_works(cfg, "", 0)
+    if works:
+        print(f"Отметка плановых работ снята: {cfg.label(works)}.")
     state = read_state(cfg)
     # Прерванное учение получает отметку в прошлом: проверка ниже увидит его
     # завершённым и так и назовёт возврат на обычный путь.
@@ -3812,6 +4049,12 @@ def command_prefer(cfg: Config, args: argparse.Namespace) -> int:
             f"Сейчас путь закреплён командой exit-path use ({cfg.label(mode)}): трафик перейдёт "
             "на предпочитаемый путь после exit-path auto."
         )
+    elif read_works(cfg, int(time.time()))[0] == target:
+        print(
+            f"Сейчас трафик остался на прежнем пути: на сервере {label} идут плановые работы. Трафик "
+            "перейдёт на него после их конца (exit-path works off или истечение срока). Состояние: "
+            "exit-path status"
+        )
     else:
         print(
             f"Сейчас трафик остался на прежнем пути: {label} не отвечает, теряет пакеты, идёт "
@@ -3822,9 +4065,138 @@ def command_prefer(cfg: Config, args: argparse.Namespace) -> int:
     return 0
 
 
+def command_works(cfg: Config, args: argparse.Namespace) -> int:
+    """Плановые работы на сервере пути: увести трафик на срок либо закончить работы."""
+    now = int(time.time())
+    current, until = read_works(cfg, now)
+    if args.path == "off":
+        if not current:
+            print("Плановые работы не отмечены: ничего не изменено. Состояние: exit-path status")
+            return 0
+        write_works(cfg, "", 0)
+        state = tick(cfg)
+        # Холодный резерв: туннель пути, с которого уводили трафик, закрыт, и о нём
+        # известно по последней проверке, возможно ещё до работ. Он проверяется
+        # заново: иначе возврат трафика ждал бы плановой проверки несколько часов.
+        if cfg.cold_standby and state["active"] != current and read_mode(cfg) == "auto":
+            state = open_path(cfg, current, hold=60)
+        label = cfg.label(current)
+        if state["active"] == current:
+            print(f"Плановые работы закончены: {label}. Трафик идёт через него.")
+        elif read_mode(cfg) != "auto":
+            print(
+                f"Плановые работы закончены: {label}. Путь закреплён командой exit-path use: "
+                "трафик вернётся после exit-path auto."
+            )
+        elif current != cfg.preferred:
+            print(f"Плановые работы закончены: {label} снова служит резервом.")
+        elif path_is_healthy(state, current):
+            print(
+                f"Плановые работы закончены: {label} отвечает. Трафик вернётся на него сам, когда "
+                f"путь будет непрерывно отвечать {format_age(cfg.failback_seconds)}; внешний адрес "
+                "при этом сменится. Состояние: exit-path status"
+            )
+        else:
+            print(
+                f"Плановые работы закончены, но {label} пока НЕ ОТВЕЧАЕТ: трафик остаётся на "
+                "втором пути и вернётся сам, когда этот ответит. Причину покажет exit-path status."
+            )
+        return 0
+    name = args.path
+    label = cfg.label(name)
+    other = other_path(name)
+    seconds = (args.minutes or WORKS_DEFAULT_MINUTES) * 60
+    mode = read_mode(cfg)
+    if mode == name:
+        print(
+            f"{label} закреплён командой exit-path use: трафик с него не уйдёт. Сначала: "
+            "exit-path auto",
+            file=sys.stderr,
+        )
+        return 1
+    if current and current != name:
+        print(
+            f"Плановые работы уже отмечены на другом сервере: {cfg.label(current)}. Оба EXIT "
+            "сразу выводить из работы нельзя. Сначала: exit-path works off",
+            file=sys.stderr,
+        )
+        return 1
+    state = tick(cfg)
+    # Продление срока идущих работ трафик не трогает: где ему идти, решают
+    # правила отметки, и проверять второй путь заново незачем.
+    extending = current == name
+    carries = state["active"] == name and not extending
+    if carries:
+        # Уводить трафик можно только на путь, который отвечает сейчас. Холодный
+        # резерв: его туннель закрыт, и он проверяется заново.
+        if cfg.cold_standby:
+            state = open_path(cfg, other, hold=60)
+        if not path_is_healthy(state, other):
+            print(
+                f"{label} несёт трафик, а {cfg.label(other)} сейчас не отвечает: увести трафик "
+                "некуда. Отметка не поставлена. Состояние второго пути: exit-path status",
+                file=sys.stderr,
+            )
+            return 1
+        if deploy_in_progress(cfg, now):
+            print(
+                "Идёт deploy: путь на это время не меняется. Повторите после его завершения.",
+                file=sys.stderr,
+            )
+            return 1
+    write_works(cfg, name, int(time.time()) + seconds)
+    log(f"плановые работы: {label}, срок {format_age(seconds)} (команда exit-path works {name})")
+    state = tick(cfg)
+    if carries and state["active"] == name:
+        write_works(cfg, "", 0)
+        tick(cfg)
+        print(
+            f"Перевести трафик на {SERVER_WORDS[other]} не удалось: отметка снята, трафик остался "
+            "на прежнем пути.",
+            file=sys.stderr,
+        )
+        return 1
+    head = f"Плановые работы: {label}, срок {format_age(seconds)}"
+    if extending:
+        head += " (срок продлён)"
+        if state["active"] == name:
+            # Трафик вернулся на сервер под работами вынужденно и уйдёт с него сам.
+            print(
+                f"{head}. Трафик сейчас идёт через этот сервер: второй путь не отвечал. Он уйдёт на "
+                f"{SERVER_WORDS[other]} сам, когда тот будет непрерывно отвечать "
+                f"{format_age(cfg.failback_seconds)}. Закончить работы: exit-path works off"
+            )
+            return 0
+    if carries:
+        print(
+            f"{head}. Трафик переведён на {SERVER_WORDS[other]}: открытые соединения клиентов "
+            "оборвались, внешний адрес сменился. Простой этого сервера отказом не считается. "
+            "Закончить работы: exit-path works off; по истечении срока отметка снимется сама."
+        )
+    elif mode != "auto":
+        print(
+            f"{head}. Путь закреплён командой exit-path use ({cfg.label(mode)}): трафик идёт "
+            "через него. Простой этого сервера отказом не считается. Закончить: exit-path works off"
+        )
+    else:
+        print(
+            f"{head}. Трафик идёт через {SERVER_WORDS[other]} и на этот сервер не перейдёт, пока "
+            "тот отвечает. Простой этого сервера отказом не считается. Закончить: exit-path works off"
+        )
+    return 0
+
+
 def command_drill(cfg: Config, args: argparse.Namespace) -> int:
     if read_mode(cfg) != "auto":
         print("Путь закреплён вручную. Сначала: exit-path auto", file=sys.stderr)
+        return 1
+    works, _until = read_works(cfg, int(time.time()))
+    if works:
+        print(
+            f"Идут плановые работы: {cfg.label(works)}. Учебное переключение не выполняется. "
+            "Закончить работы: exit-path works off",
+            file=sys.stderr,
+        )
         return 1
     state = tick(cfg)
     # Учение идёт на резерв: по умолчанию это резервный EXIT, после exit-path
@@ -4134,6 +4506,15 @@ def main(argv: list[str] | None = None, config_path: Path = CONFIG_PATH) -> int:
         help="назначить предпочитаемый путь: трафик идёт через него и возвращается на него",
     )
     prefer.add_argument("path", choices=PATH_NAMES)
+    works = commands.add_parser(
+        "works",
+        help="плановые работы на сервере пути: увести с него трафик на срок; off - закончить",
+    )
+    works.add_argument("path", choices=(*PATH_NAMES, "off"))
+    works.add_argument(
+        "--minutes", type=int, default=0, dest="works_minutes",
+        help=f"срок работ, минут (по умолчанию {WORKS_DEFAULT_MINUTES})",
+    )
     drill = commands.add_parser("drill", help="учебное переключение на путь, который в резерве")
     drill.add_argument("--minutes", type=int, default=0, help="длительность, минут")
     commands.add_parser("retest", help="проверить прямой транспорт, если туннель идёт запасным")
@@ -4163,6 +4544,12 @@ def main(argv: list[str] | None = None, config_path: Path = CONFIG_PATH) -> int:
         args = parser.parse_args(["status"])
     if getattr(args, "minutes", 0) < 0 or getattr(args, "minutes", 0) > 240:
         parser.error("длительность учебного переключения: от 1 до 240 минут")
+    if args.command == "works":
+        if not 0 <= args.works_minutes <= WORKS_MAX_MINUTES:
+            parser.error(f"срок плановых работ: от 1 до {WORKS_MAX_MINUTES} минут")
+        if args.path == "off" and args.works_minutes:
+            parser.error("срок задаётся вместе с путём: exit-path works primary --minutes 60")
+        args.minutes = args.works_minutes
     if not 0 <= getattr(args, "hold", 0) <= 900:
         parser.error("туннель открывается командой не дольше чем на 900 секунд")
     # Адрес проверки по умолчанию отдаёт до 75 МБ, а на 100 МБ отвечает отказом.
@@ -4197,6 +4584,7 @@ def main(argv: list[str] | None = None, config_path: Path = CONFIG_PATH) -> int:
             "use": command_use,
             "auto": command_auto,
             "prefer": command_prefer,
+            "works": command_works,
             "drill": command_drill,
             "retest": command_retest,
             "transport-drill": command_transport_drill,

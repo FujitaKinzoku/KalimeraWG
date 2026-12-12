@@ -492,7 +492,9 @@ fail2ban_sshd_policy_ok() {
         grep -Eq '^[[:space:]]*backend[[:space:]]*=[[:space:]]*systemd[[:space:]]*$' "$jail" &&
         grep -Eq '^[[:space:]]*banaction[[:space:]]*=[[:space:]]*ufw[[:space:]]*$' "$jail" &&
         grep -Eq '^[[:space:]]*usedns[[:space:]]*=[[:space:]]*no[[:space:]]*$' "$jail" &&
-        grep -Fqx {{ ('ignoreip = 127.0.0.1/8 ::1 ' ~ security_automation_source_ipv4) | quote }} "$jail"
+        grep -Fqx {{ ('ignoreip = 127.0.0.1/8 ::1 ' ~ security_automation_source_ipv4
+                   ~ ((' ' ~ security_tunnel_management_source_ipv4)
+                      if (security_tunnel_management_source_ipv4 | default('') | length > 0) else '')) | quote }} "$jail"
 }
 
 {% if security_manage_admin_account | default(false) | bool %}
@@ -574,6 +576,12 @@ unexpected_public_listeners() {
     # UDP-порт. Входящие на него закрыты UFW: ответы Cloudflare приходят как
     # ответы на исходящие пакеты.
     known_udp="$known_udp {{ exit_warp_listen_port | default(51871) | int }}"
+{% if exit_warp_masque_enabled | default(true) | bool %}
+    # Служебный интерфейс WireGuard: пока трафик идёт через запасной MASQUE,
+    # сторож проверяет на нём основной протокол. Порт занят только на время
+    # проверки и снаружи так же закрыт.
+    known_udp="$known_udp {{ exit_warp_masque_return_listen_port | default((exit_warp_listen_port | default(51871) | int) + 1) | int }}"
+{% endif %}
 {% endif %}
 {% endif %}
     local process
