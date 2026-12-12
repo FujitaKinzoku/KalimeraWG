@@ -224,7 +224,13 @@ class GatewayTests(unittest.TestCase):
     def test_gateway_allows_only_the_plain_resume_with_the_key(self) -> None:
         gateway = screen.GATEWAY.read_text(encoding="utf-8")
         self.assertIn("            '--resume --skip-unreachable') ;;", gateway)
-        self.assertEqual(gateway.count("--skip-unreachable"), 1)
+        # Кроме обычного применения ключ сочетается только с запуском через туннель.
+        self.assertIn("            '--resume --via-tunnel --skip-unreachable'|'--resume --skip-unreachable --via-tunnel') ;;",
+                      gateway)
+        self.assertEqual([line.strip() for line in gateway.splitlines()
+                          if "--skip-unreachable" in line and not line.lstrip().startswith("#")],
+                         ["'--resume --skip-unreachable') ;;",
+                          "'--resume --via-tunnel --skip-unreachable'|'--resume --skip-unreachable --via-tunnel') ;;"])
         self.assertIn("--skip-unreachable", screen.gateway_deploy_flags())
         names = screen.Server("entry").names()
         self.assertIn("kalimera-deploy --resume --skip-unreachable", names)
@@ -259,7 +265,10 @@ class PlaybookTests(unittest.TestCase):
         self.assertEqual(positions, sorted(positions))
         for name in order[2:5]:
             task = self.play["tasks"][names.index(name)]
-            self.assertIn("awg_mtu_hold_ceiling | bool", task["when"])
+            # Действующее значение читается и для потолка, и в запуске через туннель, где MTU не меняется.
+            self.assertIn("(awg_mtu_hold_ceiling | bool) or (awg_mtu_frozen | bool)", task["when"])
+        self.assertEqual(self.play["vars"]["awg_mtu_frozen"],
+                         "{{ (kalimera_tunnel_managed_hosts | default([])) | length > 0 }}")
         limit = self.play["tasks"][names.index(order[4])]["ansible.builtin.set_fact"]
         for value in limit.values():
             self.assertIn("| min", value)
@@ -302,6 +311,8 @@ class PlaybookTests(unittest.TestCase):
         "security_interserver_listen_port", "exit_awg_subnet", "exit_awg_interface", "exit_standby",
         "awg3_transit_enabled", "awg3_transit_listen_port", "awg3_peer_endpoint_port", "front_origin_domain",
         "front_cdn_domain", "front_access_modes", "front_cdn_state", "front_site_enabled",
+        # Выключатель запасного пути управления EXIT: ENTRY читает его у самого EXIT.
+        "security_tunnel_management_enabled",
     }
 
     def sources(self) -> list[tuple[str, int, str]]:
@@ -565,6 +576,28 @@ class RealAnsibleTests(unittest.TestCase):
         content = save["ansible.builtin.copy"]["content"]
         self.assertIn("\ntransit_mtu: {{ awg3_shared_effective_mtu }}\n", "\n" + content)
         self.assertIn("\nshared_outer_pmtu: {{ awg3_shared_outer_pmtu }}\n", "\n" + content)
+
+    TUNNEL = ('{"kalimera_tunnel_managed_hosts": ["exit-managed"]}',)
+
+    def test_run_through_the_tunnel_does_not_change_the_mtu(self) -> None:
+        # Измерение идёт к публичному адресу EXIT, который как раз не отвечает, и
+        # даёт заниженное значение: в запуске через туннель оно не применяется.
+        code, out, _pinned, log = self.run_play(1340, [], 1420, None, extra=self.TUNNEL)
+        self.assertEqual(code, 0, log[-1500:])
+        self.assertEqual({item["transit"] for item in out.values()}, {1420})
+        self.assertEqual({item["measured"] for item in out.values()}, {1340})
+        # Больше действующего тоже не применяется, и ключ --raise-mtu тут ни при чём.
+        code, out, _pinned, log = self.run_play(1420, [], 1380, None, extra=(*self.TUNNEL, "awg_mtu_raise=true"))
+        self.assertEqual(code, 0, log[-1500:])
+        self.assertEqual({item["transit"] for item in out.values()}, {1380})
+        # Обычный запуск меньшее значение применяет сразу, как раньше.
+        code, out, _pinned, log = self.run_play(1340, [], 1420, None)
+        self.assertEqual({item["transit"] for item in out.values()}, {1340})
+
+    def test_run_through_the_tunnel_without_a_saved_mtu_uses_the_measured_one(self) -> None:
+        code, out, _pinned, log = self.run_play(1380, [], None, None, extra=self.TUNNEL)
+        self.assertEqual(code, 0, log[-1500:])
+        self.assertEqual({item["transit"] for item in out.values()}, {1380})
 
     def test_switch_returns_the_old_behaviour(self) -> None:
         code, out, _pinned, log = self.run_play(1420, [], 1380, None, extra=("awg_mtu_keep_stable=false",))

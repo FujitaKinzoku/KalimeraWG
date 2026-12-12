@@ -451,7 +451,9 @@ fail2ban_sshd_policy_is_strict() {
         grep -Eq '^[[:space:]]*backend[[:space:]]*=[[:space:]]*systemd[[:space:]]*$' "$jail" &&
         grep -Eq '^[[:space:]]*banaction[[:space:]]*=[[:space:]]*ufw[[:space:]]*$' "$jail" &&
         grep -Eq '^[[:space:]]*usedns[[:space:]]*=[[:space:]]*no[[:space:]]*$' "$jail" &&
-        grep -Fqx {{ ('ignoreip = 127.0.0.1/8 ::1 ' ~ security_automation_source_ipv4) | quote }} "$jail"
+        grep -Fqx {{ ('ignoreip = 127.0.0.1/8 ::1 ' ~ security_automation_source_ipv4
+                   ~ ((' ' ~ security_tunnel_management_source_ipv4)
+                      if (security_tunnel_management_source_ipv4 | default('') | length > 0) else '')) | quote }} "$jail"
 }
 
 ufw_logging_is_disabled() {

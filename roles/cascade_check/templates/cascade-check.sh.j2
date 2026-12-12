@@ -15,6 +15,9 @@ readonly exit_port={{ cascade_check_exit_port | int }}
 readonly standby_present={{ 'true' if (cascade_check_standby_present | default(false) | bool) else 'false' }}
 readonly standby_host={{ cascade_check_standby_host | default('') | quote }}
 readonly standby_port={{ cascade_check_standby_port | default(22) | int }}
+# Адреса EXIT внутри туннеля: запасной путь за отчётом сервера. Пусто - пути нет.
+readonly exit_tunnel_host={{ cascade_check_exit_tunnel_host | default('') | trim | quote }}
+readonly standby_tunnel_host={{ cascade_check_standby_tunnel_host | default('') | trim | quote }}
 readonly exit_path_bin={{ entry_exit_path_command_path | default('/usr/local/sbin/exit-path') | quote }}
 readonly front_present={{ 'true' if (cascade_check_front_present | bool) else 'false' }}
 readonly front_host={{ cascade_check_front_host | quote }}
@@ -483,24 +486,61 @@ collect_local() {
 # Удалённый отчёт: один SSH-вызов по ключу, который разрешает только kalimera-report.
 # -F /dev/null отключает пользовательскую конфигурацию ssh, известный хост
 # проверяется по файлу, записанному при установке.
-collect_remote() {
-    local segment_name="$1" host="$2" port="$3" raw="$work/$1.raw" err="$work/$1.err"
-    local rc=0 count reason
-    if [[ ! -r "$key_path" ]]; then
-        emit_row "$segment_name" FAIL 'ключ cascade-check' 'файл ключа отсутствует' 'на ENTRY: kalimera-deploy --resume создаст ключ'
-        return 0
-    fi
+# Имя, под которым ключ узла сервера записан в файле известных узлов.
+host_key_name() {
+    if (( $2 == 22 )); then printf '%s' "$1"; else printf '[%s]:%s' "$1" "$2"; fi
+}
+
+# Один SSH-вызов за отчётом. $5 - имя ключа узла: при входе по адресу внутри
+# туннеля ключ сервера сверяется с тем, что записан для его публичного адреса.
+fetch_remote() {
+    local host="$1" port="$2" raw="$3" err="$4" alias="${5:-}"
+    local -a extra=()
+    [[ -z "$alias" ]] || extra=(-o "HostKeyAlias=$alias")
     timeout 150 ssh -F /dev/null -n \
         -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=5 -o ServerAliveCountMax=3 \
         -o IdentitiesOnly=yes -o PasswordAuthentication=no -o KbdInteractiveAuthentication=no \
         -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$known_hosts_path" -o LogLevel=ERROR \
-        -i "$key_path" -p "$port" "$remote_user@$host" >"$raw" 2>"$err" || rc=$?
+        ${extra[@]+"${extra[@]}"} \
+        -i "$key_path" -p "$port" "$remote_user@$host" >"$raw" 2>"$err"
+}
+
+collect_remote() {
+    local segment_name="$1" host="$2" port="$3" tunnel="${4:-}" raw="$work/$1.raw" err="$work/$1.err"
+    local rc=0 tunnel_rc=0 via='' count reason
+    if [[ ! -r "$key_path" ]]; then
+        emit_row "$segment_name" FAIL 'ключ cascade-check' 'файл ключа отсутствует' 'на ENTRY: kalimera-deploy --resume создаст ключ'
+        return 0
+    fi
+    fetch_remote "$host" "$port" "$raw" "$err" || rc=$?
+    # Запасной путь. Публичный адрес сервера по SSH не ответил или отчёт
+    # оборвался (бан адреса, заморозка TCP к сети хостера), а туннель до сервера
+    # может работать: отчёт запрашивается по его адресу внутри туннеля. Туннель
+    # пути, который отдыхает в холодном резерве, сначала открывается.
+    if (( rc != 0 )) && [[ -n "$tunnel" ]]; then
+        if [[ "$standby_present" == true && -x "$exit_path_bin" ]]; then
+            "$exit_path_bin" check --hold 180 >/dev/null 2>&1 || true
+        fi
+        fetch_remote "$tunnel" "$port" "$raw.tunnel" "$err.tunnel" "$(host_key_name "$host" "$port")" || tunnel_rc=$?
+        if (( tunnel_rc == 0 )) && [[ -s "$raw.tunnel" ]]; then
+            cp "$raw.tunnel" "$raw"
+            rc=0
+            via=tunnel
+        fi
+    fi
     import_rows "$segment_name" "$raw"
     count="$(awk -F'\t' -v s="$segment_name" '$1 == s { n++ } END { print n + 0 }' "$rows_file")"
     if (( rc != 0 || count == 0 )); then
         reason="$(clean_text "$(head -n 1 "$err" 2>/dev/null || true)")"
         [[ -n "$reason" ]] || reason="код возврата $rc, строк отчёта: $count"
         emit_row "$segment_name" FAIL 'удалённый отчёт по SSH' "$reason" 'на ENTRY: kalimera-deploy --resume восстановит ключ и доступ kalimera-report; при Permission denied проверьте authorized_keys пользователя kalimera-report'
+    elif [[ "$via" == tunnel ]]; then
+        # Сервер жив и отвечает через туннель, но управлять им по публичному адресу
+        # нельзя: это замечание, а не отказ.
+        reason="$(clean_text "$(head -n 1 "$err" 2>/dev/null || true)")"
+        emit_row "$segment_name" WARN 'управление через туннель' \
+            "публичный адрес сервера по SSH не отвечает${reason:+ ($reason)}; отчёт получен по адресу внутри туннеля" \
+            'причина: exit-path status; применить конфигурацию: kalimera-deploy --resume --via-tunnel'
     fi
 }
 
@@ -1009,9 +1049,9 @@ main() {
     if [[ "$cdn_enabled" == true ]]; then
         cdn_rows
     fi
-    collect_remote EXIT "$exit_host" "$exit_port"
+    collect_remote EXIT "$exit_host" "$exit_port" "$exit_tunnel_host"
     if [[ "$standby_present" == true ]]; then
-        collect_remote EXIT2 "$standby_host" "$standby_port"
+        collect_remote EXIT2 "$standby_host" "$standby_port" "$standby_tunnel_host"
         warp_prefer_row
     fi
     if [[ "$front_present" == true ]]; then

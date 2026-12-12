@@ -30,6 +30,7 @@ import re
 import select
 import shutil
 import signal
+import socket
 import struct
 import subprocess
 import sys
@@ -63,9 +64,31 @@ TARGETS = {
     "front": ({{ cascade_check_front_host | default('') | trim | to_json }}, {{ cascade_check_front_port | default(22) | int }}),
 {% endif %}
 }
+# Адрес EXIT внутри туннеля: запасной путь, когда его публичный адрес по SSH не
+# отвечает (бан адреса, заморозка TCP к сети хостера), а туннель работает. Пусто -
+# запасного пути нет. Ключ узла сервера при этом сверяется с тем, что записан для
+# его публичного адреса; сервер принимает ключи ENTRY и с его адреса в туннеле.
+TUNNEL_HOSTS = {
+    "exit": {{ cascade_check_exit_tunnel_host | default('') | trim | to_json }},
+{% if cascade_check_standby_present | default(false) | bool %}
+    "exit2": {{ cascade_check_standby_tunnel_host | default('') | trim | to_json }},
+{% endif %}
+}
+# Открывает туннель пути, который отдыхает в холодном резерве (резервный EXIT).
+PATH_OPENER = {{ (entry_exit_path_script_path | default('/usr/local/sbin/kalimera-exit-path')) | to_json }}
 {% else %}
 TARGETS = {}
+TUNNEL_HOSTS = {}
+PATH_OPENER = ""
 {% endif %}
+# Сколько секунд после сбоя публичного пути команды идут сразу через туннель:
+# иначе каждая ждала бы ответа адреса, который не отвечает.
+ROUTE_DIR = Path("/run/kalimera-remote")
+ROUTE_SECONDS = 900
+ROUTE_PROBE_SECONDS = 5
+# Туннель пути в холодном резерве открывается на 180 секунд; пока команда идёт
+# через туннель, он открывается заново раз в две минуты.
+ROUTE_HOLD_REFRESH_SECONDS = 120
 TARGET_NAMES = ("front", "exit", "exit2")
 TARGET_ALIASES = {"standby": "exit2", "exit1": "exit", "primary": "exit"}
 
@@ -503,17 +526,106 @@ def channel_problem(target: str, kind: str, key: Path) -> str | None:
     return None
 
 
-def ssh_command(target: str, key: Path) -> list:
+def host_key_name(host: str, port: int) -> str:
+    """Имя, под которым ключ узла сервера записан в файле известных узлов."""
+    return host if port == 22 else f"[{host}]:{port}"
+
+
+def ssh_command(target: str, key: Path, route: str = "direct") -> list:
     host, port = TARGETS[target]
+    address, extra = host, []
+    if route == "tunnel":
+        # Вход по адресу внутри туннеля; ключ узла - тот же, что у публичного адреса.
+        address, extra = TUNNEL_HOSTS[target], ["-o", f"HostKeyAlias={host_key_name(host, port)}"]
     return [
         SSH, "-F", "/dev/null", "-T",
         "-o", "BatchMode=yes", "-o", f"ConnectTimeout={CONNECT_TIMEOUT}", "-o", "ConnectionAttempts=1",
         "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=4",
         "-o", "IdentitiesOnly=yes", "-o", "PasswordAuthentication=no",
         "-o", "KbdInteractiveAuthentication=no", "-o", "StrictHostKeyChecking=yes",
-        "-o", f"UserKnownHostsFile={KNOWN_HOSTS}", "-o", "LogLevel=ERROR",
-        "-i", str(key), "-p", str(port), f"{REPORT_USER}@{host}",
+        "-o", f"UserKnownHostsFile={KNOWN_HOSTS}", "-o", "LogLevel=ERROR", *extra,
+        "-i", str(key), "-p", str(port), f"{REPORT_USER}@{address}",
     ]
+
+
+def tcp_open(host: str, port: int, seconds: float = ROUTE_PROBE_SECONDS) -> bool:
+    """Открывается ли TCP-соединение с портом SSH; входа и обмена ключами нет."""
+    try:
+        with socket.create_connection((host, port), timeout=seconds):
+            return True
+    except (OSError, ValueError):
+        return False
+
+
+def route_mark(target: str) -> Path:
+    return ROUTE_DIR / f"route-{target}"
+
+
+def tunnel_preferred(target: str) -> bool:
+    """Недавно публичный путь до сервера не работал: команда идёт сразу через туннель."""
+    try:
+        until = int(route_mark(target).read_text(encoding="ascii").strip())
+    except (OSError, ValueError):
+        return False
+    return 0 < until - time.time() <= ROUTE_SECONDS
+
+
+def prefer_tunnel(target: str, wanted: bool) -> None:
+    try:
+        if not wanted:
+            route_mark(target).unlink(missing_ok=True)
+            return
+        ROUTE_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+        temporary = ROUTE_DIR / f".route-{target}.{os.getpid()}"
+        temporary.write_text(f"{int(time.time()) + ROUTE_SECONDS}\n", encoding="ascii")
+        os.replace(temporary, route_mark(target))
+    except OSError:
+        pass
+
+
+def open_resting_path() -> None:
+    """Открыть туннель пути, который отдыхает в холодном резерве: иначе адрес внутри него не ответит.
+
+    Отдыхать может любой из двух путей - тот, что сейчас не несёт трафик.
+    Программа переключателя есть только в каскаде с резервным EXIT.
+    """
+    if not PATH_OPENER or not os.access(PATH_OPENER, os.X_OK):
+        return
+    try:
+        subprocess.run([PATH_OPENER, "check", "--hold", "180"], stdin=subprocess.DEVNULL,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=120, check=False)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+def hold_tunnel_open(done: threading.Event) -> None:
+    """Пока команда идёт через туннель, не давать туннелю холодного резерва закрыться."""
+    while not done.wait(ROUTE_HOLD_REFRESH_SECONDS):
+        open_resting_path()
+
+
+def choose_route(target: str) -> tuple:
+    """Каким путём идти на сервер и почему: (direct | tunnel, remembered).
+
+    direct - публичный адрес, tunnel - адрес внутри туннеля. Туннель - запасной
+    путь: он выбирается, только когда порт SSH публичного адреса не открывается
+    (или недавно связь по нему оборвалась), а порт SSH внутри туннеля
+    открывается. Иначе всё идёт как раньше, и отказ объясняется по публичному
+    пути. remembered - публичный адрес в этот раз не проверялся: действует
+    память о недавнем сбое.
+    """
+    address = TUNNEL_HOSTS.get(target) or ""
+    if not address:
+        return "direct", False
+    host, port = TARGETS[target]
+    remembered = tunnel_preferred(target)
+    if not remembered and tcp_open(host, port):
+        return "direct", False
+    open_resting_path()
+    if tcp_open(address, port):
+        return "tunnel", remembered
+    prefer_tunnel(target, False)
+    return "direct", False
 
 
 def explain_ssh_failure(target: str, text: str) -> str:
@@ -586,8 +698,19 @@ def call(tier: str, target: str, argv: list) -> int:
     }, ensure_ascii=False).encode("utf-8")
     out = Relay(sys.stdout.buffer, out_terminal)
     err = Relay(sys.stderr.buffer, sys.stderr.isatty())
+    route, remembered = choose_route(target)
+    held = threading.Event()
+    if route == "tunnel":
+        if remembered:
+            # Срок памяти не продлевается: по его истечении публичный адрес проверяется снова.
+            print(f"{title}: публичный адрес по SSH недавно не отвечал, команда идёт через туннель.",
+                  file=sys.stderr)
+        else:
+            prefer_tunnel(target, True)
+            print(f"{title}: публичный адрес по SSH не отвечает, команда идёт через туннель.", file=sys.stderr)
+        threading.Thread(target=hold_tunnel_open, args=(held,), daemon=True).start()
     try:
-        process = subprocess.Popen(ssh_command(target, key), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        process = subprocess.Popen(ssh_command(target, key, route), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                    stderr=subprocess.PIPE)
     except OSError as error:
         fail(f"ssh не запустился: {type(error).__name__}", 1)
@@ -598,18 +721,34 @@ def call(tier: str, target: str, argv: list) -> int:
         code = pump(process, {process.stdout.fileno(): out, process.stderr.fileno(): err}, timeout,
                     stop_when_broken=False)
     except KeyboardInterrupt:
+        held.set()
         stop(process)
         close_all(process.stdout, process.stderr)
         print(f"\nСвязь с сервером {title} закрыта." + finishes, file=sys.stderr)
         return 130
+    held.set()
     if code is None:
         stop(process)
         close_all(process.stdout, process.stderr)
         print(f"{title} не закончил команду за {timeout} с: связь закрыта." + finishes, file=sys.stderr)
         return 124
     close_all(process.stdout, process.stderr)
+    if code == 255 and route == "tunnel":
+        # Запасной путь не сработал. Канал из-за этого не закрывается: отказ
+        # относится к пути через туннель, а не к ключу ENTRY на сервере.
+        prefer_tunnel(target, False)
+        lines = [line for line in err.tail.strip().splitlines() if line.strip()]
+        print(f"{title} не ответил и через туннель" + (f": {clean_text(lines[-1])[:200]}" if lines else "")
+              + ". Проверка: cascade-check.", file=sys.stderr)
+        return 1
     if code == 255:
-        print(explain_ssh_failure(target, err.tail), file=sys.stderr)
+        # Связь по публичному адресу оборвалась посреди команды (так выглядит и
+        # заморозка TCP после первых килобайт): следующая команда пойдёт через туннель.
+        stalled = route == "direct" and bool(SESSION_RE.search(err.tail)) and bool(TUNNEL_HOSTS.get(target))
+        if stalled:
+            prefer_tunnel(target, True)
+        print(explain_ssh_failure(target, err.tail)
+              + (" Следующая команда пойдёт через туннель." if stalled else ""), file=sys.stderr)
         return 1
     return 128 - code if code < 0 else code
 
