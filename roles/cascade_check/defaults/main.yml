@@ -32,6 +32,16 @@ cascade_check_remote_target: >-
      else ('exit2' if ((groups['exit'] | default([])) | length > 1
                        and inventory_hostname == groups['exit'][1]) else 'exit') }}
 cascade_check_user: "{{ security_cascade_report_user }}"
+# Запасной путь управления EXIT через туннель (roles/security/defaults/main.yml):
+# адрес ENTRY внутри туннеля этого EXIT. Считается по переменным inventory, а не
+# по значениям роли security: ключи отчёта ставят и сценарии, где её нет.
+cascade_check_tunnel_source_ipv4: >-
+  {{ (awg3_peer_tunnel_address | default('') | string | trim)
+     if (awg_node_role | default('') == 'exit'
+         and (security_tunnel_management_enabled | default(true) | bool)
+         and (awg3_peer_tunnel_address | default('') | string | trim)
+             is match('^[0-9]{1,3}(\.[0-9]{1,3}){3}$'))
+     else '' }}
 cascade_check_home: /var/lib/kalimera-report
 cascade_check_ssh_port: "{{ ssh_listen_port | default(ansible_port | default(22)) }}"
 cascade_check_host_spec: >-
@@ -51,6 +61,20 @@ cascade_check_standby_port: >-
   {{ hostvars[groups['exit'][1]].ssh_listen_port |
      default(hostvars[groups['exit'][1]].ansible_port | default(22))
      if (groups['exit'] | default([]) | length > 1) else 22 }}
+# Адреса EXIT внутри туннеля: запасной путь управления с ENTRY, когда публичный
+# адрес сервера по SSH не отвечает. Выключатель читается у самого EXIT: путь
+# должен быть разрешён на его стороне (roles/security/defaults/main.yml).
+cascade_check_exit_tunnel_host: >-
+  {{ (awg3_peer_tunnel_address | default('') | string | trim)
+     if (awg_node_role | default('') == 'entry'
+         and (hostvars[groups['exit'][0]].security_tunnel_management_enabled | default(true) | bool))
+     else '' }}
+cascade_check_standby_tunnel_host: >-
+  {{ (entry_standby_exit_peer_tunnel_address | default('') | string | trim)
+     if (awg_node_role | default('') == 'entry'
+         and (groups['exit'] | default([]) | length > 1)
+         and (hostvars[groups['exit'][1]].security_tunnel_management_enabled | default(true) | bool))
+     else '' }}
 cascade_check_front_present: "{{ (groups['front'] | default([])) | length > 0 }}"
 cascade_check_front_host: >-
   {{ hostvars[groups['front'][0]].ansible_host

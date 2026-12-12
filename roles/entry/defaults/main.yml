@@ -12,6 +12,12 @@ entry_manage_awg_configs: false
 # Перезапускать только интерфейс AmneziaWG, конфигурация которого изменилась.
 # false - как раньше: любое изменение перезапускает все интерфейсы ENTRY.
 entry_awg_restart_changed_only: true
+# Отметка на ENTRY: конфигурация туннеля до EXIT изменилась, но не установлена,
+# потому что этим EXIT управляли через сам туннель (kalimera-deploy --resume
+# --via-tunnel). В файле - что отложено: entry:ИНТЕРФЕЙС от роли ENTRY и
+# exit:СЕРВЕР от роли EXIT (exit_awg_deferred_marker). По ней установщик говорит
+# об этом в конце запуска. Отметку снимает следующий запуск.
+entry_awg_deferred_marker: /var/lib/awg-iac/tunnel-config-deferred
 entry_awg_config_dir: /etc/amnezia/amneziawg
 entry_awg_backup_root: /root/config-backups/entry/awg
 entry_awg_candidate_root: /run/awg-ansible

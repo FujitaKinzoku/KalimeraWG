@@ -1864,6 +1864,9 @@ def build_tree(s: Session) -> Node:
             act("То же без сервера, который не отвечает по SSH", "kalimera-deploy --resume --skip-unreachable",
                 confirm=DEPLOY_CONFIRM,
                 note="пропустить можно только резервный EXIT и FRONT; он получит конфигурацию при следующем запуске"),
+            act("То же через туннель: публичный адрес EXIT по SSH не отвечает", "kalimera-deploy --resume --via-tunnel",
+                confirm=DEPLOY_CONFIRM,
+                note="EXIT управляется по адресу внутри туннеля; конфигурация самого туннеля не меняется"),
             act("То же и поднять общий MTU до измеренного", "kalimera-deploy --resume --raise-mtu",
                 confirm="Если путь между серверами позволяет MTU больше действующего, он будет поднят: интерфейсы "
                         "AmneziaWG на ENTRY и туннель на EXIT перезапустятся, клиенты на секунды потеряют связь. "
