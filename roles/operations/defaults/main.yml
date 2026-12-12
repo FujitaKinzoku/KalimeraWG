@@ -69,6 +69,16 @@ awg_auto_reboot_min_interval_days: 6
 # Новое ядро выдерживается столько часов после установки: ошибку в свежем ядре
 # Ubuntu обычно находят и исправляют за несколько дней.
 awg_auto_reboot_kernel_min_age_hours: 72
+# Перед перезагрузкой EXIT, который несёт зарубежный трафик, cascade-reboot
+# заранее уводит трафик на второй EXIT (exit-path works) и возвращает обычный
+# выбор пути, когда сервер загрузился и каскад прошёл проверку. false - как
+# раньше: трафик переходит сам, когда переключатель путей заметит отказ.
+cascade_reboot_drain_enabled: true
+# Плановые работы на сервере: cascade-maintenance. Отметку работ (первая строка
+# - срок) читают самовосстановление, оповещения и предохранители перезагрузки.
+kalimera_maintenance_command_path: /usr/local/sbin/cascade-maintenance
+kalimera_maintenance_dir: /var/lib/kalimera/maintenance
+kalimera_maintenance_mark_path: "{{ kalimera_maintenance_dir }}/mark"
 # Сторож зависания. systemd отмечается в устройстве сторожа; если отметок нет
 # дольше awg_watchdog_runtime_seconds (система зависла), ядро перезагружает сервер.
 # Если у сервера нет сторожа гипервизора, загружается программный softdog; если в

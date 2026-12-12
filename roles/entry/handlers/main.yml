@@ -1,13 +1,25 @@
 ---
+# Перезапускаются только интерфейсы, конфигурация которых изменилась в этом
+# запуске (entry_awg_changed_interfaces, см. tasks/manage_config.yml): клиенты
+# остальных интерфейсов и второй туннель до EXIT связь не теряют. Интерфейсы
+# между собой не связаны: у каждого своя таблица маршрутов выключена (Table =
+# off), а правила ENTRY после запуска интерфейса возвращает awg-entry-routing.
+# entry_awg_restart_changed_only: false возвращает прежнее поведение - при любом
+# изменении перезапускаются все интерфейсы.
 - name: "Перезапуск: ENTRY сервер - этап 1"
   ansible.builtin.systemd_service:
     name: "awg-quick@{{ item }}.service"
     state: restarted
   loop: >-
-    {{ [entry_client_interface] +
-       ([entry_legacy_client_interface] if entry_legacy_client_enabled | bool else []) +
-       ([entry_exit_interface] if not (awg3_transit_enabled | default(false) | bool) else []) +
-       ([entry_standby_exit_interface] if entry_standby_exit_enabled | bool else []) }}
+    {{ ([entry_client_interface] +
+        ([entry_legacy_client_interface] if entry_legacy_client_enabled | bool else []) +
+        ([entry_exit_interface] if not (awg3_transit_enabled | default(false) | bool) else []) +
+        ([entry_standby_exit_interface] if entry_standby_exit_enabled | bool else []))
+       | select('in', (entry_awg_changed_interfaces | default([]))
+                      if (entry_awg_restart_changed_only | default(true) | bool)
+                      else [entry_client_interface, entry_legacy_client_interface,
+                            entry_exit_interface, entry_standby_exit_interface])
+       | list }}
   listen: Перезапустить интерфейсы AWG ENTRY сервера
 
 # entry_legacy_client_enabled - признак времени установки: после передачи первого
@@ -23,4 +35,7 @@
   when:
     - entry_legacy_client_available | default(false) | bool
     - not (entry_legacy_client_enabled | bool)
+    - >-
+      not (entry_awg_restart_changed_only | default(true) | bool)
+      or entry_legacy_client_interface in (entry_awg_changed_interfaces | default([]))
   listen: Перезапустить интерфейсы AWG ENTRY сервера

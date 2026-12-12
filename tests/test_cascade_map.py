@@ -1036,9 +1036,11 @@ class MenuTests(MapCase):
         section = tree.children[0]
         self.assertEqual(section.title, "Серверы каскада")
         self.assertEqual(menus.titles(section), ["Карта каскада подробно", "Полная проверка каскада и обновление карты",
-                                                 "FRONT", "ENTRY", "EXIT основной", "EXIT резервный"])
+                                                 "FRONT", "ENTRY", "EXIT основной", "EXIT резервный",
+                                                 "Плановые работы: состояние", "Настройки каскада по слоям",
+                                                 "Одна настройка подробно"])
         places = {}
-        for server in section.children[2:]:
+        for server in section.children[2:6]:
             actions = [child for child in server.children if child.command]
             self.assertGreater(len(actions), 6, server.title)
             places[server.title] = {child.at for child in actions if child.at}
@@ -1049,11 +1051,11 @@ class MenuTests(MapCase):
         self.assertNotIn("Выход через WARP: состояние", front)
         primary = {child.title: child for child in section.children[4].children}
         self.assertIn("Выход через WARP: состояние", primary)
-        self.assertEqual(primary["Увести трафик с этого EXIT перед работами"].command, "exit-path use standby")
-        self.assertIn("автопереключение выключается", primary["Увести трафик с этого EXIT перед работами"].confirm)
+        self.assertEqual(primary["Закрепить трафик на другом EXIT без срока"].command, "exit-path use standby")
+        self.assertIn("автопереключение выключается", primary["Закрепить трафик на другом EXIT без срока"].confirm)
         self.assertEqual(primary["Вернуть автоматический выбор пути"].note, "путь выбирает переключатель путей")
         standby = {child.title: child for child in section.children[5].children}
-        self.assertEqual(standby["Увести трафик с этого EXIT перед работами"].command, "exit-path use primary")
+        self.assertEqual(standby["Закрепить трафик на другом EXIT без срока"].command, "exit-path use primary")
         # Действия раздела - те, что сервер принимает по каналу с ENTRY.
         for server in section.children[2:]:
             for child in server.children:
@@ -1067,13 +1069,13 @@ class MenuTests(MapCase):
         self.server.paths = paths(standby={"fail": 2})
         section = self.tree(self.document()).children[0]
         primary = {child.title: child for child in section.children[4].children}
-        self.assertNotIn("Увести трафик с этого EXIT перед работами", primary)
+        self.assertNotIn("Закрепить трафик на другом EXIT без срока", primary)
         refusal = primary["Увести трафик с этого EXIT нельзя"]
         self.assertFalse(refusal.command)
         self.assertIn("холодный резерв, туннель закрыт · на последней проверке не отвечал", refusal.text)
         # С резервного на исправный основной трафик увести можно.
         standby = {child.title: child for child in section.children[5].children}
-        self.assertIn("Увести трафик с этого EXIT перед работами", standby)
+        self.assertIn("Закрепить трафик на другом EXIT без срока", standby)
         # Закреплённый путь назван там, где его снимают.
         self.server.paths = paths(mode="standby", active="standby", standby={"cold": False})
         pinned = self.tree(self.document()).children[0]
@@ -1136,7 +1138,8 @@ class MenuTests(MapCase):
         self.assertNotIn("связь проверена", screen.text)
         self.assertNotIn("не сверена", screen.text)
         section = self.tree(document, role="exit").children[0]
-        self.assertEqual(menus.titles(section), ["Карта каскада подробно", "EXIT основной"])
+        self.assertEqual(menus.titles(section), ["Карта каскада подробно", "EXIT основной",
+                                                 "Плановые работы: состояние"])
         self.assertEqual({child.at for child in section.children[1].children if child.command}, {"local"})
 
     def test_map_is_requested_only_where_it_is_shown(self) -> None:

@@ -60,6 +60,11 @@ readonly controller_backup_stale_days={{ (awg_controller_backup_stale_days | def
 readonly revision_file={{ (kalimera_revision_path | default('/etc/kalimera/revision.json')) | quote }}
 readonly revision_attempt_file={{ (kalimera_revision_attempt_path | default('/etc/kalimera/revision-attempt.json')) | quote }}
 readonly deploy_marker={{ (kalimera_deploy_marker_path | default('/run/kalimera-deploy.active')) | quote }}
+# Отметка плановых работ на этом сервере (cascade-maintenance): первая строка -
+# срок в секундах эпохи.
+readonly works_mark={{ (kalimera_maintenance_mark_path | default('/var/lib/kalimera/maintenance/mark')) | quote }}
+# Что действует на сервере и откуда: строку отчёта собирает kalimera-settings.
+readonly settings_command={{ (kalimera_settings_command_path | default('/usr/local/sbin/kalimera-settings')) | quote }}
 
 {% raw %}
 usage() { echo 'Использование: kalimera-report --tsv'; }
@@ -423,6 +428,36 @@ check_revision() {
     add OK 'ревизия конфигурации' "$id · версия ${version:-неизвестна} · применена ${time:-неизвестно когда}"
 }
 
+# Плановые работы на этом сервере: замечание, а не отказ. Пока отметка действует,
+# сервер не шлёт свои сообщения и самовосстановление ничего не исправляет: это
+# должно быть видно в отчёте вместе с названием сервера. Отметка с истёкшим
+# сроком, пустая или записанная иначе не действует.
+check_works() {
+    local until=''
+    [[ -r "$works_mark" ]] || return 0
+    IFS= read -r until <"$works_mark" || true
+    [[ "$until" =~ ^[0-9]{1,12}$ ]] || return 0
+    # Срок дальше наибольшего (720 минут и запас на расхождение часов) не действует.
+    (( until > $(date +%s) && until - $(date +%s) <= 43500 )) || return 0
+    add WARN 'идут плановые работы' \
+        "до $(date -d "@$until" '+%H:%M'): сообщения сервера в Telegram и самовосстановление приостановлены" \
+        'закончить и проверить сервер: на ENTRY cascade-maintenance finish'
+}
+
+# Локальные настройки сервера: что действует вместо конфигурации каскада. Строку
+# собирает kalimera-settings --report (поля через US, как у самовосстановления):
+# правила «локальное главнее» описаны в одном месте.
+check_settings() {
+    local line status='' label='' value='' hint=''
+    [[ -x "$settings_command" ]] || return 0
+    line="$("$settings_command" --report 2>/dev/null || true)"
+    [[ -n "$line" ]] || return 0
+    IFS=$'\x1f' read -r status label value hint <<<"$line" || true
+    case "$status" in
+        OK|WARN) add "$status" "$label" "$value" "$hint" ;;
+    esac
+}
+
 check_updates() {
     local level component message action
     [[ -r "$updates_state" ]] || return 0
@@ -673,6 +708,8 @@ main() {
     check_memory
     check_self_heal
     check_revision
+    check_works
+    check_settings
     check_updates
     check_telegram
     check_health

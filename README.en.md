@@ -536,6 +536,8 @@ proxy-address add 203.0.113.0/24   # an address or a network through the Russian
 | Maintenance | `maintenance`, `update-all` |
 | Maintenance time (ENTRY only) | `maintenance-time 02:20 Asia/Manila`, `maintenance-time show` |
 | Cascade reboot (ENTRY only) | `cascade-reboot`: check without rebooting; `cascade-reboot --yes`; `cascade-reboot status`; `cascade-reboot auto on`, `auto off` |
+| Planned works on a server | on ENTRY: `cascade-maintenance start exit --minutes 45` (checks the server, moves traffic off the EXIT, pauses its alerts; asks for the sudo password), `cascade-maintenance`, `cascade-maintenance finish`; see [docs/operations.en.md](docs/operations.en.md#planned-works-on-a-server) |
+| What is in force and where it comes from | `kalimera-settings`: cascade configuration values and local changes on the server; on ENTRY `kalimera-settings layers` shows settings by layer (cascade, role, server); see [docs/settings.md](docs/settings.md) |
 | Controller state backup | on ENTRY: `controller-backup`, `controller-backup key` (asks for the sudo password); on EXIT or FRONT: `controller-backup export > controller.kbk` |
 | Component updates | `kalimera-updates install kernel`, `kalimera-deploy --resume --update-amneziawg`, `--update-xray`, `--update-sing-box` |
 

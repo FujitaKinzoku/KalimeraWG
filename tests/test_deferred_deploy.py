@@ -249,21 +249,33 @@ class PlaybookTests(unittest.TestCase):
     def test_agreed_mtu_never_rises_while_the_standby_path_is_not_measured(self) -> None:
         names = [task.get("name") for task in self.play["tasks"]]
         order = ["Выбор минимального результата обоих направлений",
-                 "Чтение прежнего согласованного MTU при отложенном резервном EXIT",
-                 "Прежний согласованный MTU этого сервера",
-                 "Общий MTU не выше прежнего при отложенном резервном EXIT",
+                 "Измеренный общий MTU до ограничения прежним значением",
+                 "Чтение действующего согласованного MTU",
+                 "Действующий согласованный MTU этого сервера",
+                 "Общий MTU не выше действующего",
                  "Согласование MTU клиентского интерфейса с каскадом",
                  "Сохранение результата MTU на серверах"]
         positions = [names.index(name) for name in order]
         self.assertEqual(positions, sorted(positions))
-        for name in order[1:4]:
+        for name in order[2:5]:
             task = self.play["tasks"][names.index(name)]
-            # Обычный запуск этих задач не выполняет: поведение без ключа прежнее.
-            self.assertIn("awg_mtu_standby_deferred | bool", task["when"])
-        limit = self.play["tasks"][names.index(order[3])]["ansible.builtin.set_fact"]
+            self.assertIn("awg_mtu_hold_ceiling | bool", task["when"])
+        limit = self.play["tasks"][names.index(order[4])]["ansible.builtin.set_fact"]
         for value in limit.values():
             self.assertIn("| min", value)
             self.assertIn("select('gt', 0)", value)
+        # Отложенный резервный EXIT держит потолок всегда, и ключ --raise-mtu его не снимает.
+        ceiling = " ".join(self.play["vars"]["awg_mtu_hold_ceiling"].split())
+        self.assertTrue(ceiling.startswith("{{ (awg_mtu_standby_deferred | bool) or"), ceiling)
+        self.assertIn("(awg_mtu_keep_stable | default(true) | bool) and not (awg_mtu_raise | default(false) | bool)",
+                      ceiling)
+        # Чьё действующее значение служит потолком: при пропущенном резервном EXIT -
+        # всех участников, для правила «сам только вниз» - одного ENTRY.
+        hosts = " ".join(self.play["vars"]["awg_mtu_ceiling_hosts"].split())
+        self.assertIn("awg_mtu_participants if (awg_mtu_standby_deferred | bool)", hosts)
+        self.assertIn("select('in', groups['entry'] | default([]))", hosts)
+        for value in limit.values():
+            self.assertIn("awg_mtu_ceiling_hosts | map('extract', hostvars,", value)
 
     def test_skipped_share_holder_keeps_its_pinned_host_key(self) -> None:
         template = (ROOT / "roles/runtime_secrets/templates/known_hosts.j2").read_text(encoding="utf-8")
@@ -336,7 +348,9 @@ class PlaybookTests(unittest.TestCase):
                  "awg_mtu_previous_outer"}
         inventory = self.INVENTORY_VARIABLES | {"runtime_secrets_share_index"}
         extract = re.compile(r"map\('extract', hostvars, '(\w+)'\)")
-        from_participants = re.compile(r"awg_mtu_participants\s*\|\s*map\('extract', hostvars, '(\w+)'\)")
+        # awg_mtu_ceiling_hosts - часть того же списка участников (см. переменные сценария).
+        from_participants = re.compile(
+            r"awg_mtu_(?:participants|ceiling_hosts)\s*\|\s*map\('extract', hostvars, '(\w+)'\)")
         seen = set()
         for name, number, line in self.sources():
             for match in extract.finditer(line):
@@ -353,6 +367,10 @@ class PlaybookTests(unittest.TestCase):
             total = len(re.findall(rf"map\('extract', hostvars, '{attribute}'\)", collapsed))
             bound = sum(1 for match in from_participants.finditer(collapsed) if match.group(1) == attribute)
             self.assertEqual((attribute, bound), (attribute, total))
+        ceiling = " ".join(next(play for play in SITE if play.get("name") ==
+                                "Двустороннее согласование MTU между ENTRY и EXIT")["vars"]["awg_mtu_ceiling_hosts"].split())
+        self.assertEqual(ceiling, "{{ awg_mtu_participants if (awg_mtu_standby_deferred | bool) else "
+                                  "(awg_mtu_participants | select('in', groups['entry'] | default([])) | list) }}")
 
 
 # ansible-playbook лежит рядом с интерпретатором тестов (то же окружение, что у
@@ -384,11 +402,12 @@ class RealAnsibleTests(unittest.TestCase):
         (self.work / "out").mkdir()
         mtu_play = next(play for play in SITE if play.get("name") == "Двустороннее согласование MTU между ENTRY и EXIT")
         wanted = ("Выбор минимального результата обоих направлений",
-                  "Чтение прежнего согласованного MTU при отложенном резервном EXIT",
-                  "Прежний согласованный MTU этого сервера",
-                  "Общий MTU не выше прежнего при отложенном резервном EXIT")
+                  "Измеренный общий MTU до ограничения прежним значением",
+                  "Чтение действующего согласованного MTU",
+                  "Действующий согласованный MTU этого сервера",
+                  "Общий MTU не выше действующего")
         mtu_tasks = [task for task in mtu_play["tasks"] if task.get("name") in wanted]
-        self.assertEqual(len(mtu_tasks), 4)
+        self.assertEqual(len(mtu_tasks), 5)
         role = yaml.safe_load((ROOT / "roles/runtime_secrets/tasks/main.yml").read_text(encoding="utf-8"))
         key_names = ("Чтение прежних host keys держателей долей", "Прежние строки host keys отложенных держателей",
                      "У каждого отложенного держателя есть прежний закреплённый ключ",
@@ -411,7 +430,8 @@ class RealAnsibleTests(unittest.TestCase):
         tasks.append({"name": "Итог сервера", "ansible.builtin.copy": {
             "dest": "{{ stand }}/out/{{ inventory_hostname }}.json",
             "content": "{{ {'peers': awg_mtu_peer_ipv4s, 'participants': awg_mtu_participants, "
-                       "'transit': awg3_shared_effective_mtu | int} | to_json }}"},
+                       "'transit': awg3_shared_effective_mtu | int, "
+                       "'measured': awg_mtu_measured_effective | int} | to_json }}"},
             "when": "awg_node_role in ['entry', 'exit']"})
         plays = [
             {"name": "MTU", "hosts": "all", "gather_facts": False, "vars": mtu_play["vars"], "tasks": tasks},
@@ -425,7 +445,8 @@ class RealAnsibleTests(unittest.TestCase):
         (self.work / "play.yml").write_text(yaml.safe_dump(plays, allow_unicode=True, sort_keys=False), encoding="utf-8")
 
     def run_play(self, standby_effective: int, deferred: list, previous: int | None,
-                 known_hosts: str | None) -> tuple[int, dict, str, str]:
+                 known_hosts: str | None, extra: tuple = (),
+                 previous_by_host: dict | None = None, previous_text: str | None = None) -> tuple[int, dict, str, str]:
         def server(name: str, address: str, role: str, effective: int = 1420, **extra: object) -> dict:
             return {"ansible_connection": "local", "ansible_host": address, "ssh_listen_port": 56777,
                     "awg_node_role": role, "fake_outer": 1500, "fake_effective": effective,
@@ -446,8 +467,11 @@ class RealAnsibleTests(unittest.TestCase):
         for name in ("entry-managed", "exit-managed"):
             state = self.work / "state" / name
             state.mkdir(parents=True, exist_ok=True)
-            if previous is not None:
-                (state / "mtu.yml").write_text(f"shared_outer_pmtu: 1460\ntransit_mtu: {previous}\n", encoding="utf-8")
+            saved = (previous_by_host or {}).get(name, previous)
+            if previous_text is not None:
+                (state / "mtu.yml").write_text(previous_text, encoding="utf-8")
+            elif saved is not None:
+                (state / "mtu.yml").write_text(f"shared_outer_pmtu: 1460\ntransit_mtu: {saved}\n", encoding="utf-8")
         pinned = self.work / "state" / "known_hosts"
         if known_hosts is not None:
             pinned.write_text(known_hosts, encoding="utf-8")
@@ -458,7 +482,8 @@ class RealAnsibleTests(unittest.TestCase):
                            ANSIBLE_HOME=str(self.work / "home"),
                            ANSIBLE_LOCAL_TEMP=str(self.work / "tmp"), ANSIBLE_REMOTE_TEMP=str(self.work / "tmp"))
         result = subprocess.run([ANSIBLE_PLAYBOOK, "-i", str(self.work / "hosts.yml"),
-                                 str(self.work / "play.yml"), "-e", "awg_adoption_mode=apply", *arguments],
+                                 str(self.work / "play.yml"), "-e", "awg_adoption_mode=apply", *arguments,
+                                 *[part for value in extra for part in ("-e", value)]],
                                 capture_output=True, text=True, cwd=self.work, env=environment, timeout=300, check=False)
         outputs = {item.stem: json.loads(item.read_text(encoding="utf-8")) for item in (self.work / "out").glob("*.json")}
         return (result.returncode, outputs, pinned.read_text(encoding="utf-8") if pinned.exists() else "",
@@ -475,7 +500,84 @@ class RealAnsibleTests(unittest.TestCase):
                                                f"[198.51.100.40]:56777 {self.KEYS['exit-standby-managed']}",
                                                f"[203.0.113.30]:56777 {self.KEYS['front-managed']}"])
         self.assertNotIn("Чтение прежних host keys", log)
-        self.assertNotIn("прежнего согласованного MTU", log)
+        # Действующего MTU ещё нет (первый запуск): применяется измеренный.
+        self.assertEqual({item["measured"] for item in out.values()}, {1380})
+
+    def test_measured_mtu_above_the_current_one_is_not_applied_by_itself(self) -> None:
+        # Действует 1380, путь теперь позволяет 1420: обычный запуск ничего не
+        # поднимает, интерфейсы AmneziaWG не перезапускаются.
+        code, out, _pinned, log = self.run_play(1420, [], 1380, None)
+        self.assertEqual(code, 0, log[-1500:])
+        self.assertEqual({item["transit"] for item in out.values()}, {1380})
+        self.assertEqual({item["measured"] for item in out.values()}, {1420}, "измеренное значение не потеряно")
+
+    def test_raise_flag_applies_the_measured_mtu(self) -> None:
+        code, out, _pinned, log = self.run_play(1420, [], 1380, None, extra=("awg_mtu_raise=true",))
+        self.assertEqual(code, 0, log[-1500:])
+        self.assertEqual({item["transit"] for item in out.values()}, {1420})
+
+    def test_measured_mtu_below_the_current_one_is_applied_at_once(self) -> None:
+        code, out, _pinned, log = self.run_play(1340, [], 1420, None)
+        self.assertEqual(code, 0, log[-1500:])
+        self.assertEqual({item["transit"] for item in out.values()}, {1340})
+
+    def test_stale_value_on_an_exit_does_not_lower_the_cascade(self) -> None:
+        # На EXIT, который раньше стоял в другом каскаде, остался файл с меньшим
+        # значением. Потолок правила «сам только вниз» - действующее значение ENTRY.
+        code, out, _pinned, log = self.run_play(1420, [], 1420, None, previous_by_host={"exit-managed": 1280})
+        self.assertEqual(code, 0, log[-1500:])
+        self.assertEqual({item["transit"] for item in out.values()}, {1420})
+
+    def test_value_of_entry_is_the_ceiling(self) -> None:
+        code, out, _pinned, log = self.run_play(1420, [], 1420, None, previous_by_host={"entry-managed": 1380})
+        self.assertEqual(code, 0, log[-1500:])
+        self.assertEqual({item["transit"] for item in out.values()}, {1380})
+
+    def test_ceiling_of_a_skipped_standby_counts_every_participant(self) -> None:
+        # Путь до пропущенного резервного EXIT не измерен: потолок, как и раньше, -
+        # наименьшее действующее значение среди участников.
+        code, out, _pinned, log = self.run_play(
+            1420, ["exit-standby-managed"], 1420,
+            self.OLD_STANDBY + "\n[198.51.100.20]:56777 ssh-ed25519 OLD\n", previous_by_host={"exit-managed": 1380})
+        self.assertEqual(code, 0, log[-1500:])
+        self.assertEqual({item["transit"] for item in out.values()}, {1380})
+
+    def test_damaged_saved_file_does_not_stop_the_run(self) -> None:
+        # Файл теперь читается при каждом обычном запуске: повреждённый не должен
+        # останавливать deploy. Действующего значения в нём нет - применяется измеренное.
+        for text in ("transit_mtu: [1380\nshared_outer_pmtu: {\n", ": : :\n\ttransit_mtu 1380\n", "",
+                     "transit_mtu: много\n", "transit_mtu: 99999999999\n"):
+            with self.subTest(text=text):
+                code, out, _pinned, log = self.run_play(1420, [], None, None, previous_text=text)
+                self.assertEqual(code, 0, log[-1500:])
+                self.assertEqual({item["transit"] for item in out.values()}, {1420})
+
+    def test_saved_value_is_read_among_other_lines(self) -> None:
+        text = "# состояние MTU\ndirectional_outer_pmtu: 1500\nshared_outer_pmtu: 1460\ntransit_mtu: 1380\nclient_mtu: 1380\n"
+        code, out, _pinned, log = self.run_play(1420, [], None, None, previous_text=text)
+        self.assertEqual(code, 0, log[-1500:])
+        self.assertEqual({item["transit"] for item in out.values()}, {1380})
+
+    def test_file_written_by_the_playbook_is_read_back(self) -> None:
+        # Строки файла - те, что пишет сама задача «Сохранение результата MTU на серверах».
+        play = next(play for play in SITE if play.get("name") == "Двустороннее согласование MTU между ENTRY и EXIT")
+        save = next(task for task in play["tasks"] if task.get("name") == "Сохранение результата MTU на серверах")
+        content = save["ansible.builtin.copy"]["content"]
+        self.assertIn("\ntransit_mtu: {{ awg3_shared_effective_mtu }}\n", "\n" + content)
+        self.assertIn("\nshared_outer_pmtu: {{ awg3_shared_outer_pmtu }}\n", "\n" + content)
+
+    def test_switch_returns_the_old_behaviour(self) -> None:
+        code, out, _pinned, log = self.run_play(1420, [], 1380, None, extra=("awg_mtu_keep_stable=false",))
+        self.assertEqual(code, 0, log[-1500:])
+        self.assertEqual({item["transit"] for item in out.values()}, {1420})
+
+    def test_raise_flag_does_not_lift_the_ceiling_of_a_skipped_standby(self) -> None:
+        code, out, _pinned, log = self.run_play(
+            1380, ["exit-standby-managed"], 1380,
+            self.OLD_STANDBY + "\n[198.51.100.20]:56777 ssh-ed25519 OLD\n", extra=("awg_mtu_raise=true",))
+        self.assertEqual(code, 0, log[-1500:])
+        # Остальные серверы измерили 1420, но путь до резервного EXIT не измерен.
+        self.assertEqual({item["transit"] for item in out.values()}, {1380})
 
     def test_skipped_standby_is_left_out_and_keeps_its_pinned_key(self) -> None:
         code, out, pinned, log = self.run_play(1380, ["exit-standby-managed"], 1380,

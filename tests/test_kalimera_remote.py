@@ -49,6 +49,7 @@ TOOLS = (
     "ru-direct-ports", "domain-route", "f2b-reset", "ssh-key-audit", "kalimera-secretctl", "self-heal",
     "cascade-check", "kalimera-updates", "transport-guard", "reverse-probe", "exit-warp", "exit-path",
     "proxy-trackers", "client-direct", "vless-user", "soax-auto", "telegram-test", "fail2ban-client",
+    "cascade-maintenance", "kalimera-settings",
 )
 
 
@@ -126,6 +127,8 @@ VIEW = (
     ["vless-user", "route", "example.com"], ["vless-user", "route", "--json", "example.com", "a.example.org"],
     ["vless-user", "direct", "phone"], ["vless-user", "direct", "phone", "show"],
     ["vless-user", "direct", "phone", "check", "example.com", "vk.com"],
+    ["cascade-maintenance"], ["cascade-maintenance", "status"], ["cascade-maintenance", "status", "--json"],
+    ["kalimera-settings"], ["kalimera-settings", "--json"],
 )
 ADMIN = (
     ["self-heal", "run"], ["self-heal", "on"], ["self-heal", "off"], ["kalimera-updates", "install", "kernel"],
@@ -145,6 +148,9 @@ ADMIN = (
     ["vless-user", "direct", "phone", "restore", "vk.com"], ["vless-user", "direct", "phone", "groups", "gov,banks"],
     ["vless-user", "direct", "phone", "groups", "default"], ["vless-user", "direct", "phone", "reset"],
     ["vless-user", "delete", "phone", "--yes"],
+    # Отметка плановых работ: её ставит и снимает cascade-maintenance на ENTRY.
+    ["cascade-maintenance", "mark", "begin", "60"], ["cascade-maintenance", "mark", "begin", "720"],
+    ["cascade-maintenance", "mark", "end"],
 )
 REFUSED = (
     [], ["bash"], ["sh", "-c", "id"], ["vless-user"], ["vless-user", "backup"], ["vless-user", "sync"],
@@ -162,6 +168,13 @@ REFUSED = (
     ["ssh-key-audit", "delete", "SHA256:abc"], ["kalimera-deploy", "--resume"], ["cascade-reboot", "--yes"],
     ["vpn-user", "list"], ["ru-domain", "add", "example.com"], ["controller-backup"], ["controller-backup", "key"],
     ["kalimera-status", "--render", "x"], ["f2b-reset", "999.1.1.1"], ["update-all", "--help"],
+    # Работы на другом сервере начинает и заканчивает только ENTRY: через канал
+    # идёт одна отметка, без текста причины и с числом минут.
+    ["cascade-maintenance", "start"], ["cascade-maintenance", "start", "exit"], ["cascade-maintenance", "finish"],
+    ["cascade-maintenance", "finish", "--force"], ["cascade-maintenance", "mark", "begin"],
+    ["cascade-maintenance", "mark", "begin", "0"], ["cascade-maintenance", "mark", "begin", "60", "причина"],
+    ["cascade-maintenance", "mark", "begin", "1e3"], ["cascade-maintenance", "mark", "end", "5"],
+    ["kalimera-settings", "layers"], ["kalimera-settings", "--report"],
 )
 
 
@@ -294,7 +307,11 @@ class OutputTests(unittest.TestCase):
         # Вид вывода переменной не навязывается: вложенные команды, чей вывод
         # разбирают другие программы, остаются с прежним текстом.
         self.assertEqual(set(plain), {"PATH", "HOME", "LOGNAME", "USER", "LANG", "LESSHISTFILE", "PAGER",
-                                      "SYSTEMD_PAGER", "TERM"})
+                                      "SYSTEMD_PAGER", "TERM", "KALIMERA_REMOTE_KIND"})
+        # Шлюз сервера узнаёт, каким ключом открыт канал; всё незнакомое - просмотр.
+        self.assertEqual(plain["KALIMERA_REMOTE_KIND"], "view")
+        self.assertEqual(environment_of(None, "admin")["KALIMERA_REMOTE_KIND"], "admin")
+        self.assertEqual(environment_of((120, 40), "root")["KALIMERA_REMOTE_KIND"], "view")
         self.assertEqual((plain["LESSHISTFILE"], plain["PAGER"]), ("-", "cat"))
         self.assertNotIn("KALIMERA_REPORT_STYLE", fancy)
 
@@ -452,6 +469,23 @@ class ChannelTests(unittest.TestCase):
         code, out, err = self.call("password", "front", "vless-user", "export", "phone")
         self.assertEqual((code, out, err), (0, '{"secret": "профиль"}\n', "пояснение\n"))
         self.assertIn(f"-i {self.admin_key} ", self.log("ssh-calls.log")[0])
+
+    def test_gateway_learns_which_key_opened_the_channel(self) -> None:
+        # Отметку плановых работ шлюз сервера принимает только по ключу изменений:
+        # его выдаёт ENTRY после пароля sudo.
+        code, _out, err = self.call("password", "front", "cascade-maintenance", "mark", "begin", "30")
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(self.log("gateway-calls.log")[-1], "cascade-maintenance mark begin 30")
+        self.assertIn("KALIMERA_REMOTE_KIND=admin", self.log("gateway-env"))
+        # Просмотр остаётся просмотром, каким бы уровнем его ни отправили.
+        for tier in ("open", "password"):
+            self.assertEqual(self.call(tier, "front", "cascade-maintenance", "status")[0], 0)
+            self.assertIn("KALIMERA_REMOTE_KIND=view", self.log("gateway-env"))
+            self.assertNotIn("KALIMERA_REMOTE_KIND=admin", self.log("gateway-env"))
+        # И на самом сервере: команда просмотра, пришедшая по ключу изменений, прав изменения не получает.
+        request = {"version": 1, "argv": ["cascade-maintenance", "status"], "input": "", "terminal": None}
+        self.assertEqual(self.serve(program("front"), "admin", request)[0], 0)
+        self.assertIn("KALIMERA_REMOTE_KIND=view", self.log("gateway-env"))
 
     def test_server_refuses_a_change_sent_with_the_view_key(self) -> None:
         # Даже если ENTRY ошибётся и отправит изменение ключом просмотра, сервер

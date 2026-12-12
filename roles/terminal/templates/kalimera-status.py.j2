@@ -687,6 +687,21 @@ REBOOT_NOTICE_MARK = Path("/run/kalimera-reboot-notified")
 TELEGRAM_NOTIFIER = "/usr/local/sbin/awg-telegram-monitor"
 
 
+WORKS_MARK = Path({{ kalimera_maintenance_mark_path | default('/var/lib/kalimera/maintenance/mark') | to_json }})
+
+
+def works_mark_active() -> bool:
+    """Действует ли на этом сервере отметка плановых работ (первая строка файла - срок)."""
+    try:
+        first = WORKS_MARK.read_text(encoding="utf-8").split("\n", 1)[0].strip()
+    except (OSError, ValueError):
+        return False
+    if not re.fullmatch(r"[0-9]{1,12}", first):
+        return False
+    # Срок дальше наибольшего (720 минут и запас на расхождение часов) не действует.
+    return 0 < int(first) - time.time() <= 43500
+
+
 def send_telegram_reboot_notification() -> None:
     """Сообщить в Telegram, что серверу нужна перезагрузка: один раз на каждое требование.
 
@@ -705,6 +720,10 @@ def send_telegram_reboot_notification() -> None:
     except OSError:
         pass
     if not os.access(TELEGRAM_NOTIFIER, os.X_OK):
+        return
+    # Плановые работы на этом сервере: его сообщения сейчас не уходят. Отметка
+    # «сообщено» не ставится, и сообщение уйдёт при первом входе после работ.
+    if works_mark_active():
         return
     node_role = CONFIG.get("role", "SERVER").upper()
     try:
@@ -1154,7 +1173,27 @@ def live_rows(full: bool = False) -> list[tuple[str, str, str]]:
     revision = revision_row()
     if revision is not None and (full or revision[2] == "WARN"):
         rows.append(revision)
+    # Плановые работы видны и при входе: сервер под работами не шлёт сообщений и
+    # не чинит себя сам, и об этом нужно знать, не открывая карту.
+    works = works_row()
+    if works is not None:
+        rows.append(works)
     return rows
+
+
+def works_row() -> tuple[str, str, str] | None:
+    """Строка о плановых работах: на ENTRY - о любом сервере каскада, иначе - об этом."""
+    works = maintenance_state()
+    if works is None:
+        return None
+    name = next((node["title"] for node in cascade_nodes() if node["id"] == works["node"]), "сервер")
+    here = works["node"] == ("exit2" if (ROLE == "exit" and CONFIG["exit_position"] == "standby") else ROLE)
+    finish = "закончить: cascade-maintenance finish" + ("" if ROLE == "entry" or here else " на ENTRY")
+    if works["expired"]:
+        return "Плановые работы", f"{name}: срок вышел, сервер после работ не проверен · {finish}", "WARN"
+    return ("Плановые работы", f"{name}: ещё {format_span(works['left'])}"
+            + (" · зарубежный трафик уведён" if works["moved"] else "")
+            + (f" · зарубежный трафик {works['traffic']}" if works.get("traffic") else "") + f" · {finish}", "WARN")
 
 
 def client_rows() -> list[tuple[str, str, str]]:
@@ -1491,9 +1530,20 @@ def command_catalogue() -> list[tuple[str, list[tuple[str, str]]]]:
             ("awg-health --strict", "строгая проверка туннелей, маршрутов, DNS и UFW", True),
             ("server-audit", "службы, диск, systemd, UFW, Fail2Ban и целостность файлов", True),
             ("self-heal status|run|on|off", "самовосстановление: что исправлено само и что нет", True),
+            ("kalimera-settings", "что действует на этом сервере и откуда: конфигурация каскада или местная команда", True),
+            ("kalimera-settings layers [ИМЯ|--all]",
+             "настройки каскада по слоям: каскад, роль, сервер; исключения по серверам", entry),
         ]),
         ("КАСКАД: ПРОВЕРКА И ОБСЛУЖИВАНИЕ", [
             ("cascade-check", "полная проверка всего каскада; итог OK / WARN / FAIL", entry),
+            ("cascade-maintenance", "плановые работы: идут ли, на каком сервере и до какого времени", True),
+            ("cascade-maintenance start СЕРВЕР [--minutes N]",
+             "начать работы на entry, exit, exit2 или front: проверка, увод трафика с EXIT, пауза оповещений "
+             "(пароль sudo)", entry),
+            ("cascade-maintenance start [--minutes N]",
+             "отметить работы на этом сервере: пауза его оповещений и самовосстановления", not entry),
+            ("cascade-maintenance finish [--force]",
+             "проверить сервер после работ и закончить их" + (" (пароль sudo)" if entry else ""), True),
             ("cascade-reboot", "порядок перезагрузки и проверка без перезагрузки", entry),
             ("cascade-reboot --yes", "перезагрузить FRONT, EXIT и ENTRY по очереди", entry),
             ("cascade-reboot --yes --force", "то же, но продолжать несмотря на ошибки проверки", entry),
@@ -1508,9 +1558,12 @@ def command_catalogue() -> list[tuple[str, list[tuple[str, str]]]]:
             ("exit-path status", "через какой EXIT идёт трафик и состояние обоих туннелей", standby),
             ("exit-path check", "проверить туннель холодного резерва сейчас", standby and CONFIG["cold_standby"]),
             ("exit-path drill", "учебное переключение на резервный путь на 5 минут", standby),
-            ("exit-path use standby|primary", "закрепить путь на время работ с сервером", standby),
+            ("exit-path use standby|primary", "закрепить путь до команды exit-path auto", standby),
             ("exit-path prefer standby|primary", "какой EXIT обычный: трафик идёт и возвращается на него", standby),
             ("exit-path auto", "вернуть автоматический выбор пути", standby),
+            ("exit-path works primary|standby [--minutes N]",
+             "увести трафик с сервера на срок работ; по истечении срока выбор пути вернётся сам", standby),
+            ("exit-path works off", "закончить работы: выбор пути по обычным правилам", standby),
             ("exit-path speed", "скорость через каждый путь", standby),
             ("exit-path transport-drill", "учебный переход туннеля на запасной транспорт", standby and fallback),
             ("exit-path retest", "проверить прямой транспорт пути, идущего запасным", standby and fallback),
@@ -1605,6 +1658,8 @@ def command_catalogue() -> list[tuple[str, list[tuple[str, str]]]]:
             ("kalimera-deploy --resume", "повторно применить текущий выпуск ко всем серверам", entry),
             ("kalimera-deploy --resume --skip-unreachable",
              "то же без резервного EXIT или FRONT, если он не отвечает по SSH; он догонит позже", entry),
+            ("kalimera-deploy --resume --raise-mtu",
+             "то же и поднять общий MTU до измеренного; без ключа MTU сам меняется только вниз", entry),
             ("kalimera-deploy --attach", "ход идущего deploy и его итог, в том числе после обрыва SSH", entry),
             ("kalimera-deploy --resume --update-amneziawg", "пакеты AmneziaWG на ENTRY и EXIT, клиенты не меняются", entry),
             ("kalimera-deploy --resume --update-xray", "последний стабильный Xray на FRONT с откатом", has_front),
@@ -1998,6 +2053,42 @@ def entry_heard() -> bool | None:
     return (not silent) if isinstance(silent, bool) else None
 
 
+MAINTENANCE_COMMAND = {{ kalimera_maintenance_command_path | default('/usr/local/sbin/cascade-maintenance') | to_json }}
+
+
+def maintenance_state() -> dict | None:
+    """Плановые работы (cascade-maintenance status --json): на каком сервере и сколько осталось.
+
+    На ENTRY - работы, которые он начал на любом сервере каскада; на EXIT и FRONT
+    - только отметка этого сервера. None - работ нет или программа не ответила:
+    карта тогда ничего о работах не утверждает.
+    """
+    result = run([MAINTENANCE_COMMAND, "status", "--json"], timeout=5)
+    if result is None or result.returncode != 0:
+        return None
+    try:
+        document = json.loads(result.stdout)
+        works, mark = document.get("works"), document.get("local")
+        now = time.time()
+        if isinstance(works, dict) and works.get("server") in ("entry", "exit", "exit2", "front"):
+            until = float(works["until"])
+            # Уведён ли трафик, программа берёт у переключателя путей сейчас, а не
+            # из записи о начале работ: увод могли снять, а трафик - вернуться.
+            traffic = str(works.get("traffic") or "")
+            return {"node": works["server"], "expired": until <= now, "left": max(0, int(until - now)),
+                    "moved": traffic == "away",
+                    "traffic": "" if traffic in ("away", "none", "elsewhere", "") else clean_cell(
+                        str(works.get("traffic_text") or ""))[:200],
+                    "reason": clean_cell(str(works.get("reason") or ""))[:120]}
+        if isinstance(mark, dict) and mark.get("active") is True:
+            until = float(mark["until"])
+            return {"node": str(document.get("server") or ""), "expired": False, "left": max(0, int(until - now)),
+                    "moved": False, "traffic": "", "reason": clean_cell(str(mark.get("reason") or ""))[:120]}
+    except (ValueError, KeyError, TypeError, AttributeError, OverflowError):
+        return None
+    return None
+
+
 def node_traffic(node: dict, paths: dict | None) -> dict:
     """Что известно о трафике через сервер без обращения к нему.
 
@@ -2082,6 +2173,11 @@ def cascade_document(refresh: bool = False) -> dict:
     expected = expected_revision()
     problems: list[dict] = []
     checked = utc_clock(cache["time"]) if cache else ""
+    # Плановые работы: сервер под работами молчит и не несёт трафик намеренно.
+    # Его отказы показаны замечаниями, а не отказом каскада; срок работ, который
+    # вышел без проверки сервера, - отдельное замечание.
+    works = maintenance_state()
+    busy = works["node"] if works and not works["expired"] else ""
     for node in nodes:
         segment = node["segment"]
         if node["local"]:
@@ -2102,12 +2198,16 @@ def cascade_document(refresh: bool = False) -> dict:
             advice = ("сервер и его сеть: консоль хостинга. Идёт ли VLESS через FRONT, с ENTRY не видно"
                       if node["id"] == "front"
                       else "сервер и его сеть: консоль хостинга. Несёт ли он трафик - столбец «Трафик»")
-            problems.append({"server": node["title"], "node": node["id"], "level": "FAIL", "kind": "management",
-                             "what": "не отвечает по SSH", "detail": management.get("reason", ""),
+            problems.append({"server": node["title"], "node": node["id"],
+                             "level": "WARN" if node["id"] == busy else "FAIL", "kind": "management",
+                             "what": "не отвечает по SSH" + (" (идут плановые работы)" if node["id"] == busy else ""),
+                             "detail": management.get("reason", ""),
                              "advice": advice, "seen": management["checked"], "stale": False})
         if node["traffic"]["level"] in ("WARN", "FAIL"):
-            problems.append({"server": node["title"], "node": node["id"], "level": node["traffic"]["level"],
-                             "kind": "traffic", "what": "трафик", "detail": node["traffic"]["text"],
+            problems.append({"server": node["title"], "node": node["id"],
+                             "level": "WARN" if node["id"] == busy else node["traffic"]["level"],
+                             "kind": "traffic", "what": "трафик" + (" (идут плановые работы)" if node["id"] == busy else ""),
+                             "detail": node["traffic"]["text"],
                              "advice": "exit-path status" if node["id"].startswith("exit") else "awg-health --strict",
                              "seen": utc_clock(), "stale": False})
         if node["revision"]["aligned"] is False:
@@ -2123,9 +2223,38 @@ def cascade_document(refresh: bool = False) -> dict:
                          "what": "путь до EXIT закреплён вручную",
                          "detail": f"трафик держится на сервере «{pinned}», автопереключение выключено",
                          "advice": "вернуть автоматический выбор: exit-path auto", "seen": utc_clock(), "stale": False})
+    if works:
+        target = next((node for node in nodes if node["id"] == works["node"]), None)
+        name = target["title"] if target else works["node"].upper()
+        if works["expired"]:
+            what = "срок плановых работ вышел"
+            detail = "отметка работ и увод трафика уже не действуют; проверка сервера после работ не проводилась"
+        else:
+            what = "идут плановые работы"
+            detail = f"ещё {format_span(works['left'])}" + ("; зарубежный трафик с сервера уведён" if works["moved"] else "") \
+                + (f"; зарубежный трафик {works['traffic']}" if works.get("traffic") else "") \
+                + (f"; причина: {works['reason']}" if works["reason"] else "")
+        problems.append({"server": name, "node": works["node"], "level": "WARN", "kind": "maintenance",
+                         "what": what, "detail": detail,
+                         "advice": "закончить и проверить сервер: cascade-maintenance finish"
+                                   + ("" if ROLE == "entry" or (target and target["local"]) else " на ENTRY"),
+                         "seen": utc_clock(), "stale": False})
+    # Местные настройки сервера, которые действуют вместо конфигурации каскада
+    # (kalimera-settings): сведение из его отчёта, а не замечание. На карте оно
+    # стоит своей строкой, чтобы скрытое изменение было видно без входа на сервер.
+    for node in nodes:
+        node["overrides"] = ""
+    for row in rows:
+        segment, _level, label, value, _advice, _ms = row
+        node = by_segment.get(segment)
+        if node is not None and label == "настройки сервера" and value.startswith("локально изменено"):
+            node["overrides"] = value
     for row in rows:
         segment, level, label, value, advice, _ms = row
         if level not in ("WARN", "FAIL"):
+            continue
+        # О работах, которые начал этот сервер, уже сказано выше одной строкой.
+        if works and label == "идут плановые работы" and by_segment.get(segment, {}).get("id") == works["node"]:
             continue
         # Ревизии считаются по серверам выше, связь по SSH проверена только что.
         if label == "ревизия конфигурации каскада" or (segment == "LINK" and label.endswith(": SSH")):
@@ -2143,8 +2272,9 @@ def cascade_document(refresh: bool = False) -> dict:
                          "node": node["id"] if node is not None else "", "kind": "report", "what": label,
                          # Замечание из давней проверки остаётся замечанием, но отказом
                          # каскада его считать нельзя: с тех пор его никто не проверял.
-                         "level": "WARN" if stale else level, "detail": value, "advice": advice, "seen": checked,
-                         "stale": stale})
+                         # Так же и отказ сервера, на котором идут плановые работы.
+                         "level": "WARN" if stale or (node is not None and node["id"] == busy) else level,
+                         "detail": value, "advice": advice, "seen": checked, "stale": stale})
     for node in nodes:
         node["problems"] = sum(1 for problem in problems if problem["node"] == node["id"])
     exits = [node for node in nodes if node["id"].startswith("exit")]
@@ -2193,6 +2323,7 @@ def cascade_document(refresh: bool = False) -> dict:
         "revision": expected,
         "controller": controller_state(),
         "full_check": {"time": checked, "age_seconds": age, "stale": stale, "before_apply": before_apply, "note": note},
+        "maintenance": works,
         "problems": problems,
     }
     document["verdict"] = cascade_verdict(document)
@@ -2234,6 +2365,12 @@ def cascade_verdict(document: dict) -> dict:
     level = "FAIL" if carrying is False or any(problem["level"] == "FAIL" for problem in problems) \
         else "WARN" if problems else "OK"
     parts = []
+    # Плановые работы названы в итоге: по ним понятно, почему сервер молчит.
+    works = document.get("maintenance")
+    works_part = ""
+    if works:
+        name = next((node["title"] for node in document["nodes"] if node["id"] == works["node"]), "сервер")
+        works_part = f"плановые работы: {name}" + (" - срок вышел" if works["expired"] else "")
     if document["role"] != "entry":
         # EXIT и FRONT знают только о себе и о своей связи с ENTRY.
         link = next((node["traffic"].get("link") for node in document["nodes"] if node["id"] == "entry"), "unknown")
@@ -2247,6 +2384,8 @@ def cascade_verdict(document: dict) -> dict:
             parts.append("связь с ENTRY отсюда не определить")
             level = "INFO" if level == "OK" else level
         parts.append(f"замечаний: {len(problems)}" if problems else "своих замечаний нет")
+        if works_part:
+            parts.append(works_part)
         parts.append("полная карта и управление - на ENTRY")
         return {"level": level, "text": "этот сервер: " + " · ".join(parts)}
     silent = [node["title"] for node in document["nodes"] if node["management"]["state"] == "down"]
@@ -2259,6 +2398,8 @@ def cascade_verdict(document: dict) -> dict:
         parts.append("путь трафика неизвестен")
         level = "WARN" if level == "OK" else level
     parts.append(f"замечаний: {len(problems)}" if problems else "замечаний нет")
+    if works_part:
+        parts.append(works_part)
     # Без свежих отчётов «замечаний нет» относится только к связи и путям.
     if not full["time"]:
         parts.append("отчётов серверов ещё нет")
@@ -2362,6 +2503,21 @@ def cascade_screen(ui: KalimeraUi, document: dict) -> list[str]:
         rows.append(("Отчёты серверов", "полную проверку выполняет ENTRY", ""))
     if full["note"]:
         rows.append(("Проверка сейчас", full["note"], "WARN"))
+    for node in document["nodes"]:
+        if node.get("overrides"):
+            # Сведение взято из последней полной проверки: время названо.
+            rows.append((f"Настройки · {node['title']}", node["overrides"] + seen_text(full["time"], full["stale"])
+                         + " · подробно: kalimera-settings" + ("" if node["local"] else " в разделе сервера"), "INFO"))
+    works = document.get("maintenance")
+    if works:
+        name = next((node["title"] for node in document["nodes"] if node["id"] == works["node"]), "сервер")
+        text = (f"{name} · срок вышел, сервер после работ не проверен" if works["expired"]
+                else f"{name} · ещё {format_span(works['left'])}"
+                + (" · зарубежный трафик уведён" if works["moved"] else "")
+                + (f" · зарубежный трафик {works['traffic']}" if works.get("traffic") else ""))
+        rows.append(("Плановые работы", text + " · закончить: cascade-maintenance finish"
+                     + ("" if entry or works["node"] == next(
+                         (node["id"] for node in document["nodes"] if node["local"]), "") else " на ENTRY"), "WARN"))
     out += ui.section("УПРАВЛЕНИЕ") + ui.rows(rows)
     problems = document["problems"]
     out += ui.section("ПРОБЛЕМЫ", str(len(problems)) if problems else "нет")

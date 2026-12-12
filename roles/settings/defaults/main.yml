@@ -1,0 +1,515 @@
+---
+# Настройки сервера: что действует и откуда взято (kalimera-settings).
+#
+# Часть настроек оператор меняет командой на самом сервере, и локальное значение
+# действует вместо записанного в конфигурации каскада. Роль выполняется последней
+# на каждом сервере: записывает, что задаёт конфигурация и каким слоем (выпуск,
+# каскад, роль, сервер), и ставит программу, которая сравнивает это с локальным
+# состоянием. false - роль ничего не ставит и ничего не удаляет.
+kalimera_settings_enabled: true
+# Путь программы - тот же, по которому её вызывает отчёт cascade-check
+# (roles/cascade_check/templates/kalimera-report.sh.j2).
+settings_program_path: "{{ kalimera_settings_command_path | default('/usr/local/sbin/kalimera-settings') }}"
+# Файл настроек: что задаёт конфигурация. В нём адрес российского прокси и
+# серверы DNS, а читает его только программа, запущенная от root: права 0640.
+settings_manifest_path: /etc/kalimera/settings.json
+# Слои конфигурации определяет программа на управляющем узле: она читает
+# inventory так же, как Ansible. Если она не ответила, слои в файл не попадают, а
+# deploy продолжается.
+settings_layers_script: "{{ playbook_dir }}/../scripts/lib/settings_layers.py"
+settings_roles_dir: "{{ playbook_dir }}/../roles"
+settings_integrity_path: "{{ awg_managed_integrity_path | default('/usr/local/sbin/awg-managed-integrity') }}"
+# Чем отмечена переменная, которой нет: у lookup('vars') значение по умолчанию
+# None означает «значения по умолчанию нет», и он останавливает запуск.
+settings_unset_mark: __kalimera_settings_unset__
+
+# Какие функции каскада включены: от них зависит, какие настройки есть на сервере.
+settings_features:
+  # Серверы DoT используются, пока зарубежные имена не разрешает резолвер EXIT
+  # (roles/entry_dns/templates/90-awg-dot.conf.j2, dot-switch отказывает).
+  dot: "{{ not (entry_dns_default_via_exit | default(false) | bool) }}"
+  proxy: "{{ entry_ru_proxy_enabled | default(false) | bool }}"
+  soax_auto: "{{ (entry_ru_proxy_enabled | default(false) | bool) and (entry_soax_auto_enabled | default(false) | bool) }}"
+  reality: "{{ reality_fallback_enabled | default(false) | bool }}"
+  front: "{{ front_backend_enabled | default(false) | bool }}"
+  mobile: "{{ entry_mobile_client_available | default(false) | bool }}"
+  old: "{{ entry_legacy_client_available | default(false) | bool }}"
+  # Конфигурации интерфейсов AmneziaWG ведёт deploy: только тогда он включает old.
+  awg_configs: "{{ entry_manage_awg_configs | default(false) | bool }}"
+  standby_exit: "{{ entry_standby_exit_enabled | default(false) | bool }}"
+  exit_warp: "{{ exit_warp_enabled | default(false) | bool }}"
+
+# Файлы локального состояния. Путь берётся из переменной роли, которой файл
+# принадлежит, с тем же значением по умолчанию.
+settings_paths:
+  dot_override: "{{ entry_dns_dot_override_path | default('/etc/awg/dot-override.json') }}"
+  doh_override: "{{ sing_box_dns_override_path | default('/etc/awg/doh-override.json') }}"
+  proxy_override: "{{ sing_box_runtime_override_path | default('/etc/awg/ru-proxy-override.json') }}"
+  proxy_manual_off: "{{ entry_ru_proxy_manual_disabled_flag | default('/var/lib/awg-routing/ru-proxy.manual-off') }}"
+  reality_override: "{{ sing_box_reality_dest_override_path | default('/etc/awg/reality-dest-override.json') }}"
+  exit_path_mode: "{{ entry_exit_path_mode_file | default('/var/lib/kalimera-exit-path/mode') }}"
+  exit_path_prefer: "{{ (entry_exit_path_mode_file | default('/var/lib/kalimera-exit-path/mode')) | dirname }}/prefer"
+  auto_reboot_off: "{{ awg_auto_reboot_state_dir | default('/var/lib/kalimera/cascade-reboot') }}/auto-off"
+  auto_reboot_blocked: "{{ awg_auto_reboot_state_dir | default('/var/lib/kalimera/cascade-reboot') }}/auto-blocked"
+  self_heal_off: "{{ awg_self_heal_manual_off_flag | default('/var/lib/awg-self-heal.manual-off') }}"
+  warp_operator: "{{ exit_warp_data_dir | default('/var/lib/kalimera-exit-warp') }}/operator"
+  warp_transport_pin: "{{ exit_warp_data_dir | default('/var/lib/kalimera-exit-warp') }}/transport-pin"
+  domain_policy: "{{ awg_domain_policy_dir | default('/etc/awg/domain-policy') }}"
+  ru_direct_ports: "{{ entry_ru_direct_tcp_ports_file | default('/etc/awg/ru-direct-ports') }}"
+  peers_main: "{{ awg_local_peer_dir | default('/etc/awg/client-peers') }}"
+  peers_old: "{{ awg_legacy_local_peer_dir | default('/etc/awg/legacy-client-peers') }}"
+  peers_mobile: "{{ awg_mobile_local_peer_dir | default('/etc/awg/mobile-client-peers') }}"
+  proxy_refusals: "{{ entry_proxy_refusals_list_path | default('/etc/awg/proxy-refusals.json') }}"
+  vless_users: "{{ front_vless_users_path | default('/usr/local/etc/xray/users.json') }}"
+
+# Модули systemd, автозапуск которых и есть локальное состояние.
+settings_units:
+  mobile: "{{ awg3_mobile_service_name | default('awg-quick@' ~ (entry_mobile_client_interface | default('awg-mobile')) ~ '.service') }}"
+  old: "awg-quick@{{ entry_legacy_client_interface | default('awg-old') }}.service"
+  self_heal: "{{ awg_self_heal_timer_name | default('awg-self-heal.timer') }}"
+
+# Список настроек, которые можно изменить на сервере. Он один: по нему шаблон
+# settings.json.j2 записывает значения конфигурации, а kalimera-settings читает
+# локальное состояние. В списке только текст: строки, их списки и словари, без
+# выражений Jinja. У каждой настройки названо, где в коде записано правило.
+#
+#   roles        на серверах каких ролей настройка есть
+#   needs        функции каскада (settings_features), без которых её нет
+#   without      функции каскада, при которых её нет
+#   layer_vars   переменные inventory: слой и файл, где они заданы, называют источник
+#   config_vars  переменные, значение которых задаёт конфигурация
+#   config       как показать значение конфигурации: switch (включено или нет,
+#                слова - в words), dot, doh, endpoint (адрес и порт), fixed
+#                (значение задаёт сам выпуск, оно в config_text)
+#   local        как читается локальное состояние: dot, doh, endpoint (файл JSON,
+#                поля - в fields), flag (файлы-отметки из flags; unit - модуль,
+#                который при выключенной настройке включает только команда), word
+#                (слово в файле называет состояние), unit (автозапуск модуля)
+#   source       файл (settings_paths) или модуль (settings_units)
+#   program      команда, которой меняют настройку: её называет столбец «Источник»
+#   states       локальные состояния: text - что действует, value - enabled или
+#                disabled для сравнения с конфигурацией, brief - для строки
+#                cascade-check, command - чем изменено, back - чем вернуть
+#                значение конфигурации, deploy - что сделает следующий deploy
+#                (keep - оставит, revert - вернёт значение конфигурации; deploy_if -
+#                функция каскада, без которой deploy состояние не трогает), note -
+#                пояснение. Состояние с полем usual - обычный ход работы, а не
+#                изменение: его ведёт сам сервер, оно не считается локальным
+#                изменением и в строку cascade-check не попадает; usual - чем оно
+#                вызвано
+settings_registry:
+  # dot-switch custom пишет файл, reset удаляет его (roles/operations/templates/
+  # dot-switch.sh.j2, после строки committed=true). Deploy берёт серверы из файла,
+  # а не из inventory (roles/entry_dns/tasks/main.yml, «Выбор эффективных
+  # upstream-серверов DoT»).
+  - key: dot
+    title: DoT-серверы зарубежных зон
+    roles: [entry]
+    needs: [dot]
+    layer_vars: [entry_dot_upstreams]
+    config_vars: [entry_dns_dot_upstreams_resolved]
+    config: dot
+    local: dot
+    source: dot_override
+    program: dot-switch
+    states:
+      set:
+        brief: DoT-серверы
+        command: dot-switch custom
+        back: dot-switch reset
+        deploy: keep
+
+  # doh-switch yandex и custom пишут файл, reset удаляет (roles/operations/templates/
+  # doh-switch.sh.j2, после строки committed=true). DoH есть только при российском
+  # прокси; файл главнее inventory (roles/sing_box/tasks/main.yml, «Разбор
+  # постоянного локального переопределения DoH»; templates/config.json.j2, первые
+  # строки).
+  - key: doh
+    title: DoH российских зон
+    roles: [entry]
+    needs: [proxy]
+    layer_vars: [entry_dns_doh_server, entry_dns_doh_tls_name, entry_dns_doh_path]
+    config_vars: [entry_dns_doh_server, entry_dns_doh_tls_name, entry_dns_doh_path]
+    config: doh
+    local: doh
+    source: doh_override
+    program: doh-switch
+    states:
+      set:
+        brief: DoH российских зон
+        command: doh-switch custom
+        back: doh-switch reset
+        deploy: keep
+
+  # ru-proxy-set пишет файл с адресом, именем входа и паролем (roles/operations/
+  # templates/ru-proxy-set.sh.j2); имя и пароль программа не читает. reset только
+  # удаляет файл: sing-box возвращается к inventory при следующем deploy (там же,
+  # ветка reset). Файл главнее inventory (roles/sing_box/tasks/main.yml, «Разбор
+  # постоянного локального переопределения RU-прокси»; templates/config.json.j2,
+  # ветка legacy выхода ru-socks).
+  - key: proxy_address
+    title: Адрес российского прокси
+    roles: [entry]
+    needs: [proxy]
+    without: [soax_auto]
+    layer_vars: [entry_proxy_server, entry_proxy_port]
+    config_vars: [entry_proxy_server, entry_proxy_port, entry_soax_server, entry_soax_port]
+    config: endpoint
+    local: endpoint
+    fields: [server, server_port]
+    source: proxy_override
+    program: ru-proxy-set
+    states:
+      set:
+        brief: адрес российского прокси
+        command: ru-proxy-set
+        back: ru-proxy-set reset, затем на ENTRY kalimera-deploy --resume
+        deploy: keep
+
+  # При автонастройке SOAX sing-box входит в сессию SOAX, а тот же файл хранит
+  # прежний вход: он действует, пока сессия не подтверждена, и после
+  # --disable-soax-auto (ru-proxy-set.sh.j2, ветка save_only; config.json.j2,
+  # выбор soax_login).
+  - key: proxy_previous
+    title: Прежний вход российского прокси
+    roles: [entry]
+    needs: [proxy, soax_auto]
+    layer_vars: [entry_proxy_server, entry_proxy_port]
+    config_vars: [entry_proxy_server, entry_proxy_port, entry_soax_server, entry_soax_port]
+    config: endpoint
+    local: endpoint
+    fields: [server, server_port]
+    source: proxy_override
+    program: ru-proxy-set
+    states:
+      set:
+        brief: прежний вход российского прокси
+        command: ru-proxy-set
+        back: ru-proxy-set reset
+        deploy: keep
+        note: >-
+          действует, пока вход в сессию SOAX не подтверждён, и после
+          kalimera-deploy --resume --disable-soax-auto
+
+  # ru-proxy off ставит отметку, on снимает (roles/operations/templates/
+  # ru-proxy.sh.j2, ветки off и on). С отметкой deploy оставляет sing-box и сторожа
+  # выключенными (roles/sing_box/tasks/main.yml, sing_box_manual_disabled;
+  # roles/entry_watchdog/tasks/main.yml, «Настройка: watchdog RU-прокси - этап 7»).
+  - key: ru_proxy
+    title: Российский прокси
+    roles: [entry]
+    needs: [proxy]
+    layer_vars: [entry_ru_proxy_enabled]
+    config_vars: [entry_ru_proxy_enabled]
+    config: switch
+    words: {enabled: включён, disabled: выключен}
+    local: flag
+    flags:
+      - {state: disabled, source: proxy_manual_off}
+    program: ru-proxy
+    states:
+      disabled:
+        text: выключен
+        value: disabled
+        brief: российский прокси выключен
+        command: ru-proxy off
+        back: ru-proxy on
+        deploy: keep
+
+  # Файл главнее inventory (roles/sing_box/tasks/main.yml, «Вычисление действующего
+  # dest-сайта REALITY»). REALITY работает только вместе с FRONT (там же,
+  # «Проверка: REALITY без backend FRONT не поддерживается»), а при FRONT
+  # reality-dest-switch set и reset отказывают (roles/operations/templates/
+  # reality-dest-switch.sh.j2, «При отдельном FRONT backend...»): файл мог
+  # остаться только от прежней схемы, и командой его не убрать.
+  - key: reality_dest
+    title: Сайт прикрытия REALITY
+    roles: [entry]
+    needs: [reality]
+    layer_vars: [reality_fallback_dest, reality_fallback_dest_port]
+    config_vars: [reality_fallback_dest, reality_fallback_dest_port]
+    config: endpoint
+    local: endpoint
+    fields: [dest, dest_port]
+    source: reality_override
+    program: reality-dest-switch
+    states:
+      set:
+        brief: сайт прикрытия REALITY
+        command: reality-dest-switch set
+        back: ""
+        deploy: keep
+        note: >-
+          командой не вернуть: при FRONT reality-dest-switch reset отказывает, файл
+          переопределения остался от прежней схемы
+
+  # awg-mobile on и off меняют автозапуск модуля (roles/operations/templates/
+  # awg-mobile.sh.j2); on выполняет и vpn-user при создании клиента
+  # (vpn-user.sh.j2, awg-mobile on --allow-empty). Deploy включает интерфейс, если
+  # так задано в конфигурации или он уже включён, и сам не выключает
+  # (roles/awg3_mobile/tasks/main.yml, «Выбор состояния mobile AWG 3.1»). Признак
+  # entry_mobile_client_enabled нужен первому deploy: установщик сбрасывает его
+  # после передачи клиента команде vpn-user (scripts/lib/interactive_deploy.py,
+  # INSTALL_TIME_PROFILE_FLAGS). Поэтому интерфейс, включённый на сервере при
+  # выключенном признаке, - обычное состояние, а не локальное изменение. Замечание
+  # - только обратное: в конфигурации включён, на сервере выключен, и следующий
+  # deploy включит его снова.
+  - key: mobile
+    title: Интерфейс mobile
+    roles: [entry]
+    needs: [mobile]
+    layer_vars: [entry_mobile_client_enabled]
+    config_vars: [entry_mobile_client_enabled]
+    config: switch
+    words: {enabled: включён, disabled: выключен}
+    local: unit
+    source: mobile
+    program: awg-mobile
+    states:
+      enabled:
+        text: включён
+        value: enabled
+        usual: есть клиенты этого типа (vpn-user) или команда awg-mobile on
+      disabled:
+        text: выключен
+        value: disabled
+        brief: интерфейс mobile выключен
+        command: awg-mobile off
+        back: awg-mobile on
+        deploy: revert
+
+  # То же для интерфейса old (awg-old.sh.j2; vpn-user.sh.j2, awg-old on
+  # --allow-empty). Deploy включает его по признаку entry_legacy_client_enabled,
+  # только когда сам ведёт конфигурации AmneziaWG, и не выключает
+  # (roles/entry/tasks/main.yml, «Включение: ENTRY сервер - этап 4»;
+  # roles/entry/handlers/main.yml, пояснение о признаке времени установки).
+  # Включённый на сервере при выключенном признаке - тоже обычное состояние.
+  - key: old
+    title: Интерфейс old
+    roles: [entry]
+    needs: [old]
+    layer_vars: [entry_legacy_client_enabled]
+    config_vars: [entry_legacy_client_enabled]
+    config: switch
+    words: {enabled: включён, disabled: выключен}
+    local: unit
+    source: old
+    program: awg-old
+    states:
+      enabled:
+        text: включён
+        value: enabled
+        usual: есть клиенты этого типа (vpn-user) или команда awg-old on
+      disabled:
+        text: выключен
+        value: disabled
+        brief: интерфейс old выключен
+        command: awg-old off
+        back: awg-old on
+        deploy: revert
+        deploy_if: awg_configs
+
+  # exit-path use пишет в файл primary или standby, auto удаляет файл; другое
+  # содержимое переключатель читает как автоматический выбор
+  # (roles/entry_exit_path/files/kalimera-exit-path.py, read_mode и write_mode).
+  # Переменной в inventory нет. Файл удаляет только отключение резервного EXIT
+  # (roles/entry_exit_path/tasks/main.yml, «Удаление файлов отключённого
+  # переключателя путей EXIT»).
+  - key: exit_path_mode
+    title: Выбор пути до EXIT
+    roles: [entry]
+    needs: [standby_exit]
+    config: fixed
+    config_text: автоматический
+    local: word
+    source: exit_path_mode
+    program: exit-path
+    states:
+      primary:
+        text: "закреплён: EXIT основной"
+        brief: "путь до EXIT закреплён: основной"
+        command: exit-path use primary
+        back: exit-path auto
+        deploy: keep
+      standby:
+        text: "закреплён: EXIT резервный"
+        brief: "путь до EXIT закреплён: резервный"
+        command: exit-path use standby
+        back: exit-path auto
+        deploy: keep
+
+  # exit-path prefer standby пишет файл prefer рядом с файлом режима, prefer
+  # primary удаляет его (kalimera-exit-path.py, read_prefer и write_prefer).
+  - key: exit_path_prefer
+    title: Обычный путь
+    roles: [entry]
+    needs: [standby_exit]
+    config: fixed
+    config_text: EXIT основной
+    local: word
+    source: exit_path_prefer
+    program: exit-path
+    states:
+      standby:
+        text: EXIT резервный
+        brief: "обычный путь: EXIT резервный"
+        command: exit-path prefer standby
+        back: exit-path prefer primary
+        deploy: keep
+
+  # cascade-reboot auto off ставит отметку auto-off, неудачная перезагрузка -
+  # auto-blocked; auto on снимает обе (scripts/lib/interactive_deploy.py,
+  # AUTO_OFF_FILE, AUTO_BLOCK_FILE, set_auto_reboot, decide_auto_reboot). Deploy их
+  # не трогает. Настройку установщик читает из group_vars/all/main.yml
+  # (auto_reboot_settings).
+  - key: auto_reboot
+    title: Автоматическая перезагрузка
+    roles: [entry]
+    layer_vars: [awg_auto_reboot_enabled]
+    config_vars: [awg_auto_reboot_enabled]
+    config: switch
+    words: {enabled: включена, disabled: выключена}
+    local: flag
+    flags:
+      - {state: disabled, source: auto_reboot_off}
+      - {state: blocked, source: auto_reboot_blocked}
+    program: cascade-reboot
+    states:
+      disabled:
+        text: выключена
+        value: disabled
+        brief: автоматическая перезагрузка выключена
+        command: cascade-reboot auto off
+        back: cascade-reboot auto on
+        deploy: keep
+      blocked:
+        text: остановлена после неудачи
+        value: disabled
+        brief: автоматическая перезагрузка остановлена после неудачи
+        command: остановила сама автоматика, причина - cascade-reboot status
+        back: cascade-reboot auto on
+        deploy: keep
+
+  # self-heal off ставит отметку и выключает таймер, on снимает отметку и включает
+  # (roles/health/templates/awg-self-heal.sh.j2, ветки on и off). Deploy включает
+  # таймер, только если настройка включена и отметки нет
+  # (roles/health/tasks/main.yml, «Включение: таймер самовосстановления»): отметка
+  # сохраняется, а таймер, включённый командой при выключенной настройке,
+  # следующий deploy выключит.
+  - key: self_heal
+    title: Самовосстановление
+    roles: [entry, exit, front]
+    layer_vars: [awg_self_heal_enabled]
+    config_vars: [awg_self_heal_enabled]
+    config: switch
+    words: {enabled: включено, disabled: выключено}
+    local: flag
+    flags:
+      - {state: disabled, source: self_heal_off}
+    unit: self_heal
+    program: self-heal
+    states:
+      disabled:
+        text: выключено
+        value: disabled
+        brief: самовосстановление выключено
+        command: self-heal off
+        back: self-heal on
+        deploy: keep
+      enabled:
+        text: включено
+        value: enabled
+        brief: самовосстановление включено
+        command: self-heal on
+        back: self-heal off
+        deploy: revert
+
+  # exit-warp off пишет в файл слово off, on удаляет файл
+  # (roles/exit_warp/files/kalimera-exit-warp.py, operator_off и write_operator).
+  # Deploy файл не трогает, кроме выключения, оставленного прерванным deploy
+  # (roles/exit_warp/tasks/main.yml, «Снятие выключения, которое оставил
+  # прерванный deploy»).
+  - key: exit_warp
+    title: Выход через WARP
+    roles: [exit]
+    layer_vars: [exit_warp_enabled]
+    config_vars: [exit_warp_enabled]
+    config: switch
+    words: {enabled: включён, disabled: выключен}
+    local: word
+    source: warp_operator
+    program: exit-warp
+    states:
+      "off":
+        text: выключен
+        value: disabled
+        brief: выход через WARP выключен
+        command: exit-warp off
+        back: exit-warp on
+        deploy: keep
+
+  # exit-warp transport wireguard|masque пишет слово в файл, auto удаляет файл
+  # (kalimera-exit-warp.py, transport_pin и command_transport). Переменной в
+  # inventory нет.
+  - key: warp_transport
+    title: Протокол WARP
+    roles: [exit]
+    needs: [exit_warp]
+    config: fixed
+    config_text: выбирается автоматически
+    local: word
+    source: warp_transport_pin
+    program: exit-warp
+    states:
+      wireguard:
+        text: "закреплён: WireGuard"
+        brief: "протокол WARP закреплён: WireGuard"
+        command: exit-warp transport wireguard
+        back: exit-warp transport auto
+        deploy: keep
+      masque:
+        text: "закреплён: MASQUE"
+        brief: "протокол WARP закреплён: MASQUE"
+        command: exit-warp transport masque
+        back: exit-warp transport auto
+        deploy: keep
+
+# Сведения, которые есть только на сервере: в inventory они не хранятся.
+#   count  как считать: lines - непустые строки без комментариев, peers - файлы
+#          *.peer в каталоге, json - длина списка field в файле JSON
+#   name   имя файла в каталоге source
+#   needs  без этих функций каскада строка показана, только если список не пуст
+settings_local_only:
+  # Списки доменов и адресов: roles/operations/tasks/main.yml («Установка:
+  # администрирование - этап 9»), roles/operations/templates/domain-admin.sh.j2.
+  - {key: ru_domain, title: Домены российского маршрута, roles: [entry], count: lines,
+     source: domain_policy, name: ru-domain, command: ru-domain}
+  - {key: se_domain, title: Домены только через EXIT, roles: [entry], count: lines,
+     source: domain_policy, name: se-domain, command: se-domain}
+  - {key: entry_domain, title: Домены напрямую с ENTRY, roles: [entry], count: lines,
+     source: domain_policy, name: entry-domain, command: entry-domain}
+  - {key: proxy_domain, title: Домены через российский прокси, roles: [entry], needs: [proxy], count: lines,
+     source: domain_policy, name: proxy-domain, command: proxy-domain}
+  - {key: proxy_address, title: Адреса через российский прокси, roles: [entry], needs: [proxy], count: lines,
+     source: domain_policy, name: proxy-address, command: proxy-address}
+  - {key: warp_bypass, title: Сайты мимо WARP, roles: [entry], needs: [exit_warp], count: lines,
+     source: domain_policy, name: warp-bypass, command: warp-bypass}
+  - {key: client_direct, title: Домены напрямую с телефона, roles: [entry], needs: [front], count: lines,
+     source: domain_policy, name: client-direct, command: client-direct}
+  # roles/operations/templates/ru-direct-ports.sh.j2.
+  - {key: ru_direct_ports, title: Порты мимо российского прокси, roles: [entry], needs: [proxy], count: lines,
+     source: ru_direct_ports, command: ru-direct-ports}
+  # Клиенты vpn-user: каталоги *_peer_dir в roles/operations/templates/vpn-user.sh.j2.
+  - {key: clients, title: Клиенты AmneziaWG, roles: [entry], count: peers,
+     source: peers_main, command: vpn-user}
+  - {key: clients_old, title: Клиенты профиля old, roles: [entry], needs: [old], count: peers,
+     source: peers_old, command: vpn-user}
+  - {key: clients_mobile, title: Клиенты профиля mobile, roles: [entry], needs: [mobile], count: peers,
+     source: peers_mobile, command: vpn-user}
+  # Список отказов: ключ entries в roles/sing_box/files/kalimera-proxy-refusals.py.
+  - {key: proxy_refusals, title: Сайты с отказом SOAX, roles: [entry], needs: [proxy], count: json,
+     field: entries, source: proxy_refusals, command: ru-proxy refused}
+  # Реестр пользователей: front_vless_users_path, ключ users (roles/front/templates/
+  # vless-user.py.j2).
+  - {key: vless_users, title: Пользователи VLESS, roles: [front], count: json,
+     field: users, source: vless_users, command: vless-user}

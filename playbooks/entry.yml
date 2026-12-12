@@ -65,6 +65,9 @@
       when: awg_adoption_mode == 'apply'
     - role: cascade_check
       when: awg_adoption_mode == 'apply'
+    # Последней, как в site.yml: значения конфигурации для kalimera-settings.
+    - role: settings
+      when: awg_adoption_mode == 'apply'
   # Роли перезаписывают управляемые файлы, например awg-health при подтверждении
   # замены FRONT. Без обновления манифеста server-audit показывал бы ошибку
   # целостности до следующего полного deploy.

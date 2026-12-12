@@ -385,9 +385,13 @@ def expand(template: str, answers: dict) -> list:
 # --- Сервер и запуск команд ---
 
 
-def needs_password(argv: list) -> bool:
+def needs_password(argv: list, entry: bool = True) -> bool:
     """Местные команды, которые шлюз выполняет только с паролем sudo (как в оболочке)."""
     if argv == ["controller-backup", "key"]:
+        return True
+    # Начало и конец плановых работ приостанавливают сообщения сервера в Telegram
+    # и его самовосстановление: на любом сервере - только с паролем sudo.
+    if argv[:1] == ["cascade-maintenance"] and argv[1:2] in (["start"], ["finish"]):
         return True
     if argv[:2] == ["kalimera-deploy", "--resume"]:
         return any(flag in ("--replace-front", "--enable-standby-exit", "--replace-exit") for flag in argv[2:])
@@ -526,7 +530,7 @@ class Session:
         """(что запустить, нужен ли пароль sudo)."""
         if self.local(where):
             gateway_arguments = list(argv)
-            password = needs_password(argv)
+            password = needs_password(argv, self.entry)
         else:
             gateway_arguments = ["kalimera-on", where, *argv]
             password = self.runner.classify(argv) == "admin"
@@ -1610,6 +1614,10 @@ def build_tree(s: Session) -> Node:
                 confirm="Сервер перестанет исправлять сбои сам. Продолжить?"),
             note="сервер сам возвращает службы и правила",
         ),
+        act("Настройки сервера: что действует и откуда", "kalimera-settings", where="any", everywhere=True,
+            note="значения конфигурации каскада и местные изменения, которые действуют вместо них"),
+        act("Плановые работы: идут ли и на каком сервере", "cascade-maintenance",
+            note="начать и закончить работы - в разделе сервера, «Серверы каскада»"),
         act("Ход идущего deploy и его итог", "kalimera-deploy --attach", show=entry,
             note="в том числе после обрыва SSH; Ctrl+C - перестать следить"),
         act("Итоговая сводка установки", "kalimera-deploy --summary", show=entry),
@@ -1856,6 +1864,11 @@ def build_tree(s: Session) -> Node:
             act("То же без сервера, который не отвечает по SSH", "kalimera-deploy --resume --skip-unreachable",
                 confirm=DEPLOY_CONFIRM,
                 note="пропустить можно только резервный EXIT и FRONT; он получит конфигурацию при следующем запуске"),
+            act("То же и поднять общий MTU до измеренного", "kalimera-deploy --resume --raise-mtu",
+                confirm="Если путь между серверами позволяет MTU больше действующего, он будет поднят: интерфейсы "
+                        "AmneziaWG на ENTRY и туннель на EXIT перезапустятся, клиенты на секунды потеряют связь. "
+                        "Без этого пункта MTU сам меняется только вниз. Продолжить?",
+                note="нужен, когда deploy сообщил, что путь позволяет MTU больше действующего"),
             act("Пакеты AmneziaWG на ENTRY и EXIT", "kalimera-deploy --resume --update-amneziawg",
                 confirm=DEPLOY_CONFIRM, note="клиенты не меняются"),
             act("Xray на FRONT", "kalimera-deploy --resume --update-xray", confirm=DEPLOY_CONFIRM, show=has_front,
@@ -2122,6 +2135,22 @@ def server_node(s: Session, document: dict, node: dict) -> Node | None:
     other = next((item for item in document["nodes"] if item["id"] == ("exit" if identity == "exit2" else "exit2")), None)
     other_ready = other is not None and other["traffic"].get("level") not in ("WARN", "FAIL")
     pinned = document["path"].get("mode") in ("primary", "standby")
+    # Плановые работы: что произойдёт с трафиком, меню говорит до начала.
+    works = document.get("maintenance") if isinstance(document.get("maintenance"), dict) else None
+    working = bool(works) and works.get("node") == identity
+    if is_exit and s.entry and s.standby:
+        effect = ("Зарубежный трафик заранее перейдёт на другой EXIT, если тот отвечает: открытые соединения "
+                  "разорвутся, внешний адрес сменится. Если другой EXIT не отвечает, работы не начнутся.")
+    elif is_exit:
+        effect = "Второго EXIT нет: пока сервер не работает, зарубежный трафик каскада стоит."
+    elif identity == "front":
+        effect = "Пока FRONT не работает, клиенты VLESS этого каскада без связи; клиенты AmneziaWG работают."
+    else:
+        effect = "ENTRY несёт весь трафик каскада: пока он не работает, клиенты без связи."
+    start_command = "cascade-maintenance start" + (f" {identity}" if s.entry else "") + " {minutes:--minutes}"
+    # На ENTRY команда работ выполняется на нём самом и называет сервер; на EXIT
+    # и FRONT она относится к этому серверу.
+    works_at = "" if s.entry else "local"
     children = [
         info("Замечания к серверу", server_problems_text(document, node),
              note=f"замечаний: {int(node.get('problems') or 0)}"),
@@ -2135,7 +2164,7 @@ def server_node(s: Session, document: dict, node: dict) -> Node | None:
         act("Обновления: что доступно", "kalimera-updates", at=place),
         act("Выход через WARP: состояние", "exit-warp status", at=place, show=is_exit and warp),
         act("Пользователи VLESS", "vless-user list", at=place, show=identity == "front"),
-        act("Увести трафик с этого EXIT перед работами",
+        act("Закрепить трафик на другом EXIT без срока",
             "exit-path use " + ("primary" if identity == "exit2" else "standby"),
             show=s.entry and s.standby and is_exit and other_ready,
             confirm="Зарубежный трафик перейдёт на другой EXIT и останется на нём, пока вы не вернёте автоматический "
@@ -2150,6 +2179,25 @@ def server_node(s: Session, document: dict, node: dict) -> Node | None:
         else None,
         act("Вернуть автоматический выбор пути", "exit-path auto", show=s.entry and s.standby and is_exit,
             note="сейчас путь закреплён вручную" if pinned else "путь выбирает переключатель путей"),
+        act("Настройки сервера: что действует и откуда", "kalimera-settings", at=place,
+            # По последней полной проверке: что на сервере действует вместо конфигурации.
+            note=str(node.get("overrides") or "значения конфигурации каскада и местные изменения, которые "
+                                              "действуют вместо них")[:200]),
+        act("Начать плановые работы на этом сервере" if not working else "Продлить срок плановых работ",
+            start_command, show=s.entry or bool(node.get("local")), at=works_at,
+            ask=(Ask("minutes", "На сколько минут", "number", default=60, low=1, high=720),),
+            confirm=("" if working else effect + " На время работ сервер не шлёт свои сообщения в Telegram, "
+                     "самовосстановление на нём ничего не исправляет. По истечении срока работы кончаются сами. "
+                     "Начать?"),
+            note="проверка сервера, увод трафика с EXIT, пауза его оповещений; срок обязателен"),
+        act("Закончить плановые работы и проверить сервер", "cascade-maintenance finish", at=works_at,
+            show=working and (s.entry or bool(node.get("local"))),
+            note="сравнивает проверку сервера с той, что была до работ; при новых ошибках работы не заканчиваются"),
+        act("Закончить работы несмотря на ошибки", "cascade-maintenance finish --force", at=works_at,
+            show=working and (s.entry or bool(node.get("local"))),
+            confirm="Проверка после работ могла найти ошибки, которых не было до них. Закончить работы всё равно: "
+                    "отметка снимется, выбор пути вернётся к обычным правилам?",
+            note="когда ошибки известны и будут исправляться отдельно"),
     ]
     return Node(node["title"], summary, children=[child for child in children if child is not None])
 
@@ -2167,6 +2215,14 @@ def cascade_section(s: Session) -> Node | None:
         act("Полная проверка каскада и обновление карты", "kalimera-status --cascade --refresh", show=s.entry,
             note="опрашивает каждый сервер по SSH: ревизии и замечания; занимает до нескольких минут"),
         *servers,
+        act("Плановые работы: состояние", "cascade-maintenance",
+            note="идут ли работы, на каком сервере и сколько осталось"),
+        act("Настройки каскада по слоям", "kalimera-settings layers", show=s.entry,
+            note="что задано для каскада, роли и отдельного сервера; исключения и повторы"),
+        act("Одна настройка подробно", "kalimera-settings layers {name}", show=s.entry,
+            ask=(Ask("name", "Имя настройки", pattern=re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,80}$"),
+                     hint="как в inventory, например awg_maintenance_calendar"),),
+            note="значение на каждом сервере, слой и файл, откуда оно взято"),
         note="состояние всей цепочки и действия на каждом сервере",
     )
 

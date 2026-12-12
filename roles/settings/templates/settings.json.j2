@@ -1,0 +1,47 @@
+{#
+  Что задаёт конфигурация каскада на этом сервере: файл читает kalimera-settings.
+
+  Настройки берутся из того же списка settings_registry, что и в программе, и
+  отбираются так же: по роли сервера и по включённым функциям каскада. Значение
+  переменной вычисляет Ansible; переменная, которой нет, и переменная, отмеченная
+  как секрет, записываются как null. В файле нет времени и ничего, что меняется
+  между одинаковыми запусками: повторный deploy его не переписывает.
+
+  settings_record_values: false - значения не вычисляются вовсе (settings: null):
+  так роль записывает файл, если вычислить их не удалось.
+#}
+{% set found = settings_layers_data | default({}) %}
+{% set layers = found if (found is mapping and (found.settings | default('')) is mapping) else none %}
+{% set layer_records = layers.settings if layers is not none else {} %}
+{% set record = settings_record_values | default(true) | bool %}
+{% set result = namespace(settings={}) %}
+{% for item in (settings_registry if record else []) %}
+{%   set gate = namespace(open=((awg_node_role | default('')) in item.roles)) %}
+{%   for feature in item.needs | default([]) %}
+{%     if not (settings_features[feature] | bool) %}
+{%       set gate.open = false %}
+{%     endif %}
+{%   endfor %}
+{%   for feature in item.without | default([]) %}
+{%     if settings_features[feature] | bool %}
+{%       set gate.open = false %}
+{%     endif %}
+{%   endfor %}
+{%   if gate.open %}
+{%     set row = namespace(config={}) %}
+{%     for name in item.config_vars | default([]) %}
+{%       set value = lookup('ansible.builtin.vars', name, default=settings_unset_mark) %}
+{%       set secret = (layer_records[name] | default({})).secret | default(false) | bool %}
+{%       set row.config = row.config | combine({name: (none if (secret or value == settings_unset_mark) else value)}) %}
+{%     endfor %}
+{%     set result.settings = result.settings | combine({item.key: {'config': row.config}}) %}
+{%   endif %}
+{% endfor %}
+{#
+  На сервер уходит только слой и файл каждой настройки. Список зашифрованных
+  файлов inventory и прочее, что знает управляющий узел, серверу не нужно.
+#}
+{% set layers_out = ({'settings': layers.settings}) if layers is not none else none %}
+{{ {'schema': 1, 'role': awg_node_role | default(''), 'layers': layers_out,
+    'settings': (result.settings if record else none)}
+   | to_nice_json(indent=2, ensure_ascii=False) }}

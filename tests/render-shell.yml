@@ -394,8 +394,10 @@
               dest: domain-route
             - src: cascade_check/templates/kalimera-remote.py.j2
               dest: kalimera-remote
+            - src: operations/templates/cascade-maintenance.py.j2
+              dest: cascade-maintenance
 
-        - name: Проверка синтаксиса команд domain-route, kalimera-remote и меню kalimera
+        - name: Проверка синтаксиса команд domain-route, kalimera-remote, cascade-maintenance и меню kalimera
           ansible.builtin.command:
             argv:
               - python3
@@ -405,7 +407,28 @@
           loop:
             - "{{ rendered_shell_root }}/domain-route"
             - "{{ rendered_shell_root }}/kalimera-remote"
+            - "{{ rendered_shell_root }}/cascade-maintenance"
             - "{{ playbook_dir }}/../roles/terminal/files/kalimera-menu.py"
+          changed_when: false
+
+        # Плановые работы: программа, отрендеренная настоящим Ansible, отвечает о
+        # состоянии без прав root и без единого файла состояния.
+        - name: Исполняемая проверка - состояние плановых работ без отметок
+          ansible.builtin.shell: |
+            set -Eeuo pipefail
+            program={{ (rendered_shell_root ~ '/cascade-maintenance') | quote }}
+            answer="$(python3 "$program" status --json)"
+            python3 -c 'import json, sys
+            document = json.loads(sys.argv[1])
+            assert document["schema"] == 1 and document["works"] is None and document["local"] is None, document
+            assert document["role"] == sys.argv[2], document' "$answer" {{ awg_node_role | quote }}
+            python3 "$program" status | grep -Fq 'Плановые работы не идут.'
+            if python3 "$program" active; then
+                echo 'cascade-maintenance active ответил «работы идут» без отметки.' >&2
+                exit 1
+            fi
+          args:
+            executable: /bin/bash
           changed_when: false
 
         - name: Исполняемая проверка - какие формы команд идут с ENTRY на другой сервер
