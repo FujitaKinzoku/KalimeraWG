@@ -307,6 +307,7 @@ features at once:
 | Foreign DNS through the EXIT resolver | the same shared question, default "yes" | `--enable-dns-via-exit` |
 | First packet shaped as a DNS response | always | `--enable-dns-signature` |
 | EXIT leaves to the internet through Cloudflare WARP | a separate installer question, default "no": it needs consent to the Cloudflare terms | `--enable-exit-warp` |
+| Zero Trust for WARP: WireGuard through your Cloudflare organization, MASQUE as the fallback (`exit-warp account` on EXIT) | only by the command, with consent and the organization's service token | `--enable-warp-zero-trust` |
 | Reverse probe: EXIT sends requests to ENTRY while it cannot hear ENTRY (`reverse-probe status` on EXIT) | a separate installer question, default "no"; only with a standby EXIT | `--enable-reverse-probe` |
 | SOAX refusal fallback: a site that SOAX refuses goes directly from ENTRY (`ru-proxy refused`) | together with the RU proxy | switches on by itself; off: `--disable-proxy-refusal-fallback` |
 

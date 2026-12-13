@@ -353,6 +353,12 @@ STALE_SECONDS = 180
 # Протоколы туннеля WARP: WireGuard из ядра и MASQUE, который держит usque.
 TRANSPORTS = ("wireguard", "masque")
 TRANSPORT_TITLES = {"wireguard": "WireGuard", "masque": "MASQUE"}
+# Учётная запись, на которой работает WireGuard: consumer - обычная бесплатная
+# регистрация WARP (wgcf), zerotrust - устройство организации Cloudflare Zero
+# Trust владельца. MASQUE всегда на обычной регистрации: когда WireGuard через
+# Zero Trust не отвечает, сторож переходит на MASQUE и потом возвращается.
+ACCOUNTS = ("consumer", "zerotrust")
+ACCOUNT_TITLES = {"consumer": "обычная регистрация WARP", "zerotrust": "Zero Trust"}
 # Сведения ядра об интерфейсах: вид интерфейса и счётчики байт.
 SYSFS_NET = Path("/sys/class/net")
 
@@ -376,6 +382,14 @@ class Config:
         })
         self.listen_port = int(document["listen_port"])
         self.profile_path = Path(document["profile_path"])
+        # Учётная запись WireGuard по настройкам deploy; команда exit-warp account
+        # выбирает другую до следующей такой команды.
+        self.account = str(document.get("wireguard_account", "consumer"))
+        self.zerotrust_profile_path = Path(
+            document.get("zerotrust_profile_path", "/etc/kalimera-warp/zerotrust.conf")
+        )
+        # Имя организации Zero Trust: только для exit-warp status.
+        self.zerotrust_team = str(document.get("zerotrust_team", ""))
         self.transit_interface = str(document["transit_interface"])
         self.transit_subnet = str(ipaddress.ip_network(str(document["transit_subnet"])))
         self.peer_address = str(document.get("peer_address", ""))
@@ -468,6 +482,12 @@ class Config:
         # не отвечает на рукопожатие.
         self.endpoint_addresses = [
             str(ipaddress.IPv4Address(str(item))) for item in document.get("endpoint_addresses", [])
+        ]
+        # Серверы Cloudflare для WireGuard через Zero Trust: у него своя сеть
+        # адресов (162.159.193.0/24 по документации Cloudflare), адреса обычной
+        # регистрации ему не отвечают.
+        self.zerotrust_endpoint_addresses = [
+            str(ipaddress.IPv4Address(str(item))) for item in document.get("zerotrust_endpoint_addresses", [])
         ]
         self.state_dir = Path(document["state_dir"])
         self.data_dir = Path(document["data_dir"])
@@ -568,6 +588,10 @@ class Config:
             raise ValueError(f"служебных адресов каскада больше {SERVICE_ADDRESSES_MAX}")
         if not 1 <= self.listen_port <= 65535 or not self.endpoint_ports:
             raise ValueError("порты туннеля WARP заданы неверно")
+        if self.account not in ACCOUNTS:
+            raise ValueError("учётная запись WireGuard задана неверно: consumer или zerotrust")
+        if not re.fullmatch(r"[A-Za-z0-9-]{0,63}", self.zerotrust_team):
+            raise ValueError("имя организации Zero Trust задано неверно")
 
     @property
     def operator_file(self) -> Path:
@@ -581,6 +605,20 @@ class Config:
     def endpoint_file(self) -> Path:
         """Сервер Cloudflare, на котором туннель работал в последний раз."""
         return self.data_dir / "endpoint"
+
+    def endpoint_path(self, account: str) -> Path:
+        """То же для учётной записи: у Zero Trust свои серверы Cloudflare."""
+        return self.endpoint_file if account != "zerotrust" else self.data_dir / "endpoint-zerotrust"
+
+    @property
+    def account_file(self) -> Path:
+        """Учётная запись WireGuard, выбранная командой exit-warp account; файла нет - из настроек."""
+        return self.data_dir / "account"
+
+    @property
+    def account_reported_file(self) -> Path:
+        """О каком замечании про учётную запись Zero Trust уже ушло сообщение."""
+        return self.data_dir / "account-reported"
 
     @property
     def reported_file(self) -> Path:
@@ -684,6 +722,9 @@ def empty_return() -> dict:
         # Счётчик байт туннеля MASQUE на прошлой проверке, скорость трафика
         # через него и сколько проверок подряд она не выше порога затишья.
         "bytes": None, "bytes_at": None, "kbps": None, "quiet": 0,
+        # У WireGuard новая регистрация или учётная запись: проверять его можно
+        # сразу, не дожидаясь срока на MASQUE (switch_profile).
+        "soon": False,
     }
 
 
@@ -700,6 +741,7 @@ def clean_return(value, cfg: Config, now: int) -> dict:
     for key in ("started", "probed_at", "clean_since", "ready_at", "returned_at", "bytes_at"):
         result[key] = stamp(value.get(key), now)
     result["announce"] = value.get("announce") is True
+    result["soon"] = value.get("soon") is True
     result["note"] = str(value.get("note") or "")[:300]
     target = str(value.get("target") or "")
     result["target"] = target if re.fullmatch(r"[0-9.]{7,15}:[0-9]{1,5}", target) else ""
@@ -814,6 +856,12 @@ def empty_state(cfg: Config, now: int) -> dict:
         "notices_day": remembered.get("notices_day", {"day": "", "count": 0, "dropped": 0}),
         "transport_line": remembered.get("transport_line", {name: 0 for name in TRANSPORTS}),
         "wg_return": empty_return(),
+        # Учётная запись, на которой настроен WireGuard, и почему не та, что
+        # выбрана (профиль Zero Trust не найден или не читается).
+        "account": "consumer",
+        "account_note": "",
+        # Какая регистрация настроена у WireGuard (profile_identity).
+        "profile_id": "",
     }
 
 
@@ -1130,6 +1178,11 @@ def read_state(cfg: Config, now: int) -> dict:
     }
     if state["masque_reason"] not in MASQUE_REASONS:
         state["masque_reason"] = ""
+    if state["account"] not in ACCOUNTS:
+        state["account"] = "consumer"
+    state["account_note"] = str(state["account_note"])[:300]
+    if not re.fullmatch(r"[0-9a-f]{16}", str(state["profile_id"])):
+        state["profile_id"] = ""
     state["degraded_both"] = None
     state["since"] = state["since"] if isinstance(state["since"], int) and state["since"] <= now + 1 else now
     state["fail"] = max(0, state["fail"]) if isinstance(state["fail"], int) else 0
@@ -1181,6 +1234,12 @@ def transport_pin(cfg: Config) -> str:
     """Протокол, закреплённый оператором; пустая строка - выбор автоматический."""
     word = read_word(cfg.transport_pin_file)
     return word if word in TRANSPORTS else ""
+
+
+def account_choice(cfg: Config) -> str:
+    """Учётная запись WireGuard: выбранная командой exit-warp account, иначе из настроек deploy."""
+    word = read_word(cfg.account_file)
+    return word if word in ACCOUNTS else cfg.account
 
 
 def operator_off(cfg: Config) -> bool:
@@ -1265,20 +1324,49 @@ def parse_profile(text: str) -> dict:
     }
 
 
-def read_profile(cfg: Config) -> tuple[dict | None, str]:
-    """Профиль и причина, по которой его нет."""
+def load_profile(path: Path, account: str, missing: str) -> tuple[dict | None, str]:
+    """Профиль WireGuard из файла и причина, по которой его нет."""
     try:
-        text = cfg.profile_path.read_text(encoding="utf-8")
+        text = path.read_text(encoding="utf-8")
     except OSError:
-        return None, "сервер не зарегистрирован в Cloudflare WARP"
+        return None, missing
     try:
-        return parse_profile(text), ""
+        profile = parse_profile(text)
     except ValueError as error:
-        return None, f"профиль WARP не читается: {error}"
+        return None, f"профиль {ACCOUNT_TITLES[account] if account == 'zerotrust' else 'WARP'} не читается: {error}"
+    profile.update({"account": account, "note": ""})
+    return profile, ""
+
+
+def read_profile(cfg: Config) -> tuple[dict | None, str]:
+    """Профиль WireGuard выбранной учётной записи и причина, по которой профиля нет.
+
+    Профиль Zero Trust, которого нет или который не читается, заменяет обычная
+    регистрация WARP: WireGuard работает, а почему не через Zero Trust, говорит
+    profile["note"] - его показывают exit-warp status и cascade-check.
+    """
+    note = ""
+    if account_choice(cfg) == "zerotrust":
+        profile, problem = load_profile(
+            cfg.zerotrust_profile_path, "zerotrust", "устройство не зарегистрировано в Zero Trust",
+        )
+        if profile is not None:
+            return profile, ""
+        note = f"Zero Trust не используется: {problem}; WireGuard работает на обычной регистрации WARP"
+    profile, problem = load_profile(cfg.profile_path, "consumer", "сервер не зарегистрирован в Cloudflare WARP")
+    if profile is not None:
+        profile["note"] = note
+    return profile, problem
 
 
 def profile_digest(cfg: Config, profile: dict) -> str:
-    material = json.dumps([profile, cfg.listen_port, cfg.keepalive], sort_keys=True)
+    # Замечание в отпечаток не входит, учётная запись - только Zero Trust: у
+    # обычной регистрации отпечаток прежний, и обновление сторожа не
+    # перенастраивает туннель, который несёт трафик.
+    core = {key: value for key, value in profile.items() if key not in ("note", "account")}
+    if profile.get("account") == "zerotrust":
+        core["account"] = "zerotrust"
+    material = json.dumps([core, cfg.listen_port, cfg.keepalive], sort_keys=True)
     return hashlib.sha256(material.encode("utf-8")).hexdigest()
 
 
@@ -1414,26 +1502,27 @@ def endpoint_candidates(cfg: Config, profile: dict, state: dict) -> list[str]:
     чаще не отвечает адрес, чем закрыт порт. Первым идёт адрес из профиля.
     """
     addresses: list[str] = []
-    for address in [endpoint_address(cfg, profile, state), *cfg.endpoint_addresses]:
+    extra = cfg.zerotrust_endpoint_addresses if profile.get("account") == "zerotrust" else cfg.endpoint_addresses
+    for address in [endpoint_address(cfg, profile, state), *extra]:
         if address and address not in addresses:
             addresses.append(address)
     return [f"{address}:{port}" for port in endpoint_ports(cfg, profile) for address in addresses]
 
 
-def remembered_endpoint(cfg: Config) -> str:
+def remembered_endpoint(cfg: Config, account: str = "consumer") -> str:
     try:
-        return cfg.endpoint_file.read_text(encoding="utf-8").strip()
+        return cfg.endpoint_path(account).read_text(encoding="utf-8").strip()
     except OSError:
         return ""
 
 
-def remember_endpoint(cfg: Config, endpoint: str) -> None:
+def remember_endpoint(cfg: Config, endpoint: str, account: str = "consumer") -> None:
     """Запомнить сервер, на котором туннель исправен: после перезагрузки начать с него."""
-    if not endpoint or remembered_endpoint(cfg) == endpoint:
+    if not endpoint or remembered_endpoint(cfg, account) == endpoint:
         return
     try:
         cfg.data_dir.mkdir(mode=0o755, parents=True, exist_ok=True)
-        atomic_write(cfg.endpoint_file, endpoint + "\n")
+        atomic_write(cfg.endpoint_path(account), endpoint + "\n")
     except OSError as error:
         log(f"сервер Cloudflare не запомнен: {error}")
 
@@ -1447,7 +1536,7 @@ def configure_tunnel(cfg: Config, profile: dict, state: dict) -> str:
     if not endpoint.get("chosen"):
         # Первая настройка после запуска сервера: с того сервера Cloudflare, на
         # котором туннель работал в прошлый раз.
-        known = remembered_endpoint(cfg)
+        known = remembered_endpoint(cfg, str(profile.get("account") or "consumer"))
         endpoint["index"] = candidates.index(known) if known in candidates else 0
         endpoint["chosen"] = True
     target = candidates[int(endpoint["index"]) % len(candidates)]
@@ -1668,6 +1757,32 @@ def ensure_masque(cfg: Config, state: dict) -> str:
     return ensure_routing(cfg)
 
 
+def interface_ipv4(cfg: Config, interface: str) -> list[str]:
+    """Адреса IPv4 интерфейса в виде «адрес/длина»; пусто, если их нет или команда не выполнилась."""
+    words = run(["ip", "-4", "-o", "address", "show", "dev", interface]).stdout.split()
+    return [words[index + 1] for index, word in enumerate(words[:-1]) if word == "inet"]
+
+
+def ensure_address(cfg: Config, interface: str, address: str) -> bool:
+    """У интерфейса ровно один адрес IPv4 - из профиля.
+
+    ip address replace прежний адрес не убирает: после смены учётной записи (у
+    Zero Trust свой адрес внутри туннеля) ядро выбирало бы для подмены адреса
+    прежний, и сервер Cloudflare отбрасывал бы такие пакеты.
+    """
+    present = interface_ipv4(cfg, interface)
+    if present == [address]:
+        return True
+    # Сначала новый, потом прежние по одному: у интерфейса всё время есть адрес,
+    # и ядро не убирает маршруты через него.
+    if address not in present and run(["ip", "-4", "address", "replace", address, "dev", interface]).returncode != 0:
+        return False
+    for item in present:
+        if item != address:
+            run(["ip", "-4", "address", "del", item, "dev", interface])
+    return True
+
+
 def ensure_tunnel(cfg: Config, profile: dict, state: dict) -> str:
     """Интерфейс, адрес, таблица и постоянные правила. Возвращает причину неудачи или ''."""
     created = False
@@ -1687,10 +1802,8 @@ def ensure_tunnel(cfg: Config, profile: dict, state: dict) -> str:
         if problem:
             return problem
         state["configured"] = digest
-    addresses = run(["ip", "-4", "-o", "address", "show", "dev", cfg.interface])
-    if profile["address"] not in addresses.stdout.split():
-        if run(["ip", "-4", "address", "replace", profile["address"], "dev", cfg.interface]).returncode != 0:
-            return f"адрес интерфейса {cfg.interface} не назначен"
+    if not ensure_address(cfg, cfg.interface, profile["address"]):
+        return f"адрес интерфейса {cfg.interface} не назначен"
     link = run(["ip", "-o", "link", "show", "dev", cfg.interface]).stdout
     flags = link.partition("<")[2].partition(">")[0].split(",")
     if f" mtu {cfg.mtu} " not in link or "UP" not in flags:
@@ -2200,19 +2313,32 @@ def fetch_trace(interface: str, host: str, timeout: float) -> str | None:
     return received.decode("utf-8", "replace")
 
 
-def trace_value(text: str | None) -> str:
-    """Значение строки warp= из ответа проверочной страницы: on, plus, off или ''."""
+def trace_field(text: str | None, name: str) -> str:
+    """Значение строки «имя=» из ответа проверочной страницы или ''."""
     for line in (text or "").splitlines():
-        if line.startswith("warp="):
-            return line[len("warp="):].strip()
+        if line.startswith(name + "="):
+            return line[len(name) + 1:].strip()[:20]
     return ""
 
 
-def read_trace(cfg: Config, interface: str | None = None) -> str:
-    """Что проверочная страница Cloudflare говорит о запросе через туннель."""
+def trace_value(text: str | None) -> str:
+    """Значение строки warp= из ответа проверочной страницы: on, plus, off или ''."""
+    return trace_field(text, "warp")
+
+
+def read_trace(cfg: Config, interface: str | None = None, seen: dict | None = None) -> str:
+    """Что проверочная страница Cloudflare говорит о запросе через туннель.
+
+    В seen, если он передан, - значение gateway= того же ответа: у устройства
+    Zero Trust запросы идут через шлюз организации (gateway=on). Решения по нему
+    сторож не принимает: Cloudflare это поле не описывает.
+    """
     for host in cfg.trace_hosts:
-        value = trace_value(fetch_trace(interface or cfg.interface, host, cfg.trace_timeout))
+        answer = fetch_trace(interface or cfg.interface, host, cfg.trace_timeout)
+        value = trace_value(answer)
         if value:
+            if seen is not None:
+                seen["gateway"] = trace_field(answer, "gateway")
             return value
     return ""
 
@@ -2338,9 +2464,10 @@ def current_trace(cfg: Config, state: dict | None, now: int) -> str:
         and 0 <= now - int(saved.get("at") or 0) < cfg.trace_interval
     ):
         return str(saved["value"])
-    value = read_trace(cfg)
+    seen: dict = {}
+    value = read_trace(cfg, seen=seen)
     if isinstance(state, dict):
-        state["trace"] = {"value": value, "at": now}
+        state["trace"] = {"value": value, "at": now, "gateway": str(seen.get("gateway") or "")}
     return value
 
 
@@ -3222,6 +3349,67 @@ def remember_problem(cfg: Config, state: dict, problem: str) -> None:
         log(f"отметка о сообщении не записана: {error}")
 
 
+def profile_identity(profile: dict) -> str:
+    """Чем регистрация отличается от другой: ключи и адрес внутри туннеля."""
+    material = "|".join(str(profile.get(key) or "") for key in ("private_key", "public_key", "address"))
+    return hashlib.sha256(material.encode("utf-8")).hexdigest()[:16]
+
+
+def switch_profile(cfg: Config, state: dict, profile: dict, now: int) -> None:
+    """WireGuard переходит на другую регистрацию: другой ключ, сервер и адрес выхода.
+
+    Так бывает при смене учётной записи (Zero Trust или обычная) и при новой
+    регистрации той же. Если трафик идёт через WARP по WireGuard, смена - как
+    смена протокола командой exit-warp transport: соединения через туннель
+    теряют адрес выхода, новые идут напрямую и возвращаются после start_seconds
+    проверок без задержек; это не отказ, штрафа нет. Служебный туннель проверки
+    возврата с MASQUE снимается: у него прежний ключ. Отсрочки и отметки о
+    молчании WireGuard относились к прежней регистрации: новую проверяют сразу.
+    """
+    previous = str(state.get("account") or "consumer")
+    account = str(profile["account"])
+    what = (
+        f"WireGuard переходит на учётную запись: {ACCOUNT_TITLES[account]}" if account != previous
+        else "у WireGuard новая регистрация"
+    )
+    if state["mode"] == "warp" and state["transport"] == "wireguard":
+        enter_direct(cfg, state, "starting", what, now)
+        state["fail"] = 0
+        fresh_tunnel(state, "wireguard")
+    stop_return(cfg, state)
+    # Туннель перенастроит ensure_tunnel: отпечаток другой регистрации другой.
+    state["endpoint"] = {"index": 0, "stale_ticks": 0, "address": "", "chosen": False, "steps": 0, "count": 0}
+    state["backoff"]["wireguard"] = {"until": 0, "len": 0, "answered": False}
+    state["penalty"]["wireguard"] = 0.0
+    state.update({"wireguard_silent": False, "wireguard_tried": None, "nothing_answers": False})
+    state["wg_return"].update({"until": 0, "len": 0, "step": 0, "soon": True})
+    state["account"] = account
+    state["profile_id"] = profile_identity(profile)
+    log(what if account != previous else f"{what} ({ACCOUNT_TITLES[account]})")
+
+
+def account_message(cfg: Config, note: str) -> str:
+    return (
+        f"AWG {cfg.node}: {note}. Выход через WARP работает. Повторить регистрацию в Zero Trust: "
+        f"kalimera-deploy --resume на ENTRY; состояние: exit-warp status.{server_note(cfg)}"
+    )
+
+
+def report_account_note(cfg: Config, state: dict, note: str, now: int) -> None:
+    """Сообщить один раз, что WireGuard работает не через выбранный Zero Trust; отметка в /var/lib."""
+    state["account_note"] = note
+    known = read_word(cfg.account_reported_file)
+    if not note:
+        if known:
+            write_word(cfg, cfg.account_reported_file, "")
+        return
+    if known == note:
+        return
+    log(note)
+    if state["mode"] == "off" or queue_notice(cfg, state, account_message(cfg, note), now, kind="setup"):
+        write_word(cfg, cfg.account_reported_file, note)
+
+
 def report_setup_problem(cfg: Config, state: dict, problem: str, now: int) -> None:
     """Сообщить один раз, что WARP не настраивается; повтор - только о новой причине."""
     known = reported_problem(cfg, state)
@@ -3294,7 +3482,7 @@ def return_target(cfg: Config, profile: dict, state: dict) -> str:
     candidates = endpoint_candidates(cfg, profile, state)
     if not candidates:
         return ""
-    known = remembered_endpoint(cfg)
+    known = remembered_endpoint(cfg, str(profile.get("account") or "consumer"))
     start = candidates.index(known) if known in candidates else 0
     return candidates[(start + int(state["wg_return"].get("step") or 0)) % len(candidates)]
 
@@ -3321,10 +3509,8 @@ def ensure_return_tunnel(cfg: Config, profile: dict, state: dict) -> str:
         if problem:
             return problem
         state["wg_return"]["target"] = target
-    addresses = run(["ip", "-4", "-o", "address", "show", "dev", name])
-    if profile["address"] not in addresses.stdout.split():
-        if run(["ip", "-4", "address", "replace", profile["address"], "dev", name]).returncode != 0:
-            return f"адрес интерфейса {name} не назначен"
+    if not ensure_address(cfg, name, profile["address"]):
+        return f"адрес интерфейса {name} не назначен"
     link = run(["ip", "-o", "link", "show", "dev", name]).stdout
     flags = link.partition("<")[2].partition(">")[0].split(",")
     if f" mtu {cfg.mtu} " not in link or "UP" not in flags:
@@ -3414,7 +3600,7 @@ def return_allowed(cfg: Config, state: dict, transport: str) -> bool:
 def return_not_before(cfg: Config, state: dict) -> int:
     """Раньше какого времени WireGuard не проверяется: срок на MASQUE и отсрочки."""
     return max(
-        int(state["since"]) + cfg.masque_return_after,
+        0 if state["wg_return"].get("soon") else int(state["since"]) + cfg.masque_return_after,
         int(state["wg_return"].get("until") or 0),
         int(state["backoff"]["wireguard"].get("until") or 0),
     )
@@ -3514,11 +3700,11 @@ def return_to_wireguard(cfg: Config, state: dict, now: int) -> None:
     # Основной туннель начинает с сервера Cloudflare, на котором прошла проверка.
     target = str(ret.get("target") or "")
     if target:
-        remember_endpoint(cfg, target)
+        remember_endpoint(cfg, target, str(state.get("account") or "consumer"))
         state["endpoint"].update({"chosen": False, "steps": 0, "stale_ticks": 0})
     ret.update({
         "phase": "", "started": None, "probed_at": None, "clean_since": None, "ready_at": None,
-        "returned_at": now, "announce": True, "note": "", "quiet": 0,
+        "returned_at": now, "announce": True, "note": "", "quiet": 0, "soon": False,
     })
     log(
         f"WireGuard {format_age(held)} отвечал без задержек на служебном интерфейсе: "
@@ -3838,6 +4024,15 @@ def tick(cfg: Config, now: int | None = None) -> dict:
         finish_tick(cfg, state, now)
         return state
 
+    known_id = str(state.get("profile_id") or "")
+    if str(state.get("account") or "consumer") != profile["account"] or (
+        known_id and known_id != profile_identity(profile)
+    ):
+        switch_profile(cfg, state, profile, now)
+    elif not known_id:
+        # Первая проверка этой версии: регистрация запоминается, ничего не меняется.
+        state["profile_id"] = profile_identity(profile)
+    report_account_note(cfg, state, str(profile.get("note") or ""), now)
     transport = current_transport(cfg, state, now)
     if state["mode"] == "warp" and not tunnel_intact(cfg, transport):
         # Туннель пропал, пока нёс трафик: служба MASQUE перезапустилась, сменился
@@ -3861,7 +4056,7 @@ def tick(cfg: Config, now: int | None = None) -> dict:
     if checks["ok"] and transport == "wireguard":
         # У MASQUE сервер один и в переборе не участвует: записав его, сторож
         # забыл бы сервер, на котором работал WireGuard.
-        remember_endpoint(cfg, str(checks.get("endpoint") or ""))
+        remember_endpoint(cfg, str(checks.get("endpoint") or ""), str(profile["account"]))
 
     try:
         decide(cfg, state, profile, transport, checks, now)
@@ -4081,6 +4276,41 @@ def transport_rows(cfg: Config, state: dict, now: int) -> list[tuple[str, str, s
     return rows + trial_rows(cfg, state, transport, now)
 
 
+def zerotrust_known(cfg: Config) -> bool:
+    """Есть ли на этом сервере что сказать о Zero Trust: иначе строк о нём нет вовсе."""
+    # Каталог регистраций закрыт для всех, кроме root, а exit-warp status работает
+    # и без root: о Zero Trust судят по настройкам и выбору оператора.
+    return cfg.account == "zerotrust" or bool(cfg.zerotrust_team) or bool(read_word(cfg.account_file))
+
+
+def account_rows(cfg: Config, state: dict) -> list[tuple[str, str, str]]:
+    """На какой учётной записи работает WireGuard. Без Zero Trust строк нет: вывод прежний."""
+    if not zerotrust_known(cfg):
+        return []
+    chosen = account_choice(cfg)
+    how = ", выбрана командой exit-warp account" if read_word(cfg.account_file) in ACCOUNTS else ""
+    note = str(state.get("account_note") or "")
+    if note:
+        return [("Учётная запись WireGuard", note, "WARN")]
+    if chosen == "zerotrust":
+        team = f" (организация {cfg.zerotrust_team})" if cfg.zerotrust_team else ""
+        rows = [("Учётная запись WireGuard", f"Zero Trust{team}{how}", "INFO")]
+        trace = state.get("trace") if isinstance(state.get("trace"), dict) else {}
+        gateway = str(trace.get("gateway") or "")
+        if gateway and state.get("transport") == "wireguard":
+            rows.append(("Шлюз Zero Trust", f"проверочная страница Cloudflare: gateway={gateway}", ""))
+        if masque_available(cfg):
+            rows.append(("Запасной протокол", "MASQUE на обычной регистрации WARP: если Zero Trust не отвечает", ""))
+        else:
+            rows.append((
+                "Запасной протокол",
+                "MASQUE на этом сервере не установлен: если Zero Trust не отвечает, трафик идёт напрямую",
+                "WARN",
+            ))
+        return rows
+    return [("Учётная запись WireGuard", f"{ACCOUNT_TITLES['consumer']}{how}", "")]
+
+
 def return_rows(cfg: Config, state: dict, now: int) -> list[tuple[str, str, str]]:
     """Когда сторож вернёт трафик с запасного MASQUE на WireGuard или почему не раньше."""
     label = "Возврат на WireGuard"
@@ -4186,7 +4416,11 @@ def state_rows(cfg: Config, state: dict, now: int, connections: dict | None = No
     if state.get("logic_error"):
         rows.append(("Ошибка сторожа", f"{state['logic_error']}: трафик выходит напрямую", "FAIL"))
     if mode != "unregistered":
+        # Учётная запись - отдельно от протокола: её строки видны и при
+        # закреплённом протоколе, и когда не отвечает ничего. Без регистрации
+        # говорить о ней нечего: причину называет строка выше.
         rows += transport_rows(cfg, state, now)
+        rows += account_rows(cfg, state)
     if mode in ("direct", "starting") and nobody_answers(state):
         rows.append((
             "Серверы Cloudflare",
@@ -4370,6 +4604,8 @@ def report_row(cfg: Config, state: dict, now: int) -> tuple[str, str, str, str]:
     if (cfg.service_addresses or cfg.bypass_dscp) and not exceptions.get("ok", True):
         # Сведения, а не новый уровень строки: соединения идут обычным путём.
         note = f"; мимо WARP не действует: {exceptions.get('reason') or 'правила не созданы'}"
+    if state.get("account_note"):
+        note += "; WireGuard на обычной регистрации WARP вместо Zero Trust"
     if mode == "warp":
         value = f"без перерыва {format_age(now - int(state['since']))}"
         if isinstance(episode, dict):
@@ -4427,6 +4663,8 @@ def status_document(cfg: Config, state: dict, now: int, connections: dict | None
     return {
         "operator": "off" if operator_off(cfg) else "auto",
         "transport_pin": transport_pin(cfg) or "auto",
+        "account": account_choice(cfg),
+        "account_pin": read_word(cfg.account_file) if read_word(cfg.account_file) in ACCOUNTS else "auto",
         "state": state,
         "logic": LOGIC_VERSION,
         "quality": round(float((state.get("quality") or {}).get(transport) or 0.0), 1),
@@ -4606,6 +4844,42 @@ def command_transport(cfg: Config, choice: str) -> int:
     return 0
 
 
+def command_account(cfg: Config, choice: str) -> int:
+    """Выбрать учётную запись WireGuard: Zero Trust, обычную регистрацию или ту, что задана deploy.
+
+    Протокол выбирается по-прежнему сам: если WireGuard не отвечает, трафик
+    уходит на MASQUE и возвращается. Смена учётной записи у туннеля, который
+    несёт трафик, - как смена протокола командой: на время смены напрямую.
+    """
+    if choice == "zerotrust":
+        profile, problem = load_profile(cfg.zerotrust_profile_path, "zerotrust", "устройство не зарегистрировано")
+        if profile is None:
+            print(
+                f"Zero Trust выбрать нельзя: {problem}. Регистрацию в Zero Trust делает "
+                "kalimera-deploy --resume --enable-warp-zero-trust на ENTRY.",
+                file=sys.stderr,
+            )
+            return 1
+    write_word(cfg, cfg.account_file, "" if choice == "auto" else choice)
+    now = int(time.time())
+    state = tick(cfg, now)
+    used = str(state.get("account") or "consumer")
+    if choice == "auto":
+        print(
+            f"Учётная запись WireGuard - по настройкам deploy: {ACCOUNT_TITLES[account_choice(cfg)]}. "
+            "Состояние: exit-warp status."
+        )
+    elif state.get("account_note"):
+        print(f"Выбрано: {ACCOUNT_TITLES[choice]}. {state['account_note']}.")
+        return 1
+    else:
+        print(
+            f"Учётная запись WireGuard: {ACCOUNT_TITLES[used]}. Если WireGuard не отвечает, трафик сам "
+            "уходит на MASQUE. Состояние: exit-warp status."
+        )
+    return 0
+
+
 def command_down(cfg: Config) -> int:
     tear_down(cfg)
     flush_connections(cfg)
@@ -4634,6 +4908,10 @@ def main(argv: list[str] | None = None, config_path: Path = CONFIG_PATH) -> int:
     commands.add_parser("off", help="выходить напрямую, пока не выполнена команда on")
     transport = commands.add_parser("transport", help="закрепить протокол WARP или вернуть автоматический выбор")
     transport.add_argument("choice", choices=["wireguard", "masque", "auto"])
+    account = commands.add_parser(
+        "account", help="учётная запись WireGuard: Zero Trust, обычная регистрация WARP или по настройкам deploy",
+    )
+    account.add_argument("choice", choices=["zerotrust", "consumer", "auto"])
     args = parser.parse_args(argv)
     if args.command is None:
         args = parser.parse_args(["status"])
@@ -4662,6 +4940,8 @@ def main(argv: list[str] | None = None, config_path: Path = CONFIG_PATH) -> int:
             return command_down(cfg)
         if args.command == "transport":
             return command_transport(cfg, args.choice)
+        if args.command == "account":
+            return command_account(cfg, args.choice)
         return command_operator(cfg, args.command == "off")
 
 

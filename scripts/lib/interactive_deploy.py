@@ -1422,6 +1422,123 @@ def set_exit_warp(production: Path, enabled: bool) -> bool:
     return True
 
 
+ZERO_TRUST_KEY = "exit_warp_zero_trust_enabled"
+ZERO_TRUST_TEAM_KEY = "exit_warp_zero_trust_team"
+ZERO_TRUST_VAULT_KEYS = ("vault_exit_warp_zero_trust_client_id", "vault_exit_warp_zero_trust_client_secret")
+ZERO_TRUST_TEAM_PATTERN = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?")
+ZERO_TRUST_CLIENT_ID_PATTERN = re.compile(r"[0-9a-f]{32}\.access")
+# Что владелец должен знать до перевода WireGuard на Zero Trust (docs/exit-warp.md).
+ZERO_TRUST_NOTICE = [
+    "WireGuard на каждом EXIT будет работать через устройство вашей организации",
+    "Cloudflare Zero Trust, а не на бесплатной регистрации WARP. MASQUE остаётся",
+    "на обычной регистрации и служит запасным протоколом: если Zero Trust не",
+    "отвечает, сторож сам переходит на MASQUE, а потом возвращается.",
+    "Договор подписки Cloudflare (п. 2.2.1(j)) запрещает без письменного",
+    "разрешения использовать сервисы, чтобы предоставлять VPN или похожие",
+    "прокси-услуги. Организация привязана к вашей почте и карте: если Cloudflare",
+    "её заблокирует, Zero Trust перестанет работать сразу на всех EXIT, и трафик",
+    "уйдёт на MASQUE.",
+    "Шлюз Zero Trust по умолчанию записывает DNS, соединения и HTTP. Запись",
+    "выключается в Traffic controls > Traffic settings > Traffic logging.",
+    "Для регистрации серверов нужен сервисный токен: Access controls > Service",
+    "credentials > Service Tokens, и правило с действием Service Auth для него в",
+    "Team & Resources > Devices > Device enrollment permissions. Токен хранится",
+    "в Vault на ENTRY. Описание: docs/exit-warp.md, раздел «Zero Trust».",
+]
+ZERO_TRUST_QUESTION = "Принять условия Cloudflare Zero Trust и перевести WireGuard на Zero Trust"
+
+
+def prompt_zero_trust_credentials() -> tuple[str, str, str]:
+    """Имя организации и сервисный токен Zero Trust; проверка вида, как у программы регистрации."""
+    team = prompt("Имя организации Zero Trust (team name, как в Zero Trust > Settings)").strip()
+    if not ZERO_TRUST_TEAM_PATTERN.fullmatch(team):
+        fail("Имя организации Zero Trust: латинские буквы, цифры и дефис, без точек и пробелов")
+    client_id = re.sub(r"(?i)^cf-access-client-id:\s*", "", prompt("Client ID сервисного токена").strip())
+    if not ZERO_TRUST_CLIENT_ID_PATTERN.fullmatch(client_id):
+        fail("Client ID сервисного токена - 32 шестнадцатеричных знака и .access, например 0123...cdef.access")
+    secret = re.sub(
+        r"(?i)^cf-access-client-secret:\s*", "", prompt_secret("Client Secret сервисного токена (ввод скрыт): ").strip(),
+    )
+    if not secret or len(secret) > 512 or any(ord(char) < 33 or ord(char) == 127 for char in secret):
+        fail("Client Secret сервисного токена пуст или содержит пробелы и управляющие знаки")
+    return team, client_id, secret
+
+
+def enable_warp_zero_trust(production: Path, vault_password: Path) -> bool:
+    """Перевести WireGuard выхода через WARP на Zero Trust; повторный запуск заменяет токен.
+
+    Выход через WARP должен быть включён (можно этим же запуском:
+    --enable-exit-warp --enable-warp-zero-trust). Без терминала команда
+    отказывает: условия и токен спрашиваются у владельца.
+    """
+    all_vars_path = production / "group_vars" / "all" / "main.yml"
+    if not all_vars_path.is_file():
+        fail("Для настройки Zero Trust нужен production inventory")
+    all_vars = load_yaml(all_vars_path)
+    if not all_vars.get(EXIT_WARP_KEY, False):
+        fail(
+            "Zero Trust - учётная запись WireGuard выхода через WARP, а он выключен. Включите оба "
+            "одним запуском: kalimera-deploy --resume --enable-exit-warp --enable-warp-zero-trust"
+        )
+    if not all_vars.get("exit_warp_masque_enabled", True):
+        fail(
+            "Zero Trust работает с запасным протоколом MASQUE, а он выключен "
+            "(exit_warp_masque_enabled: false): если Zero Trust не ответит, трафику некуда уйти, кроме "
+            "прямого выхода. Уберите exit_warp_masque_enabled: false из group_vars/all/main.yml и повторите"
+        )
+    if not stdin_is_terminal():
+        fail(
+            "Zero Trust включается только в терминале: установщик показывает условия Cloudflare и "
+            "спрашивает сервисный токен. Запустите: kalimera-deploy --resume --enable-warp-zero-trust"
+        )
+    already = bool(all_vars.get(ZERO_TRUST_KEY, False))
+    if already:
+        print("Zero Trust уже включён: введённые имя организации и токен заменят текущие.")
+    else:
+        ui_panel("ZERO TRUST ДЛЯ WARP", ZERO_TRUST_NOTICE, "yellow")
+        if not prompt_bool(ZERO_TRUST_QUESTION, False):
+            print("WireGuard остаётся на обычной регистрации WARP.")
+            raise SystemExit(0)
+    team, client_id, secret = prompt_zero_trust_credentials()
+    vault_changed = update_production_vault(
+        production, vault_password,
+        {ZERO_TRUST_VAULT_KEYS[0]: client_id, ZERO_TRUST_VAULT_KEYS[1]: secret},
+    )
+    vars_changed = not already or all_vars.get(ZERO_TRUST_TEAM_KEY) != team
+    if vars_changed:
+        all_vars[ZERO_TRUST_KEY] = True
+        all_vars[ZERO_TRUST_TEAM_KEY] = team
+        yaml_write(all_vars_path, all_vars)
+    inventory_updated(
+        f"Production inventory обновлён: WireGuard на каждом EXIT переходит на Zero Trust "
+        f"(организация {team}); устройства зарегистрирует текущий deploy, токен - в Vault."
+    )
+    return vars_changed or vault_changed
+
+
+def disable_warp_zero_trust(production: Path, vault_password: Path) -> bool:
+    """Вернуть WireGuard на обычную регистрацию WARP и удалить сервисный токен из Vault."""
+    all_vars_path = production / "group_vars" / "all" / "main.yml"
+    if not all_vars_path.is_file():
+        fail("Для настройки Zero Trust нужен production inventory")
+    all_vars = load_yaml(all_vars_path)
+    vars_changed = bool(all_vars.get(ZERO_TRUST_KEY, False)) or ZERO_TRUST_TEAM_KEY in all_vars
+    if vars_changed:
+        all_vars[ZERO_TRUST_KEY] = False
+        all_vars.pop(ZERO_TRUST_TEAM_KEY, None)
+        yaml_write(all_vars_path, all_vars)
+    vault_changed = update_production_vault(production, vault_password, remove=ZERO_TRUST_VAULT_KEYS)
+    if vars_changed or vault_changed:
+        inventory_updated(
+            "Production inventory обновлён: WireGuard на каждом EXIT вернётся на обычную регистрацию "
+            "WARP, сервисный токен удалён из Vault. Устройства остаются в организации: удалите их в "
+            "Team & Resources > Devices, если они больше не нужны."
+        )
+    else:
+        print("Zero Trust уже выключен.")
+    return vars_changed or vault_changed
+
+
 def enable_exit_warp(production: Path) -> bool:
     """Включить выход через WARP на работающем каскаде после согласия владельца.
 
@@ -9026,6 +9143,13 @@ def show_deployment_summary(production: Path) -> None:
             else "нет · --enable-exit-warp",
         )
     )
+    if exit_warp_on and all_vars.get(ZERO_TRUST_KEY, False):
+        resilience_rows.append(
+            (
+                "Zero Trust для WARP",
+                f"WireGuard через организацию {all_vars.get(ZERO_TRUST_TEAM_KEY, '')}; запасной - MASQUE",
+            )
+        )
 
     architecture_rows: list[tuple[str, object]] = [
         (
@@ -11318,6 +11442,7 @@ FEATURE_TITLES = {
     "dns-signature": "первый пакет I1 в форме ответа DNS",
     "dns-via-exit": "зарубежный DNS через резолвер EXIT",
     "exit-warp": "выход через WARP",
+    "warp-zero-trust": "Zero Trust для WARP",
     "ru-proxy": "RU-прокси",
     "soax-auto": "автонастройка SOAX",
     "proxy-refusal-fallback": "обход отказов SOAX",
@@ -11386,6 +11511,14 @@ FEATURE_SWITCHES: tuple[FeatureSwitch, ...] = (
     FeatureSwitch("--disable-dns-via-exit", lambda production, _vault: set_dns_via_exit(production, False)),
     FeatureSwitch("--enable-exit-warp", lambda production, _vault: enable_exit_warp(production)),
     FeatureSwitch("--disable-exit-warp", lambda production, _vault: set_exit_warp(production, False)),
+    # После выхода через WARP: Zero Trust проверяет, что он включён, и видит
+    # выход, включённый этим же запуском.
+    FeatureSwitch(
+        "--enable-warp-zero-trust", lambda production, vault: enable_warp_zero_trust(production, vault),
+    ),
+    FeatureSwitch(
+        "--disable-warp-zero-trust", lambda production, vault: disable_warp_zero_trust(production, vault),
+    ),
     # Telegram - до RU-прокси и SOAX: включение автонастройки SOAX спрашивает,
     # сообщать ли этому каскаду о балансе, только если сообщения уже включены.
     # При обратном порядке вопрос в общем запуске пропускался.
@@ -11426,6 +11559,11 @@ def feature_switch_conflict(flags: list[str]) -> str:
                 f"--disable-ru-proxy и --enable-{feature} нельзя указывать вместе: "
                 f"{FEATURE_TITLES[feature]} работает только с RU-прокси. Уберите одну из команд"
             )
+    if {"--enable-warp-zero-trust", "--disable-exit-warp"} <= chosen:
+        return (
+            "--disable-exit-warp и --enable-warp-zero-trust нельзя указывать вместе: Zero Trust - "
+            "учётная запись WireGuard выхода через WARP. Уберите одну из команд"
+        )
     if "--disable-standby-exit" in chosen:
         for feature in FEATURES_NEEDING_STANDBY_EXIT:
             if f"--enable-{feature}" in chosen:
@@ -11717,6 +11855,21 @@ def report_feature_completion(runs: list[argparse.Namespace]) -> bool:
                 "прямом выходе, а следующий kalimera-deploy --resume повторит её. "
                 "Состояние на каждом EXIT: exit-warp status; по всему каскаду: "
                 "cascade-check. Описание: docs/exit-warp.md."
+            )
+        elif args.enable_warp_zero_trust:
+            print(
+                "Zero Trust для WARP установлен, каскад проверен. WireGuard на каждом EXIT "
+                "переходит на устройство организации, когда регистрация удалась; если нет, "
+                "он работает на обычной регистрации WARP, а следующий kalimera-deploy --resume "
+                "повторит её. Запасной протокол - MASQUE. Состояние на каждом EXIT: "
+                "exit-warp status; выбрать учётную запись на сервере: exit-warp account. "
+                "Описание: docs/exit-warp.md."
+            )
+        elif args.disable_warp_zero_trust:
+            print(
+                "Zero Trust для WARP выключен, каскад проверен. WireGuard на каждом EXIT "
+                "работает на обычной регистрации WARP. Регистрация Zero Trust на серверах "
+                "сохранена; устройства в организации удалите в Team & Resources > Devices."
             )
         elif args.enable_soax_auto:
             print(
@@ -12031,6 +12184,20 @@ def run_installer() -> None:
             "при --resume выключить выход через WARP: трафик снова выходит с собственного "
             "адреса каждого EXIT, сторож и его правила снимаются"
         ),
+    )
+    parser.add_argument(
+        "--enable-warp-zero-trust",
+        action="store_true",
+        help=(
+            "при --resume перевести WireGuard выхода через WARP на устройство вашей организации "
+            "Cloudflare Zero Trust (сервисный токен); запасной протокол - MASQUE на обычной "
+            "регистрации; покажет условия и спросит токен"
+        ),
+    )
+    parser.add_argument(
+        "--disable-warp-zero-trust",
+        action="store_true",
+        help="при --resume вернуть WireGuard на обычную регистрацию WARP и удалить токен из Vault",
     )
     parser.add_argument(
         "--enable-soax-auto",
@@ -12489,6 +12656,8 @@ def run_installer() -> None:
             ("--disable-dns-signature", args.disable_dns_signature),
             ("--enable-exit-warp", args.enable_exit_warp),
             ("--disable-exit-warp", args.disable_exit_warp),
+            ("--enable-warp-zero-trust", args.enable_warp_zero_trust),
+            ("--disable-warp-zero-trust", args.disable_warp_zero_trust),
             ("--enable-soax-auto", args.enable_soax_auto),
             ("--disable-soax-auto", args.disable_soax_auto),
         )
@@ -12754,6 +12923,10 @@ def run_installer() -> None:
             enable_exit_warp(production)
         if args.disable_exit_warp:
             set_exit_warp(production, False)
+        if args.enable_warp_zero_trust:
+            enable_warp_zero_trust(production, vault_password)
+        if args.disable_warp_zero_trust:
+            disable_warp_zero_trust(production, vault_password)
         if args.enable_soax_auto:
             enable_soax_auto(production, vault_password)
         if args.disable_soax_auto:

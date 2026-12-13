@@ -409,6 +409,10 @@ sensitive_modes_ok() {
 {{ exit_warp_account_path | default('/etc/kalimera-warp/account.toml') }}
 {{ exit_warp_profile_path | default('/etc/kalimera-warp/profile.conf') }}
 {{ exit_warp_masque_config_path | default('/etc/kalimera-warp/usque.json') }}
+{% if exit_warp_zero_trust_enabled | default(false) | bool %}
+{{ exit_warp_zero_trust_profile_path | default('/etc/kalimera-warp/zerotrust.conf') }}
+{{ exit_warp_zero_trust_account_path | default('/etc/kalimera-warp/zerotrust.json') }}
+{% endif %}
 {% endif %}
 {% if awg_node_role == 'front' %}
 {{ front_vless_users_path | default('/usr/local/etc/xray/users.json') }}

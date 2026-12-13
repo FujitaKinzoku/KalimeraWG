@@ -38,6 +38,7 @@ settings_features:
   awg_configs: "{{ entry_manage_awg_configs | default(false) | bool }}"
   standby_exit: "{{ entry_standby_exit_enabled | default(false) | bool }}"
   exit_warp: "{{ exit_warp_enabled | default(false) | bool }}"
+  warp_zero_trust: "{{ (exit_warp_enabled | default(false) | bool) and (exit_warp_zero_trust_enabled | default(false) | bool) }}"
 
 # Файлы локального состояния. Путь берётся из переменной роли, которой файл
 # принадлежит, с тем же значением по умолчанию.
@@ -54,6 +55,7 @@ settings_paths:
   self_heal_off: "{{ awg_self_heal_manual_off_flag | default('/var/lib/awg-self-heal.manual-off') }}"
   warp_operator: "{{ exit_warp_data_dir | default('/var/lib/kalimera-exit-warp') }}/operator"
   warp_transport_pin: "{{ exit_warp_data_dir | default('/var/lib/kalimera-exit-warp') }}/transport-pin"
+  warp_account_pin: "{{ exit_warp_data_dir | default('/var/lib/kalimera-exit-warp') }}/account"
   domain_policy: "{{ awg_domain_policy_dir | default('/etc/awg/domain-policy') }}"
   ru_direct_ports: "{{ entry_ru_direct_tcp_ports_file | default('/etc/awg/ru-direct-ports') }}"
   peers_main: "{{ awg_local_peer_dir | default('/etc/awg/client-peers') }}"
@@ -472,6 +474,33 @@ settings_registry:
         brief: "протокол WARP закреплён: MASQUE"
         command: exit-warp transport masque
         back: exit-warp transport auto
+        deploy: keep
+
+  # exit-warp account zerotrust|consumer пишет слово в файл, auto удаляет файл
+  # (kalimera-exit-warp.py, account_choice и command_account). Без Zero Trust
+  # настройки нет: deploy с --disable-warp-zero-trust удаляет файл
+  # (roles/exit_warp/tasks/main.yml).
+  - key: warp_account
+    title: Учётная запись WireGuard WARP
+    roles: [exit]
+    needs: [exit_warp, warp_zero_trust]
+    config: fixed
+    config_text: Zero Trust, по настройкам deploy
+    local: word
+    source: warp_account_pin
+    program: exit-warp
+    states:
+      zerotrust:
+        text: "выбрана: Zero Trust"
+        brief: "учётная запись WireGuard выбрана: Zero Trust"
+        command: exit-warp account zerotrust
+        back: exit-warp account auto
+        deploy: keep
+      consumer:
+        text: "выбрана: обычная регистрация WARP"
+        brief: "учётная запись WireGuard выбрана: обычная регистрация WARP"
+        command: exit-warp account consumer
+        back: exit-warp account auto
         deploy: keep
 
 # Сведения, которые есть только на сервере: в inventory они не хранятся.

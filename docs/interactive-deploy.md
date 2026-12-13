@@ -1005,6 +1005,7 @@ EXIT, ключ мог остаться на этом сервере; в inventor
 | 8 | `--enable-dns-signature`, `--disable-dns-signature` | подтверждение |
 | 9 | `--enable-dns-via-exit`, `--disable-dns-via-exit` | ничего |
 | 10 | `--enable-exit-warp`, `--disable-exit-warp` | при включении - согласие с условиями Cloudflare WARP |
+| 10a | `--enable-warp-zero-trust`, `--disable-warp-zero-trust` | при включении - согласие с условиями Cloudflare, имя организации Zero Trust, Client ID и Client Secret сервисного токена |
 | 11 | `--enable-telegram`, `--disable-telegram` | при включении - токен бота и chat ID |
 | 12 | `--enable-ru-proxy`, `--enable-soax-auto`, `--disable-soax-auto`, `--enable-proxy-refusal-fallback`, `--disable-proxy-refusal-fallback`, `--disable-ru-proxy` | при включении прокси - адрес, порт, учётные данные SOCKS5 и область; при включении автонастройки SOAX - ключ API (или ключ администратора и отдельный пакет), пакет, регион, города, операторы и тип сети, а при включённых сообщениях Telegram - сообщать ли о балансе SOAX |
 | 13 | `--enable-front-site`, `--disable-front-site` | при включении - язык и название сайта |
@@ -1024,7 +1025,9 @@ EXIT, ключ мог остаться на этом сервере; в inventor
 - `--disable-ru-proxy` вместе с `--enable-proxy-refusal-fallback`: обход отказов
   работает только с RU-прокси;
 - `--disable-ru-proxy` вместе с `--enable-soax-auto`: автонастройка SOAX
-  работает только с RU-прокси.
+  работает только с RU-прокси;
+- `--disable-exit-warp` вместе с `--enable-warp-zero-trust`: Zero Trust -
+  учётная запись WireGuard выхода через WARP.
 
 Что по-прежнему выполняется отдельным запуском и почему:
 

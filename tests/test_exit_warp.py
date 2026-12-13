@@ -254,7 +254,24 @@ class FakeServer:
                 return done(1)
             return done(0, "".join(f"7: {args[3]}    inet {item} scope global {args[3]}\n" for item in link["addresses"]))
         if args[:2] == ["address", "replace"]:
-            self.interfaces[args[4]]["addresses"] = [args[2]]
+            # Как настоящий ip: адрес добавляется, прежние остаются.
+            addresses = self.interfaces[args[4]]["addresses"]
+            if args[2] not in addresses:
+                addresses.append(args[2])
+            return done()
+        if args[:3] == ["address", "flush", "dev"]:
+            self.interfaces[args[3]]["addresses"] = []
+            return done()
+        if args[:2] == ["address", "del"]:
+            addresses = self.interfaces[args[4]]["addresses"]
+            if args[2] not in addresses:
+                return done(2)
+            addresses.remove(args[2])
+            if not addresses:
+                # Как ядро: без адреса у интерфейса пропадают маршруты через него.
+                for table in [table for table, lines in self.routes.items()
+                              if f"default dev {args[4]} scope link" in lines]:
+                    del self.routes[table]
             return done()
         if args[:3] == ["route", "show", "table"]:
             return done(0, "".join(line + "\n" for line in self.routes.get(args[3], [])))
@@ -744,7 +761,7 @@ class DecisionTests(WarpCase):
         self.cfg.trace_interval = 60
         asked: list[int] = []
         real = warp.read_trace
-        with mock.patch.object(warp, "read_trace", side_effect=lambda cfg: asked.append(1) or real(cfg)):
+        with mock.patch.object(warp, "read_trace", side_effect=lambda cfg, **kwargs: asked.append(1) or real(cfg, **kwargs)):
             # Хороший ответ получен при последней проверке bring_up: минуту ему верят.
             state = self.ticks(now + 10, 5, step=10)
             self.assertEqual(state["mode"], "warp")
@@ -4709,11 +4726,13 @@ class RoleTests(unittest.TestCase):
         branch = gateway[gateway.index("    exit-warp)\n"):gateway.index("    exit-path)\n")]
         self.assertIn(
             "''|'status'|'status --json'|'status --report'|'check'|'on'|'off'"
-            "|'transport wireguard'|'transport masque'|'transport auto')",
+            "|'transport wireguard'|'transport masque'|'transport auto'"
+            "|'account zerotrust'|'account consumer'|'account auto')",
             branch,
         )
         self.assertIn(
-            "echo 'Разрешено: exit-warp status, check, on, off, transport wireguard|masque|auto' >&2\n        exit 2",
+            "echo 'Разрешено: exit-warp status, check, on, off, transport wireguard|masque|auto, "
+            "account zerotrust|consumer|auto' >&2\n        exit 2",
             branch,
         )
         for internal in ("tick", "down"):
@@ -5478,6 +5497,7 @@ class DirectoryTests(unittest.TestCase):
     def environment(self, role: Path) -> tuple[jinja2.Environment, dict]:
         environment = jinja2.Environment(undefined=jinja2.StrictUndefined)
         environment.filters["dirname"] = os.path.dirname
+        environment.filters["bool"] = lambda value: str(value).strip().lower() in ("true", "yes", "1", "on")
         values = yaml.safe_load((role / "defaults" / "main.yml").read_text(encoding="utf-8"))
         # Значения по умолчанию ссылаются друг на друга: раскрываются за несколько проходов.
         for _ in range(4):

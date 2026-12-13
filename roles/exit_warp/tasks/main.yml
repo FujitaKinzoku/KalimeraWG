@@ -29,6 +29,9 @@
       # deploy проходил, а сторож с таким значением завершал каждую команду с
       # ошибкой: правила WARP оставались без присмотра, и exit-warp off не работал.
       - exit_warp_endpoint_addresses | default([]) | map('string') | map('ansible.utils.ipv4') | select | list | length == exit_warp_endpoint_addresses | default([]) | length
+      - exit_warp_zero_trust_endpoint_addresses | default([]) | map('string') | map('ansible.utils.ipv4') | select | list | length == exit_warp_zero_trust_endpoint_addresses | default([]) | length
+      - exit_warp_wireguard_account in ['consumer', 'zerotrust']
+      - not (exit_warp_zero_trust_enabled | bool) or ((exit_warp_zero_trust_team | string) is match('^[A-Za-z0-9-]{1,63}$'))
       - exit_warp_endpoint_ports | default([]) | length >= 1
       - exit_warp_endpoint_ports | map('int') | select('lt', 1) | list | length == 0
       - exit_warp_endpoint_ports | map('int') | select('gt', 65535) | list | length == 0
@@ -411,6 +414,119 @@
     - exit_warp_masque_enabled | bool
     - not (exit_warp_masque_registered | bool)
 
+# --- Включено: регистрация в Zero Trust для WireGuard ---
+
+# Регистрация повторяется, если её нет или она сделана в другой организации.
+# Неудача deploy не останавливает: WireGuard работает на обычной регистрации,
+# сторож говорит об этом в exit-warp status и в Telegram, а следующий
+# kalimera-deploy --resume пробует снова.
+- name: Установка программы регистрации в Zero Trust
+  ansible.builtin.copy:
+    src: kalimera-warp-zero-trust.py
+    dest: "{{ exit_warp_zero_trust_register_path }}"
+    owner: root
+    group: root
+    mode: "0755"
+  when:
+    - awg_node_role == 'exit'
+    - exit_warp_enabled | bool
+    - exit_warp_zero_trust_enabled | bool
+
+- name: Поиск регистрации в Zero Trust
+  ansible.builtin.stat:
+    path: "{{ exit_warp_zero_trust_profile_path }}"
+  register: exit_warp_zero_trust_profile
+  when:
+    - awg_node_role == 'exit'
+    - exit_warp_enabled | bool
+    - exit_warp_zero_trust_enabled | bool
+
+- name: Чтение записи об устройстве Zero Trust
+  ansible.builtin.slurp:
+    src: "{{ exit_warp_zero_trust_account_path }}"
+  register: exit_warp_zero_trust_record
+  failed_when: false
+  no_log: true
+  when:
+    - awg_node_role == 'exit'
+    - exit_warp_enabled | bool
+    - exit_warp_zero_trust_enabled | bool
+    - exit_warp_zero_trust_profile.stat.exists | default(false)
+
+# Из записи берётся только имя организации; токен устройства не выводится.
+- name: Состояние регистрации в Zero Trust
+  ansible.builtin.set_fact:
+    exit_warp_zero_trust_registered: >-
+      {{ (exit_warp_zero_trust_profile.stat.exists | default(false))
+         and ((((exit_warp_zero_trust_record.content | default('') | b64decode) or '{}') | from_json).team
+              | default('') | string | lower)
+             == (exit_warp_zero_trust_team | string | lower) }}
+  no_log: true
+  when:
+    - awg_node_role == 'exit'
+    - exit_warp_enabled | bool
+    - exit_warp_zero_trust_enabled | bool
+
+# Без имени организации или сервисного токена регистрироваться нечем: deploy
+# не останавливается, предупреждение ниже называет причину.
+- name: Данные для регистрации в Zero Trust
+  ansible.builtin.set_fact:
+    exit_warp_zero_trust_ready: >-
+      {{ (exit_warp_zero_trust_team | string) is match('^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$')
+         and (exit_warp_zero_trust_client_id | string | length > 0)
+         and (exit_warp_zero_trust_client_secret | string | length > 0) }}
+    exit_warp_zero_trust_error: ""
+  no_log: true
+  when:
+    - awg_node_role == 'exit'
+    - exit_warp_enabled | bool
+    - exit_warp_zero_trust_enabled | bool
+
+- name: Регистрация устройства в Cloudflare Zero Trust
+  ansible.builtin.include_tasks: register_zerotrust.yml
+  loop: "{{ range(1, exit_warp_register_attempts | int + 1) | list }}"
+  loop_control:
+    loop_var: exit_warp_attempt
+    label: "попытка {{ exit_warp_attempt }}"
+  when:
+    - awg_node_role == 'exit'
+    - exit_warp_enabled | bool
+    - exit_warp_zero_trust_enabled | bool
+    - exit_warp_zero_trust_ready | bool
+    - not (exit_warp_zero_trust_registered | bool)
+
+- name: Предупреждение о несостоявшейся регистрации в Zero Trust
+  ansible.builtin.debug:
+    msg: >-
+      ВНИМАНИЕ: устройство не зарегистрировано в Zero Trust{{
+      (' после ' ~ exit_warp_register_attempts ~ ' попыток'
+       ~ ((': ' ~ exit_warp_zero_trust_error) if (exit_warp_zero_trust_error | default('') | length > 0) else ''))
+      if (exit_warp_zero_trust_ready | bool)
+      else ': в inventory и Vault нет имени организации или сервисного токена (задать заново:
+      kalimera-deploy --resume --enable-warp-zero-trust)' }}. Выход через WARP работает:
+      WireGuard - на обычной регистрации WARP, запасной - MASQUE. Регистрацию
+      повторит следующий запуск kalimera-deploy --resume.
+  when:
+    - awg_node_role == 'exit'
+    - exit_warp_enabled | bool
+    - exit_warp_zero_trust_enabled | bool
+    - not (exit_warp_zero_trust_registered | bool)
+
+# Регистрация в каталоге секретов остаётся; программа регистрации и выбор
+# учётной записи командой exit-warp account не нужны: WireGuard возвращается на
+# обычную регистрацию на каждом EXIT.
+- name: Удаление программы регистрации и выбора учётной записи выключенного Zero Trust
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: absent
+  loop:
+    - "{{ exit_warp_zero_trust_register_path }}"
+    - "{{ exit_warp_data_dir }}/account"
+  when:
+    - awg_node_role == 'exit'
+    - exit_warp_enabled | bool
+    - not (exit_warp_zero_trust_enabled | bool)
+
 # --- Включено: сторож ---
 
 - name: Установка сторожа WARP
@@ -675,6 +791,7 @@
     - "{{ exit_warp_data_dir }}"
     - "{{ exit_warp_wgcf_path }}"
     - "{{ exit_warp_masque_path }}"
+    - "{{ exit_warp_zero_trust_register_path }}"
     - "{{ exit_warp_masque_archive_path }}"
     - "{{ exit_warp_masque_unpack_dir }}"
     - "{{ exit_warp_modules_load_path }}"
