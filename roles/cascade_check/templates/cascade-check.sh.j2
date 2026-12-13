@@ -482,6 +482,36 @@ status_line() {
 # фазам: имя разрешает резолвер ENTRY, и его кэш может быть холодным, а клиенты
 # резолвят CDN своим DNS. Поэтому медленный DNS не выдаётся за медленную сеть.
 # Аплинк через CDN проверяет FRONT: его строки CDN попадают в одну группу сводки.
+#
+# Тот же домен по обычному HTTP. Edge CDN обязан отвечать на http://
+# перенаправлением на https:// того же домена: иначе сайт (и любой путь, в том
+# числе XHTTP) открывается без шифрования между посетителем и CDN. Origin сам
+# этого не исправит: CDN ходит к нему по HTTPS и не сообщает, как пришёл
+# посетитель, - переадресацию включают в настройках ресурса CDN. Перенаправление
+# на другой домен (например, origin-домен FRONT, когда CDN ходит к origin по
+# HTTP) - тоже замечание. Порт 80, который не отвечает вовсе, - норма.
+cdn_http_row() {
+    local output code location
+    local hint='в настройках ресурса CDN включите переадресацию клиентов с HTTP на HTTPS (Yandex Cloud CDN: «Переадресация клиентов» → «С HTTP на HTTPS»)'
+    if ! output="$(curl -4 -sS -o /dev/null --max-time 10 -w '%{http_code} %{redirect_url}' "http://$cdn_domain/" 2>/dev/null)"; then
+        emit_row CDN OK 'CDN: запрос по HTTP' 'порт 80 не отвечает, домен доступен только по HTTPS'
+        return 0
+    fi
+    read -r code location <<<"$output"
+    case "$code" in
+        301|302|303|307|308)
+            if [[ "$location" == "https://$cdn_domain/"* ]]; then
+                emit_row CDN OK 'CDN: запрос по HTTP' "перенаправляется на HTTPS (HTTP $code)"
+            else
+                emit_row CDN WARN 'CDN: запрос по HTTP' "HTTP $code ведёт не на https://$cdn_domain/, а на ${location:-пустой адрес}" "$hint"
+            fi
+            ;;
+        *)
+            emit_row CDN WARN 'CDN: запрос по HTTP' "отвечает HTTP $code без перехода на HTTPS: страницы идут без шифрования" "$hint"
+            ;;
+    esac
+}
+
 cdn_rows() {
     local output code t_dns t_conn t_tls t_total dns_ms tcp_ms tls_ms http_ms total_ms
     if output="$(curl -4 -sS -o /dev/null --max-time 10 -w '%{http_code} %{time_namelookup} %{time_connect} %{time_appconnect} %{time_total}' "https://$cdn_domain/" 2>/dev/null)"; then
@@ -507,6 +537,7 @@ cdn_rows() {
                         emit_row CDN WARN 'сайт FRONT через CDN' "вместо главной страницы HTTP $code" 'CDN мог сохранить прежний ответ: очистите кэш ресурса в панели CDN или подождите; на FRONT: awg-health --strict'
                     fi
                 fi
+                cdn_http_row
                 ;;
         esac
     else

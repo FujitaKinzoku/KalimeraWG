@@ -578,9 +578,17 @@ class CascadeCheckTests(unittest.TestCase):
         self.assertIn("CDN не используется в каскаде", result.stdout)
         self.assertIn("в каскаде не используется", result.stdout)
 
-    def fake_curl(self, output: str, exit_code: int = 0) -> None:
+    def fake_curl(self, output: str, exit_code: int = 0, *, http_output: str = "", http_exit: int = 7) -> None:
+        # Адрес - последний аргумент curl: запрос по http:// получает свой ответ
+        # (по умолчанию порт 80 не отвечает, как curl с кодом 7), по https:// -
+        # основной.
         curl = self.fakebin / "curl"
-        curl.write_text(f"#!/bin/sh\nprintf '%s' '{output}'\nexit {exit_code}\n", encoding="utf-8")
+        curl.write_text(
+            "#!/bin/sh\nfor arg; do last=$arg; done\n"
+            f"case \"$last\" in http://*) printf '%s' '{http_output}'; exit {http_exit} ;; esac\n"
+            f"printf '%s' '{output}'\nexit {exit_code}\n",
+            encoding="utf-8",
+        )
         curl.chmod(0o755)
 
     def test_cdn_rows_split_dns_network_and_http(self) -> None:
@@ -592,7 +600,8 @@ class CascadeCheckTests(unittest.TestCase):
         self.assertEqual(
             result.stdout,
             row("CDN", "OK", "CDN: DNS имени", "разрешение за 320 мс через резолвер ENTRY", "", "320")
-            + row("CDN", "OK", "CDN: TLS и HTTPS", "TCP 2 мс, TLS 31 мс, ответ 104 мс, HTTP 200", "", "458"),
+            + row("CDN", "OK", "CDN: TLS и HTTPS", "TCP 2 мс, TLS 31 мс, ответ 104 мс, HTTP 200", "", "458")
+            + row("CDN", "OK", "CDN: запрос по HTTP", "порт 80 не отвечает, домен доступен только по HTTPS"),
         )
 
     def test_cdn_rows_report_failure_without_dns_row(self) -> None:
@@ -601,6 +610,40 @@ class CascadeCheckTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("CDN\tFAIL\tCDN: TLS и HTTPS", result.stdout)
         self.assertNotIn("CDN: DNS имени", result.stdout)
+        # Без ответа по HTTPS про HTTP ничего не утверждается.
+        self.assertNotIn("CDN: запрос по HTTP", result.stdout)
+
+    def test_cdn_answering_plain_http_is_a_warning(self) -> None:
+        hint = ("в настройках ресурса CDN включите переадресацию клиентов с HTTP на HTTPS "
+                "(Yandex Cloud CDN: «Переадресация клиентов» → «С HTTP на HTTPS»)")
+        https = "200 0.320596 0.322997 0.354000 0.458131"
+        cases = {
+            # Edge CDN отдаёт страницу по обычному HTTP - так было на живом каскаде.
+            ("200 ", 0): ("WARN", "отвечает HTTP 200 без перехода на HTTPS: страницы идут без шифрования", hint),
+            ("404 ", 0): ("WARN", "отвечает HTTP 404 без перехода на HTTPS: страницы идут без шифрования", hint),
+            # Перенаправление на HTTPS того же домена - норма.
+            ("301 https://cdn.example.invalid/", 0): ("OK", "перенаправляется на HTTPS (HTTP 301)", ""),
+            ("308 https://cdn.example.invalid/", 0): ("OK", "перенаправляется на HTTPS (HTTP 308)", ""),
+            # Перенаправление на другой домен (origin) или снова на HTTP - замечание.
+            ("301 https://origin.example.invalid/", 0): (
+                "WARN", "HTTP 301 ведёт не на https://cdn.example.invalid/, а на https://origin.example.invalid/", hint),
+            ("302 http://cdn.example.invalid/x", 0): (
+                "WARN", "HTTP 302 ведёт не на https://cdn.example.invalid/, а на http://cdn.example.invalid/x", hint),
+            ("301 ", 0): ("WARN", "HTTP 301 ведёт не на https://cdn.example.invalid/, а на пустой адрес", hint),
+            # Порт 80 закрыт или молчит.
+            ("", 7): ("OK", "порт 80 не отвечает, домен доступен только по HTTPS", ""),
+            ("000 ", 28): ("OK", "порт 80 не отвечает, домен доступен только по HTTPS", ""),
+        }
+        for (http_output, http_exit), (status, text, expected_hint) in cases.items():
+            with self.subTest(http_output=http_output, http_exit=http_exit):
+                self.rows.write_text("", encoding="utf-8")
+                self.fake_curl(https, http_output=http_output, http_exit=http_exit)
+                result = self.run_body("cdn_rows\ncat \"$rows_file\"\n")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertTrue(
+                    result.stdout.endswith(row("CDN", status, "CDN: запрос по HTTP", text, expected_hint)),
+                    result.stdout,
+                )
 
     def test_block_is_identical_to_awg_health(self) -> None:
         self.assertEqual(

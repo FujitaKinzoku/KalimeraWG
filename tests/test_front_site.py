@@ -1505,6 +1505,10 @@ class NginxTemplateTests(unittest.TestCase):
         self.assertEqual(text.count("add_header X-Frame-Options DENY always;"), 2)
         self.assertEqual(text.count('add_header X-Robots-Tag "noindex, nofollow" always;'), 2)
         self.assertEqual(text.count("add_header Permissions-Policy"), 2)
+        # Только HTTPS: браузер запоминает это на год; другие имена домена и
+        # список preload не затрагиваются.
+        self.assertEqual(re.findall(r"add_header Strict-Transport-Security (.+);", text),
+                         ['"max-age=31536000" always'] * 2)
         policies = set(re.findall(r'add_header Content-Security-Policy "([^"]+)" always;', text))
         self.assertEqual(len(policies), 1)
         directives = dict(part.strip().split(" ", 1) for part in policies.pop().split(";"))
@@ -1520,8 +1524,14 @@ class NginxTemplateTests(unittest.TestCase):
         # Без сайта этих заголовков нет (хеш незатронутой конфигурации закреплён
         # отдельным тестом), и к пути XHTTP они не относятся.
         bare = nginx_config(False)
-        for header in ("Content-Security-Policy", "X-Frame-Options", "Permissions-Policy", "X-Robots-Tag"):
+        for header in ("Content-Security-Policy", "X-Frame-Options", "Permissions-Policy", "X-Robots-Tag",
+                       "Strict-Transport-Security"):
             self.assertNotIn(header, bare)
+        # Блок server на порту 80 только перенаправляет на HTTPS: заголовка HSTS
+        # в нём нет (по HTTP браузер его всё равно не принимает).
+        plain_block = text[:text.index("listen 443")]
+        self.assertNotIn("Strict-Transport-Security", plain_block)
+        self.assertIn("return 301 https://$host$request_uri;", plain_block)
 
     def test_site_location_names_every_file_type_of_the_site(self) -> None:
         text = nginx_config(True)
@@ -1834,6 +1844,7 @@ class RealNginxTests(unittest.TestCase):
         self.assertEqual(headers["X-Content-Type-Options"], "nosniff")
         self.assertEqual(headers["X-Frame-Options"], "DENY")
         self.assertEqual(headers["X-Robots-Tag"], "noindex, nofollow")
+        self.assertEqual(headers["Strict-Transport-Security"], "max-age=31536000")
         self.assertIn("default-src 'self'", headers["Content-Security-Policy"])
         self.assertIn("connect-src 'none'", headers["Content-Security-Policy"])
         self.assertNotIn("unsafe-inline", headers["Content-Security-Policy"])
@@ -1870,6 +1881,7 @@ class RealNginxTests(unittest.TestCase):
             self.assertEqual((status, body), (200, data), name)
             self.assertEqual(headers["Content-Type"], kinds[Path(name).suffix], name)
             self.assertEqual(headers["X-Robots-Tag"], "noindex, nofollow", name)
+            self.assertEqual(headers["Strict-Transport-Security"], "max-age=31536000", name)
         style = next(name for name in self.site if name.endswith(".css"))
         self.assertEqual(self.fetch(port, "/" + style)[1]["Cache-Control"], "max-age=2592000")
         drawing = next(name for name in self.site if name.endswith(".svg") and "/" in name)
@@ -1908,6 +1920,7 @@ class RealNginxTests(unittest.TestCase):
             self.assertIn("default-src 'self'", headers["Content-Security-Policy"])
             self.assertEqual(headers["X-Frame-Options"], "DENY")
             self.assertEqual(headers["X-Robots-Tag"], "noindex, nofollow")
+            self.assertEqual(headers["Strict-Transport-Security"], "max-age=31536000")
 
         # Каталог без завершающей косой черты - перенаправление, как у обычного сайта.
         folder = next((name.split("/")[0] for name in self.site if name.count("/") == 1
@@ -1919,9 +1932,16 @@ class RealNginxTests(unittest.TestCase):
 
         self.assertEqual(self.fetch(port, "/", method="POST")[0], 405)
 
-        status, headers, _ = self.fetch(plain, "/some/page", tls=False)
-        self.assertEqual(status, 301)
-        self.assertEqual(headers["Location"], "https://origin.example.invalid/some/page")
+        # По HTTP сайт не отдаётся: порт 80 отвечает только перенаправлением на
+        # HTTPS, без страницы и без заголовков сайта, в том числе на адрес
+        # существующей страницы и на путь XHTTP.
+        for path in ("/some/page", "/", "/" + style, f"{XHTTP_PATH}/0"):
+            status, headers, body = self.fetch(plain, path, tls=False)
+            self.assertEqual(status, 301, path)
+            self.assertEqual(headers["Location"], f"https://origin.example.invalid{path}", path)
+            self.assertNotIn(index, body)
+            for header in ("Strict-Transport-Security", "Content-Security-Policy", "X-Robots-Tag"):
+                self.assertNotIn(header, headers, path)
 
     def test_xhttp_path_still_reaches_the_backend(self) -> None:
         for site in (True, False):
@@ -1935,7 +1955,7 @@ class RealNginxTests(unittest.TestCase):
             self.assertEqual(answer, {"path": f"{XHTTP_PATH}/0?x=1", "state": payload})
             # Ответ Xray не получает заголовков сайта и не сжимается.
             for header in ("Cache-Control", "X-Content-Type-Options", "Content-Security-Policy", "X-Frame-Options",
-                           "X-Robots-Tag", "Content-Encoding"):
+                           "X-Robots-Tag", "Strict-Transport-Security", "Content-Encoding"):
                 self.assertNotIn(header, headers)
             self.assertEqual(headers["Content-Type"], "application/octet-stream")
 

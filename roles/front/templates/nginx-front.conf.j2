@@ -139,9 +139,20 @@ server {
     # для страницы 404, которую отдаёт location = /404.html. Заголовки стоят
     # только в блоке сайта: ответы Xray на пути XHTTP их не получают (это
     # проверяет тест).
+    #
+    # Strict-Transport-Security: браузер, хоть раз открывший сайт по HTTPS, год
+    # не ходит на этот домен по HTTP, даже если адрес набран с http://. По HTTP
+    # браузер этот заголовок не принимает, поэтому самый первый заход по http://
+    # закрывает перенаправление: на origin-домене - блок server на порту 80
+    # выше, на домене CDN - переадресация с HTTP на HTTPS в настройках ресурса
+    # CDN (CDN ходит к origin по HTTPS и не сообщает ему, как пришёл
+    # посетитель; это проверяет строка cascade-check «CDN: запрос по HTTP»).
+    # Без includeSubDomains и preload: другие имена домена сайту не
+    # принадлежат, а из списка preload браузеров домен быстро не убрать.
     location = /404.html {
         internal;
         charset utf-8;
+        add_header Strict-Transport-Security "max-age=31536000" always;
         add_header X-Content-Type-Options nosniff always;
         add_header Referrer-Policy strict-origin-when-cross-origin always;
         add_header X-Frame-Options DENY always;
@@ -177,6 +188,7 @@ server {
         gzip_vary on;
         gzip_min_length 512;
         gzip_types text/css text/plain application/javascript image/svg+xml;
+        add_header Strict-Transport-Security "max-age=31536000" always;
         add_header X-Content-Type-Options nosniff always;
         add_header Referrer-Policy strict-origin-when-cross-origin always;
         add_header X-Frame-Options DENY always;
