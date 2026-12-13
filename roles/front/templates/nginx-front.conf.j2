@@ -21,11 +21,13 @@ upstream front_xhttp_backend {
 map $sent_http_content_type $front_site_expires {
     default                  off;
     ~^text/html              10m;
-    ~^text/xml               1h;
     ~^text/plain             1h;
     ~^text/css               30d;
     ~^application/javascript 30d;
     ~^image/                 30d;
+    ~^video/                 30d;
+    ~^audio/                 30d;
+    ~^application/pdf        30d;
 }
 
 {% endif %}
@@ -123,36 +125,64 @@ server {
     error_page 404 /404.html;
 
     # Заголовки безопасности сайта. Content-Security-Policy согласован с тем,
-    # что сайт действительно использует: внешние CSS/JS и изображения только с
-    # самого домена, никаких inline-стилей и inline-обработчиков, никаких
-    # сторонних источников. Блоки JSON-LD (<script type="application/ld+json">)
-    # данным не являются кодом и под script-src не попадают. add_header не
-    # наследуется между location, поэтому тот же набор повторён для страницы 404,
-    # которую отдаёт location = /404.html. Заголовки стоят только в блоке сайта:
-    # ответы Xray на пути XHTTP их не получают (это проверяет тест).
+    # что сайт действительно использует: внешние CSS/JS, изображения, видео и
+    # звук только с самого домена, никаких inline-стилей и inline-обработчиков,
+    # никаких сторонних источников. blob: в img-src и media-src нужен для
+    # демонстрационной «загрузки»: файл, выбранный посетителем, показывается из
+    # памяти его же браузера и никуда не отправляется. connect-src 'none' и
+    # form-action 'none' делают это гарантией браузера, а не только обещанием
+    # сценария: ни запросов из сценария, ни отправки форм страница сделать не
+    # может. Блоки JSON (<script type="application/json"> и ld+json) - данные,
+    # а не код, и под script-src не попадают. X-Robots-Tag закрывает от
+    # поисковиков и файлы, у которых нет своей метки noindex (видео, звук, PDF).
+    # add_header не наследуется между location, поэтому тот же набор повторён
+    # для страницы 404, которую отдаёт location = /404.html. Заголовки стоят
+    # только в блоке сайта: ответы Xray на пути XHTTP их не получают (это
+    # проверяет тест).
     location = /404.html {
         internal;
         charset utf-8;
         add_header X-Content-Type-Options nosniff always;
         add_header Referrer-Policy strict-origin-when-cross-origin always;
         add_header X-Frame-Options DENY always;
+        add_header X-Robots-Tag "noindex, nofollow" always;
         add_header Permissions-Policy "geolocation=(), camera=(), microphone=(), payment=()" always;
-        add_header Content-Security-Policy "default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'" always;
+        add_header Content-Security-Policy "default-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; style-src 'self'; script-src 'self'; font-src 'self'; connect-src 'none'; object-src 'none'; base-uri 'self'; form-action 'none'; frame-ancestors 'none'" always;
     }
 
     location / {
         try_files $uri $uri/ =404;
+        # Каталог без index.html (файлы медиатеки, стили) дал бы стандартную
+        # страницу 403 nginx: вместо неё - своя страница 404 сайта. error_page
+        # внутри location заменяет унаследованный, поэтому 404 указан снова.
+        error_page 403 404 =404 /404.html;
         charset utf-8;
+        # Типы файлов сайта перечислены здесь полностью: в стандартном
+        # mime.types nginx 1.24 нет audio/flac, а директива types внутри
+        # location заменяет таблицу целиком, а не дополняет её.
+        types {
+            text/html                html;
+            text/css                 css;
+            application/javascript   js;
+            text/plain               txt;
+            image/svg+xml            svg;
+            image/png                png;
+            image/x-icon             ico;
+            video/mp4                mp4;
+            audio/flac               flac;
+            application/pdf          pdf;
+        }
         expires $front_site_expires;
         gzip on;
         gzip_vary on;
         gzip_min_length 512;
-        gzip_types text/css text/xml text/plain application/javascript image/svg+xml;
+        gzip_types text/css text/plain application/javascript image/svg+xml;
         add_header X-Content-Type-Options nosniff always;
         add_header Referrer-Policy strict-origin-when-cross-origin always;
         add_header X-Frame-Options DENY always;
+        add_header X-Robots-Tag "noindex, nofollow" always;
         add_header Permissions-Policy "geolocation=(), camera=(), microphone=(), payment=()" always;
-        add_header Content-Security-Policy "default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'" always;
+        add_header Content-Security-Policy "default-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; style-src 'self'; script-src 'self'; font-src 'self'; connect-src 'none'; object-src 'none'; base-uri 'self'; form-action 'none'; frame-ancestors 'none'" always;
     }
 {% else %}
     location / {
