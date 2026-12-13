@@ -494,6 +494,7 @@ Telegram-токены не читаются и не выводятся. В до�
 | Первый пакет в форме ответа DNS | `--enable-dns-signature` | ENTRY, EXIT |
 | Зарубежный DNS через резолвер EXIT | `--enable-dns-via-exit` | ENTRY, EXIT |
 | Выход через Cloudflare WARP | `--enable-exit-warp` | ENTRY, EXIT |
+| Zero Trust для WARP | `--enable-warp-zero-trust` | ENTRY, EXIT |
 | Российский SOCKS5-прокси | `--enable-ru-proxy` | ENTRY |
 | Уведомления в Telegram | `--enable-telegram` | ENTRY, EXIT, FRONT |
 | Резервный вход VLESS через FRONT | `--enable-front` | ENTRY |

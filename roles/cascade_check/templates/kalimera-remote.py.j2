@@ -151,7 +151,8 @@ ADMIN_FORMS = {
     "update-all": {()},
     "f2b-reset": {("--all",)},
     "kalimera-secretctl": {("seal",)},
-    "exit-warp": {("on",), ("off",), ("transport", "wireguard"), ("transport", "masque"), ("transport", "auto")},
+    "exit-warp": {("on",), ("off",), ("transport", "wireguard"), ("transport", "masque"), ("transport", "auto"),
+                  ("account", "zerotrust"), ("account", "consumer"), ("account", "auto")},
     "telegram-test": {()},
     "controller-backup": {("export",)},
     # Отметка плановых работ на сервере: её ставит и снимает cascade-maintenance на
@@ -170,7 +171,8 @@ FORMS_TEXT = """\
   vless-user create ИМЯ [direct|cdn], export ИМЯ [--direct СПИСОК], subscription ИМЯ [--new] [--open [ЧАСЫ]],
   subscription ИМЯ --close|--off, auto ИМЯ - [--direct СПИСОК] (профили резервов в stdin), auto ИМЯ --forget,
   direct ИМЯ add|exclude|restore ДОМЕН..., direct ИМЯ groups СПИСОК, direct ИМЯ reset, delete ИМЯ --yes,
-  exit-warp on|off|transport wireguard|masque|auto, self-heal run|on|off, kalimera-updates install kernel,
+  exit-warp on|off|transport wireguard|masque|auto|account zerotrust|consumer|auto, self-heal run|on|off,
+  kalimera-updates install kernel,
   maintenance, update-all, f2b-reset IP|--all, kalimera-secretctl seal, telegram-test,
   controller-backup export > ФАЙЛ"""
 

@@ -614,6 +614,7 @@ SWITCHES = {
     "dns-signature": "terminal_summary_dns_signature",
     "dns-via-exit": "entry_dns_default_via_exit",
     "exit-warp": "exit_warp_enabled",
+    "warp-zero-trust": "exit_warp_zero_trust_enabled",
     "ru-proxy": "terminal_summary_proxy_configured",
     "soax-auto": "entry_soax_auto_enabled",
     "proxy-refusal-fallback": "entry_proxy_refusal_fallback_enabled",
@@ -632,6 +633,7 @@ NAMES = {
     "dns-signature": "Первый пакет в форме ответа DNS",
     "dns-via-exit": "Зарубежный DNS через резолвер EXIT",
     "exit-warp": "Выход через Cloudflare WARP",
+    "warp-zero-trust": "Zero Trust для WARP",
     "ru-proxy": "Российский SOCKS5-прокси",
     "soax-auto": "Автонастройка SOAX",
     "proxy-refusal-fallback": "Обход отказов SOAX",
@@ -678,7 +680,7 @@ class ComponentTests(unittest.TestCase):
                 self.assertLess(text.index(before), text.index("▌ КОМПОНЕНТЫ"))
                 self.assertLess(text.index("▌ КОМПОНЕНТЫ"), text.index("▌ ЗАЩИТА"))
         entry = Server("entry").screen()
-        self.assertRegex(entry, r"▌ КОМПОНЕНТЫ ─+ включено 11 из 16\n")
+        self.assertRegex(entry, r"▌ КОМПОНЕНТЫ ─+ включено 11 из 17\n")
         self.assertRegex(entry, r"\n  ✓ Выход через Cloudflare WARP +включён\n")
         self.assertRegex(
             entry,
@@ -689,13 +691,13 @@ class ComponentTests(unittest.TestCase):
     def test_enabled_components_come_first_and_disabled_carry_the_full_command(self) -> None:
         rows = component_table(Server("entry"))
         marks = [mark for mark, _name, _word, _detail in rows]
-        self.assertEqual(marks, ["✓"] * 11 + ["○"] * 5)
+        self.assertEqual(marks, ["✓"] * 11 + ["○"] * 6)
         self.assertEqual(
             [name for _mark, name, _word, _detail in rows],
             [NAMES[flag] for flag in (
                 "standby-exit", "cold-standby", "fallback-transport", "reverse-probe", "exit-warp",
                 "ru-proxy", "soax-auto", "proxy-refusal-fallback", "telegram", "front", "mobile",
-                "loss-switch", "size-masking", "dns-signature", "dns-via-exit", "front-site",
+                "loss-switch", "size-masking", "dns-signature", "dns-via-exit", "warp-zero-trust", "front-site",
             )],
         )
         for mark, name, word, detail in rows:
@@ -715,8 +717,8 @@ class ComponentTests(unittest.TestCase):
         # Всё включено и всё выключено: раздел остаётся одним списком.
         self.assertEqual({mark for mark, *_rest in component_table(Server("entry", **ALL_ON))}, {"✓"})
         self.assertEqual({mark for mark, *_rest in component_table(Server("entry", **ALL_OFF))}, {"○"})
-        self.assertIn("включено 16 из 16", component_lines(Server("entry", **ALL_ON))[1])
-        self.assertIn("включено 0 из 16", component_lines(Server("entry", **ALL_OFF))[1])
+        self.assertIn("включено 17 из 17", component_lines(Server("entry", **ALL_ON))[1])
+        self.assertIn("включено 0 из 17", component_lines(Server("entry", **ALL_OFF))[1])
 
     def test_every_component_follows_its_inventory_variable(self) -> None:
         def marks(role: str, **overrides: object) -> dict[str, str]:
@@ -728,6 +730,8 @@ class ComponentTests(unittest.TestCase):
             "standby-exit": ("cold-standby", "fallback-transport", "loss-switch", "reverse-probe"),
             "front": ("front-site",),
             "ru-proxy": ("soax-auto", "proxy-refusal-fallback"),
+            # Zero Trust - учётная запись WireGuard выхода через WARP: без него не действует.
+            "exit-warp": ("warp-zero-trust",),
         }
         for flag, variable in SWITCHES.items():
             with self.subTest(flag=flag):
@@ -766,7 +770,7 @@ class ComponentTests(unittest.TestCase):
                     # Включённый: зелёная отметка, название и слово обычным цветом.
                     self.assertEqual(painted, f"  \x1b[32m●{RESET} {text[4:]}")
                     seen["on"] += 1
-        self.assertEqual(seen, {"on": 11, "off": 5, "detail": 5})
+        self.assertEqual(seen, {"on": 11, "off": 6, "detail": 6})
 
     def test_other_servers_show_their_own_components_and_name_entry_in_the_command(self) -> None:
         exit_rows = component_table(Server("exit", **ALL_OFF, terminal_summary_standby_exit=False))
@@ -774,8 +778,12 @@ class ComponentTests(unittest.TestCase):
             [name for _mark, name, _word, _detail in exit_rows],
             [NAMES[flag] for flag in (
                 "standby-exit", "cold-standby", "fallback-transport", "reverse-probe", "size-masking",
-                "dns-signature", "dns-via-exit", "exit-warp", "telegram",
+                "dns-signature", "dns-via-exit", "exit-warp", "warp-zero-trust", "telegram",
             )],
+        )
+        self.assertEqual(
+            {name: detail for _mark, name, _word, detail in exit_rows}["Zero Trust для WARP"],
+            "сначала нужен выход через WARP",
         )
         details = {name: detail for _mark, name, _word, detail in exit_rows}
         self.assertEqual(details["Резервный EXIT"], "на ENTRY: kalimera-deploy --resume --enable-standby-exit")
@@ -892,7 +900,7 @@ class ComponentTests(unittest.TestCase):
                 # администратора пропускает; остальным нужен ./deploy.
                 self.assertEqual(through_gateway, flag in allowed)
                 self.assertIn(gender, ("m", "f", "p"))
-                self.assertIn(needs, ("", "standby", "front", "proxy"))
+                self.assertIn(needs, ("", "standby", "front", "proxy", "warp"))
                 self.assertIn("entry", roles)
                 self.assertLessEqual(set(roles), {"entry", "exit", "front"})
                 self.assertIn(f'    "{fact}": ', TEMPLATE.read_text(encoding="utf-8"))
@@ -943,7 +951,7 @@ class ComponentTests(unittest.TestCase):
                 remaining = iter(words(rows[command]))
                 self.assertTrue(all(word in remaining for word in words(name)), (name, rows[command]))
                 checked += 1
-        self.assertEqual(checked, 14)
+        self.assertEqual(checked, 15)
         # Пара «включить | выключить» записана только у флага, который есть у установщика.
         for command in rows:
             if "--disable-" in command:

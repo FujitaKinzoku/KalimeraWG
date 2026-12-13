@@ -75,13 +75,13 @@ case "$command_name" in
     exit-warp)
         # tick и down выполняют только таймер сторожа и deploy.
         case "${*:-}" in
-            ''|'status'|'status --json'|'status --report'|'check'|'on'|'off'|'transport wireguard'|'transport masque'|'transport auto')
+            ''|'status'|'status --json'|'status --report'|'check'|'on'|'off'|'transport wireguard'|'transport masque'|'transport auto'|'account zerotrust'|'account consumer'|'account auto')
                 executable=/usr/local/sbin/exit-warp
                 [[ -x "$executable" ]] || { echo 'Команда exit-warp не установлена на этом сервере: выход через WARP не включён.' >&2; exit 127; }
                 exec "$executable" "$@"
                 ;;
         esac
-        echo 'Разрешено: exit-warp status, check, on, off, transport wireguard|masque|auto' >&2
+        echo 'Разрешено: exit-warp status, check, on, off, transport wireguard|masque|auto, account zerotrust|consumer|auto' >&2
         exit 2
         ;;
     exit-path)
@@ -354,7 +354,7 @@ case "$command_name" in
             # свой сервер.
             '--resume --replace-front'|'--resume --enable-standby-exit'|'--resume --replace-exit')
                 password_only "kalimera-deploy $*" ;;
-            '--resume'|'--resume --update-components'|'--resume --update-amneziawg'|'--resume --update-xray'|'--resume --update-sing-box'|'--resume --rotate-front-disguise'|'--resume --commit-front-replacement'|'--resume --rollback-front-replacement'|'--resume --enable-ru-proxy'|'--resume --disable-ru-proxy'|'--resume --enable-telegram'|'--resume --disable-telegram'|'--resume --disable-standby-exit'|'--resume --enable-dns-via-exit'|'--resume --disable-dns-via-exit'|'--resume --enable-fallback-transport'|'--resume --disable-fallback-transport'|'--resume --enable-loss-switch'|'--resume --disable-loss-switch'|'--resume --enable-cold-standby'|'--resume --disable-cold-standby'|'--resume --enable-front-site'|'--resume --disable-front-site'|'--resume --enable-size-masking'|'--resume --disable-size-masking'|'--resume --enable-dns-signature'|'--resume --disable-dns-signature'|'--resume --enable-exit-warp'|'--resume --disable-exit-warp'|'--resume --enable-reverse-probe'|'--resume --disable-reverse-probe'|'--resume --enable-soax-auto'|'--resume --disable-soax-auto'|'--resume --enable-proxy-refusal-fallback'|'--resume --disable-proxy-refusal-fallback'|'--summary'|'--terminal-only') ;;
+            '--resume'|'--resume --update-components'|'--resume --update-amneziawg'|'--resume --update-xray'|'--resume --update-sing-box'|'--resume --rotate-front-disguise'|'--resume --commit-front-replacement'|'--resume --rollback-front-replacement'|'--resume --enable-ru-proxy'|'--resume --disable-ru-proxy'|'--resume --enable-telegram'|'--resume --disable-telegram'|'--resume --disable-standby-exit'|'--resume --enable-dns-via-exit'|'--resume --disable-dns-via-exit'|'--resume --enable-fallback-transport'|'--resume --disable-fallback-transport'|'--resume --enable-loss-switch'|'--resume --disable-loss-switch'|'--resume --enable-cold-standby'|'--resume --disable-cold-standby'|'--resume --enable-front-site'|'--resume --disable-front-site'|'--resume --enable-size-masking'|'--resume --disable-size-masking'|'--resume --enable-dns-signature'|'--resume --disable-dns-signature'|'--resume --enable-exit-warp'|'--resume --disable-exit-warp'|'--resume --enable-warp-zero-trust'|'--resume --disable-warp-zero-trust'|'--resume --enable-reverse-probe'|'--resume --disable-reverse-probe'|'--resume --enable-soax-auto'|'--resume --disable-soax-auto'|'--resume --enable-proxy-refusal-fallback'|'--resume --disable-proxy-refusal-fallback'|'--summary'|'--terminal-only') ;;
             # Только чтение: состояние идущего или последнего deploy, его ход и итог.
             '--attach') ;;
             # Только чтение: журнал операций контроллера и ревизия конфигурации.
@@ -377,13 +377,13 @@ case "$command_name" in
                 # компонентов, операции FRONT и --replace-exit в такой запуск не входят.
                 # Если среди команд есть та, что одна требует пароль sudo, его требует
                 # и весь запуск. Сочетаются ли команды между собой, проверяет установщик.
-                deploy_allowed='Разрешено: kalimera-deploy --resume, обновления компонентов, операции FRONT, --enable-ru-proxy, --disable-ru-proxy, --enable-telegram, --disable-telegram, --enable-standby-exit, --disable-standby-exit, --replace-exit, --enable-dns-via-exit, --disable-dns-via-exit, --enable-fallback-transport, --disable-fallback-transport, --enable-loss-switch, --disable-loss-switch, --enable-cold-standby, --disable-cold-standby, --enable-front-site, --disable-front-site, --enable-size-masking, --disable-size-masking, --enable-dns-signature, --disable-dns-signature, --enable-exit-warp, --disable-exit-warp, --enable-reverse-probe, --disable-reverse-probe, --enable-soax-auto, --disable-soax-auto, --enable-proxy-refusal-fallback, --disable-proxy-refusal-fallback, --summary, --terminal-only или --attach. Команды --enable-... и --disable-... можно указывать вместе, например: kalimera-deploy --resume --enable-exit-warp --enable-reverse-probe'
+                deploy_allowed='Разрешено: kalimera-deploy --resume, обновления компонентов, операции FRONT, --enable-ru-proxy, --disable-ru-proxy, --enable-telegram, --disable-telegram, --enable-standby-exit, --disable-standby-exit, --replace-exit, --enable-dns-via-exit, --disable-dns-via-exit, --enable-fallback-transport, --disable-fallback-transport, --enable-loss-switch, --disable-loss-switch, --enable-cold-standby, --disable-cold-standby, --enable-front-site, --disable-front-site, --enable-size-masking, --disable-size-masking, --enable-dns-signature, --disable-dns-signature, --enable-exit-warp, --disable-exit-warp, --enable-warp-zero-trust, --disable-warp-zero-trust, --enable-reverse-probe, --disable-reverse-probe, --enable-soax-auto, --disable-soax-auto, --enable-proxy-refusal-fallback, --disable-proxy-refusal-fallback, --summary, --terminal-only или --attach. Команды --enable-... и --disable-... можно указывать вместе, например: kalimera-deploy --resume --enable-exit-warp --enable-reverse-probe'
                 [[ $# -ge 3 && $1 == '--resume' ]] || { echo "$deploy_allowed" >&2; exit 2; }
                 deploy_needs_password=0
                 for deploy_flag in "${@:2}"; do
                     case "$deploy_flag" in
                         --enable-standby-exit) deploy_needs_password=1 ;;
-                        --disable-standby-exit|--enable-ru-proxy|--disable-ru-proxy|--enable-telegram|--disable-telegram|--enable-dns-via-exit|--disable-dns-via-exit|--enable-fallback-transport|--disable-fallback-transport|--enable-loss-switch|--disable-loss-switch|--enable-cold-standby|--disable-cold-standby|--enable-front-site|--disable-front-site|--enable-size-masking|--disable-size-masking|--enable-dns-signature|--disable-dns-signature|--enable-exit-warp|--disable-exit-warp|--enable-reverse-probe|--disable-reverse-probe|--enable-soax-auto|--disable-soax-auto|--enable-proxy-refusal-fallback|--disable-proxy-refusal-fallback) ;;
+                        --disable-standby-exit|--enable-ru-proxy|--disable-ru-proxy|--enable-telegram|--disable-telegram|--enable-dns-via-exit|--disable-dns-via-exit|--enable-fallback-transport|--disable-fallback-transport|--enable-loss-switch|--disable-loss-switch|--enable-cold-standby|--disable-cold-standby|--enable-front-site|--disable-front-site|--enable-size-masking|--disable-size-masking|--enable-dns-signature|--disable-dns-signature|--enable-exit-warp|--disable-exit-warp|--enable-warp-zero-trust|--disable-warp-zero-trust|--enable-reverse-probe|--disable-reverse-probe|--enable-soax-auto|--disable-soax-auto|--enable-proxy-refusal-fallback|--disable-proxy-refusal-fallback) ;;
                         *) echo "$deploy_allowed" >&2; exit 2 ;;
                     esac
                 done

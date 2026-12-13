@@ -1508,6 +1508,7 @@ FEATURES = (
     ("dns-signature", "Первый пакет в форме ответа DNS", "dns_signature", "", False),
     ("dns-via-exit", "Зарубежный DNS через резолвер EXIT", "dns_via_exit", "", False),
     ("exit-warp", "Выход EXIT в интернет через Cloudflare WARP", "exit_warp", "", False),
+    ("warp-zero-trust", "Zero Trust для WARP: WireGuard через вашу организацию", "warp_zero_trust", "warp", True),
     ("ru-proxy", "Российский SOCKS5-прокси", "proxy_configured", "", True),
     ("soax-auto", "Автонастройка SOAX: город и оператор с запасными уровнями", "soax_auto", "proxy", False),
     ("proxy-refusal-fallback", "Обход отказов SOAX: такие сайты напрямую с ENTRY", "proxy_refusal_fallback",
@@ -1519,7 +1520,8 @@ DEPLOY_CONFIRM = "Запустится deploy на все серверы кас�
 
 
 def feature_available(session: Session, needs: str) -> bool:
-    return {"": True, "standby": session.standby, "proxy": session.proxy, "front": session.has_front}[needs]
+    return {"": True, "standby": session.standby, "proxy": session.proxy, "front": session.has_front,
+            "warp": session.flag("exit_warp")}[needs]
 
 
 def feature_nodes(session: Session) -> list:
@@ -1798,6 +1800,12 @@ def build_tree(s: Session) -> Node:
             act("Закрепить протокол WARP или вернуть автовыбор", "exit-warp transport {transport}", where="exit",
                 ask=(Ask("transport", "Протокол", "choice", options=[
                     ("auto", "автовыбор"), ("wireguard", "WireGuard"), ("masque", "MASQUE")]),)),
+            act("Учётная запись WireGuard: Zero Trust или обычная WARP", "exit-warp account {account}",
+                where="exit",
+                ask=(Ask("account", "Учётная запись", "choice", options=[
+                    ("auto", "по настройкам deploy"), ("zerotrust", "Zero Trust"),
+                    ("consumer", "обычная регистрация WARP")]),),
+                show=s.flag("warp_zero_trust")),
         ) if warp and s.on_exit else None,
         act("Какой транспорт туннеля открыт на EXIT", "transport-guard status", where="exit",
             show=fallback and s.on_exit),

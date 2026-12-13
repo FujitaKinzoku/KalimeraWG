@@ -304,6 +304,7 @@ kalimera-deploy --resume --enable-reverse-probe
 | Зарубежный DNS через резолвер EXIT | тот же общий вопрос, по умолчанию «да» | `--enable-dns-via-exit` |
 | Первый пакет в форме ответа DNS | всегда | `--enable-dns-signature` |
 | Выход EXIT в интернет через Cloudflare WARP | отдельный вопрос установщика, по умолчанию «нет»: нужно согласие с условиями Cloudflare | `--enable-exit-warp` |
+| Zero Trust для WARP: WireGuard через вашу организацию Cloudflare, запасной - MASQUE (`exit-warp account` на EXIT) | только командой, с согласием и сервисным токеном организации | `--enable-warp-zero-trust` |
 | Обратная проверка: запросы EXIT к ENTRY, пока ENTRY не слышен (команда `reverse-probe status` на EXIT) | отдельный вопрос установщика, по умолчанию «нет»; только с резервным EXIT | `--enable-reverse-probe` |
 | Обход отказов SOAX: сайт, которому SOAX отказывает, идёт напрямую с ENTRY (команда `ru-proxy refused`) | вместе с RU-прокси | включается сам; выключить: `--disable-proxy-refusal-fallback` |
 

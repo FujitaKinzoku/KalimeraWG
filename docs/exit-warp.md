@@ -423,6 +423,10 @@ exit-warp on
 `exit-warp transport masque`, `exit-warp transport wireguard`,
 `exit-warp transport auto` ([Перегруженный узел Cloudflare](#перегруженный-узел-cloudflare)).
 
+Выбрать учётную запись WireGuard: `exit-warp account zerotrust`,
+`exit-warp account consumer`, `exit-warp account auto` (по настройкам deploy).
+Протокол при этом выбирается по-прежнему сам ([Zero Trust](#zero-trust)).
+
 Журнал сторожа за текущую загрузку:
 
 ```bash
@@ -727,6 +731,114 @@ exit-path prefer standby
 программу usque и её службу. Отказ самого WARP в неё не входит и deploy не
 останавливает.
 
+## Zero Trust
+
+Вместо бесплатной регистрации WARP WireGuard может работать через устройство
+вашей организации Cloudflare Zero Trust. MASQUE остаётся на обычной регистрации
+и служит запасным протоколом: если WireGuard через Zero Trust не отвечает или
+работает с перебоями, сторож переходит на MASQUE по обычным правилам, а потом
+сам возвращается на Zero Trust ([Запасной протокол MASQUE](#запасной-протокол-masque)).
+Выбор на сервере:
+
+| Что нужно | Команда на EXIT |
+|---|---|
+| Zero Trust, запасной - MASQUE | `exit-warp account zerotrust` (или включённый deploy, см. ниже) |
+| обычный WireGuard, запасной - MASQUE | `exit-warp account consumer` |
+| только MASQUE | `exit-warp transport masque` |
+| вернуть выбор по настройкам deploy | `exit-warp account auto`, `exit-warp transport auto` |
+
+Что нужно знать до включения:
+
+- Договор подписки Cloudflare (Self-Serve Subscription Agreement, п. 2.2.1(j))
+  без письменного разрешения запрещает использовать сервисы, чтобы
+  предоставлять VPN или похожие прокси-услуги. Условия Zero Trust говорят, что
+  он для «авторизованных пользователей» организации.
+- Организация привязана к вашей почте и карте (данные карты нужны и на
+  бесплатном плане). Если Cloudflare её заблокирует, Zero Trust перестанет
+  работать сразу на всех EXIT, и трафик уйдёт на MASQUE.
+- Шлюз Zero Trust по умолчанию записывает DNS, соединения и HTTP с именем
+  устройства. Запись выключается: Traffic controls > Traffic settings > Traffic
+  logging > Log traffic activity, там же - Exclude personally identifiable
+  information (PII) from logs.
+- Адреса, которые видят сайты, по документации Cloudflare - общий пул всех
+  организаций Zero Trust. Отличается ли он от пула обычного WARP и меньше ли с
+  ним проверок «вы не робот», Cloudflare не пишет. Собственные адреса - только
+  в плане Enterprise.
+
+### Подготовка в Cloudflare
+
+1. Организация Zero Trust на плане Free: dash.cloudflare.com > Zero Trust >
+   Get started; имя организации (team name) видно в Zero Trust > Settings.
+2. Запись журнала: Traffic controls > Traffic settings > Traffic logging.
+3. Сервисный токен: Access controls > Service credentials > Service Tokens >
+   Create Service Token. Client Secret показывается один раз.
+4. Правило регистрации устройств: Team & Resources > Devices, вкладка
+   Management > Device enrollment permissions > Manage, правило с действием
+   Service Auth для этого токена.
+
+Протокол в профиле устройств (Device tunnel protocol) на регистрацию не влияет:
+вид туннеля задаёт ключ, который регистрирует сервер.
+
+### Включение
+
+На ENTRY, в терминале:
+
+```bash
+kalimera-deploy --resume --enable-warp-zero-trust
+```
+
+Установщик показывает условия, спрашивает согласие, имя организации, Client ID
+и Client Secret. Имя организации записывается в inventory, токен - в Vault.
+Выход через WARP должен быть включён; оба одним запуском:
+`kalimera-deploy --resume --enable-exit-warp --enable-warp-zero-trust`.
+Повторный запуск команды заменяет имя организации и токен.
+
+Deploy регистрирует каждый EXIT своей программой
+(`/usr/local/libexec/kalimera/kalimera-warp-zero-trust`). Она запускается так
+же, как wgcf: одноразовой службой systemd от одноразового пользователя; токен
+приходит ей на стандартный ввод и нигде не записывается. Порядок:
+
+1. `GET https://<организация>.cloudflareaccess.com/warp` с заголовками
+   `CF-Access-Client-Id` и `CF-Access-Client-Secret`; ответ - перенаправление
+   с коротким токеном регистрации (около минуты);
+2. `POST https://api.devices.cloudflare.com/v0/reg` с этим токеном и открытым
+   ключом WireGuard, созданным на сервере.
+
+Документированного API регистрации у Cloudflare нет: так делает официальный
+клиент, порядок разобран проектом wgcf-mesh и проверен им в октябре 2026.
+Регистрация - файлы `zerotrust.conf` и `zerotrust.json` в
+`/etc/kalimera-warp`, в защищённом хранилище рядом с регистрацией wgcf.
+Повторяется, если её нет или она сделана в другой организации.
+
+Если регистрация не удалась, deploy не останавливается: WireGuard работает на
+обычной регистрации WARP, `exit-warp status` называет причину строкой
+«Учётная запись WireGuard», в Telegram приходит одно сообщение, а следующий
+`kalimera-deploy --resume` пробует снова. Причину неудачи deploy печатает в
+предупреждении после попыток.
+
+Сервер Cloudflare для Zero Trust - из ответа регистрации (сеть
+162.159.193.0/24, порты 2408, 500, 1701, 4500). Если он не отвечает, сторож
+перебирает `exit_warp_zero_trust_endpoint_addresses` из той же сети. В
+`exit-warp status` для Zero Trust есть строка «Шлюз Zero Trust» со значением
+`gateway=` проверочной страницы: у устройства организации ожидается
+`gateway=on`. Решений по нему сторож не принимает - Cloudflare это поле не
+описывает.
+
+Смена учётной записи у туннеля, который несёт трафик, - как смена протокола
+командой: соединения через WARP теряют адрес выхода, новые около минуты идут
+напрямую.
+
+### Выключение Zero Trust
+
+```bash
+kalimera-deploy --resume --disable-warp-zero-trust
+```
+
+WireGuard на каждом EXIT возвращается на обычную регистрацию WARP, токен
+удаляется из Vault, программа регистрации - с серверов. Регистрация Zero Trust
+в `/etc/kalimera-warp` остаётся. Устройства в организации удалите в
+Team & Resources > Devices, если они больше не нужны.
+
 ## Выключение
 
 Временно, на одном сервере, - командой `exit-warp off` на нём.
@@ -818,13 +930,27 @@ exit_warp_masque_return_quiet_kbps: 1000           # затишье: трафи�
 exit_warp_masque_return_wait_seconds: 3600         # сколько ждать затишья; 0 - не ждать
 exit_warp_masque_retry_wireguard_seconds: 21600  # как редко пробовать WireGuard, когда не отвечает ничего
 exit_warp_bypass_dscp: 7             # метка сайтов из warp-bypass; одна с entry_warp_bypass_dscp, 0 - без обхода
+exit_warp_zero_trust_endpoint_addresses:  # запасные серверы Cloudflare для Zero Trust
+  - 162.159.193.1
+  - 162.159.193.5
+  - 162.159.193.10
 ```
+
+`exit_warp_zero_trust_enabled` и `exit_warp_zero_trust_team` записывает
+установщик (`--enable-warp-zero-trust`), токен - в Vault
+(`vault_exit_warp_zero_trust_client_id`, `vault_exit_warp_zero_trust_client_secret`).
 
 Настройки прежней логики (`recover_seconds`, `recover_max_seconds`,
 `give_up_seconds` в разделе MASQUE) сторож больше не читает: если они остались
 в старом файле настроек, в журнал пишется одна строка.
 
 ## Что не проверено на настоящих серверах
+
+Zero Trust: программа регистрации проверена против подставного Cloudflare на
+настоящем HTTPS, сторож - на подставном сервере. Регистрация в настоящей
+организации, рукопожатие WireGuard через Zero Trust и ответ `gateway=on` не
+проверялись: API регистрации не документирован, и Cloudflare может его
+изменить.
 
 Функция написана и проверена тестами на подставном сервере: правила переключения,
 тексты сообщений, шаблоны и связи с остальными ролями. На настоящем EXIT и с

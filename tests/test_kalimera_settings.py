@@ -350,6 +350,12 @@ CASES = {
         "change": lambda s: s.write("warp_transport_pin", "masque\n"),
         "effective": "закреплён: MASQUE", "command": "exit-warp transport masque", "back": "exit-warp transport auto",
     },
+    "warp_account": {
+        "role": "exit", "config": "Zero Trust, по настройкам deploy", "layer": "default",
+        "change": lambda s: s.write("warp_account_pin", "consumer\n"),
+        "effective": "выбрана: обычная регистрация WARP", "command": "exit-warp account consumer",
+        "back": "exit-warp account auto",
+    },
 }
 
 
@@ -424,7 +430,9 @@ class RegistryTests(SettingsCase):
         self.assertEqual(list(self.server("entry").rows()), [
             "dot", "doh", "proxy_address", "ru_proxy", "reality_dest", "mobile", "old", "exit_path_mode",
             "exit_path_prefer", "auto_reboot", "self_heal"])
-        self.assertEqual(list(self.server("exit").rows()), ["self_heal", "exit_warp", "warp_transport"])
+        self.assertEqual(list(self.server("exit").rows()), ["self_heal", "exit_warp", "warp_transport", "warp_account"])
+        # Выбор учётной записи WireGuard есть только с Zero Trust.
+        self.assertNotIn("warp_account", self.server("exit", warp_zero_trust=False).rows())
         self.assertEqual(list(self.server("front").rows()), ["self_heal"])
         # При автонастройке SOAX файл переопределения хранит прежний вход, а не действующий адрес.
         soax = list(self.server("entry", soax_auto=True).rows())
@@ -1467,7 +1475,8 @@ class ListTests(unittest.TestCase):
         directories = {"auto_reboot_off": ("operations", "awg_auto_reboot_state_dir", "/auto-off"),
                        "auto_reboot_blocked": ("operations", "awg_auto_reboot_state_dir", "/auto-blocked"),
                        "warp_operator": ("exit_warp", "exit_warp_data_dir", "/operator"),
-                       "warp_transport_pin": ("exit_warp", "exit_warp_data_dir", "/transport-pin")}
+                       "warp_transport_pin": ("exit_warp", "exit_warp_data_dir", "/transport-pin"),
+                       "warp_account_pin": ("exit_warp", "exit_warp_data_dir", "/account")}
         for name, (role, variable, tail) in directories.items():
             with self.subTest(path=name):
                 value = yaml.safe_load((ROOT / "roles" / role / "defaults" / "main.yml").read_text(encoding="utf-8"))[variable]

@@ -81,6 +81,8 @@ CONFIG = {
     "telegram": {{ 'True' if (awg_telegram_monitor_enabled | default(false) | bool) else 'False' }},
     "front_site": {{ 'True' if (terminal_summary_front_site | default(false) | bool) else 'False' }},
     "exit_warp": {{ 'True' if (exit_warp_enabled | default(false) | bool) else 'False' }},
+    # Zero Trust - учётная запись WireGuard выхода через WARP: без него не действует.
+    "warp_zero_trust": {{ 'True' if ((exit_warp_zero_trust_enabled | default(false) | bool) and (exit_warp_enabled | default(false) | bool)) else 'False' }},
     "reverse_probe": {{ 'True' if (exit_reverse_probe_enabled | default(false) | bool) else 'False' }},
     # Автонастройка SOAX работает только вместе с RU-прокси: роль entry_soax_auto.
     "soax_auto": {{ 'True' if ((entry_soax_auto_enabled | default(false) | bool) and (entry_ru_proxy_enabled | default(false) | bool)) else 'False' }},
@@ -1308,6 +1310,7 @@ COMPONENTS: tuple[tuple[str, str, str, str, str, tuple[str, ...], bool], ...] = 
     ("dns-signature", "Первый пакет в форме ответа DNS", "m", "dns_signature", "", ("entry", "exit"), True),
     ("dns-via-exit", "Зарубежный DNS через резолвер EXIT", "m", "dns_via_exit", "", ("entry", "exit"), True),
     ("exit-warp", "Выход через Cloudflare WARP", "m", "exit_warp", "", ("entry", "exit"), True),
+    ("warp-zero-trust", "Zero Trust для WARP", "m", "warp_zero_trust", "warp", ("entry", "exit"), True),
     ("ru-proxy", "Российский SOCKS5-прокси", "m", "proxy_configured", "", ("entry",), True),
     ("soax-auto", "Автонастройка SOAX", "f", "soax_auto", "proxy", ("entry",), True),
     ("proxy-refusal-fallback", "Обход отказов SOAX", "m", "proxy_refusal_fallback", "proxy", ("entry",), True),
@@ -1331,6 +1334,8 @@ def component_state(flag: str, fact: str, needs: str) -> tuple[bool, str]:
         return False, "сначала нужен FRONT"
     if needs == "proxy" and not CONFIG["proxy_configured"]:
         return False, "сначала нужен российский прокси"
+    if needs == "warp" and not CONFIG["exit_warp"]:
+        return False, "сначала нужен выход через WARP"
     if flag == "cold-standby":
         if "userspace" in CONFIG["transit_engine"]:
             return False, "работает только с kernel-движком туннеля ENTRY–EXIT"
@@ -1576,6 +1581,9 @@ def command_catalogue() -> list[tuple[str, list[tuple[str, str]]]]:
             ("exit-warp off", "выходить напрямую, пока не выполнена команда exit-warp on", on_exit and warp),
             ("exit-warp on", "вернуть автоматический выход через WARP и переподключить туннель сейчас", on_exit and warp),
             ("exit-warp transport masque|wireguard|auto", "закрепить протокол WARP или вернуть автовыбор", on_exit and warp),
+            ("exit-warp account zerotrust|consumer|auto",
+             "учётная запись WireGuard: Zero Trust, обычная регистрация WARP или по настройкам deploy",
+             on_exit and warp),
         ]),
         # На ENTRY команды FRONT и EXIT вводятся так же, как на самих серверах:
         # их передаёт туда kalimera-on (роль cascade_check, программа kalimera-remote).
@@ -1683,6 +1691,8 @@ def command_catalogue() -> list[tuple[str, list[tuple[str, str]]]]:
             ("--enable-dns-signature | --disable-…", "первый пакет в форме ответа DNS", entry),
             ("--enable-dns-via-exit | --disable-…", "зарубежный DNS через резолвер EXIT", entry),
             ("--enable-exit-warp | --disable-…", "выход EXIT в интернет через Cloudflare WARP", entry),
+            ("--enable-warp-zero-trust | --disable-…",
+             "Zero Trust для WARP: WireGuard выхода через вашу организацию Cloudflare", entry),
             ("--enable-ru-proxy | --disable-…", "российский SOCKS5-прокси", entry),
             ("--enable-soax-auto | --disable-…", "автонастройка SOAX: город и оператор с запасными уровнями", proxy),
             ("--enable-proxy-refusal-fallback | --disable-…", "обход отказов SOAX: такие сайты напрямую с ENTRY", proxy),
@@ -1741,7 +1751,7 @@ MENU_KEYS = (
     "role", "release", "entry_host", "exit_host", "front_host", "standby_exit_host", "front_present",
     "front_direct_enabled", "front_cdn_enabled", "standby_exit", "cascade_standby_exit", "cold_standby",
     "proxy_configured", "proxy_selected", "legacy_available", "mobile_available", "fallback_transport",
-    "telegram", "front_site", "exit_warp", "reverse_probe", "soax_auto", "proxy_refusal_fallback",
+    "telegram", "front_site", "exit_warp", "warp_zero_trust", "reverse_probe", "soax_auto", "proxy_refusal_fallback",
     "loss_switch", "size_masking", "dns_signature", "dns_via_exit", "exit_position",
 )
 
