@@ -500,14 +500,17 @@ cdn_http_row() {
     read -r code location <<<"$output"
     case "$code" in
         301|302|303|307|308)
-            if [[ "$location" == "https://$cdn_domain/"* ]]; then
+            if [[ "$location" == "https://$cdn_domain/"* || "$location" == "https://$cdn_domain:443/"* ]]; then
                 emit_row CDN OK 'CDN: запрос по HTTP' "перенаправляется на HTTPS (HTTP $code)"
             else
                 emit_row CDN WARN 'CDN: запрос по HTTP' "HTTP $code ведёт не на https://$cdn_domain/, а на ${location:-пустой адрес}" "$hint"
             fi
             ;;
+        2??)
+            emit_row CDN WARN 'CDN: запрос по HTTP' "отдаёт страницу по HTTP (HTTP $code) без перехода на HTTPS: между посетителем и CDN нет шифрования" "$hint"
+            ;;
         *)
-            emit_row CDN WARN 'CDN: запрос по HTTP' "отвечает HTTP $code без перехода на HTTPS: страницы идут без шифрования" "$hint"
+            emit_row CDN WARN 'CDN: запрос по HTTP' "отвечает по HTTP (HTTP $code) без перехода на HTTPS" "$hint"
             ;;
     esac
 }

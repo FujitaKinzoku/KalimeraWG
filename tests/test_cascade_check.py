@@ -619,11 +619,20 @@ class CascadeCheckTests(unittest.TestCase):
         https = "200 0.320596 0.322997 0.354000 0.458131"
         cases = {
             # Edge CDN отдаёт страницу по обычному HTTP - так было на живом каскаде.
-            ("200 ", 0): ("WARN", "отвечает HTTP 200 без перехода на HTTPS: страницы идут без шифрования", hint),
-            ("404 ", 0): ("WARN", "отвечает HTTP 404 без перехода на HTTPS: страницы идут без шифрования", hint),
-            # Перенаправление на HTTPS того же домена - норма.
+            ("200 ", 0): (
+                "WARN", "отдаёт страницу по HTTP (HTTP 200) без перехода на HTTPS: между посетителем и CDN нет шифрования",
+                hint),
+            # Ошибка по HTTP - не страница, но HTTP всё равно открыт без перехода.
+            ("404 ", 0): ("WARN", "отвечает по HTTP (HTTP 404) без перехода на HTTPS", hint),
+            ("403 ", 0): ("WARN", "отвечает по HTTP (HTTP 403) без перехода на HTTPS", hint),
+            # Перенаправление на HTTPS того же домена - норма, и с явным портом 443.
             ("301 https://cdn.example.invalid/", 0): ("OK", "перенаправляется на HTTPS (HTTP 301)", ""),
             ("308 https://cdn.example.invalid/", 0): ("OK", "перенаправляется на HTTPS (HTTP 308)", ""),
+            ("301 https://cdn.example.invalid:443/", 0): ("OK", "перенаправляется на HTTPS (HTTP 301)", ""),
+            # Похожее имя - не тот же домен.
+            ("301 https://cdn.example.invalid.evil.test/", 0): (
+                "WARN", "HTTP 301 ведёт не на https://cdn.example.invalid/, а на https://cdn.example.invalid.evil.test/",
+                hint),
             # Перенаправление на другой домен (origin) или снова на HTTP - замечание.
             ("301 https://origin.example.invalid/", 0): (
                 "WARN", "HTTP 301 ведёт не на https://cdn.example.invalid/, а на https://origin.example.invalid/", hint),
