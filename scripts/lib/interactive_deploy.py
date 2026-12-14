@@ -5838,6 +5838,7 @@ def replace_exit(production: Path, vault_password: Path) -> bool:
         str(exit_vars.get("security_interserver_peer_ipv4", "")),
         str(entry_vars.get("front_public_ipv4", "")),
         str(entry_vars.get("entry_standby_exit_public_ipv4", "")),
+        str(entry_vars.get("entry_third_exit_public_ipv4", "")),
     }
     if new_ipv4 in taken_addresses:
         fail("Этот адрес уже занят другим сервером каскада: основному EXIT нужен отдельный сервер")
@@ -5875,8 +5876,12 @@ def replace_exit(production: Path, vault_password: Path) -> bool:
         ).strip().lower().rstrip(".")
         if not _TRANSIT_TLS_NAME_RE.match(tls_name):
             fail("Имя запасного транспорта должно быть доменным именем вида st-4k7m2x.example.com")
-        standby_values = exit_hosts.get(STANDBY_EXIT_HOST)
-        if isinstance(standby_values, dict) and standby_values.get("transit_tls_server_name") == tls_name:
+        other_names = {
+            values.get("transit_tls_server_name")
+            for name, values in exit_hosts.items()
+            if name != PRIMARY_EXIT_HOST and isinstance(values, dict)
+        }
+        if tls_name in other_names:
             fail("Каждому EXIT нужно своё имя запасного транспорта: адреса у серверов разные")
         resolved = resolve_single_public_ipv4(tls_name, "Имя запасного транспорта")
         if resolved != new_ipv4:
@@ -7234,8 +7239,8 @@ def ensure_runtime_secret_material(production: Path, vault_password: Path) -> bo
         finally:
             temporary.unlink(missing_ok=True)
         print(
-            "Production inventory обновлён: включено пороговое хранение "
-            "runtime-секретов 2-of-5."
+            "Production inventory обновлён: пороговое хранение runtime-секретов 2-of-"
+            f"{len(document['vault_runtime_secret_shares'])}."
         )
     return changed
 
@@ -7380,9 +7385,9 @@ def ensure_admin_account_material(
         )
     exit_group_hosts = children.get("exit", {}).get("hosts", {})
     for hosts, admin_hash, root_hash in host_mappings:
-        # Роль exit допускает второй сервер - резервный EXIT. Учётные записи у него
-        # те же, что у основного: рабочий вход и там и там только по ключу.
-        allowed_count = (1, 2) if hosts is exit_group_hosts else (1,)
+        # Роль exit допускает резервный и третий EXIT. Учётные записи у них те же,
+        # что у основного: рабочий вход везде только по ключу.
+        allowed_count = (1, 2, 3) if hosts is exit_group_hosts else (1,)
         if not isinstance(hosts, dict) or len(hosts) not in allowed_count:
             fail("Для миграции учётных записей требуется по одному хосту каждой активной роли")
         for values in hosts.values():
@@ -7454,6 +7459,7 @@ def remove_bootstrap_become_passwords(
         # Резервный EXIT после перехода работает под kalimera с паролем основного
         # EXIT: пароль его первоначального пользователя больше не нужен.
         "vault_exit_standby_become_password",
+        "vault_exit_third_become_password",
     ):
         if key in document:
             del document[key]
@@ -9134,8 +9140,12 @@ def exit_tunnel_addresses(production: Path, hosts_document: dict) -> dict[str, s
     entry_vars = load_yaml(entry_path) if entry_path.is_file() else {}
     all_vars = load_yaml(all_path) if all_path.is_file() else {}
     found: dict[str, str] = {}
-    keys = ("awg3_peer_tunnel_address", "entry_standby_exit_peer_tunnel_address")
-    for name, key in zip(list(exit_hosts)[:2], keys):
+    keys = (
+        "awg3_peer_tunnel_address",
+        "entry_standby_exit_peer_tunnel_address",
+        "entry_third_exit_peer_tunnel_address",
+    )
+    for name, key in zip(list(exit_hosts)[:3], keys):
         variables = exit_hosts[name] if isinstance(exit_hosts[name], dict) else {}
         enabled = variables.get(
             "security_tunnel_management_enabled", all_vars.get("security_tunnel_management_enabled", True)
