@@ -650,8 +650,10 @@ class AddressVolumeTests(SshdCase):
         self.assertIn("    ADDRESS_CHECK_ENABLED = not args.no_address_check\n", source)
         # Оба пути ввода нового сервера проверяют адрес до первой записи в inventory.
         standby = source[source.index("def prepare_standby_exit_server("):source.index("def enable_standby_exit(")]
-        self.assertIn('require_exit_address_usable(server.host, server.user, server.port, ssh_private, "резервный EXIT")',
+        # role - «резервный EXIT» или «третий EXIT»: так сервер назван в сообщениях.
+        self.assertIn('require_exit_address_usable(server.host, server.user, server.port, ssh_private, role)',
                       standby)
+        self.assertIn('role: str = "резервный EXIT"', standby)
         replace = source[source.index("def replace_exit("):]
         self.assertLess(replace.index('require_exit_address_usable(new_host, new_user, new_port, ssh_private,'),
                         replace.index("# До этой строки inventory и Vault не менялись"))

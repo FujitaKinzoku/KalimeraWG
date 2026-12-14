@@ -241,7 +241,7 @@ class WiringTests(unittest.TestCase):
         expected = {
             SING_BOX_HANDLERS: ("Перезапустить службы на новом пакете sing-box", "sing_box_package_units", 4),
             TRANSIT_HANDLERS: ("Перезапустить запасной транспорт на новом пакете sing-box",
-                               "transit_tls_package_units", 3),
+                               "transit_tls_package_units", 4),
         }
         for path, (title, variable, count) in expected.items():
             handlers = yaml.safe_load(path.read_text(encoding="utf-8"))

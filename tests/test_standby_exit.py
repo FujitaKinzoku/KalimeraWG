@@ -1399,7 +1399,11 @@ class StandbyRemovalTests(InstallerCase):
         ).read_text(encoding="utf-8")
         # Подключение спрашивает адрес и пароль нового сервера и идёт с паролем
         # sudo; отключение ничего не раскрывает и остаётся без пароля.
-        self.assertIn("'--resume --replace-front'|'--resume --enable-standby-exit'|'--resume --replace-exit')", gateway)
+        self.assertIn(
+            "'--resume --replace-front'|'--resume --enable-standby-exit'|'--resume --enable-third-exit'|"
+            "'--resume --replace-exit')",
+            gateway,
+        )
         self.assertIn("'--resume --disable-standby-exit'|", gateway)
 
     def test_entry_roles_remove_what_the_standby_left(self) -> None:

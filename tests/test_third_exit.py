@@ -8,9 +8,13 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
+import secrets
+import shutil
 import subprocess
+import unittest
 from pathlib import Path
 from unittest import mock
 
@@ -18,7 +22,7 @@ import yaml
 
 from test_cold_standby import RoleTests
 from test_fallback_transport import render
-from test_standby_exit import STANDBY, InstallerCase, deploy, read_vault, selector
+from test_standby_exit import STANDBY, InstallerCase, deploy, read_vault, selector, write_vault
 
 ROOT = Path(__file__).parents[1]
 THIRD = selector.THIRD
@@ -371,6 +375,103 @@ class ScreenTests(RoleTests):
         self.assertIn('nodes.append({"id": "exit3", "title": "EXIT третий"', status)
         maintenance = (ROOT / "roles/operations/templates/cascade-maintenance.py.j2").read_text(encoding="utf-8")
         self.assertIn('PATHS = {"exit": "primary", "exit2": "standby", "exit3": "third"}', maintenance)
+
+
+SSSS_TOOLS = bool(shutil.which("ssss-split") and shutil.which("ssss-combine"))
+
+
+class SharesTests(ThirdInstallerCase):
+    """Пятый сервер (третий EXIT рядом с FRONT) получает досчитанную долю ключа.
+
+    В наборе пять долей: четыре серверам, пятая - аварийная копия владельца. Доля
+    для пятого сервера досчитывается на той же прямой: ключ, выданные доли и копия
+    владельца не меняются. Настоящие доли создаёт и проверяет пакет ssss.
+    """
+
+    def real_shares(self) -> tuple[str, list[str]]:
+        key = secrets.token_hex(32)
+        shares = deploy.split_runtime_secret(key, threshold=2, total=5)
+        vault = read_vault(self.vault_path)
+        vault["vault_runtime_secret_shares"] = shares
+        vault["vault_runtime_secret_key_sha256"] = hashlib.sha256(bytes.fromhex(key)).hexdigest()
+        write_vault(self.vault_path, vault)
+        return key, shares
+
+    def ensure(self) -> None:
+        with mock.patch("builtins.print"):
+            deploy.ensure_runtime_secret_material(self.production, self.vault_password)
+
+    def indices(self) -> dict[str, int]:
+        children = deploy.load_yaml(self.hosts_path)["all"]["children"]
+        return {
+            name: values["runtime_secrets_share_index"]
+            for group in ("entry", "exit", "front")
+            for name, values in children[group]["hosts"].items()
+        }
+
+    def opens(self, first: str, second: str) -> bool:
+        key_sha256 = read_vault(self.vault_path)["vault_runtime_secret_key_sha256"]
+        return deploy.runtime_shares_combine_to(first, second, key_sha256)
+
+    @unittest.skipUnless(SSSS_TOOLS, "нужны ssss-split и ssss-combine")
+    def test_computed_shares_equal_what_ssss_itself_makes(self) -> None:
+        for _ in range(3):
+            key = secrets.token_hex(32)
+            shares = deploy.split_runtime_secret(key, threshold=2, total=9)
+            key_sha256 = hashlib.sha256(bytes.fromhex(key)).hexdigest()
+            self.assertEqual(deploy.extend_runtime_shares(shares[:5], 9, key_sha256), shares)
+            self.assertEqual(deploy.extend_runtime_shares(shares[:2], 9, key_sha256), shares)
+
+    @unittest.skipUnless(SSSS_TOOLS, "нужны ssss-split и ssss-combine")
+    def test_fifth_server_gets_the_sixth_share_and_the_owner_keeps_the_fifth(self) -> None:
+        _key, shares = self.real_shares()
+        self.enable()
+        self.ensure()
+        self.assertEqual(read_vault(self.vault_path)["vault_runtime_secret_shares"], shares)
+        self.enable_third()
+        self.ensure()
+        self.assertEqual(
+            self.indices(),
+            {"entry-managed": 1, "exit-managed": 2, "front-managed": 3,
+             "exit-standby-managed": 4, deploy.THIRD_EXIT_HOST: 6},
+        )
+        vault = read_vault(self.vault_path)
+        extended = vault["vault_runtime_secret_shares"]
+        # Прежние пять долей не изменились, шестая открывает тот же ключ и с долей
+        # владельца, и с долей любого сервера.
+        self.assertEqual(extended[:5], shares)
+        self.assertEqual(len(extended), 6)
+        self.assertEqual(vault["vault_runtime_secret_owner_share_index"], 5)
+        self.assertTrue(self.opens(extended[5], shares[4]))
+        self.assertTrue(self.opens(extended[5], shares[2]))
+        self.assertEqual(deploy.load_yaml(self.all_path)["runtime_secrets_total_shares"], 6)
+        self.assertIn(deploy.THIRD_EXIT_HOST, vault["vault_runtime_exchange_public_keys"])
+
+    @unittest.skipUnless(SSSS_TOOLS, "нужны ssss-split и ssss-combine")
+    def test_owner_share_is_never_given_out_after_a_server_leaves(self) -> None:
+        self.real_shares()
+        self.enable()
+        self.enable_third()
+        self.ensure()
+        self.disable_third()
+        self.ensure()
+        self.assertNotIn(deploy.THIRD_EXIT_HOST, self.indices())
+        self.assertEqual(len(read_vault(self.vault_path)["vault_runtime_secret_shares"]), 6)
+        # Снова подключённый третий EXIT получает освободившуюся шестую долю, а не
+        # пятую - копию владельца.
+        self.enable_third(address="198.51.100.19")
+        self.ensure()
+        self.assertEqual(self.indices()[deploy.THIRD_EXIT_HOST], 6)
+
+    def test_shares_that_do_not_agree_are_refused_and_nothing_changes(self) -> None:
+        # В наборе стенда все доли одинаковые: на одной прямой они не лежат.
+        self.enable()
+        self.enable_third()
+        before = self.vault_path.read_bytes()
+        with self.assertRaises(SystemExit) as raised:
+            self.ensure()
+        self.assertIn("не согласованы", str(raised.exception))
+        self.assertEqual(self.vault_path.read_bytes(), before)
 
 
 if __name__ == "__main__":

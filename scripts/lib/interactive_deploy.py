@@ -6862,6 +6862,104 @@ def split_runtime_secret(
     return shares
 
 
+# Поле ssss для 256-битного секрета: GF(2^256) по многочлену
+# x^256 + x^10 + x^5 + x^2 + 1. При пороге 2 ssss-split строит f(x) = x^2 + c1*x + c0,
+# доля номер i - это f(i). Двух долей хватает, чтобы досчитать любую другую: так к
+# набору добавляются доли для новых серверов, а ключ, выданные доли и аварийная
+# копия владельца остаются прежними.
+SSSS_FIELD_BITS = 256
+SSSS_FIELD_MODULUS = (1 << 256) | (1 << 10) | (1 << 5) | (1 << 2) | 1
+RUNTIME_SHARE_RE = re.compile(r"(kalimerawgruntimev1)-([1-9][0-9]*)-([0-9a-f]+)")
+
+
+def ssss_multiply(left: int, right: int) -> int:
+    product = 0
+    while right:
+        if right & 1:
+            product ^= left
+        right >>= 1
+        left <<= 1
+        if left >> SSSS_FIELD_BITS:
+            left ^= SSSS_FIELD_MODULUS
+    return product
+
+
+def ssss_inverse(value: int) -> int:
+    # value^(2^256 - 2): обратный элемент в поле из 2^256 элементов.
+    result, power = 1, (1 << SSSS_FIELD_BITS) - 2
+    while power:
+        if power & 1:
+            result = ssss_multiply(result, value)
+        value = ssss_multiply(value, value)
+        power >>= 1
+    return result
+
+
+def ssss_share_at(first: tuple[int, int], second: tuple[int, int], index: int) -> int:
+    """Значение доли номер index по двум долям того же набора (порог 2)."""
+    (x1, y1), (x2, y2) = first, second
+    # f(x) - x^2 - прямая: она проходит через обе известные точки.
+    line1 = y1 ^ ssss_multiply(x1, x1)
+    line2 = y2 ^ ssss_multiply(x2, x2)
+    denominator = ssss_inverse(x1 ^ x2)
+    line = ssss_multiply(line1, ssss_multiply(index ^ x2, denominator)) ^ ssss_multiply(
+        line2, ssss_multiply(index ^ x1, denominator)
+    )
+    return line ^ ssss_multiply(index, index)
+
+
+def runtime_shares_combine_to(first: str, second: str, key_sha256: str) -> bool:
+    """Открывают ли две доли ключ с этой контрольной суммой (настоящий ssss-combine)."""
+    command = require_command("ssss-combine")
+    result = subprocess.run(
+        [command, "-t", "2", "-x", "-Q"],
+        input=f"{first}\n{second}\n",
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    if result.returncode != 0:
+        return False
+    for candidate in re.findall(
+        r"(?<![0-9a-f])[0-9a-f]{64}(?![0-9a-f])", (result.stdout + "\n" + result.stderr).lower()
+    ):
+        if hashlib.sha256(bytes.fromhex(candidate)).hexdigest() == key_sha256:
+            return True
+    return False
+
+
+def extend_runtime_shares(shares: list[str], total: int, key_sha256: object) -> list[str]:
+    """Досчитать доли с номерами len(shares)+1..total на той же прямой.
+
+    Прежние доли не меняются. Каждая новая доля проверяется настоящим
+    ssss-combine: вместе с долей ENTRY она должна открыть тот же ключ.
+    """
+    if not (len(shares) < total <= 16):
+        fail("Допустимо не больше 16 долей ключа хранилища")
+    parsed = []
+    for position, share in enumerate(shares, start=1):
+        match = RUNTIME_SHARE_RE.fullmatch(str(share))
+        if not match or int(match.group(2)) != position:
+            fail("Доли ключа хранилища повреждены: новую долю досчитать нельзя")
+        parsed.append((int(match.group(2)), int(match.group(3), 16), len(match.group(3))))
+    first, second = parsed[0][:2], parsed[1][:2]
+    # Все прежние доли должны лежать на одной прямой - иначе досчитанная доля
+    # не подойдёт к части серверов.
+    if any(ssss_share_at(first, second, index) != value for index, value, _width in parsed):
+        fail("Доли ключа хранилища не согласованы между собой: новую долю досчитать нельзя")
+    if not isinstance(key_sha256, str) or not re.fullmatch(r"[0-9a-f]{64}", key_sha256):
+        fail("В хранилище нет контрольной суммы ключа: новую долю досчитать нельзя")
+    width = parsed[0][2]
+    extended = list(shares)
+    for index in range(len(shares) + 1, total + 1):
+        value = ssss_share_at(first, second, index)
+        share = f"kalimerawgruntimev1-{index}-{value:0{width}x}"
+        if not runtime_shares_combine_to(share, shares[0], key_sha256):
+            fail("Досчитанная доля ключа хранилища не прошла проверку ssss-combine; inventory не изменён")
+        extended.append(share)
+    return extended
+
+
 def runtime_secrets_advertise_address(host_values: dict, host: str) -> str:
     """Адрес, с которого сервер запрашивает доли ключа у остальных.
 
@@ -6937,13 +7035,21 @@ def ensure_runtime_secret_material(production: Path, vault_password: Path) -> bo
         ).hexdigest()
         document["vault_runtime_secret_shares"] = shares
         changed = True
-    # Последняя доля - внешняя аварийная копия владельца и серверу не выдаётся.
-    # Остальные раздаются серверам: с резервным EXIT их четыре из пяти.
+    # Аварийная копия владельца серверам не выдаётся. Это последняя доля набора
+    # на момент его создания (пятая из пяти); номер записан в хранилище, когда к
+    # набору досчитывались доли.
+    owner_index = document.get("vault_runtime_secret_owner_share_index")
+    if not isinstance(owner_index, int) or not 1 <= owner_index <= len(shares):
+        owner_index = len(shares)
+    # Пятому серверу (третий EXIT рядом с FRONT) доли не хватает: она досчитывается
+    # на той же прямой, выданные доли и копия владельца остаются прежними.
     if len(active_hosts) > len(shares) - 1:
-        fail(
-            "Для серверов не хватает уникальных Shamir-долей с сохранением "
-            "аварийной доли владельца"
+        shares = extend_runtime_shares(
+            shares, len(active_hosts) + 1, document.get("vault_runtime_secret_key_sha256")
         )
+        document["vault_runtime_secret_shares"] = shares
+        document["vault_runtime_secret_owner_share_index"] = owner_index
+        changed = True
 
     exchange_private = document.get("vault_runtime_exchange_private_keys")
     exchange_public = document.get("vault_runtime_exchange_public_keys")
@@ -7011,12 +7117,15 @@ def ensure_runtime_secret_material(production: Path, vault_password: Path) -> bo
         current_index = host_values_of(host).get("runtime_secrets_share_index")
         if (
             isinstance(current_index, int)
-            and 1 <= current_index < len(shares)
+            and 1 <= current_index <= len(shares)
+            and current_index != owner_index
             and current_index not in assigned_indices.values()
         ):
             assigned_indices[host] = current_index
     free_indices = [
-        index for index in range(1, len(shares)) if index not in assigned_indices.values()
+        index
+        for index in range(1, len(shares) + 1)
+        if index != owner_index and index not in assigned_indices.values()
     ]
     for host in active_hosts:
         if host not in assigned_indices:
