@@ -59,6 +59,14 @@ map "$http_x_forwarded_for$http_forwarded$http_via$http_x_real_ip$http_x_forward
     ""      0;
     default 1;
 }
+# Мессенджер, получив ссылку, сам скачивает её ради превью - со своего сервера,
+# раньше устройства. Привратник отдал бы ему единственное скачивание, и
+# устройство получило бы 404. Известные сборщики превью и поисковые роботы
+# получают 404 сразу, до привратника: ссылка остаётся открытой для устройства.
+map $http_user_agent $kalimera_subscription_preview {
+    default 0;
+    "~*(telegrambot|whatsapp|facebookexternalhit|facebot|meta-externalagent|twitterbot|vkshare|slackbot|slack-imgproxy|discordbot|skypeuripreview|viber|linkedinbot|pinterest|redditbot|iframely|embedly|snapchat|odklbot|mail\.ru|yandex|googlebot|bingbot|applebot)" 1;
+}
 
 {% endif %}
 {% endif %}
@@ -263,6 +271,7 @@ server {
         if (!-f $request_filename) { return 404; }
         if ($host != "{{ front_origin_domain }}") { return 404; }
         if ($kalimera_subscription_relayed) { return 404; }
+        if ($kalimera_subscription_preview) { return 404; }
         auth_request /_kalimera_subscription_gate;
         default_type application/json;
         add_header Cache-Control "no-store";

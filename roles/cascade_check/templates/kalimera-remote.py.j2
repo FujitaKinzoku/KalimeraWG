@@ -124,6 +124,10 @@ IPV4_RE = re.compile(r"^(25[0-5]|2[0-4][0-9]|1?[0-9]?[0-9])(\.(25[0-5]|2[0-4][0-
 HOURS_RE = re.compile(r"^[0-9]{1,2}$")
 MINUTES_RE = re.compile(r"^[1-9][0-9]{0,2}$")
 MAX_DOMAINS = 200
+# Устройств в одной команде vless-user (create, delete, subscription, bundle) -
+# столько же, сколько принимает сама vless-user.
+MAX_NAMES = 50
+BUNDLE_END = "-----END KALIMERA VLESS RESERVES-----"
 
 # Формы просмотра: состояние и списки, ничего не меняют и секретов не печатают.
 VIEW_FORMS = {
@@ -168,9 +172,11 @@ FORMS_TEXT = """\
   cascade-maintenance [status], kalimera-settings,
   vless-user list, vless-user route ДОМЕН..., vless-user direct ИМЯ [check ДОМЕН...]
 Изменения, профили и ссылки - с паролем sudo:
-  vless-user create ИМЯ [direct|cdn], export ИМЯ [--direct СПИСОК], subscription ИМЯ [--new] [--open [ЧАСЫ]],
-  subscription ИМЯ --close|--off, auto ИМЯ - [--direct СПИСОК] (профили резервов в stdin), auto ИМЯ --forget,
-  direct ИМЯ add|exclude|restore ДОМЕН..., direct ИМЯ groups СПИСОК, direct ИМЯ reset, delete ИМЯ --yes,
+  vless-user create ИМЯ... [direct|cdn], export ИМЯ [--direct СПИСОК],
+  subscription ИМЯ... [--new] [--open [ЧАСЫ]], subscription ИМЯ... --close|--off,
+  auto ИМЯ - [--direct СПИСОК] (профили резервов в stdin), auto ИМЯ --forget,
+  bundle ИМЯ... (пакет резервов), bundle-import [--open [ЧАСЫ]] (пакет в stdin),
+  direct ИМЯ add|exclude|restore ДОМЕН..., direct ИМЯ groups СПИСОК, direct ИМЯ reset, delete ИМЯ... --yes,
   exit-warp on|off|transport wireguard|masque|auto|account zerotrust|consumer|auto, self-heal run|on|off,
   kalimera-updates install kernel,
   maintenance, update-all, f2b-reset IP|--all, kalimera-secretctl seal, telegram-test,
@@ -194,12 +200,56 @@ def _selection(values: tuple) -> bool:
     return values == () or (len(values) == 2 and values[0] == "--direct" and bool(SELECTION_RE.fullmatch(values[1])))
 
 
+def _names(values: tuple) -> tuple:
+    """Имена устройств в начале values и то, что идёт после них."""
+    count = 0
+    while count < len(values) and NAME_RE.fullmatch(values[count]):
+        count += 1
+    return values[:count], values[count:]
+
+
+def _batch(names: tuple) -> bool:
+    return 1 <= len(names) <= MAX_NAMES and len(set(names)) == len(names)
+
+
+def _open_flags(tail: tuple, allowed: tuple) -> bool:
+    """Ключи без повторов; за --open может идти число часов."""
+    seen: set = set()
+    index = 0
+    while index < len(tail):
+        flag = tail[index]
+        if flag not in allowed or flag in seen:
+            return False
+        seen.add(flag)
+        index += 1
+        if flag == "--open" and index < len(tail) and HOURS_RE.fullmatch(tail[index]):
+            index += 1
+    return True
+
+
 def classify_vless(rest: tuple) -> tuple | None:
     if rest in (("list",), ("list", "--json")):
         return "view", False
     if not rest:
         return None
     action, values = rest[0], rest[1:]
+    if action == "bundle-import":
+        # Пакет резервов идёт в stdin: его выдаёт vless-user bundle FRONT
+        # другого каскада, и владелец переносит его через буфер обмена.
+        return ("admin", True) if _open_flags(values, ("--open",)) else None
+    if action in ("create", "delete", "subscription", "bundle"):
+        names, tail = _names(values)
+        if action == "create" and tail == () and len(names) > 1 and names[-1] in ("direct", "cdn"):
+            names, tail = names[:-1], names[-1:]
+        if not _batch(names):
+            return None
+        if action == "create":
+            return ("admin", False) if tail in ((), ("direct",), ("cdn",)) else None
+        if action == "delete":
+            return ("admin", False) if tail in ((), ("--yes",)) else None
+        if action == "bundle":
+            return ("admin", False) if tail == () else None
+        return ("admin", False) if _open_flags(tail, ("--new", "--off", "--close", "--open")) else None
     if action == "route":
         if values[:1] == ("--json",):
             values = values[1:]
@@ -217,12 +267,8 @@ def classify_vless(rest: tuple) -> tuple | None:
         if tail[0] == "groups":
             return ("admin", False) if len(tail) == 2 and SELECTION_RE.fullmatch(tail[1]) else None
         return ("admin", False) if tail == ("reset",) else None
-    if action == "create":
-        return ("admin", False) if tail in ((), ("direct",), ("cdn",)) else None
     if action == "export":
         return ("admin", False) if _selection(tail) else None
-    if action == "delete":
-        return ("admin", False) if tail in ((), ("--yes",)) else None
     if action == "auto":
         if tail == ("--forget",):
             return "admin", False
@@ -231,19 +277,31 @@ def classify_vless(rest: tuple) -> tuple | None:
         if tail[:1] == ("-",) and _selection(tail[1:]):
             return "admin", True
         return None
-    if action == "subscription":
-        seen: set = set()
-        index = 0
-        while index < len(tail):
-            flag = tail[index]
-            if flag not in ("--new", "--off", "--close", "--open") or flag in seen:
-                return None
-            seen.add(flag)
-            index += 1
-            if flag == "--open" and index < len(tail) and HOURS_RE.fullmatch(tail[index]):
-                index += 1
-        return "admin", False
     return None
+
+
+def read_pasted_block() -> bytes:
+    """Вставленный в терминал пакет резервов: до строки END или до Ctrl+D.
+
+    Строки, вставленные после END, из ввода терминала убираются: иначе после
+    выхода команды их выполнила бы оболочка.
+    """
+    print("Вставьте блок пакета целиком, от строки BEGIN до строки END.", file=sys.stderr)
+    data = b""
+    while len(data) <= MAX_INPUT_BYTES:
+        line = sys.stdin.buffer.readline()
+        if not line:
+            break
+        data += line
+        if BUNDLE_END.encode("ascii") in line:
+            break
+    try:
+        import termios
+
+        termios.tcflush(sys.stdin.fileno(), termios.TCIFLUSH)
+    except Exception:  # noqa: BLE001 - очистка ввода необязательна
+        pass
+    return data
 
 
 def classify(argv: list) -> tuple | None:
@@ -682,9 +740,13 @@ def call(tier: str, target: str, argv: list) -> int:
         fail(problem, 1)
     data = b""
     if takes_input:
-        if sys.stdin.isatty():
-            print("Вставьте текст и завершите ввод сочетанием Ctrl+D на пустой строке.", file=sys.stderr)
-        data = sys.stdin.buffer.read(MAX_INPUT_BYTES + 1)
+        if sys.stdin.isatty() and argv[:2] == ["vless-user", "bundle-import"]:
+            # Пакет резервов кончается своей строкой END: Ctrl+D не нужен.
+            data = read_pasted_block()
+        else:
+            if sys.stdin.isatty():
+                print("Вставьте текст и завершите ввод сочетанием Ctrl+D на пустой строке.", file=sys.stderr)
+            data = sys.stdin.buffer.read(MAX_INPUT_BYTES + 1)
         if len(data) > MAX_INPUT_BYTES:
             fail("Переданных данных слишком много.", 2)
     out_terminal = sys.stdout.isatty() and os.environ.get("TERM", "dumb") != "dumb"

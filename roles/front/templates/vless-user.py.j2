@@ -17,6 +17,7 @@ import sys
 import tempfile
 import time
 import uuid
+import zlib
 from pathlib import Path
 
 # >>> kalimera-ui: общий блок оформления вывода программ KalimeraWG.
@@ -1072,9 +1073,15 @@ def record_export(name: str, kind: str, groups: list, plan: dict, default: bool 
 
 
 def forget_export(name: str) -> None:
+    forget_exports([name])
+
+
+def forget_exports(names: list) -> None:
+    """Отметки о выпуске профилей этих имён - одной записью."""
     try:
         ledger = load_ledger()
-        if ledger.pop(name, None) is not None:
+        removed = [name for name in names if ledger.pop(name, None) is not None]
+        if removed:
             save_ledger(ledger)
     except OSError:
         pass
@@ -1695,7 +1702,10 @@ def refresh_subscriptions(users: list, settings: dict) -> int:
             try:
                 profiles = subscription_profiles(record, settings, document, device_edits(devices, record["name"]),
                                                  stored.get(record["name"]))
-            except SystemExit:
+            except (SystemExit, Exception):  # noqa: BLE001 - запись одного устройства не ломает остальные
+                # Испорченная запись одного устройства (например, резерв, из
+                # которого профиль не собирается) не останавливает пересборку
+                # остальных: её вызывают загрузка FRONT, deploy и каждая команда.
                 say("WARN", f"Подписка {record['name']} не собрана: профиль этого пользователя не выдаётся.")
                 continue
             wanted[token] = json_payload(profiles)
@@ -1983,21 +1993,28 @@ def remember_reserves(name: str, reserves: list | None) -> None:
 
 
 def forget_device(name: str, users: list, settings: dict) -> None:
-    """Удалённый пользователь: его ссылка подписки, свои правки и резервы.
+    """Удалённый пользователь: его ссылка подписки, свои правки и резервы."""
+    forget_devices([name], users, settings)
 
+
+def forget_devices(names: list, users: list, settings: dict) -> None:
+    """Удалённые пользователи: их ссылки подписки, свои правки и резервы.
+
+    Каждый файл состояния читается и сохраняется один раз на все имена, подписки
+    пересобираются один раз: удаление многих не стоит пересборки на каждое имя.
     Сбой не отменяет удаление: пользователя в Xray уже нет, и его ссылка без
     туннеля не открывается.
     """
     try:
-        tokens = load_tokens()
-        if tokens.pop(name, None) is not None:
-            save_tokens(tokens)
-        devices = load_device_direct()
-        if devices.pop(name, None) is not None:
-            save_device_direct(devices)
-        remember_reserves(name, None)
+        for load, save in ((load_tokens, save_tokens), (load_device_direct, save_device_direct),
+                           (load_stored_reserves, save_stored_reserves)):
+            value = load()
+            removed = [name for name in names if value.pop(name, None) is not None]
+            if removed:
+                save(value)
     except OSError as error:
-        say("WARN", f"Состояние пользователя {name} убрано не полностью: {type(error).__name__}.")
+        who = f"пользователя {names[0]}" if len(names) == 1 else "пользователей " + ", ".join(names)
+        say("WARN", f"Состояние {who} убрано не полностью: {type(error).__name__}.")
     refresh_subscriptions_quietly(users, settings)
 
 
@@ -2576,6 +2593,396 @@ def receive_client_direct(users: list, seal: bool, encoded: bool = False, raw: b
     return 0
 
 
+# --- Несколько устройств сразу ---
+#
+# Устройство обычно есть на двух каскадах: на основном - пользователь с
+# подпиской, на резервном - пользователь, чей профиль лежит в подписке как
+# -RESERVE и входит в -AUTO. Раньше это было по команде на устройство и по
+# JSON на каждое через буфер обмена. Теперь: на резервном каскаде
+# vless-user bundle ИМЯ... выдаёт один блок текста для всех устройств, на
+# основном vless-user bundle-import принимает его, создаёт недостающих
+# пользователей, запоминает резервы, выдаёт ссылки подписки и открывает их на
+# время. Каскады остаются независимыми: блок переносит владелец, ключей между
+# каскадами нет.
+
+LOCK_FILE = Path("/run/kalimera-vless-user.lock")
+BATCH_MAX_NAMES = 50
+BUNDLE_BEGIN = "-----BEGIN KALIMERA VLESS RESERVES-----"
+BUNDLE_END = "-----END KALIMERA VLESS RESERVES-----"
+BUNDLE_KIND = "kalimera-vless-reserves"
+BUNDLE_MAX_BYTES = 1048576
+BUNDLE_LINE = 64
+
+
+def batch_names(values: list) -> list:
+    """Имена устройств команды: проверены, без повторов, в том порядке, в каком названы."""
+    names: list = []
+    for value in values:
+        if not NAME_RE.fullmatch(value):
+            fail(("Имя" if len(values) == 1 else f"Имя {value}") + ": 1-32 символа, только латиница, цифры, _ и -", 2)
+        if value in names:
+            fail(f"Имя {value} названо дважды", 2)
+        names.append(value)
+    if not names:
+        fail("Нужно хотя бы одно имя", 2)
+    if len(names) > BATCH_MAX_NAMES:
+        fail(f"Устройств за одну команду не больше {BATCH_MAX_NAMES}", 2)
+    return names
+
+
+def mode_typo(word: str) -> str | None:
+    """Режим, на который похоже слово (регистр или одна опечатка), или None."""
+    lowered = word.lower()
+    for mode in ("direct", "cdn"):
+        if lowered == mode:
+            return mode
+        # Одна замена, вставка, пропуск или перестановка соседних букв.
+        if abs(len(lowered) - len(mode)) <= 1:
+            previous = list(range(len(mode) + 1))
+            before: list = []
+            for row, letter in enumerate(lowered, 1):
+                current = [row]
+                for column, other in enumerate(mode, 1):
+                    cost = min(previous[column] + 1, current[column - 1] + 1,
+                               previous[column - 1] + (letter != other))
+                    if row > 1 and column > 1 and letter == mode[column - 2] and lowered[row - 2] == other:
+                        cost = min(cost, before[column - 2] + 1)
+                    current.append(cost)
+                before, previous = previous, current
+            if previous[-1] <= 1:
+                return mode
+    return None
+
+
+def create_names_and_mode(values: list) -> tuple:
+    """vless-user create ИМЯ... [direct|cdn]: режим - последнее слово, если кроме него есть имена.
+
+    Раньше второе слово было только режимом, и опечатка в нём (CDN, cnd)
+    давала отказ. Теперь второе слово может быть именем, поэтому слово, похожее
+    на режим, не превращается молча во второго пользователя.
+    """
+    names = list(values)
+    mode = names.pop() if len(names) > 1 and names[-1] in ("direct", "cdn") else None
+    if len(values) > 1:
+        for position, name in enumerate(names):
+            guess = mode_typo(name) if position == len(names) - 1 and mode is None else (
+                name.lower() if name.lower() in ("direct", "cdn") else None)
+            if guess is not None:
+                fail(f"«{name}» похоже на режим {guess}, а не на имя устройства. Режим пишется последним словом, "
+                     f"строчными: direct или cdn. Если это всё же имя, создайте его отдельной командой: "
+                     f"vless-user create {name}. Ничего не изменено.", 2)
+    return batch_names(names), mode
+
+
+def new_records(users: list, settings: dict, names: list, mode: str | None) -> list:
+    """Записи новых пользователей. Любой отказ - до первого изменения."""
+    available = settings["access_modes"]
+    chosen = mode or ("cdn" if "cdn" in available else "direct")
+    if chosen not in available:
+        fail(f"Режим {chosen} не включён на FRONT", 2)
+    taken = {record["name"] for record in users}
+    existing = [name for name in names if name in taken]
+    if existing:
+        fail(("Пользователь " + existing[0] + " уже существует") if len(names) == 1
+             else "Уже существуют: " + ", ".join(existing), 2)
+    return [{"name": name, "id": str(uuid.uuid4()), "mode": chosen} for name in names]
+
+
+def commit_users(state: dict, settings: dict) -> list:
+    """Сохранить реестр, собрать конфигурацию Xray и перезапустить его - один раз на всю команду."""
+    save_state(state)
+    users = validate_state(state, settings)
+    sync_config(users)
+    restart_xray()
+    persist_protected_state()
+    return users
+
+
+def add_users(state: dict, users: list, settings: dict, records: list) -> list:
+    """Добавить записи в реестр и применить. Имя могло остаться от оборванного удаления:
+    его ключ ссылки, свой список и резервы новому пользователю не достаются."""
+    names = [record["name"] for record in records]
+    forget_exports(names)
+    forget_devices(names, users, settings)
+    state["users"].extend(records)
+    return commit_users(state, settings)
+
+
+def remaining_users(users: list, names: list) -> list:
+    """Пользователи после удаления названных; отказ - если кого-то нет или не останется никого."""
+    known = {record["name"] for record in users}
+    unknown = [name for name in names if name not in known]
+    if unknown:
+        fail(("Пользователь " + unknown[0] + " не найден") if len(names) == 1
+             else "Не найдены: " + ", ".join(unknown) + ". Ничего не удалено.", 2)
+    remaining = [record for record in users if record["name"] not in names]
+    if not remaining:
+        fail("Нельзя удалить последнего VLESS-пользователя" if len(names) == 1
+             else "Нельзя удалить всех VLESS-пользователей: Xray FRONT без них не работает. Ничего не удалено.", 2)
+    return remaining
+
+
+def forget_removed(names: list, remaining: list, settings: dict) -> None:
+    """Файлы и отметки удалённых пользователей. Сбой не отменяет удаление."""
+    for name in names:
+        for leftover in (f"{name}.json", f"{name}-auto.json"):
+            try:
+                (EXPORT_DIR / leftover).unlink(missing_ok=True)
+            except OSError:
+                pass
+    forget_exports(names)
+    forget_devices(names, remaining, settings)
+
+
+def batch_screen(ui: KalimeraUi, title: str, headers: list, rows: list, status: str, box_title: str,
+                 hints: list) -> list:
+    out = ui.header(title, "FRONT") + ui.section("УСТРОЙСТВА", f"{len(rows)}")
+    out += ui.table(headers, rows)
+    return out + [""] + ui.box(status, box_title, hints)
+
+
+def created_report(records: list, settings: dict) -> None:
+    domains = settings.get("domains", {}) if isinstance(settings.get("domains"), dict) else {}
+    words = {"direct": "напрямую", "cdn": "через CDN"}
+    ui = KalimeraUi()
+    hints = ["профили: vless-user subscription ИМЯ... --open (подписка) или vless-user export ИМЯ (файл)",
+             "резерв для подписки другого каскада: vless-user bundle ИМЯ..."]
+    if ui.fancy:
+        ui.out(batch_screen(ui, "новые пользователи VLESS", ["Имя", "Режим", "Адрес входа"],
+                            [[record["name"], words.get(record["mode"], record["mode"]),
+                              domains.get(record["mode"], "-")] for record in records],
+                            "OK", f"создано пользователей: {len(records)}, Xray перезапущен один раз", hints))
+        return
+    for record in records:
+        print(f"{record['name']}\t{record['mode']}")
+    say("OK", f"Создано пользователей: {len(records)}. " + hints[0] + ".")
+
+
+def command_subscriptions(records: list, users: list, settings: dict, new: bool, off: bool,
+                          open_hours: int | None, close: bool) -> int:
+    """vless-user subscription ИМЯ... для нескольких устройств: одна пересборка, одна таблица."""
+    if off or close:
+        worst = 0
+        for record in records:
+            worst = max(worst, command_subscription(record, users, settings, False, off, None, close) or 0)
+        return worst
+    if subscription_domain(settings) is None:
+        fail("Подписка на этом FRONT выключена (front_tunnel_subscription_enabled) или у FRONT нет домена.", 2)
+    if open_hours is not None and not 1 <= open_hours <= SUBSCRIPTION_OPEN_MAX_HOURS:
+        fail(f"vless-user subscription ИМЯ... --open ЧАСЫ: от 1 до {SUBSCRIPTION_OPEN_MAX_HOURS}", 2)
+    if open_hours is not None and not (os.path.isfile(SUBSCRIPTION_GATE) and os.access(SUBSCRIPTION_GATE, os.X_OK)):
+        fail("Одноразовое открытие ссылки на этом FRONT ещё не установлено (нет привратника): выполните на "
+             "ENTRY kalimera-deploy --resume. Ничего не изменено.", 2)
+    for record in records:
+        require_enabled_mode(record, settings)
+    tokens = load_tokens()
+    stored = load_stored_reserves()
+    results = links_for(records, users, settings, tokens, new, open_hours)
+    return links_report(records, settings, stored, results, open_hours)
+
+
+def links_for(records: list, users: list, settings: dict, tokens: dict, new: bool, open_hours: int | None) -> dict:
+    """Ссылки устройств: выдать недостающие (или новые), пересобрать подписки, открыть на время.
+
+    Возвращает {имя: (ссылка, срок открытия или None, причина, по которой не открыта)}.
+    Уже скачанная ссылка молча не открывается снова: владелец сначала видит, кто
+    её скачал (vless-user subscription ИМЯ), как и в команде для одного устройства.
+    """
+    changed = False
+    for record in records:
+        if new or record["name"] not in tokens:
+            tokens[record["name"]] = secrets.token_urlsafe(32)
+            changed = True
+    if changed:
+        save_tokens(tokens)
+    refresh_subscriptions(users, settings)
+    results: dict = {}
+    for record in records:
+        token = tokens[record["name"]]
+        link = subscription_link(settings, token)
+        if open_hours is None:
+            results[record["name"]] = (link, open_windows({record["name"]: token}).get(record["name"]), "")
+            continue
+        if not new and download_note(token) is not None:
+            results[record["name"]] = (link, None, "уже скачана: vless-user subscription "
+                                       + record["name"] + " покажет кем; затем --close и --open")
+            continue
+        if not (SUBSCRIPTION_DIR / token).is_file():
+            results[record["name"]] = (link, None, "подписка не собрана: профиль этого пользователя не выдаётся")
+            continue
+        results[record["name"]] = (link, open_window(token, open_hours), "")
+    return results
+
+
+def links_report(records: list, settings: dict, stored: dict, results: dict, open_hours: int | None,
+                 saved: bool = False) -> int:
+    """Итог по ссылкам: в терминале таблица, другой программе - строки «имя<TAB>ссылка<TAB>срок».
+
+    saved - команда уже сохранила главное (bundle-import: пользователи и резервы):
+    неоткрытые ссылки тогда не делают её неудачной.
+    """
+    refused = [name for name, (_link, _expires, problem) in results.items() if problem]
+    ui = KalimeraUi()
+    if ui.fancy:
+        rows = []
+        for record in records:
+            link, expires, problem = results[record["name"]]
+            profiles = ", ".join(title.rsplit("-", 1)[-1] for title, _about
+                                 in subscription_set(record, settings, stored.get(record["name"])))
+            state = (problem, "WARN") if problem else ((f"до {clock(expires)}", "WARN") if expires is not None
+                                                       else ("закрыта", "OFF"))
+            rows.append([record["name"], profiles, reserve_addresses(stored.get(record["name"])), state])
+        out = ui.header("подписки устройств", "FRONT") + ui.section("УСТРОЙСТВА", f"{len(rows)}")
+        out += ui.table(["Имя", "В подписке", "Резерв", "Из интернета"], rows)
+        out += ui.section("ССЫЛКИ")
+        # Ссылки не переносятся и не обрезаются: их копируют целиком.
+        for record in records:
+            out += ["  " + ui.paint(record["name"], "strong"), "  " + results[record["name"]][0]]
+        hints = ["на устройстве: Happ, «+», вставить из буфера"
+                 + (" - устройство должно открывать сайт FRONT напрямую, не через CDN и не в режиме белых списков"
+                    if open_hours is not None else
+                    " при включённом подключении к этому каскаду; устройству без профиля - с ключом --open"),
+                 "ссылку из интернета открывает одно скачивание: после него и по сроку она отвечает 404, а "
+                 "приложение обновляет подписку по ней же через туннель",
+                 "превью известных мессенджеров ссылку не забирают; надёжнее передавать её без превью",
+                 "кто и когда скачал: vless-user subscription ИМЯ"]
+        title = f"ссылок: {len(records)}" + (f", открыты на {open_hours} ч для ОДНОГО скачивания каждая"
+                                             if open_hours is not None else "")
+        if refused:
+            title += f"; не открыто: {len(refused)}"
+        out += [""] + ui.box("WARN" if open_hours is not None or refused else "OK", title, hints)
+        ui.out(out)
+    else:
+        for record in records:
+            link, expires, problem = results[record["name"]]
+            print(f"{record['name']}\t{link}\t{expires if expires is not None else ''}")
+        for name in refused:
+            say("WARN", f"Ссылка {name} не открыта: {results[name][2]}.")
+    return 1 if refused and len(refused) == len(records) and not saved else 0
+
+
+def bundle_document(records: list, settings: dict) -> dict:
+    """Пакет резервов: выход этого каскада (outbound proxy профиля) для каждого устройства."""
+    profiles = {}
+    for record in records:
+        require_enabled_mode(record, settings)
+        outbounds = client_config(record, settings).get("outbounds") or []
+        proxy = next((item for item in outbounds if isinstance(item, dict) and item.get("tag") == "proxy"), None)
+        if proxy is None:
+            fail(f"Профиль {record['name']} без выхода proxy: пакет не собран", 1)
+        profiles[record["name"]] = proxy
+    domains = settings.get("domains", {}) if isinstance(settings.get("domains"), dict) else {}
+    return {"schema": 1, "kind": BUNDLE_KIND, "created": int(time.time()),
+            "from": sorted({domains.get(record["mode"], "") for record in records} - {""}), "profiles": profiles}
+
+
+def encode_bundle(document: dict) -> str:
+    """Блок для переноса через буфер обмена: сжатый JSON в base64, строки по 64 знака.
+
+    Короткие строки - не для красоты: терминал Linux в обычном режиме ввода
+    принимает строку не длиннее 4096 знаков, длинную вставку он бы обрезал.
+    """
+    # Порядок устройств - тот, в каком их назвал владелец: в нём же идёт итог bundle-import.
+    raw = json.dumps(document, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    packed = base64.b64encode(zlib.compress(raw, 9)).decode("ascii")
+    lines = [packed[index:index + BUNDLE_LINE] for index in range(0, len(packed), BUNDLE_LINE)]
+    return "\n".join([BUNDLE_BEGIN, *lines, BUNDLE_END]) + "\n"
+
+
+def decode_bundle(text: str) -> dict:
+    """Пакет из вставленного текста: всё до строки BEGIN и после END не учитывается."""
+    start = text.find(BUNDLE_BEGIN)
+    end = text.find(BUNDLE_END, start + 1) if start >= 0 else -1
+    if start < 0 or end < 0:
+        fail("Блок пакета не найден: скопируйте вывод vless-user bundle целиком, от строки BEGIN до строки END.", 2)
+    body = "".join(text[start + len(BUNDLE_BEGIN):end].split())
+    try:
+        packed = base64.b64decode(body, validate=True)
+        inflater = zlib.decompressobj()
+        raw = inflater.decompress(packed, BUNDLE_MAX_BYTES)
+        complete = inflater.eof and not inflater.unconsumed_tail
+        document = json.loads(raw.decode("utf-8")) if complete else None
+    except (binascii.Error, ValueError, zlib.error, UnicodeDecodeError):
+        document = None
+    if not isinstance(document, dict):
+        fail("Блок пакета повреждён при копировании (не хватает строк или изменены знаки). Скопируйте его "
+             "заново из терминала резервного каскада. Ничего не изменено.", 2)
+    profiles = document.get("profiles")
+    if document.get("kind") != BUNDLE_KIND or document.get("schema") != 1 or not isinstance(profiles, dict) \
+            or not profiles or len(profiles) > BATCH_MAX_NAMES:
+        fail("Это не пакет резервов vless-user bundle этой версии. Ничего не изменено.", 2)
+    for name, profile in profiles.items():
+        if not isinstance(name, str) or not NAME_RE.fullmatch(name) or not isinstance(profile, dict):
+            fail("Пакет резервов повреждён: неверное имя или профиль устройства. Ничего не изменено.", 2)
+    return document
+
+
+def drop_pending_input() -> None:
+    """Очистить ввод терминала: строки, вставленные после END, не уходят в оболочку.
+
+    Иначе лишняя строка, захваченная при копировании, после выхода команды
+    выполнилась бы как набранная.
+    """
+    try:
+        import termios
+
+        termios.tcflush(sys.stdin.fileno(), termios.TCIFLUSH)
+    except Exception:  # noqa: BLE001 - очистка ввода необязательна
+        pass
+
+
+def read_bundle_text() -> str:
+    """Пакет из stdin. Вставленный в терминал - до строки END, переданный программой - целиком."""
+    limit = 2 * BUNDLE_MAX_BYTES
+    if sys.stdin.isatty():
+        say("INFO", "Вставьте блок пакета целиком, от строки BEGIN до строки END.")
+        lines: list = []
+        size = 0
+        for line in sys.stdin:
+            lines.append(line)
+            size += len(line)
+            if BUNDLE_END in line or size > limit:
+                break
+        drop_pending_input()
+        return "".join(lines)[:limit + 1]
+    data = sys.stdin.buffer.read(limit + 1)
+    if len(data) > limit:
+        fail("Пакет резервов слишком большой. Ничего не изменено.", 2)
+    return data.decode("utf-8", "replace")
+
+
+def bundle_reserves(document: dict, settings: dict) -> dict:
+    """Резерв каждого устройства пакета, проверенный так же, как JSON в vless-user auto.
+
+    vless-user auto собирает профиль с резервом до того, как запомнить резерв.
+    Здесь так же: из каждого резерва собираются профили -AUTO и -RESERVE, и
+    только потом что-то сохраняется. Иначе резерв, который проходит проверку
+    полей, но из которого профиль не собирается, остался бы в состоянии FRONT.
+    """
+    available = settings.get("access_modes") or ["cdn"]
+    probe = {"name": "bundle-check", "id": str(uuid.UUID(int=0)), "mode": "cdn" if "cdn" in available else "direct"}
+    reserves = {}
+    for name, profile in document["profiles"].items():
+        if len(json.dumps(profile, ensure_ascii=False).encode("utf-8")) > AUTO_MAX_RESERVE_BYTES:
+            fail(f"Профиль устройства {name} в пакете слишком большой для клиентского JSON. Ничего не изменено.", 2)
+        try:
+            reserve = reserve_outbound({"outbounds": [profile]}, settings, reserve_tag(1))
+            json_payload([auto_config(probe, settings, [copy.deepcopy(reserve)]),
+                          reserve_config(probe, settings, copy.deepcopy(reserve), 1)])
+        except SystemExit:
+            say("FAIL", f"Резерв устройства {name} в пакете не принят. Ничего не изменено.")
+            raise
+        except Exception:  # noqa: BLE001 - любой сбой сборки - отказ до изменений
+            fail(f"Резерв устройства {name} в пакете повреждён: из него не собирается профиль. Ничего не "
+                 "изменено.", 2)
+        reserves[name] = reserve
+    return reserves
+
+
+def reserve_addresses(reserves: list | None) -> str:
+    return ", ".join(str(item.get("settings", {}).get("address") or "?") for item in reserves or []) or "-"
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(prog="vless-user")
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -2588,9 +2995,8 @@ def main() -> int:
     )
     route.add_argument("--json", action="store_true", help=argparse.SUPPRESS)
     route.add_argument("domains", nargs="+", metavar="ДОМЕН")
-    create = subparsers.add_parser("create")
-    create.add_argument("name")
-    create.add_argument("mode", nargs="?", choices=("direct", "cdn"))
+    create = subparsers.add_parser("create", help="новые пользователи: ИМЯ... [direct|cdn]")
+    create.add_argument("names", nargs="+", metavar="ИМЯ")
     direct_help = (
         "домены «напрямую с телефона»: all, none или группы через запятую "
         f"({', '.join(CLIENT_DIRECT_GROUPS)}); без ключа - выбор по умолчанию с ENTRY"
@@ -2618,7 +3024,7 @@ def main() -> int:
         "subscription",
         help="ссылка подписки: приложение само получает нынешний профиль устройства",
     )
-    subscription.add_argument("name")
+    subscription.add_argument("names", nargs="+", metavar="ИМЯ")
     subscription.add_argument("--new", action="store_true", help="заменить ссылку: прежняя перестаёт отвечать")
     subscription.add_argument("--off", action="store_true", help="отозвать ссылку")
     subscription.add_argument(
@@ -2640,8 +3046,22 @@ def main() -> int:
     receive.add_argument("--no-seal", action="store_true")
     receive.add_argument("--base64", action="store_true")
     delete = subparsers.add_parser("delete")
-    delete.add_argument("name")
+    delete.add_argument("names", nargs="+", metavar="ИМЯ")
     delete.add_argument("--yes", action="store_true")
+    bundle = subparsers.add_parser(
+        "bundle",
+        help="пакет резервов для подписок другого каскада: недостающие пользователи создаются, профиль "
+             "этого каскада для каждого - одним блоком текста",
+    )
+    bundle.add_argument("names", nargs="+", metavar="ИМЯ")
+    bundle_import = subparsers.add_parser(
+        "bundle-import",
+        help="принять пакет резервов из stdin: пользователи, резервы, ссылки подписки одной командой",
+    )
+    bundle_import.add_argument(
+        "--open", nargs="?", type=int, const=1, default=None, metavar="ЧАСЫ",
+        help="открыть ссылки для одного скачивания из интернета на столько часов (по умолчанию 1)",
+    )
     sync = subparsers.add_parser("sync")
     sync.add_argument("--no-restart", action="store_true")
     args = parser.parse_args()
@@ -2649,10 +3069,11 @@ def main() -> int:
     if os.geteuid() != 0:
         fail("Команда должна запускаться через управление KalimeraWG")
 
-    # Список с ENTRY читается из сети до замка (read_client_direct_input).
+    # Список с ENTRY читается из сети до замка (read_client_direct_input), пакет
+    # резервов - тоже: пока владелец вставляет блок, другие команды не ждут.
     received = read_client_direct_input(args.base64) if args.command == "client-direct-receive" else None
-    lock_path = Path("/run/kalimera-vless-user.lock")
-    with lock_path.open("w", encoding="utf-8") as lock:
+    pasted = read_bundle_text() if args.command == "bundle-import" else None
+    with LOCK_FILE.open("w", encoding="utf-8") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         state = load_json(USERS_FILE)
         settings = load_json(SETTINGS_FILE)
@@ -2703,15 +3124,24 @@ def main() -> int:
                 fail(f"Файлы подписок не собраны: {type(error).__name__}: {error.strerror or error}.")
             print(f"subscriptions\t{count}")
             return 0
-        if args.command in ("subscription", "direct"):
+        if args.command == "subscription":
+            names = list(args.names) if len(args.names) == 1 else batch_names(args.names)
+            missing = [name for name in names if name not in {item["name"] for item in users}]
+            if missing:
+                fail(("Пользователь " + missing[0] + " не найден") if len(names) == 1
+                     else "Не найдены: " + ", ".join(missing) + ". Ничего не изменено.", 2)
+            # --off и --close выполняются сами по себе; --new и --open сочетаются.
+            if (args.off or args.close) and (args.new or args.open is not None or (args.off and args.close)):
+                fail("vless-user subscription ИМЯ: --off и --close не сочетаются с другими ключами", 2)
+            records = [next(item for item in users if item["name"] == name) for name in names]
+            if len(records) == 1:
+                record = records[0]
+                return command_subscription(record, users, settings, args.new, args.off, args.open, args.close)
+            return command_subscriptions(records, users, settings, args.new, args.off, args.open, args.close)
+        if args.command == "direct":
             record = next((item for item in users if item["name"] == args.name), None)
             if record is None:
                 fail(f"Пользователь {args.name} не найден", 2)
-            if args.command == "subscription":
-                # --off и --close выполняются сами по себе; --new и --open сочетаются.
-                if (args.off or args.close) and (args.new or args.open is not None or (args.off and args.close)):
-                    fail("vless-user subscription ИМЯ: --off и --close не сочетаются с другими ключами", 2)
-                return command_subscription(record, users, settings, args.new, args.off, args.open, args.close)
             return command_direct(record, users, settings, args.action, args.values)
         if args.command == "auto":
             record = next((item for item in users if item["name"] == args.name), None)
@@ -2754,72 +3184,118 @@ def main() -> int:
             print("changed" if changed else "unchanged")
             return 0
 
-        if not NAME_RE.fullmatch(args.name):
-            fail("Имя: 1-32 символа, только латиница, цифры, _ и -", 2)
+        if args.command == "create":
+            names, mode = create_names_and_mode(args.names)
+            records = new_records(users, settings, names, mode)
+        elif args.command == "delete":
+            names = batch_names(args.names)
+            remaining = remaining_users(users, names)
+            if not args.yes:
+                fail("Для удаления повторите команду с --yes", 2)
+        elif args.command == "bundle":
+            names = batch_names(args.names)
+            known = {record["name"]: record for record in users}
+            for name in names:
+                if name in known:
+                    require_enabled_mode(known[name], settings)
+            records = new_records(users, settings, [name for name in names if name not in known], None) \
+                if any(name not in known for name in names) else []
+        else:
+            document = decode_bundle(pasted or "")
+            names = list(document["profiles"])
+            reserves = bundle_reserves(document, settings)
+            if args.open is not None and not 1 <= args.open <= SUBSCRIPTION_OPEN_MAX_HOURS:
+                fail(f"vless-user bundle-import --open ЧАСЫ: от 1 до {SUBSCRIPTION_OPEN_MAX_HOURS}", 2)
+            if args.open is not None and not (os.path.isfile(SUBSCRIPTION_GATE)
+                                              and os.access(SUBSCRIPTION_GATE, os.X_OK)):
+                fail("Одноразовое открытие ссылки на этом FRONT ещё не установлено (нет привратника): выполните "
+                     "на ENTRY kalimera-deploy --resume. Ничего не изменено.", 2)
+            known = {record["name"]: record for record in users}
+            for name in names:
+                if name in known:
+                    require_enabled_mode(known[name], settings)
+            records = new_records(users, settings, [name for name in names if name not in known], None) \
+                if any(name not in known for name in names) else []
 
         previous_state = USERS_FILE.read_bytes()
         previous_config = ACTIVE_CONFIG.read_bytes() if ACTIVE_CONFIG.is_file() else None
         # Откат нужен только после первого изменения. Раньше отказ в самой команде
         # (имя занято, пользователь не найден, нет --yes) тоже шёл в откат: Xray
         # перезапускался и обрывал сессии всех пользователей, хотя ничего не менялось.
+        # Сколько бы устройств ни было названо, Xray перезапускается один раз.
         touched = False
         try:
             if args.command == "create":
-                if any(record["name"] == args.name for record in users):
-                    fail(f"Пользователь {args.name} уже существует", 2)
-                available_modes = settings["access_modes"]
-                mode = args.mode or ("cdn" if "cdn" in available_modes else "direct")
-                if mode not in available_modes:
-                    fail(f"Режим {mode} не включён на FRONT", 2)
-                # Имя могло принадлежать пользователю, удаление которого оборвалось
-                # после перезапуска Xray: его ключ ссылки, свой список и резервы
-                # новому пользователю с тем же именем не достаются.
-                forget_export(args.name)
-                forget_device(args.name, users, settings)
-                record = {"name": args.name, "id": str(uuid.uuid4()), "mode": mode}
-                state["users"].append(record)
+                # Как и раньше, сбой выдачи профиля после создания откатывает его:
+                # пользователь без выданного профиля никому не нужен.
                 touched = True
-                save_state(state)
-                sync_config(validate_state(state, settings))
-                restart_xray()
-                persist_protected_state()
-                say(
-                    "OK",
-                    f"Пользователь {args.name} создан. JSON передан в stdout.")
-                print_export(record, settings)
+                users = add_users(state, users, settings, records)
+                if len(records) == 1:
+                    say("OK", f"Пользователь {records[0]['name']} создан. JSON передан в stdout.")
+                    print_export(records[0], settings)
+                else:
+                    created_report(records, settings)
                 return 0
-
-            # Сначала - есть ли такой пользователь. Раньше несуществующее имя при
-            # единственном пользователе давало "нельзя удалить последнего", а без
-            # --yes - просьбу повторить команду, которая всё равно закончилась бы
-            # сообщением "не найден".
-            remaining = [record for record in users if record["name"] != args.name]
-            if len(remaining) == len(users):
-                fail(f"Пользователь {args.name} не найден", 2)
-            if not remaining:
-                fail("Нельзя удалить последнего VLESS-пользователя", 2)
-            if not args.yes:
-                fail("Для удаления повторите команду с --yes", 2)
-            state["users"] = remaining
-            touched = True
-            save_state(state)
-            sync_config(validate_state(state, settings))
-            restart_xray()
-            persist_protected_state()
-            # Удаление состоялось: пользователя нет ни в реестре, ни в Xray.
-            # Уборка его файлов и отметок ниже откат уже не вызывает: раньше
-            # прерывание на этом шаге возвращало пользователя, а его ссылка
-            # подписки и свой список к тому времени были стёрты.
-            touched = False
-            for leftover in (f"{args.name}.json", f"{args.name}-auto.json"):
-                try:
-                    (EXPORT_DIR / leftover).unlink(missing_ok=True)
-                except OSError:
-                    pass
-            forget_export(args.name)
-            forget_device(args.name, remaining, settings)
-            tell("OK", f"Пользователь {args.name} удалён")
-            return 0
+            if args.command == "delete":
+                state["users"] = remaining
+                touched = True
+                commit_users(state, settings)
+                # Удаление состоялось: пользователей нет ни в реестре, ни в Xray.
+                # Уборка их файлов и отметок ниже откат уже не вызывает: раньше
+                # прерывание на этом шаге возвращало пользователя, а его ссылка
+                # подписки и свой список к тому времени были стёрты.
+                touched = False
+                forget_removed(names, remaining, settings)
+                if len(names) == 1:
+                    tell("OK", f"Пользователь {names[0]} удалён")
+                else:
+                    tell("OK", f"Удалено пользователей: {len(names)} ({', '.join(names)}); Xray перезапущен один раз")
+                return 0
+            if records:
+                touched = True
+                users = add_users(state, users, settings, records)
+                touched = False
+            created = {record["name"] for record in records}
+            if args.command == "bundle":
+                chosen = [next(item for item in users if item["name"] == name) for name in names]
+                block = encode_bundle(bundle_document(chosen, settings))
+                if created:
+                    say("OK", "Созданы пользователи: " + ", ".join(sorted(created)) + ".")
+                sys.stdout.write(block)
+                sys.stdout.flush()
+                words = {"direct": "напрямую", "cdn": "через CDN"}
+                listed = ", ".join(f"{record['name']} ({words.get(record['mode'], record['mode'])})"
+                                   for record in chosen)
+                say("INFO", f"Пакет резервов для устройств: {listed}. Скопируйте блок целиком, от "
+                            "строки BEGIN до строки END, и выполните на ENTRY основного каскада: vless-user "
+                            "bundle-import --open 24 - затем вставьте блок. В пакете - действующие профили этого "
+                            "каскада: передавайте его только между своими терминалами.")
+                return 0
+            # bundle-import: резервы и ссылки подписки всех устройств пакета.
+            stored = load_stored_reserves()
+            replaced = [name for name in names if stored.get(name) not in (None, [reserves[name]])]
+            for name in names:
+                stored[name] = [copy.deepcopy(reserves[name])]
+            save_stored_reserves(stored)
+            if created:
+                say("OK", "Созданы пользователи: " + ", ".join(sorted(created)) + ".")
+            if replaced:
+                say("INFO", "Прежние резервы заменены резервом из пакета: " + ", ".join(replaced) + ".")
+            issued = document.get("created")
+            age = (f"; пакет выдан {max(0, int(time.time()) - issued) // 60} мин назад"
+                   if isinstance(issued, int) and not isinstance(issued, bool) else "")
+            targets = sorted({reserve_addresses([reserves[name]]) for name in names})
+            say("INFO", "Резервный каскад в подписках этих устройств: " + ", ".join(targets) + age + ".")
+            chosen = [next(item for item in users if item["name"] == name) for name in names]
+            if subscription_domain(settings) is None:
+                refresh_subscriptions_quietly(users, settings)
+                say("WARN", "Резервы запомнены, но подписка на этом FRONT выключена: профили с резервом выдаёт "
+                            "vless-user auto ИМЯ -.")
+                return 0
+            for record in chosen:
+                require_enabled_mode(record, settings)
+            results = links_for(chosen, users, settings, load_tokens(), False, args.open)
+            return links_report(chosen, settings, stored, results, args.open, saved=True)
         except BaseException:
             if not touched:
                 raise
