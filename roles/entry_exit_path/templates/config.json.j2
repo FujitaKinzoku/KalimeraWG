@@ -62,6 +62,20 @@
   'fastest_retry_seconds': entry_exit_path_fastest_retry_seconds | default(1800) | int,
   'fastest_review_seconds': entry_exit_path_fastest_review_seconds | default(1800) | int
 } if (entry_exit_path_fastest | default(false) | bool) else {} %}
+{#
+  Скорость загрузки в выборе самого быстрого пути и начальный выбор: ключи есть
+  всегда, а действуют только в режиме - включённом и настройкой, и командой
+  exit-path prefer auto.
+#}
+{% set speed_extra = {
+  'fastest_speed': entry_exit_path_fastest_speed | default(true) | bool,
+  'fastest_speed_megabytes': entry_exit_path_fastest_speed_megabytes | default(10) | int,
+  'fastest_speed_warmup_megabytes': entry_exit_path_fastest_speed_warmup_megabytes | default(2) | int,
+  'fastest_speed_active_minutes': entry_exit_path_fastest_speed_active_minutes | default(30) | int,
+  'fastest_speed_better_ratio': entry_exit_path_fastest_speed_better_ratio | default(1.5) | float,
+  'fastest_speed_better_mbit': entry_exit_path_fastest_speed_better_mbit | default(15) | float,
+  'fastest_speed_enough_mbit': entry_exit_path_fastest_speed_enough_mbit | default(100) | float
+} %}
 {# Цепочка, которой ENTRY закрывает у себя прямой транспорт пути на запасном. #}
 {% set transport_extra = dict({'transport_chain': transit_tls_entry_chain | default('KALIMERA-TRANSIT')},
                               **retest_extra) if tls else {} %}
@@ -199,4 +213,4 @@
   'dns_both_exits': entry_dns_via_exit_both | default(true) | bool,
   'notify_command': ([awg_telegram_monitor_path | default('/usr/local/sbin/awg-telegram-monitor'), '--notify']
                      if (awg_telegram_monitor_enabled | default(false) | bool) else [])
-}, **dict(dict(dict(dict(dict(transport_extra, **loss_extra), **failure_extra), **cold_extra), **reverse_extra), **fastest_extra)) | to_nice_json(ensure_ascii=False) }}
+}, **dict(dict(dict(dict(dict(dict(transport_extra, **loss_extra), **failure_extra), **cold_extra), **reverse_extra), **fastest_extra), **speed_extra)) | to_nice_json(ensure_ascii=False) }}

@@ -471,6 +471,10 @@ class Config:
         self.last_file = self.mode_file.with_name("last")
         self.boot_file = self.mode_file.with_name("boot")
         self.fast = self._load_fastest(document)
+        # Скорость загрузки в выборе самого быстрого пути и начальный выбор (см.
+        # раздел "Скорость пути" ниже). Без ключа выключена.
+        self.speed_on = bool(document.get("fastest_speed", False))
+        self.speed = self._load_speed(document)
         if not self.targets or not (1 <= self.quorum <= len(self.targets)):
             raise ValueError("число ответивших адресов должно быть от 1 до числа адресов")
         if self.fail_threshold < 1 or self.failback_seconds < 0:
@@ -586,6 +590,34 @@ class Config:
             return dict(FASTEST_DEFAULTS)
         return values
 
+    def _load_speed(self, document: dict) -> dict:
+        """Пороги скорости пути; неверные значения заменяются прежними."""
+        values = dict(SPEED_DEFAULTS)
+        try:
+            for key, default in SPEED_DEFAULTS.items():
+                raw = document.get(f"fastest_speed_{key}", default)
+                if isinstance(raw, bool):
+                    raise ValueError
+                values[key] = float(raw) if isinstance(default, float) else int(raw)
+            # Адрес проверки по умолчанию отдаёт до 75 МБ за запрос.
+            if not (
+                1 <= values["megabytes"] <= 50
+                and 0 <= values["warmup_megabytes"] <= 10
+                and values["megabytes"] + values["warmup_megabytes"] <= 50
+                and 10 <= values["active_minutes"] <= 1440
+                and 1 < values["better_ratio"] <= 10
+                and values["better_mbit"] >= 0
+                and values["enough_mbit"] > 0
+            ):
+                raise ValueError
+        except (TypeError, ValueError):
+            self.problems.append(
+                "пороги скорости в выборе самого быстрого пути заданы неверно: действуют значения "
+                "по умолчанию"
+            )
+            return dict(SPEED_DEFAULTS)
+        return values
+
     def _load_reverse(self, document: object) -> dict | None:
         """Прочитать настройки обратной проверки; None, если включить её нельзя."""
         try:
@@ -646,6 +678,15 @@ def empty_state(names: tuple[str, ...] = (PRIMARY, STANDBY)) -> dict:
         "candidate_retry": {},
         "left": {},
         "next_review": 0,
+        # Скорость пути: идущий замер, номер последнего, когда мерить действующий
+        # путь, сколько его замеров подряд низкие; начальный выбор пути и был ли
+        # режим включён на прошлой проверке.
+        "speed_request": None,
+        "speed_seq": 0,
+        "speed_due": 0,
+        "speed_low": 0,
+        "initial": None,
+        "fastest_on": False,
         # Трафик стоит на резервном пути после учения или плановых работ, а не
         # из-за потерь.
         "drill_return": False,
@@ -736,6 +777,10 @@ def empty_state(names: tuple[str, ...] = (PRIMARY, STANDBY)) -> dict:
                 "latency_hours": [],
                 "sample": None,
                 "check_planned": False,
+                # Скорость загрузки: замеры [время, кбит/с, прошла ли загрузка] и по
+                # часам за сутки [час, замеров, сумма кбит/с] - только прошедшие.
+                "speed": [],
+                "speed_hours": [],
             }
             for name in names
         },
@@ -768,6 +813,7 @@ def read_state(cfg: Config) -> dict:
         "tick_at", "closed", "reverse_chain", "reverse_rules", "reverse_failed",
         "works", "works_until", "works_pending", "works_moved", "drill_to", "drill_from",
         "candidate", "candidate_retry", "left", "next_review",
+        "speed_request", "speed_seq", "speed_due", "speed_low", "initial", "fastest_on",
     ):
         if key in saved:
             state[key] = saved[key]
@@ -2810,6 +2856,9 @@ def warm_reason(cfg: Config, state: dict, mode: str, name: str, now: int, held: 
         return "трафик ждёт увода с сервера под работами"
     if int(mine["fail"]) > 0:
         return "действующий путь не отвечает"
+    # Начальный выбор самого быстрого пути: открыты все пути, которые не отказывают.
+    if cfg.fastest and isinstance(state.get("initial"), dict) and int(entry["fail"]) == 0:
+        return "начальный выбор пути"
     if not path_is_healthy(state, name):
         return ""
     # Самый быстрый путь: открыт только кандидат, который измеряется рядом с
@@ -3242,6 +3291,41 @@ CANDIDATE_CALM_SECONDS = 120
 # Через сколько секунд после конца срока забывается, сколько раз кандидат не подошёл.
 CANDIDATE_FORGET_SECONDS = 6 * 3600
 
+# Скорость пути (раздел "Скорость пути" ниже): ключ настроек - fastest_speed_ и имя.
+SPEED_DEFAULTS: dict[str, float | int] = {
+    "megabytes": 10,
+    "warmup_megabytes": 2,
+    "active_minutes": 30,
+    "better_ratio": 1.5,
+    "better_mbit": 15.0,
+    "enough_mbit": 100.0,
+}
+# Замер действующего пути ниже этой доли его обычной скорости - низкий; два
+# низких подряд - признак деградации. Повторный замер после низкого - через
+# столько секунд.
+SPEED_DROP_SHARE = 0.5
+SPEED_RECHECK_SECONDS = 120
+# Путь, лучший по задержке, не получает трафик, если загружает меньше этой доли
+# скорости действующего пути.
+SPEED_KEEP_SHARE = 2 / 3
+# История скорости: часы для обычной скорости, сколько замеров в часе нужно и
+# сколько записей хранить.
+SPEED_HOURS = 24
+SPEED_HOUR_MIN_SAMPLES = 2
+SPEED_KEPT = 200
+# Загрузка, остановившаяся раньше стольких байт, - заморозка соединения.
+SPEED_FREEZE_BYTES = 200_000
+# Счётчик интерфейса считает и заголовки IP и TCP: трафик клиентов - то, что
+# сверх загрузки с этим запасом.
+SPEED_HEADER_FACTOR = 1.04
+# Последний замер сравнения ради скорости - за столько секунд до его конца.
+SPEED_CONFIRM_LEAD_SECONDS = 150
+# Служба замера: временный модуль systemd, запущенный переключателем.
+SPEED_UNIT = "kalimera-exit-path-speed"
+# Начальный выбор: сколько все пути отвечают до замеров и самый долгий срок.
+INITIAL_SETTLE_SECONDS = 60
+INITIAL_MAX_SECONDS = 600
+
 
 def bucket_items(history: object, current: int, span: int) -> list[list[int]]:
     """Записи истории задержки [время, измерений, сумма мс] за последние span единиц."""
@@ -3355,17 +3439,27 @@ def degradation_signs(cfg: Config, state: dict, now: int) -> str:
     usual = usual_latency(entry, now, minutes)
     if recent is not None and usual is not None and latency_raised(cfg, usual, recent):
         return f"{PATH_SUBJECT[active]}: задержка за {minutes} мин {recent} мс, обычно {usual} мс"
-    return ""
+    return speed_sign(cfg, state, now)
 
 
 def fastest_first(cfg: Config, state: dict, names: list[str]) -> str:
-    """Самый быстрый из названных путей: прямой транспорт, затем меньшая задержка."""
+    """Самый быстрый из названных путей: прямой транспорт, затем большая скорость
+    по последнему прошедшему замеру (если скорость учитывается), затем меньшая
+    задержка."""
     if not names:
         return ""
+
+    def speed(name: str) -> int:
+        if not speed_enabled(cfg):
+            return 0
+        passed = [item[1] for item in speed_records(state["paths"][name]) if item[2]]
+        return passed[-1] if passed else 0
+
     return min(
         names,
         key=lambda name: (
             transport_rank(cfg, state, name),
+            -speed(name),
             int(state["paths"][name].get("rtt_ms") or 10**6),
             cfg.names.index(name),
         ),
@@ -3381,6 +3475,7 @@ def comparison_allowed(cfg: Config, state: dict, mode: str, held: bool) -> bool:
         and not cfg.works
         and not int(state.get("drill_until") or 0)
         and not state.get("drill_return")
+        and not isinstance(state.get("initial"), dict)
     )
 
 
@@ -3551,6 +3646,10 @@ def candidate_verdict(cfg: Config, state: dict, candidate: dict, least: int) -> 
     # Кандидат отвечал на каждой проверке и терял не больше порога чистого пути.
     if its[1] < its[0] or its[5] * 100 > cfg.loss_clean_percent * its[4]:
         return ""
+    mine_speeds, its_speeds = candidate_speeds(cfg, state, candidate)
+    # Загрузка через кандидата не прошла: путь неустойчив, какой бы ни была задержка.
+    if any(not ok for _kbit, ok in its_speeds):
+        return ""
     its_ms = round(its[3] / its[2])
     mine_ms = round(mine[3] / mine[2]) if mine[2] else None
     slack = int(cfg.fast["better_ms"])
@@ -3566,8 +3665,24 @@ def candidate_verdict(cfg: Config, state: dict, candidate: dict, least: int) -> 
             f"{cfg.label(name)} отвечает без потерь за {its_ms} мс, а {cfg.label(active)} "
             f"теряет {format_number(lost)}% проверок"
         )
-    if mine_ms is not None and latency_better(cfg, mine_ms, its_ms):
+    its_kbit = [kbit for kbit, _ok in its_speeds]
+    mine_kbit = [kbit for kbit, ok in mine_speeds if ok]
+    # Загрузка через действующий путь остановилась, а через кандидата прошла.
+    if its_kbit and any(not ok for _kbit, ok in mine_speeds) and not_slower:
+        return (
+            f"{cfg.label(name)} загружает {format_mbit(min(its_kbit))}, а загрузка через "
+            f"{cfg.label(active)} не прошла"
+        )
+    # Быстрее отвечает, но загружает заметно меньше: такой путь не быстрее.
+    slower = bool(its_kbit and mine_kbit and max(its_kbit) < SPEED_KEEP_SHARE * min(mine_kbit))
+    if mine_ms is not None and latency_better(cfg, mine_ms, its_ms) and not slower:
         return f"{cfg.label(name)} отвечает за {its_ms} мс, {cfg.label(active)} - за {mine_ms} мс"
+    # Каждый замер кандидата лучше любого замера действующего пути.
+    if its_kbit and mine_kbit and not_slower and speed_better(cfg, max(mine_kbit), min(its_kbit)):
+        return (
+            f"{cfg.label(name)} загружает {format_mbit(min(its_kbit))}, {cfg.label(active)} - "
+            f"{format_mbit(max(mine_kbit))}"
+        )
     return ""
 
 
@@ -3592,9 +3707,17 @@ def review_candidate(cfg: Config, state: dict, now: int) -> None:
     fast = cfg.fast
     name = str(candidate["name"])
     elapsed = now - int(candidate.get("since") or now)
+    # Загрузка через кандидата не прошла: он неустойчив и снова пробуется не скоро.
+    if any(not ok for _kbit, ok in candidate_speeds(cfg, state, candidate)[1]):
+        drop_candidate(cfg, state, now, True, "загрузка через путь не прошла")
+        return
     signs = degradation_signs(cfg, state, now)
     candidate["signs"] = signs
     candidate["ready"] = ""
+    # Замеры скорости рядом ещё идут: решение по ним, а не без них.
+    measuring = speed_enabled(cfg) and (
+        not int(candidate.get("speed_rounds") or 0) or isinstance(state.get("speed_request"), dict)
+    )
     # Признаки деградации: кандидату достаточно короткого измерения рядом.
     if signs and elapsed >= int(fast["confirm_seconds"]):
         verdict = candidate_verdict(cfg, state, candidate, least_samples(int(fast["confirm_seconds"])))
@@ -3616,6 +3739,8 @@ def review_candidate(cfg: Config, state: dict, now: int) -> None:
     if kind == "check":
         if elapsed < int(fast["check_seconds"]):
             return
+        if measuring and elapsed < int(fast["measure_seconds"]):
+            return
         verdict = candidate_verdict(cfg, state, candidate, least_samples(int(fast["check_seconds"])))
         if verdict and faster_allowed(cfg, state, name, now):
             # Сравнение продолжается с теми же измерениями и с начала плановой
@@ -3627,6 +3752,9 @@ def review_candidate(cfg: Config, state: dict, now: int) -> None:
             drop_candidate(cfg, state, now, False, "плановое сравнение закончено, путь не быстрее")
         return
     if elapsed < int(fast["measure_seconds"]):
+        return
+    # Последний замер скорости ещё идёт: сравнение ждёт его, но не дольше срока.
+    if measuring and elapsed < int(fast["measure_seconds"]) + SPEED_CONFIRM_LEAD_SECONDS:
         return
     verdict = candidate_verdict(cfg, state, candidate, least_samples(int(fast["measure_seconds"])))
     if verdict and faster_allowed(cfg, state, name, now):
@@ -3654,6 +3782,16 @@ def decide_fastest(state: dict, cfg: Config, now: int) -> tuple[str, str]:
         if target:
             return target, f"{PATH_SUBJECT[active]} не отвечает"
         return active, ""
+    # Начальный выбор закончен: трафик идёт по самому быстрому из устойчивых путей.
+    initial = state.get("initial")
+    ready = initial.get("ready") if isinstance(initial, dict) else None
+    if (
+        isinstance(ready, list)
+        and len(ready) == 2
+        and ready[0] in cfg.others(active)
+        and path_is_healthy(state, str(ready[0]))
+    ):
+        return str(ready[0]), str(ready[1])
     candidate = state.get("candidate")
     if (
         isinstance(candidate, dict)
@@ -3686,6 +3824,9 @@ def candidate_text(cfg: Config, state: dict, now: int) -> str:
             f"; задержка {round(its[3] / its[2])} мс против {round(mine[3] / mine[2])} мс, "
             f"совместных проверок {its[0]}"
         )
+    mine_speeds, its_speeds = candidate_speeds(cfg, state, candidate)
+    if mine_speeds and its_speeds:
+        head += f"; скорость {speeds_text(its_speeds)} против {speeds_text(mine_speeds)}"
     if candidate.get("ready"):
         head += "; переход при ближайшей проверке"
     return head
@@ -3702,10 +3843,559 @@ def fastest_lines(cfg: Config, state: dict, now: int) -> list[str]:
         f"переход - если другой путь за {format_age(int(fast['confirm_seconds']))} рядом лучше на "
         f"{format_number(fast['better_percent'])}% и {int(fast['better_ms'])} мс либо без потерь",
     ]
+    if speed_enabled(cfg):
+        lines.append(f"  {speed_rule_text(cfg)}")
+    lines.extend(f"  {line}" for line in initial_lines(cfg, state, now))
     text = candidate_text(cfg, state, now)
     if text:
         lines.append(f"  {text}")
     return lines
+
+
+# --- Скорость пути ---
+#
+# Задержка подключения говорит, как быстро путь отвечает, но не сколько через
+# него проходит. Вечером, когда сеть хостера перегружена, путь может отвечать
+# быстро и при этом загружать в разы медленнее. Поэтому в режиме самого быстрого
+# пути переключатель мерит и скорость загрузки - файл через туннель, EXIT и его
+# выход в интернет (WARP), с того же адреса, что exit-path speed (fastest_speed).
+#
+#   * замер - одна загрузка curl по одному соединению: сначала
+#     speed_warmup_megabytes на разгон TCP, затем speed_megabytes; скорость
+#     считается по второй части;
+#   * к загрузке прибавляется трафик клиентов через тот же интерфейс за то же
+#     время: иначе путь, занятый клиентами, казался бы медленнее пустого кандидата;
+#   * замер идёт отдельной службой (exit-path speed-run, временный модуль
+#     systemd): загрузка длится секунды, а проверки путей раз в 10 секунд ждать
+#     её не должны;
+#   * действующий путь мерится раз в speed_active_minutes. Два замера подряд
+#     ниже половины его обычной скорости (средняя за лучший час суток) или не
+#     прошедшая загрузка - признак деградации, как рост задержки;
+#   * в каждом сравнении кандидат и действующий путь мерятся рядом, по очереди:
+#     дважды в начале, а при переходе ради скорости ещё раз в конце;
+#   * устойчивость важнее скорости: кандидат, загрузка через который не прошла,
+#     трафик не получает; с пути с признаками деградации трафик уходит на
+#     устойчивый по прежним правилам, даже если тот медленнее;
+#   * переход ради скорости - если каждый замер кандидата не меньше чем в
+#     speed_better_ratio раз и на speed_better_mbit Мбит/с больше любого замера
+#     действующего пути, кандидат отвечает не медленнее, а действующий путь
+#     загружает меньше speed_enough_mbit: выше разницу клиенты не заметят, а
+#     переход рвёт им соединения;
+#   * путь, лучший по задержке, трафик не получает, если загружает меньше двух
+#     третей действующего.
+#
+# Начальный выбор: при включении режима и после перезагрузки ENTRY открываются
+# все пути, минуту отвечают и мерятся по очереди. Трафик сразу переходит на самый
+# быстрый из устойчивых; прежний путь остаётся, если он устойчив и медленнее
+# лучшего меньше чем на speed_better_mbit.
+
+
+def speed_enabled(cfg: Config) -> bool:
+    return cfg.fastest and cfg.speed_on
+
+
+def format_mbit(kbit: int | float) -> str:
+    return f"{format_number(kbit / 1000)} Мбит/с"
+
+
+def speeds_text(speeds: list[tuple[int, bool]]) -> str:
+    """Замеры одного пути одной строкой: «147,5 и 140,0 Мбит/с»."""
+    words = [format_number(kbit / 1000) if ok else "не прошла" for kbit, ok in speeds]
+    return " и ".join(words) + (" Мбит/с" if any(ok for _kbit, ok in speeds) else "")
+
+
+def speed_better(cfg: Config, mine: int, its: int) -> bool:
+    """Скорость its заметно больше mine, и разницу клиенты заметят (всё в кбит/с)."""
+    speed = cfg.speed
+    return (
+        its >= mine * speed["better_ratio"]
+        and its - mine >= speed["better_mbit"] * 1000
+        and mine < speed["enough_mbit"] * 1000
+    )
+
+
+def speed_records(entry: dict) -> list[list[int]]:
+    """Замеры скорости пути [время, кбит/с, прошла ли загрузка] по порядку."""
+    items = entry.get("speed")
+    if not isinstance(items, list):
+        return []
+    return [
+        item
+        for item in items
+        if isinstance(item, list)
+        and len(item) == 3
+        and all(isinstance(value, int) and not isinstance(value, bool) for value in item)
+    ]
+
+
+def speed_since(entry: dict, since: int) -> list[tuple[int, bool]]:
+    return [(item[1], bool(item[2])) for item in speed_records(entry) if item[0] >= since]
+
+
+def candidate_speeds(
+    cfg: Config, state: dict, candidate: dict
+) -> tuple[list[tuple[int, bool]], list[tuple[int, bool]]]:
+    """Замеры действующего пути и кандидата с начала сравнения."""
+    name = candidate.get("name")
+    if not speed_enabled(cfg) or name not in cfg.names:
+        return [], []
+    since = int(candidate.get("since") or 0)
+    return (
+        speed_since(state["paths"][state["active"]], since),
+        speed_since(state["paths"][str(name)], since),
+    )
+
+
+def usual_speed(entry: dict, now: int) -> int | None:
+    """Обычная скорость пути: средняя за лучший из прошедших часов последних суток."""
+    current = now // 3600
+    averages = [
+        round(total / count)
+        for hour, count, total in bucket_items(entry.get("speed_hours"), current, SPEED_HOURS)
+        if hour < current and count >= SPEED_HOUR_MIN_SAMPLES
+    ]
+    return max(averages) if averages else None
+
+
+def speed_low(entry: dict, kbit: int, ok: bool, now: int) -> bool:
+    """Замер действующего пути низкий: загрузка не прошла или вдвое ниже обычной."""
+    usual = usual_speed(entry, now)
+    return not ok or (usual is not None and kbit < usual * SPEED_DROP_SHARE)
+
+
+def record_speed(cfg: Config, state: dict, item: object, now: int) -> None:
+    """Записать замер службы в историю пути."""
+    if not isinstance(item, dict) or item.get("name") not in cfg.names:
+        return
+    try:
+        at = int(item["at"])
+        kbit = max(0, int(item["kbit"]))
+        ok = bool(item["ok"])
+    except (KeyError, TypeError, ValueError):
+        return
+    name = str(item["name"])
+    entry = state["paths"][name]
+    low = name == state["active"] and speed_low(entry, kbit, ok, at)
+    records = [record for record in speed_records(entry) if record[0] > now - SPEED_HOURS * 3600]
+    entry["speed"] = (records + [[at, kbit if ok else 0, int(ok)]])[-SPEED_KEPT:]
+    if ok:
+        hour = at // 3600
+        entry["speed_hours"] = add_to_bucket(
+            bucket_items(entry.get("speed_hours"), hour, SPEED_HOURS), hour, kbit
+        )
+    if name != state["active"]:
+        return
+    if low:
+        state["speed_low"] = int(state.get("speed_low") or 0) + 1
+        # Один низкий замер - ещё не признак: повтор вскоре.
+        if int(state["speed_low"]) < 2:
+            state["speed_due"] = at + SPEED_RECHECK_SECONDS
+            log(f"{cfg.label(name)}: замер скорости низкий, повтор через {SPEED_RECHECK_SECONDS} с")
+    else:
+        state["speed_low"] = 0
+
+
+def speed_sign(cfg: Config, state: dict, now: int) -> str:
+    """Признак деградации по скорости действующего пути; пусто, если его нет."""
+    if not speed_enabled(cfg) or int(state.get("speed_low") or 0) < 2:
+        return ""
+    active = state["active"]
+    entry = state["paths"][active]
+    records = speed_records(entry)
+    # Признак по свежим замерам: старые о нынешнем пути не говорят.
+    if not records or now - records[-1][0] > 2 * int(cfg.speed["active_minutes"]) * 60:
+        return ""
+    if not records[-1][2]:
+        return f"{PATH_SUBJECT[active]}: загрузка через путь не прошла"
+    usual = usual_speed(entry, now)
+    text = f"{PATH_SUBJECT[active]}: скорость {format_mbit(records[-1][1])}"
+    return f"{text}, обычно {format_mbit(usual)}" if usual is not None else text
+
+
+def speed_text(cfg: Config, entry: dict, now: int) -> str:
+    """Последний замер скорости пути и обычная скорость; пусто, если замеров нет."""
+    if not speed_enabled(cfg):
+        return ""
+    records = speed_records(entry)
+    if not records:
+        return ""
+    at, kbit, ok = records[-1]
+    if not ok:
+        return f"скорость: загрузка не прошла {format_age(now - at)} назад"
+    text = f"скорость: {format_mbit(kbit)}, {format_age(now - at)} назад"
+    usual = usual_speed(entry, now)
+    if usual is not None:
+        text += f"; обычно {format_mbit(usual)} (лучший час за сутки)"
+    return text
+
+
+def plain_number(value: float) -> str:
+    """Число без лишней дроби: 15, но 1,5."""
+    return str(int(value)) if float(value).is_integer() else format_number(value)
+
+
+def speed_rule_text(cfg: Config) -> str:
+    speed = cfg.speed
+    return (
+        f"по скорости: переход, если другой путь на каждом замере загружал в "
+        f"{plain_number(speed['better_ratio'])} раза больше и на "
+        f"{plain_number(speed['better_mbit'])} Мбит/с больше, пока действующий медленнее "
+        f"{plain_number(speed['enough_mbit'])} Мбит/с; действующий путь мерится раз в "
+        f"{int(speed['active_minutes'])} мин, замер "
+        f"{int(speed['warmup_megabytes'])}+{int(speed['megabytes'])} МБ"
+    )
+
+
+def speed_request_file(cfg: Config) -> Path:
+    return cfg.state_dir / "speed-request.json"
+
+
+def speed_results_file(cfg: Config) -> Path:
+    return cfg.state_dir / "speed-results.json"
+
+
+def launch_speed_run(cfg: Config, seconds: int) -> bool:
+    """Запустить службу замера отдельным модулем systemd; False, если не удалось."""
+    argv = [
+        "systemd-run", "--unit", SPEED_UNIT, "--collect", "--quiet", "--no-block",
+        "-p", f"RuntimeMaxSec={int(seconds)}",
+        "-p", "NoNewPrivileges=yes", "-p", "PrivateTmp=yes", "-p", "ProtectHome=yes",
+        "-p", "ProtectSystem=strict", "-p", "ReadWritePaths=/run",
+        sys.executable, str(Path(__file__).resolve()), "speed-run",
+    ]
+    return run_quiet(argv, timeout=20) == 0
+
+
+def start_speed(cfg: Config, state: dict, names: list[str], now: int, why: str) -> None:
+    """Запросить замеры скорости названных путей по порядку."""
+    seq = int(state.get("speed_seq") or 0) + 1
+    megabytes = int(cfg.speed["megabytes"])
+    warmup = int(cfg.speed["warmup_megabytes"])
+    limit = len(names) * (speed_limit_seconds(megabytes + warmup) + 15) + 60
+    request = {
+        "id": seq, "names": names, "megabytes": megabytes, "warmup": warmup,
+        "at": now, "limit": limit, "merged": 0, "why": why,
+    }
+    state["speed_seq"] = seq
+    try:
+        cfg.state_dir.mkdir(mode=0o755, parents=True, exist_ok=True)
+        atomic_write(speed_request_file(cfg), json.dumps(request, ensure_ascii=False) + "\n")
+        speed_results_file(cfg).unlink(missing_ok=True)
+    except OSError:
+        log("запрос замера скорости записать не удалось")
+        return
+    if not launch_speed_run(cfg, limit):
+        log("служба замера скорости не запустилась")
+        return
+    state["speed_request"] = request
+    log(f"замер скорости ({why}): " + ", ".join(cfg.label(name) for name in names))
+
+
+def read_speed_results(cfg: Config) -> dict | None:
+    try:
+        results = json.loads(speed_results_file(cfg).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return results if isinstance(results, dict) else None
+
+
+def merge_speed(cfg: Config, state: dict, now: int) -> None:
+    """Перенести в историю путей замеры, которые служба успела сделать."""
+    request = state.get("speed_request")
+    if not isinstance(request, dict):
+        return
+    results = read_speed_results(cfg)
+    mine = isinstance(results, dict) and results.get("id") == request.get("id")
+    items = results.get("items") if mine and isinstance(results.get("items"), list) else []
+    merged = int(request.get("merged") or 0)
+    for item in items[merged:]:
+        record_speed(cfg, state, item, now)
+    request["merged"] = max(merged, len(items))
+    done = bool(mine and results.get("done"))
+    if not done and now <= int(request.get("at") or 0) + int(request.get("limit") or 0):
+        return
+    if not done:
+        log("замер скорости не закончился в срок")
+    state["speed_request"] = None
+
+
+def plan_speed(cfg: Config, state: dict, mode: str, now: int, held: bool) -> None:
+    """Решить, что мерить: начальный выбор, кандидата рядом или действующий путь."""
+    if (
+        not speed_enabled(cfg)
+        or isinstance(state.get("speed_request"), dict)
+        or held
+        or mode != "auto"
+        or cfg.works
+        or int(state.get("drill_until") or 0)
+        or state.get("drill_return")
+    ):
+        return
+    active = state["active"]
+    if not path_is_healthy(state, active):
+        return
+    initial = state.get("initial")
+    if isinstance(initial, dict):
+        if initial.get("measured") or now - int(initial.get("since") or now) < INITIAL_SETTLE_SECONDS:
+            return
+        initial["measured"] = True
+        names = [
+            name
+            for name in (active, *cfg.others(active))
+            if not state["paths"][name].get("cold") and path_is_healthy(state, name)
+        ]
+        start_speed(cfg, state, names * 2, now, "начальный выбор пути")
+        return
+    candidate = state.get("candidate")
+    if isinstance(candidate, dict) and candidate.get("name") in cfg.others(active):
+        name = str(candidate["name"])
+        if state["paths"][name].get("cold") or not path_is_healthy(state, name):
+            return
+        rounds = int(candidate.get("speed_rounds") or 0)
+        elapsed = now - int(candidate.get("since") or now)
+        if not rounds:
+            candidate["speed_rounds"] = 1
+            start_speed(cfg, state, [active, name, active, name], now, "сравнение рядом")
+        elif (
+            rounds == 1
+            and candidate.get("kind") == "faster"
+            and elapsed >= int(cfg.fast["measure_seconds"]) - SPEED_CONFIRM_LEAD_SECONDS
+        ):
+            candidate["speed_rounds"] = 2
+            start_speed(cfg, state, [active, name], now, "подтверждение сравнения")
+        return
+    if now >= int(state.get("speed_due") or 0):
+        state["speed_due"] = now + int(cfg.speed["active_minutes"]) * 60
+        start_speed(cfg, state, [active], now, "плановый замер действующего пути")
+
+
+def interface_rx_bytes(interface: str) -> int | None:
+    try:
+        return int(Path("/sys/class/net", interface, "statistics", "rx_bytes").read_text())
+    except (OSError, ValueError):
+        return None
+
+
+def measure_transfer(cfg: Config, name: str, megabytes: int, warmup: int) -> dict:
+    """Одна загрузка через туннель пути: разгон и замер по одному соединению.
+
+    Возвращает полученные байты и время второй части, код ответа, трафик клиентов
+    за то же время, скорость в кбит/с и прошла ли загрузка целиком.
+    """
+    interface = cfg.interface(name)
+    sizes = ([warmup] if warmup else []) + [megabytes]
+    limit = speed_limit_seconds(megabytes + warmup)
+    argv = [
+        "curl", "-4", "-s", "--max-time", str(limit), "--interface", interface,
+        "-w", "%{size_download} %{time_total} %{http_code}\n",
+    ]
+    for size in sizes:
+        argv += ["-o", "/dev/null", cfg.speed_url.replace("{bytes}", str(size * 1_000_000))]
+    before = interface_rx_bytes(interface)
+    started = time.monotonic()
+    try:
+        output = subprocess.run(
+            argv, capture_output=True, text=True, timeout=limit + 15, check=False
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        output = ""
+    elapsed = time.monotonic() - started
+    after = interface_rx_bytes(interface)
+    parts: list[tuple[int, float, str]] = []
+    for line in output.splitlines():
+        words = line.split()
+        try:
+            parts.append((int(float(words[0])), float(words[1].replace(",", ".")), words[2]))
+        except (IndexError, ValueError):
+            continue
+    result = {"bytes": 0, "seconds": 0.0, "code": "", "extra": 0, "kbit": 0, "ok": False}
+    if len(parts) != len(sizes):
+        return result
+    size, seconds, code = parts[-1]
+    extra = 0
+    if before is not None and after is not None and after >= before and elapsed > 0 and seconds > 0:
+        downloaded = sum(part[0] for part in parts)
+        extra = int(max(0, after - before - downloaded * SPEED_HEADER_FACTOR) * min(1.0, seconds / elapsed))
+    ok = all(part[2] == "200" for part in parts) and size >= megabytes * 1_000_000 and seconds > 0
+    result.update(
+        bytes=size,
+        seconds=round(seconds, 3),
+        code=code,
+        extra=extra,
+        kbit=int((size + extra) * 8 / seconds / 1000) if ok else 0,
+        ok=ok,
+    )
+    return result
+
+
+def run_speed_request(cfg: Config, clock=time.time) -> int:
+    """Выполнить запрос замеров: служба speed-run."""
+    try:
+        request = json.loads(speed_request_file(cfg).read_text(encoding="utf-8"))
+        names = [str(name) for name in request["names"]]
+        megabytes, warmup = int(request["megabytes"]), int(request["warmup"])
+        if not names or any(name not in cfg.names for name in names):
+            raise ValueError
+    except (OSError, ValueError, KeyError, TypeError):
+        print("Запрос замера скорости не читается.", file=sys.stderr)
+        return 2
+    results: dict = {"id": request.get("id"), "done": False, "items": []}
+    atomic_write(speed_results_file(cfg), json.dumps(results) + "\n")
+    for name in names:
+        item = measure_transfer(cfg, name, megabytes, warmup)
+        item.update(name=name, at=int(clock()))
+        results["items"].append(item)
+        atomic_write(speed_results_file(cfg), json.dumps(results) + "\n")
+    results["done"] = True
+    atomic_write(speed_results_file(cfg), json.dumps(results) + "\n")
+    return 0
+
+
+def command_speed_run(cfg: Config, _args: argparse.Namespace) -> int:
+    # Замер не берёт блокировку переключателя: проверки путей идут как обычно.
+    with open(cfg.state_dir / "speed.lock", "w", encoding="utf-8") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return 0
+        return run_speed_request(cfg)
+
+
+def manage_initial(cfg: Config, state: dict, mode: str, now: int, held: bool) -> None:
+    """Начать начальный выбор пути: режим только что включён или ENTRY перезагружен."""
+    if not speed_enabled(cfg):
+        state["fastest_on"] = False
+        state["initial"] = None
+        return
+    if not state.get("fastest_on"):
+        state["fastest_on"] = True
+        state["initial"] = {"since": now, "samples": {}, "measured": False, "ready": None}
+        log("начальный выбор пути: все пути открываются и измеряются")
+    initial = state.get("initial")
+    if not isinstance(initial, dict):
+        return
+    # Путь закреплён или идут плановые работы: выбирать не из чего.
+    if mode != "auto" or cfg.works:
+        state["initial"] = None
+        return
+    # Deploy перезапускает туннели: начальный выбор начинается после него.
+    if held:
+        initial.update({"since": now, "samples": {}, "measured": False, "ready": None})
+
+
+def track_initial(cfg: Config, state: dict, now: int) -> None:
+    """Добавить к начальному выбору ответы путей на этой проверке."""
+    initial = state.get("initial")
+    if not isinstance(initial, dict):
+        return
+    counts = initial.get("samples")
+    if not isinstance(counts, dict):
+        counts = initial["samples"] = {}
+    for name in cfg.names:
+        item = state["paths"][name].get("sample")
+        if not (isinstance(item, list) and len(item) == 5 and item[0] == now):
+            continue
+        known = counts.get(name)
+        if not (isinstance(known, list) and len(known) == 6):
+            known = [0, 0, 0, 0, 0, 0]
+        counts[name] = [
+            known[0] + 1,
+            known[1] + int(item[1]),
+            known[2] + int(item[2] >= 0),
+            known[3] + max(int(item[2]), 0),
+            known[4] + int(item[3]),
+            known[5] + int(item[4]),
+        ]
+
+
+def initial_choice(cfg: Config, state: dict, initial: dict) -> tuple[str, str]:
+    """Путь начального выбора и причина; пусто - трафик остаётся на прежнем пути."""
+    since = int(initial.get("since") or 0)
+    counts = initial.get("samples") if isinstance(initial.get("samples"), dict) else {}
+    stable: list[str] = []
+    for name in cfg.names:
+        item = counts.get(name)
+        if not (path_is_healthy(state, name) and isinstance(item, list) and len(item) == 6):
+            continue
+        # Устойчивый путь отвечал на каждой проверке, без потерь сверх порога
+        # чистого пути, и загрузка через него прошла.
+        if item[0] < 3 or item[1] < item[0] or item[5] * 100 > cfg.loss_clean_percent * item[4]:
+            continue
+        if any(not ok for _kbit, ok in speed_since(state["paths"][name], since)):
+            continue
+        stable.append(name)
+    if not stable:
+        return "", ""
+    best_rank = min(transport_rank(cfg, state, name) for name in stable)
+    stable = [name for name in stable if transport_rank(cfg, state, name) == best_rank]
+
+    def latency(name: str) -> int:
+        item = counts[name]
+        return round(item[3] / item[2]) if item[2] else 10**6
+
+    def speed(name: str) -> int | None:
+        values = [kbit for kbit, _ok in speed_since(state["paths"][name], since)]
+        return min(values) if values else None
+
+    active = state["active"]
+    measured = [name for name in stable if speed(name) is not None]
+    if measured:
+        best = max(measured, key=lambda name: (speed(name), -latency(name)))
+        if best == active:
+            return "", ""
+        if active in measured:
+            if int(speed(best)) - int(speed(active)) < cfg.speed["better_mbit"] * 1000:
+                return "", ""
+            return best, (
+                f"начальный выбор пути: {cfg.label(best)} загружает {format_mbit(speed(best))}, "
+                f"{cfg.label(active)} - {format_mbit(speed(active))}"
+            )
+        return best, (
+            f"начальный выбор пути: {cfg.label(best)} загружает {format_mbit(speed(best))}, "
+            f"{cfg.label(active)} неустойчив"
+        )
+    best = min(stable, key=lambda name: (latency(name), cfg.names.index(name)))
+    if best == active:
+        return "", ""
+    if active in stable and not latency_better(cfg, latency(active), latency(best)):
+        return "", ""
+    return best, (
+        f"начальный выбор пути: {cfg.label(best)} отвечает за {latency(best)} мс"
+        + (f", {cfg.label(active)} - за {latency(active)} мс" if active in stable else "")
+    )
+
+
+def finish_initial(cfg: Config, state: dict, now: int) -> None:
+    """Закончить начальный выбор, когда пути измерены, или по сроку."""
+    initial = state.get("initial")
+    if not isinstance(initial, dict) or initial.get("ready"):
+        # Выбранный путь ждёт перевода трафика; не дождался - выбор закончен.
+        if isinstance(initial, dict) and now - int(initial.get("since") or now) > INITIAL_MAX_SECONDS + 120:
+            state["initial"] = None
+        return
+    elapsed = now - int(initial.get("since") or now)
+    if elapsed < INITIAL_SETTLE_SECONDS:
+        return
+    pending = not initial.get("measured") or isinstance(state.get("speed_request"), dict)
+    if pending and elapsed < INITIAL_MAX_SECONDS:
+        return
+    choice, reason = initial_choice(cfg, state, initial)
+    state["speed_due"] = now + int(cfg.speed["active_minutes"]) * 60
+    if choice:
+        initial["ready"] = [choice, reason]
+        return
+    state["initial"] = None
+    log(f"начальный выбор пути: трафик остаётся на {cfg.label(state['active'])}")
+
+
+def initial_lines(cfg: Config, state: dict, now: int) -> list[str]:
+    initial = state.get("initial")
+    if not isinstance(initial, dict):
+        return []
+    return [
+        f"начальный выбор пути: идёт {format_age(now - int(initial.get('since') or now))}; "
+        "все пути открыты, отвечают и мерятся по очереди"
+    ]
 
 
 
@@ -4029,6 +4719,12 @@ def apply_path(cfg: Config, state: dict, target: str, reason: str, now: int) -> 
         waits = state.get("candidate_retry")
         if isinstance(waits, dict):
             waits.pop(target, None)
+        # Начальный выбор закончен переходом; низкие замеры прежнего пути к новому
+        # не относятся, а сам он только что измерен.
+        state["initial"] = None
+        state["speed_low"] = 0
+        if speed_enabled(cfg):
+            state["speed_due"] = now + int(cfg.speed["active_minutes"]) * 60
     write_last(cfg, target)
     state["last_switch"] = {"at": now, "from": previous, "to": target, "reason": reason}
     write_state(cfg, state)
@@ -4081,10 +4777,12 @@ def tick(cfg: Config, now: int | None = None) -> dict:
     # выключен, и туннель нужно открыть.
     # Самый быстрый путь: кандидат на сравнение выбирается до проверки - его
     # туннель открывается в эту же проверку.
+    # Начальный выбор - раньше кандидата: пока он идёт, сравнений нет.
     if cfg.fastest:
+        manage_initial(cfg, state, mode, now, held)
         plan_candidate(cfg, state, mode, now, held)
     else:
-        state["candidate"] = None
+        state.update({"candidate": None, "initial": None, "fastest_on": False})
     if cfg.cold_standby or any(state["paths"][name].get("cold") for name in cfg.names):
         probed = probe_by_temperature(cfg, state, mode, now, held)
     else:
@@ -4096,9 +4794,14 @@ def tick(cfg: Config, now: int | None = None) -> dict:
         answered = finish_checks(cfg, state, now, probed)
         beat_paths(cfg, state, now)
     if cfg.fastest:
+        # Замеры скорости, сделанные службой с прошлой проверки, - до решений.
+        merge_speed(cfg, state, now)
         measure_candidate(cfg, state, now)
+        track_initial(cfg, state, now)
         review_candidate(cfg, state, now)
+        finish_initial(cfg, state, now)
         begin_comparisons(cfg, state, mode, now, held, answered)
+        plan_speed(cfg, state, mode, now, held)
     # Обратная проверка - до причины отказа: в запись о закончившемся отказе
     # попадают и запросы EXIT, пришедшие с прошлой проверки.
     manage_reverse(cfg, state, now)
@@ -4298,6 +5001,9 @@ def status_lines(cfg: Config, state: dict, mode: str, now: int) -> list[str]:
                 f"{cfg.label(name)} ({cfg.interface(name)}): холодный резерв, туннель закрыт"
             )
             lines.extend(f"  {line}" for line in cold_lines(cfg, state, name, now))
+            speed = speed_text(cfg, entry, now)
+            if speed:
+                lines.append(f"  {speed}")
             transport = transport_text(cfg, state, name, now)
             if transport:
                 lines.append(f"  {transport}")
@@ -4325,6 +5031,9 @@ def status_lines(cfg: Config, state: dict, mode: str, now: int) -> list[str]:
         latency = latency_text(cfg, entry, now)
         if latency:
             lines.append(f"  {latency}")
+        speed = speed_text(cfg, entry, now)
+        if speed:
+            lines.append(f"  {speed}")
         transport = transport_text(cfg, state, name, now)
         if transport:
             lines.append(f"  {transport}")
@@ -4444,6 +5153,10 @@ def status_screen(cfg: Config, state: dict, mode: str, now: int, ui: KalimeraUi)
         rows.append(("Режим", f"закреплён {cfg.label(mode)}; вернуть автоматику: exit-path auto", "WARN"))
     if cfg.fastest:
         rows.append(("Выбор пути", "самый быстрый и устойчивый (exit-path prefer auto)", ""))
+        if speed_enabled(cfg):
+            rows.append(("По скорости", speed_rule_text(cfg).partition(": ")[2], ""))
+        for line in initial_lines(cfg, state, now):
+            rows.append(("Начальный выбор", line.partition(": ")[2], ""))
         comparison = candidate_text(cfg, state, now)
         if comparison:
             rows.append(("Сравнение", comparison.partition(": ")[2], ""))
@@ -4497,6 +5210,9 @@ def status_screen(cfg: Config, state: dict, mode: str, now: int, ui: KalimeraUi)
                 latency = latency_text(cfg, entry, now)
                 if latency:
                     details.append("Средняя задержка: " + latency.partition(": ")[2])
+        speed = speed_text(cfg, entry, now)
+        if speed:
+            details.append(speed)
         transport = transport_text(cfg, state, name, now)
         if transport:
             details.append(transport)
@@ -4707,9 +5423,15 @@ def report_rows(cfg: Config, state: dict, mode: str, now: int) -> list[tuple[str
     # Самый быстрый путь: сведения о режиме и об идущем сравнении.
     if cfg.fastest:
         prefer = [("INFO", "выбор пути: самый быстрый и устойчивый (exit-path prefer auto)")]
+        prefer.extend(("INFO", line) for line in initial_lines(cfg, state, now))
         comparison = candidate_text(cfg, state, now)
         if comparison:
             prefer.append(("INFO", comparison))
+        # Последний замер скорости каждого пути: сведения, а не замечание.
+        for name in cfg.names:
+            speed = speed_text(cfg, state["paths"][name], now)
+            if speed:
+                prefer.append(("INFO", f"{cfg.label(name)}: {speed}"))
     if not all(stamp and now - stamp <= 120 for stamp in stamps):
         return prefer + [
             ("WARN", "переключатель путей EXIT не проверял туннели последние две минуты")
@@ -4996,6 +5718,14 @@ def prefer_fastest(cfg: Config, was_fastest: bool, named: str) -> int:
     state.update({"drill_until": 0, "drill_return": False, "drill_from": ""})
     write_state(cfg, state)
     state = tick(cfg)
+    if isinstance(state.get("initial"), dict):
+        print(
+            "Выбор пути: самый быстрый и устойчивый. Постоянного обычного пути больше нет. "
+            "Сейчас все пути открываются и мерятся по очереди: через несколько минут трафик "
+            "пойдёт по самому быстрому из устойчивых, дальше - по правилам сравнения. Ход: "
+            f"exit-path status. Вернуть постоянный путь: exit-path prefer {named or PRIMARY}"
+        )
+        return 0
     print(
         "Выбор пути: самый быстрый и устойчивый. Постоянного обычного пути больше нет: трафик "
         f"остаётся на {cfg.label(state['active'])} и перейдёт на другой путь, когда тот окажется "
@@ -5493,6 +6223,7 @@ def main(argv: list[str] | None = None, config_path: Path = CONFIG_PATH) -> int:
     )
     commands = parser.add_subparsers(dest="command")
     commands.add_parser("tick", help=argparse.SUPPRESS)
+    commands.add_parser("speed-run", help=argparse.SUPPRESS)
     status = commands.add_parser("status", help="показать состояние путей")
     status.add_argument("--json", action="store_true", help=argparse.SUPPRESS)
     status.add_argument("--report", action="store_true", help=argparse.SUPPRESS)
@@ -5580,6 +6311,10 @@ def main(argv: list[str] | None = None, config_path: Path = CONFIG_PATH) -> int:
         print("Команда меняет маршрутизацию и требует прав root.", file=sys.stderr)
         return 2
     cfg.state_dir.mkdir(mode=0o755, parents=True, exist_ok=True)
+    # Служба замера скорости: загрузки идут секунды, блокировку переключателя она
+    # не берёт (см. раздел "Скорость пути").
+    if args.command == "speed-run":
+        return command_speed_run(cfg, args)
     with open(cfg.state_dir / "lock", "w", encoding="utf-8") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | (fcntl.LOCK_NB if args.command == "tick" else 0))
