@@ -377,6 +377,64 @@ class ScreenTests(RoleTests):
         self.assertIn('PATHS = {"exit": "primary", "exit2": "standby", "exit3": "third"}', maintenance)
 
 
+class ResumeAfterEnableTests(ThirdInstallerCase):
+    """Шаги обычного --resume после подключения третьего EXIT.
+
+    На рабочем каскаде `--enable-third-exit` остановился на учётных записях: проверка
+    допускала в группе exit не больше двух серверов.
+    """
+
+    def test_all_three_exit_servers_share_the_exit_accounts(self) -> None:
+        self.enable()
+        self.enable_third()
+        with mock.patch("builtins.print"):
+            deploy.ensure_admin_account_material(self.production, self.vault_password, ROOT)
+        hosts = self.hosts()
+        self.assertEqual(list(hosts), ["exit-managed", deploy.STANDBY_EXIT_HOST, deploy.THIRD_EXIT_HOST])
+        for values in hosts.values():
+            self.assertEqual(values["security_admin_password_hash"], "{{ vault_exit_kalimera_password_hash }}")
+            self.assertEqual(values["security_root_password_hash"], "{{ vault_exit_root_password_hash }}")
+
+    def test_fourth_exit_server_is_still_refused(self) -> None:
+        self.enable()
+        self.enable_third()
+        document = deploy.load_yaml(self.hosts_path)
+        document["all"]["children"]["exit"]["hosts"]["exit-fourth"] = {"ansible_host": "198.51.100.44"}
+        deploy.yaml_write(self.hosts_path, document)
+        with mock.patch("builtins.print"), self.assertRaises(SystemExit):
+            deploy.ensure_admin_account_material(self.production, self.vault_password, ROOT)
+
+    def test_third_exit_is_managed_through_its_tunnel_too(self) -> None:
+        self.enable()
+        self.enable_third()
+        entry = self.entry()
+        entry["awg3_peer_tunnel_address"] = "10.77.0.1"
+        deploy.yaml_write(self.entry_path, entry)
+        addresses = deploy.exit_tunnel_addresses(self.production, deploy.load_yaml(self.hosts_path))
+        self.assertEqual(
+            addresses,
+            {
+                "exit-managed": entry["awg3_peer_tunnel_address"],
+                deploy.STANDBY_EXIT_HOST: entry["entry_standby_exit_peer_tunnel_address"],
+                deploy.THIRD_EXIT_HOST: entry["entry_third_exit_peer_tunnel_address"],
+            },
+        )
+
+    def test_bootstrap_password_of_the_third_exit_is_removed_with_the_others(self) -> None:
+        self.enable()
+        self.enable_third(user="ubuntu")
+        self.assertIn("vault_exit_third_become_password", read_vault(self.vault_path))
+        with mock.patch("builtins.print"):
+            deploy.remove_bootstrap_become_passwords(self.production, self.vault_password)
+        self.assertNotIn("vault_exit_third_become_password", read_vault(self.vault_path))
+
+    def test_new_primary_cannot_take_the_address_or_the_name_of_the_third(self) -> None:
+        source = (ROOT / "scripts" / "lib" / "interactive_deploy.py").read_text(encoding="utf-8")
+        replace = source[source.index("def replace_exit("):source.index("def ", source.index("def replace_exit(") + 4)]
+        self.assertIn('str(entry_vars.get("entry_third_exit_public_ipv4", "")),', replace)
+        self.assertIn("if name != PRIMARY_EXIT_HOST and isinstance(values, dict)", replace)
+
+
 SSSS_TOOLS = bool(shutil.which("ssss-split") and shutil.which("ssss-combine"))
 
 
