@@ -164,6 +164,10 @@
          ([entry_standby_exit_public_ipv4]
           if (awg_node_role | default('') == 'entry' and
               entry_standby_exit_enabled | default(false) | bool and
+              not (awg_mtu_standby_deferred | bool)) else []) +
+         ([entry_third_exit_public_ipv4]
+          if (awg_node_role | default('') == 'entry' and
+              entry_third_exit_enabled | default(false) | bool and
               not (awg_mtu_standby_deferred | bool)) else []) }}
     # reject, а не difference: порядок серверов остаётся прежним.
     awg_mtu_participants: >-

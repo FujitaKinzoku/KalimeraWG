@@ -15,9 +15,13 @@ readonly exit_port={{ cascade_check_exit_port | int }}
 readonly standby_present={{ 'true' if (cascade_check_standby_present | default(false) | bool) else 'false' }}
 readonly standby_host={{ cascade_check_standby_host | default('') | quote }}
 readonly standby_port={{ cascade_check_standby_port | default(22) | int }}
+readonly third_present={{ 'true' if (cascade_check_third_present | default(false) | bool) else 'false' }}
+readonly third_host={{ cascade_check_third_host | default('') | quote }}
+readonly third_port={{ cascade_check_third_port | default(22) | int }}
 # Адреса EXIT внутри туннеля: запасной путь за отчётом сервера. Пусто - пути нет.
 readonly exit_tunnel_host={{ cascade_check_exit_tunnel_host | default('') | trim | quote }}
 readonly standby_tunnel_host={{ cascade_check_standby_tunnel_host | default('') | trim | quote }}
+readonly third_tunnel_host={{ cascade_check_third_tunnel_host | default('') | trim | quote }}
 readonly exit_path_bin={{ entry_exit_path_command_path | default('/usr/local/sbin/exit-path') | quote }}
 readonly front_present={{ 'true' if (cascade_check_front_present | bool) else 'false' }}
 readonly front_host={{ cascade_check_front_host | quote }}
@@ -340,10 +344,13 @@ tcp_row() {
     fi
 }
 
-# Название раздела сервера в сводке: резервный EXIT хранится под именем EXIT2.
+# Название раздела сервера в сводке: резервный EXIT хранится под именем EXIT2,
+# третий - EXIT3.
 section_name() {
     if [[ "$1" == EXIT2 ]]; then
         printf 'EXIT резервный'
+    elif [[ "$1" == EXIT3 ]]; then
+        printf 'EXIT третий'
     else
         printf '%s' "$1"
     fi
@@ -352,7 +359,8 @@ section_name() {
 # Разделы серверов, которых в этом каскаде нет.
 section_absent() {
     [[ ( "$1" == FRONT && "$front_present" != true ) ||
-       ( "$1" == EXIT2 && "$standby_present" != true ) ]]
+       ( "$1" == EXIT2 && "$standby_present" != true ) ||
+       ( "$1" == EXIT3 && "$third_present" != true ) ]]
 }
 
 # Состояние путей до EXIT по данным переключателя: отвечает ли каждый туннель и
@@ -375,11 +383,17 @@ path_rows() {
         if [[ "$text" == 'предпочитаемый путь: '*'(exit-path prefer standby)' ]]; then
             preferred_exit=standby
         fi
+        if [[ "$text" == 'предпочитаемый путь: '*'(exit-path prefer third)' ]]; then
+            preferred_exit=third
+        fi
         if [[ "$text" == 'выбор пути: самый быстрый'* ]]; then
             fastest_path=true
         fi
         if [[ "$fastest_path" == true && "$text" == 'зарубежный трафик идёт через резервный EXIT'* ]]; then
             preferred_exit=standby
+        fi
+        if [[ "$fastest_path" == true && "$text" == 'зарубежный трафик идёт через третий EXIT'* ]]; then
+            preferred_exit=third
         fi
         if [[ "$level" != WARN ]]; then
             emit_row ENTRY OK "пути до EXIT: $text" '' ''
@@ -406,18 +420,24 @@ warp_row_of() {
 # оператором или ещё включается, а также если обычным уже назначен сервер, на
 # котором он работает. Вызывается после получения отчётов обоих EXIT.
 warp_prefer_row() {
-    local usual=EXIT other=EXIT2 usual_label='основной EXIT' other_label='резервный EXIT'
-    local other_place='резервном EXIT' target=standby
-    if [[ "$preferred_exit" == standby ]]; then
-        usual=EXIT2
-        other=EXIT
-        usual_label='резервный EXIT'
-        other_label='основной EXIT'
-        other_place='основном EXIT'
-        target=primary
-    fi
+    # Путь переключателя, раздел отчёта, название и место («на ... EXIT»).
+    local -A segment_of=([primary]=EXIT [standby]=EXIT2 [third]=EXIT3)
+    local -A label_of=([primary]='основной EXIT' [standby]='резервный EXIT' [third]='третий EXIT')
+    local -A place_of=([primary]='основном EXIT' [standby]='резервном EXIT' [third]='третьем EXIT')
+    local usual_path="$preferred_exit" target='' candidate
+    [[ -n "${segment_of[$usual_path]:-}" ]] || usual_path=primary
+    local usual="${segment_of[$usual_path]}" usual_label="${label_of[$usual_path]}"
     [[ "$(warp_row_of "$usual")" == $'WARN\tвыход в интернет: напрямую'* ]] || return 0
-    [[ "$(warp_row_of "$other")" == $'OK\tвыход в интернет: через WARP'* ]] || return 0
+    # Второй сервер с работающим WARP: из оставшихся по порядку путей.
+    for candidate in primary standby third; do
+        [[ "$candidate" != "$usual_path" ]] || continue
+        if [[ "$(warp_row_of "${segment_of[$candidate]}")" == $'OK\tвыход в интернет: через WARP'* ]]; then
+            target="$candidate"
+            break
+        fi
+    done
+    [[ -n "$target" ]] || return 0
+    local other_label="${label_of[$target]}" other_place="${place_of[$target]}"
     if [[ "$fastest_path" == true ]]; then
         emit_row ENTRY WARN "выход через WARP работает только на $other_place" \
             "трафик идёт через $usual_label как самый быстрый путь и выходит с его собственного адреса" \
@@ -433,6 +453,9 @@ link_rows() {
     tcp_row 'ENTRY → EXIT: SSH' "$exit_host" "$exit_port"
     if [[ "$standby_present" == true ]]; then
         tcp_row 'ENTRY → EXIT резервный: SSH' "$standby_host" "$standby_port"
+    fi
+    if [[ "$third_present" == true ]]; then
+        tcp_row 'ENTRY → EXIT третий: SSH' "$third_host" "$third_port"
     fi
     if [[ "$front_present" == true ]]; then
         tcp_row 'ENTRY → FRONT: SSH' "$front_host" "$front_port"
@@ -454,7 +477,7 @@ revision_rows() {
     reference="${value%% *}"
     [[ "$reference" =~ ^[0-9a-f]{12}$ ]] || return 0
     [[ "$value" == *'не завершено'* ]] && unfinished='ENTRY'
-    for segment in EXIT EXIT2 FRONT; do
+    for segment in EXIT EXIT2 EXIT3 FRONT; do
         section_absent "$segment" && continue
         value="$(revision_of "$segment")"
         if [[ -z "$value" ]]; then
@@ -720,7 +743,7 @@ build_summary() {
     local re_cert_date='(действует до|истекает|истёк) ([0-9]{4}-[0-9]{2}-[0-9]{2})'
     local re_cert_left='осталось ([0-9]+) дн'
 
-    for section in ENTRY EXIT EXIT2 FRONT LINK CDN DNS; do
+    for section in ENTRY EXIT EXIT2 EXIT3 FRONT LINK CDN DNS; do
         ok="${counts[$section:OK]:-0}"
         warn="${counts[$section:WARN]:-0}"
         fail="${counts[$section:FAIL]:-0}"
@@ -746,7 +769,7 @@ build_summary() {
     fi
 
     sum_head 'СЕРВЕРЫ'
-    for section in ENTRY EXIT EXIT2 FRONT; do
+    for section in ENTRY EXIT EXIT2 EXIT3 FRONT; do
         if section_absent "$section"; then
             continue
         fi
@@ -764,6 +787,7 @@ build_summary() {
             ENTRY) reach='локальный узел' ;;
             EXIT) reach="$(reach_text "$(rtt_of 'ENTRY → EXIT: SSH')")" ;;
             EXIT2) reach="$(reach_text "$(rtt_of 'ENTRY → EXIT резервный: SSH')")" ;;
+            EXIT3) reach="$(reach_text "$(rtt_of 'ENTRY → EXIT третий: SSH')")" ;;
             *) reach="$(reach_text "$(rtt_of 'ENTRY → FRONT: SSH')")" ;;
         esac
         sum_add "$(status_color "$worst")" "$(section_name "$section"): OK $ok · WARN $warn · FAIL $fail · $reach"
@@ -774,7 +798,7 @@ build_summary() {
     sum_head 'САМОВОССТАНОВЛЕНИЕ'
     while IFS= read -r line; do
         split_row "$line"
-        [[ "$seg" == ENTRY || "$seg" == EXIT || "$seg" == EXIT2 || "$seg" == FRONT ]] || continue
+        [[ "$seg" == ENTRY || "$seg" == EXIT || "$seg" == EXIT2 || "$seg" == EXIT3 || "$seg" == FRONT ]] || continue
         [[ "$label" == самовосстановление* ]] || continue
         if [[ "$label" == 'самовосстановление: '* ]]; then
             # Итог за период; значение при OK - перечень восстановленного, он уже
@@ -809,7 +833,7 @@ build_summary() {
         heal_text[$seg]="$text"
         heal_status[$seg]="$status"
     done <"$rows_file"
-    for section in ENTRY EXIT EXIT2 FRONT; do
+    for section in ENTRY EXIT EXIT2 EXIT3 FRONT; do
         if section_absent "$section"; then
             continue
         fi
@@ -859,7 +883,7 @@ build_summary() {
     sum_head 'СЕРТИФИКАТЫ'
     while IFS= read -r line; do
         split_row "$line"
-        [[ "$seg" == ENTRY || "$seg" == EXIT || "$seg" == EXIT2 || "$seg" == FRONT ]] || continue
+        [[ "$seg" == ENTRY || "$seg" == EXIT || "$seg" == EXIT2 || "$seg" == EXIT3 || "$seg" == FRONT ]] || continue
         [[ "$label" == 'сертификат '* || "$label" == 'срок сертификата '* ]] || continue
         cert_total=$((cert_total + 1))
         if [[ "$status" != OK ]]; then
@@ -919,7 +943,7 @@ build_summary() {
     sum_head 'ОБНОВЛЕНИЯ'
     while IFS= read -r line; do
         split_row "$line"
-        [[ "$seg" == ENTRY || "$seg" == EXIT || "$seg" == EXIT2 || "$seg" == FRONT ]] || continue
+        [[ "$seg" == ENTRY || "$seg" == EXIT || "$seg" == EXIT2 || "$seg" == EXIT3 || "$seg" == FRONT ]] || continue
         [[ "$label" == 'обновление компонента: '* ]] || continue
         text="${label#обновление компонента: }"
         [[ -z "${update_seen[$text]+set}" ]] || continue
@@ -996,20 +1020,22 @@ print_summary() {
 
 render() {
     local section seg status label value hint text line
-    local -a sections=(ENTRY DNS LINK CDN EXIT EXIT2 FRONT)
+    local -a sections=(ENTRY DNS LINK CDN EXIT EXIT2 EXIT3 FRONT)
     local -A titles=()
     titles[ENTRY]='ENTRY: локальные проверки'
     titles[DNS]='DNS: резолверы и маршруты'
     titles[LINK]='СВЯЗИ КАСКАДА: задержки и выход'
     titles[EXIT]='EXIT: удалённый отчёт'
     titles[EXIT2]='EXIT резервный: удалённый отчёт'
+    titles[EXIT3]='EXIT третий: удалённый отчёт'
     titles[FRONT]='FRONT: удалённый отчёт'
     titles[CDN]='CDN: проверка с ENTRY'
 
     report_header 'проверка каскада · cascade-check' ENTRY
     for section in "${sections[@]}"; do
         # Каскад без резервного EXIT выглядит как прежде: раздела нет вовсе.
-        if [[ "$section" == EXIT2 && "$standby_present" != true ]]; then
+        if [[ ( "$section" == EXIT2 && "$standby_present" != true ) ||
+              ( "$section" == EXIT3 && "$third_present" != true ) ]]; then
             continue
         fi
         section_title "${titles[$section]}"
@@ -1068,6 +1094,9 @@ main() {
     if [[ "$standby_present" == true ]]; then
         collect_remote EXIT2 "$standby_host" "$standby_port" "$standby_tunnel_host"
         warp_prefer_row
+    fi
+    if [[ "$third_present" == true ]]; then
+        collect_remote EXIT3 "$third_host" "$third_port" "$third_tunnel_host"
     fi
     if [[ "$front_present" == true ]]; then
         collect_remote FRONT "$front_host" "$front_port"

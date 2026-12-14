@@ -5,7 +5,9 @@
   направляется, когда его пакеты идут внутри TLS.
 #}
 {% set tls = transit_tls_enabled | default(false) | bool %}
-{% set local_ports = transit_tls_local_ports | default({'primary': 20443, 'standby': 20444}) %}
+{% set local_ports = transit_tls_local_ports | default({'primary': 20443, 'standby': 20444, 'third': 20445}) %}
+{# Третий EXIT (entry_third_exit_*): ещё один резерв, путь third. #}
+{% set third = entry_third_exit_enabled | default(false) | bool %}
 {% set client_unit = transit_tls_client_unit | default('kalimera-transit-tls@.service') %}
 {% set retest_hour = transit_tls_retest_hour_utc | default(1) %}
 {% set primary_extra = {'transports': [
@@ -22,6 +24,13 @@
    'endpoint': '127.0.0.1:' ~ local_ports.standby,
    'service': client_unit | replace('@.service', '@standby.service')}
 ]} if tls else {} %}
+{% set third_extra = {'transports': [
+  {'name': 'awg', 'label': 'прямой',
+   'endpoint': entry_third_exit_public_ipv4 ~ ':' ~ (entry_third_exit_endpoint | string).split(':')[-1]},
+  {'name': 'tls', 'label': 'внутри TLS',
+   'endpoint': '127.0.0.1:' ~ (local_ports.third | default(20445)),
+   'service': client_unit | replace('@.service', '@third.service')}
+]} if (tls and third) else {} %}
 {% set retest_extra = {'transport_retest_hour_utc': retest_hour | int}
    if (tls and retest_hour is not none and retest_hour | string | length > 0) else {} %}
 {# Уход с теряющего пути: ключи появляются, только когда правило включено. #}
@@ -86,6 +95,8 @@
    if ((diagnosis or reverse) and (security_interserver_peer_ipv4 | default('') | length > 0)) else {} %}
 {% set standby_address = {'server_address': entry_standby_exit_public_ipv4}
    if ((diagnosis or reverse) and (entry_standby_exit_public_ipv4 | default('') | length > 0)) else {} %}
+{% set third_address = {'server_address': entry_third_exit_public_ipv4}
+   if (third and (diagnosis or reverse) and (entry_third_exit_public_ipv4 | default('') | length > 0)) else {} %}
 {% set diagnosis_extra = {
   'liveness_port': security_liveness_port | default(4434) | int,
   'diagnosis_after_seconds': entry_exit_path_diagnosis_after_seconds | default(120) | int,
@@ -122,7 +133,10 @@
               and (security_interserver_peer_ipv4 | default('') | string | length > 0)
               and (entry_standby_exit_public_ipv4 | default('') | string | length > 0)
               and (entry_exit_endpoint | default('') | string | length > 0)
-              and (entry_standby_exit_endpoint | default('') | string | length > 0) %}
+              and (entry_standby_exit_endpoint | default('') | string | length > 0)
+              and (not third
+                   or ((entry_third_exit_public_ipv4 | default('') | string | length > 0)
+                       and (entry_third_exit_endpoint | default('') | string | length > 0))) %}
 {% set cold_beat = entry_exit_path_cold_heartbeat_seconds | default([180, 540]) %}
 {% set cold_check = entry_exit_path_cold_check_seconds | default([7200, 21600]) %}
 {% set kernel = not (awg3_transit_enabled | default(false) | bool) %}
@@ -134,6 +148,10 @@
   {'keepalive': entry_standby_exit_persistent_keepalive | default(25) | int} if kernel else {},
   **({'endpoint': entry_standby_exit_public_ipv4 ~ ':' ~ (entry_standby_exit_endpoint | string).split(':')[-1]}
      if cold else {})) %}
+{% set third_cold = dict(
+  {'keepalive': entry_third_exit_persistent_keepalive | default(25) | int} if kernel else {},
+  **({'endpoint': entry_third_exit_public_ipv4 ~ ':' ~ (entry_third_exit_endpoint | string).split(':')[-1]}
+     if (cold and third) else {})) %}
 {% set cold_extra = {
   'cold_standby': true,
   'cold_heartbeat_seconds': [cold_beat[0] | int, cold_beat[1] | int],
@@ -155,7 +173,15 @@
       'tunnel_address': (entry_standby_exit_tunnel_address | string).split('/')[0],
       'peer_tunnel_address': entry_standby_exit_peer_tunnel_address
     }, **dict(dict(standby_extra, **standby_address), **standby_cold))
-  ],
+  ] + ([
+    dict({
+      'name': 'third',
+      'label': 'третий EXIT',
+      'interface': entry_third_exit_interface | default('awg5'),
+      'tunnel_address': (entry_third_exit_tunnel_address | string).split('/')[0],
+      'peer_tunnel_address': entry_third_exit_peer_tunnel_address
+    }, **dict(dict(third_extra, **third_address), **third_cold))
+  ] if third else []),
   'probe_targets': entry_exit_path_probe_targets,
   'probe_quorum': entry_exit_path_probe_quorum | int,
   'probe_timeout_seconds': entry_exit_path_probe_timeout_seconds | int,

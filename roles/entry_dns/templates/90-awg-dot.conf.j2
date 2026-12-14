@@ -84,6 +84,11 @@ forward-zone:
     # туннеля на 200 секунд не оставило без ответа ни одного запроса. Без этой
     # строки пересылку между серверами переводит переключатель путей.
     forward-addr: {{ entry_standby_exit_peer_tunnel_address }}@53
+{% if (entry_third_exit_enabled | default(false) | bool)
+      and (entry_third_exit_peer_tunnel_address | default('') | string | length > 0) %}
+    # Резолвер третьего EXIT, в его туннеле.
+    forward-addr: {{ entry_third_exit_peer_tunnel_address }}@53
+{% endif %}
 {% endif %}
 {% else %}
     forward-tls-upstream: yes

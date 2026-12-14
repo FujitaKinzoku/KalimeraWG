@@ -407,7 +407,8 @@ def needs_password(argv: list, entry: bool = True) -> bool:
     if argv[:1] == ["cascade-maintenance"] and argv[1:2] in (["start"], ["finish"]):
         return True
     if argv[:2] == ["kalimera-deploy", "--resume"]:
-        return any(flag in ("--replace-front", "--enable-standby-exit", "--replace-exit") for flag in argv[2:])
+        return any(flag in ("--replace-front", "--enable-standby-exit", "--enable-third-exit", "--replace-exit")
+                   for flag in argv[2:])
     return False
 
 
@@ -497,6 +498,11 @@ class Session:
         return self.entry and self.flag("standby_exit")
 
     @property
+    def third(self) -> bool:
+        """Третий EXIT: только вместе с резервным."""
+        return self.standby and bool(self.config.get("third_exit_host"))
+
+    @property
     def proxy(self) -> bool:
         return self.entry and self.flag("proxy_configured")
 
@@ -516,6 +522,8 @@ class Session:
             return "FRONT"
         if where == "exit2":
             return "резервный EXIT"
+        if where == "exit3":
+            return "третий EXIT"
         return "основной EXIT" if self.standby else "EXIT"
 
     def exits(self) -> list:
@@ -525,6 +533,8 @@ class Session:
         found = [("exit", self.server_title("exit"))]
         if self.standby:
             found.append(("exit2", "резервный EXIT"))
+        if self.third:
+            found.append(("exit3", "третий EXIT"))
         return found
 
     def servers(self) -> list:
@@ -1618,6 +1628,7 @@ def redirect_options(session: Session, domain: str, answer: dict, devices: dict)
 FEATURES = (
     # флаг deploy, название, ключ состояния, что нужно, повторное включение меняет параметры
     ("standby-exit", "Резервный EXIT", "standby_exit", "", False),
+    ("third-exit", "Третий EXIT: ещё один резерв", "cascade_third_exit", "standby", False),
     ("cold-standby", "Холодный резерв: туннель запасного пути закрыт", "cold_standby", "standby", False),
     ("loss-switch", "Уход с пути, который теряет пакеты", "loss_switch", "standby", False),
     ("fastest-path", "Выбор самого быстрого и устойчивого пути", "fastest_path", "standby", False),
@@ -1707,15 +1718,16 @@ def build_tree(s: Session) -> Node:
     domains = Ask("domains", "Домены", "domains", hint="через пробел")
     domain = Ask("domain", "Домен", "domain")
     group_choice = Ask("groups", "Группы", "multi", options=[*DIRECT_GROUPS, ("all", "все группы")])
-    path_choice = Ask("path", "Путь", "choice", options=[("primary", "основной EXIT"), ("standby", "резервный EXIT")])
+    # Пути до EXIT этого каскада: третий - только когда он подключён.
+    path_options = [("primary", "основной EXIT"), ("standby", "резервный EXIT")] + (
+        [("third", "третий EXIT")] if s.third else [])
+    path_choice = Ask("path", "Путь", "choice", options=list(path_options))
     # Обычный путь - один из EXIT либо самый быстрый и устойчивый (exit-path prefer auto).
     prefer_choice = Ask("path", "Обычный путь", "choice", options=[
-        ("primary", "основной EXIT"), ("standby", "резервный EXIT"),
-        ("auto", "самый быстрый и устойчивый, без постоянного пути")])
+        *path_options, ("auto", "самый быстрый и устойчивый, без постоянного пути")])
     # Без имени пути программа берёт путь сама: проверка и учебный переход - тот, что в резерве.
     spare_path = Ask("path", "Путь", "choice", options=[
-        ("", "по выбору программы: путь, который сейчас в резерве"), ("primary", "основной EXIT"),
-        ("standby", "резервный EXIT")])
+        ("", "по выбору программы: путь, который сейчас в резерве"), *path_options])
     server_too = "Сделать то же в entry-domain для устройств AmneziaWG (--server)?"
     banks = Ask("banks", "Включить домены банков (--banks)?", "yes")
     heavy = Ask("heavy", "Включить видео, карты и облака (--heavy)?", "yes")
@@ -1978,15 +1990,15 @@ def build_tree(s: Session) -> Node:
                 note="трафик идёт и возвращается на него; или самый быстрый путь"),
             act("Вернуть автоматический выбор пути", "exit-path auto"),
             act("Скорость через пути", "exit-path speed {path} {mb:--mb}",
-                ask=(Ask("path", "Путь", "choice", options=[("", "оба пути"), ("primary", "основной EXIT"),
-                                                             ("standby", "резервный EXIT")]),
+                ask=(Ask("path", "Путь", "choice", options=[("", "все пути" if s.third else "оба пути"),
+                                                             *path_options]),
                      Ask("mb", "Размер загрузки, МБ", "number", default=10, low=1, high=50))),
             act("Учебный переход на запасной транспорт", "exit-path transport-drill {path} {minutes:--minutes}",
                 ask=(spare_path, Ask("minutes", "На сколько минут", "number", default=5, low=3, high=240,
                                      hint="не меньше 3")),
                 show=fallback),
             act("Проверить прямой транспорт пути, идущего запасным", "exit-path retest", show=fallback),
-            note="основной и резервный EXIT",
+            note="основной, резервный и третий EXIT" if s.third else "основной и резервный EXIT",
         ) if standby else None,
         section(
             "Выход EXIT через Cloudflare WARP",
@@ -2196,7 +2208,9 @@ def build_tree(s: Session) -> Node:
 CASCADE_SECONDS = 60
 CASCADE_REQUEST_SECONDS = 30
 CASCADE_TITLE = "Серверы каскада"
-CASCADE_PLACES = {"entry": "local", "front": "front", "exit": "exit", "exit2": "exit2"}
+CASCADE_PLACES = {"entry": "local", "front": "front", "exit": "exit", "exit2": "exit2", "exit3": "exit3"}
+# Путь переключателя для каждого EXIT карты.
+CASCADE_PATHS = {"exit": "primary", "exit2": "standby", "exit3": "third"}
 
 
 def cascade_valid(document: object) -> bool:
@@ -2341,9 +2355,12 @@ def server_node(s: Session, document: dict, node: dict) -> Node | None:
     warp = s.flag("exit_warp")
     # Уводить трафик можно только на путь, который отвечает: закрепление на
     # молчащем EXIT остановило бы зарубежный трафик, а автоматика его не вернула бы.
-    other = next((item for item in document["nodes"] if item["id"] == ("exit" if identity == "exit2" else "exit2")), None)
+    # Другой EXIT, на который можно увести трафик: первый отвечающий из остальных.
+    others = [item for item in document["nodes"] if item["id"] in CASCADE_PATHS and item["id"] != identity]
+    other = next((item for item in others if item["traffic"].get("level") not in ("WARN", "FAIL")),
+                 others[0] if others else None)
     other_ready = other is not None and other["traffic"].get("level") not in ("WARN", "FAIL")
-    pinned = document["path"].get("mode") in ("primary", "standby")
+    pinned = document["path"].get("mode") in CASCADE_PATHS.values()
     # Плановые работы: что произойдёт с трафиком, меню говорит до начала.
     works = document.get("maintenance") if isinstance(document.get("maintenance"), dict) else None
     working = bool(works) and works.get("node") == identity
@@ -2374,7 +2391,7 @@ def server_node(s: Session, document: dict, node: dict) -> Node | None:
         act("Выход через WARP: состояние", "exit-warp status", at=place, show=is_exit and warp),
         act("Пользователи VLESS", "vless-user list", at=place, show=identity == "front"),
         act("Закрепить трафик на другом EXIT без срока",
-            "exit-path use " + ("primary" if identity == "exit2" else "standby"),
+            "exit-path use " + CASCADE_PATHS.get((other or {}).get("id", ""), "primary"),
             show=s.entry and s.standby and is_exit and other_ready,
             confirm="Зарубежный трафик перейдёт на другой EXIT и останется на нём, пока вы не вернёте автоматический "
                     "выбор: автопереключение выключается. Открытые соединения разорвутся, внешний адрес сменится. "

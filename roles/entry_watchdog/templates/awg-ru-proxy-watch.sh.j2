@@ -19,6 +19,9 @@ readonly EXIT_IF={{ entry_exit_interface | quote }}
 {% if entry_standby_exit_enabled | default(false) | bool %}
 readonly STANDBY_EXIT_IF={{ entry_standby_exit_interface | default('awg4') | quote }}
 {% endif %}
+{% if entry_third_exit_enabled | default(false) | bool %}
+readonly THIRD_EXIT_IF={{ entry_third_exit_interface | default('awg5') | quote }}
+{% endif %}
 readonly EXIT_MARK={{ entry_exit_mark | quote }}
 readonly EXIT_TABLE={{ entry_exit_table }}
 readonly EXIT_PRIORITY={{ entry_exit_rule_priority }}
@@ -161,7 +164,11 @@ if [[ "$probe_ok" == true ]]; then
         # С резервным EXIT маршрут таблицы EXIT ведёт в туннель, который выбрал
         # переключатель путей. Исправным считается любой из двух: иначе сторож
         # заново применял бы маршрутизацию каждые десять секунд работы на резерве.
+{% if entry_third_exit_enabled | default(false) | bool %}
+        grep -Eq "^default .*dev (${EXIT_IF}|${STANDBY_EXIT_IF}|${THIRD_EXIT_IF})( |$)" <<<"$exit_routes" || routing_ok=false
+{% else %}
         grep -Eq "^default .*dev (${EXIT_IF}|${STANDBY_EXIT_IF})( |$)" <<<"$exit_routes" || routing_ok=false
+{% endif %}
 {% else %}
         grep -Eq "^default .*dev ${EXIT_IF}( |$)" <<<"$exit_routes" || routing_ok=false
 {% endif %}

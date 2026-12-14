@@ -681,7 +681,7 @@ active_exit_if() {
             candidate={{ entry_standby_exit_interface | default('awg4') | quote }}
         fi
     fi
-    if [[ "$candidate" == {{ entry_standby_exit_interface | default('awg4') | quote }} ]] &&
+    if [[ "$candidate" == {{ entry_standby_exit_interface | default('awg4') | quote }}{% if entry_third_exit_enabled | default(false) | bool %} || "$candidate" == {{ entry_third_exit_interface | default('awg5') | quote }}{% endif %} ]] &&
             ip link show "$candidate" >/dev/null 2>&1; then
         printf '%s' "$candidate"
     else
@@ -1093,6 +1093,13 @@ check 'интерфейс AWG до резервного EXIT' ip link show {{ en
 check 'состояние AWG до резервного EXIT доступно' awg show {{ entry_standby_exit_interface | default('awg4') | quote }}
 check 'MTU интерфейса резервного EXIT применён' interface_mtu_is {{ entry_standby_exit_interface | default('awg4') | quote }} {{ awg3_shared_effective_mtu | default(entry_awg1_mtu, true) | int }}
 check 'полный профиль AWG 3+ до резервного EXIT применён' awg3_transit_profile_is_complete {{ entry_standby_exit_interface | default('awg4') | quote }}
+{% if entry_third_exit_enabled | default(false) | bool %}
+check 'служба AWG до третьего EXIT' systemctl is-active --quiet awg-quick@{{ entry_third_exit_interface | default('awg5') }}.service
+check 'интерфейс AWG до третьего EXIT' ip link show {{ entry_third_exit_interface | default('awg5') | quote }}
+check 'состояние AWG до третьего EXIT доступно' awg show {{ entry_third_exit_interface | default('awg5') | quote }}
+check 'MTU интерфейса третьего EXIT применён' interface_mtu_is {{ entry_third_exit_interface | default('awg5') | quote }} {{ awg3_shared_effective_mtu | default(entry_awg1_mtu, true) | int }}
+check 'полный профиль AWG 3+ до третьего EXIT применён' awg3_transit_profile_is_complete {{ entry_third_exit_interface | default('awg5') | quote }}
+{% endif %}
 check 'таймер переключателя путей EXIT' systemctl is-active --quiet {{ entry_exit_path_timer_name | default('kalimera-exit-path.timer') | quote }}
 {% endif %}
 check 'согласование локальных VPN-пиров' systemctl is-active --quiet awg-local-peer-apply.service

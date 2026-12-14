@@ -400,6 +400,9 @@ sensitive_modes_ok() {
 {{ transit_tls_server_config_path | default('/etc/sing-box/transit-server.json') }}
 {{ transit_tls_config_dir | default('/etc/sing-box') }}/transit-primary.json
 {{ transit_tls_config_dir | default('/etc/sing-box') }}/transit-standby.json
+{% if entry_third_exit_enabled | default(false) | bool %}
+{{ transit_tls_config_dir | default('/etc/sing-box') }}/transit-third.json
+{% endif %}
 {% endif %}
 {% if awg_node_role == 'entry' %}
 {{ entry_soax_auto_key_path | default((entry_soax_auto_secret_dir | default('/etc/kalimera-soax')) ~ '/api-key') }}
@@ -564,7 +567,7 @@ unexpected_public_listeners() {
 {% if front_backend_enabled | default(false) | bool %}
     known_tcp="$known_tcp {{ reality_fallback_port | default(8444) | int }}"
 {% endif %}
-    local known_udp='{{ entry_awg0_listen_port | int }} {{ entry_mobile_client_listen_port | default(8443) | int }} {{ entry_legacy_client_listen_port | default(39744) | int }} {{ awg3_transit_listen_port | default(39745) | int }}{% if entry_standby_exit_enabled | default(false) | bool %} {{ entry_standby_exit_listen_port | default(0) | int }}{% endif %}'
+    local known_udp='{{ entry_awg0_listen_port | int }} {{ entry_mobile_client_listen_port | default(8443) | int }} {{ entry_legacy_client_listen_port | default(39744) | int }} {{ awg3_transit_listen_port | default(39745) | int }}{% if entry_standby_exit_enabled | default(false) | bool %} {{ entry_standby_exit_listen_port | default(0) | int }}{% endif %}{% if entry_third_exit_enabled | default(false) | bool %} {{ entry_third_exit_listen_port | default(0) | int }}{% endif %}'
 {% elif awg_node_role == 'front' %}
     known_tcp="$known_tcp 80 443"
     local known_udp=''
@@ -620,7 +623,7 @@ unexpected_public_listeners() {
     # управляемых служб sing-box (по MainPID) в диапазоне временных портов
     # ядра; постоянный порт или чужой процесс по-прежнему дают предупреждение.
     local unit pid outbound_pids='' port_low=32768 port_high=60999
-    for unit in {{ sing_box_service_name | default('sing-box.service') | quote }} {{ front_backend_service_name | default('kalimera-front-backend.service') | quote }}{% if transit_tls_enabled | default(false) | bool %} {{ (transit_tls_client_unit | default('kalimera-transit-tls@.service')) | replace('@.service', '@primary.service') | quote }} {{ (transit_tls_client_unit | default('kalimera-transit-tls@.service')) | replace('@.service', '@standby.service') | quote }}{% endif %}; do
+    for unit in {{ sing_box_service_name | default('sing-box.service') | quote }} {{ front_backend_service_name | default('kalimera-front-backend.service') | quote }}{% if transit_tls_enabled | default(false) | bool %} {{ (transit_tls_client_unit | default('kalimera-transit-tls@.service')) | replace('@.service', '@primary.service') | quote }} {{ (transit_tls_client_unit | default('kalimera-transit-tls@.service')) | replace('@.service', '@standby.service') | quote }}{% if entry_third_exit_enabled | default(false) | bool %} {{ (transit_tls_client_unit | default('kalimera-transit-tls@.service')) | replace('@.service', '@third.service') | quote }}{% endif %}{% endif %}; do
         pid="$(systemctl show -p MainPID --value "$unit" 2>/dev/null || true)"
         [[ ! "$pid" =~ ^[1-9][0-9]*$ ]] || outbound_pids="$outbound_pids $pid"
     done

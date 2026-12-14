@@ -121,6 +121,8 @@ classify() {
             fi ;;
         'служба AWG до резервного EXIT'|'интерфейс AWG до резервного EXIT'|'состояние AWG до резервного EXIT доступно')
             plan_action=transit_standby ;;
+        'служба AWG до третьего EXIT'|'интерфейс AWG до третьего EXIT'|'состояние AWG до третьего EXIT доступно')
+            plan_action=transit_third ;;
         'таймер переключателя путей EXIT')
             plan_action=timer_exit_path ;;
         'таймер сторожа транспорта')
@@ -264,7 +266,8 @@ classify_unit() {
     esac
 }
 
-# Идёт ли зарубежный трафик через резервный EXIT. Путь выбирает переключатель
+# Идёт ли зарубежный трафик через резервный EXIT - или через третий, если он
+# подключён: в обоих случаях не через основной. Путь выбирает переключатель
 # путей (exit-path); без резервного EXIT ответ всегда отрицательный.
 exit_path_uses_standby() {
 {% if awg_node_role | default('') == 'entry' and (entry_standby_exit_enabled | default(false) | bool) %}
@@ -283,7 +286,7 @@ exit_path_uses_standby() {
             active={{ entry_standby_exit_interface | default('awg4') | quote }}
         fi
     fi
-    [[ "$active" == {{ entry_standby_exit_interface | default('awg4') | quote }} ]]
+    [[ "$active" == {{ entry_standby_exit_interface | default('awg4') | quote }}{% if entry_third_exit_enabled | default(false) | bool %} || "$active" == {{ entry_third_exit_interface | default('awg5') | quote }}{% endif %} ]]
 {% else %}
     return 1
 {% endif %}
@@ -293,7 +296,7 @@ exit_path_uses_standby() {
 readonly -a action_order=(
     disk_cleanup time_sync
     secrets_unlock kernel_module sysctl ufw_enable ufw_logging_off ssh fail2ban
-    awg_client awg_legacy awg_mobile transit transit_standby local_peers ru_zone sing_box routing
+    awg_client awg_legacy awg_mobile transit transit_standby transit_third local_peers ru_zone sing_box routing
     mobile_firewall_apply mobile_firewall_remove client_port_sync unbound unbound_infra ru_dns_sync
     domain_sync dnsmasq
     front_backend xray vless_sync front_site nginx certbot
@@ -317,6 +320,7 @@ action_title() {
         awg_mobile) echo 'перезапуск интерфейса mobile/AWG3+' ;;
         transit) echo 'перезапуск межсерверного интерфейса AWG' ;;
         transit_standby) echo 'перезапуск интерфейса AWG до резервного EXIT' ;;
+        transit_third) echo 'перезапуск интерфейса AWG до третьего EXIT' ;;
         local_peers) echo 'повторное применение локальных VPN-пиров' ;;
         ru_zone) echo 'загрузка набора российских сетей' ;;
         sing_box) echo 'перезапуск sing-box' ;;
@@ -459,6 +463,9 @@ run_action() {
 {% endif %}
 {% if entry_standby_exit_enabled | default(false) | bool %}
         transit_standby) restart_unit awg-quick@{{ entry_standby_exit_interface | default('awg4') }}.service ;;
+{% if entry_third_exit_enabled | default(false) | bool %}
+        transit_third) restart_unit awg-quick@{{ entry_third_exit_interface | default('awg5') }}.service ;;
+{% endif %}
         timer_exit_path) systemctl enable --now {{ entry_exit_path_timer_name | default('kalimera-exit-path.timer') | quote }} ;;
 {% endif %}
 {% endif %}

@@ -73,10 +73,13 @@ CONFIG = {
     "default_doh_tls": {{ entry_dns_doh_tls_name | default('common.dot.dns.yandex.net') | to_json }},
     "default_doh_path": {{ entry_dns_doh_path | default('/dns-query') | to_json }},
     "release": {{ terminal_summary_release | default('') | trim | to_json }},
-    "exit_position": {{ ('standby' if ((awg_node_role | default('')) == 'exit' and (groups | default({})).get('exit', []) | length > 1 and inventory_hostname | default('') != (groups | default({})).get('exit', [''])[0]) else 'primary') | to_json }},
+    "exit_position": {{ (('third' if (exit_path_name | default('')) == 'third' else 'standby') if ((awg_node_role | default('')) == 'exit' and (groups | default({})).get('exit', []) | length > 1 and inventory_hostname | default('') != (groups | default({})).get('exit', [''])[0]) else 'primary') | to_json }},
     "standby_exit_host": {{ terminal_summary_standby_exit_host | default('') | to_json }},
     "standby_exit_interface": {{ terminal_summary_standby_exit_interface | default('awg4') | to_json }},
     "standby_exit_ssh_port": {{ terminal_summary_standby_exit_ssh_port | default(22) | int | to_json }},
+    "third_exit_host": {{ terminal_summary_third_exit_host | default('') | to_json }},
+    "third_exit_interface": {{ terminal_summary_third_exit_interface | default('awg5') | to_json }},
+    "third_exit_ssh_port": {{ terminal_summary_third_exit_ssh_port | default(22) | int | to_json }},
     "fallback_transport": {{ 'True' if (transit_tls_enabled | default(false) | bool) else 'False' }},
     "telegram": {{ 'True' if (awg_telegram_monitor_enabled | default(false) | bool) else 'False' }},
     "front_site": {{ 'True' if (terminal_summary_front_site | default(false) | bool) else 'False' }},
@@ -93,6 +96,7 @@ CONFIG = {
     # Состояние необязательных компонентов по inventory: раздел «КОМПОНЕНТЫ».
     # Резервный EXIT здесь - признак всего каскада: его видят и EXIT, и FRONT.
     "cascade_standby_exit": {{ 'True' if (terminal_summary_standby_exit | default(entry_standby_exit_enabled | default(false)) | bool) else 'False' }},
+    "cascade_third_exit": {{ 'True' if (terminal_summary_third_exit | default(entry_third_exit_enabled | default(false)) | bool) else 'False' }},
     "cold_standby_wanted": {{ 'True' if (entry_exit_path_cold_standby | default(true) | bool) else 'False' }},
     "liveness": {{ 'True' if (terminal_summary_liveness | default(true) | bool) else 'False' }},
     "loss_switch": {{ 'True' if (terminal_summary_loss_switch | default(entry_exit_path_loss_switch_enabled | default(false)) | bool) else 'False' }},
@@ -984,6 +988,10 @@ def cascade_rows(in_boot_grace: bool, compact: bool = False) -> list[tuple[str, 
             level, text = path_state(state, "standby")
             standby = " · ".join(filter(None, [CONFIG["standby_exit_host"], CONFIG["standby_exit_interface"]]))
             rows.append(("EXIT резервный", f"{standby} · {text}", level))
+            if "third" in (state.get("paths") or {}):
+                level, text = path_state(state, "third")
+                third = " · ".join(filter(None, [CONFIG["third_exit_host"], CONFIG["third_exit_interface"]]))
+                rows.append(("EXIT третий", f"{third} · {text}", level))
         else:
             level, text = transit_state(in_boot_grace)
             rows.append(("Канал ENTRY–EXIT", f"{exit_address}; {text}", level))
@@ -1012,7 +1020,7 @@ def cascade_rows(in_boot_grace: bool, compact: bool = False) -> list[tuple[str, 
         if balance is not None:
             rows.append(balance)
         return rows
-    position = "резервный" if CONFIG["exit_position"] == "standby" else "основной"
+    position = {"standby": "резервный", "third": "третий"}.get(CONFIG["exit_position"], "основной")
     level, text = transit_state(in_boot_grace)
     rows = [
         ("EXIT · этот сервер", f"{position} · {uptime}", "OK"),
@@ -1190,7 +1198,7 @@ def works_row() -> tuple[str, str, str] | None:
     if works is None:
         return None
     name = next((node["title"] for node in cascade_nodes() if node["id"] == works["node"]), "сервер")
-    here = works["node"] == ("exit2" if (ROLE == "exit" and CONFIG["exit_position"] == "standby") else ROLE)
+    here = works["node"] == (LOCAL_EXIT_NODE.get(CONFIG["exit_position"], ROLE) if ROLE == "exit" else ROLE)
     finish = "закончить: cascade-maintenance finish" + ("" if ROLE == "entry" or here else " на ENTRY")
     if works["expired"]:
         return "Плановые работы", f"{name}: срок вышел, сервер после работ не проверен · {finish}", "WARN"
@@ -1303,6 +1311,7 @@ def protection_rows() -> list[tuple[str, str, str]]:
 #   принимает только при запуске ./deploy из своего каталога.
 COMPONENTS: tuple[tuple[str, str, str, str, str, tuple[str, ...], bool], ...] = (
     ("standby-exit", "Резервный EXIT", "m", "cascade_standby_exit", "", ("entry", "exit"), True),
+    ("third-exit", "Третий EXIT", "m", "cascade_third_exit", "standby", ("entry", "exit"), True),
     ("cold-standby", "Холодный резерв", "m", "cold_standby_wanted", "standby", ("entry", "exit"), True),
     ("fallback-transport", "Запасной транспорт внутри TLS", "m", "fallback_transport", "standby", ("entry", "exit"), True),
     ("loss-switch", "Уход с пути, который теряет пакеты", "m", "loss_switch", "standby", ("entry",), True),
@@ -1695,6 +1704,7 @@ def command_catalogue() -> list[tuple[str, list[tuple[str, str]]]]:
         ("ФУНКЦИИ КАСКАДА · kalimera-deploy --resume ФЛАГ", [
             ("--enable-standby-exit", "добавить резервный EXIT (пароль sudo)", entry and not standby),
             ("--disable-standby-exit", "убрать резервный EXIT", standby),
+            ("--enable-third-exit | --disable-…", "третий EXIT: ещё один резерв (пароль sudo)", standby),
             ("--replace-exit", "заменить основной EXIT новым сервером (пароль sudo)", standby),
             ("--enable-cold-standby | --disable-…", "холодный резерв: туннель запасного пути закрыт", standby),
             ("--enable-loss-switch | --disable-…", "уход с пути, который теряет пакеты", standby),
@@ -1762,8 +1772,9 @@ def catalogue(ui: KalimeraUi, with_header: bool = True) -> list[str]:
 # о каскаде не знает: роль сервера, включённые функции и справочник команд оно
 # берёт здесь. Секретов в этих сведениях нет, как и на самих экранах.
 MENU_KEYS = (
-    "role", "release", "entry_host", "exit_host", "front_host", "standby_exit_host", "front_present",
-    "front_direct_enabled", "front_cdn_enabled", "standby_exit", "cascade_standby_exit", "cold_standby",
+    "role", "release", "entry_host", "exit_host", "front_host", "standby_exit_host", "third_exit_host", "front_present",
+    "front_direct_enabled", "front_cdn_enabled", "standby_exit", "cascade_standby_exit", "cascade_third_exit",
+    "cold_standby",
     "proxy_configured", "proxy_selected", "legacy_available", "mobile_available", "fallback_transport",
     "telegram", "front_site", "exit_warp", "warp_zero_trust", "reverse_probe", "soax_auto", "proxy_refusal_fallback",
     "loss_switch", "fastest_path", "size_masking", "dns_signature", "dns_via_exit", "exit_position",
@@ -1811,7 +1822,10 @@ CASCADE_CELL_MAX = 400
 # управляющих символов, смены направления письма и чужих разделителей строк.
 UNSAFE_TEXT = re.compile("[\x00-\x1f\x7f-\x9f\u2028-\u202e\u2066-\u2069]")
 EGRESS_LABEL = "выход в интернет: "
-CASCADE_SEGMENTS = {"entry": "ENTRY", "exit": "EXIT", "exit2": "EXIT2", "front": "FRONT"}
+CASCADE_SEGMENTS = {"entry": "ENTRY", "exit": "EXIT", "exit2": "EXIT2", "exit3": "EXIT3", "front": "FRONT"}
+# Узел карты и путь переключателя для каждого EXIT.
+LOCAL_EXIT_NODE = {"standby": "exit2", "third": "exit3"}
+NODE_PATH = {"exit": "primary", "exit2": "standby", "exit3": "third"}
 # Пути контроллера записывает установщик, когда проект лежит на самом ENTRY
 # (переменные ENTRY runtime_secrets_controller_*). Если их нет, каскадом
 # управляют с другой машины: отсутствие проекта на ENTRY тогда не отказ.
@@ -1838,7 +1852,10 @@ def cascade_nodes() -> list[dict]:
     if standby:
         nodes.append({"id": "exit2", "title": "EXIT резервный", "host": CONFIG["standby_exit_host"],
                       "port": CONFIG["standby_exit_ssh_port"]})
-    local = "exit2" if (ROLE == "exit" and CONFIG["exit_position"] == "standby") else ROLE
+    if standby and CONFIG["third_exit_host"]:
+        nodes.append({"id": "exit3", "title": "EXIT третий", "host": CONFIG["third_exit_host"],
+                      "port": CONFIG["third_exit_ssh_port"]})
+    local = LOCAL_EXIT_NODE.get(CONFIG["exit_position"], ROLE) if ROLE == "exit" else ROLE
     for node in nodes:
         node["local"] = node["id"] == local
         node["segment"] = CASCADE_SEGMENTS[node["id"]]
@@ -2096,7 +2113,7 @@ def maintenance_state() -> dict | None:
         document = json.loads(result.stdout)
         works, mark = document.get("works"), document.get("local")
         now = time.time()
-        if isinstance(works, dict) and works.get("server") in ("entry", "exit", "exit2", "front"):
+        if isinstance(works, dict) and works.get("server") in ("entry", "exit", "exit2", "exit3", "front"):
             until = float(works["until"])
             # Уведён ли трафик, программа берёт у переключателя путей сейчас, а не
             # из записи о начале работ: увод могли снять, а трафик - вернуться.
@@ -2159,7 +2176,7 @@ def node_traffic(node: dict, paths: dict | None) -> dict:
         active = service_active("kalimera-front-backend.service")
         return {"level": "OK" if active else "FAIL", "text": "приём на ENTRY " + ("активен" if active else "НЕ АКТИВЕН"),
                 "active": None}
-    name = "standby" if node["id"] == "exit2" else "primary"
+    name = NODE_PATH.get(node["id"], "primary")
     if not CONFIG["standby_exit"]:
         level, text = transit_state(False)
         return {"level": level, "text": "туннель: " + text, "active": level == "OK"}
@@ -2243,8 +2260,9 @@ def cascade_document(refresh: bool = False) -> dict:
                              "stale": False})
     # Путь, закреплённый вручную, автоматика не меняет: об этом карта напоминает.
     mode = paths.get("mode", "auto") if ROLE == "entry" and paths is not None else "auto"
-    if mode in ("primary", "standby"):
-        pinned = next((node["title"] for node in nodes if node["id"] == ("exit2" if mode == "standby" else "exit")), "EXIT")
+    if mode in ("primary", "standby", "third"):
+        wanted = {path: node for node, path in NODE_PATH.items()}[mode]
+        pinned = next((node["title"] for node in nodes if node["id"] == wanted), "EXIT")
         problems.append({"server": "ENTRY", "node": "entry", "level": "WARN", "kind": "path",
                          "what": "путь до EXIT закреплён вручную",
                          "detail": f"трафик держится на сервере «{pinned}», автопереключение выключено",
@@ -2369,7 +2387,7 @@ def cascade_links(nodes: list[dict], active_exit: str = "", egress: dict | None 
         if CONFIG["front_cdn_enabled"]:
             links.append(("cdn", "front", "VLESS XHTTP через CDN", None, ""))
         links.append(("front", "entry", "VLESS REALITY", None, ""))
-    exits = [identity for identity in ("exit", "exit2") if identity in titles]
+    exits = [identity for identity in ("exit", "exit2", "exit3") if identity in titles]
     # С EXIT и FRONT не видно, какой путь выбрал ENTRY.
     known = ROLE == "entry" and len(exits) > 1 and bool(active_exit)
     for identity in exits:

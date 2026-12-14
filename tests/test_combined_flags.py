@@ -680,7 +680,7 @@ class RefusalTests(CombinedCase):
         return self.errors
 
     def test_feature_cannot_be_switched_on_and_off_in_one_run(self) -> None:
-        self.assertEqual(len(deploy.FEATURE_TITLES), 16)
+        self.assertEqual(len(deploy.FEATURE_TITLES), 17)
         for feature in deploy.FEATURE_TITLES:
             with self.subTest(feature=feature):
                 other = "--disable-telegram" if feature == "ru-proxy" else "--disable-ru-proxy"
@@ -769,7 +769,7 @@ class TableTests(unittest.TestCase):
     def test_every_switch_of_every_feature_is_in_the_order_once(self) -> None:
         flags = [switch.flag for switch in deploy.FEATURE_SWITCHES]
         expected = {f"--{action}-{feature}" for feature in deploy.FEATURE_TITLES for action in ("enable", "disable")}
-        self.assertEqual(len(flags), 32)
+        self.assertEqual(len(flags), 34)
         self.assertEqual(set(flags), expected)
 
     def test_features_that_others_need_come_first(self) -> None:
@@ -831,7 +831,9 @@ class GatewayTests(unittest.TestCase):
             ("--enable-exit-warp", "--enable-reverse-probe"),
             ("--enable-reverse-probe", "--enable-exit-warp", "--enable-loss-switch"),
             ("--disable-standby-exit", "--disable-fallback-transport"),
-            tuple(f"--enable-{feature}" for feature in deploy.FEATURE_TITLES if feature != "standby-exit"),
+            # Новый сервер получает учётную запись: такие команды идут с паролем sudo.
+            tuple(f"--enable-{feature}" for feature in deploy.FEATURE_TITLES
+                  if feature not in ("standby-exit", "third-exit")),
             tuple(f"--disable-{feature}" for feature in deploy.FEATURE_TITLES),
         ):
             with self.subTest(flags=flags):
@@ -902,7 +904,7 @@ class GatewayTests(unittest.TestCase):
         for switch in deploy.FEATURE_SWITCHES:
             other = "--disable-ru-proxy" if switch.feature != "ru-proxy" else "--disable-telegram"
             with self.subTest(flag=switch.flag):
-                tier = "password" if switch.flag == "--enable-standby-exit" else "open"
+                tier = "password" if switch.flag in ("--enable-standby-exit", "--enable-third-exit") else "open"
                 result = self.run_gateway(tier, "--resume", switch.flag, other)
                 self.assertEqual(result.returncode, 0, result.stderr)
 

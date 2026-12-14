@@ -50,6 +50,8 @@ EVERYTHING = [
     "",
     "st-4k7m2x.example.com",
     "lm-9vu8g1.example.com",
+    # Третий EXIT: по умолчанию «нет».
+    "",
     "",
     "",
     "",
@@ -415,7 +417,7 @@ class PartialChoiceTests(WizardCase):
         self.assertIn("Вместе с каскадом ставится: маскировка размеров пакетов", self.printed)
 
     def test_standby_without_the_fallback_transport(self) -> None:
-        self.install(["", "standby.invalid", "root", "22", "", "n", "", "", ""])
+        self.install(["", "standby.invalid", "root", "22", "", "n", "", "", "", ""])
         self.assertEqual(list(self.exit_hosts()), ["exit-managed", STANDBY])
         self.assertFalse(self.load("group_vars", "all", "main.yml").get("transit_tls_enabled"))
         self.assertNotIn("vault_transit_tls", self.vault())
@@ -560,7 +562,7 @@ class SectionTests(unittest.TestCase):
     def test_every_default_is_yes(self) -> None:
         server = StandbyQuestionTests.SERVER
         transport = deploy.TransitTlsAnswers(443, {"exit-managed": "a.example.com", STANDBY: "b.example.com"})
-        result = self.ask([True, True, True, False, False], server, transport)
+        result = self.ask([True, True, False, True, False, False], server, transport)
         # С резервным EXIT тем же ответом включаются и холодный резерв, и выбор
         # самого быстрого пути.
         self.assertEqual(
@@ -568,8 +570,9 @@ class SectionTests(unittest.TestCase):
         )
         # Обратная проверка и выход через WARP спрашиваются последними, и ответ
         # по умолчанию у обоих - «нет».
+        # Третий EXIT спрашивается после запасного транспорта, по умолчанию «нет».
         self.assertEqual(
-            [call.args[1] for call in self.asked.call_args_list], [True, True, True, False, False]
+            [call.args[1] for call in self.asked.call_args_list], [True, True, False, True, False, False]
         )
         self.assertEqual(self.asked.call_args_list[-2].args[0], deploy.REVERSE_PROBE_QUESTION)
         # Имена сверяются с адресами обоих EXIT, порт - с их портами SSH.

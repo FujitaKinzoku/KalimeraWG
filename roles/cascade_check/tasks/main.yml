@@ -154,7 +154,8 @@
     state: absent
   loop: >-
     {{ ([] if (cascade_check_front_present | bool) else [{'name': 'front', 'suffix': ''}, {'name': 'front', 'suffix': '.blocked'}])
-       + ([] if (cascade_check_standby_present | bool) else [{'name': 'exit2', 'suffix': ''}, {'name': 'exit2', 'suffix': '.blocked'}]) }}
+       + ([] if (cascade_check_standby_present | bool) else [{'name': 'exit2', 'suffix': ''}, {'name': 'exit2', 'suffix': '.blocked'}])
+       + ([] if (cascade_check_third_present | default(false) | bool) else [{'name': 'exit3', 'suffix': ''}, {'name': 'exit3', 'suffix': '.blocked'}]) }}
   when:
     - awg_node_role == 'entry'
     - cascade_check_remote_enabled | bool

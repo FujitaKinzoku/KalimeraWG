@@ -14,11 +14,13 @@
     {{ ([entry_client_interface] +
         ([entry_legacy_client_interface] if entry_legacy_client_enabled | bool else []) +
         ([entry_exit_interface] if not (awg3_transit_enabled | default(false) | bool) else []) +
-        ([entry_standby_exit_interface] if entry_standby_exit_enabled | bool else []))
+        ([entry_standby_exit_interface] if entry_standby_exit_enabled | bool else []) +
+        ([entry_third_exit_interface | default('awg5')] if entry_third_exit_enabled | default(false) | bool else []))
        | select('in', (entry_awg_changed_interfaces | default([]))
                       if (entry_awg_restart_changed_only | default(true) | bool)
                       else [entry_client_interface, entry_legacy_client_interface,
-                            entry_exit_interface, entry_standby_exit_interface])
+                            entry_exit_interface, entry_standby_exit_interface,
+                            entry_third_exit_interface | default('awg5')])
        | list }}
   listen: Перезапустить интерфейсы AWG ENTRY сервера
 

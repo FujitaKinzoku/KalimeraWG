@@ -8,7 +8,7 @@ readonly EXIT_IF={{ entry_exit_interface | quote }}
 # Все туннели до EXIT: основной и, если подключён, резервный. Правила NAT ставятся
 # для каждого, а маршрут таблицы EXIT ведёт в тот, который выбрал переключатель
 # путей (exit-path). Пока он ничего не выбрал или резервного EXIT нет - в основной.
-readonly -a EXIT_IFS=("$EXIT_IF"{% if entry_standby_exit_enabled | default(false) | bool %} {{ entry_standby_exit_interface | default('awg4') | quote }}{% endif %})
+readonly -a EXIT_IFS=("$EXIT_IF"{% if entry_standby_exit_enabled | default(false) | bool %} {{ entry_standby_exit_interface | default('awg4') | quote }}{% endif %}{% if entry_third_exit_enabled | default(false) | bool %} {{ entry_third_exit_interface | default('awg5') | quote }}{% endif %})
 readonly EXIT_PATH_ACTIVE_FILE={{ entry_exit_path_active_file | default('/run/kalimera-exit-path/active') | quote }}
 readonly EXIT_PATH_PREFER_FILE={{ entry_exit_path_prefer_file | default('/var/lib/kalimera-exit-path/prefer') | quote }}
 readonly EXIT_PATH_BOOT_FILE={{ entry_exit_path_boot_file | default('/var/lib/kalimera-exit-path/boot') | quote }}

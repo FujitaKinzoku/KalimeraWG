@@ -14,7 +14,8 @@ readonly entry_exit_iface={{ (entry_exit_interface | default('')) | quote }}
 # Резервный EXIT: на ENTRY - интерфейс второго туннеля (пусто, если его нет), на
 # самом резервном EXIT - признак, по которому его строки связи отличаются от основного.
 readonly entry_standby_iface={{ ((entry_standby_exit_interface | default('awg4')) if (entry_standby_exit_enabled | default(false) | bool) else '') | quote }}
-readonly exit_title={{ ('резервного EXIT' if (exit_standby | default(false) | bool) else 'EXIT') | quote }}
+readonly entry_third_iface={{ ((entry_third_exit_interface | default('awg5')) if (entry_third_exit_enabled | default(false) | bool) else '') | quote }}
+readonly exit_title={{ (('третьего EXIT' if (exit_path_name | default('')) == 'third' else 'резервного EXIT') if (exit_standby | default(false) | bool) else 'EXIT') | quote }}
 # Холодный резерв: туннель пути, который не несёт трафик, закрыт между
 # проверками. Перед проверками туннелей его открывает переключатель путей; пусто,
 # если режим выключен.
@@ -734,6 +735,12 @@ main() {
                 link_fail_status=WARN
                 check_tunnel "$entry_standby_iface" 'ENTRY–EXIT резервный' 'резервного EXIT' 'ENTRY → EXIT резервный: SSH'
                 report_http LINK 'выход через EXIT резервный: example.com' "$entry_standby_iface" https://example.com/ 'туннель и NAT резервного EXIT: awg-health --strict на ENTRY и на резервном EXIT'
+                link_fail_status=FAIL
+            fi
+            if [[ -n "$entry_third_iface" ]]; then
+                link_fail_status=WARN
+                check_tunnel "$entry_third_iface" 'ENTRY–EXIT третий' 'третьего EXIT' 'ENTRY → EXIT третий: SSH'
+                report_http LINK 'выход через EXIT третий: example.com' "$entry_third_iface" https://example.com/ 'туннель и NAT третьего EXIT: awg-health --strict на ENTRY и на третьем EXIT'
                 link_fail_status=FAIL
             fi
             report_http LINK 'выход напрямую с ENTRY: yandex.ru' '' https://yandex.ru/ 'проверьте WAN ENTRY и DNS: dns-status'

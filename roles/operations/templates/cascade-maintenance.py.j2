@@ -43,9 +43,11 @@ from pathlib import Path
 
 CONFIG = {
     "role": {{ awg_node_role | default('') | to_json }},
-    "position": {{ ('standby' if ((awg_node_role | default('')) == 'exit' and (groups | default({})).get('exit', []) | length > 1 and inventory_hostname | default('') != (groups | default({})).get('exit', [''])[0]) else 'primary') | to_json }},
+    "position": {{ (('third' if (exit_path_name | default('')) == 'third' else 'standby') if ((awg_node_role | default('')) == 'exit' and (groups | default({})).get('exit', []) | length > 1 and inventory_hostname | default('') != (groups | default({})).get('exit', [''])[0]) else 'primary') | to_json }},
     # Два EXIT в каскаде: на ENTRY это его настройка, на EXIT и FRONT - состав группы.
     "standby_exit": {{ 'True' if ((entry_standby_exit_enabled | default(false) | bool) or ((groups | default({})).get('exit', []) | length > 1)) else 'False' }},
+    # Третий EXIT: на ENTRY - его настройка, на остальных - состав группы.
+    "third_exit": {{ 'True' if ((entry_third_exit_enabled | default(false) | bool) or ((groups | default({})).get('exit', []) | length > 2)) else 'False' }},
     "front_present": {{ 'True' if ((groups | default({})).get('front', []) | length > 0) else 'False' }},
     "state_dir": {{ kalimera_maintenance_dir | default('/var/lib/kalimera/maintenance') | to_json }},
     "exit_path": {{ entry_exit_path_command_path | default('/usr/local/sbin/exit-path') | to_json }},
@@ -276,10 +278,11 @@ NOTICE_SECONDS = 45
 REASON_MAX = 120
 # Сколько замечаний проверки помнить и показывать.
 PROBLEMS_MAX = 12
-SERVERS = ("entry", "exit", "exit2", "front")
-ALIASES = {"standby": "exit2", "primary": "exit", "exit1": "exit"}
-# Путь переключателя для каждого EXIT.
-PATHS = {"exit": "primary", "exit2": "standby"}
+SERVERS = ("entry", "exit", "exit2", "exit3", "front")
+ALIASES = {"standby": "exit2", "primary": "exit", "exit1": "exit", "third": "exit3"}
+# Путь переключателя для каждого EXIT и обратно.
+PATHS = {"exit": "primary", "exit2": "standby", "exit3": "third"}
+SERVER_OF_PATH = {path: server for server, path in PATHS.items()}
 UNSAFE_TEXT = re.compile("[\x00-\x1f\x7f-\x9f -‮⁦-⁩]")
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
 PROBLEM_LINE = re.compile(r"^\s*(FAIL|WARN)\s+(.+?)\s*$")
@@ -304,7 +307,7 @@ def record_path() -> Path:
 def this_server() -> str:
     role = CONFIG["role"]
     if role == "exit":
-        return "exit2" if CONFIG["position"] == "standby" else "exit"
+        return {"standby": "exit2", "third": "exit3"}.get(CONFIG["position"], "exit")
     return role if role in SERVERS else ""
 
 
@@ -315,6 +318,8 @@ def title(server: str) -> str:
         return "FRONT"
     if server == "exit2":
         return "EXIT резервный"
+    if server == "exit3":
+        return "EXIT третий"
     # Основным EXIT зовётся, только когда в каскаде есть и резервный.
     return "EXIT основной" if CONFIG["standby_exit"] else "EXIT"
 
@@ -326,6 +331,8 @@ def known_servers() -> list[str]:
     found = ["entry", "exit"]
     if CONFIG["standby_exit"]:
         found.append("exit2")
+    if CONFIG["standby_exit"] and CONFIG.get("third_exit"):
+        found.append("exit3")
     if CONFIG["front_present"]:
         found.append("front")
     return found
@@ -619,7 +626,9 @@ def traffic_state(record: dict) -> dict:
     if live is None or active not in PATHS.values():
         return {"state": "unknown", "text": "состояние пути не прочитано: exit-path status"}
     path = PATHS[server]
-    other = title("exit2" if server == "exit" else "exit")
+    # Через какой сервер идёт трафик, если не через этот: при трёх EXIT - не
+    # обязательно первый из остальных.
+    other = title(SERVER_OF_PATH[active] if active != path else ("exit2" if server == "exit" else "exit"))
     marked = (live.get("works") or {}).get("path") == path
     if active == path:
         if marked:
@@ -669,9 +678,12 @@ def command_start(args: argparse.Namespace, tier: str) -> int:
     if server not in known_servers():
         if server == "exit2":
             return refuse("В каскаде нет резервного EXIT.", 2)
+        if server == "exit3":
+            return refuse("В каскаде нет третьего EXIT.", 2)
         if server == "front":
             return refuse("В каскаде нет FRONT.", 2)
-        return refuse("Сервер: entry, exit, exit2 (резервный EXIT) или front. Пример: cascade-maintenance start exit", 2)
+        return refuse("Сервер: entry, exit, exit2 (резервный EXIT), exit3 (третий EXIT) или front. Пример: "
+                      "cascade-maintenance start exit", 2)
     if tier != "password":
         return need_password(args)
     if deploy_running():
@@ -738,6 +750,9 @@ def command_start(args: argparse.Namespace, tier: str) -> int:
                 + f"Начать без увода трафика: cascade-maintenance start {server} --keep-traffic"
             )
         active = ((path_state() or {}).get("state") or {}).get("active")
+        # Трафик ушёл на другой EXIT - тот, через который он идёт теперь.
+        if active in SERVER_OF_PATH and active != PATHS[server]:
+            other = SERVER_OF_PATH[active]
         if active == PATHS[other]:
             fresh["moved"] = True if carried else bool(fresh["moved"])
             traffic = (f"переведён на {title(other)}" if carried else f"идёт через {title(other)}, как и до работ") \
@@ -751,6 +766,8 @@ def command_start(args: argparse.Namespace, tier: str) -> int:
         rows.append(("Зарубежный трафик", traffic, "OK" if active == PATHS[other] else "WARN"))
     elif two_exits:
         active = ((path_state() or {}).get("state") or {}).get("active")
+        if active in SERVER_OF_PATH and active != PATHS[server]:
+            other = SERVER_OF_PATH[active]
         fresh["moved"] = bool(fresh["moved"])
         rows.append(("Зарубежный трафик", "не уводился (--keep-traffic): выбор пути работает как обычно", "WARN"))
     else:

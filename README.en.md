@@ -300,6 +300,7 @@ features at once:
 | Feature | Clean installation | Running cascade |
 |---|---|---|
 | Standby EXIT | an installer question, default "yes" | `--enable-standby-exit` |
+| Third EXIT: one more reserve, the choice among three servers | an installer question after the standby one, default "no" | `--enable-third-exit` |
 | Cold standby | together with the standby EXIT; can be declined in the shared question | switches on by itself; off: `--disable-cold-standby` |
 | Fallback transport inside TLS | an installer question, default "yes" | `--enable-fallback-transport` |
 | Leaving a path that loses packets | one shared installer question, default "yes"; only with a standby EXIT | `--enable-loss-switch` |

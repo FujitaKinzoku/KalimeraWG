@@ -954,8 +954,8 @@ kalimera-deploy --resume --enable-standby-exit --enable-loss-switch --enable-rev
 kalimera-deploy --resume --disable-fallback-transport --disable-standby-exit
 ```
 
-Объединяются команды `--enable-...` и `--disable-...` шестнадцати функций:
-`standby-exit`, `fallback-transport`, `loss-switch`, `fastest-path`, `cold-standby`,
+Объединяются команды `--enable-...` и `--disable-...` семнадцати функций:
+`standby-exit`, `third-exit`, `fallback-transport`, `loss-switch`, `fastest-path`, `cold-standby`,
 `reverse-probe`, `size-masking`, `dns-signature`, `dns-via-exit`, `exit-warp`,
 `warp-zero-trust`, `ru-proxy`, `soax-auto`, `proxy-refusal-fallback`, `telegram`,
 `front-site`. Порядок команд в строке значения не имеет.
@@ -998,8 +998,8 @@ EXIT, ключ мог остаться на этом сервере; в inventor
 |---|---|---|
 | 1 | `--disable-reverse-probe`, `--disable-cold-standby`, `--disable-loss-switch`, `--disable-fastest-path` | ничего |
 | 2 | `--disable-fallback-transport` | подтверждение |
-| 3 | `--disable-standby-exit` | подтверждение |
-| 4 | `--enable-standby-exit` | адрес, пользователь, текущий и новый SSH-порт, пароль; если маршрут до сервера теряет пакеты - подтверждение |
+| 3 | `--disable-third-exit`, `--disable-standby-exit` | подтверждение |
+| 4 | `--enable-standby-exit`, `--enable-third-exit` | адрес, пользователь, текущий и новый SSH-порт, пароль; если маршрут до сервера теряет пакеты - подтверждение; для третьего EXIT при включённом запасном транспорте - его имя |
 | 5 | `--enable-fallback-transport` | TCP-порт и имя каждого EXIT |
 | 6 | `--enable-loss-switch`, `--enable-fastest-path`, `--enable-cold-standby`, `--enable-reverse-probe` | ничего |
 | 7 | `--enable-size-masking`, `--disable-size-masking` | подтверждение |

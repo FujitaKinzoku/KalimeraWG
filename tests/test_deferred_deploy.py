@@ -309,6 +309,8 @@ class PlaybookTests(unittest.TestCase):
     INVENTORY_VARIABLES = {
         "ansible_host", "ansible_port", "ssh_listen_port", "runtime_secrets_advertise_ipv4", "security_admin_user",
         "security_interserver_listen_port", "exit_awg_subnet", "exit_awg_interface", "exit_standby",
+        # Какой это резерв: standby или third (третий EXIT); пишет установщик.
+        "exit_path_name",
         "awg3_transit_enabled", "awg3_transit_listen_port", "awg3_peer_endpoint_port", "front_origin_domain",
         "front_cdn_domain", "front_access_modes", "front_cdn_state", "front_site_enabled",
         # Выключатель запасного пути управления EXIT: ENTRY читает его у самого EXIT.
