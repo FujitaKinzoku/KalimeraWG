@@ -428,6 +428,41 @@ class ResumeAfterEnableTests(ThirdInstallerCase):
             deploy.remove_bootstrap_become_passwords(self.production, self.vault_password)
         self.assertNotIn("vault_exit_third_become_password", read_vault(self.vault_path))
 
+    def test_inventory_steps_of_a_plain_resume_accept_three_exit_servers(self) -> None:
+        # Шаги --resume до Ansible, которые читают и правят inventory, - без
+        # подмен: тесты общего запуска их подменяют, и именно так ошибка
+        # «по одному хосту каждой роли» дошла до рабочего каскада.
+        self.enable()
+        self.enable_third()
+        with mock.patch("builtins.print"):
+            deploy.migrate_production_inventory(self.production)
+            deploy.repair_standby_exit_inventory(self.production)
+            deploy.ensure_mobile_awg3_vault_material(self.production, self.vault_password)
+            deploy.ensure_admin_account_material(self.production, self.vault_password, ROOT)
+            hosts_document = deploy.load_yaml(self.hosts_path)
+            # Установщик пишет каждому серверу пользователя, порт и ключ; в стенде
+            # они есть только у подключённых им серверов.
+            for group in hosts_document["all"]["children"].values():
+                for values in group.get("hosts", {}).values():
+                    values.setdefault("ansible_host", "192.0.2.10")
+                    values.setdefault("ansible_port", 56777)
+                    if values.get("ansible_connection") != "local":
+                        values.setdefault("ansible_user", "kalimera")
+                        values.setdefault("ansible_ssh_private_key_file", "/root/.ssh/awg-iac-production")
+            deploy.yaml_write(self.hosts_path, hosts_document)
+            with mock.patch.object(deploy, "remote_observed_ssh_source_ipv4", return_value="192.0.2.10"):
+                deploy.refresh_saved_automation_sources(hosts_document, self.hosts_path)
+            deploy.show_deployment_summary(self.production)
+        hosts = self.hosts()
+        self.assertEqual(list(hosts), ["exit-managed", deploy.STANDBY_EXIT_HOST, deploy.THIRD_EXIT_HOST])
+        third = hosts[deploy.THIRD_EXIT_HOST]
+        self.assertEqual(third["exit_path_name"], "third")
+        self.assertEqual(third["ansible_host"], THIRD_ADDRESS)
+        self.assertEqual(
+            deploy.cascade_reboot_plan(deploy.load_yaml(self.hosts_path)),
+            ["front", deploy.STANDBY_EXIT_HOST, deploy.THIRD_EXIT_HOST, "exit-managed", "entry"],
+        )
+
     def test_new_primary_cannot_take_the_address_or_the_name_of_the_third(self) -> None:
         source = (ROOT / "scripts" / "lib" / "interactive_deploy.py").read_text(encoding="utf-8")
         replace = source[source.index("def replace_exit("):source.index("def ", source.index("def replace_exit(") + 4)]
