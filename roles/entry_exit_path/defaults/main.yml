@@ -12,6 +12,10 @@ entry_exit_path_mode_file: /var/lib/kalimera-exit-path/mode
 # маршрутизации, awg-health и awg-self-heal, пока переключатель после
 # перезагрузки ещё не работал.
 entry_exit_path_prefer_file: "{{ entry_exit_path_mode_file | dirname }}/prefer"
+# Туннель, в который служба маршрутизации ставит маршрут после перезагрузки ENTRY,
+# пока переключатель ещё не работал. Пишет его сам переключатель: туннель
+# предпочитаемого пути, а при выборе самого быстрого пути - последнего.
+entry_exit_path_boot_file: "{{ entry_exit_path_mode_file | dirname }}/boot"
 entry_exit_path_service_name: kalimera-exit-path.service
 entry_exit_path_timer_name: kalimera-exit-path.timer
 # Как часто проверяются оба туннеля.
@@ -63,6 +67,39 @@ entry_exit_path_loss_switch_minutes: 10
 # длинное окно entry_exit_path_loss_return_minutes.
 entry_exit_path_loss_clean_percent: 1
 entry_exit_path_loss_return_minutes: 30
+# Самый быстрый путь (docs/standby-exit.md). Постоянного обычного пути нет:
+# трафик идёт по пути, который отвечает быстрее и без потерь, остальные отдыхают
+# в холодном резерве. При признаках деградации действующего пути рядом заранее
+# измеряется следующий, и трафик переходит на него, если тот лучше. Включается
+# командой kalimera-deploy --resume --enable-fastest-path; на ENTRY выбор меняет
+# exit-path prefer auto или prefer ИМЯ. Выключено - обычный путь и резерв, как
+# раньше. Уход с теряющего пути в этом режиме не действует: его заменяют правила
+# ниже.
+entry_exit_path_fastest: false
+# Признаки деградации: доля проверок с потерей за окно, в процентах, и рост
+# средней задержки за окно над обычной (лучший час за сутки) - и в процентах, и в
+# миллисекундах.
+entry_exit_path_fastest_early_loss_percent: 2.5
+entry_exit_path_fastest_loss_minutes: 10
+entry_exit_path_fastest_early_latency_percent: 30
+entry_exit_path_fastest_early_latency_ms: 20
+entry_exit_path_fastest_latency_minutes: 5
+# Сколько секунд кандидат измеряется рядом до перехода при признаках деградации,
+# сколько длится сравнение без них и плановая проверка отдыхающего пути.
+entry_exit_path_fastest_confirm_seconds: 180
+entry_exit_path_fastest_measure_seconds: 600
+entry_exit_path_fastest_check_seconds: 120
+# Насколько кандидат должен быть быстрее: и в процентах, и в миллисекундах.
+entry_exit_path_fastest_better_percent: 20
+entry_exit_path_fastest_better_ms: 20
+# Переход ради одной скорости - не раньше calm после прошлого перехода и не на
+# путь, с которого трафик ушёл меньше embargo назад. Не подошедший кандидат не
+# пробуется retry секунд (срок удваивается); без холодного резерва пути
+# сравниваются по очереди раз в review секунд.
+entry_exit_path_fastest_calm_seconds: 600
+entry_exit_path_fastest_embargo_seconds: 1800
+entry_exit_path_fastest_retry_seconds: 1800
+entry_exit_path_fastest_review_seconds: 1800
 # Причина отказа пути (docs/standby-exit.md). Когда путь не отвечает дольше
 # entry_exit_path_diagnosis_after_seconds, переключатель проверяет адрес сервера
 # из России и из-за рубежа (через второй путь) и определяет, что это: блокировка

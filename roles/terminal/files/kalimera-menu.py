@@ -1620,6 +1620,7 @@ FEATURES = (
     ("standby-exit", "Резервный EXIT", "standby_exit", "", False),
     ("cold-standby", "Холодный резерв: туннель запасного пути закрыт", "cold_standby", "standby", False),
     ("loss-switch", "Уход с пути, который теряет пакеты", "loss_switch", "standby", False),
+    ("fastest-path", "Выбор самого быстрого и устойчивого пути", "fastest_path", "standby", False),
     ("reverse-probe", "Обратная проверка: запросы EXIT к ENTRY", "reverse_probe", "standby", False),
     ("fallback-transport", "Запасной транспорт туннеля внутри TLS", "fallback_transport", "standby", False),
     ("size-masking", "Маскировка размеров пакетов", "size_masking", "", False),

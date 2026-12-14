@@ -668,6 +668,11 @@ active_exit_if() {
     local candidate="" prefer=""
     if [[ -r {{ entry_exit_path_active_file | default('/run/kalimera-exit-path/active') | quote }} ]]; then
         read -r candidate <{{ entry_exit_path_active_file | default('/run/kalimera-exit-path/active') | quote }} || candidate=""
+    elif [[ -r {{ entry_exit_path_boot_file | default('/var/lib/kalimera-exit-path/boot') | quote }} ]]; then
+        # До первой проверки переключателя после перезагрузки маршрут стоит в
+        # туннеле, который переключатель записал заранее (самый быстрый путь
+        # запоминает последний).
+        read -r candidate <{{ entry_exit_path_boot_file | default('/var/lib/kalimera-exit-path/boot') | quote }} || candidate=""
     elif [[ -r {{ entry_exit_path_prefer_file | default('/var/lib/kalimera-exit-path/prefer') | quote }} ]]; then
         # До первой проверки переключателя после перезагрузки маршрут стоит в
         # туннеле предпочитаемого пути: так его ставит служба маршрутизации.

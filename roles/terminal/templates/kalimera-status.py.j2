@@ -96,6 +96,7 @@ CONFIG = {
     "cold_standby_wanted": {{ 'True' if (entry_exit_path_cold_standby | default(true) | bool) else 'False' }},
     "liveness": {{ 'True' if (terminal_summary_liveness | default(true) | bool) else 'False' }},
     "loss_switch": {{ 'True' if (terminal_summary_loss_switch | default(entry_exit_path_loss_switch_enabled | default(false)) | bool) else 'False' }},
+    "fastest_path": {{ 'True' if (terminal_summary_fastest_path | default(entry_exit_path_fastest | default(false)) | bool) else 'False' }},
     "size_masking": {{ 'True' if (terminal_summary_size_masking | default(false) | bool) else 'False' }},
     "dns_signature": {{ 'True' if (terminal_summary_dns_signature | default(false) | bool) else 'False' }},
     "dns_via_exit": {{ 'True' if (entry_dns_default_via_exit | default(false) | bool) else 'False' }},
@@ -1305,6 +1306,7 @@ COMPONENTS: tuple[tuple[str, str, str, str, str, tuple[str, ...], bool], ...] = 
     ("cold-standby", "Холодный резерв", "m", "cold_standby_wanted", "standby", ("entry", "exit"), True),
     ("fallback-transport", "Запасной транспорт внутри TLS", "m", "fallback_transport", "standby", ("entry", "exit"), True),
     ("loss-switch", "Уход с пути, который теряет пакеты", "m", "loss_switch", "standby", ("entry",), True),
+    ("fastest-path", "Выбор самого быстрого пути", "m", "fastest_path", "standby", ("entry",), True),
     ("reverse-probe", "Обратная проверка", "f", "reverse_probe", "standby", ("entry", "exit"), True),
     ("size-masking", "Маскировка размеров пакетов", "f", "size_masking", "", ("entry", "exit"), True),
     ("dns-signature", "Первый пакет в форме ответа DNS", "m", "dns_signature", "", ("entry", "exit"), True),
@@ -1696,6 +1698,7 @@ def command_catalogue() -> list[tuple[str, list[tuple[str, str]]]]:
             ("--replace-exit", "заменить основной EXIT новым сервером (пароль sudo)", standby),
             ("--enable-cold-standby | --disable-…", "холодный резерв: туннель запасного пути закрыт", standby),
             ("--enable-loss-switch | --disable-…", "уход с пути, который теряет пакеты", standby),
+            ("--enable-fastest-path | --disable-…", "выбор самого быстрого и устойчивого пути", standby),
             ("--enable-reverse-probe | --disable-…", "обратная проверка: запросы EXIT к ENTRY", standby),
             ("--enable-fallback-transport | --disable-…", "запасной транспорт туннеля внутри TLS", entry),
             ("--enable-size-masking | --disable-…", "маскировка размеров пакетов", entry),
@@ -1763,7 +1766,7 @@ MENU_KEYS = (
     "front_direct_enabled", "front_cdn_enabled", "standby_exit", "cascade_standby_exit", "cold_standby",
     "proxy_configured", "proxy_selected", "legacy_available", "mobile_available", "fallback_transport",
     "telegram", "front_site", "exit_warp", "warp_zero_trust", "reverse_probe", "soax_auto", "proxy_refusal_fallback",
-    "loss_switch", "size_masking", "dns_signature", "dns_via_exit", "exit_position",
+    "loss_switch", "fastest_path", "size_masking", "dns_signature", "dns_via_exit", "exit_position",
 )
 
 

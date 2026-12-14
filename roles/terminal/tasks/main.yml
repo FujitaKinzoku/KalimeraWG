@@ -98,6 +98,8 @@
       {{ hostvars[groups['entry'][0]].entry_standby_exit_enabled | default(false) | bool }}
     terminal_summary_loss_switch: >-
       {{ hostvars[groups['entry'][0]].entry_exit_path_loss_switch_enabled | default(false) | bool }}
+    terminal_summary_fastest_path: >-
+      {{ hostvars[groups['entry'][0]].entry_exit_path_fastest | default(false) | bool }}
     # Проверка адреса сервера (сердцебиение холодного резерва): правило то же, что
     # у установщика (set_cold_standby). Она выключена, если хотя бы у ENTRY или у
     # одного из EXIT задано false; иначе EXIT считал бы холодный резерв включённым,

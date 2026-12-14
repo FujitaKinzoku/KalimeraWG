@@ -561,8 +561,11 @@ class SectionTests(unittest.TestCase):
         server = StandbyQuestionTests.SERVER
         transport = deploy.TransitTlsAnswers(443, {"exit-managed": "a.example.com", STANDBY: "b.example.com"})
         result = self.ask([True, True, True, False, False], server, transport)
-        # С резервным EXIT тем же ответом включается и холодный резерв.
-        self.assertEqual(result, deploy.InstallResilience(server, transport, True, True, True, True))
+        # С резервным EXIT тем же ответом включаются и холодный резерв, и выбор
+        # самого быстрого пути.
+        self.assertEqual(
+            result, deploy.InstallResilience(server, transport, True, True, True, True, fastest_path=True)
+        )
         # Обратная проверка и выход через WARP спрашиваются последними, и ответ
         # по умолчанию у обоих - «нет».
         self.assertEqual(
@@ -580,6 +583,8 @@ class SectionTests(unittest.TestCase):
         self.server.assert_not_called()
         self.tls.assert_not_called()
         self.assertNotIn("теряющего пути", self.asked.call_args_list[-2].args[0])
+        self.assertNotIn("самого быстрого пути", self.asked.call_args_list[-2].args[0])
+        self.assertFalse(result.fastest_path)
 
     def test_server_that_was_not_named_turns_the_transport_off_too(self) -> None:
         # Владелец согласился на резервный EXIT, но в итоге сервер не назвал.

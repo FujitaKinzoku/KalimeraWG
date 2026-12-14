@@ -3731,6 +3731,49 @@ def set_loss_switch(production: Path, enabled: bool) -> bool:
     return True
 
 
+FASTEST_PATH_KEY = "entry_exit_path_fastest"
+FASTEST_PATH_QUESTION = "Выбор самого быстрого и устойчивого пути до EXIT"
+
+
+def set_fastest_path(production: Path, enabled: bool) -> bool:
+    """Включить или выключить выбор самого быстрого пути до EXIT (docs/standby-exit.md).
+
+    Меняется одна переменная ENTRY; её читает переключатель путей после обычного
+    deploy. Выбор между путями возможен только с резервным EXIT, поэтому
+    включение без него отклоняется. Команда exit-path prefer на ENTRY меняет
+    выбор, не трогая inventory.
+    """
+    entry_path = production / "group_vars" / "entry.yml"
+    if not entry_path.is_file():
+        fail("Для настройки переключателя путей нужен production inventory")
+    entry_vars = load_yaml(entry_path)
+    if enabled and not entry_vars.get("entry_standby_exit_enabled"):
+        fail(
+            "Выбор самого быстрого пути работает только с резервным EXIT: без него выбирать "
+            "не из чего. Сначала подключите его: kalimera-deploy --resume --enable-standby-exit"
+        )
+    if bool(entry_vars.get(FASTEST_PATH_KEY, False)) == enabled:
+        print(
+            "Выбор самого быстрого пути уже включён."
+            if enabled
+            else "Выбор самого быстрого пути уже выключен."
+        )
+        return False
+    if enabled:
+        entry_vars[FASTEST_PATH_KEY] = True
+    else:
+        del entry_vars[FASTEST_PATH_KEY]
+    yaml_write(entry_path, entry_vars)
+    inventory_updated(
+        "Production inventory обновлён: трафик пойдёт по самому быстрому и устойчивому "
+        "пути до EXIT, постоянного обычного пути не будет."
+        if enabled
+        else "Production inventory обновлён: трафик идёт по обычному пути до EXIT и "
+        "возвращается на него после отказа."
+    )
+    return True
+
+
 REVERSE_PROBE_KEY = "exit_reverse_probe_enabled"
 REVERSE_PROBE_QUESTION = (
     "Обратная проверка: EXIT, который перестал слышать ENTRY, сам отправляет ему запросы"
@@ -4707,7 +4750,7 @@ def disable_standby_exit(production: Path, vault_password: Path) -> bool:
     # Вместе с резервным EXIT уходит и правило, которому без него некуда уводить трафик.
     entry_keys = [
         key for key in entry_vars
-        if key.startswith("entry_standby_exit_") or key == LOSS_SWITCH_KEY
+        if key.startswith("entry_standby_exit_") or key in (LOSS_SWITCH_KEY, FASTEST_PATH_KEY)
     ]
     # Прерванное отключение могло успеть убрать только хост: настройки ENTRY тогда
     # убираются этим же запуском.
@@ -4977,6 +5020,8 @@ class InstallResilience(NamedTuple):
     # Обратная проверка: измерение, которое добавляет трафик; только с резервным
     # EXIT и только по отдельному ответу.
     reverse_probe: bool = False
+    # Выбор самого быстрого пути до EXIT: только с резервным EXIT.
+    fastest_path: bool = False
 
 
 def ask_install_standby_exit(
@@ -5099,9 +5144,9 @@ def ask_install_resilience(
         )
     features = "маскировку размеров пакетов, зарубежный DNS через EXIT"
     if standby is not None:
-        features += ", уход с теряющего пути и холодный резерв"
+        features += ", уход с теряющего пути, холодный резерв и выбор самого быстрого пути"
     size_masking = dns_via_exit = cold_standby = True
-    loss_switch = standby is not None
+    loss_switch = fastest_path = standby is not None
     if not prompt_bool(f"Включить {features}", True):
         size_masking = prompt_bool("Маскировка размеров пакетов AmneziaWG", True)
         dns_via_exit = prompt_bool("Зарубежный DNS через резолвер EXIT", True)
@@ -5110,6 +5155,7 @@ def ask_install_resilience(
             cold_standby = prompt_bool(
                 "Холодный резерв: туннель до EXIT без трафика закрыт между проверками", True
             )
+            fastest_path = prompt_bool(FASTEST_PATH_QUESTION, True)
     # Обратная проверка - измерение, а не защита, и она добавляет исходящий
     # трафик EXIT: общий ответ «включить всё» на неё не распространяется. Без
     # резервного EXIT её результат некому записать, и вопрос не задаётся.
@@ -5119,7 +5165,7 @@ def ask_install_resilience(
     exit_warp = confirm_exit_warp()
     return InstallResilience(
         standby, transit_tls, size_masking, dns_via_exit, loss_switch, cold_standby, exit_warp,
-        reverse_probe,
+        reverse_probe, fastest_path,
     )
 
 
@@ -5134,6 +5180,8 @@ def install_resilience_summary(resilience: InstallResilience) -> str:
             parts.append("уход с теряющего пути")
         if resilience.cold_standby:
             parts.append("холодный резерв")
+        if resilience.fastest_path:
+            parts.append("выбор самого быстрого пути")
         if resilience.reverse_probe:
             parts.append("обратная проверка")
     if resilience.size_masking:
@@ -5177,6 +5225,8 @@ def apply_install_resilience(
             set_cold_standby(inventory, False)
         if resilience.reverse_probe:
             set_reverse_probe(inventory, True)
+        if resilience.fastest_path:
+            set_fastest_path(inventory, True)
     if resilience.dns_via_exit:
         set_dns_via_exit(inventory, True)
     # Согласие владельца получено в мастере: здесь только запись в inventory.
@@ -9081,6 +9131,12 @@ def show_deployment_summary(production: Path) -> None:
             "включён" if entry_vars.get(LOSS_SWITCH_KEY) else "нет · --enable-loss-switch",
         ),
         (
+            "Выбор пути",
+            "самый быстрый и устойчивый"
+            if entry_vars.get(FASTEST_PATH_KEY)
+            else "обычный путь и резерв · --enable-fastest-path",
+        ),
+        (
             "Холодный резерв",
             (
                 "только kernel-движок туннеля ENTRY-EXIT"
@@ -11436,6 +11492,7 @@ FEATURE_TITLES = {
     "standby-exit": "резервный EXIT",
     "fallback-transport": "запасной транспорт туннеля",
     "loss-switch": "уход с теряющего пути",
+    "fastest-path": "выбор самого быстрого пути",
     "cold-standby": "холодный резерв",
     "reverse-probe": "обратная проверка",
     "size-masking": "маскировка размеров пакетов",
@@ -11450,7 +11507,9 @@ FEATURE_TITLES = {
     "front-site": "сайт в корне FRONT",
 }
 # Функции, которые работают только с резервным EXIT.
-FEATURES_NEEDING_STANDBY_EXIT = ("fallback-transport", "loss-switch", "cold-standby", "reverse-probe")
+FEATURES_NEEDING_STANDBY_EXIT = (
+    "fallback-transport", "loss-switch", "fastest-path", "cold-standby", "reverse-probe",
+)
 
 
 class FeatureSwitch(NamedTuple):
@@ -11490,6 +11549,7 @@ FEATURE_SWITCHES: tuple[FeatureSwitch, ...] = (
     FeatureSwitch("--disable-reverse-probe", lambda production, _vault: set_reverse_probe(production, False)),
     FeatureSwitch("--disable-cold-standby", lambda production, _vault: set_cold_standby(production, False)),
     FeatureSwitch("--disable-loss-switch", lambda production, _vault: set_loss_switch(production, False)),
+    FeatureSwitch("--disable-fastest-path", lambda production, _vault: set_fastest_path(production, False)),
     FeatureSwitch(
         "--disable-fallback-transport",
         lambda production, vault: disable_fallback_transport(production, vault),
@@ -11501,6 +11561,7 @@ FEATURE_SWITCHES: tuple[FeatureSwitch, ...] = (
         lambda production, vault: enable_fallback_transport(production, vault),
     ),
     FeatureSwitch("--enable-loss-switch", lambda production, _vault: set_loss_switch(production, True)),
+    FeatureSwitch("--enable-fastest-path", lambda production, _vault: set_fastest_path(production, True)),
     FeatureSwitch("--enable-cold-standby", lambda production, _vault: set_cold_standby(production, True)),
     FeatureSwitch("--enable-reverse-probe", lambda production, _vault: set_reverse_probe(production, True)),
     FeatureSwitch("--enable-size-masking", lambda production, _vault: set_size_masking(production, True)),
@@ -11899,6 +11960,8 @@ def report_feature_completion(runs: list[argparse.Namespace]) -> bool:
             or args.disable_dns_via_exit
             or args.enable_loss_switch
             or args.disable_loss_switch
+            or args.enable_fastest_path
+            or args.disable_fastest_path
             or args.enable_cold_standby
             or args.disable_cold_standby
             or args.enable_reverse_probe
@@ -11918,6 +11981,19 @@ def report_feature_completion(runs: list[argparse.Namespace]) -> bool:
                 print(
                     "Уход с теряющего пути выключен, каскад проверен. Путь до EXIT меняется, "
                     "только когда перестал отвечать."
+                )
+            if args.enable_fastest_path:
+                print(
+                    "Выбор самого быстрого пути включён, каскад проверен. Трафик идёт по пути, "
+                    "который отвечает быстрее и без потерь; при признаках деградации рядом "
+                    "заранее измеряется следующий, и трафик переходит на него, если тот лучше. "
+                    "Каждый переход обрывает соединения клиентов. Состояние: exit-path status; "
+                    "вернуть постоянный путь: exit-path prefer primary."
+                )
+            if args.disable_fastest_path:
+                print(
+                    "Выбор самого быстрого пути выключен, каскад проверен. Трафик идёт по "
+                    "обычному пути и возвращается на него после отказа."
                 )
             if args.enable_cold_standby:
                 print(
@@ -12230,6 +12306,19 @@ def run_installer() -> None:
         help="при --resume менять путь до EXIT, только когда он перестал отвечать",
     )
     parser.add_argument(
+        "--enable-fastest-path",
+        action="store_true",
+        help=(
+            "при --resume вести трафик по самому быстрому и устойчивому пути до EXIT: при "
+            "признаках деградации рядом заранее измеряется следующий путь; нужен резервный EXIT"
+        ),
+    )
+    parser.add_argument(
+        "--disable-fastest-path",
+        action="store_true",
+        help="при --resume вести трафик по обычному пути до EXIT, как раньше",
+    )
+    parser.add_argument(
         "--enable-reverse-probe",
         action="store_true",
         help=(
@@ -12491,6 +12580,8 @@ def run_installer() -> None:
             ("--disable-dns-via-exit", args.disable_dns_via_exit),
             ("--enable-loss-switch", args.enable_loss_switch),
             ("--disable-loss-switch", args.disable_loss_switch),
+            ("--enable-fastest-path", args.enable_fastest_path),
+            ("--disable-fastest-path", args.disable_fastest_path),
             ("--enable-cold-standby", args.enable_cold_standby),
             ("--disable-cold-standby", args.disable_cold_standby),
             ("--enable-reverse-probe", args.enable_reverse_probe),
@@ -12506,6 +12597,8 @@ def run_installer() -> None:
         parser.error("--enable-dns-via-exit и --disable-dns-via-exit нельзя указывать вместе")
     if args.enable_loss_switch and args.disable_loss_switch:
         parser.error("--enable-loss-switch и --disable-loss-switch нельзя указывать вместе")
+    if args.enable_fastest_path and args.disable_fastest_path:
+        parser.error("--enable-fastest-path и --disable-fastest-path нельзя указывать вместе")
     if args.enable_cold_standby and args.disable_cold_standby:
         parser.error("--enable-cold-standby и --disable-cold-standby нельзя указывать вместе")
     if args.enable_reverse_probe and args.disable_reverse_probe:
@@ -12964,6 +13057,10 @@ def run_installer() -> None:
             set_loss_switch(production, True)
         if args.disable_loss_switch:
             set_loss_switch(production, False)
+        if args.enable_fastest_path:
+            set_fastest_path(production, True)
+        if args.disable_fastest_path:
+            set_fastest_path(production, False)
         if args.enable_cold_standby:
             set_cold_standby(production, True)
         if args.disable_cold_standby:
