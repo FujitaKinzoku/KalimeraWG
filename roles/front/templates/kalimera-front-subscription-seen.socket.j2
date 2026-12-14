@@ -1,0 +1,17 @@
+[Unit]
+Description=KalimeraWG: приёмник отметок о скачивании подписок FRONT (сокет)
+
+[Socket]
+# Сокет только на этом сервере: в него пишет nginx (access_log syslog:...), когда
+# отдал файл подписки. Писать в него может только группа nginx.
+ListenDatagram={{ front_tunnel_subscription_seen_socket }}
+SocketUser=root
+SocketGroup={{ front_tunnel_subscription_nginx_group }}
+SocketMode=0620
+RemoveOnStop=true
+# Сообщение короткое; очередь держит сотни сообщений, пока приёмник запускается.
+ReceiveBuffer=262144
+TriggerLimitIntervalSec=0
+
+[Install]
+WantedBy=sockets.target

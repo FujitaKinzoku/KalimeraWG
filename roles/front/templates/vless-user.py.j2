@@ -12,6 +12,7 @@ import os
 import pwd
 import re
 import secrets
+import stat
 import subprocess
 import sys
 import tempfile
@@ -290,6 +291,33 @@ SUBSCRIPTION_OPEN_MAX_HOURS = {{ front_tunnel_subscription_open_max_hours | defa
 # закрылась, а не при следующей команде. Запускает и останавливает его vless-user.
 SUBSCRIPTION_GATE = {{ front_tunnel_subscription_gate_path | default('/usr/local/libexec/kalimera-front-subscription-gate') | to_json }}
 SUBSCRIPTION_SWEEP_TIMER = {{ (front_tunnel_subscription_sweep_unit | default('kalimera-front-subscription-sweep') ~ '.timer') | to_json }}
+# Учёт скачиваний подписки (vless-user status): nginx сообщает о каждом отданном
+# файле подписки приёмнику отметок (kalimera-front-subscription-seen), а тот
+# хранит у каждой ссылки одно последнее скачивание: какую версию файла (ETag
+# nginx) и когда. Адресов в отметке нет, ключа ссылки тоже (имя отметки - хеш
+# ключа). Отметки лежат в /run: после перезагрузки FRONT учёт начинается заново.
+SUBSCRIPTION_SEEN_ENABLED = {{ 'True' if (front_tunnel_subscription_seen_enabled | default(true) | bool) else 'False' }}
+SUBSCRIPTION_SEEN_DIR = Path({{ front_tunnel_subscription_seen_dir | default('/run/kalimera-front-subscription-seen') | to_json }})
+SUBSCRIPTION_SEEN_SOCKET = Path({{ front_tunnel_subscription_seen_socket | default('/run/kalimera-front-subscription-seen.sock') | to_json }})
+SEEN_MARK_RE = re.compile(r"^[0-9a-f]{32}$")
+SEEN_ETAG_RE = re.compile(r'^"[0-9a-f]{1,16}-[0-9a-f]{1,16}"$')
+# Устройство считается опоздавшим, когда новая версия ждёт дольше интервала
+# обновления подписки плюс этот запас: приложение обновляет её не секунда в секунду.
+SEEN_LATE_MARGIN = 900
+# Учёт подтверждается пробным запросом файла подписки через nginx с особым
+# User-Agent (его же шлёт awg-health): приёмник записывает такой запрос как
+# отметку проверки, а не как скачивание устройства. Без свежей отметки проверки
+# «ждёт» не пишется: возможно, nginx просто не сообщает приёмнику.
+SEEN_PROBE_AGENT = "kalimera-health-probe"
+SEEN_HEARTBEAT = "heartbeat"
+SEEN_PROBE_ATTEMPT = ".probe"
+SEEN_PROBE_AGE = 60
+SEEN_CONFIRM_SECONDS = 900
+SUBSCRIPTION_LISTEN_PORT = {{ front_tunnel_subscription_listen_port | default(8444) | int }}
+# Набор профилей подписки (vless-user profiles): общий для всех устройств и
+# свой у отдельного. Без записи - все профили, как раньше.
+PROFILE_SETS_FILE = Path({{ front_vless_profile_sets_path | default('/usr/local/etc/xray/vless-profile-sets.json') | to_json }})
+PROFILE_KINDS = ("auto", "main", "reserve")
 
 
 # Что подписка просит у приложения заголовками ответа (nginx-front.conf.j2):
@@ -355,7 +383,7 @@ def load_json(path: Path) -> dict:
     return value
 
 
-def atomic_write(path: Path, data: bytes, mode: int, owner: tuple[int, int]) -> None:
+def atomic_write(path: Path, data: bytes, mode: int, owner: tuple[int, int], mtime_ns: int | None = None) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     descriptor, temporary_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
     temporary = Path(temporary_name)
@@ -369,6 +397,10 @@ def atomic_write(path: Path, data: bytes, mode: int, owner: tuple[int, int]) -> 
             os.fchmod(output.fileno(), mode)
             os.fchown(output.fileno(), owner[0], owner[1])
             os.fsync(output.fileno())
+            if mtime_ns is not None:
+                # Время изменения - до переименования: под своим именем файл
+                # появляется уже с ним (по нему nginx считает ETag).
+                os.utime(output.fileno(), ns=(mtime_ns, mtime_ns))
         os.replace(temporary, path)
     finally:
         temporary.unlink(missing_ok=True)
@@ -1266,11 +1298,14 @@ def list_document(users: list, settings: dict) -> dict:
     devices = load_device_direct()
     subscribed = subscribed_names(settings)
     cells = profile_cells(users, document, load_ledger(), subscribed, devices, open_windows(load_tokens()))
+    updates = delivery_states(users, settings)
+    sets = load_profile_sets()
     return {
         "schema": 1,
         "list_received": document is not None,
         "subscription": subscription_domain(settings) is not None,
         "modes": list(settings.get("access_modes", [])),
+        "seen_since": updates["since"],
         "users": [
             {
                 "name": record["name"],
@@ -1280,6 +1315,9 @@ def list_document(users: list, settings: dict) -> dict:
                 "status": cells[record["name"]][1],
                 "subscribed": record["name"] in subscribed,
                 "own_list": record["name"] in devices,
+                "delivery": updates["devices"][record["name"]],
+                "profiles": profile_set(sets, record["name"])[0],
+                "own_profiles": profile_set(sets, record["name"])[1] == "own",
             }
             for record in users
         ],
@@ -1288,7 +1326,7 @@ def list_document(users: list, settings: dict) -> dict:
 
 def list_screen(ui: KalimeraUi, users: list, settings: dict, document: dict | None = None,
                 ledger: dict | None = None, subscribed: set | None = None, devices: dict | None = None,
-                opened: dict | None = None) -> list:
+                opened: dict | None = None, updates: dict | None = None) -> list:
     """vless-user list для терминала: таблица пользователей и итог внизу."""
     domains = settings.get("domains", {})
     domains = domains if isinstance(domains, dict) else {}
@@ -1299,11 +1337,16 @@ def list_screen(ui: KalimeraUi, users: list, settings: dict, document: dict | No
     out = ui.header("пользователи VLESS", "FRONT") + ui.section("ПОЛЬЗОВАТЕЛИ")
     cells = profile_cells(users, document, ledger, subscribed, devices, opened)
     if users:
+        # Колонка «Обновление» - когда известно состояние подписок (updates):
+        # скачало ли устройство нынешнюю версию (vless-user status).
+        headers = ["Имя", "Режим", "Адрес входа", "Профиль", "Свой список"] + (["Обновление"] if updates else [])
         out += ui.table(
-            ["Имя", "Режим", "Адрес входа", "Профиль", "Свой список"],
+            headers,
             [
                 [record["name"], words.get(record["mode"], record["mode"]), domains.get(record["mode"], "-"),
                  cells[record["name"]], ("есть", "OK") if record["name"] in devices else ("общий", "OFF")]
+                + ([(updates["devices"][record["name"]]["text"], updates["devices"][record["name"]]["status"])]
+                   if updates else [])
                 for record in users
             ],
         )
@@ -1320,7 +1363,14 @@ def list_screen(ui: KalimeraUi, users: list, settings: dict, document: dict | No
     elif outdated:
         hints.append("выпустить заново: vless-user export ИМЯ (профиль с резервом - vless-user auto): "
                      + ", ".join(outdated))
-    status = "OK" if users and not outdated and document is not None else "WARN"
+    waiting = [name for name, item in (updates or {}).get("devices", {}).items() if item["state"] in ("behind", "never")]
+    late = [name for name, item in (updates or {}).get("devices", {}).items() if item["late"]]
+    if waiting:
+        hints.append("ещё не скачали нынешнюю версию подписки: " + ", ".join(waiting) + " · подробно: vless-user status")
+    if late:
+        hints.append("ждут дольше интервала обновления: " + ", ".join(late) + " - устройство выключено, подключение "
+                     "к каскаду выключено или в приложении выключено обновление подписки")
+    status = "OK" if users and not outdated and not late and document is not None else "WARN"
     return out + [""] + ui.box(status, f"vless-user: пользователей {len(users)}", hints)
 
 
@@ -1638,42 +1688,138 @@ def export_payload(record: dict, settings: dict, plan: dict | list = ()) -> byte
     return json_payload(finished_profile(client_config(record, settings), plan, settings))
 
 
+def available_profiles(kinds: list | None, reserves: list | None) -> list:
+    """Какие профили войдут в подписку: выбранные из тех, что можно собрать.
+
+    Без резервного каскада AUTO и RESERVE собрать не из чего. Если из выбора не
+    собирается ни один профиль, в подписке остаётся MAIN: подписка без профилей
+    оставила бы устройство без подключения после ближайшего обновления.
+    """
+    wanted = PROFILE_KINDS if kinds is None else kinds
+    possible = ("auto", "main", "reserve") if reserves else ("main",)
+    picked = [kind for kind in PROFILE_KINDS if kind in wanted and kind in possible]
+    return picked or ["main"]
+
+
 def subscription_profiles(record: dict, settings: dict, document: dict | None, edits: dict,
-                          reserves: list | None) -> list:
+                          reserves: list | None, kinds: list | None = None) -> list:
     """Профили подписки устройства: приложение получает их все одной ссылкой.
 
     Без резервных каскадов профиль один: -MAIN. С резервными (vless-user auto)
     набор такой: -AUTO (все каскады с переключением), -MAIN (только этот
     каскад) и по профилю -RESERVE на каждый резервный каскад в порядке очереди.
     Список «напрямую» и свои правки устройства одинаковы во всех профилях.
+    kinds - набор профилей устройства (vless-user profiles); None - все.
     """
+    picked = available_profiles(kinds, reserves)
     groups = chosen_groups(document, None, edits)
     plan = direct_plan(document, groups, edits)
     profiles = []
-    if reserves:
+    if "auto" in picked:
         profiles.append(finished_profile(auto_config(record, settings, copy.deepcopy(reserves)), plan, settings))
-    profiles.append(finished_profile(client_config(record, settings), plan, settings))
-    for position, reserve in enumerate(reserves or [], 1):
+    if "main" in picked:
+        profiles.append(finished_profile(client_config(record, settings), plan, settings))
+    for position, reserve in enumerate((reserves or []) if "reserve" in picked else [], 1):
         profiles.append(finished_profile(reserve_config(record, settings, copy.deepcopy(reserve), position),
                                          plan, settings))
     return profiles
 
 
-def subscription_set(record: dict, settings: dict, reserves: list | None) -> list:
+def subscription_set(record: dict, settings: dict, reserves: list | None, kinds: list | None = None) -> list:
     """Что лежит в подписке устройства: пары (имя профиля, что это), по порядку."""
+    picked = available_profiles(kinds, reserves)
     own = settings.get("domains", {})
     main = own.get(record["mode"], "") if isinstance(own, dict) else ""
     items = []
-    if reserves:
+    if "auto" in picked:
         count = len(reserves)
         items.append((f"{PROFILE_PREFIX}-AUTO", "этот каскад и " + ("резервный" if count == 1 else
                                                                  f"резервные ({count})")
                       + ": переключение само при отказе"))
-    items.append((f"{PROFILE_PREFIX}-MAIN", "только этот каскад" + (f" · {main}" if main else "")))
-    for position, reserve in enumerate(reserves or [], 1):
+    if "main" in picked:
+        items.append((f"{PROFILE_PREFIX}-MAIN", "только этот каскад" + (f" · {main}" if main else "")))
+    for position, reserve in enumerate((reserves or []) if "reserve" in picked else [], 1):
         address = str(reserve.get("settings", {}).get("address") or "")
         items.append((reserve_profile_name(position), "только резервный каскад" + (f" · {address}" if address else "")))
     return items
+
+
+# --- Набор профилей подписки (vless-user profiles) ---
+
+
+def clean_profile_kinds(value: object) -> list | None:
+    """Набор из файла: известные профили в постоянном порядке; пустой или испорченный - None."""
+    if not isinstance(value, list):
+        return None
+    picked = [kind for kind in PROFILE_KINDS if kind in value]
+    return picked or None
+
+
+def load_profile_sets() -> dict:
+    """{"common": [...] | None, "devices": {имя: [...]}}; нет файла или испорчен - всё по умолчанию."""
+    try:
+        raw = json.loads(PROFILE_SETS_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError, UnicodeDecodeError):
+        raw = None
+    if not isinstance(raw, dict) or raw.get("schema") != 1:
+        return {"common": None, "devices": {}}
+    devices = raw.get("devices") if isinstance(raw.get("devices"), dict) else {}
+    cleaned = {name: clean_profile_kinds(kinds) for name, kinds in devices.items()
+               if isinstance(name, str) and NAME_RE.fullmatch(name)}
+    return {"common": clean_profile_kinds(raw.get("common")),
+            "devices": {name: kinds for name, kinds in cleaned.items() if kinds is not None}}
+
+
+def save_profile_sets(sets: dict) -> None:
+    """Записать наборы и сохранить их в зашифрованном пакете."""
+    value: dict = {"schema": 1, "devices": dict(sorted(sets["devices"].items()))}
+    if sets["common"] is not None:
+        value["common"] = sets["common"]
+    payload = json.dumps(value, ensure_ascii=False, indent=2) + "\n"
+    atomic_write(PROFILE_SETS_FILE, payload.encode("utf-8"), 0o600, (0, 0))
+    try:
+        seal_runtime()
+    except (OSError, subprocess.CalledProcessError):
+        say(
+            "WARN",
+            "ВНИМАНИЕ: наборы профилей не сохранены в зашифрованном пакете: после перезагрузки FRONT "
+            "вернётся прежнее состояние. Проверьте: sudo kalimera-secretctl seal")
+
+
+def profile_set(sets: dict | None, name: str) -> tuple:
+    """(набор профилей устройства, чей он): "own" - свой, "common" - общий, "default" - все профили."""
+    sets = sets if sets is not None else load_profile_sets()
+    own = sets["devices"].get(name)
+    if own:
+        return list(own), "own"
+    if sets["common"]:
+        return list(sets["common"]), "common"
+    return list(PROFILE_KINDS), "default"
+
+
+def kinds_text(kinds: list) -> str:
+    return ", ".join(kind.upper() for kind in kinds)
+
+
+def parse_profile_kinds(text: str, allow_common: bool) -> list | None:
+    """НАБОР команды: auto, main, reserve через запятую (all - все); common - как у всех (None)."""
+    value = text.strip().lower()
+    if allow_common and value == "common":
+        return None
+    if value == "all":
+        return list(PROFILE_KINDS)
+    parts = [part.strip() for part in value.split(",") if part.strip()]
+    unknown = [part for part in parts if part not in PROFILE_KINDS]
+    if unknown or not parts:
+        words = "auto, main, reserve через запятую или all" + (", common - как у всех" if allow_common else "")
+        shown = ", ".join(unknown) if unknown else repr(text)
+        fail(f"Неизвестный набор профилей {shown}: {words}. Ничего не изменено.", 2)
+    return [kind for kind in PROFILE_KINDS if kind in parts]
+
+
+def device_names(text: str) -> list:
+    """ИМЯ или несколько имён через запятую (запятой в именах устройств не бывает)."""
+    return batch_names(text.split(",")) if "," in text else batch_names([text])
 
 
 def subscription_owner() -> tuple:
@@ -1695,13 +1841,14 @@ def refresh_subscriptions(users: list, settings: dict) -> int:
         document = load_client_direct()
         devices = load_device_direct()
         stored = load_stored_reserves()
+        sets = load_profile_sets()
         for record in users:
             token = tokens.get(record["name"])
             if token is None or record["mode"] not in settings.get("access_modes", []):
                 continue
             try:
                 profiles = subscription_profiles(record, settings, document, device_edits(devices, record["name"]),
-                                                 stored.get(record["name"]))
+                                                 stored.get(record["name"]), profile_set(sets, record["name"])[0])
             except (SystemExit, Exception):  # noqa: BLE001 - запись одного устройства не ломает остальные
                 # Испорченная запись одного устройства (например, резерв, из
                 # которого профиль не собирается) не останавливает пересборку
@@ -1724,12 +1871,281 @@ def refresh_subscriptions(users: list, settings: dict) -> int:
         path = SUBSCRIPTION_DIR / token
         try:
             current = path.read_bytes()
+            previous = path.stat().st_mtime_ns
         except OSError:
-            current = None
+            current, previous = None, None
         if current != payload:
-            atomic_write(path, payload, 0o640, owner)
+            atomic_write(path, payload, 0o640, owner, mtime_ns=version_time(previous))
+    forget_seen(wanted)
     sweep_windows(wanted, owner)
     return len(wanted)
+
+
+# --- Учёт скачиваний: какое устройство получило нынешнюю версию подписки ---
+#
+# Версия файла подписки - его ETag у nginx: время изменения в секундах и размер.
+# Файл переписывается только при изменении содержимого, поэтому ETag меняется
+# вместе с содержимым. Приёмник отметок записывает ETag, который nginx отдал
+# устройству; совпал с нынешним - устройство скачало нынешнюю версию.
+
+
+def file_etag(info: os.stat_result) -> str:
+    """ETag, который nginx отдаёт для файла: время изменения (целые секунды) и размер в шестнадцатеричном виде."""
+    return f'"{info.st_mtime_ns // 1_000_000_000:x}-{info.st_size:x}"'
+
+
+def version_time(previous_ns: int | None) -> int:
+    """Время изменения новой версии файла: хотя бы на секунду позже прежней.
+
+    ETag nginx считается по целым секундам: две версии одного размера, записанные
+    в одну секунду, иначе получили бы один ETag, и устройство, скачавшее первую,
+    считалось бы получившим вторую.
+    """
+    now = time.time_ns()
+    if previous_ns is not None and now // 1_000_000_000 <= previous_ns // 1_000_000_000:
+        return (previous_ns // 1_000_000_000 + 1) * 1_000_000_000
+    return now
+
+
+def same_version(copy: Path, original: Path) -> None:
+    """Копия открытой ссылки - та же версия файла: то же время изменения, а значит тот же ETag."""
+    try:
+        source = original.stat()
+        if copy.stat().st_mtime_ns != source.st_mtime_ns:
+            os.utime(copy, ns=(source.st_atime_ns, source.st_mtime_ns))
+    except OSError:
+        pass
+
+
+def seen_mark(token: str) -> str:
+    """Имя отметки о скачивании: хеш ключа ссылки, сам ключ в отметки не попадает."""
+    return hashlib.sha256(token.encode("ascii")).hexdigest()[:32]
+
+
+def forget_seen(wanted: dict) -> None:
+    """Отметки отозванных и заменённых ссылок убираются вместе с их файлами."""
+    try:
+        if not SUBSCRIPTION_SEEN_DIR.is_dir():
+            return
+        keep = {seen_mark(token) for token in wanted}
+        for path in SUBSCRIPTION_SEEN_DIR.iterdir():
+            if SEEN_MARK_RE.fullmatch(path.name) and path.name not in keep:
+                path.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def load_seen(token: str) -> dict | None:
+    """Последнее скачивание ссылки: {"etag", "at"} или None - отметки нет."""
+    try:
+        raw = json.loads((SUBSCRIPTION_SEEN_DIR / seen_mark(token)).read_text(encoding="ascii"))
+    except (OSError, ValueError, UnicodeDecodeError):
+        return None
+    if not isinstance(raw, dict):
+        return None
+    etag, at = raw.get("etag"), raw.get("at")
+    if not isinstance(etag, str) or not SEEN_ETAG_RE.fullmatch(etag) or not isinstance(at, int) \
+            or isinstance(at, bool) or at <= 0:
+        return None
+    return {"etag": etag, "at": at}
+
+
+def load_heartbeat() -> dict | None:
+    """Последняя отметка проверки учёта: {"at", "first"} или None."""
+    try:
+        raw = json.loads((SUBSCRIPTION_SEEN_DIR / SEEN_HEARTBEAT).read_text(encoding="ascii"))
+    except (OSError, ValueError, UnicodeDecodeError):
+        return None
+    at, first = (raw.get("at"), raw.get("first")) if isinstance(raw, dict) else (None, None)
+    if not all(isinstance(value, int) and not isinstance(value, bool) and value > 0 for value in (at, first)) \
+            or first > at:
+        return None
+    return {"at": at, "first": first}
+
+
+def probe_seen(tokens: dict, settings: dict) -> None:
+    """Пробный запрос файла подписки через nginx: дойдёт ли сообщение до приёмника.
+
+    Запрос идёт на сервер подписки (127.0.0.1) с User-Agent проверки, как у
+    awg-health: приёмник записывает его как отметку проверки, отметка
+    скачивания устройства от него не появляется. Сбой - не ошибка команды:
+    учёт просто остаётся не подтверждённым.
+    """
+    import http.client
+    import ssl
+
+    domain = subscription_domain(settings)
+    token = next((value for value in sorted(tokens.values()) if (SUBSCRIPTION_DIR / value).is_file()), None)
+    if domain is None or token is None:
+        return
+    started = int(time.time())
+    context = ssl.create_default_context()
+    context.check_hostname = False
+    context.verify_mode = ssl.CERT_NONE
+    try:
+        connection = http.client.HTTPSConnection("127.0.0.1", SUBSCRIPTION_LISTEN_PORT, timeout=3, context=context)
+        try:
+            connection.request("GET", f"/{token}", headers={"Host": domain, "User-Agent": SEEN_PROBE_AGENT,
+                                                             "Connection": "close"})
+            connection.getresponse().read()
+        finally:
+            connection.close()
+    except (OSError, http.client.HTTPException):
+        return
+    # Приёмник запускается по первому сообщению: на это нужно меньше секунды.
+    deadline = time.monotonic() + 2
+    while time.monotonic() < deadline:
+        beat = load_heartbeat()
+        if beat is not None and beat["at"] >= started:
+            return
+        time.sleep(0.05)
+
+
+def probed_recently(now: int) -> bool:
+    """Пробный запрос уже был меньше минуты назад: не повторять его на каждом экране.
+
+    Если цепочка сломана, каждый пробный запрос ждёт отметку до двух секунд, а
+    меню запрашивает список часто. Время попытки - в каталоге отметок (его
+    файлы, кроме отметок, vless-user не убирает).
+    """
+    attempt = SUBSCRIPTION_SEEN_DIR / SEEN_PROBE_ATTEMPT
+    try:
+        if 0 <= now - int(attempt.stat().st_mtime) < SEEN_PROBE_AGE:
+            return True
+    except OSError:
+        pass
+    try:
+        attempt.touch()
+    except OSError:
+        pass
+    return False
+
+
+def tracking(now: int, settings: dict, tokens: dict) -> dict | None:
+    """Учёт скачиваний: {"since", "confirmed"}; None - учёта нет (выключен или нет сокета приёмника).
+
+    since - с какого времени отметкам можно верить: не раньше сокета приёмника и
+    не раньше первой отметки проверки с перезагрузки. confirmed - последняя
+    проверка не старше SEEN_CONFIRM_SECONDS, иначе None. Отметка проверки
+    старше минуты - сначала пробный запрос.
+    """
+    opened = seen_since()
+    if opened is None:
+        return None
+    beat = load_heartbeat()
+    if (beat is None or now - beat["at"] > SEEN_PROBE_AGE) and not probed_recently(now):
+        probe_seen(tokens, settings)
+        beat = load_heartbeat()
+    since = max(opened, beat["first"]) if beat is not None else opened
+    confirmed = beat["at"] if beat is not None and now - beat["at"] <= SEEN_CONFIRM_SECONDS else None
+    return {"since": since, "confirmed": confirmed}
+
+
+def seen_since() -> int | None:
+    """С какого времени ведётся учёт: приёмник отметок слушает сокет. None - учёта нет.
+
+    Сокет создаёт systemd при запуске приёмника (загрузка FRONT или deploy):
+    отметок о скачиваниях до этого момента нет и быть не может.
+    """
+    if not SUBSCRIPTION_SEEN_ENABLED:
+        return None
+    try:
+        info = SUBSCRIPTION_SEEN_SOCKET.stat()
+    except OSError:
+        return None
+    return int(info.st_ctime) if stat.S_ISSOCK(info.st_mode) else None
+
+
+def update_seconds() -> int | None:
+    """Интервал обновления подписки в приложении (заголовок profile-update-interval), в секундах."""
+    try:
+        hours = int(SUBSCRIPTION_UPDATE_HOURS)
+    except ValueError:
+        return None
+    return hours * 3600 if hours > 0 else None
+
+
+def delivery(token: str | None, now: int, track: dict | None) -> dict:
+    """Скачана ли по ссылке устройства нынешняя версия его подписки.
+
+    state: "current" - nginx отдал по ссылке нынешнюю версию; "behind" - отдавал,
+    но прежнюю; "never" - не отдавал с начала учёта; "unconfirmed" - отметки
+    нынешней версии нет, а учёт не подтверждён (сказать «ждёт» нельзя);
+    "unknown" - учёта нет; "none" - файла подписки нет. built - когда собрана
+    нынешняя версия, fetched - последнее скачивание, late - новая версия ждёт
+    дольше интервала обновления.
+    """
+    if token is None:
+        return {"state": "none", "built": None, "fetched": None, "late": False}
+    try:
+        info = (SUBSCRIPTION_DIR / token).stat()
+    except OSError:
+        return {"state": "none", "built": None, "fetched": None, "late": False}
+    built = info.st_mtime_ns // 1_000_000_000
+    if track is None:
+        return {"state": "unknown", "built": built, "fetched": None, "late": False}
+    mark = load_seen(token)
+    fetched = mark["at"] if mark is not None else None
+    if mark is not None and mark["etag"] == file_etag(info):
+        return {"state": "current", "built": built, "fetched": fetched, "late": False}
+    if track["confirmed"] is None:
+        return {"state": "unconfirmed", "built": built, "fetched": fetched, "late": False}
+    state = "never" if mark is None else "behind"
+    interval = update_seconds()
+    late = interval is not None and now - max(built, track["since"]) > interval + SEEN_LATE_MARGIN
+    return {"state": state, "built": built, "fetched": fetched, "late": late}
+
+
+def when(stamp: int | None, now: int) -> str:
+    """Время для экрана: часы сегодня, иначе дата и часы (часы сервера)."""
+    if stamp is None:
+        return "-"
+    moment = time.localtime(stamp)
+    today = time.localtime(now)
+    if moment[:3] == today[:3]:
+        return time.strftime("%H:%M", moment)
+    return time.strftime("%d.%m %H:%M", moment)
+
+
+def delivery_cell(item: dict, now: int, since: int | None) -> tuple:
+    """Ячейка «обновление»: (текст, состояние)."""
+    state = item["state"]
+    if state == "current":
+        return (f"обновлено · скачано {when(item['fetched'], now)}", "OK")
+    if state == "behind":
+        return (f"ждёт · скачало прежнюю в {when(item['fetched'], now)}", "WARN" if item["late"] else "UPD")
+    if state == "never":
+        return (f"ждёт · не скачивало с {when(since, now)}", "WARN" if item["late"] else "UPD")
+    if state == "unconfirmed":
+        return ("не известно: учёт не подтверждён (пробный запрос не дошёл до приёмника)", "WARN")
+    if state == "unknown":
+        if not SUBSCRIPTION_SEEN_ENABLED:
+            return ("не учитывается (front_tunnel_subscription_seen_enabled)", "OFF")
+        return ("не известно: приёмник отметок не работает", "WARN")
+    return ("без подписки", "OFF")
+
+
+def delivery_states(users: list, settings: dict, tokens: dict | None = None) -> dict:
+    """Состояние подписок всех пользователей: {"since", "devices": {имя: {...}}}.
+
+    Учёт не ведётся (выключен или приёмник не работает) - since None, и ни одно
+    устройство не называется ни обновлённым, ни опоздавшим.
+    """
+    now = int(time.time())
+    if subscription_domain(settings) is None:
+        tokens = {}
+    elif tokens is None:
+        tokens = load_tokens()
+    names = {record["name"] for record in users}
+    track = tracking(now, settings, {name: token for name, token in tokens.items() if name in names}) \
+        if tokens else None
+    since = track["since"] if track is not None else None
+    devices = {}
+    for record in users:
+        item = delivery(tokens.get(record["name"]), now, track)
+        item["text"], item["status"] = delivery_cell(item, now, since)
+        devices[record["name"]] = item
+    return {"since": since, "confirmed": track["confirmed"] if track is not None else None, "devices": devices}
 
 
 def load_window(token: str) -> dict | None:
@@ -1788,7 +2204,12 @@ def sweep_windows(wanted: dict, owner: tuple) -> dict:
         except OSError:
             current = None
         if current != wanted[token]:
-            atomic_write(copy, wanted[token], 0o640, owner)
+            try:
+                original = (SUBSCRIPTION_DIR / token).stat().st_mtime_ns
+            except OSError:
+                original = None
+            atomic_write(copy, wanted[token], 0o640, owner, mtime_ns=original)
+        same_version(copy, SUBSCRIPTION_DIR / token)
     # Ссылок не осталось: уборка останавливается, пустой каталог убирается, и
     # следующая пересборка сюда уже не заходит.
     if not any(path.name.endswith(".state") for path in SUBSCRIPTION_OPEN_DIR.iterdir()):
@@ -1825,7 +2246,9 @@ def open_window(token: str, hours: int) -> int:
     os.chown(SUBSCRIPTION_OPEN_DIR, owner[0], owner[1])
     now = int(time.time())
     expires = now + hours * 3600
-    atomic_write(SUBSCRIPTION_OPEN_DIR / token, payload, 0o640, owner)
+    # Копия - та же версия файла: то же время изменения, а значит тот же ETag.
+    atomic_write(SUBSCRIPTION_OPEN_DIR / token, payload, 0o640, owner,
+                 mtime_ns=(SUBSCRIPTION_DIR / token).stat().st_mtime_ns)
     # Отметку переписывает привратник (тот же пользователь, что у nginx):
     # ему нужно право записи в файл, но не в каталог.
     state = json.dumps({"expires": expires, "used_at": None, "address": None}) + "\n"
@@ -2012,6 +2435,9 @@ def forget_devices(names: list, users: list, settings: dict) -> None:
             removed = [name for name in names if value.pop(name, None) is not None]
             if removed:
                 save(value)
+        sets = load_profile_sets()
+        if [name for name in names if sets["devices"].pop(name, None) is not None]:
+            save_profile_sets(sets)
     except OSError as error:
         who = f"пользователя {names[0]}" if len(names) == 1 else "пользователей " + ", ".join(names)
         say("WARN", f"Состояние {who} убрано не полностью: {type(error).__name__}.")
@@ -2083,14 +2509,19 @@ def command_subscription(record: dict, users: list, settings: dict, new: bool, o
     # идут в stderr - экраном без ссылки, если там терминал, иначе прежним текстом.
     ui = KalimeraUi()
     reserves = load_stored_reserves().get(name)
+    now = int(time.time())
+    track = tracking(now, settings, {name: tokens[name]})
+    update = delivery_cell(delivery(tokens[name], now, track), now, track["since"] if track is not None else None)
     if ui.fancy:
-        ui.out(subscription_screen(ui, record, settings, link, reserves, expires, opened, downloaded, replaced))
+        ui.out(subscription_screen(ui, record, settings, link, reserves, expires, opened, downloaded, replaced,
+                                   update))
         return 0
     print(link)
     sys.stdout.flush()
     side = side_ui()
     if side.fancy:
-        side.out(subscription_screen(side, record, settings, None, reserves, expires, opened, downloaded, replaced))
+        side.out(subscription_screen(side, record, settings, None, reserves, expires, opened, downloaded, replaced,
+                                     update))
         return 0
     if expires is None:
         notes = [
@@ -2117,12 +2548,14 @@ def command_subscription(record: dict, users: list, settings: dict, new: bool, o
             f"--open. Кто и когда её скачал, покажет vless-user subscription {name}.",
         ]
     notes += [
-        "В подписке профили: " + ", ".join(item[0] for item in subscription_set(record, settings, reserves))
+        "В подписке профили: " + ", ".join(item[0] for item in subscription_set(record, settings, reserves,
+                                                                 profile_set(None, name)[0]))
         + ". В них всегда нынешнее состояние устройства: список «напрямую», свои правки "
         "(vless-user direct) и резервные каскады (vless-user auto). Приложение обновляет её само, "
         "пока подключение включено; сразу - обновлением подписки в приложении.",
         "Ссылку не пересылайте через мессенджеры: вместе с действующим профилем она открывает "
         "весь профиль. Заменить: vless-user subscription ИМЯ --new, отозвать: --off.",
+        "Скачало ли устройство нынешнюю версию подписки: vless-user status.",
     ]
     if replaced:
         notes.insert(0, "Прежняя ссылка больше не отвечает.")
@@ -2132,7 +2565,8 @@ def command_subscription(record: dict, users: list, settings: dict, new: bool, o
 
 
 def subscription_screen(ui: KalimeraUi, record: dict, settings: dict, link: str | None, reserves: list | None,
-                        expires: int | None, opened: int | None, downloaded: str | None, replaced: bool) -> list:
+                        expires: int | None, opened: int | None, downloaded: str | None, replaced: bool,
+                        update: tuple | None = None) -> list:
     """vless-user subscription ИМЯ в терминале: ссылка, доступ, состав, что дальше.
 
     link - None, когда ссылка уже ушла в stdout другой программе: в stderr ключ
@@ -2151,12 +2585,14 @@ def subscription_screen(ui: KalimeraUi, record: dict, settings: dict, link: str 
         rows.append(("Из интернета", f"ОТКРЫТА до {clock(window)}, на одно скачивание", "WARN"))
     else:
         rows.append(("Из интернета", "закрыта: тот же адрес отвечает страницей 404 сайта", "OFF"))
+    if update is not None:
+        rows.append(("Обновление", *update))
     if downloaded is not None:
         rows.append(("Скачивание", downloaded, "WARN"))
     if replaced:
         rows.append(("Прежняя ссылка", "больше не отвечает", "INFO"))
     out += ui.section("ДОСТУП") + ui.rows(rows)
-    items = subscription_set(record, settings, reserves)
+    items = subscription_set(record, settings, reserves, profile_set(None, name)[0])
     if not SUBSCRIPTION_HIDE_SETTINGS:
         protection = ("не запрашивается (front_tunnel_subscription_hide_settings)", "OFF")
     elif SUBSCRIPTION_PROVIDER_ID_SET:
@@ -2193,6 +2629,7 @@ def subscription_screen(ui: KalimeraUi, record: dict, settings: dict, link: str 
             steps.append(f"Нужны профили -AUTO и -RESERVE: vless-user auto {name} ФАЙЛ, где ФАЙЛ - JSON от "
                          "vless-user export на FRONT другого каскада.")
     hints += [f"домены устройства: vless-user direct {name} · приложение получит изменения само",
+              "скачало ли устройство нынешнюю версию: vless-user status · набор профилей: vless-user profiles",
               f"заменить ссылку: vless-user subscription {name} --new · отозвать: --off"]
     out += ui.section("ЧТО ДАЛЬШЕ") + ui.steps(steps)
     for hint in hints:
@@ -2398,98 +2835,178 @@ def normalize_device_domains(raw: list, settings: dict) -> list:
     return names
 
 
-def command_direct(record: dict, users: list, settings: dict, action: str, values: list) -> int:
-    """Свой список «напрямую» устройства: просмотр и правки."""
-    name = record["name"]
-    devices = load_device_direct()
-    edits = copy.deepcopy(device_edits(devices, name))
-    document = load_client_direct()
-    apps = document.get("apps", {}) if document is not None else {}
-    if action == "show":
-        if values:
-            fail("vless-user direct ИМЯ: лишние аргументы", 2)
-        ui = KalimeraUi()
-        ui.out(direct_view(ui, record, document, edits, name in subscribed_names(settings)))
-        return 0
-    if action == "check":
-        return check_routes(name, document, edits, values)
-    before = copy.deepcopy(edits)
+def edit_direct(edits: dict, action: str, value: object, apps: dict, note, name: str | None) -> dict:
+    """Правка своего списка одного устройства, без записи; возвращает новые правки.
+
+    value - домены (add, exclude, restore), выбор групп (groups; None - общие) или
+    None (reset). note(состояние, текст) получает сообщения. name - имя
+    устройства, когда правится одно: сообщения говорят о нём; None - правятся
+    несколько, и сообщения общие для всех.
+    """
+    edits = copy.deepcopy(edits)
+    whom = "этого устройства" if name is not None else "этих устройств"
+    if action == "reset":
+        note("OK", f"Свои правки {name} убраны: устройство получает общий список." if name is not None
+             else "Свои правки убраны: устройства получают общий список.")
+        return {"groups": None, "add": [], "exclude": []}
+    if action == "groups":
+        edits["groups"] = value
+        if value is None:
+            note("OK", f"{name}: группы общие, с ENTRY." if name is not None else "Группы общие, с ENTRY.")
+        else:
+            chosen = ", ".join(value) or "нет групп"
+            note("OK", f"{name}: свои группы - {chosen}." if name is not None else f"Свои группы - {chosen}.")
+        return edits
+    names = value
+    target, other = ("add", "exclude") if action == "add" else ("exclude", "add")
+    for domain in names:
+        if action == "restore":
+            found = [key for key in ("add", "exclude") if domain in edits[key]]
+            for key in found:
+                edits[key].remove(domain)
+            note("OK" if found else "OFF", f"{domain}: своё решение убрано, действует общий список." if found
+                 else f"{domain}: своего решения не было.")
+            continue
+        if domain in edits[other]:
+            edits[other].remove(domain)
+        if domain not in edits[target]:
+            edits[target].append(domain)
+        note("OK", f"{domain}: " + (f"напрямую с {whom}." if action == "add" else f"через каскад с {whom}."))
+    # Приложение не делится между путями, и о приложении действует последнее
+    # решение: прежнее противоположное решение о нём снимается и называется
+    # сразу. Исключение ниже домена приложения (внутри него) остаётся.
+    if action == "add":
+        pulled = pull_whole_apps({}, names, apps)
+        members = [member for app in pulled for member in apps[app]]
+        lifted = [item for item in edits["exclude"] if any(under(member, item) for member in members)]
+        if pulled:
+            note("WARN", "Вместе с ними напрямую идут все домены приложений: " + ", ".join(pulled)
+                 + " (приложение не делится между путями).")
+        if lifted:
+            edits["exclude"] = [item for item in edits["exclude"] if item not in lifted]
+            note("WARN", "Сняты прежние исключения, которые уводили эти приложения на каскад: "
+                 + ", ".join(lifted) + ".")
+    elif action == "exclude":
+        _names, gone = excluded_names(names, apps)
+        members = [member for app in gone for member in apps[app]]
+        lifted = [item for item in edits["add"] if any(touches(item, "suffix", member) for member in members)]
+        if gone:
+            note("WARN", "Вместе с ними на каскад уходят все домены приложений: " + ", ".join(gone)
+                 + " (приложение не делится между путями).")
+        if lifted:
+            edits["add"] = [item for item in edits["add"] if item not in lifted]
+            note("WARN", "Сняты прежние свои домены этих приложений: " + ", ".join(lifted) + ".")
+    for key in ("add", "exclude"):
+        edits[key] = sorted(edits[key])
+    return edits
+
+
+def direct_value(action: str, values: list, settings: dict) -> object:
+    """Проверенные аргументы правки - до любого изменения: домены, выбор групп или None."""
     if action == "reset":
         if values:
             fail("vless-user direct ИМЯ reset: лишние аргументы", 2)
-        edits = {"groups": None, "add": [], "exclude": []}
-        say("OK", f"Свои правки {name} убраны: устройство получает общий список.")
-    elif action == "groups":
+        return None
+    if action == "groups":
         if len(values) != 1:
             fail("vless-user direct ИМЯ groups СПИСОК: all, none, default или группы через запятую", 2)
         if values[0].strip().lower() == "default":
-            edits["groups"] = None
-            say("OK", f"{name}: группы общие, с ENTRY.")
-        else:
-            try:
-                edits["groups"] = direct_selection(values[0])
-            except argparse.ArgumentTypeError as error:
-                fail(str(error), 2)
-            say("OK", f"{name}: свои группы - {', '.join(edits['groups']) or 'нет групп'}.")
-    else:
-        names = normalize_device_domains(values, settings)
-        target, other = ("add", "exclude") if action == "add" else ("exclude", "add")
-        for domain in names:
-            if action == "restore":
-                found = [key for key in ("add", "exclude") if domain in edits[key]]
-                for key in found:
-                    edits[key].remove(domain)
-                say("OK" if found else "OFF", f"{domain}: своё решение убрано, действует общий список." if found
-                      else f"{domain}: своего решения не было.")
-                continue
-            if domain in edits[other]:
-                edits[other].remove(domain)
-            if domain not in edits[target]:
-                edits[target].append(domain)
-            say("OK", f"{domain}: " + ("напрямую с этого устройства." if action == "add"
-                                   else "через каскад с этого устройства."))
-        # Приложение не делится между путями, и о приложении действует последнее
-        # решение: прежнее противоположное решение о нём снимается и называется
-        # сразу. Исключение ниже домена приложения (внутри него) остаётся.
-        if action == "add":
-            pulled = pull_whole_apps({}, names, apps)
-            members = [member for app in pulled for member in apps[app]]
-            lifted = [item for item in edits["exclude"] if any(under(member, item) for member in members)]
-            if pulled:
-                say("WARN", "Вместе с ними напрямую идут все домены приложений: " + ", ".join(pulled)
-                      + " (приложение не делится между путями).")
-            if lifted:
-                edits["exclude"] = [item for item in edits["exclude"] if item not in lifted]
-                say("WARN", "Сняты прежние исключения, которые уводили эти приложения на каскад: "
-                      + ", ".join(lifted) + ".")
-        elif action == "exclude":
-            _names, gone = excluded_names(names, apps)
-            members = [member for app in gone for member in apps[app]]
-            lifted = [item for item in edits["add"] if any(touches(item, "suffix", member) for member in members)]
-            if gone:
-                say("WARN", "Вместе с ними на каскад уходят все домены приложений: " + ", ".join(gone)
-                      + " (приложение не делится между путями).")
-            if lifted:
-                edits["add"] = [item for item in edits["add"] if item not in lifted]
-                say("WARN", "Сняты прежние свои домены этих приложений: " + ", ".join(lifted) + ".")
+            return None
+        try:
+            return direct_selection(values[0])
+        except argparse.ArgumentTypeError as error:
+            fail(str(error), 2)
+    return normalize_device_domains(values, settings)
+
+
+def merged_notes(notes: dict) -> list:
+    """Сообщения правки нескольких устройств: одинаковое - одной строкой.
+
+    notes: {имя: [(состояние, текст), ...]}. Сообщение, общее для всех
+    устройств, выводится как есть; остальные - с именами устройств, к которым
+    они относятся.
+    """
+    grouped: dict = {}
+    for name, items in notes.items():
+        for item in items:
+            grouped.setdefault(item, [])
+            if name not in grouped[item]:
+                grouped[item].append(name)
+    everyone = list(notes)
+    return [(status, text if names == everyone else f"{', '.join(names)}: {text}")
+            for (status, text), names in grouped.items()]
+
+
+def command_direct(records: list, users: list, settings: dict, action: str, values: list) -> int:
+    """Свой список «напрямую» устройства или нескольких сразу: просмотр и правки."""
+    if isinstance(records, dict):
+        records = [records]
+    single = len(records) == 1
+    devices = load_device_direct()
+    document = load_client_direct()
+    apps = document.get("apps", {}) if document is not None else {}
+    if action in ("show", "check") and not single:
+        fail("vless-user direct: показ и проверка - по одному устройству; каким путём домены пойдут со всех "
+             "устройств: vless-user route ДОМЕН...", 2)
+    if action == "show":
+        record = records[0]
+        if values:
+            fail("vless-user direct ИМЯ: лишние аргументы", 2)
+        ui = KalimeraUi()
+        ui.out(direct_view(ui, record, document, copy.deepcopy(device_edits(devices, record["name"])),
+                           record["name"] in subscribed_names(settings)))
+        return 0
+    if action == "check":
+        name = records[0]["name"]
+        return check_routes(name, document, copy.deepcopy(device_edits(devices, name)), values)
+    value = direct_value(action, values, settings)
+    notes: dict = {}
+    changed: list = []
+    for record in records:
+        name = record["name"]
+        before = device_edits(devices, name)
+        said: list = []
+        edits = edit_direct(before, action, value, apps,
+                            (lambda status, text, said=said: said.append((status, text))), name if single else None)
         for key in ("add", "exclude"):
-            edits[key] = sorted(edits[key])
             if len(edits[key]) > DEVICE_DIRECT_MAX_DOMAINS:
-                fail(f"Своих доменов у устройства не больше {DEVICE_DIRECT_MAX_DOMAINS}; ничего не изменено", 2)
-    if edits == before:
+                fail(f"Своих доменов у устройства {'' if single else name + ' '}не больше "
+                     f"{DEVICE_DIRECT_MAX_DOMAINS}; ничего не изменено", 2)
+        notes[name] = said
+        if edits != before:
+            changed.append(name)
+            if edits["groups"] is None and not edits["add"] and not edits["exclude"]:
+                devices.pop(name, None)
+            else:
+                devices[name] = edits
+    for status, text in (notes[records[0]["name"]] if single else merged_notes(notes)):
+        say(status, text)
+    if not changed:
         say("OFF", "Изменений нет.")
         return 0
-    if edits["groups"] is None and not edits["add"] and not edits["exclude"]:
-        devices.pop(name, None)
-    else:
-        devices[name] = edits
     save_device_direct(devices)
     refreshed = refresh_subscriptions_quietly(users, settings)
-    if refreshed is not None and name in subscribed_names(settings):
-        say("OK", "Подписка устройства пересобрана: приложение получит изменения при обновлении подписки.")
-    else:
-        say("WARN", f"Профиль нужно выпустить заново (vless-user export {name}) или выдать подписку: "
-              f"vless-user subscription {name}.")
+    subscribed = subscribed_names(settings) if refreshed is not None else set()
+    if single:
+        name = records[0]["name"]
+        if name in subscribed:
+            say("OK", "Подписка устройства пересобрана: приложение получит изменения при обновлении подписки. "
+                      "Скачало ли устройство новую версию: vless-user status.")
+        else:
+            say("WARN", f"Профиль нужно выпустить заново (vless-user export {name}) или выдать подписку: "
+                  f"vless-user subscription {name}.")
+        return 0
+    with_link = [name for name in changed if name in subscribed]
+    without = [name for name in changed if name not in subscribed]
+    unchanged = [record["name"] for record in records if record["name"] not in changed]
+    if with_link:
+        say("OK", "Подписки пересобраны (" + ", ".join(with_link) + "): приложение получит изменения при "
+                  "обновлении подписки. Кто уже скачал: vless-user status.")
+    if without:
+        say("WARN", "Без подписки, профиль нужно выпустить заново (vless-user export ИМЯ) или выдать подписку "
+                    "(vless-user subscription ИМЯ): " + ", ".join(without) + ".")
+    if unchanged:
+        say("OFF", "Без изменений: " + ", ".join(unchanged) + ".")
     return 0
 
 
@@ -2828,7 +3345,8 @@ def links_report(records: list, settings: dict, stored: dict, results: dict, ope
         for record in records:
             link, expires, problem = results[record["name"]]
             profiles = ", ".join(title.rsplit("-", 1)[-1] for title, _about
-                                 in subscription_set(record, settings, stored.get(record["name"])))
+                                 in subscription_set(record, settings, stored.get(record["name"]),
+                                                    profile_set(None, record["name"])[0]))
             state = (problem, "WARN") if problem else ((f"до {clock(expires)}", "WARN") if expires is not None
                                                        else ("закрыта", "OFF"))
             rows.append([record["name"], profiles, reserve_addresses(stored.get(record["name"])), state])
@@ -2983,6 +3501,246 @@ def reserve_addresses(reserves: list | None) -> str:
     return ", ".join(str(item.get("settings", {}).get("address") or "?") for item in reserves or []) or "-"
 
 
+# --- Состояние подписок и набор профилей ---
+#
+# Подписка устройства собирается из трёх слоёв: общих (параметры FRONT из
+# deploy, список «напрямую» с ENTRY, общий набор профилей), своих правок
+# устройства (vless-user direct, свой набор профилей) и его резервов. Любая
+# правка пересобирает файлы подписок сразу, приложение получает их при
+# ближайшем обновлении подписки. vless-user status показывает, какое устройство
+# уже скачало нынешнюю версию.
+
+
+def status_document(users: list, settings: dict) -> dict:
+    """vless-user status --json: состояние подписок для меню на ENTRY."""
+    states = delivery_states(users, settings)
+    sets = load_profile_sets()
+    stored = load_stored_reserves()
+    interval = update_seconds()
+    devices = []
+    for record in users:
+        item = states["devices"][record["name"]]
+        kinds, source = profile_set(sets, record["name"])
+        devices.append({
+            "name": record["name"],
+            "subscribed": item["state"] != "none",
+            "state": item["state"],
+            "built": item["built"],
+            "fetched": item["fetched"],
+            "late": item["late"],
+            "text": item["text"],
+            "status": item["status"],
+            "chosen": kinds,
+            "set": source,
+            "profiles": available_profiles(kinds, stored.get(record["name"])),
+        })
+    return {"schema": 1, "subscription": subscription_domain(settings) is not None,
+            "enabled": SUBSCRIPTION_SEEN_ENABLED, "since": states["since"], "confirmed": states["confirmed"],
+            "update_hours": interval // 3600 if interval else None, "devices": devices}
+
+
+def status_verdict(document: dict) -> tuple:
+    """(состояние рамки, заголовок) экрана vless-user status."""
+    subscribed = [item for item in document["devices"] if item["subscribed"]]
+    current = [item["name"] for item in subscribed if item["state"] == "current"]
+    waiting = [item["name"] for item in subscribed if item["state"] in ("behind", "never")]
+    late = [item["name"] for item in subscribed if item["late"]]
+    if not document["subscription"]:
+        return "INFO", "подписка на этом FRONT выключена"
+    if not subscribed:
+        return "INFO", "устройств с подпиской нет"
+    if document["since"] is None:
+        if not document["enabled"]:
+            return "INFO", f"устройств с подпиской: {len(subscribed)}; учёт скачиваний выключен"
+        return "WARN", f"устройств с подпиской: {len(subscribed)}; кто скачал нынешнюю версию, не известно"
+    unconfirmed = [item["name"] for item in subscribed if item["state"] == "unconfirmed"]
+    if unconfirmed:
+        return "WARN", (f"нынешнюю версию скачали {len(current)} из {len(subscribed)}; об остальных не известно: "
+                        "учёт не подтверждён")
+    if late:
+        return "WARN", (f"нынешнюю версию скачали {len(current)} из {len(subscribed)}; дольше обычного ждут: "
+                        + ", ".join(late))
+    if waiting:
+        return "INFO", (f"нынешнюю версию скачали {len(current)} из {len(subscribed)}; ждут обновления: "
+                        + ", ".join(waiting))
+    return "OK", f"все устройства с подпиской скачали нынешнюю версию ({len(subscribed)})"
+
+
+def status_screen(ui: KalimeraUi, document: dict) -> list:
+    """vless-user status в терминале: таблица устройств и итог."""
+    now = int(time.time())
+    since = document["since"]
+    note = f"учёт с {when(since, now)}" if since is not None else "учёт не ведётся"
+    out = ui.header("подписки устройств", "FRONT") + ui.section("ОБНОВЛЕНИЕ", note)
+    rows = []
+    for item in document["devices"]:
+        if not item["subscribed"]:
+            rows.append([item["name"], "-", "-", "-", (item["text"], item["status"])])
+            continue
+        profiles = " ".join(kind.upper() for kind in item["profiles"]) + (" · свой" if item["set"] == "own" else "")
+        rows.append([item["name"], profiles, when(item["built"], now), when(item["fetched"], now),
+                     (item["text"].split(" · ")[0], item["status"])])
+    if rows:
+        out += ui.table(["Устройство", "Профили", "Собрана", "Скачало", "Состояние"], rows)
+    else:
+        out += ["  " + ui.paint("пользователей нет", "muted")]
+    status, title = status_verdict(document)
+    hours = document["update_hours"]
+    lines = [
+        (f"Приложение обновляет подписку раз в {hours} ч" if hours else "Приложение обновляет подписку по своему "
+         "расписанию") + " и только при включённом подключении к этому каскаду; сразу - обновить подписку в "
+        "приложении.",
+        "«Скачало» значит: nginx отдал файл подписки по ссылке устройства. Получило ли его приложение целиком и что "
+        "из него применило, сервер не видит. Ссылку, добавленную на нескольких устройствах, видно по последнему "
+        "скачиванию.",
+    ]
+    if any(item["late"] for item in document["devices"]):
+        lines.append("Дольше обычного ждут, когда устройство выключено, подключение к этому каскаду выключено или в "
+                     "приложении выключено обновление подписки.")
+    if since is not None:
+        lines.append(f"Учёт с {when(since, now)} по часам сервера: после перезагрузки FRONT отметки начинаются "
+                     "заново, файлы подписок собираются заново.")
+        if document["confirmed"] is not None:
+            lines.append(f"Учёт проверен пробным запросом через nginx в {when(document['confirmed'], now)}.")
+        else:
+            lines.append("Учёт не подтверждён: пробный запрос через nginx не дошёл до приёмника отметок. Проверьте "
+                         "awg-health --strict; на ENTRY kalimera-deploy --resume.")
+    elif document["enabled"] and document["subscription"]:
+        lines.append("Приёмник отметок не работает: на ENTRY kalimera-deploy --resume.")
+    lines += [None,
+              "Для всех устройств: список «напрямую» - client-direct на ENTRY; набор профилей - vless-user profiles "
+              "--all НАБОР.",
+              "Для одного или нескольких: vless-user direct ИМЯ[,ИМЯ...] ...; vless-user profiles ИМЯ[,ИМЯ...] НАБОР."]
+    return out + [""] + ui.box(status, title, lines)
+
+
+def command_status(users: list, settings: dict, as_json: bool) -> int:
+    document = status_document(users, settings)
+    if as_json:
+        print(json.dumps(document, ensure_ascii=False))
+        return 0
+    ui = KalimeraUi()
+    if ui.fancy:
+        ui.out(status_screen(ui, document))
+        return 0
+    # Другой программе - строки «имя<TAB>состояние<TAB>собрана<TAB>скачано» (время Unix или -).
+    for item in document["devices"]:
+        built = str(item["built"]) if item["built"] is not None else "-"
+        fetched = str(item["fetched"]) if item["fetched"] is not None else "-"
+        print(f"{item['name']}\t{item['state']}\t{built}\t{fetched}")
+    return 0
+
+
+def profiles_screen(ui: KalimeraUi, users: list, settings: dict) -> list:
+    """vless-user profiles: общий набор, свои наборы и что в подписке у каждого."""
+    sets = load_profile_sets()
+    stored = load_stored_reserves()
+    subscribed = subscribed_names(settings)
+    common = sets["common"] or list(PROFILE_KINDS)
+    if not ui.fancy:
+        lines = [f"common\t{','.join(common)}\t{'set' if sets['common'] else 'default'}"]
+        for record in users:
+            kinds, source = profile_set(sets, record["name"])
+            given = ",".join(available_profiles(kinds, stored.get(record["name"]))) \
+                if record["name"] in subscribed else "-"
+            lines.append(f"{record['name']}\t{','.join(kinds)}\t{source}\t{given}")
+        return lines
+    out = ui.header("набор профилей подписки", "FRONT") + ui.section("ДЛЯ ВСЕХ")
+    out += ui.rows([("Общий набор", kinds_text(common) + ("" if sets["common"] else " (по умолчанию: все)"), "")])
+    out += ui.section("УСТРОЙСТВА")
+    rows = []
+    for record in users:
+        kinds, source = profile_set(sets, record["name"])
+        reserves = stored.get(record["name"])
+        if record["name"] not in subscribed:
+            given = ("без подписки", "OFF")
+        else:
+            picked = available_profiles(kinds, reserves)
+            given = (kinds_text(picked) + ("" if picked == kinds else " · нет резерва"), "" if picked == kinds else "WARN")
+        rows.append([record["name"], kinds_text(kinds), ("свой", "INFO") if source == "own" else ("общий", "OFF"), given])
+    out += ui.table(["Устройство", "Набор", "Чей", "В подписке"], rows) if rows else \
+        ["  " + ui.paint("пользователей нет", "muted")]
+    own = [record["name"] for record in users if profile_set(sets, record["name"])[1] == "own"]
+    hints = ["для всех: vless-user profiles --all auto,main,reserve (all - все)",
+             "одному или нескольким: vless-user profiles ИМЯ[,ИМЯ...] auto,reserve",
+             "снова как у всех: vless-user profiles ИМЯ[,ИМЯ...] common",
+             "AUTO и RESERVE собираются только с резервным каскадом (vless-user bundle-import, vless-user auto)",
+             "кто уже скачал новый набор: vless-user status"]
+    return out + [""] + ui.box("INFO", f"общий набор {kinds_text(common)}; свой у устройств: {len(own)}", hints)
+
+
+def command_profiles(users: list, settings: dict, target: str | None, value: str | None,
+                     all_value: str | None) -> int:
+    """Набор профилей подписки: показать, задать для всех или для устройств."""
+    usage = ("vless-user profiles · vless-user profiles --all НАБОР · vless-user profiles ИМЯ[,ИМЯ...] НАБОР|common; "
+             "НАБОР - auto, main, reserve через запятую или all")
+    if all_value is None and target is None:
+        if value is not None:
+            fail(usage, 2)
+        ui = KalimeraUi()
+        ui.out(profiles_screen(ui, users, settings))
+        return 0
+    if all_value is not None and (target is not None or value is not None):
+        fail(usage, 2)
+    if all_value is None and value is None:
+        fail(usage, 2)
+    sets = load_profile_sets()
+    before = copy.deepcopy(sets)
+    stored = load_stored_reserves()
+    if all_value is not None:
+        kinds = parse_profile_kinds(all_value, allow_common=False)
+        sets["common"] = None if kinds == list(PROFILE_KINDS) else kinds
+        affected = [record for record in users if record["name"] not in sets["devices"]]
+    else:
+        names = device_names(target)
+        known = {record["name"]: record for record in users}
+        missing = [name for name in names if name not in known]
+        if missing:
+            fail(("Пользователь " + missing[0] + " не найден") if len(names) == 1
+                 else "Не найдены: " + ", ".join(missing) + ". Ничего не изменено.", 2)
+        kinds = parse_profile_kinds(value, allow_common=True)
+        for name in names:
+            if kinds is None:
+                sets["devices"].pop(name, None)
+            else:
+                sets["devices"][name] = list(kinds)
+        affected = [known[name] for name in names]
+    if sets == before:
+        say("OFF", "Изменений нет.")
+        return 0
+    save_profile_sets(sets)
+    if all_value is not None:
+        say("OK", "Набор профилей для всех устройств: " + kinds_text(sets["common"] or list(PROFILE_KINDS)) + ".")
+        own = sorted(sets["devices"])
+        if own:
+            say("INFO", "Свой набор оставлен: " + ", ".join(own) + " (как у всех: vless-user profiles ИМЯ common).")
+    elif kinds is None:
+        say("OK", ", ".join(names) + ": набор как у всех - " + kinds_text(sets["common"] or list(PROFILE_KINDS)) + ".")
+    else:
+        say("OK", ", ".join(names) + ": свой набор - " + kinds_text(kinds) + ".")
+    short: dict = {}
+    for record in affected:
+        wanted = profile_set(sets, record["name"])[0]
+        picked = available_profiles(wanted, stored.get(record["name"]))
+        if picked != wanted:
+            short.setdefault(tuple(picked), []).append(record["name"])
+    for picked, names_short in short.items():
+        say("WARN", "Без резервного каскада у " + ", ".join(names_short) + " в подписке только "
+                    + kinds_text(list(picked)) + ": AUTO и RESERVE собираются с резервом (vless-user bundle-import, "
+                    "vless-user auto).")
+    refreshed = refresh_subscriptions_quietly(users, settings)
+    subscribed = subscribed_names(settings) if refreshed is not None else set()
+    with_link = [record["name"] for record in affected if record["name"] in subscribed]
+    without = [record["name"] for record in affected if record["name"] not in subscribed]
+    if with_link:
+        say("OK", "Подписки пересобраны (" + ", ".join(with_link) + "): приложение получит набор при обновлении "
+                  "подписки. Кто уже скачал: vless-user status. Если устройство подключено через профиль, которого "
+                  "в наборе больше нет, после обновления выберите в приложении другой.")
+    if without:
+        say("INFO", "Без подписки (набор действует только в подписке): " + ", ".join(without) + ".")
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(prog="vless-user")
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -3037,10 +3795,20 @@ def main() -> int:
         "direct",
         help="свой список «напрямую» устройства: группы, свои домены, домены на каскаде",
     )
-    device.add_argument("name")
+    device.add_argument("name", metavar="ИМЯ[,ИМЯ...]")
     device.add_argument("action", nargs="?", default="show",
                         choices=("show", "check", "add", "exclude", "restore", "groups", "reset"))
     device.add_argument("values", nargs="*")
+    status = subparsers.add_parser("status", help="подписки устройств: кто скачал нынешнюю версию")
+    status.add_argument("--json", action="store_true", help=argparse.SUPPRESS)
+    profiles = subparsers.add_parser(
+        "profiles",
+        help="набор профилей подписки (AUTO, MAIN, RESERVE): для всех устройств или своих у устройства",
+    )
+    profiles.add_argument("target", nargs="?", metavar="ИМЯ[,ИМЯ...]")
+    profiles.add_argument("value", nargs="?", metavar="НАБОР")
+    profiles.add_argument("--all", dest="all_value", metavar="НАБОР",
+                          help="общий набор для всех устройств без своего: auto, main, reserve через запятую или all")
     subparsers.add_parser("subscription-refresh", help=argparse.SUPPRESS)
     receive = subparsers.add_parser("client-direct-receive", help=argparse.SUPPRESS)
     receive.add_argument("--no-seal", action="store_true")
@@ -3090,7 +3858,8 @@ def main() -> int:
             # проверки) идёт прежняя строка «имя<TAB>режим».
             if ui.fancy:
                 ui.out(list_screen(ui, users, settings, load_client_direct(), load_ledger(),
-                                   subscribed_names(settings), load_device_direct(), open_windows(load_tokens())))
+                                   subscribed_names(settings), load_device_direct(), open_windows(load_tokens()),
+                                   delivery_states(users, settings)))
             else:
                 for record in users:
                     print(f"{record['name']}\t{record['mode']}")
@@ -3139,10 +3908,21 @@ def main() -> int:
                 return command_subscription(record, users, settings, args.new, args.off, args.open, args.close)
             return command_subscriptions(records, users, settings, args.new, args.off, args.open, args.close)
         if args.command == "direct":
-            record = next((item for item in users if item["name"] == args.name), None)
-            if record is None:
-                fail(f"Пользователь {args.name} не найден", 2)
-            return command_direct(record, users, settings, args.action, args.values)
+            if "," not in args.name:
+                record = next((item for item in users if item["name"] == args.name), None)
+                if record is None:
+                    fail(f"Пользователь {args.name} не найден", 2)
+                return command_direct([record], users, settings, args.action, args.values)
+            names = device_names(args.name)
+            missing = [name for name in names if name not in {item["name"] for item in users}]
+            if missing:
+                fail("Не найдены: " + ", ".join(missing) + ". Ничего не изменено.", 2)
+            records = [next(item for item in users if item["name"] == name) for name in names]
+            return command_direct(records, users, settings, args.action, args.values)
+        if args.command == "status":
+            return command_status(users, settings, args.json)
+        if args.command == "profiles":
+            return command_profiles(users, settings, args.target, args.value, args.all_value)
         if args.command == "auto":
             record = next((item for item in users if item["name"] == args.name), None)
             if record is None:
@@ -3172,7 +3952,8 @@ def main() -> int:
             refresh_subscriptions_quietly(users, settings)
             if record["name"] in subscribed_names(settings):
                 say("OK", "Подписка устройства пересобрана: в ней профили "
-                          + ", ".join(item[0] for item in subscription_set(record, settings, reserves)) + ".")
+                          + ", ".join(item[0] for item in subscription_set(record, settings, reserves,
+                                                                       profile_set(None, record["name"])[0])) + ".")
             return 0
         if args.command == "sync":
             changed = sync_config(users)

@@ -107,7 +107,7 @@ class ListTests(sub.Case):
         value = self.listing()
         self.assertEqual((value["schema"], value["list_received"], value["subscription"]), (1, True, True))
         self.assertEqual(set(value["users"][0]), {"name", "mode", "address", "profile", "status", "subscribed",
-                                                  "own_list"})
+                                                  "own_list", "delivery", "profiles", "own_profiles"})
         phone, tablet = value["users"]
         self.assertEqual((phone["name"], phone["profile"], phone["status"], phone["subscribed"]),
                          (PHONE["name"], "по подписке", "OK", True))

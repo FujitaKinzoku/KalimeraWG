@@ -853,7 +853,7 @@ class ScreenTests(Case):
         self.assertEqual((code, out), (0, ""))
         lines = err.splitlines()
         self.assertEqual(lines[0], "  ● example.org: напрямую с этого устройства.")
-        self.assertTrue(lines[-1].startswith("  ● Подписка устройства пересобрана"))
+        self.assertTrue(any(line.startswith("  ● Подписка устройства пересобрана") for line in lines))
         code, _out, err = self.fancy("command_direct", PHONE, self.users, self.settings, "add", ["example.org"])
         self.assertEqual(code, 0)
         self.assertEqual(err.splitlines()[-1], "  ○ Изменений нет.")
@@ -1759,7 +1759,7 @@ class RoleTests(unittest.TestCase):
 
     def test_gateway_names_the_new_commands(self) -> None:
         gateway = (ROOT / "roles/security/templates/kalimera-admin-command.sh.j2").read_text(encoding="utf-8")
-        self.assertIn("Разрешено: vless-user list, create, export, auto, subscription, bundle, bundle-import, direct, route, delete", gateway)
+        self.assertIn("Разрешено: vless-user list, status, profiles, create, export, auto, subscription, bundle, bundle-import, direct, route, delete", gateway)
 
 
 class ParserTests(unittest.TestCase):
@@ -1773,7 +1773,7 @@ class ParserTests(unittest.TestCase):
             "return command_subscription(record, users, settings, args.new, args.off, args.open, args.close)",
             '"--open", nargs="?", type=int, const=1, default=None',
             'subscription.add_argument("--close", action="store_true"',
-            "return command_direct(record, users, settings, args.action, args.values)",
+            "return command_direct([record], users, settings, args.action, args.values)",
             "remember_reserves(record[\"name\"], reserves)",
             "forget_devices(names, remaining, settings)",
             "return command_subscriptions(records, users, settings, args.new, args.off, args.open, args.close)",

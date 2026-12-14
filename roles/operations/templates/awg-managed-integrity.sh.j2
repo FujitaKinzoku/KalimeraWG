@@ -120,6 +120,9 @@ managed_files() {
 /etc/systemd/system/{{ front_tunnel_subscription_sweep_unit | default('kalimera-front-subscription-sweep') }}.service
 /etc/systemd/system/{{ front_tunnel_subscription_sweep_unit | default('kalimera-front-subscription-sweep') }}.timer
 {{ front_tunnel_subscription_gate_path | default('/usr/local/libexec/kalimera-front-subscription-gate') }}
+/etc/systemd/system/{{ front_tunnel_subscription_seen_unit | default('kalimera-front-subscription-seen') }}.socket
+/etc/systemd/system/{{ front_tunnel_subscription_seen_unit | default('kalimera-front-subscription-seen') }}.service
+{{ front_tunnel_subscription_seen_path | default('/usr/local/libexec/kalimera-front-subscription-seen') }}
 {{ front_nginx_site_path | default('/etc/nginx/sites-available/front-relay.conf') }}
 /etc/letsencrypt/renewal-hooks/deploy/90-kalimerawg-front
 {{ front_site_command_path | default('/usr/local/libexec/kalimera-front-site') }}

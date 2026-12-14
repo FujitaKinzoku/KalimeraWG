@@ -122,6 +122,8 @@ DOMAIN_RE = re.compile(r"^[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$")
 SELECTION_RE = re.compile(r"^[a-z][a-z,-]{0,199}$")
 IPV4_RE = re.compile(r"^(25[0-5]|2[0-4][0-9]|1?[0-9]?[0-9])(\.(25[0-5]|2[0-4][0-9]|1?[0-9]?[0-9])){3}$")
 HOURS_RE = re.compile(r"^[0-9]{1,2}$")
+# Набор профилей подписки (vless-user profiles): auto, main, reserve через запятую.
+PROFILES_RE = re.compile(r"^(all|(auto|main|reserve)(,(auto|main|reserve)){0,2})$")
 MINUTES_RE = re.compile(r"^[1-9][0-9]{0,2}$")
 MAX_DOMAINS = 200
 # Устройств в одной команде vless-user (create, delete, subscription, bundle) -
@@ -170,13 +172,15 @@ FORMS_TEXT = """\
   ssh-key-audit [status], kalimera-secretctl check|status|verify,
   exit-warp [status|check], transport-guard [status], reverse-probe [status],
   cascade-maintenance [status], kalimera-settings,
-  vless-user list, vless-user route ДОМЕН..., vless-user direct ИМЯ [check ДОМЕН...]
+  vless-user list, vless-user status, vless-user profiles, vless-user route ДОМЕН...,
+  vless-user direct ИМЯ [check ДОМЕН...]
 Изменения, профили и ссылки - с паролем sudo:
   vless-user create ИМЯ... [direct|cdn], export ИМЯ [--direct СПИСОК],
   subscription ИМЯ... [--new] [--open [ЧАСЫ]], subscription ИМЯ... --close|--off,
   auto ИМЯ - [--direct СПИСОК] (профили резервов в stdin), auto ИМЯ --forget,
   bundle ИМЯ... (пакет резервов), bundle-import [--open [ЧАСЫ]] (пакет в stdin),
-  direct ИМЯ add|exclude|restore ДОМЕН..., direct ИМЯ groups СПИСОК, direct ИМЯ reset, delete ИМЯ... --yes,
+  direct ИМЯ[,ИМЯ...] add|exclude|restore ДОМЕН..., direct ИМЯ[,ИМЯ...] groups СПИСОК,
+  direct ИМЯ[,ИМЯ...] reset, profiles --all НАБОР, profiles ИМЯ[,ИМЯ...] НАБОР|common, delete ИМЯ... --yes,
   exit-warp on|off|transport wireguard|masque|auto|account zerotrust|consumer|auto, self-heal run|on|off,
   kalimera-updates install kernel,
   maintenance, update-all, f2b-reset IP|--all, kalimera-secretctl seal, telegram-test,
@@ -227,8 +231,14 @@ def _open_flags(tail: tuple, allowed: tuple) -> bool:
     return True
 
 
+def _listed_names(value: str) -> tuple | None:
+    """ИМЯ или несколько имён через запятую (vless-user direct, profiles); None - не имена."""
+    names = tuple(value.split(","))
+    return names if _batch(names) and all(NAME_RE.fullmatch(name) for name in names) else None
+
+
 def classify_vless(rest: tuple) -> tuple | None:
-    if rest in (("list",), ("list", "--json")):
+    if rest in (("list",), ("list", "--json"), ("status",), ("status", "--json"), ("profiles",)):
         return "view", False
     if not rest:
         return None
@@ -254,6 +264,23 @@ def classify_vless(rest: tuple) -> tuple | None:
         if values[:1] == ("--json",):
             values = values[1:]
         return ("view", False) if _domains(values) else None
+    if action == "profiles":
+        if len(values) != 2:
+            return None
+        if values[0] == "--all":
+            return ("admin", False) if PROFILES_RE.fullmatch(values[1]) else None
+        listed = _listed_names(values[0])
+        return ("admin", False) if listed and (values[1] == "common" or PROFILES_RE.fullmatch(values[1])) else None
+    if action == "direct" and values and "," in values[0]:
+        # Правка сразу нескольких устройств; показ и проверка - по одному.
+        tail = values[1:]
+        if _listed_names(values[0]) is None or not tail:
+            return None
+        if tail[0] in ("add", "exclude", "restore"):
+            return ("admin", False) if _domains(tail[1:]) else None
+        if tail[0] == "groups":
+            return ("admin", False) if len(tail) == 2 and SELECTION_RE.fullmatch(tail[1]) else None
+        return ("admin", False) if tail == ("reset",) else None
     if not values or not NAME_RE.fullmatch(values[0]):
         return None
     tail = values[1:]

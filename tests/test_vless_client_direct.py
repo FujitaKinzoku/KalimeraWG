@@ -81,9 +81,11 @@ class Case(unittest.TestCase):
         self.root = Path(self.tmp.name)
         self.writes: list[Path] = []
 
-        def atomic_write(path: Path, data: bytes, mode: int, owner: tuple) -> None:
+        def atomic_write(path: Path, data: bytes, mode: int, owner: tuple, mtime_ns: int | None = None) -> None:
             self.writes.append(Path(path))
             Path(path).write_bytes(data)
+            if mtime_ns is not None:
+                os.utime(path, ns=(mtime_ns, mtime_ns))
 
         def write_export(filename: str, payload: bytes) -> Path:
             path = self.root / "exports" / filename

@@ -1619,6 +1619,12 @@ def command_catalogue() -> list[tuple[str, list[tuple[str, str]]]]:
             ("vless-user bundle-import --open 24", "2. на основном: вставить блок - пользователи, резервы и ссылки, открытые на 24 ч", on_front),
             ("vless-user subscription ИМЯ... --open ЧАСЫ", "открыть ссылки сразу нескольким устройствам", on_front),
         ]),
+        ("КОНФИГИ ПО ПОДПИСКЕ: ОБЩИЕ И СВОИ НАСТРОЙКИ", [
+            ("vless-user status", "кто из устройств скачал нынешнюю версию подписки, кто ждёт обновления", on_front),
+            ("vless-user profiles --all auto,main,reserve", "набор профилей подписки для всех устройств без своего", on_front),
+            ("vless-user profiles ИМЯ[,ИМЯ...] auto|common", "свой набор устройствам; common - снова как у всех", on_front),
+            ("vless-user direct ИМЯ,ИМЯ add|exclude ДОМЕН...", "свой список «напрямую» сразу нескольким устройствам; для всех - client-direct", on_front),
+        ]),
         ("ОДИН ПРОФИЛЬ НА НЕСКОЛЬКО КАСКАДОВ (АВТОПЕРЕКЛЮЧЕНИЕ)", [
             ("vless-user export ИМЯ", "1. на FRONT каждого резервного каскада: скопировать JSON целиком", front),
             ("nano r1.json", "2. здесь: вставить JSON и сохранить; для следующих - r2.json и т.д.", front),

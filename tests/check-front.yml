@@ -250,6 +250,13 @@
             front_tunnel_subscription_open_dir: "{{ front_test_root }}/subscription-open"
             front_tunnel_subscription_nginx_group: root
             front_tunnel_subscription_gate_path: "{{ front_test_root }}/subscription-gate"
+            # Учёт скачиваний подписки: приёмник отметок и его сокет.
+            front_tunnel_subscription_seen_active: true
+            front_tunnel_subscription_seen_dir: "{{ front_test_root }}/subscription-seen"
+            front_tunnel_subscription_seen_socket: "{{ front_test_root }}/subscription-seen.sock"
+            front_tunnel_subscription_seen_path: "{{ front_test_root }}/subscription-seen-receiver"
+            front_tunnel_subscription_seen_unit: kalimera-front-subscription-seen
+            front_vless_profile_sets_path: "{{ front_test_root }}/state/vless-profile-sets.json"
             security_admin_user: root
             front_xray_user: root
             front_xray_group: root
@@ -579,6 +586,73 @@
           ansible.builtin.command:
             argv: [python3, -m, py_compile, "{{ front_tunnel_subscription_gate_path }}"]
           changed_when: false
+
+        # Учёт скачиваний: nginx шлёт приёмнику строку об отданном файле, приёмник
+        # записывает ETag, vless-user status сравнивает его с ETag файла. Здесь
+        # строка подаётся приёмнику напрямую (systemd и nginx в проверке нет),
+        # сокет приёмника - обычный сокет, созданный python.
+        - name: Рендер приёмника отметок и его модулей systemd
+          ansible.builtin.template:
+            src: "{{ playbook_dir }}/../roles/front/templates/{{ item.src }}"
+            dest: "{{ item.dest }}"
+            mode: "{{ item.mode }}"
+          loop:
+            - {src: kalimera-front-subscription-seen.py.j2, dest: "{{ front_tunnel_subscription_seen_path }}", mode: "0755"}
+            - {src: kalimera-front-subscription-seen.socket.j2, dest: "{{ front_test_root }}/seen.socket", mode: "0644"}
+            - {src: kalimera-front-subscription-seen.service.j2, dest: "{{ front_test_root }}/seen.service", mode: "0644"}
+
+        - name: Проверка синтаксиса приёмника отметок
+          ansible.builtin.command:
+            argv: [python3, -m, py_compile, "{{ front_tunnel_subscription_seen_path }}"]
+          changed_when: false
+
+        - name: Состояние подписки до скачивания
+          ansible.builtin.command:
+            argv: ["{{ front_vless_user_command_path }}", status]
+          register: front_test_status_before
+          changed_when: false
+
+        - name: Приёмник записывает скачивание нынешней версии
+          ansible.builtin.command:
+            argv:
+              - python3
+              - -c
+              - |
+                import os, runpy, socket, sys, time
+                receiver_path, socket_path, seen_dir, subscription_file, token = sys.argv[1:]
+                os.makedirs(seen_dir, exist_ok=True)
+                listener = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+                listener.bind(socket_path)
+                receiver = runpy.run_path(receiver_path)
+                info = os.stat(subscription_file)
+                etag = '"%x-%x"' % (int(info.st_mtime), info.st_size)
+                line = '<190>Dec 14 12:00:00 kalimera_seen: GET /%s 200 %s OK' % (token, etag)
+                parsed = receiver["parse"](line.encode("ascii"))
+                assert parsed is not None, line
+                assert receiver["record"](*parsed, int(time.time()), receiver["Path"](seen_dir))
+              - "{{ front_tunnel_subscription_seen_path }}"
+              - "{{ front_tunnel_subscription_seen_socket }}"
+              - "{{ front_tunnel_subscription_seen_dir }}"
+              - "{{ front_tunnel_subscription_dir }}/{{ (front_test_subscription.stdout | trim).split('/') | last }}"
+              - "{{ (front_test_subscription.stdout | trim).split('/') | last }}"
+          changed_when: false
+          no_log: true
+
+        - name: Состояние подписки после скачивания
+          ansible.builtin.command:
+            argv: ["{{ front_vless_user_command_path }}", status]
+          register: front_test_status_after
+          changed_when: false
+
+        - name: Проверка учёта скачиваний
+          ansible.builtin.assert:
+            quiet: true
+            that:
+              - (front_test_status_before.stdout_lines | select('match', '^initial\t') | first).split('\t')[:2] == ['initial', 'unknown']
+              - (front_test_status_after.stdout_lines | select('match', '^initial\t') | first).split('\t')[:2] == ['initial', 'current']
+            fail_msg: >-
+              vless-user status: до появления сокета приёмника состояние не известно,
+              после записанного скачивания - обновлено.
 
         # Запрос от nginx приходит привратнику в stdin. Отметки для этого ключа
         # нет, поэтому ответ - отказ; ответ обязан быть всегда.

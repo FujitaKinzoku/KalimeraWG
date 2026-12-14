@@ -101,6 +101,18 @@
       - front_tunnel_subscription_sweep_unit is match('^kalimera-[a-z0-9-]+$')
       - front_tunnel_subscription_sweep_unit != front_tunnel_subscription_gate_unit
       - front_tunnel_subscription_gate_path is match('^/usr/local/(libexec|sbin)/[A-Za-z0-9._-]+$')
+      # Учёт скачиваний: свой каталог отметок и свой сокет в /run, свои имена.
+      - front_tunnel_subscription_seen_dir is match('^/run/kalimera-[a-z0-9-]+$')
+      - >-
+        front_tunnel_subscription_seen_dir not in
+        [front_tunnel_subscription_dir, front_tunnel_subscription_open_dir, front_vless_export_dir]
+      - front_tunnel_subscription_seen_socket is match('^/run/kalimera-[a-z0-9-]+[.]sock$')
+      - front_tunnel_subscription_seen_unit is match('^kalimera-[a-z0-9-]+$')
+      - >-
+        front_tunnel_subscription_seen_unit not in
+        [front_tunnel_subscription_gate_unit, front_tunnel_subscription_sweep_unit]
+      - front_tunnel_subscription_seen_path is match('^/usr/local/(libexec|sbin)/[A-Za-z0-9._-]+$')
+      - front_tunnel_subscription_seen_path != front_tunnel_subscription_gate_path
       - front_tunnel_subscription_nginx_group is match('^[a-z_][a-z0-9_-]{0,31}$')
       - front_tunnel_subscription_headers is mapping
       - >-
@@ -149,7 +161,10 @@
       front_tunnel_subscription_open_dir вида /run/kalimera-... и не каталог
       подписок, порт привратника front_tunnel_subscription_gate_port от 1024 и
       не порт Xray или сервера подписки, запас после первого скачивания до 900
-      секунд, срок до 168 часов. Значок профиля front_vless_profile_flag - код
+      секунд, срок до 168 часов. Учёт скачиваний: каталог отметок
+      front_tunnel_subscription_seen_dir вида /run/kalimera-... (не каталог
+      подписок или открытых ссылок), сокет вида /run/kalimera-....sock, свои имя
+      модуля и путь программы. Значок профиля front_vless_profile_flag - код
       страны из двух заглавных латинских букв в кавычках или пустая строка.
       Начало имён профилей front_vless_profile_prefix - латиница, цифры, точка,
       дефис и подчёркивание, до 24 знаков. Provider ID
@@ -817,6 +832,82 @@
     state: "{{ 'restarted' if front_subscription_gate_units is changed else 'started' }}"
     daemon_reload: true
   when: front_tunnel_subscription_active | bool
+
+# Приёмник отметок о скачивании подписок (vless-user status): nginx сообщает ему
+# об отданном файле подписки в сокет на этом сервере. systemd запускает его по
+# первому сообщению; пока сокета нет, nginx сообщения теряет, а подписка
+# отдаётся как обычно.
+- name: "Установка: приёмник отметок о скачивании подписок"
+  ansible.builtin.template:
+    src: kalimera-front-subscription-seen.py.j2
+    dest: "{{ front_tunnel_subscription_seen_path }}"
+    owner: root
+    group: root
+    mode: "0755"
+  register: front_subscription_seen_program
+  when: front_tunnel_subscription_seen_active | bool
+
+- name: "Установка: модули systemd приёмника отметок"
+  ansible.builtin.template:
+    src: "{{ item.src }}"
+    dest: "/etc/systemd/system/{{ front_tunnel_subscription_seen_unit }}{{ item.suffix }}"
+    owner: root
+    group: root
+    mode: "0644"
+  loop:
+    - {src: kalimera-front-subscription-seen.socket.j2, suffix: ".socket"}
+    - {src: kalimera-front-subscription-seen.service.j2, suffix: ".service"}
+  register: front_subscription_seen_units
+  when: front_tunnel_subscription_seen_active | bool
+
+# Запущенный приёмник со старой программой сам завершится после минуты без
+# сообщений; здесь он останавливается сразу, и следующее сообщение запустит
+# новую программу. Отметки при этом остаются: каталог сохраняется.
+- name: "Остановка: приёмник отметок с прежней программой"
+  ansible.builtin.systemd_service:
+    name: "{{ front_tunnel_subscription_seen_unit }}.service"
+    state: stopped
+    daemon_reload: true
+  failed_when: false
+  when:
+    - front_tunnel_subscription_seen_active | bool
+    - front_subscription_seen_program is changed or front_subscription_seen_units is changed
+
+- name: "Включение: сокет приёмника отметок"
+  ansible.builtin.systemd_service:
+    name: "{{ front_tunnel_subscription_seen_unit }}.socket"
+    enabled: true
+    state: "{{ 'restarted' if front_subscription_seen_units is changed else 'started' }}"
+    daemon_reload: true
+  when: front_tunnel_subscription_seen_active | bool
+
+- name: "Отключение: приёмник отметок о скачивании подписок"
+  ansible.builtin.systemd_service:
+    name: "{{ item }}"
+    enabled: false
+    state: stopped
+  failed_when: false
+  loop:
+    - "{{ front_tunnel_subscription_seen_unit }}.socket"
+    - "{{ front_tunnel_subscription_seen_unit }}.service"
+  when: not (front_tunnel_subscription_seen_active | bool)
+
+- name: "Удаление: приёмник отметок и отметки при отключении учёта"
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: absent
+  loop:
+    - "/etc/systemd/system/{{ front_tunnel_subscription_seen_unit }}.socket"
+    - "/etc/systemd/system/{{ front_tunnel_subscription_seen_unit }}.service"
+    - "{{ front_tunnel_subscription_seen_path }}"
+    - "{{ front_tunnel_subscription_seen_dir }}"
+  notify: Перезагрузить модули systemd для Xray-core FRONT
+  when:
+    - not (front_tunnel_subscription_seen_active | bool)
+    - >-
+      item is match('^/run/kalimera-[a-z0-9-]+$')
+      or item is match('^/etc/systemd/system/kalimera-[a-z0-9-]+[.](service|socket)$')
+      or item is match('^/usr/local/(libexec|sbin)/kalimera-[A-Za-z0-9._-]+$')
 
 - name: "Отключение: служба сборки файлов подписок и привратник"
   ansible.builtin.systemd_service:

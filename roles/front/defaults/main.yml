@@ -115,6 +115,24 @@ front_tunnel_subscription_gate_unit: kalimera-front-subscription-gate
 # записи в каталог у него нет), поэтому, пока есть открытые ссылки, таймер раз
 # в минуту запускает пересборку. Запускает и останавливает его vless-user.
 front_tunnel_subscription_sweep_unit: kalimera-front-subscription-sweep
+# Учёт скачиваний подписки (vless-user status): какое устройство уже скачало
+# нынешнюю версию своей подписки. Об отданном файле подписки nginx сообщает
+# приёмнику отметок (сокет на этом сервере, не файл журнала), а тот хранит у
+# каждой ссылки одно последнее скачивание: версию файла (ETag) и время. Адресов
+# клиентов нет (через туннель запрос приходит с 127.0.0.1), ключ ссылки
+# заменён хешем, отметки лежат в /run и пропадают при перезагрузке FRONT.
+# Выключатель: false - nginx ничего не сообщает, приёмник удаляется, а
+# vless-user status пишет, что учёт не ведётся.
+front_tunnel_subscription_seen_enabled: true
+front_tunnel_subscription_seen_active: >-
+  {{ (front_tunnel_subscription_active | bool) and (front_tunnel_subscription_seen_enabled | bool) }}
+front_tunnel_subscription_seen_socket: /run/kalimera-front-subscription-seen.sock
+front_tunnel_subscription_seen_dir: /run/kalimera-front-subscription-seen
+front_tunnel_subscription_seen_path: /usr/local/libexec/kalimera-front-subscription-seen
+front_tunnel_subscription_seen_unit: kalimera-front-subscription-seen
+# Набор профилей подписки по устройствам (vless-user profiles): в том же
+# зашифрованном каталоге, что реестр пользователей.
+front_vless_profile_sets_path: "{{ front_xray_state_dir }}/vless-profile-sets.json"
 # Адреса FRONT для правила Xray по адресу. Обычно клиент присылает имя домена
 # (профиль определяет его по TLS), и срабатывает правило по имени; правило по
 # адресу - для клиента, который имени не определил. Берётся адрес, по которому
