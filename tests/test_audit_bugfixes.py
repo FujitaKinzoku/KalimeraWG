@@ -302,8 +302,9 @@ class PathSelectorTests(unittest.TestCase):
         self.assertIn('and (state.get("drill_return") or primary_may_return(cfg, state, now))', source)
         tick = source[source.index("def tick(cfg: Config"):source.index("def transport_text(")]
         # Учение идёт на резерв, возврат - на обычный путь: какой из путей кто,
-        # задаёт exit-path prefer, по умолчанию резерв - резервный EXIT.
-        self.assertIn('state["drill_return"] = state["active"] == cfg.reserve', tick)
+        # задаёт exit-path prefer, по умолчанию резерв - резервный EXIT. Резервов
+        # может быть два, поэтому признак - «трафик не на обычном пути».
+        self.assertIn('state["drill_return"] = state["active"] != cfg.preferred', tick)
         self.assertIn('if state["active"] == cfg.preferred:\n        state["drill_return"] = False', tick)
 
     def test_silent_standby_is_a_remark_not_a_failure(self) -> None:

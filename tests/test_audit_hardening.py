@@ -132,7 +132,8 @@ class GatewayTests(unittest.TestCase):
             with self.subTest(arguments=arguments):
                 result = call(*arguments)
                 self.assertEqual((result.returncode, result.stdout), (2, ""))
-                self.assertIn("use primary|standby, prefer primary|standby, auto", result.stderr)
+                self.assertIn("use ПУТЬ, prefer ПУТЬ|auto, auto", result.stderr)
+                self.assertIn("ПУТЬ - primary, standby или third", result.stderr)
 
     def test_operations_that_hand_out_secrets_need_the_password(self) -> None:
         for arguments in (

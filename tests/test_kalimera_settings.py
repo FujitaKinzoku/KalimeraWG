@@ -172,8 +172,11 @@ class Server:
         self.root = Path(self.directory.name)
         self.role = role
         # Включены все функции каскада, кроме автонастройки SOAX: при ней вместо
-        # адреса прокси показан прежний вход.
-        self.features = {name: name != "soax_auto" for name in DEFAULTS["settings_features"]}
+        # адреса прокси показан прежний вход; и кроме выбора самого быстрого пути:
+        # при нём обычный путь показывает другая строка.
+        self.features = {
+            name: name not in ("soax_auto", "fastest_path") for name in DEFAULTS["settings_features"]
+        }
         self.features.update(features)
         self.paths = {name: str(self.root / "state" / name) for name in DEFAULTS["settings_paths"]}
         self.units = {"mobile": "awg-quick@awg-mobile.service", "old": "awg-quick@awg-old.service",
@@ -330,6 +333,13 @@ CASES = {
         "change": lambda s: s.write("exit_path_prefer", "standby\n"),
         "effective": "EXIT резервный", "command": "exit-path prefer standby", "back": "exit-path prefer primary",
     },
+    # Выбор самого быстрого пути в настройках deploy: локальное изменение -
+    # постоянный путь, названный командой exit-path prefer.
+    "exit_path_prefer_fastest": {
+        "role": "entry", "features": {"fastest_path": True}, "config": "самый быстрый путь", "layer": "default",
+        "change": lambda s: s.write("exit_path_prefer", "standby\n"),
+        "effective": "EXIT резервный", "command": "exit-path prefer standby", "back": "exit-path prefer auto",
+    },
     "auto_reboot": {
         "role": "entry", "config": "включена", "layer": "cascade",
         "change": lambda s: s.write("auto_reboot_off", "2027-01-15 08:00:00 UTC\n"),
@@ -470,6 +480,22 @@ class RegistryTests(SettingsCase):
         for server in (entry, exit_server):
             self.assertEqual(server.document()["changed"], 0)
             self.assertEqual(server.document()["verdict"]["level"], "OK")
+
+    def test_choice_of_the_fastest_path_is_shown_in_both_modes(self) -> None:
+        # Обычный путь и резерв в настройках deploy: prefer auto - локальное изменение.
+        plain = self.server("entry")
+        plain.write("exit_path_prefer", "auto\n")
+        row = plain.row("exit_path_prefer")
+        self.assertEqual((row["source"], row["after_deploy"]), ("local", KEEP))
+        self.assertIn("самый быстрый путь", json.dumps(row, ensure_ascii=False))
+        # Самый быстрый путь в настройках deploy: строка своя, prefer primary - изменение.
+        fast = self.server("entry", fastest_path=True)
+        self.assertNotIn("exit_path_prefer", fast.rows())
+        self.assertEqual(fast.document()["changed"], 0)
+        fast.write("exit_path_prefer", "primary\n")
+        row = fast.row("exit_path_prefer_fastest")
+        self.assertEqual(row["source"], "local")
+        self.assertIn("exit-path prefer auto", json.dumps(row, ensure_ascii=False))
 
     def test_local_value_equal_to_the_configuration_is_still_local(self) -> None:
         server = self.server("entry")

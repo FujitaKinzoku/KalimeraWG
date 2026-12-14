@@ -37,6 +37,8 @@ settings_features:
   # Конфигурации интерфейсов AmneziaWG ведёт deploy: только тогда он включает old.
   awg_configs: "{{ entry_manage_awg_configs | default(false) | bool }}"
   standby_exit: "{{ entry_standby_exit_enabled | default(false) | bool }}"
+  # Выбор самого быстрого пути до EXIT по настройкам deploy (--enable-fastest-path).
+  fastest_path: "{{ (entry_standby_exit_enabled | default(false) | bool) and (entry_exit_path_fastest | default(false) | bool) }}"
   exit_warp: "{{ exit_warp_enabled | default(false) | bool }}"
   warp_zero_trust: "{{ (exit_warp_enabled | default(false) | bool) and (exit_warp_zero_trust_enabled | default(false) | bool) }}"
 
@@ -341,11 +343,13 @@ settings_registry:
         deploy: keep
 
   # exit-path prefer standby пишет файл prefer рядом с файлом режима, prefer
-  # primary удаляет его (kalimera-exit-path.py, read_prefer и write_prefer).
+  # primary удаляет его, prefer auto пишет auto (kalimera-exit-path.py,
+  # read_selection и write_prefer).
   - key: exit_path_prefer
     title: Обычный путь
     roles: [entry]
     needs: [standby_exit]
+    without: [fastest_path]
     config: fixed
     config_text: EXIT основной
     local: word
@@ -357,6 +361,37 @@ settings_registry:
         brief: "обычный путь: EXIT резервный"
         command: exit-path prefer standby
         back: exit-path prefer primary
+        deploy: keep
+      auto:
+        text: самый быстрый путь
+        brief: "путь до EXIT: самый быстрый и устойчивый"
+        command: exit-path prefer auto
+        back: exit-path prefer primary
+        deploy: keep
+
+  # Тот же файл при выборе самого быстрого пути в настройках deploy: отсутствие
+  # файла - самый быстрый путь, prefer ИМЯ пишет имя пути (write_prefer).
+  - key: exit_path_prefer_fastest
+    title: Обычный путь
+    roles: [entry]
+    needs: [standby_exit, fastest_path]
+    config: fixed
+    config_text: самый быстрый путь
+    local: word
+    source: exit_path_prefer
+    program: exit-path
+    states:
+      primary:
+        text: EXIT основной
+        brief: "обычный путь: EXIT основной"
+        command: exit-path prefer primary
+        back: exit-path prefer auto
+        deploy: keep
+      standby:
+        text: EXIT резервный
+        brief: "обычный путь: EXIT резервный"
+        command: exit-path prefer standby
+        back: exit-path prefer auto
         deploy: keep
 
   # cascade-reboot auto off ставит отметку auto-off, неудачная перезагрузка -

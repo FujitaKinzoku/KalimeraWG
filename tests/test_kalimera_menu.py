@@ -276,6 +276,15 @@ class TreeTests(unittest.TestCase):
         self.assertLessEqual({"vpn-user", "se-domain", "domain-route", "kalimera-deploy", "dns-status"}, commands)
 
     @unittest.skipIf(os.name == "nt" or BASH is None, "нужен bash")
+    def test_usual_exit_can_be_the_fastest_path(self) -> None:
+        session = menu_module.Session(data("entry", standby_exit=True), FakeRunner())
+        found = [node for _path, node in leaves(session) if node.title == "Выбрать обычный EXIT"]
+        self.assertEqual(len(found), 1)
+        self.assertEqual(
+            variants(found[0]),
+            [["exit-path", "prefer", "primary"], ["exit-path", "prefer", "standby"], ["exit-path", "prefer", "auto"]],
+        )
+
     def test_every_action_is_a_command_its_server_accepts(self) -> None:
         # С любыми ответами на вопросы меню команда проходит настоящий шлюз того
         # сервера, где выполняется; команду другого сервера знает и канал ENTRY.

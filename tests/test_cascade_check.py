@@ -798,6 +798,45 @@ class CascadeCheckTests(unittest.TestCase):
         self.assertEqual(rows[2][2], "пути до EXIT: предпочитаемый путь: резервный EXIT (exit-path prefer standby)")
         self.assertEqual(rows[3][2], "пути до EXIT: зарубежный трафик идёт через резервный EXIT")
 
+    def test_fastest_path_takes_the_exit_that_carries_the_traffic_as_usual(self) -> None:
+        tool = self.dir / "exit-path"
+        values = cascade_values(self.dir, self.key)
+        values.update(cascade_check_standby_present=True, entry_exit_path_command_path=str(tool))
+        self.script.write_text(render(CASCADE, **values), encoding="utf-8")
+        body = 'path_rows\nprintf \'%s %s\\n\' "$preferred_exit" "$fastest_path"\n'
+        report = (
+            "#!/bin/sh\n"
+            "printf 'OK\\tосновной EXIT: отвечает 3 из 3 проверочных адресов\\n'\n"
+            "printf 'INFO\\tвыбор пути: самый быстрый и устойчивый (exit-path prefer auto)\\n'\n"
+            "printf 'OK\\tзарубежный трафик идёт через {server}\\n'\n"
+        )
+        tool.write_text(report.format(server="резервный EXIT"), encoding="utf-8")
+        tool.chmod(0o755)
+        self.assertEqual(self.run_body(body).stdout, "standby true\n")
+        tool.write_text(report.format(server="основной EXIT"), encoding="utf-8")
+        self.assertEqual(self.run_body(body).stdout, "primary true\n")
+        # Без режима строка о трафике обычный путь не меняет: его называет prefer.
+        tool.write_text(report.replace("выбор пути", "что-то ещё").format(server="резервный EXIT"),
+                        encoding="utf-8")
+        self.assertEqual(self.run_body(body).stdout, "primary false\n")
+
+    def test_warp_advice_in_the_fastest_mode_names_what_the_pin_turns_off(self) -> None:
+        before = row("EXIT", *self.WARP_WORKS) + row("EXIT2", *self.WARP_SILENT)
+        self.rows.write_text(before, encoding="utf-8")
+        result = self.run_body('preferred_exit=standby\nfastest_path=true\nwarp_prefer_row\ncat "$rows_file"\n')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        added = [line.split("\t") for line in result.stdout[len(before):].splitlines()]
+        self.assertEqual(
+            added,
+            [[
+                "ENTRY", "WARN", "выход через WARP работает только на основном EXIT",
+                "трафик идёт через резервный EXIT как самый быстрый путь и выходит с его собственного адреса",
+                "вести трафик через основной EXIT постоянно, на ENTRY: exit-path prefer primary (выбор самого "
+                "быстрого пути при этом выключится; вернуть: exit-path prefer auto); описание: docs/standby-exit.md",
+                "",
+            ]],
+        )
+
     def test_warp_comparison_runs_after_both_exit_reports(self) -> None:
         text = self.script.read_text(encoding="utf-8")
         main = text[text.index("\nmain() {"):]

@@ -492,6 +492,7 @@ Telegram-токены не читаются и не выводятся. В до�
 | Холодный резерв | `--enable-cold-standby` | ENTRY, EXIT |
 | Запасной транспорт внутри TLS | `--enable-fallback-transport` | ENTRY, EXIT |
 | Уход с пути, который теряет пакеты | `--enable-loss-switch` | ENTRY |
+| Выбор самого быстрого пути | `--enable-fastest-path` | ENTRY |
 | Обратная проверка | `--enable-reverse-probe` | ENTRY, EXIT |
 | Маскировка размеров пакетов | `--enable-size-masking` | ENTRY, EXIT |
 | Первый пакет в форме ответа DNS | `--enable-dns-signature` | ENTRY, EXIT |

@@ -1620,6 +1620,7 @@ FEATURES = (
     ("standby-exit", "Резервный EXIT", "standby_exit", "", False),
     ("cold-standby", "Холодный резерв: туннель запасного пути закрыт", "cold_standby", "standby", False),
     ("loss-switch", "Уход с пути, который теряет пакеты", "loss_switch", "standby", False),
+    ("fastest-path", "Выбор самого быстрого и устойчивого пути", "fastest_path", "standby", False),
     ("reverse-probe", "Обратная проверка: запросы EXIT к ENTRY", "reverse_probe", "standby", False),
     ("fallback-transport", "Запасной транспорт туннеля внутри TLS", "fallback_transport", "standby", False),
     ("size-masking", "Маскировка размеров пакетов", "size_masking", "", False),
@@ -1707,6 +1708,10 @@ def build_tree(s: Session) -> Node:
     domain = Ask("domain", "Домен", "domain")
     group_choice = Ask("groups", "Группы", "multi", options=[*DIRECT_GROUPS, ("all", "все группы")])
     path_choice = Ask("path", "Путь", "choice", options=[("primary", "основной EXIT"), ("standby", "резервный EXIT")])
+    # Обычный путь - один из EXIT либо самый быстрый и устойчивый (exit-path prefer auto).
+    prefer_choice = Ask("path", "Обычный путь", "choice", options=[
+        ("primary", "основной EXIT"), ("standby", "резервный EXIT"),
+        ("auto", "самый быстрый и устойчивый, без постоянного пути")])
     # Без имени пути программа берёт путь сама: проверка и учебный переход - тот, что в резерве.
     spare_path = Ask("path", "Путь", "choice", options=[
         ("", "по выбору программы: путь, который сейчас в резерве"), ("primary", "основной EXIT"),
@@ -1969,8 +1974,8 @@ def build_tree(s: Session) -> Node:
             act("Учебное переключение на резервный путь", "exit-path drill {minutes:--minutes}",
                 ask=(Ask("minutes", "На сколько минут", "number", default=5, low=1, high=240),)),
             act("Закрепить путь на время работ", "exit-path use {path}", ask=(path_choice,)),
-            act("Выбрать обычный EXIT", "exit-path prefer {path}", ask=(path_choice,),
-                note="трафик идёт и возвращается на него"),
+            act("Выбрать обычный EXIT", "exit-path prefer {path}", ask=(prefer_choice,),
+                note="трафик идёт и возвращается на него; или самый быстрый путь"),
             act("Вернуть автоматический выбор пути", "exit-path auto"),
             act("Скорость через пути", "exit-path speed {path} {mb:--mb}",
                 ask=(Ask("path", "Путь", "choice", options=[("", "оба пути"), ("primary", "основной EXIT"),
