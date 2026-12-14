@@ -173,6 +173,8 @@ def samples(question: object) -> list:
         return ["example.com"]
     if kind == "domains":
         return [["example.com", "sub.example.org"]]
+    if kind == "names":
+        return [["phone", "tablet"], ["phone"]]
     if kind == "yes":
         return [True, False]
     if kind == "number":
@@ -734,6 +736,81 @@ class DeviceTests(unittest.TestCase):
         # Пустая строка вместо JSON отменяет действие.
         screen = self.screen("entry", ["Все устройства", "3", "8", ""]).run()
         self.assertNotIn("auto", " ".join(map(str, screen.commands)))
+
+    def test_several_vless_devices_in_one_command(self) -> None:
+        batch = "Несколько VLESS-устройств сразу"
+        screen = self.screen("entry", [batch, "1", "Marina_phone Ksenya_phone Pasha", "д", ""])
+        screen.answers = path_keys(screen.session, "Устройства", batch, "Создать несколько устройств") \
+            + ["Marina_phone Ksenya_phone Pasha", "д", ""]
+        screen.run()
+        self.assertIn(["sudo", PASSWORD, "kalimera-on", "front", "vless-user", "create", "Marina_phone", "Ksenya_phone",
+                       "Pasha"], screen.runner.lines)
+        # Повтор имени и недопустимое имя спрашиваются снова.
+        screen = self.screen("entry", [batch])
+        screen.answers = path_keys(screen.session, "Устройства", batch, "Удалить несколько устройств") \
+            + ["Di1 Di1", "Di1 мой", "Di1 Di2 Reserve", "д", ""]
+        screen.run()
+        self.assertEqual(screen.commands, [["kalimera-on", "front", "vless-user", "delete", "Di1", "Di2", "Reserve",
+                                            "--yes"]])
+        self.assertIn("Имя Di1 названо дважды.", screen.text)
+        self.assertIn("Не имя устройства: мой.", screen.text)
+        screen = self.screen("entry", [batch])
+        screen.answers = path_keys(screen.session, "Устройства", batch,
+                                   "Ссылки подписки нескольких устройств, открытые для настройки") \
+            + ["phone tablet", "", ""]
+        screen.run()
+        self.assertEqual(screen.commands, [["kalimera-on", "front", "vless-user", "subscription", "phone", "tablet",
+                                            "--open", "24"]])
+        screen = self.screen("entry", [batch])
+        screen.answers = path_keys(screen.session, "Устройства", batch,
+                                   "Пакет резервов для подписок основного каскада") + ["phone tablet", "д", ""]
+        screen.run()
+        self.assertEqual(screen.commands, [["kalimera-on", "front", "vless-user", "bundle", "phone", "tablet"]])
+
+    def test_reserve_bundle_is_pasted_and_sent_in_stdin(self) -> None:
+        block = [menu_module.BUNDLE_BEGIN, "eJyrVkrLz1eyUkpKLFKqBQAeMQRi", menu_module.BUNDLE_END]
+        batch = "Несколько VLESS-устройств сразу"
+        screen = self.screen("entry", [batch])
+        screen.answers = path_keys(screen.session, "Устройства", batch, "Принять пакет резервов с резервного каскада") \
+            + ["vk$ vless-user bundle phone", *block, "", "д", ""]
+        flushed: list = []
+        with mock.patch.object(menu_module, "drop_pending_input", lambda: flushed.append(True)):
+            screen.run()
+        # Остаток вставки убирается из ввода терминала, а не достаётся вопросу о часах.
+        self.assertEqual(flushed, [True])
+        line = ["sudo", PASSWORD, "kalimera-on", "front", "vless-user", "bundle-import", "--open", "24"]
+        self.assertIn(line, screen.runner.lines)
+        sent = screen.runner.data[screen.runner.lines.index(line)].decode("utf-8")
+        self.assertEqual(sent, "\n".join(["vk$ vless-user bundle phone", *block]) + "\n")
+        # 0 часов - ссылки не открываются.
+        screen = self.screen("entry", [batch])
+        screen.answers = path_keys(screen.session, "Устройства", batch, "Принять пакет резервов с резервного каскада") \
+            + [*block, "0", "д", ""]
+        screen.run()
+        self.assertEqual(screen.commands, [["kalimera-on", "front", "vless-user", "bundle-import"]])
+        # Блок без строки BEGIN не принимается; пустая строка отменяет.
+        screen = self.screen("entry", [batch])
+        screen.answers = path_keys(screen.session, "Устройства", batch, "Принять пакет резервов с резервного каскада") \
+            + [block[1], block[2], ""]
+        screen.run()
+        self.assertEqual(screen.commands, [])
+        self.assertIn("Пакет не принят: нет строки BEGIN", screen.text)
+
+    def test_pasted_block_ends_at_the_end_line(self) -> None:
+        queue: list = []
+
+        def paste(*lines: str) -> object:
+            queue[:] = list(lines)
+            return menu_module.read_block_paste(lambda _prompt: queue.pop(0) if queue else (_ for _ in ()).throw(EOFError))
+
+        begin, end = menu_module.BUNDLE_BEGIN, menu_module.BUNDLE_END
+        self.assertEqual(paste(begin, "QUJD", end, "лишнее"), f"{begin}\nQUJD\n{end}\n")
+        # Строка после END не прочитана.
+        self.assertEqual(queue, ["лишнее"])
+        self.assertIsNone(paste(""))
+        self.assertIsNone(paste())
+        self.assertIsInstance(paste(begin, "QUJD"), ValueError)
+        self.assertIsNone(menu_module.read_block_paste(lambda _prompt: (_ for _ in ()).throw(KeyboardInterrupt)))
 
     def test_pasted_json_ends_when_it_is_complete(self) -> None:
         def paste(*lines: str) -> object:

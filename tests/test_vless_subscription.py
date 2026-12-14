@@ -1363,6 +1363,7 @@ class NginxTemplateTests(unittest.TestCase):
             "if (!-f $request_filename) { return 404; }",
             'if ($host != "origin.example.invalid") { return 404; }',
             "if ($kalimera_subscription_relayed) { return 404; }",
+            "if ($kalimera_subscription_preview) { return 404; }",
             "auth_request /_kalimera_subscription_gate;",
         ]
         positions = [lines.index(line) for line in checks]
@@ -1758,7 +1759,7 @@ class RoleTests(unittest.TestCase):
 
     def test_gateway_names_the_new_commands(self) -> None:
         gateway = (ROOT / "roles/security/templates/kalimera-admin-command.sh.j2").read_text(encoding="utf-8")
-        self.assertIn("Разрешено: vless-user list, create, export, auto, subscription, direct, route, delete", gateway)
+        self.assertIn("Разрешено: vless-user list, create, export, auto, subscription, bundle, bundle-import, direct, route, delete", gateway)
 
 
 class ParserTests(unittest.TestCase):
@@ -1774,7 +1775,8 @@ class ParserTests(unittest.TestCase):
             'subscription.add_argument("--close", action="store_true"',
             "return command_direct(record, users, settings, args.action, args.values)",
             "remember_reserves(record[\"name\"], reserves)",
-            "forget_device(args.name, remaining, settings)",
+            "forget_devices(names, remaining, settings)",
+            "return command_subscriptions(records, users, settings, args.new, args.off, args.open, args.close)",
         ):
             self.assertIn(needle, self.SOURCE)
 
@@ -1782,13 +1784,18 @@ class ParserTests(unittest.TestCase):
         # Прерывание уборки возвращало пользователя, чьи ссылка и свой список уже
         # стёрты; а ключ, оставшийся от оборванного удаления, доставался новому
         # пользователю с тем же именем.
+        # Поведение проверяет tests/test_vless_batch.py (команды целиком); здесь -
+        # порядок шагов в тексте программы.
         delete = self.SOURCE[self.SOURCE.index('state["users"] = remaining'):]
         delete = delete[:delete.index("except BaseException:")]
-        self.assertLess(delete.index("persist_protected_state()"), delete.index("touched = False"))
-        self.assertLess(delete.index("touched = False"), delete.index("forget_device(args.name, remaining, settings)"))
-        create = self.SOURCE[self.SOURCE.index('if args.command == "create":'):self.SOURCE.index('state["users"].append(record)')]
-        self.assertIn("forget_device(args.name, users, settings)", create)
-        self.assertIn("forget_export(args.name)", create)
+        self.assertLess(delete.index("commit_users(state, settings)"), delete.index("touched = False"))
+        self.assertLess(delete.index("touched = False"), delete.index("forget_removed(names, remaining, settings)"))
+        commit = self.SOURCE[self.SOURCE.index("def commit_users("):self.SOURCE.index("def add_users(")]
+        self.assertLess(commit.index("restart_xray()"), commit.index("persist_protected_state()"))
+        create = self.SOURCE[self.SOURCE.index("def add_users("):self.SOURCE.index("def remaining_users(")]
+        self.assertIn("forget_devices(names, users, settings)", create)
+        self.assertIn("forget_exports(names)", create)
+        self.assertLess(create.index("forget_devices("), create.index('state["users"].extend(records)'))
 
     def test_received_list_and_sync_rebuild_the_subscriptions(self) -> None:
         receive = self.SOURCE[self.SOURCE.index("def receive_client_direct("):self.SOURCE.index("def main() -> int:")]

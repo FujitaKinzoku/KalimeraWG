@@ -263,6 +263,10 @@ DIRECT_GROUPS = (
 )
 MAX_PASTE_BYTES = 262144
 MAX_RESERVES = 5
+# Устройств VLESS в одной команде: столько принимают vless-user и канал с ENTRY.
+MAX_VLESS_NAMES = 50
+BUNDLE_BEGIN = "-----BEGIN KALIMERA VLESS RESERVES-----"
+BUNDLE_END = "-----END KALIMERA VLESS RESERVES-----"
 BACK = object()
 # Код «действие не подтверждено»: команда не запускалась.
 DECLINED = -1
@@ -604,6 +608,40 @@ def read_json_paste(read_line: object, limit: int = MAX_PASTE_BYTES) -> object:
                 continue
 
 
+def drop_pending_input() -> None:
+    """Очистить ввод терминала: остаток вставки не достаётся следующим вопросам меню."""
+    try:
+        import termios
+
+        termios.tcflush(sys.stdin.fileno(), termios.TCIFLUSH)
+    except Exception:  # noqa: BLE001 - очистка ввода необязательна
+        pass
+
+
+def read_block_paste(read_line: object, limit: int = MAX_PASTE_BYTES) -> object:
+    """Пакет резервов, вставленный в терминал: ввод кончается строкой END.
+
+    Пустая строка до начала отменяет ввод (None); строки до BEGIN не учитываются.
+    Ошибка ввода - ValueError с пояснением.
+    """
+    lines: list = []
+    size = 0
+    while True:
+        try:
+            line = read_line("")
+        except (EOFError, KeyboardInterrupt, UnicodeError):
+            line = None
+        if line is None or (not line.strip() and not lines):
+            return None if not lines else ValueError("блок не закончен: нет строки END")
+        lines.append(line)
+        size += len(line.encode("utf-8", "replace")) + 1
+        if size > limit:
+            return ValueError("текст слишком большой для пакета")
+        if BUNDLE_END in line:
+            text = "\n".join(lines) + "\n"
+            return text if BUNDLE_BEGIN in text else ValueError("нет строки BEGIN")
+
+
 # --- Меню ---
 
 
@@ -748,6 +786,21 @@ class Menu:
                     names.append(name)
             if not 1 <= len(names) <= (question.high or 200):
                 self.say(f"Доменов за раз: от 1 до {question.high or 200}.", "WARN")
+                return None
+            return names
+        if kind == "names":
+            names = []
+            for word in split_words(answer):
+                if not VLESS_NAME_RE.fullmatch(word):
+                    self.say(f"Не имя устройства: {word}. Имена через пробел: латиница, цифры, _ и -, до 32 знаков.",
+                             "WARN")
+                    return None
+                if word in names:
+                    self.say(f"Имя {word} названо дважды.", "WARN")
+                    return None
+                names.append(word)
+            if not 1 <= len(names) <= MAX_VLESS_NAMES:
+                self.say(f"Устройств за раз: от 1 до {MAX_VLESS_NAMES}.", "WARN")
                 return None
             return names
         if kind == "number":
@@ -1284,6 +1337,33 @@ def add_device_flow(menu: Menu) -> None:
         menu.pause()
 
 
+def bundle_import_flow(menu: Menu) -> None:
+    """Пакет резервов с другого каскада: вставляется здесь и уходит в stdin vless-user bundle-import."""
+    menu.out(*menu.ui.section("ПАКЕТ РЕЗЕРВОВ С РЕЗЕРВНОГО КАСКАДА"))
+    menu.say("На резервном каскаде выполните vless-user bundle ИМЯ... (или возьмите пакет в его меню) и скопируйте "
+             "блок целиком, от строки BEGIN до строки END. Вставьте его сюда; пустая строка - отмена.")
+    while True:
+        pasted = read_block_paste(menu.reader)
+        # Остаток вставки (строки после END или весь блок после отмены пустой
+        # первой строкой) не должен стать ответом на следующий вопрос.
+        drop_pending_input()
+        if pasted is None:
+            menu.say("Отменено.", "muted")
+            return
+        if isinstance(pasted, str):
+            break
+        menu.say(f"Пакет не принят: {pasted}. Скопируйте блок заново целиком.", "WARN")
+    hours = menu.ask(Ask("hours", "На сколько часов открыть ссылки для устройств без профиля (0 - не открывать)",
+                         "number", default=24, low=0, high=24), {})
+    if hours is BACK:
+        menu.say("Отменено.", "muted")
+        return
+    argv = ["vless-user", "bundle-import"] + (["--open", str(hours)] if hours else [])
+    menu.execute(argv, "front", data=pasted.encode("utf-8"),
+                 confirm="Недостающие устройства будут созданы (Xray перезапустится один раз), резервы и ссылки "
+                         "подписки - выданы. Продолжить?")
+
+
 def reserve_flow(menu: Menu, name: str) -> None:
     """Профиль с резервными каскадами: JSON резервов вставляется здесь и уходит в stdin команды."""
     menu.out(*menu.ui.section("ПРОФИЛЬ С РЕЗЕРВНЫМ КАСКАДОМ"))
@@ -1628,6 +1708,8 @@ def build_tree(s: Session) -> Node:
         note="экраны состояния и проверки, ничего не меняют",
     )
 
+    names = Ask("names", "Имена устройств", "names", hint="через пробел")
+    hours = Ask("hours", "На сколько часов открыть", "number", default=24, low=1, high=24)
     devices = section(
         "Устройства",
         scenario("Все устройства и действия с ними", devices_flow, show=entry or front,
@@ -1638,6 +1720,27 @@ def build_tree(s: Session) -> Node:
                  note="имя, вид подключения и профиль; для VLESS - ссылка подписки на час",
                  preview=" · ".join(filter(None, ("vpn-user ИМЯ ПРОФИЛЬ" if entry else "",
                                                   "vless-user create ИМЯ" if s.vless else "")))),
+        section(
+            "Несколько VLESS-устройств сразу",
+            act("Создать несколько устройств", "vless-user create {names}", where="front", ask=(names,),
+                confirm="Xray перезапустится один раз: соединения других устройств прервутся на секунду. "
+                        "Продолжить?",
+                note="одна команда, один перезапуск Xray; ссылки - следующим пунктом"),
+            act("Ссылки подписки нескольких устройств, открытые для настройки",
+                "vless-user subscription {names} --open {hours}", where="front", ask=(names, hours),
+                note="каждая ссылка на время отвечает и из интернета, одному устройству"),
+            act("Пакет резервов для подписок основного каскада", "vless-user bundle {names}", where="front",
+                ask=(names,),
+                confirm="Недостающие устройства будут созданы (Xray перезапустится один раз), профили напечатаны. "
+                        "Продолжить?",
+                note="на РЕЗЕРВНОМ каскаде: недостающие устройства создаются, профили - одним блоком текста"),
+            scenario("Принять пакет резервов с резервного каскада", bundle_import_flow,
+                     note="на ОСНОВНОМ каскаде: устройства, профили AUTO, MAIN и RESERVE, ссылки - одной командой",
+                     preview="vless-user bundle-import --open ЧАСЫ"),
+            act("Удалить несколько устройств", "vless-user delete {names} --yes", where="front", ask=(names,),
+                confirm="Эти устройства потеряют доступ, Xray перезапустится один раз. Удалить?"),
+            note="создать, раздать ссылки, перенести резервы между каскадами, удалить",
+        ) if s.vless else None,
         section(
             "Профиль mobile/AWG3+",
             act("Состояние", "awg-mobile status"),

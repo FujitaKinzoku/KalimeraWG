@@ -318,14 +318,21 @@ class PathSelectorTests(unittest.TestCase):
 
 class RoleTests(unittest.TestCase):
     def test_rejected_vless_command_changes_nothing(self) -> None:
+        # Поведение (отказ ничего не меняет и Xray не перезапускает) проверяет
+        # tests/test_vless_batch.py, выполняя команды целиком. Здесь - порядок в
+        # тексте: все проверки команды стоят до запоминания прежнего состояния,
+        # то есть до первого изменения.
         text = read("roles/front/templates/vless-user.py.j2")
-        body = text[text.index("        touched = False\n"):text.index('if __name__ == "__main__":')]
-        self.assertEqual(body.count("touched = True\n"), 2)
+        main = text[text.index("def main() -> int:"):text.index('if __name__ == "__main__":')]
+        first_change = main.index("previous_state = USERS_FILE.read_bytes()")
+        for check in ("create_names_and_mode(args.names)", "new_records(users, settings, names, mode)",
+                      "remaining_users(users, names)", 'fail("Для удаления повторите команду с --yes", 2)',
+                      "decode_bundle(pasted or \"\")", "bundle_reserves(document, settings)"):
+            self.assertLess(main.index(check), first_change, check)
+        body = main[first_change:]
+        self.assertEqual(body.count("touched = True\n"), 3)
         rollback = body[body.index("        except BaseException:"):]
         self.assertLess(rollback.index("if not touched:\n                raise"), rollback.index("atomic_write(USERS_FILE, previous_state"))
-        # Проверки команды стоят раньше первого изменения.
-        for message in ("уже существует", "не найден", "повторите команду с --yes"):
-            self.assertLess(body.index(message), body.rindex("touched = True\n"))
 
     def test_user_of_a_disabled_mode_does_not_stop_the_command(self) -> None:
         text = read("roles/front/templates/vless-user.py.j2")
@@ -333,8 +340,15 @@ class RoleTests(unittest.TestCase):
         self.assertNotIn("не включён на FRONT", validate)
         self.assertIn('if mode not in ("direct", "cdn"):', validate)
         self.assertIn("def require_enabled_mode(record: dict, settings: dict) -> None:", text)
-        # Профиль выдают три пути: export, auto и ссылка подписки.
-        self.assertEqual(text.count("    require_enabled_mode(record, settings)\n"), 3)
+        # Профиль выдают export, auto, ссылка подписки (одного устройства и
+        # нескольких), пакет резервов и его приём: каждый путь проверяет режим.
+        for function in ("def print_export(", "def print_auto_export(", "def command_subscription(",
+                         "def command_subscriptions(", "def bundle_document("):
+            body = text[text.index(function):]
+            body = body[:body.index("\ndef ", 1)]
+            self.assertIn("require_enabled_mode(record, settings)", body, function)
+        imported = text[text.index("# bundle-import: резервы и ссылки подписки"):text.index("        except BaseException:")]
+        self.assertIn("require_enabled_mode(record, settings)", imported)
 
     def test_disabling_front_reloads_nginx(self) -> None:
         self.assertEqual(

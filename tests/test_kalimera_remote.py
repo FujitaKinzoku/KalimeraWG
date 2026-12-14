@@ -148,6 +148,12 @@ ADMIN = (
     ["vless-user", "direct", "phone", "restore", "vk.com"], ["vless-user", "direct", "phone", "groups", "gov,banks"],
     ["vless-user", "direct", "phone", "groups", "default"], ["vless-user", "direct", "phone", "reset"],
     ["vless-user", "delete", "phone", "--yes"],
+    # Несколько устройств одной командой и пакет резервов между каскадами.
+    ["vless-user", "create", "phone", "tablet"], ["vless-user", "create", "phone", "tablet", "direct"],
+    ["vless-user", "delete", "phone", "tablet", "--yes"], ["vless-user", "subscription", "phone", "tablet"],
+    ["vless-user", "subscription", "phone", "tablet", "--open", "24"],
+    ["vless-user", "subscription", "phone", "tablet", "--close"], ["vless-user", "bundle", "phone"],
+    ["vless-user", "bundle", "phone", "tablet", "laptop"],
     # Отметка плановых работ: её ставит и снимает cascade-maintenance на ENTRY.
     ["cascade-maintenance", "mark", "begin", "60"], ["cascade-maintenance", "mark", "begin", "720"],
     ["cascade-maintenance", "mark", "end"],
@@ -161,6 +167,12 @@ REFUSED = (
     ["vless-user", "direct", "phone", "add"], ["vless-user", "direct", "phone", "add", "bad domain"],
     ["vless-user", "subscription", "phone", "--open", "--open"], ["vless-user", "subscription", "phone", "--force"],
     ["vless-user", "route"], ["vless-user", "route", "--json"],
+    ["vless-user", "create", "phone", "phone"], ["vless-user", "create", "phone", "tablet", "--yes"],
+    ["vless-user", "delete", "--yes"], ["vless-user", "delete", "phone", "phone", "--yes"],
+    ["vless-user", "delete", "phone", "--yes", "tablet"], ["vless-user", "subscription", "phone", "--open", "3", "tablet"],
+    ["vless-user", "bundle"], ["vless-user", "bundle", "phone", "--open"], ["vless-user", "bundle", "phone", "-"],
+    ["vless-user", "bundle-import", "phone"], ["vless-user", "bundle-import", "--open", "--open"],
+    ["vless-user", "bundle-import", "--new"], ["vless-user", "create", *[f"d{index}" for index in range(51)]],
     ["kalimera-secretctl", "unlock"], ["kalimera-secretctl", "adopt"], ["kalimera-secretctl", "link"],
     ["kalimera-secretctl", "seal", "--recovery-share-file", "/tmp/x"],
     ["self-heal", "--scheduled"], ["maintenance", "--scheduled"], ["exit-warp", "tick"], ["exit-warp", "down"],
@@ -195,6 +207,11 @@ class FormTests(unittest.TestCase):
         # Профили резервов идут в stdin: путь к файлу другого сервера не передаётся.
         self.assertEqual(classify(["vless-user", "auto", "phone", "-"]), ("admin", True))
         self.assertEqual(classify(["vless-user", "auto", "phone", "-", "--direct", "none"]), ("admin", True))
+        # Пакет резервов другого каскада - тоже в stdin.
+        for argv in (["vless-user", "bundle-import"], ["vless-user", "bundle-import", "--open"],
+                     ["vless-user", "bundle-import", "--open", "24"]):
+            self.assertEqual(classify(argv), ("admin", True), argv)
+        self.assertEqual(classify(["vless-user", "create", *[f"d{index}" for index in range(50)]]), ("admin", False))
         for argv in REFUSED:
             with self.subTest(refused=argv):
                 self.assertIsNone(classify(argv))
@@ -384,7 +401,7 @@ env | sort >"$state/gateway-env"
 # Свой вывод - терминал или канал.
 if [[ -t 1 ]]; then echo tty >"$state/gateway-tty"; else echo pipe >"$state/gateway-tty"; fi
 case "$1 ${{2:-}}" in
-    'vless-user auto') cat >"$state/gateway-stdin" ;;
+    'vless-user auto'|'vless-user bundle-import') cat >"$state/gateway-stdin" ;;
     'vless-user list') printf 'phone\\tcdn\\n' ;;
     'vless-user export') printf '{{"secret": "профиль"}}\\n'; echo 'пояснение' >&2 ;;
     'self-heal status') printf 'Состояние: включено\\n\\x1b[2Jскрытое\\n' ;;
@@ -524,6 +541,23 @@ class ChannelTests(unittest.TestCase):
                 self.ns["serve"]("view")
             with self.assertRaises(SystemExit):
                 remote["call"]("open", "front", ["vless-user", "list"])
+
+    def test_pasted_bundle_ends_at_its_end_line_and_the_rest_is_dropped(self) -> None:
+        block = (b"-----BEGIN KALIMERA VLESS RESERVES-----\nQUJD\n-----END KALIMERA VLESS RESERVES-----\n")
+        typed = io.BytesIO(block + "Пакет резервов для устройств\n".encode())
+        stdin = mock.Mock(buffer=typed, isatty=lambda: True, fileno=lambda: 0)
+        out, err = Stream(), Stream()
+        environment_ = {"PATH": f"{self.root / 'bin'}{os.pathsep}{os.environ['PATH']}", "TERM": "xterm"}
+        with mock.patch.object(os, "geteuid", return_value=0), mock.patch.object(sys, "stdout", out), \
+                mock.patch.object(sys, "stderr", err), mock.patch.object(sys, "stdin", stdin), \
+                mock.patch.dict(os.environ, environment_), mock.patch("termios.tcflush") as flush:
+            code = self.ns["call"]("password", "front", ["vless-user", "bundle-import", "--open", "24"])
+        self.assertEqual(code, 0, err.text())
+        self.assertEqual((self.root / "gateway-stdin").read_bytes(), block)
+        self.assertEqual(typed.tell(), len(block), "строка после END не прочитана")
+        flush.assert_called_once()
+        self.assertIn("от строки BEGIN до строки END", err.text())
+        self.assertNotIn("Ctrl+D", err.text())
 
     def test_reserve_profiles_travel_in_stdin(self) -> None:
         profiles = json.dumps([{"outbounds": []}]).encode()

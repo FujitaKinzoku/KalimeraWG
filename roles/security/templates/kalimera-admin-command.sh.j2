@@ -253,7 +253,7 @@ case "$command_name" in
         # «vless-user -- client-direct-receive» не должна зависеть от версии.
         for argument in "$@"; do
             if [[ "$argument" == client-direct-receive ]]; then
-                echo 'Разрешено: vless-user list, create, export, auto, subscription, direct, route, delete' >&2
+                echo 'Разрешено: vless-user list, create, export, auto, subscription, bundle, bundle-import, direct, route, delete' >&2
                 exit 2
             fi
         done

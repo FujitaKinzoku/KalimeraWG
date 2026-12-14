@@ -494,7 +494,7 @@ screens are in Russian.
 | Verify the whole cascade (on ENTRY) | `cascade-check` |
 | State of a server | `kalimera-status`, `awg-health --strict`, `server-audit` |
 | AmneziaWG clients | `vpn-user NAME PROFILE`, `vpn-user list`, `vpn-user export NAME`, `vpn-user delete NAME` |
-| VLESS clients (on FRONT) | `vless-user create NAME cdn`, `list`, `export`, `delete` |
+| VLESS clients (on FRONT) | `vless-user create NAME... cdn`, `list`, `export`, `delete NAME... --yes`; subscriptions: `vless-user subscription NAME...`; reserve cascade for many devices: `vless-user bundle` / `bundle-import` |
 | Domain routing | `ru-domain add`, `se-domain add`, `entry-domain add` (for VLESS clients too) |
 | Paths to EXIT (on ENTRY) | `exit-path status`, `exit-path check`, `exit-path drill` |
 | Exit through WARP (on EXIT) | `exit-warp status`, `exit-warp check`, `exit-warp off`, `exit-warp on`, `exit-warp transport masque|wireguard|auto` |

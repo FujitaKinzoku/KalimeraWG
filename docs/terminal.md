@@ -297,6 +297,7 @@ EXIT идёт» или «ТРАФИК ЧЕРЕЗ EXIT НЕ ИДЁТ», «кон�
 ```bash
 vless-user list                      # выполняется на FRONT
 vless-user subscription phone --open
+vless-user bundle-import --open 24   # пакет резервов: вставить блок, ввод кончается строкой END
 exit-warp status                     # выполняется на основном EXIT
 kalimera-on front awg-health --strict
 kalimera-on exit2 exit-warp status   # exit2 - резервный EXIT
