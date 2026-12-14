@@ -1,5 +1,10 @@
 server:
     interface: {{ exit_awg_address | ansible.utils.ipaddr('address') }}
+    # Адрес туннеля занимается и тогда, когда интерфейса ещё нет: при загрузке
+    # Unbound не ждёт awg-quick (иначе цикл порядка systemd, см.
+    # 90-awg-recursive.service.conf.j2), а после перезапуска туннеля сокет на
+    # этом адресе продолжает принимать запросы.
+    ip-freebind: yes
     port: {{ exit_dns_port }}
     access-control: {{ exit_awg_address | ansible.utils.ipaddr('network/prefix') }} allow
     access-control: 0.0.0.0/0 refuse

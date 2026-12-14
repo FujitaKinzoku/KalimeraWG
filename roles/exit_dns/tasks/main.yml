@@ -34,10 +34,12 @@
   failed_when: false
   when: entry_dns_default_via_exit | default(false) | bool
 
-# unbound.service слушает на реальном IP AWG-интерфейса (не на loopback, как
-# на ENTRY), поэтому без явного порядка загрузки systemd может запустить его
-# раньше, чем интерфейс получит адрес - bind падает, юнит остаётся failed
-# после перезагрузки. Restart=on-failure - подстраховка на случай гонки.
+# unbound.service слушает на адресе AWG-интерфейса (не на loopback, как на
+# ENTRY). С userspace-движком он запускается после awg3-transit.service. С
+# kernel-движком порядка после awg-quick@ нет: он замыкал цикл через
+# nss-lookup.target, и при загрузке systemd выбрасывал запуск туннеля или
+# Unbound. Адрес Unbound занимает заранее (ip-freebind). Restart=on-failure -
+# подстраховка.
 - name: "Создание: рекурсивный DNS EXIT сервера - этап 2d"
   ansible.builtin.file:
     path: "/etc/systemd/system/{{ exit_dns_service_name }}.d"
@@ -56,6 +58,15 @@
     mode: "0644"
   register: exit_dns_service_dropin
   when: entry_dns_default_via_exit | default(false) | bool
+
+# Новый порядок должен действовать уже при перезапуске Unbound ниже: иначе
+# systemd перезапустил бы его по прежнему описанию.
+- name: "Применение: рекурсивный DNS EXIT сервера - этап 2f"
+  ansible.builtin.systemd_service:
+    daemon_reload: true
+  when:
+    - entry_dns_default_via_exit | default(false) | bool
+    - exit_dns_service_dropin is changed
 
 # Пакет unbound на Ubuntu 24.04 сам обновляет auto-trust-anchor-file через
 # ExecStartPre=unbound-helper root_trust_anchor_update при каждом запуске
