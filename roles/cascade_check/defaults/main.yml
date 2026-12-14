@@ -26,11 +26,14 @@ cascade_check_remote_view_key_path: /etc/kalimera/cascade-check/remote-view_ed25
 cascade_check_remote_admin_key_dir: /etc/awg/remote-control
 cascade_check_remote_admin_key_path: /etc/awg/remote-control/id_ed25519
 cascade_check_remote_ready_dir: /etc/kalimera/cascade-check/remote
-# Имя этого сервера для ENTRY: front, exit (основной EXIT) или exit2 (резервный).
+# Имя этого сервера для ENTRY: front, exit (основной EXIT), exit2 (резервный) или
+# exit3 (третий).
 cascade_check_remote_target: >-
   {{ 'front' if awg_node_role == 'front'
      else ('exit2' if ((groups['exit'] | default([])) | length > 1
-                       and inventory_hostname == groups['exit'][1]) else 'exit') }}
+                       and inventory_hostname == groups['exit'][1])
+           else ('exit3' if ((groups['exit'] | default([])) | length > 2
+                             and inventory_hostname == groups['exit'][2]) else 'exit')) }}
 cascade_check_user: "{{ security_cascade_report_user }}"
 # Запасной путь управления EXIT через туннель (roles/security/defaults/main.yml):
 # адрес ENTRY внутри туннеля этого EXIT. Считается по переменным inventory, а не
@@ -74,6 +77,21 @@ cascade_check_standby_tunnel_host: >-
      if (awg_node_role | default('') == 'entry'
          and (groups['exit'] | default([]) | length > 1)
          and (hostvars[groups['exit'][1]].security_tunnel_management_enabled | default(true) | bool))
+     else '' }}
+# Третий EXIT - третий сервер группы exit, подключённый после резервного.
+cascade_check_third_present: "{{ (groups['exit'] | default([])) | length > 2 }}"
+cascade_check_third_host: >-
+  {{ hostvars[groups['exit'][2]].ansible_host
+     if (groups['exit'] | default([]) | length > 2) else '' }}
+cascade_check_third_port: >-
+  {{ hostvars[groups['exit'][2]].ssh_listen_port |
+     default(hostvars[groups['exit'][2]].ansible_port | default(22))
+     if (groups['exit'] | default([]) | length > 2) else 22 }}
+cascade_check_third_tunnel_host: >-
+  {{ (entry_third_exit_peer_tunnel_address | default('') | string | trim)
+     if (awg_node_role | default('') == 'entry'
+         and (groups['exit'] | default([]) | length > 2)
+         and (hostvars[groups['exit'][2]].security_tunnel_management_enabled | default(true) | bool))
      else '' }}
 cascade_check_front_present: "{{ (groups['front'] | default([])) | length > 0 }}"
 cascade_check_front_host: >-

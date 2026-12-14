@@ -604,7 +604,10 @@
         ] if security_tunnel_management_source_ipv4 | length > 0 else []) + ([
           (entry_standby_exit_interface | default('awg4') | string),
           (entry_standby_exit_subnet | default('') | string)
-        ] if entry_standby_exit_enabled | default(false) | bool else []))
+        ] if entry_standby_exit_enabled | default(false) | bool else []) + ([
+          (entry_third_exit_interface | default('awg5') | string),
+          (entry_third_exit_subnet | default('') | string)
+        ] if entry_third_exit_enabled | default(false) | bool else []))
         | join('|')) | hash('sha256') }}
 
 - name: "Проверка отпечатка действующей политики UFW"
@@ -1202,7 +1205,9 @@
   loop: >-
     {{ [entry_wan_interface, entry_exit_interface, entry_ru_proxy_interface] +
        ([entry_standby_exit_interface | default('awg4')]
-        if entry_standby_exit_enabled | default(false) | bool else []) }}
+        if entry_standby_exit_enabled | default(false) | bool else []) +
+       ([entry_third_exit_interface | default('awg5')]
+        if entry_third_exit_enabled | default(false) | bool else []) }}
   when: awg_node_role == 'entry'
 
 - name: "Запрет доступа обычных AWG-клиентов к cloud metadata"
@@ -1400,6 +1405,27 @@
     - awg_node_role == 'entry'
     - entry_standby_exit_enabled | default(false) | bool
 
+- name: "Запрет доступа клиентских зон к служебной подсети третьего EXIT"
+  community.general.ufw:
+    rule: deny
+    route: true
+    insert: 1
+    interface_in: "{{ item.interface }}"
+    from_ip: "{{ item.subnet }}"
+    to_ip: "{{ entry_third_exit_subnet }}"
+    comment: Изоляция служебного AWG третьего EXIT
+  loop: >-
+    {{
+      [{'interface': entry_client_interface, 'subnet': entry_client_subnet}] +
+      ([{'interface': entry_mobile_client_interface, 'subnet': entry_mobile_client_subnet}]
+       if entry_mobile_client_available | default(false) | bool else []) +
+      ([{'interface': entry_legacy_client_interface, 'subnet': entry_legacy_client_subnet}]
+       if entry_legacy_client_available | default(false) | bool else [])
+    }}
+  when:
+    - awg_node_role == 'entry'
+    - entry_third_exit_enabled | default(false) | bool
+
 - name: "Запрет пересылки между клиентскими AWG-зонами"
   community.general.ufw:
     rule: deny
@@ -1466,7 +1492,9 @@
   loop: >-
     {{ [entry_wan_interface, entry_exit_interface, entry_ru_proxy_interface] +
        ([entry_standby_exit_interface | default('awg4')]
-        if entry_standby_exit_enabled | default(false) | bool else []) }}
+        if entry_standby_exit_enabled | default(false) | bool else []) +
+       ([entry_third_exit_interface | default('awg5')]
+        if entry_third_exit_enabled | default(false) | bool else []) }}
   when:
     - awg_node_role == 'entry'
     - entry_legacy_client_available | default(false) | bool
@@ -1482,7 +1510,9 @@
   loop: >-
     {{ [entry_wan_interface, entry_exit_interface, entry_ru_proxy_interface] +
        ([entry_standby_exit_interface | default('awg4')]
-        if entry_standby_exit_enabled | default(false) | bool else []) }}
+        if entry_standby_exit_enabled | default(false) | bool else []) +
+       ([entry_third_exit_interface | default('awg5')]
+        if entry_third_exit_enabled | default(false) | bool else []) }}
   when:
     - awg_node_role == 'entry'
     - entry_mobile_client_available | default(false) | bool

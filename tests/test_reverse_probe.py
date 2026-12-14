@@ -1894,7 +1894,8 @@ class WizardQuestionTests(unittest.TestCase):
         return [call.args[0] for call in self.asked.call_args_list]
 
     def test_question_is_asked_only_with_a_standby_exit_and_its_default_is_no(self) -> None:
-        result = self.ask([True, False, True, True, False], object())
+        # Резервный EXIT - да, транспорт - нет, третий EXIT - нет, функции - да.
+        result = self.ask([True, False, False, True, True, False], object())
         self.assertIs(result.reverse_probe, True)
         self.assertEqual(self.asked.call_args_list[-2], mock.call(deploy.REVERSE_PROBE_QUESTION, False))
         result = self.ask([False, True, False], None)
@@ -1905,7 +1906,7 @@ class WizardQuestionTests(unittest.TestCase):
         self.assertNotIn(deploy.REVERSE_PROBE_QUESTION, self.questions())
 
     def test_general_yes_does_not_cover_the_measurement(self) -> None:
-        result = self.ask([True, False, True, False, False], object())
+        result = self.ask([True, False, False, True, False, False], object())
         self.assertIs(result.reverse_probe, False)
         self.assertTrue(result.loss_switch and result.cold_standby)
 

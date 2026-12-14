@@ -1136,7 +1136,7 @@ class InstallerColdTests(InstallerCase):
         self.assertIn("нет · действует вместе с резервным EXIT", source)
 
     def test_clean_install_has_the_mode_without_a_question(self) -> None:
-        with mock.patch.object(deploy, "prompt_bool", side_effect=[True, False, True, False, False]) as asked, \
+        with mock.patch.object(deploy, "prompt_bool", side_effect=[True, False, False, True, False, False]) as asked, \
                 mock.patch.object(deploy, "ask_install_standby_exit", return_value=object()), \
                 mock.patch.object(deploy, "ui_panel"), mock.patch("builtins.print"):
             result = deploy.ask_install_resilience("exit.invalid", {22}, set(), True)
@@ -1148,7 +1148,8 @@ class InstallerColdTests(InstallerCase):
     def test_clean_install_writes_only_a_refusal(self) -> None:
         # Отказаться можно в подробных вопросах мастера.
         # После холодного резерва - выбор самого быстрого пути.
-        answers = [True, False, False, True, True, True, False, True, False, False]
+        # После запасного транспорта - третий EXIT (нет).
+        answers = [True, False, False, False, True, True, True, False, True, False, False]
         with mock.patch.object(deploy, "prompt_bool", side_effect=answers) as asked, \
                 mock.patch.object(deploy, "ask_install_standby_exit", return_value=object()), \
                 mock.patch.object(deploy, "ui_panel"), mock.patch("builtins.print"):

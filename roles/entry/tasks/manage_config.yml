@@ -77,6 +77,9 @@
             else [])
            + ([entry_standby_exit_interface | default('awg4')]
               if ((groups['exit'] | default([]))[1:2] | intersect(kalimera_tunnel_managed_hosts | default([])) | length > 0)
+              else [])
+           + ([entry_third_exit_interface | default('awg5')]
+              if ((groups['exit'] | default([]))[2:3] | intersect(kalimera_tunnel_managed_hosts | default([])) | length > 0)
               else []))
 
     - name: "Создание: ENTRY сервер - этап 8"

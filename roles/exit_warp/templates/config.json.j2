@@ -6,7 +6,8 @@
 #}
 {% set exits = (groups | default({})).get('exit', []) %}
 {% set server_label = '' if exits | length < 2
-   else ('основной EXIT' if (inventory_hostname | default('')) == exits[0] else 'резервный EXIT') %}
+   else ('основной EXIT' if (inventory_hostname | default('')) == exits[0]
+         else ('третий EXIT' if (exit_path_name | default('')) == 'third' else 'резервный EXIT')) %}
 {#
   Адреса серверов каскада: соединения к ним выходят с адреса этого EXIT, мимо
   WARP. ENTRY - адрес, с которым он соединяется с EXIT; второй EXIT - адрес из

@@ -60,6 +60,9 @@ TARGETS = {
 {% if cascade_check_standby_present | default(false) | bool %}
     "exit2": ({{ cascade_check_standby_host | default('') | trim | to_json }}, {{ cascade_check_standby_port | default(22) | int }}),
 {% endif %}
+{% if cascade_check_third_present | default(false) | bool %}
+    "exit3": ({{ cascade_check_third_host | default('') | trim | to_json }}, {{ cascade_check_third_port | default(22) | int }}),
+{% endif %}
 {% if cascade_check_front_present | default(false) | bool %}
     "front": ({{ cascade_check_front_host | default('') | trim | to_json }}, {{ cascade_check_front_port | default(22) | int }}),
 {% endif %}
@@ -72,6 +75,9 @@ TUNNEL_HOSTS = {
     "exit": {{ cascade_check_exit_tunnel_host | default('') | trim | to_json }},
 {% if cascade_check_standby_present | default(false) | bool %}
     "exit2": {{ cascade_check_standby_tunnel_host | default('') | trim | to_json }},
+{% endif %}
+{% if cascade_check_third_present | default(false) | bool %}
+    "exit3": {{ cascade_check_third_tunnel_host | default('') | trim | to_json }},
 {% endif %}
 }
 # Открывает туннель пути, который отдыхает в холодном резерве (резервный EXIT).
@@ -89,8 +95,8 @@ ROUTE_PROBE_SECONDS = 5
 # Туннель пути в холодном резерве открывается на 180 секунд; пока команда идёт
 # через туннель, он открывается заново раз в две минуты.
 ROUTE_HOLD_REFRESH_SECONDS = 120
-TARGET_NAMES = ("front", "exit", "exit2")
-TARGET_ALIASES = {"standby": "exit2", "exit1": "exit", "primary": "exit"}
+TARGET_NAMES = ("front", "exit", "exit2", "exit3")
+TARGET_ALIASES = {"standby": "exit2", "exit1": "exit", "primary": "exit", "third": "exit3"}
 
 MAX_REQUEST_BYTES = 1572864
 MAX_INPUT_BYTES = 1048576
@@ -535,6 +541,8 @@ def target_title(target: str) -> str:
         return "FRONT"
     if target == "exit2":
         return "резервный EXIT"
+    if target == "exit3":
+        return "третий EXIT"
     return "основной EXIT" if "exit2" in TARGETS else "EXIT"
 
 
@@ -743,11 +751,16 @@ def call(tier: str, target: str, argv: list) -> int:
         fail("Команды других серверов каскада выполняются с ENTRY.", 2)
     target = TARGET_ALIASES.get(target, target)
     if target not in TARGET_NAMES:
-        fail("Сервер: front, exit или exit2 (резервный EXIT). Пример: kalimera-on front awg-health --strict", 2)
+        fail("Сервер: front, exit, exit2 (резервный EXIT) или exit3 (третий EXIT). Пример: kalimera-on front "
+             "awg-health --strict", 2)
     if not ENABLED:
         fail("Команды других серверов с ENTRY выключены (cascade_check_remote_enabled).", 2)
     if target not in TARGETS:
-        fail("В каскаде нет FRONT." if target == "front" else "В каскаде нет резервного EXIT.", 2)
+        fail(
+            "В каскаде нет FRONT." if target == "front"
+            else ("В каскаде нет третьего EXIT." if target == "exit3" else "В каскаде нет резервного EXIT."),
+            2,
+        )
     verdict = classify(argv) if valid_arguments(argv) else None
     if verdict is None:
         fail("С ENTRY на другом сервере выполняются такие команды:\n" + FORMS_TEXT, 2)
@@ -1002,7 +1015,7 @@ def main() -> int:
     if len(arguments) >= 4 and arguments[0] == "call" and arguments[1] == "--tier" \
             and arguments[2] in ("open", "password") and arguments[3] == "--":
         if len(arguments) < 6:
-            fail("Использование: kalimera-on front|exit|exit2 КОМАНДА [АРГУМЕНТЫ]\n" + FORMS_TEXT, 2)
+            fail("Использование: kalimera-on front|exit|exit2|exit3 КОМАНДА [АРГУМЕНТЫ]\n" + FORMS_TEXT, 2)
         return call(arguments[2], arguments[4], arguments[5:])
     print(USAGE, file=sys.stderr)
     return 2

@@ -88,6 +88,16 @@
       {{ (hostvars[groups['exit'][1]].ssh_listen_port |
           default(hostvars[groups['exit'][1]].ansible_port | default(22)))
          if groups['exit'] | default([]) | length > 1 else 22 }}
+    # Третий EXIT: адрес, интерфейс на ENTRY и порт SSH - для карты каскада.
+    terminal_summary_third_exit_host: >-
+      {{ hostvars[groups['entry'][0]].entry_third_exit_public_ipv4 | default('')
+         if hostvars[groups['entry'][0]].entry_third_exit_enabled | default(false) | bool else '' }}
+    terminal_summary_third_exit_interface: >-
+      {{ hostvars[groups['entry'][0]].entry_third_exit_interface | default('awg5') }}
+    terminal_summary_third_exit_ssh_port: >-
+      {{ (hostvars[groups['exit'][2]].ssh_listen_port |
+          default(hostvars[groups['exit'][2]].ansible_port | default(22)))
+         if groups['exit'] | default([]) | length > 2 else 22 }}
     terminal_summary_front_site: >-
       {{ hostvars[groups['front'][0]].front_site_enabled | default(false) | bool
          if groups['front'] | default([]) | length > 0 else false }}
@@ -96,6 +106,8 @@
     # и FRONT, поэтому значения берутся у ENTRY.
     terminal_summary_standby_exit: >-
       {{ hostvars[groups['entry'][0]].entry_standby_exit_enabled | default(false) | bool }}
+    terminal_summary_third_exit: >-
+      {{ hostvars[groups['entry'][0]].entry_third_exit_enabled | default(false) | bool }}
     terminal_summary_loss_switch: >-
       {{ hostvars[groups['entry'][0]].entry_exit_path_loss_switch_enabled | default(false) | bool }}
     terminal_summary_fastest_path: >-

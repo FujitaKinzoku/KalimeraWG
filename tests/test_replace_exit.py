@@ -435,7 +435,11 @@ class CommandTests(unittest.TestCase):
         ).read_text(encoding="utf-8")
         # Команда передаёт рабочую учётную запись новому серверу, поэтому
         # выполняется только с паролем sudo.
-        self.assertIn("'--resume --replace-front'|'--resume --enable-standby-exit'|'--resume --replace-exit')", gateway)
+        self.assertIn(
+            "'--resume --replace-front'|'--resume --enable-standby-exit'|'--resume --enable-third-exit'|"
+            "'--resume --replace-exit')",
+            gateway,
+        )
         self.assertIn('password_only "kalimera-deploy $*" ;;', gateway)
         self.assertIn("--replace-exit,", gateway)
 

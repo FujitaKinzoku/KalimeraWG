@@ -981,6 +981,8 @@ class StagedRun:
         self.notes: list[str] = []
         self.actions: list[tuple[Callable[..., object], tuple[object, ...]]] = []
         self.standby: StandbyExitServer | None = None
+        # Третий EXIT, названный в этом запуске: ключ ставится после вопросов.
+        self.third: StandbyExitServer | None = None
         # Ключи SOAX, выпущенные в этом запуске (docs/soax-package.md): их секрет
         # только в копии inventory, и при остановке до записи они остаются у SOAX.
         self.soax_keys: list[str] = []
@@ -4455,18 +4457,21 @@ def ask_standby_exit_server(default_new_port: int, taken_addresses: set[str]) ->
 
 
 def prepare_standby_exit_server(
-    server: StandbyExitServer, ssh_public: Path, ssh_private: Path
+    server: StandbyExitServer, ssh_public: Path, ssh_private: Path, role: str = "резервный EXIT"
 ) -> StandbyExitServer:
-    """Поставить на новый сервер управляющий ключ и узнать исходный адрес SSH-сеанса."""
+    """Поставить на новый сервер управляющий ключ и узнать исходный адрес SSH-сеанса.
+
+    role - как сервер назван в сообщениях: резервный или третий EXIT.
+    """
     password = bootstrap_key(
-        server.host, server.user, server.port, server.password, ssh_public, "резервный EXIT"
+        server.host, server.user, server.port, server.password, ssh_public, role
     )
     automation_source_ipv4 = remote_observed_ssh_source_ipv4(
         server.host, server.user, server.port, ssh_private
     )
     if not automation_source_ipv4:
-        fail("Резервный EXIT не подтвердил исходный IPv4 управляющего SSH-сеанса")
-    require_exit_address_usable(server.host, server.user, server.port, ssh_private, "резервный EXIT")
+        fail(f"{role[:1].upper()}{role[1:]} не подтвердил исходный IPv4 управляющего SSH-сеанса")
+    require_exit_address_usable(server.host, server.user, server.port, ssh_private, role)
     return server._replace(password=password, automation_source_ipv4=automation_source_ipv4)
 
 
@@ -4774,6 +4779,11 @@ def disable_standby_exit(production: Path, vault_password: Path) -> bool:
     if not host_present and not entry_keys:
         print("Резервный EXIT не подключён: отключать нечего.")
         return False
+    if third_exit_configured(hosts_document):
+        fail(
+            "В каскаде есть третий EXIT: роли считают резервным второй сервер группы, третьим - "
+            "третий. Сначала отключите третий: kalimera-deploy --resume --disable-third-exit"
+        )
     if standby_exit_carries_traffic(entry_vars):
         fail(
             "Зарубежный трафик сейчас идёт через резервный EXIT, отключение оборвало бы "
@@ -4834,6 +4844,385 @@ def disable_standby_exit(production: Path, vault_password: Path) -> bool:
     inventory_updated(
         f"Production inventory обновлён: резервный EXIT ({address}) отключён; второй "
         "туннель и переключатель путей на ENTRY снимет текущий deploy."
+    )
+    return True
+
+
+# --- Третий EXIT ---
+#
+# Ещё один резерв (docs/standby-exit.md, «Третий EXIT»). Подключается к каскаду, где
+# уже есть основной и резервный EXIT, третьим хостом группы exit и устроен так же,
+# как резервный: свой туннель на ENTRY (awg5), свои ключи, подсеть, порт и профиль
+# маскировки. Переключатель путей знает его как путь third. Отключается он раньше
+# резервного: роли считают резервным второй сервер группы, третьим - третий.
+
+THIRD_EXIT_HOST = "exit-third-managed"
+THIRD_EXIT_INTERFACE = "awg5"
+THIRD_EXIT_VAULT_KEYS = (
+    "vault_awg_entry_third_exit_private_key",
+    "vault_awg_entry_third_exit_peer_public_key",
+    "vault_awg_entry_third_exit_psk",
+    "vault_awg_entry_third_exit_entry_public_key",
+    "vault_awg_third_header_protection_key",
+    "vault_awg_third_exit_private_key",
+    "vault_third_exit_peers",
+    "vault_exit_third_become_password",
+)
+
+
+def third_exit_configured(hosts_document: dict) -> bool:
+    exit_hosts = (
+        hosts_document.get("all", {}).get("children", {}).get("exit", {}).get("hosts", {})
+    )
+    return isinstance(exit_hosts, dict) and THIRD_EXIT_HOST in exit_hosts
+
+
+def third_exit_carries_traffic(entry_vars: dict) -> bool:
+    """Идёт ли зарубежный трафик через третий EXIT прямо сейчас (файл переключателя на ENTRY)."""
+    state_dir = Path(str(entry_vars.get("entry_exit_path_state_dir") or "/run/kalimera-exit-path"))
+    interface = str(entry_vars.get("entry_third_exit_interface") or THIRD_EXIT_INTERFACE)
+    try:
+        return (state_dir / "active").read_text(encoding="utf-8").strip() == interface
+    except OSError:
+        return False
+
+
+def ask_third_exit_server(default_new_port: int, taken_addresses: set[str]) -> StandbyExitServer:
+    """Спросить адрес и вход нового третьего EXIT; на сервере ничего не меняется."""
+    host = prompt("IP-адрес или DNS-имя третьего EXIT")
+    if not host:
+        fail("Необходимо указать адрес третьего EXIT")
+    require_public_endpoint(host, "Адрес третьего EXIT")
+    ipv4 = resolve_single_public_ipv4(host, "Адрес третьего EXIT")
+    if ipv4 in taken_addresses:
+        fail("Этот адрес уже занят другим сервером каскада: третьему EXIT нужен отдельный сервер")
+    user = prompt("Пользователь SSH третьего EXIT", "root")
+    port = prompt_port("Текущий SSH-порт третьего EXIT", 22)
+    new_port = prompt_port("Новый управляемый SSH-порт третьего EXIT", default_new_port)
+    if new_port < 1024:
+        fail("Управляемый SSH-порт третьего EXIT должен находиться в диапазоне 1024–65535")
+    password = prompt_secret("Пароль SSH третьего EXIT (ввод скрыт): ")
+    if not password:
+        fail("Начальный пароль SSH третьего EXIT не может быть пустым")
+    return StandbyExitServer(host, ipv4, user, port, new_port, password)
+
+
+def enable_third_exit(
+    production: Path,
+    vault_password: Path,
+    server: StandbyExitServer | None = None,
+    tls_name: str | None = None,
+) -> bool:
+    """Добавить третий EXIT к production inventory.
+
+    Новый сервер входит в группу exit третьим хостом. ENTRY получает третий туннель,
+    переключатель путей - путь third; основной и резервный EXIT, клиентские ключи и
+    конфиги не меняются. server передаёт мастер чистой установки.
+    """
+    hosts_path = production / "hosts.yml"
+    all_path = production / "group_vars" / "all" / "main.yml"
+    entry_path = production / "group_vars" / "entry.yml"
+    exit_path = production / "group_vars" / "exit.yml"
+    if not all(path.is_file() for path in (hosts_path, all_path, entry_path, exit_path)):
+        fail("Для подключения третьего EXIT нужен установленный production inventory")
+    if not vault_password.is_file():
+        fail("Для подключения третьего EXIT нужен пароль Ansible Vault")
+
+    hosts_document = load_yaml(hosts_path)
+    children = hosts_document.setdefault("all", {}).setdefault("children", {})
+    exit_hosts = children.get("exit", {}).get("hosts", {})
+    if third_exit_configured(hosts_document):
+        print("Третий EXIT уже подключён к production inventory; повторное включение не требуется.")
+        return False
+    if not isinstance(exit_hosts, dict) or list(exit_hosts) != ["exit-managed", STANDBY_EXIT_HOST]:
+        fail(
+            "Третий EXIT подключается к каскаду с основным и резервным EXIT. Сначала подключите "
+            "резервный: kalimera-deploy --resume --enable-standby-exit"
+        )
+    entry_vars = load_yaml(entry_path)
+    exit_vars = load_yaml(exit_path)
+    all_vars = load_yaml(all_path)
+    if entry_vars.get("awg3_transit_enabled", False) or exit_vars.get("awg3_transit_enabled", False):
+        fail(
+            "Третий EXIT работает только с kernel-модулем AmneziaWG. Межсерверный канал "
+            "этого каскада на userspace-движке: переключите его scripts/toggle-transit-engine.py."
+        )
+    if not entry_vars.get("entry_manage_awg_configs", False):
+        fail("Третий EXIT требует, чтобы конфигурации AWG на ENTRY вёл установщик")
+    standby = exit_hosts[STANDBY_EXIT_HOST] if isinstance(exit_hosts[STANDBY_EXIT_HOST], dict) else {}
+
+    taken_addresses = {
+        str(entry_vars.get("security_interserver_peer_ipv4", "")),
+        str(exit_vars.get("security_interserver_peer_ipv4", "")),
+        str(entry_vars.get("front_public_ipv4", "")),
+        str(entry_vars.get("entry_standby_exit_public_ipv4", "")),
+        str(standby.get("ansible_host", "")),
+    }
+    prepared = server is not None
+    if server is None:
+        ui_panel(
+            "ТРЕТИЙ EXIT: ЕЩЁ ОДИН ЗАРУБЕЖНЫЙ СЕРВЕР",
+            [
+                "ENTRY держит туннель до всех трёх серверов. Трафик идёт через один из них,",
+                "остальные отдыхают в холодном резерве; при отказе или деградации трафик",
+                "уходит на следующий. Клиентские конфиги не меняются. Сервер должен быть у",
+                "другого хостера и в другой сети, чем основной и резервный EXIT, с чистой",
+                "Ubuntu 24.04. Учётные записи на нём будут те же, что на основном EXIT.",
+            ],
+            "cyan",
+        )
+        server = ask_third_exit_server(
+            int(exit_hosts["exit-managed"].get("ssh_listen_port", 56777)), taken_addresses
+        )
+    elif server.ipv4 in taken_addresses:
+        fail("Этот адрес уже занят другим сервером каскада: третьему EXIT нужен отдельный сервер")
+    elif not server.automation_source_ipv4:
+        fail("Третий EXIT не подготовлен: исходный IPv4 управляющего SSH-сеанса неизвестен")
+    third_ipv4 = server.ipv4
+
+    # Запасной транспорт включён: третьему EXIT нужно своё имя и свой сертификат.
+    # Мастер чистой установки передаёт имя, уже сверенное с адресом сервера.
+    if not all_vars.get("transit_tls_enabled"):
+        tls_name = ""
+    else:
+        if tls_name is None:
+            tls_name = prompt(f"Имя запасного транспорта для третьего EXIT ({third_ipv4})")
+        tls_name = str(tls_name).strip().lower().rstrip(".")
+        names = {
+            str(values.get("transit_tls_server_name") or "")
+            for values in exit_hosts.values()
+            if isinstance(values, dict)
+        }
+        problem = transit_tls_name_problem(tls_name, "третьего EXIT", third_ipv4, names - {""})
+        if problem:
+            fail(problem)
+
+    network = standby_transit_network(
+        [
+            exit_vars.get("exit_awg_subnet"),
+            entry_vars.get("entry_standby_exit_subnet"),
+            standby.get("exit_awg_subnet"),
+            entry_vars.get("entry_client_subnet"),
+            entry_vars.get("entry_legacy_client_subnet"),
+            entry_vars.get("entry_mobile_client_subnet"),
+            entry_vars.get("entry_ru_tun_address"),
+        ]
+    )
+    exit_tunnel_ip, entry_tunnel_ip = list(network.hosts())[:2]
+    exit_listen_port = int(exit_vars.get("exit_awg_listen_port", 443))
+    used_ports = {
+        int(entry_vars.get(key) or 0)
+        for key in (
+            "awg3_transit_listen_port",
+            "entry_standby_exit_listen_port",
+            "security_interserver_listen_port",
+            "entry_awg0_listen_port",
+            "entry_legacy_client_listen_port",
+            "entry_mobile_client_listen_port",
+            "entry_mobile_legacy_internal_port",
+        )
+    }
+    entry_listen_port = max(
+        int(entry_vars.get("awg3_transit_listen_port") or 39745),
+        int(entry_vars.get("entry_standby_exit_listen_port") or 0),
+    ) + 1
+    while entry_listen_port in used_ports:
+        entry_listen_port += 1
+    if entry_listen_port > 65535:
+        fail("Не найден свободный UDP-порт ENTRY для туннеля третьего EXIT")
+    profile = standby_transit_profile(entry_vars.get("entry_awg1_obfuscation"))
+
+    ssh_private = Path.home() / ".ssh" / "awg-iac-production"
+    ssh_public = Path(str(ssh_private) + ".pub")
+    if not ssh_private.is_file() or not ssh_public.is_file():
+        fail("Не найден управляющий SSH-ключ awg-iac-production")
+    if not prepared:
+        entry_hosts = children.get("entry", {}).get("hosts", {})
+        if isinstance(entry_hosts, dict) and any(
+            isinstance(values, dict) and values.get("ansible_connection") == "local"
+            for values in entry_hosts.values()
+        ):
+            confirm_standby_route(third_ipv4, server.port, "третий EXIT")
+        else:
+            print("Маршрут от ENTRY до нового сервера не проверен: установщик запущен не на ENTRY.")
+        if STAGED_RUN is None:
+            server = prepare_standby_exit_server(server, ssh_public, ssh_private, "третий EXIT")
+        else:
+            # Общий запуск нескольких функций: ключ ставится после последнего вопроса.
+            STAGED_RUN.third = server
+
+    entry_private = awg_private_key()
+    exit_private = awg_private_key()
+    transit_psk = awg_psk()
+    vault_updates: dict[str, object] = {
+        "vault_awg_entry_third_exit_private_key": entry_private,
+        "vault_awg_entry_third_exit_peer_public_key": awg_public_key(exit_private),
+        "vault_awg_entry_third_exit_psk": transit_psk,
+        "vault_awg_entry_third_exit_entry_public_key": awg_public_key(entry_private),
+        "vault_awg_third_header_protection_key": awg_private_key(),
+        "vault_awg_third_exit_private_key": exit_private,
+        "vault_third_exit_peers": [
+            {
+                "name": "entry",
+                "public_key": awg_public_key(entry_private),
+                "allowed_ips": [f"{entry_tunnel_ip}/32"],
+                "preshared_key": transit_psk,
+            }
+        ],
+    }
+    if server.user != "root":
+        vault_updates["vault_exit_third_become_password"] = server.password
+    if tls_name:
+        material = dict(read_production_vault(production, vault_password).get(TRANSIT_TLS_VAULT_KEY) or {})
+        private_key, certificate = transit_tls_certificate(tls_name)
+        material[THIRD_EXIT_HOST] = {
+            "uuid": str(uuid.uuid4()),
+            "certificate": certificate,
+            "private_key": private_key,
+        }
+        vault_updates[TRANSIT_TLS_VAULT_KEY] = material
+    update_production_vault(production, vault_password, vault_updates)
+
+    entry_vars.update(
+        {
+            "entry_third_exit_enabled": True,
+            "entry_third_exit_interface": THIRD_EXIT_INTERFACE,
+            "entry_third_exit_host": THIRD_EXIT_HOST,
+            "entry_third_exit_public_ipv4": third_ipv4,
+            "entry_third_exit_endpoint": f"{third_ipv4}:{exit_listen_port}",
+            "entry_third_exit_listen_port": entry_listen_port,
+            "entry_third_exit_tunnel_address": f"{entry_tunnel_ip}/32",
+            "entry_third_exit_peer_tunnel_address": str(exit_tunnel_ip),
+            "entry_third_exit_subnet": str(network),
+            "entry_third_exit_obfuscation": profile,
+        }
+    )
+    yaml_write(entry_path, entry_vars)
+
+    third_vars: dict[str, object] = {
+        "ansible_host": third_ipv4,
+        "ansible_user": server.user,
+        "ansible_port": server.port,
+        "ansible_become": True,
+        "ansible_ssh_private_key_file": str(ssh_private),
+        "ssh_listen_port": server.new_port,
+        "security_allow_ssh_port_change": server.port != server.new_port,
+        "security_automation_source_ipv4": server.automation_source_ipv4,
+        # Резерв, как и резервный EXIT; какой именно - говорит exit_path_name.
+        "exit_standby": True,
+        "exit_path_name": "third",
+        "awg_interserver_entry_address": f"{entry_tunnel_ip}/32",
+        "exit_awg_address": f"{exit_tunnel_ip}/{network.prefixlen}",
+        "exit_awg_subnet": str(network),
+        "exit_awg_obfuscation": profile,
+        "awg3_transit_address": f"{exit_tunnel_ip}/{network.prefixlen}",
+        "awg3_peer_endpoint_port": entry_listen_port,
+        "awg3_peer_tunnel_address": str(entry_tunnel_ip),
+        "awg3_transit_allowed_ips": [f"{entry_tunnel_ip}/32"],
+        "awg3_transit_obfuscation": profile,
+        "awg3_transit_private_key": "{{ vault_awg_third_exit_private_key }}",
+        "awg3_transit_peer_public_key": "{{ vault_awg_entry_third_exit_entry_public_key }}",
+        "vault_awg_exit_private_key": "{{ vault_awg_third_exit_private_key }}",
+        "vault_exit_peers": "{{ vault_third_exit_peers }}",
+        "vault_awg3_header_protection_key": "{{ vault_awg_third_header_protection_key }}",
+        "runtime_secrets_advertise_ipv4": third_ipv4,
+    }
+    if server.user != "root":
+        third_vars["ansible_become_password"] = "{{ vault_exit_third_become_password }}"
+    if tls_name:
+        third_vars["transit_tls_server_name"] = tls_name
+    children["exit"]["hosts"][THIRD_EXIT_HOST] = third_vars
+    yaml_write(hosts_path, hosts_document)
+
+    if all_vars.get("security_finalize_admin_access") is not False:
+        all_vars["security_finalize_admin_access"] = False
+        yaml_write(all_path, all_vars)
+
+    inventory_updated(
+        "Production inventory обновлён: добавлен третий EXIT "
+        f"({third_ipv4}); он будет установлен текущим deploy."
+    )
+    return True
+
+
+def finish_staged_third_exit(production: Path, vault_password: Path, server: StandbyExitServer) -> None:
+    """Поставить ключ на третий EXIT, названный в общем запуске нескольких функций."""
+    ssh_private = Path.home() / ".ssh" / "awg-iac-production"
+    prepared = prepare_standby_exit_server(
+        server, Path(str(ssh_private) + ".pub"), ssh_private, "третий EXIT"
+    )
+    hosts_path = production / "hosts.yml"
+    hosts_document = load_yaml(hosts_path)
+    third = hosts_document["all"]["children"]["exit"]["hosts"][THIRD_EXIT_HOST]
+    third["security_automation_source_ipv4"] = prepared.automation_source_ipv4
+    yaml_write(hosts_path, hosts_document)
+    if prepared.user != "root":
+        update_production_vault(
+            production, vault_password, {"vault_exit_third_become_password": prepared.password}
+        )
+
+
+def disable_third_exit(production: Path, vault_password: Path) -> bool:
+    """Отключить третий EXIT: каскад возвращается к основному и резервному.
+
+    Меняются только inventory и Vault; третий туннель на ENTRY снимает обычный deploy.
+    Сам сервер не изменяется.
+    """
+    hosts_path = production / "hosts.yml"
+    entry_path = production / "group_vars" / "entry.yml"
+    if not hosts_path.is_file() or not entry_path.is_file() or not vault_password.is_file():
+        fail("Для отключения третьего EXIT нужны production inventory и пароль Vault")
+    hosts_document = load_yaml(hosts_path)
+    entry_vars = load_yaml(entry_path)
+    host_present = third_exit_configured(hosts_document)
+    entry_keys = [key for key in entry_vars if key.startswith("entry_third_exit_")]
+    if not host_present and not entry_keys:
+        print("Третий EXIT не подключён: отключать нечего.")
+        return False
+    if third_exit_carries_traffic(entry_vars):
+        fail(
+            "Зарубежный трафик сейчас идёт через третий EXIT, отключение оборвало бы его. "
+            "Сначала переведите трафик на другой сервер: состояние - exit-path status, "
+            "закрепить основной путь - exit-path use primary"
+        )
+    third: dict = {}
+    if host_present:
+        candidate = hosts_document["all"]["children"]["exit"]["hosts"][THIRD_EXIT_HOST]
+        third = candidate if isinstance(candidate, dict) else {}
+    address = str(third.get("ansible_host") or entry_vars.get("entry_third_exit_public_ipv4") or "")
+    ui_panel(
+        "ОТКЛЮЧЕНИЕ ТРЕТЬЕГО EXIT",
+        [
+            f"Сервер {address} выводится из каскада. ENTRY снимает третий туннель,",
+            "зарубежный трафик идёт через основной и резервный EXIT. Клиентские",
+            "конфиги не меняются. Сам сервер не изменяется: на нём остаются ключи его",
+            "туннеля, его доля ключа хранилища и зашифрованная копия состояния",
+            "контроллера. После отключения удалите сервер у хостера.",
+        ],
+        "yellow",
+    )
+    if not prompt_bool("Отключить третий EXIT", False):
+        print("Третий EXIT оставлен подключённым.")
+        raise SystemExit(0)
+    if host_present:
+        del hosts_document["all"]["children"]["exit"]["hosts"][THIRD_EXIT_HOST]
+        yaml_write(hosts_path, hosts_document)
+    if entry_keys:
+        for key in entry_keys:
+            del entry_vars[key]
+        yaml_write(entry_path, entry_vars)
+    vault_updates: dict[str, object] = {}
+    material = read_production_vault(production, vault_password).get(TRANSIT_TLS_VAULT_KEY)
+    if isinstance(material, dict) and THIRD_EXIT_HOST in material:
+        vault_updates[TRANSIT_TLS_VAULT_KEY] = {
+            host: value for host, value in material.items() if host != THIRD_EXIT_HOST
+        }
+    update_production_vault(production, vault_password, vault_updates, remove=THIRD_EXIT_VAULT_KEYS)
+    ports = {int(third.get(key) or 22) for key in ("ansible_port", "ssh_listen_port")}
+    outside_inventory(forget_ssh_host, address, ports)
+    inventory_updated(
+        f"Production inventory обновлён: третий EXIT ({address}) отключён; третий туннель "
+        "на ENTRY снимет текущий deploy."
     )
     return True
 
@@ -4969,6 +5358,8 @@ def enable_fallback_transport(
         )
     exit_hosts = hosts_document["all"]["children"]["exit"]["hosts"]
     servers = list(TRANSIT_TLS_SERVERS)
+    if third_exit_configured(hosts_document):
+        servers.append((THIRD_EXIT_HOST, "третьего EXIT"))
     for host, _title in servers:
         if not isinstance(exit_hosts.get(host), dict):
             fail(f"В inventory нет сервера {host}")
@@ -5039,6 +5430,10 @@ class InstallResilience(NamedTuple):
     reverse_probe: bool = False
     # Выбор самого быстрого пути до EXIT: только с резервным EXIT.
     fastest_path: bool = False
+    # Третий EXIT: только вместе с резервным; имя запасного транспорта для него,
+    # если транспорт включён.
+    third: StandbyExitServer | None = None
+    third_tls_name: str = ""
 
 
 def ask_install_standby_exit(
@@ -5069,6 +5464,41 @@ def ask_install_standby_exit(
         if not prompt_bool("Указать резервный EXIT заново (нет - установить каскад без него)", True):
             print("Каскад будет установлен без резервного EXIT и запасного транспорта.")
             return None
+
+
+def ask_install_third_exit(
+    default_new_port: int, taken_addresses: set[str], check_route: bool
+) -> StandbyExitServer | None:
+    """Спросить третий EXIT в мастере установки; None - каскад ставится без него."""
+    while True:
+        try:
+            server = ask_third_exit_server(default_new_port, taken_addresses)
+        except SystemExit as error:
+            print(str(error))
+            server = None
+        if server is not None and check_route:
+            verdict = standby_route_verdict(server.ipv4, server.port, "третий EXIT")
+            if verdict == "silent":
+                print(standby_route_silent_message(server.ipv4, server.port))
+            if verdict in ("silent", "declined"):
+                server = None
+        elif server is not None:
+            print("Маршрут от ENTRY до третьего EXIT не проверен: установщик запущен не на ENTRY.")
+        if server is not None:
+            return server
+        if not prompt_bool("Указать третий EXIT заново (нет - установить каскад без него)", True):
+            print("Каскад будет установлен без третьего EXIT.")
+            return None
+
+
+def ask_install_third_tls_name(address: str, taken: set[str]) -> str:
+    """Имя запасного транспорта для третьего EXIT; спрашивается, пока не подойдёт."""
+    while True:
+        name = prompt(f"Имя для третьего EXIT ({address})").strip().lower().rstrip(".")
+        problem = transit_tls_name_problem(name, "третьего EXIT", address, taken, "введите имя заново")
+        if not problem:
+            return name
+        print(problem)
 
 
 def ask_install_transit_tls(
@@ -5142,6 +5572,8 @@ def ask_install_resilience(
             "Холодный резерв - туннель до сервера, который не несёт трафик, закрыт между",
             "проверками: постоянного второго канала с адреса ENTRY нет. Действует вместе",
             "с резервным EXIT; выключается командой --disable-cold-standby.",
+            "Третий EXIT - ещё один резерв к резервному: трафик идёт через самый",
+            "быстрый из трёх, остальные отдыхают. Спрашивается после резервного.",
             "Обратная проверка - измерение для каскада с резервным EXIT: сервер,",
             "который перестал слышать ENTRY, сам отправляет ему короткие запросы, и по",
             "ним видно, односторонняя ли блокировка. Спрашивается отдельно.",
@@ -5159,6 +5591,12 @@ def ask_install_resilience(
             {"exit-managed": exit_address, STANDBY_EXIT_HOST: standby.ipv4},
             exit_ssh_ports | {standby.port, standby.new_port},
         )
+    third: StandbyExitServer | None = None
+    third_tls_name = ""
+    if standby is not None and prompt_bool("Подключить третий EXIT", False):
+        third = ask_install_third_exit(default_standby_port, taken_addresses | {standby.ipv4}, check_route)
+    if third is not None and transit_tls is not None:
+        third_tls_name = ask_install_third_tls_name(third.ipv4, set(transit_tls.names.values()))
     features = "маскировку размеров пакетов, зарубежный DNS через EXIT"
     if standby is not None:
         features += ", уход с теряющего пути, холодный резерв и выбор самого быстрого пути"
@@ -5182,7 +5620,7 @@ def ask_install_resilience(
     exit_warp = confirm_exit_warp()
     return InstallResilience(
         standby, transit_tls, size_masking, dns_via_exit, loss_switch, cold_standby, exit_warp,
-        reverse_probe, fastest_path,
+        reverse_probe, fastest_path, third, third_tls_name,
     )
 
 
@@ -5191,6 +5629,8 @@ def install_resilience_summary(resilience: InstallResilience) -> str:
     parts: list[str] = []
     if resilience.standby is not None:
         parts.append(f"резервный EXIT ({resilience.standby.ipv4})")
+        if resilience.third is not None:
+            parts.append(f"третий EXIT ({resilience.third.ipv4})")
         if resilience.transit_tls is not None:
             parts.append(f"запасной транспорт на TCP/{resilience.transit_tls.port}")
         if resilience.loss_switch:
@@ -5229,6 +5669,10 @@ def apply_install_resilience(
         enable_standby_exit(inventory, vault_password, resilience.standby)
         if resilience.transit_tls is not None:
             enable_fallback_transport(inventory, vault_password, resilience.transit_tls)
+        # Третий EXIT - после транспорта: его имя транспорта дописывается к уже
+        # включённому.
+        if resilience.third is not None:
+            enable_third_exit(inventory, vault_password, resilience.third, resilience.third_tls_name)
         # Новому серверу нужны доля ключа хранилища, ключ обмена долями и те же
         # учётные записи, что у основного EXIT.
         ensure_runtime_secret_material(inventory, vault_password)
@@ -6435,6 +6879,104 @@ def split_runtime_secret(
     return shares
 
 
+# Поле ssss для 256-битного секрета: GF(2^256) по многочлену
+# x^256 + x^10 + x^5 + x^2 + 1. При пороге 2 ssss-split строит f(x) = x^2 + c1*x + c0,
+# доля номер i - это f(i). Двух долей хватает, чтобы досчитать любую другую: так к
+# набору добавляются доли для новых серверов, а ключ, выданные доли и аварийная
+# копия владельца остаются прежними.
+SSSS_FIELD_BITS = 256
+SSSS_FIELD_MODULUS = (1 << 256) | (1 << 10) | (1 << 5) | (1 << 2) | 1
+RUNTIME_SHARE_RE = re.compile(r"(kalimerawgruntimev1)-([1-9][0-9]*)-([0-9a-f]+)")
+
+
+def ssss_multiply(left: int, right: int) -> int:
+    product = 0
+    while right:
+        if right & 1:
+            product ^= left
+        right >>= 1
+        left <<= 1
+        if left >> SSSS_FIELD_BITS:
+            left ^= SSSS_FIELD_MODULUS
+    return product
+
+
+def ssss_inverse(value: int) -> int:
+    # value^(2^256 - 2): обратный элемент в поле из 2^256 элементов.
+    result, power = 1, (1 << SSSS_FIELD_BITS) - 2
+    while power:
+        if power & 1:
+            result = ssss_multiply(result, value)
+        value = ssss_multiply(value, value)
+        power >>= 1
+    return result
+
+
+def ssss_share_at(first: tuple[int, int], second: tuple[int, int], index: int) -> int:
+    """Значение доли номер index по двум долям того же набора (порог 2)."""
+    (x1, y1), (x2, y2) = first, second
+    # f(x) - x^2 - прямая: она проходит через обе известные точки.
+    line1 = y1 ^ ssss_multiply(x1, x1)
+    line2 = y2 ^ ssss_multiply(x2, x2)
+    denominator = ssss_inverse(x1 ^ x2)
+    line = ssss_multiply(line1, ssss_multiply(index ^ x2, denominator)) ^ ssss_multiply(
+        line2, ssss_multiply(index ^ x1, denominator)
+    )
+    return line ^ ssss_multiply(index, index)
+
+
+def runtime_shares_combine_to(first: str, second: str, key_sha256: str) -> bool:
+    """Открывают ли две доли ключ с этой контрольной суммой (настоящий ssss-combine)."""
+    command = require_command("ssss-combine")
+    result = subprocess.run(
+        [command, "-t", "2", "-x", "-Q"],
+        input=f"{first}\n{second}\n",
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    if result.returncode != 0:
+        return False
+    for candidate in re.findall(
+        r"(?<![0-9a-f])[0-9a-f]{64}(?![0-9a-f])", (result.stdout + "\n" + result.stderr).lower()
+    ):
+        if hashlib.sha256(bytes.fromhex(candidate)).hexdigest() == key_sha256:
+            return True
+    return False
+
+
+def extend_runtime_shares(shares: list[str], total: int, key_sha256: object) -> list[str]:
+    """Досчитать доли с номерами len(shares)+1..total на той же прямой.
+
+    Прежние доли не меняются. Каждая новая доля проверяется настоящим
+    ssss-combine: вместе с долей ENTRY она должна открыть тот же ключ.
+    """
+    if not (len(shares) < total <= 16):
+        fail("Допустимо не больше 16 долей ключа хранилища")
+    parsed = []
+    for position, share in enumerate(shares, start=1):
+        match = RUNTIME_SHARE_RE.fullmatch(str(share))
+        if not match or int(match.group(2)) != position:
+            fail("Доли ключа хранилища повреждены: новую долю досчитать нельзя")
+        parsed.append((int(match.group(2)), int(match.group(3), 16), len(match.group(3))))
+    first, second = parsed[0][:2], parsed[1][:2]
+    # Все прежние доли должны лежать на одной прямой - иначе досчитанная доля
+    # не подойдёт к части серверов.
+    if any(ssss_share_at(first, second, index) != value for index, value, _width in parsed):
+        fail("Доли ключа хранилища не согласованы между собой: новую долю досчитать нельзя")
+    if not isinstance(key_sha256, str) or not re.fullmatch(r"[0-9a-f]{64}", key_sha256):
+        fail("В хранилище нет контрольной суммы ключа: новую долю досчитать нельзя")
+    width = parsed[0][2]
+    extended = list(shares)
+    for index in range(len(shares) + 1, total + 1):
+        value = ssss_share_at(first, second, index)
+        share = f"kalimerawgruntimev1-{index}-{value:0{width}x}"
+        if not runtime_shares_combine_to(share, shares[0], key_sha256):
+            fail("Досчитанная доля ключа хранилища не прошла проверку ssss-combine; inventory не изменён")
+        extended.append(share)
+    return extended
+
+
 def runtime_secrets_advertise_address(host_values: dict, host: str) -> str:
     """Адрес, с которого сервер запрашивает доли ключа у остальных.
 
@@ -6510,13 +7052,21 @@ def ensure_runtime_secret_material(production: Path, vault_password: Path) -> bo
         ).hexdigest()
         document["vault_runtime_secret_shares"] = shares
         changed = True
-    # Последняя доля - внешняя аварийная копия владельца и серверу не выдаётся.
-    # Остальные раздаются серверам: с резервным EXIT их четыре из пяти.
+    # Аварийная копия владельца серверам не выдаётся. Это последняя доля набора
+    # на момент его создания (пятая из пяти); номер записан в хранилище, когда к
+    # набору досчитывались доли.
+    owner_index = document.get("vault_runtime_secret_owner_share_index")
+    if not isinstance(owner_index, int) or not 1 <= owner_index <= len(shares):
+        owner_index = len(shares)
+    # Пятому серверу (третий EXIT рядом с FRONT) доли не хватает: она досчитывается
+    # на той же прямой, выданные доли и копия владельца остаются прежними.
     if len(active_hosts) > len(shares) - 1:
-        fail(
-            "Для серверов не хватает уникальных Shamir-долей с сохранением "
-            "аварийной доли владельца"
+        shares = extend_runtime_shares(
+            shares, len(active_hosts) + 1, document.get("vault_runtime_secret_key_sha256")
         )
+        document["vault_runtime_secret_shares"] = shares
+        document["vault_runtime_secret_owner_share_index"] = owner_index
+        changed = True
 
     exchange_private = document.get("vault_runtime_exchange_private_keys")
     exchange_public = document.get("vault_runtime_exchange_public_keys")
@@ -6584,12 +7134,15 @@ def ensure_runtime_secret_material(production: Path, vault_password: Path) -> bo
         current_index = host_values_of(host).get("runtime_secrets_share_index")
         if (
             isinstance(current_index, int)
-            and 1 <= current_index < len(shares)
+            and 1 <= current_index <= len(shares)
+            and current_index != owner_index
             and current_index not in assigned_indices.values()
         ):
             assigned_indices[host] = current_index
     free_indices = [
-        index for index in range(1, len(shares)) if index not in assigned_indices.values()
+        index
+        for index in range(1, len(shares) + 1)
+        if index != owner_index and index not in assigned_indices.values()
     ]
     for host in active_hosts:
         if host not in assigned_indices:
@@ -7548,6 +8101,20 @@ def set_size_masking(production: Path, enabled: bool) -> bool:
             entry_vars["entry_standby_exit_obfuscation"], standby_headers
         )
 
+    # Канал до третьего EXIT: свой набор H.
+    if third_exit_configured(hosts_document):
+        third = hosts_document["all"]["children"]["exit"]["hosts"][THIRD_EXIT_HOST]
+        if not isinstance(third, dict) or not isinstance(third.get("exit_awg_obfuscation"), dict) \
+                or not isinstance(entry_vars.get("entry_third_exit_obfuscation"), dict):
+            fail("В inventory нет профиля канала до третьего EXIT: выполните kalimera-deploy --resume")
+        third_headers = awg_single_headers()
+        for key in SIZE_MASKING_EXIT_TRANSIT_KEYS:
+            if isinstance(third.get(key), dict):
+                third[key] = awg_profile_with_single_headers(third[key], third_headers)
+        entry_vars["entry_third_exit_obfuscation"] = awg_profile_with_single_headers(
+            entry_vars["entry_third_exit_obfuscation"], third_headers
+        )
+
     if has_mobile:
         entry_vars["entry_mobile_awg_obfuscation"] = awg_profile_with_single_headers(
             entry_vars["entry_mobile_awg_obfuscation"], awg_single_headers()
@@ -7587,7 +8154,7 @@ def awg_profile_with_signature(profile: dict, signature: str) -> dict:
 
 
 def signature_state(production: Path) -> dict[str, str]:
-    """Вид I1 по inventory: пути до EXIT (primary, standby) и клиентские профили.
+    """Вид I1 по inventory: пути до EXIT (primary, standby, third) и клиентские профили.
 
     Профиль без I1 в состояние не входит: у него нечего менять.
     """
@@ -7599,6 +8166,8 @@ def signature_state(production: Path) -> dict[str, str]:
             break
     if isinstance(entry_vars.get("entry_standby_exit_obfuscation"), dict):
         state["standby"] = awg_signature_kind(entry_vars["entry_standby_exit_obfuscation"].get("i1"))
+    if isinstance(entry_vars.get("entry_third_exit_obfuscation"), dict):
+        state["third"] = awg_signature_kind(entry_vars["entry_third_exit_obfuscation"].get("i1"))
     for name, key in SIGNATURE_CLIENT_KEYS.items():
         profile = entry_vars.get(key)
         if isinstance(profile, dict) and str(profile.get("i1") or ""):
@@ -7643,7 +8212,7 @@ def set_dns_signature(production: Path, dns: bool) -> bool:
     if not pending:
         print(f"I1 всех профилей уже имеет вид «{title}».")
         return False
-    transit_pending = bool(pending & {"primary", "standby"})
+    transit_pending = bool(pending & {"primary", "standby", "third"})
     clients_pending = bool(pending & set(SIGNATURE_CLIENT_KEYS))
 
     lines = (
@@ -7688,6 +8257,17 @@ def set_dns_signature(production: Path, dns: bool) -> bool:
                 standby[key] = awg_profile_with_signature(standby[key], standby_signature)
         entry_vars["entry_standby_exit_obfuscation"] = awg_profile_with_signature(
             entry_vars["entry_standby_exit_obfuscation"], standby_signature
+        )
+    if "third" in pending and third_exit_configured(hosts_document):
+        third = hosts_document["all"]["children"]["exit"]["hosts"][THIRD_EXIT_HOST]
+        if not isinstance(third, dict) or not isinstance(entry_vars.get("entry_third_exit_obfuscation"), dict):
+            fail("В inventory нет профиля канала до третьего EXIT: выполните kalimera-deploy --resume")
+        third_signature = awg_signature(kind)
+        for key in SIZE_MASKING_EXIT_TRANSIT_KEYS:
+            if isinstance(third.get(key), dict):
+                third[key] = awg_profile_with_signature(third[key], third_signature)
+        entry_vars["entry_third_exit_obfuscation"] = awg_profile_with_signature(
+            entry_vars["entry_third_exit_obfuscation"], third_signature
         )
     for name, key in SIGNATURE_CLIENT_KEYS.items():
         if name in pending:
@@ -9125,6 +9705,21 @@ def show_deployment_summary(production: Path) -> None:
                 f"{entry_vars.get('entry_standby_exit_endpoint')} · {transit_label}",
             )
         )
+    third_node = children["exit"]["hosts"].get(THIRD_EXIT_HOST)
+    if isinstance(third_node, dict):
+        access_rows.insert(
+            3,
+            (
+                "SSH третьего EXIT",
+                f"{admin_user}@{third_node['ansible_host']}:{third_node['ansible_port']}",
+            ),
+        )
+        access_rows.append(
+            (
+                "Канал до третьего EXIT",
+                f"{entry_vars.get('entry_third_exit_endpoint')} · {transit_label}",
+            )
+        )
 
     # Что включено сверх базового каскада. У выключенного назван флаг, которым оно
     # включается: значение короткое, чтобы перенос строки не разорвал флаг.
@@ -9136,6 +9731,12 @@ def show_deployment_summary(production: Path) -> None:
             f"{standby_node['ansible_host']}; учётные записи как на основном EXIT"
             if isinstance(standby_node, dict)
             else "нет · --enable-standby-exit",
+        ),
+        (
+            "Третий EXIT",
+            f"{third_node['ansible_host']}; учётные записи как на основном EXIT"
+            if isinstance(third_node, dict)
+            else ("нет · --enable-third-exit" if isinstance(standby_node, dict) else "нет"),
         ),
         (
             "Запасной транспорт",
@@ -9768,6 +10369,7 @@ DEFERRAL_BLOCKING_FLAGS = (
     ("--commit-front-replacement", "commit_front_replacement"),
     ("--rollback-front-replacement", "rollback_front_replacement"), ("--replace-exit", "replace_exit"),
     ("--enable-standby-exit", "enable_standby_exit"), ("--disable-standby-exit", "disable_standby_exit"),
+    ("--enable-third-exit", "enable_third_exit"), ("--disable-third-exit", "disable_third_exit"),
     ("--enable-front", "enable_front"), ("--enable-mobile", "enable_mobile"),
 )
 
@@ -10383,6 +10985,7 @@ SERVER_NAMES = {
     # С резервным EXIT серверы группы exit перезагружаются по именам хостов.
     "exit-managed": "EXIT",
     "exit-standby-managed": "EXIT резервный",
+    "exit-third-managed": "EXIT третий",
 }
 
 
@@ -10520,7 +11123,7 @@ def reboot_drain_enabled(production: Path) -> bool:
 
 
 def reboot_exit_path(hosts_document: dict, group: str) -> str:
-    """Путь переключателя для сервера из плана перезагрузки: primary или standby.
+    """Путь переключателя для сервера из плана перезагрузки: primary, standby или third.
 
     Пусто - сервер не EXIT либо EXIT в каскаде один: уводить трафик некуда.
     """
@@ -10529,7 +11132,9 @@ def reboot_exit_path(hosts_document: dict, group: str) -> str:
     if len(exit_hosts) < 2 or group not in exit_hosts:
         return ""
     values = exit_hosts[group]
-    return "standby" if isinstance(values, dict) and values.get("exit_standby") else "primary"
+    if not isinstance(values, dict) or not values.get("exit_standby"):
+        return "primary"
+    return "third" if values.get("exit_path_name") == "third" else "standby"
 
 
 def exit_path_answer(arguments: list[str]) -> tuple[int, str]:
@@ -11507,6 +12112,7 @@ def require_restored_access(hosts_document: dict) -> None:
 # функция названа в списке перед deploy.
 FEATURE_TITLES = {
     "standby-exit": "резервный EXIT",
+    "third-exit": "третий EXIT",
     "fallback-transport": "запасной транспорт туннеля",
     "loss-switch": "уход с теряющего пути",
     "fastest-path": "выбор самого быстрого пути",
@@ -11525,7 +12131,7 @@ FEATURE_TITLES = {
 }
 # Функции, которые работают только с резервным EXIT.
 FEATURES_NEEDING_STANDBY_EXIT = (
-    "fallback-transport", "loss-switch", "fastest-path", "cold-standby", "reverse-probe",
+    "third-exit", "fallback-transport", "loss-switch", "fastest-path", "cold-standby", "reverse-probe",
 )
 
 
@@ -11571,8 +12177,11 @@ FEATURE_SWITCHES: tuple[FeatureSwitch, ...] = (
         "--disable-fallback-transport",
         lambda production, vault: disable_fallback_transport(production, vault),
     ),
+    # Третий EXIT отключается раньше резервного и подключается после него.
+    FeatureSwitch("--disable-third-exit", lambda production, vault: disable_third_exit(production, vault)),
     FeatureSwitch("--disable-standby-exit", lambda production, vault: disable_standby_exit(production, vault)),
     FeatureSwitch("--enable-standby-exit", lambda production, vault: enable_standby_exit(production, vault)),
+    FeatureSwitch("--enable-third-exit", lambda production, vault: enable_third_exit(production, vault)),
     FeatureSwitch(
         "--enable-fallback-transport",
         lambda production, vault: enable_fallback_transport(production, vault),
@@ -11782,6 +12391,15 @@ def apply_feature_switches(
                 )
                 print()
                 finish_staged_standby_exit(staged, vault_password, run.standby)
+            if run.third is not None:
+                stopped_note = (
+                    "Запуск остановлен до записи: ни одна из названных функций не включена "
+                    "и не выключена, их изменения в inventory не записаны. На новый "
+                    f"третий EXIT ({run.third.ipv4}) мог быть поставлен управляющий "
+                    "SSH-ключ; больше на этом сервере ничего не изменено."
+                )
+                print()
+                finish_staged_third_exit(staged, vault_password, run.third)
         except SystemExit as stopped:
             if isinstance(stopped.code, str):
                 raise SystemExit(f"{stopped.code}\n{run.stop_note(stopped_note)}") from None
@@ -11859,6 +12477,17 @@ def report_feature_completion(runs: list[argparse.Namespace]) -> bool:
                 "Резервный EXIT отключён, каскад проверен. Зарубежный трафик идёт только "
                 "через основной EXIT. Отключённый сервер удалите у хостера или "
                 "переустановите на нём систему."
+            )
+        elif getattr(args, "enable_third_exit", False):
+            print(
+                "Третий EXIT подключён, каскад проверен. Учётные записи на нём те же, что на "
+                "основном EXIT. Переключатель путей знает три пути: exit-path status; "
+                "учебное переключение на третий: exit-path drill third."
+            )
+        elif getattr(args, "disable_third_exit", False):
+            print(
+                "Третий EXIT отключён, каскад проверен. Зарубежный трафик идёт через основной "
+                "и резервный EXIT. Отключённый сервер удалите у хостера."
             )
         elif args.replace_exit:
             print(
@@ -12201,6 +12830,22 @@ def run_installer() -> None:
         help=(
             "при --resume отключить резервный EXIT: каскад возвращается к одному "
             "зарубежному серверу; сам отключённый сервер не изменяется"
+        ),
+    )
+    parser.add_argument(
+        "--enable-third-exit",
+        action="store_true",
+        help=(
+            "при --resume подключить третий EXIT: ещё один резерв к каскаду с резервным EXIT; "
+            "интерактивно запросит данные подключения, клиентские конфиги не меняются"
+        ),
+    )
+    parser.add_argument(
+        "--disable-third-exit",
+        action="store_true",
+        help=(
+            "при --resume отключить третий EXIT: остаются основной и резервный; сам "
+            "отключённый сервер не изменяется"
         ),
     )
     parser.add_argument(
@@ -12756,6 +13401,8 @@ def run_installer() -> None:
         for name, value in (
             ("--enable-standby-exit", args.enable_standby_exit),
             ("--disable-standby-exit", args.disable_standby_exit),
+            ("--enable-third-exit", args.enable_third_exit),
+            ("--disable-third-exit", args.disable_third_exit),
             ("--enable-fallback-transport", args.enable_fallback_transport),
             ("--disable-fallback-transport", args.disable_fallback_transport),
             ("--enable-front-site", args.enable_front_site),
@@ -13007,10 +13654,14 @@ def run_installer() -> None:
                 # повторяется, а итог после deploy печатается по каждой команде.
                 completion_runs.append(single_switch_arguments(switch))
                 setattr(args, switch.attribute, False)
+        if args.disable_third_exit:
+            disable_third_exit(production, vault_password)
         if args.enable_standby_exit:
             enable_standby_exit(production, vault_password)
         if args.disable_standby_exit:
             disable_standby_exit(production, vault_password)
+        if args.enable_third_exit:
+            enable_third_exit(production, vault_password)
         if args.replace_exit:
             replace_exit(production, vault_password)
         if args.enable_fallback_transport:
@@ -13963,6 +14614,10 @@ def run_installer() -> None:
         resilience = resilience._replace(
             standby=prepare_standby_exit_server(resilience.standby, ssh_public, ssh_private)
         )
+    if resilience.third is not None:
+        resilience = resilience._replace(
+            third=prepare_standby_exit_server(resilience.third, ssh_public, ssh_private, "третий EXIT")
+        )
 
     # Не полагаться на адрес локального интерфейса: при SNAT, floating IP или
     # сложной сети хостинга удалённый sshd может видеть другой source IPv4.
@@ -14011,6 +14666,8 @@ def run_installer() -> None:
         observed_sources.add(front_automation_source_ipv4)
     if resilience.standby is not None:
         observed_sources.add(resilience.standby.automation_source_ipv4)
+    if resilience.third is not None:
+        observed_sources.add(resilience.third.automation_source_ipv4)
     print(
         "Фактический IPv4 управляющего SSH подтверждён серверами: "
         + ", ".join(sorted(observed_sources))

@@ -35,6 +35,12 @@
       - entry_standby_exit_host | default('') in groups['exit']
       - vault_transit_tls is mapping
       - transit_tls_local_ports.primary | int != transit_tls_local_ports.standby | int
+      # Третий EXIT: свой сервер и свой локальный порт.
+      - >-
+        not (entry_third_exit_enabled | default(false) | bool) or
+        (entry_third_exit_host | default('') in groups['exit'] and
+         (transit_tls_local_ports.third | default(20445) | int) not in
+         [transit_tls_local_ports.primary | int, transit_tls_local_ports.standby | int])
       - transit_tls_retest_hour_utc is none or (transit_tls_retest_hour_utc | int >= 0 and transit_tls_retest_hour_utc | int <= 23)
     fail_msg: >-
       Запасной транспорт требует резервный EXIT (транспортом управляет переключатель
@@ -294,12 +300,14 @@
       address: "{{ hostvars[item.host].ansible_host }}"
       server_name: "{{ hostvars[item.host].transit_tls_server_name }}"
       awg_port: "{{ hostvars[item.host].exit_awg_listen_port | default(443) }}"
-      local_port: "{{ transit_tls_local_ports[item.name] }}"
+      local_port: "{{ transit_tls_local_ports[item.name] | default(20445 if item.name == 'third' else none) }}"
       uuid: "{{ vault_transit_tls[item.host].uuid }}"
       certificate: "{{ vault_transit_tls[item.host].certificate }}"
-  loop:
-    - {name: primary, host: "{{ groups['exit'][0] }}"}
-    - {name: standby, host: "{{ entry_standby_exit_host | default('') }}"}
+  loop: >-
+    {{ [{'name': 'primary', 'host': groups['exit'][0]},
+        {'name': 'standby', 'host': entry_standby_exit_host | default('')}]
+       + ([{'name': 'third', 'host': entry_third_exit_host | default('')}]
+          if entry_third_exit_enabled | default(false) | bool else []) }}
   loop_control:
     label: "{{ item.name }}"
   no_log: true
@@ -363,7 +371,7 @@
   ansible.builtin.file:
     path: "/run/ansible-transit-tls-{{ item }}.json"
     state: absent
-  loop: [primary, standby]
+  loop: [primary, standby, third]
   changed_when: false
   when: awg_node_role == 'entry'
 
@@ -474,7 +482,7 @@
   ansible.builtin.systemd_service:
     name: "{{ transit_tls_client_unit | replace('@.service', '@' ~ item ~ '.service') }}"
     state: stopped
-  loop: [primary, standby]
+  loop: [primary, standby, third]
   failed_when: false
   when:
     - not (transit_tls_enabled | bool)
@@ -509,7 +517,29 @@
     - "/etc/systemd/system/{{ transit_tls_client_unit }}"
     - "{{ transit_tls_config_dir }}/transit-primary.json"
     - "{{ transit_tls_config_dir }}/transit-standby.json"
+    - "{{ transit_tls_config_dir }}/transit-third.json"
   notify: Перечитать модули systemd запасного транспорта
   when:
     - not (transit_tls_enabled | bool)
     - awg_node_role == 'entry'
+
+# Третий EXIT отключён, а запасной транспорт остался: экземпляр службы его пути
+# и его конфигурация больше не нужны.
+- name: Остановка запасного транспорта отключённого третьего EXIT
+  ansible.builtin.systemd_service:
+    name: "{{ transit_tls_client_unit | replace('@.service', '@third.service') }}"
+    state: stopped
+  failed_when: false
+  when:
+    - transit_tls_enabled | bool
+    - awg_node_role == 'entry'
+    - not (entry_third_exit_enabled | default(false) | bool)
+
+- name: Удаление конфигурации запасного транспорта отключённого третьего EXIT
+  ansible.builtin.file:
+    path: "{{ transit_tls_config_dir }}/transit-third.json"
+    state: absent
+  when:
+    - transit_tls_enabled | bool
+    - awg_node_role == 'entry'
+    - not (entry_third_exit_enabled | default(false) | bool)

@@ -614,7 +614,7 @@ class ChannelTests(unittest.TestCase):
         for name in ("moon", "entry", "", "front;id"):
             code, _out, err = self.call("open", name, "vless-user", "list")
             self.assertEqual(code, 2, name)
-            self.assertIn("front, exit или exit2", err)
+            self.assertIn("front, exit, exit2 (резервный EXIT) или exit3 (третий EXIT)", err)
         without = program("entry", front=False, standby=False)
         with mock.patch.object(os, "geteuid", return_value=0), contextlib.redirect_stderr(io.StringIO()) as err:
             for target in ("front", "exit2", "standby"):
@@ -905,10 +905,15 @@ class WiringTests(unittest.TestCase):
         stale = tasks["Удаление отметок канала для серверов, которых нет в каскаде"]
         env = environment()
         loop = lambda **scope: env.from_string(stale["loop"]).render(**scope)  # noqa: E731
-        self.assertEqual(loop(cascade_check_front_present=True, cascade_check_standby_present=True).strip(), "[]")
+        self.assertEqual(loop(cascade_check_front_present=True, cascade_check_standby_present=True,
+                              cascade_check_third_present=True).strip(), "[]")
         gone = loop(cascade_check_front_present=False, cascade_check_standby_present=False)
-        for name in ("'front'", "'exit2'", "'.blocked'"):
+        for name in ("'front'", "'exit2'", "'exit3'", "'.blocked'"):
             self.assertIn(name, gone)
+        # Без третьего EXIT убираются только его отметки.
+        only_third = loop(cascade_check_front_present=True, cascade_check_standby_present=True)
+        self.assertIn("'exit3'", only_third)
+        self.assertNotIn("'exit2'", only_third)
         gone = tasks["Удаление ключей и отметок команд с ENTRY, когда они выключены"]
         self.assertIn("not (cascade_check_remote_enabled | bool)", gone["when"])
         self.assertIn("item is match('^/etc/(awg|kalimera)/[^/]+')", gone["when"])

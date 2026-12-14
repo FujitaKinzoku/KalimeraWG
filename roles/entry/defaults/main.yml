@@ -35,6 +35,14 @@ entry_standby_exit_interface: awg4
 entry_standby_exit_allowed_ips:
   - 0.0.0.0/0
 entry_standby_exit_persistent_keepalive: 25
+# Третий EXIT (docs/standby-exit.md): третий межсерверный туннель, ещё один
+# резерв. Подключается к каскаду с резервным EXIT командой
+# kalimera-deploy --resume --enable-third-exit; остальное - как у резервного.
+entry_third_exit_enabled: false
+entry_third_exit_interface: awg5
+entry_third_exit_allowed_ips:
+  - 0.0.0.0/0
+entry_third_exit_persistent_keepalive: 25
 entry_legacy_client_available: false
 entry_legacy_client_enabled: false
 entry_legacy_client_interface: awg-old

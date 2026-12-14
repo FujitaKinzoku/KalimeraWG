@@ -182,7 +182,8 @@ class GatewayTests(unittest.TestCase):
         tools = SHELL_TOOLS.read_text(encoding="utf-8")
         self.assertIn("sudo /usr/local/libexec/kalimera-admin-password \"$@\"", tools)
         for line in (
-            "'--resume --replace-front'|'--resume --enable-standby-exit'|'--resume --replace-exit')",
+            "'--resume --replace-front'|'--resume --enable-standby-exit'|'--resume --enable-third-exit'|"
+            "'--resume --replace-exit')",
             "_kalimera_admin_password controller-backup key",
         ):
             self.assertIn(line, tools)
