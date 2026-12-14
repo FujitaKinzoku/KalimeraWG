@@ -278,12 +278,15 @@ class KalimeraUi:
 CONFIG_PATH = Path("/etc/kalimera-exit-path/config.json")
 PRIMARY = "primary"
 STANDBY = "standby"
-PATH_NAMES = (PRIMARY, STANDBY)
-MODES = ("auto", PRIMARY, STANDBY)
+THIRD = "third"
+# Все имена путей, которые знает программа, по порядку. Какие из них есть в этом
+# каскаде, говорят настройки: Config.names. Основной путь есть всегда, к нему -
+# один или два резерва.
+PATH_NAMES = (PRIMARY, STANDBY, THIRD)
 # Слова для причин переключения и для отчётов. Они называют сам путь и сам
 # сервер, а не роль: после команды prefer обычным может быть и резервный путь.
-PATH_SUBJECT = {PRIMARY: "основной путь", STANDBY: "резервный путь"}
-SERVER_WORDS = {PRIMARY: "основной EXIT", STANDBY: "резервный EXIT"}
+PATH_SUBJECT = {PRIMARY: "основной путь", STANDBY: "резервный путь", THIRD: "третий путь"}
+SERVER_WORDS = {PRIMARY: "основной EXIT", STANDBY: "резервный EXIT", THIRD: "третий EXIT"}
 SO_BINDTODEVICE = getattr(socket, "SO_BINDTODEVICE", 25)
 # Счёт потерь ведётся по минутам за последний час; вывод о потерях делается не
 # раньше, чем наберётся столько проверок.
@@ -313,9 +316,13 @@ class Config:
         for item in document["paths"]:
             if item["name"] not in PATH_NAMES:
                 raise ValueError(f"неизвестный путь: {item['name']}")
+            if item["name"] in self.paths:
+                raise ValueError(f"путь задан дважды: {item['name']}")
             self.paths[item["name"]] = item
-        if set(self.paths) != set(PATH_NAMES):
-            raise ValueError("нужны оба пути: primary и standby")
+        # Пути этого каскада по порядку: основной и один или два резерва.
+        self.names: tuple[str, ...] = tuple(name for name in PATH_NAMES if name in self.paths)
+        if PRIMARY not in self.paths or len(self.names) < 2:
+            raise ValueError("нужны основной путь primary и хотя бы один резерв: standby или third")
         self.targets = [(str(host), int(port)) for host, port in document["probe_targets"]]
         self.quorum = int(document["probe_quorum"])
         self.probe_timeout = float(document["probe_timeout_seconds"])
@@ -366,6 +373,10 @@ class Config:
         # Пересылать зарубежные имена резолверам обоих EXIT, а не одному -
         # действующего пути (см. sync_dns).
         self.dns_both_exits = bool(document.get("dns_both_exits", False))
+        # Резолверы каких ещё путей спрашивать вместе с действующим; None - всех.
+        # При холодном резерве это пути, туннель которых сейчас открыт и отвечает
+        # (см. reserve_resolvers): до резолвера закрытого туннеля запрос не дойдёт.
+        self.dns_names: list[str] | None = None
         self.notify_command = [str(part) for part in document.get("notify_command", [])]
         # Транспорты туннеля (см. раздел "Транспорт" ниже). Работавший транспорт
         # меняется после стольких секунд без ответа; только что выбранному даётся
@@ -429,7 +440,7 @@ class Config:
         self.cold_check_range = (7200, 21600)
         self.cold_standby = bool(document.get("cold_standby")) and self._load_cold(document)
         # Что задано в настройках: при холодном резерве оба резолвера нужны только
-        # на время, пока действующий путь не отвечает (см. reserve_resolver_usable).
+        # на время, пока действующий путь не отвечает (см. reserve_resolvers).
         self.dns_both_configured = self.dns_both_exits
         if self.cold_standby:
             # Туннель до резолвера отдыхающего пути закрыт: зарубежные имена
@@ -450,16 +461,30 @@ class Config:
         if self.fail_threshold < 1 or self.failback_seconds < 0:
             raise ValueError("порог неудач и время возврата заданы неверно")
 
+    def others(self, name: str) -> list[str]:
+        """Остальные пути каскада по порядку."""
+        return [item for item in self.names if item != name]
+
+    @property
+    def reserves(self) -> list[str]:
+        """Пути, которые сейчас служат резервом: все, кроме предпочитаемого, по порядку."""
+        return self.others(self.preferred)
+
     @property
     def reserve(self) -> str:
-        """Путь, который сейчас служит резервом: второй после предпочитаемого."""
-        return STANDBY if self.preferred == PRIMARY else PRIMARY
+        """Первый резерв после предпочитаемого пути; при двух путях он единственный."""
+        return self.reserves[0]
 
     def interface(self, name: str) -> str:
         return str(self.paths[name]["interface"])
 
     def label(self, name: str) -> str:
-        return str(self.paths[name].get("label", name))
+        item = self.paths.get(name)
+        if item is None:
+            # Сервер отключён от каскада, а запись о нём осталась: в журнале
+            # отказов или в последнем переключении.
+            return SERVER_WORDS.get(name, name)
+        return str(item.get("label", name))
 
     def transports(self, name: str) -> list[dict]:
         """Транспорты пути по порядку предпочтения; пусто, если транспорт один."""
@@ -505,7 +530,7 @@ class Config:
         # зная, куда он идёт.
         if self.liveness_port <= 0 or any(
             not self.paths[name].get("server_address") or ":" not in self.direct_endpoint(name)
-            for name in PATH_NAMES
+            for name in self.names
         ):
             self.problems.append(
                 "холодному резерву нужны проверка адреса сервера и адрес туннеля каждого "
@@ -558,12 +583,14 @@ def load_config(path: Path = CONFIG_PATH) -> Config:
     return cfg
 
 
-def empty_state() -> dict:
+def empty_state(names: tuple[str, ...] = (PRIMARY, STANDBY)) -> dict:
     return {
         "active": PRIMARY,
         "since": 0,
         "reason": "",
         "drill_until": 0,
+        # На какой путь идёт учебное переключение; пусто - на первый резерв.
+        "drill_to": "",
         # Трафик стоит на резервном пути после учения или плановых работ, а не
         # из-за потерь.
         "drill_return": False,
@@ -647,7 +674,7 @@ def empty_state() -> dict:
                 "reverse_tcp_confirm_at": 0,
                 "reverse_udp_confirm_at": 0,
             }
-            for name in PATH_NAMES
+            for name in names
         },
         "last_switch": None,
         # Время последней проверки и стоят ли на ENTRY правила, закрывающие туннель.
@@ -662,23 +689,25 @@ def empty_state() -> dict:
 
 
 def read_state(cfg: Config) -> dict:
-    state = empty_state()
+    state = empty_state(cfg.names)
     # Пока состояния нет (после перезагрузки), трафик идёт предпочитаемым путём.
     state["active"] = cfg.preferred
     try:
         saved = json.loads((cfg.state_dir / "state.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return state
-    if not isinstance(saved, dict) or saved.get("active") not in PATH_NAMES:
+    # Путь из состояния, которого в каскаде больше нет (сервер отключён): состояние
+    # начинается заново.
+    if not isinstance(saved, dict) or saved.get("active") not in cfg.names:
         return state
     for key in (
         "active", "since", "reason", "drill_until", "drill_return", "last_switch",
         "tick_at", "closed", "reverse_chain", "reverse_rules", "reverse_failed",
-        "works", "works_until", "works_pending", "works_moved",
+        "works", "works_until", "works_pending", "works_moved", "drill_to",
     ):
         if key in saved:
             state[key] = saved[key]
-    for name in PATH_NAMES:
+    for name in cfg.names:
         entry = (saved.get("paths") or {}).get(name)
         if isinstance(entry, dict):
             state["paths"][name].update(
@@ -704,7 +733,7 @@ def write_state(cfg: Config, state: dict) -> None:
     # проверке отвечали: awg-health не ждёт от них свежего рукопожатия.
     resting = [
         cfg.interface(name)
-        for name in PATH_NAMES
+        for name in cfg.names
         if cfg.cold_standby
         and name != state["active"]
         and int(state["paths"][name]["fail"]) == 0
@@ -717,7 +746,7 @@ def read_mode(cfg: Config) -> str:
         value = cfg.mode_file.read_text(encoding="utf-8").strip()
     except OSError:
         return "auto"
-    return value if value in MODES else "auto"
+    return value if value in cfg.names else "auto"
 
 
 def write_mode(cfg: Config, mode: str) -> None:
@@ -763,7 +792,7 @@ def read_prefer(cfg: Config) -> str:
     except (OSError, ValueError):
         # ValueError - файл не в UTF-8: повреждён или записан вручную иначе.
         return PRIMARY
-    return value if value in PATH_NAMES else PRIMARY
+    return value if value in cfg.names else PRIMARY
 
 
 def write_prefer(cfg: Config, name: str) -> None:
@@ -819,7 +848,7 @@ def read_works(cfg: Config, now: int) -> tuple[str, int]:
         words = cfg.works_file.read_text(encoding="utf-8").split()
     except (OSError, ValueError):
         return "", 0
-    if len(words) != 2 or words[0] not in PATH_NAMES or not re.fullmatch(r"[0-9]{1,12}", words[1]):
+    if len(words) != 2 or words[0] not in cfg.names or not re.fullmatch(r"[0-9]{1,12}", words[1]):
         return "", 0
     until = int(words[1])
     # Срок дальше наибольшего не действует: так выглядит отметка, записанная при
@@ -847,11 +876,17 @@ def planned_silence(cfg: Config, state: dict, name: str) -> bool:
     return bool(cfg.works) and cfg.works == name and state.get("active") != name
 
 
+def other_words(cfg: Config, two: str, more: str) -> str:
+    """Слова о других путях: при двух путях другой путь один, и он называется вторым."""
+    return two if len(cfg.names) == 2 else more
+
+
 def works_text(cfg: Config, name: str, until: int, now: int) -> str:
     """Строка состояния о плановых работах: сервер, сколько осталось, как закончить."""
     return (
         f"{cfg.label(name)}, ещё {format_age(max(0, until - now))}; трафик на него не "
-        "переводится, пока второй путь отвечает. Закончить: exit-path works off"
+        f"переводится, пока {other_words(cfg, 'второй путь', 'другой путь')} отвечает. "
+        "Закончить: exit-path works off"
     )
 
 
@@ -1188,7 +1223,7 @@ def closed_transport_rules(cfg: Config, state: dict) -> list[list[str]]:
     что бы ни попало в его интерфейс, наружу не уходит ни одного пакета.
     """
     rules: list[list[str]] = []
-    for name in PATH_NAMES:
+    for name in cfg.names:
         names = cfg.transport_names(name)
         entry = state["paths"][name]
         current = entry.get("transport")
@@ -1268,7 +1303,7 @@ def sync_transport_firewall(cfg: Config, state: dict) -> bool:
 def manage_transports(cfg: Config, state: dict, now: int) -> None:
     held = deploy_in_progress(cfg, now)
     managed: list[str] = []
-    for name in PATH_NAMES:
+    for name in cfg.names:
         names = cfg.transport_names(name)
         if not names:
             continue
@@ -1389,7 +1424,7 @@ def manage_transports(cfg: Config, state: dict, now: int) -> None:
         entry = state["paths"][name]
         ensure_transport(cfg, name, "" if entry.get("cold") else entry["transport"])
     # Перезапуск интерфейса возвращает keepalive из его конфигурации.
-    for name in PATH_NAMES:
+    for name in cfg.names:
         if state["paths"][name].get("cold"):
             ensure_keepalive(cfg, name, True)
 
@@ -1403,7 +1438,8 @@ def manage_transports(cfg: Config, state: dict, now: int) -> None:
 # остальным не отвечает вовсе:
 #
 #   * из России напрямую, мимо туннеля;
-#   * из-за рубежа: через туннель второго пути, то есть с адреса второго EXIT.
+#   * из-за рубежа: через туннель другого пути, то есть с адреса другого EXIT.
+#     Когда других путей два, берётся первый, который сейчас открыт и отвечает.
 #
 #   напрямую ответил                      - адрес доступен, не проходит сам туннель;
 #   напрямую молчит, из-за рубежа ответил - сервер работает, а из России его адрес
@@ -1478,6 +1514,7 @@ DIAGNOSIS_TEXT = {
 REPLACE_ADVICE = {
     PRIMARY: "kalimera-deploy --resume --replace-exit",
     STANDBY: "порядок замены резервного сервера: docs/standby-exit.md, раздел «Отключение и замена»",
+    THIRD: "порядок замены третьего сервера: docs/standby-exit.md, раздел «Отключение и замена»",
 }
 EPISODES_KEPT = 50
 # Рукопожатие туннеля моложе этого срока - туннель работает: стороны обновляют
@@ -1492,8 +1529,31 @@ NOTICE_TIMEOUT_SECONDS = 20
 NOTICE_RETRY_SECONDS = 300
 
 
-def other_path(name: str) -> str:
-    return STANDBY if name == PRIMARY else PRIMARY
+def first_healthy(state: dict, names: list[str]) -> str:
+    """Первый по порядку путь из названных, который отвечает; пусто, если таких нет."""
+    return next((name for name in names if path_is_healthy(state, name)), "")
+
+
+def open_witness(cfg: Config, state: dict, name: str) -> str:
+    """Другой путь, через туннель которого сейчас можно проверять; пусто, если такого нет.
+
+    Проверять можно, только пока путь сам отвечает и его туннель открыт: путь,
+    который отдыхает в холодном резерве, ради этого не будят.
+    """
+    return next(
+        (
+            other
+            for other in cfg.others(name)
+            if path_is_healthy(state, other) and not state["paths"][other].get("cold")
+        ),
+        "",
+    )
+
+
+def drill_target(cfg: Config, state: dict) -> str:
+    """На какой путь идёт учебное переключение: названный командой либо первый резерв."""
+    name = str(state.get("drill_to") or "")
+    return name if name in cfg.reserves else cfg.reserve
 
 
 def interface_exists(interface: str) -> bool:
@@ -1576,7 +1636,7 @@ def check_address(
     """Проверить адрес сервера пути из России и из-за рубежа.
 
     Возвращает два ответа: reached или silent; для проверки из-за рубежа ещё
-    unknown, когда второй путь сам не отвечает и проверять неоткуда. healthy -
+    unknown, когда другие пути сами не отвечают и проверять неоткуда. healthy -
     путь сейчас отвечает: тогда молчащая проверка неисправна сама, и её прежний
     ответ забывается.
     """
@@ -1584,11 +1644,8 @@ def check_address(
     address = str(cfg.paths[name]["server_address"])
     if entry.get("evidence_address") != address:
         forget_evidence(entry, address)
-    other = other_path(name)
-    # Через второй путь проверять можно, только пока он сам отвечает и его туннель
-    # открыт: путь, который отдыхает в холодном резерве, ради этого не будят.
-    usable = path_is_healthy(state, other) and not state["paths"][other].get("cold")
-    through = [None] + ([cfg.interface(other)] if usable else [])
+    witness = open_witness(cfg, state, name)
+    through = [None] + ([cfg.interface(witness)] if witness else [])
     # Обе проверки сразу: молчащая ждёт весь срок, а проверка путей идёт раз в 10 с.
     with ThreadPoolExecutor(max_workers=len(through)) as pool:
         answers = list(
@@ -1715,7 +1772,7 @@ def manage_source_ports(cfg: Config, state: dict, now: int, held: bool) -> None:
     # Во время deploy туннели останавливаются намеренно.
     if cfg.source_port_range is None or held:
         return
-    for name in PATH_NAMES:
+    for name in cfg.names:
         entry = state["paths"][name]
         since = entry.get("fail_since")
         # Туннель пути, который отдыхает в холодном резерве, закрыт: менять нечего.
@@ -1813,7 +1870,7 @@ def diagnose_paths(cfg: Config, state: dict, now: int, held: bool) -> list[str]:
     состояние уже записано.
     """
     farewells: list[str] = []
-    for name in PATH_NAMES:
+    for name in cfg.names:
         entry = state["paths"][name]
         if int(entry["fail"]) == 0:
             # Плановая проверка кончилась, когда путь ответил на выбранном
@@ -1841,11 +1898,11 @@ def diagnose_paths(cfg: Config, state: dict, now: int, held: bool) -> list[str]:
             if now >= int(entry.get("address_check_due") or 0):
                 answers = check_address(cfg, state, name, now, healthy=True)
                 shown = list(answers)
-                # Второй путь отдыхает: из-за рубежа адрес проверится вместе с его
+                # Другой путь отдыхает: из-за рубежа адрес проверится вместе с его
                 # туннелем. До тех пор остаётся прежний ответ, а проверка не
                 # считается неудачной и не повторяется каждые пять минут.
-                resting = answers[1] == "unknown" and bool(
-                    state["paths"][other_path(name)].get("cold")
+                resting = answers[1] == "unknown" and any(
+                    state["paths"][other].get("cold") for other in cfg.others(name)
                 )
                 if resting:
                     previous = entry.get("address_answers")
@@ -1943,7 +2000,7 @@ def send_notices(cfg: Config, state: dict, now: int, farewells: list[str]) -> No
     for message in farewells:
         log(message)
         notify_cause(cfg, message)
-    for name in PATH_NAMES:
+    for name in cfg.names:
         entry = state["paths"][name]
         confirmed = entry.get("confirmed")
         if (
@@ -2053,7 +2110,7 @@ def reverse_rules(cfg: Config) -> list[tuple[str, list[str]]]:
     rules: list[tuple[str, list[str]]] = []
     if cfg.reverse is None:
         return rules
-    for name in PATH_NAMES:
+    for name in cfg.names:
         address = reverse_address(cfg, name)
         if not address:
             continue
@@ -2285,7 +2342,7 @@ def manage_reverse(cfg: Config, state: dict, now: int) -> None:
     if failed and not state.get("reverse_failed"):
         log("правила обратной проверки на ENTRY применить не удалось")
     state["reverse_failed"] = failed
-    for name in PATH_NAMES:
+    for name in cfg.names:
         entry = state["paths"][name]
         address = reverse_address(cfg, name)
         if entry.get("reverse_address") != address:
@@ -2467,7 +2524,8 @@ def reverse_arrival_text(cfg: Config, state: dict, name: str, now: int) -> str:
 #
 #   * действующий путь не ответил на проверку - резерв проверяется сразу и к
 #     третьей неудаче уже известно, отвечает ли он. Переход занимает столько же,
-#     сколько с постоянно открытым резервом;
+#     сколько с постоянно открытым резервом. Когда резервов два, открываются оба:
+#     отказ редок, а выбирать нужно из тех, кто отвечает сейчас;
 #   * трафик стоит на резервном пути, а основной на последней проверке ответил -
 #     основной открыт и проверяется непрерывно, пока трафик на него не вернётся:
 #     правило возврата прежнее и требует непрерывных ответов. Адрес основного и
@@ -2570,7 +2628,11 @@ def warm_reason(cfg: Config, state: dict, mode: str, name: str, now: int, held: 
     mine = state["paths"][active]
     if mode == name:
         return "путь закреплён командой exit-path use"
-    if int(state.get("drill_until") or 0) > now:
+    # Учение: открыты путь, на который оно идёт, и обычный путь, на который трафик
+    # вернётся. Третий путь в учении не участвует и отдыхает.
+    if int(state.get("drill_until") or 0) > now and name in (
+        drill_target(cfg, state), cfg.preferred
+    ):
         return "учебное переключение"
     if (
         int(entry.get("transport_drill_until") or 0)
@@ -2703,18 +2765,39 @@ def settle_path(cfg: Config, state: dict, mode: str, name: str, now: int, held: 
     return bool(reason)
 
 
+def probe_and_record(cfg: Config, state: dict, names: list[str], now: int) -> None:
+    """Проверить названные пути и записать их ответы.
+
+    В каскаде с тремя путями несколько путей проверяются одновременно: проверка
+    пути, который не отвечает, ждёт весь срок, а на все проверки вместе есть
+    десять секунд до следующего запуска.
+    """
+    if len(cfg.names) <= 2 or len(names) < 2:
+        for name in names:
+            record_probe(state, name, probe_path(cfg, name), cfg, now)
+        return
+    with ThreadPoolExecutor(max_workers=len(names)) as pool:
+        answers = list(pool.map(lambda name: probe_path(cfg, name), names))
+    for name, times in zip(names, answers):
+        record_probe(state, name, times, cfg, now)
+
+
 def probe_by_temperature(cfg: Config, state: dict, mode: str, now: int, held: bool) -> set[str]:
     """Проверить пути с учётом холодного резерва; вернуть проверенные.
 
-    Сначала путь, который несёт трафик: если он не ответил, второй открывается и
-    проверяется в эту же проверку.
+    Сначала путь, который несёт трафик: если он не ответил, остальные открываются
+    и проверяются в эту же проверку.
     """
     probed: set[str] = set()
     active = state["active"]
-    for name in (active, other_path(active)):
-        if settle_path(cfg, state, mode, name, now, held):
-            record_probe(state, name, probe_path(cfg, name), cfg, now)
-            probed.add(name)
+    if settle_path(cfg, state, mode, active, now, held):
+        probe_and_record(cfg, state, [active], now)
+        probed.add(active)
+    waiting = [
+        name for name in cfg.others(active) if settle_path(cfg, state, mode, name, now, held)
+    ]
+    probe_and_record(cfg, state, waiting, now)
+    probed.update(waiting)
     return probed
 
 
@@ -2723,7 +2806,7 @@ def finish_checks(cfg: Config, state: dict, now: int, probed: set[str]) -> None:
 
     Окно, за которое путь не ответил, закрывает settle_path.
     """
-    for name in PATH_NAMES:
+    for name in cfg.names:
         if name == state["active"] or name not in probed:
             continue
         entry = state["paths"][name]
@@ -2734,15 +2817,15 @@ def finish_checks(cfg: Config, state: dict, now: int, probed: set[str]) -> None:
         if int(entry.get("check_until") or 0):
             entry["check_until"] = 0
             # Сервер заведомо работает, его туннель открыт: ответы проверок адреса
-            # обновляются сейчас - и его самого, и второго пути, адрес которого
+            # обновляются сейчас - и его самого, и других путей, адрес которых
             # проверяется из-за рубежа через этот туннель.
-            for item in PATH_NAMES:
+            for item in cfg.names:
                 state["paths"][item]["address_check_due"] = 0
 
 
 def beat_paths(cfg: Config, state: dict, now: int) -> None:
     """Сердцебиение путей, которые отдыхают: соединение с адресом сервера мимо туннеля."""
-    for name in PATH_NAMES:
+    for name in cfg.names:
         entry = state["paths"][name]
         if not entry.get("cold") or now < int(entry.get("beat_due") or 0):
             continue
@@ -2785,24 +2868,26 @@ def beat_paths(cfg: Config, state: dict, now: int) -> None:
             entry["check_due"] = now
 
 
-def reserve_resolver_usable(cfg: Config, state: dict) -> bool:
-    """Спрашивать ли зарубежные имена и у резолвера второго пути.
+def reserve_resolvers(cfg: Config, state: dict) -> list[str]:
+    """Резолверы каких ещё путей спрашивать о зарубежных именах, кроме действующего.
 
-    При холодном резерве резолвер один - действующего пути: туннель до второго
-    закрыт. Но когда действующий путь перестал отвечать, второй уже открыт и
+    При холодном резерве резолвер один - действующего пути: туннели до остальных
+    закрыты. Но когда действующий путь перестал отвечать, резерв уже открыт и
     проверен. До перевода трафика остаётся до двадцати секунд, и всё это время
-    резолвер действующего пути молчит: Unbound получает оба адреса и сам обходит
-    тот, что не отвечает. После перевода или восстановления резолвер снова один.
+    резолвер действующего пути молчит: Unbound получает адреса и сам обходит тот,
+    что не отвечает. После перевода или восстановления резолвер снова один.
+    Называются только пути, туннель которых открыт и отвечает.
     """
     if not cfg.cold_standby or not cfg.dns_both_configured:
-        return False
+        return []
     active = state["active"]
-    other = other_path(active)
-    return (
-        int(state["paths"][active]["fail"]) > 0
-        and not state["paths"][other].get("cold")
-        and path_is_healthy(state, other)
-    )
+    if int(state["paths"][active]["fail"]) == 0:
+        return []
+    return [
+        other
+        for other in cfg.others(active)
+        if not state["paths"][other].get("cold") and path_is_healthy(state, other)
+    ]
 
 
 def open_path(cfg: Config, name: str, hold: int = 0) -> dict:
@@ -2920,64 +3005,99 @@ def cold_rows(cfg: Config, state: dict, name: str, now: int) -> list[tuple[str, 
     return rows
 
 
+def decide_works(state: dict, cfg: Config, now: int) -> tuple[str, str]:
+    """Выбрать путь, пока на сервере одного из путей идут плановые работы.
+
+    Трафик уходит с этого пути заранее и до конца срока не возвращается. Уходит
+    только на путь, который отвечает; обратно - только если остальные пути
+    отказали, а этот отвечает.
+    """
+    active = state["active"]
+    busy = cfg.works
+    # Куда уходит трафик: сначала обычный путь, затем остальные по порядку.
+    free = [name for name in (cfg.preferred, *cfg.reserves) if name != busy]
+    if active == busy:
+        # Сервер под работами перестал отвечать: трафик уходит, как при любом отказе.
+        target = first_healthy(state, free)
+        if int(state["paths"][busy]["fail"]) >= cfg.fail_threshold and target:
+            return target, f"{PATH_SUBJECT[busy]} не отвечает"
+        # Плановый увод. По отметке, которая только что появилась, - сразу, как
+        # только другой путь отвечает. Если же трафик вернулся сюда вынужденно
+        # (другой путь отказывал), обратно он уходит по обычному правилу
+        # возврата: иначе при неустойчивом другом пути трафик метался бы.
+        for name in free:
+            there = state["paths"][name]
+            if path_is_healthy(state, name) and (
+                state.get("works_pending") or now - int(there["healthy_since"]) >= cfg.failback_seconds
+            ):
+                return name, f"{REASON_WORKS_PREFIX}{SERVER_WORDS[busy]}"
+        return busy, ""
+    if int(state["paths"][active]["fail"]) >= cfg.fail_threshold:
+        # Сначала другой свободный путь, если он есть; на сервер под работами -
+        # только когда больше некуда.
+        target = first_healthy(state, [name for name in free if name != active])
+        if not target and path_is_healthy(state, busy):
+            target = busy
+        if target:
+            return target, f"{PATH_SUBJECT[active]} не отвечает"
+    return active, ""
+
+
 def decide(state: dict, mode: str, cfg: Config, now: int) -> tuple[str, str]:
     """Выбрать путь. Возвращает имя пути и причину; причина пуста, если путь прежний.
 
     Правила написаны для двух ролей: обычный путь (home) - предпочитаемый, по
-    умолчанию основной, - и резерв (away). Причина называет сам путь по имени.
+    умолчанию основной, - и резерв (away). Резервов может быть два: тогда они
+    перебираются по порядку. Причина называет сам путь по имени.
     """
     active = state["active"]
-    if mode in PATH_NAMES:
+    if mode in cfg.names:
         return mode, ("закреплён командой exit-path use" if mode != active else "")
-    # Плановые работы на сервере пути: трафик уходит с него заранее и до конца
-    # срока не возвращается. Уходит только на путь, который отвечает; обратно -
-    # только если второй путь отказал, а этот отвечает.
     if cfg.works:
-        busy, free = cfg.works, other_path(cfg.works)
-        there = state["paths"][free]
-        if active == busy:
-            # Сервер под работами перестал отвечать: трафик уходит, как при любом отказе.
-            if int(state["paths"][busy]["fail"]) >= cfg.fail_threshold and path_is_healthy(state, free):
-                return free, f"{PATH_SUBJECT[busy]} не отвечает"
-            # Плановый увод. По отметке, которая только что появилась, - сразу, как
-            # только второй путь отвечает. Если же трафик вернулся сюда вынужденно
-            # (второй путь отказывал), обратно он уходит по обычному правилу
-            # возврата: иначе при неустойчивом втором пути трафик метался бы.
-            if path_is_healthy(state, free) and (
-                state.get("works_pending") or now - int(there["healthy_since"]) >= cfg.failback_seconds
-            ):
-                return free, f"{REASON_WORKS_PREFIX}{SERVER_WORDS[busy]}"
-            return busy, ""
-        if int(there["fail"]) >= cfg.fail_threshold and path_is_healthy(state, busy):
-            return busy, f"{PATH_SUBJECT[free]} не отвечает"
-        return free, ""
-    home, away = cfg.preferred, cfg.reserve
+        return decide_works(state, cfg, now)
+    home = cfg.preferred
     usual = state["paths"][home]
-    spare = state["paths"][away]
     # Учебное переключение держит резерв, пока тот отвечает. Если он перестал
     # отвечать, действует обычное правило ниже и учение прекращается.
-    if int(state.get("drill_until") or 0) > now and int(spare["fail"]) < cfg.fail_threshold:
-        return away, ("учебное переключение" if active != away else "")
+    drilled = drill_target(cfg, state)
+    if (
+        int(state.get("drill_until") or 0) > now
+        and int(state["paths"][drilled]["fail"]) < cfg.fail_threshold
+    ):
+        return drilled, ("учебное переключение" if active != drilled else "")
     home_rank = transport_rank(cfg, state, home)
-    away_rank = transport_rank(cfg, state, away)
     if active == home:
-        if int(usual["fail"]) >= cfg.fail_threshold and path_is_healthy(state, away):
-            return away, f"{PATH_SUBJECT[home]} не отвечает"
+        if int(usual["fail"]) >= cfg.fail_threshold:
+            away = first_healthy(state, cfg.reserves)
+            if away:
+                return away, f"{PATH_SUBJECT[home]} не отвечает"
         # Обычный путь держится на запасном транспорте, а сервер резерва
         # устойчиво отвечает по прямому: прямой быстрее.
-        if (
-            home_rank > away_rank
-            and path_is_healthy(state, away)
-            and now - int(spare["healthy_since"]) >= cfg.failback_seconds
-        ):
-            return away, f"{PATH_SUBJECT[home]} работает через запасной транспорт"
+        for away in cfg.reserves:
+            if (
+                home_rank > transport_rank(cfg, state, away)
+                and path_is_healthy(state, away)
+                and now - int(state["paths"][away]["healthy_since"]) >= cfg.failback_seconds
+            ):
+                return away, f"{PATH_SUBJECT[home]} работает через запасной транспорт"
         # Обычный путь отвечает, но устойчиво теряет пакеты, а резерв чист.
-        reason = loss_move_reason(cfg, state, home, away, now)
-        if reason:
-            return away, reason
+        for away in cfg.reserves:
+            reason = loss_move_reason(cfg, state, home, away, now)
+            if reason:
+                return away, reason
         return home, ""
-    if int(spare["fail"]) >= cfg.fail_threshold and path_is_healthy(state, home):
-        return home, f"{PATH_SUBJECT[away]} не отвечает"
+    # Трафик идёт через резерв.
+    away = active
+    spare = state["paths"][away]
+    away_rank = transport_rank(cfg, state, away)
+    if int(spare["fail"]) >= cfg.fail_threshold:
+        if path_is_healthy(state, home):
+            return home, f"{PATH_SUBJECT[away]} не отвечает"
+        # Обычный путь тоже не отвечает: трафик уходит на другой резерв, если он
+        # есть и отвечает.
+        other = first_healthy(state, [name for name in cfg.reserves if name != away])
+        if other:
+            return other, f"{PATH_SUBJECT[away]} не отвечает"
     # Команда prefer только что назначила этот путь предпочитаемым: трафик
     # переходит на него сразу, как при учебном переключении, если путь отвечает
     # сейчас. Он не отказывал, и срок возврата ему не нужен. Путь на запасном
@@ -3005,10 +3125,11 @@ def decide(state: dict, mode: str, cfg: Config, now: int) -> tuple[str, str]:
     ):
         return home, failback_reason(home)
     # Теперь пакеты теряет резерв, а обычный путь чист: ждать полного срока
-    # возврата незачем.
-    reason = loss_move_reason(cfg, state, away, home, now)
-    if reason:
-        return home, reason
+    # возврата незачем. Если обычный путь не чист, а чист другой резерв, - на него.
+    for target in (home, *(name for name in cfg.reserves if name != away)):
+        reason = loss_move_reason(cfg, state, away, target, now)
+        if reason:
+            return target, reason
     return away, ""
 
 
@@ -3100,8 +3221,8 @@ def flush_connections(cfg: Config, previous: str) -> None:
 def sync_dns(cfg: Config, name: str) -> None:
     """Держать пересылку зарубежных запросов DNS на резолверах EXIT.
 
-    Обычно Unbound пересылает их резолверам обоих EXIT и сам обходит тот, что не
-    отвечает: тогда здесь остаётся только вернуть оба адреса, если пересылка
+    Обычно Unbound пересылает их резолверам всех EXIT и сам обходит тот, что не
+    отвечает: тогда здесь остаётся только вернуть все адреса, если пересылка
     сузилась до одного (состояние прежней версии, ручная команда). При
     dns_both_exits: false резолвер один - сервера, через который идёт трафик, - и
     при смене пути пересылка переводится на него.
@@ -3118,13 +3239,20 @@ def sync_dns(cfg: Config, name: str) -> None:
     peer = str(cfg.paths[name].get("peer_tunnel_address", ""))
     if not control or not peer:
         return
-    ordered = [peer] + [
-        str(cfg.paths[other].get("peer_tunnel_address", ""))
-        for other in PATH_NAMES
-        if other != name and cfg.paths[other].get("peer_tunnel_address")
-    ]
-    peers = set(ordered)
-    wanted = ordered if cfg.dns_both_exits else [peer]
+    resolvers = {
+        other: str(cfg.paths[other].get("peer_tunnel_address", ""))
+        for other in cfg.others(name)
+        if cfg.paths[other].get("peer_tunnel_address")
+    }
+    # Зона «смотрит в резолвер EXIT», если в ней адрес любого из них.
+    peers = {peer, *resolvers.values()}
+    wanted = [peer]
+    if cfg.dns_both_exits:
+        wanted += [
+            address
+            for other, address in resolvers.items()
+            if cfg.dns_names is None or other in cfg.dns_names
+        ]
     targets = [f"{address}@53" for address in wanted]
     try:
         listing = subprocess.run(
@@ -3181,7 +3309,7 @@ def apply_path(cfg: Config, state: dict, target: str, reason: str, now: int) -> 
     state["active"] = target
     state["since"] = now
     state["reason"] = reason
-    if target != cfg.reserve:
+    if target == cfg.preferred:
         state["drill_until"] = 0
         state["drill_return"] = False
     state["last_switch"] = {"at": now, "from": previous, "to": target, "reason": reason}
@@ -3218,7 +3346,7 @@ def tick(cfg: Config, now: int | None = None) -> dict:
         # Возврат без проверки потерь - только трафику, который увели сами работы.
         # На резерве он мог оказаться и раньше, из-за отказа или потерь обычного
         # пути: тогда действуют обычные правила возврата.
-        state["drill_return"] = bool(state.get("works_moved")) and state["active"] == cfg.reserve
+        state["drill_return"] = bool(state.get("works_moved")) and state["active"] != cfg.preferred
         state["works_moved"] = False
     # Отметка появилась или названа для другого сервера (в том числе после
     # перезагрузки ENTRY, когда состояние начинается заново): трафик ждёт увода.
@@ -3233,12 +3361,11 @@ def tick(cfg: Config, now: int | None = None) -> dict:
     # Холодный резерв: путь, который не несёт трафик, проверяется не каждый раз.
     # Отметка "закрыт" в состоянии при выключенном режиме - он только что
     # выключен, и туннель нужно открыть.
-    if cfg.cold_standby or any(state["paths"][name].get("cold") for name in PATH_NAMES):
+    if cfg.cold_standby or any(state["paths"][name].get("cold") for name in cfg.names):
         probed = probe_by_temperature(cfg, state, mode, now, held)
     else:
-        probed = set(PATH_NAMES)
-        for name in PATH_NAMES:
-            record_probe(state, name, probe_path(cfg, name), cfg, now)
+        probed = set(cfg.names)
+        probe_and_record(cfg, state, list(cfg.names), now)
     manage_transports(cfg, state, now)
     if cfg.cold_standby:
         finish_checks(cfg, state, now, probed)
@@ -3252,7 +3379,7 @@ def tick(cfg: Config, now: int | None = None) -> dict:
     drill_ended = 0 < int(state.get("drill_until") or 0) <= now
     if drill_ended:
         state["drill_until"] = 0
-        state["drill_return"] = state["active"] == cfg.reserve
+        state["drill_return"] = state["active"] != cfg.preferred
     # Учение на путь, где начались плановые работы, прекращается.
     if works and int(state.get("drill_until") or 0):
         state["drill_until"] = 0
@@ -3261,7 +3388,8 @@ def tick(cfg: Config, now: int | None = None) -> dict:
     if not state.get("since"):
         state["since"] = now
     if cfg.cold_standby:
-        cfg.dns_both_exits = reserve_resolver_usable(cfg, state)
+        cfg.dns_names = reserve_resolvers(cfg, state)
+        cfg.dns_both_exits = bool(cfg.dns_names)
     target, reason = decide(state, mode, cfg, now)
     # Во время учения обычный путь не отказывал: возврат с него называется своим
     # именем, а не восстановлением пути.
@@ -3430,7 +3558,7 @@ def status_lines(cfg: Config, state: dict, mode: str, now: int) -> list[str]:
         lines.append(
             f"Учебное переключение: ещё {format_age(int(state['drill_until']) - now)}"
         )
-    for name in PATH_NAMES:
+    for name in cfg.names:
         entry = state["paths"][name]
         if entry.get("cold"):
             lines.append(
@@ -3595,7 +3723,7 @@ def status_screen(cfg: Config, state: dict, mode: str, now: int, ui: KalimeraUi)
         ))
     out += ui.section("ДЕЙСТВУЮЩИЙ ПУТЬ") + ui.rows(rows, label_width=SCREEN_LABEL_WIDTH)
 
-    for name in PATH_NAMES:
+    for name in cfg.names:
         entry = state["paths"][name]
         answer, status, tunnel, _carrier, _delay = path_summary(cfg, state, name, now)
         rows = []
@@ -3688,14 +3816,14 @@ def status_screen(cfg: Config, state: dict, mode: str, now: int, ui: KalimeraUi)
         f"настройки: {problem}" for problem in cfg.problems
     ]
     worst = "WARN" if warnings else "OK"
-    if any(path_summary(cfg, state, name, now)[1] == "FAIL" for name in PATH_NAMES):
+    if any(path_summary(cfg, state, name, now)[1] == "FAIL" for name in cfg.names):
         worst = "FAIL"
     plain = KalimeraUi(ui.stream, fancy=False, width=ui.width - 2)
     summary = plain.table(
         ["Путь", "Состояние", "Туннель", "Транспорт", "Задержка"],
         [
             [cfg.label(name), *[path_summary(cfg, state, name, now)[index] for index in (0, 2, 3, 4)]]
-            for name in PATH_NAMES
+            for name in cfg.names
         ],
     )
     box: list = [line[2:] for line in summary]
@@ -3754,8 +3882,16 @@ def diagnosis_lines(cfg: Config, state: dict, name: str, now: int) -> list[str]:
     words = {
         "reached": "отвечает",
         "silent": "НЕ ОТВЕЧАЕТ",
-        "unknown": "не проверялась (второй путь не отвечает)",
-        "resting": "проверится вместе с туннелем второго пути (холодный резерв)",
+        "unknown": other_words(
+            cfg,
+            "не проверялась (второй путь не отвечает)",
+            "не проверялась (другие пути не отвечают)",
+        ),
+        "resting": other_words(
+            cfg,
+            "проверится вместе с туннелем второго пути (холодный резерв)",
+            "проверится вместе с туннелем другого пути (холодный резерв)",
+        ),
     }
     text = (
         f"проверка адреса сервера: из России {words.get(answers[0], '?')}, "
@@ -3814,7 +3950,7 @@ def report_rows(cfg: Config, state: dict, mode: str, now: int) -> list[tuple[str
     active = state["active"]
     # Путь холодного резерва проверяется раз в несколько часов: о работе
     # переключателя говорит время его последней проверки.
-    stamps = [int(state["paths"][name]["checked"] or 0) for name in PATH_NAMES]
+    stamps = [int(state["paths"][name]["checked"] or 0) for name in cfg.names]
     if cfg.cold_standby and state.get("tick_at"):
         stamps = [int(state["tick_at"]), int(state["paths"][active]["checked"] or 0)]
     # Предпочитаемый путь, когда он не основной: сведения, а не замечание. По
@@ -3828,7 +3964,7 @@ def report_rows(cfg: Config, state: dict, mode: str, now: int) -> list[tuple[str
         return prefer + [
             ("WARN", "переключатель путей EXIT не проверял туннели последние две минуты")
         ]
-    for name in PATH_NAMES:
+    for name in cfg.names:
         entry = state["paths"][name]
         if entry.get("cold"):
             rows.extend(cold_rows(cfg, state, name, now))
@@ -3861,13 +3997,13 @@ def report_rows(cfg: Config, state: dict, mode: str, now: int) -> list[tuple[str
             rows.append(("WARN", f"{cfg.label(name)}: {DIAGNOSIS_TEXT[confirmed['code']]}"))
     # Обратная проверка: когда от каждого сервера в последний раз пришёл запрос.
     # Это сведения, а не замечание: измерение о неисправности каскада не говорит.
-    for name in PATH_NAMES:
+    for name in cfg.names:
         arrival = reverse_arrival_text(cfg, state, name, now)
         if arrival:
             rows.append(("INFO", f"{cfg.label(name)}: запросы обратной проверки: {arrival}"))
     # Запасной транспорт - работающий каскад, но уже без запаса: прямой транспорт
     # до этого сервера перестал отвечать.
-    for name in PATH_NAMES:
+    for name in cfg.names:
         entry = state["paths"][name]
         # Отметка учения снимается проверкой, которая возвращает путь на прямой
         # транспорт: до неё путь на запасном - это ещё учение, а не закрытый прямой.
@@ -3889,7 +4025,9 @@ def report_rows(cfg: Config, state: dict, mode: str, now: int) -> list[tuple[str
     rows.extend(prefer)
     works, works_until = read_works(cfg, now)
     if int(state.get("drill_until") or 0) > now:
-        rows.append(("WARN", f"идёт учебное переключение на {SERVER_WORDS[cfg.reserve]}"))
+        rows.append(
+            ("WARN", f"идёт учебное переключение на {SERVER_WORDS[drill_target(cfg, state)]}")
+        )
     elif mode != "auto":
         rows.append(("WARN", f"путь закреплён вручную: {cfg.label(mode)}; автоматика: exit-path auto"))
     elif works:
@@ -4032,10 +4170,13 @@ def command_prefer(cfg: Config, args: argparse.Namespace) -> int:
             state = open_path(cfg, target, hold=60)
     finally:
         cfg.prefer_now = False
+    spare = other_words(
+        cfg, f"{cfg.label(cfg.reserve)} теперь резерв", "остальные серверы теперь резерв"
+    )
     print(
         f"Предпочитаемый путь: {label}. Зарубежный трафик обычно идёт через него и сам на "
-        f"него возвращается; {cfg.label(cfg.reserve)} теперь резерв. Автоматика работает как "
-        f"прежде. Вернуть: exit-path prefer {cfg.reserve}"
+        f"него возвращается; {spare}. Автоматика работает как "
+        f"прежде. Вернуть: exit-path prefer {previous}"
     )
     if state["active"] == target:
         print(
@@ -4063,6 +4204,27 @@ def command_prefer(cfg: Config, args: argparse.Namespace) -> int:
             "exit-path status"
         )
     return 0
+
+
+def leave_candidates(cfg: Config, name: str) -> list[str]:
+    """Куда трафик может уйти с пути name: сначала обычный путь, затем остальные по порядку."""
+    return [item for item in (cfg.preferred, *cfg.reserves) if item != name]
+
+
+def open_candidate(cfg: Config, state: dict, name: str, hold: int = 60) -> tuple[dict, str]:
+    """Найти путь, на который трафик может уйти с пути name, проверив его сейчас.
+
+    Холодный резерв: туннели остальных путей закрыты, о них известно по последней
+    проверке. Они открываются и проверяются по порядку, пока один не ответит.
+    Возвращает состояние и выбранный путь; если не ответил ни один - первый.
+    """
+    candidates = leave_candidates(cfg, name)
+    for other in candidates:
+        if cfg.cold_standby:
+            state = open_path(cfg, other, hold=hold)
+        if path_is_healthy(state, other):
+            return state, other
+    return state, candidates[0]
 
 
 def command_works(cfg: Config, args: argparse.Namespace) -> int:
@@ -4099,12 +4261,15 @@ def command_works(cfg: Config, args: argparse.Namespace) -> int:
         else:
             print(
                 f"Плановые работы закончены, но {label} пока НЕ ОТВЕЧАЕТ: трафик остаётся на "
-                "втором пути и вернётся сам, когда этот ответит. Причину покажет exit-path status."
+                f"{other_words(cfg, 'втором', 'другом')} пути и вернётся сам, когда этот ответит. "
+                "Причину покажет exit-path status."
             )
         return 0
     name = args.path
     label = cfg.label(name)
-    other = other_path(name)
+    # Куда уйдёт трафик: при двух путях - на второй, при трёх - на первый из
+    # остальных, который отвечает.
+    other = leave_candidates(cfg, name)[0]
     seconds = (args.minutes or WORKS_DEFAULT_MINUTES) * 60
     mode = read_mode(cfg)
     if mode == name:
@@ -4116,8 +4281,13 @@ def command_works(cfg: Config, args: argparse.Namespace) -> int:
         return 1
     if current and current != name:
         print(
-            f"Плановые работы уже отмечены на другом сервере: {cfg.label(current)}. Оба EXIT "
-            "сразу выводить из работы нельзя. Сначала: exit-path works off",
+            f"Плановые работы уже отмечены на другом сервере: {cfg.label(current)}. "
+            + other_words(
+                cfg,
+                "Оба EXIT сразу выводить из работы нельзя.",
+                "Работы отмечаются на одном сервере за раз.",
+            )
+            + " Сначала: exit-path works off",
             file=sys.stderr,
         )
         return 1
@@ -4129,12 +4299,16 @@ def command_works(cfg: Config, args: argparse.Namespace) -> int:
     if carries:
         # Уводить трафик можно только на путь, который отвечает сейчас. Холодный
         # резерв: его туннель закрыт, и он проверяется заново.
-        if cfg.cold_standby:
-            state = open_path(cfg, other, hold=60)
+        state, other = open_candidate(cfg, state, name)
         if not path_is_healthy(state, other):
             print(
-                f"{label} несёт трафик, а {cfg.label(other)} сейчас не отвечает: увести трафик "
-                "некуда. Отметка не поставлена. Состояние второго пути: exit-path status",
+                other_words(
+                    cfg,
+                    f"{label} несёт трафик, а {cfg.label(other)} сейчас не отвечает: увести трафик "
+                    "некуда. Отметка не поставлена. Состояние второго пути: exit-path status",
+                    f"{label} несёт трафик, а другие пути сейчас не отвечают: увести трафик "
+                    "некуда. Отметка не поставлена. Состояние путей: exit-path status",
+                ),
                 file=sys.stderr,
             )
             return 1
@@ -4162,11 +4336,16 @@ def command_works(cfg: Config, args: argparse.Namespace) -> int:
         if state["active"] == name:
             # Трафик вернулся на сервер под работами вынужденно и уйдёт с него сам.
             print(
-                f"{head}. Трафик сейчас идёт через этот сервер: второй путь не отвечал. Он уйдёт на "
+                f"{head}. Трафик сейчас идёт через этот сервер: "
+                f"{other_words(cfg, 'второй путь не отвечал', 'другие пути не отвечали')}. Он уйдёт на "
                 f"{SERVER_WORDS[other]} сам, когда тот будет непрерывно отвечать "
                 f"{format_age(cfg.failback_seconds)}. Закончить работы: exit-path works off"
             )
             return 0
+    # Через какой сервер трафик идёт теперь: при трёх путях это не обязательно
+    # первый из остальных.
+    if state["active"] != name:
+        other = state["active"]
     if carries:
         print(
             f"{head}. Трафик переведён на {SERVER_WORDS[other]}: открытые соединения клиентов "
@@ -4200,8 +4379,17 @@ def command_drill(cfg: Config, args: argparse.Namespace) -> int:
         return 1
     state = tick(cfg)
     # Учение идёт на резерв: по умолчанию это резервный EXIT, после exit-path
-    # prefer standby - основной.
-    away = cfg.reserve
+    # prefer standby - основной. Когда резервов два, путь можно назвать; без имени
+    # учение идёт на первый из них.
+    named = getattr(args, "path", None)
+    away = named if isinstance(named, str) and named in cfg.names else cfg.reserve
+    if away == cfg.preferred:
+        print(
+            f"{cfg.label(away)} - обычный путь: трафик и так идёт через него либо вернётся на "
+            f"него сам. Учение проводится на резерве: exit-path drill {cfg.reserve}",
+            file=sys.stderr,
+        )
+        return 1
     server = SERVER_WORDS[away]
     # Холодный резерв: туннель резерва закрыт, о нём известно по последней
     # проверке. Перед учением он проверяется заново.
@@ -4216,6 +4404,7 @@ def command_drill(cfg: Config, args: argparse.Namespace) -> int:
         return 1
     seconds = args.minutes * 60 if args.minutes else cfg.drill_seconds
     state["drill_until"] = int(time.time()) + seconds
+    state["drill_to"] = away
     write_state(cfg, state)
     state = tick(cfg)
     if state["active"] != away:
@@ -4234,7 +4423,7 @@ def command_retest(cfg: Config, _args: argparse.Namespace) -> int:
     state = read_state(cfg)
     waiting = [
         name
-        for name in PATH_NAMES
+        for name in cfg.names
         if cfg.transport_names(name) and transport_rank(cfg, state, name) > 0
     ]
     if not waiting:
@@ -4259,7 +4448,7 @@ def command_transport_drill(cfg: Config, args: argparse.Namespace) -> int:
     прямым транспортом и стучится в запасной. Сторож на EXIT видит то же, что при
     настоящей блокировке: открытый транспорт молчит, в закрытый стучатся.
     """
-    # Без имени - путь, который сейчас служит резервом.
+    # Без имени - путь, который сейчас служит резервом; когда их два - первый.
     name = args.path or cfg.reserve
     if not cfg.transport_names(name):
         print("Запасной транспорт не включён: учебный переход невозможен.", file=sys.stderr)
@@ -4286,7 +4475,7 @@ def command_transport_drill(cfg: Config, args: argparse.Namespace) -> int:
     # несёт трафик, трафик должен на это время уйти на другой сервер; когда
     # уйти некуда, учение оставило бы каскад без зарубежного трафика.
     if state["active"] == name:
-        other = other_path(name)
+        other = leave_candidates(cfg, name)[0]
         if read_mode(cfg) in PATH_NAMES:
             print(
                 f"{cfg.label(name)} несёт трафик и закреплён командой exit-path use: на время "
@@ -4294,14 +4483,19 @@ def command_transport_drill(cfg: Config, args: argparse.Namespace) -> int:
                 file=sys.stderr,
             )
             return 1
-        # Холодный резерв: второй путь проверяется заново, его туннель закрыт.
-        if cfg.cold_standby:
-            state = open_path(cfg, other, hold=60)
+        # Холодный резерв: другой путь проверяется заново, его туннель закрыт.
+        state, other = open_candidate(cfg, state, name)
         if not path_is_healthy(state, other):
             print(
-                f"{cfg.label(name)} несёт трафик, а {cfg.label(other)} сейчас не отвечает: "
-                "учение оставило бы каскад без зарубежного трафика. Дождитесь, пока второй "
-                "путь ответит (exit-path status), или проведите учение на нём.",
+                other_words(
+                    cfg,
+                    f"{cfg.label(name)} несёт трафик, а {cfg.label(other)} сейчас не отвечает: "
+                    "учение оставило бы каскад без зарубежного трафика. Дождитесь, пока второй "
+                    "путь ответит (exit-path status), или проведите учение на нём.",
+                    f"{cfg.label(name)} несёт трафик, а другие пути сейчас не отвечают: "
+                    "учение оставило бы каскад без зарубежного трафика. Дождитесь, пока один "
+                    "из них ответит (exit-path status), или проведите учение на нём.",
+                ),
                 file=sys.stderr,
             )
             return 1
@@ -4327,19 +4521,25 @@ def command_check(cfg: Config, args: argparse.Namespace) -> int:
     """Проверить сейчас туннель пути, который отдыхает в холодном резерве."""
     if not cfg.cold_standby:
         print(
-            "Холодный резерв выключен: туннели обоих путей проверяются постоянно. "
-            "Состояние: exit-path status"
+            f"Холодный резерв выключен: туннели {other_words(cfg, 'обоих', 'всех')} путей "
+            "проверяются постоянно. Состояние: exit-path status"
         )
         return 0
     state = read_state(cfg)
-    name = args.path or other_path(state["active"])
-    if name == state["active"]:
+    if args.path == state["active"]:
         print(
-            f"{cfg.label(name)} несёт трафик и проверяется постоянно. Состояние: exit-path status"
+            f"{cfg.label(args.path)} несёт трафик и проверяется постоянно. Состояние: exit-path status"
         )
         return 0
+    # Без имени - все пути, которые не несут трафик: при двух путях он один.
+    names = [args.path] if args.path else cfg.others(state["active"])
+    return max(check_path(cfg, name, args.hold) for name in names)
+
+
+def check_path(cfg: Config, name: str, hold: int) -> int:
+    """Проверить сейчас туннель одного отдыхающего пути и сообщить итог."""
     started = int(time.time())
-    state = open_path(cfg, name, hold=args.hold)
+    state = open_path(cfg, name, hold=hold)
     entry = state["paths"][name]
     if path_is_healthy(state, name) and int(entry.get("checked") or 0) >= started:
         rtt = f", задержка {int(entry['rtt_ms'])} мс" if entry.get("rtt_ms") is not None else ""
@@ -4470,7 +4670,7 @@ def command_speed(cfg: Config, args: argparse.Namespace) -> int:
     host = cfg.speed_url.split("//", 1)[-1].split("/", 1)[0]
     print(f"Загрузка {megabytes} МБ через туннель пути, адрес проверки: {host}", flush=True)
     complete = True
-    for name in [args.path] if args.path else list(PATH_NAMES):
+    for name in [args.path] if args.path else list(cfg.names):
         line, good = speed_line(cfg, state, name, megabytes)
         print(line, flush=True)
         if not good and state["paths"][name].get("cold"):
@@ -4483,14 +4683,33 @@ def command_speed(cfg: Config, args: argparse.Namespace) -> int:
     return 0 if complete else 1
 
 
+def names_text(names: tuple[str, ...]) -> str:
+    """Имена путей для подсказки: через запятую, последнее - через «или»."""
+    return " или ".join(filter(None, [", ".join(names[:-1]), names[-1]]))
+
+
 def main(argv: list[str] | None = None, config_path: Path = CONFIG_PATH) -> int:
     # Путь к настройкам задаётся только в коде (тестами), а не командной строкой:
     # программу без пароля вызывает ограниченный администратор, а в настройках
     # лежат команда уведомления, юниты и пути, которые использует root.
+    # Настройки читаются до разбора команды: какие пути есть в этом каскаде,
+    # известно только из них. Об ошибке чтения сообщается после разбора, как раньше.
+    cfg: Config | None = None
+    failure: Exception | None = None
+    try:
+        cfg = load_config(config_path)
+    except (OSError, ValueError, KeyError) as error:
+        failure = error
+    names = cfg.names if cfg is not None else (PRIMARY, STANDBY)
+    two = len(names) == 2
     # allow_abbrev=False: сокращение не должно совпасть с будущим скрытым ключом.
     parser = argparse.ArgumentParser(
         prog="exit-path",
-        description="Выбор пути до EXIT: основной или резервный сервер.",
+        description=(
+            "Выбор пути до EXIT: основной или резервный сервер."
+            if two
+            else "Выбор пути до EXIT: основной, резервный или третий сервер."
+        ),
         allow_abbrev=False,
     )
     commands = parser.add_subparsers(dest="command")
@@ -4498,43 +4717,53 @@ def main(argv: list[str] | None = None, config_path: Path = CONFIG_PATH) -> int:
     status = commands.add_parser("status", help="показать состояние путей")
     status.add_argument("--json", action="store_true", help=argparse.SUPPRESS)
     status.add_argument("--report", action="store_true", help=argparse.SUPPRESS)
-    use = commands.add_parser("use", help="закрепить путь: primary или standby")
-    use.add_argument("path", choices=PATH_NAMES)
+    use = commands.add_parser("use", help=f"закрепить путь: {names_text(names)}")
+    use.add_argument("path", choices=names)
     commands.add_parser("auto", help="вернуть автоматический выбор пути")
     prefer = commands.add_parser(
         "prefer",
         help="назначить предпочитаемый путь: трафик идёт через него и возвращается на него",
     )
-    prefer.add_argument("path", choices=PATH_NAMES)
+    prefer.add_argument("path", choices=names)
     works = commands.add_parser(
         "works",
         help="плановые работы на сервере пути: увести с него трафик на срок; off - закончить",
     )
-    works.add_argument("path", choices=(*PATH_NAMES, "off"))
+    works.add_argument("path", choices=(*names, "off"))
     works.add_argument(
         "--minutes", type=int, default=0, dest="works_minutes",
         help=f"срок работ, минут (по умолчанию {WORKS_DEFAULT_MINUTES})",
     )
     drill = commands.add_parser("drill", help="учебное переключение на путь, который в резерве")
+    if not two:
+        drill.add_argument("path", nargs="?", choices=names, help="без имени - первый резерв")
     drill.add_argument("--minutes", type=int, default=0, help="длительность, минут")
     commands.add_parser("retest", help="проверить прямой транспорт, если туннель идёт запасным")
     transport_drill = commands.add_parser(
         "transport-drill", help="учебный переход пути на запасной транспорт и обратно"
     )
     transport_drill.add_argument(
-        "path", nargs="?", choices=PATH_NAMES, help="без имени - путь, который в резерве"
+        "path", nargs="?", choices=names,
+        help="без имени - путь, который в резерве" if two else "без имени - первый резерв",
     )
     transport_drill.add_argument("--minutes", type=int, default=0, help="длительность, минут")
     speed = commands.add_parser(
         "speed", help="скорость и объём через путь: загрузка файла через туннель"
     )
-    speed.add_argument("path", nargs="?", choices=PATH_NAMES, help="без имени - оба пути")
+    speed.add_argument(
+        "path", nargs="?", choices=names, help="без имени - оба пути" if two else "без имени - все пути"
+    )
     speed.add_argument("--mb", type=int, default=10, help="размер файла, МБ")
     check = commands.add_parser(
         "check", help="холодный резерв: проверить туннель отдыхающего пути сейчас"
     )
     check.add_argument(
-        "path", nargs="?", choices=PATH_NAMES, help="без имени - путь, который не несёт трафик"
+        "path", nargs="?", choices=names,
+        help=(
+            "без имени - путь, который не несёт трафик"
+            if two
+            else "без имени - все пути, которые не несут трафик"
+        ),
     )
     check.add_argument(
         "--hold", type=int, default=0, help="держать туннель открытым столько секунд"
@@ -4555,10 +4784,8 @@ def main(argv: list[str] | None = None, config_path: Path = CONFIG_PATH) -> int:
     # Адрес проверки по умолчанию отдаёт до 75 МБ, а на 100 МБ отвечает отказом.
     if not 1 <= getattr(args, "mb", 10) <= 50:
         parser.error("размер файла для проверки скорости: от 1 до 50 МБ")
-    try:
-        cfg = load_config(config_path)
-    except (OSError, ValueError, KeyError) as error:
-        print(f"Настройки переключателя путей не читаются: {error}", file=sys.stderr)
+    if cfg is None:
+        print(f"Настройки переключателя путей не читаются: {failure}", file=sys.stderr)
         return 2
     if args.command == "status":
         return command_status(cfg, args)
@@ -4568,7 +4795,7 @@ def main(argv: list[str] | None = None, config_path: Path = CONFIG_PATH) -> int:
         # Холодный резерв: туннель отдыхающего пути закрыт, загрузка через него не
         # пошла бы. Он открывается на время проверки; для этого нужны права root.
         if cfg.cold_standby and os.geteuid() == 0:
-            open_for_speed(cfg, [args.path] if args.path else list(PATH_NAMES), args.mb)
+            open_for_speed(cfg, [args.path] if args.path else list(cfg.names), args.mb)
         return command_speed(cfg, args)
     if os.geteuid() != 0:
         print("Команда меняет маршрутизацию и требует прав root.", file=sys.stderr)

@@ -85,8 +85,15 @@ class DefaultTests(SelectorCase):
 
     def test_reasons_for_the_primary_path_keep_their_wording(self) -> None:
         self.assertEqual(selector.failback_reason(PRIMARY), selector.REASON_FAILBACK)
-        self.assertEqual(selector.PATH_SUBJECT, {PRIMARY: "основной путь", STANDBY: "резервный путь"})
-        self.assertEqual(selector.SERVER_WORDS, {PRIMARY: "основной EXIT", STANDBY: "резервный EXIT"})
+        # Слова прежних двух путей не меняются; третий путь добавляет свои.
+        self.assertEqual(
+            selector.PATH_SUBJECT,
+            {PRIMARY: "основной путь", STANDBY: "резервный путь", selector.THIRD: "третий путь"},
+        )
+        self.assertEqual(
+            selector.SERVER_WORDS,
+            {PRIMARY: "основной EXIT", STANDBY: "резервный EXIT", selector.THIRD: "третий EXIT"},
+        )
 
     def test_json_names_the_preferred_path(self) -> None:
         self.run_ticks(1000, 1)
