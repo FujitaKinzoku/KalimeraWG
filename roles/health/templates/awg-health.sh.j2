@@ -1547,10 +1547,12 @@ front_site_is_served() {
 # отдаёт только сервер nginx на 127.0.0.1, а открытый сервер (порт 443, он же
 # origin для CDN) на тот же ключ отвечает 404. Ключи ссылок - имена файлов
 # каталога; в curl они уходят через стандартный ввод, а не аргументом, чтобы
-# не появляться в списке процессов.
+# не появляться в списке процессов. User-Agent проверки: учёт скачиваний
+# (vless-user status) записывает такой запрос как проверку учёта, а не как
+# скачивание устройства, чья ссылка проверялась.
 front_subscription_answer() {
     local port="$1" name="$2"
-    curl --silent --insecure --ipv4 --max-time 10 --output /dev/null \
+    curl --silent --insecure --ipv4 --max-time 10 --output /dev/null --user-agent kalimera-health-probe \
         --resolve {{ (front_origin_domain ~ ':') | quote }}"$port":127.0.0.1 \
         --write-out '%{http_code} %{content_type}' --config - \
         <<<"url = \"https://{{ front_origin_domain }}:$port/$name\""

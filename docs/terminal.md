@@ -298,6 +298,8 @@ EXIT идёт» или «ТРАФИК ЧЕРЕЗ EXIT НЕ ИДЁТ», «кон�
 vless-user list                      # выполняется на FRONT
 vless-user subscription phone --open
 vless-user bundle-import --open 24   # пакет резервов: вставить блок, ввод кончается строкой END
+vless-user status                    # кто из устройств скачал нынешнюю версию подписки
+vless-user direct phone,tablet exclude example.com   # свой список сразу двум устройствам
 exit-warp status                     # выполняется на основном EXIT
 kalimera-on front awg-health --strict
 kalimera-on exit2 exit-warp status   # exit2 - резервный EXIT

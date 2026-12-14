@@ -265,8 +265,17 @@ MAX_PASTE_BYTES = 262144
 MAX_RESERVES = 5
 # Устройств VLESS в одной команде: столько принимают vless-user и канал с ENTRY.
 MAX_VLESS_NAMES = 50
+# Имена через запятую (vless-user direct и profiles) - один аргумент команды, а
+# канал с ENTRY принимает аргумент до 512 байт.
+MAX_JOINED_NAMES_BYTES = 500
 BUNDLE_BEGIN = "-----BEGIN KALIMERA VLESS RESERVES-----"
 BUNDLE_END = "-----END KALIMERA VLESS RESERVES-----"
+# Профили подписки устройства (vless-user profiles) в постоянном порядке.
+PROFILE_KINDS = (
+    ("auto", "AUTO - этот каскад и резервный, переключение само при отказе"),
+    ("main", "MAIN - только этот каскад"),
+    ("reserve", "RESERVE - только резервный каскад"),
+)
 BACK = object()
 # Код «действие не подтверждено»: команда не запускалась.
 DECLINED = -1
@@ -802,6 +811,10 @@ class Menu:
             if not 1 <= len(names) <= MAX_VLESS_NAMES:
                 self.say(f"Устройств за раз: от 1 до {MAX_VLESS_NAMES}.", "WARN")
                 return None
+            if question.high and len(",".join(names).encode("utf-8")) > question.high:
+                self.say(f"Имена вместе - не длиннее {question.high} знаков: разделите устройства на две команды.",
+                         "WARN")
+                return None
             return names
         if kind == "number":
             if not (answer.isascii() and answer.isdigit()) or not question.low <= int(answer) <= question.high:
@@ -1127,10 +1140,29 @@ def parse_vless_users(text: str) -> list | None:
     for user in users if isinstance(users, list) else []:
         if not isinstance(user, dict) or not VLESS_NAME_RE.fullmatch(str(user.get("name", ""))):
             continue
+        state, status = "профиль: " + str(user.get("profile", "")), str(user.get("status", ""))
+        delivery = user.get("delivery")
+        # Ссылка, открытая из интернета, важнее: о ней владелец должен помнить.
+        if user.get("subscribed") is True and isinstance(delivery, dict) and delivery.get("state") not in (None, "none") \
+                and not str(user.get("profile", "")).startswith("ссылка открыта"):
+            state, status = "подписка: " + str(delivery.get("text", "")), str(delivery.get("status", ""))
         found.append({"name": user["name"], "kind": "vless",
                       "link": f"VLESS · {words.get(user.get('mode'), str(user.get('mode', '')))}",
-                      "state": "профиль: " + str(user.get("profile", "")), "status": str(user.get("status", ""))})
+                      "state": state, "status": status})
     return found
+
+
+def profile_choice(answers: dict) -> str:
+    """НАБОР для vless-user profiles из ответа: auto,main,reserve или common - как у всех."""
+    chosen = answers.get("profiles") or []
+    if "common" in chosen:
+        return "common"
+    return ",".join(kind for kind, _label in PROFILE_KINDS if kind in chosen)
+
+
+def joined_names(answers: dict) -> str:
+    """Несколько устройств одним словом: vless-user direct и profiles принимают ИМЯ,ИМЯ."""
+    return ",".join(answers.get("names") or [])
 
 
 def subscription_enabled(text: str) -> bool:
@@ -1198,6 +1230,12 @@ def vless_device_menu(name: str, session: Session, subscription: bool = True) ->
                  note="нужен JSON с FRONT другого каскада; подписка устройства получит -AUTO, -MAIN и -RESERVE",
                  preview=f"vless-user auto {name} -"),
         act("Забыть резервные каскады устройства", f"vless-user auto {name} --forget", where="front"),
+        act("Набор профилей подписки этого устройства",
+            lambda answers: ["vless-user", "profiles", name, profile_choice(answers)], where="front",
+            ask=(Ask("profiles", "Какие профили получит устройство", "multi",
+                     options=[*PROFILE_KINDS, ("common", "как у всех - общий набор (тогда другие отметки не нужны)")]),),
+            show=links, preview=f"vless-user profiles {name} НАБОР|common",
+            note="AUTO, MAIN, RESERVE; приложение получит набор при обновлении подписки"),
         section(
             "Свой список «напрямую» этого устройства",
             act("Показать", f"vless-user direct {name}", where="front"),
@@ -1709,6 +1747,7 @@ def build_tree(s: Session) -> Node:
     )
 
     names = Ask("names", "Имена устройств", "names", hint="через пробел")
+    joined = Ask("names", "Имена устройств", "names", hint="через пробел", high=MAX_JOINED_NAMES_BYTES)
     hours = Ask("hours", "На сколько часов открыть", "number", default=24, low=1, high=24)
     devices = section(
         "Устройства",
@@ -1740,6 +1779,57 @@ def build_tree(s: Session) -> Node:
             act("Удалить несколько устройств", "vless-user delete {names} --yes", where="front", ask=(names,),
                 confirm="Эти устройства потеряют доступ, Xray перезапустится один раз. Удалить?"),
             note="создать, раздать ссылки, перенести резервы между каскадами, удалить",
+        ) if s.vless else None,
+        section(
+            "Конфиги по подписке: общие и свои настройки",
+            act("Кто скачал нынешнюю версию подписки", "vless-user status", where="front",
+                note="у каждого устройства: обновлено, ждёт обновления или не скачивало"),
+            act("Набор профилей: общий и у каждого устройства", "vless-user profiles", where="front"),
+            act("Набор профилей для всех устройств",
+                lambda answers: ["vless-user", "profiles", "--all", profile_choice(answers)], where="front",
+                ask=(Ask("profiles", "Какие профили получат устройства", "multi", options=list(PROFILE_KINDS)),),
+                preview="vless-user profiles --all НАБОР", note="устройства со своим набором его сохраняют"),
+            act("Набор профилей нескольких устройств",
+                lambda answers: ["vless-user", "profiles", joined_names(answers), profile_choice(answers)],
+                where="front", ask=(joined, Ask("profiles", "Какие профили получат эти устройства", "multi",
+                                               options=[*PROFILE_KINDS, ("common", "как у всех - общий набор (тогда другие отметки не нужны)")])),
+                preview="vless-user profiles ИМЯ,ИМЯ НАБОР|common"),
+            section(
+                "Список «напрямую» нескольких устройств",
+                act("Открывать домены напрямую с этих устройств",
+                    lambda answers: ["vless-user", "direct", joined_names(answers), "add", *answers["domains"]],
+                    where="front", ask=(joined, domains), preview="vless-user direct ИМЯ,ИМЯ add ДОМЕН..."),
+                act("Вести домены через каскад с этих устройств",
+                    lambda answers: ["vless-user", "direct", joined_names(answers), "exclude", *answers["domains"]],
+                    where="front", ask=(joined, domains), preview="vless-user direct ИМЯ,ИМЯ exclude ДОМЕН..."),
+                act("Забыть их решение о доменах",
+                    lambda answers: ["vless-user", "direct", joined_names(answers), "restore", *answers["domains"]],
+                    where="front", ask=(joined, domains), preview="vless-user direct ИМЯ,ИМЯ restore ДОМЕН...",
+                    note="снова действует общий список"),
+                act("Свой выбор групп этих устройств",
+                    lambda answers: ["vless-user", "direct", joined_names(answers), "groups",
+                                     "all" if "all" in answers["groups"] else ",".join(answers["groups"])],
+                    where="front", ask=(joined, group_choice), preview="vless-user direct ИМЯ,ИМЯ groups ГРУППЫ"),
+                act("Вернуть этим устройствам общие группы",
+                    lambda answers: ["vless-user", "direct", joined_names(answers), "groups", "default"],
+                    where="front", ask=(joined,), preview="vless-user direct ИМЯ,ИМЯ groups default"),
+                act("Убрать все свои правки этих устройств",
+                    lambda answers: ["vless-user", "direct", joined_names(answers), "reset"],
+                    where="front", ask=(joined,), preview="vless-user direct ИМЯ,ИМЯ reset",
+                    confirm="Эти устройства получат общий список. Продолжить?"),
+                note="одна правка - всем названным; у остальных ничего не меняется",
+            ),
+            section(
+                "Список «напрямую» всех устройств: client-direct",
+                act("Показать общий список", "client-direct list"),
+                act("Вести домены через каскад у всех устройств", "client-direct exclude {domains}", ask=(domains,)),
+                act("Вернуть исключённый домен", "client-direct restore {domains}", ask=(domains,)),
+                act("Открывать свои домены напрямую у всех устройств", "client-direct add {domains}",
+                    ask=(domains,)),
+                act("Убрать свои домены из общего списка", "client-direct del {domains}", ask=(domains,)),
+                note="все действия со списком - в разделе «Сайты и маршруты»",
+            ) if entry and has_front else None,
+            note="правка - сразу в подписках, устройства получают её при обновлении; кто получил - видно здесь",
         ) if s.vless else None,
         section(
             "Профиль mobile/AWG3+",

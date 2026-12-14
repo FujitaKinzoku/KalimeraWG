@@ -65,6 +65,26 @@ map $http_user_agent $kalimera_subscription_preview {
     default 0;
     "~*(telegrambot|whatsapp|facebookexternalhit|facebot|meta-externalagent|twitterbot|vkshare|slackbot|slack-imgproxy|discordbot|skypeuripreview|viber|linkedinbot|pinterest|redditbot|iframely|embedly|snapchat|odklbot|mail\.ru|yandex|googlebot|bingbot|applebot)" 1;
 }
+{% if front_tunnel_subscription_seen_active | default(false) | bool %}
+# Учёт скачиваний подписки (vless-user status): об отданном файле подписки nginx
+# сообщает приёмнику отметок одной строкой - метод, адрес, статус, ETag
+# отданного файла, завершён ли ответ и пробный ли это запрос. Адреса клиента в
+# строке нет. Сообщение уходит в сокет на этом же сервере (syslog по
+# unix-сокету), не в файл; если приёмник не слушает, nginx его теряет, а
+# подписка отдаётся как обычно.
+log_format kalimera_subscription_seen escape=none '$request_method $uri $status $sent_http_etag $request_completion $kalimera_subscription_seen_probe';
+map $status $kalimera_subscription_seen_status {
+    200     1;
+    304     1;
+    default 0;
+}
+# Пробный запрос awg-health и vless-user: приёмник записывает его как проверку
+# учёта, а не как скачивание устройства.
+map $http_user_agent $kalimera_subscription_seen_probe {
+    default                 0;
+    "kalimera-health-probe" 1;
+}
+{% endif %}
 
 {% endif %}
 {% endif %}
@@ -217,6 +237,9 @@ server {
         auth_request /_kalimera_subscription_gate;
         default_type application/json;
         add_header Cache-Control "no-store";
+{% if front_tunnel_subscription_seen_active | default(false) | bool %}
+        access_log syslog:server=unix:{{ front_tunnel_subscription_seen_socket }},facility=local7,severity=info,tag=kalimera_seen,nohostname kalimera_subscription_seen if=$kalimera_subscription_seen_status;
+{% endif %}
 {% for header in (front_tunnel_subscription_headers | default({}) | dictsort | list) + kalimera_subscription_extra %}
         add_header {{ header[0] }} "{{ kalimera_subscription_header(header[0], header[1]) }}";
 {% endfor %}
@@ -278,6 +301,9 @@ server {
     location ~ "^/[A-Za-z0-9_-]{43}$" {
         default_type application/json;
         add_header Cache-Control "no-store";
+{% if front_tunnel_subscription_seen_active | default(false) | bool %}
+        access_log syslog:server=unix:{{ front_tunnel_subscription_seen_socket }},facility=local7,severity=info,tag=kalimera_seen,nohostname kalimera_subscription_seen if=$kalimera_subscription_seen_status;
+{% endif %}
 {% for header in (front_tunnel_subscription_headers | default({}) | dictsort | list) + kalimera_subscription_extra %}
         add_header {{ header[0] }} "{{ kalimera_subscription_header(header[0], header[1]) }}";
 {% endfor %}
