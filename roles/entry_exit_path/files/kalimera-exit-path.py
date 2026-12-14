@@ -3197,8 +3197,8 @@ def cold_rows(cfg: Config, state: dict, name: str, now: int) -> list[tuple[str, 
 #     fastest_retry_seconds, с удвоением срока; тогда пробуется следующий;
 #   * без признаков: плановая проверка туннеля отдыхающего пути длится
 #     fastest_check_seconds, и пути сравниваются рядом. Если отдыхающий путь
-#     заметно лучше, он остаётся открытым ещё fastest_measure_seconds, и
-#     подтвердилось - трафик переходит на него. Такой переход - не раньше
+#     заметно лучше, сравнение продолжается до fastest_measure_seconds с начала
+#     проверки, и подтвердилось - трафик переходит на него. Такой переход - не раньше
 #     fastest_calm_seconds после прошлого и не на путь, с которого трафик ушёл
 #     меньше fastest_embargo_seconds назад. Уход с отказавшего или деградирующего
 #     пути этими сроками не ограничен.
@@ -3618,8 +3618,11 @@ def review_candidate(cfg: Config, state: dict, now: int) -> None:
             return
         verdict = candidate_verdict(cfg, state, candidate, least_samples(int(fast["check_seconds"])))
         if verdict and faster_allowed(cfg, state, name, now):
-            state["candidate"] = new_candidate(name, "faster", now, verdict)
-            log(f"{verdict}: сравнение продолжается {format_age(int(fast['measure_seconds']))}")
+            # Сравнение продолжается с теми же измерениями и с начала плановой
+            # проверки: всего fastest_measure_seconds. Начни его заново, признаки
+            # деградации, появившиеся тем временем, ждали бы лишние минуты.
+            candidate.update({"kind": "faster", "why": verdict})
+            log(f"{verdict}: сравнение продолжается до {format_age(int(fast['measure_seconds']))}")
         else:
             drop_candidate(cfg, state, now, False, "плановое сравнение закончено, путь не быстрее")
         return

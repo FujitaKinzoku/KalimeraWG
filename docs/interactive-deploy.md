@@ -954,10 +954,11 @@ kalimera-deploy --resume --enable-standby-exit --enable-loss-switch --enable-rev
 kalimera-deploy --resume --disable-fallback-transport --disable-standby-exit
 ```
 
-Объединяются команды `--enable-...` и `--disable-...` четырнадцати функций:
-`standby-exit`, `fallback-transport`, `loss-switch`, `cold-standby`,
+Объединяются команды `--enable-...` и `--disable-...` шестнадцати функций:
+`standby-exit`, `fallback-transport`, `loss-switch`, `fastest-path`, `cold-standby`,
 `reverse-probe`, `size-masking`, `dns-signature`, `dns-via-exit`, `exit-warp`,
-`ru-proxy`, `soax-auto`, `proxy-refusal-fallback`, `telegram`, `front-site`. Порядок команд в строке значения не имеет.
+`warp-zero-trust`, `ru-proxy`, `soax-auto`, `proxy-refusal-fallback`, `telegram`,
+`front-site`. Порядок команд в строке значения не имеет.
 Одна команда работает как раньше, с одним отличием: `--enable-mobile`, `--summary`
 и `--terminal-only` больше не совмещаются ни с одной командой `--enable-...` или
 `--disable-...`. Раньше часть таких сочетаний принималась; теперь они выполняются
@@ -995,12 +996,12 @@ EXIT, ключ мог остаться на этом сервере; в inventor
 
 | Порядок | Команды | Что спрашивается |
 |---|---|---|
-| 1 | `--disable-reverse-probe`, `--disable-cold-standby`, `--disable-loss-switch` | ничего |
+| 1 | `--disable-reverse-probe`, `--disable-cold-standby`, `--disable-loss-switch`, `--disable-fastest-path` | ничего |
 | 2 | `--disable-fallback-transport` | подтверждение |
 | 3 | `--disable-standby-exit` | подтверждение |
 | 4 | `--enable-standby-exit` | адрес, пользователь, текущий и новый SSH-порт, пароль; если маршрут до сервера теряет пакеты - подтверждение |
 | 5 | `--enable-fallback-transport` | TCP-порт и имя каждого EXIT |
-| 6 | `--enable-loss-switch`, `--enable-cold-standby`, `--enable-reverse-probe` | ничего |
+| 6 | `--enable-loss-switch`, `--enable-fastest-path`, `--enable-cold-standby`, `--enable-reverse-probe` | ничего |
 | 7 | `--enable-size-masking`, `--disable-size-masking` | подтверждение |
 | 8 | `--enable-dns-signature`, `--disable-dns-signature` | подтверждение |
 | 9 | `--enable-dns-via-exit`, `--disable-dns-via-exit` | ничего |
@@ -1012,7 +1013,7 @@ EXIT, ключ мог остаться на этом сервере; в inventor
 
 Резервный EXIT идёт раньше функций, которым он нужен, поэтому его можно
 подключить и включить для него запасной транспорт, уход с теряющего пути,
-холодный резерв и обратную проверку одним запуском. Маскировка размеров и вид
+выбор самого быстрого пути, холодный резерв и обратную проверку одним запуском. Маскировка размеров и вид
 первого пакета `I1` применяются после него и охватывают туннель нового сервера.
 Запасной транспорт выключается раньше, чем отключается резервный EXIT.
 
@@ -1020,8 +1021,8 @@ EXIT, ключ мог остаться на этом сервере; в inventor
 
 - `--enable-X` вместе с `--disable-X` одной и той же функции;
 - `--disable-standby-exit` вместе с `--enable-fallback-transport`,
-  `--enable-loss-switch`, `--enable-cold-standby` или `--enable-reverse-probe`:
-  эти функции работают только с резервным EXIT;
+  `--enable-loss-switch`, `--enable-fastest-path`, `--enable-cold-standby` или
+  `--enable-reverse-probe`: эти функции работают только с резервным EXIT;
 - `--disable-ru-proxy` вместе с `--enable-proxy-refusal-fallback`: обход отказов
   работает только с RU-прокси;
 - `--disable-ru-proxy` вместе с `--enable-soax-auto`: автонастройка SOAX

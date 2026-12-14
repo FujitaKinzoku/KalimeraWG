@@ -303,6 +303,7 @@ features at once:
 | Cold standby | together with the standby EXIT; can be declined in the shared question | switches on by itself; off: `--disable-cold-standby` |
 | Fallback transport inside TLS | an installer question, default "yes" | `--enable-fallback-transport` |
 | Leaving a path that loses packets | one shared installer question, default "yes"; only with a standby EXIT | `--enable-loss-switch` |
+| Choosing the fastest and most stable path to EXIT | the same shared question, default "yes"; only with a standby EXIT | `--enable-fastest-path` |
 | Packet-size masking | the same shared question, default "yes" | `--enable-size-masking` |
 | Foreign DNS through the EXIT resolver | the same shared question, default "yes" | `--enable-dns-via-exit` |
 | First packet shaped as a DNS response | always | `--enable-dns-signature` |

@@ -344,15 +344,30 @@ class FasterPathTests(FastCase):
         # Без холодного резерва пути сравниваются раз в полчаса.
         self.assertGreaterEqual(compared, 1800)
         self.assertLessEqual(compared, 1830)
+        check_started = self.now
         self.until(lambda state: (state["candidate"] or {}).get("kind") == "faster", limit=20)
         self.assertIn("Выбор пути: самый быстрый и устойчивый", self.status())
         self.assertIn("сравнение: резервный EXIT проверяется дольше", self.status())
-        moved = self.until(lambda state: state["active"] == STANDBY, limit=80)
-        self.assertGreaterEqual(moved, 600)
+        self.until(lambda state: state["active"] == STANDBY, limit=80)
+        # Десять минут сравнения рядом, считая две минуты плановой проверки.
+        self.assertGreaterEqual(self.now - check_started, 590)
+        self.assertLessEqual(self.now - check_started, 620)
         state = self.state()
         self.assertEqual(
             state["reason"], "резервный EXIT отвечает за 40 мс, основной EXIT - за 100 мс (сравнение рядом 10 мин)"
         )
+
+    def test_degradation_during_a_planned_comparison_uses_what_is_measured(self) -> None:
+        self.latency[STANDBY] = 0.040
+        self.latency[PRIMARY] = 0.060
+        self.until(lambda state: (state["candidate"] or {}).get("kind") == "check", limit=300)
+        started = self.now
+        # Сравнение идёт, а основной путь начинает деградировать.
+        self.latency[PRIMARY] = 0.200
+        self.until(lambda state: state["active"] == STANDBY, limit=60)
+        # Не ждать ни конца десяти минут, ни нового трёхминутного измерения.
+        self.assertLessEqual(self.now - started, 240)
+        self.assertIn("основной путь: задержка за 5 мин", self.state()["reason"])
 
     def test_small_advantage_is_not_worth_a_move(self) -> None:
         self.latency[PRIMARY] = 0.060
@@ -655,8 +670,9 @@ class ColdComparisonTests(FastColdCase):
         state["paths"][STANDBY]["check_due"] = self.now
         selector.write_state(self.cfg, state)
         moved = self.until(lambda state: state["active"] == STANDBY, limit=120)
-        self.assertGreaterEqual(moved, 120 + 600)
-        self.assertLessEqual(moved, 120 + 600 + 40)
+        # Десять минут сравнения рядом, считая две минуты плановой проверки.
+        self.assertGreaterEqual(moved, 600)
+        self.assertLessEqual(moved, 600 + 40)
         self.assertNotIn(THIRD, self.probed, "третий всё это время отдыхал")
         self.assertIn("резервный EXIT отвечает за 30 мс, основной EXIT - за 60 мс", selector.read_state(self.cfg)["reason"])
         # Теперь отдыхает основной.
