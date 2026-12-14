@@ -32,7 +32,10 @@ class ConfigTests(RoleTests):
 
     def test_keys_appear_only_when_the_mode_is_on(self) -> None:
         document = self.render()
-        self.assertFalse([key for key in document if key.startswith("fastest")])
+        # Ключи скорости есть всегда: действуют они только в режиме (test_fastest_speed).
+        self.assertFalse(
+            [key for key in document if key.startswith("fastest") and not key.startswith("fastest_speed")]
+        )
         self.assertFalse(selector.Config(document).fastest_default)
         document = self.render(entry_exit_path_fastest=True)
         self.assertIs(document["fastest"], True)

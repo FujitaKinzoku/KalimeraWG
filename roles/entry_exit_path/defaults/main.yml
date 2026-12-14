@@ -100,6 +100,22 @@ entry_exit_path_fastest_calm_seconds: 600
 entry_exit_path_fastest_embargo_seconds: 1800
 entry_exit_path_fastest_retry_seconds: 1800
 entry_exit_path_fastest_review_seconds: 1800
+# Скорость загрузки в выборе самого быстрого пути (docs/standby-exit.md, раздел
+# «Скорость загрузки»). Замер - загрузка через туннель, EXIT и WARP: сначала
+# warmup МБ на разгон соединения, затем megabytes МБ. Действующий путь мерится
+# раз в active_minutes; два замера подряд вдвое ниже обычной скорости - признак
+# деградации. Переход ради скорости - если другой путь на каждом замере загружал
+# в better_ratio раз и на better_mbit Мбит/с больше, а действующий медленнее
+# enough_mbit. При включении режима и после перезагрузки ENTRY все пути сразу
+# мерятся, и трафик идёт по самому быстрому из устойчивых. false - путь
+# выбирается только по задержке и потерям, как раньше.
+entry_exit_path_fastest_speed: true
+entry_exit_path_fastest_speed_megabytes: 10
+entry_exit_path_fastest_speed_warmup_megabytes: 2
+entry_exit_path_fastest_speed_active_minutes: 30
+entry_exit_path_fastest_speed_better_ratio: 1.5
+entry_exit_path_fastest_speed_better_mbit: 15.0
+entry_exit_path_fastest_speed_enough_mbit: 100.0
 # Причина отказа пути (docs/standby-exit.md). Когда путь не отвечает дольше
 # entry_exit_path_diagnosis_after_seconds, переключатель проверяет адрес сервера
 # из России и из-за рубежа (через второй путь) и определяет, что это: блокировка

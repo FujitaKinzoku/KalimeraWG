@@ -87,7 +87,7 @@ case "$command_name" in
     exit-path)
         for argument in "$@"; do
             case "$argument" in
-                tick|--config|--config=*)
+                tick|speed-run|--config|--config=*)
                     echo 'Разрешено: exit-path status, use ПУТЬ, prefer ПУТЬ|auto, auto, works ПУТЬ|off, drill [ПУТЬ], retest, transport-drill, speed, check; ПУТЬ - primary, standby или third' >&2
                     exit 2
                     ;;
