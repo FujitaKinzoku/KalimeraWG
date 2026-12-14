@@ -292,6 +292,10 @@ SO_BINDTODEVICE = getattr(socket, "SO_BINDTODEVICE", 25)
 # раньше, чем наберётся столько проверок.
 QUALITY_MINUTES = 60
 QUALITY_MIN_PROBES = 60
+# История задержки пути: по минутам за последний час и по часам за сутки. Час
+# годится в «обычную задержку», если в нём столько измерений.
+LATENCY_HOURS = 24
+LATENCY_HOUR_MIN_SAMPLES = 30
 REASON_FAILBACK = "основной путь снова устойчиво отвечает"
 REASON_DRILL_END = "учебное переключение завершено"
 REASON_WORKS_END = "плановые работы закончены"
@@ -456,6 +460,17 @@ class Config:
         self.reverse: dict | None = None
         if document.get("reverse_probe") is not None:
             self.reverse = self._load_reverse(document["reverse_probe"])
+        # Самый быстрый путь (см. раздел "Самый быстрый путь" ниже). fastest - выбор
+        # по умолчанию, команда exit-path prefer его меняет; действующий выбор
+        # читается перед каждой проверкой (apply_selection). last - путь, который
+        # нёс трафик последним: с него режим начинает после перезагрузки ENTRY;
+        # boot - туннель, в который служба маршрутизации ставит маршрут после
+        # перезагрузки, пока переключатель ещё не работал.
+        self.fastest_default = bool(document.get("fastest", False))
+        self.fastest = self.fastest_default
+        self.last_file = self.mode_file.with_name("last")
+        self.boot_file = self.mode_file.with_name("boot")
+        self.fast = self._load_fastest(document)
         if not self.targets or not (1 <= self.quorum <= len(self.targets)):
             raise ValueError("число ответивших адресов должно быть от 1 до числа адресов")
         if self.fail_threshold < 1 or self.failback_seconds < 0:
@@ -541,6 +556,36 @@ class Config:
         self.cold_check_range = (check[0], check[1])
         return True
 
+    def _load_fastest(self, document: dict) -> dict:
+        """Пороги и сроки самого быстрого пути; неверные значения заменяются прежними."""
+        values = dict(FASTEST_DEFAULTS)
+        try:
+            for key, default in FASTEST_DEFAULTS.items():
+                raw = document.get(f"fastest_{key}", default)
+                if isinstance(raw, bool):
+                    raise ValueError
+                values[key] = float(raw) if isinstance(default, float) else int(raw)
+            if not (
+                0 < values["early_loss_percent"] < 100
+                and 0 < values["early_latency_percent"] < 1000
+                and 0 < values["better_percent"] < 100
+                and values["early_latency_ms"] >= 0
+                and values["better_ms"] >= 0
+                and 2 <= values["loss_minutes"] <= QUALITY_MINUTES
+                and 2 <= values["latency_minutes"] <= QUALITY_MINUTES
+                and 30 <= values["confirm_seconds"] <= values["measure_seconds"] <= 3600
+                and 30 <= values["check_seconds"] <= 900
+                and min(values[key] for key in ("calm_seconds", "embargo_seconds")) >= 0
+                and min(values[key] for key in ("retry_seconds", "review_seconds")) >= 60
+            ):
+                raise ValueError
+        except (TypeError, ValueError):
+            self.problems.append(
+                "пороги выбора самого быстрого пути заданы неверно: действуют значения по умолчанию"
+            )
+            return dict(FASTEST_DEFAULTS)
+        return values
+
     def _load_reverse(self, document: object) -> dict | None:
         """Прочитать настройки обратной проверки; None, если включить её нельзя."""
         try:
@@ -579,7 +624,7 @@ class Config:
 
 def load_config(path: Path = CONFIG_PATH) -> Config:
     cfg = Config(json.loads(path.read_text(encoding="utf-8")))
-    cfg.preferred = read_prefer(cfg)
+    apply_selection(cfg)
     return cfg
 
 
@@ -591,6 +636,16 @@ def empty_state(names: tuple[str, ...] = (PRIMARY, STANDBY)) -> dict:
         "drill_until": 0,
         # На какой путь идёт учебное переключение; пусто - на первый резерв.
         "drill_to": "",
+        # Какой путь нёс трафик до учения: в режиме самого быстрого пути трафик
+        # возвращается на него.
+        "drill_from": "",
+        # Самый быстрый путь: идущее сравнение кандидата с действующим путём, когда
+        # не подошедшие кандидаты снова пробуются, когда трафик ушёл с каждого пути
+        # и когда без холодного резерва следующее плановое сравнение.
+        "candidate": None,
+        "candidate_retry": {},
+        "left": {},
+        "next_review": 0,
         # Трафик стоит на резервном пути после учения или плановых работ, а не
         # из-за потерь.
         "drill_return": False,
@@ -673,6 +728,14 @@ def empty_state(names: tuple[str, ...] = (PRIMARY, STANDBY)) -> dict:
                 "reverse_udp_probe_at": 0,
                 "reverse_tcp_confirm_at": 0,
                 "reverse_udp_confirm_at": 0,
+                # Задержка: по минутам за час и по часам за сутки, записи
+                # [время, измерений, сумма мс]; измерение последней проверки
+                # [время, ответил, задержка мс или -1, подключений, из них с потерей];
+                # началась ли идущая проверка туннеля по расписанию.
+                "latency": [],
+                "latency_hours": [],
+                "sample": None,
+                "check_planned": False,
             }
             for name in names
         },
@@ -703,7 +766,8 @@ def read_state(cfg: Config) -> dict:
     for key in (
         "active", "since", "reason", "drill_until", "drill_return", "last_switch",
         "tick_at", "closed", "reverse_chain", "reverse_rules", "reverse_failed",
-        "works", "works_until", "works_pending", "works_moved", "drill_to",
+        "works", "works_until", "works_pending", "works_moved", "drill_to", "drill_from",
+        "candidate", "candidate_retry", "left", "next_review",
     ):
         if key in saved:
             state[key] = saved[key]
@@ -713,6 +777,8 @@ def read_state(cfg: Config) -> dict:
             state["paths"][name].update(
                 {key: entry[key] for key in state["paths"][name] if key in entry}
             )
+    if cfg.fastest:
+        cfg.preferred = home_path(cfg, state)
     return state
 
 
@@ -739,6 +805,29 @@ def write_state(cfg: Config, state: dict) -> None:
         and int(state["paths"][name]["fail"]) == 0
     ]
     atomic_write(cfg.state_dir / "resting", "".join(f"{item}\n" for item in resting))
+    write_boot(cfg, state)
+
+
+def write_boot(cfg: Config, state: dict) -> None:
+    """Запомнить туннель, в который ставить маршрут после перезагрузки ENTRY.
+
+    Предпочитаемый путь, а в режиме самого быстрого пути - тот, что несёт трафик.
+    Файл читают служба маршрутизации, awg-health и awg-self-heal, пока
+    переключатель после перезагрузки ещё не работал. Пишется, только когда
+    меняется.
+    """
+    wanted = cfg.interface(state["active"] if cfg.fastest else cfg.preferred)
+    try:
+        current = cfg.boot_file.read_text(encoding="utf-8").strip()
+    except (OSError, ValueError):
+        current = ""
+    if current == wanted:
+        return
+    try:
+        cfg.boot_file.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+        atomic_write(cfg.boot_file, wanted + "\n")
+    except OSError:
+        log("файл пути после перезагрузки записать не удалось")
 
 
 def read_mode(cfg: Config) -> str:
@@ -796,11 +885,65 @@ def read_prefer(cfg: Config) -> str:
 
 
 def write_prefer(cfg: Config, name: str) -> None:
-    if name == PRIMARY:
+    """Записать выбор: имя пути или auto. Выбор по умолчанию хранится отсутствием файла."""
+    if name == (SELECTION_AUTO if cfg.fastest_default else PRIMARY):
         cfg.prefer_file.unlink(missing_ok=True)
         return
     cfg.prefer_file.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
     atomic_write(cfg.prefer_file, name + "\n")
+
+
+def read_selection(cfg: Config) -> tuple[bool, str]:
+    """Действующий выбор: самый быстрый путь или нет, и названный путь (пусто - не назван)."""
+    try:
+        value = cfg.prefer_file.read_text(encoding="utf-8").strip()
+    except (OSError, ValueError):
+        value = ""
+    if value in cfg.names:
+        return False, value
+    if value == SELECTION_AUTO:
+        return True, ""
+    return cfg.fastest_default, ""
+
+
+def read_last(cfg: Config) -> str:
+    """Путь, который нёс трафик последним; пусто, если неизвестен."""
+    try:
+        value = cfg.last_file.read_text(encoding="utf-8").strip()
+    except (OSError, ValueError):
+        return ""
+    return value if value in cfg.names else ""
+
+
+def write_last(cfg: Config, name: str) -> None:
+    try:
+        cfg.last_file.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+        atomic_write(cfg.last_file, name + "\n")
+    except OSError:
+        log("файл последнего пути записать не удалось")
+
+
+def apply_selection(cfg: Config) -> None:
+    """Прочитать выбор перед проверкой или командой.
+
+    В режиме самого быстрого пути обычного пути нет: до чтения состояния им
+    считается путь, который нёс трафик последним, после - тот, что несёт сейчас
+    (read_state, home_path).
+    """
+    cfg.fastest, named = read_selection(cfg)
+    cfg.preferred = named or (read_last(cfg) if cfg.fastest else "") or PRIMARY
+
+
+def home_path(cfg: Config, state: dict) -> str:
+    """Обычный путь в режиме самого быстрого пути.
+
+    Тот, что несёт трафик; во время учения - тот, что нёс его до учения: на него
+    трафик вернётся.
+    """
+    source = str(state.get("drill_from") or "")
+    if source in cfg.names and (int(state.get("drill_until") or 0) or state.get("drill_return")):
+        return source
+    return state["active"]
 
 
 def prefer_text(cfg: Config) -> str:
@@ -982,6 +1125,18 @@ def record_probe(
     clean = [value for value in answered if value < cfg.slow_probe_seconds]
     if clean:
         entry["rtt_ms"] = int(min(clean) * 1000)
+    # Измерение этой проверки для сравнения путей и история задержки.
+    reached = len(answered) >= cfg.quorum
+    tick_ms = int(min(clean) * 1000) if clean else None
+    entry["sample"] = [now, int(reached), -1 if tick_ms is None else tick_ms, len(times), len(times) - len(clean)]
+    if reached and tick_ms is not None:
+        minute, hour = now // 60, now // 3600
+        entry["latency"] = add_to_bucket(
+            bucket_items(entry.get("latency"), minute, QUALITY_MINUTES), minute, tick_ms
+        )
+        entry["latency_hours"] = add_to_bucket(
+            bucket_items(entry.get("latency_hours"), hour, LATENCY_HOURS), hour, tick_ms
+        )
     # Потери считаются только пока путь отвечает. Проверка, на которой путь не
     # ответил совсем, - отказ: его показывает счётчик неудач. Найдено на рабочем
     # каскаде: пока deploy настраивал новый резервный EXIT, туннель на ENTRY уже
@@ -2657,6 +2812,13 @@ def warm_reason(cfg: Config, state: dict, mode: str, name: str, now: int, held: 
         return "действующий путь не отвечает"
     if not path_is_healthy(state, name):
         return ""
+    # Самый быстрый путь: открыт только кандидат, который измеряется рядом с
+    # действующим путём. Возврата на обычный путь в этом режиме нет.
+    if cfg.fastest:
+        candidate = state.get("candidate")
+        if isinstance(candidate, dict) and candidate.get("name") == name:
+            return CANDIDATE_TEXT.get(str(candidate.get("kind")), CANDIDATE_TEXT["check"])
+        return ""
     # На сервере этого пути идут плановые работы: пока действующий путь отвечает,
     # трафик сюда не вернётся, и держать туннель открытым незачем.
     if cfg.works == name:
@@ -2733,6 +2895,7 @@ def settle_path(cfg: Config, state: dict, mode: str, name: str, now: int, held: 
                 "check_at": now,
                 "check_ok": False,
                 "check_failures": int(entry.get("check_failures") or 0) + 1,
+                "check_planned": False,
             }
         )
     elif (
@@ -2744,6 +2907,9 @@ def settle_path(cfg: Config, state: dict, mode: str, name: str, now: int, held: 
             or (entry.get("cold") and now >= int(entry.get("check_due") or 0))
         )
     ):
+        # Проверка по расписанию, а не по команде: в режиме самого быстрого пути
+        # после ответа пути она сравнивает его с действующим.
+        entry["check_planned"] = not entry.get("check_now")
         entry["check_until"] = now + cold_window(cfg, name)
     entry["check_now"] = False
     reason = warm_reason(cfg, state, mode, name, now, held)
@@ -2801,11 +2967,13 @@ def probe_by_temperature(cfg: Config, state: dict, mode: str, now: int, held: bo
     return probed
 
 
-def finish_checks(cfg: Config, state: dict, now: int, probed: set[str]) -> None:
+def finish_checks(cfg: Config, state: dict, now: int, probed: set[str]) -> list[str]:
     """Записать ответ пути, который не несёт трафик, и закончить проверку его туннеля.
 
-    Окно, за которое путь не ответил, закрывает settle_path.
+    Окно, за которое путь не ответил, закрывает settle_path. Возвращает пути,
+    плановая проверка которых ответила в эту проверку.
     """
+    answered: list[str] = []
     for name in cfg.names:
         if name == state["active"] or name not in probed:
             continue
@@ -2816,11 +2984,15 @@ def finish_checks(cfg: Config, state: dict, now: int, probed: set[str]) -> None:
         entry.update({"check_at": now, "check_ok": True, "check_failures": 0})
         if int(entry.get("check_until") or 0):
             entry["check_until"] = 0
+            if entry.get("check_planned"):
+                answered.append(name)
+            entry["check_planned"] = False
             # Сервер заведомо работает, его туннель открыт: ответы проверок адреса
             # обновляются сейчас - и его самого, и других путей, адрес которых
             # проверяется из-за рубежа через этот туннель.
             for item in cfg.names:
                 state["paths"][item]["address_check_due"] = 0
+    return answered
 
 
 def beat_paths(cfg: Config, state: dict, now: int) -> None:
@@ -3005,6 +3177,535 @@ def cold_rows(cfg: Config, state: dict, name: str, now: int) -> list[tuple[str, 
     return rows
 
 
+# --- Самый быстрый путь ---
+#
+# Обычно у переключателя постоянный обычный путь (предпочитаемый) и резерв: при
+# отказе трафик уходит на резерв и возвращается на обычный путь. В режиме самого
+# быстрого пути (fastest в настройках или команда exit-path prefer auto)
+# постоянного обычного пути нет: трафик несёт путь, который сейчас отвечает
+# быстрее и без потерь, а остальные отдыхают в холодном резерве, как обычно.
+#
+#   * отказ - как всегда, три-четыре неудачные проверки подряд; трафик уходит на
+#     отвечающий путь с наименьшей задержкой: при первой неудаче открываются все;
+#   * признаки деградации действующего пути: задержка за последние минуты
+#     заметно выше обычной для него (средняя за лучший час последних суток),
+#     потери проверок или запасной транспорт. Тогда открывается один кандидат, и
+#     оба пути измеряются рядом, в одни и те же проверки. Кандидат, который за
+#     fastest_confirm_seconds отвечал без потерь и был заметно лучше, получает
+#     трафик сразу, не дожидаясь, пока деградация станет отказом. Не оказавшийся
+#     лучше за fastest_measure_seconds закрывается и не пробуется
+#     fastest_retry_seconds, с удвоением срока; тогда пробуется следующий;
+#   * без признаков: плановая проверка туннеля отдыхающего пути длится
+#     fastest_check_seconds, и пути сравниваются рядом. Если отдыхающий путь
+#     заметно лучше, он остаётся открытым ещё fastest_measure_seconds, и
+#     подтвердилось - трафик переходит на него. Такой переход - не раньше
+#     fastest_calm_seconds после прошлого и не на путь, с которого трафик ушёл
+#     меньше fastest_embargo_seconds назад. Уход с отказавшего или деградирующего
+#     пути этими сроками не ограничен.
+#
+# «Заметно лучше» - задержка меньше на fastest_better_percent процентов и не меньше
+# чем на fastest_better_ms; либо действующий путь теряет проверки, а кандидат нет;
+# либо кандидат идёт прямым транспортом, а действующий запасным. Кандидат при этом
+# отвечал на каждой проверке. Каждый переход обрывает соединения клиентов: отсюда
+# запас и сроки.
+#
+# Задержка - время TCP-подключения через туннель к проверочным адресам. Оно
+# проходит EXIT и его выход в интернет (WARP), то есть то, что получают клиенты.
+# Из двух-трёх подключений проверки берётся самое быстрое без повторной отправки.
+
+# Порядок по умолчанию для настроек режима: ключ настроек - fastest_ и имя.
+FASTEST_DEFAULTS: dict[str, float | int] = {
+    "early_loss_percent": 2.5,
+    "loss_minutes": 10,
+    "early_latency_percent": 30.0,
+    "early_latency_ms": 20,
+    "latency_minutes": 5,
+    "confirm_seconds": 180,
+    "measure_seconds": 600,
+    "check_seconds": 120,
+    "better_percent": 20.0,
+    "better_ms": 20,
+    "calm_seconds": 600,
+    "embargo_seconds": 1800,
+    "retry_seconds": 1800,
+    "review_seconds": 1800,
+}
+SELECTION_AUTO = "auto"
+# Зачем открыт туннель кандидата: строка exit-path status.
+CANDIDATE_TEXT = {
+    "degraded": "измеряется рядом: у действующего пути признаки деградации",
+    "check": "плановое сравнение с действующим путём",
+    "faster": "оказался быстрее действующего пути, сравнение продолжается",
+}
+# Сколько секунд признаки деградации должны отсутствовать, чтобы кандидат закрылся.
+CANDIDATE_CALM_SECONDS = 120
+# Через сколько секунд после конца срока забывается, сколько раз кандидат не подошёл.
+CANDIDATE_FORGET_SECONDS = 6 * 3600
+
+
+def bucket_items(history: object, current: int, span: int) -> list[list[int]]:
+    """Записи истории задержки [время, измерений, сумма мс] за последние span единиц."""
+    kept: list[list[int]] = []
+    if not isinstance(history, list):
+        return kept
+    for item in history:
+        if (
+            isinstance(item, list)
+            and len(item) == 3
+            and all(isinstance(value, int) for value in item)
+            and current - span < item[0] <= current
+        ):
+            kept.append(item)
+    return kept
+
+
+def add_to_bucket(items: list[list[int]], key: int, value: int) -> list[list[int]]:
+    if items and items[-1][0] == key:
+        items[-1] = [key, items[-1][1] + 1, items[-1][2] + value]
+    else:
+        items.append([key, 1, value])
+    return items
+
+
+def window_latency(entry: dict, now: int, minutes: int) -> int | None:
+    """Средняя задержка пути за последние minutes минут, мс; None - мало измерений.
+
+    Нужна хотя бы половина измерений, которые путь, проверяемый раз в 10 секунд,
+    успел бы дать: по обрывку минуты о задержке не судят.
+    """
+    minute = now // 60
+    items = [
+        item
+        for item in bucket_items(entry.get("latency"), minute, QUALITY_MINUTES)
+        if item[0] > minute - minutes
+    ]
+    count = sum(item[1] for item in items)
+    if count < 3 * minutes:
+        return None
+    return round(sum(item[2] for item in items) / count)
+
+
+def usual_latency(entry: dict, now: int, recent: int = 0) -> int | None:
+    """Обычная задержка пути: средняя за лучший час последних суток, мс.
+
+    recent - сколько последних минут не входит в расчёт: с ними сравнивают.
+    Иначе, пока лучший час - нынешний (например, первый час после перезагрузки
+    ENTRY), рост задержки поднимал бы и обычную задержку, и признак появлялся бы
+    позже.
+    """
+    minute = now // 60
+    fresh = [
+        item
+        for item in bucket_items(entry.get("latency"), minute, QUALITY_MINUTES)
+        if item[0] > minute - recent
+    ]
+    averages: list[int] = []
+    for hour, count, total in bucket_items(entry.get("latency_hours"), now // 3600, LATENCY_HOURS):
+        for item in fresh:
+            if item[0] // 60 == hour:
+                count, total = count - item[1], total - item[2]
+        if count >= LATENCY_HOUR_MIN_SAMPLES:
+            averages.append(round(total / count))
+    return min(averages) if averages else None
+
+
+def latency_raised(cfg: Config, usual: int, recent: int) -> bool:
+    """Задержка выросла заметно: и в процентах, и в миллисекундах."""
+    fast = cfg.fast
+    return (
+        recent * 100 >= usual * (100 + fast["early_latency_percent"])
+        and recent - usual >= fast["early_latency_ms"]
+    )
+
+
+def latency_better(cfg: Config, mine: int, its: int) -> bool:
+    """Задержка its заметно меньше mine: и в процентах, и в миллисекундах."""
+    fast = cfg.fast
+    return its * 100 <= mine * (100 - fast["better_percent"]) and mine - its >= fast["better_ms"]
+
+
+def latency_text(cfg: Config, entry: dict, now: int) -> str:
+    """Задержка пути за последние минуты и обычная; пусто, пока измерений мало."""
+    minutes = int(cfg.fast["latency_minutes"])
+    recent = window_latency(entry, now, minutes)
+    if recent is None:
+        return ""
+    text = f"задержка за {minutes} мин: {recent} мс в среднем"
+    usual = usual_latency(entry, now, minutes)
+    if usual is not None:
+        text += f", обычно {usual} мс (лучший час за сутки)"
+    return text
+
+
+def degradation_signs(cfg: Config, state: dict, now: int) -> str:
+    """Признаки деградации действующего пути одной фразой; пусто, если их нет."""
+    active = state["active"]
+    entry = state["paths"][active]
+    fast = cfg.fast
+    if transport_rank(cfg, state, active) > 0:
+        return f"{PATH_SUBJECT[active]} идёт запасным транспортом"
+    share = loss_share(entry, now, int(fast["loss_minutes"]))
+    if share is not None and share >= fast["early_loss_percent"]:
+        return (
+            f"{PATH_SUBJECT[active]}: за {int(fast['loss_minutes'])} мин {format_number(share)}% "
+            "проверок прошли со второй попытки или без ответа"
+        )
+    minutes = int(fast["latency_minutes"])
+    recent = window_latency(entry, now, minutes)
+    usual = usual_latency(entry, now, minutes)
+    if recent is not None and usual is not None and latency_raised(cfg, usual, recent):
+        return f"{PATH_SUBJECT[active]}: задержка за {minutes} мин {recent} мс, обычно {usual} мс"
+    return ""
+
+
+def fastest_first(cfg: Config, state: dict, names: list[str]) -> str:
+    """Самый быстрый из названных путей: прямой транспорт, затем меньшая задержка."""
+    if not names:
+        return ""
+    return min(
+        names,
+        key=lambda name: (
+            transport_rank(cfg, state, name),
+            int(state["paths"][name].get("rtt_ms") or 10**6),
+            cfg.names.index(name),
+        ),
+    )
+
+
+def comparison_allowed(cfg: Config, state: dict, mode: str, held: bool) -> bool:
+    """Можно ли сейчас сравнивать пути: режим самого быстрого пути и ничего не мешает."""
+    return (
+        cfg.fastest
+        and mode == "auto"
+        and not held
+        and not cfg.works
+        and not int(state.get("drill_until") or 0)
+        and not state.get("drill_return")
+    )
+
+
+def retry_waits(state: dict, name: str, now: int) -> bool:
+    """Не подошедший кандидат ещё не пробуется снова."""
+    item = (state.get("candidate_retry") or {}).get(name)
+    return isinstance(item, list) and len(item) == 2 and now < int(item[0])
+
+
+def choose_candidate(cfg: Config, state: dict, now: int) -> str:
+    """Кого измерять рядом с действующим путём: отвечавший на последней проверке путь."""
+    active = state["active"]
+    rank = transport_rank(cfg, state, active)
+    options = [
+        name
+        for name in cfg.others(active)
+        if name != cfg.works
+        and path_is_healthy(state, name)
+        and transport_rank(cfg, state, name) <= rank
+        and not retry_waits(state, name, now)
+    ]
+    return fastest_first(cfg, state, options)
+
+
+def new_candidate(name: str, kind: str, now: int, why: str) -> dict:
+    return {"name": name, "kind": kind, "since": now, "why": why, "samples": {}, "ready": ""}
+
+
+def drop_candidate(cfg: Config, state: dict, now: int, retry: bool, why: str) -> None:
+    """Закрыть сравнение; retry - кандидат не подошёл, и пробовать его снова не сразу."""
+    candidate = state.get("candidate")
+    state["candidate"] = None
+    if not isinstance(candidate, dict) or candidate.get("name") not in cfg.names:
+        return
+    name = candidate["name"]
+    log(f"{cfg.label(name)}: сравнение с действующим путём закончено: {why}")
+    if not retry:
+        return
+    waits = state.get("candidate_retry")
+    if not isinstance(waits, dict):
+        waits = state["candidate_retry"] = {}
+    previous = waits.get(name)
+    count = int(previous[1]) + 1 if isinstance(previous, list) and len(previous) == 2 else 1
+    waits[name] = [now + int(cfg.fast["retry_seconds"]) * 2 ** min(count - 1, 4), count]
+
+
+def tidy_fastest(cfg: Config, state: dict, now: int) -> None:
+    """Забыть старые отметки: не подошедших кандидатов и пути, с которых ушли."""
+    waits = state.get("candidate_retry")
+    state["candidate_retry"] = {
+        name: item
+        for name, item in (waits.items() if isinstance(waits, dict) else [])
+        if name in cfg.names
+        and isinstance(item, list)
+        and len(item) == 2
+        and now < int(item[0]) + CANDIDATE_FORGET_SECONDS
+    }
+    left = state.get("left")
+    state["left"] = {
+        name: int(at)
+        for name, at in (left.items() if isinstance(left, dict) else [])
+        if name in cfg.names and isinstance(at, int) and now - at < int(cfg.fast["embargo_seconds"])
+    }
+
+
+def plan_candidate(cfg: Config, state: dict, mode: str, now: int, held: bool) -> None:
+    """До проверки: начать, продолжить или закончить сравнение кандидата с действующим путём."""
+    if not comparison_allowed(cfg, state, mode, held):
+        state["candidate"] = None
+        return
+    tidy_fastest(cfg, state, now)
+    active = state["active"]
+    candidate = state.get("candidate")
+    if isinstance(candidate, dict):
+        name = candidate.get("name")
+        if name not in cfg.others(active):
+            state["candidate"] = None
+        elif (
+            int(state["paths"][name]["fail"]) > 0
+            and int(state["paths"][name].get("checked") or 0) >= int(candidate.get("since") or 0)
+        ):
+            # Кандидат не ответил на проверке уже после открытия: он не устойчив.
+            drop_candidate(cfg, state, now, True, "путь не ответил на проверке")
+        else:
+            return
+    # Действующий путь не отвечает: это отказ, его правила открывают все пути.
+    if int(state["paths"][active]["fail"]) > 0:
+        return
+    signs = degradation_signs(cfg, state, now)
+    if signs:
+        pick = choose_candidate(cfg, state, now)
+        if pick:
+            state["candidate"] = new_candidate(pick, "degraded", now, signs)
+            log(f"{signs}; рядом измеряется {cfg.label(pick)}")
+        return
+    # Без холодного резерва все туннели открыты, и плановых проверок нет: пути
+    # сравниваются по очереди раз в fastest_review_seconds.
+    if not cfg.cold_standby and now >= int(state.get("next_review") or 0):
+        state["next_review"] = now + int(cfg.fast["review_seconds"])
+        pick = choose_candidate(cfg, state, now)
+        if pick:
+            state["candidate"] = new_candidate(pick, "check", now, "")
+
+
+def begin_comparisons(cfg: Config, state: dict, mode: str, now: int, held: bool, names: list[str]) -> None:
+    """Плановая проверка туннеля ответила: сравнить этот путь с действующим, а не закрыть сразу."""
+    if state.get("candidate") or not comparison_allowed(cfg, state, mode, held):
+        return
+    active = state["active"]
+    if int(state["paths"][active]["fail"]) > 0:
+        return
+    rank = transport_rank(cfg, state, active)
+    for name in names:
+        if name != active and name != cfg.works and transport_rank(cfg, state, name) <= rank:
+            state["candidate"] = new_candidate(name, "check", now, "")
+            return
+
+
+def measure_candidate(cfg: Config, state: dict, now: int) -> None:
+    """Добавить к сравнению измерения этой проверки: только когда проверены оба пути.
+
+    Счёт пути: проверок, из них с ответом, измерений задержки, их сумма в мс,
+    подключений и из них с потерей.
+    """
+    candidate = state.get("candidate")
+    if not isinstance(candidate, dict):
+        return
+    pair = (state["active"], str(candidate.get("name")))
+    if pair[1] not in cfg.names:
+        return
+    samples = [state["paths"][name].get("sample") for name in pair]
+    if not all(isinstance(item, list) and len(item) == 5 and item[0] == now for item in samples):
+        return
+    counts = candidate.get("samples")
+    if not isinstance(counts, dict):
+        counts = candidate["samples"] = {}
+    for name, item in zip(pair, samples):
+        known = counts.get(name)
+        if not (isinstance(known, list) and len(known) == 6):
+            known = [0, 0, 0, 0, 0, 0]
+        counts[name] = [
+            known[0] + 1,
+            known[1] + int(item[1]),
+            known[2] + int(item[2] >= 0),
+            known[3] + max(int(item[2]), 0),
+            known[4] + int(item[3]),
+            known[5] + int(item[4]),
+        ]
+
+
+def candidate_counts(state: dict, candidate: dict) -> tuple[list[int], list[int]] | None:
+    counts = candidate.get("samples") if isinstance(candidate.get("samples"), dict) else {}
+    mine, its = counts.get(state["active"]), counts.get(candidate.get("name"))
+    if not all(isinstance(item, list) and len(item) == 6 for item in (mine, its)):
+        return None
+    return mine, its
+
+
+def candidate_verdict(cfg: Config, state: dict, candidate: dict, least: int) -> str:
+    """Чем кандидат заметно лучше действующего пути; пусто - не лучше или измерений мало."""
+    counts = candidate_counts(state, candidate)
+    if counts is None:
+        return ""
+    mine, its = counts
+    active, name = state["active"], str(candidate["name"])
+    if its[0] < least or not its[2]:
+        return ""
+    # Кандидат отвечал на каждой проверке и терял не больше порога чистого пути.
+    if its[1] < its[0] or its[5] * 100 > cfg.loss_clean_percent * its[4]:
+        return ""
+    its_ms = round(its[3] / its[2])
+    mine_ms = round(mine[3] / mine[2]) if mine[2] else None
+    slack = int(cfg.fast["better_ms"])
+    not_slower = mine_ms is None or its_ms <= mine_ms + slack
+    my_rank, its_rank = transport_rank(cfg, state, active), transport_rank(cfg, state, name)
+    if its_rank < my_rank and not_slower:
+        return f"{cfg.label(name)} отвечает напрямую за {its_ms} мс"
+    if its_rank > my_rank:
+        return ""
+    lost = mine[5] * 100 / mine[4] if mine[4] else 0.0
+    if mine[5] >= 2 and lost >= cfg.fast["early_loss_percent"] and not_slower:
+        return (
+            f"{cfg.label(name)} отвечает без потерь за {its_ms} мс, а {cfg.label(active)} "
+            f"теряет {format_number(lost)}% проверок"
+        )
+    if mine_ms is not None and latency_better(cfg, mine_ms, its_ms):
+        return f"{cfg.label(name)} отвечает за {its_ms} мс, {cfg.label(active)} - за {mine_ms} мс"
+    return ""
+
+
+def faster_allowed(cfg: Config, state: dict, name: str, now: int) -> bool:
+    """Можно ли перейти на путь только потому, что он быстрее."""
+    left = state.get("left") if isinstance(state.get("left"), dict) else {}
+    return now - int(state.get("since") or 0) >= int(cfg.fast["calm_seconds"]) and not (
+        isinstance(left.get(name), int) and now - left[name] < int(cfg.fast["embargo_seconds"])
+    )
+
+
+def least_samples(seconds: int) -> int:
+    """Сколько совместных проверок нужно за срок: с запасом на пропущенные."""
+    return max(6, int(seconds) // 20)
+
+
+def review_candidate(cfg: Config, state: dict, now: int) -> None:
+    """После проверки: решить по измерениям, переходить ли на кандидата."""
+    candidate = state.get("candidate")
+    if not isinstance(candidate, dict) or candidate.get("name") not in cfg.names:
+        return
+    fast = cfg.fast
+    name = str(candidate["name"])
+    elapsed = now - int(candidate.get("since") or now)
+    signs = degradation_signs(cfg, state, now)
+    candidate["signs"] = signs
+    candidate["ready"] = ""
+    # Признаки деградации: кандидату достаточно короткого измерения рядом.
+    if signs and elapsed >= int(fast["confirm_seconds"]):
+        verdict = candidate_verdict(cfg, state, candidate, least_samples(int(fast["confirm_seconds"])))
+        if verdict:
+            candidate["ready"] = f"{signs}; {verdict}"
+            return
+    kind = candidate.get("kind")
+    if kind == "degraded":
+        if signs:
+            candidate["calm_since"] = 0
+            if elapsed >= int(fast["measure_seconds"]):
+                drop_candidate(cfg, state, now, True, "за время измерения он не оказался лучше")
+            return
+        calm = int(candidate.get("calm_since") or 0) or now
+        candidate["calm_since"] = calm
+        if now - calm >= CANDIDATE_CALM_SECONDS:
+            drop_candidate(cfg, state, now, False, "признаки деградации действующего пути прошли")
+        return
+    if kind == "check":
+        if elapsed < int(fast["check_seconds"]):
+            return
+        verdict = candidate_verdict(cfg, state, candidate, least_samples(int(fast["check_seconds"])))
+        if verdict and faster_allowed(cfg, state, name, now):
+            state["candidate"] = new_candidate(name, "faster", now, verdict)
+            log(f"{verdict}: сравнение продолжается {format_age(int(fast['measure_seconds']))}")
+        else:
+            drop_candidate(cfg, state, now, False, "плановое сравнение закончено, путь не быстрее")
+        return
+    if elapsed < int(fast["measure_seconds"]):
+        return
+    verdict = candidate_verdict(cfg, state, candidate, least_samples(int(fast["measure_seconds"])))
+    if verdict and faster_allowed(cfg, state, name, now):
+        candidate["ready"] = f"{verdict} (сравнение рядом {format_age(elapsed)})"
+    else:
+        drop_candidate(cfg, state, now, True, "превосходство не подтвердилось")
+
+
+def decide_fastest(state: dict, cfg: Config, now: int) -> tuple[str, str]:
+    """Выбрать путь в режиме самого быстрого пути (см. начало раздела)."""
+    active = state["active"]
+    # Учение закончилось: трафик возвращается на путь, который нёс его до учения.
+    source = str(state.get("drill_from") or "")
+    if (
+        state.get("drill_return")
+        and source in cfg.names
+        and source != active
+        and path_is_healthy(state, source)
+    ):
+        return source, failback_reason(source)
+    if int(state["paths"][active]["fail"]) >= cfg.fail_threshold:
+        target = fastest_first(
+            cfg, state, [name for name in cfg.others(active) if path_is_healthy(state, name)]
+        )
+        if target:
+            return target, f"{PATH_SUBJECT[active]} не отвечает"
+        return active, ""
+    candidate = state.get("candidate")
+    if (
+        isinstance(candidate, dict)
+        and candidate.get("ready")
+        and candidate.get("name") in cfg.others(active)
+        and path_is_healthy(state, str(candidate["name"]))
+    ):
+        return str(candidate["name"]), str(candidate["ready"])
+    return active, ""
+
+
+def candidate_text(cfg: Config, state: dict, now: int) -> str:
+    """Строка exit-path status об идущем сравнении путей; пусто, если его нет."""
+    candidate = state.get("candidate")
+    if not isinstance(candidate, dict) or candidate.get("name") not in cfg.names:
+        return ""
+    name = str(candidate["name"])
+    elapsed = format_age(now - int(candidate.get("since") or now))
+    kind = candidate.get("kind")
+    if kind == "degraded":
+        head = f"сравнение: {cfg.label(name)} измеряется рядом {elapsed}; {candidate.get('why')}"
+    elif kind == "faster":
+        head = f"сравнение: {cfg.label(name)} проверяется дольше, {elapsed}; {candidate.get('why')}"
+    else:
+        head = f"сравнение: плановая проверка {cfg.label(name)} рядом с действующим путём, {elapsed}"
+    counts = candidate_counts(state, candidate)
+    if counts is not None and counts[0][2] and counts[1][2]:
+        mine, its = counts
+        head += (
+            f"; задержка {round(its[3] / its[2])} мс против {round(mine[3] / mine[2])} мс, "
+            f"совместных проверок {its[0]}"
+        )
+    if candidate.get("ready"):
+        head += "; переход при ближайшей проверке"
+    return head
+
+
+def fastest_lines(cfg: Config, state: dict, now: int) -> list[str]:
+    """Строки exit-path status о режиме самого быстрого пути."""
+    fast = cfg.fast
+    lines = [
+        "Выбор пути: самый быстрый и устойчивый (exit-path prefer auto)",
+        f"  сравнение начинается, когда задержка за {int(fast['latency_minutes'])} мин выше обычной "
+        f"на {format_number(fast['early_latency_percent'])}% и {int(fast['early_latency_ms'])} мс или за "
+        f"{int(fast['loss_minutes'])} мин с потерей {format_number(fast['early_loss_percent'])}% проверок; "
+        f"переход - если другой путь за {format_age(int(fast['confirm_seconds']))} рядом лучше на "
+        f"{format_number(fast['better_percent'])}% и {int(fast['better_ms'])} мс либо без потерь",
+    ]
+    text = candidate_text(cfg, state, now)
+    if text:
+        lines.append(f"  {text}")
+    return lines
+
+
+
 def decide_works(state: dict, cfg: Config, now: int) -> tuple[str, str]:
     """Выбрать путь, пока на сервере одного из путей идут плановые работы.
 
@@ -3065,6 +3766,8 @@ def decide(state: dict, mode: str, cfg: Config, now: int) -> tuple[str, str]:
         and int(state["paths"][drilled]["fail"]) < cfg.fail_threshold
     ):
         return drilled, ("учебное переключение" if active != drilled else "")
+    if cfg.fastest:
+        return decide_fastest(state, cfg, now)
     home_rank = transport_rank(cfg, state, home)
     if active == home:
         if int(usual["fail"]) >= cfg.fail_threshold:
@@ -3312,6 +4015,18 @@ def apply_path(cfg: Config, state: dict, target: str, reason: str, now: int) -> 
     if target == cfg.preferred:
         state["drill_until"] = 0
         state["drill_return"] = False
+        state["drill_from"] = ""
+    # Самый быстрый путь: сравнение закончено переходом. Путь, с которого трафик
+    # ушёл, ради одной скорости какое-то время не выбирается.
+    state["candidate"] = None
+    if cfg.fastest:
+        left = state.get("left") if isinstance(state.get("left"), dict) else {}
+        left[previous] = now
+        state["left"] = left
+        waits = state.get("candidate_retry")
+        if isinstance(waits, dict):
+            waits.pop(target, None)
+    write_last(cfg, target)
     state["last_switch"] = {"at": now, "from": previous, "to": target, "reason": reason}
     write_state(cfg, state)
     flush_connections(cfg, previous)
@@ -3328,7 +4043,7 @@ def apply_path(cfg: Config, state: dict, target: str, reason: str, now: int) -> 
 def tick(cfg: Config, now: int | None = None) -> dict:
     now = int(time.time()) if now is None else now
     # Предпочитаемый путь читается до состояния: с него оно начинается.
-    cfg.preferred = read_prefer(cfg)
+    apply_selection(cfg)
     state = read_state(cfg)
     mode = read_mode(cfg)
     was_failing = int(state["paths"][state["active"]]["fail"]) > 0
@@ -3361,15 +4076,26 @@ def tick(cfg: Config, now: int | None = None) -> dict:
     # Холодный резерв: путь, который не несёт трафик, проверяется не каждый раз.
     # Отметка "закрыт" в состоянии при выключенном режиме - он только что
     # выключен, и туннель нужно открыть.
+    # Самый быстрый путь: кандидат на сравнение выбирается до проверки - его
+    # туннель открывается в эту же проверку.
+    if cfg.fastest:
+        plan_candidate(cfg, state, mode, now, held)
+    else:
+        state["candidate"] = None
     if cfg.cold_standby or any(state["paths"][name].get("cold") for name in cfg.names):
         probed = probe_by_temperature(cfg, state, mode, now, held)
     else:
         probed = set(cfg.names)
         probe_and_record(cfg, state, list(cfg.names), now)
     manage_transports(cfg, state, now)
+    answered: list[str] = []
     if cfg.cold_standby:
-        finish_checks(cfg, state, now, probed)
+        answered = finish_checks(cfg, state, now, probed)
         beat_paths(cfg, state, now)
+    if cfg.fastest:
+        measure_candidate(cfg, state, now)
+        review_candidate(cfg, state, now)
+        begin_comparisons(cfg, state, mode, now, held, answered)
     # Обратная проверка - до причины отказа: в запись о закончившемся отказе
     # попадают и запросы EXIT, пришедшие с прошлой проверки.
     manage_reverse(cfg, state, now)
@@ -3385,6 +4111,8 @@ def tick(cfg: Config, now: int | None = None) -> dict:
         state["drill_until"] = 0
     if state["active"] == cfg.preferred:
         state["drill_return"] = False
+    if not int(state.get("drill_until") or 0) and not state.get("drill_return"):
+        state["drill_from"] = ""
     if not state.get("since"):
         state["since"] = now
     if cfg.cold_standby:
@@ -3520,7 +4248,7 @@ def status_lines(cfg: Config, state: dict, mode: str, now: int) -> list[str]:
         lines.append(f"  с этого пути не уходили: {format_age(now - int(state['since']))}")
     if mode == "auto":
         lines.append("Режим: автоматический")
-        if cfg.loss_switch_percent > 0:
+        if cfg.loss_switch_percent > 0 and not cfg.fastest:
             lines.append(
                 f"  уход с теряющего пути: при {format_number(cfg.loss_switch_percent)}% "
                 f"проверок с потерей за {cfg.loss_switch_minutes} мин, если другой путь чист"
@@ -3542,7 +4270,9 @@ def status_lines(cfg: Config, state: dict, mode: str, now: int) -> list[str]:
     else:
         lines.append(f"Режим: закреплён {cfg.label(mode)}; вернуть автоматику: exit-path auto")
     # Строка есть, только когда обычным назначен не основной путь.
-    if cfg.preferred != PRIMARY:
+    if cfg.fastest:
+        lines.extend(fastest_lines(cfg, state, now))
+    elif cfg.preferred != PRIMARY:
         lines.append(f"Предпочитаемый путь: {prefer_text(cfg)}")
     works, works_until = read_works(cfg, now)
     if works:
@@ -3589,6 +4319,9 @@ def status_lines(cfg: Config, state: dict, mode: str, now: int) -> list[str]:
             lines.append(f"  туннель открыт: {entry['warm_reason']}")
         if entry["reached"] is not None:
             lines.append(f"  {quality_text(cfg, entry, now)}")
+        latency = latency_text(cfg, entry, now)
+        if latency:
+            lines.append(f"  {latency}")
         transport = transport_text(cfg, state, name, now)
         if transport:
             lines.append(f"  {transport}")
@@ -3683,7 +4416,7 @@ def status_screen(cfg: Config, state: dict, mode: str, now: int, ui: KalimeraUi)
         rows.append(("На этом пути", f"{format_age(now - int(state['since']))} без переключений", ""))
     if mode == "auto":
         rows.append(("Режим", "автоматический", ""))
-        if cfg.loss_switch_percent > 0:
+        if cfg.loss_switch_percent > 0 and not cfg.fastest:
             rows.append((
                 "Уход при потерях",
                 f"при {format_number(cfg.loss_switch_percent)}% проверок с потерей за "
@@ -3706,7 +4439,12 @@ def status_screen(cfg: Config, state: dict, mode: str, now: int, ui: KalimeraUi)
                 ))
     else:
         rows.append(("Режим", f"закреплён {cfg.label(mode)}; вернуть автоматику: exit-path auto", "WARN"))
-    if cfg.preferred != PRIMARY:
+    if cfg.fastest:
+        rows.append(("Выбор пути", "самый быстрый и устойчивый (exit-path prefer auto)", ""))
+        comparison = candidate_text(cfg, state, now)
+        if comparison:
+            rows.append(("Сравнение", comparison.partition(": ")[2], ""))
+    elif cfg.preferred != PRIMARY:
         rows.append(("Предпочитаемый путь", prefer_text(cfg), ""))
     works, works_until = read_works(cfg, now)
     if works:
@@ -3753,6 +4491,9 @@ def status_screen(cfg: Config, state: dict, mode: str, now: int, ui: KalimeraUi)
                         details.append("Задержка: " + part[len("задержка "):])
                     else:
                         details.append("Проверки: " + part)
+                latency = latency_text(cfg, entry, now)
+                if latency:
+                    details.append("Средняя задержка: " + latency.partition(": ")[2])
         transport = transport_text(cfg, state, name, now)
         if transport:
             details.append(transport)
@@ -3957,9 +4698,15 @@ def report_rows(cfg: Config, state: dict, mode: str, now: int) -> list[tuple[str
     # этой строке cascade-check узнаёт, какой EXIT обычный.
     prefer = (
         [("INFO", f"предпочитаемый путь: {prefer_text(cfg)}")]
-        if cfg.preferred != PRIMARY
+        if cfg.preferred != PRIMARY and not cfg.fastest
         else []
     )
+    # Самый быстрый путь: сведения о режиме и об идущем сравнении.
+    if cfg.fastest:
+        prefer = [("INFO", "выбор пути: самый быстрый и устойчивый (exit-path prefer auto)")]
+        comparison = candidate_text(cfg, state, now)
+        if comparison:
+            prefer.append(("INFO", comparison))
     if not all(stamp and now - stamp <= 120 for stamp in stamps):
         return prefer + [
             ("WARN", "переключатель путей EXIT не проверял туннели последние две минуты")
@@ -4130,8 +4877,12 @@ def command_prefer(cfg: Config, args: argparse.Namespace) -> int:
     переводится на новый предпочитаемый путь сразу, если тот отвечает сейчас.
     """
     target = args.path
+    was_fastest, named = read_selection(cfg)
+    if target == SELECTION_AUTO:
+        return prefer_fastest(cfg, was_fastest, named)
     label = cfg.label(target)
-    previous = read_prefer(cfg)
+    # Чем выбор был до команды: путём или самым быстрым путём.
+    previous = SELECTION_AUTO if was_fastest else (named or PRIMARY)
     if previous == target:
         print(f"Предпочитаемый путь уже {label}: ничего не изменено. Состояние: exit-path status")
         return 0
@@ -4143,11 +4894,10 @@ def command_prefer(cfg: Config, args: argparse.Namespace) -> int:
     if not (cfg.state_dir / "state.json").exists():
         tick(cfg)
     write_prefer(cfg, target)
+    cfg.fastest = False
     cfg.preferred = target
-    log(
-        f"предпочитаемый путь: {cfg.label(previous)} → {label} "
-        f"(команда exit-path prefer {target})"
-    )
+    before = "самый быстрый путь" if previous == SELECTION_AUTO else cfg.label(previous)
+    log(f"предпочитаемый путь: {before} → {label} (команда exit-path prefer {target})")
     state = read_state(cfg)
     carried = state["active"]
     # Учебное переключение шло на путь, который был резервом: с новыми ролями оно
@@ -4225,6 +4975,31 @@ def open_candidate(cfg: Config, state: dict, name: str, hold: int = 60) -> tuple
         if path_is_healthy(state, other):
             return state, other
     return state, candidates[0]
+
+
+def prefer_fastest(cfg: Config, was_fastest: bool, named: str) -> int:
+    """exit-path prefer auto: выбирать самый быстрый и устойчивый путь."""
+    if was_fastest:
+        print("Путь уже выбирается как самый быстрый и устойчивый: ничего не изменено. "
+              "Состояние: exit-path status")
+        return 0
+    if not (cfg.state_dir / "state.json").exists():
+        tick(cfg)
+    write_prefer(cfg, SELECTION_AUTO)
+    log(f"выбор пути: самый быстрый и устойчивый, прежде {cfg.label(named or PRIMARY)} "
+        "(команда exit-path prefer auto)")
+    state = read_state(cfg)
+    # Учение шло на резерв прежнего обычного пути: с новым выбором оно прекращается.
+    state.update({"drill_until": 0, "drill_return": False, "drill_from": ""})
+    write_state(cfg, state)
+    state = tick(cfg)
+    print(
+        "Выбор пути: самый быстрый и устойчивый. Постоянного обычного пути больше нет: трафик "
+        f"остаётся на {cfg.label(state['active'])} и перейдёт на другой путь, когда тот окажется "
+        "заметно быстрее или у действующего появятся признаки деградации. Вернуть постоянный "
+        f"путь: exit-path prefer {named or PRIMARY}"
+    )
+    return 0
 
 
 def command_works(cfg: Config, args: argparse.Namespace) -> int:
@@ -4405,6 +5180,7 @@ def command_drill(cfg: Config, args: argparse.Namespace) -> int:
     seconds = args.minutes * 60 if args.minutes else cfg.drill_seconds
     state["drill_until"] = int(time.time()) + seconds
     state["drill_to"] = away
+    state["drill_from"] = state["active"]
     write_state(cfg, state)
     state = tick(cfg)
     if state["active"] != away:
@@ -4724,7 +5500,7 @@ def main(argv: list[str] | None = None, config_path: Path = CONFIG_PATH) -> int:
         "prefer",
         help="назначить предпочитаемый путь: трафик идёт через него и возвращается на него",
     )
-    prefer.add_argument("path", choices=names)
+    prefer.add_argument("path", choices=(*names, SELECTION_AUTO))
     works = commands.add_parser(
         "works",
         help="плановые работы на сервере пути: увести с него трафик на срок; off - закончить",

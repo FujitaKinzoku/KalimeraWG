@@ -546,7 +546,9 @@ class CommandTests(SelectorCase):
         with mock.patch.object(selector.os, "geteuid", return_value=1000), redirect_stderr(errors):
             self.assertEqual(selector.main(["prefer", "primary"], config_path=config), 2)
         self.assertEqual(selector.read_prefer(self.cfg), STANDBY)
-        for arguments in (["prefer"], ["prefer", "auto"], ["prefer", "awg4"]):
+        # prefer auto - выбор самого быстрого пути (tests/test_fastest_path.py);
+        # третьего пути в этом каскаде нет.
+        for arguments in (["prefer"], ["prefer", "third"], ["prefer", "awg4"]):
             with self.subTest(arguments=arguments), redirect_stderr(io.StringIO()), \
                     self.assertRaises(SystemExit):
                 selector.main(arguments, config_path=config)
