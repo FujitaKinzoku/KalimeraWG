@@ -269,7 +269,7 @@ class LossyChoiceTests(RechoiceCase):
         self.assertEqual(self.choice(lost, {PRIMARY: 0, STANDBY: 0, THIRD: 1}, waited=120), ("stay", ""))
         # Потери не прекратились: путь неустойчив, трафик уходит на самый быстрый
         # из устойчивых; когда их два, каждый сначала мерится ещё раз.
-        self.assertEqual(self.choice(lost, lossy), ("measure", [PRIMARY, STANDBY]))
+        self.assertEqual(self.choice(lost, lossy), ("confirm", [PRIMARY, STANDBY]))
         self.assertEqual(
             self.choice({PRIMARY: 9, STANDBY: 0, THIRD: 6}, {PRIMARY: 2, STANDBY: 0, THIRD: 2}),
             ("switch", (STANDBY, "плановый выбор пути: резервный EXIT загружает 250,0 Мбит/с, "
@@ -289,11 +289,16 @@ class LossyChoiceTests(RechoiceCase):
         # Путь, который трафик и так не получил бы, не ждут.
         self.assertEqual(
             self.choice({PRIMARY: 6, STANDBY: 0, THIRD: 0}, {PRIMARY: 2, STANDBY: 0, THIRD: 0}, waited=80),
-            ("measure", [STANDBY, THIRD]),
+            ("confirm", [STANDBY, THIRD]),
         )
 
     def test_whole_run_with_losses_everywhere(self) -> None:
         # Третий теряет два подключения из трёх на каждой проверке, остальные - одно.
+        # Сравнения рядом выключены: решает плановый выбор.
+        self.cfg.fast["retry_seconds"] = 10**6
+        state = self.state()
+        state["candidate_retry"] = {name: [self.now + 10**6, 1] for name in (PRIMARY, STANDBY)}
+        selector.write_state(self.cfg, state)
         self.slow.update({THIRD: 2, STANDBY: 1, PRIMARY: 1})
         self.until(lambda state: state["active"] != THIRD, limit=900)
         state = self.state()

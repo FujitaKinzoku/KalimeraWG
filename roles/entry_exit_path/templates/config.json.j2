@@ -60,7 +60,8 @@
   'fastest_calm_seconds': entry_exit_path_fastest_calm_seconds | default(600) | int,
   'fastest_embargo_seconds': entry_exit_path_fastest_embargo_seconds | default(1800) | int,
   'fastest_retry_seconds': entry_exit_path_fastest_retry_seconds | default(1800) | int,
-  'fastest_review_seconds': entry_exit_path_fastest_review_seconds | default(1800) | int
+  'fastest_review_seconds': entry_exit_path_fastest_review_seconds | default(1800) | int,
+  'fastest_probation_minutes': entry_exit_path_fastest_probation_minutes | default(10) | int
 } if (entry_exit_path_fastest | default(false) | bool) else {} %}
 {#
   Скорость загрузки в выборе самого быстрого пути и начальный выбор: ключи есть
