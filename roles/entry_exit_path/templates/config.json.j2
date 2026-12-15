@@ -72,9 +72,10 @@
   'fastest_speed_megabytes': entry_exit_path_fastest_speed_megabytes | default(10) | int,
   'fastest_speed_warmup_megabytes': entry_exit_path_fastest_speed_warmup_megabytes | default(2) | int,
   'fastest_speed_active_minutes': entry_exit_path_fastest_speed_active_minutes | default(30) | int,
-  'fastest_speed_better_ratio': entry_exit_path_fastest_speed_better_ratio | default(1.5) | float,
+  'fastest_speed_better_ratio': entry_exit_path_fastest_speed_better_ratio | default(1.25) | float,
   'fastest_speed_better_mbit': entry_exit_path_fastest_speed_better_mbit | default(15) | float,
-  'fastest_speed_enough_mbit': entry_exit_path_fastest_speed_enough_mbit | default(100) | float
+  'fastest_speed_enough_mbit': entry_exit_path_fastest_speed_enough_mbit | default(0) | float,
+  'fastest_speed_choice_minutes': entry_exit_path_fastest_speed_choice_minutes | default(60) | int
 } %}
 {# Цепочка, которой ENTRY закрывает у себя прямой транспорт пути на запасном. #}
 {% set transport_extra = dict({'transport_chain': transit_tls_entry_chain | default('KALIMERA-TRANSIT')},

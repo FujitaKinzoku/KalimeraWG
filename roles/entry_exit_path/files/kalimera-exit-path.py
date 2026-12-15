@@ -607,7 +607,8 @@ class Config:
                 and 10 <= values["active_minutes"] <= 1440
                 and 1 < values["better_ratio"] <= 10
                 and values["better_mbit"] >= 0
-                and values["enough_mbit"] > 0
+                and values["enough_mbit"] >= 0
+                and (values["choice_minutes"] == 0 or 10 <= values["choice_minutes"] <= 1440)
             ):
                 raise ValueError
         except (TypeError, ValueError):
@@ -687,10 +688,9 @@ def empty_state(names: tuple[str, ...] = (PRIMARY, STANDBY)) -> dict:
         "speed_low": 0,
         "initial": None,
         "fastest_on": False,
-        # Повторный выбор пути после вынужденного ухода: с какого пути, из-за чего,
-        # когда и какая по счёту попытка; время вынужденных уходов за последние часы.
+        # Следующий выбор пути: когда, а после вынужденного ухода - с какого пути
+        # ушёл трафик и из-за чего (пусто - плановый выбор).
         "rechoice": None,
-        "departures": [],
         # Трафик стоит на резервном пути после учения или плановых работ, а не
         # из-за потерь.
         "drill_return": False,
@@ -818,7 +818,7 @@ def read_state(cfg: Config) -> dict:
         "works", "works_until", "works_pending", "works_moved", "drill_to", "drill_from",
         "candidate", "candidate_retry", "left", "next_review",
         "speed_request", "speed_seq", "speed_due", "speed_low", "initial", "fastest_on",
-        "rechoice", "departures",
+        "rechoice",
     ):
         if key in saved:
             state[key] = saved[key]
@@ -3312,9 +3312,12 @@ SPEED_DEFAULTS: dict[str, float | int] = {
     "megabytes": 10,
     "warmup_megabytes": 2,
     "active_minutes": 30,
-    "better_ratio": 1.5,
+    "better_ratio": 1.25,
     "better_mbit": 15.0,
-    "enough_mbit": 100.0,
+    # 0 - без потолка: путь меняется ради скорости при любой скорости действующего.
+    "enough_mbit": 0.0,
+    # Как часто все пути мерятся заново (плановый выбор пути); 0 - не мерятся.
+    "choice_minutes": 60,
 }
 # Замер действующего пути ниже этой доли его обычной скорости - низкий; два
 # низких подряд - признак деградации. Повторный замер после низкого - через
@@ -3344,21 +3347,23 @@ INITIAL_MAX_SECONDS = 600
 # Тот же выбор после плановых работ, с которых увели трафик (см. tick).
 INITIAL_AFTER_WORKS = "works"
 # И после вынужденного ухода с пути - из-за отказа или признаков деградации (см.
-# arm_rechoice): первая попытка через fastest_embargo_seconds, но не раньше чем
-# через RECHOICE_MIN_SECONDS; пока путь, с которого ушёл трафик, неустойчив,
-# следующая - через вдвое больший срок, всего RECHOICE_STEPS попыток. Каждый
-# вынужденный уход за последние RECHOICE_FORGET_SECONDS удлиняет первый срок
-# вдвое: путь, который то деградирует, то нет, не гоняет трафик туда и обратно.
+# arm_rechoice): через fastest_embargo_seconds, но не раньше чем через
+# RECHOICE_MIN_SECONDS. И по расписанию: раз в speed_choice_minutes после
+# прошлого выбора или перехода (плановый выбор).
 INITIAL_AFTER_LEAVE = "leave"
-RECHOICE_STEPS = 4
+INITIAL_AFTER_PLAN = "plan"
 RECHOICE_MIN_SECONDS = 600
-RECHOICE_FORGET_SECONDS = 6 * 3600
 # Как называется выбор пути в журнале и в exit-path status.
 INITIAL_TITLES = {
     "": ("начальный выбор пути", "Начальный выбор"),
     INITIAL_AFTER_WORKS: ("выбор пути после плановых работ", "Выбор после работ"),
     INITIAL_AFTER_LEAVE: ("повторный выбор пути", "Повторный выбор"),
+    INITIAL_AFTER_PLAN: ("плановый выбор пути", "Плановый выбор"),
 }
+# Устойчивый за время выбора путь теряет не больше loss_clean_percent проверок
+# либо не больше стольких подключений: одно подключение со второй попытки за
+# полторы минуты - обычный интернет, а не неустойчивость.
+INITIAL_LOST_ALLOWED = 1
 
 
 def bucket_items(history: object, current: int, span: int) -> list[list[int]]:
@@ -3919,25 +3924,28 @@ def fastest_lines(cfg: Config, state: dict, now: int) -> list[str]:
 #     устойчивый по прежним правилам, даже если тот медленнее;
 #   * переход ради скорости - если каждый замер кандидата не меньше чем в
 #     speed_better_ratio раз и на speed_better_mbit Мбит/с больше любого замера
-#     действующего пути, кандидат отвечает не медленнее, а действующий путь
-#     загружает меньше speed_enough_mbit: выше разницу клиенты не заметят, а
-#     переход рвёт им соединения;
+#     действующего пути и кандидат отвечает не медленнее. Потолка по умолчанию
+#     нет (владелец: трафик идёт по самому быстрому, хоть 200, хоть 300 Мбит/с);
+#     speed_enough_mbit больше нуля - скорость, выше которой путь ради скорости
+#     не меняется;
 #   * путь, лучший по задержке, трафик не получает, если загружает меньше двух
 #     третей действующего.
 #
 # Начальный выбор: при включении режима и после перезагрузки ENTRY открываются
 # все пути, минуту отвечают и мерятся по очереди. Трафик сразу переходит на самый
-# быстрый из устойчивых; прежний путь остаётся, если он устойчив и медленнее
-# лучшего меньше чем на speed_better_mbit. Тот же выбор идёт после плановых работ,
-# с которых увели трафик: обычного пути, на который трафик вернулся бы, в этом
-# режиме нет, а сервер после работ мог стать и быстрее, и медленнее.
+# быстрый из устойчивых; прежний устойчивый путь остаётся, если лучший не быстрее
+# его по правилу скорости. Если устойчивых нет - на всех путях потери, - трафик
+# идёт по пути с наименьшими потерями (least_lossy_choice). Тот же выбор идёт:
 #
-# Повторный выбор: после вынужденного ухода (отказ или признаки деградации) через
-# fastest_embargo_seconds пути выбираются так же заново. Без него трафик остался бы
-# на пути, куда ушёл: путь, переживший короткую деградацию, обычно лучше, но не
-# настолько, чтобы правила сравнения вернули на него трафик. Пока путь, с которого
-# ушёл трафик, неустойчив, попытки повторяются со всё большим сроком (см.
-# INITIAL_AFTER_LEAVE).
+#   * после плановых работ, с которых увели трафик: обычного пути, на который
+#     трафик вернулся бы, в этом режиме нет, а сервер после работ мог стать и
+#     быстрее, и медленнее;
+#   * после вынужденного ухода (отказ или признаки деградации), через
+#     fastest_embargo_seconds: путь, переживший короткую деградацию, обычно
+#     лучше, но не настолько, чтобы правила сравнения вернули на него трафик;
+#   * по расписанию, через speed_choice_minutes после прошлого выбора или
+#     перехода: с холодным резервом отдыхающий путь иначе проверяется раз в
+#     несколько часов, а за это время другой сервер может стать быстрее.
 
 
 def speed_enabled(cfg: Config) -> bool:
@@ -3955,12 +3963,13 @@ def speeds_text(speeds: list[tuple[int, bool]]) -> str:
 
 
 def speed_better(cfg: Config, mine: int, its: int) -> bool:
-    """Скорость its заметно больше mine, и разницу клиенты заметят (всё в кбит/с)."""
+    """Скорость its заметно больше mine (всё в кбит/с); потолок enough_mbit, если
+    задан, - скорость, выше которой путь ради скорости не меняется."""
     speed = cfg.speed
     return (
         its >= mine * speed["better_ratio"]
         and its - mine >= speed["better_mbit"] * 1000
-        and mine < speed["enough_mbit"] * 1000
+        and (speed["enough_mbit"] <= 0 or mine < speed["enough_mbit"] * 1000)
     )
 
 
@@ -4080,19 +4089,30 @@ def speed_text(cfg: Config, entry: dict, now: int) -> str:
 
 
 def plain_number(value: float) -> str:
-    """Число без лишней дроби: 15, но 1,5."""
-    return str(int(value)) if float(value).is_integer() else format_number(value)
+    """Число без лишней дроби: 15, но 1,5 и 1,25."""
+    if float(value).is_integer():
+        return str(int(value))
+    return f"{float(value):.2f}".rstrip("0").replace(".", ",")
 
 
 def speed_rule_text(cfg: Config) -> str:
     speed = cfg.speed
+    ceiling = (
+        f", пока действующий медленнее {plain_number(speed['enough_mbit'])} Мбит/с"
+        if speed["enough_mbit"] > 0
+        else ""
+    )
+    choice = (
+        f"; все пути мерятся заново раз в {int(speed['choice_minutes'])} мин"
+        if int(speed["choice_minutes"])
+        else ""
+    )
     return (
         f"по скорости: переход, если другой путь на каждом замере загружал в "
         f"{plain_number(speed['better_ratio'])} раза больше и на "
-        f"{plain_number(speed['better_mbit'])} Мбит/с больше, пока действующий медленнее "
-        f"{plain_number(speed['enough_mbit'])} Мбит/с; действующий путь мерится раз в "
-        f"{int(speed['active_minutes'])} мин, замер "
-        f"{int(speed['warmup_megabytes'])}+{int(speed['megabytes'])} МБ"
+        f"{plain_number(speed['better_mbit'])} Мбит/с больше{ceiling}; действующий путь "
+        f"мерится раз в {int(speed['active_minutes'])} мин, замер "
+        f"{int(speed['warmup_megabytes'])}+{int(speed['megabytes'])} МБ{choice}"
     )
 
 
@@ -4348,39 +4368,44 @@ def forced_departure(cfg: Config, state: dict, target: str) -> str:
     return ""
 
 
-def rechoice_delay(cfg: Config, step: int) -> int:
-    base = max(int(cfg.fast["embargo_seconds"]), RECHOICE_MIN_SECONDS)
-    return base * 2 ** min(max(step, 0), RECHOICE_STEPS - 1)
-
-
 def arm_rechoice(cfg: Config, state: dict, left: str, why: str, now: int) -> None:
     """Назначить повторный выбор пути после вынужденного ухода с пути left.
 
-    Правила режима возвращают трафик только на заметно лучший путь, а путь, с
-    которого трафик ушёл из-за короткой деградации, обычно лучше, но не
-    «заметно». Найдено на рабочем каскаде: трафик ушёл с третьего EXIT
-    (обычно 374 Мбит/с, 28 мс) на резервный (253 Мбит/с, 46 мс) из-за десяти
-    минут потерь и не вернулся бы до следующего ухода с резервного: скорость
-    резервного выше потолка speed_enough_mbit, а задержка меньше всего на 18 мс.
+    Без него трафик оставался бы там, куда ушёл: путь, переживший короткую
+    деградацию, обычно лучше, но не «заметно». Найдено на рабочем каскаде:
+    трафик ушёл с третьего EXIT (обычно 374 Мбит/с, 28 мс) на резервный
+    (253 Мбит/с, 46 мс) из-за десяти минут потерь и не вернулся.
     """
-    recent = [
-        int(at)
-        for at in (state.get("departures") if isinstance(state.get("departures"), list) else [])
-        if isinstance(at, int) and 0 <= now - at < RECHOICE_FORGET_SECONDS
-    ]
-    step = min(len(recent), RECHOICE_STEPS - 1)
-    state["departures"] = (recent + [now])[-RECHOICE_STEPS:]
-    state["rechoice"] = {"from": left, "why": why, "due": now + rechoice_delay(cfg, step), "step": step}
+    delay = max(int(cfg.fast["embargo_seconds"]), RECHOICE_MIN_SECONDS)
+    state["rechoice"] = {"from": left, "why": why, "due": now + delay}
+
+
+def plan_choice(cfg: Config, state: dict, now: int) -> None:
+    """Назначить плановый выбор пути через speed_choice_minutes; 0 - не назначать.
+
+    Владелец: трафик всегда идёт по самому быстрому из устойчивых путей. Без
+    холодного резерва туннели открыты и сравниваются по очереди, а с ним
+    отдыхающий путь проверяется раз в несколько часов: за это время другой
+    сервер может стать быстрее.
+    """
+    minutes = int(cfg.speed["choice_minutes"]) if speed_enabled(cfg) else 0
+    state["rechoice"] = {"from": "", "why": "", "due": now + minutes * 60} if minutes else None
 
 
 def manage_rechoice(cfg: Config, state: dict, mode: str, now: int, held: bool) -> None:
-    """Начать назначенный повторный выбор пути, когда срок вышел и ничто не мешает."""
+    """Начать повторный или плановый выбор пути, когда срок вышел и ничто не мешает."""
     plan = state.get("rechoice")
-    if not isinstance(plan, dict):
-        return
-    if not speed_enabled(cfg) or plan.get("from") not in cfg.names:
+    if not speed_enabled(cfg):
         state["rechoice"] = None
         return
+    if not isinstance(plan, dict):
+        # Выбор ещё не назначен (переключатель только что обновлён): все пути
+        # мерятся сразу, как только ничто не мешает.
+        if not int(cfg.speed["choice_minutes"]):
+            return
+        plan = state["rechoice"] = {"from": "", "why": "", "due": now}
+    if plan.get("from") and plan.get("from") not in cfg.names:
+        plan.update({"from": "", "why": ""})
     # Ждут: путь закреплён, deploy, работы, учение, идущий выбор или сравнение,
     # действующий путь не отвечает - его правила важнее.
     if (
@@ -4395,46 +4420,35 @@ def manage_rechoice(cfg: Config, state: dict, mode: str, now: int, held: bool) -
         or int(state["paths"][state["active"]]["fail"]) > 0
     ):
         return
-    state["initial"] = new_initial(now, INITIAL_AFTER_LEAVE)
-    log(
-        f"повторный выбор пути: {cfg.label(str(plan['from']))} отдал трафик из-за "
-        f"{plan.get('why') or 'отказа'}; все пути открываются и измеряются"
-    )
-
-
-def settle_rechoice(cfg: Config, state: dict, initial: dict, now: int, stable: list[str]) -> None:
-    """Выбор пути закончился, а трафик остался на прежнем пути.
-
-    После повторного выбора: если путь, с которого ушёл трафик, был неустойчив,
-    следующая попытка - через вдвое больший срок; устойчив, но не быстрее - больше
-    попыток нет. Начальный выбор и выбор после работ только что измерили все пути:
-    назначенный повторный выбор не нужен.
-    """
-    plan = state.get("rechoice")
-    if initial.get("after") != INITIAL_AFTER_LEAVE or not isinstance(plan, dict):
-        state["rechoice"] = None
-        return
-    left = str(plan.get("from"))
-    step = int(plan.get("step") or 0) + 1
-    if left in stable or left == state["active"] or left not in cfg.names or step >= RECHOICE_STEPS:
-        state["rechoice"] = None
-        return
-    delay = rechoice_delay(cfg, step)
-    plan.update(due=now + delay, step=step)
-    log(f"{cfg.label(left)} ещё неустойчив: следующий повторный выбор пути через {format_age(delay)}")
+    left = str(plan.get("from") or "")
+    if left:
+        state["initial"] = new_initial(now, INITIAL_AFTER_LEAVE)
+        log(
+            f"повторный выбор пути: {cfg.label(left)} отдал трафик из-за "
+            f"{plan.get('why') or 'отказа'}; все пути открываются и измеряются"
+        )
+    else:
+        state["initial"] = new_initial(now, INITIAL_AFTER_PLAN)
+        log("плановый выбор пути: все пути открываются и измеряются")
 
 
 def rechoice_text(cfg: Config, state: dict, now: int) -> str:
-    """Строка exit-path status о назначенном повторном выборе; пусто, если его нет."""
+    """Строка exit-path status о следующем выборе пути; пусто, если его нет или
+    выбор идёт сейчас."""
     plan = state.get("rechoice")
-    if not isinstance(plan, dict) or plan.get("from") not in cfg.names or isinstance(state.get("initial"), dict):
+    if not isinstance(plan, dict) or isinstance(state.get("initial"), dict) or not speed_enabled(cfg):
         return ""
     due = int(plan.get("due") or 0)
     when = f"через {format_age(due - now)}" if due > now else "ждёт конца сравнения, учения или работ"
+    left = str(plan.get("from") or "")
+    why = (
+        f"{cfg.label(left)} отдал трафик из-за {plan.get('why') or 'отказа'}, "
+        if left in cfg.names
+        else ""
+    )
     return (
-        f"повторный выбор пути: {when}; {cfg.label(str(plan['from']))} отдал трафик из-за "
-        f"{plan.get('why') or 'отказа'}, все пути измерятся заново, и трафик пойдёт по самому "
-        "быстрому из устойчивых"
+        f"следующий выбор пути: {when}; {why}все пути измерятся заново, и трафик пойдёт по "
+        "самому быстрому из устойчивых"
     )
 
 
@@ -4485,22 +4499,94 @@ def track_initial(cfg: Config, state: dict, now: int) -> None:
         ]
 
 
-def initial_stable(cfg: Config, state: dict, initial: dict) -> list[str]:
-    """Пути, устойчивые за время выбора: отвечали на каждой проверке, без потерь
-    сверх порога чистого пути, и загрузка через них прошла."""
-    since = int(initial.get("since") or 0)
+def initial_answering(cfg: Config, state: dict, initial: dict) -> dict[str, list[int]]:
+    """Счёт выбора [проверок, с ответом, измерений задержки, их сумма, подключений,
+    из них с потерей] путей, которые отвечают и проверялись хотя бы трижды."""
     counts = initial.get("samples") if isinstance(initial.get("samples"), dict) else {}
-    stable: list[str] = []
-    for name in cfg.names:
-        item = counts.get(name)
-        if not (path_is_healthy(state, name) and isinstance(item, list) and len(item) == 6):
-            continue
-        if item[0] < 3 or item[1] < item[0] or item[5] * 100 > cfg.loss_clean_percent * item[4]:
-            continue
-        if any(not ok for _kbit, ok in speed_since(state["paths"][name], since)):
-            continue
-        stable.append(name)
-    return stable
+    return {
+        name: counts[name]
+        for name in cfg.names
+        if path_is_healthy(state, name)
+        and isinstance(counts.get(name), list)
+        and len(counts[name]) == 6
+        and counts[name][0] >= 3
+    }
+
+
+def initial_failed(state: dict, initial: dict, name: str) -> bool:
+    """Загрузка через путь за время выбора не прошла."""
+    since = int(initial.get("since") or 0)
+    return any(not ok for _kbit, ok in speed_since(state["paths"][name], since))
+
+
+def initial_loss(item: list[int]) -> float:
+    """Доля подключений с потерей за время выбора, %: со второй попытки или без ответа."""
+    return item[5] * 100 / item[4] if item[4] else 100.0
+
+
+def initial_stable(cfg: Config, state: dict, initial: dict) -> list[str]:
+    """Пути, устойчивые за время выбора: отвечали на каждой проверке, потеряли не
+    больше порога чистого пути или INITIAL_LOST_ALLOWED подключений, и загрузка
+    через них прошла."""
+    return [
+        name
+        for name, item in initial_answering(cfg, state, initial).items()
+        if item[1] >= item[0]
+        and (item[5] <= INITIAL_LOST_ALLOWED or item[5] * 100 <= cfg.loss_clean_percent * item[4])
+        and not initial_failed(state, initial, name)
+    ]
+
+
+def least_lossy_choice(cfg: Config, state: dict, initial: dict) -> tuple[str, str]:
+    """Потери на всех путях: путь с наименьшими потерями и самый устойчивый.
+
+    Порядок: загрузка прошла, меньше доля потерь (проверка без ответа теряет все
+    подключения), прямой транспорт, больше скорость, меньше задержка. Трафик
+    уходит с действующего пути, только если тот теряет заметно больше - на
+    fastest_early_loss_percent, - либо загрузка через него не прошла, а через
+    другой прошла: каждый переход рвёт соединения клиентов.
+    """
+    answering = initial_answering(cfg, state, initial)
+    if not answering:
+        return "", ""
+    since = int(initial.get("since") or 0)
+
+    def speed(name: str) -> int:
+        values = [kbit for kbit, ok in speed_since(state["paths"][name], since) if ok]
+        return min(values) if values else 0
+
+    def key(name: str) -> tuple:
+        item = answering[name]
+        return (
+            initial_failed(state, initial, name),
+            round(initial_loss(item), 1),
+            transport_rank(cfg, state, name),
+            -speed(name),
+            round(item[3] / item[2]) if item[2] else 10**6,
+            cfg.names.index(name),
+        )
+
+    best = min(answering, key=key)
+    active = state["active"]
+    if best == active:
+        return "", ""
+    title = initial_title(initial)
+    loss = format_number(initial_loss(answering[best]))
+    if active not in answering:
+        return best, f"{title}: потери на всех путях; {cfg.label(best)} теряет {loss}% проверок"
+    steadier = initial_failed(state, initial, active) and not initial_failed(state, initial, best)
+    gap = initial_loss(answering[active]) - initial_loss(answering[best])
+    if not steadier and gap < cfg.fast["early_loss_percent"]:
+        return "", ""
+    mine = (
+        "загрузка не прошла"
+        if initial_failed(state, initial, active)
+        else f"{format_number(initial_loss(answering[active]))}%"
+    )
+    return best, (
+        f"{title}: потери на всех путях; {cfg.label(best)} теряет {loss}% проверок, "
+        f"{cfg.label(active)} - {mine}"
+    )
 
 
 def initial_choice(cfg: Config, state: dict, initial: dict) -> tuple[str, str]:
@@ -4510,7 +4596,7 @@ def initial_choice(cfg: Config, state: dict, initial: dict) -> tuple[str, str]:
     counts = initial.get("samples") if isinstance(initial.get("samples"), dict) else {}
     stable = initial_stable(cfg, state, initial)
     if not stable:
-        return "", ""
+        return least_lossy_choice(cfg, state, initial)
     best_rank = min(transport_rank(cfg, state, name) for name in stable)
     stable = [name for name in stable if transport_rank(cfg, state, name) == best_rank]
 
@@ -4529,7 +4615,8 @@ def initial_choice(cfg: Config, state: dict, initial: dict) -> tuple[str, str]:
         if best == active:
             return "", ""
         if active in measured:
-            if int(speed(best)) - int(speed(active)) < cfg.speed["better_mbit"] * 1000:
+            # Оба устойчивы: переход - по правилу скорости (speed_better).
+            if not speed_better(cfg, int(speed(active)), int(speed(best))):
                 return "", ""
             return best, (
                 f"{title}: {cfg.label(best)} загружает {format_mbit(speed(best))}, "
@@ -4557,7 +4644,7 @@ def finish_initial(cfg: Config, state: dict, now: int) -> None:
         # Выбранный путь ждёт перевода трафика; не дождался - выбор закончен.
         if isinstance(initial, dict) and now - int(initial.get("since") or now) > INITIAL_MAX_SECONDS + 120:
             state["initial"] = None
-            settle_rechoice(cfg, state, initial, now, [])
+            plan_choice(cfg, state, now)
         return
     elapsed = now - int(initial.get("since") or now)
     if elapsed < INITIAL_SETTLE_SECONDS:
@@ -4572,7 +4659,7 @@ def finish_initial(cfg: Config, state: dict, now: int) -> None:
         return
     state["initial"] = None
     log(f"{initial_title(initial)}: трафик остаётся на {cfg.label(state['active'])}")
-    settle_rechoice(cfg, state, initial, now, initial_stable(cfg, state, initial))
+    plan_choice(cfg, state, now)
 
 
 def initial_lines(cfg: Config, state: dict, now: int) -> list[str]:
@@ -4915,13 +5002,14 @@ def apply_path(cfg: Config, state: dict, target: str, reason: str, now: int) -> 
         # не относятся, а сам он только что измерен.
         state["initial"] = None
         state["speed_low"] = 0
-        # Вынужденный уход назначает повторный выбор пути; любой другой переход -
-        # уже выбор, и назначенный прежде повторный выбор не нужен.
-        state["rechoice"] = None
         if speed_enabled(cfg):
             state["speed_due"] = now + int(cfg.speed["active_minutes"]) * 60
-            if forced:
-                arm_rechoice(cfg, state, previous, forced, now)
+        # Вынужденный уход назначает повторный выбор пути; после любого другого
+        # перехода следующий плановый выбор - через speed_choice_minutes.
+        if forced and speed_enabled(cfg):
+            arm_rechoice(cfg, state, previous, forced, now)
+        else:
+            plan_choice(cfg, state, now)
     write_last(cfg, target)
     state["last_switch"] = {"at": now, "from": previous, "to": target, "reason": reason}
     write_state(cfg, state)
@@ -5384,7 +5472,7 @@ def status_screen(cfg: Config, state: dict, mode: str, now: int, ui: KalimeraUi)
             rows.append((initial_names(state.get("initial"))[1], line.partition(": ")[2], ""))
         rechoice = rechoice_text(cfg, state, now)
         if rechoice:
-            rows.append((INITIAL_TITLES[INITIAL_AFTER_LEAVE][1], rechoice.partition(": ")[2], ""))
+            rows.append(("Следующий выбор", rechoice.partition(": ")[2], ""))
         comparison = candidate_text(cfg, state, now)
         if comparison:
             rows.append(("Сравнение", comparison.partition(": ")[2], ""))

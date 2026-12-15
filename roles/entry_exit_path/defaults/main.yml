@@ -106,17 +106,21 @@ entry_exit_path_fastest_review_seconds: 1800
 # warmup МБ на разгон соединения, затем megabytes МБ. Действующий путь мерится
 # раз в active_minutes; два замера подряд вдвое ниже обычной скорости - признак
 # деградации. Переход ради скорости - если другой путь на каждом замере загружал
-# в better_ratio раз и на better_mbit Мбит/с больше, а действующий медленнее
-# enough_mbit. При включении режима и после перезагрузки ENTRY все пути сразу
-# мерятся, и трафик идёт по самому быстрому из устойчивых. false - путь
-# выбирается только по задержке и потерям, как раньше.
+# в better_ratio раз и на better_mbit Мбит/с больше; enough_mbit больше нуля -
+# потолок: быстрее него действующий путь ради скорости не меняется (0 - без
+# потолка). При включении режима, после перезагрузки ENTRY, после вынужденного
+# ухода и раз в choice_minutes (0 - не мерить по расписанию) все пути мерятся
+# заново, и трафик идёт по самому быстрому из устойчивых; если потери на всех -
+# по пути с наименьшими потерями. false - путь выбирается только по задержке и
+# потерям, как раньше.
 entry_exit_path_fastest_speed: true
 entry_exit_path_fastest_speed_megabytes: 10
 entry_exit_path_fastest_speed_warmup_megabytes: 2
 entry_exit_path_fastest_speed_active_minutes: 30
-entry_exit_path_fastest_speed_better_ratio: 1.5
+entry_exit_path_fastest_speed_better_ratio: 1.25
 entry_exit_path_fastest_speed_better_mbit: 15.0
-entry_exit_path_fastest_speed_enough_mbit: 100.0
+entry_exit_path_fastest_speed_enough_mbit: 0.0
+entry_exit_path_fastest_speed_choice_minutes: 60
 # Причина отказа пути (docs/standby-exit.md). Когда путь не отвечает дольше
 # entry_exit_path_diagnosis_after_seconds, переключатель проверяет адрес сервера
 # из России и из-за рубежа (через второй путь) и определяет, что это: блокировка
