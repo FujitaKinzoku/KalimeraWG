@@ -101,6 +101,11 @@ entry_exit_path_fastest_calm_seconds: 600
 entry_exit_path_fastest_embargo_seconds: 1800
 entry_exit_path_fastest_retry_seconds: 1800
 entry_exit_path_fastest_review_seconds: 1800
+# Испытательный срок: путь, с которого трафик ушёл вынужденно (отказ или признаки
+# деградации), получает его обратно только после стольких минут чистых проверок
+# перед выбором пути; каждый следующий такой уход за 6 часов удваивает срок (не
+# больше 40 минут). 0 - без срока.
+entry_exit_path_fastest_probation_minutes: 10
 # Скорость загрузки в выборе самого быстрого пути (docs/standby-exit.md, раздел
 # «Скорость загрузки»). Замер - загрузки через туннель, EXIT и WARP: streams
 # соединений сразу, не дольше seconds секунд и не больше limit_megabytes МБ на

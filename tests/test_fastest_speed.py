@@ -40,10 +40,12 @@ class SpeedMocks:
         self.mbit = {PRIMARY: 70.0, STANDBY: 60.0, THIRD: 75.0}
         self.passed = {PRIMARY: True, STANDBY: True, THIRD: True}
         self.measured: list[str] = []
+        self.methods: list[tuple] = []
         self.launches = 0
 
-        def measure(_cfg, name: str, megabytes: int, *_method) -> dict:
+        def measure(_cfg, name: str, megabytes: int, *method) -> dict:
             self.measured.append(name)
+            self.methods.append((name, megabytes, *method))
             ok = self.passed[name]
             # Скорость пути: число либо очередь чисел - по одному на замер, последнее
             # остаётся.
@@ -207,6 +209,9 @@ class SpeedComparisonTests(SpeedCase):
         self.assertTrue(any("загрузка через путь не прошла" in line for line in self.messages))
 
     def test_speed_drop_is_a_sign_of_degradation(self) -> None:
+        # Без планового выбора: иначе просадку раньше признака ловит ранний выбор
+        # пути (test_fastest_evening).
+        self.cfg.speed["choice_minutes"] = 0
         self.settle_initial()
         # Плановых сравнений больше нет: сравнение начинает только признак.
         self.cfg.fast["review_seconds"] = 10**6
@@ -364,7 +369,7 @@ class MeasureTests(unittest.TestCase):
 
     def measure(
         self, outputs: list[str], counters: list[int | None], launch_error: bool = False,
-        resolved: object = None,
+        resolved: object = None, megabytes: int = 100, seconds: int = 2,
     ) -> tuple[dict, list[list[str]]]:
         """Замер, в котором счётчик интерфейса читается раз в STEP секунд."""
         calls: list[list[str]] = []
@@ -385,7 +390,7 @@ class MeasureTests(unittest.TestCase):
                 mock.patch.object(selector, "interface_rx_bytes", side_effect=list(counters)), \
                 mock.patch.object(selector.time, "monotonic", side_effect=lambda: next(clock)), \
                 mock.patch.object(selector.time, "sleep"):
-            result = selector.measure_transfer(self.cfg, PRIMARY, 100, 4, 2)
+            result = selector.measure_transfer(self.cfg, PRIMARY, megabytes, 4, seconds)
         return result, calls
 
     def test_best_second_is_measured_without_the_ramp_up(self) -> None:
@@ -405,6 +410,21 @@ class MeasureTests(unittest.TestCase):
         self.assertEqual(argv[argv.index("--max-time") + 1], "2")
         self.assertEqual(argv[argv.index("--resolve") + 1], "speed.cloudflare.com:443:198.51.100.7")
         self.assertEqual(argv[-1], "https://speed.cloudflare.com/__down?bytes=25000000")
+
+    def test_decisive_measurement_counts_the_best_half_of_a_longer_run(self) -> None:
+        # Решающий круг: четыре секунды, скорость - за лучшие две. Полсекунды разгона,
+        # секунда на полной скорости, полсекунды простоя и ещё две секунды на полной.
+        counters = [0]
+        for index in range(32):
+            step = 1_000_000 if index < 4 else (0 if 12 <= index < 16 else 6_250_000)
+            counters.append(counters[-1] + step)
+        result, calls = self.measure(["45000000 4.000 200"] * 4, counters, megabytes=200, seconds=4)
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["kbit"], int(50_000_000 * 8 / 1000 / selector.SPEED_HEADER_FACTOR))
+        self.assertEqual(result["seconds"], 2.0)
+        argv = calls[0]
+        self.assertEqual(argv[argv.index("--max-time") + 1], "4")
+        self.assertEqual(argv[-1], "https://speed.cloudflare.com/__down?bytes=50000000")
 
     def test_one_stalled_stretch_does_not_spoil_the_measurement(self) -> None:
         # Секунда на полной скорости, затем поток замер: прежний замер показал бы
@@ -521,7 +541,7 @@ class RequestTests(SpeedCase):
                 self.assertEqual((item["kbit"], item.get("first"), len(self.measured)), (kbit, first, count))
                 selector.merge_speed(self.cfg, state, self.now + 10)
                 self.assertEqual(state["paths"][PRIMARY]["speed"][-1], [self.now, kbit, 1])
-                repeated = any("намного ниже обычного, повтор" in line for line in self.messages)
+                repeated = any("намного ниже недавних, повтор" in line for line in self.messages)
                 self.assertEqual(repeated, first is not None)
         # Загрузка не прошла: это не провал замера, повтора нет.
         self.passed[PRIMARY] = False

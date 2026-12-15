@@ -49,7 +49,7 @@ class RoundsTests(RechoiceCase):
         # больший: резервный третьего не обогнал, выбор кончился первым кругом.
         self.assertEqual(self.measured, [THIRD, THIRD, PRIMARY, STANDBY])
         self.assertIn(
-            "третий EXIT: замер скорости 138,0 Мбит/с намного ниже обычного, повтор: 289,0 Мбит/с",
+            "третий EXIT: замер скорости 138,0 Мбит/с намного ниже недавних, повтор: 289,0 Мбит/с",
             self.messages,
         )
         self.assertIn("плановый выбор пути: трафик остаётся на третий EXIT", self.messages)
