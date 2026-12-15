@@ -1992,7 +1992,7 @@ def build_tree(s: Session) -> Node:
             act("Скорость через пути", "exit-path speed {path} {mb:--mb}",
                 ask=(Ask("path", "Путь", "choice", options=[("", "все пути" if s.third else "оба пути"),
                                                              *path_options]),
-                     Ask("mb", "Размер загрузки, МБ", "number", default=10, low=1, high=50))),
+                     Ask("mb", "Наибольший объём замера, МБ", "number", default=100, low=20, high=200))),
             act("Учебный переход на запасной транспорт", "exit-path transport-drill {path} {minutes:--minutes}",
                 ask=(spare_path, Ask("minutes", "На сколько минут", "number", default=5, low=3, high=240,
                                      hint="не меньше 3")),

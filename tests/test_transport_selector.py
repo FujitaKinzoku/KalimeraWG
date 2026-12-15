@@ -515,24 +515,32 @@ class ReportTests(TransportCase):
 
 
 class SpeedTests(TransportCase):
-    """exit-path speed: объём через путь, а не только «отвечает».
+    """exit-path speed: скорость через путь, а не только «отвечает».
 
     Проверки пути - подключения без передачи данных. Блокировку, при которой
-    соединение замирает после первых килобайт, они не видят.
+    соединение замирает после первых килобайт, они не видят. Команда мерит тем же
+    способом, что и служба выбора пути: её числа - те же, по которым выбирается
+    путь. Сам замер здесь подменён (он проверен в test_fastest_speed).
     """
 
-    def speed(self, answers: dict[str, str | None], path: str | None = None,
-              megabytes: int = 10) -> tuple[int, list[str]]:
-        self.curl: list[list[str]] = []
+    @staticmethod
+    def answer(mbit: float = 0.0, size: int = 0, code: str = "200", rate: float | None = None) -> dict:
+        ok = code == "200" and mbit > 0
+        measured = int((mbit if rate is None else rate) * 1000)
+        return {
+            "bytes": size, "seconds": 1.0 if ok else 0.0, "code": code,
+            "kbit": int(mbit * 1000) if ok else 0, "rate": measured, "ok": ok,
+        }
 
-        def run(argv: list[str], **_kwargs) -> subprocess.CompletedProcess[str]:
-            self.curl.append(list(argv))
-            answer = answers[argv[argv.index("--interface") + 1]]
-            if answer is None:
-                raise OSError("нет curl")
-            return subprocess.CompletedProcess(argv, 0, answer, "")
+    def speed(self, answers: dict[str, dict], path: str | None = None,
+              megabytes: int = 0) -> tuple[int, list[str]]:
+        self.measured: list[tuple] = []
 
-        with mock.patch.object(selector.subprocess, "run", side_effect=run), \
+        def measure(cfg, name: str, megabytes: int, streams: int, seconds: int) -> dict:
+            self.measured.append((cfg.interface(name), megabytes, streams, seconds))
+            return answers[cfg.interface(name)]
+
+        with mock.patch.object(selector, "measure_transfer", side_effect=measure), \
                 mock.patch("builtins.print") as printed:
             code = selector.command_speed(self.cfg, mock.Mock(path=path, mb=megabytes))
         return code, [call.args[0] for call in printed.call_args_list]
@@ -540,22 +548,24 @@ class SpeedTests(TransportCase):
     def test_both_paths_are_measured_through_their_tunnels(self) -> None:
         self.steps(3)
         before = (self.dir / "run" / "state.json").read_text(encoding="utf-8")
-        code, lines = self.speed({"awg3": "10000000 3.200 200", "awg4": "10000000 1.000 200"})
+        code, lines = self.speed(
+            {"awg3": self.answer(25.0, 6_000_000), "awg4": self.answer(80.0, 19_500_000)}
+        )
         self.assertEqual(code, 0)
         self.assertEqual(
             lines,
             [
-                "Загрузка 10 МБ через туннель пути, адрес проверки: speed.cloudflare.com",
-                "основной EXIT (awg3), транспорт прямой: 10,0 МБ за 3,2 с, 25,0 Мбит/с",
-                "резервный EXIT (awg4), транспорт прямой: 10,0 МБ за 1,0 с, 80,0 Мбит/с",
+                "Замер скорости через туннель пути: 4 соед., 2 с, лучшая секунда, не больше 100 МБ; "
+                "адрес проверки: speed.cloudflare.com",
+                "основной EXIT (awg3), транспорт прямой: 25,0 Мбит/с вместе с трафиком клиентов; "
+                "загружено 6,0 МБ",
+                "резервный EXIT (awg4), транспорт прямой: 80,0 Мбит/с; загружено 19,5 МБ",
             ],
         )
-        first = self.curl[0]
-        self.assertEqual(first[first.index("--interface") + 1], "awg3")
-        self.assertEqual(first[first.index("--max-time") + 1], "60")
-        self.assertEqual(first[-1], "https://speed.cloudflare.com/__down?bytes=10000000")
+        # Тот же замер, что у службы выбора пути: соединения, срок и объём - из настроек.
+        self.assertEqual(self.measured, [("awg3", 100, 4, 2), ("awg4", 100, 4, 2)])
         # Измерение ничего не меняет и не занимает блокировку переключателя: за
-        # минуту загрузки проверки путей не должны остановиться.
+        # секунды замера проверки путей не должны остановиться.
         self.assertEqual((self.dir / "run" / "state.json").read_text(encoding="utf-8"), before)
         self.assertFalse((self.dir / "run" / "lock").exists())
 
@@ -564,71 +574,70 @@ class SpeedTests(TransportCase):
         self.passes[(STANDBY, "awg")] = False
         self.until(lambda state: state["paths"][STANDBY]["transport"] == "tls" and
                    state["paths"][STANDBY]["fail"] == 0)
-        # Путь «отвечает», но сервер после 18 КБ замолчал, и curl ждал до предела.
-        code, lines = self.speed({"awg4": "18000 60.001 200"}, path=STANDBY)
+        # Путь «отвечает», но сервер после 18 КБ замолчал.
+        code, lines = self.speed({"awg4": self.answer(size=18_000, rate=0.07)}, path=STANDBY)
         self.assertEqual(code, 1)
-        self.assertEqual(len(self.curl), 1, "измеряется только названный путь")
+        self.assertEqual(len(self.measured), 1, "измеряется только названный путь")
         self.assertEqual(
             lines[1],
-            "резервный EXIT (awg4), транспорт внутри TLS: пришло 18 КБ из 10 МБ за 60,0 с, "
+            "резервный EXIT (awg4), транспорт внутри TLS: пришло 18 КБ за 2 с, "
             "дальше поток остановился. Так выглядит заморозка соединения после первых "
             "килобайт: трафик через этот путь идти не будет",
         )
 
     def test_slow_path_is_not_called_a_freeze(self) -> None:
         self.steps(3)
-        code, lines = self.speed({"awg3": "4000000 60.000 200"}, path=PRIMARY)
+        code, lines = self.speed({"awg3": self.answer(size=250_000, rate=1.0)}, path=PRIMARY)
         self.assertEqual(code, 1)
         self.assertEqual(
             lines[1],
-            "основной EXIT (awg3), транспорт прямой: пришло 4,0 МБ из 10 МБ за 60,0 с: "
-            "файл не успел загрузиться, скорость 0,5 Мбит/с",
+            "основной EXIT (awg3), транспорт прямой: пришло 250 КБ за 2 с: скорость 1,0 Мбит/с, "
+            "меньше 1,5 Мбит/с - для выбора пути такая загрузка не прошла",
         )
 
     def test_failures_of_the_check_itself_are_told_apart(self) -> None:
         self.steps(3)
-        code, lines = self.speed({"awg3": "0 0.000 000", "awg4": "1500 0.200 403"})
+        code, lines = self.speed(
+            {"awg3": self.answer(code="000"), "awg4": self.answer(size=1500, code="403")}
+        )
         self.assertEqual(code, 1)
         self.assertIn("соединение не открылось", lines[1])
         self.assertIn("адрес проверки ответил кодом 403: о пути это ничего не говорит", lines[2])
-        code, lines = self.speed({"awg3": None}, path=PRIMARY)
+        code, lines = self.speed({"awg3": self.answer(code="")}, path=PRIMARY)
         self.assertEqual(code, 1)
         self.assertIn("проверку выполнить не удалось", lines[1])
-        code, lines = self.speed({"awg3": "мусор"}, path=PRIMARY)
-        self.assertIn("проверку выполнить не удалось", lines[1])
 
-    def test_size_sets_the_request_and_the_waiting_time(self) -> None:
+    def test_size_sets_the_volume_limit(self) -> None:
         self.steps(3)
-        code, lines = self.speed({"awg4": "50000000 20.000 200"}, path=STANDBY, megabytes=50)
+        code, lines = self.speed({"awg4": self.answer(20.0, 5_000_000)}, path=STANDBY, megabytes=40)
         self.assertEqual(code, 0)
-        self.assertIn("50,0 МБ за 20,0 с, 20,0 Мбит/с", lines[1])
-        call = self.curl[0]
-        self.assertEqual(call[-1], "https://speed.cloudflare.com/__down?bytes=50000000")
-        self.assertEqual(call[call.index("--max-time") + 1], "180")
+        self.assertIn("не больше 40 МБ", lines[0])
+        self.assertEqual(self.measured, [("awg4", 40, 4, 2)])
+        # Адрес проверки отдаёт не больше 50 МБ на соединение.
+        self.speed({"awg4": self.answer(20.0, 5_000_000)}, path=STANDBY, megabytes=400)
+        self.assertEqual(self.measured, [("awg4", 200, 4, 2)])
 
     def test_cascade_without_a_second_transport_is_measured_too(self) -> None:
         for path in self.cfg.paths.values():
             path.pop("transports")
         self.steps(3)
-        code, lines = self.speed({"awg3": "10000000 2.000 200"}, path=PRIMARY)
+        code, lines = self.speed({"awg3": self.answer(40.0, 10_000_000)}, path=PRIMARY)
         self.assertEqual(code, 0)
-        self.assertEqual(lines[1], "основной EXIT (awg3): 10,0 МБ за 2,0 с, 40,0 Мбит/с")
+        self.assertEqual(
+            lines[1], "основной EXIT (awg3): 40,0 Мбит/с вместе с трафиком клиентов; загружено 10,0 МБ"
+        )
 
     def test_command_needs_no_root_and_checks_the_size(self) -> None:
         self.steps(3)
         config = self.dir / "config.json"
         config.write_text(json.dumps(self.document), encoding="utf-8")
-
-        def run(argv: list[str], **_kwargs) -> subprocess.CompletedProcess[str]:
-            return subprocess.CompletedProcess(argv, 0, "5000000 1.000 200", "")
-
-        with mock.patch.object(selector.subprocess, "run", side_effect=run), \
+        with mock.patch.object(selector, "measure_transfer", return_value=self.answer(40.0, 5_000_000)), \
                 mock.patch.object(selector.os, "geteuid", return_value=1000), \
                 mock.patch("builtins.print") as printed:
-            code = selector.main(["speed", "standby", "--mb", "5"], config_path=config)
+            code = selector.main(["speed", "standby", "--mb", "50"], config_path=config)
         self.assertEqual(code, 0)
-        self.assertIn("5,0 МБ за 1,0 с, 40,0 Мбит/с", printed.call_args.args[0])
-        for size in ("0", "51"):
+        self.assertIn("40,0 Мбит/с; загружено 5,0 МБ", printed.call_args.args[0])
+        for size in ("5", "401"):
             with mock.patch("sys.stderr"), self.assertRaises(SystemExit):
                 selector.main(["speed", "--mb", size], config_path=config)
 

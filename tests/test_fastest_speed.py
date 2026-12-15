@@ -42,15 +42,21 @@ class SpeedMocks:
         self.measured: list[str] = []
         self.launches = 0
 
-        def measure(_cfg, name: str, megabytes: int, _warmup: int) -> dict:
+        def measure(_cfg, name: str, megabytes: int, *_method) -> dict:
             self.measured.append(name)
             ok = self.passed[name]
+            # Скорость пути: число либо очередь чисел - по одному на замер, последнее
+            # остаётся.
+            speed = self.mbit[name]
+            if isinstance(speed, list):
+                speed = speed.pop(0) if len(speed) > 1 else speed[0]
+            kbit = int(speed * 1000) if ok else 0
             return {
                 "bytes": megabytes * 1_000_000 if ok else 18_000,
                 "seconds": 1.0,
                 "code": "200",
-                "extra": 0,
-                "kbit": int(self.mbit[name] * 1000) if ok else 0,
+                "kbit": kbit,
+                "rate": kbit,
                 "ok": ok,
             }
 
@@ -86,8 +92,9 @@ class InitialChoiceTests(SpeedCase):
         self.assertEqual(
             state["reason"], "начальный выбор пути: третий EXIT загружает 140,0 Мбит/с, основной EXIT - 70,0 Мбит/с"
         )
-        # Все пути - по два раза, по очереди, начиная с того, что несёт трафик.
-        self.assertEqual(self.measured, [PRIMARY, STANDBY, THIRD] * 2)
+        # Первый круг - все пути, начиная с того, что несёт трафик; второй - он
+        # и путь, который его обогнал: один замер трафик не переводит.
+        self.assertEqual(self.measured, [PRIMARY, STANDBY, THIRD, PRIMARY, THIRD])
         self.assertIn("Причина: начальный выбор пути", self.messages[-1])
         # Новый путь только что измерен: следующий замер - через полчаса.
         self.assertGreaterEqual(state["speed_due"] - self.now, 1790)
@@ -116,8 +123,15 @@ class InitialChoiceTests(SpeedCase):
         self.mbit[THIRD] = 200.0
         # Каждая проверка третьего пути проходит со второй попытки на одном адресе.
         self.slow[THIRD] = 1
-        state = self.settle_initial()
+        # По скорости третий получил бы трафик: выбор ждёт его чистых проверок,
+        # не дождался - трафик остаётся.
+        elapsed = self.until(lambda state: state["initial"] is None, limit=60)
+        self.assertGreaterEqual(elapsed, selector.INITIAL_WAIT_SECONDS)
+        self.assertLessEqual(elapsed, selector.INITIAL_WAIT_SECONDS + 30)
+        state = self.state()
         self.assertEqual(state["active"], PRIMARY)
+        self.assertEqual(self.routes, [])
+        self.assertEqual(self.measured, [PRIMARY, STANDBY, THIRD], "ждут проверок, а не замеров")
 
     def test_unstable_active_path_gives_way_to_the_fastest_stable(self) -> None:
         self.passed[PRIMARY] = False
@@ -235,7 +249,7 @@ class ColdSpeedTests(SpeedMocks, FastColdCase):
         self.until(lambda state: state["initial"] is None, limit=40)
         state = selector.read_state(self.cfg)
         self.assertEqual(state["active"], THIRD)
-        self.assertEqual(self.measured, [PRIMARY, STANDBY, THIRD] * 2)
+        self.assertEqual(self.measured, [PRIMARY, STANDBY, THIRD, PRIMARY, THIRD])
         self.steps(3)
         self.assertTrue(self.entry(PRIMARY)["cold"])
         self.assertTrue(self.entry(STANDBY)["cold"])
@@ -279,9 +293,9 @@ class StatusTests(SpeedCase):
         state = self.settle_initial()
         text = self.status()
         self.assertIn(
-            "  по скорости: переход, если другой путь на каждом замере загружал в 1,25 раза больше и на "
-            "15 Мбит/с больше; действующий путь мерится раз в 30 мин, замер 2+10 МБ; все пути мерятся "
-            "заново раз в 60 мин",
+            "  по скорости: переход, если другой путь в двух кругах замеров загружал в 1,25 раза больше "
+            "и на 15 Мбит/с больше; действующий путь мерится раз в 30 мин; замер - 4 соед., 2 с, лучшая "
+            "секунда, не больше 100 МБ; все пути мерятся заново раз в 60 мин",
             text,
         )
         self.assertIn("  скорость: 140,0 Мбит/с, ", text)
@@ -294,7 +308,39 @@ class StatusTests(SpeedCase):
         self.assertIn("Скорость", screen)
 
 
+class FakeTransfer:
+    """Подставная загрузка curl: идёт столько опросов, затем отдаёт вывод."""
+
+    def __init__(self, output: str, polls: int = 0) -> None:
+        self.output = output
+        self.polls = polls
+        self.killed = False
+
+    def poll(self) -> int | None:
+        if self.polls > 0:
+            self.polls -= 1
+            return None
+        return 0
+
+    def kill(self) -> None:
+        self.killed = True
+        self.polls = 0
+
+    def communicate(self, timeout: float | None = None) -> tuple[str, str]:
+        return self.output, ""
+
+
 class MeasureTests(unittest.TestCase):
+    """Замер: несколько загрузок сразу, скорость - по счётчику туннеля за лучшую секунду.
+
+    Найдено на рабочем каскаде: прежний замер, 10 МБ по одному соединению, на
+    пути в 300 Мбит/с длился четверть секунды и приходился на разгон TCP. Один и
+    тот же путь давал 320 и 47 Мбит/с с разницей в секунды.
+    """
+
+    # Шаг отсчётов - восьмая доля секунды: в двоичных дробях точно.
+    STEP = 0.125
+
     def setUp(self) -> None:
         self.cfg = selector.Config(
             {
@@ -313,48 +359,129 @@ class MeasureTests(unittest.TestCase):
             }
         )
 
-    def measure(self, output: str, counters: list[int | None], times: list[float]) -> tuple[dict, list[str]]:
+    # Имя адреса проверки разрешается один раз, до загрузок.
+    RESOLVED = [(2, 1, 6, "", ("198.51.100.7", 443))]
+
+    def measure(
+        self, outputs: list[str], counters: list[int | None], launch_error: bool = False,
+        resolved: object = None,
+    ) -> tuple[dict, list[list[str]]]:
+        """Замер, в котором счётчик интерфейса читается раз в STEP секунд."""
         calls: list[list[str]] = []
+        # Первая загрузка идёт, пока не кончатся отсчёты; остальные уже вышли.
+        transfers = [FakeTransfer(outputs[0], polls=len(counters) - 1)]
+        transfers += [FakeTransfer(output) for output in outputs[1:]]
+        queue = list(transfers)
 
-        def run(argv, **_kwargs):
+        def popen(argv, **_kwargs):
             calls.append(list(argv))
-            return subprocess.CompletedProcess(argv, 0, output, "")
+            if launch_error:
+                raise OSError("нет curl")
+            return queue.pop(0)
 
-        with mock.patch.object(selector.subprocess, "run", side_effect=run), \
-                mock.patch.object(selector, "interface_rx_bytes", side_effect=counters), \
-                mock.patch.object(selector.time, "monotonic", side_effect=times):
-            result = selector.measure_transfer(self.cfg, PRIMARY, 10, 2)
-        return result, calls[0]
+        clock = iter([0.0] + [index * self.STEP for index in range(len(counters) + 1)])
+        with mock.patch.object(selector.subprocess, "Popen", side_effect=popen), \
+                mock.patch.object(selector.socket, "getaddrinfo", side_effect=resolved or [self.RESOLVED]), \
+                mock.patch.object(selector, "interface_rx_bytes", side_effect=list(counters)), \
+                mock.patch.object(selector.time, "monotonic", side_effect=lambda: next(clock)), \
+                mock.patch.object(selector.time, "sleep"):
+            result = selector.measure_transfer(self.cfg, PRIMARY, 100, 4, 2)
+        return result, calls
 
-    def test_second_part_is_measured_and_client_traffic_is_added(self) -> None:
-        downloaded = 12_000_000
-        clients = 4_000_000
-        result, argv = self.measure(
-            "2000000 0.400 200\n10000000 0.800 200\n",
-            [1000, 1000 + int(downloaded * selector.SPEED_HEADER_FACTOR) + clients],
-            [0.0, 1.6],
-        )
-        self.assertTrue(result["ok"])
-        # Трафик клиентов - за время второй части: половина от всего.
-        self.assertEqual(result["extra"], clients // 2)
-        self.assertEqual(result["kbit"], int((10_000_000 + clients // 2) * 8 / 0.8 / 1000))
+    def test_best_second_is_measured_without_the_ramp_up(self) -> None:
+        # Полсекунды разгона по 1 МБ за отсчёт, дальше 6,25 МБ за отсчёт: 50 МБ/с
+        # по счётчику, вместе с трафиком клиентов через тот же туннель.
+        counters = [1000]
+        for index in range(16):
+            counters.append(counters[-1] + (1_000_000 if index < 4 else 6_250_000))
+        result, calls = self.measure(["15000000 2.000 200"] * 4, counters)
+        self.assertEqual((result["ok"], result["void"]), (True, False))
+        self.assertEqual(result["kbit"], int(50_000_000 * 8 / 1000 / selector.SPEED_HEADER_FACTOR))
+        self.assertEqual(result["rate"], result["kbit"])
+        self.assertEqual((result["bytes"], result["seconds"], result["code"]), (60_000_000, 1.0, "200"))
+        self.assertEqual(len(calls), 4, "четыре загрузки сразу")
+        argv = calls[0]
         self.assertEqual(argv[argv.index("--interface") + 1], "awg3")
-        self.assertEqual(argv[argv.index("--max-time") + 1], "66")
-        self.assertEqual(argv.count("-o"), 2)
-        self.assertEqual(argv[-4], "https://speed.cloudflare.com/__down?bytes=2000000")
-        self.assertEqual(argv[-1], "https://speed.cloudflare.com/__down?bytes=10000000")
+        self.assertEqual(argv[argv.index("--max-time") + 1], "2")
+        self.assertEqual(argv[argv.index("--resolve") + 1], "speed.cloudflare.com:443:198.51.100.7")
+        self.assertEqual(argv[-1], "https://speed.cloudflare.com/__down?bytes=25000000")
 
-    def test_stopped_or_broken_download_is_not_a_measurement(self) -> None:
-        for output in ("2000000 0.400 200\n18000 60.000 200\n", "2000000 0.400 200\n", "мусор", "",
-                       "2000000 0.400 200\n10000000 0.800 403\n"):
-            with self.subTest(output=output):
-                result, _argv = self.measure(output, [0, 0], [0.0, 1.0])
+    def test_one_stalled_stretch_does_not_spoil_the_measurement(self) -> None:
+        # Секунда на полной скорости, затем поток замер: прежний замер показал бы
+        # среднее, этот - скорость пути.
+        counters = [0]
+        for index in range(16):
+            counters.append(counters[-1] + (6_250_000 if index < 9 else 0))
+        result, _calls = self.measure(["14000000 2.000 200"] * 4, counters)
+        self.assertEqual(result["kbit"], int(50_000_000 * 8 / 1000 / selector.SPEED_HEADER_FACTOR))
+
+    def test_stopped_refused_or_broken_download_is_not_a_measurement(self) -> None:
+        still = [5000] * 17
+        # Итог: код, байты и «не в счёт» - замер ничего не говорит о пути.
+        cases = {
+            "заморозка после первых килобайт": (["4500 2.001 200"] * 4, "200", 18_000, False),
+            "соединение не открылось": (["0 0.000 000"] * 4, "000", 0, False),
+            "адрес проверки отказал": (["1500 0.200 403"] * 4, "403", 6000, True),
+            "отказала одна загрузка": (["9000000 2.000 200"] * 3 + ["1500 0.200 429"], "429", 27_001_500, True),
+            "одно соединение не открылось": (["9000000 2.000 200"] * 3 + ["0 0.000 000"], "000", 27_000_000, True),
+            "curl не ответил": (["мусор", "", "", ""], "", 0, True),
+        }
+        for title, (outputs, code, size, void) in cases.items():
+            with self.subTest(title):
+                result, _calls = self.measure(outputs, still)
                 self.assertFalse(result["ok"])
-                self.assertEqual(result["kbit"], 0)
+                self.assertEqual(
+                    (result["kbit"], result["code"], result["bytes"], result["void"]), (0, code, size, void)
+                )
+        result, _calls = self.measure([""] * 4, still, launch_error=True)
+        self.assertEqual((result["ok"], result["code"], result["void"]), (False, "", True))
 
-    def test_missing_counters_measure_the_download_alone(self) -> None:
-        result, _argv = self.measure("2000000 0.400 200\n10000000 1.000 200\n", [None, None], [0.0, 1.4])
-        self.assertEqual((result["extra"], result["kbit"]), (0, 80000))
+    def test_unresolved_name_of_the_check_address_says_nothing_about_the_path(self) -> None:
+        # Сбой DNS на ENTRY: ни одна загрузка не запускается, замер не в счёт.
+        result, calls = self.measure([""] * 4, [0] * 17, resolved=OSError("нет ответа DNS"))
+        self.assertEqual(calls, [])
+        self.assertEqual((result["ok"], result["void"], result["code"]), (False, True, ""))
+
+    def test_too_slow_download_does_not_pass(self) -> None:
+        # 100 КБ в секунду - 0,8 Мбит/с: меньше 1,5 Мбит/с загрузка не проходит.
+        counters = [index * 12_500 for index in range(17)]
+        result, _calls = self.measure(["50000 2.000 200"] * 4, counters)
+        self.assertEqual((result["ok"], result["void"]), (False, False))
+        self.assertEqual(result["kbit"], 0)
+        self.assertEqual(result["rate"], int(100_000 * 8 / 1000 / selector.SPEED_HEADER_FACTOR))
+
+    def test_missing_counters_measure_the_downloads_themselves(self) -> None:
+        result, _calls = self.measure(["10000000 2.000 200"] * 4, [None] * 17)
+        self.assertTrue(result["ok"])
+        self.assertAlmostEqual(result["kbit"], 160_000, delta=1)
+
+    def test_window_rate(self) -> None:
+        rate = selector.window_rate
+        # Окно - от отсчёта до первого отсчёта не раньше чем через секунду.
+        self.assertEqual(rate([(0.0, 0), (0.5, 100), (1.0, 900), (1.5, 1900), (2.0, 2000)], 1.0), (1800.0, 1.0))
+        # Загрузки кончились раньше окна: считается весь замер.
+        self.assertEqual(rate([(0.0, 0), (0.25, 400), (0.5, 1000)], 1.0), (2000.0, 0.5))
+        # Слишком короткий замер, один отсчёт, пустой счётчик - не замер.
+        self.assertEqual(rate([(0.0, 0), (0.125, 400)], 1.0), (0.0, 0.0))
+        self.assertEqual(rate([(0.0, 5)], 1.0), (0.0, 0.0))
+        self.assertEqual(rate([], 1.0), (0.0, 0.0))
+        self.assertEqual(rate([(0.0, 7), (1.0, 7), (2.0, 7)], 1.0), (0.0, 0.0))
+        # Счётчик начался заново (интерфейс пересоздан): такое окно не считается.
+        self.assertEqual(rate([(0.0, 5000), (1.0, 100), (2.0, 600)], 1.0), (500.0, 1.0))
+
+    def test_killed_download_that_never_exits_is_reaped(self) -> None:
+        # Загрузка не вышла в срок: её останавливают, замер идёт по остальным.
+        transfers = [FakeTransfer("", polls=10**6)] + [FakeTransfer("9000000 2.000 200") for _ in range(3)]
+        queue = list(transfers)
+        clock = iter([0.0] + [index * 0.5 for index in range(100)])
+        with mock.patch.object(selector.subprocess, "Popen", side_effect=lambda *_a, **_k: queue.pop(0)), \
+                mock.patch.object(selector.socket, "getaddrinfo", return_value=self.RESOLVED), \
+                mock.patch.object(selector, "interface_rx_bytes", return_value=0), \
+                mock.patch.object(selector.time, "monotonic", side_effect=lambda: next(clock)), \
+                mock.patch.object(selector.time, "sleep"):
+            result = selector.measure_transfer(self.cfg, PRIMARY, 100, 4, 2)
+        self.assertTrue(transfers[0].killed)
+        self.assertEqual((result["ok"], result["void"]), (False, True))
 
 
 class RequestTests(SpeedCase):
@@ -363,12 +490,63 @@ class RequestTests(SpeedCase):
         with mock.patch.object(selector, "launch_speed_run", return_value=True):
             selector.start_speed(self.cfg, state, [PRIMARY, THIRD], self.now, "проверка")
         request = json.loads((self.dir / "run" / "speed-request.json").read_text(encoding="utf-8"))
-        self.assertEqual((request["names"], request["megabytes"], request["warmup"]), ([PRIMARY, THIRD], 10, 2))
+        self.assertEqual(
+            (request["names"], request["megabytes"], request["streams"], request["seconds"]),
+            ([PRIMARY, THIRD], 100, 4, 2),
+        )
+        self.assertNotIn("choice", request, "замер вне выбора пути в счёт выбора не идёт")
         self.assertEqual(selector.run_speed_request(self.cfg, clock=lambda: self.now), 0)
         selector.merge_speed(self.cfg, state, self.now + 10)
         self.assertIsNone(state["speed_request"])
         self.assertEqual(state["paths"][THIRD]["speed"], [[self.now, 75000, 1]])
         self.assertEqual(state["paths"][PRIMARY]["speed_hours"], [[self.now // 3600, 1, 70000]])
+
+    def test_measurement_far_below_the_usual_speed_is_repeated_at_once(self) -> None:
+        # Провалы замера бывают только вниз: повтор сразу, в счёт идёт больший.
+        state = self.state()
+        state["paths"][PRIMARY]["speed_hours"] = [[self.now // 3600 - 1, 2, 600_000]]
+        cases = {
+            "провал, затем обычная скорость": ([100.0, 290.0], 290_000, 100_000, 2),
+            "повтор не лучше": ([100.0, 90.0], 100_000, 100_000, 2),
+            "замер не ниже 60% обычного": ([190.0, 290.0], 190_000, None, 1),
+        }
+        for title, (speeds, kbit, first, count) in cases.items():
+            with self.subTest(title):
+                self.mbit[PRIMARY] = list(speeds) + [speeds[-1]]
+                self.measured.clear()
+                self.messages.clear()
+                selector.start_speed(self.cfg, state, [PRIMARY], self.now, "проверка")
+                results = json.loads((self.dir / "run" / "speed-results.json").read_text(encoding="utf-8"))
+                item = results["items"][0]
+                self.assertEqual((item["kbit"], item.get("first"), len(self.measured)), (kbit, first, count))
+                selector.merge_speed(self.cfg, state, self.now + 10)
+                self.assertEqual(state["paths"][PRIMARY]["speed"][-1], [self.now, kbit, 1])
+                repeated = any("намного ниже обычного, повтор" in line for line in self.messages)
+                self.assertEqual(repeated, first is not None)
+        # Загрузка не прошла: это не провал замера, повтора нет.
+        self.passed[PRIMARY] = False
+        self.measured.clear()
+        selector.start_speed(self.cfg, state, [PRIMARY], self.now, "проверка")
+        self.assertEqual(len(self.measured), 1)
+        # Обычной скорости ещё нет (первый час): сравнить не с чем.
+        self.passed[PRIMARY] = True
+        self.mbit[PRIMARY] = 5.0
+        self.measured.clear()
+        selector.start_speed(self.cfg, state, [THIRD], self.now, "проверка")
+        self.assertEqual(self.measured, [THIRD])
+
+    def test_measurement_that_says_nothing_about_the_path_is_not_recorded(self) -> None:
+        # Адрес проверки отказал (например, 429): путь не становится «неустойчивым».
+        state = self.state()
+        state["initial"] = selector.new_initial(self.now)
+        refused = {"bytes": 6000, "seconds": 0.0, "code": "429", "kbit": 0, "rate": 0, "ok": False, "void": True}
+        with mock.patch.object(selector, "measure_transfer", return_value=dict(refused)):
+            selector.start_speed(self.cfg, state, [PRIMARY], self.now, "проверка", [self.now, 1])
+        selector.merge_speed(self.cfg, state, self.now + 10)
+        self.assertEqual(state["paths"][PRIMARY]["speed"], [])
+        self.assertEqual(state["initial"]["speeds"], {})
+        self.assertEqual(int(state["speed_low"]), 0)
+        self.assertIn("основной EXIT: замер скорости не в счёт: адрес проверки ответил кодом 429", self.messages)
 
     def test_runner_that_never_answers_is_forgotten(self) -> None:
         state = self.state()
@@ -417,7 +595,8 @@ class SettingsTests(RoleTests):
                 self.assertEqual(defaults[f"entry_exit_path_fastest_speed_{key}"], value)
 
     def test_wrong_values_fall_back_to_defaults(self) -> None:
-        document = self.render(entry_exit_path_fastest_speed_megabytes=60)
+        # Больше 50 МБ на соединение адрес проверки не отдаёт.
+        document = self.render(entry_exit_path_fastest_speed_limit_megabytes=500)
         cfg = selector.Config(document)
         self.assertEqual(cfg.speed, selector.SPEED_DEFAULTS)
         self.assertIn("пороги скорости в выборе самого быстрого пути заданы неверно", " ".join(cfg.problems))
