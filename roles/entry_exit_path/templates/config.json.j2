@@ -69,8 +69,9 @@
 #}
 {% set speed_extra = {
   'fastest_speed': entry_exit_path_fastest_speed | default(true) | bool,
-  'fastest_speed_megabytes': entry_exit_path_fastest_speed_megabytes | default(10) | int,
-  'fastest_speed_warmup_megabytes': entry_exit_path_fastest_speed_warmup_megabytes | default(2) | int,
+  'fastest_speed_limit_megabytes': entry_exit_path_fastest_speed_limit_megabytes | default(100) | int,
+  'fastest_speed_streams': entry_exit_path_fastest_speed_streams | default(4) | int,
+  'fastest_speed_seconds': entry_exit_path_fastest_speed_seconds | default(2) | int,
   'fastest_speed_active_minutes': entry_exit_path_fastest_speed_active_minutes | default(30) | int,
   'fastest_speed_better_ratio': entry_exit_path_fastest_speed_better_ratio | default(1.25) | float,
   'fastest_speed_better_mbit': entry_exit_path_fastest_speed_better_mbit | default(15) | float,

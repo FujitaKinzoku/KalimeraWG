@@ -94,7 +94,8 @@ class SpeedWorksTests(WorksCommands, SpeedMocks, FastColdCase):
             "выбор пути после плановых работ: третий EXIT загружает 400,0 Мбит/с, "
             "резервный EXIT - 250,0 Мбит/с",
         )
-        self.assertEqual(sorted(self.measured), sorted([PRIMARY, STANDBY, THIRD] * 2))
+        # Первый круг - все пути; второй - действующий и тот, кто его обогнал.
+        self.assertEqual(self.measured, [STANDBY, PRIMARY, THIRD, STANDBY, THIRD])
         self.assertIsNone(state["initial"])
 
     def test_works_ending_by_their_term_start_the_choice_too(self) -> None:

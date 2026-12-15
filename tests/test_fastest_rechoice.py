@@ -104,7 +104,8 @@ class RechoiceTests(RechoiceCase):
             state["reason"],
             "повторный выбор пути: третий EXIT загружает 400,0 Мбит/с, резервный EXIT - 250,0 Мбит/с",
         )
-        self.assertEqual(sorted(self.measured), sorted([PRIMARY, STANDBY, THIRD] * 2))
+        # Первый круг - все пути; второй - действующий и тот, кто его обогнал.
+        self.assertEqual(self.measured, [STANDBY, PRIMARY, THIRD, STANDBY, THIRD])
         self.assertEqual((state["rechoice"]["from"], state["rechoice"]["due"]), ("", self.now + 3600))
 
     def test_path_still_unstable_is_tried_every_hour(self) -> None:
@@ -133,7 +134,7 @@ class RechoiceTests(RechoiceCase):
             self.state()["reason"],
             "плановый выбор пути: резервный EXIT загружает 500,0 Мбит/с, третий EXIT - 400,0 Мбит/с",
         )
-        self.assertEqual(sorted(self.measured), sorted([PRIMARY, STANDBY, THIRD] * 2))
+        self.assertEqual(self.measured, [THIRD, PRIMARY, STANDBY, THIRD, STANDBY])
 
     def test_smaller_gain_keeps_the_path(self) -> None:
         self.mbit[STANDBY] = 480.0
@@ -223,31 +224,72 @@ class RechoiceTests(RechoiceCase):
 class LossyChoiceTests(RechoiceCase):
     """Потери на всех путях: выбирается путь с наименьшими потерями и самый устойчивый."""
 
-    def choice(self, lost: dict[str, int]) -> tuple[str, str]:
-        initial = selector.new_initial(self.now, PLAN)
-        # Замеры скорости - все с начала теста: 110, 250 и 400 Мбит/с.
-        initial["since"] = 0
+    def choice(self, lost: dict[str, int], lossy: dict[str, int], waited: int = 400) -> tuple[str, object]:
+        """Решение выбора, который идёт waited секунд: lost - потерянные подключения
+        пути из ста за весь выбор, lossy - сколько из девяти последних проверок с
+        потерей. Замеры первого круга - 110, 250 и 400 Мбит/с."""
+        initial = selector.new_initial(self.now - waited, PLAN)
+        initial["round"] = 1
         initial["samples"] = {name: [10, 10, 10, 600, 100, count] for name, count in lost.items()}
-        return selector.initial_choice(self.cfg, self.state(), initial)
+        initial["checks"] = {name: [[1, 1]] * count + [[1, 0]] * (9 - count) for name, count in lossy.items()}
+        initial["speeds"] = {
+            name: [[1, int(self.mbit[name] * 1000), 1]] for name in (PRIMARY, STANDBY, THIRD)
+        }
+        return selector.initial_step(self.cfg, self.state(), initial, self.now)
 
     def test_least_lossy_path_wins(self) -> None:
+        every = {PRIMARY: 9, STANDBY: 3, THIRD: 6}
         self.assertEqual(
-            self.choice({PRIMARY: 9, STANDBY: 3, THIRD: 6}),
-            (STANDBY, "плановый выбор пути: потери на всех путях; резервный EXIT теряет 3,0% проверок, "
-                      "третий EXIT - 6,0%"),
+            self.choice(every, every),
+            ("switch", (STANDBY, "плановый выбор пути: потери на всех путях; резервный EXIT теряет 3,0% "
+                                 "проверок, третий EXIT - 6,0%")),
         )
 
     def test_small_difference_keeps_the_path(self) -> None:
-        self.assertEqual(self.choice({PRIMARY: 9, STANDBY: 3, THIRD: 4}), ("", ""))
+        every = {PRIMARY: 9, STANDBY: 3, THIRD: 4}
+        self.assertEqual(self.choice(every, every), ("stay", ""))
 
-    def test_one_slow_connection_is_not_instability(self) -> None:
-        # Одно подключение со второй попытки за время выбора - путь устойчив, и
-        # среди устойчивых решает скорость; без запаса скорости путь остаётся.
-        self.assertEqual(self.choice({PRIMARY: 0, STANDBY: 0, THIRD: 1}), ("", ""))
-        # Два - уже потери: трафик уходит на устойчивый путь.
+    def test_one_hiccup_is_not_instability(self) -> None:
+        # Одна проверка с потерей - одна заминка, даже если на ней потеряны все три
+        # подключения: путь устойчив, и среди устойчивых решает скорость.
         self.assertEqual(
-            self.choice({PRIMARY: 9, STANDBY: 0, THIRD: 2}),
-            (STANDBY, "плановый выбор пути: резервный EXIT загружает 250,0 Мбит/с, третий EXIT неустойчив"),
+            self.choice({PRIMARY: 0, STANDBY: 0, THIRD: 3}, {PRIMARY: 0, STANDBY: 0, THIRD: 1}),
+            ("stay", ""),
+        )
+
+    def test_path_with_fresh_losses_is_waited_for_before_the_traffic_leaves_it(self) -> None:
+        # Найдено на рабочем каскаде: выбор начался сразу после deploy, третий EXIT
+        # (самый быстрый) за полторы минуты потерял подключения на двух проверках,
+        # и трафик на час ушёл на самый медленный путь.
+        lost = {PRIMARY: 0, STANDBY: 0, THIRD: 6}
+        lossy = {PRIMARY: 0, STANDBY: 0, THIRD: 2}
+        self.assertEqual(self.choice(lost, lossy, waited=80), ("wait", THIRD))
+        self.assertEqual(self.choice(lost, lossy, waited=selector.INITIAL_WAIT_SECONDS - 10), ("wait", THIRD))
+        # Заминка ушла из последних проверок: путь устойчив, трафик остаётся.
+        self.assertEqual(self.choice(lost, {PRIMARY: 0, STANDBY: 0, THIRD: 1}, waited=120), ("stay", ""))
+        # Потери не прекратились: путь неустойчив, трафик уходит на самый быстрый
+        # из устойчивых; когда их два, каждый сначала мерится ещё раз.
+        self.assertEqual(self.choice(lost, lossy), ("measure", [PRIMARY, STANDBY]))
+        self.assertEqual(
+            self.choice({PRIMARY: 9, STANDBY: 0, THIRD: 6}, {PRIMARY: 2, STANDBY: 0, THIRD: 2}),
+            ("switch", (STANDBY, "плановый выбор пути: резервный EXIT загружает 250,0 Мбит/с, "
+                                 "третий EXIT неустойчив")),
+        )
+
+    def test_faster_path_with_fresh_losses_is_waited_for_too(self) -> None:
+        # Трафик на резервном; третий быстрее по правилу скорости, но только что
+        # терял проверки: выбор ждёт его, а не оставляет трафик на час на медленном.
+        state = self.state()
+        state["active"] = STANDBY
+        selector.write_state(self.cfg, state)
+        lost = {PRIMARY: 0, STANDBY: 0, THIRD: 6}
+        lossy = {PRIMARY: 0, STANDBY: 0, THIRD: 2}
+        self.assertEqual(self.choice(lost, lossy, waited=80), ("wait", THIRD))
+        self.assertEqual(self.choice(lost, lossy), ("stay", ""))
+        # Путь, который трафик и так не получил бы, не ждут.
+        self.assertEqual(
+            self.choice({PRIMARY: 6, STANDBY: 0, THIRD: 0}, {PRIMARY: 2, STANDBY: 0, THIRD: 0}, waited=80),
+            ("measure", [STANDBY, THIRD]),
         )
 
     def test_whole_run_with_losses_everywhere(self) -> None:
