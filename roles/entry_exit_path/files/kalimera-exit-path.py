@@ -1026,6 +1026,12 @@ def failback_reason(name: str) -> str:
 # возвращается к обычным правилам. Закрепление пути командой use сильнее отметки.
 # Трафик, который работы увели, возвращается на обычный путь как после учения:
 # когда тот устойчиво отвечает; проверка потерь для этого не нужна.
+#
+# В режиме самого быстрого пути обычного пути нет. Работы уводят трафик на самый
+# быстрый из отвечающих путей (fastest_order), а после работ, с которых его увели,
+# пути выбираются заново, как при включении режима (начальный выбор). Без замеров
+# скорости трафик возвращается на путь, который нёс его до работ, как после учения;
+# если тот отказал, возврат не ждётся.
 
 
 def read_works(cfg: Config, now: int) -> tuple[str, int]:
@@ -2858,7 +2864,7 @@ def warm_reason(cfg: Config, state: dict, mode: str, name: str, now: int, held: 
         return "действующий путь не отвечает"
     # Начальный выбор самого быстрого пути: открыты все пути, которые не отказывают.
     if cfg.fastest and isinstance(state.get("initial"), dict) and int(entry["fail"]) == 0:
-        return "начальный выбор пути"
+        return initial_title(state.get("initial"))
     if not path_is_healthy(state, name):
         return ""
     # Самый быстрый путь: открыт только кандидат, который измеряется рядом с
@@ -2867,6 +2873,10 @@ def warm_reason(cfg: Config, state: dict, mode: str, name: str, now: int, held: 
         candidate = state.get("candidate")
         if isinstance(candidate, dict) and candidate.get("name") == name:
             return CANDIDATE_TEXT.get(str(candidate.get("kind")), CANDIDATE_TEXT["check"])
+        # Возврат после плановых работ без замеров скорости: путь, на который
+        # вернётся трафик, отдыхал всё время работ и проверяется заново.
+        if state.get("drill_return") and name == str(state.get("drill_from") or ""):
+            return "проверяется перед возвратом трафика"
         return ""
     # На сервере этого пути идут плановые работы: пока действующий путь отвечает,
     # трафик сюда не вернётся, и держать туннель открытым незачем.
@@ -3325,6 +3335,8 @@ SPEED_UNIT = "kalimera-exit-path-speed"
 # Начальный выбор: сколько все пути отвечают до замеров и самый долгий срок.
 INITIAL_SETTLE_SECONDS = 60
 INITIAL_MAX_SECONDS = 600
+# Тот же выбор после плановых работ, с которых увели трафик (см. tick).
+INITIAL_AFTER_WORKS = "works"
 
 
 def bucket_items(history: object, current: int, span: int) -> list[list[int]]:
@@ -3442,12 +3454,10 @@ def degradation_signs(cfg: Config, state: dict, now: int) -> str:
     return speed_sign(cfg, state, now)
 
 
-def fastest_first(cfg: Config, state: dict, names: list[str]) -> str:
-    """Самый быстрый из названных путей: прямой транспорт, затем большая скорость
+def fastest_order(cfg: Config, state: dict, names: list[str]) -> list[str]:
+    """Названные пути от самого быстрого: прямой транспорт, затем большая скорость
     по последнему прошедшему замеру (если скорость учитывается), затем меньшая
     задержка."""
-    if not names:
-        return ""
 
     def speed(name: str) -> int:
         if not speed_enabled(cfg):
@@ -3455,7 +3465,7 @@ def fastest_first(cfg: Config, state: dict, names: list[str]) -> str:
         passed = [item[1] for item in speed_records(state["paths"][name]) if item[2]]
         return passed[-1] if passed else 0
 
-    return min(
+    return sorted(
         names,
         key=lambda name: (
             transport_rank(cfg, state, name),
@@ -3464,6 +3474,12 @@ def fastest_first(cfg: Config, state: dict, names: list[str]) -> str:
             cfg.names.index(name),
         ),
     )
+
+
+def fastest_first(cfg: Config, state: dict, names: list[str]) -> str:
+    """Самый быстрый из названных путей (см. fastest_order); пусто, если их нет."""
+    order = fastest_order(cfg, state, names)
+    return order[0] if order else ""
 
 
 def comparison_allowed(cfg: Config, state: dict, mode: str, held: bool) -> bool:
@@ -3887,7 +3903,9 @@ def fastest_lines(cfg: Config, state: dict, now: int) -> list[str]:
 # Начальный выбор: при включении режима и после перезагрузки ENTRY открываются
 # все пути, минуту отвечают и мерятся по очереди. Трафик сразу переходит на самый
 # быстрый из устойчивых; прежний путь остаётся, если он устойчив и медленнее
-# лучшего меньше чем на speed_better_mbit.
+# лучшего меньше чем на speed_better_mbit. Тот же выбор идёт после плановых работ,
+# с которых увели трафик: обычного пути, на который трафик вернулся бы, в этом
+# режиме нет, а сервер после работ мог стать и быстрее, и медленнее.
 
 
 def speed_enabled(cfg: Config) -> bool:
@@ -4144,7 +4162,7 @@ def plan_speed(cfg: Config, state: dict, mode: str, now: int, held: bool) -> Non
             for name in (active, *cfg.others(active))
             if not state["paths"][name].get("cold") and path_is_healthy(state, name)
         ]
-        start_speed(cfg, state, names * 2, now, "начальный выбор пути")
+        start_speed(cfg, state, names * 2, now, initial_title(initial))
         return
     candidate = state.get("candidate")
     if isinstance(candidate, dict) and candidate.get("name") in cfg.others(active):
@@ -4261,6 +4279,18 @@ def command_speed_run(cfg: Config, _args: argparse.Namespace) -> int:
         return run_speed_request(cfg)
 
 
+def new_initial(now: int, after: str = "") -> dict:
+    """Начальный выбор пути; after - после чего он идёт (INITIAL_AFTER_WORKS)."""
+    return {"since": now, "samples": {}, "measured": False, "ready": None, "after": after}
+
+
+def initial_title(initial: object) -> str:
+    """Как называется идущий выбор пути: начальный или после плановых работ."""
+    if isinstance(initial, dict) and initial.get("after") == INITIAL_AFTER_WORKS:
+        return "выбор пути после плановых работ"
+    return "начальный выбор пути"
+
+
 def manage_initial(cfg: Config, state: dict, mode: str, now: int, held: bool) -> None:
     """Начать начальный выбор пути: режим только что включён или ENTRY перезагружен."""
     if not speed_enabled(cfg):
@@ -4269,7 +4299,7 @@ def manage_initial(cfg: Config, state: dict, mode: str, now: int, held: bool) ->
         return
     if not state.get("fastest_on"):
         state["fastest_on"] = True
-        state["initial"] = {"since": now, "samples": {}, "measured": False, "ready": None}
+        state["initial"] = new_initial(now)
         log("начальный выбор пути: все пути открываются и измеряются")
     initial = state.get("initial")
     if not isinstance(initial, dict):
@@ -4311,6 +4341,7 @@ def track_initial(cfg: Config, state: dict, now: int) -> None:
 def initial_choice(cfg: Config, state: dict, initial: dict) -> tuple[str, str]:
     """Путь начального выбора и причина; пусто - трафик остаётся на прежнем пути."""
     since = int(initial.get("since") or 0)
+    title = initial_title(initial)
     counts = initial.get("samples") if isinstance(initial.get("samples"), dict) else {}
     stable: list[str] = []
     for name in cfg.names:
@@ -4347,11 +4378,11 @@ def initial_choice(cfg: Config, state: dict, initial: dict) -> tuple[str, str]:
             if int(speed(best)) - int(speed(active)) < cfg.speed["better_mbit"] * 1000:
                 return "", ""
             return best, (
-                f"начальный выбор пути: {cfg.label(best)} загружает {format_mbit(speed(best))}, "
+                f"{title}: {cfg.label(best)} загружает {format_mbit(speed(best))}, "
                 f"{cfg.label(active)} - {format_mbit(speed(active))}"
             )
         return best, (
-            f"начальный выбор пути: {cfg.label(best)} загружает {format_mbit(speed(best))}, "
+            f"{title}: {cfg.label(best)} загружает {format_mbit(speed(best))}, "
             f"{cfg.label(active)} неустойчив"
         )
     best = min(stable, key=lambda name: (latency(name), cfg.names.index(name)))
@@ -4360,7 +4391,7 @@ def initial_choice(cfg: Config, state: dict, initial: dict) -> tuple[str, str]:
     if active in stable and not latency_better(cfg, latency(active), latency(best)):
         return "", ""
     return best, (
-        f"начальный выбор пути: {cfg.label(best)} отвечает за {latency(best)} мс"
+        f"{title}: {cfg.label(best)} отвечает за {latency(best)} мс"
         + (f", {cfg.label(active)} - за {latency(active)} мс" if active in stable else "")
     )
 
@@ -4385,7 +4416,7 @@ def finish_initial(cfg: Config, state: dict, now: int) -> None:
         initial["ready"] = [choice, reason]
         return
     state["initial"] = None
-    log(f"начальный выбор пути: трафик остаётся на {cfg.label(state['active'])}")
+    log(f"{initial_title(initial)}: трафик остаётся на {cfg.label(state['active'])}")
 
 
 def initial_lines(cfg: Config, state: dict, now: int) -> list[str]:
@@ -4393,7 +4424,7 @@ def initial_lines(cfg: Config, state: dict, now: int) -> list[str]:
     if not isinstance(initial, dict):
         return []
     return [
-        f"начальный выбор пути: идёт {format_age(now - int(initial.get('since') or now))}; "
+        f"{initial_title(initial)}: идёт {format_age(now - int(initial.get('since') or now))}; "
         "все пути открыты, отвечают и мерятся по очереди"
     ]
 
@@ -4408,8 +4439,11 @@ def decide_works(state: dict, cfg: Config, now: int) -> tuple[str, str]:
     """
     active = state["active"]
     busy = cfg.works
-    # Куда уходит трафик: сначала обычный путь, затем остальные по порядку.
+    # Куда уходит трафик: сначала обычный путь, затем остальные по порядку. В
+    # режиме самого быстрого пути обычного пути нет: сначала самый быстрый.
     free = [name for name in (cfg.preferred, *cfg.reserves) if name != busy]
+    if cfg.fastest:
+        free = fastest_order(cfg, state, free)
     if active == busy:
         # Сервер под работами перестал отвечать: трафик уходит, как при любом отказе.
         target = first_healthy(state, free)
@@ -4760,7 +4794,22 @@ def tick(cfg: Config, now: int | None = None) -> dict:
         # Возврат без проверки потерь - только трафику, который увели сами работы.
         # На резерве он мог оказаться и раньше, из-за отказа или потерь обычного
         # пути: тогда действуют обычные правила возврата.
-        state["drill_return"] = bool(state.get("works_moved")) and state["active"] != cfg.preferred
+        moved = bool(state.get("works_moved"))
+        if not cfg.fastest:
+            state["drill_return"] = moved and state["active"] != cfg.preferred
+        elif moved and state["active"] != state["works"]:
+            # Самый быстрый путь: обычного пути, на который трафик вернулся бы, нет.
+            if speed_enabled(cfg):
+                # Пути измеряются заново, как при включении режима: сервер после
+                # работ мог стать и быстрее, и медленнее.
+                state["initial"] = new_initial(now, INITIAL_AFTER_WORKS)
+                log("выбор пути после плановых работ: все пути открываются и измеряются")
+            else:
+                # Без замеров скорости трафик возвращается на путь, который нёс его
+                # до работ, как после учения.
+                state["drill_from"] = str(state["works"])
+                state["drill_return"] = True
+                cfg.preferred = home_path(cfg, state)
         state["works_moved"] = False
     # Отметка появилась или названа для другого сервера (в том числе после
     # перезагрузки ENTRY, когда состояние начинается заново): трафик ждёт увода.
@@ -4815,6 +4864,18 @@ def tick(cfg: Config, now: int | None = None) -> dict:
     # Учение на путь, где начались плановые работы, прекращается.
     if works and int(state.get("drill_until") or 0):
         state["drill_until"] = 0
+    # Самый быстрый путь: путь, на который трафик должен вернуться после учения
+    # или работ, отказал. Возврата не будет, а пока он ожидается, пути не
+    # сравниваются: дальше действуют обычные правила режима.
+    if (
+        cfg.fastest
+        and state.get("drill_return")
+        and not int(state.get("drill_until") or 0)
+        and int(state["paths"][cfg.preferred]["fail"]) >= cfg.fail_threshold
+    ):
+        log(f"{cfg.label(cfg.preferred)} не отвечает: трафик на него не возвращается")
+        state["drill_return"] = False
+        cfg.preferred = home_path(cfg, state)
     if state["active"] == cfg.preferred:
         state["drill_return"] = False
     if not int(state.get("drill_until") or 0) and not state.get("drill_return"):
@@ -5155,8 +5216,11 @@ def status_screen(cfg: Config, state: dict, mode: str, now: int, ui: KalimeraUi)
         rows.append(("Выбор пути", "самый быстрый и устойчивый (exit-path prefer auto)", ""))
         if speed_enabled(cfg):
             rows.append(("По скорости", speed_rule_text(cfg).partition(": ")[2], ""))
+        after_works = initial_title(state.get("initial")) != initial_title(None)
         for line in initial_lines(cfg, state, now):
-            rows.append(("Начальный выбор", line.partition(": ")[2], ""))
+            rows.append(
+                ("Выбор после работ" if after_works else "Начальный выбор", line.partition(": ")[2], "")
+            )
         comparison = candidate_text(cfg, state, now)
         if comparison:
             rows.append(("Сравнение", comparison.partition(": ")[2], ""))
@@ -5681,9 +5745,16 @@ def command_prefer(cfg: Config, args: argparse.Namespace) -> int:
     return 0
 
 
-def leave_candidates(cfg: Config, name: str) -> list[str]:
-    """Куда трафик может уйти с пути name: сначала обычный путь, затем остальные по порядку."""
-    return [item for item in (cfg.preferred, *cfg.reserves) if item != name]
+def leave_candidates(cfg: Config, name: str, state: dict | None = None) -> list[str]:
+    """Куда трафик может уйти с пути name: сначала обычный путь, затем остальные по порядку.
+
+    В режиме самого быстрого пути обычного пути нет: по известному состоянию
+    первым идёт самый быстрый (см. fastest_order).
+    """
+    others = [item for item in (cfg.preferred, *cfg.reserves) if item != name]
+    if cfg.fastest and state is not None:
+        return fastest_order(cfg, state, others)
+    return others
 
 
 def open_candidate(cfg: Config, state: dict, name: str, hold: int = 60) -> tuple[dict, str]:
@@ -5693,7 +5764,7 @@ def open_candidate(cfg: Config, state: dict, name: str, hold: int = 60) -> tuple
     проверке. Они открываются и проверяются по порядку, пока один не ответит.
     Возвращает состояние и выбранный путь; если не ответил ни один - первый.
     """
-    candidates = leave_candidates(cfg, name)
+    candidates = leave_candidates(cfg, name, state)
     for other in candidates:
         if cfg.cold_standby:
             state = open_path(cfg, other, hold=hold)
@@ -5757,6 +5828,11 @@ def command_works(cfg: Config, args: argparse.Namespace) -> int:
             print(
                 f"Плановые работы закончены: {label}. Путь закреплён командой exit-path use: "
                 "трафик вернётся после exit-path auto."
+            )
+        elif isinstance(state.get("initial"), dict):
+            print(
+                f"Плановые работы закончены: {label}. Все пути открываются и мерятся заново: через "
+                "несколько минут трафик пойдёт по самому быстрому из устойчивых. Ход: exit-path status"
             )
         elif current != cfg.preferred:
             print(f"Плановые работы закончены: {label} снова служит резервом.")
