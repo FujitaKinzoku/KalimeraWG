@@ -157,13 +157,24 @@ class SpeedComparisonTests(SpeedCase):
         # Перед переходом - ещё одна пара замеров в конце сравнения.
         self.assertEqual(self.measured[-6:], [PRIMARY, THIRD, PRIMARY, THIRD, PRIMARY, THIRD])
 
-    def test_fast_enough_path_is_kept(self) -> None:
+    def test_faster_path_wins_at_any_speed(self) -> None:
+        # Владелец: трафик идёт по самому быстрому, хоть 200, хоть 300 Мбит/с.
+        self.mbit.update({PRIMARY: 120.0, THIRD: 125.0})
+        self.settle_initial()
+        self.assertEqual(self.state()["active"], PRIMARY)
+        self.mbit[THIRD] = 250.0
+        self.until(lambda state: state["active"] == THIRD, limit=400)
+        self.assertIn("третий EXIT загружает 250,0 Мбит/с, основной EXIT - 120,0 Мбит/с", self.state()["reason"])
+
+    def test_ceiling_setting_keeps_a_fast_enough_path(self) -> None:
+        self.cfg.speed["enough_mbit"] = 100.0
         self.mbit.update({PRIMARY: 120.0, THIRD: 125.0})
         self.settle_initial()
         self.mbit[THIRD] = 250.0
         state = self.steps(300)
-        self.assertEqual(state["active"], PRIMARY, "выше 100 Мбит/с разницу клиенты не заметят")
+        self.assertEqual(state["active"], PRIMARY, "быстрее потолка путь ради скорости не меняется")
         self.assertEqual(self.routes, [])
+        self.assertIn("пока действующий медленнее 100 Мбит/с", self.status())
 
     def test_quicker_answer_with_a_slow_download_does_not_win(self) -> None:
         self.settle_initial()
@@ -268,9 +279,9 @@ class StatusTests(SpeedCase):
         state = self.settle_initial()
         text = self.status()
         self.assertIn(
-            "  по скорости: переход, если другой путь на каждом замере загружал в 1,5 раза больше и на "
-            "15 Мбит/с больше, пока действующий медленнее 100 Мбит/с; действующий путь мерится раз в "
-            "30 мин, замер 2+10 МБ",
+            "  по скорости: переход, если другой путь на каждом замере загружал в 1,25 раза больше и на "
+            "15 Мбит/с больше; действующий путь мерится раз в 30 мин, замер 2+10 МБ; все пути мерятся "
+            "заново раз в 60 мин",
             text,
         )
         self.assertIn("  скорость: 140,0 Мбит/с, ", text)
