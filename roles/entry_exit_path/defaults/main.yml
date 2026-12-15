@@ -93,9 +93,10 @@ entry_exit_path_fastest_check_seconds: 120
 entry_exit_path_fastest_better_percent: 20
 entry_exit_path_fastest_better_ms: 20
 # Переход ради одной скорости - не раньше calm после прошлого перехода и не на
-# путь, с которого трафик ушёл меньше embargo назад. Не подошедший кандидат не
-# пробуется retry секунд (срок удваивается); без холодного резерва пути
-# сравниваются по очереди раз в review секунд.
+# путь, с которого трафик ушёл меньше embargo назад; через embargo после
+# вынужденного ухода (отказ или деградация) пути выбираются заново, если скорость
+# мерится. Не подошедший кандидат не пробуется retry секунд (срок удваивается);
+# без холодного резерва пути сравниваются по очереди раз в review секунд.
 entry_exit_path_fastest_calm_seconds: 600
 entry_exit_path_fastest_embargo_seconds: 1800
 entry_exit_path_fastest_retry_seconds: 1800
