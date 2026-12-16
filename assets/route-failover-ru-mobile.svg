@@ -1,6 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="390" height="716" viewBox="0 0 390 716" role="img" aria-labelledby="title desc">
-  <title id="title">Переключение путей</title>
-  <desc id="desc">Трафик идёт через основной EXIT, туннели резервного и третьего закрыты. Когда основной не отвечает на проверку, оба резерва открываются и проверяются одновременно. Через 30-40 секунд трафик переходит на резервный, третий снова закрывается. Когда основной 15 минут отвечает без сбоев, трафик возвращается. В режиме самого быстрого пути постоянного основного нет, а если не отвечает ни один EXIT, зарубежный трафик отклоняется на ENTRY.</desc>
+<svg xmlns="http://www.w3.org/2000/svg" width="390" height="605" viewBox="0 0 390 605" role="img" aria-labelledby="title desc">
+  <title id="title">EXIT перестал отвечать</title>
+  <desc id="desc">Три EXIT, трафик нёс основной. Время идёт слева направо. 1. Обычная работа: трафик через основной, резервы закрыты. 2. Основной молчит: оба резерва открыты и проверяются. 3. Трафик на резервном, третий снова закрыт. 4. Основной снова отвечает, за ним идёт наблюдение. 5. 15 минут без сбоев: трафик вернулся на основной.</desc>
   <style>
     text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans", Helvetica, Arial, sans-serif; }
     .l { fill: none; stroke-linecap: round; stroke-linejoin: round; }
@@ -51,6 +51,12 @@
     .h-plain { fill:#59636e; }
     .b-run { fill:#1a7f37; }
     .b-open { fill:#dafbe1; stroke:#1a7f37; stroke-width:1.5; }
+    .b-slow { fill:#fff8c5; stroke:#9a6700; stroke-width:1.5; }
+    .core-chip { fill:#ddf4ff; stroke:#0969da; stroke-width:1.5; }
+    .t-on { fill:#ffffff; font-size:12px; font-weight:600; }
+    .halo { paint-order:stroke; stroke:#f6f8fa; stroke-width:4px; }
+    .t-chip { fill:#1f2328; font-size:12.5px; }
+    .t-lane { fill:#1f2328; font-size:13px; font-weight:600; }
     .b-bad { fill:#ffebe9; stroke:#cf222e; stroke-width:1.5; stroke-dasharray:6 5; }
     .dot-ctl { fill:#bc4c00; stroke:#ffffff; stroke-width:1.5; }
     .tick { stroke:#afb8c1; stroke-width:1; stroke-dasharray:2 4; }
@@ -102,80 +108,81 @@
       .h-plain { fill:#9198a1; }
       .b-run { fill:#3fb950; }
       .b-open { fill:#12261e; stroke:#3fb950; }
+      .b-slow { fill:#272115; stroke:#d29922; }
+      .core-chip { fill:#121d2f; stroke:#4493f8; }
+      .t-on { fill:#0d1117; }
+      .halo { stroke:#151b23; }
+      .t-chip { fill:#e6edf3; }
+      .t-lane { fill:#f0f6fc; }
       .b-bad { fill:#2c1416; stroke:#f85149; }
       .dot-ctl { fill:#f0883e; stroke:#0d1117; }
       .tick { stroke:#484f58; }
     }
   </style>
   <defs><marker id="a-main" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="h-main"/></marker><marker id="a-tun" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="h-tun"/></marker><marker id="a-cold" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="h-cold"/></marker><marker id="a-res" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="h-res"/></marker><marker id="a-opt" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="h-opt"/></marker><marker id="a-ctl" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="h-ctl"/></marker><marker id="a-ctld" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="h-ctld"/></marker><marker id="a-plain" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="h-plain"/></marker></defs>
-  <rect x="0.5" y="0.5" width="389" height="715" rx="10" class="bg"/>
-  <text x="16" y="28" class="t-title">Переключение путей</text>
-  <text x="16" y="48" class="t-sub">Пример: три EXIT, основной перестал отвечать. Время</text>
-  <text x="16" y="65.82" class="t-sub">идёт слева направо.</text>
-  <rect x="10" y="87.64" width="370" height="226" rx="10" class="zone"/>
-  <circle cx="55" cy="109.64" r="9" class="num"/>
-  <text x="55" y="113.64" class="t-num" text-anchor="middle">1</text>
-  <circle cx="125" cy="109.64" r="9" class="num"/>
-  <text x="125" y="113.64" class="t-num" text-anchor="middle">2</text>
-  <circle cx="195" cy="109.64" r="9" class="num"/>
-  <text x="195" y="113.64" class="t-num" text-anchor="middle">3</text>
-  <circle cx="265" cy="109.64" r="9" class="num"/>
-  <text x="265" y="113.64" class="t-num" text-anchor="middle">4</text>
-  <circle cx="335" cy="109.64" r="9" class="num"/>
-  <text x="335" y="113.64" class="t-num" text-anchor="middle">5</text>
-  <path d="M90,97.64 L90,303.64" class="tick" fill="none"/>
-  <path d="M160,97.64 L160,303.64" class="tick" fill="none"/>
-  <path d="M230,97.64 L230,303.64" class="tick" fill="none"/>
-  <path d="M300,97.64 L300,303.64" class="tick" fill="none"/>
-  <text x="22" y="142.64" class="t-lab">EXIT основной</text>
-  <text x="22" y="202.64" class="t-lab">EXIT резервный</text>
-  <text x="22" y="262.64" class="t-lab">EXIT третий</text>
-  <rect x="22" y="149.64" width="66" height="22" rx="5" class="b-run"/>
-  <rect x="92" y="149.64" width="136" height="22" rx="5" class="b-bad"/>
-  <rect x="232" y="149.64" width="66" height="22" rx="5" class="b-open"/>
-  <rect x="302" y="149.64" width="66" height="22" rx="5" class="b-run"/>
-  <path d="M24,220.64 L86,220.64" class="l l-idle" stroke-width="2.2"/>
-  <rect x="92" y="209.64" width="66" height="22" rx="5" class="b-open"/>
-  <rect x="162" y="209.64" width="136" height="22" rx="5" class="b-run"/>
-  <path d="M304,220.64 L366,220.64" class="l l-idle" stroke-width="2.2"/>
-  <path d="M24,280.64 L86,280.64" class="l l-idle" stroke-width="2.2"/>
-  <rect x="92" y="269.64" width="66" height="22" rx="5" class="b-open"/>
-  <path d="M164,280.64 L366,280.64" class="l l-idle" stroke-width="2.2"/>
-  <path d="M160,171.64 L160,209.64" class="l l-main" stroke-width="2.6" marker-end="url(#a-main)"/>
-  <path d="M300,209.64 L300,171.64" class="l l-main" stroke-width="2.6" marker-end="url(#a-main)"/>
-  <circle cx="26" cy="331.64" r="9" class="num"/>
-  <text x="26" y="335.64" class="t-num" text-anchor="middle">1</text>
-  <text x="44" y="335.64" class="t-det">Обычная работа: трафик через основной, резервы</text>
-  <text x="44" y="352.14" class="t-det">закрыты.</text>
-  <circle cx="26" cy="369.64" r="9" class="num"/>
-  <text x="26" y="373.64" class="t-num" text-anchor="middle">2</text>
-  <text x="44" y="373.64" class="t-det">Основной не отвечает: оба резерва открыты и</text>
-  <text x="44" y="390.14" class="t-det">проверяются.</text>
-  <circle cx="26" cy="407.64" r="9" class="num"/>
-  <text x="26" y="411.64" class="t-num" text-anchor="middle">3</text>
-  <text x="44" y="411.64" class="t-det">Через 30-40 с трафик на резервном, третий снова</text>
-  <text x="44" y="428.14" class="t-det">закрыт.</text>
-  <circle cx="26" cy="445.64" r="9" class="num"/>
-  <text x="26" y="449.64" class="t-num" text-anchor="middle">4</text>
-  <text x="44" y="449.64" class="t-det">Основной снова отвечает, за ним идёт наблюдение.</text>
-  <circle cx="26" cy="467.14" r="9" class="num"/>
-  <text x="26" y="471.14" class="t-num" text-anchor="middle">5</text>
-  <text x="44" y="471.14" class="t-det">15 минут без сбоев: трафик возвращён на основной.</text>
-  <rect x="16" y="493.64" width="22" height="13" rx="3" class="b-run"/>
-  <text x="46" y="504.64" class="t-det">несёт трафик</text>
-  <rect x="142.75" y="493.64" width="22" height="13" rx="3" class="b-open"/>
-  <text x="172.75" y="504.64" class="t-det">туннель открыт, проверяется</text>
-  <rect x="16" y="513.64" width="22" height="13" rx="3" class="b-bad"/>
-  <text x="46" y="524.64" class="t-det">не отвечает</text>
-  <path d="M16,540.64 L38,540.64" class="l l-idle" stroke-width="2.2"/>
-  <text x="46" y="544.64" class="t-det">туннель закрыт (холодный резерв)</text>
-  <path d="M16,560.64 L38,560.64" class="l l-main" stroke-width="2.2"/>
-  <text x="46" y="564.64" class="t-det">переход трафика</text>
-  <text x="16" y="590.64" class="t-det">В режиме самого быстрого пути постоянного основного</text>
-  <text x="16" y="607.14" class="t-det">нет. Переключатель измеряет задержку, потери и</text>
-  <text x="16" y="623.64" class="t-det">скорость всех путей и держит трафик на лучшем из</text>
-  <text x="16" y="640.14" class="t-det">устойчивых; ради одной скорости он переходит, только</text>
-  <text x="16" y="656.64" class="t-det">когда другой путь выиграл два круга замеров.</text>
-  <text x="16" y="679.14" class="t-det">Если не отвечает ни один EXIT, зарубежный трафик</text>
-  <text x="16" y="695.64" class="t-det">отклоняется на ENTRY и с его адреса не выходит.</text>
+  <rect x="0.5" y="0.5" width="389" height="604" rx="10" class="bg"/>
+  <text x="16" y="28" class="t-title">EXIT перестал отвечать</text>
+  <text x="16" y="49.08" class="t-sub">Три EXIT, трафик нёс основной. Время идёт слева</text>
+  <text x="16" y="66.9" class="t-sub">направо.</text>
+  <rect x="10" y="86.72" width="370" height="204" rx="10" class="zone"/>
+  <circle cx="55" cy="106.72" r="9" class="num"/>
+  <text x="55" y="110.72" class="t-num" text-anchor="middle">1</text>
+  <circle cx="125" cy="106.72" r="9" class="num"/>
+  <text x="125" y="110.72" class="t-num" text-anchor="middle">2</text>
+  <circle cx="195" cy="106.72" r="9" class="num"/>
+  <text x="195" y="110.72" class="t-num" text-anchor="middle">3</text>
+  <circle cx="265" cy="106.72" r="9" class="num"/>
+  <text x="265" y="110.72" class="t-num" text-anchor="middle">4</text>
+  <circle cx="335" cy="106.72" r="9" class="num"/>
+  <text x="335" y="110.72" class="t-num" text-anchor="middle">5</text>
+  <path d="M90,96.72 L90,282.72" class="tick" fill="none"/>
+  <path d="M160,96.72 L160,282.72" class="tick" fill="none"/>
+  <path d="M230,96.72 L230,282.72" class="tick" fill="none"/>
+  <path d="M300,96.72 L300,282.72" class="tick" fill="none"/>
+  <rect x="22" y="146.72" width="66" height="22" rx="5" class="b-run"/>
+  <rect x="92" y="146.72" width="136" height="22" rx="5" class="b-bad"/>
+  <rect x="232" y="146.72" width="66" height="22" rx="5" class="b-open"/>
+  <rect x="302" y="146.72" width="66" height="22" rx="5" class="b-run"/>
+  <path d="M24,211.72 L86,211.72" class="l l-idle" stroke-width="2.2"/>
+  <rect x="92" y="200.72" width="66" height="22" rx="5" class="b-open"/>
+  <rect x="162" y="200.72" width="136" height="22" rx="5" class="b-run"/>
+  <path d="M304,211.72 L366,211.72" class="l l-idle" stroke-width="2.2"/>
+  <path d="M24,265.72 L86,265.72" class="l l-idle" stroke-width="2.2"/>
+  <rect x="92" y="254.72" width="66" height="22" rx="5" class="b-open"/>
+  <path d="M164,265.72 L366,265.72" class="l l-idle" stroke-width="2.2"/>
+  <path d="M160,168.72 L160,200.72" class="l l-main" stroke-width="2.6" marker-end="url(#a-main)"/>
+  <path d="M300,200.72 L300,168.72" class="l l-main" stroke-width="2.6" marker-end="url(#a-main)"/>
+  <text x="22" y="140.72" class="t-lab halo">EXIT основной</text>
+  <text x="22" y="194.72" class="t-lab halo">EXIT резервный</text>
+  <text x="22" y="248.72" class="t-lab halo">EXIT третий</text>
+  <circle cx="26" cy="310.72" r="9" class="num"/>
+  <text x="26" y="314.72" class="t-num" text-anchor="middle">1</text>
+  <text x="44" y="314.72" class="t-det">Обычная работа: трафик через основной, резервы</text>
+  <text x="44" y="331.22" class="t-det">закрыты.</text>
+  <circle cx="26" cy="348.72" r="9" class="num"/>
+  <text x="26" y="352.72" class="t-num" text-anchor="middle">2</text>
+  <text x="44" y="352.72" class="t-det">Основной молчит: оба резерва открыты и</text>
+  <text x="44" y="369.22" class="t-det">проверяются.</text>
+  <circle cx="26" cy="386.72" r="9" class="num"/>
+  <text x="26" y="390.72" class="t-num" text-anchor="middle">3</text>
+  <text x="44" y="390.72" class="t-det">30-40 с. Трафик на резервном, третий снова закрыт.</text>
+  <circle cx="26" cy="408.22" r="9" class="num"/>
+  <text x="26" y="412.22" class="t-num" text-anchor="middle">4</text>
+  <text x="44" y="412.22" class="t-det">Основной снова отвечает, за ним идёт наблюдение.</text>
+  <circle cx="26" cy="429.72" r="9" class="num"/>
+  <text x="26" y="433.72" class="t-num" text-anchor="middle">5</text>
+  <text x="44" y="433.72" class="t-det">15 минут без сбоев: трафик вернулся на основной.</text>
+  <rect x="16" y="456.22" width="22" height="13" rx="3" class="b-run"/>
+  <text x="46" y="467.22" class="t-det">несёт трафик</text>
+  <rect x="142.75" y="456.22" width="22" height="13" rx="3" class="b-open"/>
+  <text x="172.75" y="467.22" class="t-det">открыт, проверяется</text>
+  <rect x="16" y="476.22" width="22" height="13" rx="3" class="b-bad"/>
+  <text x="46" y="487.22" class="t-det">не отвечает</text>
+  <path d="M16,503.22 L38,503.22" class="l l-idle" stroke-width="2.2"/>
+  <text x="46" y="507.22" class="t-det">туннель закрыт (холодный резерв)</text>
+  <path d="M16,523.22 L38,523.22" class="l l-main" stroke-width="2.2"/>
+  <text x="46" y="527.22" class="t-det">переход трафика</text>
+  <text x="16" y="552.22" class="t-det">В режиме самого быстрого пути постоянного основного</text>
+  <text x="16" y="568.72" class="t-det">нет: трафик уходит на самый быстрый из отвечающих и</text>
+  <text x="16" y="585.22" class="t-det">остаётся там, пока другой путь не окажется лучше.</text>
 </svg>

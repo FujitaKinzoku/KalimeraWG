@@ -1,6 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="760" height="462" viewBox="0 0 760 462" role="img" aria-labelledby="title desc">
-  <title id="title">Route failover</title>
-  <desc id="desc">Traffic runs through the primary EXIT while the standby and third tunnels are closed. When the primary fails a check, both standbys are opened and checked at once. After 30-40 seconds traffic moves to the standby and the third closes again. Once the primary has answered for 15 minutes without failures, traffic returns. In fastest-path mode there is no fixed primary, and if no EXIT responds, foreign traffic is rejected at ENTRY.</desc>
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="437" viewBox="0 0 760 437" role="img" aria-labelledby="title desc">
+  <title id="title">An EXIT stopped responding</title>
+  <desc id="desc">Three EXIT servers, the primary carried traffic. Time runs left to right. 1. Normal operation: traffic through the primary, standbys closed. 2. The primary is silent: both standbys are opened and checked. 3. Traffic is on the standby; the third closes again. 4. The primary answers again and is being watched. 5. 15 minutes without failures: traffic is back on the primary.</desc>
   <style>
     text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans", Helvetica, Arial, sans-serif; }
     .l { fill: none; stroke-linecap: round; stroke-linejoin: round; }
@@ -51,6 +51,12 @@
     .h-plain { fill:#59636e; }
     .b-run { fill:#1a7f37; }
     .b-open { fill:#dafbe1; stroke:#1a7f37; stroke-width:1.5; }
+    .b-slow { fill:#fff8c5; stroke:#9a6700; stroke-width:1.5; }
+    .core-chip { fill:#ddf4ff; stroke:#0969da; stroke-width:1.5; }
+    .t-on { fill:#ffffff; font-size:12px; font-weight:600; }
+    .halo { paint-order:stroke; stroke:#f6f8fa; stroke-width:4px; }
+    .t-chip { fill:#1f2328; font-size:12.5px; }
+    .t-lane { fill:#1f2328; font-size:13px; font-weight:600; }
     .b-bad { fill:#ffebe9; stroke:#cf222e; stroke-width:1.5; stroke-dasharray:6 5; }
     .dot-ctl { fill:#bc4c00; stroke:#ffffff; stroke-width:1.5; }
     .tick { stroke:#afb8c1; stroke-width:1; stroke-dasharray:2 4; }
@@ -102,67 +108,75 @@
       .h-plain { fill:#9198a1; }
       .b-run { fill:#3fb950; }
       .b-open { fill:#12261e; stroke:#3fb950; }
+      .b-slow { fill:#272115; stroke:#d29922; }
+      .core-chip { fill:#121d2f; stroke:#4493f8; }
+      .t-on { fill:#0d1117; }
+      .halo { stroke:#151b23; }
+      .t-chip { fill:#e6edf3; }
+      .t-lane { fill:#f0f6fc; }
       .b-bad { fill:#2c1416; stroke:#f85149; }
       .dot-ctl { fill:#f0883e; stroke:#0d1117; }
       .tick { stroke:#484f58; }
     }
   </style>
   <defs><marker id="a-main" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="h-main"/></marker><marker id="a-tun" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="h-tun"/></marker><marker id="a-cold" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="h-cold"/></marker><marker id="a-res" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="h-res"/></marker><marker id="a-opt" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="h-opt"/></marker><marker id="a-ctl" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="h-ctl"/></marker><marker id="a-ctld" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="h-ctld"/></marker><marker id="a-plain" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="h-plain"/></marker></defs>
-  <rect x="0.5" y="0.5" width="759" height="461" rx="10" class="bg"/>
-  <text x="20" y="30" class="t-title">Route failover</text>
-  <text x="20" y="50" class="t-sub">Example: three EXIT servers, the primary stops responding. Time runs left to right.</text>
-  <rect x="14" y="72" width="732" height="258.5" rx="10" class="zone"/>
-  <path d="M290,80 L290,320.5" class="tick" fill="none"/>
-  <path d="M404,80 L404,320.5" class="tick" fill="none"/>
-  <path d="M520,80 L520,320.5" class="tick" fill="none"/>
-  <path d="M640,80 L640,320.5" class="tick" fill="none"/>
-  <text x="26" y="109" class="t-name">EXIT primary</text>
-  <text x="26" y="161" class="t-name">EXIT standby</text>
-  <text x="26" y="213" class="t-name">EXIT third</text>
-  <rect x="172" y="92" width="116" height="26" rx="5" class="b-run"/>
-  <rect x="292" y="92" width="226" height="26" rx="5" class="b-bad"/>
-  <rect x="522" y="92" width="116" height="26" rx="5" class="b-open"/>
-  <rect x="642" y="92" width="100" height="26" rx="5" class="b-run"/>
-  <path d="M174,157 L286,157" class="l l-idle" stroke-width="2.2"/>
-  <rect x="292" y="144" width="110" height="26" rx="5" class="b-open"/>
-  <rect x="406" y="144" width="232" height="26" rx="5" class="b-run"/>
-  <path d="M644,157 L740,157" class="l l-idle" stroke-width="2.2"/>
-  <path d="M174,209 L286,209" class="l l-idle" stroke-width="2.2"/>
-  <rect x="292" y="196" width="110" height="26" rx="5" class="b-open"/>
-  <path d="M408,209 L740,209" class="l l-idle" stroke-width="2.2"/>
-  <path d="M404,118 L404,144" class="l l-main" stroke-width="2.6" marker-end="url(#a-main)"/>
-  <path d="M640,144 L640,118" class="l l-main" stroke-width="2.6" marker-end="url(#a-main)"/>
-  <text x="230" y="252" class="t-det" text-anchor="middle">Normal operation:</text>
-  <text x="230" y="268.5" class="t-det" text-anchor="middle">traffic through the</text>
-  <text x="230" y="285" class="t-det" text-anchor="middle">primary, standbys</text>
-  <text x="230" y="301.5" class="t-det" text-anchor="middle">closed.</text>
-  <text x="347" y="252" class="t-det" text-anchor="middle">The primary is</text>
-  <text x="347" y="268.5" class="t-det" text-anchor="middle">silent: both</text>
-  <text x="347" y="285" class="t-det" text-anchor="middle">standbys are</text>
-  <text x="347" y="301.5" class="t-det" text-anchor="middle">opened and</text>
-  <text x="347" y="318" class="t-det" text-anchor="middle">checked.</text>
-  <text x="462" y="252" class="t-det" text-anchor="middle">After 30-40 s</text>
-  <text x="462" y="268.5" class="t-det" text-anchor="middle">traffic is on the</text>
-  <text x="462" y="285" class="t-det" text-anchor="middle">standby; the third</text>
-  <text x="462" y="301.5" class="t-det" text-anchor="middle">closes again.</text>
-  <text x="580" y="252" class="t-det" text-anchor="middle">The primary</text>
-  <text x="580" y="268.5" class="t-det" text-anchor="middle">answers again and</text>
-  <text x="580" y="285" class="t-det" text-anchor="middle">is being watched.</text>
-  <text x="692" y="252" class="t-det" text-anchor="middle">15 minutes</text>
-  <text x="692" y="268.5" class="t-det" text-anchor="middle">without failures:</text>
-  <text x="692" y="285" class="t-det" text-anchor="middle">traffic returns</text>
-  <text x="692" y="301.5" class="t-det" text-anchor="middle">to the primary.</text>
-  <rect x="20" y="343.5" width="22" height="13" rx="3" class="b-run"/>
-  <text x="50" y="354.5" class="t-det">carries traffic</text>
-  <rect x="146.5" y="343.5" width="22" height="13" rx="3" class="b-open"/>
-  <text x="176.5" y="354.5" class="t-det">tunnel open, being checked</text>
-  <rect x="350.25" y="343.5" width="22" height="13" rx="3" class="b-bad"/>
-  <text x="380.25" y="354.5" class="t-det">not responding</text>
-  <path d="M482.875,350.5 L504.875,350.5" class="l l-idle" stroke-width="2.2"/>
-  <text x="512.875" y="354.5" class="t-det">tunnel closed (cold standby)</text>
-  <path d="M20,370.5 L42,370.5" class="l l-main" stroke-width="2.2"/>
-  <text x="50" y="374.5" class="t-det">traffic moves</text>
-  <text x="20" y="402.5" class="t-det">In fastest-path mode there is no fixed primary. The selector measures delay, loss and speed of every path and keeps traffic</text>
-  <text x="20" y="419" class="t-det">on the best stable one; for speed alone it moves only after another path has won two measurement rounds.</text>
-  <text x="20" y="441.5" class="t-det">If no EXIT responds, foreign traffic is rejected at ENTRY and never leaves from its address.</text>
+  <rect x="0.5" y="0.5" width="759" height="436" rx="10" class="bg"/>
+  <text x="20" y="30" class="t-title">An EXIT stopped responding</text>
+  <text x="20" y="50" class="t-sub">Three EXIT servers, the primary carried traffic. Time runs left to right.</text>
+  <rect x="14" y="68" width="732" height="264.5" rx="10" class="zone"/>
+  <path d="M286.4,94 L286.4,324.5" class="tick" fill="none"/>
+  <text x="286.4" y="88" class="t-lab" text-anchor="middle">failure</text>
+  <path d="M400.8,94 L400.8,324.5" class="tick" fill="none"/>
+  <text x="400.8" y="88" class="t-lab" text-anchor="middle">30-40 s</text>
+  <path d="M515.2,94 L515.2,324.5" class="tick" fill="none"/>
+  <path d="M629.6,94 L629.6,324.5" class="tick" fill="none"/>
+  <text x="629.6" y="88" class="t-lab" text-anchor="middle">15 min</text>
+  <text x="26" y="119" class="t-lane">EXIT primary</text>
+  <text x="26" y="169" class="t-lane">EXIT standby</text>
+  <text x="26" y="219" class="t-lane">EXIT third</text>
+  <rect x="174" y="102" width="110.4" height="26" rx="5" class="b-run"/>
+  <rect x="288.4" y="102" width="224.8" height="26" rx="5" class="b-bad"/>
+  <rect x="517.2" y="102" width="110.4" height="26" rx="5" class="b-open"/>
+  <rect x="631.6" y="102" width="110.4" height="26" rx="5" class="b-run"/>
+  <path d="M176,165 L282.4,165" class="l l-idle" stroke-width="2.2"/>
+  <rect x="288.4" y="152" width="110.4" height="26" rx="5" class="b-open"/>
+  <rect x="402.8" y="152" width="224.8" height="26" rx="5" class="b-run"/>
+  <path d="M633.6,165 L740,165" class="l l-idle" stroke-width="2.2"/>
+  <path d="M176,215 L282.4,215" class="l l-idle" stroke-width="2.2"/>
+  <rect x="288.4" y="202" width="110.4" height="26" rx="5" class="b-open"/>
+  <path d="M404.8,215 L740,215" class="l l-idle" stroke-width="2.2"/>
+  <path d="M400.8,128 L400.8,152" class="l l-main" stroke-width="2.6" marker-end="url(#a-main)"/>
+  <path d="M629.6,152 L629.6,128" class="l l-main" stroke-width="2.6" marker-end="url(#a-main)"/>
+  <text x="229.2" y="250" class="t-det" text-anchor="middle">Normal operation:</text>
+  <text x="229.2" y="266.5" class="t-det" text-anchor="middle">traffic through</text>
+  <text x="229.2" y="283" class="t-det" text-anchor="middle">the primary,</text>
+  <text x="229.2" y="299.5" class="t-det" text-anchor="middle">standbys closed.</text>
+  <text x="343.6" y="250" class="t-det" text-anchor="middle">The primary is</text>
+  <text x="343.6" y="266.5" class="t-det" text-anchor="middle">silent: both</text>
+  <text x="343.6" y="283" class="t-det" text-anchor="middle">standbys are</text>
+  <text x="343.6" y="299.5" class="t-det" text-anchor="middle">opened and</text>
+  <text x="343.6" y="316" class="t-det" text-anchor="middle">checked.</text>
+  <text x="458" y="250" class="t-det" text-anchor="middle">Traffic is on the</text>
+  <text x="458" y="266.5" class="t-det" text-anchor="middle">standby; the third</text>
+  <text x="458" y="283" class="t-det" text-anchor="middle">closes again.</text>
+  <text x="572.4" y="250" class="t-det" text-anchor="middle">The primary</text>
+  <text x="572.4" y="266.5" class="t-det" text-anchor="middle">answers again</text>
+  <text x="572.4" y="283" class="t-det" text-anchor="middle">and is being</text>
+  <text x="572.4" y="299.5" class="t-det" text-anchor="middle">watched.</text>
+  <text x="686.8" y="250" class="t-det" text-anchor="middle">15 minutes</text>
+  <text x="686.8" y="266.5" class="t-det" text-anchor="middle">without failures:</text>
+  <text x="686.8" y="283" class="t-det" text-anchor="middle">traffic is back on</text>
+  <text x="686.8" y="299.5" class="t-det" text-anchor="middle">the primary.</text>
+  <rect x="20" y="345.5" width="22" height="13" rx="3" class="b-run"/>
+  <text x="50" y="356.5" class="t-det">carries traffic</text>
+  <rect x="146.5" y="345.5" width="22" height="13" rx="3" class="b-open"/>
+  <text x="176.5" y="356.5" class="t-det">open, being checked</text>
+  <rect x="311.375" y="345.5" width="22" height="13" rx="3" class="b-bad"/>
+  <text x="341.375" y="356.5" class="t-det">not responding</text>
+  <path d="M444,352.5 L466,352.5" class="l l-idle" stroke-width="2.2"/>
+  <text x="474" y="356.5" class="t-det">tunnel closed (cold standby)</text>
+  <path d="M20,372.5 L42,372.5" class="l l-main" stroke-width="2.2"/>
+  <text x="50" y="376.5" class="t-det">traffic moves</text>
+  <text x="20" y="400.5" class="t-det">In fastest-path mode there is no fixed primary: traffic moves to the fastest path that answers and stays there until another</text>
+  <text x="20" y="417" class="t-det">one proves better.</text>
 </svg>

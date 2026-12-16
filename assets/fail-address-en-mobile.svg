@@ -1,103 +1,185 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="390" height="320" viewBox="0 0 390 320" role="img" aria-labelledby="title desc">
-  <title id="title">The EXIT address is blocked</title>
-  <desc id="desc">The address of the primary EXIT is blocked: in 30-40 seconds traffic goes through the standby EXIT and in about 5 minutes ENTRY names the cause. The primary EXIT is replaced by a new server with one command, and after 15 minutes of steady answers traffic returns to it.</desc>
+<svg xmlns="http://www.w3.org/2000/svg" width="390" height="564" viewBox="0 0 390 564" role="img" aria-labelledby="title desc">
+  <title id="title">An EXIT address is blocked</title>
+  <desc id="desc">ENTRY tells a blocked address from a blocked tunnel and from a server failure. 1. Traffic runs through the primary EXIT. 2. The address is closed to connections from Russia. 3. Traffic is already on the standby; the cause is being found. 4. Silent from Russia, answering from abroad: the address is blocked. 5. The server is replaced with one command; traffic is back.</desc>
   <style>
     text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans", Helvetica, Arial, sans-serif; }
-    .bg { fill: #ffffff; stroke: #d0d7de; }
-    .tile { fill: #f6f8fa; stroke: #d8dee4; }
-    .title { fill: #1f2328; font-size: 22px; font-weight: 600; }
-    .titlem { fill: #1f2328; font-size: 19px; font-weight: 600; }
-    .sub { fill: #59636e; font-size: 14px; }
-    .name { fill: #1f2328; font-size: 14px; font-weight: 600; }
-    .cap { fill: #1f2328; font-size: 14px; font-weight: 600; }
-    .capm { fill: #1f2328; font-size: 12px; font-weight: 600; }
-    .det { fill: #59636e; font-size: 12.5px; }
-    .detm { fill: #59636e; font-size: 11.5px; }
-    .big { fill: #7b2cbf; font-size: 24px; font-weight: 700; }
-    .bigm { fill: #7b2cbf; font-size: 19px; font-weight: 700; }
-    .pre { fill: #59636e; font-size: 11.5px; letter-spacing: 0.6px; }
-    .on { fill: #ffffff; font-size: 13px; font-weight: 600; }
-    .ok { fill: #1a7f37; }
-    .okl { fill: #dafbe1; stroke: #1a7f37; stroke-width: 1.5; }
-    .okt { fill: #1a7f37; font-size: 13px; font-weight: 600; }
-    .bad { fill: #ffebe9; stroke: #cf222e; stroke-width: 1.5; stroke-dasharray: 5 4; }
-    .badt { fill: #cf222e; font-size: 13px; font-weight: 600; }
-    .cold { fill: none; stroke: #8c959f; stroke-width: 1.5; stroke-dasharray: 6 5; }
-    .coldt { fill: #59636e; font-size: 13px; }
-    .jump { fill: none; stroke: #0969da; stroke-width: 2.4; stroke-linecap: round; }
-    .jh { fill: #0969da; }
-    .tick { stroke: #8c959f; stroke-width: 1.2; }
-    .flow { fill: none; stroke: #8c959f; stroke-width: 2; stroke-linecap: round; }
-    .fh { fill: #8c959f; }
-    .num { fill: #7b2cbf; }
-    .numt { fill: #ffffff; font-size: 13px; font-weight: 700; }
-    .ico { fill: none; stroke: #7b2cbf; stroke-width: 2.4; stroke-linecap: round; stroke-linejoin: round; }
-    .icf { fill: #7b2cbf; }
-    .icw { fill: none; stroke: #e8590c; stroke-width: 2.4; stroke-linecap: round; stroke-linejoin: round; }
-    .icwf { fill: #e8590c; }
+    .l { fill: none; stroke-linecap: round; stroke-linejoin: round; }
+    .bg { fill:#ffffff; stroke:#d0d7de; }
+    .zone { fill:#f6f8fa; stroke:#d8dee4; }
+    .node { fill:#ffffff; stroke:#afb8c1; stroke-width:1.5; }
+    .core { fill:#ddf4ff; stroke:#0969da; stroke-width:2; }
+    .exit { fill:#dafbe1; stroke:#1a7f37; stroke-width:2; }
+    .cold { fill:#ffffff; stroke:#1a7f37; stroke-width:2; stroke-dasharray:7 5; }
+    .res { fill:#fff8c5; stroke:#9a6700; stroke-width:1.5; }
+    .opt { fill:#fbefff; stroke:#8250df; stroke-width:1.5; stroke-dasharray:5 4; }
+    .ctl { fill:#fff1e5; stroke:#bc4c00; stroke-width:1.5; }
+    .bad { fill:#ffebe9; stroke:#cf222e; stroke-width:1.5; }
+    .head { fill:#eaeef2; stroke:#d0d7de; }
+    .t-title { fill:#1f2328; font-size:19px; font-weight:600; }
+    .t-sub { fill:#59636e; font-size:13.5px; }
+    .t-zone { fill:#59636e; font-size:11.5px; font-weight:600; letter-spacing:1px; }
+    .t-name { fill:#1f2328; font-size:15px; font-weight:600; }
+    .t-det { fill:#59636e; font-size:12.5px; }
+    .t-txt { fill:#1f2328; font-size:12.5px; }
+    .t-lab { fill:#59636e; font-size:12px; font-weight:600; }
+    .t-cmd { fill:#1f2328; font-size:12.5px; font-weight:600; font-family:ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    .t-num { fill:#ffffff; font-size:11.5px; font-weight:700; }
+    .num { fill:#59636e; }
+    .t-main { fill:#0969da; font-size:12px; font-weight:600; }
+    .t-tun { fill:#1a7f37; font-size:12px; font-weight:600; }
+    .t-res { fill:#9a6700; font-size:12px; font-weight:600; }
+    .t-opt { fill:#8250df; font-size:12px; font-weight:600; }
+    .t-ctl { fill:#bc4c00; font-size:12px; font-weight:600; }
+    .t-bad { fill:#cf222e; font-size:12px; font-weight:600; }
+    .l-main { stroke:#0969da; }
+    .l-tun { stroke:#1a7f37; }
+    .l-cold { stroke:#1a7f37; stroke-dasharray:7 5; }
+    .l-res { stroke:#9a6700; stroke-dasharray:2 6; }
+    .l-opt { stroke:#8250df; stroke-dasharray:5 5; }
+    .l-ctl { stroke:#bc4c00; }
+    .l-ctld { stroke:#bc4c00; stroke-dasharray:4 4; }
+    .l-plain { stroke:#59636e; }
+    .l-bad { stroke:#cf222e; stroke-dasharray:6 5; }
+    .l-idle { stroke:#afb8c1; stroke-dasharray:3 6; }
+    .h-main { fill:#0969da; }
+    .h-tun { fill:#1a7f37; }
+    .h-cold { fill:#1a7f37; }
+    .h-res { fill:#9a6700; }
+    .h-opt { fill:#8250df; }
+    .h-ctl { fill:#bc4c00; }
+    .h-ctld { fill:#bc4c00; }
+    .h-plain { fill:#59636e; }
+    .b-run { fill:#1a7f37; }
+    .b-open { fill:#dafbe1; stroke:#1a7f37; stroke-width:1.5; }
+    .b-slow { fill:#fff8c5; stroke:#9a6700; stroke-width:1.5; }
+    .core-chip { fill:#ddf4ff; stroke:#0969da; stroke-width:1.5; }
+    .t-on { fill:#ffffff; font-size:12px; font-weight:600; }
+    .halo { paint-order:stroke; stroke:#f6f8fa; stroke-width:4px; }
+    .t-chip { fill:#1f2328; font-size:12.5px; }
+    .t-lane { fill:#1f2328; font-size:13px; font-weight:600; }
+    .b-bad { fill:#ffebe9; stroke:#cf222e; stroke-width:1.5; stroke-dasharray:6 5; }
+    .dot-ctl { fill:#bc4c00; stroke:#ffffff; stroke-width:1.5; }
+    .tick { stroke:#afb8c1; stroke-width:1; stroke-dasharray:2 4; }
     @media (prefers-color-scheme: dark) {
-      .bg { fill: #0d1117; stroke: #30363d; }
-      .tile { fill: #151b23; stroke: #30363d; }
-      .title, .titlem, .name, .cap, .capm { fill: #f0f6fc; }
-      .sub, .det, .detm, .coldt, .pre { fill: #9198a1; }
-      .big, .bigm { fill: #c297f0; }
-      .ok { fill: #238636; }
-      .okl { fill: #12261e; stroke: #3fb950; }
-      .okt { fill: #3fb950; }
-      .bad { fill: #2a1416; stroke: #f85149; }
-      .badt { fill: #f85149; }
-      .cold { stroke: #656c76; }
-      .jump { stroke: #4493f8; }
-      .jh { fill: #4493f8; }
-      .tick, .flow { stroke: #656c76; }
-      .fh { fill: #656c76; }
-      .num { fill: #8a3fd1; }
-      .ico { stroke: #b77bea; }
-      .icf { fill: #b77bea; }
-      .icw { stroke: #fcaf45; }
-      .icwf { fill: #fcaf45; }
-    }
-
-    .wrn { fill: #fff8c5; stroke: #9a6700; stroke-width: 1.5; }
-    .wrnt { fill: #7d4e00; font-size: 13px; font-weight: 600; }
-    .halo { paint-order: stroke; stroke: #ffffff; stroke-width: 5px; stroke-linejoin: round; }
-    .mono { font-family: ui-monospace, SFMono-Regular, Consolas, "Liberation Mono", Menlo, monospace; }
-    @media (prefers-color-scheme: dark) {
-      .wrn { fill: #2b2209; stroke: #d29922; }
-      .wrnt { fill: #e3b341; }
-      .halo { stroke: #0d1117; }
+      .bg { fill:#0d1117; stroke:#30363d; }
+      .zone { fill:#151b23; stroke:#30363d; }
+      .node { fill:#161b22; stroke:#3d444d; }
+      .core { fill:#121d2f; stroke:#4493f8; }
+      .exit { fill:#12261e; stroke:#3fb950; }
+      .cold { fill:#0d1117; stroke:#3fb950; }
+      .res { fill:#272115; stroke:#d29922; }
+      .opt { fill:#1f1630; stroke:#a371f7; }
+      .ctl { fill:#2a1a0c; stroke:#f0883e; }
+      .bad { fill:#2c1416; stroke:#f85149; }
+      .head { fill:#1c2128; stroke:#30363d; }
+      .t-title { fill:#f0f6fc; }
+      .t-sub { fill:#9198a1; }
+      .t-zone { fill:#9198a1; }
+      .t-name { fill:#f0f6fc; }
+      .t-det { fill:#9198a1; }
+      .t-txt { fill:#e6edf3; }
+      .t-lab { fill:#9198a1; }
+      .t-cmd { fill:#f0f6fc; }
+      .t-num { fill:#0d1117; }
+      .num { fill:#9198a1; }
+      .t-main { fill:#4493f8; }
+      .t-tun { fill:#3fb950; }
+      .t-res { fill:#d29922; }
+      .t-opt { fill:#a371f7; }
+      .t-ctl { fill:#f0883e; }
+      .t-bad { fill:#f85149; }
+      .l-main { stroke:#4493f8; }
+      .l-tun { stroke:#3fb950; }
+      .l-cold { stroke:#3fb950; }
+      .l-res { stroke:#d29922; }
+      .l-opt { stroke:#a371f7; }
+      .l-ctl { stroke:#f0883e; }
+      .l-ctld { stroke:#f0883e; }
+      .l-plain { stroke:#9198a1; }
+      .l-bad { stroke:#f85149; }
+      .l-idle { stroke:#484f58; }
+      .h-main { fill:#4493f8; }
+      .h-tun { fill:#3fb950; }
+      .h-cold { fill:#3fb950; }
+      .h-res { fill:#d29922; }
+      .h-opt { fill:#a371f7; }
+      .h-ctl { fill:#f0883e; }
+      .h-ctld { fill:#f0883e; }
+      .h-plain { fill:#9198a1; }
+      .b-run { fill:#3fb950; }
+      .b-open { fill:#12261e; stroke:#3fb950; }
+      .b-slow { fill:#272115; stroke:#d29922; }
+      .core-chip { fill:#121d2f; stroke:#4493f8; }
+      .t-on { fill:#0d1117; }
+      .halo { stroke:#151b23; }
+      .t-chip { fill:#e6edf3; }
+      .t-lane { fill:#f0f6fc; }
+      .b-bad { fill:#2c1416; stroke:#f85149; }
+      .dot-ctl { fill:#f0883e; stroke:#0d1117; }
+      .tick { stroke:#484f58; }
     }
   </style>
-  <defs>
-    <marker id="jump" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="jh"/></marker>
-    <marker id="flow" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="fh"/></marker>
-  </defs>
-  <rect x="0.5" y="0.5" width="389" height="319" rx="14" class="bg"/>
-  <text x="16" y="38" text-anchor="start" class="titlem">The EXIT address is blocked</text>
-  <text x="16" y="60" text-anchor="start" class="sub">the standby EXIT and a replacement</text>
-  <rect x="18" y="126" width="53" height="36" rx="6" class="ok"/>
-  <text x="44.5" y="149" text-anchor="middle" class="on">traffic</text>
-  <rect x="75" y="126" width="154" height="36" rx="6" class="bad"/>
-  <text x="152.0" y="149" text-anchor="middle" class="badt">blocked</text>
-  <rect x="233" y="126" width="82" height="36" rx="6" class="okl"/>
-  <text x="274.0" y="149" text-anchor="middle" class="okt">new</text>
-  <rect x="319" y="126" width="53" height="36" rx="6" class="ok"/>
-  <rect x="18" y="218" width="78" height="36" rx="6" class="cold"/>
-  <text x="57.0" y="241" text-anchor="middle" class="coldt">closed</text>
-  <rect x="100" y="218" width="215" height="36" rx="6" class="ok"/>
-  <text x="207.5" y="241" text-anchor="middle" class="on">traffic</text>
-  <rect x="319" y="218" width="53" height="36" rx="6" class="cold"/>
-  <path d="M98,167 L98,213" class="jump" marker-end="url(#jump)"/>
-  <text x="107" y="186.0" class="det halo">30-40 s</text>
-  <path d="M317,213 L317,167" class="jump" marker-end="url(#jump)"/>
-  <text x="16" y="116" class="name halo">Primary EXIT</text>
-  <text x="16" y="208" class="name halo">Standby EXIT</text>
-  <line x1="73" y1="118" x2="73" y2="125" class="tick"/>
-  <text x="73" y="96" text-anchor="middle" class="det halo"></text>
-  <line x1="152" y1="118" x2="152" y2="125" class="tick"/>
-  <text x="152" y="96" text-anchor="middle" class="det halo">diagnosis</text>
-  <line x1="231" y1="118" x2="231" y2="125" class="tick"/>
-  <text x="231" y="96" text-anchor="middle" class="det halo">replace</text>
-  <text x="16" y="284" text-anchor="start" class="det">ENTRY names the cause in Telegram. Replace:</text>
-  <text x="16" y="302" text-anchor="start" class="det">kalimera-deploy --resume --replace-exit.</text>
+  <defs><marker id="a-main" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="h-main"/></marker><marker id="a-tun" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="h-tun"/></marker><marker id="a-cold" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="h-cold"/></marker><marker id="a-res" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="h-res"/></marker><marker id="a-opt" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="h-opt"/></marker><marker id="a-ctl" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="h-ctl"/></marker><marker id="a-ctld" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="h-ctld"/></marker><marker id="a-plain" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="h-plain"/></marker></defs>
+  <rect x="0.5" y="0.5" width="389" height="563" rx="10" class="bg"/>
+  <text x="16" y="28" class="t-title">An EXIT address is blocked</text>
+  <text x="16" y="49.08" class="t-sub">ENTRY tells a blocked address from a blocked tunnel and</text>
+  <text x="16" y="66.9" class="t-sub">from a server failure.</text>
+  <rect x="10" y="86.72" width="370" height="150" rx="10" class="zone"/>
+  <circle cx="55" cy="106.72" r="9" class="num"/>
+  <text x="55" y="110.72" class="t-num" text-anchor="middle">1</text>
+  <circle cx="125" cy="106.72" r="9" class="num"/>
+  <text x="125" y="110.72" class="t-num" text-anchor="middle">2</text>
+  <circle cx="195" cy="106.72" r="9" class="num"/>
+  <text x="195" y="110.72" class="t-num" text-anchor="middle">3</text>
+  <circle cx="265" cy="106.72" r="9" class="num"/>
+  <text x="265" y="110.72" class="t-num" text-anchor="middle">4</text>
+  <circle cx="335" cy="106.72" r="9" class="num"/>
+  <text x="335" y="110.72" class="t-num" text-anchor="middle">5</text>
+  <path d="M90,96.72 L90,228.72" class="tick" fill="none"/>
+  <path d="M160,96.72 L160,228.72" class="tick" fill="none"/>
+  <path d="M230,96.72 L230,228.72" class="tick" fill="none"/>
+  <path d="M300,96.72 L300,228.72" class="tick" fill="none"/>
+  <rect x="22" y="146.72" width="66" height="22" rx="5" class="b-run"/>
+  <rect x="92" y="146.72" width="206" height="22" rx="5" class="b-bad"/>
+  <rect x="302" y="146.72" width="66" height="22" rx="5" class="b-run"/>
+  <path d="M24,211.72 L86,211.72" class="l l-idle" stroke-width="2.2"/>
+  <rect x="92" y="200.72" width="66" height="22" rx="5" class="b-open"/>
+  <rect x="162" y="200.72" width="136" height="22" rx="5" class="b-run"/>
+  <path d="M304,211.72 L366,211.72" class="l l-idle" stroke-width="2.2"/>
+  <path d="M160,168.72 L160,200.72" class="l l-main" stroke-width="2.6" marker-end="url(#a-main)"/>
+  <path d="M300,200.72 L300,168.72" class="l l-main" stroke-width="2.6" marker-end="url(#a-main)"/>
+  <text x="22" y="140.72" class="t-lab halo">EXIT primary</text>
+  <text x="22" y="194.72" class="t-lab halo">EXIT standby</text>
+  <circle cx="26" cy="256.72" r="9" class="num"/>
+  <text x="26" y="260.72" class="t-num" text-anchor="middle">1</text>
+  <text x="44" y="260.72" class="t-det">Traffic runs through the primary EXIT.</text>
+  <circle cx="26" cy="278.22" r="9" class="num"/>
+  <text x="26" y="282.22" class="t-num" text-anchor="middle">2</text>
+  <text x="44" y="282.22" class="t-det">The address is closed to connections from Russia.</text>
+  <circle cx="26" cy="299.72" r="9" class="num"/>
+  <text x="26" y="303.72" class="t-num" text-anchor="middle">3</text>
+  <text x="44" y="303.72" class="t-det">30-40 s. Traffic is already on the standby; the cause is</text>
+  <text x="44" y="320.22" class="t-det">being found.</text>
+  <circle cx="26" cy="337.72" r="9" class="num"/>
+  <text x="26" y="341.72" class="t-num" text-anchor="middle">4</text>
+  <text x="44" y="341.72" class="t-det">≈ 5 min. Silent from Russia, answering from abroad: the</text>
+  <text x="44" y="358.22" class="t-det">address is blocked.</text>
+  <circle cx="26" cy="375.72" r="9" class="num"/>
+  <text x="26" y="379.72" class="t-num" text-anchor="middle">5</text>
+  <text x="44" y="379.72" class="t-det">The server is replaced with one command; traffic is</text>
+  <text x="44" y="396.22" class="t-det">back.</text>
+  <rect x="16" y="418.72" width="22" height="13" rx="3" class="b-run"/>
+  <text x="46" y="429.72" class="t-det">carries traffic</text>
+  <rect x="138.5" y="418.72" width="22" height="13" rx="3" class="b-open"/>
+  <text x="168.5" y="429.72" class="t-det">open, being checked</text>
+  <rect x="16" y="438.72" width="22" height="13" rx="3" class="b-bad"/>
+  <text x="46" y="449.72" class="t-det">unreachable</text>
+  <path d="M129.75,445.72 L151.75,445.72" class="l l-idle" stroke-width="2.2"/>
+  <text x="159.75" y="449.72" class="t-det">tunnel closed (cold standby)</text>
+  <path d="M16,465.72 L38,465.72" class="l l-main" stroke-width="2.2"/>
+  <text x="46" y="469.72" class="t-det">traffic moves</text>
+  <text x="16" y="494.72" class="t-det">The cause arrives in Telegram and is shown by exit-path</text>
+  <text x="16" y="511.22" class="t-det">status and cascade-check. Replacing the primary EXIT:</text>
+  <text x="16" y="527.72" class="t-det">kalimera-deploy --resume --replace-exit. The reverse probe</text>
+  <text x="16" y="544.22" class="t-det">shows whether the block is one-way.</text>
 </svg>

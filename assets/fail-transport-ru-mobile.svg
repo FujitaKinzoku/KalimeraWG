@@ -1,94 +1,187 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="390" height="320" viewBox="0 0 390 320" role="img" aria-labelledby="title desc">
-  <title id="title">Прямой туннель заблокирован</title>
-  <desc id="desc">Прямой туннель до EXIT по UDP заблокирован: примерно через полторы минуты тот же туннель идёт внутри TLS по TCP. Сервер и ключи остаются прежними.</desc>
+<svg xmlns="http://www.w3.org/2000/svg" width="390" height="589" viewBox="0 0 390 589" role="img" aria-labelledby="title desc">
+  <title id="title">UDP заблокирован: туннель уходит в TLS</title>
+  <desc id="desc">Меняется только транспорт: сервер, ключи и маршруты прежние. 1. AmneziaWG 3.1 идёт по UDP, порт TLS закрыт. 2. Через 30 секунд меняется исходный порт, через минуту ENTRY пробует TLS. 3. EXIT открыл TLS и закрыл UDP: трафик идёт по TCP внутри TLS 1.3. 4. Прямой путь проверяется снова: по расписанию или exit-path retest. 5. UDP проходит: трафик вернулся на прямой транспорт.</desc>
   <style>
     text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans", Helvetica, Arial, sans-serif; }
-    .bg { fill: #ffffff; stroke: #d0d7de; }
-    .tile { fill: #f6f8fa; stroke: #d8dee4; }
-    .title { fill: #1f2328; font-size: 22px; font-weight: 600; }
-    .titlem { fill: #1f2328; font-size: 19px; font-weight: 600; }
-    .sub { fill: #59636e; font-size: 14px; }
-    .name { fill: #1f2328; font-size: 14px; font-weight: 600; }
-    .cap { fill: #1f2328; font-size: 14px; font-weight: 600; }
-    .capm { fill: #1f2328; font-size: 12px; font-weight: 600; }
-    .det { fill: #59636e; font-size: 12.5px; }
-    .detm { fill: #59636e; font-size: 11.5px; }
-    .big { fill: #7b2cbf; font-size: 24px; font-weight: 700; }
-    .bigm { fill: #7b2cbf; font-size: 19px; font-weight: 700; }
-    .pre { fill: #59636e; font-size: 11.5px; letter-spacing: 0.6px; }
-    .on { fill: #ffffff; font-size: 13px; font-weight: 600; }
-    .ok { fill: #1a7f37; }
-    .okl { fill: #dafbe1; stroke: #1a7f37; stroke-width: 1.5; }
-    .okt { fill: #1a7f37; font-size: 13px; font-weight: 600; }
-    .bad { fill: #ffebe9; stroke: #cf222e; stroke-width: 1.5; stroke-dasharray: 5 4; }
-    .badt { fill: #cf222e; font-size: 13px; font-weight: 600; }
-    .cold { fill: none; stroke: #8c959f; stroke-width: 1.5; stroke-dasharray: 6 5; }
-    .coldt { fill: #59636e; font-size: 13px; }
-    .jump { fill: none; stroke: #0969da; stroke-width: 2.4; stroke-linecap: round; }
-    .jh { fill: #0969da; }
-    .tick { stroke: #8c959f; stroke-width: 1.2; }
-    .flow { fill: none; stroke: #8c959f; stroke-width: 2; stroke-linecap: round; }
-    .fh { fill: #8c959f; }
-    .num { fill: #7b2cbf; }
-    .numt { fill: #ffffff; font-size: 13px; font-weight: 700; }
-    .ico { fill: none; stroke: #7b2cbf; stroke-width: 2.4; stroke-linecap: round; stroke-linejoin: round; }
-    .icf { fill: #7b2cbf; }
-    .icw { fill: none; stroke: #e8590c; stroke-width: 2.4; stroke-linecap: round; stroke-linejoin: round; }
-    .icwf { fill: #e8590c; }
+    .l { fill: none; stroke-linecap: round; stroke-linejoin: round; }
+    .bg { fill:#ffffff; stroke:#d0d7de; }
+    .zone { fill:#f6f8fa; stroke:#d8dee4; }
+    .node { fill:#ffffff; stroke:#afb8c1; stroke-width:1.5; }
+    .core { fill:#ddf4ff; stroke:#0969da; stroke-width:2; }
+    .exit { fill:#dafbe1; stroke:#1a7f37; stroke-width:2; }
+    .cold { fill:#ffffff; stroke:#1a7f37; stroke-width:2; stroke-dasharray:7 5; }
+    .res { fill:#fff8c5; stroke:#9a6700; stroke-width:1.5; }
+    .opt { fill:#fbefff; stroke:#8250df; stroke-width:1.5; stroke-dasharray:5 4; }
+    .ctl { fill:#fff1e5; stroke:#bc4c00; stroke-width:1.5; }
+    .bad { fill:#ffebe9; stroke:#cf222e; stroke-width:1.5; }
+    .head { fill:#eaeef2; stroke:#d0d7de; }
+    .t-title { fill:#1f2328; font-size:19px; font-weight:600; }
+    .t-sub { fill:#59636e; font-size:13.5px; }
+    .t-zone { fill:#59636e; font-size:11.5px; font-weight:600; letter-spacing:1px; }
+    .t-name { fill:#1f2328; font-size:15px; font-weight:600; }
+    .t-det { fill:#59636e; font-size:12.5px; }
+    .t-txt { fill:#1f2328; font-size:12.5px; }
+    .t-lab { fill:#59636e; font-size:12px; font-weight:600; }
+    .t-cmd { fill:#1f2328; font-size:12.5px; font-weight:600; font-family:ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    .t-num { fill:#ffffff; font-size:11.5px; font-weight:700; }
+    .num { fill:#59636e; }
+    .t-main { fill:#0969da; font-size:12px; font-weight:600; }
+    .t-tun { fill:#1a7f37; font-size:12px; font-weight:600; }
+    .t-res { fill:#9a6700; font-size:12px; font-weight:600; }
+    .t-opt { fill:#8250df; font-size:12px; font-weight:600; }
+    .t-ctl { fill:#bc4c00; font-size:12px; font-weight:600; }
+    .t-bad { fill:#cf222e; font-size:12px; font-weight:600; }
+    .l-main { stroke:#0969da; }
+    .l-tun { stroke:#1a7f37; }
+    .l-cold { stroke:#1a7f37; stroke-dasharray:7 5; }
+    .l-res { stroke:#9a6700; stroke-dasharray:2 6; }
+    .l-opt { stroke:#8250df; stroke-dasharray:5 5; }
+    .l-ctl { stroke:#bc4c00; }
+    .l-ctld { stroke:#bc4c00; stroke-dasharray:4 4; }
+    .l-plain { stroke:#59636e; }
+    .l-bad { stroke:#cf222e; stroke-dasharray:6 5; }
+    .l-idle { stroke:#afb8c1; stroke-dasharray:3 6; }
+    .h-main { fill:#0969da; }
+    .h-tun { fill:#1a7f37; }
+    .h-cold { fill:#1a7f37; }
+    .h-res { fill:#9a6700; }
+    .h-opt { fill:#8250df; }
+    .h-ctl { fill:#bc4c00; }
+    .h-ctld { fill:#bc4c00; }
+    .h-plain { fill:#59636e; }
+    .b-run { fill:#1a7f37; }
+    .b-open { fill:#dafbe1; stroke:#1a7f37; stroke-width:1.5; }
+    .b-slow { fill:#fff8c5; stroke:#9a6700; stroke-width:1.5; }
+    .core-chip { fill:#ddf4ff; stroke:#0969da; stroke-width:1.5; }
+    .t-on { fill:#ffffff; font-size:12px; font-weight:600; }
+    .halo { paint-order:stroke; stroke:#f6f8fa; stroke-width:4px; }
+    .t-chip { fill:#1f2328; font-size:12.5px; }
+    .t-lane { fill:#1f2328; font-size:13px; font-weight:600; }
+    .b-bad { fill:#ffebe9; stroke:#cf222e; stroke-width:1.5; stroke-dasharray:6 5; }
+    .dot-ctl { fill:#bc4c00; stroke:#ffffff; stroke-width:1.5; }
+    .tick { stroke:#afb8c1; stroke-width:1; stroke-dasharray:2 4; }
     @media (prefers-color-scheme: dark) {
-      .bg { fill: #0d1117; stroke: #30363d; }
-      .tile { fill: #151b23; stroke: #30363d; }
-      .title, .titlem, .name, .cap, .capm { fill: #f0f6fc; }
-      .sub, .det, .detm, .coldt, .pre { fill: #9198a1; }
-      .big, .bigm { fill: #c297f0; }
-      .ok { fill: #238636; }
-      .okl { fill: #12261e; stroke: #3fb950; }
-      .okt { fill: #3fb950; }
-      .bad { fill: #2a1416; stroke: #f85149; }
-      .badt { fill: #f85149; }
-      .cold { stroke: #656c76; }
-      .jump { stroke: #4493f8; }
-      .jh { fill: #4493f8; }
-      .tick, .flow { stroke: #656c76; }
-      .fh { fill: #656c76; }
-      .num { fill: #8a3fd1; }
-      .ico { stroke: #b77bea; }
-      .icf { fill: #b77bea; }
-      .icw { stroke: #fcaf45; }
-      .icwf { fill: #fcaf45; }
-    }
-
-    .wrn { fill: #fff8c5; stroke: #9a6700; stroke-width: 1.5; }
-    .wrnt { fill: #7d4e00; font-size: 13px; font-weight: 600; }
-    .halo { paint-order: stroke; stroke: #ffffff; stroke-width: 5px; stroke-linejoin: round; }
-    .mono { font-family: ui-monospace, SFMono-Regular, Consolas, "Liberation Mono", Menlo, monospace; }
-    @media (prefers-color-scheme: dark) {
-      .wrn { fill: #2b2209; stroke: #d29922; }
-      .wrnt { fill: #e3b341; }
-      .halo { stroke: #0d1117; }
+      .bg { fill:#0d1117; stroke:#30363d; }
+      .zone { fill:#151b23; stroke:#30363d; }
+      .node { fill:#161b22; stroke:#3d444d; }
+      .core { fill:#121d2f; stroke:#4493f8; }
+      .exit { fill:#12261e; stroke:#3fb950; }
+      .cold { fill:#0d1117; stroke:#3fb950; }
+      .res { fill:#272115; stroke:#d29922; }
+      .opt { fill:#1f1630; stroke:#a371f7; }
+      .ctl { fill:#2a1a0c; stroke:#f0883e; }
+      .bad { fill:#2c1416; stroke:#f85149; }
+      .head { fill:#1c2128; stroke:#30363d; }
+      .t-title { fill:#f0f6fc; }
+      .t-sub { fill:#9198a1; }
+      .t-zone { fill:#9198a1; }
+      .t-name { fill:#f0f6fc; }
+      .t-det { fill:#9198a1; }
+      .t-txt { fill:#e6edf3; }
+      .t-lab { fill:#9198a1; }
+      .t-cmd { fill:#f0f6fc; }
+      .t-num { fill:#0d1117; }
+      .num { fill:#9198a1; }
+      .t-main { fill:#4493f8; }
+      .t-tun { fill:#3fb950; }
+      .t-res { fill:#d29922; }
+      .t-opt { fill:#a371f7; }
+      .t-ctl { fill:#f0883e; }
+      .t-bad { fill:#f85149; }
+      .l-main { stroke:#4493f8; }
+      .l-tun { stroke:#3fb950; }
+      .l-cold { stroke:#3fb950; }
+      .l-res { stroke:#d29922; }
+      .l-opt { stroke:#a371f7; }
+      .l-ctl { stroke:#f0883e; }
+      .l-ctld { stroke:#f0883e; }
+      .l-plain { stroke:#9198a1; }
+      .l-bad { stroke:#f85149; }
+      .l-idle { stroke:#484f58; }
+      .h-main { fill:#4493f8; }
+      .h-tun { fill:#3fb950; }
+      .h-cold { fill:#3fb950; }
+      .h-res { fill:#d29922; }
+      .h-opt { fill:#a371f7; }
+      .h-ctl { fill:#f0883e; }
+      .h-ctld { fill:#f0883e; }
+      .h-plain { fill:#9198a1; }
+      .b-run { fill:#3fb950; }
+      .b-open { fill:#12261e; stroke:#3fb950; }
+      .b-slow { fill:#272115; stroke:#d29922; }
+      .core-chip { fill:#121d2f; stroke:#4493f8; }
+      .t-on { fill:#0d1117; }
+      .halo { stroke:#151b23; }
+      .t-chip { fill:#e6edf3; }
+      .t-lane { fill:#f0f6fc; }
+      .b-bad { fill:#2c1416; stroke:#f85149; }
+      .dot-ctl { fill:#f0883e; stroke:#0d1117; }
+      .tick { stroke:#484f58; }
     }
   </style>
-  <defs>
-    <marker id="jump" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="jh"/></marker>
-    <marker id="flow" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="fh"/></marker>
-  </defs>
-  <rect x="0.5" y="0.5" width="389" height="319" rx="14" class="bg"/>
-  <text x="16" y="38" text-anchor="start" class="titlem">Прямой туннель заблокирован</text>
-  <text x="16" y="60" text-anchor="start" class="sub">тот же туннель идёт внутри TLS</text>
-  <rect x="18" y="126" width="68" height="36" rx="6" class="ok"/>
-  <text x="52.0" y="149" text-anchor="middle" class="on">трафик</text>
-  <rect x="90" y="126" width="282" height="36" rx="6" class="bad"/>
-  <text x="231.0" y="149" text-anchor="middle" class="badt">заблокирован</text>
-  <rect x="18" y="218" width="132" height="36" rx="6" class="cold"/>
-  <text x="84.0" y="241" text-anchor="middle" class="coldt">закрыт</text>
-  <rect x="154" y="218" width="218" height="36" rx="6" class="ok"/>
-  <text x="263.0" y="241" text-anchor="middle" class="on">трафик</text>
-  <path d="M152,167 L152,213" class="jump" marker-end="url(#jump)"/>
-  <text x="161" y="186.0" class="det halo">≈ 1,5 мин</text>
-  <text x="16" y="116" class="name halo">Напрямую · UDP</text>
-  <text x="16" y="208" class="name halo">Внутри TLS · TCP</text>
-  <line x1="88" y1="118" x2="88" y2="125" class="tick"/>
-  <text x="88" y="96" text-anchor="middle" class="det halo">блокировка</text>
-  <text x="16" y="284" text-anchor="start" class="det">Сервер и ключи те же: меняется только то,</text>
-  <text x="16" y="302" text-anchor="start" class="det">в чём идёт туннель.</text>
+  <defs><marker id="a-main" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="h-main"/></marker><marker id="a-tun" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="h-tun"/></marker><marker id="a-cold" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="h-cold"/></marker><marker id="a-res" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="h-res"/></marker><marker id="a-opt" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="h-opt"/></marker><marker id="a-ctl" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="h-ctl"/></marker><marker id="a-ctld" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="h-ctld"/></marker><marker id="a-plain" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="h-plain"/></marker></defs>
+  <rect x="0.5" y="0.5" width="389" height="588" rx="10" class="bg"/>
+  <text x="16" y="28" class="t-title">UDP заблокирован: туннель уходит в</text>
+  <text x="16" y="53.08" class="t-title">TLS</text>
+  <text x="16" y="74.16" class="t-sub">Меняется только транспорт: сервер, ключи и</text>
+  <text x="16" y="91.98" class="t-sub">маршруты прежние.</text>
+  <rect x="10" y="111.8" width="370" height="150" rx="10" class="zone"/>
+  <circle cx="55" cy="131.8" r="9" class="num"/>
+  <text x="55" y="135.8" class="t-num" text-anchor="middle">1</text>
+  <circle cx="125" cy="131.8" r="9" class="num"/>
+  <text x="125" y="135.8" class="t-num" text-anchor="middle">2</text>
+  <circle cx="195" cy="131.8" r="9" class="num"/>
+  <text x="195" y="135.8" class="t-num" text-anchor="middle">3</text>
+  <circle cx="265" cy="131.8" r="9" class="num"/>
+  <text x="265" y="135.8" class="t-num" text-anchor="middle">4</text>
+  <circle cx="335" cy="131.8" r="9" class="num"/>
+  <text x="335" y="135.8" class="t-num" text-anchor="middle">5</text>
+  <path d="M90,121.8 L90,253.8" class="tick" fill="none"/>
+  <path d="M160,121.8 L160,253.8" class="tick" fill="none"/>
+  <path d="M230,121.8 L230,253.8" class="tick" fill="none"/>
+  <path d="M300,121.8 L300,253.8" class="tick" fill="none"/>
+  <rect x="22" y="171.8" width="66" height="22" rx="5" class="b-run"/>
+  <rect x="92" y="171.8" width="136" height="22" rx="5" class="b-bad"/>
+  <rect x="232" y="171.8" width="66" height="22" rx="5" class="b-open"/>
+  <rect x="302" y="171.8" width="66" height="22" rx="5" class="b-run"/>
+  <path d="M24,236.8 L86,236.8" class="l l-idle" stroke-width="2.2"/>
+  <rect x="92" y="225.8" width="66" height="22" rx="5" class="b-open"/>
+  <rect x="162" y="225.8" width="136" height="22" rx="5" class="b-run"/>
+  <path d="M304,236.8 L366,236.8" class="l l-idle" stroke-width="2.2"/>
+  <path d="M160,193.8 L160,225.8" class="l l-main" stroke-width="2.6" marker-end="url(#a-main)"/>
+  <path d="M300,225.8 L300,193.8" class="l l-main" stroke-width="2.6" marker-end="url(#a-main)"/>
+  <text x="22" y="165.8" class="t-lab halo">Туннель по UDP</text>
+  <text x="22" y="219.8" class="t-lab halo">Тот же туннель в TLS</text>
+  <circle cx="26" cy="281.8" r="9" class="num"/>
+  <text x="26" y="285.8" class="t-num" text-anchor="middle">1</text>
+  <text x="44" y="285.8" class="t-det">AmneziaWG 3.1 идёт по UDP, порт TLS закрыт.</text>
+  <circle cx="26" cy="303.3" r="9" class="num"/>
+  <text x="26" y="307.3" class="t-num" text-anchor="middle">2</text>
+  <text x="44" y="307.3" class="t-det">Через 30 секунд меняется исходный порт, через</text>
+  <text x="44" y="323.8" class="t-det">минуту ENTRY пробует TLS.</text>
+  <circle cx="26" cy="341.3" r="9" class="num"/>
+  <text x="26" y="345.3" class="t-num" text-anchor="middle">3</text>
+  <text x="44" y="345.3" class="t-det">≈ 1,5 минуты. EXIT открыл TLS и закрыл UDP:</text>
+  <text x="44" y="361.8" class="t-det">трафик идёт по TCP внутри TLS 1.3.</text>
+  <circle cx="26" cy="379.3" r="9" class="num"/>
+  <text x="26" y="383.3" class="t-num" text-anchor="middle">4</text>
+  <text x="44" y="383.3" class="t-det">Прямой путь проверяется снова: по расписанию или</text>
+  <text x="44" y="399.8" class="t-det">exit-path retest.</text>
+  <circle cx="26" cy="417.3" r="9" class="num"/>
+  <text x="26" y="421.3" class="t-num" text-anchor="middle">5</text>
+  <text x="44" y="421.3" class="t-det">UDP проходит: трафик вернулся на прямой транспорт.</text>
+  <rect x="16" y="443.8" width="22" height="13" rx="3" class="b-run"/>
+  <text x="46" y="454.8" class="t-det">несёт трафик</text>
+  <rect x="142.75" y="443.8" width="22" height="13" rx="3" class="b-open"/>
+  <text x="172.75" y="454.8" class="t-det">открыт, проверяется</text>
+  <rect x="16" y="463.8" width="22" height="13" rx="3" class="b-bad"/>
+  <text x="46" y="474.8" class="t-det">заблокирован</text>
+  <path d="M142.5,470.8 L164.5,470.8" class="l l-idle" stroke-width="2.2"/>
+  <text x="172.5" y="474.8" class="t-det">закрыт, не используется</text>
+  <path d="M16,490.8 L38,490.8" class="l l-main" stroke-width="2.2"/>
+  <text x="46" y="494.8" class="t-det">переход трафика</text>
+  <text x="16" y="519.8" class="t-det">Если у другого EXIT туннель по UDP работает, трафик за</text>
+  <text x="16" y="536.3" class="t-det">30-40 секунд уходит на него: прямой транспорт</text>
+  <text x="16" y="552.8" class="t-det">предпочтительнее запасного. Снаружи запасной</text>
+  <text x="16" y="569.3" class="t-det">транспорт - одно обычное HTTPS-соединение.</text>
 </svg>

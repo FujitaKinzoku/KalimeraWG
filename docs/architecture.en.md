@@ -25,6 +25,13 @@ limits are.
 | **EXIT third** | one more VPS; it is added after the standby | optional |
 | **FRONT** | A VPS with a domain. A fallback entry over VLESS on top of TLS: from outside it is ordinary HTTPS. A device connects directly or through a cloud CDN, and FRONT hands traffic to ENTRY over a closed service connection (REALITY) | optional |
 
+<p align="center">
+  <picture>
+    <source media="(max-width: 600px)" srcset="../assets/modules-en-mobile.svg">
+    <img src="../assets/modules-en.svg" alt="KalimeraWG modules: device entry, paths to EXIT, internet exit, Russian traffic, DNS and masking, management and operations; some are there from the start, the rest is optional" width="760">
+  </picture>
+</p>
+
 The smallest cascade is ENTRY and one EXIT. The other servers are added at
 installation or later, one at a time: `--enable-standby-exit`,
 `--enable-third-exit`, `--enable-front`. A cascade supports at most three EXIT
@@ -77,7 +84,7 @@ from the client travels in request headers, so upload is limited to about
 <p align="center">
   <picture>
     <source media="(max-width: 600px)" srcset="../assets/route-failover-en-mobile.svg">
-    <img src="../assets/route-failover-en.svg" alt="Route failover: the primary EXIT stops responding, both standbys are opened and checked, after 30-40 seconds traffic runs through the standby, and after 15 minutes of stable answers it returns to the primary" width="760">
+    <img src="../assets/route-failover-en.svg" alt="An EXIT stopped responding: both standbys are opened and checked, after 30-40 seconds traffic runs through the standby, and after 15 minutes of stable answers it returns to the primary" width="760">
   </picture>
 </p>
 
@@ -98,24 +105,23 @@ one of two modes.
 - **Fallback transport.** If the UDP tunnel is blocked, the same tunnel runs
   inside TLS over TCP and the source port changes.
 
-The scenarios one by one. The diagrams show a cascade with two EXIT servers;
-with a third the order is the same, with two standbys.
+The scenarios one by one.
 
 **The UDP tunnel is blocked**
 
 <p align="center">
   <picture>
     <source media="(max-width: 600px)" srcset="../assets/fail-transport-en-mobile.svg">
-    <img src="../assets/fail-transport-en.svg" alt="The direct UDP tunnel is blocked: in about a minute and a half the same tunnel runs inside TLS over TCP" width="760">
+    <img src="../assets/fail-transport-en.svg" alt="UDP is blocked: in about a minute and a half the same tunnel runs inside TLS over TCP, and once a day the direct path is tried again" width="760">
   </picture>
 </p>
 
-**A path answers but loses packets**
+**A path slows down or loses packets**
 
 <p align="center">
   <picture>
-    <source media="(max-width: 600px)" srcset="../assets/fail-loss-en-mobile.svg">
-    <img src="../assets/fail-loss-en.svg" alt="The primary EXIT loses packets: after 10 minutes traffic moves to the standby EXIT and returns once the primary path has been clean for 30 minutes" width="760">
+    <source media="(max-width: 600px)" srcset="../assets/fail-slow-en-mobile.svg">
+    <img src="../assets/fail-slow-en.svg" alt="A path slows down or loses packets: a candidate is opened, after 3 minutes traffic moves to it, after 30 minutes every path is measured again" width="760">
   </picture>
 </p>
 
@@ -124,7 +130,16 @@ with a third the order is the same, with two standbys.
 <p align="center">
   <picture>
     <source media="(max-width: 600px)" srcset="../assets/fail-address-en-mobile.svg">
-    <img src="../assets/fail-address-en.svg" alt="The address of the primary EXIT is blocked: traffic runs through the standby EXIT, ENTRY names the cause, the server is replaced with one command" width="760">
+    <img src="../assets/fail-address-en.svg" alt="An EXIT address is blocked: after 30-40 seconds traffic is on the standby, after 5 minutes the cause is known, the server is replaced with one command" width="760">
+  </picture>
+</p>
+
+**No EXIT responds**
+
+<p align="center">
+  <picture>
+    <source media="(max-width: 600px)" srcset="../assets/fail-none-en-mobile.svg">
+    <img src="../assets/fail-none-en.svg" alt="No EXIT responds: foreign traffic is rejected at ENTRY, Russian traffic keeps going directly" width="760">
   </picture>
 </p>
 
@@ -133,7 +148,7 @@ with a third the order is the same, with two standbys.
 <p align="center">
   <picture>
     <source media="(max-width: 600px)" srcset="../assets/fail-client-en-mobile.svg">
-    <img src="../assets/fail-client-en.svg" alt="AmneziaWG is blocked by the client's carrier: the client switches to the VLESS profile and connects through the cloud CDN and FRONT" width="760">
+    <img src="../assets/fail-client-en.svg" alt="AmneziaWG is blocked for the device: a VLESS profile through FRONT is switched on, in allowlist mode through a cloud CDN" width="760">
   </picture>
 </p>
 
@@ -151,6 +166,13 @@ Details (in Russian): [standby-exit.md](standby-exit.md),
 
 ## Internet exit
 
+<p align="center">
+  <picture>
+    <source media="(max-width: 600px)" srcset="../assets/warp-en-mobile.svg">
+    <img src="../assets/warp-en.svg" alt="Internet exit: the watchdog on EXIT sends traffic through WireGuard with a Zero Trust account or the ordinary WARP registration, through MASQUE as a fallback, and directly from the EXIT address while WARP is unhealthy" width="760">
+  </picture>
+</p>
+
 Normally websites see the EXIT address, the same one ENTRY connects to. The
 exit through Cloudflare WARP (`--enable-exit-warp`) separates the two. Only
 client traffic and the queries of the EXIT resolver go through WARP; SSH, the
@@ -167,8 +189,54 @@ tunnel to ENTRY, updates and Telegram use the server's own address.
 - WireGuard can run through your own Cloudflare Zero Trust organization
   (`--enable-warp-zero-trust`); MASQUE stays as the fallback.
 
+**WARP stalls or goes silent**
+
+<p align="center">
+  <picture>
+    <source media="(max-width: 600px)" srcset="../assets/fail-warp-en-mobile.svg">
+    <img src="../assets/fail-warp-en.svg" alt="WARP stalls: after 10-20 seconds new connections leave from the EXIT address, and after 90 seconds of clean checks they return to WARP" width="760">
+  </picture>
+</p>
+
+**Zero Trust stopped responding**
+
+<p align="center">
+  <picture>
+    <source media="(max-width: 600px)" srcset="../assets/fail-zero-trust-en-mobile.svg">
+    <img src="../assets/fail-zero-trust-en.svg" alt="Zero Trust stopped responding: a direct exit, after 5 minutes MASQUE on the ordinary WARP registration, after 30 minutes WireGuard is probed aside and returns traffic after 15 minutes without delay" width="760">
+  </picture>
+</p>
+
 WARP is a third-party service with its own terms: the installer asks for
 consent. Details: [exit-warp.md](exit-warp.md) (in Russian).
+
+## Russian traffic through a proxy
+
+<p align="center">
+  <picture>
+    <source media="(max-width: 600px)" srcset="../assets/soax-en-mobile.svg">
+    <img src="../assets/soax-en.svg" alt="Russian traffic through SOAX: domain and network lists, trackers and address checkers go through a SOAX session with the levels city and carrier, city, region, all of Russia; on a failure directly from ENTRY" width="760">
+  </picture>
+</p>
+
+By default Russian networks and domains leave directly from ENTRY. The Russian
+proxy module sends selected lists or all Russian traffic through SOAX or another
+SOCKS5: websites see the address of a Russian ISP instead of a data center.
+
+Auto-tuning keeps one named SOAX session and checks it every 30 seconds. On a
+fault it asks for a new address, then takes the next level of rules. A site that
+SOAX refuses by its own rules is sent directly by the cascade itself.
+
+<p align="center">
+  <picture>
+    <source media="(max-width: 600px)" srcset="../assets/fail-proxy-en-mobile.svg">
+    <img src="../assets/fail-proxy-en.svg" alt="SOAX stopped responding: auto-tuning changes the address and the level, after a minute the lists go directly from ENTRY, after three successful checks they return to the proxy" width="760">
+  </picture>
+</p>
+
+Details (in Russian): [soax-auto.md](soax-auto.md),
+[proxy-refusals.md](proxy-refusals.md), [soax-package.md](soax-package.md),
+[proxy-traffic.md](proxy-traffic.md).
 
 ## Control plane
 
