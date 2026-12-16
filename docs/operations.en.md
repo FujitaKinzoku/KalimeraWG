@@ -2,7 +2,7 @@
 
 What the cascade does by itself, how updates are installed and what to do in
 advance in case ENTRY is lost. A short summary is in the
-[README](../README.en.md#unattended-operation).
+[README](../README.en.md#updating-and-maintenance).
 
 ## Ubuntu and kernel updates
 
@@ -51,13 +51,20 @@ in Russian).
 
 The cascade can be left alone for months. What happens without a human:
 
+<p align="center">
+  <picture>
+    <source media="(max-width: 600px)" srcset="../assets/autopilot-en-mobile.svg">
+    <img src="../assets/autopilot-en.svg" alt="What the cascade does by itself: a path check every 10 seconds, the standby heartbeat, self-healing, nightly updates, a weekly reboot and digest" width="760">
+  </picture>
+</p>
+
 | What | When | How |
 |---|---|---|
 | Ubuntu updates and a new kernel | every night | `awg-maintenance`; an interrupted package installation is finished automatically, an unreachable mirror is a skip until the next night, not an error |
 | Reboot after an update | once a week | ENTRY reboots FRONT, the EXIT servers and itself one at a time and checks the cascade after each |
-| Path to EXIT | every 10 seconds | the path selector on ENTRY: moving to the standby EXIT and back, the fallback transport, a new source port, the cause of a failure. Which of the two EXIT servers is the usual one is set with `exit-path prefer standby` or `exit-path prefer primary`; the automation keeps working as before ([standby-exit.md](standby-exit.md), in Russian) |
+| Path to EXIT | every 10 seconds | the path selector on ENTRY: moving to the standby or third EXIT and back, the fallback transport, a new source port, the cause of a failure. The usual path is set with `exit-path prefer primary|standby|third`; `exit-path prefer auto` (or `--enable-fastest-path`) turns on choosing the fastest stable path with no fixed usual one. The automation keeps working as before ([standby-exit.md](standby-exit.md), in Russian) |
 | Standby EXIT | a heartbeat every 3-9 minutes, a tunnel check every 2-6 hours | cold standby: the delays are random, the tunnel opens by itself when the working path fails |
-| Exit through WARP | every 10 seconds, when enabled (`kalimera-deploy --resume --enable-exit-warp`) | the watchdog on every EXIT: while WARP is down, foreign traffic leaves directly from the server's own address and returns to WARP by itself; when WireGuard does not answer or keeps stalling, the watchdog tries the second WARP protocol, MASQUE; a Telegram message when lasting trouble starts and when it ends. When neither protocol answers on one of two EXIT servers while WARP works on the other, the watchdog and `cascade-check` suggest `exit-path prefer standby` or `exit-path prefer primary` ([exit-warp.md](exit-warp.md), in Russian) |
+| Exit through WARP | every 10 seconds, when enabled (`kalimera-deploy --resume --enable-exit-warp`) | the watchdog on every EXIT: while WARP is down, foreign traffic leaves directly from the server's own address and returns to WARP by itself; when WireGuard does not answer or keeps stalling, the watchdog tries the second WARP protocol, MASQUE; a Telegram message when lasting trouble starts and when it ends. When neither protocol answers on the EXIT that carries traffic while WARP works on another one, `cascade-check` names the command `exit-path prefer NAME` for the server where WARP works ([exit-warp.md](exit-warp.md), in Russian) |
 | Reverse probe | every 30 seconds on EXIT and every 10 seconds on ENTRY, when enabled (`kalimera-deploy --resume --enable-reverse-probe`) | an EXIT that cannot hear ENTRY sends it short requests; the path selector counts them and records in the path failure whether they arrived and whether the answers got back. Routing is not changed. On EXIT: `reverse-probe status` ([reverse-probe.md](reverse-probe.md), in Russian) |
 | Disk swap | at deploy and at every boot | switched off when the server has enough memory |
 | Local faults | every 5 minutes | `self-heal`: the action for the exact check that failed |
@@ -125,7 +132,8 @@ cascade-maintenance                            # are works in progress, how long
 cascade-maintenance finish                     # check the server and finish
 ```
 
-The server is `entry`, `exit`, `exit2` (the standby EXIT) or `front`. The same
+The server is `entry`, `exit`, `exit2` (the standby EXIT), `exit3` (the third
+EXIT) or `front`. The same
 actions are in the `kalimera` menu: "Серверы каскада" → the server → "Начать
 плановые работы на этом сервере". Starting and finishing works pauses the
 server's Telegram messages and its self-healing, so on every server they ask
@@ -139,7 +147,7 @@ for the sudo password. The state (`cascade-maintenance` alone) needs none.
    other EXIT does not answer, the works do not start and nothing changes; to
    start without moving traffic use `--keep-traffic`. When there is nowhere to
    move traffic, the command says plainly what will stop: all foreign traffic
-   without a second EXIT, the VLESS clients of this cascade for FRONT, all
+   without another EXIT, the VLESS clients of this cascade for FRONT, all
    clients of the cascade for ENTRY.
 3. A works mark is set on the server. While it is in force:
    - the server sends none of its own Telegram messages: neither "status check
@@ -159,7 +167,7 @@ for the sudo password. The state (`cascade-maintenance` alone) needs none.
    - traffic has been moved to the other EXIT: ENTRY watches itself as usual,
      but the silence of the primary EXIT under works is not a failure -
      `awg-health` says the handshake with it is not checked;
-   - traffic stays on the server under works (no second EXIT, `--keep-traffic`
+   - traffic stays on the server under works (no other EXIT, `--keep-traffic`
      on the EXIT that carries traffic, or the other EXIT does not answer
      steadily yet): the mark is set on ENTRY as well, otherwise ENTRY would
      report a tunnel failure and restart the tunnel. The command says so in
@@ -218,7 +226,7 @@ which check their link to it, report the failure as usual - once the failure
 of their check has lasted eight minutes.
 
 `cascade-reboot` and the weekly window move traffic the same way before
-rebooting an EXIT when the cascade has two of them, and return path selection
+rebooting an EXIT when the cascade has more than one, and return path selection
 to the usual rules once the server has booted and the cascade has passed its
 check. If the server does not come back, traffic does not return to it until
 the mark's term ends (30 minutes); to lift it earlier: `exit-path works off`.
@@ -280,8 +288,8 @@ itself:
   module on the inter-server link. Together with any other operation
   (component updates, switching features, replacing or adding servers) the
   flag is refused before the first change. It combines only with
-  `--skip-unreachable`, for the case when the standby EXIT or FRONT does not
-  answer at all at the same time;
+  `--skip-unreachable`, for the case when the standby or third EXIT or FRONT
+  does not answer at all at the same time;
 - only on top of an inventory that has been applied in full: unapplied changes
   may contain new tunnel keys;
 - the configuration of the tunnel itself is not changed. If the release

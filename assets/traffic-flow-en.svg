@@ -1,0 +1,181 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="480" viewBox="0 0 760 480" role="img" aria-labelledby="title desc">
+  <title id="title">Traffic flow</title>
+  <desc id="desc">A device reaches ENTRY over AmneziaWG directly, or over VLESS through FRONT, or through a cloud CDN and FRONT. From there foreign traffic goes through the tunnel to the active EXIT, Russian networks and domains leave directly from ENTRY, and selected lists go through a SOCKS5 proxy. Domains marked direct in a VLESS profile leave from the device itself. DNS is answered only by the ENTRY resolver. Without a working EXIT foreign traffic is rejected.</desc>
+  <style>
+    text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans", Helvetica, Arial, sans-serif; }
+    .l { fill: none; stroke-linecap: round; stroke-linejoin: round; }
+    .bg { fill:#ffffff; stroke:#d0d7de; }
+    .zone { fill:#f6f8fa; stroke:#d8dee4; }
+    .node { fill:#ffffff; stroke:#afb8c1; stroke-width:1.5; }
+    .core { fill:#ddf4ff; stroke:#0969da; stroke-width:2; }
+    .exit { fill:#dafbe1; stroke:#1a7f37; stroke-width:2; }
+    .cold { fill:#ffffff; stroke:#1a7f37; stroke-width:2; stroke-dasharray:7 5; }
+    .res { fill:#fff8c5; stroke:#9a6700; stroke-width:1.5; }
+    .opt { fill:#fbefff; stroke:#8250df; stroke-width:1.5; stroke-dasharray:5 4; }
+    .ctl { fill:#fff1e5; stroke:#bc4c00; stroke-width:1.5; }
+    .bad { fill:#ffebe9; stroke:#cf222e; stroke-width:1.5; }
+    .head { fill:#eaeef2; stroke:#d0d7de; }
+    .t-title { fill:#1f2328; font-size:19px; font-weight:600; }
+    .t-sub { fill:#59636e; font-size:13.5px; }
+    .t-zone { fill:#59636e; font-size:11.5px; font-weight:600; letter-spacing:1px; }
+    .t-name { fill:#1f2328; font-size:15px; font-weight:600; }
+    .t-det { fill:#59636e; font-size:12.5px; }
+    .t-txt { fill:#1f2328; font-size:12.5px; }
+    .t-lab { fill:#59636e; font-size:12px; font-weight:600; }
+    .t-cmd { fill:#1f2328; font-size:12.5px; font-weight:600; font-family:ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    .t-num { fill:#ffffff; font-size:11.5px; font-weight:700; }
+    .num { fill:#59636e; }
+    .t-main { fill:#0969da; font-size:12px; font-weight:600; }
+    .t-tun { fill:#1a7f37; font-size:12px; font-weight:600; }
+    .t-res { fill:#9a6700; font-size:12px; font-weight:600; }
+    .t-opt { fill:#8250df; font-size:12px; font-weight:600; }
+    .t-ctl { fill:#bc4c00; font-size:12px; font-weight:600; }
+    .t-bad { fill:#cf222e; font-size:12px; font-weight:600; }
+    .l-main { stroke:#0969da; }
+    .l-tun { stroke:#1a7f37; }
+    .l-cold { stroke:#1a7f37; stroke-dasharray:7 5; }
+    .l-res { stroke:#9a6700; stroke-dasharray:2 6; }
+    .l-opt { stroke:#8250df; stroke-dasharray:5 5; }
+    .l-ctl { stroke:#bc4c00; }
+    .l-ctld { stroke:#bc4c00; stroke-dasharray:4 4; }
+    .l-plain { stroke:#59636e; }
+    .l-bad { stroke:#cf222e; stroke-dasharray:6 5; }
+    .l-idle { stroke:#afb8c1; stroke-dasharray:3 6; }
+    .h-main { fill:#0969da; }
+    .h-tun { fill:#1a7f37; }
+    .h-cold { fill:#1a7f37; }
+    .h-res { fill:#9a6700; }
+    .h-opt { fill:#8250df; }
+    .h-ctl { fill:#bc4c00; }
+    .h-ctld { fill:#bc4c00; }
+    .h-plain { fill:#59636e; }
+    .b-run { fill:#1a7f37; }
+    .b-open { fill:#dafbe1; stroke:#1a7f37; stroke-width:1.5; }
+    .b-bad { fill:#ffebe9; stroke:#cf222e; stroke-width:1.5; stroke-dasharray:6 5; }
+    .dot-ctl { fill:#bc4c00; stroke:#ffffff; stroke-width:1.5; }
+    .tick { stroke:#afb8c1; stroke-width:1; stroke-dasharray:2 4; }
+    @media (prefers-color-scheme: dark) {
+      .bg { fill:#0d1117; stroke:#30363d; }
+      .zone { fill:#151b23; stroke:#30363d; }
+      .node { fill:#161b22; stroke:#3d444d; }
+      .core { fill:#121d2f; stroke:#4493f8; }
+      .exit { fill:#12261e; stroke:#3fb950; }
+      .cold { fill:#0d1117; stroke:#3fb950; }
+      .res { fill:#272115; stroke:#d29922; }
+      .opt { fill:#1f1630; stroke:#a371f7; }
+      .ctl { fill:#2a1a0c; stroke:#f0883e; }
+      .bad { fill:#2c1416; stroke:#f85149; }
+      .head { fill:#1c2128; stroke:#30363d; }
+      .t-title { fill:#f0f6fc; }
+      .t-sub { fill:#9198a1; }
+      .t-zone { fill:#9198a1; }
+      .t-name { fill:#f0f6fc; }
+      .t-det { fill:#9198a1; }
+      .t-txt { fill:#e6edf3; }
+      .t-lab { fill:#9198a1; }
+      .t-cmd { fill:#f0f6fc; }
+      .t-num { fill:#0d1117; }
+      .num { fill:#9198a1; }
+      .t-main { fill:#4493f8; }
+      .t-tun { fill:#3fb950; }
+      .t-res { fill:#d29922; }
+      .t-opt { fill:#a371f7; }
+      .t-ctl { fill:#f0883e; }
+      .t-bad { fill:#f85149; }
+      .l-main { stroke:#4493f8; }
+      .l-tun { stroke:#3fb950; }
+      .l-cold { stroke:#3fb950; }
+      .l-res { stroke:#d29922; }
+      .l-opt { stroke:#a371f7; }
+      .l-ctl { stroke:#f0883e; }
+      .l-ctld { stroke:#f0883e; }
+      .l-plain { stroke:#9198a1; }
+      .l-bad { stroke:#f85149; }
+      .l-idle { stroke:#484f58; }
+      .h-main { fill:#4493f8; }
+      .h-tun { fill:#3fb950; }
+      .h-cold { fill:#3fb950; }
+      .h-res { fill:#d29922; }
+      .h-opt { fill:#a371f7; }
+      .h-ctl { fill:#f0883e; }
+      .h-ctld { fill:#f0883e; }
+      .h-plain { fill:#9198a1; }
+      .b-run { fill:#3fb950; }
+      .b-open { fill:#12261e; stroke:#3fb950; }
+      .b-bad { fill:#2c1416; stroke:#f85149; }
+      .dot-ctl { fill:#f0883e; stroke:#0d1117; }
+      .tick { stroke:#484f58; }
+    }
+  </style>
+  <defs><marker id="a-main" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="h-main"/></marker><marker id="a-tun" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="h-tun"/></marker><marker id="a-cold" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="h-cold"/></marker><marker id="a-res" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="h-res"/></marker><marker id="a-opt" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="h-opt"/></marker><marker id="a-ctl" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="h-ctl"/></marker><marker id="a-ctld" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="h-ctld"/></marker><marker id="a-plain" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="h-plain"/></marker></defs>
+  <rect x="0.5" y="0.5" width="759" height="479" rx="10" class="bg"/>
+  <text x="20" y="30" class="t-title">Traffic flow</text>
+  <text x="20" y="50" class="t-sub">After ENTRY the route depends on the destination, not on how the device connected.</text>
+  <rect x="14" y="66" width="206" height="264" rx="10" class="zone"/>
+  <text x="26" y="85" class="t-zone">HOW DEVICES CONNECT</text>
+  <rect x="376" y="66" width="370" height="264" rx="10" class="zone"/>
+  <text x="388" y="85" class="t-zone">WHERE TRAFFIC GOES</text>
+  <rect x="240" y="132" width="118" height="136" rx="8" class="core"/>
+  <text x="299" y="162" class="t-name" text-anchor="middle">ENTRY</text>
+  <text x="299" y="190" class="t-txt" text-anchor="middle">cascade DNS</text>
+  <text x="299" y="214" class="t-txt" text-anchor="middle">domain lists</text>
+  <text x="299" y="238" class="t-txt" text-anchor="middle">path choice</text>
+  <rect x="24" y="92" width="186" height="62" rx="8" class="node"/>
+  <text x="117" y="119.75" class="t-name" text-anchor="middle">AmneziaWG</text>
+  <text x="117" y="137.25" class="t-det" text-anchor="middle">straight to ENTRY, UDP</text>
+  <path d="M210,123 L226,123 L226,170 L240,170" class="l l-main" stroke-width="2.2" marker-end="url(#a-main)"/>
+  <rect x="24" y="168" width="186" height="62" rx="8" class="res"/>
+  <text x="117" y="187.5" class="t-name" text-anchor="middle">VLESS → FRONT</text>
+  <text x="117" y="205" class="t-det" text-anchor="middle">over TLS when AmneziaWG is</text>
+  <text x="117" y="221.5" class="t-det" text-anchor="middle">blocked</text>
+  <path d="M210,199 L226,199 L226,200 L240,200" class="l l-res" stroke-width="2.2" marker-end="url(#a-res)"/>
+  <rect x="24" y="244" width="186" height="62" rx="8" class="res"/>
+  <text x="117" y="271.75" class="t-name" text-anchor="middle">VLESS → CDN → FRONT</text>
+  <text x="117" y="289.25" class="t-det" text-anchor="middle">in allowlist mode</text>
+  <path d="M210,275 L226,275 L226,230 L240,230" class="l l-res" stroke-width="2.2" marker-end="url(#a-res)"/>
+  <rect x="388" y="92" width="160" height="62" rx="8" class="exit"/>
+  <text x="468" y="119.75" class="t-name" text-anchor="middle">Active EXIT</text>
+  <text x="468" y="137.25" class="t-det" text-anchor="middle">AmneziaWG tunnel</text>
+  <rect x="570" y="92" width="166" height="62" rx="8" class="node"/>
+  <text x="653" y="111.5" class="t-name" text-anchor="middle">Foreign sites</text>
+  <text x="653" y="129" class="t-det" text-anchor="middle">see the EXIT or Cloudflare</text>
+  <text x="653" y="145.5" class="t-det" text-anchor="middle">address</text>
+  <path d="M358,170 L368,170 L368,123 L388,123" class="l l-tun" stroke-width="2.2" marker-end="url(#a-tun)"/>
+  <path d="M548,123 L570,123" class="l l-tun" stroke-width="2.2" marker-end="url(#a-tun)"/>
+  <rect x="388" y="168" width="160" height="62" rx="8" class="node"/>
+  <text x="468" y="187.5" class="t-name" text-anchor="middle">Direct from ENTRY</text>
+  <text x="468" y="205" class="t-det" text-anchor="middle">Russian networks and</text>
+  <text x="468" y="221.5" class="t-det" text-anchor="middle">domains</text>
+  <rect x="570" y="168" width="166" height="62" rx="8" class="node"/>
+  <text x="653" y="195.75" class="t-name" text-anchor="middle">Russian sites</text>
+  <text x="653" y="213.25" class="t-det" text-anchor="middle">see the ENTRY address</text>
+  <path d="M358,200 L368,200 L368,199 L388,199" class="l l-plain" stroke-width="2.2" marker-end="url(#a-plain)"/>
+  <path d="M548,199 L570,199" class="l l-plain" stroke-width="2.2" marker-end="url(#a-plain)"/>
+  <rect x="388" y="244" width="160" height="62" rx="8" class="opt"/>
+  <text x="468" y="263.5" class="t-name" text-anchor="middle">SOCKS5 proxy</text>
+  <text x="468" y="281" class="t-det" text-anchor="middle">optional: lists or all</text>
+  <text x="468" y="297.5" class="t-det" text-anchor="middle">Russian traffic</text>
+  <rect x="570" y="244" width="166" height="62" rx="8" class="node"/>
+  <text x="653" y="271.75" class="t-name" text-anchor="middle">Selected sites</text>
+  <text x="653" y="289.25" class="t-det" text-anchor="middle">see the proxy address</text>
+  <path d="M358,230 L368,230 L368,275 L388,275" class="l l-opt" stroke-width="2.2" marker-end="url(#a-opt)"/>
+  <path d="M548,275 L570,275" class="l l-opt" stroke-width="2.2" marker-end="url(#a-opt)"/>
+  <rect x="14" y="346" width="238" height="120.5" rx="8" class="node"/>
+  <text x="26" y="370" class="t-name">Bypassing the cascade</text>
+  <text x="26" y="388" class="t-det">Domains marked “direct” in a</text>
+  <text x="26" y="404.5" class="t-det">VLESS profile leave from the device</text>
+  <text x="26" y="421" class="t-det">itself: the site sees the device's</text>
+  <text x="26" y="437.5" class="t-det">address.</text>
+  <rect x="261" y="346" width="238" height="120.5" rx="8" class="node"/>
+  <text x="273" y="370" class="t-name">DNS</text>
+  <text x="273" y="388" class="t-det">A device asks only the ENTRY</text>
+  <text x="273" y="404.5" class="t-det">resolver inside the tunnel. Russian</text>
+  <text x="273" y="421" class="t-det">names go to a Russian resolver, the</text>
+  <text x="273" y="437.5" class="t-det">rest to the EXIT resolver or DoT</text>
+  <text x="273" y="454" class="t-det">servers.</text>
+  <rect x="508" y="346" width="238" height="120.5" rx="8" class="node"/>
+  <text x="520" y="370" class="t-name">No working EXIT</text>
+  <text x="520" y="388" class="t-det">Foreign traffic is rejected at ENTRY</text>
+  <text x="520" y="404.5" class="t-det">and never leaves from the ENTRY</text>
+  <text x="520" y="421" class="t-det">address.</text>
+</svg>

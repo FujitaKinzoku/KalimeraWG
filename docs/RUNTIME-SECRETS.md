@@ -91,7 +91,7 @@ kalimera-secretctl unlock \
 Не храните резервную долю рядом с диском сервера: сочетание локальной и
 резервной долей отменит защиту копии этого диска.
 
-## Второй EXIT
+## Резервный EXIT
 
 Резервный EXIT (см. [standby-exit.md](standby-exit.md)) - полноправный держатель
 доли. Команда `kalimera-deploy --resume --enable-standby-exit` создаёт ему

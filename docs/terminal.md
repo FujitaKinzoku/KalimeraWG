@@ -6,6 +6,85 @@ KalimeraWG настраивает одинаковое интерактивно�
 `ubuntu-server-bootstrap-v15` и перенесено в отдельную идемпотентную роль
 Ansible `terminal`.
 
+## Экраны
+
+Изображения ниже - вывод настоящих программ на демонстрационном каскаде: FRONT, ENTRY и
+три EXIT, адреса и имена условные. Снимки делает `scripts/docs/make_screens.py`,
+поэтому экраны совпадают с тем, что печатает сервер; числа на них получены от
+подставных проверок.
+
+**Главное меню.** `kalimera`: состояние каскада вверху, ниже разделы действий.
+
+<p align="center">
+  <picture>
+    <source media="(max-width: 600px)" srcset="../assets/screen-menu-mobile.svg">
+    <img src="../assets/screen-menu.svg" alt="Терминал: меню kalimera с состоянием каскада и разделами действий" width="760">
+  </picture>
+</p>
+
+**Карта каскада.** `kalimera-status --cascade`: путь трафика, связи, серверы с ревизиями, управление и итог.
+
+<p align="center">
+  <picture>
+    <source media="(max-width: 600px)" srcset="../assets/screen-cascade-map-mobile.svg">
+    <img src="../assets/screen-cascade-map.svg" alt="Терминал: карта каскада с путём трафика, связями, серверами и ревизиями" width="760">
+  </picture>
+</p>
+
+**Состояние сервера.** `kalimera-status` на ENTRY: место в каскаде, клиенты, маршруты, DNS и компоненты. Показана верхняя часть экрана.
+
+<p align="center">
+  <picture>
+    <source media="(max-width: 600px)" srcset="../assets/screen-server-mobile.svg">
+    <img src="../assets/screen-server.svg" alt="Терминал: экран состояния сервера ENTRY" width="760">
+  </picture>
+</p>
+
+**Устройства.** `vless-user status`: какие устройства уже скачали нынешнюю версию подписки.
+
+<p align="center">
+  <picture>
+    <source media="(max-width: 600px)" srcset="../assets/screen-devices-mobile.svg">
+    <img src="../assets/screen-devices.svg" alt="Терминал: устройства VLESS и состояние их подписок" width="760">
+  </picture>
+</p>
+
+**Пути до EXIT.** `exit-path status`: действующий путь, правила выбора, последние замеры скорости и состояние каждого EXIT. Показана верхняя часть экрана.
+
+<p align="center">
+  <picture>
+    <source media="(max-width: 600px)" srcset="../assets/screen-paths-mobile.svg">
+    <img src="../assets/screen-paths.svg" alt="Терминал: exit-path status с тремя путями и замерами скорости" width="760">
+  </picture>
+</p>
+
+**Ревизии конфигурации.** Та же карта, когда один сервер отстал: его ревизия отличается, а в разделе проблем названа команда, которая его выравнивает.
+
+<p align="center">
+  <picture>
+    <source media="(max-width: 600px)" srcset="../assets/screen-revisions-mobile.svg">
+    <img src="../assets/screen-revisions.svg" alt="Терминал: карта каскада, где третий EXIT отстаёт по ревизии" width="760">
+  </picture>
+</p>
+
+**Проверка каскада.** `cascade-check`: строки проверок по серверам и итог одной рамкой. Показана часть вывода: конец отчёта FRONT и начало итога.
+
+<p align="center">
+  <picture>
+    <source media="(max-width: 600px)" srcset="../assets/screen-diagnostics-mobile.svg">
+    <img src="../assets/screen-diagnostics.svg" alt="Терминал: cascade-check, строки проверок и итоговая рамка" width="760">
+  </picture>
+</p>
+
+**Журнал операций.** `kalimera-deploy --journal`: запуски установщика с ревизией до и после и итогом.
+
+<p align="center">
+  <picture>
+    <source media="(max-width: 600px)" srcset="../assets/screen-journal-mobile.svg">
+    <img src="../assets/screen-journal.svg" alt="Терминал: журнал операций контроллера" width="760">
+  </picture>
+</p>
+
 ## Что устанавливается
 
 - закреплённая ревизия `ble.sh` `d69e4d549a1881a37300fe6b4a05478bd9157dfc`;
@@ -54,7 +133,7 @@ Backspace редактирует строку, Enter корректно обра
 действия всех серверов каскада: заходить на FRONT и EXIT не требуется.
 
 ```text
-KalimeraWG · меню                                                      ENTRY · v3.13.0
+KalimeraWG · меню                                                      ENTRY · v4.0.0
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
 ▌ КАСКАД ────────────────────────────────────────────── связь проверена 16:22:14 UTC
@@ -133,7 +212,7 @@ kalimera-status --cascade --json     # те же сведения для про�
 ```
 
 ```text
-KalimeraWG · карта каскада                                                   ENTRY · v3.13.0
+KalimeraWG · карта каскада                                                   ENTRY · v4.0.0
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
 ▌ ПУТЬ ТРАФИКА ────────────────────────────────────────────────────────────────────── сейчас
@@ -303,9 +382,10 @@ vless-user direct phone,tablet exclude example.com   # свой список с�
 exit-warp status                     # выполняется на основном EXIT
 kalimera-on front awg-health --strict
 kalimera-on exit2 exit-warp status   # exit2 - резервный EXIT
+kalimera-on exit3 exit-warp status   # exit3 - третий EXIT
 ```
 
-`kalimera-on front|exit|exit2 КОМАНДА` выполняет на другом сервере любую команду
+`kalimera-on front|exit|exit2|exit3 КОМАНДА` выполняет на другом сервере любую команду
 из списка `kalimera-on` (его печатает отказ и раздел «Как устроено меню»):
 проверки, состояние, обновления, `vless-user`, `exit-warp`, `self-heal` и
 другие. Правило одно:
@@ -377,7 +457,7 @@ AmneziaWG верен, пока устройство спрашивает DNS у 
 Экран состояния на ENTRY:
 
 ```text
-KalimeraWG · состояние сервера                                         ENTRY · v3.12.0
+KalimeraWG · состояние сервера                                         ENTRY · v4.0.0
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
 ▌ КАСКАД ─────────────────────────────────────────────────────────────────────────────
@@ -399,9 +479,9 @@ KalimeraWG · состояние сервера                                 
 ```
 
 - **Что показано, зависит от роли сервера и от включённых функций.** На ENTRY
-  видны оба EXIT с состоянием путей от переключателя, FRONT и CDN, входы для
-  клиентов, маршруты и DNS. На EXIT - его место в каскаде (основной или
-  резервный) и канал от ENTRY; клиентов и DNS там нет, они управляются на ENTRY.
+  видны все EXIT с состоянием путей от переключателя, FRONT и CDN, входы для
+  клиентов, маршруты и DNS. На EXIT - его место в каскаде (основной, резервный
+  или третий) и канал от ENTRY; клиентов и DNS там нет, они управляются на ENTRY.
   На FRONT - входы, число пользователей VLESS и канал до ENTRY. Без резервного
   EXIT, FRONT, RU-прокси или профилей mobile и old их строк в разделах о
   состоянии нет: о том, что они выключены, говорит раздел «КОМПОНЕНТЫ».
@@ -417,7 +497,8 @@ KalimeraWG · состояние сервера                                 
   EXIT, в его строке на экране ENTRY стоит пометка «предпочитаемый путь», а
   `exit-path status` показывает строку «Предпочитаемый путь». Трафик на таком
   резервном EXIT замечанием не считается. В справочнике ENTRY команда
-  `exit-path prefer standby|primary` стоит рядом с `exit-path use`.
+  `exit-path prefer standby|primary` (с третьим EXIT - `standby|primary|third`)
+  стоит рядом с `exit-path use`.
 - **Обратная проверка** (`kalimera-deploy --resume --enable-reverse-probe`,
   [reverse-probe.md](reverse-probe.md)) добавляет на экран EXIT строку «Обратная
   проверка», но только пока ENTRY не слышен: сколько он молчит, сколько запросов
@@ -489,6 +570,7 @@ Telegram-токены не читаются и не выводятся. В до�
 | Компонент | Флаг включения | На каких серверах показан |
 |---|---|---|
 | Резервный EXIT | `--enable-standby-exit` | ENTRY, EXIT |
+| Третий EXIT | `--enable-third-exit` | ENTRY, EXIT |
 | Холодный резерв | `--enable-cold-standby` | ENTRY, EXIT |
 | Запасной транспорт внутри TLS | `--enable-fallback-transport` | ENTRY, EXIT |
 | Уход с пути, который теряет пакеты | `--enable-loss-switch` | ENTRY |
@@ -500,13 +582,17 @@ Telegram-токены не читаются и не выводятся. В до�
 | Выход через Cloudflare WARP | `--enable-exit-warp` | ENTRY, EXIT |
 | Zero Trust для WARP | `--enable-warp-zero-trust` | ENTRY, EXIT |
 | Российский SOCKS5-прокси | `--enable-ru-proxy` | ENTRY |
+| Автонастройка SOAX | `--enable-soax-auto` | ENTRY |
+| Обход отказов SOAX | `--enable-proxy-refusal-fallback` | ENTRY |
 | Уведомления в Telegram | `--enable-telegram` | ENTRY, EXIT, FRONT |
 | Резервный вход VLESS через FRONT | `--enable-front` | ENTRY |
 | Сайт в корне FRONT | `--enable-front-site` | ENTRY, FRONT |
 | Профиль mobile/AWG3+ | `--enable-mobile` | ENTRY |
 
-Холодный резерв, запасной транспорт, уход с пути, который теряет пакеты, и
-обратная проверка работают только с резервным EXIT, сайт - только с FRONT.
+Третий EXIT, холодный резерв, запасной транспорт, уход с пути, который теряет
+пакеты, выбор самого быстрого пути и обратная проверка работают только с
+резервным EXIT; Zero Trust - только с выходом через WARP; автонастройка SOAX и
+обход отказов SOAX - только с российским прокси; сайт - только с FRONT.
 Первый пакет в форме ответа DNS считается включённым, когда такой пакет у канала
 до каждого EXIT и у клиентских профилей. Маскировка размеров пакетов - когда она
 включена на канале до EXIT и в профиле mobile/AWG3+, если этот профиль есть.
@@ -539,7 +625,7 @@ Telegram-токены не читаются и не выводятся. В до�
 выравниваются, заголовки становятся разделами, таблица остаётся таблицей,
 строка «Итог:» уходит в рамку внизу.
 
-`exit-path status` разделён на действующий путь, основной и резервный EXIT,
+`exit-path status` разделён на действующий путь, каждый EXIT,
 переключения и отказы (таблицей, с точным временем начала) и итоговую таблицу
 состояния путей.
 

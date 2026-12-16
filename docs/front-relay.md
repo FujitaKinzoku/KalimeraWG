@@ -16,8 +16,10 @@ FRONT - управляемый сервер каскада с теми же за
 | 7. Диагностика | `kalimera-test`, health и terminal status проверяют роль сервера, TLS endpoint и согласованность реестра пользователей |
 | 8. Приёмка | реальные проверки Xray, Nginx, JSON-экспорта, миграции и неизменности allowlist-транспорта входят в validate |
 
-Подписки отсутствуют. Клиент получает отдельный JSON для direct или CDN,
-который выводится после создания и повторно доступен только через явный экспорт.
+Открытой HTTP-подписки нет. Клиент получает отдельный JSON для direct или CDN:
+он выводится после создания и повторно доступен через явный экспорт. Чтобы
+профиль обновлялся сам, устройству выдаётся подписка внутри туннеля
+(`vless-user subscription`, раздел «Подписка: профиль обновляется сам»).
 
 Каждый управляемый FRONT по умолчанию использует два согласованных уровня:
 
@@ -78,7 +80,7 @@ Unbound (DoT за рубежом либо DNS через EXIT). DNS-сервер
 имя сайта, а не адрес. Запросы к ним идут через туннель, и backend отвечает на
 них сам (см. ниже). В профиле `vless-user auto` напрямую, мимо туннеля,
 разрешаются только имена серверов каскадов: эти серверы DNS ограничены их
-именами (`domains`, `skipFallback`). До выпуска 3.12.2 напрямую к ним уходило
+именами (`domains`, `skipFallback`). До выпуска 4.0.0 напрямую к ним уходило
 любое имя, которое попадало в DNS Xray, и зарубежный сайт проверки DNS видел
 Yandex; такой профиль нужно выдать заново.
 
@@ -424,9 +426,9 @@ CDN получил профиль пробного пользователя. У�
 (имя занято, пользователя нет, удаление всех) случается до первого изменения.
 
 ```bash
-vless-user create Marina_phone Ksenya_phone Pasha        # режим - последним словом: ... direct
-vless-user subscription Marina_phone Ksenya_phone Pasha --open 24
-vless-user delete Di1 Di2 Di3 Di4 Reserve --yes
+vless-user create phone tablet laptop        # режим - последним словом: ... direct
+vless-user subscription phone tablet laptop --open 24
+vless-user delete old1 old2 old3 --yes
 ```
 
 Для нескольких имён `create` печатает таблицу (другой программе - строки
@@ -444,7 +446,7 @@ vless-user delete Di1 Di2 Di3 Di4 Reserve --yes
 1. На резервном каскаде (на его FRONT или с его ENTRY):
 
    ```bash
-   vless-user bundle My_phone Marina_phone Ksenya_phone Pasha
+   vless-user bundle phone tablet laptop router
    ```
 
    Недостающие пользователи создаются (Xray перезапускается один раз), и
@@ -503,10 +505,10 @@ FRONT, аплинк не GET с телом.
 меняется всё, кроме того, что задано для него отдельно.
 
 ```bash
-vless-user direct My_phone,Marina_phone exclude example.com   # двум устройствам
+vless-user direct phone,tablet exclude example.com   # двум устройствам
 vless-user profiles --all auto,main,reserve                   # набор для всех
-vless-user profiles Pasha auto                                # Pasha - только AUTO
-vless-user profiles Pasha common                              # снова как у всех
+vless-user profiles laptop auto                               # laptop - только AUTO
+vless-user profiles laptop common                             # снова как у всех
 vless-user status                                             # кто уже скачал
 ```
 

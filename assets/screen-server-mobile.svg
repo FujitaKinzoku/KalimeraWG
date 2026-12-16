@@ -1,0 +1,90 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="390" height="694" viewBox="0 0 390 694" role="img" aria-labelledby="title">
+  <title id="title">Экран состояния сервера ENTRY</title>
+  <style>text { font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", "DejaVu Sans Mono", monospace; font-size: 10.28px; fill: #e6edf3; white-space: pre; } .bar { font-size: 11px; fill: #8b949e; }</style>
+  <rect x="0.5" y="0.5" width="389" height="693" rx="10" fill="#0d1117" stroke="#30363d"/>
+  <path d="M0.5,26 L389.5,26" stroke="#30363d" fill="none"/>
+  <path d="M10.5,0.5 H379.5 A10,10 0 0 1 389.5,10.5 V26 H0.5 V10.5 A10,10 0 0 1 10.5,0.5 z" fill="#161b22"/>
+  <circle cx="16" cy="13.0" r="4.5" fill="#484f58"/><circle cx="32" cy="13.0" r="4.5" fill="#484f58"/><circle cx="48" cy="13.0" r="4.5" fill="#484f58"/>
+  <text x="195.0" y="17.0" text-anchor="middle" class="bar">kalimera-status</text>
+  <text x="10.00" y="50.51" fill="#bc8cff" font-weight="700" textLength="61.67" lengthAdjust="spacingAndGlyphs">KalimeraWG</text>
+  <text x="77.83" y="50.51" fill="#8b949e" textLength="12.33" lengthAdjust="spacingAndGlyphs">· </text>
+  <text x="90.17" y="50.51" fill="#f0f6fc" font-weight="700" textLength="104.83" lengthAdjust="spacingAndGlyphs">состояние сервера</text>
+  <text x="287.50" y="50.51" fill="#8b949e" textLength="86.33" lengthAdjust="spacingAndGlyphs">ENTRY · v4.0.0</text>
+  <path d="M10.00,61.90 L373.83,61.90" stroke="#8b949e" stroke-width="2" fill="none"/>
+  <rect x="10.00" y="85.55" width="3.08" height="11.10" fill="#bc8cff"/>
+  <text x="22.33" y="94.31" fill="#39c5cf" font-weight="700" textLength="37.00" lengthAdjust="spacingAndGlyphs">КАСКАД</text>
+  <path d="M65.50,91.10 L373.83,91.10" stroke="#8b949e" stroke-width="1" fill="none"/>
+  <text x="22.33" y="108.91" fill="#8b949e" textLength="117.17" lengthAdjust="spacingAndGlyphs">ENTRY · этот сервер</text>
+  <circle cx="161.08" cy="105.70" r="2.59" fill="#3fb950" stroke="#3fb950" stroke-width="1.2"/>
+  <text x="170.33" y="108.91" textLength="166.50" lengthAdjust="spacingAndGlyphs">kalimera@192.0.2.10:56777 ·</text>
+  <text x="170.33" y="123.51" textLength="80.17" lengthAdjust="spacingAndGlyphs">работает 6 дн</text>
+  <text x="22.33" y="138.11" fill="#8b949e" textLength="80.17" lengthAdjust="spacingAndGlyphs">EXIT основной</text>
+  <circle cx="161.08" cy="134.90" r="2.59" fill="none" stroke="#8b949e" stroke-width="1.2"/>
+  <text x="170.33" y="138.11" fill="#8b949e" textLength="178.83" lengthAdjust="spacingAndGlyphs">198.51.100.20:443 · AmneziaWG</text>
+  <text x="170.33" y="152.71" fill="#8b949e" textLength="203.50" lengthAdjust="spacingAndGlyphs">kernel · холодный резерв, туннель</text>
+  <text x="170.33" y="167.31" fill="#8b949e" textLength="37.00" lengthAdjust="spacingAndGlyphs">закрыт</text>
+  <text x="22.33" y="181.91" fill="#8b949e" textLength="86.33" lengthAdjust="spacingAndGlyphs">EXIT резервный</text>
+  <circle cx="161.08" cy="178.70" r="2.59" fill="none" stroke="#8b949e" stroke-width="1.2"/>
+  <text x="170.33" y="181.91" fill="#8b949e" textLength="191.17" lengthAdjust="spacingAndGlyphs">198.51.100.40 · awg4 · холодный</text>
+  <text x="170.33" y="196.51" fill="#8b949e" textLength="135.67" lengthAdjust="spacingAndGlyphs">резерв, туннель закрыт</text>
+  <text x="22.33" y="211.11" fill="#8b949e" textLength="67.83" lengthAdjust="spacingAndGlyphs">EXIT третий</text>
+  <circle cx="161.08" cy="207.90" r="2.59" fill="#3fb950" stroke="#3fb950" stroke-width="1.2"/>
+  <text x="170.33" y="211.11" textLength="166.50" lengthAdjust="spacingAndGlyphs">203.0.113.60 · awg5 · несёт</text>
+  <text x="170.33" y="225.71" textLength="141.83" lengthAdjust="spacingAndGlyphs">трафик · задержка 29 мс</text>
+  <text x="22.33" y="240.31" fill="#8b949e" textLength="30.83" lengthAdjust="spacingAndGlyphs">FRONT</text>
+  <circle cx="161.08" cy="237.10" r="2.59" fill="#3fb950" stroke="#3fb950" stroke-width="1.2"/>
+  <text x="170.33" y="240.31" textLength="178.83" lengthAdjust="spacingAndGlyphs">origin.example.com · приём от</text>
+  <text x="170.33" y="254.91" textLength="135.67" lengthAdjust="spacingAndGlyphs">FRONT на ENTRY активен</text>
+  <text x="22.33" y="269.51" fill="#8b949e" textLength="18.50" lengthAdjust="spacingAndGlyphs">CDN</text>
+  <circle cx="161.08" cy="266.30" r="2.59" fill="#39c5cf" stroke="#39c5cf" stroke-width="1.2"/>
+  <text x="170.33" y="269.51" textLength="203.50" lengthAdjust="spacingAndGlyphs">cdn.example.net · состояние ready</text>
+  <rect x="10.00" y="289.95" width="3.08" height="11.10" fill="#bc8cff"/>
+  <text x="22.33" y="298.71" fill="#39c5cf" font-weight="700" textLength="37.00" lengthAdjust="spacingAndGlyphs">СЕЙЧАС</text>
+  <path d="M65.50,295.50 L373.83,295.50" stroke="#8b949e" stroke-width="1" fill="none"/>
+  <text x="22.33" y="313.31" fill="#8b949e" textLength="43.17" lengthAdjust="spacingAndGlyphs">Клиенты</text>
+  <circle cx="161.08" cy="310.10" r="2.59" fill="#39c5cf" stroke="#39c5cf" stroke-width="1.2"/>
+  <text x="170.33" y="313.31" textLength="160.33" lengthAdjust="spacingAndGlyphs">AmneziaWG: на связи 5 из 7</text>
+  <text x="170.33" y="327.91" textLength="166.50" lengthAdjust="spacingAndGlyphs">(основной 4/5 · mobile 1/2)</text>
+  <text x="22.33" y="342.51" fill="#8b949e" textLength="43.17" lengthAdjust="spacingAndGlyphs">Ресурсы</text>
+  <circle cx="161.08" cy="339.30" r="2.59" fill="#3fb950" stroke="#3fb950" stroke-width="1.2"/>
+  <text x="170.33" y="342.51" textLength="191.17" lengthAdjust="spacingAndGlyphs">нагрузка 0.18 на 2 яд. · память</text>
+  <text x="170.33" y="357.11" textLength="86.33" lengthAdjust="spacingAndGlyphs">37% · диск 21%</text>
+  <text x="22.33" y="371.71" fill="#8b949e" textLength="74.00" lengthAdjust="spacingAndGlyphs">Конфигурация</text>
+  <circle cx="161.08" cy="368.50" r="2.59" fill="#39c5cf" stroke="#39c5cf" stroke-width="1.2"/>
+  <text x="170.33" y="371.71" textLength="178.83" lengthAdjust="spacingAndGlyphs">ревизия df7eeabd21b9 · версия</text>
+  <text x="170.33" y="386.31" textLength="104.83" lengthAdjust="spacingAndGlyphs">4.0.0 · применена</text>
+  <text x="170.33" y="400.91" textLength="123.33" lengthAdjust="spacingAndGlyphs">2026-12-15T11:52:38Z</text>
+  <rect x="10.00" y="421.35" width="3.08" height="11.10" fill="#bc8cff"/>
+  <text x="22.33" y="430.11" fill="#39c5cf" font-weight="700" textLength="43.17" lengthAdjust="spacingAndGlyphs">КЛИЕНТЫ</text>
+  <path d="M71.67,426.90 L373.83,426.90" stroke="#8b949e" stroke-width="1" fill="none"/>
+  <text x="22.33" y="444.71" fill="#8b949e" textLength="98.67" lengthAdjust="spacingAndGlyphs">Основной профиль</text>
+  <circle cx="161.08" cy="441.50" r="2.59" fill="#39c5cf" stroke="#39c5cf" stroke-width="1.2"/>
+  <text x="170.33" y="444.71" textLength="185.00" lengthAdjust="spacingAndGlyphs">192.0.2.10:443/UDP · AmneziaWG</text>
+  <text x="22.33" y="459.31" fill="#8b949e" textLength="74.00" lengthAdjust="spacingAndGlyphs">mobile/AWG3+</text>
+  <circle cx="161.08" cy="456.10" r="2.59" fill="#3fb950" stroke="#3fb950" stroke-width="1.2"/>
+  <text x="170.33" y="459.31" textLength="185.00" lengthAdjust="spacingAndGlyphs">192.0.2.10:8443/UDP · AWG 3.1,</text>
+  <text x="170.33" y="473.91" textLength="141.83" lengthAdjust="spacingAndGlyphs">полный профиль; включён</text>
+  <text x="22.33" y="488.51" fill="#8b949e" textLength="30.83" lengthAdjust="spacingAndGlyphs">VLESS</text>
+  <circle cx="161.08" cy="485.30" r="2.59" fill="#39c5cf" stroke="#39c5cf" stroke-width="1.2"/>
+  <text x="170.33" y="488.51" textLength="160.33" lengthAdjust="spacingAndGlyphs">через FRONT; пользователи:</text>
+  <text x="170.33" y="503.11" textLength="117.17" lengthAdjust="spacingAndGlyphs">vless-user на FRONT</text>
+  <rect x="10.00" y="523.55" width="3.08" height="11.10" fill="#bc8cff"/>
+  <text x="22.33" y="532.31" fill="#39c5cf" font-weight="700" textLength="86.33" lengthAdjust="spacingAndGlyphs">МАРШРУТЫ И DNS</text>
+  <path d="M114.83,529.10 L373.83,529.10" stroke="#8b949e" stroke-width="1" fill="none"/>
+  <text x="22.33" y="546.91" fill="#8b949e" textLength="98.67" lengthAdjust="spacingAndGlyphs">Основной маршрут</text>
+  <text x="158.00" y="546.91" textLength="166.50" lengthAdjust="spacingAndGlyphs">VPN-клиент → ENTRY → EXIT →</text>
+  <text x="158.00" y="561.51" textLength="49.33" lengthAdjust="spacingAndGlyphs">Интернет</text>
+  <text x="22.33" y="576.11" fill="#8b949e" textLength="55.50" lengthAdjust="spacingAndGlyphs">RU-трафик</text>
+  <text x="158.00" y="576.11" textLength="178.83" lengthAdjust="spacingAndGlyphs">VPN-клиент → ENTRY → Интернет</text>
+  <text x="22.33" y="590.71" fill="#8b949e" textLength="37.00" lengthAdjust="spacingAndGlyphs">RU DNS</text>
+  <text x="158.00" y="590.71" textLength="178.83" lengthAdjust="spacingAndGlyphs">Unbound DoT напрямую с ENTRY:</text>
+  <text x="158.00" y="605.31" textLength="185.00" lengthAdjust="spacingAndGlyphs">192.0.2.53@853#dns.example.com</text>
+  <text x="22.33" y="619.91" fill="#8b949e" textLength="74.00" lengthAdjust="spacingAndGlyphs">Основной DNS</text>
+  <text x="158.00" y="619.91" textLength="74.00" lengthAdjust="spacingAndGlyphs">Unbound DoT:</text>
+  <text x="158.00" y="634.51" textLength="209.67" lengthAdjust="spacingAndGlyphs">198.51.100.53@853#dns.example.net,</text>
+  <text x="158.00" y="649.11" textLength="197.33" lengthAdjust="spacingAndGlyphs">203.0.113.53@853#dns.example.org</text>
+  <text x="22.33" y="663.71" fill="#8b949e" textLength="18.50" lengthAdjust="spacingAndGlyphs">MTU</text>
+  <circle cx="161.08" cy="660.50" r="2.59" fill="#3fb950" stroke="#3fb950" stroke-width="1.2"/>
+  <text x="170.33" y="663.71" textLength="197.33" lengthAdjust="spacingAndGlyphs">внешний PMTU 1500 · туннель 1368</text>
+  <text x="170.33" y="678.31" textLength="172.67" lengthAdjust="spacingAndGlyphs">· клиенты 1368 · mobile 1368</text>
+</svg>

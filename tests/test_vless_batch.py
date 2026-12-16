@@ -127,13 +127,13 @@ def block_document(block: str) -> dict:
 
 class CreateTests(Cascade):
     def test_several_users_are_created_with_one_restart(self) -> None:
-        code, out, err = self.run_main("create", "Marina_phone", "Ksenya_phone", "Pasha")
+        code, out, err = self.run_main("create", "Mobile_phone", "Family_phone", "Panel")
         self.assertEqual(code, 0, err)
-        self.assertEqual(self.names(), ["phone", "tablet", "Marina_phone", "Ksenya_phone", "Pasha"])
+        self.assertEqual(self.names(), ["phone", "tablet", "Mobile_phone", "Family_phone", "Panel"])
         self.assertEqual(self.restarts, 1)
         self.assertEqual(self.synced, [self.names()])
         # Другой программе - строки «имя<TAB>режим», как у list; JSON профилей нет.
-        self.assertEqual(out.splitlines(), ["Marina_phone\tcdn", "Ksenya_phone\tcdn", "Pasha\tcdn"])
+        self.assertEqual(out.splitlines(), ["Mobile_phone\tcdn", "Family_phone\tcdn", "Panel\tcdn"])
         self.assertIn("Создано пользователей: 3", err)
         records = json.loads(self.state_file.read_text(encoding="utf-8"))["users"]
         self.assertEqual(len({record["id"] for record in records}), 5)
@@ -188,8 +188,8 @@ class CreateTests(Cascade):
         self.assertEqual(self.state_file.read_bytes(), before)
         self.assertEqual(self.restarts, 0)
         # Имена, на режим не похожие, и одно слово - как раньше.
-        code, out, err = self.run_main("create", "Dan", "Pasha")
-        self.assertEqual((code, out.splitlines()), (0, ["Dan\tcdn", "Pasha\tcdn"]), err)
+        code, out, err = self.run_main("create", "Dev", "Panel")
+        self.assertEqual((code, out.splitlines()), (0, ["Dev\tcdn", "Panel\tcdn"]), err)
         code, _out, err = self.run_main("create", "CDN")
         self.assertEqual(code, 0, err)
         self.assertIn("CDN", self.names())
@@ -216,24 +216,24 @@ class CreateTests(Cascade):
 class DeleteTests(Cascade):
     def setUp(self) -> None:
         super().setUp()
-        extra = [{"name": name, "id": str(uuid.uuid4()), "mode": "cdn"} for name in ("Di1", "Di2", "Reserve")]
+        extra = [{"name": name, "id": str(uuid.uuid4()), "mode": "cdn"} for name in ("Aux1", "Aux2", "Reserve")]
         self.users = self.users + extra
         self.save_users(self.users)
 
     def test_several_users_are_deleted_with_one_restart_and_forgotten(self) -> None:
-        self.ns["save_tokens"]({"Di1": "A" * 43, "phone": "B" * 43})
-        code, out, err = self.run_main("delete", "Di1", "Di2", "Reserve", "--yes")
+        self.ns["save_tokens"]({"Aux1": "A" * 43, "phone": "B" * 43})
+        code, out, err = self.run_main("delete", "Aux1", "Aux2", "Reserve", "--yes")
         self.assertEqual(code, 0, err)
         self.assertEqual(self.names(), ["phone", "tablet"])
         self.assertEqual(self.restarts, 1)
-        self.assertIn("Удалено пользователей: 3 (Di1, Di2, Reserve)", out)
+        self.assertIn("Удалено пользователей: 3 (Aux1, Aux2, Reserve)", out)
         self.assertEqual(self.tokens(), {"phone": "B" * 43})
 
     def test_unknown_name_or_no_yes_or_everyone_deletes_nothing(self) -> None:
         before = self.state_file.read_bytes()
-        cases = ((("delete", "Di1", "ghost", "--yes"), "Не найдены: ghost. Ничего не удалено."),
-                 (("delete", "Di1", "Di2"), "повторите команду с --yes"),
-                 (("delete", "phone", "tablet", "Di1", "Di2", "Reserve", "--yes"), "Нельзя удалить всех"))
+        cases = ((("delete", "Aux1", "ghost", "--yes"), "Не найдены: ghost. Ничего не удалено."),
+                 (("delete", "Aux1", "Aux2"), "повторите команду с --yes"),
+                 (("delete", "phone", "tablet", "Aux1", "Aux2", "Reserve", "--yes"), "Нельзя удалить всех"))
         for argv, message in cases:
             with self.subTest(argv=argv):
                 code, _out, err = self.run_main(*argv)
@@ -243,21 +243,21 @@ class DeleteTests(Cascade):
         self.assertEqual(self.restarts, 0)
 
     def test_many_names_are_forgotten_in_one_pass(self) -> None:
-        self.ns["save_tokens"]({"Di1": "A" * 43, "Di2": "C" * 43, "phone": "B" * 43})
+        self.ns["save_tokens"]({"Aux1": "A" * 43, "Aux2": "C" * 43, "phone": "B" * 43})
         saves: list = []
         rebuilds: list = []
         original_save, original_refresh = self.ns["save_tokens"], self.ns["refresh_subscriptions_quietly"]
         self.ns["save_tokens"] = lambda tokens: (saves.append(dict(tokens)), original_save(tokens))
         self.ns["refresh_subscriptions_quietly"] = lambda users, settings: (rebuilds.append(len(users)),
                                                                             original_refresh(users, settings))
-        code, _out, err = self.run_main("delete", "Di1", "Di2", "Reserve", "--yes")
+        code, _out, err = self.run_main("delete", "Aux1", "Aux2", "Reserve", "--yes")
         self.assertEqual(code, 0, err)
         self.assertEqual(saves, [{"phone": "B" * 43}])
         self.assertEqual(rebuilds, [2])
 
     def test_single_delete_keeps_its_messages(self) -> None:
-        code, out, _err = self.run_main("delete", "Di1", "--yes")
-        self.assertEqual((code, out.strip()), (0, "Пользователь Di1 удалён"))
+        code, out, _err = self.run_main("delete", "Aux1", "--yes")
+        self.assertEqual((code, out.strip()), (0, "Пользователь Aux1 удалён"))
         code, _out, err = self.run_main("delete", "ghost", "--yes")
         self.assertEqual(code, 2)
         self.assertIn("Пользователь ghost не найден", err)
@@ -321,19 +321,19 @@ class TerminalScreenTests(Cascade):
     """В терминале - таблица и итог; ссылки печатаются целиком, без переноса."""
 
     def test_created_users_and_opened_links(self) -> None:
-        code, out, err = self.run_main("create", "Marina_phone", "Pasha", style="fancy")
+        code, out, err = self.run_main("create", "Mobile_phone", "Panel", style="fancy")
         self.assertEqual(code, 0, err)
         self.assertIn("новые пользователи VLESS", out)
-        self.assertRegex(out, r"Marina_phone\s+через CDN")
+        self.assertRegex(out, r"Mobile_phone\s+через CDN")
         self.assertIn("создано пользователей: 2, Xray перезапущен один раз", out)
-        code, out, err = self.run_main("subscription", "phone", "Pasha", "--open", "6", style="fancy")
+        code, out, err = self.run_main("subscription", "phone", "Panel", "--open", "6", style="fancy")
         self.assertEqual(code, 0, err)
         tokens = self.tokens()
-        for name in ("phone", "Pasha"):
+        for name in ("phone", "Panel"):
             self.assertIn(f"https://{ORIGIN}/{tokens[name]}", out)
         self.assertIn("ССЫЛКИ", out)
         self.assertIn("открыты на 6 ч для ОДНОГО скачивания каждая", out)
-        self.assertRegex(out, r"Pasha\s+MAIN\s+-\s+(\x1b\[[0-9;]*m)?до \d\d:\d\d по часам сервера")
+        self.assertRegex(out, r"Panel\s+MAIN\s+-\s+(\x1b\[[0-9;]*m)?до \d\d:\d\d по часам сервера")
         # Итог стоит последним: после него ничего не печатается.
         self.assertLess(out.index("ССЫЛКИ"), out.index("открыты на 6 ч"))
 
@@ -347,23 +347,23 @@ class BundleTests(Cascade):
         self.settings_file.write_text(json.dumps(self.settings), encoding="utf-8")
 
     def test_bundle_creates_missing_users_once_and_prints_one_block(self) -> None:
-        code, out, err = self.run_main("bundle", "phone", "Marina_phone", "Pasha")
+        code, out, err = self.run_main("bundle", "phone", "Mobile_phone", "Panel")
         self.assertEqual(code, 0, err)
-        self.assertEqual(self.names(), ["phone", "tablet", "Marina_phone", "Pasha"])
+        self.assertEqual(self.names(), ["phone", "tablet", "Mobile_phone", "Panel"])
         self.assertEqual(self.restarts, 1)
         lines = out.strip().splitlines()
         self.assertEqual(lines[0], "-----BEGIN KALIMERA VLESS RESERVES-----")
         self.assertEqual(lines[-1], "-----END KALIMERA VLESS RESERVES-----")
         self.assertTrue(all(len(line) <= 64 for line in lines[1:-1]))
         document = block_document(out)
-        self.assertEqual(sorted(document["profiles"]), ["Marina_phone", "Pasha", "phone"])
+        self.assertEqual(sorted(document["profiles"]), ["Mobile_phone", "Panel", "phone"])
         self.assertEqual(document["from"], [RESERVE_EDGE])
         ids = {record["name"]: record["id"] for record in json.loads(self.state_file.read_text())["users"]}
         for name, outbound in document["profiles"].items():
             self.assertEqual(outbound["tag"], "proxy")
             self.assertEqual(outbound["settings"]["address"], RESERVE_EDGE)
             self.assertEqual(outbound["settings"]["id"], ids[name])
-        self.assertIn("Созданы пользователи: Marina_phone, Pasha", err)
+        self.assertIn("Созданы пользователи: Mobile_phone, Panel", err)
         self.assertIn("bundle-import", err)
 
     def test_bundle_of_existing_users_does_not_restart(self) -> None:
@@ -375,7 +375,7 @@ class BundleTests(Cascade):
         self.save_users([dict(self.users[0], mode="direct"), self.users[1]])
         self.settings["access_modes"] = ["cdn"]
         self.settings_file.write_text(json.dumps(self.settings), encoding="utf-8")
-        code, _out, err = self.run_main("bundle", "phone", "Pasha")
+        code, _out, err = self.run_main("bundle", "phone", "Panel")
         self.assertEqual(code, 2)
         self.assertIn("выключен на FRONT", err)
         self.assertEqual(self.names(), ["phone", "tablet"])
@@ -396,20 +396,20 @@ class ImportTests(Cascade):
         return out
 
     def test_import_creates_users_remembers_reserves_and_opens_links(self) -> None:
-        block = self.bundle("phone", "Marina_phone", "Pasha")
+        block = self.bundle("phone", "Mobile_phone", "Panel")
         pasted = "скопировано из терминала VK:\n" + block + "\nvk$ \n"
         code, out, err = self.run_main("bundle-import", "--open", "24", stdin=pasted.encode("utf-8"))
         self.assertEqual(code, 0, err)
-        self.assertEqual(self.names(), ["phone", "tablet", "Marina_phone", "Pasha"])
+        self.assertEqual(self.names(), ["phone", "tablet", "Mobile_phone", "Panel"])
         self.assertEqual(self.restarts, 1)
         reserves = self.reserves()
-        self.assertEqual(sorted(reserves), ["Marina_phone", "Pasha", "phone"])
+        self.assertEqual(sorted(reserves), ["Mobile_phone", "Panel", "phone"])
         for items in reserves.values():
             self.assertEqual([item["tag"] for item in items], ["kalimera-reserve-1"])
             self.assertEqual(items[0]["settings"]["address"], RESERVE_EDGE)
         tokens = self.tokens()
         rows = [line.split("\t") for line in out.splitlines()]
-        self.assertEqual([row[0] for row in rows], ["phone", "Marina_phone", "Pasha"])
+        self.assertEqual([row[0] for row in rows], ["phone", "Mobile_phone", "Panel"])
         for name, link, expires in rows:
             self.assertEqual(link, f"https://{ORIGIN}/{tokens[name]}")
             self.assertTrue(expires.isdigit())
@@ -419,7 +419,7 @@ class ImportTests(Cascade):
             self.assertEqual([profile["remarks"].rsplit("-", 1)[-1] for profile in profiles],
                              ["AUTO", "MAIN", "RESERVE"])
             self.assertEqual(self.window(tokens[name])["used_at"], None)
-        self.assertIn("Созданы пользователи: Marina_phone, Pasha", err)
+        self.assertIn("Созданы пользователи: Mobile_phone, Panel", err)
         # Резерв tablet не трогается: его в пакете нет.
         self.assertNotIn("tablet", reserves)
 
@@ -447,7 +447,7 @@ class ImportTests(Cascade):
         self.assertIn("Прежние резервы заменены резервом из пакета: phone", err)
 
     def test_damaged_or_foreign_block_changes_nothing(self) -> None:
-        block = self.bundle("phone", "Pasha")
+        block = self.bundle("phone", "Panel")
         lines = block.strip().splitlines()
         damaged = "\n".join(lines[:2] + lines[3:]) if len(lines) > 3 else block.replace(lines[1][:4], "!!!!")
         own = Cascade(methodName="run")
@@ -483,7 +483,7 @@ class ImportTests(Cascade):
         return self.ns["encode_bundle"](document)
 
     def test_reserve_that_does_not_build_a_profile_is_refused_before_any_change(self) -> None:
-        block = self.bundle("phone", "Pasha")
+        block = self.bundle("phone", "Panel")
         cases = (
             (self.recoded(block, lambda profile: profile["streamSettings"].update(sockopt="не объект")),
              "не собирается профиль"),
@@ -503,13 +503,13 @@ class ImportTests(Cascade):
         self.assertEqual(self.restarts, 0)
 
     def test_report_names_the_reserve_cascade_of_every_device(self) -> None:
-        block = self.bundle("phone", "Pasha")
+        block = self.bundle("phone", "Panel")
         code, _out, err = self.run_main("bundle-import", stdin=block.encode("utf-8"))
         self.assertEqual(code, 0, err)
         self.assertIn(f"Резервный каскад в подписках этих устройств: {RESERVE_EDGE}; пакет выдан 0 мин назад.", err)
-        code, out, err = self.run_main("subscription", "phone", "Pasha", style="fancy")
+        code, out, err = self.run_main("subscription", "phone", "Panel", style="fancy")
         self.assertEqual(code, 0, err)
-        self.assertRegex(out, rf"Pasha\s+AUTO, MAIN, RESERVE\s+{RESERVE_EDGE}")
+        self.assertRegex(out, rf"Panel\s+AUTO, MAIN, RESERVE\s+{RESERVE_EDGE}")
 
     def test_import_succeeds_when_every_link_was_already_downloaded(self) -> None:
         block = self.bundle("phone", "tablet").encode("utf-8")
@@ -525,7 +525,7 @@ class ImportTests(Cascade):
         self.assertEqual(code, 1)
 
     def test_rerun_after_a_partial_failure_completes_without_a_second_restart(self) -> None:
-        block = self.bundle("phone", "Marina_phone", "Pasha").encode("utf-8")
+        block = self.bundle("phone", "Mobile_phone", "Panel").encode("utf-8")
         original = self.ns["links_for"]
 
         def broken(*_arguments: object) -> None:
@@ -535,8 +535,8 @@ class ImportTests(Cascade):
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(OSError):
             self.run_main("bundle-import", "--open", "24", stdin=block)
         # Созданные пользователи и резервы остаются: повтор того же пакета доделывает остальное.
-        self.assertEqual(self.names(), ["phone", "tablet", "Marina_phone", "Pasha"])
-        self.assertEqual(sorted(self.reserves()), ["Marina_phone", "Pasha", "phone"])
+        self.assertEqual(self.names(), ["phone", "tablet", "Mobile_phone", "Panel"])
+        self.assertEqual(sorted(self.reserves()), ["Mobile_phone", "Panel", "phone"])
         self.ns["links_for"] = original
         code, out, err = self.run_main("bundle-import", "--open", "24", stdin=block)
         self.assertEqual(code, 0, err)
@@ -545,7 +545,7 @@ class ImportTests(Cascade):
         self.assertNotIn("Созданы пользователи", err)
 
     def test_open_hours_are_checked_before_any_change(self) -> None:
-        code, _out, err = self.run_main("bundle-import", "--open", "25", stdin=self.bundle("Pasha").encode("utf-8"))
+        code, _out, err = self.run_main("bundle-import", "--open", "25", stdin=self.bundle("Panel").encode("utf-8"))
         self.assertEqual(code, 2)
         self.assertIn("от 1 до 24", err)
         self.assertEqual(self.names(), ["phone", "tablet"])

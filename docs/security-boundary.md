@@ -41,7 +41,8 @@ SSH-ключ `kalimera`. Поэтому шлюз команд установле
   и sudo спрашивает пароль администратора. Через него идут команды, которые
   раскрывают секреты каскада или передают рабочую учётную запись серверу,
   названному в сеансе: `controller-backup key`, `kalimera-deploy --resume
-  --replace-exit`, `--replace-front`, `--enable-standby-exit`.
+  --replace-exit`, `--replace-front`, `--enable-standby-exit`,
+  `--enable-third-exit`.
 
 Команды вводятся одинаково: нужный шлюз выбирает оболочка администратора.
 Меню `kalimera` работает от имени администратора, без прав root, и каждое
@@ -51,7 +52,7 @@ SSH-ключ `kalimera`. Поэтому шлюз команд установле
 ### Команды FRONT и EXIT с ENTRY
 
 На ENTRY вводятся и команды других серверов (`vless-user`, `exit-warp`,
-`kalimera-on front|exit КОМАНДА`, меню `kalimera`). Их передаёт программа
+`kalimera-on front|exit|exit2|exit3 КОМАНДА`, меню `kalimera`). Их передаёт программа
 `/usr/local/libexec/kalimera-remote`, одна на всех серверах:
 
 - На ENTRY шлюз администратора вызывает её со своим уровнем (без пароля или с

@@ -1,0 +1,318 @@
+# Architecture: the cascade as one system
+
+KalimeraWG operates several servers as one system. Every server has its own
+role, all of them share one configuration, the state of the whole chain is
+visible from one place, and a fault is handled by the layer where it occurs.
+This document describes how that works, what is implemented and where the
+limits are.
+
+Русская версия: [architecture.md](architecture.md).
+
+## Server roles
+
+<p align="center">
+  <picture>
+    <source media="(max-width: 600px)" srcset="../assets/architecture-en-mobile.svg">
+    <img src="../assets/architecture-en.svg" alt="KalimeraWG architecture: devices connect to ENTRY over AmneziaWG or over VLESS through FRONT and a cloud CDN; ENTRY handles DNS, the routing policy and the path choice and acts as the controller; three EXIT servers abroad, one carries traffic and two are on cold standby; the operator works on ENTRY only" width="760">
+  </picture>
+</p>
+
+| Server | Role | Required |
+|---|---|---|
+| **ENTRY** | A VPS in your country. Accepts devices, answers DNS, splits traffic into Russian and foreign, selects the path to EXIT. It also hosts the cascade controller: the installer, the inventory, the menu and the checks | always |
+| **EXIT primary** | A VPS abroad. Releases foreign traffic to the internet from its own address or through Cloudflare WARP. The tunnel port is open to the ENTRY address only | always |
+| **EXIT standby** | a second VPS abroad at another provider | optional |
+| **EXIT third** | one more VPS; it is added after the standby | optional |
+| **FRONT** | A VPS with a domain. A fallback entry over VLESS on top of TLS: from outside it is ordinary HTTPS. A device connects directly or through a cloud CDN, and FRONT hands traffic to ENTRY over a closed service connection (REALITY) | optional |
+
+The smallest cascade is ENTRY and one EXIT. The other servers are added at
+installation or later, one at a time: `--enable-standby-exit`,
+`--enable-third-exit`, `--enable-front`. A cascade supports at most three EXIT
+servers.
+
+In the diagram the primary EXIT carries traffic: that is an example. Which
+server carries traffic right now is decided by the path selector on ENTRY; the
+tunnels of the others stay closed until they are needed (cold standby).
+
+## Traffic flows
+
+<p align="center">
+  <picture>
+    <source media="(max-width: 600px)" srcset="../assets/traffic-flow-en-mobile.svg">
+    <img src="../assets/traffic-flow-en.svg" alt="Traffic flows: a device reaches ENTRY over AmneziaWG, over VLESS through FRONT, or through a CDN and FRONT; foreign traffic goes to the active EXIT, Russian networks and domains leave directly from ENTRY, selected lists go through a SOCKS5 proxy" width="760">
+  </picture>
+</p>
+
+There are three ways to connect, and after ENTRY the route is the same for
+every device.
+
+| Path | Transport | When it is needed |
+|---|---|---|
+| device → ENTRY | AmneziaWG 3.1 on UDP/443; the mobile/AWG3+ profile on UDP/8443 | the main path, lowest overhead |
+| device → FRONT → ENTRY | TLS + VLESS/XHTTP on TCP/443 | AmneziaWG is blocked |
+| device → CDN → FRONT → ENTRY | TLS + VLESS/XHTTP on TCP/443 | allowlist mode, while the cloud CDN stays reachable |
+
+- **Foreign destinations** go through the tunnel to the active EXIT. Websites
+  see the EXIT address, or a Cloudflare address with the exit through WARP.
+- **Russian networks and domains** leave directly from ENTRY. Selected lists
+  (`proxy-domain`, `proxy-address`) or all Russian traffic can be sent through
+  your own SOCKS5 proxy; if the proxy fails, traffic goes direct by itself.
+- **Domains marked "direct from the device"** in a VLESS profile
+  (`client-direct`) bypass the cascade: the site sees the device's own address.
+- **DNS** is answered to devices only by the ENTRY resolver inside the tunnel.
+  Russian names are resolved by a Russian resolver, the rest by the EXIT
+  resolver inside the tunnel or by DoT servers ([dns.md](dns.md), in Russian).
+- **Without a working EXIT** foreign traffic is rejected at ENTRY and never
+  leaves from its address.
+
+A field test confirmed that with allowlist mode active a new session is
+established through the chain cloud CDN → FRONT → ENTRY. The result applies to
+the networks, the CDN and the moment that were tested. Through a CDN the data
+from the client travels in request headers, so upload is limited to about
+13 Mbit/s; download is not limited. Details: [front-relay.md](front-relay.md)
+(in Russian).
+
+## Paths to EXIT
+
+<p align="center">
+  <picture>
+    <source media="(max-width: 600px)" srcset="../assets/route-failover-en-mobile.svg">
+    <img src="../assets/route-failover-en.svg" alt="Route failover: the primary EXIT stops responding, both standbys are opened and checked, after 30-40 seconds traffic runs through the standby, and after 15 minutes of stable answers it returns to the primary" width="760">
+  </picture>
+</p>
+
+The path selector on ENTRY checks the active path every 10 seconds and works in
+one of two modes.
+
+- **A usual path with standbys.** Traffic runs through the usual path (the
+  primary EXIT by default). On a failure it moves to the first standby that
+  answers and returns after 15 minutes of uninterrupted answers.
+- **Fastest path** (`--enable-fastest-path`). There is no fixed usual path. The
+  selector keeps the delay and loss of every path, measures download speed once
+  an hour and keeps traffic on the fastest stable one. For speed alone it moves
+  only after another path has won two measurement rounds; a path that traffic
+  was forced to leave gets it back after a probation period.
+- **Cold standby.** The tunnel of a path that carries no traffic is closed, so
+  no second identical channel is visible from outside. The server is watched by
+  a heartbeat every 3-9 minutes and a tunnel check every 2-6 hours.
+- **Fallback transport.** If the UDP tunnel is blocked, the same tunnel runs
+  inside TLS over TCP and the source port changes.
+
+The scenarios one by one. The diagrams show a cascade with two EXIT servers;
+with a third the order is the same, with two standbys.
+
+**The UDP tunnel is blocked**
+
+<p align="center">
+  <picture>
+    <source media="(max-width: 600px)" srcset="../assets/fail-transport-en-mobile.svg">
+    <img src="../assets/fail-transport-en.svg" alt="The direct UDP tunnel is blocked: in about a minute and a half the same tunnel runs inside TLS over TCP" width="760">
+  </picture>
+</p>
+
+**A path answers but loses packets**
+
+<p align="center">
+  <picture>
+    <source media="(max-width: 600px)" srcset="../assets/fail-loss-en-mobile.svg">
+    <img src="../assets/fail-loss-en.svg" alt="The primary EXIT loses packets: after 10 minutes traffic moves to the standby EXIT and returns once the primary path has been clean for 30 minutes" width="760">
+  </picture>
+</p>
+
+**An EXIT address is blocked**
+
+<p align="center">
+  <picture>
+    <source media="(max-width: 600px)" srcset="../assets/fail-address-en-mobile.svg">
+    <img src="../assets/fail-address-en.svg" alt="The address of the primary EXIT is blocked: traffic runs through the standby EXIT, ENTRY names the cause, the server is replaced with one command" width="760">
+  </picture>
+</p>
+
+**AmneziaWG is blocked for the client**
+
+<p align="center">
+  <picture>
+    <source media="(max-width: 600px)" srcset="../assets/fail-client-en-mobile.svg">
+    <img src="../assets/fail-client-en.svg" alt="AmneziaWG is blocked by the client's carrier: the client switches to the VLESS profile and connects through the cloud CDN and FRONT" width="760">
+  </picture>
+</p>
+
+| What happened | What the cascade does | How long it takes |
+|---|---|---|
+| An EXIT stopped answering | moves foreign traffic to another EXIT; in usual-path mode moves it back after 15 minutes of stable answers | 30-40 seconds |
+| A path answers but is slow or lossy | in fastest-path mode opens a candidate, compares the paths in the same checks and moves traffic to the better one | from 3 minutes of comparison |
+| The direct tunnel to EXIT is blocked | carries the same tunnel inside TLS over TCP (the fallback transport) and changes the source port of the tunnel | about 1.5 minutes |
+| An EXIT address is blocked | traffic is already on another EXIT; ENTRY names the cause in Telegram, `exit-path status` and `cascade-check`. The primary server is replaced with `kalimera-deploy --resume --replace-exit` | diagnosis in about 5 minutes |
+| No EXIT responds | routing is not changed: foreign traffic is rejected and never leaves from the ENTRY address | immediately |
+| AmneziaWG is blocked for the client | the device connects to FRONT over VLESS, in allowlist mode through a cloud CDN | the profile is issued in advance |
+
+Details (in Russian): [standby-exit.md](standby-exit.md),
+[fallback-transport.md](fallback-transport.md).
+
+## Internet exit
+
+Normally websites see the EXIT address, the same one ENTRY connects to. The
+exit through Cloudflare WARP (`--enable-exit-warp`) separates the two. Only
+client traffic and the queries of the EXIT resolver go through WARP; SSH, the
+tunnel to ENTRY, updates and Telegram use the server's own address.
+
+- A watchdog on every EXIT checks the tunnel every 10 seconds. After two
+  failures in a row new connections leave directly; after 90 seconds of checks
+  without delay they return to WARP.
+- The main protocol is WireGuard: its tunnel is kept by the kernel. If
+  Cloudflare does not answer it, the watchdog goes through spare addresses and
+  ports and, after 5 minutes on the direct exit, tries the second protocol,
+  MASQUE. From a healthy MASQUE the watchdog returns to WireGuard by itself
+  after 15 minutes of clean probes.
+- WireGuard can run through your own Cloudflare Zero Trust organization
+  (`--enable-warp-zero-trust`); MASQUE stays as the fallback.
+
+WARP is a third-party service with its own terms: the installer asks for
+consent. Details: [exit-warp.md](exit-warp.md) (in Russian).
+
+## Control plane
+
+<p align="center">
+  <picture>
+    <source media="(max-width: 600px)" srcset="../assets/control-plane-en-mobile.svg">
+    <img src="../assets/control-plane-en.svg" alt="Control plane: the operator logs in over SSH to ENTRY, which holds the kalimera menu, kalimera-deploy, cascade-check, the revision and the journal; ENTRY applies configuration and runs commands on FRONT and three EXIT servers over SSH" width="760">
+  </picture>
+</p>
+
+The operator works on ENTRY only. The inventory and the Ansible Vault live
+there, the installer applies configuration to every server from there over SSH,
+and the `kalimera` menu opens there.
+
+- **Agentless.** FRONT and EXIT run no management service. ENTRY logs in over
+  SSH with keys accepted only from its address; the command channel has two
+  keys, one for viewing and one for changes
+  ([security-boundary.md](security-boundary.md), in Russian).
+- **Two access levels.** Status, lists and checks need no password. Changes and
+  issuing profiles or links ask for the administrator's sudo password.
+- **One configuration.** A value comes from the topmost layer that sets it:
+  release, cascade, role, server, a local change on the server
+  ([settings.md](settings.md), in Russian). Every full run gets a revision; a
+  server writes its mark at the start and at the end, and `cascade-check`
+  compares the marks with ENTRY.
+- **Operations journal.** `kalimera-deploy --journal` keeps the installer runs:
+  time, arguments, the revision before and after, the outcome. The 20 latest
+  copies of the inventory are stored next to it.
+- **An unreachable server.** If the public address of an EXIT is closed, it is
+  managed through its address inside the tunnel (`--via-tunnel`). If the standby
+  EXIT or FRONT does not answer, the other servers are updated without it
+  (`--skip-unreachable`).
+- **Planned maintenance.** `cascade-maintenance start exit` checks the cascade,
+  moves traffic away from the server and pauses the notices
+  ([operations.en.md](operations.en.md)).
+
+Management traffic and user traffic are separate. Management runs over SSH
+between the public addresses of the servers; device traffic runs through the
+AmneziaWG tunnels and the FRONT service connection. Tunnels, the path selector
+and the watchdogs are services on the servers themselves: while no deploy or
+menu is running, the cascade works as before.
+
+The interface and its screens: [terminal.md](terminal.md) (in Russian).
+
+## Recovery
+
+<p align="center">
+  <picture>
+    <source media="(max-width: 600px)" srcset="../assets/recovery-en-mobile.svg">
+    <img src="../assets/recovery-en.svg" alt="Recovery logic: four layers - path to EXIT, internet exit, server, cascade - each detects a fault, finds the cause, acts and returns to normal operation" width="760">
+  </picture>
+</p>
+
+Each layer acts on its own and does not wait for the others: the path selector
+on ENTRY, the WARP watchdog on every EXIT, self-healing and the kernel watchdog
+on every server, nightly and weekly maintenance from ENTRY. Long faults are
+reported to Telegram when it is enabled.
+
+The reverse probe (`--enable-reverse-probe`) helps to find the cause of a path
+failure. When an EXIT address is blocked, connections from Russia do not reach
+it, but a block can be one-way. An EXIT that no longer hears ENTRY sends it
+short requests, and ENTRY records in the failure description whether they
+arrived. The probe changes no routes ([reverse-probe.md](reverse-probe.md), in
+Russian).
+
+<p align="center">
+  <picture>
+    <source media="(max-width: 600px)" srcset="../assets/reverse-probe-en-mobile.svg">
+    <img src="../assets/reverse-probe-en.svg" alt="Reverse probe: the EXIT address is closed to connections from Russia, EXIT sends requests to ENTRY itself, the answers come back, so the block is one-way" width="760">
+  </picture>
+</p>
+
+One thing stays manual: a lost ENTRY is restored on a new server with the same
+public address from the encrypted copy that is saved to EXIT and FRONT once a
+day ([operations.en.md](operations.en.md)).
+
+## What "one system" means
+
+| Property | How it is implemented | Where to look |
+|---|---|---|
+| Servers have specialized roles | entry (ENTRY), exits (up to three EXIT), fallback entry (FRONT); the role defines the services, rules and commands of a server | `kalimera-status` |
+| One configuration model | one inventory and Vault on ENTRY, the layers "cascade, role, server", a revision for every run | `kalimera-settings layers`, `kalimera-deploy --journal` |
+| State is available from one interface | the cascade map: the traffic path, the links, one line per server, a summary | `kalimera`, `kalimera-status --cascade`, `cascade-check` |
+| Individual servers stay manageable | commands of any server are typed on ENTRY; a server keeps its own commands and local changes, which show up as differences | `kalimera-on SERVER COMMAND`, `kalimera-settings` |
+| Network paths are redundant | up to three EXIT, the fallback transport inside TLS, the fallback entry through FRONT and a CDN | `exit-path status` |
+| Faults are detected automatically | the path selector, the WARP and kernel watchdogs, self-diagnosis every 5 minutes, the full cascade check | `cascade-check`, Telegram |
+| Recovery uses built-in mechanisms | moving to another path or transport, the direct exit instead of WARP, self-healing, a reboot with safety guards | `self-heal status`, `cascade-reboot status` |
+| A failure of the management interface does not stop traffic | the controller runs on demand; traffic does not depend on it | - |
+
+## Limits
+
+- **There is one ENTRY.** All traffic and all management go through it. Its
+  failure stops the cascade; there is no automatic standby for it, only
+  restoration from the encrypted copy on a new server.
+- **Traffic runs through one EXIT.** The others are standbys. There is no load
+  balancing across EXIT servers.
+- **At most three EXIT servers and one FRONT.** The third EXIT is added after
+  the standby and removed before it.
+- **The map does not state what a server cannot know.** Server revisions come
+  from the last full check; when that check is older than the last run, the map
+  says the revision has not been compared.
+- **Path measurements are short-lived.** Delay is kept per minute for an hour
+  and per hour for a day, and is collected anew after an ENTRY reboot.
+- **Third-party services stay third-party.** The availability of the CDN, WARP
+  and the SOCKS5 proxy depends on their owners.
+- **Some scenarios are verified by tests only.** See the next section.
+
+## What is not part of the platform
+
+The following is not implemented and is not claimed by the current release:
+
+- a web panel, an API and agents on the servers: management deliberately runs
+  over SSH from ENTRY;
+- a standby ENTRY with automatic failover;
+- a second FRONT;
+- several EXIT servers working at once with load balancing.
+
+## What has been verified
+
+| Area | What was tested |
+|---|---|
+| Ubuntu 24.04 LTS | clean ENTRY + EXIT + FRONT install on real VPS, reboot, strict audit |
+| ENTRY-EXIT | AWG 3.1 handshake on the kernel module, negotiated MTU, recovery after reboot |
+| Standby EXIT | a move to the standby server and back on a real failure of the direct transport; cold standby: closing and opening the tunnel, the heartbeat |
+| Fallback transport | a drill moving the tunnel inside TLS and back |
+| mobile/AWG3+ | full AWG 3.1 profile, real client connections, a KeeneticOS router |
+| KeeneticOS | `balanced` and `old` profiles |
+| Russian SOCKS5 | TCP/UDP, watchdog, automatic fallback to the direct route and recovery |
+| Cloud CDN | clean install and working VLESS connections through a CDN at two providers |
+| Allowlist mode | a new session through cloud CDN → FRONT → ENTRY |
+| Exit through WARP | switching it on for a running cascade, the WireGuard tunnel on both EXIT servers, trying spare Cloudflare addresses (one server was answered only by a spare one), leaving for the direct exit and returning during real stalls, switching to the second protocol (MASQUE) and carrying traffic over it, switching off and on by hand |
+| Zero Trust for WARP | registration in a Cloudflare organization, WireGuard through it and the `gateway=on` answer on every EXIT of two cascades |
+| Third EXIT | adding it to two running cascades, three paths in `exit-path status`, a full reboot of a cascade with three EXIT servers: tunnels, resolvers and WARP came up by themselves |
+| Fastest path | choosing the path by measured speed on two cascades with three EXIT servers |
+| Management from ENTRY | commands of other servers (`kalimera-on`), the revision comparison in `cascade-check`, a one-by-one reboot of the cascade |
+| VLESS subscriptions | AUTO, MAIN and RESERVE sets, the bundle of reserves between two cascades, the download mark |
+| Uplink through a CDN | the `packet-up` check with about 23 KB of headers |
+| Deploy screen and commands | the new deploy screen and the common style of command output on a running cascade |
+
+Not yet run on real servers: a clean installation with every feature in one
+run, replacing the primary EXIT, a complete restore of ENTRY, a move to the cold
+standby on a real failure, working out the cause of a failure and changing the
+source port, a switch away from a path on real packet loss, the
+`--disable-...` commands, the return from MASQUE to WireGuard, the
+`exit-path prefer` command, and the reverse probe on a real path failure. The table records scenarios that actually passed and does not
+guarantee identical behaviour across carriers, hosting providers and client
+versions.

@@ -8,89 +8,103 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class InstallResilienceTests(unittest.TestCase):
-    def test_docs_use_responsive_valid_cascade_diagrams(self) -> None:
-        documents = {
-            "README.md": (
-                "cascade-ru.svg",
-                "cascade-ru-mobile.svg",
-                "whitelist-cascade-ru.svg",
-                "whitelist-cascade-ru-mobile.svg",
-            ),
-            "README.en.md": (
-                "cascade-en.svg",
-                "cascade-en-mobile.svg",
-                "whitelist-cascade-en.svg",
-                "whitelist-cascade-en-mobile.svg",
-            ),
-            "docs/front-relay.md": (
-                "whitelist-cascade-ru.svg",
-                "whitelist-cascade-ru-mobile.svg",
-            ),
-        }
-        expected_viewboxes = {
-            "cascade-ru.svg": "0 0 760 622",
-            "cascade-en.svg": "0 0 760 622",
-            "cascade-ru-mobile.svg": "0 0 390 852",
-            "cascade-en-mobile.svg": "0 0 390 852",
-            "whitelist-cascade-ru.svg": "0 0 760 400",
-            "whitelist-cascade-en.svg": "0 0 760 400",
-            "whitelist-cascade-ru-mobile.svg": "0 0 390 600",
-            "whitelist-cascade-en-mobile.svg": "0 0 390 600",
-        }
+    DIAGRAMS = ("architecture", "traffic-flow", "route-failover", "control-plane", "recovery")
+    DOCUMENTS = ("README.md", "README.en.md", *sorted(
+        path.relative_to(ROOT).as_posix() for path in (ROOT / "docs").glob("*.md")
+    ))
 
-        for document_name, asset_names in documents.items():
+    def test_readme_starts_with_installation_and_shows_the_current_diagrams(self) -> None:
+        # Установка - первый раздел главной страницы; схемы показывают каскад с
+        # тремя EXIT и управляющий контур, на языке страницы.
+        for document_name, language, first in (
+            ("README.md", "ru", "Быстрый старт"), ("README.en.md", "en", "Quick start"),
+        ):
             document = (ROOT / document_name).read_text(encoding="utf-8")
             self.assertNotIn("```mermaid", document)
-            self.assertIn('<source media="(max-width: 600px)"', document)
-            for asset_name in asset_names:
-                diagram = ROOT / "assets" / asset_name
-                svg_root = ET.parse(diagram).getroot()
-                asset_reference = (
-                    f"../assets/{asset_name}"
-                    if document_name.startswith("docs/")
-                    else f"assets/{asset_name}"
-                )
-                self.assertIn(asset_reference, document)
-                self.assertEqual(
-                    svg_root.attrib["viewBox"], expected_viewboxes[asset_name]
-                )
-                self.assertFalse(
-                    any(element.tag.endswith("polygon") for element in svg_root.iter())
-                )
-
-    def test_readme_images_exist_and_have_a_mobile_variant(self) -> None:
-        # Картинки главной страницы: каждый файл на месте, это самостоятельный SVG
-        # без внешних ресурсов, и у каждой широкой картинки есть узкая для телефона:
-        # иначе текст на ней на экране телефона не прочитать.
-        forbidden = {"polygon", "script", "foreignObject", "image", "filter"}
-        for document_name in ("README.md", "README.en.md"):
-            document = (ROOT / document_name).read_text(encoding="utf-8")
             self.assertNotIn("kinzoku", document)
+            self.assertEqual(re.findall(r"^## (.+)$", document, re.M)[0], first, document_name)
+            self.assertIn('<img src="assets/logo.svg"', document)
+            for name in ("architecture", "route-failover", "control-plane", "secrets"):
+                self.assertIn(f'<img src="assets/{name}-{language}.svg"', document, name)
+            for name in ("screen-paths", "screen-cascade-map"):
+                self.assertIn(f'<img src="assets/{name}.svg"', document, name)
             wide = re.findall(r'<img src="(assets/[^"]+)"', document)
-            narrow = re.findall(r'srcset="(assets/[^"]+)"', document)
-            self.assertGreaterEqual(len(wide), 9, document_name)
-            self.assertIn('<img src="assets/hero-', document)
+            self.assertLessEqual(len(wide), 8, "главная страница не перегружена изображениями")
+        for document_name, language in (("docs/architecture.md", "ru"), ("docs/architecture.en.md", "en")):
+            document = (ROOT / document_name).read_text(encoding="utf-8")
+            for name in self.DIAGRAMS:
+                self.assertIn(f'<img src="../assets/{name}-{language}.svg"', document, name)
+
+    def test_every_image_is_a_self_contained_svg_with_a_phone_variant(self) -> None:
+        # Каждая картинка документации на месте, это самостоятельный SVG без
+        # внешних ресурсов, и у каждой широкой есть узкая для телефона: иначе
+        # текст на ней на экране телефона не прочитать.
+        forbidden = {"polygon", "script", "foreignObject", "image", "filter"}
+        used: set[str] = set()
+        for document_name in self.DOCUMENTS:
+            document = (ROOT / document_name).read_text(encoding="utf-8")
+            base = (ROOT / document_name).parent
+            wide = re.findall(r'<img src="((?:\.\./)?assets/[^"]+)"', document)
+            narrow = re.findall(r'srcset="((?:\.\./)?assets/[^"]+)"', document)
+            if wide:
+                self.assertNotIn("```mermaid", document, document_name)
             for reference in wide:
-                self.assertIn(reference.replace(".svg", "-mobile.svg"), narrow, reference)
+                if not reference.endswith("assets/logo.svg"):
+                    self.assertIn(reference.replace(".svg", "-mobile.svg"), narrow, f"{document_name}: {reference}")
             for reference in wide + narrow:
-                image = ROOT / reference
-                self.assertTrue(image.is_file(), reference)
+                image = (base / reference).resolve()
+                self.assertTrue(image.is_file(), f"{document_name}: {reference}")
+                used.add(image.name)
                 svg_root = ET.parse(image).getroot()
                 self.assertIn("viewBox", svg_root.attrib, reference)
                 tags = {element.tag.rsplit("}", 1)[-1] for element in svg_root.iter()}
                 self.assertFalse(tags & forbidden, reference)
                 text = image.read_text(encoding="utf-8")
                 self.assertNotRegex(text, r"(?:href|src)\s*=|@import|url\(\s*[\"']?[a-z]+:", reference)
+        # Изображение, на которое никто не ссылается, устаревает незаметно.
+        unused = sorted(path.name for path in (ROOT / "assets").glob("*.svg") if path.name not in used)
+        self.assertEqual(unused, [])
+
+    def test_diagrams_and_screens_match_their_sources(self) -> None:
+        # Схемы собирает scripts/docs/make_diagrams.py, изображения интерфейса -
+        # scripts/docs/make_screen_images.py из снимков вывода программ. Файл в
+        # assets, который разошёлся со своим источником, правили руками.
+        import importlib.util
+        import sys
+        import tempfile
+
+        folder = ROOT / "scripts" / "docs"
+        sys.path.insert(0, str(folder))
+        try:
+            for script in ("make_diagrams", "make_screen_images"):
+                spec = importlib.util.spec_from_file_location(f"docs_{script}", folder / f"{script}.py")
+                module = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(module)
+                with tempfile.TemporaryDirectory() as directory:
+                    built = module.build(Path(directory))
+                    self.assertTrue(built, script)
+                    for path in built:
+                        self.assertEqual(
+                            path.read_text(encoding="utf-8"),
+                            (ROOT / "assets" / path.name).read_text(encoding="utf-8"),
+                            f"{path.name}: пересоберите командой python scripts/docs/{script}.py",
+                        )
+        finally:
+            sys.path.remove(str(folder))
 
     def test_release_version_is_used_by_installer_and_deploy(self) -> None:
         version = (ROOT / "VERSION").read_text(encoding="utf-8").strip()
         installer = (ROOT / "install.sh").read_text(encoding="utf-8")
         deploy = (ROOT / "deploy").read_text(encoding="utf-8")
 
-        self.assertEqual(version, "3.12.1")
-        self.assertIn('REPOSITORY_REF="${KALIMERA_VERSION:-v3.12.1}"', installer)
+        self.assertEqual(version, "4.0.0")
+        self.assertIn('REPOSITORY_REF="${KALIMERA_VERSION:-v4.0.0}"', installer)
         self.assertIn('installed_version', installer)
         self.assertIn('if [[ $# -eq 1 && $1 == --version ]]', deploy)
+        for document_name in ("README.md", "README.en.md", "docs/install.md", "docs/install.en.md"):
+            document = (ROOT / document_name).read_text(encoding="utf-8")
+            self.assertIn(f"/v{version}/install.sh", document, document_name)
+        self.assertIn(f"## [{version}]", (ROOT / "CHANGELOG.md").read_text(encoding="utf-8"))
 
     def test_dns_guard_precedes_apt_timer_changes(self) -> None:
         site = (ROOT / "playbooks/site.yml").read_text(encoding="utf-8")

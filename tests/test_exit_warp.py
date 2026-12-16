@@ -5470,7 +5470,7 @@ class DocumentationTests(unittest.TestCase):
         ):
             self.assertIn(phrase, guide)
         changelog = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
-        start = changelog.index("## [Не выпущено]")
+        start = changelog.index("## [4.0.0]")
         unreleased = changelog[start:changelog.index("\n## [", start + 5)]
         self.assertIn("оценке качества", unreleased)
         self.assertIn("соединения клиентов остаются на своём пути", unreleased.lower())

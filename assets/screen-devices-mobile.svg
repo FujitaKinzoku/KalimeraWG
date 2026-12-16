@@ -1,0 +1,129 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="390" height="563" viewBox="0 0 390 563" role="img" aria-labelledby="title">
+  <title id="title">Устройства VLESS и состояние их подписок</title>
+  <style>text { font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", "DejaVu Sans Mono", monospace; font-size: 10.28px; fill: #e6edf3; white-space: pre; } .bar { font-size: 11px; fill: #8b949e; }</style>
+  <rect x="0.5" y="0.5" width="389" height="562" rx="10" fill="#0d1117" stroke="#30363d"/>
+  <path d="M0.5,26 L389.5,26" stroke="#30363d" fill="none"/>
+  <path d="M10.5,0.5 H379.5 A10,10 0 0 1 389.5,10.5 V26 H0.5 V10.5 A10,10 0 0 1 10.5,0.5 z" fill="#161b22"/>
+  <circle cx="16" cy="13.0" r="4.5" fill="#484f58"/><circle cx="32" cy="13.0" r="4.5" fill="#484f58"/><circle cx="48" cy="13.0" r="4.5" fill="#484f58"/>
+  <text x="195.0" y="17.0" text-anchor="middle" class="bar">vless-user status</text>
+  <text x="10.00" y="50.51" fill="#bc8cff" font-weight="700" textLength="61.67" lengthAdjust="spacingAndGlyphs">KalimeraWG</text>
+  <text x="77.83" y="50.51" fill="#8b949e" textLength="12.33" lengthAdjust="spacingAndGlyphs">· </text>
+  <text x="90.17" y="50.51" fill="#f0f6fc" font-weight="700" textLength="111.00" lengthAdjust="spacingAndGlyphs">подписки устройств</text>
+  <text x="343.00" y="50.51" fill="#8b949e" textLength="30.83" lengthAdjust="spacingAndGlyphs">FRONT</text>
+  <path d="M10.00,61.90 L373.83,61.90" stroke="#8b949e" stroke-width="2" fill="none"/>
+  <rect x="10.00" y="85.55" width="3.08" height="11.10" fill="#bc8cff"/>
+  <text x="22.33" y="94.31" fill="#39c5cf" font-weight="700" textLength="61.67" lengthAdjust="spacingAndGlyphs">ОБНОВЛЕНИЕ</text>
+  <path d="M90.17,91.10 L256.67,91.10" stroke="#8b949e" stroke-width="1" fill="none"/>
+  <text x="262.83" y="94.31" fill="#8b949e" textLength="111.00" lengthAdjust="spacingAndGlyphs">учёт с 15.12 12:02</text>
+  <text x="22.33" y="108.91" fill="#8b949e" textLength="61.67" lengthAdjust="spacingAndGlyphs">Устройство</text>
+  <text x="96.33" y="108.91" fill="#8b949e" textLength="43.17" lengthAdjust="spacingAndGlyphs">Профили</text>
+  <text x="151.83" y="108.91" fill="#8b949e" textLength="43.17" lengthAdjust="spacingAndGlyphs">Собрана</text>
+  <text x="207.33" y="108.91" fill="#8b949e" textLength="43.17" lengthAdjust="spacingAndGlyphs">Скачало</text>
+  <text x="262.83" y="108.91" fill="#8b949e" textLength="55.50" lengthAdjust="spacingAndGlyphs">Состояние</text>
+  <text x="22.33" y="123.51" textLength="30.83" lengthAdjust="spacingAndGlyphs">phone</text>
+  <text x="96.33" y="123.51" textLength="24.67" lengthAdjust="spacingAndGlyphs">MAIN</text>
+  <text x="151.83" y="123.51" textLength="30.83" lengthAdjust="spacingAndGlyphs">13:38</text>
+  <text x="207.33" y="123.51" textLength="30.83" lengthAdjust="spacingAndGlyphs">13:41</text>
+  <text x="262.83" y="123.51" fill="#3fb950" textLength="55.50" lengthAdjust="spacingAndGlyphs">обновлено</text>
+  <text x="22.33" y="138.11" textLength="37.00" lengthAdjust="spacingAndGlyphs">laptop</text>
+  <text x="96.33" y="138.11" textLength="24.67" lengthAdjust="spacingAndGlyphs">MAIN</text>
+  <text x="151.83" y="138.11" textLength="30.83" lengthAdjust="spacingAndGlyphs">13:38</text>
+  <text x="207.33" y="138.11" textLength="30.83" lengthAdjust="spacingAndGlyphs">13:52</text>
+  <text x="262.83" y="138.11" fill="#3fb950" textLength="55.50" lengthAdjust="spacingAndGlyphs">обновлено</text>
+  <text x="22.33" y="152.71" textLength="37.00" lengthAdjust="spacingAndGlyphs">tablet</text>
+  <text x="96.33" y="152.71" textLength="24.67" lengthAdjust="spacingAndGlyphs">MAIN</text>
+  <text x="151.83" y="152.71" textLength="30.83" lengthAdjust="spacingAndGlyphs">13:38</text>
+  <text x="207.33" y="152.71" textLength="30.83" lengthAdjust="spacingAndGlyphs">13:47</text>
+  <text x="262.83" y="152.71" fill="#3fb950" textLength="55.50" lengthAdjust="spacingAndGlyphs">обновлено</text>
+  <text x="22.33" y="167.31" textLength="12.33" lengthAdjust="spacingAndGlyphs">tv</text>
+  <text x="96.33" y="167.31" textLength="24.67" lengthAdjust="spacingAndGlyphs">MAIN</text>
+  <text x="151.83" y="167.31" textLength="30.83" lengthAdjust="spacingAndGlyphs">13:38</text>
+  <text x="207.33" y="167.31" textLength="30.83" lengthAdjust="spacingAndGlyphs">09:40</text>
+  <text x="262.83" y="167.31" fill="#39c5cf" textLength="24.67" lengthAdjust="spacingAndGlyphs">ждёт</text>
+  <text x="22.33" y="181.91" textLength="37.00" lengthAdjust="spacingAndGlyphs">router</text>
+  <text x="96.33" y="181.91">-</text>
+  <text x="151.83" y="181.91">-</text>
+  <text x="207.33" y="181.91">-</text>
+  <text x="262.83" y="181.91" fill="#8b949e" textLength="74.00" lengthAdjust="spacingAndGlyphs">без подписки</text>
+  <path d="M13.08,207.90 L16.17,207.90" stroke="#39c5cf" stroke-width="1" fill="none"/>
+  <path d="M13.08,207.90 L13.08,215.20" stroke="#39c5cf" stroke-width="1" fill="none"/>
+  <path d="M16.17,207.90 L367.67,207.90" stroke="#39c5cf" stroke-width="1" fill="none"/>
+  <path d="M367.67,207.90 L370.75,207.90" stroke="#39c5cf" stroke-width="1" fill="none"/>
+  <path d="M370.75,207.90 L370.75,215.20" stroke="#39c5cf" stroke-width="1" fill="none"/>
+  <path d="M13.08,215.20 L13.08,229.80" stroke="#39c5cf" stroke-width="1" fill="none"/>
+  <text x="22.33" y="225.71" fill="#39c5cf" font-weight="700" textLength="24.67" lengthAdjust="spacingAndGlyphs">INFO</text>
+  <text x="59.33" y="225.71" fill="#39c5cf" font-weight="700" textLength="296.00" lengthAdjust="spacingAndGlyphs">нынешнюю версию скачали 3 из 4; ждут обновления:</text>
+  <path d="M370.75,215.20 L370.75,229.80" stroke="#39c5cf" stroke-width="1" fill="none"/>
+  <path d="M13.08,229.80 L13.08,244.40" stroke="#39c5cf" stroke-width="1" fill="none"/>
+  <text x="22.33" y="240.31" fill="#39c5cf" font-weight="700" textLength="12.33" lengthAdjust="spacingAndGlyphs">tv</text>
+  <path d="M370.75,229.80 L370.75,244.40" stroke="#39c5cf" stroke-width="1" fill="none"/>
+  <path d="M13.08,251.70 L16.17,251.70" stroke="#39c5cf" stroke-width="1" fill="none"/>
+  <path d="M13.08,244.40 L13.08,259.00" stroke="#39c5cf" stroke-width="1" fill="none"/>
+  <path d="M16.17,251.70 L367.67,251.70" stroke="#39c5cf" stroke-width="1" fill="none"/>
+  <path d="M367.67,251.70 L370.75,251.70" stroke="#39c5cf" stroke-width="1" fill="none"/>
+  <path d="M370.75,244.40 L370.75,259.00" stroke="#39c5cf" stroke-width="1" fill="none"/>
+  <path d="M13.08,259.00 L13.08,273.60" stroke="#39c5cf" stroke-width="1" fill="none"/>
+  <text x="22.33" y="269.51" textLength="320.67" lengthAdjust="spacingAndGlyphs">Приложение обновляет подписку раз в 1 ч и только при</text>
+  <path d="M370.75,259.00 L370.75,273.60" stroke="#39c5cf" stroke-width="1" fill="none"/>
+  <path d="M13.08,273.60 L13.08,288.20" stroke="#39c5cf" stroke-width="1" fill="none"/>
+  <text x="34.67" y="284.11" textLength="289.83" lengthAdjust="spacingAndGlyphs">включённом подключении к этому каскаду; сразу -</text>
+  <path d="M370.75,273.60 L370.75,288.20" stroke="#39c5cf" stroke-width="1" fill="none"/>
+  <path d="M13.08,288.20 L13.08,302.80" stroke="#39c5cf" stroke-width="1" fill="none"/>
+  <text x="34.67" y="298.71" textLength="191.17" lengthAdjust="spacingAndGlyphs">обновить подписку в приложении.</text>
+  <path d="M370.75,288.20 L370.75,302.80" stroke="#39c5cf" stroke-width="1" fill="none"/>
+  <path d="M13.08,302.80 L13.08,317.40" stroke="#39c5cf" stroke-width="1" fill="none"/>
+  <text x="22.33" y="313.31" textLength="326.83" lengthAdjust="spacingAndGlyphs">«Скачало» значит: nginx отдал файл подписки по ссылке</text>
+  <path d="M370.75,302.80 L370.75,317.40" stroke="#39c5cf" stroke-width="1" fill="none"/>
+  <path d="M13.08,317.40 L13.08,332.00" stroke="#39c5cf" stroke-width="1" fill="none"/>
+  <text x="34.67" y="327.91" textLength="320.67" lengthAdjust="spacingAndGlyphs">устройства. Получило ли его приложение целиком и что</text>
+  <path d="M370.75,317.40 L370.75,332.00" stroke="#39c5cf" stroke-width="1" fill="none"/>
+  <path d="M13.08,332.00 L13.08,346.60" stroke="#39c5cf" stroke-width="1" fill="none"/>
+  <text x="34.67" y="342.51" textLength="265.17" lengthAdjust="spacingAndGlyphs">из него применило, сервер не видит. Ссылку,</text>
+  <path d="M370.75,332.00 L370.75,346.60" stroke="#39c5cf" stroke-width="1" fill="none"/>
+  <path d="M13.08,346.60 L13.08,361.20" stroke="#39c5cf" stroke-width="1" fill="none"/>
+  <text x="34.67" y="357.11" textLength="289.83" lengthAdjust="spacingAndGlyphs">добавленную на нескольких устройствах, видно по</text>
+  <path d="M370.75,346.60 L370.75,361.20" stroke="#39c5cf" stroke-width="1" fill="none"/>
+  <path d="M13.08,361.20 L13.08,375.80" stroke="#39c5cf" stroke-width="1" fill="none"/>
+  <text x="34.67" y="371.71" textLength="135.67" lengthAdjust="spacingAndGlyphs">последнему скачиванию.</text>
+  <path d="M370.75,361.20 L370.75,375.80" stroke="#39c5cf" stroke-width="1" fill="none"/>
+  <path d="M13.08,375.80 L13.08,390.40" stroke="#39c5cf" stroke-width="1" fill="none"/>
+  <text x="22.33" y="386.31" textLength="345.33" lengthAdjust="spacingAndGlyphs">Учёт с 15.12 12:02 по часам сервера: после перезагрузки </text>
+  <path d="M370.75,375.80 L370.75,390.40" stroke="#39c5cf" stroke-width="1" fill="none"/>
+  <path d="M13.08,390.40 L13.08,405.00" stroke="#39c5cf" stroke-width="1" fill="none"/>
+  <text x="34.67" y="400.91" textLength="289.83" lengthAdjust="spacingAndGlyphs">FRONT отметки начинаются заново, файлы подписок</text>
+  <path d="M370.75,390.40 L370.75,405.00" stroke="#39c5cf" stroke-width="1" fill="none"/>
+  <path d="M13.08,405.00 L13.08,419.60" stroke="#39c5cf" stroke-width="1" fill="none"/>
+  <text x="34.67" y="415.51" textLength="111.00" lengthAdjust="spacingAndGlyphs">собираются заново.</text>
+  <path d="M370.75,405.00 L370.75,419.60" stroke="#39c5cf" stroke-width="1" fill="none"/>
+  <path d="M13.08,419.60 L13.08,434.20" stroke="#39c5cf" stroke-width="1" fill="none"/>
+  <text x="22.33" y="430.11" textLength="314.50" lengthAdjust="spacingAndGlyphs">Учёт проверен пробным запросом через nginx в 14:05.</text>
+  <path d="M370.75,419.60 L370.75,434.20" stroke="#39c5cf" stroke-width="1" fill="none"/>
+  <path d="M13.08,441.50 L16.17,441.50" stroke="#39c5cf" stroke-width="1" fill="none"/>
+  <path d="M13.08,434.20 L13.08,448.80" stroke="#39c5cf" stroke-width="1" fill="none"/>
+  <path d="M16.17,441.50 L367.67,441.50" stroke="#39c5cf" stroke-width="1" fill="none"/>
+  <path d="M367.67,441.50 L370.75,441.50" stroke="#39c5cf" stroke-width="1" fill="none"/>
+  <path d="M370.75,434.20 L370.75,448.80" stroke="#39c5cf" stroke-width="1" fill="none"/>
+  <path d="M13.08,448.80 L13.08,463.40" stroke="#39c5cf" stroke-width="1" fill="none"/>
+  <text x="22.33" y="459.31" textLength="326.83" lengthAdjust="spacingAndGlyphs">Для всех устройств: список «напрямую» - client-direct</text>
+  <path d="M370.75,448.80 L370.75,463.40" stroke="#39c5cf" stroke-width="1" fill="none"/>
+  <path d="M13.08,463.40 L13.08,478.00" stroke="#39c5cf" stroke-width="1" fill="none"/>
+  <text x="34.67" y="473.91" textLength="320.67" lengthAdjust="spacingAndGlyphs">на ENTRY; набор профилей - vless-user profiles --all</text>
+  <path d="M370.75,463.40 L370.75,478.00" stroke="#39c5cf" stroke-width="1" fill="none"/>
+  <path d="M13.08,478.00 L13.08,492.60" stroke="#39c5cf" stroke-width="1" fill="none"/>
+  <text x="34.67" y="488.51" textLength="37.00" lengthAdjust="spacingAndGlyphs">НАБОР.</text>
+  <path d="M370.75,478.00 L370.75,492.60" stroke="#39c5cf" stroke-width="1" fill="none"/>
+  <path d="M13.08,492.60 L13.08,507.20" stroke="#39c5cf" stroke-width="1" fill="none"/>
+  <text x="22.33" y="503.11" textLength="271.33" lengthAdjust="spacingAndGlyphs">Для одного или нескольких: vless-user direct</text>
+  <path d="M370.75,492.60 L370.75,507.20" stroke="#39c5cf" stroke-width="1" fill="none"/>
+  <path d="M13.08,507.20 L13.08,521.80" stroke="#39c5cf" stroke-width="1" fill="none"/>
+  <text x="34.67" y="517.71" textLength="308.33" lengthAdjust="spacingAndGlyphs">ИМЯ[,ИМЯ...] ...; vless-user profiles ИМЯ[,ИМЯ...]</text>
+  <path d="M370.75,507.20 L370.75,521.80" stroke="#39c5cf" stroke-width="1" fill="none"/>
+  <path d="M13.08,521.80 L13.08,536.40" stroke="#39c5cf" stroke-width="1" fill="none"/>
+  <text x="34.67" y="532.31" textLength="37.00" lengthAdjust="spacingAndGlyphs">НАБОР.</text>
+  <path d="M370.75,521.80 L370.75,536.40" stroke="#39c5cf" stroke-width="1" fill="none"/>
+  <path d="M13.08,543.70 L16.17,543.70" stroke="#39c5cf" stroke-width="1" fill="none"/>
+  <path d="M13.08,536.40 L13.08,543.70" stroke="#39c5cf" stroke-width="1" fill="none"/>
+  <path d="M16.17,543.70 L367.67,543.70" stroke="#39c5cf" stroke-width="1" fill="none"/>
+  <path d="M367.67,543.70 L370.75,543.70" stroke="#39c5cf" stroke-width="1" fill="none"/>
+  <path d="M370.75,536.40 L370.75,543.70" stroke="#39c5cf" stroke-width="1" fill="none"/>
+</svg>

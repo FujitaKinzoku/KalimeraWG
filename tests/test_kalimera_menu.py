@@ -748,20 +748,20 @@ class DeviceTests(unittest.TestCase):
 
     def test_several_vless_devices_in_one_command(self) -> None:
         batch = "Несколько VLESS-устройств сразу"
-        screen = self.screen("entry", [batch, "1", "Marina_phone Ksenya_phone Pasha", "д", ""])
+        screen = self.screen("entry", [batch, "1", "Mobile_phone Family_phone Panel", "д", ""])
         screen.answers = path_keys(screen.session, "Устройства", batch, "Создать несколько устройств") \
-            + ["Marina_phone Ksenya_phone Pasha", "д", ""]
+            + ["Mobile_phone Family_phone Panel", "д", ""]
         screen.run()
-        self.assertIn(["sudo", PASSWORD, "kalimera-on", "front", "vless-user", "create", "Marina_phone", "Ksenya_phone",
-                       "Pasha"], screen.runner.lines)
+        self.assertIn(["sudo", PASSWORD, "kalimera-on", "front", "vless-user", "create", "Mobile_phone", "Family_phone",
+                       "Panel"], screen.runner.lines)
         # Повтор имени и недопустимое имя спрашиваются снова.
         screen = self.screen("entry", [batch])
         screen.answers = path_keys(screen.session, "Устройства", batch, "Удалить несколько устройств") \
-            + ["Di1 Di1", "Di1 мой", "Di1 Di2 Reserve", "д", ""]
+            + ["Aux1 Aux1", "Aux1 мой", "Aux1 Aux2 Reserve", "д", ""]
         screen.run()
-        self.assertEqual(screen.commands, [["kalimera-on", "front", "vless-user", "delete", "Di1", "Di2", "Reserve",
+        self.assertEqual(screen.commands, [["kalimera-on", "front", "vless-user", "delete", "Aux1", "Aux2", "Reserve",
                                             "--yes"]])
-        self.assertIn("Имя Di1 названо дважды.", screen.text)
+        self.assertIn("Имя Aux1 названо дважды.", screen.text)
         self.assertIn("Не имя устройства: мой.", screen.text)
         screen = self.screen("entry", [batch])
         screen.answers = path_keys(screen.session, "Устройства", batch,

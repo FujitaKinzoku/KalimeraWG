@@ -126,15 +126,17 @@ deploy.
 | DoT-серверы зарубежных зон | ENTRY | `dot-switch custom` | `dot-switch reset` | оставит местное |
 | DoH российских зон | ENTRY с российским прокси | `doh-switch` | `doh-switch reset` | оставит местное |
 | Адрес российского прокси | ENTRY с российским прокси | `ru-proxy-set` | `ru-proxy-set reset`, затем `kalimera-deploy --resume` | оставит местное |
+| Прежний вход российского прокси | ENTRY с автонастройкой SOAX | `ru-proxy-set` | `ru-proxy-set reset` | оставит местное |
 | Российский прокси (включён или нет) | ENTRY | `ru-proxy off` | `ru-proxy on` | оставит выключенным |
 | Сайт прикрытия REALITY | ENTRY | оставлен прежней командой `reality-dest-switch set` | командой не вернуть при работающем FRONT | оставит местное |
 | Интерфейсы mobile и old | ENTRY | `awg-mobile off`, `awg-old off` | `awg-mobile on`, `awg-old on` | включит снова, если конфигурация их включает |
 | Выбор пути до EXIT | ENTRY с резервным EXIT | `exit-path use` | `exit-path auto` | оставит закреплённым |
-| Обычный путь | ENTRY с резервным EXIT | `exit-path prefer standby` | `exit-path prefer primary` | оставит |
+| Обычный путь | ENTRY с резервным EXIT | `exit-path prefer standby\|third`, `exit-path prefer auto`; при включённом выборе самого быстрого пути - `exit-path prefer ИМЯ` | `exit-path prefer primary`; при самом быстром пути - `exit-path prefer auto` | оставит |
 | Автоматическая перезагрузка | ENTRY | `cascade-reboot auto off` или остановка после неудачи | `cascade-reboot auto on` | оставит |
 | Самовосстановление | все серверы | `self-heal off` | `self-heal on` | оставит выключенным; включённое командой при выключенном в конфигурации - выключит |
 | Выход через WARP | EXIT с WARP | `exit-warp off` | `exit-warp on` | оставит выключенным |
 | Протокол WARP | EXIT с WARP | `exit-warp transport wireguard\|masque` | `exit-warp transport auto` | оставит |
+| Учётная запись WireGuard WARP | EXIT с Zero Trust | `exit-warp account zerotrust\|consumer` | `exit-warp account auto` | оставит |
 
 Интерфейс mobile или old, включённый на сервере при выключенном в конфигурации,
 изменением не считается: его включает `vpn-user`, когда появляется клиент этого

@@ -204,7 +204,7 @@ Mobile поднимается тем же kernel-модулем и теми же
 которое он не проверил. Официальное приложение AmneziaVPN выпускает конфиги
 со всеми тремя.
 
-Включить на канале ENTRY-EXIT (оба EXIT) и в профиле mobile/AWG3+:
+Включить на канале ENTRY-EXIT (все EXIT) и в профиле mobile/AWG3+:
 
 ```bash
 kalimera-deploy --resume --enable-size-masking
