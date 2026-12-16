@@ -68,7 +68,7 @@ SSH-ключ, режим маршрута для российского траф
 резервный EXIT, запасной транспорт, FRONT, SOCKS5 и Telegram. Адреса EXIT и
 FRONT указывайте как IPv4, а не DNS-имена. Закрытый ключ вводить нельзя. Всё
 выбранное ставится этим же запуском. Подробнее:
-[docs/interactive-deploy.md](interactive-deploy.md).
+[interactive-deploy.md](interactive-deploy.md).
 
 <details>
 <summary><b>Установка через Git с предварительным просмотром кода</b></summary>

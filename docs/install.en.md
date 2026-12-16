@@ -69,7 +69,7 @@ key, the routing mode for Russian traffic, DNS, and whether you want a standby
 EXIT, the fallback transport, FRONT, SOCKS5 and Telegram. Enter EXIT and FRONT
 addresses as IPv4, not DNS names. Never paste a private key. Everything you
 choose is installed in the same run. See
-[docs/interactive-deploy.md](interactive-deploy.md) (in Russian).
+[interactive-deploy.md](interactive-deploy.md) (in Russian).
 
 <details>
 <summary><b>Install through Git and review the code first</b></summary>

@@ -37,18 +37,17 @@ proxy-domain add a.example b.example   # several domains: one check and one appl
 proxy-address add 203.0.113.0/24   # an address or a network through the Russian proxy
 ```
 
-<details>
-<summary><b>More commands</b></summary>
+## More commands
 
 | Task | Commands |
 |---|---|
 | Self-healing | `self-heal status`: weekly summary, what was fixed and what was not; `self-heal run`, `self-heal off`, `self-heal on` |
-| VLESS clients (on FRONT) | one profile for several cascades: `vless-user auto NAME FILE`, see [docs/front-relay.md](front-relay.md); domains the phone opens directly, bypassing the cascade (government services, banks, heavy traffic): `vless-user export NAME --direct gov,banks`, the list is kept by `client-direct` on ENTRY, see [docs/interactive-deploy.md](interactive-deploy.md) (Russian) |
-| Sites bypassing WARP (on ENTRY) | `warp-bypass add DOMAIN`: EXIT sends the site from its own address, bypassing Cloudflare WARP, see [docs/exit-warp.md](exit-warp.md) (Russian) |
-| Russian proxy | `ru-proxy`, `ru-proxy-set`, `ru-direct-ports`; selected addresses only through the proxy: `proxy-domain add`, `proxy-address add`; trackers and IP checks in one command: `proxy-trackers apply` (`list`, `remove`, `--dry-run`); traffic through the proxy by domain: `ru-proxy traffic`, see [docs/proxy-traffic.md](proxy-traffic.md); sites that SOAX refuses by its own policy go directly from ENTRY by themselves: `ru-proxy refused`, check without changes: `proxy-trackers check`, see [docs/proxy-refusals.md](proxy-refusals.md) |
-| SOAX auto-tuning | `kalimera-deploy --resume --enable-soax-auto`: one stateful SOAX session with a city and an operator and fallback levels; `soax-auto status`, `soax-auto locations`; account balance and how long it lasts: `soax-auto balance`, a Telegram message when it runs low; a separate SOAX package per cascade - the same run with an admin key, see [docs/soax-auto.md](soax-auto.md) and [docs/soax-package.md](soax-package.md) (Russian) |
-| Switching features on | the resilience flags are in the table under Features; besides them `kalimera-deploy --resume --enable-ru-proxy`, `--enable-telegram`, `--enable-front-site`. Off: the same names with `--disable-`. `--enable-standby-exit` asks for the sudo password. Several flags can go into one run: `kalimera-deploy --resume --enable-exit-warp --enable-reverse-probe`; the КОМПОНЕНТЫ section of the `kalimera-status` screen and the "Функции каскада" section of the `kalimera` menu show what is on and what can be switched on |
-| Paths to EXIT (on ENTRY) | `exit-path use standby`, `exit-path use primary`, `exit-path auto`, `exit-path speed`; swap the roles of the two servers and keep the automation: `exit-path prefer standby`, back with `exit-path prefer primary`; fallback transport: `exit-path transport-drill`, `exit-path retest` |
+| VLESS clients (on FRONT) | one profile for several cascades: `vless-user auto NAME FILE`, see [front-relay.md](front-relay.md); domains the phone opens directly, bypassing the cascade (government services, banks, heavy traffic): `vless-user export NAME --direct gov,banks`, the list is kept by `client-direct` on ENTRY, see [interactive-deploy.md](interactive-deploy.md) (Russian) |
+| Sites bypassing WARP (on ENTRY) | `warp-bypass add DOMAIN`: EXIT sends the site from its own address, bypassing Cloudflare WARP, see [exit-warp.md](exit-warp.md) (Russian) |
+| Russian proxy | `ru-proxy`, `ru-proxy-set`, `ru-direct-ports`; selected addresses only through the proxy: `proxy-domain add`, `proxy-address add`; trackers and IP checks in one command: `proxy-trackers apply` (`list`, `remove`, `--dry-run`); traffic through the proxy by domain: `ru-proxy traffic`, see [proxy-traffic.md](proxy-traffic.md); sites that SOAX refuses by its own policy go directly from ENTRY by themselves: `ru-proxy refused`, check without changes: `proxy-trackers check`, see [proxy-refusals.md](proxy-refusals.md) |
+| SOAX auto-tuning | `kalimera-deploy --resume --enable-soax-auto`: one stateful SOAX session with a city and an operator and fallback levels; `soax-auto status`, `soax-auto locations`; account balance and how long it lasts: `soax-auto balance`, a Telegram message when it runs low; a separate SOAX package per cascade - the same run with an admin key, see [soax-auto.md](soax-auto.md) and [soax-package.md](soax-package.md) (Russian) |
+| Switching features on | the resilience flags are in the table under ["Supported configurations and requirements"](../README.en.md#supported-configurations-and-requirements) on the main page; besides them `kalimera-deploy --resume --enable-ru-proxy`, `--enable-telegram`, `--enable-front-site`. Off: the same names with `--disable-`. `--enable-standby-exit` asks for the sudo password. Several flags can go into one run: `kalimera-deploy --resume --enable-exit-warp --enable-reverse-probe`; the КОМПОНЕНТЫ section of the `kalimera-status` screen and the "Функции каскада" section of the `kalimera` menu show what is on and what can be switched on |
+| Paths to EXIT (on ENTRY) | `exit-path use primary|standby|third`, `exit-path auto`, `exit-path speed`; set the usual path and keep the automation: `exit-path prefer standby`, back with `exit-path prefer primary`; fastest path: `exit-path prefer auto`; fallback transport: `exit-path transport-drill`, `exit-path retest` |
 | Replacing the primary EXIT | `kalimera-deploy --resume --replace-exit` (asks for the sudo password) |
 | Replacing FRONT | `kalimera-deploy --resume --replace-front` (asks for the sudo password), then `--commit-front-replacement` |
 | DNS | `dns-status`, `dot-switch`, `doh-switch` |
@@ -56,8 +55,8 @@ proxy-address add 203.0.113.0/24   # an address or a network through the Russian
 | Maintenance | `maintenance`, `update-all` |
 | Maintenance time (ENTRY only) | `maintenance-time 02:20 Asia/Manila`, `maintenance-time show` |
 | Cascade reboot (ENTRY only) | `cascade-reboot`: check without rebooting; `cascade-reboot --yes`; `cascade-reboot status`; `cascade-reboot auto on`, `auto off` |
-| Planned works on a server | on ENTRY: `cascade-maintenance start exit --minutes 45` (checks the server, moves traffic off the EXIT, pauses its alerts; asks for the sudo password), `cascade-maintenance`, `cascade-maintenance finish`; see [docs/operations.en.md](operations.en.md#planned-works-on-a-server) |
-| What is in force and where it comes from | `kalimera-settings`: cascade configuration values and local changes on the server; on ENTRY `kalimera-settings layers` shows settings by layer (cascade, role, server); see [docs/settings.md](settings.md) |
+| Planned works on a server | on ENTRY: `cascade-maintenance start exit --minutes 45` (checks the server, moves traffic off the EXIT, pauses its alerts; asks for the sudo password), `cascade-maintenance`, `cascade-maintenance finish`; see [operations.en.md](operations.en.md#planned-works-on-a-server) |
+| What is in force and where it comes from | `kalimera-settings`: cascade configuration values and local changes on the server; on ENTRY `kalimera-settings layers` shows settings by layer (cascade, role, server); see [settings.md](settings.md) |
 | Controller state backup | on ENTRY: `controller-backup`, `controller-backup key` (asks for the sudo password); on EXIT or FRONT: `controller-backup export > controller.kbk` |
 | Component updates | `kalimera-updates install kernel`, `kalimera-deploy --resume --update-amneziawg`, `--update-xray`, `--update-sing-box` |
 
@@ -66,7 +65,6 @@ The proxy and Telegram notices can be switched on later, on a running cascade:
 what to send through it - all Russian traffic or only the `proxy-domain` and
 `proxy-address` lists. Keys and client configs stay the same.
 
-</details>
 
 ## Client profiles
 
