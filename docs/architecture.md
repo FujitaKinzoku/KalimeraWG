@@ -24,6 +24,13 @@ English version: [architecture.en.md](architecture.en.md).
 | **EXIT третий** | ещё одна VPS; подключается после резервного | по желанию |
 | **FRONT** | VPS с доменом. Запасной вход по VLESS поверх TLS: снаружи это обычный HTTPS. Устройство подключается напрямую или через облачный CDN, а FRONT передаёт трафик на ENTRY по закрытому служебному соединению (REALITY) | по желанию |
 
+<p align="center">
+  <picture>
+    <source media="(max-width: 600px)" srcset="../assets/modules-ru-mobile.svg">
+    <img src="../assets/modules-ru.svg" alt="Модули KalimeraWG: вход устройств, пути до EXIT, выход в интернет, российский трафик, DNS и маскировка, управление и обслуживание; часть есть сразу, остальное включается по желанию" width="760">
+  </picture>
+</p>
+
 Наименьший каскад - ENTRY и один EXIT. Остальные серверы добавляются при
 установке или позже, по одному: `--enable-standby-exit`, `--enable-third-exit`,
 `--enable-front`. Больше трёх EXIT каскад не поддерживает.
@@ -73,7 +80,7 @@ English version: [architecture.en.md](architecture.en.md).
 <p align="center">
   <picture>
     <source media="(max-width: 600px)" srcset="../assets/route-failover-ru-mobile.svg">
-    <img src="../assets/route-failover-ru.svg" alt="Переключение путей: основной EXIT перестал отвечать, оба резерва открываются и проверяются, через 30-40 секунд трафик идёт через резервный, после 15 минут устойчивых ответов возвращается на основной" width="760">
+    <img src="../assets/route-failover-ru.svg" alt="EXIT перестал отвечать: оба резерва открываются и проверяются, через 30-40 секунд трафик идёт через резервный, после 15 минут устойчивых ответов возвращается на основной" width="760">
   </picture>
 </p>
 
@@ -95,24 +102,23 @@ English version: [architecture.en.md](architecture.en.md).
 - **Запасной транспорт.** Если туннель по UDP заблокирован, тот же туннель идёт
   внутри TLS по TCP, а исходный порт меняется.
 
-Сценарии по отдельности. Схемы показывают каскад с двумя EXIT; с третьим порядок
-тот же, резервов два.
+Сценарии по отдельности.
 
 **Туннель по UDP заблокирован**
 
 <p align="center">
   <picture>
     <source media="(max-width: 600px)" srcset="../assets/fail-transport-ru-mobile.svg">
-    <img src="../assets/fail-transport-ru.svg" alt="Прямой туннель по UDP заблокирован: примерно через полторы минуты тот же туннель идёт внутри TLS по TCP" width="760">
+    <img src="../assets/fail-transport-ru.svg" alt="UDP заблокирован: примерно через полторы минуты тот же туннель идёт внутри TLS по TCP, раз в сутки прямой путь проверяется снова" width="760">
   </picture>
 </p>
 
-**Путь отвечает, но теряет пакеты**
+**Путь замедлился или теряет пакеты**
 
 <p align="center">
   <picture>
-    <source media="(max-width: 600px)" srcset="../assets/fail-loss-ru-mobile.svg">
-    <img src="../assets/fail-loss-ru.svg" alt="Основной EXIT теряет пакеты: через 10 минут трафик уходит на резервный EXIT и возвращается, когда основной путь 30 минут чист" width="760">
+    <source media="(max-width: 600px)" srcset="../assets/fail-slow-ru-mobile.svg">
+    <img src="../assets/fail-slow-ru.svg" alt="Путь замедлился или теряет пакеты: открывается кандидат, через 3 минуты трафик переходит на него, через 30 минут все пути измеряются заново" width="760">
   </picture>
 </p>
 
@@ -121,7 +127,16 @@ English version: [architecture.en.md](architecture.en.md).
 <p align="center">
   <picture>
     <source media="(max-width: 600px)" srcset="../assets/fail-address-ru-mobile.svg">
-    <img src="../assets/fail-address-ru.svg" alt="Адрес основного EXIT заблокирован: трафик идёт через резервный EXIT, ENTRY называет причину, сервер заменяется одной командой" width="760">
+    <img src="../assets/fail-address-ru.svg" alt="Адрес EXIT заблокирован: через 30-40 секунд трафик на резервном, через 5 минут известна причина, сервер заменяется одной командой" width="760">
+  </picture>
+</p>
+
+**Не отвечает ни один EXIT**
+
+<p align="center">
+  <picture>
+    <source media="(max-width: 600px)" srcset="../assets/fail-none-ru-mobile.svg">
+    <img src="../assets/fail-none-ru.svg" alt="Не отвечает ни один EXIT: зарубежный трафик отклоняется на ENTRY, российский идёт напрямую без перерыва" width="760">
   </picture>
 </p>
 
@@ -130,7 +145,7 @@ English version: [architecture.en.md](architecture.en.md).
 <p align="center">
   <picture>
     <source media="(max-width: 600px)" srcset="../assets/fail-client-ru-mobile.svg">
-    <img src="../assets/fail-client-ru.svg" alt="AmneziaWG заблокирован у оператора клиента: клиент включает профиль VLESS и подключается через облачный CDN и FRONT" width="760">
+    <img src="../assets/fail-client-ru.svg" alt="AmneziaWG заблокирован у устройства: включается профиль VLESS через FRONT, в режиме белых списков - через облачный CDN" width="760">
   </picture>
 </p>
 
@@ -148,6 +163,13 @@ English version: [architecture.en.md](architecture.en.md).
 
 ## Выход в интернет
 
+<p align="center">
+  <picture>
+    <source media="(max-width: 600px)" srcset="../assets/warp-ru-mobile.svg">
+    <img src="../assets/warp-ru.svg" alt="Выход в интернет: сторож на EXIT ведёт трафик через WireGuard с учётной записью Zero Trust или обычной регистрацией WARP, запасной протокол MASQUE, а пока WARP неисправен - напрямую с адреса EXIT" width="760">
+  </picture>
+</p>
+
 Обычно сайты видят адрес EXIT - тот же, с которым соединяется ENTRY. Выход через
 Cloudflare WARP (`--enable-exit-warp`) разводит эти два адреса. Через WARP идут
 только трафик клиентов и запросы резолвера EXIT; SSH, туннель до ENTRY,
@@ -163,8 +185,53 @@ Cloudflare WARP (`--enable-exit-warp`) разводит эти два адрес
 - WireGuard может работать через вашу организацию Cloudflare Zero Trust
   (`--enable-warp-zero-trust`); запасным остаётся MASQUE.
 
+**WARP отвечает с задержками или молчит**
+
+<p align="center">
+  <picture>
+    <source media="(max-width: 600px)" srcset="../assets/fail-warp-ru-mobile.svg">
+    <img src="../assets/fail-warp-ru.svg" alt="WARP отвечает с задержками: через 10-20 секунд новые соединения выходят с адреса EXIT, после 90 секунд проверок без задержек возвращаются на WARP" width="760">
+  </picture>
+</p>
+
+**Zero Trust перестал отвечать**
+
+<p align="center">
+  <picture>
+    <source media="(max-width: 600px)" srcset="../assets/fail-zero-trust-ru-mobile.svg">
+    <img src="../assets/fail-zero-trust-ru.svg" alt="Zero Trust перестал отвечать: прямой выход, через 5 минут MASQUE на обычной регистрации WARP, через 30 минут WireGuard проверяется отдельно и после 15 минут без задержек возвращает трафик" width="760">
+  </picture>
+</p>
+
 WARP - сторонняя служба со своими условиями: установщик спрашивает согласие.
 Подробнее: [exit-warp.md](exit-warp.md).
+
+## Российский трафик через прокси
+
+<p align="center">
+  <picture>
+    <source media="(max-width: 600px)" srcset="../assets/soax-ru-mobile.svg">
+    <img src="../assets/soax-ru.svg" alt="Российский трафик через SOAX: списки доменов и сетей, трекеры и проверки адреса идут через сессию SOAX с уровнями город и оператор, город, регион, вся Россия; при отказе - напрямую с ENTRY" width="760">
+  </picture>
+</p>
+
+По умолчанию российские сети и домены выходят напрямую с ENTRY. Модуль российского
+прокси ведёт выбранные списки или весь российский трафик через SOAX либо другой
+SOCKS5: сайты видят адрес российского провайдера, а не дата-центра.
+
+Автонастройка держит одну именованную сессию SOAX и проверяет её раз в 30 секунд.
+При неисправности она просит новый адрес, затем берёт следующий уровень правил.
+Сайт, которому SOAX отказывает по своим правилам, каскад сам ведёт напрямую.
+
+<p align="center">
+  <picture>
+    <source media="(max-width: 600px)" srcset="../assets/fail-proxy-ru-mobile.svg">
+    <img src="../assets/fail-proxy-ru.svg" alt="SOAX перестал отвечать: автонастройка меняет адрес и уровень, через минуту списки идут напрямую с ENTRY, после трёх удачных проверок возвращаются на прокси" width="760">
+  </picture>
+</p>
+
+Подробнее: [soax-auto.md](soax-auto.md), [proxy-refusals.md](proxy-refusals.md),
+[soax-package.md](soax-package.md), [proxy-traffic.md](proxy-traffic.md).
 
 ## Управляющий контур
 

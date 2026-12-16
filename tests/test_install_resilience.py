@@ -8,14 +8,21 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class InstallResilienceTests(unittest.TestCase):
-    DIAGRAMS = ("architecture", "traffic-flow", "route-failover", "control-plane", "recovery")
+    # Схемы, которые обязаны быть и на главной странице, и в docs/architecture:
+    # устройство платформы, её модули и смена маршрута и транспорта при отказах.
+    DIAGRAMS = (
+        "architecture", "traffic-flow", "modules", "control-plane", "recovery", "warp", "soax",
+        "route-failover", "fail-slow", "fail-transport", "fail-address", "fail-none", "fail-client",
+        "fail-warp", "fail-zero-trust", "fail-proxy",
+    )
     DOCUMENTS = ("README.md", "README.en.md", *sorted(
         path.relative_to(ROOT).as_posix() for path in (ROOT / "docs").glob("*.md")
     ))
 
     def test_readme_starts_with_installation_and_shows_the_current_diagrams(self) -> None:
-        # Установка - первый раздел главной страницы; схемы показывают каскад с
-        # тремя EXIT и управляющий контур, на языке страницы.
+        # Вверху - баннер, установка - первый раздел. В ней есть команды для
+        # сервера, куда пускают только по ключу или закрыт вход root. Схемы - на
+        # языке страницы.
         for document_name, language, first in (
             ("README.md", "ru", "Быстрый старт"), ("README.en.md", "en", "Quick start"),
         ):
@@ -23,13 +30,16 @@ class InstallResilienceTests(unittest.TestCase):
             self.assertNotIn("```mermaid", document)
             self.assertNotIn("kinzoku", document)
             self.assertEqual(re.findall(r"^## (.+)$", document, re.M)[0], first, document_name)
-            self.assertIn('<img src="assets/logo.svg"', document)
-            for name in ("architecture", "route-failover", "control-plane", "secrets"):
+            self.assertLess(document.index(f'<img src="assets/hero-{language}.svg"'), document.index("## " + first))
+            start = document[document.index("## " + first):]
+            start = start[:start.index("\n## ", 5)]
+            for phrase in ("sudo passwd root", "PermitRootLogin yes", "/etc/ssh/sshd_config.d/01-bootstrap.conf",
+                           "sudo rm /etc/ssh/sshd_config.d/01-bootstrap.conf", "./deploy --resume"):
+                self.assertIn(phrase, start, document_name)
+            for name in (*self.DIAGRAMS, "secrets"):
                 self.assertIn(f'<img src="assets/{name}-{language}.svg"', document, name)
             for name in ("screen-paths", "screen-cascade-map"):
                 self.assertIn(f'<img src="assets/{name}.svg"', document, name)
-            wide = re.findall(r'<img src="(assets/[^"]+)"', document)
-            self.assertLessEqual(len(wide), 8, "главная страница не перегружена изображениями")
         for document_name, language in (("docs/architecture.md", "ru"), ("docs/architecture.en.md", "en")):
             document = (ROOT / document_name).read_text(encoding="utf-8")
             for name in self.DIAGRAMS:
@@ -49,8 +59,7 @@ class InstallResilienceTests(unittest.TestCase):
             if wide:
                 self.assertNotIn("```mermaid", document, document_name)
             for reference in wide:
-                if not reference.endswith("assets/logo.svg"):
-                    self.assertIn(reference.replace(".svg", "-mobile.svg"), narrow, f"{document_name}: {reference}")
+                self.assertIn(reference.replace(".svg", "-mobile.svg"), narrow, f"{document_name}: {reference}")
             for reference in wide + narrow:
                 image = (base / reference).resolve()
                 self.assertTrue(image.is_file(), f"{document_name}: {reference}")
@@ -61,7 +70,9 @@ class InstallResilienceTests(unittest.TestCase):
                 self.assertFalse(tags & forbidden, reference)
                 text = image.read_text(encoding="utf-8")
                 self.assertNotRegex(text, r"(?:href|src)\s*=|@import|url\(\s*[\"']?[a-z]+:", reference)
-        # Изображение, на которое никто не ссылается, устаревает незаметно.
+        # Изображение, на которое никто не ссылается, устаревает незаметно. Знак
+        # проекта - исключение: он лежит отдельным файлом для карточек и ярлыков.
+        used.add("logo.svg")
         unused = sorted(path.name for path in (ROOT / "assets").glob("*.svg") if path.name not in used)
         self.assertEqual(unused, [])
 

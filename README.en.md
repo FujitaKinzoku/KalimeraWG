@@ -3,15 +3,16 @@
   <a href="README.en.md"><b>English</b></a>
 </p>
 
-<p align="center">
-  <img src="assets/logo.svg" alt="" width="88">
-</p>
+<h1 align="center">
+  <picture>
+    <source media="(max-width: 600px)" srcset="assets/hero-en-mobile.svg">
+    <img src="assets/hero-en.svg" alt="KalimeraWG" width="100%">
+  </picture>
+</h1>
 
-<h1 align="center">KalimeraWG</h1>
-
 <p align="center">
-  <b>A self-hosted platform for deploying, managing and operating<br>
-  resilient multi-server VPN infrastructure.</b>
+  <b>Your own servers, a route and a transport that fit the network,<br>
+  the whole chain managed from one menu.</b>
 </p>
 
 <p align="center">
@@ -25,27 +26,35 @@
 
 <p align="center">
   <a href="#quick-start">Quick start</a> ·
-  <a href="#features">Features</a> ·
+  <a href="#modules-for-your-conditions">Modules</a> ·
   <a href="#architecture">Architecture</a> ·
-  <a href="#resilience-and-route-management">Resilience</a> ·
+  <a href="#resilience-changing-the-route-and-the-transport">Resilience</a> ·
+  <a href="#internet-exit-warp-and-zero-trust">WARP and Zero Trust</a> ·
+  <a href="#russian-traffic-the-soax-proxy">SOAX</a> ·
   <a href="#centralized-management">Management</a> ·
   <a href="#documentation">Documentation</a>
 </p>
 
 ---
 
-KalimeraWG joins two to five Ubuntu 24.04 servers into one system, a cascade:
-an entry node in your country (ENTRY), up to three exit nodes abroad (EXIT) and
-a fallback TLS entry (FRONT). Devices connect over AmneziaWG 3.1 or VLESS.
-Russian sites are reached directly; everything else goes through the EXIT that
-is currently the fastest and most stable. The traffic policy is built for users
-in Russia.
+KalimeraWG is a specialized platform for managing distributed network
+infrastructure. It joins two to five of your servers into one system and keeps
+running it after installation: it selects the route and the transport, detects
+and repairs faults, applies one configuration to every server and shows the
+state of the whole chain in a single menu.
 
-The installer is one part of the platform. After installation the platform
-operates the cascade itself: it selects the path, detects and repairs faults,
-applies one configuration to every server and shows the state of the whole
-chain in a single menu. There is no web panel and no agents: management runs
-over SSH from ENTRY.
+It is not a cascade with a fixed layout. The base is an entry in your country
+(ENTRY) and an exit abroad (EXIT). Everything else is a module that is switched
+on for particular conditions: up to three EXIT servers with fastest-path
+selection, a tunnel inside TLS, a fallback entry through a cloud CDN, an exit
+through Cloudflare WARP or your own Zero Trust organization, a SOAX proxy for
+Russian traffic. A module is added to a running system with one command, without
+reinstalling.
+
+Devices connect over AmneziaWG 3.1 or VLESS. Russian sites are reached directly,
+everything else goes through EXIT: the traffic policy is built for users in
+Russia. There is no web panel and there are no agents on the servers: management
+runs over SSH from ENTRY.
 
 ## Quick start
 
@@ -55,7 +64,31 @@ over SSH from ENTRY.
 | **EXIT** | a VPS abroad with a public IPv4; optionally one or two more at other providers |
 | **FRONT** | optional: a VPS with a domain for the fallback TLS entry |
 | **System** | a clean Ubuntu 24.04 LTS on every server |
-| **Access** | to EXIT and FRONT: SSH with a password, as root or as a user with `sudo`; the installer leaves key-only access behind |
+| **Access** | to EXIT and FRONT: SSH **with a password**, as root or as a user with `sudo`; the installer leaves key-only access behind |
+
+### If a server has only a key, or root login is disabled
+
+Cloud VPS often let in only an ordinary user with a key. The installer needs
+password login while it works. On such an EXIT or FRONT run this as your user:
+
+```bash
+sudo passwd root
+printf 'PermitRootLogin yes\nPasswordAuthentication yes\n' | sudo tee /etc/ssh/sshd_config.d/01-bootstrap.conf
+sudo sshd -t && sudo systemctl restart ssh
+```
+
+Keep the session open and check `ssh root@IP` with the password from another
+computer. After installation remove the temporary file (by then the installer's
+settings already override it and password login is closed):
+
+```bash
+sudo rm /etc/ssh/sshd_config.d/01-bootstrap.conf && sudo systemctl restart ssh
+```
+
+ENTRY does not need this: the installer runs there locally as root (`sudo -i` if
+you logged in as an ordinary user).
+
+### Run the installer
 
 On ENTRY, as root:
 
@@ -69,7 +102,34 @@ configures every server in one run: 20-40 minutes for ENTRY, EXIT and FRONT. If
 SSH drops, the deploy keeps running: `kalimera-deploy --attach` returns to it,
 and `./deploy --resume` continues an interrupted installation.
 
-After installation log in to ENTRY as `kalimera`:
+<details>
+<summary><b>Installing through Git, with a look at the code first</b></summary>
+
+```bash
+apt-get -o DPkg::Lock::Timeout=600 update
+apt-get -o DPkg::Lock::Timeout=600 install -y git
+git clone --branch v4.0.0 --depth 1 \
+  https://github.com/FujitaKinzoku/KalimeraWG.git /root/KalimeraWG
+cd /root/KalimeraWG
+./deploy
+```
+
+</details>
+
+<details>
+<summary><b>Preparing a CDN (FRONT through a CDN only)</b></summary>
+
+1. The A record of the origin domain, for example `example.com`, points to FRONT.
+2. CDN resource: HTTPS origin on that domain, Host header and SNI equal to the
+   origin domain, caching off, GET allowed.
+3. The public CDN domain, for example `cdn.example.com`, is set up in DNS as
+   your CDN provider instructs.
+
+</details>
+
+### After installation
+
+Log in to ENTRY as `kalimera`:
 
 ```bash
 kalimera               # menu: the state of the cascade and every action
@@ -82,26 +142,75 @@ controller-backup key  # the recovery key: keep it off the servers
 > Without the recovery key nobody can open the encrypted copy of the state, and
 > a lost ENTRY would have to be installed from scratch.
 
-Preparing servers and a CDN, installing through Git, first devices:
-[docs/install.en.md](docs/install.en.md). The installer's questions:
-[docs/interactive-deploy.md](docs/interactive-deploy.md) (in Russian).
+More: [docs/install.en.md](docs/install.en.md) covers preparation and the first
+devices, [docs/interactive-deploy.md](docs/interactive-deploy.md) (in Russian)
+the installer's questions.
 
-## Features
+## What makes it different
 
-| Area | What you get |
+| Feature | What it gives you |
 |---|---|
-| **Deployment** | One run configures every server. `kalimera-deploy --resume` applies the configuration again; features are switched on with flags on a running cascade, several in one run |
-| **Paths and exits** | Up to three EXIT servers with cold standby. The path selector measures delay, loss and speed and keeps traffic on the fastest stable path. The fallback transport carries the tunnel inside TLS. Optionally the internet exit goes through Cloudflare WARP, including your own Zero Trust organization |
-| **Entries** | AmneziaWG 3.1 with masking; a fallback VLESS/XHTTP entry through FRONT, directly or via a cloud CDN |
-| **Traffic policy** | Russian networks and domains leave directly from ENTRY, selected lists through a SOCKS5 proxy, chosen domains straight from the device. Lists change with one command; `proxy-trackers apply` moves trackers and address checkers. Clients get DNS only from the cascade resolver |
-| **Devices** | AmneziaWG profiles for phones, computers and routers. VLESS profiles by subscription: AUTO, MAIN and RESERVE sets, a per-device "direct" list, and a view of who has already updated |
-| **Management** | The `kalimera` menu, the cascade map, commands of any server from ENTRY, configuration revision, operations journal, settings layers, planned maintenance |
-| **Operations** | Self-diagnosis and self-healing, nightly updates, a weekly one-by-one reboot with safety guards, WARP and kernel watchdogs, Telegram notices |
-| **Security** | Plaintext secrets in memory only, key-only SSH, no browsing logs |
+| **Routes are chosen by measurement** | The selector compares delay, loss and speed of up to three EXIT servers and keeps traffic on the fastest stable one. A decision takes several measurement rounds, so traffic does not flap |
+| **A failure does not cut the connection** | Every link has a replacement: another EXIT, another transport, another WARP protocol, a direct exit, another entry. The move is automatic, and so is the return |
+| **Nothing leaks on a failure** | If no EXIT responds, foreign traffic is rejected instead of leaving from the ENTRY address. Clients get DNS only from the cascade resolver |
+| **The fallback entry looks like an ordinary site** | FRONT accepts VLESS over TLS directly or through a cloud CDN, and can serve a site at the domain root |
+| **The servers work as one system** | One configuration with a revision, one cascade map, commands of any server typed on ENTRY, an operations journal |
+| **The cascade maintains itself** | Self-healing, nightly updates, a one-by-one reboot with safety guards, a failure diagnosis in Telegram |
+| **Profiles update without anyone's help** | A VLESS subscription inside the tunnel: AUTO, MAIN and RESERVE sets, a second cascade as a reserve, a per-device "direct" list |
+| **Servers keep nothing extra** | Plaintext secrets in memory only, no browsing logs, key-only SSH |
 
 What KalimeraWG does not do: it promises neither anonymity nor a way around
-every block, installs no web panel, keeps no browsing logs and does not update
-AmneziaWG, Xray or sing-box without your command.
+every block, installs no web panel and does not update AmneziaWG, Xray or
+sing-box without your command.
+
+## Modules for your conditions
+
+<p align="center">
+  <picture>
+    <source media="(max-width: 600px)" srcset="assets/modules-en-mobile.svg">
+    <img src="assets/modules-en.svg" alt="KalimeraWG modules: device entry, paths to EXIT, internet exit, Russian traffic, DNS and masking, management and operations; some are there from the start, the rest is optional" width="760">
+  </picture>
+</p>
+
+| Your conditions | What to switch on |
+|---|---|
+| You need your own exit abroad and direct access to Russian sites | the base: ENTRY and one EXIT |
+| Speed drops in the evening, the provider is unreliable | a standby and a third EXIT at other providers, the fastest path |
+| UDP between the servers is blocked | the fallback transport: the same tunnel inside TLS |
+| The carrier blocks AmneziaWG | FRONT: an entry over VLESS on top of TLS |
+| Allowlist mode | FRONT behind a cloud CDN |
+| Websites must not see the EXIT address | the exit through WARP or your Zero Trust organization |
+| Russian services reject data-center addresses | a SOAX proxy or another SOCKS5 |
+| An app must see the phone's own address | domains straight from the device in the VLESS profile (`client-direct`) |
+| You need a reserve for the loss of a whole cascade | a second cascade as RESERVE in the same subscriptions |
+
+Every module is switched on at installation or later: `kalimera-deploy --resume`
+with a flag, several flags in one run. A "shared question" is one installer
+question about several modules at once.
+
+| Module | Clean installation | Running cascade |
+|---|---|---|
+| **Standby EXIT** and cold standby: a second server, its tunnel stays closed until needed | a question, default "yes" | `--enable-standby-exit` |
+| **Third EXIT**: the choice among three servers | a question, default "no" | `--enable-third-exit` |
+| **Fastest path**: the route by delay, loss and speed | the shared question, "yes" | `--enable-fastest-path` |
+| **Leaving a lossy path**: the same for a cascade with a fixed primary EXIT | the shared question, "yes" | `--enable-loss-switch` |
+| **Fallback transport**: the tunnel inside TLS over TCP | a question, default "yes" | `--enable-fallback-transport` |
+| **Reverse probe**: is the block one-way (`reverse-probe status` on EXIT) | a question, default "no" | `--enable-reverse-probe` |
+| **Exit through WARP**: WireGuard with MASQUE as a fallback | a question, default "no": it needs consent to the Cloudflare terms | `--enable-exit-warp` |
+| **Zero Trust**: WireGuard through your Cloudflare organization | only by the command, with a service token | `--enable-warp-zero-trust` |
+| **Russian proxy**: SOAX or another SOCKS5 | a question | `--enable-ru-proxy` |
+| **SOAX auto-tuning**: a lasting session, city, carrier, fallback levels | only by the command, with an API key | `--enable-soax-auto` |
+| **SOAX refusal bypass** | together with the proxy | on by itself; off: `--disable-proxy-refusal-fallback` |
+| **FRONT**: an entry over VLESS, directly or through a CDN | a question | `--enable-front` |
+| **A site at the FRONT root** instead of a 404 | a question | `--enable-front-site` |
+| **Packet-size masking** | the shared question, "yes" | `--enable-size-masking` |
+| **Foreign DNS through the EXIT resolver** | the shared question, "yes" | `--enable-dns-via-exit` |
+| **Telegram notices** | a question, default "no" | `--enable-telegram` |
+
+The "Функции каскада" section of the `kalimera` menu shows what is on and what
+can be switched on. The order and compatibility of the flags:
+[docs/interactive-deploy.md](docs/interactive-deploy.md#несколько-функций-одним-запуском)
+(in Russian).
 
 ## Architecture
 
@@ -119,37 +228,78 @@ AmneziaWG, Xray or sing-box without your command.
 | **EXIT standby, EXIT third** | Servers at other providers. The tunnel stays closed while a server carries no traffic: this is cold standby | optional |
 | **FRONT** | A fallback entry over VLESS on top of TLS: from outside it is ordinary HTTPS. It hands traffic to ENTRY over a closed service connection | optional |
 
-After ENTRY the route depends on the destination, not on how the device
-connected: foreign traffic goes through the tunnel to the active EXIT, Russian
-traffic leaves directly from ENTRY or through a SOCKS5 proxy. If no EXIT
-responds, foreign traffic is rejected and never leaves from the ENTRY address.
-Traffic-flow and recovery diagrams and the description of the cascade as one
-system: [docs/architecture.en.md](docs/architecture.en.md).
-
-## Resilience and route management
+There are three ways to connect, and after ENTRY the destination decides the
+route:
 
 <p align="center">
   <picture>
-    <source media="(max-width: 600px)" srcset="assets/route-failover-en-mobile.svg">
-    <img src="assets/route-failover-en.svg" alt="Route failover: the primary EXIT stops responding, both standbys are opened and checked, after 30-40 seconds traffic runs through the standby, and after 15 minutes of stable answers it returns to the primary" width="760">
+    <source media="(max-width: 600px)" srcset="assets/traffic-flow-en-mobile.svg">
+    <img src="assets/traffic-flow-en.svg" alt="Traffic flows: a device reaches ENTRY over AmneziaWG, over VLESS through FRONT, or through a CDN and FRONT; foreign traffic goes to the active EXIT, Russian networks and domains leave directly from ENTRY, selected lists go through a SOCKS5 proxy" width="760">
   </picture>
 </p>
+
+The cascade as one system, its limits and what is not part of the platform:
+[docs/architecture.en.md](docs/architecture.en.md).
+
+## Resilience: changing the route and the transport
+
+The cascade moves traffic away from a faulty link by itself. In the diagrams
+time runs left to right: the green bar carries traffic, the blue arrow is a move.
 
 | What happened | What the cascade does | How long it takes |
 |---|---|---|
 | An EXIT stopped answering | moves traffic to another EXIT; moves it back after 15 minutes of stable answers | 30-40 seconds |
-| A path answers but is slow or lossy | in fastest-path mode compares the paths and moves traffic to the best stable one | from 3 minutes of comparison |
+| A path answers but is slow or lossy | compares the paths and moves traffic to the best stable one | from 3 minutes of comparison |
 | The UDP tunnel is blocked | carries the same tunnel inside TLS over TCP and changes the source port | about 1.5 minutes |
 | An EXIT address is blocked | traffic is already on another EXIT; ENTRY names the cause, and the server is replaced with one command | diagnosis in about 5 minutes |
-| AmneziaWG is blocked for the client | the device connects to FRONT over VLESS, in allowlist mode through a cloud CDN | the profile is issued in advance |
-| WARP on an EXIT stops answering | new connections leave from the EXIT address and return to WARP by themselves; on a long failure the watchdog tries the second protocol, MASQUE | 10-20 seconds |
+| No EXIT responds | foreign traffic is rejected, Russian traffic goes directly | immediately |
+| AmneziaWG is blocked for the client | the device connects over VLESS to FRONT or through a CDN | the profile is issued in advance |
+| WARP or Zero Trust does not answer | a direct exit from the EXIT address, then the second protocol, MASQUE | 10-20 seconds; MASQUE after 5 minutes |
+| The SOAX proxy does not answer | a new address, the next level; meanwhile the lists go directly from ENTRY | about a minute |
 | A service stopped, a rule is gone | the server restarts the service or restores the rule by itself | a check every 5 minutes |
 | A server hung or the kernel crashed | it reboots by itself | from 10 seconds to 2 minutes |
 | ENTRY is lost | restored on a new server from the encrypted copy | by hand |
 
-The rows about standby EXIT servers, the fallback transport, FRONT and WARP
-apply to a cascade that has them installed. `exit-path status` shows the state
-of the paths (the interface is in Russian):
+A row applies to a cascade that has the corresponding module switched on.
+
+### Paths to EXIT
+
+<p align="center">
+  <picture>
+    <source media="(max-width: 600px)" srcset="assets/route-failover-en-mobile.svg">
+    <img src="assets/route-failover-en.svg" alt="An EXIT stopped responding: both standbys are opened and checked, after 30-40 seconds traffic runs through the standby, and after 15 minutes of stable answers it returns to the primary" width="760">
+  </picture>
+</p>
+
+<p align="center">
+  <picture>
+    <source media="(max-width: 600px)" srcset="assets/fail-slow-en-mobile.svg">
+    <img src="assets/fail-slow-en.svg" alt="A path slows down or loses packets: a candidate is opened, after 3 minutes traffic moves to it, after 30 minutes every path is measured again" width="760">
+  </picture>
+</p>
+
+<p align="center">
+  <picture>
+    <source media="(max-width: 600px)" srcset="assets/fail-transport-en-mobile.svg">
+    <img src="assets/fail-transport-en.svg" alt="UDP is blocked: in about a minute and a half the same tunnel runs inside TLS over TCP, and once a day the direct path is tried again" width="760">
+  </picture>
+</p>
+
+<p align="center">
+  <picture>
+    <source media="(max-width: 600px)" srcset="assets/fail-address-en-mobile.svg">
+    <img src="assets/fail-address-en.svg" alt="An EXIT address is blocked: after 30-40 seconds traffic is on the standby, after 5 minutes the cause is known, the server is replaced with one command" width="760">
+  </picture>
+</p>
+
+<p align="center">
+  <picture>
+    <source media="(max-width: 600px)" srcset="assets/fail-none-en-mobile.svg">
+    <img src="assets/fail-none-en.svg" alt="No EXIT responds: foreign traffic is rejected at ENTRY, Russian traffic keeps going directly" width="760">
+  </picture>
+</p>
+
+`exit-path status` shows the state of the paths (the interface is in Russian):
 
 <p align="center">
   <picture>
@@ -158,11 +308,112 @@ of the paths (the interface is in Russian):
   </picture>
 </p>
 
+### Device entry
+
+<p align="center">
+  <picture>
+    <source media="(max-width: 600px)" srcset="assets/fail-client-en-mobile.svg">
+    <img src="assets/fail-client-en.svg" alt="AmneziaWG is blocked for the device: a VLESS profile through FRONT is switched on, in allowlist mode through a cloud CDN" width="760">
+  </picture>
+</p>
+
+A field test confirmed that with allowlist mode active a new session is
+established through a cloud CDN and FRONT. The result applies to the networks,
+the CDN and the moment that were tested.
+
 Details (in Russian): [docs/standby-exit.md](docs/standby-exit.md) covers the
-paths, the fastest-path mode, the third EXIT and cold standby;
+paths, the fastest-path mode, the third EXIT and the cause of a failure;
 [docs/fallback-transport.md](docs/fallback-transport.md) the tunnel inside TLS;
-[docs/exit-warp.md](docs/exit-warp.md) the exit through WARP;
-[docs/reverse-probe.md](docs/reverse-probe.md) the reverse probe.
+[docs/reverse-probe.md](docs/reverse-probe.md) the reverse probe;
+[docs/front-relay.md](docs/front-relay.md) FRONT, the CDN and subscriptions.
+
+## Internet exit: WARP and Zero Trust
+
+Normally websites see the EXIT address, the same one ENTRY connects to. The exit
+through Cloudflare separates the two: complaints and blocklists get a Cloudflare
+address, not your server.
+
+<p align="center">
+  <picture>
+    <source media="(max-width: 600px)" srcset="assets/warp-en-mobile.svg">
+    <img src="assets/warp-en.svg" alt="Internet exit: the watchdog on EXIT sends traffic through WireGuard with a Zero Trust account or the ordinary WARP registration, through MASQUE as a fallback, and directly from the EXIT address while WARP is unhealthy" width="760">
+  </picture>
+</p>
+
+| Option | When to choose it |
+|---|---|
+| **Directly from EXIT** | how a cascade works without the module; fewer links, the highest speed |
+| **WARP** | a free registration on every EXIT, nothing to set up |
+| **Zero Trust** | WireGuard runs through your Cloudflare organization: you need the organization, a service token and a device enrollment rule. Ordinary WARP stays as the fallback |
+
+```bash
+kalimera-deploy --resume --enable-exit-warp         # exit through WARP
+kalimera-deploy --resume --enable-warp-zero-trust   # WireGuard through your organization
+```
+
+While Cloudflare stalls, the cascade does not wait: the exit and the protocol
+change.
+
+<p align="center">
+  <picture>
+    <source media="(max-width: 600px)" srcset="assets/fail-warp-en-mobile.svg">
+    <img src="assets/fail-warp-en.svg" alt="WARP stalls: after 10-20 seconds new connections leave from the EXIT address, and after 90 seconds of clean checks they return to WARP" width="760">
+  </picture>
+</p>
+
+<p align="center">
+  <picture>
+    <source media="(max-width: 600px)" srcset="assets/fail-zero-trust-en-mobile.svg">
+    <img src="assets/fail-zero-trust-en.svg" alt="Zero Trust stopped responding: a direct exit, after 5 minutes MASQUE on the ordinary WARP registration, after 30 minutes WireGuard is probed aside and returns traffic after 15 minutes without delay" width="760">
+  </picture>
+</p>
+
+WARP and Zero Trust are third-party services. Their terms restrict this kind of
+use and Cloudflare may suspend the service: the installer shows the terms and
+asks for consent, and if the service is suspended the cascade moves to the
+direct exit by itself. Some sites show Cloudflare addresses an "are you human"
+check; `warp-bypass add DOMAIN` releases such a site past WARP. Details:
+[docs/exit-warp.md](docs/exit-warp.md) (in Russian).
+
+## Russian traffic: the SOAX proxy
+
+Some Russian services reject data-center addresses or look for signs of a VPN.
+For them ENTRY sends the selected sites through a proxy with the address of a
+Russian ISP, while the rest of the Russian traffic still goes directly.
+
+<p align="center">
+  <picture>
+    <source media="(max-width: 600px)" srcset="assets/soax-en-mobile.svg">
+    <img src="assets/soax-en.svg" alt="Russian traffic through SOAX: domain and network lists, trackers and address checkers go through a SOAX session with the levels city and carrier, city, region, all of Russia; on a failure directly from ENTRY" width="760">
+  </picture>
+</p>
+
+```bash
+kalimera-deploy --resume --enable-ru-proxy --enable-soax-auto   # the proxy and auto-tuning
+proxy-domain add example.ru    # a site through the proxy
+proxy-trackers apply           # trackers and address checkers with one command
+ru-proxy traffic               # how much traffic went through the proxy and where
+```
+
+- **What to send** is your choice: only the lists or all Russian traffic. Known
+  trackers and address checkers are moved by `proxy-trackers apply`.
+- **Auto-tuning** keeps one SOAX session with the region, city and carrier you
+  picked, and widens the rules by itself when no suitable node is available.
+- **A separate SOAX package** for each cascade is created by the same run with an
+  administrator key.
+- **Another SOCKS5** is connected the same way, without auto-tuning.
+
+<p align="center">
+  <picture>
+    <source media="(max-width: 600px)" srcset="assets/fail-proxy-en-mobile.svg">
+    <img src="assets/fail-proxy-en.svg" alt="SOAX stopped responding: auto-tuning changes the address and the level, after a minute the lists go directly from ENTRY, after three successful checks they return to the proxy" width="760">
+  </picture>
+</p>
+
+Details (in Russian): [docs/soax-auto.md](docs/soax-auto.md) covers auto-tuning
+and the balance, [docs/soax-package.md](docs/soax-package.md) a package per
+cascade, [docs/proxy-refusals.md](docs/proxy-refusals.md) SOAX refusals,
+[docs/proxy-traffic.md](docs/proxy-traffic.md) traffic by domain.
 
 ## Centralized management
 
@@ -236,22 +487,8 @@ exit through WARP and Telegram are optional, at installation or later.
 routers; for VLESS, clients based on Xray-core. AmneziaWG profiles: `balanced`,
 `performance`, `masking`, `mobile/AWG3+`, and `old` for KeeneticOS 4.2-5.0.
 
-**Features.** What is on right away and what `kalimera-deploy --resume` switches
-on with a flag:
-
-| Feature | Clean installation | Running cascade |
-|---|---|---|
-| Standby EXIT and cold standby | an installer question, default "yes" | `--enable-standby-exit` |
-| Third EXIT | an installer question, default "no" | `--enable-third-exit` |
-| Fastest path | a shared question, default "yes"; with a standby EXIT | `--enable-fastest-path` |
-| Leaving a path that loses packets | the same shared question | `--enable-loss-switch` |
-| Fallback transport inside TLS | an installer question, default "yes" | `--enable-fallback-transport` |
-| Packet-size masking | the same shared question | `--enable-size-masking` |
-| Foreign DNS through the EXIT resolver | the same shared question | `--enable-dns-via-exit` |
-| Exit through Cloudflare WARP | an installer question, default "no": it needs consent to the Cloudflare terms | `--enable-exit-warp` |
-| Zero Trust for WARP | only by the command, with the organization's service token | `--enable-warp-zero-trust` |
-| Reverse probe (`reverse-probe status` on EXIT) | an installer question, default "no" | `--enable-reverse-probe` |
-| FRONT, RU proxy, Telegram, a site at the FRONT domain root | installer questions | `--enable-front`, `--enable-ru-proxy`, `--enable-telegram`, `--enable-front-site` |
+**Modules.** What is installed right away and what is switched on later:
+["Modules for your conditions"](#modules-for-your-conditions).
 
 What has been verified on real servers and what only by tests:
 [docs/architecture.en.md](docs/architecture.en.md#what-has-been-verified).
@@ -277,6 +514,8 @@ is in Russian.
 | [docs/exit-warp.md](docs/exit-warp.md) | the internet exit through Cloudflare WARP and Zero Trust |
 | [docs/reverse-probe.md](docs/reverse-probe.md) | the reverse probe when an EXIT address is blocked |
 | [docs/front-relay.md](docs/front-relay.md) | FRONT, CDN, VLESS profiles and subscriptions |
+| [docs/soax-auto.md](docs/soax-auto.md), [docs/soax-package.md](docs/soax-package.md) | SOAX auto-tuning, the balance, a package per cascade |
+| [docs/proxy-refusals.md](docs/proxy-refusals.md), [docs/proxy-traffic.md](docs/proxy-traffic.md) | sites that SOAX refuses; proxy traffic by domain |
 | [docs/dns.md](docs/dns.md) | DNS of the cascade |
 | [docs/settings.md](docs/settings.md) | settings layers: which value is in effect and why |
 | [docs/security-boundary.md](docs/security-boundary.md), [docs/RUNTIME-SECRETS.md](docs/RUNTIME-SECRETS.md) | trust boundaries and the secret store |
@@ -298,6 +537,13 @@ before updating: some releases require device profiles to be issued again.
 AmneziaWG, Xray and sing-box are updated by separate commands with verification
 and rollback: `--update-amneziawg`, `--update-xray`, `--update-sing-box`.
 Earlier releases stay available under their tags.
+
+<p align="center">
+  <picture>
+    <source media="(max-width: 600px)" srcset="assets/recovery-en-mobile.svg">
+    <img src="assets/recovery-en.svg" alt="Recovery logic: four layers - path to EXIT, internet exit, server, cascade - each detects a fault, finds the cause, acts and returns to normal operation" width="760">
+  </picture>
+</p>
 
 Without anyone's help the cascade installs Ubuntu updates, reboots the servers
 one by one once a week, watches the certificates and stores an encrypted copy

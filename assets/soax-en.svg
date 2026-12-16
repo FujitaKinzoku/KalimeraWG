@@ -1,0 +1,184 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="448" viewBox="0 0 760 448" role="img" aria-labelledby="title desc">
+  <title id="title">Russian traffic through SOAX</title>
+  <desc id="desc">ENTRY decides by lists what goes through the proxy: proxy-domain domains, proxy-address networks, trackers and address checkers; optionally all Russian traffic. Auto-tuning keeps one SOAX session and widens its rules on a fault: city and carrier, city, region, all of Russia. Sites that SOAX refuses, and the whole list when the proxy fails, go directly from ENTRY.</desc>
+  <style>
+    text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans", Helvetica, Arial, sans-serif; }
+    .l { fill: none; stroke-linecap: round; stroke-linejoin: round; }
+    .bg { fill:#ffffff; stroke:#d0d7de; }
+    .zone { fill:#f6f8fa; stroke:#d8dee4; }
+    .node { fill:#ffffff; stroke:#afb8c1; stroke-width:1.5; }
+    .core { fill:#ddf4ff; stroke:#0969da; stroke-width:2; }
+    .exit { fill:#dafbe1; stroke:#1a7f37; stroke-width:2; }
+    .cold { fill:#ffffff; stroke:#1a7f37; stroke-width:2; stroke-dasharray:7 5; }
+    .res { fill:#fff8c5; stroke:#9a6700; stroke-width:1.5; }
+    .opt { fill:#fbefff; stroke:#8250df; stroke-width:1.5; stroke-dasharray:5 4; }
+    .ctl { fill:#fff1e5; stroke:#bc4c00; stroke-width:1.5; }
+    .bad { fill:#ffebe9; stroke:#cf222e; stroke-width:1.5; }
+    .head { fill:#eaeef2; stroke:#d0d7de; }
+    .t-title { fill:#1f2328; font-size:19px; font-weight:600; }
+    .t-sub { fill:#59636e; font-size:13.5px; }
+    .t-zone { fill:#59636e; font-size:11.5px; font-weight:600; letter-spacing:1px; }
+    .t-name { fill:#1f2328; font-size:15px; font-weight:600; }
+    .t-det { fill:#59636e; font-size:12.5px; }
+    .t-txt { fill:#1f2328; font-size:12.5px; }
+    .t-lab { fill:#59636e; font-size:12px; font-weight:600; }
+    .t-cmd { fill:#1f2328; font-size:12.5px; font-weight:600; font-family:ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    .t-num { fill:#ffffff; font-size:11.5px; font-weight:700; }
+    .num { fill:#59636e; }
+    .t-main { fill:#0969da; font-size:12px; font-weight:600; }
+    .t-tun { fill:#1a7f37; font-size:12px; font-weight:600; }
+    .t-res { fill:#9a6700; font-size:12px; font-weight:600; }
+    .t-opt { fill:#8250df; font-size:12px; font-weight:600; }
+    .t-ctl { fill:#bc4c00; font-size:12px; font-weight:600; }
+    .t-bad { fill:#cf222e; font-size:12px; font-weight:600; }
+    .l-main { stroke:#0969da; }
+    .l-tun { stroke:#1a7f37; }
+    .l-cold { stroke:#1a7f37; stroke-dasharray:7 5; }
+    .l-res { stroke:#9a6700; stroke-dasharray:2 6; }
+    .l-opt { stroke:#8250df; stroke-dasharray:5 5; }
+    .l-ctl { stroke:#bc4c00; }
+    .l-ctld { stroke:#bc4c00; stroke-dasharray:4 4; }
+    .l-plain { stroke:#59636e; }
+    .l-bad { stroke:#cf222e; stroke-dasharray:6 5; }
+    .l-idle { stroke:#afb8c1; stroke-dasharray:3 6; }
+    .h-main { fill:#0969da; }
+    .h-tun { fill:#1a7f37; }
+    .h-cold { fill:#1a7f37; }
+    .h-res { fill:#9a6700; }
+    .h-opt { fill:#8250df; }
+    .h-ctl { fill:#bc4c00; }
+    .h-ctld { fill:#bc4c00; }
+    .h-plain { fill:#59636e; }
+    .b-run { fill:#1a7f37; }
+    .b-open { fill:#dafbe1; stroke:#1a7f37; stroke-width:1.5; }
+    .b-slow { fill:#fff8c5; stroke:#9a6700; stroke-width:1.5; }
+    .core-chip { fill:#ddf4ff; stroke:#0969da; stroke-width:1.5; }
+    .t-on { fill:#ffffff; font-size:12px; font-weight:600; }
+    .halo { paint-order:stroke; stroke:#f6f8fa; stroke-width:4px; }
+    .t-chip { fill:#1f2328; font-size:12.5px; }
+    .t-lane { fill:#1f2328; font-size:13px; font-weight:600; }
+    .b-bad { fill:#ffebe9; stroke:#cf222e; stroke-width:1.5; stroke-dasharray:6 5; }
+    .dot-ctl { fill:#bc4c00; stroke:#ffffff; stroke-width:1.5; }
+    .tick { stroke:#afb8c1; stroke-width:1; stroke-dasharray:2 4; }
+    @media (prefers-color-scheme: dark) {
+      .bg { fill:#0d1117; stroke:#30363d; }
+      .zone { fill:#151b23; stroke:#30363d; }
+      .node { fill:#161b22; stroke:#3d444d; }
+      .core { fill:#121d2f; stroke:#4493f8; }
+      .exit { fill:#12261e; stroke:#3fb950; }
+      .cold { fill:#0d1117; stroke:#3fb950; }
+      .res { fill:#272115; stroke:#d29922; }
+      .opt { fill:#1f1630; stroke:#a371f7; }
+      .ctl { fill:#2a1a0c; stroke:#f0883e; }
+      .bad { fill:#2c1416; stroke:#f85149; }
+      .head { fill:#1c2128; stroke:#30363d; }
+      .t-title { fill:#f0f6fc; }
+      .t-sub { fill:#9198a1; }
+      .t-zone { fill:#9198a1; }
+      .t-name { fill:#f0f6fc; }
+      .t-det { fill:#9198a1; }
+      .t-txt { fill:#e6edf3; }
+      .t-lab { fill:#9198a1; }
+      .t-cmd { fill:#f0f6fc; }
+      .t-num { fill:#0d1117; }
+      .num { fill:#9198a1; }
+      .t-main { fill:#4493f8; }
+      .t-tun { fill:#3fb950; }
+      .t-res { fill:#d29922; }
+      .t-opt { fill:#a371f7; }
+      .t-ctl { fill:#f0883e; }
+      .t-bad { fill:#f85149; }
+      .l-main { stroke:#4493f8; }
+      .l-tun { stroke:#3fb950; }
+      .l-cold { stroke:#3fb950; }
+      .l-res { stroke:#d29922; }
+      .l-opt { stroke:#a371f7; }
+      .l-ctl { stroke:#f0883e; }
+      .l-ctld { stroke:#f0883e; }
+      .l-plain { stroke:#9198a1; }
+      .l-bad { stroke:#f85149; }
+      .l-idle { stroke:#484f58; }
+      .h-main { fill:#4493f8; }
+      .h-tun { fill:#3fb950; }
+      .h-cold { fill:#3fb950; }
+      .h-res { fill:#d29922; }
+      .h-opt { fill:#a371f7; }
+      .h-ctl { fill:#f0883e; }
+      .h-ctld { fill:#f0883e; }
+      .h-plain { fill:#9198a1; }
+      .b-run { fill:#3fb950; }
+      .b-open { fill:#12261e; stroke:#3fb950; }
+      .b-slow { fill:#272115; stroke:#d29922; }
+      .core-chip { fill:#121d2f; stroke:#4493f8; }
+      .t-on { fill:#0d1117; }
+      .halo { stroke:#151b23; }
+      .t-chip { fill:#e6edf3; }
+      .t-lane { fill:#f0f6fc; }
+      .b-bad { fill:#2c1416; stroke:#f85149; }
+      .dot-ctl { fill:#f0883e; stroke:#0d1117; }
+      .tick { stroke:#484f58; }
+    }
+  </style>
+  <defs><marker id="a-main" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="h-main"/></marker><marker id="a-tun" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="h-tun"/></marker><marker id="a-cold" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="h-cold"/></marker><marker id="a-res" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="h-res"/></marker><marker id="a-opt" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="h-opt"/></marker><marker id="a-ctl" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="h-ctl"/></marker><marker id="a-ctld" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="h-ctld"/></marker><marker id="a-plain" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="h-plain"/></marker></defs>
+  <rect x="0.5" y="0.5" width="759" height="447" rx="10" class="bg"/>
+  <text x="20" y="30" class="t-title">Russian traffic through SOAX</text>
+  <text x="20" y="50" class="t-sub">Sites that reject a data-center address see the address of a Russian ISP.</text>
+  <rect x="14" y="66" width="226" height="250" rx="10" class="zone"/>
+  <text x="26" y="85" class="t-zone">WHAT GOES THROUGH THE PROXY</text>
+  <rect x="24" y="96" width="206" height="60" rx="8" class="core"/>
+  <text x="127" y="122.75" class="t-name" text-anchor="middle">your lists</text>
+  <text x="127" y="140.25" class="t-det" text-anchor="middle">proxy-domain, proxy-address</text>
+  <rect x="24" y="168" width="206" height="60" rx="8" class="core"/>
+  <text x="127" y="194.75" class="t-name" text-anchor="middle">trackers, address checkers</text>
+  <text x="127" y="212.25" class="t-det" text-anchor="middle">proxy-trackers apply</text>
+  <rect x="24" y="240" width="206" height="60" rx="8" class="opt"/>
+  <text x="127" y="266.75" class="t-name" text-anchor="middle">all Russian traffic</text>
+  <text x="127" y="284.25" class="t-det" text-anchor="middle">optional</text>
+  <rect x="276" y="66" width="284" height="250" rx="10" class="zone"/>
+  <text x="288" y="85" class="t-zone">SOAX SESSION: SELECTION LEVELS</text>
+  <rect x="288" y="96" width="260" height="44" rx="8" class="exit"/>
+  <text x="418" y="115" class="t-name" text-anchor="middle">city and carrier</text>
+  <text x="418" y="131" class="t-det" text-anchor="middle">for example, Moscow, MTS</text>
+  <rect x="298" y="150" width="240" height="44" rx="8" class="cold"/>
+  <text x="418" y="169" class="t-name" text-anchor="middle">the same city</text>
+  <text x="418" y="185" class="t-det" text-anchor="middle">any carrier</text>
+  <path d="M418,140 L418,150" class="l l-tun" stroke-width="1.8" marker-end="url(#a-tun)"/>
+  <rect x="308" y="204" width="220" height="44" rx="8" class="cold"/>
+  <text x="418" y="223" class="t-name" text-anchor="middle">region</text>
+  <text x="418" y="239" class="t-det" text-anchor="middle">any city</text>
+  <path d="M418,194 L418,204" class="l l-tun" stroke-width="1.8" marker-end="url(#a-tun)"/>
+  <rect x="318" y="258" width="200" height="44" rx="8" class="cold"/>
+  <text x="418" y="277" class="t-name" text-anchor="middle">all of Russia</text>
+  <text x="418" y="293" class="t-det" text-anchor="middle">any address</text>
+  <path d="M418,248 L418,258" class="l l-tun" stroke-width="1.8" marker-end="url(#a-tun)"/>
+  <path d="M240,150 L276,150" class="l l-opt" stroke-width="2.2" marker-end="url(#a-opt)"/>
+  <rect x="596" y="96" width="150" height="78" rx="8" class="node"/>
+  <text x="671" y="123.5" class="t-name" text-anchor="middle">Website</text>
+  <text x="671" y="141" class="t-det" text-anchor="middle">sees a Russian ISP</text>
+  <text x="671" y="157.5" class="t-det" text-anchor="middle">address</text>
+  <path d="M560,135 L596,135" class="l l-tun" stroke-width="2.2" marker-end="url(#a-tun)"/>
+  <rect x="596" y="208" width="150" height="98" rx="8" class="res"/>
+  <text x="671" y="236" class="t-name" text-anchor="middle">Directly from</text>
+  <text x="671" y="255" class="t-name" text-anchor="middle">ENTRY</text>
+  <text x="671" y="272.5" class="t-det" text-anchor="middle">the proxy is down or</text>
+  <text x="671" y="289" class="t-det" text-anchor="middle">SOAX refuses the site</text>
+  <path d="M560,257 L596,257" class="l l-res" stroke-width="2.2" marker-end="url(#a-res)"/>
+  <rect x="14" y="330" width="238" height="104" rx="8" class="node"/>
+  <text x="26" y="354" class="t-name">The session repairs itself</text>
+  <text x="26" y="372" class="t-det">Checked every 30 seconds: a new</text>
+  <text x="26" y="388.5" class="t-det">address first, then the next level.</text>
+  <text x="26" y="405" class="t-det">After 6 hours of healthy work it tries</text>
+  <text x="26" y="421.5" class="t-det">to return to the first.</text>
+  <rect x="261" y="330" width="238" height="104" rx="8" class="node"/>
+  <text x="273" y="354" class="t-name">SOAX refusals</text>
+  <text x="273" y="372" class="t-det">SOAX does not serve financial and</text>
+  <text x="273" y="388.5" class="t-det">government sites. The cascade</text>
+  <text x="273" y="405" class="t-det">notices it and sends such a site</text>
+  <text x="273" y="421.5" class="t-det">directly.</text>
+  <rect x="508" y="330" width="238" height="104" rx="8" class="node"/>
+  <text x="520" y="354" class="t-name">Usage under control</text>
+  <text x="520" y="372" class="t-det">ru-proxy traffic shows usage by</text>
+  <text x="520" y="388.5" class="t-det">domain, soax-auto balance the</text>
+  <text x="520" y="405" class="t-det">remaining credit. A low balance</text>
+  <text x="520" y="421.5" class="t-det">brings a Telegram message.</text>
+</svg>

@@ -60,14 +60,20 @@ PALETTE = (
     ("h-plain", "fill:#59636e", "fill:#9198a1"),
     ("b-run", "fill:#1a7f37", "fill:#3fb950"),
     ("b-open", "fill:#dafbe1;stroke:#1a7f37;stroke-width:1.5", "fill:#12261e;stroke:#3fb950"),
+    ("b-slow", "fill:#fff8c5;stroke:#9a6700;stroke-width:1.5", "fill:#272115;stroke:#d29922"),
+    ("core-chip", "fill:#ddf4ff;stroke:#0969da;stroke-width:1.5", "fill:#121d2f;stroke:#4493f8"),
+    ("t-on", "fill:#ffffff;font-size:12px;font-weight:600", "fill:#0d1117"),
+    ("halo", "paint-order:stroke;stroke:#f6f8fa;stroke-width:4px", "stroke:#151b23"),
+    ("t-chip", "fill:#1f2328;font-size:12.5px", "fill:#e6edf3"),
+    ("t-lane", "fill:#1f2328;font-size:13px;font-weight:600", "fill:#f0f6fc"),
     ("b-bad", "fill:#ffebe9;stroke:#cf222e;stroke-width:1.5;stroke-dasharray:6 5", "fill:#2c1416;stroke:#f85149"),
     ("dot-ctl", "fill:#bc4c00;stroke:#ffffff;stroke-width:1.5", "fill:#f0883e;stroke:#0d1117"),
     ("tick", "stroke:#afb8c1;stroke-width:1;stroke-dasharray:2 4", "stroke:#484f58"),
 )
 
-SIZES = {"t-cmd": 12.5, "t-num": 11.5, "t-title": 19, "t-sub": 13.5, "t-zone": 11.5, "t-name": 15, "t-det": 12.5, "t-txt": 12.5,
+SIZES = {"t-on": 12, "t-chip": 12.5, "t-lane": 13, "t-cmd": 12.5, "t-num": 11.5, "t-title": 19, "t-sub": 13.5, "t-zone": 11.5, "t-name": 15, "t-det": 12.5, "t-txt": 12.5,
          "t-lab": 12, "t-main": 12, "t-tun": 12, "t-res": 12, "t-opt": 12, "t-ctl": 12, "t-bad": 12}
-BOLD = {"t-cmd", "t-num", "t-title", "t-zone", "t-name", "t-lab", "t-main", "t-tun", "t-res", "t-opt", "t-ctl", "t-bad"}
+BOLD = {"t-on", "t-lane", "t-cmd", "t-num", "t-title", "t-zone", "t-name", "t-lab", "t-main", "t-tun", "t-res", "t-opt", "t-ctl", "t-bad"}
 ARROWS = ("main", "tun", "cold", "res", "opt", "ctl", "ctld", "plain")
 
 

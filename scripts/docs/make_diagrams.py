@@ -1,21 +1,25 @@
 #!/usr/bin/env python3
-"""Схемы главной страницы и docs/architecture: пять схем, два языка, две ширины.
+"""Схемы главной страницы и docs/architecture: два языка, две ширины.
 
 Запуск из корня репозитория: python scripts/docs/make_diagrams.py
 Файлы пишутся в assets/: ИМЯ-{ru,en}.svg (760 px) и ИМЯ-{ru,en}-mobile.svg (390 px).
 Содержание схем описывает работу каскада так, как она изложена в docs/ и
 проверена тестами; при изменении поведения правятся тексты здесь и схемы
-пересобираются.
+пересобираются. Схемы отказов (как меняются маршрут и транспорт) описаны данными
+в timelines.py, схемы модулей, WARP и SOAX - в schemes.py.
 """
 
 from __future__ import annotations
 
 import sys
+from functools import partial
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from schemes import modules, soax, warp  # noqa: E402
 from svgkit import Svg  # noqa: E402
+from timelines import SCENARIOS, timeline  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 ASSETS = ROOT / "assets"
@@ -308,128 +312,6 @@ def traffic_flow(lang: str, narrow: bool) -> Svg:
     return s
 
 
-# --------------------------------------------------------------------------- переключение путей
-
-def route_failover(lang: str, narrow: bool) -> Svg:
-    t = lambda ru, en: pick(lang, ru, en)  # noqa: E731
-    title = t("Переключение путей", "Route failover")
-    sub = t("Пример: три EXIT, основной перестал отвечать. Время идёт слева направо.",
-            "Example: three EXIT servers, the primary stops responding. Time runs left to right.")
-    desc = t(
-        "Трафик идёт через основной EXIT, туннели резервного и третьего закрыты. Когда основной не отвечает на "
-        "проверку, оба резерва открываются и проверяются одновременно. Через 30-40 секунд трафик переходит на "
-        "резервный, третий снова закрывается. Когда основной 15 минут отвечает без сбоев, трафик возвращается. "
-        "В режиме самого быстрого пути постоянного основного нет, а если не отвечает ни один EXIT, зарубежный "
-        "трафик отклоняется на ENTRY.",
-        "Traffic runs through the primary EXIT while the standby and third tunnels are closed. When the primary "
-        "fails a check, both standbys are opened and checked at once. After 30-40 seconds traffic moves to the "
-        "standby and the third closes again. Once the primary has answered for 15 minutes without failures, "
-        "traffic returns. In fastest-path mode there is no fixed primary, and if no EXIT responds, foreign "
-        "traffic is rejected at ENTRY.",
-    )
-    lanes = [t("EXIT основной", "EXIT primary"), t("EXIT резервный", "EXIT standby"), t("EXIT третий", "EXIT third")]
-    # состояние дорожки в каждой из пяти фаз: run, open, bad, idle
-    states = [
-        ("run", "bad", "bad", "open", "run"),
-        ("idle", "open", "run", "run", "idle"),
-        ("idle", "open", "idle", "idle", "idle"),
-    ]
-    captions = [
-        t("Обычная работа: трафик через основной, резервы закрыты.",
-          "Normal operation: traffic through the primary, standbys closed."),
-        t("Основной не отвечает: оба резерва открыты и проверяются.",
-          "The primary is silent: both standbys are opened and checked."),
-        t("Через 30-40 с трафик на резервном, третий снова закрыт.",
-          "After 30-40 s traffic is on the standby; the third closes again."),
-        t("Основной снова отвечает, за ним идёт наблюдение.",
-          "The primary answers again and is being watched."),
-        t("15 минут без сбоев: трафик возвращён на основной.",
-          "15 minutes without failures: traffic returns to the primary."),
-    ]
-    legend = [
-        ("box:b-run", t("несёт трафик", "carries traffic")),
-        ("box:b-open", t("туннель открыт, проверяется", "tunnel open, being checked")),
-        ("box:b-bad", t("не отвечает", "not responding")),
-        ("idle", t("туннель закрыт (холодный резерв)", "tunnel closed (cold standby)")),
-        ("main", t("переход трафика", "traffic moves")),
-    ]
-    fastest = t(
-        "В режиме самого быстрого пути постоянного основного нет. Переключатель измеряет задержку, потери и "
-        "скорость всех путей и держит трафик на лучшем из устойчивых; ради одной скорости он переходит, только "
-        "когда другой путь выиграл два круга замеров.",
-        "In fastest-path mode there is no fixed primary. The selector measures delay, loss and speed of every "
-        "path and keeps traffic on the best stable one; for speed alone it moves only after another path has won "
-        "two measurement rounds.",
-    )
-    none = t("Если не отвечает ни один EXIT, зарубежный трафик отклоняется на ENTRY и с его адреса не выходит.",
-             "If no EXIT responds, foreign traffic is rejected at ENTRY and never leaves from its address.")
-
-    def bars(s: Svg, edges: list[float], rows: list[float], height: float) -> None:
-        for lane, y in enumerate(rows):
-            phase = 0
-            while phase < 5:
-                state, last = states[lane][phase], phase
-                while last + 1 < 5 and states[lane][last + 1] == state:
-                    last += 1
-                x0, x1 = edges[phase], edges[last + 1]
-                if state == "idle":
-                    s.line([(x0 + 4, y + height / 2), (x1 - 4, y + height / 2)], "idle", arrow=False)
-                else:
-                    s.rect(x0 + 2, y, x1 - x0 - 4, height, f"b-{state}", 5)
-                phase = last + 1
-
-    if not narrow:
-        s = Svg(760, 470, title, desc)
-        s.text(20, 30, title, "t-title")
-        s.text(20, 50, sub, "t-sub")
-        edges = [170.0, 290.0, 404.0, 520.0, 640.0, 744.0]
-        rows = [92.0, 144.0, 196.0]
-        depth = max(s.lines_of(caption, edges[phase + 1] - edges[phase] - 10, "t-det")
-                    for phase, caption in enumerate(captions)) * 16.5
-        s.rect(14, 72, 732, 176 + depth, "zone", 10)
-        for edge in edges[1:-1]:
-            s.parts.append(f'<path d="M{edge:g},80 L{edge:g},{238 + depth:g}" class="tick" fill="none"/>')
-        for lane, y in enumerate(rows):
-            s.text(26, y + 17, lanes[lane], "t-name")
-        bars(s, edges, rows, 26)
-        s.line([(404, 118), (404, 144)], "main", width=2.6)
-        s.line([(640, 144), (640, 118)], "main", width=2.6)
-        for phase, caption in enumerate(captions):
-            width = edges[phase + 1] - edges[phase] - 10
-            s.block((edges[phase] + edges[phase + 1]) / 2, 252, caption, width, "t-det", "middle")
-        y = s.legend(20, 272 + depth, legend)
-        y = s.block(20, y + 8, fastest, 720, "t-det")
-        y = s.block(20, y + 6, none, 720, "t-det")
-        s.height = int(y + 4)
-        return s
-
-    s = Svg(390, 700, title, desc)
-    s.text(16, 28, title, "t-title")
-    y = s.block(16, 48, sub, 358, "t-sub")
-    top = y + 4
-    edges = [20.0, 90.0, 160.0, 230.0, 300.0, 370.0]
-    rows = [top + 62, top + 122, top + 182]
-    s.rect(10, top, 370, 226, "zone", 10)
-    for phase in range(5):
-        s.number((edges[phase] + edges[phase + 1]) / 2, top + 22, phase + 1)
-    for edge in edges[1:-1]:
-        s.parts.append(f'<path d="M{edge:g},{top + 10:g} L{edge:g},{top + 216:g}" class="tick" fill="none"/>')
-    for lane, row in enumerate(rows):
-        s.text(22, row - 7, lanes[lane], "t-lab")
-    bars(s, edges, rows, 22)
-    s.line([(160, rows[0] + 22), (160, rows[1])], "main", width=2.6)
-    s.line([(300, rows[1]), (300, rows[0] + 22)], "main", width=2.6)
-    y = top + 248
-    for phase, caption in enumerate(captions):
-        s.number(26, y - 4, phase + 1)
-        y = s.block(44, y, caption, 330, "t-det") + 5
-    y = s.legend(16, y + 12, legend, gap=14)
-    y = s.block(16, y + 6, fastest, 358, "t-det")
-    y = s.block(16, y + 6, none, 358, "t-det")
-    s.height = int(y + 4)
-    return s
-
-
 # --------------------------------------------------------------------------- управляющий контур
 
 def control_plane(lang: str, narrow: bool) -> Svg:
@@ -661,9 +543,12 @@ def wrap_label(value: str) -> list[str]:
 DIAGRAMS = {
     "architecture": architecture,
     "traffic-flow": traffic_flow,
-    "route-failover": route_failover,
     "control-plane": control_plane,
     "recovery": recovery,
+    "modules": modules,
+    "warp": warp,
+    "soax": soax,
+    **{name: partial(timeline, name) for name in SCENARIOS},
 }
 
 
