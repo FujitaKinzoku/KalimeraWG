@@ -148,7 +148,7 @@ the installer's questions.
 
 ## What makes it different
 
-| | |
+| Feature | What it gives you |
 |---|---|
 | **Routes are chosen by measurement** | The selector compares delay, loss and speed of up to three EXIT servers and keeps traffic on the fastest stable one. A decision takes several measurement rounds, so traffic does not flap |
 | **A failure does not cut the connection** | Every link has a replacement: another EXIT, another transport, another WARP protocol, a direct exit, another entry. The move is automatic, and so is the return |
