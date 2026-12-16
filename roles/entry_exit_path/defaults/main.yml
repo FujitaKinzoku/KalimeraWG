@@ -12,6 +12,10 @@ entry_exit_path_mode_file: /var/lib/kalimera-exit-path/mode
 # маршрутизации, awg-health и awg-self-heal, пока переключатель после
 # перезагрузки ещё не работал.
 entry_exit_path_prefer_file: "{{ entry_exit_path_mode_file | dirname }}/prefer"
+# Туннель, в который служба маршрутизации ставит маршрут после перезагрузки ENTRY,
+# пока переключатель ещё не работал. Пишет его сам переключатель: туннель
+# предпочитаемого пути, а при выборе самого быстрого пути - последнего.
+entry_exit_path_boot_file: "{{ entry_exit_path_mode_file | dirname }}/boot"
 entry_exit_path_service_name: kalimera-exit-path.service
 entry_exit_path_timer_name: kalimera-exit-path.timer
 # Как часто проверяются оба туннеля.
@@ -26,6 +30,16 @@ entry_exit_path_probe_quorum: 2
 entry_exit_path_probe_timeout_seconds: 3
 # Сколько неудачных проверок подряд переводят трафик на другой путь.
 entry_exit_path_fail_threshold: 3
+# То же при включённом выходе через WARP: не меньше этого значения. Проверочные
+# соединения переключателя идут через туннель и на EXIT выходят через WARP. Когда
+# WARP перестаёт отвечать, сторож на EXIT возвращает прямой выход примерно через
+# 14-24 секунды, а третья проверка переключателя приходится на 20-30-ю секунду:
+# примерно в каждом двадцатом таком отказе переключатель успевал увести весь
+# трафик на другой EXIT за секунду до того, как первый снова отвечал, - лишний
+# обрыв соединений, смена адреса и ещё один обрыв при возврате через 15 минут.
+# Четвёртая проверка даёт сторожу время; настоящий отказ EXIT замечается на
+# десять секунд позже.
+entry_exit_path_fail_threshold_with_warp: 4
 # Сколько секунд основной путь должен отвечать без сбоев, чтобы трафик вернулся
 # на него с резервного.
 entry_exit_path_failback_seconds: 900
@@ -53,6 +67,67 @@ entry_exit_path_loss_switch_minutes: 10
 # длинное окно entry_exit_path_loss_return_minutes.
 entry_exit_path_loss_clean_percent: 1
 entry_exit_path_loss_return_minutes: 30
+# Самый быстрый путь (docs/standby-exit.md). Постоянного обычного пути нет:
+# трафик идёт по пути, который отвечает быстрее и без потерь, остальные отдыхают
+# в холодном резерве. При признаках деградации действующего пути рядом заранее
+# измеряется следующий, и трафик переходит на него, если тот лучше. Включается
+# командой kalimera-deploy --resume --enable-fastest-path; на ENTRY выбор меняет
+# exit-path prefer auto или prefer ИМЯ. Выключено - обычный путь и резерв, как
+# раньше. Уход с теряющего пути в этом режиме не действует: его заменяют правила
+# ниже.
+entry_exit_path_fastest: false
+# Признаки деградации: доля проверок с потерей за окно, в процентах, и рост
+# средней задержки за окно над обычной (лучший час за сутки) - и в процентах, и в
+# миллисекундах.
+entry_exit_path_fastest_early_loss_percent: 2.5
+entry_exit_path_fastest_loss_minutes: 10
+entry_exit_path_fastest_early_latency_percent: 30
+entry_exit_path_fastest_early_latency_ms: 20
+entry_exit_path_fastest_latency_minutes: 5
+# Сколько секунд кандидат измеряется рядом до перехода при признаках деградации,
+# сколько длится сравнение без них и плановая проверка отдыхающего пути.
+entry_exit_path_fastest_confirm_seconds: 180
+entry_exit_path_fastest_measure_seconds: 600
+entry_exit_path_fastest_check_seconds: 120
+# Насколько кандидат должен быть быстрее: и в процентах, и в миллисекундах.
+entry_exit_path_fastest_better_percent: 20
+entry_exit_path_fastest_better_ms: 20
+# Переход ради одной скорости - не раньше calm после прошлого перехода и не на
+# путь, с которого трафик ушёл меньше embargo назад; через embargo после
+# вынужденного ухода (отказ или деградация) пути выбираются заново, если скорость
+# мерится. Не подошедший кандидат не пробуется retry секунд (срок удваивается);
+# без холодного резерва пути сравниваются по очереди раз в review секунд.
+entry_exit_path_fastest_calm_seconds: 600
+entry_exit_path_fastest_embargo_seconds: 1800
+entry_exit_path_fastest_retry_seconds: 1800
+entry_exit_path_fastest_review_seconds: 1800
+# Испытательный срок: путь, с которого трафик ушёл вынужденно (отказ или признаки
+# деградации), получает его обратно только после стольких минут чистых проверок
+# перед выбором пути; каждый следующий такой уход за 6 часов удваивает срок (не
+# больше 40 минут). 0 - без срока.
+entry_exit_path_fastest_probation_minutes: 10
+# Скорость загрузки в выборе самого быстрого пути (docs/standby-exit.md, раздел
+# «Скорость загрузки»). Замер - загрузки через туннель, EXIT и WARP: streams
+# соединений сразу, не дольше seconds секунд и не больше limit_megabytes МБ на
+# все; скорость - за лучшую секунду, без разгона соединений. Действующий путь
+# мерится раз в active_minutes; два замера подряд вдвое ниже обычной скорости -
+# признак деградации. Переход ради скорости - если другой путь в двух кругах
+# замеров загружал в better_ratio раз и на better_mbit Мбит/с больше;
+# enough_mbit больше нуля - потолок: быстрее него действующий путь ради скорости
+# не меняется (0 - без потолка). При включении режима, после перезагрузки ENTRY,
+# после вынужденного ухода и раз в choice_minutes (0 - не мерить по расписанию)
+# все пути мерятся заново, и трафик идёт по самому быстрому из устойчивых; если
+# потери на всех - по пути с наименьшими потерями. false - путь выбирается
+# только по задержке и потерям, как раньше.
+entry_exit_path_fastest_speed: true
+entry_exit_path_fastest_speed_limit_megabytes: 100
+entry_exit_path_fastest_speed_streams: 4
+entry_exit_path_fastest_speed_seconds: 2
+entry_exit_path_fastest_speed_active_minutes: 30
+entry_exit_path_fastest_speed_better_ratio: 1.25
+entry_exit_path_fastest_speed_better_mbit: 15.0
+entry_exit_path_fastest_speed_enough_mbit: 0.0
+entry_exit_path_fastest_speed_choice_minutes: 60
 # Причина отказа пути (docs/standby-exit.md). Когда путь не отвечает дольше
 # entry_exit_path_diagnosis_after_seconds, переключатель проверяет адрес сервера
 # из России и из-за рубежа (через второй путь) и определяет, что это: блокировка

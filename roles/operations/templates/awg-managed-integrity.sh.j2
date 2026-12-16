@@ -26,6 +26,7 @@ managed_files() {
 /usr/local/sbin/awg-health
 /usr/local/sbin/kalimera-test
 /usr/local/sbin/kalimera-report
+{{ cascade_check_remote_path | default('/usr/local/libexec/kalimera-remote') }}
 /usr/local/sbin/server-audit
 /usr/local/sbin/awg-managed-integrity
 /usr/local/sbin/awg-kernel-guard
@@ -41,6 +42,8 @@ managed_files() {
 /etc/systemd/system/awg-self-heal.service
 /etc/systemd/system/awg-self-heal.timer
 /usr/local/sbin/kalimera-reboot-guard
+{{ kalimera_maintenance_command_path | default('/usr/local/sbin/cascade-maintenance') }}
+{{ kalimera_settings_command_path | default('/usr/local/sbin/kalimera-settings') }}
 /usr/local/sbin/kalimera-swap
 /etc/systemd/system/kalimera-swap.service
 {{ kalimera_weekly_path | default('/usr/local/libexec/kalimera-weekly') }}
@@ -68,6 +71,10 @@ managed_files() {
 /etc/systemd/system/nginx.service.d/90-kalimerawg-runtime-secrets.conf
 /etc/systemd/system/certbot.service.d/90-kalimerawg-runtime-secrets.conf
 /etc/systemd/system/awg-telegram-monitor.service.d/90-kalimerawg-runtime-secrets.conf
+/etc/systemd/system/{{ entry_proxy_refusals_service_name | default('kalimera-proxy-refusals.service') }}.d/90-kalimerawg-runtime-secrets.conf
+/etc/systemd/system/{{ entry_soax_auto_service_name | default('kalimera-soax-auto.service') }}.d/90-kalimerawg-runtime-secrets.conf
+/etc/systemd/system/{{ exit_warp_service_name | default('kalimera-exit-warp.service') }}.d/90-kalimerawg-runtime-secrets.conf
+/etc/systemd/system/{{ exit_warp_masque_service_name | default('kalimera-exit-warp-masque.service') }}.d/90-kalimerawg-runtime-secrets.conf
 {% endif %}
 {% if awg_node_role == 'entry' %}
 /etc/dnsmasq.d/50-awg-base.conf
@@ -82,6 +89,19 @@ managed_files() {
 /usr/local/sbin/cascade-check
 /etc/systemd/system/awg-entry-routing.service
 /etc/systemd/system/awg-local-peer-apply.service
+{% if entry_ru_proxy_enabled | default(false) | bool %}
+{{ entry_proxy_stats_script_path | default('/usr/local/sbin/kalimera-proxy-stats') }}
+{{ entry_proxy_stats_config_dir | default('/etc/kalimera-proxy-stats') }}/config.json
+/etc/systemd/system/{{ entry_proxy_stats_service_name | default('kalimera-proxy-stats.service') }}
+{% if entry_proxy_refusal_fallback_enabled | default(true) | bool %}
+{{ entry_proxy_refusals_script_path | default('/usr/local/sbin/kalimera-proxy-refusals') }}
+{{ entry_proxy_refusals_config_dir | default('/etc/kalimera-proxy-refusals') }}/config.json
+/etc/systemd/system/{{ entry_proxy_refusals_service_name | default('kalimera-proxy-refusals.service') }}
+/etc/systemd/system/{{ entry_proxy_refusals_persist_name | default('kalimera-proxy-refusals-persist') }}.path
+/etc/systemd/system/{{ entry_proxy_refusals_persist_name | default('kalimera-proxy-refusals-persist') }}.service
+/etc/systemd/system/{{ sing_box_service_name | default('sing-box.service') }}.d/60-proxy-refusals.conf
+{% endif %}
+{% endif %}
 {% if front_backend_enabled | default(false) | bool %}
 /etc/systemd/system/{{ front_backend_service_name | default('kalimera-front-backend.service') }}
 {{ front_backend_config_path | default('/etc/sing-box/front-backend.json') }}
@@ -94,6 +114,15 @@ managed_files() {
 {{ front_vless_users_path | default('/usr/local/etc/xray/users.json') }}
 {{ front_vless_client_settings_path | default('/usr/local/etc/xray/client-settings.json') }}
 {{ front_vless_user_command_path | default('/usr/local/sbin/vless-user') }}
+/etc/systemd/system/{{ front_tunnel_subscription_service_name | default('kalimera-front-subscription.service') }}
+/etc/systemd/system/{{ front_tunnel_subscription_gate_unit | default('kalimera-front-subscription-gate') }}.socket
+/etc/systemd/system/{{ front_tunnel_subscription_gate_unit | default('kalimera-front-subscription-gate') }}@.service
+/etc/systemd/system/{{ front_tunnel_subscription_sweep_unit | default('kalimera-front-subscription-sweep') }}.service
+/etc/systemd/system/{{ front_tunnel_subscription_sweep_unit | default('kalimera-front-subscription-sweep') }}.timer
+{{ front_tunnel_subscription_gate_path | default('/usr/local/libexec/kalimera-front-subscription-gate') }}
+/etc/systemd/system/{{ front_tunnel_subscription_seen_unit | default('kalimera-front-subscription-seen') }}.socket
+/etc/systemd/system/{{ front_tunnel_subscription_seen_unit | default('kalimera-front-subscription-seen') }}.service
+{{ front_tunnel_subscription_seen_path | default('/usr/local/libexec/kalimera-front-subscription-seen') }}
 {{ front_nginx_site_path | default('/etc/nginx/sites-available/front-relay.conf') }}
 /etc/letsencrypt/renewal-hooks/deploy/90-kalimerawg-front
 {{ front_site_command_path | default('/usr/local/libexec/kalimera-front-site') }}
@@ -105,6 +134,9 @@ managed_files() {
 {{ exit_warp_config_dir | default('/etc/kalimera-exit-warp') }}/config.json
 /etc/systemd/system/{{ exit_warp_service_name | default('kalimera-exit-warp.service') }}
 /etc/systemd/system/{{ exit_warp_timer_name | default('kalimera-exit-warp.timer') }}
+{% if exit_warp_zero_trust_enabled | default(false) | bool %}
+{{ exit_warp_zero_trust_register_path | default('/usr/local/libexec/kalimera/kalimera-warp-zero-trust') }}
+{% endif %}
 {% if exit_warp_masque_enabled | default(true) | bool %}
 {{ exit_warp_masque_path | default('/usr/local/libexec/kalimera/usque') }}
 /etc/systemd/system/{{ exit_warp_masque_service_name | default('kalimera-exit-warp-masque.service') }}
@@ -115,6 +147,14 @@ managed_files() {
 {{ exit_reverse_probe_config_dir | default('/etc/kalimera-reverse-probe') }}/config.json
 /etc/systemd/system/{{ exit_reverse_probe_service_name | default('kalimera-reverse-probe.service') }}
 /etc/systemd/system/{{ exit_reverse_probe_timer_name | default('kalimera-reverse-probe.timer') }}
+{% endif %}
+{# Ключ API SOAX сюда не входит: он меняется при --enable-soax-auto, а его
+   права проверяет server-audit. #}
+{% if awg_node_role == 'entry' and (entry_soax_auto_enabled | default(false) | bool) and (entry_ru_proxy_enabled | default(false) | bool) %}
+{{ entry_soax_auto_script_path | default('/usr/local/sbin/kalimera-soax-auto') }}
+{{ entry_soax_auto_config_dir | default('/etc/kalimera-soax-auto') }}/config.json
+/etc/systemd/system/{{ entry_soax_auto_service_name | default('kalimera-soax-auto.service') }}
+/etc/systemd/system/{{ entry_soax_auto_timer_name | default('kalimera-soax-auto.timer') }}
 {% endif %}
 {% if awg3_transit_enabled | default(false) | bool %}
 {{ awg3_transit_setup_path }}

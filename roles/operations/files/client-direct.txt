@@ -1,0 +1,212 @@
+# Домены, которые телефон с профилем VLESS открывает напрямую, мимо каскада:
+# команда client-direct на ENTRY и vless-user export на FRONT.
+#
+# Российские службы не должны видеть адреса каскада (ENTRY в дата-центре, EXIT,
+# WARP): им виден адрес SOAX или адрес самого телефона. Домены этого файла
+# получают в профиле VLESS правило «direct» перед правилом «proxy»: телефон
+# соединяется с ними сам, со своего адреса оператора связи. Приложение идёт либо
+# целиком напрямую, либо целиком через каскад: у банка в одну группу входят все
+# его домены и CDN, а разделы [app-...] в конце файла описывают приложения,
+# домены которых стоят в разных группах (ниже).
+#
+# Правило Xray действует по имени сайта: имя видно в TLS, HTTP и QUIC. Голос и
+# видео звонков идут по UDP на адрес без имени (STUN, RTP) и остаются на каскаде:
+# напрямую идут только API и сигнализация звонка.
+#
+# Группы этого файла - gov, banks и heavy. К ним добавляются группы ip-check,
+# telemetry, max и apps из proxy-trackers.txt (один источник для сервера и
+# телефона), группа auto - сайты, которым SOAX отказывает (ru-proxy refused), и
+# custom - домены, добавленные командой client-direct add. По умолчанию профиль
+# получает все группы: проверки адреса и телеметрию используют все приложения,
+# и выборочный набор показал бы разным службам разные адреса.
+#
+# Один домен на строку, поддомены входят в него сами. Список ведётся вручную в
+# репозитории; из интернета ничего не загружается. Новые CDN банков и служб
+# добавляются только по наблюдаемому трафику (журнал Happ, ru-proxy traffic),
+# а не по догадке.
+
+[gov]
+# Госуслуги и вход ЕСИА, статика Госуслуг, порталы госорганов и ФНС. SOAX им
+# отказывает (живая проверка 2026-12-07, SOCKS5 код 2), напрямую с ENTRY их
+# видят из дата-центра; с телефона - адрес оператора связи.
+gosuslugi.ru
+gu-st.ru
+gov.ru
+nalog.ru
+# Госключ и Единая биометрическая система: вход через ЕСИА, поэтому вместе с ней.
+goskey.ru
+ebs.ru
+
+[banks]
+# Банки целиком, включая те, которым SOAX отказывает (живая проверка 2026-12-07):
+# Сбер (online.sberbank.ru), Альфа-Банк (alfabank.ru), Газпромбанк, ПСБ и
+# Россельхозбанк.
+# Сбер
+sberbank.ru
+sber.ru
+sbrf.ru
+sbol.ru
+sberbank.com
+# Альфа-Банк
+alfabank.ru
+alfa-bank.ru
+# Газпромбанк, ПСБ, Россельхозбанк
+gazprombank.ru
+psbank.ru
+rshb.ru
+# Т-Банк и его CDN
+tbank.ru
+tinkoff.ru
+tbank-online.com
+tinkoffpay.com
+cdn-tinkoff.ru
+# ВТБ
+vtb.ru
+vtb.com
+vtb24.ru
+# Яндекс Банк, ОТП Банк, МТС Банк и МТС Деньги, Райффайзенбанк, Росбанк,
+# Совкомбанк, Открытие, Почта Банк
+yandex-bank.net
+otpbank.ru
+mtsdengi.ru
+mtsbank.ru
+raiffeisen.ru
+rosbank.ru
+sovcombank.ru
+open.ru
+pochtabank.ru
+# СБП и Mir Pay (НСПК), ЮMoney и ЮKassa
+nspk.ru
+mirpayonline.ru
+yoomoney.ru
+yookassa.ru
+# Платёжные шлюзы: видят адрес при оплате на сайтах.
+cloudpayments.com
+cloudpayments.ru
+robokassa.com
+robokassa.ru
+paymaster.pro
+paymaster.ru
+# Антифрод F.A.C.C.T. и опросы в приложениях банков.
+facct.ru
+uxfeedback.ru
+
+[heavy]
+# Объёмный трафик: видео, звонки, карты, облако, магазин приложений. Напрямую
+# он не тратит канал каскада и не идёт через платный прокси.
+# Rutube: API, видео (rtbcdn.ru) и списки потоков.
+rutube.ru
+rtbcdn.ru
+rutubelist.ru
+# Видео и статика VK и OK, сигнализация звонков MAX и OK (calls.okcdn.ru входит
+# в okcdn.ru). Голос и видео звонка идут по UDP на адрес без имени и остаются на
+# каскаде. Эти CDN общие у VK, OK и MAX: раздел [app-vk] добавляет к группе все
+# домены этих приложений.
+vkuservideo.net
+vkuservideo.com
+okcdn.ru
+mycdn.me
+userapi.com
+# Потоки Кинопоиска и видео Яндекса (то же имя знает proxy-trackers check среди
+# объёмных служб). Если журнал Happ покажет потоки под другим именем, добавьте
+# его: client-direct add ИМЯ. Раздел [app-yandex] добавляет к группе весь Яндекс.
+strm.yandex.ru
+# 2ГИС: в 2gis.com входят тайлы карт.
+2gis.ru
+2gis.com
+# Облако Mail.ru и RuStore: загрузки файлов и приложений. Раздел [app-mail]
+# добавляет к группе всю Почту Mail.ru.
+cloud.mail.ru
+rustore.ru
+
+# Приложения целиком. Группа, в которой есть хотя бы один домен приложения (сам
+# домен, его поддомен или домен выше), получает все домены приложения из его
+# раздела: иначе при выборе heavy без apps видео VK шло бы с адреса телефона, а
+# API VK - через каскад. Правило действует во всех группах, кроме ip-check и
+# telemetry: проверки адреса и счётчики общие для всех приложений и приложение за
+# собой не тянут. Разделы не выбираются командами, это только связи доменов.
+
+[app-vk]
+# VK, OK и MAX: общие CDN видео и статики (userapi.com, vkuservideo, okcdn.ru,
+# mycdn.me) и общий сервер звонков calls.okcdn.ru, поэтому одно приложение.
+vk.com
+vk.ru
+vkvideo.ru
+vk.me
+vk-apps.com
+vk-apps.ru
+vkmessenger.com
+vkmessenger.app
+userapi.com
+vkuservideo.net
+vkuservideo.com
+ok.ru
+okcdn.ru
+mycdn.me
+tamtam.chat
+oneme.ru
+max.ru
+
+[app-yandex]
+# Яндекс, Кинопоиск и Яндекс Банк: общий вход Яндекс ID, статика yastatic.net и
+# службы под yandex.net (в том числе API Музыки).
+yandex.ru
+ya.ru
+yandex.com
+yandex.net
+yastatic.net
+kinopoisk.ru
+yandex-bank.net
+
+[app-mail]
+# Почта и Облако Mail.ru.
+mail.ru
+
+[app-ozon]
+# Ozon: статика и картинки - ozone.ru.
+ozon.ru
+ozone.ru
+
+[app-wildberries]
+# Wildberries: картинки товаров (wbbasket.ru) и статика (wbstatic.net).
+wildberries.ru
+wb.ru
+wbbasket.ru
+wbstatic.net
+
+[app-avito]
+# Avito: картинки и статика - avito.st.
+avito.ru
+avito.st
+
+[app-gosuslugi]
+# Госуслуги и вход ЕСИА со статикой; Госключ и ЕБС входят через ЕСИА.
+gosuslugi.ru
+gu-st.ru
+goskey.ru
+ebs.ru
+
+[app-sber]
+# Банки целиком (те же домены, что в группе banks): имя банка из группы auto или
+# своё имя client-direct add добавляет весь банк.
+sberbank.ru
+sber.ru
+sbrf.ru
+sbol.ru
+sberbank.com
+
+[app-alfa]
+alfabank.ru
+alfa-bank.ru
+
+[app-tbank]
+tbank.ru
+tinkoff.ru
+tbank-online.com
+tinkoffpay.com
+cdn-tinkoff.ru
+
+[app-vtb]
+vtb.ru
+vtb.com
+vtb24.ru

@@ -6,7 +6,39 @@
 #}
 {% set exits = (groups | default({})).get('exit', []) %}
 {% set server_label = '' if exits | length < 2
-   else ('основной EXIT' if (inventory_hostname | default('')) == exits[0] else 'резервный EXIT') %}
+   else ('основной EXIT' if (inventory_hostname | default('')) == exits[0]
+         else ('третий EXIT' if (exit_path_name | default('')) == 'third' else 'резервный EXIT')) %}
+{#
+  Адреса серверов каскада: соединения к ним выходят с адреса этого EXIT, мимо
+  WARP. ENTRY - адрес, с которым он соединяется с EXIT; второй EXIT - адрес из
+  inventory, как в правиле ответа на проверку адреса сервера (роль security);
+  FRONT - адрес, который зафиксировал установщик, и прежний на время замены.
+  Свой адрес не нужен: собственный трафик сервера через WARP не идёт.
+#}
+{% set hv = hostvars | default({}) %}
+{% set entry_host = (groups | default({})).get('entry', []) | first | default('') %}
+{% set entry_vars = hv[entry_host] if entry_host in hv else {} %}
+{% set service = [security_interserver_peer_ipv4 | default(''),
+                  entry_vars.get('runtime_secrets_advertise_ipv4', '')] %}
+{% for peer in exits if peer != (inventory_hostname | default('')) and peer in hv %}
+{%   set _ = service.append(hv[peer].get('runtime_secrets_advertise_ipv4', hv[peer].get('ansible_host', ''))) %}
+{% endfor %}
+{% set _ = service.append(entry_vars.get('front_public_ipv4', '')) %}
+{% if entry_vars.get('front_replacement_state', 'active') == 'prepared' %}
+{%   set _ = service.append(entry_vars.get('front_previous_public_ipv4', '')) %}
+{% endif %}
+{% for front in (groups | default({})).get('front', []) if front in hv %}
+{%   set _ = service.append(hv[front].get('ansible_host', '')) %}
+{% endfor %}
+{% set own = [ansible_host | default(''), runtime_secrets_advertise_ipv4 | default('')] | map('string') | list %}
+{% set service_addresses = [] %}
+{% for item in service | map('string') | reject('in', own) | unique | sort %}
+{%   set parts = item.split('.') %}
+{%   if parts | length == 4 and (parts | map('int') | map('string') | join('.')) == item
+        and (parts | map('int') | max) <= 255 %}
+{%     set _ = service_addresses.append(item) %}
+{%   endif %}
+{% endfor %}
 {% set targets = [] %}
 {% for target in exit_warp_probe_targets %}
 {% set _ = targets.append([target[0] | string, target[1] | int]) %}
@@ -17,8 +49,13 @@
   'interface': exit_warp_interface,
   'table': exit_warp_table | int,
   'rule_priority': exit_warp_rule_priority | int,
+  'bypass_dscp': exit_warp_bypass_dscp | int,
+  'service_addresses': service_addresses,
   'listen_port': exit_warp_listen_port | int,
   'profile_path': exit_warp_profile_path,
+  'wireguard_account': exit_warp_wireguard_account,
+  'zerotrust_profile_path': exit_warp_zero_trust_profile_path,
+  'zerotrust_team': (exit_warp_zero_trust_team | string) if (exit_warp_zero_trust_enabled | bool) else '',
   'transit_interface': exit_awg_interface,
   'transit_subnet': exit_awg_subnet,
   'peer_address': awg3_peer_tunnel_address | default(''),
@@ -33,12 +70,38 @@
   'probe_targets': targets,
   'probe_quorum': exit_warp_probe_quorum | int,
   'probe_timeout': exit_warp_probe_timeout_seconds | int,
+  'probe_slow': [exit_warp_probe_slow_seconds | float, exit_warp_probe_timeout_seconds | int] | min,
+  'probe_good': [exit_warp_probe_good_seconds | float, exit_warp_probe_slow_seconds | float,
+                 exit_warp_probe_timeout_seconds | int] | min,
   'fail_threshold': exit_warp_fail_threshold | int,
-  'recover_seconds': exit_warp_recover_seconds | int,
-  'recover_max_seconds': exit_warp_recover_max_seconds | int,
+  'quality_half_life': exit_warp_quality_half_life_seconds | int,
+  'quality_leave': exit_warp_quality_leave | int,
+  'quality_return': exit_warp_quality_return | int,
+  'hold_base': exit_warp_hold_base_seconds | int,
+  'hold_slope': exit_warp_hold_slope | float,
+  'hold_max': exit_warp_hold_max_seconds | int,
+  'penalty_step': exit_warp_penalty_step | int,
+  'penalty_half_life': exit_warp_penalty_half_life_seconds | int,
+  'lull_factor': exit_warp_lull_factor | float,
+  'lull_max': exit_warp_lull_max_seconds | int,
+  'lull_window': exit_warp_lull_window_seconds | int,
   'start_seconds': exit_warp_start_seconds | int,
+  'drain_seconds': exit_warp_drain_seconds | int,
+  'direct_linger_seconds': exit_warp_direct_linger_seconds | int,
+  'redial_schedule': exit_warp_redial_schedule_seconds | map('int') | list,
+  'transport_trial_seconds': exit_warp_transport_trial_seconds | int,
+  'transport_trial_soon_seconds': exit_warp_transport_trial_soon_seconds | int,
+  'transport_backoff_seconds': exit_warp_transport_backoff_seconds | int,
+  'transport_backoff_max_seconds': exit_warp_transport_backoff_max_seconds | int,
+  'transport_backoff_reset_seconds': exit_warp_transport_backoff_reset_seconds | int,
+  'episode_calm_seconds': exit_warp_episode_calm_seconds | int,
+  'notice_direct_seconds': exit_warp_notice_direct_seconds | int,
+  'notice_departures': exit_warp_notice_departures | int,
+  'notice_reminder_seconds': exit_warp_notice_reminder_seconds | int,
+  'notice_daily_cap': exit_warp_notice_daily_cap | int,
   'endpoint_ports': exit_warp_endpoint_ports,
   'endpoint_addresses': exit_warp_endpoint_addresses,
+  'zerotrust_endpoint_addresses': exit_warp_zero_trust_endpoint_addresses,
   'endpoint_rotate_ticks': exit_warp_endpoint_rotate_ticks | int,
   'state_dir': exit_warp_state_dir,
   'data_dir': exit_warp_data_dir,
@@ -49,8 +112,17 @@
     'unit': exit_warp_masque_service_name,
     'unit_dir': '/etc/systemd/system',
     'port': exit_warp_masque_port | int,
-    'give_up_seconds': exit_warp_masque_give_up_seconds | int,
-    'retry_wireguard_seconds': exit_warp_masque_retry_wireguard_seconds | int
+    'retry_wireguard_seconds': exit_warp_masque_retry_wireguard_seconds | int,
+    'return_enabled': exit_warp_masque_return_enabled | bool,
+    'return_after_seconds': exit_warp_masque_return_after_seconds | int,
+    'return_backoff_max_seconds': exit_warp_masque_return_backoff_max_seconds | int,
+    'return_hold_seconds': exit_warp_masque_return_hold_seconds | int,
+    'return_probe_interval_seconds': exit_warp_masque_return_probe_interval_seconds | int,
+    'return_quiet_kbps': exit_warp_masque_return_quiet_kbps | int,
+    'return_wait_seconds': exit_warp_masque_return_wait_seconds | int,
+    'return_interface': exit_warp_masque_return_interface,
+    'return_table': exit_warp_masque_return_table | int,
+    'return_listen_port': exit_warp_masque_return_listen_port | int
   },
   'notify_command': ([awg_telegram_monitor_path | default('/usr/local/sbin/awg-telegram-monitor'), '--notify']
                      if (awg_telegram_monitor_enabled | default(false) | bool) else [])

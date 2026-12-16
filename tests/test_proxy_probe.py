@@ -120,7 +120,9 @@ class CapabilityTests(unittest.TestCase):
 
     def test_address_in_quotes_is_accepted(self) -> None:
         source = CAPABILITY.read_text(encoding="utf-8")
-        self.assertIn("""body.decode("ascii").strip().strip('"')""", source)
+        # "replace": ответ не из ASCII - неудача этого адреса, а не ошибка настройки,
+        # и проверка переходит к следующему адресу.
+        self.assertIn("""body.decode("ascii", "replace").strip().strip('"')""", source)
 
 
 class WatchdogProbeTests(unittest.TestCase):
@@ -171,11 +173,30 @@ printf 'ok=%s ip=%s\\n' "$probe_ok" "$probe_ip"
         # Ответ в кавычках, как у службы, отдающей адрес строкой JSON.
         output, calls = self.run_block("second.example", '"203.0.113.9"')
         self.assertEqual(output, "ok=true ip=203.0.113.9")
-        self.assertEqual(len(calls), 2)
+        # Запасные адреса спрашиваются одновременно: неисправный прокси не
+        # растягивает проверку на время каждого из них по очереди.
+        self.assertEqual(len(calls), 3)
         self.assertIn("--connect-timeout 7 --max-time 15 https://first.example/ip", calls[0])
-        # Запасному адресу времени меньше.
-        self.assertIn("--connect-timeout 5 --max-time 8 https://second.example/ip", calls[1])
+        # Запасным адресам времени меньше.
+        fallbacks = sorted(line.split("--connect-timeout ", 1)[1] for line in calls[1:])
+        self.assertEqual(fallbacks, [
+            "5 --max-time 8 https://second.example/ip",
+            "5 --max-time 8 https://third.example/ip",
+        ])
         self.assertEqual((self.dir / "probe.url").read_text(encoding="utf-8"), URLS[1] + "\n")
+        self.assertEqual(list(self.dir.glob("probe.??????")), [], "временный каталог убран")
+
+    def test_after_a_failed_check_all_addresses_are_asked_at_once(self) -> None:
+        # Сторож считает неудачные проверки, а не секунды: вторая и следующие
+        # проверки неисправного прокси длятся столько же, сколько с одним адресом.
+        (self.dir / "failure.count").write_text("1\n", encoding="utf-8")
+        output, calls = self.run_block("", "")
+        self.assertEqual(output, "ok=false ip=")
+        self.assertEqual(len(calls), 3)
+        for line in calls:
+            self.assertIn("--connect-timeout 7 --max-time 15 https://", line)
+        output, _calls = self.run_block("third.example", "203.0.113.9")
+        self.assertEqual(output, "ok=true ip=203.0.113.9")
 
     def test_address_that_answered_last_time_is_asked_first(self) -> None:
         self.run_block("second.example", "203.0.113.9")

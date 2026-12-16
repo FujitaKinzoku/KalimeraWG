@@ -1,0 +1,9 @@
+{
+  "api": {{ (sing_box_clash_api_listen ~ ':' ~ (sing_box_clash_api_port | string)) | to_json }},
+  "secret_path": {{ sing_box_clash_api_secret_path | to_json }},
+  "state_dir": {{ entry_proxy_stats_state_dir | to_json }},
+  "outbound": "ru-socks",
+  "service": {{ entry_proxy_stats_service_name | to_json }},
+  "poll_seconds": {{ entry_proxy_stats_poll_seconds | int }},
+  "write_seconds": {{ entry_proxy_stats_write_seconds | int }}
+}

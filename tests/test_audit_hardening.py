@@ -132,7 +132,8 @@ class GatewayTests(unittest.TestCase):
             with self.subTest(arguments=arguments):
                 result = call(*arguments)
                 self.assertEqual((result.returncode, result.stdout), (2, ""))
-                self.assertIn("use primary|standby, prefer primary|standby, auto", result.stderr)
+                self.assertIn("use ПУТЬ, prefer ПУТЬ|auto, auto", result.stderr)
+                self.assertIn("ПУТЬ - primary, standby или third", result.stderr)
 
     def test_operations_that_hand_out_secrets_need_the_password(self) -> None:
         for arguments in (
@@ -181,7 +182,8 @@ class GatewayTests(unittest.TestCase):
         tools = SHELL_TOOLS.read_text(encoding="utf-8")
         self.assertIn("sudo /usr/local/libexec/kalimera-admin-password \"$@\"", tools)
         for line in (
-            "'--resume --replace-front'|'--resume --enable-standby-exit'|'--resume --replace-exit')",
+            "'--resume --replace-front'|'--resume --enable-standby-exit'|'--resume --enable-third-exit'|"
+            "'--resume --replace-exit')",
             "_kalimera_admin_password controller-backup key",
         ):
             self.assertIn(line, tools)
@@ -350,8 +352,10 @@ class FrontBackendRouteTests(unittest.TestCase):
                 rules = self.rules(**variables)
                 first_exit = next(index for index, rule in enumerate(rules) if "outbound" in rule)
                 head = rules[:first_exit]
+                # Последний отказ - DNS поверх TLS (порт 853), как у клиентов AmneziaWG.
                 self.assertEqual([rule.get("action") for rule in head],
-                                 ["sniff", "hijack-dns", "resolve", "resolve", "resolve", "reject", "reject"])
+                                 ["sniff", "hijack-dns", "resolve", "resolve", "resolve", "reject", "reject", "reject"])
+                self.assertEqual(head[7]["port"], 853)
                 private, listed = head[5], head[6]
                 self.assertIs(private["ip_is_private"], True)
                 # ip_is_private не включает адреса операторского NAT.
@@ -371,9 +375,10 @@ class FrontBackendRouteTests(unittest.TestCase):
                         self.assertEqual(rule["inbound"], ["front-reality-in"])
 
     def test_proxy_domains_use_the_entry_resolver_only_with_the_proxy(self) -> None:
-        self.assertEqual(self.rules()[3]["rule_set"], ["front-ru-domains"])
+        # entry-domain тоже разрешает dnsmasq ENTRY: тот же резолвер, что у AmneziaWG.
+        self.assertEqual(self.rules()[3]["rule_set"], ["front-ru-domains", "front-entry-domains"])
         self.assertEqual(self.rules(entry_ru_proxy_enabled=True)[3]["rule_set"],
-                         ["front-ru-domains", "front-proxy-domains"])
+                         ["front-ru-domains", "front-proxy-domains", "front-entry-domains"])
 
     def test_the_address_of_the_server_itself_is_refused(self) -> None:
         rules = self.rules(ansible_default_ipv4={"address": "203.0.113.7"})
@@ -513,7 +518,14 @@ class FrontReplacementTests(unittest.TestCase):
     def test_pair_is_read_through_become_and_not_through_the_passwordless_command(self) -> None:
         # Закрытая часть пары не должна быть доступна сеансу без пароля sudo.
         backup = (ROOT / "roles" / "front" / "templates" / "vless-user.py.j2").read_text(encoding="utf-8")
-        self.assertIn('print(json.dumps({"schema": 1, "users": users}, ensure_ascii=False))', backup)
+        # Реестр и число выданных ссылок подписки. Сами ключи ссылок, свои списки
+        # устройств и резервные каскады этой командой не выдаются.
+        block = backup[backup.index('if args.command == "backup":'):backup.index('if args.command == "export":')]
+        self.assertIn('print(json.dumps({"schema": 1, "users": users,', block)
+        self.assertIn('"subscriptions": len(names & set(load_tokens()))}, ensure_ascii=False))', block)
+        self.assertEqual(block.count("print("), 1)
+        for secret in ("load_device_direct", "load_stored_reserves", '"tokens"'):
+            self.assertNotIn(secret, block)
         self.assertNotIn("vless-decryption", backup)
 
 

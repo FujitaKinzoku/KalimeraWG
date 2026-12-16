@@ -182,7 +182,7 @@
     user: "{{ security_admin_user }}"
     key: "{{ lookup('file', ansible_ssh_private_key_file ~ '.pub') }}"
     key_options: >-
-      from="{{ security_automation_source_ipv4 }}",no-agent-forwarding,no-port-forwarding,no-X11-forwarding,no-pty
+      from="{{ security_automation_source_patterns }}",no-agent-forwarding,no-port-forwarding,no-X11-forwarding,no-pty
     state: present
     manage_dir: true
     exclusive: false
@@ -346,6 +346,25 @@
   changed_when: false
   failed_when: false
   when: security_default_interface_networkd_unmanaged | default(false) | bool
+
+# Размер таблицы соединений задаётся в sysctl, а его ключ существует, только пока
+# загружен модуль nf_conntrack. При старте sysctl применяется раньше, чем UFW
+# загрузит модуль, и значение было бы пропущено: модуль загружается заранее.
+- name: "Загрузка модуля таблицы соединений при старте"
+  ansible.builtin.copy:
+    dest: /etc/modules-load.d/kalimera-conntrack.conf
+    content: |
+      # Управляется Ansible: модуль нужен до применения sysctl (nf_conntrack_max).
+      nf_conntrack
+    owner: root
+    group: root
+    mode: "0644"
+
+- name: "Загрузка модуля таблицы соединений сейчас"
+  ansible.builtin.command:
+    argv: [/usr/sbin/modprobe, nf_conntrack]
+  changed_when: false
+  failed_when: false
 
 - name: "Установка: безопасность - этап 3"
   ansible.builtin.template:
@@ -580,9 +599,15 @@
           (front_enabled | default(false) | bool | string),
           (front_origin_domain | default('') | string)
         ] + ([
+          'tunnel-management',
+          (security_tunnel_management_source_ipv4 | string)
+        ] if security_tunnel_management_source_ipv4 | length > 0 else []) + ([
           (entry_standby_exit_interface | default('awg4') | string),
           (entry_standby_exit_subnet | default('') | string)
-        ] if entry_standby_exit_enabled | default(false) | bool else []))
+        ] if entry_standby_exit_enabled | default(false) | bool else []) + ([
+          (entry_third_exit_interface | default('awg5') | string),
+          (entry_third_exit_subnet | default('') | string)
+        ] if entry_third_exit_enabled | default(false) | bool else []))
         | join('|')) | hash('sha256') }}
 
 - name: "Проверка отпечатка действующей политики UFW"
@@ -688,6 +713,39 @@
     comment: Подтверждённая автоматизация SSH
   loop: "{{ [ansible_port | default(22) | int, ssh_listen_port | int] | unique }}"
   when: security_automation_source_ipv4 | length > 0
+
+# Запасной путь управления: SSH от ENTRY на адрес EXIT внутри туннеля. Правило
+# привязано к интерфейсу туннеля и к адресу ENTRY в нём, поэтому не совпадает ни
+# с одним правилом внешнего интерфейса. Адрес входит в отпечаток политики: при
+# включении и выключении пути UFW пересобирается один раз.
+- name: "Разрешение управляющего SSH от ENTRY внутри межсерверного туннеля"
+  community.general.ufw:
+    rule: allow
+    port: "{{ item }}"
+    proto: tcp
+    interface: "{{ exit_awg_interface }}"
+    direction: in
+    from_ip: "{{ security_tunnel_management_source_ipv4 }}"
+    comment: Управление EXIT через туннель
+  loop: "{{ [ansible_port | default(22) | int, ssh_listen_port | int] | unique }}"
+  when:
+    - awg_node_role == 'exit'
+    - security_tunnel_management_source_ipv4 | length > 0
+
+- name: "Удаление правила управляющего SSH внутри туннеля при отключении"
+  community.general.ufw:
+    rule: allow
+    port: "{{ item }}"
+    proto: tcp
+    interface: "{{ exit_awg_interface }}"
+    direction: in
+    from_ip: "{{ awg3_peer_tunnel_address }}"
+    delete: true
+  loop: "{{ [ansible_port | default(22) | int, ssh_listen_port | int] | unique }}"
+  when:
+    - awg_node_role == 'exit'
+    - security_tunnel_management_source_ipv4 | length == 0
+    - (awg3_peer_tunnel_address | default('') | string | trim) is match('^[0-9]{1,3}(\.[0-9]{1,3}){3}$')
 
 - name: "Удаление прежних SSH-правил без привязки к интерфейсу"
   community.general.ufw:
@@ -1099,6 +1157,7 @@
   ansible.builtin.command:
     argv: ["{{ exit_warp_script_path | default('/usr/local/sbin/kalimera-exit-warp') }}", "off"]
     removes: "{{ exit_warp_script_path | default('/usr/local/sbin/kalimera-exit-warp') }}"
+  register: security_exit_warp_off
   failed_when: false
   when:
     - awg_node_role == 'exit'
@@ -1116,6 +1175,25 @@
     - awg_node_role == 'exit'
     - not (exit_warp_enabled | default(false) | bool)
 
+# Команда off выше записывает выбор оператора, который переживает перезагрузку.
+# Её вызвал deploy, и отметка говорит об этом роли exit_warp: при следующем
+# включении она снимает выбор. Без отметки deploy, прерванный между этими
+# задачами и удалением файлов сторожа, оставлял выход через WARP «выключенным
+# командой exit-warp off» и после --enable-exit-warp.
+- name: "Отметка: выход через WARP выключил deploy, а не оператор"
+  ansible.builtin.copy:
+    dest: "{{ exit_warp_data_dir | default('/var/lib/kalimera-exit-warp') }}/off-by-deploy"
+    content: ""
+    owner: root
+    group: root
+    mode: "0644"
+  failed_when: false
+  when:
+    - awg_node_role == 'exit'
+    - not (exit_warp_enabled | default(false) | bool)
+    - security_exit_warp_off is not skipped
+    - security_exit_warp_off.rc | default(1) == 0
+
 - name: "Разрешение: безопасность - этап 10"
   community.general.ufw:
     rule: allow
@@ -1127,7 +1205,9 @@
   loop: >-
     {{ [entry_wan_interface, entry_exit_interface, entry_ru_proxy_interface] +
        ([entry_standby_exit_interface | default('awg4')]
-        if entry_standby_exit_enabled | default(false) | bool else []) }}
+        if entry_standby_exit_enabled | default(false) | bool else []) +
+       ([entry_third_exit_interface | default('awg5')]
+        if entry_third_exit_enabled | default(false) | bool else []) }}
   when: awg_node_role == 'entry'
 
 - name: "Запрет доступа обычных AWG-клиентов к cloud metadata"
@@ -1325,6 +1405,27 @@
     - awg_node_role == 'entry'
     - entry_standby_exit_enabled | default(false) | bool
 
+- name: "Запрет доступа клиентских зон к служебной подсети третьего EXIT"
+  community.general.ufw:
+    rule: deny
+    route: true
+    insert: 1
+    interface_in: "{{ item.interface }}"
+    from_ip: "{{ item.subnet }}"
+    to_ip: "{{ entry_third_exit_subnet }}"
+    comment: Изоляция служебного AWG третьего EXIT
+  loop: >-
+    {{
+      [{'interface': entry_client_interface, 'subnet': entry_client_subnet}] +
+      ([{'interface': entry_mobile_client_interface, 'subnet': entry_mobile_client_subnet}]
+       if entry_mobile_client_available | default(false) | bool else []) +
+      ([{'interface': entry_legacy_client_interface, 'subnet': entry_legacy_client_subnet}]
+       if entry_legacy_client_available | default(false) | bool else [])
+    }}
+  when:
+    - awg_node_role == 'entry'
+    - entry_third_exit_enabled | default(false) | bool
+
 - name: "Запрет пересылки между клиентскими AWG-зонами"
   community.general.ufw:
     rule: deny
@@ -1391,7 +1492,9 @@
   loop: >-
     {{ [entry_wan_interface, entry_exit_interface, entry_ru_proxy_interface] +
        ([entry_standby_exit_interface | default('awg4')]
-        if entry_standby_exit_enabled | default(false) | bool else []) }}
+        if entry_standby_exit_enabled | default(false) | bool else []) +
+       ([entry_third_exit_interface | default('awg5')]
+        if entry_third_exit_enabled | default(false) | bool else []) }}
   when:
     - awg_node_role == 'entry'
     - entry_legacy_client_available | default(false) | bool
@@ -1407,7 +1510,9 @@
   loop: >-
     {{ [entry_wan_interface, entry_exit_interface, entry_ru_proxy_interface] +
        ([entry_standby_exit_interface | default('awg4')]
-        if entry_standby_exit_enabled | default(false) | bool else []) }}
+        if entry_standby_exit_enabled | default(false) | bool else []) +
+       ([entry_third_exit_interface | default('awg5')]
+        if entry_third_exit_enabled | default(false) | bool else []) }}
   when:
     - awg_node_role == 'entry'
     - entry_mobile_client_available | default(false) | bool
@@ -1803,6 +1908,60 @@
   when:
     - awg_node_role == 'front'
     - front_enabled | default(front_relay_enabled | default(false)) | bool
+
+# Стандартное приветствие Ubuntu при входе выводит pam_motd: его строки в PAM
+# закомментированы. Исполняемость сценариев /etc/update-motd.d не трогается:
+# обновление пакетов вернуло бы её, а закомментированную строку PAM dpkg
+# оставляет как изменённый файл настроек. sshd сам приветствие не печатает
+# (PrintMotd no в Ubuntu по умолчанию); строка «Last login» остаётся.
+- name: "Проверка файлов PAM со стандартным приветствием"
+  ansible.builtin.stat:
+    path: "{{ item }}"
+  loop: "{{ security_login_motd_pam_files }}"
+  register: security_login_motd_pam
+  when: security_hide_login_motd | bool
+
+- name: "Отключение стандартного приветствия Ubuntu при входе"
+  ansible.builtin.replace:
+    path: "{{ item.item }}"
+    regexp: '^(\s*session\s+optional\s+pam_motd\.so\b.*)$'
+    replace: '# KalimeraWG: приветствие Ubuntu отключено: \1'
+  loop: "{{ security_login_motd_pam.results | default([]) }}"
+  loop_control:
+    label: "{{ item.item }}"
+  when:
+    - security_hide_login_motd | bool
+    - item.stat is defined
+    - item.stat.exists
+
+- name: "Проверка настроек новостей Canonical в приветствии"
+  ansible.builtin.stat:
+    path: /etc/default/motd-news
+  register: security_motd_news_config
+  when: security_hide_login_motd | bool
+
+# motd-news раз в сутки обращается к серверам Canonical за текстом рекламы.
+- name: "Отключение загрузки новостей Canonical"
+  ansible.builtin.lineinfile:
+    path: /etc/default/motd-news
+    regexp: '^\s*ENABLED\s*='
+    line: ENABLED=0
+  when:
+    - security_hide_login_motd | bool
+    - security_motd_news_config.stat.exists
+
+- name: "Остановка таймера новостей Canonical"
+  ansible.builtin.systemd_service:
+    name: motd-news.timer
+    enabled: false
+    state: stopped
+  register: security_motd_news_timer
+  failed_when:
+    - security_motd_news_timer is failed
+    - "'Could not find the requested service' not in (security_motd_news_timer.msg | default(''))"
+  when:
+    - security_hide_login_motd | bool
+    - security_motd_news_config.stat.exists
 
 # При первоначальном переносе SSH на управляемый порт переходное правило
 # прежнего порта удаляется только в конце SSH-блока. Снимок, сделанный до

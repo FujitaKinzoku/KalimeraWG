@@ -954,7 +954,7 @@ class AutoRebootRunTests(AutoRebootCase):
 
 
 class WeeklyRunTests(AutoRebootCase):
-    def weekly(self, guard_run, rows, *, execute=None):
+    def weekly(self, guard_run, rows, *, execute=None, deploy_busy=False):
         production = self.root / "production"
         (production / "group_vars" / "all").mkdir(parents=True, exist_ok=True)
         (production / "group_vars" / "all" / "vault.yml").write_text("x", encoding="utf-8")
@@ -963,8 +963,17 @@ class WeeklyRunTests(AutoRebootCase):
         with mock.patch.object(MODULE, "run_reboot_guard", side_effect=guard_run), mock.patch.object(
             MODULE, "read_cascade_rows", return_value=(0, rows)
         ), mock.patch.object(MODULE, "execute_auto_reboot", side_effect=execute) as executed:
-            MODULE.run_cascade_weekly(self.root, production, self.root / "vault.pass")
+            MODULE.run_cascade_weekly(self.root, production, self.root / "vault.pass", deploy_busy=deploy_busy)
         return executed
+
+    def test_running_deploy_defers_the_reboot(self) -> None:
+        # Идёт kalimera-deploy (возможно, уже без терминала): перезагрузка посреди
+        # него оставила бы серверы настроенными наполовину. Сводка уходит как обычно.
+        executed = self.weekly(guards(), [("ENTRY", "OK", "служба dnsmasq", "", "", "")], deploy_busy=True)
+        executed.assert_not_called()
+        self.assertEqual(len(self.sent), 1)
+        self.assertIn("Перезагрузка: требуется, отложена - идёт kalimera-deploy", self.sent[0])
+        self.assertFalse((self.state / "auto-blocked").exists())
 
     def test_digest_is_sent_before_the_reboot_starts(self) -> None:
         # Счёт самовосстановления хранится в RAM: после перезагрузки его уже нет.

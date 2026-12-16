@@ -3,10 +3,30 @@
 {% set doh_port = dns_override.server_port | default(443) %}
 {% set doh_path = dns_override.path | default(entry_dns_doh_path) %}
 {% set doh_tls_name = dns_override.tls_name | default(entry_dns_doh_tls_name) %}
+{#
+  Обход отказов SOAX (docs/proxy-refusals.md): сайт, которому SOAX отказывает,
+  идёт напрямую с ENTRY. Значение по умолчанию роли - true; здесь false, чтобы
+  шаблон без переменной давал прежнюю конфигурацию байт в байт.
+#}
+{% set refusals_on = entry_proxy_refusal_fallback_enabled | default(false) | bool %}
 {
+{% if refusals_on %}
+{#
+  Журнал не пишется ни на диск, ни в journald: output - /dev/null. Строки есть
+  только в потоке /logs локального clash_api (ключ только у root): из него
+  служба kalimera-proxy-refusals узнаёт об отказах SOAX (SOCKS5 код 2) и имя
+  сайта из строки sniff. С disabled: true поток пуст (проверено на 1.14.7).
+#}
+  "log": {
+    "level": "debug",
+    "output": "/dev/null",
+    "timestamp": false
+  },
+{% else %}
   "log": {
     "disabled": true
   },
+{% endif %}
   "inbounds": [
     {
       "type": "tun",
@@ -63,13 +83,52 @@
       "type": "socks",
       "tag": "ru-socks",
 {% set proxy_override = sing_box_runtime_proxy_override | default({}) %}
+{#
+  Какой вход получает sing-box (roles/entry_soax_auto, docs/soax-auto.md):
+  sing_box_proxy_login из роли sing_box, а она берёт решение роли
+  entry_soax_auto (entry_soax_auto_login_choice). Правило: deploy не меняет
+  нынешний вход sing-box на вход, который только что не прошёл проверку через
+  SOCKS5, - разве что и нынешний не проходит.
+
+  session - постоянная сессия SOAX: правила выхода хранятся у SOAX, а sing-box
+  входит под именем stateful-<имя сессии> с паролем пакета. Только когда роль
+  entry_soax_auto в этом deploy подтвердила сессию и проверила вход в неё ровно
+  с этими шлюзом, именем и паролем (или sing-box уже в ней, и SOAX вход не
+  отклонил). Локальное переопределение ru-proxy-set здесь не читается совсем:
+  адрес и порт - шлюз SOAX, пароль - отдельный пароль пакета для сессии из
+  зашифрованного inventory (vault_soax_auto_password).
+
+  keep - ровно нынешний вход sing-box из его действующих настроек
+  (entry_soax_auto_live_login): прежний вход RU-прокси или новый вход в сессию
+  не прошёл проверку (sing-box в сессии или нет), или программа выбора входа не
+  ответила - непроверенный вход не ставится вместо нынешнего.
+
+  legacy - прежний вход RU-прокси: локальное переопределение, затем Vault.
+  Роль entry_soax_auto проверяет его ровно с этими выражениями
+  (entry_soax_auto_legacy_login). Проверку перед рендером
+  (roles/sing_box/tasks/main.yml, «вход в постоянную сессию SOAX») и выражения
+  роли держать в согласии с ветками ниже.
+#}
+{% set soax_login = sing_box_proxy_login | default(entry_soax_auto_login_choice | default('session' if ((entry_soax_auto_enabled | default(false) | bool) and (entry_soax_auto_session_ready | default(false) | bool)) else 'legacy')) %}
+{% if soax_login == 'session' %}
+{% set proxy_server = entry_soax_auto_proxy_server | default('proxy.soax.com') %}
+{% set proxy_port = entry_soax_auto_proxy_port | default(1337) %}
+{% set proxy_username = 'stateful-' ~ entry_soax_auto_session_name %}
+{% set proxy_password = vault_soax_auto_password | default('') %}
+{% elif soax_login == 'keep' %}
+{% set proxy_server = entry_soax_auto_live_login.server %}
+{% set proxy_port = entry_soax_auto_live_login.server_port %}
+{% set proxy_username = entry_soax_auto_live_login.username | default('') %}
+{% set proxy_password = entry_soax_auto_live_login.password | default('') %}
+{% else %}
 {% set proxy_server = proxy_override.server | default(entry_proxy_server | default(entry_soax_server)) %}
 {% set proxy_port = proxy_override.server_port | default(entry_proxy_port | default(entry_soax_port)) %}
+{% set proxy_username = proxy_override.username | default(vault_proxy_username | default(vault_soax_username | default(''))) %}
+{% set proxy_password = proxy_override.password | default(vault_proxy_password | default(vault_soax_password | default(''))) %}
+{% endif %}
       "server": {{ proxy_server | to_json }},
       "server_port": {{ proxy_port }},
       "version": "5",
-{% set proxy_username = proxy_override.username | default(vault_proxy_username | default(vault_soax_username | default(''))) %}
-{% set proxy_password = proxy_override.password | default(vault_proxy_password | default(vault_soax_password | default(''))) %}
 {% if proxy_username | length > 0 %}
       "username": {{ proxy_username | to_json }},
       "password": {{ proxy_password | to_json }},
@@ -78,7 +137,20 @@
         "server": "bootstrap-unbound",
         "strategy": "ipv4_only"
       }
-    }{% if reality_fallback_enabled | default(false) | bool and not (front_backend_enabled | default(false) | bool) %},
+    }{% if refusals_on %},
+{#
+  Сайты, которым SOAX отказывает: напрямую с ENTRY (route.default_interface -
+  WAN), без отметки маршрутизации. Тот же выход, что даёт fail-open сторожа
+  RU-прокси и ручное proxy-domain del.
+#}
+    {
+      "type": "direct",
+      "tag": "ru-refused-direct",
+      "domain_resolver": {
+        "server": "bootstrap-unbound",
+        "strategy": "ipv4_only"
+      }
+    }{% endif %}{% if reality_fallback_enabled | default(false) | bool and not (front_backend_enabled | default(false) | bool) %},
     {
       "type": "direct",
       "tag": "direct-exit",
@@ -95,6 +167,20 @@
         "server": "bootstrap-unbound",
         "strategy": "ipv4_only"
       }
+    },
+{#
+  entry-domain: напрямую с ENTRY, как набор force_entry_bank у клиентов
+  AmneziaWG. Отдельный тег, а не direct-entry: сторож RU-прокси переписывает
+  выход правил reality-in, у которых он ru-socks или direct-entry, и отправил
+  бы список в SOAX.
+#}
+    {
+      "type": "direct",
+      "tag": "entry-list-direct",
+      "domain_resolver": {
+        "server": "bootstrap-unbound",
+        "strategy": "ipv4_only"
+      }
     }{% endif %}
   ],
   "route": {
@@ -103,6 +189,14 @@
 {% if reality_fallback_enabled | default(false) | bool and not (front_backend_enabled | default(false) | bool) %}
     "default_domain_resolver": "bootstrap-unbound",
     "rule_set": [
+{% if refusals_on %}
+      {
+        "type": "local",
+        "tag": "ru-proxy-refused",
+        "format": "source",
+        "path": {{ (entry_proxy_refusals_rule_set_path | default('/run/kalimera-proxy-refusals/rule-set.json')) | to_json }}
+      },
+{% endif %}
       {
         "type": "local",
         "tag": "reality-ru-domains",
@@ -120,17 +214,84 @@
         "tag": "reality-se-domains",
         "format": "source",
         "path": "{{ reality_fallback_se_rule_set_path }}"
+      },
+      {
+        "type": "local",
+        "tag": "reality-entry-domains",
+        "format": "source",
+        "path": "{{ reality_fallback_entry_rule_set_path | default('/etc/sing-box/reality/rules/entry-domains.json') }}"
+      }{% if exit_warp_enabled | default(false) | bool %},
+      {
+        "type": "local",
+        "tag": "reality-warp-bypass",
+        "format": "source",
+        "path": "{{ reality_fallback_warp_bypass_rule_set_path | default('/etc/sing-box/reality/rules/warp-bypass.json') }}"
+      }{% endif %}
+
+    ],
+{% elif refusals_on %}
+    "rule_set": [
+      {
+        "type": "local",
+        "tag": "ru-proxy-refused",
+        "format": "source",
+        "path": {{ (entry_proxy_refusals_rule_set_path | default('/run/kalimera-proxy-refusals/rule-set.json')) | to_json }}
       }
     ],
 {% endif %}
     "rules": [
+{#
+  Имя сайта из TLS SNI или заголовка Host нужно только статистике трафика по
+  доменам (ru-proxy traffic): оно попадает в сведения о соединении в clash_api.
+  Куда соединяться, sniff не меняет: SOCKS5 outbound по-прежнему получает тот
+  адрес назначения, который выбрал клиент (проверено цепочкой из двух sing-box
+  1.14.6 и 1.14.7: второй видит IP-адрес, а не имя).
+#}
+      {
+        "inbound": ["ru-tun"],
+        "action": "sniff"
+      },
       {
         "inbound": ["dns-in"],
         "action": "hijack-dns"
-      }{% if reality_fallback_enabled | default(false) | bool and not (front_backend_enabled | default(false) | bool) %},
+      }{% if refusals_on and not (reality_fallback_enabled | default(false) | bool and not (front_backend_enabled | default(false) | bool)) %},
+{#
+  Отказы SOAX: имя сайта из sniff (TLS SNI, HTTP Host) в автоматическом списке -
+  напрямую с ENTRY. Ключа inbound у правила нет намеренно: сторож RU-прокси при
+  переключении REALITY переписывает выход правил, у которых inbound содержит
+  reality-in, а это правило он трогать не должен.
+#}
+      {
+        "rule_set": ["ru-proxy-refused"],
+        "outbound": "ru-refused-direct"
+      }{% endif %}{% if reality_fallback_enabled | default(false) | bool and not (front_backend_enabled | default(false) | bool) %},
       {
         "inbound": ["reality-in"],
         "action": "sniff"
+      },
+{% if exit_warp_enabled | default(false) | bool %}
+{#
+  warp-bypass: имя разрешает dnsmasq ENTRY и кладёт адрес в набор warp_bypass,
+  по которому ENTRY помечает пакеты для выхода EXIT мимо WARP. У правила нет
+  выхода, поэтому сторож RU-прокси его не переписывает.
+#}
+      {
+        "inbound": ["reality-in"],
+        "rule_set": ["reality-warp-bypass"],
+        "action": "resolve",
+        "server": "entry-split-dns",
+        "strategy": "ipv4_only"
+      },
+{% endif %}
+{#
+  entry-domain - первым из списков, как у клиентов AmneziaWG
+  (docs/interactive-deploy.md): entry-domain, затем se-domain, затем российские
+  правила. Вложенное имя другого списка rule-set исключает сам.
+#}
+      {
+        "inbound": ["reality-in"],
+        "rule_set": ["reality-entry-domains"],
+        "outbound": "entry-list-direct"
       },
 {#
   se-domain - операторский список «всегда через EXIT». У клиентов AmneziaWG
@@ -150,6 +311,47 @@
         "rule_set": ["reality-se-domains"],
         "outbound": "direct-exit"
       },
+{% if refusals_on %}
+{#
+  Отказы SOAX - после se-domain и до российских правил REALITY. Для ru-tun -
+  как без REALITY. Для reality-in - только то, что иначе ушло бы в SOAX
+  (российский домен или адрес): зарубежные адреса сайта из списка по-прежнему
+  идут через EXIT. У логического правила нет ключа inbound на верхнем уровне,
+  поэтому сторож RU-прокси его не переписывает (проверено на sing-box 1.14.7:
+  российский адрес - ru-refused-direct, зарубежный - direct-exit).
+#}
+      {
+        "inbound": ["ru-tun"],
+        "rule_set": ["ru-proxy-refused"],
+        "outbound": "ru-refused-direct"
+      },
+      {
+        "type": "logical",
+        "mode": "and",
+        "rules": [
+          {
+            "inbound": ["reality-in"],
+            "rule_set": ["ru-proxy-refused"]
+          },
+          {
+            "type": "logical",
+            "mode": "or",
+            "rules": [
+              {
+                "domain_suffix": [".ru", ".xn--p1ai"]
+              },
+              {
+                "rule_set": ["reality-ru-domains"]
+              },
+              {
+                "rule_set": ["reality-ru-zone"]
+              }
+            ]
+          }
+        ],
+        "outbound": "ru-refused-direct"
+      },
+{% endif %}
       {
         "inbound": ["reality-in"],
         "domain_suffix": [".ru", ".xn--p1ai"],
@@ -178,7 +380,15 @@
         "tag": "bootstrap-unbound",
         "server": "127.0.0.1",
         "server_port": {{ entry_dns_default_port }}
-      },
+      },{% if exit_warp_enabled | default(false) | bool and reality_fallback_enabled | default(false) | bool and not (front_backend_enabled | default(false) | bool) %}
+
+      {
+        "type": "udp",
+        "tag": "entry-split-dns",
+        "server": "{{ entry_client_listen_address }}",
+        "server_port": 53
+      },{% endif %}
+
       {
         "type": "https",
         "tag": "yandex-doh-ru",
@@ -195,5 +405,17 @@
     "final": "yandex-doh-ru",
     "strategy": "ipv4_only",
     "disable_cache": true
-  }
+  }{% if sing_box_clash_api_secret | default('') | length > 0 %},
+{#
+  Сведения о соединениях для сборщика статистики (kalimera-proxy-stats): только
+  локальный адрес и только с ключом. Ключ создаётся на сервере и доступен
+  только root; журнала и файла кеша clash_api не ведёт.
+#}
+  "experimental": {
+    "clash_api": {
+      "external_controller": {{ (sing_box_clash_api_listen | default('127.0.0.1') ~ ':' ~ (sing_box_clash_api_port | default(9097) | string)) | to_json }},
+      "secret": {{ sing_box_clash_api_secret | to_json }}
+    }
+  }{% endif %}
+
 }

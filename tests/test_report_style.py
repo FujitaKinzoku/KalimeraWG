@@ -33,6 +33,8 @@ ANSI = re.compile(r"\x1b\[[0-9;]*m")
 def environment() -> jinja2.Environment:
     env = jinja2.Environment(trim_blocks=True, undefined=jinja2.StrictUndefined)
     env.filters["quote"] = lambda value: shlex.quote(str(value))
+    # Фильтр Ansible: подсказки awg-health для функций ENTRY включаются по нему.
+    env.filters["bool"] = lambda value: value is True or str(value).strip().lower() in ("true", "yes", "1", "on")
     return env
 
 

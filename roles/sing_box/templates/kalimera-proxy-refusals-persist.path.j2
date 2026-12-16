@@ -1,0 +1,9 @@
+[Unit]
+Description=KalimeraWG: копия списка отказов RU-прокси при его изменении
+
+[Path]
+PathChanged={{ entry_proxy_refusals_state_dir }}/state.json
+Unit={{ entry_proxy_refusals_persist_name }}.service
+
+[Install]
+WantedBy=multi-user.target

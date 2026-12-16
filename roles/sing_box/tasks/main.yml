@@ -19,6 +19,27 @@
   no_log: true
   when: entry_ru_proxy_enabled | bool or reality_fallback_enabled | default(false) | bool
 
+# Прежний совмещённый режим: REALITY принимает сам sing-box RU-прокси, без backend
+# FRONT. Установщик его не создаёт (reality_fallback_enabled и
+# front_backend_enabled он включает вместе с FRONT), а ветка шаблона для него не
+# работает: выход direct-exit помечен меткой EXIT, но все сокеты sing-box
+# привязаны к внешнему интерфейсу (route.default_interface), и зарубежный трафик
+# клиентов REALITY не попадает в туннель до EXIT - его отклоняет защита от выхода
+# с адреса ENTRY. Ту же ошибку в backend FRONT исправили раньше (CHANGELOG, раздел
+# о routing_mark). В этой ветке нет и списков proxy-domain, а имена российских
+# сайтов разрешает зарубежная ветка DNS. Такая настройка останавливается здесь,
+# а не молча ставит неработающий вход.
+- name: "Проверка: REALITY без backend FRONT не поддерживается"
+  ansible.builtin.assert:
+    quiet: true
+    that:
+      - not ((reality_fallback_enabled | default(false) | bool) and not (front_backend_enabled | default(false) | bool))
+    fail_msg: >-
+      В inventory включён reality_fallback_enabled без front_backend_enabled: это прежний
+      совмещённый вход REALITY в sing-box RU-прокси, он не поддерживается (зарубежный трафик
+      его клиентов не доходит до EXIT). Клиентам VLESS нужен FRONT: kalimera-deploy
+      --resume и вопрос о FRONT, либо reality_fallback_enabled: false в group_vars/entry.yml.
+
 - name: "Проверка постоянного локального переопределения RU-прокси"
   ansible.builtin.stat:
     path: "{{ sing_box_runtime_override_path }}"
@@ -172,6 +193,11 @@
     owner: root
     group: root
     mode: "0644"
+    timeout: 30
+  register: sing_box_package_download
+  retries: 3
+  delay: 10
+  until: sing_box_package_download is succeeded
   when: entry_ru_proxy_enabled | bool or reality_fallback_enabled | default(false) | bool
 
 # Установленная версия всегда та, что закреплена в inventory. Без
@@ -203,6 +229,121 @@
       {{ (front_backend_enabled | default(false) | bool) and
          (runtime_secrets_enabled | default(false) | bool) }}
   when: entry_ru_proxy_enabled | bool or reality_fallback_enabled | default(false) | bool
+
+# Ключ clash_api для сборщика статистики трафика RU-прокси. Создаётся на сервере
+# один раз и дальше не меняется: новый ключ на каждом deploy перезапускал бы
+# sing-box. Файл лежит в каталоге конфигурации sing-box: при runtime secrets
+# каталог живёт в tmpfs, а ключ попадает в зашифрованный пакет вместе с
+# конфигурацией (роль runtime_secrets запечатывает его в конце deploy).
+# Испорченный файл создаётся заново.
+- name: "Ключ clash_api для статистики трафика RU-прокси"
+  ansible.builtin.shell:
+    cmd: |
+      set -Eeuo pipefail
+      path={{ sing_box_clash_api_secret_path | quote }}
+      if [[ ! -s "$path" ]] || ! grep -Eqx '[0-9a-f]{64}' "$path"; then
+        umask 077
+        temporary="$(mktemp "${path}.XXXXXX")"
+        trap 'rm -f "$temporary"' EXIT
+        /usr/bin/sing-box generate rand --hex 32 >"$temporary"
+        grep -Eqx '[0-9a-f]{64}' "$temporary"
+        mv -f "$temporary" "$path"
+        echo changed
+      fi
+      chown root:root "$path"
+      chmod 0600 "$path"
+    executable: /bin/bash
+  register: sing_box_clash_api_secret_result
+  changed_when: "'changed' in sing_box_clash_api_secret_result.stdout_lines"
+  no_log: true
+  when: entry_ru_proxy_enabled | bool
+
+- name: "Чтение ключа clash_api для конфигурации sing-box"
+  ansible.builtin.slurp:
+    path: "{{ sing_box_clash_api_secret_path }}"
+  register: sing_box_clash_api_secret_raw
+  no_log: true
+  when: entry_ru_proxy_enabled | bool
+
+- name: "Разбор ключа clash_api для конфигурации sing-box"
+  ansible.builtin.set_fact:
+    sing_box_clash_api_secret: "{{ sing_box_clash_api_secret_raw.content | b64decode | trim }}"
+  no_log: true
+  when: entry_ru_proxy_enabled | bool
+
+# Какой вход получит sing-box в RU-прокси: решение роли entry_soax_auto
+# (entry_soax_auto_login_choice: session, legacy или keep, docs/soax-auto.md).
+# Без него (роль не выполнялась) - как прежде: сессия, только если автонастройка
+# включена и сессия подтверждена. То же выражение стоит в шаблоне config.json.j2
+# значением по умолчанию; меняются только вместе.
+- name: "Выбор входа sing-box в RU-прокси"
+  ansible.builtin.set_fact:
+    sing_box_proxy_login: "{{ entry_soax_auto_login_choice | default('session' if ((entry_soax_auto_enabled | default(false) | bool) and (entry_soax_auto_session_ready | default(false) | bool)) else 'legacy') }}"
+  when: entry_ru_proxy_enabled | bool
+
+# Проверяется ровно то выражение, которое шаблон config.json.j2 подставит в той
+# ветке, что будет выбрана: пустой пароль виден сразу, а не по отказу прокси
+# после deploy. Условия - те же, что в шаблоне; меняются только вместе.
+# Прежний вход без имени и пароля deploy не останавливает: на него sing-box
+# попадает, только если и сейчас работает без входа в сессию (или настроек ещё
+# нет), а сторож RU-прокси при отказе ведёт трафик напрямую.
+- name: "Проверка: вход в постоянную сессию SOAX"
+  ansible.builtin.assert:
+    quiet: true
+    that:
+      - sing_box_proxy_login in ['session', 'legacy', 'keep']
+      # Ветка сессии: имя сессии и пароль vault_soax_auto_password.
+      - >-
+        sing_box_proxy_login != 'session' or
+        (entry_soax_auto_session_name is defined and entry_soax_auto_session_name is string and
+         entry_soax_auto_session_name is match('^[a-z0-9]{1,16}$'))
+      - >-
+        sing_box_proxy_login != 'session' or
+        (vault_soax_auto_password | default('') | string | length > 0)
+      # Нынешний вход без изменений: его адрес и порт из действующих настроек.
+      - >-
+        sing_box_proxy_login != 'keep' or
+        ((entry_soax_auto_live_login | default({})) is mapping and
+         ((entry_soax_auto_live_login | default({})).server | default('') | string | length > 0) and
+         ((entry_soax_auto_live_login | default({})).server_port | default(0) | int >= 1) and
+         ((entry_soax_auto_live_login | default({})).server_port | default(0) | int <= 65535))
+      # Прежний вход: локальное переопределение, затем Vault. Имя без пароля
+      # SOAX не примет никогда.
+      - >-
+        sing_box_proxy_login != 'legacy' or
+        ((sing_box_runtime_proxy_override | default({})).username |
+         default(vault_proxy_username | default(vault_soax_username | default(''))) | string | length == 0) or
+        ((sing_box_runtime_proxy_override | default({})).password |
+         default(vault_proxy_password | default(vault_soax_password | default(''))) | string | length > 0)
+    fail_msg: >-
+      Автонастройка SOAX включена, но sing-box не сможет войти в SOAX: нужны имя
+      сессии entry_soax_auto_session_name (строчные латинские буквы и цифры, не
+      длиннее 16 символов) и пароль: для постоянной сессии - пароль пакета
+      vault_soax_auto_password, для прежнего входа - vault_proxy_password в
+      зашифрованном inventory или локальное переопределение ru-proxy-set. Задать
+      пароль пакета: kalimera-deploy --resume --enable-soax-auto; выключить:
+      kalimera-deploy --resume --disable-soax-auto.
+  # Без no_log: assert печатает условия и fail_msg, а не значения переменных,
+  # а причину отказа владелец должен видеть.
+  when:
+    - entry_ru_proxy_enabled | bool
+    - (entry_soax_auto_enabled | default(false) | bool) or sing_box_proxy_login != 'legacy'
+
+- name: "Предупреждение: прежний вход RU-прокси без имени и пароля"
+  ansible.builtin.debug:
+    msg: >-
+      Автонастройка SOAX включена, сессия ещё не подтверждена, а у прежнего входа
+      RU-прокси нет имени пользователя и пароля: sing-box подключается к SOAX без
+      входа, и сторож RU-прокси, пока SOAX не отвечает, ведёт трафик напрямую с
+      ENTRY. Сессия подхватится следующим deploy (soax-auto status); прежний вход
+      задаёт kalimera-deploy --resume --enable-ru-proxy.
+  when:
+    - entry_ru_proxy_enabled | bool
+    - entry_soax_auto_enabled | default(false) | bool
+    - sing_box_proxy_login == 'legacy'
+    - >-
+      (sing_box_runtime_proxy_override | default({})).username |
+      default(vault_proxy_username | default(vault_soax_username | default(''))) | string | length == 0
 
 - name: "Проверка: прежний совмещённый REALITY требует активный RU-прокси"
   ansible.builtin.assert:
@@ -271,13 +412,22 @@
     cmd: |
       host={{ reality_fallback_effective_dest | quote }}
       port={{ reality_fallback_effective_dest_port }}
-      output="$(timeout 10 openssl s_client -connect "${host}:${port}" -servername "$host" -tls1_3 </dev/null 2>/dev/null)"
       proto_ok=false
-      # "Protocol  : TLSv1.3" в блоке SSL-Session эхом повторяет ЗАПРОШЕННУЮ
-      # версию и присутствует даже при провале хендшейка (например, сервер
-      # ответил alert 70 "unsupported protocol version") - единственный
-      # надёжный признак успеха именно этот, с реальным именем шифра.
-      grep -Eq 'New,[[:space:]]*TLSv1\.3,[[:space:]]*Cipher is[[:space:]]*TLS_' <<<"$output" && proto_ok=true
+      # Каждая проба - до трёх попыток: одно потерянное или сброшенное
+      # рукопожатие с ENTRY давало «dest-сайт непригоден» и останавливало deploy
+      # рабочего каскада. Сайт без TLS 1.3 не проходит и после трёх попыток.
+      for attempt in 1 2 3; do
+        output="$(timeout 10 openssl s_client -connect "${host}:${port}" -servername "$host" -tls1_3 </dev/null 2>/dev/null)"
+        # "Protocol  : TLSv1.3" в блоке SSL-Session эхом повторяет ЗАПРОШЕННУЮ
+        # версию и присутствует даже при провале хендшейка (например, сервер
+        # ответил alert 70 "unsupported protocol version") - единственный
+        # надёжный признак успеха именно этот, с реальным именем шифра.
+        if grep -Eq 'New,[[:space:]]*TLSv1\.3,[[:space:]]*Cipher is[[:space:]]*TLS_' <<<"$output"; then
+          proto_ok=true
+          break
+        fi
+        (( attempt == 3 )) || sleep 2
+      done
       fingerprint="$(openssl x509 -noout -fingerprint -sha256 <<<"$output" 2>/dev/null | cut -d= -f2)"
       printf '%s|%s\n' "$proto_ok" "$fingerprint"
     executable: /bin/bash
@@ -572,6 +722,26 @@
   changed_when: false
   when: reality_fallback_enabled | default(false) | bool
 
+# entry-domain и warp-bypass: на них ссылаются конфигурации backend FRONT и
+# прежнего REALITY, а sing-box check без файла локального rule-set завершается
+# ошибкой. Настоящее содержимое пишет ru-domain sync позже в этом же deploy.
+- name: "Проверка: заготовки rule-set REALITY для entry-domain и warp-bypass"
+  ansible.builtin.shell:
+    cmd: |
+      set -Eeuo pipefail
+      path={{ item | quote }}
+      if [[ ! -s "$path" ]] || ! jq -e '.version and (.rules != null)' "$path" >/dev/null 2>&1; then
+        printf '{"version": 1, "rules":[]}\n' >"$path"
+        chown root:root "$path"
+        chmod 0644 "$path"
+      fi
+    executable: /bin/bash
+  loop:
+    - "{{ reality_fallback_entry_rule_set_path }}"
+    - "{{ reality_fallback_warp_bypass_rule_set_path }}"
+  changed_when: false
+  when: reality_fallback_enabled | default(false) | bool
+
 # Область selected разделяет российские сети и списки proxy-* по разным выходам.
 # Прежний REALITY внутри общей службы sing-box этого не умеет: watchdog
 # переключает там все российские правила разом.
@@ -601,6 +771,63 @@
     executable: /bin/bash
   changed_when: false
   when: reality_fallback_enabled | default(false) | bool
+
+# --- Обход отказов SOAX (docs/proxy-refusals.md), до проверки конфигурации ---
+#
+# Конфигурация sing-box с обходом ссылается на локальный rule-set в /run: без
+# файла sing-box check и запуск sing-box завершаются FATAL. Поэтому программа,
+# её настройки и каталог ставятся до проверки кандидата, а restore пишет
+# rule-set из сохранённого списка (или пустой). Дальше rule-set перед каждым
+# запуском sing-box пишет та же команда (дополнение 60-proxy-refusals.conf).
+
+- name: "Обход отказов SOAX: действует ли"
+  ansible.builtin.set_fact:
+    sing_box_refusals_on: >-
+      {{ (entry_ru_proxy_enabled | bool) and (entry_proxy_refusal_fallback_enabled | bool) }}
+
+- name: "Обход отказов SOAX: каталог настроек"
+  ansible.builtin.file:
+    path: "{{ entry_proxy_refusals_config_dir }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+  when: sing_box_refusals_on | bool
+
+- name: "Обход отказов SOAX: программа"
+  ansible.builtin.copy:
+    src: kalimera-proxy-refusals.py
+    dest: "{{ entry_proxy_refusals_script_path }}"
+    owner: root
+    group: root
+    mode: "0755"
+  register: sing_box_refusals_program
+  when: sing_box_refusals_on | bool
+
+- name: "Обход отказов SOAX: настройки"
+  ansible.builtin.template:
+    src: kalimera-proxy-refusals.json.j2
+    dest: "{{ entry_proxy_refusals_config_dir }}/config.json"
+    owner: root
+    group: root
+    mode: "0644"
+  register: sing_box_refusals_config
+  when: sing_box_refusals_on | bool
+
+- name: "Обход отказов SOAX: каталог состояния после перезагрузки"
+  ansible.builtin.template:
+    src: kalimera-proxy-refusals.tmpfiles.j2
+    dest: /etc/tmpfiles.d/kalimera-proxy-refusals.conf
+    owner: root
+    group: root
+    mode: "0644"
+  when: sing_box_refusals_on | bool
+
+- name: "Обход отказов SOAX: rule-set из сохранённого списка"
+  ansible.builtin.command:
+    argv: ["{{ entry_proxy_refusals_script_path }}", restore]
+  changed_when: false
+  when: sing_box_refusals_on | bool
 
 - name: "Проверка: прокси sing-box - этап 7"
   ansible.builtin.stat:
@@ -716,12 +943,31 @@
   register: sing_box_routing_dropin
   when: entry_ru_proxy_enabled | bool
 
+- name: "Обход отказов SOAX: rule-set перед каждым запуском sing-box"
+  ansible.builtin.template:
+    src: 60-proxy-refusals.conf.j2
+    dest: "/etc/systemd/system/{{ sing_box_service_name }}.d/60-proxy-refusals.conf"
+    owner: root
+    group: root
+    mode: "0644"
+  register: sing_box_refusals_dropin
+  when: sing_box_refusals_on | bool
+
+# Конфигурация без обхода на rule-set не ссылается: дополнение не нужно, а
+# сохранённый список остаётся на случай повторного включения.
+- name: "Обход отказов SOAX: дополнение sing-box без обхода"
+  ansible.builtin.file:
+    path: "/etc/systemd/system/{{ sing_box_service_name }}.d/60-proxy-refusals.conf"
+    state: absent
+  register: sing_box_refusals_dropin_removed
+  when: not (sing_box_refusals_on | bool)
+
 - name: "Перезагрузка systemd после изменения связи sing-box"
   ansible.builtin.systemd_service:
     daemon_reload: true
-  when:
-    - entry_ru_proxy_enabled | bool
-    - sing_box_routing_dropin.changed
+  when: >-
+    (entry_ru_proxy_enabled | bool and sing_box_routing_dropin is changed) or
+    sing_box_refusals_dropin is changed or sing_box_refusals_dropin_removed is changed
 
 - name: "Применение: прокси sing-box - этап 17"
   ansible.builtin.meta: flush_handlers
@@ -755,3 +1001,190 @@
     path: "/etc/systemd/system/{{ sing_box_service_name }}.d/50-awg-routing-reconcile.conf"
     state: absent
   when: not entry_ru_proxy_enabled | bool
+
+# --- Статистика трафика через RU-прокси по доменам (docs/proxy-traffic.md) ---
+#
+# Сборщик спрашивает у sing-box список соединений через clash_api и пишет итог
+# только в /run. Ставится вместе с RU-прокси и снимается вместе с ним. Работает
+# и тогда, когда sing-box остановлен (ru-proxy off): ждёт, пока тот вернётся.
+
+- name: "Каталог настроек сборщика статистики RU-прокси"
+  ansible.builtin.file:
+    path: "{{ entry_proxy_stats_config_dir }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+  when: entry_ru_proxy_enabled | bool
+
+- name: "Установка сборщика статистики RU-прокси"
+  ansible.builtin.copy:
+    src: kalimera-proxy-stats.py
+    dest: "{{ entry_proxy_stats_script_path }}"
+    owner: root
+    group: root
+    mode: "0755"
+  notify: Перезапустить сборщик статистики RU-прокси
+  when: entry_ru_proxy_enabled | bool
+
+- name: "Настройки сборщика статистики RU-прокси"
+  ansible.builtin.template:
+    src: kalimera-proxy-stats.json.j2
+    dest: "{{ entry_proxy_stats_config_dir }}/config.json"
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Перезапустить сборщик статистики RU-прокси
+  when: entry_ru_proxy_enabled | bool
+
+- name: "Модуль systemd сборщика статистики RU-прокси"
+  ansible.builtin.template:
+    src: kalimera-proxy-stats.service.j2
+    dest: "/etc/systemd/system/{{ entry_proxy_stats_service_name }}"
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Перезапустить сборщик статистики RU-прокси
+  when: entry_ru_proxy_enabled | bool
+
+- name: "Применение изменений сборщика статистики RU-прокси"
+  ansible.builtin.meta: flush_handlers
+
+- name: "Включение сборщика статистики RU-прокси"
+  ansible.builtin.systemd_service:
+    name: "{{ entry_proxy_stats_service_name }}"
+    enabled: true
+    state: started
+    daemon_reload: true
+  when: entry_ru_proxy_enabled | bool
+
+- name: "Поиск сборщика статистики выключенного RU-прокси"
+  ansible.builtin.stat:
+    path: "/etc/systemd/system/{{ entry_proxy_stats_service_name }}"
+  register: sing_box_proxy_stats_stale
+  when: not entry_ru_proxy_enabled | bool
+
+- name: "Остановка сборщика статистики выключенного RU-прокси"
+  ansible.builtin.systemd_service:
+    name: "{{ entry_proxy_stats_service_name }}"
+    enabled: false
+    state: stopped
+  failed_when: false
+  when:
+    - not entry_ru_proxy_enabled | bool
+    - sing_box_proxy_stats_stale.stat.exists
+
+- name: "Удаление сборщика статистики выключенного RU-прокси"
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: absent
+  loop:
+    - "/etc/systemd/system/{{ entry_proxy_stats_service_name }}"
+    - "{{ entry_proxy_stats_script_path }}"
+    - "{{ entry_proxy_stats_config_dir }}"
+    - "{{ entry_proxy_stats_state_dir }}"
+    - "{{ sing_box_clash_api_secret_path }}"
+  register: sing_box_proxy_stats_removed
+  when: not entry_ru_proxy_enabled | bool
+
+- name: "Перезагрузка systemd после удаления сборщика статистики"
+  ansible.builtin.systemd_service:
+    daemon_reload: true
+  when:
+    - not entry_ru_proxy_enabled | bool
+    - sing_box_proxy_stats_removed is changed
+
+# --- Обход отказов SOAX: служба и копия списка (docs/proxy-refusals.md) ---
+#
+# Служба не несёт трафика: она только меняет rule-set. Её остановка возвращает
+# прежнее поведение (сайты из списка остаются напрямую до следующего запуска
+# sing-box без программы). Копию списка в /etc/awg пишет отдельная служба по
+# изменению рабочего списка: ей нужна запись в каталог runtime-секретов.
+
+- name: "Обход отказов SOAX: модули systemd"
+  ansible.builtin.template:
+    src: "{{ item.src }}"
+    dest: "/etc/systemd/system/{{ item.dest }}"
+    owner: root
+    group: root
+    mode: "0644"
+  loop:
+    - {src: kalimera-proxy-refusals.service.j2, dest: "{{ entry_proxy_refusals_service_name }}"}
+    - {src: kalimera-proxy-refusals-persist.path.j2, dest: "{{ entry_proxy_refusals_persist_name }}.path"}
+    - {src: kalimera-proxy-refusals-persist.service.j2, dest: "{{ entry_proxy_refusals_persist_name }}.service"}
+  loop_control:
+    label: "{{ item.dest }}"
+  notify: Перезапустить службу обхода отказов RU-прокси
+  when: sing_box_refusals_on | bool
+
+- name: "Применение изменений службы обхода отказов SOAX"
+  ansible.builtin.meta: flush_handlers
+
+- name: "Обход отказов SOAX: включение копии списка"
+  ansible.builtin.systemd_service:
+    name: "{{ entry_proxy_refusals_persist_name }}.path"
+    enabled: true
+    state: started
+    daemon_reload: true
+  when: sing_box_refusals_on | bool
+
+- name: "Обход отказов SOAX: включение службы"
+  ansible.builtin.systemd_service:
+    name: "{{ entry_proxy_refusals_service_name }}"
+    enabled: true
+    state: started
+    daemon_reload: true
+  when: sing_box_refusals_on | bool
+
+# Программа и настройки ставятся до проверки конфигурации sing-box, когда
+# модуля службы может ещё не быть: перезапуск - здесь, после него.
+- name: "Обход отказов SOAX: перезапуск службы после обновления"
+  ansible.builtin.systemd_service:
+    name: "{{ entry_proxy_refusals_service_name }}"
+    state: restarted
+  when:
+    - sing_box_refusals_on | bool
+    - sing_box_refusals_program is changed or sing_box_refusals_config is changed
+
+- name: "Обход отказов SOAX: поиск службы выключенного обхода"
+  ansible.builtin.stat:
+    path: "/etc/systemd/system/{{ entry_proxy_refusals_service_name }}"
+  register: sing_box_refusals_stale
+  when: not (sing_box_refusals_on | bool)
+
+- name: "Обход отказов SOAX: остановка службы выключенного обхода"
+  ansible.builtin.systemd_service:
+    name: "{{ item }}"
+    enabled: false
+    state: stopped
+  loop:
+    - "{{ entry_proxy_refusals_persist_name }}.path"
+    - "{{ entry_proxy_refusals_service_name }}"
+  failed_when: false
+  when:
+    - not (sing_box_refusals_on | bool)
+    - sing_box_refusals_stale.stat.exists
+
+# Сохранённый список (entry_proxy_refusals_list_path) остаётся: владелец может
+# включить обход снова, и записи вернутся.
+- name: "Обход отказов SOAX: удаление выключенного обхода"
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: absent
+  loop:
+    - "/etc/systemd/system/{{ entry_proxy_refusals_service_name }}"
+    - "/etc/systemd/system/{{ entry_proxy_refusals_persist_name }}.path"
+    - "/etc/systemd/system/{{ entry_proxy_refusals_persist_name }}.service"
+    - /etc/tmpfiles.d/kalimera-proxy-refusals.conf
+    - "{{ entry_proxy_refusals_script_path }}"
+    - "{{ entry_proxy_refusals_config_dir }}"
+    - "{{ entry_proxy_refusals_state_dir }}"
+  register: sing_box_refusals_removed
+  when: not (sing_box_refusals_on | bool)
+
+- name: "Перезагрузка systemd после удаления обхода отказов SOAX"
+  ansible.builtin.systemd_service:
+    daemon_reload: true
+  when:
+    - not (sing_box_refusals_on | bool)
+    - sing_box_refusals_removed is changed

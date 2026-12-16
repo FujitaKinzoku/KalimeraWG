@@ -2,11 +2,9 @@
 Description=KalimeraWG: сторож выхода через WARP
 After=network-online.target ufw.service {{ (awg3_transit_service_name | default('awg3-transit.service')) if (awg3_transit_enabled | default(false) | bool) else ('awg-quick@' ~ exit_awg_interface ~ '.service') }}
 Wants=network-online.target
-{% if runtime_secrets_enabled | default(false) | bool %}
-# Профиль WARP лежит в защищённом хранилище: до его открытия сторожу нечего читать.
-Requires={{ runtime_secrets_service_name | default('kalimera-secrets-unlock.service') }}
-After={{ runtime_secrets_service_name | default('kalimera-secrets-unlock.service') }}
-{% endif %}
+# Профиль WARP лежит в защищённом хранилище. Зависимость от его открытия
+# добавляет роль runtime_secrets (90-kalimerawg-runtime-secrets.conf): на чистом
+# сервере модуля открытия при включении таймера ещё нет.
 ConditionPathExists={{ exit_warp_config_dir }}/config.json
 
 [Service]

@@ -1,0 +1,10 @@
+[Unit]
+Description=KalimeraWG: проверка сессии SOAX
+
+[Timer]
+OnBootSec=40s
+OnUnitActiveSec={{ entry_soax_auto_interval | int }}s
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target

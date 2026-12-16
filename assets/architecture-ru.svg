@@ -1,0 +1,207 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="532" viewBox="0 0 760 532" role="img" aria-labelledby="title desc">
+  <title id="title">Архитектура платформы</title>
+  <desc id="desc">Устройства подключаются к ENTRY по AmneziaWG или, как запасной вход, по VLESS через FRONT - напрямую или через облачный CDN. ENTRY отвечает на DNS, делит трафик по политике, выбирает путь до одного из трёх EXIT и служит контроллером каскада. Российские сайты открываются напрямую с ENTRY или через SOCKS5-прокси, остальное идёт по туннелю на действующий EXIT и в интернет - с адреса EXIT или через Cloudflare WARP. Оператор работает только с ENTRY.</desc>
+  <style>
+    text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans", Helvetica, Arial, sans-serif; }
+    .l { fill: none; stroke-linecap: round; stroke-linejoin: round; }
+    .bg { fill:#ffffff; stroke:#d0d7de; }
+    .zone { fill:#f6f8fa; stroke:#d8dee4; }
+    .node { fill:#ffffff; stroke:#afb8c1; stroke-width:1.5; }
+    .core { fill:#ddf4ff; stroke:#0969da; stroke-width:2; }
+    .exit { fill:#dafbe1; stroke:#1a7f37; stroke-width:2; }
+    .cold { fill:#ffffff; stroke:#1a7f37; stroke-width:2; stroke-dasharray:7 5; }
+    .res { fill:#fff8c5; stroke:#9a6700; stroke-width:1.5; }
+    .opt { fill:#fbefff; stroke:#8250df; stroke-width:1.5; stroke-dasharray:5 4; }
+    .ctl { fill:#fff1e5; stroke:#bc4c00; stroke-width:1.5; }
+    .bad { fill:#ffebe9; stroke:#cf222e; stroke-width:1.5; }
+    .head { fill:#eaeef2; stroke:#d0d7de; }
+    .t-title { fill:#1f2328; font-size:19px; font-weight:600; }
+    .t-sub { fill:#59636e; font-size:13.5px; }
+    .t-zone { fill:#59636e; font-size:11.5px; font-weight:600; letter-spacing:1px; }
+    .t-name { fill:#1f2328; font-size:15px; font-weight:600; }
+    .t-det { fill:#59636e; font-size:12.5px; }
+    .t-txt { fill:#1f2328; font-size:12.5px; }
+    .t-lab { fill:#59636e; font-size:12px; font-weight:600; }
+    .t-cmd { fill:#1f2328; font-size:12.5px; font-weight:600; font-family:ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    .t-num { fill:#ffffff; font-size:11.5px; font-weight:700; }
+    .num { fill:#59636e; }
+    .t-main { fill:#0969da; font-size:12px; font-weight:600; }
+    .t-tun { fill:#1a7f37; font-size:12px; font-weight:600; }
+    .t-res { fill:#9a6700; font-size:12px; font-weight:600; }
+    .t-opt { fill:#8250df; font-size:12px; font-weight:600; }
+    .t-ctl { fill:#bc4c00; font-size:12px; font-weight:600; }
+    .t-bad { fill:#cf222e; font-size:12px; font-weight:600; }
+    .l-main { stroke:#0969da; }
+    .l-tun { stroke:#1a7f37; }
+    .l-cold { stroke:#1a7f37; stroke-dasharray:7 5; }
+    .l-res { stroke:#9a6700; stroke-dasharray:2 6; }
+    .l-opt { stroke:#8250df; stroke-dasharray:5 5; }
+    .l-ctl { stroke:#bc4c00; }
+    .l-ctld { stroke:#bc4c00; stroke-dasharray:4 4; }
+    .l-plain { stroke:#59636e; }
+    .l-bad { stroke:#cf222e; stroke-dasharray:6 5; }
+    .l-idle { stroke:#afb8c1; stroke-dasharray:3 6; }
+    .h-main { fill:#0969da; }
+    .h-tun { fill:#1a7f37; }
+    .h-cold { fill:#1a7f37; }
+    .h-res { fill:#9a6700; }
+    .h-opt { fill:#8250df; }
+    .h-ctl { fill:#bc4c00; }
+    .h-ctld { fill:#bc4c00; }
+    .h-plain { fill:#59636e; }
+    .b-run { fill:#1a7f37; }
+    .b-open { fill:#dafbe1; stroke:#1a7f37; stroke-width:1.5; }
+    .b-bad { fill:#ffebe9; stroke:#cf222e; stroke-width:1.5; stroke-dasharray:6 5; }
+    .dot-ctl { fill:#bc4c00; stroke:#ffffff; stroke-width:1.5; }
+    .tick { stroke:#afb8c1; stroke-width:1; stroke-dasharray:2 4; }
+    @media (prefers-color-scheme: dark) {
+      .bg { fill:#0d1117; stroke:#30363d; }
+      .zone { fill:#151b23; stroke:#30363d; }
+      .node { fill:#161b22; stroke:#3d444d; }
+      .core { fill:#121d2f; stroke:#4493f8; }
+      .exit { fill:#12261e; stroke:#3fb950; }
+      .cold { fill:#0d1117; stroke:#3fb950; }
+      .res { fill:#272115; stroke:#d29922; }
+      .opt { fill:#1f1630; stroke:#a371f7; }
+      .ctl { fill:#2a1a0c; stroke:#f0883e; }
+      .bad { fill:#2c1416; stroke:#f85149; }
+      .head { fill:#1c2128; stroke:#30363d; }
+      .t-title { fill:#f0f6fc; }
+      .t-sub { fill:#9198a1; }
+      .t-zone { fill:#9198a1; }
+      .t-name { fill:#f0f6fc; }
+      .t-det { fill:#9198a1; }
+      .t-txt { fill:#e6edf3; }
+      .t-lab { fill:#9198a1; }
+      .t-cmd { fill:#f0f6fc; }
+      .t-num { fill:#0d1117; }
+      .num { fill:#9198a1; }
+      .t-main { fill:#4493f8; }
+      .t-tun { fill:#3fb950; }
+      .t-res { fill:#d29922; }
+      .t-opt { fill:#a371f7; }
+      .t-ctl { fill:#f0883e; }
+      .t-bad { fill:#f85149; }
+      .l-main { stroke:#4493f8; }
+      .l-tun { stroke:#3fb950; }
+      .l-cold { stroke:#3fb950; }
+      .l-res { stroke:#d29922; }
+      .l-opt { stroke:#a371f7; }
+      .l-ctl { stroke:#f0883e; }
+      .l-ctld { stroke:#f0883e; }
+      .l-plain { stroke:#9198a1; }
+      .l-bad { stroke:#f85149; }
+      .l-idle { stroke:#484f58; }
+      .h-main { fill:#4493f8; }
+      .h-tun { fill:#3fb950; }
+      .h-cold { fill:#3fb950; }
+      .h-res { fill:#d29922; }
+      .h-opt { fill:#a371f7; }
+      .h-ctl { fill:#f0883e; }
+      .h-ctld { fill:#f0883e; }
+      .h-plain { fill:#9198a1; }
+      .b-run { fill:#3fb950; }
+      .b-open { fill:#12261e; stroke:#3fb950; }
+      .b-bad { fill:#2c1416; stroke:#f85149; }
+      .dot-ctl { fill:#f0883e; stroke:#0d1117; }
+      .tick { stroke:#484f58; }
+    }
+  </style>
+  <defs><marker id="a-main" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="h-main"/></marker><marker id="a-tun" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="h-tun"/></marker><marker id="a-cold" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="h-cold"/></marker><marker id="a-res" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="h-res"/></marker><marker id="a-opt" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="h-opt"/></marker><marker id="a-ctl" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="h-ctl"/></marker><marker id="a-ctld" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="h-ctld"/></marker><marker id="a-plain" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="h-plain"/></marker></defs>
+  <rect x="0.5" y="0.5" width="759" height="531" rx="10" class="bg"/>
+  <text x="20" y="30" class="t-title">Архитектура платформы</text>
+  <text x="20" y="50" class="t-sub">Один вход, до трёх выходов и запасной вход по TLS. Управление всеми серверами - с ENTRY.</text>
+  <rect x="14" y="66" width="144" height="400" rx="10" class="zone"/>
+  <text x="26" y="85" class="t-zone">УСТРОЙСТВА</text>
+  <rect x="168" y="66" width="318" height="400" rx="10" class="zone"/>
+  <text x="180" y="85" class="t-zone">В СВОЕЙ СТРАНЕ</text>
+  <rect x="496" y="66" width="250" height="400" rx="10" class="zone"/>
+  <text x="508" y="85" class="t-zone">ЗА РУБЕЖОМ</text>
+  <rect x="24" y="96" width="124" height="60" rx="8" class="node"/>
+  <text x="86" y="114.5" class="t-name" text-anchor="middle">VLESS</text>
+  <text x="86" y="132" class="t-det" text-anchor="middle">если AmneziaWG</text>
+  <text x="86" y="148.5" class="t-det" text-anchor="middle">заблокирован</text>
+  <rect x="24" y="196" width="124" height="56" rx="8" class="node"/>
+  <text x="86" y="212.5" class="t-name" text-anchor="middle">AmneziaWG</text>
+  <text x="86" y="230" class="t-det" text-anchor="middle">телефон, ноутбук,</text>
+  <text x="86" y="246.5" class="t-det" text-anchor="middle">роутер</text>
+  <rect x="24" y="292" width="124" height="56" rx="8" class="ctl"/>
+  <text x="86" y="308.5" class="t-name" text-anchor="middle">Оператор</text>
+  <text x="86" y="326" class="t-det" text-anchor="middle">терминал,</text>
+  <text x="86" y="342.5" class="t-det" text-anchor="middle">SSH-ключ</text>
+  <path d="M148,112 L190,112" class="l l-res" stroke-width="2.2" marker-end="url(#a-res)"/>
+  <rect x="190" y="97" width="100" height="30" rx="6" class="opt"/>
+  <text x="240" y="117" class="t-name" text-anchor="middle">CDN</text>
+  <path d="M290,112 L330,112" class="l l-res" stroke-width="2.2" marker-end="url(#a-res)"/>
+  <path d="M148,142 L330,142" class="l l-res" stroke-width="2.2" marker-end="url(#a-res)"/>
+  <text x="239" y="160" class="t-res" text-anchor="middle">напрямую или через CDN</text>
+  <rect x="330" y="96" width="148" height="60" rx="8" class="res"/>
+  <text x="404" y="114.5" class="t-name" text-anchor="middle">FRONT</text>
+  <text x="404" y="132" class="t-det" text-anchor="middle">вход по TLS:</text>
+  <text x="404" y="148.5" class="t-det" text-anchor="middle">VLESS/XHTTP</text>
+  <path d="M404,156 L404,196" class="l l-res" stroke-width="2.2" marker-end="url(#a-res)"/>
+  <text x="412" y="181" class="t-res">REALITY</text>
+  <rect x="300" y="196" width="178" height="144" rx="8" class="core"/>
+  <text x="389" y="222" class="t-name" text-anchor="middle">ENTRY</text>
+  <text x="389" y="246" class="t-txt" text-anchor="middle">AmneziaWG для клиентов</text>
+  <text x="389" y="267" class="t-txt" text-anchor="middle">DNS и политика маршрутов</text>
+  <text x="389" y="288" class="t-txt" text-anchor="middle">переключатель путей</text>
+  <text x="389" y="309" class="t-txt" text-anchor="middle">контроллер каскада</text>
+  <path d="M148,224 L300,224" class="l l-main" stroke-width="2.2" marker-end="url(#a-main)"/>
+  <text x="224" y="216" class="t-main" text-anchor="middle">AmneziaWG 3.1, UDP</text>
+  <path d="M148,320 L300,320" class="l l-ctl" stroke-width="2.2" marker-end="url(#a-ctl)"/>
+  <text x="224" y="312" class="t-ctl" text-anchor="middle">SSH</text>
+  <text x="224" y="336" class="t-det" text-anchor="middle">меню и deploy</text>
+  <rect x="186" y="392" width="118" height="58" rx="8" class="opt"/>
+  <text x="245" y="409.5" class="t-name" text-anchor="middle">SOCKS5</text>
+  <text x="245" y="427" class="t-det" text-anchor="middle">выбранные</text>
+  <text x="245" y="443.5" class="t-det" text-anchor="middle">списки</text>
+  <rect x="338" y="392" width="140" height="58" rx="8" class="node"/>
+  <text x="408" y="408.25" class="t-name" text-anchor="middle">Российские</text>
+  <text x="408" y="427.25" class="t-name" text-anchor="middle">сайты</text>
+  <text x="408" y="444.75" class="t-det" text-anchor="middle">напрямую с ENTRY</text>
+  <path d="M408,340 L408,392" class="l l-plain" stroke-width="2.2" marker-end="url(#a-plain)"/>
+  <path d="M330,340 L330,366 L245,366 L245,392" class="l l-opt" stroke-width="2.2" marker-end="url(#a-opt)"/>
+  <path d="M304,421 L338,421" class="l l-opt" stroke-width="2.2" marker-end="url(#a-opt)"/>
+  <rect x="508" y="96" width="136" height="62" rx="8" class="exit"/>
+  <text x="576" y="123.75" class="t-name" text-anchor="middle">EXIT основной</text>
+  <text x="576" y="141.25" class="t-det" text-anchor="middle">несёт трафик</text>
+  <circle cx="644" cy="96" r="5" class="dot-ctl"/>
+  <path d="M644,127 L664,127" class="l l-tun" stroke-width="2.2" marker-end="url(#a-tun)"/>
+  <rect x="508" y="196" width="136" height="62" rx="8" class="cold"/>
+  <text x="576" y="223.75" class="t-name" text-anchor="middle">EXIT резервный</text>
+  <text x="576" y="241.25" class="t-det" text-anchor="middle">холодный резерв</text>
+  <circle cx="644" cy="196" r="5" class="dot-ctl"/>
+  <path d="M644,227 L664,227" class="l l-cold" stroke-width="2.2" marker-end="url(#a-cold)"/>
+  <rect x="508" y="296" width="136" height="62" rx="8" class="cold"/>
+  <text x="576" y="315.5" class="t-name" text-anchor="middle">EXIT третий</text>
+  <text x="576" y="333" class="t-det" text-anchor="middle">холодный резерв, по</text>
+  <text x="576" y="349.5" class="t-det" text-anchor="middle">желанию</text>
+  <circle cx="644" cy="296" r="5" class="dot-ctl"/>
+  <path d="M644,327 L664,327" class="l l-cold" stroke-width="2.2" marker-end="url(#a-cold)"/>
+  <circle cx="478" cy="96" r="5" class="dot-ctl"/>
+  <path d="M478,240 L488,240 L488,127 L508,127" class="l l-tun" stroke-width="2.2" marker-end="url(#a-tun)"/>
+  <path d="M478,268 L498,268 L498,227 L508,227" class="l l-cold" stroke-width="2.2" marker-end="url(#a-cold)"/>
+  <path d="M478,296 L488,296 L488,327 L508,327" class="l l-cold" stroke-width="2.2" marker-end="url(#a-cold)"/>
+  <rect x="664" y="96" width="72" height="262" rx="8" class="node"/>
+  <text x="700" y="232" class="t-lab" text-anchor="middle">Интернет</text>
+  <text x="508" y="386" class="t-det">Туннели AmneziaWG 3.1 от ENTRY.</text>
+  <text x="508" y="402.5" class="t-det">Если UDP заблокирован, тот же</text>
+  <text x="508" y="419" class="t-det">туннель идёт внутри TLS.</text>
+  <text x="508" y="440.5" class="t-det">Выход в интернет - с адреса EXIT или</text>
+  <text x="508" y="457" class="t-det">через Cloudflare WARP (по желанию).</text>
+  <path d="M20,488 L42,488" class="l l-main" stroke-width="2.2"/>
+  <text x="50" y="492" class="t-det">клиенты AmneziaWG</text>
+  <path d="M191.625,488 L213.625,488" class="l l-res" stroke-width="2.2"/>
+  <text x="221.625" y="492" class="t-det">запасной вход VLESS</text>
+  <path d="M370.375,488 L392.375,488" class="l l-tun" stroke-width="2.2"/>
+  <text x="400.375" y="492" class="t-det">туннель несёт трафик</text>
+  <path d="M552.75,488 L574.75,488" class="l l-cold" stroke-width="2.2"/>
+  <text x="582.75" y="492" class="t-det">туннель в резерве</text>
+  <path d="M20,508 L42,508" class="l l-opt" stroke-width="2.2"/>
+  <text x="50" y="512" class="t-det">по желанию</text>
+  <path d="M140.625,508 L162.625,508" class="l l-ctl" stroke-width="2.2"/>
+  <text x="170.625" y="512" class="t-det">управление</text>
+  <circle cx="268.375" cy="508" r="5" class="dot-ctl"/>
+  <text x="287.375" y="512" class="t-det">сервер управляется с ENTRY</text>
+</svg>

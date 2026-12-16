@@ -191,8 +191,16 @@ I2 = {{ entry_awg0_obfuscation.i2 }}
 I3 = {{ entry_awg0_obfuscation.i3 }}
 I4 = {{ entry_awg0_obfuscation.i4 }}
 I5 = {{ entry_awg0_obfuscation.i5 }}
+MTU = {{ entry_awg_client_mtu }}
 STANDARD_SIGNATURE
             ;;
+{% if entry_legacy_client_available | default(false) | bool %}
+        old)
+            cat <<'OLD_SIGNATURE'
+MTU = {{ entry_legacy_client_mtu }}
+OLD_SIGNATURE
+            ;;
+{% endif %}
 {% if entry_mobile_client_available | default(false) | bool %}
         mobile)
             cat <<'MOBILE_SIGNATURE'
@@ -207,6 +215,7 @@ RejectAfterTime = {{ awg3_mobile_reject_after_time }}
 KeepaliveTimeout = {{ awg3_mobile_keepalive_timeout }}
 MaxHandshakeAttempts = {{ awg3_mobile_max_handshake_attempts }}
 PersistentKeepalive = {{ awg3_mobile_persistent_keepalive }}
+MTU = {{ entry_mobile_client_mtu }}
 MOBILE_SIGNATURE
             ;;
 {% endif %}
@@ -214,10 +223,14 @@ MOBILE_SIGNATURE
 }
 
 # Профиль клиента виден по каталогу, где лежит его peer-файл. У профиля old
-# (KeeneticOS до 5.1) пакетов I1-I5 нет.
+# (KeeneticOS до 5.1) пакетов I1-I5 нет: у него обновляется только MTU.
 user_signature_kind() {
     if [[ -f "$main_peer_dir/$1.peer" ]]; then
         printf standard
+{% if entry_legacy_client_available | default(false) | bool %}
+    elif [[ -f "$legacy_peer_dir/$1.peer" ]]; then
+        printf old
+{% endif %}
 {% if entry_mobile_client_available | default(false) | bool %}
     elif [[ -f "$mobile_peer_dir/$1.peer" ]]; then
         printf mobile
@@ -225,8 +238,11 @@ user_signature_kind() {
     fi
 }
 
-# Сохранённый конфиг, в котором строки I1-I5 и таймеры заменены значениями
-# текущего профиля. Пустое значение в профиле строку не заменяет.
+# Сохранённый конфиг, в котором строки I1-I5, таймеры и MTU заменены значениями
+# текущего профиля. Пустое значение в профиле строку не заменяет. MTU каскада
+# меняется при обновлении компонентов и при замене или добавлении EXIT; конфиг,
+# выданный с прежним MTU, оставлял клиенту размер пакета больше нынешнего
+# туннеля, и его UDP наибольшего размера на ENTRY дробился или отбрасывался.
 print_user_config() {
     local output="$1" signature
     signature="$(current_signature "$2")"
@@ -243,7 +259,7 @@ print_user_config() {
                 if (value != "") current[key] = rows[i]
             }
         }
-        /^(I[1-5]|RekeyAfterTime|RekeyTimeout|RejectAfterTime|KeepaliveTimeout|MaxHandshakeAttempts|PersistentKeepalive)[[:space:]]*=/ {
+        /^(I[1-5]|MTU|RekeyAfterTime|RekeyTimeout|RejectAfterTime|KeepaliveTimeout|MaxHandshakeAttempts|PersistentKeepalive)[[:space:]]*=/ {
             key = $0; sub(/[[:space:]]*=.*/, "", key)
             if (key in current) { print current[key]; next }
         }

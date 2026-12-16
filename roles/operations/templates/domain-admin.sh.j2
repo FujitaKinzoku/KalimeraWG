@@ -10,10 +10,22 @@ command_name="$(basename "$0")"
 readonly command_name
 readonly -a policy_names=(ru-domain se-domain entry-domain proxy-domain)
 readonly -a policy_sets=(force_ru force_exit force_entry_bank force_proxy)
+# warp-bypass - не политика, а пометка поверх неё: сайты, которые EXIT выпускает
+# со своего адреса, мимо Cloudflare WARP (docs/exit-warp.md). Имя может стоять и
+# в warp-bypass, и в одном из четырёх списков выше: выход через ENTRY или EXIT
+# пометка не меняет. ENTRY помечает пакеты к адресам из набора warp_bypass, EXIT
+# по этой пометке выпускает их напрямую.
+readonly -a extra_names=(warp-bypass)
+readonly -a all_names=("${policy_names[@]}" "${extra_names[@]}")
+readonly -a flush_sets=("${policy_sets[@]}" warp_bypass)
+readonly WARP_ENABLED={{ 'true' if (exit_warp_enabled | default(false) | bool) else 'false' }}
 # Область RU-прокси. selected: через прокси идут только списки proxy-domain и
 # proxy-address, поэтому ru-domain разрешается и выходит как без прокси.
 readonly PROXY_ENABLED={{ 'true' if (entry_ru_proxy_enabled | default(false) | bool) else 'false' }}
 readonly PROXY_SCOPE={{ 'selected' if ((entry_ru_proxy_enabled | default(false) | bool) and (entry_ru_proxy_scope | default('all')) == 'selected') else 'all' }}
+# Проверка домена через SOAX перед proxy-domain add (docs/proxy-refusals.md):
+# программа обхода отказов SOAX; пусто, если обход выключен.
+readonly REFUSALS={{ ((entry_proxy_refusals_script_path | default('/usr/local/sbin/kalimera-proxy-refusals')) if ((entry_ru_proxy_enabled | default(false) | bool) and (entry_proxy_refusal_fallback_enabled | default(true) | bool)) else '') | quote }}
 {% if runtime_secrets_enabled | default(false) | bool %}
 # Списки лежат в каталоге runtime-секретов. Это tmpfs: при загрузке сервера он
 # восстанавливается из зашифрованного пакета, и без seal изменение действовало бы
@@ -38,43 +50,87 @@ persist_lists() {
 {% endif %}
 
 case "$command_name" in
-    ru-domain|se-domain|entry-domain|proxy-domain) file="$DIR/$command_name" ;;
-    *) echo 'Запускайте как ru-domain, se-domain, entry-domain или proxy-domain' >&2; exit 2 ;;
+    ru-domain|se-domain|entry-domain|proxy-domain|warp-bypass) file="$DIR/$command_name" ;;
+    *) echo 'Запускайте как ru-domain, se-domain, entry-domain, proxy-domain или warp-bypass' >&2; exit 2 ;;
 esac
 
 usage() {
-    echo "Использование: $command_name [list|clear|sync|add DOMAIN|del DOMAIN] [--defer]"
+    if [[ "$command_name" == proxy-domain ]]; then
+        echo "Использование: $command_name [list|clear|sync|add DOMAIN... [--force] [--no-check]|del DOMAIN...] [--defer]"
+    else
+        echo "Использование: $command_name [list|clear|sync|add DOMAIN...|del DOMAIN...] [--defer]"
+    fi
 }
 
+# Несколько доменов одной командой (add a.ru b.ru c.ru): одна проверка через
+# SOAX, одно изменение списков и один перезапуск dnsmasq. dnsmasq читает строки
+# ipset= и server= из /etc/dnsmasq.d только при запуске (SIGHUP их не
+# перечитывает), поэтому каждое применение - перезапуск; вместе он один.
+readonly MAX_DOMAINS=200
 action="${1:-list}"
 defer=false
+force=false
+no_check=false
 if (( $# > 0 )) && [[ "${!#}" == --defer ]]; then
     defer=true
     set -- "${@:1:$(($# - 1))}"
 fi
 
+raw_domains=()
+domain_count=0
 case "$action" in
     list) [[ $# -le 1 ]] || { usage >&2; exit 2; } ;;
     --help|-h) [[ $# -eq 1 && "$defer" == false ]] || { usage >&2; exit 2; }; usage; exit 0 ;;
     clear) [[ $# -eq 1 ]] || { usage >&2; exit 2; } ;;
     sync) [[ $# -eq 1 && "$defer" == false ]] || { usage >&2; exit 2; } ;;
-    add|del) [[ $# -eq 2 ]] || { usage >&2; exit 2; } ;;
+    add|del)
+        shift
+        for argument in "$@"; do
+            case "$argument" in
+                --force|--no-check)
+                    # Флаги проверки через SOAX - только у proxy-domain add.
+                    [[ "$command_name" == proxy-domain && "$action" == add ]] || { usage >&2; exit 2; }
+                    if [[ "$argument" == --force ]]; then
+                        [[ "$force" == false ]] || { usage >&2; exit 2; }
+                        force=true
+                    else
+                        [[ "$no_check" == false ]] || { usage >&2; exit 2; }
+                        no_check=true
+                    fi
+                    ;;
+                -*) usage >&2; exit 2 ;;
+                *) raw_domains+=("$argument"); domain_count=$((domain_count + 1)) ;;
+            esac
+        done
+        (( domain_count >= 1 && domain_count <= MAX_DOMAINS )) || { usage >&2; exit 2; }
+        ;;
     *) usage >&2; exit 2 ;;
 esac
 
-if [[ "$action" =~ ^(add|del)$ ]]; then
-    domain="${2,,}"
+# Все домены проверяются до любых изменений: один недопустимый - ничего не меняется.
+domains=()
+declare -A requested=()
+for raw_domain in "${raw_domains[@]}"; do
+    domain="${raw_domain,,}"
     domain="${domain%.}"
     [[ "$(printf '%s' "$domain" | wc -c)" -le 253 && "$domain" =~ ^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]] || {
-        echo 'Некорректный домен ASCII/IDNA' >&2
+        if (( domain_count > 1 )); then
+            echo "Некорректный домен ASCII/IDNA: $raw_domain; ни один домен не изменён" >&2
+        else
+            echo 'Некорректный домен ASCII/IDNA' >&2
+        fi
         exit 2
     }
-fi
+    if [[ -z "${requested[$domain]:-}" ]]; then
+        requested[$domain]=1
+        domains+=("$domain")
+    fi
+done
 
 # mkdir -p не меняет права существующего каталога: их задаёт deploy (0700). Раньше
 # каждая команда выставляла 0755, и каждый deploy возвращал 0700 обратно.
 mkdir -p "$DIR"
-for policy_name in "${policy_names[@]}"; do
+for policy_name in "${all_names[@]}"; do
     [[ -e "$DIR/$policy_name" ]] || install -m 0644 /dev/null "$DIR/$policy_name"
 done
 
@@ -83,14 +139,103 @@ if [[ "$action" == list ]]; then
     exit 0
 fi
 
+# SOAX по своим правилам отказывает части назначений (финансы, государственные
+# зоны и другие категории). Домен, которому он отказывает, в proxy-domain не
+# добавляется: через прокси сайт не откроется. Проверка - до замка списков: она
+# идёт несколько секунд, все домены одной проверкой; ход «проверено N из M»
+# программа проверки пишет в терминал сама. Ctrl+C во время проверки
+# останавливает команду, списки не меняются. Отложенное добавление (--defer)
+# не проверяется: его делает proxy-trackers, который проверил домены сам.
+declare -A refused_reason=() refused_skip=()
+refused_skipped=0
+if [[ "$command_name" == proxy-domain && "$action" == add && "$defer" == false && "$no_check" == false &&
+      "$PROXY_ENABLED" == true && -n "$REFUSALS" && -x "$REFUSALS" ]]; then
+    probe_list=()
+    probe_count=0
+    declare -A probe_site=() probe_state=() probe_note=()
+    for domain in "${domains[@]}"; do
+        if ! grep -Fxq -- "$domain" "$file"; then
+            probe_list+=("$domain")
+            probe_count=$((probe_count + 1))
+            probe_site[$domain]="$domain"
+            probe_site[www.$domain]="${probe_site[www.$domain]:-$domain}"
+            probe_state[$domain]=unknown
+            probe_note[$domain]='SOAX не ответил на проверку'
+        fi
+    done
+    if (( probe_count > 0 )); then
+        trap 'echo "Прервано: $command_name не изменён." >&2; exit 130' INT
+        probe_rc=0
+        probe_output="$("$REFUSALS" probe --tsv --sites --progress "${probe_list[@]}")" || probe_rc=$?
+        if (( probe_rc >= 128 )); then
+            echo "Прервано: $command_name не изменён." >&2
+            exit 130
+        fi
+        (( probe_rc == 0 )) || probe_output=''
+        while IFS=$'\t' read -r probe_host probe_verdict probe_why_reason _proxy _direct probe_why; do
+            [[ -n "$probe_host" ]] || continue
+            site="${probe_site[$probe_host]:-}"
+            [[ -n "$site" ]] || continue
+            case "$probe_verdict" in
+                refused)
+                    if [[ "${probe_state[$site]}" != refused ]]; then
+                        probe_state[$site]=refused
+                        refused_reason[$site]="$probe_why_reason"
+                        probe_note[$site]="$probe_why"
+                    fi
+                    ;;
+                ok|down|no-address|skipped) [[ "${probe_state[$site]}" == refused ]] || probe_state[$site]=checked ;;
+                unknown)
+                    if [[ "${probe_state[$site]}" == unknown ]]; then
+                        case "$probe_why_reason" in
+                            no-answer) probe_note[$site]='SOAX не ответил на проверку' ;;
+                            stopped) probe_note[$site]="проверка остановлена: $probe_why" ;;
+                            *) probe_note[$site]="$probe_why" ;;
+                        esac
+                    fi
+                    ;;
+            esac
+        done <<<"$probe_output"
+        for domain in "${probe_list[@]}"; do
+            if [[ "${probe_state[$domain]}" == refused ]]; then
+                if [[ "$force" == false ]]; then
+                    echo "SOAX отказывает $domain: ${probe_note[$domain]}. Через прокси сайт не откроется; без proxy-domain он идёт напрямую с ENTRY." >&2
+                    echo "Добавить всё равно: proxy-domain add $domain --force (сайт останется на прямом выходе, пока SOAX отказывает)" >&2
+                    refused_skip[$domain]=1
+                    refused_skipped=$((refused_skipped + 1))
+                    unset 'refused_reason[$domain]'
+                fi
+            else
+                unset 'refused_reason[$domain]'
+                if [[ "${probe_state[$domain]}" == unknown ]]; then
+                    echo "Проверить $domain через SOAX не удалось (${probe_note[$domain]}): домен добавляется без проверки. Если SOAX откажет, сайт сам пойдёт напрямую с ENTRY (ru-proxy refused)." >&2
+                fi
+            fi
+        done
+        trap - INT
+    fi
+fi
+# Домены, которые меняются: без тех, которым SOAX отказывает (без --force).
+targets=()
+for domain in "${domains[@]}"; do
+    [[ -n "${refused_skip[$domain]:-}" ]] || targets+=("$domain")
+done
+if (( refused_skipped > 0 )) && [[ -z "${targets[*]}" ]]; then
+    exit 1
+fi
+
 exec 9>/run/awg-domain-policy.lock
 flock 9
+# Изменение списков, dnsmasq, Unbound и пакета секретов не прерывается Ctrl+C:
+# откат по EXIT не должен запускаться от нажатия клавиши посреди применения.
+trap '' INT
 
 snapshot="$(mktemp -d /run/awg-domain-policy-state.XXXXXX)"
 tmp="$(mktemp /run/awg-domain-policy.XXXXXX)"
+names="$(mktemp /run/awg-domain-policy-names.XXXXXX)"
 output_existed=false
 completed=false
-for policy_name in "${policy_names[@]}"; do
+for policy_name in "${all_names[@]}"; do
     cp -a "$DIR/$policy_name" "$snapshot/$policy_name"
 done
 if [[ -e "$OUT" ]]; then
@@ -100,20 +245,54 @@ fi
 
 # Производные rule-set для клиентов VLESS (backend FRONT и запасной транспорт
 # REALITY) строятся из тех же списков, что и политика dnsmasq: ru-domain,
-# se-domain и proxy-domain. У клиентов AmneziaWG эти списки работают через
-# ipset; без rule-set клиенты VLESS о них не знали бы вовсе. sing-box сам
-# перечитывает локальные rule-set при изменении на диске, перезапуск не нужен.
+# se-domain, entry-domain и proxy-domain, а для разрешения имён ещё warp-bypass.
+# У клиентов AmneziaWG эти списки работают через ipset; без rule-set клиенты
+# VLESS о них не знали бы вовсе. sing-box сам перечитывает локальные rule-set
+# при изменении на диске, перезапуск не нужен.
 {% if reality_fallback_enabled | default(false) | bool %}
+# dnsmasq выбирает самое длинное совпадение имени: поддомен из другого списка
+# действует вместо правила домена (entry-domain yandex.ru и se-domain
+# music.yandex.ru - музыка идёт через EXIT). sing-box же проверяет правила по
+# порядку. Поэтому домену, внутри которого стоят имена других списков, rule-set
+# пишет отдельное правило «домен и не эти имена». Без вложенных имён файл тот
+# же, что и раньше: одно правило domain_suffix.
 write_reality_rule_set() {
     local source="$1" target="$2" temporary
+    shift 2
     temporary="$(mktemp /run/awg-domain-policy-reality.XXXXXX)"
-    # Через stdin одним вызовом jq, а не --argjson с большой переменной: иначе
-    # длинный список упирался в «Argument list too long».
-    if ! sed -E '/^[[:space:]]*(#|$)/d' "$source" |
-        jq -R -s '
-            (split("\n") | map(select(length > 0))) as $domains |
-            {"version": 1, "rules": (if ($domains | length) > 0 then [{"domain_suffix": $domains}] else [] end)}
-        ' >"$temporary"; then
+    # Списки передаются именами файлов: длинный список в аргументе упирался в
+    # «Argument list too long». Вывод - тот же формат, что давал jq.
+    if ! python3 -I - "$source" "$@" >"$temporary" <<'PYTHON'
+import json
+import sys
+
+
+def names(path):
+    with open(path, encoding="utf-8") as handle:
+        lines = [line.strip() for line in handle]
+    return [line for line in lines if line and not line.startswith("#")]
+
+
+domains = names(sys.argv[1])
+own = set(domains)
+nested = {}
+for name in sorted({item for path in sys.argv[2:] for item in names(path)}):
+    labels = name.split(".")
+    for index in range(1, len(labels)):
+        parent = ".".join(labels[index:])
+        if parent in own:
+            nested.setdefault(parent, set()).add(name)
+plain = [name for name in domains if name not in nested]
+rules = [{"domain_suffix": plain}] if plain else []
+for parent in domains:
+    if parent in nested:
+        rules.append({"type": "logical", "mode": "and", "rules": [
+            {"domain_suffix": [parent]},
+            {"domain_suffix": sorted(nested[parent]), "invert": True},
+        ]})
+print(json.dumps({"version": 1, "rules": rules}, ensure_ascii=False, indent=2))
+PYTHON
+    then
         rm -f "$temporary"
         return 1
     fi
@@ -124,9 +303,17 @@ write_reality_rule_set() {
 }
 
 sync_reality_rule_sets() {
-    write_reality_rule_set "$DIR/ru-domain" {{ reality_fallback_ru_rule_set_path | quote }}
-    write_reality_rule_set "$DIR/se-domain" {{ reality_fallback_se_rule_set_path | quote }}
-    write_reality_rule_set "$DIR/proxy-domain" {{ reality_fallback_proxy_rule_set_path | default((reality_fallback_rule_set_dir | default('/etc/sing-box/reality/rules')) ~ '/proxy-domains.json') | quote }}
+    write_reality_rule_set "$DIR/ru-domain" {{ reality_fallback_ru_rule_set_path | quote }} \
+        "$DIR/se-domain" "$DIR/entry-domain" "$DIR/proxy-domain"
+    write_reality_rule_set "$DIR/se-domain" {{ reality_fallback_se_rule_set_path | quote }} \
+        "$DIR/ru-domain" "$DIR/entry-domain" "$DIR/proxy-domain"
+    write_reality_rule_set "$DIR/proxy-domain" {{ reality_fallback_proxy_rule_set_path | default((reality_fallback_rule_set_dir | default('/etc/sing-box/reality/rules')) ~ '/proxy-domains.json') | quote }} \
+        "$DIR/ru-domain" "$DIR/se-domain" "$DIR/entry-domain"
+    write_reality_rule_set "$DIR/entry-domain" {{ reality_fallback_entry_rule_set_path | default((reality_fallback_rule_set_dir | default('/etc/sing-box/reality/rules')) ~ '/entry-domains.json') | quote }} \
+        "$DIR/ru-domain" "$DIR/se-domain" "$DIR/proxy-domain"
+    # warp-bypass клиентам VLESS нужен только при разрешении имени: имя разрешает
+    # dnsmasq ENTRY и кладёт адрес в набор warp_bypass.
+    write_reality_rule_set "$DIR/warp-bypass" {{ reality_fallback_warp_bypass_rule_set_path | default((reality_fallback_rule_set_dir | default('/etc/sing-box/reality/rules')) ~ '/warp-bypass.json') | quote }}
 }
 {% else %}
 sync_reality_rule_sets() { :; }
@@ -134,7 +321,7 @@ sync_reality_rule_sets() { :; }
 
 restore_state() {
     local policy_name
-    for policy_name in "${policy_names[@]}"; do
+    for policy_name in "${all_names[@]}"; do
         install -m 0644 "$snapshot/$policy_name" "$DIR/$policy_name"
     done
     if [[ "$output_existed" == true ]]; then
@@ -159,7 +346,7 @@ cleanup() {
         restore_state
         echo 'Изменение доменной политики отменено; предыдущая конфигурация восстановлена.' >&2
     fi
-    rm -f "$tmp"
+    rm -f "$tmp" "$names"
     rm -rf "$snapshot"
     return "$rc"
 }
@@ -168,45 +355,64 @@ trap cleanup EXIT
 # Что было до изменения: от этого зависит итоговое сообщение. Раньше команда
 # сообщала "удалён" и "добавлен" всегда, даже если домена в списке не было или он
 # уже там стоял, а del убирал домен и из чужих списков.
-was_listed=false
-other_list=''
+declare -A was_listed=() other_list=()
 was_empty=false
 if [[ "$action" =~ ^(add|del)$ ]]; then
-    if grep -Fxq -- "$domain" "$file"; then
-        was_listed=true
-    fi
-    for policy_name in "${policy_names[@]}"; do
-        if [[ "$policy_name" != "$command_name" ]] && grep -Fxq -- "$domain" "$DIR/$policy_name"; then
-            other_list="$policy_name"
-            break
+    for domain in "${targets[@]}"; do
+        if grep -Fxq -- "$domain" "$file"; then
+            was_listed[$domain]=true
         fi
+        # warp-bypass не исключает списки политики, и они не исключают его.
+        [[ "$command_name" != warp-bypass ]] || continue
+        for policy_name in "${policy_names[@]}"; do
+            if [[ "$policy_name" != "$command_name" ]] && grep -Fxq -- "$domain" "$DIR/$policy_name"; then
+                other_list[$domain]="$policy_name"
+                break
+            fi
+        done
     done
+    printf '%s\n' "${targets[@]}" >"$names"
 elif [[ "$action" == clear ]]; then
     if ! grep -Eq '^[[:space:]]*[^#[:space:]]' "$file"; then
         was_empty=true
     fi
 fi
 
+remove_names() {
+    # Убрать из списка $1 домены команды (строки целиком); права и файл те же.
+    local kept
+    kept="$(mktemp /run/awg-domain-policy-edit.XXXXXX)"
+    grep -Fxv -f "$names" -- "$1" >"$kept" || true
+    cat "$kept" >"$1"
+    rm -f "$kept"
+}
+
 if [[ "$action" == clear ]]; then
     : >"$file"
 elif [[ "$action" == add ]]; then
-    # Домен может стоять только в одном списке: из остальных он убирается.
-    for policy_name in "${policy_names[@]}"; do
-        sed -i "/^${domain//./\.}$/d" "$DIR/$policy_name"
-    done
-    printf '%s\n' "$domain" >>"$file"
+    # Домен может стоять только в одном из четырёх списков политики: из остальных
+    # он убирается. warp-bypass - пометка поверх политики: его add не трогает
+    # списки политики, а add в список политики не трогает warp-bypass.
+    if [[ "$command_name" == warp-bypass ]]; then
+        remove_names "$file"
+    else
+        for policy_name in "${policy_names[@]}"; do
+            remove_names "$DIR/$policy_name"
+        done
+    fi
+    cat "$names" >>"$file"
 elif [[ "$action" == del ]]; then
     # Только свой список: команда proxy-domain del не должна менять ru-domain.
-    sed -i "/^${domain//./\.}$/d" "$file"
+    remove_names "$file"
 fi
 
-for policy_name in "${policy_names[@]}"; do
+for policy_name in "${all_names[@]}"; do
     sort -u -o "$DIR/$policy_name" "$DIR/$policy_name"
 done
 
 {% if runtime_secrets_enabled | default(false) | bool %}
 lists_changed=false
-for policy_name in "${policy_names[@]}"; do
+for policy_name in "${all_names[@]}"; do
     cmp --silent "$snapshot/$policy_name" "$DIR/$policy_name" || lists_changed=true
 done
 
@@ -227,14 +433,52 @@ if systemctl is-active --quiet {{ sing_box_service_name | quote }} &&
     proxy_dns=true
 fi
 
-# Циклы ниже читают списки в переменную domain. Домен из команды сохраняется:
-# иначе итоговое сообщение выводилось без его имени.
-requested_domain="${domain:-}"
+# warp-bypass: адреса имени попадают ещё и в набор warp_bypass. dnsmasq берёт
+# для запроса одну строку ipset= - самое длинное совпадение имени, и строки
+# одного имени не складываются. Поэтому набор дописывается в строку имени
+# списка политики (ipset=/x.com/force_exit,warp_bypass), если пометка стоит на
+# самом имени или на домене выше. Имя только из warp-bypass получает свою строку
+# с набором ближайшего домена политики выше: иначе news.example.ru в warp-bypass
+# при ru-domain example.ru потерял бы force_ru и ушёл через EXIT. Строк server=
+# у таких имён нет: свой поиск самого длинного совпадения у server= отдельный,
+# и действует строка домена выше. Пустой warp-bypass - файл тот же, что раньше.
+declare -A warp_listed=() policy_set_of=()
+warp_count=0
+while read -r domain; do
+    if [[ -n "$domain" ]]; then
+        warp_listed[$domain]=1
+        warp_count=$((warp_count + 1))
+    fi
+done <"$DIR/warp-bypass"
+warp_tail=''
+warp_suffix() {
+    # warp_tail - ",warp_bypass", если имя $1 или домен выше стоит в warp-bypass.
+    local name="$1"
+    warp_tail=''
+    (( warp_count > 0 )) || return 0
+    while :; do
+        if [[ -n "${warp_listed[$name]:-}" ]]; then
+            warp_tail=',warp_bypass'
+            return 0
+        fi
+        [[ "$name" == *.* ]] || return 0
+        name="${name#*.}"
+    done
+}
+if (( warp_count > 0 )); then
+    for index in "${!policy_names[@]}"; do
+        while read -r domain; do
+            if [[ -n "$domain" ]]; then policy_set_of[$domain]="${policy_sets[$index]}"; fi
+        done <"$DIR/${policy_names[$index]}"
+    done
+fi
+
 {
     echo '# Сформировано локальными командами управления доменами AWG.'
     while read -r domain; do
         [[ -z "$domain" ]] || {
-            echo "ipset=/$domain/force_ru"
+            warp_suffix "$domain"
+            echo "ipset=/$domain/force_ru$warp_tail"
             if [[ "$proxy_dns" == false || "$PROXY_SCOPE" == selected ]]; then
                 # SOAX выключен полностью - RU-DoH порт всё равно не работает,
                 # единственный рабочий резолвер сейчас дефолтная ветка. В области
@@ -255,12 +499,16 @@ requested_domain="${domain:-}"
     done <"$DIR/ru-domain"
     while read -r domain; do
         [[ -z "$domain" ]] || {
-            echo "ipset=/$domain/force_exit"
+            warp_suffix "$domain"
+            echo "ipset=/$domain/force_exit$warp_tail"
             echo "server=/$domain/127.0.0.1#{{ entry_dns_default_port }}"
         }
     done <"$DIR/se-domain"
     while read -r domain; do
-        [[ -z "$domain" ]] || echo "ipset=/$domain/force_entry_bank"
+        [[ -z "$domain" ]] || {
+            warp_suffix "$domain"
+            echo "ipset=/$domain/force_entry_bank$warp_tail"
+        }
     done <"$DIR/entry-domain"
     # proxy-domain: адреса попадают в ipset force_proxy, который маршрутизация
     # отправляет в RU-прокси. В области all имя разрешает российский DoH через тот
@@ -270,7 +518,8 @@ requested_domain="${domain:-}"
     # его даёт тот же Yandex DNS.
     while read -r domain; do
         [[ -z "$domain" ]] || {
-            echo "ipset=/$domain/force_proxy"
+            warp_suffix "$domain"
+            echo "ipset=/$domain/force_proxy$warp_tail"
             if [[ "$proxy_dns" == true && "$PROXY_SCOPE" == all ]]; then
                 echo "server=/$domain/127.0.0.1#{{ entry_dns_ru_port }}"
             else
@@ -278,8 +527,53 @@ requested_domain="${domain:-}"
             fi
         }
     done <"$DIR/proxy-domain"
+    while read -r domain; do
+        [[ -n "$domain" && -z "${policy_set_of[$domain]:-}" ]] || continue
+        parent_set=''
+        name="$domain"
+        while [[ "$name" == *.* ]]; do
+            name="${name#*.}"
+            if [[ -n "${policy_set_of[$name]:-}" ]]; then
+                parent_set="${policy_set_of[$name]},"
+                break
+            fi
+        done
+        echo "ipset=/$domain/${parent_set}warp_bypass"
+    done <"$DIR/warp-bypass"
 } >"$tmp"
-domain="$requested_domain"
+
+# Очищенный набор заново наполняют только запросы клиентов, а устройство хранит
+# прежний ответ до часа: всё это время остальные имена списка шли бы мимо правила
+# (сайт из proxy-domain - с адреса ENTRY, а не прокси). Поэтому после очистки
+# оставшиеся в наборе имена сразу спрашиваются у dnsmasq - само имя и www. -
+# и их адреса возвращаются в набор. Поддомены, которых здесь не угадать,
+# вернутся с первым запросом клиента. Сбой или нехватка времени не ошибка:
+# наполнение - ускорение, а не условие работы списка.
+readonly REFILL_DNS={{ (entry_client_listen_address | default('')) | quote }}
+flushed_sets=()
+flushed_any=false
+refill_flushed_sets() {
+    [[ -n "$REFILL_DNS" && "$flushed_any" == true ]] || return 0
+    command -v dig >/dev/null 2>&1 || return 0
+    local wanted names
+    wanted=",$(IFS=,; printf '%s' "${flushed_sets[*]}"),"
+    # awk сам ограничивает число имён: head в конвейере оборвал бы его по SIGPIPE.
+    names="$(awk -F/ -v wanted="$wanted" '
+        $1 == "ipset=" {
+            count = split($3, sets, ",")
+            for (i = 1; i <= count; i++)
+                if (index(wanted, "," sets[i] ",") > 0) {
+                    if (++seen > 200) exit
+                    print $2
+                    print "www." $2
+                    break
+                }
+        }' "$OUT")" || return 0
+    [[ -n "$names" ]] || return 0
+    sleep 1
+    timeout 30 xargs -r -P 8 -I '{}' dig +short +time=2 +tries=1 "@$REFILL_DNS" '{}' A \
+        <<<"$names" >/dev/null 2>&1 || true
+}
 
 changed=false
 if [[ ! -f "$OUT" ]] || ! cmp --silent "$tmp" "$OUT"; then
@@ -288,17 +582,38 @@ if [[ ! -f "$OUT" ]] || ! cmp --silent "$tmp" "$OUT"; then
     # лишь DNS-запросы клиентов, а устройство хранит ответ до часа: после очистки
     # оно всё это время ходило бы мимо правила. Сравниваются строки ipset прежней и
     # новой политики, поэтому учитываются и изменения, отложенные через --defer.
-    stale_sets="$(
-        LC_ALL=C comm -23 \
-            <(grep '^ipset=' "$OUT" 2>/dev/null | LC_ALL=C sort -u) \
-            <(grep '^ipset=' "$tmp" | LC_ALL=C sort -u) |
-            sed 's|.*/||' | LC_ALL=C sort -u
-    )"
+    # Сравнение идёт парами «имя - набор» с учётом самого длинного совпадения в
+    # новой политике: набор очищается, только если имя действительно перестало
+    # в него попадать. Дописанный к строке ,warp_bypass ничего не очищает, а
+    # снятое вложенное имя, домен которого выше в том же наборе, - тоже.
+    stale_sets=''
+    if [[ -f "$OUT" ]]; then
+        stale_sets="$(
+            awk -F/ '
+                FNR == NR { if ($1 == "ipset=") wanted[$2] = "," $3 ","; next }
+                $1 == "ipset=" {
+                    name = $2
+                    effective = ""
+                    while (1) {
+                        if (name in wanted) { effective = wanted[name]; break }
+                        dot = index(name, ".")
+                        if (dot == 0) break
+                        name = substr(name, dot + 1)
+                    }
+                    count = split($3, sets, ",")
+                    for (i = 1; i <= count; i++)
+                        if (index(effective, "," sets[i] ",") == 0) print sets[i]
+                }
+            ' "$tmp" "$OUT" | LC_ALL=C sort -u
+        )"
+    fi
     install -m 0644 "$tmp" "$OUT"
     dnsmasq --test
-    for policy_set in "${policy_sets[@]}"; do
+    for policy_set in "${flush_sets[@]}"; do
         if grep -Fxq -- "$policy_set" <<<"$stale_sets"; then
             ipset flush "$policy_set" 2>/dev/null || true
+            flushed_sets+=("$policy_set")
+            flushed_any=true
         fi
     done
     systemctl reset-failed dnsmasq.service 2>/dev/null || true
@@ -313,6 +628,7 @@ sync_reality_rule_sets
 if [[ -x /usr/local/sbin/awg-ru-dns-sync ]]; then
     /usr/local/sbin/awg-ru-dns-sync
 fi
+refill_flushed_sets
 completed=true
 
 if [[ "$action" == sync ]]; then
@@ -323,22 +639,100 @@ elif [[ "$action" == clear ]]; then
     else
         echo "Список $command_name очищен."
     fi
-elif [[ "$action" == add ]]; then
-    if [[ "$was_listed" == true ]]; then
-        echo "$domain уже есть в $command_name."
-    elif [[ -n "$other_list" ]]; then
-        echo "$domain перенесён из $other_list в $command_name."
-    else
-        echo "$domain добавлен в $command_name."
+elif [[ "$action" =~ ^(add|del)$ ]]; then
+    added=0
+    moved=0
+    present=0
+    removed=0
+    absent=0
+    new_proxy=false
+    for domain in "${domains[@]}"; do
+        if [[ -n "${refused_skip[$domain]:-}" ]]; then
+            continue
+        fi
+        if [[ "$action" == add ]]; then
+            if [[ -n "${was_listed[$domain]:-}" ]]; then
+                echo "$domain уже есть в $command_name."
+                present=$((present + 1))
+            elif [[ -n "${other_list[$domain]:-}" ]]; then
+                echo "$domain перенесён из ${other_list[$domain]} в $command_name."
+                moved=$((moved + 1))
+            else
+                echo "$domain добавлен в $command_name."
+                added=$((added + 1))
+            fi
+            if [[ -z "${was_listed[$domain]:-}" && -z "${refused_reason[$domain]:-}" ]]; then
+                new_proxy=true
+            fi
+        elif [[ -n "${was_listed[$domain]:-}" ]]; then
+            echo "$domain удалён из $command_name."
+            removed=$((removed + 1))
+        elif [[ -n "${other_list[$domain]:-}" ]]; then
+            echo "$domain не найден в $command_name: он в списке ${other_list[$domain]}. Удалить оттуда: ${other_list[$domain]} del $domain"
+            absent=$((absent + 1))
+        else
+            echo "$domain не найден в $command_name."
+            absent=$((absent + 1))
+        fi
+    done
+    if (( domain_count > 1 )); then
+        if [[ "$action" == add ]]; then
+            echo "Итог: добавлено $added, перенесено $moved, уже были $present, пропущено (SOAX отказывает) $refused_skipped."
+        else
+            echo "Итог: удалено $removed, не найдено $absent."
+        fi
     fi
-elif [[ "$was_listed" == true ]]; then
-    echo "$domain удалён из $command_name."
-elif [[ -n "$other_list" ]]; then
-    echo "$domain не найден в $command_name: он в списке $other_list. Удалить оттуда: $other_list del $domain"
-else
-    echo "$domain не найден в $command_name."
 fi
-if [[ "$command_name" == proxy-domain && "$action" == add && "$was_listed" == false ]]; then
+# --force: домен в proxy-domain, но SOAX ему отказывает. Служба обхода отказов
+# ведёт его напрямую с ENTRY с первого соединения. learn проверяет сайт и сам
+# SOAX ещё раз и пишет только подтверждённый отказ; его вывод говорит, что вышло.
+# Списки уже применены: Ctrl+C здесь прерывает только эти проверки, запечатывание
+# списков ниже всё равно выполняется.
+learn_interrupted=false
+trap 'learn_interrupted=true' INT
+for domain in "${domains[@]}"; do
+    [[ -n "${refused_reason[$domain]:-}" && "$learn_interrupted" == false ]] || continue
+    learn_rc=0
+    learn_output="$("$REFUSALS" learn "$domain" --source proxy-domain --reason "${refused_reason[$domain]}" 2>&1)" || learn_rc=$?
+    if [[ "$learn_interrupted" == true ]] || (( learn_rc >= 128 )); then
+        learn_interrupted=true
+        continue
+    fi
+    echo "${learn_output:-$domain: программа обхода отказов не ответила, сайт не записан в автоматический список.}"
+    if (( learn_rc != 0 )); then
+        echo "Пока SOAX отказывает, через прокси $domain не откроется. Напрямую с ENTRY: proxy-domain del $domain"
+    fi
+done
+trap '' INT
+if [[ "$learn_interrupted" == true ]]; then
+    echo "Прервано: $command_name изменён; запись отказов SOAX прервана." >&2
+fi
+if [[ "$command_name" == warp-bypass && "$action" == add ]] && (( ${added:-0} > 0 )); then
+    # Через ENTRY (ru-domain, entry-domain, proxy-domain) сайт до EXIT не
+    # доходит: пометка на нём ничего не меняет. Ищется самое длинное совпадение
+    # имени, как у dnsmasq.
+    for domain in "${targets[@]}"; do
+        name="$domain"
+        while :; do
+            for policy_name in ru-domain entry-domain proxy-domain se-domain; do
+                if grep -Fxq -- "$name" "$DIR/$policy_name"; then
+                    if [[ "$policy_name" != se-domain ]]; then
+                        echo "$domain идёт через ENTRY (список $policy_name): обход WARP на нём не скажется."
+                    fi
+                    break 2
+                fi
+            done
+            [[ "$name" == *.* ]] || break
+            name="${name#*.}"
+        done
+    done
+    if [[ "$WARP_ENABLED" == false ]]; then
+        echo 'WARP не включён: список начнёт действовать после kalimera-deploy --resume --enable-exit-warp.'
+    else
+        echo 'EXIT выпускает сайты из warp-bypass со своего адреса, мимо WARP. Клиенты AmneziaWG - после нового DNS-запроса имени (на телефоне - авиарежим на несколько секунд), клиенты VLESS - сразу.'
+    fi
+fi
+if [[ "$command_name" == proxy-domain && "$action" == add && "${new_proxy:-false}" == true ]]; then
     if [[ "$PROXY_ENABLED" == false ]]; then
         echo 'RU-прокси не включён: список начнёт действовать после kalimera-deploy --resume --enable-ru-proxy.'
     else
@@ -352,3 +746,6 @@ if [[ "$lists_changed" == true || -e "$SEAL_PENDING" ]]; then
     persist_lists || exit 1
 fi
 {% endif %}
+[[ "$learn_interrupted" == false ]] || exit 130
+# Часть доменов не добавлена: SOAX им отказывает (сообщения выше).
+(( refused_skipped == 0 )) || exit 1

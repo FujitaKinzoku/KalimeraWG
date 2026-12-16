@@ -1,0 +1,806 @@
+#!/usr/bin/env bash
+# Домены трекеров, проверок адреса и проверок VPN в списке proxy-domain.
+#
+# Эти службы сравнивают адрес устройства с адресами провайдеров и видят адрес
+# ENTRY в дата-центре. Команда одной операцией направляет их через российский
+# прокси: они видят его адрес. Сам список лежит в репозитории
+# (roles/operations/files/proxy-trackers.txt) и обновляется вместе с выпуском;
+# из интернета команда ничего не загружает.
+set -Eeuo pipefail
+[[ $EUID -eq 0 ]] || { echo 'Запустите команду от root.' >&2; exit 1; }
+
+readonly DATA={{ awg_proxy_trackers_data_path | default('/etc/kalimera/proxy-trackers.txt') | quote }}
+readonly DIR={{ awg_domain_policy_dir | default('/etc/awg/domain-policy') | quote }}
+readonly PROXY_DOMAIN=/usr/local/sbin/proxy-domain
+readonly PROXY_DISABLED={{ entry_ru_proxy_disabled_flag | default('/run/awg-ru-proxy.disabled') | quote }}
+readonly PROXY_MANUAL_DISABLED={{ entry_ru_proxy_manual_disabled_flag | default('/var/lib/awg-routing/ru-proxy.manual-off') | quote }}
+readonly PROXY_ENABLED={{ 'true' if (entry_ru_proxy_enabled | default(false) | bool) else 'false' }}
+readonly PROXY_SCOPE={{ 'selected' if ((entry_ru_proxy_enabled | default(false) | bool) and (entry_ru_proxy_scope | default('all')) == 'selected') else 'all' }}
+readonly LOCK=/run/kalimera-proxy-trackers.lock
+# Проверка доменов через SOAX перед переносом (docs/proxy-refusals.md): программа
+# обхода отказов SOAX; пусто, если обход выключен.
+readonly REFUSALS={{ ((entry_proxy_refusals_script_path | default('/usr/local/sbin/kalimera-proxy-refusals')) if ((entry_ru_proxy_enabled | default(false) | bool) and (entry_proxy_refusal_fallback_enabled | default(true) | bool)) else '') | quote }}
+# Группы по умолчанию и группы, которые берутся только по флагу.
+readonly -a default_groups=(ip-check telemetry max apps)
+readonly -a optional_groups=(banks heavy)
+# Порядок важен: место домена ищется в этом порядке.
+readonly -a policy_names=(proxy-domain ru-domain entry-domain se-domain)
+readonly DOMAIN_RE='^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$'
+# Дальше Jinja ничего не подставляет: длина строки и массива в bash пишется
+# так же, как начало комментария Jinja.
+{% raw %}
+
+usage() {
+    echo 'Использование: proxy-trackers [list | check [--banks] [--heavy] | apply [--banks] [--heavy] [--dry-run] [--no-check] | remove [--banks] [--heavy] [--dry-run]]'
+}
+
+action="${1:-list}"
+want_banks=false
+want_heavy=false
+dry_run=false
+no_check=false
+case "$action" in
+    list)
+        [[ $# -le 1 ]] || { usage >&2; exit 2; } ;;
+    --help|-h)
+        [[ $# -eq 1 ]] || { usage >&2; exit 2; }
+        usage
+        exit 0
+        ;;
+    apply|remove|check)
+        shift
+        for argument in "$@"; do
+            case "$argument" in
+                --banks) [[ "$want_banks" == false ]] || { usage >&2; exit 2; }; want_banks=true ;;
+                --heavy) [[ "$want_heavy" == false ]] || { usage >&2; exit 2; }; want_heavy=true ;;
+                --dry-run)
+                    [[ "$dry_run" == false && "$action" != check ]] || { usage >&2; exit 2; }
+                    dry_run=true
+                    ;;
+                --no-check)
+                    [[ "$no_check" == false && "$action" == apply ]] || { usage >&2; exit 2; }
+                    no_check=true
+                    ;;
+                *) usage >&2; exit 2 ;;
+            esac
+        done
+        ;;
+    *) usage >&2; exit 2 ;;
+esac
+
+# Ctrl+C до записи списков останавливает команду сразу: проверка через SOAX
+# прерывается, списки не меняются. Запись (несколько секунд) не прерывается,
+# см. ниже.
+on_interrupt() {
+    trap - INT
+    echo 'Прервано: списки не изменены.' >&2
+    exit 130
+}
+trap on_interrupt INT
+
+# Список читается целиком до любых изменений. Ошибка в файле (неизвестная группа,
+# домен с недопустимыми знаками, повтор) останавливает команду: применять часть
+# испорченного списка нельзя.
+[[ -r "$DATA" ]] || {
+    echo "Файл списка не найден: $DATA. Он ставится при deploy: kalimera-deploy --resume" >&2
+    exit 1
+}
+domains=()
+groups=()
+declare -A seen=()
+section=''
+line_number=0
+while IFS= read -r line || [[ -n "$line" ]]; do
+    line_number=$((line_number + 1))
+    line="${line%%#*}"
+    line="${line//[[:space:]]/}"
+    [[ -n "$line" ]] || continue
+    if [[ "$line" =~ ^\[([a-z-]+)\]$ ]]; then
+        section="${BASH_REMATCH[1]}"
+        case " ${default_groups[*]} ${optional_groups[*]} " in
+            *" $section "*) ;;
+            *) echo "Ошибка в $DATA, строка $line_number: неизвестная группа [$section]." >&2; exit 1 ;;
+        esac
+        continue
+    fi
+    line="${line,,}"
+    if [[ -z "$section" || ! "$line" =~ $DOMAIN_RE || ${#line} -gt 253 ]]; then
+        echo "Ошибка в $DATA, строка $line_number: ожидался домен внутри группы." >&2
+        exit 1
+    fi
+    if [[ -n "${seen[$line]:-}" ]]; then
+        echo "Ошибка в $DATA, строка $line_number: $line уже есть в группе ${seen[$line]}." >&2
+        exit 1
+    fi
+    seen[$line]="$section"
+    domains+=("$line")
+    groups+=("$section")
+done <"$DATA"
+
+listed_in() {
+    # Список, в котором домен записан дословно; пусто, если ни в одном.
+    local domain="$1" name
+    for name in "${policy_names[@]}"; do
+        if [[ -f "$DIR/$name" ]] && grep -Fxq -- "$domain" "$DIR/$name"; then
+            printf '%s' "$name"
+            return 0
+        fi
+    done
+}
+
+covered_by() {
+    # Ближайший родительский домен из списков: правило списка действует и на
+    # поддомены. Печатает «список домен» или ничего.
+    local parent="${1#*.}" name
+    while [[ "$parent" == *.* ]]; do
+        name="$(listed_in "$parent")"
+        if [[ -n "$name" ]]; then
+            printf '%s %s' "$name" "$parent"
+            return 0
+        fi
+        parent="${parent#*.}"
+    done
+}
+
+selected_group() {
+    local group="$1"
+    case "$group" in
+        banks) [[ "$want_banks" == true ]] ;;
+        heavy) [[ "$want_heavy" == true ]] ;;
+        *) return 0 ;;
+    esac
+}
+
+specific_entries() {
+    # Более точные записи: поддомены доменов из $1 (через пробел) в списках,
+    # названных остальными аргументами. dnsmasq выбирает правило по самому
+    # длинному совпадению имени, поэтому запись api.ipify.org в ru-domain
+    # действует вместо ipify.org в proxy-domain. Записи, которые сами стоят в
+    # списке трекеров, здесь не печатаются: их обрабатывает собственная строка.
+    # Печатает «список<TAB>запись<TAB>домен»; домен - ближайший родитель из $1.
+    local parents="$1" name
+    shift
+    for name in "$@"; do
+        [[ -f "$DIR/$name" ]] || continue
+        awk -v list="$name" -v parents="$parents" -v known="${domains[*]}" '
+            BEGIN {
+                count = split(parents, items, " ")
+                for (i = 1; i <= count; i++) parent[items[i]] = 1
+                count = split(known, items, " ")
+                for (i = 1; i <= count; i++) listed[items[i]] = 1
+            }
+            {
+                entry = tolower($0)
+                sub(/#.*/, "", entry)
+                gsub(/[[:space:]]/, "", entry)
+                if (entry == "" || (entry in listed)) next
+                rest = entry
+                while ((dot = index(rest, ".")) > 0) {
+                    rest = substr(rest, dot + 1)
+                    if (rest in parent) {
+                        printf "%s\t%s\t%s\n", list, entry, rest
+                        next
+                    }
+                }
+            }
+        ' "$DIR/$name"
+    done
+}
+
+# --- Проверка через SOAX (docs/proxy-refusals.md) ---
+# SOAX по своим правилам отказывает части назначений (финансы, государственные
+# зоны и другие категории). Домен, которому он отказывает, переносить в
+# proxy-domain нельзя: через прокси сайт не откроется. Проверяются сам домен и
+# www., по имени и по адресу с TLS. Программа проверки сама не нагружает узел
+# клиентов: вопросы о правилах SOAX идут отдельным входом без сессии, общая
+# очередь пускает не больше двух проверок сразу (входом клиентов - одну, с
+# паузой), а пока сторож RU-прокси видит сбои, проверки ждут. Ход «проверено N
+# из M» она пишет в терминал сама; Ctrl+C прерывает проверку сразу.
+declare -A probe_verdict=() probe_reason=() probe_direct=() probe_why=()
+probe_failure=''
+probe_stop=''
+
+probe_available() {
+    [[ -n "$REFUSALS" && -x "$REFUSALS" ]]
+}
+
+probe_domains() {
+    # Проверить домены (сам домен и www. добавляет программа); результат - в
+    # массивах probe_*. Первый аргумент --skip-checked: домены из
+    # автоматического списка и проверенные за неделю не проверяются.
+    local -a flags=(--tsv --sites --progress)
+    local output host verdict reason _proxy direct why rc=0
+    if [[ "${1:-}" == --skip-checked ]]; then
+        flags+=(--skip-checked)
+        shift
+    fi
+    (( $# > 0 )) || return 0
+    output="$("$REFUSALS" probe "${flags[@]}" "$@")" || rc=$?
+    if (( rc >= 128 )); then
+        on_interrupt
+    fi
+    if (( rc != 0 )); then
+        if (( rc == 3 )); then
+            probe_failure='настройки входа sing-box в SOAX не читаются'
+        else
+            probe_failure='программа проверки завершилась с ошибкой'
+        fi
+        return 0
+    fi
+    while IFS=$'\t' read -r host verdict reason _proxy direct why; do
+        [[ -n "$host" ]] || continue
+        probe_verdict[$host]="$verdict"
+        probe_reason[$host]="$reason"
+        probe_direct[$host]="$direct"
+        probe_why[$host]="$why"
+        if [[ "$verdict" == unknown && "$reason" =~ ^(stopped|login)$ && -z "$probe_stop" ]]; then
+            probe_stop="$why"
+        fi
+    done <<<"$output"
+}
+
+site_verdict() {
+    # Итог по домену и его www.: отказ одного - отказ сайта. Печатает
+    # «вердикт<TAB>причина<TAB>напрямую<TAB>пояснение». У unknown причина -
+    # no-answer (SOAX не ответил), stopped, login или error (не проверено).
+    local domain="$1" host verdict
+    for verdict in refused ok down unknown no-address skipped; do
+        for host in "$domain" "www.$domain"; do
+            if [[ "${probe_verdict[$host]:-}" == "$verdict" ]]; then
+                printf '%s\t%s\t%s\t%s' "$verdict" "${probe_reason[$host]:--}" "${probe_direct[$host]:--}" "${probe_why[$host]:--}"
+                return 0
+            fi
+        done
+    done
+    printf 'unknown\t-\t-\t%s' "${probe_failure:-проверка не выполнена}"
+}
+
+# Счёт по сайтам для итоговой строки.
+ok_total=0
+refused_total=0
+policy_total=0
+silent_total=0
+noanswer_total=0
+unchecked_total=0
+down_total=0
+noaddr_total=0
+skipped_total=0
+
+count_verdict() {
+    # $1 - вердикт, $2 - причина.
+    case "$1" in
+        refused)
+            refused_total=$((refused_total + 1))
+            if [[ "$2" == silent ]]; then silent_total=$((silent_total + 1)); else policy_total=$((policy_total + 1)); fi
+            ;;
+        ok) ok_total=$((ok_total + 1)) ;;
+        down) down_total=$((down_total + 1)) ;;
+        no-address) noaddr_total=$((noaddr_total + 1)) ;;
+        skipped) skipped_total=$((skipped_total + 1)) ;;
+        *)
+            if [[ "$2" == no-answer ]]; then
+                noanswer_total=$((noanswer_total + 1))
+            else
+                unchecked_total=$((unchecked_total + 1))
+            fi
+            ;;
+    esac
+}
+
+summary_line() {
+    local line="Итог проверки: работает через SOAX $ok_total; SOAX отказывает $refused_total (правилами $policy_total, нет ответа $silent_total); SOAX не ответил $noanswer_total; не проверено $unchecked_total; сайт не отвечает $down_total; имя не разрешается $noaddr_total"
+    if (( skipped_total > 0 )); then
+        line+="; не проверялись снова (проверены за неделю или уже в автоматическом списке) $skipped_total"
+    fi
+    printf '%s.\n' "$line"
+}
+
+unchecked_reason() {
+    printf '%s' "${probe_failure:-${probe_stop:-проверка не выполнена}}"
+}
+
+refusal_text() {
+    # Почему домен не переносится: по причине отказа.
+    if [[ "$1" == silent ]]; then
+        printf '%s' 'через прокси соединение принимается, но сайт не отвечает; напрямую с ENTRY отвечает'
+    else
+        printf '%s' 'SOAX отказывает ему по своим правилам (SOCKS5 код 2 «запрещено правилами»); через прокси сайт не откроется, без proxy-domain он идёт напрямую с ENTRY'
+    fi
+}
+
+if [[ "$action" == list ]]; then
+    # Записи автоматического списка обхода отказов SOAX: домен, который в нём,
+    # идёт напрямую с ENTRY, даже если стоит в proxy-domain.
+    declare -A refused_suffix=() refused_exact=()
+    if probe_available; then
+        while IFS=$'\t' read -r refused_name refused_match _refused_port _refused_reason; do
+            [[ -n "$refused_name" ]] || continue
+            if [[ "$refused_match" == suffix ]]; then
+                refused_suffix[$refused_name]=1
+            else
+                refused_exact[$refused_name]=1
+            fi
+        done < <("$REFUSALS" entries 2>/dev/null || true)
+    fi
+    refused_by_soax() {
+        local name="$1"
+        [[ -n "${refused_exact[$name]:-}" ]] && return 0
+        while [[ "$name" == *.* ]]; do
+            [[ -n "${refused_suffix[$name]:-}" ]] && return 0
+            name="${name#*.}"
+        done
+        return 1
+    }
+    width=5
+    for domain in "${domains[@]}"; do
+        if (( ${#domain} > width )); then
+            width=${#domain}
+        fi
+    done
+    # Более точные записи показываются строкой под своим доменом.
+    declare -A specific_rows=()
+    specific_count=0
+    while IFS=$'\t' read -r name entry parent; do
+        [[ -n "$entry" ]] || continue
+        specific_rows[$parent]+="$entry"$'\t'"$name"$'\n'
+        specific_count=$((specific_count + 1))
+        if (( ${#entry} > width )); then
+            width=${#entry}
+        fi
+    done < <(specific_entries "${domains[*]}" ru-domain entry-domain se-domain)
+    proxied=0
+    elsewhere=0
+    absent=0
+    refused_count=0
+    # Заголовки выравниваются пробелами вручную: printf считает ширину в байтах,
+    # а у кириллицы их по два на букву. Длина слов: ДОМЕН - 5, ГРУППА - 6.
+    printf '%s%*s  %s%*s  %s\n' 'ДОМЕН' $((width - 5)) '' 'ГРУППА' 3 '' 'СЕЙЧАС'
+    printf "%s  %s  %s\n" "$(printf '%*s' "$width" '' | tr ' ' -)" '---------' '------------------------------'
+    for index in "${!domains[@]}"; do
+        domain="${domains[$index]}"
+        name="$(listed_in "$domain")"
+        if [[ -n "$name" ]]; then
+            place="$name"
+        else
+            parent="$(covered_by "$domain")"
+            if [[ -n "$parent" ]]; then
+                name="${parent%% *}"
+                place="${name} через ${parent#* }"
+            else
+                place='нет ни в одном списке'
+            fi
+        fi
+        case "$name" in
+            proxy-domain) proxied=$((proxied + 1)) ;;
+            '') absent=$((absent + 1)) ;;
+            *) elsewhere=$((elsewhere + 1)) ;;
+        esac
+        if refused_by_soax "$domain"; then
+            place+=' · SOAX отказывает: напрямую с ENTRY'
+            refused_count=$((refused_count + 1))
+        fi
+        printf "%-${width}s  %-9s  %s\n" "$domain" "${groups[$index]}" "$place"
+        while IFS=$'\t' read -r entry name; do
+            [[ -n "$entry" ]] || continue
+            printf "%-${width}s  %-9s  %s\n" "$entry" "${groups[$index]}" "$name, точнее чем $domain"
+        done <<<"${specific_rows[$domain]:-}"
+    done
+    echo
+    echo 'Группы banks и heavy применяются только с флагами --banks и --heavy.'
+    if (( specific_count > 0 )); then
+        echo "Более точных записей в других списках: $specific_count. Такая запись действует вместо правила своего домена;"
+        echo 'proxy-trackers apply переносит её в proxy-domain из ru-domain, из entry-domain - только с --banks, из se-domain - нет.'
+    fi
+    if [[ "$PROXY_ENABLED" == false ]]; then
+        echo 'RU-прокси не включён: kalimera-deploy --resume --enable-ru-proxy'
+    fi
+    if (( refused_count > 0 )); then
+        echo "SOAX отказывает доменам: $refused_count. Они идут напрямую с ENTRY по автоматическому списку (ru-proxy refused)."
+    fi
+    echo "Итог: доменов ${#domains[@]}; через прокси $proxied, в других списках $elsewhere, ни в одном списке $absent."
+    exit 0
+fi
+
+if [[ "$action" == check ]]; then
+    if [[ "$PROXY_ENABLED" == false ]]; then
+        echo 'RU-прокси не включён: проверять через него нечего. Включите прокси: kalimera-deploy --resume --enable-ru-proxy' >&2
+        exit 1
+    fi
+    if ! probe_available; then
+        echo 'Проверка через SOAX недоступна: обход отказов SOAX выключен или не установлен (kalimera-deploy --resume --enable-proxy-refusal-fallback).' >&2
+        exit 1
+    fi
+    selected_domains=()
+    selected_groups=()
+    for index in "${!domains[@]}"; do
+        if selected_group "${groups[$index]}"; then
+            selected_domains+=("${domains[$index]}")
+            selected_groups+=("${groups[$index]}")
+        fi
+    done
+    echo "Проверка через SOAX: доменов ${#selected_domains[@]}, сам домен и www.; списки не меняются."
+    probe_domains "${selected_domains[@]}"
+    width=5
+    for domain in "${selected_domains[@]}"; do
+        if (( ${#domain} > width )); then
+            width=${#domain}
+        fi
+    done
+    # Заголовки выравниваются вручную: printf считает ширину в байтах.
+    printf '%s%*s  %s%*s  %s%*s  %s\n' 'ДОМЕН' $((width - 5)) '' 'ГРУППА' 3 '' 'ЧЕРЕЗ SOAX' 14 '' 'НАПРЯМУЮ'
+    for index in "${!selected_domains[@]}"; do
+        domain="${selected_domains[$index]}"
+        IFS=$'\t' read -r verdict reason direct why <<<"$(site_verdict "$domain")"
+        count_verdict "$verdict" "$reason"
+        case "$verdict" in
+            refused)
+                if [[ "$reason" == silent ]]; then shown='нет ответа через прокси'; else shown='SOAX запрещает правилами'; fi
+                ;;
+            ok) shown='работает' ;;
+            down) shown='сайт не отвечает' ;;
+            no-address) shown='имя не разрешается' ;;
+            skipped) shown='проверен недавно' ;;
+            *)
+                if [[ "$reason" == no-answer ]]; then shown='SOAX не ответил'; else shown='не проверено'; fi
+                ;;
+        esac
+        case "$direct" in
+            ok) direct_shown='отвечает' ;;
+            silent) direct_shown='нет ответа' ;;
+            closed) direct_shown='обрыв' ;;
+            *) direct_shown='-' ;;
+        esac
+        printf "%-${width}s  %-9s  %s%*s  %s\n" "$domain" "${selected_groups[$index]}" "$shown" $((24 - ${#shown})) '' "$direct_shown"
+    done
+    echo
+    summary_line
+    if (( refused_total > 0 )); then
+        echo "SOAX отказывает доменам: $refused_total. proxy-trackers apply их не переносит; если такой домен уже идёт через прокси, служба обхода отказов ведёт его напрямую с ENTRY (ru-proxy refused)."
+    fi
+    if (( noanswer_total > 0 )); then
+        echo "SOAX не ответил на проверку доменов: $noanswer_total (после повтора). Повторите позже: proxy-trackers check"
+    fi
+    if (( unchecked_total > 0 )); then
+        echo "Не проверено: $unchecked_total ($(unchecked_reason)). Повторите позже: proxy-trackers check"
+    fi
+    # Общие адреса с объёмными службами: клиенты AmneziaWG идут через прокси по
+    # адресу, и вместе с доменом через платный прокси пошёл бы их трафик.
+    overlap_found=false
+    while IFS=$'\t' read -r name reference address; do
+        [[ -n "$name" ]] || continue
+        if [[ "$overlap_found" == false ]]; then
+            echo 'Внимание: общие адреса с объёмными службами (резолвер ENTRY). У клиентов AmneziaWG через прокси пойдёт и их трафик:'
+            overlap_found=true
+        fi
+        echo "  $name: адрес $address общий с $reference"
+    done < <("$REFUSALS" overlap "${selected_domains[@]}" 2>/dev/null || true)
+    if [[ "$overlap_found" == false ]]; then
+        echo 'Общих адресов с объёмными службами (yastatic.net, strm.yandex.ru, vkvideo.ru, userapi.com, okcdn.ru, mycdn.me, rutube.ru) нет.'
+    fi
+    exit 0
+fi
+
+if [[ "$action" == apply && "$PROXY_ENABLED" == false ]]; then
+    echo 'RU-прокси не включён: направлять домены некуда, список не изменён.' >&2
+    echo 'Включите прокси: kalimera-deploy --resume --enable-ru-proxy' >&2
+    exit 1
+fi
+[[ -x "$PROXY_DOMAIN" ]] || { echo "Команда proxy-domain не найдена: $PROXY_DOMAIN" >&2; exit 1; }
+
+exec 8>"$LOCK"
+flock -n 8 || { echo 'Команда proxy-trackers уже выполняется.' >&2; exit 1; }
+
+# План строится по состоянию списков до изменений целиком, затем выполняется.
+# Так пробный запуск (--dry-run) показывает ровно то, что сделает настоящий.
+changes=()
+change_notes=()
+already=()
+skipped=()
+for index in "${!domains[@]}"; do
+    domain="${domains[$index]}"
+    group="${groups[$index]}"
+    selected_group "$group" || continue
+    name="$(listed_in "$domain")"
+    if [[ "$action" == remove ]]; then
+        if [[ "$name" == proxy-domain ]]; then
+            changes+=("$domain")
+            change_notes+=("убран из proxy-domain")
+        else
+            already+=("$domain")
+        fi
+        continue
+    fi
+    parent=''
+    if [[ -z "$name" ]]; then
+        parent="$(covered_by "$domain")"
+    fi
+    # Правило, которое действует на домен сейчас: его собственное или родителя.
+    effective="${name:-${parent%% *}}"
+    case "$effective" in
+        proxy-domain)
+            if [[ -n "$name" ]]; then
+                already+=("$domain")
+            else
+                changes+=("$domain")
+                change_notes+=("добавлен (уже шёл через прокси по правилу для ${parent#* })")
+            fi
+            ;;
+        ru-domain)
+            changes+=("$domain")
+            if [[ -n "$name" ]]; then
+                change_notes+=("перенесён из ru-domain")
+            else
+                change_notes+=("добавлен (действовало правило ru-domain для ${parent#* })")
+            fi
+            ;;
+        entry-domain)
+            # Прямой выход с ENTRY задан явно, обычно для банков. Переносится он
+            # только с --banks: владелец сам выбирает, кто видит адрес прокси.
+            if [[ "$want_banks" == true ]]; then
+                changes+=("$domain")
+                if [[ -n "$name" ]]; then
+                    change_notes+=("перенесён из entry-domain")
+                else
+                    change_notes+=("добавлен (действовало правило entry-domain для ${parent#* })")
+                fi
+            elif [[ -n "$name" ]]; then
+                skipped+=("$domain: в entry-domain, прямой выход с ENTRY. Перенести: proxy-domain add $domain или proxy-trackers apply --banks")
+            else
+                skipped+=("$domain: ${parent#* } в entry-domain, прямой выход с ENTRY. Перенести: proxy-domain add $domain или proxy-trackers apply --banks")
+            fi
+            ;;
+        se-domain)
+            if [[ -n "$name" ]]; then
+                skipped+=("$domain: в se-domain, всегда через EXIT. Если нужен прокси: proxy-domain add $domain")
+            else
+                skipped+=("$domain: ${parent#* } в se-domain, всегда через EXIT. Если нужен прокси: proxy-domain add $domain")
+            fi
+            ;;
+        *)
+            changes+=("$domain")
+            change_notes+=("добавлен")
+            ;;
+    esac
+done
+
+# Более точные записи доменов из выбранных групп: те же правила, что для самого
+# домена. Иначе домен стоял бы в proxy-domain, а его поддомен в ru-domain по-
+# прежнему выходил бы напрямую с ENTRY: две проверки адреса показали бы разные
+# адреса.
+if [[ "$action" == apply ]]; then
+    selected_domains=()
+    for index in "${!domains[@]}"; do
+        if selected_group "${groups[$index]}"; then
+            selected_domains+=("${domains[$index]}")
+        fi
+    done
+    while IFS=$'\t' read -r name entry parent; do
+        [[ -n "$entry" ]] || continue
+        case "$name" in
+            ru-domain)
+                changes+=("$entry")
+                change_notes+=("перенесён из ru-domain (более точная запись для $parent)")
+                ;;
+            entry-domain)
+                if [[ "$want_banks" == true ]]; then
+                    changes+=("$entry")
+                    change_notes+=("перенесён из entry-domain (более точная запись для $parent)")
+                else
+                    skipped+=("$entry: более точная запись для $parent в entry-domain, прямой выход с ENTRY. Перенести: proxy-domain add $entry или proxy-trackers apply --banks")
+                fi
+                ;;
+            se-domain)
+                skipped+=("$entry: более точная запись для $parent в se-domain, всегда через EXIT; она действует вместо правила для $parent. Если нужен прокси: proxy-domain add $entry")
+                ;;
+        esac
+    done < <(specific_entries "${selected_domains[*]}" ru-domain entry-domain se-domain)
+fi
+
+# Проверка через SOAX: домен, которому SOAX отказывает, не переносится. Уже
+# стоящий в proxy-domain (или идущий через прокси по правилу родителя) домен
+# служба обхода отказов ведёт напрямую с ENTRY: здесь он только записывается в
+# её список. Без ответа проверки домен переносится как раньше: если SOAX
+# откажет позже, сайт сам пойдёт напрямую.
+refused_notes=()
+learn_names=()
+learn_reasons=()
+learn_listed=()
+unchecked=0
+noanswer=0
+probed=false
+if [[ "$action" == apply && "$no_check" == false ]] && probe_available; then
+    probe_total=$(( ${#changes[@]} + ${#already[@]} ))
+    if (( probe_total > 0 )); then
+        # Уже стоящие в proxy-domain домены, которые служба или прежняя команда
+        # проверила за неделю (или которые уже в автоматическом списке), не
+        # проверяются снова: повторный apply почти ничего не проверяет.
+        echo "Проверка через SOAX: доменов $probe_total, сам домен и www."
+        probe_domains "${changes[@]}"
+        probe_domains --skip-checked "${already[@]}"
+        probed=true
+    fi
+    kept_changes=()
+    kept_notes=()
+    for index in "${!changes[@]}"; do
+        domain="${changes[$index]}"
+        IFS=$'\t' read -r verdict reason _direct _why <<<"$(site_verdict "$domain")"
+        count_verdict "$verdict" "$reason"
+        if [[ "$verdict" == refused ]]; then
+            skipped+=("$domain: $(refusal_text "$reason"). Проверить снова: proxy-trackers check")
+            if [[ "${change_notes[$index]}" == *'уже шёл через прокси'* ]]; then
+                learn_names+=("$domain")
+                learn_reasons+=("$reason")
+                learn_listed+=(false)
+            fi
+            continue
+        fi
+        if [[ "$verdict" == unknown && "$reason" == no-answer ]]; then
+            noanswer=$((noanswer + 1))
+        elif [[ "$verdict" == unknown ]]; then
+            unchecked=$((unchecked + 1))
+        fi
+        kept_changes+=("$domain")
+        kept_notes+=("${change_notes[$index]}")
+    done
+    changes=("${kept_changes[@]}")
+    change_notes=("${kept_notes[@]}")
+    for domain in "${already[@]}"; do
+        IFS=$'\t' read -r verdict reason _direct _why <<<"$(site_verdict "$domain")"
+        count_verdict "$verdict" "$reason"
+        if [[ "$verdict" == skipped && "$reason" == listed ]]; then
+            refused_notes+=("$domain: уже в proxy-domain, SOAX отказывает: уже идёт напрямую (ru-proxy refused)")
+        fi
+        if [[ "$verdict" == refused ]]; then
+            if [[ "$dry_run" == true ]]; then
+                refused_notes+=("$domain: уже в proxy-domain, но SOAX отказывает: apply проверит его ещё раз и запишет в автоматический список обхода (ru-proxy refused)")
+            else
+                refused_notes+=("$domain: уже в proxy-domain, но SOAX отказывает")
+            fi
+            learn_names+=("$domain")
+            learn_reasons+=("$reason")
+            learn_listed+=(true)
+        fi
+    done
+fi
+
+if [[ "$probed" == true ]]; then
+    summary_line
+fi
+if [[ "$dry_run" == true ]]; then
+    echo 'Пробный запуск: списки не изменены.'
+fi
+failed=''
+done_count=0
+# Запись списков не прерывается: она идёт секунды, а прерванная на середине
+# оставила бы часть доменов перенесённой без применения. SIG_IGN наследуют и
+# команды proxy-domain.
+if [[ "$dry_run" == false ]] && (( ${#changes[@]} > 0 )); then
+    trap '' INT
+    if [[ -t 0 ]]; then
+        echo 'Изменения применяются, прервать нельзя: несколько секунд.'
+    fi
+fi
+for index in "${!changes[@]}"; do
+    domain="${changes[$index]}"
+    if [[ "$dry_run" == false ]]; then
+        if [[ "$action" == apply ]]; then
+            verb=add
+        else
+            verb=del
+        fi
+        # Каждое изменение откладывается, политика применяется один раз в конце:
+        # иначе dnsmasq перезапускался бы на каждом домене.
+        if ! "$PROXY_DOMAIN" "$verb" "$domain" --defer >/dev/null; then
+            failed="$domain"
+            break
+        fi
+    fi
+    done_count=$((done_count + 1))
+    printf '  %s: %s\n' "$domain" "${change_notes[$index]}"
+done
+
+sync_failed=false
+if [[ "$dry_run" == false ]] && (( done_count > 0 )); then
+    "$PROXY_DOMAIN" sync || sync_failed=true
+fi
+on_interrupt_after() {
+    trap - INT
+    echo 'Списки применены; запись отказов SOAX прервана.' >&2
+    exit 130
+}
+if [[ "$dry_run" == false ]]; then
+    trap on_interrupt_after INT
+fi
+
+for line in "${skipped[@]}"; do
+    printf '  пропущен %s\n' "$line"
+done
+for line in "${refused_notes[@]}"; do
+    printf '  %s\n' "$line"
+done
+if [[ "$dry_run" == false ]]; then
+    # learn проверяет сайт и сам SOAX ещё раз и пишет только подтверждённый
+    # отказ; что вышло - в его выводе (записан, уже в списке или почему нет).
+    for index in "${!learn_names[@]}"; do
+        learn_rc=0
+        learn_output="$("$REFUSALS" learn "${learn_names[$index]}" --source proxy-trackers --reason "${learn_reasons[$index]}" 2>&1)" || learn_rc=$?
+        learn_output="${learn_output//$'\n'/ }"
+        printf '  %s\n' "${learn_output:-${learn_names[$index]}: программа обхода отказов не ответила, сайт не записан}"
+        if (( learn_rc != 0 )) && [[ "${learn_listed[$index]}" == true ]]; then
+            printf '  %s\n' "пока SOAX отказывает, через прокси ${learn_names[$index]} не откроется; напрямую с ENTRY: proxy-domain del ${learn_names[$index]}"
+        fi
+    done
+fi
+if (( noanswer > 0 )); then
+    echo "  SOAX не ответил на проверку доменов: $noanswer (после повтора); если SOAX откажет, сайт сам пойдёт напрямую (ru-proxy refused)"
+fi
+if (( unchecked > 0 )); then
+    echo "  проверить через прокси не удалось для доменов: $unchecked ($(unchecked_reason)); если SOAX откажет, сайт сам пойдёт напрямую (ru-proxy refused)"
+fi
+
+if [[ "$dry_run" == true ]]; then
+    lead='Будет'
+else
+    lead='Итог'
+fi
+if [[ "$action" == apply ]]; then
+    printf '%s: добавлено и перенесено в proxy-domain %d, уже были там %d, пропущено %d.\n' \
+        "$lead" "$done_count" "${#already[@]}" "${#skipped[@]}"
+else
+    printf '%s: убрано из proxy-domain %d, не было там %d.\n' "$lead" "$done_count" "${#already[@]}"
+fi
+
+if [[ -n "$failed" ]]; then
+    echo "Ошибка: proxy-domain не принял $failed. Домены после него не обработаны; уже обработанные применены." >&2
+    exit 1
+fi
+if [[ "$sync_failed" == true ]]; then
+    echo 'Ошибка: proxy-domain sync завершился с ошибкой; подробности выше.' >&2
+    exit 1
+fi
+
+if [[ "$action" == apply ]] && (( done_count > 0 )); then
+    if [[ "$dry_run" == false ]]; then
+        echo 'Клиенты AmneziaWG пойдут через прокси после нового DNS-запроса имени: прежний ответ устройство хранит до часа.'
+        echo 'Чтобы не ждать, сбросьте DNS на устройстве (на телефоне - авиарежим на несколько секунд). Клиенты VLESS переходят сразу.'
+    fi
+    if [[ -e "$PROXY_DISABLED" || -e "$PROXY_MANUAL_DISABLED" ]]; then
+        echo 'RU-прокси сейчас выключен (ru-proxy status): домены пойдут через прокси, когда он снова включится.'
+    fi
+fi
+if [[ "$action" == apply && "$PROXY_SCOPE" == all ]]; then
+    echo 'Область RU-прокси all: российские сети и так идут через прокси, из списка заметно действуют только зарубежные проверки адреса. Вреда от списка нет.'
+fi
+if [[ "$action" == remove ]] && (( done_count > 0 )); then
+    removed_banks=()
+    for index in "${!domains[@]}"; do
+        [[ "${groups[$index]}" == banks ]] || continue
+        for domain in "${changes[@]}"; do
+            if [[ "$domain" == "${domains[$index]}" ]]; then
+                removed_banks+=("${domains[$index]}")
+            fi
+        done
+    done
+    if [[ "$dry_run" == false ]]; then
+        echo 'Прежнее место доменов не запоминается: если домен был в ru-domain, верните его командой ru-domain add ДОМЕН.'
+        if (( ${#removed_banks[@]} > 0 )); then
+            # Без записи в entry-domain банк теряет прямой выход с ENTRY и идёт
+            # по общим правилам.
+            echo 'До proxy-trackers apply --banks банки обычно стоят в entry-domain: там прямой выход с ENTRY, так их ставит профиль политики. Вернуть их туда:'
+            for domain in "${removed_banks[@]}"; do
+                echo "  entry-domain add $domain"
+            done
+        fi
+    fi
+    # Более точные записи, которые apply перенёс в proxy-domain, остаются там:
+    # команда убирает только домены самого списка.
+    leftovers=()
+    while IFS=$'\t' read -r _name entry _parent; do
+        [[ -z "$entry" ]] || leftovers+=("$entry")
+    done < <(specific_entries "${changes[*]}" proxy-domain)
+    if (( ${#leftovers[@]} > 0 )); then
+        echo "В proxy-domain остаются более точные записи этих доменов: ${leftovers[*]}."
+        echo 'Команда их не убирает. Убрать: proxy-domain del ДОМЕН; вернуть в российский маршрут: ru-domain add ДОМЕН.'
+    fi
+fi
+{% endraw %}

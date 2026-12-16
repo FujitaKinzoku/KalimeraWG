@@ -269,5 +269,11 @@
     # И предпочитаемый путь (exit-path prefer): без резервного EXIT выбирать не
     # из чего, а вновь подключённый сервер начинает резервом, как при установке.
     - "{{ entry_exit_path_mode_file | dirname }}/prefer"
+    # И отметка плановых работ (exit-path works): уводить трафик больше некуда.
+    - "{{ entry_exit_path_mode_file | dirname }}/works"
+    # И последний путь самого быстрого пути с туннелем для маршрута после
+    # перезагрузки: без резервного EXIT путь один.
+    - "{{ entry_exit_path_mode_file | dirname }}/last"
+    - "{{ entry_exit_path_mode_file | dirname }}/boot"
   notify: Перечитать модули systemd для переключателя путей EXIT
   when: not (entry_standby_exit_enabled | default(false) | bool)

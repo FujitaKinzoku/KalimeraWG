@@ -82,5 +82,51 @@
         }
       }
     }
-  ]
+{% if front_tunnel_subscription_active | default(false) | bool %}
+{# Подписка (front_tunnel_subscription_* в defaults/main.yml). Запрос пользователя
+   туннеля к origin-домену этого FRONT не уходит на ENTRY и дальше в интернет, а
+   попадает на сервер nginx, который слушает только 127.0.0.1 и один отдаёт
+   файлы подписки. Xray-core 26 сам не пускает freedom на местные адреса,
+   поэтому разрешён ровно этот адрес и порт. Правило по адресу - для клиента,
+   который не определил имя по TLS и прислал адрес. #}
+    ,{
+      "tag": "subscription",
+      "protocol": "freedom",
+      "settings": {
+        "redirect": "127.0.0.1:{{ front_tunnel_subscription_listen_port | int }}",
+        "finalRules": [
+          {
+            "action": "allow",
+            "network": "tcp",
+            "ip": ["127.0.0.1/32"],
+            "port": "{{ front_tunnel_subscription_listen_port | int }}"
+          }
+        ]
+      }
+    }
+{% endif %}
+  ]{% if front_tunnel_subscription_active | default(false) | bool %},
+  "routing": {
+    "domainStrategy": "AsIs",
+    "rules": [
+      {
+        "type": "field",
+        "network": "tcp",
+        "domain": ["full:{{ front_origin_domain }}"],
+        "port": "443",
+        "outboundTag": "subscription"
+      }{% if front_tunnel_subscription_addresses | default([]) | length > 0 %},
+      {
+        "type": "field",
+        "network": "tcp",
+        "ip": {{ front_tunnel_subscription_addresses | to_json }},
+        "port": "443",
+        "outboundTag": "subscription"
+      }
+{% endif %}
+
+    ]
+  }
+{% endif %}
+
 }

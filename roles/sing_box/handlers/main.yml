@@ -8,6 +8,26 @@
     - not (sing_box_manual_disabled.stat.exists | default(false))
   listen: Перезапустить sing-box, если он выбран
 
+# Сборщик статистики не несёт трафика: перезапуск ничего не обрывает, итог
+# записывается при остановке и подхватывается при запуске.
+- name: "Перезапуск сборщика статистики RU-прокси"
+  ansible.builtin.systemd_service:
+    name: "{{ entry_proxy_stats_service_name }}"
+    state: restarted
+    daemon_reload: true
+  when: entry_ru_proxy_enabled | bool
+  listen: Перезапустить сборщик статистики RU-прокси
+
+# Служба обхода отказов SOAX трафика не несёт: перезапуск ничего не обрывает,
+# список лежит в /run и в /etc/awg.
+- name: "Перезапуск службы обхода отказов RU-прокси"
+  ansible.builtin.systemd_service:
+    name: "{{ entry_proxy_refusals_service_name }}"
+    state: restarted
+    daemon_reload: true
+  when: sing_box_refusals_on | default(false) | bool
+  listen: Перезапустить службу обхода отказов RU-прокси
+
 # Пакет sing-box работающие службы не перезапускает: его сценарий установки
 # только перечитывает systemd. Без этого шага после смены версии службы до
 # перезагрузки работали бы на прежнем бинарнике. try-restart трогает только

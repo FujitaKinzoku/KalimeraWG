@@ -1,0 +1,119 @@
+#!/usr/bin/env python3
+"""Привратник одноразовых ссылок подписки FRONT.
+
+Ссылку подписки можно один раз открыть для запроса из интернета (vless-user
+subscription ИМЯ --open): так устройство без профиля получает первый профиль.
+nginx спрашивает привратника (auth_request) о каждом запросе файла с открытого
+сервера и отдаёт файл только при ответе 204.
+
+Правило: до срока ссылка отвечает одному устройству. Первое скачивание
+записывает время и адрес; ещё несколько минут тот же адрес может повторить
+запрос (приложение иногда запрашивает подписку дважды), после этого ссылка
+закрыта. Любой отказ и любая ошибка - ответ 403: nginx отдаёт вместо файла
+страницу 404.
+
+Запуск: systemd по соединению (Accept=yes), запрос приходит в stdin, ответ
+уходит в stdout. Профилей привратник не читает и ничего, кроме отметки о
+скачивании, не пишет. Журнала нет.
+"""
+from __future__ import annotations
+
+import fcntl
+import json
+import os
+import re
+import signal
+import sys
+import time
+from pathlib import Path
+
+OPEN_DIR = Path({{ front_tunnel_subscription_open_dir | default('/run/kalimera-front-subscription-open') | to_json }})
+GRACE_SECONDS = {{ front_tunnel_subscription_open_grace_seconds | default(180) | int }}
+TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{43}$")
+ADDRESS_RE = re.compile(r"^[0-9A-Fa-f:.]{2,45}$")
+MAX_REQUEST_BYTES = 8192
+REQUEST_SECONDS = 5
+
+
+def read_request(stream: int = 0) -> tuple:
+    """(путь, заголовки) запроса nginx; пустой путь - запрос не разобран."""
+    raw = b""
+    while b"\r\n\r\n" not in raw and len(raw) < MAX_REQUEST_BYTES:
+        chunk = os.read(stream, 4096)
+        if not chunk:
+            break
+        raw += chunk
+    lines = raw.split(b"\r\n\r\n", 1)[0].decode("latin-1").split("\r\n")
+    parts = lines[0].split(" ")
+    path = parts[1] if len(parts) == 3 and parts[0] in ("GET", "HEAD") and parts[2].startswith("HTTP/1.") else ""
+    headers = {}
+    for line in lines[1:]:
+        name, separator, value = line.partition(":")
+        if separator:
+            headers[name.strip().lower()] = value.strip()
+    return path, headers
+
+
+def decide(token: str, address: str, now: int) -> bool:
+    """Отдать ли файл этому адресу; первое скачивание отмечается в файле отметки."""
+    try:
+        handle = open(OPEN_DIR / f"{token}.state", "r+", encoding="utf-8")
+    except OSError:
+        return False
+    with handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        try:
+            state = json.load(handle)
+        except ValueError:
+            return False
+        if not isinstance(state, dict) or state.get("closed") is True:
+            return False
+        expires, used_at = state.get("expires"), state.get("used_at")
+        allowed = False
+        if isinstance(expires, int) and not isinstance(expires, bool) and now < expires:
+            if used_at is None:
+                state["used_at"], state["address"] = now, address
+                allowed = True
+            elif isinstance(used_at, int) and 0 <= now - used_at <= GRACE_SECONDS and state.get("address") == address:
+                return True
+        if not allowed:
+            # Срок вышел, запас после первого скачивания кончился или запрос
+            # пришёл с другого адреса: ссылка закрыта и больше не откроется.
+            state["closed"] = True
+        handle.seek(0)
+        handle.truncate()
+        json.dump(state, handle)
+        handle.flush()
+        return allowed
+
+
+def allowed(path: str, headers: dict, now: int) -> bool:
+    token = path[1:] if path.startswith("/") else ""
+    address = headers.get("x-real-ip", "")
+    if not TOKEN_RE.fullmatch(token) or not ADDRESS_RE.fullmatch(address):
+        return False
+    return decide(token, address, now)
+
+
+def main() -> int:
+    signal.alarm(REQUEST_SECONDS)
+    code = 403
+    try:
+        path, headers = read_request()
+        if allowed(path, headers, int(time.time())):
+            code = 204
+    except Exception:  # noqa: BLE001 - любой сбой означает отказ
+        code = 403
+    reason = "No Content" if code == 204 else "Forbidden"
+    try:
+        sys.stdout.buffer.write(
+            f"HTTP/1.1 {code} {reason}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".encode("ascii")
+        )
+        sys.stdout.buffer.flush()
+    except OSError:
+        pass
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

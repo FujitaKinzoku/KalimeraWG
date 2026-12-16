@@ -1,0 +1,115 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="710" viewBox="0 0 760 710" role="img" aria-labelledby="title">
+  <title id="title">Проверка каскада: строки по серверам и итог</title>
+  <style>text { font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", "DejaVu Sans Mono", monospace; font-size: 12.13px; fill: #e6edf3; white-space: pre; } .bar { font-size: 12px; fill: #8b949e; }</style>
+  <rect x="0.5" y="0.5" width="759" height="709" rx="10" fill="#0d1117" stroke="#30363d"/>
+  <path d="M0.5,30 L759.5,30" stroke="#30363d" fill="none"/>
+  <path d="M10.5,0.5 H749.5 A10,10 0 0 1 759.5,10.5 V30 H0.5 V10.5 A10,10 0 0 1 10.5,0.5 z" fill="#161b22"/>
+  <circle cx="22" cy="15.0" r="4.5" fill="#484f58"/><circle cx="38" cy="15.0" r="4.5" fill="#484f58"/><circle cx="54" cy="15.0" r="4.5" fill="#484f58"/>
+  <text x="380.0" y="19.0" text-anchor="middle" class="bar">cascade-check</text>
+  <text x="16.00" y="56.40" fill="#3fb950" textLength="14.56" lengthAdjust="spacingAndGlyphs">OK</text>
+  <text x="52.40" y="56.40" fill="#3fb950" textLength="80.08" lengthAdjust="spacingAndGlyphs">UFW активен</text>
+  <text x="16.00" y="73.62" fill="#3fb950" textLength="14.56" lengthAdjust="spacingAndGlyphs">OK</text>
+  <text x="52.40" y="73.62" fill="#3fb950" textLength="80.08" lengthAdjust="spacingAndGlyphs">SSH активен</text>
+  <text x="16.00" y="90.84" fill="#3fb950" textLength="14.56" lengthAdjust="spacingAndGlyphs">OK</text>
+  <text x="52.40" y="90.84" fill="#3fb950" textLength="203.84" lengthAdjust="spacingAndGlyphs">служба Xray-core FRONT-релея</text>
+  <text x="16.00" y="108.06" fill="#3fb950" textLength="14.56" lengthAdjust="spacingAndGlyphs">OK</text>
+  <text x="52.40" y="108.06" fill="#3fb950" textLength="174.72" lengthAdjust="spacingAndGlyphs">служба Nginx FRONT-релея</text>
+  <text x="16.00" y="125.28" fill="#3fb950" textLength="14.56" lengthAdjust="spacingAndGlyphs">OK</text>
+  <text x="52.40" y="125.28" fill="#3fb950" textLength="320.32" lengthAdjust="spacingAndGlyphs">реестр VLESS-пользователей согласован с Xray</text>
+  <text x="16.00" y="142.50" fill="#3fb950" textLength="14.56" lengthAdjust="spacingAndGlyphs">OK</text>
+  <text x="52.40" y="142.50" fill="#3fb950" textLength="182.00" lengthAdjust="spacingAndGlyphs">TLS endpoint CDN доступен</text>
+  <text x="16.00" y="159.72" fill="#3fb950" textLength="14.56" lengthAdjust="spacingAndGlyphs">OK</text>
+  <text x="52.40" y="159.72" fill="#3fb950" textLength="414.96" lengthAdjust="spacingAndGlyphs">аплинк packet-up через CDN доходит до Xray (GET без тела)</text>
+  <text x="16.00" y="176.94" fill="#3fb950" textLength="14.56" lengthAdjust="spacingAndGlyphs">OK</text>
+  <text x="52.40" y="176.94" fill="#3fb950" textLength="254.80" lengthAdjust="spacingAndGlyphs">REALITY-порт ENTRY доступен с FRONT</text>
+  <text x="16.00" y="194.16" fill="#3fb950" textLength="14.56" lengthAdjust="spacingAndGlyphs">OK</text>
+  <text x="52.40" y="194.16" fill="#3fb950" textLength="320.32" lengthAdjust="spacingAndGlyphs">секретные конфигурации имеют права 0600/0400</text>
+  <text x="16.00" y="211.38" fill="#3fb950" textLength="14.56" lengthAdjust="spacingAndGlyphs">OK</text>
+  <text x="52.40" y="211.38" fill="#3fb950" textLength="327.60" lengthAdjust="spacingAndGlyphs">пороговое хранилище runtime-секретов исправно</text>
+  <text x="16.00" y="228.60" fill="#3fb950" textLength="14.56" lengthAdjust="spacingAndGlyphs">OK</text>
+  <text x="52.40" y="228.60" fill="#3fb950" textLength="276.64" lengthAdjust="spacingAndGlyphs">усиленная конфигурация SSH применяется</text>
+  <text x="16.00" y="245.82" fill="#3fb950" textLength="14.56" lengthAdjust="spacingAndGlyphs">OK</text>
+  <text x="52.40" y="245.82" fill="#3fb950" textLength="196.56" lengthAdjust="spacingAndGlyphs">root SSH полностью отключён</text>
+  <text x="16.00" y="263.04" fill="#3fb950" textLength="14.56" lengthAdjust="spacingAndGlyphs">OK</text>
+  <text x="52.40" y="263.04" fill="#3fb950" textLength="313.04" lengthAdjust="spacingAndGlyphs">целостность управляемых файлов подтверждена</text>
+  <path d="M19.64,293.69 L23.28,293.69" stroke="#3fb950" stroke-width="1" fill="none"/>
+  <path d="M19.64,293.69 L19.64,302.30" stroke="#3fb950" stroke-width="1" fill="none"/>
+  <path d="M23.28,293.69 L736.72,293.69" stroke="#3fb950" stroke-width="1" fill="none"/>
+  <path d="M736.72,293.69 L740.36,293.69" stroke="#3fb950" stroke-width="1" fill="none"/>
+  <path d="M740.36,293.69 L740.36,302.30" stroke="#3fb950" stroke-width="1" fill="none"/>
+  <path d="M19.64,302.30 L19.64,319.52" stroke="#3fb950" stroke-width="1" fill="none"/>
+  <text x="30.56" y="314.70" fill="#3fb950" font-weight="700" textLength="283.92" lengthAdjust="spacingAndGlyphs">OK cascade-check: все проверки пройдены</text>
+  <path d="M740.36,302.30 L740.36,319.52" stroke="#3fb950" stroke-width="1" fill="none"/>
+  <path d="M19.64,328.13 L23.28,328.13" stroke="#3fb950" stroke-width="1" fill="none"/>
+  <path d="M19.64,319.52 L19.64,336.74" stroke="#3fb950" stroke-width="1" fill="none"/>
+  <path d="M23.28,328.13 L736.72,328.13" stroke="#3fb950" stroke-width="1" fill="none"/>
+  <path d="M736.72,328.13 L740.36,328.13" stroke="#3fb950" stroke-width="1" fill="none"/>
+  <path d="M740.36,319.52 L740.36,336.74" stroke="#3fb950" stroke-width="1" fill="none"/>
+  <path d="M19.64,336.74 L19.64,353.96" stroke="#3fb950" stroke-width="1" fill="none"/>
+  <text x="30.56" y="349.14" font-weight="700" textLength="50.96" lengthAdjust="spacingAndGlyphs">СЕРВЕРЫ</text>
+  <path d="M740.36,336.74 L740.36,353.96" stroke="#3fb950" stroke-width="1" fill="none"/>
+  <path d="M19.64,353.96 L19.64,371.18" stroke="#3fb950" stroke-width="1" fill="none"/>
+  <text x="30.56" y="366.36" fill="#3fb950" textLength="342.16" lengthAdjust="spacingAndGlyphs">ENTRY: OK 39 · WARN 0 · FAIL 0 · локальный узел</text>
+  <path d="M740.36,353.96 L740.36,371.18" stroke="#3fb950" stroke-width="1" fill="none"/>
+  <path d="M19.64,371.18 L19.64,388.40" stroke="#3fb950" stroke-width="1" fill="none"/>
+  <text x="30.56" y="383.58" fill="#3fb950" textLength="364.00" lengthAdjust="spacingAndGlyphs">EXIT: OK 22 · WARN 0 · FAIL 0 · отклик 41 мс (SSH)</text>
+  <path d="M740.36,371.18 L740.36,388.40" stroke="#3fb950" stroke-width="1" fill="none"/>
+  <path d="M19.64,388.40 L19.64,405.62" stroke="#3fb950" stroke-width="1" fill="none"/>
+  <text x="30.56" y="400.80" fill="#3fb950" textLength="436.80" lengthAdjust="spacingAndGlyphs">EXIT резервный: OK 22 · WARN 0 · FAIL 0 · отклик 38 мс (SSH)</text>
+  <path d="M740.36,388.40 L740.36,405.62" stroke="#3fb950" stroke-width="1" fill="none"/>
+  <path d="M19.64,405.62 L19.64,422.84" stroke="#3fb950" stroke-width="1" fill="none"/>
+  <text x="30.56" y="418.02" fill="#3fb950" textLength="414.96" lengthAdjust="spacingAndGlyphs">EXIT третий: OK 22 · WARN 0 · FAIL 0 · отклик 47 мс (SSH)</text>
+  <path d="M740.36,405.62 L740.36,422.84" stroke="#3fb950" stroke-width="1" fill="none"/>
+  <path d="M19.64,422.84 L19.64,440.06" stroke="#3fb950" stroke-width="1" fill="none"/>
+  <text x="30.56" y="435.24" fill="#3fb950" textLength="371.28" lengthAdjust="spacingAndGlyphs">FRONT: OK 21 · WARN 0 · FAIL 0 · отклик 43 мс (SSH)</text>
+  <path d="M740.36,422.84 L740.36,440.06" stroke="#3fb950" stroke-width="1" fill="none"/>
+  <path d="M19.64,448.67 L23.28,448.67" stroke="#3fb950" stroke-width="1" fill="none"/>
+  <path d="M19.64,440.06 L19.64,457.28" stroke="#3fb950" stroke-width="1" fill="none"/>
+  <path d="M23.28,448.67 L736.72,448.67" stroke="#3fb950" stroke-width="1" fill="none"/>
+  <path d="M736.72,448.67 L740.36,448.67" stroke="#3fb950" stroke-width="1" fill="none"/>
+  <path d="M740.36,440.06 L740.36,457.28" stroke="#3fb950" stroke-width="1" fill="none"/>
+  <path d="M19.64,457.28 L19.64,474.50" stroke="#3fb950" stroke-width="1" fill="none"/>
+  <text x="30.56" y="469.68" font-weight="700" textLength="131.04" lengthAdjust="spacingAndGlyphs">САМОВОССТАНОВЛЕНИЕ</text>
+  <path d="M740.36,457.28 L740.36,474.50" stroke="#3fb950" stroke-width="1" fill="none"/>
+  <path d="M19.64,474.50 L19.64,491.72" stroke="#3fb950" stroke-width="1" fill="none"/>
+  <text x="30.56" y="486.90" fill="#3fb950" textLength="305.76" lengthAdjust="spacingAndGlyphs">ENTRY: за 7 дней сбоев не было · статус OK</text>
+  <path d="M740.36,474.50 L740.36,491.72" stroke="#3fb950" stroke-width="1" fill="none"/>
+  <path d="M19.64,491.72 L19.64,508.94" stroke="#3fb950" stroke-width="1" fill="none"/>
+  <text x="30.56" y="504.12" fill="#3fb950" textLength="298.48" lengthAdjust="spacingAndGlyphs">EXIT: за 7 дней сбоев не было · статус OK</text>
+  <path d="M740.36,491.72 L740.36,508.94" stroke="#3fb950" stroke-width="1" fill="none"/>
+  <path d="M19.64,508.94 L19.64,526.16" stroke="#3fb950" stroke-width="1" fill="none"/>
+  <text x="30.56" y="521.34" fill="#3fb950" textLength="371.28" lengthAdjust="spacingAndGlyphs">EXIT резервный: за 7 дней сбоев не было · статус OK</text>
+  <path d="M740.36,508.94 L740.36,526.16" stroke="#3fb950" stroke-width="1" fill="none"/>
+  <path d="M19.64,526.16 L19.64,543.38" stroke="#3fb950" stroke-width="1" fill="none"/>
+  <text x="30.56" y="538.56" fill="#3fb950" textLength="349.44" lengthAdjust="spacingAndGlyphs">EXIT третий: за 7 дней сбоев не было · статус OK</text>
+  <path d="M740.36,526.16 L740.36,543.38" stroke="#3fb950" stroke-width="1" fill="none"/>
+  <path d="M19.64,543.38 L19.64,560.60" stroke="#3fb950" stroke-width="1" fill="none"/>
+  <text x="30.56" y="555.78" fill="#3fb950" textLength="305.76" lengthAdjust="spacingAndGlyphs">FRONT: за 7 дней сбоев не было · статус OK</text>
+  <path d="M740.36,543.38 L740.36,560.60" stroke="#3fb950" stroke-width="1" fill="none"/>
+  <path d="M19.64,569.21 L23.28,569.21" stroke="#3fb950" stroke-width="1" fill="none"/>
+  <path d="M19.64,560.60 L19.64,577.82" stroke="#3fb950" stroke-width="1" fill="none"/>
+  <path d="M23.28,569.21 L736.72,569.21" stroke="#3fb950" stroke-width="1" fill="none"/>
+  <path d="M736.72,569.21 L740.36,569.21" stroke="#3fb950" stroke-width="1" fill="none"/>
+  <path d="M740.36,560.60 L740.36,577.82" stroke="#3fb950" stroke-width="1" fill="none"/>
+  <path d="M19.64,577.82 L19.64,595.04" stroke="#3fb950" stroke-width="1" fill="none"/>
+  <text x="30.56" y="590.22" font-weight="700" textLength="116.48" lengthAdjust="spacingAndGlyphs">СВЯЗИ И ЗАДЕРЖКИ</text>
+  <path d="M740.36,577.82 L740.36,595.04" stroke="#3fb950" stroke-width="1" fill="none"/>
+  <path d="M19.64,595.04 L19.64,612.26" stroke="#3fb950" stroke-width="1" fill="none"/>
+  <text x="30.56" y="607.44" fill="#39c5cf" textLength="596.96" lengthAdjust="spacingAndGlyphs">туннель ENTRY–EXIT: TCP через туннель: 3 из 3 подключений, среднее 46 мс (без DNS)</text>
+  <path d="M740.36,595.04 L740.36,612.26" stroke="#3fb950" stroke-width="1" fill="none"/>
+  <path d="M19.64,612.26 L19.64,629.48" stroke="#3fb950" stroke-width="1" fill="none"/>
+  <text x="30.56" y="624.66" fill="#39c5cf" textLength="385.84" lengthAdjust="spacingAndGlyphs">выход через EXIT: example.com: HTTP 200 за 0.213847 с</text>
+  <path d="M740.36,612.26 L740.36,629.48" stroke="#3fb950" stroke-width="1" fill="none"/>
+  <path d="M19.64,629.48 L19.64,646.70" stroke="#3fb950" stroke-width="1" fill="none"/>
+  <text x="30.56" y="641.88" fill="#39c5cf" textLength="669.76" lengthAdjust="spacingAndGlyphs">туннель ENTRY–EXIT резервный: TCP через туннель: 3 из 3 подключений, среднее 38 мс (без DNS)</text>
+  <path d="M740.36,629.48 L740.36,646.70" stroke="#3fb950" stroke-width="1" fill="none"/>
+  <path d="M19.64,646.70 L19.64,663.92" stroke="#3fb950" stroke-width="1" fill="none"/>
+  <text x="30.56" y="659.10" fill="#39c5cf" textLength="458.64" lengthAdjust="spacingAndGlyphs">выход через EXIT резервный: example.com: HTTP 200 за 0.187305 с</text>
+  <path d="M740.36,646.70 L740.36,663.92" stroke="#3fb950" stroke-width="1" fill="none"/>
+  <path d="M19.64,663.92 L19.64,681.14" stroke="#3fb950" stroke-width="1" fill="none"/>
+  <text x="30.56" y="676.32" fill="#39c5cf" textLength="647.92" lengthAdjust="spacingAndGlyphs">туннель ENTRY–EXIT третий: TCP через туннель: 3 из 3 подключений, среднее 31 мс (без DNS)</text>
+  <path d="M740.36,663.92 L740.36,681.14" stroke="#3fb950" stroke-width="1" fill="none"/>
+  <path d="M19.64,681.14 L19.64,698.36" stroke="#3fb950" stroke-width="1" fill="none"/>
+  <text x="30.56" y="693.54" fill="#39c5cf" textLength="436.80" lengthAdjust="spacingAndGlyphs">выход через EXIT третий: example.com: HTTP 200 за 0.162954 с</text>
+  <path d="M740.36,681.14 L740.36,698.36" stroke="#3fb950" stroke-width="1" fill="none"/>
+</svg>

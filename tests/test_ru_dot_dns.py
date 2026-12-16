@@ -304,14 +304,15 @@ class RuDotSyncTests(SyncCase):
         self.assertTrue(self.output.exists())
         self.assertEqual(self.call_count("systemctl restart"), 0)
 
-    def test_proxy_mode_removes_the_zone_file(self) -> None:
+    def test_switched_off_mode_removes_the_zone_file(self) -> None:
         self.assertEqual(self.sync().returncode, 0)
         self.render_sync(entry_dns_ru_dot_active=False)
         result = self.sync()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertFalse(self.output.exists())
         self.assertEqual(
-            result.stdout, "Зоны российских имён удалены: работает RU-прокси или режим выключен.\n"
+            result.stdout,
+            "Зоны российских имён удалены: режим выключен (entry_dns_ru_dot_enabled: false).\n",
         )
         self.assertEqual(self.call_count("systemctl restart unbound.service"), 2)
 
@@ -663,11 +664,13 @@ class WiringTests(unittest.TestCase):
         )
         self.assertEqual(defaults["entry_dns_ru_dot_probe_name"], "yandex.ru")
 
-    def test_mode_is_active_only_without_the_proxy(self) -> None:
+    def test_mode_follows_only_its_own_switch(self) -> None:
+        # RU-прокси режим не выключает: в области all российские имена доходят до
+        # Unbound при отказе прокси и для entry-domain, и резолвер им нужен российский.
         expression = load_defaults()["entry_dns_ru_dot_active"]
         cases = {
             (True, False): "True",
-            (True, True): "False",
+            (True, True): "True",
             (False, False): "False",
             (False, True): "False",
         }

@@ -3,6 +3,11 @@ security_sysctl_file: /etc/sysctl.d/90-awg-managed.conf
 # Через сколько секунд после panic ядро перезагружает сервер. 0 - не перезагружать
 # (поведение Ubuntu по умолчанию: сервер висит до ручного сброса).
 security_kernel_panic_reboot_seconds: 10
+# Размер таблицы соединений ядра (net.netfilter.nf_conntrack_max). 0 - выбрать по
+# памяти сервера: 65536 записей до 900 МБ, 131072 до 4 ГБ, 262144 выше. Ядро само
+# на сервере с 1 ГБ берёт около 7,5 тысячи, и таблицу заполняет один клиент с
+# торрентами (roles/security/templates/sysctl.conf.j2).
+security_conntrack_max: 0
 security_disable_ipv6: true
 security_ifupdown_backup_dir: "{{ awg_backup_root }}/security/network"
 security_disable_unmanaged_networkd_wait_online: true
@@ -17,6 +22,15 @@ security_ifupdown_ipv6_hook_regexp_parts:
   - '-[ \t]*6[ \t]+route[ \t]+(?:add|del|replace)[ \t]+.*))$'
 security_fail2ban_file: /etc/fail2ban/jail.d/zz-awg-sshd.local
 security_manage_ssh: false
+# Стандартное приветствие Ubuntu при входе (Welcome to Ubuntu, реклама, ESM,
+# новости Canonical) не выводится: при входе показывается сводка kalimera.
+# Строки pam_motd в PAM закомментированы, загрузка новостей с серверов
+# Canonical (motd-news) выключена. Обновления пакетов этого не возвращают:
+# deploy применяет настройку при каждом запуске.
+security_hide_login_motd: true
+security_login_motd_pam_files:
+  - /etc/pam.d/sshd
+  - /etc/pam.d/login
 security_allow_ssh_port_change: false
 security_manage_admin_account: false
 security_admin_user: kalimera
@@ -51,6 +65,29 @@ security_automation_source_ipv4: >-
     if awg_node_role == 'exit'
     else ''
   }}
+# Запасной путь управления EXIT через туннель (docs/operations.md, «Управление
+# EXIT через туннель»). Бан адреса EXIT или заморозка TCP к сети его хостера
+# закрывают SSH на публичный адрес, а туннель по UDP при этом может работать.
+# Поэтому EXIT принимает SSH от ENTRY и на своём адресе внутри туннеля: тот же
+# порт, те же ключи, только с адреса ENTRY в туннеле. Клиенты каскада до этого
+# адреса не доходят: ENTRY не пропускает их в служебную сеть ENTRY-EXIT.
+# Выключатель убирает правило UFW и адрес туннеля из ограничений ключей.
+security_tunnel_management_enabled: true
+# Адрес ENTRY внутри туннеля этого EXIT; пусто - путь не настраивается (ENTRY,
+# FRONT, выключатель, адрес туннеля не задан).
+security_tunnel_management_source_ipv4: >-
+  {{ (awg3_peer_tunnel_address | default('') | string | trim)
+     if (awg_node_role | default('') == 'exit'
+         and (security_tunnel_management_enabled | bool)
+         and (awg3_peer_tunnel_address | default('') | string | trim)
+             is match('^[0-9]{1,3}(\.[0-9]{1,3}){3}$'))
+     else '' }}
+# Список адресов для ограничения from= ключей ENTRY: публичный адрес и, если
+# запасной путь настроен, адрес ENTRY внутри туннеля.
+security_automation_source_patterns: >-
+  {{ ([security_automation_source_ipv4 | string]
+      + ([security_tunnel_management_source_ipv4] if security_tunnel_management_source_ipv4 | length > 0 else []))
+     | join(',') }}
 security_ssh_dropin_path: /etc/ssh/sshd_config.d/00-awg-managed.conf
 security_ssh_legacy_dropin_path: /etc/ssh/sshd_config.d/99-awg-managed.conf
 security_ssh_candidate_path: /run/ansible-sshd-awg.conf.candidate
@@ -89,3 +126,11 @@ security_client_private_destinations:
   - 172.16.0.0/12
   - 192.168.0.0/16
   - 100.64.0.0/10
+
+# Итоги действий в терминале (ru-domain add, ru-proxy off, self-heal run,
+# dot-switch и другие): шлюз команд пропускает ответ команды через
+# kalimera-status --decorate. Строки получают отметку состояния (сделано, уже
+# так и было, предупреждение, отказ), имена команд выделяются, строка «Итог» -
+# рамка. Текст и код возврата не меняются; без терминала команда печатает как
+# раньше. false - выключить оформление на всех серверах.
+terminal_decorate_actions: true

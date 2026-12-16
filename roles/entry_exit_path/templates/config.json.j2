@@ -5,7 +5,9 @@
   направляется, когда его пакеты идут внутри TLS.
 #}
 {% set tls = transit_tls_enabled | default(false) | bool %}
-{% set local_ports = transit_tls_local_ports | default({'primary': 20443, 'standby': 20444}) %}
+{% set local_ports = transit_tls_local_ports | default({'primary': 20443, 'standby': 20444, 'third': 20445}) %}
+{# Третий EXIT (entry_third_exit_*): ещё один резерв, путь third. #}
+{% set third = entry_third_exit_enabled | default(false) | bool %}
 {% set client_unit = transit_tls_client_unit | default('kalimera-transit-tls@.service') %}
 {% set retest_hour = transit_tls_retest_hour_utc | default(1) %}
 {% set primary_extra = {'transports': [
@@ -22,6 +24,13 @@
    'endpoint': '127.0.0.1:' ~ local_ports.standby,
    'service': client_unit | replace('@.service', '@standby.service')}
 ]} if tls else {} %}
+{% set third_extra = {'transports': [
+  {'name': 'awg', 'label': 'прямой',
+   'endpoint': entry_third_exit_public_ipv4 ~ ':' ~ (entry_third_exit_endpoint | string).split(':')[-1]},
+  {'name': 'tls', 'label': 'внутри TLS',
+   'endpoint': '127.0.0.1:' ~ (local_ports.third | default(20445)),
+   'service': client_unit | replace('@.service', '@third.service')}
+]} if (tls and third) else {} %}
 {% set retest_extra = {'transport_retest_hour_utc': retest_hour | int}
    if (tls and retest_hour is not none and retest_hour | string | length > 0) else {} %}
 {# Уход с теряющего пути: ключи появляются, только когда правило включено. #}
@@ -31,6 +40,45 @@
   'loss_clean_percent': entry_exit_path_loss_clean_percent | default(1) | float,
   'loss_return_minutes': entry_exit_path_loss_return_minutes | default(30) | int
 } if (entry_exit_path_loss_switch_enabled | default(false) | bool) else {} %}
+{#
+  Самый быстрый путь: ключи появляются, только когда режим включён настройкой.
+  Без них переключатель берёт те же значения по умолчанию, когда режим включают
+  командой exit-path prefer auto.
+#}
+{% set fastest_extra = {
+  'fastest': true,
+  'fastest_early_loss_percent': entry_exit_path_fastest_early_loss_percent | default(2.5) | float,
+  'fastest_loss_minutes': entry_exit_path_fastest_loss_minutes | default(10) | int,
+  'fastest_early_latency_percent': entry_exit_path_fastest_early_latency_percent | default(30) | float,
+  'fastest_early_latency_ms': entry_exit_path_fastest_early_latency_ms | default(20) | int,
+  'fastest_latency_minutes': entry_exit_path_fastest_latency_minutes | default(5) | int,
+  'fastest_confirm_seconds': entry_exit_path_fastest_confirm_seconds | default(180) | int,
+  'fastest_measure_seconds': entry_exit_path_fastest_measure_seconds | default(600) | int,
+  'fastest_check_seconds': entry_exit_path_fastest_check_seconds | default(120) | int,
+  'fastest_better_percent': entry_exit_path_fastest_better_percent | default(20) | float,
+  'fastest_better_ms': entry_exit_path_fastest_better_ms | default(20) | int,
+  'fastest_calm_seconds': entry_exit_path_fastest_calm_seconds | default(600) | int,
+  'fastest_embargo_seconds': entry_exit_path_fastest_embargo_seconds | default(1800) | int,
+  'fastest_retry_seconds': entry_exit_path_fastest_retry_seconds | default(1800) | int,
+  'fastest_review_seconds': entry_exit_path_fastest_review_seconds | default(1800) | int,
+  'fastest_probation_minutes': entry_exit_path_fastest_probation_minutes | default(10) | int
+} if (entry_exit_path_fastest | default(false) | bool) else {} %}
+{#
+  Скорость загрузки в выборе самого быстрого пути и начальный выбор: ключи есть
+  всегда, а действуют только в режиме - включённом и настройкой, и командой
+  exit-path prefer auto.
+#}
+{% set speed_extra = {
+  'fastest_speed': entry_exit_path_fastest_speed | default(true) | bool,
+  'fastest_speed_limit_megabytes': entry_exit_path_fastest_speed_limit_megabytes | default(100) | int,
+  'fastest_speed_streams': entry_exit_path_fastest_speed_streams | default(4) | int,
+  'fastest_speed_seconds': entry_exit_path_fastest_speed_seconds | default(2) | int,
+  'fastest_speed_active_minutes': entry_exit_path_fastest_speed_active_minutes | default(30) | int,
+  'fastest_speed_better_ratio': entry_exit_path_fastest_speed_better_ratio | default(1.25) | float,
+  'fastest_speed_better_mbit': entry_exit_path_fastest_speed_better_mbit | default(15) | float,
+  'fastest_speed_enough_mbit': entry_exit_path_fastest_speed_enough_mbit | default(0) | float,
+  'fastest_speed_choice_minutes': entry_exit_path_fastest_speed_choice_minutes | default(60) | int
+} %}
 {# Цепочка, которой ENTRY закрывает у себя прямой транспорт пути на запасном. #}
 {% set transport_extra = dict({'transport_chain': transit_tls_entry_chain | default('KALIMERA-TRANSIT')},
                               **retest_extra) if tls else {} %}
@@ -64,6 +112,8 @@
    if ((diagnosis or reverse) and (security_interserver_peer_ipv4 | default('') | length > 0)) else {} %}
 {% set standby_address = {'server_address': entry_standby_exit_public_ipv4}
    if ((diagnosis or reverse) and (entry_standby_exit_public_ipv4 | default('') | length > 0)) else {} %}
+{% set third_address = {'server_address': entry_third_exit_public_ipv4}
+   if (third and (diagnosis or reverse) and (entry_third_exit_public_ipv4 | default('') | length > 0)) else {} %}
 {% set diagnosis_extra = {
   'liveness_port': security_liveness_port | default(4434) | int,
   'diagnosis_after_seconds': entry_exit_path_diagnosis_after_seconds | default(120) | int,
@@ -100,7 +150,10 @@
               and (security_interserver_peer_ipv4 | default('') | string | length > 0)
               and (entry_standby_exit_public_ipv4 | default('') | string | length > 0)
               and (entry_exit_endpoint | default('') | string | length > 0)
-              and (entry_standby_exit_endpoint | default('') | string | length > 0) %}
+              and (entry_standby_exit_endpoint | default('') | string | length > 0)
+              and (not third
+                   or ((entry_third_exit_public_ipv4 | default('') | string | length > 0)
+                       and (entry_third_exit_endpoint | default('') | string | length > 0))) %}
 {% set cold_beat = entry_exit_path_cold_heartbeat_seconds | default([180, 540]) %}
 {% set cold_check = entry_exit_path_cold_check_seconds | default([7200, 21600]) %}
 {% set kernel = not (awg3_transit_enabled | default(false) | bool) %}
@@ -112,6 +165,10 @@
   {'keepalive': entry_standby_exit_persistent_keepalive | default(25) | int} if kernel else {},
   **({'endpoint': entry_standby_exit_public_ipv4 ~ ':' ~ (entry_standby_exit_endpoint | string).split(':')[-1]}
      if cold else {})) %}
+{% set third_cold = dict(
+  {'keepalive': entry_third_exit_persistent_keepalive | default(25) | int} if kernel else {},
+  **({'endpoint': entry_third_exit_public_ipv4 ~ ':' ~ (entry_third_exit_endpoint | string).split(':')[-1]}
+     if (cold and third) else {})) %}
 {% set cold_extra = {
   'cold_standby': true,
   'cold_heartbeat_seconds': [cold_beat[0] | int, cold_beat[1] | int],
@@ -133,11 +190,19 @@
       'tunnel_address': (entry_standby_exit_tunnel_address | string).split('/')[0],
       'peer_tunnel_address': entry_standby_exit_peer_tunnel_address
     }, **dict(dict(standby_extra, **standby_address), **standby_cold))
-  ],
+  ] + ([
+    dict({
+      'name': 'third',
+      'label': 'третий EXIT',
+      'interface': entry_third_exit_interface | default('awg5'),
+      'tunnel_address': (entry_third_exit_tunnel_address | string).split('/')[0],
+      'peer_tunnel_address': entry_third_exit_peer_tunnel_address
+    }, **dict(dict(third_extra, **third_address), **third_cold))
+  ] if third else []),
   'probe_targets': entry_exit_path_probe_targets,
   'probe_quorum': entry_exit_path_probe_quorum | int,
   'probe_timeout_seconds': entry_exit_path_probe_timeout_seconds | int,
-  'fail_threshold': entry_exit_path_fail_threshold | int,
+  'fail_threshold': ([entry_exit_path_fail_threshold | int, entry_exit_path_fail_threshold_with_warp | default(4) | int] | max) if (exit_warp_enabled | default(false) | bool) else (entry_exit_path_fail_threshold | int),
   'failback_seconds': entry_exit_path_failback_seconds | int,
   'drill_seconds': entry_exit_path_drill_seconds | int,
   'slow_probe_seconds': entry_exit_path_slow_probe_seconds | float,
@@ -151,4 +216,4 @@
   'dns_both_exits': entry_dns_via_exit_both | default(true) | bool,
   'notify_command': ([awg_telegram_monitor_path | default('/usr/local/sbin/awg-telegram-monitor'), '--notify']
                      if (awg_telegram_monitor_enabled | default(false) | bool) else [])
-}, **dict(dict(dict(dict(transport_extra, **loss_extra), **failure_extra), **cold_extra), **reverse_extra)) | to_nice_json(ensure_ascii=False) }}
+}, **dict(dict(dict(dict(dict(dict(transport_extra, **loss_extra), **failure_extra), **cold_extra), **reverse_extra), **fastest_extra), **speed_extra)) | to_nice_json(ensure_ascii=False) }}

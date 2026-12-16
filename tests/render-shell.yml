@@ -271,6 +271,8 @@
               dest: awg-ru-dns-sync
             - src: roles/operations/templates/proxy-address.sh.j2
               dest: proxy-address
+            - src: roles/operations/templates/proxy-trackers.sh.j2
+              dest: proxy-trackers
             - src: roles/awg3_transit/templates/transit-setup.sh.j2
               dest: awg3-transit-setup
             - src: roles/awg3_transit/templates/transit-restart.sh.j2
@@ -364,6 +366,95 @@
               - -m
               - py_compile
               - "{{ playbook_dir }}/../roles/operations/files/ru-proxy-capability.py"
+          changed_when: false
+
+        - name: Формирование команды client-direct ENTRY
+          ansible.builtin.template:
+            src: "{{ playbook_dir }}/../roles/operations/templates/client-direct.py.j2"
+            dest: "{{ rendered_shell_root }}/client-direct"
+            mode: "0600"
+
+        - name: Проверка синтаксиса команды client-direct ENTRY
+          ansible.builtin.command:
+            argv:
+              - python3
+              - -m
+              - py_compile
+              - "{{ rendered_shell_root }}/client-direct"
+          changed_when: false
+
+        # Команды FRONT и EXIT с ENTRY, «куда идёт сайт» и меню kalimera.
+        - name: Формирование команд domain-route и kalimera-remote ENTRY
+          ansible.builtin.template:
+            src: "{{ playbook_dir }}/../roles/{{ item.src }}"
+            dest: "{{ rendered_shell_root }}/{{ item.dest }}"
+            mode: "0700"
+          loop:
+            - src: operations/templates/domain-route.py.j2
+              dest: domain-route
+            - src: cascade_check/templates/kalimera-remote.py.j2
+              dest: kalimera-remote
+            - src: operations/templates/cascade-maintenance.py.j2
+              dest: cascade-maintenance
+
+        - name: Проверка синтаксиса команд domain-route, kalimera-remote, cascade-maintenance и меню kalimera
+          ansible.builtin.command:
+            argv:
+              - python3
+              - -m
+              - py_compile
+              - "{{ item }}"
+          loop:
+            - "{{ rendered_shell_root }}/domain-route"
+            - "{{ rendered_shell_root }}/kalimera-remote"
+            - "{{ rendered_shell_root }}/cascade-maintenance"
+            - "{{ playbook_dir }}/../roles/terminal/files/kalimera-menu.py"
+          changed_when: false
+
+        # Плановые работы: программа, отрендеренная настоящим Ansible, отвечает о
+        # состоянии без прав root и без единого файла состояния.
+        - name: Исполняемая проверка - состояние плановых работ без отметок
+          ansible.builtin.shell: |
+            set -Eeuo pipefail
+            program={{ (rendered_shell_root ~ '/cascade-maintenance') | quote }}
+            answer="$(python3 "$program" status --json)"
+            python3 -c 'import json, sys
+            document = json.loads(sys.argv[1])
+            assert document["schema"] == 1 and document["works"] is None and document["local"] is None, document
+            assert document["role"] == sys.argv[2], document' "$answer" {{ awg_node_role | quote }}
+            python3 "$program" status | grep -Fq 'Плановые работы не идут.'
+            if python3 "$program" active; then
+                echo 'cascade-maintenance active ответил «работы идут» без отметки.' >&2
+                exit 1
+            fi
+          args:
+            executable: /bin/bash
+          changed_when: false
+
+        - name: Исполняемая проверка - какие формы команд идут с ENTRY на другой сервер
+          ansible.builtin.shell: |
+            set -Eeuo pipefail
+            remote={{ (rendered_shell_root ~ '/kalimera-remote') | quote }}
+            test "$(python3 "$remote" classify vless-user list)" = view
+            test "$(python3 "$remote" classify exit-warp status)" = view
+            test "$(python3 "$remote" classify vless-user export phone)" = admin
+            test "$(python3 "$remote" classify exit-warp off)" = admin
+            for refused in 'vless-user backup' 'vless-user client-direct-receive' 'kalimera-secretctl unlock' 'bash'; do
+                # shellcheck disable=SC2086
+                if python3 "$remote" classify $refused >/dev/null; then
+                    echo "Форма «$refused» не должна идти через канал." >&2
+                    exit 1
+                fi
+            done
+            python3 "$remote" forms | grep -Fq 'vless-user route ДОМЕН...'
+            # Без прав root и без FRONT в каскаде программа ничего не отправляет.
+            if python3 "$remote" call --tier open -- front vless-user list 2>call.err; then
+                echo 'kalimera-remote call выполнился без установленного канала.' >&2
+                exit 1
+            fi
+          args:
+            chdir: "{{ rendered_shell_root }}"
+            executable: /bin/bash
           changed_when: false
 
         - name: Исполняемая проверка обнаружения постороннего root SSH-ключа
@@ -495,14 +586,18 @@
             - src: roles/entry_dns/templates/awg-ru-dns-sync.sh.j2
               dest: awg-ru-dns-sync-direct-ru
 
+        # Российские зоны Unbound собираются в любом режиме RU-прокси: в области
+        # all имена до Unbound доходят при отказе прокси и для entry-domain, и
+        # разрешать их должен российский DoT, а не зарубежная ветка.
         - name: Проверка ветвей российского DoT в сформированных программах
           ansible.builtin.shell: |
             set -Eeuo pipefail
             grep -Fxq 'readonly active=true' {{ rendered_shell_root }}/awg-ru-dns-sync-direct-ru
-            grep -Fxq 'readonly active=false' {{ rendered_shell_root }}/awg-ru-dns-sync
+            grep -Fxq 'readonly active=true' {{ rendered_shell_root }}/awg-ru-dns-sync
             grep -Fq "check 'российские имена разрешает российский DoT с ENTRY' ru_dot_dns_is_active" \
               {{ rendered_shell_root }}/awg-health-entry-direct-ru
-            ! grep -Fq 'ru_dot_dns_is_active' {{ rendered_shell_root }}/awg-health-entry
+            grep -Fq "check 'российские имена разрешает российский DoT с ENTRY' ru_dot_dns_is_active" \
+              {{ rendered_shell_root }}/awg-health-entry
           args:
             executable: /bin/bash
           changed_when: false

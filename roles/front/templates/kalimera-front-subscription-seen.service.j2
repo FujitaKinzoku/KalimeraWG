@@ -1,0 +1,35 @@
+[Unit]
+Description=KalimeraWG: приёмник отметок о скачивании подписок FRONT
+Requires={{ front_tunnel_subscription_seen_unit }}.socket
+After={{ front_tunnel_subscription_seen_unit }}.socket
+
+[Service]
+Type=simple
+ExecStart={{ front_tunnel_subscription_seen_path }}
+StandardOutput=null
+StandardError=null
+# Тот же пользователь, что у nginx. Каталог отметок создаёт systemd; он
+# остаётся, когда приёмник завершается без сообщений, и пропадает только при
+# перезагрузке (/run).
+User={{ front_tunnel_subscription_gate_user }}
+Group={{ front_tunnel_subscription_nginx_group }}
+RuntimeDirectory={{ front_tunnel_subscription_seen_dir | replace('/run/', '', 1) }}
+RuntimeDirectoryMode=0750
+RuntimeDirectoryPreserve=yes
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+PrivateNetwork=true
+ProtectHome=true
+ProtectSystem=strict
+ProtectClock=true
+ProtectControlGroups=true
+ProtectKernelModules=true
+ProtectKernelTunables=true
+RestrictAddressFamilies=AF_UNIX
+RestrictRealtime=true
+SystemCallArchitectures=native
+# Файлы подписок и копии открытых ссылок приёмнику не нужны и от него закрыты.
+InaccessiblePaths=-{{ front_tunnel_subscription_dir }} -{{ front_tunnel_subscription_open_dir }}
+CapabilityBoundingSet=
+AmbientCapabilities=

@@ -184,10 +184,14 @@
         state: restarted
       when: rollback_component in ['awg0', 'awg1', 'awg3', 'sing_box']
 
+    # Код 3 - только замечания: без этого замечание оставляло бы откат без seal,
+    # и после перезагрузки вернулась бы прежняя конфигурация.
     - name: Проверка состояния ENTRY после rollback
       ansible.builtin.command:
         argv: [/usr/local/sbin/awg-health, --strict]
+      register: entry_rollback_health
       changed_when: false
+      failed_when: entry_rollback_health.rc not in [0, 3]
 
     # Конфигурации AWG и sing-box лежат в tmpfs runtime-секретов, который при
     # загрузке собирается из зашифрованного пакета. Без seal после перезагрузки

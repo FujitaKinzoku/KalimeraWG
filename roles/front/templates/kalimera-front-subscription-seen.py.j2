@@ -1,0 +1,136 @@
+#!/usr/bin/env python3
+"""Приёмник отметок о скачивании подписок FRONT (vless-user status).
+
+nginx, отдав файл подписки, сообщает об этом строкой журнала в сокет
+приёмника (access_log syslog:... в nginx-front.conf.j2). Приёмник хранит у
+каждой ссылки одно последнее скачивание: какую версию файла получило
+устройство (ETag nginx) и когда. По ней vless-user status называет
+устройства, которые уже скачали нынешнюю версию подписки.
+
+Что хранится: имя отметки - хеш ключа ссылки (сам ключ не записывается), в ней
+ETag и время. Адреса нет: запрос подписки приходит через туннель, и для nginx
+это 127.0.0.1. Отметки лежат в /run и пропадают при перезагрузке FRONT.
+Журнала нет: прежнее скачивание затирается новым.
+
+Пробный запрос (User-Agent kalimera-health-probe: awg-health и vless-user)
+отметкой скачивания не становится: он записывается в отдельную отметку
+проверки - время последней и первой с перезагрузки. По ней vless-user знает,
+что сообщения nginx действительно доходят до приёмника.
+
+Запуск: systemd по первому сообщению в сокет (сокет передаётся дескриптором 3).
+Без сообщений минуту программа завершается; следующее сообщение запустит её
+снова, а пока она не работает, сообщения ждут в сокете.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import socket
+import sys
+import time
+from pathlib import Path
+
+SEEN_DIR = Path({{ front_tunnel_subscription_seen_dir | default('/run/kalimera-front-subscription-seen') | to_json }})
+TAG = "kalimera_seen"
+HEARTBEAT = "heartbeat"
+TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{43}$")
+ETAG_RE = re.compile(r'^"[0-9a-f]{1,16}-[0-9a-f]{1,16}"$')
+# Скачано целиком: nginx отдал файл (200) или подтвердил, что у приложения та же
+# версия (304 на запрос с If-None-Match или If-Modified-Since).
+DELIVERED = ("200", "304")
+MAX_DATAGRAM = 2048
+# Больше отметок, чем бывает ссылок: лишние новые не записываются.
+MAX_MARKS = 1000
+IDLE_SECONDS = 60
+LISTEN_FD = 3
+
+
+def parse(datagram: bytes) -> tuple | None:
+    """(имя отметки, ETag) из сообщения nginx или None - сообщение не о скачивании.
+
+    Сообщение: «<PRI>ВРЕМЯ kalimera_seen: МЕТОД /КЛЮЧ СТАТУС ETAG ЗАВЕРШЁН ПРОБА»
+    (log_format kalimera_subscription_seen, nohostname). ПРОБА 1 - пробный
+    запрос: имя отметки - HEARTBEAT. Строка без поля ПРОБА (nginx с прежней
+    конфигурацией) - обычное скачивание.
+    """
+    try:
+        text = datagram.decode("ascii")
+    except UnicodeDecodeError:
+        return None
+    head, separator, message = text.partition(f" {TAG}: ")
+    if not separator or not head.startswith("<"):
+        return None
+    parts = message.strip().split(" ")
+    if len(parts) == 5:
+        parts.append("0")
+    if len(parts) != 6:
+        return None
+    method, uri, status, etag, completion, probe = parts
+    if method != "GET" or status not in DELIVERED or completion != "OK" or probe not in ("0", "1"):
+        return None
+    token = uri[1:] if uri.startswith("/") else ""
+    if not TOKEN_RE.fullmatch(token) or not ETAG_RE.fullmatch(etag):
+        return None
+    return (HEARTBEAT if probe == "1" else mark_name(token)), etag
+
+
+def mark_name(token: str) -> str:
+    """Тот же хеш, что у vless-user (seen_mark): ключ ссылки в имени не виден."""
+    return hashlib.sha256(token.encode("ascii")).hexdigest()[:32]
+
+
+def record(name: str, etag: str, now: int, directory: Path = SEEN_DIR) -> bool:
+    """Записать последнее скачивание (или проверку); False - не записано."""
+    path = directory / name
+    value: dict = {"etag": etag, "at": now}
+    if name == HEARTBEAT:
+        # Отметка проверки помнит и первую проверку с перезагрузки: раньше неё
+        # нельзя сказать, что устройство «не скачивало».
+        value = {"at": now, "first": now}
+        try:
+            first = json.loads(path.read_text(encoding="ascii")).get("first")
+            if isinstance(first, int) and not isinstance(first, bool) and 0 < first <= now:
+                value["first"] = first
+        except (OSError, ValueError, AttributeError):
+            pass
+    try:
+        if not path.exists() and sum(1 for _ in directory.iterdir()) >= MAX_MARKS:
+            return False
+        temporary = directory / f".{name}.tmp"
+        temporary.write_text(json.dumps(value) + "\n", encoding="ascii")
+        os.chmod(temporary, 0o640)
+        os.replace(temporary, path)
+    except OSError:
+        return False
+    return True
+
+
+def serve(listener: socket.socket, idle: float = IDLE_SECONDS, directory: Path = SEEN_DIR) -> int:
+    """Принимать сообщения, пока они идут; минута тишины - выход."""
+    listener.settimeout(idle)
+    while True:
+        try:
+            datagram = listener.recv(MAX_DATAGRAM)
+        except socket.timeout:
+            return 0
+        except OSError:
+            return 1
+        parsed = parse(datagram)
+        if parsed is not None:
+            record(*parsed, int(time.time()), directory)
+
+
+def main() -> int:
+    # Сокет передаёт systemd (ListenDatagram, Accept=no): дескриптор 3 и
+    # переменные LISTEN_PID и LISTEN_FDS. Без них программа не запускается.
+    if os.environ.get("LISTEN_PID") != str(os.getpid()) or os.environ.get("LISTEN_FDS") != "1":
+        print("Запускается только systemd через сокет приёмника.", file=sys.stderr)
+        return 2
+    listener = socket.socket(fileno=LISTEN_FD)
+    return serve(listener)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

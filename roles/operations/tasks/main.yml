@@ -78,6 +78,26 @@
     - {src: reboot-guard.sh.j2, dest: kalimera-reboot-guard}
     - {src: kalimera-swap.sh.j2, dest: kalimera-swap}
 
+# Плановые работы на сервере (cascade-maintenance): отметку работ читают служба
+# самовосстановления, оповещения, предохранители перезагрузки и отчёт
+# cascade-check, поэтому каталог открыт на чтение. Отметка должна пережить
+# перезагрузку: сервер перезагружают как раз во время работ.
+- name: "Создание каталога состояния плановых работ"
+  ansible.builtin.file:
+    path: "{{ kalimera_maintenance_dir }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: "Установка программы плановых работ"
+  ansible.builtin.template:
+    src: cascade-maintenance.py.j2
+    dest: "{{ kalimera_maintenance_command_path }}"
+    owner: root
+    group: root
+    mode: "0750"
+
 # Еженедельное окно ENTRY: сводка в Telegram и автоматическая перезагрузка
 # каскада. Состояние автоматики хранится на диске: оно должно пережить
 # перезагрузку ENTRY, которой автоматика и управляет.
@@ -208,6 +228,8 @@
     - {name: entry-domain}
     - {name: proxy-domain}
     - {name: proxy-address}
+    - {name: warp-bypass}
+    - {name: client-direct}
   when: awg_node_role == 'entry'
 
 - name: "Установка: администрирование - этап 10"
@@ -331,7 +353,9 @@
     {{ [entry_client_interface, entry_legacy_client_interface] +
        ([entry_exit_interface] if not (awg3_transit_enabled | default(false) | bool) else []) +
        ([entry_standby_exit_interface | default('awg4')]
-        if entry_standby_exit_enabled | default(false) | bool else []) }}
+        if entry_standby_exit_enabled | default(false) | bool else []) +
+       ([entry_third_exit_interface | default('awg5')]
+        if entry_third_exit_enabled | default(false) | bool else []) }}
   when: awg_node_role == 'entry'
 
 - name: "Связывание запуска клиентских и базового EXIT интерфейса с восстановлением peers и маршрутов"
@@ -345,7 +369,9 @@
     {{ [entry_client_interface, entry_legacy_client_interface] +
        ([entry_exit_interface] if not (awg3_transit_enabled | default(false) | bool) else []) +
        ([entry_standby_exit_interface | default('awg4')]
-        if entry_standby_exit_enabled | default(false) | bool else []) }}
+        if entry_standby_exit_enabled | default(false) | bool else []) +
+       ([entry_third_exit_interface | default('awg5')]
+        if entry_third_exit_enabled | default(false) | bool else []) }}
   when: awg_node_role == 'entry'
   notify: Перезагрузить модули systemd для администрирования
 
@@ -363,13 +389,26 @@
       [entry_client_interface, entry_legacy_client_interface, entry_exit_interface]
   notify: Перезагрузить модули systemd для администрирования
 
+- name: "Удаление восстановления состояния интерфейса отключённого третьего EXIT"
+  ansible.builtin.file:
+    path: "/etc/systemd/system/awg-quick@{{ entry_third_exit_interface | default('awg5') }}.service.d"
+    state: absent
+  when:
+    - awg_node_role == 'entry'
+    - not (entry_third_exit_enabled | default(false) | bool)
+    - >-
+      (entry_third_exit_interface | default('awg5')) not in
+      [entry_client_interface, entry_legacy_client_interface, entry_exit_interface,
+       entry_standby_exit_interface | default('awg4')]
+  notify: Перезагрузить модули systemd для администрирования
+
 - name: "Установка: администрирование - этап 12"
   ansible.builtin.file:
     src: /usr/local/sbin/awg-domain-admin
     dest: "/usr/local/sbin/{{ item }}"
     state: link
     force: true
-  loop: [ru-domain, se-domain, entry-domain, proxy-domain]
+  loop: [ru-domain, se-domain, entry-domain, proxy-domain, warp-bypass]
   when: awg_node_role == 'entry'
 
 - name: "Синхронизация: администрирование - этап 13"
@@ -615,3 +654,127 @@
     - not awg_telegram_monitor_enabled | bool
     - runtime_secrets_enabled | default(false) | bool
   no_log: true
+
+# --- Домены трекеров и проверок адреса: команда proxy-trackers ---
+# Команда ставится на каждый ENTRY, как ru-proxy: без включённого RU-прокси она
+# показывает список и отказывает в apply понятным сообщением, а не пропадает.
+# Сам список - файл выпуска, из интернета он не загружается.
+- name: "Каталог списка доменов трекеров"
+  ansible.builtin.file:
+    path: "{{ (awg_proxy_trackers_data_path | default('/etc/kalimera/proxy-trackers.txt')) | dirname }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+  when: awg_node_role == 'entry'
+
+- name: "Установка списка доменов трекеров"
+  ansible.builtin.copy:
+    src: proxy-trackers.txt
+    dest: "{{ awg_proxy_trackers_data_path | default('/etc/kalimera/proxy-trackers.txt') }}"
+    owner: root
+    group: root
+    mode: "0644"
+  when: awg_node_role == 'entry'
+
+- name: "Установка команды proxy-trackers"
+  ansible.builtin.template:
+    src: proxy-trackers.sh.j2
+    dest: /usr/local/sbin/proxy-trackers
+    owner: root
+    group: root
+    mode: "0750"
+  when: awg_node_role == 'entry'
+
+# --- Домены «напрямую с телефона»: команда client-direct (docs/front-relay.md) ---
+# Список нужен только профилям VLESS, но команда ставится на каждый ENTRY: без
+# FRONT она показывает группы и говорит, что передавать некуда.
+- name: "Установка групп доменов «напрямую с телефона»"
+  ansible.builtin.copy:
+    src: client-direct.txt
+    dest: "{{ awg_client_direct_data_path }}"
+    owner: root
+    group: root
+    mode: "0644"
+  when: awg_node_role == 'entry'
+
+- name: "Установка команды client-direct"
+  ansible.builtin.template:
+    src: client-direct.py.j2
+    dest: /usr/local/sbin/client-direct
+    owner: root
+    group: root
+    mode: "0750"
+  when: awg_node_role == 'entry'
+
+# Куда идёт сайт у AmneziaWG и у VLESS и какой список это решил: только чтение.
+# Общий список «напрямую с телефона» команда берёт у client-direct.
+- name: "Установка команды domain-route"
+  ansible.builtin.template:
+    src: domain-route.py.j2
+    dest: /usr/local/sbin/domain-route
+    owner: root
+    group: root
+    mode: "0750"
+    validate: /usr/bin/python3 -I -m py_compile %s
+  when: awg_node_role == 'entry'
+
+# Домены, которые профили VLESS отправляют напрямую с телефона, разрешает
+# российский DoT: сборщик зон берёт их у команды client-direct, а роль entry_dns
+# собирала зоны до её установки.
+- name: "Российские зоны DNS: домены «напрямую с телефона»"
+  ansible.builtin.command:
+    argv: [/usr/local/sbin/awg-ru-dns-sync]
+  register: operations_client_direct_zones
+  changed_when: "'применены' in operations_client_direct_zones.stdout"
+  when:
+    - awg_node_role == 'entry'
+    - entry_dns_ru_dot_active | default(false) | bool
+
+- name: "Установка модулей systemd передачи списка client-direct на FRONT"
+  ansible.builtin.template:
+    src: "{{ item }}.j2"
+    dest: "/etc/systemd/system/{{ item }}"
+    owner: root
+    group: root
+    mode: "0644"
+  loop:
+    - kalimera-client-direct-push.service
+    - kalimera-client-direct-push.timer
+  when:
+    - awg_node_role == 'entry'
+    - awg_client_direct_front_present | bool
+  notify: Перезагрузить модули systemd для администрирования
+
+- name: "Включение ежечасной передачи списка client-direct на FRONT"
+  ansible.builtin.systemd_service:
+    name: kalimera-client-direct-push.timer
+    enabled: true
+    state: started
+    daemon_reload: true
+  when:
+    - awg_node_role == 'entry'
+    - awg_client_direct_front_present | bool
+
+# FRONT убран из каскада: таймер больше не нужен.
+- name: "Остановка передачи списка client-direct без FRONT"
+  ansible.builtin.systemd_service:
+    name: kalimera-client-direct-push.timer
+    enabled: false
+    state: stopped
+  failed_when: false
+  when:
+    - awg_node_role == 'entry'
+    - not (awg_client_direct_front_present | bool)
+
+- name: "Удаление модулей systemd передачи списка client-direct без FRONT"
+  ansible.builtin.file:
+    path: "/etc/systemd/system/{{ item }}"
+    state: absent
+  loop:
+    - kalimera-client-direct-push.service
+    - kalimera-client-direct-push.timer
+  when:
+    - awg_node_role == 'entry'
+    - not (awg_client_direct_front_present | bool)
+  notify: Перезагрузить модули systemd для администрирования

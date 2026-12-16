@@ -18,17 +18,61 @@
       - exit_warp_interface is match('^[a-z][a-z0-9_-]{0,14}$')
       - exit_warp_interface != exit_awg_interface
       - exit_warp_table | int >= 1
-      - exit_warp_rule_priority | int >= 1
+      - exit_warp_rule_priority | int >= 5
+      - exit_warp_bypass_dscp | int >= 0
+      - exit_warp_bypass_dscp | int <= 63
       - exit_warp_rule_priority | int + 3 < 32766
       - exit_warp_listen_port | int >= 1024
       - exit_warp_listen_port | int <= 65535
       - exit_warp_listen_port | int != exit_awg_listen_port | default(443) | int
+      # То, что сторож сам отвергает при чтении настроек. Без этих проверок
+      # deploy проходил, а сторож с таким значением завершал каждую команду с
+      # ошибкой: правила WARP оставались без присмотра, и exit-warp off не работал.
+      - exit_warp_endpoint_addresses | default([]) | map('string') | map('ansible.utils.ipv4') | select | list | length == exit_warp_endpoint_addresses | default([]) | length
+      - exit_warp_zero_trust_endpoint_addresses | default([]) | map('string') | map('ansible.utils.ipv4') | select | list | length == exit_warp_zero_trust_endpoint_addresses | default([]) | length
+      - exit_warp_wireguard_account in ['consumer', 'zerotrust']
+      - not (exit_warp_zero_trust_enabled | bool) or ((exit_warp_zero_trust_team | string) is match('^[A-Za-z0-9-]{1,63}$'))
+      - exit_warp_endpoint_ports | default([]) | length >= 1
+      - exit_warp_endpoint_ports | map('int') | select('lt', 1) | list | length == 0
+      - exit_warp_endpoint_ports | map('int') | select('gt', 65535) | list | length == 0
+      - exit_warp_start_seconds | int >= 0
+      - exit_warp_masque_port | int >= 1
+      - exit_warp_masque_port | int <= 65535
+      - exit_warp_probe_timeout_seconds | float > 0
       - exit_warp_mss | int <= exit_warp_mtu | int - 40
       - exit_warp_probe_targets | length >= exit_warp_probe_quorum | int
       - exit_warp_probe_quorum | int >= 1
       - exit_warp_fail_threshold | int >= 1
-      - exit_warp_recover_seconds | int >= 1
-      - exit_warp_recover_max_seconds | int >= exit_warp_recover_seconds | int
+      - exit_warp_probe_good_seconds | float > 0
+      - exit_warp_probe_good_seconds | float < exit_warp_probe_slow_seconds | float
+      - exit_warp_quality_half_life_seconds | int >= 1
+      - exit_warp_quality_leave | int > 0
+      - exit_warp_quality_leave | int < exit_warp_quality_return | int
+      - exit_warp_quality_return | int <= 100
+      - exit_warp_hold_base_seconds | int >= 1
+      - exit_warp_hold_base_seconds | int <= exit_warp_hold_max_seconds | int
+      - exit_warp_hold_max_seconds | int <= 3600
+      - exit_warp_hold_slope | float >= 0
+      - exit_warp_penalty_step | int >= 1
+      - exit_warp_penalty_half_life_seconds | int >= 1
+      - exit_warp_lull_factor | float >= 1
+      - exit_warp_lull_max_seconds | int >= 0
+      - exit_warp_lull_window_seconds | int >= 1
+      - exit_warp_drain_seconds | int >= 0
+      - exit_warp_direct_linger_seconds | int >= 0
+      - exit_warp_redial_schedule_seconds | length >= 1
+      - exit_warp_redial_schedule_seconds | map('int') | min >= 1
+      - (exit_warp_redial_schedule_seconds | map('int') | list) == (exit_warp_redial_schedule_seconds | map('int') | sort)
+      - exit_warp_transport_trial_seconds | int >= 1
+      - exit_warp_transport_trial_soon_seconds | int >= 1
+      - exit_warp_transport_backoff_seconds | int >= 1
+      - exit_warp_transport_backoff_seconds | int <= exit_warp_transport_backoff_max_seconds | int
+      - exit_warp_transport_backoff_reset_seconds | int >= 1
+      - exit_warp_notice_direct_seconds | int >= 1
+      - exit_warp_notice_departures | int >= 1
+      - exit_warp_episode_calm_seconds | int >= 1
+      - exit_warp_notice_reminder_seconds | int >= 1
+      - exit_warp_notice_daily_cap | int >= 1
       - (exit_awg_subnet | ansible.utils.ipv4) == exit_awg_subnet
       - ansible_architecture in exit_warp_wgcf_packages
       - exit_warp_wgcf_packages[ansible_architecture].url is match('^https://github.com/ViRb3/wgcf/releases/download/')
@@ -38,8 +82,23 @@
         or (ansible_architecture in exit_warp_masque_packages
             and exit_warp_masque_packages[ansible_architecture].url is match('^https://github.com/Diniboy1123/usque/releases/download/')
             and exit_warp_masque_packages[ansible_architecture].checksum is match('^sha256:[0-9a-f]{64}$'))
-      - exit_warp_masque_give_up_seconds | int >= 1
       - exit_warp_masque_retry_wireguard_seconds | int >= 1
+      # Возврат с MASQUE на WireGuard: сроки, служебный интерфейс, его таблица,
+      # правило (exit_warp_rule_priority + 4) и UDP-порт.
+      - exit_warp_masque_return_after_seconds | int >= 1
+      - exit_warp_masque_return_hold_seconds | int >= 1
+      - exit_warp_masque_return_probe_interval_seconds | int >= 1
+      - exit_warp_masque_return_backoff_max_seconds | int >= exit_warp_masque_return_after_seconds | int
+      - exit_warp_masque_return_quiet_kbps | int >= 0
+      - exit_warp_masque_return_wait_seconds | int >= 0
+      - exit_warp_masque_return_interface is match('^[a-z][a-z0-9_-]{0,14}$')
+      - exit_warp_masque_return_interface not in [exit_warp_interface, exit_awg_interface]
+      - exit_warp_masque_return_table | int >= 1
+      - exit_warp_masque_return_table | int != exit_warp_table | int
+      - exit_warp_rule_priority | int + 4 < 32766
+      - exit_warp_masque_return_listen_port | int >= 1024
+      - exit_warp_masque_return_listen_port | int <= 65535
+      - exit_warp_masque_return_listen_port | int not in [exit_warp_listen_port | int, exit_awg_listen_port | default(443) | int]
       - exit_warp_masque_service_name is match('^[A-Za-z0-9@_.-]+[.]service$')
       - exit_warp_masque_service_name != exit_warp_service_name
     fail_msg: >-
@@ -197,6 +256,7 @@
     owner: root
     group: root
     mode: "0644"
+    timeout: 30
   register: exit_warp_masque_download
   retries: 3
   delay: 10
@@ -354,6 +414,119 @@
     - exit_warp_masque_enabled | bool
     - not (exit_warp_masque_registered | bool)
 
+# --- Включено: регистрация в Zero Trust для WireGuard ---
+
+# Регистрация повторяется, если её нет или она сделана в другой организации.
+# Неудача deploy не останавливает: WireGuard работает на обычной регистрации,
+# сторож говорит об этом в exit-warp status и в Telegram, а следующий
+# kalimera-deploy --resume пробует снова.
+- name: Установка программы регистрации в Zero Trust
+  ansible.builtin.copy:
+    src: kalimera-warp-zero-trust.py
+    dest: "{{ exit_warp_zero_trust_register_path }}"
+    owner: root
+    group: root
+    mode: "0755"
+  when:
+    - awg_node_role == 'exit'
+    - exit_warp_enabled | bool
+    - exit_warp_zero_trust_enabled | bool
+
+- name: Поиск регистрации в Zero Trust
+  ansible.builtin.stat:
+    path: "{{ exit_warp_zero_trust_profile_path }}"
+  register: exit_warp_zero_trust_profile
+  when:
+    - awg_node_role == 'exit'
+    - exit_warp_enabled | bool
+    - exit_warp_zero_trust_enabled | bool
+
+- name: Чтение записи об устройстве Zero Trust
+  ansible.builtin.slurp:
+    src: "{{ exit_warp_zero_trust_account_path }}"
+  register: exit_warp_zero_trust_record
+  failed_when: false
+  no_log: true
+  when:
+    - awg_node_role == 'exit'
+    - exit_warp_enabled | bool
+    - exit_warp_zero_trust_enabled | bool
+    - exit_warp_zero_trust_profile.stat.exists | default(false)
+
+# Из записи берётся только имя организации; токен устройства не выводится.
+- name: Состояние регистрации в Zero Trust
+  ansible.builtin.set_fact:
+    exit_warp_zero_trust_registered: >-
+      {{ (exit_warp_zero_trust_profile.stat.exists | default(false))
+         and ((((exit_warp_zero_trust_record.content | default('') | b64decode) or '{}') | from_json).team
+              | default('') | string | lower)
+             == (exit_warp_zero_trust_team | string | lower) }}
+  no_log: true
+  when:
+    - awg_node_role == 'exit'
+    - exit_warp_enabled | bool
+    - exit_warp_zero_trust_enabled | bool
+
+# Без имени организации или сервисного токена регистрироваться нечем: deploy
+# не останавливается, предупреждение ниже называет причину.
+- name: Данные для регистрации в Zero Trust
+  ansible.builtin.set_fact:
+    exit_warp_zero_trust_ready: >-
+      {{ (exit_warp_zero_trust_team | string) is match('^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$')
+         and (exit_warp_zero_trust_client_id | string | length > 0)
+         and (exit_warp_zero_trust_client_secret | string | length > 0) }}
+    exit_warp_zero_trust_error: ""
+  no_log: true
+  when:
+    - awg_node_role == 'exit'
+    - exit_warp_enabled | bool
+    - exit_warp_zero_trust_enabled | bool
+
+- name: Регистрация устройства в Cloudflare Zero Trust
+  ansible.builtin.include_tasks: register_zerotrust.yml
+  loop: "{{ range(1, exit_warp_register_attempts | int + 1) | list }}"
+  loop_control:
+    loop_var: exit_warp_attempt
+    label: "попытка {{ exit_warp_attempt }}"
+  when:
+    - awg_node_role == 'exit'
+    - exit_warp_enabled | bool
+    - exit_warp_zero_trust_enabled | bool
+    - exit_warp_zero_trust_ready | bool
+    - not (exit_warp_zero_trust_registered | bool)
+
+- name: Предупреждение о несостоявшейся регистрации в Zero Trust
+  ansible.builtin.debug:
+    msg: >-
+      ВНИМАНИЕ: устройство не зарегистрировано в Zero Trust{{
+      (' после ' ~ exit_warp_register_attempts ~ ' попыток'
+       ~ ((': ' ~ exit_warp_zero_trust_error) if (exit_warp_zero_trust_error | default('') | length > 0) else ''))
+      if (exit_warp_zero_trust_ready | bool)
+      else ': в inventory и Vault нет имени организации или сервисного токена (задать заново:
+      kalimera-deploy --resume --enable-warp-zero-trust)' }}. Выход через WARP работает:
+      WireGuard - на обычной регистрации WARP, запасной - MASQUE. Регистрацию
+      повторит следующий запуск kalimera-deploy --resume.
+  when:
+    - awg_node_role == 'exit'
+    - exit_warp_enabled | bool
+    - exit_warp_zero_trust_enabled | bool
+    - not (exit_warp_zero_trust_registered | bool)
+
+# Регистрация в каталоге секретов остаётся; программа регистрации и выбор
+# учётной записи командой exit-warp account не нужны: WireGuard возвращается на
+# обычную регистрацию на каждом EXIT.
+- name: Удаление программы регистрации и выбора учётной записи выключенного Zero Trust
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: absent
+  loop:
+    - "{{ exit_warp_zero_trust_register_path }}"
+    - "{{ exit_warp_data_dir }}/account"
+  when:
+    - awg_node_role == 'exit'
+    - exit_warp_enabled | bool
+    - not (exit_warp_zero_trust_enabled | bool)
+
 # --- Включено: сторож ---
 
 - name: Установка сторожа WARP
@@ -376,6 +549,61 @@
   when:
     - awg_node_role == 'exit'
     - exit_warp_enabled | bool
+
+# Правила и маршруты сторож ставит и снимает по номерам из своих настроек. Если
+# номера или интерфейсы в inventory изменились, прежние правила остались бы
+# ничьими и стояли раньше новых: при отказе WARP сторож сообщал бы «напрямую»,
+# а трафик клиентов и запросы резолвера шли бы в неработающий туннель. Поэтому
+# до записи новых настроек всё снимается по прежним; сторож ставит заново.
+- name: Прежние настройки сторожа WARP
+  ansible.builtin.slurp:
+    src: "{{ exit_warp_config_dir }}/config.json"
+  register: exit_warp_previous_config
+  failed_when: false
+  when:
+    - awg_node_role == 'exit'
+    - exit_warp_enabled | bool
+
+- name: Снятие правил WARP, поставленных по прежним номерам
+  ansible.builtin.command:
+    argv: ["{{ exit_warp_script_path }}", down]
+  vars:
+    exit_warp_previous: "{{ exit_warp_previous_config.content | b64decode | from_json }}"
+  when:
+    - awg_node_role == 'exit'
+    - exit_warp_enabled | bool
+    - exit_warp_previous_config.content is defined
+    - >-
+      (exit_warp_previous.rule_priority | default(exit_warp_rule_priority) | int != exit_warp_rule_priority | int)
+      or (exit_warp_previous.table | default(exit_warp_table) | int != exit_warp_table | int)
+      or (exit_warp_previous.interface | default(exit_warp_interface) != exit_warp_interface)
+      or (exit_warp_previous.transit_interface | default(exit_awg_interface) != exit_awg_interface)
+      or ((exit_warp_previous.masque | default({})).return_interface | default(exit_warp_masque_return_interface)
+          != exit_warp_masque_return_interface)
+      or ((exit_warp_previous.masque | default({})).return_table | default(exit_warp_masque_return_table) | int
+          != exit_warp_masque_return_table | int)
+
+# Выход через WARP мог выключить не оператор, а прерванный deploy (роль security,
+# задача перед снятием правила пересылки): его отметка снимает этот выбор.
+- name: Поиск отметки о выключении выхода через WARP при deploy
+  ansible.builtin.stat:
+    path: "{{ exit_warp_data_dir }}/off-by-deploy"
+  register: exit_warp_off_by_deploy
+  when:
+    - awg_node_role == 'exit'
+    - exit_warp_enabled | bool
+
+- name: Снятие выключения, которое оставил прерванный deploy
+  ansible.builtin.file:
+    path: "{{ exit_warp_data_dir }}/{{ item }}"
+    state: absent
+  loop:
+    - operator
+    - off-by-deploy
+  when:
+    - awg_node_role == 'exit'
+    - exit_warp_enabled | bool
+    - exit_warp_off_by_deploy.stat.exists | default(false)
 
 - name: Настройки сторожа WARP
   ansible.builtin.template:
@@ -485,12 +713,14 @@
 
 # Первая проверка выполняется сразу: интерфейс и постоянные правила появляются
 # до конца deploy. Трафик переходит на WARP позже, когда туннель подтвердит
-# исправность. Код возврата не проверяется: отказ WARP deploy не останавливает.
+# исправность. Отказ WARP deploy не останавливает; останавливает только код 2 -
+# сторож не принял собственные настройки и не выполнит ни одной команды.
 - name: Первая проверка сторожа WARP
   ansible.builtin.command:
     argv: ["{{ exit_warp_script_path }}", tick]
+  register: exit_warp_first_tick
   changed_when: false
-  failed_when: false
+  failed_when: exit_warp_first_tick.rc == 2
   when:
     - awg_node_role == 'exit'
     - exit_warp_enabled | bool
@@ -561,6 +791,7 @@
     - "{{ exit_warp_data_dir }}"
     - "{{ exit_warp_wgcf_path }}"
     - "{{ exit_warp_masque_path }}"
+    - "{{ exit_warp_zero_trust_register_path }}"
     - "{{ exit_warp_masque_archive_path }}"
     - "{{ exit_warp_masque_unpack_dir }}"
     - "{{ exit_warp_modules_load_path }}"

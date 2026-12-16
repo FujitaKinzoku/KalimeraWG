@@ -138,14 +138,14 @@ entry_force_ru_domains: []
 entry_force_exit_domains: []
 entry_direct_domains: []
 
-entry_sing_box_version: "1.14.7"
+entry_sing_box_version: "1.14.9"
 entry_sing_box_packages:
   x86_64:
-    url: https://github.com/SagerNet/sing-box/releases/download/v1.14.7/sing-box_1.14.7_linux_amd64.deb
-    checksum: sha256:152cf57e8a1bea7d492cd65e849e67320ce6b047c189d7a1f13ce55ed984d9e1
+    url: https://github.com/SagerNet/sing-box/releases/download/v1.14.9/sing-box_1.14.9_linux_amd64.deb
+    checksum: sha256:3fd806089fce5c9a157513b52791e504ca2a4d3a939b7af47bf7678d78c76a0c
   aarch64:
-    url: https://github.com/SagerNet/sing-box/releases/download/v1.14.7/sing-box_1.14.7_linux_arm64.deb
-    checksum: sha256:40c615b5ad3ec44704751825bb6910f6084b639f18a62a275f94327dc5951b06
+    url: https://github.com/SagerNet/sing-box/releases/download/v1.14.9/sing-box_1.14.9_linux_arm64.deb
+    checksum: sha256:ac6ef0100cd012a770a5d127fa2555bd0d18b0a783cedde8a6ddb044dde516f0
 entry_ru_tun_stack: gvisor
 entry_ru_endpoint_independent_nat: true
 entry_soax_server: proxy.soax.com
@@ -157,6 +157,27 @@ entry_proxy_port: "{{ entry_soax_port }}"
 entry_ru_tun_address: 172.19.0.1/30
 entry_ru_tun_mtu: 1380
 entry_ru_proxy_enabled: true
+# Автонастройка сессии SOAX (docs/soax-auto.md): постоянная сессия с регионом,
+# городом и оператором и отступлением по шагам. Включается установщиком:
+# kalimera-deploy --resume --enable-soax-auto (он же записывает пакет, места и
+# случайное имя сессии). Ключ API и пароль пакета для входа в сессию - только в
+# Vault: vault_soax_api_key и vault_soax_auto_password. Пароль прежнего входа
+# RU-прокси (vault_proxy_password) автонастройка не меняет: по нему sing-box
+# работает, пока вход в сессию не проверен, и после --disable-soax-auto.
+entry_soax_auto_enabled: false
+# Имя сессии у SOAX; пустое - роль один раз создаёт случайное на ENTRY
+# (/var/lib/kalimera-soax-auto-session-name). У каждого каскада - своё.
+# entry_soax_auto_session_name: ""
+# Шлюз SOAX для входа в постоянную сессию по имени и паролю.
+# entry_soax_auto_proxy_server: proxy.soax.com
+# entry_soax_auto_proxy_port: 1337
+# Баланс аккаунта SOAX и сообщение о низком остатке (нужно право ключа
+# account:read): пороги и прочее - roles/entry_soax_auto/defaults/main.yml.
+# Если аккаунтом пользуются несколько каскадов, сообщать может один:
+# entry_soax_auto_balance_notify: true
+# Отдельный пакет каскада (docs/soax-package.md) записывает установщик:
+# entry_soax_auto_package_name: ""
+# entry_soax_auto_key_id: ""
 
 entry_ru_zone_primary_url: https://www.ipdeny.com/ipblocks/data/aggregated/ru-aggregated.zone
 entry_ru_zone_fallback_url: https://raw.githubusercontent.com/bivlked/amneziawg-installer/2c86966f59d54c0fd0bcf66639c537558a1a0c25/cascade/ru.zone

@@ -1,0 +1,7 @@
+[Service]
+# Локальный rule-set отказов SOAX должен существовать и быть верным до запуска
+# sing-box: без него sing-box не запускается (FATAL при разборе rule-set).
+# restore никогда не завершается ошибкой и при любой беде пишет пустой
+# rule-set; «-» - даже если программы нет, запуск sing-box не останавливается.
+# «+» - с правами root: каталог /run/kalimera-proxy-refusals только для root.
+ExecStartPre=-+{{ entry_proxy_refusals_script_path }} restore

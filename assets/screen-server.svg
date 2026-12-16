@@ -1,0 +1,114 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="813" viewBox="0 0 760 813" role="img" aria-labelledby="title">
+  <title id="title">Экран состояния сервера ENTRY</title>
+  <style>text { font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", "DejaVu Sans Mono", monospace; font-size: 12.13px; fill: #e6edf3; white-space: pre; } .bar { font-size: 12px; fill: #8b949e; }</style>
+  <rect x="0.5" y="0.5" width="759" height="812" rx="10" fill="#0d1117" stroke="#30363d"/>
+  <path d="M0.5,30 L759.5,30" stroke="#30363d" fill="none"/>
+  <path d="M10.5,0.5 H749.5 A10,10 0 0 1 759.5,10.5 V30 H0.5 V10.5 A10,10 0 0 1 10.5,0.5 z" fill="#161b22"/>
+  <circle cx="22" cy="15.0" r="4.5" fill="#484f58"/><circle cx="38" cy="15.0" r="4.5" fill="#484f58"/><circle cx="54" cy="15.0" r="4.5" fill="#484f58"/>
+  <text x="380.0" y="19.0" text-anchor="middle" class="bar">kalimera-status</text>
+  <text x="16.00" y="56.40" fill="#bc8cff" font-weight="700" textLength="72.80" lengthAdjust="spacingAndGlyphs">KalimeraWG</text>
+  <text x="96.08" y="56.40" fill="#8b949e" textLength="14.56" lengthAdjust="spacingAndGlyphs">· </text>
+  <text x="110.64" y="56.40" fill="#f0f6fc" font-weight="700" textLength="123.76" lengthAdjust="spacingAndGlyphs">состояние сервера</text>
+  <text x="634.80" y="56.40" fill="#8b949e" textLength="101.92" lengthAdjust="spacingAndGlyphs">ENTRY · v4.0.0</text>
+  <path d="M16.00,69.83 L736.72,69.83" stroke="#8b949e" stroke-width="2" fill="none"/>
+  <rect x="16.00" y="97.73" width="3.64" height="13.09" fill="#bc8cff"/>
+  <text x="30.56" y="108.06" fill="#39c5cf" font-weight="700" textLength="43.68" lengthAdjust="spacingAndGlyphs">КАСКАД</text>
+  <path d="M81.52,104.27 L736.72,104.27" stroke="#8b949e" stroke-width="1" fill="none"/>
+  <text x="30.56" y="125.28" fill="#8b949e" textLength="138.32" lengthAdjust="spacingAndGlyphs">ENTRY · этот сервер</text>
+  <circle cx="194.36" cy="121.49" r="3.06" fill="#3fb950" stroke="#3fb950" stroke-width="1.2"/>
+  <text x="205.28" y="125.28" textLength="298.48" lengthAdjust="spacingAndGlyphs">kalimera@192.0.2.10:56777 · работает 6 дн</text>
+  <text x="30.56" y="142.50" fill="#8b949e" textLength="94.64" lengthAdjust="spacingAndGlyphs">EXIT основной</text>
+  <circle cx="194.36" cy="138.71" r="3.06" fill="none" stroke="#8b949e" stroke-width="1.2"/>
+  <text x="205.28" y="142.50" fill="#8b949e" textLength="509.60" lengthAdjust="spacingAndGlyphs">198.51.100.20:443 · AmneziaWG kernel · холодный резерв, туннель закрыт</text>
+  <text x="30.56" y="159.72" fill="#8b949e" textLength="101.92" lengthAdjust="spacingAndGlyphs">EXIT резервный</text>
+  <circle cx="194.36" cy="155.93" r="3.06" fill="none" stroke="#8b949e" stroke-width="1.2"/>
+  <text x="205.28" y="159.72" fill="#8b949e" textLength="393.12" lengthAdjust="spacingAndGlyphs">198.51.100.40 · awg4 · холодный резерв, туннель закрыт</text>
+  <text x="30.56" y="176.94" fill="#8b949e" textLength="80.08" lengthAdjust="spacingAndGlyphs">EXIT третий</text>
+  <circle cx="194.36" cy="173.15" r="3.06" fill="#3fb950" stroke="#3fb950" stroke-width="1.2"/>
+  <text x="205.28" y="176.94" textLength="371.28" lengthAdjust="spacingAndGlyphs">203.0.113.60 · awg5 · несёт трафик · задержка 29 мс</text>
+  <text x="30.56" y="194.16" fill="#8b949e" textLength="36.40" lengthAdjust="spacingAndGlyphs">FRONT</text>
+  <circle cx="194.36" cy="190.37" r="3.06" fill="#3fb950" stroke="#3fb950" stroke-width="1.2"/>
+  <text x="205.28" y="194.16" textLength="378.56" lengthAdjust="spacingAndGlyphs">origin.example.com · приём от FRONT на ENTRY активен</text>
+  <text x="30.56" y="211.38" fill="#8b949e" textLength="21.84" lengthAdjust="spacingAndGlyphs">CDN</text>
+  <circle cx="194.36" cy="207.59" r="3.06" fill="#39c5cf" stroke="#39c5cf" stroke-width="1.2"/>
+  <text x="205.28" y="211.38" textLength="240.24" lengthAdjust="spacingAndGlyphs">cdn.example.net · состояние ready</text>
+  <rect x="16.00" y="235.49" width="3.64" height="13.09" fill="#bc8cff"/>
+  <text x="30.56" y="245.82" fill="#39c5cf" font-weight="700" textLength="43.68" lengthAdjust="spacingAndGlyphs">СЕЙЧАС</text>
+  <path d="M81.52,242.03 L736.72,242.03" stroke="#8b949e" stroke-width="1" fill="none"/>
+  <text x="30.56" y="263.04" fill="#8b949e" textLength="50.96" lengthAdjust="spacingAndGlyphs">Клиенты</text>
+  <circle cx="194.36" cy="259.25" r="3.06" fill="#39c5cf" stroke="#39c5cf" stroke-width="1.2"/>
+  <text x="205.28" y="263.04" textLength="393.12" lengthAdjust="spacingAndGlyphs">AmneziaWG: на связи 5 из 7 (основной 4/5 · mobile 1/2)</text>
+  <text x="30.56" y="280.26" fill="#8b949e" textLength="50.96" lengthAdjust="spacingAndGlyphs">Ресурсы</text>
+  <circle cx="194.36" cy="276.47" r="3.06" fill="#3fb950" stroke="#3fb950" stroke-width="1.2"/>
+  <text x="205.28" y="280.26" textLength="334.88" lengthAdjust="spacingAndGlyphs">нагрузка 0.18 на 2 яд. · память 37% · диск 21%</text>
+  <text x="30.56" y="297.48" fill="#8b949e" textLength="87.36" lengthAdjust="spacingAndGlyphs">Конфигурация</text>
+  <circle cx="194.36" cy="293.69" r="3.06" fill="#39c5cf" stroke="#39c5cf" stroke-width="1.2"/>
+  <text x="205.28" y="297.48" textLength="495.04" lengthAdjust="spacingAndGlyphs">ревизия df7eeabd21b9 · версия 4.0.0 · применена 2026-12-15T11:52:38Z</text>
+  <rect x="16.00" y="321.59" width="3.64" height="13.09" fill="#bc8cff"/>
+  <text x="30.56" y="331.92" fill="#39c5cf" font-weight="700" textLength="50.96" lengthAdjust="spacingAndGlyphs">КЛИЕНТЫ</text>
+  <path d="M88.80,328.13 L736.72,328.13" stroke="#8b949e" stroke-width="1" fill="none"/>
+  <text x="30.56" y="349.14" fill="#8b949e" textLength="116.48" lengthAdjust="spacingAndGlyphs">Основной профиль</text>
+  <circle cx="194.36" cy="345.35" r="3.06" fill="#39c5cf" stroke="#39c5cf" stroke-width="1.2"/>
+  <text x="205.28" y="349.14" textLength="218.40" lengthAdjust="spacingAndGlyphs">192.0.2.10:443/UDP · AmneziaWG</text>
+  <text x="30.56" y="366.36" fill="#8b949e" textLength="87.36" lengthAdjust="spacingAndGlyphs">mobile/AWG3+</text>
+  <circle cx="194.36" cy="362.57" r="3.06" fill="#3fb950" stroke="#3fb950" stroke-width="1.2"/>
+  <text x="205.28" y="366.36" textLength="393.12" lengthAdjust="spacingAndGlyphs">192.0.2.10:8443/UDP · AWG 3.1, полный профиль; включён</text>
+  <text x="30.56" y="383.58" fill="#8b949e" textLength="36.40" lengthAdjust="spacingAndGlyphs">VLESS</text>
+  <circle cx="194.36" cy="379.79" r="3.06" fill="#39c5cf" stroke="#39c5cf" stroke-width="1.2"/>
+  <text x="205.28" y="383.58" textLength="334.88" lengthAdjust="spacingAndGlyphs">через FRONT; пользователи: vless-user на FRONT</text>
+  <rect x="16.00" y="407.69" width="3.64" height="13.09" fill="#bc8cff"/>
+  <text x="30.56" y="418.02" fill="#39c5cf" font-weight="700" textLength="101.92" lengthAdjust="spacingAndGlyphs">МАРШРУТЫ И DNS</text>
+  <path d="M139.76,414.23 L736.72,414.23" stroke="#8b949e" stroke-width="1" fill="none"/>
+  <text x="30.56" y="435.24" fill="#8b949e" textLength="116.48" lengthAdjust="spacingAndGlyphs">Основной маршрут</text>
+  <text x="190.72" y="435.24" textLength="262.08" lengthAdjust="spacingAndGlyphs">VPN-клиент → ENTRY → EXIT → Интернет</text>
+  <text x="30.56" y="452.46" fill="#8b949e" textLength="65.52" lengthAdjust="spacingAndGlyphs">RU-трафик</text>
+  <text x="190.72" y="452.46" textLength="211.12" lengthAdjust="spacingAndGlyphs">VPN-клиент → ENTRY → Интернет</text>
+  <text x="30.56" y="469.68" fill="#8b949e" textLength="43.68" lengthAdjust="spacingAndGlyphs">RU DNS</text>
+  <text x="190.72" y="469.68" textLength="436.80" lengthAdjust="spacingAndGlyphs">Unbound DoT напрямую с ENTRY: 192.0.2.53@853#dns.example.com</text>
+  <text x="30.56" y="486.90" fill="#8b949e" textLength="87.36" lengthAdjust="spacingAndGlyphs">Основной DNS</text>
+  <text x="190.72" y="486.90" textLength="342.16" lengthAdjust="spacingAndGlyphs">Unbound DoT: 198.51.100.53@853#dns.example.net,</text>
+  <text x="190.72" y="504.12" textLength="232.96" lengthAdjust="spacingAndGlyphs">203.0.113.53@853#dns.example.org</text>
+  <text x="30.56" y="521.34" fill="#8b949e" textLength="21.84" lengthAdjust="spacingAndGlyphs">MTU</text>
+  <circle cx="194.36" cy="517.55" r="3.06" fill="#3fb950" stroke="#3fb950" stroke-width="1.2"/>
+  <text x="205.28" y="521.34" textLength="444.08" lengthAdjust="spacingAndGlyphs">внешний PMTU 1500 · туннель 1368 · клиенты 1368 · mobile 1368</text>
+  <rect x="16.00" y="545.45" width="3.64" height="13.09" fill="#bc8cff"/>
+  <text x="30.56" y="555.78" fill="#39c5cf" font-weight="700" textLength="72.80" lengthAdjust="spacingAndGlyphs">КОМПОНЕНТЫ</text>
+  <path d="M110.64,551.99 L612.96,551.99" stroke="#8b949e" stroke-width="1" fill="none"/>
+  <text x="620.24" y="555.78" fill="#8b949e" textLength="116.48" lengthAdjust="spacingAndGlyphs">включено 8 из 19</text>
+  <circle cx="34.20" cy="569.21" r="3.06" fill="#3fb950" stroke="#3fb950" stroke-width="1.2"/>
+  <text x="45.12" y="573.00" textLength="101.92" lengthAdjust="spacingAndGlyphs">Резервный EXIT</text>
+  <text x="307.20" y="573.00" textLength="50.96" lengthAdjust="spacingAndGlyphs">включён</text>
+  <circle cx="34.20" cy="586.43" r="3.06" fill="#3fb950" stroke="#3fb950" stroke-width="1.2"/>
+  <text x="45.12" y="590.22" textLength="80.08" lengthAdjust="spacingAndGlyphs">Третий EXIT</text>
+  <text x="307.20" y="590.22" textLength="50.96" lengthAdjust="spacingAndGlyphs">включён</text>
+  <circle cx="34.20" cy="603.65" r="3.06" fill="#3fb950" stroke="#3fb950" stroke-width="1.2"/>
+  <text x="45.12" y="607.44" textLength="109.20" lengthAdjust="spacingAndGlyphs">Холодный резерв</text>
+  <text x="307.20" y="607.44" textLength="50.96" lengthAdjust="spacingAndGlyphs">включён</text>
+  <circle cx="34.20" cy="620.87" r="3.06" fill="#3fb950" stroke="#3fb950" stroke-width="1.2"/>
+  <text x="45.12" y="624.66" textLength="189.28" lengthAdjust="spacingAndGlyphs">Выбор самого быстрого пути</text>
+  <text x="307.20" y="624.66" textLength="50.96" lengthAdjust="spacingAndGlyphs">включён</text>
+  <circle cx="34.20" cy="638.09" r="3.06" fill="#3fb950" stroke="#3fb950" stroke-width="1.2"/>
+  <text x="45.12" y="641.88" textLength="196.56" lengthAdjust="spacingAndGlyphs">Выход через Cloudflare WARP</text>
+  <text x="307.20" y="641.88" textLength="50.96" lengthAdjust="spacingAndGlyphs">включён</text>
+  <circle cx="34.20" cy="655.31" r="3.06" fill="#3fb950" stroke="#3fb950" stroke-width="1.2"/>
+  <text x="45.12" y="659.10" textLength="160.16" lengthAdjust="spacingAndGlyphs">Уведомления в Telegram</text>
+  <text x="307.20" y="659.10" textLength="58.24" lengthAdjust="spacingAndGlyphs">включены</text>
+  <circle cx="34.20" cy="672.53" r="3.06" fill="#3fb950" stroke="#3fb950" stroke-width="1.2"/>
+  <text x="45.12" y="676.32" textLength="232.96" lengthAdjust="spacingAndGlyphs">Резервный вход VLESS через FRONT</text>
+  <text x="307.20" y="676.32" textLength="50.96" lengthAdjust="spacingAndGlyphs">включён</text>
+  <circle cx="34.20" cy="689.75" r="3.06" fill="#3fb950" stroke="#3fb950" stroke-width="1.2"/>
+  <text x="45.12" y="693.54" textLength="145.60" lengthAdjust="spacingAndGlyphs">Профиль mobile/AWG3+</text>
+  <text x="307.20" y="693.54" textLength="50.96" lengthAdjust="spacingAndGlyphs">включён</text>
+  <circle cx="34.20" cy="706.97" r="3.06" fill="none" stroke="#8b949e" stroke-width="1.2"/>
+  <text x="45.12" y="710.76" fill="#8b949e" textLength="211.12" lengthAdjust="spacingAndGlyphs">Запасной транспорт внутри TLS</text>
+  <text x="307.20" y="710.76" fill="#8b949e" textLength="58.24" lengthAdjust="spacingAndGlyphs">выключен</text>
+  <text x="59.68" y="727.98" fill="#8b949e" textLength="378.56" lengthAdjust="spacingAndGlyphs">kalimera-deploy --resume --enable-fallback-transport</text>
+  <circle cx="34.20" cy="741.41" r="3.06" fill="none" stroke="#8b949e" stroke-width="1.2"/>
+  <text x="45.12" y="745.20" fill="#8b949e" textLength="247.52" lengthAdjust="spacingAndGlyphs">Уход с пути, который теряет пакеты</text>
+  <text x="307.20" y="745.20" fill="#8b949e" textLength="58.24" lengthAdjust="spacingAndGlyphs">выключен</text>
+  <text x="59.68" y="762.42" fill="#8b949e" textLength="327.60" lengthAdjust="spacingAndGlyphs">kalimera-deploy --resume --enable-loss-switch</text>
+  <circle cx="34.20" cy="775.85" r="3.06" fill="none" stroke="#8b949e" stroke-width="1.2"/>
+  <text x="45.12" y="779.64" fill="#8b949e" textLength="123.76" lengthAdjust="spacingAndGlyphs">Обратная проверка</text>
+  <text x="307.20" y="779.64" fill="#8b949e" textLength="65.52" lengthAdjust="spacingAndGlyphs">выключена</text>
+  <text x="59.68" y="796.86" fill="#8b949e" textLength="342.16" lengthAdjust="spacingAndGlyphs">kalimera-deploy --resume --enable-reverse-probe</text>
+</svg>

@@ -1123,7 +1123,7 @@ class InstallerColdTests(InstallerCase):
         ).read_text(encoding="utf-8")
         self.assertIn("'--resume --enable-cold-standby'|'--resume --disable-cold-standby'|", gateway)
         self.assertIn("--enable-cold-standby, --disable-cold-standby,", gateway)
-        self.assertIn("transport-drill, speed, check'", gateway)
+        self.assertIn("transport-drill, speed, check; ПУТЬ - primary, standby или third'", gateway)
 
     def test_flags_work_only_with_resume_and_one_at_a_time(self) -> None:
         source = (ROOT / "scripts" / "lib" / "interactive_deploy.py").read_text(encoding="utf-8")
@@ -1136,7 +1136,7 @@ class InstallerColdTests(InstallerCase):
         self.assertIn("нет · действует вместе с резервным EXIT", source)
 
     def test_clean_install_has_the_mode_without_a_question(self) -> None:
-        with mock.patch.object(deploy, "prompt_bool", side_effect=[True, False, True, False, False]) as asked, \
+        with mock.patch.object(deploy, "prompt_bool", side_effect=[True, False, False, True, False, False]) as asked, \
                 mock.patch.object(deploy, "ask_install_standby_exit", return_value=object()), \
                 mock.patch.object(deploy, "ui_panel"), mock.patch("builtins.print"):
             result = deploy.ask_install_resilience("exit.invalid", {22}, set(), True)
@@ -1147,13 +1147,17 @@ class InstallerColdTests(InstallerCase):
 
     def test_clean_install_writes_only_a_refusal(self) -> None:
         # Отказаться можно в подробных вопросах мастера.
-        answers = [True, False, False, True, True, True, False, False, False]
+        # После холодного резерва - выбор самого быстрого пути.
+        # После запасного транспорта - третий EXIT (нет).
+        answers = [True, False, False, False, True, True, True, False, True, False, False]
         with mock.patch.object(deploy, "prompt_bool", side_effect=answers) as asked, \
                 mock.patch.object(deploy, "ask_install_standby_exit", return_value=object()), \
                 mock.patch.object(deploy, "ui_panel"), mock.patch("builtins.print"):
             result = deploy.ask_install_resilience("exit.invalid", {22}, set(), True)
         self.assertFalse(result.cold_standby)
-        self.assertTrue(asked.call_args_list[-3].args[0].startswith("Холодный резерв"))
+        self.assertTrue(result.fastest_path)
+        self.assertTrue(asked.call_args_list[-4].args[0].startswith("Холодный резерв"))
+        self.assertEqual(asked.call_args_list[-3].args[0], deploy.FASTEST_PATH_QUESTION)
         self.enable()
         calls: list[bool] = []
         with mock.patch.object(deploy, "enable_standby_exit"), \
@@ -1161,10 +1165,12 @@ class InstallerColdTests(InstallerCase):
                 mock.patch.object(deploy, "ensure_admin_account_material"), \
                 mock.patch.object(deploy, "set_loss_switch"), \
                 mock.patch.object(deploy, "set_dns_via_exit"), \
+                mock.patch.object(deploy, "set_fastest_path") as fastest, \
                 mock.patch.object(deploy, "set_cold_standby",
                                   side_effect=lambda _inventory, enabled: calls.append(enabled)):
             deploy.apply_install_resilience(self.production, self.vault_password, self.root, result)
             self.assertEqual(calls, [False])
+            fastest.assert_called_once_with(self.production, True)
             deploy.apply_install_resilience(
                 self.production, self.vault_password, self.root, result._replace(cold_standby=True)
             )

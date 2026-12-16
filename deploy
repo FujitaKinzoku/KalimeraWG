@@ -10,6 +10,43 @@ if [[ $# -eq 1 && $1 == --version ]]; then
     exit 0
 fi
 
+# kalimera-deploy --attach только читает файл состояния и журнал идущего deploy:
+# ни пакетов управляющего окружения, ни пароля Vault ему не нужно, и окружение,
+# которым пользуется идущий deploy, он не трогает.
+if [[ $# -eq 1 && $1 == --attach ]]; then
+    attach_python=python3
+    [[ -x "$controller_venv/bin/python" ]] && attach_python="$controller_venv/bin/python"
+    exec "$attach_python" -I "$repo_root/scripts/lib/deploy_detach.py" --attach
+fi
+
+# deploy --settings [ИМЯ | --all] только читает inventory: слои настроек каскада
+# (kalimera-settings layers). Ни пакетов управляющего окружения, ни блокировки
+# deploy, ни пароля Vault ему не нужно, и окружение идущего deploy он не трогает.
+if [[ ${1:-} == --settings ]]; then
+    settings_python=python3
+    [[ -x "$controller_venv/bin/python" ]] && settings_python="$controller_venv/bin/python"
+    settings_arguments=()
+    case "$#:${2:-}" in
+        1:) ;;
+        2:--all|2:--json) settings_arguments=("$2") ;;
+        2:-*)
+            printf 'Использование: deploy --settings [ИМЯ | --all]\n' >&2
+            exit 2
+            ;;
+        2:*) settings_arguments=(--name "$2") ;;
+        *)
+            printf 'Использование: deploy --settings [ИМЯ | --all]\n' >&2
+            exit 2
+            ;;
+    esac
+    if [[ ! -f "$repo_root/inventory/production/hosts.yml" ]]; then
+        printf 'Не найден production inventory: слои настроек показывает контроллер каскада после установки.\n' >&2
+        exit 1
+    fi
+    exec "$settings_python" -I "$repo_root/scripts/lib/settings_layers.py" \
+        --inventory "$repo_root/inventory/production" --roles "$repo_root/roles" "${settings_arguments[@]}"
+fi
+
 install_controller_packages() {
     packages=(python3 python3-venv openssh-client openssl sshpass ssss)
     if [[ "$(id -u)" -eq 0 ]]; then
@@ -49,10 +86,19 @@ if [[ ! -x "$controller_venv/bin/python" ]]; then
     python3 -m venv "$controller_venv"
 fi
 
-"$controller_venv/bin/python" -m pip install --disable-pip-version-check -q \
-    --require-hashes -r "$repo_root/requirements.lock"
-"$controller_venv/bin/ansible-galaxy" collection install \
-    -r "$repo_root/requirements.yml" >/dev/null
+# Пока идёт другой kalimera-deploy (с терминалом или уже без него), его окружение
+# не обновляется: pip и ansible-galaxy поменяли бы пакеты под работающим
+# ansible-playbook. Блокировку держат и перезагрузка каскада, еженедельное окно и
+# резервная копия контроллера: проверка называет, что именно идёт. Сам установщик
+# дальше скажет, можно ли ему запуститься.
+if running="$("$controller_venv/bin/python" -I "$repo_root/scripts/lib/deploy_detach.py" --deploy-running)"; then
+    printf 'Идёт %s: управляющее окружение не обновляется.\n' "${running:-другой kalimera-deploy}" >&2
+else
+    "$controller_venv/bin/python" -m pip install --disable-pip-version-check -q \
+        --require-hashes -r "$repo_root/requirements.lock"
+    "$controller_venv/bin/ansible-galaxy" collection install \
+        -r "$repo_root/requirements.yml" >/dev/null
+fi
 
 # Ansible формирует шаблоны и модули во временном каталоге управляющего узла, и
 # в них попадают секреты: ключи туннелей, доли ключа хранилища. По умолчанию это
@@ -64,6 +110,12 @@ if [[ $EUID -eq 0 && -z "${ANSIBLE_LOCAL_TEMP:-}" && -d /run && -w /run ]]; then
     fi
 fi
 
+# Ожидание SSH и запроса sudo на сервере (по умолчанию 10 секунд, sudo ждут
+# timeout+2). На нагруженном сервере deploy падал с ошибкой «Timeout (12s)
+# waiting for privilege escalation prompt». ansible.cfg действует, только если
+# запуск идёт из каталога репозитория; здесь то же значение задаётся при любом
+# каталоге. ANSIBLE_TIMEOUT, заданный владельцем, не трогается.
+export ANSIBLE_TIMEOUT="${ANSIBLE_TIMEOUT:-30}"
 export PATH="$controller_venv/bin:$PATH"
 exec "$controller_venv/bin/python" \
     "$repo_root/scripts/lib/interactive_deploy.py" --repo-root "$repo_root" "$@"

@@ -1,0 +1,11 @@
+[Unit]
+Description=Ежечасная передача списка «напрямую с телефона» на FRONT
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=1h
+RandomizedDelaySec=5min
+Unit=kalimera-client-direct-push.service
+
+[Install]
+WantedBy=timers.target

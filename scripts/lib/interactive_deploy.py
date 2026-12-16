@@ -10,6 +10,7 @@ import binascii
 import contextlib
 import getpass
 import hashlib
+import importlib.util
 import io
 import ipaddress
 import json
@@ -20,6 +21,7 @@ import secrets
 import shutil
 import signal
 import socket
+import threading
 import ssl
 import stat
 import subprocess
@@ -27,9 +29,11 @@ import sys
 import tempfile
 import textwrap
 import time
+import urllib.parse
 import urllib.request
 import uuid
 import zoneinfo
+from collections.abc import Callable
 from pathlib import Path
 from typing import NamedTuple
 
@@ -42,8 +46,55 @@ from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
 # Соседний модуль: программа запускается как файл, а тесты загружают её по пути,
 # поэтому каталог добавляется в путь поиска явно.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import cascade_state  # noqa: E402
 import controller_backup  # noqa: E402
+import deploy_detach  # noqa: E402
 import deploy_progress  # noqa: E402
+
+# Запуск установщика: блокировка, файл состояния для kalimera-deploy --attach и
+# защищённая фаза, в которой обрыв SSH не останавливает deploy (deploy_detach).
+SESSION = deploy_detach.SESSION
+
+# Серверы, отложенные в этом запуске (--skip-unreachable): они не ответили по
+# SSH, и запуск идёт без них. Это могут быть только резервный EXIT и FRONT:
+# ENTRY и основной EXIT держат основной путь трафика, и без любого из них
+# применять нечего. Отложенный сервер остаётся на прежней ревизии и получает
+# нынешнюю при следующем обычном запуске; до тех пор cascade-check называет его
+# отставшим.
+DEFERRED_HOSTS: list[str] = []
+# Серверы EXIT, которыми в этом запуске управляют через туннель (--via-tunnel):
+# имя сервера в inventory и его адрес внутри туннеля. Публичный адрес такого
+# сервера по SSH не отвечает (бан адреса, заморозка TCP к сети хостера), а туннель
+# работает. Ansible и проверки установщика входят на него по адресу внутри
+# туннеля; ключ узла сверяется с записанным для публичного адреса.
+TUNNEL_HOSTS: dict[str, str] = {}
+# Настройка ssh для Ansible на время такого запуска.
+TUNNEL_SSH_CONFIG = Path("/run/kalimera-deploy-tunnel.ssh")
+EXIT_PATH_SCRIPT = Path("/usr/local/sbin/kalimera-exit-path")
+# Туннель пути в холодном резерве открывается на 180 секунд; пока идёт запуск
+# через туннель, он открывается заново раз в две минуты.
+TUNNEL_HOLD_REFRESH_SECONDS = 120
+# Отметка роли ENTRY: конфигурация туннеля изменилась, но в запуске через туннель
+# не установлена (entry_awg_deferred_marker).
+TUNNEL_CONFIG_DEFERRED = Path("/var/lib/awg-iac/tunnel-config-deferred")
+# С ключом --via-tunnel выполняется только обычное применение: эти параметры
+# запуска операцией не являются и сами ничего не записывают. --skip-unreachable
+# нужен, когда вместе с публичным адресом EXIT не отвечает ещё и другой сервер.
+VIA_TUNNEL_PLAIN_ARGUMENTS = frozenset(
+    {"help", "repo_root", "resume", "via_tunnel", "no_address_check", "skip_unreachable"}
+)
+# Проверка адреса EXIT объёмом. К сетям части зарубежных хостеров соединение
+# открывается и молча замирает после первых ~16 КБ, а адрес может быть закрыт
+# целиком ещё с прежнего владельца. Короткая команда по SSH при этом проходит.
+# Поэтому по SSH передаётся столько байт в каждую сторону, сколько заведомо
+# больше порога. Выключатель - ключ --no-address-check. Проверка - свойство одного
+# запуска: её включает run_installer() по своим ключам и выключает конец main().
+# Функции установщика, вызванные не из запуска, сами в сеть не ходят.
+ADDRESS_CHECK_BYTES = 262144
+ADDRESS_CHECK_ENABLED = False
+# Сколько секунд ждать передачу в одну сторону. Замершее соединение ssh закрывает
+# сам через 15 секунд тишины; срок нужен на случай, когда молчит сама команда.
+ADDRESS_CHECK_TIMEOUT = 90
 
 
 def fail(message: str) -> None:
@@ -701,9 +752,20 @@ def update_production_vault(
     try:
         secure_write(temporary, encrypted)
         os.replace(temporary, vault_path)
-        vault_path.chmod(0o600)
     finally:
         temporary.unlink(missing_ok=True)
+    # Файл уже заменён: новое содержимое в Vault, и ошибка прав его не отменяет
+    # (временный файл создан с правами 0600, так что они и так прежние).
+    try:
+        vault_path.chmod(0o600)
+    except OSError as error:
+        # Терминала уже может не быть (обрыв SSH): ошибка печати не должна
+        # выглядеть как незаписанный Vault - ключ в нём уже новый.
+        with contextlib.suppress(OSError, ValueError):
+            print(
+                f"Vault записан, но права 0600 на {vault_path} не установлены ({error.strerror or error}): "
+                f"проверьте их - chmod 600 {vault_path}."
+            )
     return True
 
 
@@ -906,6 +968,59 @@ def finish_initial_clients(production: Path, vault_password: Path, clients_dir: 
     return names
 
 
+class StagedRun:
+    """Общий запуск нескольких функций: что ждёт записи в production inventory.
+
+    В таком запуске функции меняют не сам inventory, а его копию: пока владелец не
+    ответил на последний вопрос, настоящие файлы остаются прежними. Сообщение об
+    изменении, действие вне inventory и установка ключа на новый сервер поэтому
+    откладываются до записи.
+    """
+
+    def __init__(self) -> None:
+        self.notes: list[str] = []
+        self.actions: list[tuple[Callable[..., object], tuple[object, ...]]] = []
+        self.standby: StandbyExitServer | None = None
+        # Третий EXIT, названный в этом запуске: ключ ставится после вопросов.
+        self.third: StandbyExitServer | None = None
+        # Ключи SOAX, выпущенные в этом запуске (docs/soax-package.md): их секрет
+        # только в копии inventory, и при остановке до записи они остаются у SOAX.
+        self.soax_keys: list[str] = []
+
+    def stop_note(self, note: str) -> str:
+        """Сообщение об остановке до записи и о том, что уже сделано у SOAX."""
+        if not self.soax_keys:
+            return note
+        return (
+            note + " У SOAX в этом запуске уже выпущен " + "; ".join(self.soax_keys) + ". Его секрет "
+            "был только в копии inventory и удалён вместе с ней, повторный запуск выпустит новый "
+            "ключ: этот отзовите в кабинете SOAX → Settings → API keys."
+        ).strip()
+
+
+# Не None, только пока apply_feature_switches задаёт вопросы общего запуска.
+STAGED_RUN: StagedRun | None = None
+
+
+def inventory_updated(message: str) -> None:
+    """Сообщить, что production inventory изменён.
+
+    В общем запуске нескольких функций сообщение печатается после настоящей записи.
+    """
+    if STAGED_RUN is None:
+        print(message)
+    else:
+        STAGED_RUN.notes.append(message)
+
+
+def outside_inventory(action: Callable[..., object], *arguments: object) -> None:
+    """Выполнить действие вне inventory: сразу, а в общем запуске - после записи."""
+    if STAGED_RUN is None:
+        action(*arguments)
+    else:
+        STAGED_RUN.actions.append((action, arguments))
+
+
 PROXY_SCOPES = ("all", "selected")
 _PROXY_HOST_RE = re.compile(r"^[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$")
 
@@ -1025,16 +1140,24 @@ def enable_ru_proxy(production: Path, vault_password: Path) -> bool:
     else:
         print(f"Прокси отвечает, внешний адрес: {external_ip}")
 
-    expected_ip = prompt(
-        "Ожидаемый внешний IPv4 прокси; пусто - не проверять (нужно для прокси со сменой адреса)",
-        "",
-    ).strip()
+    # С автонастройкой SOAX адрес выхода меняется при каждой смене узла сессии:
+    # заданный ожидаемый адрес проваливал бы каждую проверку сторожа, и прокси
+    # навсегда оставался бы в обходе. Вопрос не задаётся, значение пустое.
+    expected_ip = ""
+    if not entry_vars.get(SOAX_AUTO_KEY):
+        expected_ip = prompt(
+            "Ожидаемый внешний IPv4 прокси; пусто - не проверять (нужно для прокси со сменой адреса)",
+            "",
+        ).strip()
     if expected_ip:
         try:
             expected_ip = str(ipaddress.IPv4Address(expected_ip))
         except ValueError:
             fail("Ожидаемый внешний адрес должен быть IPv4-адресом")
-    current_scope = str(entry_vars.get("entry_ru_proxy_scope", "selected"))
+    # Без записи в inventory область - all, как в роли: каскад, установленный до
+    # появления областей, после смены пароля прокси не должен молча перейти с
+    # «весь российский трафик через прокси» на «только списки».
+    current_scope = str(entry_vars.get("entry_ru_proxy_scope", "all"))
     scope = prompt_proxy_scope(
         current_scope if already_enabled and current_scope in PROXY_SCOPES else "selected"
     )
@@ -1056,12 +1179,12 @@ def enable_ru_proxy(production: Path, vault_password: Path) -> bool:
         entry_vars.update(updates)
         yaml_write(entry_path, entry_vars)
     if scope == "selected":
-        print(
+        inventory_updated(
             "Production inventory обновлён: RU-прокси включён для выбранных адресов. "
             "После deploy добавьте их на ENTRY: proxy-domain add ДОМЕН, proxy-address add АДРЕС."
         )
     else:
-        print("Production inventory обновлён: RU-прокси включён для всего российского трафика.")
+        inventory_updated("Production inventory обновлён: RU-прокси включён для всего российского трафика.")
     return entry_changed or vault_changed
 
 
@@ -1076,7 +1199,7 @@ def disable_ru_proxy(production: Path) -> bool:
         return False
     entry_vars["entry_ru_proxy_enabled"] = False
     yaml_write(entry_path, entry_vars)
-    print(
+    inventory_updated(
         "Production inventory обновлён: RU-прокси выключен. Списки proxy-domain и "
         "proxy-address сохраняются на ENTRY и снова начнут действовать после включения."
     )
@@ -1175,7 +1298,7 @@ def enable_telegram_monitor(production: Path, vault_password: Path) -> bool:
     if vars_changed:
         all_vars["awg_telegram_monitor_enabled"] = True
         yaml_write(all_vars_path, all_vars)
-    print(
+    inventory_updated(
         "Production inventory обновлён: Telegram-уведомления включены. "
         "После deploy проверьте отправку командой telegram-test."
     )
@@ -1198,7 +1321,7 @@ def disable_telegram_monitor(production: Path, vault_password: Path) -> bool:
         remove=("vault_telegram_bot_token", "vault_telegram_chat_id"),
     )
     if vars_changed or vault_changed:
-        print("Production inventory обновлён: Telegram-уведомления выключены, токен бота удалён из Vault.")
+        inventory_updated("Production inventory обновлён: Telegram-уведомления выключены, токен бота удалён из Vault.")
     else:
         print("Telegram-уведомления уже выключены.")
     return vars_changed or vault_changed
@@ -1225,7 +1348,7 @@ def set_dns_via_exit(production: Path, enabled: bool) -> bool:
         return False
     all_vars["entry_dns_default_via_exit"] = enabled
     yaml_write(all_vars_path, all_vars)
-    print(
+    inventory_updated(
         "Production inventory обновлён: зарубежные имена будет разрешать резолвер EXIT "
         "внутри туннеля."
         if enabled
@@ -1250,8 +1373,8 @@ EXIT_WARP_NOTICE = [
     "Сайты увидят адреса Cloudflare. Часть сайтов показывает таким адресам проверку",
     "«вы не робот» или отказывает во входе.",
     "Пока WARP неисправен, трафик сам идёт напрямую, с собственного адреса сервера,",
-    "и возвращается на WARP, когда тот снова работает. О каждом таком переходе",
-    "приходит уведомление в Telegram, если оно настроено. Описание: docs/exit-warp.md.",
+    "и возвращается на WARP, когда тот снова работает. О затяжных перебоях WARP",
+    "приходит сообщение в Telegram, если он настроен. Описание: docs/exit-warp.md.",
 ]
 EXIT_WARP_QUESTION = "Принять условия Cloudflare WARP и включить выход через WARP"
 
@@ -1291,7 +1414,7 @@ def set_exit_warp(production: Path, enabled: bool) -> bool:
         return False
     all_vars[EXIT_WARP_KEY] = enabled
     yaml_write(all_vars_path, all_vars)
-    print(
+    inventory_updated(
         "Production inventory обновлён: выход через WARP включён; устройство WARP на "
         "каждом EXIT зарегистрирует и сторожа поставит текущий deploy."
         if enabled
@@ -1299,6 +1422,123 @@ def set_exit_warp(production: Path, enabled: bool) -> bool:
         "интерфейс на каждом EXIT снимет текущий deploy. Регистрация WARP на серверах остаётся."
     )
     return True
+
+
+ZERO_TRUST_KEY = "exit_warp_zero_trust_enabled"
+ZERO_TRUST_TEAM_KEY = "exit_warp_zero_trust_team"
+ZERO_TRUST_VAULT_KEYS = ("vault_exit_warp_zero_trust_client_id", "vault_exit_warp_zero_trust_client_secret")
+ZERO_TRUST_TEAM_PATTERN = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?")
+ZERO_TRUST_CLIENT_ID_PATTERN = re.compile(r"[0-9a-f]{32}\.access")
+# Что владелец должен знать до перевода WireGuard на Zero Trust (docs/exit-warp.md).
+ZERO_TRUST_NOTICE = [
+    "WireGuard на каждом EXIT будет работать через устройство вашей организации",
+    "Cloudflare Zero Trust, а не на бесплатной регистрации WARP. MASQUE остаётся",
+    "на обычной регистрации и служит запасным протоколом: если Zero Trust не",
+    "отвечает, сторож сам переходит на MASQUE, а потом возвращается.",
+    "Договор подписки Cloudflare (п. 2.2.1(j)) запрещает без письменного",
+    "разрешения использовать сервисы, чтобы предоставлять VPN или похожие",
+    "прокси-услуги. Организация привязана к вашей почте и карте: если Cloudflare",
+    "её заблокирует, Zero Trust перестанет работать сразу на всех EXIT, и трафик",
+    "уйдёт на MASQUE.",
+    "Шлюз Zero Trust по умолчанию записывает DNS, соединения и HTTP. Запись",
+    "выключается в Traffic controls > Traffic settings > Traffic logging.",
+    "Для регистрации серверов нужен сервисный токен: Access controls > Service",
+    "credentials > Service Tokens, и правило с действием Service Auth для него в",
+    "Team & Resources > Devices > Device enrollment permissions. Токен хранится",
+    "в Vault на ENTRY. Описание: docs/exit-warp.md, раздел «Zero Trust».",
+]
+ZERO_TRUST_QUESTION = "Принять условия Cloudflare Zero Trust и перевести WireGuard на Zero Trust"
+
+
+def prompt_zero_trust_credentials() -> tuple[str, str, str]:
+    """Имя организации и сервисный токен Zero Trust; проверка вида, как у программы регистрации."""
+    team = prompt("Имя организации Zero Trust (team name, как в Zero Trust > Settings)").strip()
+    if not ZERO_TRUST_TEAM_PATTERN.fullmatch(team):
+        fail("Имя организации Zero Trust: латинские буквы, цифры и дефис, без точек и пробелов")
+    client_id = re.sub(r"(?i)^cf-access-client-id:\s*", "", prompt("Client ID сервисного токена").strip())
+    if not ZERO_TRUST_CLIENT_ID_PATTERN.fullmatch(client_id):
+        fail("Client ID сервисного токена - 32 шестнадцатеричных знака и .access, например 0123...cdef.access")
+    secret = re.sub(
+        r"(?i)^cf-access-client-secret:\s*", "", prompt_secret("Client Secret сервисного токена (ввод скрыт): ").strip(),
+    )
+    if not secret or len(secret) > 512 or any(ord(char) < 33 or ord(char) == 127 for char in secret):
+        fail("Client Secret сервисного токена пуст или содержит пробелы и управляющие знаки")
+    return team, client_id, secret
+
+
+def enable_warp_zero_trust(production: Path, vault_password: Path) -> bool:
+    """Перевести WireGuard выхода через WARP на Zero Trust; повторный запуск заменяет токен.
+
+    Выход через WARP должен быть включён (можно этим же запуском:
+    --enable-exit-warp --enable-warp-zero-trust). Без терминала команда
+    отказывает: условия и токен спрашиваются у владельца.
+    """
+    all_vars_path = production / "group_vars" / "all" / "main.yml"
+    if not all_vars_path.is_file():
+        fail("Для настройки Zero Trust нужен production inventory")
+    all_vars = load_yaml(all_vars_path)
+    if not all_vars.get(EXIT_WARP_KEY, False):
+        fail(
+            "Zero Trust - учётная запись WireGuard выхода через WARP, а он выключен. Включите оба "
+            "одним запуском: kalimera-deploy --resume --enable-exit-warp --enable-warp-zero-trust"
+        )
+    if not all_vars.get("exit_warp_masque_enabled", True):
+        fail(
+            "Zero Trust работает с запасным протоколом MASQUE, а он выключен "
+            "(exit_warp_masque_enabled: false): если Zero Trust не ответит, трафику некуда уйти, кроме "
+            "прямого выхода. Уберите exit_warp_masque_enabled: false из group_vars/all/main.yml и повторите"
+        )
+    if not stdin_is_terminal():
+        fail(
+            "Zero Trust включается только в терминале: установщик показывает условия Cloudflare и "
+            "спрашивает сервисный токен. Запустите: kalimera-deploy --resume --enable-warp-zero-trust"
+        )
+    already = bool(all_vars.get(ZERO_TRUST_KEY, False))
+    if already:
+        print("Zero Trust уже включён: введённые имя организации и токен заменят текущие.")
+    else:
+        ui_panel("ZERO TRUST ДЛЯ WARP", ZERO_TRUST_NOTICE, "yellow")
+        if not prompt_bool(ZERO_TRUST_QUESTION, False):
+            print("WireGuard остаётся на обычной регистрации WARP.")
+            raise SystemExit(0)
+    team, client_id, secret = prompt_zero_trust_credentials()
+    vault_changed = update_production_vault(
+        production, vault_password,
+        {ZERO_TRUST_VAULT_KEYS[0]: client_id, ZERO_TRUST_VAULT_KEYS[1]: secret},
+    )
+    vars_changed = not already or all_vars.get(ZERO_TRUST_TEAM_KEY) != team
+    if vars_changed:
+        all_vars[ZERO_TRUST_KEY] = True
+        all_vars[ZERO_TRUST_TEAM_KEY] = team
+        yaml_write(all_vars_path, all_vars)
+    inventory_updated(
+        f"Production inventory обновлён: WireGuard на каждом EXIT переходит на Zero Trust "
+        f"(организация {team}); устройства зарегистрирует текущий deploy, токен - в Vault."
+    )
+    return vars_changed or vault_changed
+
+
+def disable_warp_zero_trust(production: Path, vault_password: Path) -> bool:
+    """Вернуть WireGuard на обычную регистрацию WARP и удалить сервисный токен из Vault."""
+    all_vars_path = production / "group_vars" / "all" / "main.yml"
+    if not all_vars_path.is_file():
+        fail("Для настройки Zero Trust нужен production inventory")
+    all_vars = load_yaml(all_vars_path)
+    vars_changed = bool(all_vars.get(ZERO_TRUST_KEY, False)) or ZERO_TRUST_TEAM_KEY in all_vars
+    if vars_changed:
+        all_vars[ZERO_TRUST_KEY] = False
+        all_vars.pop(ZERO_TRUST_TEAM_KEY, None)
+        yaml_write(all_vars_path, all_vars)
+    vault_changed = update_production_vault(production, vault_password, remove=ZERO_TRUST_VAULT_KEYS)
+    if vars_changed or vault_changed:
+        inventory_updated(
+            "Production inventory обновлён: WireGuard на каждом EXIT вернётся на обычную регистрацию "
+            "WARP, сервисный токен удалён из Vault. Устройства остаются в организации: удалите их в "
+            "Team & Resources > Devices, если они больше не нужны."
+        )
+    else:
+        print("Zero Trust уже выключен.")
+    return vars_changed or vault_changed
 
 
 def enable_exit_warp(production: Path) -> bool:
@@ -1323,6 +1563,2133 @@ def enable_exit_warp(production: Path) -> bool:
         print("Выход через WARP оставлен выключенным.")
         raise SystemExit(0)
     return set_exit_warp(production, True)
+
+
+# Автонастройка сессии SOAX (roles/entry_soax_auto, docs/soax-auto.md). С API
+# SOAX установщик работает тем же клиентом, что программа soax-auto на ENTRY:
+# она загружается из каталога роли.
+SOAX_AUTO_KEY = "entry_soax_auto_enabled"
+SOAX_AUTO_VAULT_KEY = "vault_soax_api_key"
+# Пароль пакета для входа в постоянную сессию: отдельно от пароля прежнего
+# входа RU-прокси (vault_proxy_password), который автонастройка не трогает.
+SOAX_AUTO_PASSWORD_KEY = "vault_soax_auto_password"
+SOAX_AUTO_PROGRAM = (
+    Path(__file__).resolve().parents[2] / "roles" / "entry_soax_auto" / "files" / "kalimera-soax-auto.py"
+)
+SOAX_API_BASE = "https://api.platform.soax.com/v1"
+SOAX_KEY_RE = re.compile(r"^s_live_[A-Za-z0-9_-]{8,200}$")
+SOAX_NETWORKS = (
+    ("mobile", "мобильные операторы"),
+    ("wifi", "домашние подключения"),
+    ("any", "любые сети"),
+)
+SOAX_AUTO_NOTICE = [
+    "У SOAX создаётся одна постоянная сессия с выбранными регионом, городом и",
+    "оператором; sing-box подключается к ней под именем stateful-<имя> с паролем",
+    "пакета. Адрес выхода не меняется, пока узел SOAX работает.",
+    "Когда проход через прокси перестаёт работать, программа soax-auto на ENTRY",
+    "просит новый адрес, затем по шагам расширяет правила: другой оператор, другой",
+    "город, любой город региона, любой адрес в стране. Через несколько часов",
+    "исправной работы она пробует вернуться к первому уровню.",
+    "Нужен ключ API SOAX с правами proxy:packages:read и proxy:packages:write;",
+    "proxy:analytics:read - трафик пакета, account:read - баланс аккаунта и",
+    "сообщение о низком остатке (по желанию). Лучше - ключ, ограниченный одним",
+    "пакетом. Ключ хранится в Vault, на ENTRY - в защищённом файле только для",
+    "root. Описание: docs/soax-auto.md.",
+    "Отдельный пакет для этого каскада: введите разовый ключ администратора",
+    "(дополнительно api-keys:write, без ограничения по пакетам). Установщик",
+    "создаст пакет с настройками нынешнего, выпустит для каскада ключ только к",
+    "нему и сохранит этот ключ; ключ администратора не сохраняется. Описание:",
+    "docs/soax-package.md.",
+]
+SOAX_REQUIRED_SCOPES = ("proxy:packages:read", "proxy:packages:write")
+SOAX_OPTIONAL_SCOPE = "proxy:analytics:read"
+SOAX_BALANCE_SCOPE = "account:read"
+# Ключ администратора (docs/soax-package.md): создаёт пакеты и ключи и не
+# ограничен пакетами. Он нужен один раз и не сохраняется.
+SOAX_ADMIN_SCOPES = ("proxy:packages:read", "proxy:packages:write", "api-keys:write")
+# Права выпущенного ключа каскада: обязательные и те из необязательных, что есть
+# у ключа администратора (права нового ключа - подмножество прав выпускающего).
+SOAX_KEY_SCOPES_MINT = SOAX_REQUIRED_SCOPES + (SOAX_OPTIONAL_SCOPE, SOAX_BALANCE_SCOPE)
+# Поля запроса создания пакета (PackageCreateRequest, additionalProperties: false),
+# которые копируются из прежнего пакета как есть, если у значения нужный тип.
+SOAX_PACKAGE_COPY_FIELDS = {
+    "tiers": list, "allowed_countries": list, "allowed_users": list, "dns_resolver": str,
+    "http_allowed": bool, "https_allowed": bool, "socks5_tcp_allowed": bool,
+    "socks5_udp_allowed": bool, "allowed_ips": list, "allowed_target_types": list,
+}
+SOAX_PACKAGE_PORT_FIELDS = ("tcp_allowed_ports", "udp_allowed_ports", "tcp_blocked_ports", "udp_blocked_ports")
+SOAX_PACKAGE_TARGET_FIELDS = ("allowed_targets", "blocked_targets")
+SOAX_SLUG_RE = re.compile(r"^[a-z0-9]{1,16}$")
+SOAX_KEY_ID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+SOAX_OWN_SESSION_RE = re.compile(r"^kw[a-z0-9]{10}$")
+SOAX_PACKAGE_PAGES = 20
+SOAX_SESSION_NAME_RE = re.compile(r"^[a-z0-9]{1,16}$")
+SOAX_SESSION_ALPHABET = "abcdefghijklmnopqrstuvwxyz0123456789"
+# Файл с именем сессии, которое роль entry_soax_auto создаёт на самом ENTRY,
+# когда в inventory имени нет (entry_soax_auto_session_name_path).
+SOAX_SESSION_NAME_FILE = Path("/var/lib/kalimera-soax-auto-session-name")
+# Локальное переопределение ru-proxy-set на ENTRY (sing_box_runtime_override_path).
+RU_PROXY_OVERRIDE_FILE = Path("/etc/awg/ru-proxy-override.json")
+_SOAX_MODULE = None
+
+
+def soax_program():
+    """Программа soax-auto как модуль: её клиент API и цепочка уровней."""
+    global _SOAX_MODULE
+    if _SOAX_MODULE is None:
+        spec = importlib.util.spec_from_file_location("kalimera_soax_auto", SOAX_AUTO_PROGRAM)
+        if spec is None or spec.loader is None:
+            fail(f"Не найдена программа soax-auto: {SOAX_AUTO_PROGRAM}")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        _SOAX_MODULE = module
+    return _SOAX_MODULE
+
+
+def soax_api_client(key: str, package_id: str = ""):
+    """Клиент API SOAX. Ключ уходит только в заголовке запроса."""
+    return soax_program().SoaxApi(SOAX_API_BASE, key, package_id, max_calls=200)
+
+
+def soax_location_line(number: int, item: dict) -> str:
+    volume = item.get("volume_level")
+    tail = f" · объём {volume}" if volume not in (None, "") else ""
+    return f"  {number:>3} · {item.get('name', '')} ({item.get('code', '')}){tail}"
+
+
+def soax_pick_one(title: str, items: list[dict], current: str = "") -> dict | None:
+    """Выбрать один пункт списка мест SOAX; Enter - любой."""
+    print()
+    print(styled(title, "cyan"))
+    for number, item in enumerate(items, start=1):
+        print(soax_location_line(number, item))
+    codes = [str(item.get("code", "")) for item in items]
+    default = str(codes.index(current) + 1) if current in codes else ""
+    while True:
+        answer = prompt("Номер; 0 или Enter - любой", default or None)
+        if answer in ("", "0"):
+            return None
+        if answer.isdigit() and 1 <= int(answer) <= len(items):
+            return items[int(answer) - 1]
+        print(f"Введите номер от 1 до {len(items)} или 0.")
+
+
+def soax_pick_many(title: str, items: list[dict], current: list[str]) -> list[dict]:
+    """Выбрать несколько пунктов в порядке предпочтения; Enter - любой."""
+    print()
+    print(styled(title, "cyan"))
+    for number, item in enumerate(items, start=1):
+        print(soax_location_line(number, item))
+    codes = [str(item.get("code", "")) for item in items]
+    default = " ".join(str(codes.index(code) + 1) for code in current if code in codes)
+    while True:
+        answer = prompt(
+            "Номера в порядке предпочтения через пробел или запятую; 0 или Enter - любой",
+            default or None,
+        )
+        if answer in ("", "0"):
+            return []
+        words = [word for word in re.split(r"[\s,;]+", answer) if word]
+        if words and all(word.isdigit() and 1 <= int(word) <= len(items) for word in words):
+            chosen: list[dict] = []
+            for word in words:
+                item = items[int(word) - 1]
+                if item not in chosen:
+                    chosen.append(item)
+            return chosen
+        print(f"Введите номера от 1 до {len(items)} через пробел или 0.")
+
+
+def soax_choose_package(packages: list[dict], current: str) -> dict:
+    """Пакет SOAX: единственный берётся сам, из нескольких выбирает владелец."""
+    if len(packages) == 1:
+        package = packages[0]
+        print(f"Пакет SOAX: {package.get('name') or package.get('id')} ({package.get('status', '')}).")
+        return package
+    print()
+    print(styled("Пакеты SOAX, доступные ключу", "cyan"))
+    for number, package in enumerate(packages, start=1):
+        types = ", ".join(str(kind) for kind in package.get("types") or [])
+        print(f"  {number:>3} · {package.get('name') or 'без названия'} · {package.get('status', '')}"
+              + (f" · {types}" if types else ""))
+    ids = [str(package.get("id", "")) for package in packages]
+    default = str(ids.index(current) + 1) if current in ids else None
+    while True:
+        answer = prompt("Номер пакета", default)
+        if answer.isdigit() and 1 <= int(answer) <= len(packages):
+            return packages[int(answer) - 1]
+        print(f"Введите номер от 1 до {len(packages)}.")
+
+
+def soax_key_scopes(info: object) -> list[str] | None:
+    """Права ключа из ответа GET /v1/api-keys/me; None - определить нельзя.
+
+    По документации scopes - список строк. Принимается и строка через пробел
+    или запятую, и список объектов с именем права (name, scope). Всё прочее -
+    отсутствие поля, другой тип, объект без имени - значит, что права
+    неизвестны: тогда установщик отказывает, а не гадает.
+    """
+    scopes = info.get("scopes") if isinstance(info, dict) else None
+    if isinstance(scopes, str):
+        return [word for word in re.split(r"[\s,]+", scopes) if word]
+    if not isinstance(scopes, list):
+        return None
+    result: list[str] = []
+    for item in scopes:
+        if isinstance(item, dict):
+            item = item.get("name", item.get("scope"))
+        if not isinstance(item, str) or not item.strip():
+            return None
+        result.append(item.strip())
+    return result
+
+
+def soax_check_key(info: dict) -> None:
+    """Права ключа: без чтения и записи пакетов автонастройка не работает."""
+    scopes = soax_key_scopes(info)
+    if scopes is None:
+        fail(
+            "API SOAX не сообщил права ключа: в ответе GET /v1/api-keys/me нет списка scopes "
+            "или он в незнакомом виде. Без прав proxy:packages:read и proxy:packages:write "
+            "программа не создаст сессию, а проверить их нельзя, поэтому автонастройка не "
+            "включена. Проверьте права ключа в кабинете SOAX (Settings → API keys) и "
+            "повторите: kalimera-deploy --resume --enable-soax-auto"
+        )
+    missing = [scope for scope in SOAX_REQUIRED_SCOPES if scope not in scopes]
+    if missing:
+        fail(
+            "У ключа API SOAX нет прав " + ", ".join(missing) + ": без них программа не "
+            "создаст и не изменит сессию, а sing-box остался бы без неё. Создайте ключ с "
+            "правами proxy:packages:read и proxy:packages:write (кабинет SOAX, Settings → "
+            "API keys) и повторите: kalimera-deploy --resume --enable-soax-auto"
+        )
+    if SOAX_OPTIONAL_SCOPE not in scopes:
+        print(
+            "У ключа нет права proxy:analytics:read: автонастройка работает, но трафик за "
+            "сегодня soax-auto status не покажет."
+        )
+    if SOAX_BALANCE_SCOPE not in scopes:
+        print(
+            "У ключа нет права account:read: баланс аккаунта SOAX и сообщение о низком "
+            "остатке soax-auto не покажет. Ключ с этим правом можно выпустить установщиком "
+            "(docs/soax-package.md)."
+        )
+
+
+def soax_check_package(client, info: dict, package: dict, api_error) -> None:
+    """Ключ должен доставать до выбранного пакета: список пакетов этого не обещает."""
+    package_id = str(package.get("id"))
+    allowed = info.get("package_ids")
+    if isinstance(allowed, list) and package_id not in [str(item) for item in allowed]:
+        fail(
+            f"Ключ API SOAX ограничен другими пакетами, а не «{package.get('name') or package_id}». "
+            "Разрешите ключу этот пакет в кабинете SOAX или выберите другой пакет"
+        )
+    try:
+        details = client.package(package_id)
+    except api_error as error:
+        fail(f"Ключ API SOAX не открывает пакет «{package.get('name') or package_id}»: {error}")
+    status = str(details.get("status") or package.get("status") or "")
+    if status and status != "active":
+        print(
+            f"Пакет SOAX сейчас в состоянии {status}: сессия заработает, когда пакет станет "
+            "активным. До этого sing-box остаётся на прежнем имени пользователя RU-прокси."
+        )
+    package["password"] = details.get("password")
+
+
+def soax_entry_session_name(production: Path, entry_vars: dict) -> str:
+    """Имя сессии, которое роль уже создала на самом ENTRY (inventory без имени).
+
+    Файл только для root лежит на ENTRY; прочитать его можно, только когда
+    установщик работает на самом ENTRY (обычная схема, kalimera-deploy от
+    root). Иначе или если файл не читается - пустая строка.
+    """
+    hosts_path = production / "hosts.yml"
+    try:
+        hosts = yaml.safe_load(hosts_path.read_text(encoding="utf-8")) if hosts_path.is_file() else None
+    except (OSError, yaml.YAMLError, UnicodeDecodeError):
+        hosts = None
+    if not isinstance(hosts, dict) or not controller_runs_on_entry(hosts):
+        return ""
+    path = Path(str(entry_vars.get("entry_soax_auto_session_name_path") or SOAX_SESSION_NAME_FILE))
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeDecodeError):
+        return ""
+    name = lines[0].strip() if lines else ""
+    return name if SOAX_SESSION_NAME_RE.fullmatch(name) else ""
+
+
+def soax_session_name(client, current: str, api_error, on_entry: str = "") -> str:
+    """Имя сессии: прежнее из inventory, имя с ENTRY или новое случайное, свободное в пакете.
+
+    on_entry - имя, которое роль уже создала на самом ENTRY (inventory был
+    собран вручную): оно и берётся, иначе прежняя сессия осталась бы у SOAX
+    без хозяина и занимала бы место в пакете. Имя из имени узла у всех
+    каскадов совпало бы (ENTRY везде entry-managed), а одну сессию делить
+    нельзя: каскады мешали бы друг другу.
+    """
+    if SOAX_SESSION_NAME_RE.fullmatch(current):
+        return current
+    if SOAX_SESSION_NAME_RE.fullmatch(on_entry):
+        print(f"Имя сессии SOAX взято с ENTRY: {on_entry} (его создал прежний deploy).")
+        return on_entry
+    for _attempt in range(5):
+        name = "kw" + "".join(secrets.choice(SOAX_SESSION_ALPHABET) for _ in range(10))
+        try:
+            if client.find_session(name) is None:
+                return name
+        except api_error as error:
+            fail(f"Список сессий SOAX не получен: {error}")
+    fail("Не удалось подобрать свободное имя сессии SOAX; повторите команду")
+    return ""
+
+
+def soax_password_ok(value: str) -> bool:
+    """Пароль пакета для входа SOCKS5: одна строка без пробелов, до 255 байт (RFC 1929)."""
+    return bool(value) and len(value.encode("utf-8")) <= 255 and not any(
+        char.isspace() or ord(char) < 32 for char in value
+    )
+
+
+def soax_api_password_check(value: str) -> None:
+    """Пароль пакета из ответа API SOAX: годится и для входа SOCKS5, и для Vault.
+
+    Значение пришло с сервера, а не введено, и prompt_secret его не видел.
+    Пароль задаёт владелец аккаунта SOAX, поэтому последовательность шаблона
+    Ansible в нём проверяется так же, как во введённом: с ней значение
+    выполнилось бы на управляющем узле от root при первом чтении переменной,
+    а безобидное `{#` ломало бы каждый следующий deploy.
+    """
+    if not soax_password_ok(value):
+        fail(
+            "SOAX вернул пароль пакета, который нельзя использовать для входа SOCKS5 "
+            "(пробелы или длиннее 255 байт). Смените пароль пакета в кабинете SOAX и "
+            "повторите: kalimera-deploy --resume --enable-soax-auto"
+        )
+    if template_marker_problem(value):
+        fail(
+            "SOAX вернул пароль пакета с последовательностью {{, {% или {#: Ansible принимает "
+            "её за начало шаблона, и сохранить такой пароль в Vault нельзя. Смените пароль "
+            "пакета в кабинете SOAX и повторите: kalimera-deploy --resume --enable-soax-auto"
+        )
+
+
+def soax_host(server: object) -> bool:
+    """Узел SOAX: soax.com или его поддомен (proxy.soax.com)."""
+    host = str(server or "").strip().lower().rstrip(".")
+    return host == "soax.com" or host.endswith(".soax.com")
+
+
+def ru_proxy_override_state(production: Path, entry_vars: dict) -> str:
+    """Локальное переопределение ru-proxy-set на ENTRY: soax, other или none; "" - не узнать.
+
+    Переопределение выше Vault: пока оно есть, прежним входом RU-прокси служит
+    оно. Файл только для root лежит на ENTRY; прочитать его можно, только когда
+    установщик работает на самом ENTRY. Пароль из файла не берётся.
+    """
+    hosts_path = production / "hosts.yml"
+    try:
+        hosts = yaml.safe_load(hosts_path.read_text(encoding="utf-8")) if hosts_path.is_file() else None
+    except (OSError, yaml.YAMLError, UnicodeDecodeError):
+        hosts = None
+    if not isinstance(hosts, dict) or not controller_runs_on_entry(hosts):
+        return ""
+    path = Path(str(entry_vars.get("sing_box_runtime_override_path") or RU_PROXY_OVERRIDE_FILE))
+    try:
+        document = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return "none"
+    except (OSError, UnicodeDecodeError, ValueError):
+        return ""
+    server = document.get("server") if isinstance(document, dict) else None
+    return "soax" if soax_host(server) else "other"
+
+
+SOAX_OVERRIDE_NOTICE = (
+    "На ENTRY задано локальное переопределение ru-proxy-set со шлюзом SOAX: прежним входом "
+    "RU-прокси служит оно, а не Vault, и запись в Vault его не меняет. Если в нём старый пароль "
+    "пакета, задайте нынешний: ru-proxy-set (sing-box при этом остаётся в сессии) - или удалите "
+    "переопределение: ru-proxy-set reset."
+)
+SOAX_OVERRIDE_MAYBE = (
+    " Если на ENTRY задано локальное переопределение ru-proxy-set, прежним входом служит оно (оно "
+    "выше Vault), и запись в Vault его не меняет: исправить его - ru-proxy-set, удалить - "
+    "ru-proxy-set reset."
+)
+
+
+def soax_legacy_password_update(
+    new_password: str, vault: dict, entry_vars: dict, package_id: str, override: str = ""
+) -> dict:
+    """Предложить тот же пароль пакета и прежнему входу RU-прокси (vault_proxy_password).
+
+    Прежний вход - запасной: на него sing-box возвращается при выключении
+    автонастройки, а deploy ставит его вместо сессии, только если он прошёл
+    проверку. С паролем, который SOAX уже сменил, запасного входа нет. Пароль
+    меняется только с согласия владельца и только если ясно, что это тот же
+    пакет: шлюз soax.com и имя с правилами этого пакета (package-<id>-...) или
+    прежний пароль совпадал с прежним паролем для сессии. Иначе не трогается.
+
+    override - ru_proxy_override_state: переопределение ru-proxy-set выше Vault,
+    и запись в Vault его не исправит. Со шлюзом SOAX - об этом говорится всегда;
+    не узнать ("") - вместе с предложением.
+    """
+    if new_password and override == "soax":
+        print(SOAX_OVERRIDE_NOTICE)
+    maybe = SOAX_OVERRIDE_MAYBE if override == "" else ""
+    legacy_password = str(vault.get("vault_proxy_password") or "")
+    username = str(vault.get("vault_proxy_username") or "")
+    if not username or not new_password or legacy_password == new_password:
+        return {}
+    if not soax_host(entry_vars.get("entry_proxy_server")):
+        return {}
+    saved = str(vault.get(SOAX_AUTO_PASSWORD_KEY) or "")
+    prefix = f"package-{package_id}".lower()
+    lowered = username.lower()
+    same_package = lowered == prefix or lowered.startswith(prefix + "-") or (
+        bool(saved) and legacy_password == saved
+    )
+    if not same_package:
+        print(
+            "Пароль прежнего входа RU-прокси (vault_proxy_password) не совпадает с паролем "
+            "пакета, но установщик не может определить, тот же ли это пакет SOAX: пароль "
+            "прежнего входа не изменён. На него sing-box вернётся при --disable-soax-auto; "
+            "deploy проверит его перед этим. Задать его: kalimera-deploy --resume --enable-ru-proxy"
+        )
+        return {}
+    print(
+        "Прежний вход RU-прокси - тот же пакет SOAX, а пароль у него в Vault прежний: SOAX "
+        "принимает только нынешний пароль пакета. Прежний вход - запасной: на него sing-box "
+        "вернётся при --disable-soax-auto." + maybe
+    )
+    if prompt_bool("Записать нынешний пароль пакета и для прежнего входа RU-прокси", True):
+        return {"vault_proxy_password": new_password}
+    print(
+        "Пароль прежнего входа не изменён. Если SOAX его не примет, deploy оставит sing-box "
+        "на сессии, а --disable-soax-auto откажет, пока пароль не исправлен."
+    )
+    return {}
+
+
+def soax_session_password(from_api: object, vault: dict, proxy_server: str = "") -> str:
+    """Пароль пакета для входа в постоянную сессию (vault_soax_auto_password).
+
+    Пароль прежнего входа RU-прокси (vault_proxy_password) не меняется: по нему
+    sing-box работает, пока сессия не подтверждена, и после выключения. Если
+    API вернул пароль пакета, берётся он; отличие от сохранённого владелец
+    подтверждает, а отказ останавливает включение: с прежним паролем SOAX не
+    примет вход. Без пароля в ответе API пароль спрашивается скрытым вводом.
+    Вход с ним проверит deploy, прежде чем sing-box перейдёт на сессию.
+    Пароль прежнего входа RU-прокси предлагается по Enter, только если и
+    прежний вход идёт к SOAX (proxy_server - узел soax.com): пароль другого
+    поставщика не должен уйти шлюзу SOAX.
+    """
+    saved = str(vault.get(SOAX_AUTO_PASSWORD_KEY) or "")
+    if isinstance(from_api, str) and from_api:
+        soax_api_password_check(from_api)
+        if saved and saved != from_api:
+            print(
+                "Пароль пакета в SOAX не совпадает с паролем для сессии, сохранённым в Vault "
+                "(его, вероятно, сменили в кабинете SOAX). Сессия SOAX принимает только "
+                "нынешний пароль пакета."
+            )
+            if not prompt_bool("Записать в Vault нынешний пароль пакета", True):
+                fail(
+                    "Автонастройка SOAX не включена: с прежним паролем SOAX не примет вход в "
+                    "сессию. Inventory и Vault не изменены."
+                )
+        elif not saved:
+            print(
+                "Пароль пакета для входа в сессию записывается в Vault отдельно "
+                f"({SOAX_AUTO_PASSWORD_KEY}); пароль RU-прокси не меняется."
+            )
+        return from_api
+    print(
+        "API SOAX не вернул пароль пакета. Он есть в кабинете SOAX: пакет → Access; "
+        "тот же пароль подходит и для входа с правилами в имени пользователя."
+    )
+    legacy = str(vault.get("vault_proxy_password") or "") if soax_host(proxy_server) else ""
+    default = saved or legacy
+    hint = (
+        "; Enter - сохранённый пароль для сессии" if saved
+        else "; Enter - пароль RU-прокси из Vault" if legacy else ""
+    )
+    value = prompt_secret(f"Пароль пакета SOAX для входа в сессию (ввод скрыт{hint}): ").strip() or default
+    if not soax_password_ok(value):
+        fail(
+            "Пароль пакета SOAX - одна строка без пробелов, не длиннее 255 байт. Автонастройка "
+            "SOAX не включена; повторите: kalimera-deploy --resume --enable-soax-auto"
+        )
+    print(
+        "Вход с этим паролем проверит deploy: sing-box перейдёт на сессию, только если SOAX "
+        "его примет."
+    )
+    return value
+
+
+def soax_chain_preview(entry_values: dict) -> list[str]:
+    """Уровни правил, как их построит soax-auto: строки для экрана установщика."""
+    program = soax_program()
+    cfg = program.Config({
+        "package_id": entry_values["entry_soax_auto_package_id"],
+        "key_path": "/nonexistent",
+        "session_name": "preview",
+        "country": entry_values.get("entry_soax_auto_country", "ru"),
+        "network": entry_values["entry_soax_auto_network"],
+        "region": entry_values["entry_soax_auto_region"],
+        "cities": entry_values["entry_soax_auto_cities"],
+        "isps": entry_values["entry_soax_auto_isps"],
+        "labels": entry_values["entry_soax_auto_labels"],
+        "state_dir": "/nonexistent",
+        "data_dir": "/nonexistent",
+    })
+    return [
+        f"{number} · {program.describe_level(cfg, level)}"
+        for number, level in enumerate(program.build_chain(cfg), start=1)
+    ]
+
+
+def soax_choose_places(entry_vars: dict, fetch, api_error) -> tuple[dict, str]:
+    """Тип сети, регион, города и операторы: вопросы по спискам мест SOAX.
+
+    fetch(kind, country, network, region, city) - список мест пакета (метод
+    locations клиента или его замена). Возвращает значения inventory без пакета
+    и имени сессии и код страны.
+    """
+    current_network = str(entry_vars.get("entry_soax_auto_network") or "mobile")
+    ui_panel(
+        "ТИП СЕТИ УЗЛОВ",
+        [f"{number} · {words}" for number, (_name, words) in enumerate(SOAX_NETWORKS, start=1)],
+        "cyan",
+    )
+    names = [name for name, _words in SOAX_NETWORKS]
+    while True:
+        answer = prompt("Выберите вариант", str(names.index(current_network) + 1) if current_network in names else "1")
+        if answer in {"1", "2", "3"}:
+            network = names[int(answer) - 1]
+            break
+        print("Выберите 1, 2 или 3.")
+
+    country = str(entry_vars.get("entry_soax_auto_country") or "ru")
+    labels: dict[str, str] = {}
+
+    def remember(items: list[dict]) -> list[str]:
+        codes = []
+        for item in items:
+            code = str(item.get("code", ""))
+            name = str(item.get("name", ""))
+            if not soax_program().CODE_RE.fullmatch(code):
+                fail(f"SOAX вернул код места, который нельзя сохранить: {code!r}")
+            if name and not template_marker_problem(name):
+                labels[code] = name
+            codes.append(code)
+        return codes
+
+    def places(kind: str, title: str, region: str = "", city: str = "") -> list[dict]:
+        try:
+            return fetch(kind, country, network, region, city)
+        except api_error as error:
+            fail(f"Список «{title}» не получен: {error}")
+        return []
+
+    regions = places("regions", "регионы")
+    if not regions:
+        fail(f"SOAX не вернул ни одного региона страны {country.upper()} для этого пакета и типа сети")
+    region_item = soax_pick_one(
+        f"Регионы ({country.upper()}): выберите один", regions, str(entry_vars.get("entry_soax_auto_region") or "")
+    )
+    region = remember([region_item])[0] if region_item else ""
+    # Прежний выбор: город - код или {code, isps}.
+    previous_cities: list[str] = []
+    previous_isps: dict[str, list[str]] = {}
+    for item in entry_vars.get("entry_soax_auto_cities") or []:
+        code = str(item.get("code", "")) if isinstance(item, dict) else str(item)
+        previous_cities.append(code)
+        own = item.get("isps") if isinstance(item, dict) else None
+        previous_isps[code] = [str(isp) for isp in own] if isinstance(own, list) else [
+            str(isp) for isp in entry_vars.get("entry_soax_auto_isps") or []
+        ]
+    city_codes: list[str] = []
+    if region:
+        city_items = places("cities", "города", region)
+        if city_items:
+            city_codes = remember(soax_pick_many(
+                "Города региона: можно несколько, первый - самый желанный",
+                city_items,
+                previous_cities,
+            ))
+    # Операторы выбираются для каждого города из списка SOAX именно этого
+    # города: оператор, которого в городе нет, SOAX не примет в правилах.
+    cities: list[dict] = []
+    for city in city_codes:
+        isp_items = places("isps", f"операторы города {labels.get(city, city)}", region, city)
+        chosen: list[str] = []
+        if isp_items:
+            chosen = remember(soax_pick_many(
+                f"Операторы города {labels.get(city, city)}: можно несколько, первый - самый желанный",
+                isp_items,
+                previous_isps.get(city, []),
+            ))
+        cities.append({"code": city, "isps": chosen})
+    isps: list[str] = []
+    if not cities:
+        isp_items = places("isps", "операторы", region)
+        if isp_items:
+            isps = remember(soax_pick_many(
+                "Операторы" + (" региона" if region else "") + ": можно несколько, первый - самый желанный",
+                isp_items,
+                [str(code) for code in entry_vars.get("entry_soax_auto_isps") or []],
+            ))
+    return {
+        "entry_soax_auto_network": network,
+        "entry_soax_auto_region": region,
+        "entry_soax_auto_cities": cities,
+        "entry_soax_auto_isps": isps,
+        "entry_soax_auto_labels": labels,
+    }, country
+
+
+def soax_preview_and_expected_ip(entry_vars: dict, updates: dict, country: str) -> None:
+    """Порядок уровней на экран; проверка одного внешнего адреса снимается."""
+    ui_panel("ПОРЯДОК УРОВНЕЙ", soax_chain_preview({**updates, "entry_soax_auto_country": country}), "cyan")
+    if entry_vars.get("entry_ru_proxy_expected_ip"):
+        # Адрес сессии меняется при каждом отступлении: проверка одного адреса
+        # заставила бы сторожа считать исправный прокси отказавшим.
+        updates["entry_ru_proxy_expected_ip"] = ""
+        print(
+            "Проверка ожидаемого внешнего адреса RU-прокси снята: у сессии SOAX адрес "
+            "меняется при каждой смене узла."
+        )
+
+
+SOAX_ENABLED_NOTE = (
+    "Production inventory обновлён: автонастройка SOAX включена. Сессию у SOAX создаст "
+    "и программу soax-auto на ENTRY поставит текущий deploy."
+)
+
+
+def soax_balance_notify_question(all_vars: dict, scopes: list[str] | None, entry_vars: dict) -> bool | None:
+    """Сообщать ли о низком балансе SOAX с этого каскада; None - вопрос не задаётся.
+
+    Спрашивается, только если Telegram-уведомления включены и у сохраняемого
+    ключа есть право account:read: без него баланс не узнать.
+    """
+    if not all_vars.get("awg_telegram_monitor_enabled") or SOAX_BALANCE_SCOPE not in (scopes or []):
+        return None
+    if not str(all_vars.get("awg_telegram_label") or "").strip():
+        print(
+            "Метка каскада в Telegram (awg_telegram_label) не задана: сообщения двух каскадов "
+            "не различить. Задать: docs/operations.md."
+        )
+    current = entry_vars.get("entry_soax_auto_balance_notify")
+    return prompt_bool(
+        "Сообщать в Telegram о низком балансе SOAX с этого каскада (баланс общий для всех "
+        "пакетов аккаунта; если сообщает другой каскад, здесь можно выключить)",
+        current if isinstance(current, bool) else True,
+    )
+
+
+def soax_controller_on_entry(production: Path) -> bool:
+    """Установщик запущен на самом ENTRY (по hosts.yml production inventory)."""
+    hosts_path = production / "hosts.yml"
+    try:
+        hosts = yaml.safe_load(hosts_path.read_text(encoding="utf-8")) if hosts_path.is_file() else None
+    except (OSError, yaml.YAMLError, UnicodeDecodeError):
+        hosts = None
+    return isinstance(hosts, dict) and controller_runs_on_entry(hosts)
+
+
+def soax_admin_capable(info: object) -> bool:
+    """Ключ администратора: создаёт пакеты и ключи и не ограничен пакетами.
+
+    Права не узнать (soax_key_scopes вернул None) или поле package_ids
+    отсутствует - не ключ администратора: тогда идёт обычное включение.
+    """
+    scopes = soax_key_scopes(info)
+    return (
+        scopes is not None
+        and all(scope in scopes for scope in SOAX_ADMIN_SCOPES)
+        and isinstance(info, dict)
+        and "package_ids" in info
+        and info["package_ids"] is None
+    )
+
+
+def soax_admin_choice(typed: bool) -> str:
+    """Что сделать с ключом администратора: 1 - новый пакет, 2 - ключ к пакету, 3 - сохранить."""
+    ui_panel(
+        "КЛЮЧ АДМИНИСТРАТОРА",
+        [
+            "Этот ключ может создавать пакеты и ключи и не ограничен пакетами. Хранить такой",
+            "ключ на ENTRY не нужно: установщик выпустит для каскада ключ только к одному пакету.",
+            "1 · создать отдельный пакет SOAX для этого каскада (рекомендуется)",
+            "2 · взять существующий пакет и выпустить для каскада ключ только к нему",
+            "3 · сохранить этот ключ как есть (не рекомендуется)",
+        ],
+        "cyan",
+    )
+    while True:
+        answer = prompt("Выберите вариант", "1" if typed else "3")
+        if answer in {"1", "2", "3"}:
+            return answer
+        print("Выберите 1, 2 или 3.")
+
+
+def soax_admin_packages(client) -> list[dict]:
+    """Все пакеты аккаунта по ключу администратора, постранично; удалённые не берутся."""
+    result: list[dict] = []
+    cursor = ""
+    for _page in range(SOAX_PACKAGE_PAGES):
+        answer = client.request("GET", "/proxy/packages", {"limit": 100, "cursor": cursor})
+        if not isinstance(answer, dict):
+            break
+        items = answer.get("data")
+        for item in items if isinstance(items, list) else []:
+            if isinstance(item, dict) and item.get("id") and str(item.get("status") or "") != "deleted":
+                result.append(item)
+        meta = answer.get("pagination_metadata") if isinstance(answer.get("pagination_metadata"), dict) else answer
+        cursor = str(meta.get("next_cursor") or "") if meta.get("has_more") else ""
+        if not cursor:
+            break
+    return result
+
+
+def soax_cascade_slug(label: object) -> str:
+    """Метка каскада для названия пакета: строчные латинские буквы и цифры, до 16."""
+    return re.sub(r"[^a-z0-9]", "", str(label or "").lower())[:16]
+
+
+def soax_label_looks_like_host(label: object) -> bool:
+    """Метка похожа на домен или адрес (точка или двоеточие): в SOAX она не уходит."""
+    text = str(label or "").strip()
+    return "." in text or ":" in text
+
+
+def soax_label_slug(label: object) -> str:
+    """Метка из awg_telegram_label, которая берётся без вопроса; "" - спросить.
+
+    Без вопроса - только метка, которая уже сама годится в название пакета:
+    латинские буквы (регистр не важен) и цифры, до 16 знаков. Всё прочее -
+    домен, адрес, дефисы, точки, кириллица, слишком длинная - установщик
+    спрашивает: иначе в название пакета у SOAX молча ушло бы то, чего владелец
+    не видел (например, домен каскада без точек).
+    """
+    text = str(label or "").strip().lower()
+    return text if SOAX_SLUG_RE.fullmatch(text) else ""
+
+
+def soax_slug_default(label: object) -> str:
+    """Подсказка вопроса о метке: только очищенная метка каскада; "" - подсказки нет.
+
+    Домен или адрес не подсказывается (в SOAX он не уходит), а общей подсказки
+    вроде «cascade» нет: у двух каскадов на одном аккаунте SOAX с метками-доменами
+    она совпала бы, и Enter на каждом вопросе отдал бы второму каскаду пакет и
+    сессию первого.
+    """
+    if soax_label_looks_like_host(label):
+        return ""
+    return soax_cascade_slug(label)
+
+
+SOAX_OWN_PACKAGE_RE = re.compile(r"^kalimera-([a-z0-9]{1,16})-(kw[a-z0-9]{10})$")
+
+
+def soax_inventory_slug(package_name: object) -> str:
+    """Метка из названия пакета каскада (kalimera-<метка>-kw...); "" - не такое название."""
+    match = SOAX_OWN_PACKAGE_RE.fullmatch(str(package_name or ""))
+    return match.group(1) if match else ""
+
+
+def soax_own_session_suffix(package_name: object) -> str:
+    """Имя сессии из названия пакета каскада (kalimera-<метка>-kw...); "" - не такое название."""
+    match = SOAX_OWN_PACKAGE_RE.fullmatch(str(package_name or ""))
+    return match.group(2) if match else ""
+
+
+def soax_choose_slug(label: object, inventory_name: object = "") -> tuple[str, str]:
+    """Метка для названия пакета и ключа: (метка, откуда она).
+
+    inventory_name - название пакета каскада из inventory: метка прошлого запуска
+    называется подсказкой в тексте, но по Enter не берётся.
+    """
+    slug = soax_label_slug(label)
+    if slug:
+        return slug, "из awg_telegram_label"
+    default = soax_slug_default(label)
+    if soax_label_looks_like_host(label):
+        print(
+            "Метка каскада (awg_telegram_label) похожа на домен или адрес сервера: в название "
+            "пакета SOAX она не берётся. Введите метку сами - ответа по умолчанию нет."
+        )
+    elif default:
+        print(
+            "В метке каскада (awg_telegram_label) есть знаки, кроме латинских букв и цифр, "
+            "или она длиннее 16 знаков: подтвердите метку для названия пакета SOAX."
+        )
+    else:
+        print(
+            "Метки каскада (awg_telegram_label) нет или в ней нет латинских букв и цифр: "
+            "введите метку для названия пакета SOAX - ответа по умолчанию нет."
+        )
+    previous = soax_inventory_slug(inventory_name)
+    if previous and not default:
+        print(f"Прошлый запуск этого каскада взял метку «{previous}» (пакет «{inventory_name}»).")
+    return soax_ask_slug(default or None), "введена вручную"
+
+
+# Общее слово, которое владельцы разных каскадов ввели бы одинаково (раньше оно
+# было подсказкой): с ним второй каскад на том же аккаунте принял бы пакет
+# первого за свой.
+SOAX_GENERIC_SLUGS = frozenset({"cascade"})
+
+
+def soax_ask_slug(default: str | None = None) -> str:
+    """Метка, введённая владельцем; без default Enter спрашивает снова."""
+    print(
+        "Метка нужна для названия пакета: у каждого каскада своя, иначе установщик "
+        "второго каскада примет пакет первого за свой."
+    )
+    while True:
+        answer = prompt(
+            "Метка каскада для названия пакета SOAX (латиница и цифры, до 16; без имён серверов и доменов)",
+            default,
+        ).lower()
+        if not answer:
+            print("Введите метку: подсказки нет, чтобы два каскада на одном аккаунте SOAX не получили одну и ту же.")
+        elif answer in SOAX_GENERIC_SLUGS:
+            print(
+                f"«{answer}» - общее слово: владелец другого каскада на этом же аккаунте SOAX мог "
+                "ввести его же, и каскады приняли бы пакеты друг друга за свои. Выберите метку, "
+                "свою для этого каскада (например, cas1 и cas2)."
+            )
+        elif SOAX_SLUG_RE.fullmatch(answer):
+            return answer
+        else:
+            print("Только строчные латинские буквы и цифры, от 1 до 16 знаков.")
+
+
+def soax_new_session_name() -> str:
+    return "kw" + "".join(secrets.choice(SOAX_SESSION_ALPHABET) for _ in range(10))
+
+
+def soax_package_copy_body(detail: dict, name: str, traffic_limit: int | None) -> dict:
+    """Тело POST /v1/proxy/packages с настройками прежнего пакета.
+
+    Берутся только поля запроса создания (лишнее поле SOAX отклоняет с 422) и
+    только значения нужного типа. Поля только для чтения (id, status, password,
+    traffic_*, *_available_ports, special_allowed_targets, max_connections) и
+    ограничение трафика прежнего пакета не копируются.
+    """
+    body: dict[str, object] = {"name": name}
+    types: list[str] = []
+    for kind in detail.get("types") if isinstance(detail.get("types"), list) else []:
+        for item in ("wifi", "mobile") if kind == "mix" else (kind,):
+            if item in ("wifi", "mobile") and item not in types:
+                types.append(item)
+    if types:
+        body["types"] = types
+    for field, kind in SOAX_PACKAGE_COPY_FIELDS.items():
+        value = detail.get(field)
+        if isinstance(value, kind) and (kind is bool or not isinstance(value, bool)):
+            body[field] = value
+    if body.get("dns_resolver") not in (None, "node", "server"):
+        del body["dns_resolver"]
+    target_types = body.get("allowed_target_types")
+    if isinstance(target_types, list) and sorted(set(map(str, target_types))) == ["hostname", "ipv4", "ipv6"]:
+        del body["allowed_target_types"]
+    auth = detail.get("auth_method")
+    if auth == "ip":
+        print(
+            "У прежнего пакета вход по адресу (auth_method ip), а sing-box входит в сессию "
+            "с паролем: новый пакет создаётся со входом по паролю."
+        )
+        body["auth_method"] = "pwd"
+    elif auth == "pwd":
+        body["auth_method"] = "pwd"
+    for mode_field, lists in (("ports_mode", SOAX_PACKAGE_PORT_FIELDS), ("targets_mode", SOAX_PACKAGE_TARGET_FIELDS)):
+        mode = detail.get(mode_field)
+        if mode not in ("inherit", "blocklist", "allowlist"):
+            continue
+        body[mode_field] = mode
+        if mode != "inherit":
+            for field in lists:
+                if isinstance(detail.get(field), list):
+                    body[field] = detail[field]
+    if traffic_limit:
+        body["traffic_limit"] = int(traffic_limit)
+    return body
+
+
+def soax_package_summary(body: dict, slug: str = "", slug_source: str = "") -> list[str]:
+    """Строки панели НОВЫЙ ПАКЕТ: что получит пакет каскада.
+
+    slug - метка каскада: она уходит в SOAX в названии пакета и ключа, поэтому
+    панель называет её отдельно и говорит, откуда она взята.
+    """
+    protocols = [
+        title for title, field in (
+            ("SOCKS5 TCP", "socks5_tcp_allowed"), ("SOCKS5 UDP", "socks5_udp_allowed"),
+            ("HTTP", "http_allowed"), ("HTTPS", "https_allowed"),
+        ) if body.get(field, True)
+    ]
+    limit = body.get("traffic_limit")
+    lines = [f"Название: {body['name']}"]
+    if slug:
+        source = f" ({slug_source})" if slug_source else ""
+        lines.append(f"Метка каскада: {slug}{source} - её видит SOAX в названии пакета и ключа")
+    lines += [
+        "Типы сети: " + (", ".join(body.get("types") or []) or "wifi, mobile (по умолчанию)"),
+        "Уровни: " + (", ".join(str(tier) for tier in body["tiers"]) if "tiers" in body else "1, 2, 3 (по умолчанию)"),
+        "Страны: " + (", ".join(str(code).upper() for code in body["allowed_countries"])
+                      if body.get("allowed_countries") else "любые"),
+        "Протоколы: " + (", ".join(protocols) or "нет"),
+        "DNS: " + {"server": "на сервере SOAX (server)"}.get(str(body.get("dns_resolver")), "на узле (node)"),
+        f"Порты: {body.get('ports_mode', 'inherit')}; адреса назначения: {body.get('targets_mode', 'inherit')}",
+        "Ограничение трафика: " + (f"{limit / 1024**3:g} ГБ" if limit else "нет"),
+        "Плата за сам пакет в документации SOAX не указана: кредиты общие для всех пакетов "
+        "аккаунта (docs/soax-package.md).",
+    ]
+    if not body.get("socks5_tcp_allowed", True):
+        lines.append("В прежнем пакете запрещён SOCKS5 TCP: sing-box через такой пакет не подключится.")
+    return lines
+
+
+def soax_traffic_limit_question() -> int | None:
+    """Ограничение трафика нового пакета в байтах (ГБ - гибибайты, как в примере SOAX)."""
+    print("При исчерпании SOAX отвечает TRAFFIC_LIMIT_EXCEEDED, и RU-прокси уходит напрямую с ENTRY.")
+    while True:
+        answer = prompt("Ограничение трафика нового пакета, ГБ (Enter - без ограничения)").replace(",", ".")
+        if not answer:
+            return None
+        try:
+            value = float(answer)
+        except ValueError:
+            value = 0.0
+        if 0 < value < 10**9:
+            return max(1, int(value * 1024**3))
+        print("Введите число больше нуля или нажмите Enter.")
+
+
+def soax_leftover_packages(packages: list[dict], slug: str, source_id: str) -> list[dict]:
+    """Пакеты kalimera-<метка>-..., кроме образца: их, вероятно, создали прошлые запуски.
+
+    Название пакета задаёт владелец аккаунта SOAX, и взятое название пишется в
+    inventory (entry_soax_auto_package_name). Установщик называет свои пакеты
+    только буквами, цифрами и дефисом, поэтому название с последовательностью
+    шаблона Ansible своим быть не может и в список не попадает: записанное в
+    inventory, оно выполнилось бы на управляющем узле от root.
+    """
+    prefix = f"kalimera-{slug}-"
+    return [
+        package for package in packages
+        if str(package.get("name") or "").startswith(prefix) and str(package.get("id")) != source_id
+        and not template_marker_problem(str(package.get("name") or ""))
+    ]
+
+
+def soax_pending_path() -> Path:
+    """Названия пакетов, отправленных этим установщиком на создание (docs/soax-package.md).
+
+    Файл 0600 в каталоге состояния установщика, рядом с конфигурациями клиентов.
+    Название записывается до запроса создания: ответ SOAX может не дойти (сеть,
+    обрыв SSH), а inventory пишется только после выпуска ключа. По этой записи
+    повторный запуск узнаёт свой пакет и отличает его от пакета другого каскада
+    с той же меткой. В общем запуске нескольких функций файл тоже пишется сразу:
+    пакет у SOAX остаётся и тогда, когда копия inventory удаляется.
+    """
+    return Path.home() / ".local" / "share" / "awg-iac" / "production" / "soax-pending-packages.json"
+
+
+SOAX_PENDING_LIMIT = 8
+
+
+def soax_pending_packages() -> list[str]:
+    try:
+        document = json.loads(soax_pending_path().read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError):
+        return []
+    names = document.get("names") if isinstance(document, dict) else None
+    return [name for name in names if isinstance(name, str) and name] if isinstance(names, list) else []
+
+
+def soax_write_pending(names: list[str]) -> None:
+    path = soax_pending_path()
+    if not names:
+        path.unlink(missing_ok=True)
+        return
+    data = json.dumps({"names": names[-SOAX_PENDING_LIMIT:]}, ensure_ascii=False).encode("utf-8")
+    temporary = path.with_name(f".{path.name}.{secrets.token_hex(8)}.tmp")
+    try:
+        secure_write(temporary, data)
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def soax_remember_pending(name: str) -> None:
+    """Записать название до запроса создания; ошибка записи не останавливает."""
+    try:
+        soax_write_pending([item for item in soax_pending_packages() if item != name] + [name])
+    except OSError as error:
+        print(
+            f"Название нового пакета не записано в {soax_pending_path()} ({error.strerror or error}): "
+            "если ответ SOAX на создание не дойдёт, повторный запуск спросит о пакете без ответа "
+            "по умолчанию."
+        )
+
+
+def soax_forget_pending(name: str) -> None:
+    """Пакет записан в inventory или не создан: запись о нём больше не нужна."""
+    with contextlib.suppress(OSError):
+        names = soax_pending_packages()
+        if name in names:
+            soax_write_pending([item for item in names if item != name])
+
+
+def soax_find_own_package(
+    packages: list[dict], slug: str, inventory_name: str, source_id: str, pending: list[str] | tuple[str, ...] = (),
+) -> tuple[dict | None, str]:
+    """Пакет этого каскада, уже созданный раньше: (пакет, вид) или (None, "").
+
+    inventory - название из inventory (пакет прошлого удачного запуска);
+    pending - название, которое этот установщик отправил на создание, а ответ
+    не дошёл или ключ не выпущен (soax_pending_path). Оба - точно свои.
+    leftover - единственный пакет kalimera-<метка>-..., кроме образца, которого
+    не называют ни inventory, ни запись: его мог создать и другой каскад на этом
+    же аккаунте с той же меткой. Несколько таких - (None, "several"): какой из
+    них свой, решает владелец (soax_pick_leftover).
+    """
+    if inventory_name:
+        for package in packages:
+            if str(package.get("name") or "") == inventory_name:
+                return package, "inventory"
+    for name in reversed(list(pending)):
+        for package in packages:
+            if str(package.get("name") or "") == name and str(package.get("id")) != source_id:
+                return package, "pending"
+    matches = soax_leftover_packages(packages, slug, source_id)
+    if len(matches) > 1:
+        return None, "several"
+    return (matches[0], "leftover") if matches else (None, "")
+
+
+# Состояния ключа в ответе GET /v1/api-keys/, при которых он уже не работает
+# (в описании API поле status - строка без перечня значений).
+SOAX_KEY_DEAD_STATUSES = frozenset({"revoked", "deleted", "inactive", "disabled", "expired"})
+
+
+def soax_admin_keys(admin, api_error) -> tuple[list[dict] | None, str]:
+    """Ключи аккаунта (GET /v1/api-keys/: id, name, package_ids, status, без секретов).
+
+    (None, причина) - список не получен: право на него в описании API не
+    названо, и ключ администратора может его не иметь. Это не останавливает.
+    """
+    try:
+        answer = admin.request("GET", "/api-keys/")
+    except api_error as error:
+        return None, str(error)
+    if isinstance(answer, dict):
+        answer = answer.get("data", answer.get("items"))
+    if not isinstance(answer, list):
+        return None, "ответ в незнакомом виде"
+    return [item for item in answer if isinstance(item, dict)], ""
+
+
+def soax_package_key_users(keys: list[dict] | None, package_id: str, own_key_id: str) -> list[dict]:
+    """Действующие ключи, ограниченные этим пакетом, кроме ключа этого каскада."""
+    users = []
+    for item in keys or []:
+        allowed = item.get("package_ids")
+        if not isinstance(allowed, list) or package_id not in [str(value) for value in allowed]:
+            continue
+        if str(item.get("status") or "").lower() in SOAX_KEY_DEAD_STATUSES:
+            continue
+        if own_key_id and str(item.get("id") or "").lower() == own_key_id.lower():
+            continue
+        users.append(item)
+    return users
+
+
+def soax_key_users_text(users: list[dict]) -> str:
+    return ", ".join(f"«{item.get('name') or 'без названия'}» (id {item.get('id')})" for item in users)
+
+
+def soax_leftover_line(package: dict) -> str:
+    created = package.get("created_at")
+    when = f" · создан {created[:10]}" if isinstance(created, str) and created[:10] else ""
+    status = f" · {package.get('status')}" if package.get("status") else ""
+    return f"{package.get('name')} · id {package.get('id')}{when}{status}"
+
+
+SOAX_FOREIGN_WARNING = [
+    "Ни inventory, ни запись прошлых запусков этого установщика его не называют: возможно,",
+    "его создал другой каскад на этом же аккаунте SOAX с той же меткой. Взяв чужой пакет,",
+    "этот каскад войдёт в ту же сессию, и каскады будут менять её друг другу.",
+]
+
+
+def soax_confirm_leftover(package: dict, users: list[dict] | None, keys_why: str) -> bool:
+    """Один пакет kalimera-<метка>-..., которого не называют ни inventory, ни запись.
+
+    По умолчанию - не брать: Enter ведёт к созданию нового пакета (после
+    обычного подтверждения). Взять его можно только явным ответом y.
+    """
+    lines = [soax_leftover_line(package), *SOAX_FOREIGN_WARNING]
+    if users:
+        lines.append("Пакетом уже пользуется другой ключ: " + soax_key_users_text(users) + ".")
+    elif users is None:
+        lines.append(f"Список ключей SOAX не получен ({keys_why}): пользуется ли пакетом другой ключ, не проверено.")
+    lines.append("Enter - не брать: будет создан новый пакет (после подтверждения).")
+    ui_panel("НАЙДЕН ПАКЕТ С ТАКОЙ ЖЕ МЕТКОЙ", lines, "yellow")
+    return prompt_bool(f"Взять пакет «{package.get('name')}», хотя он может быть пакетом другого каскада", False)
+
+
+def soax_pick_leftover(matches: list[dict], key_users: dict[str, list[dict]] | None = None,
+                       keys_why: str = "") -> dict | None:
+    """Несколько пакетов kalimera-<метка>-...: какой взять или None - создать новый.
+
+    Ответа по умолчанию нет: Enter спрашивает снова, а без терминала (EOF)
+    установщик останавливается до любых изменений - ни лишний пакет, ни выбор
+    наугад не получаются молча. key_users - действующие ключи других каскадов
+    по пакетам; None - список ключей не получен (keys_why).
+    """
+    lines = [
+        "Ни inventory, ни запись прошлых запусков этого установщика их не называют: возможно,",
+        "их создал другой каскад на этом же аккаунте SOAX с той же меткой. Берите пакет, только",
+        "если уверены, что он этого каскада; лишние можно удалить: кабинет SOAX → Packages.",
+    ]
+    if key_users is None:
+        lines.append(f"Список ключей SOAX не получен ({keys_why}): пользуются ли пакетами другие ключи, не проверено.")
+    for number, package in enumerate(matches, start=1):
+        users = (key_users or {}).get(str(package.get("id")))
+        busy = f" · им пользуется ключ {soax_key_users_text(users)}" if users else ""
+        lines.append(f"{number} · {soax_leftover_line(package)}{busy}")
+    lines.append("0 · создать новый пакет")
+    ui_panel("ПАКЕТЫ С МЕТКОЙ ЭТОГО КАСКАДА", lines, "yellow")
+    while True:
+        answer = prompt("Номер пакета, который взять, или 0 - создать новый")
+        if answer == "0":
+            return None
+        if answer.isdigit() and 1 <= int(answer) <= len(matches):
+            return matches[int(answer) - 1]
+        print(f"Введите номер от 1 до {len(matches)} или 0.")
+
+
+def soax_create_package(client, body: dict, api_error) -> dict:
+    """Создать пакет; ответ без идентификатора или без ответа - отказ с подсказкой повтора."""
+    name = body["name"]
+    rerun = (
+        "Повторите kalimera-deploy --resume --enable-soax-auto с тем же ключом администратора: "
+        f"установщик найдёт пакет по названию «{name}» и не создаст второй."
+    )
+    soax_remember_pending(name)
+    try:
+        answer = client.request("POST", "/proxy/packages", body=body)
+    except api_error as error:
+        if error.status <= 0 or error.status >= 500:
+            fail(f"Нет ответа API SOAX на создание пакета ({error}): пакет мог создаться. {rerun}")
+        soax_forget_pending(name)
+        fail(f"Пакет не создан: {error}. Inventory и Vault не изменены.")
+    package_id = str(answer.get("id") or "") if isinstance(answer, dict) else ""
+    if not soax_program().PACKAGE_RE.fullmatch(package_id):
+        fail(f"API SOAX не вернул идентификатор нового пакета: пакет мог создаться. {rerun}")
+    print(f"Пакет создан: «{name}».")
+    return answer
+
+
+def soax_package_password(client, package_id: str, created: dict | None, api_error) -> tuple[str, str]:
+    """Пароль пакета: (пароль, причина отказа).
+
+    Из ответа на создание, иначе из GET пакета, иначе - только для пакета,
+    созданного в этом запуске, - новый пароль (rotate-password): этим пакетом
+    ещё никто не пользуется.
+    """
+    value = created.get("password") if isinstance(created, dict) else None
+    if isinstance(value, str) and value:
+        return value, ""
+    why = "API SOAX не вернул пароль пакета"
+    try:
+        value = client.package(package_id).get("password")
+    except api_error as error:
+        value, why = None, f"пакет не открылся: {error}"
+    if isinstance(value, str) and value:
+        return value, ""
+    if created is None:
+        return "", why
+    try:
+        answer = client.request("POST", f"/proxy/packages/{package_id}/rotate-password")
+    except api_error as error:
+        return "", f"новый пароль не выдан: {error}"
+    value = answer.get("password") if isinstance(answer, dict) else None
+    return (value, "") if isinstance(value, str) and value else ("", "в ответе на смену пароля его нет")
+
+
+def soax_mint_key(client, name: str, scopes: list[str], package_id: str, api_error) -> tuple[str, str]:
+    """Выпустить ключ каскада только к одному пакету: (секрет, идентификатор)."""
+    answer = client.request(
+        "POST", "/api-keys/", body={"name": name, "scopes": list(scopes), "package_ids": [package_id]}
+    )
+    secret = answer.get("secret") if isinstance(answer, dict) else None
+    key_id = str(answer.get("id") or "") if isinstance(answer, dict) else ""
+    if not isinstance(secret, str) or not SOAX_KEY_RE.fullmatch(secret) or not key_id:
+        if key_id:
+            soax_revoke_key(client, key_id, api_error)
+        raise api_error(200, "в ответе нет ключа или его идентификатора")
+    return secret, key_id
+
+
+def soax_scope_too_strong(scope: str) -> bool:
+    """Право, которого у ключа каскада не должно быть: выпуск ключей или запись в аккаунт."""
+    return scope.startswith("api-keys:") or (scope.startswith("account:") and scope != SOAX_BALANCE_SCOPE)
+
+
+def soax_verify_minted(secret: str, package_id: str, api_error, mint_scopes: list[str] | tuple[str, ...]) -> str:
+    """Проверить выпущенный ключ его же запросами; "" - в порядке, иначе причина.
+
+    Права должны быть подмножеством запрошенных (mint_scopes) и без права
+    выпускать ключи или менять аккаунт: ключ с лишними правами, даже если SOAX
+    выдал их сам, на ENTRY не попадает. Если права в ответе не названы вовсе,
+    отказ - как и раньше, из-за отсутствия обязательных.
+    """
+    try:
+        info = soax_api_client(secret).key_info()
+    except api_error as error:
+        return f"ключ не принят: {error}"
+    allowed = info.get("package_ids")
+    if not isinstance(allowed, list) or [str(item) for item in allowed] != [package_id]:
+        return "ключ не ограничен одним пакетом каскада"
+    reported = soax_key_scopes(info)
+    scopes = reported or []
+    missing = [scope for scope in SOAX_REQUIRED_SCOPES if scope not in scopes]
+    if missing:
+        return "у ключа нет прав " + ", ".join(missing)
+    extra = sorted({scope for scope in scopes if scope not in mint_scopes or soax_scope_too_strong(scope)})
+    if extra:
+        return "у ключа лишние права " + ", ".join(extra) + " - ключ каскада получает только запрошенные"
+    try:
+        soax_api_client(secret, package_id).package(package_id)
+    except api_error as error:
+        return f"ключ не открывает пакет: {error}"
+    return ""
+
+
+def soax_revoke_key(client, key_id: str, api_error) -> bool:
+    """Отозвать выпущенный ключ, если что-то пошло не так; ошибка не останавливает."""
+    try:
+        client.request("DELETE", f"/api-keys/{urllib.parse.quote(key_id, safe='')}")
+    except api_error:
+        return False
+    return True
+
+
+SOAX_REVOKE_TIMEOUT = 5.0
+
+
+def soax_revoke_after_interrupt(client, key_id: str, api_error) -> bool:
+    """Отзыв ключа после Ctrl+C или обрыва SSH: одна попытка с коротким ожиданием.
+
+    Ожидание ограничено SOAX_REVOKE_TIMEOUT, любая ошибка прекращает попытку:
+    установщик должен завершиться, а не ждать API. Повторный Ctrl+C на это
+    время не действует (soax_admin_interrupted).
+    """
+    if not key_id or client is None:
+        return False
+    with contextlib.suppress(AttributeError, TypeError):
+        client.timeout = min(float(client.timeout), SOAX_REVOKE_TIMEOUT)
+    try:
+        return soax_revoke_key(client, key_id, api_error)
+    except (Exception, KeyboardInterrupt):  # noqa: BLE001 - отзыв по возможности
+        return False
+
+
+def soax_interrupt_signals() -> dict[int, object]:
+    """Обрыв SSH (SIGHUP) и остановка (SIGTERM) - тем же путём, что Ctrl+C.
+
+    Возвращает прежние обработчики для soax_restore_signals. Не в главном потоке
+    обработчик не ставится (ValueError) - тогда остаётся только Ctrl+C.
+    """
+    handlers: dict[int, object] = {}
+    for name in ("SIGHUP", "SIGTERM"):
+        number = getattr(signal, name, None)
+        if number is None:
+            continue
+        with contextlib.suppress(OSError, ValueError):
+            handlers[number] = signal.signal(number, _raise_keyboard_interrupt)
+    return handlers
+
+
+def soax_restore_signals(handlers: dict[int, object]) -> None:
+    for number, handler in handlers.items():
+        with contextlib.suppress(OSError, ValueError, TypeError):
+            signal.signal(number, signal.SIG_DFL if handler is None else handler)
+
+
+@contextlib.contextmanager
+def soax_signals_ignored():
+    """Ctrl+C, SIGHUP и SIGTERM не прерывают короткую запись файла после прерывания."""
+    saved: dict[int, object] = {}
+    for name in ("SIGINT", "SIGHUP", "SIGTERM"):
+        number = getattr(signal, name, None)
+        if number is None:
+            continue
+        with contextlib.suppress(OSError, ValueError):
+            saved[number] = signal.signal(number, signal.SIG_IGN)
+    try:
+        yield
+    finally:
+        soax_restore_signals(saved)
+
+
+def soax_inventory_recovery(prefix: str, package_name: str, legacy_from: str = "") -> str:
+    """Vault уже с ключом нового пакета, а inventory прежний: как закончить переход.
+
+    Обычный путь с сохранённым ключом (Enter) сам берёт пакет, к которому
+    ограничен ключ, и идентификатор ключа, а у пакета этого каскада - и его
+    название (enable_soax_auto).
+    """
+    text = (
+        f"{prefix} В Vault уже ключ и пароль пакета «{package_name}», а inventory прежний; прежний вход "
+        "RU-прокси не менялся, sing-box остаётся на рабочем входе. Закончить переход: "
+        "kalimera-deploy --resume --enable-soax-auto, на вопросе о ключе - Enter (сохранённый ключ "
+        f"открывает только пакет «{package_name}»): установщик запишет в inventory этот пакет и "
+        "идентификатор ключа, а у пакета, созданного для этого каскада, и его название."
+    )
+    if legacy_from:
+        text += (
+            f" Перевод прежнего входа RU-прокси на новый пакет не записан: он остаётся на пакете «{legacy_from}»."
+        )
+    return text
+
+
+def soax_admin_interrupted(
+    production: Path,
+    vault_password: Path,
+    admin,
+    api_error,
+    progress: dict,
+    key_name: str,
+    package_name: str,
+    create: bool,
+) -> None:
+    """Ctrl+C, обрыв SSH или EOF между выпуском ключа каскада и концом записи.
+
+    Весь разбор прерывания идёт с Ctrl+C, SIGHUP и SIGTERM без действия: второй
+    сигнал (двойное нажатие, повтор SIGHUP после обрыва SSH) не оставляет
+    выпущенный ключ без отзыва или подсказки. Прежние обработчики возвращаются
+    при выходе; сама причина поднимается дальше вызывающим.
+    """
+    with soax_signals_ignored():
+        _soax_admin_interrupted(
+            production, vault_password, admin, api_error, progress, key_name, package_name, create)
+
+
+def _soax_admin_interrupted(
+    production: Path,
+    vault_password: Path,
+    admin,
+    api_error,
+    progress: dict,
+    key_name: str,
+    package_name: str,
+    create: bool,
+) -> None:
+    """Разбор прерывания для soax_admin_interrupted (сигналы уже не действуют).
+
+    progress: stage - mint (ключ выпускается, его идентификатор не известен),
+    verify (выпущен, Vault не записан), vault (Vault пишется), inventory (Vault
+    записан, inventory пишется), legacy (inventory записан, пишется перевод
+    прежнего входа), done; key_id, secret, package_id, package_name,
+    key_id_value, write_inventory, write_legacy, legacy_from.
+    Ключ, которого нет в Vault, отзывается (одна короткая попытка). Если Vault
+    уже с новым ключом, он не отзывается: установщик один раз дописывает
+    inventory (локальный файл пишется и после обрыва SSH), затем перевод
+    прежнего входа, если владелец согласился. Не вышло - печатается, как
+    закончить переход. Inventory уже был записан целиком - называется только
+    прежний ключ каскада, если он был. В общем запуске нескольких функций
+    Vault и inventory - во временной копии, которая при прерывании удаляется:
+    ключ отзывается всегда.
+    """
+    stage = str(progress.get("stage") or "")
+    if stage == "done":
+        return
+    staged = STAGED_RUN is not None
+    target = str(progress.get("package_name") or package_name)
+    legacy_from = str(progress.get("legacy_from") or "")
+    write_legacy = progress.get("write_legacy")
+    rerun = "Повторите kalimera-deploy --resume --enable-soax-auto с ключом администратора" + (
+        f": установщик возьмёт пакет «{package_name}», второй не создаст." if create else "."
+    )
+    written: bool | None = False
+    if stage == "legacy" and not staged:
+        written = True
+    elif stage in ("vault", "inventory") and not staged:
+        try:
+            written = read_production_vault(production, vault_password).get(SOAX_AUTO_VAULT_KEY) == progress.get("secret")
+        except BaseException:  # noqa: BLE001 - Vault не прочитан: не узнать
+            # Стадия inventory ставится только после записи Vault: ключ в нём.
+            written = True if stage == "inventory" else None
+    inventory_done = stage == "legacy"
+    already_written = False
+    if written and stage == "inventory":
+        key_id_value = str(progress.get("key_id_value") or "")
+        with contextlib.suppress(Exception):
+            entry_vars = load_yaml(production / "group_vars" / "entry.yml")
+            inventory_done = already_written = bool(
+                key_id_value
+                and entry_vars.get("entry_soax_auto_key_id") == key_id_value
+                and entry_vars.get("entry_soax_auto_package_id") == progress.get("package_id")
+            )
+    message = ""
+    if stage == "mint":
+        message = (
+            "Прервано при выпуске ключа каскада. Inventory и Vault не изменены: каскад работает "
+            f"как прежде. Если ключ «{key_name}» всё же появился в кабинете SOAX (Settings → API "
+            f"keys), отзовите его. {rerun}"
+        )
+    elif written:
+        lead = "Прервано после записи inventory"
+        if not inventory_done:
+            error: BaseException | None = None
+            try:
+                progress["write_inventory"]()
+            except (Exception, SystemExit, KeyboardInterrupt) as caught:  # noqa: BLE001 - сказать, как закончить
+                error = caught
+            if error is not None:
+                message = soax_inventory_recovery(
+                    f"Прервано после записи Vault; inventory дописать не удалось ({str(error) or type(error).__name__}).",
+                    target, legacy_from if callable(write_legacy) else "",
+                )
+            else:
+                lead = "Прервано после записи Vault; inventory дописан"
+                inventory_done = True
+        if inventory_done:
+            if create:
+                # Пакет уже в inventory: запись о нём как об отправленном на создание не нужна.
+                soax_forget_pending(package_name)
+            legacy_note = ""
+            previous = str(progress.get("previous_key_note") or "")
+            if callable(write_legacy):
+                failure = ""
+                try:
+                    write_legacy()
+                except (Exception, SystemExit, KeyboardInterrupt) as caught:  # noqa: BLE001
+                    failure = str(caught) or type(caught).__name__
+                legacy_note = (
+                    " Прежний вход RU-прокси переведён на новый пакет." if not failure else
+                    f" Перевод прежнего входа RU-прокси на новый пакет не записан ({failure}): он остаётся "
+                    f"на пакете «{legacy_from}»."
+                )
+            elif already_written and not previous:
+                # Inventory уже был записан целиком: прерывать было нечего.
+                return
+            message = (
+                f"{lead}: переход на пакет «{target}» записан. Следующий kalimera-deploy --resume "
+                "применит его: sing-box перейдёт в новую сессию только после проверки входа."
+                + legacy_note + (" " + previous if previous else "")
+            )
+    elif written is None:
+        message = (
+            "Прервано во время записи Vault, и проверить, записан ли он, не удалось; ключ "
+            f"«{key_name}» не отозван, inventory не изменён. Повторите kalimera-deploy --resume "
+            "--enable-soax-auto до следующего deploy, на вопросе о ключе - Enter: если в Vault уже "
+            f"ключ пакета «{target}», установщик закончит переход - запишет в inventory этот пакет и "
+            "идентификатор ключа. Если ключ каскада в Vault остался прежним, "
+            f"отзовите ключ «{key_name}» в кабинете SOAX (Settings → API keys)."
+        )
+    else:
+        revoked = soax_revoke_after_interrupt(admin, str(progress.get("key_id") or ""), api_error)
+        message = (
+            "Прервано: выпущенный ключ "
+            + ("отозван" if revoked else
+               f"отозвать не удалось - отзовите ключ «{key_name}» в кабинете SOAX (Settings → API keys)")
+            + f". Inventory и Vault не изменены: каскад работает как прежде. {rerun}"
+        )
+    # После обрыва SSH терминала уже нет: печать не должна заслонить причину.
+    with contextlib.suppress(OSError, ValueError):
+        print("\n" + message)
+
+
+SOAX_PACKAGE_TOKEN_RE = re.compile(r"(^|-)package-")
+SOAX_SUBACCOUNT_TOKEN_RE = re.compile(r"(^|-)(subaccount|sa)(-|$)")
+
+
+def soax_legacy_package_switch(
+    vault: dict,
+    entry_vars: dict,
+    source: dict,
+    source_password: object,
+    target_password: str,
+    override: str,
+    on_entry: bool,
+) -> dict:
+    """Перевести прежний вход RU-прокси на пакет каскада (только пароль), если можно.
+
+    На новой платформе SOAX имя пользователя содержит только правила, а пакет
+    определяется паролем: перевод - запись пароля нового пакета в
+    vault_proxy_password. Предлагается, только если вход идёт к SOAX, имя без
+    идентификатора пакета или субаккаунта и пароль входа - пароль пакета source.
+    По умолчанию - нет: запасной вход не зависит от нового пакета.
+    """
+    username = str(vault.get("vault_proxy_username") or "")
+    legacy = str(vault.get("vault_proxy_password") or "")
+    server = entry_vars.get("entry_proxy_server")
+    if not soax_host(server) or not username or not legacy or legacy == target_password:
+        return {}
+    source_id = str(source.get("id") or "")
+    source_name = str(source.get("name") or source_id)
+    lowered = username.lower()
+    if SOAX_PACKAGE_TOKEN_RE.search(lowered) or SOAX_SUBACCOUNT_TOKEN_RE.search(lowered):
+        print(
+            "Прежний вход RU-прокси содержит идентификатор пакета или субаккаунта: такого вида "
+            "имени нет в документации новой платформы SOAX, перевести его на новый пакет "
+            f"правильно нельзя. Он остаётся на пакете «{source_name}»: на него sing-box вернётся "
+            "при --disable-soax-auto, deploy проверит его перед этим."
+        )
+        return {}
+    saved = str(vault.get(SOAX_AUTO_PASSWORD_KEY) or "")
+    if isinstance(source_password, str) and source_password:
+        on_source = legacy == source_password
+    else:
+        on_source = bool(saved) and legacy == saved and (
+            str(entry_vars.get("entry_soax_auto_package_id") or "") == source_id
+        )
+    if not on_source:
+        print("Не понять, к какому пакету относится прежний вход RU-прокси: он не изменён.")
+        return {}
+    if override == "soax":
+        print(SOAX_OVERRIDE_NOTICE)
+    if on_entry:
+        program = soax_program()
+        try:
+            port = int(entry_vars.get("entry_proxy_port") or 0)
+        except (TypeError, ValueError):
+            port = 0
+        result = program.probe_session(
+            {"server": str(server), "port": port, "username": username, "password": target_password}
+        )
+        if program.login_rank(result) == 0:
+            why = str(result.get("why") or "") if isinstance(result, dict) else ""
+            print(
+                "Шлюз SOAX не принял прежнее имя с паролем нового пакета"
+                + (f" ({why})" if why else "") + ": вход не переведён."
+            )
+            return {}
+    print(
+        "Имя прежнего входа RU-прокси содержит только правила, пакет определяется паролем. "
+        "Перевести вход на новый пакет - записать пароль нового пакета."
+    )
+    print(
+        f"Нет (по умолчанию): запасной вход останется на пакете «{source_name}» - он не зависит "
+        f"от ограничений и смены пароля нового пакета; его трафик учитывается в «{source_name}»."
+    )
+    print("Да: весь трафик каскада - в своём пакете.")
+    if prompt_bool("Перевести прежний вход RU-прокси на новый пакет", False):
+        return {"vault_proxy_password": target_password}
+    return {}
+
+
+def enable_soax_auto(production: Path, vault_password: Path) -> bool:
+    """Включить автонастройку сессии SOAX или заменить её параметры.
+
+    Меняются только inventory и Vault; программу на ENTRY ставит обычный deploy.
+    Списки регионов, городов и операторов берутся у SOAX по ключу владельца.
+    С ключом администратора (docs/soax-package.md) установщик создаёт пакет
+    каскада или выпускает ключ только к существующему пакету.
+    """
+    entry_path = production / "group_vars" / "entry.yml"
+    if not entry_path.is_file():
+        fail("Для автонастройки SOAX нужен production inventory")
+    entry_vars = load_yaml(entry_path)
+    if not entry_vars.get("entry_ru_proxy_enabled", False):
+        fail(
+            "Автонастройка SOAX работает только вместе с RU-прокси, а он выключен. "
+            "Включите оба одним запуском: kalimera-deploy --resume --enable-ru-proxy "
+            "--enable-soax-auto"
+        )
+    ui_section(
+        0,
+        "АВТОНАСТРОЙКА SOAX",
+        "Постоянная сессия SOAX с отступлением по шагам. Клиентские конфиги не меняются.",
+    )
+    ui_panel("ЧТО ИЗМЕНИТСЯ", SOAX_AUTO_NOTICE, "cyan")
+    if entry_vars.get(SOAX_AUTO_KEY):
+        print("Автонастройка SOAX уже включена: выбранные значения заменят текущие.")
+    vault = read_production_vault(production, vault_password)
+    all_path = production / "group_vars" / "all" / "main.yml"
+    all_vars = load_yaml(all_path) if all_path.is_file() else {}
+    saved_key = str(vault.get(SOAX_AUTO_VAULT_KEY) or "")
+    typed_key = prompt_secret(
+        "Ключ API SOAX, s_live_... (ввод скрыт"
+        + ("; Enter - оставить сохранённый" if saved_key else "")
+        + "): "
+    ).strip()
+    key = typed_key or saved_key
+    if not SOAX_KEY_RE.fullmatch(key):
+        fail(
+            "Ключ API SOAX начинается с s_live_ и состоит из латинских букв, цифр, '_' и "
+            "'-'. Его показывают один раз при создании: кабинет SOAX, Settings → API keys"
+        )
+    api_error = soax_program().ApiError
+    try:
+        key_info = soax_api_client(key).key_info()
+    except api_error as error:
+        fail(f"API SOAX не принял ключ или недоступен: {error}")
+    choice = soax_admin_choice(bool(typed_key)) if soax_admin_capable(key_info) else ""
+    if choice in ("1", "2"):
+        return soax_enable_with_admin_key(
+            production, vault_password, entry_vars, all_vars, vault, key, key_info, create=choice == "1"
+        )
+    if choice == "3":
+        print(
+            "Ключ сохраняется как есть: если ENTRY скомпрометирован, этим ключом можно "
+            "создавать и удалять пакеты и ключи аккаунта."
+        )
+    extra = sorted({scope for scope in soax_key_scopes(key_info) or [] if soax_scope_too_strong(scope)})
+    if not choice and extra:
+        # Например, ключ ограничен пакетами, но с api-keys:write: ключом
+        # администратора он не считается, а лишнее право остаётся на ENTRY.
+        print(
+            "У ключа есть права, которые автонастройке не нужны: " + ", ".join(extra) + ". Если "
+            "ENTRY скомпрометирован, с ними можно выпускать и отзывать ключи или менять аккаунт "
+            "SOAX. Лучше ключ без них: кабинет SOAX, Settings → API keys, или установщик с ключом "
+            "администратора (docs/soax-package.md)."
+        )
+    soax_check_key(key_info)
+    try:
+        packages = soax_api_client(key).packages()
+    except api_error as error:
+        fail(f"API SOAX не принял ключ или недоступен: {error}")
+    packages = [package for package in packages if package.get("id")]
+    if not packages:
+        fail("Ключу не доступен ни один пакет SOAX: проверьте ограничение ключа по пакетам в кабинете SOAX")
+    package = soax_choose_package(packages, str(entry_vars.get("entry_soax_auto_package_id") or ""))
+    package_id = str(package["id"])
+    # Идентификатор пришёл из API и пишется в inventory: только UUID, как требует роль.
+    if not soax_program().PACKAGE_RE.fullmatch(package_id):
+        fail(
+            "SOAX вернул идентификатор пакета в незнакомом виде; автонастройка SOAX не включена, "
+            "inventory и Vault не изменены."
+        )
+    client = soax_api_client(key, package_id)
+    soax_check_package(client, key_info, package, api_error)
+    inventory_package = str(entry_vars.get("entry_soax_auto_package_id") or "")
+    previous_key_id = str(entry_vars.get("entry_soax_auto_key_id") or "")
+    # Сохранённый ключ ограничен одним пакетом, а inventory называет другой:
+    # ключ выпустил установщик, а inventory не дописан (прерывание после записи
+    # Vault, docs/soax-package.md). Inventory переводится на пакет ключа - с его
+    # названием и идентификатором ключа, а не с пустым названием и чужим ключом.
+    allowed = key_info.get("package_ids")
+    adopt = (
+        bool(saved_key) and (not typed_key or typed_key == saved_key)
+        and isinstance(allowed, list) and [str(item) for item in allowed] == [package_id]
+        and package_id != inventory_package
+    )
+    package_title = str(package.get("name") or package_id)
+    # Название и имя сессии из него берутся только у пакета этого каскада: его
+    # название в inventory или в записи об отправленных на создание. Пакет,
+    # выбранный в варианте 2, может быть пакетом другого каскада - его сессию
+    # (kalimera-<метка>-<сессия>) этот каскад занимать не должен.
+    own_package = adopt and bool(package.get("name")) and (
+        package.get("name") == entry_vars.get("entry_soax_auto_package_name")
+        or package.get("name") in soax_pending_packages()
+    )
+    own_suffix = soax_own_session_suffix(package.get("name")) if own_package else ""
+    key_id_value = str(key_info.get("id") or "").lower() if adopt else ""
+    if not SOAX_KEY_ID_RE.fullmatch(key_id_value):
+        key_id_value = ""
+    if adopt:
+        taken = [part for part, ok in (("названием пакета", own_suffix), ("идентификатором ключа", key_id_value)) if ok]
+        print(
+            f"Сохранённый ключ открывает только пакет «{package_title}», а в inventory "
+            + (f"другой пакет ({inventory_package})" if inventory_package else "пакета нет")
+            + f": inventory переводится на «{package_title}»"
+            + (" - с " + " и ".join(taken) + " из SOAX." if taken else ".")
+        )
+    current_name = str(entry_vars.get("entry_soax_auto_session_name") or "")
+    # Имя сессии остаётся, пока пакет тот же (как в варианте 2): в другом пакете
+    # прежнюю сессию soax-auto приняла бы за свою.
+    keep = not adopt or not inventory_package
+    session_name = own_suffix or soax_session_name(
+        client, current_name if keep else "", api_error,
+        soax_entry_session_name(production, entry_vars)
+        if keep and not SOAX_SESSION_NAME_RE.fullmatch(current_name) else "",
+    )
+
+    api_password = package.pop("password", None)
+    session_password = soax_session_password(api_password, vault, str(entry_vars.get("entry_proxy_server") or ""))
+    vault_updates: dict[str, object] = {
+        SOAX_AUTO_VAULT_KEY: key,
+        SOAX_AUTO_PASSWORD_KEY: session_password,
+    }
+    # Прежнему входу RU-прокси предлагается только пароль, который сообщил сам
+    # API SOAX: введённый вручную (или взятый по Enter) никто ещё не проверил.
+    if isinstance(api_password, str) and api_password == session_password:
+        vault_updates.update(soax_legacy_password_update(
+            session_password, vault, entry_vars, package_id, ru_proxy_override_state(production, entry_vars)))
+
+    values, country = soax_choose_places(entry_vars, client.locations, api_error)
+    updates: dict[str, object] = {
+        SOAX_AUTO_KEY: True,
+        "entry_soax_auto_package_id": package_id,
+        "entry_soax_auto_session_name": session_name,
+        **values,
+    }
+    # Название отдельного пакета и идентификатор выпущенного ключа записал прошлый
+    # запуск с ключом администратора (docs/soax-package.md). Для другого пакета
+    # или другого ключа они уже неверны: по названию повторный запуск с ключом
+    # администратора узнаёт пакет каскада, а чужой пакет им не должен считаться.
+    if own_suffix:
+        updates["entry_soax_auto_package_name"] = package_title
+    elif entry_vars.get("entry_soax_auto_package_name") and package_id != inventory_package:
+        updates["entry_soax_auto_package_name"] = ""
+    if key_id_value:
+        updates["entry_soax_auto_key_id"] = key_id_value
+    elif entry_vars.get("entry_soax_auto_key_id") and typed_key and typed_key != saved_key:
+        updates["entry_soax_auto_key_id"] = ""
+    soax_preview_and_expected_ip(entry_vars, updates, country)
+    notify = soax_balance_notify_question(all_vars, soax_key_scopes(key_info), entry_vars)
+    if notify is not None:
+        updates["entry_soax_auto_balance_notify"] = notify
+    entry_changed = any(entry_vars.get(name) != value for name, value in updates.items())
+    vault_changed = update_production_vault(production, vault_password, vault_updates)
+    if entry_changed:
+        entry_vars.update(updates)
+        yaml_write(entry_path, entry_vars)
+    inventory_updated(SOAX_ENABLED_NOTE)
+    if key_id_value and previous_key_id and previous_key_id != key_id_value:
+        inventory_updated(
+            f"Прежний ключ API этого каскада ({previous_key_id}) больше не используется: если им "
+            "не пользуется другой каскад, отзовите его в Settings → API keys."
+        )
+    return entry_changed or vault_changed
+
+
+def soax_enable_with_admin_key(
+    production: Path,
+    vault_password: Path,
+    entry_vars: dict,
+    all_vars: dict,
+    vault: dict,
+    admin_key: str,
+    admin_info: dict,
+    create: bool,
+) -> bool:
+    """Включение с разовым ключом администратора (docs/soax-package.md).
+
+    create - создать отдельный пакет каскада с настройками выбранного (или взять
+    созданный прошлым запуском), иначе - выбранный пакет как есть. В обоих
+    случаях для каскада выпускается ключ только к этому пакету; в Vault
+    записывается он, а ключ администратора не сохраняется нигде. Ключ
+    выпускается последним, после всех вопросов: при любом отказе раньше inventory
+    и Vault не меняются, а созданный пакет повторный запуск находит по названию.
+    """
+    entry_path = production / "group_vars" / "entry.yml"
+    api_error = soax_program().ApiError
+    admin_scopes = soax_key_scopes(admin_info) or []
+    admin = soax_api_client(admin_key)
+    try:
+        packages = soax_admin_packages(admin)
+    except api_error as error:
+        fail(f"API SOAX не принял ключ или недоступен: {error}")
+    if not packages:
+        fail(
+            "В аккаунте SOAX нет ни одного пакета: создайте первый в кабинете SOAX (Packages) "
+            "и повторите. Inventory и Vault не изменены."
+        )
+    inventory_package = str(entry_vars.get("entry_soax_auto_package_id") or "")
+    previous_key_id = str(entry_vars.get("entry_soax_auto_key_id") or "")
+    print(
+        "Выберите пакет-образец: его настройки получит новый пакет каскада." if create
+        else "Выберите пакет, к которому будет выпущен ключ каскада."
+    )
+    source = soax_choose_package(packages, inventory_package)
+    source_id = str(source["id"])
+    source_name = str(source.get("name") or source_id)
+    try:
+        source_detail = admin.package(source_id)
+    except api_error as error:
+        fail(f"Пакет «{source_name}» не открывается ключом администратора: {error}. Inventory и Vault не изменены.")
+    inventory_name = str(entry_vars.get("entry_soax_auto_package_name") or "")
+    slug, slug_source = soax_choose_slug(all_vars.get("awg_telegram_label"), inventory_name)
+    current_name = str(entry_vars.get("entry_soax_auto_session_name") or "")
+    created: dict | None = None
+    reused = ""
+    if create:
+        session_name = soax_new_session_name()
+        package_name = f"kalimera-{slug}-{session_name}"
+        own, kind = soax_find_own_package(packages, slug, inventory_name, source_id, soax_pending_packages())
+        take = False
+        if kind in ("several", "leftover"):
+            # Пакет только с той же меткой может быть пакетом другого каскада на
+            # этом же аккаунте: он не берётся без явного ответа.
+            leftovers = soax_leftover_packages(packages, slug, source_id)
+            keys, keys_why = soax_admin_keys(admin, api_error)
+            key_users = None if keys is None else {
+                str(item.get("id")): soax_package_key_users(keys, str(item.get("id")), previous_key_id)
+                for item in leftovers
+            }
+            if kind == "several":
+                own = soax_pick_leftover(leftovers, key_users, keys_why)
+                take = own is not None
+            else:
+                take = soax_confirm_leftover(
+                    own, None if key_users is None else key_users.get(str(own.get("id")), []), keys_why)
+            kind = "leftover"
+        elif own is not None and kind == "inventory":
+            take = prompt_bool(f"Пакет этого каскада уже создан: «{own.get('name')}». Взять его (новый не создаётся)", True)
+        elif own is not None:
+            take = prompt_bool(
+                f"Найден пакет «{own.get('name')}» - его отправил на создание прошлый запуск этого "
+                "установщика, который не выпустил ключ. Взять его (новый не создаётся)", True)
+        if own is not None and take:
+            package_id = str(own["id"])
+            package_name = str(own.get("name"))
+            suffix = soax_own_session_suffix(package_name)
+            if suffix:
+                session_name = suffix
+            elif kind == "inventory" and SOAX_SESSION_NAME_RE.fullmatch(current_name):
+                session_name = current_name
+            reused = kind
+            print(f"Берётся пакет «{package_name}»; новый не создаётся.")
+        else:
+            limit = soax_traffic_limit_question()
+            body = soax_package_copy_body(source_detail, package_name, limit)
+            ui_panel("НОВЫЙ ПАКЕТ", soax_package_summary(body, slug, slug_source), "cyan")
+            if not prompt_bool("Создать пакет у SOAX", True):
+                print("Ничего не создано; inventory и Vault не изменены.")
+                raise SystemExit(0)
+            created = soax_create_package(admin, body, api_error)
+            package_id = str(created["id"])
+    else:
+        package_id = source_id
+        # Название пакета каскада остаётся, только пока пакет тот же: по нему
+        # повторный запуск с ключом администратора узнаёт свой пакет.
+        package_name = (str(entry_vars.get("entry_soax_auto_package_name") or "")
+                        if package_id == inventory_package else "")
+        status = str(source_detail.get("status") or source.get("status") or "")
+        if status and status != "active":
+            print(
+                f"Пакет SOAX сейчас в состоянии {status}: сессия заработает, когда пакет станет "
+                "активным. До этого sing-box остаётся на прежнем имени пользователя RU-прокси."
+            )
+        # Имя сессии остаётся, пока пакет тот же. В другом пакете - новое: иначе
+        # soax-auto приняла бы прежнюю сессию (в прежнем пакете) за свою.
+        keep = package_id == inventory_package or not inventory_package
+        session_name = soax_session_name(
+            soax_api_client(admin_key, package_id), current_name if keep else "", api_error,
+            soax_entry_session_name(production, entry_vars)
+            if keep and not SOAX_SESSION_NAME_RE.fullmatch(current_name) else "",
+        )
+
+    # Пароль пакета каскада для входа в сессию.
+    server = str(entry_vars.get("entry_proxy_server") or "")
+    if package_id == inventory_package:
+        password = soax_session_password(
+            soax_package_password(admin, package_id, created, api_error)[0] or None, vault, server)
+    else:
+        password, why = soax_package_password(admin, package_id, created, api_error)
+        if password:
+            soax_api_password_check(password)
+        if not password and created is not None:
+            fail(
+                f"Пароль нового пакета не получен: {why}. Повторите команду: установщик возьмёт "
+                f"уже созданный пакет «{package_name}»."
+            )
+        if not password:
+            # Пароль другого пакета (сохранённый или прежнего входа) здесь не предлагается.
+            password = soax_session_password(None, {}, "")
+
+    # Списки мест: у нового пакета их может ещё не быть - тогда у образца
+    # (коды мест - по стране, а страны и уровни у копии те же).
+    target_client = soax_api_client(admin_key, package_id)
+    source_client = soax_api_client(admin_key, source_id)
+    fallback = create and package_id != source_id and reused != "inventory"
+    told: list[bool] = []
+
+    def fetch(kind: str, country: str, network: str, region: str, city: str) -> list[dict]:
+        if not fallback:
+            return target_client.locations(kind, country, network, region, city)
+        try:
+            items = target_client.locations(kind, country, network, region, city)
+        except api_error as error:
+            if not 400 <= error.status < 500:
+                raise
+            items = []
+        if items:
+            return items
+        if not told:
+            print(f"Списки мест взяты у пакета «{source_name}»: новый пакет их ещё не отдаёт.")
+            told.append(True)
+        return source_client.locations(kind, country, network, region, city)
+
+    values, country = soax_choose_places(entry_vars, fetch, api_error)
+    # Идентификатор и название пакета пришли из API SOAX. В inventory они
+    # пишутся только в том виде, который проверяет и роль: идентификатор -
+    # UUID, название - без последовательностей шаблона Ansible.
+    if not soax_program().PACKAGE_RE.fullmatch(package_id) or template_marker_problem(package_name):
+        fail(
+            "SOAX вернул идентификатор или название пакета в виде, который нельзя записать в "
+            "inventory. Inventory и Vault не изменены; проверьте пакет в кабинете SOAX → Packages."
+        )
+    updates: dict[str, object] = {
+        SOAX_AUTO_KEY: True,
+        "entry_soax_auto_package_id": package_id,
+        "entry_soax_auto_package_name": package_name,
+        "entry_soax_auto_session_name": session_name,
+        **values,
+    }
+    soax_preview_and_expected_ip(entry_vars, updates, country)
+
+    # Прежний вход RU-прокси: пакет, на котором он, скорее всего, - образец
+    # (новый пакет) или пакет из inventory (ключ к другому пакету).
+    # Перевод прежнего входа пишется в Vault отдельно и только после inventory
+    # с включённой автонастройкой: тогда deploy возьмёт новый пароль прежнего
+    # входа лишь через choose-login с проверкой входа (roles/entry_soax_auto).
+    legacy_updates: dict[str, object] = {}
+    legacy_source: dict | None = None
+    legacy_password: object = None
+    if create:
+        legacy_source, legacy_password = source, source_detail.get("password")
+    elif inventory_package and inventory_package != package_id:
+        legacy_source = next(
+            (item for item in packages if str(item.get("id")) == inventory_package), {"id": inventory_package})
+        try:
+            legacy_password = admin.package(inventory_package).get("password")
+        except api_error:
+            legacy_password = None
+    if legacy_source is not None and str(legacy_source.get("id")) != package_id:
+        legacy_updates.update(soax_legacy_package_switch(
+            vault, entry_vars, legacy_source, legacy_password, password,
+            ru_proxy_override_state(production, entry_vars), soax_controller_on_entry(production)))
+
+    mint_scopes = [scope for scope in SOAX_KEY_SCOPES_MINT if scope in SOAX_REQUIRED_SCOPES or scope in admin_scopes]
+    if SOAX_OPTIONAL_SCOPE not in mint_scopes:
+        print(
+            "Ключ администратора без права proxy:analytics:read: выпущенный ключ его тоже не "
+            "получит, трафик пакета soax-auto status не покажет."
+        )
+    if SOAX_BALANCE_SCOPE not in mint_scopes:
+        print(
+            "Ключ администратора без права account:read: выпущенный ключ его тоже не получит, "
+            "баланс аккаунта soax-auto не покажет."
+        )
+    notify = soax_balance_notify_question(all_vars, mint_scopes, entry_vars)
+    if notify is not None:
+        updates["entry_soax_auto_balance_notify"] = notify
+
+    # Ключ каскада - последнее изменение у SOAX. От выпуска ключа до записи
+    # inventory Ctrl+C, обрыв SSH (SIGHUP), остановка (SIGTERM) или EOF не
+    # оставляют молча ключ без хозяина или Vault без inventory:
+    # soax_admin_interrupted отзывает ключ либо дописывает inventory сам.
+    key_name = package_name or f"kalimera-{slug}-{session_name}"
+    legacy_from = str((legacy_source or {}).get("name") or (legacy_source or {}).get("id") or "")
+    entry_changed = False
+    vault_changed = False
+
+    def write_inventory() -> None:
+        if entry_changed:
+            entry_vars.update(updates)
+            yaml_write(entry_path, entry_vars)
+
+    def write_legacy() -> bool:
+        return bool(legacy_updates) and update_production_vault(production, vault_password, legacy_updates)
+
+    old_key = str(vault.get(SOAX_AUTO_VAULT_KEY) or "")
+    previous_key_note = (
+        f"Прежний ключ API этого каскада ({previous_key_id or 'из Vault'}) больше не используется: если им "
+        "не пользуется другой каскад, отзовите его в Settings → API keys."
+    ) if old_key else ""
+    progress: dict[str, object] = {
+        "stage": "mint", "package_id": package_id, "package_name": package_name or source_name,
+        "write_inventory": write_inventory, "write_legacy": write_legacy if legacy_updates else None,
+        "legacy_from": legacy_from, "previous_key_note": previous_key_note,
+    }
+    handlers = soax_interrupt_signals()
+    try:
+        try:
+            secret, key_id = soax_mint_key(admin, key_name, mint_scopes, package_id, api_error)
+        except api_error as error:
+            maybe = (
+                f" Если ключ «{key_name}» всё же появился в кабинете SOAX (Settings → API keys), отзовите его."
+                if error.status <= 0 or error.status >= 500 else ""
+            )
+            if create:
+                fail(
+                    f"Пакет «{package_name}» есть, но ключ для него не выпущен: {error}. Inventory и Vault "
+                    "не изменены: каскад работает как прежде. Повторите kalimera-deploy --resume "
+                    "--enable-soax-auto с ключом администратора - установщик возьмёт этот пакет, второй "
+                    "не создаст. Удалить пакет: кабинет SOAX → Packages." + maybe
+                )
+            fail(f"Ключ не выпущен: {error}. Inventory и Vault не изменены." + maybe)
+        progress.update(stage="verify", key_id=key_id, secret=secret)
+        revoke_hint = f"отозвать его не удалось - отзовите ключ «{key_name}» в кабинете SOAX (Settings → API keys)"
+        why = soax_verify_minted(secret, package_id, api_error, mint_scopes)
+        if why:
+            revoked = soax_revoke_key(admin, key_id, api_error)
+            progress["stage"] = "done"
+            fail(
+                f"Выпущенный ключ не прошёл проверку ({why}) "
+                + ("и отозван" if revoked else "и " + revoke_hint)
+                + ". Inventory и Vault не изменены."
+            )
+
+        vault_updates: dict[str, object] = {SOAX_AUTO_VAULT_KEY: secret, SOAX_AUTO_PASSWORD_KEY: password}
+        if admin_key in vault_updates.values() or admin_key in legacy_updates.values():
+            soax_revoke_key(admin, key_id, api_error)
+            progress["stage"] = "done"
+            fail("Ключ администратора не должен попасть в Vault. Inventory и Vault не изменены.")
+        # Идентификатор ключа нужен только для подсказок; роль принимает лишь UUID,
+        # поэтому значение другого вида в inventory не попадает.
+        key_id_value = key_id.lower()
+        updates["entry_soax_auto_key_id"] = key_id_value if SOAX_KEY_ID_RE.fullmatch(key_id_value) else ""
+        progress["key_id_value"] = str(updates["entry_soax_auto_key_id"])
+        entry_changed = any(entry_vars.get(name) != value for name, value in updates.items())
+        progress["stage"] = "vault"
+        try:
+            vault_changed = update_production_vault(production, vault_password, vault_updates)
+        except (Exception, SystemExit) as error:  # noqa: BLE001 - выпущенный ключ отзывается, если его нет в Vault
+            # Ошибка могла случиться и после замены файла: тогда ключ уже в Vault,
+            # отзывать его нельзя - запись идёт дальше, как после удачной.
+            try:
+                in_vault = read_production_vault(production, vault_password).get(SOAX_AUTO_VAULT_KEY) == secret
+            except (Exception, SystemExit):  # noqa: BLE001 - Vault не прочитан: в нём ключа нет
+                in_vault = False
+            if not in_vault:
+                revoked = soax_revoke_key(admin, key_id, api_error)
+                progress["stage"] = "done"
+                fail(
+                    f"Vault не записан: {error}. "
+                    + ("Выпущенный ключ отозван" if revoked else "Выпущенный ключ " + revoke_hint)
+                    + (f"; пакет «{package_name}» остался - повторный запуск возьмёт его." if create else ".")
+                )
+            vault_changed = True
+            with contextlib.suppress(OSError, ValueError):
+                print(f"Vault записан, хотя запись закончилась ошибкой ({error}); ключ каскада не отзывается.")
+        progress["stage"] = "inventory"
+        try:
+            write_inventory()
+        except (Exception, SystemExit) as error:  # noqa: BLE001
+            progress["stage"] = "done"
+            fail(soax_inventory_recovery(
+                f"Inventory не записан: {error}.", package_name or source_name, legacy_from if legacy_updates else ""))
+        progress["stage"] = "legacy"
+        if legacy_updates:
+            try:
+                vault_changed = write_legacy() or vault_changed
+            except (Exception, SystemExit) as error:  # noqa: BLE001 - переход уже записан
+                print(
+                    f"Перевод прежнего входа RU-прокси на новый пакет не записан ({error}): он остаётся "
+                    f"на пакете «{legacy_from}». Переход на пакет каскада записан."
+                )
+        progress["stage"] = "done"
+    except (KeyboardInterrupt, EOFError):
+        soax_admin_interrupted(
+            production, vault_password, admin, api_error, progress, key_name, package_name, create)
+        raise
+    finally:
+        soax_restore_signals(handlers)
+    if create:
+        # Пакет записан в inventory: запись о нём как о созданном больше не нужна.
+        outside_inventory(soax_forget_pending, package_name)
+    if isinstance(STAGED_RUN, StagedRun):
+        STAGED_RUN.soax_keys.append(
+            f"ключ SOAX «{key_name}» (id {key_id}) для пакета «{package_name or source_name}»"
+        )
+    del admin_key
+    admin = target_client = source_client = None
+
+    inventory_updated(SOAX_ENABLED_NOTE)
+    if create:
+        inventory_updated(
+            f"Пакет каскада: «{package_name}». Ключ API каскада открывает только его; ключ "
+            "администратора не сохранён - если он больше не нужен, отзовите его: кабинет SOAX, "
+            "Settings → API keys."
+        )
+    else:
+        inventory_updated(
+            f"Ключ API каскада открывает только пакет «{source_name}»; ключ администратора не "
+            "сохранён - если он больше не нужен, отзовите его: кабинет SOAX, Settings → API keys."
+        )
+    if (
+        inventory_package and SOAX_SESSION_NAME_RE.fullmatch(current_name)
+        and (inventory_package != package_id or current_name != session_name)
+    ):
+        old_package = next(
+            (str(item.get("name") or inventory_package) for item in packages if str(item.get("id")) == inventory_package),
+            inventory_package,
+        )
+        inventory_updated(
+            f"Прежняя сессия stateful-{current_name} в пакете «{old_package}» оставлена: sing-box "
+            "уходит с неё, только когда deploy проверит вход в новую. После этого (soax-auto "
+            "status: вход в сессию принят) её можно удалить: кабинет SOAX → Packages → "
+            f"«{old_package}» → Stateful sessions. Сессии не тарифицируются."
+        )
+    if previous_key_note and old_key != secret:
+        inventory_updated(previous_key_note)
+    return entry_changed or vault_changed
+
+
+def disable_soax_auto(production: Path) -> bool:
+    """Выключить автонастройку SOAX; выбранные значения и ключ остаются."""
+    entry_path = production / "group_vars" / "entry.yml"
+    if not entry_path.is_file():
+        fail("Для автонастройки SOAX нужен production inventory")
+    entry_vars = load_yaml(entry_path)
+    if not entry_vars.get(SOAX_AUTO_KEY, False):
+        print("Автонастройка SOAX уже выключена.")
+        return False
+    entry_vars[SOAX_AUTO_KEY] = False
+    yaml_write(entry_path, entry_vars)
+    inventory_updated(
+        "Production inventory обновлён: автонастройка SOAX выключена. Программу и таймер "
+        "на ENTRY снимет текущий deploy, sing-box вернётся к имени пользователя RU-прокси "
+        "из Vault: deploy сначала проверит этот вход и, если SOAX его не принимает, а "
+        "сессия работает, остановится, ничего не меняя. Регион, города, операторы и ключ "
+        "API сохранены; сессия у SOAX остаётся."
+    )
+    return True
+
+
+PROXY_REFUSAL_FALLBACK_KEY = "entry_proxy_refusal_fallback_enabled"
+
+
+def set_proxy_refusal_fallback(production: Path, enabled: bool) -> bool:
+    """Выключить обход отказов SOAX или включить его снова (docs/proxy-refusals.md).
+
+    Сайт, которому SOAX по своим правилам отказывает, служба на ENTRY ведёт
+    напрямую с ENTRY. Обход действует вместе с RU-прокси, пока не выключен:
+    выключение записывает false в переменную ENTRY, включение убирает эту строку.
+    Остальное делает обычный deploy; сохранённый список на ENTRY остаётся.
+    """
+    entry_path = production / "group_vars" / "entry.yml"
+    if not entry_path.is_file():
+        fail("Для настройки обхода отказов SOAX нужен production inventory")
+    entry_vars = load_yaml(entry_path)
+    if enabled and not entry_vars.get("entry_ru_proxy_enabled"):
+        fail(
+            "Обход отказов SOAX работает только с RU-прокси: без него отказывать некому. "
+            "Сначала включите прокси: kalimera-deploy --resume --enable-ru-proxy"
+        )
+    if bool(entry_vars.get(PROXY_REFUSAL_FALLBACK_KEY, True)) == enabled:
+        print("Обход отказов SOAX уже включён." if enabled else "Обход отказов SOAX уже выключен.")
+        return False
+    if enabled:
+        del entry_vars[PROXY_REFUSAL_FALLBACK_KEY]
+    else:
+        entry_vars[PROXY_REFUSAL_FALLBACK_KEY] = False
+    yaml_write(entry_path, entry_vars)
+    inventory_updated(
+        "Production inventory обновлён: обход отказов SOAX включён; службу на ENTRY поставит "
+        "текущий deploy. Сайт, которому SOAX отказывает, пойдёт напрямую с ENTRY."
+        if enabled
+        else "Production inventory обновлён: обход отказов SOAX выключен; службу на ENTRY "
+        "снимет текущий deploy. Сайты, которым SOAX отказывает, снова пойдут в прокси; "
+        "сохранённый список на ENTRY остаётся до повторного включения."
+    )
+    return True
 
 
 LOSS_SWITCH_KEY = "entry_exit_path_loss_switch_enabled"
@@ -1356,12 +3723,55 @@ def set_loss_switch(production: Path, enabled: bool) -> bool:
     else:
         del entry_vars[LOSS_SWITCH_KEY]
     yaml_write(entry_path, entry_vars)
-    print(
+    inventory_updated(
         "Production inventory обновлён: трафик будет уходить с пути до EXIT, который "
         "устойчиво теряет пакеты, если другой путь чист."
         if enabled
         else "Production inventory обновлён: путь до EXIT меняется, только когда перестал "
         "отвечать."
+    )
+    return True
+
+
+FASTEST_PATH_KEY = "entry_exit_path_fastest"
+FASTEST_PATH_QUESTION = "Выбор самого быстрого и устойчивого пути до EXIT"
+
+
+def set_fastest_path(production: Path, enabled: bool) -> bool:
+    """Включить или выключить выбор самого быстрого пути до EXIT (docs/standby-exit.md).
+
+    Меняется одна переменная ENTRY; её читает переключатель путей после обычного
+    deploy. Выбор между путями возможен только с резервным EXIT, поэтому
+    включение без него отклоняется. Команда exit-path prefer на ENTRY меняет
+    выбор, не трогая inventory.
+    """
+    entry_path = production / "group_vars" / "entry.yml"
+    if not entry_path.is_file():
+        fail("Для настройки переключателя путей нужен production inventory")
+    entry_vars = load_yaml(entry_path)
+    if enabled and not entry_vars.get("entry_standby_exit_enabled"):
+        fail(
+            "Выбор самого быстрого пути работает только с резервным EXIT: без него выбирать "
+            "не из чего. Сначала подключите его: kalimera-deploy --resume --enable-standby-exit"
+        )
+    if bool(entry_vars.get(FASTEST_PATH_KEY, False)) == enabled:
+        print(
+            "Выбор самого быстрого пути уже включён."
+            if enabled
+            else "Выбор самого быстрого пути уже выключен."
+        )
+        return False
+    if enabled:
+        entry_vars[FASTEST_PATH_KEY] = True
+    else:
+        del entry_vars[FASTEST_PATH_KEY]
+    yaml_write(entry_path, entry_vars)
+    inventory_updated(
+        "Production inventory обновлён: трафик пойдёт по самому быстрому и устойчивому "
+        "пути до EXIT, постоянного обычного пути не будет."
+        if enabled
+        else "Production inventory обновлён: трафик идёт по обычному пути до EXIT и "
+        "возвращается на него после отказа."
     )
     return True
 
@@ -1404,7 +3814,7 @@ def set_reverse_probe(production: Path, enabled: bool) -> bool:
     else:
         del all_vars[REVERSE_PROBE_KEY]
     yaml_write(all_vars_path, all_vars)
-    print(
+    inventory_updated(
         "Production inventory обновлён: обратная проверка включена; программу на каждом "
         "EXIT и правила на ENTRY поставит текущий deploy."
         if enabled
@@ -1466,7 +3876,7 @@ def set_cold_standby(production: Path, enabled: bool) -> bool:
     else:
         all_vars[COLD_STANDBY_KEY] = False
     yaml_write(all_vars_path, all_vars)
-    print(
+    inventory_updated(
         "Production inventory обновлён: туннель до EXIT, который не несёт трафик, будет "
         "закрыт между проверками."
         if enabled
@@ -1496,16 +3906,17 @@ def front_site_title_problem(title: str) -> str:
     return ""
 
 
-def new_front_site(language: str = "ru", title: str = "") -> dict[str, object]:
+def new_front_site(language: str = "en", title: str = "") -> dict[str, object]:
     """Настройки сайта в корне FRONT для одной установки.
 
     Зерно случайное и нигде больше не используется: сборщик на FRONT выводит из
-    него листы, палитры, адреса страниц и оформление, поэтому у каждой установки
-    сайт свой. День включения записывается один раз: от него отсчитываются даты
-    листов, и при следующих обновлениях каскада они не сдвигаются.
+    него название сервиса, палитру, адреса страниц и файлы демо-медиатеки,
+    поэтому у каждой установки сайт свой. День включения записывается один раз:
+    от него отсчитываются даты файлов, и при следующих обновлениях каскада они
+    не сдвигаются.
     """
     if language not in FRONT_SITE_LANGUAGES:
-        fail("Язык сайта FRONT: ru или en")
+        fail("Язык сайта FRONT: en или ru")
     problem = front_site_title_problem(title)
     if problem:
         fail(problem)
@@ -1519,11 +3930,15 @@ def new_front_site(language: str = "ru", title: str = "") -> dict[str, object]:
 
 
 def ask_front_site() -> dict[str, object]:
-    """Спросить язык и название сайта; остальное выбирается случайно."""
-    language = prompt("Язык сайта: ru или en", "ru").lower()
+    """Спросить язык и название сайта; остальное выбирается случайно.
+
+    Язык по умолчанию - английский: сайт выглядит как сайт международного
+    сервиса. Русский остаётся доступным.
+    """
+    language = prompt("Язык сайта: en или ru", "en").lower()
     if language not in FRONT_SITE_LANGUAGES:
-        fail("Язык сайта FRONT: ru или en")
-    title = prompt("Название сайта (Enter - выбрать автоматически)")
+        fail("Язык сайта FRONT: en или ru")
+    title = prompt("Название сервиса на сайте (Enter - выбрать автоматически)")
     return new_front_site(language, title)
 
 
@@ -1544,15 +3959,27 @@ def enable_front_site(production: Path) -> bool:
     if not front_vars.get("front_enabled"):
         fail("FRONT в inventory выключен: сайт размещать негде")
     if front_vars.get("front_site_enabled"):
+        # Сайт, включённый раньше на русском, одной командой переводится на
+        # английский: зерно, название и день включения остаются прежними.
+        if front_vars.get("front_site_language", "en") != "en" and prompt_bool(
+            "Сайт в корне FRONT уже включён, язык - русский. Переключить сайт на английский", True
+        ):
+            front_vars["front_site_language"] = "en"
+            yaml_write(front_path, front_vars)
+            inventory_updated("Production inventory обновлён: сайт в корне FRONT будет пересобран на английском.")
+            return True
         print("Сайт в корне FRONT уже включён.")
         return False
     ui_panel(
         "САЙТ В КОРНЕ FRONT",
         [
             "Сейчас FRONT отвечает 404 на всё, кроме пути VLESS: домен с настоящим",
-            "сертификатом выглядит заглушкой. С сайтом тот же Nginx отдаёт небольшой",
-            "альбом генеративной графики: главную, страницы листов, ленту, значок.",
-            "Содержимое у каждой установки своё. VLESS и клиентские профили не меняются.",
+            "сертификатом выглядит заглушкой. С сайтом тот же Nginx отдаёт сайт",
+            "вымышленного сервиса хранения фото, видео, аудио и документов:",
+            "главная, рабочая панель с медиатекой, коллекциями и просмотром файлов,",
+            "справка и контакты. Формы и «загрузка» ничего не отправляют, сайт",
+            "закрыт от поисковиков. Содержимое у каждой установки своё.",
+            "VLESS и клиентские профили не меняются.",
         ],
         "cyan",
     )
@@ -1563,7 +3990,7 @@ def enable_front_site(production: Path) -> bool:
     else:
         front_vars.update(ask_front_site())
     yaml_write(front_path, front_vars)
-    print("Production inventory обновлён: сайт в корне FRONT будет собран текущим deploy.")
+    inventory_updated("Production inventory обновлён: сайт в корне FRONT будет собран текущим deploy.")
     return True
 
 
@@ -1582,7 +4009,7 @@ def disable_front_site(production: Path) -> bool:
         return False
     del front_vars["front_site_enabled"]
     yaml_write(front_path, front_vars)
-    print(
+    inventory_updated(
         "Production inventory обновлён: FRONT снова будет отвечать 404 на всё, кроме пути "
         "VLESS; каталог сайта будет удалён текущим deploy."
     )
@@ -2030,17 +4457,21 @@ def ask_standby_exit_server(default_new_port: int, taken_addresses: set[str]) ->
 
 
 def prepare_standby_exit_server(
-    server: StandbyExitServer, ssh_public: Path, ssh_private: Path
+    server: StandbyExitServer, ssh_public: Path, ssh_private: Path, role: str = "резервный EXIT"
 ) -> StandbyExitServer:
-    """Поставить на новый сервер управляющий ключ и узнать исходный адрес SSH-сеанса."""
+    """Поставить на новый сервер управляющий ключ и узнать исходный адрес SSH-сеанса.
+
+    role - как сервер назван в сообщениях: резервный или третий EXIT.
+    """
     password = bootstrap_key(
-        server.host, server.user, server.port, server.password, ssh_public, "резервный EXIT"
+        server.host, server.user, server.port, server.password, ssh_public, role
     )
     automation_source_ipv4 = remote_observed_ssh_source_ipv4(
         server.host, server.user, server.port, ssh_private
     )
     if not automation_source_ipv4:
-        fail("Резервный EXIT не подтвердил исходный IPv4 управляющего SSH-сеанса")
+        fail(f"{role[:1].upper()}{role[1:]} не подтвердил исходный IPv4 управляющего SSH-сеанса")
+    require_exit_address_usable(server.host, server.user, server.port, ssh_private, role)
     return server._replace(password=password, automation_source_ipv4=automation_source_ipv4)
 
 
@@ -2154,7 +4585,12 @@ def enable_standby_exit(
             confirm_standby_route(standby_ipv4, server.port)
         else:
             print("Маршрут от ENTRY до нового сервера не проверен: установщик запущен не на ENTRY.")
-        server = prepare_standby_exit_server(server, ssh_public, ssh_private)
+        if STAGED_RUN is None:
+            server = prepare_standby_exit_server(server, ssh_public, ssh_private)
+        else:
+            # Общий запуск нескольких функций: ключ ставится на сервер после
+            # последнего вопроса запуска (finish_staged_standby_exit).
+            STAGED_RUN.standby = server
     standby_user = server.user
     standby_port = server.port
     standby_new_port = server.new_port
@@ -2244,11 +4680,34 @@ def enable_standby_exit(
         all_vars["security_finalize_admin_access"] = False
         yaml_write(all_path, all_vars)
 
-    print(
+    inventory_updated(
         "Production inventory обновлён: добавлен резервный EXIT "
         f"({standby_ipv4}); он будет установлен текущим deploy."
     )
     return True
+
+
+def finish_staged_standby_exit(
+    production: Path, vault_password: Path, server: StandbyExitServer
+) -> None:
+    """Поставить ключ на резервный EXIT, названный в общем запуске нескольких функций.
+
+    enable_standby_exit в таком запуске записывает сервер в копию inventory, не
+    трогая его самого. Здесь на сервер ставится управляющий ключ, и в ту же копию
+    дописывается то, что выясняется только на нём: исходный адрес управляющего
+    SSH-сеанса и пароль, если при установке ключа его пришлось ввести заново.
+    """
+    ssh_private = Path.home() / ".ssh" / "awg-iac-production"
+    prepared = prepare_standby_exit_server(server, Path(str(ssh_private) + ".pub"), ssh_private)
+    hosts_path = production / "hosts.yml"
+    hosts_document = load_yaml(hosts_path)
+    standby = hosts_document["all"]["children"]["exit"]["hosts"][STANDBY_EXIT_HOST]
+    standby["security_automation_source_ipv4"] = prepared.automation_source_ipv4
+    yaml_write(hosts_path, hosts_document)
+    if prepared.user != "root":
+        update_production_vault(
+            production, vault_password, {"vault_exit_standby_become_password": prepared.password}
+        )
 
 
 STANDBY_EXIT_VAULT_KEYS = (
@@ -2313,13 +4772,18 @@ def disable_standby_exit(production: Path, vault_password: Path) -> bool:
     # Вместе с резервным EXIT уходит и правило, которому без него некуда уводить трафик.
     entry_keys = [
         key for key in entry_vars
-        if key.startswith("entry_standby_exit_") or key == LOSS_SWITCH_KEY
+        if key.startswith("entry_standby_exit_") or key in (LOSS_SWITCH_KEY, FASTEST_PATH_KEY)
     ]
     # Прерванное отключение могло успеть убрать только хост: настройки ENTRY тогда
     # убираются этим же запуском.
     if not host_present and not entry_keys:
         print("Резервный EXIT не подключён: отключать нечего.")
         return False
+    if third_exit_configured(hosts_document):
+        fail(
+            "В каскаде есть третий EXIT: роли считают резервным второй сервер группы, третьим - "
+            "третий. Сначала отключите третий: kalimera-deploy --resume --disable-third-exit"
+        )
     if standby_exit_carries_traffic(entry_vars):
         fail(
             "Зарубежный трафик сейчас идёт через резервный EXIT, отключение оборвало бы "
@@ -2376,10 +4840,389 @@ def disable_standby_exit(production: Path, vault_password: Path) -> bool:
     ports = {
         int(standby.get(key) or 22) for key in ("ansible_port", "ssh_listen_port")
     }
-    forget_ssh_host(address, ports)
-    print(
+    outside_inventory(forget_ssh_host, address, ports)
+    inventory_updated(
         f"Production inventory обновлён: резервный EXIT ({address}) отключён; второй "
         "туннель и переключатель путей на ENTRY снимет текущий deploy."
+    )
+    return True
+
+
+# --- Третий EXIT ---
+#
+# Ещё один резерв (docs/standby-exit.md, «Третий EXIT»). Подключается к каскаду, где
+# уже есть основной и резервный EXIT, третьим хостом группы exit и устроен так же,
+# как резервный: свой туннель на ENTRY (awg5), свои ключи, подсеть, порт и профиль
+# маскировки. Переключатель путей знает его как путь third. Отключается он раньше
+# резервного: роли считают резервным второй сервер группы, третьим - третий.
+
+THIRD_EXIT_HOST = "exit-third-managed"
+THIRD_EXIT_INTERFACE = "awg5"
+THIRD_EXIT_VAULT_KEYS = (
+    "vault_awg_entry_third_exit_private_key",
+    "vault_awg_entry_third_exit_peer_public_key",
+    "vault_awg_entry_third_exit_psk",
+    "vault_awg_entry_third_exit_entry_public_key",
+    "vault_awg_third_header_protection_key",
+    "vault_awg_third_exit_private_key",
+    "vault_third_exit_peers",
+    "vault_exit_third_become_password",
+)
+
+
+def third_exit_configured(hosts_document: dict) -> bool:
+    exit_hosts = (
+        hosts_document.get("all", {}).get("children", {}).get("exit", {}).get("hosts", {})
+    )
+    return isinstance(exit_hosts, dict) and THIRD_EXIT_HOST in exit_hosts
+
+
+def third_exit_carries_traffic(entry_vars: dict) -> bool:
+    """Идёт ли зарубежный трафик через третий EXIT прямо сейчас (файл переключателя на ENTRY)."""
+    state_dir = Path(str(entry_vars.get("entry_exit_path_state_dir") or "/run/kalimera-exit-path"))
+    interface = str(entry_vars.get("entry_third_exit_interface") or THIRD_EXIT_INTERFACE)
+    try:
+        return (state_dir / "active").read_text(encoding="utf-8").strip() == interface
+    except OSError:
+        return False
+
+
+def ask_third_exit_server(default_new_port: int, taken_addresses: set[str]) -> StandbyExitServer:
+    """Спросить адрес и вход нового третьего EXIT; на сервере ничего не меняется."""
+    host = prompt("IP-адрес или DNS-имя третьего EXIT")
+    if not host:
+        fail("Необходимо указать адрес третьего EXIT")
+    require_public_endpoint(host, "Адрес третьего EXIT")
+    ipv4 = resolve_single_public_ipv4(host, "Адрес третьего EXIT")
+    if ipv4 in taken_addresses:
+        fail("Этот адрес уже занят другим сервером каскада: третьему EXIT нужен отдельный сервер")
+    user = prompt("Пользователь SSH третьего EXIT", "root")
+    port = prompt_port("Текущий SSH-порт третьего EXIT", 22)
+    new_port = prompt_port("Новый управляемый SSH-порт третьего EXIT", default_new_port)
+    if new_port < 1024:
+        fail("Управляемый SSH-порт третьего EXIT должен находиться в диапазоне 1024–65535")
+    password = prompt_secret("Пароль SSH третьего EXIT (ввод скрыт): ")
+    if not password:
+        fail("Начальный пароль SSH третьего EXIT не может быть пустым")
+    return StandbyExitServer(host, ipv4, user, port, new_port, password)
+
+
+def enable_third_exit(
+    production: Path,
+    vault_password: Path,
+    server: StandbyExitServer | None = None,
+    tls_name: str | None = None,
+) -> bool:
+    """Добавить третий EXIT к production inventory.
+
+    Новый сервер входит в группу exit третьим хостом. ENTRY получает третий туннель,
+    переключатель путей - путь third; основной и резервный EXIT, клиентские ключи и
+    конфиги не меняются. server передаёт мастер чистой установки.
+    """
+    hosts_path = production / "hosts.yml"
+    all_path = production / "group_vars" / "all" / "main.yml"
+    entry_path = production / "group_vars" / "entry.yml"
+    exit_path = production / "group_vars" / "exit.yml"
+    if not all(path.is_file() for path in (hosts_path, all_path, entry_path, exit_path)):
+        fail("Для подключения третьего EXIT нужен установленный production inventory")
+    if not vault_password.is_file():
+        fail("Для подключения третьего EXIT нужен пароль Ansible Vault")
+
+    hosts_document = load_yaml(hosts_path)
+    children = hosts_document.setdefault("all", {}).setdefault("children", {})
+    exit_hosts = children.get("exit", {}).get("hosts", {})
+    if third_exit_configured(hosts_document):
+        print("Третий EXIT уже подключён к production inventory; повторное включение не требуется.")
+        return False
+    if not isinstance(exit_hosts, dict) or list(exit_hosts) != ["exit-managed", STANDBY_EXIT_HOST]:
+        fail(
+            "Третий EXIT подключается к каскаду с основным и резервным EXIT. Сначала подключите "
+            "резервный: kalimera-deploy --resume --enable-standby-exit"
+        )
+    entry_vars = load_yaml(entry_path)
+    exit_vars = load_yaml(exit_path)
+    all_vars = load_yaml(all_path)
+    if entry_vars.get("awg3_transit_enabled", False) or exit_vars.get("awg3_transit_enabled", False):
+        fail(
+            "Третий EXIT работает только с kernel-модулем AmneziaWG. Межсерверный канал "
+            "этого каскада на userspace-движке: переключите его scripts/toggle-transit-engine.py."
+        )
+    if not entry_vars.get("entry_manage_awg_configs", False):
+        fail("Третий EXIT требует, чтобы конфигурации AWG на ENTRY вёл установщик")
+    standby = exit_hosts[STANDBY_EXIT_HOST] if isinstance(exit_hosts[STANDBY_EXIT_HOST], dict) else {}
+
+    taken_addresses = {
+        str(entry_vars.get("security_interserver_peer_ipv4", "")),
+        str(exit_vars.get("security_interserver_peer_ipv4", "")),
+        str(entry_vars.get("front_public_ipv4", "")),
+        str(entry_vars.get("entry_standby_exit_public_ipv4", "")),
+        str(standby.get("ansible_host", "")),
+    }
+    prepared = server is not None
+    if server is None:
+        ui_panel(
+            "ТРЕТИЙ EXIT: ЕЩЁ ОДИН ЗАРУБЕЖНЫЙ СЕРВЕР",
+            [
+                "ENTRY держит туннель до всех трёх серверов. Трафик идёт через один из них,",
+                "остальные отдыхают в холодном резерве; при отказе или деградации трафик",
+                "уходит на следующий. Клиентские конфиги не меняются. Сервер должен быть у",
+                "другого хостера и в другой сети, чем основной и резервный EXIT, с чистой",
+                "Ubuntu 24.04. Учётные записи на нём будут те же, что на основном EXIT.",
+            ],
+            "cyan",
+        )
+        server = ask_third_exit_server(
+            int(exit_hosts["exit-managed"].get("ssh_listen_port", 56777)), taken_addresses
+        )
+    elif server.ipv4 in taken_addresses:
+        fail("Этот адрес уже занят другим сервером каскада: третьему EXIT нужен отдельный сервер")
+    elif not server.automation_source_ipv4:
+        fail("Третий EXIT не подготовлен: исходный IPv4 управляющего SSH-сеанса неизвестен")
+    third_ipv4 = server.ipv4
+
+    # Запасной транспорт включён: третьему EXIT нужно своё имя и свой сертификат.
+    # Мастер чистой установки передаёт имя, уже сверенное с адресом сервера.
+    if not all_vars.get("transit_tls_enabled"):
+        tls_name = ""
+    else:
+        if tls_name is None:
+            tls_name = prompt(f"Имя запасного транспорта для третьего EXIT ({third_ipv4})")
+        tls_name = str(tls_name).strip().lower().rstrip(".")
+        names = {
+            str(values.get("transit_tls_server_name") or "")
+            for values in exit_hosts.values()
+            if isinstance(values, dict)
+        }
+        problem = transit_tls_name_problem(tls_name, "третьего EXIT", third_ipv4, names - {""})
+        if problem:
+            fail(problem)
+
+    network = standby_transit_network(
+        [
+            exit_vars.get("exit_awg_subnet"),
+            entry_vars.get("entry_standby_exit_subnet"),
+            standby.get("exit_awg_subnet"),
+            entry_vars.get("entry_client_subnet"),
+            entry_vars.get("entry_legacy_client_subnet"),
+            entry_vars.get("entry_mobile_client_subnet"),
+            entry_vars.get("entry_ru_tun_address"),
+        ]
+    )
+    exit_tunnel_ip, entry_tunnel_ip = list(network.hosts())[:2]
+    exit_listen_port = int(exit_vars.get("exit_awg_listen_port", 443))
+    used_ports = {
+        int(entry_vars.get(key) or 0)
+        for key in (
+            "awg3_transit_listen_port",
+            "entry_standby_exit_listen_port",
+            "security_interserver_listen_port",
+            "entry_awg0_listen_port",
+            "entry_legacy_client_listen_port",
+            "entry_mobile_client_listen_port",
+            "entry_mobile_legacy_internal_port",
+        )
+    }
+    entry_listen_port = max(
+        int(entry_vars.get("awg3_transit_listen_port") or 39745),
+        int(entry_vars.get("entry_standby_exit_listen_port") or 0),
+    ) + 1
+    while entry_listen_port in used_ports:
+        entry_listen_port += 1
+    if entry_listen_port > 65535:
+        fail("Не найден свободный UDP-порт ENTRY для туннеля третьего EXIT")
+    profile = standby_transit_profile(entry_vars.get("entry_awg1_obfuscation"))
+
+    ssh_private = Path.home() / ".ssh" / "awg-iac-production"
+    ssh_public = Path(str(ssh_private) + ".pub")
+    if not ssh_private.is_file() or not ssh_public.is_file():
+        fail("Не найден управляющий SSH-ключ awg-iac-production")
+    if not prepared:
+        entry_hosts = children.get("entry", {}).get("hosts", {})
+        if isinstance(entry_hosts, dict) and any(
+            isinstance(values, dict) and values.get("ansible_connection") == "local"
+            for values in entry_hosts.values()
+        ):
+            confirm_standby_route(third_ipv4, server.port, "третий EXIT")
+        else:
+            print("Маршрут от ENTRY до нового сервера не проверен: установщик запущен не на ENTRY.")
+        if STAGED_RUN is None:
+            server = prepare_standby_exit_server(server, ssh_public, ssh_private, "третий EXIT")
+        else:
+            # Общий запуск нескольких функций: ключ ставится после последнего вопроса.
+            STAGED_RUN.third = server
+
+    entry_private = awg_private_key()
+    exit_private = awg_private_key()
+    transit_psk = awg_psk()
+    vault_updates: dict[str, object] = {
+        "vault_awg_entry_third_exit_private_key": entry_private,
+        "vault_awg_entry_third_exit_peer_public_key": awg_public_key(exit_private),
+        "vault_awg_entry_third_exit_psk": transit_psk,
+        "vault_awg_entry_third_exit_entry_public_key": awg_public_key(entry_private),
+        "vault_awg_third_header_protection_key": awg_private_key(),
+        "vault_awg_third_exit_private_key": exit_private,
+        "vault_third_exit_peers": [
+            {
+                "name": "entry",
+                "public_key": awg_public_key(entry_private),
+                "allowed_ips": [f"{entry_tunnel_ip}/32"],
+                "preshared_key": transit_psk,
+            }
+        ],
+    }
+    if server.user != "root":
+        vault_updates["vault_exit_third_become_password"] = server.password
+    if tls_name:
+        material = dict(read_production_vault(production, vault_password).get(TRANSIT_TLS_VAULT_KEY) or {})
+        private_key, certificate = transit_tls_certificate(tls_name)
+        material[THIRD_EXIT_HOST] = {
+            "uuid": str(uuid.uuid4()),
+            "certificate": certificate,
+            "private_key": private_key,
+        }
+        vault_updates[TRANSIT_TLS_VAULT_KEY] = material
+    update_production_vault(production, vault_password, vault_updates)
+
+    entry_vars.update(
+        {
+            "entry_third_exit_enabled": True,
+            "entry_third_exit_interface": THIRD_EXIT_INTERFACE,
+            "entry_third_exit_host": THIRD_EXIT_HOST,
+            "entry_third_exit_public_ipv4": third_ipv4,
+            "entry_third_exit_endpoint": f"{third_ipv4}:{exit_listen_port}",
+            "entry_third_exit_listen_port": entry_listen_port,
+            "entry_third_exit_tunnel_address": f"{entry_tunnel_ip}/32",
+            "entry_third_exit_peer_tunnel_address": str(exit_tunnel_ip),
+            "entry_third_exit_subnet": str(network),
+            "entry_third_exit_obfuscation": profile,
+        }
+    )
+    yaml_write(entry_path, entry_vars)
+
+    third_vars: dict[str, object] = {
+        "ansible_host": third_ipv4,
+        "ansible_user": server.user,
+        "ansible_port": server.port,
+        "ansible_become": True,
+        "ansible_ssh_private_key_file": str(ssh_private),
+        "ssh_listen_port": server.new_port,
+        "security_allow_ssh_port_change": server.port != server.new_port,
+        "security_automation_source_ipv4": server.automation_source_ipv4,
+        # Резерв, как и резервный EXIT; какой именно - говорит exit_path_name.
+        "exit_standby": True,
+        "exit_path_name": "third",
+        "awg_interserver_entry_address": f"{entry_tunnel_ip}/32",
+        "exit_awg_address": f"{exit_tunnel_ip}/{network.prefixlen}",
+        "exit_awg_subnet": str(network),
+        "exit_awg_obfuscation": profile,
+        "awg3_transit_address": f"{exit_tunnel_ip}/{network.prefixlen}",
+        "awg3_peer_endpoint_port": entry_listen_port,
+        "awg3_peer_tunnel_address": str(entry_tunnel_ip),
+        "awg3_transit_allowed_ips": [f"{entry_tunnel_ip}/32"],
+        "awg3_transit_obfuscation": profile,
+        "awg3_transit_private_key": "{{ vault_awg_third_exit_private_key }}",
+        "awg3_transit_peer_public_key": "{{ vault_awg_entry_third_exit_entry_public_key }}",
+        "vault_awg_exit_private_key": "{{ vault_awg_third_exit_private_key }}",
+        "vault_exit_peers": "{{ vault_third_exit_peers }}",
+        "vault_awg3_header_protection_key": "{{ vault_awg_third_header_protection_key }}",
+        "runtime_secrets_advertise_ipv4": third_ipv4,
+    }
+    if server.user != "root":
+        third_vars["ansible_become_password"] = "{{ vault_exit_third_become_password }}"
+    if tls_name:
+        third_vars["transit_tls_server_name"] = tls_name
+    children["exit"]["hosts"][THIRD_EXIT_HOST] = third_vars
+    yaml_write(hosts_path, hosts_document)
+
+    if all_vars.get("security_finalize_admin_access") is not False:
+        all_vars["security_finalize_admin_access"] = False
+        yaml_write(all_path, all_vars)
+
+    inventory_updated(
+        "Production inventory обновлён: добавлен третий EXIT "
+        f"({third_ipv4}); он будет установлен текущим deploy."
+    )
+    return True
+
+
+def finish_staged_third_exit(production: Path, vault_password: Path, server: StandbyExitServer) -> None:
+    """Поставить ключ на третий EXIT, названный в общем запуске нескольких функций."""
+    ssh_private = Path.home() / ".ssh" / "awg-iac-production"
+    prepared = prepare_standby_exit_server(
+        server, Path(str(ssh_private) + ".pub"), ssh_private, "третий EXIT"
+    )
+    hosts_path = production / "hosts.yml"
+    hosts_document = load_yaml(hosts_path)
+    third = hosts_document["all"]["children"]["exit"]["hosts"][THIRD_EXIT_HOST]
+    third["security_automation_source_ipv4"] = prepared.automation_source_ipv4
+    yaml_write(hosts_path, hosts_document)
+    if prepared.user != "root":
+        update_production_vault(
+            production, vault_password, {"vault_exit_third_become_password": prepared.password}
+        )
+
+
+def disable_third_exit(production: Path, vault_password: Path) -> bool:
+    """Отключить третий EXIT: каскад возвращается к основному и резервному.
+
+    Меняются только inventory и Vault; третий туннель на ENTRY снимает обычный deploy.
+    Сам сервер не изменяется.
+    """
+    hosts_path = production / "hosts.yml"
+    entry_path = production / "group_vars" / "entry.yml"
+    if not hosts_path.is_file() or not entry_path.is_file() or not vault_password.is_file():
+        fail("Для отключения третьего EXIT нужны production inventory и пароль Vault")
+    hosts_document = load_yaml(hosts_path)
+    entry_vars = load_yaml(entry_path)
+    host_present = third_exit_configured(hosts_document)
+    entry_keys = [key for key in entry_vars if key.startswith("entry_third_exit_")]
+    if not host_present and not entry_keys:
+        print("Третий EXIT не подключён: отключать нечего.")
+        return False
+    if third_exit_carries_traffic(entry_vars):
+        fail(
+            "Зарубежный трафик сейчас идёт через третий EXIT, отключение оборвало бы его. "
+            "Сначала переведите трафик на другой сервер: состояние - exit-path status, "
+            "закрепить основной путь - exit-path use primary"
+        )
+    third: dict = {}
+    if host_present:
+        candidate = hosts_document["all"]["children"]["exit"]["hosts"][THIRD_EXIT_HOST]
+        third = candidate if isinstance(candidate, dict) else {}
+    address = str(third.get("ansible_host") or entry_vars.get("entry_third_exit_public_ipv4") or "")
+    ui_panel(
+        "ОТКЛЮЧЕНИЕ ТРЕТЬЕГО EXIT",
+        [
+            f"Сервер {address} выводится из каскада. ENTRY снимает третий туннель,",
+            "зарубежный трафик идёт через основной и резервный EXIT. Клиентские",
+            "конфиги не меняются. Сам сервер не изменяется: на нём остаются ключи его",
+            "туннеля, его доля ключа хранилища и зашифрованная копия состояния",
+            "контроллера. После отключения удалите сервер у хостера.",
+        ],
+        "yellow",
+    )
+    if not prompt_bool("Отключить третий EXIT", False):
+        print("Третий EXIT оставлен подключённым.")
+        raise SystemExit(0)
+    if host_present:
+        del hosts_document["all"]["children"]["exit"]["hosts"][THIRD_EXIT_HOST]
+        yaml_write(hosts_path, hosts_document)
+    if entry_keys:
+        for key in entry_keys:
+            del entry_vars[key]
+        yaml_write(entry_path, entry_vars)
+    vault_updates: dict[str, object] = {}
+    material = read_production_vault(production, vault_password).get(TRANSIT_TLS_VAULT_KEY)
+    if isinstance(material, dict) and THIRD_EXIT_HOST in material:
+        vault_updates[TRANSIT_TLS_VAULT_KEY] = {
+            host: value for host, value in material.items() if host != THIRD_EXIT_HOST
+        }
+    update_production_vault(production, vault_password, vault_updates, remove=THIRD_EXIT_VAULT_KEYS)
+    ports = {int(third.get(key) or 22) for key in ("ansible_port", "ssh_listen_port")}
+    outside_inventory(forget_ssh_host, address, ports)
+    inventory_updated(
+        f"Production inventory обновлён: третий EXIT ({address}) отключён; третий туннель "
+        "на ENTRY снимет текущий deploy."
     )
     return True
 
@@ -2515,6 +5358,8 @@ def enable_fallback_transport(
         )
     exit_hosts = hosts_document["all"]["children"]["exit"]["hosts"]
     servers = list(TRANSIT_TLS_SERVERS)
+    if third_exit_configured(hosts_document):
+        servers.append((THIRD_EXIT_HOST, "третьего EXIT"))
     for host, _title in servers:
         if not isinstance(exit_hosts.get(host), dict):
             fail(f"В inventory нет сервера {host}")
@@ -2561,7 +5406,7 @@ def enable_fallback_transport(
     all_vars["transit_tls_enabled"] = True
     all_vars["transit_tls_port"] = port
     yaml_write(all_path, all_vars)
-    print(
+    inventory_updated(
         "Production inventory обновлён: запасной транспорт туннеля включён; серверы "
         "настроит текущий deploy."
     )
@@ -2583,6 +5428,12 @@ class InstallResilience(NamedTuple):
     # Обратная проверка: измерение, которое добавляет трафик; только с резервным
     # EXIT и только по отдельному ответу.
     reverse_probe: bool = False
+    # Выбор самого быстрого пути до EXIT: только с резервным EXIT.
+    fastest_path: bool = False
+    # Третий EXIT: только вместе с резервным; имя запасного транспорта для него,
+    # если транспорт включён.
+    third: StandbyExitServer | None = None
+    third_tls_name: str = ""
 
 
 def ask_install_standby_exit(
@@ -2613,6 +5464,41 @@ def ask_install_standby_exit(
         if not prompt_bool("Указать резервный EXIT заново (нет - установить каскад без него)", True):
             print("Каскад будет установлен без резервного EXIT и запасного транспорта.")
             return None
+
+
+def ask_install_third_exit(
+    default_new_port: int, taken_addresses: set[str], check_route: bool
+) -> StandbyExitServer | None:
+    """Спросить третий EXIT в мастере установки; None - каскад ставится без него."""
+    while True:
+        try:
+            server = ask_third_exit_server(default_new_port, taken_addresses)
+        except SystemExit as error:
+            print(str(error))
+            server = None
+        if server is not None and check_route:
+            verdict = standby_route_verdict(server.ipv4, server.port, "третий EXIT")
+            if verdict == "silent":
+                print(standby_route_silent_message(server.ipv4, server.port))
+            if verdict in ("silent", "declined"):
+                server = None
+        elif server is not None:
+            print("Маршрут от ENTRY до третьего EXIT не проверен: установщик запущен не на ENTRY.")
+        if server is not None:
+            return server
+        if not prompt_bool("Указать третий EXIT заново (нет - установить каскад без него)", True):
+            print("Каскад будет установлен без третьего EXIT.")
+            return None
+
+
+def ask_install_third_tls_name(address: str, taken: set[str]) -> str:
+    """Имя запасного транспорта для третьего EXIT; спрашивается, пока не подойдёт."""
+    while True:
+        name = prompt(f"Имя для третьего EXIT ({address})").strip().lower().rstrip(".")
+        problem = transit_tls_name_problem(name, "третьего EXIT", address, taken, "введите имя заново")
+        if not problem:
+            return name
+        print(problem)
 
 
 def ask_install_transit_tls(
@@ -2686,6 +5572,8 @@ def ask_install_resilience(
             "Холодный резерв - туннель до сервера, который не несёт трафик, закрыт между",
             "проверками: постоянного второго канала с адреса ENTRY нет. Действует вместе",
             "с резервным EXIT; выключается командой --disable-cold-standby.",
+            "Третий EXIT - ещё один резерв к резервному: трафик идёт через самый",
+            "быстрый из трёх, остальные отдыхают. Спрашивается после резервного.",
             "Обратная проверка - измерение для каскада с резервным EXIT: сервер,",
             "который перестал слышать ENTRY, сам отправляет ему короткие запросы, и по",
             "ним видно, односторонняя ли блокировка. Спрашивается отдельно.",
@@ -2703,11 +5591,17 @@ def ask_install_resilience(
             {"exit-managed": exit_address, STANDBY_EXIT_HOST: standby.ipv4},
             exit_ssh_ports | {standby.port, standby.new_port},
         )
+    third: StandbyExitServer | None = None
+    third_tls_name = ""
+    if standby is not None and prompt_bool("Подключить третий EXIT", False):
+        third = ask_install_third_exit(default_standby_port, taken_addresses | {standby.ipv4}, check_route)
+    if third is not None and transit_tls is not None:
+        third_tls_name = ask_install_third_tls_name(third.ipv4, set(transit_tls.names.values()))
     features = "маскировку размеров пакетов, зарубежный DNS через EXIT"
     if standby is not None:
-        features += ", уход с теряющего пути и холодный резерв"
+        features += ", уход с теряющего пути, холодный резерв и выбор самого быстрого пути"
     size_masking = dns_via_exit = cold_standby = True
-    loss_switch = standby is not None
+    loss_switch = fastest_path = standby is not None
     if not prompt_bool(f"Включить {features}", True):
         size_masking = prompt_bool("Маскировка размеров пакетов AmneziaWG", True)
         dns_via_exit = prompt_bool("Зарубежный DNS через резолвер EXIT", True)
@@ -2716,6 +5610,7 @@ def ask_install_resilience(
             cold_standby = prompt_bool(
                 "Холодный резерв: туннель до EXIT без трафика закрыт между проверками", True
             )
+            fastest_path = prompt_bool(FASTEST_PATH_QUESTION, True)
     # Обратная проверка - измерение, а не защита, и она добавляет исходящий
     # трафик EXIT: общий ответ «включить всё» на неё не распространяется. Без
     # резервного EXIT её результат некому записать, и вопрос не задаётся.
@@ -2725,7 +5620,7 @@ def ask_install_resilience(
     exit_warp = confirm_exit_warp()
     return InstallResilience(
         standby, transit_tls, size_masking, dns_via_exit, loss_switch, cold_standby, exit_warp,
-        reverse_probe,
+        reverse_probe, fastest_path, third, third_tls_name,
     )
 
 
@@ -2734,12 +5629,16 @@ def install_resilience_summary(resilience: InstallResilience) -> str:
     parts: list[str] = []
     if resilience.standby is not None:
         parts.append(f"резервный EXIT ({resilience.standby.ipv4})")
+        if resilience.third is not None:
+            parts.append(f"третий EXIT ({resilience.third.ipv4})")
         if resilience.transit_tls is not None:
             parts.append(f"запасной транспорт на TCP/{resilience.transit_tls.port}")
         if resilience.loss_switch:
             parts.append("уход с теряющего пути")
         if resilience.cold_standby:
             parts.append("холодный резерв")
+        if resilience.fastest_path:
+            parts.append("выбор самого быстрого пути")
         if resilience.reverse_probe:
             parts.append("обратная проверка")
     if resilience.size_masking:
@@ -2770,6 +5669,10 @@ def apply_install_resilience(
         enable_standby_exit(inventory, vault_password, resilience.standby)
         if resilience.transit_tls is not None:
             enable_fallback_transport(inventory, vault_password, resilience.transit_tls)
+        # Третий EXIT - после транспорта: его имя транспорта дописывается к уже
+        # включённому.
+        if resilience.third is not None:
+            enable_third_exit(inventory, vault_password, resilience.third, resilience.third_tls_name)
         # Новому серверу нужны доля ключа хранилища, ключ обмена долями и те же
         # учётные записи, что у основного EXIT.
         ensure_runtime_secret_material(inventory, vault_password)
@@ -2783,6 +5686,8 @@ def apply_install_resilience(
             set_cold_standby(inventory, False)
         if resilience.reverse_probe:
             set_reverse_probe(inventory, True)
+        if resilience.fastest_path:
+            set_fastest_path(inventory, True)
     if resilience.dns_via_exit:
         set_dns_via_exit(inventory, True)
     # Согласие владельца получено в мастере: здесь только запись в inventory.
@@ -2820,7 +5725,7 @@ def disable_fallback_transport(production: Path, vault_password: Path) -> bool:
             values.pop("transit_tls_server_name", None)
     yaml_write(hosts_path, hosts_document)
     update_production_vault(production, vault_password, remove=(TRANSIT_TLS_VAULT_KEY,))
-    print(
+    inventory_updated(
         "Production inventory обновлён: запасной транспорт выключен; службы и сторожа "
         "транспорта на серверах снимет текущий deploy."
     )
@@ -2933,6 +5838,7 @@ def replace_exit(production: Path, vault_password: Path) -> bool:
         str(exit_vars.get("security_interserver_peer_ipv4", "")),
         str(entry_vars.get("front_public_ipv4", "")),
         str(entry_vars.get("entry_standby_exit_public_ipv4", "")),
+        str(entry_vars.get("entry_third_exit_public_ipv4", "")),
     }
     if new_ipv4 in taken_addresses:
         fail("Этот адрес уже занят другим сервером каскада: основному EXIT нужен отдельный сервер")
@@ -2970,8 +5876,12 @@ def replace_exit(production: Path, vault_password: Path) -> bool:
         ).strip().lower().rstrip(".")
         if not _TRANSIT_TLS_NAME_RE.match(tls_name):
             fail("Имя запасного транспорта должно быть доменным именем вида st-4k7m2x.example.com")
-        standby_values = exit_hosts.get(STANDBY_EXIT_HOST)
-        if isinstance(standby_values, dict) and standby_values.get("transit_tls_server_name") == tls_name:
+        other_names = {
+            values.get("transit_tls_server_name")
+            for name, values in exit_hosts.items()
+            if name != PRIMARY_EXIT_HOST and isinstance(values, dict)
+        }
+        if tls_name in other_names:
             fail("Каждому EXIT нужно своё имя запасного транспорта: адреса у серверов разные")
         resolved = resolve_single_public_ipv4(tls_name, "Имя запасного транспорта")
         if resolved != new_ipv4:
@@ -3007,6 +5917,7 @@ def replace_exit(production: Path, vault_password: Path) -> bool:
     )
     if not automation_source_ipv4:
         fail("Новый EXIT не подтвердил исходный IPv4 управляющего SSH-сеанса")
+    require_exit_address_usable(new_host, new_user, new_port, ssh_private, "новый основной EXIT")
 
     # До этой строки inventory и Vault не менялись: отказ на любом шаге выше
     # оставляет каскад как был.
@@ -3164,7 +6075,18 @@ def _read_front_users_over_ssh(host_vars: dict[str, object]) -> dict[str, object
         or not state["users"]
     ):
         fail("Реестр VLESS-пользователей старого FRONT не прошёл проверку")
-    return checked_front_users_state(state)
+    users_state = checked_front_users_state(state)
+    # От старого FRONT берётся только реестр. Ключи ссылок подписки, свои списки
+    # «напрямую» устройств и резервные каскады не переносятся: заменяют обычно
+    # сервер, которому перестали доверять. Молча ссылки при этом не пропадают.
+    links = state.get("subscriptions")
+    if isinstance(links, int) and not isinstance(links, bool) and links > 0:
+        print(
+            f"На прежнем FRONT выданы ссылки подписки: {links}. На новый сервер они не переносятся, как и свои "
+            "списки «напрямую» устройств и резервные каскады. После замены на новом FRONT выдайте ссылки "
+            "заново (vless-user subscription ИМЯ) и повторите свои правки (vless-user direct ИМЯ, vless-user auto)."
+        )
+    return users_state
 
 
 FRONT_USER_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$")
@@ -3552,11 +6474,43 @@ def template_marker_problem(value: object) -> str:
     return ""
 
 
+def answer_input(text: str) -> str | None:
+    """input() вопроса; None - ответить некому: связь с терминалом deploy оборвалась.
+
+    В защищённой фазе deploy stdin после обрыва ведёт в /dev/null, и вопрос не
+    должен ни ждать, ни принять ответ по умолчанию за владельца. До неё EOF
+    обрабатывается как раньше.
+    """
+    if SESSION.detached:
+        return None
+    try:
+        return input(text)
+    except EOFError:
+        if SESSION.protected:
+            return None
+        raise
+
+
+def unanswered(label: str) -> str:
+    if SESSION.detached and SESSION.detach_reason:
+        # Терминал на месте, но не принимал вывод: SSH завис или вывод остановлен.
+        reason = f"{SESSION.detach_reason} - завис SSH или вывод остановлен клавишами Ctrl+S"
+    elif SESSION.detached:
+        reason = "связь с терминалом, из которого запущен deploy, оборвалась"
+    else:
+        # Терминал на месте, но ввод закончился: stdin закрыт или нажато Ctrl+D.
+        reason = "ввод закончился (stdin закрыт или нажато Ctrl+D)"
+    return f"Вопрос «{label}» остался без ответа: {reason}"
+
+
 def prompt(label: str, default: str | None = None) -> str:
     suffix = f" [{default}]" if default is not None else ""
     marker = styled("◆", "cyan")
     while True:
-        value = input(f"{marker} {label}{styled(suffix, 'dim')}: ").strip()
+        answered = answer_input(f"{marker} {label}{styled(suffix, 'dim')}: ")
+        if answered is None:
+            fail(f"{unanswered(label)}. Deploy остановлен; повторите команду из терминала")
+        value = answered.strip()
         problem = template_marker_problem(value)
         if not problem:
             return value or (default or "")
@@ -3566,6 +6520,8 @@ def prompt(label: str, default: str | None = None) -> str:
 def prompt_secret(label: str) -> str:
     """Скрытый ввод значения, которое попадёт в Vault."""
     while True:
+        if SESSION.detached:
+            fail(f"{unanswered(label.strip().rstrip(':'))}. Deploy остановлен; повторите команду из терминала")
         value = getpass.getpass(label)
         problem = template_marker_problem(value)
         if not problem:
@@ -3579,9 +6535,15 @@ def prompt_secret(label: str) -> str:
 def prompt_bool(label: str, default: bool = True) -> bool:
     marker = "Y/n" if default else "y/N"
     while True:
-        value = input(
-            f"{styled('◆', 'cyan')} {label}{styled(f' [{marker}]', 'dim')}: "
-        ).strip().lower()
+        answered = answer_input(f"{styled('◆', 'cyan')} {label}{styled(f' [{marker}]', 'dim')}: ")
+        if answered is None:
+            # Без владельца принимается только «нет»: так вопрос ничего не меняет.
+            # Вопрос, где по умолчанию «да», останавливает deploy.
+            if default:
+                fail(f"{unanswered(label)}. Deploy остановлен: ответ «да» без владельца не принимается")
+            print(f"{unanswered(label)}; принят ответ «нет».")
+            return False
+        value = answered.strip().lower()
         if not value:
             return default
         if value in {"y", "yes", "д", "да"}:
@@ -3604,7 +6566,10 @@ def prompt_port(label: str, default: int) -> int:
 def prompt_admin_public_key() -> str:
     allowed_prefixes = ("ssh-ed25519", "ssh-rsa", "ecdsa-sha2-")
     while True:
-        value = input("Административный публичный SSH-ключ (одна строка): ").strip()
+        answered = answer_input("Административный публичный SSH-ключ (одна строка): ")
+        if answered is None:
+            fail(f"{unanswered('Административный публичный SSH-ключ')}. Deploy остановлен; повторите команду из терминала")
+        value = answered.strip()
         fields = value.split()
         if len(fields) < 2 or not fields[0].startswith(allowed_prefixes):
             print("Введите публичный ключ OpenSSH, например ssh-ed25519 AAAA...")
@@ -3656,19 +6621,35 @@ def hash_account_password(password: str) -> str:
     return password_hash
 
 
-def show_generated_account_passwords(passwords: dict[str, str]) -> None:
-    ui_panel(
-        "ПАРОЛИ УЧЁТНЫХ ЗАПИСЕЙ · ПОКАЗЫВАЮТСЯ ОДИН РАЗ",
-        [
-            "Сохраните значения сейчас в менеджере паролей.",
-            "SSH использует ключи; эти пароли предназначены для sudo и аварийной консоли.",
-            "",
-            *[f"{label}: {value}" for label, value in passwords.items()],
-            "",
-            "В inventory сохраняются только необратимые хеши; повторный показ невозможен.",
-        ],
-        "yellow",
-    )
+# Пароли показываются один раз и только в терминале: в журнал deploy они не пишутся.
+ACCOUNT_PASSWORDS_HELD = (
+    "Пароли учётных записей не показаны: связь с терминалом оборвалась, а в журнал "
+    "deploy они не пишутся. Следующий kalimera-deploy --resume покажет их один раз: "
+    "пароль kalimera прежний, root получит новый."
+)
+
+
+def show_generated_account_passwords(passwords: dict[str, str]) -> bool:
+    """Показать пароли один раз. False - не показаны: терминала deploy уже нет."""
+    if SESSION.detached:
+        return False
+    # Только в терминал: если связь оборвётся посреди показа, оставшиеся строки
+    # пропадут, а не уйдут в журнал deploy.
+    with SESSION.terminal_only():
+        ui_panel(
+            "ПАРОЛИ УЧЁТНЫХ ЗАПИСЕЙ · ПОКАЗЫВАЮТСЯ ОДИН РАЗ",
+            [
+                "Сохраните значения сейчас в менеджере паролей.",
+                "SSH использует ключи; эти пароли предназначены для sudo и аварийной консоли.",
+                "",
+                *[f"{label}: {value}" for label, value in passwords.items()],
+                "",
+                "В inventory сохраняются только необратимые хеши; повторный показ невозможен.",
+            ],
+            "yellow",
+        )
+    # Связь оборвалась во время показа: владелец мог их не увидеть.
+    return not SESSION.detached
 
 
 def require_public_endpoint(value: str, label: str) -> None:
@@ -3785,7 +6766,9 @@ def require_command(name: str) -> str:
 
 def run(argv: list[str], *, env: dict[str, str] | None = None) -> None:
     try:
-        subprocess.run(argv, check=True, env=env)
+        # В защищённой фазе deploy программа идёт в своём сеансе, её вывод
+        # передаёт установщик (SESSION.run); до неё это обычный subprocess.run.
+        SESSION.run(argv, check=True, env=env)
     except subprocess.CalledProcessError:
         fail(f"Команда завершилась с ошибкой; секретные данные не показаны: {argv[0]}")
 
@@ -3815,10 +6798,13 @@ def cleanup_deployment(repo: Path, hosts: Path, vault_password: Path) -> None:
         str(repo / "playbooks" / "cleanup.yml"),
         "--vault-password-file",
         str(vault_password),
+        *deferred_arguments(),
     ]
     try:
-        if not run_quiet_step(argv, "завершение: таймеры обновлений Ubuntu и отметки deploy"):
-            subprocess.run(argv, check=False)
+        # Очистка идёт и из atexit, после main(): обрыв SSH её тоже не прерывает.
+        with SESSION.shielded():
+            if not run_quiet_step(argv, "завершение: таймеры обновлений Ubuntu и отметки deploy"):
+                SESSION.run(argv, check=False)
     except OSError:
         # Аварийная очистка не должна скрывать исходную ошибку установки.
         return
@@ -3898,6 +6884,104 @@ def split_runtime_secret(
     return shares
 
 
+# Поле ssss для 256-битного секрета: GF(2^256) по многочлену
+# x^256 + x^10 + x^5 + x^2 + 1. При пороге 2 ssss-split строит f(x) = x^2 + c1*x + c0,
+# доля номер i - это f(i). Двух долей хватает, чтобы досчитать любую другую: так к
+# набору добавляются доли для новых серверов, а ключ, выданные доли и аварийная
+# копия владельца остаются прежними.
+SSSS_FIELD_BITS = 256
+SSSS_FIELD_MODULUS = (1 << 256) | (1 << 10) | (1 << 5) | (1 << 2) | 1
+RUNTIME_SHARE_RE = re.compile(r"(kalimerawgruntimev1)-([1-9][0-9]*)-([0-9a-f]+)")
+
+
+def ssss_multiply(left: int, right: int) -> int:
+    product = 0
+    while right:
+        if right & 1:
+            product ^= left
+        right >>= 1
+        left <<= 1
+        if left >> SSSS_FIELD_BITS:
+            left ^= SSSS_FIELD_MODULUS
+    return product
+
+
+def ssss_inverse(value: int) -> int:
+    # value^(2^256 - 2): обратный элемент в поле из 2^256 элементов.
+    result, power = 1, (1 << SSSS_FIELD_BITS) - 2
+    while power:
+        if power & 1:
+            result = ssss_multiply(result, value)
+        value = ssss_multiply(value, value)
+        power >>= 1
+    return result
+
+
+def ssss_share_at(first: tuple[int, int], second: tuple[int, int], index: int) -> int:
+    """Значение доли номер index по двум долям того же набора (порог 2)."""
+    (x1, y1), (x2, y2) = first, second
+    # f(x) - x^2 - прямая: она проходит через обе известные точки.
+    line1 = y1 ^ ssss_multiply(x1, x1)
+    line2 = y2 ^ ssss_multiply(x2, x2)
+    denominator = ssss_inverse(x1 ^ x2)
+    line = ssss_multiply(line1, ssss_multiply(index ^ x2, denominator)) ^ ssss_multiply(
+        line2, ssss_multiply(index ^ x1, denominator)
+    )
+    return line ^ ssss_multiply(index, index)
+
+
+def runtime_shares_combine_to(first: str, second: str, key_sha256: str) -> bool:
+    """Открывают ли две доли ключ с этой контрольной суммой (настоящий ssss-combine)."""
+    command = require_command("ssss-combine")
+    result = subprocess.run(
+        [command, "-t", "2", "-x", "-Q"],
+        input=f"{first}\n{second}\n",
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    if result.returncode != 0:
+        return False
+    for candidate in re.findall(
+        r"(?<![0-9a-f])[0-9a-f]{64}(?![0-9a-f])", (result.stdout + "\n" + result.stderr).lower()
+    ):
+        if hashlib.sha256(bytes.fromhex(candidate)).hexdigest() == key_sha256:
+            return True
+    return False
+
+
+def extend_runtime_shares(shares: list[str], total: int, key_sha256: object) -> list[str]:
+    """Досчитать доли с номерами len(shares)+1..total на той же прямой.
+
+    Прежние доли не меняются. Каждая новая доля проверяется настоящим
+    ssss-combine: вместе с долей ENTRY она должна открыть тот же ключ.
+    """
+    if not (len(shares) < total <= 16):
+        fail("Допустимо не больше 16 долей ключа хранилища")
+    parsed = []
+    for position, share in enumerate(shares, start=1):
+        match = RUNTIME_SHARE_RE.fullmatch(str(share))
+        if not match or int(match.group(2)) != position:
+            fail("Доли ключа хранилища повреждены: новую долю досчитать нельзя")
+        parsed.append((int(match.group(2)), int(match.group(3), 16), len(match.group(3))))
+    first, second = parsed[0][:2], parsed[1][:2]
+    # Все прежние доли должны лежать на одной прямой - иначе досчитанная доля
+    # не подойдёт к части серверов.
+    if any(ssss_share_at(first, second, index) != value for index, value, _width in parsed):
+        fail("Доли ключа хранилища не согласованы между собой: новую долю досчитать нельзя")
+    if not isinstance(key_sha256, str) or not re.fullmatch(r"[0-9a-f]{64}", key_sha256):
+        fail("В хранилище нет контрольной суммы ключа: новую долю досчитать нельзя")
+    width = parsed[0][2]
+    extended = list(shares)
+    for index in range(len(shares) + 1, total + 1):
+        value = ssss_share_at(first, second, index)
+        share = f"kalimerawgruntimev1-{index}-{value:0{width}x}"
+        if not runtime_shares_combine_to(share, shares[0], key_sha256):
+            fail("Досчитанная доля ключа хранилища не прошла проверку ssss-combine; inventory не изменён")
+        extended.append(share)
+    return extended
+
+
 def runtime_secrets_advertise_address(host_values: dict, host: str) -> str:
     """Адрес, с которого сервер запрашивает доли ключа у остальных.
 
@@ -3973,13 +7057,21 @@ def ensure_runtime_secret_material(production: Path, vault_password: Path) -> bo
         ).hexdigest()
         document["vault_runtime_secret_shares"] = shares
         changed = True
-    # Последняя доля - внешняя аварийная копия владельца и серверу не выдаётся.
-    # Остальные раздаются серверам: с резервным EXIT их четыре из пяти.
+    # Аварийная копия владельца серверам не выдаётся. Это последняя доля набора
+    # на момент его создания (пятая из пяти); номер записан в хранилище, когда к
+    # набору досчитывались доли.
+    owner_index = document.get("vault_runtime_secret_owner_share_index")
+    if not isinstance(owner_index, int) or not 1 <= owner_index <= len(shares):
+        owner_index = len(shares)
+    # Пятому серверу (третий EXIT рядом с FRONT) доли не хватает: она досчитывается
+    # на той же прямой, выданные доли и копия владельца остаются прежними.
     if len(active_hosts) > len(shares) - 1:
-        fail(
-            "Для серверов не хватает уникальных Shamir-долей с сохранением "
-            "аварийной доли владельца"
+        shares = extend_runtime_shares(
+            shares, len(active_hosts) + 1, document.get("vault_runtime_secret_key_sha256")
         )
+        document["vault_runtime_secret_shares"] = shares
+        document["vault_runtime_secret_owner_share_index"] = owner_index
+        changed = True
 
     exchange_private = document.get("vault_runtime_exchange_private_keys")
     exchange_public = document.get("vault_runtime_exchange_public_keys")
@@ -4047,12 +7139,15 @@ def ensure_runtime_secret_material(production: Path, vault_password: Path) -> bo
         current_index = host_values_of(host).get("runtime_secrets_share_index")
         if (
             isinstance(current_index, int)
-            and 1 <= current_index < len(shares)
+            and 1 <= current_index <= len(shares)
+            and current_index != owner_index
             and current_index not in assigned_indices.values()
         ):
             assigned_indices[host] = current_index
     free_indices = [
-        index for index in range(1, len(shares)) if index not in assigned_indices.values()
+        index
+        for index in range(1, len(shares) + 1)
+        if index != owner_index and index not in assigned_indices.values()
     ]
     for host in active_hosts:
         if host not in assigned_indices:
@@ -4144,8 +7239,8 @@ def ensure_runtime_secret_material(production: Path, vault_password: Path) -> bo
         finally:
             temporary.unlink(missing_ok=True)
         print(
-            "Production inventory обновлён: включено пороговое хранение "
-            "runtime-секретов 2-of-5."
+            "Production inventory обновлён: пороговое хранение runtime-секретов 2-of-"
+            f"{len(document['vault_runtime_secret_shares'])}."
         )
     return changed
 
@@ -4290,9 +7385,9 @@ def ensure_admin_account_material(
         )
     exit_group_hosts = children.get("exit", {}).get("hosts", {})
     for hosts, admin_hash, root_hash in host_mappings:
-        # Роль exit допускает второй сервер - резервный EXIT. Учётные записи у него
-        # те же, что у основного: рабочий вход и там и там только по ключу.
-        allowed_count = (1, 2) if hosts is exit_group_hosts else (1,)
+        # Роль exit допускает резервный и третий EXIT. Учётные записи у них те же,
+        # что у основного: рабочий вход везде только по ключу.
+        allowed_count = (1, 2, 3) if hosts is exit_group_hosts else (1,)
         if not isinstance(hosts, dict) or len(hosts) not in allowed_count:
             fail("Для миграции учётных записей требуется по одному хосту каждой активной роли")
         for values in hosts.values():
@@ -4364,6 +7459,7 @@ def remove_bootstrap_become_passwords(
         # Резервный EXIT после перехода работает под kalimera с паролем основного
         # EXIT: пароль его первоначального пользователя больше не нужен.
         "vault_exit_standby_become_password",
+        "vault_exit_third_become_password",
     ):
         if key in document:
             del document[key]
@@ -4983,7 +8079,7 @@ def set_size_masking(production: Path, enabled: bool) -> bool:
                 entry_vars[key] = "0" if isinstance(value, str) else False
         yaml_write(all_path, all_vars)
         yaml_write(entry_path, entry_vars)
-        print("Production inventory обновлён: маскировка размеров пакетов выключена.")
+        inventory_updated("Production inventory обновлён: маскировка размеров пакетов выключена.")
         return True
 
     # Канал до основного EXIT: одни и те же H на обеих сторонах.
@@ -5011,6 +8107,20 @@ def set_size_masking(production: Path, enabled: bool) -> bool:
             entry_vars["entry_standby_exit_obfuscation"], standby_headers
         )
 
+    # Канал до третьего EXIT: свой набор H.
+    if third_exit_configured(hosts_document):
+        third = hosts_document["all"]["children"]["exit"]["hosts"][THIRD_EXIT_HOST]
+        if not isinstance(third, dict) or not isinstance(third.get("exit_awg_obfuscation"), dict) \
+                or not isinstance(entry_vars.get("entry_third_exit_obfuscation"), dict):
+            fail("В inventory нет профиля канала до третьего EXIT: выполните kalimera-deploy --resume")
+        third_headers = awg_single_headers()
+        for key in SIZE_MASKING_EXIT_TRANSIT_KEYS:
+            if isinstance(third.get(key), dict):
+                third[key] = awg_profile_with_single_headers(third[key], third_headers)
+        entry_vars["entry_third_exit_obfuscation"] = awg_profile_with_single_headers(
+            entry_vars["entry_third_exit_obfuscation"], third_headers
+        )
+
     if has_mobile:
         entry_vars["entry_mobile_awg_obfuscation"] = awg_profile_with_single_headers(
             entry_vars["entry_mobile_awg_obfuscation"], awg_single_headers()
@@ -5022,7 +8132,7 @@ def set_size_masking(production: Path, enabled: bool) -> bool:
     yaml_write(exit_path, exit_vars)
     yaml_write(entry_path, entry_vars)
     yaml_write(all_path, all_vars)
-    print("Production inventory обновлён: маскировка размеров пакетов включена.")
+    inventory_updated("Production inventory обновлён: маскировка размеров пакетов включена.")
     return True
 
 
@@ -5050,7 +8160,7 @@ def awg_profile_with_signature(profile: dict, signature: str) -> dict:
 
 
 def signature_state(production: Path) -> dict[str, str]:
-    """Вид I1 по inventory: пути до EXIT (primary, standby) и клиентские профили.
+    """Вид I1 по inventory: пути до EXIT (primary, standby, third) и клиентские профили.
 
     Профиль без I1 в состояние не входит: у него нечего менять.
     """
@@ -5062,6 +8172,8 @@ def signature_state(production: Path) -> dict[str, str]:
             break
     if isinstance(entry_vars.get("entry_standby_exit_obfuscation"), dict):
         state["standby"] = awg_signature_kind(entry_vars["entry_standby_exit_obfuscation"].get("i1"))
+    if isinstance(entry_vars.get("entry_third_exit_obfuscation"), dict):
+        state["third"] = awg_signature_kind(entry_vars["entry_third_exit_obfuscation"].get("i1"))
     for name, key in SIGNATURE_CLIENT_KEYS.items():
         profile = entry_vars.get(key)
         if isinstance(profile, dict) and str(profile.get("i1") or ""):
@@ -5106,7 +8218,7 @@ def set_dns_signature(production: Path, dns: bool) -> bool:
     if not pending:
         print(f"I1 всех профилей уже имеет вид «{title}».")
         return False
-    transit_pending = bool(pending & {"primary", "standby"})
+    transit_pending = bool(pending & {"primary", "standby", "third"})
     clients_pending = bool(pending & set(SIGNATURE_CLIENT_KEYS))
 
     lines = (
@@ -5152,6 +8264,17 @@ def set_dns_signature(production: Path, dns: bool) -> bool:
         entry_vars["entry_standby_exit_obfuscation"] = awg_profile_with_signature(
             entry_vars["entry_standby_exit_obfuscation"], standby_signature
         )
+    if "third" in pending and third_exit_configured(hosts_document):
+        third = hosts_document["all"]["children"]["exit"]["hosts"][THIRD_EXIT_HOST]
+        if not isinstance(third, dict) or not isinstance(entry_vars.get("entry_third_exit_obfuscation"), dict):
+            fail("В inventory нет профиля канала до третьего EXIT: выполните kalimera-deploy --resume")
+        third_signature = awg_signature(kind)
+        for key in SIZE_MASKING_EXIT_TRANSIT_KEYS:
+            if isinstance(third.get(key), dict):
+                third[key] = awg_profile_with_signature(third[key], third_signature)
+        entry_vars["entry_third_exit_obfuscation"] = awg_profile_with_signature(
+            entry_vars["entry_third_exit_obfuscation"], third_signature
+        )
     for name, key in SIGNATURE_CLIENT_KEYS.items():
         if name in pending:
             entry_vars[key] = awg_profile_with_signature(entry_vars[key], awg_signature(kind))
@@ -5159,7 +8282,7 @@ def set_dns_signature(production: Path, dns: bool) -> bool:
     yaml_write(hosts_path, hosts_document)
     yaml_write(exit_path, exit_vars)
     yaml_write(entry_path, entry_vars)
-    print(f"Production inventory обновлён: I1 - {title}.")
+    inventory_updated(f"Production inventory обновлён: I1 - {title}.")
     return True
 
 
@@ -5319,7 +8442,7 @@ def seal_local_controller_state(production: Path) -> None:
         all_vars.get("runtime_secrets_ctl_path") or "/usr/local/sbin/kalimera-secretctl"
     )
     try:
-        subprocess.run([secretctl, "seal"], check=True, stdout=subprocess.DEVNULL)
+        SESSION.run([secretctl, "seal"], check=True, stdout=subprocess.DEVNULL)
     except (OSError, subprocess.CalledProcessError):
         fail(
             "Не удалось сохранить согласованный MTU клиентских конфигов в "
@@ -5825,19 +8948,39 @@ def check_ssh(host: str, user: str, port: int, private_key: Path) -> None:
     )
 
 
-def ssh_connection_works(host: str, user: str, port: int, private_key: Path) -> bool:
+def ssh_host_key_name(host: str, port: int) -> str:
+    """Имя, под которым ключ узла сервера записан в known_hosts."""
+    return host if int(port) == 22 else f"[{host}]:{int(port)}"
+
+
+def tunnel_ssh_options(host: str, port: int, tunnel_address: str) -> list[str]:
+    """Параметры ssh для входа по адресу внутри туннеля.
+
+    Соединение идёт на адрес туннеля, а ключ узла сверяется с тем, что записан
+    для публичного адреса: это тот же сервер, и чужой под этим адресом не пройдёт.
+    """
+    if not tunnel_address:
+        return []
+    return ["-o", f"HostName={tunnel_address}", "-o", f"HostKeyAlias={ssh_host_key_name(host, port)}"]
+
+
+def ssh_connection_works(
+    host: str, user: str, port: int, private_key: Path, tunnel_address: str = ""
+) -> bool:
     """Проверить управляющий SSH без вывода диагностики и изменения сервера."""
-    result = subprocess.run(
+    result = SESSION.run(
         [
             require_command("ssh"),
             "-o",
             "BatchMode=yes",
             "-o",
-            "StrictHostKeyChecking=accept-new",
+            # Через туннель ключ узла уже должен быть записан: новый не принимается.
+            "StrictHostKeyChecking=yes" if tunnel_address else "StrictHostKeyChecking=accept-new",
             "-o",
             "ConnectTimeout=10",
             "-o",
             "ConnectionAttempts=1",
+            *tunnel_ssh_options(host, port, tunnel_address),
             "-i",
             str(private_key),
             "-p",
@@ -5850,6 +8993,82 @@ def ssh_connection_works(host: str, user: str, port: int, private_key: Path) -> 
         stderr=subprocess.DEVNULL,
     )
     return result.returncode == 0
+
+
+def ssh_volume_check(
+    host: str,
+    user: str,
+    port: int,
+    private_key: Path,
+    tunnel_address: str = "",
+    size: int = ADDRESS_CHECK_BYTES,
+) -> tuple[int, int]:
+    """Сколько байт прошло по SSH от сервера и к серверу; в каждую сторону запрошено size.
+
+    Сервер не меняется: он отдаёт нули и считает полученные байты. Соединение,
+    которое замерло, ssh закрывает сам через 15 секунд тишины.
+    """
+    base = [
+        require_command("ssh"), "-o", "BatchMode=yes",
+        "-o", "StrictHostKeyChecking=yes" if tunnel_address else "StrictHostKeyChecking=accept-new",
+        "-o", "ConnectTimeout=10", "-o", "ConnectionAttempts=1",
+        "-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=3",
+        *tunnel_ssh_options(host, port, tunnel_address),
+        "-i", str(private_key), "-p", str(port), f"{user}@{host}",
+    ]
+    received = sent = 0
+    try:
+        result = subprocess.run(
+            [*base, f"head -c {int(size)} /dev/zero"], stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=ADDRESS_CHECK_TIMEOUT, check=False,
+        )
+        received = len(result.stdout)
+    except subprocess.TimeoutExpired as error:
+        received = len(error.stdout or b"")
+    except OSError:
+        pass
+    try:
+        result = subprocess.run(
+            [*base, "wc -c"], input=b"\0" * int(size),
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=ADDRESS_CHECK_TIMEOUT, check=False,
+        )
+        counted = result.stdout.decode("ascii", "replace").strip()
+        sent = int(counted) if counted.isdigit() else 0
+    except (subprocess.TimeoutExpired, OSError):
+        pass
+    return received, sent
+
+
+def volume_problem(received: int, sent: int, size: int = ADDRESS_CHECK_BYTES) -> str:
+    """Что не прошло по объёму; пусто - объём проходит в обе стороны."""
+    parts = []
+    if received < size:
+        parts.append(f"от сервера пришло {received} из {size} байт")
+    if sent < size:
+        parts.append(f"сервер получил {sent} из {size} байт")
+    return "; ".join(parts)
+
+
+def require_exit_address_usable(host: str, user: str, port: int, private_key: Path, label: str) -> None:
+    """Остановить ввод нового EXIT, если к его адресу не проходит объём.
+
+    Вызывается после первого входа на сервер и до первой записи в inventory:
+    отказ оставляет каскад как был.
+    """
+    if not ADDRESS_CHECK_ENABLED:
+        return
+    print(f"Проверка адреса: {label} - объём по SSH в обе стороны...")
+    problem = volume_problem(*ssh_volume_check(host, user, port, private_key))
+    if not problem:
+        print(f"Адрес {label} пропускает объём в обе стороны.")
+        return
+    fail(
+        f"К адресу {host} ({label}) соединение открывается, но объём не проходит: {problem}. "
+        "Так выглядит заморозка TCP к сети хостера или адрес, закрытый ещё с прежнего владельца: "
+        "по такому адресу не пройдут ни deploy, ни запасной транспорт туннеля. Возьмите другой "
+        "адрес или другого хостера (как проверить сеть хостера заранее: docs/standby-exit.md). "
+        "Ввести сервер несмотря на это: добавьте ключ --no-address-check. Ничего не изменено."
+    )
 
 
 def remote_observed_ssh_source_ipv4(
@@ -5898,33 +9117,340 @@ def remote_observed_ssh_source_ipv4(
     return candidate if isinstance(address, ipaddress.IPv4Address) and address.is_global else ""
 
 
-def verify_saved_inventory_access(hosts_document: dict) -> None:
-    """Не запускать resume и cleanup через уже недоступную учётную запись."""
+def deferrable_host(group: str, variables: dict) -> bool:
+    """Можно ли применить конфигурацию каскада без этого сервера.
+
+    Без FRONT и без резервного EXIT основной путь трафика цел. ENTRY и основной
+    EXIT - два его конца: без любого из них запуск не имеет смысла.
+    """
+    return group == "front" or (group == "exit" and variables.get("exit_standby") is True)
+
+
+def exit_tunnel_addresses(production: Path, hosts_document: dict) -> dict[str, str]:
+    """Адрес каждого EXIT внутри туннеля, как его видит ENTRY: {имя сервера: адрес}.
+
+    Пусто, если запасной путь управления выключен (security_tunnel_management_enabled)
+    или адрес туннеля в настройках ENTRY не задан.
+    """
+    exit_hosts = hosts_document.get("all", {}).get("children", {}).get("exit", {}).get("hosts", {})
+    if not isinstance(exit_hosts, dict):
+        return {}
+    entry_path = production / "group_vars" / "entry.yml"
+    all_path = production / "group_vars" / "all" / "main.yml"
+    entry_vars = load_yaml(entry_path) if entry_path.is_file() else {}
+    all_vars = load_yaml(all_path) if all_path.is_file() else {}
+    found: dict[str, str] = {}
+    keys = (
+        "awg3_peer_tunnel_address",
+        "entry_standby_exit_peer_tunnel_address",
+        "entry_third_exit_peer_tunnel_address",
+    )
+    for name, key in zip(list(exit_hosts)[:3], keys):
+        variables = exit_hosts[name] if isinstance(exit_hosts[name], dict) else {}
+        enabled = variables.get(
+            "security_tunnel_management_enabled", all_vars.get("security_tunnel_management_enabled", True)
+        )
+        if str(enabled).strip().lower() in ("false", "no", "0", "off"):
+            continue
+        address = str(entry_vars.get(key) or "").strip()
+        if re.fullmatch(r"[0-9]{1,3}(\.[0-9]{1,3}){3}", address):
+            found[str(name)] = address
+    return found
+
+
+def open_resting_tunnels() -> None:
+    """Открыть туннель пути, который отдыхает в холодном резерве: иначе адрес внутри него не ответит."""
+    if not EXIT_PATH_SCRIPT.is_file():
+        return
+    try:
+        subprocess.run(
+            [str(EXIT_PATH_SCRIPT), "check", "--hold", "180"], stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=120, check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+def keep_resting_tunnels_open() -> None:
+    """Держать открытым туннель пути в холодном резерве, пока идёт запуск через туннель.
+
+    Во время применения туннели держит открытыми сам переключатель путей, но
+    проверки после него (verify, очистка, резервная копия) идут уже без этой
+    отметки: туннель пути, который не несёт трафик, закрылся бы посреди запуска.
+    """
+    if not EXIT_PATH_SCRIPT.is_file():
+        return
+
+    def refresh() -> None:
+        while True:
+            time.sleep(TUNNEL_HOLD_REFRESH_SECONDS)
+            open_resting_tunnels()
+
+    threading.Thread(target=refresh, name="kalimera-tunnel-hold", daemon=True).start()
+
+
+def refuse_operations_with_tunnel(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
+    """С ключом --via-tunnel выполняется только обычное применение; отказ до первой записи.
+
+    Любая операция сначала записывает свои изменения в inventory и Vault. Если
+    бы запуск через туннель отказал после этого, изменения остались бы
+    неприменёнными, и следующий запуск через туннель отказывал бы уже из-за них.
+    """
+    others = sorted(
+        action.option_strings[0]
+        for action in parser._actions  # noqa: SLF001 - перечень параметров запуска
+        if action.option_strings
+        and action.dest not in VIA_TUNNEL_PLAIN_ARGUMENTS
+        and getattr(args, action.dest, None) not in (None, False)
+        and getattr(args, action.dest, None) != action.default
+    )
+    if others:
+        fail(
+            "С ключом --via-tunnel выполняется только обычное применение (kalimera-deploy --resume "
+            "--via-tunnel): " + ", ".join(others) + " меняет inventory, а через туннель применяется "
+            "только то, что уже применено целиком. Выполните операцию, когда публичный адрес EXIT "
+            "ответит по SSH. Ничего не изменено."
+        )
+
+
+def forget_tunnel_config_deferral() -> None:
+    """Снять отметку прошлого запуска: новую ставят роли, если конфигурация туннеля отложена и в этом."""
+    try:
+        TUNNEL_CONFIG_DEFERRED.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def tunnel_config_deferred_notice() -> str:
+    """Что сказать после запуска через туннель, если конфигурация туннеля изменилась и не применена.
+
+    В отметке - что отложено: entry:ИНТЕРФЕЙС (роль ENTRY) и exit:СЕРВЕР (роль EXIT).
+    """
+    try:
+        tokens = TUNNEL_CONFIG_DEFERRED.read_text(encoding="utf-8").split()
+    except OSError:
+        return ""
+    sides = []
+    for prefix, title in (("entry:", "на ENTRY"), ("exit:", "на EXIT")):
+        names = sorted({token[len(prefix):] for token in tokens if token.startswith(prefix) and token != prefix})
+        if names:
+            sides.append(f"{title}: {', '.join(names[:4])}")
+    if not sides:
+        return ""
+    return (
+        "Конфигурация туннеля до EXIT в этом выпуске изменилась, но не установлена (" + "; ".join(sides) + "): "
+        "этим EXIT управляли через сам туннель, и его перезапуск оборвал бы управление. "
+        "Туннель работает на прежней конфигурации. Она применится обычным kalimera-deploy --resume, "
+        "когда публичный адрес EXIT ответит по SSH."
+    )
+
+
+def write_tunnel_ssh_config(hosts_document: dict) -> None:
+    """Направить Ansible на адреса внутри туннеля для серверов из TUNNEL_HOSTS.
+
+    Inventory не меняется: ansible_host остаётся публичным адресом, по которому
+    роли настраивают серверы. Меняется только то, куда ssh открывает соединение
+    (HostName) и под каким именем сверяет ключ узла (HostKeyAlias). Настройка
+    действует на этот запуск через ANSIBLE_SSH_ARGS; остальные параметры ssh -
+    те же, что в ansible.cfg.
+    """
+    exit_hosts = hosts_document["all"]["children"]["exit"]["hosts"]
+    lines: list[str] = []
+    for name, address in TUNNEL_HOSTS.items():
+        variables = exit_hosts[name]
+        host, port = str(variables["ansible_host"]), int(variables["ansible_port"])
+        lines += [f"Host {host}", f"    HostName {address}", f"    HostKeyAlias {ssh_host_key_name(host, port)}"]
+    TUNNEL_SSH_CONFIG.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    os.chmod(TUNNEL_SSH_CONFIG, 0o600)
+    os.environ["ANSIBLE_SSH_ARGS"] = f"-F {TUNNEL_SSH_CONFIG} -o ControlMaster=auto -o ControlPersist=60s"
+
+
+def require_tunnel_allowed(
+    args: argparse.Namespace,
+    restoring: bool,
+    hosts_document: dict,
+    all_vars: dict,
+    state_root: Path,
+    inventory_at_start: str,
+    production: Path | None = None,
+) -> None:
+    """Остановить запуск через туннель, если он может оставить EXIT без управления.
+
+    Через туннель применяется только то, что самого туннеля не касается. Поэтому
+    запрещены операции, которые меняют ключи, версии и состав серверов (любую
+    операцию с этим ключом отклоняет ещё refuse_operations_with_tunnel, до первой
+    записи), и запуск поверх inventory с неприменёнными изменениями: среди них
+    могут быть новые ключи туннеля. Конфигурацию туннеля, которую меняет сам
+    выпуск, роли ENTRY и EXIT в таком запуске не устанавливают.
+    """
+    names = ", ".join(sorted(TUNNEL_HOSTS))
+    if not controller_runs_on_entry(hosts_document):
+        fail("Ключ --via-tunnel работает только на ENTRY: адрес EXIT внутри туннеля виден только с него.")
+    # Userspace-движок межсерверного канала ведёт конфигурацию туннеля отдельной
+    # ролью: в ней отложения конфигурации нет, и запуск мог бы перезапустить туннель.
+    for name in ("entry.yml", "exit.yml"):
+        group_path = (production / "group_vars" / name) if production is not None else None
+        if group_path is not None and group_path.is_file() and load_yaml(group_path).get("awg3_transit_enabled", False):
+            fail(
+                "Запуск через туннель работает только с kernel-модулем AmneziaWG. Межсерверный канал "
+                "этого каскада на userspace-движке: его конфигурация туннеля в таком запуске не "
+                "откладывается. Ничего не изменено."
+            )
+    blocking = [flag for flag, attribute in DEFERRAL_BLOCKING_FLAGS if getattr(args, attribute, False)]
+    if restoring:
+        blocking.append("--restore-entry")
+    if blocking:
+        fail(
+            f"EXIT управляется через туннель ({names}): операция " + ", ".join(blocking) + " не "
+            "выполняется - она меняет ключи, версии или состав серверов и может оборвать туннель, "
+            "через который идёт управление. Ключ --via-tunnel годится только для обычного "
+            "kalimera-deploy --resume. Ничего не изменено."
+        )
+    if ssh_transition_pending(hosts_document, all_vars):
+        fail(
+            f"EXIT управляется через туннель ({names}), а на серверах не завершён переход SSH: его "
+            "этап меняет порт и ключи входа. Завершите его по публичному адресу. Ничего не изменено."
+        )
+    applied = cascade_state.applied_revision(state_root) or {}
+    if not applied.get("inventory") or applied["inventory"] != inventory_at_start:
+        fail(
+            f"EXIT управляется через туннель ({names}), а в inventory есть изменения, которые ещё не "
+            "применены целиком (что это было: kalimera-deploy --journal). Среди них могут быть "
+            "новые ключи туннеля: их применение оборвало бы управление. Ничего не изменено."
+        )
+
+
+def announce_tunnel_hosts() -> None:
+    names = ", ".join(f"{name} ({address})" for name, address in sorted(TUNNEL_HOSTS.items()))
+    print(
+        f"Публичный адрес по SSH не отвечает, управление идёт через туннель: {names}. "
+        "Конфигурация самого туннеля и общий MTU в этом запуске не меняются; если выпуск "
+        "меняет конфигурацию туннеля, она будет отложена до запуска по публичному адресу."
+    )
+    cascade_state.OPERATION.note(f"через туннель: {', '.join(sorted(TUNNEL_HOSTS))}")
+
+
+def verify_saved_inventory_access(
+    hosts_document: dict,
+    allow_deferred: bool = False,
+    tunnel_addresses: dict[str, str] | None = None,
+    allow_tunnel: bool = False,
+) -> list[str]:
+    """Не запускать resume и cleanup через уже недоступную учётную запись.
+
+    Возвращает имена серверов, которые запуск пропустит. Список непуст только
+    с allow_deferred (--skip-unreachable) и только если не ответили одни лишь
+    резервный EXIT и FRONT; во всех остальных случаях запуск останавливается.
+
+    tunnel_addresses - адреса EXIT внутри туннеля. EXIT, который не ответил по
+    публичному адресу, проверяется по адресу внутри туннеля: с allow_tunnel
+    (--via-tunnel) он записывается в TUNNEL_HOSTS и остаётся в запуске, без
+    него запуск останавливается и называет этот ключ.
+    """
     inaccessible: list[str] = []
+    deferred: list[str] = []
+    through_tunnel: list[str] = []
+    resting_opened = False
+    required_missing = False
     children = hosts_document["all"]["children"]
     for group in ("entry", "exit", "front"):
         for name, variables in children.get(group, {}).get("hosts", {}).items():
             if variables.get("ansible_connection") == "local":
                 continue
             private_key = Path(str(variables["ansible_ssh_private_key_file"]))
-            if not ssh_connection_works(
+            answers = ssh_connection_works(
                 str(variables["ansible_host"]),
                 str(variables["ansible_user"]),
                 int(variables["ansible_port"]),
                 private_key,
-            ):
+            )
+            frozen = ""
+            if answers and group == "exit" and ADDRESS_CHECK_ENABLED:
+                # Короткая команда прошла. Deploy передаёт по SSH мегабайты: если
+                # соединение замирает после первых килобайт, он повис бы посреди работы.
+                frozen = volume_problem(*ssh_volume_check(
+                    str(variables["ansible_host"]),
+                    str(variables["ansible_user"]),
+                    int(variables["ansible_port"]),
+                    private_key,
+                ))
+            if not answers or frozen:
+                # Запасной путь: тот же сервер по адресу внутри туннеля.
+                tunnel_address = (tunnel_addresses or {}).get(str(name), "") if group == "exit" else ""
+                if tunnel_address:
+                    if not resting_opened:
+                        open_resting_tunnels()
+                        resting_opened = True
+                    if ssh_connection_works(
+                        str(variables["ansible_host"]),
+                        str(variables["ansible_user"]),
+                        int(variables["ansible_port"]),
+                        private_key,
+                        tunnel_address,
+                    ):
+                        if allow_tunnel:
+                            TUNNEL_HOSTS[str(name)] = tunnel_address
+                            continue
+                        through_tunnel.append(str(name))
                 inaccessible.append(
                     f"{name}: {variables['ansible_user']}@{variables['ansible_host']}:"
                     f"{variables['ansible_port']}"
+                    + (f" - отвечает, но объём не проходит ({frozen}): так выглядит заморозка TCP "
+                       "к сети хостера; проверку отключает ключ --no-address-check" if frozen else "")
                 )
+                if deferrable_host(group, variables):
+                    deferred.append(str(name))
+                else:
+                    required_missing = True
+    if inaccessible and allow_deferred and not required_missing:
+        return deferred
     if inaccessible:
+        hint = ""
+        if deferred and not required_missing:
+            hint = (
+                " Либо примените конфигурацию без этого сервера: "
+                "kalimera-deploy --resume --skip-unreachable - он останется на прежней "
+                "ревизии и получит нынешнюю при следующем запуске."
+            )
+        elif allow_deferred:
+            hint = (
+                " Ключ --skip-unreachable пропускает только резервный EXIT и FRONT: без "
+                "ENTRY или основного EXIT применять нечего."
+            )
+        if through_tunnel:
+            hint += (
+                " По адресу внутри туннеля отвечает: " + ", ".join(through_tunnel) + ". Применить "
+                "конфигурацию через туннель: kalimera-deploy --resume --via-tunnel (конфигурация "
+                "самого туннеля при этом не меняется)."
+            )
         fail(
             "Сохранённый управляющий SSH-канал недоступен:\n  - "
             + "\n  - ".join(inaccessible)
             + "\nAnsible и аварийная очистка не запускались. "
             "Восстановите служебный ключ через консоль хостинга либо "
             "административный вход kalimera, затем повторите './deploy --resume'."
+            + hint
         )
+    return []
+
+
+def deferred_limit() -> str:
+    """Шаблон --limit для Ansible: все серверы, кроме отложенных."""
+    return ":".join(["all", *(f"!{name}" for name in DEFERRED_HOSTS)])
+
+
+def deferred_arguments() -> list[str]:
+    """Аргументы ansible-playbook: запуск без отложенных серверов и с EXIT, управляемым через туннель."""
+    arguments: list[str] = []
+    if DEFERRED_HOSTS:
+        arguments += [
+            "--limit", deferred_limit(), "-e", json.dumps({"kalimera_deferred_hosts": list(DEFERRED_HOSTS)})
+        ]
+    if TUNNEL_HOSTS:
+        # Роли ENTRY и EXIT останавливают запуск, если конфигурация туннеля до
+        # такого сервера изменилась: её применение оборвало бы управление.
+        arguments += ["-e", json.dumps({"kalimera_tunnel_managed_hosts": sorted(TUNNEL_HOSTS)})]
+    return arguments
 
 
 def recover_saved_admin_access(
@@ -6006,7 +9532,12 @@ def refresh_saved_automation_sources(hosts_document: dict, hosts_path: Path) -> 
     children = hosts_document["all"]["children"]
     for group in ("entry", "exit", "front"):
         for name, variables in children.get(group, {}).get("hosts", {}).items():
-            if variables.get("ansible_connection") == "local":
+            if variables.get("ansible_connection") == "local" or name in DEFERRED_HOSTS:
+                continue
+            # Сеанс через туннель приходит с адреса ENTRY внутри туннеля. Записать
+            # его в inventory вместо публичного нельзя: сервер ограничил бы им и
+            # ключи, и сам туннель. Остаётся сохранённый адрес.
+            if name in TUNNEL_HOSTS:
                 continue
             observed = remote_observed_ssh_source_ipv4(
                 str(variables["ansible_host"]),
@@ -6184,6 +9715,21 @@ def show_deployment_summary(production: Path) -> None:
                 f"{entry_vars.get('entry_standby_exit_endpoint')} · {transit_label}",
             )
         )
+    third_node = children["exit"]["hosts"].get(THIRD_EXIT_HOST)
+    if isinstance(third_node, dict):
+        access_rows.insert(
+            3,
+            (
+                "SSH третьего EXIT",
+                f"{admin_user}@{third_node['ansible_host']}:{third_node['ansible_port']}",
+            ),
+        )
+        access_rows.append(
+            (
+                "Канал до третьего EXIT",
+                f"{entry_vars.get('entry_third_exit_endpoint')} · {transit_label}",
+            )
+        )
 
     # Что включено сверх базового каскада. У выключенного назван флаг, которым оно
     # включается: значение короткое, чтобы перенос строки не разорвал флаг.
@@ -6197,6 +9743,12 @@ def show_deployment_summary(production: Path) -> None:
             else "нет · --enable-standby-exit",
         ),
         (
+            "Третий EXIT",
+            f"{third_node['ansible_host']}; учётные записи как на основном EXIT"
+            if isinstance(third_node, dict)
+            else ("нет · --enable-third-exit" if isinstance(standby_node, dict) else "нет"),
+        ),
+        (
             "Запасной транспорт",
             f"TLS по TCP/{all_vars.get('transit_tls_port', 443)}; закрыт, пока работает прямой"
             if all_vars.get("transit_tls_enabled")
@@ -6205,6 +9757,12 @@ def show_deployment_summary(production: Path) -> None:
         (
             "Уход с теряющего пути",
             "включён" if entry_vars.get(LOSS_SWITCH_KEY) else "нет · --enable-loss-switch",
+        ),
+        (
+            "Выбор пути",
+            "самый быстрый и устойчивый"
+            if entry_vars.get(FASTEST_PATH_KEY)
+            else "обычный путь и резерв · --enable-fastest-path",
         ),
         (
             "Холодный резерв",
@@ -6243,6 +9801,23 @@ def show_deployment_summary(production: Path) -> None:
             else "нет · нужен резервный EXIT",
         )
     )
+    if proxy_enabled:
+        resilience_rows.append(
+            (
+                "Автонастройка SOAX",
+                "постоянная сессия с отступлением по шагам; состояние: soax-auto status"
+                if entry_vars.get(SOAX_AUTO_KEY)
+                else "нет · --enable-soax-auto",
+            )
+        )
+        resilience_rows.append(
+            (
+                "Обход отказов SOAX",
+                "сайт, которому SOAX отказывает, идёт напрямую с ENTRY; список: ru-proxy refused"
+                if entry_vars.get(PROXY_REFUSAL_FALLBACK_KEY, True)
+                else "нет · --enable-proxy-refusal-fallback",
+            )
+        )
     exit_warp_on = bool(all_vars.get(EXIT_WARP_KEY, False))
     resilience_rows.append(
         (
@@ -6252,6 +9827,13 @@ def show_deployment_summary(production: Path) -> None:
             else "нет · --enable-exit-warp",
         )
     )
+    if exit_warp_on and all_vars.get(ZERO_TRUST_KEY, False):
+        resilience_rows.append(
+            (
+                "Zero Trust для WARP",
+                f"WireGuard через организацию {all_vars.get(ZERO_TRUST_TEAM_KEY, '')}; запасной - MASQUE",
+            )
+        )
 
     architecture_rows: list[tuple[str, object]] = [
         (
@@ -6482,6 +10064,43 @@ def _raise_keyboard_interrupt(_number: int, _frame: object) -> None:
     raise KeyboardInterrupt
 
 
+def deploy_marker_path(production: Path | None) -> Path:
+    """Отметка идущего deploy на ENTRY: kalimera_deploy_marker_path из inventory, если
+    его там переопределили, иначе путь по умолчанию роли health."""
+    if production is not None:
+        for name in ("all/main.yml", "entry.yml"):
+            path = production / "group_vars" / name
+            try:
+                document = yaml.safe_load(path.read_text(encoding="utf-8")) if path.is_file() else None
+            except (OSError, UnicodeDecodeError, yaml.YAMLError):
+                document = None
+            value = document.get("kalimera_deploy_marker_path") if isinstance(document, dict) else None
+            if isinstance(value, str) and value.startswith("/") and "{{" not in value:
+                return Path(value)
+    return deploy_detach.DEPLOY_MARKER
+
+
+def begin_protected_phase(production: Path | None = None) -> None:
+    """Ответы получены, inventory записан: дальше deploy меняет серверы.
+
+    С этого места обрыв SSH не прерывает deploy, а отсоединяет его: установщик
+    доводит работу до конца, его вывод идёт в журнал, а ход и итог показывает
+    kalimera-deploy --attach. Ansible-playbook и другие долгие программы идут в
+    собственном сеансе; Ctrl+C и SIGTERM им передаёт установщик, и прерывание
+    идёт прежним путём (возврат inventory, аварийная очистка). Вызывается после
+    start_deploy_progress: экрану хода нужен тот же надзор.
+    """
+    tracker = DEPLOY_PROGRESS
+    if tracker is not None:
+        tracker.supervisor = SESSION
+    SESSION.marker_path = deploy_marker_path(production)
+    SESSION.enter_protected(
+        lambda: DEPLOY_PROGRESS.log_path if DEPLOY_PROGRESS is not None else None
+    )
+    if stdin_is_terminal() and deploy_detach.over_ssh():
+        print(deploy_detach.HINT)
+
+
 def release_progress_footer() -> None:
     """Вернуть терминалу курсор при любом выходе из установщика."""
     tracker = DEPLOY_PROGRESS
@@ -6507,39 +10126,70 @@ def run_quiet_step(argv: list[str], title: str) -> bool:
     Вывод Ansible идёт в журнал deploy, как у шагов. Раньше завершающая очистка
     печатала свои задачи прямо в терминал и уносила экран deploy вверх. False -
     экрана нет (вывод идёт не в терминал): вызывающий запускает команду как раньше.
+    После обрыва связи с терминалом шаг тоже идёт в журнал, а итог печатается
+    строкой без перерисовки.
     """
-    if not deploy_progress.live_view_supported(sys.stdout):
+    if not SESSION.detached and not deploy_progress.live_view_supported(sys.stdout):
         return False
     tracker = DEPLOY_PROGRESS
     log_path = tracker.log_path if tracker is not None else None
+    if log_path is None:
+        log_path = SESSION.log_path
     if log_path is None:
         directory = deploy_progress.log_directory()
         log_path = deploy_progress.new_log_file(directory) if directory is not None else None
     if log_path is None:
         return False
     ui = kalimera_ui()
-    painter = deploy_progress.LivePainter(sys.stdout)
+    painter = None if SESSION.detached else deploy_progress.LivePainter(sys.stdout)
+    supervised = SESSION.protected
+    SESSION.update(stage=title, percent=None, task="")
     started = time.monotonic()
     env = {**os.environ, "ANSIBLE_NOCOLOR": "1", "ANSIBLE_FORCE_COLOR": "0"}
     try:
         with open(log_path, "ab") as log:
             log.write(f"\n=== {title} ===\n".encode("utf-8"))
             log.flush()
-            process = subprocess.Popen(argv, env=env, stdout=log, stderr=subprocess.STDOUT)
-            while process.poll() is None:
-                clock = deploy_progress.format_clock(time.monotonic() - started)
-                painter.paint([f"  {ui.paint('▶', 'title')} {ui.fit(title, ui.width - 12)} {ui.paint(clock, 'muted')}"])
-                time.sleep(deploy_progress.VIEW_INTERVAL_SECONDS)
+            if supervised:
+                process = SESSION.start(argv, env=env, stdout=log)
+            else:
+                process = subprocess.Popen(argv, env=env, stdout=log, stderr=subprocess.STDOUT)
+            try:
+                while process.poll() is None:
+                    if painter is not None and SESSION.detached:
+                        painter.cursor_hidden = False
+                        painter = None
+                        ui = kalimera_ui()
+                    if painter is not None:
+                        clock = deploy_progress.format_clock(time.monotonic() - started)
+                        painter.paint([f"  {ui.paint('▶', 'title')} {ui.fit(title, ui.width - 12)} {ui.paint(clock, 'muted')}"])
+                    if supervised:
+                        SESSION.tick()
+                    time.sleep(deploy_progress.VIEW_INTERVAL_SECONDS)
+            except BaseException:
+                if supervised:
+                    SESSION.stop_child(process)
+                raise
         took = deploy_progress.format_duration(time.monotonic() - started)
+        if painter is not None and SESSION.detached:
+            painter.cursor_hidden = False
+            painter = None
+            ui = kalimera_ui()
         if process.returncode == 0:
-            painter.paint([f"  {ui.paint('✓', 'OK')} {ui.fit(title, ui.width - 12)} · {took}"])
+            lines = [f"  {ui.paint('✓', 'OK')} {ui.fit(title, ui.width - 12)} · {took}"]
         else:
-            painter.paint([
+            lines = [
                 "  " + ui.paint(ui.fit(f"! {title}: не выполнено", ui.width - 2), "WARN"),
                 "  " + ui.paint(ui.fit(f"Журнал: {log_path}", ui.width - 2), "muted"),
-            ])
+            ]
+        if painter is not None:
+            painter.paint(lines)
+        else:
+            for line in lines:
+                print(line)
     finally:
-        painter.release()
+        if painter is not None:
+            painter.release()
     return True
 
 
@@ -6558,9 +10208,24 @@ class FinalReport:
         self.buffer: io.StringIO | None = None
         self.stream = None
         self.lines: list[str] | None = None
+        # Без терминала сообщения печатаются строками, как раньше, а их копия
+        # нужна файлу состояния deploy: kalimera-deploy --attach показывает итог.
+        self.copy: io.StringIO | None = None
+        self.plain: list[str] | None = None
+
+    @classmethod
+    def status_of(cls, lines: list[str]) -> str:
+        return "WARN" if any(mark in line for line in lines for mark in cls.TROUBLE) else "OK"
 
     def begin(self) -> None:
-        if self.buffer is not None or not color_output_enabled():
+        if self.buffer is not None or self.copy is not None:
+            return
+        if not color_output_enabled():
+            if SESSION.protected:
+                self.stream = sys.stdout
+                self.copy = io.StringIO()
+                sys.stdout = deploy_detach.Tee(self.stream, self.copy)
+                atexit.register(self.restore)
             return
         self.stream = sys.stdout
         self.buffer = io.StringIO()
@@ -6573,11 +10238,21 @@ class FinalReport:
         self.stop()
         lines, self.lines = self.lines, None
         atexit.unregister(self.restore)
+        if lines:
+            SESSION.set_report("", self.status_of(lines), lines)
         for line in lines or []:
             print(line)
 
     def stop(self) -> bool:
         """Закончить сбор: дальнейший вывод идёт в терминал. False - сбор не вёлся."""
+        copy, self.copy = self.copy, None
+        if copy is not None:
+            if isinstance(sys.stdout, deploy_detach.Tee) and sys.stdout.copy is copy:
+                sys.stdout = self.stream
+            atexit.unregister(self.restore)
+            self.plain = [line.strip() for line in copy.getvalue().splitlines() if line.strip()]
+            SESSION.set_report("", self.status_of(self.plain), self.plain)
+            return False
         buffer, self.buffer = self.buffer, None
         if buffer is None:
             return self.lines is not None
@@ -6589,17 +10264,35 @@ class FinalReport:
     def emit(self, title: str) -> bool:
         """Показать рамку с собранными сообщениями: она последняя на экране."""
         lines, self.lines = self.lines, None
+        plain, self.plain = self.plain, None
         if lines is None:
+            if plain is not None:
+                SESSION.set_report(title, self.status_of(plain), plain)
             return False
         atexit.unregister(self.restore)
-        status = "WARN" if any(mark in line for line in lines for mark in self.TROUBLE) else "OK"
+        status = self.status_of(lines)
+        SESSION.set_report(title, status, lines)
         ui = kalimera_ui()
         ui.out([""] + ui.box(status, title, lines))
         return True
 
+    def add(self, line: str) -> None:
+        """Дописать строку в итог после stop(): в рамку, в файл состояния deploy или,
+        если итог не собирался, просто напечатать."""
+        if self.lines is not None:
+            self.lines.append(line)
+            return
+        if self.plain is not None:
+            self.plain.append(line)
+        print(line)
+
     def show(self, title: str) -> bool:
         """Закончить сбор и сразу показать рамку. False - сбор не вёлся."""
-        return self.stop() and self.emit(title)
+        if not self.stop():
+            # Без терминала рамки нет; заголовок итога всё равно идёт в файл состояния.
+            self.emit(title)
+            return False
+        return self.emit(title)
 
 
 DEPLOY_FINAL = FinalReport()
@@ -6621,10 +10314,14 @@ def run_playbook(argv: list[str], kind: str) -> None:
     finished = False
     try:
         code: int | None = None
-        if deploy_progress.live_view_supported(sys.stdout):
+        # После обрыва связи шаг тоже идёт через run_stage, но без экрана: вывод
+        # Ansible - в журнал, ход шага - в файл состояния deploy.
+        if deploy_progress.live_view_supported(sys.stdout) or SESSION.detached:
             code = tracker.run_stage(argv, kind, dict(os.environ), sys.stdout)
         if code is None:
-            run(argv, env=tracker.environment(dict(os.environ), kind))
+            env = tracker.environment(dict(os.environ), kind)
+            SESSION.update(stage=env.get(deploy_progress.ENV_LABEL, ""), percent=None, task="")
+            run(argv, env=env)
         elif code != 0:
             fail(
                 "Шаг deploy завершился с ошибкой; секретные данные не показаны. "
@@ -6660,7 +10357,175 @@ def ansible(
     for key, value in (extra_vars or {}).items():
         rendered = str(value).lower() if isinstance(value, bool) else str(value)
         argv.extend(["-e", f"{key}={rendered}"])
+    argv.extend(deferred_arguments())
+    # Полное применение получает ревизию конфигурации: серверы записывают её в
+    # начале и в конце site.yml (scripts/lib/cascade_state.py). Ревизия считается
+    # перед каждым запуском: установщик мог изменить inventory в этом же прогоне.
+    revision = cascade_state.OPERATION.revision() if playbook == "playbooks/site.yml" else None
+    if revision is not None:
+        for key, value in cascade_state.extra_vars(revision, cascade_state.OPERATION.run).items():
+            argv.extend(["-e", f"{key}={value}"])
     run_playbook(argv, deploy_progress.stage_kind(playbook, extra_vars))
+    if revision is not None:
+        cascade_state.OPERATION.site_applied(revision)
+
+
+# Операции, которые меняют сам отложенный сервер или общие с ним ключи: без
+# него они оставили бы каскад с разными ключами на двух концах связи.
+DEFERRAL_BLOCKING_FLAGS = (
+    ("--update-components", "update_components"), ("--update-amneziawg", "update_amneziawg"),
+    ("--update-xray", "update_xray"), ("--update-sing-box", "update_sing_box"),
+    ("--rotate-front-disguise", "rotate_front_disguise"), ("--replace-front", "replace_front"),
+    ("--commit-front-replacement", "commit_front_replacement"),
+    ("--rollback-front-replacement", "rollback_front_replacement"), ("--replace-exit", "replace_exit"),
+    ("--enable-standby-exit", "enable_standby_exit"), ("--disable-standby-exit", "disable_standby_exit"),
+    ("--enable-third-exit", "enable_third_exit"), ("--disable-third-exit", "disable_third_exit"),
+    ("--enable-front", "enable_front"), ("--enable-mobile", "enable_mobile"),
+)
+
+
+def refuse_blocking_flags(args: argparse.Namespace, restoring: bool, subject: str) -> None:
+    blocking = [flag for flag, attribute in DEFERRAL_BLOCKING_FLAGS if getattr(args, attribute, False)]
+    if restoring:
+        blocking.append("--restore-entry")
+    if blocking:
+        fail(
+            subject + " " + ", ".join(blocking) + " не выполняется: она меняет сам пропускаемый "
+            "сервер или общие с ним ключи и версии. Верните сервер на связь и повторите команду "
+            "без --skip-unreachable; ключ годится для обычного kalimera-deploy --resume и для "
+            "включения и выключения функций. Ничего не изменено."
+        )
+
+
+def require_deferral_allowed(
+    args: argparse.Namespace,
+    restoring: bool,
+    hosts_document: dict,
+    all_vars: dict,
+    state_root: Path,
+    inventory_at_start: str,
+) -> None:
+    """Остановить запуск с отложенным сервером, если без него он небезопасен.
+
+    Мало проверить ключи этой команды: изменения могли остаться в inventory от
+    прежней операции - прерванной или остановленной из-за того же сервера
+    (замена EXIT уже записала новые ключи туннеля). Поэтому запуск без сервера
+    разрешён, только если inventory до этого запуска совпадал с последним
+    применённым целиком, и только когда переход SSH на серверах завершён: его
+    первый этап выключает Fail2Ban и ждёт входа на каждый сервер.
+    """
+    names = ", ".join(DEFERRED_HOSTS)
+    refuse_blocking_flags(args, restoring, f"Не отвечает по SSH: {names}. Без этого сервера операция")
+    if ssh_transition_pending(hosts_document, all_vars):
+        fail(
+            f"Не отвечает по SSH: {names}. На серверах не завершён переход SSH (новый сервер или "
+            "прерванная установка): его этап проверяет вход на каждый сервер, пропустить "
+            "сервер нельзя. Верните сервер на связь и выполните kalimera-deploy --resume."
+        )
+    applied = cascade_state.applied_revision(state_root) or {}
+    if not applied.get("inventory"):
+        fail(
+            f"Не отвечает по SSH: {names}. Контроллер ещё не записал, какая конфигурация применена "
+            "ко всем серверам: это делает первый полный kalimera-deploy --resume с этим выпуском. "
+            "До него пропускать сервер нельзя: неизвестно, что на нём стоит."
+        )
+    if applied["inventory"] != inventory_at_start:
+        fail(
+            f"Не отвечает по SSH: {names}. В inventory есть изменения, которые ещё не применены "
+            "целиком (прерванная или остановленная операция; что это было: kalimera-deploy "
+            "--journal). Среди них могут быть общие с этим сервером ключи, поэтому без него они "
+            "не применяются. Верните сервер на связь и выполните kalimera-deploy --resume."
+        )
+
+
+def announce_deferred_hosts() -> None:
+    """Сказать оператору, что запуск идёт без сервера, и записать это в журнал."""
+    names = ", ".join(DEFERRED_HOSTS)
+    message = (
+        f"Сервер не отвечает по SSH и пропущен: {names}. Остальные серверы получают "
+        "нынешнюю конфигурацию. Пропущенный остаётся на прежней ревизии; если в этом "
+        "запуске меняются общие с ним параметры, связь с ним заработает только после его "
+        "обновления. Когда он вернётся: kalimera-deploy --resume. До тех пор cascade-check "
+        "показывает, что его ревизия не сверена или отстаёт."
+    )
+    print(message)
+    cascade_state.OPERATION.note(f"отложен: {names}")
+
+
+def operation_journal_enabled(production: Path) -> bool:
+    """Ведётся ли журнал операций: выключатель kalimera_operation_journal в group_vars/all."""
+    path = production / "group_vars" / "all" / "main.yml"
+    if not path.is_file():
+        return True
+    try:
+        value = load_yaml(path).get("kalimera_operation_journal", True)
+    except (OSError, ValueError, AttributeError, yaml.YAMLError):
+        return True
+    return value is not False
+
+
+def mtu_raise_notice(mtu_result: Path) -> str:
+    """Строка о том, что путь между серверами позволяет MTU больше действующего; иначе пусто."""
+    try:
+        values = yaml.safe_load(mtu_result.read_text(encoding="utf-8"))
+    except (OSError, yaml.YAMLError):
+        return ""
+    if not isinstance(values, dict):
+        return ""
+    try:
+        measured = int(values.get("measured_transit_mtu") or 0)
+        applied = int(values.get("transit_mtu") or 0)
+    except (TypeError, ValueError):
+        return ""
+    if applied <= 0 or measured <= applied:
+        return ""
+    return (
+        f"Путь между серверами сейчас позволяет MTU {measured}, действует {applied}: сам MTU вверх не "
+        "меняется, чтобы не перезапускать интерфейсы AmneziaWG без нужды. Поднять: "
+        "kalimera-deploy --resume --raise-mtu"
+    )
+
+
+def show_operation_journal(state_root: Path) -> None:
+    """kalimera-deploy --journal: ревизия каскада, история inventory и операции."""
+    lines = cascade_state.journal_lines(state_root)
+    ui = deploy_progress.KalimeraUi()
+    if not ui.fancy:
+        print("\n".join(lines))
+        return
+    out = ui.header("журнал операций", "контроллер")
+    applied = cascade_state.applied_revision(state_root)
+    saved = cascade_state.history(state_root)
+    out += ui.section("РЕВИЗИЯ КАСКАДА")
+    if applied:
+        out += ui.rows([
+            ("Ревизия", str(applied.get("id", "")), "OK"),
+            ("Версия проекта", str(applied.get("version", "")) or "неизвестна", ""),
+            ("Применена", str(applied.get("applied", "")), ""),
+            ("История inventory", f"копий: {len(saved)}"
+             + (f" · {Path(saved[-1]['path']).parent}" if saved else ""), ""),
+        ])
+    else:
+        out += ui.note("OFF", "ещё не записана: её запишет первый полный deploy")
+    items = cascade_state.operations(cascade_state.read_journal(state_root))[-20:]
+    out += ui.section("ОПЕРАЦИИ", "последние внизу")
+    if not items:
+        out += ui.note("OFF", "операций в журнале нет")
+    marks = {"ok": "OK", "failed": "FAIL", "interrupted": "WARN", "": "WARN"}
+    for item in items:
+        outcome = cascade_state.OUTCOMES.get(item["outcome"], item["outcome"])
+        parts = [item["started"] or "?", outcome]
+        if item["seconds"] is not None:
+            parts.append(f"{item['seconds'] // 60} мин {item['seconds'] % 60} с")
+        if item["after"] and item["after"] != item["before"]:
+            parts.append(f"ревизия {item['before'] or 'нет'} -> {item['after']}")
+        out += ui.note(marks.get(item["outcome"], "INFO"), " · ".join(parts))
+        out += ["      " + ui.paint(" ".join(item["arguments"]) or "(без аргументов)", "strong")]
+        if item["message"]:
+            out += ["      " + ui.paint("причина: " + item["message"], "muted")]
+        for note in item["notes"]:
+            out += ["      " + ui.paint(note, "muted")]
+    ui.out(out)
 
 
 def ssh_transition_pending(hosts_document: dict, all_vars: dict) -> bool:
@@ -6957,7 +10822,11 @@ def schedule_entry_reboot() -> None:
 
 
 BOOT_ID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
-ADHOC_TIMEOUT_SECONDS = 60
+# Больше, чем Ansible сам может прождать: соединение до 30 секунд (timeout в
+# ansible.cfg) и приглашение sudo до 32. При 60 команду на нагруженном сервере
+# обрывали раньше, чем Ansible успевал ответить, и перезагрузка считалась не
+# назначенной, хотя сервер мог её уже принять.
+ADHOC_TIMEOUT_SECONDS = 90
 
 
 def ansible_adhoc(
@@ -6995,7 +10864,7 @@ def ansible_adhoc(
     if become:
         argv.append("-b")
     try:
-        return subprocess.run(
+        return SESSION.run(
             argv,
             capture_output=True,
             text=True,
@@ -7112,6 +10981,10 @@ AUTO_LAST_FILE = CASCADE_VERIFY_DIR / "auto-last"
 AUTO_PENDING_FILE = CASCADE_VERIFY_DIR / "auto-pending"
 AUTO_STATUS_FILE = CASCADE_VERIFY_DIR / "auto-status"
 WEEKLY_TIMER = "kalimera-weekly.timer"
+# Блокировку deploy при запуске еженедельного окна могла держать короткая резервная
+# копия контроллера (её таймер стоит рядом, со случайной задержкой): перед
+# перезагрузкой окно ждёт её столько секунд, а не откладывает перезагрузку на неделю.
+WEEKLY_LOCK_WAIT_SECONDS = 300.0
 DEFAULT_AUTO_REBOOT_INTERVAL_DAYS = 6
 GUARD_WAIT_ATTEMPTS = 20
 GUARD_WAIT_SECONDS = 120
@@ -7122,6 +10995,7 @@ SERVER_NAMES = {
     # С резервным EXIT серверы группы exit перезагружаются по именам хостов.
     "exit-managed": "EXIT",
     "exit-standby-managed": "EXIT резервный",
+    "exit-third-managed": "EXIT третий",
 }
 
 
@@ -7237,6 +11111,128 @@ def telegram_notify(text: str) -> bool:
     return result.returncode == 0
 
 
+# Увод трафика перед перезагрузкой EXIT. Без него трафик уходит на второй EXIT,
+# только когда переключатель путей заметит отказ: полминуты без зарубежного
+# трафика. С ним это одно запланированное переключение. Срок отметки работ - с
+# запасом на загрузку сервера и проверку каскада; если cascade-reboot оборвётся,
+# отметка перестанет действовать сама.
+EXIT_PATH_COMMAND = Path("/usr/local/sbin/exit-path")
+REBOOT_DRAIN_MINUTES = 30
+REBOOT_DRAIN_TIMEOUT_SECONDS = 240
+
+
+def reboot_drain_enabled(production: Path) -> bool:
+    """Уводить ли трафик с EXIT перед его перезагрузкой (cascade_reboot_drain_enabled)."""
+    all_path = production / "group_vars" / "all" / "main.yml"
+    try:
+        document = yaml.safe_load(all_path.read_text(encoding="utf-8"))
+    except (OSError, yaml.YAMLError):
+        return True
+    value = document.get("cascade_reboot_drain_enabled", True) if isinstance(document, dict) else True
+    return value if isinstance(value, bool) else str(value).strip().lower() not in ("false", "no", "0", "off")
+
+
+def reboot_exit_path(hosts_document: dict, group: str) -> str:
+    """Путь переключателя для сервера из плана перезагрузки: primary, standby или third.
+
+    Пусто - сервер не EXIT либо EXIT в каскаде один: уводить трафик некуда.
+    """
+    children = (hosts_document.get("all") or {}).get("children") or {}
+    exit_hosts = (children.get("exit") or {}).get("hosts") or {}
+    if len(exit_hosts) < 2 or group not in exit_hosts:
+        return ""
+    values = exit_hosts[group]
+    if not isinstance(values, dict) or not values.get("exit_standby"):
+        return "primary"
+    return "third" if values.get("exit_path_name") == "third" else "standby"
+
+
+def exit_path_answer(arguments: list[str]) -> tuple[int, str]:
+    """Код и последняя строка ответа exit-path; код 127 - программы нет или она не ответила."""
+    try:
+        result = subprocess.run(
+            [str(EXIT_PATH_COMMAND), *arguments],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=REBOOT_DRAIN_TIMEOUT_SECONDS,
+        )
+    except (OSError, subprocess.TimeoutExpired) as error:
+        return 127, type(error).__name__
+    lines = [line.strip() for line in (result.stdout + "\n" + result.stderr).splitlines() if line.strip()]
+    return result.returncode, lines[-1] if lines else ""
+
+
+MAINTENANCE_COMMAND = Path("/usr/local/sbin/cascade-maintenance")
+
+
+def json_answer(argv: list[str], timeout: int = 60) -> dict | None:
+    """Ответ программы в JSON; None - программы нет, она не ответила или ответ не разобран."""
+    try:
+        result = subprocess.run(argv, capture_output=True, text=True, check=False, timeout=timeout)
+        document = json.loads(result.stdout) if result.returncode == 0 else None
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        return None
+    return document if isinstance(document, dict) else None
+
+
+def exit_path_works() -> str:
+    """Путь, с сервера которого трафик уведён отметкой работ (exit-path works); пусто - отметки нет."""
+    if not EXIT_PATH_COMMAND.is_file():
+        return ""
+    works = (json_answer([str(EXIT_PATH_COMMAND), "status", "--json"]) or {}).get("works")
+    path = works.get("path") if isinstance(works, dict) else ""
+    return {"primary": "основной EXIT", "standby": "резервный EXIT", "third": "третий EXIT"}.get(str(path), "")
+
+
+def works_in_progress() -> str:
+    """Где идут плановые работы: сервер по записи cascade-maintenance либо по отметке переключателя путей.
+
+    Перезагрузка каскада во время работ опасна: работы на одном EXIT означают,
+    что весь зарубежный трафик идёт через второй, и его перезагрузка остановила
+    бы трафик. Пусто - работ нет (или узнать о них нечем).
+    """
+    if MAINTENANCE_COMMAND.is_file():
+        document = json_answer([str(MAINTENANCE_COMMAND), "status", "--json"]) or {}
+        works, local = document.get("works"), document.get("local")
+        if isinstance(works, dict) and not works.get("expired"):
+            return str(works.get("title") or works.get("server") or "сервер каскада")
+        if isinstance(local, dict) and local.get("active") is True:
+            return "ENTRY"
+    return exit_path_works()
+
+
+def drain_exit_before_reboot(path: str) -> bool:
+    """Увести трафик с пути EXIT, который сейчас перезагрузится; True - отметка поставлена.
+
+    Отказ не останавливает перезагрузку: трафик тогда перейдёт сам, как раньше.
+    """
+    if not path or not EXIT_PATH_COMMAND.is_file():
+        return False
+    # Отметку плановых работ, которую поставил оператор, перезагрузка не трогает:
+    # повторная команда изменила бы её срок, а снятие после перезагрузки вернуло
+    # бы трафик на сервер, где работы ещё идут.
+    marked = exit_path_works()
+    if marked:
+        print(f"  отметка плановых работ уже стоит ({marked}): перезагрузка её не меняет")
+        return False
+    code, answer = exit_path_answer(["works", path, "--minutes", str(REBOOT_DRAIN_MINUTES)])
+    if code == 0:
+        print(f"  выбор пути: {answer}")
+        return True
+    print(
+        f"  трафик заранее не уведён ({answer or f'код {code}'}): он перейдёт на второй EXIT сам, "
+        "когда переключатель путей заметит отказ"
+    )
+    return False
+
+
+def restore_path_after_reboot() -> None:
+    """Снять отметку работ после перезагрузки EXIT: выбор пути возвращается к обычным правилам."""
+    code, answer = exit_path_answer(["works", "off"])
+    print(f"  выбор пути: {answer or f'код {code}'}")
+
+
 def run_cascade_reboot(
     repo: Path, production: Path, vault_password: Path, *, confirmed: bool, force: bool = False
 ) -> None:
@@ -7244,7 +11240,9 @@ def run_cascade_reboot(
     vault_path = production / "group_vars" / "all" / "vault.yml"
     if not hosts_path.is_file() or not vault_path.is_file() or not vault_password.is_file():
         fail("Не найден production inventory или внешний пароль Ansible Vault")
-    plan = cascade_reboot_plan(load_yaml(hosts_path))
+    hosts_document = load_yaml(hosts_path)
+    drain = reboot_drain_enabled(production)
+    plan = cascade_reboot_plan(hosts_document)
     print("Порядок перезагрузки: " + " → ".join(plan))
     # Полная проверка каскада здесь не нужна: ошибка может быть как раз той
     # причиной, по которой перезагрузка нужна. До первого шага проверяется только,
@@ -7268,6 +11266,20 @@ def run_cascade_reboot(
         status_line("FAIL", "ночное обслуживание выполняется сейчас")
         fail("Повторите позже, когда обслуживание завершится.")
     status_line("OK", "ночное обслуживание не выполняется")
+    # Плановые работы: сервер под работами выключен или перенастраивается, а
+    # трафик, возможно, идёт через единственный оставшийся EXIT.
+    busy = works_in_progress()
+    if busy:
+        status_line("FAIL", f"идут плановые работы: {busy}")
+        if not force:
+            fail(
+                "Перезагрузка не начата: во время плановых работ каскад не перезагружается. Закончите "
+                "работы (cascade-maintenance finish; увод трафика, поставленный командой exit-path works, "
+                "снимает exit-path works off) или дождитесь конца их срока. Перезагрузить несмотря на это: "
+                "cascade-reboot --yes --force"
+            )
+    else:
+        status_line("OK", "плановые работы не идут")
     if LIST_SEAL_PENDING.exists():
         if not save_pending_list_changes(production):
             status_line("FAIL", "изменения списков не сохранены в зашифрованном пакете")
@@ -7323,10 +11335,16 @@ def run_cascade_reboot(
                 f"{group} не перезагружен: подготовка не пройдена ({'; '.join(problems)}). "
                 "Остальные серверы не перезагружались."
             )
+        # EXIT, через который идёт трафик: трафик уводится на второй EXIT заранее.
+        drained = drain and drain_exit_before_reboot(reboot_exit_path(hosts_document, group))
         if not schedule_host_reboot(repo, hosts_path, vault_password, group):
+            if drained:
+                restore_path_after_reboot()
             fail(
                 f"Не удалось запланировать перезагрузку {group}. Остальные серверы не перезагружались."
             )
+        # Сервер не вернулся или каскад не прошёл проверку: отметка работ остаётся
+        # до конца своего срока, и трафик на этот сервер пока не возвращается.
         if not wait_for_host_reboot(repo, hosts_path, vault_password, group, boot_before):
             fail(
                 f"{group} не вернулся после перезагрузки за отведённое время. Остальные "
@@ -7334,6 +11352,8 @@ def run_cascade_reboot(
             )
         print(f"{group}: проверяю каскад после перезагрузки...")
         if wait_for_cascade():
+            if drained:
+                restore_path_after_reboot()
             continue
         if not force:
             fail(
@@ -7459,6 +11479,10 @@ def decide_auto_reboot(
     if AUTO_BLOCK_FILE.exists():
         reason = AUTO_BLOCK_FILE.read_text(encoding="utf-8").strip().splitlines()
         return AutoRebootDecision("blocked", reason[0] if reason else "причина не записана")
+    # Плановые работы на любом сервере каскада: перезагрузка ждёт их конца.
+    busy = works_in_progress()
+    if busy:
+        return AutoRebootDecision("deferred", f"идут плановые работы: {busy}")
 
     reports: dict[str, GuardReport] = {}
     for attempt in range(1, GUARD_WAIT_ATTEMPTS + 1):
@@ -7580,6 +11604,11 @@ def execute_auto_reboot(
     """Перезагрузить серверы по одному; остановиться на первой неудаче."""
     write_auto_state(AUTO_LAST_FILE, str(int(time.time())))
     done: list[str] = []
+    drain = reboot_drain_enabled(hosts_path.parent)
+    try:
+        hosts_document = load_yaml(hosts_path)
+    except (OSError, yaml.YAMLError, SystemExit):
+        hosts_document = {}
     for group in groups:
         name = SERVER_NAMES.get(group, group)
         problems = guard_blockers(
@@ -7605,15 +11634,23 @@ def execute_auto_reboot(
         if boot_before is None:
             block_auto_reboot(f"{name} перестал отвечать перед перезагрузкой")
             return
+        # EXIT, через который идёт трафик: трафик уводится на второй EXIT заранее.
+        drained = drain and drain_exit_before_reboot(reboot_exit_path(hosts_document, group))
         if not schedule_host_reboot(repo, hosts_path, vault_password, group):
+            if drained:
+                restore_path_after_reboot()
             block_auto_reboot(f"не удалось запланировать перезагрузку {name}")
             return
+        # При неудаче отметка работ остаётся до конца своего срока: трафик на
+        # сервер, который не вернулся или не прошёл проверку, пока не возвращается.
         if not wait_for_host_reboot(repo, hosts_path, vault_password, group, boot_before):
             block_auto_reboot(f"{name} не вернулся после перезагрузки")
             return
         if not wait_for_cascade():
             block_auto_reboot(f"после перезагрузки {name} каскад не прошёл проверку: cascade-check")
             return
+        if drained:
+            restore_path_after_reboot()
         done.append(name)
     write_auto_state(AUTO_STATUS_FILE, f"{utc_now_text()}: выполнена ({', '.join(done)}), каскад исправен")
     telegram_notify(
@@ -7621,8 +11658,16 @@ def execute_auto_reboot(
     )
 
 
-def run_cascade_weekly(repo: Path, production: Path, vault_password: Path) -> None:
-    """Еженедельное окно ENTRY: сводка в Telegram и перезагрузка, если она нужна."""
+def run_cascade_weekly(
+    repo: Path, production: Path, vault_password: Path, *,
+    deploy_busy: bool | str | Callable[[], str] = False,
+) -> None:
+    """Еженедельное окно ENTRY: сводка в Telegram и перезагрузка, если она нужна.
+
+    deploy_busy - блокировка deploy занята: True, что идёт («резервная копия
+    контроллера») или функция, которая перед перезагрузкой пробует занять
+    блокировку снова и возвращает, что идёт ("" - блокировка теперь наша).
+    """
     hosts_path = production / "hosts.yml"
     vault_path = production / "group_vars" / "all" / "vault.yml"
     if not hosts_path.is_file() or not vault_path.is_file() or not vault_password.is_file():
@@ -7634,6 +11679,15 @@ def run_cascade_weekly(repo: Path, production: Path, vault_password: Path) -> No
         decision = decide_auto_reboot(repo, hosts_path, vault_password, plan, settings, rows)
     except SystemExit as error:
         decision = AutoRebootDecision("deferred", f"проверка серверов прервана: {error}")
+    if decision.action == "reboot" and deploy_busy:
+        # Идёт kalimera-deploy (возможно, уже без терминала): перезагрузка посреди
+        # него оставила бы серверы настроенными наполовину. Короткий запуск
+        # (резервная копия контроллера) мог уже закончиться: блокировка
+        # проверяется снова.
+        busy = deploy_busy() if callable(deploy_busy) else deploy_busy
+        if busy:
+            activity = busy if isinstance(busy, str) else "kalimera-deploy"
+            decision = AutoRebootDecision("deferred", f"идёт {activity}", decision.groups)
     print(f"Перезагрузка: {decision.line()}")
     if decision.action != "blocked":
         write_auto_state(AUTO_STATUS_FILE, f"{utc_now_text()}: {decision.line()}")
@@ -7797,7 +11851,7 @@ def controller_recovery_key(*, create: bool) -> bytes | None:
     secure_write(CONTROLLER_BACKUP_KEY, (controller_backup.format_recovery_key(key) + "\n").encode("ascii"))
     # Каталог лежит в tmpfs. Без сохранения пакета ключ пропал бы при перезагрузке
     # ENTRY, а копии, зашифрованные им, стало бы нечем открыть.
-    sealed = subprocess.run([str(SECRETCTL_PATH), "seal"], check=False, capture_output=True, text=True)
+    sealed = SESSION.run([str(SECRETCTL_PATH), "seal"], check=False, capture_output=True, text=True)
     if sealed.returncode != 0:
         CONTROLLER_BACKUP_KEY.unlink(missing_ok=True)
         fail(
@@ -8064,7 +12118,635 @@ def require_restored_access(hosts_document: dict) -> None:
         )
 
 
+# Функции каскада, которые включаются и выключаются на работающем каскаде: как
+# функция названа в списке перед deploy.
+FEATURE_TITLES = {
+    "standby-exit": "резервный EXIT",
+    "third-exit": "третий EXIT",
+    "fallback-transport": "запасной транспорт туннеля",
+    "loss-switch": "уход с теряющего пути",
+    "fastest-path": "выбор самого быстрого пути",
+    "cold-standby": "холодный резерв",
+    "reverse-probe": "обратная проверка",
+    "size-masking": "маскировка размеров пакетов",
+    "dns-signature": "первый пакет I1 в форме ответа DNS",
+    "dns-via-exit": "зарубежный DNS через резолвер EXIT",
+    "exit-warp": "выход через WARP",
+    "warp-zero-trust": "Zero Trust для WARP",
+    "ru-proxy": "RU-прокси",
+    "soax-auto": "автонастройка SOAX",
+    "proxy-refusal-fallback": "обход отказов SOAX",
+    "telegram": "Telegram-уведомления",
+    "front-site": "сайт в корне FRONT",
+}
+# Функции, которые работают только с резервным EXIT.
+FEATURES_NEEDING_STANDBY_EXIT = (
+    "third-exit", "fallback-transport", "loss-switch", "fastest-path", "cold-standby", "reverse-probe",
+)
+
+
+class FeatureSwitch(NamedTuple):
+    """Команда --enable-... или --disable-..., которая меняет одну функцию каскада.
+
+    apply получает inventory и пароль Vault, задаёт вопросы функции и записывает
+    её в inventory; True - inventory изменён.
+    """
+
+    flag: str
+    apply: Callable[[Path, Path], bool]
+
+    @property
+    def enable(self) -> bool:
+        return self.flag.startswith("--enable-")
+
+    @property
+    def feature(self) -> str:
+        return self.flag.split("-", 3)[3]
+
+    @property
+    def title(self) -> str:
+        return FEATURE_TITLES[self.feature]
+
+    @property
+    def attribute(self) -> str:
+        """Имя признака этой команды в разобранных аргументах запуска."""
+        return self.flag[2:].replace("-", "_")
+
+
+# Порядок общего запуска нескольких функций: в нём задаются вопросы и в нём же
+# изменения попадают в inventory. Сначала выключается то, что работает только с
+# резервным EXIT, затем он сам; после его включения включается то, чему он
+# нужен. Маскировка размеров и вид I1 идут после резервного EXIT: они меняют
+# профиль и его туннеля.
+FEATURE_SWITCHES: tuple[FeatureSwitch, ...] = (
+    FeatureSwitch("--disable-reverse-probe", lambda production, _vault: set_reverse_probe(production, False)),
+    FeatureSwitch("--disable-cold-standby", lambda production, _vault: set_cold_standby(production, False)),
+    FeatureSwitch("--disable-loss-switch", lambda production, _vault: set_loss_switch(production, False)),
+    FeatureSwitch("--disable-fastest-path", lambda production, _vault: set_fastest_path(production, False)),
+    FeatureSwitch(
+        "--disable-fallback-transport",
+        lambda production, vault: disable_fallback_transport(production, vault),
+    ),
+    # Третий EXIT отключается раньше резервного и подключается после него.
+    FeatureSwitch("--disable-third-exit", lambda production, vault: disable_third_exit(production, vault)),
+    FeatureSwitch("--disable-standby-exit", lambda production, vault: disable_standby_exit(production, vault)),
+    FeatureSwitch("--enable-standby-exit", lambda production, vault: enable_standby_exit(production, vault)),
+    FeatureSwitch("--enable-third-exit", lambda production, vault: enable_third_exit(production, vault)),
+    FeatureSwitch(
+        "--enable-fallback-transport",
+        lambda production, vault: enable_fallback_transport(production, vault),
+    ),
+    FeatureSwitch("--enable-loss-switch", lambda production, _vault: set_loss_switch(production, True)),
+    FeatureSwitch("--enable-fastest-path", lambda production, _vault: set_fastest_path(production, True)),
+    FeatureSwitch("--enable-cold-standby", lambda production, _vault: set_cold_standby(production, True)),
+    FeatureSwitch("--enable-reverse-probe", lambda production, _vault: set_reverse_probe(production, True)),
+    FeatureSwitch("--enable-size-masking", lambda production, _vault: set_size_masking(production, True)),
+    FeatureSwitch("--disable-size-masking", lambda production, _vault: set_size_masking(production, False)),
+    FeatureSwitch("--enable-dns-signature", lambda production, _vault: set_dns_signature(production, True)),
+    FeatureSwitch("--disable-dns-signature", lambda production, _vault: set_dns_signature(production, False)),
+    FeatureSwitch("--enable-dns-via-exit", lambda production, _vault: set_dns_via_exit(production, True)),
+    FeatureSwitch("--disable-dns-via-exit", lambda production, _vault: set_dns_via_exit(production, False)),
+    FeatureSwitch("--enable-exit-warp", lambda production, _vault: enable_exit_warp(production)),
+    FeatureSwitch("--disable-exit-warp", lambda production, _vault: set_exit_warp(production, False)),
+    # После выхода через WARP: Zero Trust проверяет, что он включён, и видит
+    # выход, включённый этим же запуском.
+    FeatureSwitch(
+        "--enable-warp-zero-trust", lambda production, vault: enable_warp_zero_trust(production, vault),
+    ),
+    FeatureSwitch(
+        "--disable-warp-zero-trust", lambda production, vault: disable_warp_zero_trust(production, vault),
+    ),
+    # Telegram - до RU-прокси и SOAX: включение автонастройки SOAX спрашивает,
+    # сообщать ли этому каскаду о балансе, только если сообщения уже включены.
+    # При обратном порядке вопрос в общем запуске пропускался.
+    FeatureSwitch("--enable-telegram", lambda production, vault: enable_telegram_monitor(production, vault)),
+    FeatureSwitch("--disable-telegram", lambda production, vault: disable_telegram_monitor(production, vault)),
+    FeatureSwitch("--enable-ru-proxy", lambda production, vault: enable_ru_proxy(production, vault)),
+    # После RU-прокси: автонастройка SOAX проверяет, что он включён, и видит
+    # прокси, включённый в этом же запуске.
+    FeatureSwitch("--enable-soax-auto", lambda production, vault: enable_soax_auto(production, vault)),
+    FeatureSwitch("--disable-soax-auto", lambda production, _vault: disable_soax_auto(production)),
+    FeatureSwitch(
+        "--enable-proxy-refusal-fallback",
+        lambda production, _vault: set_proxy_refusal_fallback(production, True),
+    ),
+    FeatureSwitch(
+        "--disable-proxy-refusal-fallback",
+        lambda production, _vault: set_proxy_refusal_fallback(production, False),
+    ),
+    FeatureSwitch("--disable-ru-proxy", lambda production, _vault: disable_ru_proxy(production)),
+    FeatureSwitch("--enable-front-site", lambda production, _vault: enable_front_site(production)),
+    FeatureSwitch("--disable-front-site", lambda production, _vault: disable_front_site(production)),
+)
+
+
+def feature_switch_conflict(flags: list[str]) -> str:
+    """Почему названные команды нельзя выполнить одним запуском; пустая строка - можно.
+
+    Проверяется до первого вопроса: команды, которые противоречат друг другу,
+    не должны дойти до ввода адресов и паролей.
+    """
+    chosen = set(flags)
+    for feature in FEATURE_TITLES:
+        if {f"--enable-{feature}", f"--disable-{feature}"} <= chosen:
+            return f"--enable-{feature} и --disable-{feature} нельзя указывать вместе"
+    for feature in ("soax-auto", "proxy-refusal-fallback"):
+        if {f"--enable-{feature}", "--disable-ru-proxy"} <= chosen:
+            return (
+                f"--disable-ru-proxy и --enable-{feature} нельзя указывать вместе: "
+                f"{FEATURE_TITLES[feature]} работает только с RU-прокси. Уберите одну из команд"
+            )
+    if {"--enable-warp-zero-trust", "--disable-exit-warp"} <= chosen:
+        return (
+            "--disable-exit-warp и --enable-warp-zero-trust нельзя указывать вместе: Zero Trust - "
+            "учётная запись WireGuard выхода через WARP. Уберите одну из команд"
+        )
+    if "--disable-standby-exit" in chosen:
+        for feature in FEATURES_NEEDING_STANDBY_EXIT:
+            if f"--enable-{feature}" in chosen:
+                return (
+                    f"--disable-standby-exit и --enable-{feature} нельзя указывать вместе: "
+                    f"{FEATURE_TITLES[feature]} работает только с резервным EXIT. Уберите одну "
+                    "из команд"
+                )
+    return ""
+
+
+def feature_switch_summary(changed: list[FeatureSwitch], unchanged: list[FeatureSwitch]) -> str:
+    """Что изменит deploy общего запуска: названия функций, а не имена команд."""
+    parts: list[str] = []
+    for label, enable in (("будет включено", True), ("будет выключено", False)):
+        titles = [switch.title for switch in changed if switch.enable == enable]
+        if titles:
+            parts.append(f"{label}: {', '.join(titles)}")
+    if not parts:
+        return (
+            "Изменений нет: названные функции уже в нужном состоянии. Deploy применит "
+            "текущую конфигурацию заново."
+        )
+    text = "; ".join(parts)
+    text = text[0].upper() + text[1:] + "."
+    if unchanged:
+        text += " Уже в нужном состоянии: " + ", ".join(switch.title for switch in unchanged) + "."
+    return text + " Все изменения применит один deploy."
+
+
+class StagedWriteError(Exception):
+    """Запись inventory прервана, и часть уже заменённых файлов вернуть не удалось."""
+
+    def __init__(self, unrestored: list[Path]) -> None:
+        super().__init__(", ".join(str(path) for path in unrestored))
+        self.unrestored = unrestored
+
+
+def write_staged_inventory(staged: Path, production: Path) -> list[Path]:
+    """Перенести изменённые файлы копии inventory в production inventory.
+
+    Каждый файл заменяется одним переименованием. Если запись прервана, уже
+    заменённые файлы возвращаются к прежнему содержимому: inventory не остаётся
+    изменённым наполовину. Возвращать пробуют каждый файл, даже если какой-то не
+    вернулся; такие файлы перечисляет StagedWriteError. Возвращает заменённые файлы.
+    """
+    previous: dict[Path, tuple[bytes | None, int]] = {}
+    try:
+        for source in sorted(staged.rglob("*")):
+            if source.is_symlink() or not source.is_file():
+                continue
+            target = production / source.relative_to(staged)
+            content = source.read_bytes()
+            before = target.read_bytes() if target.is_file() else None
+            if before == content:
+                continue
+            previous[target] = (
+                before,
+                stat.S_IMODE(target.stat().st_mode) if before is not None else 0o600,
+            )
+            target.parent.mkdir(parents=True, exist_ok=True)
+            restore_file(target, content)
+            target.chmod(stat.S_IMODE(source.stat().st_mode))
+    except BaseException as error:
+        unrestored: list[Path] = []
+        for target, (content, mode) in previous.items():
+            try:
+                restore_file(target, content)
+                if content is not None:
+                    target.chmod(mode)
+            except OSError:
+                unrestored.append(target)
+        if unrestored:
+            raise StagedWriteError(unrestored) from error
+        raise
+    return list(previous)
+
+
+def apply_feature_switches(
+    production: Path, vault_password: Path, state_root: Path, flags: list[str]
+) -> list[FeatureSwitch]:
+    """Включить и выключить несколько функций каскада одним запуском.
+
+    Каждую функцию ведёт та же программа, что и её отдельную команду, со всеми
+    её проверками и вопросами. Но работает она с копией inventory: настоящий
+    inventory заменяется один раз, когда получен ответ на последний вопрос.
+    Отказ на любом подтверждении, ошибка в ответе и Ctrl+C оставляют его таким,
+    каким он был перед первым вопросом. Функция, от которой зависят другие, идёт
+    раньше них, поэтому проверка «нужен резервный EXIT» видит сервер, названный
+    в этом же запуске. Ключ на новый резервный EXIT ставится после вопросов и до
+    записи. Возвращает команды в порядке применения; deploy запускает вызывающий,
+    один раз.
+    """
+    global STAGED_RUN
+    switches = [switch for switch in FEATURE_SWITCHES if switch.flag in flags]
+    ui = kalimera_ui()
+    print(
+        f"Функций в этом запуске: {len(switches)}. Сначала задаются вопросы по каждой из "
+        "них, затем изменения записываются в inventory и выполняется один deploy. Пока "
+        "не получен ответ на последний вопрос, inventory и серверы остаются прежними."
+    )
+    state_root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    # Копия, оставшаяся от запуска, который оборвало выключение сервера.
+    for stale in state_root.glob("feature-switches-*"):
+        with contextlib.suppress(OSError):
+            if time.time() - stale.stat().st_mtime > 86400:
+                shutil.rmtree(stale, ignore_errors=True)
+    workspace = Path(tempfile.mkdtemp(prefix="feature-switches-", dir=state_root))
+    staged = workspace / "production"
+    run = StagedRun()
+    changed: list[FeatureSwitch] = []
+    unchanged: list[FeatureSwitch] = []
+    stopped_note = (
+        "Запуск остановлен до записи: ни одна из названных функций не включена и не "
+        "выключена, их изменения в inventory не записаны, серверы не менялись."
+    )
+    # Обрыв SSH и остановка процесса идут тем же путём, что Ctrl+C: копия удаляется.
+    handlers: dict[int, object] = {}
+    for interrupting in (signal.SIGHUP, signal.SIGTERM):
+        with contextlib.suppress(OSError, ValueError):
+            handlers[interrupting] = signal.signal(interrupting, _raise_keyboard_interrupt)
+    try:
+        shutil.copytree(production, staged, symlinks=True)
+        STAGED_RUN = run
+        try:
+            for number, switch in enumerate(switches, start=1):
+                action = "включение" if switch.enable else "выключение"
+                heading = f"{number} из {len(switches)} · {action}: {switch.title}"
+                print()
+                print(f"  {ui.paint('▶', 'title')} {ui.paint(heading, 'strong')}")
+                (changed if switch.apply(staged, vault_password) else unchanged).append(switch)
+            if run.standby is not None:
+                stopped_note = (
+                    "Запуск остановлен до записи: ни одна из названных функций не включена "
+                    "и не выключена, их изменения в inventory не записаны. На новый "
+                    f"резервный EXIT ({run.standby.ipv4}) мог быть поставлен управляющий "
+                    "SSH-ключ; больше на этом сервере ничего не изменено."
+                )
+                print()
+                finish_staged_standby_exit(staged, vault_password, run.standby)
+            if run.third is not None:
+                stopped_note = (
+                    "Запуск остановлен до записи: ни одна из названных функций не включена "
+                    "и не выключена, их изменения в inventory не записаны. На новый "
+                    f"третий EXIT ({run.third.ipv4}) мог быть поставлен управляющий "
+                    "SSH-ключ; больше на этом сервере ничего не изменено."
+                )
+                print()
+                finish_staged_third_exit(staged, vault_password, run.third)
+        except SystemExit as stopped:
+            if isinstance(stopped.code, str):
+                raise SystemExit(f"{stopped.code}\n{run.stop_note(stopped_note)}") from None
+            print(run.stop_note(stopped_note))
+            raise
+        except BaseException:
+            # При обрыве SSH терминала уже нет: печать не должна заслонить причину.
+            with contextlib.suppress(OSError, ValueError):
+                print("\n" + run.stop_note(stopped_note))
+            raise
+        finally:
+            STAGED_RUN = None
+        try:
+            write_staged_inventory(staged, production)
+        except StagedWriteError as error:
+            with contextlib.suppress(OSError, ValueError):
+                print(
+                    "\nЗапись в inventory прервана, и эти файлы вернуть к прежнему содержимому "
+                    "не удалось: " + ", ".join(str(path) for path in error.unrestored) + ". "
+                    "Inventory изменён наполовину. Не запускайте kalimera-deploy --resume, пока "
+                    "эти файлы не исправлены: deploy применил бы несогласованные настройки. "
+                    "Чаще всего причина - закончилось место на диске ENTRY (df -h)."
+                    + (" " + run.stop_note("")).rstrip()
+                )
+            raise
+        except BaseException:
+            with contextlib.suppress(OSError, ValueError):
+                print(
+                    "\nЗапись в inventory прервана: уже заменённые файлы возвращены к "
+                    "прежнему содержимому, функции не включены и не выключены."
+                    + (" " + run.stop_note("")).rstrip()
+                )
+            raise
+    finally:
+        shutil.rmtree(workspace, ignore_errors=True)
+        for interrupting, handler in handlers.items():
+            with contextlib.suppress(OSError, ValueError, TypeError):
+                signal.signal(interrupting, handler)
+    for action_after_write, arguments in run.actions:
+        action_after_write(*arguments)
+    for note in run.notes:
+        print(note)
+    print(feature_switch_summary(changed, unchanged))
+    return switches
+
+
+def single_switch_arguments(switch: FeatureSwitch) -> argparse.Namespace:
+    """Аргументы запуска, в котором названа одна эта команда: для итога после deploy."""
+    values = {known.attribute: False for known in FEATURE_SWITCHES}
+    values["replace_exit"] = False
+    values[switch.attribute] = True
+    return argparse.Namespace(**values)
+
+
+def report_feature_completion(runs: list[argparse.Namespace]) -> bool:
+    """Сообщить после deploy итог каждой команды, которая меняла функции каскада.
+
+    runs - аргументы запуска. В общем запуске нескольких функций это по одному
+    набору на команду, в порядке применения: итог получает каждая. False - таких
+    команд в запуске не было.
+    """
+    reported = False
+    for args in runs:
+        if args.enable_standby_exit:
+            # Пароли показываются один раз при установке и здесь не появляются:
+            # без этой строки владелец искал бы отдельный пароль нового сервера.
+            print(
+                "Резервный EXIT подключён, каскад проверен. Учётные записи на нём те же, "
+                "что на основном EXIT: вход kalimera по тому же SSH-ключу, пароль sudo тот "
+                "же, отдельный пароль не создаётся. Состояние путей: exit-path status; "
+                "учебное переключение: exit-path drill."
+            )
+        elif args.disable_standby_exit:
+            print(
+                "Резервный EXIT отключён, каскад проверен. Зарубежный трафик идёт только "
+                "через основной EXIT. Отключённый сервер удалите у хостера или "
+                "переустановите на нём систему."
+            )
+        elif getattr(args, "enable_third_exit", False):
+            print(
+                "Третий EXIT подключён, каскад проверен. Учётные записи на нём те же, что на "
+                "основном EXIT. Переключатель путей знает три пути: exit-path status; "
+                "учебное переключение на третий: exit-path drill third."
+            )
+        elif getattr(args, "disable_third_exit", False):
+            print(
+                "Третий EXIT отключён, каскад проверен. Зарубежный трафик идёт через основной "
+                "и резервный EXIT. Отключённый сервер удалите у хостера."
+            )
+        elif args.replace_exit:
+            print(
+                "Основной EXIT заменён, каскад проверен. Туннель до нового сервера работает "
+                "с новыми ключами; клиентские конфиги не изменились. Если трафик шёл через "
+                "резервный EXIT, он вернётся на основной сам через 15 минут; если путь был "
+                "закреплён командой exit-path use, верните автоматику: exit-path auto. "
+                "Прежний сервер удалите у хостера: на нём остались прежние ключи туннеля, его "
+                "доля ключа хранилища и копия состояния контроллера."
+            )
+        elif args.enable_fallback_transport:
+            print(
+                "Запасной транспорт туннеля установлен, каскад проверен. Сейчас туннель "
+                "идёт прямым транспортом: запасной не слушает и закрыт, пока прямой "
+                "работает. Состояние на ENTRY: exit-path status; на EXIT: transport-guard "
+                "status. Описание и проверка: docs/fallback-transport.md."
+            )
+        elif args.disable_fallback_transport:
+            print(
+                "Запасной транспорт туннеля выключен, каскад проверен. На EXIT остался "
+                "один прямой транспорт."
+            )
+        elif args.enable_front_site:
+            print(
+                "Сайт в корне FRONT включён, каскад проверен. Откройте в браузере "
+                "origin-домен FRONT и домен CDN: оба должны показать главную страницу. "
+                "Если CDN ещё отвечает 404, он отдаёт прежний ответ из своего кэша: "
+                "очистите кэш ресурса в панели CDN. Проверка: cascade-check. Описание: "
+                "docs/front-relay.md."
+            )
+        elif args.disable_front_site:
+            print(
+                "Сайт в корне FRONT выключен, каскад проверен. На всё, кроме пути VLESS, "
+                "FRONT снова отвечает 404."
+            )
+        elif args.enable_size_masking:
+            print(
+                "Маскировка размеров пакетов включена, каскад проверен. Клиентские конфиги "
+                "mobile/AWG3+ теперь другие, прежние не подключатся. Создайте каждого такого "
+                "клиента заново: vpn-user delete ИМЯ --yes, затем vpn-user ИМЯ mobile, и "
+                "замените конфиг на устройстве. Клиенты обычного AmneziaWG, KeeneticOS и "
+                "VLESS работают как раньше. Потери на канале: exit-path status. Описание: "
+                "docs/awg3.md."
+            )
+        elif args.disable_size_masking:
+            print(
+                "Маскировка размеров пакетов выключена, каскад проверен. Клиентов mobile/AWG3+ "
+                "создайте заново (vpn-user delete ИМЯ --yes, затем vpn-user ИМЯ mobile): "
+                "прежние конфиги не подключатся."
+            )
+        elif args.enable_dns_signature:
+            print(
+                "I1 заменён пакетом в форме ответа DNS на канале до EXIT и в клиентских "
+                "профилях, каскад проверен. Выданные клиентские конфиги работают как "
+                "раньше, но шлют прежний первый пакет. Чтобы устройство перешло на "
+                "новый, выдайте его конфиг заново (vpn-user export ИМЯ) и замените на "
+                "устройстве; ключи и адрес прежние. На KeeneticOS достаточно заменить "
+                "параметр I1 подключения. Состояние путей: exit-path status. Описание: "
+                "docs/awg3.md."
+            )
+        elif args.disable_dns_signature:
+            print(
+                "QUIC-подобный I1 возвращён на канал до EXIT и в клиентские профили, "
+                "каскад проверен. Выданные клиентские конфиги работают как раньше; "
+                "конфиг, выданный заново (vpn-user export ИМЯ), несёт QUIC-подобный I1."
+            )
+        elif args.enable_exit_warp:
+            print(
+                "Выход через WARP установлен, каскад проверен. Трафик переходит на WARP не "
+                "сразу: сторож на каждом EXIT сначала убеждается, что туннель до Cloudflare "
+                "исправен. Если регистрация в Cloudflare не удалась, сервер остаётся на "
+                "прямом выходе, а следующий kalimera-deploy --resume повторит её. "
+                "Состояние на каждом EXIT: exit-warp status; по всему каскаду: "
+                "cascade-check. Описание: docs/exit-warp.md."
+            )
+        elif args.enable_warp_zero_trust:
+            print(
+                "Zero Trust для WARP установлен, каскад проверен. WireGuard на каждом EXIT "
+                "переходит на устройство организации, когда регистрация удалась; если нет, "
+                "он работает на обычной регистрации WARP, а следующий kalimera-deploy --resume "
+                "повторит её. Запасной протокол - MASQUE. Состояние на каждом EXIT: "
+                "exit-warp status; выбрать учётную запись на сервере: exit-warp account. "
+                "Описание: docs/exit-warp.md."
+            )
+        elif args.disable_warp_zero_trust:
+            print(
+                "Zero Trust для WARP выключен, каскад проверен. WireGuard на каждом EXIT "
+                "работает на обычной регистрации WARP. Регистрация Zero Trust на серверах "
+                "сохранена; устройства в организации удалите в Team & Resources > Devices."
+            )
+        elif args.enable_soax_auto:
+            print(
+                "Автонастройка SOAX установлена, каскад проверен. sing-box подключается к "
+                "постоянной сессии SOAX, если deploy подтвердил вход в неё (иначе остаётся "
+                "на прежнем входе RU-прокси, причина - в выводе deploy); при отказе прохода "
+                "программа сама просит новый адрес и расширяет правила по шагам. Состояние: "
+                "soax-auto status; места пакета: soax-auto locations. Описание: docs/soax-auto.md."
+            )
+        elif args.disable_soax_auto:
+            print(
+                "Автонастройка SOAX выключена, каскад проверен. sing-box снова подключается "
+                "к SOAX с именем пользователя RU-прокси из Vault; сессия у SOAX сохранена."
+            )
+        elif args.disable_exit_warp:
+            print(
+                "Выход через WARP выключен, каскад проверен. Зарубежный трафик снова "
+                "выходит с собственного адреса каждого EXIT. Регистрация WARP на серверах "
+                "сохранена: повторное включение не регистрирует устройства заново."
+            )
+        elif (
+            args.enable_ru_proxy
+            or args.disable_ru_proxy
+            or args.enable_telegram
+            or args.disable_telegram
+            or args.enable_dns_via_exit
+            or args.disable_dns_via_exit
+            or args.enable_loss_switch
+            or args.disable_loss_switch
+            or args.enable_fastest_path
+            or args.disable_fastest_path
+            or args.enable_cold_standby
+            or args.disable_cold_standby
+            or args.enable_reverse_probe
+            or args.disable_reverse_probe
+            or args.enable_proxy_refusal_fallback
+            or args.disable_proxy_refusal_fallback
+        ):
+            # Итог называет то, что изменилось: общее "повторно применена" не говорило,
+            # включилась ли функция.
+            if args.enable_loss_switch:
+                print(
+                    "Уход с теряющего пути включён, каскад проверен. Трафик уйдёт на другой "
+                    "EXIT, когда действующий путь устойчиво теряет пакеты, а второй чист; "
+                    "внешний адрес клиентов при этом сменится. Состояние: exit-path status."
+                )
+            if args.disable_loss_switch:
+                print(
+                    "Уход с теряющего пути выключен, каскад проверен. Путь до EXIT меняется, "
+                    "только когда перестал отвечать."
+                )
+            if args.enable_fastest_path:
+                print(
+                    "Выбор самого быстрого пути включён, каскад проверен. Трафик идёт по пути, "
+                    "который отвечает быстрее и без потерь; при признаках деградации рядом "
+                    "заранее измеряется следующий, и трафик переходит на него, если тот лучше. "
+                    "Каждый переход обрывает соединения клиентов. Состояние: exit-path status; "
+                    "вернуть постоянный путь: exit-path prefer primary."
+                )
+            if args.disable_fastest_path:
+                print(
+                    "Выбор самого быстрого пути выключен, каскад проверен. Трафик идёт по "
+                    "обычному пути и возвращается на него после отказа."
+                )
+            if args.enable_cold_standby:
+                print(
+                    "Холодный резерв включён, каскад проверен. Туннель до EXIT, который не "
+                    "несёт трафик, закрыт: о сервере сообщает сердцебиение, туннель "
+                    "проверяется раз в несколько часов в случайное время. Состояние: "
+                    "exit-path status; проверить туннель сейчас: exit-path check."
+                )
+            if args.disable_cold_standby:
+                print(
+                    "Холодный резерв выключен, каскад проверен. Туннели до обоих EXIT снова "
+                    "работают постоянно."
+                )
+            if args.enable_reverse_probe:
+                print(
+                    "Обратная проверка включена, каскад проверен. EXIT, который перестал "
+                    "слышать ENTRY, отправляет ему короткие запросы; дошли ли они и вернулись "
+                    "ли ответы, показывает exit-path status на ENTRY, а что отправлено - "
+                    "reverse-probe status на EXIT. Маршруты от этого не меняются. Описание: "
+                    "docs/reverse-probe.md."
+                )
+            if args.disable_reverse_probe:
+                print(
+                    "Обратная проверка выключена, каскад проверен. Программа на каждом EXIT и "
+                    "правила на ENTRY сняты; записи о прошлых отказах сохранены."
+                )
+            if args.enable_dns_via_exit:
+                print(
+                    "Зарубежные имена разрешает резолвер EXIT внутри туннеля, каскад проверен. "
+                    "С ENTRY наружу запросы DNS о зарубежных узлах не уходят; российские "
+                    "имена по-прежнему разрешает российский резолвер. Состояние: dns-status."
+                )
+            if args.disable_dns_via_exit:
+                print(
+                    "Зарубежные имена снова разрешают серверы DoT, запросы идут с ENTRY; "
+                    "каскад проверен. Состояние: dns-status."
+                )
+            if args.enable_ru_proxy:
+                print(
+                    "RU-прокси включён, каскад проверен. Состояние: ru-proxy status; "
+                    "адреса для прокси: proxy-domain add ДОМЕН, proxy-address add АДРЕС."
+                )
+            if args.disable_ru_proxy:
+                print(
+                    "RU-прокси выключен, каскад проверен. Российский трафик выходит "
+                    "напрямую с ENTRY; списки proxy-domain и proxy-address сохранены."
+                )
+            if args.enable_proxy_refusal_fallback:
+                print(
+                    "Обход отказов SOAX включён, каскад проверен. Сайт, которому SOAX по своим "
+                    "правилам отказывает, идёт напрямую с ENTRY. Список и состояние: ru-proxy "
+                    "refused. Описание: docs/proxy-refusals.md."
+                )
+            if args.disable_proxy_refusal_fallback:
+                print(
+                    "Обход отказов SOAX выключен, каскад проверен. Сайты, которым SOAX отказывает, "
+                    "снова идут в прокси; сохранённый список на ENTRY остаётся."
+                )
+            if args.enable_telegram:
+                print(
+                    "Telegram-уведомления включены, каскад проверен. Проверка доставки "
+                    "на каждом сервере: telegram-test."
+                )
+            if args.disable_telegram:
+                print("Telegram-уведомления выключены, каскад проверен.")
+        else:
+            continue
+        reported = True
+    return reported
+
+
 def main() -> None:
+    """Точка входа. Итог запуска записывается в файл состояния deploy (--attach)."""
+    global ADDRESS_CHECK_ENABLED
+    SESSION.reset()
+    try:
+        run_installer()
+    except SystemExit as stopped:
+        SESSION.set_outcome_from_exit(stopped)
+        raise
+    except KeyboardInterrupt:
+        SESSION.set_outcome(130, "interrupted", "Deploy прерван: Ctrl+C или сигнал остановки.")
+        raise
+    except BaseException as error:
+        SESSION.set_outcome(1, "failed", f"Внутренняя ошибка установщика: {type(error).__name__}")
+        raise
+    else:
+        SESSION.set_outcome(0, "finished")
+    finally:
+        # Проверка адреса объёмом действует только внутри запуска, который её включил.
+        ADDRESS_CHECK_ENABLED = False
+        # Обрыв SSH и после main() (обработчики atexit: аварийная очистка, итог в
+        # файле состояния) отсоединяет, а не убивает процесс.
+        SESSION.leave_protected(until_exit=True)
+
+
+def run_installer() -> None:
     configure_line_editing()
     parser = argparse.ArgumentParser()
     parser.add_argument("--repo-root", required=True, type=Path)
@@ -8073,6 +12755,57 @@ def main() -> None:
     )
     parser.add_argument(
         "--summary", action="store_true", help="показать безопасную итоговую конфигурацию"
+    )
+    parser.add_argument(
+        "--attach",
+        action="store_true",
+        help=(
+            "показать идущий deploy и следить за ним до конца (Ctrl+C - перестать "
+            "следить, deploy продолжится), а если он уже закончился - его итог"
+        ),
+    )
+    parser.add_argument(
+        "--journal",
+        action="store_true",
+        help=(
+            "показать журнал операций контроллера: запуски deploy, их итог и ревизию "
+            "конфигурации каскада; ничего не меняет"
+        ),
+    )
+    parser.add_argument(
+        "--no-address-check",
+        action="store_true",
+        help=(
+            "не проверять объёмом по SSH адрес EXIT: новый сервер при --enable-standby-exit и "
+            "--replace-exit и публичный путь перед deploy"
+        ),
+    )
+    parser.add_argument(
+        "--via-tunnel",
+        action="store_true",
+        help=(
+            "при --resume управлять EXIT через туннель, если его публичный адрес по SSH не "
+            "отвечает, а туннель работает (бан адреса, заморозка TCP к сети хостера); "
+            "конфигурация самого туннеля при этом не меняется"
+        ),
+    )
+    parser.add_argument(
+        "--skip-unreachable",
+        action="store_true",
+        help=(
+            "при --resume не останавливаться, если по SSH не отвечает резервный EXIT "
+            "или FRONT: такой сервер пропускается, остаётся на прежней ревизии и "
+            "получает нынешнюю при следующем запуске"
+        ),
+    )
+    parser.add_argument(
+        "--raise-mtu",
+        action="store_true",
+        help=(
+            "при --resume поднять общий MTU каскада до измеренного, если путь между серверами "
+            "его позволяет; интерфейсы AmneziaWG при этом перезапускаются. Без ключа MTU сам "
+            "меняется только вниз"
+        ),
     )
     parser.add_argument(
         "--terminal-only",
@@ -8107,6 +12840,22 @@ def main() -> None:
         help=(
             "при --resume отключить резервный EXIT: каскад возвращается к одному "
             "зарубежному серверу; сам отключённый сервер не изменяется"
+        ),
+    )
+    parser.add_argument(
+        "--enable-third-exit",
+        action="store_true",
+        help=(
+            "при --resume подключить третий EXIT: ещё один резерв к каскаду с резервным EXIT; "
+            "интерактивно запросит данные подключения, клиентские конфиги не меняются"
+        ),
+    )
+    parser.add_argument(
+        "--disable-third-exit",
+        action="store_true",
+        help=(
+            "при --resume отключить третий EXIT: остаются основной и резервный; сам "
+            "отключённый сервер не изменяется"
         ),
     )
     parser.add_argument(
@@ -8185,6 +12934,37 @@ def main() -> None:
         ),
     )
     parser.add_argument(
+        "--enable-warp-zero-trust",
+        action="store_true",
+        help=(
+            "при --resume перевести WireGuard выхода через WARP на устройство вашей организации "
+            "Cloudflare Zero Trust (сервисный токен); запасной протокол - MASQUE на обычной "
+            "регистрации; покажет условия и спросит токен"
+        ),
+    )
+    parser.add_argument(
+        "--disable-warp-zero-trust",
+        action="store_true",
+        help="при --resume вернуть WireGuard на обычную регистрацию WARP и удалить токен из Vault",
+    )
+    parser.add_argument(
+        "--enable-soax-auto",
+        action="store_true",
+        help=(
+            "при --resume держать у SOAX постоянную сессию с выбранными регионом, городом "
+            "и оператором и при отказе отступать по шагам; нужен RU-прокси; спросит ключ "
+            "API SOAX и покажет места пакета"
+        ),
+    )
+    parser.add_argument(
+        "--disable-soax-auto",
+        action="store_true",
+        help=(
+            "при --resume выключить автонастройку SOAX: sing-box снова подключается с "
+            "именем пользователя RU-прокси из Vault, выбранные значения сохраняются"
+        ),
+    )
+    parser.add_argument(
         "--enable-loss-switch",
         action="store_true",
         help=(
@@ -8196,6 +12976,19 @@ def main() -> None:
         "--disable-loss-switch",
         action="store_true",
         help="при --resume менять путь до EXIT, только когда он перестал отвечать",
+    )
+    parser.add_argument(
+        "--enable-fastest-path",
+        action="store_true",
+        help=(
+            "при --resume вести трафик по самому быстрому и устойчивому пути до EXIT: при "
+            "признаках деградации рядом заранее измеряется следующий путь; нужен резервный EXIT"
+        ),
+    )
+    parser.add_argument(
+        "--disable-fastest-path",
+        action="store_true",
+        help="при --resume вести трафик по обычному пути до EXIT, как раньше",
     )
     parser.add_argument(
         "--enable-reverse-probe",
@@ -8213,6 +13006,23 @@ def main() -> None:
         help=(
             "при --resume выключить обратную проверку: программа на каждом EXIT и "
             "правила на ENTRY снимаются"
+        ),
+    )
+    parser.add_argument(
+        "--enable-proxy-refusal-fallback",
+        action="store_true",
+        help=(
+            "при --resume снова включить обход отказов SOAX после --disable-proxy-refusal-fallback: "
+            "сайт, которому SOAX по своим правилам отказывает, идёт напрямую с ENTRY. С RU-прокси "
+            "обход действует сам"
+        ),
+    )
+    parser.add_argument(
+        "--disable-proxy-refusal-fallback",
+        action="store_true",
+        help=(
+            "при --resume выключить обход отказов SOAX: сайты, которым SOAX отказывает, идут в "
+            "прокси, как остальные"
         ),
     )
     parser.add_argument(
@@ -8389,6 +13199,19 @@ def main() -> None:
         help="файл с ключом восстановления для --restore-entry; без него ключ запрашивается",
     )
     args = parser.parse_args()
+    if args.attach:
+        named = deploy_detach.argument_names(sys.argv[1:])
+        if named != ["--attach"]:
+            parser.error("--attach выполняется отдельно: kalimera-deploy --attach")
+        # Обычно ./deploy запускает --attach сам, без пакетов управляющего окружения.
+        raise SystemExit(deploy_detach.main(["--attach"]))
+    if args.journal:
+        if deploy_detach.argument_names(sys.argv[1:]) != ["--journal"]:
+            parser.error("--journal выполняется отдельно: kalimera-deploy --journal")
+        show_operation_journal(Path.home() / ".local" / "share" / "awg-iac" / "production")
+        return
+    if args.raise_mtu and not args.resume:
+        parser.error("--raise-mtu работает только вместе с --resume")
     update_flags = [
         name
         for name, value in (
@@ -8429,10 +13252,14 @@ def main() -> None:
             ("--disable-dns-via-exit", args.disable_dns_via_exit),
             ("--enable-loss-switch", args.enable_loss_switch),
             ("--disable-loss-switch", args.disable_loss_switch),
+            ("--enable-fastest-path", args.enable_fastest_path),
+            ("--disable-fastest-path", args.disable_fastest_path),
             ("--enable-cold-standby", args.enable_cold_standby),
             ("--disable-cold-standby", args.disable_cold_standby),
             ("--enable-reverse-probe", args.enable_reverse_probe),
             ("--disable-reverse-probe", args.disable_reverse_probe),
+            ("--enable-proxy-refusal-fallback", args.enable_proxy_refusal_fallback),
+            ("--disable-proxy-refusal-fallback", args.disable_proxy_refusal_fallback),
         )
         if value
     ]
@@ -8442,10 +13269,16 @@ def main() -> None:
         parser.error("--enable-dns-via-exit и --disable-dns-via-exit нельзя указывать вместе")
     if args.enable_loss_switch and args.disable_loss_switch:
         parser.error("--enable-loss-switch и --disable-loss-switch нельзя указывать вместе")
+    if args.enable_fastest_path and args.disable_fastest_path:
+        parser.error("--enable-fastest-path и --disable-fastest-path нельзя указывать вместе")
     if args.enable_cold_standby and args.disable_cold_standby:
         parser.error("--enable-cold-standby и --disable-cold-standby нельзя указывать вместе")
     if args.enable_reverse_probe and args.disable_reverse_probe:
         parser.error("--enable-reverse-probe и --disable-reverse-probe нельзя указывать вместе")
+    if args.enable_proxy_refusal_fallback and args.disable_proxy_refusal_fallback:
+        parser.error(
+            "--enable-proxy-refusal-fallback и --disable-proxy-refusal-fallback нельзя указывать вместе"
+        )
     if args.enable_ru_proxy and args.disable_ru_proxy:
         parser.error("--enable-ru-proxy и --disable-ru-proxy нельзя указывать вместе")
     if args.enable_telegram and args.disable_telegram:
@@ -8502,6 +13335,21 @@ def main() -> None:
     repo = args.repo_root.resolve()
     production = repo / "inventory" / "production"
     state_root = Path.home() / ".local" / "share" / "awg-iac" / "production"
+    # Inventory, каким он был до этого запуска: по нему запуск с отложенным
+    # сервером узнаёт об изменениях, которые остались от прежней операции.
+    inventory_at_start = cascade_state.inventory_digest(production)
+    if args.via_tunnel:
+        if not args.resume:
+            parser.error("--via-tunnel работает только вместе с --resume")
+        refuse_operations_with_tunnel(parser, args)
+    global ADDRESS_CHECK_ENABLED
+    ADDRESS_CHECK_ENABLED = not args.no_address_check
+    if args.skip_unreachable:
+        # Отказ до первой записи в inventory и Vault: операция, которая без
+        # сервера не выполняется, не должна оставить после себя изменений.
+        if not args.resume:
+            parser.error("--skip-unreachable работает только вместе с --resume")
+        refuse_blocking_flags(args, bool(args.restore_entry), "С ключом --skip-unreachable операция")
     mtu_result = state_root / "mtu.yml"
     awg_package_lock = state_root / "amneziawg-package-lock.txt"
     vault_password = Path.home() / ".config" / "awg-iac" / "production-vault.pass"
@@ -8554,14 +13402,17 @@ def main() -> None:
         or args.rollback_front_replacement
     ):
         parser.error("команды обслуживания нельзя объединять с другими режимами deploy")
-    # Команды, которые спрашивают данные или подтверждение: каждая выполняется
-    # отдельным запуском.
-    exclusive_flags = [
+    # Команды, которые спрашивают данные или подтверждение. Как и feature_flags,
+    # они включают и выключают функции каскада, и несколько таких команд
+    # выполняются одним запуском: вопросы по каждой, одна запись в inventory, один
+    # deploy (apply_feature_switches).
+    asking_flags = [
         name
         for name, value in (
             ("--enable-standby-exit", args.enable_standby_exit),
             ("--disable-standby-exit", args.disable_standby_exit),
-            ("--replace-exit", args.replace_exit),
+            ("--enable-third-exit", args.enable_third_exit),
+            ("--disable-third-exit", args.disable_third_exit),
             ("--enable-fallback-transport", args.enable_fallback_transport),
             ("--disable-fallback-transport", args.disable_fallback_transport),
             ("--enable-front-site", args.enable_front_site),
@@ -8572,27 +13423,95 @@ def main() -> None:
             ("--disable-dns-signature", args.disable_dns_signature),
             ("--enable-exit-warp", args.enable_exit_warp),
             ("--disable-exit-warp", args.disable_exit_warp),
+            ("--enable-warp-zero-trust", args.enable_warp_zero_trust),
+            ("--disable-warp-zero-trust", args.disable_warp_zero_trust),
+            ("--enable-soax-auto", args.enable_soax_auto),
+            ("--disable-soax-auto", args.disable_soax_auto),
         )
         if value
     ]
-    if exclusive_flags and (
-        not args.resume
-        or len(exclusive_flags) > 1
-        or any(service_commands)
-        or args.summary
-        or args.terminal_only
-        or args.restore_entry
-        or update_flags
-        or feature_flags
-        or args.enable_mobile
-        or args.enable_front
-        or args.replace_front
-        or args.commit_front_replacement
-        or args.rollback_front_replacement
-    ):
+    switch_flags = feature_flags + asking_flags
+    # Замена основного EXIT выполняется отдельным запуском: она ставит новый сервер
+    # на место прежнего и заново создаёт ключи и профиль его туннеля, а функции
+    # каскада читают и меняют эти же значения.
+    alone_flags = [
+        name
+        for name, value in (
+            ("--replace-exit", args.replace_exit),
+        )
+        if value
+    ]
+    # Остальные режимы, которые не объединяются с включением и выключением
+    # функций: у обновлений и операций FRONT свой порядок шагов и свой откат
+    # inventory, --enable-mobile создаёт профиль и ключи после общих шагов запуска,
+    # остальные команды deploy не выполняют.
+    separate_modes = update_flags + [
+        name
+        for name, value in (
+            ("--enable-front", args.enable_front),
+            ("--replace-front", args.replace_front),
+            ("--commit-front-replacement", args.commit_front_replacement),
+            ("--rollback-front-replacement", args.rollback_front_replacement),
+            ("--enable-mobile", args.enable_mobile),
+            ("--summary", args.summary),
+            ("--terminal-only", args.terminal_only),
+            ("--restore-entry", args.restore_entry),
+            ("команда обслуживания", any(service_commands)),
+        )
+        if value
+    ]
+    if alone_flags and (not args.resume or separate_modes or switch_flags):
         parser.error(
-            f"{exclusive_flags[0]} выполняется отдельным запуском: "
-            f"kalimera-deploy --resume {exclusive_flags[0]}"
+            f"{alone_flags[0]} выполняется отдельным запуском: "
+            f"kalimera-deploy --resume {alone_flags[0]}. Команда ставит новый сервер на "
+            "место основного EXIT и заново создаёт ключи его туннеля, поэтому с другими "
+            "командами не объединяется"
+        )
+    if asking_flags and not args.resume:
+        parser.error(f"{asking_flags[0]} используется только вместе с --resume")
+    if switch_flags and separate_modes:
+        parser.error(
+            f"{separate_modes[0]} выполняется отдельным запуском, без {switch_flags[0]}: "
+            "у этой команды свой порядок шагов. Одним запуском объединяются только "
+            "команды --enable-... и --disable-... функций каскада"
+        )
+    switch_conflict = feature_switch_conflict(switch_flags)
+    if switch_conflict:
+        parser.error(switch_conflict)
+    # Режимы, которые меняют серверы, идут по одному: второй deploy, пока идёт
+    # первый (с терминалом или уже без него), отказывается и называет --attach.
+    read_only = (
+        args.summary
+        or args.maintenance_show
+        or args.cascade_reboot_status
+        or args.cascade_reboot_auto
+        or args.controller_backup_key
+    )
+    # Перезагрузка каскада, еженедельное окно и резервная копия контроллера тоже
+    # не идут одновременно с deploy, но файл состояния deploy (--attach) не трогают.
+    lock_only = args.cascade_reboot or args.cascade_weekly or args.controller_backup
+    lock_holder = (
+        "cascade-reboot" if args.cascade_reboot
+        else "cascade-weekly" if args.cascade_weekly
+        else "controller-backup"
+    )
+    deploy_busy = ""
+    if lock_only:
+        deploy_busy = SESSION.acquire(sys.argv[1:], record=False, holder=lock_holder) or ""
+        if deploy_busy and args.cascade_reboot:
+            fail(deploy_busy)
+    elif not read_only:
+        busy = SESSION.acquire(sys.argv[1:])
+        if busy:
+            fail(busy)
+    # Журнал операций: запись о начале; итог запишет cascade_state.run_recorded.
+    # Ежедневная копия контроллера в журнал не идёт: это не действие оператора.
+    if (
+        not read_only and not args.controller_backup and not args.restore_entry
+        and not (lock_only and deploy_busy)
+    ):
+        cascade_state.OPERATION.begin(
+            sys.argv[1:], repo, production, state_root, enabled=operation_journal_enabled(production)
         )
     if any(service_commands) and not (production / "hosts.yml").is_file():
         fail(
@@ -8620,9 +13539,20 @@ def main() -> None:
         set_auto_reboot(args.cascade_reboot_auto == "on")
         return
     if args.cascade_weekly:
-        run_cascade_weekly(repo, production, vault_password)
+        def retry_lock() -> str:
+            if SESSION.acquire(sys.argv[1:], record=False, holder=lock_holder, wait=WEEKLY_LOCK_WAIT_SECONDS):
+                return deploy_detach.holder_activity(SESSION.busy_holder)
+            return ""
+
+        busy = retry_lock if deploy_busy else False
+        run_cascade_weekly(repo, production, vault_password, deploy_busy=busy)
         return
     if args.controller_backup:
+        if deploy_busy:
+            # Копия посреди deploy могла бы взять inventory, записанный наполовину;
+            # deploy сам сохраняет копию в конце.
+            print(f"Резервная копия контроллера не сохранена: {deploy_busy}")
+            raise SystemExit(1)
         if not run_controller_backup(repo, production, vault_password):
             raise SystemExit(1)
         return
@@ -8632,6 +13562,10 @@ def main() -> None:
     restoring = False
     if args.restore_entry:
         restore_entry(repo, production, vault_password, args.restore_entry, args.recovery_key_file)
+        # Журнал восстановлен вместе с каталогом состояния: запись о начале - после него.
+        cascade_state.OPERATION.begin(
+            sys.argv[1:], repo, production, state_root, enabled=operation_journal_enabled(production)
+        )
         print("Применяю восстановленную конфигурацию к новому ENTRY...")
         args.resume = True
         restoring = True
@@ -8648,6 +13582,7 @@ def main() -> None:
         if not hosts_path.is_file() or not vault_path.is_file() or not vault_password.is_file():
             fail("Не найден production inventory или внешний пароль Ansible Vault")
         start_deploy_progress(["terminal.yml"], state_root, hosts_path)
+        begin_protected_phase(production)
         ansible(repo, hosts_path, vault_password, "playbooks/terminal.yml")
         DEPLOY_FINAL.begin()
         finish_deploy_progress()
@@ -8718,10 +13653,25 @@ def main() -> None:
             rollback_front_replacement(production)
         if args.enable_front:
             enable_front_profile(production, vault_password)
+        # Несколько функций одним запуском: все вопросы, одна запись в inventory и
+        # один deploy ниже. Одна команда идёт прежним путём, своим обработчиком.
+        completion_runs: list[argparse.Namespace] = []
+        if len(switch_flags) > 1:
+            for switch in apply_feature_switches(
+                production, vault_password, state_root, switch_flags
+            ):
+                # Функция уже записана в inventory: её обработчик ниже не
+                # повторяется, а итог после deploy печатается по каждой команде.
+                completion_runs.append(single_switch_arguments(switch))
+                setattr(args, switch.attribute, False)
+        if args.disable_third_exit:
+            disable_third_exit(production, vault_password)
         if args.enable_standby_exit:
             enable_standby_exit(production, vault_password)
         if args.disable_standby_exit:
             disable_standby_exit(production, vault_password)
+        if args.enable_third_exit:
+            enable_third_exit(production, vault_password)
         if args.replace_exit:
             replace_exit(production, vault_password)
         if args.enable_fallback_transport:
@@ -8744,6 +13694,14 @@ def main() -> None:
             enable_exit_warp(production)
         if args.disable_exit_warp:
             set_exit_warp(production, False)
+        if args.enable_warp_zero_trust:
+            enable_warp_zero_trust(production, vault_password)
+        if args.disable_warp_zero_trust:
+            disable_warp_zero_trust(production, vault_password)
+        if args.enable_soax_auto:
+            enable_soax_auto(production, vault_password)
+        if args.disable_soax_auto:
+            disable_soax_auto(production)
         if args.replace_front:
             prepare_front_replacement(production, vault_password)
         show_front_deploy_state(production)
@@ -8777,6 +13735,10 @@ def main() -> None:
             set_loss_switch(production, True)
         if args.disable_loss_switch:
             set_loss_switch(production, False)
+        if args.enable_fastest_path:
+            set_fastest_path(production, True)
+        if args.disable_fastest_path:
+            set_fastest_path(production, False)
         if args.enable_cold_standby:
             set_cold_standby(production, True)
         if args.disable_cold_standby:
@@ -8785,6 +13747,10 @@ def main() -> None:
             set_reverse_probe(production, True)
         if args.disable_reverse_probe:
             set_reverse_probe(production, False)
+        if args.enable_proxy_refusal_fallback:
+            set_proxy_refusal_fallback(production, True)
+        if args.disable_proxy_refusal_fallback:
+            set_proxy_refusal_fallback(production, False)
         update_saved_client_configs_cps(state_root / "clients")
         signature_entry_path = production / "group_vars" / "entry.yml"
         if signature_entry_path.is_file():
@@ -8824,7 +13790,26 @@ def main() -> None:
             str(all_vars.get("security_admin_user", "kalimera")),
             bool(all_vars.get("security_finalize_admin_access", False)),
         )
-        verify_saved_inventory_access(hosts_document)
+        TUNNEL_HOSTS.clear()
+        DEFERRED_HOSTS[:] = verify_saved_inventory_access(
+            hosts_document,
+            args.skip_unreachable,
+            exit_tunnel_addresses(production, hosts_document),
+            args.via_tunnel,
+        )
+        if TUNNEL_HOSTS:
+            require_tunnel_allowed(
+                args, restoring, hosts_document, all_vars, state_root, inventory_at_start, production
+            )
+            write_tunnel_ssh_config(hosts_document)
+            forget_tunnel_config_deferral()
+            keep_resting_tunnels_open()
+            announce_tunnel_hosts()
+        if DEFERRED_HOSTS:
+            require_deferral_allowed(
+                args, restoring, hosts_document, all_vars, state_root, inventory_at_start
+            )
+            announce_deferred_hosts()
         refresh_saved_automation_sources(hosts_document, hosts_path)
         if transactional:
             transitioning = [
@@ -8853,6 +13838,7 @@ def main() -> None:
             state_root,
             hosts_path,
         )
+        begin_protected_phase(production)
         transition_completed = complete_ssh_transition(
             repo,
             hosts_path,
@@ -8864,12 +13850,9 @@ def main() -> None:
         if awg_package_lock.is_file() and not package_update:
             pin_resolved_awg_packages(all_vars_path, awg_package_lock)
         component_backup: dict[Path, bytes | None] = {}
-        # Обрыв SSH присылает SIGHUP, остановка - SIGTERM: без обработчика процесс
-        # завершился бы молча, не вернув inventory. Оба сигнала идут тем же путём,
-        # что Ctrl+C.
-        for interrupting in (signal.SIGHUP, signal.SIGTERM):
-            with contextlib.suppress(OSError, ValueError):
-                signal.signal(interrupting, _raise_keyboard_interrupt)
+        # Остановка (SIGTERM) идёт тем же путём, что Ctrl+C, и возвращает inventory
+        # ниже. Обрыв SSH (SIGHUP) deploy не прерывает: с begin_protected_phase он
+        # продолжается без терминала (deploy_detach).
         if package_update:
             entry_vars_path = production / "group_vars" / "entry.yml"
             exit_vars_path = production / "group_vars" / "exit.yml"
@@ -8901,6 +13884,9 @@ def main() -> None:
         if package_update:
             final_variables["awg_package_refresh"] = True
             final_variables["awg_package_transaction_id"] = secrets.token_hex(12)
+        if args.raise_mtu:
+            # Без ключа общий MTU сам меняется только вниз (playbooks/site.yml).
+            final_variables["awg_mtu_raise"] = True
         if transition_completed:
             final_variables.update({"awg_prepare_apt": False, "awg_restore_apt": True})
         try:
@@ -9052,6 +14038,16 @@ def main() -> None:
             atexit.unregister(cleanup_callback)
             fail(f"{update_error}\nПредыдущая рабочая версия компонентов восстановлена.")
         update_saved_client_configs_mtu(state_root / "clients", mtu_result)
+        mtu_notice = mtu_raise_notice(mtu_result)
+        # С пропущенным резервным EXIT ключ --raise-mtu не поможет: путь до него
+        # не измерен, и общий MTU в таком запуске не поднимается.
+        if mtu_notice and not DEFERRED_HOSTS and not TUNNEL_HOSTS:
+            print(mtu_notice)
+        if TUNNEL_HOSTS:
+            deferred_notice = tunnel_config_deferred_notice()
+            if deferred_notice:
+                print(deferred_notice)
+                cascade_state.OPERATION.note("конфигурация туннеля отложена")
         # Deploy прошёл: клиент установки уже записан на ENTRY как клиент vpn-user.
         finish_initial_clients(production, vault_password, state_root / "clients")
         seal_local_controller_state(production)
@@ -9102,182 +14098,7 @@ def main() -> None:
                 "переключите CDN origin и выполните "
                 "'kalimera-deploy --resume --commit-front-replacement'."
             )
-        elif args.enable_standby_exit:
-            # Пароли показываются один раз при установке и здесь не появляются:
-            # без этой строки владелец искал бы отдельный пароль нового сервера.
-            print(
-                "Резервный EXIT подключён, каскад проверен. Учётные записи на нём те же, "
-                "что на основном EXIT: вход kalimera по тому же SSH-ключу, пароль sudo тот "
-                "же, отдельный пароль не создаётся. Состояние путей: exit-path status; "
-                "учебное переключение: exit-path drill."
-            )
-        elif args.disable_standby_exit:
-            print(
-                "Резервный EXIT отключён, каскад проверен. Зарубежный трафик идёт только "
-                "через основной EXIT. Отключённый сервер удалите у хостера или "
-                "переустановите на нём систему."
-            )
-        elif args.replace_exit:
-            print(
-                "Основной EXIT заменён, каскад проверен. Туннель до нового сервера работает "
-                "с новыми ключами; клиентские конфиги не изменились. Если трафик шёл через "
-                "резервный EXIT, он вернётся на основной сам через 15 минут; если путь был "
-                "закреплён командой exit-path use, верните автоматику: exit-path auto. "
-                "Прежний сервер удалите у хостера: на нём остались прежние ключи туннеля, его "
-                "доля ключа хранилища и копия состояния контроллера."
-            )
-        elif args.enable_fallback_transport:
-            print(
-                "Запасной транспорт туннеля установлен, каскад проверен. Сейчас туннель "
-                "идёт прямым транспортом: запасной не слушает и закрыт, пока прямой "
-                "работает. Состояние на ENTRY: exit-path status; на EXIT: transport-guard "
-                "status. Описание и проверка: docs/fallback-transport.md."
-            )
-        elif args.disable_fallback_transport:
-            print(
-                "Запасной транспорт туннеля выключен, каскад проверен. На EXIT остался "
-                "один прямой транспорт."
-            )
-        elif args.enable_front_site:
-            print(
-                "Сайт в корне FRONT включён, каскад проверен. Откройте в браузере "
-                "origin-домен FRONT и домен CDN: оба должны показать главную страницу. "
-                "Если CDN ещё отвечает 404, он отдаёт прежний ответ из своего кэша: "
-                "очистите кэш ресурса в панели CDN. Проверка: cascade-check. Описание: "
-                "docs/front-relay.md."
-            )
-        elif args.disable_front_site:
-            print(
-                "Сайт в корне FRONT выключен, каскад проверен. На всё, кроме пути VLESS, "
-                "FRONT снова отвечает 404."
-            )
-        elif args.enable_size_masking:
-            print(
-                "Маскировка размеров пакетов включена, каскад проверен. Клиентские конфиги "
-                "mobile/AWG3+ теперь другие, прежние не подключатся. Создайте каждого такого "
-                "клиента заново: vpn-user delete ИМЯ --yes, затем vpn-user ИМЯ mobile, и "
-                "замените конфиг на устройстве. Клиенты обычного AmneziaWG, KeeneticOS и "
-                "VLESS работают как раньше. Потери на канале: exit-path status. Описание: "
-                "docs/awg3.md."
-            )
-        elif args.disable_size_masking:
-            print(
-                "Маскировка размеров пакетов выключена, каскад проверен. Клиентов mobile/AWG3+ "
-                "создайте заново (vpn-user delete ИМЯ --yes, затем vpn-user ИМЯ mobile): "
-                "прежние конфиги не подключатся."
-            )
-        elif args.enable_dns_signature:
-            print(
-                "I1 заменён пакетом в форме ответа DNS на канале до EXIT и в клиентских "
-                "профилях, каскад проверен. Выданные клиентские конфиги работают как "
-                "раньше, но шлют прежний первый пакет. Чтобы устройство перешло на "
-                "новый, выдайте его конфиг заново (vpn-user export ИМЯ) и замените на "
-                "устройстве; ключи и адрес прежние. На KeeneticOS достаточно заменить "
-                "параметр I1 подключения. Состояние путей: exit-path status. Описание: "
-                "docs/awg3.md."
-            )
-        elif args.disable_dns_signature:
-            print(
-                "QUIC-подобный I1 возвращён на канал до EXIT и в клиентские профили, "
-                "каскад проверен. Выданные клиентские конфиги работают как раньше; "
-                "конфиг, выданный заново (vpn-user export ИМЯ), несёт QUIC-подобный I1."
-            )
-        elif args.enable_exit_warp:
-            print(
-                "Выход через WARP установлен, каскад проверен. Трафик переходит на WARP не "
-                "сразу: сторож на каждом EXIT сначала убеждается, что туннель до Cloudflare "
-                "исправен. Если регистрация в Cloudflare не удалась, сервер остаётся на "
-                "прямом выходе, а следующий kalimera-deploy --resume повторит её. "
-                "Состояние на каждом EXIT: exit-warp status; по всему каскаду: "
-                "cascade-check. Описание: docs/exit-warp.md."
-            )
-        elif args.disable_exit_warp:
-            print(
-                "Выход через WARP выключен, каскад проверен. Зарубежный трафик снова "
-                "выходит с собственного адреса каждого EXIT. Регистрация WARP на серверах "
-                "сохранена: повторное включение не регистрирует устройства заново."
-            )
-        elif (
-            args.enable_ru_proxy
-            or args.disable_ru_proxy
-            or args.enable_telegram
-            or args.disable_telegram
-            or args.enable_dns_via_exit
-            or args.disable_dns_via_exit
-            or args.enable_loss_switch
-            or args.disable_loss_switch
-            or args.enable_cold_standby
-            or args.disable_cold_standby
-            or args.enable_reverse_probe
-            or args.disable_reverse_probe
-        ):
-            # Итог называет то, что изменилось: общее "повторно применена" не говорило,
-            # включилась ли функция.
-            if args.enable_loss_switch:
-                print(
-                    "Уход с теряющего пути включён, каскад проверен. Трафик уйдёт на другой "
-                    "EXIT, когда действующий путь устойчиво теряет пакеты, а второй чист; "
-                    "внешний адрес клиентов при этом сменится. Состояние: exit-path status."
-                )
-            if args.disable_loss_switch:
-                print(
-                    "Уход с теряющего пути выключен, каскад проверен. Путь до EXIT меняется, "
-                    "только когда перестал отвечать."
-                )
-            if args.enable_cold_standby:
-                print(
-                    "Холодный резерв включён, каскад проверен. Туннель до EXIT, который не "
-                    "несёт трафик, закрыт: о сервере сообщает сердцебиение, туннель "
-                    "проверяется раз в несколько часов в случайное время. Состояние: "
-                    "exit-path status; проверить туннель сейчас: exit-path check."
-                )
-            if args.disable_cold_standby:
-                print(
-                    "Холодный резерв выключен, каскад проверен. Туннели до обоих EXIT снова "
-                    "работают постоянно."
-                )
-            if args.enable_reverse_probe:
-                print(
-                    "Обратная проверка включена, каскад проверен. EXIT, который перестал "
-                    "слышать ENTRY, отправляет ему короткие запросы; дошли ли они и вернулись "
-                    "ли ответы, показывает exit-path status на ENTRY, а что отправлено - "
-                    "reverse-probe status на EXIT. Маршруты от этого не меняются. Описание: "
-                    "docs/reverse-probe.md."
-                )
-            if args.disable_reverse_probe:
-                print(
-                    "Обратная проверка выключена, каскад проверен. Программа на каждом EXIT и "
-                    "правила на ENTRY сняты; записи о прошлых отказах сохранены."
-                )
-            if args.enable_dns_via_exit:
-                print(
-                    "Зарубежные имена разрешает резолвер EXIT внутри туннеля, каскад проверен. "
-                    "С ENTRY наружу запросы DNS о зарубежных узлах не уходят; российские "
-                    "имена по-прежнему разрешает российский резолвер. Состояние: dns-status."
-                )
-            if args.disable_dns_via_exit:
-                print(
-                    "Зарубежные имена снова разрешают серверы DoT, запросы идут с ENTRY; "
-                    "каскад проверен. Состояние: dns-status."
-                )
-            if args.enable_ru_proxy:
-                print(
-                    "RU-прокси включён, каскад проверен. Состояние: ru-proxy status; "
-                    "адреса для прокси: proxy-domain add ДОМЕН, proxy-address add АДРЕС."
-                )
-            if args.disable_ru_proxy:
-                print(
-                    "RU-прокси выключен, каскад проверен. Российский трафик выходит "
-                    "напрямую с ENTRY; списки proxy-domain и proxy-address сохранены."
-                )
-            if args.enable_telegram:
-                print(
-                    "Telegram-уведомления включены, каскад проверен. Проверка доставки "
-                    "на каждом сервере: telegram-test."
-                )
-            if args.disable_telegram:
-                print("Telegram-уведомления выключены, каскад проверен.")
-        else:
+        elif not report_feature_completion(completion_runs or [args]):
             print("Существующая конфигурация повторно применена и успешно проверена.")
         if not (args.update_sing_box or args.update_components):
             notice = sing_box_update_notice(repo, production)
@@ -9287,8 +14108,12 @@ def main() -> None:
         DEPLOY_FINAL.stop()
         show_deployment_summary(production)
         if pending_account_passwords:
-            show_generated_account_passwords(pending_account_passwords)
-            mark_account_passwords_delivered(production)
+            # Не показанные пароли не отмечаются выданными: их покажет следующий
+            # запуск, а итог (и kalimera-deploy --attach) говорит почему.
+            if show_generated_account_passwords(pending_account_passwords):
+                mark_account_passwords_delivered(production)
+            else:
+                DEPLOY_FINAL.add(ACCOUNT_PASSWORDS_HELD)
             pending_account_passwords.clear()
         DEPLOY_FINAL.emit("deploy завершён: каскад настроен и проверен")
         return
@@ -9799,6 +14624,10 @@ def main() -> None:
         resilience = resilience._replace(
             standby=prepare_standby_exit_server(resilience.standby, ssh_public, ssh_private)
         )
+    if resilience.third is not None:
+        resilience = resilience._replace(
+            third=prepare_standby_exit_server(resilience.third, ssh_public, ssh_private, "третий EXIT")
+        )
 
     # Не полагаться на адрес локального интерфейса: при SNAT, floating IP или
     # сложной сети хостинга удалённый sshd может видеть другой source IPv4.
@@ -9847,6 +14676,8 @@ def main() -> None:
         observed_sources.add(front_automation_source_ipv4)
     if resilience.standby is not None:
         observed_sources.add(resilience.standby.automation_source_ipv4)
+    if resilience.third is not None:
+        observed_sources.add(resilience.third.automation_source_ipv4)
     print(
         "Фактический IPv4 управляющего SSH подтверждён серверами: "
         + ", ".join(sorted(observed_sources))
@@ -10384,6 +15215,7 @@ def main() -> None:
     show_front_deploy_state(production)
 
     start_deploy_progress(CLEAN_INSTALL_STAGES, state_root, hosts_path)
+    begin_protected_phase(production)
     ui_step(
         "ПРЕДВАРИТЕЛЬНЫЙ АУДИТ",
         "Проверяем Ubuntu, сеть и доступ без изменения конфигурации серверов.",
@@ -10503,12 +15335,14 @@ def main() -> None:
     if not collected:
         ui_success("Все активные серверы настроены, проверены и готовы к работе.")
     show_deployment_summary(production)
-    show_generated_account_passwords(account_passwords)
-    mark_account_passwords_delivered(production)
+    if show_generated_account_passwords(account_passwords):
+        mark_account_passwords_delivered(production)
+    else:
+        DEPLOY_FINAL.add(ACCOUNT_PASSWORDS_HELD)
     account_passwords.clear()
     # Итог - последним на экране: после сводки конфигурации и паролей.
     DEPLOY_FINAL.emit("установка завершена: все активные серверы настроены, проверены и готовы к работе")
 
 
 if __name__ == "__main__":
-    main()
+    cascade_state.run_recorded(main)

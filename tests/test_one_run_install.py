@@ -50,6 +50,8 @@ EVERYTHING = [
     "",
     "st-4k7m2x.example.com",
     "lm-9vu8g1.example.com",
+    # Третий EXIT: по умолчанию «нет».
+    "",
     "",
     "",
     "",
@@ -152,6 +154,12 @@ class WizardCase(unittest.TestCase):
                 ),
                 mock.patch.object(deploy, "cleanup_deployment"),
                 mock.patch.object(deploy, "bootstrap_key", side_effect=bootstrap),
+                # Проверка адреса объёмом идёт по SSH на настоящий сервер; сама она
+                # проверена на настоящем sshd в tests/test_tunnel_management.py.
+                mock.patch.object(
+                    deploy, "ssh_volume_check",
+                    return_value=(deploy.ADDRESS_CHECK_BYTES, deploy.ADDRESS_CHECK_BYTES),
+                ),
                 mock.patch.object(deploy, "require_public_endpoint"),
                 mock.patch.object(
                     deploy,
@@ -409,7 +417,7 @@ class PartialChoiceTests(WizardCase):
         self.assertIn("Вместе с каскадом ставится: маскировка размеров пакетов", self.printed)
 
     def test_standby_without_the_fallback_transport(self) -> None:
-        self.install(["", "standby.invalid", "root", "22", "", "n", "", "", ""])
+        self.install(["", "standby.invalid", "root", "22", "", "n", "", "", "", ""])
         self.assertEqual(list(self.exit_hosts()), ["exit-managed", STANDBY])
         self.assertFalse(self.load("group_vars", "all", "main.yml").get("transit_tls_enabled"))
         self.assertNotIn("vault_transit_tls", self.vault())
@@ -554,13 +562,17 @@ class SectionTests(unittest.TestCase):
     def test_every_default_is_yes(self) -> None:
         server = StandbyQuestionTests.SERVER
         transport = deploy.TransitTlsAnswers(443, {"exit-managed": "a.example.com", STANDBY: "b.example.com"})
-        result = self.ask([True, True, True, False, False], server, transport)
-        # С резервным EXIT тем же ответом включается и холодный резерв.
-        self.assertEqual(result, deploy.InstallResilience(server, transport, True, True, True, True))
+        result = self.ask([True, True, False, True, False, False], server, transport)
+        # С резервным EXIT тем же ответом включаются и холодный резерв, и выбор
+        # самого быстрого пути.
+        self.assertEqual(
+            result, deploy.InstallResilience(server, transport, True, True, True, True, fastest_path=True)
+        )
         # Обратная проверка и выход через WARP спрашиваются последними, и ответ
         # по умолчанию у обоих - «нет».
+        # Третий EXIT спрашивается после запасного транспорта, по умолчанию «нет».
         self.assertEqual(
-            [call.args[1] for call in self.asked.call_args_list], [True, True, True, False, False]
+            [call.args[1] for call in self.asked.call_args_list], [True, True, False, True, False, False]
         )
         self.assertEqual(self.asked.call_args_list[-2].args[0], deploy.REVERSE_PROBE_QUESTION)
         # Имена сверяются с адресами обоих EXIT, порт - с их портами SSH.
@@ -574,6 +586,8 @@ class SectionTests(unittest.TestCase):
         self.server.assert_not_called()
         self.tls.assert_not_called()
         self.assertNotIn("теряющего пути", self.asked.call_args_list[-2].args[0])
+        self.assertNotIn("самого быстрого пути", self.asked.call_args_list[-2].args[0])
+        self.assertFalse(result.fastest_path)
 
     def test_server_that_was_not_named_turns_the_transport_off_too(self) -> None:
         # Владелец согласился на резервный EXIT, но в итоге сервер не назвал.

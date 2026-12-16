@@ -15,7 +15,17 @@ exit_warp_interface: kwarp
 exit_warp_table: 4100
 # Четыре приоритета правил маршрутизации подряд, начиная с этого: два правила
 # постоянных и два, которые существуют, только пока трафик идёт через WARP.
+# Четыре приоритета перед ним заняты правилами мимо WARP и отметок соединений:
+# exit_warp_rule_priority - 4 - адреса серверов каскада, - 3 - соединения по
+# списку warp-bypass, - 2 и - 1 - соединения, открытые через WARP и напрямую.
 exit_warp_rule_priority: 4090
+# Метка DSCP, которой ENTRY отмечает во внутреннем заголовке пакеты к сайтам из
+# списка warp-bypass (docs/exit-warp.md, «Сайты мимо WARP»). EXIT выпускает
+# новое соединение с этой меткой со своего адреса, мимо WARP, и стирает метку.
+# Значение одно с entry_warp_bypass_dscp на ENTRY; 0 выключает обход. 7 - из
+# пула для местного и опытного использования (RFC 2474): обычные приложения его
+# не ставят, а метку, поставленную клиентом, ENTRY стирает.
+exit_warp_bypass_dscp: 7
 # UDP-порт интерфейса WARP на этом сервере. Снаружи закрыт UFW: ответы
 # Cloudflare приходят как ответы на исходящие пакеты. Постоянный, чтобы
 # server-audit знал этот порт.
@@ -40,26 +50,101 @@ exit_warp_trace_hosts:
 # Пока рукопожатие свежее и проверочные адреса отвечают, прежнему хорошему ответу
 # страницы верят столько секунд и заново её не спрашивают.
 exit_warp_trace_interval_seconds: 60
-# Адреса вне сети Cloudflare: TCP-соединение через туннель без передачи данных.
-# Известный отказ WARP - сайты самой Cloudflare открываются, остальной интернет
-# нет: проверочная страница его не видит. Те же адреса проверяются напрямую,
-# чтобы отличить отказ WARP от потери связи самим сервером.
+# Адреса вне сети Cloudflare: через туннель - полное TLS-рукопожатие, то есть
+# данные в обе стороны. Известный отказ WARP - сайты самой Cloudflare
+# открываются, остальной интернет нет: проверочная страница его не видит. Другой
+# отказ - перегруженный узел Cloudflare: TCP-соединение открывается сразу, а
+# данные стоят в очереди секундами; его видно только по рукопожатию с данными.
+# Напрямую те же адреса проверяются открытием TCP-соединения, чтобы отличить
+# отказ WARP от потери связи самим сервером.
 exit_warp_probe_targets:
   - [8.8.8.8, 443]
   - [9.9.9.9, 443]
   - [208.67.222.222, 443]
 exit_warp_probe_quorum: 2
 exit_warp_probe_timeout_seconds: 4
-# Сколько неудачных проверок подряд переводят трафик на собственный адрес сервера.
+# Оценка TLS-рукопожатия через туннель: не дольше exit_warp_probe_good_seconds -
+# хорошо; до exit_warp_probe_slow_seconds - наполовину; дольше или без ответа -
+# плохо. Обычно рукопожатие занимает сотые доли секунды; на перегруженном узле
+# Cloudflare - 1,5-8 секунд.
+exit_warp_probe_good_seconds: 1
+exit_warp_probe_slow_seconds: 2
+# Сколько проверок подряд без ответа туннеля (нет рукопожатия, не открылось ни
+# одно соединение, запросы идут мимо WARP) переводят трафик на собственный
+# адрес сервера сразу, вместе с соединениями через WARP.
 exit_warp_fail_threshold: 2
-# Сколько секунд туннель должен быть исправен без перерыва, чтобы трафик вернулся
-# на WARP. Срок удваивается после каждого отказа, случившегося в течение часа
-# после предыдущего, до exit_warp_recover_max_seconds, и возвращается к исходному
-# через шесть часов без отказов.
-exit_warp_recover_seconds: 300
-exit_warp_recover_max_seconds: 3600
-# То же для первого включения после запуска сервера и после команды exit-warp on.
+# Оценка качества WARP 0-100 из проверок: половину веса несут последние
+# exit_warp_quality_half_life_seconds секунд. Качество одной проверки - средний
+# вес двух лучших адресов из трёх: один молчащий или медленный адрес его не
+# снижает. Ниже exit_warp_quality_leave новые соединения уходят на прямой выход:
+# это две проверки подряд, в которых рукопожатия дольше
+# exit_warp_probe_slow_seconds или без ответа; при рукопожатиях 1-2 секунды -
+# около минуты. Одна такая проверка трафик не уводит. Вернуться можно с оценкой
+# не ниже exit_warp_quality_return.
+exit_warp_quality_half_life_seconds: 20
+exit_warp_quality_leave: 55
+exit_warp_quality_return: 90
+# Срок проверок без задержек до возврата на WARP. Обычно
+# exit_warp_hold_base_seconds; каждый уход с WARP добавляет протоколу штраф
+# exit_warp_penalty_step очков, штраф убывает вдвое за
+# exit_warp_penalty_half_life_seconds, и каждое очко сверх одного ухода
+# удлиняет срок на exit_warp_hold_slope секунды, не больше
+# exit_warp_hold_max_seconds. При перебоях раз в 10-20 минут срок 2-3 минуты,
+# при перебоях каждые 2-4 минуты - до 10 минут.
+exit_warp_hold_base_seconds: 90
+exit_warp_hold_slope: 0.06
+exit_warp_hold_max_seconds: 600
+exit_warp_penalty_step: 1000
+exit_warp_penalty_half_life_seconds: 900
+# Затишье между перебоями короче exit_warp_lull_max_seconds за последние
+# exit_warp_lull_window_seconds растягивает срок до exit_warp_lull_factor его
+# длин: трафик не возвращается в туннель, который через минуту снова встанет.
+exit_warp_lull_factor: 1.5
+exit_warp_lull_max_seconds: 180
+exit_warp_lull_window_seconds: 1800
+# Срок для первого включения после запуска сервера и после команды exit-warp on.
 exit_warp_start_seconds: 60
+# Соединения клиентов остаются на том пути, которым вышли. Открытые через WARP
+# после ухода с него ждут конца перебоя exit_warp_drain_seconds и обрываются,
+# только если перебой продолжается. Открытые напрямую остаются на прямом выходе
+# до своего конца (exit_warp_direct_linger_seconds: 0). Раньше через 15 минут
+# после возврата они переводились на WARP, то есть обрывались: звонок терял адрес
+# посреди разговора, а простаивающее соединение (уведомления, SSH) молча
+# переставало получать ответы до собственного тайм-аута. При перебоях WARP раз в
+# 10-20 минут так обрывалось всё, что открыли в прямом окне. Адрес сервера сайт
+# уже видел при открытии соединения; новые соединения идут через WARP сразу.
+# Значение больше нуля возвращает прежний перевод через столько секунд.
+exit_warp_drain_seconds: 120
+exit_warp_direct_linger_seconds: 0
+# Переподключение туннеля, пока трафик идёт напрямую, а перебои продолжаются:
+# через столько секунд после ухода и после каждого предыдущего переподключения,
+# последний срок повторяется. WireGuard - следующий порт того же сервера
+# Cloudflare (соединения не рвутся; если три проверки подряд туннель не
+# отвечает, сервер возвращается прежний), MASQUE - перезапуск службы usque.
+exit_warp_redial_schedule_seconds: [120, 300, 900, 1800]
+# Проба второго протокола: через exit_warp_transport_trial_seconds на прямом
+# выходе, через exit_warp_transport_trial_soon_seconds - при втором уходе за
+# час. Протокол, на котором перебои продолжились, откладывается на
+# exit_warp_transport_backoff_seconds, при повторе вдвое дольше, до
+# exit_warp_transport_backoff_max_seconds; отсрочки снимаются после
+# exit_warp_transport_backoff_reset_seconds через WARP без ухода.
+exit_warp_transport_trial_seconds: 300
+exit_warp_transport_trial_soon_seconds: 120
+exit_warp_transport_backoff_seconds: 1200
+exit_warp_transport_backoff_max_seconds: 7200
+exit_warp_transport_backoff_reset_seconds: 7200
+# Сообщения о перебоях WARP в Telegram. Отдельный короткий уход с WARP
+# сообщения не вызывает. Первое сообщение - когда за период перебоев трафик шёл
+# напрямую exit_warp_notice_direct_seconds или ушёл с WARP
+# exit_warp_notice_departures раз; итог - после exit_warp_episode_calm_seconds
+# через WARP без ухода; напоминание - раз в exit_warp_notice_reminder_seconds,
+# пока перебои идут. Не больше exit_warp_notice_daily_cap сообщений сторожа за
+# сутки (сообщения о том, что WARP не настраивается, не в счёт).
+exit_warp_notice_direct_seconds: 600
+exit_warp_notice_departures: 3
+exit_warp_episode_calm_seconds: 1800
+exit_warp_notice_reminder_seconds: 21600
+exit_warp_notice_daily_cap: 6
 # Порты WireGuard, которые документирует Cloudflare. Пока трафик идёт напрямую, а
 # рукопожатия нет, сторож перебирает их: шаг раз в exit_warp_endpoint_rotate_ticks
 # проверок.
@@ -103,8 +188,9 @@ exit_warp_register_attempts: 3
 exit_warp_register_timeout_seconds: 120
 
 # Запасной протокол WARP - MASQUE (HTTP/3 поверх UDP 443). Части серверов
-# Cloudflare на WireGuard не отвечает совсем: когда полный круг по серверам
-# Cloudflare прошёл без ответа, сторож переходит на MASQUE сам. Отдельного ключа
+# Cloudflare на WireGuard не отвечает совсем, а на перегруженном узле MASQUE
+# часто работает ровнее: когда WireGuard не возвращается, сторож пробует MASQUE
+# сам (exit_warp_transport_trial_seconds). Отдельного ключа
 # установщика нет: MASQUE - часть выхода через WARP и включается вместе с ним.
 exit_warp_masque_enabled: true
 # usque - неофициальный клиент WARP по протоколу MASQUE
@@ -132,17 +218,84 @@ exit_warp_masque_service_name: kalimera-exit-warp-masque.service
 exit_warp_masque_port: 443
 # Пауза перед перезапуском usque после сбоя.
 exit_warp_masque_restart_seconds: 15
-# Сколько секунд туннель MASQUE может быть неисправен, прежде чем сторож снова
-# пробует WireGuard: один круг по серверам Cloudflare, затем опять MASQUE.
-exit_warp_masque_give_up_seconds: 900
 # Когда не отвечают оба протокола, сторож остаётся на MASQUE и пробует
 # WireGuard не чаще, чем раз в этот срок.
 exit_warp_masque_retry_wireguard_seconds: 21600
+# Возврат с исправного MASQUE на WireGuard. MASQUE - запасной протокол: его
+# туннель держит программа usque, а не ядро, и на том же сервере он заметно
+# медленнее (замер 10.12.2026: usque занимает почти целое ядро на 100 Мбит/с).
+# Раньше сторож с исправного MASQUE сам не уходил, и после любого перебоя
+# WireGuard сервер оставался на запасном протоколе сколько угодно. Теперь, пока
+# трафик идёт через MASQUE, сторож проверяет WireGuard на отдельном служебном
+# интерфейсе, не трогая трафик, и возвращается, когда тот отвечает без задержек.
+# false - прежнее поведение: вернуть WireGuard можно только командой
+# exit-warp transport wireguard.
+exit_warp_masque_return_enabled: true
+# Через сколько секунд после перехода на MASQUE начинается первая проверка
+# WireGuard. Неудачная проверка и новый уход с WireGuard вскоре после возврата
+# откладывают следующую: вдвое дольше прежнего, но не дольше предела.
+exit_warp_masque_return_after_seconds: 1800
+exit_warp_masque_return_backoff_max_seconds: 21600
+# Сколько секунд подряд WireGuard должен отвечать без задержек и как часто он
+# проверяется. Проверки те же, что у туннеля с трафиком: рукопожатие, TLS с
+# адресами вне Cloudflare, проверочная страница. Четверть часа, а не пять
+# минут: перебои на перегруженном узле Cloudflare шли волнами по 10-20 минут, и
+# короткое окно вернуло бы трафик между двумя волнами. После неудачной
+# проверки и после неудачного возврата срок вдвое дольше (tests/
+# test_exit_warp_chaos.py, C27: затишье в 45 минут между двумя волнами).
+exit_warp_masque_return_hold_seconds: 900
+exit_warp_masque_return_probe_interval_seconds: 30
+# Смена протокола обрывает соединения клиентов через WARP (у туннелей разные
+# адреса выхода), а новые около минуты идут напрямую. Поэтому сторож ждёт
+# затишья: трафик через туннель не больше стольких кбит/с три проверки подряд.
+# Дольше exit_warp_masque_return_wait_seconds он не ждёт и возвращается при
+# любом трафике; 0 - не ждать совсем.
+exit_warp_masque_return_quiet_kbps: 1000
+exit_warp_masque_return_wait_seconds: 3600
+# Служебный интерфейс WireGuard для этих проверок, его таблица маршрутов и
+# UDP-порт. Интерфейс существует, только пока идёт проверка; его правило
+# маршрутизации - exit_warp_rule_priority + 4. Трафик клиентов через него не
+# идёт: правило отбирает только проверки сторожа, привязанные к интерфейсу.
+exit_warp_masque_return_interface: "{{ exit_warp_interface[:12] }}-wg"
+exit_warp_masque_return_table: "{{ exit_warp_table | int + 1 }}"
+exit_warp_masque_return_listen_port: "{{ exit_warp_listen_port | int + 1 }}"
 # Временный каталог и одноразовая служба регистрации устройства MASQUE.
 exit_warp_masque_register_state: kalimera-usque
 exit_warp_masque_register_unit: kalimera-usque-register
 # Две регистрации с одного адреса подряд Cloudflare может отклонить.
 exit_warp_masque_register_pause_seconds: 10
+
+# Zero Trust (docs/exit-warp.md, «Zero Trust»): WireGuard работает через
+# устройство организации Cloudflare Zero Trust владельца, а не на обычной
+# бесплатной регистрации WARP. MASQUE остаётся на обычной регистрации и служит
+# запасным протоколом: когда WireGuard через Zero Trust не отвечает, сторож
+# переходит на MASQUE и потом возвращается. Включается командой
+# kalimera-deploy --resume --enable-warp-zero-trust, выключается
+# --disable-warp-zero-trust. Регистрация - по сервисному токену организации
+# (Access controls > Service credentials > Service Tokens) с правилом Service
+# Auth в Device enrollment permissions; токен хранится в Vault на ENTRY.
+exit_warp_zero_trust_enabled: false
+exit_warp_zero_trust_team: ""
+exit_warp_zero_trust_client_id: "{{ vault_exit_warp_zero_trust_client_id | default('') }}"
+exit_warp_zero_trust_client_secret: "{{ vault_exit_warp_zero_trust_client_secret | default('') }}"
+# Учётная запись WireGuard для сторожа: consumer или zerotrust. На сервере её
+# можно сменить командой exit-warp account, не дожидаясь deploy.
+exit_warp_wireguard_account: "{{ 'zerotrust' if (exit_warp_zero_trust_enabled | bool) else 'consumer' }}"
+# Профиль WireGuard и запись об устройстве (идентификатор и токен API для
+# удаления) - в том же защищённом каталоге, что и регистрация wgcf. При
+# выключении Zero Trust остаются: повторное включение не регистрирует заново.
+exit_warp_zero_trust_profile_path: "{{ exit_warp_secret_dir }}/zerotrust.conf"
+exit_warp_zero_trust_account_path: "{{ exit_warp_secret_dir }}/zerotrust.json"
+# Серверы Cloudflare для WireGuard через Zero Trust, если адрес из профиля не
+# отвечает: из сети 162.159.193.0/24, которую документация Cloudflare называет
+# входом WireGuard для Zero Trust. Порты те же: exit_warp_endpoint_ports.
+exit_warp_zero_trust_endpoint_addresses:
+  - 162.159.193.1
+  - 162.159.193.5
+  - 162.159.193.10
+exit_warp_zero_trust_register_path: /usr/local/libexec/kalimera/kalimera-warp-zero-trust
+exit_warp_zero_trust_register_state: kalimera-warp-zero-trust
+exit_warp_zero_trust_register_unit: kalimera-warp-zero-trust-register
 
 # Сторож: программа, настройки, состояние, журнал переключений.
 exit_warp_script_path: /usr/local/sbin/kalimera-exit-warp

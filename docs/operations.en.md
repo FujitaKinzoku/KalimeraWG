@@ -2,7 +2,7 @@
 
 What the cascade does by itself, how updates are installed and what to do in
 advance in case ENTRY is lost. A short summary is in the
-[README](../README.en.md#unattended-operation).
+[README](../README.en.md#updating-and-maintenance).
 
 ## Ubuntu and kernel updates
 
@@ -39,17 +39,32 @@ A new AmneziaWG or Xray version is also announced in Telegram: once per version,
 with the install command. They are not updated automatically: an old version
 does not break the cascade, and a new one may need attention.
 
+A component update takes a run of its own, one at a time: on failure it brings
+the previous version back. Switching cascade features on and off, on the
+contrary, can be combined:
+`kalimera-deploy --resume --enable-exit-warp --enable-reverse-probe` asks the
+questions of every feature and runs one deploy
+([interactive-deploy.md](interactive-deploy.md#несколько-функций-одним-запуском),
+in Russian).
+
 ## What happens without a human
 
 The cascade can be left alone for months. What happens without a human:
+
+<p align="center">
+  <picture>
+    <source media="(max-width: 600px)" srcset="../assets/autopilot-en-mobile.svg">
+    <img src="../assets/autopilot-en.svg" alt="What the cascade does by itself: a path check every 10 seconds, the standby heartbeat, self-healing, nightly updates, a weekly reboot and digest" width="760">
+  </picture>
+</p>
 
 | What | When | How |
 |---|---|---|
 | Ubuntu updates and a new kernel | every night | `awg-maintenance`; an interrupted package installation is finished automatically, an unreachable mirror is a skip until the next night, not an error |
 | Reboot after an update | once a week | ENTRY reboots FRONT, the EXIT servers and itself one at a time and checks the cascade after each |
-| Path to EXIT | every 10 seconds | the path selector on ENTRY: moving to the standby EXIT and back, the fallback transport, a new source port, the cause of a failure. Which of the two EXIT servers is the usual one is set with `exit-path prefer standby` or `exit-path prefer primary`; the automation keeps working as before ([standby-exit.md](standby-exit.md), in Russian) |
+| Path to EXIT | every 10 seconds | the path selector on ENTRY: moving to the standby or third EXIT and back, the fallback transport, a new source port, the cause of a failure. The usual path is set with `exit-path prefer primary|standby|third`; `exit-path prefer auto` (or `--enable-fastest-path`) turns on choosing the fastest stable path with no fixed usual one. The automation keeps working as before ([standby-exit.md](standby-exit.md), in Russian) |
 | Standby EXIT | a heartbeat every 3-9 minutes, a tunnel check every 2-6 hours | cold standby: the delays are random, the tunnel opens by itself when the working path fails |
-| Exit through WARP | every 10 seconds, when enabled (`kalimera-deploy --resume --enable-exit-warp`) | the watchdog on every EXIT: while WARP is down, foreign traffic leaves directly from the server's own address and returns to WARP by itself; when Cloudflare does not answer WireGuard, the watchdog moves to the second WARP protocol, MASQUE; a Telegram message on every switch. When neither protocol answers on one of two EXIT servers while WARP works on the other, the watchdog and `cascade-check` suggest `exit-path prefer standby` or `exit-path prefer primary` ([exit-warp.md](exit-warp.md), in Russian) |
+| Exit through WARP | every 10 seconds, when enabled (`kalimera-deploy --resume --enable-exit-warp`) | the watchdog on every EXIT: while WARP is down, foreign traffic leaves directly from the server's own address and returns to WARP by itself; when WireGuard does not answer or keeps stalling, the watchdog tries the second WARP protocol, MASQUE; a Telegram message when lasting trouble starts and when it ends. When neither protocol answers on the EXIT that carries traffic while WARP works on another one, `cascade-check` names the command `exit-path prefer NAME` for the server where WARP works ([exit-warp.md](exit-warp.md), in Russian) |
 | Reverse probe | every 30 seconds on EXIT and every 10 seconds on ENTRY, when enabled (`kalimera-deploy --resume --enable-reverse-probe`) | an EXIT that cannot hear ENTRY sends it short requests; the path selector counts them and records in the path failure whether they arrived and whether the answers got back. Routing is not changed. On EXIT: `reverse-probe status` ([reverse-probe.md](reverse-probe.md), in Russian) |
 | Disk swap | at deploy and at every boot | switched off when the server has enough memory |
 | Local faults | every 5 minutes | `self-heal`: the action for the exact check that failed |
@@ -58,6 +73,8 @@ The cascade can be left alone for months. What happens without a human:
 | Hung kernel | at once | the server reboots itself after a panic; a hung system is rebooted by the watchdog, when the kernel has one |
 | Controller state backup | once a day and after a deploy | an encrypted file on EXIT and FRONT: ENTRY is restored from it on a new server |
 | Telegram digest | once a week | cascade state, self-healing count, new versions, reboot |
+| SOAX refusals | continuously, when the RU proxy is on | a service on ENTRY notices sites that SOAX refuses by its own policy (finance, government zones), checks them and sends them directly from ENTRY; entries are rechecked once a day. On ENTRY: `ru-proxy refused` ([proxy-refusals.md](proxy-refusals.md), in Russian) |
+| SOAX balance | once an hour, when SOAX auto-tuning is on and the key has the `account:read` scope | `soax-auto` on ENTRY reads the account credits, the daily spend and how long they last; when the balance runs low, a Telegram message (once, a reminder at most once a day, a message after a top-up). On ENTRY: `soax-auto balance` ([soax-auto.md](soax-auto.md#баланс-аккаунта-и-сообщения-в-telegram), in Russian) |
 
 **Reboot guards.** A server is not rebooted if it might not come back or not
 rejoin the cascade:
@@ -101,6 +118,201 @@ Where to look: `cascade-reboot status` (automation, next window, last
 decision), `cascade-reboot` (guards of every server without rebooting),
 `cascade-check` (self-healing summary, new versions, domain and certificate
 expiry, Telegram delivery, hang watchdog, memory shortage).
+
+## Planned works on a server
+
+`cascade-maintenance` takes a server out for maintenance: it checks the server
+before and after the works, moves traffic off an EXIT in advance, and pauses
+the server's alerts and self-healing for the duration. Works on another server
+are started and finished on ENTRY, because ENTRY chooses the traffic path.
+
+```bash
+cascade-maintenance start exit --minutes 45    # start works on the primary EXIT
+cascade-maintenance                            # are works in progress, how long is left
+cascade-maintenance finish                     # check the server and finish
+```
+
+The server is `entry`, `exit`, `exit2` (the standby EXIT), `exit3` (the third
+EXIT) or `front`. The same
+actions are in the `kalimera` menu: "Серверы каскада" → the server → "Начать
+плановые работы на этом сервере". Starting and finishing works pauses the
+server's Telegram messages and its self-healing, so on every server they ask
+for the sudo password. The state (`cascade-maintenance` alone) needs none.
+
+**Start.**
+
+1. The server is checked (`awg-health --strict`) and the result is remembered:
+   the check after the works is compared with it.
+2. Traffic is moved off the EXIT to the other EXIT (`exit-path works`). If the
+   other EXIT does not answer, the works do not start and nothing changes; to
+   start without moving traffic use `--keep-traffic`. When there is nowhere to
+   move traffic, the command says plainly what will stop: all foreign traffic
+   without another EXIT, the VLESS clients of this cascade for FRONT, all
+   clients of the cascade for ENTRY.
+3. A works mark is set on the server. While it is in force:
+   - the server sends none of its own Telegram messages: neither "status check
+     failed" nor "server restarted". A message about a foreign root SSH key is
+     still sent, also when the server's own check fails. Messages of the WARP
+     watchdog wait for the end of the works (for six hours at most);
+   - scheduled self-healing fixes nothing: it will not bring back a service you
+     stopped. `self-heal run` still works;
+   - the automatic cascade reboot is postponed. `cascade-reboot` refuses while
+     works started from ENTRY are in progress or a traffic move
+     (`exit-path works`) is set: works on one EXIT mean all foreign traffic
+     goes through the other one. To reboot regardless:
+     `cascade-reboot --yes --force`. Works started on an EXIT or FRONT itself
+     do not stop a manual reboot: `cascade-reboot` shows them as a row saying
+     the automatic reboot is postponed.
+4. What ENTRY itself does while the works are on an EXIT:
+   - traffic has been moved to the other EXIT: ENTRY watches itself as usual,
+     but the silence of the primary EXIT under works is not a failure -
+     `awg-health` says the handshake with it is not checked;
+   - traffic stays on the server under works (no other EXIT, `--keep-traffic`
+     on the EXIT that carries traffic, or the other EXIT does not answer
+     steadily yet): the mark is set on ENTRY as well, otherwise ENTRY would
+     report a tunnel failure and restart the tunnel. The command says so in
+     the row "Отметка на ENTRY"; a repeated `start` removes it once traffic
+     has moved.
+
+**Finish.** The server is checked again. If there are failures that were not
+there before the works, or the server did not answer, the works are not
+finished: traffic stays moved away and the command names the new failures. Fix
+them and repeat `cascade-maintenance finish`, or finish regardless with
+`finish --force` (exit code 3). Then the marks are removed and path selection
+returns to the usual rules: traffic returns to the server by itself once it
+has answered continuously for 15 minutes.
+
+Do not run `finish` while the server is still rebooting: wait until it answers
+(the cascade map or `cascade-check`). A connection that the server drops at
+login is treated by the ENTRY command channel as dangerous for Fail2Ban, and
+the channel closes itself for several hours; the server check then cannot be
+obtained, the works are finished with `finish --force`, and
+`kalimera-deploy --resume` brings the channel back.
+
+**Term.** Works always have a term: 60 minutes by default, `--minutes` sets
+another one, at most 720. A repeated `start` for the same server extends it.
+Forgotten works end by themselves: when the term runs out, the mark on the
+server and the traffic move stop applying, and `cascade-maintenance`, the
+cascade map and the login screen on ENTRY remind you that the server has not
+been checked after the works. A mark with a term beyond the longest one (for example,
+written while the server clock was wrong) is not in force.
+
+During the works:
+
+- the cascade map and the first menu screen name the server under works; its
+  silence over SSH and the failure of its tunnel are shown as remarks, not as a
+  failure of the cascade;
+- `cascade-maintenance` says where foreign traffic is now from the answer of
+  the path selector, not from the record made at the start: moved away from
+  the server, going through it (the other path does not answer), or "the move
+  has been lifted" (after `exit-path auto` or `exit-path works off`);
+- `cascade-check` shows the row "идут плановые работы" for that server;
+- Telegram gets a message at the start, at every extension of the term and at
+  the end - from ENTRY, and from a server where the works were started locally.
+
+Servers are taken out one at a time: works on another server do not start
+until the current ones are finished or their term has run out. Works do not
+start during a deploy. If `start` was interrupted, `cascade-maintenance` shows
+that the start is not complete and what has already changed; repeat `start` or
+run `finish`.
+
+On EXIT and FRONT `cascade-maintenance start` sets only that server's own mark
+(pausing its messages and self-healing): traffic is moved off it by ENTRY.
+
+**What the mark does not cover.** It is set on the server under works and,
+when traffic goes through that server, on ENTRY. The other servers know
+nothing about the works. During works on ENTRY, the EXIT and FRONT servers,
+which check their link to it, report the failure as usual - once the failure
+of their check has lasted eight minutes.
+
+`cascade-reboot` and the weekly window move traffic the same way before
+rebooting an EXIT when the cascade has more than one, and return path selection
+to the usual rules once the server has booted and the cascade has passed its
+check. If the server does not come back, traffic does not return to it until
+the mark's term ends (30 minutes); to lift it earlier: `exit-path works off`.
+A mark that you set yourself is neither changed nor removed by the reboot. To
+switch the move off: `cascade_reboot_drain_enabled: false` in
+`group_vars/all/main.yml`.
+
+## Managing EXIT through the tunnel
+
+ENTRY manages EXIT over SSH to its public address: that is how the deploy,
+`cascade-check`, `kalimera-on exit ...` commands and the works mark travel. A
+ban of the address or a TCP freeze towards the hoster's network closes that
+path, while the UDP tunnel may still work: traffic flows, but the server cannot
+be managed. For that case EXIT has a reserve management path - its address
+inside the tunnel.
+
+What is installed on EXIT for this (by an ordinary deploy, while the public
+path works):
+
+- UFW allows SSH on the tunnel interface only from ENTRY's address inside the
+  tunnel;
+- ENTRY's keys and the report user are accepted from two addresses: ENTRY's
+  public address and its address inside the tunnel;
+- Fail2Ban does not count logins from ENTRY's address inside the tunnel.
+
+The port, keys and commands are the same as on the public address. EXIT's host
+key is checked against the one recorded for its public address: a foreign
+server behind the tunnel address is refused. Cascade clients cannot reach
+EXIT's address inside the tunnel: ENTRY does not let them into the ENTRY-EXIT
+service network.
+
+What ENTRY does:
+
+- **`cascade-check` and the cascade map.** If the public address does not
+  answer over SSH or the report is cut short, the report is requested through
+  the tunnel. The server gets the remark "управление через туннель": it is
+  alive, but cannot be managed over its public address.
+- **`kalimera-on exit ...` commands.** Before a command, ENTRY checks whether
+  the SSH port of the public address opens. If it does not, and the port inside
+  the tunnel does, the command goes through the tunnel and says so in one line.
+  For 15 minutes after that, commands go through the tunnel at once; then the
+  public address is checked again. A refusal inside the tunnel does not close
+  the command channel.
+- **The deploy** does not go through the tunnel by itself. An ordinary
+  `kalimera-deploy --resume` stops before Ansible and names the flag:
+
+  ```bash
+  kalimera-deploy --resume --via-tunnel
+  ```
+
+  With the flag, an EXIT that does not answer on its public address (or
+  answers but does not pass volume) stays in the run and is managed through
+  the tunnel. The inventory is not changed.
+
+Limits of a run through the tunnel - everything that could break the tunnel
+itself:
+
+- only on ENTRY, only an ordinary apply, and only with the AmneziaWG kernel
+  module on the inter-server link. Together with any other operation
+  (component updates, switching features, replacing or adding servers) the
+  flag is refused before the first change. It combines only with
+  `--skip-unreachable`, for the case when the standby or third EXIT or FRONT
+  does not answer at all at the same time;
+- only on top of an inventory that has been applied in full: unapplied changes
+  may contain new tunnel keys;
+- the configuration of the tunnel itself is not changed. If the release
+  changes it, such a run installs it neither on ENTRY nor on EXIT: the tunnel
+  keeps working on the previous one, everything else is applied, and the
+  installer says so at the end. It is applied by an ordinary
+  `kalimera-deploy --resume` once the public address answers again;
+- the shared MTU is not changed: it is measured towards the public address,
+  which is exactly what does not answer.
+
+The tunnel of a path in cold standby is opened automatically and kept open
+while the command or the run lasts. If neither the public address nor the
+address inside the tunnel answers, everything works as before: the run stops
+and `cascade-check` shows a failure.
+
+Switch: `security_tunnel_management_enabled: false` in
+`group_vars/all/main.yml` or for one server in `hosts.yml`. It removes the UFW
+rule and the tunnel address from the key restrictions; ENTRY stops trying this
+path.
+
+The reserve path does not help when EXIT's address is closed entirely,
+together with UDP: then the tunnel does not work either, the other EXIT
+carries the traffic, and the server is replaced.
 
 ## Failures of the server itself
 

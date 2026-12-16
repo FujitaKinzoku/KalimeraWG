@@ -1,0 +1,75 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="744" viewBox="0 0 760 744" role="img" aria-labelledby="title">
+  <title id="title">Меню kalimera: состояние каскада и разделы действий</title>
+  <style>text { font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", "DejaVu Sans Mono", monospace; font-size: 12.13px; fill: #e6edf3; white-space: pre; } .bar { font-size: 12px; fill: #8b949e; }</style>
+  <rect x="0.5" y="0.5" width="759" height="743" rx="10" fill="#0d1117" stroke="#30363d"/>
+  <path d="M0.5,30 L759.5,30" stroke="#30363d" fill="none"/>
+  <path d="M10.5,0.5 H749.5 A10,10 0 0 1 759.5,10.5 V30 H0.5 V10.5 A10,10 0 0 1 10.5,0.5 z" fill="#161b22"/>
+  <circle cx="22" cy="15.0" r="4.5" fill="#484f58"/><circle cx="38" cy="15.0" r="4.5" fill="#484f58"/><circle cx="54" cy="15.0" r="4.5" fill="#484f58"/>
+  <text x="380.0" y="19.0" text-anchor="middle" class="bar">kalimera</text>
+  <text x="16.00" y="73.62" fill="#bc8cff" font-weight="700" textLength="72.80" lengthAdjust="spacingAndGlyphs">KalimeraWG</text>
+  <text x="96.08" y="73.62" fill="#8b949e" textLength="14.56" lengthAdjust="spacingAndGlyphs">· </text>
+  <text x="110.64" y="73.62" fill="#f0f6fc" font-weight="700" textLength="29.12" lengthAdjust="spacingAndGlyphs">меню</text>
+  <text x="634.80" y="73.62" fill="#8b949e" textLength="101.92" lengthAdjust="spacingAndGlyphs">ENTRY · v4.0.0</text>
+  <path d="M16.00,87.05 L736.72,87.05" stroke="#8b949e" stroke-width="2" fill="none"/>
+  <rect x="16.00" y="114.95" width="3.64" height="13.09" fill="#bc8cff"/>
+  <text x="30.56" y="125.28" fill="#39c5cf" font-weight="700" textLength="43.68" lengthAdjust="spacingAndGlyphs">КАСКАД</text>
+  <path d="M81.52,121.49 L525.60,121.49" stroke="#8b949e" stroke-width="1" fill="none"/>
+  <text x="532.88" y="125.28" fill="#8b949e" textLength="203.84" lengthAdjust="spacingAndGlyphs">связь проверена 14:05:00 UTC</text>
+  <text x="30.56" y="142.50" fill="#8b949e" textLength="87.36" lengthAdjust="spacingAndGlyphs">Путь трафика</text>
+  <text x="147.04" y="142.50" textLength="407.68" lengthAdjust="spacingAndGlyphs">клиент AmneziaWG → ENTRY → EXIT третий → WARP → интернет</text>
+  <text x="30.56" y="159.72" fill="#8b949e" textLength="36.40" lengthAdjust="spacingAndGlyphs">FRONT</text>
+  <circle cx="150.68" cy="155.93" r="3.06" fill="#3fb950" stroke="#3fb950" stroke-width="1.2"/>
+  <text x="161.60" y="159.72" textLength="538.72" lengthAdjust="spacingAndGlyphs">SSH отвечает 43 мс · трафик: приём на ENTRY активен · ревизия df7eeabd21b9</text>
+  <text x="30.56" y="176.94" fill="#8b949e" textLength="36.40" lengthAdjust="spacingAndGlyphs">ENTRY</text>
+  <circle cx="150.68" cy="173.15" r="3.06" fill="#3fb950" stroke="#3fb950" stroke-width="1.2"/>
+  <text x="161.60" y="176.94" textLength="247.52" lengthAdjust="spacingAndGlyphs">этот сервер · ревизия df7eeabd21b9</text>
+  <text x="30.56" y="194.16" fill="#8b949e" textLength="94.64" lengthAdjust="spacingAndGlyphs">EXIT основной</text>
+  <circle cx="150.68" cy="190.37" r="3.06" fill="#3fb950" stroke="#3fb950" stroke-width="1.2"/>
+  <text x="161.60" y="194.16" textLength="509.60" lengthAdjust="spacingAndGlyphs">SSH отвечает 41 мс · трафик: холодный резерв, туннель закрыт · ревизия</text>
+  <text x="161.60" y="211.38" textLength="87.36" lengthAdjust="spacingAndGlyphs">df7eeabd21b9</text>
+  <text x="30.56" y="228.60" fill="#8b949e" textLength="101.92" lengthAdjust="spacingAndGlyphs">EXIT резервный</text>
+  <circle cx="150.68" cy="224.81" r="3.06" fill="#3fb950" stroke="#3fb950" stroke-width="1.2"/>
+  <text x="161.60" y="228.60" textLength="509.60" lengthAdjust="spacingAndGlyphs">SSH отвечает 38 мс · трафик: холодный резерв, туннель закрыт · ревизия</text>
+  <text x="161.60" y="245.82" textLength="87.36" lengthAdjust="spacingAndGlyphs">df7eeabd21b9</text>
+  <text x="30.56" y="263.04" fill="#8b949e" textLength="80.08" lengthAdjust="spacingAndGlyphs">EXIT третий</text>
+  <circle cx="150.68" cy="259.25" r="3.06" fill="#3fb950" stroke="#3fb950" stroke-width="1.2"/>
+  <text x="161.60" y="263.04" textLength="495.04" lengthAdjust="spacingAndGlyphs">SSH отвечает 47 мс · трафик: несёт трафик · задержка 29 мс · ревизия</text>
+  <text x="161.60" y="280.26" textLength="87.36" lengthAdjust="spacingAndGlyphs">df7eeabd21b9</text>
+  <text x="30.56" y="297.48" fill="#8b949e" textLength="29.12" lengthAdjust="spacingAndGlyphs">Итог</text>
+  <circle cx="150.68" cy="293.69" r="3.06" fill="#3fb950" stroke="#3fb950" stroke-width="1.2"/>
+  <text x="161.60" y="297.48" textLength="473.20" lengthAdjust="spacingAndGlyphs">каскад: серверы отвечают · трафик через EXIT идёт · замечаний нет</text>
+  <text x="37.84" y="331.92" fill="#bc8cff" font-weight="700">1</text>
+  <text x="59.68" y="331.92" fill="#f0f6fc" font-weight="700" textLength="123.76" lengthAdjust="spacingAndGlyphs">Серверы каскада ›</text>
+  <text x="59.68" y="349.14" fill="#8b949e" textLength="371.28" lengthAdjust="spacingAndGlyphs">состояние всей цепочки и действия на каждом сервере</text>
+  <text x="37.84" y="366.36" fill="#bc8cff" font-weight="700">2</text>
+  <text x="59.68" y="366.36" fill="#f0f6fc" font-weight="700" textLength="160.16" lengthAdjust="spacingAndGlyphs">Состояние и проверка ›</text>
+  <text x="59.68" y="383.58" fill="#8b949e" textLength="327.60" lengthAdjust="spacingAndGlyphs">экраны состояния и проверки, ничего не меняют</text>
+  <text x="37.84" y="400.80" fill="#bc8cff" font-weight="700">3</text>
+  <text x="59.68" y="400.80" fill="#f0f6fc" font-weight="700" textLength="87.36" lengthAdjust="spacingAndGlyphs">Устройства ›</text>
+  <text x="59.68" y="418.02" fill="#8b949e" textLength="487.76" lengthAdjust="spacingAndGlyphs">телефоны и компьютеры: добавить, выдать профиль или ссылку, удалить</text>
+  <text x="37.84" y="435.24" fill="#bc8cff" font-weight="700">4</text>
+  <text x="59.68" y="435.24" fill="#f0f6fc" font-weight="700" textLength="131.04" lengthAdjust="spacingAndGlyphs">Сайты и маршруты ›</text>
+  <text x="59.68" y="452.46" fill="#8b949e" textLength="298.48" lengthAdjust="spacingAndGlyphs">каким путём идут сайты и как это изменить</text>
+  <text x="37.84" y="469.68" fill="#bc8cff" font-weight="700">5</text>
+  <text x="59.68" y="469.68" fill="#f0f6fc" font-weight="700" textLength="131.04" lengthAdjust="spacingAndGlyphs">Выход в интернет ›</text>
+  <text x="59.68" y="486.90" fill="#8b949e" textLength="276.64" lengthAdjust="spacingAndGlyphs">пути до EXIT, WARP и российский прокси</text>
+  <text x="37.84" y="504.12" fill="#bc8cff" font-weight="700">6</text>
+  <text x="59.68" y="504.12" fill="#f0f6fc" font-weight="700" textLength="36.40" lengthAdjust="spacingAndGlyphs">DNS ›</text>
+  <text x="59.68" y="521.34" fill="#8b949e" textLength="123.76" lengthAdjust="spacingAndGlyphs">резолверы каскада</text>
+  <text x="37.84" y="538.56" fill="#bc8cff" font-weight="700">7</text>
+  <text x="59.68" y="538.56" fill="#f0f6fc" font-weight="700" textLength="196.56" lengthAdjust="spacingAndGlyphs">Обновление и обслуживание ›</text>
+  <text x="59.68" y="555.78" fill="#8b949e" textLength="371.28" lengthAdjust="spacingAndGlyphs">обновления, deploy, перезагрузка, копия контроллера</text>
+  <text x="37.84" y="573.00" fill="#bc8cff" font-weight="700">8</text>
+  <text x="59.68" y="573.00" fill="#f0f6fc" font-weight="700" textLength="123.76" lengthAdjust="spacingAndGlyphs">Функции каскада ›</text>
+  <text x="59.68" y="590.22" fill="#8b949e" textLength="495.04" lengthAdjust="spacingAndGlyphs">включить или выключить возможности каскада; каждое действие - deploy</text>
+  <text x="37.84" y="607.44" fill="#bc8cff" font-weight="700">9</text>
+  <text x="59.68" y="607.44" fill="#f0f6fc" font-weight="700" textLength="50.96" lengthAdjust="spacingAndGlyphs">FRONT ›</text>
+  <text x="59.68" y="624.66" fill="#8b949e" textLength="262.08" lengthAdjust="spacingAndGlyphs">проверка, замена сервера, маскировка</text>
+  <text x="30.56" y="641.88" fill="#bc8cff" font-weight="700" textLength="14.56" lengthAdjust="spacingAndGlyphs">10</text>
+  <text x="59.68" y="641.88" fill="#f0f6fc" font-weight="700" textLength="203.84" lengthAdjust="spacingAndGlyphs">Безопасность и уведомления ›</text>
+  <text x="59.68" y="659.10" fill="#8b949e" textLength="356.72" lengthAdjust="spacingAndGlyphs">Fail2Ban, ключи SSH, хранилище секретов, Telegram</text>
+  <text x="30.56" y="676.32" fill="#bc8cff" font-weight="700" textLength="14.56" lengthAdjust="spacingAndGlyphs">11</text>
+  <text x="59.68" y="676.32" fill="#f0f6fc" font-weight="700" textLength="123.76" lengthAdjust="spacingAndGlyphs">Как устроено меню</text>
+  <text x="30.56" y="710.76" fill="#8b949e" textLength="436.80" lengthAdjust="spacingAndGlyphs">номер - выбрать · /слово - поиск · Enter - назад · q - выход</text>
+  <text x="30.56" y="727.98">&gt;</text>
+</svg>

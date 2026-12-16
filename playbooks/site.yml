@@ -19,6 +19,36 @@
       changed_when: false
       when: awg_adoption_mode == 'apply'
 
+    # Ревизия конфигурации (scripts/lib/cascade_state.py): установщик передаёт
+    # её при каждом полном применении. В начале сервер записывает, какую ревизию
+    # начал получать, в конце последнего play - что получил её целиком. Отметка
+    # «начато» с другой ревизией, чем «применено», значит, что запуск на этом
+    # сервере до конца не дошёл: это показывают cascade-check и kalimera-status.
+    - name: Каталог отметок ревизии конфигурации
+      ansible.builtin.file:
+        path: /etc/kalimera
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+      when:
+        - awg_adoption_mode == 'apply'
+        - kalimera_revision_id is defined
+        - awg_node_role | default('') in ['entry', 'exit', 'front']
+
+    - name: Отметка начатого применения ревизии конфигурации
+      ansible.builtin.copy:
+        dest: /etc/kalimera/revision-attempt.json
+        content: "{{ lookup('ansible.builtin.template', playbook_dir ~ '/tasks/revision-mark.json.j2') }}"
+        owner: root
+        group: root
+        mode: "0644"
+      changed_when: false
+      when:
+        - awg_adoption_mode == 'apply'
+        - kalimera_revision_id is defined
+        - awg_node_role | default('') in ['entry', 'exit', 'front']
+
     - name: Проверка системного DNS до изменения состояния серверов
       ansible.builtin.shell: |
         set -Eeuo pipefail
@@ -124,13 +154,47 @@
     # ENTRY с резервным EXIT измеряет путь до обоих серверов и отвечает на ICMP
     # каждому из них. Общий MTU каскада - наименьший из всех измерений: размер
     # пакета клиента обязан проходить по любому из двух путей.
+    # Запуск с отложенным сервером (kalimera-deploy --resume --skip-unreachable):
+    # резервный EXIT не отвечает, в измерении он не участвует. Иначе ENTRY измерил
+    # бы до него наименьший размер и занизил MTU всего каскада.
+    awg_mtu_standby_deferred: >-
+      {{ ((groups['exit'] | default([]))[1:] | intersect(kalimera_deferred_hosts | default([]))) | length > 0 }}
     awg_mtu_peer_ipv4s: >-
       {{ [security_interserver_peer_ipv4] +
          ([entry_standby_exit_public_ipv4]
           if (awg_node_role | default('') == 'entry' and
-              entry_standby_exit_enabled | default(false) | bool) else []) }}
+              entry_standby_exit_enabled | default(false) | bool and
+              not (awg_mtu_standby_deferred | bool)) else []) +
+         ([entry_third_exit_public_ipv4]
+          if (awg_node_role | default('') == 'entry' and
+              entry_third_exit_enabled | default(false) | bool and
+              not (awg_mtu_standby_deferred | bool)) else []) }}
+    # reject, а не difference: порядок серверов остаётся прежним.
     awg_mtu_participants: >-
-      {{ (groups['entry'] | default([])) + (groups['exit'] | default([])) }}
+      {{ ((groups['entry'] | default([])) + (groups['exit'] | default([])))
+         | reject('in', kalimera_deferred_hosts | default([])) | list }}
+    # Общий MTU сам меняется только вниз. Измеренное значение выше действующего
+    # ничего не чинит, а его применение перезапускает все интерфейсы AmneziaWG
+    # на ENTRY и туннель на EXIT: клиенты теряют связь из-за обычного запуска.
+    # Вниз - сразу: путь, который перестал пропускать прежний размер, рвёт
+    # крупные пакеты. Поднять MTU до измеренного: kalimera-deploy --resume
+    # --raise-mtu (awg_mtu_raise). awg_mtu_keep_stable: false - как раньше,
+    # применяется любое измеренное значение.
+    awg_mtu_hold_ceiling: >-
+      {{ (awg_mtu_standby_deferred | bool) or
+         ((awg_mtu_keep_stable | default(true) | bool) and not (awg_mtu_raise | default(false) | bool)) }}
+    # Запуск через туннель (--via-tunnel): публичный адрес EXIT, к которому идёт
+    # измерение, как раз не отвечает, и оно дало бы заниженное значение. Общий
+    # MTU остаётся действующим: меньший MTU применился бы сразу и остался бы
+    # после возврата публичного пути.
+    awg_mtu_frozen: "{{ (kalimera_tunnel_managed_hosts | default([])) | length > 0 }}"
+    # Чьё действующее значение служит потолком. При пропущенном резервном EXIT -
+    # всех участников, как и раньше. Для правила «сам только вниз» - одного ENTRY:
+    # на EXIT, который раньше стоял в другом каскаде, мог остаться чужой файл с
+    # меньшим значением, и оно занизило бы MTU всего каскада.
+    awg_mtu_ceiling_hosts: >-
+      {{ awg_mtu_participants if (awg_mtu_standby_deferred | bool)
+         else (awg_mtu_participants | select('in', groups['entry'] | default([])) | list) }}
   tasks:
     - name: Установка средства безопасного измерения MTU
       ansible.builtin.apt:
@@ -270,8 +334,12 @@
             # Размер считается проходящим, если ответил хотя бы один пакет из трёх.
             # С одним пакетом единственная потеря на линии занижала результат, и
             # deploy в такой момент понижал MTU всего каскада до следующего запуска.
+            # Отказ подтверждается второй серией: потеря всех трёх пакетов при
+            # потерях на линии тоже занижала MTU, а ложного «проходит» не бывает.
             fits() {
-              ping -4 -c 3 -i 0.2 -W 1 -M do -s "$1" "$peer" >/dev/null 2>&1
+              ping -4 -c 3 -i 0.2 -W 1 -M do -s "$1" "$peer" >/dev/null 2>&1 && return 0
+              sleep 1
+              ping -4 -c 5 -i 0.2 -W 1 -M do -s "$1" "$peer" >/dev/null 2>&1
             }
             result=""
             for peer in "${peers[@]}"; do
@@ -381,6 +449,73 @@
         - awg_adoption_mode == 'apply'
         - awg_node_role | default('') in ['entry', 'exit']
 
+    # Измеренное значение запоминается до ограничения ниже: по нему установщик
+    # сообщает, что путь позволяет MTU больше действующего.
+    - name: Измеренный общий MTU до ограничения прежним значением
+      ansible.builtin.set_fact:
+        awg_mtu_measured_effective: "{{ awg3_shared_effective_mtu | int }}"
+      when:
+        - awg_adoption_mode == 'apply'
+        - awg_node_role | default('') in ['entry', 'exit']
+
+    # Новый общий MTU не поднимается выше действующего в двух случаях. Первый:
+    # MTU сам меняется только вниз (awg_mtu_hold_ceiling выше). Второй: путь до
+    # отложенного резервного EXIT в этом запуске не измерен, а прежний общий MTU
+    # учитывал и его - после возврата резервного EXIT пакеты клиента могли бы не
+    # пройти по его пути; здесь не помогает и --raise-mtu.
+    - name: Чтение действующего согласованного MTU
+      ansible.builtin.slurp:
+        path: /var/lib/awg-iac/mtu.yml
+      register: awg_mtu_previous_file
+      failed_when: false
+      when:
+        - awg_adoption_mode == 'apply'
+        - awg_node_role | default('') in ['entry', 'exit']
+        - (awg_mtu_hold_ceiling | bool) or (awg_mtu_frozen | bool)
+
+    # Файл читается построчно, а не как YAML: теперь он нужен при каждом обычном
+    # запуске, и повреждённый файл не должен останавливать deploy. Строка, которую
+    # разобрать нельзя, значит «действующего значения нет».
+    - name: Действующий согласованный MTU этого сервера
+      ansible.builtin.set_fact:
+        awg_mtu_previous_transit: >-
+          {{ ((awg_mtu_previous_file.content | b64decode
+               | regex_findall('(?m)^transit_mtu:[ ]*([0-9]{1,5})[ ]*$') | first | default(0))
+              | int) if (awg_mtu_previous_file.content is defined) else 0 }}
+        awg_mtu_previous_outer: >-
+          {{ ((awg_mtu_previous_file.content | b64decode
+               | regex_findall('(?m)^shared_outer_pmtu:[ ]*([0-9]{1,5})[ ]*$') | first | default(0))
+              | int) if (awg_mtu_previous_file.content is defined) else 0 }}
+      when:
+        - awg_adoption_mode == 'apply'
+        - awg_node_role | default('') in ['entry', 'exit']
+        - (awg_mtu_hold_ceiling | bool) or (awg_mtu_frozen | bool)
+
+    - name: Общий MTU не выше действующего
+      ansible.builtin.set_fact:
+        awg3_shared_effective_mtu: >-
+          {{ ((awg_mtu_ceiling_hosts | map('extract', hostvars, 'awg_mtu_previous_transit')
+               | map('int') | select('gt', 0) | list) | min)
+             if ((awg_mtu_frozen | bool) and
+                 (awg_mtu_ceiling_hosts | map('extract', hostvars, 'awg_mtu_previous_transit')
+                  | map('int') | select('gt', 0) | list | length > 0))
+             else (([awg3_shared_effective_mtu | int] +
+                    (awg_mtu_ceiling_hosts | map('extract', hostvars, 'awg_mtu_previous_transit')
+                     | map('int') | select('gt', 0) | list)) | min) }}
+        awg3_shared_outer_pmtu: >-
+          {{ ((awg_mtu_ceiling_hosts | map('extract', hostvars, 'awg_mtu_previous_outer')
+               | map('int') | select('gt', 0) | list) | min)
+             if ((awg_mtu_frozen | bool) and
+                 (awg_mtu_ceiling_hosts | map('extract', hostvars, 'awg_mtu_previous_outer')
+                  | map('int') | select('gt', 0) | list | length > 0))
+             else (([awg3_shared_outer_pmtu | int] +
+                    (awg_mtu_ceiling_hosts | map('extract', hostvars, 'awg_mtu_previous_outer')
+                     | map('int') | select('gt', 0) | list)) | min) }}
+      when:
+        - awg_adoption_mode == 'apply'
+        - awg_node_role | default('') in ['entry', 'exit']
+        - (awg_mtu_hold_ceiling | bool) or (awg_mtu_frozen | bool)
+
     - name: Создание каталога состояния MTU
       ansible.builtin.file:
         path: /var/lib/awg-iac
@@ -411,6 +546,7 @@
           transit_mtu: {{ awg3_shared_effective_mtu }}
           client_mtu: {{ [awg3_shared_effective_mtu | int, 1380] | min }}
           mobile_client_mtu: {{ [awg3_shared_effective_mtu | int, 1380] | min }}
+          measured_transit_mtu: {{ awg_mtu_measured_effective }}
         owner: root
         group: root
         mode: "0644"
@@ -427,6 +563,7 @@
           client_mtu: {{ [awg3_shared_effective_mtu | int, 1380] | min }}
           legacy_client_mtu: {{ [awg3_shared_effective_mtu | int, 1280] | min }}
           mobile_client_mtu: {{ [awg3_shared_effective_mtu | int, 1380] | min }}
+          measured_transit_mtu: {{ awg_mtu_measured_effective }}
         mode: "0600"
       delegate_to: localhost
       become: false
@@ -472,6 +609,10 @@
       when: awg_adoption_mode == 'apply'
     - role: awg3_mobile
       when: awg_adoption_mode == 'apply'
+    # До sing_box: сессия SOAX создаётся раньше, чем sing-box начнёт
+    # подключаться под её именем (docs/soax-auto.md).
+    - role: entry_soax_auto
+      when: awg_adoption_mode == 'apply'
     - role: sing_box
       when: awg_adoption_mode == 'apply'
     - role: entry_routing
@@ -497,6 +638,10 @@
     # После health: к этому моменту все переменные ролей (например, адрес ENTRY
     # для FRONT из роли front) известны и попадают в отчёт kalimera-report.
     - role: cascade_check
+      when: awg_adoption_mode == 'apply'
+    # Последней: к этому моменту известны переменные всех ролей сервера, и значения
+    # конфигурации записываются такими, какими их получили сами роли (kalimera-settings).
+    - role: settings
       when: awg_adoption_mode == 'apply'
   post_tasks:
     - name: Передача закреплённых версий AmneziaWG управляющему компьютеру
@@ -562,6 +707,10 @@
       when: awg_adoption_mode == 'apply'
     - role: cascade_check
       when: awg_adoption_mode == 'apply'
+    # Последней: к этому моменту известны переменные всех ролей сервера, и значения
+    # конфигурации записываются такими, какими их получили сами роли (kalimera-settings).
+    - role: settings
+      when: awg_adoption_mode == 'apply'
 
 # Опциональный третий узел (docs/front-relay.md) - группа `front` в inventory
 # по умолчанию пуста, play выполняется 0 раз и ничего не меняет, если фича
@@ -580,10 +729,14 @@
     - name: Сбор сведений о FRONT сервере
       ansible.builtin.setup:
 
+    # Интерфейс - слово после dev, а не пятое поле: у маршрутов вида
+    # «default dev eth0 scope link» и «default nhid 12 via ... dev eth0» на пятом
+    # месте стоят link и адрес шлюза. awk дочитывает вывод до конца (pipefail).
     - name: Определение внешнего интерфейса FRONT
       ansible.builtin.shell: |
         set -Eeuo pipefail
-        ip -4 route show default | awk 'NR == 1 {print $5}'
+        ip -4 route show default |
+          awk '!found {for (i = 1; i < NF; i++) if ($i == "dev") {print $(i + 1); found = 1; break}}'
       args:
         executable: /bin/bash
       register: front_wan_interface_probe
@@ -592,6 +745,18 @@
     - name: Выбор внешнего интерфейса FRONT
       ansible.builtin.set_fact:
         exit_wan_interface: "{{ front_wan_interface_probe.stdout | trim }}"
+
+    # До сброса UFW: правила SSH и 80/443 привязаны к этому интерфейсу, и с
+    # несуществующим именем доступ к серверу закрылся бы.
+    - name: Проверка внешнего интерфейса FRONT
+      ansible.builtin.assert:
+        quiet: true
+        that:
+          - exit_wan_interface | length > 0
+          - exit_wan_interface in ansible_facts.interfaces
+        fail_msg: >-
+          Не удалось определить пригодный WAN-интерфейс FRONT по основному маршруту
+          (ip -4 route show default): получено «{{ exit_wan_interface }}».
 
     - name: Проверка служб перед защищённой установкой
       ansible.builtin.service_facts:
@@ -622,6 +787,10 @@
     - role: health
       when: awg_adoption_mode == 'apply'
     - role: cascade_check
+      when: awg_adoption_mode == 'apply'
+    # Последней: к этому моменту известны переменные всех ролей сервера, и значения
+    # конфигурации записываются такими, какими их получили сами роли (kalimera-settings).
+    - role: settings
       when: awg_adoption_mode == 'apply'
 
 - name: Проверка DNS зарубежной ветки через рекурсивный резолвер EXIT
@@ -745,6 +914,31 @@
         - apt-daily.timer
         - apt-daily-upgrade.timer
       when: awg_restore_apt | default(true) | bool
+
+    # Все роли применены: сервер записывает ревизию как действующую и убирает
+    # отметку «начато».
+    - name: Отметка применённой ревизии конфигурации
+      ansible.builtin.copy:
+        dest: /etc/kalimera/revision.json
+        content: "{{ lookup('ansible.builtin.template', playbook_dir ~ '/tasks/revision-mark.json.j2') }}"
+        owner: root
+        group: root
+        mode: "0644"
+      changed_when: false
+      when:
+        - awg_adoption_mode | default('') == 'apply'
+        - kalimera_revision_id is defined
+        - awg_node_role | default('') in ['entry', 'exit', 'front']
+
+    - name: Снятие отметки начатого применения ревизии
+      ansible.builtin.file:
+        path: /etc/kalimera/revision-attempt.json
+        state: absent
+      changed_when: false
+      when:
+        - awg_adoption_mode | default('') == 'apply'
+        - kalimera_revision_id is defined
+        - awg_node_role | default('') in ['entry', 'exit', 'front']
 
     - name: Снятие отметки идущего deploy
       ansible.builtin.file:

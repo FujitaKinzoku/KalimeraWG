@@ -19,6 +19,7 @@ import unittest
 from pathlib import Path
 
 import jinja2
+import yaml
 
 ROOT = Path(__file__).parents[1]
 REPORT = ROOT / "roles" / "cascade_check" / "templates" / "kalimera-report.sh.j2"
@@ -577,9 +578,17 @@ class CascadeCheckTests(unittest.TestCase):
         self.assertIn("CDN не используется в каскаде", result.stdout)
         self.assertIn("в каскаде не используется", result.stdout)
 
-    def fake_curl(self, output: str, exit_code: int = 0) -> None:
+    def fake_curl(self, output: str, exit_code: int = 0, *, http_output: str = "", http_exit: int = 7) -> None:
+        # Адрес - последний аргумент curl: запрос по http:// получает свой ответ
+        # (по умолчанию порт 80 не отвечает, как curl с кодом 7), по https:// -
+        # основной.
         curl = self.fakebin / "curl"
-        curl.write_text(f"#!/bin/sh\nprintf '%s' '{output}'\nexit {exit_code}\n", encoding="utf-8")
+        curl.write_text(
+            "#!/bin/sh\nfor arg; do last=$arg; done\n"
+            f"case \"$last\" in http://*) printf '%s' '{http_output}'; exit {http_exit} ;; esac\n"
+            f"printf '%s' '{output}'\nexit {exit_code}\n",
+            encoding="utf-8",
+        )
         curl.chmod(0o755)
 
     def test_cdn_rows_split_dns_network_and_http(self) -> None:
@@ -591,7 +600,8 @@ class CascadeCheckTests(unittest.TestCase):
         self.assertEqual(
             result.stdout,
             row("CDN", "OK", "CDN: DNS имени", "разрешение за 320 мс через резолвер ENTRY", "", "320")
-            + row("CDN", "OK", "CDN: TLS и HTTPS", "TCP 2 мс, TLS 31 мс, ответ 104 мс, HTTP 200", "", "458"),
+            + row("CDN", "OK", "CDN: TLS и HTTPS", "TCP 2 мс, TLS 31 мс, ответ 104 мс, HTTP 200", "", "458")
+            + row("CDN", "OK", "CDN: запрос по HTTP", "порт 80 не отвечает, домен доступен только по HTTPS"),
         )
 
     def test_cdn_rows_report_failure_without_dns_row(self) -> None:
@@ -600,6 +610,49 @@ class CascadeCheckTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("CDN\tFAIL\tCDN: TLS и HTTPS", result.stdout)
         self.assertNotIn("CDN: DNS имени", result.stdout)
+        # Без ответа по HTTPS про HTTP ничего не утверждается.
+        self.assertNotIn("CDN: запрос по HTTP", result.stdout)
+
+    def test_cdn_answering_plain_http_is_a_warning(self) -> None:
+        hint = ("в настройках ресурса CDN включите переадресацию клиентов с HTTP на HTTPS "
+                "(Yandex Cloud CDN: «Переадресация клиентов» → «С HTTP на HTTPS»)")
+        https = "200 0.320596 0.322997 0.354000 0.458131"
+        cases = {
+            # Edge CDN отдаёт страницу по обычному HTTP - так было на живом каскаде.
+            ("200 ", 0): (
+                "WARN", "отдаёт страницу по HTTP (HTTP 200) без перехода на HTTPS: между посетителем и CDN нет шифрования",
+                hint),
+            # Ошибка по HTTP - не страница, но HTTP всё равно открыт без перехода.
+            ("404 ", 0): ("WARN", "отвечает по HTTP (HTTP 404) без перехода на HTTPS", hint),
+            ("403 ", 0): ("WARN", "отвечает по HTTP (HTTP 403) без перехода на HTTPS", hint),
+            # Перенаправление на HTTPS того же домена - норма, и с явным портом 443.
+            ("301 https://cdn.example.invalid/", 0): ("OK", "перенаправляется на HTTPS (HTTP 301)", ""),
+            ("308 https://cdn.example.invalid/", 0): ("OK", "перенаправляется на HTTPS (HTTP 308)", ""),
+            ("301 https://cdn.example.invalid:443/", 0): ("OK", "перенаправляется на HTTPS (HTTP 301)", ""),
+            # Похожее имя - не тот же домен.
+            ("301 https://cdn.example.invalid.evil.test/", 0): (
+                "WARN", "HTTP 301 ведёт не на https://cdn.example.invalid/, а на https://cdn.example.invalid.evil.test/",
+                hint),
+            # Перенаправление на другой домен (origin) или снова на HTTP - замечание.
+            ("301 https://origin.example.invalid/", 0): (
+                "WARN", "HTTP 301 ведёт не на https://cdn.example.invalid/, а на https://origin.example.invalid/", hint),
+            ("302 http://cdn.example.invalid/x", 0): (
+                "WARN", "HTTP 302 ведёт не на https://cdn.example.invalid/, а на http://cdn.example.invalid/x", hint),
+            ("301 ", 0): ("WARN", "HTTP 301 ведёт не на https://cdn.example.invalid/, а на пустой адрес", hint),
+            # Порт 80 закрыт или молчит.
+            ("", 7): ("OK", "порт 80 не отвечает, домен доступен только по HTTPS", ""),
+            ("000 ", 28): ("OK", "порт 80 не отвечает, домен доступен только по HTTPS", ""),
+        }
+        for (http_output, http_exit), (status, text, expected_hint) in cases.items():
+            with self.subTest(http_output=http_output, http_exit=http_exit):
+                self.rows.write_text("", encoding="utf-8")
+                self.fake_curl(https, http_output=http_output, http_exit=http_exit)
+                result = self.run_body("cdn_rows\ncat \"$rows_file\"\n")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertTrue(
+                    result.stdout.endswith(row("CDN", status, "CDN: запрос по HTTP", text, expected_hint)),
+                    result.stdout,
+                )
 
     def test_block_is_identical_to_awg_health(self) -> None:
         self.assertEqual(
@@ -744,6 +797,45 @@ class CascadeCheckTests(unittest.TestCase):
         self.assertEqual([item[1] for item in rows], ["OK", "OK", "OK", "OK"])
         self.assertEqual(rows[2][2], "пути до EXIT: предпочитаемый путь: резервный EXIT (exit-path prefer standby)")
         self.assertEqual(rows[3][2], "пути до EXIT: зарубежный трафик идёт через резервный EXIT")
+
+    def test_fastest_path_takes_the_exit_that_carries_the_traffic_as_usual(self) -> None:
+        tool = self.dir / "exit-path"
+        values = cascade_values(self.dir, self.key)
+        values.update(cascade_check_standby_present=True, entry_exit_path_command_path=str(tool))
+        self.script.write_text(render(CASCADE, **values), encoding="utf-8")
+        body = 'path_rows\nprintf \'%s %s\\n\' "$preferred_exit" "$fastest_path"\n'
+        report = (
+            "#!/bin/sh\n"
+            "printf 'OK\\tосновной EXIT: отвечает 3 из 3 проверочных адресов\\n'\n"
+            "printf 'INFO\\tвыбор пути: самый быстрый и устойчивый (exit-path prefer auto)\\n'\n"
+            "printf 'OK\\tзарубежный трафик идёт через {server}\\n'\n"
+        )
+        tool.write_text(report.format(server="резервный EXIT"), encoding="utf-8")
+        tool.chmod(0o755)
+        self.assertEqual(self.run_body(body).stdout, "standby true\n")
+        tool.write_text(report.format(server="основной EXIT"), encoding="utf-8")
+        self.assertEqual(self.run_body(body).stdout, "primary true\n")
+        # Без режима строка о трафике обычный путь не меняет: его называет prefer.
+        tool.write_text(report.replace("выбор пути", "что-то ещё").format(server="резервный EXIT"),
+                        encoding="utf-8")
+        self.assertEqual(self.run_body(body).stdout, "primary false\n")
+
+    def test_warp_advice_in_the_fastest_mode_names_what_the_pin_turns_off(self) -> None:
+        before = row("EXIT", *self.WARP_WORKS) + row("EXIT2", *self.WARP_SILENT)
+        self.rows.write_text(before, encoding="utf-8")
+        result = self.run_body('preferred_exit=standby\nfastest_path=true\nwarp_prefer_row\ncat "$rows_file"\n')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        added = [line.split("\t") for line in result.stdout[len(before):].splitlines()]
+        self.assertEqual(
+            added,
+            [[
+                "ENTRY", "WARN", "выход через WARP работает только на основном EXIT",
+                "трафик идёт через резервный EXIT как самый быстрый путь и выходит с его собственного адреса",
+                "вести трафик через основной EXIT постоянно, на ENTRY: exit-path prefer primary (выбор самого "
+                "быстрого пути при этом выключится; вернуть: exit-path prefer auto); описание: docs/standby-exit.md",
+                "",
+            ]],
+        )
 
     def test_warp_comparison_runs_after_both_exit_reports(self) -> None:
         text = self.script.read_text(encoding="utf-8")
@@ -1106,7 +1198,64 @@ class KalimeraReportTests(unittest.TestCase):
         start = text.index("check_minor 'прослушивание российского DoH' dns_resolves_a ")
         block = text[text.rindex("{% if", 0, start):text.index("{% endif %}", start)]
         self.assertIn("(entry_ru_proxy_scope | default('all')) == 'selected'", block)
-        self.assertIn("{% else %}\n    check 'прослушивание российского DoH' dns_resolves_a ", block)
+        self.assertIn("{% else %}\n    check 'прослушивание российского DoH' unless_ru_proxy_failopen dns_resolves_a ",
+                      block)
+
+    def proxy_dns_checks(self, scope: str, strict: bool, failopen: bool = False) -> str:
+        """Блок проверки DoH из awg-health с подставными dig и ss: SOAX отказывает адресу DoH."""
+        bash = shutil.which("bash")
+        if bash is None or os.name == "nt":
+            self.skipTest("нужен bash на Linux")
+        text = AWG_HEALTH.read_text(encoding="utf-8")
+        start = text.index("check_minor 'прослушивание российского DoH' dns_resolves_a ")
+        block = text[text.rindex("{% if", 0, start):text.index("{% endif %}", start) + len("{% endif %}")]
+
+        def function(name: str) -> str:
+            begin = text.index(f"{name}() {{")
+            return text[begin:text.index("\n}\n", begin) + 3]
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            flag = root / "proxy.disabled"
+            if failopen:
+                flag.write_text("", encoding="utf-8")
+            env = jinja2.Environment(undefined=jinja2.StrictUndefined)  # noqa: S701
+            env.filters["quote"] = lambda value: shlex.quote(str(value))
+            fragment = env.from_string(function("unless_ru_proxy_failopen") + block).render(
+                entry_ru_proxy_scope=scope, entry_dns_ru_port=5354, entry_ru_proxy_disabled_flag=str(flag))
+            for name, body in (("dig", "exit 0\n"),  # SERVFAIL: SOAX отказал адресу DoH
+                               ("ss", "echo 'UNCONN 0 0 127.0.0.1:5354 0.0.0.0:*'\n")):
+                tool = root / name
+                tool.write_text("#!/usr/bin/env bash\n" + body, encoding="utf-8")
+                tool.chmod(0o755)
+            script = ("set -Eeuo pipefail\n"
+                      f"strict={'true' if strict else 'false'}\n"
+                      "check() { if \"${@:2}\" >/dev/null 2>&1; then echo \"OK $1\"; else echo \"FAIL $1\"; fi; }\n"
+                      "check_minor() { if \"${@:2}\" >/dev/null 2>&1; then echo \"OK $1\"; else echo \"WARN $1\"; fi; }\n"
+                      "sleep() { :; }\n"
+                      + function("dns_resolves_a")
+                      + (function("udp_port_listening") if "udp_port_listening() {" in text else "")
+                      + fragment + "\n")
+            result = subprocess.run([bash, "-c", script], capture_output=True, text=True, check=False, timeout=60,
+                                    env={**os.environ, "PATH": f"{root}:{os.environ['PATH']}"})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return result.stdout
+
+    def test_strict_health_does_not_depend_on_soax_answering_doh_in_selected_scope(self) -> None:
+        # Клиенты в области selected порт RU DoH не используют, а сторож судит о
+        # SOAX по проверочным адресам. Отказ SOAX адресу DoH при исправных
+        # проверочных давал WARN, строгая проверка возвращала 3, и deploy
+        # останавливался на шаге «проверка каскада» на рабочем каскаде.
+        self.assertEqual(self.proxy_dns_checks("selected", strict=True),
+                         "OK sing-box принимает запросы российского DoH\n")
+        # Без --strict ответ через прокси по-прежнему виден как замечание.
+        self.assertEqual(self.proxy_dns_checks("selected", strict=False),
+                         "OK sing-box принимает запросы российского DoH\nWARN прослушивание российского DoH\n")
+        # В области all через этот DoH идут российские имена клиентов: отказ - ошибка,
+        # если сторож уже не перевёл прокси в fail-open.
+        self.assertEqual(self.proxy_dns_checks("all", strict=True), "FAIL прослушивание российского DoH\n")
+        self.assertEqual(self.proxy_dns_checks("all", strict=True, failopen=True),
+                         "OK прослушивание российского DoH\n")
 
     def test_telegram_delivery_is_checked_only_when_enabled(self) -> None:
         tool = self.dir / "telegram"
@@ -1176,8 +1325,12 @@ class KalimeraReportTests(unittest.TestCase):
 
 class CascadeRolePolicyTests(unittest.TestCase):
     def test_report_key_is_limited_to_entry_address_and_one_command(self) -> None:
-        tasks = (ROOT / "roles" / "cascade_check" / "tasks" / "main.yml").read_text(encoding="utf-8")
-        self.assertIn('from="{{ security_cascade_report_source_ipv4 }}"', tasks)
+        directory = ROOT / "roles" / "cascade_check" / "tasks"
+        tasks = "".join((directory / name).read_text(encoding="utf-8") for name in ("main.yml", "entry_keys.yml"))
+        # Адрес ENTRY и, на EXIT с запасным путём управления, его адрес внутри туннеля.
+        self.assertEqual(tasks.count('from="{{ cascade_check_key_sources }}",command="sudo -n '), 4)
+        self.assertIn("([security_cascade_report_source_ipv4 | string]", tasks)
+        self.assertNotIn('from="{{ security_cascade_report_source_ipv4 }}"', tasks)
         self.assertIn(
             'command="sudo -n {{ cascade_check_report_path }} --tsv"', tasks
         )
@@ -1260,6 +1413,33 @@ class CascadeRolePolicyTests(unittest.TestCase):
                 text = (ROOT / "playbooks" / name).read_text(encoding="utf-8")
                 self.assertNotIn("cascade_check_entry_source_ipv4", text)
                 self.assertNotIn("Проверка внешнего адреса ENTRY", text)
+
+    def test_report_source_survives_a_busy_server(self) -> None:
+        # Живой deploy 2026-12-08: на FRONT с трафиком CDN задача «Адрес ENTRY по
+        # TCP-соединению сессии деплоя» упала. awk выходил на первом совпадении,
+        # ss при большом выводе получал SIGPIPE, и pipefail проваливал задачу.
+        bash = shutil.which("bash")
+        if bash is None:
+            self.skipTest("нужен bash")
+        tasks = yaml.safe_load((ROOT / "roles" / "cascade_check" / "tasks" / "report_source.yml").read_text(
+            encoding="utf-8"))
+        script = next(task for task in tasks if task["name"] == "Адрес ENTRY по TCP-соединению сессии деплоя")[
+            "ansible.builtin.shell"]
+        pipeline = script[script.index("ss -Htnp"):]
+        with tempfile.TemporaryDirectory() as folder:
+            fake = Path(folder) / "ss"
+            # С фильтром «state established» ss не печатает столбец State: $4 - адрес собеседника.
+            fake.write_text(
+                "#!/bin/bash\n"
+                "echo '0 0 192.0.2.10:22 198.51.100.7:51234 users:((sshd-session,pid=4242,fd=4))'\n"
+                "for i in $(seq 1 200000); do echo \"0 0 192.0.2.10:443 203.0.113.9:$i users:((nginx,pid=9,fd=$i))\"; done\n",
+                encoding="utf-8")
+            fake.chmod(0o755)
+            result = subprocess.run(
+                [bash, "-c", "set -Eeuo pipefail\nsession=4242\n" + pipeline],
+                capture_output=True, text=True, env={**os.environ, "PATH": f"{folder}:{os.environ['PATH']}"},
+                check=False, timeout=120)
+        self.assertEqual((result.returncode, result.stdout.strip()), (0, "198.51.100.7"), result.stderr)
 
     def test_report_source_is_the_address_exit_and_front_see(self) -> None:
         source = (ROOT / "roles" / "cascade_check" / "tasks" / "report_source.yml").read_text(

@@ -3,19 +3,25 @@
 Без сайта FRONT отвечал 404 на всё, кроме пути XHTTP, и домен с настоящим
 сертификатом выглядел заглушкой. Сборщик проверяется как программа (одинаковые
 настройки дают один и тот же сайт, разные - разные, все ссылки ведут на
-существующие файлы, путь XHTTP сайту недоступен), а конфигурация Nginx - на
-настоящем nginx, когда он есть в окружении: страницы, сжатие, кэш, своя
-страница 404 и нетронутый путь XHTTP.
+существующие файлы, путь XHTTP сайту недоступен, сайт закрыт от индексации),
+файлы медиатеки - как настоящие файлы (видео декодируется собственным
+мини-декодером H.264 в те же кадры, что нарисовал сборщик, звук - декодером FLAC
+в те же отсчёты, у PDF верная таблица смещений), а конфигурация Nginx - на
+настоящем nginx, когда он есть в окружении: страницы, типы файлов, сжатие, кэш,
+своя страница 404, заголовки и нетронутый путь XHTTP.
 """
 
 from __future__ import annotations
 
+import base64
+import functools
 import gzip
 import hashlib
 import http.client
 import http.server
 import importlib.util
 import json
+import math
 import os
 import re
 import shlex
@@ -65,13 +71,14 @@ DEPLOY = load("interactive_deploy_front_site", DEPLOY_PATH)
 
 SEEDS = tuple(hashlib.sha256(f"seed-{index}".encode()).hexdigest()[:32] for index in range(10))
 XHTTP_PATH = "/verified-allowlist-path"
+BINARY = (".png", ".ico", ".mp4", ".flac", ".pdf")
 
 
 def config(seed: str = SEEDS[0], **overrides: object):
     raw = {
         "seed": seed,
         "created": "2026-11-28",
-        "language": "ru",
+        "language": "en",
         "title": "",
         "domain": "edge.example.invalid",
         "reserved": [XHTTP_PATH],
@@ -80,36 +87,69 @@ def config(seed: str = SEEDS[0], **overrides: object):
     return SITE.parse_config(raw)
 
 
+@functools.lru_cache(maxsize=64)
+def _built(seed: str, overrides: str) -> dict:
+    return SITE.build_site(config(seed, **json.loads(overrides)))
+
+
 def built(seed: str = SEEDS[0], **overrides: object) -> dict:
-    return SITE.build_site(config(seed, **overrides))
+    """Собранный сайт; одинаковые настройки собираются один раз за прогон."""
+    return _built(seed, json.dumps(overrides, sort_keys=True))
+
+
+def pages(site: dict) -> dict:
+    return {name: data.decode("utf-8") for name, (data, _) in site.items() if name.endswith(".html")}
 
 
 class Links(HTMLParser):
-    """Локальные ссылки страницы и баланс её тегов."""
+    """Локальные ссылки страницы, баланс её тегов, поля форм и заголовки."""
 
-    VOID = {"meta", "link", "img", "br", "hr", "input"}
+    VOID = {"meta", "link", "img", "br", "hr", "input", "source", "wbr", "track"}
 
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
         self.targets: list[str] = []
         self.stack: list[str] = []
         self.problems: list[str] = []
+        self.in_form = 0
+        self.field_names: list[str] = []
+        self.form_actions: list[str] = []
+        self.headings: list[int] = []
+        self.infos: list[str] = []
+        self.ids: list[str] = []
+        self.uses: list[str] = []
 
     def handle_starttag(self, tag: str, attributes: list) -> None:
+        values = dict(attributes)
         for name, value in attributes:
-            if name in ("href", "src") and value:
+            if name in ("href", "src", "poster") and value:
                 self.targets.append(value)
+        if tag == "use":
+            self.uses.append(values.get("href", ""))
+        if "id" in values:
+            self.ids.append(values["id"])
+        if "data-info" in values:
+            self.infos.append(values["data-info"])
+        if tag == "form":
+            self.in_form += 1
+            self.form_actions.append(values.get("action", ""))
+        if tag in ("input", "textarea", "select") and self.in_form and "name" in values:
+            self.field_names.append(f"{tag}:{values.get('name')}")
+        if re.fullmatch(r"h[1-6]", tag):
+            self.headings.append(int(tag[1]))
         if tag not in self.VOID:
             self.stack.append(tag)
 
     def handle_endtag(self, tag: str) -> None:
+        if tag == "form" and self.in_form:
+            self.in_form -= 1
         if not self.stack or self.stack.pop() != tag:
             self.problems.append(f"лишний или непарный закрывающий тег {tag}")
 
 
-def page_links(data: bytes) -> Links:
+def page_links(data: bytes | str) -> Links:
     parser = Links()
-    parser.feed(data.decode("utf-8"))
+    parser.feed(data.decode("utf-8") if isinstance(data, bytes) else data)
     parser.close()
     return parser
 
@@ -122,95 +162,518 @@ def target_file(target: str) -> str:
     return path
 
 
+def meta(page: str, attribute: str, name: str) -> str | None:
+    found = re.search(rf'<meta {attribute}="{re.escape(name)}" content="([^"]*)">', page)
+    return found.group(1) if found else None
+
+
+# --- разбор файлов медиатеки -------------------------------------------------
+
+
+class Bits:
+    """Чтение потока битов старшим битом вперёд (строка из '0' и '1')."""
+
+    def __init__(self, data: bytes) -> None:
+        self.text = "".join(format(byte, "08b") for byte in data)
+        self.pos = 0
+
+    def u(self, width: int) -> int:
+        if width == 0:
+            return 0
+        value = int(self.text[self.pos:self.pos + width], 2)
+        self.pos += width
+        return value
+
+    def ue(self) -> int:
+        one = self.text.index("1", self.pos)
+        zeros = one - self.pos
+        self.pos = one + 1
+        return (1 << zeros) - 1 + self.u(zeros)
+
+    def se(self) -> int:
+        value = self.ue()
+        return (value + 1) // 2 if value & 1 else -(value // 2)
+
+    def align(self) -> None:
+        self.pos = (self.pos + 7) // 8 * 8
+
+    def raw(self, count: int) -> bytes:
+        assert self.pos % 8 == 0
+        value = int(self.text[self.pos:self.pos + 8 * count], 2).to_bytes(count, "big")
+        self.pos += 8 * count
+        return value
+
+    def more_rbsp_data(self) -> bool:
+        return self.pos < self.text.rindex("1")
+
+
+def mp4_boxes(data: bytes, start: int = 0, end: int | None = None) -> list[tuple[bytes, int, int]]:
+    """Коробки MP4 уровня: (тип, начало тела, конец)."""
+    end = len(data) if end is None else end
+    boxes, offset = [], start
+    while offset < end:
+        size, kind = struct.unpack(">I4s", data[offset:offset + 8])
+        assert size >= 8, kind
+        boxes.append((kind, offset + 8, offset + size))
+        offset += size
+    assert offset == end
+    return boxes
+
+
+def mp4_find(data: bytes, path: list[bytes]) -> tuple[int, int]:
+    start, end = 0, len(data)
+    containers = {b"moov", b"trak", b"mdia", b"minf", b"stbl", b"dinf"}
+    for kind in path:
+        for found, body, stop in mp4_boxes(data, start, end):
+            if found == kind:
+                start, end = body, stop
+                break
+        else:
+            raise AssertionError(f"нет коробки {kind!r}")
+        assert kind in containers or kind == path[-1]
+    return start, end
+
+
+def mp4_samples(data: bytes) -> tuple[bytes, list[bytes], dict]:
+    """avcC, кадры (NAL без длины) и сведения о ролике."""
+    start, _ = mp4_find(data, [b"moov", b"mvhd"])
+    timescale, duration = struct.unpack(">II", data[start + 12:start + 20])
+    start, _ = mp4_find(data, [b"moov", b"trak", b"tkhd"])
+    width, height = struct.unpack(">II", data[start + 76:start + 84])
+    stsd, _ = mp4_find(data, [b"moov", b"trak", b"mdia", b"minf", b"stbl", b"stsd"])
+    avc1 = stsd + 8
+    assert data[avc1 + 4:avc1 + 8] == b"avc1"
+    avcc_size = struct.unpack(">I", data[avc1 + 86:avc1 + 90])[0]
+    assert data[avc1 + 90:avc1 + 94] == b"avcC"
+    avcc = data[avc1 + 94:avc1 + 86 + avcc_size]
+    stsz, _ = mp4_find(data, [b"moov", b"trak", b"mdia", b"minf", b"stbl", b"stsz"])
+    count = struct.unpack(">I", data[stsz + 8:stsz + 12])[0]
+    sizes = struct.unpack(f">{count}I", data[stsz + 12:stsz + 12 + 4 * count])
+    stco, _ = mp4_find(data, [b"moov", b"trak", b"mdia", b"minf", b"stbl", b"stco"])
+    offset = struct.unpack(">I", data[stco + 8:stco + 12])[0]
+    mdat = next(body for kind, body, _ in mp4_boxes(data) if kind == b"mdat")
+    assert offset == mdat
+    samples = []
+    for size in sizes:
+        length = struct.unpack(">I", data[offset:offset + 4])[0]
+        assert length == size - 4
+        samples.append(data[offset + 4:offset + size])
+        offset += size
+    assert offset == len(data)
+    stts, _ = mp4_find(data, [b"moov", b"trak", b"mdia", b"minf", b"stbl", b"stts"])
+    entries, frames, delta = struct.unpack(">III", data[stts + 4:stts + 16])
+    mdhd, _ = mp4_find(data, [b"moov", b"trak", b"mdia", b"mdhd"])
+    track_scale = struct.unpack(">I", data[mdhd + 12:mdhd + 16])[0]
+    facts = {"seconds": duration / timescale, "width": width >> 16, "height": height >> 16,
+             "frames": frames, "fps": track_scale / delta, "count": count}
+    return avcc, samples, facts
+
+
+def unescape(nal: bytes) -> bytes:
+    out, zeros = bytearray(), 0
+    for byte in nal:
+        if zeros >= 2 and byte == 3:
+            zeros = 0
+            continue
+        out.append(byte)
+        zeros = zeros + 1 if byte == 0 else 0
+    return bytes(out)
+
+
+class MiniH264:
+    """Декодер ровно того подмножества H.264 Baseline, которое пишет сборщик:
+    I_PCM, Intra16x16 без остатка, P_Skip и P_L0_16x16 с целым вектором без
+    остатка; деблокинг выключен. Всё прочее - ошибка теста."""
+
+    def __init__(self, avcc: bytes) -> None:
+        assert avcc[:4] == bytes((1, 66, 0xC0, 30)), avcc[:4].hex()
+        length = struct.unpack(">H", avcc[6:8])[0]
+        sps = Bits(unescape(avcc[8:8 + length]))
+        assert sps.u(8) == 0x67
+        assert (sps.u(8), sps.u(8), sps.u(8)) == (66, 0xC0, 30)
+        assert sps.ue() == 0
+        self.frame_bits = sps.ue() + 4
+        assert sps.ue() == 2          # pic_order_cnt_type
+        assert sps.ue() == 1          # max_num_ref_frames
+        sps.u(1)
+        self.mbw, self.mbh = sps.ue() + 1, sps.ue() + 1
+        assert sps.u(1) == 1
+        sps.u(1)
+        crop = [0, 0, 0, 0]
+        if sps.u(1):
+            crop = [sps.ue() for _ in range(4)]
+        self.width = self.mbw * 16 - 2 * (crop[0] + crop[1])
+        self.height = self.mbh * 16 - 2 * (crop[2] + crop[3])
+        self.planes = None
+
+    def neighbour_counts(self, pcm: set, mx: int, my: int) -> int:
+        counts = [16 if key in pcm else 0 for key, ok in (((mx - 1, my), mx > 0), ((mx, my - 1), my > 0)) if ok]
+        return (counts[0] + counts[1] + 1) >> 1 if len(counts) == 2 else (counts[0] if counts else 0)
+
+    def intra(self, bits: Bits, planes: list, pcm: set, mx: int, my: int, mb_type: int) -> None:
+        if mb_type == 25:
+            bits.align()
+            for index, size in ((0, 16), (1, 8), (2, 8)):
+                width = self.mbw * size
+                block = bits.raw(size * size)
+                for row in range(size):
+                    start = (my * size + row) * width + mx * size
+                    planes[index][start:start + size] = block[row * size:(row + 1) * size]
+            pcm.add((mx, my))
+            return
+        assert 1 <= mb_type <= 4, mb_type   # Intra16x16 с cbp = 0
+        luma_mode = mb_type - 1
+        chroma_mode = bits.ue()
+        assert bits.se() == 0
+        n = self.neighbour_counts(pcm, mx, my)
+        if n < 2:
+            assert bits.u(1) == 1
+        else:
+            assert n >= 8 and bits.u(6) == 3
+        for index, size, mode in ((0, 16, luma_mode), (1, 8, chroma_mode), (2, 8, chroma_mode)):
+            width = self.mbw * size
+            plane = planes[index]
+            x, y = mx * size, my * size
+            top = bytes(plane[(y - 1) * width + x:(y - 1) * width + x + size]) if y else None
+            left = bytes(plane[(y + row) * width + x - 1] for row in range(size)) if x else None
+            rows = [bytearray(size) for _ in range(size)]
+            if index == 0 and mode == 0 or index > 0 and mode == 2:
+                rows = [bytearray(top) for _ in range(size)]
+            elif mode == 1:
+                rows = [bytearray((left[row],)) * size for row in range(size)]
+            elif index == 0:
+                assert mode == 2
+                if top is not None and left is not None:
+                    dc = (sum(top) + sum(left) + 16) >> 5
+                elif top is not None or left is not None:
+                    dc = (sum(top or left) + 8) >> 4
+                else:
+                    dc = 128
+                rows = [bytearray((dc,)) * 16 for _ in range(16)]
+            else:
+                assert mode == 0
+                for xo, yo in ((0, 0), (4, 0), (0, 4), (4, 4)):
+                    above = sum(top[xo:xo + 4]) if top is not None else None
+                    beside = sum(left[yo:yo + 4]) if left is not None else None
+                    # 8.3.4.1-3: угловые блоки берут оба края, верхний правый
+                    # предпочитает верх, нижний левый - левый край.
+                    if (xo, yo) in ((0, 0), (4, 4)) and above is not None and beside is not None:
+                        dc = (above + beside + 4) >> 3
+                    else:
+                        order = (beside, above) if (xo, yo) in ((0, 0), (4, 4), (0, 4)) else (above, beside)
+                        chosen = next((value for value in order if value is not None), None)
+                        dc = 128 if chosen is None else (chosen + 2) >> 2
+                    for row in range(yo, yo + 4):
+                        rows[row][xo:xo + 4] = bytes((dc,)) * 4
+            for row in range(size):
+                plane[(y + row) * width + x:(y + row) * width + x + size] = rows[row]
+
+    @staticmethod
+    def median(values: list[int]) -> int:
+        return sorted(values)[1]
+
+    def predict(self, motion: dict, mx: int, my: int) -> tuple[int, int]:
+        def take(x: int, y: int):
+            if x < 0 or y < 0 or x >= self.mbw:
+                return None
+            vector = motion[(x, y)]
+            return (-1, (0, 0)) if vector is None else (0, vector)
+
+        a, b, c = take(mx - 1, my), take(mx, my - 1), take(mx + 1, my - 1)
+        if c is None:
+            c = take(mx - 1, my - 1)
+        if b is None and c is None and a is not None:
+            b = c = a
+        a, b, c = (n if n is not None else (-1, (0, 0)) for n in (a, b, c))
+        matching = [n for n in (a, b, c) if n[0] == 0]
+        if len(matching) == 1:
+            return matching[0][1]
+        return self.median([a[1][0], b[1][0], c[1][0]]), self.median([a[1][1], b[1][1], c[1][1]])
+
+    def copy(self, planes: list, reference: list, mx: int, my: int, vector: tuple[int, int]) -> None:
+        assert vector[0] % 8 == 0 and vector[1] % 8 == 0, vector   # целые точки и в цветности
+        for index, size, scale in ((0, 16, 4), (1, 8, 8), (2, 8, 8)):
+            width, height = self.mbw * size, self.mbh * size
+            dx, dy = vector[0] // scale, vector[1] // scale
+            for row in range(size):
+                y = min(max(my * size + row + dy, 0), height - 1)
+                start = (my * size + row) * width + mx * size
+                planes[index][start:start + size] = bytes(
+                    reference[index][y * width + min(max(mx * size + column + dx, 0), width - 1)]
+                    for column in range(size)
+                )
+
+    def decode(self, samples: list[bytes]):
+        reference = None
+        for number, sample in enumerate(samples):
+            kind, importance = sample[0] & 31, sample[0] >> 5
+            assert (kind, importance) == ((5, 3) if number == 0 else (1, 2)), (number, kind)
+            bits = Bits(unescape(sample[1:]))
+            assert bits.ue() == 0
+            slice_type = bits.ue()
+            assert slice_type == (7 if number == 0 else 5)
+            assert bits.ue() == 0
+            assert bits.u(self.frame_bits) == number % (1 << self.frame_bits)
+            if number == 0:
+                assert bits.ue() == 0
+                assert bits.u(2) == 0
+            else:
+                assert bits.u(3) == 0
+            assert bits.se() == 0
+            assert bits.ue() == 1
+            if reference is None:
+                planes = [bytearray(self.mbw * 16 * self.mbh * 16), bytearray(self.mbw * 8 * self.mbh * 8),
+                          bytearray(self.mbw * 8 * self.mbh * 8)]
+            else:
+                planes = [bytearray(plane) for plane in reference]
+            pcm: set = set()
+            motion: dict = {}
+            address, total = 0, self.mbw * self.mbh
+            while address < total:
+                if number:
+                    run = bits.ue()
+                    for _ in range(run):
+                        mx, my = address % self.mbw, address // self.mbw
+                        vector = (0, 0)
+                        if mx and my:
+                            left, up = motion[(mx - 1, my)], motion[(mx, my - 1)]
+                            if left != (0, 0) and up != (0, 0):
+                                vector = self.predict(motion, mx, my)
+                        if vector != (0, 0):
+                            self.copy(planes, reference, mx, my, vector)
+                        motion[(mx, my)] = vector
+                        address += 1
+                    if address >= total:
+                        break
+                mx, my = address % self.mbw, address // self.mbw
+                mb_type = bits.ue()
+                if number and mb_type == 0:
+                    guess = self.predict(motion, mx, my)
+                    vector = (guess[0] + bits.se(), guess[1] + bits.se())
+                    assert bits.ue() == 0
+                    self.copy(planes, reference, mx, my, vector)
+                    motion[(mx, my)] = vector
+                else:
+                    self.intra(bits, planes, pcm, mx, my, mb_type - (5 if number else 0))
+                    motion[(mx, my)] = None
+                address += 1
+            assert not bits.more_rbsp_data(), number
+            reference = planes
+            yield planes
+
+
+def flac_decode(data: bytes) -> tuple[list[int], dict]:
+    """Декодер FLAC (моно, 16 бит): проверяет CRC каждого кадра и MD5 потока."""
+    assert data[:4] == b"fLaC" and data[4] == 0x80
+    length = int.from_bytes(data[5:8], "big")
+    info = Bits(data[8:8 + length])
+    info.u(16)
+    info.u(16)
+    info.u(24)
+    info.u(24)
+    rate, channels, depth, total = info.u(20), info.u(3) + 1, info.u(5) + 1, info.u(36)
+    md5 = data[8 + 18:8 + 34]
+    assert (channels, depth) == (1, 16)
+    samples: list[int] = []
+    position = 8 + length
+    while position < len(data):
+        bits = Bits(data[position:position + 65536])
+        assert bits.u(14) == 0x3FFE and bits.u(2) == 0
+        code, rate_code, assignment, size_code = bits.u(4), bits.u(4), bits.u(4), bits.u(3)
+        assert bits.u(1) == 0 and assignment == 0 and size_code == 0b100
+        lead = bits.u(8)
+        extra = 0 if lead < 0x80 else (2 if lead >> 5 == 0b110 else 3 if lead >> 4 == 0b1110 else 4) - 1
+        bits.u(8 * extra)
+        block = 4096 if code == 0b1100 else bits.u(16) + 1
+        assert code in (0b1100, 0b0111)
+        header = bits.pos // 8
+        assert SITE.crc8(data[position:position + header]) == bits.u(8)
+        assert bits.u(1) == 0
+        kind = bits.u(6)
+        assert bits.u(1) == 0
+
+        def signed(width: int) -> int:
+            value = bits.u(width)
+            return value - (1 << width) if value >> (width - 1) else value
+
+        if kind == 0:
+            values = [signed(16)] * block
+        else:
+            if 8 <= kind <= 12:
+                order, coefs, shift = kind - 8, None, 0
+            else:
+                assert kind >= 32, kind
+                order = kind - 31
+            warm = [signed(16) for _ in range(order)]
+            if kind >= 32:
+                precision = bits.u(4) + 1
+                shift = signed(5)
+                coefs = [signed(precision) for _ in range(order)]
+            assert bits.u(2) == 0
+            partition = bits.u(4)
+            residual = []
+            for index in range(1 << partition):
+                parameter = bits.u(4)
+                assert parameter < 15
+                count = (block >> partition) - (order if index == 0 else 0)
+                for _ in range(count):
+                    one = bits.text.index("1", bits.pos)
+                    quotient = one - bits.pos
+                    bits.pos = one + 1
+                    folded = (quotient << parameter) | bits.u(parameter)
+                    residual.append(folded >> 1 if folded % 2 == 0 else -(folded >> 1) - 1)
+            values = warm
+            fixed = {0: (), 1: (1,), 2: (2, -1), 3: (3, -3, 1), 4: (4, -6, 4, -1)}
+            for value in residual:
+                if coefs is None:
+                    guess = sum(weight * values[-1 - lag] for lag, weight in enumerate(fixed[order]))
+                else:
+                    guess = sum(coef * values[-1 - lag] for lag, coef in enumerate(coefs)) >> shift
+                values.append(value + guess)
+        bits.align()
+        end = bits.pos // 8
+        assert SITE.crc16(data[position:position + end]) == bits.u(16)
+        samples += values
+        position += end + 2
+    assert len(samples) == total
+    assert hashlib.md5(struct.pack(f"<{len(samples)}h", *samples)).digest() == md5
+    return samples, {"rate": rate, "seconds": total / rate}
+
+
+def pdf_pages(data: bytes) -> int:
+    """Число страниц PDF после проверки таблицы смещений и длины потоков."""
+    assert data.startswith(b"%PDF-1.4\n") and data.endswith(b"%%EOF\n")
+    table = int(re.search(rb"startxref\n(\d+)\n%%EOF\n$", data).group(1))
+    assert data[table:table + 5] == b"xref\n"
+    head = re.match(rb"xref\n0 (\d+)\n", data[table:])
+    count = int(head.group(1))
+    rows = data[table + head.end():table + head.end() + 20 * count]
+    for number in range(1, count):
+        offset = int(rows[20 * number:20 * number + 10])
+        assert data[offset:].startswith(b"%d 0 obj\n" % number), number
+    streams = re.findall(rb"<< /Length (\d+) >>\nstream\n(.*?)\nendstream", data, re.DOTALL)
+    assert streams
+    for length, stream in streams:
+        assert int(length) == len(stream)
+        assert b" Tf" in stream or b" re" in stream
+    pages = re.findall(rb"/Type /Page ", data)
+    total = int(re.search(rb"/Type /Pages /Kids \[[^\]]*\] /Count (\d+)", data).group(1))
+    assert total == len(pages)
+    return total
+
+
+def svg_size(data: bytes) -> tuple[int, int]:
+    root = ElementTree.fromstring(data)
+    return int(root.attrib["width"]), int(root.attrib["height"])
+
+
+def info_facts(raw: str) -> tuple[dict, dict]:
+    document = json.loads(raw)
+    return document, {index: value for index, value in document["x"]}
+
+
 class GeneratorTests(unittest.TestCase):
     def test_same_settings_give_the_same_site(self) -> None:
-        self.assertEqual(built(), built())
+        # Кэш роликов и звуков очищается: иначе вторая сборка взяла бы их из
+        # первой, и сравнение ничего бы не доказывало.
+        SITE._MEDIA_CACHE.clear()
+        first = SITE.build_site(config())
+        SITE._MEDIA_CACHE.clear()
+        self.assertEqual(first, SITE.build_site(config()))
 
     def test_every_installation_gets_its_own_site(self) -> None:
         sites = [built(seed) for seed in SEEDS]
-        for extension in (".css", ".js"):
-            contents = [
-                next(data for name, (data, _) in site.items() if name.endswith(extension))
-                for site in sites
-            ]
-            self.assertEqual(len(set(contents)), len(sites), extension)
+        for pattern in (r"\.css$", r"\.js$", r"/(icons|sprite|symbols|glyphs)\.[0-9a-f]{8}\.svg$"):
+            contents = [next(data for name, (data, _) in site.items() if re.search(pattern, name)) for site in sites]
+            self.assertEqual(len(set(contents)), len(sites), pattern)
         self.assertEqual(len({site["index.html"][0] for site in sites}), len(sites))
         # Набор адресов тоже не общий: одинаковая карта страниц у всех установок
         # была бы приметой не хуже одинакового текста.
         self.assertGreater(len({tuple(sorted(site)) for site in sites}), len(sites) // 2)
-        drawings = [data for site in sites for name, (data, _) in site.items() if name.endswith(".svg")
-                    and "/" in name]
-        self.assertEqual(len(set(drawings)), len(drawings))
+        # Ни один файл медиатеки (рисунок, ролик, звук) не повторяется между установками.
+        media = [data for site in sites for name, (data, _) in site.items()
+                 if name.endswith((".svg", ".mp4", ".flac")) and "/" in name]
+        self.assertEqual(len(set(media)), len(media))
+        # Картинка для соцсетей тоже своя у каждой установки.
+        social = [data for site in sites for name, (data, _) in site.items() if name.endswith(".png") and "/" in name]
+        self.assertEqual(len(social), len(sites))
+        self.assertEqual(len(set(social)), len(sites))
 
     def test_every_local_link_leads_to_a_file(self) -> None:
         for seed in SEEDS:
             for language in ("ru", "en"):
                 site = built(seed, language=language)
-                for name, (data, _) in site.items():
-                    if not name.endswith(".html"):
-                        continue
-                    parsed = page_links(data)
+                for name, text in pages(site).items():
+                    parsed = page_links(text)
                     self.assertEqual(parsed.problems, [], name)
                     self.assertEqual(parsed.stack, [], name)
                     for target in parsed.targets:
+                        # mailto:/tel: и внутренние якоря - не адреса файлов.
+                        if target.startswith(("mailto:", "tel:", "#")):
+                            continue
                         if target.startswith("https://"):
                             self.assertTrue(target.startswith("https://edge.example.invalid/"), target)
                             target = target[len("https://edge.example.invalid"):]
                         self.assertTrue(target.startswith("/"), f"{name}: {target}")
                         self.assertIn(target_file(target), site, f"{name}: {target}")
+                    for raw in parsed.infos:
+                        document, _ = info_facts(raw)
+                        for key in ("s", "h", "p"):
+                            self.assertIn(target_file(document[key]), site, f"{name}: {document[key]}")
 
     def test_xml_files_are_well_formed(self) -> None:
         for seed in SEEDS[:4]:
-            site = built(seed)
-            for name, (data, _) in site.items():
-                if name.endswith((".xml", ".svg")):
+            for name, (data, _) in built(seed).items():
+                if name.endswith(".svg"):
                     try:
                         ElementTree.fromstring(data)
                     except ElementTree.ParseError as error:
                         self.fail(f"{name}: {error}")
 
-    def test_sitemap_and_feed_list_the_pages(self) -> None:
-        site = built()
-        pages = {name for name in site if name.endswith(".html") and name != "404.html"}
-        space = {"s": "http://www.sitemaps.org/schemas/sitemap/0.9"}
-        listed = {
-            target_file(loc.text[len("https://edge.example.invalid"):])
-            for loc in ElementTree.fromstring(site["sitemap.xml"][0]).findall("s:url/s:loc", space)
-        }
-        self.assertEqual(listed, pages)
-        feed_name = next(name for name in site if name in ("feed.xml", "atom.xml"))
-        atom = {"a": "http://www.w3.org/2005/Atom"}
-        entries = ElementTree.fromstring(site[feed_name][0]).findall("a:entry", atom)
-        self.assertGreaterEqual(len(entries), 18)
-        for entry in entries:
-            link = entry.find("a:link", atom).attrib["href"]
-            self.assertIn(target_file(link[len("https://edge.example.invalid"):]), site)
-        self.assertIn(b"Sitemap: https://edge.example.invalid/sitemap.xml", site["robots.txt"][0])
+    def test_site_is_closed_to_indexing(self) -> None:
+        # Поисковикам сайт закрыт дважды: метка на каждой странице и X-Robots-Tag
+        # от Nginx на каждом ответе (его проверяют тесты конфигурации). robots.txt
+        # обход не запрещает: иначе поисковик не увидел бы noindex. Карты сайта и
+        # ленты, которые приглашали бы обходчик, нет.
+        for seed in SEEDS[:3]:
+            site = built(seed)
+            self.assertEqual(site["robots.txt"][0], b"User-agent: *\nDisallow:\n")
+            self.assertFalse([name for name in site if name.endswith((".xml", "sitemap.xml"))])
+            for name, text in pages(site).items():
+                self.assertEqual(meta(text, "name", "robots"), "noindex, nofollow", name)
+                self.assertNotIn('rel="canonical"', text, name)
 
     def test_site_is_complete_and_moderate_in_size(self) -> None:
         for seed in SEEDS:
             site = built(seed)
-            for required in ("index.html", "404.html", "robots.txt", "sitemap.xml", "favicon.ico",
-                             "favicon.svg", "apple-touch-icon.png"):
+            for required in SITE.FIXED_FILES:
                 self.assertIn(required, site)
-            pages = [name for name in site if name.endswith(".html")]
-            drawings = [name for name in site if name.endswith(".svg") and "/" in name]
-            self.assertGreaterEqual(len(pages), 25)
-            self.assertTrue(18 <= len(drawings) <= 28, len(drawings))
-            self.assertLess(max(len(site[name][0]) for name in drawings), 150_000)
-            self.assertLess(sum(len(data) for data, _ in site.values()), 2_000_000)
+            names = list(site)
+            self.assertGreaterEqual(sum(1 for name in names if name.endswith(".html")), 35)
+            for extension, low, high in ((".mp4", 3, 3), (".flac", 3, 3), (".pdf", 3, 3), (".txt", 3, 3)):
+                count = sum(1 for name in names if name.endswith(extension))
+                self.assertTrue(low <= count <= high, (seed, extension, count))
+            self.assertLess(max(len(data) for name, (data, _) in site.items() if name.endswith(".mp4")), 160_000)
+            self.assertLess(max(len(data) for name, (data, _) in site.items() if name.endswith(".svg")), 60_000)
+            # Весь сайт - меньше 2 МБ даже на русском, где каждая буква - два байта.
+            for language in ("en", "ru"):
+                self.assertLess(sum(len(data) for data, _ in built(seed, language=language).values()), 2_000_000)
             # Каталог без index.html Nginx отдал бы как 403; у страниц его нет.
-            for name in pages:
-                self.assertTrue(name.endswith(("index.html", ".html")))
+            for name in names:
+                if name.endswith(".html"):
+                    self.assertTrue(name.endswith(("index.html", ".html")))
 
     def test_nothing_in_the_site_names_the_cascade(self) -> None:
         words = re.compile(rb"kalimera|vless|xray|xhttp|vpn|proxy|wireguard|amnezia|tunnel", re.IGNORECASE)
         for seed in SEEDS[:5]:
             for language in ("ru", "en"):
                 for name, (data, _) in built(seed, language=language).items():
-                    if name.endswith((".png", ".ico")):
-                        continue
+                    self.assertIsNone(words.search(name.encode()), name)
+                    # Байты роликов, звуков и картинок тоже: в них такое слово
+                    # изредка складывается случайно, и сборщик пересобирает файл.
                     self.assertIsNone(words.search(data), name)
+                    if name.endswith(BINARY):
+                        continue
                     self.assertNotIn(XHTTP_PATH.encode(), data, name)
                     self.assertNotIn(seed.encode(), data, name)
                     self.assertNotIn(seed[:8].encode(), data, name)
@@ -218,12 +681,12 @@ class GeneratorTests(unittest.TestCase):
     def test_site_never_takes_addresses_under_the_xhttp_path(self) -> None:
         # Nginx отдаёт Xray всё, что начинается с пути XHTTP, в том числе адреса,
         # у которых путь - только начало имени каталога.
-        for reserved in ("/w", "/works", "/s", "/a", "/img", "/assets/app", "/series/tiles"):
+        for reserved in ("/w", "/works", "/s", "/a", "/p", "/img", "/assets/app", "/series/tiles", "/app/library"):
             for seed in SEEDS:
                 try:
                     site = built(seed, reserved=[reserved])
                 except SITE.SiteError:
-                    # Обязательные адреса (/sitemap.xml, /apple-touch-icon.png)
+                    # Обязательные адреса (/apple-touch-icon.png и т. п.)
                     # переименовать нельзя: сборщик обязан отказаться, а не
                     # собрать сайт без них.
                     self.assertTrue(
@@ -246,7 +709,7 @@ class GeneratorTests(unittest.TestCase):
             self.assertLess(max(moments), created)
             self.assertGreater(max(moments), created - 20 * 86400)
             self.assertGreater(min(moments), created - 480 * 86400)
-            # Страницы и рисунки датированы по-разному, а не одной минутой сборки.
+            # Страницы и файлы датированы по-разному, а не одной минутой сборки.
             self.assertGreater(len(set(moments)), 15)
 
     def test_icons_are_real_images(self) -> None:
@@ -265,6 +728,21 @@ class GeneratorTests(unittest.TestCase):
         self.assertEqual(ico[offset:offset + 8], b"\x89PNG\r\n\x1a\n")
         self.assertEqual(len(ico), offset + size)
 
+    def test_social_card_is_a_real_image_on_every_page(self) -> None:
+        for seed in SEEDS[:3]:
+            site = built(seed)
+            for name, text in pages(site).items():
+                image = meta(text, "property", "og:image")
+                self.assertEqual(image, meta(text, "name", "twitter:image"), name)
+                path = image[len("https://edge.example.invalid/"):]
+                png = site[path][0]
+                self.assertEqual(png[:8], b"\x89PNG\r\n\x1a\n")
+                self.assertEqual(struct.unpack(">IIBB", png[16:26]), (1200, 630, 8, 2))
+                self.assertEqual(meta(text, "property", "og:image:width"), "1200", name)
+                self.assertEqual(meta(text, "property", "og:image:height"), "630", name)
+            length = struct.unpack(">I", png[33:37])[0]
+            self.assertEqual(len(zlib.decompress(png[41:41 + length])), 630 * (1 + 3 * 1200))
+
     def test_title_from_settings_is_used_and_escaped(self) -> None:
         site = built(title='Линии & <углы> "45"')
         page = site["index.html"][0].decode("utf-8")
@@ -274,11 +752,417 @@ class GeneratorTests(unittest.TestCase):
         self.assertEqual(script.count(b"*/"), 1)
 
     def test_languages(self) -> None:
-        russian = built()["index.html"][0].decode("utf-8")
-        english = built(language="en")["index.html"][0].decode("utf-8")
+        russian = built(language="ru")["index.html"][0].decode("utf-8")
         self.assertIn('<html lang="ru">', russian)
-        self.assertIn('<html lang="en">', english)
-        self.assertIsNone(re.search("[А-Яа-я]", english))
+        self.assertIsNotNone(re.search("[А-Яа-я]", russian))
+        # Английский - язык по умолчанию: без настройки language сайт английский,
+        # и ни на одной его странице нет кириллицы.
+        raw = {"seed": SEEDS[0], "created": "2026-11-28", "title": "", "domain": "edge.example.invalid",
+               "reserved": [XHTTP_PATH]}
+        self.assertEqual(SITE.parse_config(raw).language, "en")
+        for seed in SEEDS[:4]:
+            for name, (data, _) in built(seed, language="en").items():
+                if name.endswith((".html", ".css", ".js", ".svg", ".txt")):
+                    text = data.decode("utf-8")
+                    self.assertIsNone(re.search("[А-Яа-яЁё]", text), name)
+                    if name.endswith(".html"):
+                        self.assertIn('<html lang="en">', text, name)
+
+    def test_palettes_meet_wcag_aa(self) -> None:
+        # Палитра выбирается из подобранного набора, и в каждой текст читается:
+        # контраст всех пар «текст на фоне» не ниже 4.5 (уровень AA).
+        self.assertGreaterEqual(len(SITE.PALETTES), 10)
+        self.assertEqual(len({entry[0] for entry in SITE.PALETTES}), len(SITE.PALETTES))
+        for key, primary, accent in SITE.PALETTES:
+            tokens = SITE.palette_tokens(primary, accent)
+            pairs = {
+                "ink/bg": (tokens["ink"], tokens["bg"]),
+                "ink/tint": (tokens["ink"], tokens["tint"]),
+                "muted/bg": (tokens["muted"], tokens["bg"]),
+                "muted/tint": (tokens["muted"], tokens["tint"]),
+                "muted/white": (tokens["muted"], "#ffffff"),
+                "primary/bg": (tokens["primary"], tokens["bg"]),
+                "primary/tint": (tokens["primary"], tokens["tint"]),
+                "on_primary/primary": (tokens["on_primary"], tokens["primary"]),
+                "on_primary/primary_strong": (tokens["on_primary"], tokens["primary_strong"]),
+                "on_accent/accent": (tokens["on_accent"], tokens["accent"]),
+                "on_accent/accent_strong": (tokens["on_accent"], tokens["accent_strong"]),
+                "accent_ink/bg": (tokens["accent_ink"], tokens["bg"]),
+                "accent_ink/tint": (tokens["accent_ink"], tokens["tint"]),
+                "deep_soft/deep": (tokens["deep_soft"], tokens["deep"]),
+                "white/deep": ("#ffffff", tokens["deep"]),
+            }
+            for name, (text, background) in pairs.items():
+                self.assertGreaterEqual(SITE.contrast(text, background), 4.5, f"{key}: {name}")
+        self.assertAlmostEqual(SITE.contrast("#000000", "#ffffff"), 21.0, places=6)
+        self.assertAlmostEqual(SITE.contrast("#777777", "#777777"), 1.0, places=6)
+
+    def test_every_motif_renders_in_every_mood(self) -> None:
+        # Снимки медиатеки - слоистые пейзажи: у каждого сюжета небо с градиентом
+        # и не меньше десятка фигур, каждый рисуется в каждом своём настроении.
+        self.assertGreaterEqual(len(SITE.MOTIF_MOODS), 10)
+        self.assertEqual(set(SITE.PHOTO_TITLES), set(SITE.MOTIF_MOODS))
+        for motif, moods in SITE.MOTIF_MOODS.items():
+            for mood in moods:
+                self.assertIn(mood, SITE.MOOD_WORDS)
+                for hero, (width, height) in ((False, (1600, 1000)), (True, (2400, 1200))):
+                    body = SITE.scene(SITE.Rng("ab" * 16, motif, mood, hero), motif, mood, width, height, hero)
+                    text = (f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width} {height}">'
+                            + "".join(body) + "</svg>")
+                    try:
+                        root = ElementTree.fromstring(text)
+                    except ElementTree.ParseError as error:
+                        self.fail(f"{motif}/{mood}: {error}")
+                    shapes = [node for node in root.iter() if node.tag.split("}")[-1] in
+                              ("path", "rect", "circle", "ellipse")]
+                    self.assertGreaterEqual(len(shapes), 10, f"{motif}/{mood}")
+                    self.assertIn('id="sky"', text, f"{motif}/{mood}")
+                    self.assertNotIn("style=", text, f"{motif}/{mood}")
+                    self.assertLess(len(text), 40_000, f"{motif}/{mood}")
+
+    def test_pages_fit_a_strict_content_security_policy(self) -> None:
+        # CSP сайта не разрешает ни inline-стили, ни inline-обработчики, ни
+        # сторонние источники: значит, их и не должно быть в разметке.
+        handler = re.compile(r"<[^>]+\son[a-z]+\s*=", re.IGNORECASE)
+        for seed in SEEDS[:4]:
+            for language in ("en", "ru"):
+                for name, (data, _) in built(seed, language=language).items():
+                    if name.endswith(BINARY):
+                        continue
+                    text = data.decode("utf-8")
+                    if name.endswith((".html", ".svg")):
+                        self.assertNotIn(" style=", text, name)
+                        self.assertIsNone(handler.search(text), name)
+                        self.assertNotIn("javascript:", text, name)
+                    if name.endswith(".html"):
+                        self.assertNotIn("<style", text, name)
+                        self.assertNotIn("<iframe", text, name)
+                        for attributes in re.findall(r"<script\b([^>]*)>", text):
+                            self.assertTrue(
+                                "src=" in attributes or 'type="application/ld+json"' in attributes
+                                or 'type="application/json"' in attributes, name)
+                    if name.endswith(".css"):
+                        self.assertNotIn("@import", text, name)
+                        for target in re.findall(r"url\(([^)]+)\)", text):
+                            self.assertTrue(target.strip('"').startswith("data:image/svg+xml"), target)
+                    if name.endswith(".js"):
+                        self.assertNotIn("eval(", text, name)
+                        self.assertNotIn("new Function", text, name)
+                        self.assertNotIn("://", text, name)
+
+    def test_home_shows_the_product(self) -> None:
+        for seed in SEEDS[:5]:
+            site = built(seed)
+            home = site["index.html"][0].decode("utf-8")
+            parsed = page_links(home)
+            self.assertEqual(parsed.headings.count(1), 1)
+            # Первый экран - окно продукта из настоящих миниатюр медиатеки.
+            mock_block = home[home.index('<div class="mock" aria-hidden="true">'):home.index('<div class="formats">')]
+            thumbs = re.findall(r'<img src="(/[^"]+)"', mock_block)
+            self.assertGreaterEqual(len(thumbs), 6)
+            for thumb in thumbs:
+                self.assertIn(thumb.lstrip("/"), site)
+            # Все внутренние якоря ведут на существующие разделы.
+            for anchor in re.findall(r'href="/?#([a-z-]+)"', home):
+                self.assertIn(anchor, parsed.ids, anchor)
+            for section in ("features", "how", "plans"):
+                self.assertIn(section, parsed.ids)
+            style = next(data for name, (data, _) in site.items() if name.endswith(".css")).decode()
+            self.assertIn("prefers-reduced-motion", style)
+            self.assertIn("position: sticky", style)
+            for width in ("1180px", "1024px", "960px", "720px", "420px"):
+                self.assertIn(f"@media (max-width: {width})", style)
+
+    def test_emblem_is_shared_by_header_and_icons(self) -> None:
+        for seed in SEEDS[:5]:
+            site = built(seed)
+            skin = SITE.pick_skin(config(seed))
+            icon = site["favicon.svg"][0].decode("utf-8")
+            ElementTree.fromstring(icon)
+            page = site["index.html"][0].decode("utf-8")
+            shapes = SITE.emblem_shapes(skin.emblem, "#ffffff", skin.values["accent"])
+            self.assertIn(shapes, icon)
+            self.assertIn(shapes, page)
+            self.assertIn(skin.values["primary"], icon)
+        for motif in SITE.EMBLEMS:
+            # Знак занимает заметную, но не всю площадь значка, и в PNG он тот же.
+            marks = sum(
+                1 for row in range(40) for column in range(40)
+                if SITE.emblem_class(motif, (column + 0.5) / 40, (row + 0.5) / 40)
+            )
+            self.assertTrue(80 <= marks <= 900, (motif, marks))
+
+    def test_library_is_planned_sensibly(self) -> None:
+        for seed in SEEDS:
+            site = SITE.Site(config(seed))
+            kinds = [item.kind for item in site.items]
+            self.assertTrue(9 <= kinds.count("photo") <= 11, seed)
+            self.assertEqual((kinds.count("video"), kinds.count("audio"), kinds.count("doc")), (3, 3, 5))
+            self.assertEqual(len({item.key for item in site.items}), len(site.items))
+            self.assertEqual(len({item.name for item in site.items}), len(site.items))
+            self.assertTrue(3 <= sum(item.starred for item in site.items) <= 4)
+            self.assertTrue(1 <= len(site.collections) <= 4)
+            for collection in site.collections:
+                self.assertTrue(collection.items)
+                self.assertEqual(collection.moment, max(item.moment for item in collection.items))
+                for item in collection.items:
+                    self.assertIs(item.collection, collection)
+            # Владельцы - «вы» или участники с именем и инициалом, без фамилий.
+            for item in site.items:
+                self.assertTrue(item.owner == "you" or re.fullmatch(r"\w+ \w\.", item.owner), item.owner)
+
+    def test_forms_and_script_transmit_nothing(self) -> None:
+        # Формы - только видимость: поля без name, формы без action и метода,
+        # сценарий без единого сетевого вызова и без записи в хранилище. Сама
+        # «загрузка» строится сценарием и тоже без name.
+        for seed in SEEDS[:5]:
+            for language in ("ru", "en"):
+                site = built(seed, language=language)
+                for name, text in pages(site).items():
+                    parsed = page_links(text)
+                    self.assertEqual(parsed.field_names, [], f"{name}: {parsed.field_names}")
+                    for action in parsed.form_actions:
+                        self.assertEqual(action, "", f"{name}: action={action!r}")
+                    self.assertNotIn("method=", text, name)
+                    self.assertNotIn(' name="', re.sub(r'<meta [^>]*>', "", text), name)
+                password = next(text for text in pages(site).values() if 'type="password"' in text)
+                self.assertNotIn('name="password"', password)
+                script = next(d for n, (d, _) in site.items() if n.endswith(".js")).decode()
+                for forbidden in ("fetch", "XMLHttpRequest", "sendBeacon", "WebSocket", "EventSource",
+                                  "localStorage", "sessionStorage", "indexedDB", "document.cookie", "new Image",
+                                  "navigator.send", "FormData", "postMessage", "serviceWorker", ".submit("):
+                    self.assertNotIn(forbidden, script, forbidden)
+                self.assertIn('type="file"', script)
+                self.assertIn("createObjectURL", script)
+                self.assertIn("revokeObjectURL", script)
+
+    def test_forms_say_honestly_that_nothing_is_sent(self) -> None:
+        # После проверки полей форма не говорит «отправлено» и не обещает ответ:
+        # она ничего не отправляет, а форма связи предлагает написать на почту.
+        for language in ("ru", "en"):
+            site = built(language=language)
+            done = [value.replace("&#x27;", "'").replace("&#39;", "'") for text in pages(site).values()
+                    for value in re.findall(r'data-done="([^"]*)"', text)]
+            self.assertTrue(done, language)
+            for value in done:
+                self.assertNotRegex(value.lower(), r"has been sent|was sent|we'll reply|отправлено|мы ответим", value)
+            self.assertTrue(any("@edge.example.invalid" in value for value in done), language)
+
+    def test_contacts_are_fictional(self) -> None:
+        # Английские номера - из блоков Ofcom для кино и ТВ. У российских номеров
+        # такого блока нет, поэтому в русской версии нет ни телефона, ни улицы.
+        for seed in SEEDS[:6]:
+            english = built(seed, language="en")
+            for name, text in pages(english).items():
+                for number in re.findall(r'href="tel:([^"]*)"', text):
+                    self.assertRegex(number, r"^\+44(207946|161496|131496|117496|113496|141496|121496)0\d{3}$", name)
+            self.assertIn('href="tel:+44', english["index.html"][0].decode())
+            russian = built(seed, language="ru")
+            for name, text in pages(russian).items():
+                self.assertNotIn("tel:", text, name)
+                self.assertNotRegex(text, r"\+7[ (]|\b8[ -]800\b", name)
+                self.assertNotIn("ул. ", text, name)
+
+    def test_structured_data(self) -> None:
+        def blocks(text: str) -> list:
+            found = re.findall(r'<script type="application/ld\+json">(.*?)</script>', text, re.DOTALL)
+            return [json.loads(piece.replace("\\u003c", "<")) for piece in found]
+
+        for seed in SEEDS[:3]:
+            types = set()
+            for name, text in pages(built(seed)).items():
+                for block in blocks(text):
+                    types.add(block.get("@type"))
+                    if block["@type"] == "FAQPage":
+                        self.assertGreaterEqual(len(block["mainEntity"]), 10)
+            self.assertEqual(types, {"WebSite", "Organization", "FAQPage"}, seed)
+
+    def test_pages_carry_complete_metadata(self) -> None:
+        for seed in SEEDS[:3]:
+            for language in ("en", "ru"):
+                site = built(seed, language=language)
+                titles, descriptions = {}, {}
+                for name, text in pages(site).items():
+                    self.assertTrue(text.startswith("<!doctype html>\n"), name)
+                    self.assertIn(f'<html lang="{language}">', text, name)
+                    self.assertIn('<meta charset="utf-8">', text, name)
+                    self.assertIn('<meta name="viewport" content="width=device-width, initial-scale=1">', text, name)
+                    title = re.search(r"<title>([^<]+)</title>", text).group(1)
+                    description = meta(text, "name", "description")
+                    self.assertTrue(description and len(description) > 20, name)
+                    for prop in ("og:title", "og:description", "og:url", "og:image", "og:image:alt", "og:site_name",
+                                 "og:type", "og:locale"):
+                        self.assertTrue(meta(text, "property", prop), f"{name}: {prop}")
+                    for key in ("twitter:card", "twitter:title", "twitter:description", "twitter:image"):
+                        self.assertTrue(meta(text, "name", key), f"{name}: {key}")
+                    self.assertEqual(meta(text, "name", "twitter:card"), "summary_large_image")
+                    for icon in ('rel="icon" href="/favicon.ico"', 'rel="icon" href="/favicon.svg"',
+                                 'rel="apple-touch-icon"'):
+                        self.assertIn(icon, text, name)
+                    titles.setdefault(title, []).append(name)
+                    descriptions.setdefault(description, []).append(name)
+                    # Ровно один h1, и уровни заголовков не перескакивают.
+                    levels = page_links(text).headings
+                    self.assertEqual(levels[0], 1, name)
+                    self.assertEqual(levels.count(1), 1, name)
+                    for before, after in zip(levels, levels[1:]):
+                        self.assertLessEqual(after, before + 1, f"{name}: {levels}")
+                self.assertEqual([names for names in titles.values() if len(names) > 1], [], (seed, language))
+                self.assertEqual([names for names in descriptions.values() if len(names) > 1], [],
+                                 (seed, language))
+
+    def test_icon_sprite_has_every_symbol(self) -> None:
+        for seed in SEEDS[:3]:
+            site = built(seed)
+            sprite_name = next(name for name in site if re.search(r"\.[0-9a-f]{8}\.svg$", name))
+            root = ElementTree.fromstring(site[sprite_name][0])
+            symbols = {node.attrib["id"] for node in root if node.tag.endswith("symbol")}
+            self.assertEqual(symbols, set(SITE.ICONS))
+            for name, text in pages(site).items():
+                for use in page_links(text).uses:
+                    path, _, symbol = use.partition("#")
+                    self.assertEqual(path.lstrip("/"), sprite_name, name)
+                    self.assertIn(symbol, symbols, name)
+            script = next(d for n, (d, _) in site.items() if n.endswith(".js")).decode()
+            for symbol in re.findall(r'icon\("([a-z]+)"\)', script):
+                self.assertIn(symbol, symbols, symbol)
+
+    def test_script_finds_every_string_it_uses(self) -> None:
+        for language in ("en", "ru"):
+            site = built(language=language)
+            script = next(d for n, (d, _) in site.items() if n.endswith(".js")).decode()
+            used = set(re.findall(r"\bT\.([a-z_]+)", script))
+            page = next(text for text in pages(site).values() if 'id="ui-text"' in text)
+            raw = re.search(r'<script type="application/json" id="ui-text">(.*?)</script>', page, re.DOTALL).group(1)
+            strings = json.loads(raw)
+            self.assertEqual(used - set(strings), set(), language)
+            for kind in SITE.KINDS:
+                self.assertIn(f"type_{kind}_one", strings)
+            self.assertEqual(len(strings["labels"]), len(SITE.Site.FACT_KEYS))
+            # Каждая страница рабочей панели несёт строки интерфейса, страницы сайта - нет.
+            for name, text in pages(site).items():
+                self.assertEqual('id="ui-text"' in text, 'class="in-app"' in text, name)
+
+    def test_cards_describe_the_real_files(self) -> None:
+        # Всё, что карточка и страница файла говорят о файле, правда: размер в
+        # байтах, разрешение, длительность, число страниц и строк, формат.
+        for seed in SEEDS[:3]:
+            site = built(seed)
+            library = SITE.Site(config(seed))
+            library_page = pages(site)[library.urls.file(library.library_url())]
+            infos = page_links(library_page).infos
+            self.assertEqual(len(infos), len(library.items))
+            labels = {key: index for index, key in enumerate(SITE.Site.FACT_KEYS)}
+            for raw in infos:
+                document, facts = info_facts(raw)
+                data = site[document["s"].lstrip("/")][0]
+                self.assertTrue(document["n"].lower().endswith("." + document["f"].lower()))
+                size = int(re.search(r"\(([\d,]+) bytes\)", facts[labels["meta_size"]]).group(1).replace(",", ""))
+                self.assertEqual(size, len(data), document["n"])
+                if document["k"] == "photo":
+                    self.assertEqual(facts[labels["meta_dimensions"]], "{} × {}".format(*svg_size(data)))
+                elif document["k"] == "video":
+                    _, _, video = mp4_samples(data)
+                    self.assertEqual(facts[labels["meta_dimensions"]], f"{video['width']} × {video['height']}")
+                    self.assertEqual(facts[labels["meta_duration"]], f"{video['seconds']:.1f} s")
+                    self.assertEqual(facts[labels["meta_frames"]], str(round(video["fps"])))
+                elif document["k"] == "audio":
+                    _, sound = flac_decode(data)
+                    self.assertEqual(facts[labels["meta_duration"]], f"{sound['seconds']:.1f} s")
+                    self.assertEqual(facts[labels["meta_rate"]], f"{sound['rate'] // 1000} kHz")
+                elif document["f"] == "PDF":
+                    self.assertEqual(facts[labels["meta_pages"]], str(pdf_pages(data)))
+                    self.assertEqual(data[:5], b"%PDF-")
+                else:
+                    text = data.decode("utf-8")
+                    self.assertEqual(facts[labels["meta_lines"]], str(len(text.splitlines())))
+
+    def test_video_decodes_to_the_drawn_frames(self) -> None:
+        # Собственный декодер того подмножества H.264, что пишет сборщик, даёт
+        # ровно те кадры, что нарисованы (сжатие без потерь). То же самое видит
+        # браузер: ролики проверены декодированием в Chromium (WebCodecs).
+        site_object = SITE.Site(config())
+        site_object.render_media()
+        for item in [item for item in site_object.items if item.kind == "video"]:
+            avcc, samples, facts = mp4_samples(item.data)
+            self.assertEqual((facts["width"], facts["height"]), (640, 360))
+            self.assertEqual((facts["frames"], facts["count"]), (144, 144))
+            self.assertEqual(facts["seconds"], 6.0)
+            self.assertEqual(facts["fps"], 24)
+            clip = item.clip
+            self.assertIsNotNone(clip)
+            decoder = MiniH264(avcc)
+            self.assertEqual((decoder.width, decoder.height), (640, 360))
+            frames = list(decoder.decode(samples))
+            drawn = list(SITE.clip_frames(clip))
+            self.assertEqual(len(frames), len(drawn))
+            for index, (decoded, original) in enumerate(zip(frames, drawn)):
+                self.assertEqual([bytes(plane) for plane in decoded], [bytes(plane) for plane in original.planes],
+                                 f"{item.source}: кадр {index}")
+            # Ролик действительно движется: последний кадр не равен первому.
+            self.assertNotEqual(bytes(frames[0][0]), bytes(frames[-1][0]))
+
+    def test_clip_lanes_hold_uniform_rows(self) -> None:
+        # Фигуры едут по полосам из строк одного цвета: иначе за фигурой
+        # оставался бы видимый прямоугольник, а сдвиг не предсказывался бы.
+        for key, builder in SITE.CLIP_BUILDERS.items():
+            for seed in SEEDS[:6]:
+                clip = builder(SITE.Rng(seed, "clip", key))
+                ground = SITE.Canvas(clip.width, 368)
+                SITE.paint(ground, clip.background)
+                lanes = []
+                for sprite in clip.sprites:
+                    top, bottom = sprite.lane
+                    self.assertEqual((top % 16, bottom % 16), (0, 0), key)
+                    for other in lanes:
+                        self.assertTrue(bottom <= other[0] or top >= other[1], key)
+                    lanes.append(sprite.lane)
+                    xs = [sprite.at(frame) for frame in range(clip.frames)]
+                    self.assertTrue(all(x % 2 == 0 for x in xs))
+                    left, right = max(0, min(xs)), min(clip.width, max(xs) + sprite.width)
+                    for index, (width, _, scale) in enumerate(ground.sizes):
+                        plane = ground.planes[index]
+                        for row in range(top // scale, bottom // scale):
+                            line = plane[row * width + left // scale:row * width + right // scale]
+                            self.assertEqual(len(set(line)), 1, f"{key}/{seed}: строка {row}")
+
+    def test_sounds_decode_to_the_synthesised_samples(self) -> None:
+        for seed in SEEDS[:2]:
+            site_object = SITE.Site(config(seed))
+            site_object.render_media()
+            for item in [item for item in site_object.items if item.kind == "audio"]:
+                samples, facts = flac_decode(item.data)
+                self.assertEqual(facts["rate"], 16000)
+                self.assertEqual(samples, item.samples)
+                self.assertTrue(samples == SITE.sound(item.source, SITE.Rng(seed, "sound", item.source), 16000) or
+                                any(samples == SITE.sound(item.source, SITE.Rng(seed, "sound", item.source, attempt), 16000)
+                                    for attempt in range(1, 16)))
+                self.assertGreater(max(abs(value) for value in samples), 10_000)
+                # FLAC сжимает звук хотя бы в полтора раза против WAV.
+                self.assertLess(len(item.data), len(samples) * 2 / 1.5)
+
+    def test_documents_are_well_formed(self) -> None:
+        for seed in SEEDS[:3]:
+            site_object = SITE.Site(config(seed))
+            site_object.render_media()
+            for item in [item for item in site_object.items if item.kind == "doc"]:
+                if item.fmt == "PDF":
+                    self.assertEqual(pdf_pages(item.data), item.pages)
+                    self.assertEqual(svg_size(item.thumb), (595, 842))
+                else:
+                    text = item.data.decode("utf-8")
+                    self.assertTrue(text.endswith("\n"))
+                    self.assertEqual(len(text.splitlines()), item.lines)
+
+    def test_platform_independent_math(self) -> None:
+        # Свои синус и экспонента дают те же значения, что math, до ошибок
+        # последних знаков, но собраны только из операций с точным округлением.
+        for step in range(-200, 200):
+            value = step * 0.173
+            self.assertAlmostEqual(SITE.dsin(value), math.sin(value), places=9)
+            self.assertAlmostEqual(SITE.dcos(value), math.cos(value), places=9)
+        for value in (-10.0, -1.0, -0.001, 0.0, 0.5, 3.0):
+            self.assertAlmostEqual(SITE.dexp(value) / math.exp(value), 1.0, places=9)
 
     def test_settings_are_validated(self) -> None:
         for broken in (
@@ -300,13 +1184,16 @@ class GeneratorTests(unittest.TestCase):
         # или номера GENERATOR_REVISION. Правка сборщика, которая меняет его
         # вывод без смены номера, дала бы после замены FRONT другой сайт под
         # тем же доменом. Изменили вывод намеренно - увеличьте номер и обновите
-        # хеши. PNG и ICO не учитываются: их байты зависят от сборки zlib.
-        # Хеши совпали на Linux (glibc) и Windows (MSVC), Python 3.12.
+        # хеши. PNG и ICO не учитываются: их сжатые байты зависят от сборки
+        # zlib (поэтому адрес картинки для соцсетей хешируется не по байтам, а
+        # потоки PDF не сжимаются).
+        # Номер 4 - сайт платформы хранения медиафайлов: хеши сняты на Linux
+        # (glibc), Python 3.12.
         expected = {
-            "ru": "484c41777b5f7237e306b1293fc3d5e3794310c34d18a092192d626b2e6b0c5e",
-            "en": "b7f70c898b08d1e76def2cafbd67ccc98336945bf1144db3320fabe049232fa4",
+            "en": "6a6cddee0f7b14862eed5b63d10fcc773f55a2f220b004bd3a987ed15af8e1a5",
+            "ru": "9a4121d74908f81dbc83e03273176f7f280f592047d927559d224a309fc99a31",
         }
-        self.assertEqual(SITE.GENERATOR_REVISION, 1)
+        self.assertEqual(SITE.GENERATOR_REVISION, 4)
         for language, pinned in expected.items():
             site = built("00112233445566778899aabbccddeeff", language=language)
             digest = hashlib.sha256()
@@ -326,8 +1213,12 @@ class GeneratorTests(unittest.TestCase):
         self.assertEqual(first, [again.next() for _ in range(3)])
         self.assertNotEqual(first, [SITE.Rng("0" * 32, "other").next() for _ in range(3)])
         self.assertTrue(all(0 <= value < 2 ** 64 for value in first))
-        values = [SITE.Rng("1" * 32, "spread").uniform(2, 5) for _ in range(1)]
-        self.assertTrue(2 <= values[0] < 5)
+        # Сами значения тоже закреплены: проверка «поток повторяется» прошла бы
+        # и после замены алгоритма.
+        self.assertEqual(first, [9853748854655708442, 8830725205050021769, 9111102554585781078])
+        self.assertEqual(SITE.Rng("1" * 32, "spread").uniform(2, 5), 2.20832094619654)
+        self.assertEqual(SITE.Rng("ab" * 16, "x").randint(1, 1000), 266)
+        self.assertEqual(SITE.Rng("ab" * 16, "x").below(7), 3)
 
 
 class BuildOnDiskTests(unittest.TestCase):
@@ -453,11 +1344,33 @@ class InstallerTests(unittest.TestCase):
         values = self.read()
         self.assertEqual(values["front_xhttp_path"], "/kept")
         self.assertIs(values["front_site_enabled"], True)
-        self.assertEqual(values["front_site_language"], "ru")
+        # Пустой ответ на вопрос о языке - английский: он задан по умолчанию.
+        self.assertEqual(values["front_site_language"], "en")
         self.assertEqual(values["front_site_title"], "Малые формы")
         self.assertRegex(values["front_site_seed"], r"^[0-9a-f]{32}$")
         # Дата читается из YAML строкой, а не объектом даты.
         self.assertIsInstance(values["front_site_created"], str)
+        with mock.patch("builtins.print") as printed:
+            self.assertFalse(DEPLOY.enable_front_site(self.production))
+        self.assertIn("уже включён", printed.call_args[0][0])
+
+    def test_enabled_russian_site_can_be_switched_to_english(self) -> None:
+        self.write(front_enabled=True)
+        with self.answers("ru", ""), mock.patch("builtins.print"):
+            DEPLOY.enable_front_site(self.production)
+        before = self.read()
+        self.assertEqual(before["front_site_language"], "ru")
+        # Отказ ничего не меняет.
+        with self.answers("n"), mock.patch("builtins.print") as printed:
+            self.assertFalse(DEPLOY.enable_front_site(self.production))
+        self.assertIn("уже включён", printed.call_args[0][0])
+        self.assertEqual(self.read(), before)
+        # Согласие меняет только язык: зерно, название и день включения прежние,
+        # то есть сайт остаётся тем же, но на английском.
+        with self.answers(""), mock.patch("builtins.print"):
+            self.assertTrue(DEPLOY.enable_front_site(self.production))
+        after = self.read()
+        self.assertEqual(after, {**before, "front_site_language": "en"})
         with mock.patch("builtins.print") as printed:
             self.assertFalse(DEPLOY.enable_front_site(self.production))
         self.assertIn("уже включён", printed.call_args[0][0])
@@ -514,6 +1427,7 @@ def render(template: Path, **variables: object) -> str:
     )
     environment.filters["quote"] = lambda value: shlex.quote(str(value))
     environment.filters["bool"] = lambda value: str(value).lower() in ("true", "yes", "1")
+    environment.filters["b64encode"] = lambda value: base64.b64encode(str(value).encode("utf-8")).decode("ascii")
     return environment.from_string(template.read_text(encoding="utf-8")).render(**variables)
 
 
@@ -532,12 +1446,17 @@ def nginx_config(site: bool, **overrides: object) -> str:
     return render(NGINX_TEMPLATE, **values)
 
 
+
 class NginxTemplateTests(unittest.TestCase):
     def test_without_the_site_the_configuration_is_unchanged(self) -> None:
         # Существующие каскады получают прежний файл байт в байт: и без
         # переменной вовсе, и с явным false. Хеши сняты с шаблона до появления
         # сайта (коммит 28db9cc) при тех же значениях: полный файл и заготовка
-        # для получения сертификата.
+        # для получения сертификата. Хеш полного файла пересчитан после аудита
+        # 2026-12-10: в блоках upstream и server 443 добавлена строка
+        # keepalive_requests, а в пояснении к location - новый размер пакета
+        # аплинка; затем в блок server 443 добавлена large_client_header_buffers
+        # под пакет в четырёх заголовках. Сайта это не касается.
         current = nginx_config(False)
         self.assertEqual(current, nginx_config(False, front_site_active=False))
         self.assertEqual(current, nginx_config(False, front_site_active="False"))
@@ -546,7 +1465,7 @@ class NginxTemplateTests(unittest.TestCase):
         self.assertNotIn("root ", current.replace("root /var/www/html;", ""))
         self.assertEqual(
             hashlib.sha256(current.encode("utf-8")).hexdigest(),
-            "af8a359ed37a3e930b219d8bdf109993016ff60b690892fb203d0def53768fde",
+            "da11a87ba47600408282765fd0addec90bbe676f42d30f153e5d03e611a5704d",
         )
         for site in (False, True):
             stage = nginx_config(site, front_cert_present=False)
@@ -581,12 +1500,67 @@ class NginxTemplateTests(unittest.TestCase):
         start = without.index(f"location {XHTTP_PATH} {{")
         self.assertEqual(block, without[start:without.index("\n    }\n", start)])
 
+    def test_site_carries_security_headers(self) -> None:
+        text = nginx_config(True)
+        # CSP, X-Frame-Options, X-Robots-Tag и Permissions-Policy - и для
+        # страниц, и для 404 (add_header между location не наследуется).
+        self.assertEqual(text.count("add_header Content-Security-Policy"), 2)
+        self.assertEqual(text.count("add_header X-Frame-Options DENY always;"), 2)
+        self.assertEqual(text.count('add_header X-Robots-Tag "noindex, nofollow" always;'), 2)
+        self.assertEqual(text.count("add_header Permissions-Policy"), 2)
+        # Только HTTPS: браузер запоминает это на год; другие имена домена и
+        # список preload не затрагиваются.
+        self.assertEqual(re.findall(r"add_header Strict-Transport-Security (.+);", text),
+                         ['"max-age=31536000" always'] * 2)
+        policies = set(re.findall(r'add_header Content-Security-Policy "([^"]+)" always;', text))
+        self.assertEqual(len(policies), 1)
+        directives = dict(part.strip().split(" ", 1) for part in policies.pop().split(";"))
+        self.assertEqual(directives, {
+            "default-src": "'self'", "img-src": "'self' data: blob:", "media-src": "'self' blob:",
+            "style-src": "'self'", "script-src": "'self'", "font-src": "'self'",
+            # Ни запросов из сценария, ни отправки форм страница сделать не может.
+            "connect-src": "'none'", "form-action": "'none'",
+            "object-src": "'none'", "base-uri": "'self'", "frame-ancestors": "'none'",
+        })
+        self.assertNotIn("unsafe-inline", text)
+        self.assertNotIn("unsafe-eval", text)
+        # Без сайта этих заголовков нет (хеш незатронутой конфигурации закреплён
+        # отдельным тестом), и к пути XHTTP они не относятся.
+        bare = nginx_config(False)
+        for header in ("Content-Security-Policy", "X-Frame-Options", "Permissions-Policy", "X-Robots-Tag",
+                       "Strict-Transport-Security"):
+            self.assertNotIn(header, bare)
+        # Блок server на порту 80 только перенаправляет на HTTPS: заголовка HSTS
+        # в нём нет (по HTTP браузер его всё равно не принимает).
+        plain_block = text[:text.index("listen 443")]
+        self.assertNotIn("Strict-Transport-Security", plain_block)
+        self.assertIn("return 301 https://$host$request_uri;", plain_block)
+
+    def test_site_location_names_every_file_type_of_the_site(self) -> None:
+        text = nginx_config(True)
+        block = re.search(r"        types \{\n(.*?)\n        \}\n", text, re.DOTALL).group(1)
+        table = {}
+        for line in block.splitlines():
+            kind, *extensions = line.split()
+            for extension in extensions:
+                table[extension.rstrip(";")] = kind
+        self.assertEqual(table["flac"], "audio/flac")
+        self.assertEqual(table["mp4"], "video/mp4")
+        self.assertEqual(table["pdf"], "application/pdf")
+        # Таблица заменяет стандартную целиком, поэтому в ней каждый тип файлов
+        # сайта - иначе Nginx отдал бы его как application/octet-stream.
+        site = built()
+        self.assertEqual({Path(name).suffix.lstrip(".") for name in site} - set(table), set())
+
 
 class WiringTests(unittest.TestCase):
     def test_role_defaults_keep_the_site_off(self) -> None:
         defaults = yaml.safe_load(FRONT_DEFAULTS.read_text(encoding="utf-8"))
         self.assertIs(defaults["front_site_enabled"], False)
         self.assertEqual(defaults["front_site_seed"], "")
+        # Язык по умолчанию - английский и в роли, и в установщике.
+        self.assertEqual(defaults["front_site_language"], "en")
+        self.assertEqual(DEPLOY.new_front_site()["front_site_language"], "en")
         # Домен сайта - домен CDN, когда сайт отдаётся через CDN, иначе домен
         # прямого подключения (поведение проверяет test_audit_bugfixes).
         self.assertIn("front_cdn_domain", defaults["front_site_domain"])
@@ -871,9 +1845,16 @@ class RealNginxTests(unittest.TestCase):
         self.assertEqual(headers["Content-Type"], "text/html; charset=utf-8")
         self.assertEqual(headers["Cache-Control"], "max-age=600")
         self.assertEqual(headers["X-Content-Type-Options"], "nosniff")
+        self.assertEqual(headers["X-Frame-Options"], "DENY")
+        self.assertEqual(headers["X-Robots-Tag"], "noindex, nofollow")
+        self.assertEqual(headers["Strict-Transport-Security"], "max-age=31536000")
+        self.assertIn("default-src 'self'", headers["Content-Security-Policy"])
+        self.assertIn("connect-src 'none'", headers["Content-Security-Policy"])
+        self.assertNotIn("unsafe-inline", headers["Content-Security-Policy"])
+        self.assertIn("Permissions-Policy", headers)
         self.assertIn("ETag", headers)
         self.assertIn("Last-Modified", headers)
-        # Дата страницы - дата последнего листа, а не минута сборки.
+        # Дата страницы - дата последнего изменения её содержимого, а не минута сборки.
         self.assertEqual(
             time.strptime(headers["Last-Modified"], "%a, %d %b %Y %H:%M:%S GMT")[:6],
             time.gmtime(self.site["index.html"][1])[:6],
@@ -891,17 +1872,19 @@ class RealNginxTests(unittest.TestCase):
         etag = self.fetch(port, "/")[1]["ETag"]
         self.assertEqual(self.fetch(port, "/", headers={"If-None-Match": etag})[0], 304)
 
-        # Каждый файл сайта отдаётся целиком и со своим типом.
+        # Каждый файл сайта отдаётся целиком, со своим типом и меткой noindex.
         kinds = {".html": "text/html; charset=utf-8", ".css": "text/css",
-                 ".js": "application/javascript; charset=utf-8",
-                 ".svg": "image/svg+xml", ".xml": "text/xml; charset=utf-8", ".txt": "text/plain; charset=utf-8",
-                 ".png": "image/png", ".ico": "image/x-icon"}
+                 ".js": "application/javascript; charset=utf-8", ".svg": "image/svg+xml",
+                 ".txt": "text/plain; charset=utf-8", ".png": "image/png", ".ico": "image/x-icon",
+                 ".mp4": "video/mp4", ".flac": "audio/flac", ".pdf": "application/pdf"}
         for name, (data, _) in self.site.items():
             if name == "404.html":
                 continue
             status, headers, body = self.fetch(port, "/" + name)
             self.assertEqual((status, body), (200, data), name)
             self.assertEqual(headers["Content-Type"], kinds[Path(name).suffix], name)
+            self.assertEqual(headers["X-Robots-Tag"], "noindex, nofollow", name)
+            self.assertEqual(headers["Strict-Transport-Security"], "max-age=31536000", name)
         style = next(name for name in self.site if name.endswith(".css"))
         self.assertEqual(self.fetch(port, "/" + style)[1]["Cache-Control"], "max-age=2592000")
         drawing = next(name for name in self.site if name.endswith(".svg") and "/" in name)
@@ -909,17 +1892,38 @@ class RealNginxTests(unittest.TestCase):
         self.assertEqual(headers.get("Content-Encoding"), "gzip")
         self.assertEqual(gzip.decompress(body), self.site[drawing][0])
 
+        # Ролики перематываются: Nginx отвечает на запрос диапазона байтов, и
+        # видео не сжимается на лету (иначе диапазоны перестали бы работать).
+        video = next(name for name in self.site if name.endswith(".mp4"))
+        status, headers, body = self.fetch(port, "/" + video, headers={"Range": "bytes=100-199",
+                                                                       "Accept-Encoding": "gzip"})
+        self.assertEqual(status, 206)
+        self.assertEqual(body, self.site[video][0][100:200])
+        self.assertEqual(headers["Content-Range"], f"bytes 100-199/{len(self.site[video][0])}")
+        self.assertNotIn("Content-Encoding", headers)
+        self.assertEqual(headers["Cache-Control"], "max-age=2592000")
+
         # Страницы открываются по тем адресам, которые стоят в ссылках.
         for target in page_links(index).targets:
             if target.startswith("/"):
-                self.assertEqual(self.fetch(port, target)[0], 200, target)
+                self.assertEqual(self.fetch(port, target.split("#", 1)[0])[0], 200, target)
 
         # Несуществующий адрес: своя страница 404, а не заглушка nginx.
         missing = self.site["404.html"][0]
-        for path in ("/no-such-page", "/wp-login.php", "/.env", "/404.html", "/a/b/c/"):
+        # Каталоги без index.html (файлы медиатеки, стили) - тоже 404 сайта, а
+        # не стандартная страница 403 nginx.
+        bare = sorted({"/" + str(Path(name).parent) + "/" for name in self.site if "/" in name} -
+                      {"/" + str(Path(name).parent) + "/" for name in self.site if name.endswith("/index.html")})
+        self.assertTrue(bare)
+        for path in ("/no-such-page", "/wp-login.php", "/.env", "/404.html", "/a/b/c/", "/sitemap.xml", *bare):
             status, headers, body = self.fetch(port, path)
             self.assertEqual((status, body), (404, missing), path)
             self.assertEqual(headers["Content-Type"], "text/html; charset=utf-8")
+            # Страница 404 несёт те же заголовки безопасности, что и обычные.
+            self.assertIn("default-src 'self'", headers["Content-Security-Policy"])
+            self.assertEqual(headers["X-Frame-Options"], "DENY")
+            self.assertEqual(headers["X-Robots-Tag"], "noindex, nofollow")
+            self.assertEqual(headers["Strict-Transport-Security"], "max-age=31536000")
 
         # Каталог без завершающей косой черты - перенаправление, как у обычного сайта.
         folder = next((name.split("/")[0] for name in self.site if name.count("/") == 1
@@ -931,9 +1935,16 @@ class RealNginxTests(unittest.TestCase):
 
         self.assertEqual(self.fetch(port, "/", method="POST")[0], 405)
 
-        status, headers, _ = self.fetch(plain, "/some/page", tls=False)
-        self.assertEqual(status, 301)
-        self.assertEqual(headers["Location"], "https://origin.example.invalid/some/page")
+        # По HTTP сайт не отдаётся: порт 80 отвечает только перенаправлением на
+        # HTTPS, без страницы и без заголовков сайта, в том числе на адрес
+        # существующей страницы и на путь XHTTP.
+        for path in ("/some/page", "/", "/" + style, f"{XHTTP_PATH}/0"):
+            status, headers, body = self.fetch(plain, path, tls=False)
+            self.assertEqual(status, 301, path)
+            self.assertEqual(headers["Location"], f"https://origin.example.invalid{path}", path)
+            self.assertNotIn(index, body)
+            for header in ("Strict-Transport-Security", "Content-Security-Policy", "X-Robots-Tag"):
+                self.assertNotIn(header, headers, path)
 
     def test_xhttp_path_still_reaches_the_backend(self) -> None:
         for site in (True, False):
@@ -946,9 +1957,9 @@ class RealNginxTests(unittest.TestCase):
             answer = json.loads(body)
             self.assertEqual(answer, {"path": f"{XHTTP_PATH}/0?x=1", "state": payload})
             # Ответ Xray не получает заголовков сайта и не сжимается.
-            self.assertNotIn("Cache-Control", headers)
-            self.assertNotIn("X-Content-Type-Options", headers)
-            self.assertNotIn("Content-Encoding", headers)
+            for header in ("Cache-Control", "X-Content-Type-Options", "Content-Security-Policy", "X-Frame-Options",
+                           "X-Robots-Tag", "Strict-Transport-Security", "Content-Encoding"):
+                self.assertNotIn(header, headers)
             self.assertEqual(headers["Content-Type"], "application/octet-stream")
 
     def test_without_the_site_the_answer_is_the_old_404(self) -> None:

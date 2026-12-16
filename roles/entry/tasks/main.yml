@@ -97,6 +97,36 @@
     - entry_standby_exit_enabled | bool
   no_log: true
 
+# Третий EXIT - ещё один резерв: подключается только вместе с резервным, туннель
+# поднимает тот же kernel-модуль.
+- name: "Проверка параметров третьего EXIT"
+  ansible.builtin.assert:
+    quiet: true
+    that:
+      - not (awg3_transit_enabled | default(false) | bool)
+      - entry_standby_exit_enabled | bool
+      - entry_third_exit_interface | length > 0
+      - entry_third_exit_interface not in [entry_exit_interface, entry_standby_exit_interface]
+      - entry_third_exit_endpoint | default('') | length > 0
+      - entry_third_exit_tunnel_address | default('') | length > 0
+      - (entry_third_exit_peer_tunnel_address | default('') | ansible.utils.ipv4) == entry_third_exit_peer_tunnel_address | default('')
+      - entry_third_exit_listen_port | default(0) | int >= 1
+      - entry_third_exit_listen_port | default(0) | int <= 65535
+      - entry_third_exit_listen_port | default(0) | int not in [awg3_transit_listen_port | int, entry_standby_exit_listen_port | default(0) | int]
+      - entry_third_exit_obfuscation is mapping
+      - vault_awg_entry_third_exit_private_key is defined
+      - vault_awg_entry_third_exit_peer_public_key is defined
+      - vault_awg_entry_third_exit_psk is defined
+      - vault_awg_third_header_protection_key is defined
+    fail_msg: >-
+      Третий EXIT включён, но его параметры неполны, резервного EXIT нет либо
+      межсерверный канал работает на userspace-движке. Подключите третий EXIT
+      командой kalimera-deploy --resume --enable-third-exit.
+  when:
+    - entry_manage_awg_configs | bool
+    - entry_third_exit_enabled | default(false) | bool
+  no_log: true
+
 - name: "Создание: ENTRY сервер - этап 2"
   ansible.builtin.file:
     path: "{{ entry_awg_config_dir }}"
@@ -170,12 +200,34 @@
     - interface: "{{ entry_standby_exit_interface }}"
       template: awg-standby.conf.j2
       enabled: "{{ entry_standby_exit_enabled | bool }}"
+    - interface: "{{ entry_third_exit_interface | default('awg5') }}"
+      template: awg-third.conf.j2
+      enabled: "{{ entry_third_exit_enabled | default(false) | bool }}"
   loop_control:
     loop_var: entry_awg_config_item
     label: "{{ entry_awg_config_item.interface }}"
   when:
     - entry_manage_awg_configs | bool
     - entry_awg_config_item.enabled | bool
+
+- name: "Отметка: конфигурация туннеля отложена до запуска по публичному адресу EXIT"
+  ansible.builtin.copy:
+    dest: "{{ entry_awg_deferred_marker }}"
+    content: "{{ (entry_awg_deferred_interfaces | default([])) | map('regex_replace', '^', 'entry:') | join(' ') }}\n"
+    owner: root
+    group: root
+    mode: "0644"
+  when:
+    - entry_manage_awg_configs | bool
+    - (entry_awg_deferred_interfaces | default([])) | length > 0
+
+- name: "Снятие отметки отложенной конфигурации туннеля"
+  ansible.builtin.file:
+    path: "{{ entry_awg_deferred_marker }}"
+    state: absent
+  when:
+    - entry_manage_awg_configs | bool
+    - (entry_awg_deferred_interfaces | default([])) | length == 0
 
 - name: "Включение: ENTRY сервер - этап 4"
   ansible.builtin.systemd_service:
@@ -187,7 +239,8 @@
     {{ [entry_client_interface] +
        ([entry_legacy_client_interface] if entry_legacy_client_enabled | bool else []) +
        ([entry_exit_interface] if not (awg3_transit_enabled | default(false) | bool) else []) +
-       ([entry_standby_exit_interface] if entry_standby_exit_enabled | bool else []) }}
+       ([entry_standby_exit_interface] if entry_standby_exit_enabled | bool else []) +
+       ([entry_third_exit_interface | default('awg5')] if entry_third_exit_enabled | default(false) | bool else []) }}
   when:
     - entry_manage_awg_configs | bool
 
@@ -219,6 +272,34 @@
     - entry_manage_awg_configs | bool
     - not (entry_standby_exit_enabled | bool)
     - entry_standby_exit_stale_config.stat.exists
+
+# То же для третьего EXIT.
+- name: "Поиск конфигурации отключённого третьего EXIT"
+  ansible.builtin.stat:
+    path: "{{ entry_awg_config_dir }}/{{ entry_third_exit_interface | default('awg5') }}.conf"
+  register: entry_third_exit_stale_config
+  when:
+    - entry_manage_awg_configs | bool
+    - not (entry_third_exit_enabled | default(false) | bool)
+
+- name: "Остановка туннеля отключённого третьего EXIT"
+  ansible.builtin.systemd_service:
+    name: "awg-quick@{{ entry_third_exit_interface | default('awg5') }}.service"
+    enabled: false
+    state: stopped
+  when:
+    - entry_manage_awg_configs | bool
+    - not (entry_third_exit_enabled | default(false) | bool)
+    - entry_third_exit_stale_config.stat.exists
+
+- name: "Удаление конфигурации отключённого третьего EXIT"
+  ansible.builtin.file:
+    path: "{{ entry_awg_config_dir }}/{{ entry_third_exit_interface | default('awg5') }}.conf"
+    state: absent
+  when:
+    - entry_manage_awg_configs | bool
+    - not (entry_third_exit_enabled | default(false) | bool)
+    - entry_third_exit_stale_config.stat.exists
 
 - name: "Определение состояния мобильного AWG после применения UFW"
   ansible.builtin.command:

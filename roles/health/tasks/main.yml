@@ -57,6 +57,9 @@
 - name: "Применение: проверка состояния - этап 3"
   ansible.builtin.meta: flush_handlers
 
+# Код 3 - только замечания: проверка повторяется, а замечание, которое держится
+# все попытки, deploy не останавливает (как в playbooks/verify.yml). Число в
+# until совпадает с retries.
 - name: "Настройка: проверка состояния - этап 4"
   ansible.builtin.command:
     argv:
@@ -64,9 +67,10 @@
       - --strict
   register: awg_health_deploy_result
   changed_when: false
+  failed_when: awg_health_deploy_result.rc not in [0, 3]
   retries: 12
   delay: 5
-  until: awg_health_deploy_result.rc == 0
+  until: awg_health_deploy_result.rc == 0 or (awg_health_deploy_result.rc == 3 and awg_health_deploy_result.attempts > 12)
   when: awg_health_run_during_deploy | bool
 
 - name: "Настройка: проверка состояния - этап 5"

@@ -234,12 +234,15 @@ class FrontBackendDnsTests(unittest.TestCase):
         # Между перехватом DNS и выходами стоят resolve и запрет внутренних адресов.
         exits = [rule for rule in rules if "outbound" in rule]
         self.assertEqual(rules[-len(exits):], exits)
-        self.assertEqual(len(exits), 3)
-        self.assertEqual(exits[0]["rule_set"], ["front-se-domains"])
-        self.assertEqual(exits[0]["outbound"], "direct-exit")
-        self.assertEqual(exits[1]["domain_suffix"], [".ru", ".xn--p1ai"])
-        self.assertEqual(exits[2]["rule_set"], ["front-ru-domains", "front-ru-zone"])
-        self.assertEqual(exits[2]["outbound"], "direct-ru")
+        self.assertEqual(len(exits), 4)
+        # entry-domain - первым из списков, как у клиентов AmneziaWG.
+        self.assertEqual(exits[0]["rule_set"], ["front-entry-domains"])
+        self.assertEqual(exits[0]["outbound"], "direct-entry")
+        self.assertEqual(exits[1]["rule_set"], ["front-se-domains"])
+        self.assertEqual(exits[1]["outbound"], "direct-exit")
+        self.assertEqual(exits[2]["domain_suffix"], [".ru", ".xn--p1ai"])
+        self.assertEqual(exits[3]["rule_set"], ["front-ru-domains", "front-ru-zone"])
+        self.assertEqual(exits[3]["outbound"], "direct-ru")
 
 
 class WarmNamesTests(unittest.TestCase):

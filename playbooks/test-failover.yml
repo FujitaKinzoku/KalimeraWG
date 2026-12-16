@@ -102,9 +102,11 @@
             argv: [/usr/local/sbin/awg-health, --strict]
           register: test_recovered_health
           changed_when: false
+          # Код 3 - только замечания; принимается, если держится все попытки.
+          failed_when: test_recovered_health.rc not in [0, 3]
           retries: 15
           delay: 2
-          until: test_recovered_health.rc == 0
+          until: test_recovered_health.rc == 0 or (test_recovered_health.rc == 3 and test_recovered_health.attempts > 15)
 
       always:
         - name: Восстановление sing-box после теста failover

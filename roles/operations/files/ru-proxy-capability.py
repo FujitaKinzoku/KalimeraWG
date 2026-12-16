@@ -227,7 +227,10 @@ def tcp_https_probe(
     if not 200 <= status < 300:
         raise RuntimeError(f"HTTPS-проверка вернула код {status}")
     # Часть служб отдаёт адрес строкой JSON, в кавычках.
-    public_ip = body.decode("ascii").strip().strip('"')
+    # Ответ не из ASCII - не адрес: проверка этого адреса не удалась, и пробуется
+    # следующий. Строгое декодирование давало ValueError, а его перебор адресов
+    # считает ошибкой в самом адресе проверки и останавливается сразу.
+    public_ip = body.decode("ascii", "replace").strip().strip('"')
     try:
         parsed_ip = ipaddress.ip_address(public_ip)
     except ValueError as error:

@@ -1,6 +1,19 @@
 [Unit]
-After=network-online.target {{ awg3_transit_service_name if (awg3_transit_enabled | default(false) | bool) else 'awg-quick@' ~ exit_awg_interface ~ '.service' }}
-Requires={{ awg3_transit_service_name if (awg3_transit_enabled | default(false) | bool) else 'awg-quick@' ~ exit_awg_interface ~ '.service' }}
+{% if awg3_transit_enabled | default(false) | bool %}
+After=network-online.target {{ awg3_transit_service_name }}
+Requires={{ awg3_transit_service_name }}
+{% else %}
+{#
+  Kernel-движок: порядка после awg-quick@ здесь нет. Пакетный awg-quick@.service
+  запускается после nss-lookup.target, а пакетный unbound.service - до этой
+  цели. Порядок «unbound после awg-quick» замыкал кольцо unbound → awg-quick →
+  nss-lookup.target → unbound, и при загрузке systemd разрывал его, выбрасывая
+  один из запусков: то туннель вместе с Unbound, то один Unbound, то цель.
+  Адрес туннеля Unbound занимает заранее (ip-freebind в 90-awg-recursive.conf),
+  поэтому ему всё равно, поднят ли уже интерфейс.
+#}
+After=network-online.target
+{% endif %}
 Wants=network-online.target
 StartLimitIntervalSec=60
 StartLimitBurst=5

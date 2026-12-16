@@ -1,0 +1,14 @@
+[Unit]
+Description=KalimeraWG: уборка закрывшихся одноразовых ссылок подписки FRONT
+# Привратник закрывает ссылку сам, но убрать копию профиля не может. Пока есть
+# открытые ссылки, таймер раз в минуту запускает пересборку: она убирает копию,
+# как только ссылка закрылась, и останавливает таймер, когда ссылок не осталось.
+ConditionPathExists={{ front_vless_user_command_path }}
+ConditionPathExists={{ front_vless_users_path }}
+ConditionDirectoryNotEmpty={{ front_tunnel_subscription_open_dir }}
+
+[Service]
+Type=oneshot
+ExecStart={{ front_vless_user_command_path }} subscription-refresh
+StandardOutput=null
+StandardError=null

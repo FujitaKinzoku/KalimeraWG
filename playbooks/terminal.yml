@@ -6,3 +6,25 @@
   roles:
     - role: terminal
       when: terminal_enabled | default(true) | bool
+  # Роль terminal переписывает kalimera-test и kalimera-shell-tools.sh, а они
+  # входят в манифест awg-managed-integrity. Без обновления манифеста
+  # server-audit и cascade-check показывали бы ошибку целостности до следующего
+  # полного deploy. Сервер без программы целостности пропускается.
+  post_tasks:
+    - name: Поиск программы целостности управляемых файлов
+      ansible.builtin.stat:
+        path: /usr/local/sbin/awg-managed-integrity
+      register: terminal_integrity_tool
+      when:
+        - terminal_enabled | default(true) | bool
+        - awg_adoption_mode | default('apply') == 'apply'
+
+    - name: Фиксация целостности после обновления терминального интерфейса
+      ansible.builtin.command:
+        argv: [/usr/local/sbin/awg-managed-integrity, seal]
+      changed_when: false
+      no_log: true
+      when:
+        - terminal_enabled | default(true) | bool
+        - awg_adoption_mode | default('apply') == 'apply'
+        - terminal_integrity_tool.stat.exists | default(false)

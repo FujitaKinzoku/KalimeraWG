@@ -1,0 +1,71 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="434" viewBox="0 0 760 434" role="img" aria-labelledby="title">
+  <title id="title">Ревизии конфигурации серверов: один сервер отстаёт</title>
+  <style>text { font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", "DejaVu Sans Mono", monospace; font-size: 12.13px; fill: #e6edf3; white-space: pre; } .bar { font-size: 12px; fill: #8b949e; }</style>
+  <rect x="0.5" y="0.5" width="759" height="433" rx="10" fill="#0d1117" stroke="#30363d"/>
+  <path d="M0.5,30 L759.5,30" stroke="#30363d" fill="none"/>
+  <path d="M10.5,0.5 H749.5 A10,10 0 0 1 759.5,10.5 V30 H0.5 V10.5 A10,10 0 0 1 10.5,0.5 z" fill="#161b22"/>
+  <circle cx="22" cy="15.0" r="4.5" fill="#484f58"/><circle cx="38" cy="15.0" r="4.5" fill="#484f58"/><circle cx="54" cy="15.0" r="4.5" fill="#484f58"/>
+  <text x="380.0" y="19.0" text-anchor="middle" class="bar">kalimera-status --cascade</text>
+  <rect x="16.00" y="46.07" width="3.64" height="13.09" fill="#bc8cff"/>
+  <text x="30.56" y="56.40" fill="#39c5cf" font-weight="700" textLength="50.96" lengthAdjust="spacingAndGlyphs">СЕРВЕРЫ</text>
+  <path d="M88.80,52.61 L525.60,52.61" stroke="#8b949e" stroke-width="1" fill="none"/>
+  <text x="532.88" y="56.40" fill="#8b949e" textLength="203.84" lengthAdjust="spacingAndGlyphs">связь проверена 14:05:00 UTC</text>
+  <text x="30.56" y="73.62" fill="#8b949e" textLength="43.68" lengthAdjust="spacingAndGlyphs">Сервер</text>
+  <text x="147.04" y="73.62" fill="#8b949e" textLength="116.48" lengthAdjust="spacingAndGlyphs">Управление (SSH)</text>
+  <text x="314.48" y="73.62" fill="#8b949e" textLength="43.68" lengthAdjust="spacingAndGlyphs">Трафик</text>
+  <text x="554.72" y="73.62" fill="#8b949e" textLength="50.96" lengthAdjust="spacingAndGlyphs">Ревизия</text>
+  <text x="30.56" y="90.84" textLength="36.40" lengthAdjust="spacingAndGlyphs">FRONT</text>
+  <text x="147.04" y="90.84" textLength="152.88" lengthAdjust="spacingAndGlyphs">порт отвечает · 43 мс</text>
+  <text x="314.48" y="90.84" textLength="160.16" lengthAdjust="spacingAndGlyphs">приём на ENTRY активен</text>
+  <text x="554.72" y="90.84" textLength="87.36" lengthAdjust="spacingAndGlyphs">df7eeabd21b9</text>
+  <text x="30.56" y="108.06" textLength="36.40" lengthAdjust="spacingAndGlyphs">ENTRY</text>
+  <text x="147.04" y="108.06" textLength="80.08" lengthAdjust="spacingAndGlyphs">этот сервер</text>
+  <text x="314.48" y="108.06" textLength="196.56" lengthAdjust="spacingAndGlyphs">этот сервер · работает 6 дн</text>
+  <text x="554.72" y="108.06" textLength="87.36" lengthAdjust="spacingAndGlyphs">df7eeabd21b9</text>
+  <text x="30.56" y="125.28" textLength="94.64" lengthAdjust="spacingAndGlyphs">EXIT основной</text>
+  <text x="147.04" y="125.28" textLength="152.88" lengthAdjust="spacingAndGlyphs">порт отвечает · 41 мс</text>
+  <text x="314.48" y="125.28" fill="#8b949e" textLength="225.68" lengthAdjust="spacingAndGlyphs">холодный резерв, туннель закрыт</text>
+  <text x="554.72" y="125.28" textLength="87.36" lengthAdjust="spacingAndGlyphs">df7eeabd21b9</text>
+  <text x="30.56" y="142.50" textLength="101.92" lengthAdjust="spacingAndGlyphs">EXIT резервный</text>
+  <text x="147.04" y="142.50" textLength="152.88" lengthAdjust="spacingAndGlyphs">порт отвечает · 38 мс</text>
+  <text x="314.48" y="142.50" fill="#8b949e" textLength="225.68" lengthAdjust="spacingAndGlyphs">холодный резерв, туннель закрыт</text>
+  <text x="554.72" y="142.50" textLength="87.36" lengthAdjust="spacingAndGlyphs">df7eeabd21b9</text>
+  <text x="30.56" y="159.72" textLength="80.08" lengthAdjust="spacingAndGlyphs">EXIT третий</text>
+  <text x="147.04" y="159.72" textLength="152.88" lengthAdjust="spacingAndGlyphs">порт отвечает · 47 мс</text>
+  <text x="314.48" y="159.72" textLength="211.12" lengthAdjust="spacingAndGlyphs">несёт трафик · задержка 29 мс</text>
+  <text x="554.72" y="159.72" fill="#d29922" textLength="87.36" lengthAdjust="spacingAndGlyphs">9897cf0e1b6b</text>
+  <rect x="16.00" y="183.83" width="3.64" height="13.09" fill="#bc8cff"/>
+  <text x="30.56" y="194.16" fill="#39c5cf" font-weight="700" textLength="72.80" lengthAdjust="spacingAndGlyphs">УПРАВЛЕНИЕ</text>
+  <path d="M110.64,190.37 L736.72,190.37" stroke="#8b949e" stroke-width="1" fill="none"/>
+  <text x="30.56" y="211.38" fill="#8b949e" textLength="72.80" lengthAdjust="spacingAndGlyphs">Контроллер</text>
+  <circle cx="179.80" cy="207.59" r="3.06" fill="#3fb950" stroke="#3fb950" stroke-width="1.2"/>
+  <text x="190.72" y="211.38" textLength="196.56" lengthAdjust="spacingAndGlyphs">доступен · /root/KalimeraWG</text>
+  <text x="30.56" y="228.60" fill="#8b949e" textLength="131.04" lengthAdjust="spacingAndGlyphs">Последняя операция</text>
+  <text x="176.16" y="228.60" textLength="495.04" lengthAdjust="spacingAndGlyphs">2026-12-15 11:52:18 UTC · выполнено · --resume --enable-fastest-path</text>
+  <text x="30.56" y="245.82" fill="#8b949e" textLength="123.76" lengthAdjust="spacingAndGlyphs">Ожидаемая ревизия</text>
+  <text x="176.16" y="245.82" textLength="182.00" lengthAdjust="spacingAndGlyphs">df7eeabd21b9 · контроллер</text>
+  <text x="30.56" y="263.04" fill="#8b949e" textLength="109.20" lengthAdjust="spacingAndGlyphs">Отчёты серверов</text>
+  <text x="176.16" y="263.04" textLength="385.84" lengthAdjust="spacingAndGlyphs">полная проверка 2026-12-16 14:01:00 UTC · 4 мин назад</text>
+  <rect x="16.00" y="287.15" width="3.64" height="13.09" fill="#bc8cff"/>
+  <text x="30.56" y="297.48" fill="#39c5cf" font-weight="700" textLength="58.24" lengthAdjust="spacingAndGlyphs">ПРОБЛЕМЫ</text>
+  <path d="M96.08,293.69 L722.16,293.69" stroke="#8b949e" stroke-width="1" fill="none"/>
+  <text x="729.44" y="297.48" fill="#8b949e">1</text>
+  <circle cx="34.20" cy="310.91" r="3.06" fill="#d29922" stroke="#d29922" stroke-width="1.2"/>
+  <text x="45.12" y="314.70" fill="#d29922" textLength="604.24" lengthAdjust="spacingAndGlyphs">EXIT третий: ревизия отстаёт - 9897cf0e1b6b вместо df7eeabd21b9 (замечено 14:01:00)</text>
+  <text x="59.68" y="331.92" fill="#8b949e" textLength="262.08" lengthAdjust="spacingAndGlyphs">→ на ENTRY: kalimera-deploy --resume</text>
+  <path d="M19.64,362.57 L23.28,362.57" stroke="#d29922" stroke-width="1" fill="none"/>
+  <path d="M19.64,362.57 L19.64,371.18" stroke="#d29922" stroke-width="1" fill="none"/>
+  <path d="M23.28,362.57 L729.44,362.57" stroke="#d29922" stroke-width="1" fill="none"/>
+  <path d="M729.44,362.57 L733.08,362.57" stroke="#d29922" stroke-width="1" fill="none"/>
+  <path d="M733.08,362.57 L733.08,371.18" stroke="#d29922" stroke-width="1" fill="none"/>
+  <path d="M19.64,371.18 L19.64,388.40" stroke="#d29922" stroke-width="1" fill="none"/>
+  <text x="30.56" y="383.58" fill="#d29922" font-weight="700" textLength="29.12" lengthAdjust="spacingAndGlyphs">WARN</text>
+  <text x="74.24" y="383.58" fill="#d29922" font-weight="700" textLength="465.92" lengthAdjust="spacingAndGlyphs">каскад: серверы отвечают · трафик через EXIT идёт · замечаний: 1</text>
+  <path d="M733.08,371.18 L733.08,388.40" stroke="#d29922" stroke-width="1" fill="none"/>
+  <path d="M19.64,397.01 L23.28,397.01" stroke="#d29922" stroke-width="1" fill="none"/>
+  <path d="M19.64,388.40 L19.64,397.01" stroke="#d29922" stroke-width="1" fill="none"/>
+  <path d="M23.28,397.01 L729.44,397.01" stroke="#d29922" stroke-width="1" fill="none"/>
+  <path d="M729.44,397.01 L733.08,397.01" stroke="#d29922" stroke-width="1" fill="none"/>
+  <path d="M733.08,388.40 L733.08,397.01" stroke="#d29922" stroke-width="1" fill="none"/>
+  <text x="30.56" y="418.02" fill="#8b949e" textLength="393.12" lengthAdjust="spacingAndGlyphs">→ полная проверка: kalimera-status --cascade --refresh</text>
+</svg>

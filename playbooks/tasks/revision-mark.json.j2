@@ -1,0 +1,6 @@
+{{ {"schema": 1,
+    "id": kalimera_revision_id | string | regex_replace("[^0-9a-f]", ""),
+    "version": kalimera_revision_version | default("unknown") | string | regex_replace("[^A-Za-z0-9._-]", ""),
+    "commit": kalimera_revision_commit | default("unknown") | string | regex_replace("[^A-Za-z0-9]", ""),
+    "run": kalimera_revision_run | default("") | string | regex_replace("[^A-Za-z0-9-]", ""),
+    "time": kalimera_revision_time | default("") | string | regex_replace("[^0-9TZ:-]", "")} | to_json }}

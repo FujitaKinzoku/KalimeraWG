@@ -1983,7 +1983,10 @@ class InteractiveDeployTests(unittest.TestCase):
         ).read_text(encoding="utf-8")
 
         self.assertIn("security_restrict_automation_key: true", security_defaults)
-        self.assertIn('from="{{ security_automation_source_ipv4 }}"', security_tasks)
+        # Ключ автоматизации принимается с адреса ENTRY и, на EXIT с запасным путём
+        # управления, с адреса ENTRY внутри туннеля.
+        self.assertIn('from="{{ security_automation_source_patterns }}"', security_tasks)
+        self.assertIn("([security_automation_source_ipv4 | string]", security_defaults)
         self.assertIn("no-port-forwarding", security_tasks)
         self.assertIn(
             "Установка адресно ограниченного ключа автоматизации пользователю KalimeraWG",

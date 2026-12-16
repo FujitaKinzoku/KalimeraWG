@@ -12,6 +12,12 @@
       changed_when: false
       when: awg_node_role | default('') in ['entry', 'exit']
 
+    # Код 3 - только замечания (check_minor): каскад работает, нарушена гигиена.
+    # Проверка повторяется, пока не пройдёт; замечание, которое держится все
+    # попытки, deploy не останавливает. Живой deploy 2026-12-07 упал именно так:
+    # одно замечание строгой проверки остановило шаг «проверка каскада» на
+    # рабочем каскаде. Код 1 (критичные ошибки) по-прежнему останавливает deploy.
+    # Число в until совпадает с retries: замечание принимается на последней попытке.
     - name: Запуск строгой проверки состояния сервера
       ansible.builtin.command:
         argv:
@@ -19,10 +25,18 @@
           - --strict
       register: awg_health_result
       changed_when: false
+      failed_when: awg_health_result.rc not in [0, 3]
       retries: 36
       delay: 5
-      until: awg_health_result.rc == 0
+      until: awg_health_result.rc == 0 or (awg_health_result.rc == 3 and awg_health_result.attempts > 36)
 
     - name: Вывод результата проверки без секретных данных
       ansible.builtin.debug:
         var: awg_health_result.stdout_lines
+
+    - name: Замечания строгой проверки не останавливают deploy
+      ansible.builtin.debug:
+        msg: >-
+          Строгая проверка нашла только замечания (код 3): каскад работает, deploy
+          продолжается. Список выше; подробности и рекомендации: awg-health --strict.
+      when: awg_health_result.rc == 3

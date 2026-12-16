@@ -1,0 +1,170 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="390" height="1021" viewBox="0 0 390 1021" role="img" aria-labelledby="title desc">
+  <title id="title">Управляющий контур</title>
+  <desc id="desc">Оператор входит по SSH только на ENTRY. Там находятся меню kalimera с картой каскада, установщик kalimera-deploy с inventory и Vault, проверка cascade-check, ревизия конфигурации и журнал операций. ENTRY применяет конфигурацию и выполняет команды на FRONT и на каждом EXIT по SSH. У каждого сервера своя отметка ревизии и свои сторожа, которые работают без контроллера.</desc>
+  <style>
+    text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans", Helvetica, Arial, sans-serif; }
+    .l { fill: none; stroke-linecap: round; stroke-linejoin: round; }
+    .bg { fill:#ffffff; stroke:#d0d7de; }
+    .zone { fill:#f6f8fa; stroke:#d8dee4; }
+    .node { fill:#ffffff; stroke:#afb8c1; stroke-width:1.5; }
+    .core { fill:#ddf4ff; stroke:#0969da; stroke-width:2; }
+    .exit { fill:#dafbe1; stroke:#1a7f37; stroke-width:2; }
+    .cold { fill:#ffffff; stroke:#1a7f37; stroke-width:2; stroke-dasharray:7 5; }
+    .res { fill:#fff8c5; stroke:#9a6700; stroke-width:1.5; }
+    .opt { fill:#fbefff; stroke:#8250df; stroke-width:1.5; stroke-dasharray:5 4; }
+    .ctl { fill:#fff1e5; stroke:#bc4c00; stroke-width:1.5; }
+    .bad { fill:#ffebe9; stroke:#cf222e; stroke-width:1.5; }
+    .head { fill:#eaeef2; stroke:#d0d7de; }
+    .t-title { fill:#1f2328; font-size:19px; font-weight:600; }
+    .t-sub { fill:#59636e; font-size:13.5px; }
+    .t-zone { fill:#59636e; font-size:11.5px; font-weight:600; letter-spacing:1px; }
+    .t-name { fill:#1f2328; font-size:15px; font-weight:600; }
+    .t-det { fill:#59636e; font-size:12.5px; }
+    .t-txt { fill:#1f2328; font-size:12.5px; }
+    .t-lab { fill:#59636e; font-size:12px; font-weight:600; }
+    .t-cmd { fill:#1f2328; font-size:12.5px; font-weight:600; font-family:ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    .t-num { fill:#ffffff; font-size:11.5px; font-weight:700; }
+    .num { fill:#59636e; }
+    .t-main { fill:#0969da; font-size:12px; font-weight:600; }
+    .t-tun { fill:#1a7f37; font-size:12px; font-weight:600; }
+    .t-res { fill:#9a6700; font-size:12px; font-weight:600; }
+    .t-opt { fill:#8250df; font-size:12px; font-weight:600; }
+    .t-ctl { fill:#bc4c00; font-size:12px; font-weight:600; }
+    .t-bad { fill:#cf222e; font-size:12px; font-weight:600; }
+    .l-main { stroke:#0969da; }
+    .l-tun { stroke:#1a7f37; }
+    .l-cold { stroke:#1a7f37; stroke-dasharray:7 5; }
+    .l-res { stroke:#9a6700; stroke-dasharray:2 6; }
+    .l-opt { stroke:#8250df; stroke-dasharray:5 5; }
+    .l-ctl { stroke:#bc4c00; }
+    .l-ctld { stroke:#bc4c00; stroke-dasharray:4 4; }
+    .l-plain { stroke:#59636e; }
+    .l-bad { stroke:#cf222e; stroke-dasharray:6 5; }
+    .l-idle { stroke:#afb8c1; stroke-dasharray:3 6; }
+    .h-main { fill:#0969da; }
+    .h-tun { fill:#1a7f37; }
+    .h-cold { fill:#1a7f37; }
+    .h-res { fill:#9a6700; }
+    .h-opt { fill:#8250df; }
+    .h-ctl { fill:#bc4c00; }
+    .h-ctld { fill:#bc4c00; }
+    .h-plain { fill:#59636e; }
+    .b-run { fill:#1a7f37; }
+    .b-open { fill:#dafbe1; stroke:#1a7f37; stroke-width:1.5; }
+    .b-bad { fill:#ffebe9; stroke:#cf222e; stroke-width:1.5; stroke-dasharray:6 5; }
+    .dot-ctl { fill:#bc4c00; stroke:#ffffff; stroke-width:1.5; }
+    .tick { stroke:#afb8c1; stroke-width:1; stroke-dasharray:2 4; }
+    @media (prefers-color-scheme: dark) {
+      .bg { fill:#0d1117; stroke:#30363d; }
+      .zone { fill:#151b23; stroke:#30363d; }
+      .node { fill:#161b22; stroke:#3d444d; }
+      .core { fill:#121d2f; stroke:#4493f8; }
+      .exit { fill:#12261e; stroke:#3fb950; }
+      .cold { fill:#0d1117; stroke:#3fb950; }
+      .res { fill:#272115; stroke:#d29922; }
+      .opt { fill:#1f1630; stroke:#a371f7; }
+      .ctl { fill:#2a1a0c; stroke:#f0883e; }
+      .bad { fill:#2c1416; stroke:#f85149; }
+      .head { fill:#1c2128; stroke:#30363d; }
+      .t-title { fill:#f0f6fc; }
+      .t-sub { fill:#9198a1; }
+      .t-zone { fill:#9198a1; }
+      .t-name { fill:#f0f6fc; }
+      .t-det { fill:#9198a1; }
+      .t-txt { fill:#e6edf3; }
+      .t-lab { fill:#9198a1; }
+      .t-cmd { fill:#f0f6fc; }
+      .t-num { fill:#0d1117; }
+      .num { fill:#9198a1; }
+      .t-main { fill:#4493f8; }
+      .t-tun { fill:#3fb950; }
+      .t-res { fill:#d29922; }
+      .t-opt { fill:#a371f7; }
+      .t-ctl { fill:#f0883e; }
+      .t-bad { fill:#f85149; }
+      .l-main { stroke:#4493f8; }
+      .l-tun { stroke:#3fb950; }
+      .l-cold { stroke:#3fb950; }
+      .l-res { stroke:#d29922; }
+      .l-opt { stroke:#a371f7; }
+      .l-ctl { stroke:#f0883e; }
+      .l-ctld { stroke:#f0883e; }
+      .l-plain { stroke:#9198a1; }
+      .l-bad { stroke:#f85149; }
+      .l-idle { stroke:#484f58; }
+      .h-main { fill:#4493f8; }
+      .h-tun { fill:#3fb950; }
+      .h-cold { fill:#3fb950; }
+      .h-res { fill:#d29922; }
+      .h-opt { fill:#a371f7; }
+      .h-ctl { fill:#f0883e; }
+      .h-ctld { fill:#f0883e; }
+      .h-plain { fill:#9198a1; }
+      .b-run { fill:#3fb950; }
+      .b-open { fill:#12261e; stroke:#3fb950; }
+      .b-bad { fill:#2c1416; stroke:#f85149; }
+      .dot-ctl { fill:#f0883e; stroke:#0d1117; }
+      .tick { stroke:#484f58; }
+    }
+  </style>
+  <defs><marker id="a-main" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="h-main"/></marker><marker id="a-tun" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="h-tun"/></marker><marker id="a-cold" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="h-cold"/></marker><marker id="a-res" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="h-res"/></marker><marker id="a-opt" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="h-opt"/></marker><marker id="a-ctl" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="h-ctl"/></marker><marker id="a-ctld" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="h-ctld"/></marker><marker id="a-plain" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="h-plain"/></marker></defs>
+  <rect x="0.5" y="0.5" width="389" height="1020" rx="10" class="bg"/>
+  <text x="16" y="28" class="t-title">Управляющий контур</text>
+  <text x="16" y="48" class="t-sub">Вся работа ведётся с ENTRY. Трафик пользователей</text>
+  <text x="16" y="65.82" class="t-sub">от контроллера не зависит.</text>
+  <rect x="125" y="85.64" width="140" height="54" rx="8" class="ctl"/>
+  <text x="195" y="109.39" class="t-name" text-anchor="middle">Оператор</text>
+  <text x="195" y="126.89" class="t-det" text-anchor="middle">терминал, SSH-ключ</text>
+  <path d="M195,139.64 L195,169.64" class="l l-ctl" stroke-width="2.2" marker-end="url(#a-ctl)"/>
+  <text x="203" y="158.64" class="t-ctl">SSH</text>
+  <rect x="10" y="169.64" width="370" height="250" rx="8" class="core"/>
+  <text x="195" y="195.64" class="t-name" text-anchor="middle">ENTRY</text>
+  <text x="195" y="213.64" class="t-det" text-anchor="middle">контроллер каскада</text>
+  <rect x="22" y="227.64" width="346" height="40" rx="6" class="node"/>
+  <text x="34" y="244.64" class="t-cmd">kalimera</text>
+  <text x="34" y="260.64" class="t-det">меню и карта каскада</text>
+  <rect x="22" y="273.64" width="346" height="40" rx="6" class="node"/>
+  <text x="34" y="290.64" class="t-cmd">kalimera-deploy</text>
+  <text x="34" y="306.64" class="t-det">Ansible, inventory, Vault</text>
+  <rect x="22" y="319.64" width="346" height="40" rx="6" class="node"/>
+  <text x="34" y="336.64" class="t-cmd">cascade-check</text>
+  <text x="34" y="352.64" class="t-det">проверка всех серверов</text>
+  <rect x="22" y="365.64" width="346" height="40" rx="6" class="node"/>
+  <text x="34" y="382.64" class="t-cmd">ревизия и журнал</text>
+  <text x="34" y="398.64" class="t-det">что и когда применено</text>
+  <path d="M195,419.64 L195,445.64" class="l l-ctl" stroke-width="2.2" marker-end="url(#a-ctl)"/>
+  <rect x="10" y="445.64" width="370" height="170" rx="10" class="zone"/>
+  <text x="22" y="464.64" class="t-zone">ПО SSH: КОНФИГУРАЦИЯ, КОМАНДЫ, ПРОВЕРКИ</text>
+  <rect x="20" y="473.64" width="172" height="62" rx="8" class="res"/>
+  <text x="106" y="501.39" class="t-name" text-anchor="middle">FRONT</text>
+  <text x="106" y="518.89" class="t-det" text-anchor="middle">ревизия · свои сторожа</text>
+  <rect x="198" y="473.64" width="172" height="62" rx="8" class="exit"/>
+  <text x="284" y="501.39" class="t-name" text-anchor="middle">EXIT основной</text>
+  <text x="284" y="518.89" class="t-det" text-anchor="middle">ревизия · свои сторожа</text>
+  <rect x="20" y="543.64" width="172" height="62" rx="8" class="cold"/>
+  <text x="106" y="571.39" class="t-name" text-anchor="middle">EXIT резервный</text>
+  <text x="106" y="588.89" class="t-det" text-anchor="middle">ревизия · свои сторожа</text>
+  <rect x="198" y="543.64" width="172" height="62" rx="8" class="cold"/>
+  <text x="284" y="571.39" class="t-name" text-anchor="middle">EXIT третий</text>
+  <text x="284" y="588.89" class="t-det" text-anchor="middle">ревизия · свои сторожа</text>
+  <rect x="10" y="627.64" width="370" height="71" rx="8" class="node"/>
+  <text x="22" y="651.64" class="t-name">Два уровня доступа</text>
+  <text x="22" y="669.64" class="t-det">Состояние и проверки - без пароля. Изменения, профили</text>
+  <text x="22" y="686.14" class="t-det">и ссылки - с паролем sudo.</text>
+  <rect x="10" y="708.64" width="370" height="104" rx="8" class="node"/>
+  <text x="22" y="732.64" class="t-name">Без агентов</text>
+  <text x="22" y="750.64" class="t-det">На FRONT и EXIT нет управляющих служб: ENTRY</text>
+  <text x="22" y="767.14" class="t-det">входит по SSH ключом, который принят только с его</text>
+  <text x="22" y="783.64" class="t-det">адреса. Если публичный адрес EXIT закрыт, им</text>
+  <text x="22" y="800.14" class="t-det">управляют через туннель.</text>
+  <rect x="10" y="822.64" width="370" height="87.5" rx="8" class="node"/>
+  <text x="22" y="846.64" class="t-name">Одна конфигурация</text>
+  <text x="22" y="864.64" class="t-det">Inventory и Vault лежат на ENTRY. Каждое применение</text>
+  <text x="22" y="881.14" class="t-det">получает ревизию, каждый сервер хранит её отметку:</text>
+  <text x="22" y="897.64" class="t-det">отставший сервер виден сразу.</text>
+  <rect x="10" y="920.14" width="370" height="87.5" rx="8" class="node"/>
+  <text x="22" y="944.14" class="t-name">Трафик не зависит от контроллера</text>
+  <text x="22" y="962.14" class="t-det">Туннели, переключатель путей и сторожа - службы на</text>
+  <text x="22" y="978.64" class="t-det">самих серверах. Они работают, когда deploy и меню не</text>
+  <text x="22" y="995.14" class="t-det">запущены.</text>
+</svg>

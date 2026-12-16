@@ -14,7 +14,8 @@ readonly entry_exit_iface={{ (entry_exit_interface | default('')) | quote }}
 # Резервный EXIT: на ENTRY - интерфейс второго туннеля (пусто, если его нет), на
 # самом резервном EXIT - признак, по которому его строки связи отличаются от основного.
 readonly entry_standby_iface={{ ((entry_standby_exit_interface | default('awg4')) if (entry_standby_exit_enabled | default(false) | bool) else '') | quote }}
-readonly exit_title={{ ('резервного EXIT' if (exit_standby | default(false) | bool) else 'EXIT') | quote }}
+readonly entry_third_iface={{ ((entry_third_exit_interface | default('awg5')) if (entry_third_exit_enabled | default(false) | bool) else '') | quote }}
+readonly exit_title={{ (('третьего EXIT' if (exit_path_name | default('')) == 'third' else 'резервного EXIT') if (exit_standby | default(false) | bool) else 'EXIT') | quote }}
 # Холодный резерв: туннель пути, который не несёт трафик, закрыт между
 # проверками. Перед проверками туннелей его открывает переключатель путей; пусто,
 # если режим выключен.
@@ -37,6 +38,12 @@ readonly self_heal={{ (awg_self_heal_path | default('/usr/local/sbin/self-heal')
 readonly exit_warp={{ ((exit_warp_command_path | default('/usr/local/sbin/exit-warp')) if ((awg_node_role | default('')) == 'exit' and (exit_warp_enabled | default(false) | bool)) else '') | quote }}
 # Обратная проверка на EXIT: команда программы; пусто, если функция выключена.
 readonly reverse_probe={{ ((exit_reverse_probe_command_path | default('/usr/local/sbin/reverse-probe')) if ((awg_node_role | default('')) == 'exit' and (exit_reverse_probe_enabled | default(false) | bool)) else '') | quote }}
+# Баланс аккаунта SOAX на ENTRY: команда soax-auto; пусто, если автонастройка
+# SOAX или отслеживание баланса выключены.
+readonly soax_balance={{ ((entry_soax_auto_command_path | default('/usr/local/sbin/soax-auto')) if ((awg_node_role | default('')) == 'entry' and (entry_soax_auto_enabled | default(false) | bool) and (entry_ru_proxy_enabled | default(false) | bool) and (entry_soax_auto_balance_enabled | default(true) | bool)) else '') | quote }}
+# Обход отказов SOAX на ENTRY: программа автоматического списка; пусто, если
+# RU-прокси или обход выключены.
+readonly proxy_refusals={{ ((entry_proxy_refusals_script_path | default('/usr/local/sbin/kalimera-proxy-refusals')) if ((awg_node_role | default('')) == 'entry' and (entry_ru_proxy_enabled | default(false) | bool) and (entry_proxy_refusal_fallback_enabled | default(true) | bool)) else '') | quote }}
 readonly auto_reboot={{ 'true' if (awg_auto_reboot_enabled | default(true) | bool) else 'false' }}
 readonly auto_reboot_block={{ ((awg_auto_reboot_state_dir | default('/var/lib/kalimera/cascade-reboot')) ~ '/auto-blocked') | quote }}
 readonly reboot_overdue_days={{ (awg_auto_reboot_overdue_days | default(21)) | int }}
@@ -50,6 +57,15 @@ readonly meminfo_file={{ (awg_memory_meminfo_path | default('/proc/meminfo')) | 
 readonly controller_backup={{ 'true' if ((runtime_secrets_enabled | default(false) | bool) and ((runtime_secrets_controller_vault_password_path | default('')) | length > 0)) else 'false' }}
 readonly controller_backup_status={{ ((awg_controller_backup_dir | default('/var/lib/kalimera/controller-backup')) ~ '/status') | quote }}
 readonly controller_backup_stale_days={{ (awg_controller_backup_stale_days | default(3)) | int }}
+# Отметки ревизии конфигурации (playbooks/site.yml) и отметка идущего deploy.
+readonly revision_file={{ (kalimera_revision_path | default('/etc/kalimera/revision.json')) | quote }}
+readonly revision_attempt_file={{ (kalimera_revision_attempt_path | default('/etc/kalimera/revision-attempt.json')) | quote }}
+readonly deploy_marker={{ (kalimera_deploy_marker_path | default('/run/kalimera-deploy.active')) | quote }}
+# Отметка плановых работ на этом сервере (cascade-maintenance): первая строка -
+# срок в секундах эпохи.
+readonly works_mark={{ (kalimera_maintenance_mark_path | default('/var/lib/kalimera/maintenance/mark')) | quote }}
+# Что действует на сервере и откуда: строку отчёта собирает kalimera-settings.
+readonly settings_command={{ (kalimera_settings_command_path | default('/usr/local/sbin/kalimera-settings')) | quote }}
 
 {% raw %}
 usage() { echo 'Использование: kalimera-report --tsv'; }
@@ -148,6 +164,57 @@ check_self_heal() {
     IFS=$'\x1f' read -r status label value hint <<<"$line" || true
     case "$status" in
         OK|WARN|FAIL) add "$status" "$label" "$value" "$hint" ;;
+    esac
+}
+
+# Баланс аккаунта SOAX: строку собирает soax-auto по сохранённым сведениям (balance
+# --report, поля через US). Низкий остаток - замечание: при нуле SOAX
+# останавливает пакеты, и RU-прокси работает напрямую с ENTRY. Неизвестный
+# баланс (нет права account:read, ещё не читался) - сведение; нет ответа - строки
+# нет: это не неисправность каскада.
+check_soax_balance() {
+    local line status='' label='' value='' hint=''
+    [[ -n "$soax_balance" && -x "$soax_balance" ]] || return 0
+    line="$("$soax_balance" balance --report 2>/dev/null || true)"
+    IFS=$'\x1f' read -r status label value hint <<<"$line" || true
+    case "$status" in
+        WARN) add WARN "$label" "$value" "$hint" ;;
+        OK|INFO) add OK "$label" "$value" "$hint" ;;
+    esac
+}
+
+# Сессия SOAX: есть ли она, принят ли ключ API, нашёлся ли узел, не ограничен ли
+# пакет (soax-auto status --report, те же поля через US). Раньше строка никем
+# не читалась: «API не принял ключ» или «нет узла ни на одном уровне» были видны
+# только в soax-auto status. Нет ответа - строки нет: это не неисправность каскада.
+check_soax_session() {
+    local line status='' label='' value='' hint=''
+    [[ -n "$soax_balance" && -x "$soax_balance" ]] || return 0
+    line="$("$soax_balance" status --report 2>/dev/null || true)"
+    IFS=$'\x1f' read -r status label value hint <<<"$line" || true
+    case "$status" in
+        WARN) add WARN "$label" "$value" "$hint" ;;
+        OK|INFO) add OK "$label" "$value" "$hint" ;;
+    esac
+}
+
+# Обход отказов SOAX: сколько сайтов идёт напрямую с ENTRY, потому что SOAX им
+# отказывает (ru-proxy refused). Строку собирает программа (report, поля через
+# US). Остановленная служба, предохранитель, заполненный или несохранённый
+# список - замечание: клиенты работают, но сайт с отказом SOAX может не
+# открываться. Нет ответа программы - замечание, что состояние неизвестно.
+check_proxy_refusals() {
+    local line status='' label='' value='' hint=''
+    [[ -n "$proxy_refusals" ]] || return 0
+    if [[ ! -x "$proxy_refusals" ]]; then
+        add WARN 'отказы SOAX: служба обхода не установлена' '' 'kalimera-deploy --resume'
+        return 0
+    fi
+    line="$("$proxy_refusals" report 2>/dev/null || true)"
+    IFS=$'\x1f' read -r status label value hint <<<"$line" || true
+    case "$status" in
+        OK|WARN) add "$status" "$label" "$value" "$hint" ;;
+        *) add WARN 'отказы SOAX: состояние не прочитано' '' 'ru-proxy refused' ;;
     esac
 }
 
@@ -328,6 +395,70 @@ cert_row() {
 # Новые версии AmneziaWG и Xray из последней проверки kalimera-updates. Это не
 # ошибка: строка идёт со статусом OK и попадает в группу «ОБНОВЛЕНИЯ» сводки.
 # Новое ядро сюда не входит: его ставит ночное обслуживание.
+# Ревизия конфигурации: отметки ставит deploy в начале и в конце применения
+# (playbooks/site.yml). Значение строки начинается с ревизии: по ней
+# cascade-check на ENTRY сверяет серверы между собой.
+revision_field() {
+    sed -n "s/.*\"$2\": *\"\([A-Za-z0-9._:TZ-]*\)\".*/\1/p" "$1" 2>/dev/null | head -n 1
+}
+
+check_revision() {
+    local applied="$revision_file" attempt="$revision_attempt_file" id='' tried='' version time
+    [[ -r "$applied" ]] && id="$(revision_field "$applied" id)"
+    [[ -r "$attempt" ]] && tried="$(revision_field "$attempt" id)"
+    [[ "$id" =~ ^[0-9a-f]{12}$ ]] || id=''
+    [[ "$tried" =~ ^[0-9a-f]{12}$ ]] || tried=''
+    # Отметка идущего deploy действует три часа, как у самовосстановления:
+    # забытая (процесс контроллера убит) не скрывает незавершённое применение.
+    local running=false age
+    if [[ -e "$deploy_marker" ]]; then
+        age=$(( $(date +%s) - $(stat -c %Y "$deploy_marker" 2>/dev/null || echo 0) ))
+        (( age >= 0 && age < 10800 )) && running=true
+    fi
+    if [[ -n "$tried" && "$tried" != "$id" && "$running" != true ]]; then
+        add WARN 'ревизия конфигурации' "${id:-нет} действует; применение ревизии $tried начато $(revision_field "$attempt" time) и не завершено" \
+            'на ENTRY: kalimera-deploy --resume'
+        return 0
+    fi
+    if [[ -z "$id" ]]; then
+        add OK 'ревизия конфигурации' 'нет: её запишет kalimera-deploy --resume'
+        return 0
+    fi
+    version="$(revision_field "$applied" version)"
+    time="$(revision_field "$applied" time)"
+    add OK 'ревизия конфигурации' "$id · версия ${version:-неизвестна} · применена ${time:-неизвестно когда}"
+}
+
+# Плановые работы на этом сервере: замечание, а не отказ. Пока отметка действует,
+# сервер не шлёт свои сообщения и самовосстановление ничего не исправляет: это
+# должно быть видно в отчёте вместе с названием сервера. Отметка с истёкшим
+# сроком, пустая или записанная иначе не действует.
+check_works() {
+    local until=''
+    [[ -r "$works_mark" ]] || return 0
+    IFS= read -r until <"$works_mark" || true
+    [[ "$until" =~ ^[0-9]{1,12}$ ]] || return 0
+    # Срок дальше наибольшего (720 минут и запас на расхождение часов) не действует.
+    (( until > $(date +%s) && until - $(date +%s) <= 43500 )) || return 0
+    add WARN 'идут плановые работы' \
+        "до $(date -d "@$until" '+%H:%M'): сообщения сервера в Telegram и самовосстановление приостановлены" \
+        'закончить и проверить сервер: на ENTRY cascade-maintenance finish'
+}
+
+# Локальные настройки сервера: что действует вместо конфигурации каскада. Строку
+# собирает kalimera-settings --report (поля через US, как у самовосстановления):
+# правила «локальное главнее» описаны в одном месте.
+check_settings() {
+    local line status='' label='' value='' hint=''
+    [[ -x "$settings_command" ]] || return 0
+    line="$("$settings_command" --report 2>/dev/null || true)"
+    [[ -n "$line" ]] || return 0
+    IFS=$'\x1f' read -r status label value hint <<<"$line" || true
+    case "$status" in
+        OK|WARN) add "$status" "$label" "$value" "$hint" ;;
+    esac
+}
+
 check_updates() {
     local level component message action
     [[ -r "$updates_state" ]] || return 0
@@ -577,6 +708,9 @@ main() {
     check_watchdog
     check_memory
     check_self_heal
+    check_revision
+    check_works
+    check_settings
     check_updates
     check_telegram
     check_health
@@ -585,6 +719,9 @@ main() {
         ENTRY)
             check_controller_backup
             check_ru_proxy
+            check_proxy_refusals
+            check_soax_balance
+            check_soax_session
             check_dns
             # Холодный резерв: туннель отдыхающего пути открывается на время
             # проверок ниже. Команда ждёт его ответа; если путь не отвечает,
@@ -598,6 +735,12 @@ main() {
                 link_fail_status=WARN
                 check_tunnel "$entry_standby_iface" 'ENTRY–EXIT резервный' 'резервного EXIT' 'ENTRY → EXIT резервный: SSH'
                 report_http LINK 'выход через EXIT резервный: example.com' "$entry_standby_iface" https://example.com/ 'туннель и NAT резервного EXIT: awg-health --strict на ENTRY и на резервном EXIT'
+                link_fail_status=FAIL
+            fi
+            if [[ -n "$entry_third_iface" ]]; then
+                link_fail_status=WARN
+                check_tunnel "$entry_third_iface" 'ENTRY–EXIT третий' 'третьего EXIT' 'ENTRY → EXIT третий: SSH'
+                report_http LINK 'выход через EXIT третий: example.com' "$entry_third_iface" https://example.com/ 'туннель и NAT третьего EXIT: awg-health --strict на ENTRY и на третьем EXIT'
                 link_fail_status=FAIL
             fi
             report_http LINK 'выход напрямую с ENTRY: yandex.ru' '' https://yandex.ru/ 'проверьте WAN ENTRY и DNS: dns-status'

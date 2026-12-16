@@ -8,6 +8,9 @@ exit_awg_config_path: "/etc/amnezia/amneziawg/{{ exit_awg_interface }}.conf"
 exit_awg_candidate_path: "/run/ansible-{{ exit_awg_interface }}.conf"
 exit_awg_backup_dir: "/root/config-backups/exit/{{ exit_awg_interface }}"
 exit_awg_interface: awg0
+# Отметка на ENTRY о конфигурации туннеля, отложенной в запуске через туннель:
+# тот же файл, что entry_awg_deferred_marker роли ENTRY.
+exit_awg_deferred_marker: /var/lib/awg-iac/tunnel-config-deferred
 exit_legacy_awg_interface: awg0
 exit_wan_interface: eth0
 exit_awg_listen_port: 443

@@ -18,6 +18,36 @@ password_only() {
     exit 2
 }
 
+# Итог действия в терминале проходит через оформитель: строки получают отметки
+# состояния, строка «Итог» - рамку (kalimera-status --decorate). Потоки вывода и
+# ошибок идут через него вместе, чтобы строки не менялись местами. Отметка
+# ставится по словам строки, поэтому исход команды называет её код возврата:
+# при отказе шлюз печатает его отдельной строкой. Без терминала, при
+# выключенном оформлении (terminal_decorate_actions: false) и без самого
+# оформителя команда выполняется как раньше; код возврата всегда её.
+readonly decorate_actions={{ '1' if (terminal_decorate_actions | default(true) | bool) else '0' }}
+decorated() {
+    local code
+    if [[ $decorate_actions -eq 1 && -t 1 && -t 2 && "${TERM:-dumb}" != dumb && -x /usr/local/sbin/kalimera-status ]]; then
+        set +e
+        # KALIMERA_UI_PROGRESS: проверка через SOAX показывает ход, только когда
+        # её поток ошибок - терминал; здесь он идёт через оформитель на тот же экран.
+        KALIMERA_UI_PROGRESS=1 "$@" 2>&1 | /usr/local/sbin/kalimera-status --decorate
+        code="${PIPESTATUS[0]}"
+        if [[ $code -eq 130 ]]; then
+            # Команда прервана с клавиатуры. Шлюз завершается тем же сигналом, как
+            # при прямом запуске: цикл или список команд в оболочке на этом останавливается.
+            trap - INT
+            kill -INT "$$"
+        fi
+        if [[ $code -ne 0 ]]; then
+            printf '  \033[31m✗ команда завершилась с ошибкой: код %s\033[0m\n' "$code" >&2
+        fi
+        exit "$code"
+    fi
+    exec "$@"
+}
+
 case "$command_name" in
     # Служебные действия этих программ (tick, отправка произвольного текста)
     # выполняют только их таймеры и службы, поэтому аргументы здесь ограничены.
@@ -45,20 +75,20 @@ case "$command_name" in
     exit-warp)
         # tick и down выполняют только таймер сторожа и deploy.
         case "${*:-}" in
-            ''|'status'|'status --json'|'status --report'|'check'|'on'|'off')
+            ''|'status'|'status --json'|'status --report'|'check'|'on'|'off'|'transport wireguard'|'transport masque'|'transport auto'|'account zerotrust'|'account consumer'|'account auto')
                 executable=/usr/local/sbin/exit-warp
                 [[ -x "$executable" ]] || { echo 'Команда exit-warp не установлена на этом сервере: выход через WARP не включён.' >&2; exit 127; }
                 exec "$executable" "$@"
                 ;;
         esac
-        echo 'Разрешено: exit-warp status, check, on, off' >&2
+        echo 'Разрешено: exit-warp status, check, on, off, transport wireguard|masque|auto, account zerotrust|consumer|auto' >&2
         exit 2
         ;;
     exit-path)
         for argument in "$@"; do
             case "$argument" in
-                tick|--config|--config=*)
-                    echo 'Разрешено: exit-path status, use primary|standby, prefer primary|standby, auto, drill, retest, transport-drill, speed, check' >&2
+                tick|speed-run|--config|--config=*)
+                    echo 'Разрешено: exit-path status, use ПУТЬ, prefer ПУТЬ|auto, auto, works ПУТЬ|off, drill [ПУТЬ], retest, transport-drill, speed, check; ПУТЬ - primary, standby или third' >&2
                     exit 2
                     ;;
             esac
@@ -66,6 +96,185 @@ case "$command_name" in
         executable=/usr/local/sbin/exit-path
         [[ -x "$executable" ]] || { echo 'Команда exit-path не установлена на этом сервере.' >&2; exit 127; }
         exec "$executable" "$@"
+        ;;
+    cascade-maintenance)
+        # Плановые работы на сервере. Состояние шлюз показывает сразу. Начало и
+        # конец работ приостанавливают сообщения сервера в Telegram и его
+        # самовосстановление, поэтому выполняются только с паролем sudo: программе
+        # передаётся уровень шлюза, и без пароля она откажет сама, ничего не
+        # изменив. Тот же уровень даёт канал ENTRY, открытый ключом изменений: на
+        # ENTRY этот ключ выдаётся после пароля sudo. Аргументы разбирает программа.
+        executable={{ kalimera_maintenance_command_path | default('/usr/local/sbin/cascade-maintenance') | quote }}
+        [[ -x "$executable" ]] || { echo 'Команда cascade-maintenance не установлена на этом сервере: на ENTRY kalimera-deploy --resume' >&2; exit 127; }
+        case "${1:-status}" in
+            status|start|finish|mark|active|-h|--help) ;;
+            *)
+                echo 'Разрешено: cascade-maintenance [status], start [СЕРВЕР] [--minutes N] [--reason ТЕКСТ] [--keep-traffic], finish [--force]' >&2
+                exit 2
+                ;;
+        esac
+        if [[ "$tier" == password || "${KALIMERA_REMOTE_KIND:-}" == admin ]]; then
+            export KALIMERA_GATEWAY_TIER=password
+        else
+            export KALIMERA_GATEWAY_TIER=open
+        fi
+        exec "$executable" "$@"
+        ;;
+    kalimera-settings)
+        # Что действует на этом сервере и откуда. Слои inventory всего каскада
+        # (kalimera-settings layers) показывает контроллер на ENTRY: только чтение.
+        if [[ "${1:-}" == layers ]]; then
+{% if awg_node_role == 'entry' %}
+            shift
+            if [[ $# -eq 0 ]] || [[ $# -eq 1 && ( $1 == --all || $1 == --json || $1 =~ ^[A-Za-z_][A-Za-z0-9_]{0,80}$ ) ]]; then
+                [[ -x {{ (security_controller_repo_path ~ '/deploy') | quote }} ]] || {
+                    echo 'Управляющий репозиторий не найден: слои настроек показывает контроллер каскада.' >&2
+                    exit 127
+                }
+                cd {{ security_controller_repo_path | quote }}
+                exec {{ (security_controller_repo_path ~ '/deploy') | quote }} --settings "$@"
+            fi
+            echo 'Разрешено: kalimera-settings layers, kalimera-settings layers ИМЯ, kalimera-settings layers --all' >&2
+            exit 2
+{% else %}
+            echo 'Слои настроек каскада показывает ENTRY: kalimera-settings layers' >&2
+            exit 2
+{% endif %}
+        fi
+        case "${*:-}" in
+            ''|'--json'|'--report'|'-h'|'--help') ;;
+            *) echo 'Разрешено: kalimera-settings, kalimera-settings layers [ИМЯ|--all]' >&2; exit 2 ;;
+        esac
+        executable=/usr/local/sbin/kalimera-settings
+        [[ -x "$executable" ]] || { echo 'Команда kalimera-settings не установлена на этом сервере: на ENTRY kalimera-deploy --resume' >&2; exit 127; }
+        exec "$executable" "$@"
+        ;;
+    proxy-trackers)
+        # Флаги только известные команде, каждый не больше одного раза: так шлюз
+        # пропускает ровно те формы, которые разбирает сама команда.
+        trackers_allowed=0
+        if [[ $# -eq 0 ]] || [[ $# -eq 1 && ( $1 == list || $1 == --help ) ]]; then
+            trackers_allowed=1
+        elif [[ $1 == apply || $1 == remove || $1 == check ]]; then
+            trackers_allowed=1
+            trackers_seen=' '
+            case "$1" in
+                apply) trackers_flags=' --banks --heavy --dry-run --no-check ' ;;
+                remove) trackers_flags=' --banks --heavy --dry-run ' ;;
+                *) trackers_flags=' --banks --heavy ' ;;
+            esac
+            for argument in "${@:2}"; do
+                if [[ "$trackers_flags" != *" $argument "* ]]; then
+                    trackers_allowed=0
+                    break
+                fi
+                case "$argument" in
+                    --banks|--heavy|--dry-run|--no-check)
+                        if [[ "$trackers_seen" == *" $argument "* ]]; then
+                            trackers_allowed=0
+                            break
+                        fi
+                        trackers_seen+="$argument "
+                        ;;
+                    *) trackers_allowed=0; break ;;
+                esac
+            done
+        fi
+        if [[ $trackers_allowed -eq 1 ]]; then
+            executable=/usr/local/sbin/proxy-trackers
+            [[ -x "$executable" ]] || { echo 'Команда proxy-trackers не установлена на этом сервере.' >&2; exit 127; }
+            if [[ $# -le 1 && "${1:-list}" == list && -t 1 && "${TERM:-dumb}" != dumb && -x /usr/local/sbin/kalimera-status ]]; then
+                set +e
+                "$executable" "$@" | /usr/local/sbin/kalimera-status --render 'домены трекеров'
+                exit "${PIPESTATUS[0]}"
+            fi
+            decorated "$executable" "$@"
+        fi
+        echo 'Разрешено: proxy-trackers list, proxy-trackers check [--banks] [--heavy], proxy-trackers apply [--banks] [--heavy] [--dry-run] [--no-check], proxy-trackers remove [--banks] [--heavy] [--dry-run]' >&2
+        exit 2
+        ;;
+    client-direct)
+        # Список доменов, которые телефон открывает напрямую, мимо каскада
+        # (профили VLESS). Аргументы проверяются здесь же: домены - только
+        # латиница, цифры, точка и дефис, группы - короткие имена; --server не
+        # больше одного раза. Служебные формы (document, push --quiet) вызывают
+        # deploy и таймер от root.
+        direct_allowed=0
+        if [[ $# -eq 0 ]] || [[ $# -eq 1 && ( $1 == list || $1 == push ) ]]; then
+            direct_allowed=1
+        elif [[ $# -eq 2 && $1 == show && $2 =~ ^[a-z][a-z-]{0,19}$ ]]; then
+            direct_allowed=1
+        elif [[ $# -ge 2 && ( $1 == add || $1 == del || $1 == apply || $1 == remove || $1 == exclude || $1 == restore ) ]]; then
+            direct_allowed=1
+            direct_server=0
+            direct_count=0
+            # exclude и restore - только домены: в entry-domain они не переносятся.
+            if [[ $1 == exclude || $1 == restore ]]; then
+                direct_server=1
+            fi
+            if [[ $1 == add || $1 == del || $1 == exclude || $1 == restore ]]; then
+                direct_pattern='^[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$'
+                direct_limit=200
+            else
+                direct_pattern='^[a-z][a-z-]{0,19}$'
+                direct_limit=20
+            fi
+            for argument in "${@:2}"; do
+                if [[ "$argument" == --server ]]; then
+                    if [[ $direct_server -eq 1 ]]; then
+                        direct_allowed=0
+                        break
+                    fi
+                    direct_server=1
+                elif [[ "$argument" =~ $direct_pattern ]]; then
+                    direct_count=$((direct_count + 1))
+                else
+                    direct_allowed=0
+                    break
+                fi
+            done
+            if [[ $direct_count -lt 1 || $direct_count -gt $direct_limit ]]; then
+                direct_allowed=0
+            fi
+        fi
+        if [[ $direct_allowed -eq 1 ]]; then
+            executable=/usr/local/sbin/client-direct
+            [[ -x "$executable" ]] || { echo 'Команда client-direct не установлена на этом сервере.' >&2; exit 127; }
+            exec "$executable" "$@"
+        fi
+        echo 'Разрешено: client-direct list, show ГРУППА, add|del ДОМЕН... [--server], exclude|restore ДОМЕН..., apply|remove ГРУППА...|all [--server], push' >&2
+        exit 2
+        ;;
+    vless-user)
+        # client-direct-receive принимает список «напрямую» с ENTRY по отдельному
+        # ключу (роль cascade_check); через шлюз его не вызывают.
+        # Проверяется каждый аргумент, а не только первый: разбор аргументов в
+        # Python 3.13 иначе обходится с «--» перед командой, и форма
+        # «vless-user -- client-direct-receive» не должна зависеть от версии.
+        for argument in "$@"; do
+            if [[ "$argument" == client-direct-receive ]]; then
+                echo 'Разрешено: vless-user list, status, profiles, create, export, auto, subscription, bundle, bundle-import, direct, route, delete' >&2
+                exit 2
+            fi
+        done
+        executable=/usr/local/sbin/vless-user
+        [[ -x "$executable" ]] || { echo 'Команда vless-user не установлена на этом сервере.' >&2; exit 127; }
+        exec "$executable" "$@"
+        ;;
+    soax-auto)
+        # Служебные формы (tick, choose-login, status --json, balance --json и
+        # --report) не пропускаются: их вызывают таймер, deploy и экраны сами, от root.
+        soax_code='^[A-Za-z0-9_.-]{1,64}$'
+        if [[ $# -le 1 && "${1:-status}" =~ ^(status|run|rotate|locations|balance)$ ]] ||
+                [[ $# -eq 2 && $1 == balance && $2 == --refresh ]] ||
+                [[ $# -eq 3 && $1 == locations && $2 == --region && $3 =~ $soax_code ]] ||
+                [[ $# -eq 5 && $1 == locations && $2 == --region && $3 =~ $soax_code && $4 == --city && $5 =~ $soax_code ]]; then
+            executable=/usr/local/sbin/soax-auto
+            [[ -x "$executable" ]] || { echo 'Команда soax-auto не установлена на этом сервере: автонастройка SOAX не включена (kalimera-deploy --resume --enable-soax-auto).' >&2; exit 127; }
+            exec "$executable" "$@"
+        fi
+        echo 'Разрешено: soax-auto status, run, rotate, balance [--refresh], locations [--region КОД [--city КОД]]' >&2
+        exit 2
         ;;
     telegram-test)
         if [[ $# -ne 0 ]]; then
@@ -76,7 +285,7 @@ case "$command_name" in
         [[ -x "$executable" ]] || { echo 'Команда telegram-test не установлена на этом сервере.' >&2; exit 127; }
         exec "$executable"
         ;;
-    kalimera-status|kalimera-test|awg-health|server-audit|maintenance|update-all|vpn-user|vless-user|awg-mobile|awg-old|dns-status|dot-switch|doh-switch|reality-dest-switch|ru-domain|se-domain|entry-domain|proxy-domain|proxy-address|ru-proxy|ru-proxy-set|ru-direct-ports|f2b-reset|ssh-key-audit|kalimera-secretctl|self-heal|cascade-check|kalimera-updates)
+    kalimera-status|kalimera-test|awg-health|server-audit|maintenance|update-all|vpn-user|awg-mobile|awg-old|dns-status|dot-switch|doh-switch|reality-dest-switch|ru-domain|se-domain|entry-domain|proxy-domain|warp-bypass|proxy-address|ru-proxy|ru-proxy-set|ru-direct-ports|domain-route|f2b-reset|ssh-key-audit|kalimera-secretctl|self-heal|cascade-check|kalimera-updates)
         executable="/usr/local/sbin/$command_name"
         [[ -x "$executable" ]] || { echo "Команда $command_name не установлена на этом сервере." >&2; exit 127; }
         # Команды состояния и списков в терминале выводятся в общем стиле KalimeraWG:
@@ -86,10 +295,13 @@ case "$command_name" in
         render_title=''
         case "$command_name ${*:-}" in
             'self-heal '|'self-heal status') render_title='самовосстановление' ;;
+            # Ответ в JSON читает меню kalimera: его оформление не касается.
+            'domain-route '*' --json'*|'domain-route --json'*) ;;
+            'domain-route '?*) render_title='куда идёт сайт' ;;
             'dns-status ') render_title='DNS каскада' ;;
             'ru-proxy '|'ru-proxy status') render_title='российский прокси' ;;
             'vpn-user list') render_title='клиенты AmneziaWG' ;;
-            'ru-domain list'|'se-domain list'|'entry-domain list'|'proxy-domain list'|'proxy-address list'|'ru-direct-ports list')
+            'ru-domain list'|'se-domain list'|'entry-domain list'|'proxy-domain list'|'warp-bypass list'|'proxy-address list'|'ru-direct-ports list')
                 render_title="список $command_name" ;;
             'awg-mobile status') render_title='профиль mobile/AWG3+' ;;
             'awg-old status') render_title='профиль old' ;;
@@ -102,6 +314,27 @@ case "$command_name" in
             set +e
             KALIMERA_UI_MARKUP=1 "$executable" "$@" | /usr/local/sbin/kalimera-status --render "$render_title"
             exit "${PIPESTATUS[0]}"
+        fi
+        # Итоги действий: команда отвечает предложениями, оформитель ставит им
+        # отметки состояния (функция decorated выше). Сюда не входят команды,
+        # которые показывают секреты, спрашивают пароль или сами оформляют вывод.
+        decorate=0
+        case "$command_name" in
+            ru-domain|se-domain|entry-domain|proxy-domain|warp-bypass|proxy-address)
+                case "${1:-}" in add|del|clear|sync) decorate=1 ;; esac ;;
+            ru-direct-ports)
+                case "${1:-}" in add|del|clear|apply) decorate=1 ;; esac ;;
+            ru-proxy|awg-mobile|awg-old)
+                case "${1:-}" in on|off) decorate=1 ;; esac ;;
+            self-heal)
+                case "${1:-}" in on|off|run) decorate=1 ;; esac ;;
+            dot-switch|doh-switch|f2b-reset)
+                case "${1:-}" in ''|status) ;; *) decorate=1 ;; esac ;;
+            reality-dest-switch)
+                decorate=1 ;;
+        esac
+        if [[ $decorate -eq 1 ]]; then
+            decorated "$executable" "$@"
         fi
         exec "$executable" "$@"
         ;;
@@ -119,10 +352,43 @@ case "$command_name" in
             # рабочую учётную запись с действующим паролем sudo. Без пароля такую
             # операцию мог бы запустить тот, у кого есть только SSH-ключ, и назвать
             # свой сервер.
-            '--resume --replace-front'|'--resume --enable-standby-exit'|'--resume --replace-exit')
+            '--resume --replace-front'|'--resume --enable-standby-exit'|'--resume --enable-third-exit'|'--resume --replace-exit')
                 password_only "kalimera-deploy $*" ;;
-            '--resume'|'--resume --update-components'|'--resume --update-amneziawg'|'--resume --update-xray'|'--resume --update-sing-box'|'--resume --rotate-front-disguise'|'--resume --commit-front-replacement'|'--resume --rollback-front-replacement'|'--resume --enable-ru-proxy'|'--resume --disable-ru-proxy'|'--resume --enable-telegram'|'--resume --disable-telegram'|'--resume --disable-standby-exit'|'--resume --enable-dns-via-exit'|'--resume --disable-dns-via-exit'|'--resume --enable-fallback-transport'|'--resume --disable-fallback-transport'|'--resume --enable-loss-switch'|'--resume --disable-loss-switch'|'--resume --enable-cold-standby'|'--resume --disable-cold-standby'|'--resume --enable-front-site'|'--resume --disable-front-site'|'--resume --enable-size-masking'|'--resume --disable-size-masking'|'--resume --enable-dns-signature'|'--resume --disable-dns-signature'|'--resume --enable-exit-warp'|'--resume --disable-exit-warp'|'--resume --enable-reverse-probe'|'--resume --disable-reverse-probe'|'--summary'|'--terminal-only') ;;
-            *) echo 'Разрешено: kalimera-deploy --resume, обновления компонентов, операции FRONT, --enable-ru-proxy, --disable-ru-proxy, --enable-telegram, --disable-telegram, --enable-standby-exit, --disable-standby-exit, --replace-exit, --enable-dns-via-exit, --disable-dns-via-exit, --enable-fallback-transport, --disable-fallback-transport, --enable-loss-switch, --disable-loss-switch, --enable-cold-standby, --disable-cold-standby, --enable-front-site, --disable-front-site, --enable-size-masking, --disable-size-masking, --enable-dns-signature, --disable-dns-signature, --enable-exit-warp, --disable-exit-warp, --enable-reverse-probe, --disable-reverse-probe, --summary или --terminal-only' >&2; exit 2 ;;
+            '--resume'|'--resume --update-components'|'--resume --update-amneziawg'|'--resume --update-xray'|'--resume --update-sing-box'|'--resume --rotate-front-disguise'|'--resume --commit-front-replacement'|'--resume --rollback-front-replacement'|'--resume --enable-ru-proxy'|'--resume --disable-ru-proxy'|'--resume --enable-telegram'|'--resume --disable-telegram'|'--resume --disable-standby-exit'|'--resume --disable-third-exit'|'--resume --enable-dns-via-exit'|'--resume --disable-dns-via-exit'|'--resume --enable-fallback-transport'|'--resume --disable-fallback-transport'|'--resume --enable-loss-switch'|'--resume --disable-loss-switch'|'--resume --enable-fastest-path'|'--resume --disable-fastest-path'|'--resume --enable-cold-standby'|'--resume --disable-cold-standby'|'--resume --enable-front-site'|'--resume --disable-front-site'|'--resume --enable-size-masking'|'--resume --disable-size-masking'|'--resume --enable-dns-signature'|'--resume --disable-dns-signature'|'--resume --enable-exit-warp'|'--resume --disable-exit-warp'|'--resume --enable-warp-zero-trust'|'--resume --disable-warp-zero-trust'|'--resume --enable-reverse-probe'|'--resume --disable-reverse-probe'|'--resume --enable-soax-auto'|'--resume --disable-soax-auto'|'--resume --enable-proxy-refusal-fallback'|'--resume --disable-proxy-refusal-fallback'|'--summary'|'--terminal-only') ;;
+            # Только чтение: состояние идущего или последнего deploy, его ход и итог.
+            '--attach') ;;
+            # Только чтение: журнал операций контроллера и ревизия конфигурации.
+            '--journal') ;;
+            # Обычное применение без сервера, который не отвечает по SSH: пропустить
+            # можно только резервный EXIT и FRONT, это проверяет сам установщик.
+            '--resume --skip-unreachable') ;;
+            # Обычное применение, которому разрешено поднять общий MTU до измеренного:
+            # без ключа MTU сам меняется только вниз.
+            '--resume --raise-mtu') ;;
+            # Обычное применение, когда публичный адрес EXIT по SSH не отвечает, а туннель
+            # до него работает: EXIT управляется по адресу внутри туннеля. Что запуск
+            # не тронет сам туннель, проверяют установщик и роли. Вместе с
+            # --skip-unreachable - когда резервный EXIT или FRONT при этом не отвечает совсем.
+            '--resume --via-tunnel') ;;
+            '--resume --via-tunnel --skip-unreachable'|'--resume --skip-unreachable --via-tunnel') ;;
+            *)
+                # Несколько функций одним запуском: после --resume идут две и больше
+                # команд --enable-... и --disable-..., каждая из списка ниже. Обновления
+                # компонентов, операции FRONT и --replace-exit в такой запуск не входят.
+                # Если среди команд есть та, что одна требует пароль sudo, его требует
+                # и весь запуск. Сочетаются ли команды между собой, проверяет установщик.
+                deploy_allowed='Разрешено: kalimera-deploy --resume, обновления компонентов, операции FRONT, --enable-ru-proxy, --disable-ru-proxy, --enable-telegram, --disable-telegram, --enable-standby-exit, --disable-standby-exit, --enable-third-exit, --disable-third-exit, --replace-exit, --enable-dns-via-exit, --disable-dns-via-exit, --enable-fallback-transport, --disable-fallback-transport, --enable-loss-switch, --disable-loss-switch, --enable-fastest-path, --disable-fastest-path, --enable-cold-standby, --disable-cold-standby, --enable-front-site, --disable-front-site, --enable-size-masking, --disable-size-masking, --enable-dns-signature, --disable-dns-signature, --enable-exit-warp, --disable-exit-warp, --enable-warp-zero-trust, --disable-warp-zero-trust, --enable-reverse-probe, --disable-reverse-probe, --enable-soax-auto, --disable-soax-auto, --enable-proxy-refusal-fallback, --disable-proxy-refusal-fallback, --summary, --terminal-only или --attach. Команды --enable-... и --disable-... можно указывать вместе, например: kalimera-deploy --resume --enable-exit-warp --enable-reverse-probe'
+                [[ $# -ge 3 && $1 == '--resume' ]] || { echo "$deploy_allowed" >&2; exit 2; }
+                deploy_needs_password=0
+                for deploy_flag in "${@:2}"; do
+                    case "$deploy_flag" in
+                        --enable-standby-exit|--enable-third-exit) deploy_needs_password=1 ;;
+                        --disable-standby-exit|--disable-third-exit|--enable-ru-proxy|--disable-ru-proxy|--enable-telegram|--disable-telegram|--enable-dns-via-exit|--disable-dns-via-exit|--enable-fallback-transport|--disable-fallback-transport|--enable-loss-switch|--disable-loss-switch|--enable-fastest-path|--disable-fastest-path|--enable-cold-standby|--disable-cold-standby|--enable-front-site|--disable-front-site|--enable-size-masking|--disable-size-masking|--enable-dns-signature|--disable-dns-signature|--enable-exit-warp|--disable-exit-warp|--enable-warp-zero-trust|--disable-warp-zero-trust|--enable-reverse-probe|--disable-reverse-probe|--enable-soax-auto|--disable-soax-auto|--enable-proxy-refusal-fallback|--disable-proxy-refusal-fallback) ;;
+                        *) echo "$deploy_allowed" >&2; exit 2 ;;
+                    esac
+                done
+                [[ $deploy_needs_password -eq 0 ]] || password_only "kalimera-deploy $*"
+                ;;
         esac
         [[ -x {{ (security_controller_repo_path ~ '/deploy') | quote }} ]] || {
             echo 'Управляющий репозиторий не найден.' >&2
@@ -206,6 +472,22 @@ case "$command_name" in
         exec {{ (security_controller_repo_path ~ '/deploy') | quote }} "${maintenance_args[@]}"
 {% else %}
         echo 'maintenance-time запускается только на ENTRY сервере.' >&2
+        exit 2
+{% endif %}
+        ;;
+    kalimera-on)
+{% if awg_node_role == 'entry' %}
+        # Команда другого сервера каскада: kalimera-on front|exit|exit2 КОМАНДА.
+        # Формы сверяет kalimera-remote, и ещё раз - шлюз того сервера. Просмотр
+        # идёт без пароля ключом просмотра. Изменения, профили и ссылки - только
+        # под вторым именем шлюза, то есть после пароля sudo: иначе владелец одного
+        # SSH-ключа ENTRY управлял бы и другими серверами. Уровень передаёт шлюз,
+        # из аргументов команды он не берётся: они идут после «--».
+        executable=/usr/local/libexec/kalimera-remote
+        [[ -x "$executable" ]] || { echo 'Команды других серверов с ENTRY ещё не установлены: выполните kalimera-deploy --resume.' >&2; exit 127; }
+        exec "$executable" call --tier "$tier" -- "$@"
+{% else %}
+        echo 'Команды других серверов каскада выполняются с ENTRY.' >&2
         exit 2
 {% endif %}
         ;;

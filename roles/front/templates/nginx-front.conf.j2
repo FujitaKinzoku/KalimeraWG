@@ -7,6 +7,10 @@
 upstream front_xhttp_backend {
     server 127.0.0.1:{{ front_xhttp_listen_port }};
     keepalive 64;
+    # По умолчанию nginx закрывает соединение с upstream после 1000 запросов. В
+    # packet-up это до сотни запросов в секунду: соединение с Xray открывалось бы
+    # заново каждые десять секунд.
+    keepalive_requests {{ front_nginx_keepalive_requests | default(10000) | int }};
 }
 
 {% if front_site_active | default(false) | bool %}
@@ -17,12 +21,72 @@ upstream front_xhttp_backend {
 map $sent_http_content_type $front_site_expires {
     default                  off;
     ~^text/html              10m;
-    ~^text/xml               1h;
     ~^text/plain             1h;
     ~^text/css               30d;
     ~^application/javascript 30d;
     ~^image/                 30d;
+    ~^video/                 30d;
+    ~^audio/                 30d;
+    ~^application/pdf        30d;
 }
+
+{% endif %}
+{% if front_tunnel_subscription_active | default(false) | bool %}
+{# Значение заголовка подписки. Название (profile-title) уходит в виде
+   «base64:...», как его передают панели подписок: Happ принимает название и
+   простым текстом, и в base64, а название из одних букв и цифр длиной, кратной
+   четырём (прежнее «Kalimera»), само выглядит как base64 - приложение его
+   раскодировало, получало не текст и показывало вместо названия адрес ссылки. #}
+{% macro kalimera_subscription_header(name, value) -%}
+{{ ('base64:' ~ (value | string | b64encode)) if ((name | lower) == 'profile-title' and (value | string | length) > 0) else value }}
+{%- endmacro %}
+{# Заголовки сверх словаря front_tunnel_subscription_headers: защита настроек
+   (hide-settings) и Provider ID. Заголовок с тем же именем из словаря главнее.
+   Пустое значение Provider ID в YAML (null, no, 0) - это «не задан». #}
+{% set kalimera_subscription_named = front_tunnel_subscription_headers | default({}) | map('string') | map('lower') | list %}
+{% set kalimera_subscription_extra =
+     ([('hide-settings', '1')]
+      if ((front_tunnel_subscription_hide_settings | default(true) | bool)
+          and 'hide-settings' not in kalimera_subscription_named) else [])
+     + ([('providerid', front_tunnel_subscription_provider_id | string)]
+        if ((front_tunnel_subscription_provider_id | default('', true) | string | length) > 0
+            and 'providerid' not in kalimera_subscription_named) else []) %}
+# Одноразово открытая ссылка подписки отдаётся только прямому запросу. CDN и
+# любой другой посредник дописывают к запросу свои заголовки; приложение на
+# устройстве таких не шлёт. Набор шире, чем нужен одному CDN: какие именно
+# заголовки он передаёт на origin, зависит от его настроек.
+map "$http_x_forwarded_for$http_forwarded$http_via$http_x_real_ip$http_x_forwarded_proto$http_x_forwarded_host$http_x_forwarded_port$http_x_forwarded_server$http_cdn_loop$http_true_client_ip$http_x_original_forwarded_for$http_x_client_ip" $kalimera_subscription_relayed {
+    ""      0;
+    default 1;
+}
+# Мессенджер, получив ссылку, сам скачивает её ради превью - со своего сервера,
+# раньше устройства. Привратник отдал бы ему единственное скачивание, и
+# устройство получило бы 404. Известные сборщики превью и поисковые роботы
+# получают 404 сразу, до привратника: ссылка остаётся открытой для устройства.
+map $http_user_agent $kalimera_subscription_preview {
+    default 0;
+    "~*(telegrambot|whatsapp|facebookexternalhit|facebot|meta-externalagent|twitterbot|vkshare|slackbot|slack-imgproxy|discordbot|skypeuripreview|viber|linkedinbot|pinterest|redditbot|iframely|embedly|snapchat|odklbot|mail\.ru|yandex|googlebot|bingbot|applebot)" 1;
+}
+{% if front_tunnel_subscription_seen_active | default(false) | bool %}
+# Учёт скачиваний подписки (vless-user status): об отданном файле подписки nginx
+# сообщает приёмнику отметок одной строкой - метод, адрес, статус, ETag
+# отданного файла, завершён ли ответ и пробный ли это запрос. Адреса клиента в
+# строке нет. Сообщение уходит в сокет на этом же сервере (syslog по
+# unix-сокету), не в файл; если приёмник не слушает, nginx его теряет, а
+# подписка отдаётся как обычно.
+log_format kalimera_subscription_seen escape=none '$request_method $uri $status $sent_http_etag $request_completion $kalimera_subscription_seen_probe';
+map $status $kalimera_subscription_seen_status {
+    200     1;
+    304     1;
+    default 0;
+}
+# Пробный запрос awg-health и vless-user: приёмник записывает его как проверку
+# учёта, а не как скачивание устройства.
+map $http_user_agent $kalimera_subscription_seen_probe {
+    default                 0;
+    "kalimera-health-probe" 1;
+}
+{% endif %}
 
 {% endif %}
 {% endif %}
@@ -63,6 +127,27 @@ server {
     ssl_protocols TLSv1.2 TLSv1.3;
     ssl_prefer_server_ciphers off;
 
+    # Сколько запросов nginx принимает по одному соединению, прежде чем закрыть
+    # его (для HTTP/2 - кадром GOAWAY). Встроенное значение - 1000, а профиль
+    # клиента рассчитывает на 2000-3000 запросов на соединение (hMaxRequestTimes
+    # в vless-client-settings.json.j2). В packet-up каждый пакет аплинка - запрос,
+    # до сотни в секунду на три соединения: при 1000 nginx рвал соединение
+    # примерно раз в полминуты, и каждый разрыв стоил клиенту нового TLS-
+    # рукопожатия и паузы в отправке. Значение выше клиентского: срок соединения
+    # выбирает клиент, а не сервер.
+    keepalive_requests {{ front_nginx_keepalive_requests | default(10000) | int }};
+
+    # Буферы под заголовки запроса. Пакет аплинка packet-up лежит в заголовках
+    # <ключ>-0 ... <ключ>-3 по ~5,6 КБ (front_xhttp_uplink_* в defaults роли).
+    # Поле обязано поместиться в один буфер, и два таких поля в буфер 8 КБ не
+    # входят: четыре поля занимают все четыре встроенных буфера, а остальным
+    # заголовкам остаётся хвост последнего, около 2,5 КБ. Сам запрос клиента в
+    # них помещается, но запаса нет: на nginx 1.24 тот же запрос по HTTP/1.1 с
+    # 3 КБ добавочных заголовков (их дописывает CDN) получил 400 «client sent
+    # too long header line». Размер буфера прежний: предел одного поля остаётся
+    # 8 КБ, в том числе по HTTP/2. Директива действует только на уровне server.
+    large_client_header_buffers {{ front_nginx_large_client_header_buffers | default('8 8k') }};
+
     location {{ front_xhttp_path }} {
         proxy_pass http://front_xhttp_backend;
         proxy_http_version 1.1;
@@ -91,13 +176,11 @@ server {
 
         # Аплинк packet-up приходит GET-запросами без тела: Yandex Cloud CDN
         # отвечает 413 на любой GET с телом, поэтому нагрузка лежит в
-        # заголовках <ключ>-0, <ключ>-1 (front_xhttp_uplink_* в defaults
-        # роли). Одна такая строка - около 3 КБ, весь пакет - около 5,5 КБ,
-        # и встроенных large_client_header_buffers 4 8k (поле до 8 КБ, все
-        # заголовки до 32 КБ, в том числе по HTTP/2) хватает с запасом -
-        # директива намеренно не переопределяется. Ключ без подчёркивания:
-        # при встроенном underscores_in_headers off такие заголовки nginx
-        # молча выбрасывает.
+        # заголовках <ключ>-0 ... <ключ>-3 (front_xhttp_uplink_* в defaults
+        # роли). Одна такая строка - до ~5,6 КБ, весь пакет - около 22 КБ;
+        # буферы под них заданы выше, в large_client_header_buffers. Ключ без
+        # подчёркивания: при встроенном underscores_in_headers off такие
+        # заголовки nginx молча выбрасывает.
     }
 
 {% if front_site_active | default(false) | bool %}
@@ -108,26 +191,205 @@ server {
     index index.html;
     error_page 404 /404.html;
 
+    # Заголовки безопасности сайта. Content-Security-Policy согласован с тем,
+    # что сайт действительно использует: внешние CSS/JS, изображения, видео и
+    # звук только с самого домена, никаких inline-стилей и inline-обработчиков,
+    # никаких сторонних источников. blob: в img-src и media-src нужен для
+    # демонстрационной «загрузки»: файл, выбранный посетителем, показывается из
+    # памяти его же браузера и никуда не отправляется. connect-src 'none' и
+    # form-action 'none' делают это гарантией браузера, а не только обещанием
+    # сценария: ни запросов из сценария, ни отправки форм страница сделать не
+    # может. Блоки JSON (<script type="application/json"> и ld+json) - данные,
+    # а не код, и под script-src не попадают. X-Robots-Tag закрывает от
+    # поисковиков и файлы, у которых нет своей метки noindex (видео, звук, PDF).
+    # add_header не наследуется между location, поэтому тот же набор повторён
+    # для страницы 404, которую отдаёт location = /404.html. Заголовки стоят
+    # только в блоке сайта: ответы Xray на пути XHTTP их не получают (это
+    # проверяет тест).
+    #
+    # Strict-Transport-Security: браузер, хоть раз открывший сайт по HTTPS, год
+    # не ходит на этот домен по HTTP, даже если адрес набран с http://. По HTTP
+    # браузер этот заголовок не принимает, поэтому самый первый заход по http://
+    # закрывает перенаправление: на origin-домене - блок server на порту 80
+    # выше, на домене CDN - переадресация с HTTP на HTTPS в настройках ресурса
+    # CDN (CDN ходит к origin по HTTPS и не сообщает ему, как пришёл
+    # посетитель; это проверяет строка cascade-check «CDN: запрос по HTTP»).
+    # Без includeSubDomains и preload: другие имена домена сайту не
+    # принадлежат, а из списка preload браузеров домен быстро не убрать.
     location = /404.html {
         internal;
         charset utf-8;
+        add_header Strict-Transport-Security "max-age=31536000" always;
+        add_header X-Content-Type-Options nosniff always;
+        add_header Referrer-Policy strict-origin-when-cross-origin always;
+        add_header X-Frame-Options DENY always;
+        add_header X-Robots-Tag "noindex, nofollow" always;
+        add_header Permissions-Policy "geolocation=(), camera=(), microphone=(), payment=()" always;
+        add_header Content-Security-Policy "default-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; style-src 'self'; script-src 'self'; font-src 'self'; connect-src 'none'; object-src 'none'; base-uri 'self'; form-action 'none'; frame-ancestors 'none'" always;
     }
 
     location / {
-        try_files $uri $uri/ =404;
+        try_files $uri $uri/ {% if front_tunnel_subscription_active | default(false) | bool %}@kalimera_subscription_open{% else %}=404{% endif %};
+        # Каталог без index.html (файлы медиатеки, стили) дал бы стандартную
+        # страницу 403 nginx: вместо неё - своя страница 404 сайта. error_page
+        # внутри location заменяет унаследованный, поэтому 404 указан снова.
+        error_page 403 404 =404 /404.html;
         charset utf-8;
+        # Типы файлов сайта перечислены здесь полностью: в стандартном
+        # mime.types nginx 1.24 нет audio/flac, а директива types внутри
+        # location заменяет таблицу целиком, а не дополняет её.
+        types {
+            text/html                html;
+            text/css                 css;
+            application/javascript   js;
+            text/plain               txt;
+            image/svg+xml            svg;
+            image/png                png;
+            image/x-icon             ico;
+            video/mp4                mp4;
+            audio/flac               flac;
+            application/pdf          pdf;
+        }
         expires $front_site_expires;
         gzip on;
         gzip_vary on;
         gzip_min_length 512;
-        gzip_types text/css text/xml text/plain application/javascript image/svg+xml;
+        gzip_types text/css text/plain application/javascript image/svg+xml;
+        add_header Strict-Transport-Security "max-age=31536000" always;
         add_header X-Content-Type-Options nosniff always;
         add_header Referrer-Policy strict-origin-when-cross-origin always;
+        add_header X-Frame-Options DENY always;
+        add_header X-Robots-Tag "noindex, nofollow" always;
+        add_header Permissions-Policy "geolocation=(), camera=(), microphone=(), payment=()" always;
+        add_header Content-Security-Policy "default-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; style-src 'self'; script-src 'self'; font-src 'self'; connect-src 'none'; object-src 'none'; base-uri 'self'; form-action 'none'; frame-ancestors 'none'" always;
     }
 {% else %}
     location / {
+{% if front_tunnel_subscription_active | default(false) | bool %}
+        root {{ front_tunnel_subscription_open_dir }};
+        try_files /.kalimera-none @kalimera_subscription_open;
+{% else %}
+        return 404;
+{% endif %}
+    }
+{% endif %}
+{% if front_tunnel_subscription_active | default(false) | bool %}
+
+    # Одноразовое открытие ссылки подписки (vless-user subscription ИМЯ --open):
+    # устройство без профиля забирает первый профиль напрямую с FRONT. Сюда
+    # попадает только адрес, которого на сайте нет. Файл отдаётся из отдельного
+    # каталога, где лежат копии одних лишь открытых ссылок, и только если
+    # привратник ответил 204: он пускает одно устройство до срока ссылки. На
+    # любой отказ ответ тот же, что на несуществующую страницу. Запрос через CDN
+    # файла не получает, чтобы CDN профиль не видел: отказ получает запрос не на
+    # origin-домен и запрос с заголовками посредника (map выше). Без отдельного
+    # location с регулярным выражением: такие location nginx проверяет раньше
+    # обычных, и путь XHTTP не должен от них зависеть.
+    location @kalimera_subscription_open {
+        root {{ front_tunnel_subscription_open_dir }};
+        if ($uri !~ "^/[A-Za-z0-9_-]{43}$") { return 404; }
+        if (!-f $request_filename) { return 404; }
+        if ($host != "{{ front_origin_domain }}") { return 404; }
+        if ($kalimera_subscription_relayed) { return 404; }
+        if ($kalimera_subscription_preview) { return 404; }
+        auth_request /_kalimera_subscription_gate;
+        default_type application/json;
+        add_header Cache-Control "no-store";
+{% if front_tunnel_subscription_seen_active | default(false) | bool %}
+        access_log syslog:server=unix:{{ front_tunnel_subscription_seen_socket }},facility=local7,severity=info,tag=kalimera_seen,nohostname kalimera_subscription_seen if=$kalimera_subscription_seen_status;
+{% endif %}
+{% for header in (front_tunnel_subscription_headers | default({}) | dictsort | list) + kalimera_subscription_extra %}
+        add_header {{ header[0] }} "{{ kalimera_subscription_header(header[0], header[1]) }}";
+{% endfor %}
+{% if front_site_active | default(false) | bool %}
+        # error_page этого блока заменяет унаследованный от сервера, поэтому
+        # страница 404 сайта названа и здесь: сюда приходит каждый адрес,
+        # которого на сайте нет.
+        error_page 404 /404.html;
+        error_page 401 403 500 502 503 504 =404 /404.html;
+{% else %}
+        error_page 401 403 500 502 503 504 =404 @kalimera_subscription_missing;
+{% endif %}
+    }
+
+    location = /_kalimera_subscription_gate {
+        internal;
+        proxy_pass http://127.0.0.1:{{ front_tunnel_subscription_gate_port | int }}$request_uri;
+        # Привратнику нужны только адрес запроса и адрес клиента: заголовки и
+        # тело запроса клиента до него не доходят.
+        proxy_pass_request_headers off;
+        proxy_pass_request_body off;
+        proxy_set_header Content-Length "";
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_connect_timeout 3s;
+        proxy_read_timeout 5s;
+    }
+{% if not (front_site_active | default(false) | bool) %}
+
+    location @kalimera_subscription_missing {
         return 404;
     }
 {% endif %}
+{% endif %}
 }
+{% if front_tunnel_subscription_active | default(false) | bool %}
+
+# Подписка (front_tunnel_subscription_* в defaults роли). Этот сервер слушает только
+# 127.0.0.1: из интернета и через CDN до него не дойти. Сюда Xray FRONT
+# заворачивает запросы к origin-домену, пришедшие через туннель, то есть от
+# действующего пользователя VLESS. Файл подписки называется ключом ссылки (32
+# случайных байта, 43 знака) и лежит в /run; открытый сервер выше этого каталога
+# не знает и отвечает на такой адрес страницей 404. Всё остальное этот сервер
+# передаёт открытому: пользователь туннеля видит по домену тот же сайт, что и
+# все, а на неверный ключ получает ту же страницу 404.
+server {
+    listen 127.0.0.1:{{ front_tunnel_subscription_listen_port | int }} ssl http2;
+    server_name {{ front_origin_domain }};
+    access_log off;
+    error_log /dev/null crit;
+
+    ssl_certificate {{ front_origin_cert_path }};
+    ssl_certificate_key {{ front_origin_key_path }};
+    ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_prefer_server_ciphers off;
+    large_client_header_buffers {{ front_nginx_large_client_header_buffers | default('8 8k') }};
+
+    root {{ front_tunnel_subscription_dir }};
+
+    location ~ "^/[A-Za-z0-9_-]{43}$" {
+        default_type application/json;
+        add_header Cache-Control "no-store";
+{% if front_tunnel_subscription_seen_active | default(false) | bool %}
+        access_log syslog:server=unix:{{ front_tunnel_subscription_seen_socket }},facility=local7,severity=info,tag=kalimera_seen,nohostname kalimera_subscription_seen if=$kalimera_subscription_seen_status;
+{% endif %}
+{% for header in (front_tunnel_subscription_headers | default({}) | dictsort | list) + kalimera_subscription_extra %}
+        add_header {{ header[0] }} "{{ kalimera_subscription_header(header[0], header[1]) }}";
+{% endfor %}
+        try_files $uri @front_site;
+    }
+
+    location / {
+        proxy_pass https://127.0.0.1:443;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header Connection "";
+        proxy_ssl_server_name on;
+        proxy_ssl_name {{ front_origin_domain }};
+        proxy_buffering off;
+        proxy_request_buffering off;
+        proxy_read_timeout 1h;
+        proxy_send_timeout 1h;
+        client_max_body_size 0;
+    }
+
+    location @front_site {
+        proxy_pass https://127.0.0.1:443;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header Connection "";
+        proxy_ssl_server_name on;
+        proxy_ssl_name {{ front_origin_domain }};
+    }
+}
+{% endif %}
 {% endif %}

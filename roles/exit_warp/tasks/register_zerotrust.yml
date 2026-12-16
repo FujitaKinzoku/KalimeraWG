@@ -1,0 +1,136 @@
+---
+# Одна попытка регистрации EXIT устройством организации Cloudflare Zero Trust
+# для WireGuard (docs/exit-warp.md, «Zero Trust»). Файл подключается в цикле, как
+# register.yml: следующая попытка выполняется, только если предыдущая не удалась.
+#
+# Программа регистрации своя (roles/exit_warp/files/kalimera-warp-zero-trust.py),
+# но обращается к серверам Cloudflare, поэтому запускается так же, как wgcf:
+# одноразовой службой systemd от одноразового пользователя, без прав root, с
+# записью только в собственный временный каталог. Сервисный токен приходит ей на
+# стандартный ввод и нигде не записывается. Root после неё переносит два файла.
+
+- name: Попытка регистрации в Zero Trust
+  when: not (exit_warp_zero_trust_registered | bool)
+  block:
+    - name: Очистка временного каталога регистрации в Zero Trust
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - "/var/lib/{{ exit_warp_zero_trust_register_state }}"
+        - "/var/lib/private/{{ exit_warp_zero_trust_register_state }}"
+      changed_when: false
+
+    - name: Регистрация устройства в организации Zero Trust
+      ansible.builtin.command:
+        argv:
+          - /usr/bin/systemd-run
+          - --wait
+          - --collect
+          - --pipe
+          - --quiet
+          - "--unit={{ exit_warp_zero_trust_register_unit }}-{{ exit_warp_attempt }}"
+          - --property=DynamicUser=yes
+          - "--property=StateDirectory={{ exit_warp_zero_trust_register_state }}"
+          - "--property=WorkingDirectory=/var/lib/{{ exit_warp_zero_trust_register_state }}"
+          - --property=NoNewPrivileges=yes
+          - --property=ProtectSystem=strict
+          - --property=ProtectHome=yes
+          - --property=PrivateDevices=yes
+          - --property=PrivateTmp=yes
+          - --property=ProtectKernelModules=yes
+          - --property=ProtectKernelTunables=yes
+          - --property=ProtectControlGroups=yes
+          - --property=RestrictSUIDSGID=yes
+          - --property=CapabilityBoundingSet=
+          - --property=UMask=0077
+          - "--property=RuntimeMaxSec={{ exit_warp_register_timeout_seconds | int }}"
+          - /usr/bin/python3
+          - "{{ exit_warp_zero_trust_register_path }}"
+          - --output
+          - "/var/lib/{{ exit_warp_zero_trust_register_state }}"
+        stdin: >-
+          {{ {'team': exit_warp_zero_trust_team | string,
+              'client_id': exit_warp_zero_trust_client_id | string,
+              'client_secret': exit_warp_zero_trust_client_secret | string,
+              'name': inventory_hostname | string,
+              'model': 'KalimeraWG EXIT',
+              'os_version': (ansible_distribution | default('Linux')) ~ ' '
+                            ~ (ansible_distribution_version | default(''))} | to_json }}
+      register: exit_warp_zero_trust_run
+      changed_when: true
+      # На входе сервисный токен, в выводе - сведения об устройстве.
+      no_log: true
+
+    - name: Проверка файлов регистрации в Zero Trust
+      ansible.builtin.stat:
+        path: "/var/lib/private/{{ exit_warp_zero_trust_register_state }}/{{ item }}"
+      loop:
+        - zerotrust.conf
+        - zerotrust.json
+      register: exit_warp_zero_trust_files
+      failed_when: not exit_warp_zero_trust_files.stat.exists or exit_warp_zero_trust_files.stat.size | int == 0
+
+    # До этой отметки прежняя регистрация (например, другой организации) не
+    # тронута: неудача её не удаляет, а следующий deploy пробует снова.
+    - name: Отметка начала переноса регистрации Zero Trust
+      ansible.builtin.set_fact:
+        exit_warp_zero_trust_moving: true
+
+    - name: Перенос регистрации Zero Trust в каталог секретов
+      ansible.builtin.copy:
+        src: "/var/lib/private/{{ exit_warp_zero_trust_register_state }}/{{ item.src }}"
+        dest: "{{ item.dest }}"
+        remote_src: true
+        owner: root
+        group: root
+        mode: "0600"
+      loop:
+        - {src: zerotrust.json, dest: "{{ exit_warp_zero_trust_account_path }}"}
+        - {src: zerotrust.conf, dest: "{{ exit_warp_zero_trust_profile_path }}"}
+      loop_control:
+        label: "{{ item.dest }}"
+      no_log: true
+
+    - name: Отметка состоявшейся регистрации в Zero Trust
+      ansible.builtin.set_fact:
+        exit_warp_zero_trust_registered: true
+
+  rescue:
+    # Причину программа пишет в stderr своими словами, без токенов: её
+    # показывает предупреждение после всех попыток.
+    - name: Причина неудачной регистрации в Zero Trust
+      ansible.builtin.set_fact:
+        exit_warp_zero_trust_error: >-
+          {{ ((exit_warp_zero_trust_run.stderr | default('')) | string).splitlines() | last | default('', true)
+             | truncate(400, true, '...') }}
+
+    # Неполная пара файлов хуже отсутствия: сторож принял бы её за регистрацию.
+    # Удаляется, только если перенос начался.
+    - name: Удаление неполной регистрации Zero Trust
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - "{{ exit_warp_zero_trust_profile_path }}"
+        - "{{ exit_warp_zero_trust_account_path }}"
+      when: exit_warp_zero_trust_moving | default(false) | bool
+
+    - name: Сброс отметки переноса регистрации Zero Trust
+      ansible.builtin.set_fact:
+        exit_warp_zero_trust_moving: false
+
+    - name: Пауза перед следующей попыткой регистрации в Zero Trust
+      ansible.builtin.wait_for:
+        timeout: 10
+      when: exit_warp_attempt | int < exit_warp_register_attempts | int
+
+  always:
+    - name: Удаление временного каталога регистрации в Zero Trust
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - "/var/lib/{{ exit_warp_zero_trust_register_state }}"
+        - "/var/lib/private/{{ exit_warp_zero_trust_register_state }}"
+      changed_when: false

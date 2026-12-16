@@ -570,8 +570,26 @@ class VpnUserExportTests(unittest.TestCase):
             entry_awg0_obfuscation=standard,
             entry_mobile_awg_obfuscation=mobile or {},
             entry_mobile_client_available=mobile is not None,
+            entry_awg_client_mtu=self.client_mtu,
+            entry_mobile_client_mtu=self.client_mtu,
             **self.TIMERS,
         )
+
+    # MTU клиентов на сервере: такой же, как в сохранённых конфигах этих тестов.
+    client_mtu = 1380
+
+    def test_export_brings_the_client_mtu_up_to_date(self) -> None:
+        # MTU каскада уменьшился после обновления компонентов или замены EXIT.
+        self.client_mtu = 1356
+        for name, saved, peer_dir in (
+            ("router", client_config(self.old_standard), "main"),
+            ("phone", client_config(self.old_mobile, mobile=True), "mobile"),
+        ):
+            with self.subTest(name=name):
+                self.assertIn("MTU = 1380\n", saved)
+                exported = self.export(name, saved, peer_dir)
+                self.assertIn("MTU = 1356\n", exported)
+                self.assertNotIn("MTU = 1380\n", exported)
 
     def export(self, name: str, saved: str, peer_dir: str | None, standard: dict | None = None,
                mobile: dict | None = None, with_mobile: bool = True) -> str:

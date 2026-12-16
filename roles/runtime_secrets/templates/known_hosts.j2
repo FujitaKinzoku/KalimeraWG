@@ -1,3 +1,11 @@
+{# Держатель доли, отложенный в этом запуске (--skip-unreachable), свой ключ узла
+   не сообщил: за ним остаётся строка, записанная прежним deploy. Нет прежней
+   строки - задача выше останавливает запуск. #}
 {% for peer in runtime_secrets_peer_inventory_hosts %}
-[{{ hostvars[peer].runtime_secrets_advertise_ipv4 | default(hostvars[peer].ansible_host | default(peer)) }}]:{{ hostvars[peer].ssh_listen_port | default(hostvars[peer].ansible_port | default(22)) }} {{ hostvars[peer].runtime_secrets_ssh_host_public_key }}
+{% set peer_address = '[' ~ (hostvars[peer].runtime_secrets_advertise_ipv4 | default(hostvars[peer].ansible_host | default(peer))) ~ ']:' ~ (hostvars[peer].ssh_listen_port | default(hostvars[peer].ansible_port | default(22))) %}
+{% if hostvars[peer].runtime_secrets_ssh_host_public_key is defined %}
+{{ peer_address }} {{ hostvars[peer].runtime_secrets_ssh_host_public_key }}
+{% else %}
+{{ (runtime_secrets_previous_known_hosts | default([])) | select('match', '^' ~ (peer_address | regex_escape) ~ ' ') | first }}
+{% endif %}
 {% endfor %}

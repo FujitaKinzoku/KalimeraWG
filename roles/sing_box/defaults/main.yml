@@ -54,9 +54,68 @@ reality_fallback_se_rule_set_path: "{{ reality_fallback_rule_set_dir }}/se-domai
 # Клиенты AmneziaWG получают то же через ipset force_proxy и force_proxy_net.
 reality_fallback_proxy_rule_set_path: "{{ reality_fallback_rule_set_dir }}/proxy-domains.json"
 reality_fallback_proxy_address_rule_set_path: "{{ reality_fallback_rule_set_dir }}/proxy-addresses.json"
+# entry-domain («напрямую с ENTRY») для клиентов VLESS: у клиентов AmneziaWG тот
+# же список работает через ipset force_entry_bank.
+reality_fallback_entry_rule_set_path: "{{ reality_fallback_rule_set_dir }}/entry-domains.json"
+# warp-bypass (сайты, которые EXIT выпускает мимо WARP): клиентам VLESS он нужен
+# только при разрешении имени - адрес попадает в набор warp_bypass на ENTRY.
+reality_fallback_warp_bypass_rule_set_path: "{{ reality_fallback_rule_set_dir }}/warp-bypass.json"
 
 # Служебный REALITY-клиент, зарезервированный за FRONT-релеем. Отдельный UUID
 # не распространяется конечным пользователям и применяется только на участке
 # FRONT → ENTRY.
 front_relay_enabled: false
 reality_fallback_front_client_uuid_path: "{{ reality_fallback_state_dir }}/front_client_uuid"
+
+# Статистика трафика через RU-прокси по доменам (docs/proxy-traffic.md).
+# sing-box отдаёт сведения о своих соединениях через clash_api только на
+# локальном адресе и только с ключом. Ключ создаётся на самом сервере при первом
+# deploy и лежит рядом с конфигурацией sing-box, доступный только root; в
+# репозитории и в inventory его нет. Сборщик раз в несколько секунд спрашивает
+# список соединений, складывает байты соединений через ru-socks по доменам и
+# пишет итог в /run. Команда: ru-proxy traffic.
+sing_box_clash_api_listen: 127.0.0.1
+sing_box_clash_api_port: 9097
+sing_box_clash_api_secret_path: "{{ sing_box_config_path | dirname }}/clash-api.secret"
+entry_proxy_stats_script_path: /usr/local/sbin/kalimera-proxy-stats
+entry_proxy_stats_config_dir: /etc/kalimera-proxy-stats
+# Каталог в /run создаёт systemd (RuntimeDirectory), поэтому имя без вложенных
+# каталогов. После перезагрузки статистика начинается заново.
+entry_proxy_stats_state_dir: /run/kalimera-proxy-stats
+entry_proxy_stats_service_name: kalimera-proxy-stats.service
+# Как часто спрашивать sing-box и как часто записывать итог, секунд.
+entry_proxy_stats_poll_seconds: 5
+entry_proxy_stats_write_seconds: 30
+
+# Обход отказов SOAX (docs/proxy-refusals.md). SOAX по своим правилам отказывает
+# части сайтов (финансы, государственные зоны и другие категории). Служба
+# kalimera-proxy-refusals замечает отказы в потоке журнала и в списке соединений
+# sing-box (clash_api), проверяет сайт своим входом в SOAX и заносит его в свой
+# автоматический список: sing-box ведёт такие сайты по имени (TLS SNI, Host)
+# напрямую с ENTRY, тем же выходом, что и fail-open сторожа RU-прокси. Списки
+# владельца не меняются. Действует только вместе с RU-прокси; выключить:
+# kalimera-deploy --resume --disable-proxy-refusal-fallback.
+entry_proxy_refusal_fallback_enabled: true
+entry_proxy_refusals_script_path: /usr/local/sbin/kalimera-proxy-refusals
+entry_proxy_refusals_config_dir: /etc/kalimera-proxy-refusals
+# Рабочее состояние и rule-set - в /run (только root); копия списка - в каталоге
+# runtime-секретов, её пишет и запечатывает служба копии.
+entry_proxy_refusals_state_dir: /run/kalimera-proxy-refusals
+entry_proxy_refusals_rule_set_path: "{{ entry_proxy_refusals_state_dir }}/rule-set.json"
+entry_proxy_refusals_list_path: /etc/awg/proxy-refusals.json
+entry_proxy_refusals_service_name: kalimera-proxy-refusals.service
+entry_proxy_refusals_persist_name: kalimera-proxy-refusals-persist
+# Запись проверяется заново раз в столько часов; без соединений клиентов
+# столько дней - убирается (если SOAX снова откажет, запомнится заново).
+entry_proxy_refusals_recheck_hours: 24
+entry_proxy_refusals_idle_days: 30
+entry_proxy_refusals_max_entries: 500
+# Больше новых сайтов за 10 минут - похоже на сбой SOAX, а не на отказы по
+# правилам: запоминание останавливается на час.
+entry_proxy_refusals_learn_limit: 10
+# Каким входом SOAX идут проверки сайтов (службы, proxy-trackers, proxy-domain
+# add). auto - вопросы о правилах SOAX идут отдельным входом того же пакета без
+# сессии (тот же пароль, в имени только страна и тип сети): узел клиентов
+# проверки не нагружают. Если SOAX такой вход не принимает, проверки идут входом
+# клиентов, по одной и с паузами. session - всегда входом клиентов.
+entry_proxy_refusals_probe_login: auto

@@ -107,10 +107,14 @@
         name: "{{ exit_rollback.service }}"
         state: restarted
 
+    # Код 3 - только замечания: без этого замечание оставляло бы откат без seal,
+    # и после перезагрузки вернулась бы прежняя конфигурация.
     - name: Проверка состояния EXIT после rollback, если health-check установлен
       ansible.builtin.command:
         argv: [/usr/local/sbin/awg-health, --strict]
+      register: exit_rollback_health
       changed_when: false
+      failed_when: exit_rollback_health.rc not in [0, 3]
       when: awg_health_script.stat.exists
 
     # Конфигурация AWG лежит в tmpfs runtime-секретов, который при загрузке

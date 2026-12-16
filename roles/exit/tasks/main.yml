@@ -154,6 +154,31 @@
              (exit_awg_compare.rc | default(1) == 1) }}
       no_log: true
 
+    # Deploy через туннель (--via-tunnel): конфигурация туннеля этого EXIT в таком
+    # запуске не устанавливается, см. roles/entry/tasks/manage_config.yml. Файл
+    # остаётся прежним: её применит обычный запуск по публичному адресу. Отметка
+    # ставится на ENTRY, где работает установщик: по ней он скажет об этом в
+    # конце запуска. Сценарий ENTRY к этому времени уже прошёл.
+    - name: "Отметка на ENTRY: конфигурация туннеля этого EXIT отложена"
+      ansible.builtin.lineinfile:
+        path: "{{ exit_awg_deferred_marker }}"
+        line: "exit:{{ inventory_hostname }}"
+        create: true
+        mode: "0644"
+      delegate_to: "{{ groups['entry'][0] }}"
+      when:
+        - exit_awg_requires_install | bool
+        - exit_awg_live_config.stat.exists
+        - inventory_hostname in (kalimera_tunnel_managed_hosts | default([]))
+
+    - name: "Отложение: конфигурация туннеля EXIT, управляемого через туннель"
+      ansible.builtin.set_fact:
+        exit_awg_requires_install: false
+      when:
+        - exit_awg_requires_install | bool
+        - exit_awg_live_config.stat.exists
+        - inventory_hostname in (kalimera_tunnel_managed_hosts | default([]))
+
     - name: "Подготовка: EXIT сервер - этап 12"
       ansible.builtin.file:
         path: "{{ exit_awg_backup_dir }}"
