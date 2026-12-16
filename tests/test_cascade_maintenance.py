@@ -1869,6 +1869,17 @@ class RebootDrainTests(unittest.TestCase):
         self.assertTrue(any("отметка плановых работ уже стоит (резервный EXIT): перезагрузка её не меняет" in line
                             for line in self.printed))
 
+    def test_works_mark_on_the_third_path_is_seen_too(self) -> None:
+        # Отметка exit-path works third без записи cascade-maintenance: раньше её не
+        # видели ни отказ перезагрузки, ни увод трафика, и перезагрузка ставила свою
+        # отметку поверх.
+        self.hosts()
+        (self.root / "works-mark").write_text("third", encoding="utf-8")
+        self.assertEqual(reboot.MODULE.exit_path_works(), "третий EXIT")
+        self.assertEqual(reboot.MODULE.works_in_progress(), "третий EXIT")
+        self.assertIn("во время плановых работ каскад не перезагружается", self.reboot())
+        self.assertEqual(self.events, [])
+
     def maintenance(self, document: dict) -> mock._patch:
         fake = self.root / "cascade-maintenance"
         fake.write_text("#!/usr/bin/env bash\n[[ \"$*\" == 'status --json' ]] || exit 2\n"

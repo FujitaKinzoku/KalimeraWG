@@ -1350,7 +1350,7 @@ class ActionResultTests(unittest.TestCase):
         self.assertEqual(bold("Добавить всё равно: proxy-domain add example.org --force (сайт останется)"),
                          ["proxy-domain add example.org --force"])
         # Домен, который начинается с имени команды, командой не считается.
-        self.assertEqual(bold("kalimera.uk добавлен в proxy-domain."), ["proxy-domain"])
+        self.assertEqual(bold("kalimera.example добавлен в proxy-domain."), ["proxy-domain"])
         self.assertEqual(bold("maintenance.example.ru уже есть в ru-domain."), ["ru-domain"])
         self.assertEqual(bold("Клиенты VLESS переходят сразу."), [])
 

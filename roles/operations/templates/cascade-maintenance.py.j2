@@ -2,7 +2,7 @@
 """cascade-maintenance: плановые работы на сервере каскада.
 
 cascade-maintenance                       идут ли работы, на каком сервере и до какого времени
-cascade-maintenance start СЕРВЕР          начать работы: entry, exit, exit2 (резервный EXIT), front
+cascade-maintenance start СЕРВЕР          начать работы: entry, exit, exit2, exit3, front
     [--minutes N] [--reason ТЕКСТ] [--keep-traffic]
 cascade-maintenance finish [--force]      проверить сервер после работ и закончить их
 
@@ -1078,7 +1078,7 @@ def main(argv: list[str] | None = None) -> int:
     status = commands.add_parser("status", help="идут ли работы и на каком сервере")
     status.add_argument("--json", action="store_true", help=argparse.SUPPRESS)
     start = commands.add_parser("start", help="начать работы на сервере")
-    start.add_argument("server", nargs="?", help="entry, exit, exit2 (резервный EXIT), front; без имени - этот сервер")
+    start.add_argument("server", nargs="?", help="entry, exit, exit2 (резервный EXIT), exit3 (третий EXIT), front; без имени - этот сервер")
     start.add_argument("--minutes", type=int, default=0, help=f"срок работ, минут (по умолчанию {DEFAULT_MINUTES})")
     start.add_argument("--reason", default="", help="зачем: текст попадёт в состояние и в сообщение")
     start.add_argument("--keep-traffic", action="store_true", help="не уводить трафик с EXIT")
@@ -1096,7 +1096,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "mark" and args.action == "end" and args.minutes:
         parser.error("срок задаётся только при начале работ")
     if args.command == "start" and args.server is not None and ALIASES.get(args.server, args.server) not in SERVERS:
-        parser.error("сервер: entry, exit, exit2 (резервный EXIT) или front")
+        parser.error("сервер: entry, exit, exit2 (резервный EXIT), exit3 (третий EXIT) или front")
     if args.command in ("status", "active"):
         return {"status": command_status, "active": command_active}[args.command](args, "open")
     if os.geteuid() != 0:

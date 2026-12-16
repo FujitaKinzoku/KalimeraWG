@@ -833,9 +833,9 @@ def exit_paths() -> dict | None:
         if not isinstance(state.get("paths"), dict):
             return None
         # Предпочитаемый путь (exit-path prefer): по умолчанию основной.
-        state["prefer"] = "standby" if document.get("prefer") == "standby" else "primary"
+        state["prefer"] = document.get("prefer") if document.get("prefer") in ("standby", "third") else "primary"
         # Путь, закреплённый вручную (exit-path use): автоматика его не меняет.
-        state["mode"] = document.get("mode") if document.get("mode") in ("primary", "standby") else "auto"
+        state["mode"] = document.get("mode") if document.get("mode") in ("primary", "standby", "third") else "auto"
         return state
     except (ValueError, KeyError, TypeError, AttributeError):
         return None
@@ -924,7 +924,10 @@ def path_state(state: dict, name: str) -> tuple[str, str]:
         return ("FAIL" if active else "WARN"), "НЕ ОТВЕЧАЕТ" + spare
     # Резервный EXIT, назначенный предпочитаемым, несёт трафик в обычном
     # состоянии: это не замечание, и строка говорит об этом прямо.
-    preferred = " · предпочитаемый путь" if name == "standby" and state.get("prefer") == "standby" else ""
+    # В режиме самого быстрого пути предпочитаемого пути нет: переключатель называет
+    # так путь, который несёт трафик сейчас.
+    fixed = name != "primary" and state.get("prefer") == name and not state.get("fastest_on")
+    preferred = " · предпочитаемый путь" if fixed else ""
     return "OK", ("несёт трафик" if active else "отвечает, в резерве") + preferred + delay + spare
 
 
@@ -1523,6 +1526,9 @@ def dashboard(ui: KalimeraUi, login: bool = False) -> list[str]:
 def command_catalogue() -> list[tuple[str, list[tuple[str, str]]]]:
     entry, exit_, front = ROLE == "entry", ROLE == "exit", ROLE == "front"
     standby = entry and CONFIG["standby_exit"]
+    # Имя третьего пути в справке - только там, где третий EXIT подключён.
+    paths = "standby|primary|third" if CONFIG["cascade_third_exit"] else "standby|primary"
+    works_paths = "primary|standby|third" if CONFIG["cascade_third_exit"] else "primary|standby"
     proxy = entry and CONFIG["proxy_configured"]
     has_front = entry and CONFIG["front_present"]
     fallback = CONFIG["fallback_transport"]
@@ -1554,7 +1560,7 @@ def command_catalogue() -> list[tuple[str, list[tuple[str, str]]]]:
             ("cascade-check", "полная проверка всего каскада; итог OK / WARN / FAIL", entry),
             ("cascade-maintenance", "плановые работы: идут ли, на каком сервере и до какого времени", True),
             ("cascade-maintenance start СЕРВЕР [--minutes N]",
-             "начать работы на entry, exit, exit2 или front: проверка, увод трафика с EXIT, пауза оповещений "
+             "начать работы на entry, exit, exit2, exit3 или front: проверка, увод трафика с EXIT, пауза оповещений "
              "(пароль sudo)", entry),
             ("cascade-maintenance start [--minutes N]",
              "отметить работы на этом сервере: пауза его оповещений и самовосстановления", not entry),
@@ -1571,13 +1577,13 @@ def command_catalogue() -> list[tuple[str, list[tuple[str, str]]]]:
             ("controller-backup key", "ключ восстановления: сохранить вне серверов (пароль sudo)", entry),
         ]),
         ("ПУТИ ДО EXIT", [
-            ("exit-path status", "через какой EXIT идёт трафик и состояние обоих туннелей", standby),
+            ("exit-path status", "через какой EXIT идёт трафик и состояние туннелей", standby),
             ("exit-path check", "проверить туннель холодного резерва сейчас", standby and CONFIG["cold_standby"]),
             ("exit-path drill", "учебное переключение на резервный путь на 5 минут", standby),
-            ("exit-path use standby|primary", "закрепить путь до команды exit-path auto", standby),
-            ("exit-path prefer standby|primary", "какой EXIT обычный: трафик идёт и возвращается на него", standby),
+            (f"exit-path use {paths}", "закрепить путь до команды exit-path auto", standby),
+            (f"exit-path prefer {paths}", "какой EXIT обычный: трафик идёт и возвращается на него", standby),
             ("exit-path auto", "вернуть автоматический выбор пути", standby),
-            ("exit-path works primary|standby [--minutes N]",
+            (f"exit-path works {works_paths} [--minutes N]",
              "увести трафик с сервера на срок работ; по истечении срока выбор пути вернётся сам", standby),
             ("exit-path works off", "закончить работы: выбор пути по обычным правилам", standby),
             ("exit-path speed", "скорость через каждый путь", standby),
@@ -1600,7 +1606,7 @@ def command_catalogue() -> list[tuple[str, list[tuple[str, str]]]]:
         # их передаёт туда kalimera-on (роль cascade_check, программа kalimera-remote).
         ("ДРУГИЕ СЕРВЕРЫ КАСКАДА · команды выполняются отсюда", [
             ("kalimera-on front|exit КОМАНДА", "команда на FRONT или EXIT: просмотр без пароля, изменения, "
-             "профили и ссылки - с паролем sudo; exit2 - резервный EXIT", entry),
+             "профили и ссылки - с паролем sudo; exit2 - резервный EXIT, exit3 - третий", entry),
             ("kalimera-on front awg-health --strict", "пример: строгая проверка FRONT, не заходя на него", has_front),
             ("transport-guard status", "какой транспорт туннеля открыт на основном EXIT", entry and fallback),
             ("reverse-probe status", "обратная проверка на основном EXIT: слышен ли ENTRY", entry and reverse),
@@ -2740,7 +2746,7 @@ DECORATE_TROUBLE = re.compile(
     r"(?:пропущено|отказывает|не найдено|не было там|не проверено|не ответил|не отвечает)[^,.;]*?\b[1-9]"
 )
 # Имя команды и её аргументы. После имени не идёт продолжение слова или домена
-# (kalimera.uk, maintenance.example.ru - не команды); аргумент - ключ, слово,
+# (kalimera.example, maintenance.example.ru - не команды); аргумент - ключ, слово,
 # домен, адрес или ЗАГЛАВНОЕ имя параметра и кончается буквой или цифрой.
 DECORATE_COMMAND = re.compile(
     r"(?<![\w/.-])(?:sudo )?(?:kalimera(?:-[a-z]+)*|cascade-check|cascade-reboot|vless-user|vpn-user|client-direct|"

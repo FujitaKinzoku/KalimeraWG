@@ -656,6 +656,13 @@ class PathKnowledgeTests(MapCase):
         text = self.screen(document)
         self.assertRegex(text, r"Путь до EXIT +! закреплён вручную, автопереключение выключено")
         self.assertEqual(document["verdict"]["level"], "WARN")
+        # Третий путь закрепляется так же: раньше карта его не замечала и писала
+        # «замечаний нет», хотя автоматика была выключена.
+        self.server.paths = paths(mode="third", active="standby", standby={"cold": False})
+        document = self.document()
+        self.assertEqual(document["path"]["mode"], "third")
+        self.assertTrue(any(item["kind"] == "path" and item["level"] == "WARN" for item in document["problems"]))
+        self.assertEqual(document["verdict"]["level"], "WARN")
         # Без закрепления строки и замечания нет.
         self.server.paths = paths()
         calm = self.document()

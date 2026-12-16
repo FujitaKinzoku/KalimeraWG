@@ -11182,7 +11182,7 @@ def exit_path_works() -> str:
         return ""
     works = (json_answer([str(EXIT_PATH_COMMAND), "status", "--json"]) or {}).get("works")
     path = works.get("path") if isinstance(works, dict) else ""
-    return {"primary": "основной EXIT", "standby": "резервный EXIT"}.get(str(path), "")
+    return {"primary": "основной EXIT", "standby": "резервный EXIT", "third": "третий EXIT"}.get(str(path), "")
 
 
 def works_in_progress() -> str:
