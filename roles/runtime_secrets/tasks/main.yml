@@ -60,6 +60,20 @@
 # запуске не участвует и свой ключ узла не сообщил. Его прежняя закреплённая
 # строка сохраняется; без неё обмен долями с ним настроить нельзя, и запуск
 # останавливается до изменения файла.
+#
+# Исключение - сервер, у которого файла ещё нет вовсе: это новый сервер, которым
+# заменяют EXIT, пока другой сервер каскада не отвечает (kalimera-deploy --resume
+# --replace-exit). Закреплять и терять ему нечего: строка отложенного держателя
+# появится при первом запуске, в котором тот участвует. До тех пор новый сервер
+# открывает хранилище долями остальных держателей.
+- name: Наличие прежнего файла host keys держателей долей
+  ansible.builtin.stat:
+    path: "{{ runtime_secrets_known_hosts_path }}"
+  register: runtime_secrets_previous_known_hosts_stat
+  when:
+    - runtime_secrets_enabled | bool
+    - (runtime_secrets_peer_inventory_hosts | intersect(kalimera_deferred_hosts | default([]))) | length > 0
+
 - name: Чтение прежних host keys держателей долей
   ansible.builtin.slurp:
     path: "{{ runtime_secrets_known_hosts_path }}"
@@ -95,7 +109,9 @@
       ещё не закреплён: без него обмен долями хранилища не настроить. Верните
       сервер на связь и выполните kalimera-deploy --resume без --skip-unreachable.
   loop: "{{ runtime_secrets_peer_inventory_hosts | intersect(kalimera_deferred_hosts | default([])) }}"
-  when: runtime_secrets_enabled | bool
+  when:
+    - runtime_secrets_enabled | bool
+    - runtime_secrets_previous_known_hosts_stat.stat.exists | default(true)
 
 - name: Установка проверенных host keys держателей долей
   ansible.builtin.template:
@@ -251,6 +267,8 @@
     - sing-box.service
     - "{{ front_backend_service_name | default('kalimera-front-backend.service') }}"
     - "{{ front_xray_service_name | default('xray.service') }}"
+    - "{{ front_bucket_service_name | default('kalimera-bucket.service') }}"
+    - "{{ (front_bucket_watch_unit | default('kalimera-bucket-watch')) ~ '.service' }}"
     - nginx.service
     - certbot.service
     - awg-telegram-monitor.service
@@ -275,6 +293,10 @@
     - {unit: sing-box.service, template: sing-box-credential.conf.j2}
     - {unit: "{{ front_backend_service_name | default('kalimera-front-backend.service') }}", template: front-backend-credential.conf.j2}
     - {unit: "{{ front_xray_service_name | default('xray.service') }}", template: xray-credential.conf.j2}
+    # Аварийный канал через бакет: своя служба Xray со своей конфигурацией и шаг
+    # наблюдения, который читает настройки канала из открытого хранилища.
+    - {unit: "{{ front_bucket_service_name | default('kalimera-bucket.service') }}", template: xray-bucket-credential.conf.j2}
+    - {unit: "{{ (front_bucket_watch_unit | default('kalimera-bucket-watch')) ~ '.service' }}", template: runtime-dependency.conf.j2}
     - {unit: nginx.service, template: runtime-dependency.conf.j2}
     - {unit: certbot.service, template: runtime-dependency.conf.j2}
     - {unit: awg-telegram-monitor.service, template: telegram-credential.conf.j2}
@@ -321,6 +343,7 @@
     - sing-box.service
     - "{{ front_backend_service_name | default('kalimera-front-backend.service') }}"
     - "{{ front_xray_service_name | default('xray.service') }}"
+    - "{{ front_bucket_service_name | default('kalimera-bucket.service') }}"
     - nginx.service
   changed_when: true
   when:

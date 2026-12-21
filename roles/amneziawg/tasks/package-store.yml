@@ -1,0 +1,156 @@
+---
+# Пакеты установленной версии AmneziaWG: в хранилище на сервере и в копию на
+# управляющем узле. Подключается после установки и проверки модуля.
+#
+# PPA хранит только последнюю версию. Пока она совпадает с версией каскада, пакеты
+# ещё можно взять из кэша apt или скачать; позже их уже негде взять. Поэтому они
+# сохраняются при каждом применении: в хранилище (оно же служит откату) и на
+# управляющем узле, откуда их получит новый сервер (package-restore.yml).
+#
+# В хранилище попадает только целый пакет. Из кэша apt берётся готовый файл; из
+# PPA пакет скачивается в отдельный каталог и переносится в хранилище, только
+# когда читается целиком: оборванная загрузка не оставляет в хранилище файла,
+# который потом приняли бы за пакет.
+#
+# Неудача здесь не останавливает deploy: сервер уже работает, а без копии всё
+# остаётся как прежде. Есть ли пакеты версии каскада в копии, показывает
+# cascade-check на ENTRY.
+- name: Сохранение пакетов установленной версии AmneziaWG
+  when: kalimera_package_cache_enabled | default(true) | bool
+  block:
+    - name: Хранилище пакетов AmneziaWG
+      ansible.builtin.file:
+        path: "{{ amneziawg_package_store_dir }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0700"
+
+    - name: Поиск пакетов установленной версии AmneziaWG в хранилище
+      ansible.builtin.find:
+        paths: "{{ amneziawg_package_store_dir }}"
+        patterns: "{{ item.split('=')[0] }}_{{ item.split('=')[1] | replace(':', '%3a') }}_*.deb"
+        file_type: file
+      loop: "{{ amneziawg_resolved_packages }}"
+      register: amneziawg_stored_packages
+
+    - name: Поиск пакетов установленной версии AmneziaWG в кэше apt
+      ansible.builtin.find:
+        paths: "{{ amneziawg_apt_archive_dir }}"
+        patterns: "{{ item.item.split('=')[0] }}_{{ item.item.split('=')[1] | replace(':', '%3a') }}_*.deb"
+        file_type: file
+      loop: "{{ amneziawg_stored_packages.results }}"
+      loop_control:
+        label: "{{ item.item }}"
+      register: amneziawg_apt_cached_packages
+      when: item.matched == 0
+
+    - name: Пакеты AmneziaWG из кэша apt - в хранилище
+      ansible.builtin.copy:
+        src: "{{ item.files[0].path }}"
+        dest: "{{ amneziawg_package_store_dir }}/{{ item.files[0].path | basename }}"
+        remote_src: true
+        owner: root
+        group: root
+        mode: "0600"
+      loop: "{{ amneziawg_apt_cached_packages.results | selectattr('matched', 'defined') | selectattr('matched', 'gt', 0) | list }}"
+      loop_control:
+        label: "{{ item.item.item }}"
+
+    # Кэш apt мог быть очищен: пока PPA ещё отдаёт эту версию, пакет скачивается.
+    # Одна команда на все недостающие пакеты и короткое ожидание: недоступный PPA
+    # не должен задерживать каждый запуск.
+    - name: Версии AmneziaWG, которых нет ни в хранилище, ни в кэше apt
+      ansible.builtin.set_fact:
+        amneziawg_unsaved_packages: >-
+          {{ amneziawg_apt_cached_packages.results | selectattr('matched', 'defined')
+             | selectattr('matched', 'equalto', 0) | map(attribute='item') | map(attribute='item') | list }}
+
+    - name: Каталог загрузки пакетов AmneziaWG
+      ansible.builtin.file:
+        path: "{{ amneziawg_package_store_dir }}/incoming"
+        state: "{{ item }}"
+        owner: root
+        group: root
+        mode: "0700"
+      loop: [absent, directory]
+      changed_when: false
+      when: amneziawg_unsaved_packages | length > 0
+
+    - name: Загрузка из PPA пакетов AmneziaWG, которых нет в кэше apt
+      ansible.builtin.command:
+        argv: "{{ amneziawg_download_argv + amneziawg_unsaved_packages }}"
+        chdir: "{{ amneziawg_package_store_dir }}/incoming"
+      environment:
+        DEBIAN_FRONTEND: noninteractive
+      changed_when: false
+      failed_when: false
+      when: amneziawg_unsaved_packages | length > 0
+
+    - name: Поиск загруженных пакетов AmneziaWG
+      ansible.builtin.find:
+        paths: "{{ amneziawg_package_store_dir }}/incoming"
+        patterns: "*.deb"
+        file_type: file
+      register: amneziawg_incoming_packages
+      when: amneziawg_unsaved_packages | length > 0
+
+    - name: Проверка загруженных пакетов AmneziaWG
+      ansible.builtin.command:
+        argv: [/usr/bin/dpkg-deb, --contents, "{{ item.path }}"]
+      loop: "{{ amneziawg_incoming_packages.files | default([]) }}"
+      loop_control:
+        label: "{{ item.path | basename }}"
+      register: amneziawg_incoming_checked
+      changed_when: false
+      failed_when: false
+      no_log: true
+
+    - name: Загруженные пакеты AmneziaWG - в хранилище
+      ansible.builtin.copy:
+        src: "{{ item.item.path }}"
+        dest: "{{ amneziawg_package_store_dir }}/{{ item.item.path | basename }}"
+        remote_src: true
+        owner: root
+        group: root
+        mode: "0600"
+      loop: "{{ amneziawg_incoming_checked.results | default([]) | selectattr('rc', 'defined') | selectattr('rc', 'equalto', 0) | list }}"
+      loop_control:
+        label: "{{ item.item.path | basename }}"
+
+    - name: Удаление каталога загрузки пакетов AmneziaWG
+      ansible.builtin.file:
+        path: "{{ amneziawg_package_store_dir }}/incoming"
+        state: absent
+      changed_when: false
+      when: amneziawg_unsaved_packages | length > 0
+
+    - name: Пакеты установленной версии AmneziaWG в хранилище
+      ansible.builtin.find:
+        paths: "{{ amneziawg_package_store_dir }}"
+        patterns: "{{ item.split('=')[0] }}_{{ item.split('=')[1] | replace(':', '%3a') }}_*.deb"
+        file_type: file
+      loop: "{{ amneziawg_resolved_packages }}"
+      register: amneziawg_store_content
+
+    # Одна и та же версия стоит на ENTRY и на каждом EXIT. throttle: 1 - серверы
+    # отдают пакеты по очереди. Условия «только если копии нет» здесь нет: модуль
+    # сам сравнивает сумму файла сервера с копией и заменяет копию, которая с ним
+    # не совпала (оборванная передача, переполненный диск). Пакеты малы.
+    - name: Копия пакетов AmneziaWG на управляющем узле
+      ansible.builtin.fetch:
+        src: "{{ item.path }}"
+        dest: "{{ amneziawg_controller_store }}/{{ item.path | basename }}"
+        flat: true
+      loop: "{{ amneziawg_store_content.results | map(attribute='files') | flatten | list }}"
+      loop_control:
+        label: "{{ item.path | basename }}"
+      throttle: 1
+
+  rescue:
+    - name: Пакеты AmneziaWG не сохранены
+      ansible.builtin.debug:
+        msg: >-
+          Пакеты установленной версии AmneziaWG не сохранены в хранилище или на
+          управляющем узле. Сервер работает; новый сервер этой версии можно будет
+          поставить, только пока её отдаёт PPA.

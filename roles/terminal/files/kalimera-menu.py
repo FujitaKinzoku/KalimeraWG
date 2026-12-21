@@ -406,8 +406,11 @@ def needs_password(argv: list, entry: bool = True) -> bool:
     # и его самовосстановление: на любом сервере - только с паролем sudo.
     if argv[:1] == ["cascade-maintenance"] and argv[1:2] in (["start"], ["finish"]):
         return True
+    if argv[:2] == ["kalimera-deploy", "--dns-api"]:
+        return argv[2:3] in (["set"], ["remove"])
     if argv[:2] == ["kalimera-deploy", "--resume"]:
-        return any(flag in ("--replace-front", "--enable-standby-exit", "--enable-third-exit", "--replace-exit")
+        return any(flag in ("--replace-front", "--restore-front", "--enable-standby-exit", "--enable-third-exit",
+                            "--replace-exit")
                    for flag in argv[2:])
     return False
 
@@ -1645,6 +1648,8 @@ FEATURES = (
      "proxy", False),
     ("telegram", "Уведомления и сводка в Telegram", "telegram", "", True),
     ("front-site", "Сайт в корне домена FRONT вместо ответа 404", "front_site", "front", False),
+    ("spare-cdn", "Запасной CDN: ещё один ресурс CDN с тем же источником", "spare_cdn", "front", False),
+    ("bucket-channel", "Аварийный канал VLESS через бакет S3 (холодный резерв)", "bucket_channel", "front", False),
 )
 DEPLOY_CONFIRM = "Запустится deploy на все серверы каскада: несколько минут. Продолжить?"
 
@@ -2115,6 +2120,18 @@ def build_tree(s: Session) -> Node:
             act("Показать ключ восстановления", "controller-backup key",
                 note="нужен пароль sudo; ключ хранится вне серверов"),
         ) if entry else None,
+        section(
+            "Ключ API провайдера DNS",
+            act("Состояние: какие A-записи меняет установщик", "kalimera-deploy --dns-api"),
+            act("Сохранить или заменить ключ Cloudflare", "kalimera-deploy --dns-api set",
+                note="нужен пароль sudo; ключ вводится скрыто"),
+            act("Проверить ключ и записи", "kalimera-deploy --dns-api check",
+                note="у провайдера ничего не меняет"),
+            act("Удалить ключ с этого сервера", "kalimera-deploy --dns-api remove",
+                confirm="A-записи при замене сервера снова будет менять владелец. Продолжить?",
+                note="нужен пароль sudo"),
+            note="замена сервера без ручной смены A-записи",
+        ) if entry else None,
         info("Забрать копию состояния ENTRY с этого сервера",
              "Копия зашифрована ключом восстановления, которого на серверах нет. Она забирается со своего "
              "компьютера одной командой, вывод перенаправляется в файл:\n"
@@ -2128,8 +2145,9 @@ def build_tree(s: Session) -> Node:
         *feature_nodes(s),
         scenario("Несколько функций одним запуском", several_features_flow,
                  preview="kalimera-deploy --resume --enable-… --disable-…"),
-        act("Заменить основной EXIT новым сервером", "kalimera-deploy --resume --replace-exit", show=standby,
-            confirm="Мастер спросит адрес нового сервера; нужен пароль sudo. " + DEPLOY_CONFIRM),
+        act("Заменить EXIT новым сервером", "kalimera-deploy --resume --replace-exit",
+            confirm="Мастер спросит, какой EXIT заменяется, и адрес нового сервера; нужен пароль sudo. "
+                    + DEPLOY_CONFIRM),
         act("Что включено сейчас", "kalimera-status", note="раздел «КОМПОНЕНТЫ» сводного экрана"),
         note="включить или выключить возможности каскада; каждое действие - deploy",
     ) if entry else None
@@ -2147,6 +2165,10 @@ def build_tree(s: Session) -> Node:
                 confirm="Доступ прежнего FRONT будет удалён. Продолжить?"),
             act("Вернуть прежний FRONT", "kalimera-deploy --resume --rollback-front-replacement",
                 confirm=DEPLOY_CONFIRM),
+            act("Восстановить погибший FRONT на новом сервере", "kalimera-deploy --resume --restore-front",
+                confirm="Мастер спросит адрес нового сервера; нужен пароль sudo. Домен, пользователи, ссылки "
+                        "подписки и сертификат берутся из копии на ENTRY. " + DEPLOY_CONFIRM,
+                note="прежний FRONT не нужен; A-запись домена указывает на новый сервер"),
         ),
         act("Сменить маскировку XHTTP", "kalimera-deploy --resume --rotate-front-disguise",
             confirm="Все профили VLESS потребуется выпустить заново. " + DEPLOY_CONFIRM),

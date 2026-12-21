@@ -76,6 +76,13 @@
     mode: "0755"
   when: transit_tls_enabled | bool
 
+- name: "Копия на управляющем узле: пакет sing-box для нового сервера"
+  ansible.builtin.include_tasks: "{{ role_path }}/../common/tasks/package-seed.yml"
+  vars:
+    package_seed_dest: "{{ transit_tls_package_cache }}"
+    package_seed_checksum: "{{ transit_tls_package.checksum }}"
+  when: transit_tls_enabled | bool
+
 - name: Загрузка закреплённого пакета sing-box
   ansible.builtin.get_url:
     url: "{{ transit_tls_package.url }}"
@@ -89,6 +96,14 @@
   retries: 3
   delay: 10
   until: transit_tls_package_download is succeeded
+  when: transit_tls_enabled | bool
+
+- name: "Копия на управляющем узле: сохранение пакета sing-box"
+  ansible.builtin.include_tasks: "{{ role_path }}/../common/tasks/package-keep.yml"
+  vars:
+    package_seed_dest: "{{ transit_tls_package_cache }}"
+    package_seed_checksum: "{{ transit_tls_package.checksum }}"
+    package_seed_refresh: "{{ transit_tls_package_download is changed }}"
   when: transit_tls_enabled | bool
 
 # allow_downgrade: версия всегда та, что закреплена в inventory, в том числе

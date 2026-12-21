@@ -151,6 +151,17 @@
   notify: Перезапустить Xray-core FRONT
   no_log: true
 
+# Та же команда пересобирает конфигурацию службы канала через бакет: служба
+# перечитает её, только если запущена (холодный резерв остаётся холодным).
+- name: Отметка об изменении конфигурации канала через бакет
+  ansible.builtin.command:
+    argv: [/bin/true]
+  changed_when: true
+  notify: Перезапустить Xray канала через бакет
+  when:
+    - front_bucket_active | default(false) | bool
+    - "'bucket-changed' in (front_client_export_sync.stdout_lines | default([]))"
+
 - name: Проверка серверной конфигурации до перезапуска Xray
   ansible.builtin.command:
     argv: ["{{ front_xray_binary_path }}", run, -test, -c, "{{ front_xray_config_path }}"]

@@ -5,6 +5,41 @@
     "direct": {{ front_direct_domain | to_json }},
     "cdn": {{ front_cdn_domain | to_json }}
   },
+{# Запасной CDN (front_spare_cdn_domains в defaults/main.yml): ещё один ресурс CDN
+   с тем же источником. Профиль через него отличается только клиентским доменом. #}
+  "spare_cdn": {
+    "domains": {{ (front_spare_cdn_domains | default([])) | to_json }},
+    "auto": {{ (front_spare_cdn_auto | default(true) | bool) | to_json }}
+  },
+{# Аварийный канал через бакет (front_bucket_* в defaults/main.yml). Раздел читают
+   vless-user (конфигурация службы и профиль -BUCKET) и kalimera-bucket
+   (включение, выключение, «стук»). #}
+  "bucket": {
+{% if front_bucket_active | default(false) | bool %}
+    "enabled": true,
+    "endpoint": {{ front_bucket_endpoint | to_json }},
+    "region": {{ front_bucket_region | to_json }},
+    "bucket": {{ front_bucket_name | to_json }},
+    "path_style": {{ (front_bucket_path_style | default(true) | bool) | to_json }},
+    "folder": {{ front_bucket_folder | to_json }},
+    "key_id": {{ front_bucket_key_id | to_json }},
+    "secret": {{ front_bucket_secret | to_json }},
+    "segment_bytes": {{ front_bucket_segment_bytes | int }},
+    "concurrency": {{ front_bucket_concurrency | int }},
+    "wake": {{ front_bucket_wake | to_json }},
+    "knock_seconds": {{ front_bucket_knock_seconds | int }},
+    "idle_minutes": {{ front_bucket_idle_minutes | int }},
+    "session_ttl": 300,
+    "listen_port": {{ front_bucket_listen_port | int }},
+    "metrics_port": {{ front_bucket_metrics_port | int }},
+    "inbound_tag": "bucket-in",
+    "service": {{ front_bucket_service_name | to_json }},
+    "timer": {{ (front_bucket_watch_unit ~ '.timer') | to_json }},
+    "state_path": {{ (front_bucket_state_dir ~ '/state.json') | to_json }}
+{% else %}
+    "enabled": false
+{% endif %}
+  },
   "encryption": {{ (front_vless_encryption if front_vless_encryption_enabled | default(false) | bool else 'none') | to_json }},
 {# Подписка (front_tunnel_subscription_* в defaults/main.yml): домен ссылки - origin-домен
    FRONT, на него выдан сертификат. vless-user ставит в профиль первое правило:

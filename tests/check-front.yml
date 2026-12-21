@@ -953,6 +953,129 @@
                 in (front_test_nginx_text.content | b64decode)
             fail_msg: Сервер подписки в конфигурации Nginx не соответствует проверяемой схеме
 
+        # Аварийный канал через бакет (docs/bucket-channel.md): конфигурацию
+        # отдельной службы Xray с входом XDRIVE и профиль -BUCKET собирает
+        # vless-user. Закреплённый Xray-core обязан принять и то, и другое:
+        # транспорт XDRIVE проверяется именно той версией, что стоит на FRONT.
+        - name: Установка параметров проверки канала через бакет
+          ansible.builtin.set_fact:
+            front_bucket_enabled: true
+            front_bucket_active: true
+            front_bucket_endpoint: https://storage.example.invalid
+            front_bucket_region: ru-central1
+            front_bucket_name: lab-bucket
+            front_bucket_folder: assets/1a2b3c4d
+            front_bucket_key_id: KEYID0001
+            front_bucket_secret: stand-secret-value
+            front_bucket_config_path: "{{ front_test_root }}/state/bucket.json"
+            front_bucket_command_path: "{{ front_test_root }}/kalimera-bucket"
+
+        - name: Рендер настроек и менеджера с каналом через бакет
+          ansible.builtin.template:
+            src: "{{ playbook_dir }}/../roles/front/templates/{{ item.src }}"
+            dest: "{{ item.dest }}"
+            mode: "{{ item.mode }}"
+          loop:
+            - {src: vless-client-settings.json.j2, dest: "{{ front_vless_client_settings_path }}", mode: "0600"}
+            - {src: vless-user.py.j2, dest: "{{ front_vless_user_command_path }}", mode: "0750"}
+          no_log: true
+
+        - name: Синхронизация реестра с каналом через бакет
+          ansible.builtin.command:
+            argv: ["{{ front_vless_user_command_path }}", sync, --no-restart]
+          register: front_test_bucket_sync
+          changed_when: false
+
+        - name: Семантическая проверка конфигурации службы канала закреплённым Xray-core
+          ansible.builtin.command:
+            argv:
+              - "{{ front_xray_binary_path }}"
+              - run
+              - -test
+              - -c
+              - "{{ front_bucket_config_path }}"
+          changed_when: false
+          no_log: true
+
+        - name: Чтение конфигураций основного Xray и службы канала
+          ansible.builtin.slurp:
+            src: "{{ item }}"
+          loop:
+            - "{{ front_bucket_config_path }}"
+            - "{{ front_xray_config_path }}"
+          register: front_test_bucket_files
+          no_log: true
+
+        - name: Подписка устройства с каналом через бакет
+          ansible.builtin.command:
+            argv: ["{{ front_vless_user_command_path }}", subscription, initial]
+          register: front_test_bucket_link
+          changed_when: false
+          no_log: true
+
+        - name: Поиск файла подписки с профилем канала
+          ansible.builtin.find:
+            paths: "{{ front_tunnel_subscription_dir }}"
+            file_type: file
+            recurse: true
+          register: front_test_bucket_subscription
+
+        - name: Чтение файла подписки с профилем канала
+          ansible.builtin.slurp:
+            src: "{{ (front_test_bucket_subscription.files | sort(attribute='mtime') | last).path }}"
+          register: front_test_bucket_profiles
+          no_log: true
+
+        - name: Запись профиля канала для проверки
+          ansible.builtin.copy:
+            dest: "{{ front_test_root }}/bucket-profile.json"
+            mode: "0600"
+            content: >-
+              {{ (front_test_bucket_profiles.content | b64decode | from_json)
+                 | selectattr('remarks', 'search', '-BUCKET$') | first | to_json }}
+          no_log: true
+
+        - name: Семантическая проверка профиля канала закреплённым Xray-core
+          ansible.builtin.command:
+            argv:
+              - "{{ front_xray_binary_path }}"
+              - run
+              - -test
+              - -c
+              - "{{ front_test_root }}/bucket-profile.json"
+          changed_when: false
+          no_log: true
+
+        - name: Проверка конфигурации службы канала и профиля
+          ansible.builtin.assert:
+            quiet: true
+            that:
+              # Отдельной строкой deploy узнаёт, что службу канала нужно перезапустить.
+              - "'bucket-changed' in front_test_bucket_sync.stdout_lines"
+              - front_test_bucket.inbounds | length == 1
+              - front_test_bucket.inbounds[0].streamSettings.network == 'xdrive'
+              - front_test_bucket.inbounds[0].streamSettings.xdriveSettings.service == 's3'
+              - front_test_bucket.inbounds[0].streamSettings.xdriveSettings.s3.bucket == 'lab-bucket'
+              - front_test_bucket.inbounds[0].listen == '127.0.0.1'
+              # Пользователи, расшифровка и выход на ENTRY - как у основного Xray.
+              - front_test_bucket.inbounds[0].settings == front_test_main.inbounds[0].settings
+              - front_test_bucket.outbounds == front_test_main.outbounds
+              - front_test_bucket.routing == front_test_main.routing
+              - front_test_bucket.metrics.listen is match('^127[.]0[.]0[.]1:[0-9]+$')
+              - front_test_profile.outbounds[0].streamSettings.network == 'xdrive'
+              - front_test_profile.outbounds[0].mux.enabled
+              - front_test_profile.outbounds[0].settings.address == 'storage.example.invalid'
+              - >-
+                front_test_profile.outbounds[0].streamSettings.xdriveSettings
+                == front_test_bucket.inbounds[0].streamSettings.xdriveSettings
+            fail_msg: Конфигурация службы канала через бакет или профиль -BUCKET не соответствуют проверяемой схеме
+          vars:
+            front_test_bucket: "{{ front_test_bucket_files.results[0].content | b64decode | from_json }}"
+            front_test_main: "{{ front_test_bucket_files.results[1].content | b64decode | from_json }}"
+            front_test_profile: >-
+              {{ (front_test_bucket_profiles.content | b64decode | from_json)
+                 | selectattr('remarks', 'search', '-BUCKET$') | first }}
+
       always:
         - name: Удаление изолированного каталога проверки FRONT
           ansible.builtin.file:

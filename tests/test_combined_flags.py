@@ -60,6 +60,7 @@ SEPARATE_RUNS = (
     ("--replace-exit",),
     ("--enable-front",),
     ("--replace-front",),
+    ("--restore-front",),
     ("--commit-front-replacement",),
     ("--rollback-front-replacement",),
     ("--update-components",),
@@ -680,7 +681,7 @@ class RefusalTests(CombinedCase):
         return self.errors
 
     def test_feature_cannot_be_switched_on_and_off_in_one_run(self) -> None:
-        self.assertEqual(len(deploy.FEATURE_TITLES), 17)
+        self.assertEqual(len(deploy.FEATURE_TITLES), 19)
         for feature in deploy.FEATURE_TITLES:
             with self.subTest(feature=feature):
                 other = "--disable-telegram" if feature == "ru-proxy" else "--disable-ru-proxy"
@@ -705,7 +706,13 @@ class RefusalTests(CombinedCase):
     def test_refusal_names_the_command_that_goes_alone(self) -> None:
         message = self.refused("--enable-exit-warp", "--enable-reverse-probe", "--replace-exit")
         self.assertIn("--replace-exit выполняется отдельным запуском: kalimera-deploy --resume --replace-exit", message)
-        self.assertIn("заново создаёт ключи его туннеля", message)
+        self.assertIn("ставит новый сервер на место прежнего", message)
+        # Восстановление FRONT на новом сервере тоже идёт одно: ни с функциями
+        # каскада, ни с заменой EXIT в том же запуске.
+        message = self.refused("--enable-exit-warp", "--restore-front")
+        self.assertIn("--restore-front выполняется отдельным запуском: kalimera-deploy --resume --restore-front", message)
+        message = self.refused("--replace-exit", "--restore-front")
+        self.assertIn("выполняется отдельным запуском", message)
         message = self.refused("--enable-exit-warp", "--enable-size-masking", "--enable-mobile")
         self.assertIn("--enable-mobile выполняется отдельным запуском, без --enable-size-masking", message)
         self.assertIn("объединяются только команды --enable-... и --disable-...", message)
@@ -769,7 +776,7 @@ class TableTests(unittest.TestCase):
     def test_every_switch_of_every_feature_is_in_the_order_once(self) -> None:
         flags = [switch.flag for switch in deploy.FEATURE_SWITCHES]
         expected = {f"--{action}-{feature}" for feature in deploy.FEATURE_TITLES for action in ("enable", "disable")}
-        self.assertEqual(len(flags), 34)
+        self.assertEqual(len(flags), 38)
         self.assertEqual(set(flags), expected)
 
     def test_features_that_others_need_come_first(self) -> None:

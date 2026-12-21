@@ -1014,6 +1014,8 @@ kalimera-deploy --resume --disable-fallback-transport --disable-standby-exit
 | 11 | `--enable-telegram`, `--disable-telegram` | при включении - токен бота и chat ID |
 | 12 | `--enable-ru-proxy`, `--enable-soax-auto`, `--disable-soax-auto`, `--enable-proxy-refusal-fallback`, `--disable-proxy-refusal-fallback`, `--disable-ru-proxy` | при включении прокси - адрес, порт, учётные данные SOCKS5 и область; при включении автонастройки SOAX - ключ API (или ключ администратора и отдельный пакет), пакет, регион, города, операторы и тип сети, а при включённых сообщениях Telegram - сообщать ли о балансе SOAX |
 | 13 | `--enable-front-site`, `--disable-front-site` | при включении - язык и название сайта |
+| 14 | `--enable-spare-cdn`, `--disable-spare-cdn` | при включении - домен запасного CDN и входит ли он в профиль AUTO |
+| 15 | `--enable-bucket-channel`, `--disable-bucket-channel` | при включении - адрес хранилища, регион, бакет, ключ доступа и режим «стук» |
 
 Резервный EXIT идёт раньше функций, которым он нужен, поэтому его можно
 подключить и включить для него запасной транспорт, уход с теряющего пути,
@@ -1038,7 +1040,8 @@ kalimera-deploy --resume --disable-fallback-transport --disable-standby-exit
 
 | Команда | Причина |
 |---|---|
-| `--replace-exit` | ставит новый сервер на место основного EXIT и заново создаёт ключи и профиль его туннеля; функции каскада читают и меняют те же значения |
+| `--replace-exit` | ставит новый сервер на место EXIT (основного, резервного или третьего) и заново создаёт ключи и профиль его туннеля; функции каскада читают и меняют те же значения |
+| `--restore-front` | ставит новый сервер на место погибшего FRONT из копии на ENTRY ([front-relay.md](front-relay.md), «Восстановление FRONT на новом сервере»); функции каскада меняют те же значения |
 | `--enable-front`, `--replace-front`, `--commit-front-replacement`, `--rollback-front-replacement` | у операций FRONT свой порядок шагов, своя защищённая копия inventory и свой откат |
 | `--update-components`, `--update-amneziawg`, `--update-xray`, `--update-sing-box`, `--rotate-front-disguise` | обновление идёт транзакцией: при неудаче inventory и серверы возвращаются к прежним версиям, и вместе с ними откатилось бы включение функции |
 | `--enable-mobile` | создаёт профиль и ключи после общих шагов запуска |

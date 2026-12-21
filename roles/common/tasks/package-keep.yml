@@ -1,0 +1,118 @@
+---
+# Копия закреплённого пакета на управляющем узле. Подключается после задачи,
+# которая скачала пакет и сверила его контрольную сумму: с этого файла новый
+# сервер будет поставлен и тогда, когда источник в интернете недоступен
+# (package-seed.yml). Имя файла копии - контрольная сумма из inventory, поэтому
+# пакеты разных версий и архитектур лежат рядом и не заменяют друг друга.
+#
+# В копию идёт только файл, чья сумма совпадает с закреплённой: на сервере мог
+# остаться пакет прежней версии, и под именем новой суммы он занял бы место
+# настоящего. Для имён не вида «sha256:...» (ключ PPA, имя - его отпечаток)
+# содержимое проверяет сама роль до этой задачи.
+#
+# Копия пополняется, когда её нет, и заменяется, когда она испорчена: её сумма
+# сверяется на управляющем узле при каждом запуске (передача могла оборваться,
+# диск - переполниться), а пакет, который серверу пришлось скачать заново,
+# заменяет её всегда (package_seed_refresh). При исправной копии на сервере не
+# выполняется ничего.
+#
+# Один и тот же пакет стоит на нескольких серверах, а задачи идут на них
+# одновременно. throttle: 1 - серверы отдают пакет по очереди: первый пополняет
+# копию, остальные видят её и ничего не передают.
+#
+# Файл передаётся без повышения прав: пакеты и ключ PPA читает любой
+# пользователь, а передача с повышением прав читала бы файл в память целиком.
+#
+# Неудача не останавливает deploy: сервер уже получил пакет, а без копии всё
+# работает как прежде.
+#
+# Переменные те же, что у package-seed.yml, и package_seed_refresh (true -
+# пакет только что скачан заново).
+- name: "Сумма копии на управляющем узле: {{ package_seed_dest | basename }}"
+  ansible.builtin.stat:
+    path: "{{ package_seed_cached }}"
+    checksum_algorithm: sha256
+    get_checksum: true
+    get_mime: false
+    get_attributes: false
+  delegate_to: localhost
+  become: false
+  register: package_seed_copy
+  vars:
+    package_seed_cached: >-
+      {{ kalimera_package_cache_dir
+         | default(lookup('ansible.builtin.env', 'HOME') ~ '/.local/share/awg-iac/package-cache') }}/{{
+         package_seed_checksum | replace(':', '-') }}
+  failed_when: false
+  when:
+    - kalimera_package_cache_enabled | default(true) | bool
+    - package_seed_checksum is match('^sha256:[0-9a-f]{64}$')
+    - package_seed_cached is file
+
+- name: "Сумма пакета перед сохранением копии: {{ package_seed_dest | basename }}"
+  ansible.builtin.stat:
+    path: "{{ package_seed_dest }}"
+    checksum_algorithm: sha256
+    get_checksum: true
+    get_mime: false
+    get_attributes: false
+  register: package_seed_present
+  vars:
+    package_seed_cached: >-
+      {{ kalimera_package_cache_dir
+         | default(lookup('ansible.builtin.env', 'HOME') ~ '/.local/share/awg-iac/package-cache') }}/{{
+         package_seed_checksum | replace(':', '-') }}
+    package_seed_spoiled: >-
+      {{ (package_seed_copy.stat.exists | default(false))
+         and (package_seed_copy.stat.checksum | default('')) != package_seed_checksum.split(':')[1] }}
+  failed_when: false
+  when:
+    - kalimera_package_cache_enabled | default(true) | bool
+    - package_seed_checksum is match('^[a-z0-9]+:[0-9a-f]{32,128}$')
+    - >-
+      not (package_seed_cached is file) or (package_seed_refresh | default(false) | bool)
+      or (package_seed_spoiled | bool)
+
+- name: "Копия пакета на управляющем узле: {{ package_seed_dest | basename }}"
+  ansible.builtin.fetch:
+    src: "{{ package_seed_dest }}"
+    dest: "{{ package_seed_cached }}"
+    flat: true
+  become: false
+  throttle: 1
+  vars:
+    package_seed_cached: >-
+      {{ kalimera_package_cache_dir
+         | default(lookup('ansible.builtin.env', 'HOME') ~ '/.local/share/awg-iac/package-cache') }}/{{
+         package_seed_checksum | replace(':', '-') }}
+    package_seed_spoiled: >-
+      {{ (package_seed_copy.stat.exists | default(false))
+         and (package_seed_copy.stat.checksum | default('')) != package_seed_checksum.split(':')[1] }}
+  failed_when: false
+  when:
+    - kalimera_package_cache_enabled | default(true) | bool
+    - package_seed_checksum is match('^[a-z0-9]+:[0-9a-f]{32,128}$')
+    - >-
+      not (package_seed_cached is file) or (package_seed_refresh | default(false) | bool)
+      or (package_seed_spoiled | bool)
+    - package_seed_present.stat.exists | default(false)
+    - >-
+      package_seed_checksum is not match('^sha256:') or
+      (package_seed_present.stat.checksum | default('')) == package_seed_checksum.split(':')[1]
+
+# Пакет на сервере есть, а копии после передачи так и нет: передача не удалась.
+- name: "Копии пакета на управляющем узле нет: {{ package_seed_dest | basename }}"
+  ansible.builtin.debug:
+    msg: >-
+      Пакет {{ package_seed_dest | basename }} не сохранён на управляющем узле. Сервер
+      работает; новый сервер получит этот пакет только из интернета.
+  vars:
+    package_seed_cached: >-
+      {{ kalimera_package_cache_dir
+         | default(lookup('ansible.builtin.env', 'HOME') ~ '/.local/share/awg-iac/package-cache') }}/{{
+         package_seed_checksum | replace(':', '-') }}
+  when:
+    - kalimera_package_cache_enabled | default(true) | bool
+    - package_seed_checksum is match('^[a-z0-9]+:[0-9a-f]{32,128}$')
+    - not (package_seed_cached is file)
+    - package_seed_present.stat.exists | default(false)

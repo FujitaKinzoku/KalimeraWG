@@ -587,6 +587,8 @@ Telegram-токены не читаются и не выводятся. В до�
 | Уведомления в Telegram | `--enable-telegram` | ENTRY, EXIT, FRONT |
 | Резервный вход VLESS через FRONT | `--enable-front` | ENTRY |
 | Сайт в корне FRONT | `--enable-front-site` | ENTRY, FRONT |
+| Запасной CDN | `--enable-spare-cdn` | ENTRY, FRONT |
+| Канал через бакет | `--enable-bucket-channel` | ENTRY, FRONT |
 | Профиль mobile/AWG3+ | `--enable-mobile` | ENTRY |
 
 Третий EXIT, холодный резерв, запасной транспорт, уход с пути, который теряет

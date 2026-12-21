@@ -68,6 +68,8 @@ managed_files() {
 /etc/systemd/system/sing-box.service.d/90-kalimerawg-runtime-secrets.conf
 /etc/systemd/system/{{ front_backend_service_name | default('kalimera-front-backend.service') }}.d/90-kalimerawg-runtime-secrets.conf
 /etc/systemd/system/{{ front_xray_service_name | default('xray.service') }}.d/90-kalimerawg-runtime-secrets.conf
+/etc/systemd/system/{{ front_bucket_service_name | default('kalimera-bucket.service') }}.d/90-kalimerawg-runtime-secrets.conf
+/etc/systemd/system/{{ front_bucket_watch_unit | default('kalimera-bucket-watch') }}.service.d/90-kalimerawg-runtime-secrets.conf
 /etc/systemd/system/nginx.service.d/90-kalimerawg-runtime-secrets.conf
 /etc/systemd/system/certbot.service.d/90-kalimerawg-runtime-secrets.conf
 /etc/systemd/system/awg-telegram-monitor.service.d/90-kalimerawg-runtime-secrets.conf
@@ -127,6 +129,13 @@ managed_files() {
 /etc/letsencrypt/renewal-hooks/deploy/90-kalimerawg-front
 {{ front_site_command_path | default('/usr/local/libexec/kalimera-front-site') }}
 {{ front_site_config_path | default('/etc/kalimera-front-site/config.json') }}
+{% if front_bucket_enabled | default(false) | bool %}
+/etc/systemd/system/{{ front_bucket_service_name | default('kalimera-bucket.service') }}
+/etc/systemd/system/{{ front_bucket_watch_unit | default('kalimera-bucket-watch') }}.service
+/etc/systemd/system/{{ front_bucket_watch_unit | default('kalimera-bucket-watch') }}.timer
+{{ front_bucket_command_path | default('/usr/local/sbin/kalimera-bucket') }}
+{{ front_bucket_config_path | default('/usr/local/etc/xray/bucket.json') }}
+{% endif %}
 {% endif %}
 {% if awg_node_role == 'exit' and (exit_warp_enabled | default(false) | bool) %}
 {{ exit_warp_script_path | default('/usr/local/sbin/kalimera-exit-warp') }}

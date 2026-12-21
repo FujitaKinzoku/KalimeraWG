@@ -16,6 +16,25 @@ amneziawg_component_rollback_dir: >-
 # ни от очистки кэша apt (apt-get clean). Не путать с каталогом отката, который
 # очищается при каждом обновлении.
 amneziawg_package_store_dir: /var/lib/awg-iac/amneziawg-packages
+# Пакеты установленной версии сохраняются при каждом применении и отдаются
+# управляющему узлу; новый сервер берёт их оттуда, если PPA уже не отдаёт версию
+# каскада (tasks/package-store.yml, tasks/package-restore.yml).
+amneziawg_apt_archive_dir: /var/cache/apt/archives
+amneziawg_controller_store: >-
+  {{ kalimera_package_cache_dir
+     | default(lookup('ansible.builtin.env', 'HOME') ~ '/.local/share/awg-iac/package-cache') }}/amneziawg
+amneziawg_deb_architecture: "{{ {'x86_64': 'amd64', 'aarch64': 'arm64'}.get(ansible_architecture, 'amd64') }}"
+amneziawg_local_install_argv: [/usr/bin/apt-get, install, --yes, --allow-downgrades]
+# Короткое ожидание и без повторов: недоступный PPA не задерживает каждый запуск.
+amneziawg_download_argv:
+  - /usr/bin/apt-get
+  - download
+  - -o
+  - Acquire::http::Timeout=15
+  - -o
+  - Acquire::https::Timeout=15
+  - -o
+  - Acquire::Retries=0
 amneziawg_package_names:
   - amneziawg
   - amneziawg-dkms

@@ -41,8 +41,10 @@ SSH-ключ `kalimera`. Поэтому шлюз команд установле
   и sudo спрашивает пароль администратора. Через него идут команды, которые
   раскрывают секреты каскада или передают рабочую учётную запись серверу,
   названному в сеансе: `controller-backup key`, `kalimera-deploy --resume
-  --replace-exit`, `--replace-front`, `--enable-standby-exit`,
-  `--enable-third-exit`.
+  --replace-exit`, `--replace-front`, `--restore-front`, `--enable-standby-exit`,
+  `--enable-third-exit`, а также сохранение и удаление ключа API провайдера DNS
+  (`kalimera-deploy --dns-api set`, `--dns-api remove`): ключ решает, кто меняет
+  записи зоны владельца.
 
 Команды вводятся одинаково: нужный шлюз выбирает оболочка администратора.
 Меню `kalimera` работает от имени администратора, без прав root, и каждое

@@ -915,6 +915,24 @@
     - front_replacement_state | default('active') != 'prepared'
     - front_previous_public_ipv4 | default('') | length > 0
 
+# Восстановление FRONT на новом сервере (kalimera-deploy --resume --restore-front)
+# могло начаться на одном сервере и повториться на другом: тогда прежних адресов
+# несколько, и правило каждого убирается.
+- name: "Удаление доступа прежних адресов FRONT после восстановления"
+  community.general.ufw:
+    rule: allow
+    port: "{{ reality_fallback_port | default(443) | int | string }}"
+    proto: tcp
+    interface: "{{ entry_wan_interface }}"
+    direction: in
+    from_ip: "{{ item }}"
+    delete: true
+  loop: "{{ front_retired_public_ipv4s | default([]) }}"
+  when:
+    - awg_node_role == 'entry'
+    - front_replacement_state | default('active') != 'prepared'
+    - item != front_public_ipv4 | default('')
+
 - name: "Удаление правила REALITY для FRONT при отсутствии FRONT"
   community.general.ufw:
     rule: allow

@@ -26,3 +26,10 @@ d2c36511fc4feef0fe56bba2c312bdf21e57a64e:tests/test_fallback_transport.py:privat
 # tests/test_proxy_traffic_stats.py ("0123456789abcdef" * 4). Следующим коммитом
 # значение собирается из частей, но исходная строка остаётся в истории.
 1a6c3e949fd62dd921af37a5dec968c1133cc6e0:tests/test_proxy_traffic_stats.py:generic-api-key:43
+
+# Исторический fingerprint учебного секретного ключа из документации AWS (Amazon S3
+# Developer Guide, примеры подписи Signature V4) в tests/test_bucket_channel.py: по
+# этим примерам сверяется подпись запросов к хранилищу, настоящего ключа там не
+# было. Следующим коммитом значение собирается из коротких частей, но исходная
+# строка остаётся в истории.
+1183abe1728c075aa51e741fd6ad635b1765f814:tests/test_bucket_channel.py:generic-api-key:75

@@ -22,8 +22,15 @@
       - ('cdn' not in front_access_modes) or front_cdn_state == 'ready'
       - ('cdn' not in front_access_modes) or front_cdn_domain | length > 0
       - ('direct' not in front_access_modes) or front_direct_domain == front_origin_domain
-      - front_replacement_state in ['active', 'prepared']
+      - front_spare_cdn_domains is sequence
+      - front_spare_cdn_domains is not string
+      - front_spare_cdn_domains | length <= 2
+      - (front_spare_cdn_domains | length == 0) or ('cdn' in front_access_modes)
+      - (front_spare_cdn_domains | select('match', '^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?([.][A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+$') | list | length) == (front_spare_cdn_domains | length)
+      - front_spare_cdn_domains | intersect([front_cdn_domain, front_origin_domain]) | length == 0
+      - front_replacement_state in ['active', 'prepared', 'restored']
       - front_replacement_state != 'prepared' or front_previous_public_ipv4 | length > 0
+      - (front_restore_state_dir | default('') | length == 0) or (front_restore_state_dir is match('^/'))
       - front_xhttp_disguise_session_cookie is match('^[A-Za-z][A-Za-z0-9_.-]{0,39}$')
       - front_xhttp_disguise_padding_key is match('^[A-Za-z_][A-Za-z0-9_.-]{0,39}$')
       - front_xhttp_disguise_session_table in ['hex', 'HEX', 'base36', 'BASE36', 'Base62']
@@ -34,6 +41,38 @@
       e-mail для Certbot, закреплённый пакет Xray-core и ровно один хост в
       группе entry.
   when: front_relay_enabled | default(false) | bool
+
+- name: "Проверка: настройки канала через бакет"
+  ansible.builtin.assert:
+    quiet: true
+    that:
+      - front_vless_encryption_enabled | default(false) | bool
+      - front_bucket_endpoint is match('^https://[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?(:[0-9]{1,5})?$')
+      - front_bucket_region is match('^[A-Za-z0-9][A-Za-z0-9-]{0,62}$')
+      - front_bucket_name is match('^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$')
+      - front_bucket_folder is match('^[A-Za-z0-9][A-Za-z0-9._-]{0,62}(/[A-Za-z0-9][A-Za-z0-9._-]{0,62}){0,3}$')
+      - front_bucket_key_id | length > 0
+      - front_bucket_secret | length > 0
+      - front_bucket_wake in ['manual', 'knock']
+      - front_bucket_knock_seconds | int >= 20
+      - front_bucket_knock_seconds | int <= 240
+      - front_bucket_idle_minutes | int >= 5
+      - front_bucket_idle_minutes | int <= 1440
+      - front_bucket_segment_bytes | int >= 65536
+      - front_bucket_segment_bytes | int <= 4194304
+      - front_bucket_concurrency | int >= 1
+      - front_bucket_concurrency | int <= 16
+      - front_bucket_listen_port | int != front_bucket_metrics_port | int
+      - front_bucket_config_path is match('^/')
+      - front_bucket_state_dir is match('^/var/lib/kalimera-[a-z0-9-]+$')
+      - front_bucket_service_name is match('^kalimera-[a-z0-9-]+[.]service$')
+      - front_bucket_watch_unit is match('^kalimera-[a-z0-9-]+$')
+    fail_msg: >-
+      Канал через бакет включён, но его настройки неполны или неверны. Их
+      записывает установщик: kalimera-deploy --resume --enable-bucket-channel.
+      Каналу нужен VLESS Encryption (front_vless_encryption_enabled) и адрес
+      хранилища вида https://имя-сервера.
+  when: front_bucket_active | bool
 
 # Аплинк packet-up обязан уходить GET-запросом БЕЗ тела (Yandex Cloud CDN
 # отвечает 413 на любой GET с телом), а нагрузка в заголовках - укладываться
@@ -326,6 +365,34 @@
     mode: "0755"
   when: front_relay_enabled | default(false) | bool
 
+# Восстановление FRONT на новом сервере (kalimera-deploy --resume
+# --restore-front): каталог Let's Encrypt прежнего сервера берётся из копии на
+# ENTRY. Сертификат и учётная запись Certbot те же, поэтому новый сервер не
+# зависит от выпуска сертификата в момент аварии и продлевает его как прежний.
+# Если сертификат на сервере уже есть, копия не разворачивается.
+- name: "Восстановление: каталог Let's Encrypt существует"
+  ansible.builtin.file:
+    path: "{{ front_letsencrypt_dir }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+  when:
+    - front_relay_enabled | default(false) | bool
+    - front_restore_state_dir | default('') | length > 0
+    - (front_restore_state_dir ~ '/letsencrypt.tar') is file
+
+- name: "Восстановление: каталог Let's Encrypt из копии на ENTRY"
+  ansible.builtin.unarchive:
+    src: "{{ front_restore_state_dir }}/letsencrypt.tar"
+    dest: "{{ front_letsencrypt_dir }}"
+    creates: "{{ front_origin_cert_path }}"
+  no_log: true
+  when:
+    - front_relay_enabled | default(false) | bool
+    - front_restore_state_dir | default('') | length > 0
+    - (front_restore_state_dir ~ '/letsencrypt.tar') is file
+
 - name: "Проверка: TLS-сертификат origin-домена уже получен"
   ansible.builtin.stat:
     path: "{{ front_origin_cert_path }}"
@@ -428,6 +495,13 @@
     mode: "0755"
   when: front_relay_enabled | default(false) | bool
 
+- name: "Копия на управляющем узле: релиз Xray-core для нового сервера"
+  ansible.builtin.include_tasks: "{{ role_path }}/../common/tasks/package-seed.yml"
+  vars:
+    package_seed_dest: "{{ front_xray_package_cache }}"
+    package_seed_checksum: "{{ front_xray_packages[ansible_architecture].checksum }}"
+  when: front_relay_enabled | default(false) | bool
+
 - name: "Скачивание: закреплённый релиз Xray-core"
   ansible.builtin.get_url:
     url: "{{ front_xray_packages[ansible_architecture].url }}"
@@ -441,6 +515,14 @@
   retries: 3
   delay: 10
   until: front_xray_package_download is succeeded
+  when: front_relay_enabled | default(false) | bool
+
+- name: "Копия на управляющем узле: сохранение релиза Xray-core"
+  ansible.builtin.include_tasks: "{{ role_path }}/../common/tasks/package-keep.yml"
+  vars:
+    package_seed_dest: "{{ front_xray_package_cache }}"
+    package_seed_checksum: "{{ front_xray_packages[ansible_architecture].checksum }}"
+    package_seed_refresh: "{{ front_xray_package_download is changed }}"
   when: front_relay_enabled | default(false) | bool
 
 - name: "Создание: временный каталог распаковки Xray-core"
@@ -494,6 +576,49 @@
     group: "{{ front_xray_group }}"
     mode: "0750"
   when: front_relay_enabled | default(false) | bool
+
+# Восстановление FRONT на новом сервере: состояние прежнего сервера из копии на
+# ENTRY. Реестр пользователей, ключи ссылок подписки, правки списка «напрямую»,
+# резервные каскады, наборы профилей и отметки о выпуске, затем пара VLESS
+# Encryption. Файлы копируются как есть, без шаблонизации. force: false: файл,
+# который на сервере уже есть, копией не заменяется, поэтому повторный запуск и
+# обычный deploy после восстановления ничего не возвращают назад.
+- name: "Восстановление: состояние VLESS из копии на ENTRY"
+  ansible.builtin.copy:
+    src: "{{ front_restore_state_dir }}/state/{{ item.name }}"
+    dest: "{{ item.path }}"
+    owner: root
+    group: root
+    mode: "0600"
+    force: false
+  loop: "{{ front_state_files }}"
+  loop_control:
+    label: "{{ item.name }}"
+  no_log: true
+  when:
+    - front_relay_enabled | default(false) | bool
+    - front_restore_state_dir | default('') | length > 0
+    - (front_restore_state_dir ~ '/state/' ~ item.name) is file
+
+- name: "Восстановление: пара VLESS Encryption из копии на ENTRY"
+  ansible.builtin.copy:
+    src: "{{ front_restore_state_dir }}/pair/{{ item.key }}"
+    dest: "{{ item.path }}"
+    owner: root
+    group: root
+    mode: "0600"
+    force: false
+  loop:
+    - {key: decryption, path: "{{ front_vless_decryption_path }}"}
+    - {key: encryption, path: "{{ front_vless_encryption_path }}"}
+  loop_control:
+    label: "{{ item.key }}"
+  no_log: true
+  when:
+    - front_relay_enabled | default(false) | bool
+    - front_vless_encryption_enabled | default(false) | bool
+    - front_restore_state_dir | default('') | length > 0
+    - (front_restore_state_dir ~ '/pair/' ~ item.key) is file
 
 # При замене FRONT установщик сохраняет в Vault пару прежнего сервера. Строка
 # encryption из неё записана в каждом выданном профиле, поэтому новый сервер
@@ -630,6 +755,29 @@
     mode: "0640"
   when: front_relay_enabled | default(false) | bool
 
+# Канал через бакет отключают (--disable-bucket-channel): пока настройки с ключом
+# ещё на месте, kalimera-bucket останавливает службу и очищает папку бакета.
+# Сбой очистки отключение не останавливает: папку можно очистить в консоли
+# хранилища.
+- name: "Проверка: управление каналом через бакет установлено"
+  ansible.builtin.stat:
+    path: "{{ front_bucket_command_path }}"
+  register: front_bucket_command_stat
+
+- name: "Отключение: остановка канала через бакет и очистка папки"
+  ansible.builtin.command:
+    argv:
+      - "{{ front_bucket_command_path }}"
+      - --settings
+      - "{{ front_vless_client_settings_path }}"
+      - "off"
+  register: front_bucket_shutdown
+  changed_when: front_bucket_shutdown.rc == 0
+  failed_when: false
+  when:
+    - not (front_bucket_active | bool)
+    - front_bucket_command_stat.stat.exists
+
 - name: "Установка: параметры защищённого экспорта VLESS JSON"
   ansible.builtin.template:
     src: vless-client-settings.json.j2
@@ -680,6 +828,18 @@
   notify: Перезапустить Xray-core FRONT
   no_log: true
   when: front_relay_enabled | default(false) | bool
+
+# Конфигурация службы канала через бакет собрана заново (новые пользователи,
+# другие параметры): служба перечитает её, только если запущена. В холодном
+# резерве она остаётся остановленной.
+- name: "Отметка: конфигурация канала через бакет изменилась"
+  ansible.builtin.command:
+    argv: [/bin/true]
+  changed_when: true
+  notify: Перезапустить Xray канала через бакет
+  when:
+    - front_bucket_active | bool
+    - "'bucket-changed' in (front_vless_user_sync.stdout_lines | default([]))"
 
 # Список «напрямую с телефона» (client-direct на ENTRY, docs/front-relay.md):
 # vless-user вставляет его домены в профили правилом «direct». Каждый deploy
@@ -990,6 +1150,125 @@
     enabled: true
     state: started
   when: front_relay_enabled | default(false) | bool
+
+# Аварийный канал через бакет. Служба Xray канала здесь только устанавливается:
+# запускает и останавливает её kalimera-bucket, и deploy состояние канала не
+# меняет - холодный резерв остаётся холодным, включённый канал - включённым.
+- name: "Установка: управление каналом через бакет"
+  ansible.builtin.copy:
+    src: kalimera-bucket.py
+    dest: "{{ front_bucket_command_path }}"
+    owner: root
+    group: root
+    mode: "0750"
+  when: front_bucket_active | bool
+
+- name: "Создание: каталог состояния канала через бакет"
+  ansible.builtin.file:
+    path: "{{ front_bucket_state_dir }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0700"
+  when: front_bucket_active | bool
+
+- name: "Установка: модули systemd канала через бакет"
+  ansible.builtin.template:
+    src: "{{ item.src }}"
+    dest: "/etc/systemd/system/{{ item.dest }}"
+    owner: root
+    group: root
+    mode: "0644"
+  loop:
+    - {src: kalimera-bucket.service.j2, dest: "{{ front_bucket_service_name }}"}
+    - {src: kalimera-bucket-watch.service.j2, dest: "{{ front_bucket_watch_unit }}.service"}
+    - {src: kalimera-bucket-watch.timer.j2, dest: "{{ front_bucket_watch_unit }}.timer"}
+  loop_control:
+    label: "{{ item.dest }}"
+  register: front_bucket_units
+  notify: Перезапустить Xray канала через бакет
+  when: front_bucket_active | bool
+
+- name: "Перечитывание: модули systemd канала через бакет"
+  ansible.builtin.systemd_service:
+    daemon_reload: true
+  when:
+    - front_bucket_active | bool
+    - front_bucket_units is changed
+
+# Перезапуск службы канала - обработчик, и срабатывает он в конце роли. Если
+# прошлый deploy записал новую конфигурацию или новый бинарник Xray и остановился
+# до этого места, повторный запуск изменений уже не видит, и работающая служба
+# осталась бы на прежних. Поэтому, как у основного Xray, время записи
+# конфигурации и бинарника сравнивается со временем запуска службы.
+# Остановленную службу (холодный резерв) проверка не трогает.
+- name: "Проверка: служба канала через бакет запущена с нынешней конфигурацией"
+  ansible.builtin.shell:
+    cmd: |
+      set -Eeuo pipefail
+      {{ front_systemctl_path | quote }} is-active --quiet {{ front_bucket_service_name | quote }} || exit 0
+      started="$({{ front_systemctl_path | quote }} show --timestamp=unix --property=ActiveEnterTimestamp --value {{ front_bucket_service_name | quote }})"
+      started="${started#@}"
+      [[ "$started" =~ ^[0-9]+$ && "$started" -gt 0 ]] || exit 0
+      for file in {{ front_bucket_config_path | quote }} {{ front_xray_binary_path | quote }}; do
+          [[ "$(stat -c %Y "$file")" -le "$started" ]] || { echo stale; break; }
+      done
+  args:
+    executable: /bin/bash
+  register: front_bucket_config_age
+  changed_when: "'stale' in front_bucket_config_age.stdout"
+  notify: Перезапустить Xray канала через бакет
+  when: front_bucket_active | bool
+
+- name: "Проверка конфигурации Xray канала через бакет"
+  ansible.builtin.command:
+    argv: ["{{ front_xray_binary_path }}", run, -test, -c, "{{ front_bucket_config_path }}"]
+  changed_when: false
+  when: front_bucket_active | bool
+
+# Службы приводятся в соответствие с состоянием канала и режимом «стук»: таймер
+# включается или выключается, служба Xray запущена только у включённого канала.
+- name: "Применение: состояние канала через бакет"
+  ansible.builtin.command:
+    argv:
+      - "{{ front_bucket_command_path }}"
+      - --settings
+      - "{{ front_vless_client_settings_path }}"
+      - apply
+  changed_when: false
+  when: front_bucket_active | bool
+
+- name: "Отключение: службы канала через бакет"
+  ansible.builtin.systemd_service:
+    name: "{{ item }}"
+    enabled: false
+    state: stopped
+  loop:
+    - "{{ front_bucket_watch_unit }}.timer"
+    - "{{ front_bucket_service_name }}"
+  failed_when: false
+  when:
+    - not (front_bucket_active | bool)
+    - front_bucket_command_stat.stat.exists
+
+- name: "Удаление: канал через бакет при отключении"
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: absent
+  loop:
+    - "/etc/systemd/system/{{ front_bucket_service_name }}"
+    - "/etc/systemd/system/{{ front_bucket_watch_unit }}.service"
+    - "/etc/systemd/system/{{ front_bucket_watch_unit }}.timer"
+    - "{{ front_bucket_command_path }}"
+    - "{{ front_bucket_config_path }}"
+    - "{{ front_bucket_state_dir }}"
+  notify: Перезагрузить модули systemd для Xray-core FRONT
+  when:
+    - not (front_bucket_active | bool)
+    - item is match('^/etc/systemd/system/kalimera-[a-z0-9-]+[.](service|timer)$')
+      or item is match('^/usr/local/sbin/kalimera-[a-z0-9-]+$')
+      or item is match('^/var/lib/kalimera-[a-z0-9-]+$')
+      or item is match('^/usr/local/etc/xray/[A-Za-z0-9._-]+[.]json$')
 
 # Сайт в корне FRONT собирается до того, как Nginx получит конфигурацию со
 # ссылкой на его каталог: сервер ни на миг не указывает на пустое место.

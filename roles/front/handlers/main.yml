@@ -10,6 +10,16 @@
     state: restarted
   listen: Перезапустить Xray-core FRONT
 
+# try-restart: служба канала через бакет перезапускается, только если запущена.
+- name: Перезапустить Xray канала через бакет
+  ansible.builtin.command:
+    argv:
+      - "{{ front_systemctl_path }}"
+      - try-restart
+      - "{{ front_bucket_service_name }}"
+  changed_when: true
+  listen: Перезапустить Xray канала через бакет
+
 - name: Перезагрузить Nginx FRONT
   ansible.builtin.systemd_service:
     name: nginx.service

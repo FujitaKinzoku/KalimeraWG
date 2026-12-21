@@ -176,7 +176,7 @@ classify() {
             plan_action=sing_box ;;
         'отдельная служба backend FRONT активна'|'backend FRONT прослушивает служебный порт')
             plan_action=front_backend ;;
-        'служба Xray-core FRONT-релея'|'аплинк packet-up без тела доходит до Xray нового FRONT (напрямую, до commit замены)')
+        'служба Xray-core FRONT-релея'|'аплинк packet-up без тела доходит до Xray нового FRONT (напрямую, до commit замены)'|'аплинк packet-up без тела доходит до Xray восстановленного FRONT (напрямую)')
             plan_action=xray ;;
         'аплинк packet-up через CDN доходит до Xray (GET без тела)')
             # Проверка идёт через сторонний CDN. Её сбой при работающей службе
@@ -184,6 +184,12 @@ classify() {
             # исправит, а сессии оборвёт у всех, включая тех, кто идёт напрямую
             # или через другие узлы CDN.
             plan_reason='external:ресурс CDN: запрос через него не доходит до Xray; сама служба Xray проверяется отдельно' ;;
+        'аплинк packet-up через запасной CDN доходит до Xray (GET без тела)')
+            plan_reason='external:ресурс запасного CDN: запрос через него не доходит до Xray; основной путь проверяется отдельно' ;;
+        'канал через бакет: служба Xray соответствует состоянию канала')
+            # Служба запущена в холодном резерве либо стоит у включённого канала:
+            # kalimera-bucket приводит её к состоянию канала, к хранилищу не обращаясь.
+            plan_action=bucket_apply ;;
         'служба Nginx FRONT-релея'|'прямой TLS endpoint FRONT доступен'|'Nginx отдаёт главную страницу сайта FRONT')
             plan_action=nginx ;;
         'сайт FRONT собран и не изменён')
@@ -299,7 +305,7 @@ readonly -a action_order=(
     awg_client awg_legacy awg_mobile transit transit_standby transit_third local_peers ru_zone sing_box routing
     mobile_firewall_apply mobile_firewall_remove client_port_sync unbound unbound_infra ru_dns_sync
     domain_sync dnsmasq
-    front_backend xray vless_sync front_site nginx certbot
+    front_backend xray vless_sync front_site nginx certbot bucket_apply
     timer_audit timer_telegram timer_self timer_proxy_watch timer_exit_path
     timer_transport_guard transport_guard_run timer_exit_warp timer_reverse_probe timer_soax_auto proxy_refusals unit_maintenance
 )
@@ -338,6 +344,7 @@ action_title() {
         vless_sync) echo 'синхронизация пользователей VLESS с Xray' ;;
         nginx) echo 'перезапуск Nginx' ;;
         front_site) echo 'пересборка сайта FRONT' ;;
+        bucket_apply) echo 'приведение службы канала через бакет к его состоянию' ;;
         certbot) echo 'продление TLS-сертификата' ;;
         timer_audit|timer_telegram|timer_self|timer_proxy_watch|timer_exit_path|timer_transport_guard|timer_exit_warp|timer_reverse_probe|timer_soax_auto) echo 'включение таймера' ;;
         transport_guard_run) echo 'запуск сторожа транспорта' ;;
@@ -501,6 +508,10 @@ run_action() {
                 --state {{ front_site_state_dir | default('/var/lib/kalimera-front-site') | quote }} >/dev/null
             ;;
         vless_sync) {{ front_vless_user_command_path | default('/usr/local/sbin/vless-user') | quote }} sync >/dev/null ;;
+        bucket_apply)
+            {{ front_bucket_command_path | default('/usr/local/sbin/kalimera-bucket') | quote }} \
+                --settings {{ front_vless_client_settings_path | default('/usr/local/etc/xray/client-settings.json') | quote }} apply >/dev/null
+            ;;
         certbot) systemctl start certbot.service ;;
 {% endif %}
         *)

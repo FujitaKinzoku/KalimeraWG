@@ -57,6 +57,17 @@ readonly meminfo_file={{ (awg_memory_meminfo_path | default('/proc/meminfo')) | 
 readonly controller_backup={{ 'true' if ((runtime_secrets_enabled | default(false) | bool) and ((runtime_secrets_controller_vault_password_path | default('')) | length > 0)) else 'false' }}
 readonly controller_backup_status={{ ((awg_controller_backup_dir | default('/var/lib/kalimera/controller-backup')) ~ '/status') | quote }}
 readonly controller_backup_stale_days={{ (awg_controller_backup_stale_days | default(3)) | int }}
+# Копия состояния FRONT (пользователи, ссылки подписки, сертификат) на управляющем ENTRY.
+readonly front_copy={{ 'true' if ((runtime_secrets_enabled | default(false) | bool) and ((runtime_secrets_controller_vault_password_path | default('')) | length > 0) and (front_relay_enabled | default(false) | bool)) else 'false' }}
+readonly front_copy_status={{ ((awg_controller_backup_dir | default('/var/lib/kalimera/controller-backup')) ~ '/front-state') | quote }}
+# Итог проверки ключа API провайдера DNS; файла нет, пока ключ не сохранён.
+readonly dns_api_status={{ ((awg_controller_backup_dir | default('/var/lib/kalimera/controller-backup')) ~ '/dns-api') | quote }}
+readonly dns_api_expiry_warning_days=14
+# Копия пакетов для нового сервера на управляющем ENTRY и список версий AmneziaWG,
+# установленных на этом сервере.
+readonly package_copy_dir={{ (kalimera_package_cache_dir | default('/root/.local/share/awg-iac/package-cache')) | quote }}
+readonly awg_package_lock={{ (amneziawg_package_lock_path | default('/var/lib/awg-iac/amneziawg-package-lock.txt')) | quote }}
+readonly package_copy={{ 'true' if (kalimera_package_cache_enabled | default(true) | bool) else 'false' }}
 # Отметки ревизии конфигурации (playbooks/site.yml) и отметка идущего deploy.
 readonly revision_file={{ (kalimera_revision_path | default('/etc/kalimera/revision.json')) | quote }}
 readonly revision_attempt_file={{ (kalimera_revision_attempt_path | default('/etc/kalimera/revision-attempt.json')) | quote }}
@@ -360,6 +371,109 @@ check_controller_backup() {
             'на ENTRY: controller-backup; причина: sudo systemctl --no-pager status kalimera-controller-backup.service'
     else
         add OK 'резервная копия состояния контроллера сохранена' "$when: ${stored//,/, }"
+    fi
+}
+
+# Копия состояния FRONT на этом ENTRY: пользователи, ссылки подписки, пара VLESS
+# Encryption и сертификат. Из неё погибший FRONT ставится на новом сервере с
+# прежними профилями (kalimera-deploy --resume --restore-front); без неё - только
+# с новыми пользователями. Строку пишет установщик, когда сверяет копию с FRONT:
+# после каждого применения и вместе с ежедневной копией контроллера. Поля
+# разделены табуляцией: время сверки, сколько пользователей и ссылок подписки.
+check_front_copy() {
+    local line epoch when users links rest age_days
+    [[ "$front_copy" == true ]] || return 0
+    line="$(head -n 1 "$front_copy_status" 2>/dev/null || true)"
+    epoch="${line%%$'\t'*}"
+    if [[ ! "$epoch" =~ ^[0-9]+$ ]]; then
+        add WARN 'копии состояния FRONT на ENTRY нет' '' \
+            'на ENTRY: controller-backup; без копии погибший FRONT ставится только с новыми пользователями'
+        return 0
+    fi
+    rest="${line#*$'\t'}"
+    when="${rest%%$'\t'*}"
+    rest="${rest#*$'\t'}"
+    users="${rest%%$'\t'*}"
+    rest="${rest#*$'\t'}"
+    links="${rest%%$'\t'*}"
+    age_days=$(( ($(date +%s) - epoch) / 86400 ))
+    if (( age_days >= controller_backup_stale_days )); then
+        add WARN 'копия состояния FRONT на ENTRY устарела' "$when" \
+            'на ENTRY: controller-backup; причина: sudo systemctl --no-pager status kalimera-controller-backup.service'
+    else
+        add OK 'копия состояния FRONT на ENTRY сверена' "$when: пользователей $users, ссылок подписки $links"
+    fi
+}
+
+# Ключ API провайдера DNS на этом ENTRY: с ним установщик сам меняет A-записи,
+# когда новый сервер занимает место прежнего (kalimera-deploy --dns-api). Строку
+# пишет установщик: при сохранении ключа, после каждого применения и раз в сутки.
+# Поля разделены табуляцией: время проверки, итог (ok, partial, fail), сколько
+# имён каскада указывают на свои серверы, сколько их всего, срок действия ключа
+# и пояснение; пустое поле записано как «-». Пока ключ не сохранён, файла нет и
+# строки в отчёте нет: записи меняет владелец.
+check_dns_api() {
+    local line epoch when state matched total expires note age_days expires_epoch days_left
+    [[ "$controller_backup" == true ]] || return 0
+    line="$(head -n 1 "$dns_api_status" 2>/dev/null || true)"
+    [[ -n "$line" ]] || return 0
+    IFS=$'\t' read -r epoch when state matched total expires note <<<"$line"
+    [[ "$epoch" =~ ^[0-9]+$ && "$matched" =~ ^[0-9]+$ && "$total" =~ ^[0-9]+$ ]] || return 0
+    [[ "${note:-}" == - ]] && note=''
+    if [[ "$state" == fail ]]; then
+        add WARN 'ключ API провайдера DNS не прошёл проверку' "$when: ${note:-причина не названа}" \
+            'на ENTRY: kalimera-deploy --dns-api check; заменить ключ: kalimera-deploy --dns-api set'
+        return 0
+    fi
+    age_days=$(( ($(date +%s) - epoch) / 86400 ))
+    if (( age_days >= controller_backup_stale_days )); then
+        add WARN 'проверка ключа API провайдера DNS устарела' "$when" \
+            'на ENTRY: kalimera-deploy --dns-api check'
+        return 0
+    fi
+    if [[ "$expires" != - ]] && expires_epoch="$(date -d "$expires" +%s 2>/dev/null)"; then
+        days_left=$(( (expires_epoch - $(date +%s)) / 86400 ))
+        if (( days_left < dns_api_expiry_warning_days )); then
+            add WARN 'ключ API провайдера DNS истекает' "${expires%%T*}" \
+                'выпустите новый ключ у провайдера и сохраните его: kalimera-deploy --dns-api set'
+            return 0
+        fi
+    fi
+    if [[ "$state" == partial ]]; then
+        add WARN 'ключ API провайдера DNS не видит часть имён каскада' "$note" \
+            'эти записи при замене сервера меняются вручную; обновить ключ: kalimera-deploy --dns-api set'
+    elif (( matched < total )); then
+        add WARN 'имя каскада указывает не на свой сервер' "$when: сходится $matched из $total" \
+            'на ENTRY: kalimera-deploy --dns-api check'
+    else
+        add OK 'ключ API провайдера DNS действует' "$when: имён каскада $total"
+    fi
+}
+
+# Пакеты AmneziaWG версии каскада в копии на этом ENTRY. PPA хранит только
+# последнюю версию: когда выйдет следующая, новый EXIT получит версию каскада
+# только отсюда. Версии берутся из списка пакетов, установленных на этом сервере;
+# новый EXIT получает их же. Копия наполняется при обычном kalimera-deploy
+# --resume. Имя и версия из списка используются только как шаблон имени файла.
+check_package_copy() {
+    local line name version missing=() found=0
+    [[ "$controller_backup" == true && "$package_copy" == true ]] || return 0
+    [[ -r "$awg_package_lock" ]] || return 0
+    while IFS= read -r line; do
+        [[ "$line" =~ ^[a-z0-9][a-z0-9.+-]*=[A-Za-z0-9.+~:-]+$ ]] || continue
+        name="${line%%=*}"
+        version="${line#*=}"
+        if compgen -G "$package_copy_dir/amneziawg/${name}_${version//:/%3a}_*.deb" >/dev/null; then
+            found=$(( found + 1 ))
+        else
+            missing+=("$name")
+        fi
+    done <"$awg_package_lock"
+    if (( ${#missing[@]} )); then
+        add WARN 'пакетов AmneziaWG версии каскада нет в копии для нового сервера' "${missing[*]}" \
+            'на ENTRY: kalimera-deploy --resume; если их нет и после него, PPA уже отдаёт другую версию: kalimera-deploy --resume --update-amneziawg'
+    elif (( found )); then
+        add OK 'пакеты AmneziaWG версии каскада сохранены для нового сервера' "пакетов $found"
     fi
 }
 
@@ -718,6 +832,9 @@ main() {
     case "$segment" in
         ENTRY)
             check_controller_backup
+            check_front_copy
+            check_dns_api
+            check_package_copy
             check_ru_proxy
             check_proxy_refusals
             check_soax_balance
