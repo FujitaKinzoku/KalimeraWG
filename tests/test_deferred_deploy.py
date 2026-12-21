@@ -412,6 +412,8 @@ class PlaybookTests(unittest.TestCase):
         "exit_path_name",
         "awg3_transit_enabled", "awg3_transit_listen_port", "awg3_peer_endpoint_port", "front_origin_domain",
         "front_cdn_domain", "front_access_modes", "front_cdn_state", "front_site_enabled",
+        # Запасной CDN: домены пишет установщик в group_vars FRONT.
+        "front_spare_cdn_domains",
         # Выключатель запасного пути управления EXIT: ENTRY читает его у самого EXIT.
         "security_tunnel_management_enabled",
     }

@@ -1648,6 +1648,7 @@ FEATURES = (
      "proxy", False),
     ("telegram", "Уведомления и сводка в Telegram", "telegram", "", True),
     ("front-site", "Сайт в корне домена FRONT вместо ответа 404", "front_site", "front", False),
+    ("spare-cdn", "Запасной CDN: ещё один ресурс CDN с тем же источником", "spare_cdn", "front", False),
 )
 DEPLOY_CONFIRM = "Запустится deploy на все серверы каскада: несколько минут. Продолжить?"
 

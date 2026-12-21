@@ -1014,6 +1014,7 @@ kalimera-deploy --resume --disable-fallback-transport --disable-standby-exit
 | 11 | `--enable-telegram`, `--disable-telegram` | при включении - токен бота и chat ID |
 | 12 | `--enable-ru-proxy`, `--enable-soax-auto`, `--disable-soax-auto`, `--enable-proxy-refusal-fallback`, `--disable-proxy-refusal-fallback`, `--disable-ru-proxy` | при включении прокси - адрес, порт, учётные данные SOCKS5 и область; при включении автонастройки SOAX - ключ API (или ключ администратора и отдельный пакет), пакет, регион, города, операторы и тип сети, а при включённых сообщениях Telegram - сообщать ли о балансе SOAX |
 | 13 | `--enable-front-site`, `--disable-front-site` | при включении - язык и название сайта |
+| 14 | `--enable-spare-cdn`, `--disable-spare-cdn` | при включении - домен запасного CDN и входит ли он в профиль AUTO |
 
 Резервный EXIT идёт раньше функций, которым он нужен, поэтому его можно
 подключить и включить для него запасной транспорт, уход с теряющего пути,

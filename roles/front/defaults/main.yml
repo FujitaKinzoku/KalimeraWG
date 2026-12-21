@@ -18,6 +18,17 @@ front_replacement_state: active
 front_previous_public_ipv4: ""
 front_direct_domain: "{{ front_origin_domain }}"
 front_cdn_domain: ""
+# Запасной CDN (kalimera-deploy --resume --enable-spare-cdn, docs/front-relay.md):
+# ещё один ресурс CDN, у другого провайдера или на другом домене, с тем же
+# источником - origin-доменом этого FRONT. На FRONT для него ничего не меняется:
+# nginx принимает запрос по origin-домену, каким бы CDN он ни пришёл. Домен
+# попадает в профили: -SPARE (этот каскад через запасной CDN) и, если
+# front_spare_cdn_auto включён, в -AUTO между основным CDN и резервными каскадами.
+# С front_spare_cdn_auto: false запасной CDN остаётся в холодном резерве: в -AUTO
+# не входит, телефоны его не опрашивают, а awg-health не шлёт через него проб;
+# им пользуются, только выбрав профиль -SPARE в приложении. До двух доменов.
+front_spare_cdn_domains: []
+front_spare_cdn_auto: true
 
 front_xray_service_name: xray.service
 front_xray_binary_path: /usr/local/bin/xray

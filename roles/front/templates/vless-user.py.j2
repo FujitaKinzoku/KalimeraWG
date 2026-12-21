@@ -317,7 +317,13 @@ SUBSCRIPTION_LISTEN_PORT = {{ front_tunnel_subscription_listen_port | default(84
 # Набор профилей подписки (vless-user profiles): общий для всех устройств и
 # свой у отдельного. Без записи - все профили, как раньше.
 PROFILE_SETS_FILE = Path({{ front_vless_profile_sets_path | default('/usr/local/etc/xray/vless-profile-sets.json') | to_json }})
-PROFILE_KINDS = ("auto", "main", "reserve")
+# Виды профилей этого FRONT по порядку в подписке. «spare» есть только у FRONT с
+# запасным CDN (kalimera-deploy --resume --enable-spare-cdn).
+PROFILE_KINDS = ("auto", "main"{{ ', "spare"' if ((front_spare_cdn_domains | default([]) | length > 0) and ('cdn' in front_access_modes)) else '' }}, "reserve")
+# Запасной CDN входит в профиль AUTO (переключение само) либо остаётся в холодном
+# резерве: только отдельный профиль -SPARE, который выбирают в приложении сами.
+SPARE_CDN_AUTO = {{ 'True' if (front_spare_cdn_auto | default(true) | bool) else 'False' }}
+SPARE_CDN_MAX = 2
 
 
 # Что подписка просит у приложения заголовками ответа (nginx-front.conf.j2):
@@ -527,10 +533,15 @@ def uplink_sends_get_body(xhttp: dict) -> bool:
     return method == "GET" and placement in ("body", "auto")
 
 
-def proxy_outbound(record: dict, settings: dict, mode: str, tag: str) -> dict:
-    """VLESS-outbound этого FRONT для режима mode (direct или cdn)."""
+def proxy_outbound(record: dict, settings: dict, mode: str, tag: str, domain: str | None = None) -> dict:
+    """VLESS-outbound этого FRONT для режима mode (direct или cdn).
+
+    domain - другой клиентский домен того же режима: запасной CDN (spare_domains).
+    Всё остальное в выходе то же: путь, маскировка, ключи и пользователь.
+    """
     domains = settings.get("domains", {})
-    domain = domains.get(mode) if isinstance(domains, dict) else None
+    if domain is None:
+        domain = domains.get(mode) if isinstance(domains, dict) else None
     if not isinstance(domain, str) or not domain:
         fail(f"Для режима {mode} не задан клиентский домен")
     xhttp = settings.get("xhttp")
@@ -1244,17 +1255,60 @@ def reserve_tag(position: int) -> str:
     return f"kalimera-reserve-{position}"
 
 
-def reserve_costs(count: int) -> list:
-    """Цены резервов по порядку: каждый следующий дороже предыдущего."""
+def spare_tag(position: int) -> str:
+    return f"kalimera-spare-{position}"
+
+
+def backup_costs(tags: list) -> list:
+    """Цены запасных путей по порядку: каждый следующий дороже предыдущего.
+
+    tags - выходы после основного: запасные CDN этого каскада, затем резервные
+    каскады. Первый получает множитель 10 000, остальные растут равным шагом до
+    предела (см. пояснение выше): путь включается, только когда исключены все,
+    что стоят перед ним.
+    """
+    if not tags:
+        return []
     factors = [AUTO_FIRST_RESERVE_FACTOR]
-    if count > 1:
-        step = int((AUTO_FACTOR_BUDGET / AUTO_FIRST_RESERVE_FACTOR) ** (1 / (count - 1)))
-        for _ in range(count - 1):
+    if len(tags) > 1:
+        step = int((AUTO_FACTOR_BUDGET / AUTO_FIRST_RESERVE_FACTOR) ** (1 / (len(tags) - 1)))
+        for _ in range(len(tags) - 1):
             factors.append(factors[-1] * step)
     return [
-        {"regexp": True, "match": f"^{reserve_tag(position)}$", "value": factor * factor}
-        for position, factor in enumerate(factors, 1)
+        {"regexp": True, "match": f"^{tag}$", "value": factor * factor}
+        for tag, factor in zip(tags, factors)
     ]
+
+
+def reserve_costs(count: int) -> list:
+    """Цены резервов по порядку: каждый следующий дороже предыдущего."""
+    return backup_costs([reserve_tag(position) for position in range(1, max(count, 1) + 1)])
+
+
+def spare_domains(settings: dict) -> list:
+    """Домены запасных CDN этого FRONT; пусто - запасного CDN нет.
+
+    Запасной CDN - ещё один ресурс CDN с тем же источником (origin-домен этого
+    FRONT). Запрос через него приходит на тот же nginx и тот же Xray, поэтому
+    профиль отличается от основного только клиентским доменом.
+    """
+    if "spare" not in PROFILE_KINDS:
+        return []
+    value = settings.get("spare_cdn")
+    names = value.get("domains") if isinstance(value, dict) else None
+    own = settings.get("domains", {})
+    own = set(own.values()) if isinstance(own, dict) else set()
+    picked: list = []
+    for name in names if isinstance(names, list) else []:
+        if isinstance(name, str) and DOMAIN_RE.fullmatch(name) and name not in own and name not in picked:
+            picked.append(name)
+    return picked[:SPARE_CDN_MAX]
+
+
+def spare_outbounds(record: dict, settings: dict) -> list:
+    """Выходы через запасные CDN по порядку: kalimera-spare-1, kalimera-spare-2."""
+    return [proxy_outbound(record, settings, "cdn", spare_tag(position), domain)
+            for position, domain in enumerate(spare_domains(settings), 1)]
 
 
 def profile_cell(states: dict) -> tuple:
@@ -1493,6 +1547,8 @@ def reserve_outbound(profile: object, settings: dict, tag: str) -> dict:
         )
     domains = settings.get("domains", {})
     own = set(domains.values()) if isinstance(domains, dict) else set()
+    # Запасной CDN этого же FRONT - не резервный каскад: он уже есть в профилях.
+    own.update(spare_domains(settings))
     if address in own:
         fail(
             "Профиль резерва выдан этим же FRONT. Резерв должен быть другим "
@@ -1535,16 +1591,17 @@ def cascade_dns_servers(servers: list, cascades: list) -> list:
     return [*direct, *servers]
 
 
-def cascade_profile(record: dict, settings: dict, reserves: list) -> tuple:
+def cascade_profile(record: dict, settings: dict, reserves: list, spares: list | None = None) -> tuple:
     """Общая часть профиля с несколькими каскадами: выходы и разрешение их имён.
 
-    Возвращает профиль без маршрутов и теги выходов: основной, затем резервные.
+    Возвращает профиль без маршрутов и теги выходов: основной, запасные CDN этого
+    каскада (spares), затем резервные каскады.
     """
     # Основной путь - CDN этого каскада; прямой путь только у FRONT без CDN.
     mode = "cdn" if "cdn" in settings["access_modes"] else "direct"
     profile = base_profile(settings)
     main = proxy_outbound(record, settings, mode, AUTO_MAIN_TAG)
-    cascades = [main, *reserves]
+    cascades = [main, *(spares or []), *reserves]
     profile["dns"]["servers"] = cascade_dns_servers(profile["dns"].get("servers", []), cascades)
     for outbound in cascades:
         sockopt = outbound["streamSettings"].setdefault("sockopt", {})
@@ -1604,8 +1661,46 @@ def reserve_config(record: dict, settings: dict, reserve: dict, position: int) -
     return profile
 
 
+def auto_spares(record: dict, settings: dict) -> list:
+    """Запасные CDN, которые входят в профиль AUTO; в холодном резерве - ни одного."""
+    return spare_outbounds(record, settings) if SPARE_CDN_AUTO else []
+
+
+def spare_profile_name(position: int) -> str:
+    """Имя профиля запасного CDN: первый без номера, второй -2."""
+    return f"{PROFILE_PREFIX}-SPARE" + (f"-{position}" if position > 1 else "")
+
+
+def spare_config(record: dict, settings: dict, position: int) -> dict:
+    """Профиль этого каскада через запасной CDN: весь трафик идёт через него.
+
+    Тот же FRONT и тот же выход в интернет, что у -MAIN, другой только домен CDN.
+    Его выбирают в приложении сами, когда основной CDN недоступен. Запрос
+    подписки через запасной CDN приходит на этот же FRONT, поэтому подписка из
+    этого профиля обновляется.
+    """
+    domain = spare_domains(settings)[position - 1]
+    profile = base_profile(settings)
+    proxy = proxy_outbound(record, settings, "cdn", "proxy", domain)
+    profile["dns"]["servers"] = cascade_dns_servers(profile["dns"].get("servers", []), [proxy])
+    proxy["streamSettings"].setdefault("sockopt", {})["domainStrategy"] = "UseIPv4"
+    profile["outbounds"] = [
+        proxy,
+        {"protocol": "freedom", "tag": "direct"},
+        {"protocol": "blackhole", "tag": "block"},
+    ]
+    profile["remarks"] = profile_name(spare_profile_name(position))
+    profile["routing"] = {
+        "domainStrategy": "AsIs",
+        "rules": [{"network": "tcp,udp", "outboundTag": "proxy", "type": "field"}],
+    }
+    return profile
+
+
 def auto_config(record: dict, settings: dict, reserves: list) -> dict:
-    profile, tags = cascade_profile(record, settings, reserves)
+    # Порядок: основной CDN, запасные CDN этого каскада, резервные каскады. Путь
+    # включается, только когда исключены все, что стоят перед ним (backup_costs).
+    profile, tags = cascade_profile(record, settings, reserves, auto_spares(record, settings))
     profile["burstObservatory"] = {
         "subjectSelector": tags,
         "pingConfig": {
@@ -1628,7 +1723,8 @@ def auto_config(record: dict, settings: dict, reserves: list) -> dict:
                     "settings": {
                         "expected": 1,
                         "tolerance": 0.5,
-                        "costs": reserve_costs(len(reserves)),
+                        "costs": backup_costs(tags[1:]) if len(tags) > len(reserves) + 1
+                        else reserve_costs(len(reserves)),
                     },
                 },
             }
@@ -1696,7 +1792,13 @@ def available_profiles(kinds: list | None, reserves: list | None) -> list:
     оставила бы устройство без подключения после ближайшего обновления.
     """
     wanted = PROFILE_KINDS if kinds is None else kinds
-    possible = ("auto", "main", "reserve") if reserves else ("main",)
+    possible = {"auto", "main", "reserve"} if reserves else {"main"}
+    if "spare" in PROFILE_KINDS:
+        # Запасной CDN: свой профиль есть всегда, а AUTO без резервного каскада
+        # собирается из основного и запасного CDN, если запасной в него входит.
+        possible.add("spare")
+        if SPARE_CDN_AUTO:
+            possible.add("auto")
     picked = [kind for kind in PROFILE_KINDS if kind in wanted and kind in possible]
     return picked or ["main"]
 
@@ -1716,9 +1818,11 @@ def subscription_profiles(record: dict, settings: dict, document: dict | None, e
     plan = direct_plan(document, groups, edits)
     profiles = []
     if "auto" in picked:
-        profiles.append(finished_profile(auto_config(record, settings, copy.deepcopy(reserves)), plan, settings))
+        profiles.append(finished_profile(auto_config(record, settings, copy.deepcopy(reserves or [])), plan, settings))
     if "main" in picked:
         profiles.append(finished_profile(client_config(record, settings), plan, settings))
+    for position in range(1, len(spare_domains(settings)) + 1) if "spare" in picked else []:
+        profiles.append(finished_profile(spare_config(record, settings, position), plan, settings))
     for position, reserve in enumerate((reserves or []) if "reserve" in picked else [], 1):
         profiles.append(finished_profile(reserve_config(record, settings, copy.deepcopy(reserve), position),
                                          plan, settings))
@@ -1731,13 +1835,19 @@ def subscription_set(record: dict, settings: dict, reserves: list | None, kinds:
     own = settings.get("domains", {})
     main = own.get(record["mode"], "") if isinstance(own, dict) else ""
     items = []
+    spares = spare_domains(settings)
     if "auto" in picked:
-        count = len(reserves)
-        items.append((f"{PROFILE_PREFIX}-AUTO", "этот каскад и " + ("резервный" if count == 1 else
-                                                                 f"резервные ({count})")
-                      + ": переключение само при отказе"))
+        count = len(reserves or [])
+        cascades = "резервный" if count == 1 else f"резервные ({count})"
+        if spares and SPARE_CDN_AUTO:
+            text = "этот каскад через основной и запасной CDN" + (f" и {cascades}" if count else "")
+        else:
+            text = f"этот каскад и {cascades}"
+        items.append((f"{PROFILE_PREFIX}-AUTO", text + ": переключение само при отказе"))
     if "main" in picked:
         items.append((f"{PROFILE_PREFIX}-MAIN", "только этот каскад" + (f" · {main}" if main else "")))
+    for position, domain in enumerate(spares if "spare" in picked else [], 1):
+        items.append((spare_profile_name(position), f"этот каскад через запасной CDN · {domain}"))
     for position, reserve in enumerate((reserves or []) if "reserve" in picked else [], 1):
         address = str(reserve.get("settings", {}).get("address") or "")
         items.append((reserve_profile_name(position), "только резервный каскад" + (f" · {address}" if address else "")))
@@ -1802,7 +1912,7 @@ def kinds_text(kinds: list) -> str:
 
 
 def parse_profile_kinds(text: str, allow_common: bool) -> list | None:
-    """НАБОР команды: auto, main, reserve через запятую (all - все); common - как у всех (None)."""
+    """НАБОР команды: виды профилей через запятую (all - все); common - как у всех (None)."""
     value = text.strip().lower()
     if allow_common and value == "common":
         return None
@@ -1811,7 +1921,7 @@ def parse_profile_kinds(text: str, allow_common: bool) -> list | None:
     parts = [part.strip() for part in value.split(",") if part.strip()]
     unknown = [part for part in parts if part not in PROFILE_KINDS]
     if unknown or not parts:
-        words = "auto, main, reserve через запятую или all" + (", common - как у всех" if allow_common else "")
+        words = ", ".join(PROFILE_KINDS) + " через запятую или all" + (", common - как у всех" if allow_common else "")
         shown = ", ".join(unknown) if unknown else repr(text)
         fail(f"Неизвестный набор профилей {shown}: {words}. Ничего не изменено.", 2)
     return [kind for kind in PROFILE_KINDS if kind in parts]
@@ -2829,6 +2939,7 @@ def normalize_device_domains(raw: list, settings: dict) -> list:
     own = settings.get("domains", {})
     own = set(own.values()) if isinstance(own, dict) else set()
     own.add(subscription_domain(settings))
+    own.update(spare_domains(settings))
     mine = [name for name in names if any(isinstance(domain, str) and domain and under(domain, name) for domain in own)]
     if mine:
         fail("Домены самого каскада в список не входят: " + ", ".join(mine) + "; ничего не изменено", 2)
@@ -3661,11 +3772,14 @@ def profiles_screen(ui: KalimeraUi, users: list, settings: dict) -> list:
     out += ui.table(["Устройство", "Набор", "Чей", "В подписке"], rows) if rows else \
         ["  " + ui.paint("пользователей нет", "muted")]
     own = [record["name"] for record in users if profile_set(sets, record["name"])[1] == "own"]
-    hints = ["для всех: vless-user profiles --all auto,main,reserve (all - все)",
+    hints = [f"для всех: vless-user profiles --all {','.join(PROFILE_KINDS)} (all - все)",
              "одному или нескольким: vless-user profiles ИМЯ[,ИМЯ...] auto,reserve",
              "снова как у всех: vless-user profiles ИМЯ[,ИМЯ...] common",
              "AUTO и RESERVE собираются только с резервным каскадом (vless-user bundle-import, vless-user auto)",
              "кто уже скачал новый набор: vless-user status"]
+    if "spare" in PROFILE_KINDS:
+        hints.insert(3, "SPARE - этот каскад через запасной CDN: " + ", ".join(spare_domains(settings))
+                     + (" (входит и в AUTO)" if SPARE_CDN_AUTO else " (холодный резерв: в AUTO не входит)"))
     return out + [""] + ui.box("INFO", f"общий набор {kinds_text(common)}; свой у устройств: {len(own)}", hints)
 
 
@@ -3673,7 +3787,7 @@ def command_profiles(users: list, settings: dict, target: str | None, value: str
                      all_value: str | None) -> int:
     """Набор профилей подписки: показать, задать для всех или для устройств."""
     usage = ("vless-user profiles · vless-user profiles --all НАБОР · vless-user profiles ИМЯ[,ИМЯ...] НАБОР|common; "
-             "НАБОР - auto, main, reserve через запятую или all")
+             "НАБОР - " + ", ".join(PROFILE_KINDS) + " через запятую или all")
     if all_value is None and target is None:
         if value is not None:
             fail(usage, 2)

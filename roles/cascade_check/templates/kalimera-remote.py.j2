@@ -129,7 +129,9 @@ SELECTION_RE = re.compile(r"^[a-z][a-z,-]{0,199}$")
 IPV4_RE = re.compile(r"^(25[0-5]|2[0-4][0-9]|1?[0-9]?[0-9])(\.(25[0-5]|2[0-4][0-9]|1?[0-9]?[0-9])){3}$")
 HOURS_RE = re.compile(r"^[0-9]{1,2}$")
 # Набор профилей подписки (vless-user profiles): auto, main, reserve через запятую.
-PROFILES_RE = re.compile(r"^(all|(auto|main|reserve)(,(auto|main|reserve)){0,2})$")
+# Виды профилей: spare есть у FRONT с запасным CDN, bucket - с каналом через
+# бакет. Есть ли такой вид у этого FRONT, проверяет сам vless-user.
+PROFILES_RE = re.compile(r"^(all|(auto|main|spare|reserve|bucket)(,(auto|main|spare|reserve|bucket)){0,4})$")
 MINUTES_RE = re.compile(r"^[1-9][0-9]{0,2}$")
 MAX_DOMAINS = 200
 # Устройств в одной команде vless-user (create, delete, subscription, bundle) -
