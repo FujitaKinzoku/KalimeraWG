@@ -24,6 +24,7 @@ DNS Write на зону для поиска зоны по имени, поэто
 
 from __future__ import annotations
 
+import http.client
 import ipaddress
 import json
 import re
@@ -65,6 +66,19 @@ class DnsApiError(Exception):
         return self.status in (401, 403)
 
 
+class DnsWriteUnconfirmed(DnsApiError):
+    """Запись отправлена, но провайдер её не подтвердил: изменилась ли она, неизвестно.
+
+    previous - запись до изменения (None - её не было), wanted - какой она
+    должна была стать.
+    """
+
+    def __init__(self, message: str, status: int, previous: "Record | None", wanted: "Record") -> None:
+        super().__init__(message, status)
+        self.previous = previous
+        self.wanted = wanted
+
+
 class Record(NamedTuple):
     """A-запись в том виде, в каком её хранит провайдер."""
 
@@ -93,8 +107,18 @@ def normal_name(name: str) -> str:
     return value
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Перенаправления не выполняются: с ними ключ ушёл бы на другой адрес."""
+
+    def redirect_request(self, *_arguments: object, **_keywords: object) -> None:
+        return None
+
+
 def send(method: str, url: str, token: str, body: dict | None) -> tuple[int, bytes]:
-    """Один запрос к API. Ответ с кодом ошибки возвращается как ответ, а не исключением."""
+    """Один запрос к API. Ответ с кодом ошибки возвращается как ответ, а не исключением.
+
+    Перенаправление - тоже ответ (код 3xx): запрос по нему не повторяется.
+    """
     request = urllib.request.Request(
         url,
         method=method,
@@ -106,12 +130,14 @@ def send(method: str, url: str, token: str, body: dict | None) -> tuple[int, byt
             "User-Agent": "dns-record-client",
         },
     )
+    opener = urllib.request.build_opener(_NoRedirect)
     try:
-        with urllib.request.urlopen(request, timeout=TIMEOUT_SECONDS) as response:  # noqa: S310 - адрес задан константой
-            return int(response.status), response.read(MAX_RESPONSE_BYTES)
-    except urllib.error.HTTPError as error:
-        return int(error.code), error.read(MAX_RESPONSE_BYTES)
-    except (OSError, ValueError) as error:
+        try:
+            with opener.open(request, timeout=TIMEOUT_SECONDS) as response:  # noqa: S310 - адрес задан константой
+                return int(response.status), response.read(MAX_RESPONSE_BYTES)
+        except urllib.error.HTTPError as error:
+            return int(error.code), error.read(MAX_RESPONSE_BYTES)
+    except (OSError, ValueError, http.client.HTTPException) as error:
         raise DnsApiError(f"нет связи с API провайдера DNS ({type(error).__name__})") from None
 
 
@@ -152,7 +178,12 @@ class Cloudflare:
 
     def call(self, method: str, path: str, query: dict | None = None, body: dict | None = None) -> object:
         url = API_ROOT + path + (f"?{urllib.parse.urlencode(query)}" if query else "")
-        status, raw = self.transport(method, url, self.token, body)
+        try:
+            status, raw = self.transport(method, url, self.token, body)
+        except DnsApiError:
+            raise
+        except Exception as error:  # noqa: BLE001 - вызывающему достаточно одного вида отказа
+            raise DnsApiError(f"нет связи с API провайдера DNS ({type(error).__name__})") from None
         try:
             document = json.loads(raw.decode("utf-8"))
         except (ValueError, UnicodeDecodeError):
@@ -222,15 +253,16 @@ class Cloudflare:
             return None
         try:
             ttl = int(item.get("ttl") or AUTO_TTL)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             ttl = AUTO_TTL
-        return Record(
-            identifier,
-            str(item.get("name") or "").lower().rstrip("."),
-            str(item.get("content") or ""),
-            ttl,
-            bool(item.get("proxied")),
-        )
+        # Имя и адрес попадают на экран и в сообщения: принимаются только в том
+        # виде, какой у них должен быть.
+        try:
+            name = normal_name(str(item.get("name") or ""))
+            content = str(ipaddress.IPv4Address(str(item.get("content") or "")))
+        except (DnsApiError, ValueError):
+            raise DnsApiError("провайдер DNS прислал A-запись неожиданного вида") from None
+        return Record(identifier, name, content, ttl if 0 < ttl <= 86400 * 365 else AUTO_TTL, bool(item.get("proxied")))
 
     def _write(self, method: str, path: str, record: Record) -> Record:
         result = self.call(
@@ -245,9 +277,22 @@ class Cloudflare:
             },
         )
         written = self._record(result)
-        if written is None or written.content != record.content:
+        if written is None or written.content != record.content or written.name != record.name:
             raise DnsApiError(f"провайдер DNS не подтвердил запись {record.name} → {record.content}")
         return written
+
+    def _change(self, method: str, path: str, previous: Record | None, wanted: Record) -> Record:
+        """Отправить запись. Отказ, после которого неизвестно, изменилась ли она, назван особо.
+
+        Явный отказ провайдера (ответ 4xx) значит, что запись не тронута. Обрыв
+        связи, ответ 5xx и ответ без подтверждения этого не говорят.
+        """
+        try:
+            return self._write(method, path, wanted)
+        except DnsApiError as error:
+            if 400 <= error.status < 500:
+                raise
+            raise DnsWriteUnconfirmed(str(error), error.status, previous, wanted) from None
 
     def point(self, zone_id: str, name: str, ipv4: str) -> tuple[Record | None, Record]:
         """Направить имя на адрес. Возвращает запись до изменения (None - её не было) и после.
@@ -267,8 +312,8 @@ class Cloudflare:
                 "оставьте одну"
             )
         if not records:
-            return None, self._write(
-                "POST", f"/zones/{zone_id}/dns_records", Record("", wanted, address, MIN_TTL_SECONDS, False)
+            return None, self._change(
+                "POST", f"/zones/{zone_id}/dns_records", None, Record("", wanted, address, MIN_TTL_SECONDS, False)
             )
         previous = records[0]
         if previous.proxied:
@@ -279,9 +324,10 @@ class Cloudflare:
         ttl = previous.ttl if previous.seconds <= MAX_KEPT_TTL_SECONDS else MIN_TTL_SECONDS
         if previous.content == address and previous.ttl == ttl:
             return previous, previous
-        return previous, self._write(
+        return previous, self._change(
             "PATCH",
             f"/zones/{zone_id}/dns_records/{previous.id}",
+            previous,
             Record(previous.id, wanted, address, ttl, False),
         )
 

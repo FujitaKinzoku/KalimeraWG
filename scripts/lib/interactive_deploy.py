@@ -6332,7 +6332,7 @@ def replace_exit(
     ):
         fail(
             f"Имя {tls_name} не указывает на адрес нового EXIT ({new_ipv4}). "
-            "Исправьте A-запись (без проксирования) и повторите команду. Ничего не изменено."
+            "Исправьте A-запись (без проксирования) и повторите команду. Inventory и серверы не изменены."
         )
 
     # До этой строки inventory и Vault не менялись: отказ на любом шаге выше
@@ -6389,6 +6389,13 @@ def replace_exit(
     keep_become = new_user != "root" and bool(new_password)
     if keep_become:
         vault_updates[become_key] = new_password
+    # Профиль новый, но S4 прежний: S4 добавляется к каждому пакету данных и входит
+    # в расчёт MTU, а MTU каскада один на все пути и записан в клиентских конфигах.
+    # Профиль считается до первой записи: его проверка может остановить команду.
+    profile = standby_transit_profile(entry_vars.get("entry_awg1_obfuscation"))
+    # Дальше идут записи в Vault и inventory: каскад переходит на новый сервер, и
+    # запись DNS, изменённая выше, остаётся за ним, чем бы ни кончился запуск.
+    keep_dns_changes()
     update_production_vault(
         production,
         vault_password,
@@ -6396,9 +6403,6 @@ def replace_exit(
         remove=() if keep_become else (become_key,),
     )
 
-    # Профиль новый, но S4 прежний: S4 добавляется к каждому пакету данных и входит
-    # в расчёт MTU, а MTU каскада один на все пути и записан в клиентских конфигах.
-    profile = standby_transit_profile(entry_vars.get("entry_awg1_obfuscation"))
     endpoint_key = prefix + "endpoint" if reserve else "entry_exit_endpoint"
     endpoint_port = str(entry_vars.get(endpoint_key) or "").rpartition(":")[2]
     if not endpoint_port.isdigit():
@@ -13264,6 +13268,9 @@ def restore_front(
     keep_become = new_user != "root" and bool(new_password)
     if keep_become:
         vault_updates["vault_front_become_password"] = new_password
+    # Дальше идут записи в Vault и inventory: каскад переходит на новый сервер, и
+    # запись DNS, изменённая выше, остаётся за ним, чем бы ни кончился запуск.
+    keep_dns_changes()
     # Значения прежней замены (--replace-front) к этому серверу не относятся:
     # состояние берётся из копии, а не из Vault.
     update_production_vault(
@@ -13608,6 +13615,15 @@ def dns_point(state_root: Path | None, vault_password: Path, name: str, ipv4: st
             )
             return False
         previous, current = client.point(zone, name, ipv4)
+    except dns_api.DnsWriteUnconfirmed as error:
+        # Запись отправлена, ответа нет: она могла измениться. Изменение учтено,
+        # чтобы команда, которая остановится, вернула прежнее значение.
+        DNS_CHANGES.append(DnsChange(client, zone, error.previous, error.wanted))
+        print(
+            f"{what}: провайдер DNS не подтвердил изменение записи {name}: {error}. Изменилась ли "
+            "запись, неизвестно. Если команда остановится, установщик вернёт прежнее значение."
+        )
+        return False
     except (dns_api.DnsApiError, ValueError) as error:
         print(f"{what}: запись {name} через API провайдера DNS не изменена: {error}. Запись меняется вручную.")
         return False
@@ -13622,6 +13638,16 @@ def dns_point(state_root: Path | None, vault_password: Path, name: str, ipv4: st
         f"{previous.seconds if previous is not None else current.seconds} с."
     )
     return True
+
+
+def keep_dns_changes() -> None:
+    """Записи DNS, изменённые командой, остаются: дальше команда пишет inventory.
+
+    После этой строки каскад описан уже с новым сервером, пусть запись и
+    оборвётся на середине. Вернуть A-запись к прежнему серверу значило бы
+    разойтись с inventory.
+    """
+    DNS_CHANGES.clear()
 
 
 def undo_dns_changes() -> None:
@@ -14030,16 +14056,18 @@ def run_controller_backup(
     # Копия состояния FRONT снимается первой: она лежит в каталоге состояния
     # контроллера и входит в его копию ниже. Её сбой копию контроллера не отменяет.
     controller_state = Path.home() / ".local" / "share" / "awg-iac" / "production"
+    # Обе сверки работают с чужими данными (архив с сервера, ответы провайдера):
+    # что бы в них ни оказалось, копия состояния контроллера создаётся.
     try:
         copy_front_state(repo, production, vault_password, controller_state)
-    except SystemExit as front_error:
-        print(f"Копия состояния FRONT не обновлена: {front_error}")
+    except (Exception, SystemExit) as front_error:  # noqa: BLE001
+        print(f"Копия состояния FRONT не обновлена: {front_error or type(front_error).__name__}")
     # Ключ API провайдера DNS проверяется здесь же: после каждого применения и раз
     # в сутки. Итог читает cascade-check; без сохранённого ключа проверять нечего.
     try:
         dns_api_check(production, vault_password, controller_state, quiet=True)
-    except SystemExit as dns_error:
-        print(f"Ключ API провайдера DNS не проверен: {dns_error}")
+    except (Exception, SystemExit) as dns_error:  # noqa: BLE001
+        print(f"Ключ API провайдера DNS не проверен: {dns_error or type(dns_error).__name__}")
     if not local_controller(hosts_document):
         print(
             "Резервная копия контроллера создаётся, когда ENTRY сам управляет каскадом. "

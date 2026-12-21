@@ -17,7 +17,10 @@ import http.server
 import io
 import json
 import re
+import subprocess
+import tempfile
 import threading
+import time
 import unittest
 import urllib.parse
 from pathlib import Path
@@ -54,6 +57,10 @@ class FakeCloudflare:
         self.expires_on = "2027-06-01T00:00:00Z"
         self.user_token = True
         self.identical_refused = False
+        # Запись применена, а ответ до установщика не дошёл (один раз).
+        self.lose_answer = False
+        # Провайдер отвечает на запись этим кодом и ничего не меняет.
+        self.write_status = 0
         self.serial = 0
 
     def add(self, name: str, content: str, ttl: int = 1, proxied: bool = False, zone: str = ZONE) -> str:
@@ -112,9 +119,11 @@ class FakeCloudflare:
             return self.answer(200, found)
         if not self.dns_write:
             return self.answer(403, error=(10000, "Authentication error"))
+        if self.write_status:
+            return self.answer(self.write_status, error=(1000, "Upstream error"))
         if method == "POST" and identifier is None:
             created = self.add(body["name"], body["content"], body["ttl"], body["proxied"], zone)
-            return self.answer(200, self.public(self.records[created]))
+            return self.lost() or self.answer(200, self.public(self.records[created]))
         if method == "PATCH" and identifier in self.records:
             record = self.records[identifier]
             if self.identical_refused and all(record[key] == body.get(key, record[key])
@@ -122,8 +131,13 @@ class FakeCloudflare:
                 return self.answer(400, error=(81058, "A record with those settings already exists."))
             self.records[identifier].update(
                 {key: body[key] for key in ("name", "content", "ttl", "proxied") if key in body})
-            return self.answer(200, self.public(self.records[identifier]))
+            return self.lost() or self.answer(200, self.public(self.records[identifier]))
         return self.answer(404, error=(81044, "Record does not exist."))
+
+    def lost(self) -> None:
+        if self.lose_answer:
+            self.lose_answer = False
+            raise dns_api.DnsApiError("нет связи с API провайдера DNS (TimeoutError)")
 
     def client(self, token: str = TOKEN) -> object:
         return dns_api.Cloudflare(token, self.transport)
@@ -255,6 +269,57 @@ class ClientTests(unittest.TestCase):
         record = dns_api.Record("a" * 32, "a.example.com", NEW, 60, False)
         self.assertIn("не подтвердил запись", self.refused(client(200, wrong.encode()).put_back, ZONE, record))
 
+    def test_write_without_an_answer_is_told_apart_from_a_refusal(self) -> None:
+        # Явный отказ: запись не тронута. Обрыв связи и ответ 5xx этого не говорят.
+        self.cloud.add("front.example.com", OLD)
+        self.cloud.dns_write = False
+        with self.assertRaises(dns_api.DnsApiError) as stopped:
+            self.client.point(ZONE, "front.example.com", NEW)
+        self.assertNotIsInstance(stopped.exception, dns_api.DnsWriteUnconfirmed)
+        self.assertTrue(stopped.exception.denied)
+        self.cloud.dns_write = True
+        for prepare in (lambda: setattr(self.cloud, "lose_answer", True),
+                        lambda: setattr(self.cloud, "write_status", 502)):
+            prepare()
+            with self.assertRaises(dns_api.DnsWriteUnconfirmed) as stopped:
+                self.client.point(ZONE, "front.example.com", NEW)
+            self.assertEqual((stopped.exception.previous.content, stopped.exception.wanted.content), (OLD, NEW))
+            self.client.put_back(ZONE, stopped.exception.previous) if not self.cloud.write_status else None
+            self.cloud.write_status = 0
+        self.assertEqual(self.cloud.content("front.example.com"), [OLD])
+
+    def test_anything_the_transport_throws_is_one_kind_of_failure(self) -> None:
+        import http.client
+
+        for error in (http.client.IncompleteRead(b""), RuntimeError("x"), TimeoutError()):
+            def broken(*_arguments: object, error: Exception = error) -> tuple[int, bytes]:
+                raise error
+
+            message = self.refused(dns_api.Cloudflare(TOKEN, broken).a_records, ZONE, "a.example.com")
+            self.assertIn(f"нет связи с API провайдера DNS ({type(error).__name__})", message)
+
+    def test_record_fields_are_taken_only_in_their_expected_shape(self) -> None:
+        # Имя и адрес записи попадают на экран: чужой текст в них не принимается.
+        def client(result: object) -> object:
+            raw = json.dumps({"success": True, "result": result}).encode()
+            return dns_api.Cloudflare(TOKEN, lambda *_arguments: (200, raw))
+
+        base = {"id": "a" * 32, "type": "A", "name": "a.example.com", "content": OLD, "ttl": 60}
+        for field, value in (("content", OLD + "\x1b[31m"), ("content", "not-an-address"),
+                             ("name", "a.example.com\x1b]0;x\x07")):
+            with self.subTest(field=field):
+                message = self.refused(client([dict(base, **{field: value})]).a_records, ZONE, "a.example.com")
+                self.assertIn("A-запись неожиданного вида", message)
+                self.assertNotIn("\x1b", message)
+        # Срок хранения, который не число, не роняет разбор.
+        raw = json.dumps({"success": True, "result": [dict(base, ttl=1e400)]}).encode()
+        records = dns_api.Cloudflare(TOKEN, lambda *_arguments: (200, raw)).a_records(ZONE, "a.example.com")
+        self.assertEqual(records[0].ttl, 1)
+        # Ответ на запись с другим именем подтверждением не считается.
+        record = dns_api.Record("a" * 32, "a.example.com", NEW, 60, False)
+        other = dict(base, name="b.example.com", content=NEW)
+        self.assertIn("не подтвердил запись", self.refused(client(other).put_back, ZONE, record))
+
     def test_token_state_is_information_only(self) -> None:
         self.assertEqual(self.client.token_state(), {"status": "active", "expires_on": "2027-06-01T00:00:00Z"})
         # Ключ учётной записи этим вызовом не проверяется: это не отказ.
@@ -270,6 +335,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
         Handler.seen.append({"method": self.command, "path": self.path, "body": self.rfile.read(length),
                              "authorization": self.headers.get("Authorization"),
                              "agent": self.headers.get("User-Agent")})
+        if self.path.startswith("/client/v4/moved"):
+            # Перенаправление на другой адрес: по нему ключ уйти не должен.
+            self.send_response(302)
+            self.send_header("Location", f"http://127.0.0.1:{self.server.server_address[1]}/client/v4/elsewhere")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
         refused = self.path.startswith("/client/v4/refused")
         payload = json.dumps({"success": not refused, "errors": [{"code": 10000, "message": "Authentication error"}]
                               if refused else [], "result": [] if not refused else None}).encode()
@@ -316,6 +388,13 @@ class HttpTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(json.loads(Handler.seen[1]["body"]), {"content": NEW})
         self.assertTrue(json.loads(raw)["success"])
+
+    def test_redirect_is_an_answer_and_the_key_does_not_follow_it(self) -> None:
+        client = dns_api.Cloudflare(TOKEN)
+        with self.assertRaises(dns_api.DnsApiError) as stopped:
+            client.call("GET", "/moved")
+        self.assertIn("HTTP 302", str(stopped.exception))
+        self.assertEqual([request["path"] for request in Handler.seen], ["/client/v4/moved"])
 
     def test_refusal_and_lost_connection_become_reasons(self) -> None:
         client = dns_api.Cloudflare(TOKEN)
@@ -507,6 +586,16 @@ class KeyTests(KeyCase):
         body = source[source.index("def run_controller_backup("):source.index("def show_controller_backup_key(")]
         self.assertIn("dns_api_check(production, vault_password, controller_state, quiet=True)", body)
         self.assertLess(body.index("dns_api_check("), body.index("if not local_controller(hosts_document):"))
+        # Ни архив с сервера, ни ответ провайдера не отменяют копию контроллера.
+        self.assertEqual(body.count("except (Exception, SystemExit) as"), 2)
+
+    def test_answer_without_the_record_does_not_break_the_check(self) -> None:
+        self.set_key()
+        with mock.patch.object(deploy, "dns_client", side_effect=lambda token: dns_api.Cloudflare(
+                token, lambda *_arguments: (200, b'{"success": true, "result": [{"id": 5}]}'))):
+            result, output = self.check(quiet=True)
+        self.assertIs(result, True)
+        self.assertEqual(self.report()[2:5], ["ok", "0", "1"])
 
 
 class RestoreFrontTests(KeyCase):
@@ -549,6 +638,40 @@ class RestoreFrontTests(KeyCase):
         self.assertEqual(self.cloud.content(ORIGIN), [OLD])
         shown = " ".join(str(call.args[0]) for call in self.printed.call_args_list if call.args)
         self.assertIn(f"A-запись {ORIGIN} возвращена к прежнему значению ({OLD})", shown)
+
+    def test_record_stays_with_the_new_server_once_the_inventory_is_being_written(self) -> None:
+        # Запись Vault и inventory началась и оборвалась: каскад уже описан с новым
+        # сервером, и вернуть A-запись прежнему значило бы разойтись с inventory.
+        self.set_key()
+        with mock.patch.object(deploy, "yaml_write", side_effect=OSError("диск переполнен")), \
+                self.assertRaises(OSError):
+            self.restore(resolved=(OLD,))
+        self.assertEqual(self.cloud.content(ORIGIN), [NEW])
+        shown = " ".join(str(call.args[0]) for call in self.printed.call_args_list if call.args)
+        self.assertNotIn("возвращена к прежнему значению", shown)
+        self.assertEqual(deploy.DNS_CHANGES, [])
+
+    def test_write_the_provider_did_not_confirm_is_still_put_back(self) -> None:
+        # Запись дошла до провайдера, а ответ потерялся: установщик не знает,
+        # изменилась ли она, и при остановке команды возвращает прежнее значение.
+        self.set_key()
+        self.cloud.lose_answer = True
+        output = io.StringIO()
+        with mock.patch("sys.stdout", output), self.assertRaises(SystemExit):
+            with deploy.dns_changes_follow_the_command():
+                self.assertFalse(deploy.dns_point(self.state_root, self.vault_password, ORIGIN, NEW, "Origin-домен"))
+                self.assertEqual(self.cloud.content(ORIGIN), [NEW])
+                raise SystemExit("остановлено")
+        self.assertIn("провайдер DNS не подтвердил изменение записи", output.getvalue())
+        self.assertIn("Изменилась ли запись, неизвестно", output.getvalue())
+        self.assertIn(f"A-запись {ORIGIN} возвращена к прежнему значению ({OLD})", output.getvalue())
+        self.assertEqual(self.cloud.content(ORIGIN), [OLD])
+        # Явный отказ провайдера: запись не тронута, возвращать нечего.
+        self.cloud.dns_write = False
+        with mock.patch("sys.stdout", io.StringIO()):
+            with deploy.dns_changes_follow_the_command():
+                self.assertFalse(deploy.dns_point(self.state_root, self.vault_password, ORIGIN, NEW, "Origin-домен"))
+                self.assertEqual(deploy.DNS_CHANGES, [])
 
     def test_record_that_cannot_be_put_back_is_named(self) -> None:
         self.set_key()
@@ -659,6 +782,87 @@ class ReplaceExitTests(test_replace_exit.ReplaceWithFallbackTransportTests):
         self.assertNotIn("bootstrap", self.events)
         self.assertEqual(self.snapshot(), before)
         self.assertEqual(self.cloud.calls, [])
+
+
+class ReportRowTests(unittest.TestCase):
+    """Строка cascade-check о ключе: настоящий bash на сформированном шаблоне."""
+
+    def setUp(self) -> None:
+        import test_controller_backup
+
+        self.helpers = test_controller_backup
+        self.bash = test_controller_backup.bash_path()
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.dir = Path(directory.name)
+
+    def row(self, line: str | None, **variables: object) -> str:
+        values = {
+            "awg_node_role": "entry", "runtime_secrets_enabled": True,
+            "runtime_secrets_controller_vault_password_path": "/root/.config/awg-iac/production-vault.pass",
+            "awg_controller_backup_dir": str(self.dir), **variables,
+        }
+        if line is not None:
+            (self.dir / "dns-api").write_text(line + "\n", encoding="utf-8")
+        script = self.dir / "kalimera-report"
+        script.write_text(self.helpers.render(self.helpers.REPORT, **values), encoding="utf-8")
+        result = subprocess.run([self.bash, "-c", f"source {script}\ncheck_dns_api\n"],
+                                capture_output=True, text=True, timeout=30, check=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return result.stdout
+
+    @staticmethod
+    def line(state: str = "ok", matched: object = 2, total: object = 2, expires_in_days: float | None = 200,
+             note: str = "-", age_days: float = 0) -> str:
+        now = time.time()
+        expires = "-" if expires_in_days is None else time.strftime(
+            "%Y-%m-%dT%H:%M:%SZ", time.gmtime(now + expires_in_days * 86400))
+        return "\t".join((str(int(now - age_days * 86400)), "2026-12-21 06:41 UTC", state, str(matched),
+                          str(total), expires, note))
+
+    def test_working_key_is_one_ok_row(self) -> None:
+        expected = "ENTRY\tOK\tключ API провайдера DNS действует\t2026-12-21 06:41 UTC: имён каскада 2\t\t\n"
+        self.assertEqual(self.row(self.line()), expected)
+        # Ключ без срока действия.
+        self.assertEqual(self.row(self.line(expires_in_days=None)), expected)
+
+    def test_no_row_until_a_key_is_saved(self) -> None:
+        self.assertEqual(self.row(None), "")
+        self.assertEqual(self.row(self.line(), runtime_secrets_controller_vault_password_path=""), "")
+
+    def test_each_trouble_is_a_warning_with_its_command(self) -> None:
+        output = self.row(self.line(state="fail", matched=0, note="провайдер DNS отклонил запрос (HTTP 403)"))
+        self.assertIn("\tWARN\tключ API провайдера DNS не прошёл проверку\t2026-12-21 06:41 UTC: провайдер DNS "
+                      "отклонил запрос (HTTP 403)\t", output)
+        self.assertIn("kalimera-deploy --dns-api check", output)
+        self.assertIn("kalimera-deploy --dns-api set", output)
+        self.assertIn("причина не названа", self.row(self.line(state="fail")))
+        output = self.row(self.line(expires_in_days=5))
+        day = time.strftime("%Y-%m-%d", time.gmtime(time.time() + 5 * 86400))
+        self.assertIn(f"\tWARN\tключ API провайдера DNS истекает\t{day}\t", output)
+        self.assertIn("\tWARN\tпроверка ключа API провайдера DNS устарела\t", self.row(self.line(age_days=4)))
+        output = self.row(self.line(state="partial", matched=1, note="st-1.example.org"))
+        self.assertIn("\tWARN\tключ API провайдера DNS не видит часть имён каскада\tst-1.example.org\t", output)
+        output = self.row(self.line(matched=1))
+        self.assertIn("\tWARN\tимя каскада указывает не на свой сервер\t2026-12-21 06:41 UTC: сходится 1 из 2\t",
+                      output)
+
+    def test_text_of_the_status_file_is_never_executed(self) -> None:
+        # Пояснение - текст из ответа провайдера: он только печатается.
+        marker = self.dir / "executed"
+        hostile = f"$(touch {marker}); `touch {marker}`"
+        output = self.row(self.line(state="fail", note=hostile))
+        self.assertIn(hostile, output)
+        self.assertFalse(marker.exists())
+        # Числа и срок действия - тоже чужой текст: арифметика над ними не выполняется.
+        for line in (self.line(matched=f"a[$(touch {marker})]"), self.line(total=f"x=$(touch {marker})")):
+            self.assertEqual(self.row(line), "")
+        fields = self.line().split("\t")
+        fields[5] = f"$(touch {marker})"
+        self.assertIn("\tOK\t", self.row("\t".join(fields)))
+        fields[0] = f"a[$(touch {marker})]"
+        self.assertEqual(self.row("\t".join(fields)), "")
+        self.assertFalse(marker.exists())
 
 
 class WiringTests(unittest.TestCase):
