@@ -63,6 +63,11 @@ readonly front_copy_status={{ ((awg_controller_backup_dir | default('/var/lib/ka
 # Итог проверки ключа API провайдера DNS; файла нет, пока ключ не сохранён.
 readonly dns_api_status={{ ((awg_controller_backup_dir | default('/var/lib/kalimera/controller-backup')) ~ '/dns-api') | quote }}
 readonly dns_api_expiry_warning_days=14
+# Копия пакетов для нового сервера на управляющем ENTRY и список версий AmneziaWG,
+# установленных на этом сервере.
+readonly package_copy_dir={{ (kalimera_package_cache_dir | default('/root/.local/share/awg-iac/package-cache')) | quote }}
+readonly awg_package_lock={{ (amneziawg_package_lock_path | default('/var/lib/awg-iac/amneziawg-package-lock.txt')) | quote }}
+readonly package_copy={{ 'true' if (kalimera_package_cache_enabled | default(true) | bool) else 'false' }}
 # Отметки ревизии конфигурации (playbooks/site.yml) и отметка идущего deploy.
 readonly revision_file={{ (kalimera_revision_path | default('/etc/kalimera/revision.json')) | quote }}
 readonly revision_attempt_file={{ (kalimera_revision_attempt_path | default('/etc/kalimera/revision-attempt.json')) | quote }}
@@ -445,6 +450,33 @@ check_dns_api() {
     fi
 }
 
+# Пакеты AmneziaWG версии каскада в копии на этом ENTRY. PPA хранит только
+# последнюю версию: когда выйдет следующая, новый EXIT получит версию каскада
+# только отсюда. Версии берутся из списка пакетов, установленных на этом сервере;
+# новый EXIT получает их же. Копия наполняется при обычном kalimera-deploy
+# --resume. Имя и версия из списка используются только как шаблон имени файла.
+check_package_copy() {
+    local line name version missing=() found=0
+    [[ "$controller_backup" == true && "$package_copy" == true ]] || return 0
+    [[ -r "$awg_package_lock" ]] || return 0
+    while IFS= read -r line; do
+        [[ "$line" =~ ^[a-z0-9][a-z0-9.+-]*=[A-Za-z0-9.+~:-]+$ ]] || continue
+        name="${line%%=*}"
+        version="${line#*=}"
+        if compgen -G "$package_copy_dir/amneziawg/${name}_${version//:/%3a}_*.deb" >/dev/null; then
+            found=$(( found + 1 ))
+        else
+            missing+=("$name")
+        fi
+    done <"$awg_package_lock"
+    if (( ${#missing[@]} )); then
+        add WARN 'пакетов AmneziaWG версии каскада нет в копии для нового сервера' "${missing[*]}" \
+            'на ENTRY: kalimera-deploy --resume; если их нет и после него, PPA уже отдаёт другую версию: kalimera-deploy --resume --update-amneziawg'
+    elif (( found )); then
+        add OK 'пакеты AmneziaWG версии каскада сохранены для нового сервера' "пакетов $found"
+    fi
+}
+
 # Строка о TLS-сертификате каскада из последней проверки kalimera-updates на FRONT.
 # Срок виден всегда, а не только при замечании: по нему сводка составляет группу
 # «СЕРТИФИКАТЫ». Остаток дней считается на момент отчёта, до конца дня окончания.
@@ -802,6 +834,7 @@ main() {
             check_controller_backup
             check_front_copy
             check_dns_api
+            check_package_copy
             check_ru_proxy
             check_proxy_refusals
             check_soax_balance

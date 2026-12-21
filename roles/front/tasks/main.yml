@@ -457,6 +457,13 @@
     mode: "0755"
   when: front_relay_enabled | default(false) | bool
 
+- name: "Копия на управляющем узле: релиз Xray-core для нового сервера"
+  ansible.builtin.include_tasks: "{{ role_path }}/../common/tasks/package-seed.yml"
+  vars:
+    package_seed_dest: "{{ front_xray_package_cache }}"
+    package_seed_checksum: "{{ front_xray_packages[ansible_architecture].checksum }}"
+  when: front_relay_enabled | default(false) | bool
+
 - name: "Скачивание: закреплённый релиз Xray-core"
   ansible.builtin.get_url:
     url: "{{ front_xray_packages[ansible_architecture].url }}"
@@ -470,6 +477,14 @@
   retries: 3
   delay: 10
   until: front_xray_package_download is succeeded
+  when: front_relay_enabled | default(false) | bool
+
+- name: "Копия на управляющем узле: сохранение релиза Xray-core"
+  ansible.builtin.include_tasks: "{{ role_path }}/../common/tasks/package-keep.yml"
+  vars:
+    package_seed_dest: "{{ front_xray_package_cache }}"
+    package_seed_checksum: "{{ front_xray_packages[ansible_architecture].checksum }}"
+    package_seed_refresh: "{{ front_xray_package_download is changed }}"
   when: front_relay_enabled | default(false) | bool
 
 - name: "Создание: временный каталог распаковки Xray-core"

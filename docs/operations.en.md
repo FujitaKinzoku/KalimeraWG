@@ -344,6 +344,70 @@ carries the traffic, and the server is replaced.
   `unreachable` backstop route, and a filter rule does not let such a packet
   out through WAN even when the policy routing rule itself is gone.
 
+## Losing an EXIT or FRONT
+
+A server that is lost (removed by the hoster, does not boot, its address is
+blocked) is replaced with a new one by a single command on ENTRY. You need a
+new server with a clean Ubuntu 24.04 and its address; the installer does the
+rest.
+
+| What is lost | Command on ENTRY | What stays the same |
+|---|---|---|
+| An EXIT: primary, standby or third | `kalimera-deploy --resume --replace-exit` | addresses inside the tunnel, ports, client configs; traffic goes through another EXIT meanwhile |
+| FRONT | `kalimera-deploy --resume --restore-front` | the domain, CDN settings, VLESS profiles and subscription links (from the copy on ENTRY) |
+| Two servers at once | the same commands, one at a time: the installer names the server that does not answer and asks whether to go on without it | |
+
+Details (in Russian): [standby-exit.md](standby-exit.md) and
+[front-relay.md](front-relay.md).
+
+Worth doing in advance, while every server works:
+
+- store the DNS provider API token, so that the installer changes A records
+  itself when a server is replaced ([dns-api.md](dns-api.md)); without the
+  token the owner changes the record;
+- make sure `cascade-check` on ENTRY shows a fresh copy of the FRONT state and
+  a working API token;
+- keep the ENTRY address, its SSH port and the sudo password at hand: the
+  replacement commands ask for it.
+
+### Packages for a new server
+
+A new server gets the same program versions the cascade runs. It used to
+download them from the internet itself: Xray, sing-box, usque and wgcf from
+GitHub releases, AmneziaWG from the PPA. The PPA keeps only the latest version:
+after its next release the previous one is gone, and replacing an EXIT would
+stop at installing AmneziaWG.
+
+Now every server hands a downloaded package over to the controller, and a new
+server takes it from there:
+
+- pinned archives and packages are kept under the name of their checksum from
+  the inventory. The copy is not trusted blindly: the same task that would
+  download the package checks the sum; a spoiled file is downloaded again;
+- AmneziaWG packages of the installed version are saved on every apply. They
+  are installed from the copy only when the needed version is neither on the
+  server nor in the PPA, and only as a complete set;
+- the PPA key comes from the copy as well and is checked by its full fingerprint.
+
+A server that has everything installed does not depend on the copy: a file it
+already has is never replaced from it. Only a server that lacks the package
+takes the copy. A copy whose checksum does not match (an interrupted transfer,
+a full disk) is replaced with the good package from a server on the next apply,
+with no action from the owner. Before AmneziaWG packages are installed from the
+copy, each one is read in full and must name the cascade's package and version.
+
+The copy lives on the controller in `~/.local/share/awg-iac/package-cache/`.
+It is not part of the controller state backup: the packages are public and
+large. It fills itself during an ordinary `kalimera-deploy --resume`; after the
+cascade is updated to a version with this feature, running it once is enough.
+
+What the copy does not cover: dependencies from the Ubuntu archive (dkms, build
+tools) and the PPA index itself still come from the internet, and so do the
+ble.sh sources for the terminal. If the copy has no complete set of AmneziaWG
+packages and the PPA no longer serves the cascade version, the installer stops
+and names the way out: update AmneziaWG on the cascade
+(`kalimera-deploy --resume --update-amneziawg`) and repeat the command.
+
 ## Losing ENTRY
 
 ENTRY is the only place that holds the cascade inventory, the
