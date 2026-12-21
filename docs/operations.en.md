@@ -389,6 +389,13 @@ server takes it from there:
   server nor in the PPA, and only as a complete set;
 - the PPA key comes from the copy as well and is checked by its full fingerprint.
 
+A server that has everything installed does not depend on the copy: a file it
+already has is never replaced from it. Only a server that lacks the package
+takes the copy. A copy whose checksum does not match (an interrupted transfer,
+a full disk) is replaced with the good package from a server on the next apply,
+with no action from the owner. Before AmneziaWG packages are installed from the
+copy, each one is read in full and must name the cascade's package and version.
+
 The copy lives on the controller in `~/.local/share/awg-iac/package-cache/`.
 It is not part of the controller state backup: the packages are public and
 large. It fills itself during an ordinary `kalimera-deploy --resume`; after the

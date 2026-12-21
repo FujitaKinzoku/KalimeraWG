@@ -212,6 +212,7 @@
   vars:
     package_seed_dest: "{{ sing_box_package_cache }}"
     package_seed_checksum: "{{ entry_sing_box_packages[ansible_architecture].checksum }}"
+    package_seed_refresh: "{{ sing_box_package_download is changed }}"
   when: entry_ru_proxy_enabled | bool or reality_fallback_enabled | default(false) | bool
 
 # Установленная версия всегда та, что закреплена в inventory. Без

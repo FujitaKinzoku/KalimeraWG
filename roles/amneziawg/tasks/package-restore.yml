@@ -12,40 +12,51 @@
 # PPA. Тогда из копии ставится весь набор: пакеты одной сборки не смешиваются с
 # пакетами другой. Пакеты попали в копию с сервера, который установил их из
 # подписанного PPA.
-- name: Версии пакетов AmneziaWG, которые отдаёт PPA
-  ansible.builtin.command:
-    argv: [/usr/bin/apt-cache, madison, "{{ item.split('=')[0] }}"]
-  loop: "{{ amneziawg_resolved_packages }}"
-  register: amneziawg_offered_versions
-  changed_when: false
-  failed_when: false
-
+#
+# На сервере, где нужные версии уже установлены, выполняется один запрос к dpkg:
+# остальные задачи пропускаются.
+#
+# Состояние пакета печатается вместе с версией: «ii» - установлен. Пакет,
+# который удалён, но оставил настройки, свою прежнюю версию тоже называет.
 - name: Версии пакетов AmneziaWG, которые уже установлены
   ansible.builtin.command:
-    argv: [/usr/bin/dpkg-query, -W, "-f=${Package}=${Version}", "{{ item.split('=')[0] }}"]
-  loop: "{{ amneziawg_resolved_packages }}"
+    argv: >-
+      {{ ['/usr/bin/dpkg-query', '-W', amneziawg_status_format]
+         + (amneziawg_resolved_packages | map('regex_replace', '=.*$', '') | list) }}
+  vars:
+    amneziawg_status_format: "-f=${db:Status-Abbrev}${Package}=${Version}\n"
   register: amneziawg_present_versions
   changed_when: false
   failed_when: false
 
-- name: Сброс списка версий AmneziaWG, которых нет в PPA
+- name: Версии AmneziaWG, которых на сервере ещё нет
   ansible.builtin.set_fact:
+    amneziawg_absent_packages: >-
+      {{ amneziawg_resolved_packages
+         | reject('in', amneziawg_present_versions.stdout_lines | default([])
+                        | select('match', '^ii ') | map('regex_replace', '^ii +', '') | list)
+         | list }}
     amneziawg_missing_packages: []
     amneziawg_cached_packages: []
+
+- name: Версии пакетов AmneziaWG, которые отдаёт PPA
+  ansible.builtin.command:
+    argv: [/usr/bin/apt-cache, madison, "{{ item.split('=')[0] }}"]
+  loop: "{{ amneziawg_absent_packages }}"
+  register: amneziawg_offered_versions
+  changed_when: false
+  failed_when: false
 
 - name: Версии AmneziaWG, которых нет ни на сервере, ни в PPA
   ansible.builtin.set_fact:
     amneziawg_missing_packages: "{{ amneziawg_missing_packages + [item.item] }}"
   loop: "{{ amneziawg_offered_versions.results }}"
   loop_control:
-    index_var: amneziawg_position
     label: "{{ item.item }}"
-  when:
-    - (amneziawg_present_versions.results[amneziawg_position].stdout | default('') | trim) != item.item
-    - >-
-      item.item.split('=')[1] not in
-      (item.stdout_lines | default([]) | select('search', '[|]') | map('split', '|')
-       | map(attribute=1) | map('trim') | list)
+  when: >-
+    item.item.split('=')[1] not in
+    (item.stdout_lines | default([]) | select('search', '[|]') | map('split', '|')
+     | map(attribute=1) | map('trim') | list)
 
 - name: Поиск пакетов AmneziaWG в копии на управляющем узле
   ansible.builtin.set_fact:
@@ -91,6 +102,54 @@
   loop: "{{ amneziawg_cached_packages }}"
   loop_control:
     label: "{{ item | basename }}"
+  when: amneziawg_missing_packages | length > 0
+
+# Имя файла копии ничего не доказывает: передача могла оборваться, а файл -
+# оказаться не тем. Перед установкой каждый пакет называет себя сам, и набор
+# должен совпасть с версиями каскада.
+- name: Чтение имени и версии пакетов AmneziaWG из копии
+  ansible.builtin.command:
+    argv:
+      - /usr/bin/dpkg-deb
+      - --field
+      - "{{ amneziawg_package_store_dir }}/{{ item | basename }}"
+      - Package
+      - Version
+  loop: "{{ amneziawg_cached_packages }}"
+  loop_control:
+    label: "{{ item | basename }}"
+  register: amneziawg_cached_fields
+  changed_when: false
+  failed_when: false
+  when: amneziawg_missing_packages | length > 0
+
+- name: Чтение пакетов AmneziaWG из копии целиком
+  ansible.builtin.command:
+    argv: [/usr/bin/dpkg-deb, --contents, "{{ amneziawg_package_store_dir }}/{{ item | basename }}"]
+  loop: "{{ amneziawg_cached_packages }}"
+  loop_control:
+    label: "{{ item | basename }}"
+  register: amneziawg_cached_contents
+  changed_when: false
+  failed_when: false
+  no_log: true
+  when: amneziawg_missing_packages | length > 0
+
+- name: Проверка, что пакеты из копии - версии каскада
+  ansible.builtin.assert:
+    quiet: true
+    that:
+      - amneziawg_cached_fields.results | map(attribute='rc') | reject('equalto', 0) | list | length == 0
+      - amneziawg_cached_contents.results | map(attribute='rc') | reject('equalto', 0) | list | length == 0
+      - >-
+        (amneziawg_cached_fields.results | map(attribute='stdout_lines')
+         | map('map', 'regex_replace', '^[A-Za-z]+: *', '') | map('join', '=') | list | sort)
+        == (amneziawg_resolved_packages | sort)
+    fail_msg: >-
+      Пакеты AmneziaWG в копии на управляющем узле повреждены или не той версии
+      ({{ amneziawg_cached_packages | map('basename') | join(', ') }}). Удалите их на
+      управляющем узле из каталога {{ amneziawg_controller_store }} и повторите
+      команду: пакеты заново придут с работающего сервера.
   when: amneziawg_missing_packages | length > 0
 
 # Зависимости (dkms и средства сборки) берутся из архива Ubuntu, как и при

@@ -484,6 +484,7 @@
   vars:
     package_seed_dest: "{{ front_xray_package_cache }}"
     package_seed_checksum: "{{ front_xray_packages[ansible_architecture].checksum }}"
+    package_seed_refresh: "{{ front_xray_package_download is changed }}"
   when: front_relay_enabled | default(false) | bool
 
 - name: "Создание: временный каталог распаковки Xray-core"

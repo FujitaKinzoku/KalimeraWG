@@ -281,6 +281,7 @@
   vars:
     package_seed_dest: "{{ exit_warp_masque_archive_path }}"
     package_seed_checksum: "{{ exit_warp_masque_packages[ansible_architecture].checksum }}"
+    package_seed_refresh: "{{ exit_warp_masque_download is changed }}"
   when:
     - awg_node_role == 'exit'
     - exit_warp_enabled | bool

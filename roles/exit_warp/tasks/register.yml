@@ -25,12 +25,14 @@
         owner: root
         group: root
         mode: "0755"
+      register: exit_warp_wgcf_download
 
     - name: "Копия на управляющем узле: сохранение программы wgcf"
       ansible.builtin.include_tasks: "{{ role_path }}/../common/tasks/package-keep.yml"
       vars:
         package_seed_dest: "{{ exit_warp_wgcf_path }}"
         package_seed_checksum: "{{ exit_warp_wgcf_packages[ansible_architecture].checksum }}"
+        package_seed_refresh: "{{ exit_warp_wgcf_download is changed }}"
 
     - name: Очистка временного каталога регистрации WARP
       ansible.builtin.file:

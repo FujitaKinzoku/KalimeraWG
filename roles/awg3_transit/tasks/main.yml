@@ -100,6 +100,7 @@
   vars:
     package_seed_dest: "{{ awg3_cache_root }}/{{ awg3_go_archives[ansible_architecture].filename }}"
     package_seed_checksum: "{{ awg3_go_archives[ansible_architecture].checksum }}"
+    package_seed_refresh: "{{ awg3_go_archive_download is changed }}"
   when: awg3_transit_enabled | bool
 
 - name: "Распаковка закреплённого компилятора Go"

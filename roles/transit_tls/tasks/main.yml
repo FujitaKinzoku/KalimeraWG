@@ -103,6 +103,7 @@
   vars:
     package_seed_dest: "{{ transit_tls_package_cache }}"
     package_seed_checksum: "{{ transit_tls_package.checksum }}"
+    package_seed_refresh: "{{ transit_tls_package_download is changed }}"
   when: transit_tls_enabled | bool
 
 # allow_downgrade: версия всегда та, что закреплена в inventory, в том числе

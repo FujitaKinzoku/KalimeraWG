@@ -92,6 +92,7 @@
   vars:
     package_seed_dest: "{{ amneziawg_ppa_keyring_path }}"
     package_seed_checksum: "gpg:{{ amneziawg_ppa_fingerprint | lower }}"
+    package_seed_refresh: "{{ amneziawg_ppa_key_download is changed }}"
 
 - name: Подключение PPA AmneziaWG через отдельный Signed-By keyring
   ansible.builtin.template:

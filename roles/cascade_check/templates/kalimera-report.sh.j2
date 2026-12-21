@@ -471,7 +471,7 @@ check_package_copy() {
     done <"$awg_package_lock"
     if (( ${#missing[@]} )); then
         add WARN 'пакетов AmneziaWG версии каскада нет в копии для нового сервера' "${missing[*]}" \
-            'на ENTRY: kalimera-deploy --resume; без копии новый EXIT ставится, только пока эту версию отдаёт PPA'
+            'на ENTRY: kalimera-deploy --resume; если их нет и после него, PPA уже отдаёт другую версию: kalimera-deploy --resume --update-amneziawg'
     elif (( found )); then
         add OK 'пакеты AmneziaWG версии каскада сохранены для нового сервера' "пакетов $found"
     fi

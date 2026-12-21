@@ -79,6 +79,9 @@ class WiringTests(unittest.TestCase):
                     self.assertEqual(step["vars"]["package_seed_checksum"], module["checksum"])
                     self.assertEqual(step.get("when"), download.get("when"))
                 self.assertEqual(before["vars"].get("package_seed_mode", "0644"), module["mode"])
+                # Пакет, который пришлось скачать заново, заменяет копию.
+                self.assertEqual(after["vars"]["package_seed_refresh"],
+                                 "{{ %s is changed }}" % download["register"])
 
     def test_no_pinned_download_is_left_without_the_copy(self) -> None:
         covered = {path for path, _name in self.SITES} | {"roles/exit_warp/tasks/register.yml",
@@ -119,8 +122,17 @@ class WiringTests(unittest.TestCase):
         # Каталог состояния контроллера - .../awg-iac/production: копия пакетов рядом, не внутри.
         self.assertNotIn("/production/", defaults["kalimera_package_cache_dir"])
         # Неудача сохранения копии не останавливает deploy.
-        for keep in yaml.safe_load(KEEP.read_text(encoding="utf-8")):
-            self.assertIs(keep["failed_when"], False)
+        keep = yaml.safe_load(KEEP.read_text(encoding="utf-8"))
+        for task in keep[:3]:
+            self.assertIs(task["failed_when"], False)
+        self.assertIn("ansible.builtin.debug", keep[3])
+        # Сумма копии считается на управляющем узле, а пакет передаётся без
+        # повышения прав: с ним файл читался бы в память целиком.
+        self.assertEqual((keep[0]["delegate_to"], keep[0]["become"]), ("localhost", False))
+        self.assertIs(keep[2]["become"], False)
+        # Файл, который на сервере уже есть, копией не заменяется.
+        seed = yaml.safe_load(SEED.read_text(encoding="utf-8"))
+        self.assertIs(seed[0]["ansible.builtin.copy"]["force"], False)
 
     def test_registered_server_gives_its_registration_tool_too(self) -> None:
         # Давно зарегистрированный EXIT программу wgcf больше не скачивает: она
@@ -207,28 +219,43 @@ class RealAnsibleCase(unittest.TestCase):
         self.server = self.work / "server"
         self.server.mkdir()
 
-    def play(self, tasks: list, variables: dict, expect: int = 0) -> str:
-        def strip(items: list) -> None:
-            for task in items:
-                for key, value in task.items():
-                    if key.startswith("ansible.builtin.") and isinstance(value, dict):
-                        value.pop("owner", None)
-                        value.pop("group", None)
-                for part in ("block", "rescue", "always"):
-                    strip(task.get(part) or [])
+    @staticmethod
+    def unowned(items: list) -> list:
+        """Те же задачи без владельца root: стенд работает без прав root."""
+        for task in items:
+            for key, value in task.items():
+                if key.startswith("ansible.builtin.") and isinstance(value, dict):
+                    value.pop("owner", None)
+                    value.pop("group", None)
+            for part in ("block", "rescue", "always"):
+                RealAnsibleCase.unowned(task.get(part) or [])
+        return items
 
-        strip(tasks)
-        document = [{"name": "Стенд", "hosts": "localhost", "connection": "local", "gather_facts": False,
+    def play(self, tasks: list, variables: dict, expect: int | None = 0, roles: list | None = None,
+             hosts: tuple[str, ...] = ("localhost",)) -> str:
+        """Выполнить задачи (или роли из каталога стенда) настоящим Ansible на местных «серверах».
+
+        expect - ожидаемый код завершения; None - код не важен.
+        """
+        self.unowned(tasks)
+        # Под root задачи идут с повышением прав, как на серверах каскада: так
+        # проверяется и передача файла через память (fetch с become).
+        document = [{"name": "Стенд", "hosts": "all", "connection": "local", "gather_facts": False,
+                     "become": os.geteuid() == 0,
                      "vars": {"kalimera_package_cache_dir": str(self.cache), **variables}, "tasks": tasks}]
+        if roles:
+            document[0]["roles"] = roles
         path = self.work / "play.yml"
         path.write_text(yaml.safe_dump(document, allow_unicode=True, sort_keys=False), encoding="utf-8")
         environment = dict(os.environ, ANSIBLE_NOCOLOR="1", ANSIBLE_LOCALHOST_WARNING="False",
                            ANSIBLE_INVENTORY_UNPARSED_WARNING="False", ANSIBLE_HOME=str(self.work / "home"),
-                           ANSIBLE_LOCAL_TEMP=str(self.work / "tmp"), ANSIBLE_REMOTE_TEMP=str(self.work / "tmp"))
-        result = subprocess.run([ANSIBLE_PLAYBOOK, "-i", "localhost,", str(path)], capture_output=True, text=True,
-                                cwd=self.work, env=environment, timeout=300, check=False)
+                           ANSIBLE_LOCAL_TEMP=str(self.work / "tmp"), ANSIBLE_REMOTE_TEMP=str(self.work / "tmp"),
+                           ANSIBLE_ROLES_PATH=str(self.work / "roles"))
+        result = subprocess.run([ANSIBLE_PLAYBOOK, "-i", ",".join(hosts) + ",", str(path)], capture_output=True,
+                                text=True, cwd=self.work, env=environment, timeout=300, check=False)
         text = result.stdout + result.stderr
-        self.assertEqual(result.returncode, expect, text[-3000:])
+        if expect is not None:
+            self.assertEqual(result.returncode, expect, text[-3000:])
         return text
 
     @staticmethod
@@ -291,6 +318,23 @@ class ArchiveTests(RealAnsibleCase):
         self.play(self.load(SEED) + [self.download(dest, source.as_uri())], self.variables(dest))
         self.assertEqual(dest.read_bytes(), self.content)
 
+    def test_spoiled_copy_never_replaces_a_file_the_server_already_has(self) -> None:
+        # Найдено независимой проверкой: копия заменяла файл на каждом сервере при
+        # каждом запуске. Оборванная копия затирала бы исправный пакет, и сервер,
+        # которому раньше ничего не было нужно, начинал зависеть от источника.
+        self.cache.mkdir(parents=True)
+        self.cached.write_bytes(b"cut short")
+        dest = self.server / "package.bin"
+        dest.write_bytes(self.content)
+        # Источник недоступен, и он не нужен: пакет на сервере цел.
+        self.play(self.load(SEED) + [self.download(dest)] + self.load(KEEP), self.variables(dest))
+        self.assertEqual(dest.read_bytes(), self.content)
+        # Копия при этом исправлена с этого же сервера: её сумма сверена на
+        # управляющем узле и не сошлась с именем файла.
+        self.assertEqual(self.cached.read_bytes(), self.content)
+        again = self.play(self.load(SEED) + [self.download(dest)] + self.load(KEEP), self.variables(dest))
+        self.assertIn("changed=0", again)
+
     def test_switch_and_odd_checksum_leave_everything_as_before(self) -> None:
         source = self.work / "source.bin"
         source.write_bytes(self.content)
@@ -322,6 +366,36 @@ class ArchiveTests(RealAnsibleCase):
         self.play(self.load(KEEP), {"package_seed_dest": str(key), "package_seed_checksum": fingerprint})
         self.assertEqual((self.cache / fingerprint.replace(":", "-")).read_text(encoding="utf-8"), "KEY\n")
 
+    def test_copy_that_failed_the_check_is_replaced_after_the_download(self) -> None:
+        # Испорченная копия: сервер скачивает пакет заново, и копия заменяется.
+        # Иначе она так и осталась бы испорченной до дня, когда источник недоступен.
+        self.cache.mkdir(parents=True)
+        self.cached.write_bytes(b"cut short")
+        source = self.work / "source.bin"
+        source.write_bytes(self.content)
+        dest = self.server / "package.bin"
+        download = dict(self.download(dest, source.as_uri()), register="package_download")
+        self.play(self.load(SEED) + [download] + self.load(KEEP),
+                  self.variables(dest, package_seed_refresh="{{ package_download is changed }}"))
+        self.assertEqual(dest.read_bytes(), self.content)
+        self.assertEqual(self.cached.read_bytes(), self.content)
+        # Обычный запуск после этого на сервере не выполняет ничего: копия на месте.
+        log = self.play(self.load(SEED) + [download] + self.load(KEEP),
+                        self.variables(dest, package_seed_refresh="{{ package_download is changed }}"))
+        self.assertIn("changed=0", log)
+        self.assertIn("skipping", log.split("Сумма пакета перед сохранением копии")[1].split("TASK")[0])
+
+    def test_servers_with_the_same_package_give_it_one_at_a_time(self) -> None:
+        # Один пакет стоит на нескольких серверах, а задачи идут на них сразу:
+        # первый пополняет копию, остальные видят её и ничего не передают.
+        dest = self.server / "package.bin"
+        dest.write_bytes(self.content)
+        log = self.play(self.load(KEEP), self.variables(dest), hosts=("exit-1", "exit-2", "exit-3"))
+        self.assertEqual(self.cached.read_bytes(), self.content)
+        fetch = log.split("TASK [Копия пакета на управляющем узле")[1].split("TASK [")[0]
+        self.assertEqual((fetch.count("changed: ["), fetch.count("skipping: [")), (1, 2))
+        self.assertIs(self.load(KEEP)[2]["throttle"], 1)
+
     def test_program_keeps_its_mode(self) -> None:
         self.cache.mkdir(parents=True)
         self.cached.write_bytes(self.content)
@@ -330,7 +404,25 @@ class ArchiveTests(RealAnsibleCase):
         self.assertEqual(dest.stat().st_mode & 0o777, 0o755)
 
 
-@unittest.skipUnless(shutil.which("dpkg-query") and shutil.which("apt-cache"), "нужны dpkg-query и apt-cache")
+def build_package(directory: Path, name: str, version: str, architecture: str = "all",
+                  file_name: str | None = None) -> Path:
+    """Настоящий пакет Debian с названными именем и версией; имя файла - как в кэше apt."""
+    with tempfile.TemporaryDirectory() as scratch:
+        tree = Path(scratch) / "package"
+        (tree / "DEBIAN").mkdir(parents=True)
+        (tree / "DEBIAN" / "control").write_text(
+            f"Package: {name}\nVersion: {version}\nArchitecture: {architecture}\n"
+            "Maintainer: test <test@example.com>\nDescription: test package\n", encoding="utf-8")
+        os.chmod(tree / "DEBIAN", 0o755)
+        directory.mkdir(parents=True, exist_ok=True)
+        target = directory / (file_name or f"{name}_{version.replace(':', '%3a')}_{architecture}.deb")
+        subprocess.run(["dpkg-deb", "--root-owner-group", "--build", str(tree), str(target)],
+                       check=True, capture_output=True)
+    return target
+
+
+@unittest.skipUnless(shutil.which("dpkg-query") and shutil.which("apt-cache") and shutil.which("dpkg-deb"),
+                     "нужны dpkg-query, dpkg-deb и apt-cache")
 class AmneziawgTests(RealAnsibleCase):
     """Пакеты AmneziaWG: хранилище, копия и установка из копии, когда версии нет в PPA."""
 
@@ -354,6 +446,8 @@ class AmneziawgTests(RealAnsibleCase):
             "amneziawg_deb_architecture": "amd64",
             # Вместо apt-get: записать, что было бы установлено.
             "amneziawg_local_install_argv": ["/bin/sh", "-c", f'printf "%s\\n" "$@" > {self.log}', "install"],
+            # Настоящая команда: для имён, которых нет в источниках, она отказывает сразу.
+            "amneziawg_download_argv": ["/usr/bin/apt-get", "download"],
             **extra,
         }
 
@@ -369,24 +463,83 @@ class AmneziawgTests(RealAnsibleCase):
         # Повторный запуск ничего не копирует заново.
         again = self.play(self.load(STORE), self.variables())
         self.assertIn("changed=0", again)
+        # Копия на управляющем узле испорчена (оборванная передача): сервер
+        # заменяет её своим пакетом без чьего-либо участия.
+        (self.cache / "amneziawg" / self.files[0]).write_bytes(b"cut")
+        self.play(self.load(STORE), self.variables())
+        self.assertEqual((self.cache / "amneziawg" / self.files[0]).read_bytes(), self.files[0].encode())
+
+    def test_download_that_was_cut_short_does_not_reach_the_store(self) -> None:
+        # Кэш apt очищен, пакет скачивается из PPA. Оборванная загрузка не оставляет
+        # в хранилище файла, который потом приняли бы за пакет: ни откат, ни новый
+        # сервер его не получат.
+        whole = build_package(self.work / "ppa", "kalimera-test-wg", "1.0-1")
+        cases = (
+            (["/bin/sh", "-c", 'cp "$0" .', str(whole)], [self.files[0]]),
+            (["/bin/sh", "-c", 'head -c 40 "$0" > kalimera-test-wg_1.0-1_all.deb', str(whole)], []),
+        )
+        for argv, expected in cases:
+            with self.subTest(expected=expected):
+                shutil.rmtree(self.store, ignore_errors=True)
+                shutil.rmtree(self.cache, ignore_errors=True)
+                log = self.play(self.load(STORE), self.variables(amneziawg_download_argv=argv))
+                self.assertEqual(sorted(path.name for path in self.store.iterdir()), expected)
+                controller = self.cache / "amneziawg"
+                self.assertEqual(sorted(path.name for path in controller.iterdir()) if controller.exists() else [],
+                                 expected)
+                self.assertNotIn("Пакеты AmneziaWG не сохранены", log)
+        # Одна команда на все недостающие пакеты и короткое ожидание.
+        defaults = yaml.safe_load((ROOT / "roles/amneziawg/defaults/main.yml").read_text(encoding="utf-8"))
+        self.assertEqual(defaults["amneziawg_download_argv"][:2], ["/usr/bin/apt-get", "download"])
+        self.assertIn("Acquire::https::Timeout=15", defaults["amneziawg_download_argv"])
+        self.assertIn("Acquire::Retries=0", defaults["amneziawg_download_argv"])
+
+    def controller_set(self) -> Path:
+        """Копия на управляющем узле: настоящие пакеты версий каскада."""
+        controller = self.cache / "amneziawg"
+        build_package(controller, "kalimera-test-wg", "1.0-1")
+        build_package(controller, "kalimera-test-wg-dkms", "1.0-1")
+        build_package(controller, "kalimera-test-wg-tools", "2:1.0-1", "amd64")
+        self.assertEqual(sorted(path.name for path in controller.iterdir()), sorted(self.files))
+        return controller
 
     def test_new_server_installs_the_whole_set_from_the_copy(self) -> None:
-        controller = self.cache / "amneziawg"
-        controller.mkdir(parents=True)
-        for name in self.files:
-            (controller / name).write_bytes(name.encode())
+        controller = self.controller_set()
         # Пакет другой архитектуры и другой версии новому серверу не подходят.
-        (controller / "kalimera-test-wg-tools_2%3a1.0-1_arm64.deb").write_bytes(b"arm64")
-        (controller / "kalimera-test-wg_0.9-1_all.deb").write_bytes(b"old")
+        build_package(controller, "kalimera-test-wg-tools", "2:1.0-1", "arm64")
+        build_package(controller, "kalimera-test-wg", "0.9-1")
         self.play(self.load(RESTORE), self.variables())
         installed = self.log.read_text(encoding="utf-8").split()
         self.assertEqual(installed, [str(self.store / name) for name in self.files])
         self.assertEqual(sorted(path.name for path in self.store.iterdir()), sorted(self.files))
 
+    def test_file_in_the_copy_must_be_the_package_its_name_says(self) -> None:
+        # Имя файла ничего не доказывает: передача могла оборваться, а под именем
+        # нужной версии мог оказаться другой пакет. Такой набор не ставится.
+        for spoil in ("cut", "empty", "other-version", "other-package"):
+            with self.subTest(spoil=spoil):
+                shutil.rmtree(self.cache, ignore_errors=True)
+                shutil.rmtree(self.store, ignore_errors=True)
+                controller = self.controller_set()
+                target = controller / self.files[1]
+                if spoil == "cut":
+                    # Заголовок с именем и версией цел, оборвано содержимое.
+                    target.write_bytes(target.read_bytes()[:-60])
+                elif spoil == "empty":
+                    target.write_bytes(b"")
+                elif spoil == "other-version":
+                    build_package(controller, "kalimera-test-wg-dkms", "0.9-1", file_name=self.files[1])
+                else:
+                    build_package(controller, "something-else", "1.0-1", file_name=self.files[1])
+                log = self.play(self.load(RESTORE), self.variables(), expect=2)
+                self.assertIn("повреждены или не той версии", log)
+                self.assertIn("пакеты заново придут с работающего сервера", log)
+                self.assertFalse(self.log.exists(), "набор с чужим файлом не ставится")
+
     def test_incomplete_copy_stops_with_the_way_out(self) -> None:
         controller = self.cache / "amneziawg"
         controller.mkdir(parents=True)
-        (controller / self.files[0]).write_bytes(b"x")
+        build_package(controller, "kalimera-test-wg", "1.0-1")
         log = self.play(self.load(RESTORE), self.variables(), expect=2)
         self.assertIn("PPA AmneziaWG больше не отдаёт версию каскада", log)
         self.assertIn("kalimera-deploy --resume --update-amneziawg", log)
@@ -403,6 +556,22 @@ class AmneziawgTests(RealAnsibleCase):
         self.assertFalse(self.log.exists())
         self.assertFalse(self.store.exists())
         self.assertIn("changed=0", log)
+        # На таком сервере выполняется один запрос к dpkg: к источникам пакетов
+        # обращаться незачем.
+        self.assertNotIn("(item=", log.split("Версии пакетов AmneziaWG, которые отдаёт PPA")[1].split("TASK")[0])
+
+    def test_package_that_only_left_its_settings_is_not_taken_for_installed(self) -> None:
+        # Пакет удалён, но не вычищен: dpkg по-прежнему называет его версию.
+        # Настоящий вывод dpkg-query этой системы с таким состоянием.
+        listing = subprocess.run(["dpkg-query", "-W", "-f=${db:Status-Abbrev}${Package}=${Version}\n"],
+                                 capture_output=True, text=True, check=True).stdout.splitlines()
+        self.assertTrue(any(line.startswith("ii ") for line in listing))
+        removed = next((line for line in listing if line.startswith("rc ")), "")
+        if not removed:
+            self.skipTest("в этой системе нет пакета в состоянии «удалён, настройки остались»")
+        log = self.play(self.load(RESTORE), self.variables(amneziawg_resolved_packages=[removed[3:].strip()]),
+                        expect=None)
+        self.assertIn("(item=", log.split("Версии пакетов AmneziaWG, которые отдаёт PPA")[1].split("TASK")[0])
 
     def test_version_the_source_still_offers_is_left_to_apt(self) -> None:
         # Настоящий вывод apt-cache madison: пакет не установлен, но источник его
@@ -425,6 +594,181 @@ class AmneziawgTests(RealAnsibleCase):
         log = self.play(self.load(RESTORE), self.variables(
             amneziawg_resolved_packages=[offered.split("=")[0] + "=0.0.0-never"]), expect=2)
         self.assertIn("PPA AmneziaWG больше не отдаёт версию каскада", log)
+
+
+@unittest.skipUnless(shutil.which("dpkg-query"), "нужен dpkg-query")
+class RoleContextTests(RealAnsibleCase):
+    """Новые задачи включаются из настоящих файлов ролей, в окружении роли.
+
+    Общие файлы подключаются по пути от каталога роли
+    ({{ role_path }}/../common/tasks/...), а файлы роли amneziawg - по имени.
+    Проверка синтаксиса playbook такие включения не загружает: ошибка в пути
+    или в переданных переменных остановила бы обычный deploy уже на сервере.
+    Здесь из каждой роли берутся её настоящие задачи - копия, загрузка,
+    сохранение копии - и выполняются настоящим Ansible как роль.
+    """
+
+    PACKAGES = {
+        # роль: (файл задач, задача загрузки, переменные места и суммы)
+        "front": ("main.yml", "Скачивание: закреплённый релиз Xray-core"),
+        "sing_box": ("main.yml", "Загрузка: прокси sing-box - этап 4"),
+        "transit_tls": ("main.yml", "Загрузка закреплённого пакета sing-box"),
+        "exit_warp": ("main.yml", "Загрузка закреплённого выпуска usque"),
+        "awg3_transit": ("main.yml", "Загрузка закреплённого компилятора Go"),
+    }
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.roles = self.work / "roles"
+        # Общие файлы лежат там же, где в проекте: рядом с ролями, в roles/common/tasks.
+        # Это те же задачи без владельца root: стенд работает без прав root.
+        (self.roles / "common" / "tasks").mkdir(parents=True)
+        for source in (SEED, KEEP):
+            (self.roles / "common" / "tasks" / source.name).write_text(
+                yaml.safe_dump(self.unowned(self.load(source)), allow_unicode=True, sort_keys=False),
+                encoding="utf-8")
+        for role, (file_name, download) in self.PACKAGES.items():
+            tasks = WiringTests.flat(self.load(ROOT / "roles" / role / "tasks" / file_name))
+            index = next(position for position, task in enumerate(tasks) if task.get("name") == download)
+            chosen = tasks[index - 1:index + 2]
+            if role == "exit_warp":
+                # Программа wgcf: три задачи из попытки регистрации и сохранение с
+                # уже зарегистрированного сервера.
+                register = WiringTests.flat(self.load(ROOT / "roles/exit_warp/tasks/register.yml"))
+                position = next(index for index, task in enumerate(register)
+                                if task.get("name") == "Загрузка закреплённой программы wgcf")
+                attempt = register[position - 1:position + 2]
+                for task in attempt:
+                    # В роли эти задачи стоят внутри попытки регистрации, которая
+                    # подключается только при включённом выходе через WARP.
+                    task["when"] = ["awg_node_role == 'exit'", "exit_warp_enabled | bool"]
+                chosen = chosen + attempt + [
+                    task for task in tasks
+                    if task.get("name") == "Копия на управляющем узле: программа wgcf с зарегистрированного сервера"]
+            self.write_role(role, chosen)
+        amneziawg = self.load(ROOT / "roles/amneziawg/tasks/main.yml")
+        wanted = (
+            "Копия на управляющем узле: ключ PPA AmneziaWG для нового сервера",
+            "Копия на управляющем узле: сохранение ключа PPA AmneziaWG",
+            "Пакеты AmneziaWG из копии на управляющем узле, если версии каскада уже нет в PPA",
+            "Пакеты установленной версии AmneziaWG - в хранилище и на управляющий узел",
+        )
+        self.write_role("amneziawg", [task for task in amneziawg if task.get("name") in wanted])
+        for name in ("package-restore.yml", "package-store.yml"):
+            tasks = self.unowned(self.load(ROOT / "roles/amneziawg/tasks" / name))
+            (self.roles / "amneziawg" / "tasks" / name).write_text(
+                yaml.safe_dump(tasks, allow_unicode=True, sort_keys=False), encoding="utf-8")
+        self.bash = subprocess.run(["dpkg-query", "-W", "-f=${Version}", "bash"], capture_output=True, text=True,
+                                   check=True).stdout.strip()
+
+    def write_role(self, role: str, tasks: list) -> None:
+        for task in tasks:
+            # Недоступный источник не ждёт повторов по десять секунд.
+            for key in ("retries", "delay", "until"):
+                task.pop(key, None)
+        directory = self.roles / role / "tasks"
+        directory.mkdir(parents=True)
+        (directory / "main.yml").write_text(
+            yaml.safe_dump(self.unowned(tasks), allow_unicode=True, sort_keys=False), encoding="utf-8")
+
+    def content(self, name: str) -> bytes:
+        return f"pinned {name} ".encode() * 512
+
+    def checksum(self, name: str) -> str:
+        return "sha256:" + hashlib.sha256(self.content(name)).hexdigest()
+
+    def variables(self, server: Path) -> dict:
+        """Переменные ролей: всё включено, источники недоступны, места - в каталоге «сервера»."""
+        def pinned(name: str) -> dict:
+            return {"x86_64": {"url": UNREACHABLE, "checksum": self.checksum(name)}}
+
+        return {
+            "ansible_architecture": "x86_64", "awg_node_role": "exit",
+            "front_relay_enabled": True, "front_xray_packages": pinned("xray"),
+            "front_xray_package_cache": str(server / "xray.zip"),
+            "entry_ru_proxy_enabled": True, "reality_fallback_enabled": False,
+            "entry_sing_box_packages": pinned("sing-box"), "sing_box_package_cache": str(server / "sing-box.deb"),
+            "transit_tls_enabled": True, "transit_tls_package": pinned("transit")["x86_64"],
+            "transit_tls_package_cache": str(server / "transit.deb"),
+            "exit_warp_enabled": True, "exit_warp_masque_enabled": True,
+            "exit_warp_masque_packages": pinned("usque"), "exit_warp_masque_archive_path": str(server / "usque.zip"),
+            "exit_warp_wgcf_packages": pinned("wgcf"), "exit_warp_wgcf_path": str(server / "wgcf"),
+            "awg3_transit_enabled": True, "awg3_cache_root": str(server),
+            "awg3_go_archives": {"x86_64": {"filename": "go.tar.gz", "checksum": self.checksum("go")}},
+            "amneziawg_ppa_keyring_path": str(server / "ppa.asc"),
+            "amneziawg_ppa_fingerprint": "75C9DD72C799870E310542E24166F2C257290828",
+            # Ключ на сервере уже верный: задача его загрузки пропущена.
+            "amneziawg_ppa_key_download": {"changed": False, "skipped": True},
+            "awg_package_refresh": False,
+            "amneziawg_resolved_packages": [f"bash={self.bash}"],
+            "amneziawg_package_store_dir": str(server / "store"),
+            "amneziawg_apt_archive_dir": str(server / "apt-archives"),
+            "amneziawg_controller_store": str(self.cache / "amneziawg"),
+            "amneziawg_deb_architecture": "amd64",
+            # Установка из копии здесь не нужна: если бы она началась, запуск упал бы.
+            "amneziawg_local_install_argv": ["/bin/false"],
+            # Вместо apt-get download: стенд не ходит в сеть.
+            "amneziawg_download_argv": ["/bin/true"],
+        }
+
+    FILES = {"xray": "xray.zip", "sing-box": "sing-box.deb", "transit": "transit.deb", "usque": "usque.zip",
+             "wgcf": "wgcf", "go": "go.tar.gz"}
+
+    def test_installed_server_fills_the_copy_and_a_new_server_is_built_from_it(self) -> None:
+        roles = ["front", "sing_box", "transit_tls", "exit_warp", "awg3_transit", "amneziawg"]
+        # Сервер, на котором всё установлено: первый обычный запуск после обновления
+        # каскада. Источники недоступны, но ничего скачивать и не нужно.
+        old = self.server / "old"
+        (old / "apt-archives").mkdir(parents=True)
+        for name, file_name in self.FILES.items():
+            (old / file_name).write_bytes(self.content(name))
+        (old / "ppa.asc").write_text("PPA KEY\n", encoding="utf-8")
+        package = f"bash_{self.bash.replace(':', '%3a')}_amd64.deb"
+        (old / "apt-archives" / package).write_bytes(b"deb")
+        log = self.play([], self.variables(old), roles=roles)
+        self.assertIn("failed=0", log)
+        for name in self.FILES:
+            cached = self.cache / self.checksum(name).replace(":", "-")
+            self.assertEqual(cached.read_bytes(), self.content(name), name)
+        key = self.cache / "gpg-75c9dd72c799870e310542e24166f2c257290828"
+        self.assertEqual(key.read_text(encoding="utf-8"), "PPA KEY\n")
+        # Пакет установленной версии: из кэша apt в хранилище сервера и в копию.
+        self.assertEqual((old / "store" / package).read_bytes(), b"deb")
+        self.assertEqual((self.cache / "amneziawg" / package).read_bytes(), b"deb")
+        self.assertNotIn("Пакеты AmneziaWG не сохранены", log)
+        # Второй обычный запуск на том же сервере ничего не меняет.
+        again = self.play([], self.variables(old), roles=roles)
+        self.assertIn("changed=0", again)
+        self.assertIn("failed=0", again)
+
+        # Новый сервер: на нём ничего нет, источники недоступны. Всё приходит из копии.
+        new = self.server / "new"
+        (new / "apt-archives").mkdir(parents=True)
+        log = self.play([], self.variables(new), roles=roles)
+        self.assertIn("failed=0", log)
+        for name, file_name in self.FILES.items():
+            self.assertEqual((new / file_name).read_bytes(), self.content(name), name)
+        self.assertEqual((new / "wgcf").stat().st_mode & 0o777, 0o755)
+        self.assertEqual((new / "ppa.asc").read_text(encoding="utf-8"), "PPA KEY\n")
+        # Версия установлена (здесь это bash этой системы): из копии ничего не
+        # ставится - иначе запуск упал бы на подставленной команде установки.
+
+    def test_feature_that_is_off_touches_nothing(self) -> None:
+        # Функции выключены: включения пропущены вместе с загрузкой, и переменные
+        # их пакетов не нужны вовсе.
+        server = self.server / "plain"
+        (server / "apt-archives").mkdir(parents=True)
+        variables = self.variables(server)
+        variables.update({"front_relay_enabled": False, "entry_ru_proxy_enabled": False,
+                          "transit_tls_enabled": False, "exit_warp_enabled": False,
+                          "awg3_transit_enabled": False})
+        for name in ("front_xray_packages", "entry_sing_box_packages", "transit_tls_package",
+                     "exit_warp_masque_packages", "exit_warp_wgcf_packages", "awg3_go_archives"):
+            del variables[name]
+        log = self.play([], variables, roles=["front", "sing_box", "transit_tls", "exit_warp", "awg3_transit"])
+        self.assertIn("failed=0", log)
+        self.assertIn("changed=0", log)
+        self.assertFalse(self.cache.exists())
 
 
 if __name__ == "__main__":
