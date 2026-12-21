@@ -2128,8 +2128,9 @@ def build_tree(s: Session) -> Node:
         *feature_nodes(s),
         scenario("Несколько функций одним запуском", several_features_flow,
                  preview="kalimera-deploy --resume --enable-… --disable-…"),
-        act("Заменить основной EXIT новым сервером", "kalimera-deploy --resume --replace-exit", show=standby,
-            confirm="Мастер спросит адрес нового сервера; нужен пароль sudo. " + DEPLOY_CONFIRM),
+        act("Заменить EXIT новым сервером", "kalimera-deploy --resume --replace-exit",
+            confirm="Мастер спросит, какой EXIT заменяется, и адрес нового сервера; нужен пароль sudo. "
+                    + DEPLOY_CONFIRM),
         act("Что включено сейчас", "kalimera-status", note="раздел «КОМПОНЕНТЫ» сводного экрана"),
         note="включить или выключить возможности каскада; каждое действие - deploy",
     ) if entry else None

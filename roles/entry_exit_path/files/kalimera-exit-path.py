@@ -1737,9 +1737,9 @@ DIAGNOSIS_TEXT = {
     "unknown": "причину установить не удалось",
 }
 REPLACE_ADVICE = {
-    PRIMARY: "kalimera-deploy --resume --replace-exit",
-    STANDBY: "порядок замены резервного сервера: docs/standby-exit.md, раздел «Отключение и замена»",
-    THIRD: "порядок замены третьего сервера: docs/standby-exit.md, раздел «Отключение и замена»",
+    PRIMARY: "kalimera-deploy --resume --replace-exit primary",
+    STANDBY: "kalimera-deploy --resume --replace-exit standby",
+    THIRD: "kalimera-deploy --resume --replace-exit third",
 }
 EPISODES_KEPT = 50
 # Рукопожатие туннеля моложе этого срока - туннель работает: стороны обновляют

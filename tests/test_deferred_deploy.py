@@ -145,7 +145,14 @@ class ArgumentTests(unittest.TestCase):
 
     def test_operations_about_the_skipped_server_or_shared_keys_are_refused(self) -> None:
         MODULE.refuse_blocking_flags(self.flags(), False, "Операция")
+        # Замена EXIT - единственная операция, которая идёт и без пропущенного
+        # сервера: она меняет ключи только туннеля до нового сервера. Иначе два
+        # погибших сервера не давали бы заменить ни один из них.
+        self.assertEqual(MODULE.DEFERRAL_ALLOWED_FLAGS, {"--replace-exit"})
+        MODULE.refuse_blocking_flags(self.flags(replace_exit="standby"), False, "Операция")
         for flag, attribute in MODULE.DEFERRAL_BLOCKING_FLAGS:
+            if flag in MODULE.DEFERRAL_ALLOWED_FLAGS:
+                continue
             with self.subTest(flag=flag), self.assertRaises(SystemExit) as stop:
                 MODULE.refuse_blocking_flags(self.flags(**{attribute: True}), False, "С ключом операция")
             self.assertIn(f"С ключом операция {flag} не выполняется", str(stop.exception))
@@ -156,11 +163,14 @@ class ArgumentTests(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, "--restore-entry"):
             MODULE.refuse_blocking_flags(self.flags(), True, "Операция")
 
-    def allowed(self, applied: dict | None, start: str = "aaa", pending: bool = False, **enabled: bool) -> None:
+    def allowed(self, applied: dict | None, start: str = "aaa", pending: bool = False,
+                replacement: dict | None = None, hosts: dict | None = None, **enabled: object) -> None:
         MODULE.DEFERRED_HOSTS[:] = ["exit-standby-managed"]
         with mock.patch.object(MODULE, "ssh_transition_pending", return_value=pending), \
+                mock.patch.object(MODULE, "exit_replacement", return_value=replacement), \
                 mock.patch.object(MODULE.cascade_state, "applied_revision", return_value=applied):
-            MODULE.require_deferral_allowed(self.flags(**enabled), False, {}, {}, Path("/nonexistent"), start)
+            MODULE.require_deferral_allowed(
+                self.flags(**enabled), False, hosts or {}, {}, Path("/nonexistent"), start)
 
     def test_skipping_is_allowed_only_on_top_of_a_fully_applied_inventory(self) -> None:
         # Обычный случай: inventory до запуска - тот, что применён целиком.
@@ -183,8 +193,84 @@ class ArgumentTests(unittest.TestCase):
         with self.assertRaises(SystemExit) as stop:
             self.allowed({"id": "0123456789ab", "inventory": "aaa"}, pending=True)
         self.assertIn("не завершён переход SSH", str(stop.exception))
-        with self.assertRaisesRegex(SystemExit, "--replace-exit"):
-            self.allowed({"id": "0123456789ab", "inventory": "aaa"}, replace_exit=True)
+
+    REPLACEMENT = {"schema": 1, "slot": "primary", "host": "exit-managed", "skip": ["exit-standby-managed"],
+                   "inventory": "bbb"}
+
+    def test_replacement_of_an_exit_goes_on_without_the_skipped_server(self) -> None:
+        # Замена основного EXIT при погибшем резервном. Новый сервер проходит
+        # переход SSH, а inventory уже отличается от применённого: и то и другое -
+        # сама замена. Раньше каждое из этих условий останавливало запуск, и два
+        # погибших сервера нельзя было заменить ни в каком порядке.
+        applied = {"id": "0123456789ab", "inventory": "aaa"}
+        new_server = {"all": {"children": {"exit": {"hosts": {
+            "exit-managed": {"security_allow_ssh_port_change": True},
+            "exit-standby-managed": {"exit_standby": True},
+        }}}}}
+        # Тот же запуск, что записал замену: inventory до него был применён целиком.
+        self.allowed(applied, pending=True, replacement=self.REPLACEMENT, hosts=new_server, replace_exit="primary")
+        # Запуск после прерванной замены: inventory таков, каким она его оставила.
+        self.allowed(applied, start="bbb", pending=True, replacement=self.REPLACEMENT, hosts=new_server)
+        # В inventory появилось что-то ещё: это уже не только замена.
+        with self.assertRaises(SystemExit) as stop:
+            self.allowed(applied, start="ccc", pending=True, replacement=self.REPLACEMENT, hosts=new_server)
+        self.assertIn("В inventory есть изменения, которые ещё не применены целиком", str(stop.exception))
+        # Без отметки о замене те же изменения по-прежнему останавливают запуск.
+        with self.assertRaises(SystemExit):
+            self.allowed(applied, start="bbb")
+
+    def test_replacement_does_not_cover_a_transition_of_another_server(self) -> None:
+        applied = {"id": "0123456789ab", "inventory": "aaa"}
+        foreign = {"all": {"children": {
+            "exit": {"hosts": {"exit-managed": {"security_allow_ssh_port_change": True}}},
+            "front": {"hosts": {"front-managed": {"security_allow_ssh_port_change": True}}},
+        }}}
+        with self.assertRaises(SystemExit) as stop:
+            self.allowed(applied, pending=True, replacement=self.REPLACEMENT, hosts=foreign)
+        self.assertIn("не завершён переход SSH", str(stop.exception))
+
+    def test_the_new_server_itself_cannot_be_skipped(self) -> None:
+        applied = {"id": "0123456789ab", "inventory": "aaa"}
+        replaced = dict(self.REPLACEMENT, slot="standby", host="exit-standby-managed", skip=[])
+        with self.assertRaises(SystemExit) as stop:
+            self.allowed(applied, replacement=replaced)
+        self.assertIn("Это новый сервер, которым заменяют EXIT", str(stop.exception))
+        self.assertIn("kalimera-deploy --resume --replace-exit", str(stop.exception))
+
+    def test_ssh_transition_of_the_new_server_does_not_wait_for_a_skipped_one(self) -> None:
+        # Первый этап перехода проверяет вход kalimera на каждом сервере и
+        # переписывает запись о нём. Пропущенный сервер в переходе не участвовал.
+        hosts = {"all": {"children": {
+            "entry": {"hosts": {"entry-managed": {"ansible_connection": "local"}}},
+            "exit": {"hosts": {
+                "exit-managed": host("203.0.113.50", ansible_user="root", ansible_port=22, ssh_listen_port=56777,
+                                     security_allow_ssh_port_change=True),
+                "exit-standby-managed": host("198.51.100.40", exit_standby=True, ssh_listen_port=56777,
+                                             ansible_become_password="{{ vault_exit_kalimera_password }}"),
+            }},
+        }}}
+        untouched = copy.deepcopy(hosts["all"]["children"]["exit"]["hosts"]["exit-standby-managed"])
+        MODULE.DEFERRED_HOSTS[:] = ["exit-standby-managed"]
+        checked = []
+        with tempfile.TemporaryDirectory() as directory:
+            hosts_path = Path(directory) / "hosts.yml"
+            all_path = Path(directory) / "group_vars" / "all" / "main.yml"
+            all_path.parent.mkdir(parents=True)
+            MODULE.yaml_write(all_path, {"security_manage_admin_account": True,
+                                         "security_finalize_admin_access": False})
+            with mock.patch.object(MODULE, "ansible"), \
+                    mock.patch.object(MODULE, "check_ssh", side_effect=lambda address, *_rest: checked.append(address)), \
+                    mock.patch.object(MODULE, "require_operator_ssh_confirmation"), \
+                    mock.patch.object(MODULE, "remove_bootstrap_become_passwords"), \
+                    mock.patch("builtins.print"):
+                self.assertTrue(MODULE.complete_ssh_transition(
+                    ROOT, hosts_path, Path(directory) / "vault.pass", hosts, Path(directory) / "mtu.yml",
+                    Path(directory) / "lock.txt"))
+            saved = MODULE.load_yaml(hosts_path)["all"]["children"]["exit"]["hosts"]
+        self.assertEqual(checked, ["203.0.113.50"])
+        self.assertEqual(saved["exit-standby-managed"], untouched)
+        self.assertEqual((saved["exit-managed"]["ansible_user"], saved["exit-managed"]["ansible_port"]),
+                         ("kalimera", 56777))
 
     def test_the_run_announces_the_skipped_server_and_notes_it_in_the_journal(self) -> None:
         MODULE.DEFERRED_HOSTS[:] = ["exit-standby-managed"]
@@ -292,16 +378,20 @@ class PlaybookTests(unittest.TestCase):
         self.assertIn("runtime_secrets_previous_known_hosts", template)
         tasks = yaml.safe_load((ROOT / "roles/runtime_secrets/tasks/main.yml").read_text(encoding="utf-8"))
         names = [task.get("name") for task in tasks]
-        order = ["Чтение прежних host keys держателей долей", "Прежние строки host keys отложенных держателей",
+        order = ["Наличие прежнего файла host keys держателей долей",
+                 "Чтение прежних host keys держателей долей", "Прежние строки host keys отложенных держателей",
                  "У каждого отложенного держателя есть прежний закреплённый ключ",
                  "Установка проверенных host keys держателей долей"]
         positions = [names.index(name) for name in order]
         self.assertEqual(positions, sorted(positions))
-        check = tasks[names.index(order[2])]
+        check = tasks[names.index(order[3])]
         self.assertEqual(check["loop"],
                          "{{ runtime_secrets_peer_inventory_hosts | intersect(kalimera_deferred_hosts | default([])) }}")
         self.assertIn("ssh-ed25519 [A-Za-z0-9+/=]+$", check["ansible.builtin.assert"]["that"][0])
-        for name in order[:2]:
+        # Новый сервер (файла ещё нет) закреплённого ключа иметь не может: проверка
+        # относится только к серверу, у которого файл уже есть.
+        self.assertIn("runtime_secrets_previous_known_hosts_stat.stat.exists | default(true)", check["when"])
+        for name in order[:3]:
             condition = " ".join(tasks[names.index(name)]["when"])
             self.assertIn("intersect(kalimera_deferred_hosts | default([]))", condition)
 
@@ -422,11 +512,12 @@ class RealAnsibleTests(unittest.TestCase):
         mtu_tasks = [task for task in mtu_play["tasks"] if task.get("name") in wanted]
         self.assertEqual(len(mtu_tasks), 5)
         role = yaml.safe_load((ROOT / "roles/runtime_secrets/tasks/main.yml").read_text(encoding="utf-8"))
-        key_names = ("Чтение прежних host keys держателей долей", "Прежние строки host keys отложенных держателей",
+        key_names = ("Наличие прежнего файла host keys держателей долей",
+                     "Чтение прежних host keys держателей долей", "Прежние строки host keys отложенных держателей",
                      "У каждого отложенного держателя есть прежний закреплённый ключ",
                      "Установка проверенных host keys держателей долей")
         key_tasks = [task for task in role if task.get("name") in key_names]
-        self.assertEqual(len(key_tasks), 4)
+        self.assertEqual(len(key_tasks), 5)
         for task in key_tasks:
             for key, value in task.items():
                 if key.startswith("ansible.builtin.") and isinstance(value, dict):
@@ -633,6 +724,16 @@ class RealAnsibleTests(unittest.TestCase):
         self.assertNotEqual(code, 0)
         self.assertIn("его ключ узла на этом сервере", log.replace("\n", " "))
         self.assertEqual(pinned, before, "файл закреплённых ключей не тронут")
+
+    def test_new_server_is_set_up_without_the_key_of_a_skipped_one(self) -> None:
+        # Замена EXIT при погибшем резервном: на новом сервере файла закреплённых
+        # ключей ещё нет, и строки пропущенного держателя взять неоткуда. Запуск
+        # не останавливается: остальные держатели закреплены, а строка пропущенного
+        # появится при первом запуске с его участием.
+        code, _out, pinned, log = self.run_play(1380, ["exit-standby-managed"], 1380, None)
+        self.assertEqual(code, 0, log[-1500:])
+        self.assertEqual(pinned.splitlines(), [f"[198.51.100.20]:56777 {self.KEYS['exit-managed']}",
+                                               f"[203.0.113.30]:56777 {self.KEYS['front-managed']}"])
 
 
 if __name__ == "__main__":

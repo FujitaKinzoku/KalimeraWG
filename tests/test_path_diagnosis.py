@@ -273,13 +273,14 @@ class ClassifyTests(DiagnosisCase):
                 self.assertTrue(message.startswith("основной EXIT: "))
                 self.assertIn(code, selector.EPISODE_CAUSE)
         self.assertIn(
-            "kalimera-deploy --resume --replace-exit",
+            "kalimera-deploy --resume --replace-exit primary",
             selector.diagnosis_message(self.cfg, PRIMARY, "address"),
         )
-        # Резервный сервер заменяется иначе, и с запасным транспортом - в несколько шагов.
+        # Резервный сервер заменяется той же командой, на своём месте: раньше
+        # сообщение отсылало к документации, и замена шла в несколько шагов.
         standby = selector.diagnosis_message(self.cfg, STANDBY, "address")
-        self.assertIn("docs/standby-exit.md", standby)
-        self.assertNotIn("--replace-exit", standby)
+        self.assertIn("Сервер нужно заменить: kalimera-deploy --resume --replace-exit standby", standby)
+        self.assertNotIn("docs/standby-exit.md", standby)
 
 
 class FailureFlowTests(DiagnosisCase):
@@ -313,7 +314,7 @@ class FailureFlowTests(DiagnosisCase):
         told = [notice for notice in self.notices if "блокировку по адресу" in notice]
         self.assertEqual(len(told), 1)
         self.assertIn("сервер работает и отвечает из-за рубежа", told[0])
-        self.assertIn("Сервер нужно заменить: kalimera-deploy --resume --replace-exit", told[0])
+        self.assertIn("Сервер нужно заменить: kalimera-deploy --resume --replace-exit primary", told[0])
         self.assertEqual(self.entry()["diagnosis_notified"], "address")
         self.assertIn(("WARN", f"основной EXIT: {selector.DIAGNOSIS_TEXT['address']}"),
                       selector.report_rows(self.cfg, state, "auto", self.now))
