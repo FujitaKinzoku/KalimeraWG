@@ -5846,6 +5846,25 @@ def refresh_replacement(state_root: Path, production: Path) -> None:
         pass
 
 
+def refreshes_replacement(
+    starts_replacement: bool, other_command: bool, state_root: Path, inventory_at_start: str
+) -> bool:
+    """Вправе ли этот запуск при выходе обновить отпечаток inventory в отметке о замене.
+
+    Отпечаток говорит следующему запуску: в inventory нет ничего, кроме замены.
+    Поэтому его обновляет только запуск, который сам начал замену, и простое её
+    продолжение (обычное применение поверх inventory, каким его оставила
+    замена). Запуск с другой командой меняет inventory по-своему: если бы он
+    обновил отметку, его изменения сошли бы за замену и применились бы без
+    сервера, который пропущен.
+    """
+    if starts_replacement:
+        return True
+    if other_command:
+        return False
+    return (pending_replacement(state_root) or {}).get("inventory") == inventory_at_start
+
+
 def forget_replacement(state_root: Path) -> None:
     """Замена применена целиком: отметка больше не нужна."""
     with contextlib.suppress(OSError):
@@ -6158,6 +6177,18 @@ def replace_exit(
             f"Зарубежный трафик сейчас идёт через {slot.who}: замена оборвала бы его до "
             "конца установки. Сначала переведите трафик на другой сервер: exit-path use "
             f"{usable[0].name}; после замены верните автоматику: exit-path auto"
+        )
+    # Перевести трафик некуда. Если проверка самого заменяемого EXIT при этом
+    # проходит, он - единственный рабочий путь: замена оборвала бы зарубежную связь
+    # целиком. Замена идёт дальше, только когда не отвечает и он сам.
+    if carries and isinstance(failing, set) and slot.name not in failing:
+        silent = ", ".join(item.who for item in others)
+        fail(
+            f"Зарубежный трафик сейчас идёт через {slot.who}, и это единственный путь, чья "
+            f"проверка проходит: {silent} не отвечает. Замена оборвала бы зарубежную связь до "
+            "конца установки. Сначала замените сервер, который не отвечает: kalimera-deploy "
+            f"--resume --replace-exit {others[0].name}. Если его проверка не прошла случайно, "
+            "повторите команду через минуту: exit-path status"
         )
 
     # Остальные серверы каскада: deploy, который идёт следом, применяет
@@ -10944,6 +10975,27 @@ def require_deferral_allowed(
         )
 
 
+def require_consented_deferral(state_root: Path, skip_by_flag: bool) -> None:
+    """Остановить запуск, который пропустил бы сервер, о котором владельца не спрашивали.
+
+    Без ключа --skip-unreachable сервер пропускается только с согласия, данного в
+    вопросе замены, и оно относится к серверам, названным в этом вопросе (они
+    записаны в отметке о замене). Если к началу применения замолчал ещё один,
+    запуск без него молча не идёт. Новый сервер к этому времени уже записан в
+    inventory, поэтому продолжает замену обычная команда с ключом.
+    """
+    if not DEFERRED_HOSTS or skip_by_flag:
+        return
+    agreed = set((pending_replacement(state_root) or {}).get("skip") or [])
+    unasked = [name for name in DEFERRED_HOSTS if name not in agreed]
+    if unasked:
+        fail(
+            f"Не отвечает по SSH ещё один сервер: {', '.join(unasked)}. Согласие продолжать без "
+            "сервера относилось к другому. Новый сервер уже записан в inventory; продолжить без "
+            "всех, кто не отвечает: kalimera-deploy --resume --skip-unreachable"
+        )
+
+
 def announce_deferred_hosts() -> None:
     """Сказать оператору, что запуск идёт без сервера, и записать это в журнал."""
     names = ", ".join(DEFERRED_HOSTS)
@@ -15340,6 +15392,9 @@ def run_installer() -> None:
         help="файл с ключом восстановления для --restore-entry; без него ключ запрашивается",
     )
     args = parser.parse_args()
+    # Ключ --skip-unreachable дал сам владелец; иначе пропуск сервера возможен
+    # только с согласия в вопросе замены, и только тех, кто в нём назван.
+    skip_by_flag = bool(args.skip_unreachable)
     if args.attach:
         named = deploy_detach.argument_names(sys.argv[1:])
         if named != ["--attach"]:
@@ -15761,8 +15816,12 @@ def run_installer() -> None:
         drop_stale_xray_override(repo, production)
         settle_replacement(state_root, load_yaml(hosts_path), load_yaml(all_vars_path), inventory_at_start)
         # Запуск мог остановиться посреди замены сервера: при выходе запоминается,
-        # каким он оставил inventory (refresh_replacement).
-        atexit.register(refresh_replacement, state_root, production)
+        # каким он оставил inventory (refresh_replacement). Но только сама замена и
+        # её простое продолжение: изменения другой команды за замену не сходят.
+        if refreshes_replacement(
+            bool(alone_flags), bool(switch_flags or separate_modes), state_root, inventory_at_start
+        ):
+            atexit.register(refresh_replacement, state_root, production)
         # FRONT восстановлен из копии, а CDN в тот раз ещё ходил по прежнему адресу.
         # Если теперь он дошёл до нового сервера, состояние возвращается к обычному,
         # и этот запуск обновит проверку через CDN на самом сервере. Но только
@@ -15985,6 +16044,7 @@ def run_installer() -> None:
             exit_tunnel_addresses(production, hosts_document),
             args.via_tunnel,
         )
+        require_consented_deferral(state_root, skip_by_flag)
         if TUNNEL_HOSTS:
             require_tunnel_allowed(
                 args, restoring, hosts_document, all_vars, state_root, inventory_at_start, production

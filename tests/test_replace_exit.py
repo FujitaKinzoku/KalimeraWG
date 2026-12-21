@@ -668,6 +668,30 @@ class TrafficGuardTests(ThreeExitCase):
         self.assertIn("зарубежной связи нет и сейчас", text)
         self.assertEqual(self.primary()["ansible_host"], NEW)
 
+    def test_only_working_exit_is_not_replaced_while_the_others_are_silent(self) -> None:
+        # Найдено независимой проверкой: трафик идёт через исправный основной EXIT,
+        # а проверка резервного и третьего не проходит. Замена основного начиналась
+        # с пояснением «зарубежной связи нет и сейчас» и обрывала единственную связь.
+        self.path_state("awg3", failing=("standby", "third"))
+        before = self.snapshot()
+        with self.assertRaises(SystemExit) as stopped:
+            self.replace()
+        text = str(stopped.exception)
+        self.assertIn("трафик сейчас идёт через основной EXIT, и это единственный путь", text)
+        self.assertIn("резервный EXIT, третий EXIT не отвечает", text)
+        self.assertIn("kalimera-deploy --resume --replace-exit standby", text)
+        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(self.probed, [], "серверы не опрашивались")
+        # То же для резервного, через который идёт трафик.
+        self.path_state("awg4", failing=("primary", "third"))
+        with self.assertRaises(SystemExit) as stopped:
+            self.replace(target="standby")
+        self.assertIn("--replace-exit primary", str(stopped.exception))
+        # EXIT, который не отвечает, при этом заменяется: трафик идёт не через него.
+        self.path_state("awg3", failing=("standby", "third"))
+        self.assertTrue(self.replace(target="standby"))
+        self.assertIn("трафик всё это время идёт через основной EXIT", " ".join(self.panel.call_args.args[1]))
+
     def test_unknown_state_of_the_paths_is_treated_as_working(self) -> None:
         # Переключатель не записал состояние путей: считается, что трафик есть куда
         # перевести, и замена сервера с трафиком не начинается.
@@ -787,6 +811,60 @@ class ReplacementMarkTests(ThreeExitCase):
         mark = deploy.pending_replacement(self.state_root)
         self.assertEqual(mark["inventory"], deploy.cascade_state.inventory_digest(self.production))
         self.assertEqual(mark["skip"], ["exit-standby-managed"])
+
+    def test_only_the_replacement_and_its_plain_continuation_refresh_the_mark(self) -> None:
+        # Найдено независимой проверкой: отметку при выходе обновлял любой запуск.
+        # Команда, которая изменила inventory и остановилась, выдавала свои
+        # изменения за замену, и следующий запуск применял их без пропущенного сервера.
+        left = deploy.cascade_state.inventory_digest(self.production)
+        self.assertEqual(deploy.pending_replacement(self.state_root)["inventory"], left)
+        # Сама замена и обычное применение поверх того, что она оставила.
+        self.assertTrue(deploy.refreshes_replacement(True, False, self.state_root, "до замены"))
+        self.assertTrue(deploy.refreshes_replacement(False, False, self.state_root, left))
+        # Другая команда отметку не обновляет.
+        self.assertFalse(deploy.refreshes_replacement(False, True, self.state_root, left))
+        # Она изменила inventory и остановилась: обычный запуск после неё - уже не
+        # продолжение замены.
+        all_vars = deploy.load_yaml(self.all_path)
+        all_vars["entry_exit_fastest_path_enabled"] = True
+        deploy.yaml_write(self.all_path, all_vars)
+        after = deploy.cascade_state.inventory_digest(self.production)
+        self.assertNotEqual(after, left)
+        self.assertFalse(deploy.refreshes_replacement(False, False, self.state_root, after))
+        # Без отметки обновлять нечего.
+        deploy.forget_replacement(self.state_root)
+        self.assertFalse(deploy.refreshes_replacement(False, False, self.state_root, left))
+        source = (ROOT / "scripts" / "lib" / "interactive_deploy.py").read_text(encoding="utf-8")
+        self.assertIn(
+            "        if refreshes_replacement(\n"
+            "            bool(alone_flags), bool(switch_flags or separate_modes), state_root, inventory_at_start\n"
+            "        ):\n"
+            "            atexit.register(refresh_replacement, state_root, production)\n", source)
+        self.assertEqual(source.count("atexit.register(refresh_replacement"), 1)
+
+    def test_consent_covers_only_the_servers_named_in_the_question(self) -> None:
+        # Согласие продолжать без резервного EXIT не значит согласия на FRONT, который
+        # замолчал после вопроса: раньше остаток запуска пропускал его молча.
+        self.addCleanup(deploy.DEFERRED_HOSTS.clear)
+        deploy.DEFERRED_HOSTS[:] = ["exit-standby-managed"]
+        deploy.require_consented_deferral(self.state_root, False)
+        deploy.DEFERRED_HOSTS[:] = ["exit-standby-managed", "front-managed"]
+        with self.assertRaises(SystemExit) as stopped:
+            deploy.require_consented_deferral(self.state_root, False)
+        text = str(stopped.exception)
+        self.assertIn("Не отвечает по SSH ещё один сервер: front-managed.", text)
+        self.assertIn("kalimera-deploy --resume --skip-unreachable", text)
+        # Ключ --skip-unreachable дал сам владелец: он относится ко всем.
+        deploy.require_consented_deferral(self.state_root, True)
+        deploy.DEFERRED_HOSTS.clear()
+        deploy.require_consented_deferral(self.state_root, False)
+        source = (ROOT / "scripts" / "lib" / "interactive_deploy.py").read_text(encoding="utf-8")
+        # Ключ запоминается до того, как согласие в вопросе замены включит пропуск.
+        self.assertLess(source.index("    skip_by_flag = bool(args.skip_unreachable)\n"),
+                        source.index("                args.skip_unreachable = True\n"))
+        tail = source[source.index("        DEFERRED_HOSTS[:] = verify_saved_inventory_access("):]
+        self.assertLess(tail.index("require_consented_deferral(state_root, skip_by_flag)"),
+                        tail.index("require_deferral_allowed("))
 
     def test_applied_replacement_drops_the_mark(self) -> None:
         hosts = deploy.load_yaml(self.hosts_path)
