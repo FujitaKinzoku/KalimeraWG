@@ -340,6 +340,17 @@ BUCKET_INBOUND_TAG = "bucket-in"
 # и память клиента 48 МБ - в пределах, которые iOS оставляет VPN-расширению.
 BUCKET_SEGMENT_BYTES = 1048576
 BUCKET_CONCURRENCY = 4
+# Аварийный канал РЕЗЕРВНОГО каскада: его выход приходит в пакете резервов
+# (vless-user bundle на каскаде с каналом через бакет) и даёт устройству профиль
+# -RESERVE-BUCKET в подписке этого каскада. Вид полей - тот же, что проверяет роль
+# front у своего канала.
+RESERVE_BUCKET_TAG = "kalimera-reserve-bucket"
+BUCKET_REGION_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,62}")
+BUCKET_NAME_RE = re.compile(r"[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]")
+BUCKET_FOLDER_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,62}(/[A-Za-z0-9][A-Za-z0-9._-]{0,62}){0,3}")
+BUCKET_KEY_ID_RE = re.compile(r"[A-Za-z0-9_+/=.-]{4,128}")
+BUCKET_SECRET_RE = re.compile(r"[\x21-\x7e]{1,512}")
+BUCKET_ENCRYPTION_RE = re.compile(r"[A-Za-z0-9._=+/-]{16,4096}")
 
 
 # Что подписка просит у приложения заголовками ответа (nginx-front.conf.j2):
@@ -1084,9 +1095,13 @@ def read_state_file(path: Path, key: str) -> dict:
     return {name: item for name, item in value.items() if isinstance(name, str) and NAME_RE.fullmatch(name)}
 
 
-def write_state_file(path: Path, key: str, value: dict, what: str) -> None:
-    """Записать файл состояния и сохранить его в зашифрованном пакете."""
-    payload = (json.dumps({"schema": 1, key: value}, ensure_ascii=False, indent=2, sort_keys=True) + "\n")
+def write_state_file(path: Path, key: str, value: dict, what: str, extra: dict | None = None) -> None:
+    """Записать файл состояния и сохранить его в зашифрованном пакете.
+
+    extra - другие разделы того же файла (читаются read_state_file по своему ключу).
+    """
+    payload = (json.dumps({"schema": 1, key: value, **(extra or {})}, ensure_ascii=False, indent=2,
+                          sort_keys=True) + "\n")
     atomic_write(path, payload.encode("utf-8"), 0o600, (0, 0))
     try:
         seal_runtime()
@@ -1148,8 +1163,29 @@ def load_stored_reserves() -> dict:
     return stored
 
 
-def save_stored_reserves(stored: dict) -> None:
-    write_state_file(RESERVES_FILE, "reserves", stored, "резервные каскады")
+def load_reserve_buckets() -> dict:
+    """Аварийные каналы резервных каскадов по устройствам: {имя: выход XDRIVE}.
+
+    Лежат в том же файле, что резервы, отдельным разделом: копия состояния FRONT
+    на ENTRY и восстановление переносят их вместе с резервами.
+    """
+    buckets: dict = {}
+    for name, item in read_state_file(RESERVES_FILE, "buckets").items():
+        outbound = checked_reserve_bucket(item)
+        if outbound is not None:
+            buckets[name] = outbound
+    return buckets
+
+
+def save_stored_reserves(stored: dict, buckets: dict | None = None) -> None:
+    """Записать резервы устройств и аварийные каналы их резервных каскадов.
+
+    buckets None - каналы остаются прежними. В любом случае канал хранится только
+    у устройства, у которого есть резерв: он принадлежит резервному каскаду.
+    """
+    kept = load_reserve_buckets() if buckets is None else buckets
+    kept = {name: item for name, item in kept.items() if name in stored}
+    write_state_file(RESERVES_FILE, "reserves", stored, "резервные каскады", {"buckets": kept} if kept else None)
 
 
 def load_tokens() -> dict:
@@ -1838,18 +1874,7 @@ def bucket_config(record: dict, settings: dict) -> dict:
     encryption = settings.get("encryption", "none")
     if not isinstance(encryption, str) or encryption in ("", "none"):
         fail("Каналу через бакет нужен VLESS Encryption: без него хранилище видело бы трафик")
-    host, port = bucket_storage(channel)
-    proxy = {
-        "tag": "proxy",
-        "protocol": "vless",
-        "settings": {"address": host, "port": port, "id": record["id"], "encryption": encryption, "flow": ""},
-        "streamSettings": {
-            "network": "xdrive",
-            "xdriveSettings": xdrive_settings(channel),
-            "sockopt": {"domainStrategy": "UseIPv4"},
-        },
-        "mux": {"enabled": True, "concurrency": 8},
-    }
+    proxy = bucket_outbound(channel, record["id"], encryption, "proxy")
     profile = base_profile(settings)
     profile["dns"]["servers"] = cascade_dns_servers(profile["dns"].get("servers", []), [proxy])
     profile["outbounds"] = [
@@ -1863,6 +1888,112 @@ def bucket_config(record: dict, settings: dict) -> dict:
         "rules": [{"network": "tcp,udp", "outboundTag": "proxy", "type": "field"}],
     }
     return profile
+
+
+def bucket_outbound(channel: dict, identifier: str, encryption: str, tag: str) -> dict:
+    """Выход VLESS через бакет: пояснения к полям - в bucket_config."""
+    host, port = bucket_storage(channel)
+    return {
+        "tag": tag,
+        "protocol": "vless",
+        "settings": {"address": host, "port": port, "id": identifier, "encryption": encryption, "flow": ""},
+        "streamSettings": {
+            "network": "xdrive",
+            "xdriveSettings": xdrive_settings(channel),
+            "sockopt": {"domainStrategy": "UseIPv4"},
+        },
+        "mux": {"enabled": True, "concurrency": 8},
+    }
+
+
+def checked_reserve_bucket(raw: object) -> dict | None:
+    """Выход аварийного канала резервного каскада, собранный заново из проверенных полей.
+
+    Он приходит в пакете с другого каскада. В профиль устройства идут не его
+    поля как есть, а только известные значения, каждое - проверенного вида:
+    лишнее поле (свой прокси, отметка сокета, другой транспорт) в профиль не
+    попадает. None - выход не годится.
+    """
+    try:
+        settings = raw["settings"]
+        stream = raw["streamSettings"]
+        drive = stream["xdriveSettings"]
+        s3 = drive["s3"]
+        identifier = str(uuid.UUID(str(settings["id"])))
+        encryption = settings["encryption"]
+        key_id, secret = drive["secrets"]
+        channel = {
+            "endpoint": s3["endpoint"], "region": s3["region"], "bucket": s3["bucket"],
+            "folder": drive["remoteFolder"], "key_id": key_id, "secret": secret,
+            "path_style": s3.get("pathStyle", True) is not False,
+        }
+        numbers = {"segment_bytes": drive.get("segmentBytes"), "concurrency": drive.get("concurrency")}
+        if raw.get("protocol") != "vless" or stream.get("network") != "xdrive" or drive.get("service") != "s3":
+            return None
+        if not all(isinstance(channel[name], str) for name in ("endpoint", "region", "bucket", "folder", "key_id",
+                                                             "secret")) or not isinstance(encryption, str):
+            return None
+        parts = urllib.parse.urlsplit(channel["endpoint"])
+        port = parts.port
+    except (KeyError, IndexError, TypeError, ValueError, AttributeError):
+        return None
+    if parts.scheme != "https" or not parts.hostname or not AUTO_HOSTNAME.fullmatch(parts.hostname) \
+            or parts.path not in ("", "/") or parts.query or parts.fragment or parts.username or parts.password:
+        return None
+    if not (BUCKET_REGION_RE.fullmatch(channel["region"]) and BUCKET_NAME_RE.fullmatch(channel["bucket"])
+            and BUCKET_FOLDER_RE.fullmatch(channel["folder"]) and BUCKET_KEY_ID_RE.fullmatch(key_id)
+            and BUCKET_SECRET_RE.fullmatch(secret) and BUCKET_ENCRYPTION_RE.fullmatch(encryption)):
+        return None
+    for name, low, high in (("segment_bytes", 65536, 4194304), ("concurrency", 1, 16)):
+        value = numbers[name]
+        if value is None:
+            continue
+        if not isinstance(value, int) or isinstance(value, bool) or not low <= value <= high:
+            return None
+        channel[name] = value
+    channel["endpoint"] = f"https://{parts.hostname}" + (f":{port}" if port else "")
+    return bucket_outbound(channel, identifier, encryption, RESERVE_BUCKET_TAG)
+
+
+def reserve_bucket_profile_name() -> str:
+    return reserve_profile_name(1) + "-BUCKET"
+
+
+def reserve_bucket_config(settings: dict, outbound: dict) -> dict:
+    """Профиль аварийного канала резервного каскада: весь трафик идёт через его бакет.
+
+    Работает, когда канал включён на резервном каскаде (vless-user bucket on на
+    его FRONT либо «стук»). Выход здесь единственный и назван не proxy: правило
+    подписки (with_subscription_rule) в такой профиль не ставится. Запрос к
+    адресу подписки этого каскада через резервный ушёл бы в интернет и получил бы
+    страницу 404, поэтому, пока выбран этот профиль, подписка не обновляется.
+    """
+    proxy = copy.deepcopy(outbound)
+    proxy["tag"] = RESERVE_BUCKET_TAG
+    profile = base_profile(settings)
+    profile["dns"]["servers"] = cascade_dns_servers(profile["dns"].get("servers", []), [proxy])
+    profile["outbounds"] = [
+        proxy,
+        {"protocol": "freedom", "tag": "direct"},
+        {"protocol": "blackhole", "tag": "block"},
+    ]
+    profile["remarks"] = profile_name(reserve_bucket_profile_name())
+    profile["routing"] = {
+        "domainStrategy": "AsIs",
+        "rules": [{"network": "tcp,udp", "outboundTag": RESERVE_BUCKET_TAG, "type": "field"}],
+    }
+    return profile
+
+
+def reserve_bucket_of(name: str, reserves: list | None, picked: list) -> dict | None:
+    """Аварийный канал резервного каскада устройства, если он входит в его подписку.
+
+    Канал принадлежит резервному каскаду и идёт вместе с ним: набор профилей
+    без reserve не содержит и его.
+    """
+    if not reserves or "reserve" not in picked:
+        return None
+    return load_reserve_buckets().get(name)
 
 
 def auto_config(record: dict, settings: dict, reserves: list) -> dict:
@@ -1998,6 +2129,9 @@ def subscription_profiles(record: dict, settings: dict, document: dict | None, e
     for position, reserve in enumerate((reserves or []) if "reserve" in picked else [], 1):
         profiles.append(finished_profile(reserve_config(record, settings, copy.deepcopy(reserve), position),
                                          plan, settings))
+    companion = reserve_bucket_of(record["name"], reserves, picked)
+    if companion is not None:
+        profiles.append(finished_profile(reserve_bucket_config(settings, companion), plan, settings))
     if "bucket" in picked and bucket_channel(settings) is not None:
         profiles.append(finished_profile(bucket_config(record, settings), plan, settings))
     return profiles
@@ -2025,6 +2159,11 @@ def subscription_set(record: dict, settings: dict, reserves: list | None, kinds:
     for position, reserve in enumerate((reserves or []) if "reserve" in picked else [], 1):
         address = str(reserve.get("settings", {}).get("address") or "")
         items.append((reserve_profile_name(position), "только резервный каскад" + (f" · {address}" if address else "")))
+    companion = reserve_bucket_of(record["name"], reserves, picked)
+    if companion is not None:
+        items.append((reserve_bucket_profile_name(), "аварийный канал резервного каскада через бакет · "
+                      + str(companion["settings"]["address"])
+                      + ": подключается, когда канал включён на резервном каскаде"))
     channel = bucket_channel(settings) if "bucket" in picked else None
     if channel is not None:
         items.append((bucket_profile_name(), "аварийный канал через бакет · " + bucket_storage(channel)[0]
@@ -2700,7 +2839,11 @@ def remember_reserves(name: str, reserves: list | None) -> None:
         return
     else:
         stored.pop(name)
-    save_stored_reserves(stored)
+    # Резервы заданы заново (vless-user auto): аварийный канал прежнего резервного
+    # каскада, принятый пакетом, к ним уже не относится.
+    buckets = load_reserve_buckets()
+    buckets.pop(name, None)
+    save_stored_reserves(stored, buckets)
 
 
 def forget_device(name: str, users: list, settings: dict) -> None:
@@ -3682,8 +3825,30 @@ def bundle_document(records: list, settings: dict) -> dict:
             fail(f"Профиль {record['name']} без выхода proxy: пакет не собран", 1)
         profiles[record["name"]] = proxy
     domains = settings.get("domains", {}) if isinstance(settings.get("domains"), dict) else {}
-    return {"schema": 1, "kind": BUNDLE_KIND, "created": int(time.time()),
-            "from": sorted({domains.get(record["mode"], "") for record in records} - {""}), "profiles": profiles}
+    document = {"schema": 1, "kind": BUNDLE_KIND, "created": int(time.time()),
+                "from": sorted({domains.get(record["mode"], "") for record in records} - {""}), "profiles": profiles}
+    buckets = bundle_buckets(records, settings)
+    if buckets:
+        # Раздел необязательный: прежние версии vless-user его не читают и пакет принимают.
+        document["buckets"] = buckets
+    return document
+
+
+def bundle_buckets(records: list, settings: dict) -> dict:
+    """Аварийный канал этого каскада для устройств пакета: {имя: выход XDRIVE}.
+
+    Только если канал через бакет здесь подключён и в наборе профилей устройства
+    на этом каскаде есть bucket (vless-user profiles): так канал можно не отдавать
+    отдельному устройству.
+    """
+    if bucket_channel(settings) is None:
+        return {}
+    sets = load_profile_sets()
+    buckets = {}
+    for record in records:
+        if "bucket" in profile_set(sets, record["name"])[0]:
+            buckets[record["name"]] = bucket_config(record, settings)["outbounds"][0]
+    return buckets
 
 
 def encode_bundle(document: dict) -> str:
@@ -3724,6 +3889,10 @@ def decode_bundle(text: str) -> dict:
     for name, profile in profiles.items():
         if not isinstance(name, str) or not NAME_RE.fullmatch(name) or not isinstance(profile, dict):
             fail("Пакет резервов повреждён: неверное имя или профиль устройства. Ничего не изменено.", 2)
+    buckets = document.get("buckets", {})
+    if not isinstance(buckets, dict) or any(name not in profiles or not isinstance(item, dict)
+                                            for name, item in buckets.items()):
+        fail("Пакет резервов повреждён: неверный раздел аварийного канала. Ничего не изменено.", 2)
     return document
 
 
@@ -3787,6 +3956,31 @@ def bundle_reserves(document: dict, settings: dict) -> dict:
                  "изменено.", 2)
         reserves[name] = reserve
     return reserves
+
+
+def bundle_reserve_buckets(document: dict, settings: dict) -> dict:
+    """Аварийный канал резервного каскада для устройств пакета, проверенный до изменений."""
+    own = bucket_channel(settings)
+    buckets = {}
+    for name, raw in (document.get("buckets") or {}).items():
+        outbound = checked_reserve_bucket(raw)
+        if outbound is None:
+            fail(f"Аварийный канал устройства {name} в пакете не принят: адрес хранилища, бакет, ключ или "
+                 "пользователь имеют неверный вид. Ничего не изменено.", 2)
+        drive = outbound["streamSettings"]["xdriveSettings"]
+        if own is not None and (drive["s3"]["endpoint"], drive["s3"]["bucket"], drive["remoteFolder"]) == \
+                (xdrive_settings(own)["s3"]["endpoint"], own["bucket"], own["folder"].strip("/")):
+            fail(f"Аварийный канал устройства {name} в пакете - тот же бакет и та же папка, что у канала этого "
+                 "каскада: два каскада в одной папке читали бы объекты друг друга. Ничего не изменено.", 2)
+        try:
+            json_payload(reserve_bucket_config(settings, outbound))
+        except SystemExit:
+            raise
+        except Exception:  # noqa: BLE001 - любой сбой сборки - отказ до изменений
+            fail(f"Аварийный канал устройства {name} в пакете повреждён: из него не собирается профиль. "
+                 "Ничего не изменено.", 2)
+        buckets[name] = outbound
+    return buckets
 
 
 def reserve_addresses(reserves: list | None) -> str:
@@ -4329,6 +4523,7 @@ def main() -> int:
             document = decode_bundle(pasted or "")
             names = list(document["profiles"])
             reserves = bundle_reserves(document, settings)
+            reserve_buckets = bundle_reserve_buckets(document, settings)
             if args.open is not None and not 1 <= args.open <= SUBSCRIPTION_OPEN_MAX_HOURS:
                 fail(f"vless-user bundle-import --open ЧАСЫ: от 1 до {SUBSCRIPTION_OPEN_MAX_HOURS}", 2)
             if args.open is not None and not (os.path.isfile(SUBSCRIPTION_GATE)
@@ -4396,17 +4591,31 @@ def main() -> int:
                             "строки BEGIN до строки END, и выполните на ENTRY основного каскада: vless-user "
                             "bundle-import --open 24 - затем вставьте блок. В пакете - действующие профили этого "
                             "каскада: передавайте его только между своими терминалами.")
+                carried = sorted(bundle_buckets(chosen, settings))
+                if carried:
+                    say("INFO", "В пакете также аварийный канал через бакет этого каскада (вместе с ключом "
+                                "бакета) для устройств: " + ", ".join(carried) + ". В подписке основного каскада "
+                                f"он станет профилем {reserve_bucket_profile_name()}.")
                 return 0
             # bundle-import: резервы и ссылки подписки всех устройств пакета.
             stored = load_stored_reserves()
             replaced = [name for name in names if stored.get(name) not in (None, [reserves[name]])]
             for name in names:
                 stored[name] = [copy.deepcopy(reserves[name])]
-            save_stored_reserves(stored)
+            # Аварийный канал резервного каскада идёт вместе с резервом: у устройства
+            # пакета остаётся тот, что в пакете, либо никакого.
+            buckets = {name: item for name, item in load_reserve_buckets().items() if name not in names}
+            buckets.update(copy.deepcopy(reserve_buckets))
+            save_stored_reserves(stored, buckets)
             if created:
                 say("OK", "Созданы пользователи: " + ", ".join(sorted(created)) + ".")
             if replaced:
                 say("INFO", "Прежние резервы заменены резервом из пакета: " + ", ".join(replaced) + ".")
+            if reserve_buckets:
+                hosts = sorted({str(item["settings"]["address"]) for item in reserve_buckets.values()})
+                say("INFO", f"Аварийный канал резервного каскада через бакет ({', '.join(hosts)}) - профиль "
+                            f"{reserve_bucket_profile_name()} у устройств: " + ", ".join(sorted(reserve_buckets))
+                            + ". Он подключается, когда канал включён на резервном каскаде.")
             issued = document.get("created")
             age = (f"; пакет выдан {max(0, int(time.time()) - issued) // 60} мин назад"
                    if isinstance(issued, int) and not isinstance(issued, bool) else "")
