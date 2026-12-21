@@ -203,6 +203,7 @@ question about several modules at once.
 | **SOAX refusal bypass** | together with the proxy | on by itself; off: `--disable-proxy-refusal-fallback` |
 | **FRONT**: an entry over VLESS, directly or through a CDN | a question | `--enable-front` |
 | **A site at the FRONT root** instead of a 404 | a question | `--enable-front-site` |
+| **A spare CDN**: one more CDN resource with the same origin, in AUTO or as a cold reserve | only by the command | `--enable-spare-cdn` |
 | **Packet-size masking** | the shared question, "yes" | `--enable-size-masking` |
 | **Foreign DNS through the EXIT resolver** | the shared question, "yes" | `--enable-dns-via-exit` |
 | **Telegram notices** | a question, default "no" | `--enable-telegram` |

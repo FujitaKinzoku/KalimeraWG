@@ -5,6 +5,12 @@
     "direct": {{ front_direct_domain | to_json }},
     "cdn": {{ front_cdn_domain | to_json }}
   },
+{# Запасной CDN (front_spare_cdn_domains в defaults/main.yml): ещё один ресурс CDN
+   с тем же источником. Профиль через него отличается только клиентским доменом. #}
+  "spare_cdn": {
+    "domains": {{ (front_spare_cdn_domains | default([])) | to_json }},
+    "auto": {{ (front_spare_cdn_auto | default(true) | bool) | to_json }}
+  },
   "encryption": {{ (front_vless_encryption if front_vless_encryption_enabled | default(false) | bool else 'none') | to_json }},
 {# Подписка (front_tunnel_subscription_* в defaults/main.yml): домен ссылки - origin-домен
    FRONT, на него выдан сертификат. vless-user ставит в профиль первое правило:

@@ -101,6 +101,9 @@
     terminal_summary_front_site: >-
       {{ hostvars[groups['front'][0]].front_site_enabled | default(false) | bool
          if groups['front'] | default([]) | length > 0 else false }}
+    terminal_summary_spare_cdn: >-
+      {{ (hostvars[groups['front'][0]].front_spare_cdn_domains | default([]) | length > 0)
+         if groups['front'] | default([]) | length > 0 else false }}
     # Состояние необязательных компонентов для раздела «КОМПОНЕНТЫ» сводного
     # экрана. Эти переменные лежат в inventory ENTRY, а раздел показывают и EXIT,
     # и FRONT, поэтому значения берутся у ENTRY.

@@ -22,6 +22,12 @@
       - ('cdn' not in front_access_modes) or front_cdn_state == 'ready'
       - ('cdn' not in front_access_modes) or front_cdn_domain | length > 0
       - ('direct' not in front_access_modes) or front_direct_domain == front_origin_domain
+      - front_spare_cdn_domains is sequence
+      - front_spare_cdn_domains is not string
+      - front_spare_cdn_domains | length <= 2
+      - (front_spare_cdn_domains | length == 0) or ('cdn' in front_access_modes)
+      - (front_spare_cdn_domains | select('match', '^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?([.][A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+$') | list | length) == (front_spare_cdn_domains | length)
+      - front_spare_cdn_domains | intersect([front_cdn_domain, front_origin_domain]) | length == 0
       - front_replacement_state in ['active', 'prepared', 'restored']
       - front_replacement_state != 'prepared' or front_previous_public_ipv4 | length > 0
       - (front_restore_state_dir | default('') | length == 0) or (front_restore_state_dir is match('^/'))

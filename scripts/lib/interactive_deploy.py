@@ -4023,6 +4023,139 @@ _DOMAIN_RE = re.compile(
 _EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 
 
+# --- Запасной CDN: ещё один ресурс CDN с тем же источником (docs/front-relay.md) ---
+
+SPARE_CDN_MAX = 2
+_SPARE_CDN_DOMAIN_RE = re.compile(
+    r"^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+$"
+)
+
+
+def spare_cdn_problem(domain: str, front_vars: dict) -> str:
+    """Почему домен не годится запасным CDN этого FRONT; пустая строка - годится.
+
+    Запасной CDN - ресурс CDN, источник которого тот же origin-домен. Один и тот
+    же запрос на путь XHTTP (он не кэшируется) уходит напрямую на origin-домен и
+    через запасной CDN: ответы должны совпасть. Настоящий пакет аплинка через
+    запасной CDN проверяет awg-health на самом FRONT при применении.
+    """
+    origin = str(front_vars.get("front_origin_domain") or "")
+    if not _SPARE_CDN_DOMAIN_RE.match(domain):
+        return "нужно доменное имя вида cdn2.example.com"
+    if domain in (origin, str(front_vars.get("front_cdn_domain") or "")):
+        return "это домен самого FRONT или его основного CDN: запасному CDN нужен свой домен"
+    path = str(front_vars.get("front_xhttp_path") or "/")
+    direct = http_status(f"https://{origin}{path}")
+    if direct is None or direct >= 500:
+        return (
+            f"сам FRONT не ответил по HTTPS на {origin} (ответ: {direct if direct is not None else 'нет'}): "
+            "сверить запасной CDN не с чем"
+        )
+    through = http_status(f"https://{domain}{path}")
+    if through is None:
+        return (
+            f"{domain} не отвечает по HTTPS: ресурс CDN ещё не создан, не получил сертификат либо имя "
+            "не указывает на CDN"
+        )
+    if through != direct:
+        return (
+            f"через {domain} приходит ответ {through}, а от самого FRONT - {direct}. Источником ресурса "
+            f"CDN должен быть {origin} по HTTPS (заголовок Host и SNI - {origin}), кэширование "
+            "пути VLESS выключено"
+        )
+    return ""
+
+
+def enable_spare_cdn(production: Path) -> bool:
+    """Подключить запасной CDN к FRONT (docs/front-relay.md, «Запасной CDN»).
+
+    Меняются только переменные FRONT в inventory: nginx и Xray на FRONT остаются
+    как есть, новый домен попадает в клиентские профили. Сам ресурс CDN владелец
+    создаёт у провайдера заранее.
+    """
+    front_path = production / "group_vars" / "front.yml"
+    if not front_path.is_file():
+        fail(
+            "Запасной CDN подключается к FRONT, а FRONT в каскаде нет. "
+            "Сначала подключите его: ./deploy --resume --enable-front"
+        )
+    front_vars = load_yaml(front_path)
+    if not front_vars.get("front_enabled"):
+        fail("FRONT в inventory выключен: запасной CDN подключать некуда")
+    if "cdn" not in (front_vars.get("front_access_modes") or []):
+        fail(
+            "Запасной CDN нужен FRONT, который работает через CDN. У этого FRONT только прямой "
+            "доступ: основной CDN подключается при --enable-front."
+        )
+    origin = str(front_vars.get("front_origin_domain") or "")
+    current = [str(item) for item in front_vars.get("front_spare_cdn_domains") or [] if item]
+    lines = [
+        "Запасной CDN - ещё один ресурс CDN, у другого провайдера или на другом",
+        f"домене, с тем же источником: {origin}. На FRONT для него ничего не",
+        "меняется; его домен попадает в профили подписки:",
+        "  -SPARE - этот каскад через запасной CDN, выбирается в приложении;",
+        "  -AUTO  - основной CDN, затем запасной, затем резервные каскады.",
+        "Ресурс CDN создайте у провайдера заранее: источник по HTTPS, заголовок",
+        f"Host и SNI - {origin}, кэширование пути VLESS выключено.",
+        "Холодный резерв: запасной CDN не входит в -AUTO, телефоны его не",
+        "опрашивают, FRONT не шлёт через него проб. Через него не идёт ни одного",
+        "запроса, пока вы сами не выберете профиль -SPARE.",
+    ]
+    if current:
+        lines.append("Сейчас подключён: " + ", ".join(current) + ".")
+    ui_panel("ЗАПАСНОЙ CDN", lines, "cyan")
+    domains = list(current)
+    if len(current) >= SPARE_CDN_MAX:
+        print(f"Запасных CDN уже {len(current)}: больше не подключается. Можно изменить режим.")
+    elif not current or prompt_bool("Добавить ещё один домен запасного CDN", False):
+        while True:
+            domain = prompt("Домен запасного CDN").strip().lower().rstrip(".")
+            problem = "уже подключён" if domain in current else spare_cdn_problem(domain, front_vars)
+            if not problem:
+                break
+            print(f"Домен {domain or '(пусто)'} не принят: {problem}.")
+            if prompt("Enter - ввести домен снова, «-» - остановиться, ничего не меняя", "").strip() == "-":
+                print("Запасной CDN не подключён: inventory не изменён.")
+                raise SystemExit(0)
+        domains.append(domain)
+    auto = prompt_bool(
+        "Включить запасной CDN в профиль AUTO (нет - холодный резерв: только профиль -SPARE)",
+        bool(front_vars.get("front_spare_cdn_auto", True)),
+    )
+    if domains == current and auto == bool(front_vars.get("front_spare_cdn_auto", True)):
+        print("Запасной CDN уже подключён так: изменений нет.")
+        return False
+    front_vars["front_spare_cdn_domains"] = domains
+    front_vars["front_spare_cdn_auto"] = auto
+    yaml_write(front_path, front_vars)
+    inventory_updated(
+        "Production inventory обновлён: запасной CDN " + ", ".join(domains)
+        + (" войдёт в профили -AUTO и -SPARE" if auto else " в холодном резерве, только профиль -SPARE")
+        + " после текущего deploy."
+    )
+    return True
+
+
+def disable_spare_cdn(production: Path) -> bool:
+    """Отключить запасной CDN: его домены уходят из клиентских профилей."""
+    front_path = production / "group_vars" / "front.yml"
+    if not front_path.is_file():
+        fail("FRONT в каскаде нет: отключать нечего")
+    front_vars = load_yaml(front_path)
+    if not front_vars.get("front_spare_cdn_domains"):
+        print("Запасной CDN не подключён.")
+        return False
+    domains = ", ".join(str(item) for item in front_vars["front_spare_cdn_domains"])
+    for key in ("front_spare_cdn_domains", "front_spare_cdn_auto"):
+        front_vars.pop(key, None)
+    yaml_write(front_path, front_vars)
+    inventory_updated(
+        f"Production inventory обновлён: запасной CDN ({domains}) отключён. Профили -SPARE исчезнут "
+        "из подписок при их обновлении; ресурс CDN у провайдера удалите сами."
+    )
+    return True
+
+
 def enable_front_profile(production: Path, vault_password: Path) -> bool:
     """Добавить FRONT-релей (CDN-фронтированный VLESS+XHTTP) к production inventory.
 
@@ -14303,6 +14436,7 @@ FEATURE_TITLES = {
     "proxy-refusal-fallback": "обход отказов SOAX",
     "telegram": "Telegram-уведомления",
     "front-site": "сайт в корне FRONT",
+    "spare-cdn": "запасной CDN",
 }
 # Функции, которые работают только с резервным EXIT.
 FEATURES_NEEDING_STANDBY_EXIT = (
@@ -14402,6 +14536,8 @@ FEATURE_SWITCHES: tuple[FeatureSwitch, ...] = (
     FeatureSwitch("--disable-ru-proxy", lambda production, _vault: disable_ru_proxy(production)),
     FeatureSwitch("--enable-front-site", lambda production, _vault: enable_front_site(production)),
     FeatureSwitch("--disable-front-site", lambda production, _vault: disable_front_site(production)),
+    FeatureSwitch("--enable-spare-cdn", lambda production, _vault: enable_spare_cdn(production)),
+    FeatureSwitch("--disable-spare-cdn", lambda production, _vault: disable_spare_cdn(production)),
 )
 
 
@@ -14697,6 +14833,18 @@ def report_feature_completion(runs: list[argparse.Namespace]) -> bool:
             print(
                 "Сайт в корне FRONT выключен, каскад проверен. На всё, кроме пути VLESS, "
                 "FRONT снова отвечает 404."
+            )
+        elif args.enable_spare_cdn:
+            print(
+                "Запасной CDN подключён, каскад проверен. Подписки пересобраны: профиль -SPARE "
+                "появится на устройствах при обновлении подписки. Проверка пакета через запасной "
+                "CDN (если он входит в AUTO): awg-health на FRONT, строка «аплинк packet-up через "
+                "запасной CDN». Описание: docs/front-relay.md."
+            )
+        elif args.disable_spare_cdn:
+            print(
+                "Запасной CDN отключён, каскад проверен. Его профили исчезнут с устройств при "
+                "обновлении подписки."
             )
         elif args.enable_size_masking:
             print(
@@ -15253,6 +15401,19 @@ def run_installer() -> None:
         help="при --resume убрать сайт из корня FRONT: на всё, кроме пути VLESS, ответ 404",
     )
     parser.add_argument(
+        "--enable-spare-cdn",
+        action="store_true",
+        help=(
+            "при --resume подключить к FRONT запасной CDN: ещё один ресурс CDN с тем же источником; "
+            "его домен попадает в профили -SPARE и, по выбору, в -AUTO либо остаётся в холодном резерве"
+        ),
+    )
+    parser.add_argument(
+        "--disable-spare-cdn",
+        action="store_true",
+        help="при --resume отключить запасной CDN: его домены уходят из клиентских профилей",
+    )
+    parser.add_argument(
         "--replace-front",
         action="store_true",
         help="при --resume подготовить новый FRONT без отключения прежнего",
@@ -15614,6 +15775,8 @@ def run_installer() -> None:
             ("--disable-fallback-transport", args.disable_fallback_transport),
             ("--enable-front-site", args.enable_front_site),
             ("--disable-front-site", args.disable_front_site),
+            ("--enable-spare-cdn", args.enable_spare_cdn),
+            ("--disable-spare-cdn", args.disable_spare_cdn),
             ("--enable-size-masking", args.enable_size_masking),
             ("--disable-size-masking", args.disable_size_masking),
             ("--enable-dns-signature", args.enable_dns_signature),
@@ -15916,6 +16079,10 @@ def run_installer() -> None:
             enable_front_site(production)
         if args.disable_front_site:
             disable_front_site(production)
+        if args.enable_spare_cdn:
+            enable_spare_cdn(production)
+        if args.disable_spare_cdn:
+            disable_spare_cdn(production)
         if args.enable_size_masking:
             set_size_masking(production, True)
         if args.disable_size_masking:

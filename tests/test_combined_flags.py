@@ -681,7 +681,7 @@ class RefusalTests(CombinedCase):
         return self.errors
 
     def test_feature_cannot_be_switched_on_and_off_in_one_run(self) -> None:
-        self.assertEqual(len(deploy.FEATURE_TITLES), 17)
+        self.assertEqual(len(deploy.FEATURE_TITLES), 18)
         for feature in deploy.FEATURE_TITLES:
             with self.subTest(feature=feature):
                 other = "--disable-telegram" if feature == "ru-proxy" else "--disable-ru-proxy"
@@ -776,7 +776,7 @@ class TableTests(unittest.TestCase):
     def test_every_switch_of_every_feature_is_in_the_order_once(self) -> None:
         flags = [switch.flag for switch in deploy.FEATURE_SWITCHES]
         expected = {f"--{action}-{feature}" for feature in deploy.FEATURE_TITLES for action in ("enable", "disable")}
-        self.assertEqual(len(flags), 34)
+        self.assertEqual(len(flags), 36)
         self.assertEqual(set(flags), expected)
 
     def test_features_that_others_need_come_first(self) -> None:
