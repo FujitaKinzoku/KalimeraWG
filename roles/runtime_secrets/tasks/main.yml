@@ -329,6 +329,10 @@
     - runtime_secrets_enabled | bool
     - runtime_credential_dropins is changed
 
+# Перезапускается только служба, у которой изменился её собственный drop-in.
+# Раньше изменение любого файла перезапускало все перечисленные службы сразу:
+# новый drop-in для службы, которой на сервере нет, обрывал VLESS и RU-прокси
+# на всём каскаде.
 - name: Проверка credential-пути перезапуском только уже работающих служб
   ansible.builtin.command:
     argv:
@@ -346,9 +350,17 @@
     - "{{ front_bucket_service_name | default('kalimera-bucket.service') }}"
     - nginx.service
   changed_when: true
+  vars:
+    runtime_changed_dropin_units: >-
+      {{ runtime_credential_dropins.results | default([]) | selectattr('changed', 'defined')
+         | selectattr('changed') | map(attribute='item.unit') | list }}
   when:
     - runtime_secrets_enabled | bool
     - runtime_credential_dropins is changed
+    # Интерфейсы awg-quick@ИМЯ получают credentials от общего шаблонного drop-in.
+    - >-
+      item in runtime_changed_dropin_units
+      or (item is match('^awg-quick@.+[.]service$') and 'awg-quick@.service' in runtime_changed_dropin_units)
     - item in ansible_facts.services
     - ansible_facts.services[item].state == 'running'
 

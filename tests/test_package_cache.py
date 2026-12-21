@@ -560,6 +560,27 @@ class AmneziawgTests(RealAnsibleCase):
         # обращаться незачем.
         self.assertNotIn("(item=", log.split("Версии пакетов AmneziaWG, которые отдаёт PPA")[1].split("TASK")[0])
 
+    def test_installed_package_on_hold_counts_as_installed(self) -> None:
+        # Обслуживание удерживает пакеты AmneziaWG (apt-mark hold); после оборванного
+        # обслуживания отметка остаётся, и dpkg печатает «hi». Раньше такие пакеты
+        # считались отсутствующими: если PPA уже отдавал другую версию, обычный
+        # deploy останавливался на исправном сервере.
+        tasks = self.load(RESTORE)
+        self.assertEqual(tasks[0]["name"], "Версии пакетов AmneziaWG, которые уже установлены")
+        listing = [f"hi {package}" for package in self.packages]
+        tasks[0] = {"name": tasks[0]["name"], "ansible.builtin.set_fact": {
+            "amneziawg_present_versions": {"stdout_lines": listing}}}
+        log = self.play(tasks, self.variables())
+        self.assertIn("changed=0", log)
+        self.assertFalse(self.log.exists())
+        self.assertNotIn("(item=", log.split("Версии пакетов AmneziaWG, которые отдаёт PPA")[1].split("TASK")[0])
+        # Пакет с ошибкой установки или удалённый с настройками установленным не считается.
+        for status in ("rc ", "iU ", "un "):
+            tasks[0]["ansible.builtin.set_fact"]["amneziawg_present_versions"]["stdout_lines"] = [
+                f"{status}{package}" for package in self.packages]
+            log = self.play(tasks, self.variables(), expect=2)
+            self.assertIn("PPA AmneziaWG больше не отдаёт версию каскада", log)
+
     def test_package_that_only_left_its_settings_is_not_taken_for_installed(self) -> None:
         # Пакет удалён, но не вычищен: dpkg по-прежнему называет его версию.
         # Настоящий вывод dpkg-query этой системы с таким состоянием.

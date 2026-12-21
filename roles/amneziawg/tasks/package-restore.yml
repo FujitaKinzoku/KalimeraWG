@@ -16,8 +16,10 @@
 # На сервере, где нужные версии уже установлены, выполняется один запрос к dpkg:
 # остальные задачи пропускаются.
 #
-# Состояние пакета печатается вместе с версией: «ii» - установлен. Пакет,
-# который удалён, но оставил настройки, свою прежнюю версию тоже называет.
+# Состояние пакета печатается вместе с версией: «ii» - установлен, «hi» -
+# установлен и удерживается от обновления (apt-mark hold на время обслуживания;
+# после оборванного обслуживания отметка остаётся). Пакет, который удалён, но
+# оставил настройки («rc»), свою прежнюю версию тоже называет.
 - name: Версии пакетов AmneziaWG, которые уже установлены
   ansible.builtin.command:
     argv: >-
@@ -34,7 +36,7 @@
     amneziawg_absent_packages: >-
       {{ amneziawg_resolved_packages
          | reject('in', amneziawg_present_versions.stdout_lines | default([])
-                        | select('match', '^ii ') | map('regex_replace', '^ii +', '') | list)
+                        | select('match', '^[hi]i ') | map('regex_replace', '^[hi]i +', '') | list)
          | list }}
     amneziawg_missing_packages: []
     amneziawg_cached_packages: []
