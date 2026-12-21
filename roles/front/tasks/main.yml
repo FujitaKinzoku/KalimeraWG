@@ -22,8 +22,9 @@
       - ('cdn' not in front_access_modes) or front_cdn_state == 'ready'
       - ('cdn' not in front_access_modes) or front_cdn_domain | length > 0
       - ('direct' not in front_access_modes) or front_direct_domain == front_origin_domain
-      - front_replacement_state in ['active', 'prepared']
+      - front_replacement_state in ['active', 'prepared', 'restored']
       - front_replacement_state != 'prepared' or front_previous_public_ipv4 | length > 0
+      - (front_restore_state_dir | default('') | length == 0) or (front_restore_state_dir is match('^/'))
       - front_xhttp_disguise_session_cookie is match('^[A-Za-z][A-Za-z0-9_.-]{0,39}$')
       - front_xhttp_disguise_padding_key is match('^[A-Za-z_][A-Za-z0-9_.-]{0,39}$')
       - front_xhttp_disguise_session_table in ['hex', 'HEX', 'base36', 'BASE36', 'Base62']
@@ -326,6 +327,34 @@
     mode: "0755"
   when: front_relay_enabled | default(false) | bool
 
+# Восстановление FRONT на новом сервере (kalimera-deploy --resume
+# --restore-front): каталог Let's Encrypt прежнего сервера берётся из копии на
+# ENTRY. Сертификат и учётная запись Certbot те же, поэтому новый сервер не
+# зависит от выпуска сертификата в момент аварии и продлевает его как прежний.
+# Если сертификат на сервере уже есть, копия не разворачивается.
+- name: "Восстановление: каталог Let's Encrypt существует"
+  ansible.builtin.file:
+    path: "{{ front_letsencrypt_dir }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+  when:
+    - front_relay_enabled | default(false) | bool
+    - front_restore_state_dir | default('') | length > 0
+    - (front_restore_state_dir ~ '/letsencrypt.tar') is file
+
+- name: "Восстановление: каталог Let's Encrypt из копии на ENTRY"
+  ansible.builtin.unarchive:
+    src: "{{ front_restore_state_dir }}/letsencrypt.tar"
+    dest: "{{ front_letsencrypt_dir }}"
+    creates: "{{ front_origin_cert_path }}"
+  no_log: true
+  when:
+    - front_relay_enabled | default(false) | bool
+    - front_restore_state_dir | default('') | length > 0
+    - (front_restore_state_dir ~ '/letsencrypt.tar') is file
+
 - name: "Проверка: TLS-сертификат origin-домена уже получен"
   ansible.builtin.stat:
     path: "{{ front_origin_cert_path }}"
@@ -494,6 +523,49 @@
     group: "{{ front_xray_group }}"
     mode: "0750"
   when: front_relay_enabled | default(false) | bool
+
+# Восстановление FRONT на новом сервере: состояние прежнего сервера из копии на
+# ENTRY. Реестр пользователей, ключи ссылок подписки, правки списка «напрямую»,
+# резервные каскады, наборы профилей и отметки о выпуске, затем пара VLESS
+# Encryption. Файлы копируются как есть, без шаблонизации. force: false: файл,
+# который на сервере уже есть, копией не заменяется, поэтому повторный запуск и
+# обычный deploy после восстановления ничего не возвращают назад.
+- name: "Восстановление: состояние VLESS из копии на ENTRY"
+  ansible.builtin.copy:
+    src: "{{ front_restore_state_dir }}/state/{{ item.name }}"
+    dest: "{{ item.path }}"
+    owner: root
+    group: root
+    mode: "0600"
+    force: false
+  loop: "{{ front_state_files }}"
+  loop_control:
+    label: "{{ item.name }}"
+  no_log: true
+  when:
+    - front_relay_enabled | default(false) | bool
+    - front_restore_state_dir | default('') | length > 0
+    - (front_restore_state_dir ~ '/state/' ~ item.name) is file
+
+- name: "Восстановление: пара VLESS Encryption из копии на ENTRY"
+  ansible.builtin.copy:
+    src: "{{ front_restore_state_dir }}/pair/{{ item.key }}"
+    dest: "{{ item.path }}"
+    owner: root
+    group: root
+    mode: "0600"
+    force: false
+  loop:
+    - {key: decryption, path: "{{ front_vless_decryption_path }}"}
+    - {key: encryption, path: "{{ front_vless_encryption_path }}"}
+  loop_control:
+    label: "{{ item.key }}"
+  no_log: true
+  when:
+    - front_relay_enabled | default(false) | bool
+    - front_vless_encryption_enabled | default(false) | bool
+    - front_restore_state_dir | default('') | length > 0
+    - (front_restore_state_dir ~ '/pair/' ~ item.key) is file
 
 # При замене FRONT установщик сохраняет в Vault пару прежнего сервера. Строка
 # encryption из неё записана в каждом выданном профиле, поэтому новый сервер

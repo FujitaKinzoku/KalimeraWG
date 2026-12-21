@@ -167,7 +167,7 @@ class ArgumentTests(unittest.TestCase):
                 replacement: dict | None = None, hosts: dict | None = None, **enabled: object) -> None:
         MODULE.DEFERRED_HOSTS[:] = ["exit-standby-managed"]
         with mock.patch.object(MODULE, "ssh_transition_pending", return_value=pending), \
-                mock.patch.object(MODULE, "exit_replacement", return_value=replacement), \
+                mock.patch.object(MODULE, "pending_replacement", return_value=replacement), \
                 mock.patch.object(MODULE.cascade_state, "applied_revision", return_value=applied):
             MODULE.require_deferral_allowed(
                 self.flags(**enabled), False, hosts or {}, {}, Path("/nonexistent"), start)
@@ -234,8 +234,17 @@ class ArgumentTests(unittest.TestCase):
         replaced = dict(self.REPLACEMENT, slot="standby", host="exit-standby-managed", skip=[])
         with self.assertRaises(SystemExit) as stop:
             self.allowed(applied, replacement=replaced)
-        self.assertIn("Это новый сервер, которым заменяют EXIT", str(stop.exception))
-        self.assertIn("kalimera-deploy --resume --replace-exit", str(stop.exception))
+        self.assertIn("Это новый сервер, который ставится этой заменой", str(stop.exception))
+        self.assertIn("kalimera-deploy --resume --replace-exit.", str(stop.exception))
+        # Новый FRONT, восстановленный из копии, пропустить так же нельзя.
+        MODULE.DEFERRED_HOSTS[:] = ["front-managed"]
+        restored = dict(self.REPLACEMENT, slot="front", host="front-managed", skip=[])
+        with mock.patch.object(MODULE, "ssh_transition_pending", return_value=False), \
+                mock.patch.object(MODULE, "pending_replacement", return_value=restored), \
+                mock.patch.object(MODULE.cascade_state, "applied_revision", return_value=applied), \
+                self.assertRaises(SystemExit) as stop:
+            MODULE.require_deferral_allowed(self.flags(), False, {}, {}, Path("/nonexistent"), "aaa")
+        self.assertIn("kalimera-deploy --resume --restore-front.", str(stop.exception))
 
     def test_ssh_transition_of_the_new_server_does_not_wait_for_a_skipped_one(self) -> None:
         # Первый этап перехода проверяет вход kalimera на каждом сервере и

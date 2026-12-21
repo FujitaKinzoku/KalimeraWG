@@ -1,0 +1,52 @@
+---
+# Состояние FRONT для копии на ENTRY: то, чего нет в inventory и что создаётся на
+# самом сервере. Реестр пользователей, ключи ссылок подписки, правки списка
+# «напрямую», резервные каскады, наборы профилей, отметки о выпуске, пара VLESS
+# Encryption и каталог сертификатов Certbot. С этой копией новый FRONT
+# поднимается на прежнем домене с прежними пользователями, ссылками и
+# сертификатом (kalimera-deploy --resume --restore-front, docs/front-relay.md).
+#
+# Файлы читает root через обычный become, а не команда без пароля: в них закрытая
+# часть пары VLESS Encryption и закрытый ключ сертификата. Архив собирается в
+# /run (память, права только root) и удаляется сразу после передачи.
+#
+# Каталог сертификатов может быть ссылкой в хранилище секретов, поэтому берётся
+# его настоящий путь. Ссылки внутри него (live -> archive) сохраняются как есть:
+# без них Certbot не продлит сертификат. Текст команды передаётся параметром cmd,
+# а не строкой модуля: строку Ansible разбирает на аргументы сам и спотыкается о
+# кавычки внутри неё.
+- name: Сборка архива состояния FRONT
+  ansible.builtin.shell:
+    cmd: |
+      set -euo pipefail
+      umask 077
+      staging="$(mktemp -d {{ (front_state_staging_dir ~ '/kalimera-front-state.XXXXXXXX') | quote }})"
+      trap 'rm -rf -- "$staging"' EXIT
+      mkdir "$staging/state" "$staging/pair"
+      take() { if [[ -f "$1" ]]; then cp -L -- "$1" "$2"; fi; }
+      {% for item in front_state_files %}
+      take {{ item.path | quote }} "$staging/state/"{{ item.name | quote }}
+      {% endfor %}
+      take {{ front_vless_decryption_path | quote }} "$staging/pair/decryption"
+      take {{ front_vless_encryption_path | quote }} "$staging/pair/encryption"
+      if [[ -d {{ front_letsencrypt_dir | quote }} ]]; then
+          tar -C "$(readlink -f {{ front_letsencrypt_dir | quote }})" -cf "$staging/letsencrypt.tar" .
+      fi
+      tar -C "$staging" -czf {{ front_state_archive_path | quote }} .
+    executable: /bin/bash
+  changed_when: false
+  no_log: true
+
+- name: Передача архива состояния FRONT на управляющий узел
+  ansible.builtin.fetch:
+    src: "{{ front_state_archive_path }}"
+    dest: "{{ front_state_output_dir }}/front-state.tgz"
+    flat: true
+    fail_on_missing: true
+  no_log: true
+
+- name: Удаление временного архива состояния FRONT
+  ansible.builtin.file:
+    path: "{{ front_state_archive_path }}"
+    state: absent
+  changed_when: false

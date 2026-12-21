@@ -57,6 +57,9 @@ readonly meminfo_file={{ (awg_memory_meminfo_path | default('/proc/meminfo')) | 
 readonly controller_backup={{ 'true' if ((runtime_secrets_enabled | default(false) | bool) and ((runtime_secrets_controller_vault_password_path | default('')) | length > 0)) else 'false' }}
 readonly controller_backup_status={{ ((awg_controller_backup_dir | default('/var/lib/kalimera/controller-backup')) ~ '/status') | quote }}
 readonly controller_backup_stale_days={{ (awg_controller_backup_stale_days | default(3)) | int }}
+# Копия состояния FRONT (пользователи, ссылки подписки, сертификат) на управляющем ENTRY.
+readonly front_copy={{ 'true' if ((runtime_secrets_enabled | default(false) | bool) and ((runtime_secrets_controller_vault_password_path | default('')) | length > 0) and (front_relay_enabled | default(false) | bool)) else 'false' }}
+readonly front_copy_status={{ ((awg_controller_backup_dir | default('/var/lib/kalimera/controller-backup')) ~ '/front-state') | quote }}
 # Отметки ревизии конфигурации (playbooks/site.yml) и отметка идущего deploy.
 readonly revision_file={{ (kalimera_revision_path | default('/etc/kalimera/revision.json')) | quote }}
 readonly revision_attempt_file={{ (kalimera_revision_attempt_path | default('/etc/kalimera/revision-attempt.json')) | quote }}
@@ -360,6 +363,37 @@ check_controller_backup() {
             'на ENTRY: controller-backup; причина: sudo systemctl --no-pager status kalimera-controller-backup.service'
     else
         add OK 'резервная копия состояния контроллера сохранена' "$when: ${stored//,/, }"
+    fi
+}
+
+# Копия состояния FRONT на этом ENTRY: пользователи, ссылки подписки, пара VLESS
+# Encryption и сертификат. Из неё погибший FRONT ставится на новом сервере с
+# прежними профилями (kalimera-deploy --resume --restore-front); без неё - только
+# с новыми пользователями. Строку пишет установщик, когда сверяет копию с FRONT:
+# после каждого применения и вместе с ежедневной копией контроллера. Поля
+# разделены табуляцией: время сверки, сколько пользователей и ссылок подписки.
+check_front_copy() {
+    local line epoch when users links rest age_days
+    [[ "$front_copy" == true ]] || return 0
+    line="$(head -n 1 "$front_copy_status" 2>/dev/null || true)"
+    epoch="${line%%$'\t'*}"
+    if [[ ! "$epoch" =~ ^[0-9]+$ ]]; then
+        add WARN 'копии состояния FRONT на ENTRY нет' '' \
+            'на ENTRY: controller-backup; без копии погибший FRONT ставится только с новыми пользователями'
+        return 0
+    fi
+    rest="${line#*$'\t'}"
+    when="${rest%%$'\t'*}"
+    rest="${rest#*$'\t'}"
+    users="${rest%%$'\t'*}"
+    rest="${rest#*$'\t'}"
+    links="${rest%%$'\t'*}"
+    age_days=$(( ($(date +%s) - epoch) / 86400 ))
+    if (( age_days >= controller_backup_stale_days )); then
+        add WARN 'копия состояния FRONT на ENTRY устарела' "$when" \
+            'на ENTRY: controller-backup; причина: sudo systemctl --no-pager status kalimera-controller-backup.service'
+    else
+        add OK 'копия состояния FRONT на ENTRY сверена' "$when: пользователей $users, ссылок подписки $links"
     fi
 }
 
@@ -718,6 +752,7 @@ main() {
     case "$segment" in
         ENTRY)
             check_controller_backup
+            check_front_copy
             check_ru_proxy
             check_proxy_refusals
             check_soax_balance

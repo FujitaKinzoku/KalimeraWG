@@ -328,6 +328,8 @@ health_hint() {
             hint='sudo systemctl start certbot.service; origin-домен должен указывать на FRONT, TCP/80 открыт' ;;
         *'TLS endpoint'*)
             hint='проверьте DNS-запись домена и nginx: sudo systemctl status nginx.service --no-pager' ;;
+        *'восстановленного FRONT'*)
+            hint='A-запись origin-домена должна указывать на новый FRONT; затем: sudo systemctl status nginx.service xray.service --no-pager' ;;
         *аплинк*)
             hint='проверьте ресурс CDN: источник - origin-домен FRONT, HTTP/2, без кеширования; см. docs/front-relay.md' ;;
         *'dest-сайт REALITY'*)
@@ -1910,6 +1912,17 @@ check 'TLS endpoint CDN доступен' front_tls_endpoint_ready {{ front_cdn_
 # следующем обычном deploy.
 check 'аплинк packet-up без тела доходит до Xray нового FRONT (напрямую, до commit замены)' \
     front_uplink_reaches_xray {{ front_origin_domain | quote }}
+{% elif front_replacement_state | default('active') == 'restored' %}
+# FRONT восстановлен на новом сервере из копии на ENTRY (--restore-front). Домен
+# тот же, сменилась только его A-запись, и CDN может ещё ходить по прежнему
+# адресу. Сам сервер проверяется напрямую, как обязательная проверка; путь через
+# CDN - как замечание: оно не останавливает восстановление. Обычная проверка
+# через CDN возвращается, когда установщик увидит, что CDN дошёл до нового
+# сервера, либо при следующем kalimera-deploy --resume.
+check 'аплинк packet-up без тела доходит до Xray восстановленного FRONT (напрямую)' \
+    front_uplink_reaches_xray {{ front_origin_domain | quote }}
+check_minor 'аплинк packet-up через CDN доходит до Xray (GET без тела)' \
+    front_uplink_reaches_xray {{ front_cdn_domain | quote }}
 {% else %}
 check 'аплинк packet-up через CDN доходит до Xray (GET без тела)' \
     front_uplink_reaches_xray {{ front_cdn_domain | quote }}

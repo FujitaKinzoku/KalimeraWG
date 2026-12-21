@@ -5801,66 +5801,68 @@ def exit_path_state(entry_vars: dict) -> dict[str, object]:
     return {"active": names.get(interface, "primary"), "failing": failing}
 
 
-# --- Замена EXIT, которая ещё не применена целиком ---
+# --- Замена сервера, которая ещё не применена целиком ---
 #
-# Замена записывает в inventory новый сервер и новые ключи, а серверы настраивает
-# deploy, который идёт следом. Пока он не дошёл до конца, inventory отличается от
-# применённого. Отметка на контроллере говорит, что это отличие - именно замена:
-# по ней запуск без сервера, который не отвечает по SSH (--skip-unreachable),
-# отличает прерванную замену от чужих неприменённых изменений.
+# Замена EXIT (--replace-exit) и восстановление FRONT (--restore-front) записывают
+# в inventory новый сервер, а серверы настраивает deploy, который идёт следом.
+# Пока он не дошёл до конца, inventory отличается от применённого. Отметка на
+# контроллере говорит, что это отличие - именно замена: по ней запуск без
+# сервера, который не отвечает по SSH (--skip-unreachable), отличает прерванную
+# замену от чужих неприменённых изменений. slot в отметке - место сервера:
+# primary, standby, third или front.
 
-EXIT_REPLACEMENT_NAME = "exit-replacement.json"
+REPLACEMENT_NAME = "replacement.json"
 
 
-def exit_replacement(state_root: Path | None) -> dict | None:
-    """Отметка о замене EXIT, которая начата и ещё не применена целиком."""
+def pending_replacement(state_root: Path | None) -> dict | None:
+    """Отметка о замене сервера, которая начата и ещё не применена целиком."""
     if state_root is None:
         return None
-    record = cascade_state.load_json(state_root / EXIT_REPLACEMENT_NAME)
+    record = cascade_state.load_json(state_root / REPLACEMENT_NAME)
     return record if record and record.get("host") else None
 
 
-def remember_exit_replacement(state_root: Path, production: Path, **fields: object) -> None:
+def remember_replacement(state_root: Path, production: Path, **fields: object) -> None:
     """Записать отметку о замене вместе с отпечатком нынешнего inventory."""
-    record = dict(exit_replacement(state_root) or {})
+    record = dict(pending_replacement(state_root) or {})
     record.update(fields)
     record["inventory"] = cascade_state.inventory_digest(production)
     cascade_state.write_private(
-        state_root / EXIT_REPLACEMENT_NAME, json.dumps(record, ensure_ascii=False, indent=2) + "\n"
+        state_root / REPLACEMENT_NAME, json.dumps(record, ensure_ascii=False, indent=2) + "\n"
     )
 
 
-def refresh_exit_replacement(state_root: Path, production: Path) -> None:
+def refresh_replacement(state_root: Path, production: Path) -> None:
     """При выходе из запуска запомнить, каким замена оставила inventory.
 
     Следующий запуск сверит с этим отпечатком inventory до своих изменений: если
     они совпали, в inventory нет ничего, кроме этой замены.
     """
     try:
-        if exit_replacement(state_root):
-            remember_exit_replacement(state_root, production)
+        if pending_replacement(state_root):
+            remember_replacement(state_root, production)
     except Exception:  # noqa: BLE001 - отметка не должна менять итог запуска
         pass
 
 
-def forget_exit_replacement(state_root: Path) -> None:
+def forget_replacement(state_root: Path) -> None:
     """Замена применена целиком: отметка больше не нужна."""
     with contextlib.suppress(OSError):
-        (state_root / EXIT_REPLACEMENT_NAME).unlink(missing_ok=True)
+        (state_root / REPLACEMENT_NAME).unlink(missing_ok=True)
 
 
-def settle_exit_replacement(
+def settle_replacement(
     state_root: Path, hosts_document: dict, all_vars: dict, inventory_at_start: str
 ) -> None:
     """Убрать отметку о замене, которая уже применена, а запуск оборвался в самом конце.
 
     Признак: inventory совпадает с применённым целиком, и переход SSH завершён.
     """
-    if not exit_replacement(state_root):
+    if not pending_replacement(state_root):
         return
     applied = cascade_state.applied_revision(state_root) or {}
     if applied.get("inventory") == inventory_at_start and not ssh_transition_pending(hosts_document, all_vars):
-        forget_exit_replacement(state_root)
+        forget_replacement(state_root)
 
 
 def unreachable_servers(hosts_document: dict, skip: set[str]) -> list[tuple[str, str, dict]]:
@@ -5885,6 +5887,56 @@ def unreachable_servers(hosts_document: dict, skip: set[str]) -> list[tuple[str,
             ):
                 silent.append((group, str(name), variables))
     return silent
+
+
+def servers_skipped_by_replacement(
+    hosts_document: dict,
+    all_vars: dict,
+    replaced_host: str,
+    state_root: Path | None,
+    inventory_at_start: str,
+) -> list[str]:
+    """Серверы, без которых пойдёт замена: они не отвечают по SSH, и запуск их пропустит.
+
+    Пропустить можно резервный и третий EXIT и FRONT. Если не отвечает сервер,
+    без которого конфигурация не применяется, либо замену без сервера начинать
+    нельзя, функция останавливает запуск до первой записи в inventory.
+    """
+    silent = unreachable_servers(hosts_document, {replaced_host})
+    for group, name, variables in silent:
+        if deferrable_host(group, variables):
+            continue
+        address = str(variables.get("ansible_host") or "")
+        if group == "exit":
+            fail(
+                f"Основной EXIT ({address}) не отвечает по SSH, а без него конфигурация каскада "
+                "не применяется. Сначала замените его: kalimera-deploy --resume --replace-exit "
+                "primary; затем повторите эту команду. Ничего не изменено."
+            )
+        fail(
+            f"Сервер {name} ({address}) не отвечает по SSH, а без него конфигурация каскада не "
+            "применяется. Верните его на связь и повторите команду. Ничего не изменено."
+        )
+    if not silent:
+        return []
+    names = ", ".join(
+        f"{name} ({variables.get('ansible_host')})" for _group, name, variables in silent
+    )
+    applied = (cascade_state.applied_revision(state_root) or {}) if state_root is not None else {}
+    if ssh_transition_pending(hosts_document, all_vars):
+        fail(
+            f"Не отвечает по SSH: {names}. На серверах не завершён переход SSH прежней "
+            "операции: его этап проверяет вход на каждый сервер. Верните сервер на связь и "
+            "выполните kalimera-deploy --resume, затем повторите замену. Ничего не изменено."
+        )
+    if not applied.get("inventory") or applied["inventory"] != inventory_at_start:
+        fail(
+            f"Не отвечает по SSH: {names}. В inventory есть изменения, которые ещё не "
+            "применены целиком (что это было: kalimera-deploy --journal), либо контроллер ещё "
+            "не записал применённую конфигурацию. Замена без сервера возможна только поверх "
+            "inventory, применённого целиком. Ничего не изменено."
+        )
+    return [name for _group, name, _variables in silent]
 
 
 def controller_runs_on_entry(hosts_document: dict) -> bool:
@@ -6090,40 +6142,9 @@ def replace_exit(
 
     # Остальные серверы каскада: deploy, который идёт следом, применяет
     # конфигурацию ко всем. Выясняется до первого вопроса и до любой записи.
-    silent = unreachable_servers(hosts_document, {slot.host})
-    for group, name, variables in silent:
-        if deferrable_host(group, variables):
-            continue
-        address = str(variables.get("ansible_host") or "")
-        if group == "exit":
-            fail(
-                f"Основной EXIT ({address}) не отвечает по SSH, а без него конфигурация каскада "
-                "не применяется. Сначала замените его: kalimera-deploy --resume --replace-exit "
-                "primary; затем повторите эту команду. Ничего не изменено."
-            )
-        fail(
-            f"Сервер {name} ({address}) не отвечает по SSH, а без него конфигурация каскада не "
-            "применяется. Верните его на связь и повторите команду. Ничего не изменено."
-        )
-    skipped = [name for _group, name, _variables in silent]
-    if skipped:
-        names = ", ".join(
-            f"{name} ({variables.get('ansible_host')})" for _group, name, variables in silent
-        )
-        applied = (cascade_state.applied_revision(state_root) or {}) if state_root is not None else {}
-        if ssh_transition_pending(hosts_document, all_vars):
-            fail(
-                f"Не отвечает по SSH: {names}. На серверах не завершён переход SSH прежней "
-                "операции: его этап проверяет вход на каждый сервер. Верните сервер на связь и "
-                "выполните kalimera-deploy --resume, затем повторите замену. Ничего не изменено."
-            )
-        if not applied.get("inventory") or applied["inventory"] != inventory_at_start:
-            fail(
-                f"Не отвечает по SSH: {names}. В inventory есть изменения, которые ещё не "
-                "применены целиком (что это было: kalimera-deploy --journal), либо контроллер ещё "
-                "не записал применённую конфигурацию. Замена без сервера возможна только поверх "
-                "inventory, применённого целиком. Ничего не изменено."
-            )
+    skipped = servers_skipped_by_replacement(
+        hosts_document, all_vars, slot.host, state_root, inventory_at_start
+    )
 
     lines = [
         f"Новый сервер занимает место {slot.whom} и получает новые ключи туннеля и",
@@ -6414,7 +6435,7 @@ def replace_exit(
     if not same_address:
         forget_ssh_host(old_address, old_ports)
     if state_root is not None:
-        remember_exit_replacement(
+        remember_replacement(
             state_root, production, schema=1, slot=slot.name, host=slot.host, skip=skipped,
             started=cascade_state.stamp(),
         )
@@ -6458,7 +6479,8 @@ def _read_front_users_over_ssh(host_vars: dict[str, object]) -> dict[str, object
     if result.returncode != 0:
         fail(
             "Не удалось получить зашифрованный реестр пользователей со старого "
-            "FRONT. Замена остановлена до изменения inventory."
+            "FRONT. Замена остановлена до изменения inventory. Если прежний FRONT погиб, "
+            "поставьте новый из копии на ENTRY: kalimera-deploy --resume --restore-front"
         )
     try:
         state = json.loads(result.stdout)
@@ -6599,6 +6621,12 @@ def prepare_front_replacement(production: Path, vault_password: Path) -> bool:
     if not isinstance(front_hosts, dict) or len(front_hosts) != 1:
         fail("Безопасная замена требует ровно один действующий FRONT")
     front_vars = load_yaml(front_path)
+    if front_vars.get("front_replacement_state", "active") == "restored":
+        fail(
+            "FRONT восстановлен на новом сервере, и CDN ещё не дошёл до него. Выполните "
+            "kalimera-deploy --resume: когда CDN ходит на новый сервер, состояние возвращается "
+            "к обычному, и замену можно готовить"
+        )
     if front_vars.get("front_replacement_state", "active") != "active":
         fail("Замена FRONT уже подготовлена; используйте commit или rollback")
 
@@ -10754,6 +10782,7 @@ def ansible(
         rendered = str(value).lower() if isinstance(value, bool) else str(value)
         argv.extend(["-e", f"{key}={rendered}"])
     argv.extend(deferred_arguments())
+    argv.extend(front_restore_arguments())
     # Полное применение получает ревизию конфигурации: серверы записывают её в
     # начале и в конце site.yml (scripts/lib/cascade_state.py). Ревизия считается
     # перед каждым запуском: установщик мог изменить inventory в этом же прогоне.
@@ -10823,15 +10852,21 @@ def require_deferral_allowed(
     """
     names = ", ".join(DEFERRED_HOSTS)
     refuse_blocking_flags(args, restoring, f"Не отвечает по SSH: {names}. Без этого сервера операция")
-    # Замена EXIT, начатая этим запуском или оставшаяся от прерванного: её новый
-    # сервер проходит переход SSH, а её изменения в inventory ещё не применены.
-    # И то и другое - сама замена, а не чужая незавершённая операция.
-    replacement = exit_replacement(state_root)
+    # Замена EXIT или восстановление FRONT, начатые этим запуском или оставшиеся
+    # от прерванного: новый сервер проходит переход SSH, а изменения в inventory
+    # ещё не применены. И то и другое - сама замена, а не чужая незавершённая
+    # операция.
+    replacement = pending_replacement(state_root)
     if replacement and replacement.get("host") in DEFERRED_HOSTS:
+        again = (
+            "kalimera-deploy --resume --restore-front"
+            if replacement.get("slot") == "front"
+            else "kalimera-deploy --resume --replace-exit"
+        )
         fail(
-            f"Не отвечает по SSH: {names}. Это новый сервер, которым заменяют EXIT: без него "
-            "замену не закончить. Проверьте сервер и повторите kalimera-deploy --resume либо "
-            "замените его другим: kalimera-deploy --resume --replace-exit."
+            f"Не отвечает по SSH: {names}. Это новый сервер, который ставится этой заменой: "
+            "без него её не закончить. Проверьте сервер и повторите kalimera-deploy --resume "
+            f"либо поставьте другой: {again}."
         )
     children = hosts_document.get("all", {}).get("children", {})
     foreign_transition = [
@@ -12299,6 +12334,1077 @@ def controller_recovery_key(*, create: bool) -> bytes | None:
     return key
 
 
+# --- Копия состояния FRONT на ENTRY и восстановление FRONT на новом сервере ---
+#
+# На FRONT есть состояние, которого нет в inventory: его создаёт и меняет сам
+# сервер. Это реестр VLESS-пользователей, ключи ссылок подписки, правки списка
+# «напрямую», резервные каскады, наборы профилей, отметки о выпуске, пара VLESS
+# Encryption и каталог Let's Encrypt. Раньше оно жило только на FRONT, и погибший
+# сервер нельзя было заменить вовсе: команда замены сначала читает реестр с
+# прежнего сервера. Теперь установщик забирает это состояние после каждого
+# применения и вместе с ежедневной копией контроллера, проверяет и хранит в
+# каталоге состояния контроллера зашифрованным паролем Vault. В inventory копия не
+# входит, поэтому ревизия конфигурации от неё не зависит, а в копию состояния
+# контроллера (controller-backup) она попадает вместе с остальным каталогом.
+
+FRONT_STATE_DIRNAME = "front-state"
+FRONT_STATE_FILENAME = "state.vault"
+FRONT_STATE_STATUS_NAME = "status.json"
+# Предыдущая копия: та, что была до последнего изменения состояния на сервере.
+FRONT_STATE_PREVIOUS_FILENAME = "state.previous.vault"
+FRONT_STATE_PREVIOUS_STATUS_NAME = "status.previous.json"
+# Те же имена, что в front_state_files роли front.
+FRONT_STATE_FILES = (
+    "users.json",
+    "subscriptions.json",
+    "direct.json",
+    "reserves.json",
+    "profile-sets.json",
+    "exports.json",
+)
+FRONT_STATE_MAX_BYTES = 32 * 1024 * 1024
+# Каталог Let's Encrypt одного домена - несколько десятков объектов; предел
+# защищает контроллер от архива, собранного, чтобы занять его надолго.
+FRONT_STATE_MAX_MEMBERS = 4096
+# Каталог Let's Encrypt: что из него переносится на новый сервер (rebuild_letsencrypt).
+LETSENCRYPT_ACME_HOST = "acme-v02.api.letsencrypt.org"
+LETSENCRYPT_KINDS = ("cert", "chain", "fullchain", "privkey")
+LETSENCRYPT_FILE_MAX_BYTES = 256 * 1024
+# Строка для cascade-check: когда копия сверена с FRONT и что в ней. Секретов нет.
+FRONT_STATE_REPORT_NAME = "front-state"
+# Каталог с разложенной копией, из которого её берёт роль front в этом запуске.
+FRONT_RESTORE_DIR: Path | None = None
+# Сколько ждать, пока CDN начнёт ходить на новый адрес origin-домена.
+FRONT_CDN_WAIT_SECONDS = 300
+FRONT_CDN_WAIT_STEP_SECONDS = 20
+# Сертификат из копии переносится на новый сервер, если действует дольше этого.
+FRONT_CERTIFICATE_MIN_VALID_SECONDS = 86400
+
+
+class FrontStateEmpty(ValueError):
+    """На FRONT нет VLESS-пользователей: копировать нечего."""
+
+
+class FrontState(NamedTuple):
+    """Проверенное содержимое копии состояния FRONT."""
+
+    files: dict[str, bytes]
+    pair: dict[str, str] | None
+    letsencrypt: bytes | None
+    digest: str
+    users: int
+    links: int
+    # Почему каталог сертификатов из копии не переносится; пусто - переносится
+    # либо его не было на сервере.
+    certificate_note: str = ""
+
+
+def checked_renewal_config(text: str, origin: str) -> tuple[str, str]:
+    """Настройки продления Certbot, собранные заново из известных строк: (текст, учётная запись).
+
+    Certbot выполняет от root команды, записанные в этом файле (pre_hook,
+    post_hook, renew_hook и другие). Поэтому на новый сервер идут только строки,
+    которые Certbot сам пишет при получении сертификата способом webroot, с
+    путями и значениями роли front. ValueError называет строку, которой
+    установщик не ждёт: тогда сертификат не переносится вовсе.
+    """
+    name = re.escape(origin)
+    known = (
+        r"version = [0-9][0-9A-Za-z.+~-]{0,31}",
+        rf"archive_dir = /etc/letsencrypt/archive/{name}",
+        rf"(cert|privkey|chain|fullchain) = /etc/letsencrypt/live/{name}/\1\.pem",
+        r"\[renewalparams\]",
+        r"account = [0-9a-f]{32}",
+        r"authenticator = webroot",
+        r"webroot_path = /var/www/html,?",
+        rf"server = https://{re.escape(LETSENCRYPT_ACME_HOST)}/directory",
+        r"key_type = (ecdsa|rsa)",
+        r"elliptic_curve = secp(256|384)r1",
+        r"rsa_key_size = [0-9]{4,5}",
+        r"\[\[webroot_map\]\]",
+        rf"{name} = /var/www/html",
+    )
+    lines: list[str] = []
+    account = ""
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if not any(re.fullmatch(pattern, line) for pattern in known):
+            shown = "".join(char if char.isprintable() else " " for char in line.split("=")[0].strip())[:40]
+            raise ValueError(f"в настройках продления есть строка, которой установщик не ждёт ({shown})")
+        if line.startswith("account = "):
+            account = line[len("account = "):]
+        lines.append(line)
+    for required in ("[renewalparams]", "authenticator = webroot", f"archive_dir = /etc/letsencrypt/archive/{origin}"):
+        if required not in lines:
+            raise ValueError("настройки продления неполны")
+    if not account:
+        raise ValueError("в настройках продления нет учётной записи Let's Encrypt")
+    return "\n".join(lines) + "\n", account
+
+
+def rebuild_letsencrypt(data: bytes, origin: str) -> bytes:
+    """Собрать каталог Let's Encrypt заново из проверенных частей архива с FRONT.
+
+    Архив пришёл с сервера, а его содержимое root развернёт на новом сервере,
+    где Certbot будет раз за разом читать этот каталог. Поэтому сам архив на
+    новый сервер не идёт. Из него берутся только: действующий выпуск
+    сертификата origin-домена (сертификаты и закрытый ключ разбираются и
+    записываются заново), настройки продления из известных строк и три файла
+    учётной записи Let's Encrypt (JSON). Каталоги, ссылки live -> archive, права
+    и владельцы создаются здесь. Всё остальное - команды renewal-hooks, cli.ini,
+    чужие сертификаты, ссылки и особые файлы - в новый архив не попадает.
+
+    ValueError называет причину, по которой сертификат не переносится: тогда
+    новый сервер получает новый сертификат, как при первой установке.
+    """
+    import datetime
+    import tarfile
+
+    from cryptography import x509
+    from cryptography.hazmat.primitives import serialization
+
+    if not re.fullmatch(r"([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]([a-z0-9-]{0,61}[a-z0-9])?", origin):
+        raise ValueError("origin-домен неизвестен")
+    name = re.escape(origin)
+    wanted = re.compile(
+        rf"archive/{name}/(cert|chain|fullchain|privkey)[0-9]{{1,4}}\.pem"
+        rf"|renewal/{name}\.conf"
+        rf"|accounts/{re.escape(LETSENCRYPT_ACME_HOST)}/directory/[0-9a-f]{{32}}/(meta|private_key|regr)\.json"
+    )
+    files: dict[str, bytes] = {}
+    links: dict[str, str] = {}
+    try:
+        with tarfile.open(fileobj=io.BytesIO(data), mode="r:") as bundle:
+            for count, member in enumerate(bundle, start=1):
+                if count > FRONT_STATE_MAX_MEMBERS:
+                    raise ValueError("объектов в архиве больше допустимого")
+                path = "/".join(part for part in member.name.split("/") if part not in ("", "."))
+                if member.issym():
+                    links[path] = member.linkname
+                elif member.isreg() and member.size <= LETSENCRYPT_FILE_MAX_BYTES and wanted.fullmatch(path):
+                    handle = bundle.extractfile(member)
+                    files[path] = handle.read() if handle is not None else b""
+    except (tarfile.TarError, OSError, EOFError) as error:
+        raise ValueError(f"архив не читается ({type(error).__name__})") from error
+
+    # Действующий выпуск: на него указывают все четыре ссылки live.
+    numbers = set()
+    for kind in LETSENCRYPT_KINDS:
+        target = links.get(f"live/{origin}/{kind}.pem", "")
+        match = re.fullmatch(rf"\.\./\.\./archive/{name}/{kind}([0-9]{{1,4}})\.pem", target)
+        if not match:
+            raise ValueError(f"нет ссылки live/{origin}/{kind}.pem на файл выпуска")
+        numbers.add(int(match.group(1)))
+    if len(numbers) != 1:
+        raise ValueError("ссылки сертификата указывают на разные выпуски")
+    number = numbers.pop()
+
+    issue = {kind: files.get(f"archive/{origin}/{kind}{number}.pem") for kind in LETSENCRYPT_KINDS}
+    if any(value is None for value in issue.values()):
+        raise ValueError("в архиве нет файла действующего выпуска сертификата")
+    parts: dict[str, bytes] = {}
+    shape = (serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
+    try:
+        for kind in ("cert", "chain", "fullchain"):
+            certificates = x509.load_pem_x509_certificates(issue[kind])
+            if kind == "cert":
+                leaf = certificates[0]
+            parts[kind] = b"".join(item.public_bytes(serialization.Encoding.PEM) for item in certificates)
+        key = serialization.load_pem_private_key(issue["privkey"], password=None)
+        parts["privkey"] = key.private_bytes(
+            serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()
+        )
+        key_matches = key.public_key().public_bytes(*shape) == leaf.public_key().public_bytes(*shape)
+        names = leaf.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
+        covered = names.get_values_for_type(x509.DNSName)
+        moment = getattr(leaf, "not_valid_before_utc", None)
+        if moment is None:
+            moment = leaf.not_valid_before.replace(tzinfo=datetime.timezone.utc)
+        issued = int(moment.timestamp())
+    except Exception as error:  # noqa: BLE001 - любой отказ разбора значит одно: файл не тот, за кого себя выдаёт
+        raise ValueError(f"сертификат или ключ не разбирается ({type(error).__name__})") from error
+    if not key_matches:
+        raise ValueError("закрытый ключ не подходит к сертификату")
+    if origin not in covered:
+        raise ValueError("сертификат выпущен не на origin-домен")
+
+    renewal_raw = files.get(f"renewal/{origin}.conf")
+    if renewal_raw is None:
+        raise ValueError("в архиве нет настроек продления сертификата")
+    try:
+        renewal, account = checked_renewal_config(renewal_raw.decode("utf-8"), origin)
+    except UnicodeDecodeError as error:
+        raise ValueError("настройки продления не читаются") from error
+    account_dir = f"accounts/{LETSENCRYPT_ACME_HOST}/directory/{account}"
+    account_files: dict[str, bytes] = {}
+    for item in ("meta", "private_key", "regr"):
+        try:
+            document = json.loads(files[f"{account_dir}/{item}.json"].decode("utf-8"))
+        except KeyError as error:
+            raise ValueError("в архиве нет учётной записи Let's Encrypt из настроек продления") from error
+        except (ValueError, UnicodeDecodeError, RecursionError) as error:
+            raise ValueError(f"файл учётной записи {item}.json не разбирается") from error
+        if not isinstance(document, dict):
+            raise ValueError(f"файл учётной записи {item}.json имеет неожиданный вид")
+        account_files[item] = json.dumps(document, ensure_ascii=False).encode("utf-8")
+
+    # Новый архив: каталоги, права и владельцы - как их создаёт сам Certbot.
+    # Время объектов - время выпуска сертификата: один и тот же каталог даёт один
+    # и тот же архив, и отпечаток копии не меняется без причины.
+    stream = io.BytesIO()
+    with tarfile.open(fileobj=stream, mode="w", format=tarfile.GNU_FORMAT) as bundle:
+
+        def entry(path: str, mode: int, data: bytes | None = None, target: str = "") -> None:
+            item = tarfile.TarInfo(path)
+            item.mode, item.mtime, item.uid, item.gid, item.uname, item.gname = mode, issued, 0, 0, "root", "root"
+            if target:
+                item.type, item.linkname = tarfile.SYMTYPE, target
+                bundle.addfile(item)
+            elif data is None:
+                item.type = tarfile.DIRTYPE
+                bundle.addfile(item)
+            else:
+                item.size = len(data)
+                bundle.addfile(item, io.BytesIO(data))
+
+        prefix = ""
+        for part in account_dir.split("/"):
+            prefix = f"{prefix}/{part}".lstrip("/")
+            entry(prefix, 0o700)
+        entry(f"{account_dir}/meta.json", 0o644, account_files["meta"])
+        entry(f"{account_dir}/private_key.json", 0o400, account_files["private_key"])
+        entry(f"{account_dir}/regr.json", 0o644, account_files["regr"])
+        entry("archive", 0o700)
+        entry(f"archive/{origin}", 0o755)
+        for kind in LETSENCRYPT_KINDS:
+            entry(f"archive/{origin}/{kind}{number}.pem", 0o600 if kind == "privkey" else 0o644, parts[kind])
+        entry("live", 0o700)
+        entry(f"live/{origin}", 0o755)
+        for kind in LETSENCRYPT_KINDS:
+            entry(f"live/{origin}/{kind}.pem", 0o777, target=f"../../archive/{origin}/{kind}{number}.pem")
+        entry("renewal", 0o755)
+        entry(f"renewal/{origin}.conf", 0o644, renewal.encode("utf-8"))
+    return stream.getvalue()
+
+
+def parse_front_state(archive: bytes, origin: str) -> FrontState:
+    """Разобрать и проверить архив состояния FRONT; ValueError называет причину отказа.
+
+    Архив пришёл с сервера, а его содержимое попадёт на новый сервер. Поэтому
+    берутся только ожидаемые файлы, реестр пользователей собирается заново из
+    проверенных полей, остальные файлы состояния обязаны быть словарями JSON, а
+    каталог Let's Encrypt собирается заново из проверенных частей
+    (rebuild_letsencrypt). Если каталог сертификатов проверку не прошёл, копия
+    всё равно принимается, но без него: причина записана в certificate_note.
+    """
+    import tarfile
+
+    if len(archive) > FRONT_STATE_MAX_BYTES:
+        raise ValueError("архив больше допустимого размера")
+    files: dict[str, bytes] = {}
+    pair_text: dict[str, str] = {}
+    letsencrypt: bytes | None = None
+    try:
+        with tarfile.open(fileobj=io.BytesIO(archive), mode="r:gz") as bundle:
+            for count, member in enumerate(bundle, start=1):
+                if count > FRONT_STATE_MAX_MEMBERS:
+                    raise ValueError("объектов больше допустимого")
+                name = "/".join(part for part in member.name.split("/") if part not in ("", "."))
+                if name in ("", "state", "pair"):
+                    if not member.isdir():
+                        raise ValueError(f"неожиданный объект {member.name}")
+                    continue
+                if not member.isreg() or member.size > FRONT_STATE_MAX_BYTES:
+                    raise ValueError(f"неожиданный объект {member.name}")
+                handle = bundle.extractfile(member)
+                data = handle.read() if handle is not None else b""
+                if name.startswith("state/") and name[len("state/"):] in FRONT_STATE_FILES:
+                    files[name[len("state/"):]] = data
+                elif name in ("pair/decryption", "pair/encryption"):
+                    pair_text[name[len("pair/"):]] = data.decode("utf-8")
+                elif name == "letsencrypt.tar":
+                    letsencrypt = data
+                else:
+                    raise ValueError(f"неожиданный файл {member.name}")
+    except (tarfile.TarError, OSError, EOFError, UnicodeDecodeError) as error:
+        raise ValueError(f"архив не читается ({type(error).__name__})") from error
+
+    documents: dict[str, dict] = {}
+    for name, data in files.items():
+        try:
+            document = json.loads(data.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError, RecursionError) as error:
+            raise ValueError(f"файл {name} не разбирается") from error
+        if not isinstance(document, dict):
+            raise ValueError(f"файл {name} не является словарём JSON")
+        documents[name] = document
+    if "users.json" not in documents:
+        raise ValueError("в архиве нет реестра VLESS-пользователей")
+    if documents["users.json"].get("users") in (None, [], {}):
+        raise FrontStateEmpty("на сервере нет VLESS-пользователей")
+    try:
+        users_state = checked_front_users_state(documents["users.json"])
+    except SystemExit as error:
+        raise ValueError(str(error)) from error
+    except Exception as error:  # noqa: BLE001 - реестр с сервера может иметь любой вид
+        raise ValueError(f"реестр VLESS-пользователей имеет неожиданный вид ({type(error).__name__})") from error
+    files["users.json"] = (json.dumps(users_state, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+
+    pair: dict[str, str] | None = None
+    if pair_text:
+        pair = checked_front_vless_pair(pair_text.get("decryption", ""), pair_text.get("encryption", ""))
+        if pair is None:
+            raise ValueError("пара VLESS Encryption неполна или имеет неожиданный вид")
+    certificate_note = ""
+    if letsencrypt is not None:
+        try:
+            letsencrypt = rebuild_letsencrypt(letsencrypt, origin)
+        except ValueError as error:
+            letsencrypt, certificate_note = None, str(error)
+
+    names = {record["name"] for record in users_state["users"]}
+    tokens = documents.get("subscriptions.json", {}).get("tokens")
+    links = len(names & set(tokens)) if isinstance(tokens, dict) else 0
+    digest = hashlib.sha256()
+    parts = dict(files)
+    if pair:
+        parts.update({f"pair/{key}": value.encode("utf-8") for key, value in pair.items()})
+    if letsencrypt is not None:
+        parts["letsencrypt.tar"] = letsencrypt
+    for name in sorted(parts):
+        digest.update(name.encode("utf-8") + b"\0" + hashlib.sha256(parts[name]).digest())
+    return FrontState(files, pair, letsencrypt, digest.hexdigest(), len(names), links, certificate_note)
+
+
+def front_certificate_expiry(letsencrypt: bytes, origin: str) -> float | None:
+    """Когда истекает сертификат origin-домена из архива каталога Let's Encrypt.
+
+    Время Unix; None - сертификата в архиве нет или он не читается.
+    """
+    import datetime
+    import posixpath
+    import tarfile
+
+    from cryptography import x509
+
+    try:
+        with tarfile.open(fileobj=io.BytesIO(letsencrypt), mode="r:") as bundle:
+            members = {posixpath.normpath(member.name): member for member in bundle}
+            name = posixpath.normpath(f"live/{origin}/fullchain.pem")
+            data = b""
+            # live/ИМЯ/fullchain.pem - ссылка на файл в archive/.
+            for _step in range(4):
+                member = members.get(name)
+                if member is None:
+                    return None
+                if member.issym():
+                    name = posixpath.normpath(posixpath.join(posixpath.dirname(name), member.linkname))
+                    continue
+                handle = bundle.extractfile(member)
+                data = handle.read() if handle is not None else b""
+                break
+        certificate = x509.load_pem_x509_certificate(data)
+    except (tarfile.TarError, OSError, EOFError, ValueError):
+        return None
+    expiry = getattr(certificate, "not_valid_after_utc", None)
+    if expiry is None:
+        expiry = certificate.not_valid_after.replace(tzinfo=datetime.timezone.utc)
+    return expiry.timestamp()
+
+
+def front_certificate_note(state: FrontState, origin: str) -> tuple[bool, str]:
+    """Годится ли сертификат из копии новому серверу и что сказать о нём владельцу.
+
+    Сертификат, который истёк или истекает в ближайшие сутки, на новый сервер не
+    переносится: роль front получит новый так же, как при первой установке.
+    Иначе новый сервер начал бы работу с сертификатом, которому CDN не поверит.
+    """
+    if state.letsencrypt is None and state.certificate_note:
+        return False, f"сертификат не переносится ({state.certificate_note}), новый сервер получит новый"
+    if state.letsencrypt is None:
+        return False, "сертификата нет, новый сервер получит новый"
+    expiry = front_certificate_expiry(state.letsencrypt, origin)
+    if expiry is None:
+        return False, "сертификат не читается, новый сервер получит новый"
+    day = time.strftime("%Y-%m-%d", time.gmtime(expiry))
+    if expiry - time.time() < FRONT_CERTIFICATE_MIN_VALID_SECONDS:
+        return False, f"сертификат истёк или истекает {day}, новый сервер получит новый"
+    return True, f"сертификат действует до {day}"
+
+
+def front_state_location(state_root: Path) -> tuple[Path, Path]:
+    directory = state_root / FRONT_STATE_DIRNAME
+    return directory / FRONT_STATE_FILENAME, directory / FRONT_STATE_STATUS_NAME
+
+
+def front_state_status(state_root: Path) -> dict | None:
+    """Сведения о копии состояния FRONT без секретов; None - копии нет."""
+    archive_path, status_path = front_state_location(state_root)
+    status = cascade_state.load_json(status_path)
+    return status if status and archive_path.is_file() else None
+
+
+def vault_cipher(vault_password: Path) -> VaultLib:
+    return VaultLib([("default", VaultSecret(vault_password.read_bytes().rstrip(b"\r\n")))])
+
+
+def note_front_state_checked(status: dict) -> None:
+    """Записать для cascade-check, что копия только что сверена с FRONT."""
+    line = "\t".join(
+        (
+            str(int(time.time())),
+            utc_now_text(),
+            str(status.get("users", 0)),
+            str(status.get("links", 0)),
+            str(status.get("digest", "")),
+        )
+    )
+    try:
+        CONTROLLER_BACKUP_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
+        report = CONTROLLER_BACKUP_DIR / FRONT_STATE_REPORT_NAME
+        temporary = report.with_name(f".{report.name}.tmp")
+        temporary.write_text(line + "\n", encoding="utf-8")
+        temporary.chmod(0o600)
+        os.replace(temporary, report)
+    except OSError:
+        # Каталог отчётов есть только на управляющем ENTRY: без него копия всё
+        # равно сохранена, cascade-check о ней просто не знает.
+        pass
+
+
+def save_front_state(
+    state_root: Path, vault_password: Path, archive: bytes, state: FrontState, origin: str, address: str
+) -> dict:
+    """Сохранить копию зашифрованной и записать сведения о ней.
+
+    Прежняя копия не стирается, а остаётся рядом как предыдущая: если сервер
+    прислал состояние, в котором пользователей уже нет, вчерашняя копия ещё цела.
+    """
+    archive_path, status_path = front_state_location(state_root)
+    encrypted = vault_cipher(vault_password).encrypt(base64.b64encode(archive))
+    if archive_path.is_file() and status_path.is_file():
+        with contextlib.suppress(OSError):
+            os.replace(archive_path, archive_path.with_name(FRONT_STATE_PREVIOUS_FILENAME))
+            os.replace(status_path, status_path.with_name(FRONT_STATE_PREVIOUS_STATUS_NAME))
+    cascade_state.write_private(archive_path, encrypted.decode("ascii"))
+    status = {
+        "schema": 1,
+        "saved": utc_now_text(),
+        "digest": state.digest,
+        "users": state.users,
+        "links": state.links,
+        "pair": state.pair is not None,
+        "certificate": state.letsencrypt is not None,
+        "origin": origin,
+        "address": address,
+    }
+    cascade_state.write_private(status_path, json.dumps(status, ensure_ascii=False, indent=2) + "\n")
+    return status
+
+
+def load_front_state(state_root: Path, vault_password: Path) -> FrontState:
+    """Открыть и проверить сохранённую копию; ValueError называет причину отказа."""
+    archive_path, status_path = front_state_location(state_root)
+    try:
+        archive = base64.b64decode(vault_cipher(vault_password).decrypt(archive_path.read_bytes()), validate=True)
+    except Exception as error:  # noqa: BLE001 - любая ошибка чтения и расшифровки значит одно: копии нет
+        raise ValueError(f"файл копии не открывается ({type(error).__name__})") from error
+    # Origin-домен - из сведений о копии: их пишет контроллер, а не сервер.
+    origin = str((cascade_state.load_json(status_path) or {}).get("origin") or "")
+    try:
+        return parse_front_state(archive, origin)
+    except ValueError:
+        raise
+    except Exception as error:  # noqa: BLE001 - содержимое копии пришло с сервера
+        raise ValueError(f"копия не прошла проверку ({type(error).__name__})") from error
+
+
+def fetch_front_state(repo: Path, production: Path, vault_password: Path) -> bytes | None:
+    """Забрать архив состояния с действующего FRONT; None - сервер не ответил или архив не собран."""
+    playbook = repo / "playbooks" / "read-front-state.yml"
+    ansible_playbook = shutil.which("ansible-playbook")
+    if not ansible_playbook or not playbook.is_file():
+        return None
+    with tempfile.TemporaryDirectory(prefix="kalimera-front-state-") as directory:
+        os.chmod(directory, 0o700)
+        # Как и остальные долгие программы deploy, идёт под присмотром сеанса:
+        # обрыв терминала её не роняет.
+        try:
+            result = SESSION.run(
+                [
+                    ansible_playbook,
+                    "-i", str(production / "hosts.yml"),
+                    str(playbook),
+                    "--vault-password-file", str(vault_password),
+                    "-e", json.dumps({"front_state_output_dir": directory}),
+                ],
+                cwd=repo,
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=300,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        if result.returncode != 0:
+            return None
+        fetched = Path(directory) / "front-state.tgz"
+        try:
+            # Размер сверяется до чтения: архив собрал сервер, а читает его контроллер.
+            if fetched.stat().st_size > FRONT_STATE_MAX_BYTES:
+                return None
+            return fetched.read_bytes()
+        except OSError:
+            return None
+
+
+def configured_front(production: Path) -> tuple[str, dict, dict] | None:
+    """Имя FRONT в inventory, переменные сервера и группы; None - FRONT в каскаде нет."""
+    hosts_path = production / "hosts.yml"
+    front_path = production / "group_vars" / "front.yml"
+    if not hosts_path.is_file() or not front_path.is_file():
+        return None
+    front_hosts = (
+        load_yaml(hosts_path).get("all", {}).get("children", {}).get("front", {}).get("hosts", {})
+    )
+    if not isinstance(front_hosts, dict) or len(front_hosts) != 1:
+        return None
+    name, variables = next(iter(front_hosts.items()))
+    front_vars = load_yaml(front_path)
+    if not isinstance(variables, dict) or not front_vars.get("front_relay_enabled", front_vars.get("front_enabled")):
+        return None
+    return str(name), variables, front_vars
+
+
+def copy_front_state(repo: Path, production: Path, vault_password: Path, state_root: Path) -> bool | None:
+    """Обновить копию состояния FRONT на контроллере.
+
+    None - FRONT в каскаде нет; True - копия сверена с сервером; False - сервер не
+    ответил или прислал то, что не прошло проверку: прежняя копия остаётся.
+    """
+    front = configured_front(production)
+    if front is None:
+        return None
+    name, variables, front_vars = front
+    if name in DEFERRED_HOSTS:
+        print("Копия состояния FRONT не обновлена: сервер пропущен в этом запуске. Прежняя копия сохранена.")
+        return False
+    archive = fetch_front_state(repo, production, vault_password)
+    if archive is None:
+        print(
+            "Копия состояния FRONT не обновлена: сервер не ответил или не отдал архив. "
+            "Прежняя копия сохранена; повторить: controller-backup"
+        )
+        return False
+    origin = str(front_vars.get("front_origin_domain") or "")
+    status = front_state_status(state_root)
+    try:
+        previous_users = int((status or {}).get("users") or 0)
+    except (TypeError, ValueError):
+        previous_users = 0
+    try:
+        state = parse_front_state(archive, origin)
+    except FrontStateEmpty:
+        if status is None:
+            # Сервер без пользователей: копировать нечего, и это не неисправность.
+            print("На FRONT нет VLESS-пользователей: копия состояния не нужна.")
+            note_front_state_checked({"users": 0, "links": 0, "digest": ""})
+            return True
+        print(
+            f"Копия состояния FRONT не обновлена: на сервере нет VLESS-пользователей, а в копии их "
+            f"{previous_users}. Прежняя копия сохранена: если пользователей удалили не вы, не "
+            "восстанавливайте FRONT, пока не разберётесь."
+        )
+        return False
+    except ValueError as error:
+        print(f"Копия состояния FRONT не обновлена: {error}. Прежняя копия сохранена.")
+        return False
+    except Exception as error:  # noqa: BLE001 - содержимое с сервера не должно останавливать контроллер
+        print(
+            f"Копия состояния FRONT не обновлена: архив не прошёл проверку ({type(error).__name__}). "
+            "Прежняя копия сохранена."
+        )
+        return False
+    certificate = (
+        "есть" if state.letsencrypt is not None
+        else f"не переносится ({state.certificate_note})" if state.certificate_note
+        else "не найден"
+    )
+    # Тот же состав: файл копии не переписывается, иначе копия состояния
+    # контроллера менялась бы каждый день без причины.
+    if status is None or status.get("digest") != state.digest:
+        status = save_front_state(
+            state_root,
+            vault_password,
+            archive,
+            state,
+            origin,
+            str(variables.get("ansible_host") or ""),
+        )
+        print(
+            f"Копия состояния FRONT обновлена: пользователей {state.users}, ссылок подписки "
+            f"{state.links}, сертификат {certificate}."
+        )
+        if state.users < previous_users:
+            print(
+                f"Пользователей стало меньше: было {previous_users}. Прежняя копия оставлена рядом "
+                f"({FRONT_STATE_PREVIOUS_FILENAME}) до следующего изменения состояния."
+            )
+    else:
+        print("Копия состояния FRONT актуальна: состояние не менялось.")
+        if state.certificate_note:
+            print(f"Сертификат из копии не переносится: {state.certificate_note}.")
+    note_front_state_checked(status)
+    return True
+
+
+def unpack_front_state(state: FrontState, directory: Path) -> None:
+    """Разложить копию в каталог, из которого её возьмёт роль front."""
+    for part in ("state", "pair"):
+        (directory / part).mkdir(mode=0o700)
+    for name, data in state.files.items():
+        secure_write(directory / "state" / name, data)
+    for key, value in (state.pair or {}).items():
+        secure_write(directory / "pair" / key, (value + "\n").encode("utf-8"))
+    if state.letsencrypt is not None:
+        secure_write(directory / "letsencrypt.tar", state.letsencrypt)
+
+
+def prepare_front_restore_dir(state_root: Path, vault_password: Path) -> bool:
+    """Разложить копию состояния FRONT для роли front на время этого запуска.
+
+    Каталог создаётся в /run (память) и удаляется при выходе. Его путь получает
+    каждый запуск Ansible этого прогона (front_restore_arguments).
+    """
+    global FRONT_RESTORE_DIR
+    if FRONT_RESTORE_DIR is not None:
+        return True
+    status = front_state_status(state_root)
+    if status is None:
+        return False
+    state = load_front_state(state_root, vault_password)
+    usable, note = front_certificate_note(state, str(status.get("origin") or ""))
+    if not usable:
+        if state.letsencrypt is not None:
+            print(f"Копия состояния FRONT: {note}.")
+        state = state._replace(letsencrypt=None)
+    base = "/run" if os.geteuid() == 0 and os.path.isdir("/run") else None
+    directory = Path(tempfile.mkdtemp(prefix="kalimera-front-restore-", dir=base))
+    os.chmod(directory, 0o700)
+    atexit.register(shutil.rmtree, str(directory), True)
+    unpack_front_state(state, directory)
+    FRONT_RESTORE_DIR = directory
+    return True
+
+
+def front_restore_arguments() -> list[str]:
+    """Аргументы ansible-playbook: откуда роль front берёт состояние прежнего сервера."""
+    if FRONT_RESTORE_DIR is None:
+        return []
+    return ["-e", json.dumps({"front_restore_state_dir": str(FRONT_RESTORE_DIR)})]
+
+
+def wait_for_address_record(name: str, ipv4: str, what: str) -> None:
+    """Дождаться, пока A-запись имени укажет на новый адрес; запись меняет владелец.
+
+    Ничего не изменено, пока функция не вернула управление: отказ оставляет
+    каскад как был.
+    """
+    while True:
+        try:
+            current = resolve_single_public_ipv4(name, what)
+        except SystemExit:
+            current = ""
+        if current == ipv4:
+            print(f"{what}: {name} указывает на {ipv4}.")
+            return
+        print(
+            f"{what}: {name} сейчас указывает на {current or 'неизвестный адрес'}, а новый сервер - "
+            f"{ipv4}. Смените A-запись на {ipv4} (без проксирования, срок хранения 1-5 минут). "
+            "Прежнее значение резолвер может помнить ещё несколько минут."
+        )
+        answer = prompt("Enter - проверить снова, «-» - остановиться, ничего не меняя", "")
+        if answer.strip() == "-":
+            print("Восстановление остановлено: inventory и серверы не изменены.")
+            raise SystemExit(0)
+
+
+def restore_front(
+    production: Path,
+    vault_password: Path,
+    repo: Path,
+    state_root: Path,
+    inventory_at_start: str = "",
+    skip_allowed: bool = False,
+) -> bool:
+    """Поставить FRONT на новый сервер из копии на ENTRY (docs/front-relay.md).
+
+    Для сервера, который погиб: прежний FRONT не нужен. Origin-домен остаётся тот
+    же, меняется только его A-запись, поэтому CDN, VLESS-профили, ссылки подписки
+    и списки «напрямую» остаются прежними. Сам сервер ставит обычный deploy,
+    который идёт следом, и берёт состояние из копии (роль front). Пока работает
+    прежний сервер, безопаснее --replace-front: он держит оба сервера до проверки.
+    """
+    hosts_path = production / "hosts.yml"
+    all_path = production / "group_vars" / "all" / "main.yml"
+    entry_path = production / "group_vars" / "entry.yml"
+    exit_path = production / "group_vars" / "exit.yml"
+    front_path = production / "group_vars" / "front.yml"
+    if not all(path.is_file() for path in (hosts_path, all_path, entry_path, exit_path)):
+        fail("Для восстановления FRONT нужен установленный production inventory")
+    if not vault_password.is_file():
+        fail("Для восстановления FRONT нужен пароль Ansible Vault")
+    front = configured_front(production)
+    if front is None:
+        fail(
+            "В каскаде нет FRONT: восстанавливать нечего. Подключить FRONT: "
+            "kalimera-deploy --resume --enable-front"
+        )
+    name, _variables, front_vars = front
+    if front_vars.get("front_replacement_state", "active") == "prepared":
+        fail(
+            "Идёт безопасная замена FRONT: завершите её (--commit-front-replacement) или "
+            "отмените (--rollback-front-replacement), затем повторите команду"
+        )
+    hosts_document = load_yaml(hosts_path)
+    current = hosts_document["all"]["children"]["front"]["hosts"][name]
+    entry_vars = load_yaml(entry_path)
+    exit_vars = load_yaml(exit_path)
+    all_vars = load_yaml(all_path)
+    origin = str(front_vars.get("front_origin_domain") or "")
+    old_address = str(current.get("ansible_host") or "")
+    old_ipv4 = str(entry_vars.get("front_public_ipv4") or old_address)
+
+    # Прежний сервер ещё отвечает: копия снимается заново, с нынешним состоянием.
+    if ssh_connection_works(
+        old_address,
+        str(current.get("ansible_user") or "kalimera"),
+        int(current.get("ansible_port") or 22),
+        Path(str(current.get("ansible_ssh_private_key_file") or "")),
+    ):
+        print("Прежний FRONT отвечает по SSH: копия его состояния обновляется перед восстановлением...")
+        copy_front_state(repo, production, vault_password, state_root)
+    status = front_state_status(state_root)
+    state: FrontState | None = None
+    if status is not None:
+        try:
+            state = load_front_state(state_root, vault_password)
+        except ValueError as error:
+            fail(
+                f"Копия состояния FRONT на этом ENTRY не открывается: {error}. Восстановить "
+                "пользователей и ссылки из неё нельзя. Ничего не изменено."
+            )
+
+    skipped = servers_skipped_by_replacement(hosts_document, all_vars, name, state_root, inventory_at_start)
+
+    lines = [
+        f"Новый сервер занимает место FRONT. Домен {origin} остаётся прежним:",
+        "меняется только его A-запись. Настройки CDN не меняются.",
+    ]
+    if state is not None:
+        lines += [
+            f"Копия состояния от {status.get('saved', '')}: пользователей {state.users}, ссылок",
+            f"подписки {state.links}; {front_certificate_note(state, origin)[1]}.",
+            "VLESS-профили, ссылки подписки, списки «напрямую» и резервные каскады",
+            "устройств остаются прежними: выдавать их заново не нужно.",
+        ]
+    else:
+        lines += [
+            "Копии состояния FRONT на этом ENTRY нет. Новый сервер получит новых",
+            "пользователей и новую пару VLESS Encryption: все VLESS-профили и ссылки",
+            "подписки придётся выдать заново.",
+        ]
+    lines += [
+        "Пока новый сервер ставится, VLESS этого каскада не работает; AmneziaWG не",
+        "затронут, профиль AUTO сам уходит на резервный каскад.",
+    ]
+    if skipped:
+        lines += [
+            f"Не отвечает по SSH и в запуске не участвует: {', '.join(skipped)}. Он останется",
+            "на прежней ревизии; замените его следующей командой либо, когда он",
+            "вернётся, выполните kalimera-deploy --resume.",
+        ]
+    lines += [
+        f"Прежний сервер ({old_address}) не изменяется и может быть уже недоступен.",
+        "ENTRY перестанет принимать его соединения. Если сервер ещё существует,",
+        "удалите его у хостера: на нём остаются ключи пользователей и сертификат.",
+    ]
+    ui_panel("ВОССТАНОВЛЕНИЕ FRONT НА НОВОМ СЕРВЕРЕ", lines, "cyan")
+    if not prompt_bool("Восстановить FRONT на новом сервере", False):
+        print("FRONT не восстановлен: inventory и серверы не изменены.")
+        raise SystemExit(0)
+    if state is None and not prompt_bool("Копии состояния нет. Установить FRONT с новыми пользователями", False):
+        print("FRONT не восстановлен: inventory и серверы не изменены.")
+        raise SystemExit(0)
+    if skipped and not skip_allowed and not prompt_bool(
+        f"Продолжить без сервера, который не отвечает ({', '.join(skipped)})", False
+    ):
+        print("FRONT не восстановлен: inventory и серверы не изменены.")
+        raise SystemExit(0)
+
+    ssh_private = Path.home() / ".ssh" / "awg-iac-production"
+    ssh_public = Path(str(ssh_private) + ".pub")
+    if not ssh_private.is_file() or not ssh_public.is_file():
+        fail("Не найден управляющий SSH-ключ awg-iac-production")
+
+    new_host = prompt("IP-адрес или DNS-имя нового FRONT")
+    if not new_host:
+        fail("Необходимо указать адрес нового FRONT")
+    require_public_endpoint(new_host, "Адрес нового FRONT")
+    new_ipv4 = resolve_single_public_ipv4(new_host, "Адрес нового FRONT")
+    taken_addresses = {
+        str(exit_vars.get("security_interserver_peer_ipv4", "")),
+        str(entry_vars.get("security_interserver_peer_ipv4", "")),
+        str(entry_vars.get("entry_standby_exit_public_ipv4", "")),
+        str(entry_vars.get("entry_third_exit_public_ipv4", "")),
+    }
+    if new_ipv4 in taken_addresses:
+        fail("Этот адрес уже занят другим сервером каскада: FRONT нужен отдельный сервер")
+    same_address = new_ipv4 == old_ipv4
+    if same_address and not prompt_bool(
+        "Адрес совпадает с прежним FRONT. Сервер переустановлен начисто", False
+    ):
+        print("FRONT не восстановлен: inventory и серверы не изменены.")
+        raise SystemExit(0)
+    new_user = prompt("Пользователь SSH нового FRONT", "root")
+    new_port = prompt_port("Текущий SSH-порт нового FRONT", 22)
+    managed_port = prompt_port(
+        "Новый управляемый SSH-порт нового FRONT", int(current.get("ssh_listen_port", 56777))
+    )
+    if managed_port < 1024:
+        fail("Управляемый SSH-порт нового FRONT должен находиться в диапазоне 1024–65535")
+    show_control_key_hint(ssh_public)
+    new_password = prompt_secret(
+        "Пароль SSH нового FRONT (ввод скрыт; Enter - на сервере уже стоит управляющий ключ): "
+    )
+
+    old_ports = {
+        int(current.get(key) or 22)
+        for key in ("ansible_port", "ssh_listen_port", "security_previous_ssh_port")
+    }
+    if same_address:
+        for known_host in sorted({new_ipv4, new_host}):
+            forget_ssh_host(known_host, old_ports | {new_port, managed_port})
+    new_password = new_server_login(
+        new_host, new_user, new_port, new_password, ssh_public, ssh_private, "новый FRONT"
+    )
+    automation_source_ipv4 = remote_observed_ssh_source_ipv4(new_host, new_user, new_port, ssh_private)
+    if not automation_source_ipv4:
+        fail("Новый FRONT не подтвердил исходный IPv4 управляющего SSH-сеанса")
+    # Сертификат выпущен на origin-домен, и CDN ходит к серверу по этому имени:
+    # запись должна указывать на новый сервер до его установки.
+    if not same_address:
+        wait_for_address_record(origin, new_ipv4, "Origin-домен FRONT")
+
+    # До этой строки inventory и Vault не менялись: отказ на любом шаге выше
+    # оставляет каскад как был.
+    vault = read_production_vault(production, vault_password)
+    vault_updates: dict[str, object] = {}
+    # Ключи обмена долями хранилища у нового сервера свои: их создаёт следующий
+    # шаг deploy для хоста, у которого их нет.
+    for key in ("vault_runtime_exchange_private_keys", "vault_runtime_exchange_public_keys"):
+        if isinstance(vault.get(key), dict) and name in vault[key]:
+            vault_updates[key] = {host: value for host, value in vault[key].items() if host != name}
+    keep_become = new_user != "root" and bool(new_password)
+    if keep_become:
+        vault_updates["vault_front_become_password"] = new_password
+    # Значения прежней замены (--replace-front) к этому серверу не относятся:
+    # состояние берётся из копии, а не из Vault.
+    update_production_vault(
+        production,
+        vault_password,
+        vault_updates,
+        remove=("vault_front_vless_users", FRONT_VLESS_PAIR_VAULT_KEY)
+        + (() if keep_become else ("vault_front_become_password",)),
+    )
+
+    entry_vars.update({"front_public_ipv4": new_ipv4, "front_replacement_state": "restored"})
+    # Адреса прежних серверов: по ним роль security убирает их правила UFW на
+    # ENTRY. Список, а не одно значение: восстановление, начатое на одном новом
+    # сервере и повторённое на другом, иначе оставило бы на ENTRY правило самого
+    # первого адреса. При том же адресе убирать нечего.
+    retired = [str(item) for item in entry_vars.get("front_retired_public_ipv4s") or [] if item]
+    for address in (str(entry_vars.get("front_previous_public_ipv4") or ""), old_ipv4):
+        if address and address not in retired:
+            retired.append(address)
+    retired = [address for address in retired if address != new_ipv4]
+    if retired:
+        entry_vars["front_retired_public_ipv4s"] = retired
+    else:
+        entry_vars.pop("front_retired_public_ipv4s", None)
+    if same_address:
+        entry_vars.pop("front_previous_public_ipv4", None)
+    else:
+        entry_vars["front_previous_public_ipv4"] = old_ipv4
+    yaml_write(entry_path, entry_vars)
+    front_vars.update(
+        {"front_active_id": f"front-{secrets.token_hex(3)}", "front_replacement_state": "restored"}
+    )
+    for stale in ("front_previous_public_ipv4", "front_previous_origin_domain"):
+        front_vars.pop(stale, None)
+    yaml_write(front_path, front_vars)
+
+    current.update(
+        {
+            "ansible_host": new_ipv4,
+            "ansible_user": new_user,
+            "ansible_port": new_port,
+            "ansible_become": True,
+            "ansible_ssh_private_key_file": str(ssh_private),
+            "ssh_listen_port": managed_port,
+            "security_allow_ssh_port_change": new_port != managed_port,
+            "security_automation_source_ipv4": automation_source_ipv4,
+        }
+    )
+    for stale in ("ansible_become_method", "ansible_become_password", "security_previous_ssh_port"):
+        current.pop(stale, None)
+    if keep_become:
+        current["ansible_become_password"] = "{{ vault_front_become_password }}"
+    if "runtime_secrets_advertise_ipv4" in current:
+        current["runtime_secrets_advertise_ipv4"] = new_ipv4
+    yaml_write(hosts_path, hosts_document)
+
+    # Новый сервер проходит тот же двухшаговый переход SSH, что и при установке.
+    if all_vars.get("security_finalize_admin_access") is not False:
+        all_vars["security_finalize_admin_access"] = False
+        yaml_write(all_path, all_vars)
+
+    if not same_address:
+        forget_ssh_host(old_address, old_ports)
+    remember_replacement(
+        state_root, production, schema=1, slot="front", host=name, skip=skipped,
+        started=cascade_state.stamp(),
+    )
+    print(
+        f"Production inventory обновлён: FRONT восстанавливается на новом сервере "
+        f"({old_address} → {new_ipv4}); он будет установлен текущим deploy."
+    )
+    return True
+
+
+def front_restored(production: Path) -> bool:
+    """Записано ли в inventory, что FRONT восстановлен и ждёт подтверждения пути через CDN."""
+    front_path = production / "group_vars" / "front.yml"
+    return front_path.is_file() and load_yaml(front_path).get("front_replacement_state") == "restored"
+
+
+def front_restore_unfinished(state_root: Path | None) -> bool:
+    """Начато ли восстановление FRONT, применение которого ещё не дошло до конца.
+
+    Отметку ставит restore_front и снимает запуск, применивший её целиком. Пока
+    она есть, состояние «восстанавливается» менять нельзя: по нему роль front
+    берёт пользователей и сертификат из копии.
+    """
+    return (pending_replacement(state_root) or {}).get("slot") == "front"
+
+
+def http_status(url: str, timeout: float = 10.0, address: str = "") -> int | None:
+    """Код ответа на GET по HTTPS; None - ответа нет. Перенаправления не выполняются.
+
+    address - адрес, с которым устанавливается соединение вместо того, на который
+    указывает имя: сертификат при этом проверяется по имени. Так запрос попадает
+    на названный сервер, что бы ни помнил резолвер.
+    """
+    import http.client
+
+    parsed = urllib.parse.urlsplit(url)
+    host = parsed.hostname or ""
+    if parsed.scheme != "https" or not host:
+        return None
+    connection = http.client.HTTPSConnection(host, parsed.port or 443, timeout=timeout)
+    try:
+        if address:
+            raw = socket.create_connection((address, parsed.port or 443), timeout=timeout)
+            connection.sock = ssl.create_default_context().wrap_socket(raw, server_hostname=host)
+        connection.request("GET", parsed.path or "/", headers={"Connection": "close"})
+        return int(connection.getresponse().status)
+    except (OSError, ValueError, http.client.HTTPException):
+        return None
+    finally:
+        connection.close()
+
+
+def cdn_reaches_front(front_vars: dict, address: str = "") -> bool | None:
+    """Ходит ли CDN на нынешний FRONT.
+
+    Один и тот же запрос на путь XHTTP уходит через CDN и напрямую на сервер:
+    по имени origin-домена, но на адрес address, если он назван. Путь не
+    кэшируется, поэтому совпавший ответ значит, что CDN доходит до сервера,
+    который отвечает так же; ответ 5xx от CDN при исправном сервере - что он ещё
+    ходит по прежнему адресу. None - сам FRONT не ответил, сравнить не с чем.
+    """
+    origin = str(front_vars.get("front_origin_domain") or "")
+    cdn = str(front_vars.get("front_cdn_domain") or "")
+    path = str(front_vars.get("front_xhttp_path") or "/")
+    direct = http_status(f"https://{origin}{path}", address=address)
+    if direct is None or direct >= 500:
+        return None
+    return http_status(f"https://{cdn}{path}") == direct
+
+
+def activate_restored_front(production: Path) -> None:
+    """Вернуть FRONT к обычному состоянию: путь через CDN снова обязательная проверка."""
+    entry_path = production / "group_vars" / "entry.yml"
+    front_path = production / "group_vars" / "front.yml"
+    entry_vars = load_yaml(entry_path)
+    front_vars = load_yaml(front_path)
+    entry_vars["front_replacement_state"] = "active"
+    front_vars["front_replacement_state"] = "active"
+    for document in (entry_vars, front_vars):
+        document.pop("front_previous_public_ipv4", None)
+        document.pop("front_retired_public_ipv4s", None)
+    yaml_write(entry_path, entry_vars)
+    yaml_write(front_path, front_vars)
+
+
+def settle_restored_front(production: Path, wait_seconds: int = 0) -> bool:
+    """Если CDN уже ходит на восстановленный FRONT, вернуть его к обычному состоянию.
+
+    Возвращает True, когда inventory изменён: проверку через CDN на самом сервере
+    обновит следующее применение. Для FRONT без CDN ждать нечего.
+    """
+    if not front_restored(production):
+        return False
+    front_vars = load_yaml(production / "group_vars" / "front.yml")
+    if "cdn" in (front_vars.get("front_access_modes") or []):
+        # Прямой запрос идёт на адрес нового сервера: резолвер этого узла может ещё
+        # помнить прежний адрес origin-домена.
+        entry_path = production / "group_vars" / "entry.yml"
+        address = str((load_yaml(entry_path) if entry_path.is_file() else {}).get("front_public_ipv4") or "")
+        deadline = time.monotonic() + wait_seconds
+        if wait_seconds:
+            print(f"Проверка: CDN ходит на новый FRONT (до {wait_seconds // 60} минут)...")
+        while True:
+            reached = cdn_reaches_front(front_vars, address)
+            if reached or time.monotonic() >= deadline:
+                break
+            time.sleep(FRONT_CDN_WAIT_STEP_SECONDS)
+        if reached is None:
+            # Сам FRONT не ответил: восстановление ещё не закончено либо сервер
+            # недоступен. О пути через CDN сказать нечего.
+            if wait_seconds:
+                print(
+                    f"Новый FRONT не отвечает по HTTPS ({address or 'адрес неизвестен'}, имя "
+                    f"{front_vars.get('front_origin_domain')}): путь через CDN сверить не с чем. "
+                    "Проверьте сервер и выполните kalimera-deploy --resume."
+                )
+            return False
+        if not reached:
+            print(
+                "CDN ещё не дошёл до нового FRONT: он ходит по прежнему адресу origin-домена "
+                f"{front_vars.get('front_origin_domain')} либо источник в ресурсе CDN задан адресом, "
+                "а не именем. Прямой доступ к FRONT работает; путь через CDN awg-health показывает "
+                "как замечание. Когда CDN обновит адрес, выполните kalimera-deploy --resume: "
+                "проверка через CDN вернётся к обычной."
+            )
+            return False
+    activate_restored_front(production)
+    print("FRONT восстановлен: состояние возвращено к обычному, проверка через CDN снова обязательна.")
+    return True
+
+
 def controller_backup_sources(
     production: Path, state_root: Path, runtime_root: Path, ssh_private_key: Path
 ) -> list[controller_backup.Source]:
@@ -12389,6 +13495,14 @@ def run_controller_backup(
     """Создать копию состояния контроллера и сохранить её на EXIT и FRONT."""
     hosts_path = production / "hosts.yml"
     hosts_document = load_yaml(hosts_path)
+    # Копия состояния FRONT снимается первой: она лежит в каталоге состояния
+    # контроллера и входит в его копию ниже. Её сбой копию контроллера не отменяет.
+    try:
+        copy_front_state(
+            repo, production, vault_password, Path.home() / ".local" / "share" / "awg-iac" / "production"
+        )
+    except SystemExit as front_error:
+        print(f"Копия состояния FRONT не обновлена: {front_error}")
     if not local_controller(hosts_document):
         print(
             "Резервная копия контроллера создаётся, когда ENTRY сам управляет каскадом. "
@@ -13527,6 +14641,15 @@ def run_installer() -> None:
         help="при --resume подготовить новый FRONT без отключения прежнего",
     )
     parser.add_argument(
+        "--restore-front",
+        action="store_true",
+        help=(
+            "при --resume поставить FRONT на новый сервер, когда прежний погиб: домен остаётся "
+            "прежним, пользователи, ссылки подписки и сертификат берутся из копии на ENTRY; "
+            "CDN и клиентские профили не меняются"
+        ),
+    )
+    parser.add_argument(
         "--commit-front-replacement",
         action="store_true",
         help="подтвердить проверенный новый FRONT и удалить доступ прежнего",
@@ -13878,6 +15001,7 @@ def run_installer() -> None:
         name
         for name, value in (
             ("--replace-exit", args.replace_exit),
+            ("--restore-front", args.restore_front),
         )
         if value
     ]
@@ -13900,12 +15024,11 @@ def run_installer() -> None:
         )
         if value
     ]
-    if alone_flags and (not args.resume or separate_modes or switch_flags):
+    if alone_flags and (not args.resume or separate_modes or switch_flags or len(alone_flags) > 1):
         parser.error(
             f"{alone_flags[0]} выполняется отдельным запуском: "
             f"kalimera-deploy --resume {alone_flags[0]}. Команда ставит новый сервер на "
-            "место основного EXIT и заново создаёт ключи его туннеля, поэтому с другими "
-            "командами не объединяется"
+            "место прежнего, поэтому с другими командами не объединяется"
         )
     if asking_flags and not args.resume:
         parser.error(f"{asking_flags[0]} используется только вместе с --resume")
@@ -14043,10 +15166,18 @@ def run_installer() -> None:
         migrate_production_inventory(production)
         repair_standby_exit_inventory(production)
         drop_stale_xray_override(repo, production)
-        settle_exit_replacement(state_root, load_yaml(hosts_path), load_yaml(all_vars_path), inventory_at_start)
-        # Запуск мог остановиться посреди замены EXIT: при выходе запоминается,
-        # каким он оставил inventory (refresh_exit_replacement).
-        atexit.register(refresh_exit_replacement, state_root, production)
+        settle_replacement(state_root, load_yaml(hosts_path), load_yaml(all_vars_path), inventory_at_start)
+        # Запуск мог остановиться посреди замены сервера: при выходе запоминается,
+        # каким он оставил inventory (refresh_replacement).
+        atexit.register(refresh_replacement, state_root, production)
+        # FRONT восстановлен из копии, а CDN в тот раз ещё ходил по прежнему адресу.
+        # Если теперь он дошёл до нового сервера, состояние возвращается к обычному,
+        # и этот запуск обновит проверку через CDN на самом сервере. Но только
+        # когда применение, начатое восстановлением, дошло до конца: пока оно не
+        # закончено, на новом сервере может не быть ничего, и роль front ещё должна
+        # взять состояние из копии (иначе она создала бы новых пользователей).
+        if not args.restore_front and not front_restore_unfinished(state_root):
+            settle_restored_front(production)
         if args.update_components or args.update_amneziawg:
             require_amneziawg_ppa(repo)
         xray_release: dict[str, object] | None = None
@@ -14123,7 +15254,7 @@ def run_installer() -> None:
             )
             # Владелец согласился заменить EXIT без сервера, который не отвечает по
             # SSH: остаток запуска идёт так же, как с ключом --skip-unreachable.
-            if (exit_replacement(state_root) or {}).get("skip"):
+            if (pending_replacement(state_root) or {}).get("skip"):
                 args.skip_unreachable = True
         if args.enable_fallback_transport:
             enable_fallback_transport(production, vault_password)
@@ -14155,6 +15286,19 @@ def run_installer() -> None:
             disable_soax_auto(production)
         if args.replace_front:
             prepare_front_replacement(production, vault_password)
+        if args.restore_front:
+            restore_front(
+                production, vault_password, repo, state_root, inventory_at_start, args.skip_unreachable
+            )
+            if (pending_replacement(state_root) or {}).get("skip"):
+                args.skip_unreachable = True
+        # Восстановление FRONT, начатое этим запуском или прерванное раньше: роль
+        # front берёт состояние прежнего сервера из копии на этом контроллере.
+        if front_restored(production):
+            try:
+                prepare_front_restore_dir(state_root, vault_password)
+            except ValueError as front_error:
+                fail(f"Копия состояния FRONT не открывается: {front_error}")
         show_front_deploy_state(production)
         ensure_runtime_secret_material(production, vault_password)
         pending_account_passwords: dict[str, str] = {}
@@ -14412,6 +15556,13 @@ def run_installer() -> None:
                         "повторно разрешён на ENTRY"
                     )
                 finish_front_replacement(production)
+            # FRONT восстановлен на новом сервере. Когда CDN дошёл до него, состояние
+            # возвращается к обычному, и проверка через CDN на самом сервере снова
+            # становится обязательной. Если CDN ещё ходит по прежнему адресу, запуск
+            # на этом заканчивается: путь через CDN остаётся замечанием awg-health.
+            if front_restored(production) and settle_restored_front(production, FRONT_CDN_WAIT_SECONDS):
+                ansible(repo, hosts_path, vault_password, "playbooks/front.yml", final_variables)
+                ansible(repo, hosts_path, vault_password, "playbooks/verify.yml")
         except KeyboardInterrupt:
             # Ctrl+C или обрыв SSH посреди транзакционного обновления. Откат на
             # серверах здесь не запускается: связи с оператором может уже не быть.
@@ -14505,7 +15656,7 @@ def run_installer() -> None:
         cleanup_deployment(repo, hosts_path, vault_password)
         atexit.unregister(cleanup_callback)
         # Замена EXIT применена целиком: её отметка больше не нужна.
-        forget_exit_replacement(state_root)
+        forget_replacement(state_root)
         DEPLOY_FINAL.begin()
         # Копия состояния контроллера обновляется после каждого применения. Её
         # неудача не отменяет успешный deploy: о ней сообщит cascade-check.

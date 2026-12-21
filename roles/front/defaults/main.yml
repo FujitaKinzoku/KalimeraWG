@@ -9,6 +9,11 @@ front_access_modes:
   - direct
 front_cdn_state: not_configured
 front_active_id: front-1
+# active - обычная работа. prepared - новый FRONT подготовлен, прежний ещё
+# разрешён на ENTRY до --commit-front-replacement. restored - FRONT восстановлен на
+# новом сервере из копии на ENTRY (--restore-front): прежний сервер погиб, домен
+# тот же, а CDN может ещё не знать нового адреса; пока это так, аплинк через CDN
+# проверяется как предупреждение, а напрямую - как обязательная проверка.
 front_replacement_state: active
 front_previous_public_ipv4: ""
 front_direct_domain: "{{ front_origin_domain }}"
@@ -40,6 +45,26 @@ front_vless_initial_user_name: initial
 # каскады устройств (vless-user auto): по ним подписка собирает профиль заново.
 front_vless_device_direct_path: "{{ front_xray_state_dir }}/vless-direct.json"
 front_vless_reserves_path: "{{ front_xray_state_dir }}/vless-reserves.json"
+# Копия состояния FRONT на ENTRY. Файлы, которых нет в inventory: их создаёт и
+# меняет сам сервер (vless-user). Установщик забирает их вместе с парой VLESS
+# Encryption и каталогом Let's Encrypt (tasks/read-state.yml) и хранит на ENTRY
+# зашифрованными. Из этой копии FRONT восстанавливается на новом сервере:
+# установщик раскладывает её во временный каталог на управляющем узле и называет
+# его в front_restore_state_dir. Файл, который на сервере уже есть, копией не
+# заменяется.
+front_state_files:
+  - {name: users.json, path: "{{ front_vless_users_path }}"}
+  - {name: subscriptions.json, path: "{{ front_tunnel_subscription_tokens_path }}"}
+  - {name: direct.json, path: "{{ front_vless_device_direct_path }}"}
+  - {name: reserves.json, path: "{{ front_vless_reserves_path }}"}
+  - {name: profile-sets.json, path: "{{ front_vless_profile_sets_path }}"}
+  - {name: exports.json, path: "{{ front_vless_export_ledger_path }}"}
+front_state_archive_path: /run/kalimera-front-state.tgz
+# Где собирается архив (память, права только root) и где лежит каталог Let's
+# Encrypt: значения меняют только тесты.
+front_state_staging_dir: /run
+front_letsencrypt_dir: /etc/letsencrypt
+front_restore_state_dir: ""
 # Значок сервера в приложении. Happ показывает значком флаг страны, если имя
 # профиля начинается с эмодзи-флага; своей картинки (логотипа) приложение не
 # принимает. Здесь код страны из двух заглавных латинских букв, обязательно в

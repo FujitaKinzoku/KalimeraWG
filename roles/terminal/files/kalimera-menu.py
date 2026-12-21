@@ -407,7 +407,8 @@ def needs_password(argv: list, entry: bool = True) -> bool:
     if argv[:1] == ["cascade-maintenance"] and argv[1:2] in (["start"], ["finish"]):
         return True
     if argv[:2] == ["kalimera-deploy", "--resume"]:
-        return any(flag in ("--replace-front", "--enable-standby-exit", "--enable-third-exit", "--replace-exit")
+        return any(flag in ("--replace-front", "--restore-front", "--enable-standby-exit", "--enable-third-exit",
+                            "--replace-exit")
                    for flag in argv[2:])
     return False
 
@@ -2148,6 +2149,10 @@ def build_tree(s: Session) -> Node:
                 confirm="Доступ прежнего FRONT будет удалён. Продолжить?"),
             act("Вернуть прежний FRONT", "kalimera-deploy --resume --rollback-front-replacement",
                 confirm=DEPLOY_CONFIRM),
+            act("Восстановить погибший FRONT на новом сервере", "kalimera-deploy --resume --restore-front",
+                confirm="Мастер спросит адрес нового сервера; нужен пароль sudo. Домен, пользователи, ссылки "
+                        "подписки и сертификат берутся из копии на ENTRY. " + DEPLOY_CONFIRM,
+                note="прежний FRONT не нужен; A-запись домена указывает на новый сервер"),
         ),
         act("Сменить маскировку XHTTP", "kalimera-deploy --resume --rotate-front-disguise",
             confirm="Все профили VLESS потребуется выпустить заново. " + DEPLOY_CONFIRM),
