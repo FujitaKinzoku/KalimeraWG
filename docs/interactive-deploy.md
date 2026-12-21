@@ -1039,6 +1039,7 @@ kalimera-deploy --resume --disable-fallback-transport --disable-standby-exit
 | Команда | Причина |
 |---|---|
 | `--replace-exit` | ставит новый сервер на место EXIT (основного, резервного или третьего) и заново создаёт ключи и профиль его туннеля; функции каскада читают и меняют те же значения |
+| `--restore-front` | ставит новый сервер на место погибшего FRONT из копии на ENTRY ([front-relay.md](front-relay.md), «Восстановление FRONT на новом сервере»); функции каскада меняют те же значения |
 | `--enable-front`, `--replace-front`, `--commit-front-replacement`, `--rollback-front-replacement` | у операций FRONT свой порядок шагов, своя защищённая копия inventory и свой откат |
 | `--update-components`, `--update-amneziawg`, `--update-xray`, `--update-sing-box`, `--rotate-front-disguise` | обновление идёт транзакцией: при неудаче inventory и серверы возвращаются к прежним версиям, и вместе с ними откатилось бы включение функции |
 | `--enable-mobile` | создаёт профиль и ключи после общих шагов запуска |

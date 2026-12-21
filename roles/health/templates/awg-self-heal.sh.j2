@@ -176,7 +176,7 @@ classify() {
             plan_action=sing_box ;;
         'отдельная служба backend FRONT активна'|'backend FRONT прослушивает служебный порт')
             plan_action=front_backend ;;
-        'служба Xray-core FRONT-релея'|'аплинк packet-up без тела доходит до Xray нового FRONT (напрямую, до commit замены)')
+        'служба Xray-core FRONT-релея'|'аплинк packet-up без тела доходит до Xray нового FRONT (напрямую, до commit замены)'|'аплинк packet-up без тела доходит до Xray восстановленного FRONT (напрямую)')
             plan_action=xray ;;
         'аплинк packet-up через CDN доходит до Xray (GET без тела)')
             # Проверка идёт через сторонний CDN. Её сбой при работающей службе

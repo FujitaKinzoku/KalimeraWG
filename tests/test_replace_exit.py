@@ -692,7 +692,7 @@ class SilentServerTests(ThreeExitCase):
                          state_root=self.state_root, inventory_at_start=start)
         self.assertEqual(stopped.exception.code, 0)
         self.assertEqual(self.snapshot(), before)
-        self.assertIsNone(deploy.exit_replacement(self.state_root))
+        self.assertIsNone(deploy.pending_replacement(self.state_root))
         question = self.confirmed.call_args.args[0]
         self.assertEqual(question, "Продолжить без сервера, который не отвечает (exit-standby-managed)")
         text = " ".join(self.panel.call_args.args[1])
@@ -701,7 +701,7 @@ class SilentServerTests(ThreeExitCase):
         self.assertTrue(self.replace(silent=(STANDBY,), confirmations=(True, True),
                                      state_root=self.state_root, inventory_at_start=start))
         self.assertEqual(self.primary()["ansible_host"], NEW)
-        mark = deploy.exit_replacement(self.state_root)
+        mark = deploy.pending_replacement(self.state_root)
         self.assertEqual((mark["slot"], mark["host"], mark["skip"]),
                          ("primary", "exit-managed", ["exit-standby-managed"]))
         # Отпечаток - inventory, каким его оставила замена: по нему следующий запуск
@@ -713,7 +713,7 @@ class SilentServerTests(ThreeExitCase):
         start = self.applied()
         self.assertTrue(self.replace(silent=(STANDBY, FRONT), confirmations=(True,), skip_allowed=True,
                                      state_root=self.state_root, inventory_at_start=start))
-        self.assertEqual(deploy.exit_replacement(self.state_root)["skip"],
+        self.assertEqual(deploy.pending_replacement(self.state_root)["skip"],
                          ["exit-standby-managed", "front-managed"])
 
     def test_silent_primary_is_replaced_first(self) -> None:
@@ -761,7 +761,7 @@ class SilentServerTests(ThreeExitCase):
         start = self.applied()
         self.assertTrue(self.replace(state_root=self.state_root, inventory_at_start=start))
         self.assertEqual(self.confirmed.call_count, 1)
-        self.assertEqual(deploy.exit_replacement(self.state_root)["skip"], [])
+        self.assertEqual(deploy.pending_replacement(self.state_root)["skip"], [])
         self.assertEqual(sorted(set(self.probed) - {NEW}), sorted([FRONT, STANDBY, THIRD]))
 
 
@@ -781,10 +781,10 @@ class ReplacementMarkTests(ThreeExitCase):
         all_vars = deploy.load_yaml(self.all_path)
         all_vars["security_finalize_admin_access"] = True
         deploy.yaml_write(self.all_path, all_vars)
-        self.assertNotEqual(deploy.exit_replacement(self.state_root)["inventory"],
+        self.assertNotEqual(deploy.pending_replacement(self.state_root)["inventory"],
                             deploy.cascade_state.inventory_digest(self.production))
-        deploy.refresh_exit_replacement(self.state_root, self.production)
-        mark = deploy.exit_replacement(self.state_root)
+        deploy.refresh_replacement(self.state_root, self.production)
+        mark = deploy.pending_replacement(self.state_root)
         self.assertEqual(mark["inventory"], deploy.cascade_state.inventory_digest(self.production))
         self.assertEqual(mark["skip"], ["exit-standby-managed"])
 
@@ -792,22 +792,22 @@ class ReplacementMarkTests(ThreeExitCase):
         hosts = deploy.load_yaml(self.hosts_path)
         all_vars = deploy.load_yaml(self.all_path)
         # Замена ещё идёт: inventory отличается от применённого.
-        deploy.settle_exit_replacement(
+        deploy.settle_replacement(
             self.state_root, hosts, all_vars, deploy.cascade_state.inventory_digest(self.production))
-        self.assertIsNotNone(deploy.exit_replacement(self.state_root))
+        self.assertIsNotNone(deploy.pending_replacement(self.state_root))
         # Применён, но переход SSH нового сервера не завершён: отметка нужна.
         digest = self.applied()
-        deploy.settle_exit_replacement(self.state_root, hosts, all_vars, digest)
-        self.assertIsNotNone(deploy.exit_replacement(self.state_root))
+        deploy.settle_replacement(self.state_root, hosts, all_vars, digest)
+        self.assertIsNotNone(deploy.pending_replacement(self.state_root))
         # Применён целиком: запуск оборвался в самом конце, отметку убирает следующий.
         hosts["all"]["children"]["exit"]["hosts"]["exit-managed"]["security_allow_ssh_port_change"] = False
         all_vars["security_finalize_admin_access"] = True
-        deploy.settle_exit_replacement(self.state_root, hosts, all_vars, digest)
-        self.assertIsNone(deploy.exit_replacement(self.state_root))
+        deploy.settle_replacement(self.state_root, hosts, all_vars, digest)
+        self.assertIsNone(deploy.pending_replacement(self.state_root))
         # Без отметки обе функции ничего не делают и не создают её.
-        deploy.refresh_exit_replacement(self.state_root, self.production)
-        deploy.forget_exit_replacement(self.state_root)
-        self.assertIsNone(deploy.exit_replacement(self.state_root))
+        deploy.refresh_replacement(self.state_root, self.production)
+        deploy.forget_replacement(self.state_root)
+        self.assertIsNone(deploy.pending_replacement(self.state_root))
 
 
 class KeyLoginTests(ReplaceCase):

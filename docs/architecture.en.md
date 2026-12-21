@@ -160,6 +160,7 @@ The scenarios one by one.
 | An EXIT address is blocked | traffic is already on another EXIT; ENTRY names the cause in Telegram, `exit-path status` and `cascade-check`. The server is replaced with `kalimera-deploy --resume --replace-exit`: ENTRY names it with the place (`primary`, `standby`, `third`) | diagnosis in about 5 minutes |
 | No EXIT responds | routing is not changed: foreign traffic is rejected and never leaves from the ENTRY address | immediately |
 | AmneziaWG is blocked for the client | the device connects to FRONT over VLESS, in allowlist mode through a cloud CDN | the profile is issued in advance |
+| FRONT is lost | AmneziaWG is not affected, the AUTO profile moves to the reserve cascade. A new server is installed on the same domain from the copy on ENTRY with `kalimera-deploy --resume --restore-front`: profiles and subscription links stay the same | the time it takes to install the new server after the A record is changed |
 
 Details (in Russian): [standby-exit.md](standby-exit.md),
 [fallback-transport.md](fallback-transport.md).

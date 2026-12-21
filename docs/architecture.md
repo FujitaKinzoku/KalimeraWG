@@ -157,6 +157,7 @@ English version: [architecture.en.md](architecture.en.md).
 | Адрес EXIT заблокирован | трафик уже на другом EXIT; ENTRY называет причину в Telegram, `exit-path status` и `cascade-check`. Сервер заменяется командой `kalimera-deploy --resume --replace-exit`: ENTRY называет её с именем места (`primary`, `standby`, `third`) | диагноз - примерно через 5 минут |
 | Не отвечает ни один EXIT | маршрут не меняется: зарубежный трафик отклоняется и не выходит с адреса ENTRY | сразу |
 | AmneziaWG заблокирован у клиента | устройство подключается по VLESS к FRONT, в режиме белых списков - через облачный CDN | профиль выдаётся заранее |
+| FRONT погиб | AmneziaWG не затронут, профиль AUTO уходит на резервный каскад. Новый сервер ставится на прежнем домене из копии на ENTRY командой `kalimera-deploy --resume --restore-front`: профили и ссылки подписки остаются прежними | время установки нового сервера после смены A-записи |
 
 Подробнее: [standby-exit.md](standby-exit.md),
 [fallback-transport.md](fallback-transport.md).

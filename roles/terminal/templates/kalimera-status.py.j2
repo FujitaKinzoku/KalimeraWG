@@ -1734,6 +1734,7 @@ def command_catalogue() -> list[tuple[str, list[tuple[str, str]]]]:
             ("--replace-front", "подготовить новый FRONT с сохранением прежнего (пароль sudo)", has_front),
             ("--commit-front-replacement", "подтвердить проверенную замену", has_front),
             ("--rollback-front-replacement", "вернуть прежний FRONT до commit", has_front),
+            ("--restore-front", "погибший FRONT: новый сервер из копии на ENTRY (пароль sudo)", has_front),
             ("--rotate-front-disguise", "сменить маскировку XHTTP; профили выпустить заново", has_front),
             ("--enable-front-site | --disable-…", "сайт в корне домена FRONT вместо ответа 404", has_front),
             ("reality-dest-switch status", "просмотр или смена адреса-образца REALITY", has_front),

@@ -1,0 +1,21 @@
+---
+# Запускается установщиком: после каждого применения, ежедневной копией
+# контроллера и командой controller-backup. Результат - файл front-state.tgz в
+# каталоге front_state_output_dir на управляющем узле; установщик проверяет его,
+# сохраняет зашифрованным в каталоге состояния контроллера и удаляет каталог.
+- name: Чтение состояния FRONT для копии на ENTRY
+  hosts: front
+  gather_facts: false
+  become: true
+  tasks:
+    - name: Проверка каталога для архива состояния FRONT
+      ansible.builtin.assert:
+        that:
+          - front_state_output_dir is defined
+          - front_state_output_dir is match('^/')
+        quiet: true
+
+    - name: Чтение состояния FRONT
+      ansible.builtin.include_role:
+        name: front
+        tasks_from: read-state.yml
