@@ -548,6 +548,41 @@ class CopyTests(FrontCase):
         self.assertIn("--vault-password-file", argv)
         self.assertTrue(argv[argv.index("-i") + 1].endswith("hosts.yml"))
 
+    def test_unencrypted_archive_never_touches_the_controller_disk(self) -> None:
+        # Архив приходит с FRONT незашифрованным. На управляющем узле (root) он
+        # лежит в /run - в памяти, а не в /tmp на диске.
+        with mock.patch.object(deploy.os, "geteuid", return_value=0), \
+                mock.patch.object(deploy.os.path, "isdir", side_effect=lambda path: path == "/run"):
+            self.assertEqual(deploy.volatile_directory(), "/run")
+        with mock.patch.object(deploy.os, "geteuid", return_value=1000):
+            self.assertIsNone(deploy.volatile_directory())
+        with mock.patch.object(deploy.os, "geteuid", return_value=0), \
+                mock.patch.object(deploy.os.path, "isdir", return_value=False):
+            self.assertIsNone(deploy.volatile_directory())
+        memory = self.root / "run"
+        memory.mkdir()
+        seen: list = []
+
+        def run(argv: list[str], **_keywords: object) -> subprocess.CompletedProcess:
+            variables = json.loads(argv[argv.index("-e") + 1])
+            directory = Path(next(iter(variables.values())))
+            seen.append(directory)
+            if "front_state_output_dir" in variables:
+                (directory / "front-state.tgz").write_bytes(b"x" * 8)
+            return subprocess.CompletedProcess(argv, 0, "", "")
+
+        with mock.patch.object(deploy, "volatile_directory", return_value=str(memory)), \
+                mock.patch.object(deploy.SESSION, "run", side_effect=run), \
+                mock.patch.object(deploy.subprocess, "run", side_effect=run), \
+                mock.patch.object(deploy.shutil, "which", return_value="/usr/bin/ansible-playbook"):
+            self.assertEqual(deploy.fetch_front_state(ROOT, self.production, self.vault_password), b"x" * 8)
+            deploy.read_front_vless_encryption_pair(self.production, self.vault_password)
+        self.assertEqual(len(seen), 2)
+        for directory in seen:
+            self.assertEqual(directory.parent, memory)
+        # Каталоги с архивом и парой удалены сразу после чтения.
+        self.assertEqual(list(memory.iterdir()), [])
+
     def test_cascade_without_front_has_nothing_to_copy(self) -> None:
         deploy.yaml_write(self.front_path, {"awg_node_role": "front"})
         self.assertEqual(self.copy(state_archive()), (None, ""))

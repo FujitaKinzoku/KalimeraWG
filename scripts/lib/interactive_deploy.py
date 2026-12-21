@@ -6975,6 +6975,16 @@ def checked_front_vless_pair(decryption: str, encryption: str) -> dict[str, str]
     return None
 
 
+def volatile_directory() -> str | None:
+    """Где создавать временные каталоги для секретов с других серверов.
+
+    На управляющем узле это /run (память): /tmp лежит на диске, и файл с ключами
+    FRONT, даже удалённый через секунду, оставался бы в его свободных блоках.
+    Без прав root (тесты, запуск с рабочей станции) - каталог по умолчанию.
+    """
+    return "/run" if os.geteuid() == 0 and os.path.isdir("/run") else None
+
+
 def read_front_vless_encryption_pair(production: Path, vault_password: Path) -> dict[str, str] | None:
     """Прочитать пару VLESS Encryption действующего FRONT перед его заменой.
 
@@ -6988,7 +6998,7 @@ def read_front_vless_encryption_pair(production: Path, vault_password: Path) -> 
     ansible_playbook = shutil.which("ansible-playbook")
     if not ansible_playbook or not playbook.is_file():
         return None
-    with tempfile.TemporaryDirectory(prefix="kalimera-front-pair-") as directory:
+    with tempfile.TemporaryDirectory(prefix="kalimera-front-pair-", dir=volatile_directory()) as directory:
         os.chmod(directory, 0o700)
         try:
             result = subprocess.run(
@@ -13263,7 +13273,9 @@ def fetch_front_state(repo: Path, production: Path, vault_password: Path) -> byt
     ansible_playbook = shutil.which("ansible-playbook")
     if not ansible_playbook or not playbook.is_file():
         return None
-    with tempfile.TemporaryDirectory(prefix="kalimera-front-state-") as directory:
+    # Архив приходит незашифрованным (ключ сертификата, пара VLESS Encryption, ключи
+    # ссылок подписки): на диск управляющего узла он попадать не должен.
+    with tempfile.TemporaryDirectory(prefix="kalimera-front-state-", dir=volatile_directory()) as directory:
         os.chmod(directory, 0o700)
         # Как и остальные долгие программы deploy, идёт под присмотром сеанса:
         # обрыв терминала её не роняет.
@@ -13426,8 +13438,7 @@ def prepare_front_restore_dir(state_root: Path, vault_password: Path) -> bool:
         if state.letsencrypt is not None:
             print(f"Копия состояния FRONT: {note}.")
         state = state._replace(letsencrypt=None)
-    base = "/run" if os.geteuid() == 0 and os.path.isdir("/run") else None
-    directory = Path(tempfile.mkdtemp(prefix="kalimera-front-restore-", dir=base))
+    directory = Path(tempfile.mkdtemp(prefix="kalimera-front-restore-", dir=volatile_directory()))
     os.chmod(directory, 0o700)
     atexit.register(shutil.rmtree, str(directory), True)
     unpack_front_state(state, directory)
