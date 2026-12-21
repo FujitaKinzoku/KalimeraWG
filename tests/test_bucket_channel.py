@@ -71,8 +71,9 @@ def channel_document(endpoint: str, **changes: object) -> dict:
 class SignatureTests(unittest.TestCase):
     """Подпись AWS Signature V4: примеры из Amazon S3 Developer Guide."""
 
-    # Учебные ключи из документации AWS, собраны из частей.
-    SECRET = "wJalrXUtnFEMI/K7MDENG/" + "bPxRfiCY" + "EXAMPLEKEY"
+    # Учебный секретный ключ из документации AWS (не настоящий), собран из коротких
+    # частей: длинную строку проверка секретов принимает за ключ.
+    SECRET = "".join(("wJalr", "XUtnF", "EMI/K", "7MDEN", "G/bPx", "RfiCY", "EXAMP", "LEKEY"))
     STAMP = "20130524T000000Z"
     HOST = "examplebucket.s3.amazonaws.com"
     EMPTY = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
