@@ -4156,6 +4156,215 @@ def disable_spare_cdn(production: Path) -> bool:
     return True
 
 
+# --- Аварийный канал через бакет S3 (docs/bucket-channel.md) ---
+
+BUCKET_PROGRAM = Path(__file__).resolve().parents[2] / "roles" / "front" / "files" / "kalimera-bucket.py"
+_BUCKET_MODULE = None
+BUCKET_VAULT_KEYS = ("vault_front_bucket_key_id", "vault_front_bucket_secret")
+BUCKET_FRONT_KEYS = (
+    "front_bucket_enabled", "front_bucket_endpoint", "front_bucket_region", "front_bucket_name",
+    "front_bucket_folder", "front_bucket_wake",
+)
+# Вид адреса бакета установщик не спрашивает: его задают в inventory для хранилища,
+# которое не принимает адрес с именем бакета в пути. При отключении канала он
+# убирается вместе с остальным: следующее хранилище может быть другим.
+BUCKET_PATH_STYLE_KEY = "front_bucket_path_style"
+_BUCKET_ENDPOINT_RE = re.compile(r"^https://[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?(:[0-9]{1,5})?$")
+_BUCKET_REGION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]{0,62}$")
+_BUCKET_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$")
+_BUCKET_KEY_ID_RE = re.compile(r"^[A-Za-z0-9_+/=.-]{4,128}$")
+# Что владелец должен знать до подключения канала (docs/bucket-channel.md).
+BUCKET_NOTICE = [
+    "Аварийный канал - VLESS через бакет S3. Телефон и FRONT не соединяются",
+    "друг с другом: оба пишут объекты в бакет и читают их. Это последний",
+    "резерв на случай, когда недоступны и CDN, и прямой адрес FRONT, а само",
+    "хранилище открыто. Канал медленнее CDN.",
+    "Холодный резерв: канал настроен целиком, но служба на FRONT остановлена",
+    "и к хранилищу не обращается. Включить: vless-user bucket on на FRONT",
+    "(с ENTRY: kalimera-on front vless-user bucket on), выключить: off.",
+    "Пока канал включён, FRONT опрашивает хранилище несколько раз в секунду:",
+    "там, где запросы платные, это стоит денег. Правила некоторых облаков",
+    "запрещают проксирование через их сервисы: бакет могут заблокировать",
+    "вместе с учётной записью.",
+    "Бакет создайте заранее, лучше в учётной записи, где нет FRONT и CDN.",
+    "Ключ доступа должен давать права только на этот бакет: он же попадает",
+    "в профили -BUCKET на устройствах.",
+]
+
+
+def bucket_program():
+    """Программа kalimera-bucket из выпуска как модуль: клиент S3 тот же, что на FRONT."""
+    global _BUCKET_MODULE
+    if _BUCKET_MODULE is None:
+        spec = importlib.util.spec_from_file_location("kalimera_bucket", BUCKET_PROGRAM)
+        if spec is None or spec.loader is None:
+            fail(f"Не найдена программа канала через бакет: {BUCKET_PROGRAM}")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        _BUCKET_MODULE = module
+    return _BUCKET_MODULE
+
+
+def bucket_storage_problem(endpoint: str, region: str, name: str, folder: str, key_id: str, secret: str,
+                           path_style: bool = True) -> str:
+    """Почему бакет не годится каналу; пустая строка - годится.
+
+    Три запроса с этого сервера: запись пустого объекта в папку канала, список
+    папки и удаление объекта. Так проверяются адрес, регион, имя бакета и все
+    права ключа, которые нужны каналу.
+    """
+    program = bucket_program()
+    try:
+        bucket = program.Bucket(endpoint, region, name, key_id, secret, path_style)
+        try:
+            program.probe(bucket, folder)
+        finally:
+            bucket.close()
+    except program.StorageError as error:
+        return str(error)
+    return ""
+
+
+def prompt_bucket_storage() -> tuple[str, str, str, str, str]:
+    """Адрес хранилища, регион, бакет и ключ доступа; проверка вида, как у роли front."""
+    endpoint = prompt("Адрес хранилища (например https://storage.yandexcloud.net)").strip().rstrip("/")
+    if not _BUCKET_ENDPOINT_RE.fullmatch(endpoint):
+        fail("Адрес хранилища: https://имя-сервера без пути, например https://storage.yandexcloud.net")
+    region = prompt("Регион хранилища (например ru-central1)").strip()
+    if not _BUCKET_REGION_RE.fullmatch(region):
+        fail("Регион хранилища: латинские буквы, цифры и дефис, например ru-central1")
+    name = prompt("Имя бакета").strip()
+    if not _BUCKET_NAME_RE.fullmatch(name):
+        fail("Имя бакета: строчные латинские буквы, цифры, точка и дефис, от 3 до 63 знаков")
+    key_id = prompt("Идентификатор ключа доступа").strip()
+    if not _BUCKET_KEY_ID_RE.fullmatch(key_id):
+        fail("Идентификатор ключа доступа пуст или содержит пробелы")
+    secret = prompt_secret("Секретный ключ (ввод скрыт): ").strip()
+    if not secret or len(secret) > 512 or any(ord(char) < 33 or ord(char) == 127 for char in secret):
+        fail("Секретный ключ пуст или содержит пробелы и управляющие знаки")
+    return endpoint, region, name, key_id, secret
+
+
+def enable_bucket_channel(production: Path, vault_password: Path) -> bool:
+    """Подключить аварийный канал через бакет; повторный запуск меняет бакет, ключ или режим.
+
+    Меняются переменные FRONT в inventory и ключ доступа в Vault. Канал после
+    применения остаётся в холодном резерве: включает его владелец командой
+    vless-user bucket on. Без терминала команда отказывает: ключ спрашивается у
+    владельца.
+    """
+    front_path = production / "group_vars" / "front.yml"
+    if not front_path.is_file():
+        fail(
+            "Канал через бакет работает на FRONT, а FRONT в каскаде нет. "
+            "Сначала подключите его: ./deploy --resume --enable-front"
+        )
+    front_vars = load_yaml(front_path)
+    if not front_vars.get("front_enabled"):
+        fail("FRONT в inventory выключен: канал через бакет подключать некуда")
+    if front_vars.get("front_vless_encryption_enabled", True) is False:
+        fail(
+            "Каналу через бакет нужен VLESS Encryption, а он выключен (front_vless_encryption_enabled: "
+            "false): без него хранилище видело бы трафик. Уберите эту строку из group_vars/front.yml"
+        )
+    if not stdin_is_terminal():
+        fail(
+            "Канал через бакет подключается только в терминале: установщик спрашивает ключ доступа к "
+            "бакету. Запустите: kalimera-deploy --resume --enable-bucket-channel"
+        )
+    already = bool(front_vars.get("front_bucket_enabled"))
+    lines = list(BUCKET_NOTICE)
+    if already:
+        lines.append(
+            f"Сейчас подключён бакет {front_vars.get('front_bucket_name')} "
+            f"({front_vars.get('front_bucket_endpoint')})."
+        )
+    ui_panel("АВАРИЙНЫЙ КАНАЛ ЧЕРЕЗ БАКЕТ", lines, "yellow")
+    if not already and not prompt_bool("Подключить аварийный канал через бакет", False):
+        print("Канал через бакет не подключён: inventory не изменён.")
+        raise SystemExit(0)
+    values = {key: front_vars.get(key) for key in BUCKET_FRONT_KEYS}
+    vault_updates: dict[str, object] = {}
+    if not already or prompt_bool("Заменить бакет и ключ доступа", False):
+        endpoint, region, name, key_id, secret = prompt_bucket_storage()
+        # Папка в бакете своя у каждого каскада: два каскада в одном бакете не
+        # читают объекты друг друга. При замене бакета она остаётся прежней.
+        folder = str(front_vars.get("front_bucket_folder") or "") or f"assets/{secrets.token_hex(4)}"
+        if prompt_bool("Проверить бакет и ключ сейчас с этого сервера (запись, список, удаление)", True):
+            while True:
+                # Проверка идёт тем же видом адреса, которым будут пользоваться FRONT и устройства.
+                problem = bucket_storage_problem(
+                    endpoint, region, name, folder, key_id, secret,
+                    path_style=front_vars.get(BUCKET_PATH_STYLE_KEY, True) is not False,
+                )
+                if not problem:
+                    print("Бакет проверен: ключ пишет, читает список и удаляет.")
+                    break
+                print(f"Бакет не прошёл проверку: {problem}.")
+                answer = prompt(
+                    "Enter - ввести бакет и ключ снова, «+» - подключить без проверки, "
+                    "«-» - остановиться, ничего не меняя", "",
+                ).strip()
+                if answer == "-":
+                    print("Канал через бакет не подключён: inventory не изменён.")
+                    raise SystemExit(0)
+                if answer == "+":
+                    break
+                endpoint, region, name, key_id, secret = prompt_bucket_storage()
+        values.update({
+            "front_bucket_endpoint": endpoint, "front_bucket_region": region, "front_bucket_name": name,
+            "front_bucket_folder": folder,
+        })
+        vault_updates = {BUCKET_VAULT_KEYS[0]: key_id, BUCKET_VAULT_KEYS[1]: secret}
+    knock = prompt_bool(
+        "Включать канал «стуком» телефона (нет - только командой: в холодном резерве FRONT к "
+        "хранилищу не обращается совсем)",
+        front_vars.get("front_bucket_wake") == "knock",
+    )
+    values.update({"front_bucket_enabled": True, "front_bucket_wake": "knock" if knock else "manual"})
+    vault_changed = update_production_vault(production, vault_password, vault_updates) if vault_updates else False
+    vars_changed = any(front_vars.get(key) != value for key, value in values.items())
+    if not vars_changed and not vault_changed:
+        print("Канал через бакет уже подключён так: изменений нет.")
+        return False
+    if vars_changed:
+        front_vars.update(values)
+        yaml_write(front_path, front_vars)
+    inventory_updated(
+        f"Production inventory обновлён: аварийный канал через бакет {values['front_bucket_name']} "
+        "установит текущий deploy, ключ доступа - в Vault. Канал останется в холодном резерве: "
+        + ("FRONT раз в минуту читает список папки и включит его, когда подключится телефон."
+           if knock else "включить его - vless-user bucket on на FRONT.")
+    )
+    return True
+
+
+def disable_bucket_channel(production: Path, vault_password: Path) -> bool:
+    """Отключить канал через бакет: служба на FRONT снимается, ключ удаляется из Vault."""
+    front_path = production / "group_vars" / "front.yml"
+    if not front_path.is_file():
+        fail("FRONT в каскаде нет: отключать нечего")
+    front_vars = load_yaml(front_path)
+    removed = (*BUCKET_FRONT_KEYS, BUCKET_PATH_STYLE_KEY)
+    vars_changed = any(key in front_vars for key in removed)
+    name = str(front_vars.get("front_bucket_name") or "")
+    if vars_changed:
+        for key in removed:
+            front_vars.pop(key, None)
+        yaml_write(front_path, front_vars)
+    vault_changed = update_production_vault(production, vault_password, remove=BUCKET_VAULT_KEYS)
+    if not vars_changed and not vault_changed:
+        print("Канал через бакет не подключён.")
+        return False
+    inventory_updated(
+        "Production inventory обновлён: аварийный канал через бакет" + (f" {name}" if name else "")
+        + " отключён, ключ доступа удалён из Vault. Текущий deploy остановит службу на FRONT и очистит "
+        "папку бакета; профили -BUCKET исчезнут из подписок при их обновлении. Ключ доступа у "
+        "провайдера отзовите сами: он остаётся в профилях, которые устройства ещё не обновили."
+    )
+    return True
+
+
 def enable_front_profile(production: Path, vault_password: Path) -> bool:
     """Добавить FRONT-релей (CDN-фронтированный VLESS+XHTTP) к production inventory.
 
@@ -14437,6 +14646,7 @@ FEATURE_TITLES = {
     "telegram": "Telegram-уведомления",
     "front-site": "сайт в корне FRONT",
     "spare-cdn": "запасной CDN",
+    "bucket-channel": "аварийный канал через бакет",
 }
 # Функции, которые работают только с резервным EXIT.
 FEATURES_NEEDING_STANDBY_EXIT = (
@@ -14538,6 +14748,12 @@ FEATURE_SWITCHES: tuple[FeatureSwitch, ...] = (
     FeatureSwitch("--disable-front-site", lambda production, _vault: disable_front_site(production)),
     FeatureSwitch("--enable-spare-cdn", lambda production, _vault: enable_spare_cdn(production)),
     FeatureSwitch("--disable-spare-cdn", lambda production, _vault: disable_spare_cdn(production)),
+    FeatureSwitch(
+        "--enable-bucket-channel", lambda production, vault: enable_bucket_channel(production, vault),
+    ),
+    FeatureSwitch(
+        "--disable-bucket-channel", lambda production, vault: disable_bucket_channel(production, vault),
+    ),
 )
 
 
@@ -14845,6 +15061,19 @@ def report_feature_completion(runs: list[argparse.Namespace]) -> bool:
             print(
                 "Запасной CDN отключён, каскад проверен. Его профили исчезнут с устройств при "
                 "обновлении подписки."
+            )
+        elif args.enable_bucket_channel:
+            print(
+                "Аварийный канал через бакет установлен, каскад проверен. Канал в холодном резерве: "
+                "служба на FRONT остановлена. Профиль -BUCKET появится на устройствах при обновлении "
+                "подписки. Проверить бакет с FRONT: vless-user bucket check; включить канал: "
+                "vless-user bucket on (с ENTRY: kalimera-on front vless-user bucket on); "
+                "выключить: vless-user bucket off. Описание: docs/bucket-channel.md."
+            )
+        elif args.disable_bucket_channel:
+            print(
+                "Аварийный канал через бакет отключён, каскад проверен. Служба на FRONT снята, папка "
+                "бакета очищена; профили -BUCKET исчезнут с устройств при обновлении подписки."
             )
         elif args.enable_size_masking:
             print(
@@ -15414,6 +15643,19 @@ def run_installer() -> None:
         help="при --resume отключить запасной CDN: его домены уходят из клиентских профилей",
     )
     parser.add_argument(
+        "--enable-bucket-channel",
+        action="store_true",
+        help=(
+            "при --resume подключить аварийный канал VLESS через бакет S3 (Xray XDRIVE): спросит адрес "
+            "хранилища, бакет и ключ; канал остаётся в холодном резерве, включает его vless-user bucket on"
+        ),
+    )
+    parser.add_argument(
+        "--disable-bucket-channel",
+        action="store_true",
+        help="при --resume отключить аварийный канал через бакет: служба на FRONT снимается, ключ удаляется",
+    )
+    parser.add_argument(
         "--replace-front",
         action="store_true",
         help="при --resume подготовить новый FRONT без отключения прежнего",
@@ -15777,6 +16019,8 @@ def run_installer() -> None:
             ("--disable-front-site", args.disable_front_site),
             ("--enable-spare-cdn", args.enable_spare_cdn),
             ("--disable-spare-cdn", args.disable_spare_cdn),
+            ("--enable-bucket-channel", args.enable_bucket_channel),
+            ("--disable-bucket-channel", args.disable_bucket_channel),
             ("--enable-size-masking", args.enable_size_masking),
             ("--disable-size-masking", args.disable_size_masking),
             ("--enable-dns-signature", args.enable_dns_signature),
@@ -16083,6 +16327,10 @@ def run_installer() -> None:
             enable_spare_cdn(production)
         if args.disable_spare_cdn:
             disable_spare_cdn(production)
+        if args.enable_bucket_channel:
+            enable_bucket_channel(production, vault_password)
+        if args.disable_bucket_channel:
+            disable_bucket_channel(production, vault_password)
         if args.enable_size_masking:
             set_size_masking(production, True)
         if args.disable_size_masking:

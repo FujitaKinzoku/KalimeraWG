@@ -30,6 +30,56 @@ front_cdn_domain: ""
 front_spare_cdn_domains: []
 front_spare_cdn_auto: true
 
+# Аварийный канал через бакет S3 (kalimera-deploy --resume --enable-bucket-channel,
+# docs/bucket-channel.md): VLESS через хранилище объектов, транспорт Xray XDRIVE.
+# Телефон и FRONT не соединяются друг с другом: оба пишут объекты в бакет и читают
+# их. Это последний резерв на случай, когда недоступны и CDN, и прямой адрес
+# FRONT, а само хранилище открыто.
+#
+# Канал настроен целиком, но по умолчанию находится в холодном резерве: служба
+# Xray канала остановлена, FRONT не шлёт в хранилище ни одного запроса. Включают
+# его командой vless-user bucket on (выключают - off). front_bucket_wake: knock
+# добавляет «стук»: раз в front_bucket_knock_seconds FRONT одним запросом читает
+# список папки sessions/; запись в ней оставляет телефон, который подключается
+# профилем -BUCKET, и служба запускается сама, а после front_bucket_idle_minutes
+# без трафика останавливается. «Стук» нужен, когда до FRONT не добраться и по
+# SSH; его цена - один запрос к хранилищу раз в минуту.
+#
+# Адрес хранилища, регион, бакет и папку записывает установщик, ключ доступа -
+# в Vault (vault_front_bucket_key_id, vault_front_bucket_secret). Один и тот же
+# ключ стоит в конфигурации FRONT и в профилях -BUCKET устройств: он должен
+# давать доступ только к этому бакету.
+front_bucket_enabled: false
+front_bucket_active: "{{ (front_relay_enabled | bool) and (front_bucket_enabled | bool) }}"
+front_bucket_endpoint: ""
+front_bucket_region: ""
+front_bucket_name: ""
+front_bucket_path_style: true
+front_bucket_folder: ""
+front_bucket_key_id: "{{ vault_front_bucket_key_id | default('') }}"
+front_bucket_secret: "{{ vault_front_bucket_secret | default('') }}"
+front_bucket_wake: manual
+# От 20 до 240 с: запись телефона живёт 300 с, и опрос обязан застать её свежей.
+front_bucket_knock_seconds: 60
+front_bucket_idle_minutes: 30
+# Размер сегмента и число одновременных передач: подобраны на стенде с настоящим
+# Xray и каналом телефона 30/8 Мбит/с. 1 МиБ и 4 дают скорость у предела канала,
+# вдвое меньше запросов к хранилищу, чем значения Xray по умолчанию, и память
+# клиента 48 МБ; сегмент 2 МиБ поднимал её до 72 МБ (предел iOS около 50).
+front_bucket_segment_bytes: 1048576
+front_bucket_concurrency: 4
+# Вход XDRIVE порт не открывает (Xray сам опрашивает бакет), но разбору
+# конфигурации нужен адрес; счётчики трафика Xray отдаёт на 127.0.0.1.
+front_bucket_listen_port: 8447
+front_bucket_metrics_port: 8446
+front_bucket_memory_high: 384M
+front_bucket_memory_max: 512M
+front_bucket_config_path: "{{ front_xray_state_dir }}/bucket.json"
+front_bucket_service_name: kalimera-bucket.service
+front_bucket_watch_unit: kalimera-bucket-watch
+front_bucket_command_path: /usr/local/sbin/kalimera-bucket
+front_bucket_state_dir: /var/lib/kalimera-bucket
+
 front_xray_service_name: xray.service
 front_xray_binary_path: /usr/local/bin/xray
 front_xray_package_cache: /var/cache/ansible/xray.zip

@@ -1,0 +1,10 @@
+[Unit]
+Description=Канал через бакет: срок включения, «стук» телефона, простой
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart={{ front_bucket_command_path }} --settings {{ front_vless_client_settings_path }} watch
+# Шаг короткий: один запрос списка папки либо чтение счётчиков Xray на 127.0.0.1.
+TimeoutStartSec=180
+StandardOutput=null

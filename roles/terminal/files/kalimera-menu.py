@@ -1649,6 +1649,7 @@ FEATURES = (
     ("telegram", "Уведомления и сводка в Telegram", "telegram", "", True),
     ("front-site", "Сайт в корне домена FRONT вместо ответа 404", "front_site", "front", False),
     ("spare-cdn", "Запасной CDN: ещё один ресурс CDN с тем же источником", "spare_cdn", "front", False),
+    ("bucket-channel", "Аварийный канал VLESS через бакет S3 (холодный резерв)", "bucket_channel", "front", False),
 )
 DEPLOY_CONFIRM = "Запустится deploy на все серверы каскада: несколько минут. Продолжить?"
 

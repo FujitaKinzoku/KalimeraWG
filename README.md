@@ -201,6 +201,7 @@ controller-backup key  # ключ восстановления: сохранит
 | **FRONT**: вход по VLESS напрямую или через CDN | вопрос | `--enable-front` |
 | **Сайт в корне FRONT** вместо ответа 404 | вопрос | `--enable-front-site` |
 | **Запасной CDN**: ещё один ресурс CDN с тем же источником, в AUTO или в холодном резерве | только командой | `--enable-spare-cdn` |
+| **Аварийный канал через бакет S3** (Xray XDRIVE): холодный резерв, включается командой или «стуком» телефона | только командой | `--enable-bucket-channel` |
 | **Маскировка размеров пакетов** | общий вопрос, «да» | `--enable-size-masking` |
 | **Зарубежный DNS через резолвер EXIT** | общий вопрос, «да» | `--enable-dns-via-exit` |
 | **Уведомления в Telegram** | вопрос, по умолчанию «нет» | `--enable-telegram` |
@@ -500,6 +501,7 @@ KeeneticOS; для VLESS - клиенты на Xray-core. Профили Amnezia
 | [docs/exit-warp.md](docs/exit-warp.md) | выход в интернет через Cloudflare WARP и Zero Trust |
 | [docs/reverse-probe.md](docs/reverse-probe.md) | обратная проверка при блокировке адреса EXIT |
 | [docs/front-relay.md](docs/front-relay.md) | FRONT, CDN, профили и подписки VLESS |
+| [docs/bucket-channel.md](docs/bucket-channel.md) | Аварийный канал VLESS через бакет S3: холодный резерв, включение, «стук» |
 | [docs/dns-api.md](docs/dns-api.md) | ключ API провайдера DNS: A-записи при замене сервера меняет установщик |
 | [docs/soax-auto.md](docs/soax-auto.md), [docs/soax-package.md](docs/soax-package.md) | автонастройка SOAX, баланс, пакет для каскада |
 | [docs/proxy-refusals.md](docs/proxy-refusals.md), [docs/proxy-traffic.md](docs/proxy-traffic.md) | сайты, которым SOAX отказывает; трафик через прокси по доменам |

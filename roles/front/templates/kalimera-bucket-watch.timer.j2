@@ -1,0 +1,14 @@
+[Unit]
+Description=Канал через бакет: шаг наблюдения раз в {{ front_bucket_knock_seconds | int }} с
+
+# Таймер включает и выключает kalimera-bucket: он нужен, пока канал включён
+# (срок, простой - по счётчикам Xray на 127.0.0.1), и в режиме «стук»
+# (front_bucket_wake: knock). В холодном резерве без «стука» таймер выключен,
+# и FRONT к хранилищу не обращается.
+[Timer]
+OnBootSec=45s
+OnUnitActiveSec={{ front_bucket_knock_seconds | int }}s
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target

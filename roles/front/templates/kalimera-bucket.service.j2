@@ -1,0 +1,37 @@
+[Unit]
+Description=Xray-core: аварийный канал VLESS через бакет S3 (XDRIVE)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart={{ front_xray_binary_path }} run -c {{ front_bucket_config_path }}
+# Служба работает, только пока канал включён: её запускает и останавливает
+# kalimera-bucket (vless-user bucket on|off). В холодном резерве она остановлена
+# и не включена в автозапуск, и FRONT к хранилищу не обращается.
+Restart=always
+RestartSec=5
+LimitNOFILE=65535
+# Транспорт XDRIVE не придерживает отправителя: большая передача через медленное
+# хранилище копится в памяти Xray. Предел не даёт этой службе отнять память у
+# основного Xray и Nginx; при нехватке памяти ядро завершает её первой.
+MemoryHigh={{ front_bucket_memory_high }}
+MemoryMax={{ front_bucket_memory_max }}
+OOMScoreAdjust=500
+User={{ front_xray_user }}
+Group={{ front_xray_group }}
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+ProtectClock=true
+ProtectControlGroups=true
+ProtectKernelModules=true
+RestrictRealtime=true
+SystemCallArchitectures=native
+UMask=0077
+CapabilityBoundingSet=
+AmbientCapabilities=
+
+[Install]
+WantedBy=multi-user.target
