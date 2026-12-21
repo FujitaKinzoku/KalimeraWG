@@ -73,6 +73,13 @@
     - {path: "{{ awg3_go_install_root }}", mode: "0755"}
   when: awg3_transit_enabled | bool
 
+- name: "Копия на управляющем узле: компилятор Go для нового сервера"
+  ansible.builtin.include_tasks: "{{ role_path }}/../common/tasks/package-seed.yml"
+  vars:
+    package_seed_dest: "{{ awg3_cache_root }}/{{ awg3_go_archives[ansible_architecture].filename }}"
+    package_seed_checksum: "{{ awg3_go_archives[ansible_architecture].checksum }}"
+  when: awg3_transit_enabled | bool
+
 - name: "Загрузка закреплённого компилятора Go"
   ansible.builtin.get_url:
     url: "https://go.dev/dl/{{ awg3_go_archives[ansible_architecture].filename }}"
@@ -86,6 +93,13 @@
   retries: 3
   delay: 10
   until: awg3_go_archive_download is succeeded
+  when: awg3_transit_enabled | bool
+
+- name: "Копия на управляющем узле: сохранение компилятора Go"
+  ansible.builtin.include_tasks: "{{ role_path }}/../common/tasks/package-keep.yml"
+  vars:
+    package_seed_dest: "{{ awg3_cache_root }}/{{ awg3_go_archives[ansible_architecture].filename }}"
+    package_seed_checksum: "{{ awg3_go_archives[ansible_architecture].checksum }}"
   when: awg3_transit_enabled | bool
 
 - name: "Распаковка закреплённого компилятора Go"

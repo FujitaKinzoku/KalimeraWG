@@ -248,6 +248,16 @@
     - exit_warp_enabled | bool
     - exit_warp_masque_enabled | bool
 
+- name: "Копия на управляющем узле: выпуск usque для нового сервера"
+  ansible.builtin.include_tasks: "{{ role_path }}/../common/tasks/package-seed.yml"
+  vars:
+    package_seed_dest: "{{ exit_warp_masque_archive_path }}"
+    package_seed_checksum: "{{ exit_warp_masque_packages[ansible_architecture].checksum }}"
+  when:
+    - awg_node_role == 'exit'
+    - exit_warp_enabled | bool
+    - exit_warp_masque_enabled | bool
+
 - name: Загрузка закреплённого выпуска usque
   ansible.builtin.get_url:
     url: "{{ exit_warp_masque_packages[ansible_architecture].url }}"
@@ -261,6 +271,16 @@
   retries: 3
   delay: 10
   until: exit_warp_masque_download is succeeded
+  when:
+    - awg_node_role == 'exit'
+    - exit_warp_enabled | bool
+    - exit_warp_masque_enabled | bool
+
+- name: "Копия на управляющем узле: сохранение выпуска usque"
+  ansible.builtin.include_tasks: "{{ role_path }}/../common/tasks/package-keep.yml"
+  vars:
+    package_seed_dest: "{{ exit_warp_masque_archive_path }}"
+    package_seed_checksum: "{{ exit_warp_masque_packages[ansible_architecture].checksum }}"
   when:
     - awg_node_role == 'exit'
     - exit_warp_enabled | bool
@@ -340,6 +360,19 @@
     - awg_node_role == 'exit'
     - exit_warp_enabled | bool
     - not (exit_warp_registered | bool)
+
+# Сервер, который зарегистрирован давно, wgcf больше не скачивает: программа
+# осталась на нём с того раза. Отсюда она попадает в копию на управляющем узле, и
+# новый сервер зарегистрируется, даже если её выпуск уже не скачать. В копию идёт
+# только файл с закреплённой контрольной суммой.
+- name: "Копия на управляющем узле: программа wgcf с зарегистрированного сервера"
+  ansible.builtin.include_tasks: "{{ role_path }}/../common/tasks/package-keep.yml"
+  vars:
+    package_seed_dest: "{{ exit_warp_wgcf_path }}"
+    package_seed_checksum: "{{ exit_warp_wgcf_packages[ansible_architecture].checksum }}"
+  when:
+    - awg_node_role == 'exit'
+    - exit_warp_enabled | bool
 
 - name: Предупреждение о несостоявшейся регистрации WARP
   ansible.builtin.debug:

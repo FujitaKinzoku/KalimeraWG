@@ -1,0 +1,107 @@
+---
+# Пакеты AmneziaWG из копии на управляющем узле. Подключается перед установкой
+# выбранных версий.
+#
+# Новый сервер получает ту же версию AmneziaWG, что работает на каскаде. PPA
+# хранит только последнюю версию: после очередного выпуска прежней версии в нём
+# уже нет, и сервер, который ставится на место погибшего, не установился бы. На
+# этот случай каждый сервер держит пакеты своей версии в хранилище и отдаёт их
+# управляющему узлу (package-store.yml), а здесь новый сервер берёт их оттуда.
+#
+# Копия нужна, только если хотя бы одной версии нет ни на самом сервере, ни в
+# PPA. Тогда из копии ставится весь набор: пакеты одной сборки не смешиваются с
+# пакетами другой. Пакеты попали в копию с сервера, который установил их из
+# подписанного PPA.
+- name: Версии пакетов AmneziaWG, которые отдаёт PPA
+  ansible.builtin.command:
+    argv: [/usr/bin/apt-cache, madison, "{{ item.split('=')[0] }}"]
+  loop: "{{ amneziawg_resolved_packages }}"
+  register: amneziawg_offered_versions
+  changed_when: false
+  failed_when: false
+
+- name: Версии пакетов AmneziaWG, которые уже установлены
+  ansible.builtin.command:
+    argv: [/usr/bin/dpkg-query, -W, "-f=${Package}=${Version}", "{{ item.split('=')[0] }}"]
+  loop: "{{ amneziawg_resolved_packages }}"
+  register: amneziawg_present_versions
+  changed_when: false
+  failed_when: false
+
+- name: Сброс списка версий AmneziaWG, которых нет в PPA
+  ansible.builtin.set_fact:
+    amneziawg_missing_packages: []
+    amneziawg_cached_packages: []
+
+- name: Версии AmneziaWG, которых нет ни на сервере, ни в PPA
+  ansible.builtin.set_fact:
+    amneziawg_missing_packages: "{{ amneziawg_missing_packages + [item.item] }}"
+  loop: "{{ amneziawg_offered_versions.results }}"
+  loop_control:
+    index_var: amneziawg_position
+    label: "{{ item.item }}"
+  when:
+    - (amneziawg_present_versions.results[amneziawg_position].stdout | default('') | trim) != item.item
+    - >-
+      item.item.split('=')[1] not in
+      (item.stdout_lines | default([]) | select('search', '[|]') | map('split', '|')
+       | map(attribute=1) | map('trim') | list)
+
+- name: Поиск пакетов AmneziaWG в копии на управляющем узле
+  ansible.builtin.set_fact:
+    amneziawg_cached_packages: >-
+      {{ amneziawg_cached_packages +
+         ((query('ansible.builtin.fileglob',
+                 amneziawg_controller_store ~ '/' ~ item.split('=')[0] ~ '_' ~
+                 (item.split('=')[1] | replace(':', '%3a')) ~ '_*.deb')
+           | select('search', '_(all|' ~ amneziawg_deb_architecture ~ ')[.]deb$') | list | sort)[:1]) }}
+  loop: "{{ amneziawg_resolved_packages }}"
+  when:
+    - kalimera_package_cache_enabled | default(true) | bool
+    - amneziawg_missing_packages | length > 0
+
+- name: Проверка полного набора пакетов AmneziaWG в копии
+  ansible.builtin.assert:
+    quiet: true
+    that:
+      - amneziawg_cached_packages | length == amneziawg_resolved_packages | length
+    fail_msg: >-
+      PPA AmneziaWG больше не отдаёт версию каскада ({{ amneziawg_missing_packages | join(', ') }}),
+      а полного набора этих пакетов в копии на управляющем узле нет. Обновите
+      AmneziaWG на каскаде до версии из PPA (kalimera-deploy --resume --update-amneziawg)
+      и повторите команду.
+  when: amneziawg_missing_packages | length > 0
+
+- name: Хранилище пакетов AmneziaWG для пакетов из копии
+  ansible.builtin.file:
+    path: "{{ amneziawg_package_store_dir }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0700"
+  when: amneziawg_missing_packages | length > 0
+
+- name: Пакеты AmneziaWG из копии на управляющем узле
+  ansible.builtin.copy:
+    src: "{{ item }}"
+    dest: "{{ amneziawg_package_store_dir }}/{{ item | basename }}"
+    owner: root
+    group: root
+    mode: "0600"
+  loop: "{{ amneziawg_cached_packages }}"
+  loop_control:
+    label: "{{ item | basename }}"
+  when: amneziawg_missing_packages | length > 0
+
+# Зависимости (dkms и средства сборки) берутся из архива Ubuntu, как и при
+# установке из PPA. Следующая задача роли видит нужные версии уже установленными.
+- name: Установка AmneziaWG из сохранённых пакетов
+  ansible.builtin.command:
+    argv: >-
+      {{ amneziawg_local_install_argv +
+         (amneziawg_cached_packages | map('basename')
+          | map('regex_replace', '^', amneziawg_package_store_dir ~ '/') | list) }}
+  environment:
+    DEBIAN_FRONTEND: noninteractive
+  changed_when: true
+  when: amneziawg_missing_packages | length > 0

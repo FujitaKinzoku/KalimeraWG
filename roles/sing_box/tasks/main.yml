@@ -185,6 +185,13 @@
     mode: "0755"
   when: entry_ru_proxy_enabled | bool or reality_fallback_enabled | default(false) | bool
 
+- name: "Копия на управляющем узле: пакет sing-box для нового сервера"
+  ansible.builtin.include_tasks: "{{ role_path }}/../common/tasks/package-seed.yml"
+  vars:
+    package_seed_dest: "{{ sing_box_package_cache }}"
+    package_seed_checksum: "{{ entry_sing_box_packages[ansible_architecture].checksum }}"
+  when: entry_ru_proxy_enabled | bool or reality_fallback_enabled | default(false) | bool
+
 - name: "Загрузка: прокси sing-box - этап 4"
   ansible.builtin.get_url:
     url: "{{ entry_sing_box_packages[ansible_architecture].url }}"
@@ -198,6 +205,13 @@
   retries: 3
   delay: 10
   until: sing_box_package_download is succeeded
+  when: entry_ru_proxy_enabled | bool or reality_fallback_enabled | default(false) | bool
+
+- name: "Копия на управляющем узле: сохранение пакета sing-box"
+  ansible.builtin.include_tasks: "{{ role_path }}/../common/tasks/package-keep.yml"
+  vars:
+    package_seed_dest: "{{ sing_box_package_cache }}"
+    package_seed_checksum: "{{ entry_sing_box_packages[ansible_architecture].checksum }}"
   when: entry_ru_proxy_enabled | bool or reality_fallback_enabled | default(false) | bool
 
 # Установленная версия всегда та, что закреплена в inventory. Без

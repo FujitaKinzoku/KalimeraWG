@@ -26,6 +26,15 @@
 # get_url с force: false всё равно делает условный запрос к keyserver.ubuntu.com,
 # поэтому при его недоступности deploy падал даже с уже установленным ключом.
 # Ключ скачивается, только если файла нет или в нём не тот отпечаток.
+# Ключ PPA новый сервер тоже получает с управляющего узла: сервер ключей может не
+# ответить именно тогда, когда сервер ставится на место погибшего. Имя файла
+# копии - отпечаток ключа; сам ключ ниже проверяется по полному отпечатку.
+- name: "Копия на управляющем узле: ключ PPA AmneziaWG для нового сервера"
+  ansible.builtin.include_tasks: "{{ role_path }}/../common/tasks/package-seed.yml"
+  vars:
+    package_seed_dest: "{{ amneziawg_ppa_keyring_path }}"
+    package_seed_checksum: "gpg:{{ amneziawg_ppa_fingerprint | lower }}"
+
 - name: Проверка уже установленного ключа PPA AmneziaWG
   ansible.builtin.command:
     argv:
@@ -77,6 +86,12 @@
     amneziawg_ppa_key_details.rc != 0 or
     ('fpr:::::::::' ~ amneziawg_ppa_fingerprint ~ ':') not in
     amneziawg_ppa_key_details.stdout
+
+- name: "Копия на управляющем узле: сохранение ключа PPA AmneziaWG"
+  ansible.builtin.include_tasks: "{{ role_path }}/../common/tasks/package-keep.yml"
+  vars:
+    package_seed_dest: "{{ amneziawg_ppa_keyring_path }}"
+    package_seed_checksum: "gpg:{{ amneziawg_ppa_fingerprint | lower }}"
 
 - name: Подключение PPA AmneziaWG через отдельный Signed-By keyring
   ansible.builtin.template:
@@ -311,6 +326,13 @@
       - "amneziawg-tools={{ awg_package_versions.amneziawg_tools }}"
   when: awg_package_version_mode == 'pinned'
 
+# PPA хранит только последнюю версию. Если версии каскада в нём уже нет, новый
+# сервер получает пакеты из копии на управляющем узле; иначе задача ничего не
+# делает.
+- name: Пакеты AmneziaWG из копии на управляющем узле, если версии каскада уже нет в PPA
+  ansible.builtin.include_tasks: package-restore.yml
+  when: not (awg_package_refresh | bool)
+
 - name: Установка выбранных версий пакетов AmneziaWG
   ansible.builtin.apt:
     name: "{{ amneziawg_resolved_packages }}"
@@ -419,3 +441,9 @@
   loop_control:
     label: "{{ item.path | basename }}"
   when: awg_package_refresh | bool
+
+# Пакеты установленной версии сохраняются при каждом применении, а не только при
+# обновлении: после следующего выпуска в PPA прежней версии там уже не будет, а
+# новый сервер должен получить именно её (package-restore.yml).
+- name: Пакеты установленной версии AmneziaWG - в хранилище и на управляющий узел
+  ansible.builtin.include_tasks: package-store.yml

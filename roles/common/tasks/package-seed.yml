@@ -1,0 +1,32 @@
+---
+# Закреплённый пакет из копии на управляющем узле. Подключается перед задачей,
+# которая скачивает пакет из интернета.
+#
+# Новый сервер, который ставится на место погибшего, не должен зависеть от того,
+# отвечает ли ещё источник пакета и отдаёт ли он закреплённую версию. Поэтому
+# каждый сервер после загрузки отдаёт пакет управляющему узлу (package-keep.yml),
+# а здесь сервер получает его оттуда. Имя файла копии - контрольная сумма,
+# закреплённая в inventory.
+#
+# Копии не верят на слово: следующая задача загрузки сверяет сумму файла с
+# закреплённой. Совпала - ничего не скачивает; не совпала - скачивает заново.
+#
+# Переменные: package_seed_dest (куда кладёт пакет задача загрузки),
+# package_seed_checksum (как в inventory: «sha256:...»), package_seed_mode
+# (права файла, по умолчанию 0644).
+- name: "Пакет из копии на управляющем узле: {{ package_seed_dest | basename }}"
+  ansible.builtin.copy:
+    src: "{{ package_seed_cached }}"
+    dest: "{{ package_seed_dest }}"
+    owner: root
+    group: root
+    mode: "{{ package_seed_mode | default('0644') }}"
+  vars:
+    package_seed_cached: >-
+      {{ kalimera_package_cache_dir
+         | default(lookup('ansible.builtin.env', 'HOME') ~ '/.local/share/awg-iac/package-cache') }}/{{
+         package_seed_checksum | replace(':', '-') }}
+  when:
+    - kalimera_package_cache_enabled | default(true) | bool
+    - package_seed_checksum is match('^[a-z0-9]+:[0-9a-f]{32,128}$')
+    - package_seed_cached is file

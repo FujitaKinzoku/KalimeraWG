@@ -1,0 +1,52 @@
+---
+# Копия закреплённого пакета на управляющем узле. Подключается после задачи,
+# которая скачала пакет и сверила его контрольную сумму: с этого файла новый
+# сервер будет поставлен и тогда, когда источник в интернете недоступен
+# (package-seed.yml). Имя файла копии - контрольная сумма из inventory, поэтому
+# пакеты разных версий и архитектур лежат рядом и не заменяют друг друга.
+#
+# В копию идёт только файл, чья сумма совпадает с закреплённой: на сервере мог
+# остаться пакет прежней версии, и под именем новой суммы он занял бы место
+# настоящего. Для имён не вида «sha256:...» (ключ PPA, имя - его отпечаток)
+# содержимое проверяет сама роль до этой задачи.
+#
+# Неудача не останавливает deploy: сервер уже получил пакет, а без копии всё
+# работает как прежде.
+#
+# Переменные те же, что у package-seed.yml.
+- name: "Сумма пакета перед сохранением копии: {{ package_seed_dest | basename }}"
+  ansible.builtin.stat:
+    path: "{{ package_seed_dest }}"
+    checksum_algorithm: sha256
+    get_checksum: true
+  register: package_seed_present
+  vars:
+    package_seed_cached: >-
+      {{ kalimera_package_cache_dir
+         | default(lookup('ansible.builtin.env', 'HOME') ~ '/.local/share/awg-iac/package-cache') }}/{{
+         package_seed_checksum | replace(':', '-') }}
+  failed_when: false
+  when:
+    - kalimera_package_cache_enabled | default(true) | bool
+    - package_seed_checksum is match('^[a-z0-9]+:[0-9a-f]{32,128}$')
+    - not (package_seed_cached is file)
+
+- name: "Копия пакета на управляющем узле: {{ package_seed_dest | basename }}"
+  ansible.builtin.fetch:
+    src: "{{ package_seed_dest }}"
+    dest: "{{ package_seed_cached }}"
+    flat: true
+  vars:
+    package_seed_cached: >-
+      {{ kalimera_package_cache_dir
+         | default(lookup('ansible.builtin.env', 'HOME') ~ '/.local/share/awg-iac/package-cache') }}/{{
+         package_seed_checksum | replace(':', '-') }}
+  failed_when: false
+  when:
+    - kalimera_package_cache_enabled | default(true) | bool
+    - package_seed_checksum is match('^[a-z0-9]+:[0-9a-f]{32,128}$')
+    - not (package_seed_cached is file)
+    - package_seed_present.stat.exists | default(false)
+    - >-
+      package_seed_checksum is not match('^sha256:') or
+      (package_seed_present.stat.checksum | default('')) == package_seed_checksum.split(':')[1]
