@@ -59,6 +59,7 @@ proxy-address add 203.0.113.0/24   # an address or a network through the Russian
 | Planned works on a server | on ENTRY: `cascade-maintenance start exit --minutes 45` (checks the server, moves traffic off the EXIT, pauses its alerts; asks for the sudo password), `cascade-maintenance`, `cascade-maintenance finish`; see [operations.en.md](operations.en.md#planned-works-on-a-server) |
 | What is in force and where it comes from | `kalimera-settings`: cascade configuration values and local changes on the server; on ENTRY `kalimera-settings layers` shows settings by layer (cascade, role, server); see [settings.md](settings.md) |
 | Controller state backup | on ENTRY: `controller-backup`, `controller-backup key` (asks for the sudo password); on EXIT or FRONT: `controller-backup export > controller.kbk` |
+| DNS provider API token (Cloudflare) | on ENTRY: `kalimera-deploy --dns-api` (state), `--dns-api set` (store the token, asks for the sudo password), `--dns-api check`, `--dns-api remove`; with the token the installer changes A records itself when a server is replaced, see [dns-api.md](dns-api.md) |
 | Component updates | `kalimera-updates install kernel`, `kalimera-deploy --resume --update-amneziawg`, `--update-xray`, `--update-sing-box` |
 
 The proxy and Telegram notices can be switched on later, on a running cascade:

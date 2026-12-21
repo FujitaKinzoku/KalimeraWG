@@ -33,7 +33,7 @@ import urllib.parse
 import urllib.request
 import uuid
 import zoneinfo
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import NamedTuple
 
@@ -49,6 +49,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import cascade_state  # noqa: E402
 import controller_backup  # noqa: E402
 import deploy_detach  # noqa: E402
+import dns_api  # noqa: E402
 import deploy_progress  # noqa: E402
 
 # Запуск установщика: блокировка, файл состояния для kalimera-deploy --attach и
@@ -6061,6 +6062,25 @@ def choose_exit_to_replace(production: Path, requested: str) -> str:
         print(f"Введите номер от 1 до {len(slots)}.")
 
 
+def undoing_dns_changes(function: Callable) -> Callable:
+    """Команда, которая возвращает записи DNS к прежним значениям, если остановилась.
+
+    Команда замены или восстановления сервера меняет запись через API провайдера
+    DNS последним шагом перед записью inventory (dns_point). Если она после этого
+    не дошла до конца, каскад остался на прежнем сервере, и запись возвращается к
+    нему (dns_changes_follow_the_command).
+    """
+
+    def guarded(*arguments: object, **keywords: object) -> object:
+        with dns_changes_follow_the_command():
+            return function(*arguments, **keywords)
+
+    guarded.__name__ = function.__name__
+    guarded.__doc__ = function.__doc__
+    return guarded
+
+
+@undoing_dns_changes
 def replace_exit(
     production: Path,
     vault_password: Path,
@@ -6245,6 +6265,7 @@ def replace_exit(
     # наблюдатель. Проверяется до любых изменений, чтобы запись можно было исправить.
     tls_enabled = bool(all_vars.get("transit_tls_enabled"))
     tls_name = ""
+    tls_record_pending = False
     if tls_enabled and int(all_vars.get("transit_tls_port", 443)) in {new_port, managed_port}:
         fail(
             f"Порт SSH нового EXIT совпадает с TCP-портом запасного транспорта "
@@ -6265,11 +6286,21 @@ def replace_exit(
         }
         if tls_name in other_names:
             fail("Каждому EXIT нужно своё имя запасного транспорта: адреса у серверов разные")
-        resolved = resolve_single_public_ipv4(tls_name, "Имя запасного транспорта")
-        if resolved != new_ipv4:
-            fail(
-                f"Имя {tls_name} указывает на {resolved}, а адрес нового EXIT - {new_ipv4}. "
-                "Исправьте A-запись (без проксирования) и повторите команду."
+        # С ключом API провайдера DNS запись меняет установщик, но позже: после
+        # входа на новый сервер и его проверок, последним шагом перед записью
+        # inventory. Без ключа запись меняет владелец, и команда останавливается.
+        if dns_api_status(state_root) is None:
+            resolved = resolve_single_public_ipv4(tls_name, "Имя запасного транспорта")
+            if resolved != new_ipv4:
+                fail(
+                    f"Имя {tls_name} указывает на {resolved}, а адрес нового EXIT - {new_ipv4}. "
+                    "Исправьте A-запись (без проксирования) и повторите команду."
+                )
+        elif current_public_ipv4(tls_name) != new_ipv4:
+            tls_record_pending = True
+            print(
+                f"Имя {tls_name} ещё не указывает на новый EXIT ({new_ipv4}): A-запись будет "
+                "изменена через API провайдера DNS перед записью inventory."
             )
 
     if on_entry:
@@ -6296,6 +6327,13 @@ def replace_exit(
     if not automation_source_ipv4:
         fail("Новый EXIT не подтвердил исходный IPv4 управляющего SSH-сеанса")
     require_exit_address_usable(new_host, new_user, new_port, ssh_private, f"новый {slot.who}")
+    if tls_record_pending and not dns_point(
+        state_root, vault_password, tls_name, new_ipv4, "Имя запасного транспорта"
+    ):
+        fail(
+            f"Имя {tls_name} не указывает на адрес нового EXIT ({new_ipv4}). "
+            "Исправьте A-запись (без проксирования) и повторите команду. Ничего не изменено."
+        )
 
     # До этой строки inventory и Vault не менялись: отказ на любом шаге выше
     # оставляет каскад как был.
@@ -13006,10 +13044,14 @@ def front_restore_arguments() -> list[str]:
     return ["-e", json.dumps({"front_restore_state_dir": str(FRONT_RESTORE_DIR)})]
 
 
-def wait_for_address_record(name: str, ipv4: str, what: str) -> None:
-    """Дождаться, пока A-запись имени укажет на новый адрес; запись меняет владелец.
+def wait_for_address_record(
+    name: str, ipv4: str, what: str, change: Callable[[], bool] | None = None
+) -> None:
+    """Дождаться, пока A-запись имени укажет на новый адрес.
 
-    Ничего не изменено, пока функция не вернула управление: отказ оставляет
+    change меняет запись сам (через API провайдера DNS) и возвращает True, если
+    получилось: тогда ждать нечего. Иначе запись меняет владелец. В inventory
+    ничего не изменено, пока функция не вернула управление: отказ оставляет
     каскад как был.
     """
     while True:
@@ -13020,6 +13062,10 @@ def wait_for_address_record(name: str, ipv4: str, what: str) -> None:
         if current == ipv4:
             print(f"{what}: {name} указывает на {ipv4}.")
             return
+        if change is not None:
+            attempt, change = change, None
+            if attempt():
+                return
         print(
             f"{what}: {name} сейчас указывает на {current or 'неизвестный адрес'}, а новый сервер - "
             f"{ipv4}. Смените A-запись на {ipv4} (без проксирования, срок хранения 1-5 минут). "
@@ -13031,6 +13077,7 @@ def wait_for_address_record(name: str, ipv4: str, what: str) -> None:
             raise SystemExit(0)
 
 
+@undoing_dns_changes
 def restore_front(
     production: Path,
     vault_password: Path,
@@ -13194,9 +13241,16 @@ def restore_front(
     if not automation_source_ipv4:
         fail("Новый FRONT не подтвердил исходный IPv4 управляющего SSH-сеанса")
     # Сертификат выпущен на origin-домен, и CDN ходит к серверу по этому имени:
-    # запись должна указывать на новый сервер до его установки.
+    # запись должна указывать на новый сервер до его установки. С ключом API
+    # провайдера DNS её меняет установщик, без ключа или при отказе провайдера -
+    # владелец. Установка идёт по адресу сервера и от резолвера не зависит.
     if not same_address:
-        wait_for_address_record(origin, new_ipv4, "Origin-домен FRONT")
+        wait_for_address_record(
+            origin,
+            new_ipv4,
+            "Origin-домен FRONT",
+            lambda: dns_point(state_root, vault_password, origin, new_ipv4, "Origin-домен FRONT"),
+        )
 
     # До этой строки inventory и Vault не менялись: отказ на любом шаге выше
     # оставляет каскад как был.
@@ -13405,6 +13459,484 @@ def settle_restored_front(production: Path, wait_seconds: int = 0) -> bool:
     return True
 
 
+# --- Ключ API провайдера DNS: A-записи имён каскада меняет установщик ---
+#
+# Когда новый сервер занимает место прежнего, имя, по которому к нему ходят,
+# должно указать на новый адрес: origin-домен FRONT (по нему к серверу идёт CDN)
+# и имя запасного транспорта EXIT (его сверяет наблюдатель). Без ключа API запись
+# меняет владелец в панели провайдера, и восстановление ждёт его. С ключом
+# установщик меняет запись сам, а если команда после этого не дошла до записи
+# inventory - возвращает прежнее значение.
+#
+# Ключ лежит в каталоге состояния контроллера зашифрованным паролем Vault, как
+# копия состояния FRONT. В inventory он не входит: ревизия конфигурации от него не
+# зависит, и сохранить ключ можно без применения. На серверы ключ не попадает.
+
+DNS_API_DIRNAME = "dns-api"
+DNS_API_TOKEN_NAME = "token.vault"
+DNS_API_STATUS_NAME = "status.json"
+# Строка для cascade-check: когда ключ проверен и что показала проверка.
+DNS_API_REPORT_NAME = "dns-api"
+
+
+class DnsChange(NamedTuple):
+    """Запись, изменённая командой, которая ещё не записала inventory."""
+
+    client: object
+    zone: str
+    previous: dns_api.Record | None
+    current: dns_api.Record
+
+
+# Изменения записей с начала команды замены или восстановления сервера.
+DNS_CHANGES: list[DnsChange] = []
+
+
+def dns_api_location(state_root: Path) -> tuple[Path, Path]:
+    directory = state_root / DNS_API_DIRNAME
+    return directory / DNS_API_TOKEN_NAME, directory / DNS_API_STATUS_NAME
+
+
+def dns_api_status(state_root: Path | None) -> dict | None:
+    """Сведения о сохранённом ключе API без самого ключа; None - ключа нет."""
+    if state_root is None:
+        return None
+    token_path, status_path = dns_api_location(state_root)
+    status = cascade_state.load_json(status_path)
+    return status if status and token_path.is_file() else None
+
+
+def dns_client(token: str) -> dns_api.Cloudflare:
+    """Клиент API провайдера DNS. Отдельная функция: тесты подменяют её стендом."""
+    return dns_api.Cloudflare(token)
+
+
+def load_dns_token(state_root: Path, vault_password: Path) -> str:
+    """Открыть сохранённый ключ API; ValueError называет причину отказа."""
+    token_path, _status_path = dns_api_location(state_root)
+    try:
+        return vault_cipher(vault_password).decrypt(token_path.read_bytes()).decode("utf-8").strip()
+    except Exception as error:  # noqa: BLE001 - любая ошибка чтения и расшифровки значит одно: ключа нет
+        raise ValueError(f"файл ключа не открывается ({type(error).__name__})") from error
+
+
+def save_dns_api(state_root: Path, vault_password: Path, token: str, status: dict) -> None:
+    token_path, status_path = dns_api_location(state_root)
+    encrypted = vault_cipher(vault_password).encrypt(token.encode("utf-8"))
+    cascade_state.write_private(token_path, encrypted.decode("ascii"))
+    cascade_state.write_private(status_path, json.dumps(status, ensure_ascii=False, indent=2) + "\n")
+
+
+def cascade_dns_names(production: Path) -> list[tuple[str, str, str]]:
+    """Имена каскада, которые должны указывать на свои серверы: (имя, что это, адрес сервера).
+
+    Это имена, которые меняются при замене сервера: origin-домен FRONT и имена
+    запасного транспорта EXIT. CDN-домен указывает на провайдера CDN и при
+    замене сервера не меняется.
+    """
+    names: list[tuple[str, str, str]] = []
+    hosts_path = production / "hosts.yml"
+    all_path = production / "group_vars" / "all" / "main.yml"
+    if not hosts_path.is_file():
+        return names
+    children = load_yaml(hosts_path).get("all", {}).get("children", {})
+    front = configured_front(production)
+    if front is not None:
+        _name, variables, front_vars = front
+        origin = str(front_vars.get("front_origin_domain") or "").strip().lower()
+        if origin:
+            names.append((origin, "origin-домен FRONT", str(variables.get("ansible_host") or "")))
+    all_vars = load_yaml(all_path) if all_path.is_file() else {}
+    if all_vars.get("transit_tls_enabled"):
+        exit_hosts = children.get("exit", {}).get("hosts", {})
+        for host, variables in exit_hosts.items() if isinstance(exit_hosts, dict) else []:
+            if not isinstance(variables, dict):
+                continue
+            name = str(variables.get("transit_tls_server_name") or "").strip().lower()
+            if not name:
+                continue
+            slot = next((item for item in EXIT_SLOTS if item.host == host), None)
+            title = f"имя запасного транспорта, {slot.who if slot else host}"
+            names.append((name, title, str(variables.get("ansible_host") or "")))
+    return names
+
+
+def dns_known_zone(status: dict, name: str) -> str | None:
+    """Идентификатор зоны имени по сохранённым сведениям, без обращения к провайдеру."""
+    known = status.get("names")
+    if isinstance(known, dict) and dns_api.valid_identifier(str(known.get(name) or "")):
+        return str(known[name])
+    zones = status.get("zones")
+    best = ""
+    for zone_name in zones if isinstance(zones, dict) else {}:
+        if (name == zone_name or name.endswith(f".{zone_name}")) and len(zone_name) > len(best):
+            best = zone_name
+    if best and dns_api.valid_identifier(str(zones[best])):
+        return str(zones[best])
+    return None
+
+
+def dns_zone_for(client: object, status: dict, name: str) -> str | None:
+    """Идентификатор зоны имени: из сохранённых сведений, а для нового имени - поиском."""
+    known = dns_known_zone(status, name)
+    if known is not None:
+        return known
+    try:
+        found = client.zone_of(name)
+    except dns_api.DnsApiError:
+        return None
+    return found[0] if found else None
+
+
+def dns_point(state_root: Path | None, vault_password: Path, name: str, ipv4: str, what: str) -> bool:
+    """Направить имя на адрес через API провайдера DNS.
+
+    False - ключа нет либо провайдер отказал: причина названа, запись остаётся
+    владельцу. Изменение запоминается в DNS_CHANGES, чтобы команда, которая не
+    дошла до записи inventory, вернула прежнее значение.
+    """
+    status = dns_api_status(state_root)
+    if status is None or state_root is None:
+        return False
+    try:
+        client = dns_client(load_dns_token(state_root, vault_password))
+        zone = dns_zone_for(client, status, name)
+        if zone is None:
+            print(
+                f"{what}: зона имени {name} ключу API провайдера DNS не видна. Запись меняется вручную; "
+                "обновить сведения о ключе: kalimera-deploy --dns-api set"
+            )
+            return False
+        previous, current = client.point(zone, name, ipv4)
+    except (dns_api.DnsApiError, ValueError) as error:
+        print(f"{what}: запись {name} через API провайдера DNS не изменена: {error}. Запись меняется вручную.")
+        return False
+    if previous is not None and previous == current:
+        print(f"{what}: A-запись {name} уже указывает на {ipv4}.")
+        return True
+    DNS_CHANGES.append(DnsChange(client, zone, previous, current))
+    before = previous.content if previous is not None else "записи не было"
+    print(
+        f"{what}: A-запись {name} изменена через API провайдера DNS ({before} → {ipv4}, срок "
+        f"хранения {current.seconds} с). Резолверы могут помнить прежний адрес до "
+        f"{previous.seconds if previous is not None else current.seconds} с."
+    )
+    return True
+
+
+def undo_dns_changes() -> None:
+    """Вернуть записи, изменённые командой, которая не дошла до записи inventory."""
+    while DNS_CHANGES:
+        change = DNS_CHANGES.pop()
+        name = change.current.name
+        if change.previous is None:
+            print(
+                f"A-запись {name} создана этой командой и оставлена: если она не нужна, удалите её "
+                "у провайдера DNS."
+            )
+            continue
+        try:
+            change.client.put_back(change.zone, change.previous)
+        except dns_api.DnsApiError as error:
+            print(
+                f"A-запись {name} НЕ возвращена к {change.previous.content}: {error}. Верните её "
+                "у провайдера DNS вручную."
+            )
+        else:
+            print(f"A-запись {name} возвращена к прежнему значению ({change.previous.content}).")
+
+
+@contextlib.contextmanager
+def dns_changes_follow_the_command() -> Iterator[None]:
+    """Записи DNS, изменённые командой, остаются, только если команда записала inventory.
+
+    Команда замены или восстановления сервера меняет запись последним шагом
+    перед записью inventory. Если она после этого остановилась, каскад остался
+    на прежнем сервере, и запись возвращается к нему.
+    """
+    DNS_CHANGES.clear()
+    try:
+        yield
+    except BaseException:
+        undo_dns_changes()
+        raise
+    finally:
+        DNS_CHANGES.clear()
+
+
+def current_public_ipv4(name: str) -> str:
+    """На какой адрес указывает имя сейчас; пустая строка - имя не разрешается в один публичный адрес."""
+    try:
+        return resolve_single_public_ipv4(name, name)
+    except SystemExit:
+        return ""
+
+
+def note_dns_api_checked(state: str, matched: int, total: int, expires_on: str, note: str) -> None:
+    """Записать для cascade-check итог проверки ключа API провайдера DNS."""
+    line = "\t".join(
+        (str(int(time.time())), utc_now_text(), state, str(matched), str(total), expires_on or "-", note or "-")
+    )
+    try:
+        CONTROLLER_BACKUP_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
+        report = CONTROLLER_BACKUP_DIR / DNS_API_REPORT_NAME
+        temporary = report.with_name(f".{report.name}.tmp")
+        temporary.write_text(line.replace("\n", " ") + "\n", encoding="utf-8")
+        temporary.chmod(0o600)
+        os.replace(temporary, report)
+    except OSError:
+        # Каталог отчётов есть только на управляющем ENTRY.
+        pass
+
+
+def dns_api_rows(client: object, status: dict, names: list[tuple[str, str, str]]) -> list[dict]:
+    """Что провайдер хранит для каждого имени каскада.
+
+    Строка: имя, что это, адрес сервера, зона, записи и причина, по которой имя
+    установщику недоступно (пустая - доступно).
+    """
+    rows: list[dict] = []
+    for name, what, address in names:
+        row = {"name": name, "what": what, "address": address, "zone": "", "records": [], "problem": ""}
+        zone = dns_zone_for(client, status, name)
+        if zone is None:
+            row["problem"] = "зона ключу не видна"
+        else:
+            row["zone"] = zone
+            try:
+                row["records"] = client.a_records(zone, name)
+            except dns_api.DnsApiError as error:
+                row["problem"] = str(error)
+        rows.append(row)
+    return rows
+
+
+def dns_row_text(row: dict) -> str:
+    """Строка о имени каскада для владельца."""
+    records = row["records"]
+    if row["problem"]:
+        state = f"недоступно: {row['problem']}"
+    elif not records:
+        state = "A-записи нет: установщик создаст её при замене сервера"
+    elif len(records) > 1:
+        state = f"несколько A-записей ({', '.join(record.content for record in records)}): оставьте одну"
+    elif records[0].proxied:
+        state = "запись проксируется провайдером: выключите проксирование"
+    elif row["address"] and records[0].content != row["address"]:
+        state = f"указывает на {records[0].content}, а сервер - {row['address']}"
+    else:
+        state = f"указывает на {records[0].content}, срок хранения {records[0].seconds} с"
+    return f"{row['name']} ({row['what']}): {state}"
+
+
+def dns_row_ready(row: dict) -> bool:
+    """Сможет ли установщик сменить адрес этого имени."""
+    records = row["records"]
+    return not row["problem"] and len(records) <= 1 and not (records and records[0].proxied)
+
+
+def dns_row_matches(row: dict) -> bool:
+    records = row["records"]
+    return dns_row_ready(row) and len(records) == 1 and (not row["address"] or records[0].content == row["address"])
+
+
+def dns_api_set(production: Path, vault_password: Path, state_root: Path) -> None:
+    """Сохранить ключ API провайдера DNS (kalimera-deploy --dns-api set)."""
+    if not vault_password.is_file():
+        fail("Для сохранения ключа API нужен пароль Ansible Vault")
+    names = cascade_dns_names(production)
+    if not names:
+        fail(
+            "В каскаде нет имён, которые меняются при замене сервера: FRONT не подключён и запасной "
+            "транспорт выключен. Ключ API не нужен."
+        )
+    ui_panel(
+        "КЛЮЧ API ПРОВАЙДЕРА DNS (CLOUDFLARE)",
+        [
+            "С ключом установщик сам меняет A-записи, когда новый сервер занимает",
+            "место прежнего: " + ", ".join(name for name, _what, _address in names) + ".",
+            "Создайте ключ в Cloudflare: My Profile → API Tokens → Create Token →",
+            "шаблон «Edit zone DNS». Ограничьте его зоной этих имён (Zone Resources)",
+            "и адресом этого сервера (Client IP Address Filtering): других прав и",
+            "других адресов ключу не нужно. Глобальный ключ учётной записи не подходит.",
+            "Ключ хранится на этом ENTRY зашифрованным паролем Vault и входит в копию",
+            "состояния контроллера. На остальные серверы он не попадает.",
+        ],
+        "cyan",
+    )
+    token = prompt_secret("Ключ API Cloudflare (ввод скрыт): ").strip()
+    try:
+        client = dns_client(token)
+    except dns_api.DnsApiError as error:
+        fail(f"Ключ API не принят: {error}. Ничего не сохранено.")
+    token_state = client.token_state() or {}
+    if token_state.get("status") and token_state["status"] != "active":
+        fail(f"Провайдер DNS сообщает, что ключ не действует ({token_state['status']}). Ничего не сохранено.")
+
+    status: dict = {"schema": 1, "provider": "cloudflare", "zones": {}, "names": {}}
+    for name, _what, _address in names:
+        if dns_known_zone(status, name) is not None:
+            continue
+        try:
+            found = client.zone_of(name)
+        except dns_api.DnsApiError as error:
+            # Ключу с одним правом на DNS зоны провайдер может не показать список
+            # зон: тогда идентификатор зоны называет владелец.
+            print(f"Зона имени {name} по имени не найдена: {error}.")
+            found = None
+        if found:
+            status["zones"][found[1]] = found[0]
+            continue
+        zone_id = prompt(
+            f"Zone ID зоны, в которой лежит {name} (страница зоны в Cloudflare, блок API; Enter - пропустить)",
+            "",
+        ).strip().lower()
+        if not zone_id:
+            continue
+        if not dns_api.valid_identifier(zone_id):
+            fail("Zone ID состоит из 32 шестнадцатеричных знаков. Ничего не сохранено.")
+        status["names"][name] = zone_id
+
+    rows = dns_api_rows(client, status, names)
+    for row in rows:
+        if dns_row_ready(row) and row["zone"]:
+            status["names"][row["name"]] = row["zone"]
+    ready = [row for row in rows if dns_row_ready(row)]
+    print("Имена каскада у провайдера DNS:")
+    for row in rows:
+        print(f"  {dns_row_text(row)}")
+    if not ready:
+        fail("Ключ не даёт доступа ни к одному имени каскада. Ничего не сохранено.")
+
+    # Чтение записей не показывает права на запись. Оно проверяется записью тех же
+    # значений в одну из записей: содержимое записи не меняется.
+    probe = next((row for row in ready if row["records"]), None)
+    if probe is not None:
+        try:
+            client.put_back(probe["zone"], probe["records"][0])
+        except dns_api.DnsApiError as error:
+            if error.denied:
+                fail(f"Ключ читает записи, но не может их изменять: {error}. Ничего не сохранено.")
+            # Отказ не о правах ключа (например, провайдер не принял запись без
+            # изменений): право записи покажет первая замена сервера.
+            print(f"Право изменять записи не проверено: {error}.")
+        else:
+            print(f"Право изменять записи проверено на {probe['name']}: запись переписана теми же значениями.")
+
+    slow = [row for row in ready if row["records"] and row["records"][0].seconds > dns_api.MAX_KEPT_TTL_SECONDS]
+    if slow and prompt_bool(
+        "Срок хранения записей "
+        + ", ".join(row["name"] for row in slow)
+        + f" больше пяти минут. Снизить до {dns_api.MIN_TTL_SECONDS} секунд сейчас",
+        True,
+    ):
+        for row in slow:
+            try:
+                client.point(row["zone"], row["name"], row["records"][0].content)
+            except dns_api.DnsApiError as error:
+                print(f"Срок хранения {row['name']} не изменён: {error}.")
+            else:
+                print(f"Срок хранения {row['name']}: {dns_api.MIN_TTL_SECONDS} с.")
+
+    status.update({"saved": utc_now_text(), "expires_on": str(token_state.get("expires_on") or "")})
+    save_dns_api(state_root, vault_password, token, status)
+    matched = sum(1 for row in rows if dns_row_matches(row))
+    skipped = [row["name"] for row in rows if not dns_row_ready(row)]
+    note_dns_api_checked(
+        "ok" if not skipped else "partial", matched, len(rows), status["expires_on"], ", ".join(skipped)
+    )
+    print(
+        f"Ключ API провайдера DNS сохранён: установщик меняет записи {len(ready)} из {len(rows)} имён каскада."
+        + (f" Срок действия ключа: до {status['expires_on']}." if status["expires_on"] else "")
+    )
+    if skipped:
+        print(f"Вручную остаются: {', '.join(skipped)}.")
+
+
+def dns_api_check(production: Path, vault_password: Path, state_root: Path, quiet: bool = False) -> bool | None:
+    """Проверить сохранённый ключ и записи имён каскада; None - ключа нет.
+
+    Ничего не изменяет у провайдера. Итог читает cascade-check.
+    """
+    status = dns_api_status(state_root)
+    if status is None:
+        if not quiet:
+            print("Ключ API провайдера DNS не сохранён. Сохранить: kalimera-deploy --dns-api set")
+        return None
+    names = cascade_dns_names(production)
+    try:
+        client = dns_client(load_dns_token(state_root, vault_password))
+        token_state = client.token_state() or {}
+        rows = dns_api_rows(client, status, names)
+    except (dns_api.DnsApiError, ValueError) as error:
+        note_dns_api_checked("fail", 0, len(names), str(status.get("expires_on") or ""), str(error))
+        print(f"Ключ API провайдера DNS не прошёл проверку: {error}.")
+        return False
+    expires_on = str(token_state.get("expires_on") or status.get("expires_on") or "")
+    inactive = bool(token_state.get("status")) and token_state["status"] != "active"
+    broken = [row["name"] for row in rows if not dns_row_ready(row)]
+    matched = sum(1 for row in rows if dns_row_matches(row))
+    if not quiet:
+        print("Имена каскада у провайдера DNS:")
+        for row in rows:
+            print(f"  {dns_row_text(row)}")
+    if inactive or (rows and len(broken) == len(rows)):
+        reason = f"ключ не действует ({token_state.get('status')})" if inactive else "; ".join(
+            sorted({row["problem"] or "запись недоступна" for row in rows})
+        )
+        note_dns_api_checked("fail", matched, len(rows), expires_on, reason)
+        print(f"Ключ API провайдера DNS не прошёл проверку: {reason}.")
+        return False
+    note_dns_api_checked("partial" if broken else "ok", matched, len(rows), expires_on, ", ".join(broken))
+    print(
+        f"Ключ API провайдера DNS действует: записи {len(rows) - len(broken)} из {len(rows)} имён каскада "
+        "установщик может менять."
+        + (f" Срок действия ключа: до {expires_on}." if expires_on else "")
+    )
+    return True
+
+
+def dns_api_remove(state_root: Path) -> None:
+    """Удалить сохранённый ключ API провайдера DNS (kalimera-deploy --dns-api remove)."""
+    token_path, status_path = dns_api_location(state_root)
+    existed = token_path.is_file() or status_path.is_file()
+    for path in (token_path, status_path, CONTROLLER_BACKUP_DIR / DNS_API_REPORT_NAME):
+        with contextlib.suppress(OSError):
+            path.unlink()
+    with contextlib.suppress(OSError):
+        token_path.parent.rmdir()
+    if existed:
+        print(
+            "Ключ API провайдера DNS удалён с этого ENTRY. В прежних копиях состояния контроллера он "
+            "остаётся: отзовите ключ у провайдера, если он больше не нужен."
+        )
+    else:
+        print("Ключ API провайдера DNS не был сохранён.")
+
+
+def dns_api_show(production: Path, state_root: Path) -> None:
+    """Показать, сохранён ли ключ и какие имена он обслуживает (kalimera-deploy --dns-api)."""
+    status = dns_api_status(state_root)
+    names = cascade_dns_names(production)
+    if status is None:
+        lines = ["Ключ API провайдера DNS не сохранён: A-записи при замене сервера меняет владелец."]
+        if names:
+            lines.append("Имена каскада: " + ", ".join(name for name, _what, _address in names) + ".")
+        lines.append("Сохранить ключ: kalimera-deploy --dns-api set")
+        ui_panel("КЛЮЧ API ПРОВАЙДЕРА DNS", lines, "cyan")
+        return
+    managed = status.get("names") if isinstance(status.get("names"), dict) else {}
+    lines = [
+        f"Ключ сохранён {status.get('saved', '')}; провайдер: Cloudflare."
+        + (f" Действует до {status['expires_on']}." if status.get("expires_on") else ""),
+    ]
+    for name, what, _address in names:
+        lines.append(f"{name} ({what}): " + ("меняет установщик" if name in managed else "меняется вручную"))
+    lines.append("Проверить ключ и записи: kalimera-deploy --dns-api check")
+    lines.append("Заменить ключ: kalimera-deploy --dns-api set; удалить: kalimera-deploy --dns-api remove")
+    ui_panel("КЛЮЧ API ПРОВАЙДЕРА DNS", lines, "cyan")
+
+
 def controller_backup_sources(
     production: Path, state_root: Path, runtime_root: Path, ssh_private_key: Path
 ) -> list[controller_backup.Source]:
@@ -13497,12 +14029,17 @@ def run_controller_backup(
     hosts_document = load_yaml(hosts_path)
     # Копия состояния FRONT снимается первой: она лежит в каталоге состояния
     # контроллера и входит в его копию ниже. Её сбой копию контроллера не отменяет.
+    controller_state = Path.home() / ".local" / "share" / "awg-iac" / "production"
     try:
-        copy_front_state(
-            repo, production, vault_password, Path.home() / ".local" / "share" / "awg-iac" / "production"
-        )
+        copy_front_state(repo, production, vault_password, controller_state)
     except SystemExit as front_error:
         print(f"Копия состояния FRONT не обновлена: {front_error}")
+    # Ключ API провайдера DNS проверяется здесь же: после каждого применения и раз
+    # в сутки. Итог читает cascade-check; без сохранённого ключа проверять нечего.
+    try:
+        dns_api_check(production, vault_password, controller_state, quiet=True)
+    except SystemExit as dns_error:
+        print(f"Ключ API провайдера DNS не проверен: {dns_error}")
     if not local_controller(hosts_document):
         print(
             "Резервная копия контроллера создаётся, когда ENTRY сам управляет каскадом. "
@@ -14750,6 +15287,19 @@ def run_installer() -> None:
         help="показать ключ восстановления контроллера",
     )
     parser.add_argument(
+        "--dns-api",
+        nargs="?",
+        const="show",
+        default="",
+        choices=("show", "set", "check", "remove"),
+        metavar="ДЕЙСТВИЕ",
+        help=(
+            "ключ API провайдера DNS (Cloudflare): с ним установщик сам меняет A-записи при замене "
+            "сервера. Без действия - показать состояние; set - сохранить ключ, check - проверить, "
+            "remove - удалить"
+        ),
+    )
+    parser.add_argument(
         "--restore-entry",
         metavar="ФАЙЛ",
         type=Path,
@@ -14927,6 +15477,7 @@ def run_installer() -> None:
         args.cascade_weekly,
         args.controller_backup,
         args.controller_backup_key,
+        bool(args.dns_api),
     ]
     if args.recovery_key_file and not args.restore_entry:
         parser.error("--recovery-key-file используется только вместе с --restore-entry")
@@ -15049,6 +15600,9 @@ def run_installer() -> None:
         or args.cascade_reboot_status
         or args.cascade_reboot_auto
         or args.controller_backup_key
+        # Ключ API провайдера DNS лежит вне inventory и серверов не касается:
+        # его сохранение не ждёт идущий deploy и не мешает ему.
+        or args.dns_api
     )
     # Перезагрузка каскада, еженедельное окно и резервная копия контроллера тоже
     # не идут одновременно с deploy, но файл состояния deploy (--attach) не трогают.
@@ -15121,6 +15675,17 @@ def run_installer() -> None:
         return
     if args.controller_backup_key:
         show_controller_backup_key()
+        return
+    if args.dns_api:
+        if args.dns_api == "set":
+            dns_api_set(production, vault_password, state_root)
+        elif args.dns_api == "check":
+            if dns_api_check(production, vault_password, state_root) is False:
+                raise SystemExit(1)
+        elif args.dns_api == "remove":
+            dns_api_remove(state_root)
+        else:
+            dns_api_show(production, state_root)
         return
     restoring = False
     if args.restore_entry:

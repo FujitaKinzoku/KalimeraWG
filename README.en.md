@@ -514,6 +514,7 @@ is in Russian.
 | [docs/exit-warp.md](docs/exit-warp.md) | the internet exit through Cloudflare WARP and Zero Trust |
 | [docs/reverse-probe.md](docs/reverse-probe.md) | the reverse probe when an EXIT address is blocked |
 | [docs/front-relay.md](docs/front-relay.md) | FRONT, CDN, VLESS profiles and subscriptions |
+| [docs/dns-api.md](docs/dns-api.md) | DNS provider API token: the installer changes A records when a server is replaced (in Russian) |
 | [docs/soax-auto.md](docs/soax-auto.md), [docs/soax-package.md](docs/soax-package.md) | SOAX auto-tuning, the balance, a package per cascade |
 | [docs/proxy-refusals.md](docs/proxy-refusals.md), [docs/proxy-traffic.md](docs/proxy-traffic.md) | sites that SOAX refuses; proxy traffic by domain |
 | [docs/dns.md](docs/dns.md) | DNS of the cascade |

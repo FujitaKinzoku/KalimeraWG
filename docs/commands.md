@@ -58,6 +58,7 @@ proxy-address add 203.0.113.0/24   # адрес или сеть через ро�
 | Плановые работы на сервере | на ENTRY: `cascade-maintenance start exit --minutes 45` (проверка, увод трафика с EXIT, пауза оповещений; спросит пароль sudo), `cascade-maintenance`, `cascade-maintenance finish`; см. [operations.md](operations.md#плановые-работы-на-сервере) |
 | Что действует и откуда | `kalimera-settings`: значения конфигурации каскада и местные изменения на сервере; на ENTRY `kalimera-settings layers` - настройки по слоям «каскад, роль, сервер»; см. [settings.md](settings.md) |
 | Копия состояния контроллера | на ENTRY: `controller-backup`, `controller-backup key` (спросит пароль sudo); на EXIT или FRONT: `controller-backup export > controller.kbk` |
+| Ключ API провайдера DNS (Cloudflare) | на ENTRY: `kalimera-deploy --dns-api` (состояние), `--dns-api set` (сохранить ключ, спросит пароль sudo), `--dns-api check`, `--dns-api remove`; с ключом установщик сам меняет A-записи при замене сервера, см. [dns-api.md](dns-api.md) |
 | Обновления компонентов | `kalimera-updates install kernel`, `kalimera-deploy --resume --update-amneziawg`, `--update-xray`, `--update-sing-box` |
 
 Прокси и Telegram-уведомления можно включить позже, на работающем каскаде:

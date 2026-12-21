@@ -1575,6 +1575,8 @@ def command_catalogue() -> list[tuple[str, list[tuple[str, str]]]]:
             ("maintenance-time show", "текущее время ночного обслуживания", entry),
             ("controller-backup", "копия состояния контроллера на EXIT и FRONT", entry),
             ("controller-backup key", "ключ восстановления: сохранить вне серверов (пароль sudo)", entry),
+            ("kalimera-deploy --dns-api", "ключ API провайдера DNS: какие A-записи меняет установщик", entry),
+            ("kalimera-deploy --dns-api set", "сохранить ключ Cloudflare (пароль sudo); check - проверить", entry),
         ]),
         ("ПУТИ ДО EXIT", [
             ("exit-path status", "через какой EXIT идёт трафик и состояние туннелей", standby),

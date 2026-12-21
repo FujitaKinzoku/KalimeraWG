@@ -363,6 +363,13 @@ case "$command_name" in
             '--resume --restore-front')
                 password_only "kalimera-deploy $*" ;;
             '--resume'|'--resume --update-components'|'--resume --update-amneziawg'|'--resume --update-xray'|'--resume --update-sing-box'|'--resume --rotate-front-disguise'|'--resume --commit-front-replacement'|'--resume --rollback-front-replacement'|'--resume --enable-ru-proxy'|'--resume --disable-ru-proxy'|'--resume --enable-telegram'|'--resume --disable-telegram'|'--resume --disable-standby-exit'|'--resume --disable-third-exit'|'--resume --enable-dns-via-exit'|'--resume --disable-dns-via-exit'|'--resume --enable-fallback-transport'|'--resume --disable-fallback-transport'|'--resume --enable-loss-switch'|'--resume --disable-loss-switch'|'--resume --enable-fastest-path'|'--resume --disable-fastest-path'|'--resume --enable-cold-standby'|'--resume --disable-cold-standby'|'--resume --enable-front-site'|'--resume --disable-front-site'|'--resume --enable-size-masking'|'--resume --disable-size-masking'|'--resume --enable-dns-signature'|'--resume --disable-dns-signature'|'--resume --enable-exit-warp'|'--resume --disable-exit-warp'|'--resume --enable-warp-zero-trust'|'--resume --disable-warp-zero-trust'|'--resume --enable-reverse-probe'|'--resume --disable-reverse-probe'|'--resume --enable-soax-auto'|'--resume --disable-soax-auto'|'--resume --enable-proxy-refusal-fallback'|'--resume --disable-proxy-refusal-fallback'|'--summary'|'--terminal-only') ;;
+            # Ключ API провайдера DNS: с ним установщик сам меняет A-записи при замене
+            # сервера. Сохранить или удалить ключ - значит решить, кто меняет записи
+            # зоны владельца: только с паролем sudo. Показ состояния и проверка ключа
+            # ничего не меняют и самого ключа не выводят.
+            '--dns-api set'|'--dns-api remove')
+                password_only "kalimera-deploy $*" ;;
+            '--dns-api'|'--dns-api check') ;;
             # Только чтение: состояние идущего или последнего deploy, его ход и итог.
             '--attach') ;;
             # Только чтение: журнал операций контроллера и ревизия конфигурации.
