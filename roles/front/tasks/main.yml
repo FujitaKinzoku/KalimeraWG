@@ -55,7 +55,7 @@
       - front_bucket_secret | length > 0
       - front_bucket_wake in ['manual', 'knock']
       - front_bucket_knock_seconds | int >= 20
-      - front_bucket_knock_seconds | int <= 3600
+      - front_bucket_knock_seconds | int <= 240
       - front_bucket_idle_minutes | int >= 5
       - front_bucket_idle_minutes | int <= 1440
       - front_bucket_segment_bytes | int >= 65536

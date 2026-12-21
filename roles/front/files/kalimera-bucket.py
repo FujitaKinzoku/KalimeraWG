@@ -47,9 +47,14 @@ SETTINGS_FILE = Path("/usr/local/etc/xray/client-settings.json")
 LOCK_FILE = Path("/run/kalimera-bucket.lock")
 SYSTEMCTL = "/usr/bin/systemctl"
 WAKE_MODES = ("manual", "knock")
-# Объекты моложе этого при включении не трогаются: их мог только что оставить
-# телефон, который подключается, пока канал включают.
-FRESH_SECONDS = 120
+# Период «стука» короче срока жизни записи телефона (session_ttl, 300 с): иначе
+# запись успевала бы устареть между двумя опросами и канал не включался бы.
+KNOCK_SECONDS_MAX = 240
+# Сессия XDRIVE, которую телефон объявил и бросил, остаётся в Xray до его
+# перезапуска и всё это время опрашивает хранилище (Xray 26.10-26.11). Поэтому
+# служба канала, включённого командой, перезапускается сама - но только в
+# тишине: не чаще раза в REFRESH_HOURS и когда через канал давно ничего не идёт.
+REFRESH_HOURS = 6
 LIST_PAGE = 1000
 RESPONSE_LIMIT = 8 * 1024 * 1024
 UNRESERVED = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")
@@ -321,7 +326,7 @@ def channel_settings(document: object) -> dict | None:
         "folder": raw["folder"].strip("/"), "key_id": raw["key_id"], "secret": raw["secret"],
         "path_style": raw.get("path_style", True) is not False,
         "wake": wake if wake in WAKE_MODES else "manual",
-        "knock_seconds": number("knock_seconds", 60, 20, 3600),
+        "knock_seconds": number("knock_seconds", 60, 20, KNOCK_SECONDS_MAX),
         "idle_minutes": number("idle_minutes", 30, 5, 1440),
         "session_ttl": number("session_ttl", 300, 60, 3600),
         "metrics_port": number("metrics_port", 8446, 1, 65535),
@@ -415,7 +420,8 @@ class Channel:
         return self.unit("is-active", "--quiet", self.settings["service"]) == 0
 
     def timer_wanted(self, state: dict) -> bool:
-        return self.settings["wake"] == "knock" or (state["state"] == "active" and bool(state.get("until")))
+        """Таймер наблюдения нужен включённому каналу (срок, простой) и режиму «стук»."""
+        return self.settings["wake"] == "knock" or state["state"] == "active"
 
     def reconcile(self, state: dict) -> bool:
         """Службы по состоянию: Xray канала - только пока канал включён, таймер - пока он нужен."""
@@ -460,10 +466,10 @@ class Channel:
             self.say("WARN", f"{what}: папка бакета не очищена - {error}.")
             return
         if left:
-            self.say("WARN", f"{what}: удалено объектов {removed}, ещё {left} не успели удалить. Повторите "
-                             "kalimera-bucket off позже или очистите папку в консоли хранилища.")
+            self.say("WARN", f"{what}: из папки бакета удалено объектов - {removed}, ещё {left} удалить не "
+                             "успели: их уберёт vless-user bucket off, либо очистите папку в консоли хранилища.")
         elif removed:
-            self.say("INFO", f"{what}: удалено старых объектов - {removed}.")
+            self.say("INFO", f"{what}: из папки бакета удалено объектов - {removed}.")
 
     # Действия
 
@@ -485,10 +491,12 @@ class Channel:
                                  + self.settings["service"])
             return started
         # Объекты прежних подключений заставляют Xray опрашивать хранилище втрое
-        # чаще и держат место; свежие остаются - их оставил телефон, который ждёт.
-        self.tidy(FRESH_SECONDS, 20.0, "Перед включением")
+        # чаще и держат место. Объекты моложе срока жизни записи остаются: их
+        # оставил телефон, который подключается, - в том числе тот, чей «стук»
+        # включает канал; более старую запись Xray сам уже не примет.
+        self.tidy(self.settings["session_ttl"], 20.0, "Перед включением")
         state = {"schema": 1, "state": "active", "by": by, "since": now, "until": until, "activity": now,
-                 "traffic": None}
+                 "traffic": None, "started": now}
         self.save(state)
         started = self.reconcile(state)
         for _attempt in range(10):
@@ -540,9 +548,7 @@ class Channel:
             if not self.running():
                 self.reconcile(state)
                 return self.running()
-            if state.get("by") != "knock":
-                return True
-            # Включён «стуком»: выключается сам, когда через него давно ничего не шло.
+            # Счётчики трафика Xray отдаёт сам на 127.0.0.1: хранилище не опрашивается.
             total = self.read_traffic()
             if total is None:
                 return True
@@ -551,8 +557,17 @@ class Channel:
                 self.save(state)
                 return True
             idle = now - float(state.get("activity") or state.get("since") or now)
-            if idle >= self.settings["idle_minutes"] * 60:
+            if idle < self.settings["idle_minutes"] * 60:
+                return True
+            if state.get("by") == "knock":
+                # Включён «стуком»: выключается сам, телефон включит его снова.
                 return self.off(f"нет трафика {self.settings['idle_minutes']} мин")
+            # Включён командой: сам не выключается, но в тишине служба перезапускается,
+            # чтобы брошенные сессии не опрашивали хранилище без конца.
+            if now - float(state.get("started") or state.get("since") or now) >= REFRESH_HOURS * 3600:
+                self.unit("restart", self.settings["service"])
+                state.update({"started": now, "traffic": None, "activity": now})
+                self.save(state)
             return True
         if self.settings["wake"] != "knock":
             # Таймер в холодном резерве без «стука» не нужен: убрать, если остался.
@@ -569,8 +584,18 @@ class Channel:
                     # Просроченную запись Xray всё равно отбросит; без уборки она
                     # попадала бы в каждый следующий список.
                     storage.delete(item[0])
+        except StorageError as error:
+            # Хранилище не ответило: это не «стук» и не сбой службы. Шаг повторится
+            # через knock_seconds, а состояние канала назовёт причину.
+            if state.get("knock_error") != str(error):
+                state["knock_error"] = str(error)
+                self.save(state)
+            return True
         finally:
             storage.close()
+        if state.get("knock_error"):
+            state.pop("knock_error")
+            self.save(state)
         return self.on(by="knock") if fresh else True
 
     def status(self) -> dict:
@@ -591,6 +616,8 @@ class Channel:
             "activity": state.get("activity"),
             "slept": state.get("slept"),
             "reason": state.get("reason"),
+            # Режим «стук»: почему последний опрос хранилища не удался (None - удался).
+            "knock_error": state.get("knock_error"),
             "storage": urllib.parse.urlsplit(self.settings["endpoint"]).hostname,
             "bucket": self.settings["bucket"],
         }
@@ -634,6 +661,9 @@ def status_lines(document: dict) -> list:
         else:
             text += ", FRONT к хранилищу не обращается. Включить: vless-user bucket on"
         lines.append(["OFF" if document["consistent"] else "FAIL", text + "."])
+        if document.get("knock_error"):
+            lines.append(["WARN", f"Последний опрос хранилища не удался: {document['knock_error']}. Пока это так, "
+                                  "телефон канал не включит. Проверка бакета и ключа: vless-user bucket check."])
         if not document["consistent"]:
             lines.append(["FAIL", "Служба Xray канала запущена, хотя канал выключен: vless-user bucket off."])
     return lines

@@ -235,6 +235,7 @@ class FakeSystemd:
         self.enabled: set = set()
         self.calls: list = []
         self.starts = starts
+        self.restarts = 0
         self.on_start = None
         self.on_stop = None
 
@@ -256,6 +257,8 @@ class FakeSystemd:
                     self.on_stop()
         elif arguments[:2] == ["is-active", "--quiet"]:
             code = 0 if arguments[2] in self.active else 3
+        elif arguments[:1] == ["restart"]:
+            self.restarts += 1
         return types.SimpleNamespace(returncode=code)
 
 
@@ -309,27 +312,40 @@ class ColdReserveTests(ChannelCase):
         old = [f"{FOLDER}/streams/dead/c2s/{index:09d}.seg" for index in range(3)]
         for name in old:
             self.stand.put(name, b"x" * 100, age=900)
+        # Запись телефона, который начал подключаться четыре минуты назад: Xray её ещё примет.
         waiting = f"{FOLDER}/sessions/1766300000000000000-{'ab' * 16}"
-        self.stand.put(waiting, age=10)
+        self.stand.put(waiting, age=240)
         self.stand.put("other/keep.txt", b"1", age=9000)
         self.assertTrue(self.channel.on())
         # Свежую запись оставил телефон, который уже подключается: её не трогают.
         self.assertEqual(self.stand.names(), [waiting, "other/keep.txt"])
-        self.assertEqual((self.systemd.active, self.systemd.enabled), ({SERVICE}, {SERVICE}))
+        self.assertEqual((self.systemd.active, self.systemd.enabled), ({SERVICE, TIMER}, {SERVICE, TIMER}))
         state = self.channel.state()
         self.assertEqual((state["state"], state["by"], state["until"], state["since"]),
                          ("active", "command", None, self.now))
-        self.assertIn("INFO: Перед включением: удалено старых объектов - 3.", self.texts())
+        self.assertIn("INFO: Перед включением: из папки бакета удалено объектов - 3.", self.texts())
         self.assertIn("OK: Канал через бакет включён: FRONT опрашивает хранилище и принимает подключения профиля "
                       "-BUCKET.", self.texts())
         self.assertIn("работает, пока его не выключат: vless-user bucket off", self.texts())
         # Канал, включённый командой, сам по простою не выключается: до сервера в
         # аварии может не быть другого пути, чтобы включить его снова.
-        self.now += 5 * 86400
-        for _tick in range(3):
+        self.stand.forget_requests()
+        for _hour in range(5 * 24):
+            self.now += 3600
             self.assertTrue(self.channel.watch())
         self.assertEqual(self.channel.state()["state"], "active")
         self.assertIn(SERVICE, self.systemd.active)
+        # В тишине служба перезапускается раз в шесть часов: брошенные сессии
+        # перестают опрашивать хранилище. Шаги наблюдения к хранилищу не обращаются.
+        self.assertEqual(self.systemd.restarts, 5 * 24 // 6)
+        self.assertEqual(self.stand.count(), 0)
+        # Пока через канал идёт трафик, перезапусков нет.
+        before = self.systemd.restarts
+        for hour in range(24):
+            self.now += 3600
+            self.traffic = (hour + 1) * 5000
+            self.assertTrue(self.channel.watch())
+        self.assertEqual(self.systemd.restarts, before)
         lines = bucket.status_lines(self.channel.status())
         self.assertEqual(lines[0][0], "OK")
         self.assertIn("включён командой", lines[0][1])
@@ -343,6 +359,7 @@ class ColdReserveTests(ChannelCase):
         self.stand.put("other/keep.txt", b"1")
         self.channel.lines.clear()
         self.assertTrue(self.channel.off("команда"))
+        self.assertIn("INFO: После выключения: из папки бакета удалено объектов - 5.", self.texts())
         self.assertEqual(self.stand.names(), ["other/keep.txt"])
         self.assertEqual((self.systemd.active, self.systemd.enabled), (set(), set()))
         state = self.channel.state()
@@ -361,7 +378,7 @@ class ColdReserveTests(ChannelCase):
 
     def test_a_deadline_switches_the_channel_off_by_itself(self) -> None:
         self.assertTrue(self.channel.on(hours=2))
-        # Срок сторожит таймер: он включён, пока у канала есть срок.
+        # Срок сторожит таймер: он включён, пока канал включён.
         self.assertEqual(self.systemd.enabled, {SERVICE, TIMER})
         self.assertEqual(self.channel.state()["until"], self.now + 7200)
         self.assertIn("выключится сам", self.texts())
@@ -378,7 +395,7 @@ class ColdReserveTests(ChannelCase):
         self.assertTrue(self.channel.on(hours=1))
         self.assertTrue(self.channel.on())
         self.assertIsNone(self.channel.state()["until"])
-        self.assertEqual(self.systemd.enabled, {SERVICE})
+        self.assertEqual(self.systemd.enabled, {SERVICE, TIMER})
 
     def test_unreachable_storage_does_not_block_the_switch(self) -> None:
         self.stand.failures["LIST"] = [(403, "AccessDenied")]
@@ -390,7 +407,7 @@ class ColdReserveTests(ChannelCase):
         self.stand.failures["LIST"] = [(403, "AccessDenied")]
         self.assertTrue(self.channel.off())
         self.assertIn("WARN: После выключения: папка бакета не очищена", self.texts())
-        self.assertEqual(self.systemd.active, set())
+        self.assertEqual((self.systemd.active, self.systemd.enabled), (set(), set()))
 
     def test_a_service_that_does_not_start_is_reported(self) -> None:
         self.systemd.starts = False
@@ -444,7 +461,9 @@ class KnockTests(ChannelCase):
         self.stand.put(f"{FOLDER}/streams/x/c2s/000000001.seg", b"x")
         self.assertTrue(self.channel.watch())
         self.assertEqual(self.systemd.active, set())
-        name = self.announce(age=20)
+        # Запись старше двух минут, но моложе срока жизни: она будит канал и не
+        # удаляется уборкой перед включением.
+        name = self.announce(age=200)
         self.assertTrue(self.channel.watch())
         self.assertEqual(self.systemd.active, {SERVICE, TIMER})
         self.assertEqual(self.systemd.enabled, {SERVICE, TIMER})
@@ -490,6 +509,31 @@ class KnockTests(ChannelCase):
         self.assertEqual(self.systemd.enabled, {TIMER})
         self.assertEqual([name for name in self.stand.names() if name.startswith(FOLDER)], [])
 
+    def test_storage_that_refuses_the_listing_is_named_in_the_state(self) -> None:
+        # Отозванный ключ или сбой хранилища: шаг таймера не падает раз в минуту,
+        # но владелец видит, что «стук» сейчас не сработает.
+        self.stand.failures["LIST"] = [(403, "AccessDenied")]
+        self.assertTrue(self.channel.watch())
+        self.assertEqual(self.systemd.active, set())
+        document = self.channel.status()
+        self.assertIn("хранилище ответило 403 AccessDenied", document["knock_error"])
+        lines = bucket.status_lines(document)
+        self.assertEqual([status for status, _text in lines], ["OFF", "WARN"])
+        self.assertIn("Пока это так, телефон канал не включит. Проверка бакета и ключа: vless-user bucket check.",
+                      lines[1][1])
+        # Состояние канала при этом согласовано: проверка здоровья не срабатывает.
+        self.assertTrue(document["consistent"])
+        self.assertTrue(self.channel.watch())
+        self.assertIsNone(self.channel.status()["knock_error"])
+        self.announce()
+        self.stand.failures["LIST"] = [(503, "SlowDown"), (503, "SlowDown")]
+        with mock.patch.object(bucket.time, "sleep"):
+            self.assertTrue(self.channel.watch())
+        self.assertEqual(self.channel.state()["state"], "cold")
+        self.assertTrue(self.channel.watch())
+        self.assertEqual(self.channel.state()["state"], "active")
+        self.assertNotIn("knock_error", self.channel.state())
+
     def test_unknown_traffic_never_switches_off(self) -> None:
         self.announce()
         self.assertTrue(self.channel.watch())
@@ -516,6 +560,8 @@ class SettingsTests(unittest.TestCase):
         self.assertIsNone(bucket.channel_settings({}))
         self.assertIsNone(bucket.channel_settings({"bucket": {"enabled": False}}))
         self.assertIsNone(bucket.channel_settings([]))
+        self.assertEqual(bucket.channel_settings(channel_document("https://s3.example", knock_seconds=3600))
+                         ["knock_seconds"], 240)
         document = channel_document("https://storage.example.invalid", wake="sometimes", knock_seconds=1,
                                     idle_minutes=100000, folder="/assets/x/")
         settings = bucket.channel_settings(document)

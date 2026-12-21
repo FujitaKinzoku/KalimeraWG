@@ -59,6 +59,7 @@ front_bucket_folder: ""
 front_bucket_key_id: "{{ vault_front_bucket_key_id | default('') }}"
 front_bucket_secret: "{{ vault_front_bucket_secret | default('') }}"
 front_bucket_wake: manual
+# От 20 до 240 с: запись телефона живёт 300 с, и опрос обязан застать её свежей.
 front_bucket_knock_seconds: 60
 front_bucket_idle_minutes: 30
 # Размер сегмента и число одновременных передач: подобраны на стенде с настоящим

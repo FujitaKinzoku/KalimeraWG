@@ -34,6 +34,18 @@ awg3_transit_enabled: false
 # front_site_language: en
 # front_site_title: ""
 
+# Аварийный канал VLESS через бакет S3 (docs/bucket-channel.md). Значения
+# записывает установщик: kalimera-deploy --resume --enable-bucket-channel; ключ
+# доступа - в Vault (vault_front_bucket_key_id, vault_front_bucket_secret).
+# После применения канал остаётся в холодном резерве: служба на FRONT
+# остановлена, пока его не включат командой vless-user bucket on.
+# front_bucket_enabled: true
+# front_bucket_endpoint: https://storage.example.invalid
+# front_bucket_region: ru-central1
+# front_bucket_name: example-bucket
+# front_bucket_folder: assets/0123abcd
+# front_bucket_wake: manual
+
 runtime_secrets_share_index: 3
 runtime_secrets_peer_inventory_hosts: >-
   {{ (groups['entry'] | default([])) + (groups['exit'] | default([])) }}
