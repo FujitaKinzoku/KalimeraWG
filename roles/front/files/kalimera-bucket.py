@@ -201,7 +201,9 @@ class Bucket:
                 response = connection.getresponse()
                 data = response.read(RESPONSE_LIMIT + 1)
                 self.requests += 1
-            except (OSError, http.client.HTTPException) as error:
+            except (OSError, ValueError, http.client.HTTPException) as error:
+                # ValueError: имя сервера, которое не разбирается (пустая или слишком длинная
+                # метка), - это тоже «связи нет», а не сбой программы.
                 self.close()
                 failure = f"нет связи с хранилищем ({type(error).__name__})"
                 continue
@@ -352,8 +354,11 @@ def clock_text(stamp: float | None) -> str:
 class Channel:
     """Канал этого FRONT: состояние, службы systemd и папка бакета."""
 
-    def __init__(self, settings: dict, run=subprocess.run, clock=time.time, storage=None, traffic=None) -> None:
+    def __init__(self, settings: dict, run=subprocess.run, clock=time.time, storage=None, traffic=None,
+                 settle: float = 2.0) -> None:
         self.settings = settings
+        # Сколько ждать после запуска службы, прежде чем считать её запущенной.
+        self.settle = settle
         self.run = run
         self.clock = clock
         self.make_storage = storage or self.default_storage
@@ -505,6 +510,11 @@ class Channel:
             time.sleep(0.5)
         else:
             started = False
+        if started and self.settle:
+            # Служба считается запущенной сразу после запуска процесса. Xray, которому
+            # не достался порт или конфигурация, завершается через доли секунды.
+            time.sleep(self.settle)
+            started = self.running()
         if not started:
             self.say("FAIL", "Служба Xray канала через бакет не запустилась: journalctl -u "
                              f"{self.settings['service']}. Канал остаётся включённым, таймер повторит запуск.")
@@ -525,9 +535,11 @@ class Channel:
         self.save(state)
         self.reconcile(state)
         stopped = not self.running()
-        if was_active:
-            # Незавершённые передачи остаются в бакете объектами: их никто уже не прочтёт.
-            self.tidy(0, 60.0, "После выключения")
+        # Незавершённые передачи и записи телефонов, которые пробовали подключиться к
+        # выключенному каналу, остаются в бакете объектами: их никто уже не прочтёт.
+        # Папка очищается и у канала, который уже был выключен: это явная команда
+        # владельца (либо отключение канала установщиком), сама она не выполняется.
+        self.tidy(0, 60.0, "После выключения")
         if not stopped:
             self.say("FAIL", f"Служба {self.settings['service']} не остановилась: systemctl status "
                              f"{self.settings['service']}")
@@ -545,52 +557,59 @@ class Channel:
         if state["state"] == "active":
             if state.get("until") and now >= state["until"]:
                 return self.off("срок включения вышел")
-            if not self.running():
+            running = self.running()
+            if not running:
                 self.reconcile(state)
-                return self.running()
+                running = self.running()
             # Счётчики трафика Xray отдаёт сам на 127.0.0.1: хранилище не опрашивается.
-            total = self.read_traffic()
-            if total is None:
-                return True
-            if total != state.get("traffic"):
+            total = self.read_traffic() if running else None
+            if total is not None and total != state.get("traffic"):
                 state.update({"traffic": total, "activity": now})
                 self.save(state)
                 return True
             idle = now - float(state.get("activity") or state.get("since") or now)
             if idle < self.settings["idle_minutes"] * 60:
-                return True
+                return running
             if state.get("by") == "knock":
-                # Включён «стуком»: выключается сам, телефон включит его снова.
+                # Включён «стуком»: выключается сам, телефон включит его снова. Так же и
+                # когда служба не держится или не отдаёт счётчики: у «стука» нет срока,
+                # и иначе она перезапускалась бы без конца.
                 return self.off(f"нет трафика {self.settings['idle_minutes']} мин")
             # Включён командой: сам не выключается, но в тишине служба перезапускается,
             # чтобы брошенные сессии не опрашивали хранилище без конца.
-            if now - float(state.get("started") or state.get("since") or now) >= REFRESH_HOURS * 3600:
+            if running and total is not None \
+                    and now - float(state.get("started") or state.get("since") or now) >= REFRESH_HOURS * 3600:
                 self.unit("restart", self.settings["service"])
                 state.update({"started": now, "traffic": None, "activity": now})
                 self.save(state)
-            return True
+            return running
         if self.settings["wake"] != "knock":
             # Таймер в холодном резерве без «стука» не нужен: убрать, если остался.
             self.reconcile(state)
             return True
         storage = self.make_storage()
         try:
-            entries = storage.list(self.settings["folder"] + "/sessions/", limit=50)
+            try:
+                entries = storage.list(self.settings["folder"] + "/sessions/", limit=50)
+            except StorageError as error:
+                # Хранилище не ответило: это не «стук» и не сбой службы. Шаг повторится
+                # через knock_seconds, а состояние канала назовёт причину.
+                if state.get("knock_error") != str(error):
+                    state["knock_error"] = str(error)
+                    self.save(state)
+                return True
             now_there = storage.now()
             fresh = [item for item in entries
                      if item[1] is None or now_there - item[1] <= self.settings["session_ttl"]]
             for item in entries:
                 if item not in fresh:
                     # Просроченную запись Xray всё равно отбросит; без уборки она
-                    # попадала бы в каждый следующий список.
-                    storage.delete(item[0])
-        except StorageError as error:
-            # Хранилище не ответило: это не «стук» и не сбой службы. Шаг повторится
-            # через knock_seconds, а состояние канала назовёт причину.
-            if state.get("knock_error") != str(error):
-                state["knock_error"] = str(error)
-                self.save(state)
-            return True
+                    # попадала бы в каждый следующий список. Сбой уборки «стуку» не
+                    # мешает: запись удалит один из следующих шагов.
+                    try:
+                        storage.delete(item[0])
+                    except StorageError:
+                        break
         finally:
             storage.close()
         if state.get("knock_error"):

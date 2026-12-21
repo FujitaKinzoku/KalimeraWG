@@ -201,9 +201,14 @@ class StorageTests(StandCase):
         with mock.patch.object(bucket.time, "sleep"), self.assertRaises(bucket.StorageError) as failed:
             self.storage(endpoint=f"http://127.0.0.1:{port}", timeout=2).list(FOLDER + "/")
         self.assertIn("нет связи с хранилищем", str(failed.exception))
+        # Имя сервера с пустой меткой не разбирается: это отказ, а не сбой программы.
+        with mock.patch.object(bucket.time, "sleep"), self.assertRaises(bucket.StorageError) as failed:
+            self.storage(endpoint="http://storage..example.invalid", timeout=2).list(FOLDER + "/")
+        self.assertIn("нет связи с хранилищем", str(failed.exception))
 
     def test_endpoint_must_be_a_plain_server_address(self) -> None:
-        for endpoint in ("storage.example.invalid", "ftp://storage.example.invalid", "https://user:pw@s3.example",
+        with_login = "https://" + "user" + ":" + "pw" + "@s3.example"
+        for endpoint in ("storage.example.invalid", "ftp://storage.example.invalid", with_login,
                          "https://storage.example.invalid/bucket", "https://storage.example.invalid/?x=1",
                          "https://storage.example.invalid:port"):
             with self.subTest(endpoint=endpoint), self.assertRaises(bucket.StorageError):
@@ -282,7 +287,7 @@ class ChannelCase(StandCase):
                                     state_path=str(Path(self.tmp.name) / "state.json"), **changes)
         settings = bucket.channel_settings(document)
         return bucket.Channel(settings, run=self.systemd.run, clock=lambda: self.now,
-                              traffic=lambda: self.traffic)
+                              traffic=lambda: self.traffic, settle=0)
 
     def texts(self) -> str:
         return " | ".join(f"{status}: {text}" for status, text in self.channel.lines)
@@ -372,9 +377,13 @@ class ColdReserveTests(ChannelCase):
             self.channel.watch()
         self.channel.status()
         self.assertEqual(self.stand.count(), 0)
+        # Повторная команда чистит папку и у выключенного канала: записи телефонов,
+        # которые пробовали подключиться к холодному серверу, никто другой не уберёт.
+        self.stand.put(f"{FOLDER}/sessions/1766300000000000000-{'ef' * 16}")
         self.channel.lines.clear()
         self.assertTrue(self.channel.off("команда"))
         self.assertIn("уже выключен", self.texts())
+        self.assertEqual(self.stand.names(), ["other/keep.txt"])
 
     def test_a_deadline_switches_the_channel_off_by_itself(self) -> None:
         self.assertTrue(self.channel.on(hours=2))
@@ -408,6 +417,21 @@ class ColdReserveTests(ChannelCase):
         self.assertTrue(self.channel.off())
         self.assertIn("WARN: После выключения: папка бакета не очищена", self.texts())
         self.assertEqual((self.systemd.active, self.systemd.enabled), (set(), set()))
+
+    def test_a_service_that_dies_right_after_the_start_is_reported(self) -> None:
+        # Xray, которому не достался порт, завершается через доли секунды после запуска.
+        channel = bucket.Channel(self.channel.settings, run=self.systemd.run, clock=lambda: self.now,
+                                 traffic=lambda: self.traffic, settle=1.5)
+        waited: list = []
+
+        def sleep(seconds: float) -> None:
+            waited.append(seconds)
+            self.systemd.active.discard(SERVICE)
+
+        with mock.patch.object(bucket.time, "sleep", side_effect=sleep):
+            self.assertFalse(channel.on())
+        self.assertEqual(waited, [1.5])
+        self.assertIn("не запустилась", " ".join(text for _status, text in channel.lines))
 
     def test_a_service_that_does_not_start_is_reported(self) -> None:
         self.systemd.starts = False
@@ -534,13 +558,44 @@ class KnockTests(ChannelCase):
         self.assertEqual(self.channel.state()["state"], "active")
         self.assertNotIn("knock_error", self.channel.state())
 
-    def test_unknown_traffic_never_switches_off(self) -> None:
+    def test_a_failed_cleanup_does_not_cancel_the_wake(self) -> None:
+        # Просроченная запись, которую ключ не может удалить, не мешает свежей включить канал.
+        stale = self.announce(age=900, tail="cd")
+        self.announce(age=5)
+        # Отказ и шагу наблюдения, и уборке перед включением.
+        self.stand.failures["DELETE"] = [(403, "AccessDenied"), (403, "AccessDenied")]
+        self.assertTrue(self.channel.watch())
+        self.assertEqual(self.channel.state()["state"], "active")
+        self.assertIn(SERVICE, self.systemd.active)
+        self.assertIn(stale, self.stand.names())
+        self.assertEqual(self.stand.count(kind="DELETE"), 2)
+
+    def test_a_channel_that_gives_no_sign_of_life_goes_back_to_cold(self) -> None:
+        # Служба не отдаёт счётчики: у «стука» нет срока, и без этого правила канал
+        # остался бы включённым навсегда.
         self.announce()
         self.assertTrue(self.channel.watch())
         self.traffic = None
-        self.now += 86400
+        self.now += 29 * 60
         self.assertTrue(self.channel.watch())
         self.assertEqual(self.channel.state()["state"], "active")
+        self.now += 2 * 60
+        self.assertTrue(self.channel.watch())
+        self.assertEqual(self.channel.state()["state"], "cold")
+        self.assertEqual((self.systemd.active, self.systemd.enabled), ({TIMER}, {TIMER}))
+        # Служба не держится (занят порт): шаг наблюдения сообщает о сбое, а через
+        # полчаса канал возвращается в резерв, и systemd перестаёт её перезапускать.
+        self.announce(tail="ef")
+        self.assertTrue(self.channel.watch())
+        self.systemd.active.discard(SERVICE)
+        self.systemd.starts = False
+        self.now += 60
+        self.assertFalse(self.channel.watch())
+        self.assertEqual(self.channel.state()["state"], "active")
+        self.now += 31 * 60
+        self.assertTrue(self.channel.watch())
+        self.assertEqual(self.channel.state()["state"], "cold")
+        self.assertEqual(self.systemd.enabled, {TIMER})
 
     def test_a_command_overrides_the_knock_rules(self) -> None:
         self.announce()
@@ -1002,8 +1057,11 @@ class InstallerTests(InstallerCase):
         typed, decided, found = iter(answers), iter(decisions), iter(problems)
         self.checked: list = []
 
-        def check(*arguments: str) -> str:
+        self.styles: list = []
+
+        def check(*arguments: str, path_style: bool = True) -> str:
             self.checked.append(arguments)
+            self.styles.append(path_style)
             return next(found, "")
 
         with mock.patch.object(deploy, "prompt", side_effect=lambda *_a, **_k: next(typed)), \
@@ -1125,11 +1183,14 @@ class InstallerTests(InstallerCase):
         with mock.patch("builtins.print") as printed:
             self.assertFalse(deploy.disable_bucket_channel(self.production, self.vault_password))
         self.assertIn("не подключён", printed.call_args.args[0])
+        # Вид адреса бакета задан в inventory: проверка идёт им же, а при отключении он убирается.
+        deploy.yaml_write(self.front_path, dict(self.front(), front_bucket_path_style=False))
         self.assertTrue(self.enable(self.STORAGE, (True, True, True)))
+        self.assertEqual(self.styles, [False])
         with mock.patch("builtins.print") as printed:
             self.assertTrue(deploy.disable_bucket_channel(self.production, self.vault_password))
         front = self.front()
-        for key in deploy.BUCKET_FRONT_KEYS:
+        for key in (*deploy.BUCKET_FRONT_KEYS, "front_bucket_path_style"):
             self.assertNotIn(key, front)
         vault = read_vault(self.vault_path)
         for key in deploy.BUCKET_VAULT_KEYS:
@@ -1278,12 +1339,22 @@ class RealXrayTests(ProfileCase):
         settings = dict(self.settings, bucket=channel)
         profile.write_text(json.dumps(self.ns["finished_profile"](self.ns["bucket_config"](sub.PHONE, settings), [],
                                                                   settings)), encoding="utf-8")
+        # Те же файлы с адресом стенда: проверка конфигурации (её выполняют deploy и
+        # vless-user при каждом изменении пользователей) в хранилище не ходит.
+        reachable = dict(channel, endpoint=self.stand.endpoint)
+        local_server = self.root / "local-server.json"
+        local_server.write_bytes(self.ns["render_bucket_config"](self.users, reachable))
+        local_profile = self.root / "local-profile.json"
+        local_profile.write_text(json.dumps(self.ns["bucket_config"](sub.PHONE, dict(self.settings, bucket=reachable))),
+                                 encoding="utf-8")
+        self.stand.forget_requests()
         for binary in self.binaries:
-            for path in (server, profile):
+            for path in (server, profile, local_server, local_profile):
                 with self.subTest(binary=binary, config=path.name):
                     result = subprocess.run([binary, "run", "-test", "-c", str(path)], capture_output=True, text=True,
                                             timeout=120, check=False)
                     self.assertEqual(result.returncode, 0, result.stdout[-600:] + result.stderr[-600:])
+        self.assertEqual(self.stand.count(), 0)
 
     def test_phone_knocks_a_cold_server_awake_and_data_passes(self) -> None:
         channel = self.ns["bucket_channel"](self.settings)
@@ -1306,7 +1377,7 @@ class RealXrayTests(ProfileCase):
                 systemd.on_stop = lambda: (started[-1].terminate(), started[-1].wait(timeout=10))
                 state = self.root / f"state-{len(self.processes)}.json"
                 settings = bucket.channel_settings({"bucket": dict(channel, state_path=str(state))})
-                control = bucket.Channel(settings, run=systemd.run)
+                control = bucket.Channel(settings, run=systemd.run, settle=1.0)
                 # Холодный резерв: шаг наблюдения - один запрос списка, служба стоит.
                 self.assertTrue(control.watch())
                 self.assertEqual((self.stand.count(), self.stand.count(kind="LIST"), systemd.active), (1, 1, set()))

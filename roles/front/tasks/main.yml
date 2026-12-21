@@ -1196,6 +1196,30 @@
     - front_bucket_active | bool
     - front_bucket_units is changed
 
+# Перезапуск службы канала - обработчик, и срабатывает он в конце роли. Если
+# прошлый deploy записал новую конфигурацию или новый бинарник Xray и остановился
+# до этого места, повторный запуск изменений уже не видит, и работающая служба
+# осталась бы на прежних. Поэтому, как у основного Xray, время записи
+# конфигурации и бинарника сравнивается со временем запуска службы.
+# Остановленную службу (холодный резерв) проверка не трогает.
+- name: "Проверка: служба канала через бакет запущена с нынешней конфигурацией"
+  ansible.builtin.shell:
+    cmd: |
+      set -Eeuo pipefail
+      {{ front_systemctl_path | quote }} is-active --quiet {{ front_bucket_service_name | quote }} || exit 0
+      started="$({{ front_systemctl_path | quote }} show --timestamp=unix --property=ActiveEnterTimestamp --value {{ front_bucket_service_name | quote }})"
+      started="${started#@}"
+      [[ "$started" =~ ^[0-9]+$ && "$started" -gt 0 ]] || exit 0
+      for file in {{ front_bucket_config_path | quote }} {{ front_xray_binary_path | quote }}; do
+          [[ "$(stat -c %Y "$file")" -le "$started" ]] || { echo stale; break; }
+      done
+  args:
+    executable: /bin/bash
+  register: front_bucket_config_age
+  changed_when: "'stale' in front_bucket_config_age.stdout"
+  notify: Перезапустить Xray канала через бакет
+  when: front_bucket_active | bool
+
 - name: "Проверка конфигурации Xray канала через бакет"
   ansible.builtin.command:
     argv: ["{{ front_xray_binary_path }}", run, -test, -c, "{{ front_bucket_config_path }}"]

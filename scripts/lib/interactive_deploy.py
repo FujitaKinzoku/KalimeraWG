@@ -4165,6 +4165,10 @@ BUCKET_FRONT_KEYS = (
     "front_bucket_enabled", "front_bucket_endpoint", "front_bucket_region", "front_bucket_name",
     "front_bucket_folder", "front_bucket_wake",
 )
+# Вид адреса бакета установщик не спрашивает: его задают в inventory для хранилища,
+# которое не принимает адрес с именем бакета в пути. При отключении канала он
+# убирается вместе с остальным: следующее хранилище может быть другим.
+BUCKET_PATH_STYLE_KEY = "front_bucket_path_style"
 _BUCKET_ENDPOINT_RE = re.compile(r"^https://[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?(:[0-9]{1,5})?$")
 _BUCKET_REGION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]{0,62}$")
 _BUCKET_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$")
@@ -4201,7 +4205,8 @@ def bucket_program():
     return _BUCKET_MODULE
 
 
-def bucket_storage_problem(endpoint: str, region: str, name: str, folder: str, key_id: str, secret: str) -> str:
+def bucket_storage_problem(endpoint: str, region: str, name: str, folder: str, key_id: str, secret: str,
+                           path_style: bool = True) -> str:
     """Почему бакет не годится каналу; пустая строка - годится.
 
     Три запроса с этого сервера: запись пустого объекта в папку канала, список
@@ -4210,7 +4215,7 @@ def bucket_storage_problem(endpoint: str, region: str, name: str, folder: str, k
     """
     program = bucket_program()
     try:
-        bucket = program.Bucket(endpoint, region, name, key_id, secret)
+        bucket = program.Bucket(endpoint, region, name, key_id, secret, path_style)
         try:
             program.probe(bucket, folder)
         finally:
@@ -4287,7 +4292,11 @@ def enable_bucket_channel(production: Path, vault_password: Path) -> bool:
         folder = str(front_vars.get("front_bucket_folder") or "") or f"assets/{secrets.token_hex(4)}"
         if prompt_bool("Проверить бакет и ключ сейчас с этого сервера (запись, список, удаление)", True):
             while True:
-                problem = bucket_storage_problem(endpoint, region, name, folder, key_id, secret)
+                # Проверка идёт тем же видом адреса, которым будут пользоваться FRONT и устройства.
+                problem = bucket_storage_problem(
+                    endpoint, region, name, folder, key_id, secret,
+                    path_style=front_vars.get(BUCKET_PATH_STYLE_KEY, True) is not False,
+                )
                 if not problem:
                     print("Бакет проверен: ключ пишет, читает список и удаляет.")
                     break
@@ -4336,10 +4345,11 @@ def disable_bucket_channel(production: Path, vault_password: Path) -> bool:
     if not front_path.is_file():
         fail("FRONT в каскаде нет: отключать нечего")
     front_vars = load_yaml(front_path)
-    vars_changed = any(key in front_vars for key in BUCKET_FRONT_KEYS)
+    removed = (*BUCKET_FRONT_KEYS, BUCKET_PATH_STYLE_KEY)
+    vars_changed = any(key in front_vars for key in removed)
     name = str(front_vars.get("front_bucket_name") or "")
     if vars_changed:
-        for key in BUCKET_FRONT_KEYS:
+        for key in removed:
             front_vars.pop(key, None)
         yaml_write(front_path, front_vars)
     vault_changed = update_production_vault(production, vault_password, remove=BUCKET_VAULT_KEYS)
