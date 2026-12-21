@@ -1711,7 +1711,7 @@ def command_catalogue() -> list[tuple[str, list[tuple[str, str]]]]:
             ("--enable-standby-exit", "добавить резервный EXIT (пароль sudo)", entry and not standby),
             ("--disable-standby-exit", "убрать резервный EXIT", standby),
             ("--enable-third-exit | --disable-…", "третий EXIT: ещё один резерв (пароль sudo)", standby),
-            ("--replace-exit", "заменить основной EXIT новым сервером (пароль sudo)", standby),
+            ("--replace-exit [primary|standby|third]", "заменить EXIT новым сервером (пароль sudo)", entry),
             ("--enable-cold-standby | --disable-…", "холодный резерв: туннель запасного пути закрыт", standby),
             ("--enable-loss-switch | --disable-…", "уход с пути, который теряет пакеты", standby),
             ("--enable-fastest-path | --disable-…", "выбор самого быстрого и устойчивого пути", standby),

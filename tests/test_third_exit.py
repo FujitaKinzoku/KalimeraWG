@@ -467,7 +467,9 @@ class ResumeAfterEnableTests(ThirdInstallerCase):
         source = (ROOT / "scripts" / "lib" / "interactive_deploy.py").read_text(encoding="utf-8")
         replace = source[source.index("def replace_exit("):source.index("def ", source.index("def replace_exit(") + 4)]
         self.assertIn('str(entry_vars.get("entry_third_exit_public_ipv4", "")),', replace)
-        self.assertIn("if name != PRIMARY_EXIT_HOST and isinstance(values, dict)", replace)
+        # Занят адрес и имя любого EXIT, кроме того места, которое заменяется.
+        self.assertIn("*(address for name, address in exit_addresses.items() if name != slot.name),", replace)
+        self.assertIn("if name != slot.host and isinstance(values, dict)", replace)
 
 
 SSSS_TOOLS = bool(shutil.which("ssss-split") and shutil.which("ssss-combine"))

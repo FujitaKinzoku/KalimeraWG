@@ -1521,7 +1521,7 @@ class TextTests(ReverseCase):
         (told,) = [notice for notice in self.notices if "блокировку по адресу" in notice]
         self.assertTrue(
             told.endswith(
-                "Сервер нужно заменить: kalimera-deploy --resume --replace-exit. Обратная проверка: обратное "
+                "Сервер нужно заменить: kalimera-deploy --resume --replace-exit primary. Обратная проверка: обратное "
                 "направление работает: запросы EXIT доходят до ENTRY, и ответы возвращаются (TCP и UDP). "
                 "Блокировка похожа на одностороннюю: соединения, начатые с адреса сервера, проходят"
             ),

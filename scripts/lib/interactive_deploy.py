@@ -4448,9 +4448,10 @@ def ask_standby_exit_server(default_new_port: int, taken_addresses: set[str]) ->
     standby_new_port = prompt_port("Новый управляемый SSH-порт резервного EXIT", default_new_port)
     if standby_new_port < 1024:
         fail("Управляемый SSH-порт резервного EXIT должен находиться в диапазоне 1024–65535")
-    standby_password = prompt_secret("Пароль SSH резервного EXIT (ввод скрыт): ")
-    if not standby_password:
-        fail("Начальный пароль SSH резервного EXIT не может быть пустым")
+    show_control_key_hint(Path.home() / ".ssh" / "awg-iac-production.pub")
+    standby_password = prompt_secret(
+        "Пароль SSH резервного EXIT (ввод скрыт; Enter - на сервере уже стоит управляющий ключ): "
+    )
     return StandbyExitServer(
         standby_host, standby_ipv4, standby_user, standby_port, standby_new_port, standby_password
     )
@@ -4463,8 +4464,8 @@ def prepare_standby_exit_server(
 
     role - как сервер назван в сообщениях: резервный или третий EXIT.
     """
-    password = bootstrap_key(
-        server.host, server.user, server.port, server.password, ssh_public, role
+    password = new_server_login(
+        server.host, server.user, server.port, server.password, ssh_public, ssh_private, role
     )
     automation_source_ipv4 = remote_observed_ssh_source_ipv4(
         server.host, server.user, server.port, ssh_private
@@ -4901,9 +4902,10 @@ def ask_third_exit_server(default_new_port: int, taken_addresses: set[str]) -> S
     new_port = prompt_port("Новый управляемый SSH-порт третьего EXIT", default_new_port)
     if new_port < 1024:
         fail("Управляемый SSH-порт третьего EXIT должен находиться в диапазоне 1024–65535")
-    password = prompt_secret("Пароль SSH третьего EXIT (ввод скрыт): ")
-    if not password:
-        fail("Начальный пароль SSH третьего EXIT не может быть пустым")
+    show_control_key_hint(Path.home() / ".ssh" / "awg-iac-production.pub")
+    password = prompt_secret(
+        "Пароль SSH третьего EXIT (ввод скрыт; Enter - на сервере уже стоит управляющий ключ): "
+    )
     return StandbyExitServer(host, ipv4, user, port, new_port, password)
 
 
@@ -5735,6 +5737,156 @@ def disable_fallback_transport(production: Path, vault_password: Path) -> bool:
 PRIMARY_EXIT_HOST = "exit-managed"
 
 
+class ExitSlot(NamedTuple):
+    """Место EXIT в каскаде.
+
+    name - имя пути у переключателя (exit-path use ИМЯ) и значение ключа
+    --replace-exit; host - сервер в inventory; who, whom и by - как место названо
+    в сообщениях (кто, кого, кем).
+    """
+
+    name: str
+    host: str
+    who: str
+    whom: str
+    by: str
+
+
+EXIT_SLOTS: tuple[ExitSlot, ...] = (
+    ExitSlot("primary", PRIMARY_EXIT_HOST, "основной EXIT", "основного EXIT", "основным EXIT"),
+    ExitSlot("standby", STANDBY_EXIT_HOST, "резервный EXIT", "резервного EXIT", "резервным EXIT"),
+    ExitSlot("third", THIRD_EXIT_HOST, "третий EXIT", "третьего EXIT", "третьим EXIT"),
+)
+# Значение ключа --replace-exit без имени места: установщик спросит сам.
+REPLACE_EXIT_ASK = "ask"
+
+
+def exit_slot(name: str) -> ExitSlot:
+    return next(slot for slot in EXIT_SLOTS if slot.name == name)
+
+
+def configured_exit_slots(hosts_document: dict) -> list[ExitSlot]:
+    """Места EXIT, занятые в этом каскаде, в порядке основной - резервный - третий."""
+    exit_hosts = hosts_document.get("all", {}).get("children", {}).get("exit", {}).get("hosts", {})
+    if not isinstance(exit_hosts, dict):
+        return []
+    return [slot for slot in EXIT_SLOTS if isinstance(exit_hosts.get(slot.host), dict)]
+
+
+def exit_path_state(entry_vars: dict) -> dict[str, object]:
+    """Что переключатель путей на этой машине знает о путях до EXIT.
+
+    active - имя пути, через который идёт зарубежный трафик; failing - пути, чья
+    проверка сейчас не проходит, либо None, если переключатель этого не записал.
+    Пусто, если файла переключателя нет: установщик запущен не на ENTRY либо
+    переключатель не работает.
+    """
+    state_dir = Path(str(entry_vars.get("entry_exit_path_state_dir") or "/run/kalimera-exit-path"))
+    try:
+        interface = (state_dir / "active").read_text(encoding="utf-8").strip()
+    except OSError:
+        return {}
+    names = {
+        str(entry_vars.get("entry_standby_exit_interface") or STANDBY_EXIT_INTERFACE): "standby",
+        str(entry_vars.get("entry_third_exit_interface") or THIRD_EXIT_INTERFACE): "third",
+    }
+    failing: set[str] | None
+    try:
+        saved = json.loads((state_dir / "state.json").read_text(encoding="utf-8"))
+        failing = {
+            str(name) for name, item in saved["paths"].items() if int(item.get("fail") or 0) > 0
+        }
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        failing = None
+    return {"active": names.get(interface, "primary"), "failing": failing}
+
+
+# --- Замена EXIT, которая ещё не применена целиком ---
+#
+# Замена записывает в inventory новый сервер и новые ключи, а серверы настраивает
+# deploy, который идёт следом. Пока он не дошёл до конца, inventory отличается от
+# применённого. Отметка на контроллере говорит, что это отличие - именно замена:
+# по ней запуск без сервера, который не отвечает по SSH (--skip-unreachable),
+# отличает прерванную замену от чужих неприменённых изменений.
+
+EXIT_REPLACEMENT_NAME = "exit-replacement.json"
+
+
+def exit_replacement(state_root: Path | None) -> dict | None:
+    """Отметка о замене EXIT, которая начата и ещё не применена целиком."""
+    if state_root is None:
+        return None
+    record = cascade_state.load_json(state_root / EXIT_REPLACEMENT_NAME)
+    return record if record and record.get("host") else None
+
+
+def remember_exit_replacement(state_root: Path, production: Path, **fields: object) -> None:
+    """Записать отметку о замене вместе с отпечатком нынешнего inventory."""
+    record = dict(exit_replacement(state_root) or {})
+    record.update(fields)
+    record["inventory"] = cascade_state.inventory_digest(production)
+    cascade_state.write_private(
+        state_root / EXIT_REPLACEMENT_NAME, json.dumps(record, ensure_ascii=False, indent=2) + "\n"
+    )
+
+
+def refresh_exit_replacement(state_root: Path, production: Path) -> None:
+    """При выходе из запуска запомнить, каким замена оставила inventory.
+
+    Следующий запуск сверит с этим отпечатком inventory до своих изменений: если
+    они совпали, в inventory нет ничего, кроме этой замены.
+    """
+    try:
+        if exit_replacement(state_root):
+            remember_exit_replacement(state_root, production)
+    except Exception:  # noqa: BLE001 - отметка не должна менять итог запуска
+        pass
+
+
+def forget_exit_replacement(state_root: Path) -> None:
+    """Замена применена целиком: отметка больше не нужна."""
+    with contextlib.suppress(OSError):
+        (state_root / EXIT_REPLACEMENT_NAME).unlink(missing_ok=True)
+
+
+def settle_exit_replacement(
+    state_root: Path, hosts_document: dict, all_vars: dict, inventory_at_start: str
+) -> None:
+    """Убрать отметку о замене, которая уже применена, а запуск оборвался в самом конце.
+
+    Признак: inventory совпадает с применённым целиком, и переход SSH завершён.
+    """
+    if not exit_replacement(state_root):
+        return
+    applied = cascade_state.applied_revision(state_root) or {}
+    if applied.get("inventory") == inventory_at_start and not ssh_transition_pending(hosts_document, all_vars):
+        forget_exit_replacement(state_root)
+
+
+def unreachable_servers(hosts_document: dict, skip: set[str]) -> list[tuple[str, str, dict]]:
+    """Серверы каскада, которые не отвечают по управляющему SSH: (группа, имя, переменные).
+
+    skip - имена, которые проверять не нужно: сервер, который сейчас заменяют.
+    """
+    silent: list[tuple[str, str, dict]] = []
+    children = hosts_document.get("all", {}).get("children", {})
+    for group in ("entry", "exit", "front"):
+        hosts = children.get(group, {}).get("hosts", {})
+        for name, variables in (hosts.items() if isinstance(hosts, dict) else []):
+            if not isinstance(variables, dict) or name in skip:
+                continue
+            if variables.get("ansible_connection") == "local":
+                continue
+            if not ssh_connection_works(
+                str(variables.get("ansible_host") or ""),
+                str(variables.get("ansible_user") or "kalimera"),
+                int(variables.get("ansible_port") or 22),
+                Path(str(variables.get("ansible_ssh_private_key_file") or "")),
+            ):
+                silent.append((group, str(name), variables))
+    return silent
+
+
 def controller_runs_on_entry(hosts_document: dict) -> bool:
     """Запущен ли установщик на самом ENTRY (обычная схема)."""
     entry_hosts = (
@@ -5746,70 +5898,264 @@ def controller_runs_on_entry(hosts_document: dict) -> bool:
     )
 
 
-def replace_exit(production: Path, vault_password: Path) -> bool:
-    """Заменить основной EXIT новым сервером (docs/standby-exit.md).
+def passwordless_sudo_works(host: str, user: str, port: int, private_key: Path) -> bool:
+    """Выполняется ли на сервере sudo без пароля для этого пользователя."""
+    result = SESSION.run(
+        [
+            require_command("ssh"), "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new",
+            "-o", "ConnectTimeout=10", "-o", "ConnectionAttempts=1",
+            "-i", str(private_key), "-p", str(port), f"{user}@{host}", "sudo -n true",
+        ],
+        check=False,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    return result.returncode == 0
 
-    Новый сервер занимает в inventory место прежнего: получает новые ключи туннеля,
-    новый профиль обфускации и, если включён запасной транспорт, новый сертификат.
-    Прежний сервер не затрагивается: к этому моменту он обычно недоступен. Сам
-    сервер ставит обычный deploy, который идёт следом; при подключённом резервном
-    EXIT зарубежный трафик всё это время идёт через него.
+
+def show_control_key_hint(public_key: Path) -> None:
+    """Показать управляющий ключ для хостера, который создаёт сервер только с входом по ключу."""
+    try:
+        line = public_key.read_text(encoding="utf-8").strip()
+    except OSError:
+        return
+    if not line:
+        return
+    print(
+        "Если хостер создаёт сервер только с входом по SSH-ключу, укажите при создании сервера "
+        "этот ключ, а на вопрос о пароле нажмите Enter:"
+    )
+    print(f"  {line}")
+
+
+def new_server_login(
+    host: str,
+    user: str,
+    port: int,
+    password: str,
+    public_key: Path,
+    private_key: Path,
+    label: str,
+) -> str:
+    """Подготовить вход на новый сервер по управляющему ключу.
+
+    С паролем ключ ставится на сервер, как раньше. Пустой пароль значит, что ключ
+    на сервере уже стоит (его указали хостеру при создании сервера): вход
+    проверяется, и на сервере ничего не меняется. Возвращает пароль, с которым
+    выполняется sudo; пусто - вход идёт от root либо sudo работает без пароля.
     """
+    if password:
+        return bootstrap_key(host, user, port, password, public_key, label)
+    title = f"{label[:1].upper()}{label[1:]}"
+    if not ssh_connection_works(host, user, port, private_key):
+        fail(
+            f"{title} не принимает управляющий ключ ({user}@{host}:{port}), а пароль не указан. "
+            "Добавьте на сервер ключ, показанный выше, либо повторите команду и введите пароль "
+            "SSH. Ничего не изменено."
+        )
+    if user != "root" and not passwordless_sudo_works(host, user, port, private_key):
+        fail(
+            f"{title}: вход по ключу работает, но sudo пользователя {user} требует пароль. "
+            "Повторите команду и введите этот пароль. Ничего не изменено."
+        )
+    print(f"{label}: вход по управляющему ключу уже работает, пароль не нужен.")
+    return ""
+
+
+def choose_exit_to_replace(production: Path, requested: str) -> str:
+    """Какое место EXIT заменяет команда: названное в ключе либо выбранное владельцем.
+
+    В каскаде с одним EXIT вопроса нет. Сам выбор ничего не меняет.
+    """
+    hosts_path = production / "hosts.yml"
+    if not hosts_path.is_file():
+        fail("Для замены EXIT нужен установленный production inventory")
+    hosts_document = load_yaml(hosts_path)
+    slots = configured_exit_slots(hosts_document)
+    if not slots:
+        fail("В production inventory нет ни одного EXIT")
+    names = [slot.name for slot in slots]
+    if requested != REPLACE_EXIT_ASK:
+        if requested not in names:
+            fail(
+                f"В каскаде нет {exit_slot(requested).whom}: заменять нечего. "
+                "Подключены: " + ", ".join(f"{slot.who} ({slot.name})" for slot in slots) + "."
+            )
+        return requested
+    if len(slots) == 1:
+        return slots[0].name
+    entry_path = production / "group_vars" / "entry.yml"
+    state = exit_path_state(load_yaml(entry_path)) if entry_path.is_file() else {}
+    failing = state.get("failing")
+    exit_hosts = hosts_document["all"]["children"]["exit"]["hosts"]
+    lines: list[str] = []
+    suggested: str | None = None
+    for number, slot in enumerate(slots, 1):
+        notes: list[str] = []
+        if state.get("active") == slot.name:
+            notes.append("через него идёт зарубежный трафик")
+        if isinstance(failing, set) and slot.name in failing:
+            notes.append("проверка пути не проходит")
+            suggested = suggested or str(number)
+        address = str(exit_hosts[slot.host].get("ansible_host") or "")
+        lines.append(f"{number}  {slot.who}  {address}" + (f": {', '.join(notes)}" if notes else ""))
+    ui_panel("КАКОЙ EXIT ЗАМЕНИТЬ", lines, "cyan")
+    while True:
+        answer = prompt("Номер сервера, который заменяется", suggested).strip().lower()
+        if answer.isdigit() and 1 <= int(answer) <= len(slots):
+            return slots[int(answer) - 1].name
+        if answer in names:
+            return answer
+        print(f"Введите номер от 1 до {len(slots)}.")
+
+
+def replace_exit(
+    production: Path,
+    vault_password: Path,
+    target: str = "primary",
+    state_root: Path | None = None,
+    inventory_at_start: str = "",
+    skip_allowed: bool = False,
+) -> bool:
+    """Заменить EXIT новым сервером (docs/standby-exit.md).
+
+    target - место, которое занимает новый сервер: primary, standby или third.
+    Новый сервер занимает в inventory место прежнего: получает новые ключи
+    туннеля, новый профиль обфускации и, если включён запасной транспорт, новый
+    сертификат. Адреса внутри туннеля, порты и доля ключа хранилища остаются за
+    местом. Прежний сервер не затрагивается: к этому моменту он обычно недоступен.
+    Сам сервер ставит обычный deploy, который идёт следом; зарубежный трафик всё
+    это время идёт через другой EXIT, если он есть.
+
+    state_root и inventory_at_start нужны, когда не отвечает ещё один сервер:
+    замена без него разрешена только поверх inventory, применённого целиком.
+    skip_allowed - команда дана с ключом --skip-unreachable, вопроса об этом нет.
+    """
+    slot = exit_slot(target)
+    reserve = slot.name != "primary"
+    prefix = f"entry_{slot.name}_exit_"
     hosts_path = production / "hosts.yml"
     all_path = production / "group_vars" / "all" / "main.yml"
     entry_path = production / "group_vars" / "entry.yml"
     exit_path = production / "group_vars" / "exit.yml"
     if not all(path.is_file() for path in (hosts_path, all_path, entry_path, exit_path)):
-        fail("Для замены основного EXIT нужен установленный production inventory")
+        fail(f"Для замены {slot.whom} нужен установленный production inventory")
     if not vault_password.is_file():
-        fail("Для замены основного EXIT нужен пароль Ansible Vault")
+        fail(f"Для замены {slot.whom} нужен пароль Ansible Vault")
 
     hosts_document = load_yaml(hosts_path)
     exit_hosts = hosts_document.get("all", {}).get("children", {}).get("exit", {}).get("hosts", {})
-    if not isinstance(exit_hosts, dict) or not isinstance(exit_hosts.get(PRIMARY_EXIT_HOST), dict):
-        fail("В production inventory нет основного EXIT (exit-managed)")
-    current = exit_hosts[PRIMARY_EXIT_HOST]
+    if not isinstance(exit_hosts, dict) or not isinstance(exit_hosts.get(slot.host), dict):
+        fail(f"В production inventory нет {slot.whom} ({slot.host})")
+    current = exit_hosts[slot.host]
     entry_vars = load_yaml(entry_path)
     exit_vars = load_yaml(exit_path)
     all_vars = load_yaml(all_path)
     if entry_vars.get("awg3_transit_enabled", False) or exit_vars.get("awg3_transit_enabled", False):
         fail(
-            "Замена основного EXIT работает только с kernel-модулем AmneziaWG. Межсерверный "
+            f"Замена {slot.whom} работает только с kernel-модулем AmneziaWG. Межсерверный "
             "канал этого каскада на userspace-движке: переключите его "
             "scripts/toggle-transit-engine.py."
         )
     if not entry_vars.get("entry_manage_awg_configs", False):
-        fail("Замена основного EXIT требует, чтобы конфигурации AWG на ENTRY вёл установщик")
-    entry_tunnel_address = str(entry_vars.get("entry_exit_tunnel_address") or "")
+        fail(f"Замена {slot.whom} требует, чтобы конфигурации AWG на ENTRY вёл установщик")
+    tunnel_key = (prefix if reserve else "entry_exit_") + "tunnel_address"
+    entry_tunnel_address = str(entry_vars.get(tunnel_key) or "")
     if not entry_tunnel_address:
-        fail("В настройках ENTRY нет адреса туннеля до основного EXIT (entry_exit_tunnel_address)")
+        fail(f"В настройках ENTRY нет адреса туннеля до {slot.whom} ({tunnel_key})")
 
-    has_standby = standby_exit_configured(hosts_document)
+    others = [item for item in configured_exit_slots(hosts_document) if item.name != slot.name]
     on_entry = controller_runs_on_entry(hosts_document)
     old_address = str(current.get("ansible_host") or "")
-    old_ipv4 = str(entry_vars.get("security_interserver_peer_ipv4") or old_address)
-    # Deploy удерживает путь от переключения: трафик, оставшийся на основном EXIT,
-    # не шёл бы никуда до конца установки нового сервера.
-    if has_standby and on_entry and not standby_exit_carries_traffic(entry_vars):
+    old_ipv4 = str(
+        entry_vars.get(prefix + "public_ipv4" if reserve else "security_interserver_peer_ipv4")
+        or old_address
+    )
+    # Deploy удерживает путь от переключения: трафик, оставшийся на заменяемом
+    # сервере, не шёл бы никуда до конца установки нового. Без файла переключателя
+    # на ENTRY считается, что трафик идёт через основной EXIT.
+    path_state = exit_path_state(entry_vars) if on_entry else {}
+    active = str(path_state.get("active") or ("primary" if on_entry else ""))
+    failing = path_state.get("failing")
+    carries = bool(others) and on_entry and active == slot.name
+    # Куда трафик можно перевести: путь, чья проверка проходит. Если переключатель
+    # этого не записал, путь считается рабочим.
+    usable = [item for item in others if not isinstance(failing, set) or item.name not in failing]
+    if carries and usable:
         fail(
-            "Зарубежный трафик сейчас идёт через основной EXIT: замена оборвала бы его до "
-            "конца установки. Сначала переведите трафик на резервный сервер: exit-path use "
-            "standby; после замены верните автоматику: exit-path auto"
+            f"Зарубежный трафик сейчас идёт через {slot.who}: замена оборвала бы его до "
+            "конца установки. Сначала переведите трафик на другой сервер: exit-path use "
+            f"{usable[0].name}; после замены верните автоматику: exit-path auto"
         )
 
+    # Остальные серверы каскада: deploy, который идёт следом, применяет
+    # конфигурацию ко всем. Выясняется до первого вопроса и до любой записи.
+    silent = unreachable_servers(hosts_document, {slot.host})
+    for group, name, variables in silent:
+        if deferrable_host(group, variables):
+            continue
+        address = str(variables.get("ansible_host") or "")
+        if group == "exit":
+            fail(
+                f"Основной EXIT ({address}) не отвечает по SSH, а без него конфигурация каскада "
+                "не применяется. Сначала замените его: kalimera-deploy --resume --replace-exit "
+                "primary; затем повторите эту команду. Ничего не изменено."
+            )
+        fail(
+            f"Сервер {name} ({address}) не отвечает по SSH, а без него конфигурация каскада не "
+            "применяется. Верните его на связь и повторите команду. Ничего не изменено."
+        )
+    skipped = [name for _group, name, _variables in silent]
+    if skipped:
+        names = ", ".join(
+            f"{name} ({variables.get('ansible_host')})" for _group, name, variables in silent
+        )
+        applied = (cascade_state.applied_revision(state_root) or {}) if state_root is not None else {}
+        if ssh_transition_pending(hosts_document, all_vars):
+            fail(
+                f"Не отвечает по SSH: {names}. На серверах не завершён переход SSH прежней "
+                "операции: его этап проверяет вход на каждый сервер. Верните сервер на связь и "
+                "выполните kalimera-deploy --resume, затем повторите замену. Ничего не изменено."
+            )
+        if not applied.get("inventory") or applied["inventory"] != inventory_at_start:
+            fail(
+                f"Не отвечает по SSH: {names}. В inventory есть изменения, которые ещё не "
+                "применены целиком (что это было: kalimera-deploy --journal), либо контроллер ещё "
+                "не записал применённую конфигурацию. Замена без сервера возможна только поверх "
+                "inventory, применённого целиком. Ничего не изменено."
+            )
+
     lines = [
-        "Новый сервер занимает место основного EXIT и получает новые ключи туннеля и",
+        f"Новый сервер занимает место {slot.whom} и получает новые ключи туннеля и",
         "новый профиль маскировки. Клиентские конфиги не меняются.",
     ]
-    if has_standby:
+    if not others:
+        lines += [
+            "Резервного EXIT нет: зарубежный трафик не будет работать, пока новый",
+            "сервер не установится, обычно 10-20 минут.",
+        ]
+    elif carries:
+        lines += [
+            f"Трафик числится за {slot.by}, а проверка остальных EXIT не проходит:",
+            "зарубежной связи нет и сейчас. Она вернётся, когда новый сервер",
+            "установится, обычно через 10-20 минут.",
+        ]
+    elif not reserve and active in ("", "standby") and len(others) == 1:
         lines += [
             "Зарубежный трафик всё это время идёт через резервный EXIT; на новый",
             "основной он вернётся сам через 15 минут после установки.",
         ]
     else:
+        carrier = exit_slot(active).who if active else "другие EXIT"
         lines += [
-            "Резервного EXIT нет: зарубежный трафик не будет работать, пока новый",
-            "сервер не установится, обычно 10-20 минут.",
+            f"Зарубежный трафик всё это время идёт через {carrier}: замена его не",
+            "прерывает. Новый сервер войдёт в выбор пути после установки.",
+        ]
+    if skipped:
+        lines += [
+            f"Не отвечает по SSH и в замене не участвует: {', '.join(skipped)}. Он останется",
+            "на прежней ревизии; замените его следующей командой либо, когда он",
+            "вернётся, выполните kalimera-deploy --resume.",
         ]
     lines += [
         f"Прежний сервер ({old_address}) не изменяется и может быть уже недоступен.",
@@ -5819,34 +6165,48 @@ def replace_exit(production: Path, vault_password: Path) -> bool:
         "прежний адрес заблокирован. Учётные записи на нём будут те же, что на",
         "прежнем EXIT: вход kalimera по тому же SSH-ключу и с тем же паролем sudo.",
     ]
-    ui_panel("ЗАМЕНА ОСНОВНОГО EXIT", lines, "cyan")
-    if has_standby and not on_entry:
+    ui_panel(f"ЗАМЕНА {slot.whom.upper()}", lines, "cyan")
+    if others and not on_entry:
         print(
             "Установщик запущен не на ENTRY: через какой EXIT сейчас идёт трафик, отсюда "
-            "не видно. Если через основной, он прервётся до конца установки."
+            f"не видно. Если через {slot.who}, он прервётся до конца установки."
         )
-    if not prompt_bool("Заменить основной EXIT новым сервером", False):
-        print("Основной EXIT не заменён: inventory и серверы не изменены.")
+    if not prompt_bool(f"Заменить {slot.who} новым сервером", False):
+        print(f"{slot.who[:1].upper()}{slot.who[1:]} не заменён: inventory и серверы не изменены.")
+        raise SystemExit(0)
+    if skipped and not skip_allowed and not prompt_bool(
+        f"Продолжить без сервера, который не отвечает ({', '.join(skipped)})", False
+    ):
+        print(f"{slot.who[:1].upper()}{slot.who[1:]} не заменён: inventory и серверы не изменены.")
         raise SystemExit(0)
 
-    new_host = prompt("IP-адрес или DNS-имя нового основного EXIT")
+    ssh_private = Path.home() / ".ssh" / "awg-iac-production"
+    ssh_public = Path(str(ssh_private) + ".pub")
+    if not ssh_private.is_file() or not ssh_public.is_file():
+        fail("Не найден управляющий SSH-ключ awg-iac-production")
+
+    new_host = prompt(f"IP-адрес или DNS-имя нового {slot.whom}")
     if not new_host:
-        fail("Необходимо указать адрес нового основного EXIT")
-    require_public_endpoint(new_host, "Адрес нового основного EXIT")
-    new_ipv4 = resolve_single_public_ipv4(new_host, "Адрес нового основного EXIT")
+        fail(f"Необходимо указать адрес нового {slot.whom}")
+    require_public_endpoint(new_host, f"Адрес нового {slot.whom}")
+    new_ipv4 = resolve_single_public_ipv4(new_host, f"Адрес нового {slot.whom}")
+    exit_addresses = {
+        "primary": str(entry_vars.get("security_interserver_peer_ipv4", "")),
+        "standby": str(entry_vars.get("entry_standby_exit_public_ipv4", "")),
+        "third": str(entry_vars.get("entry_third_exit_public_ipv4", "")),
+    }
     taken_addresses = {
         str(exit_vars.get("security_interserver_peer_ipv4", "")),
         str(entry_vars.get("front_public_ipv4", "")),
-        str(entry_vars.get("entry_standby_exit_public_ipv4", "")),
-        str(entry_vars.get("entry_third_exit_public_ipv4", "")),
+        *(address for name, address in exit_addresses.items() if name != slot.name),
     }
     if new_ipv4 in taken_addresses:
-        fail("Этот адрес уже занят другим сервером каскада: основному EXIT нужен отдельный сервер")
+        fail("Этот адрес уже занят другим сервером каскада: новому EXIT нужен отдельный сервер")
     same_address = new_ipv4 == old_ipv4
     if same_address and not prompt_bool(
-        "Адрес совпадает с нынешним основным EXIT. Сервер переустановлен начисто", False
+        f"Адрес совпадает с нынешним {slot.by}. Сервер переустановлен начисто", False
     ):
-        print("Основной EXIT не заменён: inventory и серверы не изменены.")
+        print(f"{slot.who[:1].upper()}{slot.who[1:]} не заменён: inventory и серверы не изменены.")
         raise SystemExit(0)
     new_user = prompt("Пользователь SSH нового EXIT", "root")
     new_port = prompt_port("Текущий SSH-порт нового EXIT", 22)
@@ -5855,9 +6215,10 @@ def replace_exit(production: Path, vault_password: Path) -> bool:
     )
     if managed_port < 1024:
         fail("Управляемый SSH-порт нового EXIT должен находиться в диапазоне 1024–65535")
-    new_password = prompt_secret("Пароль SSH нового EXIT (ввод скрыт): ")
-    if not new_password:
-        fail("Начальный пароль SSH нового EXIT не может быть пустым")
+    show_control_key_hint(ssh_public)
+    new_password = prompt_secret(
+        "Пароль SSH нового EXIT (ввод скрыт; Enter - на сервере уже стоит управляющий ключ): "
+    )
 
     # Имя запасного транспорта должно указывать на новый адрес: его сверяет и
     # наблюдатель. Проверяется до любых изменений, чтобы запись можно было исправить.
@@ -5879,7 +6240,7 @@ def replace_exit(production: Path, vault_password: Path) -> bool:
         other_names = {
             values.get("transit_tls_server_name")
             for name, values in exit_hosts.items()
-            if name != PRIMARY_EXIT_HOST and isinstance(values, dict)
+            if name != slot.host and isinstance(values, dict)
         }
         if tls_name in other_names:
             fail("Каждому EXIT нужно своё имя запасного транспорта: адреса у серверов разные")
@@ -5890,12 +6251,8 @@ def replace_exit(production: Path, vault_password: Path) -> bool:
                 "Исправьте A-запись (без проксирования) и повторите команду."
             )
 
-    ssh_private = Path.home() / ".ssh" / "awg-iac-production"
-    ssh_public = Path(str(ssh_private) + ".pub")
-    if not ssh_private.is_file() or not ssh_public.is_file():
-        fail("Не найден управляющий SSH-ключ awg-iac-production")
     if on_entry:
-        confirm_standby_route(new_ipv4, new_port, "новый основной EXIT")
+        confirm_standby_route(new_ipv4, new_port, f"новый {slot.who}")
     else:
         print("Маршрут от ENTRY до нового сервера не проверен: установщик запущен не на ENTRY.")
     old_ports = {
@@ -5909,15 +6266,15 @@ def replace_exit(production: Path, vault_password: Path) -> bool:
         # адресу, и прежняя запись под именем остановила бы его так же.
         for known_host in sorted({new_ipv4, new_host}):
             forget_ssh_host(known_host, old_ports | {new_port, managed_port})
-    new_password = bootstrap_key(
-        new_host, new_user, new_port, new_password, ssh_public, "новый основной EXIT"
+    new_password = new_server_login(
+        new_host, new_user, new_port, new_password, ssh_public, ssh_private, f"новый {slot.who}"
     )
     automation_source_ipv4 = remote_observed_ssh_source_ipv4(
         new_host, new_user, new_port, ssh_private
     )
     if not automation_source_ipv4:
         fail("Новый EXIT не подтвердил исходный IPv4 управляющего SSH-сеанса")
-    require_exit_address_usable(new_host, new_user, new_port, ssh_private, "новый основной EXIT")
+    require_exit_address_usable(new_host, new_user, new_port, ssh_private, f"новый {slot.who}")
 
     # До этой строки inventory и Vault не менялись: отказ на любом шаге выше
     # оставляет каскад как был.
@@ -5925,71 +6282,107 @@ def replace_exit(production: Path, vault_password: Path) -> bool:
     transit_private = awg_private_key()
     exit_private = awg_private_key()
     transit_psk = awg_psk()
-    vault_updates: dict[str, object] = {
-        "vault_awg_entry_exit_private_key": transit_private,
-        "vault_awg_entry_exit_peer_public_key": awg_public_key(exit_private),
-        "vault_awg_entry_exit_entry_public_key": awg_public_key(transit_private),
-        "vault_awg_entry_exit_psk": transit_psk,
-        "vault_awg_exit_private_key": exit_private,
-        "vault_awg3_header_protection_key": awg_private_key(),
-        "vault_exit_peers": [
-            {
-                "name": "entry",
-                "public_key": awg_public_key(transit_private),
-                "allowed_ips": [entry_tunnel_address],
-                "preshared_key": transit_psk,
-            }
-        ],
+    entry_peer = {
+        "name": "entry",
+        "public_key": awg_public_key(transit_private),
+        "allowed_ips": [entry_tunnel_address],
+        "preshared_key": transit_psk,
     }
+    if reserve:
+        become_key = f"vault_exit_{slot.name}_become_password"
+        vault_updates: dict[str, object] = {
+            f"vault_awg_entry_{slot.name}_exit_private_key": transit_private,
+            f"vault_awg_entry_{slot.name}_exit_peer_public_key": awg_public_key(exit_private),
+            f"vault_awg_entry_{slot.name}_exit_entry_public_key": awg_public_key(transit_private),
+            f"vault_awg_entry_{slot.name}_exit_psk": transit_psk,
+            f"vault_awg_{slot.name}_exit_private_key": exit_private,
+            f"vault_awg_{slot.name}_header_protection_key": awg_private_key(),
+            f"vault_{slot.name}_exit_peers": [entry_peer],
+        }
+    else:
+        become_key = "vault_exit_become_password"
+        vault_updates = {
+            "vault_awg_entry_exit_private_key": transit_private,
+            "vault_awg_entry_exit_peer_public_key": awg_public_key(exit_private),
+            "vault_awg_entry_exit_entry_public_key": awg_public_key(transit_private),
+            "vault_awg_entry_exit_psk": transit_psk,
+            "vault_awg_exit_private_key": exit_private,
+            "vault_awg3_header_protection_key": awg_private_key(),
+            "vault_exit_peers": [entry_peer],
+        }
     # Ключи обмена долями хранилища у нового сервера свои: их создаёт следующий
     # шаг deploy для хоста, у которого их нет.
     for key in ("vault_runtime_exchange_private_keys", "vault_runtime_exchange_public_keys"):
-        if isinstance(vault.get(key), dict) and PRIMARY_EXIT_HOST in vault[key]:
+        if isinstance(vault.get(key), dict) and slot.host in vault[key]:
             vault_updates[key] = {
-                host: value for host, value in vault[key].items() if host != PRIMARY_EXIT_HOST
+                host: value for host, value in vault[key].items() if host != slot.host
             }
     if tls_enabled:
         material = dict(vault.get(TRANSIT_TLS_VAULT_KEY) or {})
         private_key, certificate = transit_tls_certificate(tls_name)
-        material[PRIMARY_EXIT_HOST] = {
+        material[slot.host] = {
             "uuid": str(uuid.uuid4()),
             "certificate": certificate,
             "private_key": private_key,
         }
         vault_updates[TRANSIT_TLS_VAULT_KEY] = material
-    if new_user != "root":
-        vault_updates["vault_exit_become_password"] = new_password
+    # Пароль sudo нужен только пользователю не root, у которого sudo его спрашивает.
+    keep_become = new_user != "root" and bool(new_password)
+    if keep_become:
+        vault_updates[become_key] = new_password
     update_production_vault(
         production,
         vault_password,
         vault_updates,
-        remove=() if new_user != "root" else ("vault_exit_become_password",),
+        remove=() if keep_become else (become_key,),
     )
 
     # Профиль новый, но S4 прежний: S4 добавляется к каждому пакету данных и входит
-    # в расчёт MTU, а MTU каскада один на оба пути и записан в клиентских конфигах.
+    # в расчёт MTU, а MTU каскада один на все пути и записан в клиентских конфигах.
     profile = standby_transit_profile(entry_vars.get("entry_awg1_obfuscation"))
-    endpoint_port = str(entry_vars.get("entry_exit_endpoint") or "").rpartition(":")[2]
+    endpoint_key = prefix + "endpoint" if reserve else "entry_exit_endpoint"
+    endpoint_port = str(entry_vars.get(endpoint_key) or "").rpartition(":")[2]
     if not endpoint_port.isdigit():
         endpoint_port = str(int(exit_vars.get("exit_awg_listen_port", 443)))
-    entry_vars.update(
-        {
-            "security_interserver_peer_ipv4": new_ipv4,
-            "entry_exit_endpoint": f"{new_ipv4}:{endpoint_port}",
-            "awg3_peer_endpoint_host": new_ipv4,
-            "entry_awg1_obfuscation": profile,
-            "awg3_transit_obfuscation": profile,
-        }
-    )
-    yaml_write(entry_path, entry_vars)
-    exit_vars.update(
-        {
-            "exit_awg_obfuscation": profile,
-            "awg3_transit_obfuscation": profile,
-            "runtime_secrets_advertise_ipv4": new_ipv4,
-        }
-    )
-    yaml_write(exit_path, exit_vars)
+    if reserve:
+        entry_vars.update(
+            {
+                prefix + "public_ipv4": new_ipv4,
+                prefix + "endpoint": f"{new_ipv4}:{endpoint_port}",
+                prefix + "obfuscation": profile,
+            }
+        )
+        yaml_write(entry_path, entry_vars)
+        # У резервного и третьего EXIT профиль и адрес записаны у самого сервера:
+        # общие значения группы относятся к основному.
+        current.update(
+            {
+                "exit_awg_obfuscation": profile,
+                "awg3_transit_obfuscation": profile,
+                "runtime_secrets_advertise_ipv4": new_ipv4,
+            }
+        )
+    else:
+        entry_vars.update(
+            {
+                "security_interserver_peer_ipv4": new_ipv4,
+                "entry_exit_endpoint": f"{new_ipv4}:{endpoint_port}",
+                "awg3_peer_endpoint_host": new_ipv4,
+                "entry_awg1_obfuscation": profile,
+                "awg3_transit_obfuscation": profile,
+            }
+        )
+        yaml_write(entry_path, entry_vars)
+        exit_vars.update(
+            {
+                "exit_awg_obfuscation": profile,
+                "awg3_transit_obfuscation": profile,
+                "runtime_secrets_advertise_ipv4": new_ipv4,
+            }
+        )
+        yaml_write(exit_path, exit_vars)
+        if "runtime_secrets_advertise_ipv4" in current:
+            current["runtime_secrets_advertise_ipv4"] = new_ipv4
 
     current.update(
         {
@@ -6007,10 +6400,8 @@ def replace_exit(production: Path, vault_password: Path) -> bool:
     )
     for stale in ("ansible_become_method", "ansible_become_password", "security_previous_ssh_port"):
         current.pop(stale, None)
-    if new_user != "root":
-        current["ansible_become_password"] = "{{ vault_exit_become_password }}"
-    if "runtime_secrets_advertise_ipv4" in current:
-        current["runtime_secrets_advertise_ipv4"] = new_ipv4
+    if keep_become:
+        current["ansible_become_password"] = "{{ " + become_key + " }}"
     if tls_enabled:
         current["transit_tls_server_name"] = tls_name
     yaml_write(hosts_path, hosts_document)
@@ -6022,8 +6413,13 @@ def replace_exit(production: Path, vault_password: Path) -> bool:
 
     if not same_address:
         forget_ssh_host(old_address, old_ports)
+    if state_root is not None:
+        remember_exit_replacement(
+            state_root, production, schema=1, slot=slot.name, host=slot.host, skip=skipped,
+            started=cascade_state.stamp(),
+        )
     print(
-        f"Production inventory обновлён: основной EXIT заменён ({old_address} → {new_ipv4}); "
+        f"Production inventory обновлён: {slot.who} заменён ({old_address} → {new_ipv4}); "
         "новый сервер будет установлен текущим deploy."
     )
     return True
@@ -10384,8 +10780,19 @@ DEFERRAL_BLOCKING_FLAGS = (
 )
 
 
+# Замена EXIT выполняется и без сервера, который не отвечает по SSH: она создаёт
+# ключи только туннеля между ENTRY и новым сервером, общих с пропущенным сервером
+# ключей не меняет, а сам заменяемый сервер пропустить нельзя - он новый и обязан
+# отвечать. Иначе два погибших сервера не давали бы заменить ни один из них.
+# Через туннель (--via-tunnel) замена по-прежнему не выполняется.
+DEFERRAL_ALLOWED_FLAGS = frozenset({"--replace-exit"})
+
+
 def refuse_blocking_flags(args: argparse.Namespace, restoring: bool, subject: str) -> None:
-    blocking = [flag for flag, attribute in DEFERRAL_BLOCKING_FLAGS if getattr(args, attribute, False)]
+    blocking = [
+        flag for flag, attribute in DEFERRAL_BLOCKING_FLAGS
+        if getattr(args, attribute, False) and flag not in DEFERRAL_ALLOWED_FLAGS
+    ]
     if restoring:
         blocking.append("--restore-entry")
     if blocking:
@@ -10416,7 +10823,26 @@ def require_deferral_allowed(
     """
     names = ", ".join(DEFERRED_HOSTS)
     refuse_blocking_flags(args, restoring, f"Не отвечает по SSH: {names}. Без этого сервера операция")
-    if ssh_transition_pending(hosts_document, all_vars):
+    # Замена EXIT, начатая этим запуском или оставшаяся от прерванного: её новый
+    # сервер проходит переход SSH, а её изменения в inventory ещё не применены.
+    # И то и другое - сама замена, а не чужая незавершённая операция.
+    replacement = exit_replacement(state_root)
+    if replacement and replacement.get("host") in DEFERRED_HOSTS:
+        fail(
+            f"Не отвечает по SSH: {names}. Это новый сервер, которым заменяют EXIT: без него "
+            "замену не закончить. Проверьте сервер и повторите kalimera-deploy --resume либо "
+            "замените его другим: kalimera-deploy --resume --replace-exit."
+        )
+    children = hosts_document.get("all", {}).get("children", {})
+    foreign_transition = [
+        name
+        for group in ("entry", "exit", "front")
+        for name, variables in (children.get(group, {}).get("hosts", {}) or {}).items()
+        if isinstance(variables, dict)
+        and variables.get("security_allow_ssh_port_change", False)
+        and name != (replacement or {}).get("host")
+    ]
+    if ssh_transition_pending(hosts_document, all_vars) and (not replacement or foreign_transition):
         fail(
             f"Не отвечает по SSH: {names}. На серверах не завершён переход SSH (новый сервер или "
             "прерванная установка): его этап проверяет вход на каждый сервер, пропустить "
@@ -10429,7 +10855,10 @@ def require_deferral_allowed(
             "ко всем серверам: это делает первый полный kalimera-deploy --resume с этим выпуском. "
             "До него пропускать сервер нельзя: неизвестно, что на нём стоит."
         )
-    if applied["inventory"] != inventory_at_start:
+    # Прерванная замена: inventory до этого запуска - тот, каким его оставил запуск
+    # с заменой, то есть в нём нет ничего, кроме неё.
+    continued = bool(replacement) and replacement.get("inventory") == inventory_at_start
+    if applied["inventory"] != inventory_at_start and not continued:
         fail(
             f"Не отвечает по SSH: {names}. В inventory есть изменения, которые ещё не применены "
             "целиком (прерванная или остановленная операция; что это было: kalimera-deploy "
@@ -10592,6 +11021,11 @@ def complete_ssh_transition(
     transitioning_names = {name for _group, name, _variables in transitioning}
     admin_user = str(all_vars.get("security_admin_user", "kalimera"))
     for group, name in managed_hosts:
+        # Сервер, пропущенный в этом запуске (замена EXIT без сервера, который не
+        # отвечает), в переходе не участвовал: вход на нём прежний, и запись о
+        # нём в inventory не меняется.
+        if name in DEFERRED_HOSTS:
+            continue
         variables = children[group]["hosts"][name]
         local_connection = variables.get("ansible_connection") == "local"
         if (admin_transition_pending or name in transitioning_names) and not local_connection:
@@ -12860,11 +13294,17 @@ def run_installer() -> None:
     )
     parser.add_argument(
         "--replace-exit",
-        action="store_true",
+        nargs="?",
+        const=REPLACE_EXIT_ASK,
+        default="",
+        choices=(REPLACE_EXIT_ASK, *(slot.name for slot in EXIT_SLOTS)),
+        metavar="primary|standby|third",
         help=(
-            "при --resume заменить основной EXIT новым сервером, например когда адрес "
-            "прежнего заблокирован: новые ключи туннеля, клиентские конфиги не меняются; "
-            "при подключённом резервном EXIT трафик всё это время идёт через него"
+            "при --resume заменить EXIT новым сервером, например когда прежний погиб или его "
+            "адрес заблокирован: основной (primary), резервный (standby) или третий (third); "
+            "без имени установщик спросит, какой. Новые ключи туннеля, клиентские конфиги не "
+            "меняются, трафик всё это время идёт через другой EXIT. Если по SSH не отвечает "
+            "ещё и резервный EXIT или FRONT, замена идёт без него"
         ),
     )
     parser.add_argument(
@@ -13431,9 +13871,9 @@ def run_installer() -> None:
         if value
     ]
     switch_flags = feature_flags + asking_flags
-    # Замена основного EXIT выполняется отдельным запуском: она ставит новый сервер
-    # на место прежнего и заново создаёт ключи и профиль его туннеля, а функции
-    # каскада читают и меняют эти же значения.
+    # Замена EXIT выполняется отдельным запуском: она ставит новый сервер на место
+    # прежнего и заново создаёт ключи и профиль его туннеля, а функции каскада
+    # читают и меняют эти же значения.
     alone_flags = [
         name
         for name, value in (
@@ -13603,6 +14043,10 @@ def run_installer() -> None:
         migrate_production_inventory(production)
         repair_standby_exit_inventory(production)
         drop_stale_xray_override(repo, production)
+        settle_exit_replacement(state_root, load_yaml(hosts_path), load_yaml(all_vars_path), inventory_at_start)
+        # Запуск мог остановиться посреди замены EXIT: при выходе запоминается,
+        # каким он оставил inventory (refresh_exit_replacement).
+        atexit.register(refresh_exit_replacement, state_root, production)
         if args.update_components or args.update_amneziawg:
             require_amneziawg_ppa(repo)
         xray_release: dict[str, object] | None = None
@@ -13673,7 +14117,14 @@ def run_installer() -> None:
         if args.enable_third_exit:
             enable_third_exit(production, vault_password)
         if args.replace_exit:
-            replace_exit(production, vault_password)
+            replace_exit(
+                production, vault_password, choose_exit_to_replace(production, args.replace_exit),
+                state_root, inventory_at_start, args.skip_unreachable,
+            )
+            # Владелец согласился заменить EXIT без сервера, который не отвечает по
+            # SSH: остаток запуска идёт так же, как с ключом --skip-unreachable.
+            if (exit_replacement(state_root) or {}).get("skip"):
+                args.skip_unreachable = True
         if args.enable_fallback_transport:
             enable_fallback_transport(production, vault_password)
         if args.disable_fallback_transport:
@@ -14053,6 +14504,8 @@ def run_installer() -> None:
         seal_local_controller_state(production)
         cleanup_deployment(repo, hosts_path, vault_password)
         atexit.unregister(cleanup_callback)
+        # Замена EXIT применена целиком: её отметка больше не нужна.
+        forget_exit_replacement(state_root)
         DEPLOY_FINAL.begin()
         # Копия состояния контроллера обновляется после каждого применения. Её
         # неудача не отменяет успешный deploy: о ней сообщит cascade-check.
