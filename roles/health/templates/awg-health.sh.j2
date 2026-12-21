@@ -1940,6 +1940,15 @@ check_minor 'аплинк packet-up через запасной CDN доходи
 {% endif %}
 {% endif %}
 {% endif %}
+{% if front_bucket_enabled | default(false) | bool %}
+# Аварийный канал через бакет. Проверка к хранилищу не обращается: она сверяет
+# состояние канала на диске со службой systemd. В холодном резерве служба Xray
+# канала обязана стоять - запущенная, она опрашивала бы хранилище и выдавала
+# сервер; у включённого канала она обязана работать.
+check 'канал через бакет: служба Xray соответствует состоянию канала' \
+    {{ front_bucket_command_path | default('/usr/local/sbin/kalimera-bucket') | quote }} \
+    --settings {{ front_vless_client_settings_path | default('/usr/local/etc/xray/client-settings.json') | quote }} status
+{% endif %}
 {% if front_entry_reality_stopped | default(false) | bool %}
 check_passed 'REALITY-инбаунд ENTRY намеренно остановлен вместе с прокси'
 {% else %}

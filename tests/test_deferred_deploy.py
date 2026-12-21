@@ -414,6 +414,8 @@ class PlaybookTests(unittest.TestCase):
         "front_cdn_domain", "front_access_modes", "front_cdn_state", "front_site_enabled",
         # Запасной CDN: домены пишет установщик в group_vars FRONT.
         "front_spare_cdn_domains",
+        # Канал через бакет: включён ли он, пишет установщик там же.
+        "front_bucket_enabled",
         # Выключатель запасного пути управления EXIT: ENTRY читает его у самого EXIT.
         "security_tunnel_management_enabled",
     }

@@ -84,6 +84,7 @@ CONFIG = {
     "telegram": {{ 'True' if (awg_telegram_monitor_enabled | default(false) | bool) else 'False' }},
     "front_site": {{ 'True' if (terminal_summary_front_site | default(false) | bool) else 'False' }},
     "spare_cdn": {{ 'True' if (terminal_summary_spare_cdn | default(false) | bool) else 'False' }},
+    "bucket_channel": {{ 'True' if (terminal_summary_bucket_channel | default(false) | bool) else 'False' }},
     "exit_warp": {{ 'True' if (exit_warp_enabled | default(false) | bool) else 'False' }},
     # Zero Trust - учётная запись WireGuard выхода через WARP: без него не действует.
     "warp_zero_trust": {{ 'True' if ((exit_warp_zero_trust_enabled | default(false) | bool) and (exit_warp_enabled | default(false) | bool)) else 'False' }},
@@ -1333,6 +1334,7 @@ COMPONENTS: tuple[tuple[str, str, str, str, str, tuple[str, ...], bool], ...] = 
     ("front", "Резервный вход VLESS через FRONT", "m", "front_present", "", ("entry",), False),
     ("front-site", "Сайт в корне FRONT", "m", "front_site", "front", ("entry", "front"), True),
     ("spare-cdn", "Запасной CDN", "m", "spare_cdn", "front", ("entry", "front"), True),
+    ("bucket-channel", "Канал через бакет", "m", "bucket_channel", "front", ("entry", "front"), True),
     ("mobile", "Профиль mobile/AWG3+", "m", "mobile_available", "", ("entry",), False),
 )
 STATE_WORDS = {"m": ("включён", "выключен"), "f": ("включена", "выключена"), "p": ("включены", "выключены")}
@@ -1742,6 +1744,7 @@ def command_catalogue() -> list[tuple[str, list[tuple[str, str]]]]:
             ("--rotate-front-disguise", "сменить маскировку XHTTP; профили выпустить заново", has_front),
             ("--enable-front-site | --disable-…", "сайт в корне домена FRONT вместо ответа 404", has_front),
             ("--enable-spare-cdn | --disable-…", "запасной CDN: ещё один ресурс CDN с тем же источником", has_front),
+            ("--enable-bucket-channel | --disable-…", "аварийный канал VLESS через бакет S3, холодный резерв", has_front),
             ("reality-dest-switch status", "просмотр или смена адреса-образца REALITY", has_front),
         ]),
         ("БЕЗОПАСНОСТЬ И УВЕДОМЛЕНИЯ", [
@@ -1788,7 +1791,7 @@ MENU_KEYS = (
     "front_direct_enabled", "front_cdn_enabled", "standby_exit", "cascade_standby_exit", "cascade_third_exit",
     "cold_standby",
     "proxy_configured", "proxy_selected", "legacy_available", "mobile_available", "fallback_transport",
-    "telegram", "front_site", "spare_cdn", "exit_warp", "warp_zero_trust", "reverse_probe", "soax_auto", "proxy_refusal_fallback",
+    "telegram", "front_site", "spare_cdn", "bucket_channel", "exit_warp", "warp_zero_trust", "reverse_probe", "soax_auto", "proxy_refusal_fallback",
     "loss_switch", "fastest_path", "size_masking", "dns_signature", "dns_via_exit", "exit_position",
 )
 

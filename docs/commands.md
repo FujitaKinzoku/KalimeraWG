@@ -50,6 +50,7 @@ proxy-address add 203.0.113.0/24   # адрес или сеть через ро�
 | Замена EXIT: основного, резервного или третьего | `kalimera-deploy --resume --replace-exit [primary\|standby\|third]` (спросит пароль sudo; без имени спросит, какой) |
 | Замена FRONT | `kalimera-deploy --resume --replace-front` (спросит пароль sudo), затем `--commit-front-replacement` |
 | Запасной CDN | `kalimera-deploy --resume --enable-spare-cdn` (спросит домен и входит ли он в AUTO; «нет» - холодный резерв), `--disable-spare-cdn`; профиль `-SPARE` в подписке, см. [front-relay.md](front-relay.md) |
+| Аварийный канал через бакет S3 | `kalimera-deploy --resume --enable-bucket-channel` (спросит хранилище, бакет и ключ; канал остаётся в холодном резерве), `--disable-bucket-channel`; на FRONT: `vless-user bucket` (состояние), `bucket on [--hours ЧАСЫ]`, `bucket off`, `bucket check`; профиль `-BUCKET` в подписке, см. [bucket-channel.md](bucket-channel.md) |
 | Восстановление погибшего FRONT на новом сервере | `kalimera-deploy --resume --restore-front` (спросит пароль sudo): прежний домен, пользователи, ссылки подписки и сертификат из копии на ENTRY; обновить копию сейчас: `controller-backup` |
 | DNS | `dns-status`, `dot-switch`, `doh-switch` |
 | Безопасность | `fail2ban-client status sshd`, `f2b-reset`, `ssh-key-audit status`, `telegram-test` |

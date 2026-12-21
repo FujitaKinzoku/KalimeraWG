@@ -17,6 +17,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.parse
 import uuid
 import zlib
 from pathlib import Path
@@ -319,11 +320,26 @@ SUBSCRIPTION_LISTEN_PORT = {{ front_tunnel_subscription_listen_port | default(84
 PROFILE_SETS_FILE = Path({{ front_vless_profile_sets_path | default('/usr/local/etc/xray/vless-profile-sets.json') | to_json }})
 # Виды профилей этого FRONT по порядку в подписке. «spare» есть только у FRONT с
 # запасным CDN (kalimera-deploy --resume --enable-spare-cdn).
-PROFILE_KINDS = ("auto", "main"{{ ', "spare"' if ((front_spare_cdn_domains | default([]) | length > 0) and ('cdn' in front_access_modes)) else '' }}, "reserve")
+PROFILE_KINDS = ("auto", "main"{{ ', "spare"' if ((front_spare_cdn_domains | default([]) | length > 0) and ('cdn' in front_access_modes)) else '' }}, "reserve"{{ ', "bucket"' if (front_bucket_enabled | default(false) | bool) else '' }})
 # Запасной CDN входит в профиль AUTO (переключение само) либо остаётся в холодном
 # резерве: только отдельный профиль -SPARE, который выбирают в приложении сами.
 SPARE_CDN_AUTO = {{ 'True' if (front_spare_cdn_auto | default(true) | bool) else 'False' }}
 SPARE_CDN_MAX = 2
+# Аварийный канал через бакет S3 (kalimera-deploy --resume --enable-bucket-channel):
+# отдельная служба Xray с входом XDRIVE и профиль -BUCKET («bucket» в PROFILE_KINDS).
+# Службой управляет kalimera-bucket: в холодном резерве она остановлена, и FRONT
+# к хранилищу не обращается. Эта программа собирает для неё конфигурацию с теми
+# же пользователями, что у основного Xray, и выдаёт профиль.
+BUCKET_CONFIG = Path({{ front_bucket_config_path | default('/usr/local/etc/xray/bucket.json') | to_json }})
+BUCKET_SERVICE = {{ front_bucket_service_name | default('kalimera-bucket.service') | to_json }}
+BUCKET_CTL = {{ front_bucket_command_path | default('/usr/local/sbin/kalimera-bucket') | to_json }}
+BUCKET_INBOUND_TAG = "bucket-in"
+# Размер сегмента и число одновременных передач подобраны на стенде с настоящим
+# Xray и каналом телефона 30/8 Мбит/с: 1 МиБ и 4 дают скорость у предела канала,
+# вдвое меньше запросов к хранилищу, чем значения Xray по умолчанию (512 КиБ и 8),
+# и память клиента 48 МБ - в пределах, которые iOS оставляет VPN-расширению.
+BUCKET_SEGMENT_BYTES = 1048576
+BUCKET_CONCURRENCY = 4
 
 
 # Что подписка просит у приложения заголовками ответа (nginx-front.conf.j2):
@@ -461,16 +477,93 @@ def render_active_config(users: list[dict]) -> bytes:
     return (json.dumps(config, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
 
 
+def bucket_channel(settings: dict) -> dict | None:
+    """Параметры канала через бакет из настроек FRONT; None - канал не подключён."""
+    raw = settings.get("bucket")
+    if "bucket" not in PROFILE_KINDS or not isinstance(raw, dict) or raw.get("enabled") is not True:
+        return None
+    for name in ("endpoint", "region", "bucket", "folder", "key_id", "secret"):
+        if not isinstance(raw.get(name), str) or not raw[name]:
+            return None
+    return raw
+
+
+def bucket_number(channel: dict, name: str, default: int) -> int:
+    value = channel.get(name)
+    return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else default
+
+
+def xdrive_settings(channel: dict) -> dict:
+    """Параметры транспорта XDRIVE: одинаковы у службы на FRONT и в профиле устройства."""
+    return {
+        "service": "s3",
+        "remoteFolder": channel["folder"].strip("/"),
+        "secrets": [channel["key_id"], channel["secret"]],
+        "s3": {
+            "endpoint": channel["endpoint"],
+            "region": channel["region"],
+            "bucket": channel["bucket"],
+            "pathStyle": channel.get("path_style", True) is not False,
+        },
+        "segmentBytes": bucket_number(channel, "segment_bytes", BUCKET_SEGMENT_BYTES),
+        "concurrency": bucket_number(channel, "concurrency", BUCKET_CONCURRENCY),
+    }
+
+
+def render_bucket_config(users: list[dict], channel: dict) -> bytes:
+    """Конфигурация службы канала: вход XDRIVE вместо XHTTP, остальное как у основного Xray.
+
+    Выходы и маршруты берутся из той же базовой конфигурации: трафик уходит на
+    ENTRY тем же путём, подписка отдаётся так же. Вход порт не открывает -
+    Xray сам опрашивает бакет; адрес и порт во входе нужны только разбору
+    конфигурации. Счётчики трафика отдаются на local-адресе: по ним
+    kalimera-bucket видит, что каналом давно не пользуются.
+    """
+    config = copy.deepcopy(load_json(BASE_CONFIG))
+    inbounds = config.get("inbounds")
+    if not isinstance(inbounds, list) or len(inbounds) != 1 or not isinstance(inbounds[0].get("settings"), dict):
+        fail("Базовая конфигурация Xray содержит неожиданные inbound")
+    decryption = inbounds[0]["settings"].get("decryption")
+    if not isinstance(decryption, str) or decryption in ("", "none"):
+        fail("Каналу через бакет нужен VLESS Encryption (front_vless_encryption_enabled): без него "
+             "хранилище видело бы трафик.")
+    config["inbounds"] = [{
+        "tag": BUCKET_INBOUND_TAG,
+        "listen": "127.0.0.1",
+        "port": bucket_number(channel, "listen_port", 8447),
+        "protocol": "vless",
+        "settings": {"clients": [{"id": record["id"]} for record in users], "decryption": decryption},
+        "streamSettings": {"network": "xdrive", "xdriveSettings": xdrive_settings(channel)},
+    }]
+    config["stats"] = {}
+    config["policy"] = {"system": {"statsInboundUplink": True, "statsInboundDownlink": True}}
+    config["metrics"] = {"tag": "kalimera-bucket-metrics",
+                         "listen": f"127.0.0.1:{bucket_number(channel, 'metrics_port', 8446)}"}
+    return (json.dumps(config, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+
+
 def sync_config(users: list[dict]) -> bool:
-    rendered = render_active_config(users)
-    current = ACTIVE_CONFIG.read_bytes() if ACTIVE_CONFIG.is_file() else b""
+    return install_config(ACTIVE_CONFIG, render_active_config(users))
+
+
+def sync_bucket_config(users: list[dict], settings: dict) -> bool:
+    """Конфигурация службы канала через бакет с нынешними пользователями."""
+    channel = bucket_channel(settings)
+    if channel is None:
+        return False
+    return install_config(BUCKET_CONFIG, render_bucket_config(users, channel))
+
+
+def install_config(target: Path, rendered: bytes) -> bool:
+    """Заменить конфигурацию Xray, если она изменилась и Xray её принимает."""
+    current = target.read_bytes() if target.is_file() else b""
     if current == rendered:
         return False
     account = pwd.getpwnam(XRAY_USER)
     descriptor, temporary_name = tempfile.mkstemp(
-        prefix=f".{ACTIVE_CONFIG.stem}.candidate.",
+        prefix=f".{target.stem}.candidate.",
         suffix=".json",
-        dir=ACTIVE_CONFIG.parent,
+        dir=target.parent,
     )
     temporary = Path(temporary_name)
     try:
@@ -488,7 +581,7 @@ def sync_config(users: list[dict]) -> bool:
         )
         if validation.returncode != 0:
             fail("Кандидат конфигурации отклонён Xray")
-        os.replace(temporary, ACTIVE_CONFIG)
+        os.replace(temporary, target)
     finally:
         temporary.unlink(missing_ok=True)
     return True
@@ -516,6 +609,11 @@ def persist_protected_state() -> None:
 
 def restart_xray() -> None:
     subprocess.run([SYSTEMCTL, "restart", SERVICE], check=True)
+
+
+def restart_bucket() -> None:
+    """Служба канала перечитывает пользователей, только если запущена: холодный резерв остаётся холодным."""
+    subprocess.run([SYSTEMCTL, "try-restart", BUCKET_SERVICE], check=False)
 
 
 def uplink_sends_get_body(xhttp: dict) -> bool:
@@ -1697,6 +1795,76 @@ def spare_config(record: dict, settings: dict, position: int) -> dict:
     return profile
 
 
+def bucket_profile_name() -> str:
+    return f"{PROFILE_PREFIX}-BUCKET"
+
+
+def bucket_storage(channel: dict) -> tuple:
+    """Имя и порт сервера хранилища, к которому обращается устройство."""
+    try:
+        parts = urllib.parse.urlsplit(channel["endpoint"])
+        host, port = parts.hostname or "", parts.port
+    except ValueError:
+        host, port = "", None
+    if not host:
+        fail("Параметры канала через бакет устарели: выполните на ENTRY kalimera-deploy --resume")
+    if channel.get("path_style", True) is False:
+        host = f"{channel['bucket']}.{host}"
+    return host, port or (80 if parts.scheme == "http" else 443)
+
+
+def bucket_config(record: dict, settings: dict) -> dict:
+    """Профиль аварийного канала: весь трафик идёт через бакет S3 (Xray XDRIVE).
+
+    Устройство и FRONT не соединяются друг с другом: оба пишут объекты в бакет и
+    читают их. Канал медленнее CDN и работает, только пока включён на FRONT
+    (vless-user bucket on) - в холодном резерве профиль лежит на устройстве и не
+    подключается. В профиль -AUTO канал не входит: наблюдатель AUTO держал бы
+    сессию через бакет открытой на каждом телефоне, а FRONT ради неё постоянно
+    опрашивал бы хранилище.
+
+    * mux: в Xray 26.10-26.11 транспорт XDRIVE принимает только выход с mux; все
+      соединения приложения идут одной сессией через бакет.
+    * address - сервер хранилища: само соединение VLESS по этому адресу не
+      открывается, но приложение по нему пускает соединения Xray мимо туннеля.
+    * sockopt.domainStrategy: без него Xray разрешает имя хранилища системным
+      DNS, а системный DNS телефона идёт в туннель, то есть в этот же ещё не
+      поднятый канал (проверено на стенде). С ним имя разрешает DNS самого
+      Xray, напрямую по TCP - как имена CDN в остальных профилях.
+    """
+    channel = bucket_channel(settings)
+    if channel is None:
+        fail("Канал через бакет на этом FRONT не подключён")
+    encryption = settings.get("encryption", "none")
+    if not isinstance(encryption, str) or encryption in ("", "none"):
+        fail("Каналу через бакет нужен VLESS Encryption: без него хранилище видело бы трафик")
+    host, port = bucket_storage(channel)
+    proxy = {
+        "tag": "proxy",
+        "protocol": "vless",
+        "settings": {"address": host, "port": port, "id": record["id"], "encryption": encryption, "flow": ""},
+        "streamSettings": {
+            "network": "xdrive",
+            "xdriveSettings": xdrive_settings(channel),
+            "sockopt": {"domainStrategy": "UseIPv4"},
+        },
+        "mux": {"enabled": True, "concurrency": 8},
+    }
+    profile = base_profile(settings)
+    profile["dns"]["servers"] = cascade_dns_servers(profile["dns"].get("servers", []), [proxy])
+    profile["outbounds"] = [
+        proxy,
+        {"protocol": "freedom", "tag": "direct"},
+        {"protocol": "blackhole", "tag": "block"},
+    ]
+    profile["remarks"] = profile_name(bucket_profile_name())
+    profile["routing"] = {
+        "domainStrategy": "AsIs",
+        "rules": [{"network": "tcp,udp", "outboundTag": "proxy", "type": "field"}],
+    }
+    return profile
+
+
 def auto_config(record: dict, settings: dict, reserves: list) -> dict:
     # Порядок: основной CDN, запасные CDN этого каскада, резервные каскады. Путь
     # включается, только когда исключены все, что стоят перед ним (backup_costs).
@@ -1799,8 +1967,12 @@ def available_profiles(kinds: list | None, reserves: list | None) -> list:
         possible.add("spare")
         if SPARE_CDN_AUTO:
             possible.add("auto")
+    if "bucket" in PROFILE_KINDS:
+        possible.add("bucket")
     picked = [kind for kind in PROFILE_KINDS if kind in wanted and kind in possible]
-    return picked or ["main"]
+    # Профиль канала через бакет один устройство без подключения не оставит, но и
+    # не подключит, пока канал в холодном резерве: рядом с ним всегда есть MAIN.
+    return picked if picked and picked != ["bucket"] else ["main", *picked]
 
 
 def subscription_profiles(record: dict, settings: dict, document: dict | None, edits: dict,
@@ -1826,6 +1998,8 @@ def subscription_profiles(record: dict, settings: dict, document: dict | None, e
     for position, reserve in enumerate((reserves or []) if "reserve" in picked else [], 1):
         profiles.append(finished_profile(reserve_config(record, settings, copy.deepcopy(reserve), position),
                                          plan, settings))
+    if "bucket" in picked and bucket_channel(settings) is not None:
+        profiles.append(finished_profile(bucket_config(record, settings), plan, settings))
     return profiles
 
 
@@ -1851,6 +2025,10 @@ def subscription_set(record: dict, settings: dict, reserves: list | None, kinds:
     for position, reserve in enumerate((reserves or []) if "reserve" in picked else [], 1):
         address = str(reserve.get("settings", {}).get("address") or "")
         items.append((reserve_profile_name(position), "только резервный каскад" + (f" · {address}" if address else "")))
+    channel = bucket_channel(settings) if "bucket" in picked else None
+    if channel is not None:
+        items.append((bucket_profile_name(), "аварийный канал через бакет · " + bucket_storage(channel)[0]
+                      + ": подключается, когда канал включён (vless-user bucket on)"))
     return items
 
 
@@ -3321,7 +3499,10 @@ def commit_users(state: dict, settings: dict) -> list:
     save_state(state)
     users = validate_state(state, settings)
     sync_config(users)
+    bucket_changed = sync_bucket_config(users, settings)
     restart_xray()
+    if bucket_changed:
+        restart_bucket()
     persist_protected_state()
     return users
 
@@ -3855,6 +4036,38 @@ def command_profiles(users: list, settings: dict, target: str | None, value: str
     return 0
 
 
+def command_bucket(settings: dict, action: str, hours: int | None) -> int:
+    """vless-user bucket: состояние аварийного канала через бакет, включение и выключение.
+
+    Всё делает kalimera-bucket на этом FRONT; здесь - только показ его ответа.
+    """
+    if bucket_channel(settings) is None:
+        fail("Канал через бакет на этом FRONT не подключён. Подключить: на ENTRY kalimera-deploy --resume "
+             "--enable-bucket-channel.", 2)
+    if hours is not None and action != "on":
+        fail("vless-user bucket: ключ --hours относится только к on", 2)
+    if hours is not None and not 1 <= hours <= 720:
+        fail("vless-user bucket on --hours ЧАСЫ: от 1 до 720", 2)
+    if not (os.path.isfile(BUCKET_CTL) and os.access(BUCKET_CTL, os.X_OK)):
+        fail("Управление каналом через бакет на этом FRONT ещё не установлено: выполните на ENTRY "
+             "kalimera-deploy --resume.", 2)
+    command = [BUCKET_CTL, "--settings", str(SETTINGS_FILE), "--json", action]
+    if hours is not None:
+        command += ["--hours", str(hours)]
+    result = subprocess.run(command, capture_output=True, text=True, check=False)
+    try:
+        answer = json.loads(result.stdout)
+        lines = [(str(status), str(text)) for status, text in answer["lines"]]
+    except (ValueError, KeyError, TypeError):
+        fail("Управление каналом через бакет не ответило: " + (result.stderr.strip()[-300:] or "нет вывода"))
+    for status, text in lines:
+        tell(status, text)
+    if action == "on" and result.returncode == 0:
+        tell("INFO", f"На устройстве выберите профиль {bucket_profile_name()}. Он есть в подписке устройств, "
+                     "у которых в наборе профилей остался BUCKET (vless-user profiles).")
+    return result.returncode
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(prog="vless-user")
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -3923,6 +4136,13 @@ def main() -> int:
     profiles.add_argument("value", nargs="?", metavar="НАБОР")
     profiles.add_argument("--all", dest="all_value", metavar="НАБОР",
                           help="общий набор для всех устройств без своего: auto, main, reserve через запятую или all")
+    bucket = subparsers.add_parser(
+        "bucket",
+        help="аварийный канал через бакет: status, on [--hours ЧАСЫ], off, check",
+    )
+    bucket.add_argument("action", nargs="?", default="status", choices=("status", "on", "off", "check"))
+    bucket.add_argument("--hours", type=int, default=None, metavar="ЧАСЫ",
+                        help="с on: выключить канал самому через столько часов")
     subparsers.add_parser("subscription-refresh", help=argparse.SUPPRESS)
     receive = subparsers.add_parser("client-direct-receive", help=argparse.SUPPRESS)
     receive.add_argument("--no-seal", action="store_true")
@@ -4069,14 +4289,24 @@ def main() -> int:
                           + ", ".join(item[0] for item in subscription_set(record, settings, reserves,
                                                                        profile_set(None, record["name"])[0])) + ".")
             return 0
+        if args.command == "bucket":
+            return command_bucket(settings, args.action, args.hours)
         if args.command == "sync":
             changed = sync_config(users)
-            if changed and not args.no_restart:
-                restart_xray()
-                persist_protected_state()
+            bucket_changed = sync_bucket_config(users, settings)
+            if not args.no_restart:
+                if changed:
+                    restart_xray()
+                if bucket_changed:
+                    restart_bucket()
+                if changed or bucket_changed:
+                    persist_protected_state()
             # Параметры профиля могли измениться (deploy): подписки собираются заново.
             refresh_subscriptions_quietly(users, settings)
             print("changed" if changed else "unchanged")
+            if bucket_changed:
+                # Отдельной строкой: deploy по ней перезапускает службу канала, если она запущена.
+                print("bucket-changed")
             return 0
 
         if args.command == "create":
@@ -4114,6 +4344,7 @@ def main() -> int:
 
         previous_state = USERS_FILE.read_bytes()
         previous_config = ACTIVE_CONFIG.read_bytes() if ACTIVE_CONFIG.is_file() else None
+        previous_bucket = BUCKET_CONFIG.read_bytes() if BUCKET_CONFIG.is_file() else None
         # Откат нужен только после первого изменения. Раньше отказ в самой команде
         # (имя занято, пользователь не найден, нет --yes) тоже шёл в откат: Xray
         # перезапускался и обрывал сессии всех пользователей, хотя ничего не менялось.
@@ -4204,6 +4435,10 @@ def main() -> int:
                     (0, account.pw_gid),
                 )
                 subprocess.run([SYSTEMCTL, "try-restart", SERVICE], check=False)
+            if previous_bucket is not None and BUCKET_CONFIG.read_bytes() != previous_bucket:
+                # Конфигурация службы канала собрана из того же реестра: возвращается вместе с ним.
+                atomic_write(BUCKET_CONFIG, previous_bucket, 0o640, (0, pwd.getpwnam(XRAY_USER).pw_gid))
+                restart_bucket()
             if os.path.isfile(SECRETCTL) and os.access(SECRETCTL, os.X_OK):
                 subprocess.run(
                     [SECRETCTL, "seal"],

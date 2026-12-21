@@ -624,6 +624,7 @@ SWITCHES = {
     "front": "terminal_summary_front_present",
     "front-site": "terminal_summary_front_site",
     "spare-cdn": "terminal_summary_spare_cdn",
+    "bucket-channel": "terminal_summary_bucket_channel",
     "mobile": "terminal_summary_mobile_available",
 }
 NAMES = {
@@ -646,6 +647,7 @@ NAMES = {
     "front": "Резервный вход VLESS через FRONT",
     "front-site": "Сайт в корне FRONT",
     "spare-cdn": "Запасной CDN",
+    "bucket-channel": "Канал через бакет",
     "mobile": "Профиль mobile/AWG3+",
 }
 ALL_ON = {name: True for name in SWITCHES.values()}
@@ -686,7 +688,7 @@ class ComponentTests(unittest.TestCase):
                 self.assertLess(text.index(before), text.index("▌ КОМПОНЕНТЫ"))
                 self.assertLess(text.index("▌ КОМПОНЕНТЫ"), text.index("▌ ЗАЩИТА"))
         entry = Server("entry").screen()
-        self.assertRegex(entry, r"▌ КОМПОНЕНТЫ ─+ включено 11 из 20\n")
+        self.assertRegex(entry, r"▌ КОМПОНЕНТЫ ─+ включено 11 из 21\n")
         self.assertRegex(entry, r"\n  ✓ Выход через Cloudflare WARP +включён\n")
         self.assertRegex(
             entry,
@@ -697,14 +699,14 @@ class ComponentTests(unittest.TestCase):
     def test_enabled_components_come_first_and_disabled_carry_the_full_command(self) -> None:
         rows = component_table(Server("entry"))
         marks = [mark for mark, _name, _word, _detail in rows]
-        self.assertEqual(marks, ["✓"] * 11 + ["○"] * 9)
+        self.assertEqual(marks, ["✓"] * 11 + ["○"] * 10)
         self.assertEqual(
             [name for _mark, name, _word, _detail in rows],
             [NAMES[flag] for flag in (
                 "standby-exit", "cold-standby", "fallback-transport", "reverse-probe", "exit-warp",
                 "ru-proxy", "soax-auto", "proxy-refusal-fallback", "telegram", "front", "mobile",
                 "third-exit", "loss-switch", "fastest-path", "size-masking", "dns-signature", "dns-via-exit", "warp-zero-trust",
-                "front-site", "spare-cdn",
+                "front-site", "spare-cdn", "bucket-channel",
             )],
         )
         for mark, name, word, detail in rows:
@@ -724,8 +726,8 @@ class ComponentTests(unittest.TestCase):
         # Всё включено и всё выключено: раздел остаётся одним списком.
         self.assertEqual({mark for mark, *_rest in component_table(Server("entry", **ALL_ON))}, {"✓"})
         self.assertEqual({mark for mark, *_rest in component_table(Server("entry", **ALL_OFF))}, {"○"})
-        self.assertIn("включено 20 из 20", component_lines(Server("entry", **ALL_ON))[1])
-        self.assertIn("включено 0 из 20", component_lines(Server("entry", **ALL_OFF))[1])
+        self.assertIn("включено 21 из 21", component_lines(Server("entry", **ALL_ON))[1])
+        self.assertIn("включено 0 из 21", component_lines(Server("entry", **ALL_OFF))[1])
 
     def test_every_component_follows_its_inventory_variable(self) -> None:
         def marks(role: str, **overrides: object) -> dict[str, str]:
@@ -736,7 +738,7 @@ class ComponentTests(unittest.TestCase):
         dependants = {
             "standby-exit": ("third-exit", "cold-standby", "fallback-transport", "loss-switch", "fastest-path",
                              "reverse-probe"),
-            "front": ("front-site", "spare-cdn"),
+            "front": ("front-site", "spare-cdn", "bucket-channel"),
             "ru-proxy": ("soax-auto", "proxy-refusal-fallback"),
             # Zero Trust - учётная запись WireGuard выхода через WARP: без него не действует.
             "exit-warp": ("warp-zero-trust",),
@@ -778,7 +780,7 @@ class ComponentTests(unittest.TestCase):
                     # Включённый: зелёная отметка, название и слово обычным цветом.
                     self.assertEqual(painted, f"  \x1b[32m●{RESET} {text[4:]}")
                     seen["on"] += 1
-        self.assertEqual(seen, {"on": 11, "off": 9, "detail": 9})
+        self.assertEqual(seen, {"on": 11, "off": 10, "detail": 10})
 
     def test_other_servers_show_their_own_components_and_name_entry_in_the_command(self) -> None:
         exit_rows = component_table(Server("exit", **ALL_OFF, terminal_summary_standby_exit=False))
@@ -804,6 +806,7 @@ class ComponentTests(unittest.TestCase):
                 ("○", "Уведомления в Telegram", "выключены", "на ENTRY: kalimera-deploy --resume --enable-telegram"),
                 ("○", "Сайт в корне FRONT", "выключен", "на ENTRY: kalimera-deploy --resume --enable-front-site"),
                 ("○", "Запасной CDN", "выключен", "на ENTRY: kalimera-deploy --resume --enable-spare-cdn"),
+                ("○", "Канал через бакет", "выключен", "на ENTRY: kalimera-deploy --resume --enable-bucket-channel"),
             ],
         )
         # На ENTRY команда пишется без пометки, на остальных серверах - только с ней.
@@ -960,7 +963,7 @@ class ComponentTests(unittest.TestCase):
                 remaining = iter(words(rows[command]))
                 self.assertTrue(all(word in remaining for word in words(name)), (name, rows[command]))
                 checked += 1
-        self.assertEqual(checked, 18)
+        self.assertEqual(checked, 19)
         # Пара «включить | выключить» записана только у флага, который есть у установщика.
         for command in rows:
             if "--disable-" in command:

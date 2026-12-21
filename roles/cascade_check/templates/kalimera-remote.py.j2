@@ -133,6 +133,8 @@ HOURS_RE = re.compile(r"^[0-9]{1,2}$")
 # бакет. Есть ли такой вид у этого FRONT, проверяет сам vless-user.
 PROFILES_RE = re.compile(r"^(all|(auto|main|spare|reserve|bucket)(,(auto|main|spare|reserve|bucket)){0,4})$")
 MINUTES_RE = re.compile(r"^[1-9][0-9]{0,2}$")
+# На сколько часов включить аварийный канал через бакет (vless-user bucket on --hours).
+BUCKET_HOURS_RE = re.compile(r"^[1-9][0-9]{0,2}$")
 MAX_DOMAINS = 200
 # Устройств в одной команде vless-user (create, delete, subscription, bundle) -
 # столько же, сколько принимает сама vless-user.
@@ -181,7 +183,7 @@ FORMS_TEXT = """\
   exit-warp [status|check], transport-guard [status], reverse-probe [status],
   cascade-maintenance [status], kalimera-settings,
   vless-user list, vless-user status, vless-user profiles, vless-user route ДОМЕН...,
-  vless-user direct ИМЯ [check ДОМЕН...]
+  vless-user direct ИМЯ [check ДОМЕН...], vless-user bucket [status]
 Изменения, профили и ссылки - с паролем sudo:
   vless-user create ИМЯ... [direct|cdn], export ИМЯ [--direct СПИСОК],
   subscription ИМЯ... [--new] [--open [ЧАСЫ]], subscription ИМЯ... --close|--off,
@@ -189,6 +191,7 @@ FORMS_TEXT = """\
   bundle ИМЯ... (пакет резервов), bundle-import [--open [ЧАСЫ]] (пакет в stdin),
   direct ИМЯ[,ИМЯ...] add|exclude|restore ДОМЕН..., direct ИМЯ[,ИМЯ...] groups СПИСОК,
   direct ИМЯ[,ИМЯ...] reset, profiles --all НАБОР, profiles ИМЯ[,ИМЯ...] НАБОР|common, delete ИМЯ... --yes,
+  bucket on [--hours ЧАСЫ]|off|check (аварийный канал через бакет),
   exit-warp on|off|transport wireguard|masque|auto|account zerotrust|consumer|auto, self-heal run|on|off,
   kalimera-updates install kernel,
   maintenance, update-all, f2b-reset IP|--all, kalimera-secretctl seal, telegram-test,
@@ -246,8 +249,18 @@ def _listed_names(value: str) -> tuple | None:
 
 
 def classify_vless(rest: tuple) -> tuple | None:
-    if rest in (("list",), ("list", "--json"), ("status",), ("status", "--json"), ("profiles",)):
+    if rest in (("list",), ("list", "--json"), ("status",), ("status", "--json"), ("profiles",),
+                ("bucket",), ("bucket", "status")):
         return "view", False
+    if rest[:1] == ("bucket",):
+        # Аварийный канал через бакет: включение, выключение и проверка бакета
+        # меняют состояние FRONT или обращаются к хранилищу - только ключом изменений.
+        tail = rest[1:]
+        if tail in (("on",), ("off",), ("check",)):
+            return "admin", False
+        if len(tail) == 3 and tail[:2] == ("on", "--hours") and BUCKET_HOURS_RE.fullmatch(tail[2]):
+            return "admin", False
+        return None
     if not rest:
         return None
     action, values = rest[0], rest[1:]

@@ -267,6 +267,8 @@
     - sing-box.service
     - "{{ front_backend_service_name | default('kalimera-front-backend.service') }}"
     - "{{ front_xray_service_name | default('xray.service') }}"
+    - "{{ front_bucket_service_name | default('kalimera-bucket.service') }}"
+    - "{{ (front_bucket_watch_unit | default('kalimera-bucket-watch')) ~ '.service' }}"
     - nginx.service
     - certbot.service
     - awg-telegram-monitor.service
@@ -291,6 +293,10 @@
     - {unit: sing-box.service, template: sing-box-credential.conf.j2}
     - {unit: "{{ front_backend_service_name | default('kalimera-front-backend.service') }}", template: front-backend-credential.conf.j2}
     - {unit: "{{ front_xray_service_name | default('xray.service') }}", template: xray-credential.conf.j2}
+    # Аварийный канал через бакет: своя служба Xray со своей конфигурацией и шаг
+    # наблюдения, который читает настройки канала из открытого хранилища.
+    - {unit: "{{ front_bucket_service_name | default('kalimera-bucket.service') }}", template: xray-bucket-credential.conf.j2}
+    - {unit: "{{ (front_bucket_watch_unit | default('kalimera-bucket-watch')) ~ '.service' }}", template: runtime-dependency.conf.j2}
     - {unit: nginx.service, template: runtime-dependency.conf.j2}
     - {unit: certbot.service, template: runtime-dependency.conf.j2}
     - {unit: awg-telegram-monitor.service, template: telegram-credential.conf.j2}
@@ -337,6 +343,7 @@
     - sing-box.service
     - "{{ front_backend_service_name | default('kalimera-front-backend.service') }}"
     - "{{ front_xray_service_name | default('xray.service') }}"
+    - "{{ front_bucket_service_name | default('kalimera-bucket.service') }}"
     - nginx.service
   changed_when: true
   when:

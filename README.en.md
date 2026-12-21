@@ -204,6 +204,7 @@ question about several modules at once.
 | **FRONT**: an entry over VLESS, directly or through a CDN | a question | `--enable-front` |
 | **A site at the FRONT root** instead of a 404 | a question | `--enable-front-site` |
 | **A spare CDN**: one more CDN resource with the same origin, in AUTO or as a cold reserve | only by the command | `--enable-spare-cdn` |
+| **An emergency channel through an S3 bucket** (Xray XDRIVE): a cold reserve, switched on by a command or by the phone's knock | only by the command | `--enable-bucket-channel` |
 | **Packet-size masking** | the shared question, "yes" | `--enable-size-masking` |
 | **Foreign DNS through the EXIT resolver** | the shared question, "yes" | `--enable-dns-via-exit` |
 | **Telegram notices** | a question, default "no" | `--enable-telegram` |
@@ -515,6 +516,7 @@ is in Russian.
 | [docs/exit-warp.md](docs/exit-warp.md) | the internet exit through Cloudflare WARP and Zero Trust |
 | [docs/reverse-probe.md](docs/reverse-probe.md) | the reverse probe when an EXIT address is blocked |
 | [docs/front-relay.md](docs/front-relay.md) | FRONT, CDN, VLESS profiles and subscriptions |
+| [docs/bucket-channel.md](docs/bucket-channel.md) | The emergency VLESS channel through an S3 bucket: cold reserve, switching on, the knock (in Russian) |
 | [docs/dns-api.md](docs/dns-api.md) | DNS provider API token: the installer changes A records when a server is replaced (in Russian) |
 | [docs/soax-auto.md](docs/soax-auto.md), [docs/soax-package.md](docs/soax-package.md) | SOAX auto-tuning, the balance, a package per cascade |
 | [docs/proxy-refusals.md](docs/proxy-refusals.md), [docs/proxy-traffic.md](docs/proxy-traffic.md) | sites that SOAX refuses; proxy traffic by domain |
