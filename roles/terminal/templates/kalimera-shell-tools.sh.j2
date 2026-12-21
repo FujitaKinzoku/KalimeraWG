@@ -152,6 +152,8 @@ if [[ $EUID -ne 0 && -x /usr/local/libexec/kalimera-admin-command ]]; then
                 _kalimera_admin_password kalimera-deploy "$@" ;;
             '--resume --restore-front')
                 _kalimera_admin_password kalimera-deploy "$@" ;;
+            '--dns-api set'|'--dns-api remove')
+                _kalimera_admin_password kalimera-deploy "$@" ;;
             # Несколько функций одним запуском, и среди них резервный EXIT: новый
             # сервер получает учётную запись, поэтому весь запуск идёт с паролем sudo.
             '--resume --enable-standby-exit '*|'--resume '*' --enable-standby-exit'|'--resume '*' --enable-standby-exit '*|'--resume --enable-third-exit '*|'--resume '*' --enable-third-exit'|'--resume '*' --enable-third-exit '*)

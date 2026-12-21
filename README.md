@@ -499,6 +499,7 @@ KeeneticOS; для VLESS - клиенты на Xray-core. Профили Amnezia
 | [docs/exit-warp.md](docs/exit-warp.md) | выход в интернет через Cloudflare WARP и Zero Trust |
 | [docs/reverse-probe.md](docs/reverse-probe.md) | обратная проверка при блокировке адреса EXIT |
 | [docs/front-relay.md](docs/front-relay.md) | FRONT, CDN, профили и подписки VLESS |
+| [docs/dns-api.md](docs/dns-api.md) | ключ API провайдера DNS: A-записи при замене сервера меняет установщик |
 | [docs/soax-auto.md](docs/soax-auto.md), [docs/soax-package.md](docs/soax-package.md) | автонастройка SOAX, баланс, пакет для каскада |
 | [docs/proxy-refusals.md](docs/proxy-refusals.md), [docs/proxy-traffic.md](docs/proxy-traffic.md) | сайты, которым SOAX отказывает; трафик через прокси по доменам |
 | [docs/dns.md](docs/dns.md) | DNS каскада |

@@ -60,6 +60,9 @@ readonly controller_backup_stale_days={{ (awg_controller_backup_stale_days | def
 # Копия состояния FRONT (пользователи, ссылки подписки, сертификат) на управляющем ENTRY.
 readonly front_copy={{ 'true' if ((runtime_secrets_enabled | default(false) | bool) and ((runtime_secrets_controller_vault_password_path | default('')) | length > 0) and (front_relay_enabled | default(false) | bool)) else 'false' }}
 readonly front_copy_status={{ ((awg_controller_backup_dir | default('/var/lib/kalimera/controller-backup')) ~ '/front-state') | quote }}
+# Итог проверки ключа API провайдера DNS; файла нет, пока ключ не сохранён.
+readonly dns_api_status={{ ((awg_controller_backup_dir | default('/var/lib/kalimera/controller-backup')) ~ '/dns-api') | quote }}
+readonly dns_api_expiry_warning_days=14
 # Отметки ревизии конфигурации (playbooks/site.yml) и отметка идущего deploy.
 readonly revision_file={{ (kalimera_revision_path | default('/etc/kalimera/revision.json')) | quote }}
 readonly revision_attempt_file={{ (kalimera_revision_attempt_path | default('/etc/kalimera/revision-attempt.json')) | quote }}
@@ -394,6 +397,51 @@ check_front_copy() {
             'на ENTRY: controller-backup; причина: sudo systemctl --no-pager status kalimera-controller-backup.service'
     else
         add OK 'копия состояния FRONT на ENTRY сверена' "$when: пользователей $users, ссылок подписки $links"
+    fi
+}
+
+# Ключ API провайдера DNS на этом ENTRY: с ним установщик сам меняет A-записи,
+# когда новый сервер занимает место прежнего (kalimera-deploy --dns-api). Строку
+# пишет установщик: при сохранении ключа, после каждого применения и раз в сутки.
+# Поля разделены табуляцией: время проверки, итог (ok, partial, fail), сколько
+# имён каскада указывают на свои серверы, сколько их всего, срок действия ключа
+# и пояснение; пустое поле записано как «-». Пока ключ не сохранён, файла нет и
+# строки в отчёте нет: записи меняет владелец.
+check_dns_api() {
+    local line epoch when state matched total expires note age_days expires_epoch days_left
+    [[ "$controller_backup" == true ]] || return 0
+    line="$(head -n 1 "$dns_api_status" 2>/dev/null || true)"
+    [[ -n "$line" ]] || return 0
+    IFS=$'\t' read -r epoch when state matched total expires note <<<"$line"
+    [[ "$epoch" =~ ^[0-9]+$ && "$matched" =~ ^[0-9]+$ && "$total" =~ ^[0-9]+$ ]] || return 0
+    [[ "${note:-}" == - ]] && note=''
+    if [[ "$state" == fail ]]; then
+        add WARN 'ключ API провайдера DNS не прошёл проверку' "$when: ${note:-причина не названа}" \
+            'на ENTRY: kalimera-deploy --dns-api check; заменить ключ: kalimera-deploy --dns-api set'
+        return 0
+    fi
+    age_days=$(( ($(date +%s) - epoch) / 86400 ))
+    if (( age_days >= controller_backup_stale_days )); then
+        add WARN 'проверка ключа API провайдера DNS устарела' "$when" \
+            'на ENTRY: kalimera-deploy --dns-api check'
+        return 0
+    fi
+    if [[ "$expires" != - ]] && expires_epoch="$(date -d "$expires" +%s 2>/dev/null)"; then
+        days_left=$(( (expires_epoch - $(date +%s)) / 86400 ))
+        if (( days_left < dns_api_expiry_warning_days )); then
+            add WARN 'ключ API провайдера DNS истекает' "${expires%%T*}" \
+                'выпустите новый ключ у провайдера и сохраните его: kalimera-deploy --dns-api set'
+            return 0
+        fi
+    fi
+    if [[ "$state" == partial ]]; then
+        add WARN 'ключ API провайдера DNS не видит часть имён каскада' "$note" \
+            'эти записи при замене сервера меняются вручную; обновить ключ: kalimera-deploy --dns-api set'
+    elif (( matched < total )); then
+        add WARN 'имя каскада указывает не на свой сервер' "$when: сходится $matched из $total" \
+            'на ENTRY: kalimera-deploy --dns-api check'
+    else
+        add OK 'ключ API провайдера DNS действует' "$when: имён каскада $total"
     fi
 }
 
@@ -753,6 +801,7 @@ main() {
         ENTRY)
             check_controller_backup
             check_front_copy
+            check_dns_api
             check_ru_proxy
             check_proxy_refusals
             check_soax_balance

@@ -406,6 +406,8 @@ def needs_password(argv: list, entry: bool = True) -> bool:
     # и его самовосстановление: на любом сервере - только с паролем sudo.
     if argv[:1] == ["cascade-maintenance"] and argv[1:2] in (["start"], ["finish"]):
         return True
+    if argv[:2] == ["kalimera-deploy", "--dns-api"]:
+        return argv[2:3] in (["set"], ["remove"])
     if argv[:2] == ["kalimera-deploy", "--resume"]:
         return any(flag in ("--replace-front", "--restore-front", "--enable-standby-exit", "--enable-third-exit",
                             "--replace-exit")
@@ -2115,6 +2117,18 @@ def build_tree(s: Session) -> Node:
             act("Создать копию и сохранить на EXIT и FRONT", "controller-backup"),
             act("Показать ключ восстановления", "controller-backup key",
                 note="нужен пароль sudo; ключ хранится вне серверов"),
+        ) if entry else None,
+        section(
+            "Ключ API провайдера DNS",
+            act("Состояние: какие A-записи меняет установщик", "kalimera-deploy --dns-api"),
+            act("Сохранить или заменить ключ Cloudflare", "kalimera-deploy --dns-api set",
+                note="нужен пароль sudo; ключ вводится скрыто"),
+            act("Проверить ключ и записи", "kalimera-deploy --dns-api check",
+                note="у провайдера ничего не меняет"),
+            act("Удалить ключ с этого сервера", "kalimera-deploy --dns-api remove",
+                confirm="A-записи при замене сервера снова будет менять владелец. Продолжить?",
+                note="нужен пароль sudo"),
+            note="замена сервера без ручной смены A-записи",
         ) if entry else None,
         info("Забрать копию состояния ENTRY с этого сервера",
              "Копия зашифрована ключом восстановления, которого на серверах нет. Она забирается со своего "
