@@ -163,6 +163,39 @@ def remember_applied(state_root: Path, revision: dict, run: str, moment: float |
     write_private(state_root / APPLIED_NAME, json.dumps(record, ensure_ascii=False, indent=2) + "\n")
 
 
+def remember_settled(state_root: Path, production: Path) -> None:
+    """Запомнить inventory, каким его оставил запуск, дошедший до конца.
+
+    После последнего site.yml установщик ещё пишет в inventory свои отметки:
+    убирает из Vault запись первого клиента, отмечает показанные пароли,
+    закрепляет версии уже установленных пакетов, записывает состояние FRONT.
+    Применять их не нужно, но отпечаток inventory они меняют. Без этой записи
+    каскад после чистой установки или обновления пакетов считался «с
+    неприменёнными изменениями», и запуск без недоступного сервера
+    (--skip-unreachable) и через туннель (--via-tunnel) отказывал.
+    """
+    record = applied_revision(state_root)
+    if not record or not record.get("inventory"):
+        return
+    settled = inventory_digest(production)
+    if record.get("settled_inventory") == settled:
+        return
+    record["settled_inventory"] = settled
+    write_private(state_root / APPLIED_NAME, json.dumps(record, ensure_ascii=False, indent=2) + "\n")
+
+
+def inventory_is_applied(state_root: Path | None, inventory: str) -> bool:
+    """Совпадает ли inventory с применённым целиком.
+
+    Применённым считается и inventory, каким его оставил тот же запуск после
+    последнего site.yml (см. remember_settled).
+    """
+    if state_root is None or not inventory:
+        return False
+    applied = applied_revision(state_root) or {}
+    return inventory in (applied.get("inventory"), applied.get("settled_inventory"))
+
+
 def snapshot_inventory(production: Path, state_root: Path, revision: dict, moment: float | None = None) -> Path | None:
     """Копия применённого inventory. Vault копируется зашифрованным, как лежит.
 
@@ -350,9 +383,17 @@ class Operation:
     def note(self, text: str) -> None:
         self.notes.append(str(text)[:MESSAGE_LENGTH])
 
-    def finish(self, outcome: str, message: str = "") -> None:
+    def finish(self, outcome: str, message: str = "", settled: bool = False) -> None:
         if not self.active:
             return
+        # settled - установщик дошёл до конца сам, а не остановлен отказом на вопрос.
+        # Если в этом запуске site.yml применён, inventory, каким запуск его оставил,
+        # тоже считается применённым: после site.yml в него пишутся только отметки.
+        if settled and outcome == "ok" and self.applied and self.state_root is not None and self.production is not None:
+            try:
+                remember_settled(self.state_root, self.production)
+            except Exception as error:  # noqa: BLE001 - отметка не останавливает операцию
+                print(f"Итоговый inventory не запомнен на контроллере: {type(error).__name__}.", file=sys.stderr)
         fields = {
             "event": "finish",
             "outcome": outcome,
@@ -388,7 +429,7 @@ def run_recorded(main) -> None:
     except BaseException as error:
         OPERATION.finish("failed", type(error).__name__)
         raise
-    OPERATION.finish("ok")
+    OPERATION.finish("ok", settled=True)
 
 
 OUTCOMES = {"ok": "выполнено", "failed": "ОТКАЗ", "interrupted": "прервано", "": "не завершено"}

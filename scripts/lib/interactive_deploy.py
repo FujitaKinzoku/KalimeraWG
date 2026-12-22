@@ -6222,8 +6222,9 @@ def settle_replacement(
     """
     if not pending_replacement(state_root):
         return
-    applied = cascade_state.applied_revision(state_root) or {}
-    if applied.get("inventory") == inventory_at_start and not ssh_transition_pending(hosts_document, all_vars):
+    if cascade_state.inventory_is_applied(state_root, inventory_at_start) and not ssh_transition_pending(
+        hosts_document, all_vars
+    ):
         forget_replacement(state_root)
 
 
@@ -6284,14 +6285,13 @@ def servers_skipped_by_replacement(
     names = ", ".join(
         f"{name} ({variables.get('ansible_host')})" for _group, name, variables in silent
     )
-    applied = (cascade_state.applied_revision(state_root) or {}) if state_root is not None else {}
     if ssh_transition_pending(hosts_document, all_vars):
         fail(
             f"Не отвечает по SSH: {names}. На серверах не завершён переход SSH прежней "
             "операции: его этап проверяет вход на каждый сервер. Верните сервер на связь и "
             "выполните kalimera-deploy --resume, затем повторите замену. Ничего не изменено."
         )
-    if not applied.get("inventory") or applied["inventory"] != inventory_at_start:
+    if not cascade_state.inventory_is_applied(state_root, inventory_at_start):
         fail(
             f"Не отвечает по SSH: {names}. В inventory есть изменения, которые ещё не "
             "применены целиком (что это было: kalimera-deploy --journal), либо контроллер ещё "
@@ -10111,7 +10111,10 @@ def write_tunnel_ssh_config(hosts_document: dict) -> None:
         lines += [f"Host {host}", f"    HostName {address}", f"    HostKeyAlias {ssh_host_key_name(host, port)}"]
     TUNNEL_SSH_CONFIG.write_text("\n".join(lines) + "\n", encoding="utf-8")
     os.chmod(TUNNEL_SSH_CONFIG, 0o600)
-    os.environ["ANSIBLE_SSH_ARGS"] = f"-F {TUNNEL_SSH_CONFIG} -o ControlMaster=auto -o ControlPersist=60s"
+    os.environ["ANSIBLE_SSH_ARGS"] = (
+        f"-F {TUNNEL_SSH_CONFIG} -o ControlMaster=auto -o ControlPersist=60s "
+        "-o ServerAliveInterval=15 -o ServerAliveCountMax=4"
+    )
 
 
 def require_tunnel_allowed(
@@ -10160,8 +10163,7 @@ def require_tunnel_allowed(
             f"EXIT управляется через туннель ({names}), а на серверах не завершён переход SSH: его "
             "этап меняет порт и ключи входа. Завершите его по публичному адресу. Ничего не изменено."
         )
-    applied = cascade_state.applied_revision(state_root) or {}
-    if not applied.get("inventory") or applied["inventory"] != inventory_at_start:
+    if not cascade_state.inventory_is_applied(state_root, inventory_at_start):
         fail(
             f"EXIT управляется через туннель ({names}), а в inventory есть изменения, которые ещё не "
             "применены целиком (что это было: kalimera-deploy --journal). Среди них могут быть "
@@ -11319,7 +11321,9 @@ def require_deferral_allowed(
     # Прерванная замена: inventory до этого запуска - тот, каким его оставил запуск
     # с заменой, то есть в нём нет ничего, кроме неё.
     continued = bool(replacement) and replacement.get("inventory") == inventory_at_start
-    if applied["inventory"] != inventory_at_start and not continued:
+    # Применённым считается и inventory, каким его оставил прошлый запуск после
+    # последнего site.yml: свои отметки установщик дописывает уже после применения.
+    if not cascade_state.inventory_is_applied(state_root, inventory_at_start) and not continued:
         fail(
             f"Не отвечает по SSH: {names}. В inventory есть изменения, которые ещё не применены "
             "целиком (прерванная или остановленная операция; что это было: kalimera-deploy "

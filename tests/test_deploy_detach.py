@@ -836,7 +836,10 @@ class StatusFileTests(unittest.TestCase):
         os.utime(marker, (touched, touched))
         self.session._marker_touched = 0.0  # noqa: SLF001
         self.session.status["started_at"] = touched - 30
-        with mock.patch.object(deploy_detach.time, "monotonic", return_value=10_000.0):
+        # Часы уходят вперёд на срок подновления, а не на часы: шаг, который стоит
+        # на одной задаче дольше MARKER_STALL_SECONDS, отметку не подновляет.
+        later = time.monotonic() + deploy_detach.MARKER_REFRESH_SECONDS + 1
+        with mock.patch.object(deploy_detach.time, "monotonic", return_value=later):
             self.session.refresh_marker()
         self.assertGreater(marker.stat().st_mtime, touched + 30)
         # Отметка живёт три часа после касания; подновление идёт чаще.

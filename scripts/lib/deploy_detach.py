@@ -95,6 +95,13 @@ STATUS_INTERVAL_SECONDS = 1.0
 # Путь берётся из inventory (kalimera_deploy_marker_path), если он там переопределён.
 DEPLOY_MARKER = Path("/run/kalimera-deploy.active")
 MARKER_REFRESH_SECONDS = 300.0
+# Отметка подновляется, только пока шаг продвигается. Шаг, который столько времени
+# стоит на одной задаче, считается зависшим: отметка больше не подновляется и
+# через свои три часа перестаёт действовать. Иначе зависший deploy держал бы её
+# бессрочно, и всё это время на ENTRY не работали бы переключатель путей и
+# самовосстановление. Самая долгая задача выпуска (ожидание обновления Ubuntu)
+# ограничена получасом.
+MARKER_STALL_SECONDS = 2700.0
 # Отметка, которую тронули раньше начала этого deploy, оставил другой запуск:
 # допуск на разницу часов файловой системы.
 MARKER_CLOCK_SLACK_SECONDS = 5.0
@@ -1135,6 +1142,17 @@ class DeploySession:
         self.refresh_marker()
         self._announce_stall()
 
+    def progressing(self) -> bool:
+        """Продвигается ли шаг: шаг или задача сменились не раньше MARKER_STALL_SECONDS назад.
+
+        Процент в счёт не идёт: внутри долгой задачи он растёт по времени.
+        """
+        key = (self.status.get("stage"), self.status.get("task"))
+        now = time.monotonic()
+        if key != getattr(self, "_progress_key", None) or not hasattr(self, "_progress_at"):
+            self._progress_key, self._progress_at = key, now
+        return now - self._progress_at < MARKER_STALL_SECONDS
+
     def refresh_marker(self) -> None:
         """Подновить отметку deploy на ENTRY, если её поставил этот deploy.
 
@@ -1145,6 +1163,9 @@ class DeploySession:
         kalimera-deploy --terminal-only, который site.yml не запускает.
         """
         if not self.protected:
+            return
+        # Зависший шаг отметку не подновляет (см. MARKER_STALL_SECONDS).
+        if not self.progressing():
             return
         now = time.monotonic()
         if now - self._marker_touched < MARKER_REFRESH_SECONDS:

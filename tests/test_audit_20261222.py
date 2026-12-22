@@ -860,5 +860,186 @@ class Net02InterfaceRestartKeepsTheRules(unittest.TestCase):
             self.assertIn(name, block)
 
 
+class DeployB01InventoryLeftByAFinishedRunIsApplied(unittest.TestCase):
+    """DEPLOY-B-01. Свои отметки установщика делали применённый inventory «неприменённым».
+
+    После последнего site.yml установщик убирает из Vault запись первого клиента,
+    отмечает показанные пароли, закрепляет версии пакетов. Отпечаток inventory
+    менялся, и после чистой установки или обновления пакетов запуск без
+    недоступного сервера (--skip-unreachable) и через туннель (--via-tunnel)
+    отказывал: «в inventory есть изменения, которые ещё не применены целиком».
+    """
+
+    def setUp(self) -> None:
+        import tempfile  # noqa: PLC0415
+
+        self.deploy = proxy_base.MODULE
+        self.state = self.deploy.cascade_state
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        root = Path(self.tmp.name)
+        self.repo, self.production, self.state_root = root / "repo", root / "production", root / "state"
+        (self.production / "group_vars" / "all").mkdir(parents=True)
+        self.repo.mkdir()
+        (self.repo / "VERSION").write_text("4.0.0\n", encoding="utf-8")
+        self.main_file = self.production / "group_vars" / "all" / "main.yml"
+        self.main_file.write_text("security_account_passwords_delivered: false\n", encoding="utf-8")
+
+    def digest(self) -> str:
+        return self.state.inventory_digest(self.production)
+
+    def run_installer(self, after_site, ending=None) -> None:
+        """Запуск установщика: site.yml применён, затем after_site, затем конец запуска."""
+        operation = self.state.Operation()
+
+        def main() -> None:
+            operation.begin(["--resume"], self.repo, self.production, self.state_root)
+            operation.site_applied(operation.revision())
+            after_site()
+            if ending is not None:
+                raise ending
+
+        with mock.patch.object(self.state, "OPERATION", operation):
+            try:
+                self.state.run_recorded(main)
+            except SystemExit:
+                pass
+
+    def bookkeeping(self) -> None:
+        self.main_file.write_text("security_account_passwords_delivered: true\n", encoding="utf-8")
+
+    def test_marks_written_after_the_last_apply_do_not_make_the_inventory_unapplied(self) -> None:
+        applied_before = self.digest()
+        self.run_installer(self.bookkeeping)
+        self.assertNotEqual(self.digest(), applied_before)
+        self.assertTrue(self.state.inventory_is_applied(self.state_root, self.digest()))
+        # Сам применённый inventory тоже остаётся применённым.
+        self.assertTrue(self.state.inventory_is_applied(self.state_root, applied_before))
+
+    def test_run_stopped_by_an_answer_or_a_failure_settles_nothing(self) -> None:
+        for ending in (SystemExit(0), SystemExit("ошибка")):
+            with self.subTest(ending=repr(ending)):
+                self.main_file.write_text("security_account_passwords_delivered: false\n", encoding="utf-8")
+                self.run_installer(self.bookkeeping, ending)
+                self.assertFalse(self.state.inventory_is_applied(self.state_root, self.digest()))
+
+    def test_later_change_is_not_applied_and_the_next_apply_resets_the_mark(self) -> None:
+        self.run_installer(self.bookkeeping)
+        self.main_file.write_text("entry_exit_path_loss_switch_enabled: true\n", encoding="utf-8")
+        self.assertFalse(self.state.inventory_is_applied(self.state_root, self.digest()))
+        self.run_installer(lambda: None)
+        record = self.state.applied_revision(self.state_root)
+        self.assertEqual(record["inventory"], self.digest())
+        self.assertEqual(record.get("settled_inventory"), self.digest())
+
+    def test_run_without_an_apply_settles_nothing(self) -> None:
+        operation = self.state.Operation()
+        operation.begin(["--journal"], self.repo, self.production, self.state_root)
+        operation.finish("ok", settled=True)
+        self.assertIsNone(self.state.applied_revision(self.state_root))
+        self.assertFalse(self.state.inventory_is_applied(self.state_root, self.digest()))
+        self.assertFalse(self.state.inventory_is_applied(None, self.digest()))
+        self.assertFalse(self.state.inventory_is_applied(self.state_root, ""))
+
+    def test_guards_of_a_run_without_a_server_and_through_the_tunnel_accept_it(self) -> None:
+        import argparse  # noqa: PLC0415
+
+        self.run_installer(self.bookkeeping)
+        arguments = argparse.Namespace()
+        with mock.patch.object(self.deploy, "DEFERRED_HOSTS", ["exit-standby-managed"]):
+            # До исправления: SystemExit «не применены целиком».
+            self.deploy.require_deferral_allowed(arguments, False, {}, {}, self.state_root, self.digest())
+        with mock.patch.object(self.deploy, "controller_runs_on_entry", lambda _hosts: True), \
+                mock.patch.object(self.deploy, "TUNNEL_HOSTS", {"exit-managed": "10.77.0.1"}):
+            self.deploy.require_tunnel_allowed(arguments, False, {}, {}, self.state_root, self.digest())
+        # Настоящие неприменённые изменения по-прежнему останавливают оба запуска.
+        self.main_file.write_text("entry_exit_path_loss_switch_enabled: true\n", encoding="utf-8")
+        with mock.patch.object(self.deploy, "DEFERRED_HOSTS", ["exit-standby-managed"]):
+            with self.assertRaises(SystemExit) as stopped:
+                self.deploy.require_deferral_allowed(arguments, False, {}, {}, self.state_root, self.digest())
+        self.assertIn("не применены", str(stopped.exception))
+        with mock.patch.object(self.deploy, "controller_runs_on_entry", lambda _hosts: True), \
+                mock.patch.object(self.deploy, "TUNNEL_HOSTS", {"exit-managed": "10.77.0.1"}):
+            with self.assertRaises(SystemExit):
+                self.deploy.require_tunnel_allowed(arguments, False, {}, {}, self.state_root, self.digest())
+
+
+class DeploySupport01StalledStepDoesNotHoldTheDeployMark(unittest.TestCase):
+    """DEPLOY-SUPPORT-01. Зависший шаг deploy бессрочно держал отметку «идёт deploy».
+
+    Пока отметка свежая, переключатель путей не меняет путь, а самовосстановление
+    ничего не чинит. Установщик подновлял её, пока жив процесс шага: если сервер
+    пропадал из сети посреди задачи, ssh ждал до двух часов, и всё это время
+    зарубежный трафик не уходил на исправный резерв.
+    """
+
+    def setUp(self) -> None:
+        import os  # noqa: PLC0415
+        import tempfile  # noqa: PLC0415
+
+        self.os = os
+        self.detach = proxy_base.MODULE.deploy_detach
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.marker = Path(self.tmp.name) / "kalimera-deploy.active"
+        self.marker.touch()
+        self.session = self.detach.DeploySession()
+        self.session.marker_path = self.marker
+        self.session.protected = True
+        self.session.status = {"started_at": time.time() - 30, "stage": "шаг 2 из 4", "task": "security · UFW"}
+        self.clock = [50_000.0]
+        patcher = mock.patch.object(self.detach.time, "monotonic", lambda: self.clock[0])
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def age_marker(self) -> float:
+        old = time.time() - 20
+        self.os.utime(self.marker, (old, old))
+        return old
+
+    def refreshed_after(self, seconds: float) -> bool:
+        old = self.age_marker()
+        self.clock[0] += seconds
+        self.session.refresh_marker()
+        return self.marker.stat().st_mtime > old + 10
+
+    def test_mark_is_refreshed_while_the_step_moves_and_not_when_it_hangs(self) -> None:
+        refresh = self.detach.MARKER_REFRESH_SECONDS + 1
+        self.assertTrue(self.refreshed_after(refresh))
+        # Задача та же, но срок зависания ещё не вышел: отметка подновляется.
+        self.assertTrue(self.refreshed_after(self.detach.MARKER_STALL_SECONDS - 2 * refresh))
+        # Задача не менялась дольше срока: шаг завис, отметка больше не подновляется.
+        self.assertFalse(self.refreshed_after(3 * refresh))
+        self.assertFalse(self.refreshed_after(3600))
+        # Шаг пошёл дальше: отметка снова подновляется.
+        self.session.status["task"] = "security · SSH"
+        self.assertTrue(self.refreshed_after(refresh))
+
+    def test_growing_percent_inside_one_task_is_not_progress(self) -> None:
+        self.assertTrue(self.refreshed_after(self.detach.MARKER_REFRESH_SECONDS + 1))
+        self.session.status["percent"] = 41
+        self.clock[0] += self.detach.MARKER_STALL_SECONDS
+        self.session.status["percent"] = 55
+        self.assertFalse(self.refreshed_after(self.detach.MARKER_REFRESH_SECONDS + 1))
+
+    def test_stall_term_covers_the_longest_task_and_is_below_the_life_of_the_mark(self) -> None:
+        site = (ROOT / "playbooks/site.yml").read_text(encoding="utf-8")
+        self.assertIn("awg_apt_wait_timeout_seconds | default(1800)", site)
+        self.assertGreater(self.detach.MARKER_STALL_SECONDS, 1800)
+        self.assertLess(self.detach.MARKER_STALL_SECONDS, 10800)
+
+    def test_ssh_notices_a_vanished_server_within_a_minute(self) -> None:
+        config = (ROOT / "ansible.cfg").read_text(encoding="utf-8")
+        line = next(item for item in config.splitlines() if item.startswith("ssh_args"))
+        self.assertIn("-o ServerAliveInterval=15", line)
+        self.assertIn("-o ServerAliveCountMax=4", line)
+        self.assertIn("-o ControlMaster=auto -o ControlPersist=60s", line)
+        # Запуск через туннель задаёт параметры ssh сам: в них то же самое.
+        source = (ROOT / "scripts/lib/interactive_deploy.py").read_text(encoding="utf-8")
+        tunnel = source[source.index('os.environ["ANSIBLE_SSH_ARGS"] = ('):][:260]
+        self.assertIn("ServerAliveInterval=15", tunnel)
+        self.assertIn("ServerAliveCountMax=4", tunnel)
+
+
 if __name__ == "__main__":
     unittest.main()
