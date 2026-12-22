@@ -646,7 +646,14 @@ def local_word(item: dict, config: Shown | None) -> tuple[str, Shown | None] | N
     if text is None:
         return None
     word = text.strip()
-    return (word, None) if word in item["states"] else None
+    spec = item["states"].get(word)
+    if spec is None:
+        return None
+    # Слово, которое программа-владелец учитывает только при своей функции каскада:
+    # third без третьего EXIT переключатель путей читает как автоматический выбор.
+    if not all(feature(name) for name in spec.get("needs", [])):
+        return None
+    return word, None
 
 
 def local_unit(item: dict, config: Shown | None) -> tuple[str, Shown | None] | None:

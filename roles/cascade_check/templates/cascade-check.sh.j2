@@ -29,6 +29,10 @@ readonly front_port={{ cascade_check_front_port | int }}
 readonly cdn_enabled={{ 'true' if (cascade_check_cdn_enabled | bool) else 'false' }}
 readonly cdn_domain={{ cascade_check_cdn_domain | quote }}
 readonly front_site_enabled={{ 'true' if (cascade_check_front_site_enabled | default(false) | bool) else 'false' }}
+# Отметки автоматической перезагрузки каскада: выключена командой cascade-reboot
+# auto off или остановлена после неудачи. Лежат только на ENTRY.
+readonly auto_reboot_off={{ ((awg_auto_reboot_state_dir | default('/var/lib/kalimera/cascade-reboot')) ~ '/auto-off') | quote }}
+readonly auto_reboot_block={{ ((awg_auto_reboot_state_dir | default('/var/lib/kalimera/cascade-reboot')) ~ '/auto-blocked') | quote }}
 
 {% raw %}
 usage() { echo 'Использование: cascade-check [--tsv]'; }
@@ -287,10 +291,24 @@ split_row() {
     ms="${rest#*$'\t'}"
 }
 
+# Почему автоматика не перезагрузит серверы; пусто - она не остановлена. Порядок
+# отметок тот же, что у самой автоматики и у kalimera-report.
+auto_reboot_stopped() {
+    if [[ -e "$auto_reboot_off" ]]; then
+        printf '%s' 'автоматическая перезагрузка каскада выключена командой cascade-reboot auto off'
+    elif [[ -e "$auto_reboot_block" ]]; then
+        printf '%s' 'автоматическая перезагрузка каскада остановлена после неудачи'
+    fi
+}
+
 # Строки kalimera-report: local - свой отчёт (сегменты ENTRY, LINK или DNS);
 # удалённый отчёт получает сегмент от этого вызова, а связь (LINK) сохраняет.
 import_rows() {
-    local expected="$1" raw="$2" line tabs seg status label value hint ms
+    local expected="$1" raw="$2" line tabs seg status label value hint ms stopped=''
+    # EXIT и FRONT отметок автоматики не видят: их отчёт обещает перезагрузку в
+    # еженедельное окно и тогда, когда её некому выполнить. Раньше строка шла в
+    # отчёт каскада как есть, и сервер неделями ждал перезагрузки при итоге OK.
+    [[ "$expected" == local ]] || stopped="$(auto_reboot_stopped)"
     while IFS= read -r line || [[ -n "$line" ]]; do
         line="$(clean_text "$line")"
         tabs="${line//[^$'\t']/}"
@@ -312,6 +330,13 @@ import_rows() {
                 LINK) ;;
                 *) seg="$expected" ;;
             esac
+            if [[ -n "$stopped" && "$status" == OK &&
+                  "$label" == 'перезагрузка после обновления выполнится автоматически' ]]; then
+                status=WARN
+                label='требуется перезагрузка после обновления системы'
+                value="$stopped"
+                hint='на ENTRY: cascade-reboot --yes перезагрузит серверы каскада по одному с проверкой; включить автоматику: cascade-reboot auto on'
+            fi
         fi
         emit_row "$seg" "$status" "$label" "$value" "$hint" "$ms"
     done <"$raw"
@@ -545,7 +570,7 @@ fetch_remote() {
 
 collect_remote() {
     local segment_name="$1" host="$2" port="$3" tunnel="${4:-}" raw="$work/$1.raw" err="$work/$1.err"
-    local rc=0 tunnel_rc=0 via='' count reason
+    local rc=0 tunnel_rc=0 via='' count reason path_name=''
     if [[ ! -r "$key_path" ]]; then
         emit_row "$segment_name" FAIL 'ключ cascade-check' 'файл ключа отсутствует' 'на ENTRY: kalimera-deploy --resume создаст ключ'
         return 0
@@ -554,10 +579,17 @@ collect_remote() {
     # Запасной путь. Публичный адрес сервера по SSH не ответил или отчёт
     # оборвался (бан адреса, заморозка TCP к сети хостера), а туннель до сервера
     # может работать: отчёт запрашивается по его адресу внутри туннеля. Туннель
-    # пути, который отдыхает в холодном резерве, сначала открывается.
+    # пути, который отдыхает в холодном резерве, сначала открывается. Путь назван
+    # по серверу: без имени переключатель открывал туннели всех путей, не несущих
+    # трафик, и ждал каждый, хотя нужен был один сервер.
     if (( rc != 0 )) && [[ -n "$tunnel" ]]; then
         if [[ "$standby_present" == true && -x "$exit_path_bin" ]]; then
-            "$exit_path_bin" check --hold 180 >/dev/null 2>&1 || true
+            case "$segment_name" in
+                EXIT) path_name=primary ;;
+                EXIT2) path_name=standby ;;
+                EXIT3) path_name=third ;;
+            esac
+            "$exit_path_bin" check ${path_name:+"$path_name"} --hold 180 >/dev/null 2>&1 || true
         fi
         fetch_remote "$tunnel" "$port" "$raw.tunnel" "$err.tunnel" "$(host_key_name "$host" "$port")" || tunnel_rc=$?
         if (( tunnel_rc == 0 )) && [[ -s "$raw.tunnel" ]]; then

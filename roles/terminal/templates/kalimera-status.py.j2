@@ -903,6 +903,14 @@ def reboot_row() -> tuple[str, str]:
     if CONFIG.get("auto_reboot") and not automation_stopped:
         # Перезагрузку выполнит автоматика в еженедельное окно: это не тревога, и
         # уведомление в Telegram при каждом входе здесь было бы шумом.
+        if CONFIG.get("role") != "entry":
+            # Выключена ли автоматика командой и не остановлена ли после неудачи,
+            # отсюда не видно. Раньше экран EXIT и FRONT обещал перезагрузку и тогда.
+            return "INFO", (
+                "требуется после обновления; в еженедельное окно её выполняет автоматика каскада, "
+                "если она не выключена и не остановлена (на ENTRY: cascade-reboot status · "
+                "сейчас: cascade-reboot --yes)"
+            )
         return "INFO", (
             "требуется после обновления; выполнится автоматически в еженедельное окно "
             "(на ENTRY: cascade-reboot status · сейчас: cascade-reboot --yes)"
@@ -1812,7 +1820,7 @@ def command_catalogue() -> list[tuple[str, list[tuple[str, str]]]]:
             ("kalimera-deploy --resume --update-amneziawg", "пакеты AmneziaWG на ENTRY и EXIT, клиенты не меняются", entry),
             ("kalimera-deploy --resume --update-xray", "последний стабильный Xray на FRONT с откатом", has_front),
             ("kalimera-deploy --resume --update-sing-box", "версия sing-box этого выпуска на ENTRY и EXIT с откатом", entry),
-            ("kalimera-deploy --resume --update-components", "все компоненты и новые профили; клиентов выпустить заново", entry),
+            ("kalimera-deploy --resume --update-components", "все компоненты и новые профили; клиентов создать заново", entry),
             ("kalimera-deploy --summary", "итоговая сводка установки без изменений", entry),
             ("kalimera-deploy --journal", "журнал операций контроллера и ревизия конфигурации каскада", entry),
             ("kalimera-deploy --terminal-only", "обновить только оформление терминала", entry),

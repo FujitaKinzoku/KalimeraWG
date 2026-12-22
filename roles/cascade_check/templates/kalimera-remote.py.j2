@@ -82,16 +82,33 @@ TUNNEL_HOSTS = {
 }
 # Открывает туннель пути, который отдыхает в холодном резерве (резервный EXIT).
 PATH_OPENER = {{ (entry_exit_path_script_path | default('/usr/local/sbin/kalimera-exit-path')) | to_json }}
+# Путь переключателя, который ведёт к каждому EXIT: пути есть только в каскаде с
+# резервным EXIT. Без имени пути команда переключателя открывала туннели всех
+# путей, не несущих трафик, хотя нужен был один сервер.
+PATH_NAMES = {
+{% if cascade_check_standby_present | default(false) | bool %}
+    "exit": "primary",
+    "exit2": "standby",
+{% if cascade_check_third_present | default(false) | bool %}
+    "exit3": "third",
+{% endif %}
+{% endif %}
+}
 {% else %}
 TARGETS = {}
 TUNNEL_HOSTS = {}
 PATH_OPENER = ""
+PATH_NAMES = {}
 {% endif %}
 # Сколько секунд после сбоя публичного пути команды идут сразу через туннель:
 # иначе каждая ждала бы ответа адреса, который не отвечает.
 ROUTE_DIR = Path("/run/kalimera-remote")
 ROUTE_SECONDS = 900
 ROUTE_PROBE_SECONDS = 5
+# Сколько секунд после того, как сервер не ответил ни по публичному адресу, ни
+# через туннель, следующая команда получает отказ сразу. Раньше каждая заново
+# ждала порт, открытие туннеля и ssh: минуту-две тишины на каждое действие меню.
+ROUTE_SILENT_SECONDS = 120
 # Туннель пути в холодном резерве открывается на 180 секунд; пока команда идёт
 # через туннель, он открывается заново раз в две минуты.
 ROUTE_HOLD_REFRESH_SECONDS = 120
@@ -119,9 +136,18 @@ TIMEOUTS = {
     "awg-health": 600,
     "server-audit": 600,
 }
-# После непонятного сбоя до входа (обрыв при обмене ключами) канал до сервера
-# закрыт на это время: такие обрывы Fail2Ban сервера тоже считает.
+# Обрыв до входа (сброс или тишина при обмене ключами) Fail2Ban сервера тоже
+# считает: три за сутки - и ENTRY закрыт доступ к серверу. Поэтому за сутки
+# допускается два таких обрыва. Раньше канал закрывался на 12 часов уже после
+# первого, и один случайный сброс на линии оставлял сервер без команд до deploy.
+# Теперь первый обрыв закрывает канал на короткую паузу, второй за сутки - до
+# конца суток от первого. Паузы хватает на перезагрузку сервера; без неё оба
+# обрыва за секунды тратил бы повтор команды или одна команда, которая
+# обращается к серверу дважды (cascade-maintenance finish). Нечитаемая отметка
+# закрывает канал на 12 часов.
 HANDSHAKE_BLOCK_SECONDS = 43200
+HANDSHAKE_WINDOW_SECONDS = 86400
+HANDSHAKE_PAUSE_SECONDS = 900
 
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$")
 DOMAIN_RE = re.compile(r"^[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$")
@@ -591,45 +617,111 @@ def public_key(path: Path) -> str:
     return " ".join(fields[:2]) if len(fields) >= 2 else ""
 
 
-def blocked(target: str) -> str | None:
-    """Отметка «сервер отказал»: почему канал закрыт, или None."""
+def read_mark(target: str) -> tuple | None:
+    """Отметка «сервер отказал»: (причина, когда записана, до какого времени) или None."""
     path = READY_DIR / f"{target}.blocked"
     try:
         record = json.loads(path.read_text(encoding="utf-8"))
-        reason, until = str(record["reason"]), int(record["until"])
+        return str(record["reason"]), int(record.get("since") or 0), int(record["until"])
     except FileNotFoundError:
         return None
-    except (OSError, ValueError, KeyError, TypeError):
-        # Отметка не читается: канал закрыт, пока deploy не установит его заново.
-        reason, until = "denied", 0
-    title = target_title(target)
-    if until and time.time() >= until:
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        # Отметка не читается (после сбоя питания файл бывает пустым): чем она
+        # вызвана, неизвестно. Раньше она закрывала канал до нового deploy, как
+        # отказ в ключе; теперь - на срок от времени её записи. Причина у неё
+        # своя: нечитаемой могла стать и отметка об отказе в ключе, поэтому она
+        # закрывает оба пути, а не один публичный, как обрывы до входа.
         try:
-            path.unlink()
+            written = int(path.stat().st_mtime)
         except OSError:
-            pass
+            written = int(time.time())
+        return "unread", written, written + HANDSHAKE_BLOCK_SECONDS
+
+
+def break_closed(target: str) -> bool:
+    """Канал закрыт после обрывов до входа: на срок, а не до новой установки канала."""
+    mark = read_mark(target)
+    return mark is not None and mark[0] == "handshake" and time.time() < mark[2]
+
+
+def term_text(seconds: float) -> str:
+    """Срок закрытия канала словами, с округлением вверх: «15 мин», «24 ч»."""
+    minutes = max(1, -int(-seconds // 60))
+    return f"{minutes} мин" if minutes <= 90 else f"{-(-minutes // 60)} ч"
+
+
+def blocked(target: str) -> str | None:
+    """Отметка «сервер отказал»: почему канал закрыт, или None."""
+    mark = read_mark(target)
+    if mark is None:
+        return None
+    reason, since, until = mark
+    title = target_title(target)
+    now = time.time()
+    if until and now >= until:
+        # Срок вышел. Отметка об обрыве до входа остаётся памятью на сутки от
+        # обрыва: по ней второй обрыв за сутки закрывает канал (note_break).
+        if not (reason == "handshake" and 0 <= now - since < HANDSHAKE_WINDOW_SECONDS):
+            try:
+                (READY_DIR / f"{target}.blocked").unlink()
+            except OSError:
+                pass
         return None
     if reason == "host-key":
         return (f"Ключ SSH сервера {title} не совпал с записанным на ENTRY: сервер заменён или переустановлен. "
                 f"Канал до него закрыт до новой установки. {ADVICE}")
-    if reason == "handshake":
-        return (f"Соединение с сервером {title} недавно оборвалось до входа. Такие обрывы считает Fail2Ban, "
-                f"поэтому канал закрыт на несколько часов. Состояние сервера: cascade-check. Открыть канал "
-                f"раньше: kalimera-deploy --resume.")
+    if reason in ("handshake", "unread"):
+        # Срок назван числом: закрытие длится от паузы в 15 минут до суток, а
+        # слова «на несколько часов» не говорили, когда повторять команду.
+        why = (f"Соединение с сервером {title} недавно оборвалось до входа. Такие обрывы считает Fail2Ban"
+               if reason == "handshake" else
+               f"Отметка о закрытии канала до сервера {title} на ENTRY не читается: чем она вызвана, неизвестно")
+        return (f"{why}, поэтому канал закрыт ещё на {term_text(until - now)}. Состояние сервера: cascade-check. "
+                f"Открыть канал раньше: kalimera-deploy --resume.")
     return (f"{title} отказал ключу ENTRY. Повторные попытки считает Fail2Ban и может закрыть ENTRY доступ к "
             f"серверу, поэтому канал до него закрыт. {ADVICE}")
 
 
-def block(target: str, reason: str, seconds: int = 0) -> None:
-    """Закрыть канал до сервера для обоих ключей; seconds=0 - до новой установки канала."""
-    record = {"reason": reason, "since": int(time.time()), "until": int(time.time()) + seconds if seconds else 0}
+def write_mark(target: str, reason: str, since: int, until: int) -> None:
+    record = {"reason": reason, "since": since, "until": until}
+    temporary = READY_DIR / f".{target}.blocked.{os.getpid()}"
     try:
         READY_DIR.mkdir(mode=0o750, parents=True, exist_ok=True)
-        temporary = READY_DIR / f".{target}.blocked.{os.getpid()}"
         temporary.write_text(json.dumps(record) + "\n", encoding="utf-8")
         os.replace(temporary, READY_DIR / f"{target}.blocked")
     except OSError:
-        pass
+        # Запись не удалась (диск полон): раньше временный файл оставался в каталоге.
+        try:
+            temporary.unlink()
+        except OSError:
+            pass
+
+
+def block(target: str, reason: str, seconds: int = 0) -> None:
+    """Закрыть канал до сервера для обоих ключей; seconds=0 - до новой установки канала."""
+    now = int(time.time())
+    write_mark(target, reason, now, now + seconds if seconds else 0)
+
+
+def note_break(target: str) -> tuple:
+    """Запомнить обрыв до входа: (до какого времени канал закрыт, второй ли это обрыв за сутки).
+
+    Первый обрыв за сутки закрывает канал на короткую паузу. Второй закрывает его
+    до конца суток от предыдущего: за любые сутки сервер видит не больше двух
+    таких обрывов, как и при прежнем закрытии на 12 часов после каждого. Короче
+    паузы закрытие не бывает: иначе после второго обрыва в последние минуты этих
+    суток следующая попытка шла бы сразу. Время 0 - канал закрыт без срока, до
+    новой установки.
+    """
+    now = int(time.time())
+    mark = read_mark(target)
+    if mark is not None and mark[0] != "handshake":
+        # Отказ в ключе или смена ключа сервера: такую отметку обрыв не заменяет.
+        return mark[2], True
+    previous = mark[1] if mark is not None and 0 <= now - mark[1] < HANDSHAKE_WINDOW_SECONDS else 0
+    until = max(previous + HANDSHAKE_WINDOW_SECONDS if previous else 0, now + HANDSHAKE_PAUSE_SECONDS)
+    write_mark(target, "handshake", now, until)
+    return until, bool(previous)
 
 
 def channel_problem(target: str, kind: str, key: Path) -> str | None:
@@ -637,7 +729,10 @@ def channel_problem(target: str, kind: str, key: Path) -> str | None:
     host, port = TARGETS[target]
     title = target_title(target)
     refused = blocked(target)
-    if refused is not None:
+    # Обрывы до входа закрывают только публичный путь. Вход по адресу внутри
+    # туннеля сервер считает отдельно, и отказ в нём канал не закрывает: при
+    # таком закрытии команда идёт через туннель (choose_route).
+    if refused is not None and not (break_closed(target) and TUNNEL_HOSTS.get(target)):
         return refused
     if not key.is_file():
         if kind == "admin":
@@ -714,70 +809,146 @@ def prefer_tunnel(target: str, wanted: bool) -> None:
         pass
 
 
-def open_resting_path() -> None:
-    """Открыть туннель пути, который отдыхает в холодном резерве: иначе адрес внутри него не ответит.
+def silence_mark(target: str) -> Path:
+    return ROUTE_DIR / f"silent-{target}"
 
-    Отдыхать может любой из двух путей - тот, что сейчас не несёт трафик.
-    Программа переключателя есть только в каскаде с резервным EXIT.
-    """
-    if not PATH_OPENER or not os.access(PATH_OPENER, os.X_OK):
-        return
+
+def silent_for(target: str) -> int:
+    """Сколько ещё секунд действует память «сервер не ответил ни по одному пути»; 0 - её нет."""
     try:
-        subprocess.run([PATH_OPENER, "check", "--hold", "180"], stdin=subprocess.DEVNULL,
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=120, check=False)
+        until = int(silence_mark(target).read_text(encoding="ascii").strip())
+    except (OSError, ValueError):
+        return 0
+    left = until - int(time.time())
+    return left if 0 < left <= ROUTE_SILENT_SECONDS else 0
+
+
+def remember_silence(target: str, wanted: bool) -> None:
+    try:
+        if not wanted:
+            silence_mark(target).unlink(missing_ok=True)
+            return
+        ROUTE_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+        temporary = ROUTE_DIR / f".silent-{target}.{os.getpid()}"
+        temporary.write_text(f"{int(time.time()) + ROUTE_SILENT_SECONDS}\n", encoding="ascii")
+        os.replace(temporary, silence_mark(target))
+    except OSError:
+        pass
+
+
+def opener_ready() -> bool:
+    return bool(PATH_OPENER) and os.access(PATH_OPENER, os.X_OK)
+
+
+def open_resting_path(target: str = "") -> None:
+    """Открыть туннель пути к серверу, если он отдыхает в холодном резерве: иначе адрес внутри него не ответит.
+
+    Отдыхать может любой путь, который сейчас не несёт трафик. Путь назван по
+    серверу: для пути, несущего трафик, переключатель отвечает сразу. Программа
+    переключателя есть только в каскаде с резервным EXIT.
+    """
+    if not opener_ready():
+        return
+    name = PATH_NAMES.get(target)
+    try:
+        subprocess.run([PATH_OPENER, "check", *([name] if name else []), "--hold", "180"],
+                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                       timeout=120, check=False)
     except (OSError, subprocess.SubprocessError):
         pass
 
 
-def hold_tunnel_open(done: threading.Event) -> None:
+def hold_tunnel_open(done: threading.Event, target: str = "") -> None:
     """Пока команда идёт через туннель, не давать туннелю холодного резерва закрыться."""
     while not done.wait(ROUTE_HOLD_REFRESH_SECONDS):
-        open_resting_path()
+        open_resting_path(target)
 
 
 def choose_route(target: str) -> tuple:
-    """Каким путём идти на сервер и почему: (direct | tunnel, remembered).
+    """Каким путём идти на сервер и почему: (direct | tunnel | silent, remembered).
 
     direct - публичный адрес, tunnel - адрес внутри туннеля. Туннель - запасной
     путь: он выбирается, только когда порт SSH публичного адреса не открывается
     (или недавно связь по нему оборвалась), а порт SSH внутри туннеля
     открывается. Иначе всё идёт как раньше, и отказ объясняется по публичному
-    пути. remembered - публичный адрес в этот раз не проверялся: действует
-    память о недавнем сбое.
+    пути. silent - порт SSH не открылся и внутри туннеля: команда идёт по
+    публичному адресу, как при direct, а вызывающий знает, что туннель тоже
+    молчит. remembered - публичный адрес в этот раз не проверялся: действует
+    память о недавнем сбое или публичный путь закрыт после обрывов до входа.
     """
     address = TUNNEL_HOSTS.get(target) or ""
     if not address:
         return "direct", False
     host, port = TARGETS[target]
-    remembered = tunnel_preferred(target)
+    remembered = break_closed(target) or tunnel_preferred(target)
     if not remembered and tcp_open(host, port):
         return "direct", False
-    open_resting_path()
+    if opener_ready():
+        # Открытие туннеля холодного резерва занимает до минуты: раньше команда
+        # всё это время молчала. Туннель открыт три минуты, поэтому ждёт и
+        # команда, которая идёт через него по памяти о сбое публичного пути.
+        state = "недавно не отвечал, открывается" if remembered else "не отвечает, проверяется"
+        print(f"{target_title(target)}: публичный адрес по SSH {state} путь через туннель (до минуты).",
+              file=sys.stderr)
+    open_resting_path(target)
     if tcp_open(address, port):
         return "tunnel", remembered
     prefer_tunnel(target, False)
-    return "direct", False
+    return "silent", False
 
 
-def explain_ssh_failure(target: str, text: str) -> str:
+def failure_kind(text: str, answered: bool = False) -> str:
+    """Вид сбоя ssh (код 255): denied, host-key, unreachable, session или break.
+
+    answered - сервер успел что-то прислать: вход состоялся, и оборвалась сама
+    команда. ssh с LogLevel=ERROR о таком обрыве часто не печатает ничего (строка
+    «Timeout, server ... not responding» идёт уровнем ниже), а строки, похожие
+    на отказ в ключе, тогда принадлежат выводу команды сервера. Раньше заморозка
+    TCP посреди команды принималась за обрыв до входа и закрывала канал.
+    """
+    if answered:
+        return "session"
+    if DENIED_RE.search(text):
+        return "denied"
+    if HOST_KEY_RE.search(text):
+        return "host-key"
+    if UNREACHABLE_RE.search(text):
+        return "unreachable"
+    if SESSION_RE.search(text):
+        return "session"
+    return "break"
+
+
+def explain_ssh_failure(target: str, text: str, answered: bool = False) -> str:
     """Причина сбоя ssh (код 255) и, если сервер мог счесть его неудачным входом, закрытие канала."""
     title = target_title(target)
-    if DENIED_RE.search(text):
+    failure = failure_kind(text, answered)
+    if failure == "denied":
         block(target, "denied")
         return (f"{title} не принял ключ ENTRY. Не повторяйте команду: неудачные входы считает Fail2Ban. "
                 f"Канал до сервера закрыт до новой установки. {ADVICE}")
-    if HOST_KEY_RE.search(text):
+    if failure == "host-key":
         block(target, "host-key")
         return (f"Ключ SSH сервера {title} не совпал с записанным на ENTRY: сервер заменён или переустановлен. "
                 f"Команда не выполнена, канал до сервера закрыт до новой установки. {ADVICE}")
-    if UNREACHABLE_RE.search(text):
+    if failure == "unreachable":
         return f"{title} не отвечает по SSH: сервер недоступен или закрыт для ENTRY. Проверка: cascade-check."
-    if SESSION_RE.search(text):
+    if failure == "session":
         return f"Связь с сервером {title} прервалась во время команды. Проверьте её итог на сервере."
-    block(target, "handshake", HANDSHAKE_BLOCK_SECONDS)
+    until, second = note_break(target)
     lines = [line for line in text.strip().splitlines() if line.strip()]
-    return (f"Соединение с сервером {title} оборвалось до входа" + (f": {clean_text(lines[-1])[:200]}" if lines else "")
-            + ". Такие обрывы считает Fail2Ban, поэтому канал закрыт на несколько часов. Проверка: cascade-check.")
+    start = f"Соединение с сервером {title} оборвалось до входа" + (f": {clean_text(lines[-1])[:200]}" if lines else "")
+    tunnel = bool(TUNNEL_HOSTS.get(target))
+    where = "канал по публичному адресу" if tunnel else "канал"
+    term = f"на {term_text(until - time.time())}" if until else "до новой установки"
+    if second:
+        return start + f". Такие обрывы считает Fail2Ban, поэтому {where} закрыт {term}. Проверка: cascade-check."
+    # Повторять команду сразу текст не зовёт: второй обрыв за сутки пришёл бы
+    # через секунды после первого. На сервере с адресом внутри туннеля ждать не
+    # нужно: следующая команда идёт через туннель.
+    return (start + f". Такие обрывы считает Fail2Ban сервера, поэтому {where} закрыт {term}."
+            + ("" if tunnel else " Повторите команду после этого срока.")
+            + " Второй такой обрыв за сутки закроет его до конца суток от первого. Проверка: cascade-check.")
 
 
 def call(tier: str, target: str, argv: list) -> int:
@@ -814,6 +985,14 @@ def call(tier: str, target: str, argv: list) -> int:
     problem = channel_problem(target, kind, key)
     if problem is not None:
         fail(problem, 1)
+    silent = silent_for(target)
+    if silent:
+        if break_closed(target):
+            # По закрытому публичному адресу команда не ходила: о нём сказано то, что было.
+            fail(f"{title} только что не ответил по SSH через туннель, а канал по публичному адресу закрыт "
+                 f"после обрывов до входа. Повторная попытка возможна через {silent} с. Проверка: cascade-check.", 1)
+        fail(f"{title} только что не ответил по SSH ни по публичному адресу, ни через туннель. Повторная "
+             f"попытка возможна через {silent} с. Проверка: cascade-check.", 1)
     data = b""
     if takes_input:
         if sys.stdin.isatty() and argv[:2] == ["vless-user", "bundle-import"]:
@@ -839,6 +1018,23 @@ def call(tier: str, target: str, argv: list) -> int:
     out = Relay(sys.stdout.buffer, out_terminal)
     err = Relay(sys.stderr.buffer, sys.stderr.isatty())
     route, remembered = choose_route(target)
+    # Туннель молчит: команда идёт по публичному адресу. Память «сервер не
+    # ответил» пишется, только когда не ответил и он. Запись до попытки ssh
+    # оставалась бы и после команды, которая дошла до сервера и не закончилась
+    # (срок, Ctrl+C, обрыв сеанса), и следующая получала бы отказ «не ответил».
+    unanswered = route == "silent"
+    if unanswered:
+        route = "direct"
+    if route == "direct":
+        # Публичный путь закрыт после обрывов до входа, а туннель не ответил.
+        problem = blocked(target)
+        if problem is not None:
+            mark = read_mark(target)
+            if unanswered and mark is not None and mark[2] - time.time() >= ROUTE_SILENT_SECONDS:
+                # Память короче закрытия: пока она действует, отказ следующей
+                # команде верно говорит, что публичный путь закрыт.
+                remember_silence(target, True)
+            fail(problem, 1)
     held = threading.Event()
     if route == "tunnel":
         if remembered:
@@ -848,7 +1044,7 @@ def call(tier: str, target: str, argv: list) -> int:
         else:
             prefer_tunnel(target, True)
             print(f"{title}: публичный адрес по SSH не отвечает, команда идёт через туннель.", file=sys.stderr)
-        threading.Thread(target=hold_tunnel_open, args=(held,), daemon=True).start()
+        threading.Thread(target=hold_tunnel_open, args=(held, target), daemon=True).start()
     try:
         process = subprocess.Popen(ssh_command(target, key, route), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                    stderr=subprocess.PIPE)
@@ -883,13 +1079,22 @@ def call(tier: str, target: str, argv: list) -> int:
         return 1
     if code == 255:
         # Связь по публичному адресу оборвалась посреди команды (так выглядит и
-        # заморозка TCP после первых килобайт): следующая команда пойдёт через туннель.
-        stalled = route == "direct" and bool(SESSION_RE.search(err.tail)) and bool(TUNNEL_HOSTS.get(target))
+        # заморозка TCP после первых килобайт) или до входа (заморозка на обмене
+        # ключами): следующая команда пойдёт через туннель. Раньше туннель
+        # выбирался только по строкам ssh об обрыве сеанса.
+        answered = bool(out.tail)
+        failure = failure_kind(err.tail, answered)
+        stalled = route == "direct" and failure in ("session", "break") and bool(TUNNEL_HOSTS.get(target))
         if stalled:
             prefer_tunnel(target, True)
-        print(explain_ssh_failure(target, err.tail)
+        if unanswered and failure == "unreachable":
+            remember_silence(target, True)
+        print(explain_ssh_failure(target, err.tail, answered)
               + (" Следующая команда пойдёт через туннель." if stalled else ""), file=sys.stderr)
         return 1
+    if TUNNEL_HOSTS.get(target):
+        # Сервер ответил: память о том, что он молчал по обоим путям, больше не нужна.
+        remember_silence(target, False)
     return 128 - code if code < 0 else code
 
 

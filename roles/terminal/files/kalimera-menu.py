@@ -2249,7 +2249,8 @@ def build_tree(s: Session) -> Node:
                 note="последний стабильный, с откатом"),
             act("sing-box на ENTRY и EXIT", "kalimera-deploy --resume --update-sing-box", confirm=DEPLOY_CONFIRM),
             act("Все компоненты и новые профили", "kalimera-deploy --resume --update-components",
-                confirm="Клиентов потребуется выпустить заново. " + DEPLOY_CONFIRM),
+                confirm="Клиентов AmneziaWG потребуется удалить и создать заново "
+                        "(vpn-user export не поможет). " + DEPLOY_CONFIRM),
             act("Только терминал, меню и справка", "kalimera-deploy --terminal-only"),
             act("Ход идущего deploy", "kalimera-deploy --attach"),
         ) if entry else None,
