@@ -270,6 +270,11 @@ MAX_VLESS_NAMES = 50
 MAX_JOINED_NAMES_BYTES = 500
 BUNDLE_BEGIN = "-----BEGIN KALIMERA VLESS RESERVES-----"
 BUNDLE_END = "-----END KALIMERA VLESS RESERVES-----"
+# Свой текст объявления подписки одной строкой (vless-user announce set ТЕКСТ):
+# слова уходят аргументами команды, поэтому ни одно не начинается с дефиса.
+# Предел - тот, что принимает канал с ENTRY; 200 знаков самого объявления
+# проверяет vless-user.
+ANNOUNCE_TEXT_RE = re.compile(r"(?=.{1,400}$)\s*[^\s-]\S*(?:\s+[^\s-]\S*){0,59}\s*")
 # Профили подписки устройства (vless-user profiles) в постоянном порядке.
 PROFILE_KINDS = (
     ("auto", "AUTO - этот каскад и резервный, переключение само при отказе"),
@@ -1816,6 +1821,18 @@ def build_tree(s: Session) -> Node:
                 where="front", ask=(joined, Ask("profiles", "Какие профили получат эти устройства", "multi",
                                                options=[*PROFILE_KINDS, ("common", "как у всех - общий набор (тогда другие отметки не нужны)")])),
                 preview="vless-user profiles ИМЯ,ИМЯ НАБОР|common"),
+            section(
+                "Объявление подписки в приложении",
+                act("Что приложение показывает сейчас", "vless-user announce", where="front"),
+                act("Задать свой текст",
+                    lambda answers: ["vless-user", "announce", "set", *answers["announce"].split()], where="front",
+                    ask=(Ask("announce", "Текст объявления", pattern=ANNOUNCE_TEXT_RE,
+                             hint="до 200 знаков; \\n - новая строка; слова не начинаются с дефиса"),),
+                    preview="vless-user announce set ТЕКСТ", note="увидят все устройства при обновлении подписки"),
+                act("Вернуть начальный текст", "vless-user announce preset", where="front"),
+                act("Убрать объявление", "vless-user announce off", where="front"),
+                note="текст под названием подписки: показать, задать свой, вернуть начальный, убрать",
+            ),
             section(
                 "Список «напрямую» нескольких устройств",
                 act("Открывать домены напрямую с этих устройств",

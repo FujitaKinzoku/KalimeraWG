@@ -167,6 +167,20 @@
          + front_tunnel_subscription_headers | dict2items | map(attribute='value') | map('string') | list)
         | select('search', '[\r\n]') | list | length == 0
       - (front_tunnel_subscription_headers['profile-title'] | default('') | string | length) <= 25
+      # Объявление подписки: начальный текст до 200 знаков, из управляющих
+      # знаков - только перевод строки. Файл для nginx лежит в каталоге
+      # фрагментов, который nginx сам не подключает: в conf.d или sites-enabled
+      # заголовок объявления получили бы все ответы сервера.
+      - (front_tunnel_subscription_announce | default('', true) | string | trim | length) <= 200
+      - >-
+        (front_tunnel_subscription_announce | default('', true) | string)
+        is not search('[\\x00-\\x09\\x0b-\\x1f\\x7f]')
+      - front_tunnel_subscription_announce_include is match('^/etc/nginx/snippets/[A-Za-z0-9_-]+[.]conf$')
+      - front_tunnel_subscription_announce_path is match('^/[A-Za-z0-9._/-]+[.]json$')
+      # Знак $ совпадает и перед завершающим переводом строки: он проверяется отдельно.
+      - >-
+        [front_tunnel_subscription_announce_include | string, front_tunnel_subscription_announce_path | string]
+        | select('search', '[\r\n]') | list | length == 0
       # Без кавычек YAML читает часть кодов стран как да/нет (NO - Норвегия):
       # такое значение сюда приходит не строкой из двух букв и отклоняется.
       - (front_vless_profile_flag | string) is match('^([A-Z]{2})?$')
@@ -197,7 +211,10 @@
       от 1024 и не порт Xray, каталог вида /run/kalimera-..., заголовки
       (front_tunnel_subscription_headers) - латиница без кавычек, знака $,
       квадратных скобок и обратной косой черты, profile-title не длиннее 25
-      символов. Одноразовое открытие ссылки: каталог
+      символов. Объявление подписки (front_tunnel_subscription_announce) - до
+      200 знаков, без управляющих знаков, кроме перевода строки; его файл для
+      nginx (front_tunnel_subscription_announce_include) - вида
+      /etc/nginx/snippets/ИМЯ.conf. Одноразовое открытие ссылки: каталог
       front_tunnel_subscription_open_dir вида /run/kalimera-... и не каталог
       подписок, порт привратника front_tunnel_subscription_gate_port от 1024 и
       не порт Xray или сервера подписки, запас после первого скачивания до 900
@@ -1359,6 +1376,19 @@
   changed_when: "'changed' in front_site_build.stdout_lines"
   when: front_site_active | bool
 
+# Объявление подписки (vless-user announce): файл с заголовком announce, который
+# подключает конфигурация Nginx ниже. Его записывает vless-user по сохранённому
+# выбору владельца - свой текст, начальный текст из inventory или «без
+# объявления», - поэтому deploy этот выбор не сбрасывает. Между deploy файл
+# меняет сама команда: она проверяет конфигурацию и перечитывает Nginx.
+- name: "Сборка: файл объявления подписки для Nginx"
+  ansible.builtin.command:
+    argv: ["{{ front_vless_user_command_path }}", announce, apply]
+  register: front_subscription_announce_apply
+  changed_when: "'changed' in (front_subscription_announce_apply.stdout_lines | default([]))"
+  notify: Перезагрузить Nginx FRONT
+  when: front_relay_enabled | default(false) | bool
+
 - name: "Установка: полная конфигурация Nginx (с TLS-блоком)"
   ansible.builtin.template:
     src: nginx-front.conf.j2
@@ -1424,4 +1454,10 @@
     path: "{{ front_nginx_site_link_path }}"
     state: absent
   notify: Перезагрузить Nginx FRONT
+  when: not (front_relay_enabled | default(false) | bool)
+
+- name: "Отключение: файл объявления подписки для Nginx"
+  ansible.builtin.file:
+    path: "{{ front_tunnel_subscription_announce_include }}"
+    state: absent
   when: not (front_relay_enabled | default(false) | bool)

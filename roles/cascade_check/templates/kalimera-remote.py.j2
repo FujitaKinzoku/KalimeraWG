@@ -139,6 +139,11 @@ MAX_DOMAINS = 200
 # Устройств в одной команде vless-user (create, delete, subscription, bundle) -
 # столько же, сколько принимает сама vless-user.
 MAX_NAMES = 50
+# Свой текст объявления подписки одной строкой (vless-user announce set ТЕКСТ):
+# слова команды. Длину самого объявления (200 знаков) проверяет vless-user;
+# здесь - предел с запасом на запись перевода строки как \n.
+MAX_ANNOUNCE_WORDS = 60
+MAX_ANNOUNCE_CHARS = 400
 BUNDLE_END = "-----END KALIMERA VLESS RESERVES-----"
 
 # Формы просмотра: состояние и списки, ничего не меняют и секретов не печатают.
@@ -183,7 +188,7 @@ FORMS_TEXT = """\
   exit-warp [status|check], transport-guard [status], reverse-probe [status],
   cascade-maintenance [status], kalimera-settings,
   vless-user list, vless-user status, vless-user profiles, vless-user route ДОМЕН...,
-  vless-user direct ИМЯ [check ДОМЕН...], vless-user bucket [status]
+  vless-user direct ИМЯ [check ДОМЕН...], vless-user bucket [status], vless-user announce
 Изменения, профили и ссылки - с паролем sudo:
   vless-user create ИМЯ... [direct|cdn], export ИМЯ [--direct СПИСОК],
   subscription ИМЯ... [--new] [--open [ЧАСЫ]], subscription ИМЯ... --close|--off,
@@ -192,6 +197,7 @@ FORMS_TEXT = """\
   direct ИМЯ[,ИМЯ...] add|exclude|restore ДОМЕН..., direct ИМЯ[,ИМЯ...] groups СПИСОК,
   direct ИМЯ[,ИМЯ...] reset, profiles --all НАБОР, profiles ИМЯ[,ИМЯ...] НАБОР|common, delete ИМЯ... --yes,
   bucket on [--hours ЧАСЫ]|off|check (аварийный канал через бакет),
+  announce set [ТЕКСТ]|preset|off (объявление подписки; set без текста читает его из stdin),
   exit-warp on|off|transport wireguard|masque|auto|account zerotrust|consumer|auto, self-heal run|on|off,
   kalimera-updates install kernel,
   maintenance, update-all, f2b-reset IP|--all, kalimera-secretctl seal, telegram-test,
@@ -250,8 +256,23 @@ def _listed_names(value: str) -> tuple | None:
 
 def classify_vless(rest: tuple) -> tuple | None:
     if rest in (("list",), ("list", "--json"), ("status",), ("status", "--json"), ("profiles",),
-                ("bucket",), ("bucket", "status")):
+                ("bucket",), ("bucket", "status"), ("announce",), ("announce", "show")):
         return "view", False
+    if rest[:1] == ("announce",):
+        # Объявление подписки видят все устройства: свой текст, возврат к пресету и
+        # отключение идут только ключом изменений. Служебное действие apply
+        # выполняет deploy на самом FRONT, через канал оно не идёт.
+        tail = rest[1:]
+        if tail in (("preset",), ("off",)):
+            return "admin", False
+        if tail == ("set",):
+            # Текст в несколько строк идёт в stdin.
+            return "admin", True
+        words = tail[1:]
+        if tail[:1] == ("set",) and len(words) <= MAX_ANNOUNCE_WORDS \
+                and len(" ".join(words)) <= MAX_ANNOUNCE_CHARS and not any(word.startswith("-") for word in words):
+            return "admin", False
+        return None
     if rest[:1] == ("bucket",):
         # Аварийный канал через бакет: включение, выключение и проверка бакета
         # меняют состояние FRONT или обращаются к хранилищу - только ключом изменений.

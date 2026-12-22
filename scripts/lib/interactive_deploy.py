@@ -12807,6 +12807,7 @@ FRONT_STATE_FILES = (
     "reserves.json",
     "profile-sets.json",
     "exports.json",
+    "announce.json",
 )
 FRONT_STATE_MAX_BYTES = 32 * 1024 * 1024
 # Каталог Let's Encrypt одного домена - несколько десятков объектов; предел

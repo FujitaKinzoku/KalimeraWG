@@ -376,6 +376,21 @@ SUBSCRIPTION_PROVIDER_ID_SET = (
     if "providerid" in SUBSCRIPTION_HEADERS
     else {{ 'True' if ((front_tunnel_subscription_provider_id | default('', true) | string | length) > 0) else 'False' }}
 )
+# Объявление подписки (параметр Happ announce): текст, который приложение
+# показывает под названием подписки, до 200 знаков. nginx отдаёт его заголовком
+# из отдельного файла (ANNOUNCE_INCLUDE), подключённого в обоих блоках подписки,
+# поэтому текст меняется командой vless-user announce без deploy. Выбор
+# владельца (свой текст или «без объявления») лежит в зашифрованном каталоге
+# рядом с наборами профилей; без записи действует начальный текст из inventory
+# (front_tunnel_subscription_announce). Заголовок announce в словаре владельца
+# (front_tunnel_subscription_headers) главнее: тогда файл nginx не подключает.
+ANNOUNCE_FILE = Path({{ front_tunnel_subscription_announce_path | default('/usr/local/etc/xray/subscription-announce.json') | to_json }})
+ANNOUNCE_INCLUDE = Path({{ front_tunnel_subscription_announce_include | default('/etc/nginx/snippets/kalimera-subscription-announce.conf') | to_json }})
+ANNOUNCE_PRESET = json.loads({{ front_tunnel_subscription_announce | default('', true) | string | to_json | to_json }})
+ANNOUNCE_MAX_CHARS = 200
+ANNOUNCE_FIXED = "announce" in SUBSCRIPTION_HEADERS
+NGINX = "/usr/sbin/nginx"
+NGINX_SERVICE = "nginx.service"
 
 
 def side_ui() -> KalimeraUi:
@@ -4270,6 +4285,261 @@ def command_profiles(users: list, settings: dict, target: str | None, value: str
     return 0
 
 
+# --- Объявление подписки: текст под её названием в приложении ---
+
+
+class AnnounceError(Exception):
+    """nginx не принял файл объявления: прежний файл возвращён."""
+
+
+def clean_announce(text: object) -> str:
+    """Текст объявления в том виде, в каком он уйдёт приложению; ValueError - что в нём не так.
+
+    Переводы строк сохраняются: приложение показывает объявление в несколько
+    строк. Пробелы в конце строк и пустые строки по краям убираются.
+    """
+    if not isinstance(text, str):
+        raise ValueError("текст не разобран")
+    lines = [line.rstrip() for line in text.replace("\r\n", "\n").replace("\r", "\n").replace("\t", " ").split("\n")]
+    while lines and not lines[0].strip():
+        lines.pop(0)
+    while lines and not lines[-1]:
+        lines.pop()
+    cleaned = "\n".join(lines)
+    if not cleaned:
+        raise ValueError("текст пуст")
+    if any(char != "\n" and (ord(char) < 32 or 127 <= ord(char) < 160 or 0xD800 <= ord(char) <= 0xDFFF)
+           for char in cleaned):
+        raise ValueError("в тексте есть управляющие знаки")
+    if len(cleaned) > ANNOUNCE_MAX_CHARS:
+        raise ValueError(f"в тексте {len(cleaned)} знаков, а приложение показывает не больше {ANNOUNCE_MAX_CHARS}")
+    return cleaned
+
+
+def load_announce() -> dict:
+    """{"mode": "preset" | "custom" | "off", "text": свой текст}; нет записи или она испорчена - пресет."""
+    try:
+        raw = json.loads(ANNOUNCE_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError, UnicodeDecodeError):
+        raw = None
+    if isinstance(raw, dict) and raw.get("schema") == 1:
+        if raw.get("mode") == "off":
+            return {"mode": "off", "text": ""}
+        if raw.get("mode") == "custom":
+            try:
+                return {"mode": "custom", "text": clean_announce(raw.get("text"))}
+            except ValueError:
+                pass
+    return {"mode": "preset", "text": ""}
+
+
+def announce_preset() -> str:
+    """Начальный текст из inventory; пустой или негодный - пресета нет."""
+    try:
+        return clean_announce(ANNOUNCE_PRESET)
+    except ValueError:
+        return ""
+
+
+def announce_text(state: dict | None = None) -> str:
+    """Текст, который подписка отдаёт приложению; пустой - объявления нет."""
+    state = state if state is not None else load_announce()
+    if state["mode"] == "custom":
+        return state["text"]
+    return announce_preset() if state["mode"] == "preset" else ""
+
+
+def announce_include(text: str) -> bytes:
+    """Файл для nginx: заголовок announce в виде «base64:...» либо одно пояснение.
+
+    В base64 уходит любой текст: кириллица, эмодзи и переводы строк в заголовке
+    HTTP иначе не передать, а в алфавите base64 нет знаков, которые могли бы
+    закрыть строку в конфигурации nginx.
+    """
+    lines = ["# Объявление подписки (vless-user announce). Файл записывает vless-user: правки вручную будут заменены."]
+    if text:
+        lines.append('add_header announce "base64:' + base64.b64encode(text.encode("utf-8")).decode("ascii") + '";')
+    return ("\n".join(lines) + "\n").encode("utf-8")
+
+
+def write_announce_include(text: str) -> bool:
+    """Записать файл объявления для nginx; True - содержимое изменилось."""
+    payload = announce_include(text)
+    try:
+        if ANNOUNCE_INCLUDE.read_bytes() == payload:
+            return False
+    except OSError:
+        pass
+    atomic_write(ANNOUNCE_INCLUDE, payload, 0o644, (0, 0))
+    return True
+
+
+def publish_announce(text: str) -> str:
+    """Отдать текст nginx: записать файл, проверить конфигурацию, перечитать её.
+
+    "same" - файл уже такой; "live" - nginx перечитал конфигурацию; "later" -
+    файл записан, но nginx сейчас не запущен или не перечитал её. Файл, с
+    которым nginx не принимает конфигурацию, не остаётся: возвращается прежний,
+    иначе nginx не поднялся бы после перезагрузки сервера.
+    """
+    try:
+        previous = ANNOUNCE_INCLUDE.read_bytes()
+    except OSError:
+        previous = None
+    if not write_announce_include(text):
+        return "same"
+    if not (os.path.isfile(NGINX) and os.access(NGINX, os.X_OK)):
+        return "later"
+    check = subprocess.run([NGINX, "-t", "-q"], capture_output=True, text=True, check=False)
+    if check.returncode != 0:
+        if previous is None:
+            ANNOUNCE_INCLUDE.unlink(missing_ok=True)
+        else:
+            atomic_write(ANNOUNCE_INCLUDE, previous, 0o644, (0, 0))
+        problem = [line.strip() for line in check.stderr.splitlines() if line.strip()]
+        raise AnnounceError(problem[0][:300] if problem else "причина не названа")
+    if subprocess.run([SYSTEMCTL, "is-active", "--quiet", NGINX_SERVICE], check=False).returncode != 0:
+        return "later"
+    return "live" if subprocess.run([SYSTEMCTL, "reload", NGINX_SERVICE], check=False).returncode == 0 else "later"
+
+
+def read_announce_text() -> str:
+    """Текст объявления из stdin: в терминале - до Ctrl+D, от программы - целиком."""
+    if sys.stdin.isatty():
+        say("INFO", "Введите текст объявления (можно в несколько строк) и завершите ввод сочетанием Ctrl+D на "
+                    "пустой строке.")
+    data = sys.stdin.buffer.read(4097)
+    if len(data) > 4096:
+        fail("Текст объявления слишком длинный. Ничего не изменено.", 2)
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError:
+        fail("Текст объявления должен быть в UTF-8. Ничего не изменено.", 2)
+
+
+def announce_delivery() -> str:
+    """Когда устройства увидят новый текст."""
+    often = f"само раз в {SUBSCRIPTION_UPDATE_HOURS} ч при включённом подключении" if SUBSCRIPTION_UPDATE_HOURS \
+        else "при включённом подключении"
+    return f"устройство увидит текст при обновлении подписки: {often} или вручную в приложении"
+
+
+def announce_screen(ui: KalimeraUi, settings: dict) -> list:
+    """vless-user announce: что подписка показывает под своим названием и как это поменять."""
+    state = load_announce()
+    preset = announce_preset()
+    active = subscription_domain(settings) is not None
+    if ANNOUNCE_FIXED:
+        mode, text = "fixed", SUBSCRIPTION_HEADERS["announce"]
+    else:
+        mode, text = state["mode"], announce_text(state)
+    if not ui.fancy:
+        # Другой программе: вид объявления, длина и текст по строкам.
+        return [f"mode\t{mode}", f"chars\t{len(text)}"] + [f"text\t{line}" for line in text.split("\n") if text]
+    source = {
+        "fixed": ("заголовок announce из inventory (front_tunnel_subscription_headers); команда его не меняет", "INFO"),
+        "preset": ("начальный текст (пресет)" if preset else "пресет пуст: объявления нет", "OK" if preset else "OFF"),
+        "custom": ("свой текст", "OK"),
+        "off": ("выключено: объявления нет", "OFF"),
+    }[mode]
+    rows = [("Источник", *source)]
+    if text and mode != "fixed":
+        rows.append(("Длина", f"{len(text)} из {ANNOUNCE_MAX_CHARS} знаков", ""))
+    if not active:
+        rows.append(("Подписка", "на этом FRONT выключена: объявление показывать негде", "WARN"))
+    out = ui.header("объявление подписки", "FRONT") + ui.section("СЕЙЧАС") + ui.rows(rows)
+    if text:
+        out += ui.section("ТЕКСТ") + ["  " + ui.paint(line, "strong") for line in text.split("\n")]
+    if preset and mode in ("custom", "off"):
+        out += ui.section("ПРЕСЕТ") + ["  " + ui.paint(line, "muted") for line in preset.split("\n")]
+    hints = [
+        "свой текст одной строкой: vless-user announce set ТЕКСТ (новая строка - \\n)",
+        "в несколько строк: vless-user announce set, затем текст и Ctrl+D",
+        "вернуть начальный текст: vless-user announce preset",
+        "убрать объявление: vless-user announce off",
+        announce_delivery(),
+    ]
+    title = "приложение показывает объявление под названием подписки" if text else "объявления в подписке нет"
+    return out + [""] + ui.box("INFO" if text else "OFF", title, hints)
+
+
+def command_announce(settings: dict, action: str, words: list, pasted: str | None) -> int:
+    """vless-user announce: показать объявление подписки, задать свой текст, вернуть пресет, убрать."""
+    if words and action != "set":
+        fail("vless-user announce · vless-user announce set [ТЕКСТ] · vless-user announce preset · "
+             "vless-user announce off", 2)
+    if action == "apply":
+        # Deploy: файл для nginx по сохранённому выбору. Конфигурацию проверяет и
+        # перечитывает сама роль, поэтому здесь только запись.
+        hidden = ANNOUNCE_FIXED or subscription_domain(settings) is None
+        print("changed" if write_announce_include("" if hidden else announce_text()) else "unchanged")
+        return 0
+    if action == "show":
+        ui = KalimeraUi()
+        ui.out(announce_screen(ui, settings))
+        return 0
+    if ANNOUNCE_FIXED:
+        fail("Объявление задано в inventory заголовком announce (front_tunnel_subscription_headers): команда его "
+             "не меняет. Уберите заголовок из словаря и выполните на ENTRY kalimera-deploy --resume.", 2)
+    if subscription_domain(settings) is None:
+        fail("Подписка на этом FRONT выключена: объявление показывать негде. Ничего не изменено.", 2)
+    if action == "set":
+        try:
+            wanted = {"mode": "custom", "text": clean_announce(" ".join(words).replace("\\n", "\n") if words
+                                                               else (pasted or ""))}
+        except ValueError as error:
+            fail(f"Объявление не принято: {error}. Ничего не изменено.", 2)
+    else:
+        wanted = {"mode": action, "text": ""}
+    before = load_announce()
+    try:
+        kept = ANNOUNCE_FILE.read_bytes()
+    except OSError:
+        kept = None
+    if wanted["mode"] == "preset":
+        ANNOUNCE_FILE.unlink(missing_ok=True)
+    else:
+        value = {"schema": 1, "mode": wanted["mode"]}
+        if wanted["mode"] == "custom":
+            value["text"] = wanted["text"]
+        atomic_write(ANNOUNCE_FILE, (json.dumps(value, ensure_ascii=False, indent=2) + "\n").encode("utf-8"),
+                     0o600, (0, 0))
+    text = announce_text(wanted)
+    try:
+        outcome = publish_announce(text)
+    except AnnounceError as error:
+        # Выбор возвращается вместе с файлом: запись и то, что отдаёт nginx, не расходятся.
+        if kept is None:
+            ANNOUNCE_FILE.unlink(missing_ok=True)
+        else:
+            atomic_write(ANNOUNCE_FILE, kept, 0o600, (0, 0))
+        fail(f"nginx не принял конфигурацию с новым объявлением ({error}). Ничего не изменено.")
+    if wanted == before and outcome == "same":
+        say("OFF", "Изменений нет.")
+        return 0
+    try:
+        seal_runtime()
+    except (OSError, subprocess.CalledProcessError):
+        say("WARN", "ВНИМАНИЕ: выбор объявления не сохранён в зашифрованном пакете: после перезагрузки FRONT "
+                    "вернётся прежний. Проверьте: sudo kalimera-secretctl seal")
+    if wanted["mode"] == "custom":
+        say("OK", f"Объявление подписки - свой текст, {len(text)} из {ANNOUNCE_MAX_CHARS} знаков:\n{text}")
+    elif wanted["mode"] == "off":
+        say("OK", "Объявление из подписки убрано. Вернуть начальный текст: vless-user announce preset.")
+    elif text:
+        say("OK", f"Объявление подписки - начальный текст, {len(text)} из {ANNOUNCE_MAX_CHARS} знаков:\n{text}")
+    else:
+        say("OK", "Свой текст убран. Начального текста в inventory нет (front_tunnel_subscription_announce): "
+                  "объявления в подписке нет.")
+    if outcome == "later":
+        say("WARN", "Файл объявления записан, но nginx сейчас не запущен или не перечитал конфигурацию: подписка "
+                    "начнёт отдавать новый текст после kalimera-deploy --resume на ENTRY.")
+    else:
+        delivery = announce_delivery()
+        say("INFO", delivery[:1].upper() + delivery[1:] + ".")
+    return 0
+
+
 def command_bucket(settings: dict, action: str, hours: int | None) -> int:
     """vless-user bucket: состояние аварийного канала через бакет, включение и выключение.
 
@@ -4377,6 +4647,14 @@ def main() -> int:
     bucket.add_argument("action", nargs="?", default="status", choices=("status", "on", "off", "check"))
     bucket.add_argument("--hours", type=int, default=None, metavar="ЧАСЫ",
                         help="с on: выключить канал самому через столько часов")
+    announce = subparsers.add_parser(
+        "announce",
+        help="объявление подписки (текст под её названием в приложении): set [ТЕКСТ], preset, off",
+    )
+    # apply - служебное действие deploy: записать файл для nginx по сохранённому выбору.
+    announce.add_argument("action", nargs="?", default="show", choices=("show", "set", "preset", "off", "apply"))
+    announce.add_argument("words", nargs="*", metavar="ТЕКСТ",
+                          help="с set: свой текст одной строкой (\\n - перевод строки); без текста он читается из stdin")
     subparsers.add_parser("subscription-refresh", help=argparse.SUPPRESS)
     receive = subparsers.add_parser("client-direct-receive", help=argparse.SUPPRESS)
     receive.add_argument("--no-seal", action="store_true")
@@ -4409,6 +4687,7 @@ def main() -> int:
     # резервов - тоже: пока владелец вставляет блок, другие команды не ждут.
     received = read_client_direct_input(args.base64) if args.command == "client-direct-receive" else None
     pasted = read_bundle_text() if args.command == "bundle-import" else None
+    typed = read_announce_text() if args.command == "announce" and args.action == "set" and not args.words else None
     with LOCK_FILE.open("w", encoding="utf-8") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         state = load_json(USERS_FILE)
@@ -4525,6 +4804,8 @@ def main() -> int:
             return 0
         if args.command == "bucket":
             return command_bucket(settings, args.action, args.hours)
+        if args.command == "announce":
+            return command_announce(settings, args.action, args.words, typed)
         if args.command == "sync":
             changed = sync_config(users)
             bucket_changed = sync_bucket_config(users, settings)
