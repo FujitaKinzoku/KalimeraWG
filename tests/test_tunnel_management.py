@@ -711,10 +711,16 @@ class InstallerTunnelTests(unittest.TestCase):
             "Host 198.51.100.20\n    HostName 10.77.0.1\n    HostKeyAlias [198.51.100.20]:56777\n"
             "Host 198.51.100.40\n    HostName 10.78.0.1\n    HostKeyAlias 198.51.100.40\n"))
         self.assertEqual(config.stat().st_mode & 0o777, 0o600)
-        # Остальные параметры ssh - те же, что задаёт ansible.cfg.
-        self.assertEqual(os.environ["ANSIBLE_SSH_ARGS"], f"-F {config} -o ControlMaster=auto -o ControlPersist=60s")
-        self.assertIn("ssh_args = -o ControlMaster=auto -o ControlPersist=60s",
-                      (ROOT / "ansible.cfg").read_text(encoding="utf-8"))
+        # Остальные параметры ssh - те же, что задаёт ansible.cfg, включая проверку
+        # связи ServerAlive: и через туннель пропавший сервер замечается за минуту.
+        shared = next(
+            line.split("=", 1)[1].strip()
+            for line in (ROOT / "ansible.cfg").read_text(encoding="utf-8").splitlines()
+            if line.startswith("ssh_args")
+        )
+        self.assertEqual(os.environ["ANSIBLE_SSH_ARGS"], f"-F {config} {shared}")
+        self.assertTrue(shared.startswith("-o ControlMaster=auto -o ControlPersist=60s"), shared)
+        self.assertIn("-o ServerAliveInterval=15 -o ServerAliveCountMax=4", shared)
         # Роли узнают о таких серверах и не меняют конфигурацию их туннеля.
         self.assertEqual(MODULE.deferred_arguments(), [
             "-e", json.dumps({"kalimera_tunnel_managed_hosts": ["exit-managed", "exit-standby-managed"]})])
