@@ -112,10 +112,9 @@ def telegram_credentials_valid(token: str, chat_id: str) -> bool:
 
 def telegram_api_result(token: str, method: str) -> object | None:
     """Вызвать безопасный метод Bot API, не включая токен в сообщения ошибок."""
-    request = urllib.request.Request(
-        f"https://api.telegram.org/bot{token}/{method}",
-        headers={"User-Agent": "KalimeraWG-Installer/1"},
-    )
+    # Заголовок User-Agent - обычный для библиотеки: название проекта сторонним
+    # службам не сообщается.
+    request = urllib.request.Request(f"https://api.telegram.org/bot{token}/{method}")
     try:
         with urllib.request.urlopen(request, timeout=15) as response:
             payload = json.load(response)
@@ -6102,6 +6101,8 @@ EXIT_SLOTS: tuple[ExitSlot, ...] = (
 )
 # Значение ключа --replace-exit без имени места: установщик спросит сам.
 REPLACE_EXIT_ASK = "ask"
+# Место, которое заменил этот запуск (replace_exit); пусто - замены не было.
+REPLACED_EXIT_SLOT = ""
 
 
 def exit_slot(name: str) -> ExitSlot:
@@ -6464,7 +6465,10 @@ def replace_exit(
     замена без него разрешена только поверх inventory, применённого целиком.
     skip_allowed - команда дана с ключом --skip-unreachable, вопроса об этом нет.
     """
+    global REPLACED_EXIT_SLOT
     slot = exit_slot(target)
+    # Место запоминается для итога: имя из ключа команды может быть словом ask.
+    REPLACED_EXIT_SLOT = slot.name
     reserve = slot.name != "primary"
     prefix = f"entry_{slot.name}_exit_"
     hosts_path = production / "hosts.yml"
@@ -9501,9 +9505,9 @@ def _version_key(tag: str) -> tuple[int, ...]:
 
 
 def _http_get(url: str, *, accept: str = "application/octet-stream") -> bytes:
-    request = urllib.request.Request(
-        url, headers={"User-Agent": "KalimeraWG", "Accept": accept}
-    )
+    # User-Agent без названия проекта: GitHub и Launchpad получали бы связку «адрес
+    # контроллера - название средства». API GitHub требует только, чтобы он был.
+    request = urllib.request.Request(url, headers={"User-Agent": "curl/8.5.0", "Accept": accept})
     with urllib.request.urlopen(request, timeout=30) as response:  # noqa: S310
         return response.read()
 
@@ -14998,6 +15002,36 @@ def single_switch_arguments(switch: FeatureSwitch) -> argparse.Namespace:
     return argparse.Namespace(**values)
 
 
+def replaced_exit_summary(name: str) -> str:
+    """Итог замены EXIT: названо то место, которое заменили.
+
+    Раньше итог всегда говорил «Основной EXIT заменён» - и после замены
+    резервного или третьего сервера, с советом ждать возврата трафика на
+    основной, которого замена не касалась.
+    """
+    slot = next((item for item in EXIT_SLOTS if item.name == name), EXIT_SLOTS[0])
+    title = slot.who[0].upper() + slot.who[1:]
+    common = (
+        "Туннель до нового сервера работает с новыми ключами; клиентские конфиги не изменились. "
+    )
+    tail = (
+        "Прежний сервер удалите у хостера: на нём остались прежние ключи туннеля, его "
+        "доля ключа хранилища и копия состояния контроллера."
+    )
+    if slot.name == "primary":
+        middle = (
+            "Если трафик шёл через резервный EXIT, он вернётся на основной сам через 15 минут; если "
+            "путь был закреплён командой exit-path use, верните автоматику: exit-path auto. "
+        )
+    else:
+        drill = "exit-path drill" if slot.name == "standby" else f"exit-path drill {slot.name}"
+        middle = (
+            f"Путь через {slot.who} снова в резерве: его состояние - exit-path status, учебное "
+            f"переключение - {drill}. "
+        )
+    return f"{title} заменён, каскад проверен. " + common + middle + tail
+
+
 def report_feature_completion(runs: list[argparse.Namespace]) -> bool:
     """Сообщить после deploy итог каждой команды, которая меняла функции каскада.
 
@@ -15034,14 +15068,7 @@ def report_feature_completion(runs: list[argparse.Namespace]) -> bool:
                 "и резервный EXIT. Отключённый сервер удалите у хостера."
             )
         elif args.replace_exit:
-            print(
-                "Основной EXIT заменён, каскад проверен. Туннель до нового сервера работает "
-                "с новыми ключами; клиентские конфиги не изменились. Если трафик шёл через "
-                "резервный EXIT, он вернётся на основной сам через 15 минут; если путь был "
-                "закреплён командой exit-path use, верните автоматику: exit-path auto. "
-                "Прежний сервер удалите у хостера: на нём остались прежние ключи туннеля, его "
-                "доля ключа хранилища и копия состояния контроллера."
-            )
+            print(replaced_exit_summary(REPLACED_EXIT_SLOT or str(args.replace_exit)))
         elif args.enable_fallback_transport:
             print(
                 "Запасной транспорт туннеля установлен, каскад проверен. Сейчас туннель "

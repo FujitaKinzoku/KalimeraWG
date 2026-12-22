@@ -1301,5 +1301,133 @@ class Front01RollbackDoesNotRestartXrayForNothing(vless_cascade_case()):
         self.assertLess(body.index("XRAY_RESTARTED = True"), body.index('"restart", SERVICE'))
 
 
+class DeployB04ReplacedExitIsNamedByItsPlace(unittest.TestCase):
+    """DEPLOY-B-04. Итог замены EXIT всегда говорил «Основной EXIT заменён»."""
+
+    def test_summary_names_the_replaced_place(self) -> None:
+        deploy = proxy_base.MODULE
+        primary = deploy.replaced_exit_summary("primary")
+        self.assertTrue(primary.startswith("Основной EXIT заменён, каскад проверен."))
+        self.assertIn("вернётся на основной сам через 15 минут", primary)
+        standby = deploy.replaced_exit_summary("standby")
+        self.assertTrue(standby.startswith("Резервный EXIT заменён, каскад проверен."))
+        self.assertNotIn("Основной EXIT заменён", standby)
+        self.assertNotIn("вернётся на основной", standby)
+        self.assertIn("exit-path drill.", standby)
+        third = deploy.replaced_exit_summary("third")
+        self.assertTrue(third.startswith("Третий EXIT заменён, каскад проверен."))
+        self.assertIn("exit-path drill third", third)
+        for text in (primary, standby, third):
+            self.assertIn("Прежний сервер удалите у хостера", text)
+
+    def test_place_chosen_by_the_question_reaches_the_summary(self) -> None:
+        source = (ROOT / "scripts/lib/interactive_deploy.py").read_text(encoding="utf-8")
+        body = source[source.index("def replace_exit("):][:1800]
+        self.assertIn("REPLACED_EXIT_SLOT = slot.name", body)
+        self.assertIn("print(replaced_exit_summary(REPLACED_EXIT_SLOT or str(args.replace_exit)))", source)
+
+
+class Net05RussianNetworkListIsChecked(proxy_base.ShellCase):
+    """NET-05, NET-09, F23. Список российских сетей проверялся только по числу строк.
+
+    Набор ru решает, какой трафик выходит с адреса ENTRY. Строка 0.0.0.0/1 среди
+    обычных проходила проверку, и зарубежный трафик шёл с ENTRY. Перенаправление
+    curl на http не запрещалось, размер ответа не ограничивался, а набор
+    наполнялся запуском ipset на каждую из тысяч сетей.
+    """
+
+    tools = ("ipset", "install")
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.cache = self.dir / "ru.zone"
+        self.source = self.dir / "list.txt"
+        curl = self.fakebin / "curl"
+        quote = proxy_base.shlex.quote
+        curl.write_text(
+            "#!/usr/bin/env bash\n"
+            f"printf 'curl %s\\n' \"$*\" >>{quote(str(self.calls))}\n"
+            'out=""; while (( $# )); do [[ "$1" != --output ]] || out="$2"; shift; done\n'
+            f"cp {quote(str(self.source))} \"$out\"\n",
+            encoding="utf-8",
+        )
+        curl.chmod(0o755)
+        text = proxy_base.render(
+            ROOT / "roles/entry_routing/templates/awg-ru-zone-update.sh.j2",
+            entry_ru_zone_primary_url="https://lists.example.org/ru.zone",
+            entry_ru_zone_fallback_url="https://mirror.example.org/ru.zone",
+            entry_ru_zone_cache_path=str(self.cache),
+            entry_ru_zone_min_networks=5,
+        )
+        self.program = self.install("awg-ru-zone-update", text)
+
+    def networks(self, *extra: str) -> None:
+        lines = [f"5.{index}.0.0/16" for index in range(8)] + list(extra)
+        self.source.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    def test_good_list_is_loaded_by_one_ipset_process(self) -> None:
+        self.networks("# комментарий", "", "10.0.0.300/24", "1.2.3.4/33")
+        result = self.execute(self.program)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        loaded = (self.dir / "ipset-restore.txt").read_text(encoding="utf-8")
+        self.assertEqual(loaded.count("add ru_tmp "), 8)
+        self.assertNotIn("10.0.0.300", loaded)
+        self.assertNotIn("/33", loaded)
+        self.assertEqual(len(self.call_lines("ipset add")), 0)
+        self.assertEqual(len(self.call_lines("ipset restore")), 1)
+        self.assertEqual(len(self.call_lines("ipset swap ru_tmp ru")), 1)
+
+    def test_network_wider_than_a_slash_eight_refuses_the_whole_list(self) -> None:
+        for wide in ("0.0.0.0/1", "128.0.0.0/2", "64.0.0.0/7"):
+            with self.subTest(network=wide):
+                self.calls.write_text("", encoding="utf-8")
+                self.networks(wide)
+                result = self.execute(self.program)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn("сеть шире /8", result.stderr)
+                self.assertIn(wide, result.stderr)
+                # Прежний набор и кэш не тронуты.
+                self.assertEqual(self.call_lines("ipset swap"), [])
+                self.assertEqual(self.call_lines("install"), [])
+
+    def test_list_is_taken_over_https_only_and_bounded(self) -> None:
+        self.networks()
+        self.execute(self.program)
+        fetch = self.call_lines("curl")[0]
+        self.assertIn("--proto =https --proto-redir =https", fetch)
+        self.assertIn("--max-filesize 4194304", fetch)
+
+
+class Secdeps09ProjectNameIsNotSentToThirdParties(unittest.TestCase):
+    """SECDEPS-09. Серверы и установщик называли проект в User-Agent запросов к сторонним службам."""
+
+    def test_no_request_carries_the_project_name(self) -> None:
+        updates = (ROOT / "roles/operations/templates/kalimera-updates.sh.j2").read_text(encoding="utf-8")
+        self.assertNotRegex(updates, r"-A\s+KalimeraWG")
+        self.assertGreaterEqual(updates.count("curl -fsS --max-time 15"), 4)
+        installer = (ROOT / "scripts/lib/interactive_deploy.py").read_text(encoding="utf-8")
+        self.assertNotRegex(installer, r'"User-Agent":\s*"KalimeraWG')
+
+
+class Health06TelegramTokenStaysInTheVault(unittest.TestCase):
+    """HEALTH-06, F19. Шаблон с токеном бота заменял ссылку в хранилище файлом на диске."""
+
+    def test_template_follows_the_link_into_the_runtime_vault(self) -> None:
+        tasks = yaml.load(
+            (ROOT / "roles/operations/tasks/main.yml").read_text(encoding="utf-8"), Loader=_AnsibleYaml
+        )
+        task = next(
+            item for item in tasks
+            if isinstance(item.get("ansible.builtin.template"), dict)
+            and item["ansible.builtin.template"].get("src") == "telegram-monitor.env.j2"
+        )
+        self.assertIs(task["ansible.builtin.template"].get("follow"), True)
+        self.assertEqual(task["ansible.builtin.template"]["mode"], "0600")
+        self.assertIs(task.get("no_log"), True)
+        # Путь файла - единственное отображение хранилища, которое является файлом, а не каталогом.
+        mappings = (ROOT / "roles/runtime_secrets/templates/config.json.j2").read_text(encoding="utf-8")
+        self.assertIn("{'source': '/etc/awg-telegram-monitor.env', 'target': 'telegram/monitor.env'}", mappings)
+
+
 if __name__ == "__main__":
     unittest.main()

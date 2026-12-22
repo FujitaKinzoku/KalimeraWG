@@ -11,8 +11,11 @@ readonly TMP_SET=ru_tmp
 tmp="$(mktemp /run/awg-ru-zone.XXXXXX)"
 trap 'rm -f -- "$tmp"' EXIT
 
+# Список решает, какой трафик выходит с адреса ENTRY, поэтому он берётся только
+# по HTTPS (и перенаправление на http не принимается) и не больше 4 МиБ.
 fetch() {
     curl --fail --silent --show-error --location \
+        --proto '=https' --proto-redir '=https' --max-filesize 4194304 \
         --retry 2 --retry-delay 2 --connect-timeout 10 --max-time 60 \
         --output "$tmp" "$1"
 }
@@ -26,24 +29,35 @@ if ! fetch "$PRIMARY_URL" && ! fetch "$FALLBACK_URL"; then
     fi
 fi
 
-valid_count="$({
-    sed -E 's/[[:space:]]*#.*$//; /^[[:space:]]*$/d' "$tmp" |
-        grep -Ec '^([0-9]{1,3}\.){3}[0-9]{1,3}/([0-9]|[12][0-9]|3[0-2])$'
-} || true)"
+# Сети, которые принимает ipset: октеты 0-255, префикс 1-32.
+readonly OCTET='(25[0-5]|2[0-4][0-9]|1?[0-9]{1,2})'
+networks="$(mktemp /run/awg-ru-zone-networks.XXXXXX)"
+trap 'rm -f -- "$tmp" "$networks"' EXIT
+sed -E 's/[[:space:]]*#.*$//; /^[[:space:]]*$/d' "$tmp" |
+    { grep -E "^($OCTET\\.){3}$OCTET/([1-9]|[12][0-9]|3[0-2])\$" || true; } >"$networks"
+valid_count="$(wc -l <"$networks")"
 
 if (( valid_count < MIN_NETWORKS )); then
     echo "Проверка списка российских сетей не пройдена: записей - ${valid_count}" >&2
     exit 1
 fi
+# Сеть шире /8 российской быть не может: такая строка (0.0.0.0/1 среди обычных)
+# объявила бы российской половину интернета, и зарубежный трафик пошёл бы с
+# адреса ENTRY. Список с ней не принимается целиком, действует прежний набор.
+too_wide="$(grep -E '/[1-7]$' "$networks" | head -n 3 | paste -sd ' ' - || true)"
+if [[ -n "$too_wide" ]]; then
+    echo "Проверка списка российских сетей не пройдена: сеть шире /8 ($too_wide). Набор оставлен прежним." >&2
+    exit 1
+fi
 
 ipset create "$RU_SET" hash:net family inet maxelem 65536 -exist
 ipset create "$TMP_SET" hash:net family inet maxelem 65536 -exist
-ipset flush "$TMP_SET"
-
-while IFS= read -r net; do
-    [[ "$net" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}/([0-9]|[12][0-9]|3[0-2])$ ]] || continue
-    ipset add "$TMP_SET" "$net" -exist
-done < <(sed -E 's/[[:space:]]*#.*$//; /^[[:space:]]*$/d' "$tmp")
+# Набор наполняется одной командой, а не запуском ipset на каждую из тысяч сетей;
+# не загрузившийся целиком набор рабочий не подменяет.
+{
+    printf 'flush %s\n' "$TMP_SET"
+    sed "s/^/add $TMP_SET /" "$networks"
+} | ipset restore -exist
 
 ipset swap "$TMP_SET" "$RU_SET"
 ipset flush "$TMP_SET"
@@ -58,12 +72,10 @@ reality_zone_tmp="$(mktemp /run/awg-ru-zone-reality.XXXXXX)"
 # Список российских подсетей - десятки тысяч записей; передача через
 # --argjson (аргумент командной строки) упирается в лимит ОС на длину argv
 # ("Argument list too long"). Собираем JSON одним jq-вызовом через stdin.
-sed -E 's/[[:space:]]*#.*$//; /^[[:space:]]*$/d' "$tmp" |
-    grep -E '^([0-9]{1,3}\.){3}[0-9]{1,3}/([0-9]|[12][0-9]|3[0-2])$' |
-    jq -R -s '
+jq -R -s '
         (split("\n") | map(select(length > 0))) as $networks |
         {"version": 1, "rules": (if ($networks | length) > 0 then [{"ip_cidr": $networks}] else [] end)}
-    ' >"$reality_zone_tmp"
+    ' <"$networks" >"$reality_zone_tmp"
 if [[ ! -f "$REALITY_RU_ZONE_RULE_SET" ]] || ! cmp --silent "$reality_zone_tmp" "$REALITY_RU_ZONE_RULE_SET"; then
     install -o root -g root -m 0644 "$reality_zone_tmp" "$REALITY_RU_ZONE_RULE_SET"
 fi

@@ -472,6 +472,10 @@
     mode: "0700"
   when: awg_telegram_monitor_enabled | bool
 
+# follow: файл с токеном бота - ссылка в хранилище секретов в памяти. Без follow
+# шаблон при каждом deploy заменял ссылку обычным файлом на диске: токен лежал на
+# постоянном носителе, пока роль секретов не забирала его обратно, а проверка
+# хранилища в это время не проходила.
 - name: "Установка: администрирование - этап 17"
   ansible.builtin.template:
     src: telegram-monitor.env.j2
@@ -479,6 +483,7 @@
     owner: root
     group: root
     mode: "0600"
+    follow: true
   when: awg_telegram_monitor_enabled | bool
   no_log: true
 
