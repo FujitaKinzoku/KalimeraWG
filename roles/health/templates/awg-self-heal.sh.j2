@@ -93,6 +93,11 @@ classify() {
             plan_action=ssh ;;
         'пороговое хранилище 2-of-N открыто и аутентифицировано')
             plan_action=secrets_unlock ;;
+        'изменения хранилища секретов сохранены в зашифрованном пакете')
+            # Сохранение не удалось, пока второй сервер не отдавал долю ключа.
+            # Раньше его никто не повторял: изменение ждало в памяти, пока о нём
+            # вспомнит администратор, и пропадало при неплановой перезагрузке.
+            plan_action=secrets_seal ;;
         'таймер аудита сервера')
             plan_action=timer_audit ;;
         'таймер мониторинга Telegram')
@@ -350,7 +355,7 @@ exit_path_uses_standby() {
 # хранилище остановленный SSH и выключенный UFW иначе не возвращались бы.
 readonly -a action_order=(
     disk_cleanup time_sync
-    kernel_module sysctl ufw_enable ufw_logging_off ssh fail2ban secrets_unlock
+    kernel_module sysctl ufw_enable ufw_logging_off ssh fail2ban secrets_unlock secrets_seal
     awg_client awg_legacy awg_mobile transit transit_standby transit_third local_peers ru_zone sing_box routing
     mobile_firewall_apply mobile_firewall_remove client_port_sync unbound unbound_infra ru_dns_sync
     domain_sync dnsmasq
@@ -364,6 +369,7 @@ action_title() {
         disk_cleanup) echo 'очистка кэша пакетов' ;;
         time_sync) echo 'перезапуск службы синхронизации времени' ;;
         secrets_unlock) echo 'открытие хранилища секретов' ;;
+        secrets_seal) echo 'сохранение хранилища секретов в зашифрованный пакет' ;;
         kernel_module) echo 'сборка модуля AmneziaWG под установленные ядра' ;;
         sysctl) echo 'повторное применение параметров ядра' ;;
         ufw_enable) echo 'включение UFW' ;;
@@ -458,6 +464,20 @@ run_action() {
                 systemctl start {{ runtime_secrets_service_name | default('kalimera-secrets-unlock.service') | quote }}
             else
                 # Хранилище открыто, но проверку не проходит: это не сбой запуска.
+                return 2
+            fi
+            ;;
+        secrets_seal)
+            # Только открытое и проверенное хранилище: seal записывает в пакет весь
+            # каталог в памяти, и у закрытого или неполного каталога пакет был бы
+            # заменён его содержимым. Проверка та же, что при загрузке (--boot):
+            # с файлом, оставшимся на диске на месте ссылки, сервер работает, а
+            # строгая проверка не проходит. С ней сохранение в таком состоянии не
+            # выполнялось ни разу, и отметка оставалась при вернувшемся соседе.
+            # Каталог в памяти при этом полон, а оставшийся файл seal не читает.
+            if {{ runtime_secrets_ctl_path | default('/usr/local/sbin/kalimera-secretctl') | quote }} verify --boot >/dev/null 2>&1; then
+                {{ runtime_secrets_ctl_path | default('/usr/local/sbin/kalimera-secretctl') | quote }} seal >/dev/null || return 1
+            else
                 return 2
             fi
             ;;
@@ -586,9 +606,18 @@ now_text() { date -u '+%Y-%m-%d %H:%M UTC'; }
 
 # Ночное обслуживание повторяется не чаще раза в шесть часов: оно ставит пакеты и
 # идёт минуты, а повторять его каждый час незачем.
+# Сохранение хранилища секретов повторяется не чаще раза за 25 часов. Каждая
+# попытка - SSH-соединение к каждому держателю доли. Держатель, который отвечает,
+# но обрывает соединение до входа, считает его неудачным входом, а адресов
+# серверов каскада в ignoreip его Fail2Ban нет. Порог - три неудачи за 24 часа
+# (fail2ban_sshd в inventory): повтор в каждом цикле за десять минут закрывал бы
+# этому серверу все порты держателя, и бан продлевался бы, пока стоит отметка.
+# Одна попытка за 25 часов вместе с неудачным seal самой команды - не больше
+# двух неудач за 24 часа.
 attempts_window_for() {
     case "$1" in
         unit_maintenance) echo 21600 ;;
+        secrets_seal) echo 90000 ;;
         *) echo "$attempts_window" ;;
     esac
 }
@@ -601,10 +630,11 @@ attempts_used() {
 }
 
 # Открытие хранилища повторяется в каждом цикле: оно ничего не перезапускает и
-# срабатывает, как только второй сервер снова отдаёт свою долю ключа.
+# срабатывает, как только второй сервер снова отдаёт свою долю ключа. У
+# сохранения хранилища в пакет одна попытка за окно (см. attempts_window_for).
 attempts_allowed() {
     case "$1" in
-        unit_maintenance) echo 1 ;;
+        unit_maintenance|secrets_seal) echo 1 ;;
         secrets_unlock) echo 1000 ;;
         *) echo "$max_attempts" ;;
     esac
@@ -1161,9 +1191,19 @@ for label in "${confirmed[@]}"; do
     else
         case "${action_result[$action]:-}" in
             exhausted)
-                reason="действие «$title» не помогло, попытки на этот час исчерпаны" ;;
+                if [[ "$action" == secrets_seal ]]; then
+                    # У сохранения хранилища окно не час: названо, как часто оно
+                    # повторяется и как сохранить, не дожидаясь повтора.
+                    reason="действие «$title» выполняется не чаще раза в сутки; сохранить сейчас: sudo kalimera-secretctl seal"
+                else
+                    reason="действие «$title» не помогло, попытки на этот час исчерпаны"
+                fi ;;
             failed)
-                reason="действие «$title» завершилось ошибкой" ;;
+                reason="действие «$title» завершилось ошибкой"
+                # Уведомление уходит один раз, с этим текстом: в нём названо, что
+                # повтор будет нескоро и как сохранить самому.
+                [[ "$action" != secrets_seal ]] ||
+                    reason+='; повтор не чаще раза в сутки, сохранить сейчас: sudo kalimera-secretctl seal' ;;
             blocked)
                 reason='ждёт открытия хранилища секретов' ;;
             inapplicable)

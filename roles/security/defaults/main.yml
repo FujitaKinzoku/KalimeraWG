@@ -88,6 +88,25 @@ security_automation_source_patterns: >-
   {{ ([security_automation_source_ipv4 | string]
       + ([security_tunnel_management_source_ipv4] if security_tunnel_management_source_ipv4 | length > 0 else []))
      | join(',') }}
+# Адреса остальных серверов каскада для ignoreip Fail2Ban: с них приходят запросы
+# долей ключа хранилища секретов (roles/runtime_secrets). Обрыв такого соединения
+# до входа Fail2Ban считает неудачным входом. Раньше в ignoreip стоял только адрес
+# ENTRY: сервер, который отвечает, но обрывает вход, за три запроса закрывал
+# соседу все порты - REALITY с FRONT, туннель с EXIT. Адреса те же, что в
+# ограничении from= ключа обмена долями; вход по ним и так ограничен отдельным
+# ключом и одной командой. Только IPv4 и без адресов, уже стоящих в строке.
+security_fail2ban_peer_ignoreip: >-
+  {%- set found = [] -%}
+  {%- if runtime_secrets_enabled | default(false) | bool -%}
+  {%-   for peer in (runtime_secrets_peer_inventory_hosts | default([])) -%}
+  {%-     set _ = found.append(hostvars[peer].runtime_secrets_advertise_ipv4
+                                | default(hostvars[peer].ansible_host | default(''))) -%}
+  {%-   endfor -%}
+  {%- endif -%}
+  {{ found | map('string') | select('match', '^(?:[0-9]{1,3}[.]){3}[0-9]{1,3}$')
+     | reject('in', [security_automation_source_ipv4 | string,
+                     security_tunnel_management_source_ipv4 | string])
+     | unique | join(' ') }}
 security_ssh_dropin_path: /etc/ssh/sshd_config.d/00-awg-managed.conf
 security_ssh_legacy_dropin_path: /etc/ssh/sshd_config.d/99-awg-managed.conf
 security_ssh_candidate_path: /run/ansible-sshd-awg.conf.candidate

@@ -301,7 +301,7 @@ export_user_config() {
 delete_user() {
     local name="$1" assume_yes="$2" specification directory iface tool peer_file='' public_key
     local output backup_dir timestamp optional_controller='' answer remaining
-    local completed=false
+    local failed_step=''
     declare -a specifications=("$main_peer_dir|$main_iface|$main_tool")
 {% if entry_legacy_client_available | default(false) | bool %}
     specifications+=("$legacy_peer_dir|$legacy_iface|$main_tool")
@@ -341,32 +341,46 @@ delete_user() {
     install -m 0600 "$peer_file" "$backup_dir/$name.peer"
     [[ ! -f "$output" ]] || install -m 0600 "$output" "$backup_dir/$name.conf"
 
+    # Отмена удаления, пока файлы клиента ещё не удалены: они возвращаются из
+    # копии, peer применяется заново. Вызывается явно. Раньше это был обработчик
+    # EXIT, но после выхода по set -e внутри функции он не видел её переменных
+    # и обрывался ошибкой оболочки «completed: unbound variable».
     rollback_delete() {
-        local rc=$?
-        if (( rc != 0 )) && [[ "$completed" == false ]]; then
-            install -m 0600 "$backup_dir/$name.peer" "$peer_file" || true
-            [[ ! -f "$backup_dir/$name.conf" ]] || install -m 0600 "$backup_dir/$name.conf" "$output" || true
-            systemctl restart awg-local-peer-apply.service >/dev/null 2>&1 || true
-            [[ "$iface" != "$main_iface" ]] || "$client_port" sync >/dev/null 2>&1 || true
-            echo 'Удаление VPN-пользователя отменено; peer восстановлен.' >&2
-        fi
-        return "$rc"
+        install -m 0600 "$backup_dir/$name.peer" "$peer_file" || true
+        [[ ! -f "$backup_dir/$name.conf" ]] || install -m 0600 "$backup_dir/$name.conf" "$output" || true
+        systemctl restart awg-local-peer-apply.service >/dev/null 2>&1 || true
+        [[ "$iface" != "$main_iface" ]] || "$client_port" sync >/dev/null 2>&1 || true
+        echo 'Удаление VPN-пользователя отменено; peer восстановлен.' >&2
     }
-    trap rollback_delete EXIT
 
     # Проверяем все локальные peer-файлы до отзыва доступа, чтобы ошибка в
     # другой записи не помешала безопасному откату удаляемого пользователя.
-    systemctl restart awg-local-peer-apply.service
-    if ip link show "$iface" >/dev/null 2>&1; then
-        "$tool" set "$iface" peer "$public_key" remove
+    if ! systemctl restart awg-local-peer-apply.service; then
+        rollback_delete
+        return 1
     fi
-    rm -f "$peer_file" "$output"
-    systemctl restart awg-local-peer-apply.service
+    if ip link show "$iface" >/dev/null 2>&1 && ! "$tool" set "$iface" peer "$public_key" remove; then
+        rollback_delete
+        return 1
+    fi
+    if ! rm -f "$peer_file" "$output"; then
+        rollback_delete
+        return 1
+    fi
+
+    # Доступ отозван: peer снят с интерфейса, файлов клиента нет. Сбой следующих
+    # шагов его не возвращает и команду не останавливает: она доходит до
+    # сохранения хранилища и называет шаг, который не выполнен. Раньше такой сбой
+    # обрывал команду до сохранения: клиент оставался удалённым без сохранения и
+    # без отметки о нём, и после перезагрузки ENTRY молча возвращался.
+    if ! systemctl restart awg-local-peer-apply.service; then
+        failed_step='применение локальных VPN-пиров (sudo systemctl restart awg-local-peer-apply.service)'
+    fi
 
     # У основного профиля интерфейс остаётся поднятым (на его адресе слушает DNS
     # ENTRY), а внешний порт закрывается, когда клиентов не осталось.
-    if [[ "$iface" == "$main_iface" ]]; then
-        "$client_port" sync
+    if [[ "$iface" == "$main_iface" ]] && ! "$client_port" sync; then
+        failed_step+="${failed_step:+; }согласование внешнего порта основного профиля (sudo $client_port sync)"
     fi
     if [[ "$iface" != "$main_iface" ]] && ip link show "$iface" >/dev/null 2>&1; then
         remaining="$("$tool" show "$iface" peers 2>/dev/null || true)"
@@ -383,10 +397,34 @@ delete_user() {
         fi
     fi
 {% if runtime_secrets_enabled | default(false) | bool %}
-    "$secretctl" seal
+    # Доступ уже отозван, и сбой сохранения пакета его не возвращает. Раньше сбой
+    # seal уводил команду в обработчик отката. По замыслу он возвращал peer:
+    # потерянное устройство сохраняло бы доступ, пока второй сервер каскада не
+    # отдаст долю ключа, то есть как раз во время аварии. На деле обработчик не
+    # видел переменных функции (выход по set -e) и обрывался ошибкой оболочки:
+    # отзыв оставался несохранённым, об этом не сообщалось, сохранение никто не
+    # повторял. Теперь отметку о несохранённом пакете ставит сам
+    # kalimera-secretctl: её показывает awg-health. Самовосстановление повторяет
+    # сохранение редко (каждая попытка - соединение к держателям долей), поэтому
+    # команда просит сохранить вручную.
+    if ! "$secretctl" seal; then
+        printf '%s\n' \
+            "ВНИМАНИЕ: VPN-пользователь $name удалён и доступ отозван, но удаление не сохранено в зашифрованном пакете." \
+            'Если ENTRY перезагрузится раньше сохранения, клиент вернётся вместе с доступом.' \
+            'Сохраните сами, как только вернётся связь с EXIT и FRONT (cascade-check): sudo kalimera-secretctl seal' \
+            'Самовосстановление повторяет сохранение не чаще раза в сутки (состояние: self-heal status).' \
+            "Резервная копия: $backup_dir" >&2
+        [[ -z "$failed_step" ]] || echo "Не выполнено: $failed_step." >&2
+        return 1
+    fi
 {% endif %}
-    completed=true
-    trap - EXIT
+    if [[ -n "$failed_step" ]]; then
+        printf '%s\n' \
+            "ВНИМАНИЕ: VPN-пользователь $name удалён и доступ отозван, но не выполнено: $failed_step." \
+            'Повторите этот шаг вручную; проверка: sudo awg-health --strict' \
+            "Резервная копия: $backup_dir" >&2
+        return 1
+    fi
     echo "VPN-пользователь $name удалён; доступ отозван. Резервная копия: $backup_dir"
 }
 
