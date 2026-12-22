@@ -485,6 +485,11 @@ class Config:
         # (см. reserve_resolvers): до резолвера закрытого туннеля запрос не дойдёт.
         self.dns_names: list[str] | None = None
         self.notify_command = [str(part) for part in document.get("notify_command", [])]
+        # Сообщения, которые проверка отправит после записи состояния, и срок
+        # (time.monotonic), до которого служба успевает их отправить; None - срока
+        # нет: команду запустил оператор (см. notify_within).
+        self.pending_notices: list[str] = []
+        self.notify_deadline: float | None = None
         # Транспорты туннеля (см. раздел "Транспорт" ниже). Работавший транспорт
         # меняется после стольких секунд без ответа; только что выбранному даётся
         # больше: сторож на EXIT открывает его не сразу. Сторожу нужно 75 с
@@ -1309,6 +1314,12 @@ def record_probe(
         entry["latency_hours"] = add_to_bucket(
             bucket_items(entry.get("latency_hours"), hour, LATENCY_HOURS), hour, tick_ms
         )
+    # Плановая проверка прямого транспорта прерывает путь намеренно. Молчание за
+    # её время в счёт потерь не идёт: иначе 15 проверок без ответа давали бы 25%
+    # «потерь» за десять минут, и правило ухода с теряющего пути уводило бы
+    # трафик с исправного пути вслед за каждой ночной проверкой.
+    if len(answered) < cfg.quorum and trial_silence(entry, now):
+        return
     # Потери считаются только пока путь отвечает. Проверка, на которой путь не
     # ответил совсем, - отказ: его показывает счётчик неудач. Найдено на рабочем
     # каскаде: пока deploy настраивал новый резервный EXIT, туннель на ENTRY уже
@@ -1520,10 +1531,13 @@ def ensure_transport(cfg: Config, name: str, transport: str) -> None:
         if not unit:
             continue
         running = run_quiet(["systemctl", "is-active", "--quiet", unit]) == 0
+        # Срок короче срока самой проверки (TimeoutStartSec=60): systemctl, который
+        # не вернулся, не должен обрывать проверку до записи состояния. Задание
+        # systemd при этом не отменяется и доходит до конца само.
         if item["name"] == transport and not running:
-            run_quiet(["systemctl", "start", unit], timeout=60)
+            run_quiet(["systemctl", "start", unit], timeout=TRANSPORT_UNIT_TIMEOUT_SECONDS)
         elif item["name"] != transport and running:
-            run_quiet(["systemctl", "stop", unit], timeout=60)
+            run_quiet(["systemctl", "stop", unit], timeout=TRANSPORT_UNIT_TIMEOUT_SECONDS)
     if not transport:
         return
     key, endpoint = tunnel_endpoint(cfg, name)
@@ -1735,10 +1749,14 @@ def manage_transports(cfg: Config, state: dict, now: int) -> None:
             )
             log(message)
             # О плановой проверке прямого транспорта и об учениях не сообщается.
+            # Сообщение уходит после того, как транспорт применён и состояние
+            # записано (send_notices): отправка отсюда при молчащем Telegram
+            # занимала весь срок службы, проверку обрывал systemd, и транспорт так
+            # и не менялся - на каждой следующей проверке всё повторялось.
             if previous_worked and reason not in (
                 REASON_RETEST, REASON_TRANSPORT_DRILL, REASON_TRANSPORT_DRILL_END
             ):
-                notify(cfg, message)
+                cfg.pending_notices.append(message)
     # Сначала правила, потом адрес пира: пакет EXIT, пришедший между ними, вернул
     # бы туннель на прямой транспорт до следующей проверки. Правила нужны и без
     # запасного транспорта: ими закрыт туннель пути холодного резерва; после его
@@ -1854,6 +1872,14 @@ PORT_CREDIT_SECONDS = 120
 # Сообщение о причине: срок отправки и через сколько повторять неотправленное.
 NOTICE_TIMEOUT_SECONDS = 20
 NOTICE_RETRY_SECONDS = 300
+# Сколько секунд от начала проверки служба может тратить на отправку сообщений.
+# У проверки минута (TimeoutStartSec=60); отправка идёт после записи состояния,
+# но оборванная по сроку проверка оставляет службу в состоянии failed.
+NOTIFY_BUDGET_SECONDS = 40
+# Меньше стольких секунд на отправку - сообщение не отправляется совсем.
+NOTIFY_MIN_SECONDS = 3
+# Срок systemctl start/stop службы запасного транспорта.
+TRANSPORT_UNIT_TIMEOUT_SECONDS = 20
 
 
 def first_healthy(state: dict, names: list[str]) -> str:
@@ -2094,6 +2120,16 @@ def on_trial(entry: dict, now: int) -> bool:
     return int(entry.get("trial_until") or 0) > now
 
 
+def trial_silence(entry: dict, now: int) -> bool:
+    """Молчит ли путь из-за идущей плановой проверки прямого транспорта.
+
+    Проверка идёт, и на нынешнем транспорте путь ещё не отвечал: это намеренный
+    перерыв, а не отказ. Путь, который после смены транспорта уже ответил и
+    замолчал снова, отказал по-настоящему, хотя срок проверки ещё не вышел.
+    """
+    return on_trial(entry, now) and not entry.get("transport_ok")
+
+
 def manage_source_ports(cfg: Config, state: dict, now: int, held: bool) -> None:
     """Сменить исходный порт путям, которые не отвечают на прямом транспорте."""
     # Во время deploy туннели останавливаются намеренно.
@@ -2312,18 +2348,19 @@ def notify_cause(cfg: Config, message: str) -> bool:
     Срок короче обычного: сообщений за одну проверку может быть несколько, а на
     всю проверку у службы минута.
     """
-    if not cfg.notify_command:
-        return True
-    return run_quiet(cfg.notify_command + [message], timeout=NOTICE_TIMEOUT_SECONDS) == 0
+    return notify_within(cfg, message, NOTICE_TIMEOUT_SECONDS)
 
 
 def send_notices(cfg: Config, state: dict, now: int, farewells: list[str]) -> None:
-    """Отправить сообщения о причинах отказа и о восстановлении.
+    """Отправить сообщения о смене транспорта, о причинах отказа и о восстановлении.
 
     Вызывается после записи состояния: если Telegram отвечает медленно и служба
     по сроку прервёт проверку, решения переключателя уже сохранены. Неотправленное
     сообщение о причине повторяется через NOTICE_RETRY_SECONDS.
     """
+    pending, cfg.pending_notices = cfg.pending_notices, []
+    for message in pending:
+        notify(cfg, message)
     for message in farewells:
         log(message)
         notify_cause(cfg, message)
@@ -4088,6 +4125,9 @@ def decide_fastest(state: dict, cfg: Config, now: int) -> tuple[str, str]:
     ):
         return source, failback_reason(source)
     if int(state["paths"][active]["fail"]) >= cfg.fail_threshold:
+        # Плановая проверка прямого транспорта - не отказ пути (см. decide).
+        if trial_silence(state["paths"][active], now):
+            return active, ""
         target = fastest_first(
             cfg, state, [name for name in cfg.others(active) if path_is_healthy(state, name)]
         )
@@ -5002,14 +5042,17 @@ def initial_title(initial: object) -> str:
     return initial_names(initial)[0]
 
 
-def forced_departure(cfg: Config, state: dict, target: str) -> str:
+def forced_departure(cfg: Config, state: dict, target: str, now: int | None = None) -> str:
     """Почему трафик уходит на target вынужденно; пусто, если уход не вынужденный.
 
     Вынужденный уход - действующий путь отказал или у него признаки деградации.
     Переход на заметно более быстрый путь, выбор пути, учение, работы и команды -
-    не вынужденные.
+    не вынужденные. Молчание пути на плановой проверке прямого транспорта отказом
+    не считается: испытательного срока за него путь не получает.
     """
-    if int(state["paths"][state["active"]]["fail"]) >= cfg.fail_threshold:
+    departing = state["paths"][state["active"]]
+    silent_by_plan = now is not None and trial_silence(departing, now)
+    if int(departing["fail"]) >= cfg.fail_threshold and not silent_by_plan:
         return "отказа"
     candidate = state.get("candidate")
     if (
@@ -5709,6 +5752,16 @@ def decide(state: dict, mode: str, cfg: Config, now: int) -> tuple[str, str]:
     if cfg.fastest:
         return decide_fastest(state, cfg, now)
     home_rank = transport_rank(cfg, state, home)
+    # Плановая проверка прямого транспорта у пути с трафиком прерывает его
+    # намеренно и ненадолго (trial_until): причина отказа в это время не
+    # определяется, исходный порт не меняется - и трафик с пути не уходит. Раньше
+    # правило «не отвечает» об этой проверке не знало: когда UDP закрыт ко всем
+    # EXIT, каждую ночь трафик уходил на резерв с сообщением об отказе и через
+    # 15 минут возвращался, дважды обрывая соединения и меняя внешний адрес.
+    # Если путь не ответил и после срока проверки, действует обычное правило; оно
+    # же действует, когда путь на нынешнем транспорте уже отвечал и замолчал снова.
+    if trial_silence(state["paths"][active], now):
+        return active, ""
     if active == home:
         if int(usual["fail"]) >= cfg.fail_threshold:
             away = first_healthy(state, cfg.reserves)
@@ -5939,15 +5992,33 @@ def flush_dns_infra(cfg: Config) -> None:
         run_quiet([control, "flush_infra", "all"])
 
 
+def notify_within(cfg: Config, message: str, limit: int) -> bool:
+    """Отправить сообщение не дольше limit секунд и не позже срока проверки.
+
+    True - сообщение ушло (или отправлять некуда). У проверки службы на всё
+    минута: сообщения одной проверки делят NOTIFY_BUDGET_SECONDS, и то, на
+    которое времени не осталось, не отправляется - оно уже записано в журнал.
+    У команды оператора срока проверки нет (cfg.notify_deadline is None).
+    """
+    if not cfg.notify_command:
+        return True
+    deadline = getattr(cfg, "notify_deadline", None)
+    if isinstance(deadline, (int, float)):
+        limit = min(limit, int(deadline - time.monotonic()))
+        if limit < NOTIFY_MIN_SECONDS:
+            log("сообщение не отправлено: на отправку в этой проверке не осталось времени")
+            return False
+    return run_quiet(cfg.notify_command + [message], timeout=limit) == 0
+
+
 def notify(cfg: Config, message: str) -> None:
-    if cfg.notify_command:
-        run_quiet(cfg.notify_command + [message], timeout=45)
+    notify_within(cfg, message, 45)
 
 
 def apply_path(cfg: Config, state: dict, target: str, reason: str, now: int) -> bool:
     previous = state["active"]
     # До перевода: кандидат и счётчик неудач говорят, вынужденный ли уход.
-    forced = forced_departure(cfg, state, target) if cfg.fastest else ""
+    forced = forced_departure(cfg, state, target, now) if cfg.fastest else ""
     if not set_route(cfg, target):
         log(f"маршрут таблицы {cfg.table} не удалось перевести на {cfg.interface(target)}")
         return False
@@ -5996,6 +6067,9 @@ def apply_path(cfg: Config, state: dict, target: str, reason: str, now: int) -> 
 
 def tick(cfg: Config, now: int | None = None) -> dict:
     now = int(time.time()) if now is None else now
+    # Сообщения этой проверки отправляются после записи состояния и до этого срока.
+    cfg.pending_notices = []
+    cfg.notify_deadline = time.monotonic() + NOTIFY_BUDGET_SECONDS
     # Предпочитаемый путь читается до состояния: с него оно начинается.
     apply_selection(cfg)
     state = read_state(cfg)
