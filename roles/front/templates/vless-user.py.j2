@@ -747,7 +747,15 @@ def persist_protected_state() -> None:
     seal_integrity()
 
 
+# Перезапускала ли эта команда Xray: откату нужно знать, работает ли служба уже
+# на новой конфигурации (см. откат в main).
+XRAY_RESTARTED = False
+
+
 def restart_xray() -> None:
+    global XRAY_RESTARTED
+    # Отметка ставится до команды: прерванный перезапуск мог уже состояться.
+    XRAY_RESTARTED = True
     subprocess.run([SYSTEMCTL, "restart", SERVICE], check=True)
 
 
@@ -5101,14 +5109,25 @@ def main() -> int:
                 raise
             atomic_write(USERS_FILE, previous_state, 0o600, (0, 0))
             if previous_config is not None:
-                account = pwd.getpwnam(XRAY_USER)
-                atomic_write(
-                    ACTIVE_CONFIG,
-                    previous_config,
-                    0o640,
-                    (0, account.pw_gid),
-                )
-                subprocess.run([SYSTEMCTL, "try-restart", SERVICE], check=False)
+                # Конфигурация Xray возвращается, только если команда успела её
+                # заменить, а служба перезапускается, только если она уже работает
+                # на новой. Раньше откат всегда переписывал файл и перезапускал
+                # Xray: сбой записи реестра, отклонённый кандидат конфигурации или
+                # Ctrl+C до первого изменения обрывали сессии всех устройств.
+                try:
+                    replaced = ACTIVE_CONFIG.read_bytes() != previous_config
+                except OSError:
+                    replaced = True
+                if replaced:
+                    account = pwd.getpwnam(XRAY_USER)
+                    atomic_write(
+                        ACTIVE_CONFIG,
+                        previous_config,
+                        0o640,
+                        (0, account.pw_gid),
+                    )
+                if XRAY_RESTARTED:
+                    subprocess.run([SYSTEMCTL, "try-restart", SERVICE], check=False)
             if previous_bucket is not None and BUCKET_CONFIG.read_bytes() != previous_bucket:
                 # Конфигурация службы канала собрана из того же реестра: возвращается вместе с ним.
                 atomic_write(BUCKET_CONFIG, previous_bucket, 0o640, (0, pwd.getpwnam(XRAY_USER).pw_gid))

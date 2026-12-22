@@ -1203,5 +1203,103 @@ class Ui01ProfileSetMenuKnowsEveryKindOfTheCascade(unittest.TestCase):
         self.assertIn('r"^(all|(auto|main|spare|reserve|bucket)(,(auto|main|spare|reserve|bucket)){0,4})$"', remote)
 
 
+def vless_cascade_case():
+    """Класс стенда vless-user (tests/test_vless_batch.py) без запуска его тестов здесь."""
+    import test_vless_batch as batch  # noqa: PLC0415
+
+    return batch.Cascade
+
+
+class Front01RollbackDoesNotRestartXrayForNothing(vless_cascade_case()):
+    """FRONT-01. Откат команды vless-user перезапускал Xray, хотя его конфигурация не менялась.
+
+    Откат всегда переписывал config.json прежним содержимым и выполнял
+    try-restart: сбой записи реестра, отклонённый кандидат конфигурации или
+    Ctrl+C до первого изменения обрывали сессии всех устройств.
+    """
+
+    def setUp(self) -> None:
+        super().setUp()
+        import types  # noqa: PLC0415
+
+        self.config = self.root / "xray-active.json"
+        self.config.write_bytes(b'{"inbounds": "old"}\n')
+        self.systemctl: list = []
+        self.ns["XRAY_RESTARTED"] = False
+
+        def run(argv, **_options):
+            self.systemctl.append([str(part) for part in argv])
+            return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        def write(path, data, _mode, _owner, mtime_ns=None):  # noqa: ARG001
+            Path(path).write_bytes(data)
+
+        for target, name, value in (
+            (self.ns["subprocess"], "run", run),
+            (self.ns["pwd"], "getpwnam", lambda _name: types.SimpleNamespace(pw_gid=0, pw_uid=0)),
+        ):
+            patcher = mock.patch.object(target, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.ns["atomic_write"] = write
+
+    def restarts_in_rollback(self) -> list:
+        return [call for call in self.systemctl if "try-restart" in call and self.ns["SERVICE"] in call]
+
+    def test_refused_candidate_leaves_xray_and_its_sessions_alone(self) -> None:
+        def rejected(_users: list) -> bool:
+            raise SystemExit("Кандидат конфигурации отклонён Xray")
+
+        self.ns["sync_config"] = rejected
+        users_before, config_before = self.state_file.read_bytes(), self.config.read_bytes()
+        code, _out, _err = self.run_main("create", "laptop")
+        self.assertNotEqual(code, 0)
+        # Реестр возвращён, конфигурация Xray не трогалась, перезапуска нет.
+        self.assertEqual(self.state_file.read_bytes(), users_before)
+        self.assertEqual(self.config.read_bytes(), config_before)
+        self.assertEqual(self.restarts_in_rollback(), [])
+        self.assertEqual(self.restarts, 0)
+
+    def test_replaced_but_not_yet_restarted_config_is_returned_without_a_restart(self) -> None:
+        def replace(_users: list) -> bool:
+            self.config.write_bytes(b'{"inbounds": "new"}\n')
+            return True
+
+        def broken(_users: list, _settings: dict) -> bool:
+            raise RuntimeError("служба канала")
+
+        self.ns["sync_config"] = replace
+        self.ns["sync_bucket_config"] = broken
+        with self.assertRaises(RuntimeError):
+            self.run_main("create", "laptop")
+        self.assertEqual(self.config.read_bytes(), b'{"inbounds": "old"}\n')
+        self.assertEqual(self.restarts_in_rollback(), [])
+
+    def test_xray_already_on_the_new_config_is_returned_and_restarted(self) -> None:
+        def replace(_users: list) -> bool:
+            self.config.write_bytes(b'{"inbounds": "new"}\n')
+            return True
+
+        def restart() -> None:
+            self.ns["XRAY_RESTARTED"] = True
+            self.restarts += 1
+
+        def broken(*_arguments: object, **_options: object) -> None:
+            raise SystemExit(1)
+
+        self.ns["sync_config"] = replace
+        self.ns["restart_xray"] = restart
+        self.ns["print_export"] = broken
+        code, _out, _err = self.run_main("create", "laptop")
+        self.assertEqual(code, 1)
+        self.assertEqual(self.config.read_bytes(), b'{"inbounds": "old"}\n')
+        self.assertEqual(len(self.restarts_in_rollback()), 1)
+
+    def test_real_restart_marks_that_xray_runs_the_new_config(self) -> None:
+        source = (ROOT / "roles/front/templates/vless-user.py.j2").read_text(encoding="utf-8")
+        body = source[source.index("def restart_xray() -> None:"):][:400]
+        self.assertLess(body.index("XRAY_RESTARTED = True"), body.index('"restart", SERVICE'))
+
+
 if __name__ == "__main__":
     unittest.main()
