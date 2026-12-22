@@ -66,7 +66,7 @@
 
 | Находка | Критичность | Что не согласовано | Статус |
 |---|---|---|---|
-| DEPLOY-A-03 | MEDIUM | SSH-порт третьего EXIT не сверяется с портом запасного транспорта; порт проверки адреса не сверяется в установщике | открыто |
+| DEPLOY-A-03 | MEDIUM | SSH-порт третьего EXIT не сверяется с портом запасного транспорта; порт проверки адреса не сверяется в установщике | исправлено (коммит bd51cb7) |
 | DEPLOY-A-05 | LOW | Повторный --enable-ru-proxy молча снимает проверку внешнего адреса; область по умолчанию расходится с мастером, ролью и документацией | открыто |
 | DEPLOY-A-09 | LOW | Установщик при каждом --resume перезаписывает значения inventory, которые выглядят настраиваемыми | открыто |
 | DEPLOY-B-09 | LOW | Юнит проверки после перезагрузки ENTRY: при срыве остаётся включённым, статус навсегда «ещё идёт», срок по настенным часам | открыто |
@@ -90,13 +90,13 @@
 | NET-12 | LOW | MTU клиента выводится только из пути ENTRY-EXIT; путь клиент-ENTRY в расчёт не входит | открыто |
 | NET-13 | LOW | dnsmasq без кэша и с пределом 150 одновременных пересылок: зависшие зарубежные запросы могут вытеснять российские | открыто |
 | NET-16 | LOW | После смены MTU канала на EXIT остаётся правило TCPMSS с прежним числом | открыто |
-| FRONT-02 | MEDIUM | vless-user auto ИМЯ - читает резервы из stdin (или FIFO) под общим замком; замок без срока ожидания | открыто |
+| FRONT-02 | MEDIUM | vless-user auto ИМЯ - читает резервы из stdin (или FIFO) под общим замком; замок без срока ожидания | исправлено (коммит f48271c) |
 | FRONT-10 | LOW | Очистка папки бакета перечисляет все объекты без предела времени и удаляет по одному | открыто |
 | FRONT-13 | LOW | Привратник одноразовой ссылки: запрос без скачивания расходует попытку, адрес с параметрами отклоняется | открыто |
 | FRONT-15 | LOW | Проверки параметров роли пропускают неработающие сочетания | открыто |
 | FRONT-18 | LOW | Файлы с полными профилями остаются в /run без срока | открыто |
 | FRONT-16 | IMPROVEMENT | Простой соединения: предел Xray 300 с делает час ожидания в nginx недействующим | открыто |
-| RUPROXY-01 | MEDIUM | Срок свежести проверок сторожа (60 с) зашит в soax-auto и kalimera-proxy-refusals, а интервал сторожа не ограничен сверху | открыто |
+| RUPROXY-01 | MEDIUM | Срок свежести проверок сторожа (60 с) зашит в soax-auto и kalimera-proxy-refusals, а интервал сторожа не ограничен сверху | исправлено (коммит 8aeb228) |
 | RUPROXY-07 | LOW | У работы soax-auto с сессией нет общего срока: 10 обращений по 15 с и своя проверка превышают TimeoutStartSec=120 | открыто |
 | RUPROXY-09 | LOW | ru-proxy status называет источником настроек локальное переопределение, когда sing-box входит в сессию SOAX | открыто |
 | RUPROXY-11 | IMPROVEMENT | Цена наблюдения: журнал sing-box на уровне debug, опрос всех соединений раз в секунду, предел ответа 32 МиБ при MemoryMax=128M, задержка sniff | открыто |
@@ -104,10 +104,10 @@
 | RUPROXY-19 | LOW | proxy-address: нет проверки особых диапазонов, запись списка и rule-set неатомарна | открыто |
 | OPS-01 | HIGH | Hung nightly maintenance permanently disables self-heal and automatic reboot | исправлено (коммит e0a76bf) |
 | OPS-16 | LOW | Controller backup and the weekly window start back to back | открыто |
-| HEALTH-07 | MEDIUM | Fail2Ban can ban a neighbouring cascade server because of share exchange | открыто |
+| HEALTH-07 | MEDIUM | Fail2Ban can ban a neighbouring cascade server because of share exchange | исправлено (коммит cf7fdf0) |
 | HEALTH-18 | LOW | conntrack: only the entry limit is raised | открыто |
 | HEALTH-20 | LOW | Inconsistent and duplicated parameters | открыто |
-| UI-02 | MEDIUM | kalimera-settings не знает третьего EXIT: `exit-path use third` и `prefer third` показаны как значение конфигурации | открыто |
+| UI-02 | MEDIUM | kalimera-settings не знает третьего EXIT: `exit-path use third` и `prefer third` показаны как значение конфигурации | исправлено (коммит c92c52b) |
 | UI-03 | MEDIUM | Ширина KalimeraUi ограничена 100 столбцами, а без терминала равна 99: значения режутся на широком экране и в файле | частично (коммит c972466) |
 | UI-09 | LOW | Полная проверка из карты: 420 с на всё при 150 с на сервер; при превышении отбрасываются все строки | открыто |
 
@@ -1134,6 +1134,25 @@
 | ожидание замка командой `telegram-test` | 0 с (молчаливый выход) | 90 с | `telegram-monitor.sh.j2` | OPS-07 |
 | порядок действий самовосстановления | открытие хранилища перед SSH, UFW, параметрами ядра | после них; всё, что стоит за открытием, при неудаче ждёт, как раньше | `awg-self-heal.sh.j2` | HEALTH-04, R-02 |
 | `cryptography` (окружение установщика) | 46.0.3 | 51.0.1 | `requirements.txt`, `requirements.lock` | SECDEPS-02 |
+| повтор неотправленного сообщения сторожа WARP | на каждой проверке | через 60 с и дальше вдвое, не больше 600 с (`NOTICE_RETRY_SECONDS`, `NOTICE_RETRY_MAX_SECONDS`) | `kalimera-exit-warp.py` | WARP-01 |
+| предел объёма списка российских сетей | нет | `entry_ru_zone_max_addresses` = 60 000 000 адресов (в настоящем списке 45,2 млн) | `roles/entry_routing/defaults/main.yml` | NET-05 |
+| предел изменения списка российских сетей | нет | `entry_ru_zone_max_change_percent` = 20 % от последнего принятого списка | там же | NET-05 |
+| срок свежести отметки сторожа RU-прокси | 60 с (зашит в двух программах) | `max(60, 3 * период сторожа + срок пробы + 8)` с (`watch_fresh_seconds` в настройках программ) | `kalimera-soax-auto.py`, `kalimera-proxy-refusals.py` | RUPROXY-01 |
+| `entry_ru_proxy_watch_interval` | любое число секунд | от 1 до 300 с (проверка роли) | `roles/entry_watchdog/tasks/main.yml` | RUPROXY-01 |
+| повтор сохранения хранилища секретов самовосстановлением | не было | в ближайшем цикле, затем не чаще раза в 90 000 с (25 ч) | `awg-self-heal.sh.j2` | HEALTH-08 |
+| проверка хранилища службой открытия после загрузки | `verify` | `verify --boot` (обычный файл на месте ссылки - предупреждение) | `unlock.service.j2` | HEALTH-06 |
+| `ignoreip` jail sshd | `127.0.0.1/8 ::1`, адрес ENTRY, адрес ENTRY в туннеле | то же и адреса остальных держателей долей (`security_fail2ban_peer_ignoreip`) | оба `fail2ban-sshd.local.j2`, `awg-health`, `server-audit` | HEALTH-07 |
+| отметка «интерфейс ждёт перезапуска» | нет | `/run/awg-restart-pending.<интерфейс>` (`awg_restart_pending_marker`) | роли entry, exit, awg3_transit, awg3_mobile; `cleanup.yml` | NET-04, DEPLOY-SUPPORT-03 |
+| проверка состояния после отката | один раз | 12 повторов по 5 с | `rollback-entry.yml`, `rollback-exit.yml` | DEPLOY-SUPPORT-04 |
+| число серверов в запуске `rollback-exit.yml` | вся группа exit | один (`--limit`) | `rollback-exit.yml` | DEPLOY-SUPPORT-04 |
+| ожидание замка `vless-user` | без срока | 180 с (`LOCK_WAIT_SECONDS`) | `vless-user.py.j2` | FRONT-02 |
+| обновление списков apt ролью front | `update_cache: true`, `cache_valid_time: 3600` | не обновляет (списки обновляет роль common) | `roles/front/tasks/main.yml` | FRONT-04 |
+| проверка CDN в начале роли front | обязательна всегда, имя в сертификате не сверяется | обязательна при первом подключении CDN и при `front_cdn_check_required: true` (запуски с автоматическим откатом); имя сверяется | `roles/front/tasks/main.yml`, `roles/front/defaults/main.yml` | FRONT-05 |
+| закрытие канала команд после обрыва до входа | 12 ч после первого обрыва | 15 мин после первого за сутки (`HANDSHAKE_PAUSE_SECONDS` = 900), до суток от первого после второго (`HANDSHAKE_WINDOW_SECONDS` = 86400); нечитаемая отметка - 12 ч | `kalimera-remote.py.j2` | UI-06 |
+| память о сервере, молчащем по обоим путям | нет | 120 с (`ROUTE_SILENT_SECONDS`) | `kalimera-remote.py.j2` | UI-07 |
+| срок `cascade-check` в установщике | нет | 900 с (`CASCADE_CHECK_TIMEOUT_SECONDS`) | `interactive_deploy.py` | DEPLOY-B-08 |
+| срок сохранения списков перед перезагрузкой каскада | нет | 300 с (`LIST_SEAL_TIMEOUT_SECONDS`) | `interactive_deploy.py` | DEPLOY-B-08 |
+| проверки SSH установщика | без срока и без проверки связи | 60 с (`SSH_CHECK_TIMEOUT`), `ServerAliveInterval=5`, `ServerAliveCountMax=3` | `interactive_deploy.py` | DEPLOY-B-08 |
 
 Значения, которые видит клиент (MTU профилей, порты, интервалы keepalive, параметры маскировки, XHTTP),
 в этой ветке не менялись: перевыпускать профили не нужно.
