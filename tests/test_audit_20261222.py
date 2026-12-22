@@ -301,7 +301,7 @@ class Ops01OneshotUnitsHaveAStartTimeout(unittest.TestCase):
             self.assertIn(f"\nTimeoutStartSec={value}\n", (ROOT / name).read_text(encoding="utf-8"), name)
         watch = (ROOT / "roles/entry_watchdog/templates/awg-ru-proxy-watch.service.j2").read_text(encoding="utf-8")
         # Срок сторожа прокси следует за сроком его самой долгой проверки.
-        self.assertIn("TimeoutStartSec={{ [120, (entry_ru_proxy_max_probe_time | int) + 60] | max }}", watch)
+        self.assertIn("TimeoutStartSec={{ [120, (entry_ru_proxy_max_probe_time | default(10) | int) + 60] | max }}", watch)
 
 
 class Health01CrashedHealthCheckIsNotAllClear(heal_base.SelfHealCase):
@@ -1039,6 +1039,108 @@ class DeploySupport01StalledStepDoesNotHoldTheDeployMark(unittest.TestCase):
         tunnel = source[source.index('os.environ["ANSIBLE_SSH_ARGS"] = ('):][:260]
         self.assertIn("ServerAliveInterval=15", tunnel)
         self.assertIn("ServerAliveCountMax=4", tunnel)
+
+
+def find_task(node, name: str):
+    """Задача плейбука по названию, где бы она ни лежала (блоки, always, rescue)."""
+    if isinstance(node, list):
+        for item in node:
+            found = find_task(item, name)
+            if found is not None:
+                return found
+    elif isinstance(node, dict):
+        if node.get("name") == name:
+            return node
+        for value in node.values():
+            found = find_task(value, name)
+            if found is not None:
+                return found
+    return None
+
+
+class DeploySupport02FailedMtuProbeKeepsTheCurrentMtu(proxy_base.ShellCase):
+    """DEPLOY-SUPPORT-02. Неудавшееся измерение MTU принималось за путь в 1280 байт.
+
+    Если до сервера не проходил даже пакет в 1000 байт (ICMP сейчас не ходит, хотя
+    SSH работает), сценарий оставлял 1280. Общий MTU каскада падал примерно до
+    1144, интерфейсы перезапускались, а подняться сам MTU уже не мог: он меняется
+    только вниз. Клиенты получали меньший MTU до ручного --raise-mtu.
+    """
+
+    TASK = "Определение максимального двустороннего IPv4 PMTU"
+
+    def setUp(self) -> None:
+        super().setUp()
+        site = yaml.load((ROOT / "playbooks/site.yml").read_text(encoding="utf-8"), Loader=_AnsibleYaml)
+        task = find_task(site, self.TASK)
+        self.assertIsNotNone(task)
+        self.saved = self.dir / "mtu.yml"
+        text = proxy_base.environment().from_string(task["ansible.builtin.shell"]).render(
+            awg_mtu_peer_ipv4s=["198.51.100.1", "198.51.100.2"], awg_mtu_wan_interface="eth0"
+        )
+        self.assertIn("/var/lib/awg-iac/mtu.yml", text)
+        self.program = self.dir / "probe.sh"
+        self.program.write_text(text.replace("/var/lib/awg-iac/mtu.yml", str(self.saved)), encoding="utf-8")
+        quote = proxy_base.shlex.quote
+        for name, body in (
+            ("ip", 'echo "2: eth0: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc fq state UP"\n'),
+            ("sleep", ""),
+            # ping -s РАЗМЕР АДРЕС: проходит, если размер не больше записанного для адреса.
+            ("ping",
+             'size=""; peer="${@: -1}"\n'
+             'while (( $# )); do [[ "$1" != -s ]] || size="$2"; shift; done\n'
+             f'limit="$(cat {quote(str(self.dir))}/ping-$peer 2>/dev/null || echo 0)"\n'
+             '(( size <= limit ))\n'),
+        ):
+            tool = self.fakebin / name
+            tool.write_text("#!/usr/bin/env bash\n" + body, encoding="utf-8")
+            tool.chmod(0o755)
+
+    def path(self, peer: str, outer_pmtu: int) -> None:
+        """Путь до сервера пропускает пакеты до outer_pmtu байт; 0 - ICMP не ходит совсем."""
+        (self.dir / f"ping-{peer}").write_text(f"{max(0, outer_pmtu - 28)}\n", encoding="utf-8")
+
+    def probe(self):
+        return self.execute(self.program)
+
+    def test_measured_path_is_reported_as_before(self) -> None:
+        self.path("198.51.100.1", 1500)
+        self.path("198.51.100.2", 1420)
+        result = self.probe()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), "1420")
+        self.assertEqual(result.stderr, "")
+
+    def test_failed_measurement_keeps_the_current_value(self) -> None:
+        self.saved.write_text("transit_mtu: 1284\nshared_outer_pmtu: 1420\n", encoding="utf-8")
+        self.path("198.51.100.1", 1500)
+        self.path("198.51.100.2", 0)
+        result = self.probe()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        # Раньше: 1280, то есть общий MTU около 1144.
+        self.assertEqual(result.stdout.strip(), "1420")
+        self.assertIn("MTU до 198.51.100.2 не измерен: оставлено действующее значение 1420", result.stderr)
+
+    def test_first_install_without_icmp_takes_the_smallest_size_and_says_so(self) -> None:
+        self.path("198.51.100.1", 0)
+        self.path("198.51.100.2", 0)
+        result = self.probe()
+        self.assertEqual(result.stdout.strip(), "1280")
+        self.assertEqual(result.stderr.count("не измерен: принят наименьший размер 1280"), 2)
+
+    def test_unreadable_saved_value_is_not_trusted(self) -> None:
+        for content in ("shared_outer_pmtu: 99999\n", "shared_outer_pmtu: 900\n", "shared_outer_pmtu: тысяча\n", ""):
+            with self.subTest(content=content):
+                self.saved.write_text(content, encoding="utf-8")
+                self.path("198.51.100.1", 0)
+                self.path("198.51.100.2", 0)
+                self.assertEqual(self.probe().stdout.strip(), "1280")
+
+    def test_deploy_names_the_failed_measurement(self) -> None:
+        site = yaml.load((ROOT / "playbooks/site.yml").read_text(encoding="utf-8"), Loader=_AnsibleYaml)
+        warning = find_task(site, "Предупреждение о неудавшемся измерении MTU")
+        self.assertIsNotNone(warning)
+        self.assertEqual(warning["when"], "'не измерен' in (awg_mtu_outer_probe.stderr | default(''))")
 
 
 if __name__ == "__main__":

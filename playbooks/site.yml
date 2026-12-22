@@ -341,11 +341,14 @@
               sleep 1
               ping -4 -c 5 -i 0.2 -W 1 -M do -s "$1" "$peer" >/dev/null 2>&1
             }
+            # Действующий общий PMTU этого сервера; пусто, если сервер ставится впервые.
+            saved_pmtu="$(awk -F'[: ]+' '/^shared_outer_pmtu:/ { print $2; exit }' \
+              /var/lib/awg-iac/mtu.yml 2>/dev/null || true)"
+            [[ "$saved_pmtu" =~ ^[0-9]{4}$ ]] && (( saved_pmtu >= 1280 )) || saved_pmtu=""
             result=""
             for peer in "${peers[@]}"; do
               low=1000
               high=$((route_mtu - 28))
-              discovered=1280
               if fits "$low"; then
                 while (( low < high )); do
                   mid=$(((low + high + 1) / 2))
@@ -356,6 +359,19 @@
                   fi
                 done
                 discovered=$((low + 28))
+              elif [[ -n "$saved_pmtu" ]]; then
+                # Не прошёл и пакет в 1000 байт: это не узкий путь, а неудавшееся
+                # измерение (ICMP до сервера сейчас не ходит: фильтр хостера, защита
+                # от DDoS, потери). Раньше такой случай считался путём в 1280 байт:
+                # общий MTU каскада падал примерно до 1144 и сам уже не поднимался.
+                # Остаётся действующее значение.
+                discovered="$saved_pmtu"
+                printf 'MTU до %s не измерен: оставлено действующее значение %s.\n' "$peer" "$saved_pmtu" >&2
+              else
+                # Первая установка: действующего значения нет, берётся наименьший
+                # размер, который обязан пройти по любому пути IPv4 с туннелем.
+                discovered=1280
+                printf 'MTU до %s не измерен: принят наименьший размер 1280.\n' "$peer" >&2
               fi
               (( discovered <= route_mtu )) || discovered="$route_mtu"
               if [[ -z "$result" ]] || (( discovered < result )); then
@@ -367,6 +383,14 @@
             executable: /bin/bash
           register: awg_mtu_outer_probe
           changed_when: false
+
+        - name: Предупреждение о неудавшемся измерении MTU
+          ansible.builtin.debug:
+            msg: >-
+              {{ awg_mtu_outer_probe.stderr_lines | select('search', 'не измерен') | join(' ') }}
+              Проверьте, проходит ли ICMP между серверами каскада; после этого измерение
+              повторит обычный kalimera-deploy --resume.
+          when: "'не измерен' in (awg_mtu_outer_probe.stderr | default(''))"
 
         - name: Расчёт безопасного MTU текущего направления AWG 3+
           ansible.builtin.set_fact:
