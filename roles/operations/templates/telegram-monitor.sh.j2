@@ -146,7 +146,16 @@ fi
 
 install -d -m 0700 "$STATE_DIR"
 exec 9>"$STATE_DIR/lock"
-flock -n 9 || exit 0
+if [[ "$test_mode" == true ]]; then
+    # Проверку запустил оператор: она ждёт, пока закончится плановая. Раньше в
+    # этом случае команда молча завершалась успехом, ничего не отправив.
+    if ! flock -w 90 9; then
+        echo 'Плановая проверка состояния ещё идёт; повторите команду через минуту.' >&2
+        exit 1
+    fi
+else
+    flock -n 9 || exit 0
+fi
 
 node="${NODE_ROLE^^}"
 # Перевод строки в тексте уведомления. В двойных кавычках запись \n остаётся двумя
@@ -189,6 +198,7 @@ fi
 unset audit_output
 
 failed_since_file="$STATE_DIR/failed-since"
+reported_file="$STATE_DIR/failed-reported"
 
 # Плановые работы: ни отказ проверки, ни перезагрузка сообщением не становятся.
 # Запоминается только загрузка, чтобы после работ не пришло «сервер перезапущен»
@@ -271,10 +281,40 @@ elif [[ "$current" != "$previous" ]]; then
             fi
             ;;
     esac
+elif [[ "$current" == failed && -r "$reported_file" ]]; then
+    # Сервер уже числится неисправным, а среди непройденных проверок появились
+    # новые. Раньше сравнивалось только слово состояния, и вторая неисправность
+    # (например, отказ туннеля при давнем замечании аудита) сообщением не
+    # становилась. О каждой проверке сообщается один раз за всё время
+    # неисправности: проверка, которая то проходит, то нет, сообщений не множит.
+    fresh="$(grep -Fxv -f "$reported_file" <<<"$reason" || true)"
+    if [[ -n "$fresh" ]]; then
+        message="AWG ${node}: к непройденным проверкам добавились новые${newline}${fresh}"
+    fi
 fi
 
+undelivered_file="$STATE_DIR/undelivered"
 if [[ -n "$message" ]]; then
-    send_message "$message"
+    if ! send_message "$message"; then
+        # Telegram недоступен. Состояние не записывается: то же сообщение уйдёт
+        # при следующей проверке. Ошибкой службы недоставка не становится: иначе
+        # модуль числился неисправным, пока Telegram не ответит, и аудит, ночное
+        # обслуживание и самовосстановление считали неисправным исправный сервер.
+        [[ -e "$undelivered_file" ]] || date +%s >"$undelivered_file"
+        chmod 0600 "$undelivered_file" "$STATE_DIR/lock"
+        echo 'Сообщение в Telegram не доставлено; попытка повторится при следующей проверке.' >&2
+        exit 0
+    fi
+fi
+rm -f "$undelivered_file"
+
+# Проверки, о которых за эту неисправность уже сообщено.
+if [[ "$current" == failed ]]; then
+    { cat "$reported_file" 2>/dev/null || true; printf '%s\n' "$reason"; } | sort -u >"$reported_file.new"
+    mv -f "$reported_file.new" "$reported_file"
+    chmod 0600 "$reported_file"
+else
+    rm -f "$reported_file"
 fi
 
 printf '%s\n' "$current" >"$STATE_DIR/status"

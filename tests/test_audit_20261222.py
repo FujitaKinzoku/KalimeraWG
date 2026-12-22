@@ -15,6 +15,7 @@ from unittest import mock
 
 import yaml
 
+import test_command_messages as commands_base
 import test_self_heal as heal_base
 from test_standby_exit import PRIMARY, STANDBY, selector
 from test_transport_selector import TransportCase
@@ -461,6 +462,173 @@ class Health04ClosedVaultDoesNotBlockSshAndFirewall(heal_base.SelfHealCase):
         attempts = (self.state_dir / "attempts").read_text(encoding="utf-8")
         self.assertNotIn("awg_client", attempts)
         self.assertNotIn("routing", attempts)
+
+
+class TelegramMonitorCase(commands_base.CommandCase):
+    """Монитор Telegram с подставными server-audit и curl; состояние живёт между запусками."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.env_file = self.dir / "telegram.env"
+        self.env_file.write_text("TELEGRAM_BOT_TOKEN=123456:test-token-value\nTELEGRAM_CHAT_ID=1\n", encoding="utf-8")
+        self.audit_text = self.dir / "audit.txt"
+        self.audit_code = self.dir / "audit.code"
+        self.curl_code = self.dir / "curl.code"
+        self.sent_log = self.dir / "sent.log"
+        quote = commands_base.shlex.quote
+        audit = self.dir / "server-audit"
+        audit.write_text(
+            f"#!/usr/bin/env bash\ncat {quote(str(self.audit_text))}\nexit \"$(cat {quote(str(self.audit_code))})\"\n",
+            encoding="utf-8",
+        )
+        audit.chmod(0o755)
+        curl = self.fakebin / "curl"
+        curl.write_text(
+            "#!/usr/bin/env bash\ncat >/dev/null\n"
+            f"code=\"$(cat {quote(str(self.curl_code))} 2>/dev/null || echo 0)\"\n"
+            '[[ "$code" == 0 ]] || exit "$code"\n'
+            'for argument in "$@"; do\n'
+            f'    [[ "$argument" != text=* ]] || printf \'%s\\x1e\' "${{argument#text=}}" >>{quote(str(self.sent_log))}\n'
+            "done\n",
+            encoding="utf-8",
+        )
+        curl.chmod(0o755)
+        text = commands_base.render(
+            "telegram-monitor.sh.j2",
+            awg_telegram_monitor_env_path=str(self.env_file),
+            awg_telegram_monitor_state_dir=str(self.dir / "state"),
+            awg_node_role="entry",
+            entry_ru_proxy_enabled=False,
+            awg_server_audit_path=str(audit),
+            awg_telegram_monitor_fail_delay=0,
+        )
+        self.program = self.install("awg-telegram-monitor", text)
+        self.audit("OK   UFW активен\n", 0)
+
+    def audit(self, text: str, code: int) -> None:
+        self.audit_text.write_text(text, encoding="utf-8")
+        self.audit_code.write_text(f"{code}\n", encoding="utf-8")
+
+    def telegram(self, available: bool) -> None:
+        self.curl_code.write_text("0\n" if available else "7\n", encoding="utf-8")
+
+    def check(self, *arguments: str):
+        return self.execute(self.program, *arguments)
+
+    def sent(self) -> list[str]:
+        if not self.sent_log.exists():
+            return []
+        return [item for item in self.sent_log.read_text(encoding="utf-8").split("\x1e") if item]
+
+    def status(self) -> str:
+        path = self.dir / "state" / "status"
+        return path.read_text(encoding="utf-8").strip() if path.exists() else ""
+
+
+class Ops02UndeliveredMessageDoesNotFailTheUnit(TelegramMonitorCase):
+    """OPS-02. Недоставленное сообщение делало неисправным исправный сервер.
+
+    Сбой отправки завершал службу ошибкой до записи состояния. Модуль числился
+    неисправным, пока Telegram не ответит, и аудит, ночное обслуживание и
+    самовосстановление видели «неисправный модуль systemd» на исправном сервере.
+    """
+
+    def test_unreachable_telegram_is_not_a_failure_of_the_monitor(self) -> None:
+        self.assertEqual(self.check().returncode, 0)
+        self.assertEqual(self.status(), "healthy")
+        self.audit("FAIL служба dnsmasq\n", 1)
+        self.telegram(False)
+        result = self.check()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("не доставлено", result.stderr)
+        # Состояние прежнее: сообщение об отказе ещё не ушло и уйдёт позже.
+        self.assertEqual(self.status(), "healthy")
+        self.assertTrue((self.dir / "state" / "undelivered").exists())
+        self.assertEqual(self.sent(), [])
+        self.telegram(True)
+        self.assertEqual(self.check().returncode, 0)
+        self.assertEqual(self.sent(), ["AWG ENTRY: проверка состояния не пройдена\nFAIL служба dnsmasq"])
+        self.assertEqual(self.status(), "failed")
+        self.assertFalse((self.dir / "state" / "undelivered").exists())
+
+    def test_delivered_message_is_not_repeated(self) -> None:
+        self.check()
+        self.audit("FAIL служба dnsmasq\n", 1)
+        self.check()
+        self.check()
+        self.assertEqual(len(self.sent()), 1)
+
+
+class Ops03NewFailureIsReportedWhileAlreadyFailed(TelegramMonitorCase):
+    """OPS-03. Новая неисправность при уже неисправном состоянии не сообщалась.
+
+    Сравнивалось только слово состояния: сервер с давним замечанием аудита молчал,
+    когда к нему добавлялся отказ туннеля.
+    """
+
+    def test_new_failed_check_is_named_once(self) -> None:
+        self.check()
+        self.audit("FAIL UFW соответствует последней управляемой политике\n", 1)
+        self.check()
+        self.audit("FAIL UFW соответствует последней управляемой политике\nFAIL свежий handshake ENTRY–EXIT\n", 1)
+        self.check()
+        self.check()
+        self.assertEqual(
+            self.sent(),
+            [
+                "AWG ENTRY: проверка состояния не пройдена\nFAIL UFW соответствует последней управляемой политике",
+                "AWG ENTRY: к непройденным проверкам добавились новые\nFAIL свежий handshake ENTRY–EXIT",
+            ],
+        )
+
+    def test_check_that_comes_and_goes_is_not_announced_again(self) -> None:
+        self.check()
+        first = "FAIL UFW соответствует последней управляемой политике\n"
+        both = first + "FAIL служба dnsmasq\n"
+        for text in (first, both, first, both, first, both):
+            self.audit(text, 1)
+            self.check()
+        self.assertEqual(len(self.sent()), 2)
+
+    def test_recovery_forgets_what_was_reported(self) -> None:
+        self.check()
+        self.audit("FAIL служба dnsmasq\n", 1)
+        self.check()
+        self.audit("OK   UFW активен\n", 0)
+        self.check()
+        self.assertFalse((self.dir / "state" / "failed-reported").exists())
+        self.audit("FAIL служба dnsmasq\n", 1)
+        self.check()
+        self.assertEqual(
+            [message.splitlines()[0] for message in self.sent()],
+            ["AWG ENTRY: проверка состояния не пройдена", "AWG ENTRY: состояние восстановлено",
+             "AWG ENTRY: проверка состояния не пройдена"],
+        )
+
+    def test_new_failure_waits_for_telegram_like_any_message(self) -> None:
+        self.check()
+        self.audit("FAIL служба dnsmasq\n", 1)
+        self.check()
+        self.audit("FAIL служба dnsmasq\nFAIL служба Unbound\n", 1)
+        self.telegram(False)
+        self.assertEqual(self.check().returncode, 0)
+        self.telegram(True)
+        self.check()
+        self.assertEqual(self.sent()[-1], "AWG ENTRY: к непройденным проверкам добавились новые\nFAIL служба Unbound")
+        self.assertEqual(len(self.sent()), 2)
+
+
+class Ops07TestCommandWaitsForTheScheduledCheck(TelegramMonitorCase):
+    """OPS-07. telegram-test молча завершался успехом, если шла плановая проверка."""
+
+    def test_test_message_is_sent_or_the_command_says_why_not(self) -> None:
+        result = self.check("--test")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Тестовое уведомление Telegram отправлено", result.stdout)
+        text = self.program.read_text(encoding="utf-8")
+        waiting = text.index("flock -w 90 9")
+        self.assertLess(text.index('if [[ "$test_mode" == true ]]; then', waiting - 400), waiting)
+        self.assertIn("Плановая проверка состояния ещё идёт", text)
 
 
 if __name__ == "__main__":
