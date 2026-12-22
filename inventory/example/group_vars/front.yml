@@ -45,6 +45,10 @@ awg3_transit_enabled: false
 # front_bucket_name: example-bucket
 # front_bucket_folder: assets/0123abcd
 # front_bucket_wake: manual
+# Окно активного опроса, секунды (по умолчанию 10, от 2 до 300): дольше - быстрее
+# отклик после паузы и больше запросов списка, пока каналом пользуются. Его
+# записывают вручную: там, где запросы списка бесплатны, окно можно продлить.
+# front_bucket_eager_seconds: 30
 
 runtime_secrets_share_index: 3
 runtime_secrets_peer_inventory_hosts: >-

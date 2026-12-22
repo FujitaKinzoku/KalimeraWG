@@ -26,6 +26,7 @@
     "secret": {{ front_bucket_secret | to_json }},
     "segment_bytes": {{ front_bucket_segment_bytes | int }},
     "concurrency": {{ front_bucket_concurrency | int }},
+    "eager_seconds": {{ front_bucket_eager_seconds | default(10) | int }},
     "wake": {{ front_bucket_wake | to_json }},
     "knock_seconds": {{ front_bucket_knock_seconds | int }},
     "idle_minutes": {{ front_bucket_idle_minutes | int }},
