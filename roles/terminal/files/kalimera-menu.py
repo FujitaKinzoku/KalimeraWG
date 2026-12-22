@@ -383,6 +383,14 @@ PROFILE_KINDS = (
     ("main", "MAIN - только этот каскад"),
     ("reserve", "RESERVE - только резервный каскад"),
 )
+# Виды, которые есть только с включённой функцией: признак сессии и вариант меню.
+# Порядок всех видов - как у vless-user: auto, main, spare, reserve, bucket.
+PROFILE_KINDS_OPTIONAL = (
+    ("spare", "spare_cdn", "SPARE - этот каскад через запасной CDN", "main"),
+    ("bucket", "bucket_channel", "BUCKET - аварийный канал через бакет S3", "reserve"),
+)
+PROFILE_ORDER = ("auto", "main", "spare", "reserve", "bucket")
+PROFILE_ALL = ("all", "все виды профилей этого каскада (тогда другие отметки не нужны)")
 BACK = object()
 # Код «действие не подтверждено»: команда не запускалась.
 DECLINED = -1
@@ -1272,12 +1280,31 @@ def parse_vless_users(text: str) -> list | None:
     return found
 
 
+def profile_options(session: "Session", common: bool = False) -> list:
+    """Варианты вопроса о наборе профилей: виды, которые есть в этом каскаде.
+
+    Раньше меню знало только AUTO, MAIN и RESERVE. На каскаде с запасным CDN или
+    каналом через бакет оператор отмечал всё предложенное, команда получала
+    auto,main,reserve, и устройства молча теряли профили -SPARE и -BUCKET.
+    """
+    kinds = list(PROFILE_KINDS)
+    for kind, flag, label, after in PROFILE_KINDS_OPTIONAL:
+        if session.flag(flag):
+            kinds.insert([name for name, _label in kinds].index(after) + 1, (kind, label))
+    options = [PROFILE_ALL, *kinds]
+    if common:
+        options.append(("common", "как у всех - общий набор (тогда другие отметки не нужны)"))
+    return options
+
+
 def profile_choice(answers: dict) -> str:
-    """НАБОР для vless-user profiles из ответа: auto,main,reserve или common - как у всех."""
+    """НАБОР для vless-user profiles из ответа: виды через запятую, all - все, common - как у всех."""
     chosen = answers.get("profiles") or []
     if "common" in chosen:
         return "common"
-    return ",".join(kind for kind, _label in PROFILE_KINDS if kind in chosen)
+    if "all" in chosen:
+        return "all"
+    return ",".join(kind for kind in PROFILE_ORDER if kind in chosen)
 
 
 def joined_names(answers: dict) -> str:
@@ -1353,9 +1380,9 @@ def vless_device_menu(name: str, session: Session, subscription: bool = True) ->
         act("Набор профилей подписки этого устройства",
             lambda answers: ["vless-user", "profiles", name, profile_choice(answers)], where="front",
             ask=(Ask("profiles", "Какие профили получит устройство", "multi",
-                     options=[*PROFILE_KINDS, ("common", "как у всех - общий набор (тогда другие отметки не нужны)")]),),
+                     options=profile_options(session, common=True)),),
             show=links, preview=f"vless-user profiles {name} НАБОР|common",
-            note="AUTO, MAIN, RESERVE; приложение получит набор при обновлении подписки"),
+            note="виды профилей этого каскада; приложение получит набор при обновлении подписки"),
         section(
             "Свой список «напрямую» этого устройства",
             act("Показать", f"vless-user direct {name}", where="front"),
@@ -1916,12 +1943,12 @@ def build_tree(s: Session) -> Node:
             act("Набор профилей: общий и у каждого устройства", "vless-user profiles", where="front"),
             act("Набор профилей для всех устройств",
                 lambda answers: ["vless-user", "profiles", "--all", profile_choice(answers)], where="front",
-                ask=(Ask("profiles", "Какие профили получат устройства", "multi", options=list(PROFILE_KINDS)),),
+                ask=(Ask("profiles", "Какие профили получат устройства", "multi", options=profile_options(s)),),
                 preview="vless-user profiles --all НАБОР", note="устройства со своим набором его сохраняют"),
             act("Набор профилей нескольких устройств",
                 lambda answers: ["vless-user", "profiles", joined_names(answers), profile_choice(answers)],
                 where="front", ask=(joined, Ask("profiles", "Какие профили получат эти устройства", "multi",
-                                               options=[*PROFILE_KINDS, ("common", "как у всех - общий набор (тогда другие отметки не нужны)")])),
+                                               options=profile_options(s, common=True))),
                 preview="vless-user profiles ИМЯ,ИМЯ НАБОР|common"),
             section(
                 "Объявление подписки в приложении",

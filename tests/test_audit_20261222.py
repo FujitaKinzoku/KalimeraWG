@@ -1143,5 +1143,65 @@ class DeploySupport02FailedMtuProbeKeepsTheCurrentMtu(proxy_base.ShellCase):
         self.assertEqual(warning["when"], "'не измерен' in (awg_mtu_outer_probe.stderr | default(''))")
 
 
+class Ui01ProfileSetMenuKnowsEveryKindOfTheCascade(unittest.TestCase):
+    """UI-01. Меню «Набор профилей» знало только AUTO, MAIN и RESERVE.
+
+    На каскаде с запасным CDN или каналом через бакет оператор отмечал все
+    предложенные виды, команда получала auto,main,reserve, и устройства молча
+    теряли профили -SPARE и -BUCKET при следующем обновлении подписки.
+    """
+
+    def setUp(self) -> None:
+        import test_kalimera_menu as menu_base  # noqa: PLC0415
+
+        self.base = menu_base
+        self.menu = menu_base.menu_module
+
+    def session(self, **flags):
+        return self.menu.Session(self.base.data("entry", **flags), self.base.FakeRunner())
+
+    def kinds(self, session, common: bool = False) -> list[str]:
+        return [kind for kind, _label in self.menu.profile_options(session, common=common)]
+
+    def test_options_follow_the_functions_of_the_cascade(self) -> None:
+        plain = self.session(spare_cdn=False, bucket_channel=False)
+        self.assertEqual(self.kinds(plain), ["all", "auto", "main", "reserve"])
+        both = self.session(spare_cdn=True, bucket_channel=True)
+        # Порядок - как у vless-user: auto, main, spare, reserve, bucket.
+        self.assertEqual(self.kinds(both), ["all", "auto", "main", "spare", "reserve", "bucket"])
+        self.assertEqual(self.kinds(both, common=True)[-1], "common")
+        self.assertEqual(self.kinds(self.session(spare_cdn=True, bucket_channel=False)),
+                         ["all", "auto", "main", "spare", "reserve"])
+
+    def test_choice_keeps_every_marked_kind_and_all_means_all(self) -> None:
+        choice = self.menu.profile_choice
+        self.assertEqual(choice({"profiles": ["bucket", "auto", "spare", "main", "reserve"]}),
+                         "auto,main,spare,reserve,bucket")
+        self.assertEqual(choice({"profiles": ["all", "auto"]}), "all")
+        self.assertEqual(choice({"profiles": ["common", "all"]}), "common")
+        self.assertEqual(choice({"profiles": ["main"]}), "main")
+
+    def test_every_profile_set_action_of_the_menu_offers_these_kinds(self) -> None:
+        session = self.session(spare_cdn=True, bucket_channel=True)
+        asked = []
+        for _path, node in self.base.leaves(session):
+            for ask in getattr(node, "ask", ()) or ():
+                if getattr(ask, "key", "") == "profiles":
+                    asked.append([kind for kind, _label in ask.options])
+        device = self.menu.vless_device_menu("phone", session)
+        for node in self.menu.walk(device):
+            for ask in getattr(node[1], "ask", ()) or ():
+                if getattr(ask, "key", "") == "profiles":
+                    asked.append([kind for kind, _label in ask.options])
+        self.assertGreaterEqual(len(asked), 3)
+        for options in asked:
+            for kind in ("all", "auto", "main", "spare", "reserve", "bucket"):
+                self.assertIn(kind, options)
+
+    def test_command_channel_accepts_what_the_menu_sends(self) -> None:
+        remote = (ROOT / "roles/cascade_check/templates/kalimera-remote.py.j2").read_text(encoding="utf-8")
+        self.assertIn('r"^(all|(auto|main|spare|reserve|bucket)(,(auto|main|spare|reserve|bucket)){0,4})$"', remote)
+
+
 if __name__ == "__main__":
     unittest.main()
