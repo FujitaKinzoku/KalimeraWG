@@ -16,6 +16,7 @@ from unittest import mock
 import yaml
 
 import test_command_messages as commands_base
+import test_selective_proxy as proxy_base
 import test_self_heal as heal_base
 from test_standby_exit import PRIMARY, STANDBY, selector
 from test_transport_selector import TransportCase
@@ -629,6 +630,234 @@ class Ops07TestCommandWaitsForTheScheduledCheck(TelegramMonitorCase):
         waiting = text.index("flock -w 90 9")
         self.assertLess(text.index('if [[ "$test_mode" == true ]]; then', waiting - 400), waiting)
         self.assertIn("Плановая проверка состояния ещё идёт", text)
+
+
+class EntryRoutingCase(proxy_base.ShellCase):
+    """awg-entry-routing с подставными ip, iptables, ipset: что и в каком порядке применяется."""
+
+    tools = ("ip", "iptables", "iptables-restore", "ipset")
+
+    def script(self, **variables) -> Path:
+        self.ports = self.dir / "ru-direct-ports"
+        if not self.ports.exists() and not variables.pop("without_ports", False):
+            self.ports.write_text("", encoding="utf-8")
+        (self.dir / "proxy-udp.mode").write_text("proxy\n", encoding="utf-8")
+        context = {
+            "entry_client_interface": "awg0",
+            "entry_client_subnet": "10.66.0.0/24",
+            "entry_client_listen_address": "10.66.0.1",
+            "entry_exit_interface": "awg3",
+            "entry_ru_proxy_interface": "sb-ru",
+            "entry_wan_interface": "eth0",
+            "entry_exit_mark": "0x1",
+            "entry_exit_table": 100,
+            "entry_exit_rule_priority": 100,
+            "entry_ru_mark": "0x2",
+            "entry_ru_table": 200,
+            "entry_ru_rule_priority": 110,
+            "entry_ru_direct_tcp_ports_file": str(self.ports),
+            "entry_ru_proxy_disabled_flag": str(self.dir / "proxy.disabled"),
+            "entry_ru_proxy_manual_disabled_flag": str(self.dir / "proxy.manual-off"),
+            "entry_ru_proxy_udp_mode_path": str(self.dir / "proxy-udp.mode"),
+            "entry_ru_zone_cache_path": str(self.dir / "ru.zone"),
+            "entry_ru_proxy_enabled": False,
+            "entry_ru_proxy_scope": "all",
+            "entry_ru_proxy_address_file": str(self.policy / "proxy-address"),
+            "awg3_peer_tunnel_address": "10.77.0.1",
+            **variables,
+        }
+        return self.install("awg-entry-routing", proxy_base.render(proxy_base.ROUTING, **context))
+
+    def lines(self) -> list[str]:
+        return self.calls.read_text(encoding="utf-8").splitlines()
+
+    def first(self, fragment: str) -> int:
+        for index, line in enumerate(self.lines()):
+            if fragment in line:
+                return index
+        raise AssertionError(f"вызов не найден: {fragment}\n" + "\n".join(self.lines()))
+
+    GUARD = "iptables -w 10 -I FORWARD 1 -o eth0 -m mark --mark 0x1 -j REJECT"
+    BACKSTOP = "ip route replace unreachable default metric 4294967295 table 100"
+    JUMP = "iptables -w 10 -t mangle -A PREROUTING -i awg0 -s 10.66.0.0/24 -j AWG_RU_PROXY"
+
+
+class Net03GuardIsAppliedBeforeAnythingThatCanFail(EntryRoutingCase):
+    """NET-03. Защита от выхода с адреса ENTRY ставилась после шагов, которые могли оборвать применение.
+
+    Нет интерфейса до EXIT, нет файла прямых портов, негодная строка в списке
+    proxy-address - скрипт выходил до защиты и до цепочки меток, служба оставалась
+    в состоянии failed, а пакеты клиентов без метки пересылались в WAN.
+    """
+
+    def test_guard_and_backstop_come_before_interfaces_and_sets(self) -> None:
+        self.assertEqual(self.execute(self.script()).returncode, 0)
+        guard, backstop = self.first(self.GUARD), self.first(self.BACKSTOP)
+        rule = self.first("ip rule add fwmark 0x1 table 100 priority 100")
+        for later in ("ip link show awg0", "ip link show awg3", "ipset create force_exit", "ipset restore"):
+            self.assertLess(max(guard, backstop, rule), self.first(later), later)
+
+    def test_missing_exit_tunnel_leaves_the_server_protected_and_clients_marked(self) -> None:
+        self.flag("missing-awg3")
+        result = self.execute(self.script())
+        # Служба сообщает об ошибке, но защита, цепочка меток и NAT уже стоят.
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("Нет интерфейса: awg3", result.stderr)
+        self.first(self.GUARD)
+        self.first(self.BACKSTOP)
+        self.first(self.JUMP)
+        self.assertTrue((self.dir / "restore.txt").read_text(encoding="utf-8").strip().endswith("COMMIT"))
+
+    def test_missing_client_interface_does_not_stop_the_rules_of_the_others(self) -> None:
+        self.flag("missing-awg0")
+        result = self.execute(self.script(
+            entry_mobile_client_available=True, entry_mobile_client_interface="awg2",
+            entry_mobile_client_subnet="10.68.0.0/24", entry_mobile_client_listen_address="10.68.0.1",
+        ))
+        self.assertEqual(result.returncode, 1)
+        self.first("iptables -w 10 -t mangle -A PREROUTING -i awg2 -s 10.68.0.0/24 -j AWG_RU_PROXY")
+        self.first(self.GUARD)
+
+    def test_missing_ports_file_and_bad_lines_do_not_abort(self) -> None:
+        result = self.execute(self.script(without_ports=True))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("не читается", result.stderr)
+        self.ports.write_text("443\nabc\n99999\n25\n0587\n", encoding="utf-8")
+        (self.dir / "ipset-restore.txt").unlink(missing_ok=True)
+        result = self.execute(self.script())
+        self.assertEqual(result.returncode, 0, result.stderr)
+        loaded = (self.dir / "ipset-restore.txt").read_text(encoding="utf-8")
+        self.assertIn("add ru_direct_tcp_ports 443\n", loaded)
+        self.assertIn("add ru_direct_tcp_ports 587\n", loaded)
+        for bad in ("abc", "99999", "ru_direct_tcp_ports 25\n"):
+            self.assertNotIn(bad, loaded)
+        self.assertEqual(result.stderr.count("Некорректный прямой RU-порт пропущен"), 3)
+
+    def test_only_addresses_ipset_accepts_reach_the_sets(self) -> None:
+        (self.policy / "proxy-address").write_text(
+            "203.0.113.7\n198.51.100.0/24\n10.0.0.300\n203.0.113.0/0\n1.2.3.4/33\n256.1.1.1\n", encoding="utf-8"
+        )
+        (self.dir / "ru.zone").write_text("5.8.0.0/16\n5.8.0.300/24\n6.0.0.0/0\n", encoding="utf-8")
+        self.assertEqual(self.execute(self.script()).returncode, 0)
+        loaded = (self.dir / "ipset-restore.txt").read_text(encoding="utf-8")
+        self.assertIn("add force_proxy_net_load 203.0.113.7\n", loaded)
+        self.assertIn("add force_proxy_net_load 198.51.100.0/24\n", loaded)
+        self.assertIn("add ru_load 5.8.0.0/16\n", loaded)
+        for bad in ("10.0.0.300", "/0", "/33", "256.1.1.1", "5.8.0.300"):
+            self.assertNotIn(bad, loaded)
+
+    def test_set_that_failed_to_load_does_not_replace_the_working_one(self) -> None:
+        tool = self.fakebin / "ipset"
+        tool.write_text(
+            tool.read_text(encoding="utf-8") + '[[ "$1" != restore ]] || exit 1\n', encoding="utf-8"
+        )
+        (self.policy / "proxy-address").write_text("203.0.113.7\n", encoding="utf-8")
+        (self.dir / "ru.zone").write_text("5.8.0.0/16\n", encoding="utf-8")
+        result = self.execute(self.script())
+        self.assertNotIn("ipset swap force_proxy_net_load force_proxy_net", "\n".join(self.lines()))
+        self.assertNotIn("ipset swap ru_load ru", "\n".join(self.lines()))
+        self.assertIn("оставлен без изменений", result.stderr)
+        self.first(self.JUMP)
+
+
+class Net01ExitResolverIsUnreachableWithoutItsTunnel(EntryRoutingCase):
+    """NET-01. Запрос DNS к резолверу EXIT уходил в WAN, когда интерфейса туннеля нет.
+
+    Маршрут до адреса EXIT в туннеле - одна строка /32 через интерфейс. Без
+    интерфейса запрос Unbound шёл по маршруту по умолчанию открытым текстом.
+    """
+
+    def test_tunnel_address_of_every_exit_gets_an_unreachable_backstop(self) -> None:
+        script = self.script(
+            entry_standby_exit_enabled=True, entry_standby_exit_interface="awg4",
+            entry_standby_exit_peer_tunnel_address="10.78.0.1",
+            entry_third_exit_enabled=True, entry_third_exit_interface="awg5",
+            entry_third_exit_peer_tunnel_address="10.79.0.1",
+        )
+        self.assertEqual(self.execute(script).returncode, 0)
+        for address in ("10.77.0.1", "10.78.0.1", "10.79.0.1"):
+            position = self.first(f"ip route replace unreachable {address}/32 metric 4294967295")
+            # Наибольшая метрика: маршрут /32 через интерфейс туннеля точнее и действует, пока он есть.
+            self.assertLess(position, self.first("ip link show awg3"))
+
+    def test_reserve_that_is_not_connected_gets_no_route(self) -> None:
+        script = self.script(entry_standby_exit_enabled=False, entry_standby_exit_peer_tunnel_address="10.78.0.1")
+        self.execute(script)
+        self.assertNotIn("10.78.0.1", "\n".join(self.lines()))
+
+
+class F18NatIsRemovedBeforeTheMarks(EntryRoutingCase):
+    """F18. При остановке службы переход в цепочку меток снимался раньше NAT в WAN.
+
+    Между двумя командами пакет клиента оставался без метки, но ещё с NAT:
+    зарубежный трафик выходил с адреса ENTRY.
+    """
+
+    def test_wan_nat_of_every_client_subnet_goes_first(self) -> None:
+        self.flag("rules-exist")
+        # Правило «есть» ровно один раз: вторая проверка -C отвечает «нет».
+        tool = self.fakebin / "iptables"
+        seen = proxy_base.shlex.quote(str(self.dir / "seen"))
+        tool.write_text(
+            "#!/usr/bin/env bash\n"
+            f"printf 'iptables %s\\n' \"$*\" >>{proxy_base.shlex.quote(str(self.calls))}\n"
+            'if [[ " $* " == *" -C "* ]]; then\n'
+            f'    key="$(printf \'%s\' "$*" | sha256sum | cut -c1-16)"; mkdir -p {seen}\n'
+            f'    [[ ! -e {seen}/$key ]] || exit 1\n'
+            f'    : >{seen}/$key\n'
+            "fi\n",
+            encoding="utf-8",
+        )
+        script = self.script(
+            entry_mobile_client_available=True, entry_mobile_client_interface="awg2",
+            entry_mobile_client_subnet="10.68.0.0/24", entry_mobile_client_listen_address="10.68.0.1",
+        )
+        self.assertEqual(self.execute(script, "remove").returncode, 0)
+        deletions = [line for line in self.lines() if " -D " in line]
+        nat = [index for index, line in enumerate(deletions) if "-o eth0 -j MASQUERADE" in line]
+        jumps = [index for index, line in enumerate(deletions) if "-j AWG_RU_PROXY" in line]
+        self.assertEqual(len(nat), 2, deletions)
+        self.assertEqual(len(jumps), 2, deletions)
+        self.assertLess(max(nat), min(jumps))
+
+
+class Net02InterfaceRestartKeepsTheRules(unittest.TestCase):
+    """NET-02. Перезапуск клиентского интерфейса или туннеля до EXIT снимал все правила ENTRY.
+
+    Служба маршрутизации требовала (Requires=) интерфейсы: их явный перезапуск
+    останавливал её, ExecStop снимал правила всех клиентов вместе с защитой, а
+    за ней перезапускался backend FRONT и рвались все сессии VLESS.
+    """
+
+    UNIT = ROOT / "roles/entry_routing/templates/awg-entry-routing.service.j2"
+
+    def directives(self, **variables) -> dict[str, str]:
+        text = proxy_base.environment().from_string(self.UNIT.read_text(encoding="utf-8")).render(
+            entry_client_interface="awg0", entry_exit_interface="awg3", entry_routing_script_path="/x",
+            awg3_transit_service_name="awg3-transit.service", **variables,
+        )
+        return dict(line.split("=", 1) for line in text.splitlines() if "=" in line and not line.startswith("#"))
+
+    def test_interfaces_are_wanted_and_ordered_but_not_required(self) -> None:
+        unit = self.directives()
+        self.assertNotIn("Requires", unit)
+        for name in ("awg-quick@awg0.service", "awg-quick@awg3.service"):
+            self.assertIn(name, unit["Wants"].split())
+            self.assertIn(name, unit["After"].split())
+        userspace = self.directives(awg3_transit_enabled=True)
+        self.assertNotIn("Requires", userspace)
+        self.assertIn("awg3-transit.service", userspace["Wants"].split())
+
+    def test_every_tunnel_reapplies_the_rules_after_it_starts(self) -> None:
+        # Правила после запуска интерфейса возвращает его ExecStartPost.
+        dropin = (ROOT / "roles/operations/templates/awg-interface-reconcile.conf.j2").read_text(encoding="utf-8")
+        self.assertIn("ExecStartPost=", dropin)
+        self.assertIn("awg-entry-routing-reconcile", dropin)
+        tasks = (ROOT / "roles/operations/tasks/main.yml").read_text(encoding="utf-8")
+        block = tasks[tasks.index("src: awg-interface-reconcile.conf.j2"):][:900]
+        for name in ("entry_client_interface", "entry_exit_interface", "entry_standby_exit_interface",
+                     "entry_third_exit_interface"):
+            self.assertIn(name, block)
 
 
 if __name__ == "__main__":

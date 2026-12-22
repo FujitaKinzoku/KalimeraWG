@@ -32,16 +32,31 @@ readonly EXIT_BACKSTOP_METRIC=4294967295
 readonly -a EXIT_GUARD=(-o "$WAN_IF" -m mark --mark "$EXIT_MARK" -j REJECT --reject-with icmp-net-unreachable)
 readonly -a EXIT_GUARD_CHAINS=(FORWARD OUTPUT)
 readonly MAIL_PORTS_FILE={{ entry_ru_direct_tcp_ports_file | quote }}
+# Адреса EXIT внутри туннелей. До каждого есть маршрут /32 через его интерфейс
+# (PostUp интерфейса); пока интерфейса нет, такой адрес должен быть недоступен,
+# а не уходить по маршруту по умолчанию (см. применение ниже).
+readonly -a EXIT_TUNNEL_PEERS=({% if awg3_peer_tunnel_address | default('') | string | length > 0 %}{{ awg3_peer_tunnel_address | quote }}{% endif %}{% if (entry_standby_exit_enabled | default(false) | bool) and (entry_standby_exit_peer_tunnel_address | default('') | string | length > 0) %} {{ entry_standby_exit_peer_tunnel_address | quote }}{% endif %}{% if (entry_third_exit_enabled | default(false) | bool) and (entry_third_exit_peer_tunnel_address | default('') | string | length > 0) %} {{ entry_third_exit_peer_tunnel_address | quote }}{% endif %})
+# Адрес IPv4 или сеть с префиксом 1-32: ровно то, что принимает ipset. Строка,
+# которая проходила прежнюю проверку (10.0.0.300, x/0), обрывала загрузку набора,
+# а с ней и всё применение правил.
+readonly IPV4_OCTET='(25[0-5]|2[0-4][0-9]|1?[0-9]{1,2})'
+readonly IPV4_PREFIX='([1-9]|[12][0-9]|3[0-2])'
+# Файл портов читается без остановки: он нужен и команде remove, и отсутствующий
+# файл или негодная строка не должны оставлять сервер без правил маршрутизации.
 DIRECT_PORTS=()
-while IFS= read -r direct_port; do
-    [[ -z "$direct_port" ]] && continue
-    if [[ ! "$direct_port" =~ ^[0-9]+$ ]] ||
-            (( direct_port < 1 || direct_port > 65535 || direct_port == 25 )); then
-        echo "Некорректный прямой RU-порт: $direct_port" >&2
-        exit 1
-    fi
-    DIRECT_PORTS+=("$direct_port")
-done <"$MAIL_PORTS_FILE"
+if [[ -r "$MAIL_PORTS_FILE" ]]; then
+    while IFS= read -r direct_port; do
+        [[ -z "$direct_port" ]] && continue
+        if [[ ! "$direct_port" =~ ^[0-9]{1,5}$ ]] ||
+                (( 10#$direct_port < 1 || 10#$direct_port > 65535 || 10#$direct_port == 25 )); then
+            echo "Некорректный прямой RU-порт пропущен: $direct_port" >&2
+            continue
+        fi
+        DIRECT_PORTS+=("$((10#$direct_port))")
+    done <"$MAIL_PORTS_FILE"
+else
+    echo "Файл прямых RU-портов $MAIL_PORTS_FILE не читается: прямых портов нет." >&2
+fi
 readonly -a DIRECT_PORTS
 readonly PROXY_DISABLED_FLAG={{ entry_ru_proxy_disabled_flag | quote }}
 readonly PROXY_MANUAL_DISABLED_FLAG={{ entry_ru_proxy_manual_disabled_flag | quote }}
@@ -182,6 +197,13 @@ add_proxy_udp_reject() {
 
 remove_state() {
     local index client_if client_subnet dns_address
+    # Сначала снимается NAT в WAN у всех клиентских подсетей, и только потом -
+    # переход в цепочку меток. В обратном порядке между двумя командами пакет
+    # клиента оставался без метки, но ещё с NAT: зарубежный трафик выходил с
+    # адреса ENTRY. Интерфейсы клиентов при остановке службы остаются поднятыми.
+    for index in "${!CLIENT_IFS[@]}"; do
+        delete_all nat POSTROUTING -s "${CLIENT_SUBNETS[$index]}" -o "$WAN_IF" -j MASQUERADE
+    done
     for index in "${!CLIENT_IFS[@]}"; do
         client_if="${CLIENT_IFS[$index]}"
         client_subnet="${CLIENT_SUBNETS[$index]}"
@@ -237,10 +259,33 @@ for command in ip iptables iptables-restore ipset flock; do
     }
 done
 
-for client_if in "${CLIENT_IFS[@]}"; do
-    [[ "$client_if" != "${CLIENT_IFS[0]}" ]] || ip link show "$client_if" >/dev/null
+# Защита ставится первой: всё, что ниже, выполняется уже под ней. Раньше она шла
+# после проверки интерфейсов и загрузки наборов, и любой сбой до неё (нет
+# интерфейса до EXIT, негодная строка в списке) оставлял сервер без единого
+# правила: пакеты клиентов без метки пересылались в WAN.
+for guard_chain in "${EXIT_GUARD_CHAINS[@]}"; do
+    rule_exists filter "$guard_chain" "${EXIT_GUARD[@]}" ||
+        iptables -w 10 -I "$guard_chain" 1 "${EXIT_GUARD[@]}"
 done
-ip link show "$EXIT_IF" >/dev/null
+ip route replace unreachable default metric "$EXIT_BACKSTOP_METRIC" table "$EXIT_TABLE"
+ensure_policy_rule "$EXIT_MARK" "$EXIT_TABLE" "$EXIT_PRIORITY"
+# Адрес EXIT внутри туннеля недоступен, пока интерфейса туннеля нет: маршрут /32
+# через интерфейс точнее этого и действует, когда интерфейс есть. Без запасного
+# маршрута запрос Unbound к резолверу EXIT уходил по маршруту по умолчанию в WAN
+# открытым текстом, с именами, которые запрашивают клиенты.
+for exit_peer in "${EXIT_TUNNEL_PEERS[@]}"; do
+    [[ "$exit_peer" =~ ^($IPV4_OCTET\.){3}$IPV4_OCTET$ ]] || continue
+    ip route replace unreachable "$exit_peer/32" metric "$EXIT_BACKSTOP_METRIC" ||
+        echo "Запасной маршрут unreachable для $exit_peer не поставлен." >&2
+done
+
+# Интерфейса клиентов или туннеля до EXIT может не быть (служба не запустилась,
+# идёт перезапуск). Правила остальных интерфейсов всё равно ставятся, зарубежный
+# трафик отклоняет запасной маршрут; служба при этом завершается с ошибкой, и
+# повторный запуск после появления интерфейса доводит применение до конца.
+missing_required=()
+ip link show "${CLIENT_IFS[0]}" >/dev/null 2>&1 || missing_required+=("${CLIENT_IFS[0]}")
+ip link show "$EXIT_IF" >/dev/null 2>&1 || missing_required+=("$EXIT_IF")
 
 ipset create force_exit hash:ip family inet timeout 86400 maxelem 262144 -exist
 ipset create force_ru hash:ip family inet timeout 86400 maxelem 262144 -exist
@@ -260,15 +305,19 @@ ipset create warp_bypass hash:ip family inet timeout 86400 maxelem 262144 -exist
 # адреса из proxy-address шли мимо прокси, а российские сети считались зарубежными
 # и уходили на EXIT. Имена временных наборов свои: ru_tmp занят обновлением базы.
 ipset create force_proxy_net_load hash:net family inet maxelem 65536 -exist
-{
+if {
     printf 'flush force_proxy_net_load\n'
     if [[ -r "$PROXY_ADDRESS_FILE" ]]; then
         sed -E 's/[[:space:]]*#.*$//; /^[[:space:]]*$/d' "$PROXY_ADDRESS_FILE" |
-            grep -E '^([0-9]{1,3}\.){3}[0-9]{1,3}(/([0-9]|[12][0-9]|3[0-2]))?$' |
+            grep -E "^($IPV4_OCTET\\.){3}$IPV4_OCTET(/$IPV4_PREFIX)?\$" |
             sed 's/^/add force_proxy_net_load /' || true
     fi
-} | ipset restore -exist
-ipset swap force_proxy_net_load force_proxy_net
+} | ipset restore -exist; then
+    ipset swap force_proxy_net_load force_proxy_net
+else
+    # Набор, который не загрузился целиком, рабочий не подменяет.
+    echo "Список $PROXY_ADDRESS_FILE не загружен: набор force_proxy_net оставлен без изменений." >&2
+fi
 ipset flush force_proxy_net_load
 ipset create ru_direct_tcp_ports bitmap:port range 1-65535 -exist
 {
@@ -277,20 +326,24 @@ ipset create ru_direct_tcp_ports bitmap:port range 1-65535 -exist
     for direct_port in "${DIRECT_PORTS[@]}"; do
         printf 'add ru_direct_tcp_ports %s\n' "$direct_port"
     done
-} | ipset restore -exist
+} | ipset restore -exist ||
+    echo 'Набор прямых RU-портов не загружен: применение продолжается с прежним набором.' >&2
 
 if [[ -s "$RU_CACHE" ]]; then
     ru_networks="$(sed -E 's/[[:space:]]*#.*$//; /^[[:space:]]*$/d' "$RU_CACHE" |
-        { grep -E '^([0-9]{1,3}\.){3}[0-9]{1,3}/([0-9]|[12][0-9]|3[0-2])$' || true; })"
+        { grep -E "^($IPV4_OCTET\\.){3}$IPV4_OCTET/$IPV4_PREFIX\$" || true; })"
     if [[ -n "$ru_networks" ]]; then
         ipset create ru_load hash:net family inet maxelem 65536 -exist
-        {
+        if {
             printf 'flush ru_load\n'
             while IFS= read -r ru_network; do
                 printf 'add ru_load %s\n' "$ru_network"
             done <<<"$ru_networks"
-        } | ipset restore -exist
-        ipset swap ru_load ru
+        } | ipset restore -exist; then
+            ipset swap ru_load ru
+        else
+            echo "Сети из $RU_CACHE не загружены: набор ru оставлен без изменений." >&2
+        fi
         ipset flush ru_load
     else
         # Повреждённый файл не должен ни обнулять набор, ни прерывать применение:
@@ -300,14 +353,17 @@ if [[ -s "$RU_CACHE" ]]; then
     unset ru_networks
 fi
 
-# Защита ставится раньше маршрутов и правил: всё, что ниже, выполняется уже под ней.
-for guard_chain in "${EXIT_GUARD_CHAINS[@]}"; do
-    rule_exists filter "$guard_chain" "${EXIT_GUARD[@]}" ||
-        iptables -w 10 -I "$guard_chain" 1 "${EXIT_GUARD[@]}"
-done
-ip route replace unreachable default metric "$EXIT_BACKSTOP_METRIC" table "$EXIT_TABLE"
-ip route replace default dev "$(active_exit_if)" table "$EXIT_TABLE"
-ensure_policy_rule "$EXIT_MARK" "$EXIT_TABLE" "$EXIT_PRIORITY"
+# Маршрут таблицы EXIT - в выбранный туннель. Если туннеля нет, действует
+# запасной unreachable, поставленный в начале: зарубежный трафик отклоняется.
+exit_route_if="$(active_exit_if)"
+if ! ip route replace default dev "$exit_route_if" table "$EXIT_TABLE" 2>/dev/null; then
+    echo "Маршрут таблицы $EXIT_TABLE в $exit_route_if не поставлен: зарубежный трафик отклоняется." >&2
+    contains_missing=false
+    for missing_if in "${missing_required[@]}"; do
+        [[ "$missing_if" != "$exit_route_if" ]] || contains_missing=true
+    done
+    [[ "$contains_missing" == true ]] || missing_required+=("$exit_route_if")
+fi
 
 proxy_ready=false
 if ip link show "$PROXY_IF" >/dev/null 2>&1 &&
@@ -452,3 +508,9 @@ for index in "${!CLIENT_IFS[@]}"; do
     rule_exists filter FORWARD -i "$client_if" -o "$client_if" -j DROP ||
         iptables -w 10 -I FORWARD 1 -i "$client_if" -o "$client_if" -j DROP
 done
+
+# Число элементов не берётся записью с решёткой: в шаблоне Jinja она начинает комментарий.
+if [[ -n "${missing_required[*]:-}" ]]; then
+    echo "Нет интерфейса: ${missing_required[*]}. Защита и правила остальных интерфейсов применены; запуск повторится, когда интерфейс появится." >&2
+    exit 1
+fi

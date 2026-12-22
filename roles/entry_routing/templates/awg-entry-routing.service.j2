@@ -1,8 +1,14 @@
 [Unit]
 Description=Управляемая policy routing AWG на ENTRY
 After=network-online.target awg-quick@{{ entry_client_interface }}.service {% if awg3_transit_enabled | default(false) | bool %}{{ awg3_transit_service_name }}{% else %}awg-quick@{{ entry_exit_interface }}.service{% endif %}{% if entry_standby_exit_enabled | default(false) | bool %} awg-quick@{{ entry_standby_exit_interface | default('awg4') }}.service{% endif %}{% if entry_third_exit_enabled | default(false) | bool %} awg-quick@{{ entry_third_exit_interface | default('awg5') }}.service{% endif %} sing-box.service
-Wants=network-online.target
-Requires=awg-quick@{{ entry_client_interface }}.service {% if awg3_transit_enabled | default(false) | bool %}{{ awg3_transit_service_name }}{% else %}awg-quick@{{ entry_exit_interface }}.service{% endif %}
+# Wants, а не Requires. С Requires явный перезапуск клиентского интерфейса или
+# туннеля до EXIT (обработчик deploy, самовосстановление) останавливал и эту
+# службу: ExecStop снимал правила всех клиентских интерфейсов, включая защиту от
+# выхода с адреса ENTRY, а за ней перезапускался backend FRONT и рвались все
+# сессии VLESS. Правила после запуска интерфейса возвращает его же ExecStartPost
+# (awg-entry-routing-reconcile); пока туннеля до EXIT нет, зарубежный трафик
+# отклоняет запасной маршрут unreachable.
+Wants=network-online.target awg-quick@{{ entry_client_interface }}.service {% if awg3_transit_enabled | default(false) | bool %}{{ awg3_transit_service_name }}{% else %}awg-quick@{{ entry_exit_interface }}.service{% endif %}
 
 [Service]
 Type=oneshot
