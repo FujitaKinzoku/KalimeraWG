@@ -450,6 +450,17 @@ ROTATE_SLOWDOWN_LIMIT = 16
 # Неотправленное сообщение повторяется при следующих проверках не дольше этого.
 NOTICE_KEEP_SECONDS = 6 * 3600
 NOTICES_KEPT = 4
+# Пауза перед повтором неотправленного сообщения: первая и наибольшая. Отправка
+# идёт внутри проверки и ждёт Telegram до notice_timeout секунд, а таймер считает
+# период от конца проверки. Повтор на каждой проверке удваивал её период на всё
+# время недоступности Telegram: уход с неисправного WARP занимал до 40 секунд
+# вместо 14-24, на которые рассчитан порог переключателя путей на ENTRY.
+NOTICE_RETRY_SECONDS = 60
+NOTICE_RETRY_MAX_SECONDS = 600
+# Код отправителя «задержано»: идут плановые работы. Он отвечает сразу, не дожидаясь
+# Telegram, поэтому такое сообщение пробуется на каждой проверке и уходит первой же
+# проверкой после работ.
+NOTICE_HELD_CODE = 75
 # Состояние старше этого срока значит, что сторож не работает.
 STALE_SECONDS = 180
 # Протоколы туннеля WARP: WireGuard из ядра и MASQUE, который держит usque.
@@ -1270,6 +1281,11 @@ def read_state(cfg: Config, now: int) -> dict:
     state["notices"] = [
         item for item in state["notices"] if isinstance(item, dict) and isinstance(item.get("text"), str)
     ]
+    # Отметки повтора читаются как числа: испорченное значение не должно обрывать проверку.
+    for item in state["notices"]:
+        for key in ("retry_at", "tries"):
+            if key in item and (not isinstance(item[key], int) or isinstance(item[key], bool)):
+                del item[key]
     if state["transport"] not in TRANSPORTS:
         state["transport"] = "wireguard"
     degraded = state["degraded"]
@@ -2887,8 +2903,23 @@ def queue_notice(cfg: Config, state: dict, text: str, now: int, kind: str = "eve
         day["count"] = int(day.get("count") or 0) + 1
         state["notices_day"] = day
     log(text)
-    state["notices"] = (state["notices"] + [{"text": text, "at": now}])[-NOTICES_KEPT:]
+    # Новое событие - повод попробовать отправку сейчас: пауза перед повтором у
+    # первого в очереди снимается, счёт попыток остаётся.
+    waiting = [
+        {key: value for key, value in notice.items() if key != "retry_at"} if index == 0 else notice
+        for index, notice in enumerate(state["notices"])
+    ]
+    state["notices"] = (waiting + [{"text": text, "at": now}])[-NOTICES_KEPT:]
     return True
+
+
+def notice_due(notice: dict, now: int) -> bool:
+    """Пора ли отправлять сообщение: пауза после неудачной отправки вышла.
+
+    Пауза дольше наибольшей значит, что часы перевели назад: ждать её незачем.
+    """
+    left = int(notice.get("retry_at") or 0) - now
+    return left <= 0 or left > NOTICE_RETRY_MAX_SECONDS
 
 
 def send_notices(cfg: Config, state: dict, now: int) -> bool:
@@ -2896,14 +2927,16 @@ def send_notices(cfg: Config, state: dict, now: int) -> bool:
 
     Код возврата 3 - Telegram на сервере не настроен: это не ошибка, повторять
     нечего. На отправку - не больше notice_timeout секунд: состояние уже записано,
-    и долгая отправка не задерживает решения. True - очередь изменилась.
+    и долгая отправка не задерживает решения. Неотправленное сообщение
+    повторяется не на каждой проверке, а с растущей паузой (NOTICE_RETRY_SECONDS и
+    дальше вдвое, до NOTICE_RETRY_MAX_SECONDS). True - очередь изменилась.
     """
     before = list(state["notices"])
     if not cfg.notify_command:
         state["notices"] = []
         return bool(before)
     kept = [notice for notice in before if now - int(notice.get("at") or 0) <= NOTICE_KEEP_SECONDS]
-    if kept:
+    if kept and notice_due(kept[0], now):
         # Отправитель ждёт Telegram не дольше, чем сторож ждёт его самого: иначе
         # оборванная здесь отправка могла всё же дойти, а следующая проверка слала
         # то же сообщение снова.
@@ -2911,6 +2944,10 @@ def send_notices(cfg: Config, state: dict, now: int) -> bool:
         code = run(cfg.notify_command + [str(kept[0]["text"])], timeout=cfg.notice_timeout).returncode
         if code in (0, 3):
             kept = kept[1:]
+        elif code != NOTICE_HELD_CODE:
+            tries = int(kept[0].get("tries") or 0) + 1
+            wait = min(NOTICE_RETRY_MAX_SECONDS, NOTICE_RETRY_SECONDS * 2 ** min(tries - 1, 10))
+            kept[0] = dict(kept[0], tries=tries, retry_at=now + wait)
     state["notices"] = kept
     return kept != before
 
