@@ -765,7 +765,7 @@ class VlessUserTests(ProfileCase):
             "service": "s3", "remoteFolder": FOLDER, "secrets": [KEY_ID, SECRET],
             "s3": {"endpoint": "https://storage.example.invalid", "region": "ru-central1", "bucket": "lab-bucket",
                    "pathStyle": True},
-            "segmentBytes": 1048576, "concurrency": 4,
+            "segmentBytes": 1048576, "concurrency": 4, "eagerWindowMs": 10000,
         }})
         # Счётчики трафика только на local-адресе: по ним канал видит простой.
         self.assertEqual(config["metrics"], {"tag": "kalimera-bucket-metrics", "listen": "127.0.0.1:8446"})
@@ -934,13 +934,61 @@ class PlainFrontTests(sub.Case):
         self.assertIn("auto, main, reserve через запятую или all", err)
 
 
+class EagerWindowTests(ProfileCase):
+    """Окно активного опроса: одна настройка каскада для службы на FRONT и для профиля устройства.
+
+    Xray без настройки держит 2 с: первый запрос после паузы в несколько секунд
+    ждал растянутых пауз опроса. Владелец попросил настройку со значением 10 с.
+    """
+
+    def windows(self, **variables: object) -> tuple:
+        settings = sub.settings(**{**self.VARS, **variables})
+        service = json.loads(self.ns["render_bucket_config"](self.users, self.ns["bucket_channel"](settings)))
+        profile = self.ns["bucket_config"](sub.PHONE, settings)
+        return (service["inbounds"][0]["streamSettings"]["xdriveSettings"]["eagerWindowMs"],
+                profile["outbounds"][0]["streamSettings"]["xdriveSettings"]["eagerWindowMs"])
+
+    def test_default_is_ten_seconds_on_both_sides(self) -> None:
+        self.assertEqual(self.ns["BUCKET_EAGER_SECONDS"], 10)
+        self.assertEqual(self.windows(), (10000, 10000))
+
+    def test_value_of_the_cascade_reaches_the_service_and_the_profile(self) -> None:
+        for seconds in (2, 30, 300):
+            with self.subTest(seconds=seconds):
+                self.assertEqual(self.windows(front_bucket_eager_seconds=seconds), (seconds * 1000, seconds * 1000))
+        # Значение из inventory строкой с числом читается как число.
+        self.assertEqual(self.windows(front_bucket_eager_seconds="45"), (45000, 45000))
+
+    def test_settings_without_the_value_get_the_default(self) -> None:
+        # Файл настроек прежнего deploy и значение не того вида: окно по умолчанию, а не ноль
+        # (ноль Xray прочитал бы как свои 2 с).
+        channel = dict(self.settings["bucket"])
+        for value in (None, 0, -5, True, "10", 2.5):
+            with self.subTest(value=value):
+                if value is None:
+                    channel.pop("eager_seconds", None)
+                else:
+                    channel["eager_seconds"] = value
+                self.assertEqual(self.ns["xdrive_settings"](channel)["eagerWindowMs"], 10000)
+
+    def test_role_accepts_only_whole_seconds_within_the_range(self) -> None:
+        tasks = (ROOT / "roles/front/tasks/main.yml").read_text(encoding="utf-8")
+        for needle in ("front_bucket_eager_seconds | string is match('^[0-9]{1,3}$')",
+                       "front_bucket_eager_seconds | int >= 2", "front_bucket_eager_seconds | int <= 300"):
+            self.assertIn(needle, tasks)
+        self.assertEqual(self.ns["BUCKET_EAGER_RANGE"], (2, 300))
+        template = (ROOT / "roles/front/templates/vless-client-settings.json.j2").read_text(encoding="utf-8")
+        self.assertIn('"eager_seconds": {{ front_bucket_eager_seconds | default(10) | int }},', template)
+
+
 class RoleTests(unittest.TestCase):
     def test_settings_file_carries_the_channel_only_when_it_is_on(self) -> None:
         settings = sub.settings(**BUCKET_VARS, front_bucket_wake="knock")["bucket"]
         self.assertEqual(settings, {
             "enabled": True, "endpoint": "https://storage.example.invalid", "region": "ru-central1",
             "bucket": "lab-bucket", "path_style": True, "folder": FOLDER, "key_id": KEY_ID, "secret": SECRET,
-            "segment_bytes": 1048576, "concurrency": 4, "wake": "knock", "knock_seconds": 60, "idle_minutes": 30,
+            "segment_bytes": 1048576, "concurrency": 4, "eager_seconds": 10, "wake": "knock", "knock_seconds": 60,
+            "idle_minutes": 30,
             "session_ttl": 300, "listen_port": 8447, "metrics_port": 8446, "inbound_tag": "bucket-in",
             "service": SERVICE, "timer": TIMER, "state_path": "/var/lib/kalimera-bucket/state.json",
         })
@@ -955,6 +1003,7 @@ class RoleTests(unittest.TestCase):
         self.assertIs(defaults["front_bucket_enabled"], False)
         self.assertEqual((defaults["front_bucket_wake"], defaults["front_bucket_segment_bytes"],
                           defaults["front_bucket_concurrency"]), ("manual", 1048576, 4))
+        self.assertEqual(defaults["front_bucket_eager_seconds"], 10)
         self.assertEqual(defaults["front_bucket_key_id"], "{{ vault_front_bucket_key_id | default('') }}")
         self.assertEqual(defaults["front_bucket_secret"], "{{ vault_front_bucket_secret | default('') }}")
 
@@ -1471,6 +1520,50 @@ class ReserveBundleTests(ReserveBundleCase):
         self.assertEqual(code, 0, err)
         self.assertEqual(self.titles("phone"), ["AUTO", "MAIN", "RESERVE"])
 
+    def test_eager_window_of_the_reserve_cascade_travels_with_the_bundle(self) -> None:
+        # Окно задаёт каскад, которому принадлежит бакет: там, где запросы списка
+        # бесплатны, владелец ставит его длиннее, и телефон получает это значение
+        # в подписке основного каскада.
+        reserve = self.reserve(dict(RESERVE_BUCKET_VARS, front_bucket_eager_seconds=30))
+        block, _err = self.bundle(reserve, "phone")
+        carried = batch.block_document(block)["buckets"]["phone"]["streamSettings"]["xdriveSettings"]
+        self.assertEqual(carried["eagerWindowMs"], 30000)
+        code, _out, err = self.run_main("bundle-import", stdin=block.encode("utf-8"))
+        self.assertEqual(code, 0, err)
+        emergency = self.subscription("phone")[-1]
+        self.assertEqual(short_title(emergency["remarks"]), "RESERVE-BUCKET")
+        self.assertEqual(emergency["outbounds"][0]["streamSettings"]["xdriveSettings"]["eagerWindowMs"], 30000)
+        self.assertEqual(self.stored_buckets()["phone"]["streamSettings"]["xdriveSettings"]["eagerWindowMs"], 30000)
+        # Новый пакет после правки на резервном каскаде меняет значение в подписке.
+        again = self.reserve(dict(RESERVE_BUCKET_VARS, front_bucket_eager_seconds=60))
+        again.save_users(json.loads(reserve.state_file.read_text(encoding="utf-8"))["users"])
+        block, _err = self.bundle(again, "phone")
+        code, _out, err = self.run_main("bundle-import", stdin=block.encode("utf-8"))
+        self.assertEqual(code, 0, err)
+        emergency = self.subscription("phone")[-1]
+        self.assertEqual(emergency["outbounds"][0]["streamSettings"]["xdriveSettings"]["eagerWindowMs"], 60000)
+
+    def test_channel_without_the_window_gets_the_default(self) -> None:
+        # Пакет резервного каскада прежней версии окна не несёт, как и канал,
+        # сохранённый до обновления этого каскада: действует значение по умолчанию.
+        reserve = self.reserve()
+        block, _err = self.bundle(reserve, "phone")
+        document = batch.block_document(block)
+        del document["buckets"]["phone"]["streamSettings"]["xdriveSettings"]["eagerWindowMs"]
+        text = reserve.ns["encode_bundle"](document)
+        code, _out, err = self.run_main("bundle-import", stdin=text.encode("utf-8"))
+        self.assertEqual(code, 0, err)
+        drive = self.subscription("phone")[-1]["outbounds"][0]["streamSettings"]["xdriveSettings"]
+        self.assertEqual(drive["eagerWindowMs"], 10000)
+        stored = json.loads(self.ns["RESERVES_FILE"].read_text(encoding="utf-8"))
+        del stored["buckets"]["phone"]["streamSettings"]["xdriveSettings"]["eagerWindowMs"]
+        self.ns["RESERVES_FILE"].write_text(json.dumps(stored), encoding="utf-8")
+        self.assertEqual(self.stored_buckets()["phone"]["streamSettings"]["xdriveSettings"]["eagerWindowMs"], 10000)
+        code, _out, err = self.run_main("subscription-refresh")
+        self.assertEqual(code, 0, err)
+        drive = self.subscription("phone")[-1]["outbounds"][0]["streamSettings"]["xdriveSettings"]
+        self.assertEqual(drive["eagerWindowMs"], 10000)
+
     def test_channel_that_does_not_look_right_is_refused_before_any_change(self) -> None:
         reserve = self.reserve()
         block, _err = self.bundle(reserve, "phone", "Panel")
@@ -1500,6 +1593,11 @@ class ReserveBundleTests(ReserveBundleCase):
             "секрет с пробелом": changed((*drive, "secrets"), ["KEYID0002", "two words"]),
             "число передач": changed((*drive, "concurrency"), 1000),
             "размер сегмента": changed((*drive, "segmentBytes"), "big"),
+            "окно опроса короче, чем у Xray": changed((*drive, "eagerWindowMs"), 1000),
+            "окно опроса дольше сессии": changed((*drive, "eagerWindowMs"), 301000),
+            "окно опроса не в целых секундах": changed((*drive, "eagerWindowMs"), 2500),
+            "окно опроса строкой": changed((*drive, "eagerWindowMs"), "10s"),
+            "окно опроса да/нет": changed((*drive, "eagerWindowMs"), True),
             "не словарь": "storage2.example.invalid",
         }
         before = (self.names(), self.reserves(), self.tokens())

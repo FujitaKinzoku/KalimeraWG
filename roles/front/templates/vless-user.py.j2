@@ -344,6 +344,13 @@ BUCKET_INBOUND_TAG = "bucket-in"
 # и память клиента 48 МБ - в пределах, которые iOS оставляет VPN-расширению.
 BUCKET_SEGMENT_BYTES = 1048576
 BUCKET_CONCURRENCY = 4
+# Окно активного опроса (eagerWindowMs транспорта XDRIVE), секунды: столько после
+# последней передачи обе стороны читают список бакета каждые 50 мс, не растягивая
+# паузы до 500 мс. Xray без настройки держит 2 с, и запрос после паузы в
+# несколько секунд ждал почти вдвое дольше. Значение каскада -
+# front_bucket_eager_seconds; здесь - на случай настроек без него.
+BUCKET_EAGER_SECONDS = 10
+BUCKET_EAGER_RANGE = (2, 300)
 # Аварийный канал РЕЗЕРВНОГО каскада: его выход приходит в пакете резервов
 # (vless-user bundle на каскаде с каналом через бакет) и даёт устройству профиль
 # -RESERVE-BUCKET в подписке этого каскада. Вид полей - тот, который записывает
@@ -537,6 +544,7 @@ def xdrive_settings(channel: dict) -> dict:
         },
         "segmentBytes": bucket_number(channel, "segment_bytes", BUCKET_SEGMENT_BYTES),
         "concurrency": bucket_number(channel, "concurrency", BUCKET_CONCURRENCY),
+        "eagerWindowMs": bucket_number(channel, "eager_seconds", BUCKET_EAGER_SECONDS) * 1000,
     }
 
 
@@ -1948,7 +1956,8 @@ def checked_reserve_bucket(raw: object) -> dict | None:
             "folder": drive["remoteFolder"], "key_id": key_id, "secret": secret,
             "path_style": s3.get("pathStyle", True) is not False,
         }
-        numbers = {"segment_bytes": drive.get("segmentBytes"), "concurrency": drive.get("concurrency")}
+        numbers = {"segment_bytes": drive.get("segmentBytes"), "concurrency": drive.get("concurrency"),
+                   "eager_ms": drive.get("eagerWindowMs")}
         if raw.get("protocol") != "vless" or stream.get("network") != "xdrive" or drive.get("service") != "s3":
             return None
         if not all(isinstance(channel[name], str) for name in ("endpoint", "region", "bucket", "folder", "key_id",
@@ -1965,13 +1974,20 @@ def checked_reserve_bucket(raw: object) -> dict | None:
             and BUCKET_FOLDER_RE.fullmatch(channel["folder"]) and BUCKET_KEY_ID_RE.fullmatch(key_id)
             and BUCKET_SECRET_RE.fullmatch(secret) and BUCKET_ENCRYPTION_RE.fullmatch(encryption)):
         return None
-    for name, low, high in (("segment_bytes", 65536, 4194304), ("concurrency", 1, 16)):
+    for name, low, high in (("segment_bytes", 65536, 4194304), ("concurrency", 1, 16),
+                            ("eager_ms", BUCKET_EAGER_RANGE[0] * 1000, BUCKET_EAGER_RANGE[1] * 1000)):
         value = numbers[name]
         if value is None:
             continue
         if not isinstance(value, int) or isinstance(value, bool) or not low <= value <= high:
             return None
         channel[name] = value
+    # Окно активного опроса каскад задаёт целыми секундами. Пакет прежней версии
+    # его не несёт: тогда действует значение по умолчанию (BUCKET_EAGER_SECONDS).
+    if "eager_ms" in channel:
+        if channel["eager_ms"] % 1000:
+            return None
+        channel["eager_seconds"] = channel.pop("eager_ms") // 1000
     channel["endpoint"] = f"https://{parts.hostname}" + (f":{port}" if port else "")
     return bucket_outbound(channel, identifier, encryption, RESERVE_BUCKET_TAG)
 
