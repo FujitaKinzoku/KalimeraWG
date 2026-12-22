@@ -119,6 +119,21 @@ decision), `cascade-reboot` (guards of every server without rebooting),
 `cascade-check` (self-healing summary, new versions, domain and certificate
 expiry, Telegram delivery, hang watchdog, memory shortage).
 
+**Service time limits.** Every service started by a timer has a time limit:
+nightly maintenance - 3 hours, the server audit and the update check - 15
+minutes, the Telegram monitor - 20 minutes, the RU proxy watchdog - from 5
+minutes, the others - from 5 to 30 minutes. systemd ends a service that hangs,
+and the next timer run starts it again. Before, there was no limit: a hung
+step of nightly maintenance stopped both self-healing and the automatic reboot
+until someone stepped in.
+
+**Measuring speed.** The `scripts/perf` directory holds two scripts with no
+dependencies: `client-path.sh` measures the client path (DNS, connect, TLS and
+first-byte times, download and upload speed), `perf-snapshot.sh` records the
+server load during a measurement. The order of measurements and the
+before-and-after comparison are in
+[scripts/perf/README.md](../scripts/perf/README.md) (in Russian).
+
 ## Planned works on a server
 
 `cascade-maintenance` takes a server out for maintenance: it checks the server
