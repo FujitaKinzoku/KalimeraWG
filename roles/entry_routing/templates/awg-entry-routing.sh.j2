@@ -41,6 +41,8 @@ readonly -a EXIT_TUNNEL_PEERS=({% if awg3_peer_tunnel_address | default('') | st
 # а с ней и всё применение правил.
 readonly IPV4_OCTET='(25[0-5]|2[0-4][0-9]|1?[0-9]{1,2})'
 readonly IPV4_PREFIX='([1-9]|[12][0-9]|3[0-2])'
+# Адреса EXIT в туннелях, для которых стоит запасной маршрут unreachable.
+readonly PEERS_STATE=/run/awg-entry-routing.peers
 # Файл портов читается без остановки: он нужен и команде remove, и отсутствующий
 # файл или негодная строка не должны оставлять сервер без правил маршрутизации.
 DIRECT_PORTS=()
@@ -278,6 +280,37 @@ for exit_peer in "${EXIT_TUNNEL_PEERS[@]}"; do
     ip route replace unreachable "$exit_peer/32" metric "$EXIT_BACKSTOP_METRIC" ||
         echo "Запасной маршрут unreachable для $exit_peer не поставлен." >&2
 done
+# Запасные маршруты адресов, которых в настройках больше нет (EXIT отключён или
+# заменён), снимаются: список прежних адресов лежит в /run. Команда remove эти
+# маршруты намеренно оставляет: пока служба остановлена, запрос к резолверу EXIT
+# тем более не должен уйти в WAN.
+if [[ -r "$PEERS_STATE" ]]; then
+    while IFS= read -r old_peer; do
+        [[ "$old_peer" =~ ^($IPV4_OCTET\.){3}$IPV4_OCTET$ ]] || continue
+        still_used=false
+        for exit_peer in "${EXIT_TUNNEL_PEERS[@]}"; do
+            [[ "$exit_peer" != "$old_peer" ]] || still_used=true
+        done
+        [[ "$still_used" == true ]] ||
+            ip route del unreachable "$old_peer/32" metric "$EXIT_BACKSTOP_METRIC" 2>/dev/null || true
+    done <"$PEERS_STATE"
+fi
+# Список не записался - применение идёт дальше: это лишь память о том, что снять.
+{ printf '%s\n' "${EXIT_TUNNEL_PEERS[@]}" >"$PEERS_STATE"; } 2>/dev/null ||
+    echo "Список адресов EXIT в $PEERS_STATE не записан." >&2
+
+# Интерфейс могут пересоздать, пока идёт применение: deploy и самовосстановление
+# перезапускают интерфейсы подряд, а согласование после запуска интерфейса
+# (awg-entry-routing-reconcile) идущее применение не прерывает. Номера
+# интерфейсов запоминаются в начале и сверяются в конце (см. конец файла).
+interface_snapshot() {
+    local name index
+    for name in "${CLIENT_IFS[@]}" "${EXIT_IFS[@]}"; do
+        index="$(ip -o link show dev "$name" 2>/dev/null | cut -d: -f1 || true)"
+        printf '%s=%s ' "$name" "${index:--}"
+    done
+}
+snapshot_before="$(interface_snapshot)"
 
 # Интерфейса клиентов или туннеля до EXIT может не быть (служба не запустилась,
 # идёт перезапуск). Правила остальных интерфейсов всё равно ставятся, зарубежный
@@ -332,7 +365,11 @@ ipset create ru_direct_tcp_ports bitmap:port range 1-65535 -exist
 if [[ -s "$RU_CACHE" ]]; then
     ru_networks="$(sed -E 's/[[:space:]]*#.*$//; /^[[:space:]]*$/d' "$RU_CACHE" |
         { grep -E "^($IPV4_OCTET\\.){3}$IPV4_OCTET/$IPV4_PREFIX\$" || true; })"
-    if [[ -n "$ru_networks" ]]; then
+    if grep -Eq '/[1-7]$' <<<"$ru_networks"; then
+        # Та же проверка, что при загрузке списка (awg-ru-zone-update): сеть шире
+        # /8 российской быть не может, а объявила бы российской часть интернета.
+        echo "В $RU_CACHE есть сеть шире /8: набор ru оставлен без изменений." >&2
+    elif [[ -n "$ru_networks" ]]; then
         ipset create ru_load hash:net family inet maxelem 65536 -exist
         if {
             printf 'flush ru_load\n'
@@ -508,6 +545,20 @@ for index in "${!CLIENT_IFS[@]}"; do
     rule_exists filter FORWARD -i "$client_if" -o "$client_if" -j DROP ||
         iptables -w 10 -I FORWARD 1 -i "$client_if" -o "$client_if" -j DROP
 done
+
+# Интерфейс пересоздан или появился, пока шло применение: маршрут таблицы EXIT
+# ушёл вместе с прежним интерфейсом либо правила нового ещё не поставлены.
+# Применение повторяется с начала, не больше трёх раз подряд. Без этого запуск
+# заканчивался устаревшим: зарубежный трафик отклонялся до следующей проверки
+# переключателя путей или самовосстановления.
+if [[ "$(interface_snapshot)" != "$snapshot_before" ]]; then
+    routing_pass="${AWG_ROUTING_PASS:-1}"
+    if [[ "$routing_pass" =~ ^[1-3]$ ]]; then
+        echo 'Интерфейсы изменились во время применения: правила применяются ещё раз.' >&2
+        rm -f "$restore_file"
+        AWG_ROUTING_PASS=$((routing_pass + 1)) exec "$0" apply
+    fi
+fi
 
 # Число элементов не берётся записью с решёткой: в шаблоне Jinja она начинает комментарий.
 if [[ -n "${missing_required[*]:-}" ]]; then

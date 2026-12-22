@@ -308,6 +308,56 @@ class StageViewTests(unittest.TestCase):
         self.assertNotIn("…", text)
         self.assertEqual(view._event_lines(ui, 0), [])
 
+    def test_newest_event_is_shown_even_when_it_does_not_fit_whole(self) -> None:
+        # Раньше запись, не вошедшая целиком, не показывалась вовсе: в низком окне
+        # не было видно и события об ошибке. Теперь видно её начало с пометкой «…».
+        event = {"e": "result", "host": "entry-managed", "status": "failed", "task": self.LONG_TASK * 3,
+                 "message": "rc 1"}
+        for width in (60, 99):
+            for fancy in (False, True):
+                with self.subTest(width=width, fancy=fancy):
+                    ui = progress.KalimeraUi(fancy=fancy, width=width)
+                    whole = self.view()
+                    whole.apply(event)
+                    self.assertGreater(len(whole._event_lines(ui, 40)), 2)
+                    for room in (1, 2):
+                        view = self.view()
+                        view.apply(event)
+                        lines = view._event_lines(ui, room)
+                        self.assertEqual(len(lines), room)
+                        plain = [re.sub(r"\033\[[0-9;]*m", "", line) for line in lines]
+                        self.assertRegex(plain[0], r"^  12:04:31  entry-managed  \S")
+                        self.assertTrue(plain[-1].endswith(" …"), plain)
+                        for line in plain:
+                            self.assertLessEqual(len(line), width, line)
+                            # Управляющая последовательность цвета не разрезана.
+                            self.assertNotIn("\033", line)
+
+    def test_low_terminal_keeps_the_progress_bar_and_the_log_path(self) -> None:
+        # Окно в 12-14 строк с длинными названиями раздела и задачи: раньше они
+        # занимали по две-три строки, и шкала хода с путём журнала уходили за край.
+        view = self.view()
+        view.apply({"e": "play", "name": "Обновление терминального интерфейса KalimeraWG без изменения каскада " * 2})
+        view.apply({"e": "task", "name": self.LONGEST_NAME + " и повторно " + self.LONGEST_NAME})
+        view.apply({"e": "result", "host": "entry-managed", "status": "failed", "task": self.LONG_TASK, "message": "x"})
+        view.apply({"e": "progress", "percent": 41, "elapsed": 432.0, "remaining": 540.0})
+        view.log_path = Path("/run/kalimera-deploy/deploy-20261222-120636-b219.log")
+        for rows in (12, 13, 14, 16):
+            for width in (60, 80, 99):
+                with self.subTest(rows=rows, width=width):
+                    lines = self.lines(view, rows=rows, width=width)
+                    self.assertLess(len(lines), rows)
+                    text = "\n".join(lines)
+                    self.assertIn("▶ 2  установка серверов", text)
+                    self.assertRegex(text, r" 41% ")
+                    self.assertIn("deploy-20261222-120636-b219.log", text)
+                    self.assertRegex(text, r"Раздел +Обновление")
+                    self.assertRegex(text, r"Задача +operations")
+        # В окне обычной высоты раздел и задача по-прежнему переносятся целиком.
+        tall = " ".join("\n".join(self.lines(view, rows=40, width=99)).split())
+        self.assertEqual(tall.count("с восстановлением peers и маршрутов"), 2)
+        self.assertEqual(tall.count("без изменения каскада"), 2)
+
     def test_window_narrower_than_the_screen_gets_one_line(self) -> None:
         view = self.view()
         self.feed(view)

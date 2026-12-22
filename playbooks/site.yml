@@ -345,6 +345,15 @@
             saved_pmtu="$(awk -F'[: ]+' '/^shared_outer_pmtu:/ { print $2; exit }' \
               /var/lib/awg-iac/mtu.yml 2>/dev/null || true)"
             [[ "$saved_pmtu" =~ ^[0-9]{4}$ ]] && (( saved_pmtu >= 1280 )) || saved_pmtu=""
+            # Серверы, путь до которых уже был измерен. Действующее значение
+            # относится только к ним: путь до нового или заменённого сервера никто
+            # не мерил, и перенять чужое значение он не может. Списка ещё нет -
+            # сервер обновлён с выпуска, который его не вёл: известными считаются все.
+            known_peers=/var/lib/awg-iac/mtu-peers
+            known() {
+              [[ ! -e "$known_peers" ]] || grep -Fxq -- "$1" "$known_peers" 2>/dev/null
+            }
+            measured=()
             result=""
             for peer in "${peers[@]}"; do
               low=1000
@@ -359,7 +368,8 @@
                   fi
                 done
                 discovered=$((low + 28))
-              elif [[ -n "$saved_pmtu" ]]; then
+                measured+=("$peer")
+              elif [[ -n "$saved_pmtu" ]] && known "$peer"; then
                 # Не прошёл и пакет в 1000 байт: это не узкий путь, а неудавшееся
                 # измерение (ICMP до сервера сейчас не ходит: фильтр хостера, защита
                 # от DDoS, потери). Раньше такой случай считался путём в 1280 байт:
@@ -368,8 +378,9 @@
                 discovered="$saved_pmtu"
                 printf 'MTU до %s не измерен: оставлено действующее значение %s.\n' "$peer" "$saved_pmtu" >&2
               else
-                # Первая установка: действующего значения нет, берётся наименьший
-                # размер, который обязан пройти по любому пути IPv4 с туннелем.
+                # Первая установка или новый сервер: действующего значения для
+                # этого пути нет, берётся наименьший размер, который обязан пройти
+                # по любому пути IPv4 с туннелем.
                 discovered=1280
                 printf 'MTU до %s не измерен: принят наименьший размер 1280.\n' "$peer" >&2
               fi
@@ -378,6 +389,11 @@
                 result="$discovered"
               fi
             done
+            # Измеренные серверы запоминаются; сбой записи измерению не мешает.
+            if [[ -n "${measured[*]:-}" ]]; then
+              { [[ ! -e "$known_peers" ]] || cat "$known_peers"; printf '%s\n' "${measured[@]}"; } 2>/dev/null |
+                sort -u >"$known_peers.new" 2>/dev/null && mv -f "$known_peers.new" "$known_peers" 2>/dev/null || true
+            fi
             printf '%s\n' "$result"
           args:
             executable: /bin/bash

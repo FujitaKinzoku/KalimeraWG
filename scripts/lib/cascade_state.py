@@ -23,6 +23,7 @@ inventory - копии применённых inventory (Vault в них ост�
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
@@ -164,15 +165,15 @@ def remember_applied(state_root: Path, revision: dict, run: str, moment: float |
 
 
 def remember_settled(state_root: Path, production: Path) -> None:
-    """Запомнить inventory, каким его оставил запуск, дошедший до конца.
+    """Запомнить inventory, каким его оставила отметка установщика после применения.
 
     После последнего site.yml установщик ещё пишет в inventory свои отметки:
     убирает из Vault запись первого клиента, отмечает показанные пароли,
-    закрепляет версии уже установленных пакетов, записывает состояние FRONT.
-    Применять их не нужно, но отпечаток inventory они меняют. Без этой записи
-    каскад после чистой установки или обновления пакетов считался «с
-    неприменёнными изменениями», и запуск без недоступного сервера
-    (--skip-unreachable) и через туннель (--via-tunnel) отказывал.
+    закрепляет версии уже установленных пакетов. Применять их не нужно, но
+    отпечаток inventory они меняют. Без этой записи каскад после чистой
+    установки или обновления пакетов считался «с неприменёнными изменениями»,
+    и запуск без недоступного сервера (--skip-unreachable) и через туннель
+    (--via-tunnel) отказывал. Вызывается только из Operation.bookkeeping.
     """
     record = applied_revision(state_root)
     if not record or not record.get("inventory"):
@@ -383,17 +384,34 @@ class Operation:
     def note(self, text: str) -> None:
         self.notes.append(str(text)[:MESSAGE_LENGTH])
 
-    def finish(self, outcome: str, message: str = "", settled: bool = False) -> None:
-        if not self.active:
-            return
-        # settled - установщик дошёл до конца сам, а не остановлен отказом на вопрос.
-        # Если в этом запуске site.yml применён, inventory, каким запуск его оставил,
-        # тоже считается применённым: после site.yml в него пишутся только отметки.
-        if settled and outcome == "ok" and self.applied and self.state_root is not None and self.production is not None:
+    @contextlib.contextmanager
+    def bookkeeping(self):
+        """Запись, которую установщик сам делает в inventory после применения.
+
+        Отметки установщика (запись первого клиента убрана из Vault, пароли
+        показаны, версии уже установленных пакетов закреплены) применять не
+        нужно, но отпечаток inventory они меняют. Если перед записью inventory
+        совпадал с применённым целиком, то и после неё он считается
+        применённым. Изменение, которое за время запуска внёс кто-то ещё
+        (оператор, kalimera-settings), так применённым не становится: отпечаток
+        перед записью тогда уже не совпадает.
+        """
+        trusted = False
+        try:
+            if self.active and self.applied and self.state_root is not None and self.production is not None:
+                trusted = inventory_is_applied(self.state_root, inventory_digest(self.production))
+        except Exception:  # noqa: BLE001 - отметка не останавливает операцию
+            trusted = False
+        yield
+        if trusted:
             try:
                 remember_settled(self.state_root, self.production)
-            except Exception as error:  # noqa: BLE001 - отметка не останавливает операцию
+            except Exception as error:  # noqa: BLE001
                 print(f"Итоговый inventory не запомнен на контроллере: {type(error).__name__}.", file=sys.stderr)
+
+    def finish(self, outcome: str, message: str = "") -> None:
+        if not self.active:
+            return
         fields = {
             "event": "finish",
             "outcome": outcome,
@@ -429,7 +447,7 @@ def run_recorded(main) -> None:
     except BaseException as error:
         OPERATION.finish("failed", type(error).__name__)
         raise
-    OPERATION.finish("ok", settled=True)
+    OPERATION.finish("ok")
 
 
 OUTCOMES = {"ok": "выполнено", "failed": "ОТКАЗ", "interrupted": "прервано", "": "не завершено"}

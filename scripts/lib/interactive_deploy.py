@@ -919,6 +919,27 @@ def _client_private_key(path: Path) -> str:
     return match.group(1) if match else ""
 
 
+def installer_bookkeeping(function):
+    """Отметка, которую установщик пишет в inventory после применения.
+
+    Такая запись применения не требует: inventory после неё по-прежнему считается
+    применённым целиком (cascade_state.Operation.bookkeeping). Иначе после чистой
+    установки и после обновления пакетов запуск без недоступного сервера и через
+    туннель отказывал бы из-за собственных отметок установщика.
+    """
+
+    def wrapper(*args, **kwargs):
+        with cascade_state.OPERATION.bookkeeping():
+            return function(*args, **kwargs)
+
+    wrapper.__name__ = function.__name__
+    wrapper.__doc__ = function.__doc__
+    wrapper.__wrapped__ = function
+    wrapper.installer_bookkeeping = True
+    return wrapper
+
+
+@installer_bookkeeping
 def finish_initial_clients(production: Path, vault_password: Path, clients_dir: Path) -> list[str]:
     """Завершить передачу клиентов установки после успешного deploy.
 
@@ -8276,6 +8297,7 @@ def ensure_admin_account_material(
     return changed
 
 
+@installer_bookkeeping
 def mark_account_passwords_delivered(production: Path) -> None:
     """Запомнить только факт одноразового показа, не сохраняя сами пароли."""
     all_path = production / "group_vars" / "all" / "main.yml"
@@ -9326,6 +9348,7 @@ def update_saved_client_configs_cps(clients_dir: Path) -> None:
         config.chmod(0o600)
 
 
+@installer_bookkeeping
 def pin_resolved_awg_packages(all_vars_path: Path, lock_path: Path) -> None:
     """Сохранить первый разрешённый набор PPA-пакетов для повторных запусков."""
     mapping = {

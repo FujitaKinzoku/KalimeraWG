@@ -967,21 +967,48 @@ class StageView:
             beside = ui.width - lead >= 30
             chunks = ui.wrap(task, ui.width - lead if beside else ui.width - 6)
             block = []
+            # Видимая ширина каждой строки записи: цвет в неё не входит.
+            sizes = []
             for level in range(max(len(hosts), len(chunks) if beside else 1)):
                 head = ui.paint(clock, "muted") if level == 0 else " " * len(clock)
                 name = (hosts[level] if level < len(hosts) else "").ljust(host_width)
                 result = ui.paint(word, tone) if level == 0 else " " * len(word)
                 text = chunks[level] if beside and level < len(chunks) else ""
                 block.append(("  " + head + "  " + name + "  " + result + "  " + text).rstrip())
+                sizes.append(lead + len(text))
             if not beside:
                 block += ["      " + chunk for chunk in chunks]
+                sizes += [6 + len(chunk) for chunk in chunks]
             if used + len(block) > room:
+                if not blocks:
+                    # Самое новое событие не входит целиком: показывается его начало
+                    # с пометкой «…». Без этого в низком окне не было бы видно и
+                    # события об ошибке.
+                    block = block[:room]
+                    block[-1] = self._cut_mark(block[-1], sizes[room - 1], ui.width)
+                    blocks.append(block)
                 break
             blocks.append(block)
             used += len(block)
         lines = [line for block in reversed(blocks) for line in block]
         self.event_rows = min(room, max(self.event_rows, len(lines)))
         return lines + [""] * (self.event_rows - len(lines))
+
+    @staticmethod
+    def _cut_mark(line: str, visible: int, width: int) -> str:
+        """Пометить строку знаком «…» как оборванную, не выходя за ширину окна.
+
+        visible - видимая ширина строки. Хвост строки укорачивается, только если
+        он обычный текст: управляющая последовательность цвета не разрезается.
+        """
+        over = visible + 2 - width
+        if over > 0:
+            escape = line.rfind("\033")
+            plain_from = line.find("m", escape) + 1 if escape >= 0 else 0
+            if len(line) - over < plain_from:
+                return line
+            line = line[: len(line) - over].rstrip()
+        return line + " …"
 
     @staticmethod
     def _wrapped_row(ui: KalimeraUi, label: str, value: str, rows: int, floor: int) -> tuple[list[str], int]:
@@ -1026,13 +1053,10 @@ class StageView:
     def lines(self, ui: KalimeraUi, rows: int) -> list[str]:
         """Экран шага не выше rows строк: при нехватке места уходят события, потом серверы."""
         head = ui.header("deploy", f"шаг {self.index + 1} из {len(self.titles)}")
-        play, self.play_rows = self._wrapped_row(
-            ui, "Раздел", self.play or "запуск Ansible", VIEW_PLAY_ROWS, self.play_rows
-        )
-        task, self.task_rows = self._wrapped_row(
-            ui, "Задача", " · ".join(part for part in (self.role, self.task) if part) or "…",
-            VIEW_TASK_ROWS, self.task_rows,
-        )
+        play_text = self.play or "запуск Ansible"
+        task_text = " · ".join(part for part in (self.role, self.task) if part) or "…"
+        play, self.play_rows = self._wrapped_row(ui, "Раздел", play_text, VIEW_PLAY_ROWS, self.play_rows)
+        task, self.task_rows = self._wrapped_row(ui, "Задача", task_text, VIEW_TASK_ROWS, self.task_rows)
         now = ui.section("СЕЙЧАС") + play + task
         foot = ["", self._progress_line(ui)]
         if self.log_path is not None:
@@ -1052,6 +1076,13 @@ class StageView:
             fixed = len(head) + len(steps) + len(now) + len(foot)
         if fixed + len(hosts) > budget:
             hosts = []
+        if fixed > budget:
+            # Низкое окно (12-14 строк): раздел и задача занимают по одной строке,
+            # иначе за край ушли бы шкала хода и путь журнала.
+            play, _floor = self._wrapped_row(ui, "Раздел", play_text, 1, 1)
+            task, _floor = self._wrapped_row(ui, "Задача", task_text, 1, 1)
+            now = ui.section("СЕЙЧАС") + play + task
+            fixed = len(head) + len(steps) + len(now) + len(foot)
         room = budget - fixed - len(hosts) - 2
         events = self._event_lines(ui, room)
         body = head + steps + now + hosts

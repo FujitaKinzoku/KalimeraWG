@@ -168,12 +168,63 @@ class Path01NoticesGoAfterTheTransportIsApplied(TransportCase):
     def test_every_check_starts_with_its_own_budget_and_an_empty_queue(self) -> None:
         self.cfg.pending_notices = ["осталось от прежней проверки"]
         self.cfg.notify_deadline = None
+        # Проверка по таймеру (команда tick): у службы минута на всё.
+        self.cfg.scheduled = True
         self.step()
         self.assertEqual(self.cfg.pending_notices, [])
         self.assertIsNotNone(self.cfg.notify_deadline)
         self.assertLessEqual(self.cfg.notify_deadline - time.monotonic(), selector.NOTIFY_BUDGET_SECONDS)
         self.assertLess(selector.NOTIFY_BUDGET_SECONDS + selector.NOTIFY_MIN_SECONDS, 60)
+        # Первое сообщение проверки получает свой срок и сверх бюджета: вместе они
+        # тоже короче срока службы.
+        self.assertLess(selector.NOTIFY_BUDGET_SECONDS + selector.NOTIFY_FLOOR_SECONDS, 60)
         self.assertLess(selector.TRANSPORT_UNIT_TIMEOUT_SECONDS, 60)
+
+    def test_operator_command_has_no_deadline_of_the_timer_check(self) -> None:
+        # R-13. Команды use, prefer, drill, retest тоже проходят через tick, но их
+        # никто не прерывает: срок сообщений остаётся только у проверки по таймеру.
+        self.cfg.notify_deadline = time.monotonic() - 100
+        self.step()
+        self.assertIsNone(self.cfg.notify_deadline)
+        tick_calls: list[bool] = []
+        with mock.patch.object(selector, "tick", lambda cfg: tick_calls.append(cfg.scheduled)):
+            selector.command_tick(self.cfg, mock.Mock())
+        self.assertEqual(tick_calls, [True])
+
+
+class Path01FirstNoticeOfACheckIsNotDropped(unittest.TestCase):
+    """R-13. Сообщение о переводе трафика не теряется из-за долгой проверки.
+
+    Срок сообщений считается от начала проверки. Если сама проверка заняла его
+    целиком (медленные пробы), сообщение о переводе трафика не отправлялось бы
+    вовсе. Первое сообщение проверки получает свой наименьший срок, следующие -
+    только то, что осталось от бюджета.
+    """
+
+    def test_first_notice_gets_its_floor_and_the_next_ones_do_not(self) -> None:
+        cfg = mock.Mock(spec_set=["notify_command", "notify_deadline", "notify_floor_used"])
+        cfg.notify_command = ["telegram-stub"]
+        cfg.notify_deadline = time.monotonic() - 5
+        cfg.notify_floor_used = False
+        calls: list[int] = []
+        with mock.patch.object(selector, "run_quiet", lambda argv, timeout=15: calls.append(timeout) or 0), \
+                mock.patch.object(selector, "log", lambda _message: None):
+            selector.notify(cfg, "Зарубежный трафик переведён")
+            selector.notify(cfg, "второе сообщение той же проверки")
+        self.assertEqual(calls, [selector.NOTIFY_FLOOR_SECONDS])
+
+    def test_notice_inside_the_budget_is_bounded_by_what_is_left(self) -> None:
+        cfg = mock.Mock(spec_set=["notify_command", "notify_deadline", "notify_floor_used"])
+        cfg.notify_command = ["telegram-stub"]
+        cfg.notify_deadline = time.monotonic() + 25
+        cfg.notify_floor_used = False
+        calls: list[int] = []
+        with mock.patch.object(selector, "run_quiet", lambda argv, timeout=15: calls.append(timeout) or 0), \
+                mock.patch.object(selector, "log", lambda _message: None):
+            selector.notify(cfg, "первое")
+            selector.notify(cfg, "второе")
+        self.assertEqual(len(calls), 2)
+        self.assertTrue(all(selector.NOTIFY_FLOOR_SECONDS <= limit <= 25 for limit in calls), calls)
 
 
 class Path02PlannedRetestIsNotAFailure(TransportCase):
@@ -261,6 +312,25 @@ class Path02PlannedRetestIsNotAFailure(TransportCase):
         took = self.until(lambda state: state["active"] == STANDBY)
         self.assertEqual(took, 30)
 
+    def test_retest_during_works_does_not_send_traffic_to_the_server_under_works(self) -> None:
+        # R-04. Плановые работы на резервном сервере, трафик на основном. Ночная
+        # проверка транспорта у основного - намеренный перерыв: раньше правило
+        # «не отвечает» уводило трафик на единственный другой путь - сервер под работами.
+        self.steps(3)
+        state = selector.read_state(self.cfg)
+        self.assertEqual(state["active"], PRIMARY)
+        self.cfg.works = STANDBY
+        entry = state["paths"][PRIMARY]
+        entry.update(fail=self.cfg.fail_threshold, trial_until=self.now + 100, transport_ok=False)
+        self.assertTrue(selector.path_is_healthy(state, STANDBY))
+        self.assertEqual(selector.decide_works(state, self.cfg, self.now), (PRIMARY, ""))
+        # Настоящий отказ (путь на этом транспорте уже отвечал и замолчал) и отказ
+        # после срока проверки уводят трафик, как раньше.
+        entry["transport_ok"] = True
+        self.assertEqual(selector.decide_works(state, self.cfg, self.now)[0], STANDBY)
+        entry.update(transport_ok=False, trial_until=self.now - 1)
+        self.assertEqual(selector.decide_works(state, self.cfg, self.now)[0], STANDBY)
+
 
 class Ops01OneshotUnitsHaveAStartTimeout(unittest.TestCase):
     """OPS-01, PATH-09. У модулей Type=oneshot срок запуска по умолчанию не ограничен.
@@ -294,14 +364,19 @@ class Ops01OneshotUnitsHaveAStartTimeout(unittest.TestCase):
     def test_maintenance_and_monitors_have_their_terms(self) -> None:
         for name, value in (
             ("roles/operations/templates/awg-maintenance.service.j2", "3h"),
-            ("roles/operations/templates/telegram-monitor.service.j2", "5min"),
+            # R-08. Монитор сам запускает аудит сервера (до 15 минут) и шлёт сообщения:
+            # срок монитора длиннее срока аудита, иначе долгий аудит обрывал бы монитор.
+            ("roles/operations/templates/telegram-monitor.service.j2", "20min"),
             ("roles/operations/templates/server-audit.service.j2", "15min"),
             ("roles/operations/templates/kalimera-updates.service.j2", "15min"),
         ):
             self.assertIn(f"\nTimeoutStartSec={value}\n", (ROOT / name).read_text(encoding="utf-8"), name)
         watch = (ROOT / "roles/entry_watchdog/templates/awg-ru-proxy-watch.service.j2").read_text(encoding="utf-8")
-        # Срок сторожа прокси следует за сроком его самой долгой проверки.
-        self.assertIn("TimeoutStartSec={{ [120, (entry_ru_proxy_max_probe_time | default(10) | int) + 60] | max }}", watch)
+        # R-09. Срок сторожа прокси следует за сроком его самой долгой проверки: за
+        # запуск идёт несколько проверок и, при отказе, перезапуск sing-box с ожиданием.
+        self.assertIn(
+            "TimeoutStartSec={{ [300, (entry_ru_proxy_max_probe_time | default(10) | int) + 240] | max }}", watch
+        )
 
 
 class Health01CrashedHealthCheckIsNotAllClear(heal_base.SelfHealCase):
@@ -336,11 +411,19 @@ class Health01CrashedHealthCheckIsNotAllClear(heal_base.SelfHealCase):
         self.health("last", "UFW соответствует последней управляемой политике")
         self.run_heal("--scheduled")
         self.assertEqual(self.state()[0], "UNRESOLVED")
+        open_before = (self.state_dir / "open").read_text(encoding="utf-8")
+        self.assertIn("UFW соответствует последней управляемой политике", open_before)
         self.crash(2)
         self.run_heal("--scheduled")
         self.assertEqual(self.state()[0], "UNRESOLVED")
         events = (self.state_dir / "events").read_text(encoding="utf-8") if (self.state_dir / "events").exists() else ""
         self.assertNotIn("REPAIRED", events)
+        # R-03. И «прошло само» тоже не записывается: по неполному списку нельзя
+        # судить, что ошибка прошла. Она остаётся открытой с прежним временем начала.
+        self.assertNotIn("CLEARED", events)
+        self.assertNotIn("UFW соответствует", events)
+        still_open = (self.state_dir / "open").read_text(encoding="utf-8")
+        self.assertIn(open_before.strip(), still_open)
 
     def test_remarks_and_clean_runs_are_read_as_before(self) -> None:
         result = self.run_heal("--scheduled")
@@ -448,13 +531,35 @@ class Health04ClosedVaultDoesNotBlockSshAndFirewall(heal_base.SelfHealCase):
         # Независимые от хранилища действия идут раньше его открытия.
         self.assertLess(changes.index("ufw --force enable"), unlock)
         self.assertLess(changes.index("systemctl start ssh.service"), unlock)
-        # После неудачного открытия блокируется только то, что от хранилища зависит.
+        # После неудачного открытия ждёт всё, что стоит в порядке действий за ним,
+        # как и до исправления: меняется только место SSH, UFW и параметров ядра.
         self.assertNotIn("systemctl restart awg-quick@awg0.service", changes)
-        self.assertIn("systemctl restart dnsmasq.service", changes[unlock:])
+        self.assertNotIn("systemctl restart dnsmasq.service", changes)
+        self.assertEqual(changes[unlock + 1:], [])
         waiting = self.state()[3]
         self.assertIn("служба клиентского AWG - ждёт открытия хранилища секретов", waiting)
+        self.assertIn("служба dnsmasq - ждёт открытия хранилища секретов", waiting)
         self.assertNotIn("SSH активен - ждёт", waiting)
-        self.assertNotIn("служба dnsmasq - ждёт", waiting)
+        self.assertNotIn("UFW активен - ждёт", waiting)
+
+    def test_rebuilds_that_read_the_vault_wait_for_it(self) -> None:
+        # R-02. Пересборка списков доменов, российских зон DNS и согласование порта
+        # клиентов читают файлы из хранилища. Над пустым каталогом они записали бы
+        # пустые производные настройки, поэтому при закрытом хранилище не запускаются.
+        labels = (
+            "rule-set REALITY для entry-domain корректен",
+            "российские имена разрешает российский DoT с ENTRY",
+            "внешний порт клиентского AWG открыт только при наличии клиентов",
+        )
+        self.health("last", VAULT, *labels)
+        result = self.run_heal("--scheduled")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        changes = self.changes()
+        self.assertEqual(changes[changes.index(f"systemctl start {heal_base.UNLOCK}") + 1:], [])
+        for word in ("ru-domain", "awg-client-port", "unbound"):
+            self.assertFalse([line for line in changes if word in line], changes)
+        for label in labels:
+            self.assertIn(f"{label} - ждёт открытия хранилища секретов", self.state()[3])
 
     def test_dependent_repairs_still_wait_without_spending_attempts(self) -> None:
         self.health("last", VAULT, "служба клиентского AWG", "служба маршрутизации")
@@ -786,6 +891,142 @@ class Net01ExitResolverIsUnreachableWithoutItsTunnel(EntryRoutingCase):
         self.assertNotIn("10.78.0.1", "\n".join(self.lines()))
 
 
+class Net01StaleBackstopOfARemovedExitIsTakenAway(EntryRoutingCase):
+    """R-07. Запасной маршрут unreachable отключённого или заменённого EXIT оставался навсегда."""
+
+    STANDBY = {
+        "entry_standby_exit_enabled": True, "entry_standby_exit_interface": "awg4",
+        "entry_standby_exit_peer_tunnel_address": "10.78.0.1",
+    }
+    DELETE = "ip route del unreachable {}/32 metric 4294967295"
+
+    def test_address_that_left_the_settings_loses_its_route(self) -> None:
+        self.assertEqual(self.execute(self.script(**self.STANDBY)).returncode, 0)
+        peers = (self.run_dir / "awg-entry-routing.peers").read_text(encoding="utf-8").split()
+        self.assertEqual(peers, ["10.77.0.1", "10.78.0.1"])
+        self.assertFalse(self.call_lines("ip route del unreachable"))
+        # Резервный EXIT отключён: его маршрут снимается, маршрут основного остаётся.
+        self.assertEqual(self.execute(self.script()).returncode, 0)
+        self.assertEqual(self.call_lines("ip route del unreachable"), [self.DELETE.format("10.78.0.1")])
+        self.assertEqual((self.run_dir / "awg-entry-routing.peers").read_text(encoding="utf-8").split(), ["10.77.0.1"])
+
+    def test_stopping_the_service_keeps_the_routes(self) -> None:
+        # Пока служба остановлена, запрос к резолверу EXIT тем более не должен уйти в WAN.
+        script = self.script(**self.STANDBY)
+        self.assertEqual(self.execute(script).returncode, 0)
+        self.assertEqual(self.execute(script, "remove").returncode, 0)
+        self.assertFalse(self.call_lines("ip route del unreachable"))
+
+    def test_broken_list_of_addresses_is_not_trusted(self) -> None:
+        (self.run_dir / "awg-entry-routing.peers").write_text("default\n0.0.0.0/0\n10.78.0.1 x\n\n", encoding="utf-8")
+        self.assertEqual(self.execute(self.script()).returncode, 0)
+        self.assertFalse(self.call_lines("ip route del unreachable"))
+
+
+class Net05WideNetworkInTheSavedListIsNotLoaded(EntryRoutingCase):
+    """R-06. Сеть шире /8 проверялась только при загрузке списка, но не при применении.
+
+    Файл с такой сетью, оставшийся от выпуска без проверки или попавший на сервер
+    иначе, объявил бы российской часть интернета: её трафик пошёл бы мимо EXIT.
+    """
+
+    def test_saved_list_with_a_wide_network_leaves_the_working_set(self) -> None:
+        (self.dir / "ru.zone").write_text("5.8.0.0/16\n64.0.0.0/2\n", encoding="utf-8")
+        result = self.execute(self.script())
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("есть сеть шире /8: набор ru оставлен без изменений", result.stderr)
+        loaded = self.dir / "ipset-restore.txt"
+        self.assertNotIn("ru_load", loaded.read_text(encoding="utf-8") if loaded.exists() else "")
+        self.assertNotIn("ipset swap ru_load ru", "\n".join(self.lines()))
+        # Правила клиентов при этом применены.
+        self.first(self.JUMP)
+
+    def test_slash_eight_itself_is_loaded(self) -> None:
+        (self.dir / "ru.zone").write_text("5.0.0.0/8\n5.8.0.0/16\n", encoding="utf-8")
+        result = self.execute(self.script())
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("add ru_load 5.0.0.0/8\n", (self.dir / "ipset-restore.txt").read_text(encoding="utf-8"))
+        self.first("ipset swap ru_load ru")
+
+
+class Net02RulesAreReappliedWhenAnInterfaceChangesMeanwhile(EntryRoutingCase):
+    """R-01. Применение заканчивалось устаревшим, если интерфейс пересоздали по ходу.
+
+    Служба маршрутизации больше не останавливается вместе с интерфейсом (NET-02),
+    поэтому интерфейс может быть пересоздан, пока идёт применение: маршрут таблицы
+    EXIT уходит вместе с прежним интерфейсом, а согласование после запуска
+    интерфейса идущее применение не прерывает. Номера интерфейсов сверяются в
+    конце, и при расхождении правила применяются ещё раз.
+    """
+
+    ROUTE = "ip route replace default dev awg3 table 100"
+
+    def recreate(self, times: int) -> None:
+        """Туннель до EXIT пересоздают times раз: каждый раз сразу после постановки маршрута."""
+        quote = proxy_base.shlex.quote
+        state = quote(str(self.dir))
+        (self.dir / "recreate").write_text(f"{times}\n", encoding="utf-8")
+        tool = self.fakebin / "ip"
+        tool.write_text(
+            "#!/usr/bin/env bash\n"
+            f"state={state}\n"
+            'printf \'ip %s\\n\' "$*" >>"$state/calls.log"\n'
+            'if [[ "$1" == -o && "$2" == link ]]; then\n'
+            '    echo "$(cat "$state/ifindex-$5" 2>/dev/null || echo 7): $5: <POINTOPOINT,NOARP,UP,LOWER_UP> mtu 1380"\n'
+            'elif [[ "$1" == rule && "$2" == del ]]; then\n'
+            "    exit 1\n"
+            f'elif [[ "$*" == "{self.ROUTE[3:]}" ]]; then\n'
+            '    left="$(cat "$state/recreate")"\n'
+            "    if (( left > 0 )); then\n"
+            '        echo $((left - 1)) >"$state/recreate"\n'
+            '        echo $(( $(cat "$state/ifindex-awg3" 2>/dev/null || echo 7) + 1 )) >"$state/ifindex-awg3"\n'
+            "    fi\n"
+            "fi\n",
+            encoding="utf-8",
+        )
+
+    def test_stable_interfaces_mean_one_pass(self) -> None:
+        self.recreate(0)
+        result = self.execute(self.script())
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(self.call_lines(self.ROUTE)), 1)
+        self.assertNotIn("применяются ещё раз", result.stderr)
+
+    def test_recreated_tunnel_gets_its_route_and_rules_again(self) -> None:
+        self.recreate(1)
+        result = self.execute(self.script())
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stderr.count("Интерфейсы изменились во время применения"), 1)
+        # Маршрут в новый интерфейс поставлен после его появления, правила применены заново.
+        self.assertEqual(len(self.call_lines(self.ROUTE)), 2)
+        self.assertEqual(len(self.call_lines("iptables-restore")), 2)
+
+    def test_interface_that_keeps_changing_does_not_loop_forever(self) -> None:
+        self.recreate(50)
+        result = self.execute(self.script())
+        self.assertEqual(result.returncode, 0, result.stderr)
+        # Первое применение и не больше трёх повторов.
+        self.assertEqual(len(self.call_lines(self.ROUTE)), 4)
+        self.assertEqual(result.stderr.count("Интерфейсы изменились во время применения"), 3)
+
+    def test_appeared_interface_is_a_change_too(self) -> None:
+        # Клиентского интерфейса не было в начале применения, к концу он появился.
+        self.recreate(0)
+        tool = self.fakebin / "ip"
+        tool.write_text(
+            tool.read_text(encoding="utf-8").replace(
+                'if [[ "$1" == -o && "$2" == link ]]; then\n',
+                'if [[ "$1" == -o && "$2" == link && "$5" == awg0 && ! -e "$state/awg0-up" ]]; then\n'
+                '    : >"$state/awg0-up"; exit 1\n'
+                'elif [[ "$1" == -o && "$2" == link ]]; then\n',
+            ),
+            encoding="utf-8",
+        )
+        result = self.execute(self.script())
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stderr.count("Интерфейсы изменились во время применения"), 1)
+
+
 class F18NatIsRemovedBeforeTheMarks(EntryRoutingCase):
     """F18. При остановке службы переход в цепочку меток снимался раньше NAT в WAN.
 
@@ -888,14 +1129,15 @@ class DeployB01InventoryLeftByAFinishedRunIsApplied(unittest.TestCase):
     def digest(self) -> str:
         return self.state.inventory_digest(self.production)
 
-    def run_installer(self, after_site, ending=None) -> None:
-        """Запуск установщика: site.yml применён, затем after_site, затем конец запуска."""
+    def run_installer(self, *steps, ending=None) -> None:
+        """Запуск установщика: site.yml применён, затем шаги, затем конец запуска."""
         operation = self.state.Operation()
 
         def main() -> None:
             operation.begin(["--resume"], self.repo, self.production, self.state_root)
             operation.site_applied(operation.revision())
-            after_site()
+            for step in steps:
+                step(operation)
             if ending is not None:
                 raise ending
 
@@ -905,46 +1147,108 @@ class DeployB01InventoryLeftByAFinishedRunIsApplied(unittest.TestCase):
             except SystemExit:
                 pass
 
-    def bookkeeping(self) -> None:
-        self.main_file.write_text("security_account_passwords_delivered: true\n", encoding="utf-8")
+    def mark(self, operation) -> None:
+        """Своя отметка установщика: пароли показаны."""
+        with operation.bookkeeping():
+            self.main_file.write_text("security_account_passwords_delivered: true\n", encoding="utf-8")
+
+    def pin(self, operation) -> None:
+        """Вторая отметка того же запуска: закреплены версии пакетов."""
+        with operation.bookkeeping():
+            self.main_file.write_text(
+                self.main_file.read_text(encoding="utf-8") + "awg_package_version_mode: pinned\n", encoding="utf-8"
+            )
+
+    def foreign(self, _operation=None) -> None:
+        """Изменение настроек не установщиком: оператор или kalimera-settings."""
+        (self.production / "group_vars" / "entry.yml").write_text(
+            "entry_exit_path_loss_switch_enabled: true\n", encoding="utf-8"
+        )
 
     def test_marks_written_after_the_last_apply_do_not_make_the_inventory_unapplied(self) -> None:
         applied_before = self.digest()
-        self.run_installer(self.bookkeeping)
+        self.run_installer(self.mark)
         self.assertNotEqual(self.digest(), applied_before)
         self.assertTrue(self.state.inventory_is_applied(self.state_root, self.digest()))
         # Сам применённый inventory тоже остаётся применённым.
         self.assertTrue(self.state.inventory_is_applied(self.state_root, applied_before))
 
-    def test_run_stopped_by_an_answer_or_a_failure_settles_nothing(self) -> None:
-        for ending in (SystemExit(0), SystemExit("ошибка")):
-            with self.subTest(ending=repr(ending)):
-                self.main_file.write_text("security_account_passwords_delivered: false\n", encoding="utf-8")
-                self.run_installer(self.bookkeeping, ending)
-                self.assertFalse(self.state.inventory_is_applied(self.state_root, self.digest()))
+    def test_several_marks_of_one_run_follow_each_other(self) -> None:
+        self.run_installer(self.pin, self.mark)
+        self.assertTrue(self.state.inventory_is_applied(self.state_root, self.digest()))
+
+    def test_marks_stay_applied_when_the_run_fails_later(self) -> None:
+        # site.yml применён и отметка записана; дальше не прошла проверка. Inventory
+        # применён целиком независимо от того, чем кончился запуск.
+        self.run_installer(self.mark, ending=SystemExit("проверка не пройдена"))
+        self.assertTrue(self.state.inventory_is_applied(self.state_root, self.digest()))
+
+    def test_change_made_by_someone_else_during_the_run_is_not_blessed(self) -> None:
+        # R-05. Оператор изменил настройку, пока шёл запуск; затем установщик записал
+        # свою отметку. Чужое изменение применённым не становится - ни до отметки,
+        # ни после неё.
+        self.run_installer(self.foreign, self.mark)
+        self.assertFalse(self.state.inventory_is_applied(self.state_root, self.digest()))
+        (self.production / "group_vars" / "entry.yml").unlink()
+        self.main_file.write_text("security_account_passwords_delivered: false\n", encoding="utf-8")
+        self.run_installer(self.mark, self.foreign)
+        self.assertFalse(self.state.inventory_is_applied(self.state_root, self.digest()))
+        # И цепочка отметок после чужого изменения его не подхватывает.
+        (self.production / "group_vars" / "entry.yml").unlink()
+        self.main_file.write_text("security_account_passwords_delivered: false\n", encoding="utf-8")
+        self.run_installer(self.pin, self.foreign, self.mark)
+        self.assertFalse(self.state.inventory_is_applied(self.state_root, self.digest()))
+
+    def test_mark_that_was_not_written_settles_nothing(self) -> None:
+        def broken(operation) -> None:
+            with operation.bookkeeping():
+                self.main_file.write_text("security_account_passwords_delivered: true\n", encoding="utf-8")
+                raise SystemExit("запись не удалась")
+
+        self.run_installer(broken)
+        self.assertFalse(self.state.inventory_is_applied(self.state_root, self.digest()))
 
     def test_later_change_is_not_applied_and_the_next_apply_resets_the_mark(self) -> None:
-        self.run_installer(self.bookkeeping)
+        self.run_installer(self.mark)
         self.main_file.write_text("entry_exit_path_loss_switch_enabled: true\n", encoding="utf-8")
         self.assertFalse(self.state.inventory_is_applied(self.state_root, self.digest()))
-        self.run_installer(lambda: None)
+        self.run_installer()
         record = self.state.applied_revision(self.state_root)
         self.assertEqual(record["inventory"], self.digest())
-        self.assertEqual(record.get("settled_inventory"), self.digest())
+        self.assertNotIn("settled_inventory", record)
 
     def test_run_without_an_apply_settles_nothing(self) -> None:
         operation = self.state.Operation()
         operation.begin(["--journal"], self.repo, self.production, self.state_root)
-        operation.finish("ok", settled=True)
+        self.mark(operation)
+        operation.finish("ok")
         self.assertIsNone(self.state.applied_revision(self.state_root))
         self.assertFalse(self.state.inventory_is_applied(self.state_root, self.digest()))
         self.assertFalse(self.state.inventory_is_applied(None, self.digest()))
         self.assertFalse(self.state.inventory_is_applied(self.state_root, ""))
 
+    def test_installer_writes_its_marks_as_bookkeeping(self) -> None:
+        # Сами функции установщика: показанные пароли и закреплённые версии пакетов.
+        operation = self.state.Operation()
+        operation.begin(["--resume"], self.repo, self.production, self.state_root)
+        operation.site_applied(operation.revision())
+        lock = Path(self.tmp.name) / "awg.lock"
+        lock.write_text("amneziawg=1.0\namneziawg-dkms=1.0\namneziawg-tools=1.0\n", encoding="utf-8")
+        with mock.patch.object(self.state, "OPERATION", operation):
+            self.deploy.pin_resolved_awg_packages(self.main_file, lock)
+            self.assertTrue(self.state.inventory_is_applied(self.state_root, self.digest()))
+            self.deploy.mark_account_passwords_delivered(self.production)
+        text = self.main_file.read_text(encoding="utf-8")
+        self.assertIn("security_account_passwords_delivered: true", text)
+        self.assertIn("awg_package_version_mode: pinned", text)
+        self.assertTrue(self.state.inventory_is_applied(self.state_root, self.digest()))
+        for name in ("finish_initial_clients", "mark_account_passwords_delivered", "pin_resolved_awg_packages"):
+            self.assertTrue(getattr(getattr(self.deploy, name), "installer_bookkeeping", False), name)
+
     def test_guards_of_a_run_without_a_server_and_through_the_tunnel_accept_it(self) -> None:
         import argparse  # noqa: PLC0415
 
-        self.run_installer(self.bookkeeping)
+        self.run_installer(self.mark)
         arguments = argparse.Namespace()
         with mock.patch.object(self.deploy, "DEFERRED_HOSTS", ["exit-standby-managed"]):
             # До исправления: SystemExit «не применены целиком».
@@ -1079,8 +1383,10 @@ class DeploySupport02FailedMtuProbeKeepsTheCurrentMtu(proxy_base.ShellCase):
             awg_mtu_peer_ipv4s=["198.51.100.1", "198.51.100.2"], awg_mtu_wan_interface="eth0"
         )
         self.assertIn("/var/lib/awg-iac/mtu.yml", text)
+        self.assertIn("known_peers=/var/lib/awg-iac/mtu-peers\n", text)
+        self.known = self.dir / "mtu-peers"
         self.program = self.dir / "probe.sh"
-        self.program.write_text(text.replace("/var/lib/awg-iac/mtu.yml", str(self.saved)), encoding="utf-8")
+        self.program.write_text(text.replace("/var/lib/awg-iac/", f"{self.dir}/"), encoding="utf-8")
         quote = proxy_base.shlex.quote
         for name, body in (
             ("ip", 'echo "2: eth0: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc fq state UP"\n'),
@@ -1120,6 +1426,38 @@ class DeploySupport02FailedMtuProbeKeepsTheCurrentMtu(proxy_base.ShellCase):
         # Раньше: 1280, то есть общий MTU около 1144.
         self.assertEqual(result.stdout.strip(), "1420")
         self.assertIn("MTU до 198.51.100.2 не измерен: оставлено действующее значение 1420", result.stderr)
+        # Измеренный сервер запомнен, неизмеренный - нет.
+        self.assertEqual(self.known.read_text(encoding="utf-8"), "198.51.100.1\n")
+
+    def test_new_or_replaced_server_does_not_inherit_the_value_of_the_others(self) -> None:
+        # R-10. Действующее значение измерено по путям до прежних серверов. Путь до
+        # нового или заменённого EXIT никто не мерил: при неудаче измерения он
+        # получает наименьший размер, а не чужое значение.
+        self.saved.write_text("transit_mtu: 1284\nshared_outer_pmtu: 1420\n", encoding="utf-8")
+        self.known.write_text("198.51.100.1\n", encoding="utf-8")
+        self.path("198.51.100.1", 1500)
+        self.path("198.51.100.2", 0)
+        result = self.probe()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), "1280")
+        self.assertIn("MTU до 198.51.100.2 не измерен: принят наименьший размер 1280", result.stderr)
+        # Когда путь до него измерен, сервер запоминается, и следующая неудача
+        # измерения оставляет действующее значение.
+        self.path("198.51.100.2", 1420)
+        self.assertEqual(self.probe().stdout.strip(), "1420")
+        self.assertEqual(self.known.read_text(encoding="utf-8"), "198.51.100.1\n198.51.100.2\n")
+        self.path("198.51.100.2", 0)
+        result = self.probe()
+        self.assertEqual(result.stdout.strip(), "1420")
+        self.assertIn("оставлено действующее значение 1420", result.stderr)
+
+    def test_list_of_measured_servers_that_cannot_be_written_does_not_stop_the_probe(self) -> None:
+        self.known.mkdir()
+        self.path("198.51.100.1", 1500)
+        self.path("198.51.100.2", 1420)
+        result = self.probe()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), "1420")
 
     def test_first_install_without_icmp_takes_the_smallest_size_and_says_so(self) -> None:
         self.path("198.51.100.1", 0)
@@ -1165,13 +1503,20 @@ class Ui01ProfileSetMenuKnowsEveryKindOfTheCascade(unittest.TestCase):
 
     def test_options_follow_the_functions_of_the_cascade(self) -> None:
         plain = self.session(spare_cdn=False, bucket_channel=False)
-        self.assertEqual(self.kinds(plain), ["all", "auto", "main", "reserve"])
+        self.assertEqual(self.kinds(plain), ["auto", "main", "reserve", "all"])
         both = self.session(spare_cdn=True, bucket_channel=True)
-        # Порядок - как у vless-user: auto, main, spare, reserve, bucket.
-        self.assertEqual(self.kinds(both), ["all", "auto", "main", "spare", "reserve", "bucket"])
-        self.assertEqual(self.kinds(both, common=True)[-1], "common")
+        self.assertEqual(self.kinds(both), ["auto", "main", "reserve", "spare", "bucket", "all"])
         self.assertEqual(self.kinds(self.session(spare_cdn=True, bucket_channel=False)),
-                         ["all", "auto", "main", "spare", "reserve"])
+                         ["auto", "main", "reserve", "spare", "all"])
+
+    def test_old_options_keep_their_numbers(self) -> None:
+        # Оператор набирает номера по памяти: 1 AUTO, 2 MAIN, 3 RESERVE, 4 «как у всех».
+        # Новые варианты добавляются после них, а не сдвигают прежние.
+        for flags in ({"spare_cdn": False, "bucket_channel": False}, {"spare_cdn": True, "bucket_channel": True}):
+            session = self.session(**flags)
+            self.assertEqual(self.kinds(session)[:3], ["auto", "main", "reserve"])
+            self.assertEqual(self.kinds(session, common=True)[:4], ["auto", "main", "reserve", "common"])
+            self.assertEqual(self.kinds(session, common=True)[-1], "all")
 
     def test_choice_keeps_every_marked_kind_and_all_means_all(self) -> None:
         choice = self.menu.profile_choice

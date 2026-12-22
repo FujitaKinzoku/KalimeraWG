@@ -283,17 +283,6 @@ front_tls_answers_locally() {
 }
 
 {% endif %}
-# Зависит ли действие от хранилища секретов: пока оно закрыто, такие службы не
-# запустятся. Остальные действия (SSH, UFW, параметры ядра, DNS, таймеры) от
-# него не зависят и выполняются при любом его состоянии.
-needs_vault() {
-    case "$1" in
-        awg_client|awg_legacy|awg_mobile|transit|transit_standby|transit_third|local_peers|sing_box|routing|front_backend|xray|vless_sync|nginx|certbot|bucket_apply)
-            return 0 ;;
-    esac
-    return 1
-}
-
 # Неисправный модуль systemd. Повторно запускаются только периодические задания:
 # это то же, что сделал бы их таймер. Службы, через которые идёт трафик, чинятся
 # по своим проверкам awg-health.
@@ -773,6 +762,9 @@ open_set() {
 close_cleared() {
     local epoch label reason action
     [[ -s "$open_file" ]] || return 0
+    # awg-health не дошёл до итога: список непройденных проверок неполон, и по
+    # нему нельзя судить, что открытая ошибка прошла. Ничего не закрывается.
+    ! contains "$health_label" "$@" || return 0
     : >"$open_file.keep"
     while IFS="$sep" read -r epoch label reason action; do
         [[ -n "$label" ]] || continue
@@ -1102,9 +1094,14 @@ declare -A action_result=()
 executed=0
 blocked=false
 for action in "${ordered[@]}"; do
-    if [[ "$blocked" == true ]] && needs_vault "$action"; then
+    if [[ "$blocked" == true ]]; then
         # Пока хранилище секретов закрыто, зависящие от него службы не запустятся:
-        # их попытки не расходуются. Остальные действия выполняются как обычно.
+        # их попытки не расходуются. Ждёт всё, что стоит в порядке действий после
+        # открытия хранилища: списки доменов, интерфейсы, маршрутизация, DNS
+        # читают файлы из него, и действие над пустым каталогом (пересборка
+        # списков) испортило бы производные настройки. Действия, которым
+        # хранилище не нужно (SSH, UFW, параметры ядра), к этому моменту уже
+        # выполнены: они стоят в порядке действий раньше.
         action_result[$action]=blocked
         continue
     fi

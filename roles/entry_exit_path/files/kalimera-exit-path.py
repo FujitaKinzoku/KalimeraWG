@@ -490,6 +490,8 @@ class Config:
         # нет: команду запустил оператор (см. notify_within).
         self.pending_notices: list[str] = []
         self.notify_deadline: float | None = None
+        # Проверку запустил таймер службы (command_tick), а не команда оператора.
+        self.scheduled = False
         # Транспорты туннеля (см. раздел "Транспорт" ниже). Работавший транспорт
         # меняется после стольких секунд без ответа; только что выбранному даётся
         # больше: сторож на EXIT открывает его не сразу. Сторожу нужно 75 с
@@ -1878,6 +1880,8 @@ NOTICE_RETRY_SECONDS = 300
 NOTIFY_BUDGET_SECONDS = 40
 # Меньше стольких секунд на отправку - сообщение не отправляется совсем.
 NOTIFY_MIN_SECONDS = 3
+# Сообщение о переводе трафика получает столько секунд и сверх бюджета проверки.
+NOTIFY_FLOOR_SECONDS = 10
 # Срок systemctl start/stop службы запасного транспорта.
 TRANSPORT_UNIT_TIMEOUT_SECONDS = 20
 
@@ -5716,7 +5720,11 @@ def decide_works(state: dict, cfg: Config, now: int) -> tuple[str, str]:
             ):
                 return name, f"{REASON_WORKS_PREFIX}{SERVER_WORDS[busy]}"
         return busy, ""
-    if int(state["paths"][active]["fail"]) >= cfg.fail_threshold:
+    # Плановая проверка прямого транспорта - не отказ пути (см. decide): иначе во
+    # время работ ночная проверка увела бы трафик, возможно, на сервер под работами.
+    if int(state["paths"][active]["fail"]) >= cfg.fail_threshold and not trial_silence(
+        state["paths"][active], now
+    ):
         # Сначала другой свободный путь, если он есть; на сервер под работами -
         # только когда больше некуда.
         target = first_healthy(state, [name for name in free if name != active])
@@ -5992,19 +6000,21 @@ def flush_dns_infra(cfg: Config) -> None:
         run_quiet([control, "flush_infra", "all"])
 
 
-def notify_within(cfg: Config, message: str, limit: int) -> bool:
+def notify_within(cfg: Config, message: str, limit: int, floor: int = 0) -> bool:
     """Отправить сообщение не дольше limit секунд и не позже срока проверки.
 
     True - сообщение ушло (или отправлять некуда). У проверки службы на всё
     минута: сообщения одной проверки делят NOTIFY_BUDGET_SECONDS, и то, на
     которое времени не осталось, не отправляется - оно уже записано в журнал.
+    floor - наименьший срок, который сообщение получает и после исчерпанного
+    бюджета: сообщение о переводе трафика важнее аккуратного окончания службы.
     У команды оператора срока проверки нет (cfg.notify_deadline is None).
     """
     if not cfg.notify_command:
         return True
     deadline = getattr(cfg, "notify_deadline", None)
     if isinstance(deadline, (int, float)):
-        limit = min(limit, int(deadline - time.monotonic()))
+        limit = max(floor, min(limit, int(deadline - time.monotonic())))
         if limit < NOTIFY_MIN_SECONDS:
             log("сообщение не отправлено: на отправку в этой проверке не осталось времени")
             return False
@@ -6012,7 +6022,16 @@ def notify_within(cfg: Config, message: str, limit: int) -> bool:
 
 
 def notify(cfg: Config, message: str) -> None:
-    notify_within(cfg, message, 45)
+    """Сообщение о переводе трафика или смене транспорта.
+
+    Первое сообщение проверки получает не меньше NOTIFY_FLOOR_SECONDS и сверх
+    бюджета: это сообщение о переводе трафика, оно отправляется раньше остальных.
+    Следующие укладываются в бюджет, иначе несколько сообщений подряд снова
+    заняли бы весь срок службы.
+    """
+    floor = 0 if getattr(cfg, "notify_floor_used", False) is True else NOTIFY_FLOOR_SECONDS
+    cfg.notify_floor_used = True
+    notify_within(cfg, message, 45, floor=floor)
 
 
 def apply_path(cfg: Config, state: dict, target: str, reason: str, now: int) -> bool:
@@ -6067,9 +6086,14 @@ def apply_path(cfg: Config, state: dict, target: str, reason: str, now: int) -> 
 
 def tick(cfg: Config, now: int | None = None) -> dict:
     now = int(time.time()) if now is None else now
-    # Сообщения этой проверки отправляются после записи состояния и до этого срока.
+    # Сообщения этой проверки отправляются после записи состояния. Срок на них есть
+    # только у проверки по таймеру: службу через минуту прерывает systemd. Команду
+    # оператора (use, prefer, drill, retest) никто не прерывает.
     cfg.pending_notices = []
-    cfg.notify_deadline = time.monotonic() + NOTIFY_BUDGET_SECONDS
+    cfg.notify_floor_used = False
+    cfg.notify_deadline = (
+        time.monotonic() + NOTIFY_BUDGET_SECONDS if getattr(cfg, "scheduled", False) is True else None
+    )
     # Предпочитаемый путь читается до состояния: с него оно начинается.
     apply_selection(cfg)
     state = read_state(cfg)
@@ -6905,6 +6929,8 @@ def report_rows(cfg: Config, state: dict, mode: str, now: int) -> list[tuple[str
 
 
 def command_tick(cfg: Config, _args: argparse.Namespace) -> int:
+    # Проверка по таймеру: у службы минута на всё, сообщения укладываются в срок.
+    cfg.scheduled = True
     tick(cfg)
     return 0
 

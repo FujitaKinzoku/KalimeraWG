@@ -384,10 +384,10 @@ PROFILE_KINDS = (
     ("reserve", "RESERVE - только резервный каскад"),
 )
 # Виды, которые есть только с включённой функцией: признак сессии и вариант меню.
-# Порядок всех видов - как у vless-user: auto, main, spare, reserve, bucket.
+# Команде виды передаются в порядке vless-user: auto, main, spare, reserve, bucket.
 PROFILE_KINDS_OPTIONAL = (
-    ("spare", "spare_cdn", "SPARE - этот каскад через запасной CDN", "main"),
-    ("bucket", "bucket_channel", "BUCKET - аварийный канал через бакет S3", "reserve"),
+    ("spare", "spare_cdn", "SPARE - этот каскад через запасной CDN"),
+    ("bucket", "bucket_channel", "BUCKET - аварийный канал через бакет S3"),
 )
 PROFILE_ORDER = ("auto", "main", "spare", "reserve", "bucket")
 PROFILE_ALL = ("all", "все виды профилей этого каскада (тогда другие отметки не нужны)")
@@ -1287,13 +1287,15 @@ def profile_options(session: "Session", common: bool = False) -> list:
     каналом через бакет оператор отмечал всё предложенное, команда получала
     auto,main,reserve, и устройства молча теряли профили -SPARE и -BUCKET.
     """
-    kinds = list(PROFILE_KINDS)
-    for kind, flag, label, after in PROFILE_KINDS_OPTIONAL:
-        if session.flag(flag):
-            kinds.insert([name for name, _label in kinds].index(after) + 1, (kind, label))
-    options = [PROFILE_ALL, *kinds]
+    # Прежние варианты остаются под прежними номерами (1 AUTO, 2 MAIN, 3 RESERVE,
+    # 4 «как у всех»): оператор набирает номера по памяти. Новое добавляется в конец.
+    options = list(PROFILE_KINDS)
     if common:
         options.append(("common", "как у всех - общий набор (тогда другие отметки не нужны)"))
+    for kind, flag, label in PROFILE_KINDS_OPTIONAL:
+        if session.flag(flag):
+            options.append((kind, label))
+    options.append(PROFILE_ALL)
     return options
 
 
