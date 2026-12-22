@@ -1065,6 +1065,12 @@
               - front_test_profile.outbounds[0].streamSettings.network == 'xdrive'
               - front_test_profile.outbounds[0].mux.enabled
               - front_test_profile.outbounds[0].settings.address == 'storage.example.invalid'
+              # Свой флаг front_vless_bucket_profile_flag (HK) отличает профиль
+              # канала в приложении; у остальных профилей флаг общий (FM).
+              - front_test_profile.remarks == '🇭🇰 Kalimera-FRONT-BUCKET'
+              - >-
+                (front_test_bucket_profiles.content | b64decode | from_json | map(attribute='remarks')
+                 | reject('search', '-BUCKET$') | reject('match', '🇫🇲 ') | list | length) == 0
               - >-
                 front_test_profile.outbounds[0].streamSettings.xdriveSettings
                 == front_test_bucket.inbounds[0].streamSettings.xdriveSettings

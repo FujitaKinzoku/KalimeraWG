@@ -43,6 +43,8 @@ PHONE, TABLET = direct.USERS
 TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{43}$")
 # Флаг Микронезии (код FM, front_vless_profile_flag): значок сервера в Happ.
 FLAG = "\U0001F1EB\U0001F1F2"
+# Флаг Гонконга (код HK, front_vless_bucket_profile_flag): значок профилей канала через бакет.
+BUCKET_FLAG = "\U0001F1ED\U0001F1F0"
 APPS ={"vk": ["vk.com", "userapi.com", "okcdn.ru"], "yandex": ["yandex.ru", "yandex.net"]}
 
 
@@ -1507,6 +1509,29 @@ class ProfileFlagTests(unittest.TestCase):
                 self.assertEqual(self.name(code), "Kalimera")
         tasks = (ROOT / "roles/front/tasks/main.yml").read_text(encoding="utf-8")
         self.assertIn("(front_vless_profile_flag | string) is match('^([A-Z]{2})?$')", tasks)
+
+    def bucket_name(self, code: object, main: object = "FM") -> str:
+        rendered = uplink.render(uplink.MANAGER_TEMPLATE, uplink.context(
+            front_vless_profile_flag=main, front_vless_bucket_profile_flag=code))
+        namespace: dict = {"__name__": "vless_user_flag_under_test"}
+        exec(compile(rendered, "vless-user", "exec"), namespace)
+        return namespace["profile_name"]("Kalimera", namespace["BUCKET_FLAG_CODE"])
+
+    def test_bucket_profiles_have_a_flag_of_their_own(self) -> None:
+        # Профили канала через бакет отличимы в списке приложения: у них свой
+        # флаг (HK - Гонконг), не тот, что у основных профилей.
+        self.assertEqual(uplink.load_defaults()["front_vless_bucket_profile_flag"], "HK")
+        self.assertEqual(self.bucket_name("HK"), f"{BUCKET_FLAG} Kalimera")
+        # Тот же код, что у основных, - один значок у всех профилей.
+        self.assertEqual(self.bucket_name("FM"), f"{FLAG} Kalimera")
+        # Свой флаг от общего не зависит: без общего он остаётся.
+        self.assertEqual(self.bucket_name("HK", main=""), f"{BUCKET_FLAG} Kalimera")
+        # Без своего флага профиль канала идёт без значка, а не с общим.
+        for code in ("", "hk", "HKG", "H", "H1", False, BUCKET_FLAG):
+            with self.subTest(code=code):
+                self.assertEqual(self.bucket_name(code), "Kalimera")
+        tasks = (ROOT / "roles/front/tasks/main.yml").read_text(encoding="utf-8")
+        self.assertIn("(front_vless_bucket_profile_flag | string) is match('^([A-Z]{2})?$')", tasks)
 
 
 class ProfileNameTests(unittest.TestCase):

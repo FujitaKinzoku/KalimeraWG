@@ -170,6 +170,7 @@
       # Без кавычек YAML читает часть кодов стран как да/нет (NO - Норвегия):
       # такое значение сюда приходит не строкой из двух букв и отклоняется.
       - (front_vless_profile_flag | string) is match('^([A-Z]{2})?$')
+      - (front_vless_bucket_profile_flag | string) is match('^([A-Z]{2})?$')
       # Пустое значение YAML (null, no, 0) читается как пустая строка: начало
       # имён тогда отклоняется, а Provider ID считается незаданным.
       - (front_vless_profile_prefix | default('', true) | string) is match('^[A-Za-z0-9][A-Za-z0-9._-]{0,23}$')
@@ -203,8 +204,9 @@
       секунд, срок до 168 часов. Учёт скачиваний: каталог отметок
       front_tunnel_subscription_seen_dir вида /run/kalimera-... (не каталог
       подписок или открытых ссылок), сокет вида /run/kalimera-....sock, свои имя
-      модуля и путь программы. Значок профиля front_vless_profile_flag - код
-      страны из двух заглавных латинских букв в кавычках или пустая строка.
+      модуля и путь программы. Значки профилей front_vless_profile_flag и
+      front_vless_bucket_profile_flag - код страны из двух заглавных латинских
+      букв в кавычках или пустая строка.
       Начало имён профилей front_vless_profile_prefix - латиница, цифры, точка,
       дефис и подчёркивание, до 24 знаков. Provider ID
       (front_tunnel_subscription_provider_id) - латиница, цифры, дефис и

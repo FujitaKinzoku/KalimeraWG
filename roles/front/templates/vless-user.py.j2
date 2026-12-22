@@ -248,6 +248,10 @@ NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$")
 # начинается с эмодзи-флага; своей картинки не принимает. Код страны из двух
 # заглавных латинских букв (front_vless_profile_flag); пустой - без флага.
 PROFILE_FLAG_CODE = {{ front_vless_profile_flag | default('FM') | string | to_json }}
+# Свой значок у профилей аварийного канала через бакет (-BUCKET и
+# -RESERVE-BUCKET): в списке приложения они отличимы от основных с первого
+# взгляда (front_vless_bucket_profile_flag). Правила те же; пустой - без флага.
+BUCKET_FLAG_CODE = {{ front_vless_bucket_profile_flag | default('HK') | string | to_json }}
 # Общее начало имён профилей (front_vless_profile_prefix). Имена различаются
 # окончанием: -MAIN - этот каскад, -AUTO - этот каскад с резервными и
 # переключением, -RESERVE - резервный каскад сам по себе.
@@ -1279,15 +1283,17 @@ def profile_states(ledger: dict, document: dict | None, name: str, devices: dict
     return states
 
 
-def profile_name(text: str) -> str:
+def profile_name(text: str, code: str | None = None) -> str:
     """Имя профиля для приложения: эмодзи-флаг, если он задан, и само имя.
 
     Флаг - это две буквы кода страны, записанные знаками «региональный
-    индикатор» (U+1F1E6 - буква A). Код иного вида флага не даёт.
+    индикатор» (U+1F1E6 - буква A). Код иного вида флага не даёт. code - код
+    страны вместо общего: свой флаг у профилей канала через бакет.
     """
-    if not re.fullmatch(r"[A-Z]{2}", PROFILE_FLAG_CODE):
+    code = PROFILE_FLAG_CODE if code is None else code
+    if not re.fullmatch(r"[A-Z]{2}", code):
         return text
-    flag = "".join(chr(0x1F1E6 + ord(letter) - ord("A")) for letter in PROFILE_FLAG_CODE)
+    flag = "".join(chr(0x1F1E6 + ord(letter) - ord("A")) for letter in code)
     return f"{flag} {text}"
 
 
@@ -1882,7 +1888,7 @@ def bucket_config(record: dict, settings: dict) -> dict:
         {"protocol": "freedom", "tag": "direct"},
         {"protocol": "blackhole", "tag": "block"},
     ]
-    profile["remarks"] = profile_name(bucket_profile_name())
+    profile["remarks"] = profile_name(bucket_profile_name(), BUCKET_FLAG_CODE)
     profile["routing"] = {
         "domainStrategy": "AsIs",
         "rules": [{"network": "tcp,udp", "outboundTag": "proxy", "type": "field"}],
@@ -1977,7 +1983,7 @@ def reserve_bucket_config(settings: dict, outbound: dict) -> dict:
         {"protocol": "freedom", "tag": "direct"},
         {"protocol": "blackhole", "tag": "block"},
     ]
-    profile["remarks"] = profile_name(reserve_bucket_profile_name())
+    profile["remarks"] = profile_name(reserve_bucket_profile_name(), BUCKET_FLAG_CODE)
     profile["routing"] = {
         "domainStrategy": "AsIs",
         "rules": [{"network": "tcp,udp", "outboundTag": RESERVE_BUCKET_TAG, "type": "field"}],
