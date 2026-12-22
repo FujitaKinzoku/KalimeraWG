@@ -75,6 +75,14 @@ VIEW_MIN_COLUMNS = 60
 # Сколько последних изменений и ошибок помнит экран и сколько журналов остаётся.
 VIEW_EVENTS_KEPT = 8
 LOGS_KEPT = 3
+# Название раздела и задачи на экране не обрезается, а переносится. Больше
+# стольких строк оно не занимает: самое длинное название задачи в проекте (105
+# знаков с ролью) входит в три строки и на терминале в 60 столбцов.
+VIEW_PLAY_ROWS = 2
+VIEW_TASK_ROWS = 3
+# В терминале уже этого экран не рисуется: строка шире окна сбила бы счёт строк
+# при перерисовке. Остаётся одна строка с процентом и шагом.
+VIEW_NARROW_COLUMNS = 49
 
 # Длительность этапов по умолчанию, секунды: только для первого deploy, пока нет
 # ни журнала, ни образца. Повторное применение, проверка и запуск мониторинга
@@ -483,11 +491,26 @@ class KalimeraUi:
 
     @staticmethod
     def fit(text, width):
-        """Обрезать строку до ширины: длинное значение не должно ломать вёрстку."""
+        """Обрезать строку до ширины. Только для строк, которые обязаны занять
+        одну строку экрана (перерисовка на месте); сведения так не выводятся:
+        для них есть wrap() и перенос в rows() и table()."""
         text = str(text)
         if width <= 0:
             return ""
         return text if len(text) <= width else text[: max(0, width - 1)] + "…"
+
+    @staticmethod
+    def wrap(text, width):
+        """Разбить текст на строки не шире width. Ничего не отбрасывается:
+        слова переносятся целиком, слово длиннее строки делится."""
+        text = str(text)
+        width = max(1, int(width))
+        if len(text) <= width and "\n" not in text:
+            return [text]
+        chunks = []
+        for part in text.split("\n"):
+            chunks += _ui_textwrap.wrap(part, width=width, break_on_hyphens=False) or [""]
+        return chunks
 
     def mark(self, status):
         if status not in self.MARKS:
@@ -507,18 +530,30 @@ class KalimeraUi:
         return [line, self.paint("━" * self.width, "muted")]
 
     def section(self, title, note="", tone="muted"):
-        """Заголовок раздела: пустая строка, название и линия до правого края."""
+        """Заголовок раздела: пустая строка, название и линия до правого края.
+
+        Заметка стоит справа на линии; если она там не помещается, то идёт
+        целиком отдельными строками под названием раздела.
+        """
         title = self.fit(title, self.width - 5)
-        note = self.fit(note, max(0, self.width - len(title) - 8))
+        note = str(note)
+        below = []
+        if len(note) > max(0, self.width - len(title) - 8):
+            below = ["  " + self.paint(chunk, tone) for chunk in self.wrap(note, max(16, self.width - 2))]
+            note = ""
         tail = f" {note}" if note else ""
         fill = max(2, self.width - len(title) - len(tail) - 3)
         line = self.paint("▌ ", "brand") + self.paint(title, "title") + " " + self.paint("─" * fill, "muted")
         if note:
             line += " " + self.paint(note, tone)
-        return ["", line]
+        return ["", line] + below
 
     def rows(self, items, label_width=None):
-        """Строки «метка - значение». items: (метка, значение[, состояние])."""
+        """Строки «метка - значение». items: (метка, значение[, состояние]).
+
+        Длинное значение переносится под свой столбец. Метка длиннее своего
+        столбца занимает отдельную строку, значение идёт под ней.
+        """
         items = [(tuple(item) + ("", ""))[:3] for item in items]
         if label_width is None:
             label_width = min(24, max((len(str(item[0])) for item in items), default=0))
@@ -528,35 +563,109 @@ class KalimeraUi:
             lead = 2 if sign else 0
             width = max(16, self.width - label_width - 4 - lead)
             chunks = _ui_textwrap.wrap(str(value), width=width, break_on_hyphens=False) or [""]
+            label = str(label)
+            if len(label) > label_width:
+                for piece in self.wrap(label, max(16, self.width - 2)):
+                    lines.append("  " + self.paint(piece, "muted"))
+                label = ""
             for index, chunk in enumerate(chunks):
-                name = self.fit(label, label_width) if index == 0 else ""
+                name = label if index == 0 else ""
                 prefix = (sign + " ") if sign and index == 0 else " " * lead
                 text = self.paint(chunk, status) if status in ("WARN", "FAIL", "REBOOT", "OFF") else chunk
                 lines.append("  " + self.paint(name.ljust(label_width), "muted") + "  " + prefix + text)
         return lines
 
-    def table(self, headers, rows):
-        """Таблица без рамок. Ячейка - текст или пара (текст, состояние)."""
-        cells = [[cell if isinstance(cell, tuple) else (cell, "") for cell in row] for row in rows]
-        widths = [len(str(head)) for head in headers]
+    def table(self, headers, rows, after=None):
+        """Таблица без рамок. Ячейка - текст или пара (текст, состояние).
+
+        Таблица шире экрана не обрезается, и короткие столбцы (дата, имя,
+        число) не сужаются. Место уступает самый широкий столбец:
+
+        - если рядом с остальными ему хватает места, его текст переносится по
+          словам на следующие строки под тот же столбец; остальные столбцы в
+          строках продолжения пусты, и начало записи видно по первому столбцу;
+        - если места рядом мало, столбец выходит из сетки: его значение идёт
+          под записью отдельной строкой с отступом и названием столбца.
+
+        Запись может занять несколько строк экрана, поэтому пояснения под
+        записью передаются в after - по списку готовых строк на запись.
+        """
+        count = len(headers)
+        heads = [str(head) for head in headers]
+        cells = [
+            ([cell if isinstance(cell, tuple) else (cell, "") for cell in row] + [("", "")] * count)[:count]
+            for row in rows
+        ]
+        widths = [len(head) for head in heads]
+        words = [max((len(word) for word in head.split()), default=0) for head in heads]
         for row in cells:
             for index, (text, _status) in enumerate(row):
                 widths[index] = max(widths[index], len(str(text)))
-        over = sum(widths) + 2 * (len(widths) - 1) + 2 - self.width
-        while over > 0 and max(widths) > 6:
-            # Ужимается самый широкий столбец: остальные остаются читаемыми.
-            index = widths.index(max(widths))
-            cut = min(over, widths[index] - 6)
-            widths[index] -= cut
-            over -= cut
-        head = "  ".join(self.fit(head, size).ljust(size) for head, size in zip(headers, widths))
-        lines = ["  " + self.paint(head.rstrip(), "muted")]
-        for row in cells:
-            parts = []
-            for (text, status), size in zip(row, widths):
-                shown = self.fit(text, size).ljust(size)
-                parts.append(self.paint(shown, status) if status else shown)
-            lines.append("  " + "  ".join(parts))
+                words[index] = max(words[index], max((len(word) for word in str(text).split()), default=0))
+        natural = list(widths)
+        limit = self.width - 2
+        grid, below = list(range(count)), []
+
+        def taken(columns):
+            return sum(widths[index] for index in columns) + 2 * (len(columns) - 1)
+
+        while len(grid) > 1 and taken(grid) > limit:
+            widest = max(grid, key=lambda index: (widths[index], index))
+            room = limit - (taken(grid) - widths[widest])
+            # Рядом с остальными столбец остаётся, если ни одно его слово не
+            # придётся делить, а самая длинная ячейка займёт до трёх строк.
+            if room >= 24 and room >= words[widest] and natural[widest] <= 3 * room:
+                widths[widest] = room
+                break
+            grid.remove(widest)
+            below.append(widest)
+        if grid and taken(grid) > limit:
+            widths[grid[0]] = max(1, limit)
+        below.sort()
+
+        def physical(texts, tones, whole):
+            # Одна строка экрана на каждый уровень переноса ячеек записи.
+            wrapped = [self.wrap(texts[index], widths[index]) for index in grid]
+            result = []
+            for level in range(max((len(chunks) for chunks in wrapped), default=1)):
+                parts = []
+                for chunks, index in zip(wrapped, grid):
+                    shown = (chunks[level] if level < len(chunks) else "").ljust(widths[index])
+                    tone = tones[index]
+                    parts.append(self.paint(shown, tone) if tone and (level == 0 or shown.strip()) else shown)
+                line = "  ".join(parts)
+                result.append("  " + (self.paint(line.rstrip(), whole) if whole else line))
+            return result
+
+        def under(texts, tones):
+            # Столбцы вне сетки: под записью, с названием столбца.
+            result = []
+            for index in below:
+                text = str(texts[index])
+                if not text.strip():
+                    continue
+                label = heads[index] + ":"
+                lead = 6 + len(label) + 1
+                if self.width - lead < 16:
+                    result.append("      " + self.paint(label, "muted"))
+                    lead = 8
+                    chunks = [""] + self.wrap(text, max(8, self.width - lead))
+                else:
+                    chunks = self.wrap(text, self.width - lead)
+                for level, chunk in enumerate(chunks):
+                    if level == 0 and not chunk:
+                        continue
+                    start = "      " + self.paint(label, "muted") + " " if level == 0 else " " * lead
+                    result.append(start + (self.paint(chunk, tones[index]) if tones[index] else chunk))
+            return result
+
+        lines = physical(heads, [""] * count, "muted")
+        for number, row in enumerate(cells):
+            texts = [text for text, _status in row]
+            tones = [status for _text, status in row]
+            lines += physical(texts, tones, "") + under(texts, tones)
+            if after is not None and number < len(after):
+                lines += list(after[number])
         return lines
 
     def box(self, status, title, lines=()):
@@ -590,7 +699,8 @@ class KalimeraUi:
         return self.paint("█" * filled, "brand") + self.paint("░" * (width - filled), "muted")
 
     def hint(self, text):
-        return ["  " + self.paint("→ " + str(text), "muted")]
+        chunks = self.wrap("→ " + str(text), max(16, self.width - 4))
+        return ["  " + self.paint(chunks[0], "muted")] + ["    " + self.paint(chunk, "muted") for chunk in chunks[1:]]
 
     def note(self, status, text):
         """Одна мысль с отметкой состояния: итог действия, предупреждение, пояснение."""
@@ -752,6 +862,11 @@ class StageView:
         self.hosts: dict[str, dict[str, int]] = {}
         self.events: collections.deque = collections.deque(maxlen=VIEW_EVENTS_KEPT)
         self.failure: dict[str, str] | None = None
+        # Высота блоков с переносом строк на экране только растёт: иначе строки
+        # под ними прыгали бы вверх и вниз на каждой задаче и каждом событии.
+        self.play_rows = 1
+        self.task_rows = 1
+        self.event_rows = 0
 
     def stage_seconds(self) -> float:
         return max(0.0, self.clock() - self.started)
@@ -830,17 +945,60 @@ class StageView:
             ])
         return ui.table(["Сервер", "Готово", "Изменено", "Пропущено", "Ошибки"], rows)
 
-    def _event_lines(self, ui: KalimeraUi, limit: int) -> list[str]:
-        lines = []
-        for clock, host, status, task in list(self.events)[-limit:] if limit > 0 else []:
+    def _event_lines(self, ui: KalimeraUi, room: int) -> list[str]:
+        """Последние изменения и ошибки, сколько целиком входит в room строк.
+
+        Название задачи не обрезается: что не вошло в строку, переносится под
+        свой же столбец, а время, сервер и итог остаются в первой строке записи.
+        В узком окне задача идёт отдельными строками под записью.
+        """
+        events = list(self.events)
+        if room <= 0 or not events:
+            self.event_rows = 0
+            return []
+        host_width = min(20, max(len(host) for _clock, host, _status, _task in events))
+        blocks: list[list[str]] = []
+        used = 0
+        for clock, host, status, task in reversed(events):
             word, tone = RESULT_WORDS[status]
-            host_width = 20 if ui.width >= 80 else 12
-            text = ui.fit(task, max(0, ui.width - 16 - host_width - len(word)))
-            lines.append(
-                "  " + ui.paint(clock, "muted") + "  " + ui.fit(host, host_width).ljust(host_width) + "  "
-                + ui.paint(word, tone) + "  " + text
-            )
-        return lines
+            hosts = ui.wrap(host, host_width)
+            lead = 2 + len(clock) + 2 + host_width + 2 + len(word) + 2
+            # Столбец уже 30 знаков вытянул бы каждое название на 4-5 строк.
+            beside = ui.width - lead >= 30
+            chunks = ui.wrap(task, ui.width - lead if beside else ui.width - 6)
+            block = []
+            for level in range(max(len(hosts), len(chunks) if beside else 1)):
+                head = ui.paint(clock, "muted") if level == 0 else " " * len(clock)
+                name = (hosts[level] if level < len(hosts) else "").ljust(host_width)
+                result = ui.paint(word, tone) if level == 0 else " " * len(word)
+                text = chunks[level] if beside and level < len(chunks) else ""
+                block.append(("  " + head + "  " + name + "  " + result + "  " + text).rstrip())
+            if not beside:
+                block += ["      " + chunk for chunk in chunks]
+            if used + len(block) > room:
+                break
+            blocks.append(block)
+            used += len(block)
+        lines = [line for block in reversed(blocks) for line in block]
+        self.event_rows = min(room, max(self.event_rows, len(lines)))
+        return lines + [""] * (self.event_rows - len(lines))
+
+    @staticmethod
+    def _wrapped_row(ui: KalimeraUi, label: str, value: str, rows: int, floor: int) -> tuple[list[str], int]:
+        """Строка «метка - значение» высотой не больше rows и не меньше floor строк.
+
+        Возвращает строки и новую наименьшую высоту. Значение переносится под свой
+        столбец; обрезается только то, что не вошло и в rows строк.
+        """
+        width = max(16, ui.width - 12)
+        chunks = ui.wrap(value, width)
+        if len(chunks) > rows:
+            chunks = chunks[: rows - 1] + [ui.fit(" ".join(chunks[rows - 1:]), width)]
+        floor = min(rows, max(floor, len(chunks)))
+        chunks += [""] * (floor - len(chunks))
+        lines = ["  " + ui.paint(label.ljust(8), "muted") + "  " + chunks[0]]
+        lines += [("  " + " " * 8 + "  " + chunk).rstrip() for chunk in chunks[1:]]
+        return lines, floor
 
     def _progress_line(self, ui: KalimeraUi) -> str:
         elapsed = self.elapsed_before + self.stage_seconds()
@@ -854,19 +1012,37 @@ class StageView:
             return f"  {percent}  {ui.fit(times, ui.width - 8)}"
         return f"  {percent} {ui.bar(self.percent, bar_width)}  {times}"
 
+    def narrow_line(self, width: int) -> list[str]:
+        """Весь экран одной строкой не шире width: для окна уже VIEW_NARROW_COLUMNS.
+
+        Обычный экран не бывает уже 48 знаков. В окне меньшей ширины терминал
+        сам перенёс бы каждую его строку, перерисовка поднималась бы не на то
+        число строк, и экран уходил бы вверх копиями самого себя.
+        """
+        elapsed = format_clock(self.elapsed_before + self.stage_seconds())
+        text = f"{self.percent:>3}% · шаг {self.index + 1} из {len(self.titles)} · {elapsed}"
+        return [KalimeraUi.fit(text, max(1, width))]
+
     def lines(self, ui: KalimeraUi, rows: int) -> list[str]:
         """Экран шага не выше rows строк: при нехватке места уходят события, потом серверы."""
         head = ui.header("deploy", f"шаг {self.index + 1} из {len(self.titles)}")
-        now = ui.section("СЕЙЧАС") + ui.rows(
-            [
-                ("Раздел", ui.fit(self.play or "запуск Ansible", ui.width - 14)),
-                ("Задача", ui.fit(" · ".join(part for part in (self.role, self.task) if part) or "…", ui.width - 14)),
-            ],
-            label_width=8,
+        play, self.play_rows = self._wrapped_row(
+            ui, "Раздел", self.play or "запуск Ansible", VIEW_PLAY_ROWS, self.play_rows
         )
+        task, self.task_rows = self._wrapped_row(
+            ui, "Задача", " · ".join(part for part in (self.role, self.task) if part) or "…",
+            VIEW_TASK_ROWS, self.task_rows,
+        )
+        now = ui.section("СЕЙЧАС") + play + task
         foot = ["", self._progress_line(ui)]
         if self.log_path is not None:
-            foot.append("  " + ui.paint(ui.fit(f"Полный журнал: {self.log_path}", ui.width - 2), "muted"))
+            log_line = f"Полный журнал: {self.log_path}"
+            if len(log_line) <= ui.width - 2:
+                foot.append("  " + ui.paint(log_line, "muted"))
+            else:
+                # Путь не обрезается: его копируют. Не вошёл в строку - идёт своей.
+                foot.append("  " + ui.paint("Полный журнал:", "muted"))
+                foot.append("  " + ui.paint(ui.fit(str(self.log_path), ui.width - 2), "muted"))
         hosts = ui.section("СЕРВЕРЫ") + self._host_lines(ui) if self.hosts else []
         budget = max(0, rows - 1)
         steps = self._step_lines(ui, compact=False)
@@ -877,7 +1053,7 @@ class StageView:
         if fixed + len(hosts) > budget:
             hosts = []
         room = budget - fixed - len(hosts) - 2
-        events = self._event_lines(ui, min(len(self.events), room))
+        events = self._event_lines(ui, room)
         body = head + steps + now + hosts
         if events:
             body += ui.section("ИЗМЕНЕНИЯ И ОШИБКИ") + events
@@ -1178,9 +1354,13 @@ class DeployProgress:
                             drop_painter()
                         if painter is not None:
                             rows, columns = screen()
-                            ui.width = max(48, min(100, columns - 1))
+                            if columns < VIEW_NARROW_COLUMNS:
+                                frame = view.narrow_line(columns - 1)
+                            else:
+                                ui.width = max(48, min(100, columns - 1))
+                                frame = view.lines(ui, rows)
                             try:
-                                painter.paint(view.lines(ui, rows))
+                                painter.paint(frame)
                             except OSError:
                                 if supervisor is None:
                                     raise

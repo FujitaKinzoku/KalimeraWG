@@ -31,6 +31,7 @@ BLOCK_FILES = (
     "roles/exit_warp/files/kalimera-exit-warp.py",
     "roles/exit_reverse_probe/files/kalimera-reverse-probe.py",
     "roles/sing_box/files/kalimera-proxy-stats.py",
+    "roles/sing_box/files/kalimera-proxy-refusals.py",
     "roles/entry_soax_auto/files/kalimera-soax-auto.py",
     "roles/operations/templates/client-direct.py.j2",
     "roles/terminal/files/kalimera-menu.py",
@@ -58,6 +59,17 @@ class SharedBlockTests(unittest.TestCase):
         for relative in BLOCK_FILES[1:]:
             with self.subTest(file=relative):
                 self.assertEqual(block(relative), reference)
+
+    def test_every_program_with_the_block_is_checked(self) -> None:
+        # Копия блока, которой нет в списке, со временем разошлась бы с остальными:
+        # так вне проверки оказался kalimera-proxy-refusals.py.
+        found = sorted(
+            path.relative_to(ROOT).as_posix()
+            for base in ("roles", "scripts")
+            for path in (ROOT / base).rglob("*")
+            if path.is_file() and path.suffix in (".py", ".j2") and START in path.read_text(encoding="utf-8")
+        )
+        self.assertEqual(found, sorted(BLOCK_FILES))
 
     def test_block_is_safe_inside_a_jinja_template(self) -> None:
         # Блок вставлен и в шаблоны: двойная фигурная скобка стала бы выражением Jinja.
@@ -132,6 +144,168 @@ class ElementTests(unittest.TestCase):
         self.assertGreater(len(lines), 1)
         self.assertTrue(all(line.startswith("  ") for line in lines))
         self.assertEqual(lines[1][:9].strip(), "")
+
+    # Обрезка таблиц. Владелец показал три экрана, где последний столбец
+    # заканчивался многоточием: «причина не подтверждена; исходный пор…» в
+    # exit-path status, «ждёт · скачало прежнюю в 16.1…» в vless-user list и
+    # названия задач на экране deploy. Таблица не отбрасывает текст и не сужает
+    # короткие столбцы. Длинный столбец либо переносится под себя (когда рядом
+    # с остальными ему хватает места), либо идёт под записью строкой с названием.
+
+    REASON = "причина не подтверждена; исходный порт туннеля сменён, запасной транспорт не понадобился"
+
+    def wide_table(self, ui: Ui) -> list[str]:
+        return ui.table(
+            ["Начало", "Путь", "Причина"],
+            [
+                ["12-14 15:07", "основной EXIT", "причина не подтверждена"],
+                ["12-12 20:16", "резервный EXIT", (self.REASON, "WARN")],
+                ["12-07 14:31", "резервный EXIT", "блокировка по адресу"],
+            ],
+        )
+
+    def test_table_wraps_a_long_cell_under_its_column_instead_of_cutting_it(self) -> None:
+        lines = self.wide_table(self.ui(width=72))
+        self.assertNotIn("…", "\n".join(lines))
+        column = lines[0].index("Причина")
+        second = [index for index, line in enumerate(lines) if line.startswith("  12-12 20:16")][0]
+        third = [index for index, line in enumerate(lines) if line.startswith("  12-07 14:31")][0]
+        # Весь текст длинной ячейки на экране, по порядку и в своём столбце.
+        self.assertEqual(" ".join(line[column:].strip() for line in lines[second:third]), self.REASON)
+        self.assertGreater(third - second, 1)
+        # В строках продолжения остальные столбцы пусты: начало записи видно
+        # по первому столбцу, и записи не сливаются в сплошной текст.
+        for line in lines[second + 1:third]:
+            self.assertEqual(line[:column].strip(), "", line)
+        # Короткие записи остались одной строкой каждая, короткие столбцы целы.
+        self.assertEqual(second, 2)
+        self.assertEqual(third, len(lines) - 1)
+        self.assertTrue(lines[second].startswith("  12-12 20:16  резервный EXIT  причина не"))
+        for line in lines:
+            self.assertLessEqual(len(line), 72, line)
+
+    def test_column_without_room_beside_goes_under_the_record_with_its_name(self) -> None:
+        # В узком окне рядом с датой и именем остаётся десяток знаков. Столбец в
+        # десять знаков читать нельзя: значение идёт под записью во всю ширину.
+        lines = self.wide_table(self.ui(width=48))
+        self.assertEqual(lines[0], "  Начало       Путь")
+        self.assertEqual(lines[1:3], ["  12-14 15:07  основной EXIT ", "      Причина: причина не подтверждена"])
+        second = lines.index("  12-12 20:16  резервный EXIT")
+        third = lines.index("  12-07 14:31  резервный EXIT")
+        detail = lines[second + 1:third]
+        self.assertTrue(detail[0].startswith("      Причина: причина не подтверждена;"))
+        self.assertEqual(" ".join(line.strip() for line in detail), "Причина: " + self.REASON)
+        # Продолжение стоит под началом значения, а не под названием столбца.
+        for line in detail[1:]:
+            self.assertTrue(line.startswith(" " * 15) and line[15] != " ", line)
+        self.assertEqual(lines[third + 1:], ["      Причина: блокировка по адресу"])
+        for line in lines:
+            self.assertLessEqual(len(line), 48, line)
+        self.assertNotIn("…", "\n".join(lines))
+
+    def test_empty_value_of_a_column_under_the_record_is_not_printed(self) -> None:
+        lines = self.ui(width=48).table(
+            ["Начало", "Путь", "Причина"],
+            [["12-14 15:07", "основной EXIT", ""], ["12-12 20:16", "резервный EXIT", self.REASON]],
+        )
+        self.assertEqual(lines[1], "  12-14 15:07  основной EXIT ")
+        self.assertEqual(lines[2], "  12-12 20:16  резервный EXIT")
+
+    def test_wrapped_cell_keeps_its_colour_on_every_line(self) -> None:
+        for width in (48, 72):
+            with self.subTest(width=width):
+                fancy = self.wide_table(self.ui(True, width))
+                self.assertEqual([plain(line) for line in fancy], self.wide_table(self.ui(False, width)))
+                wrapped = [line for line in fancy if "\x1b[33m" in line]
+                self.assertGreater(len(wrapped), 1)
+                self.assertEqual(
+                    " ".join(re.search(r"\x1b\[33m(.*?)\x1b\[0m", line).group(1).strip() for line in wrapped),
+                    self.REASON,
+                )
+
+    def test_table_that_fits_is_printed_as_before(self) -> None:
+        self.assertEqual(
+            self.ui(width=60).table(["Имя", "Режим"], [["phone", ("через CDN", "OK")], ["tablet", "напрямую"]]),
+            ["  Имя     Режим", "  phone   через CDN", "  tablet  напрямую "],
+        )
+
+    def test_words_are_not_broken_and_short_columns_stay_whole(self) -> None:
+        lines = self.ui(width=60).table(
+            ["Имя", "Адрес входа", "Обновление"],
+            [["My_phone", "очень-длинное-имя-сервера.example.org и ещё слова о нём",
+              "ждёт · скачало прежнюю в 16.12 04:11, новая собрана позже"]],
+        )
+        text = " ".join(" ".join(lines).split())
+        for word in ("My_phone", "очень-длинное-имя-сервера.example.org", "16.12", "04:11,", "позже"):
+            self.assertIn(word, text)
+        self.assertNotIn("…", text)
+        self.assertTrue(lines[1].startswith("  My_phone  очень-длинное-имя-сервера.example.org"))
+        self.assertTrue(any(line.startswith("      Обновление: ждёт · скачало") for line in lines))
+        for line in lines:
+            self.assertLessEqual(len(line), 60, line)
+
+    def test_list_of_devices_keeps_the_update_column_whole(self) -> None:
+        # vless-user list владельца: шесть столбцов, последний - «Обновление».
+        rows = [
+            ["My_phone", "через CDN", "www.example.org", ("по подписке", "OK"), "общий",
+             ("обновлено · скачано 04:11", "OK")],
+            ["Ksenya_phone", "через CDN", "www.example.org", ("по подписке", "OK"), ("есть", "OK"),
+             ("ждёт · скачало прежнюю в 16.12 04:11", "INFO")],
+            ["Di", "через CDN", "www.example.org", ("по подписке", "OK"), ("есть", "OK"),
+             ("ждёт · не скачивало с 16.12 04:02", "INFO")],
+        ]
+        headers = ["Имя", "Режим", "Адрес входа", "Профиль", "Свой список", "Обновление"]
+        for width in (60, 80, 99):
+            with self.subTest(width=width):
+                lines = self.ui(width=width).table(headers, rows)
+                text = " ".join(" ".join(lines).split())
+                self.assertNotIn("…", text)
+                for value in ("ждёт · скачало прежнюю в 16.12 04:11", "ждёт · не скачивало с 16.12 04:02",
+                              "обновлено · скачано 04:11", "Ksenya_phone", "www.example.org"):
+                    self.assertIn(value, text)
+                for line in lines:
+                    self.assertLessEqual(len(line), width, line)
+
+    def test_lines_after_a_row_stay_with_that_row(self) -> None:
+        # kalimera-settings печатает пояснение под каждой записью таблицы: запись
+        # в несколько строк не должна отрывать пояснение от своей записи.
+        lines = self.ui(width=48).table(
+            ["Настройка", "Источник"],
+            [["первая", "слово " * 12], ["вторая", "коротко"]],
+            after=[["      пояснение первой"], ["      пояснение второй"]],
+        )
+        first, second = lines.index("      пояснение первой"), lines.index("      пояснение второй")
+        self.assertFalse(any("вторая" in line for line in lines[:first]))
+        self.assertTrue(any(line.startswith("  вторая") for line in lines[first + 1:second]))
+        self.assertEqual(second, len(lines) - 1)
+        self.assertGreater(first, 2)
+
+    def test_section_note_that_does_not_fit_goes_below_in_full(self) -> None:
+        ui = self.ui(width=48)
+        note = "закрыт, резерв: проверка туннеля раз в 2-6 часов, сердцебиение раз в 3-9 минут"
+        lines = ui.section("РЕЗЕРВНЫЙ EXIT · awg4", note)
+        self.assertEqual(lines[0], "")
+        self.assertRegex(lines[1], r"^▌ РЕЗЕРВНЫЙ EXIT · awg4 ─+$")
+        self.assertEqual(" ".join(line.strip() for line in lines[2:]), note)
+        # Короткая заметка по-прежнему стоит на линии раздела.
+        short = ui.section("РАЗДЕЛ", "заметка")
+        self.assertEqual(len(short), 2)
+        self.assertTrue(short[1].endswith("─ заметка"))
+
+    def test_label_longer_than_its_column_takes_its_own_line(self) -> None:
+        lines = self.ui(width=60).rows([("Очень длинная метка настройки каскада", "значение", "")], label_width=12)
+        self.assertEqual(lines, ["  Очень длинная метка настройки каскада", "  " + " " * 12 + "  значение"])
+
+    def test_hint_wraps_under_its_text(self) -> None:
+        ui = self.ui(width=48)
+        self.assertEqual(ui.hint("коротко"), ["  → коротко"])
+        lines = ui.hint("слово " * 16)
+        self.assertGreater(len(lines), 1)
+        self.assertTrue(lines[0].startswith("  → слово"))
+        for line in lines[1:]:
+            self.assertTrue(line.startswith("    слово"), line)
+        for line in lines:
+            self.assertLessEqual(len(line), 48)
 
     def test_note_marks_the_first_line_and_keeps_line_breaks(self) -> None:
         ui = Ui(io.StringIO(), fancy=False, width=48)
@@ -256,6 +430,22 @@ class ExitPathScreenTests(ColdCase):
 
         stamp = time.strftime("%m-%d %H:%M", time.gmtime(started))
         self.assertRegex(text, rf"{stamp[:6]}\d\d:\d\d +\d+ (с|мин) назад +основной EXIT +\d+ (с|мин) ")
+
+    def test_cause_of_a_failure_is_wrapped_not_cut_in_a_narrow_terminal(self) -> None:
+        # В таблице отказов причина стоит последним столбцом. Раньше в узком
+        # окне от неё оставалось начало с многоточием.
+        self.settle()
+        self.fail_over()
+        self.mend_path(PRIMARY)
+        self.steps(120)
+        full = self.screen(width=200)
+        cause = re.search(r"\d+ (?:с|мин) +(причина не подтверждена.*?)\s*$", full, re.M).group(1)
+        for width in (60, 72):
+            with self.subTest(width=width):
+                text = self.screen(width=width)
+                section = text[text.index("▌ ПЕРЕКЛЮЧЕНИЯ И ОТКАЗЫ"): text.index("┌")]
+                self.assertNotIn("…", section)
+                self.assertIn(cause, " ".join(section.split()))
 
     def test_trouble_turns_the_summary_yellow_or_red_and_names_it(self) -> None:
         self.settle()

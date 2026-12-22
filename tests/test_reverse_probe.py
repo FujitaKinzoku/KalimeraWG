@@ -1692,11 +1692,16 @@ class TextTests(ReverseCase):
         for width in (99, 80, 60):
             lines = self.screen(state, width)
             text = "\n".join(lines)
-            # На узком экране ужимается самый широкий столбец - причина; столбец
-            # обратной проверки короткий и остаётся целым.
+            # На узком экране место уступает самый широкий столбец - причина: её
+            # текст переносится под свой столбец или идёт под записью с названием
+            # столбца, но не обрезается. Столбец обратной проверки короткий и
+            # остаётся целым.
             self.assertTrue(all(len(line) <= width for line in lines), (width, max(lines, key=len)))
-            self.assertRegex(text, r"Длился +Обратно +Прич")
-            self.assertRegex(text, r"\d+ (с|мин) +работает +блок")
+            self.assertRegex(text, r"Длился +Обратно")
+            self.assertRegex(text, r"\d+ (с|мин) +работает")
+            self.assertIn("Причина", text)
+            self.assertIn("блокировка по адресу", " ".join(text.split()))
+            self.assertNotIn("…", text[text.index("▌ ПЕРЕКЛЮЧЕНИЯ И ОТКАЗЫ"): text.index("┌")])
             self.assertIn("Столбец «Обратно»", text)
         text = "\n".join(self.screen(state))
         self.assertRegex(text, r"Начало, UTC +Закончился +Путь +Длился +Обратно +Причина")

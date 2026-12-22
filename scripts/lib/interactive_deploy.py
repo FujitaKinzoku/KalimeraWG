@@ -11024,13 +11024,14 @@ def run_quiet_step(argv: list[str], title: str) -> bool:
             painter.cursor_hidden = False
             painter = None
             ui = kalimera_ui()
+        # Итог шага остаётся на экране: он переносится, а не обрезается.
         if process.returncode == 0:
-            lines = [f"  {ui.paint('✓', 'OK')} {ui.fit(title, ui.width - 12)} · {took}"]
+            chunks = ui.wrap(f"{title} · {took}", ui.width - 4)
+            lines = [f"  {ui.paint('✓', 'OK')} {chunks[0]}"] + ["    " + chunk for chunk in chunks[1:]]
         else:
             lines = [
-                "  " + ui.paint(ui.fit(f"! {title}: не выполнено", ui.width - 2), "WARN"),
-                "  " + ui.paint(ui.fit(f"Журнал: {log_path}", ui.width - 2), "muted"),
-            ]
+                "  " + ui.paint(chunk, "WARN") for chunk in ui.wrap(f"! {title}: не выполнено", ui.width - 2)
+            ] + ["  " + ui.paint(chunk, "muted") for chunk in ui.wrap(f"Журнал: {log_path}", ui.width - 2)]
         if painter is not None:
             painter.paint(lines)
         else:
