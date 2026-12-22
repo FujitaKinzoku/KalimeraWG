@@ -51,6 +51,16 @@ map $sent_http_content_type $front_site_expires {
      + ([('providerid', front_tunnel_subscription_provider_id | string)]
         if ((front_tunnel_subscription_provider_id | default('', true) | string | length) > 0
             and 'providerid' not in kalimera_subscription_named) else []) %}
+{# Объявление подписки (vless-user announce): заголовок announce лежит в отдельном
+   файле, который записывает vless-user, поэтому текст меняется без deploy.
+   Точка в имени записана как [.]: для nginx это имя с маской, а подключение по
+   маске, под которую не подошёл ни один файл, не ошибка. Обычное подключение
+   файла, которого нет, не дало бы nginx запуститься. Заголовок announce из
+   словаря владельца главнее: тогда файл не подключается. #}
+{% set kalimera_subscription_announce =
+     ((front_tunnel_subscription_announce_include
+       | default('/etc/nginx/snippets/kalimera-subscription-announce.conf') | string | replace('.', '[.]'))
+      if 'announce' not in kalimera_subscription_named else '') %}
 # Одноразово открытая ссылка подписки отдаётся только прямому запросу. CDN и
 # любой другой посредник дописывают к запросу свои заголовки; приложение на
 # устройстве таких не шлёт. Набор шире, чем нужен одному CDN: какие именно
@@ -301,6 +311,9 @@ server {
 {% for header in (front_tunnel_subscription_headers | default({}) | dictsort | list) + kalimera_subscription_extra %}
         add_header {{ header[0] }} "{{ kalimera_subscription_header(header[0], header[1]) }}";
 {% endfor %}
+{% if kalimera_subscription_announce | length > 0 %}
+        include {{ kalimera_subscription_announce }};
+{% endif %}
 {% if front_site_active | default(false) | bool %}
         # error_page этого блока заменяет унаследованный от сервера, поэтому
         # страница 404 сайта названа и здесь: сюда приходит каждый адрес,
@@ -365,6 +378,9 @@ server {
 {% for header in (front_tunnel_subscription_headers | default({}) | dictsort | list) + kalimera_subscription_extra %}
         add_header {{ header[0] }} "{{ kalimera_subscription_header(header[0], header[1]) }}";
 {% endfor %}
+{% if kalimera_subscription_announce | length > 0 %}
+        include {{ kalimera_subscription_announce }};
+{% endif %}
         try_files $uri @front_site;
     }
 

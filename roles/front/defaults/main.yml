@@ -120,6 +120,7 @@ front_state_files:
   - {name: reserves.json, path: "{{ front_vless_reserves_path }}"}
   - {name: profile-sets.json, path: "{{ front_vless_profile_sets_path }}"}
   - {name: exports.json, path: "{{ front_vless_export_ledger_path }}"}
+  - {name: announce.json, path: "{{ front_tunnel_subscription_announce_path }}"}
 front_state_archive_path: /run/kalimera-front-state.tgz
 # Где собирается архив (память, права только root) и где лежит каталог Let's
 # Encrypt: значения меняют только тесты.
@@ -257,6 +258,24 @@ front_tunnel_subscription_headers:
 # системы. Поэтому по умолчанию Provider ID пуст.
 front_tunnel_subscription_hide_settings: true
 front_tunnel_subscription_provider_id: ""
+# Объявление подписки (параметр Happ announce, Provider ID не нужен): текст,
+# который приложение показывает под названием подписки. До 200 знаков, можно в
+# несколько строк, с эмодзи. Здесь начальный текст (пресет); пустая строка -
+# пресета нет. Свой текст задаётся без deploy: vless-user announce set ТЕКСТ,
+# вернуть пресет - vless-user announce preset, убрать объявление -
+# vless-user announce off. Выбор хранится на FRONT (и в его копии на ENTRY),
+# deploy его не сбрасывает; пресет, изменённый здесь, deploy применяет, пока
+# действует пресет. Текст один на всю подписку FRONT, а не у каждого
+# устройства свой. nginx отдаёт его заголовком announce в виде «base64:...» из
+# отдельного файла (front_tunnel_subscription_announce_include): этот файл
+# записывает vless-user. Заголовок announce, заданный в словаре
+# front_tunnel_subscription_headers, главнее: тогда файл не подключается.
+front_tunnel_subscription_announce: |-
+  Основные конфиги - MAIN, RESERVE
+  ⚠️ Аварийный конфиг - BUCKET (Low speed)
+  Подключение к резервному конфигу может занять до 30 секунд.
+front_tunnel_subscription_announce_path: "{{ front_xray_state_dir }}/subscription-announce.json"
+front_tunnel_subscription_announce_include: /etc/nginx/snippets/kalimera-subscription-announce.conf
 
 # Закреплённые релизы Xray-core (XTLS/Xray-core) с проверенным checksum по
 # архитектуре - тот же паттерн, что entry_sing_box_packages в roles/sing_box.

@@ -257,6 +257,9 @@
             front_tunnel_subscription_seen_path: "{{ front_test_root }}/subscription-seen-receiver"
             front_tunnel_subscription_seen_unit: kalimera-front-subscription-seen
             front_vless_profile_sets_path: "{{ front_test_root }}/state/vless-profile-sets.json"
+            # Объявление подписки: выбор владельца и файл с заголовком для nginx.
+            front_tunnel_subscription_announce_path: "{{ front_test_root }}/state/subscription-announce.json"
+            front_tunnel_subscription_announce_include: "{{ front_test_root }}/kalimera-subscription-announce.conf"
             security_admin_user: root
             front_xray_user: root
             front_xray_group: root
@@ -838,6 +841,40 @@
               - (front_test_final_files.results[1].content | b64decode) is search("(?m)^stop kalimera-front-subscription-sweep[.]timer$")
           no_log: true
 
+        # Объявление подписки (vless-user announce): deploy записывает файл с
+        # заголовком announce по выбору владельца, а конфигурация Nginx ниже
+        # подключает его в обоих блоках подписки. Выбора нет - отдаётся начальный
+        # текст из defaults роли; повторный запуск файла не меняет.
+        - name: Сборка файла объявления подписки
+          ansible.builtin.command:
+            argv: ["{{ front_vless_user_command_path }}", announce, apply]
+          register: front_test_announce_apply
+          changed_when: false
+
+        - name: Повторная сборка файла объявления подписки
+          ansible.builtin.command:
+            argv: ["{{ front_vless_user_command_path }}", announce, apply]
+          register: front_test_announce_again
+          changed_when: false
+
+        - name: Чтение файла объявления подписки
+          ansible.builtin.slurp:
+            src: "{{ front_tunnel_subscription_announce_include }}"
+          register: front_test_announce_file
+
+        - name: Проверка файла объявления подписки
+          ansible.builtin.assert:
+            quiet: true
+            that:
+              - front_test_announce_apply.stdout_lines == ['changed']
+              - front_test_announce_again.stdout_lines == ['unchanged']
+              - (front_tunnel_subscription_announce | length) > 0
+              - (front_tunnel_subscription_announce | length) <= 200
+              - >-
+                (front_test_announce_file.content | b64decode).split('\n') | reject('match', '^#') | reject('eq', '') | list
+                == ['add_header announce "base64:' ~ (front_tunnel_subscription_announce | b64encode) ~ '";']
+            fail_msg: Файл объявления подписки не соответствует начальному тексту роли
+
         # front_origin_domain/front_origin_cert_path/front_origin_key_path
         # приходят из set_fact выше. Открытой подписки в модели нет
         # (front_subscription_enabled: false); подписка внутри туннеля включена
@@ -951,6 +988,12 @@
                 ('add_header profile-title "base64:'
                  ~ (front_tunnel_subscription_headers['profile-title'] | b64encode) ~ '";')
                 in (front_test_nginx_text.content | b64decode)
+              # Файл объявления подключён в обоих блоках подписки, по имени с
+              # маской: без файла Nginx обязан запуститься (синтаксис выше
+              # проверен уже с файлом, который собрал vless-user).
+              - >-
+                (front_test_nginx_text.content | b64decode).count(
+                  'include ' ~ (front_tunnel_subscription_announce_include | replace('.', '[.]')) ~ ';') == 2
             fail_msg: Сервер подписки в конфигурации Nginx не соответствует проверяемой схеме
 
         # Аварийный канал через бакет (docs/bucket-channel.md): конфигурацию

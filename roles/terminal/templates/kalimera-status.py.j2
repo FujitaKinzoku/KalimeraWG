@@ -1647,6 +1647,8 @@ def command_catalogue() -> list[tuple[str, list[tuple[str, str]]]]:
             ("vless-user profiles --all auto,main,reserve", "набор профилей подписки для всех устройств без своего", on_front),
             ("vless-user profiles ИМЯ[,ИМЯ...] auto|common", "свой набор устройствам; common - снова как у всех", on_front),
             ("vless-user direct ИМЯ,ИМЯ add|exclude ДОМЕН...", "свой список «напрямую» сразу нескольким устройствам; для всех - client-direct", on_front),
+            ("vless-user announce", "объявление подписки: текст, который приложение показывает под её названием", on_front),
+            ("vless-user announce set ТЕКСТ", "свой текст, до 200 знаков (\\n - новая строка; без текста - ввод в несколько строк); preset - начальный текст, off - убрать", on_front),
         ]),
         ("ОДИН ПРОФИЛЬ НА НЕСКОЛЬКО КАСКАДОВ (АВТОПЕРЕКЛЮЧЕНИЕ)", [
             ("vless-user export ИМЯ", "1. на FRONT каждого резервного каскада: скопировать JSON целиком", front),

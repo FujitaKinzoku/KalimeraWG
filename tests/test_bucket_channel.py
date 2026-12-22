@@ -1055,7 +1055,7 @@ class RoleTests(unittest.TestCase):
         self.assertIn("'--resume --enable-bucket-channel'|'--resume --disable-bucket-channel'|", gateway)
         self.assertIn("--enable-bucket-channel, --disable-bucket-channel,", gateway)
         self.assertIn("--enable-bucket-channel|--disable-bucket-channel|", gateway)
-        self.assertIn("bundle-import, direct, route, bucket, delete' >&2", gateway)
+        self.assertIn("bundle-import, direct, route, bucket, announce, delete' >&2", gateway)
 
 
 class InstallerTests(InstallerCase):
