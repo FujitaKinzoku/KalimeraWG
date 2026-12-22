@@ -1,8 +1,18 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
+# Сначала Nginx перечитывает новый сертификат, потом сертификат сохраняется в
+# пакет секретов. Раньше seal шёл первым, и его сбой (занят замок пакета, нет
+# места, пакет закрыт) завершал hook до перечитывания: Nginx отдавал прежний
+# сертификат до его истечения. Теперь шаги друг от друга не зависят, а сбой
+# любого из них Certbot получает кодом возврата в конце.
+status=0
+if /usr/sbin/nginx -t >/dev/null; then
+    /usr/bin/systemctl reload nginx.service || status=$?
+else
+    status=$?
+fi
 {% if runtime_secrets_enabled | default(false) | bool %}
-{{ runtime_secrets_ctl_path | default('/usr/local/sbin/kalimera-secretctl') | quote }} seal >/dev/null
+{{ runtime_secrets_ctl_path | default('/usr/local/sbin/kalimera-secretctl') | quote }} seal >/dev/null || status=$?
 {% endif %}
-/usr/sbin/nginx -t >/dev/null
-/usr/bin/systemctl reload nginx.service
+exit "$status"

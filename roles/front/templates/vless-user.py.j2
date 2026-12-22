@@ -12,6 +12,7 @@ import os
 import pwd
 import re
 import secrets
+import signal
 import stat
 import subprocess
 import sys
@@ -1701,7 +1702,15 @@ def list_screen(ui: KalimeraUi, users: list, settings: dict, document: dict | No
     return out + [""] + ui.box(status, f"vless-user: пользователей {len(users)}", hints)
 
 
-def load_reserves(sources: list, settings: dict) -> list:
+def read_reserves(sources: list) -> list:
+    """Профили резервов команды auto из файлов и stdin - до общего замка команды.
+
+    Раньше они читались уже под замком. Пока оператор не закончил ввод
+    (vless-user auto ИМЯ -), пока висело соединение ssh или молчал файл-канал,
+    на FRONT ждали все остальные команды vless-user: уборка открытых ссылок,
+    сборка подписок, приём списка с ENTRY, sync из deploy и из
+    самовосстановления, меню.
+    """
     if len(sources) > AUTO_MAX_RESERVES:
         fail(
             f"Резервов не больше {AUTO_MAX_RESERVES} (всего {AUTO_MAX_RESERVES + 1} "
@@ -1714,6 +1723,13 @@ def load_reserves(sources: list, settings: dict) -> list:
     profiles = [profile for source in sources for profile in read_reserve_profiles(source)]
     if len(profiles) > AUTO_MAX_RESERVES:
         fail(f"Резервов не больше {AUTO_MAX_RESERVES} (всего {AUTO_MAX_RESERVES + 1} каскадов).", 2)
+    return profiles
+
+
+def load_reserves(sources: list, settings: dict, profiles: list | None = None) -> list:
+    """Выходы резервных каскадов. profiles - профили, уже прочитанные до общего замка."""
+    if profiles is None:
+        profiles = read_reserves(sources)
     reserves = [
         reserve_outbound(profile, settings, reserve_tag(position))
         for position, profile in enumerate(profiles, 1)
@@ -3711,6 +3727,10 @@ def receive_client_direct(users: list, seal: bool, encoded: bool = False, raw: b
 # каскадами нет.
 
 LOCK_FILE = Path("/run/kalimera-vless-user.lock")
+# Сколько секунд команда ждёт общий замок. Больше, чем длятся обычные команды
+# (перезапуск Xray, запечатывание, vless-user bucket on), и меньше сроков тех, кто
+# вызывает vless-user: меню с ENTRY ждёт 240 с, служба уборки ссылок - 5 минут.
+LOCK_WAIT_SECONDS = 180
 BATCH_MAX_NAMES = 50
 BUNDLE_BEGIN = "-----BEGIN KALIMERA VLESS RESERVES-----"
 BUNDLE_END = "-----END KALIMERA VLESS RESERVES-----"
@@ -4698,6 +4718,12 @@ def command_bucket(settings: dict, action: str, hours: int | None) -> int:
     return result.returncode
 
 
+def lock_wait_expired(_signal: int, _frame: object) -> None:
+    """Общий замок не освободился за LOCK_WAIT_SECONDS: отказ вместо ожидания без срока."""
+    fail(f"Другая команда vless-user на этом сервере не закончилась за {LOCK_WAIT_SECONDS} с: эта команда не "
+         "выполнена, ничего не изменено. Повторите позже. Какая команда выполняется: pgrep -af vless-user.")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(prog="vless-user")
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -4814,8 +4840,19 @@ def main() -> int:
     received = read_client_direct_input(args.base64) if args.command == "client-direct-receive" else None
     pasted = read_bundle_text() if args.command == "bundle-import" else None
     typed = read_announce_text() if args.command == "announce" and args.action == "set" and not args.words else None
+    # Резервы команды auto - тоже до замка (read_reserves). С --forget их нет.
+    offered = read_reserves(args.reserve) if args.command == "auto" and args.reserve and not args.forget else None
     with LOCK_FILE.open("w", encoding="utf-8") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+        # Замок ждут не дольше LOCK_WAIT_SECONDS. Раньше срока не было: за командой,
+        # которая не заканчивалась, молча висели уборка ссылок, сборка подписок,
+        # deploy, самовосстановление и меню. Ожидание прерывает сигнал таймера.
+        previous_alarm = signal.signal(signal.SIGALRM, lock_wait_expired)
+        signal.alarm(LOCK_WAIT_SECONDS)
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        finally:
+            signal.alarm(0)
+            signal.signal(signal.SIGALRM, previous_alarm)
         state = load_json(USERS_FILE)
         settings = load_json(SETTINGS_FILE)
         users = validate_state(state, settings)
@@ -4910,7 +4947,7 @@ def main() -> int:
                 return 0
             if not args.reserve:
                 fail("vless-user auto ИМЯ ФАЙЛ...: нужен хотя бы один профиль резервного каскада", 2)
-            reserves = load_reserves(args.reserve, settings)
+            reserves = load_reserves(args.reserve, settings, offered)
             print_auto_export(record, settings, reserves, args.direct)
             say(
                 "INFO",

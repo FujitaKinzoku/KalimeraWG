@@ -239,7 +239,13 @@
 
 # До шести попыток с паузой: единственный сбой DNS или медленное рукопожатие с
 # узлом CDN останавливали весь deploy. Неверный сертификат по-прежнему
-# останавливает его после последней попытки.
+# останавливает его после последней попытки - в запуске, который впервые
+# подключает этот CDN. Если FRONT уже работает через него (домен CDN записан в
+# настройках клиентских профилей прошлым deploy), неудача - предупреждение, код
+# 3. Раньше авария CDN останавливала роль в самом начале, и именно тогда на
+# FRONT нельзя было применить ничего: ни запасной CDN, ни канал через бакет, ни
+# обновление Xray. Имя в сертификате сверяется с доменом (-verify_hostname):
+# раньше проверялась только цепочка, и чужой действительный сертификат проходил.
 - name: Проверка DNS и TLS готового CDN-ресурса
   ansible.builtin.shell: |
     set -Eeuo pipefail
@@ -249,7 +255,7 @@
       if ! getent ahostsv4 "$domain" >/dev/null; then
         step='имя ресурса не разрешается (DNS)'
       elif ! printf '' | timeout 10 openssl s_client -connect "${domain}:443" -servername "$domain" \
-          -verify_return_error >/dev/null 2>&1; then
+          -verify_return_error -verify_hostname "$domain" >/dev/null 2>&1; then
         step='TLS-рукопожатие или проверка сертификата не прошли'
       else
         exit 0
@@ -257,13 +263,58 @@
       (( attempt == 6 )) || sleep 10
     done
     printf 'Ресурс CDN %s недоступен с FRONT после шести попыток: %s\n' "$domain" "$step" >&2
+    # Настроек нет, они не читаются или в них другой домен CDN - это первое подключение.
+    # В запуске с автоматическим откатом (FRONT_CDN_CHECK_REQUIRED=1) проверка
+    # обязательна и на работавшем FRONT: иначе обновление применялось бы и тут же
+    # откатывалось проверкой в конце deploy.
+    if [[ "${FRONT_CDN_CHECK_REQUIRED:-0}" != 1 ]] && python3 -I -c 'import json, sys; saved = json.load(open(sys.argv[2], "rb")); sys.exit(not ("cdn" in saved["access_modes"] and saved["domains"]["cdn"] == sys.argv[1]))' \
+        "$domain" "${FRONT_CLIENT_SETTINGS:-}" 2>/dev/null; then
+      exit 3
+    fi
     exit 1
   args:
     executable: /bin/bash
+  environment:
+    FRONT_CLIENT_SETTINGS: "{{ front_vless_client_settings_path }}"
+    FRONT_CDN_CHECK_REQUIRED: "{{ '1' if (front_cdn_check_required | default(false) | bool) else '0' }}"
+  register: front_cdn_check
   changed_when: false
+  failed_when: front_cdn_check.rc not in [0, 3]
   when:
     - front_relay_enabled | default(false) | bool
     - front_cdn_state == 'ready'
+
+# Предупреждение говорит и о том, чем закончится deploy. Раньше в нём было
+# только «проверка состояния в конце deploy сообщит об этом», и в аварии это
+# читалось как «deploy пройдёт». Строгая проверка состояния (awg-health
+# --strict) считает CDN обязательным и при молчащем CDN завершает deploy
+# ошибкой. Обновление с автоматическим откатом до этого предупреждения не
+# доходит: в таком запуске проверка выше обязательна (front_cdn_check_required),
+# и роль останавливается до изменений. Установщик запускает проверку состояния
+# отдельным шагом
+# (playbooks/verify.yml; внутри playbook он её выключает:
+# awg_health_run_during_deploy=false), и к ней секреты уже сохранены. При
+# запуске playbook без установщика она идёт внутри роли health и останавливает
+# его до сохранения секретов - тогда добавляется фраза про зашифрованный пакет.
+- name: "Предупреждение: CDN-ресурс недоступен с FRONT"
+  ansible.builtin.debug:
+    msg: >-
+      {{ front_cdn_check.stderr | default('') | trim }}.
+      Этот FRONT уже работал через этот CDN, поэтому его настройка продолжается:
+      запасной CDN, канал через бакет и обновления применяются. Профили через
+      основной CDN не работают, пока он не отвечает.{% if 'cdn' in front_access_modes %}
+      Deploy при этом закончится ошибкой, если CDN не ответит к его концу:
+      проверка состояния считает этот CDN обязательным.{% if
+      (awg_health_run_during_deploy | default(true) | bool) and
+      (runtime_secrets_enabled | default(false) | bool) %}
+      Она остановит запуск до сохранения секретов: применённое на FRONT не
+      попадёт в зашифрованный пакет, и после перезагрузки FRONT вернётся прежнее
+      состояние.{% endif %}
+      Когда CDN ответит, повторите kalimera-deploy --resume.{% endif %}
+  when:
+    - front_relay_enabled | default(false) | bool
+    - front_cdn_state == 'ready'
+    - front_cdn_check.rc | default(0) == 3
 
 # FRONT подключается к отдельному VLESS REALITY backend на ENTRY. Без
 # включённого backend необходимые факты не вычисляются, и конфигурация Xray
@@ -311,6 +362,11 @@
   no_log: true
   when: front_relay_enabled | default(false) | bool
 
+# Списки пакетов здесь не обновляются: их уже обновила роль common
+# (apt-refresh.yml), для которой недоступные зеркала на установленном сервере -
+# предупреждение. Раньше задача обновляла списки сама (update_cache с
+# cache_valid_time): при зеркалах, не отвечающих FRONT, она останавливала deploy,
+# хотя nginx, certbot и unzip уже стояли и скачивать было нечего.
 - name: "Установка: пакеты FRONT-релея"
   ansible.builtin.apt:
     name:
@@ -318,8 +374,7 @@
       - certbot
       - unzip
     state: present
-    update_cache: true
-    cache_valid_time: 3600
+    update_cache: false
     lock_timeout: 600
   when: front_relay_enabled | default(false) | bool
 
@@ -1142,6 +1197,12 @@
 # вызывается, и Xray остаётся со старой конфигурацией в памяти: правило
 # подписки (и любое другое изменение) не действует, хотя файлы уже новые.
 # Поэтому здесь сравниваются время записи конфигурации и время запуска службы.
+# То же с бинарником и юнитом: раньше они не сравнивались, и после deploy,
+# прерванного при смене версии Xray, служба оставалась на прежнем бинарнике, а
+# deploy и проверка состояния сообщали об успехе. Берётся время появления файла
+# на месте (%Z), а не время его содержимого (%Y): бинарник копируется со
+# временем файла из архива выпуска, и по %Y новый бинарник выглядел бы старше
+# запуска службы. Новый юнит systemd сначала перечитывает.
 - name: "Проверка: Xray-core запущен с нынешней конфигурацией"
   ansible.builtin.shell:
     cmd: |
@@ -1150,12 +1211,18 @@
       started="${started#@}"
       # Служба не запущена или время не названо: её запустит задача ниже.
       [[ "$started" =~ ^[0-9]+$ && "$started" -gt 0 ]] || exit 0
-      [[ "$(stat -c %Y {{ front_xray_config_path | quote }})" -le "$started" ]] || echo stale
+      for file in {{ front_xray_config_path | quote }} {{ front_xray_binary_path | quote }} {{ ('/etc/systemd/system/' ~ front_xray_service_name) | quote }}; do
+          # Файла юнита здесь ещё может не быть: его ставит задача ниже.
+          [[ -e "$file" ]] || continue
+          [[ "$(stat -c %Z "$file")" -le "$started" ]] || { echo stale; break; }
+      done
   args:
     executable: /bin/bash
   register: front_xray_config_age
   changed_when: "'stale' in front_xray_config_age.stdout"
-  notify: Перезапустить Xray-core FRONT
+  notify:
+    - Перезагрузить модули systemd для Xray-core FRONT
+    - Перезапустить Xray-core FRONT
   when: front_relay_enabled | default(false) | bool
 
 - name: "Установка: systemd-юнит Xray-core FRONT"
@@ -1225,8 +1292,10 @@
 # Перезапуск службы канала - обработчик, и срабатывает он в конце роли. Если
 # прошлый deploy записал новую конфигурацию или новый бинарник Xray и остановился
 # до этого места, повторный запуск изменений уже не видит, и работающая служба
-# осталась бы на прежних. Поэтому, как у основного Xray, время записи
-# конфигурации и бинарника сравнивается со временем запуска службы.
+# осталась бы на прежних. Поэтому, как у основного Xray, время появления
+# конфигурации и бинарника на месте (%Z) сравнивается со временем запуска
+# службы. По времени содержимого (%Y) новый бинарник не был виден: он
+# копируется со временем файла из архива выпуска.
 # Остановленную службу (холодный резерв) проверка не трогает.
 - name: "Проверка: служба канала через бакет запущена с нынешней конфигурацией"
   ansible.builtin.shell:
@@ -1237,7 +1306,7 @@
       started="${started#@}"
       [[ "$started" =~ ^[0-9]+$ && "$started" -gt 0 ]] || exit 0
       for file in {{ front_bucket_config_path | quote }} {{ front_xray_binary_path | quote }}; do
-          [[ "$(stat -c %Y "$file")" -le "$started" ]] || { echo stale; break; }
+          [[ "$(stat -c %Z "$file")" -le "$started" ]] || { echo stale; break; }
       done
   args:
     executable: /bin/bash
