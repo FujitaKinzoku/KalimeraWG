@@ -5,6 +5,8 @@ Wants=network-online.target
 
 [Service]
 Type=oneshot
+# Срок на проверку обновлений: зависший запрос не должен останавливать таймер.
+TimeoutStartSec=15min
 ExecStart={{ kalimera_updates_path }} --scheduled
 StandardOutput=null
 Nice=10

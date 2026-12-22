@@ -5,6 +5,8 @@ Wants=network-online.target
 
 [Service]
 Type=oneshot
+# Срок на загрузку и применение списка сетей.
+TimeoutStartSec=30min
 ExecStart={{ entry_ru_zone_update_script_path }}
 User=root
 Group=root

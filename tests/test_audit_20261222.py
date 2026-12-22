@@ -15,10 +15,12 @@ from unittest import mock
 
 import yaml
 
+import test_self_heal as heal_base
 from test_standby_exit import PRIMARY, STANDBY, selector
 from test_transport_selector import TransportCase
 
 ROOT = Path(__file__).parents[1]
+VAULT = "пороговое хранилище 2-of-N открыто и аутентифицировано"
 
 
 class _AnsibleYaml(yaml.SafeLoader):
@@ -256,6 +258,209 @@ class Path02PlannedRetestIsNotAFailure(TransportCase):
         self.passes[(PRIMARY, "tls")] = False
         took = self.until(lambda state: state["active"] == STANDBY)
         self.assertEqual(took, 30)
+
+
+class Ops01OneshotUnitsHaveAStartTimeout(unittest.TestCase):
+    """OPS-01, PATH-09. У модулей Type=oneshot срок запуска по умолчанию не ограничен.
+
+    Зависший шаг ночного обслуживания оставлял awg-maintenance.service в состоянии
+    activating навсегда: самовосстановление каждый цикл пропускало работу,
+    автоматическая перезагрузка ждала, таймер больше не срабатывал. Зависший
+    запуск монитора Telegram или сторожа RU-прокси так же молча их останавливал.
+    """
+
+    # Модули, которым срок не нужен: одна команда modprobe до sysinit и применение
+    # маршрутизации (оборванное применение оставило бы правила наполовину).
+    WITHOUT = {
+        "roles/operations/templates/kalimera-watchdog.service.j2",
+        "roles/entry_routing/templates/awg-entry-routing.service.j2",
+    }
+
+    def test_every_oneshot_unit_is_bounded(self) -> None:
+        checked = 0
+        for path in sorted((ROOT / "roles").rglob("*.service*")):
+            text = path.read_text(encoding="utf-8")
+            name = path.relative_to(ROOT).as_posix()
+            if "Type=oneshot" not in text or name in self.WITHOUT:
+                continue
+            checked += 1
+            with self.subTest(unit=name):
+                self.assertRegex(text, r"(?m)^Timeout(Start)?Sec=\S")
+                self.assertNotRegex(text, r"(?m)^Timeout(Start)?Sec=(0|infinity)\s*$")
+        self.assertGreater(checked, 20)
+
+    def test_maintenance_and_monitors_have_their_terms(self) -> None:
+        for name, value in (
+            ("roles/operations/templates/awg-maintenance.service.j2", "3h"),
+            ("roles/operations/templates/telegram-monitor.service.j2", "5min"),
+            ("roles/operations/templates/server-audit.service.j2", "15min"),
+            ("roles/operations/templates/kalimera-updates.service.j2", "15min"),
+        ):
+            self.assertIn(f"\nTimeoutStartSec={value}\n", (ROOT / name).read_text(encoding="utf-8"), name)
+        watch = (ROOT / "roles/entry_watchdog/templates/awg-ru-proxy-watch.service.j2").read_text(encoding="utf-8")
+        # Срок сторожа прокси следует за сроком его самой долгой проверки.
+        self.assertIn("TimeoutStartSec={{ [120, (entry_ru_proxy_max_probe_time | int) + 60] | max }}", watch)
+
+
+class Health01CrashedHealthCheckIsNotAllClear(heal_base.SelfHealCase):
+    """HEALTH-01. Самовосстановление принимало сбой самой awg-health за «всё пройдено».
+
+    Код возврата awg-health отбрасывался, список ошибок строился только по строкам
+    FAIL и WARN. Если программа не дошла до итога (ошибка в ней, нехватка памяти,
+    переполненный /run), цикл писал OK и закрывал открытые ошибки как исправленные.
+    """
+
+    def crash(self, code: int) -> None:
+        self.write_tool("awg-health", f"#!/usr/bin/env bash\nexit {code}\n")
+
+    def test_health_check_that_did_not_finish_is_a_failure_of_its_own(self) -> None:
+        for code in (2, 127, 137):
+            with self.subTest(code=code):
+                self.crash(code)
+                result = self.run_heal("--scheduled")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(self.state()[0], "UNRESOLVED")
+                self.assertIn("проверка awg-health выполнена до конца", self.state()[3])
+                self.assertIn("awg-health --strict", self.state()[3])
+                self.assertEqual(self.changes(), [])
+
+    def test_errors_reported_by_the_exit_code_alone_are_not_lost(self) -> None:
+        # Код 1 без единой строки о причине: файл результатов записать не удалось.
+        self.crash(1)
+        self.run_heal("--scheduled")
+        self.assertEqual(self.state()[0], "UNRESOLVED")
+
+    def test_open_error_is_not_closed_as_repaired_by_a_crashed_check(self) -> None:
+        self.health("last", "UFW соответствует последней управляемой политике")
+        self.run_heal("--scheduled")
+        self.assertEqual(self.state()[0], "UNRESOLVED")
+        self.crash(2)
+        self.run_heal("--scheduled")
+        self.assertEqual(self.state()[0], "UNRESOLVED")
+        events = (self.state_dir / "events").read_text(encoding="utf-8") if (self.state_dir / "events").exists() else ""
+        self.assertNotIn("REPAIRED", events)
+
+    def test_remarks_and_clean_runs_are_read_as_before(self) -> None:
+        result = self.run_heal("--scheduled")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.state()[0], "OK")
+        self.assertNotIn("awg-health", "".join(self.state()))
+
+
+class Health02HealthyDnsmasqIsNotRestartedForUpstreamDns(heal_base.SelfHealCase):
+    """HEALTH-02. Исправный dnsmasq перезапускался, когда не отвечал вышестоящий DNS.
+
+    dnsmasq не держит кэш и пересылает запросы в Unbound. Пока не отвечает
+    зарубежный путь, проверка клиентского DNS не проходит вместе с проверкой
+    Unbound: dnsmasq перезапускался до трёх раз в час всё время отказа и обрывал
+    запросы клиентов, в том числе к российским именам.
+    """
+
+    CLIENT = "клиентский DNS по UDP"
+    AAAA = "AAAA подавляются для предотвращения обхода IPv4-каскада"
+
+    def test_upstream_failure_is_named_and_dnsmasq_is_left_alone(self) -> None:
+        self.health("last", self.CLIENT, self.AAAA, "основной DNS по UDP")
+        self.run_heal("--scheduled")
+        self.assertEqual(self.changes(), ["unbound-control flush_infra all"])
+        self.assertIn(f"{self.CLIENT} - причина вне сервера", self.state()[3])
+        self.assertIn("вышестоящий DNS", self.state()[3])
+
+    def test_dnsmasq_alone_is_still_restarted(self) -> None:
+        self.health("last", self.CLIENT)
+        self.run_heal("--scheduled")
+        self.assertEqual(self.changes(), ["systemctl restart dnsmasq.service"])
+
+    def test_stopped_dnsmasq_is_restarted_whatever_the_upstream(self) -> None:
+        self.health("last", "служба dnsmasq", self.CLIENT, "основной DNS по UDP")
+        self.run_heal("--scheduled")
+        self.assertIn("systemctl restart dnsmasq.service", self.changes())
+
+
+class Health03FrontNginxIsNotRestartedForItsOwnName(heal_base.SelfHealCase):
+    """HEALTH-03. Nginx на FRONT перезапускался из-за внешней причины.
+
+    Проверка «прямой TLS endpoint FRONT доступен» идёт по имени домена через
+    внешний адрес: она зависит от резолвера FRONT, A-записи и маршрута к
+    собственному адресу. Её сбой перезапускал Nginx до трёх раз в час и обрывал
+    все сессии VLESS, хотя сам Nginx отвечал.
+    """
+
+    role = "front"
+    LABEL = "прямой TLS endpoint FRONT доступен"
+
+    def heal(self, local_answer: int):
+        self.write_tool(
+            "openssl",
+            heal_base.FAKE_TOOL.format(state=heal_base.shlex.quote(str(self.dir))) + f"exit {local_answer}\n",
+        )
+        self.health("last", self.LABEL)
+        return self.run_heal("--scheduled", front_direct_domain="front.example.org")
+
+    def test_nginx_that_answers_locally_is_left_alone(self) -> None:
+        result = self.heal(0)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([line for line in self.changes() if not line.startswith("openssl")], [])
+        self.assertIn("причина вне сервера", self.state()[3])
+        self.assertIn("A-запись", self.state()[3])
+        # Проверка шла мимо DNS и внешнего адреса, с именем домена в SNI.
+        probe = self.calls("openssl")[0]
+        self.assertIn("-connect 127.0.0.1:443", probe)
+        self.assertIn("-servername front.example.org", probe)
+        self.assertIn("-verify_return_error", probe)
+
+    def test_nginx_that_does_not_answer_locally_is_restarted(self) -> None:
+        self.heal(1)
+        self.assertIn("systemctl restart nginx.service", self.changes())
+
+    def test_stopped_nginx_is_restarted_without_the_probe(self) -> None:
+        self.write_tool("openssl", "#!/usr/bin/env bash\nexit 0\n")
+        self.health("last", self.LABEL, "служба Nginx FRONT-релея")
+        self.run_heal("--scheduled", front_direct_domain="front.example.org")
+        self.assertIn("systemctl restart nginx.service", self.changes())
+
+
+class Health04ClosedVaultDoesNotBlockSshAndFirewall(heal_base.SelfHealCase):
+    """HEALTH-04. Неудачное открытие хранилища секретов блокировало все действия цикла.
+
+    Открытие стояло раньше SSH, UFW и параметров ядра и при неудаче отменяло всё,
+    что шло после. Пока соседний сервер с долей ключа недоступен, остановленный
+    SSH не запускался, а выключенный UFW не включался.
+    """
+
+    def setUp(self) -> None:
+        super().setUp()
+        quoted = heal_base.shlex.quote(str(self.dir))
+        text = heal_base.FAKE_SYSTEMCTL.format(state=quoted, unlock=heal_base.UNLOCK)
+        marker = '[[ ! -e "$state/systemctl-fails" ]] || exit 1\n'
+        self.assertIn(marker, text)
+        # Не открывается только хранилище: остальные команды systemctl выполняются.
+        self.write_tool("systemctl", text.replace(marker, f'[[ "$*" != "start {heal_base.UNLOCK}" ]] || exit 1\n'))
+
+    def test_ssh_and_firewall_are_repaired_while_the_vault_stays_closed(self) -> None:
+        self.health("last", VAULT, "SSH активен", "UFW активен", "служба клиентского AWG", "служба dnsmasq")
+        result = self.run_heal("--scheduled")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        changes = self.changes()
+        unlock = changes.index(f"systemctl start {heal_base.UNLOCK}")
+        # Независимые от хранилища действия идут раньше его открытия.
+        self.assertLess(changes.index("ufw --force enable"), unlock)
+        self.assertLess(changes.index("systemctl start ssh.service"), unlock)
+        # После неудачного открытия блокируется только то, что от хранилища зависит.
+        self.assertNotIn("systemctl restart awg-quick@awg0.service", changes)
+        self.assertIn("systemctl restart dnsmasq.service", changes[unlock:])
+        waiting = self.state()[3]
+        self.assertIn("служба клиентского AWG - ждёт открытия хранилища секретов", waiting)
+        self.assertNotIn("SSH активен - ждёт", waiting)
+        self.assertNotIn("служба dnsmasq - ждёт", waiting)
+
+    def test_dependent_repairs_still_wait_without_spending_attempts(self) -> None:
+        self.health("last", VAULT, "служба клиентского AWG", "служба маршрутизации")
+        for _ in range(3):
+            self.run_heal("--scheduled")
+        attempts = (self.state_dir / "attempts").read_text(encoding="utf-8")
+        self.assertNotIn("awg_client", attempts)
+        self.assertNotIn("routing", attempts)
 
 
 if __name__ == "__main__":

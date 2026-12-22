@@ -5,6 +5,11 @@ Wants=network-online.target
 
 [Service]
 Type=oneshot
+# Срок на всё обслуживание. Без него зависший шаг (postinst пакета, сборка DKMS,
+# зеркало, отдающее по байту) оставлял службу в состоянии activating навсегда:
+# самовосстановление каждый цикл пропускало работу, автоматическая перезагрузка
+# ждала, замок apt был занят, а таймер больше не срабатывал.
+TimeoutStartSec=3h
 ExecStart={{ awg_maintenance_path }} --scheduled
 Nice=10
 IOSchedulingClass=idle

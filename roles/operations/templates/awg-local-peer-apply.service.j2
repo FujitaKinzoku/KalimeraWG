@@ -10,6 +10,8 @@ After={{ awg3_mobile_service_name }}
 Requires=awg-quick@{{ entry_client_interface }}.service
 [Service]
 Type=oneshot
+# Срок на применение клиентов: зависший awg не должен держать загрузку.
+TimeoutStartSec=5min
 RemainAfterExit=yes
 ExecStart={{ awg_local_peer_apply_path }}
 

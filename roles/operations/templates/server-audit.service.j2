@@ -4,6 +4,8 @@ After=network-online.target
 
 [Service]
 Type=oneshot
+# Срок на аудит: зависшая проверка не должна останавливать таймер.
+TimeoutStartSec=15min
 ExecStart={{ awg_server_audit_path }}
 User=root
 Group=root

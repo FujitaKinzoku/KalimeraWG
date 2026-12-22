@@ -5,6 +5,8 @@ Wants=unbound.service
 
 [Service]
 Type=oneshot
+# Срок на прогрев: зависший запрос не должен останавливать таймер.
+TimeoutStartSec=10min
 User=nobody
 ExecStart=/usr/local/sbin/kalimera-dns-warm
 NoNewPrivileges=yes

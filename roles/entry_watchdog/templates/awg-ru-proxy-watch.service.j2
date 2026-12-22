@@ -4,6 +4,10 @@ After={{ sing_box_service_name }} {{ entry_routing_service_name }}
 
 [Service]
 Type=oneshot
+# Срок больше самой долгой проверки и ожидания замка маршрутизации. Без него
+# зависший запуск останавливал сторожа: прокси отказал, а российский трафик
+# продолжал идти в него.
+TimeoutStartSec={{ [120, (entry_ru_proxy_max_probe_time | int) + 60] | max }}
 ExecStart={{ entry_ru_proxy_watch_script_path }}
 User=root
 Group=root

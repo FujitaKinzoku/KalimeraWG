@@ -32,6 +32,9 @@ readonly summary_window=$(( summary_days * 86400 ))
 readonly disk_label='свободное место на корневом разделе'
 readonly disk_limit={{ awg_self_heal_disk_limit_percent | default(90) | int }}
 readonly clock_label='системные часы синхронизированы'
+# awg-health не дошёл до итога: код возврата не 0, 1 или 3 либо ошибки без единой
+# строки о них (см. collect_failures).
+readonly health_label='проверка awg-health выполнена до конца'
 readonly manual_off_flag={{ awg_self_heal_manual_off_flag | default('/var/lib/awg-self-heal.manual-off') | quote }}
 readonly deploy_marker={{ kalimera_deploy_marker_path | default('/run/kalimera-deploy.active') | quote }}
 readonly deploy_marker_ttl=10800
@@ -72,6 +75,8 @@ classify() {
             plan_action=disk_cleanup ;;
         'системные часы синхронизированы')
             plan_action=time_sync ;;
+        'проверка awg-health выполнена до конца')
+            plan_reason='manual:проверка состояния сама завершилась сбоем; причина: sudo awg-health --strict' ;;
         'запуск от root'|'Ubuntu 24.04')
             plan_reason='manual:условие запуска, а не неисправность' ;;
         'модуль AmneziaWG')
@@ -237,6 +242,58 @@ classify() {
     esac
 }
 
+# Уточнение плана по остальным подтверждённым проверкам. Проверка может не
+# проходить по причине вне службы, которую перезапускает её действие: тогда
+# перезапуск ничего не чинит, а соединения клиентов обрывает.
+refine_plan() {
+    case "$1" in
+        'клиентский DNS по UDP'|'DNS совместимых клиентов по UDP'|'DNS мобильных клиентов по UDP'|'AAAA подавляются для предотвращения обхода IPv4-каскада')
+            # dnsmasq не держит кэш и пересылает запросы в Unbound. Когда не
+            # отвечает зарубежный путь, эти проверки не проходят вместе с
+            # проверкой самого Unbound. Перезапуск dnsmasq до трёх раз в час на
+            # всё время отказа обрывал бы запросы клиентов, в том числе к
+            # российским именам, которые в это время разрешаются.
+            if ! contains 'служба dnsmasq' "${confirmed[@]}" && {
+                contains 'основной DNS по UDP' "${confirmed[@]}" ||
+                    contains 'системное разрешение имён' "${confirmed[@]}"
+            }; then
+                plan_action=''
+                plan_reason='external:вышестоящий DNS: dnsmasq работает и пересылает запросы в Unbound, а тот не получает ответов; см. проверку «основной DNS по UDP»'
+            fi ;;
+{% if front_direct_domain | default('') | length > 0 %}
+        'прямой TLS endpoint FRONT доступен')
+            # Проверка идёт по имени домена через внешний адрес сервера: она
+            # зависит от резолвера FRONT, A-записи и маршрута к собственному
+            # адресу. Если Nginx на этом сервере отвечает с действующим
+            # сертификатом, перезапуск его не исправит, а сессии VLESS оборвёт.
+            if ! contains 'служба Nginx FRONT-релея' "${confirmed[@]}" && front_tls_answers_locally; then
+                plan_action=''
+                plan_reason='external:имя домена или маршрут до собственного адреса: Nginx на этом сервере отвечает с действующим сертификатом; проверьте A-запись и разрешение имени на FRONT'
+            fi ;;
+{% endif %}
+    esac
+}
+
+{% if front_direct_domain | default('') | length > 0 %}
+# Отвечает ли Nginx этого сервера по TLS с действующим сертификатом, если
+# обратиться к нему мимо DNS и внешнего адреса.
+front_tls_answers_locally() {
+    printf '' | timeout 10 openssl s_client -connect 127.0.0.1:443 \
+        -servername {{ front_direct_domain | quote }} -verify_return_error >/dev/null 2>&1
+}
+
+{% endif %}
+# Зависит ли действие от хранилища секретов: пока оно закрыто, такие службы не
+# запустятся. Остальные действия (SSH, UFW, параметры ядра, DNS, таймеры) от
+# него не зависят и выполняются при любом его состоянии.
+needs_vault() {
+    case "$1" in
+        awg_client|awg_legacy|awg_mobile|transit|transit_standby|transit_third|local_peers|sing_box|routing|front_backend|xray|vless_sync|nginx|certbot|bucket_apply)
+            return 0 ;;
+    esac
+    return 1
+}
+
 # Неисправный модуль systemd. Повторно запускаются только периодические задания:
 # это то же, что сделал бы их таймер. Службы, через которые идёт трафик, чинятся
 # по своим проверкам awg-health.
@@ -298,10 +355,13 @@ exit_path_uses_standby() {
 {% endif %}
 }
 
-# Порядок выполнения: сначала то, от чего зависят остальные.
+# Порядок выполнения: сначала то, от чего зависят остальные. Действия, которым
+# хранилище секретов не нужно (SSH, UFW, параметры ядра), идут раньше его
+# открытия: оно ждёт соседний сервер до нескольких минут, и при закрытом
+# хранилище остановленный SSH и выключенный UFW иначе не возвращались бы.
 readonly -a action_order=(
     disk_cleanup time_sync
-    secrets_unlock kernel_module sysctl ufw_enable ufw_logging_off ssh fail2ban
+    kernel_module sysctl ufw_enable ufw_logging_off ssh fail2ban secrets_unlock
     awg_client awg_legacy awg_mobile transit transit_standby transit_third local_peers ru_zone sing_box routing
     mobile_firewall_apply mobile_firewall_remove client_port_sync unbound unbound_infra ru_dns_sync
     domain_sync dnsmasq
@@ -610,14 +670,25 @@ notify_once() {
 collect_failures() {
     local rows status label _hint unit
     failures=()
+    local health_rc=0
     rows="$(mktemp "$state_dir/health.XXXXXX")"
-    KALIMERA_REPORT_STYLE=plain KALIMERA_REPORT_RESULTS="$rows" "$health" --strict >/dev/null 2>&1 || true
+    KALIMERA_REPORT_STYLE=plain KALIMERA_REPORT_RESULTS="$rows" "$health" --strict >/dev/null 2>&1 || health_rc=$?
     while IFS=$'\t' read -r status label _hint; do
         [[ "$status" == FAIL || "$status" == WARN ]] || continue
         [[ -n "$label" ]] || continue
         failures+=("$label")
     done <"$rows"
     rm -f "$rows"
+    # awg-health --strict завершается кодом 0 (всё пройдено), 1 (критичные
+    # ошибки) или 3 (замечания). Другой код либо ошибки без единой строки о них -
+    # проверка не дошла до итога: программа не запустилась, прервана (нехватка
+    # памяти, переполненный /run) или в ней ошибка. Раньше код отбрасывался, и
+    # такой запуск выглядел как «все проверки пройдены»: цикл писал OK и закрывал
+    # открытые ошибки как исправленные.
+    if (( health_rc != 0 && health_rc != 1 && health_rc != 3 )) ||
+            { (( health_rc != 0 )) && (( ${#failures[@]} == 0 )); }; then
+        failures+=("$health_label")
+    fi
     while read -r unit _; do
         [[ -n "$unit" ]] || continue
         case "$unit" in
@@ -1004,6 +1075,7 @@ declare -A label_reason=()
 declare -a wanted=()
 for label in "${confirmed[@]}"; do
     classify "$label"
+    refine_plan "$label"
     if [[ -n "$plan_action" ]]; then
         label_action[$label]="$plan_action"
         contains "$plan_action" "${wanted[@]}" || wanted+=("$plan_action")
@@ -1030,9 +1102,9 @@ declare -A action_result=()
 executed=0
 blocked=false
 for action in "${ordered[@]}"; do
-    if [[ "$blocked" == true ]]; then
+    if [[ "$blocked" == true ]] && needs_vault "$action"; then
         # Пока хранилище секретов закрыто, зависящие от него службы не запустятся:
-        # их попытки не расходуются.
+        # их попытки не расходуются. Остальные действия выполняются как обычно.
         action_result[$action]=blocked
         continue
     fi
