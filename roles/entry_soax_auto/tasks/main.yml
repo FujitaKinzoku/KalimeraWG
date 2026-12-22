@@ -489,9 +489,11 @@
       {{ (entry_soax_auto_first_status.stdout_lines | default(['Итог: неизвестен'], true))[-1] }}.
       Пока сессия не работает, адреса RU-прокси идут напрямую с ENTRY. Подробно:
       soax-auto status.
+  # Условие в кавычках: без них YAML читает строку с «: » как словарь, а условие-
+  # словарь Ansible считает истинным всегда - предупреждение печаталось и при OK.
   when:
     - entry_soax_auto_active | bool
-    - (entry_soax_auto_first_status.stdout_lines | default([''], true))[-1] is not match('^Итог: (OK|INFO) ')
+    - "(entry_soax_auto_first_status.stdout_lines | default([''], true))[-1] is not match('^Итог: (OK|INFO) ')"
 
 # Ответ программы без паролей. Программа не ответила (замок занят дольше
 # срока, ошибка, ответ не JSON): sing-box остаётся на нынешнем входе как есть
