@@ -48,6 +48,7 @@ from s3_stand import Stand  # noqa: E402
 ROOT = Path(__file__).parents[1]
 PROGRAM = ROOT / "roles" / "front" / "files" / "kalimera-bucket.py"
 FLAG = sub.FLAG
+BUCKET_FLAG = sub.BUCKET_FLAG
 KEY_ID, SECRET = "KEYID0001", "stand/secret+value"
 FOLDER = "assets/1a2b3c4d"
 
@@ -712,6 +713,19 @@ def manager(**overrides: object) -> dict:
     return namespace
 
 
+def short_title(remarks: str) -> str:
+    """Окончание имени профиля: MAIN, RESERVE-BUCKET.
+
+    Флаг проверяется здесь же: у профилей канала через бакет он свой, у
+    остальных общий. Имя с другим флагом возвращается целиком и в сравнении
+    со списком окончаний не сходится.
+    """
+    flag, _space, name = remarks.partition(" ")
+    ending = name.replace("Kalimera-FRONT-", "")
+    expected = BUCKET_FLAG if ending.endswith("BUCKET") else FLAG
+    return ending if flag == expected else remarks
+
+
 class ProfileCase(sub.Case):
     VARS: dict = BUCKET_VARS
 
@@ -725,7 +739,7 @@ class ProfileCase(sub.Case):
                        ACTIVE_CONFIG=self.root / "config.json", BUCKET_CONFIG=self.root / "bucket.json")
 
     def names(self, token: str) -> list:
-        return [profile["remarks"].replace(f"{FLAG} Kalimera-FRONT-", "") for profile in self.profiles(token)]
+        return [short_title(profile["remarks"]) for profile in self.profiles(token)]
 
 
 class VlessUserTests(ProfileCase):
@@ -804,7 +818,9 @@ class VlessUserTests(ProfileCase):
         self.assertEqual(self.ns["PROFILE_KINDS"], ("auto", "main", "reserve", "bucket"))
         self.assertEqual(self.names(token), ["MAIN", "BUCKET"])
         profile = self.profiles(token)[1]
-        self.assertEqual(profile["remarks"], f"{FLAG} Kalimera-FRONT-BUCKET")
+        # Свой флаг отличает профиль канала в приложении; у MAIN флаг общий.
+        self.assertEqual(profile["remarks"], f"{BUCKET_FLAG} Kalimera-FRONT-BUCKET")
+        self.assertEqual(self.profiles(token)[0]["remarks"], f"{FLAG} Kalimera-FRONT-MAIN")
         self.assertEqual([outbound.get("tag") for outbound in profile["outbounds"]], ["proxy", "direct", "block"])
         proxy = profile["outbounds"][0]
         main = self.profiles(token)[0]["outbounds"][0]
@@ -1276,7 +1292,7 @@ class ReserveBundleCase(BucketCascade):
         return self.profiles(self.tokens()[name])
 
     def titles(self, name: str) -> list:
-        return [profile["remarks"].replace(f"{FLAG} Kalimera-FRONT-", "") for profile in self.subscription(name)]
+        return [short_title(profile["remarks"]) for profile in self.subscription(name)]
 
     def stored_buckets(self) -> dict:
         return self.ns["load_reserve_buckets"]()
@@ -1325,7 +1341,10 @@ class ReserveBundleTests(ReserveBundleCase):
         for name in ("phone", "Panel"):
             with self.subTest(device=name):
                 self.assertEqual(self.titles(name), ["AUTO", "MAIN", "RESERVE", "RESERVE-BUCKET"])
-                auto, _main, _reserve, emergency = self.subscription(name)
+                auto, _main, ordinary, emergency = self.subscription(name)
+                # Канал резервного каскада - с флагом канала через бакет, обычный резерв - с общим.
+                self.assertEqual(ordinary["remarks"], f"{FLAG} Kalimera-FRONT-RESERVE")
+                self.assertEqual(emergency["remarks"], f"{BUCKET_FLAG} Kalimera-FRONT-RESERVE-BUCKET")
                 self.assertEqual([item.get("tag") for item in emergency["outbounds"]],
                                  ["kalimera-reserve-bucket", "direct", "block"])
                 proxy = emergency["outbounds"][0]
