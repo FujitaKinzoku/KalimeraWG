@@ -6,8 +6,14 @@
   коды или {code, isps}: операторы этого города. Сообщения о балансе уходят
   через awg-telegram-monitor --notify (balance_notify_command), только если
   Telegram включён и сообщения с этого каскада не выключены.
+  watch_fresh_seconds - сколько секунд проверка сторожа RU-прокси считается
+  свежей: три его периода и самая долгая проверка (первый адрес до
+  entry_ru_proxy_max_probe_time, запасные до 8 секунд), но не меньше 60. Раньше
+  срок был зашит в программе и не следовал периоду сторожа. Та же формула - в
+  настройках обхода отказов (roles/sing_box, kalimera-proxy-refusals.json.j2).
 #}
 {% set soax_telegram = awg_telegram_monitor_enabled | default(false) | bool %}
+{% set soax_watch_interval = entry_ru_proxy_watch_interval | default('10s') | string | replace('s', '') | int %}
 {% set soax_notify = soax_telegram and (entry_soax_auto_balance_notify | bool) %}
 {{ {
   'api_base': entry_soax_auto_api_base,
@@ -28,6 +34,7 @@
   'upgrade_after': entry_soax_auto_upgrade_after | int,
   'settle_seconds': entry_soax_auto_settle_seconds | int,
   'watch_failures': entry_soax_auto_watch_failures | int,
+  'watch_fresh_seconds': [60, 3 * soax_watch_interval + (entry_ru_proxy_max_probe_time | default(15) | int) + 8] | max,
   'rotate_cooldown': entry_soax_auto_rotate_cooldown | int,
   'max_api_calls': entry_soax_auto_max_api_calls | int,
   'analytics_interval': entry_soax_auto_analytics_interval | int,

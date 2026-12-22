@@ -441,8 +441,12 @@ HEALTHY_VETO = 600
 PROBE_COOLDOWN = 600
 # Удачная проверка SOAX через checker.soax.com годится столько секунд.
 CONTROL_FRESH = 600
-# Проверки сторожа RU-прокси: файл не старше этого (сторож проверяет раз в 10 с).
+# Проверки сторожа RU-прокси: файл не старше этого. Срок задаёт роль по периоду
+# сторожа (watch_fresh_seconds); здесь - наименьший срок и срок для настроек без
+# него. Раньше срок был только этим числом: с периодом сторожа от 45 секунд его
+# файл почти всегда был «старым», и служба переставала запоминать отказы.
 WATCH_FRESH_SECONDS = 60
+WATCH_SILENT = "сторож RU-прокси давно не проверял прокси"
 BREAKER_WINDOW = 600
 BREAKER_SECONDS = 3600
 # Повторные проверки записей и проверки списка proxy-domain: не больше в час.
@@ -619,6 +623,10 @@ class Config:
         self.disabled_flag = Path(document["disabled_flag"])
         self.manual_off_flag = Path(document["manual_off_flag"])
         self.watch_dir = Path(document["watch_dir"])
+        self.watch_fresh = max(
+            WATCH_FRESH_SECONDS, int(document.get("watch_fresh_seconds", WATCH_FRESH_SECONDS))
+        )
+        self.watch_timer = str(document.get("watch_timer") or "awg-ru-proxy-watch.timer")
         self.sing_box_binary = Path(document.get("sing_box_binary") or "/usr/bin/sing-box")
         self.never_learn = tuple(sorted({clean_host(item) for item in document.get("never_learn") or []} - {""}))
         self.recheck_seconds = max(3600, int(document.get("recheck_hours", 24)) * 3600)
@@ -1625,7 +1633,7 @@ def proxy_health(cfg: Config, now: float) -> tuple[str, str]:
         mtime = path.stat().st_mtime
     except OSError:
         return "", ""
-    if now - mtime > WATCH_FRESH_SECONDS:
+    if now - mtime > cfg.watch_fresh:
         return "", ""
     if not text.isdigit() or int(text) > 0:
         return "pause", "сторож RU-прокси видит сбои"
@@ -3217,6 +3225,13 @@ def overview(cfg: Config, now: int, state: str | None = None) -> dict:
         level = "WARN"
         phrase = f"нет потока журнала sing-box ({error}): отказы SOAX по правилам не видны"
         action = f"sudo systemctl restart {cfg.service}; если не помогло - kalimera-deploy --resume"
+    elif watch_problem(cfg, now) == WATCH_SILENT:
+        # Сторож RU-прокси остановлен или завис: без его свежей проверки служба
+        # ничего не запоминает. Раньше итог при этом оставался «OK служба
+        # работает», а пауза была видна только в строке «Служба».
+        level = "WARN"
+        phrase = f"{WATCH_SILENT}: новые отказы SOAX не запоминаются"
+        action = f"sudo systemctl restart {cfg.watch_timer}; если не помогло - kalimera-deploy --resume"
     elif breaker:
         level = "WARN"
         phrase = "предохранитель: слишком много новых сайтов за 10 минут, похоже на сбой SOAX, а не на отказ по правилам"
@@ -3636,8 +3651,8 @@ def watch_problem(cfg: Config, now: float) -> str:
         mtime = path.stat().st_mtime
     except OSError:
         return "сторож RU-прокси ещё не проверял прокси"
-    if now - mtime > WATCH_FRESH_SECONDS:
-        return "сторож RU-прокси давно не проверял прокси"
+    if now - mtime > cfg.watch_fresh:
+        return WATCH_SILENT
     if not text.isdigit() or int(text) > 0:
         return "сторож RU-прокси видит сбои прокси"
     return ""

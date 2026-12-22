@@ -5,6 +5,8 @@ readonly PRIMARY_URL={{ entry_ru_zone_primary_url | quote }}
 readonly FALLBACK_URL={{ entry_ru_zone_fallback_url | quote }}
 readonly CACHE={{ entry_ru_zone_cache_path | quote }}
 readonly MIN_NETWORKS={{ entry_ru_zone_min_networks }}
+readonly MAX_ADDRESSES={{ entry_ru_zone_max_addresses | default(60000000) | int }}
+readonly MAX_CHANGE_PERCENT={{ entry_ru_zone_max_change_percent | default(20) | int }}
 readonly RU_SET=ru
 readonly TMP_SET=ru_tmp
 
@@ -20,9 +22,11 @@ fetch() {
         --output "$tmp" "$1"
 }
 
+from_cache=false
 if ! fetch "$PRIMARY_URL" && ! fetch "$FALLBACK_URL"; then
     if [[ -s "$CACHE" ]]; then
         cp -- "$CACHE" "$tmp"
+        from_cache=true
     else
         echo "Нет доступного источника российских сетей или последней корректной кэшированной копии" >&2
         exit 1
@@ -32,22 +36,89 @@ fi
 # Сети, которые принимает ipset: октеты 0-255, префикс 1-32.
 readonly OCTET='(25[0-5]|2[0-4][0-9]|1?[0-9]{1,2})'
 networks="$(mktemp /run/awg-ru-zone-networks.XXXXXX)"
-trap 'rm -f -- "$tmp" "$networks"' EXIT
-sed -E 's/[[:space:]]*#.*$//; /^[[:space:]]*$/d' "$tmp" |
-    { grep -E "^($OCTET\\.){3}$OCTET/([1-9]|[12][0-9]|3[0-2])\$" || true; } >"$networks"
-valid_count="$(wc -l <"$networks")"
+cached="$(mktemp /run/awg-ru-zone-cached.XXXXXX)"
+trap 'rm -f -- "$tmp" "$networks" "$cached"' EXIT
+valid_networks() {
+    sed -E 's/[[:space:]]*#.*$//; /^[[:space:]]*$/d' "$1" |
+        { grep -E "^($OCTET\\.){3}$OCTET/([1-9]|[12][0-9]|3[0-2])\$" || true; }
+}
+# Сколько адресов покрывают сети из файлов. Вложенные и повторные сети считаются
+# один раз: иначе список с пересечениями выглядел бы больше, чем он есть.
+covered_addresses() {
+    awk -F'[./]' '{
+            size = 2 ^ (32 - $5)
+            first = (($1 * 256 + $2) * 256 + $3) * 256 + $4
+            first -= first % size
+            printf "%.0f %.0f\n", first, first + size
+        }' "$@" |
+        LC_ALL=C sort -n -k1,1 -k2,2 |
+        awk '{
+            if ($1 >= last) { total += $2 - $1; last = $2 }
+            else if ($2 > last) { total += $2 - last; last = $2 }
+        } END { printf "%.0f\n", total }'
+}
+# Проверка списка из $tmp. Годные сети остаются в $networks, а причина, по
+# которой список не принят, - в $problem (пусто, когда он принят).
+check_list() {
+    problem=""
+    valid_networks "$tmp" >"$networks"
+    valid_count="$(wc -l <"$networks")"
 
-if (( valid_count < MIN_NETWORKS )); then
-    echo "Проверка списка российских сетей не пройдена: записей - ${valid_count}" >&2
-    exit 1
-fi
-# Сеть шире /8 российской быть не может: такая строка (0.0.0.0/1 среди обычных)
-# объявила бы российской половину интернета, и зарубежный трафик пошёл бы с
-# адреса ENTRY. Список с ней не принимается целиком, действует прежний набор.
-too_wide="$(grep -E '/[1-7]$' "$networks" | head -n 3 | paste -sd ' ' - || true)"
-if [[ -n "$too_wide" ]]; then
-    echo "Проверка списка российских сетей не пройдена: сеть шире /8 ($too_wide). Набор оставлен прежним." >&2
-    exit 1
+    if (( valid_count < MIN_NETWORKS )); then
+        problem="Проверка списка российских сетей не пройдена: записей - ${valid_count}"
+        return
+    fi
+    # Сеть шире /8 российской быть не может: такая строка (0.0.0.0/1 среди обычных)
+    # объявила бы российской половину интернета, и зарубежный трафик пошёл бы с
+    # адреса ENTRY. Список с ней не принимается целиком, действует прежний набор.
+    too_wide="$(grep -E '/[1-7]$' "$networks" | head -n 3 | paste -sd ' ' - || true)"
+    if [[ -n "$too_wide" ]]; then
+        problem="Проверка списка российских сетей не пройдена: сеть шире /8 ($too_wide). Набор оставлен прежним."
+        return
+    fi
+    # Сотня сетей /8 проходила проверку выше и объявляла российским почти весь
+    # интернет. Российских адресов IPv4 около 45 миллионов: список заметно больше
+    # не принимается и при первой загрузке, когда сравнить его не с чем.
+    new_addresses="$(covered_addresses "$networks")"
+    if (( new_addresses > MAX_ADDRESSES )); then
+        problem="Проверка списка российских сетей не пройдена: адресов в списке - ${new_addresses}, предел - ${MAX_ADDRESSES} (entry_ru_zone_max_addresses). Набор оставлен прежним."
+        return
+    fi
+    # За сутки российские сети меняются на доли процента. Список, в котором сторону
+    # сменила заметная часть адресов, - ошибка или подмена у источника: с ним часть
+    # зарубежного трафика вышла бы с адреса ENTRY либо российский ушёл бы за рубеж.
+    # Сверка идёт с последним принятым списком (кэшем) и только если кэш сам прошёл
+    # бы проверки выше: кэш прежних версий мог содержать что угодно.
+    if [[ -s "$CACHE" && "${AWG_RU_ZONE_ACCEPT:-}" != 1 ]]; then
+        valid_networks "$CACHE" >"$cached"
+        cached_addresses="$(covered_addresses "$cached")"
+        if (( $(wc -l <"$cached") >= MIN_NETWORKS && cached_addresses <= MAX_ADDRESSES )) &&
+            ! grep -Eq '/[1-7]$' "$cached"; then
+            either_addresses="$(covered_addresses "$networks" "$cached")"
+            added=$(( either_addresses - cached_addresses ))
+            removed=$(( either_addresses - new_addresses ))
+            if (( (added + removed) * 100 > cached_addresses * MAX_CHANGE_PERCENT )); then
+                # Команда - с sudo и переменной после него: sudo администратора
+                # очищает окружение, и переменная перед sudo до программы не доходит.
+                problem="Проверка списка российских сетей не пройдена: список изменился больше чем на ${MAX_CHANGE_PERCENT} % (адресов стали российскими - ${added}, перестали - ${removed}, было - ${cached_addresses}). Набор оставлен прежним. Если новый список верен, примите его: sudo AWG_RU_ZONE_ACCEPT=1 $0"
+            fi
+        fi
+    fi
+}
+check_list
+# Непринятый список раньше завершал команду на месте, до rule-set REALITY в
+# конце: пустой после включения REALITY, он оставался пустым, хотя принятый
+# список лежал в кэше. Теперь вместо непринятого списка, как и при недоступных
+# источниках, берётся кэш, если он сам проходит проверки; об отказе сообщает код
+# возврата 1 в конце.
+refused=false
+if [[ -n "$problem" ]]; then
+    echo "$problem" >&2
+    [[ "$from_cache" == false && -s "$CACHE" ]] || exit 1
+    cp -- "$CACHE" "$tmp"
+    check_list
+    [[ -z "$problem" ]] || exit 1
+    refused=true
 fi
 
 ipset create "$RU_SET" hash:net family inet maxelem 65536 -exist
@@ -61,7 +132,8 @@ ipset create "$TMP_SET" hash:net family inet maxelem 65536 -exist
 
 ipset swap "$TMP_SET" "$RU_SET"
 ipset flush "$TMP_SET"
-install -o root -g root -m 0644 "$tmp" "$CACHE"
+# После отказа в наборе сам кэш: переписывать его незачем.
+[[ "$refused" == true ]] || install -o root -g root -m 0644 "$tmp" "$CACHE"
 
 {% if reality_fallback_enabled | default(false) | bool %}
 # Тот же провалидированный список подсетей, что и выше в ipset ru -
@@ -81,3 +153,6 @@ if [[ ! -f "$REALITY_RU_ZONE_RULE_SET" ]] || ! cmp --silent "$reality_zone_tmp" 
 fi
 rm -f -- "$reality_zone_tmp"
 {% endif %}
+# Набор и rule-set собраны из последнего принятого списка, а новый не принят:
+# служба завершается с ошибкой, и о списке узнаёт владелец.
+[[ "$refused" == false ]] || exit 1

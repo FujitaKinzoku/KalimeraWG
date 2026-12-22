@@ -422,8 +422,11 @@ SESSION_FIELDS = (
     "region", "city", "isp", "bound_since",
 )
 RULESET_FIELDS = ("network_type", "country", "region", "city", "isp") + tuple(POLICY)
-# Сколько секунд проверка сторожа RU-прокси считается свежей: он работает раз в
-# 10 секунд, файл старше значит, что сторож остановлен.
+# Сколько секунд проверка сторожа RU-прокси считается свежей: файл старше значит,
+# что сторож остановлен. Срок задаёт роль по периоду сторожа
+# (watch_fresh_seconds); здесь - наименьший срок и срок для настроек без него.
+# Раньше срок был только этим числом: с периодом сторожа от 45 секунд его файл
+# почти всегда был «старым», и программа переставала чинить сессию.
 WATCH_FRESH_SECONDS = 60
 # Сколько секунд после возврата к первому уровню отказ прохода значит, что
 # возврат не удался: тогда программа сразу уходит обратно, без новой попытки.
@@ -575,6 +578,9 @@ class Config:
         self.upgrade_after = int(document.get("upgrade_after", 21600))
         self.settle = int(document.get("settle_seconds", 25))
         self.watch_failures = int(document.get("watch_failures", 2))
+        self.watch_fresh = max(
+            WATCH_FRESH_SECONDS, int(document.get("watch_fresh_seconds", WATCH_FRESH_SECONDS))
+        )
         self.rotate_cooldown = int(document.get("rotate_cooldown", 300))
         self.max_calls = int(document.get("max_api_calls", 10))
         self.analytics_interval = int(document.get("analytics_interval", 3600))
@@ -1392,7 +1398,7 @@ def read_watch(cfg: Config, now: int) -> dict:
     except OSError:
         return {"state": "unknown", "failures": 0, "mtime": None, "why": "сторож ещё не проверял прокси"}
     failures = int(text) if text.isdigit() else 0
-    if now - mtime > WATCH_FRESH_SECONDS:
+    if now - mtime > cfg.watch_fresh:
         return {"state": "unknown", "failures": failures, "mtime": mtime, "why": "сторож давно не проверял прокси"}
     state = "failing" if failures >= cfg.watch_failures else "ok"
     return {"state": state, "failures": failures, "mtime": mtime, "why": ""}

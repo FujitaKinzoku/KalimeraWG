@@ -9,6 +9,16 @@ entry_routing_service_name: awg-entry-routing.service
 entry_ru_zone_service_name: awg-ru-zone-update.service
 entry_ru_zone_timer_name: awg-ru-zone-update.timer
 entry_ru_zone_min_networks: 1000
+# Список российских сетей решает, какой трафик выходит с адреса ENTRY, поэтому
+# новый список не принимается (действует прежний набор), если он покрывает
+# больше адресов, чем может быть российских (их около 45 миллионов), или если по
+# сравнению с последним принятым списком сторону сменило больше указанной доли
+# адресов. Верный список с большим изменением принимается вручную:
+# sudo AWG_RU_ZONE_ACCEPT=1 awg-ru-zone-update
+# Предел объёма - на треть больше настоящего: с ним не проходит и одна чужая
+# сеть /8 сверх настоящего списка. Предел в 80 миллионов пропускал две.
+entry_ru_zone_max_addresses: 60000000
+entry_ru_zone_max_change_percent: 20
 entry_ru_proxy_disabled_flag: /run/awg-ru-proxy.disabled
 entry_ru_proxy_manual_disabled_flag: /var/lib/awg-routing/ru-proxy.manual-off
 entry_ru_direct_tcp_ports_file: /etc/awg/ru-direct-ports

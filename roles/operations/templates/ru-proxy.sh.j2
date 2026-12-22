@@ -91,11 +91,31 @@ case "${1:-status}" in
     was_off=false
     [[ ! -e "$manual_flag" ]] || was_off=true
     systemctl disable --now {{ entry_ru_proxy_watch_timer_name | quote }} >/dev/null
+    # Останавливается и идущая проверка сторожа, как в ветке on. Раньше она
+    # продолжалась: видела остановленный sing-box и применяла маршрутизацию и
+    # DNS-политику одновременно с этой командой.
+    systemctl stop {{ entry_ru_proxy_watch_service_name | quote }} >/dev/null 2>&1 || true
+    # Служба, остановленная посреди проверки, остаётся неисправной (Result=signal).
+    # В ветке on отметку снимает следующий запуск по таймеру, а здесь таймер
+    # выключен: отчёты показывали неисправный модуль, и самовосстановление
+    # запускало сторожа снова - при выключенном вручную прокси.
+    systemctl reset-failed {{ entry_ru_proxy_watch_service_name | quote }} >/dev/null 2>&1 || true
     install -d -m 0755 "$(dirname "$manual_flag")"
     install -m 0644 /dev/null "$manual_flag"
-    systemctl disable --now sing-box.service
-    "$routing" apply
-    {{ awg_dns_policy_path | quote }}
+    # Шаги ниже выполняются при любом исходе предыдущих. Раньше сбой остановки
+    # sing-box или маршрутизации обрывал команду на месте: российские имена
+    # оставались направлены в резолвер sing-box и не открывались, а сторож,
+    # который мог бы это исправить, уже был выключен.
+    not_done=""
+    systemctl disable --now sing-box.service || not_done="sing-box не остановлен"
+    not_applied=""
+    "$routing" apply || not_applied="маршрутизация"
+    {{ awg_dns_policy_path | quote }} || not_applied="${not_applied:+$not_applied и }DNS-политика"
+    [[ -z "$not_applied" ]] || not_done="${not_done:+$not_done; }не применено - $not_applied"
+    if [[ -n "$not_done" ]]; then
+        echo "RU-прокси выключен не до конца: $not_done. Повторите команду: ru-proxy off" >&2
+        exit 1
+    fi
     if [[ "$was_off" == true ]]; then
         echo 'RU-прокси уже был выключен вручную; состояние применено повторно.'
 {% if (entry_ru_proxy_scope | default('all')) == 'selected' %}

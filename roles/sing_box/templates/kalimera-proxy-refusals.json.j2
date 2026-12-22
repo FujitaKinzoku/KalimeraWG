@@ -10,7 +10,14 @@
   настроек sing-box. Вопросы о правилах SOAX тогда не идут через узел
   клиентов. Для прежнего входа RU-прокси имя без сессии служба выводит сама.
   entry_proxy_refusals_probe_login: session - всегда вход клиентов.
+
+  watch_fresh_seconds - сколько секунд проверка сторожа RU-прокси считается
+  свежей: три его периода и самая долгая проверка (первый адрес до
+  entry_ru_proxy_max_probe_time, запасные до 8 секунд), но не меньше 60. Раньше
+  срок был зашит в программе и не следовал периоду сторожа. Та же формула - в
+  настройках soax-auto (roles/entry_soax_auto, config.json.j2).
 #}
+{% set refusals_watch_interval = entry_ru_proxy_watch_interval | default('10s') | string | replace('s', '') | int %}
 {% set refusals_probe_network = {'mobile': 'mob', 'wifi': 'res', 'any': 'any'} %}
 {% set refusals_probe_login = entry_proxy_refusals_probe_login | default('auto') %}
 {% set refusals_probe_hosts = ([entry_ru_proxy_probe_url | default('https://api.ipify.org')] + (entry_ru_proxy_probe_fallback_urls | default([])))
@@ -28,6 +35,8 @@
   'disabled_flag': entry_ru_proxy_disabled_flag | default('/run/awg-ru-proxy.disabled'),
   'manual_off_flag': entry_ru_proxy_manual_disabled_flag,
   'watch_dir': entry_ru_proxy_watch_state_dir | default('/run/awg-ru-proxy-watch'),
+  'watch_fresh_seconds': [60, 3 * refusals_watch_interval + (entry_ru_proxy_max_probe_time | default(15) | int) + 8] | max,
+  'watch_timer': entry_ru_proxy_watch_timer_name | default('awg-ru-proxy-watch.timer'),
   'sing_box_binary': '/usr/bin/sing-box',
   'never_learn': (refusals_probe_hosts + ['checker.soax.com', entry_soax_auto_proxy_server | default('proxy.soax.com')]) | unique | list,
   'recheck_hours': entry_proxy_refusals_recheck_hours | int,
