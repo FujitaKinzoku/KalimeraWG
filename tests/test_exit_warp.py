@@ -4625,7 +4625,9 @@ class RoleTests(unittest.TestCase):
         self.assertIn("ManageForeignRoutingPolicyRules=no", self.TASKS)
 
     def test_role_stands_between_the_tunnel_and_operations_in_both_playbooks(self) -> None:
-        for playbook, before in (("site.yml", "exit_dns"), ("exit.yml", "awg3_transit")):
+        # В exit.yml роли exit_dns раньше не было, и перед exit_warp стоял туннель:
+        # резолвер EXIT этим сценарием не обновлялся. Теперь порядок тот же, что в site.yml.
+        for playbook, before in (("site.yml", "exit_dns"), ("exit.yml", "exit_dns")):
             plays = yaml.safe_load((ROOT / "playbooks" / playbook).read_text(encoding="utf-8"))
             play = next(item for item in plays if item.get("hosts") == "exit" and "roles" in item)
             roles = [item["role"] if isinstance(item, dict) else item for item in play["roles"]]

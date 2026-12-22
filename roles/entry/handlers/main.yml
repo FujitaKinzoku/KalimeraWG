@@ -43,3 +43,15 @@
       not (entry_awg_restart_changed_only | default(true) | bool)
       or entry_legacy_client_interface in (entry_awg_changed_interfaces | default([]))
   listen: Перезапустить интерфейсы AWG ENTRY сервера
+
+# Отметка «файл установлен, интерфейс ещё не перезапущен» ставится перед
+# установкой файла (tasks/manage_config.yml) и снимается только здесь, после
+# перезапуска. Раньше запуск, остановленный между установкой и обработчиком,
+# оставлял интерфейс на прежних параметрах до перезагрузки сервера: следующий
+# запуск разницы в файлах уже не видел. Теперь он видит отметку.
+- name: "Снятие отметок интерфейсов ENTRY, ждавших перезапуска"
+  ansible.builtin.file:
+    path: "{{ awg_restart_pending_marker | default('/run/awg-restart-pending') }}.{{ item }}"
+    state: absent
+  loop: "{{ entry_awg_changed_interfaces | default([]) }}"
+  listen: Перезапустить интерфейсы AWG ENTRY сервера

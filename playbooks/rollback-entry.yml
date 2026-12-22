@@ -149,49 +149,161 @@
         group: root
         mode: "0600"
       when: entry_rollback_current.stat.exists
+      register: entry_rollback_saved
       no_log: "{{ entry_rollback.secret }}"
 
-    - name: Восстановление проверенного компонента ENTRY
-      ansible.builtin.copy:
-        src: "{{ rollback_file }}"
-        dest: "{{ entry_rollback.destination }}"
-        remote_src: true
-        owner: root
-        group: root
-        mode: "{{ entry_rollback.secret | ternary('0600', '0644') }}"
-      no_log: "{{ entry_rollback.secret }}"
+    # Раньше неудача после замены файла оставляла откат наполовину: сценарий падал
+    # на перезапуске или на строгой проверке, откатанная конфигурация действовала
+    # до перезагрузки, в зашифрованном пакете оставалась прежняя, а любой чужой
+    # seal (vpn-user, deploy) молча закреплял откат, названный неуспешным. Теперь
+    # исход один из двух: откат проверен и сохранён, либо прежняя конфигурация
+    # возвращена из копии pre-rollback и служба перезапущена с ней.
+    - name: Применение проверенного компонента ENTRY
+      block:
+        - name: Восстановление проверенного компонента ENTRY
+          ansible.builtin.copy:
+            src: "{{ rollback_file }}"
+            dest: "{{ entry_rollback.destination }}"
+            remote_src: true
+            owner: root
+            group: root
+            mode: "{{ entry_rollback.secret | ternary('0600', '0644') }}"
+          no_log: "{{ entry_rollback.secret }}"
 
-    # Имена se-domain внутри российских зон повторяют серверы DoT по умолчанию из
-    # восстановленного файла, поэтому зоны пересобираются до перезапуска Unbound. На
-    # сервере, где программы ещё нет, задача пропускается.
-    - name: Пересборка зон российских имён под восстановленные серверы DoT
-      ansible.builtin.command:
-        argv: [/usr/local/sbin/awg-ru-dns-sync, --no-restart]
-      args:
-        removes: /usr/local/sbin/awg-ru-dns-sync
-      register: entry_rollback_ru_dot_sync
-      changed_when: entry_rollback_ru_dot_sync.stdout | default('') | trim | length > 0
-      when: rollback_component == 'unbound'
+        # Имена se-domain внутри российских зон повторяют серверы DoT по умолчанию из
+        # восстановленного файла, поэтому зоны пересобираются до перезапуска Unbound. На
+        # сервере, где программы ещё нет, задача пропускается.
+        - name: Пересборка зон российских имён под восстановленные серверы DoT
+          ansible.builtin.command:
+            argv: [/usr/local/sbin/awg-ru-dns-sync, --no-restart]
+          args:
+            removes: /usr/local/sbin/awg-ru-dns-sync
+          register: entry_rollback_ru_dot_sync
+          changed_when: entry_rollback_ru_dot_sync.stdout | default('') | trim | length > 0
+          when: rollback_component == 'unbound'
 
-    - name: Перезапуск восстановленного компонента ENTRY
-      ansible.builtin.systemd_service:
-        name: "{{ entry_rollback.service }}"
-        state: restarted
+        - name: Перезапуск восстановленного компонента ENTRY
+          ansible.builtin.systemd_service:
+            name: "{{ entry_rollback.service }}"
+            state: restarted
 
-    - name: Повторное применение маршрутизации ENTRY после rollback сетевого компонента
-      ansible.builtin.systemd_service:
-        name: awg-entry-routing.service
-        state: restarted
-      when: rollback_component in ['awg0', 'awg1', 'awg3', 'sing_box']
+        - name: Повторное применение маршрутизации ENTRY после rollback сетевого компонента
+          ansible.builtin.systemd_service:
+            name: awg-entry-routing.service
+            state: restarted
+          when: rollback_component in ['awg0', 'awg1', 'awg3', 'sing_box']
+      rescue:
+        - name: Отметка неуспешного применения rollback ENTRY
+          ansible.builtin.set_fact:
+            entry_rollback_failed_step: "{{ ansible_failed_task.name }}"
 
     # Код 3 - только замечания: без этого замечание оставляло бы откат без seal,
-    # и после перезагрузки вернулась бы прежняя конфигурация.
+    # и после перезагрузки вернулась бы прежняя конфигурация. Критичная ошибка
+    # сценарий здесь не останавливает: её разбирает возврат ниже.
+    # Проверка повторяется, как после deploy (roles/health): сразу после
+    # перезапуска у туннеля ещё нет рукопожатия, а служба может ещё не отвечать.
+    # Одна проверка сразу после перезапуска находила критичную ошибку и возвращала
+    # исправный откат. Число в until совпадает с retries: замечание принимается на
+    # последней попытке.
     - name: Проверка состояния ENTRY после rollback
       ansible.builtin.command:
         argv: [/usr/local/sbin/awg-health, --strict]
       register: entry_rollback_health
       changed_when: false
       failed_when: entry_rollback_health.rc not in [0, 3]
+      retries: 12
+      delay: 5
+      until: entry_rollback_health.rc == 0 or (entry_rollback_health.rc == 3 and entry_rollback_health.attempts > 12)
+      ignore_errors: true
+      when: entry_rollback_failed_step is not defined
+
+    # Ключи, порт и обфускация туннеля парные с EXIT: после отката одной стороны
+    # рукопожатия нет, пока не откатана вторая, и проверка не проходит. Возврат
+    # без выбора делал такой откат невозможным: EXIT возвращался, затем по той же
+    # причине возвращался ENTRY. С -e rollback_keep_on_failed_check=true откат
+    # после неуспешной проверки остаётся на месте, но в пакет не сохраняется, и
+    # сценарий завершается ошибкой: после отката EXIT его повторяют без ключа.
+    # Службу, которая не запустилась, ключ не оставляет.
+    - name: Возврат прежнего компонента ENTRY после неуспешного rollback
+      when: >-
+        entry_rollback_failed_step is defined
+        or (entry_rollback_health is failed
+            and not (rollback_keep_on_failed_check | default(false) | bool))
+      block:
+        - name: Возврат прежнего компонента ENTRY из копии pre-rollback
+          ansible.builtin.copy:
+            src: "{{ entry_rollback_saved.dest }}"
+            dest: "{{ entry_rollback.destination }}"
+            remote_src: true
+            owner: root
+            group: root
+            mode: "{{ entry_rollback.secret | ternary('0600', '0644') }}"
+          when: entry_rollback_current.stat.exists
+          no_log: "{{ entry_rollback.secret }}"
+
+        - name: Удаление компонента ENTRY, которого до rollback не было
+          ansible.builtin.file:
+            path: "{{ entry_rollback.destination }}"
+            state: absent
+          when: not entry_rollback_current.stat.exists
+
+        - name: Пересборка зон российских имён под прежние серверы DoT
+          ansible.builtin.command:
+            argv: [/usr/local/sbin/awg-ru-dns-sync, --no-restart]
+          args:
+            removes: /usr/local/sbin/awg-ru-dns-sync
+          changed_when: false
+          failed_when: false
+          when: rollback_component == 'unbound'
+
+        # Ошибка перезапуска здесь сценарий не обрывает: файл уже возвращён, а
+        # итог вместе с этой ошибкой сообщает последняя задача.
+        - name: Перезапуск компонента ENTRY с прежней конфигурацией
+          ansible.builtin.systemd_service:
+            name: "{{ entry_rollback.service }}"
+            state: restarted
+          register: entry_rollback_return_restart
+          ignore_errors: true
+
+        - name: Повторное применение маршрутизации ENTRY после возврата сетевого компонента
+          ansible.builtin.systemd_service:
+            name: awg-entry-routing.service
+            state: restarted
+          ignore_errors: true
+          when: rollback_component in ['awg0', 'awg1', 'awg3', 'sing_box']
+
+        - name: "Остановка: rollback ENTRY не выполнен"
+          ansible.builtin.fail:
+            msg: >-
+              Rollback компонента {{ rollback_component }} не выполнен:
+              {{ ('не прошла задача «' ~ entry_rollback_failed_step ~ '»') if entry_rollback_failed_step is defined else 'строгая проверка awg-health нашла критичную ошибку, её вывод выше' }}.
+              {{ 'Прежняя конфигурация возвращена' if entry_rollback_current.stat.exists else 'Файл, которого до rollback не было, удалён' }},
+              служба {{ entry_rollback.service }}
+              {{ 'после этого не запустилась (ошибка выше)' if entry_rollback_return_restart is failed else 'после этого перезапущена' }}.
+              В зашифрованном пакете ничего не изменено. Состояние сервера: awg-health.
+              Устраните причину и повторите rollback.
+              {%- if entry_rollback_failed_step is not defined and rollback_component in ['awg1', 'awg3'] %}
+              Если не хватает только свежего handshake, а параметры этой копии парные с
+              EXIT (ключи, порт, обфускация), его не будет, пока на парную копию не откатан
+              EXIT: повторите rollback с -e rollback_keep_on_failed_check=true, выполните
+              playbooks/rollback-exit.yml и ещё раз этот rollback без ключа.
+              {%- endif %}
+
+    - name: "Остановка: rollback ENTRY оставлен без проверки"
+      ansible.builtin.fail:
+        msg: >-
+          Rollback компонента {{ rollback_component }} применён, но не проверен: строгая
+          проверка awg-health нашла критичную ошибку, её вывод выше. Конфигурация оставлена
+          по ключу rollback_keep_on_failed_check. В зашифрованный пакет и в манифест
+          управляемых файлов она не записана: при включённом хранилище runtime-секретов
+          конфигурация AWG и sing-box после перезагрузки вернётся прежней. Устраните
+          причину (для туннеля - откатите EXIT на парную копию, playbooks/rollback-exit.yml),
+          затем повторите этот rollback без ключа: он проверит сервер и сохранит
+          конфигурацию.
+      when:
+        - entry_rollback_failed_step is not defined
+        - entry_rollback_health is failed
+        - rollback_keep_on_failed_check | default(false) | bool
 
     # Конфигурации AWG и sing-box лежат в tmpfs runtime-секретов, который при
     # загрузке собирается из зашифрованного пакета. Без seal после перезагрузки
@@ -202,3 +314,24 @@
       changed_when: false
       no_log: true
       when: runtime_secrets_enabled | default(false) | bool
+
+  # Из файлов, которые откатывает этот сценарий, в манифест управляемых файлов
+  # входят только три. Без его обновления server-audit после их rollback
+  # показывал ошибку целостности до следующего deploy. После rollback остальных
+  # компонентов манифест не трогается: seal заново считает все управляемые
+  # файлы и молча принял бы чужие изменения sshd, Fail2Ban или awg-health, о
+  # которых server-audit должен сообщить. На сервере, где программы ещё нет,
+  # задача пропускается.
+  post_tasks:
+    - name: Фиксация целостности после rollback ENTRY
+      ansible.builtin.command:
+        argv: [/usr/local/sbin/awg-managed-integrity, seal]
+      args:
+        removes: /usr/local/sbin/awg-managed-integrity
+      changed_when: false
+      when: entry_rollback.destination in entry_rollback_files_in_manifest
+      vars:
+        entry_rollback_files_in_manifest:
+          - /etc/dnsmasq.d/50-awg-base.conf
+          - /etc/dnsmasq.d/64-awg-client-doh.conf
+          - /etc/unbound/unbound.conf.d/90-awg-dot.conf

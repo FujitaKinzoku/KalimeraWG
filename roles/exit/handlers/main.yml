@@ -4,3 +4,13 @@
     name: "awg-quick@{{ exit_awg_interface }}.service"
     state: restarted
   listen: Перезапустить AWG EXIT сервера
+
+# Отметка «файл установлен, интерфейс ещё не перезапущен» ставится перед
+# установкой файла (tasks/main.yml) и снимается только здесь, после перезапуска.
+# Раньше запуск, остановленный между установкой и обработчиком, оставлял
+# интерфейс на прежних параметрах до перезагрузки сервера.
+- name: "Снятие отметки интерфейса EXIT, ждавшего перезапуска"
+  ansible.builtin.file:
+    path: "{{ awg_restart_pending_marker | default('/run/awg-restart-pending') }}.{{ exit_awg_interface }}"
+    state: absent
+  listen: Перезапустить AWG EXIT сервера

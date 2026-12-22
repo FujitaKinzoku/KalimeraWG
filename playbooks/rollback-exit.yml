@@ -16,6 +16,21 @@
         validator: awg3
         service: awg3-transit.service
   pre_tasks:
+    # У каждого EXIT свои резервные копии. Без --limit сценарий шёл по всей группе:
+    # файла с таким путём на остальных серверах нет, и одна их ошибка останавливала
+    # откат везде, а если файл с тем же именем был на нескольких серверах, туннели
+    # перезапускались бы на всех сразу.
+    - name: Проверка, что rollback EXIT идёт на одном сервере
+      ansible.builtin.assert:
+        quiet: true
+        that:
+          - ansible_play_hosts_all | length == 1
+        fail_msg: >-
+          Откат EXIT выполняется на одном сервере за запуск: у каждого сервера свои
+          резервные копии. Добавьте к команде --limit ИМЯ_СЕРВЕРА
+          (серверы группы exit - {{ groups['exit'] | default([]) | join(', ') }}).
+          Ничего не изменено.
+
     - name: Проверка наличия установленного health-check
       ansible.builtin.stat:
         path: /usr/local/sbin/awg-health
@@ -90,32 +105,128 @@
         group: root
         mode: "0600"
       when: rollback_current_exit.stat.exists
+      register: exit_rollback_saved
       no_log: true
 
-    - name: Восстановление AWG-конфигурации EXIT
-      ansible.builtin.copy:
-        src: "{{ rollback_file }}"
-        dest: "{{ exit_rollback.destination }}"
-        remote_src: true
-        owner: root
-        group: root
-        mode: "0600"
-      no_log: true
+    # Раньше неудача после замены файла оставляла откат наполовину: сценарий падал
+    # на перезапуске или на строгой проверке, откатанная конфигурация действовала
+    # до перезагрузки, в зашифрованном пакете оставалась прежняя, а любой чужой
+    # seal молча закреплял откат, названный неуспешным. Теперь исход один из двух:
+    # откат проверен и сохранён, либо прежняя конфигурация возвращена из копии
+    # pre-rollback и служба перезапущена с ней.
+    - name: Применение проверенной AWG-конфигурации EXIT
+      block:
+        - name: Восстановление AWG-конфигурации EXIT
+          ansible.builtin.copy:
+            src: "{{ rollback_file }}"
+            dest: "{{ exit_rollback.destination }}"
+            remote_src: true
+            owner: root
+            group: root
+            mode: "0600"
+          no_log: true
 
-    - name: Перезапуск восстановленного компонента EXIT
-      ansible.builtin.systemd_service:
-        name: "{{ exit_rollback.service }}"
-        state: restarted
+        - name: Перезапуск восстановленного компонента EXIT
+          ansible.builtin.systemd_service:
+            name: "{{ exit_rollback.service }}"
+            state: restarted
+      rescue:
+        - name: Отметка неуспешного применения rollback EXIT
+          ansible.builtin.set_fact:
+            exit_rollback_failed_step: "{{ ansible_failed_task.name }}"
 
     # Код 3 - только замечания: без этого замечание оставляло бы откат без seal,
-    # и после перезагрузки вернулась бы прежняя конфигурация.
+    # и после перезагрузки вернулась бы прежняя конфигурация. Критичная ошибка
+    # сценарий здесь не останавливает: её разбирает возврат ниже.
+    # Проверка повторяется, как после deploy (roles/health): сразу после
+    # перезапуска туннеля рукопожатия ещё нет. EXIT его не начинает, а ENTRY
+    # начинает новое через 15-50 секунд: когда на его пакет (keepalive раз в 25
+    # секунд) нет ответа. Одна проверка сразу после перезапуска находила «нет
+    # свежего handshake» и возвращала исправный откат. Число в until совпадает с
+    # retries: замечание принимается на последней попытке.
     - name: Проверка состояния EXIT после rollback, если health-check установлен
       ansible.builtin.command:
         argv: [/usr/local/sbin/awg-health, --strict]
       register: exit_rollback_health
       changed_when: false
       failed_when: exit_rollback_health.rc not in [0, 3]
-      when: awg_health_script.stat.exists
+      retries: 12
+      delay: 5
+      until: exit_rollback_health.rc == 0 or (exit_rollback_health.rc == 3 and exit_rollback_health.attempts > 12)
+      ignore_errors: true
+      when:
+        - awg_health_script.stat.exists
+        - exit_rollback_failed_step is not defined
+
+    # Ключи, порт и обфускация туннеля парные с ENTRY: после отката одной стороны
+    # рукопожатия нет, пока не откатана вторая, и проверка не проходит. Возврат
+    # без выбора делал такой откат невозможным: EXIT возвращался, затем по той же
+    # причине возвращался ENTRY. С -e rollback_keep_on_failed_check=true откат
+    # после неуспешной проверки остаётся на месте, но в пакет не сохраняется, и
+    # сценарий завершается ошибкой: после отката ENTRY его повторяют без ключа.
+    # Службу, которая не запустилась, ключ не оставляет.
+    - name: Возврат прежней AWG-конфигурации EXIT после неуспешного rollback
+      when: >-
+        exit_rollback_failed_step is defined
+        or (exit_rollback_health is failed
+            and not (rollback_keep_on_failed_check | default(false) | bool))
+      block:
+        - name: Возврат прежней AWG-конфигурации EXIT из копии pre-rollback
+          ansible.builtin.copy:
+            src: "{{ exit_rollback_saved.dest }}"
+            dest: "{{ exit_rollback.destination }}"
+            remote_src: true
+            owner: root
+            group: root
+            mode: "0600"
+          when: rollback_current_exit.stat.exists
+          no_log: true
+
+        - name: Удаление AWG-конфигурации EXIT, которой до rollback не было
+          ansible.builtin.file:
+            path: "{{ exit_rollback.destination }}"
+            state: absent
+          when: not rollback_current_exit.stat.exists
+
+        # Ошибка перезапуска здесь сценарий не обрывает: файл уже возвращён, а
+        # итог вместе с этой ошибкой сообщает последняя задача.
+        - name: Перезапуск компонента EXIT с прежней конфигурацией
+          ansible.builtin.systemd_service:
+            name: "{{ exit_rollback.service }}"
+            state: restarted
+          register: exit_rollback_return_restart
+          ignore_errors: true
+
+        - name: "Остановка: rollback EXIT не выполнен"
+          ansible.builtin.fail:
+            msg: >-
+              Rollback компонента {{ rollback_component }} не выполнен:
+              {{ ('не прошла задача «' ~ exit_rollback_failed_step ~ '»') if exit_rollback_failed_step is defined else 'строгая проверка awg-health нашла критичную ошибку, её вывод выше' }}.
+              {{ 'Прежняя конфигурация возвращена' if rollback_current_exit.stat.exists else 'Файл, которого до rollback не было, удалён' }},
+              служба {{ exit_rollback.service }}
+              {{ 'после этого не запустилась (ошибка выше)' if exit_rollback_return_restart is failed else 'после этого перезапущена' }}.
+              В зашифрованном пакете ничего не изменено. Состояние сервера: awg-health.
+              Устраните причину и повторите rollback.
+              {%- if exit_rollback_failed_step is not defined %}
+              Если не хватает только свежего handshake, а параметры этой копии парные с
+              ENTRY (ключи, порт, обфускация), его не будет, пока на парную копию не откатан
+              ENTRY: повторите rollback с -e rollback_keep_on_failed_check=true, выполните
+              playbooks/rollback-entry.yml и ещё раз этот rollback без ключа.
+              {%- endif %}
+
+    - name: "Остановка: rollback EXIT оставлен без проверки"
+      ansible.builtin.fail:
+        msg: >-
+          Rollback компонента {{ rollback_component }} применён, но не проверен: строгая
+          проверка awg-health нашла критичную ошибку, её вывод выше. Конфигурация оставлена
+          по ключу rollback_keep_on_failed_check. В зашифрованный пакет она не сохранена:
+          при включённом хранилище runtime-секретов после перезагрузки вернётся прежняя.
+          Откатите ENTRY на парную копию (playbooks/rollback-entry.yml), затем повторите
+          этот rollback без ключа: он проверит туннель и сохранит конфигурацию.
+      when:
+        - exit_rollback_failed_step is not defined
+        - exit_rollback_health is failed
+        - rollback_keep_on_failed_check | default(false) | bool
 
     # Конфигурация AWG лежит в tmpfs runtime-секретов, который при загрузке
     # собирается из зашифрованного пакета. Без seal после перезагрузки вернулась бы

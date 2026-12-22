@@ -4,6 +4,22 @@
   gather_facts: false
   any_errors_fatal: true
   pre_tasks:
+    # Как в site.yml: пока отметка есть, самовосстановление ничего не меняет. Без
+    # неё оно работало во время этого сценария и принимало намеренные перезапуски
+    # служб ролями за отказ. Отметку снимает последняя задача. После ошибки
+    # сценарий до неё не доходит, и отметка действует ещё до трёх часов:
+    # самовосстановление и перезагрузка по расписанию ждут. После запуска,
+    # который остановился с ошибкой, выполните playbooks/cleanup.yml.
+    - name: Отметка идущего deploy для службы самовосстановления
+      ansible.builtin.file:
+        path: "{{ kalimera_deploy_marker_path | default('/run/kalimera-deploy.active') }}"
+        state: touch
+        owner: root
+        group: root
+        mode: "0644"
+      changed_when: false
+      when: awg_adoption_mode == 'apply'
+
     - name: Адрес ENTRY для отчёта cascade-check
       ansible.builtin.include_role:
         name: cascade_check
@@ -41,6 +57,10 @@
       when: awg_adoption_mode == 'apply'
     - role: awg3_transit
       when: awg_adoption_mode == 'apply'
+    # Роли не было, хотя site.yml её выполняет: резолвер EXIT этим сценарием не
+    # обновлялся.
+    - role: exit_dns
+      when: awg_adoption_mode == 'apply'
     - role: exit_warp
       when: awg_adoption_mode == 'apply'
     - role: transit_tls
@@ -58,12 +78,36 @@
     # Последней, как в site.yml: значения конфигурации для kalimera-settings.
     - role: settings
       when: awg_adoption_mode == 'apply'
-  # Роли перезаписывают управляемые файлы. Без обновления манифеста server-audit
-  # показывал бы ошибку целостности до следующего полного deploy.
   post_tasks:
+    # Конфигурации AWG лежат в tmpfs runtime-секретов, который при загрузке
+    # собирается из зашифрованного пакета. В site.yml пакет обновляет роль
+    # runtime_secrets отдельным play; здесь его не обновлял никто, и всё, что роли
+    # изменили в tmpfs, пропадало при перезагрузке. На сервере, где хранилище ещё
+    # не установлено, задача пропускается: его установит полный deploy.
+    - name: Сохранение изменений ролей EXIT в зашифрованном пакете
+      ansible.builtin.command:
+        argv: ["{{ runtime_secrets_ctl_path | default('/usr/local/sbin/kalimera-secretctl') }}", seal]
+      args:
+        removes: "{{ runtime_secrets_ctl_path | default('/usr/local/sbin/kalimera-secretctl') }}"
+      register: exit_standalone_seal
+      changed_when: "'changed' in (exit_standalone_seal.stdout_lines | default([]))"
+      no_log: true
+      when:
+        - awg_adoption_mode == 'apply'
+        - runtime_secrets_enabled | default(false) | bool
+
+    # Роли перезаписывают управляемые файлы. Без обновления манифеста server-audit
+    # показывал бы ошибку целостности до следующего полного deploy.
     - name: Фиксация целостности после автономного применения EXIT
       ansible.builtin.command:
         argv: [/usr/local/sbin/awg-managed-integrity, seal]
       changed_when: false
       no_log: true
+      when: awg_adoption_mode == 'apply'
+
+    - name: Снятие отметки идущего deploy
+      ansible.builtin.file:
+        path: "{{ kalimera_deploy_marker_path | default('/run/kalimera-deploy.active') }}"
+        state: absent
+      changed_when: false
       when: awg_adoption_mode == 'apply'

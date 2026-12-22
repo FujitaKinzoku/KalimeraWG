@@ -101,9 +101,17 @@ ansible-playbook "${common_args[@]}" -e awg_test_environment=true playbooks/test
 ansible-playbook "${common_args[@]}" playbooks/verify.yml
 
 ansible-playbook "${common_args[@]}" -e awg_test_environment=true playbooks/test-prepare-rollback.yml
-ansible-playbook "${common_args[@]}" playbooks/rollback-exit.yml \
-    -e rollback_component=awg3 \
-    -e rollback_file=/root/config-backups/exit/awg3/acceptance-awg3.conf
+# rollback-exit.yml берёт один сервер за запуск: с двумя EXIT без --limit он
+# останавливается на своей проверке. Серверы откатываются по очереди.
+mapfile -t exit_hosts < <(
+    ansible exit -i "$inventory_real" --vault-password-file "$password_real" --list-hosts |
+        awk 'NR > 1 { print $1 }'
+)
+for exit_host in "${exit_hosts[@]}"; do
+    ansible-playbook "${common_args[@]}" --limit "$exit_host" playbooks/rollback-exit.yml \
+        -e rollback_component=awg3 \
+        -e rollback_file=/root/config-backups/exit/awg3/acceptance-awg3.conf
+done
 ansible-playbook "${common_args[@]}" playbooks/rollback-entry.yml \
     -e rollback_component=awg3 \
     -e rollback_file=/root/config-backups/entry/awg3/acceptance-awg3.conf
