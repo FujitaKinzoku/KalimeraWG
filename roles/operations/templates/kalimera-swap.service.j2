@@ -10,6 +10,8 @@ Before={{ runtime_secrets_service_name }}
 
 [Service]
 Type=oneshot
+# Срок на создание файла подкачки на медленном диске.
+TimeoutStartSec=30min
 ExecStart=/usr/local/sbin/kalimera-swap apply
 NoNewPrivileges=true
 

@@ -280,24 +280,57 @@ class InteractiveDeployTests(unittest.TestCase):
             (group_vars / "all").mkdir(parents=True)
             backup = root / "backup"
             backup.mkdir()
+            password_path = root / "vault.pass"
+            password_path.write_bytes(b"test-vault-password\n")
+            vault = VaultLib([("default", VaultSecret(b"test-vault-password"))])
             expected = {
-                "hosts.yml": b"all: {children: {front: {hosts: {old: {}}}}}\n",
-                "entry.yml": b"front_public_ipv4: 198.51.100.20\n",
-                "front.yml": b"front_replacement_state: active\n",
-                "vault.yml": b"encrypted-vault-placeholder\n",
+                "hosts.yml": {
+                    "all": {"children": {"front": {"hosts": {"front-managed": {"ansible_host": "198.51.100.20"}}}}}
+                },
+                "entry.yml": {"front_public_ipv4": "198.51.100.20"},
+                "front.yml": {
+                    "front_replacement_state": "active",
+                    "front_origin_domain": "old.example.invalid",
+                },
             }
-            for name, content in expected.items():
-                (backup / name).write_bytes(content)
+            for name, document in expected.items():
+                MODULE.yaml_write(backup / name, document)
+            (backup / "vault.yml").write_bytes(
+                vault.encrypt(yaml.safe_dump({"existing": "value"}).encode("utf-8"))
+            )
             # Откат запускается только на существующем inventory: файлы нового FRONT
             # уже лежат на месте. Раньше тест их не создавал, и запись с запретом
             # перезаписи проходила, а на рабочем каскаде откат падал с FileExistsError.
-            for target in (
+            # Откат возвращает значения FRONT, а не файлы целиком (DEPLOY-A-01):
+            # здесь после подготовки ничего другого не менялось, и документы равны копии.
+            MODULE.yaml_write(
                 production / "hosts.yml",
+                {"all": {"children": {"front": {"hosts": {"front-managed": {"ansible_host": "203.0.113.9"}}}}}},
+            )
+            MODULE.yaml_write(
                 group_vars / "entry.yml",
+                {
+                    "front_public_ipv4": "203.0.113.9",
+                    "front_previous_public_ipv4": "198.51.100.20",
+                    "front_replacement_state": "prepared",
+                },
+            )
+            MODULE.yaml_write(
                 group_vars / "front.yml",
-                group_vars / "all" / "vault.yml",
-            ):
-                target.write_bytes(b"prepared replacement\n")
+                {
+                    "front_replacement_state": "prepared",
+                    "front_origin_domain": "new.example.invalid",
+                    "front_previous_origin_domain": "old.example.invalid",
+                    "front_active_id": "front-abc123",
+                },
+            )
+            (group_vars / "all" / "vault.yml").write_bytes(
+                vault.encrypt(
+                    yaml.safe_dump(
+                        {"existing": "value", "vault_front_vless_users": {"schema": 1, "users": []}}
+                    ).encode("utf-8")
+                )
+            )
             marker_root = root / "state"
             marker_root.mkdir()
             (marker_root / "current.json").write_text(
@@ -306,11 +339,14 @@ class InteractiveDeployTests(unittest.TestCase):
             with mock.patch.object(
                 MODULE, "_front_replacement_state_root", return_value=marker_root
             ):
-                MODULE.rollback_front_replacement(production)
-            self.assertEqual((production / "hosts.yml").read_bytes(), expected["hosts.yml"])
-            self.assertEqual((group_vars / "entry.yml").read_bytes(), expected["entry.yml"])
-            self.assertEqual((group_vars / "front.yml").read_bytes(), expected["front.yml"])
-            self.assertEqual((group_vars / "all" / "vault.yml").read_bytes(), expected["vault.yml"])
+                MODULE.rollback_front_replacement(production, password_path)
+            self.assertEqual(MODULE.load_yaml(production / "hosts.yml"), expected["hosts.yml"])
+            self.assertEqual(MODULE.load_yaml(group_vars / "entry.yml"), expected["entry.yml"])
+            self.assertEqual(MODULE.load_yaml(group_vars / "front.yml"), expected["front.yml"])
+            self.assertEqual(
+                yaml.safe_load(vault.decrypt((group_vars / "all" / "vault.yml").read_bytes())),
+                {"existing": "value"},
+            )
             self.assertTrue((marker_root / "current.json").is_file())
 
     def test_component_update_cannot_be_combined_with_front_operation(self) -> None:

@@ -123,6 +123,20 @@
         - awg3_mobile_requires_install | bool
       no_log: true
 
+    # Отметка на сервере: файл установлен, служба ещё не перезапущена. Ставится
+    # до установки и снимается обработчиком после перезапуска. Раньше запуск,
+    # остановленный между установкой и обработчиком (ошибка следующей роли, обрыв
+    # SSH), оставлял mobile на прежних параметрах до перезагрузки сервера:
+    # следующий запуск разницы в файлах уже не видел, а клиенты с новыми
+    # профилями не подключались.
+    - name: Отметка, что mobile AWG 3.1 ждёт перезапуска с новой конфигурацией
+      ansible.builtin.file:
+        path: "{{ awg_restart_pending_marker | default('/run/awg-restart-pending') }}.{{ entry_mobile_client_interface }}"
+        state: touch
+        mode: "0600"
+      changed_when: false
+      when: awg3_mobile_requires_install | bool
+
     - name: Установка конфигурации mobile AWG 3.1
       ansible.builtin.copy:
         src: "{{ awg3_mobile_candidate_path }}"
@@ -134,6 +148,23 @@
       when: awg3_mobile_requires_install | bool
       notify: Перезапустить мобильный AWG 3.1
       no_log: true
+
+    - name: Проверка перезапуска mobile AWG 3.1, не выполненного прошлым запуском
+      ansible.builtin.stat:
+        path: "{{ awg_restart_pending_marker | default('/run/awg-restart-pending') }}.{{ entry_mobile_client_interface }}"
+      register: awg3_mobile_restart_pending
+      when: not (awg3_mobile_requires_install | bool)
+
+    - name: Перезапуск mobile AWG 3.1, не выполненный прошлым запуском
+      ansible.builtin.debug:
+        msg: >-
+          Прошлый запуск установил конфигурацию {{ entry_mobile_client_interface }} и остановился
+          до перезапуска службы. Перезапуск выполняется в этом запуске.
+      changed_when: true
+      notify: Перезапустить мобильный AWG 3.1
+      when:
+        - not (awg3_mobile_requires_install | bool)
+        - awg3_mobile_restart_pending.stat.exists
   always:
     - name: Удаление кандидата mobile AWG 3.1
       ansible.builtin.file:

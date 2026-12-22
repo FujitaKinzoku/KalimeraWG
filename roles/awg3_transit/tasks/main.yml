@@ -310,6 +310,19 @@
         - awg3_transit_requires_install | bool
       no_log: true
 
+    # Отметка на сервере: файл установлен, служба ещё не перезапущена. Ставится
+    # до установки и снимается обработчиком после перезапуска. Раньше запуск,
+    # остановленный между установкой и обработчиком (ошибка следующей роли, обрыв
+    # SSH), оставлял службу на прежних параметрах до перезагрузки сервера:
+    # следующий запуск разницы в файлах уже не видел.
+    - name: "Отметка: служба AWG 3+ ждёт перезапуска с новой конфигурацией"
+      ansible.builtin.file:
+        path: "{{ awg_restart_pending_marker | default('/run/awg-restart-pending') }}.{{ awg3_transit_interface }}"
+        state: touch
+        mode: "0600"
+      changed_when: false
+      when: awg3_transit_requires_install | bool
+
     - name: "Атомарная установка конфигурации AWG 3+"
       ansible.builtin.copy:
         src: "{{ awg3_transit_candidate_path }}"
@@ -321,6 +334,23 @@
       when: awg3_transit_requires_install | bool
       notify: Перезапуск межсерверного AWG 3+
       no_log: true
+
+    - name: "Проверка: перезапуск AWG 3+, не выполненный прошлым запуском"
+      ansible.builtin.stat:
+        path: "{{ awg_restart_pending_marker | default('/run/awg-restart-pending') }}.{{ awg3_transit_interface }}"
+      register: awg3_transit_restart_pending
+      when: not (awg3_transit_requires_install | bool)
+
+    - name: "Перезапуск AWG 3+, не выполненный прошлым запуском"
+      ansible.builtin.debug:
+        msg: >-
+          Прошлый запуск установил конфигурацию {{ awg3_transit_interface }} и остановился
+          до перезапуска службы. Перезапуск выполняется в этом запуске.
+      changed_when: true
+      notify: Перезапуск межсерверного AWG 3+
+      when:
+        - not (awg3_transit_requires_install | bool)
+        - awg3_transit_restart_pending.stat.exists
   always:
     - name: "Удаление кандидата конфигурации AWG 3+"
       ansible.builtin.file:

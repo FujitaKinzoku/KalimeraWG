@@ -154,6 +154,23 @@
              (exit_awg_compare.rc | default(1) == 1) }}
       no_log: true
 
+    # Прошлый запуск мог установить этот файл и остановиться раньше обработчика:
+    # интерфейс остался на прежних параметрах, а сравнение выше разницы уже не
+    # видит. Об этом помнит отметка на сервере, как на ENTRY
+    # (roles/entry/tasks/manage_config.yml). Интерфейс с отметкой проходит
+    # отложение ниже как изменённый: через туннель он не перезапускается.
+    - name: "Проверка: EXIT сервер - перезапуск, не выполненный прошлым запуском"
+      ansible.builtin.stat:
+        path: "{{ awg_restart_pending_marker | default('/run/awg-restart-pending') }}.{{ exit_awg_interface }}"
+      register: exit_awg_restart_pending
+
+    - name: "Определение: EXIT сервер - интерфейс ждёт только перезапуска"
+      ansible.builtin.set_fact:
+        exit_awg_restart_only: >-
+          {{ exit_awg_restart_pending.stat.exists and not (exit_awg_requires_install | bool) }}
+        exit_awg_requires_install: >-
+          {{ (exit_awg_requires_install | bool) or exit_awg_restart_pending.stat.exists }}
+
     # Deploy через туннель (--via-tunnel): конфигурация туннеля этого EXIT в таком
     # запуске не устанавливается, см. roles/entry/tasks/manage_config.yml. Файл
     # остаётся прежним: её применит обычный запуск по публичному адресу. Отметка
@@ -178,6 +195,15 @@
         - exit_awg_requires_install | bool
         - exit_awg_live_config.stat.exists
         - inventory_hostname in (kalimera_tunnel_managed_hosts | default([]))
+
+    # Файл интерфейса, который ждёт только перезапуска, уже на месте: копия и
+    # установка ему не нужны. Перезапуск выполняется, если он не отложен выше.
+    - name: "Определение: EXIT сервер - перезапуск без установки файла"
+      ansible.builtin.set_fact:
+        exit_awg_restart_missed: >-
+          {{ (exit_awg_restart_only | bool) and (exit_awg_requires_install | bool) }}
+        exit_awg_requires_install: >-
+          {{ (exit_awg_requires_install | bool) and not (exit_awg_restart_only | bool) }}
 
     - name: "Подготовка: EXIT сервер - этап 12"
       ansible.builtin.file:
@@ -204,6 +230,16 @@
         - exit_awg_requires_install | bool
       no_log: true
 
+    # До установки, а не после неё: запуск может оборваться и между установкой
+    # файла и следующей задачей.
+    - name: "Отметка: EXIT сервер - интерфейс ждёт перезапуска с новой конфигурацией"
+      ansible.builtin.file:
+        path: "{{ awg_restart_pending_marker | default('/run/awg-restart-pending') }}.{{ exit_awg_interface }}"
+        state: touch
+        mode: "0600"
+      changed_when: false
+      when: exit_awg_requires_install | bool
+
     - name: "Установка: EXIT сервер - этап 14"
       ansible.builtin.copy:
         src: "{{ exit_awg_candidate_path }}"
@@ -215,6 +251,15 @@
       when: exit_awg_requires_install | bool
       notify: Перезапустить AWG EXIT сервера
       no_log: true
+
+    - name: "Перезапуск: EXIT сервер - интерфейс с невыполненным перезапуском"
+      ansible.builtin.debug:
+        msg: >-
+          Прошлый запуск установил конфигурацию {{ exit_awg_interface }} и остановился
+          до перезапуска интерфейса. Перезапуск выполняется в этом запуске.
+      changed_when: true
+      notify: Перезапустить AWG EXIT сервера
+      when: exit_awg_restart_missed | bool
 
   always:
     - name: "Удаление: EXIT сервер - этап 15"

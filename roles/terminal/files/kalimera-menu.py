@@ -92,11 +92,26 @@ class KalimeraUi:
 
     @staticmethod
     def fit(text, width):
-        """Обрезать строку до ширины: длинное значение не должно ломать вёрстку."""
+        """Обрезать строку до ширины. Только для строк, которые обязаны занять
+        одну строку экрана (перерисовка на месте); сведения так не выводятся:
+        для них есть wrap() и перенос в rows() и table()."""
         text = str(text)
         if width <= 0:
             return ""
         return text if len(text) <= width else text[: max(0, width - 1)] + "…"
+
+    @staticmethod
+    def wrap(text, width):
+        """Разбить текст на строки не шире width. Ничего не отбрасывается:
+        слова переносятся целиком, слово длиннее строки делится."""
+        text = str(text)
+        width = max(1, int(width))
+        if len(text) <= width and "\n" not in text:
+            return [text]
+        chunks = []
+        for part in text.split("\n"):
+            chunks += _ui_textwrap.wrap(part, width=width, break_on_hyphens=False) or [""]
+        return chunks
 
     def mark(self, status):
         if status not in self.MARKS:
@@ -116,18 +131,30 @@ class KalimeraUi:
         return [line, self.paint("━" * self.width, "muted")]
 
     def section(self, title, note="", tone="muted"):
-        """Заголовок раздела: пустая строка, название и линия до правого края."""
+        """Заголовок раздела: пустая строка, название и линия до правого края.
+
+        Заметка стоит справа на линии; если она там не помещается, то идёт
+        целиком отдельными строками под названием раздела.
+        """
         title = self.fit(title, self.width - 5)
-        note = self.fit(note, max(0, self.width - len(title) - 8))
+        note = str(note)
+        below = []
+        if len(note) > max(0, self.width - len(title) - 8):
+            below = ["  " + self.paint(chunk, tone) for chunk in self.wrap(note, max(16, self.width - 2))]
+            note = ""
         tail = f" {note}" if note else ""
         fill = max(2, self.width - len(title) - len(tail) - 3)
         line = self.paint("▌ ", "brand") + self.paint(title, "title") + " " + self.paint("─" * fill, "muted")
         if note:
             line += " " + self.paint(note, tone)
-        return ["", line]
+        return ["", line] + below
 
     def rows(self, items, label_width=None):
-        """Строки «метка - значение». items: (метка, значение[, состояние])."""
+        """Строки «метка - значение». items: (метка, значение[, состояние]).
+
+        Длинное значение переносится под свой столбец. Метка длиннее своего
+        столбца занимает отдельную строку, значение идёт под ней.
+        """
         items = [(tuple(item) + ("", ""))[:3] for item in items]
         if label_width is None:
             label_width = min(24, max((len(str(item[0])) for item in items), default=0))
@@ -137,35 +164,109 @@ class KalimeraUi:
             lead = 2 if sign else 0
             width = max(16, self.width - label_width - 4 - lead)
             chunks = _ui_textwrap.wrap(str(value), width=width, break_on_hyphens=False) or [""]
+            label = str(label)
+            if len(label) > label_width:
+                for piece in self.wrap(label, max(16, self.width - 2)):
+                    lines.append("  " + self.paint(piece, "muted"))
+                label = ""
             for index, chunk in enumerate(chunks):
-                name = self.fit(label, label_width) if index == 0 else ""
+                name = label if index == 0 else ""
                 prefix = (sign + " ") if sign and index == 0 else " " * lead
                 text = self.paint(chunk, status) if status in ("WARN", "FAIL", "REBOOT", "OFF") else chunk
                 lines.append("  " + self.paint(name.ljust(label_width), "muted") + "  " + prefix + text)
         return lines
 
-    def table(self, headers, rows):
-        """Таблица без рамок. Ячейка - текст или пара (текст, состояние)."""
-        cells = [[cell if isinstance(cell, tuple) else (cell, "") for cell in row] for row in rows]
-        widths = [len(str(head)) for head in headers]
+    def table(self, headers, rows, after=None):
+        """Таблица без рамок. Ячейка - текст или пара (текст, состояние).
+
+        Таблица шире экрана не обрезается, и короткие столбцы (дата, имя,
+        число) не сужаются. Место уступает самый широкий столбец:
+
+        - если рядом с остальными ему хватает места, его текст переносится по
+          словам на следующие строки под тот же столбец; остальные столбцы в
+          строках продолжения пусты, и начало записи видно по первому столбцу;
+        - если места рядом мало, столбец выходит из сетки: его значение идёт
+          под записью отдельной строкой с отступом и названием столбца.
+
+        Запись может занять несколько строк экрана, поэтому пояснения под
+        записью передаются в after - по списку готовых строк на запись.
+        """
+        count = len(headers)
+        heads = [str(head) for head in headers]
+        cells = [
+            ([cell if isinstance(cell, tuple) else (cell, "") for cell in row] + [("", "")] * count)[:count]
+            for row in rows
+        ]
+        widths = [len(head) for head in heads]
+        words = [max((len(word) for word in head.split()), default=0) for head in heads]
         for row in cells:
             for index, (text, _status) in enumerate(row):
                 widths[index] = max(widths[index], len(str(text)))
-        over = sum(widths) + 2 * (len(widths) - 1) + 2 - self.width
-        while over > 0 and max(widths) > 6:
-            # Ужимается самый широкий столбец: остальные остаются читаемыми.
-            index = widths.index(max(widths))
-            cut = min(over, widths[index] - 6)
-            widths[index] -= cut
-            over -= cut
-        head = "  ".join(self.fit(head, size).ljust(size) for head, size in zip(headers, widths))
-        lines = ["  " + self.paint(head.rstrip(), "muted")]
-        for row in cells:
-            parts = []
-            for (text, status), size in zip(row, widths):
-                shown = self.fit(text, size).ljust(size)
-                parts.append(self.paint(shown, status) if status else shown)
-            lines.append("  " + "  ".join(parts))
+                words[index] = max(words[index], max((len(word) for word in str(text).split()), default=0))
+        natural = list(widths)
+        limit = self.width - 2
+        grid, below = list(range(count)), []
+
+        def taken(columns):
+            return sum(widths[index] for index in columns) + 2 * (len(columns) - 1)
+
+        while len(grid) > 1 and taken(grid) > limit:
+            widest = max(grid, key=lambda index: (widths[index], index))
+            room = limit - (taken(grid) - widths[widest])
+            # Рядом с остальными столбец остаётся, если ни одно его слово не
+            # придётся делить, а самая длинная ячейка займёт до трёх строк.
+            if room >= 24 and room >= words[widest] and natural[widest] <= 3 * room:
+                widths[widest] = room
+                break
+            grid.remove(widest)
+            below.append(widest)
+        if grid and taken(grid) > limit:
+            widths[grid[0]] = max(1, limit)
+        below.sort()
+
+        def physical(texts, tones, whole):
+            # Одна строка экрана на каждый уровень переноса ячеек записи.
+            wrapped = [self.wrap(texts[index], widths[index]) for index in grid]
+            result = []
+            for level in range(max((len(chunks) for chunks in wrapped), default=1)):
+                parts = []
+                for chunks, index in zip(wrapped, grid):
+                    shown = (chunks[level] if level < len(chunks) else "").ljust(widths[index])
+                    tone = tones[index]
+                    parts.append(self.paint(shown, tone) if tone and (level == 0 or shown.strip()) else shown)
+                line = "  ".join(parts)
+                result.append("  " + (self.paint(line.rstrip(), whole) if whole else line))
+            return result
+
+        def under(texts, tones):
+            # Столбцы вне сетки: под записью, с названием столбца.
+            result = []
+            for index in below:
+                text = str(texts[index])
+                if not text.strip():
+                    continue
+                label = heads[index] + ":"
+                lead = 6 + len(label) + 1
+                if self.width - lead < 16:
+                    result.append("      " + self.paint(label, "muted"))
+                    lead = 8
+                    chunks = [""] + self.wrap(text, max(8, self.width - lead))
+                else:
+                    chunks = self.wrap(text, self.width - lead)
+                for level, chunk in enumerate(chunks):
+                    if level == 0 and not chunk:
+                        continue
+                    start = "      " + self.paint(label, "muted") + " " if level == 0 else " " * lead
+                    result.append(start + (self.paint(chunk, tones[index]) if tones[index] else chunk))
+            return result
+
+        lines = physical(heads, [""] * count, "muted")
+        for number, row in enumerate(cells):
+            texts = [text for text, _status in row]
+            tones = [status for _text, status in row]
+            lines += physical(texts, tones, "") + under(texts, tones)
+            if after is not None and number < len(after):
+                lines += list(after[number])
         return lines
 
     def box(self, status, title, lines=()):
@@ -199,7 +300,8 @@ class KalimeraUi:
         return self.paint("█" * filled, "brand") + self.paint("░" * (width - filled), "muted")
 
     def hint(self, text):
-        return ["  " + self.paint("→ " + str(text), "muted")]
+        chunks = self.wrap("→ " + str(text), max(16, self.width - 4))
+        return ["  " + self.paint(chunks[0], "muted")] + ["    " + self.paint(chunk, "muted") for chunk in chunks[1:]]
 
     def note(self, status, text):
         """Одна мысль с отметкой состояния: итог действия, предупреждение, пояснение."""
@@ -281,6 +383,14 @@ PROFILE_KINDS = (
     ("main", "MAIN - только этот каскад"),
     ("reserve", "RESERVE - только резервный каскад"),
 )
+# Виды, которые есть только с включённой функцией: признак сессии и вариант меню.
+# Команде виды передаются в порядке vless-user: auto, main, spare, reserve, bucket.
+PROFILE_KINDS_OPTIONAL = (
+    ("spare", "spare_cdn", "SPARE - этот каскад через запасной CDN"),
+    ("bucket", "bucket_channel", "BUCKET - аварийный канал через бакет S3"),
+)
+PROFILE_ORDER = ("auto", "main", "spare", "reserve", "bucket")
+PROFILE_ALL = ("all", "все виды профилей этого каскада (тогда другие отметки не нужны)")
 BACK = object()
 # Код «действие не подтверждено»: команда не запускалась.
 DECLINED = -1
@@ -1170,12 +1280,33 @@ def parse_vless_users(text: str) -> list | None:
     return found
 
 
+def profile_options(session: "Session", common: bool = False) -> list:
+    """Варианты вопроса о наборе профилей: виды, которые есть в этом каскаде.
+
+    Раньше меню знало только AUTO, MAIN и RESERVE. На каскаде с запасным CDN или
+    каналом через бакет оператор отмечал всё предложенное, команда получала
+    auto,main,reserve, и устройства молча теряли профили -SPARE и -BUCKET.
+    """
+    # Прежние варианты остаются под прежними номерами (1 AUTO, 2 MAIN, 3 RESERVE,
+    # 4 «как у всех»): оператор набирает номера по памяти. Новое добавляется в конец.
+    options = list(PROFILE_KINDS)
+    if common:
+        options.append(("common", "как у всех - общий набор (тогда другие отметки не нужны)"))
+    for kind, flag, label in PROFILE_KINDS_OPTIONAL:
+        if session.flag(flag):
+            options.append((kind, label))
+    options.append(PROFILE_ALL)
+    return options
+
+
 def profile_choice(answers: dict) -> str:
-    """НАБОР для vless-user profiles из ответа: auto,main,reserve или common - как у всех."""
+    """НАБОР для vless-user profiles из ответа: виды через запятую, all - все, common - как у всех."""
     chosen = answers.get("profiles") or []
     if "common" in chosen:
         return "common"
-    return ",".join(kind for kind, _label in PROFILE_KINDS if kind in chosen)
+    if "all" in chosen:
+        return "all"
+    return ",".join(kind for kind in PROFILE_ORDER if kind in chosen)
 
 
 def joined_names(answers: dict) -> str:
@@ -1251,9 +1382,9 @@ def vless_device_menu(name: str, session: Session, subscription: bool = True) ->
         act("Набор профилей подписки этого устройства",
             lambda answers: ["vless-user", "profiles", name, profile_choice(answers)], where="front",
             ask=(Ask("profiles", "Какие профили получит устройство", "multi",
-                     options=[*PROFILE_KINDS, ("common", "как у всех - общий набор (тогда другие отметки не нужны)")]),),
+                     options=profile_options(session, common=True)),),
             show=links, preview=f"vless-user profiles {name} НАБОР|common",
-            note="AUTO, MAIN, RESERVE; приложение получит набор при обновлении подписки"),
+            note="виды профилей этого каскада; приложение получит набор при обновлении подписки"),
         section(
             "Свой список «напрямую» этого устройства",
             act("Показать", f"vless-user direct {name}", where="front"),
@@ -1814,12 +1945,12 @@ def build_tree(s: Session) -> Node:
             act("Набор профилей: общий и у каждого устройства", "vless-user profiles", where="front"),
             act("Набор профилей для всех устройств",
                 lambda answers: ["vless-user", "profiles", "--all", profile_choice(answers)], where="front",
-                ask=(Ask("profiles", "Какие профили получат устройства", "multi", options=list(PROFILE_KINDS)),),
+                ask=(Ask("profiles", "Какие профили получат устройства", "multi", options=profile_options(s)),),
                 preview="vless-user profiles --all НАБОР", note="устройства со своим набором его сохраняют"),
             act("Набор профилей нескольких устройств",
                 lambda answers: ["vless-user", "profiles", joined_names(answers), profile_choice(answers)],
                 where="front", ask=(joined, Ask("profiles", "Какие профили получат эти устройства", "multi",
-                                               options=[*PROFILE_KINDS, ("common", "как у всех - общий набор (тогда другие отметки не нужны)")])),
+                                               options=profile_options(s, common=True))),
                 preview="vless-user profiles ИМЯ,ИМЯ НАБОР|common"),
             section(
                 "Объявление подписки в приложении",
@@ -2118,7 +2249,8 @@ def build_tree(s: Session) -> Node:
                 note="последний стабильный, с откатом"),
             act("sing-box на ENTRY и EXIT", "kalimera-deploy --resume --update-sing-box", confirm=DEPLOY_CONFIRM),
             act("Все компоненты и новые профили", "kalimera-deploy --resume --update-components",
-                confirm="Клиентов потребуется выпустить заново. " + DEPLOY_CONFIRM),
+                confirm="Клиентов AmneziaWG потребуется удалить и создать заново "
+                        "(vpn-user export не поможет). " + DEPLOY_CONFIRM),
             act("Только терминал, меню и справка", "kalimera-deploy --terminal-only"),
             act("Ход идущего deploy", "kalimera-deploy --attach"),
         ) if entry else None,

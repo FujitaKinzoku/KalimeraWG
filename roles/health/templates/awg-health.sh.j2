@@ -284,6 +284,8 @@ health_hint() {
             hint='поддерживается только Ubuntu 24.04; не обновляйте выпуск системы (do-release-upgrade)' ;;
         'модуль AmneziaWG')
             hint='модуль не собран под текущее ядро: sudo /usr/local/sbin/awg-kernel-guard, затем sudo reboot' ;;
+        'изменения хранилища секретов сохранены в зашифрованном пакете')
+            hint='последнее сохранение не удалось, после перезагрузки сервера вернётся прежнее состояние; обычно второй сервер каскада не отдал долю ключа (на ENTRY: cascade-check); сохранить: kalimera-secretctl seal' ;;
 {% if (awg_node_role | default('')) == 'exit' and (exit_warp_enabled | default(false) | bool) %}
         'таймер сторожа WARP')
             hint='sudo systemctl enable --now {{ exit_warp_timer_name | default("kalimera-exit-warp.timer") }}; если не помогло - на ENTRY: kalimera-deploy --resume' ;;
@@ -455,7 +457,9 @@ fail2ban_sshd_policy_is_strict() {
         grep -Eq '^[[:space:]]*usedns[[:space:]]*=[[:space:]]*no[[:space:]]*$' "$jail" &&
         grep -Fqx {{ ('ignoreip = 127.0.0.1/8 ::1 ' ~ security_automation_source_ipv4
                    ~ ((' ' ~ security_tunnel_management_source_ipv4)
-                      if (security_tunnel_management_source_ipv4 | default('') | length > 0) else '')) | quote }} "$jail"
+                      if (security_tunnel_management_source_ipv4 | default('') | length > 0) else '')
+                   ~ ((' ' ~ security_fail2ban_peer_ignoreip)
+                      if (security_fail2ban_peer_ignoreip | default('') | length > 0) else '')) | quote }} "$jail"
 }
 
 ufw_logging_is_disabled() {
@@ -480,6 +484,19 @@ runtime_secrets_are_healthy() {
     systemctl is-enabled --quiet {{ runtime_secrets_service_name | quote }} &&
         systemctl is-active --quiet {{ runtime_secrets_service_name | quote }} &&
         {{ runtime_secrets_ctl_path | quote }} verify >/dev/null 2>&1
+}
+
+# Неудачное сохранение хранилища в зашифрованный пакет оставляет отметку
+# (kalimera-secretctl seal). Изменение при этом действует только в памяти: клиент
+# VPN, смена DNS или прокси пропали бы при первой же неплановой перезагрузке, а
+# ни одна проверка этого не показывала. Отметку снимает удачный seal.
+# Команда, которой seal не удался, своё изменение обычно отменяет: сохранять
+# тогда нечего, а отметка оставалась до возвращения второго сервера. Поэтому при
+# отметке каталог в памяти сверяется с сохранённым (seal-status, без долей ключа
+# и без соединений); если они совпадают, отметка снимается.
+runtime_secret_changes_are_sealed() {
+    [[ ! -e {{ ((runtime_secrets_runtime_root | default('/run/kalimera-secrets')) ~ '.seal-failed') | quote }} ]] ||
+        {{ runtime_secrets_ctl_path | quote }} seal-status >/dev/null 2>&1
 }
 
 runtime_secret_dependencies_are_loaded() {
@@ -1000,6 +1017,7 @@ check_minor 'рабочий администратор kalimera и ограни�
 {% if runtime_secrets_enabled | default(false) | bool %}
 check 'пороговое хранилище 2-of-N открыто и аутентифицировано' runtime_secrets_are_healthy
 check 'защищённые службы получают конфигурацию через systemd credentials' runtime_secret_dependencies_are_loaded
+check_minor 'изменения хранилища секретов сохранены в зашифрованном пакете' runtime_secret_changes_are_sealed
 {% endif %}
 check_minor 'таймер аудита сервера' systemctl is-active --quiet awg-server-audit.timer
 {% if awg_self_heal_enabled | default(true) | bool %}

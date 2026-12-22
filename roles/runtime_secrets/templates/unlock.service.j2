@@ -11,7 +11,11 @@ Before=awg-telegram-monitor.service
 Type=oneshot
 TimeoutStartSec={{ (runtime_secrets_unlock_timeout_seconds | int) + 30 }}
 ExecStart={{ runtime_secrets_unlock_path }}
-ExecStartPost={{ runtime_secrets_ctl_path }} verify
+# --boot: обычный файл на месте ссылки в хранилище (его оставляет прерванный
+# deploy) при загрузке даёт предупреждение, а не отказ. Раньше из-за такого файла
+# служба не запускалась, и вместе с ней все службы каскада. awg-health проверяет
+# хранилище строго и сообщает о таком файле как об ошибке.
+ExecStartPost={{ runtime_secrets_ctl_path }} verify --boot
 RemainAfterExit=yes
 NoNewPrivileges=true
 PrivateTmp=true

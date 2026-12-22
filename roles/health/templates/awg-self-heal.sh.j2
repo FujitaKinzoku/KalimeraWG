@@ -32,6 +32,9 @@ readonly summary_window=$(( summary_days * 86400 ))
 readonly disk_label='свободное место на корневом разделе'
 readonly disk_limit={{ awg_self_heal_disk_limit_percent | default(90) | int }}
 readonly clock_label='системные часы синхронизированы'
+# awg-health не дошёл до итога: код возврата не 0, 1 или 3 либо ошибки без единой
+# строки о них (см. collect_failures).
+readonly health_label='проверка awg-health выполнена до конца'
 readonly manual_off_flag={{ awg_self_heal_manual_off_flag | default('/var/lib/awg-self-heal.manual-off') | quote }}
 readonly deploy_marker={{ kalimera_deploy_marker_path | default('/run/kalimera-deploy.active') | quote }}
 readonly deploy_marker_ttl=10800
@@ -72,6 +75,8 @@ classify() {
             plan_action=disk_cleanup ;;
         'системные часы синхронизированы')
             plan_action=time_sync ;;
+        'проверка awg-health выполнена до конца')
+            plan_reason='manual:проверка состояния сама завершилась сбоем; причина: sudo awg-health --strict' ;;
         'запуск от root'|'Ubuntu 24.04')
             plan_reason='manual:условие запуска, а не неисправность' ;;
         'модуль AmneziaWG')
@@ -88,6 +93,11 @@ classify() {
             plan_action=ssh ;;
         'пороговое хранилище 2-of-N открыто и аутентифицировано')
             plan_action=secrets_unlock ;;
+        'изменения хранилища секретов сохранены в зашифрованном пакете')
+            # Сохранение не удалось, пока второй сервер не отдавал долю ключа.
+            # Раньше его никто не повторял: изменение ждало в памяти, пока о нём
+            # вспомнит администратор, и пропадало при неплановой перезагрузке.
+            plan_action=secrets_seal ;;
         'таймер аудита сервера')
             plan_action=timer_audit ;;
         'таймер мониторинга Telegram')
@@ -237,6 +247,47 @@ classify() {
     esac
 }
 
+# Уточнение плана по остальным подтверждённым проверкам. Проверка может не
+# проходить по причине вне службы, которую перезапускает её действие: тогда
+# перезапуск ничего не чинит, а соединения клиентов обрывает.
+refine_plan() {
+    case "$1" in
+        'клиентский DNS по UDP'|'DNS совместимых клиентов по UDP'|'DNS мобильных клиентов по UDP'|'AAAA подавляются для предотвращения обхода IPv4-каскада')
+            # dnsmasq не держит кэш и пересылает запросы в Unbound. Когда не
+            # отвечает зарубежный путь, эти проверки не проходят вместе с
+            # проверкой самого Unbound. Перезапуск dnsmasq до трёх раз в час на
+            # всё время отказа обрывал бы запросы клиентов, в том числе к
+            # российским именам, которые в это время разрешаются.
+            if ! contains 'служба dnsmasq' "${confirmed[@]}" && {
+                contains 'основной DNS по UDP' "${confirmed[@]}" ||
+                    contains 'системное разрешение имён' "${confirmed[@]}"
+            }; then
+                plan_action=''
+                plan_reason='external:вышестоящий DNS: dnsmasq работает и пересылает запросы в Unbound, а тот не получает ответов; см. проверку «основной DNS по UDP»'
+            fi ;;
+{% if front_direct_domain | default('') | length > 0 %}
+        'прямой TLS endpoint FRONT доступен')
+            # Проверка идёт по имени домена через внешний адрес сервера: она
+            # зависит от резолвера FRONT, A-записи и маршрута к собственному
+            # адресу. Если Nginx на этом сервере отвечает с действующим
+            # сертификатом, перезапуск его не исправит, а сессии VLESS оборвёт.
+            if ! contains 'служба Nginx FRONT-релея' "${confirmed[@]}" && front_tls_answers_locally; then
+                plan_action=''
+                plan_reason='external:имя домена или маршрут до собственного адреса: Nginx на этом сервере отвечает с действующим сертификатом; проверьте A-запись и разрешение имени на FRONT'
+            fi ;;
+{% endif %}
+    esac
+}
+
+{% if front_direct_domain | default('') | length > 0 %}
+# Отвечает ли Nginx этого сервера по TLS с действующим сертификатом, если
+# обратиться к нему мимо DNS и внешнего адреса.
+front_tls_answers_locally() {
+    printf '' | timeout 10 openssl s_client -connect 127.0.0.1:443 \
+        -servername {{ front_direct_domain | quote }} -verify_return_error >/dev/null 2>&1
+}
+
+{% endif %}
 # Неисправный модуль systemd. Повторно запускаются только периодические задания:
 # это то же, что сделал бы их таймер. Службы, через которые идёт трафик, чинятся
 # по своим проверкам awg-health.
@@ -298,10 +349,13 @@ exit_path_uses_standby() {
 {% endif %}
 }
 
-# Порядок выполнения: сначала то, от чего зависят остальные.
+# Порядок выполнения: сначала то, от чего зависят остальные. Действия, которым
+# хранилище секретов не нужно (SSH, UFW, параметры ядра), идут раньше его
+# открытия: оно ждёт соседний сервер до нескольких минут, и при закрытом
+# хранилище остановленный SSH и выключенный UFW иначе не возвращались бы.
 readonly -a action_order=(
     disk_cleanup time_sync
-    secrets_unlock kernel_module sysctl ufw_enable ufw_logging_off ssh fail2ban
+    kernel_module sysctl ufw_enable ufw_logging_off ssh fail2ban secrets_unlock secrets_seal
     awg_client awg_legacy awg_mobile transit transit_standby transit_third local_peers ru_zone sing_box routing
     mobile_firewall_apply mobile_firewall_remove client_port_sync unbound unbound_infra ru_dns_sync
     domain_sync dnsmasq
@@ -315,6 +369,7 @@ action_title() {
         disk_cleanup) echo 'очистка кэша пакетов' ;;
         time_sync) echo 'перезапуск службы синхронизации времени' ;;
         secrets_unlock) echo 'открытие хранилища секретов' ;;
+        secrets_seal) echo 'сохранение хранилища секретов в зашифрованный пакет' ;;
         kernel_module) echo 'сборка модуля AmneziaWG под установленные ядра' ;;
         sysctl) echo 'повторное применение параметров ядра' ;;
         ufw_enable) echo 'включение UFW' ;;
@@ -409,6 +464,20 @@ run_action() {
                 systemctl start {{ runtime_secrets_service_name | default('kalimera-secrets-unlock.service') | quote }}
             else
                 # Хранилище открыто, но проверку не проходит: это не сбой запуска.
+                return 2
+            fi
+            ;;
+        secrets_seal)
+            # Только открытое и проверенное хранилище: seal записывает в пакет весь
+            # каталог в памяти, и у закрытого или неполного каталога пакет был бы
+            # заменён его содержимым. Проверка та же, что при загрузке (--boot):
+            # с файлом, оставшимся на диске на месте ссылки, сервер работает, а
+            # строгая проверка не проходит. С ней сохранение в таком состоянии не
+            # выполнялось ни разу, и отметка оставалась при вернувшемся соседе.
+            # Каталог в памяти при этом полон, а оставшийся файл seal не читает.
+            if {{ runtime_secrets_ctl_path | default('/usr/local/sbin/kalimera-secretctl') | quote }} verify --boot >/dev/null 2>&1; then
+                {{ runtime_secrets_ctl_path | default('/usr/local/sbin/kalimera-secretctl') | quote }} seal >/dev/null || return 1
+            else
                 return 2
             fi
             ;;
@@ -537,9 +606,18 @@ now_text() { date -u '+%Y-%m-%d %H:%M UTC'; }
 
 # Ночное обслуживание повторяется не чаще раза в шесть часов: оно ставит пакеты и
 # идёт минуты, а повторять его каждый час незачем.
+# Сохранение хранилища секретов повторяется не чаще раза за 25 часов. Каждая
+# попытка - SSH-соединение к каждому держателю доли. Держатель, который отвечает,
+# но обрывает соединение до входа, считает его неудачным входом, а адресов
+# серверов каскада в ignoreip его Fail2Ban нет. Порог - три неудачи за 24 часа
+# (fail2ban_sshd в inventory): повтор в каждом цикле за десять минут закрывал бы
+# этому серверу все порты держателя, и бан продлевался бы, пока стоит отметка.
+# Одна попытка за 25 часов вместе с неудачным seal самой команды - не больше
+# двух неудач за 24 часа.
 attempts_window_for() {
     case "$1" in
         unit_maintenance) echo 21600 ;;
+        secrets_seal) echo 90000 ;;
         *) echo "$attempts_window" ;;
     esac
 }
@@ -552,10 +630,11 @@ attempts_used() {
 }
 
 # Открытие хранилища повторяется в каждом цикле: оно ничего не перезапускает и
-# срабатывает, как только второй сервер снова отдаёт свою долю ключа.
+# срабатывает, как только второй сервер снова отдаёт свою долю ключа. У
+# сохранения хранилища в пакет одна попытка за окно (см. attempts_window_for).
 attempts_allowed() {
     case "$1" in
-        unit_maintenance) echo 1 ;;
+        unit_maintenance|secrets_seal) echo 1 ;;
         secrets_unlock) echo 1000 ;;
         *) echo "$max_attempts" ;;
     esac
@@ -610,14 +689,25 @@ notify_once() {
 collect_failures() {
     local rows status label _hint unit
     failures=()
+    local health_rc=0
     rows="$(mktemp "$state_dir/health.XXXXXX")"
-    KALIMERA_REPORT_STYLE=plain KALIMERA_REPORT_RESULTS="$rows" "$health" --strict >/dev/null 2>&1 || true
+    KALIMERA_REPORT_STYLE=plain KALIMERA_REPORT_RESULTS="$rows" "$health" --strict >/dev/null 2>&1 || health_rc=$?
     while IFS=$'\t' read -r status label _hint; do
         [[ "$status" == FAIL || "$status" == WARN ]] || continue
         [[ -n "$label" ]] || continue
         failures+=("$label")
     done <"$rows"
     rm -f "$rows"
+    # awg-health --strict завершается кодом 0 (всё пройдено), 1 (критичные
+    # ошибки) или 3 (замечания). Другой код либо ошибки без единой строки о них -
+    # проверка не дошла до итога: программа не запустилась, прервана (нехватка
+    # памяти, переполненный /run) или в ней ошибка. Раньше код отбрасывался, и
+    # такой запуск выглядел как «все проверки пройдены»: цикл писал OK и закрывал
+    # открытые ошибки как исправленные.
+    if (( health_rc != 0 && health_rc != 1 && health_rc != 3 )) ||
+            { (( health_rc != 0 )) && (( ${#failures[@]} == 0 )); }; then
+        failures+=("$health_label")
+    fi
     while read -r unit _; do
         [[ -n "$unit" ]] || continue
         case "$unit" in
@@ -702,6 +792,9 @@ open_set() {
 close_cleared() {
     local epoch label reason action
     [[ -s "$open_file" ]] || return 0
+    # awg-health не дошёл до итога: список непройденных проверок неполон, и по
+    # нему нельзя судить, что открытая ошибка прошла. Ничего не закрывается.
+    ! contains "$health_label" "$@" || return 0
     : >"$open_file.keep"
     while IFS="$sep" read -r epoch label reason action; do
         [[ -n "$label" ]] || continue
@@ -1004,6 +1097,7 @@ declare -A label_reason=()
 declare -a wanted=()
 for label in "${confirmed[@]}"; do
     classify "$label"
+    refine_plan "$label"
     if [[ -n "$plan_action" ]]; then
         label_action[$label]="$plan_action"
         contains "$plan_action" "${wanted[@]}" || wanted+=("$plan_action")
@@ -1032,7 +1126,12 @@ blocked=false
 for action in "${ordered[@]}"; do
     if [[ "$blocked" == true ]]; then
         # Пока хранилище секретов закрыто, зависящие от него службы не запустятся:
-        # их попытки не расходуются.
+        # их попытки не расходуются. Ждёт всё, что стоит в порядке действий после
+        # открытия хранилища: списки доменов, интерфейсы, маршрутизация, DNS
+        # читают файлы из него, и действие над пустым каталогом (пересборка
+        # списков) испортило бы производные настройки. Действия, которым
+        # хранилище не нужно (SSH, UFW, параметры ядра), к этому моменту уже
+        # выполнены: они стоят в порядке действий раньше.
         action_result[$action]=blocked
         continue
     fi
@@ -1092,9 +1191,19 @@ for label in "${confirmed[@]}"; do
     else
         case "${action_result[$action]:-}" in
             exhausted)
-                reason="действие «$title» не помогло, попытки на этот час исчерпаны" ;;
+                if [[ "$action" == secrets_seal ]]; then
+                    # У сохранения хранилища окно не час: названо, как часто оно
+                    # повторяется и как сохранить, не дожидаясь повтора.
+                    reason="действие «$title» выполняется не чаще раза в сутки; сохранить сейчас: sudo kalimera-secretctl seal"
+                else
+                    reason="действие «$title» не помогло, попытки на этот час исчерпаны"
+                fi ;;
             failed)
-                reason="действие «$title» завершилось ошибкой" ;;
+                reason="действие «$title» завершилось ошибкой"
+                # Уведомление уходит один раз, с этим текстом: в нём названо, что
+                # повтор будет нескоро и как сохранить самому.
+                [[ "$action" != secrets_seal ]] ||
+                    reason+='; повтор не чаще раза в сутки, сохранить сейчас: sudo kalimera-secretctl seal' ;;
             blocked)
                 reason='ждёт открытия хранилища секретов' ;;
             inapplicable)

@@ -23,6 +23,7 @@ inventory - копии применённых inventory (Vault в них ост�
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
@@ -161,6 +162,39 @@ def applied_revision(state_root: Path) -> dict | None:
 def remember_applied(state_root: Path, revision: dict, run: str, moment: float | None = None) -> None:
     record = dict(revision, schema=SCHEMA, run=run, applied=stamp(moment))
     write_private(state_root / APPLIED_NAME, json.dumps(record, ensure_ascii=False, indent=2) + "\n")
+
+
+def remember_settled(state_root: Path, production: Path) -> None:
+    """Запомнить inventory, каким его оставила отметка установщика после применения.
+
+    После последнего site.yml установщик ещё пишет в inventory свои отметки:
+    убирает из Vault запись первого клиента, отмечает показанные пароли,
+    закрепляет версии уже установленных пакетов. Применять их не нужно, но
+    отпечаток inventory они меняют. Без этой записи каскад после чистой
+    установки или обновления пакетов считался «с неприменёнными изменениями»,
+    и запуск без недоступного сервера (--skip-unreachable) и через туннель
+    (--via-tunnel) отказывал. Вызывается только из Operation.bookkeeping.
+    """
+    record = applied_revision(state_root)
+    if not record or not record.get("inventory"):
+        return
+    settled = inventory_digest(production)
+    if record.get("settled_inventory") == settled:
+        return
+    record["settled_inventory"] = settled
+    write_private(state_root / APPLIED_NAME, json.dumps(record, ensure_ascii=False, indent=2) + "\n")
+
+
+def inventory_is_applied(state_root: Path | None, inventory: str) -> bool:
+    """Совпадает ли inventory с применённым целиком.
+
+    Применённым считается и inventory, каким его оставил тот же запуск после
+    последнего site.yml (см. remember_settled).
+    """
+    if state_root is None or not inventory:
+        return False
+    applied = applied_revision(state_root) or {}
+    return inventory in (applied.get("inventory"), applied.get("settled_inventory"))
 
 
 def snapshot_inventory(production: Path, state_root: Path, revision: dict, moment: float | None = None) -> Path | None:
@@ -349,6 +383,31 @@ class Operation:
 
     def note(self, text: str) -> None:
         self.notes.append(str(text)[:MESSAGE_LENGTH])
+
+    @contextlib.contextmanager
+    def bookkeeping(self):
+        """Запись, которую установщик сам делает в inventory после применения.
+
+        Отметки установщика (запись первого клиента убрана из Vault, пароли
+        показаны, версии уже установленных пакетов закреплены) применять не
+        нужно, но отпечаток inventory они меняют. Если перед записью inventory
+        совпадал с применённым целиком, то и после неё он считается
+        применённым. Изменение, которое за время запуска внёс кто-то ещё
+        (оператор, kalimera-settings), так применённым не становится: отпечаток
+        перед записью тогда уже не совпадает.
+        """
+        trusted = False
+        try:
+            if self.active and self.applied and self.state_root is not None and self.production is not None:
+                trusted = inventory_is_applied(self.state_root, inventory_digest(self.production))
+        except Exception:  # noqa: BLE001 - отметка не останавливает операцию
+            trusted = False
+        yield
+        if trusted:
+            try:
+                remember_settled(self.state_root, self.production)
+            except Exception as error:  # noqa: BLE001
+                print(f"Итоговый inventory не запомнен на контроллере: {type(error).__name__}.", file=sys.stderr)
 
     def finish(self, outcome: str, message: str = "") -> None:
         if not self.active:

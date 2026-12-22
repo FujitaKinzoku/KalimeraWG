@@ -18,6 +18,14 @@ front_replacement_state: active
 front_previous_public_ipv4: ""
 front_direct_domain: "{{ front_origin_domain }}"
 front_cdn_domain: ""
+# Проверка DNS и TLS домена CDN в начале роли обязательна при первом подключении
+# CDN. На FRONT, который уже работал через этот CDN, её неудача - предупреждение
+# (tasks/main.yml). true делает её обязательной и там. Установщик передаёт true
+# в запусках с автоматическим откатом (--update-xray, --update-sing-box,
+# --rotate-front-disguise, обновление пакетов): при молчащем CDN такой запуск не
+# прошёл бы проверку в конце, обновление применялось бы и сразу откатывалось, с
+# двумя перезапусками Xray.
+front_cdn_check_required: false
 # Запасной CDN (kalimera-deploy --resume --enable-spare-cdn, docs/front-relay.md):
 # ещё один ресурс CDN, у другого провайдера или на другом домене, с тем же
 # источником - origin-доменом этого FRONT. На FRONT для него ничего не меняется:

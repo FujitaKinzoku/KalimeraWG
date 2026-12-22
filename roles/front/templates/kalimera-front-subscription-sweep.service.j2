@@ -9,6 +9,8 @@ ConditionDirectoryNotEmpty={{ front_tunnel_subscription_open_dir }}
 
 [Service]
 Type=oneshot
+# Срок на уборку одноразовых ссылок.
+TimeoutStartSec=5min
 ExecStart={{ front_vless_user_command_path }} subscription-refresh
 StandardOutput=null
 StandardError=null

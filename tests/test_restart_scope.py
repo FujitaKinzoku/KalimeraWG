@@ -49,7 +49,8 @@ class WiringTests(unittest.TestCase):
 
     def test_both_handlers_listen_to_the_same_topic(self) -> None:
         handlers = yaml.safe_load(HANDLERS.read_text(encoding="utf-8"))
-        self.assertEqual([handler["listen"] for handler in handlers], [TOPIC, TOPIC])
+        # Третий обработчик снимает отметки перезапущенных интерфейсов (test_audit_medium_plays).
+        self.assertEqual([handler["listen"] for handler in handlers], [TOPIC, TOPIC, TOPIC])
         self.assertIn("entry_awg_changed_interfaces", handlers[0]["loop"])
         self.assertIn("entry_awg_restart_changed_only | default(true)", handlers[0]["loop"])
 
@@ -63,7 +64,7 @@ class RealAnsibleTests(unittest.TestCase):
         self.log = self.work / "restarts.log"
         handlers = yaml.safe_load(HANDLERS.read_text(encoding="utf-8"))
         # Вместо перезапуска службы - строка в журнале; цикл, условия и тема остаются настоящими.
-        restart, legacy = handlers
+        restart, legacy, _marks = handlers
         self.assertIn("ansible.builtin.systemd_service", restart)
         del restart["ansible.builtin.systemd_service"]
         restart["ansible.builtin.shell"] = "echo restart {{ item }} >> {{ stand_log }}"
@@ -98,6 +99,7 @@ class RealAnsibleTests(unittest.TestCase):
             "awg3_transit_enabled": False,
             "stand_changed": changed,
             "stand_log": str(self.log),
+            "awg_restart_pending_marker": str(self.work / "restart-pending"),
             **variables,
         }
         environment = dict(os.environ, ANSIBLE_NOCOLOR="1", ANSIBLE_LOCALHOST_WARNING="False",

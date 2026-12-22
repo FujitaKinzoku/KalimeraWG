@@ -169,6 +169,64 @@
             - /run/awg-ufw-recovery-user.rules
             - /run/awg-ufw-recovery-user6.rules
 
+    # Deploy обновляет зашифрованный пакет runtime-секретов одним play после всех
+    # серверов. Запуск, остановленный раньше, оставлял новые программы и юниты на
+    # диске, а новые конфигурации AWG и sing-box - только в tmpfs: после
+    # перезагрузки сервер собирал их из прежнего пакета и работал на паре, которая
+    # вместе не проверялась. Отметка «начато» (revision-attempt.json, её ставит и
+    # снимает site.yml) остаётся только после такого запуска. На серверах с ней
+    # открытое хранилище сохраняется здесь, насколько получится: закрытое не
+    # трогается, ошибка сохранения очистку не останавливает. После возврата UFW:
+    # доли ключа серверы получают друг у друга по SSH.
+    - name: Проверка незавершённого применения ревизии конфигурации
+      ansible.builtin.stat:
+        path: /etc/kalimera/revision-attempt.json
+      register: awg_cleanup_revision_attempt
+      failed_when: false
+
+    - name: Состояние хранилища runtime-секретов после незавершённого deploy
+      ansible.builtin.stat:
+        path: "{{ runtime_secrets_runtime_root | default('/run/kalimera-secrets') }}/.unlocked"
+      register: awg_cleanup_secrets_unlocked
+      failed_when: false
+      when:
+        - runtime_secrets_enabled | default(false) | bool
+        - (awg_cleanup_revision_attempt.stat | default({})).exists | default(false)
+
+    # Конфигурация интерфейса, с которой он ещё не запускался, в пакет не
+    # сохраняется. Отметка awg-restart-pending значит, что файл установлен, а
+    # перезапуска не было: play остановился до обработчика, перезапуск не прошёл
+    # или туннель отложен при --via-tunnel. Seal закреплял и такой файл: после
+    # перезагрузки сервер поднимал туннель на параметрах, которых вторая сторона
+    # ещё не получила, и связи не было до следующего успешного deploy. Пакет
+    # сохраняется только целиком, поэтому на сервере с отметкой он остаётся
+    # прежним: перезагрузка вернёт файл, с которым интерфейс работает сейчас, а
+    # следующий deploy перезапустит интерфейс и сохранит всё сам.
+    - name: Поиск конфигураций интерфейсов, с которыми интерфейс ещё не запускался
+      ansible.builtin.find:
+        paths: "{{ (awg_restart_pending_marker | default('/run/awg-restart-pending')) | dirname }}"
+        patterns: "{{ (awg_restart_pending_marker | default('/run/awg-restart-pending')) | basename }}.*"
+      register: awg_cleanup_restart_pending
+      failed_when: false
+      when:
+        - runtime_secrets_enabled | default(false) | bool
+        - (awg_cleanup_revision_attempt.stat | default({})).exists | default(false)
+        - (awg_cleanup_secrets_unlocked.stat | default({})).exists | default(false)
+
+    - name: Сохранение runtime-секретов после незавершённого deploy
+      ansible.builtin.command:
+        argv: ["{{ runtime_secrets_ctl_path | default('/usr/local/sbin/kalimera-secretctl') }}", seal]
+      args:
+        removes: "{{ runtime_secrets_ctl_path | default('/usr/local/sbin/kalimera-secretctl') }}"
+      changed_when: false
+      failed_when: false
+      no_log: true
+      when:
+        - runtime_secrets_enabled | default(false) | bool
+        - (awg_cleanup_revision_attempt.stat | default({})).exists | default(false)
+        - (awg_cleanup_secrets_unlocked.stat | default({})).exists | default(false)
+        - awg_cleanup_restart_pending.matched | default(0) | int == 0
+
     - name: Сброс только временных состояний ошибок установки
       ansible.builtin.command:
         argv: [/usr/bin/systemctl, reset-failed]

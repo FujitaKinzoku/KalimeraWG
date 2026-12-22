@@ -1642,7 +1642,9 @@ class RoleTests(unittest.TestCase):
         tasks = uplink.yaml.safe_load(self.TASKS)
         names = [task.get("name") for task in tasks]
         task = tasks[names.index("Проверка: Xray-core запущен с нынешней конфигурацией")]
-        self.assertEqual(task["notify"], "Перезапустить Xray-core FRONT")
+        # Проверка смотрит и на файл юнита: новый юнит systemd сначала перечитывает.
+        self.assertEqual(task["notify"], ["Перезагрузить модули systemd для Xray-core FRONT",
+                                          "Перезапустить Xray-core FRONT"])
         self.assertEqual(task["changed_when"], "'stale' in front_xray_config_age.stdout")
         self.assertIn("--timestamp=unix --property=ActiveEnterTimestamp", task["ansible.builtin.shell"]["cmd"])
         self.assertLess(names.index("Синхронизация: пользователей с конфигурацией Xray-core"), names.index(task["name"]))

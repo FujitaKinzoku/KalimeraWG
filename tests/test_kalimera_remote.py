@@ -700,18 +700,45 @@ class ChannelTests(unittest.TestCase):
         self.assertEqual(len(self.log("ssh-calls.log")), 1)
 
     def test_break_before_login_closes_the_channel_for_hours_only(self) -> None:
+        # Первый обрыв за сутки закрывает канал только на короткую паузу: один
+        # случайный сброс на линии не оставляет сервер без команд.
         code, _out, err = self.fail_once("ssh-reset")
         self.assertEqual(code, 1)
         self.assertIn("оборвалось до входа", err)
-        mark = self.mark_of_refusal()
-        self.assertEqual(mark["reason"], "handshake")
-        self.assertEqual(mark["until"] - mark["since"], self.ns["HANDSHAKE_BLOCK_SECONDS"])
+        self.assertIn("канал закрыт на 15 мин. Повторите команду после этого срока.", err)
+        first = self.mark_of_refusal()
+        pause = self.ns["HANDSHAKE_PAUSE_SECONDS"]
+        self.assertEqual((first["reason"], first["until"] - first["since"]), ("handshake", pause))
+        # Пока идёт пауза, команда до сервера не доходит: повтор сразу истратил
+        # бы второй обрыв за сутки.
         code, _out, err = self.call("open", "front", "vless-user", "list")
         self.assertEqual(code, 1)
-        self.assertIn("канал закрыт на несколько часов", err)
+        self.assertIn("канал закрыт ещё на 15 мин.", err)
         self.assertEqual(len(self.log("ssh-calls.log")), 1)
-        # Срок вышел - отметка снимается сама.
+        # Пауза прошла - канал открыт.
+        first.update(since=first["since"] - pause - 1, until=first["until"] - pause - 1)
+        (self.ready / "front.blocked").write_text(json.dumps(first), encoding="utf-8")
+        self.assertEqual(self.call("open", "front", "vless-user", "list")[0], 0)
+        # Второй обрыв за сутки закрывает канал до конца суток от первого: больше
+        # двух таких обрывов за сутки сервер не видит.
+        code, _out, err = self.fail_once("ssh-reset")
+        self.assertEqual(code, 1)
+        self.assertIn("канал закрыт на 24 ч.", err)
+        mark = self.mark_of_refusal()
+        self.assertEqual(mark["reason"], "handshake")
+        self.assertEqual(mark["until"], first["since"] + self.ns["HANDSHAKE_WINDOW_SECONDS"])
+        self.assertEqual(self.ns["HANDSHAKE_WINDOW_SECONDS"], 2 * self.ns["HANDSHAKE_BLOCK_SECONDS"])
+        code, _out, err = self.call("open", "front", "vless-user", "list")
+        self.assertEqual(code, 1)
+        self.assertIn("канал закрыт ещё на 24 ч.", err)
+        self.assertEqual(len(self.log("ssh-calls.log")), 3)
+        # Срок вышел - канал открыт; отметка ещё сутки от обрыва остаётся памятью о нём.
         mark["until"] = 1
+        (self.ready / "front.blocked").write_text(json.dumps(mark), encoding="utf-8")
+        self.assertEqual(self.call("open", "front", "vless-user", "list")[0], 0)
+        self.assertEqual(self.mark_of_refusal(), mark)
+        # Сутки прошли - отметка снимается сама.
+        mark["since"] = 1
         (self.ready / "front.blocked").write_text(json.dumps(mark), encoding="utf-8")
         self.assertEqual(self.call("open", "front", "vless-user", "list")[0], 0)
         self.assertIsNone(self.mark_of_refusal())

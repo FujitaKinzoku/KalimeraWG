@@ -245,6 +245,135 @@ class StageViewTests(unittest.TestCase):
             for line in self.lines(view, width=width):
                 self.assertLessEqual(len(line), width, line)
 
+    # Обрезка строк. Владелец показал экран deploy, где названия задач в
+    # «ИЗМЕНЕНИЯ И ОШИБКИ» заканчивались многоточием («security : Установка шлюза
+    # команд, которым нужен пароль…»). Название не обрезается: оно переносится
+    # под свой столбец, а высота блоков не уменьшается, чтобы экран не прыгал.
+
+    LONG_TASK = (
+        "security : Установка шлюза команд, которым нужен пароль sudo администратора, на каждый сервер каскада"
+    )
+    LONGEST_NAME = (
+        "operations : Связывание запуска клиентских и базового EXIT интерфейса с восстановлением peers и маршрутов"
+    )
+
+    def test_long_task_names_are_wrapped_not_cut(self) -> None:
+        view = self.view()
+        view.apply({"e": "play", "name": "Обновление терминального интерфейса KalimeraWG без изменения каскада"})
+        view.apply({"e": "task", "name": self.LONGEST_NAME})
+        view.apply({"e": "result", "host": "entry-managed", "status": "changed", "task": self.LONG_TASK})
+        view.apply({"e": "result", "host": "exit-standby-managed", "status": "changed", "task": "sing_box : Каталог"})
+        for width in (60, 80, 99):
+            with self.subTest(width=width):
+                lines = self.lines(view, width=width)
+                text = "\n".join(lines)
+                self.assertNotIn("…", text)
+                flat = " ".join(text.split())
+                self.assertIn(self.LONG_TASK, flat)
+                self.assertIn(self.LONGEST_NAME.replace(" : ", " · "), flat)
+                self.assertIn("Обновление терминального интерфейса KalimeraWG без изменения каскада", flat)
+                for line in lines:
+                    self.assertLessEqual(len(line), width, line)
+        # Продолжение названия стоит под своим столбцом: время, сервер и итог - только в первой строке.
+        lines = self.lines(view, width=99)
+        first = [index for index, line in enumerate(lines) if "security : Установка" in line][0]
+        column = lines[first].index("security")
+        self.assertEqual(lines[first + 1][:column].strip(), "")
+        self.assertNotEqual(lines[first + 1][column:column + 1], " ")
+        self.assertRegex(lines[first + 2], r"^  12:04:31  exit-standby-managed  изменено  sing_box : Каталог$")
+
+    def test_wrapped_blocks_do_not_shrink_between_frames(self) -> None:
+        view = self.view()
+        view.apply({"e": "task", "name": "роль : " + "длинное название задачи " * 6})
+        view.apply({"e": "result", "host": "entry-managed", "status": "changed", "task": self.LONG_TASK})
+        tall = self.lines(view)
+        view.apply({"e": "task", "name": "роль : коротко"})
+        for _ in range(progress.VIEW_EVENTS_KEPT):
+            view.apply({"e": "result", "host": "entry-managed", "status": "changed", "task": "коротко"})
+        short = self.lines(view)
+        self.assertGreaterEqual(len(short), len(tall))
+        # Шкала хода стоит на той же строке или ниже: вверх она не прыгает.
+        bar = [index for index, line in enumerate(short) if "прошло" in line][0]
+        self.assertGreaterEqual(bar, [index for index, line in enumerate(tall) if "прошло" in line][0])
+
+    def test_events_that_do_not_fit_whole_wait_and_newest_stay(self) -> None:
+        view = self.view()
+        for number in range(progress.VIEW_EVENTS_KEPT):
+            view.apply({"e": "result", "host": "entry-managed", "status": "changed", "task": f"{number} " + self.LONG_TASK})
+        ui = progress.KalimeraUi(fancy=False, width=99)
+        lines = view._event_lines(ui, 5)
+        self.assertLessEqual(len(lines), 5)
+        text = " ".join(" ".join(lines).split())
+        self.assertIn(f"{progress.VIEW_EVENTS_KEPT - 1} security", text)
+        self.assertNotIn("…", text)
+        self.assertEqual(view._event_lines(ui, 0), [])
+
+    def test_newest_event_is_shown_even_when_it_does_not_fit_whole(self) -> None:
+        # Раньше запись, не вошедшая целиком, не показывалась вовсе: в низком окне
+        # не было видно и события об ошибке. Теперь видно её начало с пометкой «…».
+        event = {"e": "result", "host": "entry-managed", "status": "failed", "task": self.LONG_TASK * 3,
+                 "message": "rc 1"}
+        for width in (60, 99):
+            for fancy in (False, True):
+                with self.subTest(width=width, fancy=fancy):
+                    ui = progress.KalimeraUi(fancy=fancy, width=width)
+                    whole = self.view()
+                    whole.apply(event)
+                    self.assertGreater(len(whole._event_lines(ui, 40)), 2)
+                    for room in (1, 2):
+                        view = self.view()
+                        view.apply(event)
+                        lines = view._event_lines(ui, room)
+                        self.assertEqual(len(lines), room)
+                        plain = [re.sub(r"\033\[[0-9;]*m", "", line) for line in lines]
+                        self.assertRegex(plain[0], r"^  12:04:31  entry-managed  \S")
+                        self.assertTrue(plain[-1].endswith(" …"), plain)
+                        for line in plain:
+                            self.assertLessEqual(len(line), width, line)
+                            # Управляющая последовательность цвета не разрезана.
+                            self.assertNotIn("\033", line)
+
+    def test_low_terminal_keeps_the_progress_bar_and_the_log_path(self) -> None:
+        # Окно в 12-14 строк с длинными названиями раздела и задачи: раньше они
+        # занимали по две-три строки, и шкала хода с путём журнала уходили за край.
+        view = self.view()
+        view.apply({"e": "play", "name": "Обновление терминального интерфейса KalimeraWG без изменения каскада " * 2})
+        view.apply({"e": "task", "name": self.LONGEST_NAME + " и повторно " + self.LONGEST_NAME})
+        view.apply({"e": "result", "host": "entry-managed", "status": "failed", "task": self.LONG_TASK, "message": "x"})
+        view.apply({"e": "progress", "percent": 41, "elapsed": 432.0, "remaining": 540.0})
+        view.log_path = Path("/run/kalimera-deploy/deploy-20261222-120636-b219.log")
+        for rows in (12, 13, 14, 16):
+            for width in (60, 80, 99):
+                with self.subTest(rows=rows, width=width):
+                    lines = self.lines(view, rows=rows, width=width)
+                    self.assertLess(len(lines), rows)
+                    text = "\n".join(lines)
+                    self.assertIn("▶ 2  установка серверов", text)
+                    self.assertRegex(text, r" 41% ")
+                    self.assertIn("deploy-20261222-120636-b219.log", text)
+                    self.assertRegex(text, r"Раздел +Обновление")
+                    self.assertRegex(text, r"Задача +operations")
+        # В окне обычной высоты раздел и задача по-прежнему переносятся целиком.
+        tall = " ".join("\n".join(self.lines(view, rows=40, width=99)).split())
+        self.assertEqual(tall.count("с восстановлением peers и маршрутов"), 2)
+        self.assertEqual(tall.count("без изменения каскада"), 2)
+
+    def test_window_narrower_than_the_screen_gets_one_line(self) -> None:
+        view = self.view()
+        self.feed(view)
+        for width in (20, 30, 47):
+            (line,) = view.narrow_line(width)
+            self.assertLessEqual(len(line), width)
+            self.assertIn("41%", line)
+        self.assertIn("шаг 2 из 4", view.narrow_line(47)[0])
+
+    def test_log_path_is_never_cut(self) -> None:
+        view = self.view()
+        view.log_path = Path("/run/kalimera-deploy/deploy-20261222-120636-b219.log")
+        text = "\n".join(self.lines(view, width=60))
+        self.assertIn("Полный журнал:\n  /run/kalimera-deploy/deploy-20261222-120636-b219.log", text)
+        self.assertIn("Полный журнал: /run/kalimera-deploy/deploy-20261222-120636-b219.log", "\n".join(self.lines(view)))
+
     def test_small_terminal_drops_changes_then_servers_then_other_steps(self) -> None:
         view = self.view()
         self.feed(view)
@@ -989,10 +1118,12 @@ class LiveScreenTests(LabCase):
         )
 
     def step(self, tracker: progress.DeployProgress, kind: str, extra: list[str] | None = None,
-             rows: int | None = None) -> tuple[int, str]:
+             rows: int | None = None, columns: int | None = None) -> tuple[int, str]:
         """Один шаг через run_stage; возвращает код и всё, что ушло в терминал."""
         master, slave = pty.openpty()
-        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", rows or self.ROWS, self.COLUMNS, 0, 0))
+        fcntl.ioctl(
+            slave, termios.TIOCSWINSZ, struct.pack("HHHH", rows or self.ROWS, columns or self.COLUMNS, 0, 0)
+        )
         stream = os.fdopen(slave, "w", encoding="utf-8")
         chunks: list[bytes] = []
 
@@ -1122,6 +1253,24 @@ class LiveScreenTests(LabCase):
         screen = Screen(self.COLUMNS).feed(plain(raw))
         self.assertRegex(screen.lines[0], r"^  ✓ шаг 1 из 2")
         self.assertLess(max(int(count) for count in re.findall(r"\x1b\[(\d+)A", raw)), 12)
+
+    def test_window_narrower_than_the_screen_is_not_flooded(self) -> None:
+        # Экран не бывает уже 48 знаков. В окне в 40 столбцов терминал переносил
+        # каждую его строку, перерисовка поднималась не на то число строк, и
+        # экран уходил вверх копиями самого себя.
+        tracker = self.tracker(["apply:site.yml", "verify.yml"])
+        code, raw = self.step(tracker, "apply:site.yml", columns=40)
+        self.assertEqual(code, 0, raw[-2000:])
+        live, mark, _summary = plain(raw).rpartition("  ✓ шаг 1 из 2")
+        self.assertTrue(mark)
+        # Эмулятор упал бы на строке шире окна и на курсоре выше начала экрана.
+        Screen(40).feed(live)
+        frames = [part.split("\n", 1)[0].rstrip("\r") for part in live.split("\x1b[2K")[1:] if part]
+        self.assertGreaterEqual(len(frames), 4)
+        for frame in frames:
+            self.assertRegex(frame, r"^ *\d+% · шаг 1 из 2 · \d\d:\d\d$")
+        # Каждая перерисовка поднимается ровно на одну строку.
+        self.assertEqual(set(re.findall(r"\x1b\[(\d+)A", live)), {"1"})
 
 
 @unittest.skipUnless(shutil.which("ansible-playbook"), "нужен ansible-playbook")

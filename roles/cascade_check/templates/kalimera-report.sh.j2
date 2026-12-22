@@ -46,6 +46,8 @@ readonly soax_balance={{ ((entry_soax_auto_command_path | default('/usr/local/sb
 readonly proxy_refusals={{ ((entry_proxy_refusals_script_path | default('/usr/local/sbin/kalimera-proxy-refusals')) if ((awg_node_role | default('')) == 'entry' and (entry_ru_proxy_enabled | default(false) | bool) and (entry_proxy_refusal_fallback_enabled | default(true) | bool)) else '') | quote }}
 readonly auto_reboot={{ 'true' if (awg_auto_reboot_enabled | default(true) | bool) else 'false' }}
 readonly auto_reboot_block={{ ((awg_auto_reboot_state_dir | default('/var/lib/kalimera/cascade-reboot')) ~ '/auto-blocked') | quote }}
+# Отметка команды cascade-reboot auto off: лежит рядом, тоже только на ENTRY.
+readonly auto_reboot_off={{ ((awg_auto_reboot_state_dir | default('/var/lib/kalimera/cascade-reboot')) ~ '/auto-off') | quote }}
 readonly reboot_overdue_days={{ (awg_auto_reboot_overdue_days | default(21)) | int }}
 readonly updates_state={{ ((kalimera_updates_state_dir | default('/run/kalimera-updates')) ~ '/state') | quote }}
 readonly telegram_enabled={{ 'true' if (awg_telegram_monitor_enabled | default(false) | bool) else 'false' }}
@@ -268,11 +270,23 @@ check_reverse_probe() {
 # ожидание еженедельного окна - обычное состояние, а не замечание: иначе отчёт
 # почти всегда показывал бы WARN. Замечание появляется, когда автоматика
 # остановлена после неудачи или перезагрузка ждёт дольше положенного.
+# Автоматика, выключенная командой cascade-reboot auto off или остановленная
+# после неудачи, перезагрузку не выполнит (decide_auto_reboot в установщике).
+# Раньше отметка auto-off не читалась вовсе, а при auto-blocked рядом с
+# замечанием стояла строка OK: отчёт до трёх недель обещал перезагрузку, которой
+# не будет. Отметки лежат на ENTRY: строки EXIT и FRONT правит cascade-check.
 check_reboot() {
-    local marker=/var/run/reboot-required age_days=0
-    if [[ "$segment" == ENTRY && -e "$auto_reboot_block" ]]; then
-        add WARN 'автоматическая перезагрузка каскада остановлена' "$(head -n 1 "$auto_reboot_block" 2>/dev/null || true)" \
-            'подробности: cascade-reboot status; возобновить после устранения причины: cascade-reboot auto on'
+    local marker=/var/run/reboot-required age_days=0 stopped=''
+    if [[ "$segment" == ENTRY ]]; then
+        if [[ -e "$auto_reboot_off" ]]; then
+            stopped='автоматическая перезагрузка выключена командой cascade-reboot auto off'
+        elif [[ -e "$auto_reboot_block" ]]; then
+            stopped='автоматическая перезагрузка остановлена после неудачи'
+        fi
+        if [[ -e "$auto_reboot_block" ]]; then
+            add WARN 'автоматическая перезагрузка каскада остановлена' "$(head -n 1 "$auto_reboot_block" 2>/dev/null || true)" \
+                'подробности: cascade-reboot status; возобновить после устранения причины: cascade-reboot auto on'
+        fi
     fi
     if [[ ! -e "$marker" ]]; then
         add OK 'перезагрузка не требуется'
@@ -281,6 +295,11 @@ check_reboot() {
     if [[ "$auto_reboot" != true ]]; then
         add WARN 'требуется перезагрузка после обновления системы' 'файл /var/run/reboot-required' \
             'на ENTRY: cascade-reboot --yes перезагрузит серверы каскада по одному с проверкой'
+        return 0
+    fi
+    if [[ -n "$stopped" ]]; then
+        add WARN 'требуется перезагрузка после обновления системы' "$stopped" \
+            'на ENTRY: cascade-reboot --yes перезагрузит серверы каскада по одному с проверкой; включить автоматику: cascade-reboot auto on'
         return 0
     fi
     age_days=$(( ($(date +%s) - $(stat -c %Y "$marker" 2>/dev/null || date +%s)) / 86400 ))

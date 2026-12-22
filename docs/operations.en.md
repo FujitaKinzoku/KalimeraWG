@@ -119,6 +119,47 @@ decision), `cascade-reboot` (guards of every server without rebooting),
 `cascade-check` (self-healing summary, new versions, domain and certificate
 expiry, Telegram delivery, hang watchdog, memory shortage).
 
+**Service time limits.** Every service started by a timer has a time limit:
+nightly maintenance - 3 hours, the server audit and the update check - 15
+minutes, the Telegram monitor - 20 minutes, the RU proxy watchdog - from 5
+minutes, the others - from 5 to 30 minutes. systemd ends a service that hangs,
+and the next timer run starts it again. Before, there was no limit: a hung
+step of nightly maintenance stopped both self-healing and the automatic reboot
+until someone stepped in.
+
+**List of Russian networks.** Once a day ENTRY downloads the list of networks
+whose traffic leaves from its own address. A new list is not accepted if it
+covers more than `entry_ru_zone_max_addresses` addresses (60 million; the real
+list has about 45) or if, compared with the last accepted list, more than
+`entry_ru_zone_max_change_percent` (20 %) of the addresses changed side. The
+last accepted list then stays in effect and the `awg-ru-zone-update` service
+ends with an error that names the numbers; `awg-health` and self-healing see
+it. A correct list with a large change is accepted by hand (the variable goes
+after `sudo`, otherwise it does not reach the program; it does not lift the
+size limit):
+
+```bash
+sudo AWG_RU_ZONE_ACCEPT=1 awg-ru-zone-update
+```
+
+**Switching the RU proxy off.** `ru-proxy off` carries out every step even if
+one of them fails, and then names what was not applied (exit code 1).
+Repeating the command finishes the switch.
+
+**RU proxy watchdog.** The watchdog period (`entry_ru_proxy_watch_interval`)
+is from 1 to 300 seconds. SOAX auto-tuning and the memory of SOAX refusals
+treat the watchdog mark as fresh for three of its periods plus the probe time,
+but not less than a minute. If the watchdog is silent for longer,
+`ru-proxy refused` and `cascade-check` show a remark with the command that
+restarts its timer.
+
+**Measuring speed.** The `scripts/perf` directory holds two scripts with no
+dependencies: `client-path.sh` measures the client path (DNS, connect, TLS and
+first-byte times, download and upload speed), `perf-snapshot.sh` records the
+server load during a measurement. The order of measurements and the
+before-and-after comparison are in
+[scripts/perf/README.md](../scripts/perf/README.md) (in Russian).
+
 ## Planned works on a server
 
 `cascade-maintenance` takes a server out for maintenance: it checks the server
@@ -185,9 +226,12 @@ has answered continuously for 15 minutes.
 Do not run `finish` while the server is still rebooting: wait until it answers
 (the cascade map or `cascade-check`). A connection that the server drops at
 login is treated by the ENTRY command channel as dangerous for Fail2Ban, and
-the channel closes itself for several hours; the server check then cannot be
-obtained, the works are finished with `finish --force`, and
-`kalimera-deploy --resume` brings the channel back.
+the channel closes itself: for 15 minutes after the first such break within a
+day, and until a day after the first one when a second follows (the message
+names the term). While the channel is closed the server check cannot be
+obtained: wait for the term or finish the works with `finish --force`. On an
+EXIT that has an address inside the tunnel only the public path is closed, and
+commands go through the tunnel.
 
 **Term.** Works always have a term: 60 minutes by default, `--minutes` sets
 another one, at most 720. A repeated `start` for the same server extends it.

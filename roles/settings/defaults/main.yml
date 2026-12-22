@@ -37,6 +37,9 @@ settings_features:
   # Конфигурации интерфейсов AmneziaWG ведёт deploy: только тогда он включает old.
   awg_configs: "{{ entry_manage_awg_configs | default(false) | bool }}"
   standby_exit: "{{ entry_standby_exit_enabled | default(false) | bool }}"
+  # Третий EXIT: путь third у переключателя есть только с ним
+  # (roles/entry_exit_path/templates/config.json.j2).
+  third_exit: "{{ (entry_standby_exit_enabled | default(false) | bool) and (entry_third_exit_enabled | default(false) | bool) }}"
   # Выбор самого быстрого пути до EXIT по настройкам deploy (--enable-fastest-path).
   fastest_path: "{{ (entry_standby_exit_enabled | default(false) | bool) and (entry_exit_path_fastest | default(false) | bool) }}"
   exit_warp: "{{ exit_warp_enabled | default(false) | bool }}"
@@ -97,10 +100,11 @@ settings_units:
 #                значение конфигурации, deploy - что сделает следующий deploy
 #                (keep - оставит, revert - вернёт значение конфигурации; deploy_if -
 #                функция каскада, без которой deploy состояние не трогает), note -
-#                пояснение. Состояние с полем usual - обычный ход работы, а не
-#                изменение: его ведёт сам сервер, оно не считается локальным
-#                изменением и в строку cascade-check не попадает; usual - чем оно
-#                вызвано
+#                пояснение, needs - функции каскада, без которых программа-владелец
+#                это слово в файле не учитывает. Состояние с полем usual -
+#                обычный ход работы, а не изменение: его ведёт сам сервер, оно не
+#                считается локальным изменением и в строку cascade-check не
+#                попадает; usual - чем оно вызвано
 settings_registry:
   # dot-switch custom пишет файл, reset удаляет его (roles/operations/templates/
   # dot-switch.sh.j2, после строки committed=true). Deploy берёт серверы из файла,
@@ -313,12 +317,15 @@ settings_registry:
         deploy: revert
         deploy_if: awg_configs
 
-  # exit-path use пишет в файл primary или standby, auto удаляет файл; другое
-  # содержимое переключатель читает как автоматический выбор
+  # exit-path use пишет в файл primary, standby или third, auto удаляет файл;
+  # другое содержимое переключатель читает как автоматический выбор
   # (roles/entry_exit_path/files/kalimera-exit-path.py, read_mode и write_mode).
   # Переменной в inventory нет. Файл удаляет только отключение резервного EXIT
   # (roles/entry_exit_path/tasks/main.yml, «Удаление файлов отключённого
-  # переключателя путей EXIT»).
+  # переключателя путей EXIT»): после отключения одного третьего EXIT слово third
+  # остаётся в файле, и переключатель читает его как автоматический выбор.
+  # Состояния third раньше не было: закрепление на третьем EXIT показывалось как
+  # «автоматический», и отчёт называл настройки совпадающими с конфигурацией.
   - key: exit_path_mode
     title: Выбор пути до EXIT
     roles: [entry]
@@ -341,9 +348,16 @@ settings_registry:
         command: exit-path use standby
         back: exit-path auto
         deploy: keep
+      third:
+        needs: [third_exit]
+        text: "закреплён: EXIT третий"
+        brief: "путь до EXIT закреплён: третий"
+        command: exit-path use third
+        back: exit-path auto
+        deploy: keep
 
-  # exit-path prefer standby пишет файл prefer рядом с файлом режима, prefer
-  # primary удаляет его, prefer auto пишет auto (kalimera-exit-path.py,
+  # exit-path prefer standby или third пишет файл prefer рядом с файлом режима,
+  # prefer primary удаляет его, prefer auto пишет auto (kalimera-exit-path.py,
   # read_selection и write_prefer).
   - key: exit_path_prefer
     title: Обычный путь
@@ -360,6 +374,13 @@ settings_registry:
         text: EXIT резервный
         brief: "обычный путь: EXIT резервный"
         command: exit-path prefer standby
+        back: exit-path prefer primary
+        deploy: keep
+      third:
+        needs: [third_exit]
+        text: EXIT третий
+        brief: "обычный путь: EXIT третий"
+        command: exit-path prefer third
         back: exit-path prefer primary
         deploy: keep
       auto:
@@ -391,6 +412,13 @@ settings_registry:
         text: EXIT резервный
         brief: "обычный путь: EXIT резервный"
         command: exit-path prefer standby
+        back: exit-path prefer auto
+        deploy: keep
+      third:
+        needs: [third_exit]
+        text: EXIT третий
+        brief: "обычный путь: EXIT третий"
+        command: exit-path prefer third
         back: exit-path prefer auto
         deploy: keep
 

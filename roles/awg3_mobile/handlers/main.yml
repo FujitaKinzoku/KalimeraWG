@@ -5,6 +5,16 @@
   changed_when: true
   when: awg3_mobile_enabled | bool
 
+# Отметку «файл установлен, служба ещё не перезапущена» ставит задача перед
+# установкой конфигурации (tasks/main.yml). Снимается она только здесь, после
+# перезапуска: если запуск остановился раньше, следующий увидит её и
+# перезапустит службу, хотя разницы в файлах уже нет.
+- name: Снятие отметки mobile AWG 3.1, ждавшего перезапуска
+  ansible.builtin.file:
+    path: "{{ awg_restart_pending_marker | default('/run/awg-restart-pending') }}.{{ entry_mobile_client_interface }}"
+    state: absent
+  listen: Перезапустить мобильный AWG 3.1
+
 - name: Перечитать systemd после удаления userspace mobile
   ansible.builtin.systemd_service:
     daemon_reload: true

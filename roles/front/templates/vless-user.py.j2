@@ -12,6 +12,7 @@ import os
 import pwd
 import re
 import secrets
+import signal
 import stat
 import subprocess
 import sys
@@ -90,11 +91,26 @@ class KalimeraUi:
 
     @staticmethod
     def fit(text, width):
-        """Обрезать строку до ширины: длинное значение не должно ломать вёрстку."""
+        """Обрезать строку до ширины. Только для строк, которые обязаны занять
+        одну строку экрана (перерисовка на месте); сведения так не выводятся:
+        для них есть wrap() и перенос в rows() и table()."""
         text = str(text)
         if width <= 0:
             return ""
         return text if len(text) <= width else text[: max(0, width - 1)] + "…"
+
+    @staticmethod
+    def wrap(text, width):
+        """Разбить текст на строки не шире width. Ничего не отбрасывается:
+        слова переносятся целиком, слово длиннее строки делится."""
+        text = str(text)
+        width = max(1, int(width))
+        if len(text) <= width and "\n" not in text:
+            return [text]
+        chunks = []
+        for part in text.split("\n"):
+            chunks += _ui_textwrap.wrap(part, width=width, break_on_hyphens=False) or [""]
+        return chunks
 
     def mark(self, status):
         if status not in self.MARKS:
@@ -114,18 +130,30 @@ class KalimeraUi:
         return [line, self.paint("━" * self.width, "muted")]
 
     def section(self, title, note="", tone="muted"):
-        """Заголовок раздела: пустая строка, название и линия до правого края."""
+        """Заголовок раздела: пустая строка, название и линия до правого края.
+
+        Заметка стоит справа на линии; если она там не помещается, то идёт
+        целиком отдельными строками под названием раздела.
+        """
         title = self.fit(title, self.width - 5)
-        note = self.fit(note, max(0, self.width - len(title) - 8))
+        note = str(note)
+        below = []
+        if len(note) > max(0, self.width - len(title) - 8):
+            below = ["  " + self.paint(chunk, tone) for chunk in self.wrap(note, max(16, self.width - 2))]
+            note = ""
         tail = f" {note}" if note else ""
         fill = max(2, self.width - len(title) - len(tail) - 3)
         line = self.paint("▌ ", "brand") + self.paint(title, "title") + " " + self.paint("─" * fill, "muted")
         if note:
             line += " " + self.paint(note, tone)
-        return ["", line]
+        return ["", line] + below
 
     def rows(self, items, label_width=None):
-        """Строки «метка - значение». items: (метка, значение[, состояние])."""
+        """Строки «метка - значение». items: (метка, значение[, состояние]).
+
+        Длинное значение переносится под свой столбец. Метка длиннее своего
+        столбца занимает отдельную строку, значение идёт под ней.
+        """
         items = [(tuple(item) + ("", ""))[:3] for item in items]
         if label_width is None:
             label_width = min(24, max((len(str(item[0])) for item in items), default=0))
@@ -135,35 +163,109 @@ class KalimeraUi:
             lead = 2 if sign else 0
             width = max(16, self.width - label_width - 4 - lead)
             chunks = _ui_textwrap.wrap(str(value), width=width, break_on_hyphens=False) or [""]
+            label = str(label)
+            if len(label) > label_width:
+                for piece in self.wrap(label, max(16, self.width - 2)):
+                    lines.append("  " + self.paint(piece, "muted"))
+                label = ""
             for index, chunk in enumerate(chunks):
-                name = self.fit(label, label_width) if index == 0 else ""
+                name = label if index == 0 else ""
                 prefix = (sign + " ") if sign and index == 0 else " " * lead
                 text = self.paint(chunk, status) if status in ("WARN", "FAIL", "REBOOT", "OFF") else chunk
                 lines.append("  " + self.paint(name.ljust(label_width), "muted") + "  " + prefix + text)
         return lines
 
-    def table(self, headers, rows):
-        """Таблица без рамок. Ячейка - текст или пара (текст, состояние)."""
-        cells = [[cell if isinstance(cell, tuple) else (cell, "") for cell in row] for row in rows]
-        widths = [len(str(head)) for head in headers]
+    def table(self, headers, rows, after=None):
+        """Таблица без рамок. Ячейка - текст или пара (текст, состояние).
+
+        Таблица шире экрана не обрезается, и короткие столбцы (дата, имя,
+        число) не сужаются. Место уступает самый широкий столбец:
+
+        - если рядом с остальными ему хватает места, его текст переносится по
+          словам на следующие строки под тот же столбец; остальные столбцы в
+          строках продолжения пусты, и начало записи видно по первому столбцу;
+        - если места рядом мало, столбец выходит из сетки: его значение идёт
+          под записью отдельной строкой с отступом и названием столбца.
+
+        Запись может занять несколько строк экрана, поэтому пояснения под
+        записью передаются в after - по списку готовых строк на запись.
+        """
+        count = len(headers)
+        heads = [str(head) for head in headers]
+        cells = [
+            ([cell if isinstance(cell, tuple) else (cell, "") for cell in row] + [("", "")] * count)[:count]
+            for row in rows
+        ]
+        widths = [len(head) for head in heads]
+        words = [max((len(word) for word in head.split()), default=0) for head in heads]
         for row in cells:
             for index, (text, _status) in enumerate(row):
                 widths[index] = max(widths[index], len(str(text)))
-        over = sum(widths) + 2 * (len(widths) - 1) + 2 - self.width
-        while over > 0 and max(widths) > 6:
-            # Ужимается самый широкий столбец: остальные остаются читаемыми.
-            index = widths.index(max(widths))
-            cut = min(over, widths[index] - 6)
-            widths[index] -= cut
-            over -= cut
-        head = "  ".join(self.fit(head, size).ljust(size) for head, size in zip(headers, widths))
-        lines = ["  " + self.paint(head.rstrip(), "muted")]
-        for row in cells:
-            parts = []
-            for (text, status), size in zip(row, widths):
-                shown = self.fit(text, size).ljust(size)
-                parts.append(self.paint(shown, status) if status else shown)
-            lines.append("  " + "  ".join(parts))
+                words[index] = max(words[index], max((len(word) for word in str(text).split()), default=0))
+        natural = list(widths)
+        limit = self.width - 2
+        grid, below = list(range(count)), []
+
+        def taken(columns):
+            return sum(widths[index] for index in columns) + 2 * (len(columns) - 1)
+
+        while len(grid) > 1 and taken(grid) > limit:
+            widest = max(grid, key=lambda index: (widths[index], index))
+            room = limit - (taken(grid) - widths[widest])
+            # Рядом с остальными столбец остаётся, если ни одно его слово не
+            # придётся делить, а самая длинная ячейка займёт до трёх строк.
+            if room >= 24 and room >= words[widest] and natural[widest] <= 3 * room:
+                widths[widest] = room
+                break
+            grid.remove(widest)
+            below.append(widest)
+        if grid and taken(grid) > limit:
+            widths[grid[0]] = max(1, limit)
+        below.sort()
+
+        def physical(texts, tones, whole):
+            # Одна строка экрана на каждый уровень переноса ячеек записи.
+            wrapped = [self.wrap(texts[index], widths[index]) for index in grid]
+            result = []
+            for level in range(max((len(chunks) for chunks in wrapped), default=1)):
+                parts = []
+                for chunks, index in zip(wrapped, grid):
+                    shown = (chunks[level] if level < len(chunks) else "").ljust(widths[index])
+                    tone = tones[index]
+                    parts.append(self.paint(shown, tone) if tone and (level == 0 or shown.strip()) else shown)
+                line = "  ".join(parts)
+                result.append("  " + (self.paint(line.rstrip(), whole) if whole else line))
+            return result
+
+        def under(texts, tones):
+            # Столбцы вне сетки: под записью, с названием столбца.
+            result = []
+            for index in below:
+                text = str(texts[index])
+                if not text.strip():
+                    continue
+                label = heads[index] + ":"
+                lead = 6 + len(label) + 1
+                if self.width - lead < 16:
+                    result.append("      " + self.paint(label, "muted"))
+                    lead = 8
+                    chunks = [""] + self.wrap(text, max(8, self.width - lead))
+                else:
+                    chunks = self.wrap(text, self.width - lead)
+                for level, chunk in enumerate(chunks):
+                    if level == 0 and not chunk:
+                        continue
+                    start = "      " + self.paint(label, "muted") + " " if level == 0 else " " * lead
+                    result.append(start + (self.paint(chunk, tones[index]) if tones[index] else chunk))
+            return result
+
+        lines = physical(heads, [""] * count, "muted")
+        for number, row in enumerate(cells):
+            texts = [text for text, _status in row]
+            tones = [status for _text, status in row]
+            lines += physical(texts, tones, "") + under(texts, tones)
+            if after is not None and number < len(after):
+                lines += list(after[number])
         return lines
 
     def box(self, status, title, lines=()):
@@ -197,7 +299,8 @@ class KalimeraUi:
         return self.paint("█" * filled, "brand") + self.paint("░" * (width - filled), "muted")
 
     def hint(self, text):
-        return ["  " + self.paint("→ " + str(text), "muted")]
+        chunks = self.wrap("→ " + str(text), max(16, self.width - 4))
+        return ["  " + self.paint(chunks[0], "muted")] + ["    " + self.paint(chunk, "muted") for chunk in chunks[1:]]
 
     def note(self, status, text):
         """Одна мысль с отметкой состояния: итог действия, предупреждение, пояснение."""
@@ -645,7 +748,15 @@ def persist_protected_state() -> None:
     seal_integrity()
 
 
+# Перезапускала ли эта команда Xray: откату нужно знать, работает ли служба уже
+# на новой конфигурации (см. откат в main).
+XRAY_RESTARTED = False
+
+
 def restart_xray() -> None:
+    global XRAY_RESTARTED
+    # Отметка ставится до команды: прерванный перезапуск мог уже состояться.
+    XRAY_RESTARTED = True
     subprocess.run([SYSTEMCTL, "restart", SERVICE], check=True)
 
 
@@ -1591,7 +1702,15 @@ def list_screen(ui: KalimeraUi, users: list, settings: dict, document: dict | No
     return out + [""] + ui.box(status, f"vless-user: пользователей {len(users)}", hints)
 
 
-def load_reserves(sources: list, settings: dict) -> list:
+def read_reserves(sources: list) -> list:
+    """Профили резервов команды auto из файлов и stdin - до общего замка команды.
+
+    Раньше они читались уже под замком. Пока оператор не закончил ввод
+    (vless-user auto ИМЯ -), пока висело соединение ssh или молчал файл-канал,
+    на FRONT ждали все остальные команды vless-user: уборка открытых ссылок,
+    сборка подписок, приём списка с ENTRY, sync из deploy и из
+    самовосстановления, меню.
+    """
     if len(sources) > AUTO_MAX_RESERVES:
         fail(
             f"Резервов не больше {AUTO_MAX_RESERVES} (всего {AUTO_MAX_RESERVES + 1} "
@@ -1604,6 +1723,13 @@ def load_reserves(sources: list, settings: dict) -> list:
     profiles = [profile for source in sources for profile in read_reserve_profiles(source)]
     if len(profiles) > AUTO_MAX_RESERVES:
         fail(f"Резервов не больше {AUTO_MAX_RESERVES} (всего {AUTO_MAX_RESERVES + 1} каскадов).", 2)
+    return profiles
+
+
+def load_reserves(sources: list, settings: dict, profiles: list | None = None) -> list:
+    """Выходы резервных каскадов. profiles - профили, уже прочитанные до общего замка."""
+    if profiles is None:
+        profiles = read_reserves(sources)
     reserves = [
         reserve_outbound(profile, settings, reserve_tag(position))
         for position, profile in enumerate(profiles, 1)
@@ -3601,6 +3727,10 @@ def receive_client_direct(users: list, seal: bool, encoded: bool = False, raw: b
 # каскадами нет.
 
 LOCK_FILE = Path("/run/kalimera-vless-user.lock")
+# Сколько секунд команда ждёт общий замок. Больше, чем длятся обычные команды
+# (перезапуск Xray, запечатывание, vless-user bucket on), и меньше сроков тех, кто
+# вызывает vless-user: меню с ENTRY ждёт 240 с, служба уборки ссылок - 5 минут.
+LOCK_WAIT_SECONDS = 180
 BATCH_MAX_NAMES = 50
 BUNDLE_BEGIN = "-----BEGIN KALIMERA VLESS RESERVES-----"
 BUNDLE_END = "-----END KALIMERA VLESS RESERVES-----"
@@ -4588,6 +4718,12 @@ def command_bucket(settings: dict, action: str, hours: int | None) -> int:
     return result.returncode
 
 
+def lock_wait_expired(_signal: int, _frame: object) -> None:
+    """Общий замок не освободился за LOCK_WAIT_SECONDS: отказ вместо ожидания без срока."""
+    fail(f"Другая команда vless-user на этом сервере не закончилась за {LOCK_WAIT_SECONDS} с: эта команда не "
+         "выполнена, ничего не изменено. Повторите позже. Какая команда выполняется: pgrep -af vless-user.")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(prog="vless-user")
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -4704,8 +4840,19 @@ def main() -> int:
     received = read_client_direct_input(args.base64) if args.command == "client-direct-receive" else None
     pasted = read_bundle_text() if args.command == "bundle-import" else None
     typed = read_announce_text() if args.command == "announce" and args.action == "set" and not args.words else None
+    # Резервы команды auto - тоже до замка (read_reserves). С --forget их нет.
+    offered = read_reserves(args.reserve) if args.command == "auto" and args.reserve and not args.forget else None
     with LOCK_FILE.open("w", encoding="utf-8") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+        # Замок ждут не дольше LOCK_WAIT_SECONDS. Раньше срока не было: за командой,
+        # которая не заканчивалась, молча висели уборка ссылок, сборка подписок,
+        # deploy, самовосстановление и меню. Ожидание прерывает сигнал таймера.
+        previous_alarm = signal.signal(signal.SIGALRM, lock_wait_expired)
+        signal.alarm(LOCK_WAIT_SECONDS)
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        finally:
+            signal.alarm(0)
+            signal.signal(signal.SIGALRM, previous_alarm)
         state = load_json(USERS_FILE)
         settings = load_json(SETTINGS_FILE)
         users = validate_state(state, settings)
@@ -4800,7 +4947,7 @@ def main() -> int:
                 return 0
             if not args.reserve:
                 fail("vless-user auto ИМЯ ФАЙЛ...: нужен хотя бы один профиль резервного каскада", 2)
-            reserves = load_reserves(args.reserve, settings)
+            reserves = load_reserves(args.reserve, settings, offered)
             print_auto_export(record, settings, reserves, args.direct)
             say(
                 "INFO",
@@ -4999,14 +5146,25 @@ def main() -> int:
                 raise
             atomic_write(USERS_FILE, previous_state, 0o600, (0, 0))
             if previous_config is not None:
-                account = pwd.getpwnam(XRAY_USER)
-                atomic_write(
-                    ACTIVE_CONFIG,
-                    previous_config,
-                    0o640,
-                    (0, account.pw_gid),
-                )
-                subprocess.run([SYSTEMCTL, "try-restart", SERVICE], check=False)
+                # Конфигурация Xray возвращается, только если команда успела её
+                # заменить, а служба перезапускается, только если она уже работает
+                # на новой. Раньше откат всегда переписывал файл и перезапускал
+                # Xray: сбой записи реестра, отклонённый кандидат конфигурации или
+                # Ctrl+C до первого изменения обрывали сессии всех устройств.
+                try:
+                    replaced = ACTIVE_CONFIG.read_bytes() != previous_config
+                except OSError:
+                    replaced = True
+                if replaced:
+                    account = pwd.getpwnam(XRAY_USER)
+                    atomic_write(
+                        ACTIVE_CONFIG,
+                        previous_config,
+                        0o640,
+                        (0, account.pw_gid),
+                    )
+                if XRAY_RESTARTED:
+                    subprocess.run([SYSTEMCTL, "try-restart", SERVICE], check=False)
             if previous_bucket is not None and BUCKET_CONFIG.read_bytes() != previous_bucket:
                 # Конфигурация службы канала собрана из того же реестра: возвращается вместе с ним.
                 atomic_write(BUCKET_CONFIG, previous_bucket, 0o640, (0, pwd.getpwnam(XRAY_USER).pw_gid))

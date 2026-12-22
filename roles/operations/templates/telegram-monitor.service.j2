@@ -5,6 +5,9 @@ Wants=network-online.target
 
 [Service]
 Type=oneshot
+# Срок на проверку и отправку. Таймер взводится после окончания службы: без
+# срока зависший запуск молча останавливал все оповещения сервера.
+TimeoutStartSec=20min
 ExecStart={{ awg_telegram_monitor_path }}
 User=root
 Group=root

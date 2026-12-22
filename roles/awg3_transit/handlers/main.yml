@@ -4,3 +4,13 @@
     argv: ["{{ awg3_transit_restart_path }}"]
   changed_when: true
   when: awg3_transit_enabled | bool
+
+# Отметку «файл установлен, служба ещё не перезапущена» ставит задача перед
+# установкой конфигурации (tasks/main.yml). Снимается она только здесь, после
+# перезапуска: если запуск остановился раньше, следующий увидит её и
+# перезапустит службу, хотя разницы в файлах уже нет.
+- name: Снятие отметки службы AWG 3+, ждавшей перезапуска
+  ansible.builtin.file:
+    path: "{{ awg_restart_pending_marker | default('/run/awg-restart-pending') }}.{{ awg3_transit_interface }}"
+    state: absent
+  listen: Перезапуск межсерверного AWG 3+

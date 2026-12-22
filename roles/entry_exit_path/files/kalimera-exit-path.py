@@ -136,11 +136,26 @@ class KalimeraUi:
 
     @staticmethod
     def fit(text, width):
-        """Обрезать строку до ширины: длинное значение не должно ломать вёрстку."""
+        """Обрезать строку до ширины. Только для строк, которые обязаны занять
+        одну строку экрана (перерисовка на месте); сведения так не выводятся:
+        для них есть wrap() и перенос в rows() и table()."""
         text = str(text)
         if width <= 0:
             return ""
         return text if len(text) <= width else text[: max(0, width - 1)] + "…"
+
+    @staticmethod
+    def wrap(text, width):
+        """Разбить текст на строки не шире width. Ничего не отбрасывается:
+        слова переносятся целиком, слово длиннее строки делится."""
+        text = str(text)
+        width = max(1, int(width))
+        if len(text) <= width and "\n" not in text:
+            return [text]
+        chunks = []
+        for part in text.split("\n"):
+            chunks += _ui_textwrap.wrap(part, width=width, break_on_hyphens=False) or [""]
+        return chunks
 
     def mark(self, status):
         if status not in self.MARKS:
@@ -160,18 +175,30 @@ class KalimeraUi:
         return [line, self.paint("━" * self.width, "muted")]
 
     def section(self, title, note="", tone="muted"):
-        """Заголовок раздела: пустая строка, название и линия до правого края."""
+        """Заголовок раздела: пустая строка, название и линия до правого края.
+
+        Заметка стоит справа на линии; если она там не помещается, то идёт
+        целиком отдельными строками под названием раздела.
+        """
         title = self.fit(title, self.width - 5)
-        note = self.fit(note, max(0, self.width - len(title) - 8))
+        note = str(note)
+        below = []
+        if len(note) > max(0, self.width - len(title) - 8):
+            below = ["  " + self.paint(chunk, tone) for chunk in self.wrap(note, max(16, self.width - 2))]
+            note = ""
         tail = f" {note}" if note else ""
         fill = max(2, self.width - len(title) - len(tail) - 3)
         line = self.paint("▌ ", "brand") + self.paint(title, "title") + " " + self.paint("─" * fill, "muted")
         if note:
             line += " " + self.paint(note, tone)
-        return ["", line]
+        return ["", line] + below
 
     def rows(self, items, label_width=None):
-        """Строки «метка - значение». items: (метка, значение[, состояние])."""
+        """Строки «метка - значение». items: (метка, значение[, состояние]).
+
+        Длинное значение переносится под свой столбец. Метка длиннее своего
+        столбца занимает отдельную строку, значение идёт под ней.
+        """
         items = [(tuple(item) + ("", ""))[:3] for item in items]
         if label_width is None:
             label_width = min(24, max((len(str(item[0])) for item in items), default=0))
@@ -181,35 +208,109 @@ class KalimeraUi:
             lead = 2 if sign else 0
             width = max(16, self.width - label_width - 4 - lead)
             chunks = _ui_textwrap.wrap(str(value), width=width, break_on_hyphens=False) or [""]
+            label = str(label)
+            if len(label) > label_width:
+                for piece in self.wrap(label, max(16, self.width - 2)):
+                    lines.append("  " + self.paint(piece, "muted"))
+                label = ""
             for index, chunk in enumerate(chunks):
-                name = self.fit(label, label_width) if index == 0 else ""
+                name = label if index == 0 else ""
                 prefix = (sign + " ") if sign and index == 0 else " " * lead
                 text = self.paint(chunk, status) if status in ("WARN", "FAIL", "REBOOT", "OFF") else chunk
                 lines.append("  " + self.paint(name.ljust(label_width), "muted") + "  " + prefix + text)
         return lines
 
-    def table(self, headers, rows):
-        """Таблица без рамок. Ячейка - текст или пара (текст, состояние)."""
-        cells = [[cell if isinstance(cell, tuple) else (cell, "") for cell in row] for row in rows]
-        widths = [len(str(head)) for head in headers]
+    def table(self, headers, rows, after=None):
+        """Таблица без рамок. Ячейка - текст или пара (текст, состояние).
+
+        Таблица шире экрана не обрезается, и короткие столбцы (дата, имя,
+        число) не сужаются. Место уступает самый широкий столбец:
+
+        - если рядом с остальными ему хватает места, его текст переносится по
+          словам на следующие строки под тот же столбец; остальные столбцы в
+          строках продолжения пусты, и начало записи видно по первому столбцу;
+        - если места рядом мало, столбец выходит из сетки: его значение идёт
+          под записью отдельной строкой с отступом и названием столбца.
+
+        Запись может занять несколько строк экрана, поэтому пояснения под
+        записью передаются в after - по списку готовых строк на запись.
+        """
+        count = len(headers)
+        heads = [str(head) for head in headers]
+        cells = [
+            ([cell if isinstance(cell, tuple) else (cell, "") for cell in row] + [("", "")] * count)[:count]
+            for row in rows
+        ]
+        widths = [len(head) for head in heads]
+        words = [max((len(word) for word in head.split()), default=0) for head in heads]
         for row in cells:
             for index, (text, _status) in enumerate(row):
                 widths[index] = max(widths[index], len(str(text)))
-        over = sum(widths) + 2 * (len(widths) - 1) + 2 - self.width
-        while over > 0 and max(widths) > 6:
-            # Ужимается самый широкий столбец: остальные остаются читаемыми.
-            index = widths.index(max(widths))
-            cut = min(over, widths[index] - 6)
-            widths[index] -= cut
-            over -= cut
-        head = "  ".join(self.fit(head, size).ljust(size) for head, size in zip(headers, widths))
-        lines = ["  " + self.paint(head.rstrip(), "muted")]
-        for row in cells:
-            parts = []
-            for (text, status), size in zip(row, widths):
-                shown = self.fit(text, size).ljust(size)
-                parts.append(self.paint(shown, status) if status else shown)
-            lines.append("  " + "  ".join(parts))
+                words[index] = max(words[index], max((len(word) for word in str(text).split()), default=0))
+        natural = list(widths)
+        limit = self.width - 2
+        grid, below = list(range(count)), []
+
+        def taken(columns):
+            return sum(widths[index] for index in columns) + 2 * (len(columns) - 1)
+
+        while len(grid) > 1 and taken(grid) > limit:
+            widest = max(grid, key=lambda index: (widths[index], index))
+            room = limit - (taken(grid) - widths[widest])
+            # Рядом с остальными столбец остаётся, если ни одно его слово не
+            # придётся делить, а самая длинная ячейка займёт до трёх строк.
+            if room >= 24 and room >= words[widest] and natural[widest] <= 3 * room:
+                widths[widest] = room
+                break
+            grid.remove(widest)
+            below.append(widest)
+        if grid and taken(grid) > limit:
+            widths[grid[0]] = max(1, limit)
+        below.sort()
+
+        def physical(texts, tones, whole):
+            # Одна строка экрана на каждый уровень переноса ячеек записи.
+            wrapped = [self.wrap(texts[index], widths[index]) for index in grid]
+            result = []
+            for level in range(max((len(chunks) for chunks in wrapped), default=1)):
+                parts = []
+                for chunks, index in zip(wrapped, grid):
+                    shown = (chunks[level] if level < len(chunks) else "").ljust(widths[index])
+                    tone = tones[index]
+                    parts.append(self.paint(shown, tone) if tone and (level == 0 or shown.strip()) else shown)
+                line = "  ".join(parts)
+                result.append("  " + (self.paint(line.rstrip(), whole) if whole else line))
+            return result
+
+        def under(texts, tones):
+            # Столбцы вне сетки: под записью, с названием столбца.
+            result = []
+            for index in below:
+                text = str(texts[index])
+                if not text.strip():
+                    continue
+                label = heads[index] + ":"
+                lead = 6 + len(label) + 1
+                if self.width - lead < 16:
+                    result.append("      " + self.paint(label, "muted"))
+                    lead = 8
+                    chunks = [""] + self.wrap(text, max(8, self.width - lead))
+                else:
+                    chunks = self.wrap(text, self.width - lead)
+                for level, chunk in enumerate(chunks):
+                    if level == 0 and not chunk:
+                        continue
+                    start = "      " + self.paint(label, "muted") + " " if level == 0 else " " * lead
+                    result.append(start + (self.paint(chunk, tones[index]) if tones[index] else chunk))
+            return result
+
+        lines = physical(heads, [""] * count, "muted")
+        for number, row in enumerate(cells):
+            texts = [text for text, _status in row]
+            tones = [status for _text, status in row]
+            lines += physical(texts, tones, "") + under(texts, tones)
+            if after is not None and number < len(after):
+                lines += list(after[number])
         return lines
 
     def box(self, status, title, lines=()):
@@ -243,7 +344,8 @@ class KalimeraUi:
         return self.paint("█" * filled, "brand") + self.paint("░" * (width - filled), "muted")
 
     def hint(self, text):
-        return ["  " + self.paint("→ " + str(text), "muted")]
+        chunks = self.wrap("→ " + str(text), max(16, self.width - 4))
+        return ["  " + self.paint(chunks[0], "muted")] + ["    " + self.paint(chunk, "muted") for chunk in chunks[1:]]
 
     def note(self, status, text):
         """Одна мысль с отметкой состояния: итог действия, предупреждение, пояснение."""
@@ -383,6 +485,13 @@ class Config:
         # (см. reserve_resolvers): до резолвера закрытого туннеля запрос не дойдёт.
         self.dns_names: list[str] | None = None
         self.notify_command = [str(part) for part in document.get("notify_command", [])]
+        # Сообщения, которые проверка отправит после записи состояния, и срок
+        # (time.monotonic), до которого служба успевает их отправить; None - срока
+        # нет: команду запустил оператор (см. notify_within).
+        self.pending_notices: list[str] = []
+        self.notify_deadline: float | None = None
+        # Проверку запустил таймер службы (command_tick), а не команда оператора.
+        self.scheduled = False
         # Транспорты туннеля (см. раздел "Транспорт" ниже). Работавший транспорт
         # меняется после стольких секунд без ответа; только что выбранному даётся
         # больше: сторож на EXIT открывает его не сразу. Сторожу нужно 75 с
@@ -1207,6 +1316,12 @@ def record_probe(
         entry["latency_hours"] = add_to_bucket(
             bucket_items(entry.get("latency_hours"), hour, LATENCY_HOURS), hour, tick_ms
         )
+    # Плановая проверка прямого транспорта прерывает путь намеренно. Молчание за
+    # её время в счёт потерь не идёт: иначе 15 проверок без ответа давали бы 25%
+    # «потерь» за десять минут, и правило ухода с теряющего пути уводило бы
+    # трафик с исправного пути вслед за каждой ночной проверкой.
+    if len(answered) < cfg.quorum and trial_silence(entry, now):
+        return
     # Потери считаются только пока путь отвечает. Проверка, на которой путь не
     # ответил совсем, - отказ: его показывает счётчик неудач. Найдено на рабочем
     # каскаде: пока deploy настраивал новый резервный EXIT, туннель на ENTRY уже
@@ -1418,10 +1533,13 @@ def ensure_transport(cfg: Config, name: str, transport: str) -> None:
         if not unit:
             continue
         running = run_quiet(["systemctl", "is-active", "--quiet", unit]) == 0
+        # Срок короче срока самой проверки (TimeoutStartSec=60): systemctl, который
+        # не вернулся, не должен обрывать проверку до записи состояния. Задание
+        # systemd при этом не отменяется и доходит до конца само.
         if item["name"] == transport and not running:
-            run_quiet(["systemctl", "start", unit], timeout=60)
+            run_quiet(["systemctl", "start", unit], timeout=TRANSPORT_UNIT_TIMEOUT_SECONDS)
         elif item["name"] != transport and running:
-            run_quiet(["systemctl", "stop", unit], timeout=60)
+            run_quiet(["systemctl", "stop", unit], timeout=TRANSPORT_UNIT_TIMEOUT_SECONDS)
     if not transport:
         return
     key, endpoint = tunnel_endpoint(cfg, name)
@@ -1633,10 +1751,14 @@ def manage_transports(cfg: Config, state: dict, now: int) -> None:
             )
             log(message)
             # О плановой проверке прямого транспорта и об учениях не сообщается.
+            # Сообщение уходит после того, как транспорт применён и состояние
+            # записано (send_notices): отправка отсюда при молчащем Telegram
+            # занимала весь срок службы, проверку обрывал systemd, и транспорт так
+            # и не менялся - на каждой следующей проверке всё повторялось.
             if previous_worked and reason not in (
                 REASON_RETEST, REASON_TRANSPORT_DRILL, REASON_TRANSPORT_DRILL_END
             ):
-                notify(cfg, message)
+                cfg.pending_notices.append(message)
     # Сначала правила, потом адрес пира: пакет EXIT, пришедший между ними, вернул
     # бы туннель на прямой транспорт до следующей проверки. Правила нужны и без
     # запасного транспорта: ими закрыт туннель пути холодного резерва; после его
@@ -1752,6 +1874,16 @@ PORT_CREDIT_SECONDS = 120
 # Сообщение о причине: срок отправки и через сколько повторять неотправленное.
 NOTICE_TIMEOUT_SECONDS = 20
 NOTICE_RETRY_SECONDS = 300
+# Сколько секунд от начала проверки служба может тратить на отправку сообщений.
+# У проверки минута (TimeoutStartSec=60); отправка идёт после записи состояния,
+# но оборванная по сроку проверка оставляет службу в состоянии failed.
+NOTIFY_BUDGET_SECONDS = 40
+# Меньше стольких секунд на отправку - сообщение не отправляется совсем.
+NOTIFY_MIN_SECONDS = 3
+# Сообщение о переводе трафика получает столько секунд и сверх бюджета проверки.
+NOTIFY_FLOOR_SECONDS = 10
+# Срок systemctl start/stop службы запасного транспорта.
+TRANSPORT_UNIT_TIMEOUT_SECONDS = 20
 
 
 def first_healthy(state: dict, names: list[str]) -> str:
@@ -1992,6 +2124,16 @@ def on_trial(entry: dict, now: int) -> bool:
     return int(entry.get("trial_until") or 0) > now
 
 
+def trial_silence(entry: dict, now: int) -> bool:
+    """Молчит ли путь из-за идущей плановой проверки прямого транспорта.
+
+    Проверка идёт, и на нынешнем транспорте путь ещё не отвечал: это намеренный
+    перерыв, а не отказ. Путь, который после смены транспорта уже ответил и
+    замолчал снова, отказал по-настоящему, хотя срок проверки ещё не вышел.
+    """
+    return on_trial(entry, now) and not entry.get("transport_ok")
+
+
 def manage_source_ports(cfg: Config, state: dict, now: int, held: bool) -> None:
     """Сменить исходный порт путям, которые не отвечают на прямом транспорте."""
     # Во время deploy туннели останавливаются намеренно.
@@ -2210,18 +2352,19 @@ def notify_cause(cfg: Config, message: str) -> bool:
     Срок короче обычного: сообщений за одну проверку может быть несколько, а на
     всю проверку у службы минута.
     """
-    if not cfg.notify_command:
-        return True
-    return run_quiet(cfg.notify_command + [message], timeout=NOTICE_TIMEOUT_SECONDS) == 0
+    return notify_within(cfg, message, NOTICE_TIMEOUT_SECONDS)
 
 
 def send_notices(cfg: Config, state: dict, now: int, farewells: list[str]) -> None:
-    """Отправить сообщения о причинах отказа и о восстановлении.
+    """Отправить сообщения о смене транспорта, о причинах отказа и о восстановлении.
 
     Вызывается после записи состояния: если Telegram отвечает медленно и служба
     по сроку прервёт проверку, решения переключателя уже сохранены. Неотправленное
     сообщение о причине повторяется через NOTICE_RETRY_SECONDS.
     """
+    pending, cfg.pending_notices = cfg.pending_notices, []
+    for message in pending:
+        notify(cfg, message)
     for message in farewells:
         log(message)
         notify_cause(cfg, message)
@@ -3986,6 +4129,9 @@ def decide_fastest(state: dict, cfg: Config, now: int) -> tuple[str, str]:
     ):
         return source, failback_reason(source)
     if int(state["paths"][active]["fail"]) >= cfg.fail_threshold:
+        # Плановая проверка прямого транспорта - не отказ пути (см. decide).
+        if trial_silence(state["paths"][active], now):
+            return active, ""
         target = fastest_first(
             cfg, state, [name for name in cfg.others(active) if path_is_healthy(state, name)]
         )
@@ -4900,14 +5046,17 @@ def initial_title(initial: object) -> str:
     return initial_names(initial)[0]
 
 
-def forced_departure(cfg: Config, state: dict, target: str) -> str:
+def forced_departure(cfg: Config, state: dict, target: str, now: int | None = None) -> str:
     """Почему трафик уходит на target вынужденно; пусто, если уход не вынужденный.
 
     Вынужденный уход - действующий путь отказал или у него признаки деградации.
     Переход на заметно более быстрый путь, выбор пути, учение, работы и команды -
-    не вынужденные.
+    не вынужденные. Молчание пути на плановой проверке прямого транспорта отказом
+    не считается: испытательного срока за него путь не получает.
     """
-    if int(state["paths"][state["active"]]["fail"]) >= cfg.fail_threshold:
+    departing = state["paths"][state["active"]]
+    silent_by_plan = now is not None and trial_silence(departing, now)
+    if int(departing["fail"]) >= cfg.fail_threshold and not silent_by_plan:
         return "отказа"
     candidate = state.get("candidate")
     if (
@@ -5571,7 +5720,11 @@ def decide_works(state: dict, cfg: Config, now: int) -> tuple[str, str]:
             ):
                 return name, f"{REASON_WORKS_PREFIX}{SERVER_WORDS[busy]}"
         return busy, ""
-    if int(state["paths"][active]["fail"]) >= cfg.fail_threshold:
+    # Плановая проверка прямого транспорта - не отказ пути (см. decide): иначе во
+    # время работ ночная проверка увела бы трафик, возможно, на сервер под работами.
+    if int(state["paths"][active]["fail"]) >= cfg.fail_threshold and not trial_silence(
+        state["paths"][active], now
+    ):
         # Сначала другой свободный путь, если он есть; на сервер под работами -
         # только когда больше некуда.
         target = first_healthy(state, [name for name in free if name != active])
@@ -5607,6 +5760,16 @@ def decide(state: dict, mode: str, cfg: Config, now: int) -> tuple[str, str]:
     if cfg.fastest:
         return decide_fastest(state, cfg, now)
     home_rank = transport_rank(cfg, state, home)
+    # Плановая проверка прямого транспорта у пути с трафиком прерывает его
+    # намеренно и ненадолго (trial_until): причина отказа в это время не
+    # определяется, исходный порт не меняется - и трафик с пути не уходит. Раньше
+    # правило «не отвечает» об этой проверке не знало: когда UDP закрыт ко всем
+    # EXIT, каждую ночь трафик уходил на резерв с сообщением об отказе и через
+    # 15 минут возвращался, дважды обрывая соединения и меняя внешний адрес.
+    # Если путь не ответил и после срока проверки, действует обычное правило; оно
+    # же действует, когда путь на нынешнем транспорте уже отвечал и замолчал снова.
+    if trial_silence(state["paths"][active], now):
+        return active, ""
     if active == home:
         if int(usual["fail"]) >= cfg.fail_threshold:
             away = first_healthy(state, cfg.reserves)
@@ -5837,15 +6000,44 @@ def flush_dns_infra(cfg: Config) -> None:
         run_quiet([control, "flush_infra", "all"])
 
 
+def notify_within(cfg: Config, message: str, limit: int, floor: int = 0) -> bool:
+    """Отправить сообщение не дольше limit секунд и не позже срока проверки.
+
+    True - сообщение ушло (или отправлять некуда). У проверки службы на всё
+    минута: сообщения одной проверки делят NOTIFY_BUDGET_SECONDS, и то, на
+    которое времени не осталось, не отправляется - оно уже записано в журнал.
+    floor - наименьший срок, который сообщение получает и после исчерпанного
+    бюджета: сообщение о переводе трафика важнее аккуратного окончания службы.
+    У команды оператора срока проверки нет (cfg.notify_deadline is None).
+    """
+    if not cfg.notify_command:
+        return True
+    deadline = getattr(cfg, "notify_deadline", None)
+    if isinstance(deadline, (int, float)):
+        limit = max(floor, min(limit, int(deadline - time.monotonic())))
+        if limit < NOTIFY_MIN_SECONDS:
+            log("сообщение не отправлено: на отправку в этой проверке не осталось времени")
+            return False
+    return run_quiet(cfg.notify_command + [message], timeout=limit) == 0
+
+
 def notify(cfg: Config, message: str) -> None:
-    if cfg.notify_command:
-        run_quiet(cfg.notify_command + [message], timeout=45)
+    """Сообщение о переводе трафика или смене транспорта.
+
+    Первое сообщение проверки получает не меньше NOTIFY_FLOOR_SECONDS и сверх
+    бюджета: это сообщение о переводе трафика, оно отправляется раньше остальных.
+    Следующие укладываются в бюджет, иначе несколько сообщений подряд снова
+    заняли бы весь срок службы.
+    """
+    floor = 0 if getattr(cfg, "notify_floor_used", False) is True else NOTIFY_FLOOR_SECONDS
+    cfg.notify_floor_used = True
+    notify_within(cfg, message, 45, floor=floor)
 
 
 def apply_path(cfg: Config, state: dict, target: str, reason: str, now: int) -> bool:
     previous = state["active"]
     # До перевода: кандидат и счётчик неудач говорят, вынужденный ли уход.
-    forced = forced_departure(cfg, state, target) if cfg.fastest else ""
+    forced = forced_departure(cfg, state, target, now) if cfg.fastest else ""
     if not set_route(cfg, target):
         log(f"маршрут таблицы {cfg.table} не удалось перевести на {cfg.interface(target)}")
         return False
@@ -5894,6 +6086,14 @@ def apply_path(cfg: Config, state: dict, target: str, reason: str, now: int) -> 
 
 def tick(cfg: Config, now: int | None = None) -> dict:
     now = int(time.time()) if now is None else now
+    # Сообщения этой проверки отправляются после записи состояния. Срок на них есть
+    # только у проверки по таймеру: службу через минуту прерывает systemd. Команду
+    # оператора (use, prefer, drill, retest) никто не прерывает.
+    cfg.pending_notices = []
+    cfg.notify_floor_used = False
+    cfg.notify_deadline = (
+        time.monotonic() + NOTIFY_BUDGET_SECONDS if getattr(cfg, "scheduled", False) is True else None
+    )
     # Предпочитаемый путь читается до состояния: с него оно начинается.
     apply_selection(cfg)
     state = read_state(cfg)
@@ -6729,6 +6929,8 @@ def report_rows(cfg: Config, state: dict, mode: str, now: int) -> list[tuple[str
 
 
 def command_tick(cfg: Config, _args: argparse.Namespace) -> int:
+    # Проверка по таймеру: у службы минута на всё, сообщения укладываются в срок.
+    cfg.scheduled = True
     tick(cfg)
     return 0
 

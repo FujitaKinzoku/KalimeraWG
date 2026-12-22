@@ -3,7 +3,9 @@
 # запуске (entry_awg_changed_interfaces, см. tasks/manage_config.yml): клиенты
 # остальных интерфейсов и второй туннель до EXIT связь не теряют. Интерфейсы
 # между собой не связаны: у каждого своя таблица маршрутов выключена (Table =
-# off), а правила ENTRY после запуска интерфейса возвращает awg-entry-routing.
+# off), а правила ENTRY после запуска интерфейса сверяет awg-entry-routing. Сама
+# служба маршрутизации при перезапуске интерфейса не останавливается (Wants=, а
+# не Requires=): правила остальных интерфейсов и защита остаются на месте.
 # entry_awg_restart_changed_only: false возвращает прежнее поведение - при любом
 # изменении перезапускаются все интерфейсы.
 - name: "Перезапуск: ENTRY сервер - этап 1"
@@ -40,4 +42,16 @@
     - >-
       not (entry_awg_restart_changed_only | default(true) | bool)
       or entry_legacy_client_interface in (entry_awg_changed_interfaces | default([]))
+  listen: Перезапустить интерфейсы AWG ENTRY сервера
+
+# Отметка «файл установлен, интерфейс ещё не перезапущен» ставится перед
+# установкой файла (tasks/manage_config.yml) и снимается только здесь, после
+# перезапуска. Раньше запуск, остановленный между установкой и обработчиком,
+# оставлял интерфейс на прежних параметрах до перезагрузки сервера: следующий
+# запуск разницы в файлах уже не видел. Теперь он видит отметку.
+- name: "Снятие отметок интерфейсов ENTRY, ждавших перезапуска"
+  ansible.builtin.file:
+    path: "{{ awg_restart_pending_marker | default('/run/awg-restart-pending') }}.{{ item }}"
+    state: absent
+  loop: "{{ entry_awg_changed_interfaces | default([]) }}"
   listen: Перезапустить интерфейсы AWG ENTRY сервера
