@@ -96,6 +96,12 @@ ADDRESS_CHECK_ENABLED = False
 # Сколько секунд ждать передачу в одну сторону. Замершее соединение ssh закрывает
 # сам через 15 секунд тишины; срок нужен на случай, когда молчит сама команда.
 ADDRESS_CHECK_TIMEOUT = 90
+# Короткие проверки по SSH (вход, адрес сеанса) шли без срока и без проверки
+# связи: соединение, которое открылось и замерло, держало запуск бессрочно, а с
+# ним и блокировку deploy. Теперь замершее соединение ssh закрывает сам через 15
+# секунд тишины, а срок - на случай, когда ssh молчит ещё до входа на сервер.
+SSH_CHECK_TIMEOUT = 60
+SSH_ALIVE_OPTIONS = ("-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=3")
 
 
 def fail(message: str) -> None:
@@ -712,16 +718,17 @@ def ensure_mobile_awg3_vault_material(
     return True
 
 
-def update_production_vault(
+def updated_production_vault(
     production: Path,
     vault_password: Path,
     updates: dict[str, object] | None = None,
     remove: tuple[str, ...] = (),
-) -> bool:
-    """Записать или удалить значения в production Vault.
+    current: bytes | None = None,
+) -> bytes | None:
+    """Новое зашифрованное содержимое production Vault; None - менять нечего.
 
-    Возвращает True, если содержимое изменилось. Файл заменяется атомарно, значения
-    на экран не выводятся.
+    На диск ничего не пишется. current - содержимое Vault, подготовленное раньше
+    и ещё не записанное (InventoryWrites); без него читается файл.
     """
     vault_path = production / "group_vars" / "all" / "vault.yml"
     if not vault_path.is_file() or not vault_password.is_file():
@@ -731,7 +738,7 @@ def update_production_vault(
         fail("Файл пароля Ansible Vault пуст")
     vault_lib = VaultLib([("default", VaultSecret(vault_secret))])
     try:
-        document = yaml.safe_load(vault_lib.decrypt(vault_path.read_bytes()))
+        document = yaml.safe_load(vault_lib.decrypt(vault_path.read_bytes() if current is None else current))
     except Exception as error:
         fail(f"Не удалось расшифровать production Vault: {type(error).__name__}")
     if not isinstance(document, dict):
@@ -746,8 +753,25 @@ def update_production_vault(
             del document[key]
             changed = True
     if not changed:
+        return None
+    return vault_lib.encrypt(yaml.safe_dump(document, sort_keys=False).encode())
+
+
+def update_production_vault(
+    production: Path,
+    vault_password: Path,
+    updates: dict[str, object] | None = None,
+    remove: tuple[str, ...] = (),
+) -> bool:
+    """Записать или удалить значения в production Vault.
+
+    Возвращает True, если содержимое изменилось. Файл заменяется атомарно, значения
+    на экран не выводятся.
+    """
+    vault_path = production / "group_vars" / "all" / "vault.yml"
+    encrypted = updated_production_vault(production, vault_password, updates, remove)
+    if encrypted is None:
         return False
-    encrypted = vault_lib.encrypt(yaml.safe_dump(document, sort_keys=False).encode())
     temporary = vault_path.with_name(f".{vault_path.name}.{secrets.token_hex(8)}.tmp")
     try:
         secure_write(temporary, encrypted)
@@ -4541,6 +4565,10 @@ def enable_front_profile(production: Path, vault_password: Path) -> bool:
     )
     if not front_automation_source_ipv4:
         fail("FRONT не подтвердил исходный IPv4 управляющего SSH-сеанса")
+    # Vault и файлы inventory встают на место вместе: с адресом FRONT в entry.yml
+    # без самого сервера в hosts.yml следующий запуск создавал настройки FRONT
+    # для сервера, которого в каскаде нет.
+    writes = InventoryWrites()
     if front_user != "root":
         vault_path = production / "group_vars" / "all" / "vault.yml"
         vault_secret = vault_password.read_bytes().rstrip(b"\r\n")
@@ -4552,18 +4580,10 @@ def enable_front_profile(production: Path, vault_password: Path) -> bool:
         if not isinstance(vault_document, dict):
             fail("Production Vault должен содержать словарь переменных")
         vault_document["vault_front_become_password"] = front_password
-        encrypted = vault_lib.encrypt(
-            yaml.safe_dump(vault_document, sort_keys=False).encode("utf-8")
+        writes.data(
+            vault_path,
+            vault_lib.encrypt(yaml.safe_dump(vault_document, sort_keys=False).encode("utf-8")),
         )
-        temporary = vault_path.with_name(
-            f".{vault_path.name}.{secrets.token_hex(8)}.tmp"
-        )
-        try:
-            secure_write(temporary, encrypted)
-            os.replace(temporary, vault_path)
-            vault_path.chmod(0o600)
-        finally:
-            temporary.unlink(missing_ok=True)
     front_host_vars: dict[str, object] = {
         "ansible_host": front_host,
         "ansible_user": front_user,
@@ -4581,10 +4601,11 @@ def enable_front_profile(production: Path, vault_password: Path) -> bool:
     # после неверного пароля или недоступного сервера на ENTRY оставались
     # backend FRONT и правило UFW для сервера, которого в каскаде нет.
     if entry_changed:
-        yaml_write(entry_path, entry_vars)
-    yaml_write(front_path, front_vars)
+        writes.yaml_write(entry_path, entry_vars)
+    writes.yaml_write(front_path, front_vars)
     children["front"] = {"hosts": {"front-managed": front_host_vars}}
-    yaml_write(hosts_path, hosts_document)
+    writes.yaml_write(hosts_path, hosts_document)
+    writes.apply()
 
     print(
         "Production inventory обновлён: добавлен FRONT-релей "
@@ -4797,8 +4818,55 @@ class StandbyExitServer(NamedTuple):
     automation_source_ipv4: str = ""
 
 
-def ask_standby_exit_server(default_new_port: int, taken_addresses: set[str]) -> StandbyExitServer:
-    """Спросить адрес и вход нового резервного EXIT; на сервере ничего не меняется."""
+# Порт проверки адреса сервера по умолчанию (roles/security/defaults/main.yml).
+SECURITY_LIVENESS_PORT = 4434
+
+
+def exit_ssh_port_problem(settings: dict, current_port: int, managed_port: int, title: str) -> str:
+    """Почему SSH-порты EXIT не подходят каскаду; пустая строка - подходят.
+
+    Сторож транспорта на EXIT закрывает порт запасного транспорта, пока туннель
+    идёт прямым, а на порту проверки адреса EXIT отвечает ENTRY отказом. Раньше
+    первое сверялось только при включении транспорта и замене EXIT, второе - нигде:
+    третий EXIT с таким портом терял SSH с ENTRY, а deploy останавливался на
+    проверке роли security, когда inventory и Vault уже были изменены.
+    settings - переменные inventory (all и exit); title - чей порт, в родительном
+    падеже.
+    """
+
+    def port_of(key: str, default: int) -> int:
+        try:
+            return int(settings.get(key, default))
+        except (TypeError, ValueError):
+            # Значение задано шаблоном: его сверит роль во время deploy.
+            return 0
+
+    ports = {current_port, managed_port}
+    tls_port = port_of("transit_tls_port", 443)
+    if settings.get("transit_tls_enabled") and tls_port in ports:
+        return (
+            f"Порт SSH {title} совпадает с TCP-портом запасного транспорта "
+            f"({tls_port}): сторож транспорта закрыл бы SSH. "
+            "Выберите другой управляемый SSH-порт."
+        )
+    liveness_port = port_of("security_liveness_port", SECURITY_LIVENESS_PORT)
+    if settings.get("security_liveness_enabled", True) is not False and liveness_port in ports:
+        return (
+            f"Порт SSH {title} совпадает с портом проверки адреса сервера ({liveness_port}): "
+            "на этом порту EXIT отвечает ENTRY отказом, и deploy с ним не пройдёт. "
+            "Нужен другой SSH-порт."
+        )
+    return ""
+
+
+def ask_standby_exit_server(
+    default_new_port: int, taken_addresses: set[str], settings: dict | None = None
+) -> StandbyExitServer:
+    """Спросить адрес и вход нового резервного EXIT; на сервере ничего не меняется.
+
+    settings - переменные inventory, с которыми сверяются SSH-порты сервера
+    (exit_ssh_port_problem); в мастере чистой установки inventory ещё нет.
+    """
     standby_host = prompt("IP-адрес или DNS-имя резервного EXIT")
     if not standby_host:
         fail("Необходимо указать адрес резервного EXIT")
@@ -4811,6 +4879,9 @@ def ask_standby_exit_server(default_new_port: int, taken_addresses: set[str]) ->
     standby_new_port = prompt_port("Новый управляемый SSH-порт резервного EXIT", default_new_port)
     if standby_new_port < 1024:
         fail("Управляемый SSH-порт резервного EXIT должен находиться в диапазоне 1024–65535")
+    port_problem = exit_ssh_port_problem(settings or {}, standby_port, standby_new_port, "резервного EXIT")
+    if port_problem:
+        fail(port_problem)
     show_control_key_hint(Path.home() / ".ssh" / "awg-iac-production.pub")
     standby_password = prompt_secret(
         "Пароль SSH резервного EXIT (ввод скрыт; Enter - на сервере уже стоит управляющий ключ): "
@@ -4897,7 +4968,9 @@ def enable_standby_exit(
             "cyan",
         )
         server = ask_standby_exit_server(
-            int(exit_hosts["exit-managed"].get("ssh_listen_port", 56777)), taken_addresses
+            int(exit_hosts["exit-managed"].get("ssh_listen_port", 56777)),
+            taken_addresses,
+            {**load_yaml(all_path), **exit_vars},
         )
     elif server.ipv4 in taken_addresses:
         fail("Этот адрес уже занят другим сервером каскада: резервному EXIT нужен отдельный сервер")
@@ -4982,7 +5055,10 @@ def enable_standby_exit(
     }
     if standby_user != "root":
         vault_updates["vault_exit_standby_become_password"] = standby_password
-    update_production_vault(production, vault_password, vault_updates)
+    # Vault и три файла inventory встают на место вместе: с признаком резервного
+    # EXIT без сервера в hosts.yml ENTRY поднял бы туннель до сервера, которого нет.
+    writes = InventoryWrites()
+    writes.vault(production, vault_password, vault_updates)
 
     entry_vars.update(
         {
@@ -4998,7 +5074,7 @@ def enable_standby_exit(
             "entry_standby_exit_obfuscation": profile,
         }
     )
-    yaml_write(entry_path, entry_vars)
+    writes.yaml_write(entry_path, entry_vars)
 
     standby_vars: dict[str, object] = {
         # Адрес, а не имя: по нему же остальные серверы ограничивают выдачу своей
@@ -5035,14 +5111,15 @@ def enable_standby_exit(
     if standby_user != "root":
         standby_vars["ansible_become_password"] = "{{ vault_exit_standby_become_password }}"
     children["exit"]["hosts"][STANDBY_EXIT_HOST] = standby_vars
-    yaml_write(hosts_path, hosts_document)
+    writes.yaml_write(hosts_path, hosts_document)
 
     # Новый сервер проходит тот же двухшаговый переход SSH, что и при установке:
     # сначала работают оба порта и root, затем вход остаётся только у kalimera.
     all_vars = load_yaml(all_path)
     if all_vars.get("security_finalize_admin_access") is not False:
         all_vars["security_finalize_admin_access"] = False
-        yaml_write(all_path, all_vars)
+        writes.yaml_write(all_path, all_vars)
+    writes.apply()
 
     inventory_updated(
         "Production inventory обновлён: добавлен резервный EXIT "
@@ -5182,13 +5259,15 @@ def disable_standby_exit(production: Path, vault_password: Path) -> bool:
         print("Резервный EXIT оставлен подключённым.")
         raise SystemExit(0)
 
+    # Файлы inventory и Vault встают на место вместе, а не по одному.
+    writes = InventoryWrites()
     if host_present:
         del hosts_document["all"]["children"]["exit"]["hosts"][STANDBY_EXIT_HOST]
-        yaml_write(hosts_path, hosts_document)
+        writes.yaml_write(hosts_path, hosts_document)
     if entry_keys:
         for key in entry_keys:
             del entry_vars[key]
-        yaml_write(entry_path, entry_vars)
+        writes.yaml_write(entry_path, entry_vars)
     # Холодный резерв без резервного EXIT не имеет смысла, а на основном EXIT по
     # этой переменной awg-health перестал бы ждать свежего рукопожатия.
     # Обратную проверку читает переключатель путей: без него программа на
@@ -5199,8 +5278,9 @@ def disable_standby_exit(production: Path, vault_password: Path) -> bool:
         if stale_keys:
             for key in stale_keys:
                 del all_vars[key]
-            yaml_write(all_vars_path, all_vars)
-    update_production_vault(production, vault_password, remove=STANDBY_EXIT_VAULT_KEYS)
+            writes.yaml_write(all_vars_path, all_vars)
+    writes.vault(production, vault_password, remove=STANDBY_EXIT_VAULT_KEYS)
+    writes.apply()
     ports = {
         int(standby.get(key) or 22) for key in ("ansible_port", "ssh_listen_port")
     }
@@ -5251,8 +5331,13 @@ def third_exit_carries_traffic(entry_vars: dict) -> bool:
         return False
 
 
-def ask_third_exit_server(default_new_port: int, taken_addresses: set[str]) -> StandbyExitServer:
-    """Спросить адрес и вход нового третьего EXIT; на сервере ничего не меняется."""
+def ask_third_exit_server(
+    default_new_port: int, taken_addresses: set[str], settings: dict | None = None
+) -> StandbyExitServer:
+    """Спросить адрес и вход нового третьего EXIT; на сервере ничего не меняется.
+
+    settings - как у ask_standby_exit_server: с ними сверяются SSH-порты сервера.
+    """
     host = prompt("IP-адрес или DNS-имя третьего EXIT")
     if not host:
         fail("Необходимо указать адрес третьего EXIT")
@@ -5265,6 +5350,9 @@ def ask_third_exit_server(default_new_port: int, taken_addresses: set[str]) -> S
     new_port = prompt_port("Новый управляемый SSH-порт третьего EXIT", default_new_port)
     if new_port < 1024:
         fail("Управляемый SSH-порт третьего EXIT должен находиться в диапазоне 1024–65535")
+    port_problem = exit_ssh_port_problem(settings or {}, port, new_port, "третьего EXIT")
+    if port_problem:
+        fail(port_problem)
     show_control_key_hint(Path.home() / ".ssh" / "awg-iac-production.pub")
     password = prompt_secret(
         "Пароль SSH третьего EXIT (ввод скрыт; Enter - на сервере уже стоит управляющий ключ): "
@@ -5337,7 +5425,9 @@ def enable_third_exit(
             "cyan",
         )
         server = ask_third_exit_server(
-            int(exit_hosts["exit-managed"].get("ssh_listen_port", 56777)), taken_addresses
+            int(exit_hosts["exit-managed"].get("ssh_listen_port", 56777)),
+            taken_addresses,
+            {**all_vars, **exit_vars},
         )
     elif server.ipv4 in taken_addresses:
         fail("Этот адрес уже занят другим сервером каскада: третьему EXIT нужен отдельный сервер")
@@ -5446,7 +5536,9 @@ def enable_third_exit(
             "private_key": private_key,
         }
         vault_updates[TRANSIT_TLS_VAULT_KEY] = material
-    update_production_vault(production, vault_password, vault_updates)
+    # Vault и файлы inventory встают на место вместе, как у резервного EXIT.
+    writes = InventoryWrites()
+    writes.vault(production, vault_password, vault_updates)
 
     entry_vars.update(
         {
@@ -5462,7 +5554,7 @@ def enable_third_exit(
             "entry_third_exit_obfuscation": profile,
         }
     )
-    yaml_write(entry_path, entry_vars)
+    writes.yaml_write(entry_path, entry_vars)
 
     third_vars: dict[str, object] = {
         "ansible_host": third_ipv4,
@@ -5497,11 +5589,12 @@ def enable_third_exit(
     if tls_name:
         third_vars["transit_tls_server_name"] = tls_name
     children["exit"]["hosts"][THIRD_EXIT_HOST] = third_vars
-    yaml_write(hosts_path, hosts_document)
+    writes.yaml_write(hosts_path, hosts_document)
 
     if all_vars.get("security_finalize_admin_access") is not False:
         all_vars["security_finalize_admin_access"] = False
-        yaml_write(all_path, all_vars)
+        writes.yaml_write(all_path, all_vars)
+    writes.apply()
 
     inventory_updated(
         "Production inventory обновлён: добавлен третий EXIT "
@@ -5569,20 +5662,23 @@ def disable_third_exit(production: Path, vault_password: Path) -> bool:
     if not prompt_bool("Отключить третий EXIT", False):
         print("Третий EXIT оставлен подключённым.")
         raise SystemExit(0)
+    # Файлы inventory и Vault встают на место вместе, как при отключении резервного EXIT.
+    writes = InventoryWrites()
     if host_present:
         del hosts_document["all"]["children"]["exit"]["hosts"][THIRD_EXIT_HOST]
-        yaml_write(hosts_path, hosts_document)
+        writes.yaml_write(hosts_path, hosts_document)
     if entry_keys:
         for key in entry_keys:
             del entry_vars[key]
-        yaml_write(entry_path, entry_vars)
+        writes.yaml_write(entry_path, entry_vars)
     vault_updates: dict[str, object] = {}
     material = read_production_vault(production, vault_password).get(TRANSIT_TLS_VAULT_KEY)
     if isinstance(material, dict) and THIRD_EXIT_HOST in material:
         vault_updates[TRANSIT_TLS_VAULT_KEY] = {
             host: value for host, value in material.items() if host != THIRD_EXIT_HOST
         }
-    update_production_vault(production, vault_password, vault_updates, remove=THIRD_EXIT_VAULT_KEYS)
+    writes.vault(production, vault_password, vault_updates, remove=THIRD_EXIT_VAULT_KEYS)
+    writes.apply()
     ports = {int(third.get(key) or 22) for key in ("ansible_port", "ssh_listen_port")}
     outside_inventory(forget_ssh_host, address, ports)
     inventory_updated(
@@ -5764,13 +5860,16 @@ def enable_fallback_transport(
             "certificate": certificate,
             "private_key": private_key,
         }
-    update_production_vault(production, vault_password, {TRANSIT_TLS_VAULT_KEY: material})
+    # Сертификаты в Vault, имена серверов и признак транспорта встают на место вместе.
+    writes = InventoryWrites()
+    writes.vault(production, vault_password, {TRANSIT_TLS_VAULT_KEY: material})
     for host, _title in servers:
         exit_hosts[host]["transit_tls_server_name"] = names[host]
-    yaml_write(hosts_path, hosts_document)
+    writes.yaml_write(hosts_path, hosts_document)
     all_vars["transit_tls_enabled"] = True
     all_vars["transit_tls_port"] = port
-    yaml_write(all_path, all_vars)
+    writes.yaml_write(all_path, all_vars)
+    writes.apply()
     inventory_updated(
         "Production inventory обновлён: запасной транспорт туннеля включён; серверы "
         "настроит текущий deploy."
@@ -5832,12 +5931,16 @@ def ask_install_standby_exit(
 
 
 def ask_install_third_exit(
-    default_new_port: int, taken_addresses: set[str], check_route: bool
+    default_new_port: int, taken_addresses: set[str], check_route: bool, settings: dict | None = None
 ) -> StandbyExitServer | None:
-    """Спросить третий EXIT в мастере установки; None - каскад ставится без него."""
+    """Спросить третий EXIT в мастере установки; None - каскад ставится без него.
+
+    settings - запасной транспорт, выбранный в мастере раньше: с его портом
+    сверяются SSH-порты сервера.
+    """
     while True:
         try:
-            server = ask_third_exit_server(default_new_port, taken_addresses)
+            server = ask_third_exit_server(default_new_port, taken_addresses, settings)
         except SystemExit as error:
             print(str(error))
             server = None
@@ -5959,7 +6062,14 @@ def ask_install_resilience(
     third: StandbyExitServer | None = None
     third_tls_name = ""
     if standby is not None and prompt_bool("Подключить третий EXIT", False):
-        third = ask_install_third_exit(default_standby_port, taken_addresses | {standby.ipv4}, check_route)
+        # Третий EXIT спрашивается после порта запасного транспорта: совпадение его
+        # порта SSH с этим портом раньше не замечалось, и сторож транспорта закрывал SSH.
+        third = ask_install_third_exit(
+            default_standby_port,
+            taken_addresses | {standby.ipv4},
+            check_route,
+            {"transit_tls_enabled": True, "transit_tls_port": transit_tls.port} if transit_tls is not None else {},
+        )
     if third is not None and transit_tls is not None:
         third_tls_name = ask_install_third_tls_name(third.ipv4, set(transit_tls.names.values()))
     features = "маскировку размеров пакетов, зарубежный DNS через EXIT"
@@ -6082,14 +6192,18 @@ def disable_fallback_transport(production: Path, vault_password: Path) -> bool:
         raise SystemExit(0)
     for key in ("transit_tls_enabled", "transit_tls_port"):
         all_vars.pop(key, None)
-    yaml_write(all_path, all_vars)
+    # Файлы встают на место вместе: с убранным признаком транспорта и оставшимися
+    # именами и сертификатами повтор команды отвечал бы «выключать нечего».
+    writes = InventoryWrites()
+    writes.yaml_write(all_path, all_vars)
     hosts_document = load_yaml(hosts_path)
     exit_hosts = hosts_document.get("all", {}).get("children", {}).get("exit", {}).get("hosts", {})
     for values in exit_hosts.values() if isinstance(exit_hosts, dict) else []:
         if isinstance(values, dict):
             values.pop("transit_tls_server_name", None)
-    yaml_write(hosts_path, hosts_document)
-    update_production_vault(production, vault_password, remove=(TRANSIT_TLS_VAULT_KEY,))
+    writes.yaml_write(hosts_path, hosts_document)
+    writes.vault(production, vault_password, remove=(TRANSIT_TLS_VAULT_KEY,))
+    writes.apply()
     inventory_updated(
         "Production inventory обновлён: запасной транспорт выключен; службы и сторожа "
         "транспорта на серверах снимет текущий deploy."
@@ -6670,6 +6784,10 @@ def replace_exit(
             f"({all_vars.get('transit_tls_port', 443)}): сторож транспорта закрыл бы SSH. "
             "Выберите другой управляемый SSH-порт."
         )
+    # Порт запасного транспорта сверен выше; здесь - порт проверки адреса сервера.
+    port_problem = exit_ssh_port_problem({**all_vars, **exit_vars}, new_port, managed_port, "нового EXIT")
+    if port_problem:
+        fail(port_problem)
     if tls_enabled:
         tls_name = prompt(
             f"Имя запасного транспорта для нового EXIT ({new_ipv4})",
@@ -6791,10 +6909,11 @@ def replace_exit(
     # в расчёт MTU, а MTU каскада один на все пути и записан в клиентских конфигах.
     # Профиль считается до первой записи: его проверка может остановить команду.
     profile = standby_transit_profile(entry_vars.get("entry_awg1_obfuscation"))
-    # Дальше идут записи в Vault и inventory: каскад переходит на новый сервер, и
-    # запись DNS, изменённая выше, остаётся за ним, чем бы ни кончился запуск.
-    keep_dns_changes()
-    update_production_vault(
+    # Vault и файлы inventory готовятся в памяти и встают на место вместе. Раньше
+    # они писались по очереди: обрыв после записи Vault оставлял ключи нового
+    # сервера при прежнем inventory и без отметки замены.
+    writes = InventoryWrites()
+    writes.vault(
         production,
         vault_password,
         vault_updates,
@@ -6813,7 +6932,7 @@ def replace_exit(
                 prefix + "obfuscation": profile,
             }
         )
-        yaml_write(entry_path, entry_vars)
+        writes.yaml_write(entry_path, entry_vars)
         # У резервного и третьего EXIT профиль и адрес записаны у самого сервера:
         # общие значения группы относятся к основному.
         current.update(
@@ -6833,7 +6952,7 @@ def replace_exit(
                 "awg3_transit_obfuscation": profile,
             }
         )
-        yaml_write(entry_path, entry_vars)
+        writes.yaml_write(entry_path, entry_vars)
         exit_vars.update(
             {
                 "exit_awg_obfuscation": profile,
@@ -6841,7 +6960,7 @@ def replace_exit(
                 "runtime_secrets_advertise_ipv4": new_ipv4,
             }
         )
-        yaml_write(exit_path, exit_vars)
+        writes.yaml_write(exit_path, exit_vars)
         if "runtime_secrets_advertise_ipv4" in current:
             current["runtime_secrets_advertise_ipv4"] = new_ipv4
 
@@ -6865,12 +6984,15 @@ def replace_exit(
         current["ansible_become_password"] = "{{ " + become_key + " }}"
     if tls_enabled:
         current["transit_tls_server_name"] = tls_name
-    yaml_write(hosts_path, hosts_document)
+    writes.yaml_write(hosts_path, hosts_document)
 
     # Новый сервер проходит тот же двухшаговый переход SSH, что и при установке.
     if all_vars.get("security_finalize_admin_access") is not False:
         all_vars["security_finalize_admin_access"] = False
-        yaml_write(all_path, all_vars)
+        writes.yaml_write(all_path, all_vars)
+    # Когда файлы начинают вставать на место, каскад переходит на новый сервер:
+    # запись DNS, изменённая выше, остаётся за ним, чем бы ни кончился запуск.
+    writes.apply(keep_dns_changes)
 
     if not same_address:
         forget_ssh_host(old_address, old_ports)
@@ -7181,18 +7303,13 @@ def prepare_front_replacement(production: Path, vault_password: Path) -> bool:
         vault_document.pop(FRONT_VLESS_PAIR_VAULT_KEY, None)
     if new_user != "root":
         vault_document["vault_front_become_password"] = password
-    encrypted = vault_lib.encrypt(
-        yaml.safe_dump(vault_document, sort_keys=False).encode("utf-8")
+    # Vault и три файла inventory встают на место вместе: подготовка, прерванная
+    # между записями, оставляла inventory с двумя разными FRONT сразу.
+    writes = InventoryWrites()
+    writes.data(
+        vault_path,
+        vault_lib.encrypt(yaml.safe_dump(vault_document, sort_keys=False).encode("utf-8")),
     )
-    temporary_vault = vault_path.with_name(
-        f".{vault_path.name}.{secrets.token_hex(8)}.tmp"
-    )
-    try:
-        secure_write(temporary_vault, encrypted)
-        os.replace(temporary_vault, vault_path)
-        vault_path.chmod(0o600)
-    finally:
-        temporary_vault.unlink(missing_ok=True)
 
     entry_vars = load_yaml(entry_path)
     entry_vars.update(
@@ -7202,7 +7319,7 @@ def prepare_front_replacement(production: Path, vault_password: Path) -> bool:
             "front_replacement_state": "prepared",
         }
     )
-    yaml_write(entry_path, entry_vars)
+    writes.yaml_write(entry_path, entry_vars)
 
     modes = front_vars.get("front_access_modes", ["direct"])
     front_vars.update(
@@ -7221,7 +7338,7 @@ def prepare_front_replacement(production: Path, vault_password: Path) -> bool:
             "front_certbot_email": certbot_email,
         }
     )
-    yaml_write(front_path, front_vars)
+    writes.yaml_write(front_path, front_vars)
 
     replacement_host_vars: dict[str, object] = {
         "ansible_host": new_host,
@@ -7238,7 +7355,8 @@ def prepare_front_replacement(production: Path, vault_password: Path) -> bool:
     hosts_document["all"]["children"]["front"]["hosts"] = {
         old_name: replacement_host_vars
     }
-    yaml_write(hosts_path, hosts_document)
+    writes.yaml_write(hosts_path, hosts_document)
+    writes.apply()
     print(
         "Новый FRONT подготовлен в inventory. Старый FRONT останется разрешён "
         "на ENTRY до --commit-front-replacement."
@@ -7246,29 +7364,160 @@ def prepare_front_replacement(production: Path, vault_password: Path) -> bool:
     return True
 
 
-def rollback_front_replacement(production: Path) -> bool:
+# Что подготовка замены FRONT записывает в inventory и Vault, кроме самого сервера
+# в hosts.yml. Откат возвращает только эти значения. Раньше он возвращал четыре
+# файла целиком из копии: всё, что другие команды записали в них после подготовки
+# (новый EXIT, Telegram, учётные записи), пропадало, а group_vars/all/main.yml и
+# exit.yml оставались новыми.
+FRONT_REPLACEMENT_ENTRY_KEYS = (
+    "front_public_ipv4",
+    "front_previous_public_ipv4",
+    "front_replacement_state",
+)
+FRONT_REPLACEMENT_FRONT_KEYS = (
+    "front_active_id",
+    "front_replacement_state",
+    "front_previous_public_ipv4",
+    "front_previous_origin_domain",
+    "front_origin_domain",
+    "front_direct_domain",
+    "front_client_domain",
+    "front_certbot_email",
+)
+FRONT_REPLACEMENT_VAULT_KEYS = (
+    "vault_front_vless_users",
+    FRONT_VLESS_PAIR_VAULT_KEY,
+    "vault_front_become_password",
+)
+
+
+def front_matches_replacement_copy(
+    backup_dir: Path, hosts_document: dict, entry_vars: dict, front_vars: dict
+) -> bool:
+    """Стоят ли в inventory значения прежнего FRONT из копии: возвращать уже нечего.
+
+    Так выглядит откат, который выполнила прежняя версия установщика: она
+    возвращала файлы целиком и отметку rolled_back в маркер не ставила. Копия,
+    которая не читается, совпадением не считается.
+    """
+    try:
+        saved_hosts = yaml.safe_load((backup_dir / "hosts.yml").read_text(encoding="utf-8"))
+        saved_entry = yaml.safe_load((backup_dir / "entry.yml").read_text(encoding="utf-8"))
+        saved_front = yaml.safe_load((backup_dir / "front.yml").read_text(encoding="utf-8"))
+        saved_front_hosts = saved_hosts["all"]["children"]["front"]["hosts"]
+        front_hosts = hosts_document["all"]["children"]["front"]["hosts"]
+    except (OSError, ValueError, KeyError, TypeError, yaml.YAMLError):
+        return False
+    if not isinstance(saved_entry, dict) or not isinstance(saved_front, dict):
+        return False
+    if not isinstance(saved_front_hosts, dict) or not saved_front_hosts or front_hosts != saved_front_hosts:
+        return False
+    absent = object()
+    return all(
+        document.get(key, absent) == saved.get(key, absent)
+        for document, saved, keys in (
+            (entry_vars, saved_entry, FRONT_REPLACEMENT_ENTRY_KEYS),
+            (front_vars, saved_front, FRONT_REPLACEMENT_FRONT_KEYS),
+        )
+        for key in keys
+    )
+
+
+def rollback_front_replacement(production: Path, vault_password: Path) -> bool:
     marker = _front_replacement_state_root() / "current.json"
     if not marker.is_file():
         fail("Резервная копия незавершённой замены FRONT не найдена")
     try:
-        backup_dir = Path(json.loads(marker.read_text(encoding="utf-8"))["backup"])
-    except (OSError, ValueError, KeyError):
+        record = json.loads(marker.read_text(encoding="utf-8"))
+        backup_dir = Path(record["backup"])
+    except (OSError, ValueError, KeyError, TypeError):
         fail("Повреждён маркер резервной копии FRONT")
-    mapping = {
-        "hosts.yml": production / "hosts.yml",
-        "entry.yml": production / "group_vars" / "entry.yml",
-        "front.yml": production / "group_vars" / "front.yml",
-        "vault.yml": production / "group_vars" / "all" / "vault.yml",
-    }
+    hosts_path = production / "hosts.yml"
+    entry_path = production / "group_vars" / "entry.yml"
+    front_path = production / "group_vars" / "front.yml"
+    if not all(path.is_file() for path in (hosts_path, entry_path, front_path)):
+        fail("Для отката замены FRONT нужен полный production inventory")
+    front_vars = load_yaml(front_path)
+    # Откат возможен только из состояния prepared. Маркер остаётся и от подготовки,
+    # прерванной до записи в inventory, и от commit, оборванного до конца: по нему
+    # откат возвращал в inventory и Vault FRONT того дня, когда бы его ни запустили.
+    state = str(front_vars.get("front_replacement_state", "active"))
+    if state != "prepared":
+        if record.get("rolled_back"):
+            # Повтор команды: прошлый запуск вернул значения, но его deploy не дошёл
+            # до конца. Маркер удалит этот запуск после проверки.
+            print(
+                "Inventory прежнего FRONT уже восстановлен прошлым запуском; deploy "
+                "повторно применит его состояние."
+            )
+            return True
+        # Откат прежней версии установщика возвращал файлы целиком и отметку в маркер
+        # не ставил. Если его deploy не прошёл, повтор команды после обновления
+        # отказывал: «откатывать нечего», хотя значения уже возвращены, и маркер оставался.
+        if front_matches_replacement_copy(
+            backup_dir, load_yaml(hosts_path), load_yaml(entry_path), front_vars
+        ):
+            print(
+                "В inventory уже стоят значения прежнего FRONT из копии: возвращать нечего; "
+                "deploy повторно применит его состояние."
+            )
+            return True
+        fail(
+            f"Замена FRONT сейчас не подготовлена (состояние: {state}): откатывать нечего. "
+            "Значения прежнего FRONT из копии не возвращены. Нынешний inventory применяет "
+            "обычный kalimera-deploy --resume"
+        )
     # Сначала проверяется вся копия: частично восстановленный inventory описывал бы
     # два разных FRONT сразу.
-    for name in mapping:
+    for name in ("hosts.yml", "entry.yml", "front.yml", "vault.yml"):
         if not (backup_dir / name).is_file():
             fail("Резервная копия FRONT неполна")
-    # Файлы нового FRONT уже лежат на месте. secure_write перезапись запрещает, и
-    # откат падал на первом же файле; restore_file заменяет файл атомарно.
-    for name, target in mapping.items():
-        restore_file(target, (backup_dir / name).read_bytes())
+    saved_front_hosts = (
+        load_yaml(backup_dir / "hosts.yml").get("all", {}).get("children", {}).get("front", {}).get("hosts")
+    )
+    if not isinstance(saved_front_hosts, dict) or not saved_front_hosts:
+        fail("Резервная копия FRONT неполна")
+    saved_entry = load_yaml(backup_dir / "entry.yml")
+    saved_front = load_yaml(backup_dir / "front.yml")
+    try:
+        saved_vault = yaml.safe_load(vault_cipher(vault_password).decrypt((backup_dir / "vault.yml").read_bytes()))
+    except Exception as error:
+        fail(f"Не удалось открыть Vault из резервной копии FRONT: {type(error).__name__}")
+    if not isinstance(saved_vault, dict):
+        fail("Резервная копия FRONT неполна")
+
+    hosts_document = load_yaml(hosts_path)
+    try:
+        hosts_document["all"]["children"]["front"]["hosts"] = saved_front_hosts
+    except (KeyError, TypeError):
+        fail("В inventory нет группы front: возвращать прежний FRONT некуда")
+    entry_vars = load_yaml(entry_path)
+    for document, saved, keys in (
+        (entry_vars, saved_entry, FRONT_REPLACEMENT_ENTRY_KEYS),
+        (front_vars, saved_front, FRONT_REPLACEMENT_FRONT_KEYS),
+    ):
+        for key in keys:
+            if key in saved:
+                document[key] = saved[key]
+            else:
+                document.pop(key, None)
+    writes = InventoryWrites()
+    writes.vault(
+        production,
+        vault_password,
+        {key: saved_vault[key] for key in FRONT_REPLACEMENT_VAULT_KEYS if key in saved_vault},
+        remove=tuple(key for key in FRONT_REPLACEMENT_VAULT_KEYS if key not in saved_vault),
+    )
+    writes.yaml_write(hosts_path, hosts_document)
+    writes.yaml_write(entry_path, entry_vars)
+    # Отметка в маркере - для повтора команды после отката. front.yml с состоянием
+    # замены встаёт на место последним: откат, прерванный раньше, повторяется целиком.
+    writes.data(
+        marker,
+        json.dumps({"backup": str(backup_dir), "rolled_back": True}, ensure_ascii=False).encode("utf-8"),
+    )
+    writes.yaml_write(front_path, front_vars)
+    writes.apply()
     print(
         "Inventory прежнего FRONT восстановлен; deploy повторно применит его "
         "состояние. Маркер отката будет удалён только после успешной проверки."
@@ -7638,11 +7887,14 @@ def require_command(name: str) -> str:
     return path
 
 
-def run(argv: list[str], *, env: dict[str, str] | None = None) -> None:
+def run(argv: list[str], *, env: dict[str, str] | None = None, timeout: float | None = None) -> None:
+    # Срок передаётся, только когда он задан: subprocess.TimeoutExpired обрабатывает
+    # тот, кто его задал. Остальные вызовы идут без срока, как раньше.
+    limit = {} if timeout is None else {"timeout": timeout}
     try:
         # В защищённой фазе deploy программа идёт в своём сеансе, её вывод
         # передаёт установщик (SESSION.run); до неё это обычный subprocess.run.
-        SESSION.run(argv, check=True, env=env)
+        SESSION.run(argv, check=True, env=env, **limit)
     except subprocess.CalledProcessError:
         fail(f"Команда завершилась с ошибкой; секретные данные не показаны: {argv[0]}")
 
@@ -8056,6 +8308,9 @@ def ensure_runtime_secret_material(production: Path, vault_password: Path) -> bo
     ]
     if front_hosts:
         group_runtime_values.append((front_path, 3, all_runtime_peers))
+    # Файлы групп, hosts.yml, общие переменные и Vault встают на место вместе:
+    # доли ключа хранилища в Vault и их номера в inventory не расходятся.
+    writes = InventoryWrites()
     for path, index, peers in group_runtime_values:
         values = load_yaml(path)
         if values.get("runtime_secrets_share_index") != index:
@@ -8097,21 +8352,15 @@ def ensure_runtime_secret_material(production: Path, vault_password: Path) -> bo
                 if values.get(key) != value:
                     values[key] = value
                     changed = True
-        yaml_write(path, values)
+        writes.yaml_write(path, values)
 
     if changed:
-        yaml_write(hosts_path, hosts_document)
-        yaml_write(all_path, all_vars)
+        writes.yaml_write(hosts_path, hosts_document)
+        writes.yaml_write(all_path, all_vars)
         plaintext = yaml.safe_dump(document, sort_keys=False).encode("utf-8")
-        temporary = vault_path.with_name(
-            f".{vault_path.name}.{secrets.token_hex(8)}.tmp"
-        )
-        try:
-            secure_write(temporary, vault_lib.encrypt(plaintext))
-            os.replace(temporary, vault_path)
-            vault_path.chmod(0o600)
-        finally:
-            temporary.unlink(missing_ok=True)
+        writes.data(vault_path, vault_lib.encrypt(plaintext))
+    writes.apply()
+    if changed:
         print(
             "Production inventory обновлён: пороговое хранение runtime-секретов 2-of-"
             f"{len(document['vault_runtime_secret_shares'])}."
@@ -8276,18 +8525,14 @@ def ensure_admin_account_material(
                     changed = True
 
     if changed:
-        yaml_write(all_path, all_vars)
-        yaml_write(hosts_path, hosts_document)
+        # Три файла встают на место вместе: признак «пароли не выданы» и сами
+        # хэши паролей в Vault не расходятся.
+        writes = InventoryWrites()
+        writes.yaml_write(all_path, all_vars)
+        writes.yaml_write(hosts_path, hosts_document)
         plaintext = yaml.safe_dump(vault_document, sort_keys=False).encode("utf-8")
-        temporary = vault_path.with_name(
-            f".{vault_path.name}.{secrets.token_hex(8)}.tmp"
-        )
-        try:
-            secure_write(temporary, vault_lib.encrypt(plaintext))
-            os.replace(temporary, vault_path)
-            vault_path.chmod(0o600)
-        finally:
-            temporary.unlink(missing_ok=True)
+        writes.data(vault_path, vault_lib.encrypt(plaintext))
+        writes.apply()
     if passwords_for_delivery:
         if pending_passwords is None:
             show_generated_account_passwords(passwords_for_delivery)
@@ -8946,14 +9191,18 @@ def set_size_masking(production: Path, enabled: bool) -> bool:
     if not prompt_bool("Продолжить", False):
         fail("Маскировка размеров пакетов не изменена")
 
+    # Все файлы команды встают на место вместе: с новыми H1-H4 только у EXIT
+    # туннели не прошли бы рукопожатие после ближайшего deploy.
+    writes = InventoryWrites()
     if not enabled:
         for key, value in SIZE_MASKING_TRANSIT_VALUES.items():
             all_vars[key] = "0" if isinstance(value, str) else False
         if has_mobile:
             for key, value in SIZE_MASKING_MOBILE_VALUES.items():
                 entry_vars[key] = "0" if isinstance(value, str) else False
-        yaml_write(all_path, all_vars)
-        yaml_write(entry_path, entry_vars)
+        writes.yaml_write(all_path, all_vars)
+        writes.yaml_write(entry_path, entry_vars)
+        writes.apply()
         inventory_updated("Production inventory обновлён: маскировка размеров пакетов выключена.")
         return True
 
@@ -9003,10 +9252,11 @@ def set_size_masking(production: Path, enabled: bool) -> bool:
         entry_vars.update(SIZE_MASKING_MOBILE_VALUES)
     all_vars.update(SIZE_MASKING_TRANSIT_VALUES)
 
-    yaml_write(hosts_path, hosts_document)
-    yaml_write(exit_path, exit_vars)
-    yaml_write(entry_path, entry_vars)
-    yaml_write(all_path, all_vars)
+    writes.yaml_write(hosts_path, hosts_document)
+    writes.yaml_write(exit_path, exit_vars)
+    writes.yaml_write(entry_path, entry_vars)
+    writes.yaml_write(all_path, all_vars)
+    writes.apply()
     inventory_updated("Production inventory обновлён: маскировка размеров пакетов включена.")
     return True
 
@@ -9154,9 +9404,11 @@ def set_dns_signature(production: Path, dns: bool) -> bool:
         if name in pending:
             entry_vars[key] = awg_profile_with_signature(entry_vars[key], awg_signature(kind))
 
-    yaml_write(hosts_path, hosts_document)
-    yaml_write(exit_path, exit_vars)
-    yaml_write(entry_path, entry_vars)
+    writes = InventoryWrites()
+    writes.yaml_write(hosts_path, hosts_document)
+    writes.yaml_write(exit_path, exit_vars)
+    writes.yaml_write(entry_path, entry_vars)
+    writes.apply()
     inventory_updated(f"Production inventory обновлён: I1 - {title}.")
     return True
 
@@ -9250,6 +9502,79 @@ def yaml_write(path: Path, value: object) -> None:
     finally:
         temporary.unlink(missing_ok=True)
     path.chmod(0o600)
+
+
+class InventoryWrites:
+    """Записи одной команды в inventory и Vault: все файлы вместе.
+
+    Команда писала файлы по очереди, каждый своей записью. Обрыв SSH, Ctrl+C или
+    нехватка места между двумя записями оставляли inventory изменённым наполовину:
+    например, новые H1-H4 у всех EXIT и прежние у ENTRY, с которыми ни один
+    туннель не проходит рукопожатие. Здесь содержимое всех файлов готовится в
+    памяти, пишется во временные файлы рядом, и только когда записаны все, они
+    встают на место переименованиями подряд. Ошибка до этого шага оставляет
+    каждый файл прежним.
+    """
+
+    def __init__(self) -> None:
+        self.contents: dict[Path, bytes] = {}
+
+    def yaml_write(self, path: Path, value: object) -> None:
+        """То же содержимое, что пишет yaml_write, но запись откладывается до apply."""
+        self.contents[path] = yaml.safe_dump(value, sort_keys=False).encode("utf-8")
+
+    def data(self, path: Path, content: bytes) -> None:
+        self.contents[path] = content
+
+    def vault(
+        self,
+        production: Path,
+        vault_password: Path,
+        updates: dict[str, object] | None = None,
+        remove: tuple[str, ...] = (),
+    ) -> bool:
+        """То же, что update_production_vault, но запись откладывается до apply."""
+        vault_path = production / "group_vars" / "all" / "vault.yml"
+        encrypted = updated_production_vault(
+            production, vault_password, updates, remove, self.contents.get(vault_path)
+        )
+        if encrypted is None:
+            return False
+        self.contents[vault_path] = encrypted
+        return True
+
+    def apply(self, before_replace: Callable[[], None] | None = None) -> None:
+        """Записать подготовленное: временные файлы, затем переименования подряд.
+
+        before_replace вызывается, когда все временные файлы записаны, перед первым
+        переименованием: с этого места команда уже меняет inventory.
+        """
+        staged: list[tuple[Path, Path]] = []
+        try:
+            for path, content in self.contents.items():
+                path.parent.mkdir(parents=True, exist_ok=True)
+                temporary = path.with_name(f".{path.name}.{secrets.token_hex(8)}.tmp")
+                staged.append((temporary, path))
+                secure_write(temporary, content)
+            if before_replace is not None:
+                before_replace()
+            # Переименования мгновенны. Обрыв SSH, остановка и Ctrl+C на это время
+            # откладываются: между двумя файлами команда не прерывается.
+            mask = None
+            if hasattr(signal, "pthread_sigmask"):
+                mask = signal.pthread_sigmask(
+                    signal.SIG_BLOCK, {signal.SIGHUP, signal.SIGINT, signal.SIGTERM}
+                )
+            try:
+                for temporary, path in staged:
+                    os.replace(temporary, path)
+            finally:
+                if mask is not None:
+                    signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+        finally:
+            for temporary, _path in staged:
+                temporary.unlink(missing_ok=True)
+        self.contents.clear()
 
 
 def load_yaml(path: Path) -> dict:
@@ -9367,6 +9692,31 @@ def pin_resolved_awg_packages(all_vars_path: Path, lock_path: Path) -> None:
     variables["awg_package_version_mode"] = "pinned"
     variables["awg_package_versions"] = resolved
     yaml_write(all_vars_path, variables)
+
+
+# --update-components создаёт заново профили маскировки клиентских интерфейсов
+# ENTRY (prepare_component_update): S1-S4 и H1-H4 сервера меняются, и ни один
+# выданный конфиг AmneziaWG больше не подключается. Об этом говорила только
+# документация: ни справка ключа, ни экран перед запуском, ни итог. Владелец
+# узнавал о последствии от пользователей. Команда vpn-user export тут не
+# помогает: в сохранённом конфиге она обновляет только I1-I5, таймеры и MTU.
+COMPONENT_UPDATE_CLIENTS = (
+    "'vpn-user list', затем для каждого 'vpn-user delete ИМЯ --yes' и 'vpn-user ИМЯ ПРОФИЛЬ'; "
+    "конфиг на устройстве заменяется новым ('vpn-user export ИМЯ' выдаст конфиг с прежними S1-S4 и H1-H4)"
+)
+COMPONENT_UPDATE_WARNING = (
+    "Обновление компонентов создаёт заново профили маскировки клиентских интерфейсов ENTRY. "
+    "После него перестанут подключаться все выданные конфиги AmneziaWG: обычные, KeeneticOS и "
+    "mobile/AWG3+. Каждого клиента нужно будет создать заново: " + COMPONENT_UPDATE_CLIENTS + ". "
+    "Без смены профилей пакеты AmneziaWG обновляет 'kalimera-deploy --resume --update-amneziawg', "
+    "sing-box - 'kalimera-deploy --resume --update-sing-box'."
+)
+COMPONENT_UPDATE_RESULT = (
+    "Компоненты каскада обновлены транзакционно и успешно проверены. Профили маскировки "
+    "клиентских интерфейсов ENTRY созданы заново: выданные раньше конфиги AmneziaWG (обычные, "
+    "KeeneticOS и mobile/AWG3+) больше не подключаются. Создайте каждого клиента заново: "
+    + COMPONENT_UPDATE_CLIENTS + "."
+)
 
 
 def prepare_component_update(repo: Path, production: Path) -> None:
@@ -9805,23 +10155,33 @@ def install_local_key(user: str, public_key: Path) -> None:
 
 
 def check_ssh(host: str, user: str, port: int, private_key: Path) -> None:
-    run(
-        [
-            require_command("ssh"),
-            "-o",
-            "BatchMode=yes",
-            "-o",
-            "StrictHostKeyChecking=accept-new",
-            "-o",
-            "ConnectTimeout=10",
-            "-i",
-            str(private_key),
-            "-p",
-            str(port),
-            f"{user}@{host}",
-            "true",
-        ]
-    )
+    try:
+        run(
+            [
+                require_command("ssh"),
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "StrictHostKeyChecking=accept-new",
+                "-o",
+                "ConnectTimeout=10",
+                "-o",
+                "ConnectionAttempts=1",
+                *SSH_ALIVE_OPTIONS,
+                "-i",
+                str(private_key),
+                "-p",
+                str(port),
+                f"{user}@{host}",
+                "true",
+            ],
+            timeout=SSH_CHECK_TIMEOUT,
+        )
+    except subprocess.TimeoutExpired:
+        fail(
+            f"Вход по SSH на {user}@{host}:{port} не ответил за {SSH_CHECK_TIMEOUT} с: соединение "
+            "открылось и замерло. Проверьте сервер и связь с ним, затем повторите kalimera-deploy --resume"
+        )
 
 
 def ssh_host_key_name(host: str, port: int) -> str:
@@ -9844,30 +10204,36 @@ def ssh_connection_works(
     host: str, user: str, port: int, private_key: Path, tunnel_address: str = ""
 ) -> bool:
     """Проверить управляющий SSH без вывода диагностики и изменения сервера."""
-    result = SESSION.run(
-        [
-            require_command("ssh"),
-            "-o",
-            "BatchMode=yes",
-            "-o",
-            # Через туннель ключ узла уже должен быть записан: новый не принимается.
-            "StrictHostKeyChecking=yes" if tunnel_address else "StrictHostKeyChecking=accept-new",
-            "-o",
-            "ConnectTimeout=10",
-            "-o",
-            "ConnectionAttempts=1",
-            *tunnel_ssh_options(host, port, tunnel_address),
-            "-i",
-            str(private_key),
-            "-p",
-            str(port),
-            f"{user}@{host}",
-            "true",
-        ],
-        check=False,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
+    try:
+        result = SESSION.run(
+            [
+                require_command("ssh"),
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                # Через туннель ключ узла уже должен быть записан: новый не принимается.
+                "StrictHostKeyChecking=yes" if tunnel_address else "StrictHostKeyChecking=accept-new",
+                "-o",
+                "ConnectTimeout=10",
+                "-o",
+                "ConnectionAttempts=1",
+                *SSH_ALIVE_OPTIONS,
+                *tunnel_ssh_options(host, port, tunnel_address),
+                "-i",
+                str(private_key),
+                "-p",
+                str(port),
+                f"{user}@{host}",
+                "true",
+            ],
+            check=False,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=SSH_CHECK_TIMEOUT,
+        )
+    except subprocess.TimeoutExpired:
+        # Сервер, вход на который замер, для запуска то же, что сервер без ответа.
+        return False
     return result.returncode == 0
 
 
@@ -9958,28 +10324,34 @@ def remote_observed_ssh_source_ipv4(
     Значение интерфейса управляющей VPS может отличаться от адреса после SNAT.
     Ограничивать ключ ``from=`` безопасно только фактически наблюдаемым адресом.
     """
-    result = subprocess.run(
-        [
-            require_command("ssh"),
-            "-o",
-            "BatchMode=yes",
-            "-o",
-            "StrictHostKeyChecking=accept-new",
-            "-o",
-            "ConnectTimeout=10",
-            "-o",
-            "ConnectionAttempts=1",
-            "-i",
-            str(private_key),
-            "-p",
-            str(port),
-            f"{user}@{host}",
-            "printf '%s\\n' \"$SSH_CONNECTION\"",
-        ],
-        check=False,
-        text=True,
-        capture_output=True,
-    )
+    try:
+        result = subprocess.run(
+            [
+                require_command("ssh"),
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "StrictHostKeyChecking=accept-new",
+                "-o",
+                "ConnectTimeout=10",
+                "-o",
+                "ConnectionAttempts=1",
+                *SSH_ALIVE_OPTIONS,
+                "-i",
+                str(private_key),
+                "-p",
+                str(port),
+                f"{user}@{host}",
+                "printf '%s\\n' \"$SSH_CONNECTION\"",
+            ],
+            check=False,
+            text=True,
+            capture_output=True,
+            timeout=SSH_CHECK_TIMEOUT,
+        )
+    except subprocess.TimeoutExpired:
+        # Адрес не получен: вызывающий останавливает запуск, как при отказе ssh.
+        return ""
     if result.returncode != 0:
         return ""
     fields = result.stdout.strip().split()
@@ -10144,6 +10516,120 @@ def write_tunnel_ssh_config(hosts_document: dict) -> None:
     )
 
 
+# --- Запуск, остановленный проверкой доступа по SSH ---
+#
+# Проверка доступа идёт после записей в inventory: миграции нового выпуска и
+# команды включения функций пишут раньше неё. Запуск, который она остановила, до
+# серверов не дошёл, а inventory уже отличается от применённого. Проверка при
+# этом сама называет ключ --skip-unreachable или --via-tunnel, но запуск с ним
+# отказывал: «в inventory есть изменения, которые ещё не применены целиком».
+# Поэтому остановленный запуск запоминает на контроллере отпечаток inventory,
+# каким он его оставил. Запуск с ключом принимает такой inventory наравне с
+# применённым: в нём нет ничего, кроме записей этого остановленного запуска.
+
+STOPPED_RUN_NAME = "stopped-run.json"
+
+
+def stopped_run_inventory(state_root: Path | None, plain_only: bool = False) -> str:
+    """Отпечаток inventory, каким его оставил запуск, остановленный проверкой доступа.
+
+    Пусто - отметки нет. plain_only - только отметка запуска без команд: через
+    туннель применяется лишь то, что применил бы обычный kalimera-deploy --resume.
+    """
+    if state_root is None:
+        return ""
+    record = cascade_state.load_json(state_root / STOPPED_RUN_NAME) or {}
+    if plain_only and record.get("plain") is not True:
+        return ""
+    return str(record.get("inventory") or "")
+
+
+def forget_stopped_run(state_root: Path) -> None:
+    """Запуск применён целиком: отметка остановленного запуска больше не нужна."""
+    with contextlib.suppress(OSError):
+        (state_root / STOPPED_RUN_NAME).unlink(missing_ok=True)
+
+
+def replacement_goes_on_without(
+    state_root: Path, production: Path, silent: list[str], current: str, refreshed: bool
+) -> bool:
+    """Примет ли запуск с ключом --skip-unreachable inventory прерванной замены сервера.
+
+    Условия те же, что в require_deferral_allowed. Без них проверка доступа после
+    прерванной замены EXIT или восстановления FRONT говорила, что без сервера
+    конфигурация не применится, а запуск с ключом её применял: владелец в аварии
+    не узнавал о выходе, который у него был.
+
+    silent - серверы, которые не ответили: новый сервер замены пропустить нельзя.
+    refreshed - этот запуск при выходе запишет в отметку о замене нынешний
+    inventory (refreshes_replacement); иначе отметка должна уже совпадать с ним.
+    """
+    replacement = pending_replacement(state_root)
+    if not replacement or replacement.get("host") in silent:
+        return False
+    if not (cascade_state.applied_revision(state_root) or {}).get("inventory"):
+        return False
+    if not refreshed and replacement.get("inventory") != current:
+        return False
+    # Переход SSH другого сервера замена не покрывает.
+    children = load_yaml(production / "hosts.yml").get("all", {}).get("children", {})
+    return not any(
+        isinstance(variables, dict)
+        and variables.get("security_allow_ssh_port_change", False)
+        and name != replacement.get("host")
+        for group in ("entry", "exit", "front")
+        for name, variables in (children.get(group, {}).get("hosts", {}) or {}).items()
+    )
+
+
+def remember_stopped_run(
+    state_root: Path,
+    production: Path,
+    inventory_at_start: str,
+    deferrable: bool,
+    plain: bool,
+    silent: list[str] | None = None,
+    replacement_refreshed: bool = False,
+) -> tuple[bool, bool]:
+    """Запомнить inventory, каким его оставил запуск, остановленный проверкой доступа.
+
+    Отметка ставится, только если до запуска inventory был применён целиком либо
+    оставлен таким же остановленным запуском: изменения прежней, прерванной
+    операции применёнными не становятся. deferrable - в запуске нет операции,
+    которая без сервера не выполняется (DEFERRAL_BLOCKING_FLAGS, замена сервера,
+    команда обслуживания): её записи без сервера по-прежнему не применяются.
+
+    Возвращает, примут ли нынешний inventory запуск с ключом --skip-unreachable и
+    запуск через туннель: по этому ответу проверка доступа называет ключ или
+    говорит, почему он не поможет. Запуск с ключом --skip-unreachable принимает и
+    inventory прерванной замены сервера (silent, replacement_refreshed - для
+    replacement_goes_on_without); отметка остановленного запуска для неё не нужна.
+    """
+    try:
+        applied = cascade_state.inventory_is_applied(state_root, inventory_at_start)
+        continued = bool(inventory_at_start) and inventory_at_start == stopped_run_inventory(state_root)
+        current = cascade_state.inventory_digest(production)
+        if deferrable and (applied or continued):
+            if not applied:
+                # Запуск поверх остановленного: без команд он, только если без команд оба.
+                plain = plain and bool(stopped_run_inventory(state_root, plain_only=True))
+            record = {"schema": 1, "inventory": current, "plain": bool(plain)}
+            cascade_state.write_private(
+                state_root / STOPPED_RUN_NAME, json.dumps(record, ensure_ascii=False, indent=2) + "\n"
+            )
+        # Те же условия, что проверят сторожа следующего запуска.
+        settled = cascade_state.inventory_is_applied(state_root, current)
+        replaced = replacement_goes_on_without(
+            state_root, production, silent or [], current, replacement_refreshed
+        )
+        return (
+            settled or replaced or current == stopped_run_inventory(state_root),
+            settled or current == stopped_run_inventory(state_root, plain_only=True),
+        )
+    except Exception:  # noqa: BLE001 - отметка не должна менять причину остановки
+        return True, True
+
+
 def require_tunnel_allowed(
     args: argparse.Namespace,
     restoring: bool,
@@ -10190,7 +10676,10 @@ def require_tunnel_allowed(
             f"EXIT управляется через туннель ({names}), а на серверах не завершён переход SSH: его "
             "этап меняет порт и ключи входа. Завершите его по публичному адресу. Ничего не изменено."
         )
-    if not cascade_state.inventory_is_applied(state_root, inventory_at_start):
+    # Запуск без команд, остановленный проверкой доступа, записал только то, что
+    # записал бы и этот запуск (миграции выпуска): такой inventory принимается.
+    stopped = bool(inventory_at_start) and inventory_at_start == stopped_run_inventory(state_root, plain_only=True)
+    if not cascade_state.inventory_is_applied(state_root, inventory_at_start) and not stopped:
         fail(
             f"EXIT управляется через туннель ({names}), а в inventory есть изменения, которые ещё не "
             "применены целиком (что это было: kalimera-deploy --journal). Среди них могут быть "
@@ -10213,6 +10702,7 @@ def verify_saved_inventory_access(
     allow_deferred: bool = False,
     tunnel_addresses: dict[str, str] | None = None,
     allow_tunnel: bool = False,
+    stopped: Callable[[list[str]], tuple[bool, bool]] | None = None,
 ) -> list[str]:
     """Не запускать resume и cleanup через уже недоступную учётную запись.
 
@@ -10224,6 +10714,13 @@ def verify_saved_inventory_access(
     публичному адресу, проверяется по адресу внутри туннеля: с allow_tunnel
     (--via-tunnel) он записывается в TUNNEL_HOSTS и остаётся в запуске, без
     него запуск останавливается и называет этот ключ.
+
+    stopped вызывается перед остановкой запуска: запуск запоминает, каким он
+    оставил inventory, и отвечает, сработают ли после этого ключи
+    --skip-unreachable и --via-tunnel (remember_stopped_run). Раньше ключ
+    назывался всегда, и запуск с ним отказывал из-за записей этого же запуска.
+    Вызов получает имена серверов, которые пропустил бы запуск с ключом: от них
+    зависит, продолжится ли без сервера прерванная замена.
     """
     inaccessible: list[str] = []
     deferred: list[str] = []
@@ -10283,23 +10780,38 @@ def verify_saved_inventory_access(
     if inaccessible and allow_deferred and not required_missing:
         return deferred
     if inaccessible:
+        # Ключ называется, только если запуск с ним примет нынешний inventory.
+        skip_works, tunnel_works = stopped(deferred) if stopped is not None else (True, True)
         hint = ""
-        if deferred and not required_missing:
+        if deferred and not required_missing and skip_works:
             hint = (
                 " Либо примените конфигурацию без этого сервера: "
                 "kalimera-deploy --resume --skip-unreachable - он останется на прежней "
                 "ревизии и получит нынешнюю при следующем запуске."
+            )
+        elif deferred and not required_missing:
+            hint = (
+                " Без этого сервера конфигурация сейчас не применится: запуск с ключом "
+                "--skip-unreachable идёт только поверх inventory, применённого ко всем серверам "
+                "целиком, а сейчас это не так (что применялось: kalimera-deploy --journal)."
             )
         elif allow_deferred:
             hint = (
                 " Ключ --skip-unreachable пропускает только резервный EXIT и FRONT: без "
                 "ENTRY или основного EXIT применять нечего."
             )
-        if through_tunnel:
+        if through_tunnel and tunnel_works:
             hint += (
                 " По адресу внутри туннеля отвечает: " + ", ".join(through_tunnel) + ". Применить "
                 "конфигурацию через туннель: kalimera-deploy --resume --via-tunnel (конфигурация "
                 "самого туннеля при этом не меняется)."
+            )
+        elif through_tunnel:
+            hint += (
+                " По адресу внутри туннеля отвечает: " + ", ".join(through_tunnel) + ". Но запуск через "
+                "туннель (--via-tunnel) идёт только поверх inventory, применённого целиком, а сейчас это "
+                "не так: он откажет. Неприменённое применит обычный запуск, когда публичный адрес EXIT "
+                "ответит по SSH."
             )
         fail(
             "Сохранённый управляющий SSH-канал недоступен:\n  - "
@@ -11081,7 +11593,15 @@ class FinalReport:
     терминала сообщения печатаются как раньше, строка за строкой.
     """
 
-    TROUBLE = ("не обновлена", "не сохранена", "не создана", "не выполнено")
+    # Итог с любой из этих отметок - жёлтый. Вторая строка добавлена позже: без неё
+    # рамка оставалась зелёной при пропущенном сервере, отложенной конфигурации
+    # туннеля, ключе API провайдера DNS, который не прошёл проверку, и когда копия
+    # контроллера не создаётся вовсе. «Не создаётся» без уточнения отметкой не
+    # служит: так сказано и в итоге подключения EXIT («отдельный пароль не создаётся»).
+    TROUBLE = (
+        "не обновлена", "не сохранена", "не создана", "не выполнено",
+        "пропущен", "не установлена", "не прошёл проверку", "не проверен", "копия контроллера не создаётся",
+    )
 
     def __init__(self) -> None:
         self.buffer: io.StringIO | None = None
@@ -11348,9 +11868,13 @@ def require_deferral_allowed(
     # Прерванная замена: inventory до этого запуска - тот, каким его оставил запуск
     # с заменой, то есть в нём нет ничего, кроме неё.
     continued = bool(replacement) and replacement.get("inventory") == inventory_at_start
+    # Запуск, остановленный проверкой доступа, оставил в inventory записи команды,
+    # которая и с ключом --skip-unreachable выполняется: проверка сама назвала этот
+    # ключ, и запуск с ним применяет их так же, как применила бы сама команда.
+    stopped = bool(inventory_at_start) and inventory_at_start == stopped_run_inventory(state_root)
     # Применённым считается и inventory, каким его оставил прошлый запуск после
     # последнего site.yml: свои отметки установщик дописывает уже после применения.
-    if not cascade_state.inventory_is_applied(state_root, inventory_at_start) and not continued:
+    if not cascade_state.inventory_is_applied(state_root, inventory_at_start) and not continued and not stopped:
         fail(
             f"Не отвечает по SSH: {names}. В inventory есть изменения, которые ещё не применены "
             "целиком (прерванная или остановленная операция; что это было: kalimera-deploy "
@@ -11392,6 +11916,30 @@ def announce_deferred_hosts() -> None:
     )
     print(message)
     cascade_state.OPERATION.note(f"отложен: {names}")
+
+
+def incomplete_deploy(deferred_notice: str) -> tuple[str, list[str]]:
+    """Чего запуск не сделал: заголовок итога и его строки. Пустой заголовок - запуск полный.
+
+    Объявление о пропущенном сервере печатается до экрана хода, а строка об
+    отложенной конфигурации туннеля печаталась до начала итога: в рамку и в
+    kalimera-deploy --attach они не попадали. Итог такого запуска говорил «каскад
+    настроен и проверен», и по нему нельзя было понять, что сервер остался на
+    прежней ревизии и нужен ещё один запуск.
+    """
+    parts: list[str] = []
+    lines: list[str] = []
+    if DEFERRED_HOSTS:
+        names = ", ".join(DEFERRED_HOSTS)
+        parts.append(f"без {names}")
+        lines.append(
+            f"Сервер пропущен и остался на прежней ревизии: {names}. Когда он ответит по SSH, "
+            "выполните kalimera-deploy --resume."
+        )
+    if deferred_notice:
+        parts.append("конфигурация туннеля отложена")
+        lines.append(deferred_notice)
+    return ("deploy завершён не полностью: " + "; ".join(parts) if parts else ""), lines
 
 
 def operation_journal_enabled(production: Path) -> bool:
@@ -11639,12 +12187,32 @@ def cascade_reboot_plan(hosts_document: dict) -> list[str]:
     return [*order, "entry"]
 
 
+# Сколько ждать cascade-check после перезагрузки сервера; столько же ждёт
+# read_cascade_rows. Без срока зависшая проверка оставляла cascade-reboot и
+# еженедельное окно ждать бессрочно: каскад перезагружен наполовину, блокировка
+# deploy занята, пока процесс не снимут вручную.
+CASCADE_CHECK_TIMEOUT_SECONDS = 900
+
+
 def run_cascade_check() -> subprocess.CompletedProcess[str]:
     if not CASCADE_CHECK_PATH.is_file():
         fail("cascade-check не установлен на ENTRY; сначала выполните kalimera-deploy --resume")
-    return subprocess.run(
-        [str(CASCADE_CHECK_PATH)], capture_output=True, text=True, check=False
-    )
+    try:
+        return subprocess.run(
+            [str(CASCADE_CHECK_PATH)], capture_output=True, text=True, check=False,
+            timeout=CASCADE_CHECK_TIMEOUT_SECONDS,
+        )
+    except subprocess.TimeoutExpired:
+        # Проверка, которая не ответила, - отказ проверки (код 1), а не повод ждать
+        # дальше. Признак timed_out отличает её от проверки, которая нашла ошибки.
+        result = subprocess.CompletedProcess(
+            [str(CASCADE_CHECK_PATH)],
+            1,
+            f"FAIL cascade-check не завершился за {CASCADE_CHECK_TIMEOUT_SECONDS} с: проверка зависла\n",
+            "",
+        )
+        result.timed_out = True
+        return result
 
 
 def cascade_check_ok(result: subprocess.CompletedProcess[str]) -> bool:
@@ -11668,6 +12236,10 @@ def wait_for_cascade(attempts: int = 12, delay_seconds: int = 30) -> bool:
         if cascade_check_ok(result):
             print(f"cascade-check после перезагрузки: код {result.returncode} (попытка {attempt})")
             return True
+        # Зависшая проверка не повторяется: каждая попытка держала бы блокировку
+        # deploy ещё на весь срок.
+        if getattr(result, "timed_out", False) is True:
+            break
         if attempt < attempts:
             time.sleep(delay_seconds)
     problems = cascade_problems(result.stdout) if result is not None else []
@@ -11881,6 +12453,9 @@ def wait_for_host_reboot(
 
 
 LIST_SEAL_PENDING = Path("/run/kalimera-lists.seal-pending")
+# Сколько ждать kalimera-secretctl seal перед перезагрузкой каскада. Без срока
+# зависшее сохранение держало cascade-reboot и блокировку deploy бессрочно.
+LIST_SEAL_TIMEOUT_SECONDS = 300
 
 
 def save_pending_list_changes(production: Path) -> bool:
@@ -11899,9 +12474,9 @@ def save_pending_list_changes(production: Path) -> bool:
     )
     try:
         result = subprocess.run(
-            [secretctl, "seal"], check=False, stdout=subprocess.DEVNULL
+            [secretctl, "seal"], check=False, stdout=subprocess.DEVNULL, timeout=LIST_SEAL_TIMEOUT_SECONDS
         )
-    except OSError:
+    except (OSError, subprocess.TimeoutExpired):
         return False
     return result.returncode == 0
 
@@ -13213,14 +13788,17 @@ def front_certificate_note(state: FrontState, origin: str) -> tuple[bool, str]:
     return True, f"сертификат действует до {day}"
 
 
-def front_state_location(state_root: Path) -> tuple[Path, Path]:
+def front_state_location(state_root: Path, previous: bool = False) -> tuple[Path, Path]:
+    """Файл копии состояния FRONT и сведения о ней; previous - предыдущая копия."""
     directory = state_root / FRONT_STATE_DIRNAME
+    if previous:
+        return directory / FRONT_STATE_PREVIOUS_FILENAME, directory / FRONT_STATE_PREVIOUS_STATUS_NAME
     return directory / FRONT_STATE_FILENAME, directory / FRONT_STATE_STATUS_NAME
 
 
-def front_state_status(state_root: Path) -> dict | None:
+def front_state_status(state_root: Path, previous: bool = False) -> dict | None:
     """Сведения о копии состояния FRONT без секретов; None - копии нет."""
-    archive_path, status_path = front_state_location(state_root)
+    archive_path, status_path = front_state_location(state_root, previous)
     status = cascade_state.load_json(status_path)
     return status if status and archive_path.is_file() else None
 
@@ -13262,12 +13840,8 @@ def save_front_state(
     прислал состояние, в котором пользователей уже нет, вчерашняя копия ещё цела.
     """
     archive_path, status_path = front_state_location(state_root)
+    previous_archive, previous_status = front_state_location(state_root, previous=True)
     encrypted = vault_cipher(vault_password).encrypt(base64.b64encode(archive))
-    if archive_path.is_file() and status_path.is_file():
-        with contextlib.suppress(OSError):
-            os.replace(archive_path, archive_path.with_name(FRONT_STATE_PREVIOUS_FILENAME))
-            os.replace(status_path, status_path.with_name(FRONT_STATE_PREVIOUS_STATUS_NAME))
-    cascade_state.write_private(archive_path, encrypted.decode("ascii"))
     status = {
         "schema": 1,
         "saved": utc_now_text(),
@@ -13279,13 +13853,30 @@ def save_front_state(
         "origin": origin,
         "address": address,
     }
-    cascade_state.write_private(status_path, json.dumps(status, ensure_ascii=False, indent=2) + "\n")
+    # Новая копия сначала целиком пишется рядом и только потом встаёт на место
+    # прежней. Раньше прежняя убиралась до записи новой: когда на ENTRY кончалось
+    # место, текущей копии не оставалось вовсе.
+    new_archive = archive_path.with_name(archive_path.name + ".new")
+    new_status = status_path.with_name(status_path.name + ".new")
+    try:
+        cascade_state.write_private(new_archive, encrypted.decode("ascii"))
+        cascade_state.write_private(new_status, json.dumps(status, ensure_ascii=False, indent=2) + "\n")
+        if archive_path.is_file() and status_path.is_file():
+            with contextlib.suppress(OSError):
+                os.replace(archive_path, previous_archive)
+                os.replace(status_path, previous_status)
+        os.replace(new_archive, archive_path)
+        os.replace(new_status, status_path)
+    finally:
+        for leftover in (new_archive, new_status):
+            with contextlib.suppress(OSError):
+                leftover.unlink()
     return status
 
 
-def load_front_state(state_root: Path, vault_password: Path) -> FrontState:
+def load_front_state(state_root: Path, vault_password: Path, previous: bool = False) -> FrontState:
     """Открыть и проверить сохранённую копию; ValueError называет причину отказа."""
-    archive_path, status_path = front_state_location(state_root)
+    archive_path, status_path = front_state_location(state_root, previous)
     try:
         archive = base64.b64decode(vault_cipher(vault_password).decrypt(archive_path.read_bytes()), validate=True)
     except Exception as error:  # noqa: BLE001 - любая ошибка чтения и расшифровки значит одно: копии нет
@@ -13298,6 +13889,17 @@ def load_front_state(state_root: Path, vault_password: Path) -> FrontState:
         raise
     except Exception as error:  # noqa: BLE001 - содержимое копии пришло с сервера
         raise ValueError(f"копия не прошла проверку ({type(error).__name__})") from error
+
+
+def use_previous_front_state(state_root: Path) -> None:
+    """Поставить предыдущую копию состояния FRONT на место текущей.
+
+    Текущую копию читают роль front и повтор прерванного запуска. Предыдущая
+    остаётся рядом: до следующей копии с сервера она единственная целая.
+    """
+    locations = zip(front_state_location(state_root), front_state_location(state_root, previous=True))
+    for current, previous in locations:
+        cascade_state.write_private(current, previous.read_text(encoding="utf-8"))
 
 
 def fetch_front_state(repo: Path, production: Path, vault_password: Path) -> bytes | None:
@@ -13577,14 +14179,29 @@ def restore_front(
         copy_front_state(repo, production, vault_password, state_root)
     status = front_state_status(state_root)
     state: FrontState | None = None
+    unreadable = ""
     if status is not None:
         try:
             state = load_front_state(state_root, vault_password)
         except ValueError as error:
-            fail(
-                f"Копия состояния FRONT на этом ENTRY не открывается: {error}. Восстановить "
-                "пользователей и ссылки из неё нельзя. Ничего не изменено."
-            )
+            unreadable = str(error)
+    # Последней копии нет или она не открывается, а рядом лежит целая предыдущая:
+    # так бывает, когда запись новой копии оборвалась. Раньше команда в этом случае
+    # сообщала, что копии нет, и предлагала ставить FRONT с новыми пользователями.
+    from_previous = False
+    if state is None:
+        previous_status = front_state_status(state_root, previous=True)
+        if previous_status is not None:
+            try:
+                state = load_front_state(state_root, vault_password, previous=True)
+                status, from_previous = previous_status, True
+            except ValueError as error:
+                unreadable = unreadable or str(error)
+    if state is None and unreadable:
+        fail(
+            f"Копия состояния FRONT на этом ENTRY не открывается: {unreadable}. Восстановить "
+            "пользователей и ссылки из неё нельзя. Ничего не изменено."
+        )
 
     skipped = servers_skipped_by_replacement(hosts_document, all_vars, name, state_root, inventory_at_start)
 
@@ -13592,6 +14209,11 @@ def restore_front(
         f"Новый сервер занимает место FRONT. Домен {origin} остаётся прежним:",
         "меняется только его A-запись. Настройки CDN не меняются.",
     ]
+    if from_previous:
+        lines += [
+            f"Последняя копия состояния FRONT {'не открывается' if unreadable else 'не найдена'}: берётся",
+            "предыдущая. То, что изменилось на сервере после неё, в неё не вошло.",
+        ]
     if state is not None:
         lines += [
             f"Копия состояния от {status.get('saved', '')}: пользователей {state.users}, ссылок",
@@ -13696,6 +14318,8 @@ def restore_front(
 
     # До этой строки inventory и Vault не менялись: отказ на любом шаге выше
     # оставляет каскад как был.
+    if from_previous:
+        use_previous_front_state(state_root)
     vault = read_production_vault(production, vault_password)
     vault_updates: dict[str, object] = {}
     # Ключи обмена долями хранилища у нового сервера свои: их создаёт следующий
@@ -15332,8 +15956,11 @@ def report_feature_completion(runs: list[argparse.Namespace]) -> bool:
 
 def main() -> None:
     """Точка входа. Итог запуска записывается в файл состояния deploy (--attach)."""
-    global ADDRESS_CHECK_ENABLED
+    global ADDRESS_CHECK_ENABLED, REPLACED_EXIT_SLOT
     SESSION.reset()
+    # Место заменённого EXIT относится только к запуску, который его заменил: итог
+    # следующего запуска в том же процессе назвал бы место прежней замены.
+    REPLACED_EXIT_SLOT = ""
     try:
         run_installer()
     except SystemExit as stopped:
@@ -15751,7 +16378,10 @@ def run_installer() -> None:
         action="store_true",
         help=(
             "при --resume транзакционно обновить пакеты AmneziaWG и применить "
-            "проверенные версии sing-box/AWG3 из текущего выпуска KalimeraWG"
+            "проверенные версии sing-box/AWG3 из текущего выпуска KalimeraWG; профили "
+            "маскировки клиентских интерфейсов создаются заново: все выданные конфиги "
+            "AmneziaWG перестанут подключаться, клиентов создают заново (только пакеты "
+            "обновляет --update-amneziawg)"
         ),
     )
     parser.add_argument(
@@ -16292,10 +16922,12 @@ def run_installer() -> None:
         # Запуск мог остановиться посреди замены сервера: при выходе запоминается,
         # каким он оставил inventory (refresh_replacement). Но только сама замена и
         # её простое продолжение: изменения другой команды за замену не сходят.
+        replacement_refreshed = False
         if refreshes_replacement(
             bool(alone_flags), bool(switch_flags or separate_modes), state_root, inventory_at_start
         ):
             atexit.register(refresh_replacement, state_root, production)
+            replacement_refreshed = True
         # FRONT восстановлен из копии, а CDN в тот раз ещё ходил по прежнему адресу.
         # Если теперь он дошёл до нового сервера, состояние возвращается к обычному,
         # и этот запуск обновит проверку через CDN на самом сервере. Но только
@@ -16306,6 +16938,9 @@ def run_installer() -> None:
             settle_restored_front(production)
         if args.update_components or args.update_amneziawg:
             require_amneziawg_ppa(repo)
+        if args.update_components:
+            # До первой записи и до изменения серверов: что станет с клиентами.
+            print(COMPONENT_UPDATE_WARNING)
         xray_release: dict[str, object] | None = None
         if args.update_xray:
             xray_release = newer_xray_release(repo, production)
@@ -16351,7 +16986,7 @@ def run_installer() -> None:
         # его можно выдать заново и удалить, как любого другого.
         adopt_inventory_clients(production, vault_password, state_root / "clients")
         if args.rollback_front_replacement:
-            rollback_front_replacement(production)
+            rollback_front_replacement(production, vault_password)
         if args.enable_front:
             enable_front_profile(production, vault_password)
         # Несколько функций одним запуском: все вопросы, одна запись в inventory и
@@ -16520,11 +17155,21 @@ def run_installer() -> None:
             bool(all_vars.get("security_finalize_admin_access", False)),
         )
         TUNNEL_HOSTS.clear()
+        # Если проверка доступа остановит запуск, он запомнит inventory, каким его
+        # оставил, и названный проверкой ключ сработает. Но только когда в запуске
+        # нет операции, которая без сервера не выполняется: её записи ждут сервера.
+        deferrable_run = not (separate_modes or alone_flags) and not (
+            set(switch_flags) & {flag for flag, _attribute in DEFERRAL_BLOCKING_FLAGS}
+        )
         DEFERRED_HOSTS[:] = verify_saved_inventory_access(
             hosts_document,
             args.skip_unreachable,
             exit_tunnel_addresses(production, hosts_document),
             args.via_tunnel,
+            lambda silent: remember_stopped_run(
+                state_root, production, inventory_at_start, deferrable_run, not switch_flags,
+                silent, replacement_refreshed,
+            ),
         )
         require_consented_deferral(state_root, skip_by_flag)
         if TUNNEL_HOSTS:
@@ -16611,6 +17256,13 @@ def run_installer() -> None:
             "awg_mtu_controller_result_path": str(mtu_result),
             "awg_package_controller_lock_path": str(awg_package_lock),
         }
+        if transactional:
+            # Роль front на работавшем FRONT принимает молчащий CDN за предупреждение
+            # и идёт дальше, а проверка в конце deploy считает CDN обязательным.
+            # Обновление с автоматическим откатом при молчащем CDN применялось бы и
+            # тут же откатывалось, с двумя перезапусками службы. Здесь проверка CDN
+            # обязательна, как раньше: роль останавливается до изменений на FRONT.
+            final_variables["front_cdn_check_required"] = True
         if package_update:
             final_variables["awg_package_refresh"] = True
             final_variables["awg_package_transaction_id"] = secrets.token_hex(12)
@@ -16732,6 +17384,9 @@ def run_installer() -> None:
             for path, content in component_backup.items():
                 restore_file(path, content)
             rollback_variables = dict(final_variables)
+            # Откат молчащий CDN не останавливает: прежнее состояние FRONT должно
+            # вернуться и тогда, когда CDN перестал отвечать уже после обновления.
+            rollback_variables["front_cdn_check_required"] = False
             if package_update:
                 rollback_variables["awg_package_refresh"] = False
                 rollback_variables["awg_package_rollback"] = True
@@ -16780,10 +17435,11 @@ def run_installer() -> None:
         # не измерен, и общий MTU в таком запуске не поднимается.
         if mtu_notice and not DEFERRED_HOSTS and not TUNNEL_HOSTS:
             print(mtu_notice)
+        # Строка об отложенной конфигурации туннеля печатается ниже, в итоге.
+        deferred_notice = ""
         if TUNNEL_HOSTS:
             deferred_notice = tunnel_config_deferred_notice()
             if deferred_notice:
-                print(deferred_notice)
                 cascade_state.OPERATION.note("конфигурация туннеля отложена")
         # Deploy прошёл: клиент установки уже записан на ENTRY как клиент vpn-user.
         finish_initial_clients(production, vault_password, state_root / "clients")
@@ -16792,7 +17448,12 @@ def run_installer() -> None:
         atexit.unregister(cleanup_callback)
         # Замена EXIT применена целиком: её отметка больше не нужна.
         forget_replacement(state_root)
+        forget_stopped_run(state_root)
         DEPLOY_FINAL.begin()
+        # Чего запуск не сделал - первыми строками итога и в его заголовке.
+        incomplete_title, incomplete_lines = incomplete_deploy(deferred_notice)
+        for line in incomplete_lines:
+            print(line)
         # Копия состояния контроллера обновляется после каждого применения. Её
         # неудача не отменяет успешный deploy: о ней сообщит cascade-check.
         try:
@@ -16804,7 +17465,7 @@ def run_installer() -> None:
             (_front_replacement_state_root() / "current.json").unlink(missing_ok=True)
             print("Откат FRONT применён и проверен; маркер восстановления удалён.")
         if args.update_components:
-            print("Компоненты каскада обновлены транзакционно и успешно проверены.")
+            print(COMPONENT_UPDATE_RESULT)
         elif args.update_amneziawg:
             print(
                 "Пакеты AmneziaWG на ENTRY и EXIT обновлены и проверены; "
@@ -16854,7 +17515,7 @@ def run_installer() -> None:
             else:
                 DEPLOY_FINAL.add(ACCOUNT_PASSWORDS_HELD)
             pending_account_passwords.clear()
-        DEPLOY_FINAL.emit("deploy завершён: каскад настроен и проверен")
+        DEPLOY_FINAL.emit(incomplete_title or "deploy завершён: каскад настроен и проверен")
         return
     if production.exists():
         fail(
@@ -16926,6 +17587,11 @@ def run_installer() -> None:
     )
     if min(entry_new_port, exit_new_port, front_new_port) < 1024:
         fail("Управляемые SSH-порты должны находиться в диапазоне 1024–65535")
+    # С портом проверки адреса сервера вместо порта SSH первый же deploy
+    # остановился бы на проверке роли security, уже с записанным inventory.
+    exit_port_problem = exit_ssh_port_problem({}, exit_current_port, exit_new_port, "EXIT сервера")
+    if exit_port_problem:
+        fail(exit_port_problem)
     client_awg_port = prompt_port("UDP-порт AWG для VPN-клиентов ENTRY сервера", 443)
     transit_awg_port = prompt_port(
         "Публичный UDP-порт межсерверного AWG на EXIT сервере",
