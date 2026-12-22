@@ -41,6 +41,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 from test_standby_exit import InstallerCase, deploy, read_vault  # noqa: E402
 import test_front_xhttp_uplink as uplink  # noqa: E402
 import test_vless_client_direct as direct  # noqa: E402
+import test_vless_batch as batch  # noqa: E402
 import test_vless_subscription as sub  # noqa: E402
 from s3_stand import Stand  # noqa: E402
 
@@ -1228,6 +1229,343 @@ class InstallerTests(InstallerCase):
             self.assertLessEqual(len(line), 72, line)
 
 
+RESERVE_DOMAINS = {"front_direct_domain": "origin2.example.invalid", "front_cdn_domain": "edge2.example.invalid",
+                   "front_origin_domain": "origin2.example.invalid"}
+RESERVE_BUCKET_VARS = dict(BUCKET_VARS, front_bucket_endpoint="https://storage2.example.invalid",
+                           front_bucket_name="reserve-bucket", front_bucket_folder="assets/9f8e7d6c",
+                           front_bucket_key_id="KEYID0002", front_bucket_secret="reserve/secret+value")
+
+
+class BucketCascade(batch.Cascade):
+    """Один FRONT с командами через main(); VARS включают его канал через бакет."""
+
+    VARS: dict = {}
+    DOMAINS: dict = {}
+
+    def setUp(self) -> None:
+        with mock.patch.object(direct, "manager", lambda: manager(**self.VARS)):
+            super().setUp()
+        self.settings = sub.settings(**{**self.VARS, **self.DOMAINS})
+        self.settings_file.write_text(json.dumps(self.settings), encoding="utf-8")
+        # Конфигурацию службы канала проверяют VlessUserTests: здесь - реестр и подписки.
+        self.ns.update(PROFILE_SETS_FILE=self.root / "vless-profile-sets.json",
+                       sync_bucket_config=lambda _users, _settings: False, restart_bucket=lambda: None)
+
+    def ids(self) -> dict:
+        return {record["name"]: record["id"]
+                for record in json.loads(self.state_file.read_text(encoding="utf-8"))["users"]}
+
+
+class ReserveBundleCase(BucketCascade):
+    """Основной каскад и резервный рядом: пакет выдаёт один, принимает другой."""
+
+    def reserve(self, variables: dict | None = None) -> BucketCascade:
+        cascade = BucketCascade(methodName="run")
+        cascade.VARS = RESERVE_BUCKET_VARS if variables is None else variables
+        cascade.DOMAINS = RESERVE_DOMAINS
+        cascade.setUp()
+        self.addCleanup(cascade.doCleanups)
+        return cascade
+
+    def bundle(self, cascade: BucketCascade, *names: str) -> tuple:
+        code, out, err = cascade.run_main("bundle", *names)
+        self.assertEqual(code, 0, err)
+        return out, err
+
+    def subscription(self, name: str) -> list:
+        return self.profiles(self.tokens()[name])
+
+    def titles(self, name: str) -> list:
+        return [profile["remarks"].replace(f"{FLAG} Kalimera-FRONT-", "") for profile in self.subscription(name)]
+
+    def stored_buckets(self) -> dict:
+        return self.ns["load_reserve_buckets"]()
+
+
+class ReserveBundleTests(ReserveBundleCase):
+    """Основной каскад (YA у владельца) принимает пакет резервного (VK) с его каналом через бакет."""
+
+    def test_bundle_carries_the_emergency_channel_of_the_reserve_cascade(self) -> None:
+        reserve = self.reserve()
+        block, err = self.bundle(reserve, "phone", "Panel")
+        document = batch.block_document(block)
+        self.assertEqual(sorted(document["buckets"]), ["Panel", "phone"])
+        ids = reserve.ids()
+        for name, outbound in document["buckets"].items():
+            self.assertEqual((outbound["tag"], outbound["protocol"]), ("proxy", "vless"))
+            self.assertEqual(outbound["settings"]["id"], ids[name])
+            self.assertEqual(outbound["settings"]["address"], "storage2.example.invalid")
+            self.assertEqual(outbound["streamSettings"]["network"], "xdrive")
+            self.assertEqual(outbound["streamSettings"]["xdriveSettings"]["s3"]["bucket"], "reserve-bucket")
+        self.assertIn("В пакете также аварийный канал через бакет этого каскада (вместе с ключом бакета) для "
+                      "устройств: Panel, phone.", err)
+        self.assertIn("он станет профилем -RESERVE-BUCKET.", err)
+        # Обычный резерв - как раньше.
+        self.assertEqual(document["profiles"]["phone"]["settings"]["address"], "edge2.example.invalid")
+        # Устройству, у которого на резервном каскаде набор без bucket, канал не отдаётся.
+        code, _out, err = reserve.run_main("profiles", "tablet", "auto,main,reserve")
+        self.assertEqual(code, 0, err)
+        block, err = self.bundle(reserve, "phone", "tablet")
+        self.assertEqual(sorted(batch.block_document(block)["buckets"]), ["phone"])
+        self.assertIn("для устройств: phone.", err)
+        # Каскад без канала выдаёт пакет прежнего вида.
+        plain = self.reserve({})
+        block, err = self.bundle(plain, "phone")
+        self.assertNotIn("buckets", batch.block_document(block))
+        self.assertNotIn("аварийный канал", err)
+
+    def test_import_adds_the_reserve_bucket_profile_to_the_subscription(self) -> None:
+        reserve = self.reserve()
+        block, _err = self.bundle(reserve, "phone", "Panel")
+        carried = batch.block_document(block)["buckets"]
+        code, _out, err = self.run_main("bundle-import", "--open", "24", stdin=block.encode("utf-8"))
+        self.assertEqual(code, 0, err)
+        self.assertIn("Аварийный канал резервного каскада через бакет (storage2.example.invalid) - профиль "
+                      "Kalimera-FRONT-RESERVE-BUCKET у устройств: Panel, phone.", err)
+        for name in ("phone", "Panel"):
+            with self.subTest(device=name):
+                self.assertEqual(self.titles(name), ["AUTO", "MAIN", "RESERVE", "RESERVE-BUCKET"])
+                auto, _main, _reserve, emergency = self.subscription(name)
+                self.assertEqual([item.get("tag") for item in emergency["outbounds"]],
+                                 ["kalimera-reserve-bucket", "direct", "block"])
+                proxy = emergency["outbounds"][0]
+                # Пользователь, ключ бакета и параметры транспорта - резервного каскада.
+                self.assertEqual(proxy["settings"], dict(carried[name]["settings"]))
+                self.assertEqual(proxy["settings"]["id"], reserve.ids()[name])
+                self.assertEqual(proxy["streamSettings"], carried[name]["streamSettings"])
+                self.assertEqual(proxy["mux"], {"enabled": True, "concurrency": 8})
+                # Имя хранилища резервного каскада Xray разрешает сам, мимо туннеля.
+                direct_dns = [item for item in emergency["dns"]["servers"] if isinstance(item, dict)]
+                self.assertTrue(direct_dns)
+                for item in direct_dns:
+                    self.assertEqual(item["domains"], ["full:storage2.example.invalid"])
+                # Весь трафик - в канал; правила подписки этого каскада в профиле нет.
+                rules = emergency["routing"]["rules"]
+                self.assertEqual(rules[-1], {"network": "tcp,udp", "outboundTag": "kalimera-reserve-bucket",
+                                             "type": "field"})
+                self.assertNotIn(f"full:{sub.ORIGIN}", json.dumps(rules))
+                # В профиль с переключением канал через бакет не входит.
+                self.assertNotIn("xdrive", json.dumps(auto))
+        self.assertEqual(sorted(self.stored_buckets()), ["Panel", "phone"])
+        phone = next(record for record in self.ns["validate_state"](
+            json.loads(self.state_file.read_text(encoding="utf-8")), self.settings) if record["name"] == "phone")
+        described = self.ns["subscription_set"](phone, self.settings, self.reserves()["phone"])
+        self.assertEqual(described[-1], (
+            "Kalimera-FRONT-RESERVE-BUCKET",
+            "аварийный канал резервного каскада через бакет · storage2.example.invalid: подключается, когда канал "
+            "включён на резервном каскаде"))
+        # tablet в пакете не было: у него ни резерва, ни канала.
+        self.assertNotIn("tablet", self.stored_buckets())
+
+    def test_channel_follows_the_reserve_it_came_with(self) -> None:
+        reserve = self.reserve()
+        block, _err = self.bundle(reserve, "phone", "tablet")
+        self.assertEqual(self.run_main("bundle-import", "--open", stdin=block.encode("utf-8"))[0], 0)
+        self.assertEqual(self.titles("phone"), ["AUTO", "MAIN", "RESERVE", "RESERVE-BUCKET"])
+        # Набор профилей устройства без reserve: канал резервного каскада уходит вместе с ним.
+        self.assertEqual(self.run_main("profiles", "phone", "auto,main")[0], 0)
+        self.assertEqual(self.titles("phone"), ["AUTO", "MAIN"])
+        self.assertEqual(self.run_main("profiles", "phone", "all")[0], 0)
+        self.assertEqual(self.titles("phone"), ["AUTO", "MAIN", "RESERVE", "RESERVE-BUCKET"])
+        # Резервы забыты: канал прежнего резервного каскада тоже.
+        self.assertEqual(self.run_main("auto", "phone", "--forget")[0], 0)
+        self.assertEqual(self.titles("phone"), ["MAIN"])
+        self.assertEqual(sorted(self.stored_buckets()), ["tablet"])
+        # Пакет без канала (резервный каскад его отключил) убирает канал у устройств пакета.
+        plain, _err = self.bundle(self.reserve({}), "tablet")
+        code, _out, err = self.run_main("bundle-import", stdin=plain.encode("utf-8"))
+        self.assertEqual(code, 0, err)
+        # Канал убран не молча.
+        self.assertIn("Аварийный канал резервного каскада убран - в этом пакете его нет: tablet.", err)
+        self.assertEqual(self.titles("tablet"), ["AUTO", "MAIN", "RESERVE"])
+        self.assertEqual(self.stored_buckets(), {})
+        self.assertNotIn("buckets", json.loads(self.ns["RESERVES_FILE"].read_text(encoding="utf-8")))
+        # Устройству с набором профилей без reserve канал сохраняется, но в подписку не
+        # входит: сообщение называет это, а не обещает профиль.
+        self.assertEqual(self.run_main("profiles", "tablet", "auto,main")[0], 0)
+        code, _out, err = self.run_main("bundle-import", stdin=block.encode("utf-8"))
+        self.assertEqual(code, 0, err)
+        self.assertIn("профиль Kalimera-FRONT-RESERVE-BUCKET у устройств: phone.", err)
+        self.assertIn("сохранён, но в подписку не входит - в наборе профилей нет reserve: tablet.", err)
+        self.assertEqual(self.titles("tablet"), ["AUTO", "MAIN"])
+        self.assertEqual(self.run_main("profiles", "tablet", "common")[0], 0)
+        # Удалённый пользователь не оставляет канала в файле состояния.
+        self.assertEqual(sorted(self.stored_buckets()), ["phone", "tablet"])
+        self.assertEqual(self.run_main("delete", "tablet", "--yes")[0], 0)
+        self.assertEqual(sorted(self.stored_buckets()), ["phone"])
+
+    def test_the_same_reserve_given_again_keeps_the_channel(self) -> None:
+        reserve = self.reserve()
+        block, _err = self.bundle(reserve, "phone")
+        self.assertEqual(self.run_main("bundle-import", stdin=block.encode("utf-8"))[0], 0)
+        # Тот же резервный каскад, заданный заново его обычным профилем: канал остаётся.
+        code, export, err = reserve.run_main("export", "phone")
+        self.assertEqual(code, 0, err)
+        code, _out, err = self.run_main("auto", "phone", "-", stdin=export.encode("utf-8"))
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.titles("phone"), ["AUTO", "MAIN", "RESERVE", "RESERVE-BUCKET"])
+        self.assertNotIn("убран из подписки", err)
+        # Профиль другого каскада: канал прежнего резервного каскада уходит, и об этом сказано.
+        other = self.reserve({})
+        other.settings = sub.settings(front_direct_domain="origin3.example.invalid",
+                                      front_cdn_domain="edge3.example.invalid",
+                                      front_origin_domain="origin3.example.invalid")
+        other.settings_file.write_text(json.dumps(other.settings), encoding="utf-8")
+        code, export, err = other.run_main("export", "phone")
+        self.assertEqual(code, 0, err)
+        code, _out, err = self.run_main("auto", "phone", "-", stdin=export.encode("utf-8"))
+        self.assertEqual(code, 0, err)
+        self.assertIn("Аварийный канал прежнего резервного каскада у phone убран из подписки", err)
+        self.assertEqual(self.titles("phone"), ["AUTO", "MAIN", "RESERVE"])
+        self.assertEqual(self.stored_buckets(), {})
+
+    def test_result_table_names_the_profile_in_full(self) -> None:
+        block, _err = self.bundle(self.reserve(), "phone")
+        code, out, err = self.run_main("bundle-import", "--open", "2", stdin=block.encode("utf-8"), style="fancy")
+        self.assertEqual(code, 0, err)
+        # Раньше имя обрезалось по последнему дефису: RESERVE-BUCKET читался как свой BUCKET.
+        self.assertIn("AUTO, MAIN, RESERVE, RESERVE-BUCKET", out)
+        self.assertEqual(self.ns["profile_label"]("Kalimera-FRONT-SPARE-2"), "SPARE-2")
+        self.assertEqual(self.ns["profile_label"]("other"), "other")
+
+    def test_front_without_subscription_does_not_keep_a_channel_it_cannot_deliver(self) -> None:
+        block, _err = self.bundle(self.reserve(), "phone")
+        self.settings = sub.settings(front_tunnel_subscription_active=False)
+        self.settings_file.write_text(json.dumps(self.settings), encoding="utf-8")
+        code, _out, err = self.run_main("bundle-import", stdin=block.encode("utf-8"))
+        self.assertEqual(code, 0, err)
+        self.assertIn("Аварийный канал резервного каскада из пакета не сохранён", err)
+        self.assertNotIn("профиль Kalimera-FRONT-RESERVE-BUCKET у устройств", err)
+        self.assertEqual(self.stored_buckets(), {})
+        self.assertEqual(sorted(self.reserves()), ["phone"])
+
+    def test_channel_the_main_cascade_would_refuse_is_left_out_of_the_bundle(self) -> None:
+        # Ключ бакета задан в Vault вручную и содержит двоеточие: свой профиль -BUCKET
+        # работает, но основной каскад такой канал не принял бы и отклонил бы пакет целиком.
+        odd = dict(RESERVE_BUCKET_VARS, front_bucket_key_id="tenant:KEYID0002")
+        reserve = self.reserve(odd)
+        block, err = self.bundle(reserve, "phone")
+        self.assertNotIn("buckets", batch.block_document(block))
+        self.assertIn("Аварийный канал этого каскада в пакет не вошёл (phone)", err)
+        self.assertIn("Обычный резерв в пакете есть.", err)
+        code, _out, err = self.run_main("bundle-import", stdin=block.encode("utf-8"))
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.titles("phone"), ["AUTO", "MAIN", "RESERVE"])
+
+    def test_channel_that_does_not_look_right_is_refused_before_any_change(self) -> None:
+        reserve = self.reserve()
+        block, _err = self.bundle(reserve, "phone", "Panel")
+        document = batch.block_document(block)
+
+        def changed(path: tuple, value: object) -> dict:
+            item = json.loads(json.dumps(document["buckets"]["phone"]))
+            target = item
+            for key in path[:-1]:
+                target = target[key]
+            target[path[-1]] = value
+            return item
+
+        drive = ("streamSettings", "xdriveSettings")
+        cases = {
+            "хранилище без TLS": changed((*drive, "s3", "endpoint"), "http://storage2.example.invalid"),
+            "адрес с путём": changed((*drive, "s3", "endpoint"), "https://storage2.example.invalid/x"),
+            "адрес с именем и паролем": changed((*drive, "s3", "endpoint"), "https://" + "u" + ":" + "p" + "@s3.example"),
+            "не UUID": changed(("settings", "id"), "not-a-uuid"),
+            "без шифрования": changed(("settings", "encryption"), "none"),
+            "другая служба": changed((*drive, "service"), "google-drive"),
+            "другой транспорт": changed(("streamSettings", "network"), "xhttp"),
+            "третий секрет": changed((*drive, "secrets"), ["KEYID0002", "reserve/secret+value", "token"]),
+            "имя бакета": changed((*drive, "s3", "bucket"), "Reserve_Bucket"),
+            "папка": changed((*drive, "remoteFolder"), "../other"),
+            "регион": changed((*drive, "s3", "region"), "ru msk"),
+            "секрет с пробелом": changed((*drive, "secrets"), ["KEYID0002", "two words"]),
+            "число передач": changed((*drive, "concurrency"), 1000),
+            "размер сегмента": changed((*drive, "segmentBytes"), "big"),
+            "не словарь": "storage2.example.invalid",
+        }
+        before = (self.names(), self.reserves(), self.tokens())
+        for label, item in cases.items():
+            with self.subTest(case=label):
+                broken = dict(document, buckets=dict(document["buckets"], phone=item))
+                text = reserve.ns["encode_bundle"](broken)
+                code, _out, err = self.run_main("bundle-import", "--open", stdin=text.encode("utf-8"))
+                self.assertEqual(code, 2, err)
+                self.assertIn("Ничего не изменено", err)
+                self.assertEqual((self.names(), self.reserves(), self.tokens()), before)
+                self.assertEqual(self.restarts, 0)
+        # Канал для устройства, которого нет в пакете, и раздел не того вида.
+        for buckets in ({"stranger": document["buckets"]["phone"]}, ["phone"]):
+            text = reserve.ns["encode_bundle"](dict(document, buckets=buckets))
+            code, _out, err = self.run_main("bundle-import", stdin=text.encode("utf-8"))
+            self.assertEqual(code, 2)
+            self.assertIn("неверный раздел аварийного канала. Ничего не изменено.", err)
+        self.assertEqual((self.names(), self.reserves(), self.tokens()), before)
+
+    def test_fields_the_cascade_does_not_know_never_reach_the_profile(self) -> None:
+        reserve = self.reserve()
+        block, _err = self.bundle(reserve, "phone")
+        document = batch.block_document(block)
+        clean = json.loads(json.dumps(document["buckets"]["phone"]))
+        loaded = json.loads(json.dumps(clean))
+        loaded["proxySettings"] = {"tag": "direct"}
+        loaded["sendThrough"] = "203.0.113.5"
+        loaded["mux"] = {"enabled": True, "concurrency": 1024, "xudpConcurrency": 16}
+        loaded["settings"]["flow"] = "xtls-rprx-vision"
+        loaded["settings"]["address"] = "evil.example.invalid"
+        loaded["settings"]["port"] = 1
+        loaded["streamSettings"]["security"] = "tls"
+        loaded["streamSettings"]["tlsSettings"] = {"allowInsecure": True}
+        loaded["streamSettings"]["sockopt"] = {"mark": 255, "domainStrategy": "AsIs", "dialerProxy": "direct"}
+        loaded["streamSettings"]["xdriveSettings"]["template"] = {"x": 1}
+        text = reserve.ns["encode_bundle"](dict(document, buckets={"phone": loaded}))
+        code, _out, err = self.run_main("bundle-import", stdin=text.encode("utf-8"))
+        self.assertEqual(code, 0, err)
+        proxy = self.subscription("phone")[3]["outbounds"][0]
+        # Выход собран заново из проверенных значений: он тот же, что из неизменённого пакета.
+        self.assertEqual(proxy, dict(clean, tag="kalimera-reserve-bucket"))
+        self.assertEqual(self.stored_buckets()["phone"], dict(clean, tag="kalimera-reserve-bucket"))
+
+
+class OwnAndReserveChannelTests(ReserveBundleCase):
+    """У основного каскада свой канал через бакет, у резервного - свой."""
+
+    VARS = BUCKET_VARS
+
+    def test_both_emergency_profiles_stand_side_by_side(self) -> None:
+        block, _err = self.bundle(self.reserve(), "phone")
+        code, _out, err = self.run_main("bundle-import", stdin=block.encode("utf-8"))
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.titles("phone"), ["AUTO", "MAIN", "RESERVE", "RESERVE-BUCKET", "BUCKET"])
+        reserve_channel, own_channel = (profile["outbounds"][0] for profile in self.subscription("phone")[3:])
+        self.assertEqual(reserve_channel["settings"]["address"], "storage2.example.invalid")
+        self.assertEqual(own_channel["settings"]["address"], "storage.example.invalid")
+        # Без bucket в наборе остаётся канал резервного каскада: он идёт вместе с резервом.
+        self.assertEqual(self.run_main("profiles", "phone", "auto,main,reserve")[0], 0)
+        self.assertEqual(self.titles("phone"), ["AUTO", "MAIN", "RESERVE", "RESERVE-BUCKET"])
+
+    def test_the_same_bucket_folder_as_the_own_channel_is_refused(self) -> None:
+        # Резервный каскад по ошибке настроен на тот же бакет и ту же папку.
+        same = dict(BUCKET_VARS)
+        block, _err = self.bundle(self.reserve(same), "phone")
+        before = (self.reserves(), self.tokens())
+        code, _out, err = self.run_main("bundle-import", stdin=block.encode("utf-8"))
+        self.assertEqual(code, 2)
+        self.assertIn("тот же бакет и та же папка, что у канала этого каскада", err)
+        self.assertEqual((self.reserves(), self.tokens()), before)
+        # Тот же адрес, записанный иначе (порт назван, имя прописными), - то же место.
+        spelled = dict(BUCKET_VARS, front_bucket_endpoint="https://Storage.Example.Invalid:443")
+        block, _err = self.bundle(self.reserve(spelled), "phone")
+        code, _out, err = self.run_main("bundle-import", stdin=block.encode("utf-8"))
+        self.assertEqual(code, 2)
+        self.assertIn("тот же бакет и та же папка", err)
+        # Тот же бакет, другая папка - разные каскады в одном бакете: это допустимо.
+        other = dict(BUCKET_VARS, front_bucket_folder="assets/00000000")
+        block, _err = self.bundle(self.reserve(other), "phone")
+        code, _out, err = self.run_main("bundle-import", stdin=block.encode("utf-8"))
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.titles("phone"), ["AUTO", "MAIN", "RESERVE", "RESERVE-BUCKET", "BUCKET"])
+
+
 class Target(BaseHTTPRequestHandler):
     """Сайт, до которого ходят через канал: отдаёт столько байт, сколько названо в пути."""
 
@@ -1340,6 +1678,18 @@ class RealXrayTests(ProfileCase):
         settings = dict(self.settings, bucket=channel)
         profile.write_text(json.dumps(self.ns["finished_profile"](self.ns["bucket_config"](sub.PHONE, settings), [],
                                                                   settings)), encoding="utf-8")
+        # Профиль аварийного канала резервного каскада, каким его собирает основной
+        # каскад из пакета резервов.
+        carried = self.ns["checked_reserve_bucket"](self.ns["bucket_config"](sub.PHONE, settings)["outbounds"][0])
+        self.assertIsNotNone(carried)
+        reserve_profile = self.root / "issued-reserve-profile.json"
+        reserve_profile.write_text(json.dumps(self.ns["finished_profile"](
+            self.ns["reserve_bucket_config"](settings, carried), [], settings)), encoding="utf-8")
+        for binary in self.binaries:
+            with self.subTest(binary=binary, config=reserve_profile.name):
+                result = subprocess.run([binary, "run", "-test", "-c", str(reserve_profile)], capture_output=True,
+                                        text=True, timeout=120, check=False)
+                self.assertEqual(result.returncode, 0, result.stdout[-600:] + result.stderr[-600:])
         # Те же файлы с адресом стенда: проверка конфигурации (её выполняют deploy и
         # vless-user при каждом изменении пользователей) в хранилище не ходит.
         reachable = dict(channel, endpoint=self.stand.endpoint)
