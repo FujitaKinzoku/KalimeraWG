@@ -628,9 +628,14 @@ class RestoreCase(FrontCase):
         retry: tuple[str, ...] = (),
         skip_allowed: bool = False,
         inventory_at_start: str = "",
+        key_file: str = "",
     ) -> bool:
-        """silent - адреса, которые не отвечают по SSH; resolved - что отвечает DNS об origin-домене."""
-        answers = iter([address, user, *retry])
+        """silent - адреса, которые не отвечают по SSH; resolved - что отвечает DNS об origin-домене.
+
+        key_file - ответ на вопрос о файле ключа владельца. Вопрос задаётся после
+        пустого пароля; пустой ответ - на сервере уже стоит управляющий ключ.
+        """
+        answers = iter([address, user, *([key_file] if not password else []), *retry])
         ports = iter([22, 56777])
         decisions = iter(confirmations)
         records = iter(resolved)

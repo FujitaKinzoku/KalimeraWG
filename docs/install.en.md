@@ -15,17 +15,54 @@ installer's questions in order: [interactive-deploy.md](interactive-deploy.md)
 | **Standby and third EXIT** | optional: a second and a third VPS abroad at other hosting providers. For the fallback transport, one domain name per EXIT, each with an A record pointing to that server |
 | **FRONT** | optional: a VPS with a public IPv4 and a domain whose A record points to it |
 | **OS** | clean Ubuntu 24.04 LTS on every server |
-| **Access** | to EXIT and FRONT: SSH login **with a password** as root or as a user with `sudo` |
+| **Access** | to EXIT and FRONT: SSH login as root or as a user with `sudo`, **with a password or with an SSH key** |
 | **Time** | 20-40 minutes for ENTRY + EXIT + FRONT; longer with a standby EXIT and the fallback transport, not measured yet |
 
-The installer puts its own key on EXIT and FRONT through password login and, at
-the end, disables both root login and passwords itself. ENTRY needs no
-password: the installer runs there locally as root.
+The installer logs in to EXIT and FRONT once, with a password or with your key,
+puts its own management key there and, at the end, disables both root login and
+passwords itself. ENTRY needs no password: the installer runs there locally as
+root.
 
 <details>
 <summary><b>The server only has a key-based user without a password (common with cloud providers)</b></summary>
 
-Temporarily allow root password login. As your user, run:
+There is no need to enable password login on the server. This is how releases
+newer than 4.0.0 work; release 4.0.0 is covered at the end of this block.
+
+1. Put the private key file you use to log in to this server on ENTRY and close
+   it to other users:
+
+   ```bash
+   chmod 600 /root/provider-key
+   ```
+
+2. When the installer asks for the SSH user, name the user the provider created
+   (for example `ubuntu`). Press Enter at the SSH password question and answer
+   the next question with the path to the file: `/root/provider-key`.
+3. If `sudo` of that user asks for a password, the installer asks you for it
+   once and checks it on the server. A user without `sudo` rights will not do.
+
+The installer logs in with that key, adds the management key of the cascade
+for the user and works only with it from then on. It neither copies nor
+remembers your key; a key with a passphrase is accepted, and the installer asks
+for the passphrase. When the installer says the file is no longer needed,
+delete it from ENTRY.
+
+Without a file: before the password question the installer shows the
+management key of the cascade. If the provider asks for an SSH key when the
+server is created, give this key, or append it to `~/.ssh/authorized_keys` of
+the user on the server yourself. Then press Enter at both questions. This way
+your private key never leaves your computer.
+
+After installation only `kalimera` logs in to the server over SSH, with your
+administrator key. The provider's user stays on the server with its `sudo`
+rights, but SSH no longer lets it in. The line of the management key stays in
+its `~/.ssh/authorized_keys` and has no effect.
+
+**Release 4.0.0 and earlier.** Login with a key and the switch to root through
+`sudo` appeared after release 4.0.0. Its installer accepts only a password for
+the first login and runs only as root. Before installing such a release,
+temporarily allow root password login. As your user, run:
 
 ```bash
 sudo passwd root
@@ -57,7 +94,9 @@ By then the installer's settings already take precedence over this file.
 
 ## 2. Run the installer
 
-On ENTRY as root (`sudo -i` if you logged in as a regular user):
+On ENTRY, as root. A user with `sudo` runs the same command: in releases newer
+than 4.0.0 it continues as root by itself and asks for the `sudo` password if it
+is needed; in release 4.0.0 run `sudo -i` first.
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/FujitaKinzoku/KalimeraWG/v4.0.0/install.sh | bash
@@ -67,8 +106,9 @@ The command installs the pinned `v4.0.0` release rather than the moving `main`
 branch. The installer asks for server addresses and SSH ports, your public SSH
 key, the routing mode for Russian traffic, DNS, and whether you want a standby
 EXIT, the fallback transport, FRONT, SOCKS5 and Telegram. Enter EXIT and FRONT
-addresses as IPv4, not DNS names. Never paste a private key. Everything you
-choose is installed in the same run. See
+addresses as IPv4, not DNS names. Never paste a private key into an answer: your
+own key is given as a public key, and to log in to a server with a key you give
+the path to the file. Everything you choose is installed in the same run. See
 [interactive-deploy.md](interactive-deploy.md) (in Russian).
 
 <details>
