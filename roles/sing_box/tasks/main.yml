@@ -110,7 +110,7 @@
       - sing_box_runtime_dns_override is mapping
       - >-
         sing_box_runtime_dns_override | length == 0 or
-        sing_box_runtime_dns_override.server | default('') | ansible.utils.ipv4
+        (sing_box_runtime_dns_override.server | default('') | ansible.utils.ipv4) is truthy
       - >-
         sing_box_runtime_dns_override | length == 0 or
         (sing_box_runtime_dns_override.server_port | default(0) | int >= 1 and
