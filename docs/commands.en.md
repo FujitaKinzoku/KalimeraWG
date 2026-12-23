@@ -7,10 +7,12 @@ reference of the same actions as commands. Full help on a server:
 
 Русская версия: [commands.md](commands.md).
 
-Log in to the servers as `kalimera`. Project commands work without `sudo` and
-without a password; the sudo password is asked only by commands that reveal
-secrets, change the composition of the cascade or issue profiles. The whole
-cascade is managed from ENTRY: FRONT and EXIT commands (`vless-user`,
+Log in to the servers as `kalimera`. Project commands are typed without `sudo`.
+Status, lists and checks need no password. Changes and issuing profiles or
+links ask for the administrator's sudo password, on every server: the command
+says so and sudo prompts
+([what needs the password](#what-runs-without-a-password-and-what-asks-for-the-sudo-password)).
+The whole cascade is managed from ENTRY: FRONT and EXIT commands (`vless-user`,
 `exit-warp`, `kalimera-on front|exit|exit2|exit3 COMMAND`) are typed there and
 run on the right server. After installation the installer is called on ENTRY
 as `kalimera-deploy`: the same `./deploy`, started through `sudo`.
@@ -46,7 +48,7 @@ proxy-address add 203.0.113.0/24   # an address or a network through the Russian
 | Sites bypassing WARP (on ENTRY) | `warp-bypass add DOMAIN`: EXIT sends the site from its own address, bypassing Cloudflare WARP, see [exit-warp.md](exit-warp.md) (Russian) |
 | Russian proxy | `ru-proxy`, `ru-proxy-set`, `ru-direct-ports`; selected addresses only through the proxy: `proxy-domain add`, `proxy-address add`; trackers and IP checks in one command: `proxy-trackers apply` (`list`, `remove`, `--dry-run`); traffic through the proxy by domain: `ru-proxy traffic`, see [proxy-traffic.md](proxy-traffic.md); sites that SOAX refuses by its own policy go directly from ENTRY by themselves: `ru-proxy refused`, check without changes: `proxy-trackers check`, see [proxy-refusals.md](proxy-refusals.md) |
 | SOAX auto-tuning | `kalimera-deploy --resume --enable-soax-auto`: one stateful SOAX session with a city and an operator and fallback levels; `soax-auto status`, `soax-auto locations`; account balance and how long it lasts: `soax-auto balance`, a Telegram message when it runs low; a separate SOAX package per cascade - the same run with an admin key, see [soax-auto.md](soax-auto.md) and [soax-package.md](soax-package.md) (Russian) |
-| Switching features on | the resilience flags are in the table under ["Modules for your conditions"](../README.en.md#modules-for-your-conditions) on the main page; besides them `kalimera-deploy --resume --enable-ru-proxy`, `--enable-telegram`, `--enable-front-site`. Off: the same names with `--disable-`. `--enable-standby-exit` asks for the sudo password. Several flags can go into one run: `kalimera-deploy --resume --enable-exit-warp --enable-reverse-probe`; the КОМПОНЕНТЫ section of the `kalimera-status` screen and the "Функции каскада" section of the `kalimera` menu show what is on and what can be switched on |
+| Switching features on | the resilience flags are in the table under ["Modules for your conditions"](../README.en.md#modules-for-your-conditions) on the main page; besides them `kalimera-deploy --resume --enable-ru-proxy`, `--enable-telegram`, `--enable-front-site`. Off: the same names with `--disable-`. Several flags can go into one run: `kalimera-deploy --resume --enable-exit-warp --enable-reverse-probe`; the КОМПОНЕНТЫ section of the `kalimera-status` screen and the "Функции каскада" section of the `kalimera` menu show what is on and what can be switched on |
 | Paths to EXIT (on ENTRY) | `exit-path use primary|standby|third`, `exit-path auto`, `exit-path speed`; set the usual path and keep the automation: `exit-path prefer standby`, back with `exit-path prefer primary`; fastest path: `exit-path prefer auto`; fallback transport: `exit-path transport-drill`, `exit-path retest` |
 | Replacing an EXIT: primary, standby or third | `kalimera-deploy --resume --replace-exit [primary\|standby\|third]` (asks for the sudo password; without a name asks which one) |
 | Replacing FRONT | `kalimera-deploy --resume --replace-front` (asks for the sudo password), then `--commit-front-replacement` |
@@ -60,7 +62,7 @@ proxy-address add 203.0.113.0/24   # an address or a network through the Russian
 | Cascade reboot (ENTRY only) | `cascade-reboot`: check without rebooting; `cascade-reboot --yes`; `cascade-reboot status`; `cascade-reboot auto on`, `auto off` |
 | Planned works on a server | on ENTRY: `cascade-maintenance start exit --minutes 45` (checks the server, moves traffic off the EXIT, pauses its alerts; asks for the sudo password), `cascade-maintenance`, `cascade-maintenance finish`; see [operations.en.md](operations.en.md#planned-works-on-a-server) |
 | What is in force and where it comes from | `kalimera-settings`: cascade configuration values and local changes on the server; on ENTRY `kalimera-settings layers` shows settings by layer (cascade, role, server); see [settings.md](settings.md) |
-| Controller state backup | on ENTRY: `controller-backup`, `controller-backup key` (asks for the sudo password); on EXIT or FRONT: `controller-backup export > controller.kbk` |
+| Controller state backup | on ENTRY: `controller-backup`, `controller-backup key` (both ask for the sudo password); on EXIT or FRONT: `controller-backup export > controller.kbk` (no password) |
 | DNS provider API token (Cloudflare) | on ENTRY: `kalimera-deploy --dns-api` (state), `--dns-api set` (store the token, asks for the sudo password), `--dns-api check`, `--dns-api remove`; with the token the installer changes A records itself when a server is replaced, see [dns-api.md](dns-api.md) |
 | Component updates | `kalimera-updates install kernel`, `kalimera-deploy --resume --update-amneziawg`, `--update-xray`, `--update-sing-box` |
 
@@ -68,6 +70,70 @@ The proxy and Telegram notices can be switched on later, on a running cascade:
 `kalimera-deploy --resume --enable-ru-proxy` asks for the SOCKS5 address and
 what to send through it - all Russian traffic or only the `proxy-domain` and
 `proxy-address` lists. Keys and client configs stay the same.
+
+## What runs without a password and what asks for the sudo password
+
+One rule on every server. Status, lists, checks and help need no password.
+Changes, issuing profiles or links and everything that prints secrets ask for
+the administrator's sudo password. The command is typed as usual: the shell
+prints a line saying that the command needs the sudo password (the servers
+print their messages in Russian), and sudo prompts. In the same terminal sudo
+remembers the password, 15 minutes by default. The `kalimera` menu does the
+same and says so before it runs the action.
+
+With the sudo password:
+
+| Commands | What asks for the password |
+|---|---|
+| `vpn-user` | `NAME [PROFILE]` (create), `export`, `show`, `delete` - everything except `list` |
+| `vless-user` (on FRONT and from ENTRY) | `create`, `export`, `subscription`, `auto`, `bundle`, `bundle-import`, `delete`, `direct NAME add\|exclude\|restore\|groups\|reset`, `profiles` with a set, `bucket on\|off\|check`, `bucket window N\|default`, `announce set\|preset\|off` |
+| `ru-domain`, `se-domain`, `entry-domain`, `proxy-domain`, `warp-bypass`, `proxy-address` | `add`, `del`, `clear`, `sync` |
+| `ru-proxy`, `ru-proxy-set`, `ru-direct-ports` | `ru-proxy on\|off`, `ru-proxy refused forget\|keep-proxy\|unkeep`, `ru-proxy-set`, `ru-direct-ports add\|del\|clear\|apply` |
+| `proxy-trackers`, `client-direct`, `soax-auto` | `proxy-trackers apply\|remove` without `--dry-run`; `client-direct add\|del\|exclude\|restore\|apply\|remove\|push`; `soax-auto run\|rotate` |
+| `exit-path` | `use`, `prefer`, `auto`, `works`, `drill`, `retest`, `transport-drill` |
+| `exit-warp` (on EXIT and from ENTRY) | `on`, `off`, `transport`, `account` |
+| `dot-switch`, `doh-switch`, `reality-dest-switch`, `awg-mobile`, `awg-old` | everything except the state and the list: `custom`, `yandex`, `set`, `reset`, `on`, `off` |
+| maintenance | `self-heal run\|on\|off`, `maintenance`, `update-all`, `kalimera-updates install kernel`, `maintenance-time HH:MM ZONE` |
+| security | `f2b-reset IP\|--all`, `ssh-key-audit delete`, `telegram-test`, `kalimera-secretctl seal\|adopt\|link\|unlock` |
+| `kalimera-deploy` | every `--resume`, with or without flags, `--terminal-only`, `--dns-api set\|remove` |
+| cascade | on ENTRY: `cascade-reboot --yes`, `cascade-reboot auto on\|off`, `controller-backup` (create the copy), `controller-backup key`; on any server: `cascade-maintenance start\|finish` |
+
+Without a password:
+
+- screens and checks: `kalimera` (the menu), `kalimera-help`,
+  `kalimera-status`, `kalimera-test`, `awg-health`, `server-audit`,
+  `cascade-check`, `dns-status`, `kalimera-updates` (the version check),
+  `kalimera-settings`, `domain-route`;
+- clients: `vpn-user list`; `vless-user list`, `status`, `profiles`,
+  `route DOMAIN`, `bucket`, `bucket window`, `announce`, `direct NAME` and
+  `direct NAME check DOMAIN`;
+- lists, bare or with `list`: `ru-domain`, `se-domain`, `entry-domain`,
+  `proxy-domain`, `warp-bypass`, `proxy-address`, `ru-direct-ports`,
+  `proxy-trackers`, `client-direct` (and `client-direct show GROUP`);
+- state, bare or with `status`: `ru-proxy`, `exit-path`, `exit-warp`,
+  `soax-auto`, `dot-switch`, `doh-switch`, `reality-dest-switch`, `awg-mobile`,
+  `awg-old`, `self-heal`, `f2b-reset`, `ssh-key-audit`, `transport-guard`,
+  `reverse-probe`; `fail2ban-client status sshd`;
+  `kalimera-secretctl status|verify|check|seal-status`;
+- checks that configure nothing: `exit-path check`, `exit-path speed`,
+  `exit-warp check`, `ru-proxy traffic`, `ru-proxy refused check`,
+  `proxy-trackers check`, `proxy-trackers apply|remove ... --dry-run`,
+  `soax-auto locations`, `soax-auto balance`;
+- the installer and the cascade: `kalimera-deploy --summary`, `--attach`,
+  `--journal`, `--dns-api`, `--dns-api check`; a bare `cascade-reboot` (the
+  order and a check, no reboot) and `cascade-reboot status`; a bare
+  `cascade-maintenance` (state); `maintenance-time show`;
+- the help of a command that has one: `COMMAND --help`;
+- on EXIT and FRONT, `controller-backup export`: after ENTRY is lost the
+  encrypted controller copy is taken with the SSH key alone
+  ([operations.en.md](operations.en.md#losing-entry)).
+
+Log in again after the update: a session opened before it remembers the old
+commands and answers a change with a refusal. A script that calls
+`sudo -n /usr/local/libexec/kalimera-admin-command COMMAND` with a change gets
+exit code 2 and a line with the command to run with the password:
+`sudo /usr/local/libexec/kalimera-admin-password COMMAND`. How the two names of
+the gateway work: [security-boundary.md](security-boundary.md) (in Russian).
 
 
 ## Client profiles
@@ -91,5 +157,7 @@ kalimera-deploy --resume
 Read the [release notes](https://github.com/FujitaKinzoku/KalimeraWG/releases)
 before updating: some releases require reissuing client profiles. AmneziaWG,
 Xray and sing-box are updated by their own commands, verified and rolled back on
-failure.
-`sudo` asks for the `kalimera` password shown at the end of installation.
+failure; usque (the exit through WARP) comes with the release itself, with a
+plain `kalimera-deploy --resume`.
+`sudo` asks for the `kalimera` password shown at the end of installation;
+`kalimera-deploy --resume` asks for the same password.

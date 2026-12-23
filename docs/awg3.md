@@ -110,7 +110,11 @@ WireGuard намеренно. Ключ обновляет первый паке�
 туннелей при этом один раз перезапускаются.
 
 `S1-S4` всегда не меньше 12, все `I1-I5` заполнены, а
-`HeaderProtectionKey` хранится в Ansible Vault и runtime-пакете. Поле
+`HeaderProtectionKey` хранится в Ansible Vault и runtime-пакете. Команда
+`vpn-user` читает его и параметры маскировки профиля из файла
+`/etc/awg/client-profiles/mobile.params` в хранилище секретов; в самой
+программе на обычном диске их больше нет
+([RUNTIME-SECRETS.md](RUNTIME-SECRETS.md#параметры-профилей-для-vpn-user)). Поле
 `AdvancedSecurity` намеренно не экспортируется: закреплённый UAPI AWG 3.1 его
 не принимает ни через `awg set`, ни через `setconf`. Это не скрытый режим и не
 частичный профиль, а ограничение выбранного upstream backend.

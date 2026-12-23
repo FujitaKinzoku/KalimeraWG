@@ -150,6 +150,10 @@ vpn-user phone mobile      # a new client with the mobile/AWG3+ profile
 vless-user export initial  # on FRONT: the first VLESS profile
 ```
 
+Listing clients needs no password. Creating a client and printing a config or
+a profile ask for the `kalimera` password: the command says so itself. In
+release 4.0.0 and earlier only FRONT commands typed on ENTRY ask for it.
+
 ## 4. Verify
 
 On ENTRY, one command verifies the whole cascade: servers, links, DNS and CDN.
