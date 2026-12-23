@@ -299,6 +299,60 @@
               set -eu
               printf '%s\n' "$*" >>{{ front_test_root }}/systemctl.log
 
+        # Точечное обновление (roles/front/tasks/client-export-update.yml) программу
+        # не ставит и версию для шаблона спрашивает у установленной. Его задачи о
+        # версии выполняются здесь как записаны в роли, с закреплённой программой.
+        # Перед ними версия нарочно другая, с прежним именем списка правил:
+        # конфигурация ниже получит имя firewall, только если задачи передали
+        # шаблону версию самой программы.
+        #
+        # Файл с задачами читает сам Ansible, без повышения прав. Задачи же идут с
+        # повышением прав (ansible.cfg и ansible_become примерного inventory), и
+        # каталог проверки принадлежит root: файл задач лежит вне его и создаётся
+        # без повышения прав. Переменная inventory сильнее ключа become задачи,
+        # поэтому на задаче стоит сама переменная.
+        - name: Файл для задач точечного обновления о версии установленного Xray-core
+          ansible.builtin.tempfile:
+            state: file
+            prefix: awg-front-version-tasks.
+            suffix: .yml
+          vars:
+            ansible_become: false
+          register: front_test_version_tasks_file
+
+        - name: Задачи точечного обновления о версии установленного Xray-core
+          ansible.builtin.copy:
+            dest: "{{ front_test_version_tasks_file.path }}"
+            mode: "0600"
+            content: "{{ front_test_version_tasks | to_nice_yaml }}"
+          vars:
+            ansible_become: false
+            front_test_version_tasks: >-
+              {{ lookup('ansible.builtin.file', playbook_dir ~ '/../roles/front/tasks/client-export-update.yml')
+                 | from_yaml
+                 | selectattr('name', 'in', ['Чтение версии установленного Xray-core',
+                                             'Проверка: установленный Xray-core назвал свою версию',
+                                             'Версия установленного Xray-core для серверной конфигурации'])
+                 | list }}
+
+        - name: Версия Xray-core, которой в каталоге проверки нет
+          ansible.builtin.set_fact:
+            front_test_pinned_xray_version: "{{ front_xray_version }}"
+            front_xray_version: v26.11.9
+
+        - name: Чтение версии закреплённой программы задачами точечного обновления
+          ansible.builtin.include_tasks: "{{ front_test_version_tasks_file.path }}"
+
+        - name: Проверка версии, которую точечное обновление передаёт шаблону
+          ansible.builtin.assert:
+            quiet: true
+            that:
+              - front_client_export_xray.rc == 0
+              - front_xray_version == front_test_pinned_xray_version
+            fail_msg: >-
+              Задачи точечного обновления не передали шаблону версию
+              установленной программы Xray-core
+
         - name: Рендер файлов управления VLESS-пользователями
           ansible.builtin.template:
             src: "{{ playbook_dir }}/../roles/front/templates/{{ item.src }}"
@@ -402,7 +456,10 @@
                 (front_test_active_initial.content | b64decode | from_json).outbounds | map(attribute='tag') | list
                 == ['to-entry', 'subscription']
               - (front_test_active_initial.content | b64decode | from_json).outbounds[1].settings.redirect == '127.0.0.1:8444'
-              - (front_test_active_initial.content | b64decode | from_json).outbounds[1].settings.finalRules[0].ip == ['127.0.0.1/32']
+              # Список правил выхода freedom закреплённый Xray-core (с 26.12.22)
+              # называет firewall; прежнего имени finalRules в конфигурации нет.
+              - (front_test_active_initial.content | b64decode | from_json).outbounds[1].settings.firewall[0].ip == ['127.0.0.1/32']
+              - "'finalRules' not in (front_test_active_initial.content | b64decode | from_json).outbounds[1].settings"
               - (front_test_active_initial.content | b64decode | from_json).routing.rules[0].domain == ['full:origin.example.invalid']
               - (front_test_active_initial.content | b64decode | from_json).routing.rules[0].outboundTag == 'subscription'
               - (front_test_active_initial.content | b64decode | from_json).routing.rules[1].ip == ['203.0.113.10/32']
@@ -1131,3 +1188,12 @@
             path: "{{ front_test_root }}"
             state: absent
           changed_when: false
+
+        - name: Удаление файла задач точечного обновления
+          ansible.builtin.file:
+            path: "{{ front_test_version_tasks_file.path }}"
+            state: absent
+          vars:
+            ansible_become: false
+          changed_when: false
+          when: front_test_version_tasks_file.path is defined

@@ -17771,7 +17771,13 @@ def run_installer() -> None:
             fail("Не найдены групповые переменные production inventory")
         migrate_production_inventory(production)
         repair_standby_exit_inventory(production)
-        drop_stale_xray_override(repo, production)
+        # Запуск с --update-xray запись прежней версии не удаляет: по ней команда
+        # видит, что на FRONT версия старше выпуска на GitHub, и к ней же
+        # возвращает откат. Без записи команда сравнивала бы выпуск с версией,
+        # закреплённой в коде, и отвечала «обновлять нечего», а откат ставил бы
+        # версию, которой на FRONT не было.
+        if not args.update_xray:
+            drop_stale_xray_override(repo, production)
         settle_replacement(state_root, load_yaml(hosts_path), load_yaml(all_vars_path), inventory_at_start)
         # Запуск мог остановиться посреди замены сервера: при выходе запоминается,
         # каким он оставил inventory (refresh_replacement). Но только сама замена и
@@ -17796,6 +17802,7 @@ def run_installer() -> None:
             # До первой записи и до изменения серверов: что станет с клиентами.
             print(COMPONENT_UPDATE_WARNING)
         xray_release: dict[str, object] | None = None
+        xray_record_note = ""
         if args.update_xray:
             xray_release = newer_xray_release(repo, production)
             if xray_release is None:
@@ -17808,6 +17815,19 @@ def run_installer() -> None:
                 f"Будет установлен Xray-core {xray_release['front_xray_version']} "
                 f"вместо {xray_release['previous_version']}."
             )
+            # Запись версии старше закреплённой держится только до запуска без
+            # --update-xray: он её удаляет и ставит закреплённую версию без отката.
+            # Если обновление не пройдёт и запись вернётся в inventory, обычный
+            # kalimera-deploy --resume прежнюю версию уже не вернёт: об этом
+            # владельцу говорится вместе с итогом отката.
+            pinned_xray = default_xray_version(repo)
+            if _version_key(pinned_xray) > _version_key(str(xray_release["previous_version"])):
+                xray_record_note = (
+                    f"Xray-core {xray_release['previous_version']} старше версии {pinned_xray}, "
+                    "закреплённой в этом выпуске KalimeraWG: запуск без --update-xray удалит его "
+                    f"запись из inventory и поставит {pinned_xray} без отката. Повторить обновление "
+                    "с откатом: kalimera-deploy --resume --update-xray"
+                )
         sing_box_release: dict[str, object] | None = None
         if args.update_sing_box:
             sing_box_release = pending_sing_box_update(repo, production)
@@ -18216,8 +18236,11 @@ def run_installer() -> None:
                 with contextlib.suppress(OSError, ValueError):
                     print(
                         "\nОбновление прервано. Прежние версии возвращены в inventory; "
-                        "серверы могли остаться обновлёнными частично. Чтобы привести "
-                        "их к прежнему состоянию, выполните: kalimera-deploy --resume"
+                        "серверы могли остаться обновлёнными частично. "
+                        + (
+                            xray_record_note
+                            or "Чтобы привести их к прежнему состоянию, выполните: kalimera-deploy --resume"
+                        )
                     )
             raise
         except SystemExit as update_error:
@@ -18269,8 +18292,8 @@ def run_installer() -> None:
                 if not package_update:
                     fail(
                         "Обновление Xray-core и автоматический откат завершились "
-                        "ошибкой. Прежняя версия возвращена в inventory; повторите "
-                        "'kalimera-deploy --resume'"
+                        "ошибкой. Прежняя версия возвращена в inventory"
+                        + (f". {xray_record_note}" if xray_record_note else "; повторите 'kalimera-deploy --resume'")
                     )
                 fail(
                     "Обновление и автоматический откат завершились ошибкой. "
@@ -18282,7 +18305,10 @@ def run_installer() -> None:
                 restore_file(path, content)
             cleanup_deployment(repo, hosts_path, vault_password)
             atexit.unregister(cleanup_callback)
-            fail(f"{update_error}\nПредыдущая рабочая версия компонентов восстановлена.")
+            fail(
+                f"{update_error}\nПредыдущая рабочая версия компонентов восстановлена."
+                + (f" {xray_record_note}" if xray_record_note else "")
+            )
         update_saved_client_configs_mtu(state_root / "clients", mtu_result)
         mtu_notice = mtu_raise_notice(mtu_result)
         # С пропущенным резервным EXIT ключ --raise-mtu не поможет: путь до него

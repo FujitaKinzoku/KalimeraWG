@@ -17,6 +17,7 @@ import contextlib
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -52,6 +53,19 @@ def manager() -> dict:
 def xray_binaries() -> list[str]:
     value = os.environ.get("KALIMERA_TEST_XRAY", "")
     return [path for path in value.split(":") if path and os.access(path, os.X_OK)]
+
+
+def freedom_rules_name(binary: str) -> str:
+    """Имя списка правил выхода freedom, которое знает эта программа Xray.
+
+    С Xray-core 26.12.22 список называется firewall. Прежнее имя finalRules эта
+    версия читает с предупреждением об устаревшей настройке, а версии до неё
+    новое имя молча пропускают: стенд, где сервер пускает трафик к сайту на
+    127.0.0.1, называет список по версии сервера, который запускает.
+    """
+    shown = subprocess.run([binary, "version"], capture_output=True, text=True, timeout=60, check=True).stdout
+    version = tuple(int(part) for part in re.match(r"Xray (\d+(?:\.\d+)+)", shown).group(1).split("."))
+    return "firewall" if version >= (26, 12, 22) else "finalRules"
 
 
 def entries(*names: str, match: str = "suffix") -> list[dict]:

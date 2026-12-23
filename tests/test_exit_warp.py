@@ -4798,20 +4798,20 @@ class MasqueRoleTests(unittest.TestCase):
 
     def test_usque_is_pinned_by_version_and_checksum(self) -> None:
         defaults = role_defaults()
-        self.assertEqual(defaults["exit_warp_masque_version"], "5.0.0")
+        self.assertEqual(defaults["exit_warp_masque_version"], "4.3.0")
         packages = defaults["exit_warp_masque_packages"]
         self.assertEqual(
             {arch: item["checksum"] for arch, item in packages.items()},
             {
-                "x86_64": "sha256:5a59df1db181e4bb3b8f362534c033d5a547477656c231b6bea906b01ce7be72",
-                "aarch64": "sha256:8139041c0eaf372c2dd5408c3be0bfee56b736d50aba4d03ef1856b135783531",
+                "x86_64": "sha256:e6e106a5dbf65d21c6eb0d041567b51da697ab0f80b53bad1da282692e633a01",
+                "aarch64": "sha256:9ab843a33c8ba35b298121a7aa0677a4b46fd03c6b3c442c890719a407743a8c",
             },
         )
         env = environment()
         urls = {arch: env.from_string(item["url"]).render(**defaults) for arch, item in packages.items()}
         self.assertEqual(urls, {
-            "x86_64": "https://github.com/Diniboy1123/usque/releases/download/v5.0.0/usque_5.0.0_linux_amd64.zip",
-            "aarch64": "https://github.com/Diniboy1123/usque/releases/download/v5.0.0/usque_5.0.0_linux_arm64.zip",
+            "x86_64": "https://github.com/Diniboy1123/usque/releases/download/v4.3.0/usque_4.3.0_linux_amd64.zip",
+            "aarch64": "https://github.com/Diniboy1123/usque/releases/download/v4.3.0/usque_4.3.0_linux_arm64.zip",
         })
         self.assertEqual(defaults["exit_warp_masque_path"], "/usr/local/libexec/kalimera/usque")
         self.assertIn("exit_warp_masque_packages[ansible_architecture].checksum is match('^sha256:[0-9a-f]{64}$')", self.TASKS)

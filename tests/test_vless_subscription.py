@@ -1242,8 +1242,11 @@ class ServerTemplateTests(unittest.TestCase):
         self.assertEqual(inner["protocol"], "freedom")
         self.assertEqual(inner["settings"]["redirect"], "127.0.0.1:8444")
         # Xray-core 26 не пускает freedom на местные адреса: разрешён ровно один.
-        self.assertEqual(inner["settings"]["finalRules"],
+        # Список правил назван так, как его называет закреплённый Xray-core
+        # (с 26.12.22 - firewall; выбор имени по версии - в tests/test_xray_pair.py).
+        self.assertEqual(inner["settings"]["firewall"],
                          [{"action": "allow", "network": "tcp", "ip": ["127.0.0.1/32"], "port": "8444"}])
+        self.assertNotIn("finalRules", inner["settings"])
         self.assertEqual(config["routing"]["rules"], [
             {"type": "field", "network": "tcp", "domain": [f"full:{ORIGIN}"], "port": "443",
              "outboundTag": "subscription"},

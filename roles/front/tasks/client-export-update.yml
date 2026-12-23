@@ -116,6 +116,36 @@
     front_tunnel_subscription_active: >-
       {{ (front_tunnel_subscription_active | bool) and front_client_export_subscription_server.rc == 0 }}
 
+# Точечное обновление программу Xray-core не ставит, а шаблон конфигурации
+# выбирает имя списка правил выхода freedom по front_xray_version. На FRONT, где
+# полный deploy этого выпуска ещё не проходил, стоит прежняя версия: правило,
+# записанное именем из нового выпуска, она молча пропустила бы, и подписка
+# внутри туннеля перестала бы отвечать. Поэтому версия берётся у установленной
+# программы.
+- name: Чтение версии установленного Xray-core
+  ansible.builtin.command:
+    argv: ["{{ front_xray_binary_path }}", version]
+  register: front_client_export_xray
+  changed_when: false
+
+# Ответ программы без версии останавливает обновление здесь, с названной
+# причиной: иначе следующая задача падала бы на разборе пустого значения.
+- name: "Проверка: установленный Xray-core назвал свою версию"
+  ansible.builtin.assert:
+    quiet: true
+    that:
+      - front_client_export_xray.stdout is match('Xray [0-9]+[.][0-9]+[.][0-9]+')
+    fail_msg: >-
+      Программа {{ front_xray_binary_path }} не назвала свою версию: команда
+      version не ответила строкой вида «Xray N.N.N». Без версии шаблон не
+      выберет имя списка правил в конфигурации. Проверьте программу на FRONT
+      либо выполните kalimera-deploy --resume: он ставит её заново.
+
+- name: Версия установленного Xray-core для серверной конфигурации
+  ansible.builtin.set_fact:
+    front_xray_version: >-
+      v{{ front_client_export_xray.stdout | regex_search('^Xray ([0-9]+[.][0-9]+[.][0-9]+)', '\1') | first }}
+
 - name: Установка серверной конфигурации VLESS Encryption
   ansible.builtin.template:
     src: xray-config.json.j2
