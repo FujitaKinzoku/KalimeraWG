@@ -52,9 +52,28 @@ WAKE_MODES = ("manual", "knock")
 KNOCK_SECONDS_MAX = 240
 # Сессия XDRIVE, которую телефон объявил и бросил, остаётся в Xray до его
 # перезапуска и всё это время опрашивает хранилище (Xray 26.10-26.11). Поэтому
-# служба канала, включённого командой, перезапускается сама - но только в
-# тишине: не чаще раза в REFRESH_HOURS и когда через канал давно ничего не идёт.
+# служба канала, включённого командой, перезапускается сама: не чаще раза в
+# REFRESH_HOURS и в тишине - когда счётчик трафика не менялся
+# REFRESH_QUIET_SECONDS. Раньше тишиной считались idle_minutes (полчаса) без
+# трафика. В аварии, когда телефоны подключены постоянно, такой тишины не
+# бывает: служба не перезапускалась, а брошенные сессии копились без предела.
+# Три минуты дольше срока, за который телефон без открытых соединений сам
+# закрывает свою сессию (на стенде - до двух минут): такому телефону
+# перезапуск стоит одной неудачной попытки. Открытое соединение, по которому
+# ничего не идёт, счётчик не показывает: у такого телефона связь оборвётся.
 REFRESH_HOURS = 6
+REFRESH_QUIET_SECONDS = 180
+# Если тишины нет и столько часов подряд, служба перезапускается в любом случае.
+# Телефон, который в эту минуту работает через канал, сам связь может не
+# вернуть. Раз в сутки это дешевле брошенных сессий: каждая читает список
+# бакета дважды в секунду, пока служба работает.
+REFRESH_LIMIT_HOURS = 24
+# Шаг наблюдения ничего не печатает, и перезапуск службы не был виден нигде:
+# владелец видел только телефон, потерявший связь. Поэтому о перезапусках
+# говорит состояние канала.
+REFRESH_REASON = "чтобы брошенные подключения не опрашивали хранилище"
+REFRESH_ADVICE = ("Устройство, которое в эту минуту работает через канал, само связь может не вернуть: выключите "
+                  "и включите на нём подключение.")
 LIST_PAGE = 1000
 RESPONSE_LIMIT = 8 * 1024 * 1024
 UNRESERVED = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")
@@ -491,6 +510,15 @@ class Channel:
             if started:
                 self.say("OK", "Канал через бакет уже включён"
                          + (f"; выключится сам {clock_text(until)}." if until else "; работает, пока его не выключат."))
+                begun = float(state.get("started") or state.get("since") or now)
+                if now - begun >= REFRESH_LIMIT_HOURS * 3600:
+                    # Канал разбудил «стук»: такая служба не перезапускается и могла работать
+                    # дольше предела. Теперь он включён командой, и ближайший шаг наблюдения
+                    # службу перезапустит - сразу после ответа «уже включён».
+                    self.say("WARN", f"Служба канала запущена {clock_text(begun)}, больше {REFRESH_LIMIT_HOURS} ч "
+                                     "назад: на ближайшем шаге наблюдения (раз в "
+                                     f"{self.settings['knock_seconds']} с) она перезапустится, {REFRESH_REASON}. "
+                                     + REFRESH_ADVICE)
             else:
                 self.say("FAIL", "Канал через бакет включён, но служба Xray не запущена: journalctl -u "
                                  + self.settings["service"])
@@ -563,11 +591,29 @@ class Channel:
                 running = self.running()
             # Счётчики трафика Xray отдаёт сам на 127.0.0.1: хранилище не опрашивается.
             total = self.read_traffic() if running else None
-            if total is not None and total != state.get("traffic"):
+            moved = total is not None and total != state.get("traffic")
+            if moved:
+                if isinstance(state.get("traffic"), int) and total < state["traffic"]:
+                    # Счётчик стал меньше: службу перезапустили без этой программы (смена
+                    # окна, изменение пользователей, deploy, предел памяти). Брошенных
+                    # сессий в ней нет, и ещё один перезапуск только оборвал бы связь.
+                    state["started"] = now
                 state.update({"traffic": total, "activity": now})
+            idle = now - float(state.get("activity") or state.get("since") or now)
+            if running and state.get("by") != "knock":
+                # Включён командой: сам не выключается, но служба перезапускается, чтобы
+                # брошенные сессии не опрашивали хранилище без конца. Тишину показывает
+                # только счётчик; предел действует и тогда, когда служба его не отдаёт.
+                age = now - float(state.get("started") or state.get("since") or now)
+                quiet = total is not None and idle >= REFRESH_QUIET_SECONDS
+                if (quiet and age >= REFRESH_HOURS * 3600) or age >= REFRESH_LIMIT_HOURS * 3600:
+                    self.unit("restart", self.settings["service"])
+                    state.update({"started": now, "traffic": None, "activity": now})
+                    self.save(state)
+                    return running
+            if moved:
                 self.save(state)
                 return True
-            idle = now - float(state.get("activity") or state.get("since") or now)
             if idle < self.settings["idle_minutes"] * 60:
                 return running
             if state.get("by") == "knock":
@@ -575,13 +621,6 @@ class Channel:
                 # когда служба не держится или не отдаёт счётчики: у «стука» нет срока,
                 # и иначе она перезапускалась бы без конца.
                 return self.off(f"нет трафика {self.settings['idle_minutes']} мин")
-            # Включён командой: сам не выключается, но в тишине служба перезапускается,
-            # чтобы брошенные сессии не опрашивали хранилище без конца.
-            if running and total is not None \
-                    and now - float(state.get("started") or state.get("since") or now) >= REFRESH_HOURS * 3600:
-                self.unit("restart", self.settings["service"])
-                state.update({"started": now, "traffic": None, "activity": now})
-                self.save(state)
             return running
         if self.settings["wake"] != "knock":
             # Таймер в холодном резерве без «стука» не нужен: убрать, если остался.
@@ -632,6 +671,8 @@ class Channel:
             "by": state.get("by"),
             "since": state.get("since"),
             "until": state.get("until"),
+            # Запуск службы, от которого считается срок до её перезапуска.
+            "started": state.get("started"),
             "activity": state.get("activity"),
             "slept": state.get("slept"),
             "reason": state.get("reason"),
@@ -672,6 +713,16 @@ def status_lines(document: dict) -> list:
         lines.append(["OK" if document["running"] else "FAIL", text + "."])
         if not document["running"]:
             lines.append(["FAIL", "Служба Xray канала не запущена: vless-user bucket on."])
+        elif document.get("by") != "knock" and (document.get("started") or document.get("since")):
+            begun = float(document.get("started") or document["since"])
+            first, limit = begun + REFRESH_HOURS * 3600, begun + REFRESH_LIMIT_HOURS * 3600
+            until = document.get("until")
+            # Канал, который выключится сам раньше, до перезапуска не доживёт.
+            if not until or until > first:
+                forced = f", без паузы - {clock_text(limit)}" if not until or until > limit else ""
+                lines.append(["INFO", f"Служба канала перезапускается сама, {REFRESH_REASON}: прошлый запуск - "
+                                      f"{clock_text(begun)}, следующий - после {clock_text(first)} в первую паузу в "
+                                      f"{REFRESH_QUIET_SECONDS // 60} мин без трафика{forced}. {REFRESH_ADVICE}"])
     else:
         text = f"Канал через бакет в холодном резерве ({place}): служба остановлена"
         if document["wake"] == "knock":

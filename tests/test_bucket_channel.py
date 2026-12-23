@@ -347,9 +347,10 @@ class ColdReserveTests(ChannelCase):
         # перестают опрашивать хранилище. Шаги наблюдения к хранилищу не обращаются.
         self.assertEqual(self.systemd.restarts, 5 * 24 // 6)
         self.assertEqual(self.stand.count(), 0)
-        # Пока через канал идёт трафик, перезапусков нет.
+        # Пока через канал идёт трафик, перезапусков нет - до суточного предела:
+        # он проверен в tests/test_audit_owner_bucketdeps.py.
         before = self.systemd.restarts
-        for hour in range(24):
+        for hour in range(23):
             self.now += 3600
             self.traffic = (hour + 1) * 5000
             self.assertTrue(self.channel.watch())
