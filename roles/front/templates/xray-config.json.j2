@@ -89,12 +89,20 @@
    файлы подписки. Xray-core 26 сам не пускает freedom на местные адреса,
    поэтому разрешён ровно этот адрес и порт. Правило по адресу - для клиента,
    который не определил имя по TLS и прислал адрес. #}
+{# Список правил выхода freedom с Xray-core 26.12.22 называется firewall. Прежнее
+   имя finalRules эта версия ещё читает, но предупреждает, что скоро его уберут
+   (другую устаревшую запись, вложенный выход, она уже отклоняет). Версии до
+   26.12.22 знают только finalRules: незнакомое им firewall они молча
+   пропускают, местный адрес остаётся закрыт, и подписка перестаёт отвечать при
+   исправной на вид конфигурации. Поэтому имя выбирается по версии Xray-core,
+   которую ставит роль (front_xray_version). #}
+{% set front_xray_release = (front_xray_version | string).lstrip('v').split('.') | map('int') | list %}
     ,{
       "tag": "subscription",
       "protocol": "freedom",
       "settings": {
         "redirect": "127.0.0.1:{{ front_tunnel_subscription_listen_port | int }}",
-        "finalRules": [
+        "{{ 'firewall' if front_xray_release >= [26, 12, 22] else 'finalRules' }}": [
           {
             "action": "allow",
             "network": "tcp",

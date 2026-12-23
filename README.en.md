@@ -187,7 +187,8 @@ the installer's questions.
 
 What KalimeraWG does not do: it promises neither anonymity nor a way around
 every block, installs no web panel and does not update AmneziaWG, Xray or
-sing-box without your command.
+sing-box without your command. Xray is also installed by a plain
+`kalimera-deploy --resume` of a release that pins a newer version.
 
 ## Modules for your conditions
 
@@ -565,9 +566,12 @@ kalimera-deploy --resume
 
 Read the [release notes](https://github.com/FujitaKinzoku/KalimeraWG/releases)
 before updating: some releases require device profiles to be issued again.
-AmneziaWG, Xray and sing-box are updated by separate commands with verification
-and rollback: `--update-amneziawg`, `--update-xray`, `--update-sing-box`.
-Earlier releases stay available under their tags.
+AmneziaWG and sing-box are updated by separate commands with verification and
+rollback: `--update-amneziawg`, `--update-sing-box`. Xray is installed with
+verification and rollback by `--update-xray`. When a release pins a newer Xray,
+a plain `kalimera-deploy --resume` installs it too: with the CDN check at the
+end, but without an automatic return. Earlier releases stay available under
+their tags.
 
 <p align="center">
   <picture>

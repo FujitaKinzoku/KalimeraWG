@@ -155,9 +155,12 @@ kalimera-deploy --resume
 ```
 
 Read the [release notes](https://github.com/FujitaKinzoku/KalimeraWG/releases)
-before updating: some releases require reissuing client profiles. AmneziaWG,
-Xray and sing-box are updated by their own commands, verified and rolled back on
-failure; usque (the exit through WARP) comes with the release itself, with a
-plain `kalimera-deploy --resume`.
+before updating: some releases require reissuing client profiles. AmneziaWG
+and sing-box are updated by their own commands, verified and rolled back on
+failure. Xray is installed with verification and rollback by
+`kalimera-deploy --resume --update-xray`; when a release pins a newer Xray, a
+plain `kalimera-deploy --resume` installs it too - with the CDN check at the
+end, but without an automatic return. usque (the exit through WARP) comes with
+the release itself, with a plain `kalimera-deploy --resume`.
 `sudo` asks for the `kalimera` password shown at the end of installation;
 `kalimera-deploy --resume` asks for the same password.
