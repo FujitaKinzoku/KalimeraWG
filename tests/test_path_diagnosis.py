@@ -288,6 +288,17 @@ class FailureFlowTests(DiagnosisCase):
     # через 120 с (13-й шаг) и подтверждается ещё через 180 с (31-й шаг).
     FIRST_CHECK = 13
     CONFIRMED = 31
+    # Первую минуту отказа адрес сервера напрямую спрашивает и правило смены
+    # транспорта: уходить ли с прямого. Проверки причины считаются после неё.
+    TRANSPORT_DECIDED = 7
+
+    def cause_probes(self) -> list[tuple[str | None, str, int]]:
+        """Проверки адреса через туннель другого пути: их делает только проверка причины.
+
+        Напрямую адрес спрашивает и правило смены транспорта, пока путь с
+        молчащим адресом сервера остаётся на прямом.
+        """
+        return [probe for probe in self.probes if probe[0] is not None]
 
     def test_blocked_address_is_reported_once_with_what_to_do(self) -> None:
         self.step()
@@ -298,9 +309,10 @@ class FailureFlowTests(DiagnosisCase):
         self.probes.clear()
         state = self.step()
         self.assertEqual((self.entry()["diagnosis"]["code"], self.entry()["diagnosis"]["seen"]), ("address", 1))
-        self.assertCountEqual(
-            self.probes, [(None, PRIMARY_ADDRESS, PORT), ("awg4", PRIMARY_ADDRESS, PORT)]
+        self.assertEqual(
+            set(self.probes), {(None, PRIMARY_ADDRESS, PORT), ("awg4", PRIMARY_ADDRESS, PORT)}
         )
+        self.assertEqual(self.cause_probes(), [("awg4", PRIMARY_ADDRESS, PORT)])
         # Первая проверка - ещё не причина: так же выглядит перезагрузка сервера.
         self.assertIsNone(self.entry()["confirmed"])
         self.assertNotIn("блокировку по адресу", " ".join(self.notices))
@@ -308,7 +320,7 @@ class FailureFlowTests(DiagnosisCase):
         self.assertIn("  причина (предварительно): " + selector.DIAGNOSIS_TEXT["address"], self.status(state))
         self.probes.clear()
         self.steps(self.CONFIRMED - self.FIRST_CHECK - 1)
-        self.assertEqual(self.probes, [])
+        self.assertEqual(self.cause_probes(), [])
         state = self.step()
         self.assertEqual(self.entry()["confirmed"]["code"], "address")
         told = [notice for notice in self.notices if "блокировку по адресу" in notice]
@@ -407,8 +419,9 @@ class FailureFlowTests(DiagnosisCase):
         self.step()
         self.break_primary()
         self.handshake[PRIMARY] = 40
+        self.steps(self.TRANSPORT_DECIDED)
         self.probes.clear()
-        self.steps(self.CONFIRMED)
+        self.steps(self.CONFIRMED - self.TRANSPORT_DECIDED)
         self.assertEqual(self.entry()["confirmed"]["code"], "uplink")
         self.assertEqual(self.probes, [], "адрес сервера при этом не проверяется")
         self.assertEqual(len([n for n in self.notices if "потерял выход в интернет" in n]), 1)
@@ -418,8 +431,9 @@ class FailureFlowTests(DiagnosisCase):
         self.step()
         self.break_primary()
         self.handshake[PRIMARY] = 170
+        self.steps(self.TRANSPORT_DECIDED)
         self.probes.clear()
-        self.steps(self.FIRST_CHECK)
+        self.steps(self.FIRST_CHECK - self.TRANSPORT_DECIDED)
         self.assertEqual(self.entry()["diagnosis"]["code"], "protocol")
         self.assertEqual(len(self.probes), 2)
 
