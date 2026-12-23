@@ -62,6 +62,26 @@ ENV_EVENTS = "KALIMERA_PROGRESS_EVENTS"
 # Каталог журналов deploy вместо /run/kalimera-deploy: нужен тестам.
 ENV_LOG_DIR = "KALIMERA_DEPLOY_LOG_DIR"
 
+# ansible-core 2.19-2.21 при каждом запуске подключает из cryptography ключи DSA,
+# а cryptography 51 печатает на это предупреждение в stderr. Две его строки шли в
+# журнал deploy, а когда шаг не мог начаться, занимали на экране место причины
+# ошибки. Фильтр снимает одно это сообщение одного модуля Ansible: остальные
+# предупреждения Python видны как раньше. Класс назван UserWarning: класс из
+# cryptography интерпретатор по имени из PYTHONWARNINGS загрузить не может и
+# такой фильтр отбрасывает. Та же строка стоит в ./deploy.
+ANSIBLE_DSA_WARNING_FILTER = (
+    "ignore:DSA is deprecated and support will be removed:UserWarning:ansible._internal._ssh._ssh_agent"
+)
+
+
+def quiet_ansible_dsa_warning(env) -> None:
+    """Добавить фильтр в PYTHONWARNINGS окружения env; заданное владельцем остаётся."""
+    filters = [item for item in str(env.get("PYTHONWARNINGS", "")).split(",") if item.strip()]
+    if ANSIBLE_DSA_WARNING_FILTER not in filters:
+        filters.append(ANSIBLE_DSA_WARNING_FILTER)
+    env["PYTHONWARNINGS"] = ",".join(filters)
+
+
 # Как часто строка о ходе печатается в поток вывода, когда экрана нет (вывод идёт
 # в файл или через tee) и в журнал deploy, секунды.
 LINE_INTERVAL_SECONDS = 15.0
@@ -1289,6 +1309,7 @@ class DeployProgress:
     def environment(self, base: dict[str, str], kind: str) -> dict[str, str]:
         """Полное окружение запуска ansible-playbook с включённым плагином."""
         env = dict(base)
+        quiet_ansible_dsa_warning(env)
         env.update(self.begin(kind))
         for name, value in (("ANSIBLE_CALLBACK_PLUGINS", str(PLUGIN_DIR)), ("ANSIBLE_CALLBACKS_ENABLED", PLUGIN_NAME)):
             separator = ":" if name == "ANSIBLE_CALLBACK_PLUGINS" else ","

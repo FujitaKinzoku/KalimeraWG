@@ -13280,6 +13280,12 @@ TELEGRAM_NOTIFIER_PATH = Path("/usr/local/sbin/awg-telegram-monitor")
 # Подготовка к перезагрузке может собирать модуль AmneziaWG под новое ядро.
 GUARD_TIMEOUT_SECONDS = 900
 GUARD_ROW_RE = re.compile(r"^(NEED|OK|FAIL|WAIT|HOLD)\t([^\t]*)(?:\t(.*))?$")
+# Короткая команда Ansible дописывает своё сообщение об отказе к выводу программы
+# без перевода строки, и оно приклеивается к последней строке ответа. Предохранители
+# завершаются с кодом 1 или 3 при каждом FAIL, WAIT и HOLD: текст Ansible попадал в
+# причину отказа перезагрузки и в Telegram, сразу за подсказкой с командой. Первый
+# текст печатает ansible-core с 2.19, второй - до неё.
+ADHOC_FAILURE_TEXTS = ("The command exited with a non-zero return code.", "non-zero return code")
 # Состояние автоматической перезагрузки. Каталог постоянный: отметки должны
 # пережить перезагрузку ENTRY, которой автоматика и управляет.
 AUTO_BLOCK_FILE = CASCADE_VERIFY_DIR / "auto-blocked"
@@ -13333,7 +13339,12 @@ def parse_guard_output(group: str, output: str) -> GuardReport:
     rows: list[tuple[str, str, str]] = []
     need: bool | None = None
     need_reason = ""
-    for line in output.splitlines():
+    text = output.rstrip("\r\n")
+    for suffix in ADHOC_FAILURE_TEXTS:
+        if text.endswith(suffix):
+            text = text[: -len(suffix)]
+            break
+    for line in text.splitlines():
         match = GUARD_ROW_RE.match(line)
         if not match:
             continue
@@ -16792,6 +16803,9 @@ def report_feature_completion(runs: list[argparse.Namespace]) -> bool:
 def main() -> None:
     """Точка входа. Итог запуска записывается в файл состояния deploy (--attach)."""
     global ADDRESS_CHECK_ENABLED, REPLACED_EXIT_SLOT
+    # Еженедельное окно запускает установщик без ./deploy: фильтр предупреждения
+    # о ключах DSA получают все программы Ansible, которые он запустит.
+    deploy_progress.quiet_ansible_dsa_warning(os.environ)
     SESSION.reset()
     # Место заменённого EXIT относится только к запуску, который его заменил: итог
     # следующего запуска в том же процессе назвал бы место прежней замены.
