@@ -1070,6 +1070,12 @@
 ### Что осталось после третьего прохода
 
 - **Открытый вопрос по usque 5.0.0 (SECDEPS-03).** Владелец поручил выяснить, почему MASQUE на 5.0.0 задерживает пакеты, и держать это в виду при следующем обновлении usque. Известное на 2026-12-23 записано в `docs/upstream.md`, раздел «Почему не 5.0.0».
+- **Xray-core 26.12.22 на FRONT (после третьего прохода, по просьбе владельца).** Закреплена v26.12.22 вместо v26.10.31. Впервые основной путь (профиль устройства, nginx с конфигурацией роли, Xray FRONT), участок FRONT - ENTRY и канал через бакет в обе стороны проверены на настоящих программах во всех сочетаниях версий 26.10.31, 26.11.9 и 26.12.22 (`tests/test_xray_pair.py`). Имя списка правил выхода freedom шаблон выбирает по версии Xray: 26.12.22 переименовал `finalRules` в `firewall`, а прежние версии новое имя молча пропускают, и подписка внутри туннеля перестаёт отвечать. Изменения читал независимый рецензент: восемь замечаний, ни одного уровня HIGH, все исправлены. Наблюдения по установщику, которые остаются:
+  - Xray, закреплённый выпуском, ставит обычный `kalimera-deploy --resume`: с проверкой через CDN в конце, но без автоматического отката. С откатом работает `kalimera-deploy --resume --update-xray`; теперь он остаётся переходом с откатом и после обновления кода, пока в inventory записана прежняя версия. У каскада без такой записи пути с откатом после обновления кода нет.
+  - Команда с откатом (`--update-sing-box`, `--rotate-front-disguise`, `--update-amneziawg`), выполненная первой после обновления кода, несёт обновление Xray внутри своего deploy и Xray не откатывает.
+  - Удержать на FRONT версию Xray старше закреплённой нельзя: её запись удаляет любой запуск без `--update-xray`.
+  - Ядро Xray 26.12.22 на телефоне по HTTP/2 ведёт себя как Chromium, а отпечаток TLS и заголовки в профилях каскада - Firefox. Расхождение видит CDN; профили не менялись, решение за владельцем.
+  - На рабочем каскаде, через настоящий CDN, с приложением Happ и на настоящем хранилище S3 ничего из этого не проверялось.
 - **F13** и **FRONT-07** владелец решил не исправлять. Карточки остаются в разделе «Открытые находки» с этой пометкой.
 - **SECDEPS-01** (ansible-core 2.18 без поддержки) исправляется отдельным изменением: переход на 2.21 меняет поведение шаблонов и вывод Ansible, ему нужен свой прогон и своя проверка.
 - Решения владельца ждут два места: предел в 24 часа у перезапуска службы канала через бакет (FRONT-09) и запасной путь для замены FRONT, когда пароль sudo в Vault неверен (HEALTH-05).
@@ -2045,7 +2051,7 @@ Install is 'curl .../v4.0.0/install.sh \| bash' plus 'git clone --branch TAG', a
 Go 1.25.12 is from an unsupported line; several other pins lag without known advisories - `roles/awg3_transit/defaults/main.yml:15`  
 Go supports 1.26 and 1.27; 1.25 is unsupported and 1.25.13/1.25.14 with security fixes exist (go.dev/doc/devel/release); the compiler is used only for the opt-in userspace engine. Also behind: sing-box 1.14.9 vs 1.14.10, Xray v26.10.31 vs v26.11.9, amneziawg-go three tags behind (contents not confirmed), ansible.posix and ansible.utils one minor behind; wgcf 2.3.1 and amneziawg-tools are current.  
 Предлагаемое исправление: Move the Go pin to a supported line (1.26.x) with new checksums and rebuild the engine on the stand; track the other pins with the scheduled check from SECDEPS-11.  
-Сделано третьим проходом: sing-box закреплён на 1.14.11 (коммит 3049418). Остальное открыто.
+Сделано третьим проходом: sing-box закреплён на 1.14.11 (коммит 3049418), Xray-core - на v26.12.22 (вместо v26.10.31). Остальное открыто.
 
 **SECDEPS-11** · LOW · риск · ОТКРЫТО  
 Update monitoring and CI do not cover all pins - `.github/dependabot.yml:4`  
