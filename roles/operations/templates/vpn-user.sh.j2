@@ -5,6 +5,11 @@ shopt -s nullglob
 
 readonly output_dir={{ awg_client_output_dir | quote }}
 readonly secretctl={{ runtime_secrets_ctl_path | default('/usr/local/sbin/kalimera-secretctl') | quote }}
+# Параметры маскировки профилей: по файлу на профиль в каталоге хранилища
+# секретов, рядом с peer-файлами. Раньше они были вписаны в эту программу, и
+# ключ HeaderProtectionKey профиля mobile/AWG3+ лежал на обычном диске вне
+# зашифрованного пакета.
+readonly profile_params_dir={{ awg_client_profile_dir | default('/etc/awg/client-profiles') | quote }}
 readonly main_peer_dir={{ awg_local_peer_dir | quote }}
 readonly main_iface={{ entry_client_interface | quote }}
 readonly main_config="/etc/amnezia/amneziawg/${main_iface}.conf"
@@ -182,15 +187,22 @@ inventory_has_user() {
 # заново, ключи и адрес клиента остаются прежними.
 # У mobile/AWG3+ так же выдаются текущие таймеры: каждая сторона применяет их
 # сама, поэтому прежний конфиг работает, а новый получает исправленные значения.
+# Пакеты и таймеры берутся из файла параметров профиля; MTU и PersistentKeepalive
+# секретом не являются и остаются здесь.
+
+# Строки файла параметров профиля $1, которые подходят под выражение $2. Без
+# файла строк нет: сохранённый конфиг выдаётся с теми значениями, что в нём есть.
+profile_rows() {
+    local file="$profile_params_dir/$1.params"
+    [[ -r "$file" ]] || return 0
+    grep -E "$2" "$file" || true
+}
+
 current_signature() {
     case "$1" in
         standard)
+            profile_rows standard '^I[1-5] ='
             cat <<'STANDARD_SIGNATURE'
-I1 = {{ entry_awg0_obfuscation.i1 }}
-I2 = {{ entry_awg0_obfuscation.i2 }}
-I3 = {{ entry_awg0_obfuscation.i3 }}
-I4 = {{ entry_awg0_obfuscation.i4 }}
-I5 = {{ entry_awg0_obfuscation.i5 }}
 MTU = {{ entry_awg_client_mtu }}
 STANDARD_SIGNATURE
             ;;
@@ -203,17 +215,8 @@ OLD_SIGNATURE
 {% endif %}
 {% if entry_mobile_client_available | default(false) | bool %}
         mobile)
+            profile_rows mobile '^(I[1-5]|RekeyAfterTime|RekeyTimeout|RejectAfterTime|KeepaliveTimeout|MaxHandshakeAttempts) ='
             cat <<'MOBILE_SIGNATURE'
-I1 = {{ entry_mobile_awg_obfuscation.i1 }}
-I2 = {{ entry_mobile_awg_obfuscation.i2 }}
-I3 = {{ entry_mobile_awg_obfuscation.i3 }}
-I4 = {{ entry_mobile_awg_obfuscation.i4 }}
-I5 = {{ entry_mobile_awg_obfuscation.i5 }}
-RekeyAfterTime = {{ awg3_mobile_rekey_after_time }}
-RekeyTimeout = {{ awg3_mobile_rekey_timeout }}
-RejectAfterTime = {{ awg3_mobile_reject_after_time }}
-KeepaliveTimeout = {{ awg3_mobile_keepalive_timeout }}
-MaxHandshakeAttempts = {{ awg3_mobile_max_handshake_attempts }}
 PersistentKeepalive = {{ awg3_mobile_persistent_keepalive }}
 MTU = {{ entry_mobile_client_mtu }}
 MOBILE_SIGNATURE
@@ -537,6 +540,28 @@ if [[ "$profile" == old ]]; then
     readonly profile_label=old
     readonly persistent_keepalive=25
 fi
+# Параметры маскировки профиля читаются до создания ключей. Файла нет, пока
+# хранилище секретов закрыто (сервер загрузился без связи со вторым сервером
+# каскада) или пока deploy не дошёл до конца. Без них клиент получил бы конфиг,
+# который не подключается, поэтому команда останавливается и называет причину.
+case "$profile" in
+    old|mobile) readonly params_file="$profile_params_dir/$profile.params" ;;
+    *) readonly params_file="$profile_params_dir/standard.params" ;;
+esac
+if [[ ! -r "$params_file" ]] || ! grep -q '^S1 = ' "$params_file" ||
+        { [[ "$profile" == mobile ]] && ! grep -q '^HeaderProtectionKey = ' "$params_file"; }; then
+{% if runtime_secrets_enabled | default(false) | bool %}
+    if [[ ! -e {{ ((runtime_secrets_runtime_root | default('/run/kalimera-secrets')) ~ '/.unlocked') | quote }} ]]; then
+        echo 'Хранилище секретов закрыто: параметры профилей и конфигурации клиентов недоступны. VPN-пользователь не создан.' >&2
+        echo 'Проверка: kalimera-secretctl status' >&2
+        exit 1
+    fi
+{% endif %}
+    echo "Параметры профиля $profile_label недоступны ($params_file). VPN-пользователь не создан." >&2
+    echo 'Восстановить: kalimera-deploy --resume' >&2
+    exit 1
+fi
+awg_parameters="$(<"$params_file")"
 readonly client_prefix="${subnet#*/}"
 stage='подготовка каталогов'
 install -d -m 0700 "$output_dir" "$peer_dir"
@@ -627,60 +652,6 @@ PY
 stage='сохранение peer'
 umask 077
 printf '%s\n%s\n%s/32\n%s\n' "$public_key" "$(<"$psk_file")" "$client_ip" "$profile_label" >"$peer_file"
-if [[ "$profile" == old ]]; then
-    awg_parameters=$(cat <<'LEGACY'
-S1 = {{ entry_legacy_awg_obfuscation.s1 }}
-S2 = {{ entry_legacy_awg_obfuscation.s2 }}
-H1 = {{ entry_legacy_awg_obfuscation.h1 }}
-H2 = {{ entry_legacy_awg_obfuscation.h2 }}
-H3 = {{ entry_legacy_awg_obfuscation.h3 }}
-H4 = {{ entry_legacy_awg_obfuscation.h4 }}
-LEGACY
-)
-elif [[ "$profile" == mobile ]]; then
-    awg_parameters=$(cat <<'MOBILE'
-S1 = {{ entry_mobile_awg_obfuscation.s1 }}
-S2 = {{ entry_mobile_awg_obfuscation.s2 }}
-S3 = {{ entry_mobile_awg_obfuscation.s3 }}
-S4 = {{ entry_mobile_awg_obfuscation.s4 }}
-H1 = {{ entry_mobile_awg_obfuscation.h1 }}
-H2 = {{ entry_mobile_awg_obfuscation.h2 }}
-H3 = {{ entry_mobile_awg_obfuscation.h3 }}
-H4 = {{ entry_mobile_awg_obfuscation.h4 }}
-I1 = {{ entry_mobile_awg_obfuscation.i1 }}
-I2 = {{ entry_mobile_awg_obfuscation.i2 }}
-I3 = {{ entry_mobile_awg_obfuscation.i3 }}
-I4 = {{ entry_mobile_awg_obfuscation.i4 }}
-I5 = {{ entry_mobile_awg_obfuscation.i5 }}
-HeaderProtectionKey = {{ vault_awg_entry_mobile_header_protection_key }}
-ContentPaddingAddition = {{ awg3_mobile_content_padding_addition }}
-RekeyAfterTime = {{ awg3_mobile_rekey_after_time }}
-RekeyTimeout = {{ awg3_mobile_rekey_timeout }}
-RejectAfterTime = {{ awg3_mobile_reject_after_time }}
-KeepaliveTimeout = {{ awg3_mobile_keepalive_timeout }}
-MaxHandshakeAttempts = {{ awg3_mobile_max_handshake_attempts }}
-RandomTrailers = {{ 'on' if awg3_mobile_random_trailers | bool else 'off' }}
-DisableCookies = {{ 'on' if awg3_mobile_disable_cookies | bool else 'off' }}
-MOBILE
-)
-else
-    awg_parameters=$(cat <<'MODERN'
-S1 = {{ entry_awg0_obfuscation.s1 }}
-S2 = {{ entry_awg0_obfuscation.s2 }}
-S3 = {{ entry_awg0_obfuscation.s3 }}
-S4 = {{ entry_awg0_obfuscation.s4 }}
-H1 = {{ entry_awg0_obfuscation.h1 }}
-H2 = {{ entry_awg0_obfuscation.h2 }}
-H3 = {{ entry_awg0_obfuscation.h3 }}
-H4 = {{ entry_awg0_obfuscation.h4 }}
-I1 = {{ entry_awg0_obfuscation.i1 }}
-I2 = {{ entry_awg0_obfuscation.i2 }}
-I3 = {{ entry_awg0_obfuscation.i3 }}
-I4 = {{ entry_awg0_obfuscation.i4 }}
-I5 = {{ entry_awg0_obfuscation.i5 }}
-MODERN
-)
-fi
 stage='формирование клиентской конфигурации'
 cat >"$output" <<EOF
 [Interface]

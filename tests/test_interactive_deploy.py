@@ -2602,18 +2602,17 @@ class InteractiveDeployTests(unittest.TestCase):
         self.assertLessEqual(profile["s4"], 32)
 
     def test_vpn_user_keeps_server_header_ranges(self) -> None:
-        template = (
-            MODULE_PATH.parents[2]
-            / "roles"
-            / "operations"
-            / "templates"
-            / "vpn-user.sh.j2"
-        ).read_text(encoding="utf-8")
+        templates = MODULE_PATH.parents[2] / "roles" / "operations" / "templates"
+        template = (templates / "vpn-user.sh.j2").read_text(encoding="utf-8")
         self.assertNotIn("client_header", template)
         self.assertNotIn("h_width", template)
+        # Параметры профиля vpn-user читает из файла в хранилище секретов: строки
+        # H1-H4 сервера теперь в шаблоне этого файла, а не в самой программе.
+        params = (templates / "client-profile.params.j2").read_text(encoding="utf-8")
+        self.assertIn('awg_parameters="$(<"$params_file")"', template)
         for key in ("h1", "h2", "h3", "h4"):
             self.assertIn(
-                f"{key.upper()} = {{{{ entry_awg0_obfuscation.{key} }}}}", template
+                f"{key.upper()} = {{{{ entry_awg0_obfuscation.{key} }}}}", params
             )
 
     def test_key_bootstrap_retries_password_and_names_server(self) -> None:

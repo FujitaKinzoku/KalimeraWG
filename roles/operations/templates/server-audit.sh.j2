@@ -351,6 +351,8 @@ audit_hint() {
             hint='sudo systemctl restart fail2ban.service; если не помогло - на ENTRY: kalimera-deploy --resume' ;;
         *'runtime-секретов'*)
             hint='kalimera-secretctl status; если хранилище закрыто - на ENTRY: kalimera-deploy --resume' ;;
+        *'параметры клиентских профилей'*)
+            hint='без них vpn-user не создаёт клиентов, выданные клиенты работают; на ENTRY: kalimera-deploy --resume' ;;
         *'целостность'*)
             hint='управляемые файлы изменены вне KalimeraWG; если это сделали не вы - проверьте сервер, иначе на ENTRY: kalimera-deploy --resume' ;;
         *'authorized_keys'*)
@@ -407,6 +409,9 @@ sensitive_modes_ok() {
 {% if awg_node_role == 'entry' %}
 {{ entry_soax_auto_key_path | default((entry_soax_auto_secret_dir | default('/etc/kalimera-soax')) ~ '/api-key') }}
 {{ entry_soax_auto_password_path | default((entry_soax_auto_secret_dir | default('/etc/kalimera-soax')) ~ '/session-password') }}
+{{ awg_client_profile_dir | default('/etc/awg/client-profiles') }}/standard.params
+{{ awg_client_profile_dir | default('/etc/awg/client-profiles') }}/old.params
+{{ awg_client_profile_dir | default('/etc/awg/client-profiles') }}/mobile.params
 {% endif %}
 {% if awg_node_role == 'exit' %}
 {{ exit_warp_account_path | default('/etc/kalimera-warp/account.toml') }}
@@ -437,6 +442,46 @@ EOF
         esac
     done
 }
+
+{% if awg_node_role == 'entry' and (entry_mobile_client_available | default(false) | bool) %}
+# Ключ HeaderProtectionKey профиля mobile/AWG3+ раньше был вписан в команду
+# /usr/local/sbin/vpn-user, то есть лежал на обычном диске вне зашифрованного
+# пакета. Теперь он есть только в хранилище секретов. Значение для сравнения
+# берётся из конфигурации интерфейса и в командную строку grep не попадает: её
+# видят все пользователи сервера. Пока хранилище закрыто, сравнивать не с чем;
+# о закрытом хранилище сообщают другие проверки.
+mobile_key_not_in_programs() {
+    local key=''
+    key="$(awk -F ' = ' '$1 == "HeaderProtectionKey" { print $2; exit }' \
+        {{ awg3_mobile_config_path | default('/etc/amnezia/amneziawg/' ~ (entry_mobile_client_interface | default('awg-mobile')) ~ '.conf') | quote }} 2>/dev/null || true)"
+    [[ -n "$key" ]] || return 0
+    ! grep -rFq -f <(printf '%s\n' "$key") /usr/local/sbin
+}
+{% endif %}
+
+{% if awg_node_role == 'entry' %}
+# vpn-user берёт параметры маскировки профилей из файлов в хранилище секретов. В
+# зашифрованный пакет они попадают при сохранении хранилища. Если deploy
+# остановился раньше, а ENTRY после этого перезагрузился, файлов нет: vpn-user
+# не создаёт клиентов, и до первой попытки создать клиента этого ничто не
+# показывало. Условие то же, что проверяет сама vpn-user. Пока хранилище
+# закрыто, файлов нет ни у одного профиля: о закрытом хранилище сообщает своя
+# проверка.
+client_profile_params_ok() {
+    local directory={{ awg_client_profile_dir | default('/etc/awg/client-profiles') | quote }}
+{% if runtime_secrets_enabled | default(false) | bool %}
+    [[ -e {{ ((runtime_secrets_runtime_root | default('/run/kalimera-secrets')) ~ '/.unlocked') | quote }} ]] || return 0
+{% endif %}
+    grep -q '^S1 = ' "$directory/standard.params" || return 1
+{% if entry_legacy_client_available | default(false) | bool %}
+    grep -q '^S1 = ' "$directory/old.params" || return 1
+{% endif %}
+{% if entry_mobile_client_available | default(false) | bool %}
+    grep -q '^S1 = ' "$directory/mobile.params" || return 1
+    grep -q '^HeaderProtectionKey = ' "$directory/mobile.params" || return 1
+{% endif %}
+}
+{% endif %}
 
 {% if awg_node_role == 'front' %}
 xray_read_only_config_ok() {
@@ -784,48 +829,159 @@ no_persistent_activity_logs() {
     done
 }
 
+# Монитор Telegram запускает аудит раз в минуту. Настройки безопасности (SSH,
+# UFW, Fail2Ban, журналы, права файлов, ключ PPA, целостность управляемых
+# файлов, слушатели) между минутами не меняются, а ради них каждую минуту
+# запускались ufw, fail2ban-client, sshd -T, gpg, systemd-analyze и пересчёт
+# хэшей сотни файлов. Монитор передаёт срок в секундах в переменной
+# SERVER_AUDIT_SECURITY_INTERVAL_SECONDS: проверка с пометкой rare, пройденная
+# при полном аудите, до конца срока не повторяется. Непройденная проверка
+# выполняется при каждом запуске, как раньше: иначе разовый сбой держался бы
+# весь срок и стал бы ложной тревогой, а устранённая неисправность числилась бы
+# дальше. Состояние каскада (awg-health), диск, модули systemd, служба Fail2Ban
+# и посторонний root-ключ проверяются при каждом запуске. Аудит полный и тогда,
+# когда не прошла строгая проверка awg-health, и пока идёт deploy (см. ниже).
+# Без переменной (ручной запуск, deploy, cascade-check, экран входа, ночной
+# аудит) выполняются все проверки, итог не читается и не запоминается.
+# Итог лежит в /run: первый запуск монитора после перезагрузки - полный аудит.
+security_interval="${SERVER_AUDIT_SECURITY_INTERVAL_SECONDS:-}"
+unset SERVER_AUDIT_SECURITY_INTERVAL_SECONDS
+readonly security_state={{ awg_server_audit_security_state_path | default('/run/awg-server-audit.security') | quote }}
+# Отметка идущего deploy: её ставят и снимают site.yml, entry.yml и exit.yml.
+readonly deploy_marker={{ kalimera_deploy_marker_path | default('/run/kalimera-deploy.active') | quote }}
+# true - срок действует: аудит запустил монитор, и deploy не идёт.
+security_limited=false
+# true - идёт полный аудит для монитора: пройденные проверки запоминаются.
+security_refresh=false
+security_passed=''
+security_fresh=()
+
+# Первая строка файла - время полного аудита, дальше по строке на пройденную
+# проверку. Файл старше срока, со временем из будущего или испорченный не
+# действует: аудит выполняется полностью.
+security_load() {
+    local stamp='' now
+    [[ -r "$security_state" ]] || return 1
+    IFS= read -r stamp <"$security_state" || return 1
+    [[ "$stamp" =~ ^[1-9][0-9]{0,11}$ ]] || return 1
+    now="$(date +%s)"
+    (( stamp <= now && now - stamp < security_interval )) || return 1
+    security_passed="$(tail -n +2 "$security_state")"
+}
+
+# Файл заменяется целиком и только в конце полного аудита: оборванный запуск
+# итога не оставляет. Если записать не удалось, следующий запуск снова полный.
+security_save() {
+    local temporary
+    [[ "$security_refresh" == true ]] || return 0
+    temporary="$(mktemp "$security_state.XXXXXX" 2>/dev/null)" || return 0
+    if { date +%s && printf '%s\n' "${security_fresh[@]}"; } >"$temporary" 2>/dev/null &&
+            mv -f "$temporary" "$security_state" 2>/dev/null; then
+        return 0
+    fi
+    rm -f "$temporary"
+}
+
+# Забытая отметка deploy (процесс установщика убит) перестаёт действовать через
+# три часа, как у самовосстановления.
+deploy_in_progress() {
+    local age
+    [[ -e "$deploy_marker" ]] || return 1
+    age=$(( $(date +%s) - $(stat -c %Y "$deploy_marker" 2>/dev/null || echo 0) ))
+    (( age >= 0 && age < 10800 ))
+}
+
+# Пока идёт deploy, срок не действует: аудит полный, итог не читается и не
+# запоминается, прежний итог удаляется. Deploy меняет и настройки, и сам аудит.
+# Роль сбрасывает итог после остановки таймера монитора, но запуск, начатый за
+# несколько секунд до этого, продолжался и записывал свой итог уже после сброса:
+# первый запуск монитора после deploy тогда пропускал проверки настроек.
+if [[ "$security_interval" =~ ^[1-9][0-9]{0,4}$ ]]; then
+    if deploy_in_progress; then
+        rm -f "$security_state" 2>/dev/null || true
+    else
+        security_limited=true
+        security_load || security_refresh=true
+    fi
+fi
+
+# rare КОМАНДА... - проверка настроек, которую минутный монитор повторяет редко.
+rare() {
+    local key="$*" rc=0
+    if [[ "$security_refresh" == false && -n "$security_passed" &&
+          $'\n'"$security_passed"$'\n' == *$'\n'"$key"$'\n'* ]]; then
+        return 0
+    fi
+    "$@" || rc=$?
+    [[ "$security_refresh" == false || "$rc" != 0 ]] || security_fresh+=("$key")
+    return "$rc"
+}
+
 record_health
+# awg-health --strict сам проверяет часть тех же настроек: UFW, журналы,
+# Fail2Ban, рабочего администратора, хранилище секретов. Когда такая настройка
+# ломалась между полными аудитами, монитор сообщал только строку строгой
+# проверки, а строки самого аудита о той же неисправности приходили вторым
+# сообщением при следующем полном аудите и читались как новая неисправность.
+# Поэтому запуск, в котором строгая проверка не прошла, выполняет аудит
+# полностью: первое сообщение содержит все строки, как раньше. Итог такого
+# запуска запоминается: иначе проверка, не пройденная в нём, считалась бы
+# пройденной по прежнему итогу, как только строгая проверка пройдёт снова, и
+# монитор объявил бы восстановление, которого не было.
+# record_health - первая проверка: ошибка к этому месту может быть только её.
+if [[ "$security_limited" == true ]] && (( failures > 0 )); then
+    security_refresh=true
+fi
 [[ "$quiet" == true ]] || report_header 'аудит сервера · server-audit' {{ (awg_node_role | default('server')) | upper | quote }}
 record_minor 'корневой раздел заполнен менее чем на 90%' disk_ok
 record_minor 'нет неисправных модулей systemd' no_failed_units
-record 'UFW активен' bash -c "ufw status | grep -q '^Status: active$'"
-record_minor 'журналирование UFW отключено' bash -c "ufw status verbose | grep -Eq '^Logging:[[:space:]]+off'"
+record 'UFW активен' rare bash -c "ufw status | grep -q '^Status: active$'"
+record_minor 'журналирование UFW отключено' rare bash -c "ufw status verbose | grep -Eq '^Logging:[[:space:]]+off'"
 record_minor 'Fail2Ban активен' systemctl is-active --quiet fail2ban.service
-record_minor 'строгая политика Fail2Ban применяется' fail2ban_sshd_policy_ok
-record_minor 'systemd journal хранится только в RAM' journald_is_volatile
-record_minor 'постоянный rsyslog отключён' rsyslog_is_disabled
-record_minor 'coredump не сохраняются' coredump_storage_is_disabled
-record_minor 'учёт входов хранится только в RAM' login_accounting_is_volatile
-record_minor 'состояние Fail2Ban хранится только в RAM' fail2ban_state_is_volatile
-record_minor 'постоянные журналы активности отсутствуют' no_persistent_activity_logs
-record 'секретные конфигурации имеют права 0600/0400' sensitive_modes_ok
+record_minor 'строгая политика Fail2Ban применяется' rare fail2ban_sshd_policy_ok
+record_minor 'systemd journal хранится только в RAM' rare journald_is_volatile
+record_minor 'постоянный rsyslog отключён' rare rsyslog_is_disabled
+record_minor 'coredump не сохраняются' rare coredump_storage_is_disabled
+record_minor 'учёт входов хранится только в RAM' rare login_accounting_is_volatile
+record_minor 'состояние Fail2Ban хранится только в RAM' rare fail2ban_state_is_volatile
+record_minor 'постоянные журналы активности отсутствуют' rare no_persistent_activity_logs
+record 'секретные конфигурации имеют права 0600/0400' rare sensitive_modes_ok
+{% if awg_node_role == 'entry' %}
+# Без пометки rare: проверка дешёвая, а её итог меняется в ту минуту, когда
+# хранилище открывается после загрузки. Запомненное «пройдено» закрытого
+# хранилища скрывало бы отсутствие файлов до следующего полного аудита.
+record_minor 'параметры клиентских профилей для vpn-user на месте' client_profile_params_ok
+{% endif %}
+{% if awg_node_role == 'entry' and (entry_mobile_client_available | default(false) | bool) %}
+record_minor 'ключ mobile/AWG3+ не записан в программах на диске' rare mobile_key_not_in_programs
+{% endif %}
 {% if awg_node_role == 'front' %}
-record_minor 'Xray имеет только чтение рабочей конфигурации' xray_read_only_config_ok
+record_minor 'Xray имеет только чтение рабочей конфигурации' rare xray_read_only_config_ok
 {% endif %}
 {% if runtime_secrets_enabled | default(false) | bool %}
-record 'пороговое хранилище runtime-секретов исправно' runtime_secrets_ok
+record 'пороговое хранилище runtime-секретов исправно' rare runtime_secrets_ok
 {% endif %}
-record 'усиленная конфигурация SSH применяется' ssh_baseline_ok
+record 'усиленная конфигурация SSH применяется' rare ssh_baseline_ok
 {% if security_manage_admin_account | default(false) | bool %}
-record_minor 'рабочий администратор kalimera настроен безопасно' managed_admin_ok
-record 'root SSH полностью отключён' root_ssh_policy_ok
+record_minor 'рабочий администратор kalimera настроен безопасно' rare managed_admin_ok
+record 'root SSH полностью отключён' rare root_ssh_policy_ok
 record_warn_result \
     'root authorized_keys не содержит посторонних ключей' \
     'root authorized_keys содержит посторонние ключи; выполните ssh-key-audit' \
     root_authorized_keys_clean
 {% endif %}
 {% if awg_node_role | default('') in ['entry', 'exit'] %}
-record_minor 'PPA AmneziaWG использует отдельный проверенный Signed-By keyring' ppa_key_isolated
+record_minor 'PPA AmneziaWG использует отдельный проверенный Signed-By keyring' rare ppa_key_isolated
 {% endif %}
-record 'целостность управляемых файлов подтверждена' {{ awg_managed_integrity_path | quote }} check
+record 'целостность управляемых файлов подтверждена' rare {{ awg_managed_integrity_path | quote }} check
 record_warn_result \
     'AppArmor доступен и включён ядром хостинга' \
     'AppArmor недоступен или выключен ядром хостинга' \
-    apparmor_enabled
+    rare apparmor_enabled
 record_warn_result \
     'контейнерный runtime не расширяет поверхность атаки' \
     'обнаружен активный контейнерный runtime' \
-    no_container_runtime
+    rare no_container_runtime
 # Секреты каскада лежат в tmpfs, а страницы tmpfs и памяти служб при нехватке
 # памяти уходят в подкачку, то есть на постоянный диск. Образ хостера может
 # включать её сам. Deploy выключает её, когда серверу хватает памяти. Замечание,
@@ -835,10 +991,11 @@ record_warn_result "$swap_message" "$swap_message" swap_disk_ok
 record_warn_result \
     'неожиданные внешние слушатели не обнаружены' \
     'обнаружены неожиданные внешние слушатели' \
-    known_public_listeners_only
+    rare known_public_listeners_only
 if [[ "$quiet" == false && -n "$unexpected_listeners" ]]; then
     printf '     порты и программы: %s\n' "$(listener_report)"
 fi
+security_save
 
 # Доступные обновления - не ошибка и не предупреждение: строки UPD берутся из
 # последней проверки kalimera-updates (RAM) и на код возврата не влияют.

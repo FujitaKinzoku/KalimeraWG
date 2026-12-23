@@ -9,6 +9,16 @@
       - awg_maintenance_upgrade_mode in ['full', 'security']
     fail_msg: "Для административных таймеров требуются проверенные интервалы systemd"
 
+- name: "Проверка срока полного аудита для Telegram-мониторинга"
+  ansible.builtin.assert:
+    quiet: true
+    that:
+      - awg_telegram_monitor_full_audit_minutes | string is match('^[0-9]{1,2}$')
+      - awg_telegram_monitor_full_audit_minutes | int <= 60
+    fail_msg: >-
+      awg_telegram_monitor_full_audit_minutes - целое число минут от 0 до 60
+      (0 - полный аудит при каждом запуске монитора).
+
 - name: "Установка: администрирование - этап 2"
   ansible.builtin.apt:
     name: unattended-upgrades
@@ -212,6 +222,7 @@
     - "{{ awg_local_peer_dir }}"
     - "{{ awg_legacy_local_peer_dir }}"
     - "{{ awg_mobile_local_peer_dir }}"
+    - "{{ awg_client_profile_dir }}"
   when: awg_node_role == 'entry'
 
 - name: "Установка: администрирование - этап 9"
@@ -232,6 +243,41 @@
     - {name: client-direct}
   when: awg_node_role == 'entry'
 
+# Параметры маскировки клиентских профилей (S1-S4, H1-H4, I1-I5, у mobile/AWG3+
+# ещё HeaderProtectionKey из Vault) раньше вписывались в саму команду vpn-user:
+# в файл на обычном диске вне зашифрованного пакета. Теперь это файлы в каталоге
+# хранилища секретов, рядом с peer-файлами; vpn-user читает их при запуске.
+# Файлы ставятся раньше программы: deploy, прерванный между ними, оставляет
+# прежнюю vpn-user, которая несёт параметры в себе.
+# В зашифрованный пакет файлы попадают при сохранении хранилища: в конце deploy
+# (site.yml - роль runtime_secrets, entry.yml - задача после ролей), а после
+# незавершённого site.yml - в cleanup.yml. Сохранения нет, если cleanup.yml
+# пропустил его из-за отметки awg-restart-pending, если entry.yml, запущенный
+# отдельно, остановился до своей задачи сохранения или если запуск оборван. До
+# перезагрузки ENTRY всё работает, и файлы сохранит любое следующее сохранение
+# хранилища. После перезагрузки файлов нет: vpn-user не создаёт клиентов и
+# называет причину, server-audit показывает это проверкой «параметры клиентских
+# профилей для vpn-user на месте», восстанавливает kalimera-deploy --resume.
+# Сохранять хранилище здесь, посреди роли, нельзя: в пакет попало бы наполовину
+# применённое состояние.
+- name: "Установка параметров клиентских профилей для vpn-user"
+  ansible.builtin.template:
+    src: client-profile.params.j2
+    dest: "{{ awg_client_profile_dir }}/{{ client_profile }}.params"
+    owner: root
+    group: root
+    mode: "0600"
+  loop: >-
+    {{ ['standard'] +
+       (['old'] if (entry_legacy_client_available | default(false) | bool) else []) +
+       (['mobile'] if (entry_mobile_client_available | default(false) | bool) else []) }}
+  loop_control:
+    loop_var: client_profile
+  no_log: true
+  when: awg_node_role == 'entry'
+
+# diff: false - при обновлении с версии, где параметры были вписаны в vpn-user,
+# запуск с --diff показал бы удаляемую строку с ключом HeaderProtectionKey.
 - name: "Установка: администрирование - этап 10"
   ansible.builtin.template:
     src: "{{ item.src }}"
@@ -239,6 +285,7 @@
     owner: root
     group: root
     mode: "0750"
+  diff: false
   loop:
     - {src: domain-admin.sh.j2, dest: awg-domain-admin}
     - {src: ru-proxy.sh.j2, dest: ru-proxy}
@@ -620,6 +667,21 @@
          (awg_telegram_monitor_start_immediately | bool)) |
         ternary('started', 'stopped')
       }}
+
+# Монитор запоминает, какие проверки настроек прошли при последнем полном аудите,
+# и до конца срока их не повторяет. Deploy меняет и настройки, и сам server-audit:
+# первый запуск монитора после него (и после включения мониторинга) выполняет
+# аудит полностью. Этап 26 останавливает только таймер: запуск монитора, начатый
+# за несколько секунд до него, продолжается и раньше записывал свой итог уже
+# после этого сброса. Поэтому server-audit не запоминает итог, пока стоит
+# отметка идущего deploy (site.yml, entry.yml, exit.yml). front.yml, запущенный
+# отдельно, такой отметки не ставит: там итог может быть записан и после сброса,
+# и тогда пройденные проверки настроек FRONT повторяются не сразу после него, а
+# не позже чем через срок.
+- name: Сброс итога полного аудита Telegram-мониторинга
+  ansible.builtin.file:
+    path: "{{ awg_server_audit_security_state_path }}"
+    state: absent
 
 - name: Отметка отложенного запуска Telegram-мониторинга
   ansible.builtin.copy:

@@ -40,6 +40,7 @@ from test_standby_exit import InstallerCase, deploy, read_vault, write_vault
 ROOT = Path(__file__).parents[1]
 CLIENT_PORT = ROOT / "roles" / "operations" / "templates" / "awg-client-port.sh.j2"
 VPN_USER = ROOT / "roles" / "operations" / "templates" / "vpn-user.sh.j2"
+PROFILE_PARAMS = ROOT / "roles" / "operations" / "templates" / "client-profile.params.j2"
 INITIAL_CLIENTS = ROOT / "roles" / "entry" / "tasks" / "initial_clients.yml"
 ENTRY_TASKS = ROOT / "roles" / "entry" / "tasks" / "main.yml"
 SECURITY_TASKS = ROOT / "roles" / "security" / "tasks" / "main.yml"
@@ -111,6 +112,20 @@ def key(label: str) -> str:
     return base64.b64encode(hashlib.sha256(label.encode()).digest()).decode()
 
 
+def write_profile_params(directory: Path, **variables) -> None:
+    """Файлы параметров профилей в том виде, в каком их ставит роль operations."""
+    directory.mkdir(parents=True, exist_ok=True)
+    profiles = ["standard"]
+    if variables.get("entry_legacy_client_available"):
+        profiles.append("old")
+    if variables.get("entry_mobile_client_available"):
+        profiles.append("mobile")
+    for profile in profiles:
+        path = directory / f"{profile}.params"
+        path.write_text(render(PROFILE_PARAMS, client_profile=profile, **variables), encoding="utf-8")
+        path.chmod(0o600)
+
+
 class PortCase(ShellCase):
     """ENTRY в каталоге: vpn-user и awg-client-port с подставными командами системы."""
 
@@ -137,55 +152,54 @@ class PortCase(ShellCase):
             "security_ufw_policy_marker": str(self.marker),
         }
         self.port = self.install("awg-client-port", self.local(render(CLIENT_PORT, **common)))
-        modern = deploy.awg_server_obfuscation()
-        self.vpn = self.install(
-            "vpn-user",
-            self.local(
-                render(
-                    VPN_USER,
-                    **common,
-                    awg_client_output_dir=str(self.output),
-                    awg_client_port_path=str(self.port),
-                    runtime_secrets_enabled=True,
-                    runtime_secrets_ctl_path=str(self.fakebin / "kalimera-secretctl"),
-                    entry_awg0_obfuscation=modern,
-                    entry_awg_client_default_profile="balanced",
-                    entry_client_subnet="10.66.0.0/24",
-                    entry_client_listen_address="10.66.0.1",
-                    entry_public_endpoint="entry.example",
-                    entry_awg_client_mtu=1320,
-                    entry_legacy_client_available=True,
-                    awg_legacy_local_peer_dir=str(self.peers["legacy"]),
-                    entry_legacy_client_interface="awg-old",
-                    entry_legacy_awg_obfuscation=deploy.awg_legacy_server_obfuscation(),
-                    entry_legacy_client_subnet="10.67.0.0/24",
-                    entry_legacy_client_listen_address="10.67.0.1",
-                    entry_legacy_client_listen_port=39744,
-                    entry_legacy_client_mtu=1240,
-                    entry_mobile_client_available=True,
-                    awg_mobile_local_peer_dir=str(self.peers["mobile"]),
-                    entry_mobile_client_interface="awg-mobile",
-                    awg3_mobile_config_path=str(self.conf / "awg-mobile.conf"),
-                    awg3_mobile_tools_binary_path=str(self.fakebin / "awg"),
-                    awg3_mobile_service_name="awg-quick@awg-mobile.service",
-                    entry_mobile_awg_obfuscation=deploy.awg_mobile_awg3_obfuscation(),
-                    entry_mobile_client_subnet="10.68.0.0/24",
-                    entry_mobile_client_listen_address="10.68.0.1",
-                    entry_mobile_client_listen_port=8443,
-                    entry_mobile_client_mtu=1320,
-                    vault_awg_entry_mobile_header_protection_key=key("header"),
-                    awg3_mobile_persistent_keepalive="22-30",
-                    awg3_mobile_content_padding_addition="10-100",
-                    awg3_mobile_rekey_after_time="120-180",
-                    awg3_mobile_rekey_timeout="5-8",
-                    awg3_mobile_reject_after_time="180-240",
-                    awg3_mobile_keepalive_timeout="10-15",
-                    awg3_mobile_max_handshake_attempts="18-24",
-                    awg3_mobile_random_trailers=True,
-                    awg3_mobile_disable_cookies=True,
-                )
-            ),
-        )
+        # Параметры маскировки профилей vpn-user читает из файлов рядом с peer-файлами
+        # (в хранилище секретов): их ставит роль operations перед самой программой.
+        self.profile_params = self.dir / "peers" / "client-profiles"
+        self.vpn_settings = {
+            **common,
+            "awg_client_output_dir": str(self.output),
+            "awg_client_port_path": str(self.port),
+            "awg_client_profile_dir": str(self.profile_params),
+            "runtime_secrets_enabled": True,
+            "runtime_secrets_ctl_path": str(self.fakebin / "kalimera-secretctl"),
+            "entry_awg0_obfuscation": deploy.awg_server_obfuscation(),
+            "entry_awg_client_default_profile": "balanced",
+            "entry_client_subnet": "10.66.0.0/24",
+            "entry_client_listen_address": "10.66.0.1",
+            "entry_public_endpoint": "entry.example",
+            "entry_awg_client_mtu": 1320,
+            "entry_legacy_client_available": True,
+            "awg_legacy_local_peer_dir": str(self.peers["legacy"]),
+            "entry_legacy_client_interface": "awg-old",
+            "entry_legacy_awg_obfuscation": deploy.awg_legacy_server_obfuscation(),
+            "entry_legacy_client_subnet": "10.67.0.0/24",
+            "entry_legacy_client_listen_address": "10.67.0.1",
+            "entry_legacy_client_listen_port": 39744,
+            "entry_legacy_client_mtu": 1240,
+            "entry_mobile_client_available": True,
+            "awg_mobile_local_peer_dir": str(self.peers["mobile"]),
+            "entry_mobile_client_interface": "awg-mobile",
+            "awg3_mobile_config_path": str(self.conf / "awg-mobile.conf"),
+            "awg3_mobile_tools_binary_path": str(self.fakebin / "awg"),
+            "awg3_mobile_service_name": "awg-quick@awg-mobile.service",
+            "entry_mobile_awg_obfuscation": deploy.awg_mobile_awg3_obfuscation(),
+            "entry_mobile_client_subnet": "10.68.0.0/24",
+            "entry_mobile_client_listen_address": "10.68.0.1",
+            "entry_mobile_client_listen_port": 8443,
+            "entry_mobile_client_mtu": 1320,
+            "vault_awg_entry_mobile_header_protection_key": key("header"),
+            "awg3_mobile_persistent_keepalive": "22-30",
+            "awg3_mobile_content_padding_addition": "10-100",
+            "awg3_mobile_rekey_after_time": "120-180",
+            "awg3_mobile_rekey_timeout": "5-8",
+            "awg3_mobile_reject_after_time": "180-240",
+            "awg3_mobile_keepalive_timeout": "10-15",
+            "awg3_mobile_max_handshake_attempts": "18-24",
+            "awg3_mobile_random_trailers": True,
+            "awg3_mobile_disable_cookies": True,
+        }
+        write_profile_params(self.profile_params, **self.vpn_settings)
+        self.vpn = self.install("vpn-user", self.local(render(VPN_USER, **self.vpn_settings)))
 
     def local(self, text: str) -> str:
         """Пути системы в тексте программы ведут во временный каталог."""

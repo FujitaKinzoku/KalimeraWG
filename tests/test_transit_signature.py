@@ -110,6 +110,7 @@ def quic_profile(build=None) -> dict:
 
 
 VPN_USER = ROOT / "roles" / "operations" / "templates" / "vpn-user.sh.j2"
+PROFILE_PARAMS = ROOT / "roles" / "operations" / "templates" / "client-profile.params.j2"
 
 
 def without_signature(profile: dict) -> dict:
@@ -566,14 +567,33 @@ class VpnUserExportTests(unittest.TestCase):
         snippet = text[text.index(self.START):text.index(self.END)]
         environment = jinja2.Environment(trim_blocks=True, undefined=jinja2.StrictUndefined)  # noqa: S701 - bash
         environment.filters["bool"] = lambda value: str(value).lower() in ("true", "yes", "1")
-        return environment.from_string(snippet).render(
-            entry_awg0_obfuscation=standard,
-            entry_mobile_awg_obfuscation=mobile or {},
-            entry_mobile_client_available=mobile is not None,
-            entry_awg_client_mtu=self.client_mtu,
-            entry_mobile_client_mtu=self.client_mtu,
+        variables = {
+            "entry_awg0_obfuscation": standard,
+            "entry_mobile_awg_obfuscation": mobile or {},
+            "entry_mobile_client_available": mobile is not None,
+            "entry_awg_client_mtu": self.client_mtu,
+            "entry_mobile_client_mtu": self.client_mtu,
             **self.TIMERS,
-        )
+        }
+        # Пакеты и таймеры профиля команда берёт из файлов параметров в хранилище
+        # секретов: здесь они формируются из того же шаблона, что ставит роль.
+        params = environment.from_string(PROFILE_PARAMS.read_text(encoding="utf-8"))
+        profiles = self.root / "profiles"
+        profiles.mkdir(exist_ok=True)
+        for profile in ("standard", "mobile") if mobile is not None else ("standard",):
+            (profiles / f"{profile}.params").write_text(
+                params.render(
+                    client_profile=profile,
+                    vault_awg_entry_mobile_header_protection_key="HEADER-PLACEHOLDER",
+                    awg3_mobile_content_padding_addition="0",
+                    awg3_mobile_random_trailers=True,
+                    awg3_mobile_disable_cookies=False,
+                    **variables,
+                ) + "\n",
+                encoding="utf-8",
+            )
+        functions = environment.from_string(snippet).render(**variables)
+        return f"profile_params_dir={shlex.quote(str(profiles))}\n" + functions
 
     # MTU клиентов на сервере: такой же, как в сохранённых конфигах этих тестов.
     client_mtu = 1380
