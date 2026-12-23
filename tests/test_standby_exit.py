@@ -1397,8 +1397,9 @@ class StandbyRemovalTests(InstallerCase):
         gateway = (
             ROOT / "roles" / "security" / "templates" / "kalimera-admin-command.sh.j2"
         ).read_text(encoding="utf-8")
-        # Подключение спрашивает адрес и пароль нового сервера и идёт с паролем
-        # sudo; отключение ничего не раскрывает и остаётся без пароля.
+        # Подключение спрашивает адрес и пароль нового сервера и стоит в списке
+        # команд, которые передают учётную запись. Отключение в этот список не
+        # входит; как любое изменение, шлюз выполняет его тоже с паролем sudo.
         self.assertIn(
             "'--resume --replace-front'|'--resume --enable-standby-exit'|'--resume --enable-third-exit'|"
             "'--resume --replace-exit')",

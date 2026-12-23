@@ -1653,7 +1653,7 @@ class WiringTests(unittest.TestCase):
         )
         self.assertIn("kalimera-admin-command kalimera-status --login", tools)
         self.assertIn("/usr/local/sbin/kalimera-status --login", tools)
-        # Шлюз администратора пропускает kalimera-status с любыми аргументами.
+        # Шлюз администратора знает kalimera-status: её экраны он показывает без пароля.
         self.assertRegex(GATEWAY.read_text(encoding="utf-8"), r"\n    kalimera-status\|kalimera-test\|")
 
     def test_command_line(self) -> None:

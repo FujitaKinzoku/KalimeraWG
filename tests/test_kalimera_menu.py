@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import atexit
 import importlib.util
 import io
 import itertools
@@ -62,14 +63,34 @@ def data(role: str, **changes: object) -> dict:
     return json.loads(json.dumps(value))
 
 
+TIER_GATEWAYS: dict = {}
+TIER_ANSWERS: dict = {}
+
+
+def gateway_tier(role: str, argv: list) -> str:
+    """Уровень местной команды: ответ настоящего шлюза роли на вопрос --tier."""
+    if os.name == "nt" or BASH is None:
+        return ""
+    key = (role, tuple(argv))
+    if key not in TIER_ANSWERS:
+        if role not in TIER_GATEWAYS:
+            directory = tempfile.mkdtemp(prefix="kalimera-menu-tier-")
+            atexit.register(shutil.rmtree, directory, ignore_errors=True)
+            TIER_GATEWAYS[role] = remote.FakeGateway(Path(directory), role)
+        TIER_ANSWERS[key] = TIER_GATEWAYS[role].run("--tier", *argv).stdout.decode("utf-8", "replace").strip()
+    return TIER_ANSWERS[key]
+
+
 class FakeRunner:
     """Записывает запуски; отвечает заранее заданным выводом."""
 
-    def __init__(self, root: bool = False) -> None:
+    def __init__(self, root: bool = False, role: str = "entry") -> None:
         self.lines: list = []
         self.data: list = []
         self.outputs: dict = {}
         self.is_root = root
+        # Роль сервера: от неё зависит ответ шлюза об уровне команды.
+        self.role = role
         self.remote = remote.program("front")
         # Карта каскада (kalimera-status --cascade --json): None - сервер её ещё
         # не умеет. Служебный запрос карты в список запусков не входит.
@@ -91,6 +112,9 @@ class FakeRunner:
     def classify(self, argv: list) -> str:
         verdict = self.remote["classify"](argv) if self.remote["valid_arguments"](argv) else None
         return verdict[0] if verdict else "refused"
+
+    def tier(self, argv: list) -> str:
+        return gateway_tier(self.role, argv)
 
     def root(self) -> bool:
         return self.is_root
@@ -114,7 +138,7 @@ class Screen:
     """Меню с подставным вводом: ответы по очереди, затем конец ввода."""
 
     def __init__(self, role: str, answers: list, width: int = 99, root: bool = False, **changes: object) -> None:
-        self.runner = FakeRunner(root)
+        self.runner = FakeRunner(root, role)
         self.stream = io.StringIO()
         self.answers = list(answers)
         self.prompts: list = []
@@ -308,12 +332,18 @@ class TreeTests(unittest.TestCase):
                             with self.subTest(role=session.role, item=" › ".join(path + (node.title,)), argv=argv,
                                               where=where):
                                 if session.local(where):
-                                    tier = "password" if menu_module.needs_password(argv) else "open"
-                                    gateway = gateways[(session.role, tier)]
+                                    # Имя шлюза меню выбирает по его же ответу об уровне
+                                    # формы: изменение без пароля шлюз не выполнит.
+                                    tier = gateway_tier(session.role, argv)
+                                    self.assertIn(tier, ("open", "password"))
+                                    result = gateways[(session.role, tier)].run(*argv)
                                 else:
-                                    self.assertIn(classify(argv), ("view", "admin"))
-                                    gateway = gateways[("front" if where == "front" else "exit", "open")]
-                                result = gateway.run(*argv)
+                                    kind = classify(argv)
+                                    self.assertIn(kind, ("view", "admin"))
+                                    # На сервере шлюз запускает программа канала и
+                                    # сообщает ему, каким ключом пришла команда.
+                                    server = "front" if where == "front" else "exit"
+                                    result = gateways[(server, "open")].run(*argv, kind=kind)
                                 self.assertEqual(result.returncode, 0, result.stderr.decode())
                                 self.assertTrue(result.stdout.decode().startswith(argv[0] if argv[0] not in (
                                     "kalimera-deploy", "cascade-reboot", "controller-backup", "maintenance-time")
@@ -394,6 +424,7 @@ class EngineTests(unittest.TestCase):
             screen.run()
             self.assertEqual(screen.runner.lines, [OPEN + ["awg-health", "--strict"]])
 
+    @unittest.skipIf(os.name == "nt" or BASH is None, "нужен bash")
     def test_change_on_another_server_asks_for_the_sudo_password(self) -> None:
         screen = Screen("entry", [])
         screen.answers = path_keys(screen.session, "Выход в интернет", "Выход EXIT через Cloudflare WARP",
@@ -407,14 +438,37 @@ class EngineTests(unittest.TestCase):
                                    "Как трафик выходит") + ["2", ""]
         screen.run()
         self.assertEqual(screen.runner.lines, [OPEN + ["kalimera-on", "exit2", "exit-warp", "status"]])
-        # На самом EXIT та же команда местная и пароль не нужен, как в оболочке.
+        # На самом EXIT та же команда местная. Изменение и там идёт с паролем sudo:
+        # раньше шлюз EXIT выполнял его под именем без пароля.
         screen = Screen("exit", [])
         screen.answers = path_keys(screen.session, "Выход в интернет", "Выход EXIT через Cloudflare WARP",
                                    "Выходить напрямую") + ["д", ""]
         screen.run()
-        self.assertEqual(screen.runner.lines, [OPEN + ["exit-warp", "off"]])
+        self.assertEqual(screen.runner.lines, [["sudo", PASSWORD, "exit-warp", "off"]])
+        self.assertIn("Действие требует пароль sudo", screen.text)
+        # Просмотр на самом EXIT - без пароля.
+        screen = Screen("exit", [])
+        screen.answers = path_keys(screen.session, "Выход в интернет", "Выход EXIT через Cloudflare WARP",
+                                   "Как трафик выходит") + [""]
+        screen.run()
+        self.assertEqual(screen.runner.lines, [OPEN + ["exit-warp", "status"]])
+        self.assertNotIn("пароль sudo", screen.text)
 
+    @unittest.skipIf(os.name == "nt" or BASH is None, "нужен bash")
     def test_password_tier_matches_the_shell(self) -> None:
+        # Уровень местной команды называет сам шлюз: без пароля - только просмотр.
+        for argv in (["controller-backup", "key"], ["kalimera-deploy", "--resume", "--replace-front"],
+                     ["controller-backup"], ["kalimera-deploy", "--resume"], ["vpn-user", "export", "phone"],
+                     ["kalimera-deploy", "--resume", "--disable-standby-exit"], ["ru-proxy-set"],
+                     ["kalimera-deploy", "--resume", "--commit-front-replacement"]):
+            screen = Screen("entry", [])
+            self.assertEqual(screen.session.command_line(argv, "local"), (["sudo", PASSWORD, *argv], True), argv)
+        for argv in (["kalimera-deploy", "--attach"], ["vpn-user", "list"], ["cascade-check"],
+                     ["kalimera-deploy", "--dns-api", "check"]):
+            screen = Screen("entry", [])
+            self.assertEqual(screen.session.command_line(argv, "local"), (OPEN + argv, False), argv)
+        # Шлюз прежнего выпуска об уровне не отвечает (сервер, где обновлён только
+        # терминал): пароль спрашивается там же, где его спрашивал он.
         needs = menu_module.needs_password
         for argv in (["controller-backup", "key"], ["kalimera-deploy", "--resume", "--replace-front"],
                      ["kalimera-deploy", "--resume", "--enable-standby-exit"],
@@ -425,6 +479,12 @@ class EngineTests(unittest.TestCase):
                      ["kalimera-deploy", "--resume", "--disable-standby-exit"], ["vpn-user", "export", "phone"],
                      ["kalimera-deploy", "--resume", "--commit-front-replacement"]):
             self.assertFalse(needs(argv), argv)
+        screen = Screen("entry", [])
+        screen.runner.tier = lambda _argv: ""
+        self.assertEqual(screen.session.command_line(["vpn-user", "export", "phone"], "local"),
+                         (OPEN + ["vpn-user", "export", "phone"], False))
+        self.assertEqual(screen.session.command_line(["controller-backup", "key"], "local"),
+                         (["sudo", PASSWORD, "controller-backup", "key"], True))
         screen = Screen("entry", [])
         screen.answers = path_keys(screen.session, "FRONT", "Замена FRONT", "Подготовить новый FRONT") + ["д", ""]
         screen.run()
@@ -640,13 +700,15 @@ class DeviceTests(unittest.TestCase):
         self.assertEqual(screen.runner.lines, [OPEN + ["vpn-user", "list"],
                                               OPEN + ["kalimera-on", "front", "vless-user", "list", "--json"]])
 
+    @unittest.skipIf(os.name == "nt" or BASH is None, "нужен bash")
     def test_device_actions_follow_the_kind(self) -> None:
         screen = self.screen("entry", ["Все устройства", "3", "2", "", ""]).run()
         self.assertIn(["kalimera-on", "front", "vless-user", "subscription", "phone", "--open", "1"], screen.commands)
         self.assertIn(["sudo", PASSWORD, "kalimera-on", "front", "vless-user", "subscription", "phone", "--open", "1"],
                       screen.runner.lines)
         screen = self.screen("entry", ["Все устройства", "1", "1", ""]).run()
-        self.assertIn(OPEN + ["vpn-user", "export", "laptop"], screen.runner.lines)
+        # Конфиг устройства - его ключи: местная команда тоже идёт с паролем sudo.
+        self.assertIn(["sudo", PASSWORD, "vpn-user", "export", "laptop"], screen.runner.lines)
         # Удаление спрашивает подтверждение и возвращает к обновлённому списку.
         screen = self.screen("entry", ["Все устройства", "1", "2", "д", ""]).run()
         self.assertIn(["vpn-user", "delete", "laptop", "--yes"], screen.commands)
@@ -671,10 +733,12 @@ class DeviceTests(unittest.TestCase):
             ["kalimera-on", "front", "vless-user", "subscription", "tablet", "--close"],
         ])
 
+    @unittest.skipIf(os.name == "nt" or BASH is None, "нужен bash")
     def test_front_lists_and_manages_its_own_users(self) -> None:
         screen = self.screen("front", ["Все устройства", "1", "1", ""]).run()
+        # Список читается без пароля, ссылка подписки выдаётся с паролем sudo.
         self.assertEqual(screen.runner.lines[:2], [OPEN + ["vless-user", "list", "--json"],
-                                                  OPEN + ["vless-user", "subscription", "phone"]])
+                                                  ["sudo", PASSWORD, "vless-user", "subscription", "phone"]])
         self.assertNotIn("laptop", screen.text)
 
     def test_new_vless_device_gets_a_link_for_the_first_setup(self) -> None:
@@ -713,9 +777,11 @@ class DeviceTests(unittest.TestCase):
         self.assertIn("Профиль JSON для импорта вручную", screen.text)
         self.assertNotIn("subscription", " ".join(map(str, screen.commands)))
 
+    @unittest.skipIf(os.name == "nt" or BASH is None, "нужен bash")
     def test_new_amneziawg_device_gets_a_profile(self) -> None:
         screen = self.screen("entry", ["Добавить устройство", "1", "laptop2", "1", ""]).run()
-        self.assertEqual(screen.runner.lines, [OPEN + ["vpn-user", "laptop2", "balanced"]])
+        # Новое устройство получает рабочий профиль VPN: с паролем sudo.
+        self.assertEqual(screen.runner.lines, [["sudo", PASSWORD, "vpn-user", "laptop2", "balanced"]])
         # Имя-команду vpn-user принял бы за действие: «delete balanced» вместо нового устройства.
         screen = self.screen("entry", ["Добавить устройство", "1", "delete", "--help", "-x", "laptop2", "1", ""]).run()
         self.assertEqual(screen.commands, [["vpn-user", "laptop2", "balanced"]])
@@ -894,9 +960,11 @@ class RouteTests(unittest.TestCase):
             OPEN + ["kalimera-on", "front", "vless-user", "route", "--json", "example.com"],
         ])
 
+    @unittest.skipIf(os.name == "nt" or BASH is None, "нужен bash")
     def test_one_choice_sends_the_site_another_way(self) -> None:
         screen = self.screen(route(), ["example.com", "2", ""]).run()
-        self.assertIn(OPEN + ["entry-domain", "add", "example.com"], screen.runner.lines)
+        # Просмотр пути шёл без пароля, смена списка - с паролем sudo.
+        self.assertIn(["sudo", PASSWORD, "entry-domain", "add", "example.com"], screen.runner.lines)
         # После изменения путь показывается заново.
         self.assertEqual(screen.commands.count(["domain-route", "--json", "example.com"]), 2)
 

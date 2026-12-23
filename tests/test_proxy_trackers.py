@@ -692,12 +692,13 @@ class GatewayTests(unittest.TestCase):
             fake.write_text(f'#!/usr/bin/env bash\nprintf "{name} %s\\n" "$*"\n', encoding="utf-8")
             fake.chmod(0o755)
 
-    def run_gateway(self, *arguments: str, installed: bool = True) -> subprocess.CompletedProcess[str]:
+    def run_gateway(self, *arguments: str, installed: bool = True,
+                    tier: str = "open") -> subprocess.CompletedProcess[str]:
         text = render(
             GATEWAY,
             awg_node_role="entry",
             security_controller_repo_path=str(self.repo),
-            security_admin_command_tier="open",
+            security_admin_command_tier=tier,
             security_admin_password_command_path="/usr/local/libexec/kalimera-admin-password",
         )
         text = text.replace("[[ $EUID -eq 0 ]]", "true")
@@ -709,14 +710,27 @@ class GatewayTests(unittest.TestCase):
         path.write_text(text, encoding="utf-8")
         return subprocess.run([BASH, str(path), *arguments], capture_output=True, text=True, timeout=30)
 
+    def assert_needs_password(self, *arguments: str) -> None:
+        """Изменение: под именем без пароля шлюз называет команду с паролем и ничего не запускает."""
+        refused = self.run_gateway(*arguments)
+        self.assertEqual((refused.returncode, refused.stdout), (2, ""), refused.stderr)
+        self.assertIn("только с паролем sudo", refused.stderr)
+        self.assertIn("/usr/local/libexec/kalimera-admin-password " + " ".join(arguments), refused.stderr)
+
     def test_proxy_trackers_forms(self) -> None:
+        # Список, проверка и пробный запуск идут без пароля; перенос доменов в
+        # proxy-domain и обратно меняет списки и выполняется с паролем sudo.
+        changes = (("apply",), ("remove",), ("remove", "--heavy", "--banks"))
         for arguments in (
             (), ("list",), ("--help",), ("apply",), ("remove",), ("apply", "--dry-run"),
             ("apply", "--banks", "--heavy", "--dry-run"), ("remove", "--heavy", "--banks"),
             ("apply", "--dry-run", "--banks"),
         ):
             with self.subTest(arguments=arguments):
-                result = self.run_gateway("proxy-trackers", *arguments)
+                if arguments in changes:
+                    self.assert_needs_password("proxy-trackers", *arguments)
+                result = self.run_gateway("proxy-trackers", *arguments,
+                                          tier="password" if arguments in changes else "open")
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(result.stdout.strip(), " ".join(("proxy-trackers", *arguments)).strip())
         for arguments in (
@@ -734,12 +748,16 @@ class GatewayTests(unittest.TestCase):
         self.assertIn("не установлена", missing.stderr)
 
     def test_soax_auto_forms(self) -> None:
+        # Подстройка и смена адреса SOAX - изменения: с паролем sudo.
+        changes = (("run",), ("rotate",))
         for arguments in (
             (), ("status",), ("run",), ("rotate",), ("locations",), ("balance",), ("balance", "--refresh"),
             ("locations", "--region", "moscow"), ("locations", "--region", "RU-MOW", "--city", "moscow_1.a"),
         ):
             with self.subTest(arguments=arguments):
-                result = self.run_gateway("soax-auto", *arguments)
+                if arguments in changes:
+                    self.assert_needs_password("soax-auto", *arguments)
+                result = self.run_gateway("soax-auto", *arguments, tier="password" if arguments in changes else "open")
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(result.stdout.strip(), " ".join(("soax-auto", *arguments)).strip())
         for arguments in (
@@ -760,7 +778,9 @@ class GatewayTests(unittest.TestCase):
         self.assertEqual(missing.returncode, 127)
         self.assertIn("kalimera-deploy --resume --enable-soax-auto", missing.stderr)
 
-    def test_deploy_accepts_the_soax_switches_alone_and_combined_without_a_password(self) -> None:
+    def test_deploy_accepts_the_soax_switches_alone_and_combined(self) -> None:
+        # Переключение функции - изменение каскада: раньше оно шло без пароля,
+        # теперь шлюз выполняет его под именем с паролем sudo.
         for arguments in (
             ("--resume", "--enable-soax-auto"),
             ("--resume", "--disable-soax-auto"),
@@ -768,7 +788,8 @@ class GatewayTests(unittest.TestCase):
             ("--resume", "--enable-soax-auto", "--enable-exit-warp"),
         ):
             with self.subTest(arguments=arguments):
-                result = self.run_gateway("kalimera-deploy", *arguments)
+                self.assert_needs_password("kalimera-deploy", *arguments)
+                result = self.run_gateway("kalimera-deploy", *arguments, tier="password")
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(result.stdout.strip(), "deploy " + " ".join(arguments))
         refused = self.run_gateway("kalimera-deploy", "--resume", "--enable-soax-auto", "--update-xray")

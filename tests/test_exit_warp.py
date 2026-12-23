@@ -4754,7 +4754,9 @@ class RoleTests(unittest.TestCase):
             tool = Path(folder) / "exit-warp"
             tool.write_text('#!/bin/sh\necho "run:$*"\n', encoding="utf-8")
             tool.chmod(0o755)
-            script = 'command_name=exit-warp\ncase "$command_name" in\n' + branch.replace(
+            # Здесь проверяется разбор аргументов ветки. Нужен ли форме пароль sudo,
+            # решает общая функция шлюза: её проверяет tests/test_audit_owner_gateway.py.
+            script = 'view_or_password() { :; }\ncommand_name=exit-warp\ncase "$command_name" in\n' + branch.replace(
                 "/usr/local/sbin/exit-warp", str(tool)) + "esac\n"
             for arguments, code, text in (
                 ([], 0, "run:\n"), (["status"], 0, "run:status\n"), (["status", "--report"], 0, "run:status --report\n"),
@@ -5345,7 +5347,7 @@ class DeployWiringTests(unittest.TestCase):
         self.assertIn("        if args.disable_exit_warp:\n            set_exit_warp(production, False)\n", self.SOURCE)
         self.assertIn("        elif args.enable_exit_warp:\n            print(\n", self.SOURCE)
         self.assertIn("        elif args.disable_exit_warp:\n            print(\n", self.SOURCE)
-        # Команда не передаёт учётных данных нового сервера: пароль sudo для неё не нужен.
+        # Команда не передаёт учётных данных нового сервера: в список таких команд она не входит.
         password = self.GATEWAY[self.GATEWAY.index("'--resume --replace-front'|"):self.GATEWAY.index("password_only \"kalimera-deploy")]
         self.assertNotIn("exit-warp", password)
 

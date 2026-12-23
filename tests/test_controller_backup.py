@@ -692,7 +692,12 @@ class RoleTests(unittest.TestCase):
             deploy = directory / "repo" / "deploy"
             deploy.write_text('#!/usr/bin/env bash\nprintf "%s\\n" "$*"\n', encoding="utf-8")
             deploy.chmod(0o755)
-            self.assertEqual(self.gateway("entry", directory=directory).stdout, "--controller-backup\n")
+            # Создание копии записывает файл на EXIT и FRONT: это изменение, и шлюз
+            # выполняет его с паролем sudo. Раньше оно шло и под именем без пароля.
+            refused = self.gateway("entry", directory=directory)
+            self.assertEqual((refused.returncode, refused.stdout), (2, ""))
+            self.assertIn("kalimera-admin-password controller-backup", refused.stderr)
+            self.assertEqual(self.gateway("entry", directory=directory, tier="password").stdout, "--controller-backup\n")
             # Ключ открывает копию с паролем Vault и паролями sudo всех серверов,
             # поэтому без пароля sudo шлюз его не показывает.
             refused = self.gateway("entry", "key", directory=directory)

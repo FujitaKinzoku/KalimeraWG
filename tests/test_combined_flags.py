@@ -833,20 +833,28 @@ class GatewayTests(unittest.TestCase):
             [BASH, str(path), "kalimera-deploy", *arguments], capture_output=True, text=True, timeout=30
         )
 
-    def test_several_features_are_accepted_without_a_password(self) -> None:
+    def test_several_features_are_accepted_in_one_run(self) -> None:
+        # Переключение функций меняет каскад: раньше такой запуск шёл и под именем
+        # без пароля, теперь шлюз выполняет его только с паролем sudo.
         for flags in (
             ("--enable-exit-warp", "--enable-reverse-probe"),
             ("--enable-reverse-probe", "--enable-exit-warp", "--enable-loss-switch"),
             ("--disable-standby-exit", "--disable-fallback-transport"),
-            # Новый сервер получает учётную запись: такие команды идут с паролем sudo.
             tuple(f"--enable-{feature}" for feature in deploy.FEATURE_TITLES
                   if feature not in ("standby-exit", "third-exit")),
             tuple(f"--disable-{feature}" for feature in deploy.FEATURE_TITLES),
         ):
             with self.subTest(flags=flags):
-                result = self.run_gateway("open", "--resume", *flags)
+                result = self.run_gateway("password", "--resume", *flags)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(result.stdout.strip(), "deploy --resume " + " ".join(flags))
+                refused = self.run_gateway("open", "--resume", *flags)
+                self.assertEqual((refused.returncode, refused.stdout), (2, ""))
+                self.assertIn("только с паролем sudo", refused.stderr)
+                self.assertIn(
+                    "/usr/local/libexec/kalimera-admin-password kalimera-deploy --resume " + " ".join(flags),
+                    refused.stderr,
+                )
 
     def test_run_with_a_new_server_needs_the_password_wherever_the_flag_stands(self) -> None:
         for flags in (
@@ -899,20 +907,23 @@ class GatewayTests(unittest.TestCase):
                     self.assertIn("Разрешено: kalimera-deploy --resume", result.stderr)
                     self.assertIn("можно указывать вместе", result.stderr)
 
-    def test_single_commands_are_decided_as_before(self) -> None:
-        self.assertEqual(self.run_gateway("open", "--resume", "--enable-exit-warp").stdout.strip(),
+    def test_single_commands_are_decided_the_same_way(self) -> None:
+        # Одна команда и обычное применение - тоже изменения: с паролем sudo.
+        self.assertEqual(self.run_gateway("password", "--resume", "--enable-exit-warp").stdout.strip(),
                          "deploy --resume --enable-exit-warp")
-        self.assertEqual(self.run_gateway("open", "--resume").stdout.strip(), "deploy --resume")
-        refused = self.run_gateway("open", "--resume", "--enable-standby-exit")
-        self.assertEqual(refused.returncode, 2)
-        self.assertIn("только с паролем sudo", refused.stderr)
+        self.assertEqual(self.run_gateway("password", "--resume").stdout.strip(), "deploy --resume")
+        for arguments in (("--resume", "--enable-exit-warp"), ("--resume",), ("--resume", "--enable-standby-exit")):
+            refused = self.run_gateway("open", *arguments)
+            self.assertEqual((refused.returncode, refused.stdout), (2, ""), arguments)
+            self.assertIn("только с паролем sudo", refused.stderr)
+        # Просмотр остаётся без пароля.
+        self.assertEqual(self.run_gateway("open", "--attach").stdout.strip(), "deploy --attach")
 
     def test_gateway_knows_every_switch_of_the_installer(self) -> None:
         for switch in deploy.FEATURE_SWITCHES:
             other = "--disable-ru-proxy" if switch.feature != "ru-proxy" else "--disable-telegram"
             with self.subTest(flag=switch.flag):
-                tier = "password" if switch.flag in ("--enable-standby-exit", "--enable-third-exit") else "open"
-                result = self.run_gateway(tier, "--resume", switch.flag, other)
+                result = self.run_gateway("password", "--resume", switch.flag, other)
                 self.assertEqual(result.returncode, 0, result.stderr)
 
 
@@ -934,7 +945,11 @@ class DocumentationTests(unittest.TestCase):
 
 
 class ShellRoutingTests(unittest.TestCase):
-    """Функция kalimera-deploy в оболочке администратора выбирает путь с паролем sudo или без него."""
+    """Функция kalimera-deploy в оболочке администратора: запуск с новым сервером сразу идёт с паролем sudo.
+
+    Остальные запуски идут общим путём (_kalimera_admin): нужен ли форме пароль,
+    там отвечает сам шлюз.
+    """
 
     TEMPLATE = (
         Path(__file__).parents[1] / "roles" / "terminal" / "templates" / "kalimera-shell-tools.sh.j2"
@@ -948,7 +963,7 @@ class ShellRoutingTests(unittest.TestCase):
         function = self.TEMPLATE[start:self.TEMPLATE.index("\n    }\n", start) + 7]
         self.assertNotIn("{{", function)
         script = (
-            "_kalimera_admin() { printf 'без пароля\\n'; }\n"
+            "_kalimera_admin() { printf 'общий путь\\n'; }\n"
             "_kalimera_admin_password() { printf 'с паролем\\n'; }\n"
             f"{function}\n"
             f"kalimera-deploy {' '.join(shlex.quote(item) for item in arguments)}\n"
@@ -967,14 +982,17 @@ class ShellRoutingTests(unittest.TestCase):
             with self.subTest(arguments=arguments):
                 self.assertEqual(self.route(*arguments), "с паролем")
 
-    def test_other_combined_runs_need_no_password(self) -> None:
+    def test_other_runs_go_the_common_way(self) -> None:
+        # Раньше общий путь значил «без пароля». Теперь на нём уровень формы
+        # называет шлюз, и применение конфигурации тоже спрашивает пароль sudo
+        # (tests/test_audit_owner_gateway.py).
         for arguments in (
             ("--resume",),
             ("--resume", "--enable-exit-warp", "--enable-reverse-probe"),
             ("--resume", "--disable-standby-exit", "--disable-exit-warp"),
         ):
             with self.subTest(arguments=arguments):
-                self.assertEqual(self.route(*arguments), "без пароля")
+                self.assertEqual(self.route(*arguments), "общий путь")
 
 
 class VisibleErrorTests(unittest.TestCase):

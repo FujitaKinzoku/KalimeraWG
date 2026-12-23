@@ -514,7 +514,12 @@ def expand(template: str, answers: dict) -> list:
 
 
 def needs_password(argv: list, entry: bool = True) -> bool:
-    """Местные команды, которые шлюз выполняет только с паролем sudo (как в оболочке)."""
+    """Местные команды, которые выполнял только с паролем sudo шлюз прежнего выпуска.
+
+    Шлюз нынешнего выпуска называет уровень формы сам (Runner.tier): без пароля
+    он выполняет только просмотр. Этот список остаётся для сервера, где меню уже
+    обновлено (kalimera-deploy --terminal-only), а шлюз ещё прежний.
+    """
     if argv == ["controller-backup", "key"]:
         return True
     # Начало и конец плановых работ приостанавливают сообщения сервера в Telegram
@@ -570,6 +575,20 @@ class Runner:
         except OSError:
             return "refused"
         return result.stdout.decode("utf-8", "replace").strip() or "refused"
+
+    def tier(self, argv: list) -> str:
+        """Уровень местной команды по ответу шлюза: open, password, refused или пусто - шлюз прежнего выпуска.
+
+        refused - шлюз не выполнит форму ни под одним именем: пароль sudo для неё
+        не спрашивается, отказ печатает сам шлюз.
+        """
+        try:
+            result = subprocess.run([GATEWAY, "--tier", *argv], stdin=subprocess.DEVNULL, capture_output=True,
+                                    check=False, timeout=10)
+        except (OSError, subprocess.SubprocessError):
+            return ""
+        answer = result.stdout.decode("utf-8", "replace").strip()
+        return answer if answer in ("open", "password", "refused") else ""
 
     def root(self) -> bool:
         return os.geteuid() == 0
@@ -671,7 +690,10 @@ class Session:
         """(что запустить, нужен ли пароль sudo)."""
         if self.local(where):
             gateway_arguments = list(argv)
-            password = needs_password(argv, self.entry)
+            # Раньше меню знало только несколько команд с паролем, а шлюз без пароля
+            # выполнял и изменения. Теперь уровень формы называет сам шлюз.
+            tier = self.runner.tier(argv)
+            password = tier == "password" if tier else needs_password(argv, self.entry)
         else:
             gateway_arguments = ["kalimera-on", where, *argv]
             password = self.runner.classify(argv) == "admin"
@@ -2361,9 +2383,10 @@ def build_tree(s: Session) -> Node:
         "Как устроено меню",
         "Каждое действие - обычная команда KalimeraWG: меню показывает её перед запуском, и её же можно ввести "
         "вручную. Полный список команд - kalimera-help.\n"
+        "Состояние, списки и проверки идут без пароля. Изменения, профили и ссылки спрашивают пароль sudo "
+        "администратора - на любом сервере.\n"
         + ("Команды FRONT и EXIT вводятся и здесь, на ENTRY: vless-user, exit-warp или "
-           "kalimera-on front|exit|exit2|exit3 КОМАНДА. Просмотр идёт без пароля, изменения, профили и ссылки - с паролем "
-           "sudo.\n" if entry else "")
+           "kalimera-on front|exit|exit2|exit3 КОМАНДА.\n" if entry else "")
         + "Поиск: введите слово или /слово, например /подписка, /warp, /домен.")
 
     return Node("меню", children=[item for item in (

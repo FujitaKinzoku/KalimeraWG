@@ -1,21 +1,215 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
-[[ $EUID -eq 0 ]] || { echo 'Внутренняя команда должна запускаться через sudo.' >&2; exit 1; }
+# Домены формы просмотра: от одного до двухсот имён, как их принимают команды.
+view_domains() {
+    local value
+    [[ $# -ge 1 && $# -le 200 ]] || return 1
+    for value in "$@"; do
+        [[ "$value" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$ ]] || return 1
+    done
+}
+
+# Формы просмотра: состояние, списки, проверки и справка. Под именем без пароля
+# шлюз выполняет только их. Раньше под этим именем проходили любые аргументы
+# трёх десятков программ, и тот, у кого есть один SSH-ключ администратора, без
+# пароля sudo выдавал профили VPN и VLESS, менял российский прокси и
+# перезагружал каскад. Всё, чего в списке нет, считается изменением: и действие,
+# которое программа получит позже. Аргументы сверяются целиком. Список согласован
+# с формами просмотра канала ENTRY (kalimera-remote): то, что канал выполняет
+# ключом просмотра, проходит и здесь.
+view_form() {
+    local name="${1:-}" argument form
+    # Команда другого сервера: уровень её формы и сами аргументы сверяет
+    # kalimera-remote, шлюз передаёт ему свой уровень.
+    [[ "$name" != kalimera-on ]] || return 0
+    # Пустой аргумент и аргумент с пробелом в формы просмотра не входят: иначе
+    # два слова одним аргументом совпали бы с формой из двух аргументов.
+    for argument in "$@"; do
+        [[ -n "$argument" && "$argument" != *[[:space:]]* ]] || return 1
+    done
+    [[ $# -eq 0 ]] || shift
+    form="$*"
+    # Справка команды ничего не меняет.
+    case "$form" in '-h'|'--help') return 0 ;; esac
+    # Строка сравнения - имя команды, пробел и её аргументы через пробел.
+    case "$name $form" in
+        'kalimera-status '|'kalimera-status --login'|'kalimera-status --commands'|'kalimera-status --with-commands') return 0 ;;
+        # Карта каскада: одна, в JSON для меню и после полной проверки серверов.
+        'kalimera-status --'*)
+            [[ "$form" =~ ^--(cascade)(\ --(json|refresh|json\ --refresh|refresh\ --json))?$ ]] && return 0 ;;
+        'kalimera-test '|'dns-status '|'awg-health '|'awg-health --strict'|'server-audit '|'server-audit --quiet') return 0 ;;
+        'cascade-check '|'cascade-check --tsv') return 0 ;;
+        # Проверка обновляет списки пакетов и ничего не устанавливает.
+        'kalimera-updates '|'kalimera-updates check') return 0 ;;
+        'self-heal '|'self-heal status'|'f2b-reset '|'f2b-reset status'|'ssh-key-audit '|'ssh-key-audit status') return 0 ;;
+        'awg-mobile '|'awg-mobile status'|'awg-old '|'awg-old status') return 0 ;;
+        'dot-switch '|'dot-switch status'|'doh-switch '|'doh-switch status') return 0 ;;
+        'reality-dest-switch '|'reality-dest-switch status'|'reality-dest-switch list') return 0 ;;
+        'ru-domain '|'ru-domain list'|'se-domain '|'se-domain list'|'entry-domain '|'entry-domain list') return 0 ;;
+        'proxy-domain '|'proxy-domain list'|'warp-bypass '|'warp-bypass list'|'proxy-address '|'proxy-address list') return 0 ;;
+        'ru-direct-ports '|'ru-direct-ports list'|'ru-direct-ports status') return 0 ;;
+        'vpn-user list') return 0 ;;
+        # seal-status сверяет каталог в памяти с пакетом; пакет не меняется.
+        'kalimera-secretctl status'|'kalimera-secretctl verify'|'kalimera-secretctl check'|'kalimera-secretctl seal-status') return 0 ;;
+        'ru-proxy '|'ru-proxy status'|'ru-proxy traffic'|'ru-proxy traffic --hosts') return 0 ;;
+        'ru-proxy traffic '*)
+            [[ "$form" =~ ^traffic(\ --hosts)?\ --top\ [0-9]{1,5}$ || "$form" =~ ^traffic\ --top\ [0-9]{1,5}\ --hosts$ ]] && return 0 ;;
+        'ru-proxy refused'|'ru-proxy refused list'|'ru-proxy refused check'|'ru-proxy refused check --lists') return 0 ;;
+        'ru-proxy refused check '*) view_domains "${@:3}" && return 0 ;;
+        'domain-route '*)
+            local domains=()
+            for argument in "$@"; do
+                case "$argument" in
+                    --json|--no-resolve) ;;
+                    *) domains+=("$argument") ;;
+                esac
+            done
+            view_domains "${domains[@]}" && return 0 ;;
+        'transport-guard '|'transport-guard status'|'transport-guard status --json') return 0 ;;
+        'reverse-probe '|'reverse-probe status'|'reverse-probe status --json'|'reverse-probe status --report') return 0 ;;
+        'exit-warp '|'exit-warp status'|'exit-warp status --json'|'exit-warp status --report'|'exit-warp check') return 0 ;;
+        'exit-path '|'exit-path status'|'exit-path status --json'|'exit-path status --report') return 0 ;;
+        # Проверка туннеля холодного резерва и замер скорости путь трафика не меняют.
+        'exit-path check'*|'exit-path speed'*)
+            [[ "$form" =~ ^(check|speed)(\ (primary|standby|third))?$ ||
+                "$form" =~ ^check(\ (primary|standby|third))?\ --hold\ [0-9]{1,3}$ ||
+                "$form" =~ ^speed(\ (primary|standby|third))?\ --mb\ [0-9]{1,3}$ ]] && return 0 ;;
+        # Начало и конец работ программа сама выполняет только с паролем sudo.
+        'cascade-maintenance '|'cascade-maintenance status'|'cascade-maintenance status --json'|'cascade-maintenance active') return 0 ;;
+        'kalimera-settings '|'kalimera-settings --json'|'kalimera-settings --report') return 0 ;;
+        'kalimera-settings layers'|'kalimera-settings layers --all'|'kalimera-settings layers --json') return 0 ;;
+        'kalimera-settings layers '*) [[ "$form" =~ ^layers\ [A-Za-z_][A-Za-z0-9_]{0,80}$ ]] && return 0 ;;
+        'proxy-trackers '|'proxy-trackers list') return 0 ;;
+        # Проверка через SOAX и пробный запуск (--dry-run) списки не меняют.
+        'proxy-trackers check'|'proxy-trackers check '*|'proxy-trackers apply '*|'proxy-trackers remove '*)
+            local dry_run=0
+            for argument in "${@:2}"; do
+                case "$argument" in
+                    --banks|--heavy) ;;
+                    --dry-run) [[ $1 != check ]] || return 1; dry_run=1 ;;
+                    --no-check) [[ $1 == apply ]] || return 1 ;;
+                    *) return 1 ;;
+                esac
+            done
+            [[ $1 == check || $dry_run -eq 1 ]] && return 0 ;;
+        'client-direct '|'client-direct list') return 0 ;;
+        'client-direct show '*) [[ "$form" =~ ^show\ [a-z][a-z-]{0,19}$ ]] && return 0 ;;
+        'vless-user list'|'vless-user list --json'|'vless-user status'|'vless-user status --json'|'vless-user profiles') return 0 ;;
+        'vless-user bucket'|'vless-user bucket status'|'vless-user bucket window') return 0 ;;
+        'vless-user announce'|'vless-user announce show') return 0 ;;
+        # Реестр пользователей для замены FRONT установщик читает этой формой по
+        # SSH без терминала и пароль sudo при этом не передаёт.
+        'vless-user backup') return 0 ;;
+        'vless-user route --json '*) view_domains "${@:3}" && return 0 ;;
+        'vless-user route '*) view_domains "${@:2}" && return 0 ;;
+        'vless-user direct '*)
+            [[ "${2:-}" =~ ^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$ ]] || return 1
+            case "${*:3}" in ''|'show') return 0 ;; esac
+            [[ "${3:-}" == check ]] && view_domains "${@:4}" && return 0 ;;
+        'soax-auto '|'soax-auto status'|'soax-auto locations'|'soax-auto balance'|'soax-auto balance --refresh') return 0 ;;
+        'soax-auto locations '*)
+            [[ "$form" =~ ^locations\ --region\ [A-Za-z0-9_.-]{1,64}(\ --city\ [A-Za-z0-9_.-]{1,64})?$ ]] && return 0 ;;
+        'fail2ban-client status'|'fail2ban-client status sshd') return 0 ;;
+        'kalimera-deploy --summary'|'kalimera-deploy --attach'|'kalimera-deploy --journal') return 0 ;;
+        'kalimera-deploy --dns-api'|'kalimera-deploy --dns-api check') return 0 ;;
+        # Без --yes команда показывает порядок и проверяет серверы, не перезагружая.
+        'cascade-reboot '|'cascade-reboot status') return 0 ;;
+        'maintenance-time show') return 0 ;;
+{% if awg_node_role != 'entry' %}
+        # Копия зашифрована ключом восстановления, которого на этом сервере нет.
+        # После потери ENTRY владелец забирает её одним SSH-ключом: пароли sudo
+        # серверов лежат внутри самой копии.
+        'controller-backup export') return 0 ;;
+{% endif %}
+    esac
+    return 1
+}
+
+# Уровень формы команды для оболочки администратора и меню kalimera: open - шлюз
+# выполнит её без пароля, password - только с паролем sudo, refused - не выполнит
+# ни под одним именем. Раньше ответов было два, и служебная форма, форма с
+# ошибкой и команда другого сервера получали password: оболочка спрашивала пароль
+# sudo, и только после него шлюз печатал отказ. Теперь форму разбирает та же
+# ветка, что и при запуске, без вывода, и останавливается перед программой
+# (tier_query_stop). Ответ ничего не запускает и прав root не требует.
+tier_query=0
+tier_query_stop() { [[ $tier_query -eq 0 ]] || exit 0; }
+# Чем закончился разбор. Код 2 - отказ самого шлюза. Код 127 - программа не
+# найдена: отказ, только если её файла нет совсем. Установленную программу
+# администратор запустить не может (режим 0750), а управляющий репозиторий в
+# /root не видит: для них ответ даёт список просмотра.
+tier_query_answer() {
+    local code=$?
+    trap - EXIT
+    if [[ $code -eq 2 ]] || [[ $code -eq 127 && -n "$executable" && ! -e "$executable" ]]; then
+        echo refused >&3
+    elif view_form "${tier_query_form[@]}"; then
+        echo open >&3
+    else
+        echo password >&3
+    fi
+    exit 0
+}
+if [[ "${1:-}" == --tier ]]; then
+    shift
+    tier_query=1
+    tier_query_form=("$@")
+    # Вопрос задают без sudo: переменная из окружения администратора не в счёт.
+    executable=''
+    exec 3>&1 >/dev/null 2>&1
+    trap tier_query_answer EXIT
+fi
+
+[[ $tier_query -eq 1 ]] || [[ $EUID -eq 0 ]] || { echo 'Внутренняя команда должна запускаться через sudo.' >&2; exit 1; }
 command_name="${1:-}"
 [[ -n "$command_name" ]] || { echo 'Не указана команда KalimeraWG.' >&2; exit 2; }
 shift
 
 # Эта программа стоит под двумя именами. Под первым её без пароля разрешает
-# sudoers. Под вторым правила NOPASSWD нет, поэтому sudo спрашивает пароль
-# администратора: так выполняются команды, которые раскрывают секреты каскада
-# или передают рабочую учётную запись на сервер, названный в сеансе.
+# sudoers: под ним выполняются только формы просмотра. Под вторым правила
+# NOPASSWD нет, поэтому sudo спрашивает пароль администратора: так выполняются
+# изменения, выдача профилей и ссылок и команды, которые раскрывают секреты
+# каскада или передают рабочую учётную запись на сервер, названный в сеансе.
 readonly tier={{ 'password' if (security_admin_command_tier | default('open')) == 'password' else 'open' }}
 password_only() {
+    tier_query_stop
     [[ "$tier" == password ]] && return 0
     echo 'Эта команда выполняется только с паролем sudo:' >&2
     echo "  sudo {{ security_admin_password_command_path | default('/usr/local/libexec/kalimera-admin-password') }} $1" >&2
     exit 2
+}
+
+# Аргументы так, как их вводят в оболочке: слово с пробелом или особым знаком -
+# в кавычках. Нужны для строки «выполните с паролем»: её повторяют как есть.
+shell_words() {
+    local word quote="'" escaped="'\\''" text=''
+    for word in "$@"; do
+        if [[ "$word" =~ ^[A-Za-z0-9_@%+=:,./-]+$ ]]; then
+            text+=" $word"
+        else
+            text+=" '${word//$quote/$escaped}'"
+        fi
+    done
+    printf '%s' "$text"
+}
+
+# Каждая ветка ниже вызывает эту проверку перед запуском программы: форма
+# просмотра (view_form) выполняется сразу, любая другая - только с паролем sudo.
+# Без терминала шлюз не ждёт ввода, а сразу называет команду с паролем.
+{% if awg_node_role != 'entry' %}
+# На FRONT и EXIT изменение выполняет и канал ENTRY, открытый ключом изменений:
+# на ENTRY этот ключ выдаётся после пароля sudo. Оператор этого сервера
+# переменную подставить не может: sudo его окружение сбрасывает.
+{% endif %}
+view_or_password() {
+    tier_query_stop
+    [[ "$tier" == password ]] && return 0
+    view_form "$command_name" "$@" && return 0
+{% if awg_node_role != 'entry' %}
+    [[ "${KALIMERA_REMOTE_KIND:-}" == admin ]] && return 0
+{% endif %}
+    password_only "$command_name$(shell_words "$@")"
 }
 
 # Итог действия в терминале проходит через оформитель: строки получают отметки
@@ -55,6 +249,7 @@ case "$command_name" in
         if [[ $# -eq 0 ]] || [[ $# -eq 1 && $1 == status ]] || [[ $# -eq 2 && $1 == status && $2 == --json ]]; then
             executable=/usr/local/sbin/transport-guard
             [[ -x "$executable" ]] || { echo 'Команда transport-guard не установлена на этом сервере.' >&2; exit 127; }
+            view_or_password "$@"
             exec "$executable" "$@"
         fi
         echo 'Разрешено: transport-guard status' >&2
@@ -66,6 +261,7 @@ case "$command_name" in
             ''|'status'|'status --json'|'status --report')
                 executable=/usr/local/sbin/reverse-probe
                 [[ -x "$executable" ]] || { echo 'Команда reverse-probe не установлена на этом сервере: обратная проверка не включена.' >&2; exit 127; }
+                view_or_password "$@"
                 exec "$executable" "$@"
                 ;;
         esac
@@ -78,6 +274,7 @@ case "$command_name" in
             ''|'status'|'status --json'|'status --report'|'check'|'on'|'off'|'transport wireguard'|'transport masque'|'transport auto'|'account zerotrust'|'account consumer'|'account auto')
                 executable=/usr/local/sbin/exit-warp
                 [[ -x "$executable" ]] || { echo 'Команда exit-warp не установлена на этом сервере: выход через WARP не включён.' >&2; exit 127; }
+                view_or_password "$@"
                 exec "$executable" "$@"
                 ;;
         esac
@@ -95,6 +292,7 @@ case "$command_name" in
         done
         executable=/usr/local/sbin/exit-path
         [[ -x "$executable" ]] || { echo 'Команда exit-path не установлена на этом сервере.' >&2; exit 127; }
+        view_or_password "$@"
         exec "$executable" "$@"
         ;;
     cascade-maintenance)
@@ -105,7 +303,9 @@ case "$command_name" in
         # изменив. Тот же уровень даёт канал ENTRY, открытый ключом изменений: на
         # ENTRY этот ключ выдаётся после пароля sudo. Аргументы разбирает программа.
         executable={{ kalimera_maintenance_command_path | default('/usr/local/sbin/cascade-maintenance') | quote }}
-        [[ -x "$executable" ]] || { echo 'Команда cascade-maintenance не установлена на этом сервере: на ENTRY kalimera-deploy --resume' >&2; exit 127; }
+        # Форма сверяется раньше, чем наличие программы. Вопрос об уровне задаёт
+        # администратор, а для него установленная программа не исполняемая (режим
+        # 0750): иначе форма с ошибкой получала бы ответ password.
         case "${1:-status}" in
             status|start|finish|mark|active|-h|--help) ;;
             *)
@@ -113,11 +313,13 @@ case "$command_name" in
                 exit 2
                 ;;
         esac
+        [[ -x "$executable" ]] || { echo 'Команда cascade-maintenance не установлена на этом сервере: на ENTRY kalimera-deploy --resume' >&2; exit 127; }
         if [[ "$tier" == password || "${KALIMERA_REMOTE_KIND:-}" == admin ]]; then
             export KALIMERA_GATEWAY_TIER=password
         else
             export KALIMERA_GATEWAY_TIER=open
         fi
+        tier_query_stop
         exec "$executable" "$@"
         ;;
     kalimera-settings)
@@ -131,6 +333,7 @@ case "$command_name" in
                     echo 'Управляющий репозиторий не найден: слои настроек показывает контроллер каскада.' >&2
                     exit 127
                 }
+                view_or_password layers "$@"
                 cd {{ security_controller_repo_path | quote }}
                 exec {{ (security_controller_repo_path ~ '/deploy') | quote }} --settings "$@"
             fi
@@ -147,6 +350,7 @@ case "$command_name" in
         esac
         executable=/usr/local/sbin/kalimera-settings
         [[ -x "$executable" ]] || { echo 'Команда kalimera-settings не установлена на этом сервере: на ENTRY kalimera-deploy --resume' >&2; exit 127; }
+        view_or_password "$@"
         exec "$executable" "$@"
         ;;
     proxy-trackers)
@@ -183,6 +387,7 @@ case "$command_name" in
         if [[ $trackers_allowed -eq 1 ]]; then
             executable=/usr/local/sbin/proxy-trackers
             [[ -x "$executable" ]] || { echo 'Команда proxy-trackers не установлена на этом сервере.' >&2; exit 127; }
+            view_or_password "$@"
             if [[ $# -le 1 && "${1:-list}" == list && -t 1 && "${TERM:-dumb}" != dumb && -x /usr/local/sbin/kalimera-status ]]; then
                 set +e
                 "$executable" "$@" | /usr/local/sbin/kalimera-status --render 'домены трекеров'
@@ -240,6 +445,7 @@ case "$command_name" in
         if [[ $direct_allowed -eq 1 ]]; then
             executable=/usr/local/sbin/client-direct
             [[ -x "$executable" ]] || { echo 'Команда client-direct не установлена на этом сервере.' >&2; exit 127; }
+            view_or_password "$@"
             exec "$executable" "$@"
         fi
         echo 'Разрешено: client-direct list, show ГРУППА, add|del ДОМЕН... [--server], exclude|restore ДОМЕН..., apply|remove ГРУППА...|all [--server], push' >&2
@@ -259,6 +465,7 @@ case "$command_name" in
         done
         executable=/usr/local/sbin/vless-user
         [[ -x "$executable" ]] || { echo 'Команда vless-user не установлена на этом сервере.' >&2; exit 127; }
+        view_or_password "$@"
         exec "$executable" "$@"
         ;;
     soax-auto)
@@ -271,6 +478,7 @@ case "$command_name" in
                 [[ $# -eq 5 && $1 == locations && $2 == --region && $3 =~ $soax_code && $4 == --city && $5 =~ $soax_code ]]; then
             executable=/usr/local/sbin/soax-auto
             [[ -x "$executable" ]] || { echo 'Команда soax-auto не установлена на этом сервере: автонастройка SOAX не включена (kalimera-deploy --resume --enable-soax-auto).' >&2; exit 127; }
+            view_or_password "$@"
             exec "$executable" "$@"
         fi
         echo 'Разрешено: soax-auto status, run, rotate, balance [--refresh], locations [--region КОД [--city КОД]]' >&2
@@ -283,11 +491,16 @@ case "$command_name" in
         fi
         executable=/usr/local/sbin/telegram-test
         [[ -x "$executable" ]] || { echo 'Команда telegram-test не установлена на этом сервере.' >&2; exit 127; }
+        # Проверка отправляет сообщение в Telegram: это действие, а не просмотр.
+        view_or_password
         exec "$executable"
         ;;
     kalimera-status|kalimera-test|awg-health|server-audit|maintenance|update-all|vpn-user|awg-mobile|awg-old|dns-status|dot-switch|doh-switch|reality-dest-switch|ru-domain|se-domain|entry-domain|proxy-domain|warp-bypass|proxy-address|ru-proxy|ru-proxy-set|ru-direct-ports|domain-route|f2b-reset|ssh-key-audit|kalimera-secretctl|self-heal|cascade-check|kalimera-updates)
         executable="/usr/local/sbin/$command_name"
         [[ -x "$executable" ]] || { echo "Команда $command_name не установлена на этом сервере." >&2; exit 127; }
+        # Аргументы этих программ шлюз не разбирает. Раньше он передавал их все и
+        # под именем без пароля; теперь без пароля идут только формы просмотра.
+        view_or_password "$@"
         # Команды состояния и списков в терминале выводятся в общем стиле KalimeraWG:
         # разделы, выровненные строки, итог внизу. Оформляет их kalimera-status. Без
         # терминала (файл, конвейер, Ansible) и для остальных действий команда
@@ -340,6 +553,7 @@ case "$command_name" in
         ;;
     fail2ban-client)
         if [[ $# -eq 1 && $1 == status ]] || [[ $# -eq 2 && $1 == status && $2 == sshd ]]; then
+            view_or_password "$@"
             exec /usr/bin/fail2ban-client "$@"
         fi
         echo 'Разрешено: fail2ban-client status [sshd]' >&2
@@ -409,6 +623,10 @@ case "$command_name" in
             echo 'Управляющий репозиторий не найден.' >&2
             exit 127
         }
+        # Применение конфигурации, обновления и переключение функций меняют каскад.
+        # Раньше они шли без пароля; без него остались сводка, ход и журнал deploy,
+        # состояние и проверка ключа API.
+        view_or_password "$@"
         cd {{ security_controller_repo_path | quote }}
         exec {{ (security_controller_repo_path ~ '/deploy') | quote }} "$@"
 {% else %}
@@ -431,6 +649,9 @@ case "$command_name" in
             echo 'Управляющий репозиторий не найден.' >&2
             exit 127
         }
+        # Перезагрузка и её расписание - с паролем sudo; порядок, проверка без
+        # перезагрузки и состояние автоматики - без.
+        view_or_password "$@"
         cd {{ security_controller_repo_path | quote }}
         exec {{ (security_controller_repo_path ~ '/deploy') | quote }} "${reboot_args[@]}"
 {% else %}
@@ -451,6 +672,8 @@ case "$command_name" in
             echo 'Управляющий репозиторий не найден.' >&2
             exit 127
         }
+        # Создание копии записывает файл на EXIT и FRONT: это изменение.
+        view_or_password "$@"
         cd {{ security_controller_repo_path | quote }}
         exec {{ (security_controller_repo_path ~ '/deploy') | quote }} "${backup_args[@]}"
 {% else %}
@@ -460,6 +683,7 @@ case "$command_name" in
             echo 'Разрешено: controller-backup export > ФАЙЛ (забрать зашифрованную копию состояния контроллера)' >&2
             exit 2
         fi
+        view_or_password "$@"
         backup_file={{ ((awg_controller_backup_dir | default('/var/lib/kalimera/controller-backup')) ~ '/controller.kbk') | quote }}
         [[ -s "$backup_file" ]] || { echo 'Копии состояния контроллера на этом сервере нет.' >&2; exit 1; }
         if [[ -t 1 ]]; then
@@ -483,6 +707,8 @@ case "$command_name" in
             echo 'Управляющий репозиторий не найден.' >&2
             exit 127
         }
+        # Смена времени обслуживания запускает deploy на все серверы; показ - нет.
+        view_or_password "$@"
         cd {{ security_controller_repo_path | quote }}
         exec {{ (security_controller_repo_path ~ '/deploy') | quote }} "${maintenance_args[@]}"
 {% else %}
@@ -500,6 +726,7 @@ case "$command_name" in
         # из аргументов команды он не берётся: они идут после «--».
         executable=/usr/local/libexec/kalimera-remote
         [[ -x "$executable" ]] || { echo 'Команды других серверов с ENTRY ещё не установлены: выполните kalimera-deploy --resume.' >&2; exit 127; }
+        tier_query_stop
         exec "$executable" call --tier "$tier" -- "$@"
 {% else %}
         echo 'Команды других серверов каскада выполняются с ENTRY.' >&2
