@@ -831,9 +831,9 @@ class GatewayTests(unittest.TestCase):
         fake.write_text('#!/usr/bin/env bash\nprintf "client-direct %s\\n" "$*"\n', encoding="utf-8")
         fake.chmod(0o755)
 
-    def run_gateway(self, *arguments: str) -> subprocess.CompletedProcess[str]:
+    def run_gateway(self, *arguments: str, tier: str = "open") -> subprocess.CompletedProcess[str]:
         text = render(GATEWAY, awg_node_role="entry", security_controller_repo_path=str(self.root),
-                      security_admin_command_tier="open",
+                      security_admin_command_tier=tier,
                       security_admin_password_command_path="/usr/local/libexec/kalimera-admin-password")
         text = text.replace("[[ $EUID -eq 0 ]]", "true")
         text = text.replace("executable=/usr/local/sbin/client-direct\n", f"executable={self.root / 'client-direct'}\n")
@@ -843,6 +843,10 @@ class GatewayTests(unittest.TestCase):
                               timeout=30)
 
     def test_only_the_documented_forms_pass(self) -> None:
+        # Показ списка и группы идёт без пароля. Правка списка и передача его на
+        # FRONT - изменения: раньше шлюз выполнял их и под именем без пароля,
+        # теперь - только с паролем sudo.
+        views = ((), ("list",), ("show", "gov"))
         for arguments in (
             (), ("list",), ("push",), ("show", "gov"), ("add", "example.ru"), ("del", "Example.RU", "a.example.org"),
             ("add", "example.ru", "--server"), ("add", "--server", "example.ru"), ("apply", "banks", "heavy"),
@@ -850,7 +854,12 @@ class GatewayTests(unittest.TestCase):
             ("exclude", "Example.RU", "a.example.org"), ("restore", "example.ru"),
         ):
             with self.subTest(arguments=arguments):
-                result = self.run_gateway(*arguments)
+                if arguments not in views:
+                    refused = self.run_gateway(*arguments)
+                    self.assertEqual((refused.returncode, refused.stdout), (2, ""), refused.stderr)
+                    self.assertIn("только с паролем sudo", refused.stderr)
+                    self.assertIn("kalimera-admin-password client-direct " + " ".join(arguments), refused.stderr)
+                result = self.run_gateway(*arguments, tier="open" if arguments in views else "password")
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(result.stdout.strip(), " ".join(("client-direct", *arguments)).strip())
         for arguments in (
@@ -868,8 +877,8 @@ class GatewayTests(unittest.TestCase):
                 self.assertEqual((result.returncode, result.stdout), (2, ""), result.stderr)
                 self.assertIn("Разрешено: client-direct list", result.stderr)
         many = [f"d{index}.example.ru" for index in range(201)]
-        self.assertEqual(self.run_gateway("add", *many).returncode, 2)
-        self.assertEqual(self.run_gateway("add", *many[:200]).returncode, 0)
+        self.assertEqual(self.run_gateway("add", *many, tier="password").returncode, 2)
+        self.assertEqual(self.run_gateway("add", *many[:200], tier="password").returncode, 0)
 
 
 if __name__ == "__main__":

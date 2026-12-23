@@ -17,6 +17,15 @@ readonly LABEL={{ (awg_telegram_label | default('')) | string | quote }}
 # этого срока: за это время служба самовосстановления успевает её устранить и
 # сообщить об этом сама. Разовый сбой проверки тревогу не поднимает.
 readonly FAIL_DELAY={{ awg_telegram_monitor_fail_delay | default(480) | int }}
+# Проверки настроек безопасности в server-audit между минутами не меняются.
+# Раньше монитор каждую минуту выполнял аудит целиком. Теперь пройденные
+# проверки настроек он повторяет не чаще одного раза за этот срок (секунды);
+# состояние каскада (awg-health), диск, модули systemd и посторонний root-ключ
+# проверяются каждый запуск, непройденная проверка - тоже. Пока awg-health
+# находит неисправность, аудит выполняется полностью: иначе об одной
+# неисправности приходило два сообщения. Полный он и пока идёт deploy. 0 -
+# полный аудит при каждом запуске. Итог полного аудита server-audit хранит в /run.
+readonly FULL_AUDIT_SECONDS={{ (awg_telegram_monitor_full_audit_minutes | default(15) | int) * 60 }}
 # Отметка плановых работ на этом сервере (cascade-maintenance): первая строка -
 # срок в секундах эпохи. Пока срок не вышел, сервер своих сообщений не шлёт:
 # оператор сам останавливает службы и перезагружает сервер.
@@ -172,7 +181,8 @@ current=healthy
 reason=''
 audit_output=''
 security_warning=''
-if ! audit_output="$({{ awg_server_audit_path | quote }} 2>&1)"; then
+if ! audit_output="$(SERVER_AUDIT_SECURITY_INTERVAL_SECONDS="$FULL_AUDIT_SECONDS" \
+        {{ awg_server_audit_path | quote }} 2>&1)"; then
     current=failed
     # awk читает отчёт целиком и сам ограничивает число строк. Прежний выход на
     # восьмой строке FAIL закрывал канал, printf получал SIGPIPE, и при pipefail

@@ -156,7 +156,7 @@ The scenarios one by one.
 |---|---|---|
 | An EXIT stopped answering | moves foreign traffic to another EXIT; in usual-path mode moves it back after 15 minutes of stable answers | 30-40 seconds |
 | A path answers but is slow or lossy | in fastest-path mode opens a candidate, compares the paths in the same checks and moves traffic to the better one | from 3 minutes of comparison |
-| The direct tunnel to EXIT is blocked | carries the same tunnel inside TLS over TCP (the fallback transport) and changes the source port of the tunnel | about 1.5 minutes |
+| The direct tunnel to EXIT is blocked | carries the same tunnel inside TLS over TCP (the fallback transport) and changes the source port of the tunnel | about 1.5 minutes while the server address answers; when the address is silent too, the fallback transport is tried after 5 minutes |
 | An EXIT address is blocked | traffic is already on another EXIT; ENTRY names the cause in Telegram, `exit-path status` and `cascade-check`. The server is replaced with `kalimera-deploy --resume --replace-exit`: ENTRY names it with the place (`primary`, `standby`, `third`) | diagnosis in about 5 minutes |
 | No EXIT responds | routing is not changed: foreign traffic is rejected and never leaves from the ENTRY address | immediately |
 | AmneziaWG is blocked for the client | the device connects to FRONT over VLESS, in allowlist mode through a cloud CDN | the profile is issued in advance |
@@ -257,7 +257,9 @@ and the `kalimera` menu opens there.
   keys, one for viewing and one for changes
   ([security-boundary.md](security-boundary.md), in Russian).
 - **Two access levels.** Status, lists and checks need no password. Changes and
-  issuing profiles or links ask for the administrator's sudo password.
+  issuing profiles or links ask for the administrator's sudo password - on
+  every server and for every command, not only through the channel from ENTRY
+  ([commands.en.md](commands.en.md#what-runs-without-a-password-and-what-asks-for-the-sudo-password)).
 - **One configuration.** A value comes from the topmost layer that sets it:
   release, cascade, role, server, a local change on the server
   ([settings.md](settings.md), in Russian). Every full run gets a revision; a

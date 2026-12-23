@@ -26,7 +26,7 @@ UPD  доступен Xray 26.11.9, работает 26.10.31
      → на ENTRY: kalimera-deploy --resume --update-xray (с проверкой через CDN и откатом)
 ```
 
-Check again and show the full list on a server (no sudo): `kalimera-updates`.
+Check again and show the full list on a server (no sudo, no password): `kalimera-updates`.
 
 | What | Command | What happens |
 |---|---|---|
@@ -34,10 +34,13 @@ Check again and show the full list on a server (no sudo): `kalimera-updates`.
 | AmneziaWG | on ENTRY: `kalimera-deploy --resume --update-amneziawg` | updates packages on ENTRY and EXIT, verifies the cascade, rolls back on failure; client configs stay the same |
 | Xray-core | on ENTRY: `kalimera-deploy --resume --update-xray` | installs the latest stable release on FRONT with SHA-256 from GitHub, checks the uplink through the CDN, rolls back on failure |
 | sing-box | on ENTRY: `kalimera-deploy --resume --update-sing-box` | installs, on ENTRY and on every EXIT with the fallback transport, the version the current KalimeraWG release was verified with, restarts the services on the new package, brings the previous version back on failure; a plain `--resume` tells you when such a version exists; `kalimera-updates` on ENTRY reports a newer sing-box on GitHub, and it is installed only with a KalimeraWG release verified with it |
+| usque and wgcf (the exit through WARP) | on ENTRY: a plain `kalimera-deploy --resume` after moving to a new KalimeraWG release | installs, on every EXIT with the exit through WARP, the usque version pinned in the release; the WARP device is not registered again; a MASQUE tunnel that carries traffic at that moment is restarted once; there is no rollback, and when MASQUE fails the watchdog stays on WireGuard or on the direct exit. `kalimera-updates` on EXIT reports newer usque and wgcf releases on GitHub as an `INFO` line; wgcf is needed only to register a new device ([exit-warp.md](exit-warp.md#запасной-протокол-masque), in Russian) |
 
 A new AmneziaWG or Xray version is also announced in Telegram: once per version,
 with the install command. They are not updated automatically: an old version
-does not break the cascade, and a new one may need attention.
+does not break the cascade, and a new one may need attention. The `INFO` lines
+about sing-box, usque and wgcf are not sent to Telegram and do not change the
+result of the check.
 
 A component update takes a run of its own, one at a time: on failure it brings
 the previous version back. Switching cascade features on and off, on the
@@ -68,6 +71,7 @@ The cascade can be left alone for months. What happens without a human:
 | Reverse probe | every 30 seconds on EXIT and every 10 seconds on ENTRY, when enabled (`kalimera-deploy --resume --enable-reverse-probe`) | an EXIT that cannot hear ENTRY sends it short requests; the path selector counts them and records in the path failure whether they arrived and whether the answers got back. Routing is not changed. On EXIT: `reverse-probe status` ([reverse-probe.md](reverse-probe.md), in Russian) |
 | Disk swap | at deploy and at every boot | switched off when the server has enough memory |
 | Local faults | every 5 minutes | `self-heal`: the action for the exact check that failed |
+| Telegram monitor | once a minute, when enabled (`kalimera-deploy --resume --enable-telegram`) | every run: the cascade state (`awg-health --strict`), disk, systemd units, the Fail2Ban service and a foreign root SSH key; passed checks of security settings are repeated once in 15 minutes (below, "Telegram monitor") |
 | FRONT certificate | when due | certbot, saved into the encrypted bundle |
 | TLS certificate expiry | once a day | FRONT looks at the certificates served by the origin domain and the CDN domain; `cascade-check` shows the expiry of each, and with less than 10 days left gives a note with the renewal command and a Telegram message |
 | Hung kernel | at once | the server reboots itself after a panic; a hung system is rebooted by the watchdog, when the kernel has one |
@@ -126,6 +130,41 @@ minutes, the others - from 5 to 30 minutes. systemd ends a service that hangs,
 and the next timer run starts it again. Before, there was no limit: a hung
 step of nightly maintenance stopped both self-healing and the automatic reboot
 until someone stepped in.
+
+**Telegram monitor.** The monitor runs once a minute
+(`awg_telegram_monitor_interval`) and every time checks the cascade state
+(`awg-health --strict`), the disk, failed systemd units, the Fail2Ban service,
+a foreign root SSH key and swap, and on ENTRY that the client profile
+parameters for `vpn-user` are in place. The setting checks of `server-audit`
+(SSH, UFW, Fail2Ban policy and state, logs, modes of secret files, the PPA key,
+integrity of managed files, AppArmor, external listeners) do not change from
+minute to minute. The monitor used to run them every minute. Now it repeats a
+passed setting check at most once per `awg_telegram_monitor_full_audit_minutes`
+minutes: 15 by default, from 0 to 60, 0 means a full audit on every run, as
+before. A failed check is run on every run.
+
+The audit is full:
+
+- on the first monitor run after the server boots and after a deploy;
+- on every run while `awg-health --strict` finds an error or a remark;
+- while a deploy is in progress.
+
+What this changes. When a setting breaks that `awg-health` itself does not
+check (a managed file is modified, the SSH configuration, the PPA key), the
+message arrives later - up to 15 minutes. A fault that `awg-health` also sees
+(UFW, logs, Fail2Ban, the working administrator, the secret store) is reported
+at once and in one message with all its lines, as before. `server-audit` by
+hand, `cascade-check`, the login screen, nightly maintenance and `update-all`
+always run the full audit.
+
+The monitor keeps the result of the last full audit in
+`/run/awg-server-audit.security`: the file is gone after a reboot and every
+deploy drops it. One limitation: `playbooks/front.yml` run on its own sets no
+mark of a running deploy, so the first monitor run on FRONT after it may not
+repeat the passed setting checks - for one term at most. To go back to the old
+behaviour: `awg_telegram_monitor_full_audit_minutes: 0` in
+`inventory/production/group_vars/all/main.yml` and `kalimera-deploy --resume`.
+A running cascade needs no inventory change.
 
 **List of Russian networks.** Once a day ENTRY downloads the list of networks
 whose traffic leaves from its own address. A new list is not accepted if it
@@ -477,6 +516,12 @@ Restoring on a new Ubuntu 24.04 server with the same public address:
 ssh -p PORT kalimera@EXIT 'sudo -n /usr/local/libexec/kalimera-admin-command controller-backup export' > controller.kbk
 scp controller.kbk root@NEW_ENTRY:/root/
 ```
+
+This command does not ask for the sudo password, although every other change
+and every output of secrets on any server does: the server passwords are inside
+the copy itself, and after ENTRY is lost there would be nothing to ask for.
+Without the recovery key the file reveals nothing
+([security-boundary.md](security-boundary.md), in Russian).
 
 Then on the new server, with the same KalimeraWG release that made the copy:
 

@@ -58,6 +58,31 @@
       не порт запасного транспорта.
   when: entry_standby_exit_enabled | default(false) | bool
 
+# Сроки смены транспорта туннеля. Неверное значение программа заменила бы
+# прежним поведением молча; здесь ошибка видна до изменения серверов. Срок при
+# молчащем адресе - не меньше минуты, через которую транспорт меняется и так:
+# 60 - как раньше, без проверки адреса. Ранняя проверка - 0 (выключена) или от
+# минуты: по одной-двум проверкам о прямом транспорте судить нельзя.
+- name: "Проверка сроков смены транспорта туннеля"
+  ansible.builtin.assert:
+    quiet: true
+    that:
+      - entry_exit_path_transport_unreachable_seconds | string is match('^[0-9]+$')
+      - entry_exit_path_transport_unreachable_seconds | int >= 60
+      - entry_exit_path_transport_unreachable_seconds | int <= 3600
+      - entry_exit_path_transport_early_retest_seconds | string is match('^[0-9]+$')
+      - >-
+        entry_exit_path_transport_early_retest_seconds | int == 0
+        or entry_exit_path_transport_early_retest_seconds | int >= 60
+      - entry_exit_path_transport_early_retest_seconds | int <= 3600
+    fail_msg: >-
+      Сроки смены транспорта туннеля заданы неверно.
+      entry_exit_path_transport_unreachable_seconds - от 60 до 3600 секунд
+      (60 - менять транспорт через минуту без ответа, не проверяя адрес сервера).
+      entry_exit_path_transport_early_retest_seconds - 0 (путь с трафиком
+      проверяет прямой транспорт только в назначенный час) или от 60 до 3600 секунд.
+  when: entry_standby_exit_enabled | default(false) | bool
+
 # Неверные сроки программа не приняла бы молча: она выключила бы холодный
 # резерв. Здесь ошибка видна до изменения серверов. Без проверки адреса сервера
 # и на userspace-движке режима нет, и сроки не проверяются.

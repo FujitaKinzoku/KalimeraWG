@@ -79,9 +79,16 @@
   'fastest_speed_enough_mbit': entry_exit_path_fastest_speed_enough_mbit | default(0) | float,
   'fastest_speed_choice_minutes': entry_exit_path_fastest_speed_choice_minutes | default(60) | int
 } %}
-{# Цепочка, которой ENTRY закрывает у себя прямой транспорт пути на запасном. #}
-{% set transport_extra = dict({'transport_chain': transit_tls_entry_chain | default('KALIMERA-TRANSIT')},
-                              **retest_extra) if tls else {} %}
+{#
+  Цепочка, которой ENTRY закрывает у себя прямой транспорт пути на запасном, и
+  сроки смены транспорта: сколько путь с молчащим адресом сервера остаётся на
+  прямом и сколько другой путь должен отвечать на прямом до ранней проверки.
+#}
+{% set transport_extra = dict({
+  'transport_chain': transit_tls_entry_chain | default('KALIMERA-TRANSIT'),
+  'transport_unreachable_seconds': entry_exit_path_transport_unreachable_seconds | default(300) | int,
+  'transport_early_retest_seconds': entry_exit_path_transport_early_retest_seconds | default(0) | int
+}, **retest_extra) if tls else {} %}
 {#
   Причина отказа пути: переключатель проверяет адрес сервера из России и
   из-за рубежа (через второй путь) по порту, на котором EXIT отвечает отказом

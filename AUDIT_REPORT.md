@@ -6,14 +6,17 @@
 
 - Проверено: 12 областей, 389 файлов, около 113 тысяч строк исполняемого кода, шаблонов и сценариев (каждый файл читал один аудитор сразу по всем срезам), плюс статический анализ всего дерева.
 - Находок: 238. HIGH 4, MEDIUM 60, LOW 154, IMPROVEMENT 20.
-- Исправлено: 56 (HIGH 4, MEDIUM 41, LOW 11); частично: 13 (MEDIUM 9, LOW 4).
-- Открыто: 169 (MEDIUM 10, LOW 139, IMPROVEMENT 20); из них по виду: риск 88, ошибка 70, гипотеза 11.
+- Исправлено: 60 (HIGH 4, MEDIUM 45, LOW 11); частично: 16 (MEDIUM 12, LOW 4).
+- Открыто: 162 (MEDIUM 3, LOW 139, IMPROVEMENT 20); из них по виду: риск 83, ошибка 69, гипотеза 10.
 - Находок уровня CRITICAL нет. Все четыре находки уровня HIGH исправлены.
+- Из трёх открытых находок уровня MEDIUM две владелец решил не исправлять (F13, FRONT-07), третья (SECDEPS-01, ansible-core) идёт отдельным изменением.
+
+Числа - на 2026-12-23, после третьего прохода (решения владельца по десяти находкам уровня MEDIUM).
 
 | Критичность | Всего | Исправлено | Частично | Открыто |
 |---|---|---|---|---|
 | HIGH | 4 | 4 | 0 | 0 |
-| MEDIUM | 60 | 41 | 9 | 10 |
+| MEDIUM | 60 | 45 | 12 | 3 |
 | LOW | 154 | 11 | 4 | 139 |
 | IMPROVEMENT | 20 | 0 | 0 | 20 |
 
@@ -25,6 +28,7 @@
 4. **Повторный аудит изменений.** Все изменения ветки прочитал независимый рецензент; итог - в разделе «Повторный аудит изменений».
 5. **Итоговая проверка.** Полный набор тестов, статические проверки и шаги CI настоящим Ansible на изменённом дереве (TEST_REPORT.md).
 6. **Второй проход.** После первого прохода оставалось 40 находок уровня MEDIUM. 29 из них, которые можно исправить без решения владельца, без стенда и без замера, разобраны вторым проходом: шесть направлений с непересекающимися файлами, в каждом - исправление с тестом, затем чтение независимым рецензентом и доработка по его замечаниям. Итог каждого направления я проверил сам: общий прогон тестов, замер на настоящих списках российских сетей, правки на стыке направлений. Карточки - в разделе «Второй проход».
+7. **Третий проход.** По десяти оставшимся находкам уровня MEDIUM владелец принял решения 2026-12-23: две не исправлять, семь исправить, по одной (полный аудит каждую минуту) - делать реже без замера. Семь находок разобраны пятью направлениями с непересекающимися файлами по той же схеме: исправление с тестом, независимый рецензент, доработка. Разницу каждого направления я прочитал сам. Восьмая (ansible-core) вынесена в отдельное изменение. Карточки - в разделе «Третий проход».
 
 | Область | Что входит | Файлов | Строк | Находок |
 |---|---|---|---|---|
@@ -490,7 +494,7 @@
 
 ## Второй проход: находки уровня MEDIUM
 
-Разобрано 29 находок: 21 исправлено, 8 исправлено частично (что осталось и почему - в поле «Остаточные риски» карточки). Оставшиеся находки уровня MEDIUM ждут решения владельца (F13, HEALTH-05, FRONT-07, OPS-05, F9, PATH-03, остаток UI-03), стенда (SECDEPS-01, SECDEPS-03, FRONT-09) или замера (OPS-06). На рабочем каскаде ни одно исправление не проверялось.
+Разобрано 29 находок: 21 исправлено, 8 исправлено частично (что осталось и почему - в поле «Остаточные риски» карточки). После второго прохода находки уровня MEDIUM ждали решения владельца (F13, HEALTH-05, FRONT-07, OPS-05, F9, PATH-03, остаток UI-03), стенда (SECDEPS-01, SECDEPS-03, FRONT-09) или замера (OPS-06); решения приняты, итог - в разделе «Третий проход». На рабочем каскаде ни одно исправление не проверялось.
 
 ### WARP-01
 
@@ -937,6 +941,138 @@
 - Путь отметок автоперезагрузки в установщике (`CASCADE_VERIFY_DIR`) - постоянная, которая не следует переменной `awg_auto_reboot_state_dir`; экран состояния использует тот же постоянный путь.
 - После прерванного deploy очистка сохраняет в пакет записанную, но ещё не применённую конфигурацию sing-box: отметок «ждёт перезапуска» у неё нет.
 
+## Третий проход: решения владельца по находкам уровня MEDIUM
+
+После второго прохода оставалось десять находок уровня MEDIUM. Владелец решил судьбу каждой 2026-12-23.
+
+| Находка | Решение владельца | Итог |
+|---|---|---|
+| F13 | не исправлять | открыта |
+| FRONT-07 | не исправлять | открыта |
+| HEALTH-05 | исправить: сузить шлюз | исправлено |
+| OPS-05 | исправить | исправлено |
+| OPS-06 | делать полный аудит реже, без замера | исправлено |
+| FRONT-09 | исправить | исправлено |
+| PATH-03 | исправить | частично |
+| F9 | исправить | частично |
+| SECDEPS-03 | исправить | частично: на сервере не проверено |
+| SECDEPS-01 | исправить | отдельное изменение (ansible-core 2.21) |
+
+Вместе с ними по просьбе владельца закреплён sing-box 1.14.11 вместо 1.14.9 (часть находки SECDEPS-10), коммит 3049418: суммы обоих пакетов сверены с GitHub, пакет amd64 скачан и проверен настоящим Ansible (`tests/check-sing-box.yml`), запасной транспорт проверен во всех парах версий 1.14.9, 1.14.10 и 1.14.11, RU-прокси - на настоящем TUN. На работающий каскад версия приходит командой `kalimera-deploy --resume --update-sing-box`.
+
+На рабочем каскаде ни одно исправление третьего прохода не проверялось.
+
+### HEALTH-05
+
+- **Категория:** Безопасность: граница прав администратора
+- **Критичность:** MEDIUM
+- **Файлы и функции:** `roles/security/templates/kalimera-admin-command.sh.j2` (`view_form`, `view_or_password`, `password_only`, `tier_query_stop`), `roles/terminal/templates/kalimera-shell-tools.sh.j2` (`_kalimera_admin`), `roles/terminal/files/kalimera-menu.py` (`Runner.tier`), `scripts/lib/interactive_deploy.py` (`_read_front_users_over_ssh`, `front_users_refusal`)
+- **Описание:** Имя шлюза без пароля sudo передавало любые аргументы трём десяткам программ. Документация говорила, что изменения и выдача профилей требуют пароль.
+- **Первопричина:** Шлюз делил команды по программам, а не по формам вызова; деление на просмотр и изменение было только в канале с ENTRY.
+- **Условия возникновения:** Любой вход на сервер под учётной записью администратора.
+- **Последствия:** Владелец одного SSH-ключа администратора мог выпускать профили VPN и VLESS, менять прокси и перезагружать каскад: ключ давал те же права, что ключ и пароль вместе.
+- **Исправление:** Список форм просмотра закрытый: всё, чего в нём нет, выполняется только под именем `kalimera-admin-password`, где sudo спрашивает пароль. Проверка формы стоит перед каждым запуском программы. `--tier КОМАНДА` отвечает `open`, `password` или `refused` и ничего не запускает; по этому ответу оболочка и меню выбирают имя шлюза. На FRONT и EXIT изменение под именем без пароля проходит только из канала с ENTRY. При замене FRONT установщик читает реестр устройств под именем с паролем: пароль sudo берётся из Vault и уходит на стандартный ввод ssh, одной попыткой.
+- **Способ проверки:** `tests/test_audit_owner_gateway.py` (28 тестов) и классы `Health05*` в `tests/test_audit_owner_firstsecrets.py`, в том числе с настоящим OpenSSH.
+- **Результат проверки:** Не проходят на прежнем коде, проходят на новом. Существующие тесты, которые закрепляли изменения без пароля, обновлены (перечень - в разделе «Повторный аудит изменений»).
+- **Остаточные риски:** Исключение одно и оставлено намеренно: `controller-backup export` на EXIT и FRONT идёт без пароля, потому что зашифрованную копию контроллера после потери ENTRY забирают одним SSH-ключом, а пароли sudo лежат внутри неё. Настоящий sudo на стенде не запускался: вопрос пароля в терминале и чтение реестра FRONT через `sudo -S` без терминала проверены на подставном sudo. Если пароль sudo FRONT в Vault неверен, замена FRONT останавливается до изменения inventory: запасного пути через копию реестра на ENTRY нет. Сеанс, открытый до обновления, получает отказ на изменение до повторного входа.
+- **Статус:** исправлено, коммиты 62796d8 и d8161d0.
+
+### OPS-05
+
+- **Категория:** Безопасность: секреты на постоянном диске
+- **Критичность:** MEDIUM
+- **Файлы и функции:** `roles/operations/templates/vpn-user.sh.j2`, `roles/operations/templates/client-profile.params.j2`, `roles/operations/tasks/main.yml`, `roles/operations/templates/server-audit.sh.j2` (`client_profile_params_ok`, `mobile_key_not_in_programs`)
+- **Описание:** Ключ защиты заголовков профиля mobile и параметры маскировки были записаны в текст `/usr/local/sbin/vpn-user` на обычном диске; задача установки печатала их при `--diff`.
+- **Первопричина:** Параметры подставлялись в шаблон программы, а не читались из хранилища секретов.
+- **Условия возникновения:** Любой ENTRY.
+- **Последствия:** Копия диска или снимок сервера раскрывали ключ, который в остальном живёт только в хранилище секретов.
+- **Исправление:** Параметры лежат в `/etc/awg/client-profiles/{standard,old,mobile}.params` (0600, в хранилище секретов). `vpn-user` читает их при запуске и отказывает с понятным сообщением, если файлов нет или хранилище закрыто. Задача установки идёт с `no_log`. `server-audit` на ENTRY проверяет, что файлы на месте и что ключа нет в программах на диске.
+- **Способ проверки:** классы `Ops05*` в `tests/test_audit_owner_ops.py`.
+- **Результат проверки:** Не проходят на прежнем коде, проходят на новом.
+- **Остаточные риски:** Прежняя версия программы с ключом остаётся в освобождённых блоках диска и в старых снимках сервера. Обесценивает такую копию только смена ключа с повторной выдачей всех клиентов mobile; отдельной команды для этого нет. После обновления кода нужен один `kalimera-deploy --resume`. На ENTRY не проверялось.
+- **Статус:** исправлено, коммит 81b7944.
+
+### OPS-06
+
+- **Категория:** Производительность: накладные расходы наблюдения
+- **Критичность:** MEDIUM
+- **Файлы и функции:** `roles/operations/templates/telegram-monitor.sh.j2`, `roles/operations/templates/server-audit.sh.j2`
+- **Описание:** Монитор Telegram каждую минуту выполнял весь `server-audit`: проверки UFW, Fail2Ban, sshd, GPG, systemd-analyze, хранилища и суммы около ста управляемых файлов.
+- **Первопричина:** Аудит не различал проверки состояния и проверки настроек, которые между минутами не меняются.
+- **Условия возникновения:** Каждый сервер, каждая минута.
+- **Последствия:** Лишняя нагрузка на серверах с одним ядром. Не измерялась: владелец решил делать аудит реже без замера.
+- **Исправление:** Проверки настроек, прошедшие в полном аудите, повторяются не чаще раза за `awg_telegram_monitor_full_audit_minutes` минут: 15 по умолчанию, от 0 до 60, 0 - полный аудит каждую минуту, как раньше. Состояние каскада (`awg-health --strict`), диск, службы systemd, Fail2Ban, ключи root и подкачка проверяются каждую минуту. Непройденная проверка повторяется каждую минуту. Аудит полный после загрузки, во время deploy и после него, а также пока `awg-health --strict` находит ошибку или замечание.
+- **Способ проверки:** классы `Ops06*` в `tests/test_audit_owner_ops.py`.
+- **Результат проверки:** Не проходят на прежнем коде, проходят на новом.
+- **Остаточные риски:** Об изменении настройки, которую `awg-health` сам не проверяет (изменённый управляемый файл, конфигурация SSH), сообщение приходит на срок до 15 минут позже. `playbooks/front.yml`, запущенный отдельно, отметки deploy не ставит. Нагрузка до и после изменения на сервере не измерялась.
+- **Статус:** исправлено, коммит 81b7944.
+
+### FRONT-09
+
+- **Категория:** Долгая работа: рост числа брошенных сессий
+- **Критичность:** MEDIUM
+- **Файлы и функции:** `roles/front/files/kalimera-bucket.py` (`Channel.watch`, `Channel.on`, `status_lines`)
+- **Описание:** Подключение, которое телефон начал и бросил, опрашивает хранилище до перезапуска Xray. Служба канала, включённого командой, перезапускалась только после получаса без трафика.
+- **Первопричина:** Перезапуск ждал полной тишины, а предела работы службы не было.
+- **Условия возникновения:** Канал включён командой, телефоны подключены постоянно: в настоящей аварии тишины не бывает.
+- **Последствия:** Число опрашивающих сессий росло без предела: платные запросы списка, ответы 429, рост памяти до предела службы.
+- **Исправление:** Служба перезапускается не чаще раза в шесть часов в первую паузу, когда счётчик трафика не менялся три минуты; без такой паузы - через 24 часа после прошлого запуска. Перезапуск, сделанный не этой программой, отсчитывает срок заново. `vless-user bucket` показывает прошлый запуск службы и срок следующего перезапуска; `vless-user bucket on` поверх канала, работающего больше суток, предупреждает о перезапуске. Канал, разбуженный «стуком», и холодный резерв не затронуты.
+- **Способ проверки:** `Front09AbandonedSessionsRefresh` в `tests/test_audit_owner_bucketdeps.py`; стенд с настоящим Xray 26.10.31 и 26.11.9.
+- **Результат проверки:** Не проходят на прежнем коде, проходят на новом.
+- **Остаточные риски:** Перезапуск через 24 часа обрывает подключения устройств, которые в эту минуту работают через канал: устройство само связь может не вернуть, помогает выключить и включить подключение. Срок считается от запуска службы, поэтому такой перезапуск приходится на тот же час суток, в который канал включили. Сроки - постоянные программы (`REFRESH_HOURS`, `REFRESH_QUIET_SECONDS`, `REFRESH_LIMIT_HOURS`), в inventory их нет. Предел в 24 часа выбран исполнителем по предложению аудитора; владелец его отдельно не подтверждал. На настоящем бакете и с приложением Happ не проверялось.
+- **Статус:** исправлено, коммит 7c3a532.
+
+### PATH-03
+
+- **Категория:** Отказоустойчивость: выбор транспорта
+- **Критичность:** MEDIUM
+- **Файлы и функции:** `roles/entry_exit_path/files/kalimera-exit-path.py` (`choose_transport`, `watch_addresses`, `address_watched`, `direct_hold_left`, `unreachable_limit`, `early_retest`)
+- **Описание:** Путь, молчавший 60 секунд, уходил на запасной транспорт и тогда, когда молчал и адрес сервера: запасной транспорт ведёт на тот же адрес и помочь не мог. Путь с трафиком проверял прямой транспорт только в назначенный час.
+- **Первопричина:** Смена транспорта зависела от одного условия - срока молчания туннеля.
+- **Условия возникновения:** Сбой сети ENTRY или хостера EXIT на одну-три минуты.
+- **Последствия:** Каскад оставался на TLS до ночной проверки; с резервным EXIT - около часа на TLS и два лишних перехода.
+- **Исправление:** С 30-й секунды отказа проверяется адрес сервера. Адрес молчит на двух проверках подряд - путь остаётся на прямом транспорте до `entry_exit_path_transport_unreachable_seconds` (300; 60 - прежнее правило). Адрес отвечает, а туннель молчит - переход на TLS через 60 секунд, как раньше. Ранняя проверка прямого транспорта у пути с трафиком написана, но выключена: `entry_exit_path_transport_early_retest_seconds: 0`.
+- **Способ проверки:** `tests/test_audit_owner_path.py` (46 тестов).
+- **Результат проверки:** Не проходят на прежнем коде, проходят на новом; вместе с существующими тестами переключателя путей - 291 тест.
+- **Остаточные риски:** Вторая часть находки остаётся: путь с трафиком, уже ушедший на TLS, возвращается на прямой транспорт в назначенный час. Ранняя проверка выключена по моему решению: она прерывает весь зарубежный трафик на полторы-три минуты в любой час суток, и в переборе рецензента суммарный простой с ней был больше, чем без неё. Владелец может включить её настройкой (от 60 до 3600 секунд). Если проходит только TCP 443, а порт проверки адреса молчит, переход на TLS начинается через пять минут вместо одной. На каскаде не проверялось.
+- **Статус:** частично, коммит 5b79fcf.
+
+### F9
+
+- **Категория:** Безопасность: секреты на постоянном диске
+- **Критичность:** MEDIUM
+- **Файлы и функции:** `roles/runtime_secrets/templates/secretctl.py.j2` (`link`, `open_disk_files`, `names_removal_on_disk`, `wipe_unnamed`), `roles/runtime_secrets/tasks/main.yml`, `scripts/lib/interactive_deploy.py` (`closed_store_hint`)
+- **Описание:** При первой установке секреты пишутся на обычный диск, а после переноса в хранилище только удаляются: содержимое остаётся в освобождённых блоках.
+- **Первопричина:** Хранилище секретов собирается последним шагом первой установки. До этого нет пакета, из которого содержимое tmpfs восстановилось бы после перезагрузки.
+- **Условия возникновения:** Первая установка каждого сервера.
+- **Последствия:** Снимок или копия диска раскрывает секреты первой установки.
+- **Исправление:** `kalimera-secretctl link` открывает принятые файлы до удаления и, когда снятие имён дошло до диска, перезаписывает их содержимое нулями. Затирается только файл, у которого не осталось имён. Ошибка затирания link не останавливает и показывается отдельной задачей deploy. `kalimera-deploy --resume` на ENTRY с закрытым хранилищем называет причину и команду `sudo kalimera-secretctl unlock`.
+- **Способ проверки:** классы `F9*` в `tests/test_audit_owner_firstsecrets.py`; проверка блоков на настоящем ext4.
+- **Результат проверки:** Тесты затирания не проходят на прежнем коде и проходят на новом. Четыре теста - сторожевые (вторая жёсткая ссылка, повтор на работающем сервере, порядок задач роли, мастер установки) и проходят на обоих.
+- **Остаточные риски:** Предложение аудитора - писать секреты сразу в tmpfs - не выполнено. До первого сохранения хранилища пароль Vault, управляющий ключ и конфигурации служб лежат на диске: иначе перезагрузка ENTRY посреди первой установки оставила бы серверы, уже закрытые для входа по паролю, без ключа. Затирается только последняя версия файла; прежние версии, копии на стороне хостера и файловые системы с копированием при записи не затронуты; проверено только на ext4. Временный каталог Ansible на сервере остаётся на диске. Установленным серверам исправление ничего не даёт: их исходные файлы удалены раньше.
+- **Статус:** частично, коммит d8161d0.
+
+### SECDEPS-03
+
+- **Категория:** Зависимости
+- **Критичность:** MEDIUM
+- **Файлы и функции:** `roles/exit_warp/defaults/main.yml`, `roles/exit_warp/tasks/main.yml`, `roles/exit_warp/templates/kalimera-exit-warp-masque.service.j2`, `roles/operations/templates/kalimera-updates.sh.j2` (`check_warp_programs`)
+- **Описание:** Закреплённая usque 4.2.1 не содержит исправлений 4.3.0 и 5.0.0; за выпусками usque и wgcf на серверах ничего не следило.
+- **Первопричина:** Версия закреплена в роли, а проверки новых выпусков для программ EXIT не было.
+- **Условия возникновения:** EXIT с выходом через WARP и запасным протоколом MASQUE.
+- **Последствия:** По описанию разработчика: при долгой работе с переподключениями копятся соединения, сервер без сертификата принимается; на каскаде не измерялось.
+- **Исправление:** usque 5.0.0 с суммами архивов обеих архитектур (сверены с GitHub). Модуль службы с настройками по умолчанию совпадает с прежним байт в байт. Новая настройка `exit_warp_masque_require_pq` (по умолчанию `false`). Туннель MASQUE, который остался на прежней программе после прерванного deploy, перезапускает следующий запуск. `kalimera-updates` на EXIT показывает строки INFO и OK для usque и wgcf; версию usque он читает, запуская программу от пользователя nobody без привилегий.
+- **Способ проверки:** `Secdeps03UsqueRelease` в `tests/test_audit_owner_bucketdeps.py`, в том числе с настоящими архивами usque 5.0.0 (amd64, arm64) и 4.2.1; вызов чтения версии выполнен настоящим root в WSL.
+- **Результат проверки:** Не проходят на прежнем коде, проходят на новом. В `test_exit_warp` обновлены версия и суммы.
+- **Остаточные риски:** Соединение usque 5.0.0 с Cloudflare не проверялось: первое настоящее соединение MASQUE на новой версии произойдёт на рабочем EXIT. Автоматического отката нет: при отказе MASQUE сторож остаётся на WireGuard или на прямом выходе; ручной возврат на 4.2.1 описан в `docs/exit-warp.md`. Пакет QUIC в 5.0.0 не меньше 1350 байт: каналу EXIT до Cloudflare нужен MTU не меньше 1378.
+- **Статус:** частично (на сервере не проверено), коммит 35afb12.
+
+### Что осталось после третьего прохода
+
+- **F13** и **FRONT-07** владелец решил не исправлять. Карточки остаются в разделе «Открытые находки» с этой пометкой.
+- **SECDEPS-01** (ansible-core 2.18 без поддержки) исправляется отдельным изменением: переход на 2.21 меняет поведение шаблонов и вывод Ansible, ему нужен свой прогон и своя проверка.
+- Решения владельца ждут два места: предел в 24 часа у перезапуска службы канала через бакет (FRONT-09) и запасной путь для замены FRONT, когда пароль sudo в Vault неверен (HEALTH-05).
+
 ## Повторный аудит изменений
 
 Все изменения ветки (12 коммитов на тот момент) прочитал независимый рецензент, который не видел хода работы:
@@ -1007,6 +1143,43 @@
 Вывод прежний и подтверждён ещё раз: шесть замечаний уровня MEDIUM - это ошибки в исправлениях, которые
 прошли собственные тесты исполнителей. Поведение на рабочем каскаде нужно проверить после обновления;
 список проверок - в TEST_REPORT.md.
+
+### Третий проход
+
+Исправления третьего прохода в каждом из пяти направлений прочитал свой независимый рецензент по той же
+схеме. Итог: 24 замечания. 17 исправлены исполнителями при доработке, на каждое есть тест, который не
+проходит до неё. Ещё четыре закрыты после доработки: выдача реестра FRONT без пароля - отдельным шагом
+(установщик читает реестр с паролем sudo), ранняя проверка транспорта выключена по умолчанию, версия usque
+в документации исправлена, sing-box закреплён на 1.14.11. Одно оставлено намеренно как исключение
+(`controller-backup export`). Два ждут решения владельца: предел в 24 часа у перезапуска службы канала
+через бакет и запасной путь замены FRONT при неверном пароле sudo в Vault.
+
+| Направление | Находки | Замечаний | Главное из найденного рецензентом | Итог |
+|---|---|---|---|---|
+| Переключатель путей | PATH-03 | 6 | Ранняя проверка прямого транспорта, включённая по умолчанию, прерывала весь зарубежный трафик в любой час суток: в переборе рецензента простой с ней вырос с 8310 до 13350 секунд; одна молчащая проверка адреса считалась молчанием; границы настроек пропускали бесконечность | пять исправлены; раннюю проверку я выключил по умолчанию |
+| Монитор Telegram и vpn-user | OPS-06, OPS-05 | 3 | Одна неисправность давала два сообщения Telegram; пропажу файлов параметров аудит не замечал; запись состояния аудита могла лечь поверх сброса после deploy | все исправлены |
+| Шлюз администратора | HEALTH-05 | 3 | Форма `vless-user backup` осталась без пароля и отдавала реестр устройств; форма, которой шлюз отказывает, сначала спрашивала пароль; `controller-backup export` на EXIT и FRONT идёт без пароля | первое закрыто отдельным шагом, второе исправлено, третье оставлено намеренно |
+| Секреты первой установки | F9, остаток HEALTH-05 | 4 | Нули писались раньше, чем снятие имён доходило до диска: после сбоя питания файл мог остаться с именем и нулями вместо секрета; ошибку затирания deploy не показывал; закрытое хранилище называлось «не найден inventory»; у замены FRONT нет запасного пути при неверном пароле sudo | три исправлены; запасной путь - решение владельца |
+| Канал через бакет, sing-box, usque | FRONT-09, SECDEPS-03 | 8 | Перезапуск службы канала через 24 часа обрывает работающие устройства и нигде не был виден; `kalimera-updates` раз в сутки запускал стороннюю usque с правами root; текст модуля службы MASQUE менялся без нужды, и deploy перезапускал бы туннель; прерванный deploy оставлял туннель на прежней программе | пять исправлены; перезапуск теперь показывает `vless-user bucket`, сам предел - решение владельца; документация и версия sing-box закрыты после доработки |
+
+Существующие тесты, изменённые третьим проходом. Все закрепляли именно то поведение, которое меняет
+находка; ни один не ослаблен ради прохождения:
+
+- PATH-03: `test_path_diagnosis`, `test_reverse_probe` (срок ухода на запасной транспорт при молчащем
+  адресе).
+- OPS-05: `test_client_ports`, `test_interactive_deploy`, `test_transit_signature` (параметры профилей
+  искались в тексте `vpn-user`; теперь они в шаблоне файла параметров).
+- OPS-06: `test_managed_integrity_reseal` (строка проверки в `server-audit` получила пометку `rare`).
+- HEALTH-05: `test_audit_hardening`, `test_client_direct`, `test_combined_flags`, `test_controller_backup`,
+  `test_exit_warp`, `test_kalimera_menu`, `test_kalimera_remote`, `test_proxy_trackers`,
+  `test_reverse_probe`, `test_standby_exit`, `test_status_screen`, `test_vless_client_direct` (изменения
+  шли под именем шлюза без пароля).
+- FRONT-09: `test_bucket_channel` (срок «под трафиком перезапусков нет» сокращён с 24 до 23 часов: на 24-м
+  теперь действует предел).
+- sing-box и usque: `test_sing_box_update` и `test_exit_warp` (закреплённые версии и суммы).
+
+Вывод тот же, что после первых двух проходов: рецензенты нашли ошибки в исправлениях, которые прошли
+собственные тесты исполнителей. Список проверок на рабочем каскаде - в TEST_REPORT.md.
 
 ## Открытые находки
 
@@ -1236,10 +1409,10 @@ verify.yml: стойкое замечание строгой проверки с
 
 ### path: Переключатель путей ENTRY-EXIT, сторож RU-прокси, обратная проверка
 
-**PATH-03** · MEDIUM · риск · ОТКРЫТО  
+**PATH-03** · MEDIUM · риск · ЧАСТИЧНО  
 Молчание пути дольше 60 с переводит туннель на запасной транспорт и тогда, когда TLS помочь не может; путь с трафиком возвращается на прямой только в 01:00 UTC - `roles/entry_exit_path/files/kalimera-exit-path.py:1364`  
 choose_transport меняет транспорт по одному условию - 60 с без ответа, не проверяя, доступен ли адрес сервера (запасной транспорт ведёт на тот же адрес). Сбой сети ENTRY или хостера EXIT на 60-210 с оставляет пути на TLS: сторож на EXIT идёт за стуком ENTRY. Действующий путь проверит прямой только в назначенный час; с резервом - около часа на TLS и два лишних перехода.  
-Предлагаемое исправление: Перед уходом с прямого транспорта проверять адрес сервера (tcp_answer на liveness_port): менять транспорт, когда адрес отвечает, а туннель нет, либо после большего срока; для пути с трафиком назначать раннюю проверку прямого, когда прямой снова заработал у отдыхающего пути.
+Сделано: коммит 5b79fcf: пока молчит и адрес сервера, путь остаётся на прямом транспорте до пяти минут. Не сделано: ранняя проверка прямого транспорта у пути с трафиком написана, но выключена по умолчанию (`entry_exit_path_transport_early_retest_seconds: 0`), потому что прерывает весь зарубежный трафик. Карточка - в разделе «Третий проход».
 
 **PATH-04** · LOW · ошибка, прослежена аудитором по коду · ОТКРЫТО  
 Сигнал сердцебиения «вернулось» или «замолчало» теряется, если туннель проверялся меньше 10 минут назад - `roles/entry_exit_path/files/kalimera-exit-path.py:3106`  
@@ -1452,12 +1625,8 @@ Hook с set -e первой командой выполняет kalimera-secretc
 **FRONT-07** · MEDIUM · риск · ОТКРЫТО  
 Удаление пользователя не отзывает ключ бакета: удалённое устройство сохраняет полный доступ к папке канала - `roles/front/templates/vless-user.py.j2:538`  
 Один ключ S3 с правами записи, списка и удаления записан в профиль -BUCKET каждого устройства и в пакеты резервов; vless-user delete убирает только UUID и ни о чём не предупреждает, документация говорит об отзыве ключа лишь при отключении канала. Удалённое устройство может записью в sessions/ включать канал в режиме «стук», удалять объекты других устройств, заполнять бакет и видеть активность канала.  
-Предлагаемое исправление: В delete (и при снятии bucket из набора профилей) печатать предупреждение о замене ключа; добавить в установщик замену ключа бакета с пересборкой подписок и раздел в docs/bucket-channel.md. По возможности выдавать ключ с правами только на префикс папки.
-
-**FRONT-09** · MEDIUM · риск · ОТКРЫТО  
-Канал через бакет, включённый командой: брошенные сессии XDRIVE копятся, пока идёт хоть какой-то трафик - `roles/front/files/kalimera-bucket.py:580`  
-Брошенная сессия XDRIVE опрашивает хранилище до перезапуска Xray (комментарий в строках 53-57), а служба перезапускается только после 6 часов работы и 30 минут полной тишины на входе. В настоящей аварии с постоянно подключёнными телефонами тишины не бывает, и число опрашивающих сессий растёт без предела: платные запросы списка, ответы 429, рост памяти до MemoryMax.  
-Предлагаемое исправление: Перезапускать по короткому окну без изменения счётчика (2-3 шага watch) после REFRESH_HOURS и ввести жёсткий предел, например 24 часа, после которого перезапуск идёт в любом случае.
+Предлагаемое исправление: В delete (и при снятии bucket из набора профилей) печатать предупреждение о замене ключа; добавить в установщик замену ключа бакета с пересборкой подписок и раздел в docs/bucket-channel.md. По возможности выдавать ключ с правами только на префикс папки.  
+Решение владельца (2026-12-23): не исправлять.
 
 **FRONT-10** · LOW · риск · ОТКРЫТО  
 Очистка папки бакета перечисляет все объекты без предела времени и удаляет по одному - `roles/front/files/kalimera-bucket.py:453`  
@@ -1604,16 +1773,6 @@ normalize_address отклоняет только /0: принимаются 0.0
 
 ### ops: Операторские и обслуживающие программы
 
-**OPS-05** · MEDIUM · риск · ОТКРЫТО  
-Mobile HeaderProtectionKey is rendered into /usr/local/sbin/vpn-user on persistent disk - `roles/operations/templates/vpn-user.sh.j2:617`  
-vault_awg_entry_mobile_header_protection_key and all S/H/I obfuscation parameters are embedded in the vpn-user script (0750 root) on the ordinary disk, outside the tmpfs-plus-sealed-bundle model. The install task (tasks/main.yml:235-258) has no no_log, so --diff prints the key. I did not confirm where the interface config with the same key is stored on the server.  
-Предлагаемое исправление: Move the parameter blocks to a file inside the runtime-secrets directory that vpn-user reads at run time, add no_log to the template task, and add an audit check that the key value is absent from /usr/local/sbin.
-
-**OPS-06** · MEDIUM · гипотеза, нужен замер · ОТКРЫТО  
-The full server audit runs every 60 seconds on every server - `roles/operations/templates/telegram-monitor.sh.j2:166`  
-awg_telegram_monitor_interval is 60s (inventory/example/group_vars/all/main.yml:66) and every run executes the whole server-audit: awg-health --strict, three ufw status calls, several fail2ban-client calls, two sshd -T, gpg, four systemd-analyze, secretctl verify and sha256 of about a hundred managed files. Most of these checks are static between minutes. The CPU cost on 1-vCPU servers that also carry client traffic needs to be measured.  
-Предлагаемое исправление: Keep awg-health and cheap checks for the minute monitor and cache the security block of server-audit for 10-15 minutes (or add a --fast mode). Measure CPUUsageNSec of the unit before and after.
-
 **OPS-08** · LOW · риск · ОТКРЫТО  
 Package holds are released after the apt lock is dropped - `roles/operations/templates/maintenance.sh.j2:93`  
 After 'flock -u 9' the nightly run still holds amneziawg and sing-box for minutes (kalimera-updates plus up to three audits) and releases them only in the EXIT handler. An update-all started in that window clears the 'stale' holds, sets its own, and then loses them to the maintenance exit handler, which also deletes the hold record. AmneziaWG or sing-box can be upgraded outside the controlled transaction, or a hold can remain forever without a record.  
@@ -1670,11 +1829,6 @@ cascade-maintenance, client-direct and domain-route start with '#!/usr/bin/env p
 Предлагаемое исправление: Use '#!/usr/bin/python3 -I' in the three programs.
 
 ### health: Проверки состояния, самовосстановление, защита сервера, хранилище секретов
-
-**HEALTH-05** · MEDIUM · ошибка, прослежена аудитором по коду · ОТКРЫТО  
-The passwordless tier on the server itself is wider than documented: changes and profile issue need no sudo password - `roles/security/templates/kalimera-admin-command.sh.j2:288`  
-The NOPASSWD gateway forwards any arguments to 29 programs (vpn-user, ru-proxy-set, update-all, self-heal, kalimera-secretctl, ...), all vless-user forms on FRONT, kalimera-deploy --resume --disable-* and cascade-reboot --yes --force. docs/architecture.md:253-254 and the remote-channel table in docs/security-boundary.md:76 say changes and profile issue require the password; a holder of only the kalimera SSH key can issue VPN/VLESS profiles, repoint the RU proxy and reboot the cascade.  
-Предлагаемое исправление: Add to the gateway the same view/admin form classification that kalimera-remote uses and call password_only for admin forms; limit kalimera-secretctl without password to status/verify. If the current behaviour is intended, correct the two documents.
 
 **HEALTH-06** · MEDIUM · ошибка, прослежена аудитором по коду · ЧАСТИЧНО  
 Secrets of file-type mappings are rewritten to disk on every deploy; an interrupted deploy plus reboot leaves the server closed - `roles/runtime_secrets/templates/config.json.j2:32`  
@@ -1842,22 +1996,24 @@ check_tunnel меряет время TCP-подключения через ту�
 **SECDEPS-01** · MEDIUM · риск · ОТКРЫТО  
 ansible-core 2.18.18 is pinned on a release line that is out of support - `requirements.txt:1`  
 ansible-core 2.18 reached end of support on 2026-05-31 (endoflife.date/ansible-core); supported lines are 2.20, 2.21, 2.22, and the pin is also two patches behind 2.18.20. The engine runs as root on ENTRY and decrypts the Vault, so a flaw found after May 2026 will not be fixed on this line. community.general is pinned at 11.4.0 while current is 14.1.0, whose branch no longer supports ansible-core below 2.19.  
-Предлагаемое исправление: Plan a separate PR moving to ansible-core 2.20.x or 2.22.x with matching collections (ansible.posix 2.2.2, ansible.utils 6.1.1, community.general 12+), regenerate requirements.lock and rerun the template/filter tests; until then bump to 2.18.20.
+Предлагаемое исправление: Plan a separate PR moving to ansible-core 2.20.x or 2.22.x with matching collections (ansible.posix 2.2.2, ansible.utils 6.1.1, community.general 12+), regenerate requirements.lock and rerun the template/filter tests; until then bump to 2.18.20.  
+Решение владельца (2026-12-23): исправить. Идёт отдельным изменением: переход на ansible-core 2.21 (линии 2.22 нужен Python 3.13, в Ubuntu 24.04 - 3.12).
 
-**SECDEPS-03** · MEDIUM · риск · ОТКРЫТО  
+**SECDEPS-03** · MEDIUM · риск · ЧАСТИЧНО  
 usque 4.2.1 misses fixes shipped in 4.3.0 and 5.0.0 - `roles/exit_warp/defaults/main.yml:199`  
 Upstream v4.3.0 closes leaked HTTP/2 and QUIC connections on reconnect and adds a timeout to Cloudflare API requests; v5.0.0 (2026-12-13) fails closed when the endpoint sends no certificate. The pinned 4.2.1 runs the MASQUE tunnel service on EXIT for long periods with reconnects, so by the upstream notes it can accumulate connections and accept an endpoint without a certificate; the effect on the cascade was not measured.  
-Предлагаемое исправление: Verify v5.0.0 (or v4.3.0) on the stand and update version and both checksums in roles/exit_warp/defaults/main.yml and docs/upstream.md; add usque and wgcf to kalimera-updates as INFO lines.
+Сделано: коммит 35afb12: usque 5.0.0 с суммами обеих архитектур, строки usque и wgcf в `kalimera-updates` на EXIT. Не сделано: соединение usque 5.0.0 с Cloudflare на сервере не проверялось. Карточка - в разделе «Третий проход».
 
 **F13** · MEDIUM · ошибка, прослежена аудитором по коду · ОТКРЫТО  
 First SSH connection accepts any host key and sends it the root password - `scripts/lib/interactive_deploy.py:9713`  
 bootstrap_key() still runs sshpass with ssh-copy-id and StrictHostKeyChecking=accept-new; no fingerprint is shown or asked, and forget_ssh_host() removes the old pin when a server is replaced at the same address. An active on-path party during install, add or replace receives the root password and all secrets later pushed to that server.  
-Предлагаемое исправление: Fetch the host key with ssh-keyscan, show the SHA256 fingerprint and require confirmation, store it in a dedicated known_hosts file and use StrictHostKeyChecking=yes from the first connection.
+Предлагаемое исправление: Fetch the host key with ssh-keyscan, show the SHA256 fingerprint and require confirmation, store it in a dedicated known_hosts file and use StrictHostKeyChecking=yes from the first connection.  
+Решение владельца (2026-12-23): не исправлять.
 
-**F9** · MEDIUM · риск · ОТКРЫТО  
+**F9** · MEDIUM · риск · ЧАСТИЧНО  
 On first install secrets are written to disk and later only unlinked - `roles/runtime_secrets/templates/secretctl.py.j2:438`  
 link() still removes on-disk originals with unlink/rmtree after the last play, and the Vault password file is created under ~/.config/awg-iac during install (interactive_deploy.py:17238). Plaintext exists on persistent disk for the whole first deploy and remains in freed blocks; only the Ansible temp directory was moved to /run.  
-Предлагаемое исправление: Create the /run/kalimera-secrets tree and symlinks before any secret is written and write the Vault password and SSH key straight to tmpfs.
+Сделано: коммит d8161d0: файлы, принятые в хранилище, перед освобождением блоков перезаписываются нулями. Не сделано: до первого сохранения хранилища секреты первой установки лежат на диске; запись сразу в tmpfs оставила бы серверы без ключа при перезагрузке ENTRY посреди установки. Карточка - в разделе «Третий проход».
 
 **SECDEPS-04** · LOW · ошибка, прослежена аудитором по коду · ОТКРЫТО  
 The server's Shamir share is available to the admin account without a password - `roles/security/templates/kalimera-admin.sudoers.j2:12`  
@@ -1887,7 +2043,8 @@ Install is 'curl .../v4.0.0/install.sh \| bash' plus 'git clone --branch TAG', a
 **SECDEPS-10** · LOW · риск · ОТКРЫТО  
 Go 1.25.12 is from an unsupported line; several other pins lag without known advisories - `roles/awg3_transit/defaults/main.yml:15`  
 Go supports 1.26 and 1.27; 1.25 is unsupported and 1.25.13/1.25.14 with security fixes exist (go.dev/doc/devel/release); the compiler is used only for the opt-in userspace engine. Also behind: sing-box 1.14.9 vs 1.14.10, Xray v26.10.31 vs v26.11.9, amneziawg-go three tags behind (contents not confirmed), ansible.posix and ansible.utils one minor behind; wgcf 2.3.1 and amneziawg-tools are current.  
-Предлагаемое исправление: Move the Go pin to a supported line (1.26.x) with new checksums and rebuild the engine on the stand; track the other pins with the scheduled check from SECDEPS-11.
+Предлагаемое исправление: Move the Go pin to a supported line (1.26.x) with new checksums and rebuild the engine on the stand; track the other pins with the scheduled check from SECDEPS-11.  
+Сделано третьим проходом: sing-box закреплён на 1.14.11 (коммит 3049418). Остальное открыто.
 
 **SECDEPS-11** · LOW · риск · ОТКРЫТО  
 Update monitoring and CI do not cover all pins - `.github/dependabot.yml:4`  

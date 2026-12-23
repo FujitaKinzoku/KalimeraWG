@@ -109,31 +109,43 @@ class GatewayTests(unittest.TestCase):
                 self.assertIn("Разрешено:", result.stderr)
 
     def test_preferred_path_is_chosen_the_same_way_as_a_pinned_one(self) -> None:
-        # exit-path prefer - команда оператора, как exit-path use: без пароля, но
-        # без служебных аргументов.
+        # exit-path prefer - команда оператора, как exit-path use: без служебных
+        # аргументов. Обе меняют путь трафика, поэтому идут с паролем sudo; раньше
+        # шлюз выполнял их и под именем без пароля.
         tool = self.root / "exit-path"
         tool.write_text('#!/usr/bin/env bash\nprintf "exit-path %s\\n" "$*"\n', encoding="utf-8")
         tool.chmod(0o755)
-        gateway = self.gateway("open")
-        gateway.write_text(
-            gateway.read_text(encoding="utf-8").replace("/usr/local/sbin/exit-path", str(tool)), encoding="utf-8"
-        )
-
-        def call(*arguments: str) -> subprocess.CompletedProcess[str]:
-            return subprocess.run(
-                [BASH, str(gateway), "exit-path", *arguments], capture_output=True, text=True, timeout=30
+        gateways = {}
+        for tier in ("open", "password"):
+            gateways[tier] = self.gateway(tier)
+            gateways[tier].write_text(
+                gateways[tier].read_text(encoding="utf-8").replace("/usr/local/sbin/exit-path", str(tool)),
+                encoding="utf-8",
             )
 
-        for arguments in (("prefer", "standby"), ("prefer", "primary"), ("use", "standby"), ("status",)):
+        def call(tier: str, *arguments: str) -> subprocess.CompletedProcess[str]:
+            return subprocess.run(
+                [BASH, str(gateways[tier]), "exit-path", *arguments], capture_output=True, text=True, timeout=30
+            )
+
+        for arguments in (("prefer", "standby"), ("prefer", "primary"), ("use", "standby")):
             with self.subTest(arguments=arguments):
-                result = call(*arguments)
+                result = call("password", *arguments)
                 self.assertEqual((result.returncode, result.stdout), (0, f"exit-path {' '.join(arguments)}\n"))
+                refused = call("open", *arguments)
+                self.assertEqual((refused.returncode, refused.stdout), (2, ""))
+                self.assertIn("только с паролем sudo", refused.stderr)
+                self.assertIn("kalimera-admin-password exit-path " + " ".join(arguments), refused.stderr)
+        # Состояние путей - без пароля.
+        result = call("open", "status")
+        self.assertEqual((result.returncode, result.stdout), (0, "exit-path status\n"))
         for arguments in (("prefer", "standby", "--config", "/tmp/x"), ("prefer", "tick"), ("--config=/tmp/x", "prefer", "standby")):
-            with self.subTest(arguments=arguments):
-                result = call(*arguments)
-                self.assertEqual((result.returncode, result.stdout), (2, ""))
-                self.assertIn("use ПУТЬ, prefer ПУТЬ|auto, auto", result.stderr)
-                self.assertIn("ПУТЬ - primary, standby или third", result.stderr)
+            for tier in ("open", "password"):
+                with self.subTest(arguments=arguments, tier=tier):
+                    result = call(tier, *arguments)
+                    self.assertEqual((result.returncode, result.stdout), (2, ""))
+                    self.assertIn("use ПУТЬ, prefer ПУТЬ|auto, auto", result.stderr)
+                    self.assertIn("ПУТЬ - primary, standby или third", result.stderr)
 
     def test_operations_that_hand_out_secrets_need_the_password(self) -> None:
         for arguments in (
@@ -152,7 +164,21 @@ class GatewayTests(unittest.TestCase):
                 self.assertEqual(allowed.returncode, 0, allowed.stderr)
                 self.assertTrue(allowed.stdout.startswith("deploy "), allowed.stdout)
 
-    def test_everyday_operations_stay_without_a_password(self) -> None:
+    def test_everyday_views_stay_without_a_password_and_changes_do_not(self) -> None:
+        # Раньше под именем без пароля шли и обычное применение конфигурации, и
+        # обновление компонентов, и создание копии контроллера. Теперь без пароля -
+        # только просмотр; изменение выполняется под именем с паролем.
+        for arguments, expected in (
+            (("kalimera-deploy", "--summary"), "deploy --summary"),
+            (("kalimera-deploy", "--attach"), "deploy --attach"),
+            (("kalimera-deploy", "--journal"), "deploy --journal"),
+            (("cascade-reboot", "status"), "deploy --cascade-reboot-status"),
+            (("maintenance-time", "show"), "deploy --maintenance-show"),
+        ):
+            with self.subTest(arguments=arguments):
+                result = self.run_gateway("open", *arguments)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.strip(), expected)
         for arguments, expected in (
             (("kalimera-deploy", "--resume"), "deploy --resume"),
             (("kalimera-deploy", "--resume", "--update-sing-box"), "deploy --resume --update-sing-box"),
@@ -160,7 +186,11 @@ class GatewayTests(unittest.TestCase):
             (("controller-backup",), "deploy --controller-backup"),
         ):
             with self.subTest(arguments=arguments):
-                result = self.run_gateway("open", *arguments)
+                refused = self.run_gateway("open", *arguments)
+                self.assertEqual((refused.returncode, refused.stdout), (2, ""))
+                self.assertIn("только с паролем sudo", refused.stderr)
+                self.assertIn("/usr/local/libexec/kalimera-admin-password " + " ".join(arguments), refused.stderr)
+                result = self.run_gateway("password", *arguments)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(result.stdout.strip(), expected)
 

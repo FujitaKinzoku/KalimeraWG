@@ -460,7 +460,8 @@ the command it is about to run.
   `kalimera-status --cascade`, or the first screen of the menu.
 - **Commands of other servers.** `vless-user`, `exit-warp` and
   `kalimera-on front|exit|exit2|exit3 COMMAND` are typed on ENTRY. Viewing needs
-  no password; changes ask for the sudo password.
+  no password; changes, profiles and links ask for the sudo password - on
+  every server.
 - **One configuration.** Every run gets a revision and every server keeps its
   mark, so a server that is behind shows up in `cascade-check` and on the map.
   `kalimera-deploy --journal` shows what was applied and when,
@@ -495,7 +496,7 @@ Russian). Commands by task: [docs/commands.en.md](docs/commands.en.md).
 |---|---|
 | Secrets | on the servers Shamir 2-of-N plus AES-256-GCM, plaintext in memory only; in the repository and on the controller, Ansible Vault |
 | Boot | services wait for a quorum of key shares and check pinned SSH host keys; a modified secret bundle does not start |
-| Access | key-only SSH for a dedicated administrator, root disabled; commands that reveal secrets or change the composition of the cascade ask for the sudo password |
+| Access | key-only SSH for a dedicated administrator, root disabled; only status, lists and checks run without a password, while changes, issuing profiles or links and printing secrets ask for the sudo password |
 | Network | default-deny UFW; the EXIT tunnel port is open to the ENTRY address only; clients cannot reach each other or the private networks behind the servers |
 | Leaks | foreign traffic never leaves from the ENTRY address, even when no EXIT responds; clients get DNS only from the cascade resolver |
 | Logs | journald, Fail2Ban and login accounting live in memory only; UFW and DNS logs, shell history and core dumps are disabled |

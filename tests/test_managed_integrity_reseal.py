@@ -418,11 +418,13 @@ class ManifestWiringTests(unittest.TestCase):
 
     def test_server_audit_reports_the_same_check_as_a_failure(self) -> None:
         # Код возврата check, который проверяют тесты выше, server-audit и вслед за
-        # ним cascade-check показывают как FAIL.
+        # ним cascade-check показывают как FAIL. Пометка rare: пройденную проверку
+        # минутный монитор Telegram повторяет не каждый запуск (решение по OPS-06);
+        # для остальных запусков аудита она ничего не меняет.
         audit = (TEMPLATES / "server-audit.sh.j2").read_text(encoding="utf-8")
         self.assertIn(
             "record 'целостность управляемых файлов подтверждена' "
-            "{{ awg_managed_integrity_path | quote }} check\n",
+            "rare {{ awg_managed_integrity_path | quote }} check\n",
             audit,
         )
 

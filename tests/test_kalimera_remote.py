@@ -106,12 +106,33 @@ class FakeGateway:
         self.path.write_text(text, encoding="utf-8")
         self.path.chmod(0o755)
 
-    def run(self, *arguments: str, data: bytes = b"") -> subprocess.CompletedProcess:
-        return subprocess.run([BASH, str(self.path), *arguments], capture_output=True, input=data, timeout=30)
+    def run(self, *arguments: str, data: bytes = b"", kind: str = "") -> subprocess.CompletedProcess:
+        # kind - каким ключом ENTRY открыт канал: его сообщает шлюзу kalimera-remote
+        # на FRONT и EXIT. Без него шлюз запущен оператором самого сервера.
+        environment = dict(os.environ, KALIMERA_REMOTE_KIND=kind) if kind else None
+        return subprocess.run([BASH, str(self.path), *arguments], capture_output=True, input=data, timeout=30,
+                              env=environment)
 
     def accepts(self, *arguments: str) -> bool:
-        result = self.run(*arguments)
+        """Принимает ли шлюз форму, пришедшую по каналу ENTRY.
+
+        Изменение шлюз под именем без пароля выполняет только по ключу изменений,
+        поэтому форма запускается так, как её запускает программа канала: с видом
+        ключа, который канал даёт этой форме.
+        """
+        result = self.run(*arguments, kind=channel_kind(list(arguments)))
         return result.returncode == 0 and result.stdout.decode("utf-8").startswith(arguments[0])
+
+
+CHANNEL: dict = {}
+
+
+def channel_kind(argv: list) -> str:
+    """Вид ключа, с которым канал выполняет форму на сервере: admin или view (как в serve)."""
+    if not CHANNEL:
+        CHANNEL.update(program("front"))
+    verdict = CHANNEL["classify"](argv) if CHANNEL["valid_arguments"](argv) else None
+    return verdict[0] if verdict else "view"
 
 
 VIEW = (

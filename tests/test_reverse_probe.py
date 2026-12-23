@@ -867,8 +867,10 @@ class GatewayTests(unittest.TestCase):
             tool = Path(folder) / "reverse-probe"
             tool.write_text('#!/bin/sh\necho "run:$*"\n', encoding="utf-8")
             tool.chmod(0o755)
-            script = 'command_name=reverse-probe\ncase "$command_name" in\n' + self.branch().replace(
-                "/usr/local/sbin/reverse-probe", str(tool)) + "esac\n"
+            # Здесь проверяется разбор аргументов ветки. Нужен ли форме пароль sudo,
+            # решает общая функция шлюза: её проверяет tests/test_audit_owner_gateway.py.
+            script = ('view_or_password() { :; }\ncommand_name=reverse-probe\ncase "$command_name" in\n'
+                      + self.branch().replace("/usr/local/sbin/reverse-probe", str(tool)) + "esac\n")
             for arguments, code, text in (
                 ([], 0, "run:\n"), (["status"], 0, "run:status\n"), (["status", "--json"], 0, "run:status --json\n"),
                 (["status", "--report"], 0, "run:status --report\n"),
@@ -883,7 +885,7 @@ class GatewayTests(unittest.TestCase):
             self.assertEqual(result.returncode, 127)
             self.assertIn("обратная проверка не включена", result.stderr)
 
-    def test_deploy_flags_are_allowed_without_the_sudo_password(self) -> None:
+    def test_deploy_flags_are_known_to_the_gateway(self) -> None:
         for flag in ("--enable-reverse-probe", "--disable-reverse-probe"):
             self.assertIn(f"'--resume {flag}'|", self.GATEWAY)
             self.assertIn(f"{flag},", self.GATEWAY)
@@ -1710,10 +1712,13 @@ class TextTests(ReverseCase):
             text, r"Запросы от сервера +запросов нет: EXIT слышит ENTRY и не отправляет их; последний \d+ (с|мин) назад"
         )
         # Сведения обратной проверки замечанием в итоговой рамке не становятся.
-        # Единственное замечание - трафик ещё на резервном пути.
+        # Замечаний два: трафик ещё на резервном пути, а основной путь ответил
+        # через запасной транспорт. Адрес его сервера молчал шесть минут: первые
+        # пять туннель оставался на прямом, к восстановлению он пробовал TLS.
         box = text[text.index("┌"):]
         self.assertIn("WARN  exit-path: зарубежный трафик идёт через резервный EXIT", box)
-        self.assertEqual(box.count("│ ! "), 1)
+        self.assertIn("основной EXIT: туннель идёт запасным транспортом", " ".join(box.split()))
+        self.assertEqual(box.count("│ ! "), 2)
         self.assertNotIn("запросы обратной проверки", box)
 
     def test_live_failure_is_a_row_of_the_path_on_the_screen(self) -> None:

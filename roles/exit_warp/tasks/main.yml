@@ -82,6 +82,12 @@
         or (ansible_architecture in exit_warp_masque_packages
             and exit_warp_masque_packages[ansible_architecture].url is match('^https://github.com/Diniboy1123/usque/releases/download/')
             and exit_warp_masque_packages[ansible_architecture].checksum is match('^sha256:[0-9a-f]{64}$'))
+      # Ключ --require-pq появился в usque 5.0.0. Прежняя версия с ним не
+      # запускается: служба MASQUE перезапускалась бы без конца.
+      - >-
+        not (exit_warp_masque_enabled | bool)
+        or not (exit_warp_masque_require_pq | bool)
+        or (exit_warp_masque_version | string) is version('5.0.0', '>=')
       - exit_warp_masque_retry_wireguard_seconds | int >= 1
       # Возврат с MASQUE на WireGuard: сроки, служебный интерфейс, его таблица,
       # правило (exit_warp_rule_priority + 4) и UDP-порт.
@@ -695,6 +701,33 @@
     - exit_warp_enabled | bool
     - exit_warp_masque_enabled | bool
     - exit_warp_masque_binary is changed or exit_warp_masque_unit is changed
+
+# Перезапуск выше видит только то, что изменилось в этом же запуске. Если прошлый
+# deploy поставил новую usque и остановился до этого места, повторный запуск
+# программу уже не менял, и работающий туннель оставался на прежней до смены
+# протокола или перезагрузки. Поэтому, как у Xray на FRONT, время появления
+# программы на месте (%Z) сравнивается со временем запуска службы: запущенная
+# раньше перезапускается. Службу, перезапущенную выше, и остановленную службу
+# эта задача не трогает.
+- name: Перезапуск туннеля MASQUE, который работает на прежней программе usque
+  ansible.builtin.shell:
+    cmd: |
+      set -Eeuo pipefail
+      /usr/bin/systemctl is-active --quiet {{ exit_warp_masque_service_name | quote }} || exit 0
+      started="$(/usr/bin/systemctl show --timestamp=unix --property=ActiveEnterTimestamp --value {{ exit_warp_masque_service_name | quote }})"
+      started="${started#@}"
+      [[ "$started" =~ ^[0-9]+$ && "$started" -gt 0 ]] || exit 0
+      [[ "$(stat -c %Z {{ exit_warp_masque_path | quote }})" -gt "$started" ]] || exit 0
+      /usr/bin/systemctl try-restart {{ exit_warp_masque_service_name | quote }}
+      echo restarted
+  args:
+    executable: /bin/bash
+  register: exit_warp_masque_outdated
+  changed_when: "'restarted' in exit_warp_masque_outdated.stdout"
+  when:
+    - awg_node_role == 'exit'
+    - exit_warp_enabled | bool
+    - exit_warp_masque_enabled | bool
 
 # --- Включено, но MASQUE выключен: снять службу и программу usque ---
 

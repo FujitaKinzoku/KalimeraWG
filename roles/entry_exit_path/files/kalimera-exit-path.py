@@ -410,6 +410,8 @@ WORKS_DEFAULT_MINUTES = 60
 WORKS_MAX_MINUTES = 720
 WORKS_CLOCK_SLACK_SECONDS = 300
 REASON_RETEST = "проверка прямого транспорта"
+# Проверка пути с трафиком раньше назначенного часа (см. early_retest).
+REASON_EARLY_RETEST = "проверка прямого транспорта: на другом сервере он снова работает"
 REASON_TRANSPORT_DRILL = "учебный переход на запасной транспорт"
 REASON_TRANSPORT_DRILL_END = "учебный переход на запасной транспорт завершён"
 IPTABLES = ("iptables", "-w", "10")
@@ -540,6 +542,27 @@ class Config:
         self.liveness_check_seconds = int(document.get("liveness_check_seconds", 3600))
         # Ответ проверки старше этого срока до начала отказа ничего не доказывает.
         self.liveness_valid_seconds = int(document.get("liveness_valid_seconds", 10800))
+        # Запасной транспорт ведёт на тот же адрес сервера и помогает, только когда
+        # не проходит сам туннель. Путь, у которого вместе с туннелем молчит и адрес
+        # сервера, остаётся на прямом транспорте до этого срока (см. раздел
+        # "Транспорт туннеля"). Срок не больше transport_fail_seconds - адрес перед
+        # сменой транспорта не проверяется, как раньше.
+        self.transport_unreachable_seconds = self._load_seconds(
+            document, "transport_unreachable_seconds", 300, self.transport_fail_seconds,
+            "срок прямого транспорта при молчащем адресе сервера задан неверно: адрес перед "
+            "сменой транспорта не проверяется",
+        )
+        # Путь с трафиком на запасном транспорте проверяет прямой раньше назначенного
+        # часа, когда другой путь вернулся на прямой и отвечает на нём столько секунд
+        # подряд (см. early_retest). 0 - только в назначенный час, как раньше.
+        # Без настройки ранней проверки нет: она прерывает связь днём, и включает
+        # её владелец каскада.
+        self.transport_early_retest_seconds = self._load_seconds(
+            document, "transport_early_retest_seconds", 0, 0,
+            "срок ранней проверки прямого транспорта задан неверно: путь с трафиком "
+            "проверяет прямой только в назначенный час",
+            zero=True,
+        )
         self.diagnosis_after_seconds = int(document.get("diagnosis_after_seconds", 120))
         # Через сколько секунд причина проверяется повторно, пока не подтверждена,
         # и как часто потом.
@@ -642,6 +665,29 @@ class Config:
             return max(0, int(self.paths[name].get("keepalive") or 0))
         except (TypeError, ValueError):
             return 0
+
+    def _load_seconds(
+        self, document: dict, key: str, default: int, off: int, problem: str, zero: bool = False
+    ) -> int:
+        """Необязательный срок в секундах; неверное значение выключает только своё правило.
+
+        Границы те же, что проверяет роль: от минуты до часа; zero - допустим и
+        ноль. Роль другое значение не пропустит, но config.json могли править
+        вручную. Без этих границ срок в миллиард секунд навсегда оставил бы путь
+        с молчащим адресом на прямом транспорте, а срок в секунду начинал бы
+        раннюю проверку по первому же ответу другого пути.
+        """
+        raw = document.get(key, default)
+        try:
+            if isinstance(raw, bool):
+                raise ValueError
+            value = int(raw)
+            if not (60 <= value <= 3600 or (zero and value == 0)):
+                raise ValueError
+        except (TypeError, ValueError, OverflowError):
+            self.problems.append(problem)
+            return off
+        return value
 
     def _load_cold(self, document: dict) -> bool:
         """Прочитать сроки холодного резерва; False, если включить его нельзя."""
@@ -841,6 +887,16 @@ def empty_state(names: tuple[str, ...] = (PRIMARY, STANDBY)) -> dict:
                 "retest_at": 0,
                 "retest_now": False,
                 "transport_drill_until": 0,
+                # Когда проверка адреса сервера напрямую в последний раз молчала,
+                # пока путь не отвечал на прямом транспорте (молчанием считаются
+                # две проверки подряд), и когда молчала последняя, если после неё
+                # адрес ещё не отвечал; когда путь ушёл с прямого транспорта, на
+                # котором работал; когда путь с трафиком в последний раз прерывал
+                # связь проверкой прямого: ранней, плановой или по команде.
+                "address_silent_at": 0,
+                "address_miss_at": 0,
+                "direct_lost_at": 0,
+                "early_retest_at": 0,
                 # Адрес прямого транспорта, с которым путь работал: по его смене
                 # видно, что сервер заменён.
                 "direct_endpoint": None,
@@ -1446,12 +1502,33 @@ def primary_may_return(cfg: Config, state: dict, now: int) -> bool:
 #
 #   * путь перестал отвечать - через transport_fail_seconds пробуется следующий
 #     транспорт; только что выбранному даётся transport_trial_seconds;
+#   * с прямого транспорта, на котором путь работал, он уходит не вслепую.
+#     Запасной транспорт ведёт на тот же адрес сервера и помогает, только когда
+#     не проходит сам туннель. Поэтому адрес сервера проверяется напрямую, тем
+#     же соединением, что и для причины отказа. Отвечает - транспорт меняется,
+#     как раньше. Молчит, хотя до отказа отвечал, - путь остаётся на прямом до
+#     transport_unreachable_seconds и только потом пробует запасной: молчание
+#     порта проверки ещё не значит, что закрыт и порт запасного транспорта.
+#     Раньше минута без связи у ENTRY или у хостера EXIT переводила туннель в
+#     TLS: сторож на EXIT шёл за стуком ENTRY, и каскад оставался на запасном
+#     транспорте, хотя UDP никто не закрывал;
 #   * путь на запасном транспорте время от времени проверяет прямой: пока не
 #     несёт трафик - каждые transport_retest_seconds, иначе в назначенный час
 #     или по команде exit-path retest, потому что проверка прерывает связь;
+#   * путь с трафиком проверяет прямой и раньше назначенного часа, когда прямой
+#     транспорт снова заработал у другого пути, потерявшего его в то же время
+#     (см. early_retest);
 #   * прямой транспорт на любом сервере предпочтительнее запасного;
 #   * пока путь идёт запасным транспортом, прямой закрыт и на ENTRY: иначе
 #     пакеты EXIT возвращали бы туннель на прямой (см. closed_transport_rules).
+
+# Пути, которые ушли с прямого транспорта не дальше стольких секунд друг от
+# друга, потеряли его по общей причине: сбой сети ENTRY или блокировка UDP.
+COMMON_LOSS_SECONDS = 600
+# Ранняя проверка прямого транспорта у пути с трафиком - не раньше этого срока
+# после предыдущей проверки, прервавшей его связь, будь то ранняя, плановая или
+# по команде: она прерывает связь, а неудачная - на несколько минут.
+EARLY_RETEST_SPACING_SECONDS = 6 * 3600
 
 
 def transport_rank(cfg: Config, state: dict, name: str) -> int:
@@ -1476,6 +1553,202 @@ def retest_due(cfg: Config, state: dict, name: str, now: int) -> bool:
     )
 
 
+def early_retest(cfg: Config, state: dict, name: str, now: int) -> tuple[int, str] | None:
+    """Ранняя проверка прямого транспорта у пути, который несёт трафик на запасном.
+
+    Возвращает, через сколько секунд она начнётся и какой путь дал для неё повод;
+    None - ранней проверки не будет, прямой проверится в назначенный час.
+
+    Путь с трафиком проверял прямой только в назначенный час: проверка прерывает
+    связь. После сбоя, который увёл на запасной транспорт все пути сразу, каскад
+    оставался на нём до ночи, а при резерве около часа шёл через TLS и дважды
+    менял путь: резерв возвращался на прямой через полчаса, трафик уходил на
+    него и потом обратно. Теперь возврат другого пути на прямой транспорт -
+    повод проверить его и здесь, не дожидаясь ночи. Повод действует, только если
+    оба пути ушли с прямого транспорта в одно время, то есть по общей причине: у
+    пути, прямой транспорт которого закрыт только ему, проверка оборвала бы связь
+    зря. Трафик на время проверки остаётся на пути, как и в назначенный час.
+    """
+    wait = cfg.transport_early_retest_seconds
+    entry = state["paths"][name]
+    lost = int(entry.get("direct_lost_at") or 0)
+    if (
+        wait <= 0
+        # Час не задан: проверку пути с трафиком оператор оставил за командой.
+        or cfg.transport_retest_hour is None
+        # Самый быстрый путь: трафик сам уходит на путь с прямым транспортом.
+        or cfg.fastest
+        or state["active"] != name
+        or transport_rank(cfg, state, name) == 0
+        or int(entry["fail"]) > 0
+        or not lost
+        or now - int(entry.get("early_retest_at") or 0) < EARLY_RETEST_SPACING_SECONDS
+        # Идут плановые работы на сервере другого пути: запаса сейчас нет, и
+        # перерыв связи на пути с трафиком некстати.
+        or cfg.works
+    ):
+        return None
+    best: tuple[int, str] | None = None
+    for other in cfg.others(name):
+        there = state["paths"][other]
+        names = cfg.transport_names(other)
+        # Трафик стоит на резерве, а на прямой вернулся обычный путь: трафик уйдёт
+        # на него по правилу возврата, прерывать связь здесь незачем.
+        if other == cfg.preferred:
+            continue
+        if (
+            not names
+            or there.get("transport") != names[0]
+            or not there.get("transport_ok")
+            or there.get("cold")
+            or not path_is_healthy(state, other)
+        ):
+            continue
+        its_lost = int(there.get("direct_lost_at") or 0)
+        # Общая причина: оба пути ушли с прямого транспорта в одно время. И другой
+        # путь вернулся на прямой уже после того, как этот в последний раз менял
+        # транспорт: после неудачной проверки тот же повод второй раз не действует.
+        if (
+            not its_lost
+            or abs(its_lost - lost) > COMMON_LOSS_SECONDS
+            or int(there.get("transport_since") or 0) <= int(entry.get("transport_since") or 0)
+        ):
+            continue
+        left = max(0, int(there["healthy_since"]) + wait - now)
+        if best is None or left < best[0]:
+            best = (left, other)
+    # До плановой проверки меньше часа: она пройдёт в назначенный час. Ранняя
+    # перед самой плановой дала бы два перерыва связи с разницей в час, если
+    # прямой транспорт этому пути ещё закрыт. Час считается от времени, когда
+    # ранняя началась бы: статус не обещает проверку, которая не начнётся.
+    if best is not None and (
+        time.gmtime(now + best[0] + 3600).tm_hour == cfg.transport_retest_hour
+    ):
+        return None
+    return best
+
+
+def unreachable_limit(cfg: Config, entry: dict, now: int) -> int:
+    """Сколько секунд путь с молчащим адресом сервера остаётся на прямом транспорте."""
+    limit = cfg.transport_unreachable_seconds
+    # В окне проверки туннеля холодного резерва - не дольше одной попытки. Окно
+    # рассчитано на попытку на каждом транспорте и возврат на первый: с полным
+    # сроком запасной не получал бы своей попытки, путь заканчивал бы окно на
+    # нём, и проверка вернувшегося сервера начиналась бы с запасного транспорта.
+    if int(entry.get("check_until") or 0) > now:
+        limit = min(limit, cfg.transport_trial_seconds)
+    return limit
+
+
+def address_watched(cfg: Config, state: dict, name: str, now: int) -> bool:
+    """Спрашивать ли на этой проверке адрес сервера пути напрямую (см. watch_addresses)."""
+    entry = state["paths"][name]
+    names = cfg.transport_names(name)
+    since, started = failing_since(entry), entry.get("fail_since")
+    if (
+        not names
+        or entry.get("transport") != names[0]
+        or not entry.get("transport_ok")
+        or int(entry["fail"]) == 0
+        or since is None
+        or started is None
+        or entry.get("cold")
+        or int(entry.get("transport_drill_until") or 0)
+        or planned_silence(cfg, state, name)
+        or not diagnosis_enabled(cfg, name)
+        or cfg.transport_unreachable_seconds <= cfg.transport_fail_seconds
+    ):
+        return False
+    # Молчание проверки что-то значит, только если до отказа она отвечала: порт
+    # мог закрыть межсетевой экран хостера. Без прежнего ответа адрес не
+    # спрашивается, и транспорт меняется, как раньше.
+    seen = int(entry.get("direct_ok_at") or 0)
+    if (
+        entry.get("evidence_address") != str(cfg.paths[name]["server_address"])
+        or seen <= 0
+        or int(started) - seen > cfg.liveness_valid_seconds
+    ):
+        return False
+    # Начиная с половины срока: к решению уже известно, молчал ли адрес. Иначе
+    # сбой, который кончился за секунды до решения, выглядел бы как «адрес
+    # отвечает, туннель нет».
+    return cfg.transport_fail_seconds // 2 <= now - since < unreachable_limit(cfg, entry, now)
+
+
+def watch_addresses(cfg: Config, state: dict, now: int) -> None:
+    """Проверить напрямую адреса серверов путей, которые не отвечают на прямом транспорте.
+
+    Записывается только молчание: по нему choose_transport оставляет путь на
+    прямом транспорте (direct_hold_left).
+    """
+    names = [name for name in cfg.names if address_watched(cfg, state, name, now)]
+    if not names:
+        return
+    # Все сразу: молчащий адрес ждёт весь срок, а проверка путей идёт раз в 10 с.
+    with ThreadPoolExecutor(max_workers=len(names)) as pool:
+        answers = list(
+            pool.map(
+                lambda name: tcp_answer(
+                    None, str(cfg.paths[name]["server_address"]), cfg.liveness_port, cfg.probe_timeout
+                ),
+                names,
+            )
+        )
+    for name, answer in zip(names, answers):
+        entry = state["paths"][name]
+        since = int(failing_since(entry) or 0)
+        if answer != "silent":
+            entry["address_miss_at"] = 0
+            continue
+        # Одна молчащая проверка - ещё не молчание адреса: на линии с потерями
+        # так выглядят два потерянных подряд пакета. Молчанием считаются две
+        # проверки подряд, как у сердцебиения холодного резерва. Если считать и
+        # одну, то при закрытом UDP и потерях она раз за разом оставляла бы путь
+        # на прямом ещё на минуту: запасной транспорт пробовался бы через пять
+        # минут вместо одной, хотя адрес большей частью отвечает.
+        repeated = int(entry.get("address_miss_at") or 0) >= since
+        entry["address_miss_at"] = now
+        if not repeated:
+            continue
+        if int(entry.get("address_silent_at") or 0) < since:
+            log(
+                f"{cfg.label(name)}: вместе с туннелем не отвечает и адрес сервера; запасной "
+                "транспорт ведёт на тот же адрес, туннель остаётся на прямом до "
+                f"{format_age(unreachable_limit(cfg, entry, now))} без ответа"
+            )
+        entry["address_silent_at"] = now
+
+
+def direct_hold_left(cfg: Config, state: dict, name: str, now: int) -> int:
+    """Сколько ещё секунд неотвечающий путь остаётся на прямом транспорте, потому
+    что молчит и адрес его сервера; 0 - не остаётся."""
+    entry = state["paths"][name]
+    names = cfg.transport_names(name)
+    since = failing_since(entry)
+    if (
+        not names
+        or entry.get("transport") != names[0]
+        or not entry.get("transport_ok")
+        or int(entry["fail"]) == 0
+        or since is None
+        or entry.get("cold")
+    ):
+        return 0
+    silent = int(entry.get("address_silent_at") or 0)
+    # Адрес молчал на этой самой проверке, и молчание ещё не подтверждено
+    # (watch_addresses): это не молчание адреса, но и не ответ. Решение ждёт
+    # следующей проверки. Так бывает, когда адрес впервые спрошен уже после
+    # срока, например сразу после deploy.
+    unconfirmed = int(entry.get("address_miss_at") or 0) == now
+    # Молчание, замеченное до этого отказа, к нему не относится. Адрес, который
+    # снова отвечает, ещё минуту считается молчавшим: связь вернулась, и туннель
+    # поднимется сам. Без этого срока путь уходил бы на запасной транспорт в ту
+    # самую проверку, когда сбой кончился: туннель проверяется раньше адреса.
+    if not unconfirmed and (silent < int(since) or now - silent >= cfg.transport_fail_seconds):
+        return 0
+    return max(0, int(since) + unreachable_limit(cfg, entry, now) - now)
+
+
 def choose_transport(cfg: Config, state: dict, name: str, now: int) -> tuple[str, str]:
     """Каким транспортом идти пути. Причина пуста, если транспорт прежний."""
     entry = state["paths"][name]
@@ -1496,10 +1769,17 @@ def choose_transport(cfg: Config, state: dict, name: str, now: int) -> tuple[str
                 since = max(int(since), int(entry.get("woken_at") or 0))
             limit = cfg.transport_trial_seconds
         if since is not None and now - int(since) >= limit:
+            # Адрес сервера тоже молчит: запасной транспорт до него не дойдёт.
+            if direct_hold_left(cfg, state, name, now) > 0:
+                return current, ""
             return names[(names.index(current) + 1) % len(names)], "путь не отвечает"
         return current, ""
-    if current != names[0] and retest_due(cfg, state, name, now):
-        return names[0], REASON_RETEST
+    if current != names[0]:
+        if retest_due(cfg, state, name, now):
+            return names[0], REASON_RETEST
+        early = early_retest(cfg, state, name, now)
+        if early is not None and early[0] <= 0:
+            return names[0], REASON_EARLY_RETEST
     return current, ""
 
 
@@ -1646,6 +1926,10 @@ def sync_transport_firewall(cfg: Config, state: dict) -> bool:
 def manage_transports(cfg: Config, state: dict, now: int) -> None:
     held = deploy_in_progress(cfg, now)
     managed: list[str] = []
+    # До решений о транспорте: отвечает ли адрес сервера у путей, которые молчат
+    # на прямом. Во время deploy транспорт не меняется, и спрашивать незачем.
+    if not held:
+        watch_addresses(cfg, state, now)
     for name in cfg.names:
         names = cfg.transport_names(name)
         if not names:
@@ -1674,6 +1958,9 @@ def manage_transports(cfg: Config, state: dict, now: int) -> None:
                     "retest_now": False,
                     "healthy_since": None,
                     "transport_drill_until": 0,
+                    # Когда прямой транспорт потерял прежний сервер, к новому не
+                    # относится (early_retest).
+                    "direct_lost_at": 0,
                 }
             )
         entry["direct_endpoint"] = direct
@@ -1728,10 +2015,25 @@ def manage_transports(cfg: Config, state: dict, now: int) -> None:
             # закрывающие прямой транспорт, снимаются ниже, уже после смены порта.
             if target == names[0]:
                 renew_source_port(cfg, state, name, now)
+            # Путь ушёл с прямого транспорта, на котором работал: по этому времени
+            # видно, какие пути потеряли прямой вместе (early_retest). Учение -
+            # не потеря: отметка снимается, и возврат с учения поводом не станет.
+            if previous == names[0] and reason == REASON_TRANSPORT_DRILL:
+                entry["direct_lost_at"] = 0
+            elif previous == names[0] and previous_worked:
+                entry["direct_lost_at"] = now
+            # Отметку ставит любая проверка, прервавшая связь пути с трафиком:
+            # ранняя, плановая и по команде. Если бы её ставила только ранняя,
+            # через полчаса после неудачной плановой проверки в 01:00 шла бы ещё
+            # и ранняя: два перерыва связи за сорок минут.
+            if reason == REASON_EARLY_RETEST or (
+                reason == REASON_RETEST and state["active"] == name
+            ):
+                entry["early_retest_at"] = now
             # Плановая проверка прямого транспорта и конец учения прерывают путь
             # намеренно. Срок - попытка на прямом, возврат на запасной и время,
             # за которое сторож на EXIT снова его откроет.
-            if reason in (REASON_RETEST, REASON_TRANSPORT_DRILL_END):
+            if reason in (REASON_RETEST, REASON_EARLY_RETEST, REASON_TRANSPORT_DRILL_END):
                 entry["trial_until"] = now + 2 * cfg.transport_trial_seconds + 60
             # Устойчивость пути считается заново: на новом транспорте он ещё не отвечал.
             entry.update(
@@ -1756,7 +2058,7 @@ def manage_transports(cfg: Config, state: dict, now: int) -> None:
             # занимала весь срок службы, проверку обрывал systemd, и транспорт так
             # и не менялся - на каждой следующей проверке всё повторялось.
             if previous_worked and reason not in (
-                REASON_RETEST, REASON_TRANSPORT_DRILL, REASON_TRANSPORT_DRILL_END
+                REASON_RETEST, REASON_EARLY_RETEST, REASON_TRANSPORT_DRILL, REASON_TRANSPORT_DRILL_END
             ):
                 cfg.pending_notices.append(message)
     # Сначала правила, потом адрес пира: пакет EXIT, пришедший между ними, вернул
@@ -6321,6 +6623,14 @@ def transport_text(cfg: Config, state: dict, name: str, now: int) -> str:
             "следующей проверке)"
         )
     if current == names[0]:
+        # Путь молчит, а запасной транспорт не пробуется: без этой строки статус
+        # не объяснял бы, чего ждёт переключатель.
+        held = direct_hold_left(cfg, state, name, now)
+        if held > 0:
+            return (
+                f"транспорт: {label}; адрес сервера тоже молчит, запасной транспорт ведёт "
+                f"на тот же адрес и пробуется через {format_age(held)}"
+            )
         return f"транспорт: {label}"
     text = f"транспорт: {label} (запасной), {format_age(now - int(entry['transport_since']))}"
     return f"{text}; {retest_note(cfg, state, name, now)}"
@@ -6337,6 +6647,17 @@ def retest_note(cfg: Config, state: dict, name: str, now: int) -> str:
         wait = due - now
         when = "при следующей проверке" if wait <= 0 else f"через {format_age(wait)}"
         return f"прямой проверится {when}"
+    # Ранняя проверка прерывает связь: статус называет её заранее. Во время
+    # плановых работ её нет (early_retest), а отметку работ в настройки загружает
+    # только сама проверка путей. Команда status читает отметку здесь: иначе
+    # статус и cascade-check до конца работ обещали бы проверку, которой не будет.
+    early = None if read_works(cfg, now)[0] else early_retest(cfg, state, name, now)
+    if early is not None:
+        when = "при следующей проверке" if early[0] <= 0 else f"через {format_age(early[0])}"
+        return (
+            f"прямой проверится {when}: на другом сервере ({cfg.label(early[1])}) он снова "
+            "работает; связь на время проверки прервётся"
+        )
     if cfg.transport_retest_hour is None:
         return "прямой проверяется по команде exit-path retest"
     return (
@@ -6893,7 +7214,8 @@ def report_rows(cfg: Config, state: dict, mode: str, now: int) -> list[tuple[str
                 (
                     "WARN",
                     # Проходит ли прямой сейчас, неизвестно: путь мог уйти на
-                    # запасной и из-за минутного отказа сервера. Это покажет проверка.
+                    # запасной и из-за отказа сервера на пять минут. Это покажет
+                    # проверка.
                     f"{cfg.label(name)}: туннель идёт запасным транспортом "
                     f"({cfg.transport_label(name, entry['transport'])}); "
                     f"{retest_note(cfg, state, name, now)}",
@@ -6976,9 +7298,21 @@ def command_use(cfg: Config, args: argparse.Namespace) -> int:
     # запасным транспортом, и сравнивали его с другим как прямой.
     if state["active"] == args.path and transport_rank(cfg, state, args.path) > 0:
         label = cfg.transport_label(args.path, state["paths"][args.path]["transport"])
+        # Закреплённый путь тоже проверяет прямой раньше назначенного часа
+        # (early_retest): «только раз в сутки» для него было бы неправдой.
+        often = "только раз в сутки"
+        if (
+            cfg.transport_early_retest_seconds > 0
+            and cfg.transport_retest_hour is not None
+            and not cfg.fastest
+        ):
+            often = (
+                "раз в сутки, а раньше - только если другой сервер снова отвечает на прямом "
+                f"{format_age(cfg.transport_early_retest_seconds)} подряд"
+            )
         print(
             f"Этот путь сейчас идёт запасным транспортом ({label}): он медленнее прямого. "
-            "Пока путь несёт трафик, прямой сам проверяется только раз в сутки; проверить "
+            f"Пока путь несёт трафик, прямой сам проверяется {often}; проверить "
             "сейчас: exit-path retest (связь прервётся до трёх минут)."
         )
     return 0 if state["active"] == args.path else 1

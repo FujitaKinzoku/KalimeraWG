@@ -1661,7 +1661,8 @@ def command_catalogue() -> list[tuple[str, list[tuple[str, str]]]]:
             ("kalimera-status --cascade", "карта каскада: путь трафика, серверы, управление, проблемы по серверам", True),
             ("kalimera-status --cascade --refresh", "то же после полной проверки всех серверов", entry),
             ("kalimera-status --login", "короткий экран, который показывается при входе", True),
-            ("kalimera-help", "этот справочник команд сервера", True),
+            ("kalimera-help", "этот справочник команд сервера; состояние, списки и проверки идут без пароля, "
+                              "изменения, профили и ссылки спрашивают пароль sudo", True),
             ("kalimera-test", "полная проверка с учётом роли текущего сервера", True),
             ("awg-health --strict", "строгая проверка туннелей, маршрутов, DNS и UFW", True),
             ("server-audit", "службы, диск, systemd, UFW, Fail2Ban и целостность файлов", True),

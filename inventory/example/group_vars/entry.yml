@@ -138,14 +138,14 @@ entry_force_ru_domains: []
 entry_force_exit_domains: []
 entry_direct_domains: []
 
-entry_sing_box_version: "1.14.9"
+entry_sing_box_version: "1.14.11"
 entry_sing_box_packages:
   x86_64:
-    url: https://github.com/SagerNet/sing-box/releases/download/v1.14.9/sing-box_1.14.9_linux_amd64.deb
-    checksum: sha256:3fd806089fce5c9a157513b52791e504ca2a4d3a939b7af47bf7678d78c76a0c
+    url: https://github.com/SagerNet/sing-box/releases/download/v1.14.11/sing-box_1.14.11_linux_amd64.deb
+    checksum: sha256:804509e76b4c4b5fe75cf17c016a2f9849233f0482811e86a99097be678653e6
   aarch64:
-    url: https://github.com/SagerNet/sing-box/releases/download/v1.14.9/sing-box_1.14.9_linux_arm64.deb
-    checksum: sha256:ac6ef0100cd012a770a5d127fa2555bd0d18b0a783cedde8a6ddb044dde516f0
+    url: https://github.com/SagerNet/sing-box/releases/download/v1.14.11/sing-box_1.14.11_linux_arm64.deb
+    checksum: sha256:e809c9c06dad30bdfc26733dfab90c9aa15c5109288cb0a1fbb388e6dde91bb5
 entry_ru_tun_stack: gvisor
 entry_ru_endpoint_independent_nat: true
 entry_soax_server: proxy.soax.com

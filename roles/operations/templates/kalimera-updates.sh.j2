@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Проверка и установка обновлений ядра, AmneziaWG и Xray-core; на ENTRY ещё
 # сообщение о новой версии sing-box.
+# На EXIT с выходом через WARP - сообщение о новых версиях usque и wgcf.
 # Найденное обновление - это не ошибка и не предупреждение: строка UPD
 # сообщает, что доступно и какой командой это применить. Ничего не
 # устанавливается автоматически; состояние живёт только в RAM (/run).
@@ -21,6 +22,16 @@ readonly NOTIFIER={{ awg_telegram_monitor_path | default('/usr/local/sbin/awg-te
 readonly NOTIFIED_DIR={{ awg_telegram_monitor_state_dir | default('/var/lib/awg-telegram-monitor') | quote }}
 {% if awg_node_role == 'entry' %}
 readonly SING_BOX_RELEASES_API={{ kalimera_updates_sing_box_releases_api | quote }}
+{% endif %}
+{% if awg_node_role == 'exit' %}
+# Программы выхода через WARP (роль exit_warp): usque держит туннель MASQUE, wgcf
+# регистрирует устройство. wgcf свою версию не сообщает, поэтому WGCF_VERSION -
+# версия, закреплённая в выпуске KalimeraWG, из которого настроен сервер.
+readonly USQUE_BINARY={{ exit_warp_masque_path | default('/usr/local/libexec/kalimera/usque') | quote }}
+readonly USQUE_RELEASES_API={{ kalimera_updates_usque_releases_api | default('https://api.github.com/repos/Diniboy1123/usque/releases/latest') | quote }}
+readonly WGCF_BINARY={{ exit_warp_wgcf_path | default('/usr/local/libexec/kalimera/wgcf') | quote }}
+readonly WGCF_VERSION={{ exit_warp_wgcf_version | default('') | quote }}
+readonly WGCF_RELEASES_API={{ kalimera_updates_wgcf_releases_api | default('https://api.github.com/repos/ViRb3/wgcf/releases/latest') | quote }}
 {% endif %}
 {% if awg_node_role == 'front' %}
 readonly XRAY_BINARY={{ front_xray_binary_path | default('/usr/local/bin/xray') | quote }}
@@ -401,6 +412,61 @@ check_sing_box() {
 }
 {% endif %}
 
+{% if awg_node_role == 'exit' %}
+# Номер последнего выпуска проекта на GitHub без буквы v. Пусто, если GitHub не
+# ответил или в ответе не номер версии.
+latest_release() {
+    local latest
+    latest="$(curl -fsS --max-time 15 \
+        -H 'Accept: application/vnd.github+json' "$1" 2>/dev/null |
+        python3 -I -c 'import json, sys; print(json.load(sys.stdin).get("tag_name", ""))' 2>/dev/null || true)"
+    latest="${latest#v}"
+    [[ ! "$latest" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || printf '%s\n' "$latest"
+}
+
+# usque и wgcf ставятся версией, закреплённой в выпуске KalimeraWG, поэтому новая
+# версия здесь - сведение (INFO), как sing-box на ENTRY: итог проверки она не
+# меняет и в Telegram не уходит. Раньше за их выпусками не следил никто: usque
+# отстала на два выпуска с исправлениями, и на сервере об этом ничего не
+# говорило. Без программы на сервере (выход через WARP выключен или устройство
+# не регистрировалось) строки нет и запроса к GitHub нет.
+check_warp_programs() {
+    local installed latest
+    if [[ -x "$USQUE_BINARY" ]]; then
+        # usque - сторонняя программа: роль exit_warp запускает её только с
+        # урезанными правами. Версию она называет так же - от пользователя nobody,
+        # без привилегий и без права их получить: иначе эта проверка раз в сутки
+        # давала бы ей все права root. Первая строка вывода - «usque version: v5.0.0».
+        installed="$(setpriv --reuid=nobody --regid=nogroup --clear-groups --inh-caps=-all --no-new-privs \
+            "$USQUE_BINARY" version 2>/dev/null | awk 'NR == 1 { print $3 }' || true)"
+        installed="${installed#v}"
+        if [[ "$installed" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            latest="$(latest_release "$USQUE_RELEASES_API")"
+            if [[ -z "$latest" ]]; then
+                record INFO usque "usque $installed; новые версии не проверены: GitHub недоступен"
+            elif version_gt "$latest" "$installed"; then
+                record INFO usque "usque $installed; вышел $latest: установится с выпуском KalimeraWG, проверенным с этой версией (на ENTRY: kalimera-deploy --resume)"
+            else
+                record OK usque "usque $installed актуален"
+            fi
+        fi
+    fi
+    # wgcf нужен только при регистрации устройства: зарегистрированный сервер его
+    # больше не скачивает, и файл на нём может быть прежней версии. Поэтому строка
+    # говорит о версии, закреплённой в выпуске, и установки не обещает.
+    if [[ -x "$WGCF_BINARY" && "$WGCF_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+        latest="$(latest_release "$WGCF_RELEASES_API")"
+        if [[ -z "$latest" ]]; then
+            record INFO wgcf "wgcf: в выпуске KalimeraWG закреплён $WGCF_VERSION; новые версии не проверены: GitHub недоступен"
+        elif version_gt "$latest" "$WGCF_VERSION"; then
+            record INFO wgcf "wgcf: в выпуске KalimeraWG закреплён $WGCF_VERSION; вышел $latest - нужен только при регистрации нового устройства WARP"
+        else
+            record OK wgcf "wgcf: в выпуске KalimeraWG закреплён $WGCF_VERSION, новее нет"
+        fi
+    fi
+}
+{% endif %}
+
 {% if awg_node_role == 'front' %}
 check_xray() {
     local installed latest
@@ -686,6 +752,9 @@ run_checks() {
 {% endif %}
 {% if awg_node_role == 'entry' %}
         check_sing_box
+{% endif %}
+{% if awg_node_role == 'exit' %}
+        check_warp_programs
 {% endif %}
 {% if awg_node_role == 'front' %}
         check_xray

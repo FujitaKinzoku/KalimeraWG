@@ -15,7 +15,12 @@ Type=simple
 # -S: без IPv6 внутри туннеля, на серверах каскада он выключен. Маршруты usque
 # не создаёт: таблицу, правила и межсетевой экран ведёт сторож. Без --persist
 # интерфейс исчезает вместе со службой.
-ExecStart={{ exit_warp_masque_path }} nativetun -c {{ exit_warp_masque_config_path }} -n {{ exit_warp_interface }} -P {{ exit_warp_masque_port | int }} -S -m {{ exit_warp_mtu | int }} --always-reconnect
+{# --require-pq (только постквантовый обмен ключами) добавляет
+   exit_warp_masque_require_pq; usque знает ключ с версии 5.0.0. Пояснение - в
+   комментарии шаблона, а не в тексте модуля: изменённый текст модуля для deploy -
+   повод перезапустить работающий туннель, а без этой настройки менять в модуле
+   нечего. #}
+ExecStart={{ exit_warp_masque_path }} nativetun -c {{ exit_warp_masque_config_path }} -n {{ exit_warp_interface }} -P {{ exit_warp_masque_port | int }} -S -m {{ exit_warp_mtu | int }} --always-reconnect{{ ' --require-pq' if (exit_warp_masque_require_pq | default(false) | bool) else '' }}
 Restart=on-failure
 RestartSec={{ exit_warp_masque_restart_seconds | int }}
 TimeoutStopSec=10

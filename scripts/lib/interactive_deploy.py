@@ -7642,7 +7642,74 @@ def _front_replacement_state_root() -> Path:
     return Path.home() / ".local" / "share" / "awg-iac" / "production" / "front-replacement"
 
 
-def _read_front_users_over_ssh(host_vars: dict[str, object]) -> dict[str, object]:
+# Реестр пользователей действующего FRONT - имя, UUID и режим каждого устройства.
+# Раньше установщик читал его под именем шлюза без пароля, и ради этого форма
+# vless-user backup оставалась открытой: реестр получал тот, у кого есть один
+# SSH-ключ администратора. Теперь реестр читается под именем шлюза с паролем.
+# Пароль sudo уходит стандартным вводом ssh, как при проверке пароля на первом
+# входе (SUDO_PASSWORD_CHECK_COMMAND): терминал для этого не нужен. С ключом -k
+# sudo читает пароль сам и при запомненном входе: до программы он не доходит.
+FRONT_USERS_PASSWORD_COMMAND = (
+    "env LC_ALL=C sudo -k -S -p '' /usr/local/libexec/kalimera-admin-password vless-user backup"
+)
+# Прежний вызов. У сервера выпуска до 3.11.0 имени шлюза с паролем нет, а под
+# этим именем шлюз прежних выпусков выполняет любую форму vless-user.
+FRONT_USERS_OPEN_COMMAND = "sudo -n /usr/local/libexec/kalimera-admin-command vless-user backup"
+_VAULT_REFERENCE_RE = re.compile(r"\{\{\s*(vault_[A-Za-z0-9_]+)\s*\}\}")
+
+
+def front_sudo_password(host_vars: dict[str, object], production: Path, vault_password: Path) -> str:
+    """Пароль sudo пользователя, которым установщик входит на этот FRONT; пусто - его нет.
+
+    Берётся то значение Vault, с которым на этом сервере выполняет sudo Ansible
+    (ansible_become_password): у рабочего администратора это пароль kalimera, до
+    перехода на него - пароль первоначального пользователя. Пароль другой учётной
+    записи серверу не предлагается: отказ sudo считается неудачной попыткой входа.
+    """
+    reference = _VAULT_REFERENCE_RE.fullmatch(str(host_vars.get("ansible_become_password") or "").strip())
+    if reference is None:
+        return ""
+    try:
+        document = yaml.safe_load(
+            vault_cipher(vault_password).decrypt((production / "group_vars" / "all" / "vault.yml").read_bytes())
+        )
+    except Exception:  # noqa: BLE001 - Vault не открылся: реестр читается прежним способом
+        return ""
+    value = document.get(reference.group(1)) if isinstance(document, dict) else None
+    return value if isinstance(value, str) else ""
+
+
+def front_users_refusal(result: subprocess.CompletedProcess, user: str) -> tuple[str, str]:
+    """Почему сервер не отдал реестр под именем шлюза с паролем: вид отказа и пояснение.
+
+    Вид «wrong» - sudo не принял пароль; пустой вид - причина неизвестна. Пояснение
+    есть и тогда: с пустым пояснением отказ замены не называл ни сервер, ни то,
+    что реестр запрашивался двумя способами.
+    Ответ сервера не печатается: по нему только выбирается одна из известных причин.
+    """
+    lowered = ((result.stdout or "") + (result.stderr or "")).lower()
+    if any(marker in lowered for marker in ("incorrect password", "try again", "no password was provided")):
+        return "wrong", f"пароль sudo пользователя {user} из Vault не подошёл"
+    if "command not found" in lowered:
+        return "absent", "имени шлюза с паролем на сервере нет (выпуск до 3.11.0)"
+    if any(marker in lowered for marker in ("is not in the sudoers file", "is not allowed to", "may not run sudo")):
+        return "denied", f"sudo не разрешает пользователю {user} имя шлюза с паролем"
+    if any(marker in lowered for marker in ("a terminal is required", "must have a tty", "no tty present")):
+        return "terminal", "sudo на сервере требует терминал"
+    return "", "под именем шлюза с паролем сервер реестр не отдал"
+
+
+def _read_front_users_over_ssh(
+    host_vars: dict[str, object],
+    production: Path,
+    vault_password: Path,
+    refused: list[str] | None = None,
+) -> dict[str, object]:
+    """Прочитать реестр пользователей действующего FRONT.
+
+    refused - список, куда попадает пояснение, если sudo сервера не принял пароль
+    из Vault: тот же пароль вызывающий больше этому серверу не предлагает.
+    """
     host = str(host_vars.get("ansible_host", ""))
     user = str(host_vars.get("ansible_user", "kalimera"))
     port = int(host_vars.get("ansible_port", 22))
@@ -7652,22 +7719,58 @@ def _read_front_users_over_ssh(host_vars: dict[str, object]) -> dict[str, object
             Path.home() / ".ssh" / "awg-iac-production",
         )
     )
-    result = subprocess.run(
-        [
-            require_command("ssh"),
-            "-o", "BatchMode=yes",
-            "-o", "ConnectTimeout=15",
-            "-o", "ConnectionAttempts=1",
-            "-o", "StrictHostKeyChecking=yes",
-            "-i", identity,
-            "-p", str(port),
-            f"{user}@{host}",
-            "sudo -n /usr/local/libexec/kalimera-admin-command vless-user backup",
-        ],
-        text=True,
-        capture_output=True,
-        check=False,
-    )
+    ssh = [
+        require_command("ssh"),
+        "-o", "BatchMode=yes",
+        "-o", "ConnectTimeout=15",
+        "-o", "ConnectionAttempts=1",
+        "-o", "StrictHostKeyChecking=yes",
+        "-i", identity,
+        "-p", str(port),
+        f"{user}@{host}",
+    ]
+    password = front_sudo_password(host_vars, production, vault_password)
+    reason = "" if password else "пароля sudo этого сервера в Vault нет"
+    result: subprocess.CompletedProcess | None = None
+    if password:
+        # Попытка с паролем ровно одна, без повтора: каждый отказ sudo сервер
+        # считает неудачным входом, а несколько подряд блокируют учётную запись.
+        result = subprocess.run(
+            [*ssh, FRONT_USERS_PASSWORD_COMMAND],
+            input=password + "\n",
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            capture_output=True,
+            check=False,
+        )
+        if result.returncode != 0:
+            kind, reason = front_users_refusal(result, user)
+            if kind == "wrong" and refused is not None:
+                refused.append(reason)
+    # Сервер прежнего выпуска, сервер без пароля в Vault и пароль, который не
+    # подошёл: реестр читается прежним вызовом. Заменяемый FRONT мог давно не
+    # обновляться, и замену это останавливать не должно. Код 255 - ssh сам не
+    # вошёл на сервер: прежний вызов идёт тем же входом и кончился бы так же.
+    if result is None or result.returncode not in (0, 255):
+        result = subprocess.run(
+            [*ssh, FRONT_USERS_OPEN_COMMAND],
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        if result.returncode == 0:
+            print(
+                f"Прежний FRONT ({host}): {reason}. "
+                "Реестр пользователей прочитан прежним способом, без пароля sudo."
+            )
+    if result.returncode not in (0, 255) and reason:
+        fail(
+            f"Не удалось получить реестр пользователей со старого FRONT ({host}): {reason}, а прежним "
+            "способом, без пароля sudo, сервер реестр не отдал. Замена остановлена до изменения inventory. "
+            "Новый FRONT ставится и без прежнего сервера, из копии на ENTRY: "
+            "kalimera-deploy --resume --restore-front"
+        )
     if result.returncode != 0:
         fail(
             "Не удалось получить зашифрованный реестр пользователей со старого "
@@ -7838,10 +7941,14 @@ def prepare_front_replacement(production: Path, vault_password: Path) -> bool:
     old_public_ipv4 = resolve_single_public_ipv4(
         str(old_host_vars.get("ansible_host", "")), "Адрес действующего FRONT"
     )
-    users_state = _read_front_users_over_ssh(old_host_vars)
+    password_refused: list[str] = []
+    users_state = _read_front_users_over_ssh(old_host_vars, production, vault_password, password_refused)
     vless_pair: dict[str, str] | None = None
     if bool(front_vars.get("front_vless_encryption_enabled", True)):
-        vless_pair = read_front_vless_encryption_pair(production, vault_password)
+        # Пару читает Ansible с тем же паролем sudo из Vault. Пароль, который
+        # сервер только что не принял, второй раз ему не предлагается.
+        if not password_refused:
+            vless_pair = read_front_vless_encryption_pair(production, vault_password)
         if vless_pair:
             print(
                 "Пара VLESS Encryption действующего FRONT прочитана: выданные "
@@ -14032,6 +14139,36 @@ def read_runtime_secrets_config() -> dict | None:
     return config if isinstance(config, dict) else None
 
 
+def closed_store_hint(vault_password: Path) -> str:
+    """Что делать, если пароль Vault лежит в закрытом хранилище секретов ENTRY; иначе пусто.
+
+    На ENTRY, который сам управляет каскадом, пароль Vault - ссылка в хранилище в
+    памяти. После перезагрузки хранилище открывает служба; если она не сработала
+    (другие серверы не ответили) или ещё не установлена (первая установка
+    прервана сразу после переноса секретов в хранилище), ссылка никуда не ведёт.
+    Установщик отвечал на это «Не найден production inventory или внешний пароль
+    Ansible Vault», хотя пароль цел и лежит в зашифрованном пакете.
+    """
+    config = read_runtime_secrets_config()
+    if config is None or not vault_password.is_symlink() or vault_password.exists():
+        return ""
+    runtime_root = Path(str(config.get("runtime_root", "")))
+    try:
+        target = Path(os.readlink(vault_password))
+    except OSError:
+        return ""
+    if not runtime_root.is_absolute() or not target.is_relative_to(runtime_root):
+        return ""
+    if (runtime_root / ".unlocked").is_file():
+        return ""
+    return (
+        "Пароль Ansible Vault лежит в хранилище секретов ENTRY, а хранилище закрыто: после "
+        "перезагрузки оно не открылось. Пароль не потерян, он в зашифрованном пакете на этом "
+        "сервере. Откройте хранилище: sudo kalimera-secretctl unlock (нужен ответ ещё одного "
+        "сервера каскада) - и повторите kalimera-deploy --resume"
+    )
+
+
 def controller_recovery_key(*, create: bool) -> bytes | None:
     """Ключ восстановления из хранилища секретов ENTRY; create - создать, если его нет."""
     try:
@@ -17612,7 +17749,10 @@ def run_installer() -> None:
         vault_path = production / "group_vars" / "all" / "vault.yml"
         all_vars_path = production / "group_vars" / "all" / "main.yml"
         if not hosts_path.is_file() or not vault_path.is_file() or not vault_password.is_file():
-            fail("Не найден production inventory или внешний пароль Ansible Vault")
+            fail(
+                closed_store_hint(vault_password)
+                or "Не найден production inventory или внешний пароль Ansible Vault"
+            )
         if not all_vars_path.is_file():
             fail("Не найдены групповые переменные production inventory")
         migrate_production_inventory(production)

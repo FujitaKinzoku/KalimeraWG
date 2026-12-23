@@ -233,18 +233,32 @@ class ReceiveTests(Case):
         fake = self.root / "vless-user"
         fake.write_text('#!/usr/bin/env bash\nprintf "vless-user %s\\n" "$*"\n', encoding="utf-8")
         fake.chmod(0o755)
-        text = uplink.render(GATEWAY, {"awg_node_role": "front", "security_admin_command_tier": "open"})
-        text = text.replace("[[ $EUID -eq 0 ]]", "true").replace("executable=/usr/local/sbin/vless-user\n",
-                                                                  f"executable={fake}\n")
-        path = self.root / "gateway"
-        path.write_text(text, encoding="utf-8")
+        def gateway(tier: str) -> Path:
+            text = uplink.render(GATEWAY, {"awg_node_role": "front", "security_admin_command_tier": tier})
+            text = text.replace("[[ $EUID -eq 0 ]]", "true").replace("executable=/usr/local/sbin/vless-user\n",
+                                                                      f"executable={fake}\n")
+            written = self.root / f"gateway-{tier}"
+            written.write_text(text, encoding="utf-8")
+            return written
+
+        path = gateway("open")
         refused = subprocess.run([BASH, str(path), "vless-user", "client-direct-receive"], capture_output=True,
                                  text=True, timeout=30)
         self.assertEqual((refused.returncode, refused.stdout), (2, ""))
         self.assertIn("Разрешено: vless-user list", refused.stderr)
-        allowed = subprocess.run([BASH, str(path), "vless-user", "export", "phone", "--direct", "gov"],
-                                 capture_output=True, text=True, timeout=30)
+        # Профиль устройства шлюз FRONT выдаёт только с паролем sudo: раньше он
+        # выполнял export и под именем без пароля.
+        export = ["vless-user", "export", "phone", "--direct", "gov"]
+        asked = subprocess.run([BASH, str(path), *export], capture_output=True, text=True, timeout=30)
+        self.assertEqual((asked.returncode, asked.stdout), (2, ""))
+        self.assertIn("только с паролем sudo", asked.stderr)
+        strong = gateway("password")
+        allowed = subprocess.run([BASH, str(strong), *export], capture_output=True, text=True, timeout=30)
         self.assertEqual(allowed.stdout, "vless-user export phone --direct gov\n")
+        # Форму приёма списка шлюз не выполняет и с паролем.
+        refused = subprocess.run([BASH, str(strong), "vless-user", "client-direct-receive"], capture_output=True,
+                                 text=True, timeout=30)
+        self.assertEqual((refused.returncode, refused.stdout), (2, ""))
 
 
 class ProfileTests(Case):
