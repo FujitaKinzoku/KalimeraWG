@@ -18,7 +18,7 @@
       - vault_transit_tls[inventory_hostname].uuid | length == 36
       - vault_transit_tls[inventory_hostname].certificate is search('BEGIN CERTIFICATE')
       - vault_transit_tls[inventory_hostname].private_key is search('PRIVATE KEY')
-      - security_interserver_peer_ipv4 | ansible.utils.ipv4
+      - (security_interserver_peer_ipv4 | ansible.utils.ipv4) is truthy
     fail_msg: >-
       Запасной транспорт включён, но его параметры для этого EXIT неполны.
       Подключите его командой kalimera-deploy --resume --enable-fallback-transport.

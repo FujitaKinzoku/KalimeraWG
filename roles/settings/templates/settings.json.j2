@@ -30,9 +30,19 @@
 {%   if gate.open %}
 {%     set row = namespace(config={}) %}
 {%     for name in item.config_vars | default([]) %}
-{%       set value = lookup('ansible.builtin.vars', name, default=settings_unset_mark) %}
+{#
+        Переменная, которая ссылается на несуществующую, записывается как null:
+        и сама, и когда такая ссылка стоит внутри её списка или словаря. До
+        ansible-core 2.19 значение целиком вычислял lookup и сам подставлял
+        значение по умолчанию. С 2.19 он возвращает неопределённое значение: его
+        заменяет фильтр default. Список и словарь теперь вычисляются позже, по
+        элементам, и шаблон падал уже при записи файла. to_json обходит значение
+        целиком: с такой ссылкой внутри его результат не определён.
+#}
+{%       set value = lookup('ansible.builtin.vars', name, default=settings_unset_mark) | default(settings_unset_mark) %}
+{%       set complete = (value | to_json) is defined %}
 {%       set secret = (layer_records[name] | default({})).secret | default(false) | bool %}
-{%       set row.config = row.config | combine({name: (none if (secret or value == settings_unset_mark) else value)}) %}
+{%       set row.config = row.config | combine({name: (none if (secret or not complete or value == settings_unset_mark) else value)}) %}
 {%     endfor %}
 {%     set result.settings = result.settings | combine({item.key: {'config': row.config}}) %}
 {%   endif %}

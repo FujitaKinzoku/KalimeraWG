@@ -1727,6 +1727,19 @@ def free_port() -> int:
         return listener.getsockname()[1]
 
 
+def free_ports(count: int) -> list[int]:
+    """Разные свободные порты. Сокеты открыты одновременно: взятые по очереди
+    порты изредка совпадали, и nginx с одним портом на два сервера не запускался."""
+    listeners = [socket.socket() for _ in range(count)]
+    try:
+        for listener in listeners:
+            listener.bind(("127.0.0.1", 0))
+        return [listener.getsockname()[1] for listener in listeners]
+    finally:
+        for listener in listeners:
+            listener.close()
+
+
 class Backend(http.server.BaseHTTPRequestHandler):
     """Вместо Xray: отвечает на любой запрос и показывает, что до него дошло."""
 
@@ -1774,7 +1787,7 @@ class RealNginxTests(unittest.TestCase):
 
     def start(self, site: bool) -> tuple[int, int]:
         """Запустить nginx с конфигурацией роли; вернуть порты HTTPS и HTTP."""
-        tls_port, plain_port = free_port(), free_port()
+        tls_port, plain_port = free_ports(2)
         work = Path(tempfile.mkdtemp(dir=self.base))
         text = nginx_config(
             site,

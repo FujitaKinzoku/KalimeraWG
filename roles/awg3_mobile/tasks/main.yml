@@ -30,7 +30,7 @@
       - vault_awg_entry_mobile_header_protection_key is defined
       - vault_awg_entry_mobile_header_protection_key | length == 44
       - vault_entry_mobile_client_peers is defined
-      - entry_mobile_client_address | ansible.utils.ipv4
+      - (entry_mobile_client_address | ansible.utils.ipv4) is truthy
       - entry_mobile_client_listen_port | int >= 1
       - entry_mobile_client_listen_port | int <= 65535
       - entry_mobile_awg_obfuscation.s1 | int >= 12

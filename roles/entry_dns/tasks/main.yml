@@ -32,7 +32,7 @@
     quiet: true
     that:
       - item is mapping
-      - item.address | default('') | ansible.utils.ipv4
+      - (item.address | default('') | ansible.utils.ipv4) is truthy
       - item.tls_name | default('') is match('^[A-Za-z0-9.-]+$')
     fail_msg: "Локальное переопределение DoT содержит некорректный upstream"
   loop: "{{ entry_dns_runtime_dot_override.upstreams | default([]) }}"
@@ -412,7 +412,7 @@
     quiet: true
     that:
       - item is mapping
-      - item.address | default('') | ansible.utils.ipv4
+      - (item.address | default('') | ansible.utils.ipv4) is truthy
       - item.tls_name | default('') is match('^[A-Za-z0-9.-]+$')
     fail_msg: "entry_dns_ru_dot_upstreams должен содержать IPv4-адрес и TLS-имя каждого сервера"
   loop: "{{ entry_dns_ru_dot_upstreams }}"

@@ -1070,7 +1070,10 @@ class AnsibleThroughTunnelTests(SshdCase):
             MODULE.write_tunnel_ssh_config(self.hosts)
         result = self.ping()
         self.assertNotEqual(result.returncode, 0)
-        self.assertNotIn("server=", result.stdout)
+        # Команда не выполнилась: ответа с адресом нет. Сам текст команды в выводе
+        # бывает: Ansible с 2.19 печатает задачу рядом с ошибкой.
+        self.assertIn("UNREACHABLE", result.stdout)
+        self.assertNotRegex(result.stdout, r"server=[0-9]")
 
 
 @unittest.skipUnless(ANSIBLE_PLAYBOOK and os.name != "nt", "нужен ansible-playbook")

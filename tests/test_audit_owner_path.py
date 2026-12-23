@@ -1314,8 +1314,11 @@ class Path03SettingsAndState(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertNotIn("skipping:", result.stdout)
         found: dict[str, bool] = {}
+        # Читается только ответ задачи debug. Ansible с 2.19 при ошибке печатает и
+        # строки самого сценария, а в них тот же текст с невычисленным шаблоном:
+        # по ним отказ читался как согласие.
         for line in result.stdout.splitlines():
-            if "OUT " in line:
+            if line.strip().startswith('"msg": "OUT '):
                 label, value = line.split("OUT ", 1)[1].split()[:2]
                 found[label] = value.strip('"') == "True"
         self.assertEqual(found, {label: fails for label, (_values, fails) in cases.items()})

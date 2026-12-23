@@ -32,12 +32,12 @@
       - vault_awg3_header_protection_key is defined
       - vault_awg3_header_protection_key | length == 44
       - awg3_peer_endpoint_host | length > 0
-      - awg3_peer_tunnel_address | ansible.utils.ipv4
+      - (awg3_peer_tunnel_address | ansible.utils.ipv4) is truthy
       - awg3_transit_listen_port | int >= 1
       - awg3_transit_listen_port | int <= 65535
       - awg3_peer_endpoint_port | int >= 1
       - awg3_peer_endpoint_port | int <= 65535
-      - awg3_transit_address | ansible.utils.ipv4
+      - (awg3_transit_address | ansible.utils.ipv4) is truthy
       - awg3_transit_obfuscation.s1 | int >= 12
       - awg3_transit_obfuscation.s2 | int >= 12
       - awg3_transit_obfuscation.s3 | int >= 12

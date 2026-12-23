@@ -405,7 +405,7 @@
               - (front_test_vless_export.stdout | from_json).inbounds | length == 2
               - (front_test_vless_export.stdout | from_json).inbounds[0].protocol == 'socks'
               - (front_test_vless_export.stdout | from_json).inbounds[0].settings.auth == 'noauth'
-              - (front_test_vless_export.stdout | from_json).inbounds[0].settings.udp
+              - (front_test_vless_export.stdout | from_json).inbounds[0].settings.udp is true
               - (front_test_vless_export.stdout | from_json).inbounds[0].tag == 'socks-in'
               - (front_test_vless_export.stdout | from_json).inbounds[1].protocol == 'http'
               - (front_test_vless_export.stdout | from_json).inbounds[1].port == 10809
@@ -1163,7 +1163,7 @@
               - front_test_bucket.routing == front_test_main.routing
               - front_test_bucket.metrics.listen is match('^127[.]0[.]0[.]1:[0-9]+$')
               - front_test_profile.outbounds[0].streamSettings.network == 'xdrive'
-              - front_test_profile.outbounds[0].mux.enabled
+              - front_test_profile.outbounds[0].mux.enabled is true
               - front_test_profile.outbounds[0].settings.address == 'storage.example.invalid'
               # Свой флаг front_vless_bucket_profile_flag (HK) отличает профиль
               # канала в приложении; у остальных профилей флаг общий (FM).

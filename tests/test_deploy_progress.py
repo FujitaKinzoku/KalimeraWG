@@ -1229,8 +1229,9 @@ class LiveScreenTests(LabCase):
         self.assertRegex(text, r"Сервер +[abc] · задача не выполнена")
         self.assertRegex(text, r"Задача +Финальная задача")
         # Отметка состояния: цветная точка в цветном терминале, знак - без цвета
-        # (в CI переменная TERM не задана).
-        self.assertRegex(text, r"Ошибка +[●✗] non-zero return code")
+        # (в CI переменная TERM не задана). Текст причины - самого Ansible: до
+        # 2.19 «non-zero return code», с 2.19 - целое предложение.
+        self.assertRegex(text, r"Ошибка +[●✗] (The command exited with a )?non-zero return code")
         self.assertIn(str(tracker.log_path), text)
         self.assertTrue(screen.cursor_visible)
         self.assertEqual(tracker.cursor, 0)
@@ -1378,7 +1379,11 @@ class RealAnsibleTests(LabCase):
         self.assertIn("ok", {event["status"] for event in results})
         failed = [event for event in results if event["status"] == "failed"]
         self.assertEqual({event["task"] for event in failed}, {"Финальная задача"})
-        self.assertTrue(all(event["message"] == "non-zero return code" for event in failed))
+        # Текст причины даёт Ansible: до 2.19 и с 2.19 он разный.
+        self.assertTrue(all(
+            event["message"] in ("non-zero return code", "The command exited with a non-zero return code.")
+            for event in failed
+        ))
         # Процент идёт каждую секунду и во время одной долгой задачи.
         long_task = kinds.index("task", kinds.index("task") + 1)
         self.assertGreaterEqual(kinds[long_task:].count("progress"), 3)
