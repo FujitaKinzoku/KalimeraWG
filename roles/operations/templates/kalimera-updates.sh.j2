@@ -436,7 +436,7 @@ check_warp_programs() {
         # usque - сторонняя программа: роль exit_warp запускает её только с
         # урезанными правами. Версию она называет так же - от пользователя nobody,
         # без привилегий и без права их получить: иначе эта проверка раз в сутки
-        # давала бы ей все права root. Первая строка вывода - «usque version: v5.0.0».
+        # давала бы ей все права root. Первая строка вывода - «usque version: v4.3.0».
         installed="$(setpriv --reuid=nobody --regid=nogroup --clear-groups --inh-caps=-all --no-new-privs \
             "$USQUE_BINARY" version 2>/dev/null | awk 'NR == 1 { print $3 }' || true)"
         installed="${installed#v}"

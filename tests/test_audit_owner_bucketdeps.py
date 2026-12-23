@@ -1148,8 +1148,10 @@ class Secdeps03UsqueRelease(unittest.TestCase):
     соединения QUIC и HTTP/2, запрос к API Cloudflare мог ждать ответа без срока,
     а сервер, не приславший сертификата, проходил без сверки ключа. Исправления
     вышли в 4.3.0 и 5.0.0, но роль ставила 4.2.1, а kalimera-updates на EXIT о
-    новых выпусках usque и wgcf не сообщал. Теперь закреплена 5.0.0, её ключ
-    --require-pq включается настройкой, а новые выпуски видны строкой INFO.
+    новых выпусках usque и wgcf не сообщал. Теперь закреплена 4.3.0 с первыми
+    двумя исправлениями, а новые выпуски видны строкой INFO. 5.0.0 не закреплена:
+    на рабочем EXIT её туннель задерживал первые пакеты после паузы на секунды.
+    Её ключ --require-pq роль принимает только с этой версии.
     """
 
     COMMON = {"awg_node_role": "exit", "exit_warp_enabled": True, "exit_awg_interface": "awg0",
@@ -1172,7 +1174,8 @@ class Secdeps03UsqueRelease(unittest.TestCase):
     def test_the_role_installs_the_release_with_the_fixes(self) -> None:
         defaults = warp_role.role_defaults()
         version = defaults["exit_warp_masque_version"]
-        self.assertGreaterEqual(numbers(version), (5, 0, 0), "исправления вышли в 4.3.0 и 5.0.0")
+        self.assertGreaterEqual(numbers(version), (4, 3, 0),
+                                "соединения при переподключении закрывает 4.3.0, срок запросам к API ставит она же")
         upstream = (ROOT / "docs" / "upstream.md").read_text(encoding="utf-8")
         self.assertIn(f"https://github.com/Diniboy1123/usque/releases/tag/v{version}", upstream)
         template = warp_role.environment()
@@ -1231,19 +1234,26 @@ class Secdeps03UsqueRelease(unittest.TestCase):
         # Без настройки Ansible пишет модуль без единого слова о ключе.
         self.assertEqual(plain, warp_role.render_role(MASQUE_UNIT))
         self.assertNotIn("require-pq", plain)
-        code, _found = self.play([check, render], {**self.COMMON, "exit_warp_masque_require_pq": True})
+        # Ключ знает usque 5.0.0 и новее: с такой версией в inventory настройка проходит.
+        newer = {**self.COMMON, "exit_warp_masque_version": "5.0.0"}
+        code, _found = self.play([check, render], {**newer, "exit_warp_masque_require_pq": True})
         self.assertEqual(code, 0, self.log[-3000:])
         strict = written.read_text(encoding="utf-8")
         self.assertIn(self.command(plain) + " --require-pq\nRestart=on-failure\n", strict)
-        # usque 4.2.1 ключа --require-pq не знает и с ним не запускается: служба
-        # MASQUE перезапускалась бы без конца. Такой inventory deploy не принимает.
+        # Закреплённая версия и прежняя 4.2.1 ключа --require-pq не знают и с ним не
+        # запускаются: служба MASQUE перезапускалась бы без конца. Такой inventory
+        # deploy не принимает.
+        pinned = warp_role.role_defaults()["exit_warp_masque_version"]
+        self.assertLess(numbers(pinned), (5, 0, 0))
+        for version in (pinned, "4.2.1"):
+            older = {**self.COMMON, "exit_warp_masque_version": version}
+            code, _found = self.play([check], {**older, "exit_warp_masque_require_pq": True})
+            self.assertNotEqual(code, 0, version)
+            self.assertIn("Параметры выхода через WARP заданы неверно", self.log)
+            # Без ключа версия проходит: так прежнюю возвращают через inventory.
+            code, _found = self.play([check], older)
+            self.assertEqual(code, 0, self.log[-3000:])
         older = {**self.COMMON, "exit_warp_masque_version": "4.2.1"}
-        code, _found = self.play([check], {**older, "exit_warp_masque_require_pq": True})
-        self.assertNotEqual(code, 0)
-        self.assertIn("Параметры выхода через WARP заданы неверно", self.log)
-        # Без ключа прежняя версия проходит: так её возвращают через inventory.
-        code, _found = self.play([check], older)
-        self.assertEqual(code, 0, self.log[-3000:])
         # Без MASQUE ключ никуда не попадает, и версия не важна.
         code, _found = self.play([check], {**older, "exit_warp_masque_require_pq": True,
                                            "exit_warp_masque_enabled": False})

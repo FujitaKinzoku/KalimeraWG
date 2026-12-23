@@ -553,7 +553,7 @@
 | `exit_warp_episode_calm_seconds` | D:145 | 1800 | с | W:3442 | - | T:73 | - |
 | `exit_warp_notice_reminder_seconds` / `_daily_cap` | D:146-147 | 21600 / 6 | с / сообщений | W:3460, 2758-2789 | `ALERT_EXTRA` 3, `NOTICES_KEPT` 4 | T:74-75 | - |
 | `notice_timeout` | W:473 | 10 | с | W:2808-2809 | `NOTICE_KEEP_SECONDS` 21600, период таймера | W:577 | в defaults и шаблоне нет; равен периоду таймера - WARP-01 |
-| версии | D:174, 199 | wgcf 2.3.1, usque 5.0.0 (до третьего прохода 4.2.1) | - | T:261-277, register.yml:20-28 | контрольные суммы D:179-182, 204-207 | T:77-84 | закреплены sha256 |
+| версии | D:174, 199 | wgcf 2.3.1, usque 4.3.0 (до третьего прохода 4.2.1) | - | T:261-277, register.yml:20-28 | контрольные суммы D:179-182, 204-207 | T:77-84 | закреплены sha256 |
 | `exit_warp_register_attempts` / `_timeout_seconds` | D:187-188 | 3 / 120 | раз / с | register*.yml | пауза 10 с | нет | - |
 
 #### EXIT: туннель и резолвер
@@ -1079,7 +1079,7 @@
 | amneziawg-go | v3.1.20260814, коммит 1b86b2ae… | `roles/awg3_transit/defaults/main.yml:23-24`; `docs/upstream.md:78-79` | git по тегу, затем сверка `HEAD` с коммитом (`tasks/main.yml:125-156`); модули Go по `go.sum` | теги v3.1.20260828, v3.1.20261116, v3.1.20261221 | содержание новых тегов не подтверждено | https://github.com/amnezia-vpn/amneziawg-go/tags | SECDEPS-10 |
 | amneziawg-tools | v3.1.20260812, коммит ee0f0a9a… | `roles/awg3_transit/defaults/main.yml:25-26`; `docs/upstream.md:80-81` | git по тегу и сверка коммита | закреплён последний тег | - | https://github.com/amnezia-vpn/amneziawg-tools/tags | - |
 | wgcf | 2.3.1 | `roles/exit_warp/defaults/main.yml:174-182`; `docs/upstream.md:113-117` | SHA-256 (`roles/exit_warp/tasks/register.yml:20-28`); проверка адреса (`tasks/main.yml:78`) | 2.3.1 | записей нет | https://github.com/ViRb3/wgcf/releases | у задачи загрузки нет `timeout` и повторов, в отличие от остальных (`register.yml:20-28`); повторяет внешний цикл из 3 попыток |
-| usque | 5.0.0 (до третьего прохода 4.2.1) | `roles/exit_warp/defaults/main.yml:199-207`; `docs/upstream.md:131-135` | SHA-256 (`roles/exit_warp/tasks/main.yml:261-273`); проверка адреса (`tasks/main.yml:83`) | 5.0.0 (2026-12-13) | записей нет; исправления 4.3.0 и 5.0.0 вошли | https://github.com/Diniboy1123/usque/releases | SECDEPS-03 (частично: на сервере не проверено); новые выпуски показывает `kalimera-updates` на EXIT |
+| usque | 4.3.0 (до третьего прохода 4.2.1) | `roles/exit_warp/defaults/main.yml:199-207`; `docs/upstream.md:131-135` | SHA-256 (`roles/exit_warp/tasks/main.yml:261-273`); проверка адреса (`tasks/main.yml:83`) | 5.0.0 (2026-12-13) | записей нет; исправления 4.3.0 вошли, 5.0.0 на рабочем EXIT задерживала пакеты MASQUE и не закреплена | https://github.com/Diniboy1123/usque/releases | SECDEPS-03 (частично); новые выпуски показывает `kalimera-updates` на EXIT |
 | ble.sh | коммит d69e4d549a18… | `roles/terminal/defaults/main.yml:4-5`; `docs/upstream.md:97` | git по хэшу коммита, подмодули по записи коммита (`roles/terminal/tasks/main.yml:247-258`); `make install` от root | не проверено | не проверено | - | исполняется в каждой интерактивной оболочке |
 | amneziawg-installer (происхождение, запасной список сетей) | коммит 2c86966f59d5… | `THIRD_PARTY_NOTICES.md:7`; `docs/upstream.md:7`; `inventory/example/group_vars/entry.yml:183` | адрес raw.githubusercontent с хэшем коммита | - | - | - | данные, не код |
 | Список российских сетей (ipdeny) | без версии | `inventory/example/group_vars/entry.yml:182` | TLS; вид строк и минимум записей (`roles/entry_routing/templates/awg-ru-zone-update.sh.j2:29-37`) | - | - | - | F23: нет ограничения размера |
@@ -1169,7 +1169,7 @@
 | перезапуск службы канала через бакет, включённого командой | после 6 ч и 30 минут без трафика | после 6 ч в паузу 180 с без трафика (`REFRESH_QUIET_SECONDS`); без паузы - через 24 ч (`REFRESH_LIMIT_HOURS`); постоянные программы | `roles/front/files/kalimera-bucket.py` | FRONT-09 |
 | файлы, принятые в хранилище секретов | удалялись с диска | перезаписываются нулями блоками по 1 МиБ после того, как снятие имён дошло до диска; заранее открывается до 256 файлов на путь (`WIPE_BLOCK`, `WIPE_HELD_FILES`) | `roles/runtime_secrets/templates/secretctl.py.j2` | F9 |
 | sing-box | 1.14.9 | 1.14.11 | `inventory/example/group_vars/entry.yml` | SECDEPS-10 |
-| usque | 4.2.1 | 5.0.0; каналу EXIT до Cloudflare нужен MTU не меньше 1378 | `roles/exit_warp/defaults/main.yml` | SECDEPS-03 |
-| обмен ключами MASQUE только постквантовый | настройки не было | `exit_warp_masque_require_pq` = false; `true` требует usque не старше 5.0.0 | там же | SECDEPS-03 |
+| usque | 4.2.1 | 4.3.0 (один день была 5.0.0: на рабочем EXIT её туннель MASQUE задерживал пакеты на секунды) | `roles/exit_warp/defaults/main.yml` | SECDEPS-03 |
+| обмен ключами MASQUE только постквантовый | настройки не было | `exit_warp_masque_require_pq` = false; `true` роль принимает только с usque 5.0.0 и новее, с закреплённой 4.3.0 - отказ | там же | SECDEPS-03 |
 
 Значения, которые видит клиент, третий проход тоже не менял: перевыпускать профили не нужно.
