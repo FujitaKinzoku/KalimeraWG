@@ -7853,6 +7853,15 @@ def prepare_front_replacement(production: Path, vault_password: Path) -> bool:
                 "сервер создаст свою, и все VLESS-профили нужно будет выдать заново "
                 "(vless-user export ИМЯ)."
             )
+    # Своё окно активного опроса канала через бакет на новый сервер не переносится,
+    # как и остальное, кроме реестра: молча оно при этом не пропадает.
+    bucket_window = front_bucket_window_in_copy(_front_replacement_state_root().parent, vault_password)
+    if bucket_window is not None:
+        print(
+            "На прежнем FRONT окно активного опроса канала через бакет задано командой: "
+            f"{bucket_window} с (по копии состояния FRONT на ENTRY). На новый сервер оно не переносится: "
+            f"после замены задайте его заново (vless-user bucket window {bucket_window})."
+        )
 
     ui_panel(
         "БЕЗОПАСНАЯ ЗАМЕНА FRONT",
@@ -14084,6 +14093,7 @@ FRONT_STATE_FILES = (
     "profile-sets.json",
     "exports.json",
     "announce.json",
+    "bucket-window.json",
 )
 FRONT_STATE_MAX_BYTES = 32 * 1024 * 1024
 # Каталог Let's Encrypt одного домена - несколько десятков объектов; предел
@@ -14558,6 +14568,24 @@ def load_front_state(state_root: Path, vault_password: Path, previous: bool = Fa
         raise
     except Exception as error:  # noqa: BLE001 - содержимое копии пришло с сервера
         raise ValueError(f"копия не прошла проверку ({type(error).__name__})") from error
+
+
+def front_bucket_window_in_copy(state_root: Path, vault_password: Path) -> int | None:
+    """Своё окно активного опроса канала через бакет по копии состояния FRONT; None - его там нет.
+
+    Окно владелец задаёт командой vless-user bucket window, и на FRONT оно лежит
+    отдельной записью, которая входит в копию состояния. Копии может не быть
+    вовсе, а запись в ней пришла с сервера: берётся только целое число в тех
+    пределах, которые принимает сама команда.
+    """
+    try:
+        record = json.loads(load_front_state(state_root, vault_password).files["bucket-window.json"])
+    except Exception:  # noqa: BLE001 - копии нет либо записи в ней нет: напоминать не о чем
+        return None
+    value = record.get("eager_seconds") if isinstance(record, dict) and record.get("schema") == 1 else None
+    if isinstance(value, int) and not isinstance(value, bool) and 2 <= value <= 300:
+        return value
+    return None
 
 
 def use_previous_front_state(state_root: Path) -> None:

@@ -70,6 +70,7 @@
       - front_bucket_eager_seconds | int <= 300
       - front_bucket_listen_port | int != front_bucket_metrics_port | int
       - front_bucket_config_path is match('^/')
+      - front_bucket_window_path is match('^/')
       - front_bucket_state_dir is match('^/var/lib/kalimera-[a-z0-9-]+$')
       - front_bucket_service_name is match('^kalimera-[a-z0-9-]+[.]service$')
       - front_bucket_watch_unit is match('^kalimera-[a-z0-9-]+$')
@@ -1346,6 +1347,9 @@
     - not (front_bucket_active | bool)
     - front_bucket_command_stat.stat.exists
 
+# Своё окно активного опроса (vless-user bucket window) уходит вместе с каналом:
+# без канала команда его не показывает и не меняет, и забытое значение молча
+# досталось бы каналу, подключённому позже - возможно, к другому хранилищу.
 - name: "Удаление: канал через бакет при отключении"
   ansible.builtin.file:
     path: "{{ item }}"
@@ -1356,6 +1360,7 @@
     - "/etc/systemd/system/{{ front_bucket_watch_unit }}.timer"
     - "{{ front_bucket_command_path }}"
     - "{{ front_bucket_config_path }}"
+    - "{{ front_bucket_window_path }}"
     - "{{ front_bucket_state_dir }}"
   notify: Перезагрузить модули systemd для Xray-core FRONT
   when:
