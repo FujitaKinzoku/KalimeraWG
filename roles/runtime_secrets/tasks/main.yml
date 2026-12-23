@@ -235,6 +235,24 @@
   no_log: true
   when: runtime_secrets_enabled | bool
 
+# link затирает на диске содержимое файлов, которые приняты в хранилище. Если
+# затереть не удалось, он не останавливается и пишет строку в stderr, а задача
+# выше свой вывод скрывает (no_log): об отказе никто не узнавал, и секрет
+# оставался в свободных блоках диска. В строке только путь и причина.
+- name: Предупреждение о содержимом, которое не затёрто на диске
+  ansible.builtin.debug:
+    msg: >-
+      {{ runtime_secrets_not_wiped | join('; ') }}.
+      Названные пути приняты в хранилище и с диска удалены, но их прежнее содержимое
+      осталось в свободных блоках диска сервера, как при обычном удалении.
+  vars:
+    runtime_secrets_not_wiped: >-
+      {{ runtime_secrets_link_result.stderr_lines | default([])
+         | select('search', 'не затёрто на диске') | list }}
+  when:
+    - runtime_secrets_enabled | bool
+    - runtime_secrets_not_wiped | length > 0
+
 - name: Фиксация открытого состояния текущей загрузки
   ansible.builtin.copy:
     dest: "{{ runtime_secrets_runtime_root }}/.unlocked"

@@ -98,9 +98,6 @@ view_form() {
         'vless-user list'|'vless-user list --json'|'vless-user status'|'vless-user status --json'|'vless-user profiles') return 0 ;;
         'vless-user bucket'|'vless-user bucket status'|'vless-user bucket window') return 0 ;;
         'vless-user announce'|'vless-user announce show') return 0 ;;
-        # Реестр пользователей для замены FRONT установщик читает этой формой по
-        # SSH без терминала и пароль sudo при этом не передаёт.
-        'vless-user backup') return 0 ;;
         'vless-user route --json '*) view_domains "${@:3}" && return 0 ;;
         'vless-user route '*) view_domains "${@:2}" && return 0 ;;
         'vless-user direct '*)

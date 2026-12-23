@@ -624,18 +624,22 @@ controller-backup export
         for argv in (["controller-backup"], ["controller-backup", "key"]):
             self.assertTrue(refused_for_password(self.run_gateway("entry", "open", argv), argv))
 
-    def test_installer_still_reads_the_front_registry_over_ssh(self) -> None:
-        # Замена FRONT: установщик читает реестр пользователей по SSH командой
-        # sudo -n ... vless-user backup, без терминала и без пароля sudo.
-        result = self.run_gateway("front", "open", ["vless-user", "backup"])
-        self.assertTrue(ran(result, ["vless-user", "backup"]), result.stderr.decode())
-        # Реестр - это идентификаторы всех устройств. Форма остаётся без пароля,
-        # только пока её так читает установщик: когда он перейдёт на имя с паролем,
-        # её нужно убрать из списка просмотра шлюза.
-        self.assertIn("sudo -n /usr/local/libexec/kalimera-admin-command vless-user backup",
-                      (ROOT / "scripts" / "lib" / "interactive_deploy.py").read_text(encoding="utf-8"),
-                      "установщик больше не читает реестр под именем без пароля: уберите vless-user backup "
-                      "из списка просмотра шлюза (view_form)")
+    def test_front_registry_is_given_out_only_under_the_password_name(self) -> None:
+        # Реестр - имя, UUID и режим каждого устройства. Пока установщик читал его
+        # при замене FRONT по SSH без пароля sudo, форма оставалась открытой. Теперь
+        # он передаёт пароль sudo из Vault, и без пароля шлюз отвечает обычным отказом.
+        argv = ["vless-user", "backup"]
+        for role in ROLES:
+            with self.subTest(role=role):
+                refused = self.run_gateway(role, "open", argv)
+                self.assertEqual((refused.returncode, refused.stdout), (2, b""))
+                self.assertEqual(refused.stderr.decode().splitlines(),
+                                 [REFUSAL, f"  sudo {PASSWORD_NAME} vless-user backup"])
+                self.assertEqual(self.tier(role, argv), "password\n")
+                allowed = self.run_gateway(role, "password", argv)
+                self.assertTrue(ran(allowed, argv), allowed.stderr.decode())
+        # Канал ENTRY эту форму не несёт ни одним ключом: ключу просмотра отказ шлюза не грозит.
+        self.assertIsNone(remote.program("front")["classify"](argv))
 
 
 @unittest.skipIf(os.name == "nt" or BASH is None, "нужен bash")
