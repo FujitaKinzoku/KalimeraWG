@@ -196,15 +196,23 @@ exit_warp_masque_enabled: true
 # usque - неофициальный клиент WARP по протоколу MASQUE
 # (github.com/Diniboy1123/usque, MIT). Регистрирует своё устройство WARP и держит
 # туннель; в отличие от wgcf работает постоянно, пока туннель идёт через MASQUE.
-exit_warp_masque_version: "4.2.1"
+# Версия 4.2.1 при переподключении не закрывала прежнее соединение QUIC, запрос к
+# API Cloudflare мог ждать ответа без срока, а ответ сервера без сертификата
+# проходил без сверки ключа. В 5.0.0 это исправлено; ключи запуска и файл
+# настроек прежние, заново регистрировать устройство не нужно.
+# Пакет QUIC в 5.0.0 не меньше 1350 байт: пакет туннеля в 1280 байт
+# (exit_warp_mtu) занимает с заголовками около 1320 и проходит сразу после
+# соединения, а не после подбора размера. Каналу сервера до Cloudflare для этого
+# нужен MTU не меньше 1378 (1350 и заголовки UDP и IPv4).
+exit_warp_masque_version: "5.0.0"
 exit_warp_masque_path: /usr/local/libexec/kalimera/usque
 exit_warp_masque_packages:
   x86_64:
     url: "https://github.com/Diniboy1123/usque/releases/download/v{{ exit_warp_masque_version }}/usque_{{ exit_warp_masque_version }}_linux_amd64.zip"
-    checksum: sha256:4117e20695078af9c11edecd1a826c009bbc7ea0b7f64458612b4198910bc313
+    checksum: sha256:5a59df1db181e4bb3b8f362534c033d5a547477656c231b6bea906b01ce7be72
   aarch64:
     url: "https://github.com/Diniboy1123/usque/releases/download/v{{ exit_warp_masque_version }}/usque_{{ exit_warp_masque_version }}_linux_arm64.zip"
-    checksum: sha256:c88b061c2a567f30813d7505637d1fb6fe7ec5898b5b61fd05122409fa5ad925
+    checksum: sha256:8139041c0eaf372c2dd5408c3be0bfee56b736d50aba4d03ef1856b135783531
 # Архив выпуска и каталог, в который он распаковывается. Версия в имени: новая
 # версия скачивается и ставится заново, прежняя - нет.
 exit_warp_masque_archive_path: "/var/cache/ansible/usque-{{ exit_warp_masque_version }}.zip"
@@ -216,6 +224,14 @@ exit_warp_masque_config_path: "{{ exit_warp_secret_dir }}/usque.json"
 # останавливает сторож.
 exit_warp_masque_service_name: kalimera-exit-warp-masque.service
 exit_warp_masque_port: 443
+# Обмен ключами в туннеле MASQUE. usque 5.0.0 сама предлагает Cloudflare
+# постквантовый обмен (X25519MLKEM768), а если сервер его не выбрал, работает на
+# обычном (P-384, P-521, P-256) и пишет в журнал службы строку WARNING. true
+# запускает usque с ключом --require-pq: предлагается только постквантовый обмен,
+# и без него туннель MASQUE не поднимается. Сторож видит такой MASQUE молчащим:
+# трафик идёт через WireGuard или напрямую, а там постквантового обмена нет
+# совсем. Поэтому по умолчанию выключено.
+exit_warp_masque_require_pq: false
 # Пауза перед перезапуском usque после сбоя.
 exit_warp_masque_restart_seconds: 15
 # Когда не отвечают оба протокола, сторож остаётся на MASQUE и пробует

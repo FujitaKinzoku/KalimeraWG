@@ -4798,20 +4798,20 @@ class MasqueRoleTests(unittest.TestCase):
 
     def test_usque_is_pinned_by_version_and_checksum(self) -> None:
         defaults = role_defaults()
-        self.assertEqual(defaults["exit_warp_masque_version"], "4.2.1")
+        self.assertEqual(defaults["exit_warp_masque_version"], "5.0.0")
         packages = defaults["exit_warp_masque_packages"]
         self.assertEqual(
             {arch: item["checksum"] for arch, item in packages.items()},
             {
-                "x86_64": "sha256:4117e20695078af9c11edecd1a826c009bbc7ea0b7f64458612b4198910bc313",
-                "aarch64": "sha256:c88b061c2a567f30813d7505637d1fb6fe7ec5898b5b61fd05122409fa5ad925",
+                "x86_64": "sha256:5a59df1db181e4bb3b8f362534c033d5a547477656c231b6bea906b01ce7be72",
+                "aarch64": "sha256:8139041c0eaf372c2dd5408c3be0bfee56b736d50aba4d03ef1856b135783531",
             },
         )
         env = environment()
         urls = {arch: env.from_string(item["url"]).render(**defaults) for arch, item in packages.items()}
         self.assertEqual(urls, {
-            "x86_64": "https://github.com/Diniboy1123/usque/releases/download/v4.2.1/usque_4.2.1_linux_amd64.zip",
-            "aarch64": "https://github.com/Diniboy1123/usque/releases/download/v4.2.1/usque_4.2.1_linux_arm64.zip",
+            "x86_64": "https://github.com/Diniboy1123/usque/releases/download/v5.0.0/usque_5.0.0_linux_amd64.zip",
+            "aarch64": "https://github.com/Diniboy1123/usque/releases/download/v5.0.0/usque_5.0.0_linux_arm64.zip",
         })
         self.assertEqual(defaults["exit_warp_masque_path"], "/usr/local/libexec/kalimera/usque")
         self.assertIn("exit_warp_masque_packages[ansible_architecture].checksum is match('^sha256:[0-9a-f]{64}$')", self.TASKS)
@@ -5442,8 +5442,10 @@ class DocumentationTests(unittest.TestCase):
             "Запасной протокол MASQUE написан по исходному коду usque 4.2.1",
         ):
             self.assertIn(phrase, guide)
-        # Сроки в описании те же, что в настройках по умолчанию.
         defaults = role_defaults()
+        # Раздел называет ту версию usque, которую ставит роль.
+        self.assertIn(f"закреплённой версии {defaults['exit_warp_masque_version']}", guide)
+        # Сроки в описании те же, что в настройках по умолчанию.
         self.assertEqual(defaults["exit_warp_transport_trial_seconds"], 5 * 60)
         self.assertEqual(defaults["exit_warp_transport_backoff_seconds"], 20 * 60)
         self.assertEqual(defaults["exit_warp_masque_retry_wireguard_seconds"], 6 * 3600)
@@ -5453,7 +5455,9 @@ class DocumentationTests(unittest.TestCase):
         upstream = (ROOT / "docs" / "upstream.md").read_text(encoding="utf-8")
         for package in defaults["exit_warp_masque_packages"].values():
             self.assertIn(package["checksum"].removeprefix("sha256:"), upstream)
-        self.assertIn("https://github.com/Diniboy1123/usque/releases/tag/v4.2.1", upstream)
+        self.assertIn(
+            f"https://github.com/Diniboy1123/usque/releases/tag/v{defaults['exit_warp_masque_version']}", upstream
+        )
         notices = (ROOT / "THIRD_PARTY_NOTICES.md").read_text(encoding="utf-8")
         self.assertIn("## usque", notices)
         self.assertIn("лицензия MIT", notices[notices.index("## usque"):])
