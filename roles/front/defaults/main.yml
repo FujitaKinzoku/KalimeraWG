@@ -335,14 +335,43 @@ front_tunnel_subscription_announce_include: /etc/nginx/snippets/kalimera-subscri
 # через аплинк в заголовках проходят, клиентские профили перевыпускать не нужно.
 # Контрольные суммы совпали в трёх источниках: поле digest GitHub, файл .dgst
 # выпуска и SHA256 скачанного архива.
-front_xray_version: v26.10.31
+#
+# v26.10.31 -> v26.12.22 (между ними v26.11.9: её ставила команда
+# --update-xray). Что в этом выпуске Xray-core касается каскада:
+# - список правил выхода freedom переименован из finalRules в firewall. Прежнее
+#   имя 26.12.22 ещё читает, но с предупреждением об устаревшей настройке;
+#   версии до него новое имя молча пропускают, и подписка внутри туннеля не
+#   отвечает. Шаблон xray-config.json.j2 выбирает имя по front_xray_version,
+#   поэтому версия и архивы ниже обязаны быть одного выпуска (это проверяет
+#   роль);
+# - вложенная запись выхода (settings.vnext) отклоняется с ошибкой. FRONT и
+#   профили vless-user уже пишут плоскую; профиль, выданный до неё, перестанет
+#   запускаться на телефоне, когда приложение обновит своё ядро;
+# - mux на уровне выхода не действует (предупреждение при запуске), а транспорт
+#   XDRIVE включает мультиплексирование сам. Профиль -BUCKET это поле сохраняет:
+#   ядрам до 26.11.9 включительно оно обязательно;
+# - выход blackhole объявлен устаревшим (предупреждение при запуске). В профилях
+#   он остаётся: ядра до 26.12.22 замены ему не знают.
+# Проверено на настоящих программах (tests/test_xray_pair.py) во всех девяти
+# сочетаниях версий сервера и клиента 26.10.31, 26.11.9 и 26.12.22: профиль
+# устройства - nginx с конфигурацией роли (TLS, HTTP/2) - Xray FRONT, скачивание
+# 8 МиБ и отправка 4 МиБ со сверкой SHA-256, 300 коротких соединений подряд,
+# подписка внутри туннеля; канал через бакет в обе стороны. Участок FRONT ->
+# ENTRY (REALITY, Vision) - каждая из трёх версий против sing-box 1.14.9,
+# 1.14.10 и 1.14.11 со входом роли front_backend. Первое сообщение TLS с
+# отпечатком firefox у трёх версий одинаково по составу: заголовки
+# front_xhttp_client_headers остаются прежними. Профили перевыпускать не нужно.
+# CDN и приложение Happ в проверке не участвовали.
+# Контрольная сумма архива x86_64 совпала в двух источниках (поле digest GitHub
+# и SHA256 скачанного архива), архива aarch64 - взята из поля digest GitHub.
+front_xray_version: v26.12.22
 front_xray_packages:
   x86_64:
-    url: "https://github.com/XTLS/Xray-core/releases/download/v26.10.31/Xray-linux-64.zip"
-    checksum: "sha256:e4bd9119f50ae7c41658b1abd0679ae06f98bd864a2907ff33f2f2cf7081b214"
+    url: "https://github.com/XTLS/Xray-core/releases/download/v26.12.22/Xray-linux-64.zip"
+    checksum: "sha256:70d9c5eaee8950b117c1a00ee118ae1e65d3bfd4217c7447a4b37b0cb9d7d34e"
   aarch64:
-    url: "https://github.com/XTLS/Xray-core/releases/download/v26.10.31/Xray-linux-arm64-v8a.zip"
-    checksum: "sha256:1811c8f1da0c3b6dc707ebaf1c8390e987ba39859a8f0a7aadd8526157f2ec8d"
+    url: "https://github.com/XTLS/Xray-core/releases/download/v26.12.22/Xray-linux-arm64-v8a.zip"
+    checksum: "sha256:8285bb6947cd549abdee391ec022860bdf1230a410b4fc57bd2ecbedbe9c4bd6"
 
 # Origin-домен, на который указывает A-запись FRONT и CNAME CDN-ресурса
 # (настраивается вручную вне Ansible - см. docs/front-relay.md). Обязателен,

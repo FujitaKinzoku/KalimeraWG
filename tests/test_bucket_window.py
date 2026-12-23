@@ -1462,6 +1462,9 @@ class RealXrayTests(WindowCase):
         pair = REAL_RUN([self.binaries[0], "x25519"], capture_output=True, text=True, timeout=60).stdout
         found = re.search(r"(?mi)^(?:Password|Public ?key)[^:]*:\s*(\S+)", pair)
         self.assertIsNotNone(found, pair)
+        # Имя списка правил freedom для сервера стенда: программу спрашивают здесь,
+        # пока место subprocess.run не занял подставной сервер.
+        self.rules = direct.freedom_rules_name(self.binaries[0])
         self.extra = {"front_vless_encryption": encryption, "front_vless_decryption": decryption,
                       "front_bucket_listen_port": channel.free_port(),
                       "front_bucket_metrics_port": channel.free_port(),
@@ -1516,9 +1519,10 @@ class RealXrayTests(WindowCase):
 
         def launch() -> None:
             # Служба канала: вход и окно - из конфигурации, которую записал vless-user.
-            # На стенде нет ENTRY, поэтому выход ведёт прямо к сайту на 127.0.0.1.
+            # На стенде нет ENTRY, поэтому выход ведёт прямо к сайту на 127.0.0.1. Список
+            # правил назван так, как его называет версия сервера стенда.
             config = json.loads(self.service_config.read_text(encoding="utf-8"))
-            config["outbounds"] = [{"tag": "direct", "protocol": "freedom", "settings": {"finalRules": [
+            config["outbounds"] = [{"tag": "direct", "protocol": "freedom", "settings": {self.rules: [
                 {"action": "allow", "network": "tcp", "ip": ["127.0.0.1/32"], "port": str(port)}]}}]
             config.pop("routing", None)
             servers.append(self.start(self.binaries[0], config, f"server-{len(servers)}"))
@@ -1567,6 +1571,10 @@ class RealXrayTests(WindowCase):
         # запросов списка заметно больше, чем было с окном 2 с.
         self.assertGreater(after, before * 2, (before, after))
         self.assertEqual(self.stand.refused, [])
+        # Сервер стенда не получил настройки, которую его версия считает устаревшей.
+        for number in range(len(servers)):
+            self.assertNotIn("deprecated", (self.root / f"server-{number}.log").read_text(encoding="utf-8",
+                                                                                         errors="replace"))
 
 
 if __name__ == "__main__":

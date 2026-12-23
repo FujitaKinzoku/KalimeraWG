@@ -1829,8 +1829,10 @@ class RealXrayTests(ProfileCase):
         channel = self.ns["bucket_channel"](self.settings)
         server = json.loads(self.ns["render_bucket_config"](self.users, channel))
         # На стенде нет ENTRY: трафик службы выходит прямо к сайту на 127.0.0.1.
-        # Вход, пользователи, счётчики - те, что выпускает vless-user.
-        server["outbounds"] = [{"tag": "direct", "protocol": "freedom", "settings": {"finalRules": [
+        # Вход, пользователи, счётчики - те, что выпускает vless-user. Список правил
+        # назван так, как его называет версия сервера стенда.
+        rules = direct.freedom_rules_name(self.binaries[0])
+        server["outbounds"] = [{"tag": "direct", "protocol": "freedom", "settings": {rules: [
             {"action": "allow", "network": "tcp", "ip": ["127.0.0.1/32"], "port": str(self.target_port)}]}}]
         server.pop("routing", None)
         for client_binary in self.binaries:
@@ -1884,6 +1886,8 @@ class RealXrayTests(ProfileCase):
                 self.assertGreater(control.default_traffic(), 3 * 1048576)
                 # Подписи самого Xray сошлись с подписью программы: отказов не было.
                 self.assertEqual(self.stand.refused, [])
+                # Сервер стенда не получил настройки, которую его версия считает устаревшей.
+                self.assertNotIn("deprecated", (self.root / "server.log").read_text(encoding="utf-8", errors="replace"))
                 client.terminate()
                 client.wait(timeout=10)
                 self.assertTrue(control.off("команда"))

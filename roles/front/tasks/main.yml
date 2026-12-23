@@ -13,6 +13,11 @@
       - ansible_architecture in front_xray_packages
       - front_xray_packages[ansible_architecture].url is match('^https://github.com/XTLS/Xray-core/releases/download/')
       - front_xray_packages[ansible_architecture].checksum is match('^sha256:[0-9a-f]{64}$')
+      # Программу роль ставит из front_xray_packages, а имя списка правил выхода
+      # freedom шаблон конфигурации выбирает по front_xray_version: версия и
+      # архив обязаны быть одного выпуска.
+      - front_xray_version is match('^v[0-9]+[.][0-9]+[.][0-9]+$')
+      - front_xray_packages[ansible_architecture].url is search('/releases/download/' ~ front_xray_version ~ '/')
       - groups['entry'] | default([]) | length == 1
       - front_access_modes is sequence
       - front_access_modes is not string
@@ -39,7 +44,11 @@
     fail_msg: >-
       Нужны настоящий origin-домен (A-запись уже указывает на этот сервер),
       e-mail для Certbot, закреплённый пакет Xray-core и ровно один хост в
-      группе entry.
+      группе entry. Переменные front_xray_version и front_xray_packages в
+      group_vars/front.yml обязаны быть одного выпуска: версия вида vN.N.N, в
+      адресе архива - /releases/download/vN.N.N/ с той же версией. Запись,
+      исправленную вручную наполовину, исправьте либо удалите обе переменные:
+      тогда версию и архив даёт выпуск KalimeraWG.
   when: front_relay_enabled | default(false) | bool
 
 - name: "Проверка: настройки канала через бакет"
