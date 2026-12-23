@@ -17,6 +17,7 @@
 
 from __future__ import annotations
 
+import itertools
 import json
 import unittest
 from pathlib import Path
@@ -125,9 +126,19 @@ class ReplaceCase(InstallerCase):
         state_root: Path | None = None,
         inventory_at_start: str = "",
         skip_allowed: bool = False,
+        key_file: str = "",
     ) -> bool:
-        """silent - адреса серверов каскада, которые не отвечают по SSH."""
-        answers = iter([address, user] + ([tls_name] if tls_name is not None else []))
+        """silent - адреса серверов каскада, которые не отвечают по SSH.
+
+        key_file - ответ на вопрос о файле ключа владельца. Вопрос задаётся после
+        пустого пароля; пустой ответ - на сервере уже стоит управляющий ключ. При
+        отказе сервера вопрос повторяется, поэтому пустых ответов сколько угодно.
+        """
+        answers = itertools.chain(
+            [address, user] + ([key_file] if not password else [])
+            + ([tls_name] if tls_name is not None else []),
+            itertools.repeat("") if not password else [],
+        )
         ports = iter([22, 56777])
         decisions = iter(confirmations)
         self.events: list[str] = []

@@ -454,6 +454,20 @@ BUCKET_CONCURRENCY = 4
 # front_bucket_eager_seconds; здесь - на случай настроек без него.
 BUCKET_EAGER_SECONDS = 10
 BUCKET_EAGER_RANGE = (2, 300)
+# Своё окно активного опроса (vless-user bucket window): владелец меняет его
+# командой, без deploy. Выбор лежит отдельным файлом в зашифрованном каталоге
+# рядом с остальным состоянием vless-user, а не в client-settings.json: тот роль
+# записывает из inventory при каждом deploy, и выбор был бы сброшен. Запись
+# главнее значения из inventory; без неё и с негодной записью действует оно.
+BUCKET_WINDOW_FILE = Path({{ front_bucket_window_path | default('/usr/local/etc/xray/bucket-window.json') | to_json }})
+# Отметка незаконченной смены окна. Ставится до первого изменения и снимается,
+# когда всё сохранено и служба перезапущена. Команду могут оборвать посреди
+# смены (закрылся сеанс SSH): запись владельца тогда уже новая, а конфигурация
+# службы, подписки или зашифрованный пакет - ещё нет. По отметке повтор команды
+# доводит смену до конца, а не отвечает «без изменений» по одной записи. Лежит в
+# /run: после перезагрузки сервер возвращается к сохранённому в пакете, и
+# доводить уже нечего.
+BUCKET_WINDOW_PENDING = Path("/run/kalimera-bucket-window.pending")
 # Аварийный канал РЕЗЕРВНОГО каскада: его выход приходит в пакете резервов
 # (vless-user bundle на каскаде с каналом через бакет) и даёт устройству профиль
 # -RESERVE-BUCKET в подписке этого каскада. Вид полей - тот, который записывает
@@ -617,15 +631,58 @@ def render_active_config(users: list[dict]) -> bytes:
     return (json.dumps(config, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
 
 
+def bucket_window_choice() -> tuple:
+    """Окно, которое владелец задал командой: (секунды или None, запись есть, но не годится).
+
+    Испорченный файл и значение вне пределов команду не останавливают: такая
+    запись не учитывается, действует значение из inventory.
+    """
+    try:
+        raw = json.loads(BUCKET_WINDOW_FILE.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None, False
+    except (OSError, ValueError, RecursionError):
+        return None, True
+    value = raw.get("eager_seconds") if isinstance(raw, dict) and raw.get("schema") == 1 else None
+    low, high = BUCKET_EAGER_RANGE
+    if isinstance(value, int) and not isinstance(value, bool) and low <= value <= high:
+        return value, False
+    return None, True
+
+
+def bucket_window(settings: dict) -> dict:
+    """Действующее окно активного опроса и откуда оно взято.
+
+    seconds - окно, с которым собираются конфигурация службы и профили; chosen -
+    своё значение владельца (None - его нет); preset - то, что действует без
+    него: значение из настроек FRONT (inventory, listed) либо значение
+    программы; damaged - запись владельца есть, но не годится.
+    """
+    raw = settings.get("bucket")
+    value = raw.get("eager_seconds") if isinstance(raw, dict) else None
+    listed = isinstance(value, int) and not isinstance(value, bool) and value > 0
+    preset = value if listed else BUCKET_EAGER_SECONDS
+    chosen, damaged = bucket_window_choice()
+    return {"seconds": preset if chosen is None else chosen, "chosen": chosen, "preset": preset,
+            "listed": listed, "damaged": damaged}
+
+
 def bucket_channel(settings: dict) -> dict | None:
-    """Параметры канала через бакет из настроек FRONT; None - канал не подключён."""
+    """Параметры канала через бакет из настроек FRONT; None - канал не подключён.
+
+    Окно активного опроса здесь уже действующее: своё значение владельца
+    (vless-user bucket window) главнее значения из inventory. Отсюда его берут
+    и конфигурация службы, и профиль -BUCKET, и пакет резервов, поэтому deploy,
+    самовосстановление и любая другая команда собирают их с тем же окном.
+    """
     raw = settings.get("bucket")
     if "bucket" not in PROFILE_KINDS or not isinstance(raw, dict) or raw.get("enabled") is not True:
         return None
     for name in ("endpoint", "region", "bucket", "folder", "key_id", "secret"):
         if not isinstance(raw.get(name), str) or not raw[name]:
             return None
-    return raw
+    chosen = bucket_window_choice()[0]
+    return raw if chosen is None else dict(raw, eager_seconds=chosen)
 
 
 def bucket_number(channel: dict, name: str, default: int) -> int:
@@ -763,6 +820,42 @@ def restart_xray() -> None:
 def restart_bucket() -> None:
     """Служба канала перечитывает пользователей, только если запущена: холодный резерв остаётся холодным."""
     subprocess.run([SYSTEMCTL, "try-restart", BUCKET_SERVICE], check=False)
+
+
+def bucket_running() -> bool:
+    """Запущена ли служба канала. Вопрос к systemd: хранилище он не трогает."""
+    return subprocess.run([SYSTEMCTL, "is-active", "--quiet", BUCKET_SERVICE], check=False).returncode == 0
+
+
+def bucket_older_than_config() -> bool:
+    """Запущена ли служба канала раньше, чем на место встала её нынешняя конфигурация.
+
+    То же сравнение, что делает роль (задача «Проверка: служба канала через бакет
+    запущена с нынешней конфигурацией»): время появления файла на месте и время
+    запуска службы по systemd. Если время не названо, служба считается запущенной
+    раньше: лишний перезапуск лучше службы с прежним окном.
+    """
+    shown = subprocess.run([SYSTEMCTL, "show", "--timestamp=unix", "--property=ActiveEnterTimestamp", "--value",
+                            BUCKET_SERVICE], capture_output=True, text=True, check=False)
+    started = (shown.stdout or "").strip().lstrip("@")
+    if shown.returncode != 0 or not started.isdigit() or int(started) <= 0:
+        return True
+    try:
+        return int(BUCKET_CONFIG.stat().st_ctime) > int(started)
+    except OSError:
+        return True
+
+
+def bucket_switched_on() -> bool | None:
+    """Включён ли канал по записи kalimera-bucket; None - узнать не удалось. Хранилище не опрашивается."""
+    if not (os.path.isfile(BUCKET_CTL) and os.access(BUCKET_CTL, os.X_OK)):
+        return None
+    result = subprocess.run([BUCKET_CTL, "--settings", str(SETTINGS_FILE), "--json", "status"],
+                            capture_output=True, text=True, check=False)
+    try:
+        return json.loads(result.stdout)["status"]["state"] == "active"
+    except (ValueError, KeyError, TypeError):
+        return None
 
 
 def uplink_sends_get_body(xhttp: dict) -> bool:
@@ -4686,10 +4779,366 @@ def command_announce(settings: dict, action: str, words: list, pasted: str | Non
     return 0
 
 
-def command_bucket(settings: dict, action: str, hours: int | None) -> int:
+# --- Окно активного опроса канала через бакет: смена командой, без deploy ---
+
+BUCKET_USAGE = ("vless-user bucket [status] · vless-user bucket on [--hours ЧАСЫ] · vless-user bucket off · "
+                "vless-user bucket check · vless-user bucket window [СЕКУНДЫ|default]")
+
+
+class BucketWindowError(Exception):
+    """Шаг смены окна не выполнен: текст называет причину владельцу."""
+
+
+def bucket_preset_words(window: dict) -> str:
+    """Как называется значение, которое действует без своего значения владельца."""
+    if window["listed"]:
+        return "значение из inventory (front_bucket_eager_seconds)"
+    return "значение программы (в настройках FRONT окна нет: их обновит kalimera-deploy --resume на ENTRY)"
+
+
+def bucket_config_window(data: bytes | None = None) -> int | None:
+    """С каким окном собрана конфигурация службы канала, секунды; None - её нет или окно в ней не названо.
+
+    data - содержимое конфигурации, прочитанное раньше; без него читается файл.
+    """
+    try:
+        config = json.loads(BUCKET_CONFIG.read_bytes() if data is None else data)
+        value = config["inbounds"][0]["streamSettings"]["xdriveSettings"]["eagerWindowMs"]
+    except (OSError, ValueError, LookupError, TypeError, RecursionError):
+        return None
+    return value // 1000 if isinstance(value, int) and not isinstance(value, bool) and value > 0 else None
+
+
+def bucket_window_unparsed() -> bool:
+    """Запись владельца - не словарь JSON. Такой файл установщик не принимает в копию состояния FRONT."""
+    try:
+        return not isinstance(json.loads(BUCKET_WINDOW_FILE.read_bytes().decode("utf-8")), dict)
+    except OSError:
+        # Не обычный файл: в архив состояния он не попадает вовсе.
+        return False
+    except (ValueError, RecursionError):
+        return True
+
+
+def bucket_window_lines(window: dict) -> list:
+    """Какое окно действует и откуда оно: строки для bucket status и bucket window."""
+    if window["chosen"] is not None:
+        text = (f"Окно активного опроса: {window['seconds']} с - задано командой vless-user bucket window. Без своего "
+                f"значения действует {bucket_preset_words(window)} - {window['preset']} с.")
+    else:
+        text = f"Окно активного опроса: {window['seconds']} с - {bucket_preset_words(window)}"
+        # Негодная запись - не «не задано»: о ней говорит следующая строка.
+        text += "." if window["damaged"] else "; своего значения командой не задано."
+    lines = [("INFO", text)]
+    if window["damaged"]:
+        low, high = BUCKET_EAGER_RANGE
+        text = (f"Запись о своём значении ({BUCKET_WINDOW_FILE.name}) испорчена или вне пределов {low}-{high} с: она "
+                "не учитывается. Задать заново: vless-user bucket window СЕКУНДЫ; убрать запись: vless-user bucket "
+                "window default.")
+        if bucket_window_unparsed():
+            # Архив с файлом состояния, который не разбирается, установщик отклоняет целиком.
+            text += (" Пока запись не разбирается, копия состояния FRONT на ENTRY не обновляется: в ней остаются "
+                     "прежние пользователи и ссылки подписки.")
+        lines.append(("WARN", text))
+    carried = bucket_config_window()
+    if os.path.lexists(BUCKET_WINDOW_PENDING):
+        lines.append(("WARN", "Прошлая смена окна оборвалась, не дойдя до конца: служба канала и подписки могли "
+                              "остаться с прежним окном, а изменение - не попасть в зашифрованный пакет. Доведите её "
+                              "до конца: vless-user bucket window СЕКУНДЫ либо vless-user bucket window default."))
+    elif carried is not None and carried != window["seconds"]:
+        # Так бывает, когда запись владельца испортили или поправили мимо команды.
+        lines.append(("WARN", f"Конфигурация службы канала сейчас собрана с другим окном - {carried} с. Привести "
+                              "службу и подписки к одному значению: vless-user bucket window СЕКУНДЫ либо vless-user "
+                              "bucket window default."))
+    return lines
+
+
+def subscription_versions() -> dict:
+    """Файлы подписок как есть: {путь: (содержимое, время изменения)}.
+
+    По ним видно, изменила ли что-нибудь пересборка, а откат возвращает файлам
+    прежнее время изменения: по нему nginx считает версию подписки (ETag), и
+    несостоявшаяся смена окна не должна выглядеть для устройств новой версией.
+    """
+    kept: dict = {}
+    try:
+        for path in SUBSCRIPTION_DIR.iterdir():
+            if SUBSCRIPTION_TOKEN_RE.fullmatch(path.name) and path.is_file():
+                kept[path] = (path.read_bytes(), path.stat().st_mtime_ns)
+    except OSError:
+        pass
+    return kept
+
+
+def write_bucket_window(seconds: int | None) -> None:
+    """Записать своё значение окна; None - убрать запись."""
+    if seconds is None:
+        BUCKET_WINDOW_FILE.unlink(missing_ok=True)
+        return
+    payload = json.dumps({"schema": 1, "eager_seconds": seconds}, ensure_ascii=False, indent=2) + "\n"
+    atomic_write(BUCKET_WINDOW_FILE, payload.encode("utf-8"), 0o600, (0, 0))
+
+
+def restore_bucket_window(users: list, settings: dict, kept: bytes | None, previous_config: bytes | None,
+                          previous_subscriptions: dict, rebuilding: bool, restarted: bool, sealed: bool) -> list:
+    """Вернуть всё, как было до команды; возвращает названия того, что вернуть не удалось.
+
+    Конфигурация службы возвращается прежними байтами, а не новой сборкой:
+    откат не должен зависеть от шага, который только что не выполнился. Файлы
+    подписок возвращаются с прежним временем изменения: версия подписки у
+    устройств остаётся прежней, и vless-user status не показывает их отставшими.
+    """
+
+    def code(program: str, action: str) -> int:
+        try:
+            return subprocess.run([program, action], check=False, stdout=subprocess.DEVNULL,
+                                  stderr=subprocess.DEVNULL).returncode
+        except OSError:
+            return 1
+
+    left = []
+    try:
+        current = BUCKET_WINDOW_FILE.read_bytes() if BUCKET_WINDOW_FILE.is_file() else None
+        if current != kept:
+            if kept is None:
+                BUCKET_WINDOW_FILE.unlink(missing_ok=True)
+            else:
+                atomic_write(BUCKET_WINDOW_FILE, kept, 0o600, (0, 0))
+    except OSError:
+        left.append("запись своего значения")
+    try:
+        current = BUCKET_CONFIG.read_bytes() if BUCKET_CONFIG.is_file() else None
+        if current != previous_config:
+            if previous_config is None:
+                BUCKET_CONFIG.unlink(missing_ok=True)
+            else:
+                atomic_write(BUCKET_CONFIG, previous_config, 0o640, (0, pwd.getpwnam(XRAY_USER).pw_gid))
+    except (OSError, KeyError):
+        left.append("конфигурация службы канала")
+    if rebuilding:
+        try:
+            for path, (data, stamp) in previous_subscriptions.items():
+                if (path.read_bytes() if path.is_file() else None) != data:
+                    atomic_write(path, data, 0o640, subscription_owner(), mtime_ns=stamp)
+        except (OSError, KeyError):
+            # Прежнюю версию вернуть не удалось: пересборка ниже запишет профиль с
+            # прежним окном новой версией.
+            pass
+        # Копии открытых ссылок возвращает обычная пересборка; файлы, возвращённые
+        # выше, она не переписывает: их содержимое уже то, которое она собирает.
+        if refresh_subscriptions_quietly(users, settings) is None:
+            left.append("профили подписок")
+    if restarted:
+        # Служба уже перечитала новую конфигурацию: возвращается на прежнюю.
+        restart_bucket()
+    if sealed:
+        # Пакет или манифест могли сохранить новое состояние: они записываются
+        # заново по возвращённым файлам. Не удалось - сверка покажет, расходится ли
+        # сохранённое с возвращённым. Если не удалась и первая запись, в пакете
+        # осталось прежнее, и возвращать нечего; если же в нём новое окно, оно
+        # вернулось бы после перезагрузки, и сообщение об этом говорит.
+        for program, verify, name in ((SECRETCTL, "seal-status", "зашифрованный пакет"),
+                                      (INTEGRITY, "check", "манифест целостности")):
+            if os.path.isfile(program) and os.access(program, os.X_OK) and code(program, "seal") != 0 \
+                    and code(program, verify) != 0:
+                left.append(name)
+    return left
+
+
+def command_bucket_window(users: list, settings: dict, value: str | None) -> int:
+    """vless-user bucket window: показать окно активного опроса, задать своё, вернуть значение из inventory.
+
+    Смена окна - одно действие для владельца: своё значение, конфигурация
+    службы на FRONT и профили -BUCKET в подписках меняются вместе, а сбой любого
+    шага возвращает всё, как было. Службу канала команда не запускает и к
+    хранилищу не обращается: в холодном резерве меняются только файлы, а
+    запущенная служба перезапускается, как после любой смены её конфигурации.
+    Аварийный канал другого каскада в подписке этого (-RESERVE-BUCKET) команда
+    не трогает: его окно задаёт тот каскад и привозит пакет резервов.
+
+    Что изменилось, команда судит по конфигурации службы и профилям, а не по
+    одной записи владельца: повтор после оборванной команды (отметка
+    BUCKET_WINDOW_PENDING) доводит смену до конца - собирает недостающее,
+    сохраняет в пакет и перезапускает службу, если та запущена с прежней
+    конфигурацией.
+    """
+    low, high = BUCKET_EAGER_RANGE
+    before = bucket_window(settings)
+    if value is None:
+        for status, text in bucket_window_lines(before):
+            tell(status, text)
+        tell("INFO", f"Изменить без deploy: vless-user bucket window СЕКУНДЫ (от {low} до {high}). Вернуть значение из "
+                     "inventory: vless-user bucket window default. Длиннее окно - быстрее отклик после паузы и больше "
+                     "запросов списка к хранилищу, пока каналом пользуются.")
+        return 0
+    # Значение сверяется до любого действия: только число без знака либо слово default.
+    if value == "default":
+        wanted = None
+    elif re.fullmatch(r"[1-9][0-9]{0,2}", value) and low <= int(value) <= high:
+        wanted = int(value)
+    else:
+        fail(f"vless-user bucket window [СЕКУНДЫ|default]: СЕКУНДЫ - целое число от {low} до {high}, default - вернуть "
+             "значение из inventory. Ничего не изменено.", 2)
+    chosen, damaged = before["chosen"], before["damaged"]
+    same_record = wanted == chosen and not damaged
+    # Что лежит сейчас: к этому откат вернёт запись владельца, конфигурацию службы и файлы подписок.
+    kept = BUCKET_WINDOW_FILE.read_bytes() if BUCKET_WINDOW_FILE.is_file() else None
+    previous_config = BUCKET_CONFIG.read_bytes() if BUCKET_CONFIG.is_file() else None
+    previous_subscriptions = subscription_versions()
+    # С каким окном служба собрана на самом деле: с записью владельца оно могло разойтись.
+    carried = bucket_config_window(previous_config) if previous_config is not None else None
+    # Прошлая смена окна оборвалась посреди дела: эта команда доводит её до конца.
+    unfinished = os.path.lexists(BUCKET_WINDOW_PENDING)
+    replaced = rebuilding = rebuilt = settled = sealed = running = restarted = went_cold = False
+    step = "запись своего значения"
+    try:
+        BUCKET_WINDOW_PENDING.touch(mode=0o600)
+        if not same_record:
+            write_bucket_window(wanted)
+        after = bucket_window(settings)
+        # Конфигурация и подписки собираются и тогда, когда запись владельца уже
+        # такая: совпавшее обе функции не переписывают, а разошедшееся с записью
+        # (оборванная команда, запись, испорченная мимо команды) приводят к ней.
+        # Поэтому «без изменений» - это про службу и профили, а не про одну запись.
+        step = "сборка конфигурации службы канала"
+        replaced = sync_bucket_config(users, settings)
+        step = "пересборка подписок"
+        rebuilding = True
+        refresh_subscriptions(users, settings)
+        rebuilt = subscription_versions() != previous_subscriptions
+        settled = same_record and not (replaced or rebuilt or unfinished)
+        if not settled:
+            step = "сохранение в зашифрованном пакете"
+            sealed = True
+            if replaced or rebuilt or unfinished:
+                # После оборванной команды неизвестно, что успело сохраниться: сохраняется всё.
+                persist_protected_state()
+            else:
+                # Само окно прежнее: изменилась только запись владельца, а она в манифест целостности не входит.
+                seal_runtime()
+            # Перезапуск - последним, когда всё уже сохранено: он обрывает подключения
+            # через канал, возможно, и то, по которому владелец ввёл эту команду.
+            # Оборванная команда могла записать конфигурацию и не дойти до перезапуска:
+            # тогда конфигурация новее запуска службы.
+            running = bucket_running()
+            if running and (replaced or (unfinished and bucket_older_than_config())):
+                step = "перезапуск службы канала"
+                restarted = True
+                restart_bucket()
+                if not bucket_running():
+                    # Службу мог остановить не сбой, а таймер канала: между проверкой и
+                    # перезапуском вышел срок включения или уснул канал, включённый
+                    # «стуком». Тогда канал уже выключен, и смена окна состоялась.
+                    if bucket_switched_on() is not False:
+                        raise BucketWindowError("после перезапуска служба не запущена: journalctl -u "
+                                                f"{BUCKET_SERVICE}")
+                    running = restarted = False
+                    went_cold = True
+        try:
+            BUCKET_WINDOW_PENDING.unlink(missing_ok=True)
+        except OSError:
+            pass
+    except BaseException as error:
+        left = restore_bucket_window(users, settings, kept, previous_config, previous_subscriptions, rebuilding,
+                                     restarted, sealed)
+        if not left and not unfinished:
+            # Всё, как до команды, и доводить нечего. Отметка прежней оборванной команды остаётся.
+            try:
+                BUCKET_WINDOW_PENDING.unlink(missing_ok=True)
+            except OSError:
+                pass
+        if not isinstance(error, (Exception, SystemExit)):
+            raise
+        if isinstance(error, BucketWindowError):
+            reason = f" ({error})"
+        else:
+            # Отказ через fail() причину уже назвал строкой выше.
+            reason = "" if isinstance(error, SystemExit) else f" ({type(error).__name__})"
+        text = f"Окно активного опроса не изменено: не выполнен шаг «{step}»{reason}. "
+        if left:
+            text += ("Вернуть прежнее состояние удалось не полностью (" + ", ".join(left) + "): проверьте vless-user "
+                     "bucket window и выполните на ENTRY kalimera-deploy --resume.")
+        else:
+            text += f"Всё возвращено, как было до команды: действует прежнее окно - {before['seconds']} с."
+            try:
+                stale = replaced and not restarted and bucket_running()
+            except OSError:
+                stale = False
+            if stale:
+                # Время появления файла на месте назад не вернуть, а роль сравнивает его с запуском службы.
+                text += (" Конфигурация службы канала при этом записана заново, хотя и прежняя: ближайший deploy один "
+                         "раз перезапустит запущенную службу канала, и подключения через канал оборвутся.")
+        fail(text)
+    now = after["seconds"]
+    if settled:
+        if wanted is None:
+            tell("OFF", f"Без изменений: своего значения нет, действует {bucket_preset_words(before)} - "
+                        f"{before['preset']} с.")
+        else:
+            tell("OFF", f"Без изменений: окно активного опроса уже задано командой - {wanted} с.")
+        return 0
+    if not (replaced or rebuilt or unfinished):
+        same = "Само окно прежнее: конфигурация службы канала и профили без изменений."
+        if wanted is not None:
+            tell("OK", f"Окно активного опроса закреплено командой: {now} с. {same} Deploy с другим значением в "
+                       "inventory его не изменит.")
+        else:
+            tell("OK", ("Испорченная запись о своём значении убрана" if chosen is None else "Своё значение убрано")
+                 + f": действует {bucket_preset_words(after)} - {now} с. {same}")
+        return 0
+    # «Было» - окно, с которым служба была собрана: при разошедшейся записи оно вернее записи.
+    was = before["seconds"] if carried is None else carried
+    change = f" (было {was} с)" if was != now else ""
+    lead = ("Прошлая смена окна оборвалась, не дойдя до конца; эта команда привела всё к одному значению. "
+            if unfinished else "")
+    if wanted is not None:
+        tell("OK", f"{lead}Окно активного опроса канала через бакет: {now} с{change}, задано командой. "
+                   "Deploy его не сбросит; вернуть значение из inventory: vless-user bucket window default.")
+    else:
+        if damaged:
+            dropped = "Испорченная запись о своём значении убрана"
+        else:
+            dropped = "Своего значения нет" if chosen is None else "Своё значение убрано"
+        tell("OK", f"{lead}Окно активного опроса канала через бакет: {now} с{change}. {dropped}, действует "
+                   f"{bucket_preset_words(after)}.")
+    if restarted:
+        # Замер на стенде с настоящим Xray: клиент, который продолжает попытки, после
+        # перезапуска службы связь сам не возвращает (сессия XDRIVE без проверки
+        # живости); молчавший возвращает со второго запроса, переподключённый - сразу.
+        tell("WARN", "Служба канала перезапущена с новым окном: подключения через канал оборвались. Устройство, "
+                     "которое сейчас работает через канал, само связь может не вернуть: выключите и включите на нём "
+                     "подключение.")
+    elif went_cold:
+        tell("INFO", "Канал тем временем выключился (вышел срок включения, либо он уснул без трафика): служба "
+                     "остановлена, и команда её не запускала. Новое окно служба получит при включении канала "
+                     "(vless-user bucket on).")
+    elif not running:
+        tell("INFO", "Служба канала сейчас не запущена: команда её не запускала и к хранилищу не обращалась. Новое "
+                     "окно служба получит при включении канала (vless-user bucket on).")
+    elif unfinished:
+        tell("INFO", "Служба канала уже запущена с нынешней конфигурацией: перезапуск не понадобился.")
+    if subscription_domain(settings) is None:
+        tell("INFO", f"Подписка на этом FRONT выключена: профиль {bucket_profile_name()} устройствам не выдаётся, "
+                     "окно изменено только у службы на FRONT.")
+    else:
+        often = (f"само раз в {SUBSCRIPTION_UPDATE_HOURS} ч при включённом подключении" if SUBSCRIPTION_UPDATE_HOURS
+                 else "при включённом подключении")
+        tell("INFO", f"Подписки пересобраны: устройство, у которого в наборе профилей есть BUCKET, получит новое окно "
+                     f"при обновлении подписки - {often} или вручную в приложении. До обновления оно работает с "
+                     "прежним окном. Кто уже скачал: vless-user status.")
+    tell("INFO", "Если канал этого каскада входит в подписку другого каскада (профиль -RESERVE-BUCKET), там окно "
+                 "прежнее: выдайте пакет заново (vless-user bundle ИМЯ...) и примите его на том каскаде (vless-user "
+                 "bundle-import).")
+    return 0
+
+
+def command_bucket(settings: dict, action: str, hours: int | None, value: str | None = None,
+                   users: list | None = None) -> int:
     """vless-user bucket: состояние аварийного канала через бакет, включение и выключение.
 
-    Всё делает kalimera-bucket на этом FRONT; здесь - только показ его ответа.
+    Включает, выключает и проверяет канал kalimera-bucket на этом FRONT; здесь -
+    только показ его ответа. Окно активного опроса (window) меняет сама эта
+    программа: от него зависят конфигурация службы и профили, которые собирает она.
     """
     if bucket_channel(settings) is None:
         fail("Канал через бакет на этом FRONT не подключён. Подключить: на ENTRY kalimera-deploy --resume "
@@ -4698,6 +5147,10 @@ def command_bucket(settings: dict, action: str, hours: int | None) -> int:
         fail("vless-user bucket: ключ --hours относится только к on", 2)
     if hours is not None and not 1 <= hours <= 720:
         fail("vless-user bucket on --hours ЧАСЫ: от 1 до 720", 2)
+    if action == "window":
+        return command_bucket_window(users, settings, value)
+    if value is not None:
+        fail(BUCKET_USAGE, 2)
     if not (os.path.isfile(BUCKET_CTL) and os.access(BUCKET_CTL, os.X_OK)):
         fail("Управление каналом через бакет на этом FRONT ещё не установлено: выполните на ENTRY "
              "kalimera-deploy --resume.", 2)
@@ -4712,6 +5165,9 @@ def command_bucket(settings: dict, action: str, hours: int | None) -> int:
         fail("Управление каналом через бакет не ответило: " + (result.stderr.strip()[-300:] or "нет вывода"))
     for status, text in lines:
         tell(status, text)
+    if action == "status":
+        for status, text in bucket_window_lines(bucket_window(settings)):
+            tell(status, text)
     if action == "on" and result.returncode == 0:
         tell("INFO", f"На устройстве выберите профиль {bucket_profile_name()}. Он есть в подписке устройств, "
                      "у которых в наборе профилей остался BUCKET (vless-user profiles).")
@@ -4794,9 +5250,12 @@ def main() -> int:
                           help="общий набор для всех устройств без своего: auto, main, reserve через запятую или all")
     bucket = subparsers.add_parser(
         "bucket",
-        help="аварийный канал через бакет: status, on [--hours ЧАСЫ], off, check",
+        help="аварийный канал через бакет: status, on [--hours ЧАСЫ], off, check, window [СЕКУНДЫ|default]",
     )
-    bucket.add_argument("action", nargs="?", default="status", choices=("status", "on", "off", "check"))
+    bucket.add_argument("action", nargs="?", default="status", choices=("status", "on", "off", "check", "window"))
+    bucket.add_argument("value", nargs="?", default=None, metavar="СЕКУНДЫ|default",
+                        help="с window: окно активного опроса в секундах; default - вернуть значение из inventory; "
+                             "без значения - показать окно")
     bucket.add_argument("--hours", type=int, default=None, metavar="ЧАСЫ",
                         help="с on: выключить канал самому через столько часов")
     announce = subparsers.add_parser(
@@ -4966,7 +5425,7 @@ def main() -> int:
                                                                        profile_set(None, record["name"])[0])) + ".")
             return 0
         if args.command == "bucket":
-            return command_bucket(settings, args.action, args.hours)
+            return command_bucket(settings, args.action, args.hours, args.value, users)
         if args.command == "announce":
             return command_announce(settings, args.action, args.words, typed)
         if args.command == "sync":

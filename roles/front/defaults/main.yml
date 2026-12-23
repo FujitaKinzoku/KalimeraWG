@@ -88,7 +88,17 @@ front_bucket_concurrency: 4
 # Значение стоит и в конфигурации службы на FRONT, и в профиле -BUCKET, поэтому
 # телефон получает его при обновлении подписки, а канал резервного каскада в
 # подписке основного - с новым пакетом резервов (vless-user bundle).
+#
+# Это начальное значение. Без deploy окно меняет команда на FRONT (с ENTRY -
+# через kalimera-on front): vless-user bucket window СЕКУНДЫ. Заданное командой
+# главнее этой переменной, и deploy его не сбрасывает; vless-user bucket window
+# default возвращает значение отсюда. Какое окно действует и откуда оно,
+# показывает vless-user bucket window.
 front_bucket_eager_seconds: 10
+# Своё значение окна, заданное командой: отдельный файл в зашифрованном каталоге
+# рядом с остальным состоянием vless-user. Он входит в копию состояния FRONT на
+# ENTRY (front_state_files ниже) и убирается вместе с каналом при его отключении.
+front_bucket_window_path: "{{ front_xray_state_dir }}/bucket-window.json"
 # Вход XDRIVE порт не открывает (Xray сам опрашивает бакет), но разбору
 # конфигурации нужен адрес; счётчики трафика Xray отдаёт на 127.0.0.1.
 front_bucket_listen_port: 8447
@@ -142,6 +152,7 @@ front_state_files:
   - {name: profile-sets.json, path: "{{ front_vless_profile_sets_path }}"}
   - {name: exports.json, path: "{{ front_vless_export_ledger_path }}"}
   - {name: announce.json, path: "{{ front_tunnel_subscription_announce_path }}"}
+  - {name: bucket-window.json, path: "{{ front_bucket_window_path }}"}
 front_state_archive_path: /run/kalimera-front-state.tgz
 # Где собирается архив (память, права только root) и где лежит каталог Let's
 # Encrypt: значения меняют только тесты.

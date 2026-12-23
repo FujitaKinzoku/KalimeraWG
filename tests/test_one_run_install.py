@@ -84,6 +84,7 @@ class WizardCase(unittest.TestCase):
         self.bootstrapped: list[tuple[str, bool]] = []
         self.vault_at_first_deploy: dict | None = None
         self.entry_at_first_deploy: dict | None = None
+        self.hosts_at_first_deploy: dict | None = None
 
     def answers(self, resilience: list[str], local_entry: bool, profile: str) -> list[str]:
         lines = ["y"] if local_entry else ["n", "entry.invalid"]
@@ -105,17 +106,24 @@ class WizardCase(unittest.TestCase):
         local_entry: bool = False,
         profile: str = "2",
         route: dict | None = None,
+        hidden: list[str] | None = None,
+        patches: tuple = (),
     ) -> None:
+        """hidden - ответы на скрытые вопросы вместо обычных паролей; patches - подмены сверх общих."""
         answers = iter(self.answers(resilience, local_entry, profile))
-        hidden = iter(([] if local_entry else ["entry-login-value"]) + ["exit-login-value", "standby-login-value"])
+        hidden = iter(
+            hidden if hidden is not None
+            else ([] if local_entry else ["entry-login-value"]) + ["exit-login-value", "standby-login-value"]
+        )
 
         def simulated_run(argv, **_kwargs):
-            # Что видит первый deploy серверов: Vault и переменные ENTRY на тот момент.
+            # Что видит первый deploy серверов: Vault, серверы и переменные ENTRY на тот момент.
             if self.vault_at_first_deploy is None and any(
                 str(item).endswith("playbooks/site.yml") for item in argv
             ):
                 self.vault_at_first_deploy = self.vault()
                 self.entry_at_first_deploy = self.load("group_vars", "entry.yml")
+                self.hosts_at_first_deploy = self.load("hosts.yml")
             self.state.mkdir(parents=True, exist_ok=True)
             (self.state / "amneziawg-package-lock.txt").write_text(
                 "amneziawg=1.0\namneziawg-dkms=1.0\namneziawg-tools=1.0\n", encoding="utf-8"
@@ -143,6 +151,9 @@ class WizardCase(unittest.TestCase):
                 mock.patch.object(deploy, "show_generated_account_passwords"),
                 mock.patch.object(deploy, "detect_local_public_ipv4", return_value="198.51.100.10"),
                 mock.patch.object(deploy, "detect_local_ssh_port", return_value=22),
+                # Локальный ENTRY ставится от root, а тесты идут от обычного пользователя:
+                # ранняя проверка мастера подменена вместе с установкой ключа.
+                mock.patch.object(deploy, "require_root_for_local_entry"),
                 mock.patch.object(deploy, "install_local_key"),
                 mock.patch.object(deploy, "seal_local_controller_state"),
                 mock.patch.object(deploy, "run_controller_backup", return_value=False),
@@ -167,6 +178,7 @@ class WizardCase(unittest.TestCase):
                     side_effect=lambda value, _label: ADDRESSES.get(value, value),
                 ),
                 mock.patch.object(sys, "argv", ["interactive_deploy.py", "--repo-root", str(self.repo)]),
+                *patches,
             ):
                 stack.enter_context(patcher)
             run = stack.enter_context(mock.patch.object(deploy, "run", side_effect=simulated_run))

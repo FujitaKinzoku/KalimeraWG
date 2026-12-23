@@ -64,12 +64,40 @@ runs over SSH from ENTRY.
 | **EXIT** | a VPS abroad with a public IPv4; optionally one or two more at other providers |
 | **FRONT** | optional: a VPS with a domain for the fallback TLS entry |
 | **System** | a clean Ubuntu 24.04 LTS on every server |
-| **Access** | to EXIT and FRONT: SSH **with a password**, as root or as a user with `sudo`; the installer leaves key-only access behind |
+| **Access** | to EXIT and FRONT: SSH as root or as a user with `sudo`, **with a password or with an SSH key**; the installer leaves key-only access behind |
 
 ### If a server has only a key, or root login is disabled
 
-Cloud VPS often let in only an ordinary user with a key. The installer needs
-password login while it works. On such an EXIT or FRONT run this as your user:
+Cloud VPS are often created without a password: the provider gives you an
+ordinary user and its SSH key. There is no need to enable password login on
+such a server: this is how releases newer than 4.0.0 work, and release 4.0.0 is
+covered below. When the installer asks for the user, name that user; when it
+asks for the SSH password, press Enter and give the private key file you use to
+log in to the server. From there the installer does the rest:
+
+- logs in with that key and adds the management key of the cascade for the user;
+- gets root rights through `sudo`; if `sudo` asks for a password, the installer
+  asks you for it once and checks it on the server;
+- at the end leaves only the `kalimera` login with your key on the server.
+
+Put the key file on ENTRY beforehand with mode `600` and delete it after the
+installation: the installer neither copies it nor remembers it. A key with a
+passphrase works too, the installer asks for the passphrase.
+
+You can also do without a file: before the password question the installer
+shows the management key of the cascade. Give it to the provider when the
+server is created, or append it to `~/.ssh/authorized_keys` of the user on the
+server yourself, and press Enter at both questions. This way your private key
+never leaves your computer.
+
+On ENTRY the installer runs locally as root. If you logged in as an ordinary
+user with `sudo`, the install command continues as root by itself.
+
+**Release 4.0.0 and earlier.** Login with a key and the switch to root through
+`sudo` appeared after release 4.0.0. Its installer accepts only a password for
+the first login and runs only as root (`sudo -i` if you logged in as an ordinary
+user). On an EXIT or FRONT that lets in only a key, run this as your user before
+installing such a release:
 
 ```bash
 sudo passwd root
@@ -85,12 +113,10 @@ settings already override it and password login is closed):
 sudo rm /etc/ssh/sshd_config.d/01-bootstrap.conf && sudo systemctl restart ssh
 ```
 
-ENTRY does not need this: the installer runs there locally as root (`sudo -i` if
-you logged in as an ordinary user).
-
 ### Run the installer
 
-On ENTRY, as root:
+On ENTRY, as root. A user with `sudo` runs the same command: in releases newer
+than 4.0.0 it continues as root by itself, in release 4.0.0 run `sudo -i` first.
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/FujitaKinzoku/KalimeraWG/v4.0.0/install.sh | bash

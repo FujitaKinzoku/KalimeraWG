@@ -1,4 +1,49 @@
 #!/usr/bin/env bash
+
+# Установка идёт от root. Хостер нередко даёт только пользователя с sudo: тогда
+# сценарий сам продолжает работу от root через sudo. Пароль sudo спрашивает на
+# терминале сам. Блок стоит первым и ни на что ниже не опирается: при запуске
+# «curl ... | bash» сценарий приходит стандартным вводом, запустить его заново
+# нельзя, и оболочка root дочитывает его продолжение из того же ввода.
+# KALIMERA_VERSION и KALIMERA_DIR передаются явно: sudo окружение не сохраняет.
+if (( EUID != 0 )) && [[ -z "${KALIMERA_INSTALL_AS_ROOT:-}" ]]; then
+    if ! command -v sudo >/dev/null 2>&1; then
+        printf 'Ошибка: %s\n' 'установке нужны права root, а команды sudo на этом сервере нет. Станьте root командой «su -» и повторите установку' >&2
+        exit 1
+    fi
+    root_environment=(KALIMERA_INSTALL_AS_ROOT=1)
+    [[ -z "${KALIMERA_VERSION:-}" ]] || root_environment+=("KALIMERA_VERSION=$KALIMERA_VERSION")
+    [[ -z "${KALIMERA_DIR:-}" ]] || root_environment+=("KALIMERA_DIR=$KALIMERA_DIR")
+    # Как продолжить от root, зависит от того, откуда оболочка читает сценарий.
+    # Оболочка root без сценария осталась бы ждать команд на терминале либо
+    # молча завершилась бы, поэтому неизвестный способ запуска - отказ.
+    script_source="${BASH_SOURCE[0]:-}"
+    if [[ -f "$script_source" && -r "$script_source" && "$script_source" != /dev/* && "$script_source" != /proc/* ]]; then
+        # Файл на диске: запускается заново.
+        script_from='file'
+    elif [[ -z "$script_source" && -n "${BASH_EXECUTION_STRING:-}" ]]; then
+        # bash -c "$(curl ...)": текст сценария целиком лежит в переменной оболочки.
+        script_from='text'
+    elif [[ -p "$script_source" && "$script_source" == "$0" ]]; then
+        # bash <(curl ...): сценарий читается из канала, а sudo закрыл бы его
+        # дескриптор. Продолжение сценария передаётся стандартным вводом.
+        script_from='pipe'
+    elif [[ -z "$script_source" && $- == *s* && ! -t 0 ]]; then
+        # curl ... | bash: продолжение сценария уже в стандартном вводе.
+        script_from='input'
+    else
+        printf 'Ошибка: %s\n' 'установке нужны права root, а продолжить её через sudo при таком способе запуска нельзя. Станьте root командой «sudo -i» и повторите ту же команду установки' >&2
+        exit 1
+    fi
+    printf '%s\n' 'Установка выполняется от root: переключение через sudo...'
+    case "$script_from" in
+        file) exec sudo -H env "${root_environment[@]}" bash "$script_source" "$@" ;;
+        text) exec sudo -H env "${root_environment[@]}" bash -s -- "$@" <<<"$BASH_EXECUTION_STRING" ;;
+        pipe) exec sudo -H env "${root_environment[@]}" bash -s -- "$@" <"$script_source" ;;
+        input) exec sudo -H env "${root_environment[@]}" bash -s -- "$@" ;;
+    esac
+fi
+
 set -Eeuo pipefail
 
 readonly REPOSITORY_URL="https://github.com/FujitaKinzoku/KalimeraWG.git"

@@ -18,6 +18,7 @@ import os
 import pwd
 import re
 import secrets
+import shlex
 import shutil
 import signal
 import socket
@@ -4450,9 +4451,10 @@ def enable_front_profile(production: Path, vault_password: Path) -> bool:
     front_new_port = prompt_port("Новый управляемый SSH-порт FRONT сервера", 56777)
     if front_new_port < 1024:
         fail("Управляемый SSH-порт FRONT должен находиться в диапазоне 1024–65535")
-    front_password = prompt_secret("Пароль SSH FRONT сервера (ввод скрыт): ")
-    if not front_password:
-        fail("Начальный пароль SSH FRONT не может быть пустым")
+    show_control_key_hint(Path.home() / ".ssh" / "awg-iac-production.pub")
+    front_password = prompt_secret("Пароль SSH FRONT сервера (ввод скрыт; Enter - вход по SSH-ключу): ")
+    # Пустой пароль - вход по ключу: своим файлом ключа либо управляющим ключом каскада.
+    front_key = None if front_password else ask_login_key()
 
     front_origin_domain = prompt("Origin-домен FRONT (A-запись уже указывает на этот сервер)")
     if not _DOMAIN_RE.match(front_origin_domain or ""):
@@ -4549,14 +4551,19 @@ def enable_front_profile(production: Path, vault_password: Path) -> bool:
     ssh_public = Path(str(ssh_private) + ".pub")
     if not ssh_private.is_file() or not ssh_public.is_file():
         fail("Не найден управляющий SSH-ключ awg-iac-production")
-    front_password = bootstrap_key(
-        front_host,
-        front_user,
-        front_port,
-        front_password,
-        ssh_public,
-        "FRONT сервер",
-    )
+    if front_password:
+        front_password = bootstrap_key(
+            front_host,
+            front_user,
+            front_port,
+            front_password,
+            ssh_public,
+            "FRONT сервер",
+        )
+    else:
+        front_user, front_password = new_server_login(
+            front_host, front_user, front_port, "", ssh_public, ssh_private, "FRONT сервер", front_key
+        )
     front_automation_source_ipv4 = remote_observed_ssh_source_ipv4(
         front_host,
         front_user,
@@ -4565,11 +4572,14 @@ def enable_front_profile(production: Path, vault_password: Path) -> bool:
     )
     if not front_automation_source_ipv4:
         fail("FRONT не подтвердил исходный IPv4 управляющего SSH-сеанса")
+    # Пароль sudo нужен только пользователю не root, у которого sudo его спрашивает:
+    # после входа по ключу он бывает пуст.
+    front_become = front_user != "root" and bool(front_password)
     # Vault и файлы inventory встают на место вместе: с адресом FRONT в entry.yml
     # без самого сервера в hosts.yml следующий запуск создавал настройки FRONT
     # для сервера, которого в каскаде нет.
     writes = InventoryWrites()
-    if front_user != "root":
+    if front_become:
         vault_path = production / "group_vars" / "all" / "vault.yml"
         vault_secret = vault_password.read_bytes().rstrip(b"\r\n")
         vault_lib = VaultLib([("default", VaultSecret(vault_secret))])
@@ -4594,7 +4604,7 @@ def enable_front_profile(production: Path, vault_password: Path) -> bool:
         "security_allow_ssh_port_change": front_port != front_new_port,
         "security_automation_source_ipv4": front_automation_source_ipv4,
     }
-    if front_user != "root":
+    if front_become:
         front_host_vars["ansible_become_password"] = "{{ vault_front_become_password }}"
     # Inventory меняется только теперь, когда ключ установлен и FRONT подтвердил
     # адрес управляющего сеанса. Раньше entry.yml и front.yml писались до этого:
@@ -4807,6 +4817,8 @@ class StandbyExitServer(NamedTuple):
     """Новый резервный EXIT: ответы владельца и то, что выяснено на самом сервере.
 
     automation_source_ipv4 пуст, пока на сервер не поставлен управляющий ключ.
+    login_key - файл ключа владельца для первого входа, если пароля нет; после
+    входа он больше не нужен и в записи не остаётся.
     """
 
     host: str
@@ -4816,6 +4828,7 @@ class StandbyExitServer(NamedTuple):
     new_port: int
     password: str
     automation_source_ipv4: str = ""
+    login_key: LoginKey | None = None
 
 
 # Порт проверки адреса сервера по умолчанию (roles/security/defaults/main.yml).
@@ -4884,10 +4897,12 @@ def ask_standby_exit_server(
         fail(port_problem)
     show_control_key_hint(Path.home() / ".ssh" / "awg-iac-production.pub")
     standby_password = prompt_secret(
-        "Пароль SSH резервного EXIT (ввод скрыт; Enter - на сервере уже стоит управляющий ключ): "
+        "Пароль SSH резервного EXIT (ввод скрыт; Enter - вход по SSH-ключу): "
     )
+    standby_key = None if standby_password else ask_login_key()
     return StandbyExitServer(
-        standby_host, standby_ipv4, standby_user, standby_port, standby_new_port, standby_password
+        standby_host, standby_ipv4, standby_user, standby_port, standby_new_port, standby_password,
+        login_key=standby_key,
     )
 
 
@@ -4896,18 +4911,22 @@ def prepare_standby_exit_server(
 ) -> StandbyExitServer:
     """Поставить на новый сервер управляющий ключ и узнать исходный адрес SSH-сеанса.
 
-    role - как сервер назван в сообщениях: резервный или третий EXIT.
+    role - как сервер назван в сообщениях: резервный или третий EXIT. В ответе
+    пользователь тот, под которым сервер принял вход, а пароль - пароль sudo.
     """
-    password = new_server_login(
-        server.host, server.user, server.port, server.password, ssh_public, ssh_private, role
+    user, password = new_server_login(
+        server.host, server.user, server.port, server.password, ssh_public, ssh_private, role,
+        server.login_key,
     )
+    # Ключ владельца своё отслужил: в записи о сервере он не остаётся.
+    server = server._replace(user=user, password=password, login_key=None)
     automation_source_ipv4 = remote_observed_ssh_source_ipv4(
         server.host, server.user, server.port, ssh_private
     )
     if not automation_source_ipv4:
         fail(f"{role[:1].upper()}{role[1:]} не подтвердил исходный IPv4 управляющего SSH-сеанса")
     require_exit_address_usable(server.host, server.user, server.port, ssh_private, role)
-    return server._replace(password=password, automation_source_ipv4=automation_source_ipv4)
+    return server._replace(automation_source_ipv4=automation_source_ipv4)
 
 
 def enable_standby_exit(
@@ -5053,7 +5072,10 @@ def enable_standby_exit(
             }
         ],
     }
-    if standby_user != "root":
+    # Пароль sudo нужен только пользователю не root, у которого sudo его спрашивает:
+    # после входа по ключу он бывает пуст, и хранить тогда нечего.
+    standby_become = standby_user != "root" and bool(standby_password)
+    if standby_become:
         vault_updates["vault_exit_standby_become_password"] = standby_password
     # Vault и три файла inventory встают на место вместе: с признаком резервного
     # EXIT без сервера в hosts.yml ENTRY поднял бы туннель до сервера, которого нет.
@@ -5108,7 +5130,7 @@ def enable_standby_exit(
         "vault_awg3_header_protection_key": "{{ vault_awg_standby_header_protection_key }}",
         "runtime_secrets_advertise_ipv4": standby_ipv4,
     }
-    if standby_user != "root":
+    if standby_become:
         standby_vars["ansible_become_password"] = "{{ vault_exit_standby_become_password }}"
     children["exit"]["hosts"][STANDBY_EXIT_HOST] = standby_vars
     writes.yaml_write(hosts_path, hosts_document)
@@ -5144,8 +5166,14 @@ def finish_staged_standby_exit(
     hosts_document = load_yaml(hosts_path)
     standby = hosts_document["all"]["children"]["exit"]["hosts"][STANDBY_EXIT_HOST]
     standby["security_automation_source_ipv4"] = prepared.automation_source_ipv4
+    # При входе по ключу сервер мог попросить войти другим пользователем, а пароль
+    # sudo, если он нужен, становится известен только теперь.
+    standby["ansible_user"] = prepared.user
+    become = prepared.user != "root" and bool(prepared.password)
+    if become:
+        standby["ansible_become_password"] = "{{ vault_exit_standby_become_password }}"
     yaml_write(hosts_path, hosts_document)
-    if prepared.user != "root":
+    if become:
         update_production_vault(
             production, vault_password, {"vault_exit_standby_become_password": prepared.password}
         )
@@ -5355,9 +5383,10 @@ def ask_third_exit_server(
         fail(port_problem)
     show_control_key_hint(Path.home() / ".ssh" / "awg-iac-production.pub")
     password = prompt_secret(
-        "Пароль SSH третьего EXIT (ввод скрыт; Enter - на сервере уже стоит управляющий ключ): "
+        "Пароль SSH третьего EXIT (ввод скрыт; Enter - вход по SSH-ключу): "
     )
-    return StandbyExitServer(host, ipv4, user, port, new_port, password)
+    login_key = None if password else ask_login_key()
+    return StandbyExitServer(host, ipv4, user, port, new_port, password, login_key=login_key)
 
 
 def enable_third_exit(
@@ -5525,7 +5554,10 @@ def enable_third_exit(
             }
         ],
     }
-    if server.user != "root":
+    # Пароль sudo нужен только пользователю не root, у которого sudo его спрашивает:
+    # после входа по ключу он бывает пуст, и хранить тогда нечего.
+    third_become = server.user != "root" and bool(server.password)
+    if third_become:
         vault_updates["vault_exit_third_become_password"] = server.password
     if tls_name:
         material = dict(read_production_vault(production, vault_password).get(TRANSIT_TLS_VAULT_KEY) or {})
@@ -5584,7 +5616,7 @@ def enable_third_exit(
         "vault_awg3_header_protection_key": "{{ vault_awg_third_header_protection_key }}",
         "runtime_secrets_advertise_ipv4": third_ipv4,
     }
-    if server.user != "root":
+    if third_become:
         third_vars["ansible_become_password"] = "{{ vault_exit_third_become_password }}"
     if tls_name:
         third_vars["transit_tls_server_name"] = tls_name
@@ -5613,8 +5645,14 @@ def finish_staged_third_exit(production: Path, vault_password: Path, server: Sta
     hosts_document = load_yaml(hosts_path)
     third = hosts_document["all"]["children"]["exit"]["hosts"][THIRD_EXIT_HOST]
     third["security_automation_source_ipv4"] = prepared.automation_source_ipv4
+    # При входе по ключу сервер мог попросить войти другим пользователем, а пароль
+    # sudo, если он нужен, становится известен только теперь.
+    third["ansible_user"] = prepared.user
+    become = prepared.user != "root" and bool(prepared.password)
+    if become:
+        third["ansible_become_password"] = "{{ vault_exit_third_become_password }}"
     yaml_write(hosts_path, hosts_document)
-    if prepared.user != "root":
+    if become:
         update_production_vault(
             production, vault_password, {"vault_exit_third_become_password": prepared.password}
         )
@@ -6449,10 +6487,15 @@ def controller_runs_on_entry(hosts_document: dict) -> bool:
 
 
 def passwordless_sudo_works(host: str, user: str, port: int, private_key: Path) -> bool:
-    """Выполняется ли на сервере sudo без пароля для этого пользователя."""
+    """Выполняется ли на сервере sudo без пароля для этого пользователя.
+
+    Вход идёт только управляющим ключом (IdentitiesOnly), как и проверка этого
+    ключа в new_server_login: ключ из ssh-agent владельца её не подменяет.
+    """
     result = SESSION.run(
         [
-            require_command("ssh"), "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new",
+            require_command("ssh"), "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes",
+            "-o", "StrictHostKeyChecking=accept-new",
             "-o", "ConnectTimeout=10", "-o", "ConnectionAttempts=1",
             "-i", str(private_key), "-p", str(port), f"{user}@{host}", "sudo -n true",
         ],
@@ -6464,7 +6507,16 @@ def passwordless_sudo_works(host: str, user: str, port: int, private_key: Path) 
 
 
 def show_control_key_hint(public_key: Path) -> None:
-    """Показать управляющий ключ для хостера, который создаёт сервер только с входом по ключу."""
+    """Сказать перед вопросом о пароле, как открыть сервер без пароля.
+
+    Пустой ответ на вопрос о пароле - вход по ключу: своим файлом ключа, который
+    сервер уже принимает, либо управляющим ключом каскада, если его указали
+    хостеру при создании сервера. Управляющий ключ показывается здесь же.
+    """
+    print(
+        "Если у сервера нет пароля и вход только по SSH-ключу, на вопрос о пароле нажмите Enter и "
+        "укажите файл закрытого ключа, которым вы входите на сервер. Пользователь может быть не root."
+    )
     try:
         line = public_key.read_text(encoding="utf-8").strip()
     except OSError:
@@ -6472,10 +6524,509 @@ def show_control_key_hint(public_key: Path) -> None:
     if not line:
         return
     print(
-        "Если хостер создаёт сервер только с входом по SSH-ключу, укажите при создании сервера "
-        "этот ключ, а на вопрос о пароле нажмите Enter:"
+        "Файл не нужен, если на сервере уже стоит управляющий ключ каскада: укажите при создании "
+        "сервера этот ключ либо сами допишите его в ~/.ssh/authorized_keys пользователя, и на оба "
+        "вопроса нажмите Enter:"
     )
     print(f"  {line}")
+
+
+def ensure_control_key(ssh_private: Path) -> None:
+    """Создать управляющую пару ключей каскада, если её ещё нет."""
+    if not ssh_private.exists():
+        ssh_private.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        run(
+            [
+                require_command("ssh-keygen"),
+                "-q",
+                "-t",
+                "ed25519",
+                "-N",
+                "",
+                "-f",
+                str(ssh_private),
+                "-C",
+                "awg-iac-production",
+            ]
+        )
+    ssh_private.chmod(0o600)
+
+
+class LoginKey(NamedTuple):
+    """Закрытый SSH-ключ владельца, которым новый сервер открывается в первый раз.
+
+    Ключ принадлежит владельцу. Путь к файлу и парольная фраза живут только в
+    памяти установщика на время запуска: в inventory, Vault, журнал и каталог
+    состояния они не попадают, а сам файл установщик не меняет и не удаляет.
+    """
+
+    path: Path
+    passphrase: str = ""
+
+
+class LoginKeyError(Exception):
+    """Ключ владельца не годится для входа; текст - причина простыми словами."""
+
+
+# Сколько раз спрашивается файл ключа, парольная фраза и пароль sudo и сколько раз
+# повторяется вход по ключу: столько же, сколько bootstrap_key повторяет пароль.
+LOGIN_ATTEMPTS = 3
+# Срок одного входа ключом владельца: как у установки ключа по паролю.
+LOGIN_KEY_TIMEOUT = 45
+_PRIVATE_KEY_HEAD_RE = re.compile(r"-{5}BEGIN [A-Z0-9 ]*PRIVATE KEY-{5}")
+_PUBLIC_KEY_PREFIXES = ("ssh-", "ecdsa-", "sk-ssh-", "sk-ecdsa-")
+# Облачные образы Ubuntu принимают ключ и для root, но вместо команды отвечают
+# этой фразой. Имя берётся только в виде, допустимом для учётной записи: это
+# ответ сервера, и он попадёт в inventory.
+_LOGIN_AS_RE = re.compile(r'Please login as the user "([a-z_][a-z0-9_-]{0,31})"')
+
+
+def login_key_problem(path: Path) -> str:
+    """Почему файл не годится как закрытый ключ для ssh; пустая строка - годится.
+
+    Права файла установщик не исправляет: ключ принадлежит владельцу, поэтому
+    называется точная команда.
+    """
+    try:
+        status = path.stat()
+    except OSError:
+        return f"файла {path} нет либо он недоступен."
+    if not stat.S_ISREG(status.st_mode):
+        return f"{path} - не обычный файл."
+    try:
+        with path.open("rb") as handle:
+            head = handle.read(4096).decode("utf-8", "replace").lstrip()
+    except OSError as error:
+        return f"файл {path} не читается ({error.strerror or type(error).__name__})."
+    if path.name.endswith(".pub") or head.startswith(_PUBLIC_KEY_PREFIXES):
+        return (
+            f"{path} - открытый ключ. Нужен файл закрытого ключа: обычно он лежит рядом, "
+            "под тем же именем без .pub."
+        )
+    if head.startswith("PuTTY-User-Key-File"):
+        return (
+            f"{path} - ключ в формате PuTTY. Сохраните его в формате OpenSSH "
+            "(PuTTYgen: Conversions - Export OpenSSH key) и укажите новый файл."
+        )
+    if not _PRIVATE_KEY_HEAD_RE.match(head):
+        return f"{path} не похож на закрытый ключ: файл начинается не со строки BEGIN ... PRIVATE KEY."
+    if stat.S_IMODE(status.st_mode) & 0o077:
+        return (
+            f"файл {path} открыт другим пользователям, и ssh такой ключ не принимает. "
+            f"Выполните и укажите файл снова:\n  chmod 600 {shlex.quote(str(path))}"
+        )
+    return ""
+
+
+def ssh_keygen_environment() -> dict[str, str]:
+    """Окружение ssh-keygen, в котором он не зовёт оконный запрос парольной фразы."""
+    environment = {
+        name: value
+        for name, value in os.environ.items()
+        if name not in ("DISPLAY", "WAYLAND_DISPLAY", "SSH_ASKPASS")
+    }
+    environment["SSH_ASKPASS_REQUIRE"] = "never"
+    return environment
+
+
+def login_key_is_protected(path: Path) -> bool | None:
+    """Защищён ли закрытый ключ парольной фразой; None - ssh-keygen не читает файл как ключ."""
+    try:
+        result = subprocess.run(
+            [require_command("ssh-keygen"), "-y", "-P", "", "-f", str(path)],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            env=ssh_keygen_environment(),
+            timeout=30,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return None
+    if result.returncode == 0:
+        return False
+    return True if b"incorrect passphrase" in (result.stderr or b"") else None
+
+
+def login_key_scratch_directory() -> str | None:
+    """Каталог в памяти для копии ключа владельца без парольной фразы; None - такого нет.
+
+    Копия на постоянном диске оставалась бы в его свободных блоках и после
+    удаления. От root это /run, как у остальных временных секретов установщика;
+    без прав root - каталог сеанса пользователя либо /dev/shm.
+    """
+    for candidate in (volatile_directory(), os.environ.get("XDG_RUNTIME_DIR"), "/dev/shm"):
+        if candidate and os.path.isdir(candidate) and os.access(candidate, os.W_OK | os.X_OK):
+            return candidate
+    return None
+
+
+# Каталог копии ключа владельца без парольной фразы. Копия живёт один вход:
+# снятие фразы и сам вход вместе короче IDENTITY_COPY_MAX_AGE секунд.
+IDENTITY_COPY_PREFIX = "kalimera-login-key-"
+IDENTITY_COPY_MAX_AGE = 600
+
+
+def remove_stale_login_key_copies() -> None:
+    """Удалить копии ключа владельца, которые оставил оборванный запуск.
+
+    Запуск, который убит (SIGKILL, нехватка памяти), копию за собой не удаляет,
+    и она лежала бы в памяти до перезагрузки. Каталог моложе срока не трогается:
+    им может пользоваться другой запуск, который входит на сервер прямо сейчас.
+    """
+    scratch = login_key_scratch_directory()
+    if scratch is None:
+        return
+    with contextlib.suppress(OSError):
+        for stale in Path(scratch).glob(f"{IDENTITY_COPY_PREFIX}*"):
+            with contextlib.suppress(OSError):
+                status = stale.lstat()
+                if (
+                    stat.S_ISDIR(status.st_mode)
+                    and status.st_uid == os.geteuid()
+                    and time.time() - status.st_mtime > IDENTITY_COPY_MAX_AGE
+                ):
+                    shutil.rmtree(stale, ignore_errors=True)
+
+
+@contextlib.contextmanager
+def hangup_as_interrupt() -> Iterator[None]:
+    """На время блока обрыв SSH (SIGHUP) и остановка (SIGTERM) идут тем же путём, что Ctrl+C.
+
+    По умолчанию эти сигналы завершают процесс сразу, без блоков finally:
+    временный файл с секретом остался бы лежать. Обработчик, который уже стоит
+    (запуск нескольких функций, защищённая часть deploy), не заменяется.
+    """
+    replaced: dict[int, object] = {}
+    for name in ("SIGHUP", "SIGTERM"):
+        number = getattr(signal, name, None)
+        if number is None:
+            continue
+        with contextlib.suppress(OSError, ValueError):
+            if signal.getsignal(number) is signal.SIG_DFL:
+                replaced[number] = signal.signal(number, _raise_keyboard_interrupt)
+    try:
+        yield
+    finally:
+        for number, handler in replaced.items():
+            with contextlib.suppress(OSError, ValueError, TypeError):
+                signal.signal(number, handler)
+
+
+@contextlib.contextmanager
+def login_key_identity(key: LoginKey) -> Iterator[Path]:
+    """Файл ключа для ssh -i: сам ключ владельца либо его копия без парольной фразы.
+
+    ssh без терминала парольную фразу не спрашивает, а передать её аргументом
+    или переменной окружения значило бы показать её в списке процессов. Поэтому
+    фраза снимается с копии ключа: копия лежит в памяти с правами 0600 и
+    удаляется, как только вход выполнен, в том числе при обрыве SSH и остановке
+    установщика (hangup_as_interrupt). Фразу ssh-keygen читает со стандартного
+    ввода; с терминалом он читал бы её с терминала, поэтому запускается в своём
+    сеансе, без него. Файл владельца не меняется.
+    """
+    if not key.passphrase:
+        yield key.path
+        return
+    scratch = login_key_scratch_directory()
+    if scratch is None:
+        raise LoginKeyError(
+            "ключ защищён парольной фразой, а каталога в памяти для его временной копии на этой "
+            "машине нет. Сделайте копию ключа, снимите с неё фразу (ssh-keygen -p -f КОПИЯ) и "
+            "укажите копию."
+        )
+    remove_stale_login_key_copies()
+    with hangup_as_interrupt(), tempfile.TemporaryDirectory(
+        prefix=IDENTITY_COPY_PREFIX, dir=scratch
+    ) as directory:
+        os.chmod(directory, 0o700)
+        identity = Path(directory) / "identity"
+        try:
+            secure_write(identity, key.path.read_bytes())
+            result = subprocess.run(
+                [require_command("ssh-keygen"), "-p", "-N", "", "-f", str(identity)],
+                input=(key.passphrase + "\n").encode("utf-8"),
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                env=ssh_keygen_environment(),
+                start_new_session=True,
+                timeout=60,
+                check=False,
+            )
+        except OSError as error:
+            raise LoginKeyError(
+                f"копия ключа не создана ({error.strerror or type(error).__name__})."
+            ) from None
+        except subprocess.TimeoutExpired:
+            raise LoginKeyError("ssh-keygen не снял парольную фразу за 60 секунд.") from None
+        if result.returncode != 0:
+            if b"incorrect passphrase" in (result.stderr or b""):
+                raise LoginKeyError("парольная фраза к ключу не подошла.")
+            raise LoginKeyError("ssh-keygen не смог снять парольную фразу с копии ключа.")
+        yield identity
+
+
+def prompt_passphrase(label: str) -> str:
+    """Скрытый ввод парольной фразы ключа владельца.
+
+    В Vault и inventory она не записывается, поэтому на знаки шаблонов Ansible не
+    проверяется: фраза с ними - обычная фраза.
+    """
+    if SESSION.detached:
+        fail(f"{unanswered(label.strip().rstrip(':'))}. Deploy остановлен; повторите команду из терминала")
+    return getpass.getpass(label)
+
+
+def open_login_key(path: Path) -> LoginKey:
+    """Проверить файл ключа владельца; у ключа с парольной фразой спросить и проверить её.
+
+    Причину отказа несёт LoginKeyError. На сервер проверка не ходит.
+    """
+    problem = login_key_problem(path)
+    if problem:
+        raise LoginKeyError(problem)
+    protected = login_key_is_protected(path)
+    if protected is None:
+        if login_key_has_windows_line_ends(path):
+            # Ключ в формате OpenSSH с такими переводами строк ssh не читает, а
+            # ключ в формате PEM читает, поэтому причина называется только после отказа.
+            raise LoginKeyError(
+                f"в файле {path} переводы строк Windows (CRLF), и ssh такой ключ не читает. "
+                f"Уберите их и укажите файл снова:\n  sed -i 's/\\r$//' {shlex.quote(str(path))}"
+            )
+        raise LoginKeyError(f"ssh-keygen не читает {path} как закрытый ключ.")
+    if not protected:
+        return LoginKey(path)
+    passphrase = prompt_passphrase(f"Парольная фраза ключа {path.name} (ввод скрыт): ")
+    if not passphrase:
+        # Ключ без фразы идёт в ssh как есть (login_key_identity): защищённый файл
+        # сервер не открыл бы, а причиной отказа был бы назван сам сервер.
+        raise LoginKeyError("ключ защищён парольной фразой, а фраза не введена.")
+    key = LoginKey(path, passphrase)
+    with login_key_identity(key):
+        pass
+    return key
+
+
+def login_key_has_windows_line_ends(path: Path) -> bool:
+    """Есть ли в начале файла ключа переводы строк Windows."""
+    try:
+        with path.open("rb") as handle:
+            return b"\r\n" in handle.read(4096)
+    except OSError:
+        return False
+
+
+def ask_login_key(server_state: str = "") -> LoginKey | None:
+    """Спросить файл закрытого ключа, которым владелец входит на новый сервер.
+
+    Задаётся после пустого ответа на вопрос о пароле этого сервера. Пустой ответ
+    и здесь значит, что на сервере уже стоит управляющий ключ каскада (None).
+    Ошибка в ответе не останавливает запуск: к этому вопросу в мастере введено
+    больше двадцати значений, поэтому он задаётся заново, всего три раза.
+
+    server_state - что сказать о сервере, если ответ так и не принят. Первый раз
+    вопрос задаётся до любого входа; повторно - после отказа сервера, когда
+    управляющий ключ мог быть уже записан (new_server_login).
+    """
+    for attempt in range(1, LOGIN_ATTEMPTS + 1):
+        answer = prompt(
+            "Файл закрытого SSH-ключа для входа на этот сервер "
+            "(Enter - на сервере уже стоит управляющий ключ)"
+        )
+        if not answer:
+            return None
+        path = Path(os.path.abspath(os.path.expanduser(answer)))
+        try:
+            return open_login_key(path)
+        except LoginKeyError as error:
+            print(f"Не подходит: {error}")
+        if attempt < LOGIN_ATTEMPTS:
+            print("Укажите файл ключа ещё раз.")
+    fail(
+        f"Файл закрытого SSH-ключа не принят с {LOGIN_ATTEMPTS} попыток"
+        + (f". {server_state}" if server_state else ": вход на сервер не выполнялся")
+    )
+
+
+# Запись управляющего ключа пользователю на сервере. Строка ключа приходит
+# стандартным вводом. Ключ, который уже записан, второй раз не добавляется, а
+# файл без перевода строки в конце сначала получает его: иначе новый ключ
+# склеился бы с последним, и не работал бы ни тот, ни другой (install_local_key).
+# Оболочка входа у пользователя может быть любой, поэтому команду выполняет sh.
+_INSTALL_CONTROL_KEY_SCRIPT = (
+    "umask 077; cd || exit 1; "
+    'IFS= read -r key || [ -n "$key" ] || exit 1; [ -n "$key" ] || exit 1; '
+    "mkdir -p .ssh || exit 1; file=.ssh/authorized_keys; "
+    'if [ -f "$file" ] && grep -qxF -- "$key" "$file"; then exit 0; fi; '
+    'if [ -s "$file" ] && [ -n "$(tail -c 1 "$file")" ]; then echo >> "$file" || exit 1; fi; '
+    'printf "%s\\n" "$key" >> "$file"'
+)
+INSTALL_CONTROL_KEY_COMMAND = "exec sh -c " + shlex.quote(_INSTALL_CONTROL_KEY_SCRIPT)
+# Проверка пароля sudo: sudo читает его со стандартного ввода (-S) и не
+# принимает вместо него вход, запомненный раньше (-k). Сообщения sudo нужны на
+# английском: по ним различаются неверный пароль и отсутствие прав.
+SUDO_PASSWORD_CHECK_COMMAND = "env LC_ALL=C sudo -k -S -p '' true"
+
+
+def first_login_ssh(host: str, user: str, port: int, identity: Path, command: str) -> list[str]:
+    """Вызов ssh первого входа на новый сервер: ровно названный ключ и ни одного вопроса."""
+    return [
+        require_command("ssh"),
+        "-o", "BatchMode=yes",
+        "-o", "IdentitiesOnly=yes",
+        "-o", "StrictHostKeyChecking=accept-new",
+        "-o", "ConnectTimeout=10",
+        "-o", "ConnectionAttempts=1",
+        *SSH_ALIVE_OPTIONS,
+        "-i", str(identity),
+        "-p", str(port),
+        f"{user}@{host}",
+        command,
+    ]
+
+
+def install_control_key(
+    host: str, user: str, port: int, identity: Path, public_key: Path
+) -> tuple[int, str]:
+    """Войти ключом владельца и записать управляющий ключ пользователю на сервере.
+
+    Возвращает код ssh и то, что ответили ssh и сервер.
+    """
+    result = subprocess.run(
+        first_login_ssh(host, user, port, identity, INSTALL_CONTROL_KEY_COMMAND),
+        input=public_key.read_text(encoding="utf-8").strip() + "\n",
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=LOGIN_KEY_TIMEOUT,
+        check=False,
+    )
+    return result.returncode, (result.stdout or "") + (result.stderr or "")
+
+
+def suggested_login_user(output: str) -> str:
+    """Пользователь, которым сервер просит входить; пусто - сервер никого не называет."""
+    found = _LOGIN_AS_RE.search(output)
+    return found.group(1) if found else ""
+
+
+def key_login_refusal(output: str, user: str) -> str:
+    """Почему сервер не открылся ключом, простыми словами; пусто - причина неизвестна."""
+    suggested = suggested_login_user(output)
+    if suggested:
+        return f"сервер просит входить пользователем {suggested}, а не {user}"
+    if "Please login as the user" in output:
+        return f"сервер просит входить другим пользователем, а не {user}"
+    # Так ssh сообщает об отказе во входе; отказ в записи файла выглядит иначе.
+    if "Permission denied (" in output:
+        return f"сервер не принимает этот ключ для пользователя {user}"
+    if "REMOTE HOST IDENTIFICATION HAS CHANGED" in output or "Host key verification failed" in output:
+        return (
+            "ключ узла сервера не совпадает с записанным на этой машине в known_hosts: сервер "
+            "переустановлен либо по этому адресу отвечает другой сервер"
+        )
+    for marker, reason in (
+        ("Connection refused", "на этом порту сервер не принимает соединения SSH"),
+        ("Connection timed out", "сервер не ответил на этом порту"),
+        ("No route to host", "до сервера нет маршрута"),
+        ("Could not resolve hostname", "имя сервера не разрешается в адрес"),
+    ):
+        if marker in output:
+            return reason
+    lines = [line.strip() for line in output.splitlines() if line.strip()]
+    if not lines:
+        return ""
+    # Ответ сервера печатается без управляющих символов терминала.
+    return "ответ ssh: " + "".join(char for char in lines[-1] if char.isprintable())[:200]
+
+
+def sudo_password_verdict(
+    host: str, user: str, port: int, private_key: Path, password: str
+) -> tuple[str, str]:
+    """Проверить пароль sudo на сервере: «ok», «wrong» или «denied» и пояснение.
+
+    Пароль уходит на сервер стандартным вводом ssh: ни в аргументах ssh, ни в
+    командной строке на сервере его нет.
+    """
+    try:
+        result = subprocess.run(
+            first_login_ssh(host, user, port, private_key, SUDO_PASSWORD_CHECK_COMMAND),
+            input=password + "\n",
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=SSH_CHECK_TIMEOUT,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return "wrong", f"проверка пароля sudo не ответила за {SSH_CHECK_TIMEOUT} с"
+    if result.returncode == 0:
+        return "ok", ""
+    output = (result.stdout or "") + (result.stderr or "")
+    lowered = output.lower()
+    if result.returncode == 127 or "command not found" in lowered or "sudo: not found" in lowered:
+        return "denied", "команды sudo на сервере нет"
+    if any(
+        marker in lowered
+        for marker in ("is not in the sudoers file", "is not allowed to", "may not run sudo")
+    ):
+        return "denied", "sudo ему не разрешён"
+    if any(
+        marker in lowered
+        for marker in ("incorrect password", "try again", "no password was provided")
+    ):
+        return "wrong", "пароль sudo не подошёл"
+    return "wrong", key_login_refusal(output, user) or "sudo не принял пароль"
+
+
+def first_login_trace(user: str, key_installed: bool) -> str:
+    """Что осталось на сервере, когда первый вход остановлен; этим кончается отказ.
+
+    key_installed - записан ли управляющий ключ этим запуском в authorized_keys
+    пользователя user.
+    """
+    if key_installed:
+        return (
+            f"В ~/.ssh/authorized_keys пользователя {user} остался управляющий ключ каскада; "
+            "больше на сервере ничего не изменено."
+        )
+    return "Ничего не изменено."
+
+
+def ask_sudo_password(
+    host: str, user: str, port: int, private_key: Path, label: str, key_installed: bool
+) -> str:
+    """Спросить и проверить пароль sudo пользователя, у которого sudo его требует.
+
+    Дальше пароль служит так же, как пароль SSH пользователя не root: лежит в
+    Vault до перехода на учётную запись kalimera. key_installed - записан ли на
+    сервер управляющий ключ этим запуском: от этого зависит, что сказать при отказе.
+    """
+    title = f"{label[:1].upper()}{label[1:]}"
+    unchanged = first_login_trace(user, key_installed)
+    print(f"{title}: вход по ключу работает, sudo пользователя {user} спрашивает пароль.")
+    for attempt in range(1, LOGIN_ATTEMPTS + 1):
+        candidate = prompt_secret(f"Пароль sudo пользователя {user} на {host} (ввод скрыт): ")
+        if candidate:
+            verdict, detail = sudo_password_verdict(host, user, port, private_key, candidate)
+            if verdict == "ok":
+                print(f"{label}: пароль sudo проверен.")
+                return candidate
+            if verdict == "denied":
+                fail(
+                    f"{title}: у пользователя {user} нет прав sudo ({detail}). Установщику нужен "
+                    f"root либо пользователь с sudo. {unchanged}"
+                )
+        else:
+            detail = "пароль sudo не может быть пустым"
+        print(f"{title}: {detail}." + (" Введите его ещё раз." if attempt < LOGIN_ATTEMPTS else ""))
+    fail(
+        f"{title}: sudo пользователя {user} требует пароль, а верный пароль не введён с "
+        f"{LOGIN_ATTEMPTS} попыток. {unchanged}"
+    )
 
 
 def new_server_login(
@@ -6486,30 +7037,107 @@ def new_server_login(
     public_key: Path,
     private_key: Path,
     label: str,
-) -> str:
+    login_key: LoginKey | None = None,
+) -> tuple[str, str]:
     """Подготовить вход на новый сервер по управляющему ключу.
 
-    С паролем ключ ставится на сервер, как раньше. Пустой пароль значит, что ключ
-    на сервере уже стоит (его указали хостеру при создании сервера): вход
-    проверяется, и на сервере ничего не меняется. Возвращает пароль, с которым
+    С паролем ключ ставится на сервер, как раньше. Без пароля сервер открывается
+    ключом. login_key - файл ключа владельца, который сервер уже принимает: им
+    установщик входит и записывает управляющий ключ пользователю. Без login_key
+    управляющий ключ на сервере уже стоит (его указали хостеру при создании
+    сервера): вход проверяется, и на сервере ничего не меняется.
+
+    Отказ не останавливает запуск сразу: причина называется, и файл ключа
+    спрашивается заново, всего три попытки. После входа по ключу выясняется, как
+    пользователь получает права root. Возвращает пользователя, под которым сервер
+    принял вход (сервер может попросить войти другим), и пароль, с которым
     выполняется sudo; пусто - вход идёт от root либо sudo работает без пароля.
     """
     if password:
-        return bootstrap_key(host, user, port, password, public_key, label)
+        return user, bootstrap_key(host, user, port, password, public_key, label)
     title = f"{label[:1].upper()}{label[1:]}"
-    if not ssh_connection_works(host, user, port, private_key):
+    # Записан ли управляющий ключ на сервер этим запуском и какому пользователю:
+    # от этого зависит, что правдиво сказать при отказе.
+    installed = False
+    key_user = user
+    opened = False
+    refused = reason = ""
+    for attempt in range(1, LOGIN_ATTEMPTS + 1):
+        output = ""
+        timed_out = False
+        # Управляющий ключ проверяется один, без ключей из ssh-agent (последний
+        # аргумент ssh_connection_works): иначе вход удался бы ключом владельца
+        # из агента, а управляющего ключа на сервере могло бы и не быть.
+        if login_key is None:
+            reply: list[str] = []
+            opened = ssh_connection_works(host, user, port, private_key, "", reply, True)
+            output = "".join(reply)
+            refused = f"{title} не принимает управляющий ключ ({user}@{host}:{port})"
+            reason = key_login_refusal(output, user)
+        else:
+            print(
+                f"{label}: вход вашим ключом и установка управляющего ключа для "
+                f"{user}@{host}:{port} (попытка {attempt}/{LOGIN_ATTEMPTS})..."
+            )
+            refused = f"{title} не открылся вашим ключом ({user}@{host}:{port})"
+            try:
+                with login_key_identity(login_key) as identity:
+                    code, output = install_control_key(host, user, port, identity, public_key)
+            except subprocess.TimeoutExpired:
+                timed_out = True
+                reason = (
+                    f"сервер не ответил за {LOGIN_KEY_TIMEOUT} секунд. Проверьте доступность "
+                    f"TCP/{port} с управляющего сервера, UFW, Fail2Ban и firewall хостинга"
+                )
+            except LoginKeyError as error:
+                reason = str(error).rstrip(".")
+            else:
+                if code != 0:
+                    reason = key_login_refusal(output, user)
+                else:
+                    installed = True
+                    key_user = user
+                    opened = ssh_connection_works(host, user, port, private_key, "", None, True)
+                    reason = (
+                        f"ваш ключ принят, управляющий ключ записан в ~/.ssh/authorized_keys "
+                        f"пользователя {user}, но вход по нему сервер не принимает. Вероятно, "
+                        "sshd читает ключи из другого файла (AuthorizedKeysFile)"
+                    )
+        if opened or attempt == LOGIN_ATTEMPTS:
+            break
+        print(refused + (f": {reason}." if reason else "."))
+        suggested = suggested_login_user(output)
+        if suggested and suggested != user and prompt_bool(f"Войти пользователем {suggested}", True):
+            user = suggested
+        elif timed_out:
+            print(f"{label}: повтор подключения без повторного вопроса о ключе.")
+        else:
+            # Вход на сервер уже был: отказ на этом вопросе говорит, что на сервере осталось.
+            login_key = ask_login_key(first_login_trace(key_user, installed))
+    if not opened:
+        refusal = refused + (f": {reason}" if reason else "")
+        unchanged = first_login_trace(key_user, installed)
+        if login_key is None:
+            fail(
+                f"{refusal}. Пароль не указан: добавьте на сервер ключ, показанный выше, либо "
+                f"повторите команду и введите пароль SSH или укажите файл своего ключа. {unchanged}"
+            )
         fail(
-            f"{title} не принимает управляющий ключ ({user}@{host}:{port}), а пароль не указан. "
-            "Добавьте на сервер ключ, показанный выше, либо повторите команду и введите пароль "
-            "SSH. Ничего не изменено."
+            f"{refusal}. Проверьте вход обычной командой: "
+            f"ssh -i ФАЙЛ_КЛЮЧА -p {port} {user}@{host}. {unchanged}"
         )
-    if user != "root" and not passwordless_sudo_works(host, user, port, private_key):
-        fail(
-            f"{title}: вход по ключу работает, но sudo пользователя {user} требует пароль. "
-            "Повторите команду и введите этот пароль. Ничего не изменено."
+    if login_key is not None:
+        print(
+            f"{label}: управляющий ключ установлен, вход по нему проверен. Файл {login_key.path} "
+            "для этого сервера больше не нужен: если он положен на ENTRY для установки, удалите его."
         )
-    print(f"{label}: вход по управляющему ключу уже работает, пароль не нужен.")
-    return ""
+    if user == "root" or passwordless_sudo_works(host, user, port, private_key):
+        if login_key is None:
+            print(f"{label}: вход по управляющему ключу уже работает, пароль не нужен.")
+        elif user != "root":
+            print(f"{label}: sudo пользователя {user} работает без пароля.")
+        return user, ""
+    return user, ask_sudo_password(host, user, port, private_key, label, installed)
 
 
 def choose_exit_to_replace(production: Path, requested: str) -> str:
@@ -6770,8 +7398,9 @@ def replace_exit(
         fail("Управляемый SSH-порт нового EXIT должен находиться в диапазоне 1024–65535")
     show_control_key_hint(ssh_public)
     new_password = prompt_secret(
-        "Пароль SSH нового EXIT (ввод скрыт; Enter - на сервере уже стоит управляющий ключ): "
+        "Пароль SSH нового EXIT (ввод скрыт; Enter - вход по SSH-ключу): "
     )
+    new_key = None if new_password else ask_login_key()
 
     # Имя запасного транспорта должно указывать на новый адрес: его сверяет и
     # наблюдатель. Проверяется до любых изменений, чтобы запись можно было исправить.
@@ -6834,8 +7463,9 @@ def replace_exit(
         # адресу, и прежняя запись под именем остановила бы его так же.
         for known_host in sorted({new_ipv4, new_host}):
             forget_ssh_host(known_host, old_ports | {new_port, managed_port})
-    new_password = new_server_login(
-        new_host, new_user, new_port, new_password, ssh_public, ssh_private, f"новый {slot.who}"
+    new_user, new_password = new_server_login(
+        new_host, new_user, new_port, new_password, ssh_public, ssh_private, f"новый {slot.who}",
+        new_key,
     )
     automation_source_ipv4 = remote_observed_ssh_source_ipv4(
         new_host, new_user, new_port, ssh_private
@@ -7223,6 +7853,15 @@ def prepare_front_replacement(production: Path, vault_password: Path) -> bool:
                 "сервер создаст свою, и все VLESS-профили нужно будет выдать заново "
                 "(vless-user export ИМЯ)."
             )
+    # Своё окно активного опроса канала через бакет на новый сервер не переносится,
+    # как и остальное, кроме реестра: молча оно при этом не пропадает.
+    bucket_window = front_bucket_window_in_copy(_front_replacement_state_root().parent, vault_password)
+    if bucket_window is not None:
+        print(
+            "На прежнем FRONT окно активного опроса канала через бакет задано командой: "
+            f"{bucket_window} с (по копии состояния FRONT на ENTRY). На новый сервер оно не переносится: "
+            f"после замены задайте его заново (vless-user bucket window {bucket_window})."
+        )
 
     ui_panel(
         "БЕЗОПАСНАЯ ЗАМЕНА FRONT",
@@ -7246,9 +7885,10 @@ def prepare_front_replacement(production: Path, vault_password: Path) -> bool:
     )
     if managed_port < 1024:
         fail("Управляемый SSH-порт FRONT должен быть не ниже 1024")
-    password = prompt_secret("Пароль SSH нового FRONT (ввод скрыт): ")
-    if not password:
-        fail("Начальный пароль нового FRONT не может быть пустым")
+    show_control_key_hint(Path.home() / ".ssh" / "awg-iac-production.pub")
+    password = prompt_secret("Пароль SSH нового FRONT (ввод скрыт; Enter - вход по SSH-ключу): ")
+    # Пустой пароль - вход по ключу: своим файлом ключа либо управляющим ключом каскада.
+    login_key = None if password else ask_login_key()
     new_origin = prompt("Новый origin-домен (A-запись уже указывает на новый FRONT)")
     if not _DOMAIN_RE.match(new_origin or ""):
         fail("Origin-домен нового FRONT должен быть корректным DNS-именем")
@@ -7263,14 +7903,17 @@ def prepare_front_replacement(production: Path, vault_password: Path) -> bool:
     ssh_public = Path(str(ssh_private) + ".pub")
     if not ssh_private.is_file() or not ssh_public.is_file():
         fail("Не найден управляющий SSH-ключ awg-iac-production")
-    password = bootstrap_key(
-        new_host, new_user, new_port, password, ssh_public, "Новый FRONT сервер"
+    new_user, password = new_server_login(
+        new_host, new_user, new_port, password, ssh_public, ssh_private, "Новый FRONT сервер", login_key
     )
     source_ipv4 = remote_observed_ssh_source_ipv4(
         new_host, new_user, new_port, ssh_private
     )
     if not source_ipv4:
         fail("Новый FRONT не подтвердил исходный IPv4 управляющего SSH-сеанса")
+    # Пароль sudo нужен только пользователю не root, у которого sudo его спрашивает:
+    # после входа по ключу он бывает пуст.
+    keep_become = new_user != "root" and bool(password)
 
     backup_root = _front_replacement_state_root()
     backup_root.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -7301,7 +7944,7 @@ def prepare_front_replacement(production: Path, vault_password: Path) -> bool:
         # Пара прежней замены относится к другому серверу: с ней новый FRONT
         # получил бы ключ, которого нет в выданных профилях.
         vault_document.pop(FRONT_VLESS_PAIR_VAULT_KEY, None)
-    if new_user != "root":
+    if keep_become:
         vault_document["vault_front_become_password"] = password
     # Vault и три файла inventory встают на место вместе: подготовка, прерванная
     # между записями, оставляла inventory с двумя разными FRONT сразу.
@@ -7350,7 +7993,7 @@ def prepare_front_replacement(production: Path, vault_password: Path) -> bool:
         "security_allow_ssh_port_change": new_port != managed_port,
         "security_automation_source_ipv4": source_ipv4,
     }
-    if new_user != "root":
+    if keep_become:
         replacement_host_vars["ansible_become_password"] = "{{ vault_front_become_password }}"
     hosts_document["all"]["children"]["front"]["hosts"] = {
         old_name: replacement_host_vars
@@ -10128,8 +10771,22 @@ def bootstrap_key(
                 fail(f"Пароль SSH {server_label} не может быть пустым")
     fail(
         f"Не удалось установить SSH-ключ на {server_label} ({user}@{host}:{port}). "
-        "Проверьте доступ обычной командой ssh и настройку PasswordAuthentication на сервере."
+        "Проверьте доступ обычной командой ssh и настройку PasswordAuthentication на сервере. "
+        "Если сервер пускает только по ключу, повторите команду и на вопрос о пароле нажмите Enter."
     )
+
+
+def require_root_for_local_entry(repo: Path) -> None:
+    """Остановить мастер сразу, если ENTRY ставится на этой машине не от root.
+
+    Иначе об этом сказал бы только install_local_key: после всех вопросов
+    мастера. С удалённым ENTRY установщик работает и от обычного пользователя.
+    """
+    if os.geteuid() != 0:
+        fail(
+            "ENTRY сервер на этой машине устанавливается от root, а установщик запущен обычным "
+            f"пользователем. Запустите его так: sudo -H {shlex.quote(str(repo / 'deploy'))}"
+        )
 
 
 def install_local_key(user: str, public_key: Path) -> None:
@@ -10201,15 +10858,33 @@ def tunnel_ssh_options(host: str, port: int, tunnel_address: str) -> list[str]:
 
 
 def ssh_connection_works(
-    host: str, user: str, port: int, private_key: Path, tunnel_address: str = ""
+    host: str,
+    user: str,
+    port: int,
+    private_key: Path,
+    tunnel_address: str = "",
+    reply: list[str] | None = None,
+    only_this_key: bool = False,
 ) -> bool:
-    """Проверить управляющий SSH без вывода диагностики и изменения сервера."""
+    """Проверить управляющий SSH без вывода диагностики и изменения сервера.
+
+    reply - список, куда складывается ответ ssh и сервера: по нему вызывающий
+    называет причину отказа. Без него ответ отбрасывается.
+
+    only_this_key - серверу предлагается только названный ключ (IdentitiesOnly).
+    Без этого ssh сначала предлагает ключи из ssh-agent: на новом сервере вход
+    удался бы ключом владельца из агента, и управляющий ключ, которого на
+    сервере нет, был бы принят за работающий.
+    """
+    stream = subprocess.DEVNULL if reply is None else subprocess.PIPE
+    decoding = {} if reply is None else {"text": True, "encoding": "utf-8", "errors": "replace"}
     try:
         result = SESSION.run(
             [
                 require_command("ssh"),
                 "-o",
                 "BatchMode=yes",
+                *(("-o", "IdentitiesOnly=yes") if only_this_key else ()),
                 "-o",
                 # Через туннель ключ узла уже должен быть записан: новый не принимается.
                 "StrictHostKeyChecking=yes" if tunnel_address else "StrictHostKeyChecking=accept-new",
@@ -10227,13 +10902,16 @@ def ssh_connection_works(
                 "true",
             ],
             check=False,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
+            stdout=stream,
+            stderr=stream,
             timeout=SSH_CHECK_TIMEOUT,
+            **decoding,
         )
     except subprocess.TimeoutExpired:
         # Сервер, вход на который замер, для запуска то же, что сервер без ответа.
         return False
+    if reply is not None:
+        reply.append((result.stdout or "") + (result.stderr or ""))
     return result.returncode == 0
 
 
@@ -13415,6 +14093,7 @@ FRONT_STATE_FILES = (
     "profile-sets.json",
     "exports.json",
     "announce.json",
+    "bucket-window.json",
 )
 FRONT_STATE_MAX_BYTES = 32 * 1024 * 1024
 # Каталог Let's Encrypt одного домена - несколько десятков объектов; предел
@@ -13891,6 +14570,24 @@ def load_front_state(state_root: Path, vault_password: Path, previous: bool = Fa
         raise ValueError(f"копия не прошла проверку ({type(error).__name__})") from error
 
 
+def front_bucket_window_in_copy(state_root: Path, vault_password: Path) -> int | None:
+    """Своё окно активного опроса канала через бакет по копии состояния FRONT; None - его там нет.
+
+    Окно владелец задаёт командой vless-user bucket window, и на FRONT оно лежит
+    отдельной записью, которая входит в копию состояния. Копии может не быть
+    вовсе, а запись в ней пришла с сервера: берётся только целое число в тех
+    пределах, которые принимает сама команда.
+    """
+    try:
+        record = json.loads(load_front_state(state_root, vault_password).files["bucket-window.json"])
+    except Exception:  # noqa: BLE001 - копии нет либо записи в ней нет: напоминать не о чем
+        return None
+    value = record.get("eager_seconds") if isinstance(record, dict) and record.get("schema") == 1 else None
+    if isinstance(value, int) and not isinstance(value, bool) and 2 <= value <= 300:
+        return value
+    return None
+
+
 def use_previous_front_state(state_root: Path) -> None:
     """Поставить предыдущую копию состояния FRONT на место текущей.
 
@@ -14288,8 +14985,9 @@ def restore_front(
         fail("Управляемый SSH-порт нового FRONT должен находиться в диапазоне 1024–65535")
     show_control_key_hint(ssh_public)
     new_password = prompt_secret(
-        "Пароль SSH нового FRONT (ввод скрыт; Enter - на сервере уже стоит управляющий ключ): "
+        "Пароль SSH нового FRONT (ввод скрыт; Enter - вход по SSH-ключу): "
     )
+    new_key = None if new_password else ask_login_key()
 
     old_ports = {
         int(current.get(key) or 22)
@@ -14298,8 +14996,8 @@ def restore_front(
     if same_address:
         for known_host in sorted({new_ipv4, new_host}):
             forget_ssh_host(known_host, old_ports | {new_port, managed_port})
-    new_password = new_server_login(
-        new_host, new_user, new_port, new_password, ssh_public, ssh_private, "новый FRONT"
+    new_user, new_password = new_server_login(
+        new_host, new_user, new_port, new_password, ssh_public, ssh_private, "новый FRONT", new_key
     )
     automation_source_ipv4 = remote_observed_ssh_source_ipv4(new_host, new_user, new_port, ssh_private)
     if not automation_source_ipv4:
@@ -15984,6 +16682,8 @@ def main() -> None:
 
 def run_installer() -> None:
     configure_line_editing()
+    # Копия ключа владельца без парольной фразы, если её оставил убитый запуск.
+    remove_stale_login_key_copies()
     parser = argparse.ArgumentParser()
     parser.add_argument("--repo-root", required=True, type=Path)
     parser.add_argument(
@@ -17544,6 +18244,8 @@ def run_installer() -> None:
         "Укажите, где находятся ENTRY и EXIT и как подключаться к ним сейчас.",
     )
     local_entry = prompt_bool("Установить ENTRY сервер на этой машине", False)
+    if local_entry:
+        require_root_for_local_entry(repo)
     entry_host = "127.0.0.1" if local_entry else prompt("IP-адрес или DNS-имя ENTRY сервера")
     exit_host = prompt("IP-адрес или DNS-имя EXIT сервера")
     if not entry_host or not exit_host:
@@ -17625,34 +18327,43 @@ def run_installer() -> None:
     ui_section(
         3,
         "БЕЗОПАСНЫЙ ДОСТУП",
-        "Пароли нужны только для bootstrap; постоянный вход останется по вашему ключу.",
+        "Пароль или SSH-ключ сервера нужны для первого входа; постоянный вход останется по вашему ключу.",
     )
+    # Управляющая пара ключей каскада создаётся до вопросов о входе: её открытую
+    # часть показывает подсказка для хостера, который пускает только по ключу.
+    ssh_private = Path.home() / ".ssh" / "awg-iac-production"
+    ssh_public = Path(str(ssh_private) + ".pub")
+    ensure_control_key(ssh_private)
+    show_control_key_hint(ssh_public)
+    # Пустой пароль - вход по ключу: своим файлом ключа либо управляющим ключом каскада.
     entry_password = ""
+    entry_key: LoginKey | None = None
     if not local_entry:
-        entry_password = prompt_secret("Пароль SSH ENTRY сервера (ввод скрыт): ")
-    exit_password = prompt_secret("Пароль SSH EXIT сервера (ввод скрыт): ")
-    front_password = (
-        prompt_secret("Пароль SSH FRONT сервера (ввод скрыт): ")
-        if front_enabled
-        else ""
-    )
-    if (
-        (not local_entry and not entry_password)
-        or not exit_password
-        or (front_enabled and not front_password)
-    ):
-        fail("Начальные пароли SSH удалённых серверов не могут быть пустыми")
+        entry_password = prompt_secret("Пароль SSH ENTRY сервера (ввод скрыт; Enter - вход по SSH-ключу): ")
+        entry_key = None if entry_password else ask_login_key()
+    exit_password = prompt_secret("Пароль SSH EXIT сервера (ввод скрыт; Enter - вход по SSH-ключу): ")
+    exit_key = None if exit_password else ask_login_key()
+    front_password = ""
+    front_key: LoginKey | None = None
+    if front_enabled:
+        front_password = prompt_secret("Пароль SSH FRONT сервера (ввод скрыт; Enter - вход по SSH-ключу): ")
+        front_key = None if front_password else ask_login_key()
+    # При входе по ключу пароля SSH нет: нужен ли sudo пароль, выясняется на самом
+    # сервере после входа, и вопрос о том же пароле не задаётся.
+    entry_by_key = not local_entry and not entry_password
+    exit_by_key = not exit_password
+    front_by_key = front_enabled and not front_password
 
     print("Вставьте ПУБЛИЧНЫЙ ключ с вашего компьютера. Никогда не вставляйте закрытый ключ.")
     admin_public_key = prompt_admin_public_key()
 
-    entry_sudo = entry_user != "root" and prompt_bool(
+    entry_sudo = entry_user != "root" and not entry_by_key and prompt_bool(
         "Для sudo на ENTRY сервере используется тот же пароль", True
     )
-    exit_sudo = exit_user != "root" and prompt_bool(
+    exit_sudo = exit_user != "root" and not exit_by_key and prompt_bool(
         "Для sudo на EXIT сервере используется тот же пароль", True
     )
-    front_sudo = front_enabled and front_user != "root" and prompt_bool(
+    front_sudo = front_enabled and front_user != "root" and not front_by_key and prompt_bool(
         "Для sudo на FRONT сервере используется тот же пароль", True
     )
 
@@ -17954,8 +18665,6 @@ def run_installer() -> None:
         fail("Подсети AWG должны быть корректными IPv4-сетями минимум с двумя доступными адресами")
 
     config_root = Path.home() / ".config" / "awg-iac"
-    ssh_private = Path.home() / ".ssh" / "awg-iac-production"
-    ssh_public = Path(str(ssh_private) + ".pub")
     vault_password = config_root / "production-vault.pass"
     client_config = state_root / "clients" / f"{client_name}.conf"
 
@@ -17972,59 +18681,56 @@ def run_installer() -> None:
 
     atexit.register(cleanup_staging)
 
-    if not ssh_private.exists():
-        ssh_private.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        run(
-            [
-                require_command("ssh-keygen"),
-                "-q",
-                "-t",
-                "ed25519",
-                "-N",
-                "",
-                "-f",
-                str(ssh_private),
-                "-C",
-                "awg-iac-production",
-            ]
-        )
-    ssh_private.chmod(0o600)
-
+    # Управляющая пара ключей уже создана: перед вопросами о входе на серверы.
     if not vault_password.exists():
         secure_write(vault_password, (secrets.token_urlsafe(48) + "\n").encode())
     if stat.S_IMODE(vault_password.stat().st_mode) & 0o077:
         fail("Права файла пароля Vault недостаточно строгие")
 
     print("Установка автоматически созданного публичного SSH-ключа...")
+    # После входа по ключу пользователь - тот, под которым сервер принял вход, а
+    # пароль - пароль sudo, выясненный на сервере: пусто, если sudo он не нужен.
     if local_entry:
         print("ENTRY сервер: локальная установка ключа без парольного SSH-подключения...")
         install_local_key(entry_user, ssh_public)
     else:
-        entry_password = bootstrap_key(
+        entry_user, entry_password = new_server_login(
             entry_host,
             entry_user,
             entry_current_port,
             entry_password,
             ssh_public,
+            ssh_private,
             "ENTRY сервер",
+            entry_key,
         )
-    exit_password = bootstrap_key(
+        if entry_by_key:
+            entry_sudo = entry_user != "root" and bool(entry_password)
+    exit_user, exit_password = new_server_login(
         exit_host,
         exit_user,
         exit_current_port,
         exit_password,
         ssh_public,
+        ssh_private,
         "EXIT сервер",
+        exit_key,
     )
+    if exit_by_key:
+        exit_sudo = exit_user != "root" and bool(exit_password)
     if front_enabled:
-        front_password = bootstrap_key(
+        front_user, front_password = new_server_login(
             front_host,
             front_user,
             front_current_port,
             front_password,
             ssh_public,
+            ssh_private,
             "FRONT сервер",
+            front_key,
         )
+        if front_by_key:
+            front_sudo = front_user != "root" and bool(front_password)
     if resilience.standby is not None:
         resilience = resilience._replace(
             standby=prepare_standby_exit_server(resilience.standby, ssh_public, ssh_private)

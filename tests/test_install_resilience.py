@@ -20,11 +20,15 @@ class InstallResilienceTests(unittest.TestCase):
     ))
 
     def test_readme_starts_with_installation_and_shows_the_current_diagrams(self) -> None:
-        # Вверху - баннер, установка - первый раздел. В ней есть команды для
-        # сервера, куда пускают только по ключу или закрыт вход root. Схемы - на
-        # языке страницы.
-        for document_name, language, first in (
-            ("README.md", "ru", "Быстрый старт"), ("README.en.md", "en", "Quick start"),
+        # Вверху - баннер, установка - первый раздел. В ней сказано, как установщик
+        # входит на сервер, куда пускают только по ключу или закрыт вход root:
+        # своим файлом ключа либо управляющим ключом каскада, права root - через
+        # sudo. Команды, которые включают на сервере вход root по паролю, остаются
+        # в разделе для выпуска 4.0.0 и раньше: его установщик принимает только
+        # пароль. Схемы - на языке страницы.
+        for document_name, language, first, key_login in (
+            ("README.md", "ru", "Быстрый старт", ("файл закрытого ключа", "управляющий ключ каскада")),
+            ("README.en.md", "en", "Quick start", ("private key file", "management key of the cascade")),
         ):
             document = (ROOT / document_name).read_text(encoding="utf-8")
             self.assertNotIn("```mermaid", document)
@@ -33,7 +37,8 @@ class InstallResilienceTests(unittest.TestCase):
             self.assertLess(document.index(f'<img src="assets/hero-{language}.svg"'), document.index("## " + first))
             start = document[document.index("## " + first):]
             start = start[:start.index("\n## ", 5)]
-            for phrase in ("sudo passwd root", "PermitRootLogin yes", "/etc/ssh/sshd_config.d/01-bootstrap.conf",
+            for phrase in (*key_login, "`sudo`", "~/.ssh/authorized_keys",
+                           "sudo passwd root", "PermitRootLogin yes", "/etc/ssh/sshd_config.d/01-bootstrap.conf",
                            "sudo rm /etc/ssh/sshd_config.d/01-bootstrap.conf", "./deploy --resume"):
                 self.assertIn(phrase, start, document_name)
             for name in (*self.DIAGRAMS, "secrets"):
