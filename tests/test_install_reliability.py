@@ -649,8 +649,13 @@ class AnsibleStdinTests(unittest.TestCase):
             result = subprocess.run([PLAYBOOK, "-i", "localhost,", "-c", "local", str(book)], capture_output=True,
                                     text=True, check=False, env=env, timeout=300)
         self.assertEqual(result.returncode, 0, result.stdout[-3000:] + result.stderr[-2000:])
-        # Прежний способ действительно портит данные: это и остановило deploy.
-        self.assertIn("PLAIN={'version': 1", result.stdout)
+        # Прежний способ портил данные до ansible-core 2.19: это и остановило deploy.
+        # С 2.19 строка вида {...} остаётся строкой и доходит как есть. Передача в
+        # base64 верна при обоих движках: её проверяют задачи assert выше.
+        self.assertTrue(
+            "PLAIN={'version': 1" in result.stdout or 'PLAIN={\\"version\\": 1' in result.stdout,
+            result.stdout[-1500:],
+        )
 
 
 if __name__ == "__main__":
