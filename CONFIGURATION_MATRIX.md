@@ -400,7 +400,7 @@
 | `awg_watchdog_runtime_seconds` / `security_kernel_panic_reboot_seconds` | all/main.yml:95, 90 | 120 / 10 | с | сторож ядра, перезагрузка после panic | - | роль | Перезагрузка без seal возвращает прежний пакет: DEPLOY-SUPPORT-03 |
 | `awg_auto_reboot_min_interval_days` / `kernel_min_age_hours` | all/main.yml:83, 86 | 6 / 72 | дней / часов | еженедельное окно | `awg_weekly_day` Sun | роль | - |
 | `awg_telegram_monitor_interval` | all/main.yml:66 | 60s | с | таймер мониторинга | `finalize-monitoring.yml` | роль | - |
-| Закреплённые версии | all/main.yml:22-33; entry.yml:141-148 | Go 1.25.12; amneziawg-go v3.1.20260814; sing-box 1.14.9 (sha256) | версии | роли сборки и установки | `--update-components`, `--update-sing-box` | контрольные суммы | - |
+| Закреплённые версии | all/main.yml:22-33; entry.yml:141-148 | Go 1.25.12; amneziawg-go v3.1.20260814; sing-box 1.14.11 (sha256; до третьего прохода 1.14.9) | версии | роли сборки и установки | `--update-components`, `--update-sing-box` | контрольные суммы | - |
 | `fail2ban_sshd` | all/main.yml:50-56 | maxretry 3; findtime 24h; bantime 5h; множитель 2; предел 10d | - | роль fail2ban | - | роль | - |
 
 ### path: Переключатель путей ENTRY-EXIT, сторож RU-прокси, обратная проверка
@@ -453,7 +453,7 @@
 | `..._cold_heartbeat_seconds` | d/eep:170 | [180, 540] | с | `beat_paths` `py:3091` | - | t/eep:68-73; `py:544` | 3-9 мин, как в документации |
 | `..._cold_check_seconds` | d/eep:176 | [7200, 21600] | с | `next_check_delay` `py:2933` | awg-health на EXIT | t/eep:74-79 | 2-6 ч |
 | `COLD_*` | py:2776-2790 | окно 60 с; 2 молчания; повтор 30-90 с; вне очереди 30-120 с не чаще 600 с; первая 120-300 с; далее 900-1800 с с удвоением; ожидание команды 45 с, шаг 5 с | - | холодный резерв | - | зашито | событие сердцебиения теряется (PATH-04); шаг 5 с ускоряет счёт неудач (PATH-05) |
-| `transport_fail_seconds` | py:393 | 60 | с | `choose_transport` `py:1377` | `transport_guard_idle_seconds` 75 (roles/transit_tls/defaults/main.yml:50) | в шаблоне нет | не следует за переменной сторожа (PATH-12); причина молчания не проверяется (PATH-03) |
+| `transport_fail_seconds` | py:393 | 60 | с | `choose_transport` `py:1377` | `transport_guard_idle_seconds` 75 (roles/transit_tls/defaults/main.yml:50) | в шаблоне нет | не следует за переменной сторожа (PATH-12); с третьего прохода при молчащем адресе сервера действует срок `transport_unreachable_seconds` 300 (PATH-03, частично) |
 | `transport_trial_seconds` | py:394 | 150 | с | `py:1382`, `cold_window` `py:2798`, `trial_until` `py:1617` | сторож: 75 с + интервал 10 с | в шаблоне нет | то же |
 | `transport_retest_seconds` | py:397 | 1800 | с | `retest_at` `py:1629`, `next_check_delay` | - | в шаблоне нет | - |
 | `transit_tls_retest_hour_utc` | roles/transit_tls/defaults/main.yml:61; cfg.j2:12,34 | 1 | час UTC | `retest_due` `py:1357-1361` | - | нет (0-23 не проверяется) | проверка у пути с трафиком выглядит отказом (PATH-02) |
@@ -553,7 +553,7 @@
 | `exit_warp_episode_calm_seconds` | D:145 | 1800 | с | W:3442 | - | T:73 | - |
 | `exit_warp_notice_reminder_seconds` / `_daily_cap` | D:146-147 | 21600 / 6 | с / сообщений | W:3460, 2758-2789 | `ALERT_EXTRA` 3, `NOTICES_KEPT` 4 | T:74-75 | - |
 | `notice_timeout` | W:473 | 10 | с | W:2808-2809 | `NOTICE_KEEP_SECONDS` 21600, период таймера | W:577 | в defaults и шаблоне нет; равен периоду таймера - WARP-01 |
-| версии | D:174, 199 | wgcf 2.3.1, usque 4.2.1 | - | T:261-277, register.yml:20-28 | контрольные суммы D:179-182, 204-207 | T:77-84 | закреплены sha256 |
+| версии | D:174, 199 | wgcf 2.3.1, usque 5.0.0 (до третьего прохода 4.2.1) | - | T:261-277, register.yml:20-28 | контрольные суммы D:179-182, 204-207 | T:77-84 | закреплены sha256 |
 | `exit_warp_register_attempts` / `_timeout_seconds` | D:187-188 | 3 / 120 | раз / с | register*.yml | пауза 10 с | нет | - |
 
 #### EXIT: туннель и резолвер
@@ -719,7 +719,7 @@
 | `awg3_go_version` и суммы | awg3_transit/defaults:15-22; inv/all/main.yml:22-29 | 1.25.12 | - | awg3_transit/tasks:83-123 | - | sha256 | задано дважды |
 | `awg3_go_source_version` / `_commit` | awg3_transit/defaults:23-24; inv/all/main.yml:30-31 | v3.1.20260814 / 1b86b2ae… | - | tasks:125-156 | - | сверка HEAD с коммитом | задано дважды |
 | `awg3_tools_source_version` / `_commit` | awg3_transit/defaults:25-26; inv/all/main.yml:32-33 | v3.1.20260812 / ee0f0a9a… | - | tasks:135-156 | - | то же | задано дважды |
-| `entry_sing_box_version`, пакеты | inv/entry.yml:141-148 | 1.14.9 + sha256 | - | transit_tls/tasks:56-118 (через hostvars ENTRY) | transit_tls_fingerprint | URL и sha256 (tasks:61-68) | - |
+| `entry_sing_box_version`, пакеты | inv/entry.yml:141-148 | 1.14.11 + sha256 | - | transit_tls/tasks:56-118 (через hostvars ENTRY) | transit_tls_fingerprint | URL и sha256 (tasks:61-68) | - |
 | ключ PPA | roles/amneziawg/defaults/main.yml:3-7 | отпечаток 75C9…0828 | - | amneziawg/tasks:38-88 | - | полный отпечаток | - |
 | `awg_package_version_mode` | amneziawg/defaults:9; inv/all/main.yml:17 | pinned в роли, candidate в inventory | - | amneziawg/tasks:118-164,322-328 | awg_package_versions | assert (tasks:118-124) | значения роли и inventory расходятся |
 | загрузка пакетов | amneziawg/defaults:29-37; common/defaults:40-41 | Acquire timeout 15 с, без повторов; apt update: 3 попытки через 20 с | с | package-store.yml; apt-refresh.yml | lock_timeout 600 | - | - |
@@ -782,7 +782,7 @@
 | `front_spare_cdn_domains` / `front_spare_cdn_auto` | d:30-31 | [] / true | - | cs:10-13, vu:327-331, 1451-1474 | `front_cdn_domain`, `front_access_modes` | t:25-30 (до двух, только с cdn) | Заглавные буквы проходят assert, но не `DOMAIN_RE` (FRONT-15) |
 | `front_bucket_wake` | d:61 | manual | manual / knock | cs:30, kb:320-330, 427-443 | таймер наблюдения | t:56 | - |
 | `front_bucket_knock_seconds` | d:63 | 60 | с | `kalimera-bucket-watch.timer.j2`:9-11; kb:331 | `session_ttl` 300 с (cs:33, жёстко) | t:57-58 (20..240); kb:52, 331 | Период шага наблюдения тот же и у включённого канала |
-| `front_bucket_idle_minutes` | d:64 | 30 | мин | kb:332, 570-577 | `REFRESH_HOURS` 6 (kb:57, жёстко) | t:59-60 (5..1440) | Перезапуск службы только в тишине (FRONT-09) |
+| `front_bucket_idle_minutes` | d:64 | 30 | мин | kb:332, 570-577 | `REFRESH_HOURS` 6 (kb:57, жёстко) | t:59-60 (5..1440) | С третьего прохода служба включённого командой канала перезапускается после 6 ч в паузу 180 с без трафика, без паузы - через 24 ч (`REFRESH_QUIET_SECONDS`, `REFRESH_LIMIT_HOURS`, жёстко; FRONT-09, исправлено) |
 | `front_bucket_segment_bytes` / `concurrency` | d:69-70 | 1048576 / 4 | байт / передач | cs:27-28, vu:545-546 | память клиента iOS ~50 МБ | t:61-64 | Запасные значения в vu:345-346 совпадают |
 | `front_bucket_eager_seconds` | d:83 | 10 | с | cs:29, vu:547 (`eagerWindowMs`) | профиль -BUCKET и пакет резервов | t:68-70 (2..300); vu:353, 1977-1990 | - |
 | `front_bucket_listen_port` / `metrics_port` | d:86-87 | 8447 / 8446 | порт TCP 127.0.0.1 | vu:571, 578-579; kb:334, 385 | 8080, 8444, 8445 | t:71 (только между собой) | FRONT-15 |
@@ -835,7 +835,7 @@
 
 | Параметр | Где задан (файл:строка) | По умолчанию | Единицы | Где применяется | Связанные параметры | Проверка диапазона | Замечание |
 |---|---|---|---|---|---|---|---|
-| `entry_sing_box_version` | `inv:141` | 1.14.9 | версия | пакет, `sing-box check` | разбор журнала `ref.py:2162-2166` | url и sha256 (`tasks/main.yml:11-14`) | разбор отказов привязан к тексту журнала этой линии (RUPROXY-13) |
+| `entry_sing_box_version` | `inv:141` | 1.14.11 | версия | пакет, `sing-box check` | разбор журнала `ref.py:2162-2166` | url и sha256 (`tasks/main.yml:11-14`) | разбор отказов привязан к тексту журнала этой линии (RUPROXY-13) |
 | `entry_ru_tun_mtu` | `inv:158` | 1380 | байт | `sb.j2:36` | MTU клиентских и транзитного туннелей | нет | известное N10: в этой области подставляется как есть |
 | `entry_ru_tun_address` | `inv:157` | 172.19.0.1/30 | сеть | `sb.j2:35` | - | нет | |
 | `entry_ru_tun_stack` | `defaults/main.yml:13`, `inv:149` | gvisor | - | `sb.j2:39` | - | system/gvisor/mixed (`tasks/main.yml:15`) | задан в двух местах |
@@ -909,7 +909,7 @@
 | Срок отметки deploy | tpl/reboot-guard.sh.j2:112; tpl/cascade-maintenance.py.j2:273 | 10800 | с | WAIT / отказ start | то же число в self-heal | зашито в трёх программах | должно следовать одной переменной |
 | Наибольший срок отметки работ | tpl/cascade-maintenance.py.j2:270-271 (720 мин + 300 с); tpl/reboot-guard.sh.j2:121 и tpl/telegram-monitor.sh.j2:126 (43500) | 43500 | с | read_mark / works_active | DEFAULT_MINUTES=60 (:269) | argparse 0..720 (:1094) | число 43500 в bash зашито и должно следовать MAX_MINUTES |
 | HEALTH/REMOTE/PATH/NOTICE_SECONDS | tpl/cascade-maintenance.py.j2:274-277 | 300 / 120 / 180 / 45 | с | run(), remote(), notify() | SEND_MAX_TIME=30 | зашито | - |
-| awg_telegram_monitor_interval | inventory/example/group_vars/all/main.yml:66 | 60s | с | tpl/telegram-monitor.timer.j2:5-6 (OnBootSec=2m, AccuracySec=5s) | FAIL_DELAY | assert `^[1-9][0-9]*s$` (tasks/main.yml:7) | в defaults роли нет; каждый запуск - полный server-audit (OPS-06) |
+| awg_telegram_monitor_interval | inventory/example/group_vars/all/main.yml:66 | 60s | с | tpl/telegram-monitor.timer.j2:5-6 (OnBootSec=2m, AccuracySec=5s) | FAIL_DELAY | assert `^[1-9][0-9]*s$` (tasks/main.yml:7) | в defaults роли нет; с третьего прохода пройденные проверки настроек повторяются раз в `awg_telegram_monitor_full_audit_minutes` (15) минут, остальное - каждый запуск (OPS-06, исправлено) |
 | awg_telegram_monitor_fail_delay | tpl/telegram-monitor.sh.j2:19 (default в шаблоне) | 480 | с | :216-226 | цикл self-heal | int | в defaults роли нет |
 | SEND_MAX_TIME (KALIMERA_NOTIFY_MAX_TIME) | tpl/telegram-monitor.sh.j2:90-91 | 30 (1..999) | с | curl --max-time; --check: 2 × 10 с (:106-112) | NOTICE_SECONDS=45 | да | повторов отправки нет, повтор - следующий запуск |
 | awg_telegram_monitor_state_dir | defaults:26 | /var/lib/awg-telegram-monitor | путь (диск) | status, boot-id, failed-since, lock; отметки kalimera-updates (*-notified) | - | - | - |
@@ -979,7 +979,7 @@
 | `security_liveness_port` | roles/security/defaults/main.yml:118 | 4434 | порт TCP | roles/security/tasks/main.yml:1329-1384 | порт SSH, `transit_tls_port` | roles/security/tasks/main.yml:1312-1327 | - |
 | `security_client_private_destinations` | roles/security/defaults/main.yml:124-128 | 10/8, 172.16/12, 192.168/16, 100.64/10 | сети | roles/security/tasks/main.yml:1268-1300 | 169.254.0.0/16 отдельным правилом | нет | - |
 | `security_tunnel_management_enabled` | roles/security/defaults/main.yml:75 | true | - | roles/security/tasks/main.yml:721-748; sshd AllowUsers; ignoreip | `awg3_peer_tunnel_address` | проверка формата адреса | - |
-| sudoers администратора | roles/security/templates/kalimera-admin.sudoers.j2:2,7,8,12 | env_reset, use_pty, secure_path; env_keep LESSHISTFILE; NOPASSWD шлюз и выдача доли | - | sudo | имя шлюза с паролем (roles/security/defaults/main.yml:46) | `visudo -cf` | HEALTH-05, HEALTH-14 |
+| sudoers администратора | roles/security/templates/kalimera-admin.sudoers.j2:2,7,8,12 | env_reset, use_pty, secure_path; env_keep LESSHISTFILE; NOPASSWD шлюз и выдача доли | - | sudo | имя шлюза с паролем (roles/security/defaults/main.yml:46) | `visudo -cf` | HEALTH-05 (исправлено: под именем без пароля шлюз выполняет только формы просмотра), HEALTH-14 |
 | `runtime_secrets_threshold` | roles/runtime_secrets/defaults/main.yml:3 | 2 | долей | sctl:53,119-144 | `runtime_secrets_total_shares` | assert == 2 (tasks/main.yml:7) | - |
 | `runtime_secrets_total_shares` | roles/runtime_secrets/defaults/main.yml:4 | 5 | долей | tasks/main.yml:8-9,15 | таблица долей docs/RUNTIME-SECRETS.md:28-33 (упоминает шестую) | 3-16 | - |
 | `runtime_secrets_peer_timeout_seconds` | roles/runtime_secrets/defaults/main.yml:11 | 7 | с | sctl:81 (`ConnectTimeout`), sctl:91 (завершение через +2) | Fail2Ban (HEALTH-07) | в коде 2-30, assert нет | обрыв до входа считается неудачным входом |
@@ -1071,7 +1071,7 @@
 | ansible.posix | 2.1.0 | `requirements.yml:3-4` | только версия, TLS до Galaxy (`deploy:99-100`, `validate.yml:70`) | 2.2.2 | не проверено | https://galaxy.ansible.com/api/v3/plugin/ansible/content/published/collections/index/ansible/posix/ | SECDEPS-05 |
 | ansible.utils | 6.0.0 | `requirements.yml:5-6` | только версия | 6.1.1 | не проверено | https://galaxy.ansible.com/api/v3/plugin/ansible/content/published/collections/index/ansible/utils/ | SECDEPS-05 |
 | community.general | 11.4.0 | `requirements.yml:7-8` | только версия | 14.1.0; текущая ветка требует ansible-core 2.19+ | поддержка ветки 11.x не подтверждена | https://galaxy.ansible.com/api/v3/plugin/ansible/content/published/collections/index/community/general/ ; https://raw.githubusercontent.com/ansible-collections/community.general/main/README.md | SECDEPS-01, SECDEPS-05 |
-| sing-box (ENTRY, EXIT с запасным транспортом) | 1.14.9 | `inventory/example/group_vars/entry.yml:141-148` (проверенный набор выпуска); production inventory после установки; `docs/upstream.md:27-32` | SHA-256 (`roles/sing_box/tasks/main.yml:195-207`, `roles/transit_tls/tasks/main.yml:87-98`); проверка адреса и вида суммы (`roles/sing_box/tasks/main.yml:13-14`, `roles/transit_tls/tasks/main.yml:65-66`) | 1.14.10 (2026-12-18); 1.15.0-beta.4 | единственная запись GHSA-r5hm-mp3j-285g от 2023 года | https://github.com/SagerNet/sing-box/releases ; https://github.com/SagerNet/sing-box/security/advisories | суммы в документе и inventory совпадают; обновление `--update-sing-box` берёт набор из выпуска KalimeraWG (`scripts/lib/interactive_deploy.py:9436-9473`) |
+| sing-box (ENTRY, EXIT с запасным транспортом) | 1.14.11 (до третьего прохода 1.14.9) | `inventory/example/group_vars/entry.yml:141-148` (проверенный набор выпуска); production inventory после установки; `docs/upstream.md:27-32` | SHA-256 (`roles/sing_box/tasks/main.yml:195-207`, `roles/transit_tls/tasks/main.yml:87-98`); проверка адреса и вида суммы (`roles/sing_box/tasks/main.yml:13-14`, `roles/transit_tls/tasks/main.yml:65-66`) | 1.14.11 (2026-12-23); 1.15.0-beta.4 | единственная запись GHSA-r5hm-mp3j-285g от 2023 года | https://github.com/SagerNet/sing-box/releases ; https://github.com/SagerNet/sing-box/security/advisories | суммы в документе и inventory совпадают; обновление `--update-sing-box` берёт набор из выпуска KalimeraWG (`scripts/lib/interactive_deploy.py:9436-9473`) |
 | Xray-core (FRONT) | v26.10.31 | `roles/front/defaults/main.yml:319-326`; `docs/upstream.md:56-61`; переопределение в production `front.yml` после `--update-xray` | SHA-256 (`roles/front/tasks/main.yml:531-543`); проверка адреса (`roles/front/tasks/main.yml:14`) | v26.11.9 (2026-11-09) | GHSA-5wf9-h793-w73c (2026-07-10, `pinnedPeerCertSha256`); закреплённая версия новее исправления | https://github.com/XTLS/Xray-core/releases ; https://github.com/XTLS/Xray-core/security/advisories | SECDEPS-06: `--update-xray` берёт сумму из ответа API |
 | Пакеты AmneziaWG (amneziawg, amneziawg-dkms, amneziawg-tools) | в репозитории не закреплены: при установке берётся версия из PPA, затем она записывается в production inventory | `roles/amneziawg/defaults/main.yml:9`; `scripts/lib/interactive_deploy.py:9340-9341`; на сервере `/var/lib/awg-iac/amneziawg-package-lock.txt` | подпись APT, отдельный keyring `Signed-By`, отпечаток ключа 75C9DD72…0828 (`roles/amneziawg/defaults/main.yml:4-7`, `tasks/main.yml:75-88`) | не проверено | не проверено | - | SECDEPS-07; копия пакетов на управляющем узле (`package-store.yml`, `package-restore.yml`) |
 | Ключ PPA AmneziaWG | отпечаток 75C9DD72C799870E310542E24166F2C257290828 | `roles/amneziawg/defaults/main.yml:4-6` | проверка вхождения отпечатка (`tasks/main.yml:63-66, 85-88`) | - | - | - | SECDEPS-07 |
@@ -1079,7 +1079,7 @@
 | amneziawg-go | v3.1.20260814, коммит 1b86b2ae… | `roles/awg3_transit/defaults/main.yml:23-24`; `docs/upstream.md:78-79` | git по тегу, затем сверка `HEAD` с коммитом (`tasks/main.yml:125-156`); модули Go по `go.sum` | теги v3.1.20260828, v3.1.20261116, v3.1.20261221 | содержание новых тегов не подтверждено | https://github.com/amnezia-vpn/amneziawg-go/tags | SECDEPS-10 |
 | amneziawg-tools | v3.1.20260812, коммит ee0f0a9a… | `roles/awg3_transit/defaults/main.yml:25-26`; `docs/upstream.md:80-81` | git по тегу и сверка коммита | закреплён последний тег | - | https://github.com/amnezia-vpn/amneziawg-tools/tags | - |
 | wgcf | 2.3.1 | `roles/exit_warp/defaults/main.yml:174-182`; `docs/upstream.md:113-117` | SHA-256 (`roles/exit_warp/tasks/register.yml:20-28`); проверка адреса (`tasks/main.yml:78`) | 2.3.1 | записей нет | https://github.com/ViRb3/wgcf/releases | у задачи загрузки нет `timeout` и повторов, в отличие от остальных (`register.yml:20-28`); повторяет внешний цикл из 3 попыток |
-| usque | 4.2.1 | `roles/exit_warp/defaults/main.yml:199-207`; `docs/upstream.md:131-135` | SHA-256 (`roles/exit_warp/tasks/main.yml:261-273`); проверка адреса (`tasks/main.yml:83`) | 5.0.0 (2026-12-13) | записей нет; исправления в 4.3.0 и 5.0.0 | https://github.com/Diniboy1123/usque/releases | SECDEPS-03 |
+| usque | 5.0.0 (до третьего прохода 4.2.1) | `roles/exit_warp/defaults/main.yml:199-207`; `docs/upstream.md:131-135` | SHA-256 (`roles/exit_warp/tasks/main.yml:261-273`); проверка адреса (`tasks/main.yml:83`) | 5.0.0 (2026-12-13) | записей нет; исправления 4.3.0 и 5.0.0 вошли | https://github.com/Diniboy1123/usque/releases | SECDEPS-03 (частично: на сервере не проверено); новые выпуски показывает `kalimera-updates` на EXIT |
 | ble.sh | коммит d69e4d549a18… | `roles/terminal/defaults/main.yml:4-5`; `docs/upstream.md:97` | git по хэшу коммита, подмодули по записи коммита (`roles/terminal/tasks/main.yml:247-258`); `make install` от root | не проверено | не проверено | - | исполняется в каждой интерактивной оболочке |
 | amneziawg-installer (происхождение, запасной список сетей) | коммит 2c86966f59d5… | `THIRD_PARTY_NOTICES.md:7`; `docs/upstream.md:7`; `inventory/example/group_vars/entry.yml:183` | адрес raw.githubusercontent с хэшем коммита | - | - | - | данные, не код |
 | Список российских сетей (ipdeny) | без версии | `inventory/example/group_vars/entry.yml:182` | TLS; вид строк и минимум записей (`roles/entry_routing/templates/awg-ru-zone-update.sh.j2:29-37`) | - | - | - | F23: нет ограничения размера |
@@ -1156,3 +1156,20 @@
 
 Значения, которые видит клиент (MTU профилей, порты, интервалы keepalive, параметры маскировки, XHTTP),
 в этой ветке не менялись: перевыпускать профили не нужно.
+
+## Значения, изменённые третьим проходом (2026-12-23)
+
+| Параметр | Было | Стало | Где | Находка |
+|---|---|---|---|---|
+| срок ухода на запасной транспорт, когда молчит и адрес сервера | 60 с, как при любом молчании туннеля | `entry_exit_path_transport_unreachable_seconds` = 300 с (от 60 до 3600; 60 - прежнее правило); адрес проверяется с 30-й секунды отказа, молчанием считаются две проверки подряд | `roles/entry_exit_path/defaults/main.yml`, `kalimera-exit-path.py` | PATH-03 |
+| ранняя проверка прямого транспорта у пути с трафиком | нет | `entry_exit_path_transport_early_retest_seconds` = 0 (выключена; от 60 до 3600 включает) | там же | PATH-03 |
+| повтор пройденных проверок настроек монитором Telegram | каждый запуск (60 с) | раз в `awg_telegram_monitor_full_audit_minutes` = 15 минут (от 0 до 60; 0 - каждый запуск); состояние в `/run/awg-server-audit.security` | `roles/operations/defaults/main.yml`, `server-audit.sh.j2`, `telegram-monitor.sh.j2` | OPS-06 |
+| параметры клиентских профилей `vpn-user` | в тексте `/usr/local/sbin/vpn-user` | файлы `standard.params`, `old.params`, `mobile.params` в `awg_client_profile_dir` = `/etc/awg/client-profiles` (0600, хранилище секретов) | `roles/operations/templates/client-profile.params.j2`, `vpn-user.sh.j2` | OPS-05 |
+| что шлюз администратора выполняет без пароля sudo | любые аргументы разрешённых программ | закрытый список форм просмотра; остальное - под именем `kalimera-admin-password` | `roles/security/templates/kalimera-admin-command.sh.j2` | HEALTH-05 |
+| перезапуск службы канала через бакет, включённого командой | после 6 ч и 30 минут без трафика | после 6 ч в паузу 180 с без трафика (`REFRESH_QUIET_SECONDS`); без паузы - через 24 ч (`REFRESH_LIMIT_HOURS`); постоянные программы | `roles/front/files/kalimera-bucket.py` | FRONT-09 |
+| файлы, принятые в хранилище секретов | удалялись с диска | перезаписываются нулями блоками по 1 МиБ после того, как снятие имён дошло до диска; заранее открывается до 256 файлов на путь (`WIPE_BLOCK`, `WIPE_HELD_FILES`) | `roles/runtime_secrets/templates/secretctl.py.j2` | F9 |
+| sing-box | 1.14.9 | 1.14.11 | `inventory/example/group_vars/entry.yml` | SECDEPS-10 |
+| usque | 4.2.1 | 5.0.0; каналу EXIT до Cloudflare нужен MTU не меньше 1378 | `roles/exit_warp/defaults/main.yml` | SECDEPS-03 |
+| обмен ключами MASQUE только постквантовый | настройки не было | `exit_warp_masque_require_pq` = false; `true` требует usque не старше 5.0.0 | там же | SECDEPS-03 |
+
+Значения, которые видит клиент, третий проход тоже не менял: перевыпускать профили не нужно.
