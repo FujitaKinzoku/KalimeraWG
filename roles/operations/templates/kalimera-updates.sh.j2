@@ -770,6 +770,63 @@ run_checks() {
 # ответили, жёлтая WARN с командами установки, если есть обновления или
 # проверка неполная. Критичного состояния у этой команды нет: найденное
 # обновление на работу каскада не влияет.
+# Строка, которая длиннее окна терминала, переносится по словам: терминал перенёс
+# бы её на своей границе, посреди слова. $1 - начало первой строки, $2 - отступ
+# продолжения, $3 - текст, $4 - цвет.
+{% raw %}
+state_wrapped() {
+    local LC_ALL=C.UTF-8
+    local line="$1" hang="$2" color="${4:-}" width word started=false
+    local -a words=()
+    width="$(tput cols 2>/dev/null || true)"
+    [[ "$width" =~ ^[0-9]+$ ]] || width=80
+    (( width <= 100 )) || width=100
+    (( width >= 40 )) || width=40
+    read -r -a words <<<"$3" || true
+    for word in "${words[@]}"; do
+        if [[ "$started" == true ]] && (( ${#line} + 1 + ${#word} > width - 1 )); then
+            printf '%s%s%s\n' "$color" "$line" "${color:+$report_reset}"
+            line="$hang$word"
+        elif [[ "$started" == true ]]; then
+            line+=" $word"
+        else
+            line+="$word"
+        fi
+        started=true
+    done
+    printf '%s%s%s\n' "$color" "$line" "${color:+$report_reset}"
+}
+{% endraw %}
+
+# Строка состояния: та же, что печатает report_line, но в окне терминала
+# длинная переносится по словам, продолжение стоит под текстом. Вне терминала
+# (файл, журнал, Ansible) строка одна, как раньше: по ней результат разбирают.
+state_line() {
+    local level="$1" text="$2" color='' lead
+    if [[ "$report_fancy" != true || ! -t 1 ]]; then
+        report_line "$level" "$text"
+        return 0
+    fi
+    case "$level" in
+        OK) color=$'\033[32m' ;;
+        FAIL|WARN) color=$'\033[33m' ;;
+        UPD) color=$'\033[36m' ;;
+    esac
+    printf -v lead '%-4s ' "$level"
+    state_wrapped "$lead" '     ' "$text" "$color"
+    [[ "$level" != OK ]] || report_export OK "$text"
+}
+
+# Строка с командой под замечанием.
+state_action() {
+    [[ -n "$1" ]] || return 0
+    if [[ "$report_fancy" == true && -t 1 ]]; then
+        state_wrapped '     → ' '       ' "$1"
+    else
+        printf '     → %s\n' "$1"
+    fi
+}
+
 show_state() {
     local level component message action checked='' updates=0 warnings=0 stale=false
     report_header 'обновления · kalimera-updates' "${ROLE^^}"
@@ -778,18 +835,18 @@ show_state() {
             '#checked') checked="$component" ;;
             WARN)
                 warnings=$((warnings + 1))
-                report_line WARN "$message"
-                [[ -z "$action" ]] || printf '     → %s\n' "$action"
+                state_line WARN "$message"
+                state_action "$action"
                 report_note WARN "$message" "$action"
                 ;;
             UPD)
                 updates=$((updates + 1))
-                report_line UPD "$message"
-                [[ -z "$action" ]] || printf '     → %s\n' "$action"
+                state_line UPD "$message"
+                state_action "$action"
                 report_note WARN "$message" "$action"
                 ;;
             OK|INFO)
-                report_line "$level" "$message"
+                state_line "$level" "$message"
                 if [[ "$level" == INFO && "$component" == apt ]]; then
                     stale=true
                     report_note WARN "$message" \

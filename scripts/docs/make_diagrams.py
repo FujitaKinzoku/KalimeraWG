@@ -6,7 +6,8 @@
 Содержание схем описывает работу каскада так, как она изложена в docs/ и
 проверена тестами; при изменении поведения правятся тексты здесь и схемы
 пересобираются. Схемы отказов (как меняются маршрут и транспорт) описаны данными
-в timelines.py, схемы модулей, WARP и SOAX - в schemes.py.
+в timelines.py, схемы модулей, WARP и SOAX - в schemes.py, аварийный канал через
+бакет S3 и пути входа устройства - в bucket.py.
 """
 
 from __future__ import annotations
@@ -17,6 +18,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from bucket import bucket, bucket_modes, entry_paths  # noqa: E402
 from schemes import modules, soax, warp  # noqa: E402
 from svgkit import Svg  # noqa: E402
 from timelines import SCENARIOS, timeline  # noqa: E402
@@ -548,6 +550,9 @@ DIAGRAMS = {
     "modules": modules,
     "warp": warp,
     "soax": soax,
+    "bucket": bucket,
+    "bucket-modes": bucket_modes,
+    "entry-paths": entry_paths,
     **{name: partial(timeline, name) for name in SCENARIOS},
 }
 

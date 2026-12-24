@@ -26,12 +26,16 @@
 
 <p align="center">
   <a href="#quick-start">Quick start</a> ·
-  <a href="#modules-for-your-conditions">Modules</a> ·
   <a href="#architecture">Architecture</a> ·
+  <a href="#new-in-release-410">New in 4.1.0</a> ·
+  <a href="#modules-for-your-conditions">Modules</a> ·
   <a href="#resilience-changing-the-route-and-the-transport">Resilience</a> ·
+  <a href="#emergency-channel-through-an-s3-bucket">S3 bucket channel</a> ·
   <a href="#internet-exit-warp-and-zero-trust">WARP and Zero Trust</a> ·
   <a href="#russian-traffic-the-soax-proxy">SOAX</a> ·
   <a href="#centralized-management">Management</a> ·
+  <a href="#restoring-servers">Restoring</a> ·
+  <a href="#updating-and-maintenance">Updating</a> ·
   <a href="#documentation">Documentation</a>
 </p>
 
@@ -46,15 +50,21 @@ state of the whole chain in a single menu.
 It is not a cascade with a fixed layout. The base is an entry in your country
 (ENTRY) and an exit abroad (EXIT). Everything else is a module that is switched
 on for particular conditions: up to three EXIT servers with fastest-path
-selection, a tunnel inside TLS, a fallback entry through a cloud CDN, an exit
-through Cloudflare WARP or your own Zero Trust organization, a SOAX proxy for
-Russian traffic. A module is added to a running system with one command, without
-reinstalling.
+selection, a tunnel inside TLS, a fallback entry through a cloud CDN, a spare
+CDN and an emergency channel through an S3 bucket for the case when the CDN is
+unreachable, an exit through Cloudflare WARP or your own Zero Trust
+organization, a SOAX proxy for Russian traffic. A module is added to a running
+system with one command, without reinstalling.
 
 Devices connect over AmneziaWG 3.1 or VLESS. Russian sites are reached directly,
 everything else goes through EXIT: the traffic policy is built for users in
 Russia. There is no web panel and there are no agents on the servers: management
 runs over SSH from ENTRY.
+
+Release 4.1.0 added installation on a server that accepts only an SSH key and
+as a user with `sudo`, a spare CDN, an emergency channel through an S3 bucket,
+replacing any EXIT and restoring a lost FRONT with one command. The whole list:
+["New in release 4.1.0"](#new-in-release-410).
 
 ## Quick start
 
@@ -70,10 +80,12 @@ runs over SSH from ENTRY.
 
 Cloud VPS are often created without a password: the provider gives you an
 ordinary user and its SSH key. There is no need to enable password login on
-such a server: this is how releases newer than 4.0.0 work, and release 4.0.0 is
-covered below. When the installer asks for the user, name that user; when it
-asks for the SSH password, press Enter and give the private key file you use to
-log in to the server. From there the installer does the rest:
+such a server: this is how release 4.1.0 and newer work, and release 4.0.0 and
+earlier are covered below. There are two ways.
+
+**Your private key file.** When the installer asks for the user, name that
+user; when it asks for the SSH password, press Enter and give the private key
+file you use to log in to the server. From there the installer does the rest:
 
 - logs in with that key and adds the management key of the cascade for the user;
 - gets root rights through `sudo`; if `sudo` asks for a password, the installer
@@ -84,20 +96,39 @@ Put the key file on ENTRY beforehand with mode `600` and delete it after the
 installation: the installer neither copies it nor remembers it. A key with a
 passphrase works too, the installer asks for the passphrase.
 
-You can also do without a file: before the password question the installer
-shows the management key of the cascade. Give it to the provider when the
-server is created, or append it to `~/.ssh/authorized_keys` of the user on the
-server yourself, and press Enter at both questions. This way your private key
-never leaves your computer.
+```bash
+chmod 600 /root/provider-key   # the private key file on ENTRY: for its owner only
+```
+
+**The management key of the cascade, without a file.** Before the password
+question the installer shows the management key of the cascade. Give it to the
+provider when the server is created, or append it to `~/.ssh/authorized_keys`
+of the user on the server yourself, and press Enter at both questions. This way
+your private key never leaves your computer.
+
+This is how the installer takes over EXIT and FRONT during installation and the
+new servers of the commands `--enable-front`, `--enable-standby-exit`,
+`--enable-third-exit`, `--replace-exit`, `--replace-front` and
+`--restore-front`. A wrong answer does not abort the installation: the
+installer names the cause and asks again, three times in all. The picture shows
+a standby EXIT being added where the provider lets the user in only with a key
+(the interface is in Russian):
+
+<p align="center">
+  <picture>
+    <source media="(max-width: 600px)" srcset="assets/screen-install-key-mobile.svg">
+    <img src="assets/screen-install-key.svg" alt="Terminal: the installer takes over a new server that accepts only an SSH key: a non-root user, an empty answer to the password question, the private key file, installation of the cascade's management key and the sudo password" width="760">
+  </picture>
+</p>
 
 On ENTRY the installer runs locally as root. If you logged in as an ordinary
 user with `sudo`, the install command continues as root by itself.
 
 **Release 4.0.0 and earlier.** Login with a key and the switch to root through
-`sudo` appeared after release 4.0.0. Its installer accepts only a password for
-the first login and runs only as root (`sudo -i` if you logged in as an ordinary
-user). On an EXIT or FRONT that lets in only a key, run this as your user before
-installing such a release:
+`sudo` appeared in release 4.1.0. The installer of earlier releases accepts only
+a password for the first login and runs only as root (`sudo -i` if you logged in
+as an ordinary user). On an EXIT or FRONT that lets in only a key, run this as
+your user before installing such a release:
 
 ```bash
 sudo passwd root
@@ -115,18 +146,33 @@ sudo rm /etc/ssh/sshd_config.d/01-bootstrap.conf && sudo systemctl restart ssh
 
 ### Run the installer
 
-On ENTRY, as root. A user with `sudo` runs the same command: in releases newer
-than 4.0.0 it continues as root by itself, in release 4.0.0 run `sudo -i` first.
+On ENTRY, as root. A user with `sudo` runs the same command: in release 4.1.0
+and newer it continues as root by itself, in release 4.0.0 and earlier run
+`sudo -i` first.
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/FujitaKinzoku/KalimeraWG/v4.0.0/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/FujitaKinzoku/KalimeraWG/v4.1.0/install.sh | bash
 ```
 
-The command installs the pinned `v4.0.0` release. The installer asks for the
+The command installs the pinned `v4.1.0` release. The installer asks for the
 server addresses, your public SSH key and the composition of the cascade, then
 configures every server in one run: 20-40 minutes for ENTRY, EXIT and FRONT. If
 SSH drops, the deploy keeps running: `kalimera-deploy --attach` returns to it,
 and `./deploy --resume` continues an interrupted installation.
+
+The installation and every later `kalimera-deploy --resume` show their progress
+on a screen that is redrawn in place: the steps, the current task, the task
+counts per server, the latest changes and errors, the percent and the time left.
+The picture is one frame of this screen on a demo cascade: the sections and the
+tasks are named as in a real deploy, while the task counts, the changes and the
+timing are demo values.
+
+<p align="center">
+  <picture>
+    <source media="(max-width: 600px)" srcset="assets/screen-deploy-mobile.svg">
+    <img src="assets/screen-deploy.svg" alt="Terminal: the deploy progress screen: step 1 of 4, the current section and task, task counts per server, the latest changes, the bar with the percent and the time left, the path to the full log" width="760">
+  </picture>
+</p>
 
 <details>
 <summary><b>Installing through Git, with a look at the code first</b></summary>
@@ -134,7 +180,7 @@ and `./deploy --resume` continues an interrupted installation.
 ```bash
 apt-get -o DPkg::Lock::Timeout=600 update
 apt-get -o DPkg::Lock::Timeout=600 install -y git
-git clone --branch v4.0.0 --depth 1 \
+git clone --branch v4.1.0 --depth 1 \
   https://github.com/FujitaKinzoku/KalimeraWG.git /root/KalimeraWG
 cd /root/KalimeraWG
 ./deploy
@@ -172,6 +218,54 @@ More: [docs/install.en.md](docs/install.en.md) covers preparation and the first
 devices, [docs/interactive-deploy.md](docs/interactive-deploy.md) (in Russian)
 the installer's questions.
 
+## Architecture
+
+<p align="center">
+  <picture>
+    <source media="(max-width: 600px)" srcset="assets/architecture-en-mobile.svg">
+    <img src="assets/architecture-en.svg" alt="KalimeraWG architecture: devices connect to ENTRY over AmneziaWG or over VLESS through FRONT and a cloud CDN; ENTRY handles DNS, the routing policy and the path choice and acts as the controller; three EXIT servers abroad, one carries traffic and two are on cold standby; the operator works on ENTRY only" width="760">
+  </picture>
+</p>
+
+| Server | Role | Required |
+|---|---|---|
+| **ENTRY** | Accepts devices, answers DNS, splits traffic by policy, selects the path to EXIT. It also hosts the controller: the installer, the menu and the checks | always |
+| **EXIT primary** | Releases foreign traffic to the internet. The tunnel port is open to the ENTRY address only | always |
+| **EXIT standby, EXIT third** | Servers at other providers. The tunnel stays closed while a server carries no traffic: this is cold standby | optional |
+| **FRONT** | A fallback entry over VLESS on top of TLS: from outside it is ordinary HTTPS. It hands traffic to ENTRY over a closed service connection | optional |
+
+There are three ordinary ways to connect, and after ENTRY the destination
+decides the route:
+
+<p align="center">
+  <picture>
+    <source media="(max-width: 600px)" srcset="assets/traffic-flow-en-mobile.svg">
+    <img src="assets/traffic-flow-en.svg" alt="Traffic flows: a device reaches ENTRY over AmneziaWG, over VLESS through FRONT, or through a CDN and FRONT; foreign traffic goes to the active EXIT, Russian networks and domains leave directly from ENTRY, selected lists go through a SOCKS5 proxy" width="760">
+  </picture>
+</p>
+
+### Entry paths and subscription profiles
+
+An AmneziaWG config takes a device straight to ENTRY. For the VLESS entry one
+subscription link brings all the profiles of a device at once, and the app
+updates the subscription by itself, from inside the tunnel. The `-MAIN` profile
+is this cascade: through the cloud CDN or directly to FRONT. The `-AUTO` profile
+walks the paths in order and returns to an earlier one by itself. Release 4.1.0
+added `-SPARE` (this cascade through the spare CDN) and the emergency profiles
+`-BUCKET` and `-RESERVE-BUCKET` (through an S3 bucket): a fourth, emergency way
+to connect, for the case when the three ordinary ones are unreachable.
+
+<p align="center">
+  <picture>
+    <source media="(max-width: 600px)" srcset="assets/entry-paths-en-mobile.svg">
+    <img src="assets/entry-paths-en.svg" alt="Device entry paths: AmneziaWG straight to ENTRY and the -MAIN profile are picked in the app; the -AUTO profile switches by itself, in order, between the cloud CDN, the spare CDN and the reserve cascade; the -BUCKET and -RESERVE-BUCKET profiles of the emergency channel through an S3 bucket are picked by hand only" width="760">
+  </picture>
+</p>
+
+The cascade as one system, its limits and what is not part of the platform:
+[docs/architecture.en.md](docs/architecture.en.md). FRONT, the CDN, profiles
+and subscriptions: [docs/front-relay.md](docs/front-relay.md) (in Russian).
+
 ## What makes it different
 
 | Feature | What it gives you |
@@ -180,15 +274,39 @@ the installer's questions.
 | **A failure does not cut the connection** | Every link has a replacement: another EXIT, another transport, another WARP protocol, a direct exit, another entry. The move is automatic, and so is the return |
 | **Nothing leaks on a failure** | If no EXIT responds, foreign traffic is rejected instead of leaving from the ENTRY address. Clients get DNS only from the cascade resolver |
 | **The fallback entry looks like an ordinary site** | FRONT accepts VLESS over TLS directly or through a cloud CDN, and can serve a site at the domain root |
+| **The entry has a reserve for a CDN failure** | A spare CDN in the AUTO profile or in cold reserve, and when no path answers, an emergency channel through an S3 bucket |
 | **The servers work as one system** | One configuration with a revision, one cascade map, commands of any server typed on ENTRY, an operations journal |
+| **A server is replaced with one command** | Any EXIT and a lost FRONT are installed on a new server with a command on ENTRY: client keys, profiles and subscription links stay the same |
 | **The cascade maintains itself** | Self-healing, nightly updates, a one-by-one reboot with safety guards, a failure diagnosis in Telegram |
-| **Profiles update without anyone's help** | A VLESS subscription inside the tunnel: AUTO, MAIN and RESERVE sets, a second cascade as a reserve, a per-device "direct" list |
+| **Profiles update without anyone's help** | A VLESS subscription inside the tunnel: AUTO, MAIN and RESERVE sets, plus SPARE and BUCKET with a spare CDN and the bucket channel; a second cascade as a reserve, a per-device "direct" list |
 | **Servers keep nothing extra** | Plaintext secrets in memory only, no browsing logs, key-only SSH |
 
 What KalimeraWG does not do: it promises neither anonymity nor a way around
 every block, installs no web panel and does not update AmneziaWG, Xray or
 sing-box without your command. Xray is also installed by a plain
 `kalimera-deploy --resume` of a release that pins a newer version.
+
+### New in release 4.1.0
+
+| What appeared | What it is for | Command and section |
+|---|---|---|
+| **Installation with an SSH key and as a user with `sudo`** | a server where the provider lets in only a user with a key is taken over without enabling password login; the install command started by an ordinary user continues as root by itself | Enter at the SSH password question: ["If a server has only a key"](#if-a-server-has-only-a-key-or-root-login-is-disabled) |
+| **A spare CDN** | the VLESS entry when the main CDN is unreachable: the `-SPARE` profile, in `-AUTO` or in cold reserve | `--enable-spare-cdn`: ["Device entry"](#device-entry) |
+| **An emergency channel through an S3 bucket** | the last reserve of the entry: the phone and FRONT exchange data through object storage and never connect to each other | `--enable-bucket-channel`, `vless-user bucket on`: [the channel section](#emergency-channel-through-an-s3-bucket) |
+| **Replacing any EXIT** | the primary, standby or third EXIT is replaced by a new server in its place; before, one command replaced only the primary | `--replace-exit`: ["Restoring servers"](#restoring-servers) |
+| **Restoring a lost FRONT** | a new server on the same domain with the same users, profiles and subscription links, from the copy on ENTRY | `--restore-front`: the same section |
+| **A records through the DNS provider's API** | when a server is replaced the installer changes the record, and the replacement does not wait for the owner | `kalimera-deploy --dns-api set`: the same section |
+| **A package copy on the controller** | a new server gets the same program versions the cascade runs, even when their source is unavailable | filled by itself on `kalimera-deploy --resume`: the same section |
+| **An announcement in the subscription** | a text under the subscription name in the app: for example, which profile to pick in an emergency | `vless-user announce set TEXT`: ["Management"](#centralized-management) |
+| **The administrator gateway** | only viewing runs without the sudo password; changes, profiles, links and secrets ask for the password on every server | ["Management"](#centralized-management), ["Security"](#security) |
+| **Notices about pinned programs** | `kalimera-updates` on EXIT reports new usque and wgcf releases | `kalimera-updates`: ["Updating"](#updating-and-maintenance) |
+| **A project audit** | a list of findings with a rating for each, saying what was fixed and what stays open | the reports in the repository root: ["Security"](#security) |
+| **Updated programs** | Xray-core 26.12.22, sing-box 1.14.11, usque 4.3.0, ansible-core 2.21.7 | ["Updating"](#updating-and-maintenance) |
+
+Client profiles, ports and masking parameters did not change in release 4.1.0:
+nothing has to be issued again. The order of moving a running cascade is in
+["Updating and maintenance"](#updating-and-maintenance), and every change of the
+release is in [CHANGELOG.md](CHANGELOG.md) (in Russian).
 
 ## Modules for your conditions
 
@@ -206,6 +324,8 @@ sing-box without your command. Xray is also installed by a plain
 | UDP between the servers is blocked | the fallback transport: the same tunnel inside TLS |
 | The carrier blocks AmneziaWG | FRONT: an entry over VLESS on top of TLS |
 | Allowlist mode | FRONT behind a cloud CDN |
+| The cloud CDN may become unreachable | a spare CDN at another provider or on another domain |
+| You need an entry when both the CDN and the direct FRONT address are unreachable | the emergency channel through an S3 bucket |
 | Websites must not see the EXIT address | the exit through WARP or your Zero Trust organization |
 | Russian services reject data-center addresses | a SOAX proxy or another SOCKS5 |
 | An app must see the phone's own address | domains straight from the device in the VLESS profile (`client-direct`) |
@@ -241,34 +361,12 @@ can be switched on. The order and compatibility of the flags:
 [docs/interactive-deploy.md](docs/interactive-deploy.md#несколько-функций-одним-запуском)
 (in Russian).
 
-## Architecture
-
 <p align="center">
   <picture>
-    <source media="(max-width: 600px)" srcset="assets/architecture-en-mobile.svg">
-    <img src="assets/architecture-en.svg" alt="KalimeraWG architecture: devices connect to ENTRY over AmneziaWG or over VLESS through FRONT and a cloud CDN; ENTRY handles DNS, the routing policy and the path choice and acts as the controller; three EXIT servers abroad, one carries traffic and two are on cold standby; the operator works on ENTRY only" width="760">
+    <source media="(max-width: 600px)" srcset="assets/screen-features-mobile.svg">
+    <img src="assets/screen-features.svg" alt="Terminal: the 'Cascade features' section of the kalimera menu: the modules of the cascade and the state of each, among them the spare CDN and the emergency VLESS channel through the S3 bucket" width="760">
   </picture>
 </p>
-
-| Server | Role | Required |
-|---|---|---|
-| **ENTRY** | Accepts devices, answers DNS, splits traffic by policy, selects the path to EXIT. It also hosts the controller: the installer, the menu and the checks | always |
-| **EXIT primary** | Releases foreign traffic to the internet. The tunnel port is open to the ENTRY address only | always |
-| **EXIT standby, EXIT third** | Servers at other providers. The tunnel stays closed while a server carries no traffic: this is cold standby | optional |
-| **FRONT** | A fallback entry over VLESS on top of TLS: from outside it is ordinary HTTPS. It hands traffic to ENTRY over a closed service connection | optional |
-
-There are three ways to connect, and after ENTRY the destination decides the
-route:
-
-<p align="center">
-  <picture>
-    <source media="(max-width: 600px)" srcset="assets/traffic-flow-en-mobile.svg">
-    <img src="assets/traffic-flow-en.svg" alt="Traffic flows: a device reaches ENTRY over AmneziaWG, over VLESS through FRONT, or through a CDN and FRONT; foreign traffic goes to the active EXIT, Russian networks and domains leave directly from ENTRY, selected lists go through a SOCKS5 proxy" width="760">
-  </picture>
-</p>
-
-The cascade as one system, its limits and what is not part of the platform:
-[docs/architecture.en.md](docs/architecture.en.md).
 
 ## Resilience: changing the route and the transport
 
@@ -283,10 +381,13 @@ time runs left to right: the green bar carries traffic, the blue arrow is a move
 | An EXIT address is blocked | traffic is already on another EXIT; ENTRY names the cause, and the server is replaced with one command | diagnosis in about 5 minutes |
 | No EXIT responds | foreign traffic is rejected, Russian traffic goes directly | immediately |
 | AmneziaWG is blocked for the client | the device connects over VLESS to FRONT or through a CDN | the profile is issued in advance |
+| The cloud CDN is unreachable | the `-AUTO` profile moves to the spare CDN, then to the reserve cascade, and returns by itself | to the spare CDN usually in 15-30 seconds |
+| Both the CDN and the direct FRONT address are unreachable | the owner switches on the emergency channel through the S3 bucket, and the `-BUCKET` profile is picked on the device | by hand; in knock mode the service starts within a minute |
 | WARP or Zero Trust does not answer | a direct exit from the EXIT address, then the second protocol, MASQUE | 10-20 seconds; MASQUE after 5 minutes |
 | The SOAX proxy does not answer | a new address, the next level; meanwhile the lists go directly from ENTRY | about a minute |
 | A service stopped, a rule is gone | the server restarts the service or restores the rule by itself | a check every 5 minutes |
 | A server hung or the kernel crashed | it reboots by itself | from 10 seconds to 2 minutes |
+| An EXIT or FRONT is lost | a new server is installed in its place with one command on ENTRY | by hand |
 | ENTRY is lost | restored on a new server from the encrypted copy | by hand |
 
 A row applies to a cascade that has the corresponding module switched on.
@@ -350,11 +451,186 @@ A field test confirmed that with allowlist mode active a new session is
 established through a cloud CDN and FRONT. The result applies to the networks,
 the CDN and the moment that were tested.
 
+**The spare CDN** appeared in release 4.1.0. The cloud CDN is the bottleneck of
+the VLESS entry: when its resource or the provider itself is unreachable, the
+profiles through the CDN do not connect. A spare CDN is one more CDN resource,
+at another provider or on another domain, with the same origin. A request
+through it arrives at the same FRONT, so nothing changes on the server, and the
+subscription of every device gets a `-SPARE` profile: the same user, the same
+keys and the same internet exit.
+
+```bash
+kalimera-deploy --resume --enable-spare-cdn    # asks for the domain and checks that it leads to this FRONT
+kalimera-deploy --resume --disable-spare-cdn   # switch the spare CDN off
+```
+
+- **In AUTO.** The `-AUTO` profile brings in the spare CDN only when the main
+  one is excluded (two failed checks out of three, usually 15-30 seconds) and
+  gives way again when the main CDN is back. The external address does not
+  change. With a spare CDN the `-AUTO` profile is built even without a reserve
+  cascade.
+- **In cold reserve.** Answer "no" to the question about including the spare
+  CDN in the AUTO profile: phones do not probe it, FRONT sends no checks through
+  it, and not a single request goes through the resource until the `-SPARE`
+  profile is picked in the app. The same command, `--enable-spare-cdn`, changes
+  the mode.
+- **How many.** Up to two spare CDN domains can be connected.
+
+<p align="center">
+  <picture>
+    <source media="(max-width: 600px)" srcset="assets/fail-cdn-en-mobile.svg">
+    <img src="assets/fail-cdn-en.svg" alt="The cloud CDN is unreachable: usually within 15-30 seconds the -AUTO profile moves to the spare CDN, then to the reserve cascade, and when no path answers the owner switches on the channel through the S3 bucket and the -BUCKET profile is picked on the device; when the CDN is back the device returns to -AUTO and the channel is switched off" width="760">
+  </picture>
+</p>
+
+When none of these paths answers, the
+[emergency channel through an S3 bucket](#emergency-channel-through-an-s3-bucket)
+remains. `vless-user status` shows which profiles are in the subscription of
+every device and which devices have already fetched its current version (the
+interface is in Russian):
+
+<p align="center">
+  <picture>
+    <source media="(max-width: 600px)" srcset="assets/screen-devices-mobile.svg">
+    <img src="assets/screen-devices.svg" alt="Terminal: vless-user status shows the VLESS devices, the profiles in each subscription (AUTO, MAIN, SPARE, BUCKET) and which devices have already fetched the current subscription version" width="760">
+  </picture>
+</p>
+
 Details (in Russian): [docs/standby-exit.md](docs/standby-exit.md) covers the
 paths, the fastest-path mode, the third EXIT and the cause of a failure;
 [docs/fallback-transport.md](docs/fallback-transport.md) the tunnel inside TLS;
 [docs/reverse-probe.md](docs/reverse-probe.md) the reverse probe;
-[docs/front-relay.md](docs/front-relay.md) FRONT, the CDN and subscriptions.
+[docs/front-relay.md](docs/front-relay.md) FRONT, the CDN, the spare CDN and
+subscriptions.
+
+## Emergency channel through an S3 bucket
+
+The emergency channel appeared in release 4.1.0. It is the last reserve of the
+VLESS entry: for the case when both the CDN and the direct FRONT address are
+unreachable while the object storage itself is open. The phone and FRONT never
+connect to each other: both write objects to an S3 bucket and read them (the
+Xray XDRIVE transport), and on the network the phone talks to the storage only.
+The channel is slower than a CDN and costs storage requests, so it does not
+replace the CDN, it is a spare path: it is set up completely in advance and
+lies in cold reserve.
+
+<p align="center">
+  <picture>
+    <source media="(max-width: 600px)" srcset="assets/bucket-en-mobile.svg">
+    <img src="assets/bucket-en.svg" alt="Emergency channel through an S3 bucket: unlike the ordinary VLESS entry, where the phone connects to FRONT directly or through a cloud CDN, the phone with the -BUCKET profile and a separate Xray service on FRONT talk to the storage only and never connect to each other, and the access key is kept in the Vault on ENTRY, on FRONT and in the device profile" width="760">
+  </picture>
+</p>
+
+### Connecting the channel
+
+You need in advance a bucket in a storage with the S3 API, an access key with
+rights to this bucket only (writing, reading, listing and deleting objects),
+the HTTPS address of the storage and the region. It is better to keep the
+bucket in an account that holds neither FRONT nor the CDN: then a block of the
+bucket does not touch the rest of the cascade.
+
+```bash
+kalimera-deploy --resume --enable-bucket-channel    # asks for the storage, region, bucket and key; checks the bucket
+kalimera-deploy --resume --disable-bucket-channel   # remove the service, clean the bucket folder, delete the key from the Vault
+```
+
+After that the channel is set up on FRONT and on the devices but does not run:
+the `kalimera-bucket.service` unit is stopped and not enabled at boot, FRONT
+sends no request to the storage (in knock mode, one list request a minute), and
+the `-BUCKET` profile lies in the subscription of every device and does not
+connect. A deploy does not change the
+state of the channel. The key is kept in the Vault and goes into the `-BUCKET`
+profiles; the storage sees only encrypted objects, because the channel requires
+VLESS Encryption (on by default).
+
+### Usage schemes
+
+<p align="center">
+  <picture>
+    <source media="(max-width: 600px)" srcset="assets/bucket-modes-en-mobile.svg">
+    <img src="assets/bucket-modes-en.svg" alt="Modes of the emergency channel: in cold reserve the service is stopped and FRONT does not touch the storage; the channel is switched on with vless-user bucket on, for a set time with --hours, or by a phone knock that FRONT notices by reading the folder list every 60 seconds; switching off stops the service and cleans the bucket folder" width="760">
+  </picture>
+</p>
+
+The commands run on FRONT; from ENTRY the same commands go through
+`kalimera-on front`.
+
+| Scheme | Command | What happens |
+|---|---|---|
+| Cold reserve | `vless-user bucket` | shows the state of the channel; the command does not touch the storage |
+| Switch on, on FRONT | `vless-user bucket on` | removes the objects of earlier connections and starts the service; the channel runs until it is switched off |
+| Switch on, from ENTRY | `kalimera-on front vless-user bucket on` | the same, without logging in to FRONT |
+| Switch on for a set time | `vless-user bucket on --hours 12` | from 1 to 720 hours; when the time is up the channel switches itself off |
+| The phone's knock | the mode is chosen when the channel is connected | once a minute FRONT reads the folder list with one request; a connection with the `-BUCKET` profile starts the service within a minute, and after 30 minutes without traffic the channel goes back to sleep |
+| Switch off | `vless-user bucket off` | stops the service and cleans the bucket folder |
+| Check the bucket and the key | `vless-user bucket check` | writes, lists and deletes an object from FRONT |
+| Active-polling window | `vless-user bucket window`, `vless-user bucket window 30`, `vless-user bucket window default` | show the window, set your own from 2 to 300 seconds without a deploy, return to the inventory value |
+| The reserve cascade's channel in the main cascade's subscription | `vless-user bundle NAME...` on the reserve cascade, `vless-user bundle-import` on the main one | the subscription gets a `-RESERVE-BUCKET` profile; it connects when the channel is on at the reserve cascade |
+
+The picture is a root session on a demo FRONT, with an S3 imitation in place of
+the storage. For the `kalimera` administrator the shell says before `bucket on`
+and `bucket off` that the command needs the sudo password; the state of the
+channel is shown without a password.
+
+<p align="center">
+  <picture>
+    <source media="(max-width: 600px)" srcset="assets/screen-bucket-mobile.svg">
+    <img src="assets/screen-bucket.svg" alt="Terminal: vless-user bucket shows the emergency channel through the S3 bucket in cold reserve, switches it on for 12 hours, shows the state of the running channel and switches it off" width="760">
+  </picture>
+</p>
+
+- **In an emergency** switch the channel on and pick the `-BUCKET` profile on
+  the device. The order does not matter: a connection started before the
+  channel was switched on begins to work once the service has started, if less
+  than five minutes have passed since its start. The channel is not part of the
+  `-AUTO` profile: otherwise every phone would keep a session through the
+  bucket open, and FRONT would keep polling the storage for it.
+- **The knock** is for the case when in an emergency FRONT and ENTRY cannot be
+  reached even over SSH, so there is nothing to switch the channel on with.
+  Without the knock (the default) FRONT in cold reserve does not touch the
+  storage at all.
+- **Switch the channel off when the main path is back:** while it is on, FRONT
+  polls the storage several times a second.
+- **The active-polling window** is how many seconds after the last transfer the
+  polling stays frequent: 10 by default. A longer window means a faster answer
+  after a pause and more list requests. The command changes its own value, the
+  service configuration on FRONT and the `-BUCKET` profiles in the
+  subscriptions at once; a phone gets the window when it updates the
+  subscription. With the channel on, the service is restarted and the
+  connections through the channel break: change the window while nobody uses
+  the channel.
+
+### Cost and limits
+
+- **Speed.** On a test stand with real Xray and an S3 imitation, with a phone
+  link of 30/8 Mbit/s and 60 ms to the storage: 28 Mbit/s down and 7 Mbit/s up;
+  the first request takes about a second, the following ones about 0.5 s.
+- **Cost.** A running channel means about two list requests a second from
+  FRONT, about six with a phone connected, and three more a second from the
+  phone itself; every megabyte of data takes one write, one read and one
+  delete. Where requests are billed, a channel left on for nothing costs money.
+  The knock costs one request a minute.
+- **Cloud rules.** Some providers forbid proxying through their services: the
+  bucket may be blocked together with the account.
+- **The key in the profiles.** Anyone who has a `-BUCKET` profile can read and
+  write the channel folder. The content is encrypted, but such a person can
+  disrupt the channel. After the channel is disconnected, revoke the key at the
+  provider yourself.
+- **Service restart.** The service of a channel switched on by a command
+  restarts itself one to four times a day so that abandoned connections stop
+  polling the storage. A restart breaks the connections through the channel: a
+  device that lost the link is helped by switching its connection off and on.
+- **The app.** The XDRIVE transport exists only in recent Xray versions. If the
+  app does not accept the `-BUCKET` profile, give that device a set without
+  `bucket`: `vless-user profiles NAME auto,main,reserve`, or
+  `auto,main,spare,reserve` on a cascade with a spare CDN. The set `auto,main`
+  would also take the `-SPARE` and `-RESERVE` profiles from the device.
+- **What has been verified.** The channel was tested on a stand: real Xray on
+  both sides and an S3 imitation. It has not been tested with an app on a
+  phone, with a real storage or in allowlist networks. Before you rely on the
+  channel, switch it on and connect from a phone.
+
+Details: [docs/bucket-channel.md](docs/bucket-channel.md) (in Russian).
 
 ## Internet exit: WARP and Zero Trust
 
@@ -463,6 +739,23 @@ the command it is about to run.
   `kalimera-on front|exit|exit2|exit3 COMMAND` are typed on ENTRY. Viewing needs
   no password; changes, profiles and links ask for the sudo password - on
   every server.
+- **The administrator gateway.** Release 4.1.0 narrowed the password rule:
+  without a password the gateway runs only status, lists, checks and help, and
+  the list of such forms is closed, so a new action of a program asks for the
+  password by default. A command is typed as usual: the shell and the menu say
+  that a password is needed, and sudo remembers it in the same terminal, 15
+  minutes by default. There is one exception: on EXIT and FRONT the gateway
+  hands out the encrypted copy of the controller (`controller-backup export`)
+  without a password, because it is fetched after ENTRY is lost, and without
+  the recovery key it reveals nothing. What runs without a password and what
+  asks for it:
+  [docs/commands.en.md](docs/commands.en.md#what-runs-without-a-password-and-what-asks-for-the-sudo-password).
+- **Device subscriptions.** `vless-user status` shows which devices fetched the
+  current subscription version, `vless-user profiles` sets the profile set, and
+  `vless-user announce set TEXT` changes the announcement the app shows under
+  the subscription name (up to 200 characters): for example, which profile is
+  the main one and which is for emergencies. The text changes without a deploy,
+  and devices see it when they update the subscription.
 - **One configuration.** Every run gets a revision and every server keeps its
   mark, so a server that is behind shows up in `cascade-check` and on the map.
   `kalimera-deploy --journal` shows what was applied and when,
@@ -484,6 +777,75 @@ the command it is about to run.
 The interface and all of its screens: [docs/terminal.md](docs/terminal.md) (in
 Russian). Commands by task: [docs/commands.en.md](docs/commands.en.md).
 
+## Restoring servers
+
+The cascade repairs most faults by itself, layer by layer:
+
+<p align="center">
+  <picture>
+    <source media="(max-width: 600px)" srcset="assets/recovery-en-mobile.svg">
+    <img src="assets/recovery-en.svg" alt="Recovery logic: four layers - path to EXIT, internet exit, server, cascade - each detects a fault, finds the cause, acts and returns to normal operation" width="760">
+  </picture>
+</p>
+
+A server that is lost (deleted by the provider, does not boot, its address is
+blocked) is replaced by a new one with a single command on ENTRY. You need a
+new server with a clean Ubuntu 24.04 and its address; the installer does the
+rest.
+
+| What is lost | Command | What stays the same |
+|---|---|---|
+| EXIT: primary, standby or third | on ENTRY: `kalimera-deploy --resume --replace-exit` | addresses inside the tunnel, ports, client configs; traffic runs through another EXIT all that time |
+| FRONT | on ENTRY: `kalimera-deploy --resume --restore-front` | the domain, the CDN settings, VLESS profiles and subscription links (from the copy on ENTRY) |
+| Two servers at once | the same commands one at a time: the installer names the server that does not answer and asks whether to go on without it | |
+| ENTRY | on a new server with the same public address: `./deploy --restore-entry FILE` | server and client keys, client configs (from the encrypted copy on EXIT and FRONT) |
+
+- **Replacing an EXIT.** Since release 4.1.0 any of the three is replaced:
+  `--replace-exit primary`, `standby` or `third`. Without a place name the
+  installer shows every EXIT and offers the one whose path check fails. ENTRY
+  itself names the command with the place: in the Telegram message, in
+  `exit-path status` and in `cascade-check`. While the cascade has another
+  working EXIT, the replacement goes without an interruption.
+- **Restoring FRONT.** ENTRY keeps an encrypted copy of the FRONT state: the
+  user registry, the keys of the subscription links, the "direct" lists, the
+  reserve cascades, the profile sets, the VLESS Encryption pair and the
+  certificate. The copy is refreshed after every run and once a day;
+  `cascade-check` shows when it was compared, and a copy older than three days
+  is a warning. The new server takes the place of the old one on the same
+  domain: only the A record changes, so profiles and links do not have to be
+  issued again. While it is being installed, VLESS of this cascade does not
+  work; AmneziaWG is not affected, and the AUTO profile moves to the reserve
+  cascade by itself. A FRONT that works and is trusted is safer to replace in
+  two stages: `--replace-front`, then `--commit-front-replacement`.
+- **A records through the DNS provider's API.** `kalimera-deploy --dns-api set`
+  stores an API token. With it `--restore-front` points the origin domain to
+  the new FRONT by itself, and `--replace-exit` points the name of the fallback
+  transport to the new EXIT. The record is changed after the login to the new
+  server and its checks; if the command stops after that, the previous address
+  and TTL are put back. Without a token the owner changes the record in the
+  provider's panel, and the replacement waits for that. The state of the token:
+  `kalimera-deploy --dns-api`, a check: `--dns-api check`, removal:
+  `--dns-api remove`. Which provider is supported and which token is needed:
+  [docs/dns-api.md](docs/dns-api.md) (in Russian).
+- **A package copy on the controller.** A new server gets the same program
+  versions the cascade runs: the pinned archives and packages and the AmneziaWG
+  packages of the installed version are kept on ENTRY in
+  `~/.local/share/awg-iac/package-cache/`. The copies are not taken on trust:
+  archives are checked against their checksum, AmneziaWG packages by name and
+  version. A replacement no longer stops because the package source already
+  holds only a newer AmneziaWG version. The copy is filled by itself on a plain
+  `kalimera-deploy --resume`.
+- **What to do in advance.** Store the DNS provider's API token, make sure that
+  `cascade-check` on ENTRY shows a fresh copy of the FRONT state, keep the ENTRY
+  address, the SSH port and the sudo password at hand, and keep the recovery
+  key (`controller-backup key`) off the servers.
+
+Details: [docs/operations.en.md](docs/operations.en.md#losing-an-exit-or-front)
+covers the loss of an EXIT, FRONT and ENTRY;
+[docs/standby-exit.md](docs/standby-exit.md#замена-exit) replacing an EXIT and
+[docs/front-relay.md](docs/front-relay.md#восстановление-front-на-новом-сервере)
+restoring FRONT (both in Russian).
+
 ## Security
 
 <p align="center">
@@ -503,6 +865,16 @@ Russian). Commands by task: [docs/commands.en.md](docs/commands.en.md).
 | Logs | journald, Fail2Ban and login accounting live in memory only; UFW and DNS logs, shell history and core dumps are disabled |
 | Updates | pinned versions and checksums of third-party components, verification and automatic rollback |
 
+**Audit.** Before release 4.1.0 the whole code of the project was audited: 12
+areas, 238 findings, no finding of the CRITICAL level, and all four findings of
+the HIGH level fixed. For the owner of a cascade the reports give a list of what
+was fixed and what stays open, with a rating for each finding, a summary of the
+parameters along the chain from the client to the internet, and a record of
+what is verified by tests and what on servers (the reports are in Russian):
+[AUDIT_REPORT.md](AUDIT_REPORT.md), [SECURITY_REVIEW.md](SECURITY_REVIEW.md),
+[CONFIGURATION_MATRIX.md](CONFIGURATION_MATRIX.md),
+[PERFORMANCE_REPORT.md](PERFORMANCE_REPORT.md), [TEST_REPORT.md](TEST_REPORT.md).
+
 Threat model and vulnerability reporting: [SECURITY.md](SECURITY.md),
 [docs/security-boundary.md](docs/security-boundary.md),
 [docs/RUNTIME-SECRETS.md](docs/RUNTIME-SECRETS.md) (the last two in Russian).
@@ -510,8 +882,9 @@ Threat model and vulnerability reporting: [SECURITY.md](SECURITY.md),
 ## Supported configurations and requirements
 
 **Servers.** Ubuntu 24.04 LTS with a public IPv4. ENTRY and one EXIT are
-required; the standby and third EXIT, FRONT, a cloud CDN, a SOCKS5 proxy, the
-exit through WARP and Telegram are optional, at installation or later.
+required; the standby and third EXIT, FRONT, a cloud CDN, a spare CDN, an S3
+bucket, a SOCKS5 proxy, the exit through WARP and Telegram are optional, at
+installation or later.
 
 **Devices.** AmneziaVPN and AmneziaWG on phones and computers, KeeneticOS
 routers; for VLESS, clients based on Xray-core. AmneziaWG profiles: `balanced`,
@@ -522,6 +895,11 @@ routers; for VLESS, clients based on Xray-core. AmneziaWG profiles: `balanced`,
 
 What has been verified on real servers and what only by tests:
 [docs/architecture.en.md](docs/architecture.en.md#what-has-been-verified).
+Before release 4.1.0 one working cascade with three EXIT servers and a FRONT
+behind a cloud CDN was moved to this code: the deploy on ansible-core 2.21.7
+passed, `cascade-check` gave no warnings and no failures, Xray 26.12.22 runs on
+FRONT, and MASQUE on usque 4.3.0 works on an EXIT. That check did not include a
+device on VLESS, an Xray rollback, the bucket channel or replacing servers.
 
 ## Documentation
 
@@ -536,7 +914,7 @@ is in Russian.
 | [docs/install.en.md](docs/install.en.md) | preparing servers, installation, first devices |
 | [docs/architecture.en.md](docs/architecture.en.md) | the cascade as one system: roles, traffic flows, management, recovery |
 | [docs/commands.en.md](docs/commands.en.md) | commands by task |
-| [docs/operations.en.md](docs/operations.en.md) | updates, unattended operation, planned maintenance, restoring ENTRY |
+| [docs/operations.en.md](docs/operations.en.md) | updates, moving from 4.0.0 to 4.1.0, unattended operation, planned maintenance, losing an EXIT, FRONT or ENTRY |
 | [docs/terminal.md](docs/terminal.md) | the menu, the cascade map, status screens |
 | [docs/interactive-deploy.md](docs/interactive-deploy.md) | installer questions, domain policy, applying again, revision and journal |
 | [docs/standby-exit.md](docs/standby-exit.md) | paths to EXIT: standby and third server, fastest path, cold standby |
@@ -550,8 +928,10 @@ is in Russian.
 | [docs/proxy-refusals.md](docs/proxy-refusals.md), [docs/proxy-traffic.md](docs/proxy-traffic.md) | sites that SOAX refuses; proxy traffic by domain |
 | [docs/dns.md](docs/dns.md) | DNS of the cascade |
 | [docs/settings.md](docs/settings.md) | settings layers: which value is in effect and why |
+| [docs/upstream.md](docs/upstream.md) | pinned versions of third-party programs and what in them matters to the cascade |
 | [docs/security-boundary.md](docs/security-boundary.md), [docs/RUNTIME-SECRETS.md](docs/RUNTIME-SECRETS.md) | trust boundaries and the secret store |
 | [docs/acceptance.md](docs/acceptance.md) | acceptance testing and verified scenarios |
+| [AUDIT_REPORT.md](AUDIT_REPORT.md) | the audit report with links to the companion reports |
 | [CHANGELOG.md](CHANGELOG.md) | release history |
 
 ## Updating and maintenance
@@ -560,7 +940,7 @@ Moving to a new release, on ENTRY:
 
 ```bash
 sudo git --no-pager -C /root/KalimeraWG fetch origin --tags --force
-sudo git --no-pager -C /root/KalimeraWG switch --detach v4.0.0
+sudo git --no-pager -C /root/KalimeraWG switch --detach v4.1.0
 kalimera-deploy --resume
 ```
 
@@ -573,10 +953,60 @@ a plain `kalimera-deploy --resume` installs it too: with the CDN check at the
 end, but without an automatic return. Earlier releases stay available under
 their tags.
 
+### Moving from 4.0.0 to 4.1.0
+
+Client profiles, ports and masking parameters did not change: nothing has to be
+issued again. The order that keeps a rollback for Xray on any cascade:
+
+1. Still on the previous code: `kalimera-deploy --resume --update-xray`. The
+   command installs the latest stable Xray-core release on FRONT (26.12.22 on
+   the day release 4.1.0 came out), checks the uplink through the CDN and
+   brings the previous version back by itself on failure. A cascade without a
+   FRONT does not need this step.
+2. The three commands above: the `v4.1.0` code and `kalimera-deploy --resume`.
+   The first run upgrades the controller environment to ansible-core 2.21.7 by
+   itself: at that minute ENTRY needs access to PyPI and to Galaxy.
+3. Log in to the servers again: an SSH session opened before the update is
+   refused when it tries to change anything.
+4. `kalimera-deploy --resume --update-sing-box`: sing-box 1.14.11 on ENTRY and
+   on every EXIT with the fallback transport, with a cascade check and a
+   rollback.
+
+If the code is already updated, run `kalimera-deploy --resume --update-xray` as
+the first command instead of a plain `--resume`. It has a rollback only when
+the inventory holds a record of an Xray version older than the pinned one: an
+earlier run of `--update-xray` leaves such a record. Without a record the
+command answers that there is nothing to update, and 26.12.22 is installed by a
+plain `kalimera-deploy --resume`, without a rollback. The details, what the
+owner will notice and the way back:
+[docs/operations.en.md](docs/operations.en.md#moving-from-400-to-410).
+
+### Pinned programs
+
+| Program | Version in 4.1.0 | Where it runs | How it reaches a running cascade |
+|---|---|---|---|
+| Xray-core | 26.12.22 | FRONT | `--update-xray` with verification and rollback, or a plain `kalimera-deploy --resume` without a rollback |
+| sing-box | 1.14.11 | ENTRY and every EXIT with the fallback transport | only `kalimera-deploy --resume --update-sing-box`, with verification and rollback |
+| usque (the fallback protocol, MASQUE) | 4.3.0 | every EXIT with the exit through WARP | a plain `kalimera-deploy --resume`; there is no rollback |
+| ansible-core | 2.21.7 | the controller environment on ENTRY | the first run after the code update upgrades the environment in place |
+
+usque is pinned to 4.3.0 rather than the newer 5.0.0: on a working EXIT the
+MASQUE tunnel of 5.0.0 connected, but the first packets after a pause left with
+a delay of seconds, and the watchdog did not move traffic to such a tunnel. What
+in each version matters to the cascade: [docs/upstream.md](docs/upstream.md) (in
+Russian).
+
+`kalimera-updates` on any server shows what can be updated: the kernel, on
+ENTRY and EXIT AmneziaWG, on FRONT Xray-core, on ENTRY sing-box. Since release
+4.1.0 it also reports new usque and wgcf releases on EXIT. A program that is
+installed only with a KalimeraWG release verified with its new version gets an
+`INFO` line: it is a notice, and the result of the check does not change (the
+interface is in Russian).
+
 <p align="center">
   <picture>
-    <source media="(max-width: 600px)" srcset="assets/recovery-en-mobile.svg">
-    <img src="assets/recovery-en.svg" alt="Recovery logic: four layers - path to EXIT, internet exit, server, cascade - each detects a fault, finds the cause, acts and returns to normal operation" width="760">
+    <source media="(max-width: 600px)" srcset="assets/screen-updates-mobile.svg">
+    <img src="assets/screen-updates.svg" alt="Terminal: kalimera-updates on EXIT: the kernel and AmneziaWG are current, a newer usque is reported as information, the pinned wgcf is the latest, the verdict is that everything is up to date" width="760">
   </picture>
 </p>
 

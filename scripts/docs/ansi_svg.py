@@ -1,8 +1,8 @@
 """Снимок вывода терминала (текст с цветовыми кодами ANSI) в самостоятельный SVG.
 
 Каждый символ стоит в своей ячейке: отрезки текста привязаны к столбцу и
-растянуты на нужную ширину, а линии рамок, отметки и кружки нарисованы
-фигурами. Поэтому колонки не расходятся, каким бы моноширинным шрифтом ни
+растянуты на нужную ширину, а линии рамок, отметки, кружки и шкала хода
+нарисованы фигурами. Поэтому колонки не расходятся, каким бы моноширинным шрифтом ни
 показал картинку браузер.
 """
 
@@ -29,7 +29,7 @@ BOX = {
     "├": (0, 1, 1, 1, 1.0), "┤": (1, 0, 1, 1, 1.0), "┬": (1, 1, 0, 1, 1.0), "┴": (1, 1, 1, 0, 1.0),
     "┼": (1, 1, 1, 1, 1.0),
 }
-SHAPES = set(BOX) | {"●", "○", "▌", "✓"}
+SHAPES = set(BOX) | {"●", "○", "▌", "✓", "█", "░", "▶", "◆"}
 
 
 def parse(line: str) -> list[tuple[str, str, bool]]:
@@ -56,8 +56,18 @@ def parse(line: str) -> list[tuple[str, str, bool]]:
 
 
 def render(text: str, title: str, width: int, columns: int, label: str = "") -> str:
-    """SVG шириной width пикселей для вывода в columns столбцов."""
-    lines = [parse(line) for line in text.rstrip("\n").split("\n")]
+    """SVG шириной width пикселей для вывода в columns столбцов.
+
+    Строка длиннее columns продолжается со следующей строки с того же знака, как
+    её показывает терминал: так печатают программы, которые сами строки не переносят.
+    """
+    lines: list[list[tuple[str, str, bool]]] = []
+    for line in text.rstrip("\n").split("\n"):
+        cells = parse(line)
+        while len(cells) > columns:
+            lines.append(cells[:columns])
+            cells = cells[columns:]
+        lines.append(cells)
     pad = 16 if width >= 600 else 10
     cell = (width - 2 * pad) / columns
     size = round(cell / 0.6, 2)
@@ -112,6 +122,27 @@ def render(text: str, title: str, width: int, columns: int, label: str = "") -> 
                 out.append(f'<path d="M{x + cell * 0.1:.2f},{middle:.2f} L{x + cell * 0.42:.2f},{middle + row * 0.2:.2f} '
                            f'L{x + cell * 0.95:.2f},{middle - row * 0.24:.2f}" stroke="{color}" stroke-width="1.5" '
                            f'fill="none" stroke-linecap="round" stroke-linejoin="round"/>')
+                column += 1
+                continue
+            if char in ("█", "░"):
+                # шкала хода: заполненная часть сплошная, остаток - тем же цветом, но бледный
+                last = column
+                while last + 1 < len(cells) and cells[last + 1] == cells[column]:
+                    last += 1
+                shade = "" if char == "█" else ' fill-opacity="0.3"'
+                out.append(f'<rect x="{x:.2f}" y="{y0 + row * 0.12:.2f}" width="{(last + 1 - column) * cell:.2f}" '
+                           f'height="{row * 0.76:.2f}" fill="{color}"{shade}/>')
+                column = last + 1
+                continue
+            if char == "▶":
+                out.append(f'<path d="M{x + cell * 0.1:.2f},{middle - row * 0.25:.2f} L{x + cell * 0.95:.2f},{middle:.2f} '
+                           f'L{x + cell * 0.1:.2f},{middle + row * 0.25:.2f} z" fill="{color}"/>')
+                column += 1
+                continue
+            if char == "◆":
+                out.append(f'<path d="M{x + cell / 2:.2f},{middle - row * 0.27:.2f} L{x + cell * 0.97:.2f},{middle:.2f} '
+                           f'L{x + cell / 2:.2f},{middle + row * 0.27:.2f} L{x + cell * 0.03:.2f},{middle:.2f} z" '
+                           f'fill="{color}"/>')
                 column += 1
                 continue
             # отрезок текста одного вида до двух пробелов подряд или до фигуры

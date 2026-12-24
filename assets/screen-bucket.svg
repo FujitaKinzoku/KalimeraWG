@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="434" viewBox="0 0 760 434" role="img" aria-labelledby="title">
+  <title id="title">Аварийный канал через бакет S3: холодный резерв, включение на 12 часов, состояние и выключение</title>
+  <style>text { font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", "DejaVu Sans Mono", monospace; font-size: 12.13px; fill: #e6edf3; white-space: pre; } .bar { font-size: 12px; fill: #8b949e; }</style>
+  <rect x="0.5" y="0.5" width="759" height="433" rx="10" fill="#0d1117" stroke="#30363d"/>
+  <path d="M0.5,30 L759.5,30" stroke="#30363d" fill="none"/>
+  <path d="M10.5,0.5 H749.5 A10,10 0 0 1 759.5,10.5 V30 H0.5 V10.5 A10,10 0 0 1 10.5,0.5 z" fill="#161b22"/>
+  <circle cx="22" cy="15.0" r="4.5" fill="#484f58"/><circle cx="38" cy="15.0" r="4.5" fill="#484f58"/><circle cx="54" cy="15.0" r="4.5" fill="#484f58"/>
+  <text x="380.0" y="19.0" text-anchor="middle" class="bar">vless-user bucket</text>
+  <text x="16.00" y="56.40" textLength="138.32" lengthAdjust="spacingAndGlyphs"># vless-user bucket</text>
+  <circle cx="34.20" cy="69.83" r="3.06" fill="none" stroke="#8b949e" stroke-width="1.2"/>
+  <text x="45.12" y="73.62" fill="#8b949e" textLength="618.80" lengthAdjust="spacingAndGlyphs">Канал через бакет в холодном резерве (storage.example.com, бакет demo-bucket): служба</text>
+  <text x="45.12" y="90.84" fill="#8b949e" textLength="560.56" lengthAdjust="spacingAndGlyphs">остановлена, FRONT к хранилищу не обращается. Включить: vless-user bucket on.</text>
+  <circle cx="34.20" cy="104.27" r="3.06" fill="#39c5cf" stroke="#39c5cf" stroke-width="1.2"/>
+  <text x="45.12" y="108.06" textLength="640.64" lengthAdjust="spacingAndGlyphs">Окно активного опроса: 10 с - значение из inventory (front_bucket_eager_seconds); своего</text>
+  <text x="45.12" y="125.28" textLength="203.84" lengthAdjust="spacingAndGlyphs">значения командой не задано.</text>
+  <text x="16.00" y="142.50" textLength="240.24" lengthAdjust="spacingAndGlyphs"># vless-user bucket on --hours 12</text>
+  <circle cx="34.20" cy="155.93" r="3.06" fill="#3fb950" stroke="#3fb950" stroke-width="1.2"/>
+  <text x="45.12" y="159.72" textLength="684.32" lengthAdjust="spacingAndGlyphs">Канал через бакет включён: FRONT опрашивает хранилище и принимает подключения профиля -BUCKET;</text>
+  <text x="45.12" y="176.94" textLength="225.68" lengthAdjust="spacingAndGlyphs">выключится сам 14.01 02:05 UTC.</text>
+  <circle cx="34.20" cy="190.37" r="3.06" fill="#39c5cf" stroke="#39c5cf" stroke-width="1.2"/>
+  <text x="45.12" y="194.16" textLength="691.60" lengthAdjust="spacingAndGlyphs">На устройстве выберите профиль Kalimera-FRONT-BUCKET. Он есть в подписке устройств, у которых в</text>
+  <text x="45.12" y="211.38" textLength="385.84" lengthAdjust="spacingAndGlyphs">наборе профилей остался BUCKET (vless-user profiles).</text>
+  <text x="16.00" y="228.60" textLength="138.32" lengthAdjust="spacingAndGlyphs"># vless-user bucket</text>
+  <circle cx="34.20" cy="242.03" r="3.06" fill="#3fb950" stroke="#3fb950" stroke-width="1.2"/>
+  <text x="45.12" y="245.82" textLength="684.32" lengthAdjust="spacingAndGlyphs">Канал через бакет включён командой с 13.01 14:05 UTC (storage.example.com, бакет demo-bucket);</text>
+  <text x="45.12" y="263.04" textLength="225.68" lengthAdjust="spacingAndGlyphs">выключится сам 14.01 02:05 UTC.</text>
+  <circle cx="34.20" cy="276.47" r="3.06" fill="#39c5cf" stroke="#39c5cf" stroke-width="1.2"/>
+  <text x="45.12" y="280.26" textLength="640.64" lengthAdjust="spacingAndGlyphs">Служба канала перезапускается сама, чтобы брошенные подключения не опрашивали хранилище:</text>
+  <text x="45.12" y="297.48" textLength="684.32" lengthAdjust="spacingAndGlyphs">прошлый запуск - 13.01 14:05 UTC, следующий - после 13.01 20:05 UTC в первую паузу в 3 мин без</text>
+  <text x="45.12" y="314.70" textLength="669.76" lengthAdjust="spacingAndGlyphs">трафика. Устройство, которое в эту минуту работает через канал, само связь может не вернуть:</text>
+  <text x="45.12" y="331.92" textLength="291.20" lengthAdjust="spacingAndGlyphs">выключите и включите на нём подключение.</text>
+  <circle cx="34.20" cy="345.35" r="3.06" fill="#39c5cf" stroke="#39c5cf" stroke-width="1.2"/>
+  <text x="45.12" y="349.14" textLength="640.64" lengthAdjust="spacingAndGlyphs">Окно активного опроса: 10 с - значение из inventory (front_bucket_eager_seconds); своего</text>
+  <text x="45.12" y="366.36" textLength="203.84" lengthAdjust="spacingAndGlyphs">значения командой не задано.</text>
+  <text x="16.00" y="383.58" textLength="167.44" lengthAdjust="spacingAndGlyphs"># vless-user bucket off</text>
+  <circle cx="34.20" cy="397.01" r="3.06" fill="#3fb950" stroke="#3fb950" stroke-width="1.2"/>
+  <text x="45.12" y="400.80" textLength="582.40" lengthAdjust="spacingAndGlyphs">Канал через бакет выключен: служба остановлена, FRONT к хранилищу не обращается.</text>
+  <text x="16.00" y="418.02">#</text>
+</svg>

@@ -1,6 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="760" height="563" viewBox="0 0 760 563" role="img" aria-labelledby="title desc">
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="627" viewBox="0 0 760 627" role="img" aria-labelledby="title desc">
   <title id="title">Platform modules</title>
-  <desc id="desc">A cascade is assembled for the conditions: one base, the rest is switched on when it is needed. DEVICE ENTRY: AmneziaWG 3.1, mobile/AWG3+, FRONT: VLESS over TLS, cloud CDN, AUTO, MAIN, RESERVE subscriptions, site at the FRONT root. PATHS TO EXIT: EXIT primary, EXIT standby, EXIT third, fastest path, cold standby, tunnel inside TLS, reverse probe. INTERNET EXIT: from the EXIT address, Cloudflare WARP, your Zero Trust organization, MASQUE fallback protocol, sites bypassing WARP. RUSSIAN TRAFFIC: directly from ENTRY, SOCKS5 proxy, SOAX auto-tuning, SOAX refusal bypass, trackers via the proxy, domains from the device. DNS AND MASKING: cascade resolver, domain lists, DNS through EXIT, packet-size masking, first packet as a DNS reply. MANAGEMENT AND OPERATIONS: menu and cascade map, revision and journal, self-healing, scheduled updates, Telegram notices.</desc>
+  <desc id="desc">A cascade is assembled for the conditions: one base, the rest is switched on when it is needed. DEVICE ENTRY: AmneziaWG 3.1, mobile/AWG3+, FRONT: VLESS over TLS, cloud CDN, spare CDN, emergency channel through an S3 bucket, subscriptions: AUTO, MAIN, SPARE, RESERVE, BUCKET, site at the FRONT root. PATHS TO EXIT: EXIT primary, EXIT standby, EXIT third, fastest path, cold standby, tunnel inside TLS, reverse probe. INTERNET EXIT: from the EXIT address, Cloudflare WARP, your Zero Trust organization, MASQUE fallback protocol, sites bypassing WARP. RUSSIAN TRAFFIC: directly from ENTRY, SOCKS5 proxy, SOAX auto-tuning, SOAX refusal bypass, trackers via the proxy, domains from the device. DNS AND MASKING: cascade resolver, domain lists, DNS through EXIT, packet-size masking, first packet as a DNS reply. MANAGEMENT AND OPERATIONS: menu and cascade map, revision and journal, self-healing, scheduled updates, Telegram notices.</desc>
   <style>
     text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans", Helvetica, Arial, sans-serif; }
     .l { fill: none; stroke-linecap: round; stroke-linejoin: round; }
@@ -120,10 +120,10 @@
     }
   </style>
   <defs><marker id="a-main" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="h-main"/></marker><marker id="a-tun" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="h-tun"/></marker><marker id="a-cold" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="h-cold"/></marker><marker id="a-res" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="h-res"/></marker><marker id="a-opt" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="h-opt"/></marker><marker id="a-ctl" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="h-ctl"/></marker><marker id="a-ctld" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="h-ctld"/></marker><marker id="a-plain" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="h-plain"/></marker></defs>
-  <rect x="0.5" y="0.5" width="759" height="562" rx="10" class="bg"/>
+  <rect x="0.5" y="0.5" width="759" height="626" rx="10" class="bg"/>
   <text x="20" y="30" class="t-title">Platform modules</text>
   <text x="20" y="50" class="t-sub">A cascade is assembled for the conditions: one base, the rest is switched on when it is needed.</text>
-  <rect x="14" y="69.82" width="361" height="164" rx="10" class="zone"/>
+  <rect x="14" y="69.82" width="361" height="228" rx="10" class="zone"/>
   <text x="26" y="88.82" class="t-zone">DEVICE ENTRY</text>
   <rect x="26" y="99.82" width="109.5" height="26" rx="13" class="core-chip"/>
   <text x="80.75" y="117.32" class="t-chip" text-anchor="middle">AmneziaWG 3.1</text>
@@ -133,11 +133,15 @@
   <text x="109.125" y="149.32" class="t-chip" text-anchor="middle">FRONT: VLESS over TLS</text>
   <rect x="198.25" y="131.82" width="79.125" height="26" rx="13" class="opt"/>
   <text x="237.812" y="149.32" class="t-chip" text-anchor="middle">cloud CDN</text>
-  <rect x="26" y="163.82" width="236" height="26" rx="13" class="opt"/>
-  <text x="144" y="181.32" class="t-chip" text-anchor="middle">AUTO, MAIN, RESERVE subscriptions</text>
-  <rect x="26" y="195.82" width="149.25" height="26" rx="13" class="opt"/>
-  <text x="100.625" y="213.32" class="t-chip" text-anchor="middle">site at the FRONT root</text>
-  <rect x="385" y="69.82" width="361" height="164" rx="10" class="zone"/>
+  <rect x="26" y="163.82" width="80.25" height="26" rx="13" class="opt"/>
+  <text x="66.125" y="181.32" class="t-chip" text-anchor="middle">spare CDN</text>
+  <rect x="26" y="195.82" width="256.625" height="26" rx="13" class="opt"/>
+  <text x="154.312" y="213.32" class="t-chip" text-anchor="middle">emergency channel through an S3 bucket</text>
+  <rect x="26" y="227.82" width="343.875" height="26" rx="13" class="opt"/>
+  <text x="197.938" y="245.32" class="t-chip" text-anchor="middle">subscriptions: AUTO, MAIN, SPARE, RESERVE, BUCKET</text>
+  <rect x="26" y="259.82" width="149.25" height="26" rx="13" class="opt"/>
+  <text x="100.625" y="277.32" class="t-chip" text-anchor="middle">site at the FRONT root</text>
+  <rect x="385" y="69.82" width="361" height="228" rx="10" class="zone"/>
   <text x="397" y="88.82" class="t-zone">PATHS TO EXIT</text>
   <rect x="397" y="99.82" width="95.125" height="26" rx="13" class="core-chip"/>
   <text x="444.562" y="117.32" class="t-chip" text-anchor="middle">EXIT primary</text>
@@ -153,58 +157,58 @@
   <text x="652.562" y="149.32" class="t-chip" text-anchor="middle">tunnel inside TLS</text>
   <rect x="397" y="163.82" width="98.875" height="26" rx="13" class="opt"/>
   <text x="446.438" y="181.32" class="t-chip" text-anchor="middle">reverse probe</text>
-  <rect x="14" y="243.82" width="361" height="132" rx="10" class="zone"/>
-  <text x="26" y="262.82" class="t-zone">INTERNET EXIT</text>
-  <rect x="26" y="273.82" width="149" height="26" rx="13" class="core-chip"/>
-  <text x="100.5" y="291.32" class="t-chip" text-anchor="middle">from the EXIT address</text>
-  <rect x="181" y="273.82" width="117.125" height="26" rx="13" class="opt"/>
-  <text x="239.563" y="291.32" class="t-chip" text-anchor="middle">Cloudflare WARP</text>
-  <rect x="26" y="305.82" width="183.875" height="26" rx="13" class="opt"/>
-  <text x="117.938" y="323.32" class="t-chip" text-anchor="middle">your Zero Trust organization</text>
-  <rect x="26" y="337.82" width="171.125" height="26" rx="13" class="opt"/>
-  <text x="111.563" y="355.32" class="t-chip" text-anchor="middle">MASQUE fallback protocol</text>
-  <rect x="203.125" y="337.82" width="149.125" height="26" rx="13" class="opt"/>
-  <text x="277.688" y="355.32" class="t-chip" text-anchor="middle">sites bypassing WARP</text>
-  <rect x="385" y="243.82" width="361" height="132" rx="10" class="zone"/>
-  <text x="397" y="262.82" class="t-zone">RUSSIAN TRAFFIC</text>
-  <rect x="397" y="273.82" width="137.875" height="26" rx="13" class="core-chip"/>
-  <text x="465.938" y="291.32" class="t-chip" text-anchor="middle">directly from ENTRY</text>
-  <rect x="540.875" y="273.82" width="103.875" height="26" rx="13" class="opt"/>
-  <text x="592.812" y="291.32" class="t-chip" text-anchor="middle">SOCKS5 proxy</text>
-  <rect x="397" y="305.82" width="121.5" height="26" rx="13" class="opt"/>
-  <text x="457.75" y="323.32" class="t-chip" text-anchor="middle">SOAX auto-tuning</text>
-  <rect x="524.5" y="305.82" width="141.125" height="26" rx="13" class="opt"/>
-  <text x="595.062" y="323.32" class="t-chip" text-anchor="middle">SOAX refusal bypass</text>
-  <rect x="397" y="337.82" width="145.75" height="26" rx="13" class="opt"/>
-  <text x="469.875" y="355.32" class="t-chip" text-anchor="middle">trackers via the proxy</text>
-  <rect x="548.75" y="337.82" width="161.125" height="26" rx="13" class="opt"/>
-  <text x="629.312" y="355.32" class="t-chip" text-anchor="middle">domains from the device</text>
-  <rect x="14" y="385.82" width="361" height="132" rx="10" class="zone"/>
-  <text x="26" y="404.82" class="t-zone">DNS AND MASKING</text>
-  <rect x="26" y="415.82" width="118.375" height="26" rx="13" class="core-chip"/>
-  <text x="85.1875" y="433.32" class="t-chip" text-anchor="middle">cascade resolver</text>
-  <rect x="150.375" y="415.82" width="89.875" height="26" rx="13" class="core-chip"/>
-  <text x="195.312" y="433.32" class="t-chip" text-anchor="middle">domain lists</text>
-  <rect x="26" y="447.82" width="123.25" height="26" rx="13" class="opt"/>
-  <text x="87.625" y="465.32" class="t-chip" text-anchor="middle">DNS through EXIT</text>
-  <rect x="155.25" y="447.82" width="139.125" height="26" rx="13" class="opt"/>
-  <text x="224.812" y="465.32" class="t-chip" text-anchor="middle">packet-size masking</text>
-  <rect x="26" y="479.82" width="174" height="26" rx="13" class="core-chip"/>
-  <text x="113" y="497.32" class="t-chip" text-anchor="middle">first packet as a DNS reply</text>
-  <rect x="385" y="385.82" width="361" height="132" rx="10" class="zone"/>
-  <text x="397" y="404.82" class="t-zone">MANAGEMENT AND OPERATIONS</text>
-  <rect x="397" y="415.82" width="154.625" height="26" rx="13" class="core-chip"/>
-  <text x="474.312" y="433.32" class="t-chip" text-anchor="middle">menu and cascade map</text>
-  <rect x="557.625" y="415.82" width="133.125" height="26" rx="13" class="core-chip"/>
-  <text x="624.188" y="433.32" class="t-chip" text-anchor="middle">revision and journal</text>
-  <rect x="397" y="447.82" width="87.25" height="26" rx="13" class="core-chip"/>
-  <text x="440.625" y="465.32" class="t-chip" text-anchor="middle">self-healing</text>
-  <rect x="490.25" y="447.82" width="127.625" height="26" rx="13" class="core-chip"/>
-  <text x="554.062" y="465.32" class="t-chip" text-anchor="middle">scheduled updates</text>
-  <rect x="397" y="479.82" width="119.875" height="26" rx="13" class="opt"/>
-  <text x="456.938" y="497.32" class="t-chip" text-anchor="middle">Telegram notices</text>
-  <rect x="20" y="530.82" width="22" height="13" rx="3" class="core-chip"/>
-  <text x="50" y="541.82" class="t-det">there right after installation</text>
-  <rect x="225.25" y="530.82" width="22" height="13" rx="3" class="opt"/>
-  <text x="255.25" y="541.82" class="t-det">optional, can be added later</text>
+  <rect x="14" y="307.82" width="361" height="132" rx="10" class="zone"/>
+  <text x="26" y="326.82" class="t-zone">INTERNET EXIT</text>
+  <rect x="26" y="337.82" width="149" height="26" rx="13" class="core-chip"/>
+  <text x="100.5" y="355.32" class="t-chip" text-anchor="middle">from the EXIT address</text>
+  <rect x="181" y="337.82" width="117.125" height="26" rx="13" class="opt"/>
+  <text x="239.563" y="355.32" class="t-chip" text-anchor="middle">Cloudflare WARP</text>
+  <rect x="26" y="369.82" width="183.875" height="26" rx="13" class="opt"/>
+  <text x="117.938" y="387.32" class="t-chip" text-anchor="middle">your Zero Trust organization</text>
+  <rect x="26" y="401.82" width="171.125" height="26" rx="13" class="opt"/>
+  <text x="111.563" y="419.32" class="t-chip" text-anchor="middle">MASQUE fallback protocol</text>
+  <rect x="203.125" y="401.82" width="149.125" height="26" rx="13" class="opt"/>
+  <text x="277.688" y="419.32" class="t-chip" text-anchor="middle">sites bypassing WARP</text>
+  <rect x="385" y="307.82" width="361" height="132" rx="10" class="zone"/>
+  <text x="397" y="326.82" class="t-zone">RUSSIAN TRAFFIC</text>
+  <rect x="397" y="337.82" width="137.875" height="26" rx="13" class="core-chip"/>
+  <text x="465.938" y="355.32" class="t-chip" text-anchor="middle">directly from ENTRY</text>
+  <rect x="540.875" y="337.82" width="103.875" height="26" rx="13" class="opt"/>
+  <text x="592.812" y="355.32" class="t-chip" text-anchor="middle">SOCKS5 proxy</text>
+  <rect x="397" y="369.82" width="121.5" height="26" rx="13" class="opt"/>
+  <text x="457.75" y="387.32" class="t-chip" text-anchor="middle">SOAX auto-tuning</text>
+  <rect x="524.5" y="369.82" width="141.125" height="26" rx="13" class="opt"/>
+  <text x="595.062" y="387.32" class="t-chip" text-anchor="middle">SOAX refusal bypass</text>
+  <rect x="397" y="401.82" width="145.75" height="26" rx="13" class="opt"/>
+  <text x="469.875" y="419.32" class="t-chip" text-anchor="middle">trackers via the proxy</text>
+  <rect x="548.75" y="401.82" width="161.125" height="26" rx="13" class="opt"/>
+  <text x="629.312" y="419.32" class="t-chip" text-anchor="middle">domains from the device</text>
+  <rect x="14" y="449.82" width="361" height="132" rx="10" class="zone"/>
+  <text x="26" y="468.82" class="t-zone">DNS AND MASKING</text>
+  <rect x="26" y="479.82" width="118.375" height="26" rx="13" class="core-chip"/>
+  <text x="85.1875" y="497.32" class="t-chip" text-anchor="middle">cascade resolver</text>
+  <rect x="150.375" y="479.82" width="89.875" height="26" rx="13" class="core-chip"/>
+  <text x="195.312" y="497.32" class="t-chip" text-anchor="middle">domain lists</text>
+  <rect x="26" y="511.82" width="123.25" height="26" rx="13" class="opt"/>
+  <text x="87.625" y="529.32" class="t-chip" text-anchor="middle">DNS through EXIT</text>
+  <rect x="155.25" y="511.82" width="139.125" height="26" rx="13" class="opt"/>
+  <text x="224.812" y="529.32" class="t-chip" text-anchor="middle">packet-size masking</text>
+  <rect x="26" y="543.82" width="174" height="26" rx="13" class="core-chip"/>
+  <text x="113" y="561.32" class="t-chip" text-anchor="middle">first packet as a DNS reply</text>
+  <rect x="385" y="449.82" width="361" height="132" rx="10" class="zone"/>
+  <text x="397" y="468.82" class="t-zone">MANAGEMENT AND OPERATIONS</text>
+  <rect x="397" y="479.82" width="154.625" height="26" rx="13" class="core-chip"/>
+  <text x="474.312" y="497.32" class="t-chip" text-anchor="middle">menu and cascade map</text>
+  <rect x="557.625" y="479.82" width="133.125" height="26" rx="13" class="core-chip"/>
+  <text x="624.188" y="497.32" class="t-chip" text-anchor="middle">revision and journal</text>
+  <rect x="397" y="511.82" width="87.25" height="26" rx="13" class="core-chip"/>
+  <text x="440.625" y="529.32" class="t-chip" text-anchor="middle">self-healing</text>
+  <rect x="490.25" y="511.82" width="127.625" height="26" rx="13" class="core-chip"/>
+  <text x="554.062" y="529.32" class="t-chip" text-anchor="middle">scheduled updates</text>
+  <rect x="397" y="543.82" width="119.875" height="26" rx="13" class="opt"/>
+  <text x="456.938" y="561.32" class="t-chip" text-anchor="middle">Telegram notices</text>
+  <rect x="20" y="594.82" width="22" height="13" rx="3" class="core-chip"/>
+  <text x="50" y="605.82" class="t-det">there right after installation</text>
+  <rect x="225.25" y="594.82" width="22" height="13" rx="3" class="opt"/>
+  <text x="255.25" y="605.82" class="t-det">optional, can be added later</text>
 </svg>

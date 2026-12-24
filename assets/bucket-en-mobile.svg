@@ -1,0 +1,192 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="390" height="980" viewBox="0 0 390 980" role="img" aria-labelledby="title desc">
+  <title id="title">Emergency channel through an S3 bucket</title>
+  <desc id="desc">Ordinary VLESS entry: a phone with the -MAIN or -AUTO profile opens a connection to the cloud CDN or straight to FRONT, where Nginx and Xray accept connections on TCP 443. Emergency channel: a phone with the -BUCKET profile and a separate Xray service on FRONT, kalimera-bucket.service, talk to the S3 bucket only. Both sides write objects to it and read them; the service opens no port and polls the bucket itself. There is no direct connection between the phone and FRONT. From FRONT traffic goes to ENTRY and on as usual. The bucket access key is stored in the Vault on ENTRY, in the service configuration on FRONT and in the -BUCKET profile of every device. The storage sees only encrypted objects. Until the channel is switched on, the service is stopped and FRONT does not touch the storage; in “knock” mode it reads the folder list once a minute.</desc>
+  <style>
+    text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans", Helvetica, Arial, sans-serif; }
+    .l { fill: none; stroke-linecap: round; stroke-linejoin: round; }
+    .bg { fill:#ffffff; stroke:#d0d7de; }
+    .zone { fill:#f6f8fa; stroke:#d8dee4; }
+    .node { fill:#ffffff; stroke:#afb8c1; stroke-width:1.5; }
+    .core { fill:#ddf4ff; stroke:#0969da; stroke-width:2; }
+    .exit { fill:#dafbe1; stroke:#1a7f37; stroke-width:2; }
+    .cold { fill:#ffffff; stroke:#1a7f37; stroke-width:2; stroke-dasharray:7 5; }
+    .res { fill:#fff8c5; stroke:#9a6700; stroke-width:1.5; }
+    .opt { fill:#fbefff; stroke:#8250df; stroke-width:1.5; stroke-dasharray:5 4; }
+    .ctl { fill:#fff1e5; stroke:#bc4c00; stroke-width:1.5; }
+    .bad { fill:#ffebe9; stroke:#cf222e; stroke-width:1.5; }
+    .head { fill:#eaeef2; stroke:#d0d7de; }
+    .t-title { fill:#1f2328; font-size:19px; font-weight:600; }
+    .t-sub { fill:#59636e; font-size:13.5px; }
+    .t-zone { fill:#59636e; font-size:11.5px; font-weight:600; letter-spacing:1px; }
+    .t-name { fill:#1f2328; font-size:15px; font-weight:600; }
+    .t-det { fill:#59636e; font-size:12.5px; }
+    .t-txt { fill:#1f2328; font-size:12.5px; }
+    .t-lab { fill:#59636e; font-size:12px; font-weight:600; }
+    .t-cmd { fill:#1f2328; font-size:12.5px; font-weight:600; font-family:ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    .t-num { fill:#ffffff; font-size:11.5px; font-weight:700; }
+    .num { fill:#59636e; }
+    .t-main { fill:#0969da; font-size:12px; font-weight:600; }
+    .t-tun { fill:#1a7f37; font-size:12px; font-weight:600; }
+    .t-res { fill:#9a6700; font-size:12px; font-weight:600; }
+    .t-opt { fill:#8250df; font-size:12px; font-weight:600; }
+    .t-ctl { fill:#bc4c00; font-size:12px; font-weight:600; }
+    .t-bad { fill:#cf222e; font-size:12px; font-weight:600; }
+    .l-main { stroke:#0969da; }
+    .l-tun { stroke:#1a7f37; }
+    .l-cold { stroke:#1a7f37; stroke-dasharray:7 5; }
+    .l-res { stroke:#9a6700; stroke-dasharray:2 6; }
+    .l-opt { stroke:#8250df; stroke-dasharray:5 5; }
+    .l-ctl { stroke:#bc4c00; }
+    .l-ctld { stroke:#bc4c00; stroke-dasharray:4 4; }
+    .l-plain { stroke:#59636e; }
+    .l-bad { stroke:#cf222e; stroke-dasharray:6 5; }
+    .l-idle { stroke:#afb8c1; stroke-dasharray:3 6; }
+    .h-main { fill:#0969da; }
+    .h-tun { fill:#1a7f37; }
+    .h-cold { fill:#1a7f37; }
+    .h-res { fill:#9a6700; }
+    .h-opt { fill:#8250df; }
+    .h-ctl { fill:#bc4c00; }
+    .h-ctld { fill:#bc4c00; }
+    .h-plain { fill:#59636e; }
+    .b-run { fill:#1a7f37; }
+    .b-open { fill:#dafbe1; stroke:#1a7f37; stroke-width:1.5; }
+    .b-slow { fill:#fff8c5; stroke:#9a6700; stroke-width:1.5; }
+    .core-chip { fill:#ddf4ff; stroke:#0969da; stroke-width:1.5; }
+    .t-on { fill:#ffffff; font-size:12px; font-weight:600; }
+    .halo { paint-order:stroke; stroke:#f6f8fa; stroke-width:4px; }
+    .t-chip { fill:#1f2328; font-size:12.5px; }
+    .t-lane { fill:#1f2328; font-size:13px; font-weight:600; }
+    .b-bad { fill:#ffebe9; stroke:#cf222e; stroke-width:1.5; stroke-dasharray:6 5; }
+    .dot-ctl { fill:#bc4c00; stroke:#ffffff; stroke-width:1.5; }
+    .tick { stroke:#afb8c1; stroke-width:1; stroke-dasharray:2 4; }
+    @media (prefers-color-scheme: dark) {
+      .bg { fill:#0d1117; stroke:#30363d; }
+      .zone { fill:#151b23; stroke:#30363d; }
+      .node { fill:#161b22; stroke:#3d444d; }
+      .core { fill:#121d2f; stroke:#4493f8; }
+      .exit { fill:#12261e; stroke:#3fb950; }
+      .cold { fill:#0d1117; stroke:#3fb950; }
+      .res { fill:#272115; stroke:#d29922; }
+      .opt { fill:#1f1630; stroke:#a371f7; }
+      .ctl { fill:#2a1a0c; stroke:#f0883e; }
+      .bad { fill:#2c1416; stroke:#f85149; }
+      .head { fill:#1c2128; stroke:#30363d; }
+      .t-title { fill:#f0f6fc; }
+      .t-sub { fill:#9198a1; }
+      .t-zone { fill:#9198a1; }
+      .t-name { fill:#f0f6fc; }
+      .t-det { fill:#9198a1; }
+      .t-txt { fill:#e6edf3; }
+      .t-lab { fill:#9198a1; }
+      .t-cmd { fill:#f0f6fc; }
+      .t-num { fill:#0d1117; }
+      .num { fill:#9198a1; }
+      .t-main { fill:#4493f8; }
+      .t-tun { fill:#3fb950; }
+      .t-res { fill:#d29922; }
+      .t-opt { fill:#a371f7; }
+      .t-ctl { fill:#f0883e; }
+      .t-bad { fill:#f85149; }
+      .l-main { stroke:#4493f8; }
+      .l-tun { stroke:#3fb950; }
+      .l-cold { stroke:#3fb950; }
+      .l-res { stroke:#d29922; }
+      .l-opt { stroke:#a371f7; }
+      .l-ctl { stroke:#f0883e; }
+      .l-ctld { stroke:#f0883e; }
+      .l-plain { stroke:#9198a1; }
+      .l-bad { stroke:#f85149; }
+      .l-idle { stroke:#484f58; }
+      .h-main { fill:#4493f8; }
+      .h-tun { fill:#3fb950; }
+      .h-cold { fill:#3fb950; }
+      .h-res { fill:#d29922; }
+      .h-opt { fill:#a371f7; }
+      .h-ctl { fill:#f0883e; }
+      .h-ctld { fill:#f0883e; }
+      .h-plain { fill:#9198a1; }
+      .b-run { fill:#3fb950; }
+      .b-open { fill:#12261e; stroke:#3fb950; }
+      .b-slow { fill:#272115; stroke:#d29922; }
+      .core-chip { fill:#121d2f; stroke:#4493f8; }
+      .t-on { fill:#0d1117; }
+      .halo { stroke:#151b23; }
+      .t-chip { fill:#e6edf3; }
+      .t-lane { fill:#f0f6fc; }
+      .b-bad { fill:#2c1416; stroke:#f85149; }
+      .dot-ctl { fill:#f0883e; stroke:#0d1117; }
+      .tick { stroke:#484f58; }
+    }
+  </style>
+  <defs><marker id="a-main" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="h-main"/></marker><marker id="a-tun" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="h-tun"/></marker><marker id="a-cold" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="h-cold"/></marker><marker id="a-res" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="h-res"/></marker><marker id="a-opt" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="h-opt"/></marker><marker id="a-ctl" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="h-ctl"/></marker><marker id="a-ctld" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="h-ctld"/></marker><marker id="a-plain" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="h-plain"/></marker></defs>
+  <rect x="0.5" y="0.5" width="389" height="979" rx="10" class="bg"/>
+  <text x="16" y="28" class="t-title">Emergency channel through an S3</text>
+  <text x="16" y="53.08" class="t-title">bucket</text>
+  <text x="16" y="74.16" class="t-sub">The phone and FRONT never connect to each other: both</text>
+  <text x="16" y="91.98" class="t-sub">talk to the storage only.</text>
+  <rect x="10" y="111.8" width="370" height="139" rx="10" class="zone"/>
+  <text x="22" y="130.8" class="t-zone">ORDINARY VLESS ENTRY</text>
+  <rect x="20" y="139.8" width="102" height="101" rx="8" class="node"/>
+  <text x="71" y="178.8" class="t-name" text-anchor="middle">Phone</text>
+  <text x="71" y="196.3" class="t-det" text-anchor="middle">profiles</text>
+  <text x="71" y="212.8" class="t-det" text-anchor="middle">-MAIN, -AUTO</text>
+  <rect x="144" y="139.8" width="102" height="101" rx="8" class="opt"/>
+  <text x="195" y="187.05" class="t-name" text-anchor="middle">Cloud CDN</text>
+  <text x="195" y="204.55" class="t-det" text-anchor="middle">or directly</text>
+  <rect x="268" y="139.8" width="102" height="101" rx="8" class="res"/>
+  <text x="319" y="162.3" class="t-name" text-anchor="middle">FRONT</text>
+  <text x="319" y="179.8" class="t-det" text-anchor="middle">Nginx and Xray</text>
+  <text x="319" y="196.3" class="t-det" text-anchor="middle">accept</text>
+  <text x="319" y="212.8" class="t-det" text-anchor="middle">connections:</text>
+  <text x="319" y="229.3" class="t-det" text-anchor="middle">TCP 443</text>
+  <path d="M122,190.3 L144,190.3" class="l l-res" stroke-width="2.2" marker-end="url(#a-res)"/>
+  <path d="M246,190.3 L268,190.3" class="l l-res" stroke-width="2.2" marker-end="url(#a-res)"/>
+  <rect x="10" y="260.8" width="370" height="346.5" rx="10" class="zone"/>
+  <text x="22" y="279.8" class="t-zone">EMERGENCY CHANNEL THROUGH THE BUCKET</text>
+  <rect x="20" y="288.8" width="350" height="51.5" rx="8" class="node"/>
+  <text x="195" y="311.3" class="t-name" text-anchor="middle">Phone</text>
+  <text x="195" y="328.8" class="t-det" text-anchor="middle">profile -BUCKET: Xray, XDRIVE transport</text>
+  <rect x="120" y="370.3" width="250" height="51.5" rx="8" class="opt"/>
+  <text x="245" y="392.8" class="t-name" text-anchor="middle">S3 bucket</text>
+  <text x="245" y="410.3" class="t-det" text-anchor="middle">both write and read objects</text>
+  <rect x="20" y="451.8" width="350" height="68" rx="8" class="res"/>
+  <text x="195" y="474.3" class="t-name" text-anchor="middle">FRONT</text>
+  <text x="195" y="491.8" class="t-det" text-anchor="middle">kalimera-bucket.service: a separate Xray, opens no port,</text>
+  <text x="195" y="508.3" class="t-det" text-anchor="middle">polls the bucket itself</text>
+  <rect x="20" y="545.8" width="350" height="51.5" rx="8" class="core"/>
+  <text x="195" y="568.3" class="t-name" text-anchor="middle">ENTRY</text>
+  <text x="195" y="585.8" class="t-det" text-anchor="middle">then as usual: EXIT and the internet</text>
+  <path d="M245,340.3 L245,370.3" class="l l-res" stroke-width="2.2" marker-end="url(#a-res)"/>
+  <path d="M245,451.8 L245,421.8" class="l l-res" stroke-width="2.2" marker-end="url(#a-res)"/>
+  <path d="M195,519.8 L195,545.8" class="l l-res" stroke-width="2.2" marker-end="url(#a-res)"/>
+  <path d="M70,340.3 L70,376.05" class="l l-bad" stroke-width="2.2"/>
+  <path d="M70,416.05 L70,451.8" class="l l-bad" stroke-width="2.2"/>
+  <text x="70" y="392.05" class="t-bad" text-anchor="middle">no direct</text>
+  <text x="70" y="407.05" class="t-bad" text-anchor="middle">connection</text>
+  <circle cx="370" cy="288.8" r="5" class="dot-ctl"/>
+  <circle cx="370" cy="451.8" r="5" class="dot-ctl"/>
+  <circle cx="370" cy="545.8" r="5" class="dot-ctl"/>
+  <path d="M16,627.3 L38,627.3" class="l l-res" stroke-width="2.2"/>
+  <text x="46" y="631.3" class="t-det">arrow: who opens the connection</text>
+  <path d="M250.375,627.3 L272.375,627.3" class="l l-bad" stroke-width="2.2"/>
+  <text x="280.375" y="631.3" class="t-det">no connection</text>
+  <circle cx="27" cy="647.3" r="5" class="dot-ctl"/>
+  <text x="46" y="651.3" class="t-det">the bucket access key is stored here</text>
+  <rect x="10" y="667.3" width="370" height="87.5" rx="8" class="node"/>
+  <text x="22" y="691.3" class="t-name">Access key</text>
+  <text x="22" y="709.3" class="t-det">One key with rights to this bucket only: in the Vault on</text>
+  <text x="22" y="725.8" class="t-det">ENTRY, in the service configuration on FRONT and in the</text>
+  <text x="22" y="742.3" class="t-det">-BUCKET profile of every device.</text>
+  <rect x="10" y="764.8" width="370" height="87.5" rx="8" class="node"/>
+  <text x="22" y="788.8" class="t-name">What the storage sees</text>
+  <text x="22" y="806.8" class="t-det">Only encrypted objects: the channel requires VLESS</text>
+  <text x="22" y="823.3" class="t-det">Encryption. On the network the phone talks to the storage</text>
+  <text x="22" y="839.8" class="t-det">only.</text>
+  <rect x="10" y="862.3" width="370" height="104" rx="8" class="node"/>
+  <text x="22" y="886.3" class="t-name">Cold reserve</text>
+  <text x="22" y="904.3" class="t-det">Until the channel is switched on, the service is stopped and</text>
+  <text x="22" y="920.8" class="t-det">FRONT sends no request to the storage (in “knock” mode,</text>
+  <text x="22" y="937.3" class="t-det">one list request a minute). The channel is not part of the</text>
+  <text x="22" y="953.8" class="t-det">-AUTO profile.</text>
+</svg>

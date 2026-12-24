@@ -1,0 +1,101 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="641" viewBox="0 0 760 641" role="img" aria-labelledby="title">
+  <title id="title">Экран хода deploy: шаги, текущая задача, счёт по серверам, изменения, шкала и путь журнала</title>
+  <style>text { font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", "DejaVu Sans Mono", monospace; font-size: 12.13px; fill: #e6edf3; white-space: pre; } .bar { font-size: 12px; fill: #8b949e; }</style>
+  <rect x="0.5" y="0.5" width="759" height="640" rx="10" fill="#0d1117" stroke="#30363d"/>
+  <path d="M0.5,30 L759.5,30" stroke="#30363d" fill="none"/>
+  <path d="M10.5,0.5 H749.5 A10,10 0 0 1 759.5,10.5 V30 H0.5 V10.5 A10,10 0 0 1 10.5,0.5 z" fill="#161b22"/>
+  <circle cx="22" cy="15.0" r="4.5" fill="#484f58"/><circle cx="38" cy="15.0" r="4.5" fill="#484f58"/><circle cx="54" cy="15.0" r="4.5" fill="#484f58"/>
+  <text x="380.0" y="19.0" text-anchor="middle" class="bar">kalimera-deploy --resume</text>
+  <text x="16.00" y="56.40" fill="#bc8cff" font-weight="700" textLength="72.80" lengthAdjust="spacingAndGlyphs">KalimeraWG</text>
+  <text x="96.08" y="56.40" fill="#8b949e" textLength="14.56" lengthAdjust="spacingAndGlyphs">· </text>
+  <text x="110.64" y="56.40" fill="#f0f6fc" font-weight="700" textLength="43.68" lengthAdjust="spacingAndGlyphs">deploy</text>
+  <text x="663.92" y="56.40" fill="#8b949e" textLength="72.80" lengthAdjust="spacingAndGlyphs">шаг 1 из 4</text>
+  <path d="M16.00,69.83 L736.72,69.83" stroke="#8b949e" stroke-width="2" fill="none"/>
+  <path d="M31.29,82.75 L37.48,87.05 L31.29,91.35 z" fill="#39c5cf"/>
+  <text x="45.12" y="90.84" fill="#f0f6fc" font-weight="700">1</text>
+  <text x="66.96" y="90.84" fill="#f0f6fc" font-weight="700" textLength="131.04" lengthAdjust="spacingAndGlyphs">настройка серверов</text>
+  <text x="299.92" y="90.84" fill="#39c5cf" font-weight="700" textLength="36.40" lengthAdjust="spacingAndGlyphs">06:12</text>
+  <text x="30.56" y="108.06" fill="#8b949e" textLength="21.84" lengthAdjust="spacingAndGlyphs">· 2</text>
+  <text x="66.96" y="108.06" fill="#8b949e" textLength="116.48" lengthAdjust="spacingAndGlyphs">проверка каскада</text>
+  <text x="30.56" y="125.28" fill="#8b949e" textLength="21.84" lengthAdjust="spacingAndGlyphs">· 3</text>
+  <text x="66.96" y="125.28" fill="#8b949e" textLength="131.04" lengthAdjust="spacingAndGlyphs">запуск мониторинга</text>
+  <text x="30.56" y="142.50" fill="#8b949e" textLength="21.84" lengthAdjust="spacingAndGlyphs">· 4</text>
+  <text x="66.96" y="142.50" fill="#8b949e" textLength="116.48" lengthAdjust="spacingAndGlyphs">проверка каскада</text>
+  <rect x="16.00" y="166.61" width="3.64" height="13.09" fill="#bc8cff"/>
+  <text x="30.56" y="176.94" fill="#39c5cf" font-weight="700" textLength="43.68" lengthAdjust="spacingAndGlyphs">СЕЙЧАС</text>
+  <path d="M81.52,173.15 L736.72,173.15" stroke="#8b949e" stroke-width="1" fill="none"/>
+  <text x="30.56" y="194.16" fill="#8b949e" textLength="43.68" lengthAdjust="spacingAndGlyphs">Раздел</text>
+  <text x="103.36" y="194.16" textLength="160.16" lengthAdjust="spacingAndGlyphs">Настройка EXIT сервера</text>
+  <text x="30.56" y="211.38" fill="#8b949e" textLength="43.68" lengthAdjust="spacingAndGlyphs">Задача</text>
+  <text x="103.36" y="211.38" textLength="269.36" lengthAdjust="spacingAndGlyphs">exit · Проверка: EXIT сервер - этап 3</text>
+  <rect x="16.00" y="235.49" width="3.64" height="13.09" fill="#bc8cff"/>
+  <text x="30.56" y="245.82" fill="#39c5cf" font-weight="700" textLength="50.96" lengthAdjust="spacingAndGlyphs">СЕРВЕРЫ</text>
+  <path d="M88.80,242.03 L736.72,242.03" stroke="#8b949e" stroke-width="1" fill="none"/>
+  <text x="30.56" y="263.04" fill="#8b949e" textLength="43.68" lengthAdjust="spacingAndGlyphs">Сервер</text>
+  <text x="190.72" y="263.04" fill="#8b949e" textLength="43.68" lengthAdjust="spacingAndGlyphs">Готово</text>
+  <text x="248.96" y="263.04" fill="#8b949e" textLength="58.24" lengthAdjust="spacingAndGlyphs">Изменено</text>
+  <text x="321.76" y="263.04" fill="#8b949e" textLength="65.52" lengthAdjust="spacingAndGlyphs">Пропущено</text>
+  <text x="401.84" y="263.04" fill="#8b949e" textLength="43.68" lengthAdjust="spacingAndGlyphs">Ошибки</text>
+  <text x="30.56" y="280.26" textLength="94.64" lengthAdjust="spacingAndGlyphs">entry-managed</text>
+  <text x="190.72" y="280.26" textLength="21.84" lengthAdjust="spacingAndGlyphs">699</text>
+  <text x="248.96" y="280.26" fill="#39c5cf">3</text>
+  <text x="321.76" y="280.26" fill="#8b949e" textLength="21.84" lengthAdjust="spacingAndGlyphs">223</text>
+  <text x="401.84" y="280.26" fill="#8b949e">0</text>
+  <text x="30.56" y="297.48" textLength="87.36" lengthAdjust="spacingAndGlyphs">exit-managed</text>
+  <text x="190.72" y="297.48" textLength="21.84" lengthAdjust="spacingAndGlyphs">266</text>
+  <text x="248.96" y="297.48" fill="#39c5cf">1</text>
+  <text x="321.76" y="297.48" fill="#8b949e" textLength="14.56" lengthAdjust="spacingAndGlyphs">75</text>
+  <text x="401.84" y="297.48" fill="#8b949e">0</text>
+  <text x="30.56" y="314.70" textLength="145.60" lengthAdjust="spacingAndGlyphs">exit-standby-managed</text>
+  <text x="190.72" y="314.70" textLength="21.84" lengthAdjust="spacingAndGlyphs">266</text>
+  <text x="248.96" y="314.70" fill="#39c5cf">1</text>
+  <text x="321.76" y="314.70" fill="#8b949e" textLength="14.56" lengthAdjust="spacingAndGlyphs">75</text>
+  <text x="401.84" y="314.70" fill="#8b949e">0</text>
+  <text x="30.56" y="331.92" textLength="131.04" lengthAdjust="spacingAndGlyphs">exit-third-managed</text>
+  <text x="190.72" y="331.92" textLength="21.84" lengthAdjust="spacingAndGlyphs">266</text>
+  <text x="248.96" y="331.92" fill="#39c5cf">1</text>
+  <text x="321.76" y="331.92" fill="#8b949e" textLength="14.56" lengthAdjust="spacingAndGlyphs">75</text>
+  <text x="401.84" y="331.92" fill="#8b949e">0</text>
+  <text x="30.56" y="349.14" textLength="94.64" lengthAdjust="spacingAndGlyphs">front-managed</text>
+  <text x="190.72" y="349.14" textLength="14.56" lengthAdjust="spacingAndGlyphs">11</text>
+  <text x="248.96" y="349.14" fill="#8b949e">0</text>
+  <text x="321.76" y="349.14" fill="#8b949e" textLength="14.56" lengthAdjust="spacingAndGlyphs">28</text>
+  <text x="401.84" y="349.14" fill="#8b949e">0</text>
+  <rect x="16.00" y="373.25" width="3.64" height="13.09" fill="#bc8cff"/>
+  <text x="30.56" y="383.58" fill="#39c5cf" font-weight="700" textLength="131.04" lengthAdjust="spacingAndGlyphs">ИЗМЕНЕНИЯ И ОШИБКИ</text>
+  <path d="M168.88,379.79 L736.72,379.79" stroke="#8b949e" stroke-width="1" fill="none"/>
+  <text x="30.56" y="400.80" fill="#8b949e" textLength="58.24" lengthAdjust="spacingAndGlyphs">11:52:59</text>
+  <text x="103.36" y="400.80" textLength="94.64" lengthAdjust="spacingAndGlyphs">entry-managed</text>
+  <text x="263.52" y="400.80" fill="#39c5cf" textLength="58.24" lengthAdjust="spacingAndGlyphs">изменено</text>
+  <text x="336.32" y="400.80" textLength="378.56" lengthAdjust="spacingAndGlyphs">terminal : Установка проверяемой сводки конфигурации</text>
+  <text x="336.32" y="418.02" textLength="72.80" lengthAdjust="spacingAndGlyphs">KalimeraWG</text>
+  <text x="30.56" y="435.24" fill="#8b949e" textLength="58.24" lengthAdjust="spacingAndGlyphs">11:55:38</text>
+  <text x="103.36" y="435.24" textLength="94.64" lengthAdjust="spacingAndGlyphs">entry-managed</text>
+  <text x="263.52" y="435.24" fill="#39c5cf" textLength="58.24" lengthAdjust="spacingAndGlyphs">изменено</text>
+  <text x="336.32" y="435.24" textLength="378.56" lengthAdjust="spacingAndGlyphs">entry_exit_path : Настройки переключателя путей EXIT</text>
+  <text x="30.56" y="452.46" fill="#8b949e" textLength="58.24" lengthAdjust="spacingAndGlyphs">11:56:39</text>
+  <text x="103.36" y="452.46" textLength="94.64" lengthAdjust="spacingAndGlyphs">entry-managed</text>
+  <text x="263.52" y="452.46" fill="#39c5cf" textLength="58.24" lengthAdjust="spacingAndGlyphs">изменено</text>
+  <text x="336.32" y="452.46" textLength="327.60" lengthAdjust="spacingAndGlyphs">settings : Настройки сервера: запись значений</text>
+  <text x="336.32" y="469.68" textLength="87.36" lengthAdjust="spacingAndGlyphs">конфигурации</text>
+  <text x="30.56" y="486.90" fill="#8b949e" textLength="58.24" lengthAdjust="spacingAndGlyphs">11:56:55</text>
+  <text x="103.36" y="486.90" textLength="87.36" lengthAdjust="spacingAndGlyphs">exit-managed</text>
+  <text x="263.52" y="486.90" fill="#39c5cf" textLength="58.24" lengthAdjust="spacingAndGlyphs">изменено</text>
+  <text x="336.32" y="486.90" textLength="378.56" lengthAdjust="spacingAndGlyphs">terminal : Установка проверяемой сводки конфигурации</text>
+  <text x="336.32" y="504.12" textLength="72.80" lengthAdjust="spacingAndGlyphs">KalimeraWG</text>
+  <text x="30.56" y="521.34" fill="#8b949e" textLength="58.24" lengthAdjust="spacingAndGlyphs">11:56:55</text>
+  <text x="103.36" y="521.34" textLength="145.60" lengthAdjust="spacingAndGlyphs">exit-standby-managed</text>
+  <text x="263.52" y="521.34" fill="#39c5cf" textLength="58.24" lengthAdjust="spacingAndGlyphs">изменено</text>
+  <text x="336.32" y="521.34" textLength="378.56" lengthAdjust="spacingAndGlyphs">terminal : Установка проверяемой сводки конфигурации</text>
+  <text x="336.32" y="538.56" textLength="72.80" lengthAdjust="spacingAndGlyphs">KalimeraWG</text>
+  <text x="30.56" y="555.78" fill="#8b949e" textLength="58.24" lengthAdjust="spacingAndGlyphs">11:56:55</text>
+  <text x="103.36" y="555.78" textLength="131.04" lengthAdjust="spacingAndGlyphs">exit-third-managed</text>
+  <text x="263.52" y="555.78" fill="#39c5cf" textLength="58.24" lengthAdjust="spacingAndGlyphs">изменено</text>
+  <text x="336.32" y="555.78" textLength="378.56" lengthAdjust="spacingAndGlyphs">terminal : Установка проверяемой сводки конфигурации</text>
+  <text x="336.32" y="573.00" textLength="72.80" lengthAdjust="spacingAndGlyphs">KalimeraWG</text>
+  <text x="37.84" y="607.44" fill="#f0f6fc" font-weight="700" textLength="21.84" lengthAdjust="spacingAndGlyphs">53%</text>
+  <rect x="66.96" y="597.11" width="152.88" height="13.09" fill="#bc8cff"/>
+  <rect x="219.84" y="597.11" width="138.32" height="13.09" fill="#8b949e" fill-opacity="0.3"/>
+  <text x="372.72" y="607.44" textLength="254.80" lengthAdjust="spacingAndGlyphs">прошло 06:12 · осталось около 5 мин</text>
+  <text x="30.56" y="624.66" fill="#8b949e" textLength="487.76" lengthAdjust="spacingAndGlyphs">Полный журнал: /run/kalimera-deploy/deploy-20270112-115218-7c1e.log</text>
+</svg>

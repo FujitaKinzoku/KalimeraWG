@@ -1,0 +1,244 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="390" height="1431" viewBox="0 0 390 1431" role="img" aria-labelledby="title desc">
+  <title id="title">Пути входа устройства</title>
+  <desc id="desc">В приложении выбирают: AmneziaWG - напрямую на ENTRY по UDP, обычная работа; профиль -MAIN устройства в режиме direct или FRONT без CDN - по TLS на FRONT, когда AmneziaWG заблокирован. Профиль -AUTO переключает сам, по порядку: первый путь - через облачный CDN на FRONT, вручную это профиль -MAIN устройства в режиме cdn; второй - через запасной CDN на тот же FRONT, профиль -SPARE; третий - резервный каскад со своими FRONT и ENTRY, профиль -RESERVE. Аварийный канал выбирают только вручную: профиль -BUCKET - через бакет S3, к которому обращаются и устройство, и FRONT; профиль -RESERVE-BUCKET - через бакет резервного каскада. -AUTO проверяет пути каждые 10 секунд, исключает путь после двух неудачных проверок из трёх и сам возвращается на прежний, когда тот снова отвечает.</desc>
+  <style>
+    text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans", Helvetica, Arial, sans-serif; }
+    .l { fill: none; stroke-linecap: round; stroke-linejoin: round; }
+    .bg { fill:#ffffff; stroke:#d0d7de; }
+    .zone { fill:#f6f8fa; stroke:#d8dee4; }
+    .node { fill:#ffffff; stroke:#afb8c1; stroke-width:1.5; }
+    .core { fill:#ddf4ff; stroke:#0969da; stroke-width:2; }
+    .exit { fill:#dafbe1; stroke:#1a7f37; stroke-width:2; }
+    .cold { fill:#ffffff; stroke:#1a7f37; stroke-width:2; stroke-dasharray:7 5; }
+    .res { fill:#fff8c5; stroke:#9a6700; stroke-width:1.5; }
+    .opt { fill:#fbefff; stroke:#8250df; stroke-width:1.5; stroke-dasharray:5 4; }
+    .ctl { fill:#fff1e5; stroke:#bc4c00; stroke-width:1.5; }
+    .bad { fill:#ffebe9; stroke:#cf222e; stroke-width:1.5; }
+    .head { fill:#eaeef2; stroke:#d0d7de; }
+    .t-title { fill:#1f2328; font-size:19px; font-weight:600; }
+    .t-sub { fill:#59636e; font-size:13.5px; }
+    .t-zone { fill:#59636e; font-size:11.5px; font-weight:600; letter-spacing:1px; }
+    .t-name { fill:#1f2328; font-size:15px; font-weight:600; }
+    .t-det { fill:#59636e; font-size:12.5px; }
+    .t-txt { fill:#1f2328; font-size:12.5px; }
+    .t-lab { fill:#59636e; font-size:12px; font-weight:600; }
+    .t-cmd { fill:#1f2328; font-size:12.5px; font-weight:600; font-family:ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    .t-num { fill:#ffffff; font-size:11.5px; font-weight:700; }
+    .num { fill:#59636e; }
+    .t-main { fill:#0969da; font-size:12px; font-weight:600; }
+    .t-tun { fill:#1a7f37; font-size:12px; font-weight:600; }
+    .t-res { fill:#9a6700; font-size:12px; font-weight:600; }
+    .t-opt { fill:#8250df; font-size:12px; font-weight:600; }
+    .t-ctl { fill:#bc4c00; font-size:12px; font-weight:600; }
+    .t-bad { fill:#cf222e; font-size:12px; font-weight:600; }
+    .l-main { stroke:#0969da; }
+    .l-tun { stroke:#1a7f37; }
+    .l-cold { stroke:#1a7f37; stroke-dasharray:7 5; }
+    .l-res { stroke:#9a6700; stroke-dasharray:2 6; }
+    .l-opt { stroke:#8250df; stroke-dasharray:5 5; }
+    .l-ctl { stroke:#bc4c00; }
+    .l-ctld { stroke:#bc4c00; stroke-dasharray:4 4; }
+    .l-plain { stroke:#59636e; }
+    .l-bad { stroke:#cf222e; stroke-dasharray:6 5; }
+    .l-idle { stroke:#afb8c1; stroke-dasharray:3 6; }
+    .h-main { fill:#0969da; }
+    .h-tun { fill:#1a7f37; }
+    .h-cold { fill:#1a7f37; }
+    .h-res { fill:#9a6700; }
+    .h-opt { fill:#8250df; }
+    .h-ctl { fill:#bc4c00; }
+    .h-ctld { fill:#bc4c00; }
+    .h-plain { fill:#59636e; }
+    .b-run { fill:#1a7f37; }
+    .b-open { fill:#dafbe1; stroke:#1a7f37; stroke-width:1.5; }
+    .b-slow { fill:#fff8c5; stroke:#9a6700; stroke-width:1.5; }
+    .core-chip { fill:#ddf4ff; stroke:#0969da; stroke-width:1.5; }
+    .t-on { fill:#ffffff; font-size:12px; font-weight:600; }
+    .halo { paint-order:stroke; stroke:#f6f8fa; stroke-width:4px; }
+    .t-chip { fill:#1f2328; font-size:12.5px; }
+    .t-lane { fill:#1f2328; font-size:13px; font-weight:600; }
+    .b-bad { fill:#ffebe9; stroke:#cf222e; stroke-width:1.5; stroke-dasharray:6 5; }
+    .dot-ctl { fill:#bc4c00; stroke:#ffffff; stroke-width:1.5; }
+    .tick { stroke:#afb8c1; stroke-width:1; stroke-dasharray:2 4; }
+    @media (prefers-color-scheme: dark) {
+      .bg { fill:#0d1117; stroke:#30363d; }
+      .zone { fill:#151b23; stroke:#30363d; }
+      .node { fill:#161b22; stroke:#3d444d; }
+      .core { fill:#121d2f; stroke:#4493f8; }
+      .exit { fill:#12261e; stroke:#3fb950; }
+      .cold { fill:#0d1117; stroke:#3fb950; }
+      .res { fill:#272115; stroke:#d29922; }
+      .opt { fill:#1f1630; stroke:#a371f7; }
+      .ctl { fill:#2a1a0c; stroke:#f0883e; }
+      .bad { fill:#2c1416; stroke:#f85149; }
+      .head { fill:#1c2128; stroke:#30363d; }
+      .t-title { fill:#f0f6fc; }
+      .t-sub { fill:#9198a1; }
+      .t-zone { fill:#9198a1; }
+      .t-name { fill:#f0f6fc; }
+      .t-det { fill:#9198a1; }
+      .t-txt { fill:#e6edf3; }
+      .t-lab { fill:#9198a1; }
+      .t-cmd { fill:#f0f6fc; }
+      .t-num { fill:#0d1117; }
+      .num { fill:#9198a1; }
+      .t-main { fill:#4493f8; }
+      .t-tun { fill:#3fb950; }
+      .t-res { fill:#d29922; }
+      .t-opt { fill:#a371f7; }
+      .t-ctl { fill:#f0883e; }
+      .t-bad { fill:#f85149; }
+      .l-main { stroke:#4493f8; }
+      .l-tun { stroke:#3fb950; }
+      .l-cold { stroke:#3fb950; }
+      .l-res { stroke:#d29922; }
+      .l-opt { stroke:#a371f7; }
+      .l-ctl { stroke:#f0883e; }
+      .l-ctld { stroke:#f0883e; }
+      .l-plain { stroke:#9198a1; }
+      .l-bad { stroke:#f85149; }
+      .l-idle { stroke:#484f58; }
+      .h-main { fill:#4493f8; }
+      .h-tun { fill:#3fb950; }
+      .h-cold { fill:#3fb950; }
+      .h-res { fill:#d29922; }
+      .h-opt { fill:#a371f7; }
+      .h-ctl { fill:#f0883e; }
+      .h-ctld { fill:#f0883e; }
+      .h-plain { fill:#9198a1; }
+      .b-run { fill:#3fb950; }
+      .b-open { fill:#12261e; stroke:#3fb950; }
+      .b-slow { fill:#272115; stroke:#d29922; }
+      .core-chip { fill:#121d2f; stroke:#4493f8; }
+      .t-on { fill:#0d1117; }
+      .halo { stroke:#151b23; }
+      .t-chip { fill:#e6edf3; }
+      .t-lane { fill:#f0f6fc; }
+      .b-bad { fill:#2c1416; stroke:#f85149; }
+      .dot-ctl { fill:#f0883e; stroke:#0d1117; }
+      .tick { stroke:#484f58; }
+    }
+  </style>
+  <defs><marker id="a-main" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="h-main"/></marker><marker id="a-tun" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="h-tun"/></marker><marker id="a-cold" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="h-cold"/></marker><marker id="a-res" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="h-res"/></marker><marker id="a-opt" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="h-opt"/></marker><marker id="a-ctl" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="h-ctl"/></marker><marker id="a-ctld" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="h-ctld"/></marker><marker id="a-plain" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="h-plain"/></marker></defs>
+  <rect x="0.5" y="0.5" width="389" height="1430" rx="10" class="bg"/>
+  <text x="16" y="28" class="t-title">Пути входа устройства</text>
+  <text x="16" y="49.08" class="t-sub">Что выбирают в приложении, что -AUTO переключает</text>
+  <text x="16" y="66.9" class="t-sub">сам и что остаётся на случай аварии.</text>
+  <rect x="10" y="86.72" width="370" height="250.5" rx="10" class="zone"/>
+  <text x="22" y="105.72" class="t-zone">ВЫБИРАЮТ В ПРИЛОЖЕНИИ</text>
+  <rect x="20" y="116.72" width="88.625" height="28" rx="6" class="head"/>
+  <text x="64.3125" y="135.22" class="t-cmd" text-anchor="middle">AmneziaWG</text>
+  <path d="M32,144.72 L32,168.72 L56,168.72" class="l l-main" stroke-width="2.2" marker-end="url(#a-main)"/>
+  <rect x="56" y="154.72" width="64" height="28" rx="14" class="core-chip"/>
+  <text x="88" y="173.22" class="t-chip" text-anchor="middle">ENTRY</text>
+  <text x="130" y="172.72" class="t-main">UDP</text>
+  <text x="20" y="201.72" class="t-det">Обычная работа: напрямую на ENTRY.</text>
+  <path d="M20,213.72 L370,213.72" class="tick" fill="none"/>
+  <rect x="20" y="220.72" width="58.125" height="28" rx="6" class="head"/>
+  <text x="49.0625" y="239.22" class="t-cmd" text-anchor="middle">-MAIN</text>
+  <path d="M32,248.72 L32,272.72 L56,272.72" class="l l-res" stroke-width="2.2" marker-end="url(#a-res)"/>
+  <rect x="56" y="258.72" width="64" height="28" rx="14" class="res"/>
+  <text x="88" y="277.22" class="t-chip" text-anchor="middle">FRONT</text>
+  <path d="M120,272.72 L142,272.72" class="l l-res" stroke-width="2.2" marker-end="url(#a-res)"/>
+  <rect x="142" y="258.72" width="64" height="28" rx="14" class="core-chip"/>
+  <text x="174" y="277.22" class="t-chip" text-anchor="middle">ENTRY</text>
+  <text x="216" y="276.72" class="t-res">TLS</text>
+  <text x="20" y="305.72" class="t-det">AmneziaWG заблокирован. Профиль устройства в</text>
+  <text x="20" y="322.22" class="t-det">режиме direct или FRONT без CDN.</text>
+  <rect x="10" y="347.22" width="370" height="387.5" rx="10" class="zone"/>
+  <text x="22" y="366.22" class="t-zone">-AUTO ПЕРЕКЛЮЧАЕТ САМ, ПО ПОРЯДКУ</text>
+  <rect x="20" y="377.22" width="58.125" height="28" rx="6" class="head"/>
+  <text x="49.0625" y="395.72" class="t-cmd" text-anchor="middle">-MAIN</text>
+  <circle cx="96.125" cy="391.22" r="9" class="num"/>
+  <text x="96.125" y="395.22" class="t-num" text-anchor="middle">1</text>
+  <path d="M32,405.22 L32,429.22 L56,429.22" class="l l-res" stroke-width="2.2" marker-end="url(#a-res)"/>
+  <rect x="56" y="415.22" width="112" height="28" rx="14" class="opt"/>
+  <text x="112" y="433.72" class="t-chip" text-anchor="middle">облачный CDN</text>
+  <path d="M168,429.22 L190,429.22" class="l l-res" stroke-width="2.2" marker-end="url(#a-res)"/>
+  <rect x="190" y="415.22" width="64" height="28" rx="14" class="res"/>
+  <text x="222" y="433.72" class="t-chip" text-anchor="middle">FRONT</text>
+  <path d="M254,429.22 L276,429.22" class="l l-res" stroke-width="2.2" marker-end="url(#a-res)"/>
+  <rect x="276" y="415.22" width="64" height="28" rx="14" class="core-chip"/>
+  <text x="308" y="433.72" class="t-chip" text-anchor="middle">ENTRY</text>
+  <text x="20" y="462.22" class="t-det">Основной путь: проходит и там, где открываются</text>
+  <text x="20" y="478.72" class="t-det">только разрешённые сайты.</text>
+  <path d="M20,490.72 L370,490.72" class="tick" fill="none"/>
+  <rect x="20" y="497.72" width="65.75" height="28" rx="6" class="head"/>
+  <text x="52.875" y="516.22" class="t-cmd" text-anchor="middle">-SPARE</text>
+  <circle cx="103.75" cy="511.72" r="9" class="num"/>
+  <text x="103.75" y="515.72" class="t-num" text-anchor="middle">2</text>
+  <path d="M32,525.72 L32,549.72 L56,549.72" class="l l-res" stroke-width="2.2" marker-end="url(#a-res)"/>
+  <rect x="56" y="535.72" width="112" height="28" rx="14" class="opt"/>
+  <text x="112" y="554.22" class="t-chip" text-anchor="middle">запасной CDN</text>
+  <path d="M168,549.72 L190,549.72" class="l l-res" stroke-width="2.2" marker-end="url(#a-res)"/>
+  <rect x="190" y="535.72" width="64" height="28" rx="14" class="res"/>
+  <text x="222" y="554.22" class="t-chip" text-anchor="middle">FRONT</text>
+  <path d="M254,549.72 L276,549.72" class="l l-res" stroke-width="2.2" marker-end="url(#a-res)"/>
+  <rect x="276" y="535.72" width="64" height="28" rx="14" class="core-chip"/>
+  <text x="308" y="554.22" class="t-chip" text-anchor="middle">ENTRY</text>
+  <text x="20" y="582.72" class="t-det">Основной CDN исключён: обычно через 15-30 секунд.</text>
+  <text x="20" y="599.22" class="t-det">FRONT и внешний адрес те же.</text>
+  <path d="M20,611.22 L370,611.22" class="tick" fill="none"/>
+  <rect x="20" y="618.22" width="81" height="28" rx="6" class="head"/>
+  <text x="60.5" y="636.72" class="t-cmd" text-anchor="middle">-RESERVE</text>
+  <circle cx="119" cy="632.22" r="9" class="num"/>
+  <text x="119" y="636.22" class="t-num" text-anchor="middle">3</text>
+  <path d="M32,646.22 L32,670.22 L56,670.22" class="l l-res" stroke-width="2.2" marker-end="url(#a-res)"/>
+  <rect x="56" y="656.22" width="268.5" height="28" rx="14" class="cold"/>
+  <text x="190.25" y="674.72" class="t-chip" text-anchor="middle">резервный каскад: свои FRONT и ENTRY</text>
+  <text x="20" y="703.22" class="t-det">Исключены все пути этого каскада. Внешний адрес</text>
+  <text x="20" y="719.72" class="t-det">другой.</text>
+  <rect x="10" y="744.72" width="370" height="267" rx="10" class="zone"/>
+  <text x="22" y="763.72" class="t-zone">АВАРИЙНЫЙ КАНАЛ: ТОЛЬКО ВРУЧНУЮ</text>
+  <rect x="20" y="774.72" width="73.375" height="28" rx="6" class="head"/>
+  <text x="56.6875" y="793.22" class="t-cmd" text-anchor="middle">-BUCKET</text>
+  <path d="M32,802.72 L32,826.72 L56,826.72" class="l l-res" stroke-width="2.2" marker-end="url(#a-res)"/>
+  <rect x="56" y="812.72" width="112" height="28" rx="14" class="opt"/>
+  <text x="112" y="831.22" class="t-chip" text-anchor="middle">бакет S3</text>
+  <path d="M190,826.72 L168,826.72" class="l l-res" stroke-width="2.2" marker-end="url(#a-res)"/>
+  <rect x="190" y="812.72" width="64" height="28" rx="14" class="res"/>
+  <text x="222" y="831.22" class="t-chip" text-anchor="middle">FRONT</text>
+  <path d="M254,826.72 L276,826.72" class="l l-res" stroke-width="2.2" marker-end="url(#a-res)"/>
+  <rect x="276" y="812.72" width="64" height="28" rx="14" class="core-chip"/>
+  <text x="308" y="831.22" class="t-chip" text-anchor="middle">ENTRY</text>
+  <text x="20" y="859.72" class="t-det">Недоступны и CDN, и прямой адрес FRONT, а хранилище</text>
+  <text x="20" y="876.22" class="t-det">открыто. Работает, пока канал включён.</text>
+  <path d="M20,888.22 L370,888.22" class="tick" fill="none"/>
+  <rect x="20" y="895.22" width="134.375" height="28" rx="6" class="head"/>
+  <text x="87.1875" y="913.72" class="t-cmd" text-anchor="middle">-RESERVE-BUCKET</text>
+  <path d="M32,923.22 L32,947.22 L56,947.22" class="l l-res" stroke-width="2.2" marker-end="url(#a-res)"/>
+  <rect x="56" y="933.22" width="112" height="28" rx="14" class="opt"/>
+  <text x="112" y="951.72" class="t-chip" text-anchor="middle">бакет S3</text>
+  <path d="M190,947.22 L168,947.22" class="l l-res" stroke-width="2.2" marker-end="url(#a-res)"/>
+  <rect x="190" y="933.22" width="134.25" height="28" rx="14" class="cold"/>
+  <text x="257.125" y="951.72" class="t-chip" text-anchor="middle">резервный каскад</text>
+  <text x="20" y="980.22" class="t-det">То же через резервный каскад: канал включают на его</text>
+  <text x="20" y="996.72" class="t-det">FRONT.</text>
+  <circle cx="27" cy="1031.72" r="9" class="num"/>
+  <text x="27" y="1035.72" class="t-num" text-anchor="middle">1</text>
+  <text x="46" y="1035.72" class="t-det">порядок, в котором пути перебирает -AUTO</text>
+  <rect x="16" y="1044.72" width="22" height="13" rx="3" class="head"/>
+  <text x="46" y="1055.72" class="t-det">профиль, который выбирают в приложении</text>
+  <path d="M16,1071.72 L38,1071.72" class="l l-res" stroke-width="2.2"/>
+  <text x="46" y="1075.72" class="t-det">VLESS, стрелка: кто открывает соединение</text>
+  <path d="M16,1091.72 L38,1091.72" class="l l-main" stroke-width="2.2"/>
+  <text x="46" y="1095.72" class="t-det">AmneziaWG</text>
+  <text x="16" y="1120.72" class="t-det">-AUTO проверяет свои пути каждые 10 секунд и</text>
+  <text x="16" y="1137.22" class="t-det">исключает путь после двух неудачных проверок из трёх.</text>
+  <text x="16" y="1153.72" class="t-det">Следующий путь включается, только когда исключены</text>
+  <text x="16" y="1170.22" class="t-det">все перед ним; когда прежний снова отвечает, -AUTO</text>
+  <text x="16" y="1186.72" class="t-det">возвращается на него сам.</text>
+  <text x="16" y="1208.22" class="t-det">Профиль -AUTO есть в подписке, когда у каскада есть</text>
+  <text x="16" y="1224.72" class="t-det">запасной CDN в -AUTO или резервный каскад. Его пути</text>
+  <text x="16" y="1241.22" class="t-det">можно выбрать и вручную: второй и третий - профилями</text>
+  <text x="16" y="1257.72" class="t-det">-SPARE и -RESERVE, первый - профилем -MAIN</text>
+  <text x="16" y="1274.22" class="t-det">устройства в режиме cdn. У устройства в режиме direct</text>
+  <text x="16" y="1290.72" class="t-det">профиль -MAIN ведёт прямо на FRONT, а первый путь его</text>
+  <text x="16" y="1307.22" class="t-det">-AUTO всё равно идёт через облачный CDN. У FRONT без</text>
+  <text x="16" y="1323.72" class="t-det">CDN первым путём служит прямой адрес FRONT.</text>
+  <text x="16" y="1345.22" class="t-det">Запасной CDN, оставленный в холодном резерве, и</text>
+  <text x="16" y="1361.72" class="t-det">аварийный канал в -AUTO не входят. Профили -BUCKET и</text>
+  <text x="16" y="1378.22" class="t-det">-RESERVE-BUCKET лежат в подписке заранее и</text>
+  <text x="16" y="1394.72" class="t-det">подключаются, только пока канал включён на FRONT</text>
+  <text x="16" y="1411.22" class="t-det">своего каскада.</text>
+</svg>

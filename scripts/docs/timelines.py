@@ -272,6 +272,46 @@ SCENARIOS: dict[str, dict] = {
              "directly from ENTRY, the rest stay on the proxy."),
         ],
     },
+    "fail-cdn": {
+        "title": ("Облачный CDN недоступен для устройства", "The cloud CDN is unreachable for the device"),
+        "sub": ("Запасные пути -AUTO перебирает сам; последний резерв, канал через бакет, включает владелец.",
+                "-AUTO walks the spare paths by itself; the last reserve, the bucket channel, is switched on by "
+                "the owner."),
+        "lanes": [("Основной CDN", "Main CDN"), ("Запасной CDN", "Spare CDN"),
+                  ("Резервный каскад", "Reserve cascade"), ("Бакет S3", "S3 bucket")],
+        "states": [("run", "bad", "bad", "bad", "bad", "run"), ("open", "open", "run", "bad", "bad", "open"),
+                   ("open", "open", "open", "run", "bad", "open"), ("idle", "idle", "idle", "idle", "run", "idle")],
+        "marks": {1: ("отказ CDN", "CDN fails"), 2: ("15-30 с", "15-30 s"), 3: ("отказ запасного", "spare fails"),
+                  4: ("вручную", "by hand"), 5: ("вручную", "by hand")},
+        "moves": [(2, 0, 1), (3, 1, 2), (4, 2, 3), (5, 3, 0)],
+        "captions": [
+            ("-AUTO ведёт трафик через основной CDN.", "-AUTO sends traffic through the main CDN."),
+            ("Основной CDN не отвечает устройству.", "The main CDN stops answering the device."),
+            ("Две проверки из трёх неудачны: запасной CDN.", "Two checks out of three failed: the spare CDN."),
+            ("Запасной CDN тоже исключён: резервный каскад.",
+             "The spare CDN is excluded too: the reserve cascade."),
+            # На узкой схеме отметок «вручную» нет: о том, что оба шага делает человек, говорят сами подписи.
+            ("Не отвечает ни один путь: владелец включает канал, на устройстве выбирают -BUCKET.",
+             "No path answers: the owner switches the channel on, -BUCKET is picked on the device."),
+            ("CDN вернулся: на устройстве снова выбирают -AUTO, канал выключают командой.",
+             "The CDN is back: -AUTO is picked on the device again, the channel is switched off by command."),
+        ],
+        "legend": {"open": ("проверяется профилем -AUTO", "probed by the -AUTO profile"),
+                   "bad": ("недоступен", "unreachable"),
+                   "idle": ("холодный резерв: служба остановлена", "cold reserve: the service is stopped")},
+        "notes": [
+            ("Когда основной CDN снова отвечает, -AUTO возвращается на него сам. Запасной CDN, оставленный в "
+             "холодном резерве, в -AUTO не входит: тогда профиль -SPARE выбирают в приложении.",
+             "When the main CDN answers again, -AUTO returns to it by itself. A spare CDN kept in cold reserve is "
+             "not part of -AUTO: the -SPARE profile is then picked in the app."),
+            ("Канал через бакет в -AUTO не входит. Его включают на FRONT командой vless-user bucket on, с ENTRY - "
+             "kalimera-on front vless-user bucket on, и выключают командой bucket off. В режиме «стук» канал будит "
+             "само подключение профилем -BUCKET.",
+             "The bucket channel is not part of -AUTO. It is switched on with vless-user bucket on on FRONT, or "
+             "kalimera-on front vless-user bucket on from ENTRY, and off with bucket off. In “knock” mode a "
+             "connection with the -BUCKET profile wakes the channel by itself."),
+        ],
+    },
 }
 
 

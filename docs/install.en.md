@@ -26,8 +26,9 @@ root.
 <details>
 <summary><b>The server only has a key-based user without a password (common with cloud providers)</b></summary>
 
-There is no need to enable password login on the server. This is how releases
-newer than 4.0.0 work; release 4.0.0 is covered at the end of this block.
+There is no need to enable password login on the server. This is how release
+4.1.0 and newer work; release 4.0.0 and earlier are covered at the end of this
+block.
 
 1. Put the private key file you use to log in to this server on ENTRY and close
    it to other users:
@@ -60,9 +61,9 @@ rights, but SSH no longer lets it in. The line of the management key stays in
 its `~/.ssh/authorized_keys` and has no effect.
 
 **Release 4.0.0 and earlier.** Login with a key and the switch to root through
-`sudo` appeared after release 4.0.0. Its installer accepts only a password for
-the first login and runs only as root. Before installing such a release,
-temporarily allow root password login. As your user, run:
+`sudo` appeared in release 4.1.0. The installer of earlier releases accepts only
+a password for the first login and runs only as root. Before installing such a
+release, temporarily allow root password login. As your user, run:
 
 ```bash
 sudo passwd root
@@ -94,15 +95,15 @@ By then the installer's settings already take precedence over this file.
 
 ## 2. Run the installer
 
-On ENTRY, as root. A user with `sudo` runs the same command: in releases newer
-than 4.0.0 it continues as root by itself and asks for the `sudo` password if it
-is needed; in release 4.0.0 run `sudo -i` first.
+On ENTRY, as root. A user with `sudo` runs the same command: in release 4.1.0
+and newer it continues as root by itself and asks for the `sudo` password if it
+is needed; in release 4.0.0 and earlier run `sudo -i` first.
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/FujitaKinzoku/KalimeraWG/v4.0.0/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/FujitaKinzoku/KalimeraWG/v4.1.0/install.sh | bash
 ```
 
-The command installs the pinned `v4.0.0` release rather than the moving `main`
+The command installs the pinned `v4.1.0` release rather than the moving `main`
 branch. The installer asks for server addresses and SSH ports, your public SSH
 key, the routing mode for Russian traffic, DNS, and whether you want a standby
 EXIT, the fallback transport, FRONT, SOCKS5 and Telegram. Enter EXIT and FRONT
@@ -117,7 +118,7 @@ the path to the file. Everything you choose is installed in the same run. See
 ```bash
 apt-get -o DPkg::Lock::Timeout=600 update
 apt-get -o DPkg::Lock::Timeout=600 install -y git
-git clone --branch v4.0.0 --depth 1 \
+git clone --branch v4.1.0 --depth 1 \
   https://github.com/FujitaKinzoku/KalimeraWG.git /root/KalimeraWG
 cd /root/KalimeraWG
 ./deploy
@@ -178,12 +179,13 @@ Expected summary: `FAIL 0`. On a single server the same is shown by
 with the `KALIMERA_VERSION` variable:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/FujitaKinzoku/KalimeraWG/v4.0.0/install.sh | KALIMERA_VERSION=v3.12.1 bash
+curl -fsSL https://raw.githubusercontent.com/FujitaKinzoku/KalimeraWG/v4.1.0/install.sh | KALIMERA_VERSION=v3.12.1 bash
 ```
 
 Earlier releases stay available under their tags on the
 [Releases](https://github.com/FujitaKinzoku/KalimeraWG/releases) page. A running
 cascade moves to a new release with the commands from
 ["Updating and maintenance"](../README.en.md#updating-and-maintenance); read the
-release notes first. Moving a running cascade back to an earlier release has
-not been verified on real servers.
+release notes first. The order of moving from 4.0.0 to 4.1.0:
+[operations.en.md](operations.en.md#moving-from-400-to-410). Moving a running
+cascade back to an earlier release has not been verified on real servers.

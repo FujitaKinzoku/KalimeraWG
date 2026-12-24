@@ -9,31 +9,43 @@ ROOT = Path(__file__).resolve().parents[1]
 
 class InstallResilienceTests(unittest.TestCase):
     # Схемы, которые обязаны быть и на главной странице, и в docs/architecture:
-    # устройство платформы, её модули и смена маршрута и транспорта при отказах.
+    # устройство платформы, её модули, пути входа устройства, аварийный канал
+    # через бакет S3 и смена маршрута и транспорта при отказах.
     DIAGRAMS = (
         "architecture", "traffic-flow", "modules", "control-plane", "recovery", "warp", "soax",
         "route-failover", "fail-slow", "fail-transport", "fail-address", "fail-none", "fail-client",
         "fail-warp", "fail-zero-trust", "fail-proxy",
+        "entry-paths", "fail-cdn", "bucket", "bucket-modes",
+    )
+    # Изображения интерфейса, которые обязаны быть на главной странице: каждое
+    # стоит рядом с тем, что оно показывает.
+    SCREENS = (
+        "screen-paths", "screen-cascade-map",
+        "screen-install-key", "screen-deploy", "screen-features", "screen-devices", "screen-bucket",
+        "screen-updates",
     )
     DOCUMENTS = ("README.md", "README.en.md", *sorted(
         path.relative_to(ROOT).as_posix() for path in (ROOT / "docs").glob("*.md")
     ))
 
     def test_readme_starts_with_installation_and_shows_the_current_diagrams(self) -> None:
-        # Вверху - баннер, установка - первый раздел. В ней сказано, как установщик
-        # входит на сервер, куда пускают только по ключу или закрыт вход root:
-        # своим файлом ключа либо управляющим ключом каскада, права root - через
-        # sudo. Команды, которые включают на сервере вход root по паролю, остаются
-        # в разделе для выпуска 4.0.0 и раньше: его установщик принимает только
-        # пароль. Схемы - на языке страницы.
-        for document_name, language, first, key_login in (
-            ("README.md", "ru", "Быстрый старт", ("файл закрытого ключа", "управляющий ключ каскада")),
-            ("README.en.md", "en", "Quick start", ("private key file", "management key of the cascade")),
+        # Вверху - баннер, установка - первый раздел, архитектура - сразу за ней.
+        # В установке сказано, как установщик входит на сервер, куда пускают
+        # только по ключу или закрыт вход root: своим файлом ключа либо
+        # управляющим ключом каскада, права root - через sudo. Так работает
+        # выпуск 4.1.0 и новее. Команды, которые включают на сервере вход root
+        # по паролю, остаются в разделе для выпуска 4.0.0 и раньше: его
+        # установщик принимает только пароль. Схемы - на языке страницы.
+        for document_name, language, first, second, key_login in (
+            ("README.md", "ru", "Быстрый старт", "Архитектура",
+             ("файл закрытого ключа", "управляющий ключ каскада")),
+            ("README.en.md", "en", "Quick start", "Architecture",
+             ("private key file", "management key of the cascade")),
         ):
             document = (ROOT / document_name).read_text(encoding="utf-8")
             self.assertNotIn("```mermaid", document)
             self.assertNotIn("kinzoku", document)
-            self.assertEqual(re.findall(r"^## (.+)$", document, re.M)[0], first, document_name)
+            self.assertEqual(re.findall(r"^## (.+)$", document, re.M)[:2], [first, second], document_name)
             self.assertLess(document.index(f'<img src="assets/hero-{language}.svg"'), document.index("## " + first))
             start = document[document.index("## " + first):]
             start = start[:start.index("\n## ", 5)]
@@ -43,7 +55,7 @@ class InstallResilienceTests(unittest.TestCase):
                 self.assertIn(phrase, start, document_name)
             for name in (*self.DIAGRAMS, "secrets"):
                 self.assertIn(f'<img src="assets/{name}-{language}.svg"', document, name)
-            for name in ("screen-paths", "screen-cascade-map"):
+            for name in self.SCREENS:
                 self.assertIn(f'<img src="assets/{name}.svg"', document, name)
         for document_name, language in (("docs/architecture.md", "ru"), ("docs/architecture.en.md", "en")):
             document = (ROOT / document_name).read_text(encoding="utf-8")
@@ -113,8 +125,8 @@ class InstallResilienceTests(unittest.TestCase):
         installer = (ROOT / "install.sh").read_text(encoding="utf-8")
         deploy = (ROOT / "deploy").read_text(encoding="utf-8")
 
-        self.assertEqual(version, "4.0.0")
-        self.assertIn('REPOSITORY_REF="${KALIMERA_VERSION:-v4.0.0}"', installer)
+        self.assertEqual(version, "4.1.0")
+        self.assertIn('REPOSITORY_REF="${KALIMERA_VERSION:-v4.1.0}"', installer)
         self.assertIn('installed_version', installer)
         self.assertIn('if [[ $# -eq 1 && $1 == --version ]]', deploy)
         for document_name in ("README.md", "README.en.md", "docs/install.md", "docs/install.en.md"):

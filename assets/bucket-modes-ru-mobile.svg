@@ -1,0 +1,209 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="390" height="1354" viewBox="0 0 390 1354" role="img" aria-labelledby="title desc">
+  <title id="title">Аварийный канал: режимы работы</title>
+  <desc id="desc">После подключения канал лежит в холодном резерве: служба kalimera-bucket.service остановлена, и без режима «стук» FRONT не шлёт в хранилище ни одного запроса. По команде: vless-user bucket on убирает объекты прежних подключений и запускает службу; канал работает, пока его не выключат, а служба сама перезапускается не чаще раза в 6 часов в первую паузу в 3 минуты без трафика, без паузы - через 24 часа. На срок: vless-user bucket on --hours 12 включает канал на срок от 1 до 720 часов, потом он выключается сам. «Стук» телефона: раз в 60 секунд FRONT одним запросом читает список папки sessions/; телефон, который подключается профилем -BUCKET, оставляет там запись, служба запускается сама в течение минуты, а после 30 минут без трафика канал засыпает. Выключение: vless-user bucket off останавливает службу и очищает папку бакета. С ENTRY те же команды идут через kalimera-on front.</desc>
+  <style>
+    text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans", Helvetica, Arial, sans-serif; }
+    .l { fill: none; stroke-linecap: round; stroke-linejoin: round; }
+    .bg { fill:#ffffff; stroke:#d0d7de; }
+    .zone { fill:#f6f8fa; stroke:#d8dee4; }
+    .node { fill:#ffffff; stroke:#afb8c1; stroke-width:1.5; }
+    .core { fill:#ddf4ff; stroke:#0969da; stroke-width:2; }
+    .exit { fill:#dafbe1; stroke:#1a7f37; stroke-width:2; }
+    .cold { fill:#ffffff; stroke:#1a7f37; stroke-width:2; stroke-dasharray:7 5; }
+    .res { fill:#fff8c5; stroke:#9a6700; stroke-width:1.5; }
+    .opt { fill:#fbefff; stroke:#8250df; stroke-width:1.5; stroke-dasharray:5 4; }
+    .ctl { fill:#fff1e5; stroke:#bc4c00; stroke-width:1.5; }
+    .bad { fill:#ffebe9; stroke:#cf222e; stroke-width:1.5; }
+    .head { fill:#eaeef2; stroke:#d0d7de; }
+    .t-title { fill:#1f2328; font-size:19px; font-weight:600; }
+    .t-sub { fill:#59636e; font-size:13.5px; }
+    .t-zone { fill:#59636e; font-size:11.5px; font-weight:600; letter-spacing:1px; }
+    .t-name { fill:#1f2328; font-size:15px; font-weight:600; }
+    .t-det { fill:#59636e; font-size:12.5px; }
+    .t-txt { fill:#1f2328; font-size:12.5px; }
+    .t-lab { fill:#59636e; font-size:12px; font-weight:600; }
+    .t-cmd { fill:#1f2328; font-size:12.5px; font-weight:600; font-family:ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    .t-num { fill:#ffffff; font-size:11.5px; font-weight:700; }
+    .num { fill:#59636e; }
+    .t-main { fill:#0969da; font-size:12px; font-weight:600; }
+    .t-tun { fill:#1a7f37; font-size:12px; font-weight:600; }
+    .t-res { fill:#9a6700; font-size:12px; font-weight:600; }
+    .t-opt { fill:#8250df; font-size:12px; font-weight:600; }
+    .t-ctl { fill:#bc4c00; font-size:12px; font-weight:600; }
+    .t-bad { fill:#cf222e; font-size:12px; font-weight:600; }
+    .l-main { stroke:#0969da; }
+    .l-tun { stroke:#1a7f37; }
+    .l-cold { stroke:#1a7f37; stroke-dasharray:7 5; }
+    .l-res { stroke:#9a6700; stroke-dasharray:2 6; }
+    .l-opt { stroke:#8250df; stroke-dasharray:5 5; }
+    .l-ctl { stroke:#bc4c00; }
+    .l-ctld { stroke:#bc4c00; stroke-dasharray:4 4; }
+    .l-plain { stroke:#59636e; }
+    .l-bad { stroke:#cf222e; stroke-dasharray:6 5; }
+    .l-idle { stroke:#afb8c1; stroke-dasharray:3 6; }
+    .h-main { fill:#0969da; }
+    .h-tun { fill:#1a7f37; }
+    .h-cold { fill:#1a7f37; }
+    .h-res { fill:#9a6700; }
+    .h-opt { fill:#8250df; }
+    .h-ctl { fill:#bc4c00; }
+    .h-ctld { fill:#bc4c00; }
+    .h-plain { fill:#59636e; }
+    .b-run { fill:#1a7f37; }
+    .b-open { fill:#dafbe1; stroke:#1a7f37; stroke-width:1.5; }
+    .b-slow { fill:#fff8c5; stroke:#9a6700; stroke-width:1.5; }
+    .core-chip { fill:#ddf4ff; stroke:#0969da; stroke-width:1.5; }
+    .t-on { fill:#ffffff; font-size:12px; font-weight:600; }
+    .halo { paint-order:stroke; stroke:#f6f8fa; stroke-width:4px; }
+    .t-chip { fill:#1f2328; font-size:12.5px; }
+    .t-lane { fill:#1f2328; font-size:13px; font-weight:600; }
+    .b-bad { fill:#ffebe9; stroke:#cf222e; stroke-width:1.5; stroke-dasharray:6 5; }
+    .dot-ctl { fill:#bc4c00; stroke:#ffffff; stroke-width:1.5; }
+    .tick { stroke:#afb8c1; stroke-width:1; stroke-dasharray:2 4; }
+    @media (prefers-color-scheme: dark) {
+      .bg { fill:#0d1117; stroke:#30363d; }
+      .zone { fill:#151b23; stroke:#30363d; }
+      .node { fill:#161b22; stroke:#3d444d; }
+      .core { fill:#121d2f; stroke:#4493f8; }
+      .exit { fill:#12261e; stroke:#3fb950; }
+      .cold { fill:#0d1117; stroke:#3fb950; }
+      .res { fill:#272115; stroke:#d29922; }
+      .opt { fill:#1f1630; stroke:#a371f7; }
+      .ctl { fill:#2a1a0c; stroke:#f0883e; }
+      .bad { fill:#2c1416; stroke:#f85149; }
+      .head { fill:#1c2128; stroke:#30363d; }
+      .t-title { fill:#f0f6fc; }
+      .t-sub { fill:#9198a1; }
+      .t-zone { fill:#9198a1; }
+      .t-name { fill:#f0f6fc; }
+      .t-det { fill:#9198a1; }
+      .t-txt { fill:#e6edf3; }
+      .t-lab { fill:#9198a1; }
+      .t-cmd { fill:#f0f6fc; }
+      .t-num { fill:#0d1117; }
+      .num { fill:#9198a1; }
+      .t-main { fill:#4493f8; }
+      .t-tun { fill:#3fb950; }
+      .t-res { fill:#d29922; }
+      .t-opt { fill:#a371f7; }
+      .t-ctl { fill:#f0883e; }
+      .t-bad { fill:#f85149; }
+      .l-main { stroke:#4493f8; }
+      .l-tun { stroke:#3fb950; }
+      .l-cold { stroke:#3fb950; }
+      .l-res { stroke:#d29922; }
+      .l-opt { stroke:#a371f7; }
+      .l-ctl { stroke:#f0883e; }
+      .l-ctld { stroke:#f0883e; }
+      .l-plain { stroke:#9198a1; }
+      .l-bad { stroke:#f85149; }
+      .l-idle { stroke:#484f58; }
+      .h-main { fill:#4493f8; }
+      .h-tun { fill:#3fb950; }
+      .h-cold { fill:#3fb950; }
+      .h-res { fill:#d29922; }
+      .h-opt { fill:#a371f7; }
+      .h-ctl { fill:#f0883e; }
+      .h-ctld { fill:#f0883e; }
+      .h-plain { fill:#9198a1; }
+      .b-run { fill:#3fb950; }
+      .b-open { fill:#12261e; stroke:#3fb950; }
+      .b-slow { fill:#272115; stroke:#d29922; }
+      .core-chip { fill:#121d2f; stroke:#4493f8; }
+      .t-on { fill:#0d1117; }
+      .halo { stroke:#151b23; }
+      .t-chip { fill:#e6edf3; }
+      .t-lane { fill:#f0f6fc; }
+      .b-bad { fill:#2c1416; stroke:#f85149; }
+      .dot-ctl { fill:#f0883e; stroke:#0d1117; }
+      .tick { stroke:#484f58; }
+    }
+  </style>
+  <defs><marker id="a-main" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="h-main"/></marker><marker id="a-tun" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="h-tun"/></marker><marker id="a-cold" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="h-cold"/></marker><marker id="a-res" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="h-res"/></marker><marker id="a-opt" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="h-opt"/></marker><marker id="a-ctl" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="h-ctl"/></marker><marker id="a-ctld" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="h-ctld"/></marker><marker id="a-plain" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="h-plain"/></marker></defs>
+  <rect x="0.5" y="0.5" width="389" height="1353" rx="10" class="bg"/>
+  <text x="16" y="28" class="t-title">Аварийный канал: режимы работы</text>
+  <text x="16" y="49.08" class="t-sub">Канал работает, только пока включён: командой, на</text>
+  <text x="16" y="66.9" class="t-sub">срок или «стуком» телефона.</text>
+  <rect x="10" y="86.72" width="370" height="363.5" rx="8" class="node"/>
+  <rect x="10" y="86.72" width="370" height="34" rx="8" class="head"/>
+  <text x="22" y="108.72" class="t-name">По команде</text>
+  <text x="22" y="140.72" class="t-lab">Холодный</text>
+  <text x="22" y="154.72" class="t-lab">резерв</text>
+  <text x="132" y="140.72" class="t-det">Служба kalimera-bucket.service</text>
+  <text x="132" y="157.22" class="t-det">остановлена и не включена в</text>
+  <text x="132" y="173.72" class="t-det">автозапуск. FRONT не шлёт в</text>
+  <text x="132" y="190.22" class="t-det">хранилище ни одного запроса.</text>
+  <text x="22" y="214.72" class="t-ctl">Включение</text>
+  <text x="132" y="214.72" class="t-cmd">vless-user bucket on</text>
+  <text x="132" y="233.72" class="t-det">Убирает объекты прежних</text>
+  <text x="132" y="250.22" class="t-det">подключений и запускает службу.</text>
+  <text x="22" y="274.72" class="t-tun">Канал включён</text>
+  <text x="132" y="274.72" class="t-det">Работает, пока не выключат. Служба</text>
+  <text x="132" y="291.22" class="t-det">перезапускается сама: не чаще раза в</text>
+  <text x="132" y="307.72" class="t-det">6 часов, в первую паузу в 3 минуты</text>
+  <text x="132" y="324.22" class="t-det">без трафика; без паузы - через 24</text>
+  <text x="132" y="340.72" class="t-det">часа.</text>
+  <text x="22" y="365.22" class="t-ctl">Выключение</text>
+  <text x="132" y="365.22" class="t-cmd">vless-user bucket off</text>
+  <text x="132" y="384.22" class="t-det">Служба остановлена, папка бакета</text>
+  <text x="132" y="400.72" class="t-det">очищена. Так же канал выключается</text>
+  <text x="132" y="417.22" class="t-det">сам: когда выходит срок и когда он</text>
+  <text x="132" y="433.72" class="t-det">засыпает после «стука».</text>
+  <rect x="10" y="464.22" width="370" height="314.5" rx="8" class="node"/>
+  <rect x="10" y="464.22" width="370" height="34" rx="8" class="head"/>
+  <text x="22" y="486.22" class="t-name">На срок</text>
+  <text x="22" y="518.22" class="t-lab">Холодный</text>
+  <text x="22" y="532.22" class="t-lab">резерв</text>
+  <text x="132" y="518.22" class="t-det">Служба kalimera-bucket.service</text>
+  <text x="132" y="534.72" class="t-det">остановлена и не включена в</text>
+  <text x="132" y="551.22" class="t-det">автозапуск. FRONT не шлёт в</text>
+  <text x="132" y="567.72" class="t-det">хранилище ни одного запроса.</text>
+  <text x="22" y="592.22" class="t-ctl">Включение</text>
+  <text x="132" y="592.22" class="t-cmd">vless-user bucket on</text>
+  <text x="132" y="609.22" class="t-cmd">--hours 12</text>
+  <text x="132" y="628.22" class="t-det">То же на срок: от 1 до 720 часов.</text>
+  <text x="22" y="652.72" class="t-tun">Канал включён</text>
+  <text x="132" y="652.72" class="t-det">Когда срок выйдет, канал выключится</text>
+  <text x="132" y="669.22" class="t-det">сам.</text>
+  <text x="22" y="693.72" class="t-ctl">Выключение</text>
+  <text x="132" y="693.72" class="t-cmd">vless-user bucket off</text>
+  <text x="132" y="712.72" class="t-det">Служба остановлена, папка бакета</text>
+  <text x="132" y="729.22" class="t-det">очищена. Так же канал выключается</text>
+  <text x="132" y="745.72" class="t-det">сам: когда выходит срок и когда он</text>
+  <text x="132" y="762.22" class="t-det">засыпает после «стука».</text>
+  <rect x="10" y="792.72" width="370" height="328" rx="8" class="node"/>
+  <rect x="10" y="792.72" width="370" height="34" rx="8" class="head"/>
+  <text x="22" y="814.72" class="t-name">«Стук» телефона</text>
+  <text x="22" y="846.72" class="t-lab">Холодный</text>
+  <text x="22" y="860.72" class="t-lab">резерв</text>
+  <text x="132" y="846.72" class="t-det">Служба остановлена. Раз в 60 секунд</text>
+  <text x="132" y="863.22" class="t-det">FRONT одним запросом читает список</text>
+  <text x="132" y="879.72" class="t-det">папки sessions/.</text>
+  <text x="22" y="904.22" class="t-ctl">Включение</text>
+  <text x="132" y="904.22" class="t-det">Телефон подключается профилем</text>
+  <text x="132" y="920.72" class="t-det">-BUCKET и оставляет запись в</text>
+  <text x="132" y="937.22" class="t-det">sessions/. Служба запускается сама в</text>
+  <text x="132" y="953.72" class="t-det">течение минуты.</text>
+  <text x="22" y="978.22" class="t-tun">Канал включён</text>
+  <text x="132" y="978.22" class="t-det">После 30 минут без трафика канал</text>
+  <text x="132" y="994.72" class="t-det">засыпает сам и ждёт следующего</text>
+  <text x="132" y="1011.22" class="t-det">«стука».</text>
+  <text x="22" y="1035.72" class="t-ctl">Выключение</text>
+  <text x="132" y="1035.72" class="t-cmd">vless-user bucket off</text>
+  <text x="132" y="1054.72" class="t-det">Служба остановлена, папка бакета</text>
+  <text x="132" y="1071.22" class="t-det">очищена. Так же канал выключается</text>
+  <text x="132" y="1087.72" class="t-det">сам: когда выходит срок и когда он</text>
+  <text x="132" y="1104.22" class="t-det">засыпает после «стука».</text>
+  <text x="16" y="1140.72" class="t-det">Команды выполняются на FRONT. С ENTRY - те же</text>
+  <text x="16" y="1157.22" class="t-det">команды через kalimera-on front, например kalimera-on</text>
+  <text x="16" y="1173.72" class="t-det">front vless-user bucket on. Состояние канала показывает</text>
+  <text x="16" y="1190.22" class="t-det">vless-user bucket: к хранилищу эта команда не</text>
+  <text x="16" y="1206.72" class="t-det">обращается.</text>
+  <text x="16" y="1229.22" class="t-det">Пока канал включён, FRONT опрашивает хранилище</text>
+  <text x="16" y="1245.72" class="t-det">несколько раз в секунду: выключайте его, когда основной</text>
+  <text x="16" y="1262.22" class="t-det">путь вернулся. На устройстве выбирают профиль</text>
+  <text x="16" y="1278.72" class="t-det">-BUCKET.</text>
+  <text x="16" y="1301.22" class="t-det">«Стук» выбирают при подключении канала: он нужен,</text>
+  <text x="16" y="1317.72" class="t-det">когда до FRONT и ENTRY не добраться и по SSH. Его цена -</text>
+  <text x="16" y="1334.22" class="t-det">один запрос к хранилищу раз в минуту.</text>
+</svg>

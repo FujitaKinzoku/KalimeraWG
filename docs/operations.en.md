@@ -50,6 +50,139 @@ questions of every feature and runs one deploy
 ([interactive-deploy.md](interactive-deploy.md#несколько-функций-одним-запуском),
 in Russian).
 
+## Moving from 4.0.0 to 4.1.0
+
+Client profiles, ports and masking parameters did not change in release 4.1.0:
+nothing has to be issued again. Inventory variables, Vault keys, state files and
+the syntax of the commands are the same. The pinned programs change: Xray-core
+26.12.22 instead of 26.10.31 on FRONT, sing-box 1.14.11 instead of 1.14.9 on
+ENTRY and on every EXIT with the fallback transport, usque 4.3.0 instead of
+4.2.1 on every EXIT with the exit through WARP, ansible-core 2.21.7 instead of
+2.18.18 in the controller environment.
+
+The order that keeps a rollback for Xray on any cascade. Every command runs on
+ENTRY.
+
+1. **Xray, still on the previous code.**
+
+   ```bash
+   kalimera-deploy --resume --update-xray
+   ```
+
+   The command installs the latest stable Xray-core release from GitHub on
+   FRONT (26.12.22 on the day release 4.1.0 came out), checks the uplink
+   through the CDN at the end and brings the previous version back by itself on
+   failure: the inventory and FRONT. The previous code writes the rule list of
+   the Xray configuration under the name `finalRules`: 26.12.22 works with it
+   and writes a deprecation warning to the service journal at start. A cascade
+   without a FRONT does not need this step.
+
+2. **The release code.**
+
+   ```bash
+   sudo git --no-pager -C /root/KalimeraWG fetch origin --tags --force
+   sudo git --no-pager -C /root/KalimeraWG switch --detach v4.1.0
+   ```
+
+3. **The release on every server.**
+
+   ```bash
+   kalimera-deploy --resume
+   ```
+
+   The first run upgrades the controller environment in place by itself: `pip`
+   downloads ansible-core 2.21.7 from PyPI and replaces 2.18.18 with it,
+   `ansible-galaxy` downloads two collections from galaxy.ansible.com. This
+   takes less than a minute, and at that minute ENTRY needs access to PyPI and
+   to Galaxy. Without it `./deploy` stops before the installer starts, and the
+   next run continues. The same run installs usque 4.3.0 on every EXIT with the
+   exit through WARP (a MASQUE tunnel that carries traffic at that moment is
+   restarted once), the new administrator gateway and the parameter files for
+   `vpn-user`. On FRONT, after step 1, only the name of the rule list changes
+   in the configuration, and Xray restarts once more. The run ends with a line
+   saying that this release was verified with sing-box 1.14.11 and naming the
+   command of step 5.
+
+4. **A new SSH session.** Log in to the servers again: a session opened before
+   the update remembers the previous commands and is refused when it tries to
+   change anything. From this step on, changes and issuing profiles or links
+   ask for the administrator's sudo password on every server, including any
+   `kalimera-deploy --resume`
+   ([commands.en.md](commands.en.md#what-runs-without-a-password-and-what-asks-for-the-sudo-password)).
+
+5. **sing-box.**
+
+   ```bash
+   kalimera-deploy --resume --update-sing-box
+   ```
+
+   The command installs 1.14.11 on ENTRY and on every EXIT with the fallback
+   transport, verifies the cascade and brings the previous version back by
+   itself on failure. The update restarts the RU proxy, VLESS and active
+   fallback transport services once. A plain `kalimera-deploy --resume` does
+   not change the sing-box version.
+
+**If the code is already updated.** Run `kalimera-deploy --resume --update-xray`
+as the first command on the new code instead of a plain
+`kalimera-deploy --resume`. It keeps the rollback only on a cascade where
+`group_vars/front.yml` holds a record of an Xray version older than the pinned
+one
+(`front_xray_version`, for example v26.11.9): an earlier run of `--update-xray`
+leaves such a record. On a cascade without a record the command answers that
+Xray-core on FRONT is already the latest stable version and there is nothing to
+update, as long as GitHub has no release newer than the pinned one, and applies
+nothing. There 26.12.22 is installed by a plain `kalimera-deploy --resume`: it
+checks the uplink through the CDN at the end, but it has no rollback. Any other
+command run first updates Xray without a rollback in the same way:
+`--update-sing-box`, `--rotate-front-disguise`, `--update-amneziawg`
+([front-relay.md](front-relay.md#актуальность-версии-xray-core), in Russian).
+
+**What the owner will notice.**
+
+- `kalimera-updates` after the move (the servers print their messages in
+  Russian): on FRONT "OK   Xray 26.12.22 актуален", on ENTRY "OK   sing-box
+  1.14.11 актуален", on EXIT "INFO usque 4.3.0; вышел 5.0.0: ...". The last one
+  is a notice, and the verdict stays "всё актуально": 5.0.0 is not pinned,
+  because on a working EXIT its MASQUE tunnel delayed the first packets by
+  seconds ([upstream.md](upstream.md), in Russian).
+- A script that calls `sudo -n /usr/local/libexec/kalimera-admin-command` with
+  a change gets exit code 2 and a line with the command for the
+  `kalimera-admin-password` name.
+- The Telegram monitor repeats the passed settings checks every 15 minutes
+  rather than every minute: a change that `awg-health` itself does not check is
+  reported later, within 15 minutes (below, "Telegram monitor").
+- The Fail2Ban jail is rewritten on every server. An
+  `entry_ru_proxy_watch_interval` above 300 seconds in the inventory now stops
+  the deploy at the role check.
+- The deploy log gets Ansible deprecation warnings (`INJECT_FACTS_AS_VARS`,
+  `apt_repository`); they do not affect operation.
+
+**Checking after the move.** `cascade-check` on ENTRY: the expected result is
+`FAIL 0`. The fallback protocol of the exit through WARP is checked on one
+EXIT: `exit-warp transport masque`, then after a minute or two
+`exit-warp status` must show the exit through WARP with the MASQUE protocol and
+TLS answers faster than a second, then `exit-warp transport auto`. During the
+check the traffic of that server leaves from its own address.
+
+**The way back.** The previous commit and `kalimera-deploy --resume` bring the
+previous controller environment back: `pip` installs ansible-core 2.18.18 by
+the previous `requirements.lock`, `ansible-galaxy` the previous collections.
+After a successful update no command brings the previous Xray back: the only
+way back verified by tests is the automatic rollback inside `--update-xray`
+([front-relay.md](front-relay.md#актуальность-версии-xray-core), in Russian).
+Moving a running cascade back to release 4.0.0 has not been verified on real
+servers.
+
+**What has been verified.** Before the release one working cascade with three
+EXIT servers and a FRONT behind a cloud CDN was moved to this code
+(2026-12-24): the deploy on ansible-core 2.21.7 passed, `cascade-check` gave no
+warnings and no failures, Xray 26.12.22 runs on FRONT, and MASQUE on usque
+4.3.0 works on the EXIT where 5.0.0 did not. That check did not include a
+device on VLESS, an Xray rollback, the bucket channel or replacing servers.
+Step 1 on the 4.0.0 code was verified on a test stand: the check playbook of
+release 4.0.0 passes with the Xray 26.12.22 archive. Details are in
+[TEST_REPORT.md](../TEST_REPORT.md) (in Russian).
+
 ## What happens without a human
 
 The cascade can be left alone for months. What happens without a human:
@@ -65,7 +198,7 @@ The cascade can be left alone for months. What happens without a human:
 |---|---|---|
 | Ubuntu updates and a new kernel | every night | `awg-maintenance`; an interrupted package installation is finished automatically, an unreachable mirror is a skip until the next night, not an error |
 | Reboot after an update | once a week | ENTRY reboots FRONT, the EXIT servers and itself one at a time and checks the cascade after each |
-| Path to EXIT | every 10 seconds | the path selector on ENTRY: moving to the standby or third EXIT and back, the fallback transport, a new source port, the cause of a failure. The usual path is set with `exit-path prefer primary|standby|third`; `exit-path prefer auto` (or `--enable-fastest-path`) turns on choosing the fastest stable path with no fixed usual one. The automation keeps working as before ([standby-exit.md](standby-exit.md), in Russian) |
+| Path to EXIT | every 10 seconds | the path selector on ENTRY: moving to the standby or third EXIT and back, the fallback transport, a new source port, the cause of a failure. The usual path is set with `exit-path prefer primary\|standby\|third`; `exit-path prefer auto` (or `--enable-fastest-path`) turns on choosing the fastest stable path with no fixed usual one. The automation keeps working as before ([standby-exit.md](standby-exit.md), in Russian) |
 | Standby EXIT | a heartbeat every 3-9 minutes, a tunnel check every 2-6 hours | cold standby: the delays are random, the tunnel opens by itself when the working path fails |
 | Exit through WARP | every 10 seconds, when enabled (`kalimera-deploy --resume --enable-exit-warp`) | the watchdog on every EXIT: while WARP is down, foreign traffic leaves directly from the server's own address and returns to WARP by itself; when WireGuard does not answer or keeps stalling, the watchdog tries the second WARP protocol, MASQUE; a Telegram message when lasting trouble starts and when it ends. When neither protocol answers on the EXIT that carries traffic while WARP works on another one, `cascade-check` names the command `exit-path prefer NAME` for the server where WARP works ([exit-warp.md](exit-warp.md), in Russian) |
 | Reverse probe | every 30 seconds on EXIT and every 10 seconds on ENTRY, when enabled (`kalimera-deploy --resume --enable-reverse-probe`) | an EXIT that cannot hear ENTRY sends it short requests; the path selector counts them and records in the path failure whether they arrived and whether the answers got back. Routing is not changed. On EXIT: `reverse-probe status` ([reverse-probe.md](reverse-probe.md), in Russian) |

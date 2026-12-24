@@ -1,6 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="760" height="595" viewBox="0 0 760 595" role="img" aria-labelledby="title desc">
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="627" viewBox="0 0 760 627" role="img" aria-labelledby="title desc">
   <title id="title">Модули платформы</title>
-  <desc id="desc">Каскад собирается под условия: основа одна, остальное включается командой, когда понадобится. ВХОД УСТРОЙСТВ: AmneziaWG 3.1, mobile/AWG3+, FRONT: VLESS по TLS, облачный CDN, подписки AUTO, MAIN, RESERVE, сайт в корне FRONT. ПУТИ ДО EXIT: EXIT основной, EXIT резервный, EXIT третий, самый быстрый путь, холодный резерв, туннель внутри TLS, обратная проверка. ВЫХОД В ИНТЕРНЕТ: с адреса EXIT, Cloudflare WARP, своя организация Zero Trust, запасной протокол MASQUE, сайты мимо WARP. РОССИЙСКИЙ ТРАФИК: напрямую с ENTRY, прокси SOCKS5, автонастройка SOAX, обход отказов SOAX, трекеры через прокси, домены прямо с устройства. DNS И МАСКИРОВКА: резолвер каскада, списки доменов, DNS через EXIT, маскировка размеров пакетов, первый пакет как ответ DNS. УПРАВЛЕНИЕ И ОБСЛУЖИВАНИЕ: меню и карта каскада, ревизия и журнал, самовосстановление, обновления по расписанию, уведомления в Telegram.</desc>
+  <desc id="desc">Каскад собирается под условия: основа одна, остальное включается командой, когда понадобится. ВХОД УСТРОЙСТВ: AmneziaWG 3.1, mobile/AWG3+, FRONT: VLESS по TLS, облачный CDN, запасной CDN, аварийный канал через бакет S3, подписки: AUTO, MAIN, SPARE, RESERVE, BUCKET, сайт в корне FRONT. ПУТИ ДО EXIT: EXIT основной, EXIT резервный, EXIT третий, самый быстрый путь, холодный резерв, туннель внутри TLS, обратная проверка. ВЫХОД В ИНТЕРНЕТ: с адреса EXIT, Cloudflare WARP, своя организация Zero Trust, запасной протокол MASQUE, сайты мимо WARP. РОССИЙСКИЙ ТРАФИК: напрямую с ENTRY, прокси SOCKS5, автонастройка SOAX, обход отказов SOAX, трекеры через прокси, домены прямо с устройства. DNS И МАСКИРОВКА: резолвер каскада, списки доменов, DNS через EXIT, маскировка размеров пакетов, первый пакет как ответ DNS. УПРАВЛЕНИЕ И ОБСЛУЖИВАНИЕ: меню и карта каскада, ревизия и журнал, самовосстановление, обновления по расписанию, уведомления в Telegram.</desc>
   <style>
     text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans", Helvetica, Arial, sans-serif; }
     .l { fill: none; stroke-linecap: round; stroke-linejoin: round; }
@@ -120,10 +120,10 @@
     }
   </style>
   <defs><marker id="a-main" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="h-main"/></marker><marker id="a-tun" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="h-tun"/></marker><marker id="a-cold" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="h-cold"/></marker><marker id="a-res" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="h-res"/></marker><marker id="a-opt" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="h-opt"/></marker><marker id="a-ctl" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="h-ctl"/></marker><marker id="a-ctld" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="h-ctld"/></marker><marker id="a-plain" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="h-plain"/></marker></defs>
-  <rect x="0.5" y="0.5" width="759" height="594" rx="10" class="bg"/>
+  <rect x="0.5" y="0.5" width="759" height="626" rx="10" class="bg"/>
   <text x="20" y="30" class="t-title">Модули платформы</text>
   <text x="20" y="50" class="t-sub">Каскад собирается под условия: основа одна, остальное включается командой, когда понадобится.</text>
-  <rect x="14" y="69.82" width="361" height="164" rx="10" class="zone"/>
+  <rect x="14" y="69.82" width="361" height="196" rx="10" class="zone"/>
   <text x="26" y="88.82" class="t-zone">ВХОД УСТРОЙСТВ</text>
   <rect x="26" y="99.82" width="109.5" height="26" rx="13" class="core-chip"/>
   <text x="80.75" y="117.32" class="t-chip" text-anchor="middle">AmneziaWG 3.1</text>
@@ -133,11 +133,15 @@
   <text x="103.438" y="149.32" class="t-chip" text-anchor="middle">FRONT: VLESS по TLS</text>
   <rect x="186.875" y="131.82" width="106.875" height="26" rx="13" class="opt"/>
   <text x="240.312" y="149.32" class="t-chip" text-anchor="middle">облачный CDN</text>
-  <rect x="26" y="163.82" width="213.375" height="26" rx="13" class="opt"/>
-  <text x="132.688" y="181.32" class="t-chip" text-anchor="middle">подписки AUTO, MAIN, RESERVE</text>
-  <rect x="26" y="195.82" width="140.5" height="26" rx="13" class="opt"/>
-  <text x="96.25" y="213.32" class="t-chip" text-anchor="middle">сайт в корне FRONT</text>
-  <rect x="385" y="69.82" width="361" height="164" rx="10" class="zone"/>
+  <rect x="26" y="163.82" width="103.25" height="26" rx="13" class="opt"/>
+  <text x="77.625" y="181.32" class="t-chip" text-anchor="middle">запасной CDN</text>
+  <rect x="135.25" y="163.82" width="218" height="26" rx="13" class="opt"/>
+  <text x="244.25" y="181.32" class="t-chip" text-anchor="middle">аварийный канал через бакет S3</text>
+  <rect x="26" y="195.82" width="321.25" height="26" rx="13" class="opt"/>
+  <text x="186.625" y="213.32" class="t-chip" text-anchor="middle">подписки: AUTO, MAIN, SPARE, RESERVE, BUCKET</text>
+  <rect x="26" y="227.82" width="140.5" height="26" rx="13" class="opt"/>
+  <text x="96.25" y="245.32" class="t-chip" text-anchor="middle">сайт в корне FRONT</text>
+  <rect x="385" y="69.82" width="361" height="196" rx="10" class="zone"/>
   <text x="397" y="88.82" class="t-zone">ПУТИ ДО EXIT</text>
   <rect x="397" y="99.82" width="106.625" height="26" rx="13" class="core-chip"/>
   <text x="450.312" y="117.32" class="t-chip" text-anchor="middle">EXIT основной</text>
@@ -153,58 +157,58 @@
   <text x="467.562" y="181.32" class="t-chip" text-anchor="middle">туннель внутри TLS</text>
   <rect x="544.125" y="163.82" width="133.5" height="26" rx="13" class="opt"/>
   <text x="610.875" y="181.32" class="t-chip" text-anchor="middle">обратная проверка</text>
-  <rect x="14" y="243.82" width="361" height="164" rx="10" class="zone"/>
-  <text x="26" y="262.82" class="t-zone">ВЫХОД В ИНТЕРНЕТ</text>
-  <rect x="26" y="273.82" width="103.25" height="26" rx="13" class="core-chip"/>
-  <text x="77.625" y="291.32" class="t-chip" text-anchor="middle">с адреса EXIT</text>
-  <rect x="135.25" y="273.82" width="117.125" height="26" rx="13" class="opt"/>
-  <text x="193.812" y="291.32" class="t-chip" text-anchor="middle">Cloudflare WARP</text>
-  <rect x="26" y="305.82" width="191.125" height="26" rx="13" class="opt"/>
-  <text x="121.562" y="323.32" class="t-chip" text-anchor="middle">своя организация Zero Trust</text>
-  <rect x="26" y="337.82" width="188.75" height="26" rx="13" class="opt"/>
-  <text x="120.375" y="355.32" class="t-chip" text-anchor="middle">запасной протокол MASQUE</text>
-  <rect x="220.75" y="337.82" width="135" height="26" rx="13" class="opt"/>
-  <text x="288.25" y="355.32" class="t-chip" text-anchor="middle">сайты мимо WARP</text>
-  <rect x="385" y="243.82" width="361" height="164" rx="10" class="zone"/>
-  <text x="397" y="262.82" class="t-zone">РОССИЙСКИЙ ТРАФИК</text>
-  <rect x="397" y="273.82" width="137.375" height="26" rx="13" class="core-chip"/>
-  <text x="465.688" y="291.32" class="t-chip" text-anchor="middle">напрямую с ENTRY</text>
-  <rect x="540.375" y="273.82" width="113.125" height="26" rx="13" class="opt"/>
-  <text x="596.938" y="291.32" class="t-chip" text-anchor="middle">прокси SOCKS5</text>
-  <rect x="397" y="305.82" width="145.875" height="26" rx="13" class="opt"/>
-  <text x="469.938" y="323.32" class="t-chip" text-anchor="middle">автонастройка SOAX</text>
-  <rect x="548.875" y="305.82" width="142.5" height="26" rx="13" class="opt"/>
-  <text x="620.125" y="323.32" class="t-chip" text-anchor="middle">обход отказов SOAX</text>
-  <rect x="397" y="337.82" width="154.375" height="26" rx="13" class="opt"/>
-  <text x="474.188" y="355.32" class="t-chip" text-anchor="middle">трекеры через прокси</text>
-  <rect x="397" y="369.82" width="192.625" height="26" rx="13" class="opt"/>
-  <text x="493.313" y="387.32" class="t-chip" text-anchor="middle">домены прямо с устройства</text>
-  <rect x="14" y="417.82" width="361" height="132" rx="10" class="zone"/>
-  <text x="26" y="436.82" class="t-zone">DNS И МАСКИРОВКА</text>
-  <rect x="26" y="447.82" width="126.625" height="26" rx="13" class="core-chip"/>
-  <text x="89.3125" y="465.32" class="t-chip" text-anchor="middle">резолвер каскада</text>
-  <rect x="158.625" y="447.82" width="116.5" height="26" rx="13" class="core-chip"/>
-  <text x="216.875" y="465.32" class="t-chip" text-anchor="middle">списки доменов</text>
-  <rect x="26" y="479.82" width="114.25" height="26" rx="13" class="opt"/>
-  <text x="83.125" y="497.32" class="t-chip" text-anchor="middle">DNS через EXIT</text>
-  <rect x="146.25" y="479.82" width="206.125" height="26" rx="13" class="opt"/>
-  <text x="249.313" y="497.32" class="t-chip" text-anchor="middle">маскировка размеров пакетов</text>
-  <rect x="26" y="511.82" width="193" height="26" rx="13" class="core-chip"/>
-  <text x="122.5" y="529.32" class="t-chip" text-anchor="middle">первый пакет как ответ DNS</text>
-  <rect x="385" y="417.82" width="361" height="132" rx="10" class="zone"/>
-  <text x="397" y="436.82" class="t-zone">УПРАВЛЕНИЕ И ОБСЛУЖИВАНИЕ</text>
-  <rect x="397" y="447.82" width="154.625" height="26" rx="13" class="core-chip"/>
-  <text x="474.312" y="465.32" class="t-chip" text-anchor="middle">меню и карта каскада</text>
-  <rect x="557.625" y="447.82" width="126.875" height="26" rx="13" class="core-chip"/>
-  <text x="621.062" y="465.32" class="t-chip" text-anchor="middle">ревизия и журнал</text>
-  <rect x="397" y="479.82" width="147.375" height="26" rx="13" class="core-chip"/>
-  <text x="470.688" y="497.32" class="t-chip" text-anchor="middle">самовосстановление</text>
-  <rect x="550.375" y="479.82" width="181.875" height="26" rx="13" class="core-chip"/>
-  <text x="641.312" y="497.32" class="t-chip" text-anchor="middle">обновления по расписанию</text>
-  <rect x="397" y="511.82" width="167.25" height="26" rx="13" class="opt"/>
-  <text x="480.625" y="529.32" class="t-chip" text-anchor="middle">уведомления в Telegram</text>
-  <rect x="20" y="562.82" width="22" height="13" rx="3" class="core-chip"/>
-  <text x="50" y="573.82" class="t-det">есть сразу после установки</text>
-  <rect x="236.625" y="562.82" width="22" height="13" rx="3" class="opt"/>
-  <text x="266.625" y="573.82" class="t-det">включается по желанию, в том числе позже</text>
+  <rect x="14" y="275.82" width="361" height="164" rx="10" class="zone"/>
+  <text x="26" y="294.82" class="t-zone">ВЫХОД В ИНТЕРНЕТ</text>
+  <rect x="26" y="305.82" width="103.25" height="26" rx="13" class="core-chip"/>
+  <text x="77.625" y="323.32" class="t-chip" text-anchor="middle">с адреса EXIT</text>
+  <rect x="135.25" y="305.82" width="117.125" height="26" rx="13" class="opt"/>
+  <text x="193.812" y="323.32" class="t-chip" text-anchor="middle">Cloudflare WARP</text>
+  <rect x="26" y="337.82" width="191.125" height="26" rx="13" class="opt"/>
+  <text x="121.562" y="355.32" class="t-chip" text-anchor="middle">своя организация Zero Trust</text>
+  <rect x="26" y="369.82" width="188.75" height="26" rx="13" class="opt"/>
+  <text x="120.375" y="387.32" class="t-chip" text-anchor="middle">запасной протокол MASQUE</text>
+  <rect x="220.75" y="369.82" width="135" height="26" rx="13" class="opt"/>
+  <text x="288.25" y="387.32" class="t-chip" text-anchor="middle">сайты мимо WARP</text>
+  <rect x="385" y="275.82" width="361" height="164" rx="10" class="zone"/>
+  <text x="397" y="294.82" class="t-zone">РОССИЙСКИЙ ТРАФИК</text>
+  <rect x="397" y="305.82" width="137.375" height="26" rx="13" class="core-chip"/>
+  <text x="465.688" y="323.32" class="t-chip" text-anchor="middle">напрямую с ENTRY</text>
+  <rect x="540.375" y="305.82" width="113.125" height="26" rx="13" class="opt"/>
+  <text x="596.938" y="323.32" class="t-chip" text-anchor="middle">прокси SOCKS5</text>
+  <rect x="397" y="337.82" width="145.875" height="26" rx="13" class="opt"/>
+  <text x="469.938" y="355.32" class="t-chip" text-anchor="middle">автонастройка SOAX</text>
+  <rect x="548.875" y="337.82" width="142.5" height="26" rx="13" class="opt"/>
+  <text x="620.125" y="355.32" class="t-chip" text-anchor="middle">обход отказов SOAX</text>
+  <rect x="397" y="369.82" width="154.375" height="26" rx="13" class="opt"/>
+  <text x="474.188" y="387.32" class="t-chip" text-anchor="middle">трекеры через прокси</text>
+  <rect x="397" y="401.82" width="192.625" height="26" rx="13" class="opt"/>
+  <text x="493.313" y="419.32" class="t-chip" text-anchor="middle">домены прямо с устройства</text>
+  <rect x="14" y="449.82" width="361" height="132" rx="10" class="zone"/>
+  <text x="26" y="468.82" class="t-zone">DNS И МАСКИРОВКА</text>
+  <rect x="26" y="479.82" width="126.625" height="26" rx="13" class="core-chip"/>
+  <text x="89.3125" y="497.32" class="t-chip" text-anchor="middle">резолвер каскада</text>
+  <rect x="158.625" y="479.82" width="116.5" height="26" rx="13" class="core-chip"/>
+  <text x="216.875" y="497.32" class="t-chip" text-anchor="middle">списки доменов</text>
+  <rect x="26" y="511.82" width="114.25" height="26" rx="13" class="opt"/>
+  <text x="83.125" y="529.32" class="t-chip" text-anchor="middle">DNS через EXIT</text>
+  <rect x="146.25" y="511.82" width="206.125" height="26" rx="13" class="opt"/>
+  <text x="249.313" y="529.32" class="t-chip" text-anchor="middle">маскировка размеров пакетов</text>
+  <rect x="26" y="543.82" width="193" height="26" rx="13" class="core-chip"/>
+  <text x="122.5" y="561.32" class="t-chip" text-anchor="middle">первый пакет как ответ DNS</text>
+  <rect x="385" y="449.82" width="361" height="132" rx="10" class="zone"/>
+  <text x="397" y="468.82" class="t-zone">УПРАВЛЕНИЕ И ОБСЛУЖИВАНИЕ</text>
+  <rect x="397" y="479.82" width="154.625" height="26" rx="13" class="core-chip"/>
+  <text x="474.312" y="497.32" class="t-chip" text-anchor="middle">меню и карта каскада</text>
+  <rect x="557.625" y="479.82" width="126.875" height="26" rx="13" class="core-chip"/>
+  <text x="621.062" y="497.32" class="t-chip" text-anchor="middle">ревизия и журнал</text>
+  <rect x="397" y="511.82" width="147.375" height="26" rx="13" class="core-chip"/>
+  <text x="470.688" y="529.32" class="t-chip" text-anchor="middle">самовосстановление</text>
+  <rect x="550.375" y="511.82" width="181.875" height="26" rx="13" class="core-chip"/>
+  <text x="641.312" y="529.32" class="t-chip" text-anchor="middle">обновления по расписанию</text>
+  <rect x="397" y="543.82" width="167.25" height="26" rx="13" class="opt"/>
+  <text x="480.625" y="561.32" class="t-chip" text-anchor="middle">уведомления в Telegram</text>
+  <rect x="20" y="594.82" width="22" height="13" rx="3" class="core-chip"/>
+  <text x="50" y="605.82" class="t-det">есть сразу после установки</text>
+  <rect x="236.625" y="594.82" width="22" height="13" rx="3" class="opt"/>
+  <text x="266.625" y="605.82" class="t-det">включается по желанию, в том числе позже</text>
 </svg>

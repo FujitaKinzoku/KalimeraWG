@@ -9,7 +9,7 @@
   <text x="16.00" y="73.62" fill="#bc8cff" font-weight="700" textLength="72.80" lengthAdjust="spacingAndGlyphs">KalimeraWG</text>
   <text x="96.08" y="73.62" fill="#8b949e" textLength="14.56" lengthAdjust="spacingAndGlyphs">· </text>
   <text x="110.64" y="73.62" fill="#f0f6fc" font-weight="700" textLength="29.12" lengthAdjust="spacingAndGlyphs">меню</text>
-  <text x="634.80" y="73.62" fill="#8b949e" textLength="101.92" lengthAdjust="spacingAndGlyphs">ENTRY · v4.0.0</text>
+  <text x="634.80" y="73.62" fill="#8b949e" textLength="101.92" lengthAdjust="spacingAndGlyphs">ENTRY · v4.1.0</text>
   <path d="M16.00,87.05 L736.72,87.05" stroke="#8b949e" stroke-width="2" fill="none"/>
   <rect x="16.00" y="114.95" width="3.64" height="13.09" fill="#bc8cff"/>
   <text x="30.56" y="125.28" fill="#39c5cf" font-weight="700" textLength="43.68" lengthAdjust="spacingAndGlyphs">КАСКАД</text>
@@ -19,22 +19,22 @@
   <text x="147.04" y="142.50" textLength="407.68" lengthAdjust="spacingAndGlyphs">клиент AmneziaWG → ENTRY → EXIT третий → WARP → интернет</text>
   <text x="30.56" y="159.72" fill="#8b949e" textLength="36.40" lengthAdjust="spacingAndGlyphs">FRONT</text>
   <circle cx="150.68" cy="155.93" r="3.06" fill="#3fb950" stroke="#3fb950" stroke-width="1.2"/>
-  <text x="161.60" y="159.72" textLength="538.72" lengthAdjust="spacingAndGlyphs">SSH отвечает 43 мс · трафик: приём на ENTRY активен · ревизия df7eeabd21b9</text>
+  <text x="161.60" y="159.72" textLength="538.72" lengthAdjust="spacingAndGlyphs">SSH отвечает 43 мс · трафик: приём на ENTRY активен · ревизия 6fe6d211970f</text>
   <text x="30.56" y="176.94" fill="#8b949e" textLength="36.40" lengthAdjust="spacingAndGlyphs">ENTRY</text>
   <circle cx="150.68" cy="173.15" r="3.06" fill="#3fb950" stroke="#3fb950" stroke-width="1.2"/>
-  <text x="161.60" y="176.94" textLength="247.52" lengthAdjust="spacingAndGlyphs">этот сервер · ревизия df7eeabd21b9</text>
+  <text x="161.60" y="176.94" textLength="247.52" lengthAdjust="spacingAndGlyphs">этот сервер · ревизия 6fe6d211970f</text>
   <text x="30.56" y="194.16" fill="#8b949e" textLength="94.64" lengthAdjust="spacingAndGlyphs">EXIT основной</text>
   <circle cx="150.68" cy="190.37" r="3.06" fill="#3fb950" stroke="#3fb950" stroke-width="1.2"/>
   <text x="161.60" y="194.16" textLength="509.60" lengthAdjust="spacingAndGlyphs">SSH отвечает 41 мс · трафик: холодный резерв, туннель закрыт · ревизия</text>
-  <text x="161.60" y="211.38" textLength="87.36" lengthAdjust="spacingAndGlyphs">df7eeabd21b9</text>
+  <text x="161.60" y="211.38" textLength="87.36" lengthAdjust="spacingAndGlyphs">6fe6d211970f</text>
   <text x="30.56" y="228.60" fill="#8b949e" textLength="101.92" lengthAdjust="spacingAndGlyphs">EXIT резервный</text>
   <circle cx="150.68" cy="224.81" r="3.06" fill="#3fb950" stroke="#3fb950" stroke-width="1.2"/>
   <text x="161.60" y="228.60" textLength="509.60" lengthAdjust="spacingAndGlyphs">SSH отвечает 38 мс · трафик: холодный резерв, туннель закрыт · ревизия</text>
-  <text x="161.60" y="245.82" textLength="87.36" lengthAdjust="spacingAndGlyphs">df7eeabd21b9</text>
+  <text x="161.60" y="245.82" textLength="87.36" lengthAdjust="spacingAndGlyphs">6fe6d211970f</text>
   <text x="30.56" y="263.04" fill="#8b949e" textLength="80.08" lengthAdjust="spacingAndGlyphs">EXIT третий</text>
   <circle cx="150.68" cy="259.25" r="3.06" fill="#3fb950" stroke="#3fb950" stroke-width="1.2"/>
   <text x="161.60" y="263.04" textLength="495.04" lengthAdjust="spacingAndGlyphs">SSH отвечает 47 мс · трафик: несёт трафик · задержка 29 мс · ревизия</text>
-  <text x="161.60" y="280.26" textLength="87.36" lengthAdjust="spacingAndGlyphs">df7eeabd21b9</text>
+  <text x="161.60" y="280.26" textLength="87.36" lengthAdjust="spacingAndGlyphs">6fe6d211970f</text>
   <text x="30.56" y="297.48" fill="#8b949e" textLength="29.12" lengthAdjust="spacingAndGlyphs">Итог</text>
   <circle cx="150.68" cy="293.69" r="3.06" fill="#3fb950" stroke="#3fb950" stroke-width="1.2"/>
   <text x="161.60" y="297.48" textLength="473.20" lengthAdjust="spacingAndGlyphs">каскад: серверы отвечают · трафик через EXIT идёт · замечаний нет</text>

@@ -1,0 +1,46 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="390" height="285" viewBox="0 0 390 285" role="img" aria-labelledby="title">
+  <title id="title">Проверка обновлений на EXIT: ядро, AmneziaWG, usque и wgcf</title>
+  <style>text { font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", "DejaVu Sans Mono", monospace; font-size: 10.28px; fill: #e6edf3; white-space: pre; } .bar { font-size: 11px; fill: #8b949e; }</style>
+  <rect x="0.5" y="0.5" width="389" height="284" rx="10" fill="#0d1117" stroke="#30363d"/>
+  <path d="M0.5,26 L389.5,26" stroke="#30363d" fill="none"/>
+  <path d="M10.5,0.5 H379.5 A10,10 0 0 1 389.5,10.5 V26 H0.5 V10.5 A10,10 0 0 1 10.5,0.5 z" fill="#161b22"/>
+  <circle cx="16" cy="13.0" r="4.5" fill="#484f58"/><circle cx="32" cy="13.0" r="4.5" fill="#484f58"/><circle cx="48" cy="13.0" r="4.5" fill="#484f58"/>
+  <text x="195.0" y="17.0" text-anchor="middle" class="bar">kalimera-updates</text>
+  <text x="10.00" y="50.51" textLength="289.83" lengthAdjust="spacingAndGlyphs">Обновление списков пакетов и проверка версий...</text>
+  <text x="10.00" y="65.11" fill="#bc8cff" font-weight="700" textLength="61.67" lengthAdjust="spacingAndGlyphs">KalimeraWG</text>
+  <text x="77.83" y="65.11" fill="#8b949e" textLength="12.33" lengthAdjust="spacingAndGlyphs">· </text>
+  <text x="90.17" y="65.11" fill="#f0f6fc" font-weight="700" textLength="178.83" lengthAdjust="spacingAndGlyphs">обновления · kalimera-updates</text>
+  <text x="355.33" y="65.11" fill="#8b949e" textLength="24.67" lengthAdjust="spacingAndGlyphs">EXIT</text>
+  <path d="M10.00,76.50 L380.00,76.50" stroke="#8b949e" stroke-width="2" fill="none"/>
+  <text x="10.00" y="94.31" fill="#3fb950" textLength="12.33" lengthAdjust="spacingAndGlyphs">OK</text>
+  <text x="40.83" y="94.31" fill="#3fb950" textLength="197.33" lengthAdjust="spacingAndGlyphs">ядро 6.8.0-149-generic актуально</text>
+  <text x="10.00" y="108.91" fill="#3fb950" textLength="12.33" lengthAdjust="spacingAndGlyphs">OK</text>
+  <text x="40.83" y="108.91" fill="#3fb950" textLength="320.67" lengthAdjust="spacingAndGlyphs">AmneziaWG 1.0.0-0~202611131433+63ed35d~ubuntu24.04.1</text>
+  <text x="40.83" y="123.51" fill="#3fb950" textLength="49.33" lengthAdjust="spacingAndGlyphs">актуален</text>
+  <text x="10.00" y="138.11" textLength="326.83" lengthAdjust="spacingAndGlyphs">INFO usque 4.3.0; вышел 5.0.0: установится с выпуском</text>
+  <text x="40.83" y="152.71" textLength="302.17" lengthAdjust="spacingAndGlyphs">KalimeraWG, проверенным с этой версией (на ENTRY:</text>
+  <text x="40.83" y="167.31" textLength="154.17" lengthAdjust="spacingAndGlyphs">kalimera-deploy --resume)</text>
+  <text x="10.00" y="181.91" fill="#3fb950" textLength="12.33" lengthAdjust="spacingAndGlyphs">OK</text>
+  <text x="40.83" y="181.91" fill="#3fb950" textLength="326.83" lengthAdjust="spacingAndGlyphs">wgcf: в выпуске KalimeraWG закреплён 2.3.1, новее нет</text>
+  <path d="M13.08,207.90 L16.17,207.90" stroke="#3fb950" stroke-width="1" fill="none"/>
+  <path d="M13.08,207.90 L13.08,215.20" stroke="#3fb950" stroke-width="1" fill="none"/>
+  <path d="M16.17,207.90 L373.83,207.90" stroke="#3fb950" stroke-width="1" fill="none"/>
+  <path d="M373.83,207.90 L376.92,207.90" stroke="#3fb950" stroke-width="1" fill="none"/>
+  <path d="M376.92,207.90 L376.92,215.20" stroke="#3fb950" stroke-width="1" fill="none"/>
+  <path d="M13.08,215.20 L13.08,229.80" stroke="#3fb950" stroke-width="1" fill="none"/>
+  <text x="22.33" y="225.71" fill="#3fb950" font-weight="700" textLength="240.50" lengthAdjust="spacingAndGlyphs">OK kalimera-updates exit: всё актуально</text>
+  <path d="M376.92,215.20 L376.92,229.80" stroke="#3fb950" stroke-width="1" fill="none"/>
+  <path d="M13.08,237.10 L16.17,237.10" stroke="#3fb950" stroke-width="1" fill="none"/>
+  <path d="M13.08,229.80 L13.08,244.40" stroke="#3fb950" stroke-width="1" fill="none"/>
+  <path d="M16.17,237.10 L373.83,237.10" stroke="#3fb950" stroke-width="1" fill="none"/>
+  <path d="M373.83,237.10 L376.92,237.10" stroke="#3fb950" stroke-width="1" fill="none"/>
+  <path d="M376.92,229.80 L376.92,244.40" stroke="#3fb950" stroke-width="1" fill="none"/>
+  <path d="M13.08,244.40 L13.08,259.00" stroke="#3fb950" stroke-width="1" fill="none"/>
+  <text x="22.33" y="254.91" textLength="191.17" lengthAdjust="spacingAndGlyphs">Проверено: 2027-01-13 14:05 UTC</text>
+  <path d="M376.92,244.40 L376.92,259.00" stroke="#3fb950" stroke-width="1" fill="none"/>
+  <path d="M13.08,266.30 L16.17,266.30" stroke="#3fb950" stroke-width="1" fill="none"/>
+  <path d="M13.08,259.00 L13.08,266.30" stroke="#3fb950" stroke-width="1" fill="none"/>
+  <path d="M16.17,266.30 L373.83,266.30" stroke="#3fb950" stroke-width="1" fill="none"/>
+  <path d="M373.83,266.30 L376.92,266.30" stroke="#3fb950" stroke-width="1" fill="none"/>
+  <path d="M376.92,259.00 L376.92,266.30" stroke="#3fb950" stroke-width="1" fill="none"/>
+</svg>

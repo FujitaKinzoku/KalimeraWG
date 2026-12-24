@@ -1,7 +1,7 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="390" height="490" viewBox="0 0 390 490" role="img" aria-labelledby="title">
+<svg xmlns="http://www.w3.org/2000/svg" width="390" height="577" viewBox="0 0 390 577" role="img" aria-labelledby="title">
   <title id="title">Журнал операций контроллера</title>
   <style>text { font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", "DejaVu Sans Mono", monospace; font-size: 10.28px; fill: #e6edf3; white-space: pre; } .bar { font-size: 11px; fill: #8b949e; }</style>
-  <rect x="0.5" y="0.5" width="389" height="489" rx="10" fill="#0d1117" stroke="#30363d"/>
+  <rect x="0.5" y="0.5" width="389" height="576" rx="10" fill="#0d1117" stroke="#30363d"/>
   <path d="M0.5,26 L389.5,26" stroke="#30363d" fill="none"/>
   <path d="M10.5,0.5 H379.5 A10,10 0 0 1 389.5,10.5 V26 H0.5 V10.5 A10,10 0 0 1 10.5,0.5 z" fill="#161b22"/>
   <circle cx="16" cy="13.0" r="4.5" fill="#484f58"/><circle cx="32" cy="13.0" r="4.5" fill="#484f58"/><circle cx="48" cy="13.0" r="4.5" fill="#484f58"/>
@@ -16,42 +16,50 @@
   <path d="M121.00,91.10 L373.83,91.10" stroke="#8b949e" stroke-width="1" fill="none"/>
   <text x="22.33" y="108.91" fill="#8b949e" textLength="43.17" lengthAdjust="spacingAndGlyphs">Ревизия</text>
   <circle cx="142.58" cy="105.70" r="2.59" fill="#3fb950" stroke="#3fb950" stroke-width="1.2"/>
-  <text x="151.83" y="108.91" textLength="74.00" lengthAdjust="spacingAndGlyphs">df7eeabd21b9</text>
+  <text x="151.83" y="108.91" textLength="74.00" lengthAdjust="spacingAndGlyphs">6fe6d211970f</text>
   <text x="22.33" y="123.51" fill="#8b949e" textLength="86.33" lengthAdjust="spacingAndGlyphs">Версия проекта</text>
-  <text x="139.50" y="123.51" textLength="30.83" lengthAdjust="spacingAndGlyphs">4.0.0</text>
+  <text x="139.50" y="123.51" textLength="30.83" lengthAdjust="spacingAndGlyphs">4.1.0</text>
   <text x="22.33" y="138.11" fill="#8b949e" textLength="55.50" lengthAdjust="spacingAndGlyphs">Применена</text>
-  <text x="139.50" y="138.11" textLength="141.83" lengthAdjust="spacingAndGlyphs">2026-12-15 12:03:06 UTC</text>
+  <text x="139.50" y="138.11" textLength="141.83" lengthAdjust="spacingAndGlyphs">2027-01-12 12:03:06 UTC</text>
   <text x="22.33" y="152.71" fill="#8b949e" textLength="104.83" lengthAdjust="spacingAndGlyphs">История inventory</text>
-  <text x="139.50" y="152.71" textLength="234.33" lengthAdjust="spacingAndGlyphs">копий: 5 · /root/.local/share/awg-iac/</text>
+  <text x="139.50" y="152.71" textLength="234.33" lengthAdjust="spacingAndGlyphs">копий: 7 · /root/.local/share/awg-iac/</text>
   <text x="139.50" y="167.31" textLength="111.00" lengthAdjust="spacingAndGlyphs">production/history</text>
   <rect x="10.00" y="187.75" width="3.08" height="11.10" fill="#bc8cff"/>
   <text x="22.33" y="196.51" fill="#39c5cf" font-weight="700" textLength="49.33" lengthAdjust="spacingAndGlyphs">ОПЕРАЦИИ</text>
   <path d="M77.83,193.30 L275.17,193.30" stroke="#8b949e" stroke-width="1" fill="none"/>
   <text x="281.33" y="196.51" fill="#8b949e" textLength="92.50" lengthAdjust="spacingAndGlyphs">последние внизу</text>
   <circle cx="25.42" cy="207.90" r="2.59" fill="#3fb950" stroke="#3fb950" stroke-width="1.2"/>
-  <text x="34.67" y="211.11" textLength="314.50" lengthAdjust="spacingAndGlyphs">2026-12-08 09:14:22 UTC · выполнено · 16 мин 41 с ·</text>
-  <text x="34.67" y="225.71" textLength="166.50" lengthAdjust="spacingAndGlyphs">ревизия нет -&gt; b70b93f3be72</text>
+  <text x="34.67" y="211.11" textLength="314.50" lengthAdjust="spacingAndGlyphs">2027-01-05 09:14:22 UTC · выполнено · 16 мин 41 с ·</text>
+  <text x="34.67" y="225.71" textLength="166.50" lengthAdjust="spacingAndGlyphs">ревизия нет -&gt; eddc1bc7d70a</text>
   <text x="47.00" y="240.31" fill="#f0f6fc" font-weight="700" textLength="185.00" lengthAdjust="spacingAndGlyphs">--resume --enable-standby-exit</text>
   <circle cx="25.42" cy="251.70" r="2.59" fill="#3fb950" stroke="#3fb950" stroke-width="1.2"/>
-  <text x="34.67" y="254.91" textLength="308.33" lengthAdjust="spacingAndGlyphs">2026-12-09 18:02:10 UTC · выполнено · 8 мин 12 с ·</text>
-  <text x="34.67" y="269.51" textLength="222.00" lengthAdjust="spacingAndGlyphs">ревизия b70b93f3be72 -&gt; af3e84ddfccb</text>
+  <text x="34.67" y="254.91" textLength="308.33" lengthAdjust="spacingAndGlyphs">2027-01-06 18:02:10 UTC · выполнено · 8 мин 12 с ·</text>
+  <text x="34.67" y="269.51" textLength="222.00" lengthAdjust="spacingAndGlyphs">ревизия eddc1bc7d70a -&gt; 328919bf5e65</text>
   <text x="47.00" y="284.11" fill="#f0f6fc" font-weight="700" textLength="166.50" lengthAdjust="spacingAndGlyphs">--resume --enable-exit-warp</text>
   <circle cx="25.42" cy="295.50" r="2.59" fill="#3fb950" stroke="#3fb950" stroke-width="1.2"/>
-  <text x="34.67" y="298.71" textLength="302.17" lengthAdjust="spacingAndGlyphs">2026-12-11 10:47:03 UTC · выполнено · 5 мин 2 с ·</text>
-  <text x="34.67" y="313.31" textLength="222.00" lengthAdjust="spacingAndGlyphs">ревизия af3e84ddfccb -&gt; bf7b2d7dccbd</text>
+  <text x="34.67" y="298.71" textLength="302.17" lengthAdjust="spacingAndGlyphs">2027-01-08 10:47:03 UTC · выполнено · 5 мин 2 с ·</text>
+  <text x="34.67" y="313.31" textLength="222.00" lengthAdjust="spacingAndGlyphs">ревизия 328919bf5e65 -&gt; 367f4fce8d7b</text>
   <text x="47.00" y="327.91" fill="#f0f6fc" font-weight="700" textLength="160.33" lengthAdjust="spacingAndGlyphs">--resume --enable-telegram</text>
   <circle cx="25.42" cy="339.30" r="2.59" fill="#3fb950" stroke="#3fb950" stroke-width="1.2"/>
-  <text x="34.67" y="342.51" textLength="296.00" lengthAdjust="spacingAndGlyphs">2026-12-12 07:31:45 UTC · выполнено · 6 мин 38 с</text>
+  <text x="34.67" y="342.51" textLength="296.00" lengthAdjust="spacingAndGlyphs">2027-01-09 07:31:45 UTC · выполнено · 6 мин 38 с</text>
   <text x="47.00" y="357.11" fill="#f0f6fc" font-weight="700" textLength="160.33" lengthAdjust="spacingAndGlyphs">--resume --update-sing-box</text>
-  <circle cx="25.42" cy="368.50" r="2.59" fill="#d29922" stroke="#d29922" stroke-width="1.2"/>
-  <text x="34.67" y="371.71" fill="#d29922" textLength="289.83" lengthAdjust="spacingAndGlyphs">2026-12-14 16:20:09 UTC · прервано · 0 мин 48 с</text>
-  <text x="47.00" y="386.31" fill="#f0f6fc" font-weight="700" textLength="172.67" lengthAdjust="spacingAndGlyphs">--resume --enable-third-exit</text>
-  <circle cx="25.42" cy="397.70" r="2.59" fill="#3fb950" stroke="#3fb950" stroke-width="1.2"/>
-  <text x="34.67" y="400.91" textLength="308.33" lengthAdjust="spacingAndGlyphs">2026-12-14 16:22:30 UTC · выполнено · 19 мин 7 с ·</text>
-  <text x="34.67" y="415.51" textLength="222.00" lengthAdjust="spacingAndGlyphs">ревизия bf7b2d7dccbd -&gt; 9897cf0e1b6b</text>
-  <text x="47.00" y="430.11" fill="#f0f6fc" font-weight="700" textLength="172.67" lengthAdjust="spacingAndGlyphs">--resume --enable-third-exit</text>
-  <circle cx="25.42" cy="441.50" r="2.59" fill="#3fb950" stroke="#3fb950" stroke-width="1.2"/>
-  <text x="34.67" y="444.71" textLength="314.50" lengthAdjust="spacingAndGlyphs">2026-12-15 11:52:18 UTC · выполнено · 10 мин 52 с ·</text>
-  <text x="34.67" y="459.31" textLength="222.00" lengthAdjust="spacingAndGlyphs">ревизия 9897cf0e1b6b -&gt; df7eeabd21b9</text>
-  <text x="47.00" y="473.91" fill="#f0f6fc" font-weight="700" textLength="185.00" lengthAdjust="spacingAndGlyphs">--resume --enable-fastest-path</text>
+  <circle cx="25.42" cy="368.50" r="2.59" fill="#3fb950" stroke="#3fb950" stroke-width="1.2"/>
+  <text x="34.67" y="371.71" textLength="308.33" lengthAdjust="spacingAndGlyphs">2027-01-10 12:08:51 UTC · выполнено · 7 мин 26 с ·</text>
+  <text x="34.67" y="386.31" textLength="222.00" lengthAdjust="spacingAndGlyphs">ревизия 367f4fce8d7b -&gt; 954275940075</text>
+  <text x="47.00" y="400.91" fill="#f0f6fc" font-weight="700" textLength="166.50" lengthAdjust="spacingAndGlyphs">--resume --enable-spare-cdn</text>
+  <circle cx="25.42" cy="412.30" r="2.59" fill="#3fb950" stroke="#3fb950" stroke-width="1.2"/>
+  <text x="34.67" y="415.51" textLength="302.17" lengthAdjust="spacingAndGlyphs">2027-01-10 15:40:17 UTC · выполнено · 9 мин 3 с ·</text>
+  <text x="34.67" y="430.11" textLength="222.00" lengthAdjust="spacingAndGlyphs">ревизия 954275940075 -&gt; ecbd7dec501f</text>
+  <text x="47.00" y="444.71" fill="#f0f6fc" font-weight="700" textLength="197.33" lengthAdjust="spacingAndGlyphs">--resume --enable-bucket-channel</text>
+  <circle cx="25.42" cy="456.10" r="2.59" fill="#d29922" stroke="#d29922" stroke-width="1.2"/>
+  <text x="34.67" y="459.31" fill="#d29922" textLength="289.83" lengthAdjust="spacingAndGlyphs">2027-01-11 16:20:09 UTC · прервано · 0 мин 48 с</text>
+  <text x="47.00" y="473.91" fill="#f0f6fc" font-weight="700" textLength="172.67" lengthAdjust="spacingAndGlyphs">--resume --enable-third-exit</text>
+  <circle cx="25.42" cy="485.30" r="2.59" fill="#3fb950" stroke="#3fb950" stroke-width="1.2"/>
+  <text x="34.67" y="488.51" textLength="308.33" lengthAdjust="spacingAndGlyphs">2027-01-11 16:22:30 UTC · выполнено · 19 мин 7 с ·</text>
+  <text x="34.67" y="503.11" textLength="222.00" lengthAdjust="spacingAndGlyphs">ревизия ecbd7dec501f -&gt; d00f19e5f1d5</text>
+  <text x="47.00" y="517.71" fill="#f0f6fc" font-weight="700" textLength="172.67" lengthAdjust="spacingAndGlyphs">--resume --enable-third-exit</text>
+  <circle cx="25.42" cy="529.10" r="2.59" fill="#3fb950" stroke="#3fb950" stroke-width="1.2"/>
+  <text x="34.67" y="532.31" textLength="314.50" lengthAdjust="spacingAndGlyphs">2027-01-12 11:52:18 UTC · выполнено · 10 мин 52 с ·</text>
+  <text x="34.67" y="546.91" textLength="222.00" lengthAdjust="spacingAndGlyphs">ревизия d00f19e5f1d5 -&gt; 6fe6d211970f</text>
+  <text x="47.00" y="561.51" fill="#f0f6fc" font-weight="700" textLength="185.00" lengthAdjust="spacingAndGlyphs">--resume --enable-fastest-path</text>
 </svg>

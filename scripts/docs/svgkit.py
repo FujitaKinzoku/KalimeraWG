@@ -197,7 +197,10 @@ class Svg:
 
     def legend(self, x: float, y: float, items: list[tuple[str, str]], gap: float = 18, max_x: float | None = None,
                row: float = 20) -> float:
-        """Легенда: (вид линии, подпись). Переносится на следующую строку у правого края."""
+        """Легенда: (вид линии, подпись). Переносится на следующую строку у правого края.
+
+        Вид - имя линии, «dot» (точка), «num:N» (номер в кружке) или «box:КЛАСС» (блок).
+        """
         start = x
         limit = max_x if max_x is not None else self.width - 16
         for kind, label in items:
@@ -206,6 +209,8 @@ class Svg:
                 x, y = start, y + row
             if kind.startswith("dot"):
                 self.dot(x + 11, y - 4)
+            elif kind.startswith("num:"):
+                self.number(x + 11, y - 4, int(kind[4:]))
             elif kind.startswith("box:"):
                 self.rect(x, y - 11, 22, 13, kind[4:], 3)
             else:
