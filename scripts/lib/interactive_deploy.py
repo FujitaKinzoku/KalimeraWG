@@ -223,6 +223,28 @@ def ui_width() -> int:
     return max(48, min(100, columns - 1))
 
 
+def say(text: object) -> None:
+    """Напечатать сообщение; в терминале длинная строка переносится по словам.
+
+    Строку длиннее окна терминал переносит на своей границе, посреди слова. Вне
+    терминала (файл, tee, журнал) строка печатается как есть: одной строкой её
+    ищут и сравнивают. Слово длиннее окна (ключ, адрес) не разрывается.
+    """
+    message = str(text)
+    if not sys.stdout.isatty():
+        print(message)
+        return
+    for line in message.split("\n"):
+        if not line.strip():
+            print(line)
+            continue
+        indent = " " * (len(line) - len(line.lstrip(" ")))
+        print("\n".join(textwrap.wrap(
+            line, width=ui_width(), subsequent_indent=indent,
+            replace_whitespace=False, break_long_words=False, break_on_hyphens=False,
+        )))
+
+
 def kalimera_ui() -> deploy_progress.KalimeraUi:
     """Общий стиль вывода KalimeraWG: тот же, что у команд на серверах."""
     return deploy_progress.KalimeraUi(sys.stdout, fancy=color_output_enabled(), width=ui_width())
@@ -1054,7 +1076,7 @@ def inventory_updated(message: str) -> None:
     В общем запуске нескольких функций сообщение печатается после настоящей записи.
     """
     if STAGED_RUN is None:
-        print(message)
+        say(message)
     else:
         STAGED_RUN.notes.append(message)
 
@@ -4761,7 +4783,7 @@ def standby_route_verdict(host: str, port: int, role: str = "резервный 
     назван в сообщениях. Ответ: clean - маршрут чист, accepted - теряет пакеты,
     но владелец настоял, declined - владелец отказался, silent - порт не отвечает.
     """
-    print(
+    say(
         f"Проверка маршрута до {host}: {STANDBY_ROUTE_PROBES} TCP-подключений к порту "
         f"{port}, около 20 секунд..."
     )
@@ -4776,7 +4798,7 @@ def standby_route_verdict(host: str, port: int, role: str = "резервный 
             if lost == 0
             else f"со второй попытки или без ответа {lost} (в пределах нормы)"
         )
-        print(
+        say(
             f"Маршрут до нового сервера: подключений {count}, {verdict}, "
             f"задержка {result['rtt_ms']} мс."
         )
@@ -6513,7 +6535,7 @@ def show_control_key_hint(public_key: Path) -> None:
     сервер уже принимает, либо управляющим ключом каскада, если его указали
     хостеру при создании сервера. Управляющий ключ показывается здесь же.
     """
-    print(
+    say(
         "Если у сервера нет пароля и вход только по SSH-ключу, на вопрос о пароле нажмите Enter и "
         "укажите файл закрытого ключа, которым вы входите на сервер. Пользователь может быть не root."
     )
@@ -6523,12 +6545,14 @@ def show_control_key_hint(public_key: Path) -> None:
         return
     if not line:
         return
-    print(
+    say(
         "Файл не нужен, если на сервере уже стоит управляющий ключ каскада: укажите при создании "
         "сервера этот ключ либо сами допишите его в ~/.ssh/authorized_keys пользователя, и на оба "
         "вопроса нажмите Enter:"
     )
-    print(f"  {line}")
+    # Ключ стоит с начала строки: с отступом он на два знака не помещался в окно
+    # в 100 столбцов и переносился посреди имени.
+    print(line)
 
 
 def ensure_control_key(ssh_private: Path) -> None:
@@ -7007,7 +7031,7 @@ def ask_sudo_password(
     """
     title = f"{label[:1].upper()}{label[1:]}"
     unchanged = first_login_trace(user, key_installed)
-    print(f"{title}: вход по ключу работает, sudo пользователя {user} спрашивает пароль.")
+    say(f"{title}: вход по ключу работает, sudo пользователя {user} спрашивает пароль.")
     for attempt in range(1, LOGIN_ATTEMPTS + 1):
         candidate = prompt_secret(f"Пароль sudo пользователя {user} на {host} (ввод скрыт): ")
         if candidate:
@@ -7075,7 +7099,7 @@ def new_server_login(
             refused = f"{title} не принимает управляющий ключ ({user}@{host}:{port})"
             reason = key_login_refusal(output, user)
         else:
-            print(
+            say(
                 f"{label}: вход вашим ключом и установка управляющего ключа для "
                 f"{user}@{host}:{port} (попытка {attempt}/{LOGIN_ATTEMPTS})..."
             )
@@ -7127,7 +7151,7 @@ def new_server_login(
             f"ssh -i ФАЙЛ_КЛЮЧА -p {port} {user}@{host}. {unchanged}"
         )
     if login_key is not None:
-        print(
+        say(
             f"{label}: управляющий ключ установлен, вход по нему проверен. Файл {login_key.path} "
             "для этого сервера больше не нужен: если он положен на ENTRY для установки, удалите его."
         )

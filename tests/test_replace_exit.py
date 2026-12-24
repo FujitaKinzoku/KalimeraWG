@@ -909,7 +909,8 @@ class KeyLoginTests(ReplaceCase):
         shown = [call.args[0] for call in self.printed.call_args_list if call.args]
         # Ключ, который указывают хостеру, показан до вопроса о пароле.
         self.assertTrue(any("укажите при создании сервера" in line for line in shown))
-        self.assertIn("  pub", shown)
+        # Ключ стоит отдельной строкой с её начала: так он помещается в окно.
+        self.assertIn("pub", shown)
         self.assertTrue(any("вход по управляющему ключу уже работает" in line for line in shown))
 
     def test_no_password_and_no_key_changes_nothing(self) -> None:

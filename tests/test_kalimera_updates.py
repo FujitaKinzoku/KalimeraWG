@@ -99,7 +99,40 @@ def render(role: str, state_dir: Path, xray: Path, lock: Path) -> str:
     return text.replace("[[ $EUID -eq 0 ]] ||", "true ||", 1)
 
 
-def run(role: str, *args: str, **environment: str) -> str:
+def run_on_terminal(argv: list[str], env: dict, columns: int) -> str:
+    """Выполнить команду в псевдотерминале заданной ширины и вернуть его вывод."""
+    import fcntl
+    import pty
+    import struct
+    import termios
+
+    master, slave = pty.openpty()
+    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 40, columns, 0, 0))
+    terminal = {key: value for key, value in env.items() if key != "NO_COLOR"}
+    terminal.update(TERM="xterm", COLUMNS=str(columns), LINES="40")
+    try:
+        process = subprocess.Popen(  # noqa: S603
+            argv, stdin=slave, stdout=slave, stderr=slave, env=terminal, start_new_session=True
+        )
+        os.close(slave)
+        chunks = []
+        while True:
+            try:
+                data = os.read(master, 65536)
+            except OSError:
+                break
+            if not data:
+                break
+            chunks.append(data)
+        code = process.wait()
+    finally:
+        os.close(master)
+    text = b"".join(chunks).decode("utf-8", "replace").replace("\r\n", "\n")
+    assert code == 0, f"exit {code}: {text[-400:]}"
+    return text
+
+
+def run(role: str, *args: str, columns: int = 0, **environment: str) -> str:
     bash = shutil.which("bash")
     if (
         bash is None
@@ -138,12 +171,15 @@ def run(role: str, *args: str, **environment: str) -> str:
         }
         # restore_signals по умолчанию: SIGPIPE у дочерних процессов штатный,
         # как в интерактивном SSH-сеансе.
-        result = subprocess.run(
-            [bash, str(script), *args], capture_output=True, text=True, env=env, check=True
-        )
+        if columns:
+            printed = run_on_terminal([bash, str(script), *args], env, columns)
+        else:
+            printed = subprocess.run(
+                [bash, str(script), *args], capture_output=True, text=True, env=env, check=True
+            ).stdout
         state = (root / "state" / "state").read_text(encoding="utf-8")
         assert oct((root / "state" / "state").stat().st_mode & 0o777) == "0o600", "state not 0600"
-        return result.stdout + "\n#STATE\n" + state
+        return printed + "\n#STATE\n" + state
 
 
 class KernelTests(unittest.TestCase):
@@ -259,6 +295,30 @@ class SummaryTests(unittest.TestCase):
         self.assertIn("WARN kalimera-updates entry: доступно обновлений: 1", plain)
         self.assertIn("→ на ENTRY: kalimera-deploy --resume", plain)
         self.assertNotIn("Доступно обновлений: 1;", plain)
+
+    def test_long_line_is_wrapped_by_words_in_a_terminal(self) -> None:
+        # Строку длиннее окна терминал переносит на своей границе, посреди слова.
+        # В окне терминала программа переносит её сама, по словам, продолжение
+        # стоит под текстом. Вне терминала строка одна, как раньше.
+        hint = (
+            "установится с выпуском KalimeraWG, проверенным с этой версией "
+            "(kalimera-deploy --resume --update-sing-box)"
+        )
+        for columns in (60, 100):
+            with self.subTest(columns=columns):
+                output = run("entry", FAKE_SING_BOX_LATEST="v1.15.0", columns=columns).split("#STATE")[0]
+                lines = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", output).splitlines()
+                # Заголовок и рамка занимают окно целиком; длиннее окна нет ничего.
+                self.assertEqual([line for line in lines if len(line) > columns], [])
+                first = next(index for index, line in enumerate(lines) if line.startswith("INFO sing-box"))
+                last = first + 1
+                while last < len(lines) and lines[last].startswith("     ") and lines[last].strip():
+                    last += 1
+                self.assertGreater(last - first, 1)
+                self.assertTrue(all(len(line) < columns for line in lines[first:last]), lines[first:last])
+                self.assertIn(hint, " ".join(" ".join(lines[first:last]).split()))
+        plain = run("entry", FAKE_SING_BOX_LATEST="v1.15.0").split("#STATE")[0]
+        self.assertEqual(sum(hint in line and line.startswith("INFO sing-box") for line in plain.splitlines()), 1)
 
     def test_terminal_shows_green_box_when_current(self) -> None:
         output = run("exit", KALIMERA_REPORT_STYLE="fancy").split("#STATE")[0]

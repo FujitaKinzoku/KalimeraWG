@@ -2160,12 +2160,50 @@ class TextTests(unittest.TestCase):
             self.assertIn("файл закрытого ключа", lines[0])
             self.assertIn("Пользователь может быть не root", lines[0])
             self.assertIn("укажите при создании сервера", lines[1])
-            self.assertEqual(lines[2], "  ssh-ed25519 AAAAstand control")
+            # Ключ стоит с начала строки: с отступом настоящий ключ не помещался
+            # в окно в 100 столбцов и переносился посреди имени.
+            self.assertEqual(lines[2], "ssh-ed25519 AAAAstand control")
             # Управляющей пары ещё нет: о входе своим ключом сказано всё равно.
             with mock.patch("builtins.print") as printed:
                 deploy.show_control_key_hint(Path(directory) / "absent.pub")
             self.assertEqual(len(printed.call_args_list), 1)
             self.assertIn(HINT, printed.call_args_list[0].args[0])
+
+    def test_long_message_is_wrapped_by_words_in_a_terminal_only(self) -> None:
+        # Строку длиннее окна терминал переносит посреди слова. В терминале
+        # установщик переносит её сам, по словам; в файл и журнал она идёт одной
+        # строкой, как раньше: по тексту её ищут.
+        message = (
+            "резервный EXIT: управляющий ключ установлен, вход по нему проверен. Файл "
+            "/root/.ssh/hoster_ed25519 для этого сервера больше не нужен: если он положен на ENTRY "
+            "для установки, удалите его."
+        )
+        key = "ssh-ed25519 " + "A" * 150 + " control"
+
+        class Stream(io.StringIO):
+            def __init__(self, terminal: bool) -> None:
+                super().__init__()
+                self.terminal = terminal
+
+            def isatty(self) -> bool:
+                return self.terminal
+
+        def shown(text: str, terminal: bool) -> list[str]:
+            with mock.patch.object(deploy.sys, "stdout", Stream(terminal)), \
+                    mock.patch("builtins.print") as printed:
+                deploy.say(text)
+            return [line for call in printed.call_args_list for line in call.args[0].split("\n")]
+
+        for width in (60, 100):
+            with self.subTest(width=width), mock.patch.object(deploy, "ui_width", return_value=width - 1):
+                lines = shown(message, True)
+                self.assertGreater(len(lines), 1)
+                self.assertTrue(all(len(line) < width for line in lines), lines)
+                # Ни одно слово не разорвано, и текст тот же.
+                self.assertEqual(" ".join(lines).split(), message.split())
+                # Слово длиннее окна не режется: его переносит сам терминал.
+                self.assertIn("A" * 150, " ".join(shown(key, True)).split())
+        self.assertEqual(shown(message, False), [message])
 
     def test_wizard_creates_the_control_key_before_it_shows_the_hint(self) -> None:
         section = self.source.index('"БЕЗОПАСНЫЙ ДОСТУП",')
