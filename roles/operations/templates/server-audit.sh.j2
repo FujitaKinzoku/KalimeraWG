@@ -354,7 +354,16 @@ audit_hint() {
         *'параметры клиентских профилей'*)
             hint='без них vpn-user не создаёт клиентов, выданные клиенты работают; на ENTRY: kalimera-deploy --resume' ;;
         *'целостность'*)
-            hint='управляемые файлы изменены вне KalimeraWG; если это сделали не вы - проверьте сервер, иначе на ENTRY: kalimera-deploy --resume' ;;
+            # Deploy заменяет управляемые файлы по ходу работы, а их опись
+            # обновляет в конце. Пока он идёт и после того, как он оборвался,
+            # опись расходится с файлами, и это не чужое вмешательство.
+            if deploy_in_progress; then
+                hint='идёт kalimera-deploy: опись управляемых файлов он обновляет в конце; на ENTRY kalimera-deploy --attach покажет его ход, оборванный продолжит kalimera-deploy --resume'
+            elif [[ -s "$revision_attempt" ]]; then
+                hint='последний kalimera-deploy не дошёл до конца: файлы заменены, их опись не обновлена; на ENTRY: kalimera-deploy --resume'
+            else
+                hint='управляемые файлы изменены вне KalimeraWG; если это сделали не вы - проверьте сервер, иначе на ENTRY: kalimera-deploy --resume'
+            fi ;;
         *'authorized_keys'*)
             hint='ssh-key-audit status, лишний ключ: ssh-key-audit delete SHA256:...' ;;
         *AppArmor*)
@@ -849,6 +858,9 @@ unset SERVER_AUDIT_SECURITY_INTERVAL_SECONDS
 readonly security_state={{ awg_server_audit_security_state_path | default('/run/awg-server-audit.security') | quote }}
 # Отметка идущего deploy: её ставят и снимают site.yml, entry.yml и exit.yml.
 readonly deploy_marker={{ kalimera_deploy_marker_path | default('/run/kalimera-deploy.active') | quote }}
+# Отметка начатого применения ревизии: deploy ставит её в начале и убирает в
+# конце. Она остаётся, когда применение до конца не дошло.
+readonly revision_attempt={{ (kalimera_revision_attempt_path | default('/etc/kalimera/revision-attempt.json')) | quote }}
 # true - срок действует: аудит запустил монитор, и deploy не идёт.
 security_limited=false
 # true - идёт полный аудит для монитора: пройденные проверки запоминаются.

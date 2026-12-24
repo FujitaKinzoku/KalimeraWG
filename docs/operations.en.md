@@ -81,7 +81,7 @@ ENTRY.
 
    ```bash
    sudo git --no-pager -C /root/KalimeraWG fetch origin --tags --force
-   sudo git --no-pager -C /root/KalimeraWG switch --detach v4.1.0
+   sudo git --no-pager -C /root/KalimeraWG switch --detach v4.1.1
    ```
 
 3. **The release on every server.**

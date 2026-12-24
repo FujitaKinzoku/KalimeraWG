@@ -151,10 +151,10 @@ and newer it continues as root by itself, in release 4.0.0 and earlier run
 `sudo -i` first.
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/FujitaKinzoku/KalimeraWG/v4.1.0/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/FujitaKinzoku/KalimeraWG/v4.1.1/install.sh | bash
 ```
 
-The command installs the pinned `v4.1.0` release. The installer asks for the
+The command installs the pinned `v4.1.1` release. The installer asks for the
 server addresses, your public SSH key and the composition of the cascade, then
 configures every server in one run: 20-40 minutes for ENTRY, EXIT and FRONT. If
 SSH drops, the deploy keeps running: `kalimera-deploy --attach` returns to it,
@@ -180,7 +180,7 @@ timing are demo values.
 ```bash
 apt-get -o DPkg::Lock::Timeout=600 update
 apt-get -o DPkg::Lock::Timeout=600 install -y git
-git clone --branch v4.1.0 --depth 1 \
+git clone --branch v4.1.1 --depth 1 \
   https://github.com/FujitaKinzoku/KalimeraWG.git /root/KalimeraWG
 cd /root/KalimeraWG
 ./deploy
@@ -940,7 +940,7 @@ Moving to a new release, on ENTRY:
 
 ```bash
 sudo git --no-pager -C /root/KalimeraWG fetch origin --tags --force
-sudo git --no-pager -C /root/KalimeraWG switch --detach v4.1.0
+sudo git --no-pager -C /root/KalimeraWG switch --detach v4.1.1
 kalimera-deploy --resume
 ```
 
@@ -963,7 +963,7 @@ issued again. The order that keeps a rollback for Xray on any cascade:
    the day release 4.1.0 came out), checks the uplink through the CDN and
    brings the previous version back by itself on failure. A cascade without a
    FRONT does not need this step.
-2. The three commands above: the `v4.1.0` code and `kalimera-deploy --resume`.
+2. The three commands above: the `v4.1.1` code and `kalimera-deploy --resume`.
    The first run upgrades the controller environment to ansible-core 2.21.7 by
    itself: at that minute ENTRY needs access to PyPI and to Galaxy.
 3. Log in to the servers again: an SSH session opened before the update is

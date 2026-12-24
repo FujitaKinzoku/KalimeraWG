@@ -148,7 +148,7 @@ proxy-address add 203.0.113.0/24   # адрес или сеть через ро�
 
 ```bash
 sudo git --no-pager -C /root/KalimeraWG fetch origin --tags --force
-sudo git --no-pager -C /root/KalimeraWG switch --detach v4.1.0
+sudo git --no-pager -C /root/KalimeraWG switch --detach v4.1.1
 kalimera-deploy --resume
 ```
 

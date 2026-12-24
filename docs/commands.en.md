@@ -150,7 +150,7 @@ the gateway work: [security-boundary.md](security-boundary.md) (in Russian).
 
 ```bash
 sudo git --no-pager -C /root/KalimeraWG fetch origin --tags --force
-sudo git --no-pager -C /root/KalimeraWG switch --detach v4.1.0
+sudo git --no-pager -C /root/KalimeraWG switch --detach v4.1.1
 kalimera-deploy --resume
 ```
 

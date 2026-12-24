@@ -45,13 +45,22 @@
   ansible.builtin.meta: flush_handlers
   when: awg_enable_fail2ban | bool
 
+# Этап 5 перезапускает службу, когда изменились её настройки, а она отвечает
+# не сразу: сначала появляется сокет, затем запускается jail sshd. Проверка в ту
+# же секунду получала «Failed to access socket path ... Is fail2ban running?» и
+# останавливала deploy на исправном сервере. Задача ждёт ответа до минуты;
+# службу, которая не поднялась, она находит как раньше, с тем же сообщением.
 - name: "Проверка активной защиты SSH через Fail2Ban"
   ansible.builtin.command:
     argv:
       - /usr/bin/fail2ban-client
       - status
       - sshd
+  register: fail2ban_sshd_status
   changed_when: false
+  retries: 30
+  delay: 2
+  until: fail2ban_sshd_status.rc == 0
   when: awg_enable_fail2ban | bool
 
 - name: Поиск прежних постоянных журналов Fail2Ban

@@ -96,10 +96,10 @@ sudo rm /etc/ssh/sshd_config.d/01-bootstrap.conf && sudo systemctl restart ssh
 `sudo`; в выпуске 4.0.0 и раньше сначала выполните `sudo -i`.
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/FujitaKinzoku/KalimeraWG/v4.1.0/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/FujitaKinzoku/KalimeraWG/v4.1.1/install.sh | bash
 ```
 
-Команда устанавливает закреплённый выпуск `v4.1.0`, а не текущее состояние
+Команда устанавливает закреплённый выпуск `v4.1.1`, а не текущее состояние
 ветки `main`. Установщик спросит адреса и SSH-порты серверов, ваш публичный
 SSH-ключ, режим маршрута для российского трафика, DNS, а также нужны ли
 резервный EXIT, запасной транспорт, FRONT, SOCKS5 и Telegram. Адреса EXIT и
@@ -114,7 +114,7 @@ FRONT указывайте как IPv4, а не DNS-имена. Закрытый
 ```bash
 apt-get -o DPkg::Lock::Timeout=600 update
 apt-get -o DPkg::Lock::Timeout=600 install -y git
-git clone --branch v4.1.0 --depth 1 \
+git clone --branch v4.1.1 --depth 1 \
   https://github.com/FujitaKinzoku/KalimeraWG.git /root/KalimeraWG
 cd /root/KalimeraWG
 ./deploy
@@ -173,7 +173,7 @@ cascade-check
 переменная `KALIMERA_VERSION`:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/FujitaKinzoku/KalimeraWG/v4.1.0/install.sh | KALIMERA_VERSION=v3.12.1 bash
+curl -fsSL https://raw.githubusercontent.com/FujitaKinzoku/KalimeraWG/v4.1.1/install.sh | KALIMERA_VERSION=v3.12.1 bash
 ```
 
 Прежние выпуски остаются доступны по своим тегам на странице
