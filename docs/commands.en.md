@@ -25,7 +25,7 @@ as `kalimera-deploy`: the same `./deploy`, started through `sudo`.
 | VLESS clients (on FRONT) | `vless-user create NAME... cdn`, `list`, `export`, `delete NAME... --yes`; subscriptions: `vless-user subscription NAME...`; reserve cascade for many devices: `vless-user bundle` / `bundle-import`; which devices fetched the current subscription: `vless-user status`; profile set: `vless-user profiles`; the announcement the app shows under the subscription name: `vless-user announce` (`set TEXT`, `preset`, `off`) |
 | Domain routing | `ru-domain add`, `se-domain add`, `entry-domain add` (for VLESS clients too) |
 | Paths to EXIT (on ENTRY) | `exit-path status`, `exit-path check`, `exit-path drill` |
-| Exit through WARP (on EXIT) | `exit-warp status`, `exit-warp check`, `exit-warp off`, `exit-warp on`, `exit-warp transport masque|wireguard|auto` |
+| Exit through WARP (on EXIT) | `exit-warp status`, `exit-warp check`, `exit-warp off`, `exit-warp on`, `exit-warp transport masque\|wireguard\|auto` |
 | Apply the current release again | `kalimera-deploy --resume` |
 | Return to a running deploy (it carries on by itself after an SSH drop) | `kalimera-deploy --attach` |
 | Updates | `kalimera-updates` |
@@ -49,7 +49,7 @@ proxy-address add 203.0.113.0/24   # an address or a network through the Russian
 | Russian proxy | `ru-proxy`, `ru-proxy-set`, `ru-direct-ports`; selected addresses only through the proxy: `proxy-domain add`, `proxy-address add`; trackers and IP checks in one command: `proxy-trackers apply` (`list`, `remove`, `--dry-run`); traffic through the proxy by domain: `ru-proxy traffic`, see [proxy-traffic.md](proxy-traffic.md); sites that SOAX refuses by its own policy go directly from ENTRY by themselves: `ru-proxy refused`, check without changes: `proxy-trackers check`, see [proxy-refusals.md](proxy-refusals.md) |
 | SOAX auto-tuning | `kalimera-deploy --resume --enable-soax-auto`: one stateful SOAX session with a city and an operator and fallback levels; `soax-auto status`, `soax-auto locations`; account balance and how long it lasts: `soax-auto balance`, a Telegram message when it runs low; a separate SOAX package per cascade - the same run with an admin key, see [soax-auto.md](soax-auto.md) and [soax-package.md](soax-package.md) (Russian) |
 | Switching features on | the resilience flags are in the table under ["Modules for your conditions"](../README.en.md#modules-for-your-conditions) on the main page; besides them `kalimera-deploy --resume --enable-ru-proxy`, `--enable-telegram`, `--enable-front-site`. Off: the same names with `--disable-`. Several flags can go into one run: `kalimera-deploy --resume --enable-exit-warp --enable-reverse-probe`; the КОМПОНЕНТЫ section of the `kalimera-status` screen and the "Функции каскада" section of the `kalimera` menu show what is on and what can be switched on |
-| Paths to EXIT (on ENTRY) | `exit-path use primary|standby|third`, `exit-path auto`, `exit-path speed`; set the usual path and keep the automation: `exit-path prefer standby`, back with `exit-path prefer primary`; fastest path: `exit-path prefer auto`; fallback transport: `exit-path transport-drill`, `exit-path retest` |
+| Paths to EXIT (on ENTRY) | `exit-path use primary\|standby\|third`, `exit-path auto`, `exit-path speed`; set the usual path and keep the automation: `exit-path prefer standby`, back with `exit-path prefer primary`; fastest path: `exit-path prefer auto`; fallback transport: `exit-path transport-drill`, `exit-path retest` |
 | Replacing an EXIT: primary, standby or third | `kalimera-deploy --resume --replace-exit [primary\|standby\|third]` (asks for the sudo password; without a name asks which one) |
 | Replacing FRONT | `kalimera-deploy --resume --replace-front` (asks for the sudo password), then `--commit-front-replacement` |
 | A spare CDN | `kalimera-deploy --resume --enable-spare-cdn` (asks for the domain and whether it joins AUTO; "no" keeps it as a cold reserve), `--disable-spare-cdn`; the `-SPARE` profile in the subscription, see [front-relay.md](front-relay.md) (in Russian) |
@@ -150,7 +150,7 @@ the gateway work: [security-boundary.md](security-boundary.md) (in Russian).
 
 ```bash
 sudo git --no-pager -C /root/KalimeraWG fetch origin --tags --force
-sudo git --no-pager -C /root/KalimeraWG switch --detach v4.0.0
+sudo git --no-pager -C /root/KalimeraWG switch --detach v4.1.0
 kalimera-deploy --resume
 ```
 
@@ -164,3 +164,10 @@ end, but without an automatic return. usque (the exit through WARP) comes with
 the release itself, with a plain `kalimera-deploy --resume`.
 `sudo` asks for the `kalimera` password shown at the end of installation;
 `kalimera-deploy --resume` asks for the same password.
+
+Moving from 4.0.0 to 4.1.0 has its own order: first
+`kalimera-deploy --resume --update-xray` still on the previous code, then the
+three commands above, a new SSH session and
+`kalimera-deploy --resume --update-sing-box`. Why, and what to do when the code
+is already updated:
+[operations.en.md](operations.en.md#moving-from-400-to-410).

@@ -40,12 +40,57 @@ Ansible `terminal`.
   </picture>
 </p>
 
-**Устройства.** `vless-user status`: какие устройства уже скачали нынешнюю версию подписки.
+**Устройства.** `vless-user status`: какие профили лежат в подписке каждого устройства и какие устройства уже скачали её нынешнюю версию. На демонстрационном FRONT подключены запасной CDN и канал через бакет, поэтому в наборе есть SPARE и BUCKET.
 
 <p align="center">
   <picture>
     <source media="(max-width: 600px)" srcset="../assets/screen-devices-mobile.svg">
-    <img src="../assets/screen-devices.svg" alt="Терминал: устройства VLESS и состояние их подписок" width="760">
+    <img src="../assets/screen-devices.svg" alt="Терминал: vless-user status показывает устройства VLESS, профили в подписке каждого (AUTO, MAIN, SPARE, BUCKET) и кто уже скачал нынешнюю версию подписки" width="760">
+  </picture>
+</p>
+
+**Функции каскада.** Раздел меню `kalimera`: модули каскада и состояние каждого, ниже - несколько функций одним запуском и замена EXIT.
+
+<p align="center">
+  <picture>
+    <source media="(max-width: 600px)" srcset="../assets/screen-features-mobile.svg">
+    <img src="../assets/screen-features.svg" alt="Терминал: раздел «Функции каскада» меню kalimera: модули каскада и состояние каждого, среди них запасной CDN и аварийный канал VLESS через бакет S3" width="760">
+  </picture>
+</p>
+
+**Канал через бакет.** `vless-user bucket` на FRONT: состояние в холодном резерве, включение на 12 часов, состояние включённого канала и выключение. Это сеанс root (приглашение `#`): администратору `kalimera` оболочка перед включением и выключением говорит, что команде нужен пароль sudo. Хранилище на снимке заменено имитацией S3 ([bucket-channel.md](bucket-channel.md)).
+
+<p align="center">
+  <picture>
+    <source media="(max-width: 600px)" srcset="../assets/screen-bucket-mobile.svg">
+    <img src="../assets/screen-bucket.svg" alt="Терминал: vless-user bucket показывает аварийный канал через бакет S3 в холодном резерве, включает его на 12 часов, показывает состояние включённого канала и выключает его" width="760">
+  </picture>
+</p>
+
+**Первый вход на сервер по ключу.** Подключение резервного EXIT (`kalimera-deploy --resume --enable-standby-exit`), куда хостер пускает пользователя только по SSH-ключу: Enter на вопрос о пароле, файл закрытого ключа, пароль sudo. Сервера на снимке нет: его ответы подставлены ([interactive-deploy.md](interactive-deploy.md#первый-вход-на-сервер-пароль-или-ключ)).
+
+<p align="center">
+  <picture>
+    <source media="(max-width: 600px)" srcset="../assets/screen-install-key-mobile.svg">
+    <img src="../assets/screen-install-key.svg" alt="Терминал: установщик берёт под управление новый сервер, который пускает только по SSH-ключу: пользователь не root, пустой ответ на вопрос о пароле, файл закрытого ключа, установка управляющего ключа каскада и пароль sudo" width="760">
+  </picture>
+</p>
+
+**Ход deploy.** Экран шага `kalimera-deploy --resume`: шаги, текущая задача, счёт задач по серверам, изменения, шкала и путь к журналу. Показан один кадр экрана. Разделы идут в порядке плейбука и названы как в нём, задачи взяты из ролей; счёт задач, изменения, время и процент условные: Ansible на снимке не запускается ([interactive-deploy.md](interactive-deploy.md#ход-deploy-проценты-и-время)).
+
+<p align="center">
+  <picture>
+    <source media="(max-width: 600px)" srcset="../assets/screen-deploy-mobile.svg">
+    <img src="../assets/screen-deploy.svg" alt="Терминал: экран хода deploy: шаг 1 из 4, текущие раздел и задача, счёт задач по серверам, последние изменения, шкала с процентом и оставшимся временем, путь к полному журналу" width="760">
+  </picture>
+</p>
+
+**Обновления.** `kalimera-updates` на EXIT: ядро, AmneziaWG, usque и wgcf. О новой версии usque сказано строкой `INFO`: это сведение, итог проверки от него не меняется.
+
+<p align="center">
+  <picture>
+    <source media="(max-width: 600px)" srcset="../assets/screen-updates-mobile.svg">
+    <img src="../assets/screen-updates.svg" alt="Терминал: kalimera-updates на EXIT: ядро и AmneziaWG актуальны, о новой версии usque сказано как о сведении, закреплённая версия wgcf последняя, итог - всё актуально" width="760">
   </picture>
 </p>
 
@@ -133,7 +178,7 @@ Backspace редактирует строку, Enter корректно обра
 действия всех серверов каскада: заходить на FRONT и EXIT не требуется.
 
 ```text
-KalimeraWG · меню                                                      ENTRY · v4.0.0
+KalimeraWG · меню                                                      ENTRY · v4.1.0
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
 ▌ КАСКАД ────────────────────────────────────────────── связь проверена 16:22:14 UTC
@@ -212,7 +257,7 @@ kalimera-status --cascade --json     # те же сведения для про�
 ```
 
 ```text
-KalimeraWG · карта каскада                                                   ENTRY · v4.0.0
+KalimeraWG · карта каскада                                                   ENTRY · v4.1.0
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
 ▌ ПУТЬ ТРАФИКА ────────────────────────────────────────────────────────────────────── сейчас
@@ -466,7 +511,7 @@ AmneziaWG верен, пока устройство спрашивает DNS у 
 Экран состояния на ENTRY:
 
 ```text
-KalimeraWG · состояние сервера                                         ENTRY · v4.0.0
+KalimeraWG · состояние сервера                                         ENTRY · v4.1.0
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
 ▌ КАСКАД ─────────────────────────────────────────────────────────────────────────────
@@ -719,7 +764,7 @@ root-owned dispatcher. Поэтому `awg-health`, `vpn-user`, `ru-proxy`, DNS 
 ## Полная проверка каскада
 
 `cascade-check` запускается на ENTRY и проверяет весь каскад: сам ENTRY, связи
-ENTRY–EXIT и ENTRY–FRONT, а также отчёты EXIT и FRONT. Команда только читает
+ENTRY-EXIT и ENTRY-FRONT, а также отчёты EXIT и FRONT. Команда только читает
 состояние и ничего не меняет.
 
 - **ENTRY** - `awg-health --strict`, `server-audit`, неисправные службы,

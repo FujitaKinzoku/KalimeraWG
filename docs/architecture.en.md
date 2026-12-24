@@ -51,13 +51,17 @@ tunnels of the others stay closed until they are needed (cold standby).
 </p>
 
 There are three ways to connect, and after ENTRY the route is the same for
-every device.
+every device. The VLESS entry has two reserves: a spare CDN and an emergency
+channel through an S3 bucket (see
+["The VLESS entry: profiles and reserves"](#the-vless-entry-profiles-and-reserves)).
 
 | Path | Transport | When it is needed |
 |---|---|---|
 | device → ENTRY | AmneziaWG 3.1 on UDP/443; the mobile/AWG3+ profile on UDP/8443 | the main path, lowest overhead |
 | device → FRONT → ENTRY | TLS + VLESS/XHTTP on TCP/443 | AmneziaWG is blocked |
 | device → CDN → FRONT → ENTRY | TLS + VLESS/XHTTP on TCP/443 | allowlist mode, while the cloud CDN stays reachable |
+| device → spare CDN → FRONT → ENTRY | TLS + VLESS/XHTTP on TCP/443 | the main CDN is unreachable |
+| device → S3 bucket ← FRONT → ENTRY | objects in the storage, the Xray XDRIVE transport | both the CDN and the direct FRONT address are unreachable; only while the channel is on |
 
 - **Foreign destinations** go through the tunnel to the active EXIT. Websites
   see the EXIT address, or a Cloudflare address with the exit through WARP.
@@ -160,10 +164,83 @@ The scenarios one by one.
 | An EXIT address is blocked | traffic is already on another EXIT; ENTRY names the cause in Telegram, `exit-path status` and `cascade-check`. The server is replaced with `kalimera-deploy --resume --replace-exit`: ENTRY names it with the place (`primary`, `standby`, `third`) | diagnosis in about 5 minutes |
 | No EXIT responds | routing is not changed: foreign traffic is rejected and never leaves from the ENTRY address | immediately |
 | AmneziaWG is blocked for the client | the device connects to FRONT over VLESS, in allowlist mode through a cloud CDN | the profile is issued in advance |
+| The cloud CDN is unreachable | the `-AUTO` profile moves to the spare CDN, then to the reserve cascade, and returns by itself when the main CDN answers again | to the spare CDN usually in 15-30 seconds |
+| Both the CDN and the direct FRONT address are unreachable | the owner switches on the emergency channel through the S3 bucket (`vless-user bucket on`), and the `-BUCKET` profile is picked on the device | by hand; in knock mode the service starts within a minute |
 | FRONT is lost | AmneziaWG is not affected, the AUTO profile moves to the reserve cascade. A new server is installed on the same domain from the copy on ENTRY with `kalimera-deploy --resume --restore-front`: profiles and subscription links stay the same | the time it takes to install the new server after the A record is changed |
 
 Details (in Russian): [standby-exit.md](standby-exit.md),
 [fallback-transport.md](fallback-transport.md).
+
+## The VLESS entry: profiles and reserves
+
+<p align="center">
+  <picture>
+    <source media="(max-width: 600px)" srcset="../assets/entry-paths-en-mobile.svg">
+    <img src="../assets/entry-paths-en.svg" alt="Device entry paths: AmneziaWG straight to ENTRY and the -MAIN profile are picked in the app; the -AUTO profile switches by itself, in order, between the cloud CDN, the spare CDN and the reserve cascade; the -BUCKET and -RESERVE-BUCKET profiles of the emergency channel through an S3 bucket are picked by hand only" width="760">
+  </picture>
+</p>
+
+One subscription link brings all the VLESS profiles of a device, and the app
+updates the subscription by itself, from inside the tunnel.
+
+- **`-MAIN`** is this cascade: through the cloud CDN or directly to FRONT,
+  depending on the mode of the device.
+- **`-AUTO`** walks the paths in order: the main CDN, the spare CDN, the reserve
+  cascades. It checks the paths every 10 seconds, excludes a path after two
+  failed checks out of three and returns to an earlier one by itself when it
+  answers again. The profile is in the subscription when the cascade has a
+  spare CDN in `-AUTO` or a reserve cascade.
+- **`-SPARE`** is this cascade through the spare CDN: one more CDN resource
+  with the same origin. A request arrives at the same FRONT, and the external
+  address does not change. The spare CDN can be left in cold reserve: then it
+  is not part of `-AUTO`, phones do not probe it, and the profile is picked in
+  the app (`--enable-spare-cdn`,
+  [front-relay.md](front-relay.md#запасной-cdn), in Russian).
+- **`-RESERVE`** is the reserve cascade with its own FRONT and ENTRY; the
+  external address is different.
+- **`-BUCKET` and `-RESERVE-BUCKET`** are the emergency channel through an S3
+  bucket, of this cascade and of the reserve one. They are not part of `-AUTO`
+  and connect only while the channel is on.
+
+**The cloud CDN is unreachable**
+
+<p align="center">
+  <picture>
+    <source media="(max-width: 600px)" srcset="../assets/fail-cdn-en-mobile.svg">
+    <img src="../assets/fail-cdn-en.svg" alt="The cloud CDN is unreachable: usually within 15-30 seconds the -AUTO profile moves to the spare CDN, then to the reserve cascade, and when no path answers the owner switches on the channel through the S3 bucket and the -BUCKET profile is picked on the device; when the CDN is back the device returns to -AUTO and the channel is switched off" width="760">
+  </picture>
+</p>
+
+**The emergency channel through an S3 bucket**
+
+<p align="center">
+  <picture>
+    <source media="(max-width: 600px)" srcset="../assets/bucket-en-mobile.svg">
+    <img src="../assets/bucket-en.svg" alt="Emergency channel through an S3 bucket: unlike the ordinary VLESS entry, where the phone connects to FRONT directly or through a cloud CDN, the phone with the -BUCKET profile and a separate Xray service on FRONT talk to the storage only and never connect to each other, and the access key is kept in the Vault on ENTRY, on FRONT and in the device profile" width="760">
+  </picture>
+</p>
+
+The channel is the last reserve of the entry: for the case when both the CDN
+and the direct FRONT address are unreachable while the object storage itself is
+open. The phone and FRONT never connect to each other: both write objects to
+the bucket and read them. FRONT runs a separate Xray service for this
+(`kalimera-bucket.service`) that opens no port and polls the bucket itself;
+from there traffic goes to ENTRY as usual. The channel is slower than a CDN and
+costs storage requests, so it is set up in advance (`--enable-bucket-channel`)
+and lies in cold reserve: the service is stopped, and FRONT sends no request to
+the storage (in knock mode, one list request a minute).
+
+<p align="center">
+  <picture>
+    <source media="(max-width: 600px)" srcset="../assets/bucket-modes-en-mobile.svg">
+    <img src="../assets/bucket-modes-en.svg" alt="Modes of the emergency channel: in cold reserve the service is stopped and FRONT does not touch the storage; the channel is switched on with vless-user bucket on, for a set time with --hours, or by a phone knock that FRONT notices by reading the folder list every 60 seconds; switching off stops the service and cleans the bucket folder" width="760">
+  </picture>
+</p>
+
+The channel is switched on with a command on FRONT or from ENTRY, for a set
+time or by a phone knock; switching off stops the service and cleans the bucket
+folder. Connecting, the commands, the cost and the limits:
+[bucket-channel.md](bucket-channel.md) (in Russian).
 
 ## Internet exit
 
@@ -312,9 +389,14 @@ Russian).
   </picture>
 </p>
 
-One thing stays manual: a lost ENTRY is restored on a new server with the same
-public address from the encrypted copy that is saved to EXIT and FRONT once a
-day ([operations.en.md](operations.en.md)).
+The owner's command is needed when a server is lost. A lost EXIT (primary,
+standby or third) and a lost FRONT are replaced by a new server with one
+command on ENTRY: `kalimera-deploy --resume --replace-exit` and
+`kalimera-deploy --resume --restore-front`
+([operations.en.md](operations.en.md#losing-an-exit-or-front)). A lost ENTRY is
+restored on a new server with the same public address from the encrypted copy
+that is saved to EXIT and FRONT once a day
+([operations.en.md](operations.en.md#losing-entry)).
 
 ## What "one system" means
 
@@ -324,7 +406,7 @@ day ([operations.en.md](operations.en.md)).
 | One configuration model | one inventory and Vault on ENTRY, the layers "cascade, role, server", a revision for every run | `kalimera-settings layers`, `kalimera-deploy --journal` |
 | State is available from one interface | the cascade map: the traffic path, the links, one line per server, a summary | `kalimera`, `kalimera-status --cascade`, `cascade-check` |
 | Individual servers stay manageable | commands of any server are typed on ENTRY; a server keeps its own commands and local changes, which show up as differences | `kalimera-on SERVER COMMAND`, `kalimera-settings` |
-| Network paths are redundant | up to three EXIT, the fallback transport inside TLS, the fallback entry through FRONT and a CDN | `exit-path status` |
+| Network paths are redundant | up to three EXIT, the fallback transport inside TLS, the fallback entry through FRONT and a CDN, a spare CDN and the emergency channel through an S3 bucket | `exit-path status`, `vless-user status`, `vless-user bucket` |
 | Faults are detected automatically | the path selector, the WARP and kernel watchdogs, self-diagnosis every 5 minutes, the full cascade check | `cascade-check`, Telegram |
 | Recovery uses built-in mechanisms | moving to another path or transport, the direct exit instead of WARP, self-healing, a reboot with safety guards | `self-heal status`, `cascade-reboot status` |
 | A failure of the management interface does not stop traffic | the controller runs on demand; traffic does not depend on it | - |
@@ -378,6 +460,7 @@ The following is not implemented and is not claimed by the current release:
 | VLESS subscriptions | AUTO, MAIN and RESERVE sets, the bundle of reserves between two cascades, the download mark |
 | Uplink through a CDN | the `packet-up` check with about 23 KB of headers |
 | Deploy screen and commands | the new deploy screen and the common style of command output on a running cascade |
+| Moving to release 4.1.0 | one working cascade with three EXIT servers and a FRONT behind a cloud CDN was moved to the release code: the deploy on ansible-core 2.21.7, `cascade-check` without warnings or failures, Xray 26.12.22 on FRONT, sing-box 1.14.11 on ENTRY, MASQUE on usque 4.3.0 on an EXIT |
 
 Not yet run on real servers: a clean installation with every feature in one
 run, replacing the primary EXIT, a complete restore of ENTRY, a move to the cold
@@ -387,3 +470,12 @@ source port, a switch away from a path on real packet loss, the
 `exit-path prefer` command, and the reverse probe on a real path failure. The table records scenarios that actually passed and does not
 guarantee identical behaviour across carriers, hosting providers and client
 versions.
+
+About release 4.1.0. The check of the working cascade did not include a device
+on VLESS, an Xray rollback, the bucket channel or replacing servers. A first
+installation, replacing an EXIT and restoring FRONT have not been run on real
+servers with ansible-core 2.21. The first login to a server with an SSH key has
+not been verified at a real hosting provider: it was verified on a test stand
+with real ssh, sshd and ssh-agent. The emergency channel through the bucket was
+verified on a test stand with real Xray and an S3 imitation; it has not been
+verified with a real storage or with an app on a phone.
