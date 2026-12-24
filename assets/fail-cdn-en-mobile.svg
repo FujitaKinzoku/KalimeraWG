@@ -1,0 +1,206 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="390" height="773" viewBox="0 0 390 773" role="img" aria-labelledby="title desc">
+  <title id="title">The cloud CDN is unreachable for the device</title>
+  <desc id="desc">-AUTO walks the spare paths by itself; the last reserve, the bucket channel, is switched on by the owner. 1. -AUTO sends traffic through the main CDN. 2. The main CDN stops answering the device. 3. Two checks out of three failed: the spare CDN. 4. The spare CDN is excluded too: the reserve cascade. 5. No path answers: the owner switches the channel on, -BUCKET is picked on the device. 6. The CDN is back: -AUTO is picked on the device again, the channel is switched off by command.</desc>
+  <style>
+    text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans", Helvetica, Arial, sans-serif; }
+    .l { fill: none; stroke-linecap: round; stroke-linejoin: round; }
+    .bg { fill:#ffffff; stroke:#d0d7de; }
+    .zone { fill:#f6f8fa; stroke:#d8dee4; }
+    .node { fill:#ffffff; stroke:#afb8c1; stroke-width:1.5; }
+    .core { fill:#ddf4ff; stroke:#0969da; stroke-width:2; }
+    .exit { fill:#dafbe1; stroke:#1a7f37; stroke-width:2; }
+    .cold { fill:#ffffff; stroke:#1a7f37; stroke-width:2; stroke-dasharray:7 5; }
+    .res { fill:#fff8c5; stroke:#9a6700; stroke-width:1.5; }
+    .opt { fill:#fbefff; stroke:#8250df; stroke-width:1.5; stroke-dasharray:5 4; }
+    .ctl { fill:#fff1e5; stroke:#bc4c00; stroke-width:1.5; }
+    .bad { fill:#ffebe9; stroke:#cf222e; stroke-width:1.5; }
+    .head { fill:#eaeef2; stroke:#d0d7de; }
+    .t-title { fill:#1f2328; font-size:19px; font-weight:600; }
+    .t-sub { fill:#59636e; font-size:13.5px; }
+    .t-zone { fill:#59636e; font-size:11.5px; font-weight:600; letter-spacing:1px; }
+    .t-name { fill:#1f2328; font-size:15px; font-weight:600; }
+    .t-det { fill:#59636e; font-size:12.5px; }
+    .t-txt { fill:#1f2328; font-size:12.5px; }
+    .t-lab { fill:#59636e; font-size:12px; font-weight:600; }
+    .t-cmd { fill:#1f2328; font-size:12.5px; font-weight:600; font-family:ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    .t-num { fill:#ffffff; font-size:11.5px; font-weight:700; }
+    .num { fill:#59636e; }
+    .t-main { fill:#0969da; font-size:12px; font-weight:600; }
+    .t-tun { fill:#1a7f37; font-size:12px; font-weight:600; }
+    .t-res { fill:#9a6700; font-size:12px; font-weight:600; }
+    .t-opt { fill:#8250df; font-size:12px; font-weight:600; }
+    .t-ctl { fill:#bc4c00; font-size:12px; font-weight:600; }
+    .t-bad { fill:#cf222e; font-size:12px; font-weight:600; }
+    .l-main { stroke:#0969da; }
+    .l-tun { stroke:#1a7f37; }
+    .l-cold { stroke:#1a7f37; stroke-dasharray:7 5; }
+    .l-res { stroke:#9a6700; stroke-dasharray:2 6; }
+    .l-opt { stroke:#8250df; stroke-dasharray:5 5; }
+    .l-ctl { stroke:#bc4c00; }
+    .l-ctld { stroke:#bc4c00; stroke-dasharray:4 4; }
+    .l-plain { stroke:#59636e; }
+    .l-bad { stroke:#cf222e; stroke-dasharray:6 5; }
+    .l-idle { stroke:#afb8c1; stroke-dasharray:3 6; }
+    .h-main { fill:#0969da; }
+    .h-tun { fill:#1a7f37; }
+    .h-cold { fill:#1a7f37; }
+    .h-res { fill:#9a6700; }
+    .h-opt { fill:#8250df; }
+    .h-ctl { fill:#bc4c00; }
+    .h-ctld { fill:#bc4c00; }
+    .h-plain { fill:#59636e; }
+    .b-run { fill:#1a7f37; }
+    .b-open { fill:#dafbe1; stroke:#1a7f37; stroke-width:1.5; }
+    .b-slow { fill:#fff8c5; stroke:#9a6700; stroke-width:1.5; }
+    .core-chip { fill:#ddf4ff; stroke:#0969da; stroke-width:1.5; }
+    .t-on { fill:#ffffff; font-size:12px; font-weight:600; }
+    .halo { paint-order:stroke; stroke:#f6f8fa; stroke-width:4px; }
+    .t-chip { fill:#1f2328; font-size:12.5px; }
+    .t-lane { fill:#1f2328; font-size:13px; font-weight:600; }
+    .b-bad { fill:#ffebe9; stroke:#cf222e; stroke-width:1.5; stroke-dasharray:6 5; }
+    .dot-ctl { fill:#bc4c00; stroke:#ffffff; stroke-width:1.5; }
+    .tick { stroke:#afb8c1; stroke-width:1; stroke-dasharray:2 4; }
+    @media (prefers-color-scheme: dark) {
+      .bg { fill:#0d1117; stroke:#30363d; }
+      .zone { fill:#151b23; stroke:#30363d; }
+      .node { fill:#161b22; stroke:#3d444d; }
+      .core { fill:#121d2f; stroke:#4493f8; }
+      .exit { fill:#12261e; stroke:#3fb950; }
+      .cold { fill:#0d1117; stroke:#3fb950; }
+      .res { fill:#272115; stroke:#d29922; }
+      .opt { fill:#1f1630; stroke:#a371f7; }
+      .ctl { fill:#2a1a0c; stroke:#f0883e; }
+      .bad { fill:#2c1416; stroke:#f85149; }
+      .head { fill:#1c2128; stroke:#30363d; }
+      .t-title { fill:#f0f6fc; }
+      .t-sub { fill:#9198a1; }
+      .t-zone { fill:#9198a1; }
+      .t-name { fill:#f0f6fc; }
+      .t-det { fill:#9198a1; }
+      .t-txt { fill:#e6edf3; }
+      .t-lab { fill:#9198a1; }
+      .t-cmd { fill:#f0f6fc; }
+      .t-num { fill:#0d1117; }
+      .num { fill:#9198a1; }
+      .t-main { fill:#4493f8; }
+      .t-tun { fill:#3fb950; }
+      .t-res { fill:#d29922; }
+      .t-opt { fill:#a371f7; }
+      .t-ctl { fill:#f0883e; }
+      .t-bad { fill:#f85149; }
+      .l-main { stroke:#4493f8; }
+      .l-tun { stroke:#3fb950; }
+      .l-cold { stroke:#3fb950; }
+      .l-res { stroke:#d29922; }
+      .l-opt { stroke:#a371f7; }
+      .l-ctl { stroke:#f0883e; }
+      .l-ctld { stroke:#f0883e; }
+      .l-plain { stroke:#9198a1; }
+      .l-bad { stroke:#f85149; }
+      .l-idle { stroke:#484f58; }
+      .h-main { fill:#4493f8; }
+      .h-tun { fill:#3fb950; }
+      .h-cold { fill:#3fb950; }
+      .h-res { fill:#d29922; }
+      .h-opt { fill:#a371f7; }
+      .h-ctl { fill:#f0883e; }
+      .h-ctld { fill:#f0883e; }
+      .h-plain { fill:#9198a1; }
+      .b-run { fill:#3fb950; }
+      .b-open { fill:#12261e; stroke:#3fb950; }
+      .b-slow { fill:#272115; stroke:#d29922; }
+      .core-chip { fill:#121d2f; stroke:#4493f8; }
+      .t-on { fill:#0d1117; }
+      .halo { stroke:#151b23; }
+      .t-chip { fill:#e6edf3; }
+      .t-lane { fill:#f0f6fc; }
+      .b-bad { fill:#2c1416; stroke:#f85149; }
+      .dot-ctl { fill:#f0883e; stroke:#0d1117; }
+      .tick { stroke:#484f58; }
+    }
+  </style>
+  <defs><marker id="a-main" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="h-main"/></marker><marker id="a-tun" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="h-tun"/></marker><marker id="a-cold" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="h-cold"/></marker><marker id="a-res" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="h-res"/></marker><marker id="a-opt" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="h-opt"/></marker><marker id="a-ctl" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="h-ctl"/></marker><marker id="a-ctld" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="h-ctld"/></marker><marker id="a-plain" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="h-plain"/></marker></defs>
+  <rect x="0.5" y="0.5" width="389" height="772" rx="10" class="bg"/>
+  <text x="16" y="28" class="t-title">The cloud CDN is unreachable for the</text>
+  <text x="16" y="53.08" class="t-title">device</text>
+  <text x="16" y="74.16" class="t-sub">-AUTO walks the spare paths by itself; the last reserve,</text>
+  <text x="16" y="91.98" class="t-sub">the bucket channel, is switched on by the owner.</text>
+  <rect x="10" y="111.8" width="370" height="258" rx="10" class="zone"/>
+  <circle cx="49.1667" cy="131.8" r="9" class="num"/>
+  <text x="49.1667" y="135.8" class="t-num" text-anchor="middle">1</text>
+  <circle cx="107.5" cy="131.8" r="9" class="num"/>
+  <text x="107.5" y="135.8" class="t-num" text-anchor="middle">2</text>
+  <circle cx="165.833" cy="131.8" r="9" class="num"/>
+  <text x="165.833" y="135.8" class="t-num" text-anchor="middle">3</text>
+  <circle cx="224.167" cy="131.8" r="9" class="num"/>
+  <text x="224.167" y="135.8" class="t-num" text-anchor="middle">4</text>
+  <circle cx="282.5" cy="131.8" r="9" class="num"/>
+  <text x="282.5" y="135.8" class="t-num" text-anchor="middle">5</text>
+  <circle cx="340.833" cy="131.8" r="9" class="num"/>
+  <text x="340.833" y="135.8" class="t-num" text-anchor="middle">6</text>
+  <path d="M78.3333,121.8 L78.3333,361.8" class="tick" fill="none"/>
+  <path d="M136.667,121.8 L136.667,361.8" class="tick" fill="none"/>
+  <path d="M195,121.8 L195,361.8" class="tick" fill="none"/>
+  <path d="M253.333,121.8 L253.333,361.8" class="tick" fill="none"/>
+  <path d="M311.667,121.8 L311.667,361.8" class="tick" fill="none"/>
+  <rect x="22" y="171.8" width="54.3333" height="22" rx="5" class="b-run"/>
+  <rect x="80.3333" y="171.8" width="229.333" height="22" rx="5" class="b-bad"/>
+  <rect x="313.667" y="171.8" width="54.3333" height="22" rx="5" class="b-run"/>
+  <rect x="22" y="225.8" width="112.667" height="22" rx="5" class="b-open"/>
+  <rect x="138.667" y="225.8" width="54.3333" height="22" rx="5" class="b-run"/>
+  <rect x="197" y="225.8" width="112.667" height="22" rx="5" class="b-bad"/>
+  <rect x="313.667" y="225.8" width="54.3333" height="22" rx="5" class="b-open"/>
+  <rect x="22" y="279.8" width="171" height="22" rx="5" class="b-open"/>
+  <rect x="197" y="279.8" width="54.3333" height="22" rx="5" class="b-run"/>
+  <rect x="255.333" y="279.8" width="54.3333" height="22" rx="5" class="b-bad"/>
+  <rect x="313.667" y="279.8" width="54.3333" height="22" rx="5" class="b-open"/>
+  <path d="M24,344.8 L249.333,344.8" class="l l-idle" stroke-width="2.2"/>
+  <rect x="255.333" y="333.8" width="54.3333" height="22" rx="5" class="b-run"/>
+  <path d="M315.667,344.8 L366,344.8" class="l l-idle" stroke-width="2.2"/>
+  <path d="M136.667,193.8 L136.667,225.8" class="l l-main" stroke-width="2.6" marker-end="url(#a-main)"/>
+  <path d="M195,247.8 L195,279.8" class="l l-main" stroke-width="2.6" marker-end="url(#a-main)"/>
+  <path d="M253.333,301.8 L253.333,333.8" class="l l-main" stroke-width="2.6" marker-end="url(#a-main)"/>
+  <path d="M311.667,333.8 L311.667,193.8" class="l l-main" stroke-width="2.6" marker-end="url(#a-main)"/>
+  <text x="22" y="165.8" class="t-lab halo">Main CDN</text>
+  <text x="22" y="219.8" class="t-lab halo">Spare CDN</text>
+  <text x="22" y="273.8" class="t-lab halo">Reserve cascade</text>
+  <text x="22" y="327.8" class="t-lab halo">S3 bucket</text>
+  <circle cx="26" cy="389.8" r="9" class="num"/>
+  <text x="26" y="393.8" class="t-num" text-anchor="middle">1</text>
+  <text x="44" y="393.8" class="t-det">-AUTO sends traffic through the main CDN.</text>
+  <circle cx="26" cy="411.3" r="9" class="num"/>
+  <text x="26" y="415.3" class="t-num" text-anchor="middle">2</text>
+  <text x="44" y="415.3" class="t-det">The main CDN stops answering the device.</text>
+  <circle cx="26" cy="432.8" r="9" class="num"/>
+  <text x="26" y="436.8" class="t-num" text-anchor="middle">3</text>
+  <text x="44" y="436.8" class="t-det">15-30 s. Two checks out of three failed: the spare CDN.</text>
+  <circle cx="26" cy="454.3" r="9" class="num"/>
+  <text x="26" y="458.3" class="t-num" text-anchor="middle">4</text>
+  <text x="44" y="458.3" class="t-det">The spare CDN is excluded too: the reserve cascade.</text>
+  <circle cx="26" cy="475.8" r="9" class="num"/>
+  <text x="26" y="479.8" class="t-num" text-anchor="middle">5</text>
+  <text x="44" y="479.8" class="t-det">No path answers: the owner switches the channel on,</text>
+  <text x="44" y="496.3" class="t-det">-BUCKET is picked on the device.</text>
+  <circle cx="26" cy="513.8" r="9" class="num"/>
+  <text x="26" y="517.8" class="t-num" text-anchor="middle">6</text>
+  <text x="44" y="517.8" class="t-det">The CDN is back: -AUTO is picked on the device again,</text>
+  <text x="44" y="534.3" class="t-det">the channel is switched off by command.</text>
+  <rect x="16" y="556.8" width="22" height="13" rx="3" class="b-run"/>
+  <text x="46" y="567.8" class="t-det">carries traffic</text>
+  <rect x="138.5" y="556.8" width="22" height="13" rx="3" class="b-open"/>
+  <text x="168.5" y="567.8" class="t-det">probed by the -AUTO profile</text>
+  <rect x="16" y="576.8" width="22" height="13" rx="3" class="b-bad"/>
+  <text x="46" y="587.8" class="t-det">unreachable</text>
+  <path d="M129.75,583.8 L151.75,583.8" class="l l-idle" stroke-width="2.2"/>
+  <text x="159.75" y="587.8" class="t-det">cold reserve: the service is stopped</text>
+  <path d="M16,603.8 L38,603.8" class="l l-main" stroke-width="2.2"/>
+  <text x="46" y="607.8" class="t-det">traffic moves</text>
+  <text x="16" y="632.8" class="t-det">When the main CDN answers again, -AUTO returns to it by</text>
+  <text x="16" y="649.3" class="t-det">itself. A spare CDN kept in cold reserve is not part of -AUTO:</text>
+  <text x="16" y="665.8" class="t-det">the -SPARE profile is then picked in the app.</text>
+  <text x="16" y="687.3" class="t-det">The bucket channel is not part of -AUTO. It is switched on</text>
+  <text x="16" y="703.8" class="t-det">with vless-user bucket on on FRONT, or kalimera-on front</text>
+  <text x="16" y="720.3" class="t-det">vless-user bucket on from ENTRY, and off with bucket off. In</text>
+  <text x="16" y="736.8" class="t-det">“knock” mode a connection with the -BUCKET profile wakes</text>
+  <text x="16" y="753.3" class="t-det">the channel by itself.</text>
+</svg>

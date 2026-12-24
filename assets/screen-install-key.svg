@@ -1,0 +1,47 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="589" viewBox="0 0 760 589" role="img" aria-labelledby="title">
+  <title id="title">Первый вход на новый сервер по SSH-ключу от пользователя с sudo: вопросы установщика</title>
+  <style>text { font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", "DejaVu Sans Mono", monospace; font-size: 12.13px; fill: #e6edf3; white-space: pre; } .bar { font-size: 12px; fill: #8b949e; }</style>
+  <rect x="0.5" y="0.5" width="759" height="588" rx="10" fill="#0d1117" stroke="#30363d"/>
+  <path d="M0.5,30 L759.5,30" stroke="#30363d" fill="none"/>
+  <path d="M10.5,0.5 H749.5 A10,10 0 0 1 759.5,10.5 V30 H0.5 V10.5 A10,10 0 0 1 10.5,0.5 z" fill="#161b22"/>
+  <circle cx="22" cy="15.0" r="4.5" fill="#484f58"/><circle cx="38" cy="15.0" r="4.5" fill="#484f58"/><circle cx="54" cy="15.0" r="4.5" fill="#484f58"/>
+  <text x="380.0" y="19.0" text-anchor="middle" class="bar">kalimera-deploy --resume --enable-standby-exit</text>
+  <rect x="16.00" y="46.07" width="3.64" height="13.09" fill="#bc8cff"/>
+  <text x="30.56" y="56.40" fill="#39c5cf" font-weight="700" textLength="291.20" lengthAdjust="spacingAndGlyphs">РЕЗЕРВНЫЙ EXIT: ВТОРОЙ ЗАРУБЕЖНЫЙ СЕРВЕР</text>
+  <path d="M329.04,52.61 L736.72,52.61" stroke="#8b949e" stroke-width="1" fill="none"/>
+  <text x="30.56" y="73.62" textLength="473.20" lengthAdjust="spacingAndGlyphs">ENTRY держит туннель до обоих серверов и сам переводит зарубежный</text>
+  <text x="30.56" y="90.84" textLength="480.48" lengthAdjust="spacingAndGlyphs">трафик на резервный, когда основной перестаёт отвечать. Клиентские</text>
+  <text x="30.56" y="108.06" textLength="495.04" lengthAdjust="spacingAndGlyphs">конфиги не меняются. Сервер должен быть у другого хостера и в другой</text>
+  <text x="30.56" y="125.28" textLength="342.16" lengthAdjust="spacingAndGlyphs">сети, чем основной EXIT, с чистой Ubuntu 24.04.</text>
+  <text x="30.56" y="142.50" textLength="509.60" lengthAdjust="spacingAndGlyphs">Учётные записи на нём будут те же, что на основном EXIT: вход kalimera</text>
+  <text x="30.56" y="159.72" textLength="524.16" lengthAdjust="spacingAndGlyphs">по тому же SSH-ключу и с тем же паролем sudo. Новый пароль не создаётся.</text>
+  <path d="M19.64,168.50 L23.06,173.15 L19.64,177.80 L16.22,173.15 z" fill="#39c5cf"/>
+  <text x="30.56" y="176.94" textLength="371.28" lengthAdjust="spacingAndGlyphs">IP-адрес или DNS-имя резервного EXIT: 198.51.100.40</text>
+  <path d="M19.64,185.72 L23.06,190.37 L19.64,195.02 L16.22,190.37 z" fill="#39c5cf"/>
+  <text x="30.56" y="194.16" textLength="342.16" lengthAdjust="spacingAndGlyphs">Пользователь SSH резервного EXIT [root]: ubuntu</text>
+  <path d="M19.64,202.94 L23.06,207.59 L19.64,212.24 L16.22,207.59 z" fill="#39c5cf"/>
+  <text x="30.56" y="211.38" textLength="276.64" lengthAdjust="spacingAndGlyphs">Текущий SSH-порт резервного EXIT [22]:</text>
+  <path d="M19.64,220.16 L23.06,224.81 L19.64,229.46 L16.22,224.81 z" fill="#39c5cf"/>
+  <text x="30.56" y="228.60" textLength="371.28" lengthAdjust="spacingAndGlyphs">Новый управляемый SSH-порт резервного EXIT [56777]:</text>
+  <text x="16.00" y="245.82" textLength="698.88" lengthAdjust="spacingAndGlyphs">Если у сервера нет пароля и вход только по SSH-ключу, на вопрос о пароле нажмите Enter и укажите</text>
+  <text x="16.00" y="263.04" textLength="611.52" lengthAdjust="spacingAndGlyphs">файл закрытого ключа, которым вы входите на сервер. Пользователь может быть не root.</text>
+  <text x="16.00" y="280.26" textLength="691.60" lengthAdjust="spacingAndGlyphs">Файл не нужен, если на сервере уже стоит управляющий ключ каскада: укажите при создании сервера</text>
+  <text x="16.00" y="297.48" textLength="698.88" lengthAdjust="spacingAndGlyphs">этот ключ либо сами допишите его в ~/.ssh/authorized_keys пользователя, и на оба вопроса нажмите</text>
+  <text x="16.00" y="314.70" textLength="43.68" lengthAdjust="spacingAndGlyphs">Enter:</text>
+  <text x="16.00" y="331.92" textLength="720.72" lengthAdjust="spacingAndGlyphs">ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDemoKeyDemoKeyDemoKeyDemoKeyDemoKeyDemoKeyD awg-iac-production</text>
+  <text x="16.00" y="349.14" textLength="487.76" lengthAdjust="spacingAndGlyphs">Пароль SSH резервного EXIT (ввод скрыт; Enter - вход по SSH-ключу):</text>
+  <path d="M19.64,357.92 L23.06,362.57 L19.64,367.22 L16.22,362.57 z" fill="#39c5cf"/>
+  <text x="30.56" y="366.36" textLength="713.44" lengthAdjust="spacingAndGlyphs">Файл закрытого SSH-ключа для входа на этот сервер (Enter - на сервере уже стоит управляющий ключ):</text>
+  <text x="23.28" y="383.58" textLength="152.88" lengthAdjust="spacingAndGlyphs">~/.ssh/hoster_ed25519</text>
+  <text x="16.00" y="400.80" textLength="626.08" lengthAdjust="spacingAndGlyphs">Проверка маршрута до 198.51.100.40: 100 TCP-подключений к порту 22, около 20 секунд...</text>
+  <text x="16.00" y="418.02" textLength="589.68" lengthAdjust="spacingAndGlyphs">Маршрут до нового сервера: подключений 100, все с первой попытки, задержка 90 мс.</text>
+  <text x="16.00" y="435.24" textLength="669.76" lengthAdjust="spacingAndGlyphs">резервный EXIT: вход вашим ключом и установка управляющего ключа для ubuntu@198.51.100.40:22</text>
+  <text x="16.00" y="452.46" textLength="116.48" lengthAdjust="spacingAndGlyphs">(попытка 1/3)...</text>
+  <text x="16.00" y="469.68" textLength="713.44" lengthAdjust="spacingAndGlyphs">резервный EXIT: управляющий ключ установлен, вход по нему проверен. Файл /root/.ssh/hoster_ed25519</text>
+  <text x="16.00" y="486.90" textLength="633.36" lengthAdjust="spacingAndGlyphs">для этого сервера больше не нужен: если он положен на ENTRY для установки, удалите его.</text>
+  <text x="16.00" y="504.12" textLength="604.24" lengthAdjust="spacingAndGlyphs">Резервный EXIT: вход по ключу работает, sudo пользователя ubuntu спрашивает пароль.</text>
+  <text x="16.00" y="521.34" textLength="451.36" lengthAdjust="spacingAndGlyphs">Пароль sudo пользователя ubuntu на 198.51.100.40 (ввод скрыт):</text>
+  <text x="16.00" y="538.56" textLength="269.36" lengthAdjust="spacingAndGlyphs">резервный EXIT: пароль sudo проверен.</text>
+  <text x="16.00" y="555.78" textLength="720.72" lengthAdjust="spacingAndGlyphs">Production inventory обновлён: добавлен резервный EXIT (198.51.100.40); он будет установлен текущим</text>
+  <text x="16.00" y="573.00" textLength="50.96" lengthAdjust="spacingAndGlyphs">deploy.</text>
+</svg>

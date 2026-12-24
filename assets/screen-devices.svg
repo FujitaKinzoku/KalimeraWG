@@ -14,37 +14,37 @@
   <rect x="16.00" y="97.73" width="3.64" height="13.09" fill="#bc8cff"/>
   <text x="30.56" y="108.06" fill="#39c5cf" font-weight="700" textLength="72.80" lengthAdjust="spacingAndGlyphs">ОБНОВЛЕНИЕ</text>
   <path d="M110.64,104.27 L598.40,104.27" stroke="#8b949e" stroke-width="1" fill="none"/>
-  <text x="605.68" y="108.06" fill="#8b949e" textLength="131.04" lengthAdjust="spacingAndGlyphs">учёт с 15.12 12:02</text>
+  <text x="605.68" y="108.06" fill="#8b949e" textLength="131.04" lengthAdjust="spacingAndGlyphs">учёт с 12.01 12:02</text>
   <text x="30.56" y="125.28" fill="#8b949e" textLength="72.80" lengthAdjust="spacingAndGlyphs">Устройство</text>
   <text x="117.92" y="125.28" fill="#8b949e" textLength="50.96" lengthAdjust="spacingAndGlyphs">Профили</text>
-  <text x="183.44" y="125.28" fill="#8b949e" textLength="50.96" lengthAdjust="spacingAndGlyphs">Собрана</text>
-  <text x="248.96" y="125.28" fill="#8b949e" textLength="50.96" lengthAdjust="spacingAndGlyphs">Скачало</text>
-  <text x="314.48" y="125.28" fill="#8b949e" textLength="65.52" lengthAdjust="spacingAndGlyphs">Состояние</text>
+  <text x="292.64" y="125.28" fill="#8b949e" textLength="50.96" lengthAdjust="spacingAndGlyphs">Собрана</text>
+  <text x="358.16" y="125.28" fill="#8b949e" textLength="50.96" lengthAdjust="spacingAndGlyphs">Скачало</text>
+  <text x="423.68" y="125.28" fill="#8b949e" textLength="65.52" lengthAdjust="spacingAndGlyphs">Состояние</text>
   <text x="30.56" y="142.50" textLength="36.40" lengthAdjust="spacingAndGlyphs">phone</text>
-  <text x="117.92" y="142.50" textLength="29.12" lengthAdjust="spacingAndGlyphs">MAIN</text>
-  <text x="183.44" y="142.50" textLength="36.40" lengthAdjust="spacingAndGlyphs">13:38</text>
-  <text x="248.96" y="142.50" textLength="36.40" lengthAdjust="spacingAndGlyphs">13:41</text>
-  <text x="314.48" y="142.50" fill="#3fb950" textLength="65.52" lengthAdjust="spacingAndGlyphs">обновлено</text>
+  <text x="117.92" y="142.50" textLength="160.16" lengthAdjust="spacingAndGlyphs">AUTO MAIN SPARE BUCKET</text>
+  <text x="292.64" y="142.50" textLength="36.40" lengthAdjust="spacingAndGlyphs">13:38</text>
+  <text x="358.16" y="142.50" textLength="36.40" lengthAdjust="spacingAndGlyphs">13:41</text>
+  <text x="423.68" y="142.50" fill="#3fb950" textLength="65.52" lengthAdjust="spacingAndGlyphs">обновлено</text>
   <text x="30.56" y="159.72" textLength="43.68" lengthAdjust="spacingAndGlyphs">laptop</text>
-  <text x="117.92" y="159.72" textLength="29.12" lengthAdjust="spacingAndGlyphs">MAIN</text>
-  <text x="183.44" y="159.72" textLength="36.40" lengthAdjust="spacingAndGlyphs">13:38</text>
-  <text x="248.96" y="159.72" textLength="36.40" lengthAdjust="spacingAndGlyphs">13:52</text>
-  <text x="314.48" y="159.72" fill="#3fb950" textLength="65.52" lengthAdjust="spacingAndGlyphs">обновлено</text>
+  <text x="117.92" y="159.72" textLength="160.16" lengthAdjust="spacingAndGlyphs">AUTO MAIN SPARE BUCKET</text>
+  <text x="292.64" y="159.72" textLength="36.40" lengthAdjust="spacingAndGlyphs">13:38</text>
+  <text x="358.16" y="159.72" textLength="36.40" lengthAdjust="spacingAndGlyphs">13:52</text>
+  <text x="423.68" y="159.72" fill="#3fb950" textLength="65.52" lengthAdjust="spacingAndGlyphs">обновлено</text>
   <text x="30.56" y="176.94" textLength="43.68" lengthAdjust="spacingAndGlyphs">tablet</text>
-  <text x="117.92" y="176.94" textLength="29.12" lengthAdjust="spacingAndGlyphs">MAIN</text>
-  <text x="183.44" y="176.94" textLength="36.40" lengthAdjust="spacingAndGlyphs">13:38</text>
-  <text x="248.96" y="176.94" textLength="36.40" lengthAdjust="spacingAndGlyphs">13:47</text>
-  <text x="314.48" y="176.94" fill="#3fb950" textLength="65.52" lengthAdjust="spacingAndGlyphs">обновлено</text>
+  <text x="117.92" y="176.94" textLength="160.16" lengthAdjust="spacingAndGlyphs">AUTO MAIN SPARE BUCKET</text>
+  <text x="292.64" y="176.94" textLength="36.40" lengthAdjust="spacingAndGlyphs">13:38</text>
+  <text x="358.16" y="176.94" textLength="36.40" lengthAdjust="spacingAndGlyphs">13:47</text>
+  <text x="423.68" y="176.94" fill="#3fb950" textLength="65.52" lengthAdjust="spacingAndGlyphs">обновлено</text>
   <text x="30.56" y="194.16" textLength="14.56" lengthAdjust="spacingAndGlyphs">tv</text>
-  <text x="117.92" y="194.16" textLength="29.12" lengthAdjust="spacingAndGlyphs">MAIN</text>
-  <text x="183.44" y="194.16" textLength="36.40" lengthAdjust="spacingAndGlyphs">13:38</text>
-  <text x="248.96" y="194.16" textLength="36.40" lengthAdjust="spacingAndGlyphs">09:40</text>
-  <text x="314.48" y="194.16" fill="#39c5cf" textLength="29.12" lengthAdjust="spacingAndGlyphs">ждёт</text>
+  <text x="117.92" y="194.16" textLength="160.16" lengthAdjust="spacingAndGlyphs">AUTO MAIN SPARE BUCKET</text>
+  <text x="292.64" y="194.16" textLength="36.40" lengthAdjust="spacingAndGlyphs">13:38</text>
+  <text x="358.16" y="194.16" textLength="36.40" lengthAdjust="spacingAndGlyphs">09:40</text>
+  <text x="423.68" y="194.16" fill="#39c5cf" textLength="29.12" lengthAdjust="spacingAndGlyphs">ждёт</text>
   <text x="30.56" y="211.38" textLength="43.68" lengthAdjust="spacingAndGlyphs">router</text>
   <text x="117.92" y="211.38">-</text>
-  <text x="183.44" y="211.38">-</text>
-  <text x="248.96" y="211.38">-</text>
-  <text x="314.48" y="211.38" fill="#8b949e" textLength="87.36" lengthAdjust="spacingAndGlyphs">без подписки</text>
+  <text x="292.64" y="211.38">-</text>
+  <text x="358.16" y="211.38">-</text>
+  <text x="423.68" y="211.38" fill="#8b949e" textLength="87.36" lengthAdjust="spacingAndGlyphs">без подписки</text>
   <path d="M19.64,242.03 L23.28,242.03" stroke="#39c5cf" stroke-width="1" fill="none"/>
   <path d="M19.64,242.03 L19.64,250.64" stroke="#39c5cf" stroke-width="1" fill="none"/>
   <path d="M23.28,242.03 L729.44,242.03" stroke="#39c5cf" stroke-width="1" fill="none"/>
@@ -75,7 +75,7 @@
   <text x="45.12" y="366.36" textLength="320.32" lengthAdjust="spacingAndGlyphs">устройствах, видно по последнему скачиванию.</text>
   <path d="M733.08,353.96 L733.08,371.18" stroke="#39c5cf" stroke-width="1" fill="none"/>
   <path d="M19.64,371.18 L19.64,388.40" stroke="#39c5cf" stroke-width="1" fill="none"/>
-  <text x="30.56" y="383.58" textLength="684.32" lengthAdjust="spacingAndGlyphs">Учёт с 15.12 12:02 по часам сервера: после перезагрузки FRONT отметки начинаются заново, файлы</text>
+  <text x="30.56" y="383.58" textLength="684.32" lengthAdjust="spacingAndGlyphs">Учёт с 12.01 12:02 по часам сервера: после перезагрузки FRONT отметки начинаются заново, файлы</text>
   <path d="M733.08,371.18 L733.08,388.40" stroke="#39c5cf" stroke-width="1" fill="none"/>
   <path d="M19.64,388.40 L19.64,405.62" stroke="#39c5cf" stroke-width="1" fill="none"/>
   <text x="45.12" y="400.80" textLength="196.56" lengthAdjust="spacingAndGlyphs">подписок собираются заново.</text>

@@ -28,7 +28,10 @@ What it does, in order:
 
 Every "driver" below loads a program of the repository (a plain file, or a Jinja
 template rendered the way the test suite renders it), stops the clock at the
-demo moment and calls the program's own ``main()``.
+demo moment and calls the program's own ``main()``. Two drivers call a part of
+the installer instead: the screen of a running deploy step and the dialog of the
+first login to a new server (their docstrings say what stands in for Ansible and
+for the server). A screen of several commands is a session of a real shell.
 """
 
 from __future__ import annotations
@@ -64,10 +67,15 @@ def at(text: str) -> int:
     return calendar.timegm(time.strptime(text, "%Y-%m-%d %H:%M:%S"))
 
 
-# The moment every screen is taken at.
-DEMO_NOW = at("2026-12-16 14:05:00")
+# The moment every screen is taken at, and its day. The demo cascade runs the release named in
+# DEMO_VERSION, so its whole timeline lies after the day that release came out.
+DEMO_DAY = "2027-01-13"
+DEMO_NOW = at(f"{DEMO_DAY} 14:05:00")
 NOW = int(os.environ.get("KALIMERA_SCREENS_NOW", DEMO_NOW))
-DEMO_VERSION = "4.0.0"
+DEMO_VERSION = "4.1.0"
+# KALIMERA_SCREENS_ONLY=04-devices,09-bucket takes only these captures (while a screen is being
+# worked on); nothing is copied to scripts/docs/captures then.
+ONLY = frozenset(filter(None, os.environ.get("KALIMERA_SCREENS_ONLY", "").split(",")))
 WIDE, NARROW = 100, 60
 TERMINAL_ROWS = 50
 MAX_LINES = 45
@@ -80,6 +88,14 @@ THIRD_HOST = "203.0.113.60"
 FRONT_HOST = "203.0.113.30"
 ORIGIN_DOMAIN = "origin.example.com"
 CDN_DOMAIN = "cdn.example.net"
+# Spare CDN and the emergency channel through an S3 bucket: both are connected in the demo cascade.
+SPARE_CDN_DOMAIN = "cdn2.example.net"
+BUCKET_ENDPOINT = "https://storage.example.com"
+BUCKET_REGION = "region-1"
+BUCKET_NAME = "demo-bucket"
+BUCKET_FOLDER = "assets/1a2b3c4d"
+BUCKET_KEY_ID = "DEMOKEYID0001"
+BUCKET_SECRET = "demo-not-a-secret"
 SSH_PORT = 56777
 TRANSIT_PORT = 443
 # Server of the demo cascade -> (section of cascade-check, address, role, name of its path).
@@ -93,16 +109,19 @@ SERVERS = {
 # TCP connection time to the SSH port, as the fake network answers it (milliseconds).
 SSH_MS = {EXIT_HOST: 41, STANDBY_HOST: 38, THIRD_HOST: 47, FRONT_HOST: 43, ENTRY_HOST: 44}
 
-# Timeline of the demo cascade (UTC).
+# Timeline of the demo cascade (UTC). Every module the screens show as switched on by a command
+# has its operation here: the spare CDN and the channel through the bucket are among them.
 OPERATIONS = (
     # start, arguments of kalimera-deploy, seconds, outcome, does the inventory change
-    ("2026-12-08 09:14:22", ["--resume", "--enable-standby-exit"], 16 * 60 + 41, "ok", True),
-    ("2026-12-09 18:02:10", ["--resume", "--enable-exit-warp"], 8 * 60 + 12, "ok", True),
-    ("2026-12-11 10:47:03", ["--resume", "--enable-telegram"], 5 * 60 + 2, "ok", True),
-    ("2026-12-12 07:31:45", ["--resume", "--update-sing-box"], 6 * 60 + 38, "ok", False),
-    ("2026-12-14 16:20:09", ["--resume", "--enable-third-exit"], 48, "interrupted", None),
-    ("2026-12-14 16:22:30", ["--resume", "--enable-third-exit"], 19 * 60 + 7, "ok", True),
-    ("2026-12-15 11:52:18", ["--resume", "--enable-fastest-path"], 10 * 60 + 52, "ok", True),
+    ("2027-01-05 09:14:22", ["--resume", "--enable-standby-exit"], 16 * 60 + 41, "ok", True),
+    ("2027-01-06 18:02:10", ["--resume", "--enable-exit-warp"], 8 * 60 + 12, "ok", True),
+    ("2027-01-08 10:47:03", ["--resume", "--enable-telegram"], 5 * 60 + 2, "ok", True),
+    ("2027-01-09 07:31:45", ["--resume", "--update-sing-box"], 6 * 60 + 38, "ok", False),
+    ("2027-01-10 12:08:51", ["--resume", "--enable-spare-cdn"], 7 * 60 + 26, "ok", True),
+    ("2027-01-10 15:40:17", ["--resume", "--enable-bucket-channel"], 9 * 60 + 3, "ok", True),
+    ("2027-01-11 16:20:09", ["--resume", "--enable-third-exit"], 48, "interrupted", None),
+    ("2027-01-11 16:22:30", ["--resume", "--enable-third-exit"], 19 * 60 + 7, "ok", True),
+    ("2027-01-12 11:52:18", ["--resume", "--enable-fastest-path"], 10 * 60 + 52, "ok", True),
 )
 LAST_APPLY_START = at(OPERATIONS[-1][0])
 LAST_APPLY_END = LAST_APPLY_START + OPERATIONS[-1][2]
@@ -138,7 +157,7 @@ def enter_namespace() -> int | None:
         WORK.rmdir()
     except OSError:
         pass
-    if code == 0:
+    if code == 0 and not ONLY:
         publish()
     return code
 
@@ -211,6 +230,7 @@ def base_environment() -> dict:
         "PYTHONHASHSEED": "0",
         "KALIMERA_SCREENS_STAGE": "inside",
         "KALIMERA_REPO": str(REPO),
+        "KALIMERA_SCREENS_OUT": str(HERE),
     }
 
 
@@ -274,11 +294,13 @@ def silently(function, *arguments, **options):
 # --------------------------------------------------------------------------
 
 def capture(argv: list, columns: int, keys: list | None = None, rows: int = TERMINAL_ROWS, timeout: float = 600,
-            extra: dict | None = None, hang_up: bool = False) -> tuple[int, bytes]:
+            extra: dict | None = None, hang_up: bool = False, prompt: str = "") -> tuple[int, bytes]:
     """Run argv in a pseudo-terminal of the given size; return (exit code, bytes printed).
 
     keys - what a person types, one entry each time the program goes quiet;
-    hang_up - close the terminal when the program waits for input and no keys are left.
+    hang_up - close the terminal when the program waits for input and no keys are left;
+    prompt - the text the output ends with when the program waits for input (the prompt of a
+    shell): a key is typed only then, however long the command before it was silent.
     """
     environment = dict(base_environment(), COLUMNS=str(columns), LINES=str(rows), **(extra or {}))
     pid, master = pty.fork()
@@ -306,7 +328,9 @@ def capture(argv: list, columns: int, keys: list | None = None, rows: int = TERM
             quiet_since = time.monotonic()
             continue
         # The program printed something and has been quiet for a while: it waits for input.
-        if interactive and output and time.monotonic() - quiet_since > 1.5:
+        if prompt and not plain(output[-200:]).endswith(prompt):
+            continue
+        if interactive and output and time.monotonic() - quiet_since > (0.5 if prompt else 1.5):
             if pending:
                 os.write(master, pending.pop(0).encode("utf-8"))
                 quiet_since = time.monotonic()
@@ -511,6 +535,8 @@ def status_variables() -> dict:
         terminal_summary_legacy_available=False, terminal_summary_proxy_configured=False,
         entry_ru_proxy_enabled=False, entry_soax_auto_enabled=False, transit_tls_enabled=False,
         exit_reverse_probe_enabled=False, exit_warp_enabled=True, awg_telegram_monitor_enabled=True,
+        # What roles/terminal/tasks/main.yml takes from the settings of the FRONT (FRONT_FEATURES).
+        terminal_summary_spare_cdn=True, terminal_summary_bucket_channel=True,
         entry_dns_dot_upstreams_resolved=[{"address": "198.51.100.53@853#dns.example.net"}],
         entry_dns_doh_server="192.0.2.53", entry_dns_doh_tls_name="dns.example.com",
         runtime_secrets_controller_vault_password_path=str(CONTROLLER_VAULT_PASSWORD),
@@ -726,11 +752,22 @@ case "$name:$port" in
 esac
 printf '%s.\\t300\\tIN\\tA\\t%s\\n;; Query time: %s msec\\n' "$name" "$address" "$ms"
 """, mode=0o755)
-    put(fake / "systemctl", """#!/bin/sh
-# systemctl: every service of the demo cascade is active, no unit has failed.
+    put(fake / "systemctl", f"""#!/bin/sh
+# systemctl: every service of the demo cascade is active, no unit has failed. The two units of
+# the emergency channel through the bucket are started and stopped by kalimera-bucket: their
+# state is kept, so "is-active" answers what "enable --now" and "disable --now" left.
+for unit in "$@"; do :; done
+case "$unit" in
+    kalimera-bucket.service|kalimera-bucket-watch.timer)
+        case "$1" in
+            enable) mkdir -p {DEMO_UNITS} && : > {DEMO_UNITS}/$unit ;;
+            disable) rm -f {DEMO_UNITS}/$unit ;;
+            is-active) [ -e {DEMO_UNITS}/$unit ] || exit 3 ;;
+        esac
+        exit 0 ;;
+esac
 case "$1" in
     is-active)
-        for unit in "$@"; do :; done
         case "$unit" in awg-quick@awg-old.service) exit 3 ;; esac
         exit 0 ;;
 esac
@@ -786,10 +823,10 @@ exit 0
     put("/etc/systemd/journald.conf.d/zz-kalimerawg-no-logs.conf", "[Journal]\nStorage=volatile\nForwardToSyslog=no\n")
     put("/etc/systemd/coredump.conf.d/90-kalimerawg-no-storage.conf", "[Coredump]\nStorage=none\nProcessSizeMax=0\n")
     put("/etc/fail2ban/fail2ban.local", "[DEFAULT]\nlogtarget = SYSTEMD-JOURNAL\ndbfile = :memory:\n")
-    put("/run/kalimera-updates/state", "#checked\t2026-12-16 06:10 UTC\nOK\tkernel\tядро актуально\t\n")
+    put("/run/kalimera-updates/state", f"#checked\t{DEMO_DAY} 06:10 UTC\nOK\tkernel\tядро актуально\t\n")
     put(SERVER_STATE / "front" / "updates" / "state",
-        "#checked\t2026-12-16 06:12 UTC\n"
-        f"OK\tcert\tсертификат {ORIGIN_DOMAIN} действует до 2027-02-20\t\n")
+        f"#checked\t{DEMO_DAY} 06:12 UTC\n"
+        f"OK\tcert\tсертификат {ORIGIN_DOMAIN} действует до 2027-03-20\t\n")
     put(SERVER_STATE / "vmstat", "oom_kill 0\n")
     put(SERVER_STATE / "meminfo", "MemTotal:        2014208 kB\nMemAvailable:    1402880 kB\n")
     for name, value in (("identity", "Software Watchdog"), ("state", "active"), ("timeout", "30")):
@@ -801,6 +838,7 @@ def install_programs() -> None:
     install_wrapper("/usr/local/sbin/kalimera-status", "status")
     install_wrapper("/usr/local/sbin/kalimera-deploy", "deploy")
     install_wrapper("/usr/local/sbin/vless-user", "vless")
+    install_wrapper("/usr/local/sbin/kalimera-bucket", "bucket")
     put("/usr/local/sbin/kalimera", f'#!/bin/sh\nexec {shlex.quote(PYTHON)} -B '
         f'{shlex.quote(str(REPO / "roles/terminal/files/kalimera-menu.py"))} "$@"\n', mode=0o755)
     # The administrator gateway of a real server checks the command and runs it as
@@ -818,6 +856,7 @@ exit 126
     put("/usr/local/libexec/kalimera-remote", "#!/bin/sh\n[ \"$1\" = classify ] && echo view\n", mode=0o755)
     install_shell_programs()
     install_fake_commands()
+    install_updates_program()
 
 
 # --------------------------------------------------------------------------
@@ -841,7 +880,21 @@ VLESS_PATHS = {
     "SUBSCRIPTION_SEEN_DIR": "/run/kalimera-front-subscription-seen",
     "SUBSCRIPTION_SEEN_SOCKET": "/run/kalimera-front-subscription-seen.sock",
     "EXPORT_DIR": "/run/kalimera-vless-exports",
+    "BUCKET_CONFIG": "/usr/local/etc/xray/bucket.json",
+    "BUCKET_WINDOW_FILE": "/usr/local/etc/xray/bucket-window.json",
 }
+# The demo FRONT has a spare CDN and the emergency channel through an S3 bucket (cold reserve,
+# switched on by a command: front_bucket_wake keeps the role default).
+FRONT_FEATURES = {
+    "front_spare_cdn_domains": [SPARE_CDN_DOMAIN],
+    "front_bucket_enabled": True, "front_bucket_active": True,
+    "front_bucket_endpoint": BUCKET_ENDPOINT, "front_bucket_region": BUCKET_REGION,
+    "front_bucket_name": BUCKET_NAME, "front_bucket_folder": BUCKET_FOLDER,
+    "front_bucket_key_id": BUCKET_KEY_ID, "front_bucket_secret": BUCKET_SECRET,
+}
+BUCKET_STATE = Path("/var/lib/kalimera-bucket/state.json")
+# Units the demo systemctl keeps the state of: started and stopped by kalimera-bucket.
+DEMO_UNITS = Path("/run/kalimera-demo-units")
 # Since when the receiver of download marks listens: the last deploy restarted it.
 SEEN_SINCE = LAST_APPLY_END - 70
 VLESS_USERS = (("phone", "cdn"), ("laptop", "cdn"), ("tablet", "cdn"), ("tv", "direct"), ("router", "cdn"))
@@ -854,7 +907,8 @@ def vless_program() -> tuple[dict, dict, dict]:
 
     values = uplink.context(front_direct_domain=ORIGIN_DOMAIN, front_cdn_domain=CDN_DOMAIN,
                             front_origin_domain=ORIGIN_DOMAIN, front_tunnel_subscription_active=True,
-                            front_entry_address=ENTRY_HOST, front_entry_reality_dest="example.org")
+                            front_entry_address=ENTRY_HOST, front_entry_reality_dest="example.org",
+                            **FRONT_FEATURES)
     program: dict = {"__name__": "vless_user"}
     exec(compile(uplink.render(uplink.MANAGER_TEMPLATE, values), "/usr/local/sbin/vless-user", "exec"), program)
     program.update({key: Path(value) for key, value in VLESS_PATHS.items()})
@@ -894,7 +948,7 @@ def demo_direct_list(extra: tuple = ()) -> dict:
 
 
 def driver_vless_setup(_arguments: list) -> int:
-    freeze_clock(at("2026-12-10 10:00:00"))
+    freeze_clock(at("2027-01-07 10:00:00"))
     program, settings, receiver = vless_program()
     seen = Path(VLESS_PATHS["SUBSCRIPTION_SEEN_DIR"])
     seen.mkdir(parents=True, exist_ok=True)
@@ -914,7 +968,7 @@ def driver_vless_setup(_arguments: list) -> int:
         """nginx served the subscription file of the device: the receiver gets its syslog line."""
         token = program["load_tokens"]()[name]
         etag = program["file_etag"]((program["SUBSCRIPTION_DIR"] / token).stat())
-        line = f"<190>Dec 16 12:00:00 kalimera_seen: GET /{token} 200 {etag} OK 0".encode("ascii")
+        line = f"<190>Jan 13 12:00:00 kalimera_seen: GET /{token} 200 {etag} OK 0".encode("ascii")
         if not receiver["record"](*receiver["parse"](line), moment, seen):
             raise RuntimeError(f"download mark of {name} was not written")
 
@@ -924,17 +978,17 @@ def driver_vless_setup(_arguments: list) -> int:
     command("export", "router")
     freeze_clock(SEEN_SINCE + 5)
     receiver["record"]("heartbeat", '"0-0"', int(time.time()), seen)
-    freeze_clock(at("2026-12-16 09:20:00"))
+    freeze_clock(at(f"{DEMO_DAY} 09:20:00"))
     command("subscription", "phone", "laptop", "tablet", "tv")
     for name, moment in (("phone", "09:24:10"), ("laptop", "09:26:42"), ("tablet", "09:31:05"), ("tv", "09:40:30")):
-        fetched(name, at(f"2026-12-16 {moment}"))
+        fetched(name, at(f"{DEMO_DAY} {moment}"))
     # ENTRY sends a changed list: every subscription file is rebuilt at 13:38.
-    freeze_clock(at("2026-12-16 13:38:00"))
+    freeze_clock(at(f"{DEMO_DAY} 13:38:00"))
     silently(program["receive_client_direct"], users(), seal=False,
              raw=json.dumps(demo_direct_list(("wiki.example.org",))).encode("utf-8"), settings=settings)
     command("export", "router")
     for name, moment in (("phone", "13:41:17"), ("tablet", "13:47:52"), ("laptop", "13:52:08")):
-        fetched(name, at(f"2026-12-16 {moment}"))
+        fetched(name, at(f"{DEMO_DAY} {moment}"))
     return 0
 
 
@@ -946,6 +1000,359 @@ def driver_vless(arguments: list) -> int:
     (Path(VLESS_PATHS["SUBSCRIPTION_SEEN_DIR"]) / ".probe").unlink(missing_ok=True)
     sys.argv = ["vless-user", *arguments]
     return program["main"]()
+
+
+def driver_bucket(arguments: list) -> int:
+    """kalimera-bucket: roles/front/files/kalimera-bucket.py, the program vless-user bucket calls.
+
+    Two things of a real FRONT are replaced, as tests/test_bucket_channel.py does. systemd: the
+    demo systemctl keeps the state of the two units of the channel. The S3 storage: the imitation
+    of the test suite (tests/s3_stand.py) is started empty on 127.0.0.1 for this one command, and
+    the program's own S3 client talks to it; the storage named in the settings is never contacted.
+    """
+    import importlib.util
+
+    tests_on_path()
+    from s3_stand import Stand
+
+    freeze_clock()
+    spec = importlib.util.spec_from_file_location("kalimera_bucket", REPO / "roles/front/files/kalimera-bucket.py")
+    program = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(program)
+    program.SYSTEMCTL = str(WORK / "bin" / "systemctl")
+    stands: list = []
+
+    def storage(channel: object) -> object:
+        item = channel.settings
+        if not stands:
+            stands.append(Stand(program.sign, bucket=item["bucket"], keys={item["key_id"]: item["secret"]}))
+        return program.Bucket(stands[0].endpoint, item["region"], item["bucket"], item["key_id"], item["secret"])
+
+    program.Channel.default_storage = storage
+    try:
+        return program.main(arguments)
+    finally:
+        for stand in stands:
+            stand.close()
+
+
+def reset_bucket_channel() -> None:
+    """The emergency channel back to cold reserve, as after a deploy: no state, both units stopped."""
+    BUCKET_STATE.unlink(missing_ok=True)
+    for unit in DEMO_UNITS.glob("kalimera-bucket*"):
+        unit.unlink()
+
+
+# --------------------------------------------------------------------------
+# kalimera-updates (EXIT): rendered and wired as tests/test_audit_owner_bucketdeps.py does
+# --------------------------------------------------------------------------
+
+UPDATES_PROGRAM = WORK / "programs" / "exit" / "kalimera-updates"
+UPDATES_BIN = WORK / "updates" / "bin"
+# What the package manager and the release pages of the demo network answer on an EXIT with the
+# WARP exit. usque and wgcf: the versions pinned in roles/exit_warp/defaults/main.yml; one newer
+# release of usque is out - the case the program reports as information, not as an update.
+# AmneziaWG: a version in the form the packages for Ubuntu 24.04 carry (version, build time,
+# commit, distribution), not the short form of the test stand.
+UPDATES_KERNEL = "6.8.0-149-generic"
+UPDATES_AMNEZIAWG = "1.0.0-0~202611131433+63ed35d~ubuntu24.04.1"
+UPDATES_USQUE_LATEST = "5.0.0"
+# Environment of the program on the stand; filled when the stand is built.
+UPDATES_ENVIRONMENT: dict = {}
+
+
+def install_updates_program() -> None:
+    """kalimera-updates of an EXIT and the stand of the test suite around it.
+
+    apt, dpkg, uname, curl and setpriv are the stand-ins of tests/test_kalimera_updates.py and
+    tests/test_audit_owner_bucketdeps.py; usque is the stand-in that prints its version the way
+    the real one does. The state goes to a folder of its own: the reports of the other screens
+    do not read it.
+    """
+    tests_on_path()
+    import test_audit_owner_bucketdeps as stand
+    import test_kalimera_updates as updates
+    import yaml
+
+    libexec = WORK / "updates" / "libexec"
+    files = {UPDATES_BIN / name: body for name, body in updates.FAKES.items()}
+    files[UPDATES_BIN / "curl"] = stand.WARP_CURL
+    files[UPDATES_BIN / "setpriv"] = stand.FAKE_SETPRIV
+    files[libexec / "usque"] = stand.FAKE_USQUE
+    # wgcf does not tell its version: kalimera-updates never starts it.
+    files[libexec / "wgcf"] = "exit 64\n"
+    for path, body in files.items():
+        put(path, "#!/usr/bin/env bash\n" + body, mode=0o755)
+    put(UPDATES_PROGRAM, stand.updates_script(
+        "exit",
+        kalimera_updates_state_dir=str(SERVER_STATE / "exit" / "updates-screen"),
+        kalimera_updates_apt_lock_path=str(WORK / "updates" / "apt.lock"),
+        kalimera_updates_usque_releases_api="https://releases.example.net/usque/latest",
+        kalimera_updates_wgcf_releases_api="https://releases.example.net/wgcf/latest",
+        exit_warp_masque_path=str(libexec / "usque"), exit_warp_wgcf_path=str(libexec / "wgcf"),
+    ), mode=0o755)
+    pinned = yaml.safe_load((REPO / "roles" / "exit_warp" / "defaults" / "main.yml").read_text(encoding="utf-8"))
+    UPDATES_ENVIRONMENT.update({
+        "PATH": f"{UPDATES_BIN}:{base_environment()['PATH']}",
+        "FAKE_RUNNING_KERNEL": UPDATES_KERNEL, "FAKE_LATEST_KERNEL": UPDATES_KERNEL,
+        "FAKE_INSTALLED_KERNEL": UPDATES_KERNEL,
+        "FAKE_AWG_INSTALLED": UPDATES_AMNEZIAWG, "FAKE_AWG_CANDIDATE": UPDATES_AMNEZIAWG,
+        "FAKE_USQUE_INSTALLED": "v" + pinned["exit_warp_masque_version"],
+        "FAKE_USQUE_LATEST": "v" + UPDATES_USQUE_LATEST,
+        "FAKE_WGCF_LATEST": "v" + pinned["exit_warp_wgcf_version"],
+        "FAKE_OTHER_LATEST": "", "FAKE_APT_STDERR": "", "FAKE_PADDING": "",
+        "FAKE_CURL_LOG": "/dev/null", "FAKE_USQUE_LOG": "/dev/null", "FAKE_SETPRIV_LOG": "/dev/null",
+    })
+
+
+# --------------------------------------------------------------------------
+# kalimera-deploy: the screen of a running step and the first login to a new server
+# --------------------------------------------------------------------------
+
+# The step the screen is taken in: the first step, "apply:site.yml", of the last deploy of the
+# journal (kalimera-deploy --resume --enable-fastest-path), this many seconds after its start.
+DEPLOY_STEP_SECONDS = 6 * 60 + 12
+DEPLOY_LOG_MARK = "7c1e"
+DEPLOY_PLAYBOOK = REPO / "playbooks" / "site.yml"
+# No Ansible runs and no server exists, so what the servers answered is demo data. For every play
+# the step has reached: the second of the step it starts at and how many tasks one server of each
+# inventory group has finished in it by the moment of the frame, as (done, skipped). The numbers
+# are of the size of the playbook; they are not the count of a run. The plays themselves, their
+# order and the servers of each are read from the playbook and from the demo inventory
+# (deploy_plays): a play that is missing here, or that runs on other groups, stops the capture.
+DEPLOY_PLAYS = {
+    "Аудит AWG-инфраструктуры без изменения серверов": (1, {"entry": (8, 1), "exit": (8, 1), "front": (8, 1)}),
+    "Подготовка APT на обоих серверах": (12, {"entry": (3, 6), "exit": (3, 6), "front": (3, 6)}),
+    "Двустороннее согласование MTU между ENTRY и EXIT": (17, {"entry": (20, 1), "exit": (19, 2), "front": (0, 21)}),
+    "Настройка ENTRY сервера": (31, {"entry": (668, 215)}),
+    "Настройка EXIT сервера": (262, {"exit": (236, 66)}),
+}
+# The task the frame is taken at: (inventory group, role, task).
+DEPLOY_TASK = ("exit", "exit", "Проверка: EXIT сервер - этап 3")
+# The tasks that changed a server before that moment: what switching the fastest path on changes -
+# the status screen that names the mode (on every server), the settings of the path selector and
+# the settings file on ENTRY. (second of the step, inventory group, role, task). The role has to be
+# one of the play of that group and the task one of the role that reports a result (deploy_task).
+DEPLOY_CHANGES = (
+    (41, "entry", "terminal", "Установка проверяемой сводки конфигурации KalimeraWG"),
+    (200, "entry", "entry_exit_path", "Настройки переключателя путей EXIT"),
+    (261, "entry", "settings", "Настройки сервера: запись значений конфигурации"),
+    (277, "exit", "terminal", "Установка проверяемой сводки конфигурации KalimeraWG"),
+)
+# The share of the step that is done by then: a demo number in place of the one the plugin counts
+# from its plan of the playbook.
+DEPLOY_STEP_FRACTION = 0.58
+
+
+def deploy_plays() -> list:
+    """Plays of the step in the order Ansible runs them: (name, inventory groups, roles).
+
+    Read from playbooks/site.yml itself, the playbooks it imports included, so the screen names
+    the plays a deploy really goes through.
+    """
+    import yaml
+
+    groups = list(yaml.safe_load(DEMO_HOSTS)["all"]["children"])
+
+    def read(path: Path) -> list:
+        found = []
+        for play in yaml.safe_load(path.read_text(encoding="utf-8")):
+            if "import_playbook" in play:
+                found += read(path.parent / play["import_playbook"])
+                continue
+            hosts = play["hosts"]
+            if hosts != "all" and hosts not in groups:
+                raise RuntimeError(f"{path.name}: play {play['name']!r} runs on {hosts!r}, not on a group of the demo")
+            roles = [item["role"] if isinstance(item, dict) else item for item in play.get("roles") or []]
+            found.append((play["name"], groups if hosts == "all" else [hosts], roles))
+        return found
+
+    return read(DEPLOY_PLAYBOOK)
+
+
+def deploy_task(role: str, name: str) -> str:
+    """The name the callback plugin gives a task of a role, "role : task", after checking it is real.
+
+    The task has to be in the task files of the role. A "meta" task and a block report no result
+    of a server, so they cannot be shown as the current task or as a change.
+    """
+    import yaml
+
+    def tasks(items: object) -> list:
+        found = []
+        for item in items if isinstance(items, list) else []:
+            if isinstance(item, dict):
+                found.append(item)
+                for part in ("block", "rescue", "always"):
+                    found += tasks(item.get(part))
+        return found
+
+    for path in sorted((REPO / "roles" / role / "tasks").glob("*.yml")):
+        for item in tasks(yaml.safe_load(path.read_text(encoding="utf-8"))):
+            if item.get("name") == name and not {"meta", "ansible.builtin.meta", "block"} & set(item):
+                return f"{role} : {name}"
+    raise RuntimeError(f"role {role!r} has no task {name!r} that reports a result")
+
+
+def deploy_events() -> list:
+    """Events of the callback plugin (scripts/callback_plugins/kalimera_progress.py) up to the frame.
+
+    (second of the step, event), in the order of time. The plays, their order and the servers that
+    answer in each come from the playbook and the demo inventory; the names of the tasks are checked
+    against the roles; the outcome of the tasks is the demo data above.
+    """
+    import yaml
+
+    inventory = yaml.safe_load(DEMO_HOSTS)["all"]["children"]
+    servers = {group: list(inventory[group]["hosts"]) for group in inventory}
+    plays = deploy_plays()
+    current_group, current_role, current_name = DEPLOY_TASK
+    # The step has reached the play of the task the frame is taken at: the plays up to it, all of them.
+    count = next((number for number, (_name, groups, roles) in enumerate(plays, 1)
+                  if current_group in groups and current_role in roles), 0)
+    reached = plays[:count]
+    if [name for name, _groups, _roles in reached] != list(DEPLOY_PLAYS):
+        raise RuntimeError(f"DEPLOY_PLAYS is not the plays of {DEPLOY_PLAYBOOK.name} up to the task of the frame: "
+                           f"{[name for name, _groups, _roles in reached]}")
+    starts = [DEPLOY_PLAYS[name][0] for name, _groups, _roles in reached]
+    if starts != sorted(set(starts)) or not starts[-1] < DEPLOY_STEP_SECONDS:
+        raise RuntimeError("DEPLOY_PLAYS: the plays do not start one after another before the frame")
+    changes = []
+    for moment, group, role, name in DEPLOY_CHANGES:
+        # The play that runs at this second has to run on the group and to hold the role.
+        play, groups, roles = reached[max(number for number, start in enumerate(starts) if start <= moment)]
+        if group not in groups or role not in roles or not moment < DEPLOY_STEP_SECONDS:
+            raise RuntimeError(f"DEPLOY_CHANGES: {role} on {group} at second {moment} is outside the play {play!r}")
+        changes.append((moment, play, group, deploy_task(role, name)))
+    events: list = []
+    for name, groups, _roles in reached:
+        start, counts = DEPLOY_PLAYS[name]
+        if sorted(counts) != sorted(groups):
+            raise RuntimeError(f"DEPLOY_PLAYS: the play {name!r} runs on {groups}")
+        events.append((start, {"e": "play", "name": name}))
+        for group in groups:
+            done, skipped = counts[group]
+            changed = sum(1 for _moment, play, where, _task in changes if play == name and where == group)
+            for host in servers[group]:
+                events += [(start, {"e": "result", "host": host, "status": "ok"})] * (done - changed)
+                events += [(start, {"e": "result", "host": host, "status": "skipped"})] * skipped
+    for moment, _play, group, task in changes:
+        events += [(moment, {"e": "result", "host": host, "status": "changed", "task": task})
+                   for host in servers[group]]
+    events.append((DEPLOY_STEP_SECONDS - 2, {"e": "task", "name": deploy_task(current_role, current_name)}))
+    return sorted(events, key=lambda item: item[0])
+
+
+def driver_deploy_step(_arguments: list) -> int:
+    """The screen kalimera-deploy keeps on the terminal while a step runs: scripts/lib/deploy_progress.py.
+
+    The installer repaints this block in place (LivePainter) from the events the callback plugin
+    writes while ansible-playbook works. No Ansible runs here: the same StageView gets the events
+    of deploy_events(), as tests/test_deploy_progress.py feeds it, and one frame is printed. The
+    steps are the plan of "kalimera-deploy --resume", the percent and the time left are counted
+    by estimate() from the expected length of the steps.
+    """
+    tests_on_path()
+    freeze_clock(LAST_APPLY_START)
+    import deploy_progress as progress
+    import interactive_deploy as deploy
+
+    progress.secrets.token_hex = lambda _size: DEPLOY_LOG_MARK
+    plan = progress.DeployProgress(list(deploy.RESUME_STAGES), None)
+    place = plan.begin(deploy.RESUME_STAGES[0])
+    second = [0.0]
+    # The journal of the step gets its name from the installer's own function.
+    journals = progress.log_directory({})
+    for stale in journals.glob("deploy-*.log"):
+        stale.unlink()
+    view = progress.StageView(
+        [progress.stage_title(kind) for kind in plan.stages], 0, [None] * len(plan.stages),
+        log_path=progress.new_log_file(journals), clock=lambda: second[0],
+        wall=lambda form: time.strftime(form))
+    for moment, event in deploy_events():
+        second[0] = float(moment)
+        freeze_clock(LAST_APPLY_START + moment)
+        view.apply(dict(event))
+    second[0] = float(DEPLOY_STEP_SECONDS)
+    freeze_clock(LAST_APPLY_START + DEPLOY_STEP_SECONDS)
+    value = progress.estimate(
+        DEPLOY_STEP_FRACTION, second[0], before=float(place[progress.ENV_BEFORE]),
+        budget=float(place[progress.ENV_BUDGET]), after=float(place[progress.ENV_AFTER]))
+    view.apply({"e": "progress", "percent": value.percent, "elapsed": round(value.elapsed, 1),
+                "remaining": round(value.remaining, 1)})
+    size = os.get_terminal_size(sys.stdout.fileno())
+    ui = progress.KalimeraUi(sys.stdout)
+    # The same width and height the installer gives the screen (DeployProgress.run_stage).
+    ui.width = max(48, min(100, size.columns - 1))
+    ui.out(view.lines(ui, size.lines))
+    return 0
+
+
+# The key the owner logs in to the new server with, and the public half of the control key of the
+# cascade the installer shows in its hint. Both are demo files: no server knows them.
+OWNER_KEY = Path("/root/.ssh/hoster_ed25519")
+CONTROL_PUBLIC_KEY = ("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDemoKeyDemoKeyDemoKeyDemoKeyDemoKeyDemoKeyD "
+                      "awg-iac-production")
+
+
+def driver_first_login(_arguments: list) -> int:
+    """The installer's dialog for a new server that lets in by an SSH key only, as a user that is not root.
+
+    enable_standby_exit() of scripts/lib/interactive_deploy.py - what "kalimera-deploy --resume
+    --enable-standby-exit" does before its deploy - runs whole on the inventory of a cascade
+    without a standby EXIT, the way tests/test_first_login_key.py runs it. Questions and answers
+    go through the terminal; the key file is a real key made for this run. What needs the new
+    server itself is replaced, as in that test: the login with the owner's key, the check of the
+    control key, sudo, the route to the server, and the check that the address is a public one
+    (documentation addresses are not).
+    """
+    import contextlib
+    from unittest import mock
+
+    tests_on_path()
+    from test_standby_exit import InstallerCase, deploy
+
+    class Demo(InstallerCase):
+        def runTest(self) -> None:  # the harness class is a unittest case; none of its tests run
+            pass
+
+    demo = Demo("runTest")
+    demo.setUp()
+    # The inventory of the harness with the addresses of the demo cascade.
+    hosts = deploy.load_yaml(demo.hosts_path)
+    children = hosts["all"]["children"]
+    children["exit"]["hosts"]["exit-managed"]["ansible_host"] = EXIT_HOST
+    children["front"]["hosts"]["front-managed"]["ansible_host"] = FRONT_HOST
+    deploy.yaml_write(demo.hosts_path, hosts)
+    for path, values in (
+        (demo.entry_path, {"security_interserver_peer_ipv4": EXIT_HOST, "front_public_ipv4": FRONT_HOST}),
+        (demo.exit_path, {"security_interserver_peer_ipv4": ENTRY_HOST}),
+    ):
+        deploy.yaml_write(path, dict(deploy.load_yaml(path), **values))
+    put(demo.home / ".ssh" / "awg-iac-production.pub", CONTROL_PUBLIC_KEY + "\n")
+    OWNER_KEY.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    for stale in (OWNER_KEY, Path(str(OWNER_KEY) + ".pub")):
+        stale.unlink(missing_ok=True)
+    subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "", "-f", str(OWNER_KEY)], check=True)
+    server = {
+        "require_public_endpoint": lambda _value, _label: None,
+        "resolve_single_public_ipv4": lambda value, _label: value,
+        "install_control_key": lambda *_arguments: (0, ""),
+        "ssh_connection_works": lambda *_arguments: True,
+        "passwordless_sudo_works": lambda *_arguments: False,
+        "sudo_password_verdict": lambda *_arguments: ("ok", ""),
+        "remote_observed_ssh_source_ipv4": lambda *_arguments: ENTRY_HOST,
+        "probe_tcp_route": lambda *_arguments, **_options: dict(demo.CLEAN_ROUTE),
+        "forget_ssh_host": lambda *_arguments, **_options: None,
+    }
+    try:
+        with contextlib.ExitStack() as stack:
+            for name, stand_in in server.items():
+                stack.enter_context(mock.patch.object(deploy, name, stand_in))
+            deploy.enable_standby_exit(demo.production, demo.vault_password)
+    finally:
+        demo.doCleanups()
+    return 0
 
 
 # --------------------------------------------------------------------------
@@ -960,6 +1367,9 @@ DRIVERS = {
     "status": driver_status,
     "vless-setup": driver_vless_setup,
     "vless": driver_vless,
+    "bucket": driver_bucket,
+    "deploy-step": driver_deploy_step,
+    "first-login": driver_first_login,
 }
 
 
@@ -1051,6 +1461,13 @@ STATUS = "/usr/local/sbin/kalimera-status"
 HARDCODED_DOMAIN = "yandex.ru"
 CHECK = "/usr/local/sbin/cascade-check"
 MENU = "/usr/local/sbin/kalimera"
+# A terminal session of several commands: a plain shell of root - the user the programs run as on
+# this stand - with root's prompt sign "# " (the prompt of the servers ends with the same sign for
+# root: roles/terminal/templates/kalimera-prompt.sh.j2). In the administrator's shell of a server
+# a command that changes something first says that it needs the sudo password, and sudo asks for
+# it (roles/terminal/templates/kalimera-shell-tools.sh.j2); root is not asked. The next command is
+# typed when the prompt is back, and the terminal is closed at the last prompt.
+SHELL = {"hang_up": True, "prompt": "# ", "extra": {"PS1": "# "}}
 # name, command, options of capture(), options of save() at 100 columns, the same at 60 columns
 # (None - no narrow capture). "start" - the line a trimmed capture begins with, "count" - its
 # length; the counts end a trimmed capture at the end of a section or of a group of rows.
@@ -1058,7 +1475,9 @@ SCREENS = (
     ("01-menu", [MENU], {"hang_up": True}, {}, {"start": 2, "count": 44}),
     ("01-menu-servers", [MENU], {"hang_up": True, "keys": ["1\n"]},
      {"start": "меню › Серверы каскада"}, {"start": "меню › Серверы каскада"}),
-    ("02-cascade-map", [STATUS, "--cascade"], {}, {}, {}),
+    # At 60 columns the map is 60 lines long: the narrow capture ends with the servers and their
+    # revisions; what follows them is on the narrow revisions screen (06).
+    ("02-cascade-map", [STATUS, "--cascade"], {}, {}, {"until": "▌ УПРАВЛЕНИЕ"}),
     ("03-server-status", [STATUS], {}, {"count": 44}, {"count": 44}),
     ("03-server-status-login", [STATUS, "--login"], {}, {}, {}),
     ("04-devices", ["/usr/local/sbin/vless-user", "list"], {}, {}, {}),
@@ -1072,6 +1491,23 @@ SCREENS = (
      {"start": "cascade-check:", "back": 1, "until": HARDCODED_DOMAIN}),
     ("07-diagnostics-rows", [CHECK], {}, {"count": 34}, None),
     ("08-journal", ["/usr/local/sbin/kalimera-deploy", "--journal"], {}, {}, {}),
+    # One terminal session of root on FRONT: the channel in cold reserve, switched on for twelve
+    # hours, its state while it works, switched off. The commands are typed into a real shell.
+    ("09-bucket", ["/bin/sh"], dict(SHELL, before=reset_bucket_channel, keys=[
+        "vless-user bucket\n", "vless-user bucket on --hours 12\n", "vless-user bucket\n", "vless-user bucket off\n",
+    ]), {}, {}),
+    ("10-features", [MENU], {"hang_up": True, "keys": ["8\n"]},
+     {"start": "меню › Функции каскада"}, {"start": "меню › Функции каскада", "count": 48}),
+    ("11-updates", [str(UPDATES_PROGRAM)], {"extra": UPDATES_ENVIRONMENT}, {}, {}),
+    ("12-deploy-step", driver_command("deploy-step"), {}, {}, {}),
+    # The answers of the owner: address of the new server, its user, both SSH ports as offered,
+    # no password, the file of the key, the sudo password (typed hidden).
+    # Every question of the installer ends with ": ": the next answer is typed only then. A line
+    # the installer does not wrap goes on in the next row of the image, as a terminal shows it;
+    # the narrow capture begins with the first question, without the introduction above it.
+    ("13-first-login", driver_command("first-login"), {"prompt": ": ", "keys": [
+        f"{STANDBY_HOST}\n", "ubuntu\n", "\n", "\n", "\n", "~/.ssh/hoster_ed25519\n", "demo sudo password\n",
+    ]}, {"start": "РЕЗЕРВНЫЙ EXIT: ВТОРОЙ"}, {"start": "IP-адрес или DNS-имя"}),
 )
 # The same cascade with the third EXIT left on the previous revision (it "missed" the last deploy).
 BEHIND = (
@@ -1101,10 +1537,19 @@ def keep_fixtures() -> None:
 
 def take(screens: tuple, extra: dict | None = None) -> None:
     for name, argv, options, wide, narrow in screens:
+        if ONLY and name not in ONLY:
+            continue
+        options = dict(options)
+        # "before" - what brings the demo state to the start of this screen, for each width anew;
+        # "extra" - environment of this screen alone.
+        before = options.pop("before", None)
+        environment = dict(extra or {}, **options.pop("extra", {}))
         for columns, saving, suffix in ((WIDE, wide, ""), (NARROW, narrow, ".narrow")):
             if saving is None:
                 continue
-            _code, data = capture(argv, columns, extra=extra, **options)
+            if before is not None:
+                before()
+            _code, data = capture(argv, columns, extra=environment, **options)
             save(name + suffix, data, **saving)
 
 

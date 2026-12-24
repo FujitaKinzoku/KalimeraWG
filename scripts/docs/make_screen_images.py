@@ -31,6 +31,14 @@ SCREENS = {
     "revisions": ("06-revisions-behind", "kalimera-status --cascade", "Ревизии конфигурации серверов: один сервер отстаёт"),
     "diagnostics": ("07-diagnostics", "cascade-check", "Проверка каскада: строки по серверам и итог"),
     "journal": ("08-journal", "kalimera-deploy --journal", "Журнал операций контроллера"),
+    "bucket": ("09-bucket", "vless-user bucket",
+               "Аварийный канал через бакет S3: холодный резерв, включение на 12 часов, состояние и выключение"),
+    "features": ("10-features", "kalimera", "Меню kalimera, раздел «Функции каскада»: что включено и что выключено"),
+    "updates": ("11-updates", "kalimera-updates", "Проверка обновлений на EXIT: ядро, AmneziaWG, usque и wgcf"),
+    "deploy": ("12-deploy-step", "kalimera-deploy --resume",
+               "Экран хода deploy: шаги, текущая задача, счёт по серверам, изменения, шкала и путь журнала"),
+    "install-key": ("13-first-login", "kalimera-deploy --resume --enable-standby-exit",
+                    "Первый вход на новый сервер по SSH-ключу от пользователя с sudo: вопросы установщика"),
 }
 
 
@@ -40,7 +48,10 @@ def build(target: Path = ASSETS) -> list[Path]:
         for suffix, source, width, columns in (("", f"{capture}.ansi", 760, 100), ("-mobile", f"{capture}.narrow.ansi", 390, 60)):
             text = (CAPTURES / source).read_text(encoding="utf-8")
             path = target / f"screen-{name}{suffix}.svg"
-            path.write_text(render(text, command, width, columns, label), encoding="utf-8", newline="\n")
+            # В узком окне длинная команда наезжала на кнопки заголовка: там
+            # остаётся имя программы.
+            title = command if columns >= 100 or len(command) <= 36 else command.split()[0]
+            path.write_text(render(text, title, width, columns, label), encoding="utf-8", newline="\n")
             written.append(path)
     return written
 

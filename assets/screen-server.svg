@@ -9,7 +9,7 @@
   <text x="16.00" y="56.40" fill="#bc8cff" font-weight="700" textLength="72.80" lengthAdjust="spacingAndGlyphs">KalimeraWG</text>
   <text x="96.08" y="56.40" fill="#8b949e" textLength="14.56" lengthAdjust="spacingAndGlyphs">· </text>
   <text x="110.64" y="56.40" fill="#f0f6fc" font-weight="700" textLength="123.76" lengthAdjust="spacingAndGlyphs">состояние сервера</text>
-  <text x="634.80" y="56.40" fill="#8b949e" textLength="101.92" lengthAdjust="spacingAndGlyphs">ENTRY · v4.0.0</text>
+  <text x="634.80" y="56.40" fill="#8b949e" textLength="101.92" lengthAdjust="spacingAndGlyphs">ENTRY · v4.1.0</text>
   <path d="M16.00,69.83 L736.72,69.83" stroke="#8b949e" stroke-width="2" fill="none"/>
   <rect x="16.00" y="97.73" width="3.64" height="13.09" fill="#bc8cff"/>
   <text x="30.56" y="108.06" fill="#39c5cf" font-weight="700" textLength="43.68" lengthAdjust="spacingAndGlyphs">КАСКАД</text>
@@ -43,7 +43,7 @@
   <text x="205.28" y="280.26" textLength="334.88" lengthAdjust="spacingAndGlyphs">нагрузка 0.18 на 2 яд. · память 37% · диск 21%</text>
   <text x="30.56" y="297.48" fill="#8b949e" textLength="87.36" lengthAdjust="spacingAndGlyphs">Конфигурация</text>
   <circle cx="194.36" cy="293.69" r="3.06" fill="#39c5cf" stroke="#39c5cf" stroke-width="1.2"/>
-  <text x="205.28" y="297.48" textLength="495.04" lengthAdjust="spacingAndGlyphs">ревизия df7eeabd21b9 · версия 4.0.0 · применена 2026-12-15T11:52:38Z</text>
+  <text x="205.28" y="297.48" textLength="495.04" lengthAdjust="spacingAndGlyphs">ревизия 6fe6d211970f · версия 4.1.0 · применена 2027-01-12T11:52:38Z</text>
   <rect x="16.00" y="321.59" width="3.64" height="13.09" fill="#bc8cff"/>
   <text x="30.56" y="331.92" fill="#39c5cf" font-weight="700" textLength="50.96" lengthAdjust="spacingAndGlyphs">КЛИЕНТЫ</text>
   <path d="M88.80,328.13 L736.72,328.13" stroke="#8b949e" stroke-width="1" fill="none"/>
@@ -73,8 +73,8 @@
   <text x="205.28" y="521.34" textLength="444.08" lengthAdjust="spacingAndGlyphs">внешний PMTU 1500 · туннель 1368 · клиенты 1368 · mobile 1368</text>
   <rect x="16.00" y="545.45" width="3.64" height="13.09" fill="#bc8cff"/>
   <text x="30.56" y="555.78" fill="#39c5cf" font-weight="700" textLength="72.80" lengthAdjust="spacingAndGlyphs">КОМПОНЕНТЫ</text>
-  <path d="M110.64,551.99 L612.96,551.99" stroke="#8b949e" stroke-width="1" fill="none"/>
-  <text x="620.24" y="555.78" fill="#8b949e" textLength="116.48" lengthAdjust="spacingAndGlyphs">включено 8 из 19</text>
+  <path d="M110.64,551.99 L605.68,551.99" stroke="#8b949e" stroke-width="1" fill="none"/>
+  <text x="612.96" y="555.78" fill="#8b949e" textLength="123.76" lengthAdjust="spacingAndGlyphs">включено 10 из 21</text>
   <circle cx="34.20" cy="569.21" r="3.06" fill="#3fb950" stroke="#3fb950" stroke-width="1.2"/>
   <text x="45.12" y="573.00" textLength="101.92" lengthAdjust="spacingAndGlyphs">Резервный EXIT</text>
   <text x="307.20" y="573.00" textLength="50.96" lengthAdjust="spacingAndGlyphs">включён</text>
@@ -97,18 +97,20 @@
   <text x="45.12" y="676.32" textLength="232.96" lengthAdjust="spacingAndGlyphs">Резервный вход VLESS через FRONT</text>
   <text x="307.20" y="676.32" textLength="50.96" lengthAdjust="spacingAndGlyphs">включён</text>
   <circle cx="34.20" cy="689.75" r="3.06" fill="#3fb950" stroke="#3fb950" stroke-width="1.2"/>
-  <text x="45.12" y="693.54" textLength="145.60" lengthAdjust="spacingAndGlyphs">Профиль mobile/AWG3+</text>
+  <text x="45.12" y="693.54" textLength="87.36" lengthAdjust="spacingAndGlyphs">Запасной CDN</text>
   <text x="307.20" y="693.54" textLength="50.96" lengthAdjust="spacingAndGlyphs">включён</text>
-  <circle cx="34.20" cy="706.97" r="3.06" fill="none" stroke="#8b949e" stroke-width="1.2"/>
-  <text x="45.12" y="710.76" fill="#8b949e" textLength="211.12" lengthAdjust="spacingAndGlyphs">Запасной транспорт внутри TLS</text>
-  <text x="307.20" y="710.76" fill="#8b949e" textLength="58.24" lengthAdjust="spacingAndGlyphs">выключен</text>
-  <text x="59.68" y="727.98" fill="#8b949e" textLength="378.56" lengthAdjust="spacingAndGlyphs">kalimera-deploy --resume --enable-fallback-transport</text>
+  <circle cx="34.20" cy="706.97" r="3.06" fill="#3fb950" stroke="#3fb950" stroke-width="1.2"/>
+  <text x="45.12" y="710.76" textLength="123.76" lengthAdjust="spacingAndGlyphs">Канал через бакет</text>
+  <text x="307.20" y="710.76" textLength="50.96" lengthAdjust="spacingAndGlyphs">включён</text>
+  <circle cx="34.20" cy="724.19" r="3.06" fill="#3fb950" stroke="#3fb950" stroke-width="1.2"/>
+  <text x="45.12" y="727.98" textLength="145.60" lengthAdjust="spacingAndGlyphs">Профиль mobile/AWG3+</text>
+  <text x="307.20" y="727.98" textLength="50.96" lengthAdjust="spacingAndGlyphs">включён</text>
   <circle cx="34.20" cy="741.41" r="3.06" fill="none" stroke="#8b949e" stroke-width="1.2"/>
-  <text x="45.12" y="745.20" fill="#8b949e" textLength="247.52" lengthAdjust="spacingAndGlyphs">Уход с пути, который теряет пакеты</text>
+  <text x="45.12" y="745.20" fill="#8b949e" textLength="211.12" lengthAdjust="spacingAndGlyphs">Запасной транспорт внутри TLS</text>
   <text x="307.20" y="745.20" fill="#8b949e" textLength="58.24" lengthAdjust="spacingAndGlyphs">выключен</text>
-  <text x="59.68" y="762.42" fill="#8b949e" textLength="327.60" lengthAdjust="spacingAndGlyphs">kalimera-deploy --resume --enable-loss-switch</text>
+  <text x="59.68" y="762.42" fill="#8b949e" textLength="378.56" lengthAdjust="spacingAndGlyphs">kalimera-deploy --resume --enable-fallback-transport</text>
   <circle cx="34.20" cy="775.85" r="3.06" fill="none" stroke="#8b949e" stroke-width="1.2"/>
-  <text x="45.12" y="779.64" fill="#8b949e" textLength="123.76" lengthAdjust="spacingAndGlyphs">Обратная проверка</text>
-  <text x="307.20" y="779.64" fill="#8b949e" textLength="65.52" lengthAdjust="spacingAndGlyphs">выключена</text>
-  <text x="59.68" y="796.86" fill="#8b949e" textLength="342.16" lengthAdjust="spacingAndGlyphs">kalimera-deploy --resume --enable-reverse-probe</text>
+  <text x="45.12" y="779.64" fill="#8b949e" textLength="247.52" lengthAdjust="spacingAndGlyphs">Уход с пути, который теряет пакеты</text>
+  <text x="307.20" y="779.64" fill="#8b949e" textLength="58.24" lengthAdjust="spacingAndGlyphs">выключен</text>
+  <text x="59.68" y="796.86" fill="#8b949e" textLength="327.60" lengthAdjust="spacingAndGlyphs">kalimera-deploy --resume --enable-loss-switch</text>
 </svg>

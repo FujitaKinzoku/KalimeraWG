@@ -9,7 +9,7 @@
   <text x="10.00" y="50.51" fill="#bc8cff" font-weight="700" textLength="61.67" lengthAdjust="spacingAndGlyphs">KalimeraWG</text>
   <text x="77.83" y="50.51" fill="#8b949e" textLength="12.33" lengthAdjust="spacingAndGlyphs">· </text>
   <text x="90.17" y="50.51" fill="#f0f6fc" font-weight="700" textLength="104.83" lengthAdjust="spacingAndGlyphs">состояние сервера</text>
-  <text x="287.50" y="50.51" fill="#8b949e" textLength="86.33" lengthAdjust="spacingAndGlyphs">ENTRY · v4.0.0</text>
+  <text x="287.50" y="50.51" fill="#8b949e" textLength="86.33" lengthAdjust="spacingAndGlyphs">ENTRY · v4.1.0</text>
   <path d="M10.00,61.90 L373.83,61.90" stroke="#8b949e" stroke-width="2" fill="none"/>
   <rect x="10.00" y="85.55" width="3.08" height="11.10" fill="#bc8cff"/>
   <text x="22.33" y="94.31" fill="#39c5cf" font-weight="700" textLength="37.00" lengthAdjust="spacingAndGlyphs">КАСКАД</text>
@@ -51,9 +51,9 @@
   <text x="170.33" y="357.11" textLength="86.33" lengthAdjust="spacingAndGlyphs">37% · диск 21%</text>
   <text x="22.33" y="371.71" fill="#8b949e" textLength="74.00" lengthAdjust="spacingAndGlyphs">Конфигурация</text>
   <circle cx="161.08" cy="368.50" r="2.59" fill="#39c5cf" stroke="#39c5cf" stroke-width="1.2"/>
-  <text x="170.33" y="371.71" textLength="178.83" lengthAdjust="spacingAndGlyphs">ревизия df7eeabd21b9 · версия</text>
-  <text x="170.33" y="386.31" textLength="104.83" lengthAdjust="spacingAndGlyphs">4.0.0 · применена</text>
-  <text x="170.33" y="400.91" textLength="123.33" lengthAdjust="spacingAndGlyphs">2026-12-15T11:52:38Z</text>
+  <text x="170.33" y="371.71" textLength="178.83" lengthAdjust="spacingAndGlyphs">ревизия 6fe6d211970f · версия</text>
+  <text x="170.33" y="386.31" textLength="104.83" lengthAdjust="spacingAndGlyphs">4.1.0 · применена</text>
+  <text x="170.33" y="400.91" textLength="123.33" lengthAdjust="spacingAndGlyphs">2027-01-12T11:52:38Z</text>
   <rect x="10.00" y="421.35" width="3.08" height="11.10" fill="#bc8cff"/>
   <text x="22.33" y="430.11" fill="#39c5cf" font-weight="700" textLength="43.17" lengthAdjust="spacingAndGlyphs">КЛИЕНТЫ</text>
   <path d="M71.67,426.90 L373.83,426.90" stroke="#8b949e" stroke-width="1" fill="none"/>

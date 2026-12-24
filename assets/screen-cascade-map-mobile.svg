@@ -1,7 +1,7 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="390" height="709" viewBox="0 0 390 709" role="img" aria-labelledby="title">
+<svg xmlns="http://www.w3.org/2000/svg" width="390" height="679" viewBox="0 0 390 679" role="img" aria-labelledby="title">
   <title id="title">Карта каскада: путь трафика, связи, серверы и ревизии</title>
   <style>text { font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", "DejaVu Sans Mono", monospace; font-size: 10.28px; fill: #e6edf3; white-space: pre; } .bar { font-size: 11px; fill: #8b949e; }</style>
-  <rect x="0.5" y="0.5" width="389" height="708" rx="10" fill="#0d1117" stroke="#30363d"/>
+  <rect x="0.5" y="0.5" width="389" height="678" rx="10" fill="#0d1117" stroke="#30363d"/>
   <path d="M0.5,26 L389.5,26" stroke="#30363d" fill="none"/>
   <path d="M10.5,0.5 H379.5 A10,10 0 0 1 389.5,10.5 V26 H0.5 V10.5 A10,10 0 0 1 10.5,0.5 z" fill="#161b22"/>
   <circle cx="16" cy="13.0" r="4.5" fill="#484f58"/><circle cx="32" cy="13.0" r="4.5" fill="#484f58"/><circle cx="48" cy="13.0" r="4.5" fill="#484f58"/>
@@ -9,7 +9,7 @@
   <text x="10.00" y="50.51" fill="#bc8cff" font-weight="700" textLength="61.67" lengthAdjust="spacingAndGlyphs">KalimeraWG</text>
   <text x="77.83" y="50.51" fill="#8b949e" textLength="12.33" lengthAdjust="spacingAndGlyphs">· </text>
   <text x="90.17" y="50.51" fill="#f0f6fc" font-weight="700" textLength="80.17" lengthAdjust="spacingAndGlyphs">карта каскада</text>
-  <text x="287.50" y="50.51" fill="#8b949e" textLength="86.33" lengthAdjust="spacingAndGlyphs">ENTRY · v4.0.0</text>
+  <text x="287.50" y="50.51" fill="#8b949e" textLength="86.33" lengthAdjust="spacingAndGlyphs">ENTRY · v4.1.0</text>
   <path d="M10.00,61.90 L373.83,61.90" stroke="#8b949e" stroke-width="2" fill="none"/>
   <rect x="10.00" y="85.55" width="3.08" height="11.10" fill="#bc8cff"/>
   <text x="22.33" y="94.31" fill="#39c5cf" font-weight="700" textLength="74.00" lengthAdjust="spacingAndGlyphs">ПУТЬ ТРАФИКА</text>
@@ -26,96 +26,71 @@
   <rect x="10.00" y="187.75" width="3.08" height="11.10" fill="#bc8cff"/>
   <text x="22.33" y="196.51" fill="#39c5cf" font-weight="700" textLength="30.83" lengthAdjust="spacingAndGlyphs">СВЯЗИ</text>
   <path d="M59.33,193.30 L373.83,193.30" stroke="#8b949e" stroke-width="1" fill="none"/>
-  <text x="22.33" y="211.11" fill="#8b949e" textLength="30.83" lengthAdjust="spacingAndGlyphs">Связь</text>
-  <text x="127.17" y="211.11" fill="#8b949e" textLength="18.50" lengthAdjust="spacingAndGlyphs">Чем</text>
-  <text x="269.00" y="211.11" fill="#8b949e" textLength="55.50" lengthAdjust="spacingAndGlyphs">Состояние</text>
-  <text x="22.33" y="225.71" textLength="92.50" lengthAdjust="spacingAndGlyphs">клиенты → ENTRY</text>
-  <text x="127.17" y="225.71" textLength="55.50" lengthAdjust="spacingAndGlyphs">AmneziaWG</text>
-  <text x="22.33" y="240.31" textLength="67.83" lengthAdjust="spacingAndGlyphs">CDN → FRONT</text>
-  <text x="127.17" y="240.31" textLength="129.50" lengthAdjust="spacingAndGlyphs">VLESS XHTTP через CDN</text>
-  <text x="22.33" y="254.91" textLength="80.17" lengthAdjust="spacingAndGlyphs">FRONT → ENTRY</text>
-  <text x="127.17" y="254.91" textLength="80.17" lengthAdjust="spacingAndGlyphs">VLESS REALITY</text>
-  <text x="22.33" y="269.51" textLength="92.50" lengthAdjust="spacingAndGlyphs">ENTRY → EXIT о…</text>
-  <text x="127.17" y="269.51" textLength="98.67" lengthAdjust="spacingAndGlyphs">AmneziaWG kernel</text>
-  <text x="269.00" y="269.51" textLength="55.50" lengthAdjust="spacingAndGlyphs">в резерве</text>
-  <text x="22.33" y="284.11" textLength="92.50" lengthAdjust="spacingAndGlyphs">ENTRY → EXIT р…</text>
-  <text x="127.17" y="284.11" textLength="98.67" lengthAdjust="spacingAndGlyphs">AmneziaWG kernel</text>
-  <text x="269.00" y="284.11" textLength="55.50" lengthAdjust="spacingAndGlyphs">в резерве</text>
-  <text x="22.33" y="298.71" textLength="92.50" lengthAdjust="spacingAndGlyphs">ENTRY → EXIT т…</text>
-  <text x="127.17" y="298.71" textLength="98.67" lengthAdjust="spacingAndGlyphs">AmneziaWG kernel</text>
-  <text x="269.00" y="298.71" textLength="74.00" lengthAdjust="spacingAndGlyphs">несёт трафик</text>
-  <text x="22.33" y="313.31" textLength="92.50" lengthAdjust="spacingAndGlyphs">EXIT основной …</text>
-  <text x="127.17" y="313.31" textLength="61.67" lengthAdjust="spacingAndGlyphs">через WARP</text>
-  <text x="269.00" y="313.31" textLength="104.83" lengthAdjust="spacingAndGlyphs">по отчёту сервера</text>
-  <text x="22.33" y="327.91" textLength="92.50" lengthAdjust="spacingAndGlyphs">EXIT резервный…</text>
-  <text x="127.17" y="327.91" textLength="61.67" lengthAdjust="spacingAndGlyphs">через WARP</text>
-  <text x="269.00" y="327.91" textLength="104.83" lengthAdjust="spacingAndGlyphs">по отчёту сервера</text>
-  <text x="22.33" y="342.51" textLength="92.50" lengthAdjust="spacingAndGlyphs">EXIT третий → …</text>
-  <text x="127.17" y="342.51" textLength="61.67" lengthAdjust="spacingAndGlyphs">через WARP</text>
-  <text x="269.00" y="342.51" textLength="104.83" lengthAdjust="spacingAndGlyphs">по отчёту сервера</text>
-  <rect x="10.00" y="362.95" width="3.08" height="11.10" fill="#bc8cff"/>
-  <text x="22.33" y="371.71" fill="#39c5cf" font-weight="700" textLength="43.17" lengthAdjust="spacingAndGlyphs">СЕРВЕРЫ</text>
-  <path d="M71.67,368.50 L195.00,368.50" stroke="#8b949e" stroke-width="1" fill="none"/>
-  <text x="201.17" y="371.71" fill="#8b949e" textLength="172.67" lengthAdjust="spacingAndGlyphs">связь проверена 14:05:00 UTC</text>
-  <text x="22.33" y="386.31" fill="#8b949e" textLength="37.00" lengthAdjust="spacingAndGlyphs">Сервер</text>
-  <text x="121.00" y="386.31" fill="#8b949e" textLength="98.67" lengthAdjust="spacingAndGlyphs">Управление (SSH)</text>
-  <text x="250.50" y="386.31" fill="#8b949e" textLength="37.00" lengthAdjust="spacingAndGlyphs">Трафик</text>
-  <text x="299.83" y="386.31" fill="#8b949e" textLength="43.17" lengthAdjust="spacingAndGlyphs">Ревизия</text>
-  <text x="22.33" y="400.91" textLength="30.83" lengthAdjust="spacingAndGlyphs">FRONT</text>
-  <text x="121.00" y="400.91" textLength="117.17" lengthAdjust="spacingAndGlyphs">порт отвечает · 43…</text>
-  <text x="250.50" y="400.91" textLength="37.00" lengthAdjust="spacingAndGlyphs">приём…</text>
-  <text x="299.83" y="400.91" textLength="74.00" lengthAdjust="spacingAndGlyphs">df7eeabd21b9</text>
-  <text x="22.33" y="415.51" textLength="30.83" lengthAdjust="spacingAndGlyphs">ENTRY</text>
-  <text x="121.00" y="415.51" textLength="67.83" lengthAdjust="spacingAndGlyphs">этот сервер</text>
-  <text x="250.50" y="415.51" textLength="37.00" lengthAdjust="spacingAndGlyphs">этот …</text>
-  <text x="299.83" y="415.51" textLength="74.00" lengthAdjust="spacingAndGlyphs">df7eeabd21b9</text>
-  <text x="22.33" y="430.11" textLength="80.17" lengthAdjust="spacingAndGlyphs">EXIT основной</text>
-  <text x="121.00" y="430.11" textLength="117.17" lengthAdjust="spacingAndGlyphs">порт отвечает · 41…</text>
-  <text x="250.50" y="430.11" fill="#8b949e" textLength="37.00" lengthAdjust="spacingAndGlyphs">холод…</text>
-  <text x="299.83" y="430.11" textLength="74.00" lengthAdjust="spacingAndGlyphs">df7eeabd21b9</text>
-  <text x="22.33" y="444.71" textLength="86.33" lengthAdjust="spacingAndGlyphs">EXIT резервный</text>
-  <text x="121.00" y="444.71" textLength="117.17" lengthAdjust="spacingAndGlyphs">порт отвечает · 38…</text>
-  <text x="250.50" y="444.71" fill="#8b949e" textLength="37.00" lengthAdjust="spacingAndGlyphs">холод…</text>
-  <text x="299.83" y="444.71" textLength="74.00" lengthAdjust="spacingAndGlyphs">df7eeabd21b9</text>
-  <text x="22.33" y="459.31" textLength="67.83" lengthAdjust="spacingAndGlyphs">EXIT третий</text>
-  <text x="121.00" y="459.31" textLength="117.17" lengthAdjust="spacingAndGlyphs">порт отвечает · 47…</text>
-  <text x="250.50" y="459.31" textLength="37.00" lengthAdjust="spacingAndGlyphs">несёт…</text>
-  <text x="299.83" y="459.31" textLength="74.00" lengthAdjust="spacingAndGlyphs">df7eeabd21b9</text>
-  <rect x="10.00" y="479.75" width="3.08" height="11.10" fill="#bc8cff"/>
-  <text x="22.33" y="488.51" fill="#39c5cf" font-weight="700" textLength="61.67" lengthAdjust="spacingAndGlyphs">УПРАВЛЕНИЕ</text>
-  <path d="M90.17,485.30 L373.83,485.30" stroke="#8b949e" stroke-width="1" fill="none"/>
-  <text x="22.33" y="503.11" fill="#8b949e" textLength="61.67" lengthAdjust="spacingAndGlyphs">Контроллер</text>
-  <circle cx="148.75" cy="499.90" r="2.59" fill="#3fb950" stroke="#3fb950" stroke-width="1.2"/>
-  <text x="158.00" y="503.11" textLength="166.50" lengthAdjust="spacingAndGlyphs">доступен · /root/KalimeraWG</text>
-  <text x="22.33" y="517.71" fill="#8b949e" textLength="111.00" lengthAdjust="spacingAndGlyphs">Последняя операция</text>
-  <text x="145.67" y="517.71" textLength="228.17" lengthAdjust="spacingAndGlyphs">2026-12-15 11:52:18 UTC · выполнено ·</text>
-  <text x="145.67" y="532.31" textLength="185.00" lengthAdjust="spacingAndGlyphs">--resume --enable-fastest-path</text>
-  <text x="22.33" y="546.91" fill="#8b949e" textLength="104.83" lengthAdjust="spacingAndGlyphs">Ожидаемая ревизия</text>
-  <text x="145.67" y="546.91" textLength="154.17" lengthAdjust="spacingAndGlyphs">df7eeabd21b9 · контроллер</text>
-  <text x="22.33" y="561.51" fill="#8b949e" textLength="92.50" lengthAdjust="spacingAndGlyphs">Отчёты серверов</text>
-  <text x="145.67" y="561.51" textLength="215.83" lengthAdjust="spacingAndGlyphs">полная проверка 2026-12-16 14:01:00</text>
-  <text x="145.67" y="576.11" textLength="104.83" lengthAdjust="spacingAndGlyphs">UTC · 4 мин назад</text>
-  <rect x="10.00" y="596.55" width="3.08" height="11.10" fill="#bc8cff"/>
-  <text x="22.33" y="605.31" fill="#39c5cf" font-weight="700" textLength="49.33" lengthAdjust="spacingAndGlyphs">ПРОБЛЕМЫ</text>
-  <path d="M77.83,602.10 L349.17,602.10" stroke="#8b949e" stroke-width="1" fill="none"/>
-  <text x="355.33" y="605.31" fill="#8b949e" textLength="18.50" lengthAdjust="spacingAndGlyphs">нет</text>
-  <circle cx="25.42" cy="616.70" r="2.59" fill="#3fb950" stroke="#3fb950" stroke-width="1.2"/>
-  <text x="34.67" y="619.91" textLength="80.17" lengthAdjust="spacingAndGlyphs">замечаний нет</text>
-  <path d="M13.08,645.90 L16.17,645.90" stroke="#3fb950" stroke-width="1" fill="none"/>
-  <path d="M13.08,645.90 L13.08,653.20" stroke="#3fb950" stroke-width="1" fill="none"/>
-  <path d="M16.17,645.90 L367.67,645.90" stroke="#3fb950" stroke-width="1" fill="none"/>
-  <path d="M367.67,645.90 L370.75,645.90" stroke="#3fb950" stroke-width="1" fill="none"/>
-  <path d="M370.75,645.90 L370.75,653.20" stroke="#3fb950" stroke-width="1" fill="none"/>
-  <path d="M13.08,653.20 L13.08,667.80" stroke="#3fb950" stroke-width="1" fill="none"/>
-  <text x="22.33" y="663.71" fill="#3fb950" font-weight="700" textLength="12.33" lengthAdjust="spacingAndGlyphs">OK</text>
-  <text x="47.00" y="663.71" fill="#3fb950" font-weight="700" textLength="320.67" lengthAdjust="spacingAndGlyphs">каскад: серверы отвечают · трафик через EXIT идёт · </text>
-  <path d="M370.75,653.20 L370.75,667.80" stroke="#3fb950" stroke-width="1" fill="none"/>
-  <path d="M13.08,667.80 L13.08,682.40" stroke="#3fb950" stroke-width="1" fill="none"/>
-  <text x="22.33" y="678.31" fill="#3fb950" font-weight="700" textLength="80.17" lengthAdjust="spacingAndGlyphs">замечаний нет</text>
-  <path d="M370.75,667.80 L370.75,682.40" stroke="#3fb950" stroke-width="1" fill="none"/>
-  <path d="M13.08,689.70 L16.17,689.70" stroke="#3fb950" stroke-width="1" fill="none"/>
-  <path d="M13.08,682.40 L13.08,689.70" stroke="#3fb950" stroke-width="1" fill="none"/>
-  <path d="M16.17,689.70 L367.67,689.70" stroke="#3fb950" stroke-width="1" fill="none"/>
-  <path d="M367.67,689.70 L370.75,689.70" stroke="#3fb950" stroke-width="1" fill="none"/>
-  <path d="M370.75,682.40 L370.75,689.70" stroke="#3fb950" stroke-width="1" fill="none"/>
+  <text x="22.33" y="211.11" fill="#8b949e" textLength="18.50" lengthAdjust="spacingAndGlyphs">Чем</text>
+  <text x="164.17" y="211.11" fill="#8b949e" textLength="55.50" lengthAdjust="spacingAndGlyphs">Состояние</text>
+  <text x="22.33" y="225.71" textLength="55.50" lengthAdjust="spacingAndGlyphs">AmneziaWG</text>
+  <text x="47.00" y="240.31" fill="#8b949e" textLength="37.00" lengthAdjust="spacingAndGlyphs">Связь:</text>
+  <text x="90.17" y="240.31" textLength="92.50" lengthAdjust="spacingAndGlyphs">клиенты → ENTRY</text>
+  <text x="22.33" y="254.91" textLength="129.50" lengthAdjust="spacingAndGlyphs">VLESS XHTTP через CDN</text>
+  <text x="47.00" y="269.51" fill="#8b949e" textLength="37.00" lengthAdjust="spacingAndGlyphs">Связь:</text>
+  <text x="90.17" y="269.51" textLength="67.83" lengthAdjust="spacingAndGlyphs">CDN → FRONT</text>
+  <text x="22.33" y="284.11" textLength="80.17" lengthAdjust="spacingAndGlyphs">VLESS REALITY</text>
+  <text x="47.00" y="298.71" fill="#8b949e" textLength="37.00" lengthAdjust="spacingAndGlyphs">Связь:</text>
+  <text x="90.17" y="298.71" textLength="80.17" lengthAdjust="spacingAndGlyphs">FRONT → ENTRY</text>
+  <text x="22.33" y="313.31" textLength="98.67" lengthAdjust="spacingAndGlyphs">AmneziaWG kernel</text>
+  <text x="164.17" y="313.31" textLength="55.50" lengthAdjust="spacingAndGlyphs">в резерве</text>
+  <text x="47.00" y="327.91" fill="#8b949e" textLength="37.00" lengthAdjust="spacingAndGlyphs">Связь:</text>
+  <text x="90.17" y="327.91" textLength="129.50" lengthAdjust="spacingAndGlyphs">ENTRY → EXIT основной</text>
+  <text x="22.33" y="342.51" textLength="98.67" lengthAdjust="spacingAndGlyphs">AmneziaWG kernel</text>
+  <text x="164.17" y="342.51" textLength="55.50" lengthAdjust="spacingAndGlyphs">в резерве</text>
+  <text x="47.00" y="357.11" fill="#8b949e" textLength="37.00" lengthAdjust="spacingAndGlyphs">Связь:</text>
+  <text x="90.17" y="357.11" textLength="135.67" lengthAdjust="spacingAndGlyphs">ENTRY → EXIT резервный</text>
+  <text x="22.33" y="371.71" textLength="98.67" lengthAdjust="spacingAndGlyphs">AmneziaWG kernel</text>
+  <text x="164.17" y="371.71" textLength="74.00" lengthAdjust="spacingAndGlyphs">несёт трафик</text>
+  <text x="47.00" y="386.31" fill="#8b949e" textLength="37.00" lengthAdjust="spacingAndGlyphs">Связь:</text>
+  <text x="90.17" y="386.31" textLength="117.17" lengthAdjust="spacingAndGlyphs">ENTRY → EXIT третий</text>
+  <text x="22.33" y="400.91" textLength="61.67" lengthAdjust="spacingAndGlyphs">через WARP</text>
+  <text x="164.17" y="400.91" textLength="104.83" lengthAdjust="spacingAndGlyphs">по отчёту сервера</text>
+  <text x="47.00" y="415.51" fill="#8b949e" textLength="37.00" lengthAdjust="spacingAndGlyphs">Связь:</text>
+  <text x="90.17" y="415.51" textLength="148.00" lengthAdjust="spacingAndGlyphs">EXIT основной → интернет</text>
+  <text x="22.33" y="430.11" textLength="61.67" lengthAdjust="spacingAndGlyphs">через WARP</text>
+  <text x="164.17" y="430.11" textLength="104.83" lengthAdjust="spacingAndGlyphs">по отчёту сервера</text>
+  <text x="47.00" y="444.71" fill="#8b949e" textLength="37.00" lengthAdjust="spacingAndGlyphs">Связь:</text>
+  <text x="90.17" y="444.71" textLength="154.17" lengthAdjust="spacingAndGlyphs">EXIT резервный → интернет</text>
+  <text x="22.33" y="459.31" textLength="61.67" lengthAdjust="spacingAndGlyphs">через WARP</text>
+  <text x="164.17" y="459.31" textLength="104.83" lengthAdjust="spacingAndGlyphs">по отчёту сервера</text>
+  <text x="47.00" y="473.91" fill="#8b949e" textLength="37.00" lengthAdjust="spacingAndGlyphs">Связь:</text>
+  <text x="90.17" y="473.91" textLength="135.67" lengthAdjust="spacingAndGlyphs">EXIT третий → интернет</text>
+  <rect x="10.00" y="494.35" width="3.08" height="11.10" fill="#bc8cff"/>
+  <text x="22.33" y="503.11" fill="#39c5cf" font-weight="700" textLength="43.17" lengthAdjust="spacingAndGlyphs">СЕРВЕРЫ</text>
+  <path d="M71.67,499.90 L195.00,499.90" stroke="#8b949e" stroke-width="1" fill="none"/>
+  <text x="201.17" y="503.11" fill="#8b949e" textLength="172.67" lengthAdjust="spacingAndGlyphs">связь проверена 14:05:00 UTC</text>
+  <text x="22.33" y="517.71" fill="#8b949e" textLength="37.00" lengthAdjust="spacingAndGlyphs">Сервер</text>
+  <text x="121.00" y="517.71" fill="#8b949e" textLength="98.67" lengthAdjust="spacingAndGlyphs">Управление (SSH)</text>
+  <text x="262.83" y="517.71" fill="#8b949e" textLength="43.17" lengthAdjust="spacingAndGlyphs">Ревизия</text>
+  <text x="22.33" y="532.31" textLength="30.83" lengthAdjust="spacingAndGlyphs">FRONT</text>
+  <text x="121.00" y="532.31" textLength="129.50" lengthAdjust="spacingAndGlyphs">порт отвечает · 43 мс</text>
+  <text x="262.83" y="532.31" textLength="74.00" lengthAdjust="spacingAndGlyphs">6fe6d211970f</text>
+  <text x="47.00" y="546.91" fill="#8b949e" textLength="43.17" lengthAdjust="spacingAndGlyphs">Трафик:</text>
+  <text x="96.33" y="546.91" textLength="135.67" lengthAdjust="spacingAndGlyphs">приём на ENTRY активен</text>
+  <text x="22.33" y="561.51" textLength="30.83" lengthAdjust="spacingAndGlyphs">ENTRY</text>
+  <text x="121.00" y="561.51" textLength="67.83" lengthAdjust="spacingAndGlyphs">этот сервер</text>
+  <text x="262.83" y="561.51" textLength="74.00" lengthAdjust="spacingAndGlyphs">6fe6d211970f</text>
+  <text x="47.00" y="576.11" fill="#8b949e" textLength="43.17" lengthAdjust="spacingAndGlyphs">Трафик:</text>
+  <text x="96.33" y="576.11" textLength="166.50" lengthAdjust="spacingAndGlyphs">этот сервер · работает 6 дн</text>
+  <text x="22.33" y="590.71" textLength="80.17" lengthAdjust="spacingAndGlyphs">EXIT основной</text>
+  <text x="121.00" y="590.71" textLength="129.50" lengthAdjust="spacingAndGlyphs">порт отвечает · 41 мс</text>
+  <text x="262.83" y="590.71" textLength="74.00" lengthAdjust="spacingAndGlyphs">6fe6d211970f</text>
+  <text x="47.00" y="605.31" fill="#8b949e" textLength="43.17" lengthAdjust="spacingAndGlyphs">Трафик:</text>
+  <text x="96.33" y="605.31" fill="#8b949e" textLength="191.17" lengthAdjust="spacingAndGlyphs">холодный резерв, туннель закрыт</text>
+  <text x="22.33" y="619.91" textLength="86.33" lengthAdjust="spacingAndGlyphs">EXIT резервный</text>
+  <text x="121.00" y="619.91" textLength="129.50" lengthAdjust="spacingAndGlyphs">порт отвечает · 38 мс</text>
+  <text x="262.83" y="619.91" textLength="74.00" lengthAdjust="spacingAndGlyphs">6fe6d211970f</text>
+  <text x="47.00" y="634.51" fill="#8b949e" textLength="43.17" lengthAdjust="spacingAndGlyphs">Трафик:</text>
+  <text x="96.33" y="634.51" fill="#8b949e" textLength="191.17" lengthAdjust="spacingAndGlyphs">холодный резерв, туннель закрыт</text>
+  <text x="22.33" y="649.11" textLength="67.83" lengthAdjust="spacingAndGlyphs">EXIT третий</text>
+  <text x="121.00" y="649.11" textLength="129.50" lengthAdjust="spacingAndGlyphs">порт отвечает · 47 мс</text>
+  <text x="262.83" y="649.11" textLength="74.00" lengthAdjust="spacingAndGlyphs">6fe6d211970f</text>
+  <text x="47.00" y="663.71" fill="#8b949e" textLength="43.17" lengthAdjust="spacingAndGlyphs">Трафик:</text>
+  <text x="96.33" y="663.71" textLength="178.83" lengthAdjust="spacingAndGlyphs">несёт трафик · задержка 29 мс</text>
 </svg>

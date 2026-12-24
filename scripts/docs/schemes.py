@@ -11,7 +11,9 @@ MODULES = [
         (("mobile/AWG3+", "mobile/AWG3+"), True),
         (("FRONT: VLESS по TLS", "FRONT: VLESS over TLS"), False),
         (("облачный CDN", "cloud CDN"), False),
-        (("подписки AUTO, MAIN, RESERVE", "AUTO, MAIN, RESERVE subscriptions"), False),
+        (("запасной CDN", "spare CDN"), False),
+        (("аварийный канал через бакет S3", "emergency channel through an S3 bucket"), False),
+        (("подписки: AUTO, MAIN, SPARE, RESERVE, BUCKET", "subscriptions: AUTO, MAIN, SPARE, RESERVE, BUCKET"), False),
         (("сайт в корне FRONT", "site at the FRONT root"), False),
     ]),
     (("ПУТИ ДО EXIT", "PATHS TO EXIT"), [

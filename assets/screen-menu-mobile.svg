@@ -9,7 +9,7 @@
   <text x="10.00" y="50.51" fill="#bc8cff" font-weight="700" textLength="61.67" lengthAdjust="spacingAndGlyphs">KalimeraWG</text>
   <text x="77.83" y="50.51" fill="#8b949e" textLength="12.33" lengthAdjust="spacingAndGlyphs">· </text>
   <text x="90.17" y="50.51" fill="#f0f6fc" font-weight="700" textLength="24.67" lengthAdjust="spacingAndGlyphs">меню</text>
-  <text x="287.50" y="50.51" fill="#8b949e" textLength="86.33" lengthAdjust="spacingAndGlyphs">ENTRY · v4.0.0</text>
+  <text x="287.50" y="50.51" fill="#8b949e" textLength="86.33" lengthAdjust="spacingAndGlyphs">ENTRY · v4.1.0</text>
   <path d="M10.00,61.90 L373.83,61.90" stroke="#8b949e" stroke-width="2" fill="none"/>
   <rect x="10.00" y="85.55" width="3.08" height="11.10" fill="#bc8cff"/>
   <text x="22.33" y="94.31" fill="#39c5cf" font-weight="700" textLength="37.00" lengthAdjust="spacingAndGlyphs">КАСКАД</text>
@@ -21,25 +21,25 @@
   <text x="22.33" y="138.11" fill="#8b949e" textLength="30.83" lengthAdjust="spacingAndGlyphs">FRONT</text>
   <circle cx="124.08" cy="134.90" r="2.59" fill="#3fb950" stroke="#3fb950" stroke-width="1.2"/>
   <text x="133.33" y="138.11" textLength="228.17" lengthAdjust="spacingAndGlyphs">SSH отвечает 43 мс · трафик: приём на</text>
-  <text x="133.33" y="152.71" textLength="222.00" lengthAdjust="spacingAndGlyphs">ENTRY активен · ревизия df7eeabd21b9</text>
+  <text x="133.33" y="152.71" textLength="222.00" lengthAdjust="spacingAndGlyphs">ENTRY активен · ревизия 6fe6d211970f</text>
   <text x="22.33" y="167.31" fill="#8b949e" textLength="30.83" lengthAdjust="spacingAndGlyphs">ENTRY</text>
   <circle cx="124.08" cy="164.10" r="2.59" fill="#3fb950" stroke="#3fb950" stroke-width="1.2"/>
-  <text x="133.33" y="167.31" textLength="209.67" lengthAdjust="spacingAndGlyphs">этот сервер · ревизия df7eeabd21b9</text>
+  <text x="133.33" y="167.31" textLength="209.67" lengthAdjust="spacingAndGlyphs">этот сервер · ревизия 6fe6d211970f</text>
   <text x="22.33" y="181.91" fill="#8b949e" textLength="80.17" lengthAdjust="spacingAndGlyphs">EXIT основной</text>
   <circle cx="124.08" cy="178.70" r="2.59" fill="#3fb950" stroke="#3fb950" stroke-width="1.2"/>
   <text x="133.33" y="181.91" textLength="228.17" lengthAdjust="spacingAndGlyphs">SSH отвечает 41 мс · трафик: холодный</text>
   <text x="133.33" y="196.51" textLength="197.33" lengthAdjust="spacingAndGlyphs">резерв, туннель закрыт · ревизия</text>
-  <text x="133.33" y="211.11" textLength="74.00" lengthAdjust="spacingAndGlyphs">df7eeabd21b9</text>
+  <text x="133.33" y="211.11" textLength="74.00" lengthAdjust="spacingAndGlyphs">6fe6d211970f</text>
   <text x="22.33" y="225.71" fill="#8b949e" textLength="86.33" lengthAdjust="spacingAndGlyphs">EXIT резервный</text>
   <circle cx="124.08" cy="222.50" r="2.59" fill="#3fb950" stroke="#3fb950" stroke-width="1.2"/>
   <text x="133.33" y="225.71" textLength="228.17" lengthAdjust="spacingAndGlyphs">SSH отвечает 38 мс · трафик: холодный</text>
   <text x="133.33" y="240.31" textLength="197.33" lengthAdjust="spacingAndGlyphs">резерв, туннель закрыт · ревизия</text>
-  <text x="133.33" y="254.91" textLength="74.00" lengthAdjust="spacingAndGlyphs">df7eeabd21b9</text>
+  <text x="133.33" y="254.91" textLength="74.00" lengthAdjust="spacingAndGlyphs">6fe6d211970f</text>
   <text x="22.33" y="269.51" fill="#8b949e" textLength="67.83" lengthAdjust="spacingAndGlyphs">EXIT третий</text>
   <circle cx="124.08" cy="266.30" r="2.59" fill="#3fb950" stroke="#3fb950" stroke-width="1.2"/>
   <text x="133.33" y="269.51" textLength="209.67" lengthAdjust="spacingAndGlyphs">SSH отвечает 47 мс · трафик: несёт</text>
   <text x="133.33" y="284.11" textLength="203.50" lengthAdjust="spacingAndGlyphs">трафик · задержка 29 мс · ревизия</text>
-  <text x="133.33" y="298.71" textLength="74.00" lengthAdjust="spacingAndGlyphs">df7eeabd21b9</text>
+  <text x="133.33" y="298.71" textLength="74.00" lengthAdjust="spacingAndGlyphs">6fe6d211970f</text>
   <text x="22.33" y="313.31" fill="#8b949e" textLength="24.67" lengthAdjust="spacingAndGlyphs">Итог</text>
   <circle cx="124.08" cy="310.10" r="2.59" fill="#3fb950" stroke="#3fb950" stroke-width="1.2"/>
   <text x="133.33" y="313.31" textLength="240.50" lengthAdjust="spacingAndGlyphs">каскад: серверы отвечают · трафик через</text>
