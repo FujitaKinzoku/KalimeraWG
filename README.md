@@ -146,10 +146,10 @@ sudo rm /etc/ssh/sshd_config.d/01-bootstrap.conf && sudo systemctl restart ssh
 сначала выполните `sudo -i`.
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/FujitaKinzoku/KalimeraWG/v4.1.0/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/FujitaKinzoku/KalimeraWG/v4.1.1/install.sh | bash
 ```
 
-Команда ставит закреплённый выпуск `v4.1.0`. Установщик спрашивает адреса
+Команда ставит закреплённый выпуск `v4.1.1`. Установщик спрашивает адреса
 серверов, ваш публичный SSH-ключ и состав каскада, затем настраивает все серверы
 одним запуском: 20-40 минут для ENTRY, EXIT и FRONT. Если SSH оборвался, deploy
 продолжается сам: вернуться к нему - `kalimera-deploy --attach`, продолжить
@@ -174,7 +174,7 @@ curl -fsSL https://raw.githubusercontent.com/FujitaKinzoku/KalimeraWG/v4.1.0/ins
 ```bash
 apt-get -o DPkg::Lock::Timeout=600 update
 apt-get -o DPkg::Lock::Timeout=600 install -y git
-git clone --branch v4.1.0 --depth 1 \
+git clone --branch v4.1.1 --depth 1 \
   https://github.com/FujitaKinzoku/KalimeraWG.git /root/KalimeraWG
 cd /root/KalimeraWG
 ./deploy
@@ -902,7 +902,7 @@ FRONT за облачным CDN: deploy на ansible-core 2.21.7 прошёл, `
 
 ```bash
 sudo git --no-pager -C /root/KalimeraWG fetch origin --tags --force
-sudo git --no-pager -C /root/KalimeraWG switch --detach v4.1.0
+sudo git --no-pager -C /root/KalimeraWG switch --detach v4.1.1
 kalimera-deploy --resume
 ```
 
@@ -924,7 +924,7 @@ kalimera-deploy --resume
    на FRONT последний стабильный выпуск Xray-core (на день выпуска 4.1.0 это
    26.12.22), проверяет аплинк через CDN и при неудаче сама возвращает прежнюю
    версию. Каскаду без FRONT этот шаг не нужен.
-2. Три команды выше: код `v4.1.0` и `kalimera-deploy --resume`. Первый запуск
+2. Три команды выше: код `v4.1.1` и `kalimera-deploy --resume`. Первый запуск
    сам обновляет управляющее окружение до ansible-core 2.21.7: ENTRY в эту
    минуту нужен доступ к PyPI и к Galaxy.
 3. Войдите на серверы заново: сеанс SSH, открытый до обновления, на изменение
