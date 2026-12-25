@@ -359,6 +359,8 @@ class ColdReserveTests(ChannelCase):
         self.assertEqual(lines[0][0], "OK")
         self.assertIn("включён командой", lines[0][1])
         self.assertIn("работает, пока его не выключат", lines[0][1])
+        # Без режима «стук» о нём ни слова.
+        self.assertNotIn("стук", " ".join(text for _status, text in lines))
 
     def test_switching_off_stops_the_service_and_empties_the_folder(self) -> None:
         self.assertTrue(self.channel.on())
@@ -503,6 +505,34 @@ class KnockTests(ChannelCase):
         lines = bucket.status_lines(self.channel.status())
         self.assertIn("включён «стуком» телефона", lines[0][1])
         self.assertIn("выключится сам после 30 мин без трафика", lines[0][1])
+
+        # Разбуженному «стуком» каналу напоминать о режиме незачем.
+        self.assertNotIn("Режим «стук» настроен", " ".join(text for _status, text in lines))
+
+    def test_channel_switched_on_by_a_command_says_that_the_knock_is_waiting(self) -> None:
+        # Найдено на рабочем каскаде: «стук» включили у канала, который уже был
+        # включён командой, и состояние осталось прежним - не видно ни того, что
+        # режим настроен, ни того, что канал надо выключить.
+        self.assertTrue(self.channel.on())
+        lines = bucket.status_lines(self.channel.status())
+        self.assertIn("включён командой", lines[0][1])
+        self.assertEqual(lines[-1], ["INFO", "Режим «стук» настроен, но канал включён командой и сам не выключится. "
+                                             "Чтобы FRONT включал его по подключению телефона: vless-user bucket off."])
+        # Включён на срок: выключится сам, и дальше его включает телефон.
+        self.assertTrue(self.channel.on(hours=2))
+        lines = bucket.status_lines(self.channel.status())
+        self.assertEqual(lines[-1], ["INFO", "Режим «стук» настроен: когда канал выключится, FRONT будет включать "
+                                             "его сам по подключению телефона."])
+        # Срок вышел: канал в холодном резерве ждёт «стука», и строка не нужна.
+        self.now += 2 * 3600 + 1
+        self.assertTrue(self.channel.watch())
+        lines = bucket.status_lines(self.channel.status())
+        self.assertEqual([status for status, _text in lines], ["OFF"])
+        self.assertIn("включит канал, когда подключится телефон", lines[0][1])
+        # И действительно включает.
+        self.announce()
+        self.assertTrue(self.channel.watch())
+        self.assertEqual(self.channel.state()["by"], "knock")
 
     def test_an_expired_announcement_is_removed_and_wakes_nothing(self) -> None:
         stale = self.announce(age=900, tail="cd")

@@ -723,6 +723,16 @@ def status_lines(document: dict) -> list:
                 lines.append(["INFO", f"Служба канала перезапускается сама, {REFRESH_REASON}: прошлый запуск - "
                                       f"{clock_text(begun)}, следующий - после {clock_text(first)} в первую паузу в "
                                       f"{REFRESH_QUIET_SECONDS // 60} мин без трафика{forced}. {REFRESH_ADVICE}"])
+        if document["wake"] == "knock" and document.get("by") != "knock":
+            # «Стука» FRONT ждёт только в холодном резерве. У канала, включённого
+            # командой, состояние то же, что и без этого режима: без строки не видно
+            # ни того, что режим настроен, ни того, что нужно сделать.
+            if document.get("until"):
+                lines.append(["INFO", "Режим «стук» настроен: когда канал выключится, FRONT будет включать его сам "
+                                      "по подключению телефона."])
+            else:
+                lines.append(["INFO", "Режим «стук» настроен, но канал включён командой и сам не выключится. Чтобы "
+                                      "FRONT включал его по подключению телефона: vless-user bucket off."])
     else:
         text = f"Канал через бакет в холодном резерве ({place}): служба остановлена"
         if document["wake"] == "knock":

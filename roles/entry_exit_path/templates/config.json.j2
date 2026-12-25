@@ -66,7 +66,8 @@
 {#
   Скорость загрузки в выборе самого быстрого пути и начальный выбор: ключи есть
   всегда, а действуют только в режиме - включённом и настройкой, и командой
-  exit-path prefer auto.
+  exit-path prefer auto. Так же и правило задержки в выборе пути
+  (fastest_choice_latency).
 #}
 {% set speed_extra = {
   'fastest_speed': entry_exit_path_fastest_speed | default(true) | bool,
@@ -77,7 +78,8 @@
   'fastest_speed_better_ratio': entry_exit_path_fastest_speed_better_ratio | default(1.25) | float,
   'fastest_speed_better_mbit': entry_exit_path_fastest_speed_better_mbit | default(15) | float,
   'fastest_speed_enough_mbit': entry_exit_path_fastest_speed_enough_mbit | default(0) | float,
-  'fastest_speed_choice_minutes': entry_exit_path_fastest_speed_choice_minutes | default(60) | int
+  'fastest_speed_choice_minutes': entry_exit_path_fastest_speed_choice_minutes | default(60) | int,
+  'fastest_choice_latency': entry_exit_path_fastest_choice_latency | default(true) | bool
 } %}
 {#
   Цепочка, которой ENTRY закрывает у себя прямой транспорт пути на запасном, и

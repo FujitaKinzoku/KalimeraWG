@@ -101,8 +101,9 @@ one of two modes.
 - **Fastest path** (`--enable-fastest-path`). There is no fixed usual path. The
   selector keeps the delay and loss of every path, measures download speed once
   an hour and keeps traffic on the fastest stable one. For speed alone it moves
-  only after another path has won two measurement rounds; a path that traffic
-  was forced to leave gets it back after a probation period.
+  only after another path has won two measurement rounds; when no path wins on
+  speed, it moves to a path that answers notably quicker and downloads no less;
+  a path that traffic was forced to leave gets it back after a probation period.
 - **Cold standby.** The tunnel of a path that carries no traffic is closed, so
   no second identical channel is visible from outside. The server is watched by
   a heartbeat every 3-9 minutes and a tunnel check every 2-6 hours.
