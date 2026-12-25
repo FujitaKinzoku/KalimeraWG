@@ -1,7 +1,7 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="390" height="621" viewBox="0 0 390 621" role="img" aria-labelledby="title">
+<svg xmlns="http://www.w3.org/2000/svg" width="390" height="723" viewBox="0 0 390 723" role="img" aria-labelledby="title">
   <title id="title">Пути до EXIT: действующий путь, замеры скорости, резервы</title>
   <style>text { font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", "DejaVu Sans Mono", monospace; font-size: 10.28px; fill: #e6edf3; white-space: pre; } .bar { font-size: 11px; fill: #8b949e; }</style>
-  <rect x="0.5" y="0.5" width="389" height="620" rx="10" fill="#0d1117" stroke="#30363d"/>
+  <rect x="0.5" y="0.5" width="389" height="722" rx="10" fill="#0d1117" stroke="#30363d"/>
   <path d="M0.5,26 L389.5,26" stroke="#30363d" fill="none"/>
   <path d="M10.5,0.5 H379.5 A10,10 0 0 1 389.5,10.5 V26 H0.5 V10.5 A10,10 0 0 1 10.5,0.5 z" fill="#161b22"/>
   <circle cx="16" cy="13.0" r="4.5" fill="#484f58"/><circle cx="32" cy="13.0" r="4.5" fill="#484f58"/><circle cx="48" cy="13.0" r="4.5" fill="#484f58"/>
@@ -32,39 +32,47 @@
   <text x="158.00" y="240.31" textLength="203.50" lengthAdjust="spacingAndGlyphs">мин; замер - 4 соед., 2 с, лучшая</text>
   <text x="158.00" y="254.91" textLength="215.83" lengthAdjust="spacingAndGlyphs">секунда, не больше 100 МБ; все пути</text>
   <text x="158.00" y="269.51" textLength="166.50" lengthAdjust="spacingAndGlyphs">мерятся заново раз в 60 мин</text>
-  <text x="22.33" y="284.11" fill="#8b949e" textLength="92.50" lengthAdjust="spacingAndGlyphs">Последний выбор</text>
-  <text x="158.00" y="284.11" textLength="209.67" lengthAdjust="spacingAndGlyphs">29 мин назад; плановый выбор пути:</text>
-  <text x="158.00" y="298.71" textLength="185.00" lengthAdjust="spacingAndGlyphs">трафик остался на третий EXIT;</text>
-  <text x="158.00" y="313.31" textLength="178.83" lengthAdjust="spacingAndGlyphs">замеры: основной EXIT - 379,5</text>
-  <text x="158.00" y="327.91" textLength="185.00" lengthAdjust="spacingAndGlyphs">Мбит/с; резервный EXIT - 493,3</text>
-  <text x="158.00" y="342.51" textLength="209.67" lengthAdjust="spacingAndGlyphs">Мбит/с; третий EXIT - 659,7 Мбит/с</text>
-  <text x="22.33" y="357.11" fill="#8b949e" textLength="92.50" lengthAdjust="spacingAndGlyphs">Следующий выбор</text>
-  <text x="158.00" y="357.11" textLength="197.33" lengthAdjust="spacingAndGlyphs">через 30 мин; все пути измерятся</text>
-  <text x="158.00" y="371.71" textLength="203.50" lengthAdjust="spacingAndGlyphs">заново, и трафик пойдёт по самому</text>
-  <text x="158.00" y="386.31" textLength="135.67" lengthAdjust="spacingAndGlyphs">быстрому из устойчивых</text>
-  <text x="22.33" y="400.91" fill="#8b949e" textLength="92.50" lengthAdjust="spacingAndGlyphs">Холодный резерв</text>
-  <text x="158.00" y="400.91" textLength="185.00" lengthAdjust="spacingAndGlyphs">включён · сердцебиение раз в 3</text>
-  <text x="158.00" y="415.51" textLength="209.67" lengthAdjust="spacingAndGlyphs">мин-9 мин · проверка туннеля раз в</text>
-  <text x="158.00" y="430.11" textLength="154.17" lengthAdjust="spacingAndGlyphs">2 ч-6 ч · сроки случайные</text>
-  <rect x="10.00" y="450.55" width="3.08" height="11.10" fill="#bc8cff"/>
-  <text x="22.33" y="459.31" fill="#39c5cf" font-weight="700" textLength="123.33" lengthAdjust="spacingAndGlyphs">ОСНОВНОЙ EXIT · awg3</text>
-  <path d="M151.83,456.10 L281.33,456.10" stroke="#8b949e" stroke-width="1" fill="none"/>
-  <text x="287.50" y="459.31" fill="#8b949e" textLength="86.33" lengthAdjust="spacingAndGlyphs">закрыт, резерв</text>
-  <text x="22.33" y="473.91" fill="#8b949e" textLength="43.17" lengthAdjust="spacingAndGlyphs">Туннель</text>
-  <circle cx="161.08" cy="470.70" r="2.59" fill="none" stroke="#8b949e" stroke-width="1.2"/>
-  <text x="170.33" y="473.91" fill="#8b949e" textLength="141.83" lengthAdjust="spacingAndGlyphs">закрыт: холодный резерв</text>
-  <text x="22.33" y="488.51" fill="#8b949e" textLength="111.00" lengthAdjust="spacingAndGlyphs">Последняя проверка</text>
-  <text x="158.00" y="488.51" textLength="197.33" lengthAdjust="spacingAndGlyphs">29 мин назад, отвечает (3 из 3),</text>
-  <text x="158.00" y="503.11" textLength="86.33" lengthAdjust="spacingAndGlyphs">задержка 44 мс</text>
-  <text x="22.33" y="517.71" fill="#8b949e" textLength="111.00" lengthAdjust="spacingAndGlyphs">Следующая проверка</text>
-  <text x="158.00" y="517.71" textLength="209.67" lengthAdjust="spacingAndGlyphs">через 1 ч; сейчас: exit-path check</text>
-  <text x="22.33" y="532.31" fill="#8b949e" textLength="74.00" lengthAdjust="spacingAndGlyphs">Сердцебиение</text>
-  <text x="158.00" y="532.31" textLength="215.83" lengthAdjust="spacingAndGlyphs">адрес сервера отвечает, проверено 2</text>
-  <text x="158.00" y="546.91" textLength="55.50" lengthAdjust="spacingAndGlyphs">мин назад</text>
-  <text x="22.33" y="561.51" fill="#8b949e" textLength="49.33" lengthAdjust="spacingAndGlyphs">Скорость</text>
-  <text x="158.00" y="561.51" textLength="209.67" lengthAdjust="spacingAndGlyphs">379,5 Мбит/с, 29 мин назад; обычно</text>
-  <text x="158.00" y="576.11" textLength="209.67" lengthAdjust="spacingAndGlyphs">390,4 Мбит/с (лучший час за сутки)</text>
-  <text x="22.33" y="590.71" fill="#8b949e" textLength="80.17" lengthAdjust="spacingAndGlyphs">Адрес сервера</text>
-  <text x="158.00" y="590.71" textLength="197.33" lengthAdjust="spacingAndGlyphs">из России отвечает, из-за рубежа</text>
-  <text x="158.00" y="605.31" textLength="49.33" lengthAdjust="spacingAndGlyphs">отвечает</text>
+  <text x="22.33" y="284.11" fill="#8b949e" textLength="67.83" lengthAdjust="spacingAndGlyphs">По задержке</text>
+  <text x="158.00" y="284.11" textLength="209.67" lengthAdjust="spacingAndGlyphs">переход в выборе пути, если другой</text>
+  <text x="158.00" y="298.71" textLength="203.50" lengthAdjust="spacingAndGlyphs">путь отвечает быстрее на 20% и 20</text>
+  <text x="158.00" y="313.31" textLength="209.67" lengthAdjust="spacingAndGlyphs">мс и без потерь, а по двум и более</text>
+  <text x="158.00" y="327.91" textLength="209.67" lengthAdjust="spacingAndGlyphs">кругам замеров загружает не меньше</text>
+  <text x="158.00" y="342.51" textLength="185.00" lengthAdjust="spacingAndGlyphs">действующего; не удержал такой</text>
+  <text x="158.00" y="357.11" textLength="203.50" lengthAdjust="spacingAndGlyphs">трафик 24 ч - пауза от 1 до 7 сут</text>
+  <text x="22.33" y="371.71" fill="#8b949e" textLength="92.50" lengthAdjust="spacingAndGlyphs">Последний выбор</text>
+  <text x="158.00" y="371.71" textLength="209.67" lengthAdjust="spacingAndGlyphs">29 мин назад; плановый выбор пути:</text>
+  <text x="158.00" y="386.31" textLength="185.00" lengthAdjust="spacingAndGlyphs">трафик остался на третий EXIT;</text>
+  <text x="158.00" y="400.91" textLength="178.83" lengthAdjust="spacingAndGlyphs">замеры: основной EXIT - 379,5</text>
+  <text x="158.00" y="415.51" textLength="191.17" lengthAdjust="spacingAndGlyphs">Мбит/с, 46 мс; резервный EXIT -</text>
+  <text x="158.00" y="430.11" textLength="209.67" lengthAdjust="spacingAndGlyphs">493,3 Мбит/с, 38 мс; третий EXIT -</text>
+  <text x="158.00" y="444.71" textLength="117.17" lengthAdjust="spacingAndGlyphs">659,7 Мбит/с, 30 мс</text>
+  <text x="22.33" y="459.31" fill="#8b949e" textLength="92.50" lengthAdjust="spacingAndGlyphs">Следующий выбор</text>
+  <text x="158.00" y="459.31" textLength="197.33" lengthAdjust="spacingAndGlyphs">через 30 мин; все пути измерятся</text>
+  <text x="158.00" y="473.91" textLength="203.50" lengthAdjust="spacingAndGlyphs">заново, и трафик пойдёт по самому</text>
+  <text x="158.00" y="488.51" textLength="135.67" lengthAdjust="spacingAndGlyphs">быстрому из устойчивых</text>
+  <text x="22.33" y="503.11" fill="#8b949e" textLength="92.50" lengthAdjust="spacingAndGlyphs">Холодный резерв</text>
+  <text x="158.00" y="503.11" textLength="185.00" lengthAdjust="spacingAndGlyphs">включён · сердцебиение раз в 3</text>
+  <text x="158.00" y="517.71" textLength="209.67" lengthAdjust="spacingAndGlyphs">мин-9 мин · проверка туннеля раз в</text>
+  <text x="158.00" y="532.31" textLength="154.17" lengthAdjust="spacingAndGlyphs">2 ч-6 ч · сроки случайные</text>
+  <rect x="10.00" y="552.75" width="3.08" height="11.10" fill="#bc8cff"/>
+  <text x="22.33" y="561.51" fill="#39c5cf" font-weight="700" textLength="123.33" lengthAdjust="spacingAndGlyphs">ОСНОВНОЙ EXIT · awg3</text>
+  <path d="M151.83,558.30 L281.33,558.30" stroke="#8b949e" stroke-width="1" fill="none"/>
+  <text x="287.50" y="561.51" fill="#8b949e" textLength="86.33" lengthAdjust="spacingAndGlyphs">закрыт, резерв</text>
+  <text x="22.33" y="576.11" fill="#8b949e" textLength="43.17" lengthAdjust="spacingAndGlyphs">Туннель</text>
+  <circle cx="161.08" cy="572.90" r="2.59" fill="none" stroke="#8b949e" stroke-width="1.2"/>
+  <text x="170.33" y="576.11" fill="#8b949e" textLength="141.83" lengthAdjust="spacingAndGlyphs">закрыт: холодный резерв</text>
+  <text x="22.33" y="590.71" fill="#8b949e" textLength="111.00" lengthAdjust="spacingAndGlyphs">Последняя проверка</text>
+  <text x="158.00" y="590.71" textLength="197.33" lengthAdjust="spacingAndGlyphs">29 мин назад, отвечает (3 из 3),</text>
+  <text x="158.00" y="605.31" textLength="86.33" lengthAdjust="spacingAndGlyphs">задержка 44 мс</text>
+  <text x="22.33" y="619.91" fill="#8b949e" textLength="111.00" lengthAdjust="spacingAndGlyphs">Следующая проверка</text>
+  <text x="158.00" y="619.91" textLength="209.67" lengthAdjust="spacingAndGlyphs">через 1 ч; сейчас: exit-path check</text>
+  <text x="22.33" y="634.51" fill="#8b949e" textLength="74.00" lengthAdjust="spacingAndGlyphs">Сердцебиение</text>
+  <text x="158.00" y="634.51" textLength="215.83" lengthAdjust="spacingAndGlyphs">адрес сервера отвечает, проверено 2</text>
+  <text x="158.00" y="649.11" textLength="55.50" lengthAdjust="spacingAndGlyphs">мин назад</text>
+  <text x="22.33" y="663.71" fill="#8b949e" textLength="49.33" lengthAdjust="spacingAndGlyphs">Скорость</text>
+  <text x="158.00" y="663.71" textLength="209.67" lengthAdjust="spacingAndGlyphs">379,5 Мбит/с, 29 мин назад; обычно</text>
+  <text x="158.00" y="678.31" textLength="209.67" lengthAdjust="spacingAndGlyphs">390,4 Мбит/с (лучший час за сутки)</text>
+  <text x="22.33" y="692.91" fill="#8b949e" textLength="80.17" lengthAdjust="spacingAndGlyphs">Адрес сервера</text>
+  <text x="158.00" y="692.91" textLength="197.33" lengthAdjust="spacingAndGlyphs">из России отвечает, из-за рубежа</text>
+  <text x="158.00" y="707.51" textLength="49.33" lengthAdjust="spacingAndGlyphs">отвечает</text>
 </svg>

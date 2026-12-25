@@ -1482,7 +1482,7 @@ SCREENS = (
     ("03-server-status-login", [STATUS, "--login"], {}, {}, {}),
     ("04-devices", ["/usr/local/sbin/vless-user", "list"], {}, {}, {}),
     ("04-devices-status", ["/usr/local/sbin/vless-user", "status"], {}, {}, {}),
-    ("05-paths", ["/usr/local/sbin/exit-path", "status"], {}, {"count": 42}, {"count": 39}),
+    ("05-paths", ["/usr/local/sbin/exit-path", "status"], {}, {"count": 45}, {"count": 46}),
     ("06-revisions", [STATUS, "--cascade"], {}, {"start": "▌ СЕРВЕРЫ"}, {"start": "▌ СЕРВЕРЫ"}),
     # The summary box of cascade-check alone is 59 lines. The trimmed capture holds the last
     # rows of the detailed report and the top of the box, and stops before the row that names

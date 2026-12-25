@@ -608,6 +608,13 @@ class Config:
         # раздел "Скорость пути" ниже). Без ключа выключена.
         self.speed_on = bool(document.get("fastest_speed", False))
         self.speed = self._load_speed(document)
+        # Правило задержки в выборе пути (там же, latency_step). Без ключа включено;
+        # false - выбор решает только скорость, как раньше. Неверное значение
+        # выключает правило: о нём говорит exit-path status.
+        self.choice_latency = document.get("fastest_choice_latency", True)
+        if not isinstance(self.choice_latency, bool):
+            self.choice_latency = False
+            self.problems.append("правило задержки в выборе пути задано неверно: оно выключено")
         if not self.targets or not (1 <= self.quorum <= len(self.targets)):
             raise ValueError("число ответивших адресов должно быть от 1 до числа адресов")
         if self.fail_threshold < 1 or self.failback_seconds < 0:
@@ -856,6 +863,16 @@ def empty_state(names: tuple[str, ...] = (PRIMARY, STANDBY)) -> dict:
         # когда в последний раз]; когда действующий путь мерился вне очереди.
         "probation": {},
         "speed_extra_at": 0,
+        # Правило задержки в выборе пути: когда трафик последний раз перешёл по
+        # этому правилу (0 - особого счёта нет); путь, который тогда взял трафик и
+        # паузу за этот переход ещё не получал (пусто - такого нет); путь, на
+        # котором трафик стоял, когда особый счёт начался (пусто - счёта нет);
+        # пауза правила для путей, не удержавших трафик: путь -> [сколько раз
+        # подряд, когда в последний].
+        "latency_seat": 0,
+        "latency_taker": "",
+        "latency_from": "",
+        "latency_hold": {},
         # Когда последний раз шёл deploy: сразу после него пути не выбираются и
         # не сравниваются (DEPLOY_SETTLE_SECONDS).
         "held_at": 0,
@@ -997,6 +1014,7 @@ def read_state(cfg: Config) -> dict:
         "candidate", "candidate_retry", "left", "next_review",
         "speed_request", "speed_seq", "speed_due", "speed_low", "initial", "fastest_on",
         "rechoice", "held_at", "last_choice", "probation", "speed_extra_at",
+        "latency_seat", "latency_taker", "latency_from", "latency_hold",
     ):
         if key in saved:
             state[key] = saved[key]
@@ -4503,10 +4521,13 @@ def fastest_lines(cfg: Config, state: dict, now: int) -> list[str]:
     ]
     if speed_enabled(cfg):
         lines.append(f"  {speed_rule_text(cfg)}")
+        if latency_rule_text(cfg):
+            lines.append(f"  {latency_rule_text(cfg)}")
     lines.extend(f"  {line}" for line in initial_lines(cfg, state, now))
     for text in (
         choice_text(cfg, state, now), rechoice_text(cfg, state, now),
-        probation_text(cfg, state, now), candidate_text(cfg, state, now),
+        probation_text(cfg, state, now), latency_hold_text(cfg, state, now),
+        candidate_text(cfg, state, now),
     ):
         if text:
             lines.append(f"  {text}")
@@ -4574,6 +4595,118 @@ def fastest_lines(cfg: Config, state: dict, now: int) -> list[str]:
 #   * по расписанию, через speed_choice_minutes после прошлого выбора или
 #     перехода: с холодным резервом отдыхающий путь иначе проверяется раз в
 #     несколько часов, а за это время другой сервер может стать быстрее.
+#
+# Правило задержки в выборе (fastest_choice_latency, latency_step). Выбор, в
+# котором по скорости действующий путь никто не обогнал, раньше всегда оставлял
+# трафик на месте: задержка в нём только упорядочивала выигравших по скорости.
+# Найдено на рабочем каскаде: трафик стоял на резервном EXIT (50 мс; 176 и
+# 398 Мбит/с), хотя третий отвечал за 28 мс и загружал 416, 371 и 430 Мбит/с.
+# Сравнить задержки могло только сравнение рядом, а оно без признаков
+# деградации при холодном резерве начинается с проверки туннеля отдыхающего
+# пути. Срок проверки по расписанию (2-6 часов) отсчитывается заново после
+# каждого выбора, и при ежечасном плановом выборе она не наступает; остаётся
+# внеочередная - когда сердцебиение сервера замолчало или вернулось либо путь
+# переставал отвечать. Теперь такой выбор переводит трафик на путь, который за
+# время выбора отвечал заметно быстрее (latency_better, пороги сравнения
+# рядом), без потерь (initial_spotless) и при этом не медленнее действующего:
+# скорость по замерам выбора не ниже, последний общий круг не проигран по
+# правилу скорости, общих кругов не меньше LATENCY_ROUNDS_NEEDED. Именно «не
+# медленнее», а не «действующий не быстрее в speed_better_ratio раз»: с одним
+# порогом трафик уходил бы на путь с меньшей задержкой, пока отношение скоростей
+# ниже порога, и возвращался по скорости, когда оно выше, - каждый час, пока оно
+# держится у порога.
+#
+# «Не медленнее» решают два-четыре шумных замера, поэтому граница не резкая.
+# Пока скорости различаются меньше разброса замеров, трафик рано или поздно
+# уходит на путь с меньшей задержкой и остаётся на нём: обратно его возвращает
+# только правило скорости. Расчёт на шуме рабочего каскада (замеры одного пути
+# от 371 до 430 Мбит/с): при разнице в 5% - в среднем через 11 выборов, в 10% -
+# через сотню с лишним, в 15% - ни разу за 12 000 выборов.
+#
+# Перевес более быстрого пути бывает непостоянным: на том же каскаде резервный
+# EXIT загружал 593 Мбит/с, а через час - 176 и 398. Тогда два правила гоняли бы
+# трафик по кругу: на путь с меньшей задержкой - по задержке, обратно - по
+# скорости, и так при каждой смене. Поэтому путь, взявший трафик по задержке,
+# должен его удержать (note_latency_move, latency_hold):
+#
+#   * первые LATENCY_KEEP_SECONDS после такого перехода трафик на особом счету:
+#     о действующем пути судят строже, чем обычно. Если за последний час он не
+#     был чист (потерь больше loss_clean_percent), выбор возвращает трафик
+#     (seat_loss, BY_GIVEBACK) на путь без потерь (initial_spotless), который
+#     по правилу скорости действующему не уступает. Прежде всего - на путь, с
+#     которого правило задержки трафик взяло (latency_from), какой бы ни была
+#     его задержка в этом выборе: под нагрузкой задержка пути, взявшего
+#     трафик, растёт вместе с потерями, и по задержкам одного выбора
+#     возвращать трафик было бы некуда. Другой путь получает трафик, только
+#     если действующий отвечает заметно быстрее него: второй путь с малой
+#     задержкой может терять под трафиком так же. Судят по полному часу и не
+#     по часу, в который шёл deploy. Своя пауза правила возврату на путь не
+#     мешает;
+#   * с самого пути из latency_from возврата нет. Трафик снова там, где стоял
+#     до правила задержки, отменять правилу больше нечего, и о действующем
+#     пути судят, как без правила: правило скорости, признаки деградации,
+#     отказ, сравнение рядом. Иначе такой путь, если под трафиком теряет
+#     проверки и он, отдавал бы трафик возвратом любому чистому пути, которого
+#     он заметно быстрее, а через час получал обратно как latency_from - и
+#     так каждый час до конца счёта: возврату пауза не мешает. Счёт при этом
+#     идёт дальше, и путь без паузы, который отвечает заметно быстрее, может
+#     взять трафик по задержке;
+#   * особый счёт остаётся за трафиком, когда его увёл отказ, признаки
+#     деградации, сравнение рядом или возврат: о пути, принявшем трафик (если
+#     это не путь из latency_from), до конца тех же LATENCY_KEEP_SECONDS судят
+#     так же. Иначе два пути с малой задержкой, которые теряют проверки только
+#     под трафиком, передавали бы его друг другу. Счёт кончается, когда выбор
+#     переводит трафик по другой причине, и при любом переходе по команде,
+#     учению или плановым работам (команда, которая называет путь, уже несущий
+#     трафик, ничего не меняет). Новый переход по задержке начинает счёт
+#     заново, а latency_from остаётся прежним: это путь, на котором трафик
+#     стоял до первого такого перехода. Без холодного резерва счёт кончается и
+#     на возврате: сравнение рядом там идёт постоянно и возвращает трафик на
+#     путь с малой задержкой, а возврат повторялся бы до конца счёта;
+#   * пауза: LATENCY_HOLD_SECONDS правило задержки трафик на путь не переводит,
+#     и каждый следующий такой уход удваивает паузу до
+#     LATENCY_HOLD_MAX_SECONDS. Её получает путь, который сам взял трафик по
+#     задержке (latency_taker) и до конца счёта отдал его по решению
+#     переключателя: по правилу скорости, как неустойчивый, из-за потерь,
+#     отказа или признаков деградации, по сравнению рядом или возвратом, - один
+#     раз за переход по задержке. И путь, с которого трафик увёл возврат: он на
+#     особом счету терял проверки. Путь, у которого трафик забрал другой путь
+#     по тому же правилу задержки, паузу не получает: он трафик не потерял.
+#     Не получает её и путь, который трафик только принял и отдал иначе, чем
+#     возвратом: по задержке он его не брал. Счёт уходов забывается через
+#     LATENCY_KEEP_SECONDS после конца паузы. Уход по команде, учению или
+#     плановым работам паузы не даёт; но команда, которая увела трафик с пути,
+#     когда тот не отвечал, - это отказ, и пауза за него есть. Вынужденный уход
+#     (отказ, признаки деградации) - всегда отказ, а не переход по задержке и
+#     не возврат, даже когда трафик уходит на путь, который уже назвал выбор.
+#
+# Пауза касается только выбора пути: сравнение рядом работает как раньше и
+# трафик на путь с паузой перевести может. Пара переходов (на путь и обратно)
+# стоит пути паузы, поэтому, пока перевес более быстрого пути возвращается чаще
+# раза в сутки, пары редеют: через сутки, двое, четверо, дальше раз в неделю.
+# Когда он возвращается реже, пауза помогает меньше: путь, продержавший трафик
+# LATENCY_KEEP_SECONDS, её не получает, а счёт уходов к следующему разу обычно
+# забыт, - пара переходов приходится на каждое возвращение перевеса или на
+# каждое второе. Пауза у каждого пути своя: с двумя путями, которые отвечают
+# заметно быстрее, переходов до двух раз больше.
+
+# Правило задержки в выборе: по скольким общим с действующим путём кругам замеров
+# решается переход (один замер трафик не переводит) и чего не хватает пути,
+# который отвечает заметно быстрее, чтобы получить трафик.
+LATENCY_ROUNDS_NEEDED = 2
+LATENCY_SLOWER = "загружает меньше"
+LATENCY_LAST_LOST = "последний круг замеров проиграл"
+LATENCY_FEW_ROUNDS = "общих кругов замеров меньше двух"
+LATENCY_LOSSY = "за последний час терял проверки"
+# Сколько путь, взявший трафик по задержке, должен его нести, чтобы считаться
+# удержавшим; пауза правила для пути, который не удержал, и её предел.
+LATENCY_KEEP_SECONDS = 24 * 3600
+LATENCY_HOLD_SECONDS = 24 * 3600
+LATENCY_HOLD_MAX_SECONDS = 7 * 24 * 3600
+# Отметки выбора (finish_initial, apply_path): путь выбран по правилу задержки;
+# трафик на особом счету возвращён с пути, который терял проверки.
+BY_LATENCY = "latency"
+BY_GIVEBACK = "giveback"
 
 
 def speed_enabled(cfg: Config) -> bool:
@@ -4816,6 +4949,20 @@ def speed_rule_text(cfg: Config) -> str:
         f"{plain_number(speed['better_ratio'])} раза больше и на "
         f"{plain_number(speed['better_mbit'])} Мбит/с больше{ceiling}; действующий путь "
         f"мерится раз в {int(speed['active_minutes'])} мин; замер - {speed_method_text(cfg)}{choice}"
+    )
+
+
+def latency_rule_text(cfg: Config) -> str:
+    """Правило задержки в выборе пути одной строкой; пусто, если оно выключено."""
+    if not cfg.choice_latency:
+        return ""
+    fast = cfg.fast
+    return (
+        f"по задержке: переход в выборе пути, если другой путь отвечает быстрее на "
+        f"{plain_number(fast['better_percent'])}% и {int(fast['better_ms'])} мс и без потерь, а по двум "
+        "и более кругам замеров загружает не меньше действующего; не удержал такой трафик "
+        f"{LATENCY_KEEP_SECONDS // 3600} ч - пауза от {LATENCY_HOLD_SECONDS // 86400} до "
+        f"{LATENCY_HOLD_MAX_SECONDS // 86400} сут"
     )
 
 
@@ -5745,6 +5892,317 @@ def initial_suspect(cfg: Config, state: dict, initial: dict, name: str, mine: in
     )
 
 
+def initial_latency(initial: dict, name: str) -> int | None:
+    """Задержка пути за время выбора, мс: средняя по его проверкам; None - не
+    измерена."""
+    counts = initial.get("samples") if isinstance(initial.get("samples"), dict) else {}
+    item = counts.get(name)
+    if not (isinstance(item, list) and len(item) == 6 and item[2]):
+        return None
+    return round(item[3] / item[2])
+
+
+def initial_spotless(cfg: Config, state: dict, initial: dict, name: str, now: int) -> bool:
+    """Путь без потерь: за весь выбор он ответил на каждой проверке и не потерял ни
+    одного подключения, а за последний час, сколько о нём известно, терял не
+    больше порога чистого пути (loss_clean_percent).
+
+    Строже устойчивости (initial_clean): та прощает одну заминку. У отдыхавшего
+    пути час - это обычно сам выбор; у пути, который недавно нёс трафик, - и
+    проверки того времени. Проверки, на которые путь не ответил совсем, здесь
+    не в счёт: это отказ, и после него путь проходит испытательный срок.
+    """
+    counts = initial.get("samples") if isinstance(initial.get("samples"), dict) else {}
+    item = counts.get(name)
+    if not (isinstance(item, list) and len(item) == 6 and item[1] == item[0] > 0 and not item[5]):
+        return False
+    total, lost, _down = quality_counts(state["paths"][name], now)
+    return lost * 100 <= cfg.loss_clean_percent * total
+
+
+def latency_seat(state: dict, now: int) -> int | None:
+    """Сколько секунд назад трафик перешёл по правилу задержки, пока он из-за этого
+    на особом счету.
+
+    Особый счёт - у трафика, а не у пути: о действующем пути судят строже, сам ли
+    он взял трафик по задержке или принял его потом из-за отказа, признаков
+    деградации, по сравнению рядом либо возвратом (note_latency_move). None -
+    особого счёта нет либо с перехода прошло LATENCY_KEEP_SECONDS: трафик
+    удержан, и дальше о пути судят как о любом действующем.
+    """
+    at = state.get("latency_seat")
+    if not isinstance(at, int) or isinstance(at, bool) or at <= 0:
+        return None
+    return now - at if 0 <= now - at < LATENCY_KEEP_SECONDS else None
+
+
+def latency_hold(state: dict, name: str, now: int) -> tuple[int, int]:
+    """Пауза правила задержки для пути: сколько секунд осталось и сколько раз подряд
+    путь не удержал трафик, взятый по задержке; (0, 0) - записи нет или она забыта.
+
+    Пауза после первого такого ухода - LATENCY_HOLD_SECONDS, каждый следующий
+    удваивает её до LATENCY_HOLD_MAX_SECONDS. Запись забывается через
+    LATENCY_KEEP_SECONDS после конца паузы: путь, который отдал трафик позже
+    этого срока, начинает счёт заново, с первой паузы.
+    """
+    records = state.get("latency_hold") if isinstance(state.get("latency_hold"), dict) else {}
+    item = records.get(name)
+    if not (isinstance(item, list) and len(item) == 2):
+        return 0, 0
+    try:
+        count, at = int(item[0]), int(item[1])
+    except (TypeError, ValueError, OverflowError):
+        return 0, 0
+    if count < 1:
+        return 0, 0
+    total = min(LATENCY_HOLD_SECONDS * 2 ** min(count - 1, 4), LATENCY_HOLD_MAX_SECONDS)
+    if not 0 <= now - at < total + LATENCY_KEEP_SECONDS:
+        return 0, 0
+    return max(0, at + total - now), count
+
+
+def note_latency_move(
+    cfg: Config, state: dict, previous: str, target: str, lost: bool, chosen: bool, by: str,
+    outside: bool, now: int,
+) -> None:
+    """Перевод трафика с пути previous на target глазами правила задержки (см.
+    apply_path).
+
+    lost - трафик увело решение самого переключателя: выбор пути, сравнение
+    рядом, отказ или признаки деградации. Команда, которая увела трафик с пути,
+    когда тот не отвечал, - тоже отказ (forced_departure). chosen - переход решён
+    выбором пути, by - по какому правилу: BY_LATENCY, BY_GIVEBACK либо пусто;
+    у вынужденного ухода chosen ложно и by пусто (apply_path). outside - путь
+    закреплён командой, идёт учение или трафик уходит с сервера, где идут
+    плановые работы.
+
+    Особый счёт (latency_seat) остаётся за трафиком, когда его увёл отказ,
+    признаки деградации, сравнение рядом или возврат (BY_GIVEBACK): путь,
+    принявший трафик, до конца тех же LATENCY_KEEP_SECONDS судят так же.
+    Переход по правилу задержки начинает счёт заново. Путь, с которого трафик
+    ушёл, когда счёт начался (счёта ещё не было), запоминается в latency_from:
+    ему возврат отдаёт трафик прежде всего, а с него самого возврата нет - о
+    нём судят, как без правила (latency_step). Переход по задержке внутри
+    счёта latency_from не меняет; стирается он вместе со счётом. Счёт
+    кончается, когда выбор переводит трафик по другой причине (скорость,
+    неустойчивый действующий путь, наименьшие потери), и при любом переходе по
+    команде, учению или плановым работам - и тогда, когда путь не отвечал. Без
+    холодного резерва счёт кончается и на возврате: там сравнение рядом идёт
+    постоянно и через час переводит трафик обратно на путь с малой задержкой,
+    так что возврат повторялся бы каждые два часа до конца счёта.
+
+    Паузу (latency_hold) получает путь, который сам взял трафик по задержке
+    (latency_taker) и отдал его до конца счёта по решению переключателя, - один
+    раз за переход по задержке, - и путь, с которого трафик увёл возврат: он
+    на особом счету терял проверки. Путь, у которого трафик забрал другой путь по
+    тому же правилу задержки, паузу не получает; не получает её и путь, который
+    трафик только принял и отдал иначе, чем возвратом. Без замеров скорости
+    выбора пути нет, и счёт не ведётся.
+    """
+    held = latency_seat(state, now)
+    counted = speed_enabled(cfg) and cfg.choice_latency and held is not None
+    taken = chosen and by == BY_LATENCY and not outside
+    given = chosen and by == BY_GIVEBACK and not outside
+    if counted and lost and not taken and (given or state.get("latency_taker") == previous):
+        records = {
+            name: state["latency_hold"][name]
+            for name in cfg.names
+            if latency_hold(state, name, now)[1]
+        }
+        records[previous] = [latency_hold(state, previous, now)[1] + 1, now]
+        state["latency_hold"] = records
+        left, count = latency_hold(state, previous, now)
+        log(
+            f"{cfg.label(previous)}: не удержал трафик, взятый по задержке {format_age(held)} назад: "
+            f"по задержке трафик на него не переходит {format_age(left)} (таких уходов подряд: {count})"
+        )
+    if taken:
+        if held is None:
+            state["latency_from"] = previous
+        state["latency_seat"], state["latency_taker"] = now, target
+    elif counted and lost and not outside and (not chosen or (given and cfg.cold_standby)):
+        state["latency_taker"] = ""
+    else:
+        state["latency_seat"], state["latency_taker"], state["latency_from"] = 0, "", ""
+
+
+def latency_hold_text(cfg: Config, state: dict, now: int) -> str:
+    """Строка exit-path status о паузе правила задержки; пусто, если паузы нет."""
+    if not (speed_enabled(cfg) and cfg.choice_latency):
+        return ""
+    parts = []
+    for name in cfg.names:
+        left, count = latency_hold(state, name, now)
+        if left and name != state["active"]:
+            parts.append(
+                f"{cfg.label(name)} - ещё {format_age(left)}: не удержал трафик, взятый по задержке "
+                f"(таких уходов подряд: {count})"
+            )
+    return "пауза правила задержки: " + "; ".join(parts) if parts else ""
+
+
+def seat_loss(cfg: Config, state: dict, now: int) -> float | None:
+    """Потери действующего пути на особом счету (latency_seat): доля проверок с
+    потерей за последний час, в процентах.
+
+    None - особого счёта нет, с перехода по задержке прошло меньше часа,
+    проверок пути за час мало (loss_share: каждая минута часа должна быть с
+    проверками, так что и путь, принявший трафик позже, судится по своему
+    полному часу) или путь чист: доля не выше loss_clean_percent - порога, с
+    которым чистым считается и кандидат сравнения рядом. По неполному часу не
+    судят: через четыре минуты после перехода 1,4% - это одно подключение со
+    второй попытки. Не судят и по часу, в который шёл deploy: он перезапускает
+    туннели и серверы, и на это время переключатель путь не меняет. Время deploy,
+    записанное не числом, - как если бы его не было.
+    """
+    window = QUALITY_MINUTES * 60
+    held = latency_seat(state, now)
+    try:
+        deployed = int(state.get("held_at") or 0)
+    except (TypeError, ValueError, OverflowError):
+        deployed = 0
+    if held is None or held < window or 0 <= now - deployed < window:
+        return None
+    share = loss_share(state["paths"][state["active"]], now, QUALITY_MINUTES)
+    if share is None or share <= cfg.loss_clean_percent:
+        return None
+    return share
+
+
+def latency_verdict(
+    cfg: Config, state: dict, initial: dict, name: str, estimate: dict[str, int], now: int
+) -> str | None:
+    """Правило задержки в выборе: может ли путь name забрать трафик у действующего.
+
+    None - правило пути не касается: за время выбора он не отвечал заметно
+    быстрее действующего (latency_better). Пустая строка - трафик переходит.
+    Иначе - что пути мешает, по порядку: пауза правила (latency_hold); за время
+    выбора или за последний час он терял проверки (LATENCY_LOSSY, см.
+    initial_spotless); его скорость по замерам выбора ниже (LATENCY_SLOWER);
+    последний общий круг он проиграл по правилу скорости (LATENCY_LAST_LOST);
+    общих кругов замеров мало (LATENCY_FEW_ROUNDS).
+    """
+    active = state["active"]
+    mine_ms, its_ms = initial_latency(initial, active), initial_latency(initial, name)
+    if mine_ms is None or its_ms is None or not latency_better(cfg, mine_ms, its_ms):
+        return None
+    left = latency_hold(state, name, now)[0]
+    if left:
+        return f"не удержал трафик: пауза ещё {format_age(left)}"
+    if not initial_spotless(cfg, state, initial, name, now):
+        return LATENCY_LOSSY
+    if estimate[name] < estimate[active]:
+        return LATENCY_SLOWER
+    pairs = initial_pairs(initial, active, name)
+    if pairs and speed_better(cfg, pairs[-1][1], pairs[-1][0]):
+        return LATENCY_LAST_LOST
+    return "" if len(pairs) >= LATENCY_ROUNDS_NEEDED else LATENCY_FEW_ROUNDS
+
+
+def latency_step(
+    cfg: Config, state: dict, initial: dict, rivals: list[str], estimate: dict[str, int],
+    spent: bool, now: int,
+) -> tuple[str, object]:
+    """Чем кончается выбор, в котором по скорости действующий путь никто не обогнал:
+    правило задержки (см. раздел «Скорость пути»).
+
+    rivals - устойчивые и измеренные пути, кроме действующего. ("switch", (путь,
+    причина, BY_LATENCY)) - трафик переходит на путь, который отвечает заметно
+    быстрее и не медленнее; из нескольких таких - с наименьшей задержкой, затем с
+    большей скоростью. ("confirm", [пути]) - такому пути не хватает общего круга
+    замеров: решающий круг ему и действующему пути. Путь, который по уже
+    сделанным замерам медленнее, круга не получает: решающий круг - до 200 МБ на
+    путь, а следующий выбор - через час. ("stay", пояснение) - трафик остаётся;
+    пояснение называет пути, которые отвечают заметно быстрее, и что им помешало.
+
+    Сначала - возврат: трафик на особом счету (latency_seat), а действующий путь
+    за последний час терял проверки (seat_loss). ("switch", (путь, причина,
+    BY_GIVEBACK)) уводит трафик на путь без потерь (initial_spotless), которого
+    действующий не обгоняет по правилу скорости. Такой путь подходит, если с
+    него правило задержки трафик взяло (latency_from), - какими бы ни были
+    задержки этого выбора: под нагрузкой задержка пути, взявшего трафик, растёт
+    вместе с потерями. Любой другой путь подходит, только если действующий
+    заметно быстрее него по задержкам этого выбора (latency_better): второй
+    путь с малой задержкой может терять под трафиком так же. Путь, который за
+    последний час не ответил на проверке, трафик не получает: обычно он
+    открывался, когда не отвечал действующий, и не ответил тоже - сбой был
+    общий. Своя пауза правила (latency_hold) возврату на путь не мешает. Из
+    нескольких путей первым идёт путь из latency_from, затем путь без паузы,
+    затем самый быстрый по скорости.
+
+    Пока трафик несёт сам путь из latency_from, возврата нет: трафик стоит там,
+    где был до правила задержки, отменять нечего, и о пути судят, как без
+    правила. Иначе путь, который под трафиком тоже теряет проверки, отдавал бы
+    трафик чистому пути, которого он заметно быстрее, и через час получал его
+    обратно как latency_from - каждый час до конца счёта. Остальное прежнее:
+    счёт идёт дальше, и путь, который отвечает заметно быстрее, может взять
+    трафик по задержке.
+    """
+    if not cfg.choice_latency:
+        return "stay", ""
+    active = state["active"]
+    title = initial_title(initial)
+    loss = seat_loss(cfg, state, now)
+    mine_ms = initial_latency(initial, active)
+
+    def slower(name: str) -> bool:
+        """Действующий путь отвечает заметно быстрее пути name."""
+        its_ms = initial_latency(initial, name)
+        return mine_ms is not None and its_ms is not None and latency_better(cfg, its_ms, mine_ms)
+
+    # С какого пути правило задержки взяло трафик; запись, которая не называет
+    # путь каскада, - как если бы её не было. Пока трафик несёт сам этот путь,
+    # возврата нет.
+    origin = state.get("latency_from")
+    origin = origin if isinstance(origin, str) and origin in cfg.names else ""
+    steady = [
+        name
+        for name in rivals
+        if loss is not None
+        and active != origin
+        and initial_spotless(cfg, state, initial, name, now)
+        and not quality_counts(state["paths"][name], now)[2]
+        and (name == origin or slower(name))
+        and not speed_better(cfg, estimate[name], estimate[active])
+    ]
+    if steady:
+        best = max(
+            steady,
+            key=lambda name: (name == origin, not latency_hold(state, name, now)[0], estimate[name]),
+        )
+        # Доля - с двумя знаками: 11 подключений из 1080 - это 1,02%, больше порога.
+        share = f"{loss:.2f}".replace(".", ",")
+        return "switch", (
+            best,
+            f"{title}: {cfg.label(active)} несёт трафик, взятый по задержке, и за последний час потерял "
+            f"{share}% проверок; {cfg.label(best)} за время выбора отвечал без потерь",
+            BY_GIVEBACK,
+        )
+    verdicts = {
+        name: latency_verdict(cfg, state, initial, name, estimate, now) for name in rivals
+    }
+    quicker = sorted(
+        (name for name in rivals if verdicts[name] is not None),
+        key=lambda name: (initial_latency(initial, name), -estimate[name]),
+    )
+    ready = [name for name in quicker if not verdicts[name]]
+    if ready:
+        best = ready[0]
+        return "switch", (
+            best,
+            f"{title}: {cfg.label(best)} отвечает за {initial_latency(initial, best)} мс, "
+            f"{cfg.label(active)} - за {initial_latency(initial, active)} мс, и загружает не меньше: "
+            f"{format_mbit(estimate[best])} против {format_mbit(estimate[active])}",
+            BY_LATENCY,
+        )
+    waiting = [name for name in quicker if verdicts[name] == LATENCY_FEW_ROUNDS]
+    if waiting and not spent:
+        return "confirm", [active, *waiting]
+    return "stay", "; ".join(
+        f"{cfg.label(name)} отвечает быстрее, но {verdicts[name]}" for name in quicker
+    )
+
+
 def initial_step(
     cfg: Config, state: dict, initial: dict, now: int, final: bool = False
 ) -> tuple[str, object]:
@@ -5753,15 +6211,21 @@ def initial_step(
     ("measure", [пути]) - запросить круг замеров этих путей; ("confirm", [пути]) -
     решающий круг: от него зависит переход, и замеры идут дольше; ("wait", путь)
     - ждать: чистых проверок названного пути либо итогов замеров; ("switch",
-    (путь, причина)) - перевести трафик; ("stay", "") - трафик остаётся на прежнем
-    пути. final - срок выбора вышел: решение по тому, что есть, без новых кругов.
+    (путь, причина)) - перевести трафик, у перехода по правилу задержки третьим
+    идёт BY_LATENCY, у возврата трафика на особом счету - BY_GIVEBACK; ("stay",
+    пояснение) - трафик остаётся на прежнем пути;
+    пояснение не пусто, когда другой путь отвечает заметно быстрее, но трафик
+    не получил (latency_step). final - срок выбора вышел: решение по тому, что
+    есть, без новых кругов.
 
     Порядок: первый круг - все пути. Дальше мерятся действующий путь и те, кто
     выиграл у него круг (или чей единственный замер похож на случайный провал),
     пока кто-то не выиграет по правилу speed_won либо не проиграет. Путь, у
     которого недавно были потери, а по скорости он получил бы трафик (или сам
     несёт его), ждут до INITIAL_WAIT_SECONDS: одна заминка не должна ни уводить
-    трафик с быстрого пути, ни оставлять его на медленном.
+    трафик с быстрого пути, ни оставлять его на медленном. Когда по скорости
+    никто не выиграл и подтверждать нечего, решает правило задержки
+    (latency_step): выигравший по скорости всегда впереди.
     """
     active = state["active"]
     title = initial_title(initial)
@@ -5863,7 +6327,7 @@ def initial_step(
                 f"{cfg.label(active)} - {format_mbit(estimate[active])}",
             )
         if spent:
-            return "stay", ""
+            return latency_step(cfg, state, initial, list(scores), estimate, spent, now)
         left = INITIAL_MAX_ROUNDS - rounds
         again = [
             name
@@ -5878,7 +6342,7 @@ def initial_step(
         ]
         if again:
             return "confirm", [active, *sorted(again, key=lambda name: -estimate[name])]
-        return "stay", ""
+        return latency_step(cfg, state, initial, list(scores), estimate, spent, now)
     # Действующий путь устойчив, но измерить его не удалось: сравнить не с чем.
     if active in stable:
         return "stay", ""
@@ -5898,8 +6362,10 @@ def initial_step(
 
 
 def initial_measures(cfg: Config, state: dict, initial: dict, now: int) -> str:
-    """Замеры выбора пути одной строкой: «основной EXIT - 163,0 Мбит/с; ...»; пусто,
-    если их нет."""
+    """Замеры выбора пути одной строкой: «основной EXIT - 163,0 Мбит/с, 60 мс; ...»;
+    пусто, если их нет. Задержка пути за время выбора стоит рядом с замерами,
+    пока действует правило задержки: по ней видно, почему трафик перешёл или
+    остался."""
     stable = initial_stable(cfg, state, initial, now)
     parts: list[str] = []
     for name in cfg.names:
@@ -5910,6 +6376,9 @@ def initial_measures(cfg: Config, state: dict, initial: dict, now: int) -> str:
         if not speeds:
             continue
         text = speeds_text([speeds[number] for number in sorted(speeds)])
+        delay = initial_latency(initial, name) if cfg.choice_latency else None
+        if delay is not None:
+            text += f", {delay} мс"
         parts.append(f"{cfg.label(name)} - {text}" + ("" if name in stable else ", неустойчив"))
     return "; ".join(parts)
 
@@ -5961,10 +6430,18 @@ def finish_initial(cfg: Config, state: dict, now: int) -> None:
     if action == "switch" and isinstance(detail, tuple):
         note_choice(cfg, state, initial, f"выбран {cfg.label(str(detail[0]))}", now)
         initial["ready"] = [detail[0], detail[1]]
+        # По какому правилу выбран путь: путь, взявший трафик по задержке, должен
+        # его удержать, а после возврата особый счёт остаётся за трафиком
+        # (note_latency_move).
+        initial["by"] = detail[2] if len(detail) > 2 else ""
         return
-    note_choice(cfg, state, initial, f"трафик остался на {cfg.label(state['active'])}", now)
+    # Пояснение - путь, который отвечает заметно быстрее, но трафик не получил.
+    why = f"; {detail}" if detail else ""
+    note_choice(cfg, state, initial, f"трафик остался на {cfg.label(state['active'])}{why}", now)
     state["initial"] = None
     log(f"{initial_title(initial)}: трафик остаётся на {cfg.label(state['active'])}")
+    if detail:
+        log(f"{initial_title(initial)}: {detail}")
     plan_choice(cfg, state, now)
 
 
@@ -6336,10 +6813,22 @@ def notify(cfg: Config, message: str) -> None:
     notify_within(cfg, message, 45, floor=floor)
 
 
-def apply_path(cfg: Config, state: dict, target: str, reason: str, now: int) -> bool:
+def apply_path(
+    cfg: Config, state: dict, target: str, reason: str, now: int, outside: bool = False
+) -> bool:
+    """Перевести трафик на путь target. outside - переход не по решению
+    переключателя: путь закреплён командой, идёт учение или трафик уходит с
+    сервера, где идут плановые работы (см. note_latency_move)."""
     previous = state["active"]
     # До перевода: кандидат и счётчик неудач говорят, вынужденный ли уход.
     forced = forced_departure(cfg, state, target, now) if cfg.fastest else ""
+    # И чем решён переход: выбором пути (и по какому правилу) или сравнением рядом.
+    initial, candidate = state.get("initial"), state.get("candidate")
+    ready = initial.get("ready") if isinstance(initial, dict) else None
+    chosen = isinstance(ready, list) and len(ready) == 2 and ready[0] == target
+    compared = (
+        isinstance(candidate, dict) and candidate.get("name") == target and bool(candidate.get("ready"))
+    )
     if not set_route(cfg, target):
         log(f"маршрут таблицы {cfg.table} не удалось перевести на {cfg.interface(target)}")
         return False
@@ -6354,6 +6843,13 @@ def apply_path(cfg: Config, state: dict, target: str, reason: str, now: int) -> 
     # ушёл, ради одной скорости какое-то время не выбирается.
     state["candidate"] = None
     if cfg.fastest:
+        # Вынужденный уход - не переход по правилу задержки и не возврат, даже
+        # когда трафик уходит на путь, который назвал законченный выбор.
+        decided = chosen and not forced
+        note_latency_move(
+            cfg, state, previous, target, bool(forced) or (not outside and (chosen or compared)),
+            decided, str(initial.get("by") or "") if decided else "", outside, now,
+        )
         left = state.get("left") if isinstance(state.get("left"), dict) else {}
         left[previous] = now
         state["left"] = left
@@ -6468,7 +6964,8 @@ def tick(cfg: Config, now: int | None = None) -> dict:
         state.update(
             {
                 "candidate": None, "initial": None, "fastest_on": False, "rechoice": None,
-                "last_choice": None, "probation": {},
+                "last_choice": None, "probation": {}, "latency_seat": 0, "latency_taker": "",
+                "latency_from": "", "latency_hold": {},
             }
         )
     if cfg.cold_standby or any(state["paths"][name].get("cold") for name in cfg.names):
@@ -6549,7 +7046,12 @@ def tick(cfg: Config, now: int | None = None) -> dict:
         by_works = bool(cfg.works) and reason.startswith(REASON_WORKS_PREFIX)
         if by_works:
             state["works_moved"] = True
-        if not apply_path(cfg, state, target, reason, now):
+        # Путь закреплён командой, идёт учение или трафик уходит с сервера под
+        # плановыми работами: особый счёт правила задержки на этом кончается.
+        outside = (
+            mode != "auto" or bool(int(state.get("drill_until") or 0)) or state["active"] == cfg.works
+        )
+        if not apply_path(cfg, state, target, reason, now, outside=outside):
             if by_works:
                 state["works_moved"] = False
             write_state(cfg, state)
@@ -6874,6 +7376,8 @@ def status_screen(cfg: Config, state: dict, mode: str, now: int, ui: KalimeraUi)
         rows.append(("Выбор пути", "самый быстрый и устойчивый (exit-path prefer auto)", ""))
         if speed_enabled(cfg):
             rows.append(("По скорости", speed_rule_text(cfg).partition(": ")[2], ""))
+            if latency_rule_text(cfg):
+                rows.append(("По задержке", latency_rule_text(cfg).partition(": ")[2], ""))
         for line in initial_lines(cfg, state, now):
             rows.append((initial_names(state.get("initial"))[1], line.partition(": ")[2], ""))
         choice = choice_text(cfg, state, now)
@@ -6885,6 +7389,9 @@ def status_screen(cfg: Config, state: dict, mode: str, now: int, ui: KalimeraUi)
         probation = probation_text(cfg, state, now)
         if probation:
             rows.append(("Испытательный срок", probation.partition(": ")[2], ""))
+        pause = latency_hold_text(cfg, state, now)
+        if pause:
+            rows.append(("Пауза по задержке", pause.partition(": ")[2], ""))
         comparison = candidate_text(cfg, state, now)
         if comparison:
             rows.append(("Сравнение", comparison.partition(": ")[2], ""))

@@ -128,6 +128,15 @@ entry_exit_path_fastest_speed_better_ratio: 1.25
 entry_exit_path_fastest_speed_better_mbit: 15.0
 entry_exit_path_fastest_speed_enough_mbit: 0.0
 entry_exit_path_fastest_speed_choice_minutes: 60
+# Правило задержки в выборе пути. Когда в выборе по скорости действующий путь
+# никто не обогнал, трафик переходит на путь, который за время выбора отвечал
+# заметно быстрее (на entry_exit_path_fastest_better_percent процентов и
+# entry_exit_path_fastest_better_ms миллисекунд) и без единой потери, а по двум
+# и более кругам замеров загружает не меньше действующего. Путь, не удержавший
+# такой трафик сутки, встаёт на паузу: от суток до недели правило трафик на
+# него не переводит. false - выбор решает только скорость, как раньше.
+# Действует, пока мерится скорость.
+entry_exit_path_fastest_choice_latency: true
 # Причина отказа пути (docs/standby-exit.md). Когда путь не отвечает дольше
 # entry_exit_path_diagnosis_after_seconds, переключатель проверяет адрес сервера
 # из России и из-за рубежа (через второй путь) и определяет, что это: блокировка

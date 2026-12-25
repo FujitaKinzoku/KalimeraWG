@@ -270,7 +270,7 @@ and subscriptions: [docs/front-relay.md](docs/front-relay.md) (in Russian).
 
 | Feature | What it gives you |
 |---|---|
-| **Routes are chosen by measurement** | The selector compares delay, loss and speed of up to three EXIT servers and keeps traffic on the fastest stable one. A decision takes several measurement rounds, so traffic does not flap |
+| **Routes are chosen by measurement** | The selector compares delay, loss and speed of up to three EXIT servers and keeps traffic on the fastest stable one. A decision takes several measurement rounds, not one: a single bad sample does not move traffic |
 | **A failure does not cut the connection** | Every link has a replacement: another EXIT, another transport, another WARP protocol, a direct exit, another entry. The move is automatic, and so is the return |
 | **Nothing leaks on a failure** | If no EXIT responds, foreign traffic is rejected instead of leaving from the ENTRY address. Clients get DNS only from the cascade resolver |
 | **The fallback entry looks like an ordinary site** | FRONT accepts VLESS over TLS directly or through a cloud CDN, and can serve a site at the domain root |
