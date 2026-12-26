@@ -125,8 +125,8 @@ class InstallResilienceTests(unittest.TestCase):
         installer = (ROOT / "install.sh").read_text(encoding="utf-8")
         deploy = (ROOT / "deploy").read_text(encoding="utf-8")
 
-        self.assertEqual(version, "4.1.1")
-        self.assertIn('REPOSITORY_REF="${KALIMERA_VERSION:-v4.1.1}"', installer)
+        self.assertEqual(version, "4.2.0")
+        self.assertIn('REPOSITORY_REF="${KALIMERA_VERSION:-v4.2.0}"', installer)
         self.assertIn('installed_version', installer)
         self.assertIn('if [[ $# -eq 1 && $1 == --version ]]', deploy)
         for document_name in ("README.md", "README.en.md", "docs/install.md", "docs/install.en.md"):

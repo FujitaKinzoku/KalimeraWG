@@ -47,7 +47,7 @@ fi
 set -Eeuo pipefail
 
 readonly REPOSITORY_URL="https://github.com/FujitaKinzoku/KalimeraWG.git"
-readonly REPOSITORY_REF="${KALIMERA_VERSION:-v4.1.1}"
+readonly REPOSITORY_REF="${KALIMERA_VERSION:-v4.2.0}"
 readonly INSTALL_DIR="${KALIMERA_DIR:-/root/KalimeraWG}"
 
 fail() {

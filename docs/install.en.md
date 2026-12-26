@@ -100,10 +100,10 @@ and newer it continues as root by itself and asks for the `sudo` password if it
 is needed; in release 4.0.0 and earlier run `sudo -i` first.
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/FujitaKinzoku/KalimeraWG/v4.1.1/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/FujitaKinzoku/KalimeraWG/v4.2.0/install.sh | bash
 ```
 
-The command installs the pinned `v4.1.1` release rather than the moving `main`
+The command installs the pinned `v4.2.0` release rather than the moving `main`
 branch. The installer asks for server addresses and SSH ports, your public SSH
 key, the routing mode for Russian traffic, DNS, and whether you want a standby
 EXIT, the fallback transport, FRONT, SOCKS5 and Telegram. Enter EXIT and FRONT
@@ -118,7 +118,7 @@ the path to the file. Everything you choose is installed in the same run. See
 ```bash
 apt-get -o DPkg::Lock::Timeout=600 update
 apt-get -o DPkg::Lock::Timeout=600 install -y git
-git clone --branch v4.1.1 --depth 1 \
+git clone --branch v4.2.0 --depth 1 \
   https://github.com/FujitaKinzoku/KalimeraWG.git /root/KalimeraWG
 cd /root/KalimeraWG
 ./deploy
@@ -179,7 +179,7 @@ Expected summary: `FAIL 0`. On a single server the same is shown by
 with the `KALIMERA_VERSION` variable:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/FujitaKinzoku/KalimeraWG/v4.1.1/install.sh | KALIMERA_VERSION=v3.12.1 bash
+curl -fsSL https://raw.githubusercontent.com/FujitaKinzoku/KalimeraWG/v4.2.0/install.sh | KALIMERA_VERSION=v3.12.1 bash
 ```
 
 Earlier releases stay available under their tags on the
