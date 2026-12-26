@@ -27,7 +27,7 @@
 <p align="center">
   <a href="#quick-start">Quick start</a> ·
   <a href="#architecture">Architecture</a> ·
-  <a href="#new-in-release-410">New in 4.1.0</a> ·
+  <a href="#new-in-release-420">New in 4.2.0</a> ·
   <a href="#modules-for-your-conditions">Modules</a> ·
   <a href="#resilience-changing-the-route-and-the-transport">Resilience</a> ·
   <a href="#emergency-channel-through-an-s3-bucket">S3 bucket channel</a> ·
@@ -60,6 +60,11 @@ Devices connect over AmneziaWG 3.1 or VLESS. Russian sites are reached directly,
 everything else goes through EXIT: the traffic policy is built for users in
 Russia. There is no web panel and there are no agents on the servers: management
 runs over SSH from ENTRY.
+
+Release 4.2.0 taught the fastest-path choice to compare delay: when no path
+wins on speed, traffic moves to the EXIT that answers notably quicker, and for a
+while the delay rule does not pick a path that failed to keep such traffic.
+Details: ["New in release 4.2.0"](#new-in-release-420).
 
 Release 4.1.0 added installation on a server that accepts only an SSH key and
 as a user with `sudo`, a spare CDN, an emergency channel through an S3 bucket,
@@ -151,10 +156,10 @@ and newer it continues as root by itself, in release 4.0.0 and earlier run
 `sudo -i` first.
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/FujitaKinzoku/KalimeraWG/v4.1.1/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/FujitaKinzoku/KalimeraWG/v4.2.0/install.sh | bash
 ```
 
-The command installs the pinned `v4.1.1` release. The installer asks for the
+The command installs the pinned `v4.2.0` release. The installer asks for the
 server addresses, your public SSH key and the composition of the cascade, then
 configures every server in one run: 20-40 minutes for ENTRY, EXIT and FRONT. If
 SSH drops, the deploy keeps running: `kalimera-deploy --attach` returns to it,
@@ -180,7 +185,7 @@ timing are demo values.
 ```bash
 apt-get -o DPkg::Lock::Timeout=600 update
 apt-get -o DPkg::Lock::Timeout=600 install -y git
-git clone --branch v4.1.1 --depth 1 \
+git clone --branch v4.2.0 --depth 1 \
   https://github.com/FujitaKinzoku/KalimeraWG.git /root/KalimeraWG
 cd /root/KalimeraWG
 ./deploy
@@ -270,7 +275,7 @@ and subscriptions: [docs/front-relay.md](docs/front-relay.md) (in Russian).
 
 | Feature | What it gives you |
 |---|---|
-| **Routes are chosen by measurement** | The selector compares delay, loss and speed of up to three EXIT servers and keeps traffic on the fastest stable one. A decision takes several measurement rounds, not one: a single bad sample does not move traffic |
+| **Routes are chosen by measurement** | The selector compares delay, loss and speed of up to three EXIT servers and keeps traffic on the fastest stable one. When no path wins on speed, traffic goes to the path that answers notably quicker. A decision takes several measurement rounds, not one: a single bad sample does not move traffic |
 | **A failure does not cut the connection** | Every link has a replacement: another EXIT, another transport, another WARP protocol, a direct exit, another entry. The move is automatic, and so is the return |
 | **Nothing leaks on a failure** | If no EXIT responds, foreign traffic is rejected instead of leaving from the ENTRY address. Clients get DNS only from the cascade resolver |
 | **The fallback entry looks like an ordinary site** | FRONT accepts VLESS over TLS directly or through a cloud CDN, and can serve a site at the domain root |
@@ -285,6 +290,23 @@ What KalimeraWG does not do: it promises neither anonymity nor a way around
 every block, installs no web panel and does not update AmneziaWG, Xray or
 sing-box without your command. Xray is also installed by a plain
 `kalimera-deploy --resume` of a release that pins a newer version.
+
+### New in release 4.2.0
+
+| What appeared | What it is for | Command and section |
+|---|---|---|
+| **Delay in the choice of the path** | in fastest-path mode traffic moves to the EXIT that answers notably quicker (by 20% and at least 20 ms) and downloads no less than the active one. Before, the choice of the path could move traffic only on speed, and traffic could stay on a path with almost twice the delay | on by default; `exit-path status`: ["Paths to EXIT"](#paths-to-exit) |
+| **A pause for a path that failed to keep traffic** | a path that took traffic on delay and gave it up within 24 hours is not chosen by the rule for a day, then two, four and finally a week on repeats. This keeps the delay rule and the speed rule from passing traffic back and forth | the "Пауза по задержке" row of `exit-path status`: the same section |
+| **A return from a path that loses checks** | if during the first 24 hours after such a move the active path loses more than 1% of checks in an hour, the planned choice returns traffic to the path it stood on before the move | the reason of the move in the journal and in Telegram: the same section |
+| **Knock mode in the state of the bucket channel** | `vless-user bucket` says that knock mode is configured while the channel was switched on by a command and will not switch off by itself: for FRONT to switch it on when a phone connects, the channel has to be switched off. For a channel switched on for a set time it says that FRONT will switch it on by itself once it is off | `vless-user bucket`, `vless-user bucket off`: [the channel section](#emergency-channel-through-an-s3-bucket) |
+
+Client profiles, ports, masking parameters and pinned programs did not change in
+release 4.2.0. The delay rule works only in fastest-path mode and is switched
+off by the setting `entry_exit_path_fastest_choice_latency: false`. The order of
+moving is in ["Moving from 4.1.x to 4.2.0"](#moving-from-41x-to-420); what the
+rule costs and what it cannot tell apart is in
+[docs/standby-exit.md](docs/standby-exit.md), section "Скорость загрузки" (in
+Russian).
 
 ### New in release 4.1.0
 
@@ -377,6 +399,7 @@ time runs left to right: the green bar carries traffic, the blue arrow is a move
 |---|---|---|
 | An EXIT stopped answering | moves traffic to another EXIT; moves it back after 15 minutes of stable answers | 30-40 seconds |
 | A path answers but is slow or lossy | compares the paths and moves traffic to the best stable one | from 3 minutes of comparison |
+| Another path answers notably quicker and downloads no less | the planned choice moves traffic to it; a path that failed to keep traffic for 24 hours gets a pause | at one of the next choices, a choice once an hour |
 | The UDP tunnel is blocked | carries the same tunnel inside TLS over TCP and changes the source port | about 1.5 minutes |
 | An EXIT address is blocked | traffic is already on another EXIT; ENTRY names the cause, and the server is replaced with one command | diagnosis in about 5 minutes |
 | No EXIT responds | foreign traffic is rejected, Russian traffic goes directly | immediately |
@@ -434,9 +457,31 @@ A row applies to a cascade that has the corresponding module switched on.
 <p align="center">
   <picture>
     <source media="(max-width: 600px)" srcset="assets/screen-paths-mobile.svg">
-    <img src="assets/screen-paths.svg" alt="Terminal: exit-path status shows three paths to EXIT, the active path, the measured speeds and the last choice" width="760">
+    <img src="assets/screen-paths.svg" alt="Terminal: exit-path status shows three paths to EXIT, the active path, the measured speeds and delays, the last choice and the row that names the delay rule" width="760">
   </picture>
 </p>
+
+**Delay in the choice of the path** appeared in release 4.2.0. In fastest-path
+mode the selector measures every path once an hour. If no path wins on speed
+(that takes a lead of 1.25 times and 15 Mbit/s in two measurement rounds),
+traffic moves to the path that during the choice answered notably quicker - by
+20% and at least 20 ms - and without loss, and that downloads no less than the
+active one. To keep the two rules from passing traffic back and forth, the path
+has to keep it:
+
+- it gave traffic up within 24 hours: the rule does not choose it for a day,
+  then two, four and finally a week on repeats;
+- during the first 24 hours it lost more than 1% of checks in an hour: the
+  planned choice returns traffic to the path it stood on before the move.
+
+In `exit-path status` this shows as the rows "По задержке" and "Пауза по
+задержке", and the "Последний выбор" row carries the delay of every path next to
+its samples. Every move cuts open connections, so the rule is cautious; what it
+costs and what it cannot tell apart is described in
+[docs/standby-exit.md](docs/standby-exit.md), section "Скорость загрузки" (in
+Russian). To switch it off, write
+`entry_exit_path_fastest_choice_latency: false` to
+`inventory/production/group_vars/entry.yml` and run `kalimera-deploy --resume`.
 
 ### Device entry
 
@@ -940,7 +985,7 @@ Moving to a new release, on ENTRY:
 
 ```bash
 sudo git --no-pager -C /root/KalimeraWG fetch origin --tags --force
-sudo git --no-pager -C /root/KalimeraWG switch --detach v4.1.1
+sudo git --no-pager -C /root/KalimeraWG switch --detach v4.2.0
 kalimera-deploy --resume
 ```
 
@@ -953,6 +998,18 @@ a plain `kalimera-deploy --resume` installs it too: with the CDN check at the
 end, but without an automatic return. Earlier releases stay available under
 their tags.
 
+### Moving from 4.1.x to 4.2.0
+
+The three commands above and nothing else: client profiles, ports, masking
+parameters and pinned programs did not change. On a cascade in fastest-path mode
+`exit-path status` on ENTRY shows the row "По задержке" after the deploy, and
+after the first choice the "Последний выбор" row shows the delay of every path.
+The delay rule is on by default and works in that mode: at one of the next
+planned choices traffic may move to the EXIT that answers notably quicker. The
+move cuts open connections, like any change of the path. To keep the earlier
+choice, write `entry_exit_path_fastest_choice_latency: false` to
+`inventory/production/group_vars/entry.yml` before updating.
+
 ### Moving from 4.0.0 to 4.1.0
 
 Client profiles, ports and masking parameters did not change: nothing has to be
@@ -963,9 +1020,10 @@ issued again. The order that keeps a rollback for Xray on any cascade:
    the day release 4.1.0 came out), checks the uplink through the CDN and
    brings the previous version back by itself on failure. A cascade without a
    FRONT does not need this step.
-2. The three commands above: the `v4.1.1` code and `kalimera-deploy --resume`.
+2. The three commands above: the `v4.2.0` code and `kalimera-deploy --resume`.
    The first run upgrades the controller environment to ansible-core 2.21.7 by
-   itself: at that minute ENTRY needs access to PyPI and to Galaxy.
+   itself: at that minute ENTRY needs access to PyPI and to Galaxy. The 4.2.0
+   code also brings the delay rule from the section above.
 3. Log in to the servers again: an SSH session opened before the update is
    refused when it tries to change anything.
 4. `kalimera-deploy --resume --update-sing-box`: sing-box 1.14.11 on ENTRY and
@@ -983,7 +1041,7 @@ owner will notice and the way back:
 
 ### Pinned programs
 
-| Program | Version in 4.1.0 | Where it runs | How it reaches a running cascade |
+| Program | Version in 4.2.0 | Where it runs | How it reaches a running cascade |
 |---|---|---|---|
 | Xray-core | 26.12.22 | FRONT | `--update-xray` with verification and rollback, or a plain `kalimera-deploy --resume` without a rollback |
 | sing-box | 1.14.11 | ENTRY and every EXIT with the fallback transport | only `kalimera-deploy --resume --update-sing-box`, with verification and rollback |
