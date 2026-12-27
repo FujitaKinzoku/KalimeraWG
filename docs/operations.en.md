@@ -81,7 +81,7 @@ ENTRY.
 
    ```bash
    sudo git --no-pager -C /root/KalimeraWG fetch origin --tags --force
-   sudo git --no-pager -C /root/KalimeraWG switch --detach v4.2.0
+   sudo git --no-pager -C /root/KalimeraWG switch --detach v4.2.1
    ```
 
 3. **The release on every server.**
@@ -94,8 +94,10 @@ ENTRY.
    downloads ansible-core 2.21.7 from PyPI and replaces 2.18.18 with it,
    `ansible-galaxy` downloads two collections from galaxy.ansible.com. This
    takes less than a minute, and at that minute ENTRY needs access to PyPI and
-   to Galaxy. Without it `./deploy` stops before the installer starts, and the
-   next run continues. The same run installs usque 4.3.0 on every EXIT with the
+   to Galaxy. Since release 4.2.1, when Galaxy is down, the same collection
+   versions are downloaded from GitHub. If PyPI or both sources of the
+   collections do not answer, `./deploy` stops before the installer starts, and
+   the next run continues. The same run installs usque 4.3.0 on every EXIT with the
    exit through WARP (a MASQUE tunnel that carries traffic at that moment is
    restarted once), the new administrator gateway and the parameter files for
    `vpn-user`. On FRONT, after step 1, only the name of the rule list changes
@@ -167,6 +169,8 @@ check the traffic of that server leaves from its own address.
 **The way back.** The previous commit and `kalimera-deploy --resume` bring the
 previous controller environment back: `pip` installs ansible-core 2.18.18 by
 the previous `requirements.lock`, `ansible-galaxy` the previous collections.
+The 4.0.0 code has no second source for them: while Galaxy does not answer, the
+way back stops at this step, before the installer starts.
 After a successful update no command brings the previous Xray back: the only
 way back verified by tests is the automatic rollback inside `--update-xray`
 ([front-relay.md](front-relay.md#актуальность-версии-xray-core), in Russian).

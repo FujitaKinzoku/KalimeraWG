@@ -156,10 +156,10 @@ and newer it continues as root by itself, in release 4.0.0 and earlier run
 `sudo -i` first.
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/FujitaKinzoku/KalimeraWG/v4.2.0/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/FujitaKinzoku/KalimeraWG/v4.2.1/install.sh | bash
 ```
 
-The command installs the pinned `v4.2.0` release. The installer asks for the
+The command installs the pinned `v4.2.1` release. The installer asks for the
 server addresses, your public SSH key and the composition of the cascade, then
 configures every server in one run: 20-40 minutes for ENTRY, EXIT and FRONT. If
 SSH drops, the deploy keeps running: `kalimera-deploy --attach` returns to it,
@@ -185,7 +185,7 @@ timing are demo values.
 ```bash
 apt-get -o DPkg::Lock::Timeout=600 update
 apt-get -o DPkg::Lock::Timeout=600 install -y git
-git clone --branch v4.2.0 --depth 1 \
+git clone --branch v4.2.1 --depth 1 \
   https://github.com/FujitaKinzoku/KalimeraWG.git /root/KalimeraWG
 cd /root/KalimeraWG
 ./deploy
@@ -307,6 +307,12 @@ moving is in ["Moving from 4.1.x to 4.2.0"](#moving-from-41x-to-420); what the
 rule costs and what it cannot tell apart is in
 [docs/standby-exit.md](docs/standby-exit.md), section "Скорость загрузки" (in
 Russian).
+
+Release 4.2.1 added a second source for the Ansible collections. Before, an
+outage of the Ansible Galaxy service stopped a clean installation and the first
+update from 4.0.0. Now, during such an outage, the same versions are downloaded
+from GitHub by pinned commits. On a cascade that runs 4.2.0 the release does not
+change the programs and settings of the servers.
 
 ### New in release 4.1.0
 
@@ -985,7 +991,7 @@ Moving to a new release, on ENTRY:
 
 ```bash
 sudo git --no-pager -C /root/KalimeraWG fetch origin --tags --force
-sudo git --no-pager -C /root/KalimeraWG switch --detach v4.2.0
+sudo git --no-pager -C /root/KalimeraWG switch --detach v4.2.1
 kalimera-deploy --resume
 ```
 
@@ -1010,6 +1016,9 @@ move cuts open connections, like any change of the path. To keep the earlier
 choice, write `entry_exit_path_fastest_choice_latency: false` to
 `inventory/production/group_vars/entry.yml` before updating.
 
+The same three commands move a cascade from 4.2.0 to 4.2.1. The programs and
+settings of the servers stay as they are.
+
 ### Moving from 4.0.0 to 4.1.0
 
 Client profiles, ports and masking parameters did not change: nothing has to be
@@ -1020,10 +1029,11 @@ issued again. The order that keeps a rollback for Xray on any cascade:
    the day release 4.1.0 came out), checks the uplink through the CDN and
    brings the previous version back by itself on failure. A cascade without a
    FRONT does not need this step.
-2. The three commands above: the `v4.2.0` code and `kalimera-deploy --resume`.
+2. The three commands above: the `v4.2.1` code and `kalimera-deploy --resume`.
    The first run upgrades the controller environment to ansible-core 2.21.7 by
-   itself: at that minute ENTRY needs access to PyPI and to Galaxy. The 4.2.0
-   code also brings the delay rule from the section above.
+   itself: at that minute ENTRY needs access to PyPI and to Galaxy, or to
+   GitHub when Galaxy does not answer. This code also brings the delay rule from
+   the section above.
 3. Log in to the servers again: an SSH session opened before the update is
    refused when it tries to change anything.
 4. `kalimera-deploy --resume --update-sing-box`: sing-box 1.14.11 on ENTRY and
@@ -1041,7 +1051,7 @@ owner will notice and the way back:
 
 ### Pinned programs
 
-| Program | Version in 4.2.0 | Where it runs | How it reaches a running cascade |
+| Program | Version in 4.2.1 | Where it runs | How it reaches a running cascade |
 |---|---|---|---|
 | Xray-core | 26.12.22 | FRONT | `--update-xray` with verification and rollback, or a plain `kalimera-deploy --resume` without a rollback |
 | sing-box | 1.14.11 | ENTRY and every EXIT with the fallback transport | only `kalimera-deploy --resume --update-sing-box`, with verification and rollback |
