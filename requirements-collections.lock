@@ -1,0 +1,7 @@
+# Коммиты GitHub тех же версий коллекций, что в requirements.yml.
+# Их берёт scripts/lib/install-collections.sh, когда Ansible Galaxy недоступен.
+# Строка: коллекция, версия, коммит метки этой версии в репозитории
+# github.com/ansible-collections/<коллекция>. Меняется вместе с requirements.yml.
+ansible.posix 2.2.1 4ac4603af5439a548a76fcefce732e78ac0ee9ec
+ansible.utils 6.1.1 1f3e1bdfe2ba8904d397222dd6f90911d6f2402b
+community.general 11.4.0 49e620cb6aef7d37d1341f7a8d5f367c8be7f373

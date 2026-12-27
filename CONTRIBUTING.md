@@ -30,7 +30,7 @@
 python3 -m venv .venv
 source .venv/bin/activate
 pip install --require-hashes -r requirements.lock
-ansible-galaxy collection install -r requirements.yml
+bash scripts/lib/install-collections.sh
 bash scripts/validate.sh
 ```
 

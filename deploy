@@ -108,8 +108,9 @@ if running="$("$controller_venv/bin/python" -I "$repo_root/scripts/lib/deploy_de
 else
     "$controller_venv/bin/python" -m pip install --disable-pip-version-check -q \
         --require-hashes -r "$repo_root/requirements.lock"
-    "$controller_venv/bin/ansible-galaxy" collection install \
-        -r "$repo_root/requirements.yml" >/dev/null
+    # С Ansible Galaxy, а при его сбое - те же версии с GitHub.
+    bash "$repo_root/scripts/lib/install-collections.sh" \
+        "$controller_venv/bin/ansible-galaxy" >/dev/null
 fi
 
 # Ansible формирует шаблоны и модули во временном каталоге управляющего узла, и
