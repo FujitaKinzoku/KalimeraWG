@@ -367,7 +367,7 @@
 | `awg_apt_wait_timeout_seconds` | inventory/example/group_vars/all/main.yml:60; playbooks/site.yml:122 | 1800 | с | ожидание unattended-upgrade | - | `int` | - |
 | `awg_prepare_apt` / `awg_restore_apt` | playbooks/site.yml:75, 916; interactive_deploy.py:16566 | true / true | - | остановка и возврат таймеров apt-daily | playbooks/cleanup.yml:131-139 | `bool` | В конце таймеры включаются безусловно, прежнее состояние не запоминается |
 | Закреплённый выпуск | install.sh:5; docs/install.md:62,79,134; VERSION:1 | v4.0.0 / 4.0.0 | - | `git clone --branch` | проверка install.sh:34-37 | сравнение с `VERSION` | Число записано в пяти местах; при несовпадении каталог остаётся: DEPLOY-SUPPORT-09 |
-| Коллекции Ansible | requirements.yml:3-8 | ansible.posix 2.2.1; ansible.utils 6.1.1; community.general 11.4.0 (до 2026-12-24: 2.1.0, 6.0.0, 11.4.0) | версии | `ansible-galaxy collection install` (deploy:99) | requirements.lock (pip, с хэшами) | версии закреплены, хэшей нет | Обновление окружения идёт без блокировки deploy: DEPLOY-SUPPORT-10 |
+| Коллекции Ansible | requirements.yml:3-8 | ansible.posix 2.2.1; ansible.utils 6.1.1; community.general 11.4.0 (до 2026-12-24: 2.1.0, 6.0.0, 11.4.0) | версии | `scripts/lib/install-collections.sh` (из `deploy` и CI): Galaxy, при его сбое GitHub | requirements.lock (pip, с хэшами); requirements-collections.lock (коммиты GitHub тех же версий) | версии закреплены; у загрузки с Galaxy хэшей нет, у загрузки с GitHub закреплён коммит | Обновление окружения идёт без блокировки deploy: DEPLOY-SUPPORT-10 |
 
 #### Сценарии: MTU, проверки, ожидания
 

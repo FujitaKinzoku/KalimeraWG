@@ -67,7 +67,8 @@ jobs:
           pip install --require-hashes -r requirements.lock
 
       - name: Установка коллекций Ansible
-        run: ansible-galaxy collection install -r requirements.yml
+        # Тем же сценарием, что ./deploy: с Galaxy, а при его сбое - с GitHub.
+        run: bash scripts/lib/install-collections.sh
 
       - name: Поиск потенциальных секретов в репозитории
         run: bash scripts/check-secrets.sh
