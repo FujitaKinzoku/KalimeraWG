@@ -151,10 +151,10 @@ sudo rm /etc/ssh/sshd_config.d/01-bootstrap.conf && sudo systemctl restart ssh
 сначала выполните `sudo -i`.
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/FujitaKinzoku/KalimeraWG/v4.2.0/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/FujitaKinzoku/KalimeraWG/v4.2.1/install.sh | bash
 ```
 
-Команда ставит закреплённый выпуск `v4.2.0`. Установщик спрашивает адреса
+Команда ставит закреплённый выпуск `v4.2.1`. Установщик спрашивает адреса
 серверов, ваш публичный SSH-ключ и состав каскада, затем настраивает все серверы
 одним запуском: 20-40 минут для ENTRY, EXIT и FRONT. Если SSH оборвался, deploy
 продолжается сам: вернуться к нему - `kalimera-deploy --attach`, продолжить
@@ -179,7 +179,7 @@ curl -fsSL https://raw.githubusercontent.com/FujitaKinzoku/KalimeraWG/v4.2.0/ins
 ```bash
 apt-get -o DPkg::Lock::Timeout=600 update
 apt-get -o DPkg::Lock::Timeout=600 install -y git
-git clone --branch v4.2.0 --depth 1 \
+git clone --branch v4.2.1 --depth 1 \
   https://github.com/FujitaKinzoku/KalimeraWG.git /root/KalimeraWG
 cd /root/KalimeraWG
 ./deploy
@@ -299,6 +299,11 @@ Xray ставит и обычный `kalimera-deploy --resume` выпуска, �
 [«Переход с 4.1.x на 4.2.0»](#переход-с-41x-на-420), что правило стоит и чего
 не различает - в [docs/standby-exit.md](docs/standby-exit.md), раздел «Скорость
 загрузки».
+
+Выпуск 4.2.1 добавил запасной источник коллекций Ansible. Раньше сбой сервиса
+Ansible Galaxy останавливал чистую установку и первое обновление с 4.0.0. Теперь
+при таком сбое те же версии загружаются с GitHub по закреплённым коммитам. На
+каскаде с 4.2.0 программы и настройки серверов он не меняет.
 
 ### Новое в выпуске 4.1.0
 
@@ -946,7 +951,7 @@ FRONT за облачным CDN: deploy на ansible-core 2.21.7 прошёл, `
 
 ```bash
 sudo git --no-pager -C /root/KalimeraWG fetch origin --tags --force
-sudo git --no-pager -C /root/KalimeraWG switch --detach v4.2.0
+sudo git --no-pager -C /root/KalimeraWG switch --detach v4.2.1
 kalimera-deploy --resume
 ```
 
@@ -971,6 +976,9 @@ kalimera-deploy --resume
 до обновления записать `entry_exit_path_fastest_choice_latency: false` в
 `inventory/production/group_vars/entry.yml`.
 
+С 4.2.0 на 4.2.1 переходят теми же тремя командами. Программы и настройки
+серверов остаются прежними.
+
 ### Переход с 4.0.0 на 4.1.0
 
 Профили клиентов, порты и параметры маскировки не менялись: выдавать заново
@@ -980,10 +988,10 @@ kalimera-deploy --resume
    на FRONT последний стабильный выпуск Xray-core (на день выпуска 4.1.0 это
    26.12.22), проверяет аплинк через CDN и при неудаче сама возвращает прежнюю
    версию. Каскаду без FRONT этот шаг не нужен.
-2. Три команды выше: код `v4.2.0` и `kalimera-deploy --resume`. Первый запуск
+2. Три команды выше: код `v4.2.1` и `kalimera-deploy --resume`. Первый запуск
    сам обновляет управляющее окружение до ansible-core 2.21.7: ENTRY в эту
-   минуту нужен доступ к PyPI и к Galaxy. С кодом 4.2.0 приходит и правило
-   задержки из раздела выше.
+   минуту нужен доступ к PyPI и к Galaxy, а если Galaxy не отвечает - к GitHub.
+   С этим кодом приходит и правило задержки из раздела выше.
 3. Войдите на серверы заново: сеанс SSH, открытый до обновления, на изменение
    получает отказ.
 4. `kalimera-deploy --resume --update-sing-box`: sing-box 1.14.11 на ENTRY и на
@@ -999,7 +1007,7 @@ kalimera-deploy --resume
 
 ### Закреплённые программы
 
-| Программа | Версия в 4.2.0 | Где работает | Как приходит на работающий каскад |
+| Программа | Версия в 4.2.1 | Где работает | Как приходит на работающий каскад |
 |---|---|---|---|
 | Xray-core | 26.12.22 | FRONT | `--update-xray` с проверкой и откатом либо обычный `kalimera-deploy --resume` без отката |
 | sing-box | 1.14.11 | ENTRY и EXIT с запасным транспортом | только `kalimera-deploy --resume --update-sing-box`, с проверкой и откатом |
