@@ -1894,6 +1894,9 @@ def build_tree(s: Session) -> Node:
     # Обычный путь - один из EXIT либо самый быстрый и устойчивый (exit-path prefer auto).
     prefer_choice = Ask("path", "Обычный путь", "choice", options=[
         *path_options, ("auto", "самый быстрый и устойчивый, без постоянного пути")])
+    warp_mode = Ask("mode", "Режим", "choice", options=[
+        ("advise", "советовать: сообщать, что сделал бы"), ("act", "действовать: переводить трафик самому"),
+        ("off", "выключить")])
     # Без имени пути программа берёт путь сама: проверка и учебный переход - тот, что в резерве.
     spare_path = Ask("path", "Путь", "choice", options=[
         ("", "по выбору программы: путь, который сейчас в резерве"), *path_options])
@@ -2187,6 +2190,9 @@ def build_tree(s: Session) -> Node:
             act("Выбрать обычный EXIT", "exit-path prefer {path}", ask=(prefer_choice,),
                 note="трафик идёт и возвращается на него; или самый быстрый путь"),
             act("Вернуть автоматический выбор пути", "exit-path auto"),
+            act("На каком EXIT работает WARP", "exit-path warp", show=warp),
+            act("Выбор пути по WARP", "exit-path warp {mode}", ask=(warp_mode,), show=warp,
+                note="уходить с EXIT, где WARP не работает дольше 10 минут"),
             act("Скорость через пути", "exit-path speed {path} {mb:--mb}",
                 ask=(Ask("path", "Путь", "choice", options=[("", "все пути" if s.third else "оба пути"),
                                                              *path_options]),

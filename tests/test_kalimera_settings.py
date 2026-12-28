@@ -342,6 +342,11 @@ CASES = {
         "change": lambda s: s.write("exit_path_prefer", "standby\n"),
         "effective": "EXIT резервный", "command": "exit-path prefer standby", "back": "exit-path prefer auto",
     },
+    "exit_path_warp": {
+        "role": "entry", "config": "советует", "layer": "default",
+        "change": lambda s: s.write("exit_path_warp", "act\n"),
+        "effective": "переводит трафик сам", "command": "exit-path warp act", "back": "exit-path warp advise",
+    },
     "auto_reboot": {
         "role": "entry", "config": "включена", "layer": "cascade",
         "change": lambda s: s.write("auto_reboot_off", "2027-01-15 08:00:00 UTC\n"),
@@ -446,7 +451,7 @@ class RegistryTests(SettingsCase):
     def test_each_role_shows_its_own_settings_in_the_order_of_the_list(self) -> None:
         self.assertEqual(list(self.server("entry").rows()), [
             "dot", "doh", "proxy_address", "ru_proxy", "reality_dest", "mobile", "old", "exit_path_mode",
-            "exit_path_prefer", "auto_reboot", "self_heal", "domain_watch"])
+            "exit_path_prefer", "exit_path_warp", "auto_reboot", "self_heal", "domain_watch"])
         self.assertEqual(list(self.server("exit").rows()), ["self_heal", "exit_warp", "warp_transport", "warp_account"])
         # Выбор учётной записи WireGuard есть только с Zero Trust.
         self.assertNotIn("warp_account", self.server("exit", warp_zero_trust=False).rows())
@@ -1520,7 +1525,7 @@ class ListTests(unittest.TestCase):
         self.assertEqual(front["front_vless_users_path"], "{{ front_xray_state_dir }}/users.json")
         self.assertEqual(DEFAULTS["settings_paths"]["vless_users"],
                          "{{ front_vless_users_path | default('" + front["front_xray_state_dir"] + "/users.json') }}")
-        self.assertEqual(sorted(DEFAULTS["settings_paths"]), sorted([*owners, *directories, "exit_path_prefer", "vless_users"]))
+        self.assertEqual(sorted(DEFAULTS["settings_paths"]), sorted([*owners, *directories, "exit_path_prefer", "exit_path_warp", "vless_users"]))
 
     def test_role_runs_only_when_switched_on_and_never_stops_the_deploy_for_layers(self) -> None:
         role = yaml.safe_load(TASKS.read_text(encoding="utf-8"))

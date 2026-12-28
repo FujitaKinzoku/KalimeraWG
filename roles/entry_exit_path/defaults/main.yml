@@ -40,6 +40,15 @@ entry_exit_path_fail_threshold: 3
 # Четвёртая проверка даёт сторожу время; настоящий отказ EXIT замечается на
 # десять секунд позже.
 entry_exit_path_fail_threshold_with_warp: 4
+# Выход через WARP в выборе пути (docs/standby-exit.md): раз в минуту ENTRY
+# узнаёт через туннель, работает ли WARP на EXIT. По умолчанию переключатель только
+# советует перейти на EXIT, где WARP работает; сам он переходит после команды
+# exit-path warp act. Действует, только когда включён выход через WARP.
+entry_exit_path_warp_enabled: true
+# Сколько секунд WARP не должен работать на действующем EXIT, чтобы уйти с него.
+entry_exit_path_warp_after_seconds: 600
+# Сколько секунд WARP должен проработать на прежнем EXIT, чтобы трафик вернулся.
+entry_exit_path_warp_return_seconds: 1800
 # Сколько секунд основной путь должен отвечать без сбоев, чтобы трафик вернулся
 # на него с резервного.
 entry_exit_path_failback_seconds: 900

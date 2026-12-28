@@ -49,6 +49,8 @@ preferred_exit=primary
 # Выбор самого быстрого пути (exit-path prefer auto): постоянного обычного пути
 # нет, обычным считается EXIT, через который трафик идёт сейчас.
 fastest_path=false
+# Путь по WARP переключатель выбирает сам (exit-path warp act).
+warp_by_selector=false
 declare -A counts=()
 # Строки итоговой сводки: цвет (или SEP - разделитель групп) и текст.
 sum_color=()
@@ -414,6 +416,9 @@ path_rows() {
         if [[ "$text" == 'выбор пути: самый быстрый'* ]]; then
             fastest_path=true
         fi
+        if [[ "$text" == 'выбор пути по WARP: переключатель переводит трафик сам'* ]]; then
+            warp_by_selector=true
+        fi
         if [[ "$fastest_path" == true && "$text" == 'зарубежный трафик идёт через резервный EXIT'* ]]; then
             preferred_exit=standby
         fi
@@ -442,9 +447,10 @@ warp_row_of() {
 # собственного адреса сервера, хотя рядом есть сервер, где он шёл бы через
 # WARP: отчёт предлагает поменять серверы ролями и называет команду. Строки
 # нет, если WARP работает на обоих серверах, не отвечает на обоих, выключен
-# оператором или ещё включается, а также если обычным уже назначен сервер, на
-# котором он работает. Вызывается после получения отчётов обоих EXIT.
+# оператором или ещё включается, если обычным уже назначен сервер, на котором он
+# работает, а также если трафик по WARP переводит сам переключатель. Вызывается после получения отчётов обоих EXIT.
 warp_prefer_row() {
+    [[ "$warp_by_selector" == false ]] || return 0
     # Путь переключателя, раздел отчёта, название и место («на ... EXIT»).
     local -A segment_of=([primary]=EXIT [standby]=EXIT2 [third]=EXIT3)
     local -A label_of=([primary]='основной EXIT' [standby]='резервный EXIT' [third]='третий EXIT')
@@ -471,7 +477,7 @@ warp_prefer_row() {
     fi
     emit_row ENTRY WARN "выход через WARP работает только на $other_place" \
         "предпочитаемый путь - $usual_label, и зарубежный трафик выходит с его собственного адреса" \
-        "сделать $other_label предпочитаемым, на ENTRY: exit-path prefer $target; описание: docs/standby-exit.md"
+        "сделать $other_label предпочитаемым, на ENTRY: exit-path prefer $target; чтобы переключатель переходил и возвращался сам: exit-path warp act; описание: docs/standby-exit.md"
 }
 
 link_rows() {

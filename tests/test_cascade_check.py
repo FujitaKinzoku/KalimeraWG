@@ -705,6 +705,7 @@ class CascadeCheckTests(unittest.TestCase):
                             "предпочитаемый путь - основной EXIT, и зарубежный трафик выходит с его "
                             "собственного адреса",
                             "сделать резервный EXIT предпочитаемым, на ENTRY: exit-path prefer standby; "
+                            "чтобы переключатель переходил и возвращался сам: exit-path warp act; "
                             "описание: docs/standby-exit.md",
                             "",
                         ]],
@@ -719,10 +720,22 @@ class CascadeCheckTests(unittest.TestCase):
                 "предпочитаемый путь - резервный EXIT, и зарубежный трафик выходит с его "
                 "собственного адреса",
                 "сделать основной EXIT предпочитаемым, на ENTRY: exit-path prefer primary; "
+                "чтобы переключатель переходил и возвращался сам: exit-path warp act; "
                 "описание: docs/standby-exit.md",
                 "",
             ]],
         )
+
+    def test_no_advice_when_the_selector_moves_the_traffic_itself(self) -> None:
+        self.rows.write_text(row("EXIT", *self.WARP_SILENT) + row("EXIT2", *self.WARP_WORKS), encoding="utf-8")
+        for flag, count in (("true", 0), ("false", 1)):
+            result = self.run_body(f'warp_by_selector={flag}\nwarp_prefer_row\ngrep -c "только на резервном" "$rows_file" || true\n')
+            self.assertEqual(result.stdout.strip(), str(count), result.stderr)
+        # О своём режиме переключатель говорит строкой отчёта.
+        program = (ROOT / "roles/entry_exit_path/files/kalimera-exit-path.py").read_text(encoding="utf-8")
+        script = (ROOT / "roles/cascade_check/templates/cascade-check.sh.j2").read_text(encoding="utf-8")
+        for text in (program, script):
+            self.assertIn("выбор пути по WARP: переключатель переводит трафик сам", text)
 
     def test_no_advice_when_the_preferred_exit_already_has_warp(self) -> None:
         self.assertEqual(self.warp_rows(self.WARP_SILENT, self.WARP_WORKS, prefer="standby"), [])

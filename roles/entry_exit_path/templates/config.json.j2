@@ -117,6 +117,12 @@
   'slow_interval_seconds': [reverse_slow[0] | int, reverse_slow[1] | int],
   'tick_seconds': (exit_reverse_probe_interval | default('30s') | string | replace('s', '')) | int
 }} if reverse else {} %}
+{# Выход через WARP в выборе пути: без WARP на EXIT выбирать по нему нечего. #}
+{% set warp_extra = {'warp': {
+  'after_seconds': entry_exit_path_warp_after_seconds | default(600) | int,
+  'return_seconds': entry_exit_path_warp_return_seconds | default(1800) | int
+}} if ((exit_warp_enabled | default(false) | bool)
+       and (entry_exit_path_warp_enabled | default(true) | bool)) else {} %}
 {% set primary_address = {'server_address': security_interserver_peer_ipv4}
    if ((diagnosis or reverse) and (security_interserver_peer_ipv4 | default('') | length > 0)) else {} %}
 {% set standby_address = {'server_address': entry_standby_exit_public_ipv4}
@@ -225,4 +231,4 @@
   'dns_both_exits': entry_dns_via_exit_both | default(true) | bool,
   'notify_command': ([awg_telegram_monitor_path | default('/usr/local/sbin/awg-telegram-monitor'), '--notify']
                      if (awg_telegram_monitor_enabled | default(false) | bool) else [])
-}, **dict(dict(dict(dict(dict(dict(transport_extra, **loss_extra), **failure_extra), **cold_extra), **reverse_extra), **fastest_extra), **speed_extra)) | to_nice_json(ensure_ascii=False) }}
+}, **dict(dict(dict(dict(dict(dict(dict(transport_extra, **loss_extra), **failure_extra), **cold_extra), **reverse_extra), **fastest_extra), **speed_extra), **warp_extra)) | to_nice_json(ensure_ascii=False) }}

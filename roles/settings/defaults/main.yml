@@ -58,6 +58,7 @@ settings_paths:
   reality_override: "{{ sing_box_reality_dest_override_path | default('/etc/awg/reality-dest-override.json') }}"
   exit_path_mode: "{{ entry_exit_path_mode_file | default('/var/lib/kalimera-exit-path/mode') }}"
   exit_path_prefer: "{{ (entry_exit_path_mode_file | default('/var/lib/kalimera-exit-path/mode')) | dirname }}/prefer"
+  exit_path_warp: "{{ (entry_exit_path_mode_file | default('/var/lib/kalimera-exit-path/mode')) | dirname }}/warp"
   auto_reboot_off: "{{ awg_auto_reboot_state_dir | default('/var/lib/kalimera/cascade-reboot') }}/auto-off"
   auto_reboot_blocked: "{{ awg_auto_reboot_state_dir | default('/var/lib/kalimera/cascade-reboot') }}/auto-blocked"
   domain_watch_off: "{{ domain_watch_state_dir | default('/var/lib/kalimera/domain-watch') }}/off"
@@ -424,6 +425,31 @@ settings_registry:
         brief: "обычный путь: EXIT третий"
         command: exit-path prefer third
         back: exit-path prefer auto
+        deploy: keep
+
+  # exit-path warp off и act пишут режим в файл warp, advise удаляет его
+  # (kalimera-exit-path.py, read_warp_mode и write_warp_mode).
+  - key: exit_path_warp
+    title: Выбор пути по WARP
+    roles: [entry]
+    needs: [standby_exit, exit_warp]
+    config: fixed
+    config_text: советует
+    local: word
+    source: exit_path_warp
+    program: exit-path
+    states:
+      "off":
+        text: выключен
+        brief: "выбор пути по WARP выключен"
+        command: exit-path warp off
+        back: exit-path warp advise
+        deploy: keep
+      act:
+        text: переводит трафик сам
+        brief: "путь по WARP: переключатель переводит трафик сам"
+        command: exit-path warp act
+        back: exit-path warp advise
         deploy: keep
 
   # cascade-reboot auto off ставит отметку auto-off, неудачная перезагрузка -
