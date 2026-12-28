@@ -21,7 +21,7 @@ as `kalimera-deploy`: the same `./deploy`, started through `sudo`.
 |---|---|
 | Verify the whole cascade (on ENTRY) | `cascade-check` |
 | State of a server | `kalimera-status`, `awg-health --strict`, `server-audit` |
-| AmneziaWG clients | `vpn-user NAME PROFILE`, `vpn-user list`, `vpn-user export NAME`, `vpn-user delete NAME` |
+| AmneziaWG clients | `vpn-user NAME PROFILE`, `vpn-user list`, `vpn-user export NAME`, `vpn-user delete NAME`; a spare profile with a name instead of the ENTRY address: `kalimera-deploy --resume --enable-named-profile`, then `vpn-user export NAME --domain`, see [operations.en.md](operations.en.md#a-spare-profile-with-a-name) |
 | VLESS clients (on FRONT) | `vless-user create NAME... cdn`, `list`, `export`, `delete NAME... --yes`; subscriptions: `vless-user subscription NAME...`; reserve cascade for many devices: `vless-user bundle` / `bundle-import`; which devices fetched the current subscription: `vless-user status`; profile set: `vless-user profiles`; the announcement the app shows under the subscription name: `vless-user announce` (`set TEXT`, `preset`, `off`) |
 | Domain routing | `ru-domain add`, `se-domain add`, `entry-domain add` (for VLESS clients too) |
 | Paths to EXIT (on ENTRY) | `exit-path status`, `exit-path check`, `exit-path drill` |

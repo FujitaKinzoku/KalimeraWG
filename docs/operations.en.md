@@ -705,7 +705,8 @@ the next deploy `awg-health` on this server notes that UFW differs from the
 managed policy: the temporary rule was not added by a deploy.
 
 The command gives ENTRY back only its SSH access. The tunnel to EXIT and the
-AmneziaWG client configs keep the old address: it is written in the inventory
+AmneziaWG client configs keep the old address (except the [spare profiles with a
+name](#a-spare-profile-with-a-name), which only need a new A record). It is written in the inventory
 (`entry_public_endpoint` in `group_vars/entry.yml`, `security_interserver_peer_ipv4`
 and `awg3_peer_endpoint_host` in `group_vars/exit.yml`). There is no single command
 for the whole move yet. `kalimera-deploy --resume` records the new address for the
@@ -717,6 +718,63 @@ separate machine, first put the new address into `ansible_host` of ENTRY.
 Checked on a stand: a real sshd refuses the ENTRY keys from the new address,
 accepts them after `allow` and refuses them again after `cancel`. The ENTRY address
 was not changed on a working cascade.
+
+## A spare profile with a name
+
+An ordinary AmneziaWG profile holds the ENTRY address: it works without DNS and
+stays the main one. But if the cloud changes the address, such profiles stop
+working on all devices at once and new ones have to be handed out one by one. The
+spare profile differs in one line: `Endpoint` holds a name instead of the address.
+After an address change you edit one A record. Hand it out in advance, while the
+connection works.
+
+```bash
+kalimera-deploy --resume --enable-named-profile
+```
+
+The command asks for a domain and offers a random name in it (Enter accepts). If a
+[DNS provider API key](dns-api.md) (in Russian) is saved and sees the zone of that
+domain, the installer creates the A record. Otherwise it names the record and waits
+for you to create it: not proxied (the grey cloud at Cloudflare), a TTL of 60
+seconds. Then it checks that the name points to ENTRY and has no AAAA record.
+
+Handing it out, on ENTRY:
+
+```bash
+vpn-user export NAME             # the main profile, with the address
+vpn-user export NAME --domain    # the spare one, with the name; the same keys
+```
+
+Keep both on the device and switch on one: they share the keys, and the server
+answers whoever spoke last. The app resolves the name when it connects, so after
+the record changes the profile has to be switched off and on.
+
+What the name should be:
+
+- **In a separate domain**, without the names of FRONT, the CDN or the fallback
+  transport. Whoever knows the name learns the new ENTRY address too, and a block
+  of a shared domain would close everything at once. If the domain is shared, the
+  installer warns and asks.
+- **Random and mentioned nowhere else.** It needs no certificate, and one would do
+  harm: issued certificates are public.
+
+Also worth knowing:
+
+- The name does not help against a block of the new address: it only tells the
+  address.
+- While DNS does not work, the spare profile does not connect and the main one does.
+- `cascade-check` warns when the name is not found or does not point to ENTRY.
+- A repeat of the command checks the record and points it to the ENTRY address from
+  the inventory, or gives a new name. With a new name the spare profiles have to be
+  handed out again.
+- `--disable-named-profile` stops handing them out. Profiles already handed out work
+  as long as the A record exists: you delete it.
+
+Checked on a stand with the real `awg` and `amneziawg-go`, for the main profile and
+mobile/AWG3+: the configs differ only in the `Endpoint` line; after the address and
+the record change, the profile with the name connects once it is switched off and on
+and does not recover without that; the profile with the old address does not
+connect. It was not tried on a phone or a router.
 
 ## What the cascade will not do by itself
 

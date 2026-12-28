@@ -1054,9 +1054,17 @@ class StagedRun:
         # Ключи SOAX, выпущенные в этом запуске (docs/soax-package.md): их секрет
         # только в копии inventory, и при остановке до записи они остаются у SOAX.
         self.soax_keys: list[str] = []
+        # Новые имена запасного профиля AmneziaWG: их A-записи созданы до записи
+        # inventory и при остановке остаются у провайдера.
+        self.dns_names: list[str] = []
 
     def stop_note(self, note: str) -> str:
-        """Сообщение об остановке до записи и о том, что уже сделано у SOAX."""
+        """Сообщение об остановке до записи и о том, что уже сделано у SOAX и провайдера DNS."""
+        if self.dns_names:
+            note = (
+                f"{note} A-запись {', '.join(self.dns_names)} для запасного профиля остаётся: если имя "
+                "не нужно, удалите её у провайдера DNS."
+            ).strip()
         if not self.soax_keys:
             return note
         return (
@@ -4219,6 +4227,262 @@ def disable_spare_cdn(production: Path) -> bool:
     inventory_updated(
         f"Production inventory обновлён: запасной CDN ({domains}) отключён. Профили -SPARE исчезнут "
         "из подписок при их обновлении; ресурс CDN у провайдера удалите сами."
+    )
+    return True
+
+
+# --- Запасной профиль AmneziaWG с именем вместо адреса (docs/operations.md) ---
+#
+# Облако меняет адрес ENTRY целиком: прежний пропадает сразу, и все профили с
+# адресом перестают работать. Профиль с именем раздаётся заранее: после смены
+# адреса меняется одна A-запись, а на устройстве профиль выключают и включают.
+# Ключи у обоих профилей одни, отличается только строка Endpoint.
+
+NAMED_PROFILE_KEY = "entry_client_endpoint_name"
+# Сколько раз и с какой паузой искать имя, которое установщик только что создал.
+NAMED_RECORD_ATTEMPTS = 4
+NAMED_RECORD_PAUSE_SECONDS = 4
+
+
+def controller_state_dir() -> Path:
+    return Path.home() / ".local" / "share" / "awg-iac" / "production"
+
+
+def entry_public_address(production: Path) -> str:
+    """Публичный IPv4 ENTRY по inventory; пустая строка - адреса в нём нет, только имя.
+
+    Адрес, по которому подключаются клиенты, может быть записан именем. Тогда
+    берётся тот, с которого ENTRY приходит на остальные серверы: он всегда
+    записан цифрами.
+    """
+    hosts_path = production / "hosts.yml"
+    if not hosts_path.is_file():
+        return ""
+    hosts = load_yaml(hosts_path).get("all", {}).get("children", {}).get("entry", {}).get("hosts", {})
+    variables = next(iter(hosts.values()), None) if isinstance(hosts, dict) else None
+    variables = variables if isinstance(variables, dict) else {}
+    groups = {}
+    for group in ("entry", "exit"):
+        path = production / "group_vars" / f"{group}.yml"
+        groups[group] = load_yaml(path) if path.is_file() else {}
+    for value in (
+        groups["entry"].get("entry_public_endpoint"),
+        groups["exit"].get("security_interserver_peer_ipv4"),
+        variables.get("runtime_secrets_advertise_ipv4"),
+        variables.get("ansible_host"),
+    ):
+        with contextlib.suppress(ValueError):
+            address = ipaddress.IPv4Address(str(value or ""))
+            if address.is_global:
+                return str(address)
+    return ""
+
+
+def cascade_public_names(production: Path) -> list[str]:
+    """Имена каскада, которые видны снаружи: с ними запасному профилю нельзя делить домен."""
+    names: list[str] = []
+    front_path = production / "group_vars" / "front.yml"
+    front_vars = load_yaml(front_path) if front_path.is_file() else {}
+    for key in ("front_origin_domain", "front_direct_domain", "front_cdn_domain"):
+        names.append(str(front_vars.get(key) or ""))
+    names += [str(item) for item in front_vars.get("front_spare_cdn_domains") or []]
+    names += [name for name, what, _address in cascade_dns_names(production) if what != NAMED_PROFILE_TITLE]
+    entry_path = production / "group_vars" / "entry.yml"
+    names.append(str((load_yaml(entry_path) if entry_path.is_file() else {}).get("entry_public_endpoint") or ""))
+    found: list[str] = []
+    for name in names:
+        name = name.strip().lower().rstrip(".")
+        if name and name not in found and _DOMAIN_RE.match(name) and not re.fullmatch(r"[0-9.]+", name):
+            found.append(name)
+    return found
+
+
+def registered_domain(name: str) -> str:
+    """Домен, который регистрирует владелец: две последние части имени, а в зонах вида co.uk - три.
+
+    Полного списка таких зон у установщика нет: по этой оценке он только предупреждает.
+    """
+    labels = name.split(".")
+    second_level = {"ac", "co", "com", "edu", "gov", "go", "ne", "net", "or", "org"}
+    shared_zone = len(labels) > 2 and len(labels[-1]) == 2 and labels[-2] in second_level
+    return ".".join(labels[-3:] if shared_zone else labels[-2:])
+
+
+def named_record_problem(name: str, address: str) -> str:
+    """Почему по имени нельзя подключиться к ENTRY; пустая строка - имя указывает на него."""
+    def found(family: int) -> set[str]:
+        try:
+            return {str(item[4][0]) for item in socket.getaddrinfo(name, None, family)}
+        except (OSError, UnicodeError):
+            return set()
+
+    addresses = found(socket.AF_INET)
+    if not addresses:
+        return (
+            "имя не находится: записи нет либо домен ещё не подключён к провайдеру DNS. Если запись "
+            "создана только что, подождите несколько минут: этот сервер мог запомнить прежний ответ"
+        )
+    if addresses != {address}:
+        return (
+            f"имя указывает на {', '.join(sorted(addresses))}, а адрес ENTRY - {address}. Нужна одна "
+            "A-запись, без проксирования"
+        )
+    if found(socket.AF_INET6):
+        return (
+            "у имени есть и запись AAAA: устройство может выбрать IPv6, а клиентов ENTRY принимает по "
+            "IPv4. Удалите её"
+        )
+    return ""
+
+
+def named_record_taken(state_root: Path, vault_password: Path, name: str, address: str) -> str:
+    """Занято ли имя чужой записью: её адрес; пустая строка - свободно или узнать нельзя.
+
+    Установщик не переписывает запись, которую не создавал: ею может
+    пользоваться что-то другое.
+    """
+    status = dns_api_status(state_root)
+    if status is None:
+        return ""
+    try:
+        client = dns_client(load_dns_token(state_root, vault_password))
+        zone = dns_zone_for(client, status, name)
+        records = client.a_records(zone, name) if zone is not None else []
+    except (dns_api.DnsApiError, ValueError):
+        # Причину назовёт dns_point: она выполняется следующей.
+        return ""
+    return ", ".join(record.content for record in records if record.content != address)
+
+
+def settle_named_record(state_root: Path, vault_password: Path, name: str, address: str) -> None:
+    """Добиться, чтобы имя указывало на ENTRY: ключом API либо руками владельца."""
+    problem = ""
+    checked = dns_point(state_root, vault_password, name, address, "Запасной профиль")
+    if checked:
+        for attempt in range(NAMED_RECORD_ATTEMPTS):
+            time.sleep(NAMED_RECORD_PAUSE_SECONDS if attempt else 0)
+            problem = named_record_problem(name, address)
+            if not problem:
+                break
+    else:
+        # Имя не ищется, пока записи нет: резолвер этого сервера запомнил бы, что
+        # имени не существует, и ещё долго отвечал бы так же.
+        print(
+            f"Создайте у провайдера DNS A-запись: {name} → {address}. Без проксирования (у Cloudflare - "
+            "серое облако, «DNS only»), срок хранения 60 секунд или наименьший."
+        )
+    while problem or not checked:
+        if checked:
+            print(f"Имя {name} не готово: {problem}.")
+        answer = prompt(
+            "Enter - запись готова, проверить; «+» - продолжить без проверки; «-» - остановиться, ничего "
+            "не меняя", "",
+        ).strip()
+        if answer == "-":
+            print("Запасной профиль не включён: inventory не изменён.")
+            raise SystemExit(0)
+        if answer == "+":
+            print(f"Имя {name} не проверено: до проверки запасной профиль может не подключаться.")
+            break
+        problem, checked = named_record_problem(name, address), True
+    else:
+        print(f"Имя {name} указывает на ENTRY ({address}).")
+
+
+def ask_named_endpoint(production: Path, state_root: Path, vault_password: Path, address: str) -> str:
+    """Спросить имя для запасного профиля; случайную часть предлагает установщик."""
+    public_names = cascade_public_names(production)
+    while True:
+        domain = prompt("Домен, в котором будет имя (отдельный, вида example.net)").strip().lower().rstrip(".")
+        if not _DOMAIN_RE.match(domain) or re.fullmatch(r"[0-9.]+", domain):
+            print("Нужно доменное имя вида example.net.")
+            continue
+        name = prompt(
+            "Имя для профиля (Enter - случайное)", f"{secrets.token_hex(4)}.{domain}"
+        ).strip().lower().rstrip(".")
+        if not _DOMAIN_RE.match(name) or not name.endswith(f".{domain}"):
+            print(f"Имя должно лежать в домене {domain}, например a1b2c3.{domain}.")
+            continue
+        if name in public_names:
+            print(f"{name} уже служит каскаду: запасному профилю нужно своё имя.")
+            continue
+        shared = [other for other in public_names if registered_domain(other) == registered_domain(name)]
+        if shared and not prompt_bool(
+            f"В домене {registered_domain(name)} уже есть имена каскада ({', '.join(shared)}): кто знает "
+            "их, легче найдёт и ENTRY, а блокировка домена закроет всё сразу. Всё равно взять этот домен",
+            False,
+        ):
+            continue
+        taken = named_record_taken(state_root, vault_password, name, address)
+        if taken:
+            print(f"Имя {name} занято: его A-запись указывает на {taken}. Возьмите другое имя.")
+            continue
+        return name
+
+
+def enable_named_profile(production: Path, vault_password: Path) -> bool:
+    """Включить запасной профиль AmneziaWG с именем; повторный запуск проверяет запись или меняет имя.
+
+    В inventory меняется одна переменная ENTRY: сервер, ключи и порты остаются
+    прежними, новую строку Endpoint подставляет vpn-user export --domain.
+    """
+    entry_path = production / "group_vars" / "entry.yml"
+    if not entry_path.is_file():
+        fail("Не найдены переменные ENTRY в production inventory")
+    entry_vars = load_yaml(entry_path)
+    address = entry_public_address(production)
+    if not address:
+        fail("В inventory нет публичного IPv4-адреса ENTRY: имени не на что указывать")
+    current = str(entry_vars.get(NAMED_PROFILE_KEY) or "")
+    lines = [
+        "Второй профиль для тех же устройств: ключи те же, но вместо адреса ENTRY",
+        "в нём имя. Когда облако сменит адрес, профили с адресом перестанут",
+        "работать все сразу, а в этом достаточно изменить одну запись DNS. Поэтому",
+        "раздать его нужно заранее. Основным остаётся профиль с адресом: он",
+        "работает без DNS. Включают всегда только один из двух.",
+        "Кто знает имя, узнаёт и новый адрес: имя случайное, домен отдельный от",
+        "доменов FRONT и CDN, больше нигде оно не нужно.",
+        f"Имя укажет на {address}, без проксирования.",
+    ]
+    if current:
+        lines.append(f"Сейчас включён с именем {current}.")
+    ui_panel("ЗАПАСНОЙ ПРОФИЛЬ AMNEZIAWG С ИМЕНЕМ", lines, "cyan")
+    state_root = controller_state_dir()
+    name = current
+    if not current or not prompt_bool(
+        "Оставить это имя и проверить запись (нет - взять новое: выданные профили с прежним именем "
+        "придётся заменить)", True,
+    ):
+        name = ask_named_endpoint(production, state_root, vault_password, address)
+    with dns_changes_follow_the_command():
+        settle_named_record(state_root, vault_password, name, address)
+    if name == current:
+        print("Запасной профиль уже включён с этим именем: inventory не изменён.")
+        return False
+    if STAGED_RUN is not None:
+        STAGED_RUN.dns_names.append(name)
+    entry_vars[NAMED_PROFILE_KEY] = name
+    yaml_write(entry_path, entry_vars)
+    inventory_updated(
+        f"Production inventory обновлён: запасной профиль AmneziaWG с именем {name} выдаёт команда "
+        "vpn-user export ИМЯ --domain после текущего deploy."
+    )
+    return True
+
+
+def disable_named_profile(production: Path) -> bool:
+    """Выключить запасной профиль с именем: vpn-user его больше не выдаёт."""
+    entry_path = production / "group_vars" / "entry.yml"
+    entry_vars = load_yaml(entry_path) if entry_path.is_file() else {}
+    name = str(entry_vars.get(NAMED_PROFILE_KEY) or "")
+    if not name:
+        print("Запасной профиль AmneziaWG с именем не включён.")
+        return False
+    entry_vars.pop(NAMED_PROFILE_KEY, None)
+    yaml_write(entry_path, entry_vars)
+    inventory_updated(
+        f"Production inventory обновлён: запасной профиль с именем {name} выключен. Уже выданные профили "
+        f"с этим именем работают, пока цела A-запись {name}: удалите её у провайдера DNS сами."
     )
     return True
 
@@ -10473,7 +10737,7 @@ def pin_resolved_awg_packages(all_vars_path: Path, lock_path: Path) -> None:
 # выданный конфиг AmneziaWG больше не подключается. Об этом говорила только
 # документация: ни справка ключа, ни экран перед запуском, ни итог. Владелец
 # узнавал о последствии от пользователей. Команда vpn-user export тут не
-# помогает: в сохранённом конфиге она обновляет только I1-I5, таймеры и MTU.
+# помогает: в сохранённом конфиге она обновляет только I1-I5, таймеры, MTU и Endpoint.
 COMPONENT_UPDATE_CLIENTS = (
     "'vpn-user list', затем для каждого 'vpn-user delete ИМЯ --yes' и 'vpn-user ИМЯ ПРОФИЛЬ'; "
     "конфиг на устройстве заменяется новым ('vpn-user export ИМЯ' выдаст конфиг с прежними S1-S4 и H1-H4)"
@@ -15416,6 +15680,8 @@ DNS_API_TOKEN_NAME = "token.vault"
 DNS_API_STATUS_NAME = "status.json"
 # Строка для cascade-check: когда ключ проверен и что показала проверка.
 DNS_API_REPORT_NAME = "dns-api"
+# Как назван в списках имён тот, на который указывает запасной профиль AmneziaWG.
+NAMED_PROFILE_TITLE = "имя запасного профиля AmneziaWG"
 
 
 class DnsChange(NamedTuple):
@@ -15469,9 +15735,9 @@ def save_dns_api(state_root: Path, vault_password: Path, token: str, status: dic
 def cascade_dns_names(production: Path) -> list[tuple[str, str, str]]:
     """Имена каскада, которые должны указывать на свои серверы: (имя, что это, адрес сервера).
 
-    Это имена, которые меняются при замене сервера: origin-домен FRONT и имена
-    запасного транспорта EXIT. CDN-домен указывает на провайдера CDN и при
-    замене сервера не меняется.
+    Это имена, которые меняются вместе с адресом сервера: origin-домен FRONT, имена
+    запасного транспорта EXIT и имя запасного профиля AmneziaWG на ENTRY. CDN-домен
+    указывает на провайдера CDN и при замене сервера не меняется.
     """
     names: list[tuple[str, str, str]] = []
     hosts_path = production / "hosts.yml"
@@ -15497,6 +15763,11 @@ def cascade_dns_names(production: Path) -> list[tuple[str, str, str]]:
             slot = next((item for item in EXIT_SLOTS if item.host == host), None)
             title = f"имя запасного транспорта, {slot.who if slot else host}"
             names.append((name, title, str(variables.get("ansible_host") or "")))
+    entry_path = production / "group_vars" / "entry.yml"
+    entry_vars = load_yaml(entry_path) if entry_path.is_file() else {}
+    named = str(entry_vars.get(NAMED_PROFILE_KEY) or "").strip().lower()
+    if named:
+        names.append((named, NAMED_PROFILE_TITLE, entry_public_address(production)))
     return names
 
 
@@ -15513,6 +15784,18 @@ def dns_known_zone(status: dict, name: str) -> str | None:
     if best and dns_api.valid_identifier(str(zones[best])):
         return str(zones[best])
     return None
+
+
+def remember_dns_zone(state_root: Path, status: dict, name: str, zone: str) -> None:
+    """Записать зону имени, запись которого ключ уже сменил: --dns-api называет его управляемым."""
+    names = status.get("names") if isinstance(status.get("names"), dict) else {}
+    if names.get(name) == zone:
+        return
+    status["names"] = {**names, name: zone}
+    with contextlib.suppress(OSError):
+        cascade_state.write_private(
+            dns_api_location(state_root)[1], json.dumps(status, ensure_ascii=False, indent=2) + "\n"
+        )
 
 
 def dns_zone_for(client: object, status: dict, name: str) -> str | None:
@@ -15559,6 +15842,7 @@ def dns_point(state_root: Path | None, vault_password: Path, name: str, ipv4: st
     except (dns_api.DnsApiError, ValueError) as error:
         print(f"{what}: запись {name} через API провайдера DNS не изменена: {error}. Запись меняется вручную.")
         return False
+    remember_dns_zone(state_root, status, name, zone)
     if previous is not None and previous == current:
         print(f"{what}: A-запись {name} уже указывает на {ipv4}.")
         return True
@@ -15705,8 +15989,8 @@ def dns_api_set(production: Path, vault_password: Path, state_root: Path) -> Non
     names = cascade_dns_names(production)
     if not names:
         fail(
-            "В каскаде нет имён, которые меняются при замене сервера: FRONT не подключён и запасной "
-            "транспорт выключен. Ключ API не нужен."
+            "В каскаде нет имён, которые меняются вместе с адресом сервера: FRONT не подключён, запасной "
+            "транспорт и запасной профиль с именем выключены. Ключ API не нужен."
         )
     ui_panel(
         "КЛЮЧ API ПРОВАЙДЕРА DNS (CLOUDFLARE)",
@@ -15714,7 +15998,7 @@ def dns_api_set(production: Path, vault_password: Path, state_root: Path) -> Non
             "С ключом установщик сам меняет A-записи, когда новый сервер занимает",
             "место прежнего: " + ", ".join(name for name, _what, _address in names) + ".",
             "Создайте ключ в Cloudflare: My Profile → API Tokens → Create Token →",
-            "шаблон «Edit zone DNS». Ограничьте его зоной этих имён (Zone Resources)",
+            "шаблон «Edit zone DNS». Ограничьте его зонами этих имён (Zone Resources)",
             "и адресом этого сервера (Client IP Address Filtering): других прав и",
             "других адресов ключу не нужно. Глобальный ключ учётной записи не подходит.",
             "Ключ хранится на этом ENTRY зашифрованным паролем Vault и входит в копию",
@@ -16185,6 +16469,7 @@ FEATURE_TITLES = {
     "front-site": "сайт в корне FRONT",
     "spare-cdn": "запасной CDN",
     "bucket-channel": "аварийный канал через бакет",
+    "named-profile": "запасной профиль AmneziaWG с именем",
 }
 # Функции, которые работают только с резервным EXIT.
 FEATURES_NEEDING_STANDBY_EXIT = (
@@ -16292,6 +16577,10 @@ FEATURE_SWITCHES: tuple[FeatureSwitch, ...] = (
     FeatureSwitch(
         "--disable-bucket-channel", lambda production, vault: disable_bucket_channel(production, vault),
     ),
+    FeatureSwitch(
+        "--enable-named-profile", lambda production, vault: enable_named_profile(production, vault),
+    ),
+    FeatureSwitch("--disable-named-profile", lambda production, _vault: disable_named_profile(production)),
 )
 
 
@@ -16635,6 +16924,17 @@ def report_feature_completion(runs: list[argparse.Namespace]) -> bool:
             print(
                 "Аварийный канал через бакет отключён, каскад проверен. Служба на FRONT снята, папка "
                 "бакета очищена; профили -BUCKET исчезнут с устройств при обновлении подписки."
+            )
+        elif args.enable_named_profile:
+            print(
+                "Запасной профиль AmneziaWG с именем включён, каскад проверен. Выдайте его каждому "
+                "устройству рядом с основным: vpn-user export ИМЯ --domain. Включают один из двух; "
+                "запасной нужен, когда ENTRY сменит адрес. Описание: docs/operations.md."
+            )
+        elif args.disable_named_profile:
+            print(
+                "Запасной профиль AmneziaWG с именем выключен, каскад проверен. Профили с адресом "
+                "работают как раньше."
             )
         elif args.enable_size_masking:
             print(
@@ -17229,6 +17529,20 @@ def run_installer() -> None:
         help="при --resume отключить аварийный канал через бакет: служба на FRONT снимается, ключ удаляется",
     )
     parser.add_argument(
+        "--enable-named-profile",
+        action="store_true",
+        help=(
+            "при --resume включить запасной профиль AmneziaWG, в котором вместо адреса ENTRY стоит имя: "
+            "спросит домен и создаст или попросит создать A-запись; профиль выдаёт vpn-user export ИМЯ "
+            "--domain; выданные конфиги не меняются"
+        ),
+    )
+    parser.add_argument(
+        "--disable-named-profile",
+        action="store_true",
+        help="при --resume выключить запасной профиль AmneziaWG с именем",
+    )
+    parser.add_argument(
         "--replace-front",
         action="store_true",
         help="при --resume подготовить новый FRONT без отключения прежнего",
@@ -17597,6 +17911,8 @@ def run_installer() -> None:
             ("--disable-spare-cdn", args.disable_spare_cdn),
             ("--enable-bucket-channel", args.enable_bucket_channel),
             ("--disable-bucket-channel", args.disable_bucket_channel),
+            ("--enable-named-profile", args.enable_named_profile),
+            ("--disable-named-profile", args.disable_named_profile),
             ("--enable-size-masking", args.enable_size_masking),
             ("--disable-size-masking", args.disable_size_masking),
             ("--enable-dns-signature", args.enable_dns_signature),
@@ -17935,6 +18251,10 @@ def run_installer() -> None:
             enable_bucket_channel(production, vault_password)
         if args.disable_bucket_channel:
             disable_bucket_channel(production, vault_password)
+        if args.enable_named_profile:
+            enable_named_profile(production, vault_password)
+        if args.disable_named_profile:
+            disable_named_profile(production)
         if args.enable_size_masking:
             set_size_masking(production, True)
         if args.disable_size_masking:

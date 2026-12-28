@@ -85,6 +85,7 @@ CONFIG = {
     "front_site": {{ 'True' if (terminal_summary_front_site | default(false) | bool) else 'False' }},
     "spare_cdn": {{ 'True' if (terminal_summary_spare_cdn | default(false) | bool) else 'False' }},
     "bucket_channel": {{ 'True' if (terminal_summary_bucket_channel | default(false) | bool) else 'False' }},
+    "named_profile": {{ 'True' if (terminal_summary_named_profile | default(false) | bool) else 'False' }},
     "exit_warp": {{ 'True' if (exit_warp_enabled | default(false) | bool) else 'False' }},
     # Zero Trust - учётная запись WireGuard выхода через WARP: без него не действует.
     "warp_zero_trust": {{ 'True' if ((exit_warp_zero_trust_enabled | default(false) | bool) and (exit_warp_enabled | default(false) | bool)) else 'False' }},
@@ -1445,6 +1446,7 @@ COMPONENTS: tuple[tuple[str, str, str, str, str, tuple[str, ...], bool], ...] = 
     ("front-site", "Сайт в корне FRONT", "m", "front_site", "front", ("entry", "front"), True),
     ("spare-cdn", "Запасной CDN", "m", "spare_cdn", "front", ("entry", "front"), True),
     ("bucket-channel", "Канал через бакет", "m", "bucket_channel", "front", ("entry", "front"), True),
+    ("named-profile", "Запасной профиль AmneziaWG с именем", "m", "named_profile", "", ("entry",), True),
     ("mobile", "Профиль mobile/AWG3+", "m", "mobile_available", "", ("entry",), False),
 )
 STATE_WORDS = {"m": ("включён", "выключен"), "f": ("включена", "выключена"), "p": ("включены", "выключены")}
@@ -1732,6 +1734,7 @@ def command_catalogue() -> list[tuple[str, list[tuple[str, str]]]]:
             ("vpn-user list", "пользователи, профили и последний handshake", entry),
             ("vpn-user ИМЯ ПРОФИЛЬ", "создать performance, balanced, masking, mobile/AWG3+ или old", entry),
             ("vpn-user export ИМЯ", "показать защищённый конфиг для копирования", entry),
+            ("vpn-user export ИМЯ --domain", "запасной профиль: вместо адреса ENTRY - имя", entry and CONFIG["named_profile"]),
             ("vpn-user delete ИМЯ", "отозвать peer и удалить рабочий конфиг", entry),
             ("awg-mobile status", "состояние mobile/AWG3+ на UDP/8443", entry and CONFIG["mobile_available"]),
             ("awg-old status", "состояние legacy-интерфейса", entry and CONFIG["legacy_available"]),
@@ -1846,6 +1849,7 @@ def command_catalogue() -> list[tuple[str, list[tuple[str, str]]]]:
             ("--enable-soax-auto | --disable-…", "автонастройка SOAX: город и оператор с запасными уровнями", proxy),
             ("--enable-proxy-refusal-fallback | --disable-…", "обход отказов SOAX: такие сайты напрямую с ENTRY", proxy),
             ("--enable-telegram | --disable-…", "уведомления и сводка в Telegram", entry),
+            ("--enable-named-profile | --disable-…", "запасной профиль AmneziaWG с именем вместо адреса ENTRY", entry),
             ("ФЛАГ ФЛАГ ...", "флаги --enable-… и --disable-… можно указывать по нескольку в одном запуске", entry),
             ("kalimera-status", "что включено сейчас: раздел «КОМПОНЕНТЫ» сводного экрана, названия те же", entry),
         ]),
@@ -1906,7 +1910,7 @@ MENU_KEYS = (
     "front_direct_enabled", "front_cdn_enabled", "standby_exit", "cascade_standby_exit", "cascade_third_exit",
     "cold_standby",
     "proxy_configured", "proxy_selected", "legacy_available", "mobile_available", "fallback_transport",
-    "telegram", "front_site", "spare_cdn", "bucket_channel", "exit_warp", "warp_zero_trust", "reverse_probe", "soax_auto", "proxy_refusal_fallback",
+    "telegram", "front_site", "spare_cdn", "bucket_channel", "named_profile", "exit_warp", "warp_zero_trust", "reverse_probe", "soax_auto", "proxy_refusal_fallback",
     "loss_switch", "fastest_path", "size_masking", "dns_signature", "dns_via_exit", "exit_position",
 )
 

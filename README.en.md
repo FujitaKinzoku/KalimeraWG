@@ -380,6 +380,7 @@ question about several modules at once.
 | **A site at the FRONT root** instead of a 404 | a question | `--enable-front-site` |
 | **A spare CDN**: one more CDN resource with the same origin, in AUTO or as a cold reserve | only by the command | `--enable-spare-cdn` |
 | **An emergency channel through an S3 bucket** (Xray XDRIVE): a cold reserve, switched on by a command or by the phone's knock | only by the command | `--enable-bucket-channel` |
+| **A spare AmneziaWG profile** with a name instead of the ENTRY address, for the day the cloud changes the address | only by the command, needs a separate domain | `--enable-named-profile` |
 | **Packet-size masking** | the shared question, "yes" | `--enable-size-masking` |
 | **Foreign DNS through the EXIT resolver** | the shared question, "yes" | `--enable-dns-via-exit` |
 | **Telegram notices** | a question, default "no" | `--enable-telegram` |

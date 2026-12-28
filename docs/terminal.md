@@ -644,6 +644,7 @@ Telegram-токены не читаются и не выводятся. В до�
 | Сайт в корне FRONT | `--enable-front-site` | ENTRY, FRONT |
 | Запасной CDN | `--enable-spare-cdn` | ENTRY, FRONT |
 | Канал через бакет | `--enable-bucket-channel` | ENTRY, FRONT |
+| Запасной профиль AmneziaWG с именем | `--enable-named-profile` | ENTRY |
 | Профиль mobile/AWG3+ | `--enable-mobile` | ENTRY |
 
 Третий EXIT, холодный резерв, запасной транспорт, уход с пути, который теряет

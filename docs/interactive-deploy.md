@@ -1104,6 +1104,7 @@ kalimera-deploy --resume --disable-fallback-transport --disable-standby-exit
 | 13 | `--enable-front-site`, `--disable-front-site` | при включении - язык и название сайта |
 | 14 | `--enable-spare-cdn`, `--disable-spare-cdn` | при включении - домен запасного CDN и входит ли он в профиль AUTO |
 | 15 | `--enable-bucket-channel`, `--disable-bucket-channel` | при включении - адрес хранилища, регион, бакет, ключ доступа и режим «стук» |
+| 16 | `--enable-named-profile`, `--disable-named-profile` | при включении - домен, имя в нём и, если записи ещё нет, её создание |
 
 Резервный EXIT идёт раньше функций, которым он нужен, поэтому его можно
 подключить и включить для него запасной транспорт, уход с теряющего пути,

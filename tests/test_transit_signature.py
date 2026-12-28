@@ -573,6 +573,8 @@ class VpnUserExportTests(unittest.TestCase):
             "entry_mobile_client_available": mobile is not None,
             "entry_awg_client_mtu": self.client_mtu,
             "entry_mobile_client_mtu": self.client_mtu,
+            # Порт тот же, что в сохранённых конфигах этих тестов.
+            "entry_mobile_client_listen_port": 443,
             **self.TIMERS,
         }
         # Пакеты и таймеры профиля команда берёт из файлов параметров в хранилище
@@ -620,9 +622,10 @@ class VpnUserExportTests(unittest.TestCase):
             "set -Eeuo pipefail\n"
             f"main_peer_dir={shlex.quote(str(self.root / 'main'))}\n"
             f"mobile_peer_dir={shlex.quote(str(self.root / 'mobile'))}\n"
+            "main_port=443\n"
             + self.functions(standard or self.standard, (mobile or self.mobile) if with_mobile else None)
             + f'print_user_config {shlex.quote(str(self.root / "output" / f"{name}.conf"))} '
-              f'"$(user_signature_kind {shlex.quote(name)})"\n'
+              f'"$(user_signature_kind {shlex.quote(name)})" 192.0.2.10\n'
         )
         result = subprocess.run(["bash", "-c", script], capture_output=True, text=True, check=True)
         return result.stdout
@@ -701,7 +704,8 @@ class VpnUserExportTests(unittest.TestCase):
     def test_export_goes_through_the_substitution(self) -> None:
         text = VPN_USER.read_text(encoding="utf-8")
         body = text[text.index(self.END):text.index("delete_user() {")]
-        self.assertIn('print_user_config "$output" "$(user_signature_kind "$name")"', body)
+        self.assertIn('kind="$(user_signature_kind "$name")"', body)
+        self.assertIn('print_user_config "$output" "$kind" "$host"', body)
         self.assertNotIn('cat -- "$output"', body)
 
 
