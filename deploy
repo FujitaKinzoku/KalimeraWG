@@ -129,6 +129,10 @@ fi
 # запуск идёт из каталога репозитория; здесь то же значение задаётся при любом
 # каталоге. ANSIBLE_TIMEOUT, заданный владельцем, не трогается.
 export ANSIBLE_TIMEOUT="${ANSIBLE_TIMEOUT:-30}"
+# Сведения с серверов не становятся переменными каскада (ansible.cfg,
+# inject_facts_as_vars). Это граница безопасности, а не настройка: значение из
+# окружения владельца её не отключает.
+export ANSIBLE_INJECT_FACT_VARS=False
 export PATH="$controller_venv/bin:$PATH"
 exec "$controller_venv/bin/python" \
     "$repo_root/scripts/lib/interactive_deploy.py" --repo-root "$repo_root" "$@"

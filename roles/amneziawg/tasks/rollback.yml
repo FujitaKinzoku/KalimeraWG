@@ -20,12 +20,12 @@
 
 - name: Повторная сборка модуля для текущего ядра после отката
   ansible.builtin.command:
-    argv: [/usr/sbin/dkms, autoinstall, -k, "{{ ansible_kernel }}"]
+    argv: [/usr/sbin/dkms, autoinstall, -k, "{{ ansible_facts.kernel }}"]
   changed_when: false
 
 - name: Обновление зависимостей модулей после отката
   ansible.builtin.command:
-    argv: [/usr/sbin/depmod, -a, "{{ ansible_kernel }}"]
+    argv: [/usr/sbin/depmod, -a, "{{ ansible_facts.kernel }}"]
   changed_when: false
 
 - name: Проверка модуля AmneziaWG после отката

@@ -5,6 +5,9 @@
   check_mode: true
   any_errors_fatal: true
   pre_tasks:
+    - name: Граница сведений, полученных с серверов
+      ansible.builtin.include_tasks: tasks/fact-boundary.yml
+
     - name: Сбор сведений о серверах для аудита
       ansible.builtin.setup:
   roles:

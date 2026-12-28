@@ -99,7 +99,7 @@
       ansible.builtin.copy:
         src: "{{ exit_rollback.destination }}"
         dest: >-
-          {{ exit_rollback.prefix }}pre-rollback-{{ exit_rollback.destination | basename }}.{{ ansible_date_time.iso8601_basic_short }}
+          {{ exit_rollback.prefix }}pre-rollback-{{ exit_rollback.destination | basename }}.{{ ansible_facts.date_time.iso8601_basic_short }}
         remote_src: true
         owner: root
         group: root

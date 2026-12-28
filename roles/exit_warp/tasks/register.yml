@@ -14,14 +14,14 @@
       ansible.builtin.include_tasks: "{{ role_path }}/../common/tasks/package-seed.yml"
       vars:
         package_seed_dest: "{{ exit_warp_wgcf_path }}"
-        package_seed_checksum: "{{ exit_warp_wgcf_packages[ansible_architecture].checksum }}"
+        package_seed_checksum: "{{ exit_warp_wgcf_packages[ansible_facts.architecture].checksum }}"
         package_seed_mode: "0755"
 
     - name: Загрузка закреплённой программы wgcf
       ansible.builtin.get_url:
-        url: "{{ exit_warp_wgcf_packages[ansible_architecture].url }}"
+        url: "{{ exit_warp_wgcf_packages[ansible_facts.architecture].url }}"
         dest: "{{ exit_warp_wgcf_path }}"
-        checksum: "{{ exit_warp_wgcf_packages[ansible_architecture].checksum }}"
+        checksum: "{{ exit_warp_wgcf_packages[ansible_facts.architecture].checksum }}"
         owner: root
         group: root
         mode: "0755"
@@ -31,7 +31,7 @@
       ansible.builtin.include_tasks: "{{ role_path }}/../common/tasks/package-keep.yml"
       vars:
         package_seed_dest: "{{ exit_warp_wgcf_path }}"
-        package_seed_checksum: "{{ exit_warp_wgcf_packages[ansible_architecture].checksum }}"
+        package_seed_checksum: "{{ exit_warp_wgcf_packages[ansible_facts.architecture].checksum }}"
         package_seed_refresh: "{{ exit_warp_wgcf_download is changed }}"
 
     - name: Очистка временного каталога регистрации WARP

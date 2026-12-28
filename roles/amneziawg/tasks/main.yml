@@ -364,7 +364,7 @@
       - /usr/sbin/dkms
       - autoinstall
       - -k
-      - "{{ ansible_kernel }}"
+      - "{{ ansible_facts.kernel }}"
   register: amneziawg_dkms_autoinstall
   changed_when: amneziawg_dkms_autoinstall.stdout | trim | length > 0
 
@@ -373,7 +373,7 @@
     argv:
       - /usr/sbin/depmod
       - -a
-      - "{{ ansible_kernel }}"
+      - "{{ ansible_facts.kernel }}"
   changed_when: false
 
 - name: Проверка доступности модуля ядра AmneziaWG
@@ -390,7 +390,7 @@
 - name: Сверка загруженного модуля AmneziaWG с установленным
   ansible.builtin.shell: |
     loaded="$(cat /sys/module/amneziawg/srcversion 2>/dev/null || true)"
-    installed="$(/usr/sbin/modinfo -k {{ ansible_kernel | quote }} -F srcversion amneziawg 2>/dev/null || true)"
+    installed="$(/usr/sbin/modinfo -k {{ ansible_facts.kernel | quote }} -F srcversion amneziawg 2>/dev/null || true)"
     if [[ -n "$loaded" && -n "$installed" && "$loaded" != "$installed" ]]; then
       echo pending
     fi

@@ -74,14 +74,14 @@
       - exit_warp_notice_reminder_seconds | int >= 1
       - exit_warp_notice_daily_cap | int >= 1
       - (exit_awg_subnet | ansible.utils.ipv4) == exit_awg_subnet
-      - ansible_architecture in exit_warp_wgcf_packages
-      - exit_warp_wgcf_packages[ansible_architecture].url is match('^https://github.com/ViRb3/wgcf/releases/download/')
-      - exit_warp_wgcf_packages[ansible_architecture].checksum is match('^sha256:[0-9a-f]{64}$')
+      - ansible_facts.architecture in exit_warp_wgcf_packages
+      - exit_warp_wgcf_packages[ansible_facts.architecture].url is match('^https://github.com/ViRb3/wgcf/releases/download/')
+      - exit_warp_wgcf_packages[ansible_facts.architecture].checksum is match('^sha256:[0-9a-f]{64}$')
       - >-
         not (exit_warp_masque_enabled | bool)
-        or (ansible_architecture in exit_warp_masque_packages
-            and exit_warp_masque_packages[ansible_architecture].url is match('^https://github.com/Diniboy1123/usque/releases/download/')
-            and exit_warp_masque_packages[ansible_architecture].checksum is match('^sha256:[0-9a-f]{64}$'))
+        or (ansible_facts.architecture in exit_warp_masque_packages
+            and exit_warp_masque_packages[ansible_facts.architecture].url is match('^https://github.com/Diniboy1123/usque/releases/download/')
+            and exit_warp_masque_packages[ansible_facts.architecture].checksum is match('^sha256:[0-9a-f]{64}$'))
       # Ключ --require-pq появился в usque 5.0.0. Прежняя версия с ним не
       # запускается: служба MASQUE перезапускалась бы без конца.
       - >-
@@ -258,7 +258,7 @@
   ansible.builtin.include_tasks: "{{ role_path }}/../common/tasks/package-seed.yml"
   vars:
     package_seed_dest: "{{ exit_warp_masque_archive_path }}"
-    package_seed_checksum: "{{ exit_warp_masque_packages[ansible_architecture].checksum }}"
+    package_seed_checksum: "{{ exit_warp_masque_packages[ansible_facts.architecture].checksum }}"
   when:
     - awg_node_role == 'exit'
     - exit_warp_enabled | bool
@@ -266,9 +266,9 @@
 
 - name: Загрузка закреплённого выпуска usque
   ansible.builtin.get_url:
-    url: "{{ exit_warp_masque_packages[ansible_architecture].url }}"
+    url: "{{ exit_warp_masque_packages[ansible_facts.architecture].url }}"
     dest: "{{ exit_warp_masque_archive_path }}"
-    checksum: "{{ exit_warp_masque_packages[ansible_architecture].checksum }}"
+    checksum: "{{ exit_warp_masque_packages[ansible_facts.architecture].checksum }}"
     owner: root
     group: root
     mode: "0644"
@@ -286,7 +286,7 @@
   ansible.builtin.include_tasks: "{{ role_path }}/../common/tasks/package-keep.yml"
   vars:
     package_seed_dest: "{{ exit_warp_masque_archive_path }}"
-    package_seed_checksum: "{{ exit_warp_masque_packages[ansible_architecture].checksum }}"
+    package_seed_checksum: "{{ exit_warp_masque_packages[ansible_facts.architecture].checksum }}"
     package_seed_refresh: "{{ exit_warp_masque_download is changed }}"
   when:
     - awg_node_role == 'exit'
@@ -376,7 +376,7 @@
   ansible.builtin.include_tasks: "{{ role_path }}/../common/tasks/package-keep.yml"
   vars:
     package_seed_dest: "{{ exit_warp_wgcf_path }}"
-    package_seed_checksum: "{{ exit_warp_wgcf_packages[ansible_architecture].checksum }}"
+    package_seed_checksum: "{{ exit_warp_wgcf_packages[ansible_facts.architecture].checksum }}"
   when:
     - awg_node_role == 'exit'
     - exit_warp_enabled | bool

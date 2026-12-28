@@ -36,9 +36,9 @@
 
         - name: Загрузка официального релиза Xray-core с проверкой checksum
           ansible.builtin.get_url:
-            url: "{{ front_xray_packages[ansible_architecture].url }}"
+            url: "{{ front_xray_packages[ansible_facts.architecture].url }}"
             dest: "{{ front_test_root }}/xray.zip"
-            checksum: "{{ front_xray_packages[ansible_architecture].checksum }}"
+            checksum: "{{ front_xray_packages[ansible_facts.architecture].checksum }}"
             mode: "0600"
 
         - name: Распаковка релиза Xray-core
@@ -813,7 +813,7 @@
               - "'ОДНОГО скачивания' in front_test_subscription_open.stderr"
               - front_test_subscription_open_files.results[0].content == front_test_subscription_file.content
               - (front_test_subscription_open_files.results[1].content | b64decode | from_json).used_at is none
-              - (front_test_subscription_open_files.results[1].content | b64decode | from_json).expires | int > ansible_date_time.epoch | int + 3000
+              - (front_test_subscription_open_files.results[1].content | b64decode | from_json).expires | int > ansible_facts.date_time.epoch | int + 3000
               - "'с адреса 203.0.113.5' in front_test_subscription_reopen.stderr"
               - "'с адреса 203.0.113.5' in front_test_subscription_close.stderr"
               - front_test_subscription_open_modes.results[0].stat.mode == '0750'

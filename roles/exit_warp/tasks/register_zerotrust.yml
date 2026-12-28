@@ -55,8 +55,8 @@
               'client_secret': exit_warp_zero_trust_client_secret | string,
               'name': inventory_hostname | string,
               'model': 'KalimeraWG EXIT',
-              'os_version': (ansible_distribution | default('Linux')) ~ ' '
-                            ~ (ansible_distribution_version | default(''))} | to_json }}
+              'os_version': (ansible_facts.distribution | default('Linux')) ~ ' '
+                            ~ (ansible_facts.distribution_version | default(''))} | to_json }}
       register: exit_warp_zero_trust_run
       changed_when: true
       # На входе сервисный токен, в выводе - сведения об устройстве.

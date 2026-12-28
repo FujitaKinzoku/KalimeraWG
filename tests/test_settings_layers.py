@@ -937,7 +937,10 @@ class RealAnsibleTests(Case):
 
     def ansible(self, host: str, inventory: Path | None = None) -> dict:
         environment = {**os.environ, "ANSIBLE_NOCOLOR": "1", "ANSIBLE_FORCE_COLOR": "0"}
-        for name in ("ANSIBLE_CONFIG", "ANSIBLE_INVENTORY", "ANSIBLE_VARS_ENABLED", "ANSIBLE_PRECEDENCE"):
+        # ANSIBLE_INJECT_FACT_VARS ставит main() установщика: в общем прогоне она остаётся
+        # от прежних тестов, и ansible-inventory добавляет к значениям пустой ansible_local.
+        for name in ("ANSIBLE_CONFIG", "ANSIBLE_INVENTORY", "ANSIBLE_VARS_ENABLED", "ANSIBLE_PRECEDENCE",
+                     "ANSIBLE_INJECT_FACT_VARS"):
             environment.pop(name, None)
         result = subprocess.run(
             [ansible_inventory(), "-i", str((inventory or self.inventory) / "hosts.yml"), "--host", host],

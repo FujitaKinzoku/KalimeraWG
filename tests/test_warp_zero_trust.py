@@ -596,10 +596,15 @@ class RoleAnsibleTests(unittest.TestCase):
         shutil.copy(ROLE / "defaults" / "main.yml", stub / "defaults" / "main.yml")
         out = self.work / "out"
         out.mkdir(exist_ok=True)
+        # Сведения о сервере Ansible держит отдельно от inventory: оттуда значение
+        # ansible_facts не читается, поэтому стенд задаёт их переменной play.
+        variables = dict(variables)
+        facts = variables.pop("ansible_facts", {})
         inventory = {"all": {"hosts": {"exit-managed": {
             "ansible_connection": "local", "ansible_python_interpreter": sys.executable, **variables}}}}
         (self.work / "hosts.yml").write_text(yaml.safe_dump(inventory), encoding="utf-8")
-        book = [{"name": "Проверка", "hosts": "all", "gather_facts": False, "roles": ["exit_warp"], "tasks": tasks}]
+        book = [{"name": "Проверка", "hosts": "all", "gather_facts": False, "vars": {"ansible_facts": facts},
+                 "roles": ["exit_warp"], "tasks": tasks}]
         (self.work / "play.yml").write_text(yaml.safe_dump(book, allow_unicode=True, sort_keys=False), encoding="utf-8")
         result = subprocess.run(
             [ANSIBLE_PLAYBOOK, "-i", str(self.work / "hosts.yml"), str(self.work / "play.yml"), "-e", f"out={out}"],
@@ -663,8 +668,8 @@ class RoleAnsibleTests(unittest.TestCase):
             "dest": "{{ out }}/stdin.json", "content": task["ansible.builtin.command"]["stdin"]}}
         code, found = self.play([save], {
             "exit_warp_zero_trust_team": TEAM, "vault_exit_warp_zero_trust_client_id": CLIENT_ID,
-            "vault_exit_warp_zero_trust_client_secret": SECRET, "ansible_distribution": "Ubuntu",
-            "ansible_distribution_version": "24.04"})
+            "vault_exit_warp_zero_trust_client_secret": SECRET, "ansible_facts": {
+                "distribution": "Ubuntu", "distribution_version": "24.04"}})
         self.assertEqual(code, 0, self.log[-3000:])
         self.assertEqual(found["stdin"], {"team": TEAM, "client_id": CLIENT_ID, "client_secret": SECRET,
                                           "name": "exit-managed", "model": "KalimeraWG EXIT",
@@ -688,7 +693,7 @@ class RoleAnsibleTests(unittest.TestCase):
     def test_values_the_watchdog_rejects_stop_the_deploy_first(self) -> None:
         task = role_task("roles/exit_warp/tasks/main.yml", "Проверка параметров выхода через WARP")
         common = {"awg_node_role": "exit", "exit_warp_enabled": True, "exit_awg_interface": "awg0",
-                  "exit_awg_subnet": "10.77.0.0/24", "exit_awg_listen_port": 443, "ansible_architecture": "x86_64"}
+                  "exit_awg_subnet": "10.77.0.0/24", "exit_awg_listen_port": 443, "ansible_facts": {"architecture": "x86_64"}}
         code, _found = self.play([task], {**common, "exit_warp_zero_trust_enabled": True,
                                           "exit_warp_zero_trust_team": TEAM})
         self.assertEqual(code, 0, self.log[-3000:])

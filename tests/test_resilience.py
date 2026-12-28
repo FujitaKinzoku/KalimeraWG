@@ -40,7 +40,8 @@ def render(template: Path, **variables) -> str:
     )
     environment.filters["quote"] = lambda value: shlex.quote(str(value))
     environment.filters["bool"] = lambda value: str(value).lower() in ("true", "yes", "1")
-    return environment.from_string(template.read_text(encoding="utf-8")).render(**variables)
+    # Как у Ansible: без сбора сведений ansible_facts - пустой словарь.
+    return environment.from_string(template.read_text(encoding="utf-8")).render(**{"ansible_facts": {}, **variables})
 
 
 class KernelPanicTests(unittest.TestCase):

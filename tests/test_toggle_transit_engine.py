@@ -151,9 +151,9 @@ class ExitRoleInterfacePathTests(unittest.TestCase):
         tasks = (self.REPO / "roles" / "exit" / "tasks" / "main.yml").read_text(
             encoding="utf-8"
         )
-        self.assertNotIn("awg0.conf.{{ ansible_date_time", tasks)
+        self.assertNotIn("awg0.conf.{{ ansible_facts.date_time", tasks)
         self.assertIn(
-            "{{ exit_awg_interface }}.conf.{{ ansible_date_time", tasks
+            "{{ exit_awg_interface }}.conf.{{ ansible_facts.date_time", tasks
         )
 
 

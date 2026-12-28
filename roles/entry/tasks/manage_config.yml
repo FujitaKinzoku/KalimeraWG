@@ -126,7 +126,7 @@
       ansible.builtin.copy:
         src: "{{ entry_awg_live_path }}"
         dest: >-
-          {{ entry_awg_backup_dir }}/{{ entry_awg_config_item.interface }}.conf.{{ ansible_date_time.iso8601_basic_short }}
+          {{ entry_awg_backup_dir }}/{{ entry_awg_config_item.interface }}.conf.{{ ansible_facts.date_time.iso8601_basic_short }}
         remote_src: true
         owner: root
         group: root

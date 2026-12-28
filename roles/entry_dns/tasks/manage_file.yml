@@ -37,7 +37,7 @@
   ansible.builtin.copy:
     src: "{{ entry_dns_destination_path }}"
     dest: >-
-      {{ entry_dns_backup_dir }}/{{ entry_dns_file.name }}.{{ ansible_date_time.iso8601_basic_short }}
+      {{ entry_dns_backup_dir }}/{{ entry_dns_file.name }}.{{ ansible_facts.date_time.iso8601_basic_short }}
     remote_src: true
     # Время в имени одно на весь запуск. Если файл меняется дважды за запуск,
     # остаётся первая копия: в ней конфигурация, какой она была до deploy.

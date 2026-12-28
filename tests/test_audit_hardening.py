@@ -57,7 +57,8 @@ def environment() -> jinja2.Environment:
 
 
 def render(path: Path, **variables: object) -> str:
-    return environment().from_string(path.read_text(encoding="utf-8")).render(**variables)
+    # Как у Ansible: без сбора сведений ansible_facts - пустой словарь.
+    return environment().from_string(path.read_text(encoding="utf-8")).render(**{"ansible_facts": {}, **variables})
 
 
 @unittest.skipIf(os.name == "nt" or BASH is None, "нужен bash")
@@ -411,7 +412,7 @@ class FrontBackendRouteTests(unittest.TestCase):
                          ["front-ru-domains", "front-proxy-domains", "front-entry-domains"])
 
     def test_the_address_of_the_server_itself_is_refused(self) -> None:
-        rules = self.rules(ansible_default_ipv4={"address": "203.0.113.7"})
+        rules = self.rules(ansible_facts={"default_ipv4": {"address": "203.0.113.7"}})
         self.assertIn("203.0.113.7/32", rules[6]["ip_cidr"])
         self.assertEqual(len(self.rules()[6]["ip_cidr"]), 3)
 
