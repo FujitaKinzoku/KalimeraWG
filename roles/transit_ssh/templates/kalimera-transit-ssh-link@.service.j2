@@ -1,0 +1,37 @@
+[Unit]
+Description=KalimeraWG: соединение SSH третьего транспорта до EXIT (%i)
+After=network-online.target
+# Останавливается вместе с экземпляром транспорта.
+PartOf={{ transit_ssh_client_unit | replace('@.service', '@%i.service') }}
+{% if runtime_secrets_enabled | default(false) | bool %}
+Requires={{ runtime_secrets_service_name | default('kalimera-secrets-unlock.service') }}
+After={{ runtime_secrets_service_name | default('kalimera-secrets-unlock.service') }}
+{% endif %}
+ConditionPathExists={{ transit_ssh_config_dir }}/%i.conf
+# Пока порт на EXIT закрыт, соединение не устанавливается: попытки не кончаются.
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=sing-box
+Group=sing-box
+{% if runtime_secrets_enabled | default(false) | bool %}
+{# Как у остальных защищённых служб: файл читается из открытого хранилища в tmpfs. #}
+LoadCredential=client.key:{{ runtime_secrets_runtime_root | default('/run/kalimera-secrets') }}/sing-box/transit-ssh-%i.key
+{% else %}
+LoadCredential=client.key:{{ transit_ssh_secret_dir }}/transit-ssh-%i.key
+{% endif %}
+ExecStart=/usr/bin/ssh -F {{ transit_ssh_config_dir }}/%i.conf -i %d/client.key exit
+Restart=always
+RestartSec=2
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+ProtectClock=true
+ProtectControlGroups=true
+ProtectKernelModules=true
+RestrictRealtime=true
+SystemCallArchitectures=native
+UMask=0077
+CapabilityBoundingSet=

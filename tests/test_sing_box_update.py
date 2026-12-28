@@ -239,9 +239,9 @@ class WiringTests(unittest.TestCase):
 
     def test_handlers_restart_only_running_services(self) -> None:
         expected = {
-            SING_BOX_HANDLERS: ("Перезапустить службы на новом пакете sing-box", "sing_box_package_units", 4),
+            SING_BOX_HANDLERS: ("Перезапустить службы на новом пакете sing-box", "sing_box_package_units", 8),
             TRANSIT_HANDLERS: ("Перезапустить запасной транспорт на новом пакете sing-box",
-                               "transit_tls_package_units", 4),
+                               "transit_tls_package_units", 5),
         }
         for path, (title, variable, count) in expected.items():
             handlers = yaml.safe_load(path.read_text(encoding="utf-8"))
@@ -253,7 +253,8 @@ class WiringTests(unittest.TestCase):
             self.assertEqual(len(handler["vars"][variable]), count)
             self.assertIs(handler["changed_when"], True)
         units = "\n".join(yaml.safe_load(SING_BOX_HANDLERS.read_text(encoding="utf-8"))[-1]["vars"]["sing_box_package_units"])
-        for fragment in ("sing_box_service_name", "front_backend_service_name", "@primary.service", "@standby.service"):
+        for fragment in ("sing_box_service_name", "front_backend_service_name", "@primary.service", "@standby.service",
+                         "sing_box_package_client_unit | replace('@.service', '@third.service')", "sing_box_package_ssh_unit"):
             self.assertIn(fragment, units)
 
 

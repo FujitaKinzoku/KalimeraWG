@@ -309,7 +309,7 @@ classify_unit() {
             # Обход отказов SOAX трафика не несёт; копия списка - одна запись в
             # /etc/awg. Повторный запуск - то же, что сделал бы systemd.
             plan_action="unit_rerun:$1" ;;
-        kalimera-transit-tls.service|kalimera-transit-tls@*.service)
+        kalimera-transit-tls.service|kalimera-transit-tls@*.service|kalimera-transit-ssh*.service|kalimera-transit-ssh.socket)
             # Службу запасного транспорта запускают сторож транспорта на EXIT и
             # переключатель путей на ENTRY, и только когда транспорт нужен. Здесь
             # лишь снимается отметка о сбое: запуск открыл бы закрытый транспорт.

@@ -51,7 +51,8 @@ menu_module = load()
 GATEWAY, PASSWORD = menu_module.GATEWAY, menu_module.PASSWORD_GATEWAY
 OPEN = ["sudo", "-n", GATEWAY]
 ROLES = ("entry", "exit", "front")
-FEATURE_KEYS = ("standby_exit", "cold_standby", "loss_switch", "reverse_probe", "fallback_transport", "size_masking",
+FEATURE_KEYS = ("standby_exit", "cold_standby", "loss_switch", "reverse_probe", "fallback_transport",
+                "ssh_transport", "size_masking",
                 "dns_signature", "dns_via_exit", "exit_warp", "proxy_configured", "soax_auto",
                 "proxy_refusal_fallback", "telegram", "front_site")
 

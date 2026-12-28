@@ -1,0 +1,43 @@
+---
+# Третий транспорт туннеля ENTRY - EXIT (docs/fallback-transport.md): пакеты
+# AmneziaWG внутри SSH. Последний в очереди: до него доходит, только если не
+# проходят ни UDP, ни TLS. Включается командой
+# kalimera-deploy --resume --enable-ssh-transport.
+transit_ssh_enabled: false
+# TCP-порт этого транспорта на EXIT. Открыт только адресу ENTRY и только пока
+# транспорт действует. Порт управления сервером занимать нельзя: сторож закрыл бы
+# ENTRY вход по SSH. Порт 22 не подходит и тогда, когда управление идёт по
+# другому порту: новый сервер до первой установки принимает SSH на 22.
+transit_ssh_port: 2222
+# Пользователь отдельного sshd на EXIT. Под ним же sshd и работает: прав root у
+# службы нет, и войти через неё другим пользователем нельзя.
+transit_ssh_user: kalimera-transit
+# Ключи и настройки с паролем лежат в каталоге защищённого хранилища.
+transit_ssh_secret_dir: "{{ transit_tls_config_dir | default('/etc/sing-box') }}"
+transit_ssh_server_config_path: "{{ transit_ssh_secret_dir }}/transit-ssh-server.json"
+transit_ssh_host_key_path: "{{ transit_ssh_secret_dir }}/transit-ssh-host.key"
+transit_ssh_state_dir: "{{ transit_tls_state_dir | default('/var/lib/sing-box-transit') }}"
+# Открытая часть: настройки sshd и открытые ключи.
+transit_ssh_config_dir: /etc/kalimera-transit-ssh
+# На EXIT: сокет, который слушает порт, sshd и приёмник, который отдаёт пакеты
+# туннеля AmneziaWG. Сторож транспорта запускает и останавливает сокет, службы
+# следуют за ним.
+transit_ssh_socket_name: kalimera-transit-ssh.socket
+transit_ssh_service_name: kalimera-transit-ssh.service
+transit_ssh_relay_service_name: kalimera-transit-ssh-relay.service
+# Службы на ENTRY, по экземпляру на путь: sing-box и соединение SSH. Запускает и
+# останавливает их переключатель путей (через первую).
+transit_ssh_client_unit: "kalimera-transit-ssh@.service"
+transit_ssh_link_unit: "kalimera-transit-ssh-link@.service"
+# Порт приёмника на EXIT. Слушает только 127.0.0.1.
+transit_ssh_relay_port: 20450
+# Локальные порты на ENTRY: UDP, в который направляется туннель пути, и TCP, из
+# которого соединение SSH ведёт к приёмнику на EXIT.
+transit_ssh_local_ports:
+  primary: 20446
+  standby: 20447
+  third: 20448
+transit_ssh_link_ports:
+  primary: 20456
+  standby: 20457
+  third: 20458

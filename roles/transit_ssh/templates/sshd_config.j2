@@ -1,0 +1,45 @@
+# Управляется Ansible. Отдельный sshd третьего транспорта туннеля ENTRY - EXIT.
+# К управлению сервером отношения не имеет: настройки основного sshd прежние, и
+# перенаправление портов в нём по-прежнему запрещено.
+#
+# Служба работает от пользователя {{ transit_ssh_user }} без прав root. Команд,
+# терминала и сеансов нет вовсе (MaxSessions 0): остаётся одно соединение с
+# приёмником туннеля на этом же сервере. Ключ сервера и открытый порт передаёт
+# systemd.
+Port {{ transit_ssh_port | int }}
+AddressFamily inet
+PidFile none
+AllowUsers {{ transit_ssh_user }}
+AuthorizedKeysFile {{ transit_ssh_config_dir }}/authorized_keys
+AuthenticationMethods publickey
+PubkeyAuthentication yes
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+GSSAPIAuthentication no
+HostbasedAuthentication no
+UsePAM no
+MaxAuthTries 2
+LoginGraceTime 20
+MaxSessions 0
+AllowTcpForwarding local
+PermitOpen 127.0.0.1:{{ transit_ssh_relay_port | int }}
+PermitListen none
+AllowStreamLocalForwarding no
+AllowAgentForwarding no
+X11Forwarding no
+PermitTunnel no
+PermitTTY no
+PermitUserRC no
+PermitUserEnvironment no
+GatewayPorts no
+Banner none
+PrintMotd no
+DebianBanner no
+UseDNS no
+# Пакеты туннеля уже зашифрованы: сжатие только тратило бы процессор.
+Compression no
+IPQoS none
+# ENTRY исчез без завершения соединения: оно закрывается само.
+ClientAliveInterval 15
+ClientAliveCountMax 3
+LogLevel ERROR

@@ -1,0 +1,39 @@
+[Unit]
+Description=KalimeraWG: третий транспорт туннеля ENTRY - EXIT (SSH)
+# Останавливается вместе с сокетом, порт которого обслуживает.
+Requires={{ transit_ssh_socket_name }}
+PartOf={{ transit_ssh_socket_name }}
+{% if runtime_secrets_enabled | default(false) | bool %}
+Requires={{ runtime_secrets_service_name | default('kalimera-secrets-unlock.service') }}
+After={{ runtime_secrets_service_name | default('kalimera-secrets-unlock.service') }}
+{% endif %}
+ConditionPathExists={{ transit_ssh_config_dir }}/sshd_config
+StartLimitIntervalSec=0
+
+# Отдельный sshd без прав root: он пускает одного пользователя, от которого и
+# работает, и только к приёмнику туннеля. Порт передаёт ему сокет.
+[Service]
+Type=simple
+User={{ transit_ssh_user }}
+Group={{ transit_ssh_user }}
+{% if runtime_secrets_enabled | default(false) | bool %}
+{# Как у остальных защищённых служб: файл читается из открытого хранилища в tmpfs. #}
+LoadCredential=host.key:{{ runtime_secrets_runtime_root | default('/run/kalimera-secrets') }}/sing-box/{{ transit_ssh_host_key_path | basename }}
+{% else %}
+LoadCredential=host.key:{{ transit_ssh_secret_dir }}/{{ transit_ssh_host_key_path | basename }}
+{% endif %}
+ExecStart=/usr/sbin/sshd -D -e -f {{ transit_ssh_config_dir }}/sshd_config -h %d/host.key
+Restart=always
+RestartSec=2
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+ProtectClock=true
+ProtectControlGroups=true
+ProtectKernelModules=true
+RestrictRealtime=true
+SystemCallArchitectures=native
+UMask=0077
+RestrictAddressFamilies=AF_INET AF_UNIX
+CapabilityBoundingSet=

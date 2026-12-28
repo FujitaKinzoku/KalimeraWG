@@ -661,6 +661,8 @@
     # порты запасного транспорта.
     - role: transit_tls
       when: awg_adoption_mode == 'apply'
+    - role: transit_ssh
+      when: awg_adoption_mode == 'apply'
     - role: entry_exit_path
       when: awg_adoption_mode == 'apply'
     - role: entry_dns
@@ -739,6 +741,8 @@
     - role: exit_warp
       when: awg_adoption_mode == 'apply'
     - role: transit_tls
+      when: awg_adoption_mode == 'apply'
+    - role: transit_ssh
       when: awg_adoption_mode == 'apply'
     - role: exit_reverse_probe
       when: awg_adoption_mode == 'apply'

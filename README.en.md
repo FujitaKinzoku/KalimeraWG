@@ -370,6 +370,7 @@ question about several modules at once.
 | **Fastest path**: the route by delay, loss and speed | the shared question, "yes" | `--enable-fastest-path` |
 | **Leaving a lossy path**: the same for a cascade with a fixed primary EXIT | the shared question, "yes" | `--enable-loss-switch` |
 | **Fallback transport**: the tunnel inside TLS over TCP | a question, default "yes" | `--enable-fallback-transport` |
+| **Third transport**: the tunnel inside SSH when TLS is closed too | only by the command | `--enable-ssh-transport` |
 | **Reverse probe**: is the block one-way (`reverse-probe status` on EXIT) | a question, default "no" | `--enable-reverse-probe` |
 | **Exit through WARP**: WireGuard with MASQUE as a fallback | a question, default "no": it needs consent to the Cloudflare terms | `--enable-exit-warp` |
 | **Zero Trust**: WireGuard through your Cloudflare organization | only by the command, with a service token | `--enable-warp-zero-trust` |

@@ -490,12 +490,16 @@ class UnlockDependencyTests(unittest.TestCase):
         "roles/exit_warp/templates/kalimera-exit-warp.service.j2": "exit_warp_service_name",
         "roles/exit_warp/templates/kalimera-exit-warp-masque.service.j2": "exit_warp_masque_service_name",
     }
-    # Модули запасного транспорта получают конфигурацию через LoadCredential из
-    # открытого хранилища: без него они не запустятся и без Requires=, а роль
-    # transit_tls их на этом этапе не запускает.
+    # Модули запасного и третьего транспорта получают конфигурацию и ключи через
+    # LoadCredential из открытого хранилища: без него они не запустятся и без
+    # Requires=, а роли transit_tls и transit_ssh их на этом этапе не запускают.
     SEALED_CREDENTIAL = {
         "roles/transit_tls/templates/kalimera-transit-tls.service.j2",
         "roles/transit_tls/templates/kalimera-transit-tls@.service.j2",
+        "roles/transit_ssh/templates/kalimera-transit-ssh.service.j2",
+        "roles/transit_ssh/templates/kalimera-transit-ssh-relay.service.j2",
+        "roles/transit_ssh/templates/kalimera-transit-ssh@.service.j2",
+        "roles/transit_ssh/templates/kalimera-transit-ssh-link@.service.j2",
     }
 
     def rendered(self, path: Path) -> str:

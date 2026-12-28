@@ -1,0 +1,29 @@
+{#
+  Приёмник третьего транспорта на EXIT: VLESS без TLS на 127.0.0.1. Шифрует и
+  проверяет подлинность SSH, в котором идёт соединение; приёмник нужен потому, что
+  SSH переносит только TCP, а туннель - это UDP. Принимает только пакеты туннеля
+  и отдаёт их интерфейсу AmneziaWG на этом же сервере. Журнал выключен.
+#}
+{{ {
+  'log': {'disabled': true},
+  'inbounds': [{
+    'type': 'vless',
+    'tag': 'transit-in',
+    'listen': '127.0.0.1',
+    'listen_port': transit_ssh_relay_port | int,
+    'users': [{'uuid': transit_ssh_material.uuid}]
+  }],
+  'outbounds': [{'type': 'direct', 'tag': 'awg'}],
+  'route': {
+    'rules': [
+      {
+        'network': ['udp'],
+        'ip_cidr': ['127.0.0.1/32'],
+        'port': [exit_awg_listen_port | int],
+        'action': 'route',
+        'outbound': 'awg'
+      },
+      {'action': 'reject'}
+    ]
+  }
+} | to_nice_json(ensure_ascii=False) }}

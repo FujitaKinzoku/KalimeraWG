@@ -357,7 +357,7 @@ class DrillTests(TransportCase):
         self.now += 10
         with mock.patch("builtins.print") as printed, mock.patch("sys.stderr"), \
                 mock.patch.object(selector.time, "time", return_value=self.now):
-            code = selector.command_transport_drill(self.cfg, mock.Mock(path=name, minutes=minutes))
+            code = selector.command_transport_drill(self.cfg, mock.Mock(path=name, minutes=minutes, transport=""))
         self.printed = printed
         return code
 
@@ -647,7 +647,7 @@ class SpeedTests(TransportCase):
         self.now += 10
         with mock.patch("builtins.print") as printed, \
                 mock.patch.object(selector.time, "time", return_value=self.now):
-            selector.command_transport_drill(self.cfg, mock.Mock(path=STANDBY, minutes=5))
+            selector.command_transport_drill(self.cfg, mock.Mock(path=STANDBY, minutes=5, transport=""))
         self.assertIn("проверьте объём: exit-path speed standby", printed.call_args.args[0])
 
 
