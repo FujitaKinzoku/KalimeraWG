@@ -53,6 +53,7 @@ proxy-address add 203.0.113.0/24   # адрес или сеть через ро�
 | Замена EXIT: основного, резервного или третьего | `kalimera-deploy --resume --replace-exit [primary\|standby\|third]` (спросит пароль sudo; без имени спросит, какой) |
 | Замена FRONT | `kalimera-deploy --resume --replace-front` (спросит пароль sudo), затем `--commit-front-replacement` |
 | Запасной CDN | `kalimera-deploy --resume --enable-spare-cdn` (спросит домен и входит ли он в AUTO; «нет» - холодный резерв), `--disable-spare-cdn`; профиль `-SPARE` в подписке, см. [front-relay.md](front-relay.md) |
+| Домены CDN у телефонов | на ENTRY: `kalimera-domains` - через какой домен телефоны перестали приходить и почему, `kalimera-domains check` - проверить причину сейчас, `kalimera-domains off`, `on`; на FRONT: `vless-user domains` - когда через какой домен приходили; см. [front-relay.md](front-relay.md#какой-домен-перестал-работать-у-телефонов) |
 | Аварийный канал через бакет S3 | `kalimera-deploy --resume --enable-bucket-channel` (спросит хранилище, бакет и ключ; канал остаётся в холодном резерве), `--disable-bucket-channel`; на FRONT: `vless-user bucket` (состояние), `bucket on [--hours ЧАСЫ]`, `bucket off`, `bucket check`, `bucket window [СЕКУНДЫ\|default]` (окно активного опроса без deploy: показать, задать от 2 до 300 с, вернуть значение из inventory); профиль `-BUCKET` в подписке, см. [bucket-channel.md](bucket-channel.md) |
 | Восстановление погибшего FRONT на новом сервере | `kalimera-deploy --resume --restore-front` (спросит пароль sudo): прежний домен, пользователи, ссылки подписки и сертификат из копии на ENTRY; обновить копию сейчас: `controller-backup` |
 | DNS | `dns-status`, `dot-switch`, `doh-switch` |
@@ -94,7 +95,7 @@ proxy-address add 203.0.113.0/24   # адрес или сеть через ро�
 | `exit-path` | `use`, `prefer`, `auto`, `works`, `drill`, `retest`, `transport-drill` |
 | `exit-warp` (на EXIT и с ENTRY) | `on`, `off`, `transport`, `account` |
 | `dot-switch`, `doh-switch`, `reality-dest-switch`, `awg-mobile`, `awg-old` | всё, кроме состояния и списка: `custom`, `yandex`, `set`, `reset`, `on`, `off` |
-| обслуживание | `self-heal run\|on\|off`, `maintenance`, `update-all`, `kalimera-updates install kernel`, `maintenance-time ЧЧ:ММ ЗОНА` |
+| обслуживание | `self-heal run\|on\|off`, `kalimera-domains on\|off`, `maintenance`, `update-all`, `kalimera-updates install kernel`, `maintenance-time ЧЧ:ММ ЗОНА` |
 | безопасность | `f2b-reset IP\|--all`, `ssh-key-audit delete`, `telegram-test`, `kalimera-secretctl seal\|adopt\|link\|unlock`; на EXIT и FRONT: `entry-address allow АДРЕС`, `entry-address cancel` |
 | `kalimera-deploy` | любой `--resume`, с флагами и без, `--terminal-only`, `--dns-api set\|remove` |
 | каскад | на ENTRY: `cascade-reboot --yes`, `cascade-reboot auto on\|off`, `controller-backup` (создать копию), `controller-backup key`; на любом сервере: `cascade-maintenance start\|finish` |
@@ -104,7 +105,7 @@ proxy-address add 203.0.113.0/24   # адрес или сеть через ро�
 - экраны и проверки: `kalimera` (меню), `kalimera-help`, `kalimera-status`,
   `kalimera-test`, `awg-health`, `server-audit`, `cascade-check`, `dns-status`,
   `kalimera-updates` (проверка версий), `kalimera-settings`, `domain-route`;
-- клиенты: `vpn-user list`; `vless-user list`, `status`, `profiles`,
+- клиенты: `vpn-user list`; `vless-user list`, `status`, `profiles`, `domains`,
   `route ДОМЕН`, `bucket`, `bucket window`, `announce`, `direct ИМЯ` и
   `direct ИМЯ check ДОМЕН`;
 - списки без слов и с `list`: `ru-domain`, `se-domain`, `entry-domain`,
@@ -112,13 +113,13 @@ proxy-address add 203.0.113.0/24   # адрес или сеть через ро�
   `proxy-trackers`, `client-direct` (и `client-direct show ГРУППА`);
 - состояние без слов и со `status`: `ru-proxy`, `exit-path`, `exit-warp`,
   `soax-auto`, `dot-switch`, `doh-switch`, `reality-dest-switch`, `awg-mobile`,
-  `awg-old`, `self-heal`, `f2b-reset`, `ssh-key-audit`, `transport-guard`,
+  `awg-old`, `self-heal`, `kalimera-domains`, `f2b-reset`, `ssh-key-audit`, `transport-guard`,
   `reverse-probe`, на EXIT и FRONT - `entry-address`; `fail2ban-client status sshd`;
   `kalimera-secretctl status|verify|check|seal-status`;
 - проверки, которые ничего не настраивают: `exit-path check`, `exit-path speed`,
   `exit-warp check`, `ru-proxy traffic`, `ru-proxy refused check`,
   `proxy-trackers check`, `proxy-trackers apply|remove ... --dry-run`,
-  `soax-auto locations`, `soax-auto balance`;
+  `soax-auto locations`, `soax-auto balance`, `kalimera-domains check`;
 - установщик и каскад: `kalimera-deploy --summary`, `--attach`, `--journal`,
   `--dns-api`, `--dns-api check`, `--entry-move-check`; `cascade-reboot` без слов (порядок и проверка
   без перезагрузки) и `cascade-reboot status`; `cascade-maintenance` (состояние);

@@ -1,0 +1,21 @@
+{#
+  Настройки kalimera-domains на ENTRY. Секретов здесь нет: ключ канала до FRONT лежит в
+  своём файле, его берёт kalimera-remote. Туннели перечислены все: программа выбирает
+  тот, через который сейчас идёт зарубежный трафик.
+#}
+{{ {
+  'front_command': [cascade_check_remote_path | default('/usr/local/libexec/kalimera-remote'),
+                    'call', '--tier', 'open', '--', 'front', 'vless-user', 'domains', '--json'],
+  'table': entry_exit_table | int,
+  'interfaces': [entry_exit_interface]
+                + ([entry_standby_exit_interface | default('awg4')]
+                   if (entry_standby_exit_enabled | default(false) | bool) else [])
+                + ([entry_third_exit_interface | default('awg5')]
+                   if (entry_third_exit_enabled | default(false) | bool) else []),
+  'interval_seconds': domain_watch_interval_seconds | int,
+  'state_dir': domain_watch_state_dir,
+  'hold_file': kalimera_deploy_marker_path | default('/run/kalimera-deploy.active'),
+  'works_mark': kalimera_maintenance_mark_path | default('/var/lib/kalimera/maintenance/mark'),
+  'notify_command': ([awg_telegram_monitor_path | default('/usr/local/sbin/awg-telegram-monitor'), '--notify']
+                     if (awg_telegram_monitor_enabled | default(false) | bool) else [])
+} | to_nice_json(ensure_ascii=False) }}

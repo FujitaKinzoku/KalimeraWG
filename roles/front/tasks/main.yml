@@ -55,6 +55,29 @@
       тогда версию и архив даёт выпуск KalimeraWG.
   when: front_relay_enabled | default(false) | bool
 
+- name: "Проверка: настройки датчика молчащих доменов"
+  ansible.builtin.assert:
+    quiet: true
+    that:
+      - front_domain_sensor_dir is match('^/run/kalimera-[a-z0-9-]+$')
+      - front_domain_sensor_dir not in [front_tunnel_subscription_dir, front_tunnel_subscription_open_dir, front_tunnel_subscription_seen_dir, front_vless_export_dir]
+      - front_domain_sensor_socket is match('^/run/kalimera-[a-z0-9-]+[.]sock$')
+      - front_domain_sensor_socket != front_tunnel_subscription_seen_socket
+      - front_domain_sensor_unit is match('^kalimera-[a-z0-9-]+$')
+      - front_domain_sensor_unit not in [front_tunnel_subscription_gate_unit, front_tunnel_subscription_sweep_unit, front_tunnel_subscription_seen_unit]
+      - front_domain_sensor_path is match('^/usr/local/(libexec|sbin)/kalimera-[A-Za-z0-9._-]+$')
+      - front_domain_sensor_path not in [front_tunnel_subscription_gate_path, front_tunnel_subscription_seen_path]
+      - front_domain_sensor_online_gap_seconds | int >= 60
+      - front_domain_sensor_silent_seconds | int > front_domain_sensor_online_gap_seconds | int
+      - front_domain_sensor_silent_seconds | int <= 86400
+    fail_msg: >-
+      Датчик молчащих доменов: каталог front_domain_sensor_dir и сокет
+      front_domain_sensor_socket - свои, вида /run/kalimera-...; имя модуля и путь
+      программы - свои, вида kalimera-.... Перерыв
+      front_domain_sensor_online_gap_seconds - от 60 секунд, срок молчания
+      front_domain_sensor_silent_seconds - больше перерыва и не больше суток.
+  when: front_domain_sensor_active | bool
+
 - name: "Проверка: настройки канала через бакет"
   ansible.builtin.assert:
     quiet: true
@@ -1159,6 +1182,78 @@
   notify: Перезагрузить модули systemd для Xray-core FRONT
   when:
     - not (front_tunnel_subscription_seen_active | bool)
+    - >-
+      item is match('^/run/kalimera-[a-z0-9-]+$')
+      or item is match('^/etc/systemd/system/kalimera-[a-z0-9-]+[.](service|socket)$')
+      or item is match('^/usr/local/(libexec|sbin)/kalimera-[A-Za-z0-9._-]+$')
+
+# Приёмник отметок о доменах CDN (vless-user domains, kalimera-domains на ENTRY):
+# устроен так же, как приёмник отметок о подписках. Пока сокета нет, nginx
+# сообщения теряет, а VLESS работает как обычно.
+- name: "Установка: приёмник отметок о доменах CDN"
+  ansible.builtin.template:
+    src: kalimera-front-domain-sensor.py.j2
+    dest: "{{ front_domain_sensor_path }}"
+    owner: root
+    group: root
+    mode: "0755"
+  register: front_domain_sensor_program
+  when: front_domain_sensor_active | bool
+
+- name: "Установка: модули systemd приёмника отметок о доменах"
+  ansible.builtin.template:
+    src: "{{ item.src }}"
+    dest: "/etc/systemd/system/{{ front_domain_sensor_unit }}{{ item.suffix }}"
+    owner: root
+    group: root
+    mode: "0644"
+  loop:
+    - {src: kalimera-front-domain-sensor.socket.j2, suffix: ".socket"}
+    - {src: kalimera-front-domain-sensor.service.j2, suffix: ".service"}
+  register: front_domain_sensor_units
+  when: front_domain_sensor_active | bool
+
+- name: "Остановка: приёмник отметок о доменах с прежней программой"
+  ansible.builtin.systemd_service:
+    name: "{{ front_domain_sensor_unit }}.service"
+    state: stopped
+    daemon_reload: true
+  failed_when: false
+  when:
+    - front_domain_sensor_active | bool
+    - front_domain_sensor_program is changed or front_domain_sensor_units is changed
+
+- name: "Включение: сокет приёмника отметок о доменах"
+  ansible.builtin.systemd_service:
+    name: "{{ front_domain_sensor_unit }}.socket"
+    enabled: true
+    state: "{{ 'restarted' if front_domain_sensor_units is changed else 'started' }}"
+    daemon_reload: true
+  when: front_domain_sensor_active | bool
+
+- name: "Отключение: приёмник отметок о доменах CDN"
+  ansible.builtin.systemd_service:
+    name: "{{ item }}"
+    enabled: false
+    state: stopped
+  failed_when: false
+  loop:
+    - "{{ front_domain_sensor_unit }}.socket"
+    - "{{ front_domain_sensor_unit }}.service"
+  when: not (front_domain_sensor_active | bool)
+
+- name: "Удаление: приёмник отметок о доменах и сами отметки"
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: absent
+  loop:
+    - "/etc/systemd/system/{{ front_domain_sensor_unit }}.socket"
+    - "/etc/systemd/system/{{ front_domain_sensor_unit }}.service"
+    - "{{ front_domain_sensor_path }}"
+    - "{{ front_domain_sensor_dir }}"
+  notify: Перезагрузить модули systemd для Xray-core FRONT
+  when:
+    - not (front_domain_sensor_active | bool)
     - >-
       item is match('^/run/kalimera-[a-z0-9-]+$')
       or item is match('^/etc/systemd/system/kalimera-[a-z0-9-]+[.](service|socket)$')

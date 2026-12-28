@@ -42,6 +42,9 @@ settings_features:
   third_exit: "{{ (entry_standby_exit_enabled | default(false) | bool) and (entry_third_exit_enabled | default(false) | bool) }}"
   # Выбор самого быстрого пути до EXIT по настройкам deploy (--enable-fastest-path).
   fastest_path: "{{ (entry_standby_exit_enabled | default(false) | bool) and (entry_exit_path_fastest | default(false) | bool) }}"
+  # Наблюдение за доменами CDN есть, пока в -AUTO больше одного домена каскада
+  # (roles/domain_watch/defaults/main.yml).
+  domain_watch: "{{ domain_watch_active | default(false) | bool }}"
   exit_warp: "{{ exit_warp_enabled | default(false) | bool }}"
   warp_zero_trust: "{{ (exit_warp_enabled | default(false) | bool) and (exit_warp_zero_trust_enabled | default(false) | bool) }}"
 
@@ -57,6 +60,7 @@ settings_paths:
   exit_path_prefer: "{{ (entry_exit_path_mode_file | default('/var/lib/kalimera-exit-path/mode')) | dirname }}/prefer"
   auto_reboot_off: "{{ awg_auto_reboot_state_dir | default('/var/lib/kalimera/cascade-reboot') }}/auto-off"
   auto_reboot_blocked: "{{ awg_auto_reboot_state_dir | default('/var/lib/kalimera/cascade-reboot') }}/auto-blocked"
+  domain_watch_off: "{{ domain_watch_state_dir | default('/var/lib/kalimera/domain-watch') }}/off"
   self_heal_off: "{{ awg_self_heal_manual_off_flag | default('/var/lib/awg-self-heal.manual-off') }}"
   warp_operator: "{{ exit_warp_data_dir | default('/var/lib/kalimera-exit-warp') }}/operator"
   warp_transport_pin: "{{ exit_warp_data_dir | default('/var/lib/kalimera-exit-warp') }}/transport-pin"
@@ -488,6 +492,30 @@ settings_registry:
         command: self-heal on
         back: self-heal off
         deploy: revert
+
+  # kalimera-domains off ставит отметку, on снимает
+  # (roles/domain_watch/files/kalimera-domains.py, command_switch). Таймер работает и
+  # с отметкой, программа выходит сразу; deploy отметку не трогает.
+  - key: domain_watch
+    title: Наблюдение за доменами CDN
+    roles: [entry]
+    needs: [domain_watch]
+    layer_vars: [domain_watch_enabled]
+    config_vars: [domain_watch_enabled]
+    config: switch
+    words: {enabled: включено, disabled: выключено}
+    local: flag
+    flags:
+      - {state: disabled, source: domain_watch_off}
+    program: kalimera-domains
+    states:
+      disabled:
+        text: выключено
+        value: disabled
+        brief: наблюдение за доменами CDN выключено
+        command: kalimera-domains off
+        back: kalimera-domains on
+        deploy: keep
 
   # exit-warp off пишет в файл слово off, on удаляет файл
   # (roles/exit_warp/files/kalimera-exit-warp.py, operator_off и write_operator).

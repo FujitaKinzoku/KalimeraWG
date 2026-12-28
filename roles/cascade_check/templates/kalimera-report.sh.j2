@@ -33,6 +33,7 @@ readonly ru_proxy_failopen_flag={{ (entry_ru_proxy_disabled_flag | default('/run
 readonly front_entry_host={{ (front_entry_address | default('')) | quote }}
 readonly front_entry_port={{ (front_entry_reality_port | default(0)) | int }}
 readonly maintenance_state={{ (awg_maintenance_state_path | default('/run/awg-maintenance.state')) | quote }}
+readonly domain_watch={{ (domain_watch_command_path | default('/usr/local/sbin/kalimera-domains')) | quote }}
 readonly self_heal={{ (awg_self_heal_path | default('/usr/local/sbin/self-heal')) | quote }}
 # Выход через WARP на EXIT: команда сторожа; пусто, если функция выключена.
 readonly exit_warp={{ ((exit_warp_command_path | default('/usr/local/sbin/exit-warp')) if ((awg_node_role | default('')) == 'exit' and (exit_warp_enabled | default(false) | bool)) else '') | quote }}
@@ -181,6 +182,19 @@ check_self_heal() {
     IFS=$'\x1f' read -r status label value hint <<<"$line" || true
     case "$status" in
         OK|WARN|FAIL) add "$status" "$label" "$value" "$hint" ;;
+    esac
+}
+
+# Домены CDN у телефонов (роль domain_watch): какой замолчал и почему. Строку
+# собирает kalimera-domains по последней проверке, без обращения к FRONT.
+check_domain_watch() {
+    local line status='' label='' value='' hint=''
+    [[ -x "$domain_watch" ]] || return 0
+    line="$("$domain_watch" --report 2>/dev/null || true)"
+    [[ -n "$line" ]] || return 0
+    IFS=$'\x1f' read -r status label value hint <<<"$line" || true
+    case "$status" in
+        OK|WARN) add "$status" "$label" "$value" "$hint" ;;
     esac
 }
 
@@ -882,6 +896,7 @@ main() {
             check_front_copy
             check_dns_api
             check_named_profile
+            check_domain_watch
             check_package_copy
             check_ru_proxy
             check_proxy_refusals

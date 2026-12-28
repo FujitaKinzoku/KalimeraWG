@@ -1,0 +1,34 @@
+---
+# Наблюдение за доменами CDN (docs/front-relay.md, «Какой домен перестал работать у
+# телефонов»). ENTRY раз в domain_watch_interval спрашивает FRONT, через какие домены
+# приходят телефоны с -AUTO. Домен, который у них замолчал, ENTRY проверяет сам и
+# из-за рубежа, через туннель EXIT, называет причину и сообщает в Telegram. Больше
+# ничего программа не делает: телефоны уходят на запасной домен сами.
+#
+# Включено по умолчанию на каскаде, где есть FRONT с запасным доменом в -AUTO и канал
+# команд FRONT; без них сравнивать нечего, и роль ничего не ставит. Выключить сразу и
+# без deploy: kalimera-domains off на ENTRY; для всего каскада: domain_watch_enabled:
+# false в inventory.
+domain_watch_enabled: true
+domain_watch_front: "{{ (groups['front'] | default([])) | first | default('') }}"
+# Датчик на FRONT есть при тех же условиях (front_domain_sensor_active роли front).
+# Переменные FRONT читаются из inventory: роль front на ENTRY не выполняется.
+domain_watch_active: >-
+  {{ (domain_watch_enabled | bool)
+     and (awg_node_role | default('')) == 'entry'
+     and (domain_watch_front | length > 0)
+     and (cascade_check_remote_enabled | default(true) | bool)
+     and (hostvars[domain_watch_front].front_domain_sensor_enabled | default(true) | bool
+          if (domain_watch_front | length > 0) else false)
+     and ('cdn' in (hostvars[domain_watch_front].front_access_modes | default([]))
+          if (domain_watch_front | length > 0) else false)
+     and (hostvars[domain_watch_front].front_spare_cdn_domains | default([]) | length > 0
+          if (domain_watch_front | length > 0) else false)
+     and (hostvars[domain_watch_front].front_spare_cdn_auto | default(true) | bool
+          if (domain_watch_front | length > 0) else false) }}
+domain_watch_interval_seconds: 300
+domain_watch_command_path: /usr/local/sbin/kalimera-domains
+domain_watch_config_dir: /etc/kalimera-domains
+domain_watch_state_dir: /var/lib/kalimera/domain-watch
+domain_watch_service_name: kalimera-domains.service
+domain_watch_timer_name: kalimera-domains.timer

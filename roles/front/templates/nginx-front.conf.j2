@@ -100,6 +100,31 @@ map $http_user_agent $kalimera_subscription_seen_probe {
 
 {% endif %}
 {% endif %}
+{% if front_domain_sensor_active | default(false) | bool and front_cert_present | default(false) | bool %}
+# Датчик молчащих доменов (vless-user domains). Все домены CDN приходят с одним
+# Host, различает их Referer профиля. Из запроса берётся только совпадение с
+# известным доменом: ни адреса клиента, ни самого Referer в сообщении нет.
+# Регулярные выражения, а не строки: длинный домен с путём не поместился бы в
+# ячейку map_hash, и nginx отказался бы принять конфигурацию.
+map $http_referer $kalimera_domain_mark {
+    default "- other";
+    "" "- none";
+{% for sensor_domain in front_domain_sensor_domains %}
+{% set sensor_origin = 'https://' ~ (sensor_domain | replace('.', '[.]')) %}
+    "~^{{ sensor_origin }}/$" "{{ sensor_domain }} single";
+    "~^{{ sensor_origin }}{{ front_xhttp_path }}$" "{{ sensor_domain }} auto";
+    "~^{{ sensor_origin }}{{ front_xhttp_path.rstrip('/') }}/." "{{ sensor_domain }} probe";
+{% endfor %}
+}
+# Сообщение - только о первом пакете сессии (номер 0), который Xray принял: остальных
+# пакетов до сотни в секунду, а ответ сервера заканчивается лишь вместе с сессией.
+map "$arg_chunk:$status" $kalimera_domain_first {
+    "0:200" 1;
+    default 0;
+}
+log_format kalimera_domain_mark escape=none '$kalimera_domain_mark';
+
+{% endif %}
 server {
     listen 80;
     listen [::]:80;
@@ -191,6 +216,11 @@ server {
         # буферы под них заданы выше, в large_client_header_buffers. Ключ без
         # подчёркивания: при встроенном underscores_in_headers off такие
         # заголовки nginx молча выбрасывает.
+{% if front_domain_sensor_active | default(false) | bool %}
+
+        # Датчик молчащих доменов: домен и вид профиля, в сокет на этом сервере.
+        access_log syslog:server=unix:{{ front_domain_sensor_socket }},facility=local7,severity=info,tag=kalimera_domain,nohostname kalimera_domain_mark if=$kalimera_domain_first;
+{% endif %}
     }
 
 {% if front_site_active | default(false) | bool %}

@@ -86,6 +86,7 @@ if [[ $EUID -ne 0 && -x /usr/local/libexec/kalimera-admin-command ]]; then
     function client-direct { _kalimera_admin client-direct "$@"; }
     function domain-route { _kalimera_admin domain-route "$@"; }
     function soax-auto { _kalimera_admin soax-auto "$@"; }
+    function kalimera-domains { _kalimera_admin kalimera-domains "$@"; }
     # Команды FRONT и EXIT вводятся здесь же, заходить на эти серверы не нужно.
     # Просмотр идёт без пароля; изменения, профили и ссылки - с паролем sudo.
     # Какая это форма, говорит сама программа канала (classify).

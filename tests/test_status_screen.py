@@ -1037,7 +1037,7 @@ class CatalogueTests(unittest.TestCase):
     ONLY = {
         "vless-user": {"entry", "front"}, "entry-address": {"exit", "front"},
         "transport-guard": {"entry", "exit"}, "exit-warp": {"entry", "exit"}, "reverse-probe": {"entry", "exit"},
-        "kalimera-on": {"entry"}, "domain-route": {"entry"},
+        "kalimera-on": {"entry"}, "domain-route": {"entry"}, "kalimera-domains": {"entry"},
         "cascade-check": {"entry"}, "cascade-reboot": {"entry"}, "maintenance-time": {"entry"},
         "exit-path": {"entry"}, "kalimera-deploy": {"entry"}, "vpn-user": {"entry"},
         "awg-mobile": {"entry"}, "awg-old": {"entry"}, "dns-status": {"entry"}, "dot-switch": {"entry"},
@@ -1055,7 +1055,7 @@ class CatalogueTests(unittest.TestCase):
         commands = self.shell_commands()
         self.assertGreater(len(commands), 35)
         for role in ("entry", "exit", "front"):
-            words = {name.split()[0] for name in Server(role).names()}
+            words = {name.split()[0] for name in Server(role, terminal_summary_spare_cdn=True).names()}
             for command in sorted(commands):
                 expected = role in self.ONLY.get(command, {"entry", "exit", "front"})
                 with self.subTest(role=role, command=command):

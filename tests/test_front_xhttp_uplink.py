@@ -728,12 +728,13 @@ class HealthProbeTests(unittest.TestCase):
 
         headers = dict(header.split(": ", 1) for header in curl_config_values(valid, "header"))
         # Те же заголовки браузера, что задаёт профиль (front_xhttp_client_headers),
-        # Referer на главную страницу домена и Accept-Encoding транспорта Go:
-        # с явным User-Agent Xray-core своих заголовков Chrome не добавляет.
+        # Referer и Accept-Encoding транспорта Go: с явным User-Agent Xray-core
+        # своих заголовков Chrome не добавляет. Referer пробы - адрес её запроса:
+        # по нему датчик молчащих доменов отличает пробу от телефона.
         self.assertTrue(active["headers"])
         for name, value in active["headers"].items():
             self.assertEqual(headers[name], value)
-        self.assertEqual(headers["Referer"], "https://edge.example.invalid/")
+        self.assertEqual(headers["Referer"], url.split("?", 1)[0])
         self.assertEqual(headers["Accept-Encoding"], "gzip")
         self.assertIn("Firefox/", headers["User-Agent"])
         self.assertFalse([name for name in headers if name.lower().startswith("sec-ch-")])

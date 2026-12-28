@@ -1,0 +1,11 @@
+[Unit]
+Description=KalimeraWG: опрос FRONT о молчащих доменах CDN
+
+[Timer]
+OnBootSec=4min
+OnUnitActiveSec={{ domain_watch_interval_seconds | int }}s
+RandomizedDelaySec=30s
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target
