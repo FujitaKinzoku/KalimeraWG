@@ -1123,7 +1123,8 @@ class InstallerColdTests(InstallerCase):
         ).read_text(encoding="utf-8")
         self.assertIn("'--resume --enable-cold-standby'|'--resume --disable-cold-standby'|", gateway)
         self.assertIn("--enable-cold-standby, --disable-cold-standby,", gateway)
-        self.assertIn("transport-drill, speed, check, warp [off|advise|act]; ПУТЬ - primary, standby или third'", gateway)
+        self.assertIn("transport-drill, speed, check, warp [off|advise|act], quarantine [ПУТЬ|off]; ПУТЬ - primary, "
+                      "standby или third'", gateway)
 
     def test_flags_work_only_with_resume_and_one_at_a_time(self) -> None:
         source = (ROOT / "scripts" / "lib" / "interactive_deploy.py").read_text(encoding="utf-8")

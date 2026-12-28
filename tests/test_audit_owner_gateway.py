@@ -141,6 +141,7 @@ exit-path speed
 exit-path speed primary
 exit-path speed --mb 100
 exit-path speed standby --mb 20
+exit-path quarantine
 cascade-maintenance
 cascade-maintenance status
 cascade-maintenance status --json
@@ -282,6 +283,8 @@ exit-path drill
 exit-path drill --minutes 5
 exit-path retest
 exit-path transport-drill standby --minutes 3
+exit-path quarantine third
+exit-path quarantine off
 proxy-trackers apply
 proxy-trackers apply --banks --heavy
 proxy-trackers apply --no-check

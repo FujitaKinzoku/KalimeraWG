@@ -629,6 +629,10 @@ class Config:
         self.warp_log = self.mode_file.with_name("warp-log.json")
         self.warp_mode = "off"
         self.warp_notice = ""
+        # Карантин адреса EXIT (см. раздел "Карантин адреса" ниже): записи лежат там
+        # же, действующие загружаются перед каждой проверкой.
+        self.quarantine_file = self.mode_file.with_name("quarantine.json")
+        self.quarantine: dict[str, dict] = {}
         if not self.targets or not (1 <= self.quorum <= len(self.targets)):
             raise ValueError("число ответивших адресов должно быть от 1 до числа адресов")
         if self.fail_threshold < 1 or self.failback_seconds < 0:
@@ -1040,8 +1044,12 @@ def empty_state(names: tuple[str, ...] = (PRIMARY, STANDBY)) -> dict:
 
 def read_state(cfg: Config) -> dict:
     state = empty_state(cfg.names)
-    # Пока состояния нет (после перезагрузки), трафик идёт предпочитаемым путём.
-    state["active"] = cfg.preferred
+    # Пока состояния нет (после перезагрузки), трафик идёт предпочитаемым путём; если
+    # его адрес в карантине - первым из остальных.
+    resting = read_quarantine(cfg)
+    state["active"] = next(
+        (name for name in (cfg.preferred, *cfg.names) if name not in resting), cfg.preferred
+    )
     try:
         saved = json.loads((cfg.state_dir / "state.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -1087,13 +1095,14 @@ def write_state(cfg: Config, state: dict) -> None:
     # RU-прокси и awg-health: им не нужен разбор JSON.
     atomic_write(cfg.state_dir / "active", cfg.interface(state["active"]) + "\n")
     # Туннели путей холодного резерва, которые не несут трафик и на последней
-    # проверке отвечали: awg-health не ждёт от них свежего рукопожатия.
+    # проверке отвечали, и путей в карантине: awg-health не ждёт от них свежего
+    # рукопожатия.
     resting = [
         cfg.interface(name)
         for name in cfg.names
         if cfg.cold_standby
         and name != state["active"]
-        and int(state["paths"][name]["fail"]) == 0
+        and (int(state["paths"][name]["fail"]) == 0 or name in cfg.quarantine)
     ]
     atomic_write(cfg.state_dir / "resting", "".join(f"{item}\n" for item in resting))
     write_boot(cfg, state)
@@ -1102,12 +1111,14 @@ def write_state(cfg: Config, state: dict) -> None:
 def write_boot(cfg: Config, state: dict) -> None:
     """Запомнить туннель, в который ставить маршрут после перезагрузки ENTRY.
 
-    Предпочитаемый путь, а в режиме самого быстрого пути - тот, что несёт трафик.
+    Предпочитаемый путь, а в режиме самого быстрого пути и пока адрес
+    предпочитаемого в карантине - тот, что несёт трафик.
     Файл читают служба маршрутизации, awg-health и awg-self-heal, пока
     переключатель после перезагрузки ещё не работал. Пишется, только когда
     меняется.
     """
-    wanted = cfg.interface(state["active"] if cfg.fastest else cfg.preferred)
+    carries = cfg.fastest or cfg.preferred in cfg.quarantine
+    wanted = cfg.interface(state["active"] if carries else cfg.preferred)
     try:
         current = cfg.boot_file.read_text(encoding="utf-8").strip()
     except (OSError, ValueError):
@@ -1309,11 +1320,15 @@ def write_works(cfg: Config, name: str, until: int) -> None:
 def planned_silence(cfg: Config, state: dict, name: str) -> bool:
     """Молчит ли путь намеренно: на его сервере идут плановые работы, и трафика он не несёт.
 
+    То же - путь, адрес которого в карантине.
+
     Пока трафик идёт через сервер под работами (второй путь отказывал), его отказ
     настоящий: он записывается в журнал, а транспорт туннеля и исходный порт
     меняются, как у любого пути с трафиком.
     """
-    return bool(cfg.works) and cfg.works == name and state.get("active") != name
+    return state.get("active") != name and (
+        bool(cfg.works) and cfg.works == name or name in cfg.quarantine
+    )
 
 
 def other_words(cfg: Config, two: str, more: str) -> str:
@@ -2242,11 +2257,19 @@ def closed_transport_rules(cfg: Config, state: dict) -> list[list[str]]:
 
     Теми же правилами закрыт туннель пути, который отдыхает в холодном резерве:
     что бы ни попало в его интерфейс, наружу не уходит ни одного пакета.
+
+    К адресу в карантине закрыто всё, а не только туннель: SSH, проверки адреса,
+    ответы на его запросы. Отказ, а не молчание: команда, которой нужен этот
+    сервер, узнаёт о нём сразу и не ждёт весь срок соединения.
     """
     rules: list[list[str]] = []
     for name in cfg.names:
         names = cfg.transport_names(name)
         entry = state["paths"][name]
+        if name in cfg.quarantine and entry.get("cold"):
+            rules.append(
+                ["-d", server_address(cfg, name), "-j", "REJECT", "--reject-with", "icmp-admin-prohibited"]
+            )
         current = entry.get("transport")
         on_fallback = bool(names) and current in names and current != names[0]
         if not on_fallback and not entry.get("cold"):
@@ -2463,7 +2486,7 @@ def manage_transports(cfg: Config, state: dict, now: int) -> None:
     # бы туннель на прямой транспорт до следующей проверки. Правила нужны и без
     # запасного транспорта: ими закрыт туннель пути холодного резерва; после его
     # выключения они снимаются той же сверкой.
-    if managed or cfg.cold_standby or state.get("closed"):
+    if managed or cfg.cold_standby or cfg.quarantine or state.get("closed"):
         if not sync_transport_firewall(cfg, state):
             log("правила, закрывающие прямой транспорт на ENTRY, применить не удалось")
         state["closed"] = bool(closed_transport_rules(cfg, state))
@@ -2474,6 +2497,219 @@ def manage_transports(cfg: Config, state: dict, now: int) -> None:
     for name in cfg.names:
         if state["paths"][name].get("cold"):
             ensure_keepalive(cfg, name, True)
+
+
+# --- Карантин адреса ---
+#
+# Когда адрес EXIT заблокирован, переключатель и дальше обращается к нему: туннель
+# открывается на проверку, сердцебиение стучится в порт, программы каскада - в
+# SSH. По сообщениям владельцев серверов, адрес, который не трогают, через
+# несколько дней иногда снова начинает отвечать. Причина не доказана, но и пользы
+# от этих обращений нет. Поэтому адресу можно дать отдых:
+#
+#   * неделю ENTRY не отправляет на него ничего, даже ответов на запросы самого
+#     EXIT. Действует и во время deploy: сервер для него недоступен, как любой
+#     заблокированный;
+#   * затем раз в сутки, в случайное время, туннель открывается на одну пробу.
+#     Ответил - карантин снят, путь снова служит как раньше;
+#   * путь, который несёт трафик, в карантин не ставится. Если перестали отвечать
+#     все остальные, карантин не действует: последний сервер лучше пробовать;
+#   * запись относится к адресу. Сервер заменён - карантина у нового нет.
+#
+# Ставит карантин команда exit-path quarantine. Сам переключатель только советует
+# её, когда подтвердил блокировку по адресу.
+QUARANTINE_SECONDS = 7 * 86400
+QUARANTINE_PROBE_RANGE = (20 * 3600, 28 * 3600)
+QUARANTINE_PROBE_TEXT = "проба адреса из карантина"
+
+
+def server_address(cfg: Config, name: str) -> str:
+    """Публичный адрес сервера пути."""
+    return str(cfg.paths[name].get("server_address") or cfg.direct_endpoint(name).rpartition(":")[0])
+
+
+def read_quarantine(cfg: Config) -> dict[str, dict]:
+    """Записи карантина: путь -> с какого времени и когда проба.
+
+    Запись о прежнем сервере пути и испорченная запись не действуют.
+    """
+    try:
+        document = json.loads(cfg.quarantine_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    found: dict[str, dict] = {}
+    for name, item in document.items() if isinstance(document, dict) else ():
+        if (
+            name in cfg.names
+            and isinstance(item, dict)
+            and item.get("address") == server_address(cfg, name)
+            and all(isinstance(item.get(key), int) and item[key] >= 0 for key in ("since", "due"))
+        ):
+            found[name] = {key: item[key] for key in ("address", "since", "due")}
+    return found
+
+
+def write_quarantine(cfg: Config, records: dict[str, dict]) -> None:
+    if not records:
+        cfg.quarantine_file.unlink(missing_ok=True)
+        return
+    cfg.quarantine_file.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+    atomic_write(cfg.quarantine_file, json.dumps(records, ensure_ascii=False) + "\n")
+
+
+def load_quarantine(cfg: Config, state: dict) -> None:
+    """Какие записи карантина действуют сейчас."""
+    records = read_quarantine(cfg)
+    # Пока путь несёт трафик или остальные не отвечают, отдыхать ему нельзя.
+    others = [name for name in cfg.names if name not in records]
+    if not any(int(state["paths"][name]["fail"]) < cfg.fail_threshold for name in others):
+        records = {}
+    records.pop(state["active"], None)
+    cfg.quarantine = records
+
+
+def apply_quarantine(cfg: Config, state: dict, now: int) -> None:
+    """До проверки путей: путь в карантине считается неотвечающим, выбирать его нельзя."""
+    if cfg.quarantine_file.exists():
+        records = read_quarantine(cfg)
+        # Карантин начали при часах, убежавших вперёд: сроки отсчитываются заново.
+        late = [item for item in records.values() if item["since"] > now or item["due"] > now + QUARANTINE_SECONDS]
+        for item in late:
+            item.update({"since": min(item["since"], now), "due": min(item["due"], now + QUARANTINE_SECONDS)})
+        # Записей не осталось: сервер пути заменён либо файл испорчен.
+        if late or not records:
+            write_quarantine(cfg, records)
+    load_quarantine(cfg, state)
+    for name, record in cfg.quarantine.items():
+        entry = state["paths"][name]
+        if int(entry["fail"]) < cfg.fail_threshold:
+            entry.update(
+                {
+                    "fail": cfg.fail_threshold,
+                    "fail_since": entry.get("fail_since") or min(now, record["since"]),
+                    "healthy_since": None,
+                }
+            )
+
+
+def quarantine_probe_due(cfg: Config, name: str, now: int) -> bool:
+    """Пора ли пробовать адрес из карантина; срок следующей пробы записывается сразу."""
+    if now < cfg.quarantine[name]["due"]:
+        return False
+    records = read_quarantine(cfg)
+    if name in records:
+        records[name]["due"] = now + spread(*QUARANTINE_PROBE_RANGE)
+        write_quarantine(cfg, records)
+        cfg.quarantine[name] = records[name]
+    log(f"{cfg.label(name)}: {QUARANTINE_PROBE_TEXT}")
+    return True
+
+
+def finish_quarantine(cfg: Config, state: dict, now: int, probed: set[str]) -> None:
+    """После проверки: путь из карантина ответил - карантин снят."""
+    records = read_quarantine(cfg)
+    for name in [name for name in records if name in probed and path_is_healthy(state, name)]:
+        rested = format_days(now - records.pop(name)["since"])
+        write_quarantine(cfg, records)
+        cfg.quarantine.pop(name, None)
+        message = f"{cfg.label(name)}: адрес снова отвечает, карантин снят через {rested}."
+        log(message)
+        cfg.pending_notices.append(message)
+
+
+def format_days(seconds: int) -> str:
+    return f"{seconds // 86400} сут" if seconds >= 2 * 86400 else format_age(seconds)
+
+
+def quarantine_text(cfg: Config, name: str, now: int) -> str:
+    """Сколько длится карантин и когда проба; снимает его команда."""
+    record = cfg.quarantine[name]
+    left = record["due"] - now
+    when = "при ближайшей проверке путей" if left <= 0 else f"через {format_days(left)}"
+    return (
+        f"карантин {format_days(max(0, now - record['since']))}, ENTRY к адресу не обращается; "
+        f"проба {when}; снять: exit-path quarantine off"
+    )
+
+
+def quarantine_refusal(cfg: Config, state: dict, mode: str, name: str) -> str:
+    """Почему этот путь нельзя поставить в карантин; пусто - можно."""
+    label = cfg.label(name)
+    if not server_address(cfg, name):
+        return f"адрес сервера ({label}) в настройках пути не записан. Сначала: kalimera-deploy --resume"
+    if mode == name:
+        return f"{label} закреплён командой exit-path use. Сначала: exit-path auto"
+    if state["active"] == name:
+        return f"{label} несёт трафик: его адресу отдыхать нельзя. Состояние: exit-path status"
+    if int(state["paths"][state["active"]]["fail"]) > 0:
+        return f"{cfg.label(state['active'])}, через который идёт трафик, не отвечает: резерв сейчас нужен"
+    if cfg.works == state["active"]:
+        return "на сервере, через который идёт трафик, начались плановые работы: резерв сейчас нужен"
+    return ""
+
+
+def start_quarantine(cfg: Config, state: dict, name: str, now: int) -> None:
+    """Записать карантин и прекратить всё, что держит туннель пути открытым."""
+    records = read_quarantine(cfg)
+    records[name] = {"address": server_address(cfg, name), "since": now, "due": now + QUARANTINE_SECONDS}
+    write_quarantine(cfg, records)
+    state["paths"][name].update(
+        {
+            "check_until": 0, "hold_until": 0, "check_now": False, "retest_now": False,
+            "trial_until": 0, "transport_drill_until": 0,
+        }
+    )
+    write_state(cfg, state)
+    log(f"{cfg.label(name)}: адрес в карантине на {format_days(QUARANTINE_SECONDS)}")
+
+
+def command_quarantine(cfg: Config, args: argparse.Namespace) -> int:
+    """exit-path quarantine [ПУТЬ|off]: дать отдых заблокированному адресу EXIT."""
+    now = int(time.time())
+    if args.path is None:
+        load_quarantine(cfg, read_state(cfg))
+        records = read_quarantine(cfg)
+        for name in records:
+            print(
+                f"{cfg.label(name)}: {quarantine_text(cfg, name, now)}"
+                if name in cfg.quarantine
+                else f"{cfg.label(name)}: карантин приостановлен, остальные пути не отвечают"
+            )
+        if not records:
+            print("В карантине нет ни одного адреса. Поставить: exit-path quarantine ПУТЬ")
+        return 0
+    if args.path == "off":
+        names = list(read_quarantine(cfg))
+        write_quarantine(cfg, {})
+        if not names:
+            print("В карантине нет ни одного адреса: ничего не изменено.")
+            return 0
+        state = read_state(cfg)
+        for name in names:
+            # Холодный резерв: туннель проверяется сразу, а не через несколько часов.
+            state["paths"][name]["check_now"] = True
+        write_state(cfg, state)
+        tick(cfg)
+        servers = ", ".join(cfg.label(name) for name in names)
+        log(f"карантин снят командой: {servers}")
+        print(f"Карантин снят: {servers}. Туннель проверяется, итог: exit-path status")
+        return 0
+    state = tick(cfg)
+    if args.path in read_quarantine(cfg):
+        print(f"{cfg.label(args.path)} уже в карантине. Состояние: exit-path quarantine")
+        return 0
+    problem = quarantine_refusal(cfg, state, read_mode(cfg), args.path)
+    if problem:
+        print(f"{problem}. Ничего не изменено.", file=sys.stderr)
+        return 1
+    start_quarantine(cfg, state, args.path, now)
+    tick(cfg)
+    print(
+        f"{cfg.label(args.path)}: адрес в карантине. {format_days(QUARANTINE_SECONDS)} ENTRY к нему не "
+        "обращается: туннель закрыт, SSH с ENTRY на этот сервер не работает. Затем одна проба в "
+        "сутки; ответит - карантин снимется сам. Снять раньше: exit-path quarantine off"
+    )
+    return 0
 
 
 # --- Причина отказа и исходный порт туннеля ---
@@ -2746,10 +2982,26 @@ def classify_failure(cfg: Config, entry: dict, direct: str, outside: str, since:
     return "unknown"
 
 
-def diagnosis_message(cfg: Config, name: str, code: str, reverse: object = None) -> str:
+def replace_advice(cfg: Config, name: str) -> str:
+    """Команда замены сервера; есть готовый сервер в запасе - сразу с ним.
+
+    Число готовых серверов рядом с настройками пути оставляет kalimera-deploy
+    --spares: сам список лежит в каталоге root, службе он не виден.
+    """
+    try:
+        ready = int(cfg.mode_file.with_name("spare-exits").read_text(encoding="ascii"))
+    except (OSError, ValueError):
+        ready = 0
+    return REPLACE_ADVICE[name] + (" --from-spares" if ready > 0 else "")
+
+
+def diagnosis_message(
+    cfg: Config, name: str, code: str, reverse: object = None, spare: bool = False
+) -> str:
     """Сообщение о подтверждённой причине отказа пути.
 
     reverse - итог обратной проверки к этому моменту; без неё сообщение прежнее.
+    spare - трафик идёт другим путём: адресу этого можно дать отдых.
     """
     text = f"{cfg.label(name)}: {DIAGNOSIS_TEXT[code]}."
     if code == "uplink":
@@ -2760,9 +3012,11 @@ def diagnosis_message(cfg: Config, name: str, code: str, reverse: object = None)
             "фильтр, и переключатель сам пробует другой транспорт и новый исходный порт"
         )
     elif code == "address":
-        text = f"{text} Сервер нужно заменить: {REPLACE_ADVICE[name]}"
+        text = f"{text} Сервер нужно заменить: {replace_advice(cfg, name)}"
+        if spare:
+            text += f". Пока замены нет, дайте адресу отдых: exit-path quarantine {name}"
     elif code == "alive":
-        text = f"{text} Если связь не вернётся, сервер нужно заменить: {REPLACE_ADVICE[name]}"
+        text = f"{text} Если связь не вернётся, сервер нужно заменить: {replace_advice(cfg, name)}"
     elif code == "server":
         text = f"{text} Проверьте сервер в панели хостера"
     measured = reverse_text(reverse)
@@ -3083,6 +3337,7 @@ def send_notices(cfg: Config, state: dict, now: int, farewells: list[str]) -> No
         message = diagnosis_message(
             cfg, name, confirmed["code"],
             episode.get("reverse") if isinstance(episode, dict) else None,
+            spare=name != state["active"] and name not in cfg.quarantine,
         )
         log(message)
         if notify_cause(cfg, message):
@@ -3687,6 +3942,10 @@ def warm_reason(cfg: Config, state: dict, mode: str, name: str, now: int, held: 
     active = state["active"]
     if name == active:
         return "несёт трафик"
+    # Адрес в карантине: открыт только на пробу, и во время deploy тоже закрыт.
+    if name in cfg.quarantine:
+        until = int(state["paths"][name].get("check_until") or 0)
+        return QUARANTINE_PROBE_TEXT if until > now else ""
     if not cfg.cold_standby:
         return "холодный резерв выключен"
     # Deploy перезапускает интерфейсы и проверяет серверы: оба туннеля работают.
@@ -3834,6 +4093,10 @@ def settle_path(cfg: Config, state: dict, mode: str, name: str, now: int, held: 
                 "check_planned": False,
             }
         )
+    elif name in cfg.quarantine:
+        # Проба - по своему сроку; проверки по расписанию и по команде её не заменяют.
+        if not held and not until and quarantine_probe_due(cfg, name, now):
+            entry.update({"check_planned": False, "check_until": now + cold_window(cfg, name)})
     elif (
         cfg.cold_standby
         and not held
@@ -3935,7 +4198,7 @@ def beat_paths(cfg: Config, state: dict, now: int) -> None:
     """Сердцебиение путей, которые отдыхают: соединение с адресом сервера мимо туннеля."""
     for name in cfg.names:
         entry = state["paths"][name]
-        if not entry.get("cold") or now < int(entry.get("beat_due") or 0):
+        if not entry.get("cold") or name in cfg.quarantine or now < int(entry.get("beat_due") or 0):
             continue
         address = str(cfg.paths[name]["server_address"])
         # Сервер заменён: ответы прежнего к новому не относятся.
@@ -4029,6 +4292,8 @@ def cold_lines(cfg: Config, state: dict, name: str, now: int) -> list[str]:
     """Строки exit-path status о пути, который отдыхает в холодном резерве."""
     entry = state["paths"][name]
     lines: list[str] = []
+    if name in cfg.quarantine:
+        return ["карантин: " + quarantine_text(cfg, name, now).removeprefix("карантин ")]
     checked = int(entry.get("checked") or 0)
     if entry.get("reached") is None or not checked:
         lines.append("туннель ещё не проверялся")
@@ -4076,6 +4341,8 @@ def cold_rows(cfg: Config, state: dict, name: str, now: int) -> list[tuple[str, 
     label = cfg.label(name)
     checked = int(entry.get("checked") or 0)
     rows: list[tuple[str, str]] = []
+    if name in cfg.quarantine:
+        return [("WARN", f"{label}: {quarantine_text(cfg, name, now)}")]
     if entry.get("reached") is None or not checked:
         rows.append(("WARN", f"{label}: холодный резерв, туннель ещё не проверялся"))
     elif int(entry["fail"]) > 0:
@@ -7367,6 +7634,7 @@ def tick(cfg: Config, now: int | None = None) -> dict:
         state["works_pending"] = False
     cfg.works = works
     state["works"], state["works_until"] = works, works_until
+    apply_quarantine(cfg, state, now)
     # Холодный резерв: путь, который не несёт трафик, проверяется не каждый раз.
     # Отметка "закрыт" в состоянии при выключенном режиме - он только что
     # выключен, и туннель нужно открыть.
@@ -7386,11 +7654,12 @@ def tick(cfg: Config, now: int | None = None) -> dict:
             }
         )
     wake_for_warp(cfg, state, mode, now, settling)
-    if cfg.cold_standby or any(state["paths"][name].get("cold") for name in cfg.names):
+    if cfg.cold_standby or cfg.quarantine or any(state["paths"][name].get("cold") for name in cfg.names):
         probed = probe_by_temperature(cfg, state, mode, now, held)
     else:
         probed = set(cfg.names)
         probe_and_record(cfg, state, list(cfg.names), now)
+    finish_quarantine(cfg, state, now, probed)
     watch_warp(cfg, state, now, probed, settling)
     manage_transports(cfg, state, now)
     answered: list[str] = []
@@ -7645,9 +7914,8 @@ def status_lines(cfg: Config, state: dict, mode: str, now: int) -> list[str]:
     for name in cfg.names:
         entry = state["paths"][name]
         if entry.get("cold"):
-            lines.append(
-                f"{cfg.label(name)} ({cfg.interface(name)}): холодный резерв, туннель закрыт"
-            )
+            resting = "карантин адреса" if name in cfg.quarantine else "холодный резерв"
+            lines.append(f"{cfg.label(name)} ({cfg.interface(name)}): {resting}, туннель закрыт")
             lines.extend(f"  {line}" for line in cold_lines(cfg, state, name, now))
             speed = speed_text(cfg, entry, now)
             if speed:
@@ -7714,6 +7982,7 @@ SCREEN_LABELS = {
     "последняя проверка туннеля": "Последняя проверка",
     "следующая проверка туннеля": "Следующая проверка",
     "сердцебиение": "Сердцебиение",
+    "карантин": "Карантин",
     "транспорт": "Транспорт",
     "проверка адреса сервера": "Адрес сервера",
     "причина": "Причина",
@@ -7746,7 +8015,9 @@ def path_summary(cfg: Config, state: dict, name: str, now: int) -> tuple[str, st
         answer, status = "отвечает", "OK"
     else:
         answer, status = "НЕ ОТВЕЧАЕТ", "FAIL" if name == state["active"] else "WARN"
-    if entry.get("cold"):
+    if name in cfg.quarantine:
+        tunnel = "карантин"
+    elif entry.get("cold"):
         tunnel = "закрыт, резерв"
     elif name == state["active"]:
         tunnel = "несёт трафик"
@@ -7854,7 +8125,8 @@ def status_screen(cfg: Config, state: dict, mode: str, now: int, ui: KalimeraUi)
         answer, status, tunnel, _carrier, _delay = path_summary(cfg, state, name, now)
         rows = []
         if entry.get("cold"):
-            rows.append(("Туннель", "закрыт: холодный резерв", "OFF"))
+            resting = "карантин адреса" if name in cfg.quarantine else "холодный резерв"
+            rows.append(("Туннель", f"закрыт: {resting}", "OFF"))
             details = cold_lines(cfg, state, name, now)
         else:
             if entry["reached"] is None:
@@ -8212,6 +8484,7 @@ def command_status(cfg: Config, args: argparse.Namespace) -> int:
     now = int(time.time())
     cfg.warp_mode = read_warp_mode(cfg)
     state = read_state(cfg)
+    load_quarantine(cfg, state)
     mode = read_mode(cfg)
     if args.json:
         # Плановые работы читаются из отметки, а не из состояния: команда works
@@ -8223,6 +8496,7 @@ def command_status(cfg: Config, args: argparse.Namespace) -> int:
                     "mode": mode,
                     "prefer": cfg.preferred,
                     "works": {"path": works, "until": works_until} if works else None,
+                    "quarantine": cfg.quarantine,
                     "state": state,
                 },
                 ensure_ascii=False,
@@ -8749,7 +9023,8 @@ def command_check(cfg: Config, args: argparse.Namespace) -> int:
         return 0
     # Без имени - все пути, которые не несут трафик: при двух путях он один.
     names = [args.path] if args.path else cfg.others(state["active"])
-    return max(check_path(cfg, name, args.hold) for name in names)
+    resting = read_quarantine(cfg)
+    return max((check_path(cfg, name, args.hold) for name in names if name not in resting), default=1)
 
 
 def check_path(cfg: Config, name: str, hold: int) -> int:
@@ -8992,6 +9267,10 @@ def main(argv: list[str] | None = None, config_path: Path = CONFIG_PATH) -> int:
         "warp", help="выход через WARP: на каком EXIT работает; off, advise, act - режим выбора пути"
     )
     warp.add_argument("mode", nargs="?", choices=WARP_MODES, help="без режима - показать состояние")
+    quarantine = commands.add_parser(
+        "quarantine", help="дать отдых заблокированному адресу EXIT: неделю к нему не обращаться; off - снять"
+    )
+    quarantine.add_argument("path", nargs="?", choices=(*names, "off"), help="без имени - показать, что в карантине")
     commands.add_parser("retest", help="проверить прямой транспорт, если туннель идёт запасным")
     transport_drill = commands.add_parser(
         "transport-drill", help="учебный переход пути на запасной транспорт и обратно"
@@ -9048,6 +9327,14 @@ def main(argv: list[str] | None = None, config_path: Path = CONFIG_PATH) -> int:
         return command_status(cfg, args)
     if args.command == "warp" and args.mode is None:
         return command_warp(cfg, args)
+    if args.command == "quarantine" and args.path is None:
+        return command_quarantine(cfg, args)
+    # Команда, которая открыла бы туннель к адресу в карантине, называет причину
+    # отказа: иначе она ответила бы «сервер не отвечает».
+    asked = getattr(args, "path", None) or (cfg.reserve if args.command in ("drill", "transport-drill") else "")
+    if args.command in ("use", "drill", "transport-drill", "check", "speed") and asked in read_quarantine(cfg):
+        print(f"{cfg.label(asked)} в карантине. Сначала: exit-path quarantine off", file=sys.stderr)
+        return 1
     # Замер идёт секунды: блокировку переключателя он не берёт, иначе проверки
     # путей на это время остановились бы.
     if args.command == "speed":
@@ -9080,6 +9367,7 @@ def main(argv: list[str] | None = None, config_path: Path = CONFIG_PATH) -> int:
             "transport-drill": command_transport_drill,
             "check": command_check,
             "warp": command_warp,
+            "quarantine": command_quarantine,
         }[args.command]
         return handler(cfg, args)
 
