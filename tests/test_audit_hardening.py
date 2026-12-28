@@ -653,7 +653,7 @@ class ExitPathDrillTests(unittest.TestCase):
         source = (ROOT / "roles" / "entry_exit_path" / "files" / "kalimera-exit-path.py").read_text(encoding="utf-8")
         drill = source[source.index("def command_transport_drill("):source.index("# --- Скорость и объём через путь ---")]
         guard = drill.index('if state["active"] == name:')
-        self.assertLess(guard, drill.index('state["paths"][name]["transport_drill_until"] = '))
+        self.assertLess(guard, drill.index('{"transport_drill_until": '))
         self.assertIn("if read_mode(cfg) in PATH_NAMES:", drill)
         self.assertIn("if not path_is_healthy(state, other):", drill)
         manage = source[source.index("def manage_transports("):source.index("def decide(")]

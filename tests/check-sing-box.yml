@@ -503,6 +503,77 @@
               представляться отпечатком firefox.
           no_log: true
 
+        # Третий транспорт (роль transit_ssh): шифрует SSH, sing-box только
+        # переносит UDP туннеля через TCP на обоих концах.
+        - name: "Третий транспорт: конфигурация EXIT"
+          ansible.builtin.template:
+            src: "{{ playbook_dir }}/../roles/transit_ssh/templates/relay-server.json.j2"
+            dest: "{{ sing_box_test_root }}/transit-ssh-server.json"
+            mode: "0600"
+          vars:
+            transit_ssh_relay_port: 20450
+            transit_ssh_material: "{{ sing_box_test_transit_material }}"
+            exit_awg_listen_port: 443
+          no_log: true
+
+        - name: "Третий транспорт: конфигурация ENTRY"
+          ansible.builtin.template:
+            src: "{{ playbook_dir }}/../roles/transit_ssh/templates/client.json.j2"
+            dest: "{{ sing_box_test_root }}/transit-ssh-client.json"
+            mode: "0600"
+          vars:
+            transit_ssh_path:
+              name: primary
+              awg_port: 443
+              local_port: 20446
+              link_port: 20456
+              uuid: "{{ sing_box_test_transit_material.uuid }}"
+          no_log: true
+
+        - name: "Третий транспорт: семантическая проверка закреплённой версией sing-box"
+          ansible.builtin.command:
+            argv:
+              - "{{ sing_box_test_root }}/package/usr/bin/sing-box"
+              - check
+              - --config
+              - "{{ sing_box_test_root }}/transit-ssh-{{ item }}.json"
+          loop:
+            - server
+            - client
+          changed_when: false
+          no_log: true
+
+        - name: "Третий транспорт: чтение сформированных конфигураций"
+          ansible.builtin.slurp:
+            src: "{{ sing_box_test_root }}/transit-ssh-{{ item }}.json"
+          loop:
+            - server
+            - client
+          register: sing_box_test_transit_ssh_raw
+          no_log: true
+
+        - name: "Третий транспорт: проверка содержимого конфигураций"
+          vars:
+            sing_box_test_ssh_server: "{{ sing_box_test_transit_ssh_raw.results[0].content | b64decode | from_json }}"
+            sing_box_test_ssh_client: "{{ sing_box_test_transit_ssh_raw.results[1].content | b64decode | from_json }}"
+          ansible.builtin.assert:
+            quiet: true
+            that:
+              - sing_box_test_ssh_server.log.disabled | bool
+              - sing_box_test_ssh_client.log.disabled | bool
+              - sing_box_test_ssh_server.inbounds[0].listen == '127.0.0.1'
+              - sing_box_test_ssh_server.route.rules | length == 2
+              - sing_box_test_ssh_server.route.rules[0].ip_cidr == ['127.0.0.1/32']
+              - sing_box_test_ssh_server.route.rules[0].port == [443]
+              - sing_box_test_ssh_server.route.rules[1].action == 'reject'
+              - sing_box_test_ssh_client.inbounds[0].listen == '127.0.0.1'
+              - sing_box_test_ssh_client.outbounds[0].server == '127.0.0.1'
+              - sing_box_test_ssh_client.outbounds[0].uuid == sing_box_test_ssh_server.inbounds[0].users[0].uuid
+            fail_msg: >-
+              Третий транспорт: приёмник на EXIT должен слушать только 127.0.0.1 и
+              принимать только пакеты туннеля, ENTRY - идти к нему через SSH.
+          no_log: true
+
         # Регрессия на баг из живого теста: клиент REALITY присылает адрес
         # назначения уже разрешённым в IP, а не именем, поэтому доменные
         # RU-правила (domain_suffix/rule_set) не срабатывают без

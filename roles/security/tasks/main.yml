@@ -1318,10 +1318,11 @@
       - >-
         (security_liveness_port | int) not in
         [ansible_port | default(22) | int, ssh_listen_port | int,
-         transit_tls_port | default(443) | int]
+         transit_tls_port | default(443) | int,
+         (transit_ssh_port | default(2222) | int) if (transit_ssh_enabled | default(false) | bool) else 0]
     fail_msg: >-
       security_liveness_port ({{ security_liveness_port }}) должен быть от 1 до
-      65535 и не совпадать с портом SSH и портом запасного транспорта.
+      65535 и не совпадать с портом SSH и портами запасных транспортов.
   when:
     - awg_node_role == 'exit'
     - security_liveness_enabled | bool

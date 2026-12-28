@@ -694,7 +694,7 @@ class RefusalTests(CombinedCase):
         return self.errors
 
     def test_feature_cannot_be_switched_on_and_off_in_one_run(self) -> None:
-        self.assertEqual(len(deploy.FEATURE_TITLES), 20)
+        self.assertEqual(len(deploy.FEATURE_TITLES), 21)
         for feature in deploy.FEATURE_TITLES:
             with self.subTest(feature=feature):
                 other = "--disable-telegram" if feature == "ru-proxy" else "--disable-ru-proxy"
@@ -702,12 +702,17 @@ class RefusalTests(CombinedCase):
                 self.assertIn(f"--enable-{feature} и --disable-{feature} нельзя указывать вместе", message)
 
     def test_standby_exit_cannot_leave_together_with_a_feature_that_needs_it(self) -> None:
-        for feature in ("fallback-transport", "loss-switch", "fastest-path", "cold-standby", "reverse-probe"):
+        for feature in ("fallback-transport", "ssh-transport", "loss-switch", "fastest-path", "cold-standby",
+                        "reverse-probe"):
             with self.subTest(feature=feature):
                 message = self.refused(f"--enable-{feature}", "--disable-standby-exit")
                 self.assertIn(f"--disable-standby-exit и --enable-{feature} нельзя указывать вместе", message)
                 self.assertIn("работает только с резервным EXIT. Уберите одну из команд", message)
                 self.assertIn(deploy.FEATURE_TITLES[feature], message)
+
+    def test_ssh_transport_cannot_come_while_the_tls_one_leaves(self) -> None:
+        message = self.refused("--enable-ssh-transport", "--disable-fallback-transport")
+        self.assertIn("--disable-fallback-transport и --enable-ssh-transport нельзя указывать вместе", message)
 
     def test_other_kinds_of_runs_still_go_alone(self) -> None:
         for separate in SEPARATE_RUNS:
@@ -789,7 +794,7 @@ class TableTests(unittest.TestCase):
     def test_every_switch_of_every_feature_is_in_the_order_once(self) -> None:
         flags = [switch.flag for switch in deploy.FEATURE_SWITCHES]
         expected = {f"--{action}-{feature}" for feature in deploy.FEATURE_TITLES for action in ("enable", "disable")}
-        self.assertEqual(len(flags), 40)
+        self.assertEqual(len(flags), 42)
         self.assertEqual(set(flags), expected)
 
     def test_features_that_others_need_come_first(self) -> None:

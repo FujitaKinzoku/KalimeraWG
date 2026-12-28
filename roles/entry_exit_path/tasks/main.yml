@@ -49,13 +49,14 @@
       - >-
         (security_liveness_port | default(4434) | int) not in
         [ssh_listen_port | default(22) | int, ansible_port | default(22) | int,
-         transit_tls_port | default(443) | int]
+         transit_tls_port | default(443) | int,
+         (transit_ssh_port | default(2222) | int) if (transit_ssh_enabled | default(false) | bool) else 0]
     fail_msg: >-
       Параметры причины отказа и смены исходного порта заданы неверно.
       entry_exit_path_source_port_range - список из двух портов, от 1024 до
       65535, первый меньше второго, например [21000, 32000]. Повтор смены порта -
       больше 420 секунд. security_liveness_port - от 1 до 65535 и не порт SSH и
-      не порт запасного транспорта.
+      не порт запасного транспорта (TLS или SSH).
   when: entry_standby_exit_enabled | default(false) | bool
 
 # Сроки смены транспорта туннеля. Неверное значение программа заменила бы

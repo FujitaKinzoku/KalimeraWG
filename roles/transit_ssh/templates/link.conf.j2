@@ -1,0 +1,28 @@
+# Управляется Ansible. Соединение SSH третьего транспорта: путь {{ transit_ssh_path.name }}.
+# Ключ пользователя передаёт systemd (kalimera-transit-ssh-link@.service).
+Host exit
+HostName {{ transit_ssh_path.address }}
+Port {{ transit_ssh_port | int }}
+User {{ transit_ssh_user }}
+HostKeyAlias transit-{{ transit_ssh_path.name }}
+UserKnownHostsFile {{ transit_ssh_config_dir }}/known_hosts
+GlobalKnownHostsFile none
+StrictHostKeyChecking yes
+UpdateHostKeys no
+IdentitiesOnly yes
+IdentityAgent none
+PreferredAuthentications publickey
+BatchMode yes
+RequestTTY no
+SessionType none
+LocalForward 127.0.0.1:{{ transit_ssh_path.link_port | int }} 127.0.0.1:{{ transit_ssh_relay_port | int }}
+ExitOnForwardFailure yes
+Compression no
+IPQoS none
+# Пока сторож на EXIT не открыл порт, попытки идут одна за другой: по их пакетам
+# сторож и узнаёт, что нужен этот транспорт.
+ConnectTimeout 10
+ConnectionAttempts 1
+ServerAliveInterval 10
+ServerAliveCountMax 3
+LogLevel ERROR

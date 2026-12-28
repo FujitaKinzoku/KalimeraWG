@@ -1800,6 +1800,7 @@ FEATURES = (
     ("fastest-path", "Выбор самого быстрого и устойчивого пути", "fastest_path", "standby", False),
     ("reverse-probe", "Обратная проверка: запросы EXIT к ENTRY", "reverse_probe", "standby", False),
     ("fallback-transport", "Запасной транспорт туннеля внутри TLS", "fallback_transport", "standby", False),
+    ("ssh-transport", "Третий транспорт туннеля внутри SSH", "ssh_transport", "fallback", False),
     ("size-masking", "Маскировка размеров пакетов", "size_masking", "", False),
     ("dns-signature", "Первый пакет в форме ответа DNS", "dns_signature", "", False),
     ("dns-via-exit", "Зарубежный DNS через резолвер EXIT", "dns_via_exit", "", False),
@@ -1820,7 +1821,8 @@ DEPLOY_CONFIRM = "Запустится deploy на все серверы кас�
 
 def feature_available(session: Session, needs: str) -> bool:
     return {"": True, "standby": session.standby, "proxy": session.proxy, "front": session.has_front,
-            "warp": session.flag("exit_warp")}[needs]
+            "warp": session.flag("exit_warp"),
+            "fallback": session.standby and session.flag("fallback_transport")}[needs]
 
 
 def feature_nodes(session: Session) -> list:
@@ -2205,6 +2207,11 @@ def build_tree(s: Session) -> Node:
                 ask=(spare_path, Ask("minutes", "На сколько минут", "number", default=5, low=3, high=240,
                                      hint="не меньше 3")),
                 show=fallback),
+            act("Учебный переход на третий транспорт (SSH)",
+                "exit-path transport-drill {path} {minutes:--minutes} --transport ssh",
+                ask=(spare_path, Ask("minutes", "На сколько минут", "number", default=5, low=3, high=240,
+                                     hint="не меньше 3")),
+                show=fallback and s.flag("ssh_transport")),
             act("Проверить прямой транспорт пути, идущего запасным", "exit-path retest", show=fallback),
             note="основной, резервный и третий EXIT" if s.third else "основной и резервный EXIT",
         ) if standby else None,

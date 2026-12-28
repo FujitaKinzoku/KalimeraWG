@@ -1,0 +1,37 @@
+[Unit]
+Description=KalimeraWG: приёмник третьего транспорта туннеля (SSH)
+# Работает, пока сторож держит открытым порт этого транспорта.
+PartOf={{ transit_ssh_socket_name }}
+{% if runtime_secrets_enabled | default(false) | bool %}
+Requires={{ runtime_secrets_service_name | default('kalimera-secrets-unlock.service') }}
+After={{ runtime_secrets_service_name | default('kalimera-secrets-unlock.service') }}
+{% endif %}
+ConditionPathExists={{ transit_ssh_server_config_path }}
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=sing-box
+Group=sing-box
+{% if runtime_secrets_enabled | default(false) | bool %}
+{# Как у остальных защищённых служб: файл читается из открытого хранилища в tmpfs. #}
+LoadCredential=transit.json:{{ runtime_secrets_runtime_root | default('/run/kalimera-secrets') }}/sing-box/{{ transit_ssh_server_config_path | basename }}
+{% else %}
+LoadCredential=transit.json:{{ transit_ssh_secret_dir }}/{{ transit_ssh_server_config_path | basename }}
+{% endif %}
+ExecStart=/usr/bin/sing-box -D {{ transit_ssh_state_dir }} -c %d/transit.json run
+Restart=on-failure
+RestartSec=2
+LimitNOFILE=65535
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+ProtectClock=true
+ProtectControlGroups=true
+ProtectKernelModules=true
+RestrictRealtime=true
+SystemCallArchitectures=native
+UMask=0077
+ReadWritePaths={{ transit_ssh_state_dir }}
+CapabilityBoundingSet=

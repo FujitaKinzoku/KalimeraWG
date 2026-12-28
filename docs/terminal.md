@@ -628,6 +628,7 @@ Telegram-токены не читаются и не выводятся. В до�
 | Третий EXIT | `--enable-third-exit` | ENTRY, EXIT |
 | Холодный резерв | `--enable-cold-standby` | ENTRY, EXIT |
 | Запасной транспорт внутри TLS | `--enable-fallback-transport` | ENTRY, EXIT |
+| Третий транспорт внутри SSH | `--enable-ssh-transport` | ENTRY, EXIT |
 | Уход с пути, который теряет пакеты | `--enable-loss-switch` | ENTRY |
 | Выбор самого быстрого пути | `--enable-fastest-path` | ENTRY |
 | Обратная проверка | `--enable-reverse-probe` | ENTRY, EXIT |

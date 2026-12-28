@@ -81,6 +81,7 @@ CONFIG = {
     "third_exit_interface": {{ terminal_summary_third_exit_interface | default('awg5') | to_json }},
     "third_exit_ssh_port": {{ terminal_summary_third_exit_ssh_port | default(22) | int | to_json }},
     "fallback_transport": {{ 'True' if (transit_tls_enabled | default(false) | bool) else 'False' }},
+    "ssh_transport": {{ 'True' if (transit_ssh_enabled | default(false) | bool) else 'False' }},
     "telegram": {{ 'True' if (awg_telegram_monitor_enabled | default(false) | bool) else 'False' }},
     "front_site": {{ 'True' if (terminal_summary_front_site | default(false) | bool) else 'False' }},
     "spare_cdn": {{ 'True' if (terminal_summary_spare_cdn | default(false) | bool) else 'False' }},
@@ -1030,7 +1031,9 @@ def path_state(state: dict, name: str) -> tuple[str, str]:
     entry = state["paths"].get(name) or {}
     active = state.get("active") == name
     delay = f" · задержка {int(entry['rtt_ms'])} мс" if entry.get("rtt_ms") is not None else ""
-    spare = " · запасной транспорт внутри TLS" if entry.get("transport") == "tls" else ""
+    spare = {"tls": " · запасной транспорт внутри TLS", "ssh": " · третий транспорт внутри SSH"}.get(
+        str(entry.get("transport")), ""
+    )
     if name in state.get("quarantine", ()):
         return "WARN", "адрес в карантине, ENTRY к нему не обращается"
     if entry.get("cold"):
@@ -1426,7 +1429,7 @@ def protection_rows() -> list[tuple[str, str, str]]:
 #   род названия (m, f или p): от него зависит слово «включён»;
 #   ключ CONFIG, в котором лежит состояние из inventory;
 #   что должно быть в каскаде до включения: standby - резервный EXIT, front - FRONT,
-#   proxy - российский прокси;
+#   proxy - российский прокси, fallback - запасной транспорт;
 #   роли серверов, которых компонент касается;
 #   принимает ли флаг команда kalimera-deploy: остальные флаги установщик
 #   принимает только при запуске ./deploy из своего каталога.
@@ -1435,6 +1438,7 @@ COMPONENTS: tuple[tuple[str, str, str, str, str, tuple[str, ...], bool], ...] = 
     ("third-exit", "Третий EXIT", "m", "cascade_third_exit", "standby", ("entry", "exit"), True),
     ("cold-standby", "Холодный резерв", "m", "cold_standby_wanted", "standby", ("entry", "exit"), True),
     ("fallback-transport", "Запасной транспорт внутри TLS", "m", "fallback_transport", "standby", ("entry", "exit"), True),
+    ("ssh-transport", "Третий транспорт внутри SSH", "m", "ssh_transport", "fallback", ("entry", "exit"), True),
     ("loss-switch", "Уход с пути, который теряет пакеты", "m", "loss_switch", "standby", ("entry",), True),
     ("fastest-path", "Выбор самого быстрого пути", "m", "fastest_path", "standby", ("entry",), True),
     ("reverse-probe", "Обратная проверка", "f", "reverse_probe", "standby", ("entry", "exit"), True),
@@ -1463,12 +1467,14 @@ def component_state(flag: str, fact: str, needs: str) -> tuple[bool, str]:
     Причина - пустая строка, когда включить можно. Условия те же, что проверяет
     установщик: вместо команды, в которой он откажет, экран называет причину.
     """
-    if needs == "standby" and not CONFIG["cascade_standby_exit"]:
+    if needs in ("standby", "fallback") and not CONFIG["cascade_standby_exit"]:
         return False, "сначала нужен резервный EXIT"
     if needs == "front" and not CONFIG["front_present"]:
         return False, "сначала нужен FRONT"
     if needs == "proxy" and not CONFIG["proxy_configured"]:
         return False, "сначала нужен российский прокси"
+    if needs == "fallback" and not CONFIG["fallback_transport"]:
+        return False, "сначала нужен запасной транспорт внутри TLS"
     if needs == "warp" and not CONFIG["exit_warp"]:
         return False, "сначала нужен выход через WARP"
     if flag == "cold-standby":
@@ -1859,6 +1865,7 @@ def command_catalogue() -> list[tuple[str, list[tuple[str, str]]]]:
             ("--enable-fastest-path | --disable-…", "выбор самого быстрого и устойчивого пути", standby),
             ("--enable-reverse-probe | --disable-…", "обратная проверка: запросы EXIT к ENTRY", standby),
             ("--enable-fallback-transport | --disable-…", "запасной транспорт туннеля внутри TLS", entry),
+            ("--enable-ssh-transport | --disable-…", "третий транспорт туннеля внутри SSH", entry),
             ("--enable-size-masking | --disable-…", "маскировка размеров пакетов", entry),
             ("--enable-dns-signature | --disable-…", "первый пакет в форме ответа DNS", entry),
             ("--enable-dns-via-exit | --disable-…", "зарубежный DNS через резолвер EXIT", entry),
@@ -1932,7 +1939,7 @@ MENU_KEYS = (
     "role", "release", "entry_host", "exit_host", "front_host", "standby_exit_host", "third_exit_host", "front_present",
     "front_direct_enabled", "front_cdn_enabled", "standby_exit", "cascade_standby_exit", "cascade_third_exit",
     "cold_standby",
-    "proxy_configured", "proxy_selected", "legacy_available", "mobile_available", "fallback_transport",
+    "proxy_configured", "proxy_selected", "legacy_available", "mobile_available", "fallback_transport", "ssh_transport",
     "telegram", "front_site", "spare_cdn", "bucket_channel", "named_profile", "exit_warp", "warp_zero_trust", "reverse_probe", "soax_auto", "proxy_refusal_fallback",
     "loss_switch", "fastest_path", "size_masking", "dns_signature", "dns_via_exit", "exit_position",
 )

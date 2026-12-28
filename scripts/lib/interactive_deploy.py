@@ -5521,6 +5521,13 @@ def exit_ssh_port_problem(settings: dict, current_port: int, managed_port: int, 
             f"({tls_port}): сторож транспорта закрыл бы SSH. "
             "Выберите другой управляемый SSH-порт."
         )
+    ssh_transport_port = port_of("transit_ssh_port", TRANSIT_SSH_PORT)
+    if settings.get("transit_ssh_enabled") and ssh_transport_port in ports:
+        return (
+            f"Порт SSH {title} совпадает с портом третьего транспорта туннеля "
+            f"({ssh_transport_port}): сторож транспорта закрыл бы SSH. "
+            "Выберите другой управляемый SSH-порт."
+        )
     liveness_port = port_of("security_liveness_port", SECURITY_LIVENESS_PORT)
     if settings.get("security_liveness_enabled", True) is not False and liveness_port in ports:
         return (
@@ -6220,12 +6227,7 @@ def enable_third_exit(
         vault_updates["vault_exit_third_become_password"] = server.password
     if tls_name:
         material = dict(read_production_vault(production, vault_password).get(TRANSIT_TLS_VAULT_KEY) or {})
-        private_key, certificate = transit_tls_certificate(tls_name)
-        material[THIRD_EXIT_HOST] = {
-            "uuid": str(uuid.uuid4()),
-            "certificate": certificate,
-            "private_key": private_key,
-        }
+        material[THIRD_EXIT_HOST] = transit_material(tls_name, all_vars)
         vault_updates[TRANSIT_TLS_VAULT_KEY] = material
     # Vault и файлы inventory встают на место вместе, как у резервного EXIT.
     writes = InventoryWrites()
@@ -6426,8 +6428,47 @@ def transit_tls_certificate(name: str) -> tuple[str, str]:
     return key_pem, certificate.public_bytes(serialization.Encoding.PEM).decode("ascii")
 
 
-def fallback_transport_in_use(entry_vars: dict) -> list[str]:
-    """Пути, чей туннель сейчас идёт запасным транспортом (по файлу переключателя)."""
+def transit_ssh_keys() -> dict[str, str]:
+    """Ключи третьего транспорта (SSH) одного EXIT: его сервера и ENTRY.
+
+    К ключу управления каскадом отношения не имеют: войти с ними на сервер нельзя,
+    отдельный sshd пускает по ним только к приёмнику туннеля.
+    """
+    from cryptography.hazmat.primitives.asymmetric import ed25519
+
+    keys: dict[str, str] = {}
+    for owner in ("host", "client"):
+        key = ed25519.Ed25519PrivateKey.generate()
+        keys[f"ssh_{owner}_key"] = key.private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.OpenSSH,
+            serialization.NoEncryption(),
+        ).decode("ascii")
+        keys[f"ssh_{owner}_public"] = key.public_key().public_bytes(
+            serialization.Encoding.OpenSSH,
+            serialization.PublicFormat.OpenSSH,
+        ).decode("ascii")
+    return keys
+
+
+def transit_material(name: str, all_vars: dict) -> dict[str, str]:
+    """Что запасные транспорты одного EXIT хранят в Vault. У нового сервера всё своё."""
+    private_key, certificate = transit_tls_certificate(name)
+    material = {
+        "uuid": str(uuid.uuid4()),
+        "certificate": certificate,
+        "private_key": private_key,
+    }
+    if all_vars.get("transit_ssh_enabled"):
+        material.update(transit_ssh_keys())
+    return material
+
+
+def fallback_transport_in_use(entry_vars: dict, only: str = "") -> list[str]:
+    """Пути, чей туннель сейчас идёт запасным транспортом (по файлу переключателя).
+
+    only - имя одного транспорта; без него - любой, кроме прямого.
+    """
     state_dir = Path(str(entry_vars.get("entry_exit_path_state_dir") or "/run/kalimera-exit-path"))
     try:
         state = json.loads((state_dir / "state.json").read_text(encoding="utf-8"))
@@ -6439,7 +6480,8 @@ def fallback_transport_in_use(entry_vars: dict) -> list[str]:
     return [
         name
         for name, entry in paths.items()
-        if isinstance(entry, dict) and entry.get("transport") not in (None, "awg")
+        if isinstance(entry, dict)
+        and (entry.get("transport") == only if only else entry.get("transport") not in (None, "awg"))
     ]
 
 
@@ -6551,12 +6593,7 @@ def enable_fallback_transport(
 
     material: dict[str, dict[str, str]] = {}
     for host, _title in servers:
-        private_key, certificate = transit_tls_certificate(names[host])
-        material[host] = {
-            "uuid": str(uuid.uuid4()),
-            "certificate": certificate,
-            "private_key": private_key,
-        }
+        material[host] = transit_material(names[host], all_vars)
     # Сертификаты в Vault, имена серверов и признак транспорта встают на место вместе.
     writes = InventoryWrites()
     writes.vault(production, vault_password, {TRANSIT_TLS_VAULT_KEY: material})
@@ -6884,10 +6921,12 @@ def disable_fallback_transport(production: Path, vault_password: Path) -> bool:
             "Туннель сейчас идёт запасным транспортом, выключение оборвало бы его. "
             "Сначала верните прямой транспорт: exit-path retest, затем exit-path status"
         )
+    if all_vars.get("transit_ssh_enabled"):
+        print("Вместе с ним выключится и третий транспорт (SSH): он работает только в паре.")
     if not prompt_bool("Выключить запасной транспорт туннеля", False):
         print("Запасной транспорт оставлен включённым.")
         raise SystemExit(0)
-    for key in ("transit_tls_enabled", "transit_tls_port"):
+    for key in ("transit_tls_enabled", "transit_tls_port", *TRANSIT_SSH_KEYS):
         all_vars.pop(key, None)
     # Файлы встают на место вместе: с убранным признаком транспорта и оставшимися
     # именами и сертификатами повтор команды отвечал бы «выключать нечего».
@@ -6904,6 +6943,114 @@ def disable_fallback_transport(production: Path, vault_password: Path) -> bool:
     inventory_updated(
         "Production inventory обновлён: запасной транспорт выключен; службы и сторожа "
         "транспорта на серверах снимет текущий deploy."
+    )
+    return True
+
+
+TRANSIT_SSH_KEYS = ("transit_ssh_enabled", "transit_ssh_port")
+TRANSIT_SSH_PORT = 2222
+TRANSIT_SSH_PANEL = [
+    "Тот же туннель AmneziaWG внутри SSH. Последний в очереди: до него доходит,",
+    "только если не проходят ни UDP, ни TLS, а SSH проходит. Пока он не нужен,",
+    "порт на EXIT закрыт и не слушает.",
+    "На EXIT это отдельный sshd без прав root, со своим портом и ключом: войти",
+    "через него на сервер нельзя. Настройки основного SSH не меняются.",
+]
+
+
+def transit_ssh_port_problem(port: int, all_vars: dict, exit_hosts: dict) -> str:
+    """Почему порт не подходит третьему транспорту; пустая строка - подходит."""
+    if port == 22:
+        return (
+            "TCP-порт 22 не подходит: новый сервер до первой установки принимает SSH на нём, а "
+            "сторож транспорта закрыл бы его для ENTRY"
+        )
+    ssh_ports = {
+        int(values.get(key) or 0)
+        for values in exit_hosts.values()
+        if isinstance(values, dict)
+        for key in ("ansible_port", "ssh_listen_port", "security_previous_ssh_port")
+    }
+    if port in ssh_ports:
+        return f"TCP-порт {port} занят SSH на EXIT: сторож транспорта закрыл бы управление сервером"
+    if port == int(all_vars.get("transit_tls_port", 443)):
+        return f"TCP-порт {port} занят запасным транспортом (TLS)"
+    if port == int(all_vars.get("security_liveness_port") or SECURITY_LIVENESS_PORT):
+        return f"TCP-порт {port} занят проверкой адреса сервера"
+    return ""
+
+
+def enable_ssh_transport(production: Path, vault_password: Path) -> bool:
+    """Включить третий транспорт туннеля: внутри SSH (docs/fallback-transport.md)."""
+    hosts_path = production / "hosts.yml"
+    all_path = production / "group_vars" / "all" / "main.yml"
+    if not hosts_path.is_file() or not all_path.is_file() or not vault_password.is_file():
+        fail("Для включения третьего транспорта нужны production inventory и пароль Vault")
+    all_vars = load_yaml(all_path)
+    if all_vars.get("transit_ssh_enabled"):
+        print("Третий транспорт (SSH) уже включён; повторное включение не требуется.")
+        return False
+    if not all_vars.get("transit_tls_enabled"):
+        fail(
+            "Третий транспорт (SSH) пробуется после запасного (TLS) и пользуется его "
+            "сторожем. Сначала: kalimera-deploy --resume --enable-fallback-transport"
+        )
+    exit_hosts = load_yaml(hosts_path)["all"]["children"]["exit"]["hosts"]
+    material = read_production_vault(production, vault_password).get(TRANSIT_TLS_VAULT_KEY)
+    if not isinstance(material, dict) or any(host not in material for host in exit_hosts):
+        fail("В Vault нет параметров запасного транспорта для всех EXIT: выполните kalimera-deploy --resume")
+    ui_panel("ТРЕТИЙ ТРАНСПОРТ ТУННЕЛЯ ENTRY - EXIT: SSH", TRANSIT_SSH_PANEL, "cyan")
+    port = prompt_port("TCP-порт третьего транспорта на EXIT", TRANSIT_SSH_PORT)
+    problem = transit_ssh_port_problem(port, all_vars, exit_hosts)
+    if problem:
+        fail(problem + ". Выберите другой порт.")
+    writes = InventoryWrites()
+    writes.vault(production, vault_password, {
+        TRANSIT_TLS_VAULT_KEY: {host: {**values, **transit_ssh_keys()} for host, values in material.items()}
+    })
+    all_vars["transit_ssh_enabled"] = True
+    all_vars["transit_ssh_port"] = port
+    writes.yaml_write(all_path, all_vars)
+    writes.apply()
+    inventory_updated(
+        "Production inventory обновлён: третий транспорт туннеля (SSH) включён; серверы "
+        "настроит текущий deploy."
+    )
+    return True
+
+
+def disable_ssh_transport(production: Path, vault_password: Path) -> bool:
+    """Выключить третий транспорт: остаются прямой и запасной (TLS)."""
+    all_path = production / "group_vars" / "all" / "main.yml"
+    entry_path = production / "group_vars" / "entry.yml"
+    if not all_path.is_file() or not vault_password.is_file():
+        fail("Для выключения третьего транспорта нужны production inventory и пароль Vault")
+    all_vars = load_yaml(all_path)
+    if not all_vars.get("transit_ssh_enabled"):
+        print("Третий транспорт (SSH) не включён: выключать нечего.")
+        return False
+    if fallback_transport_in_use(load_yaml(entry_path) if entry_path.is_file() else {}, "ssh"):
+        fail(
+            "Туннель сейчас идёт внутри SSH, выключение оборвало бы его. Сначала верните "
+            "прямой транспорт: exit-path retest, затем exit-path status"
+        )
+    if not prompt_bool("Выключить третий транспорт туннеля (SSH)", False):
+        print("Третий транспорт оставлен включённым.")
+        raise SystemExit(0)
+    for key in TRANSIT_SSH_KEYS:
+        all_vars.pop(key, None)
+    writes = InventoryWrites()
+    writes.yaml_write(all_path, all_vars)
+    material = read_production_vault(production, vault_password).get(TRANSIT_TLS_VAULT_KEY)
+    if isinstance(material, dict):
+        writes.vault(production, vault_password, {TRANSIT_TLS_VAULT_KEY: {
+            host: {key: value for key, value in values.items() if not key.startswith("ssh_")}
+            for host, values in material.items()
+        }})
+    writes.apply()
+    inventory_updated(
+        "Production inventory обновлён: третий транспорт (SSH) выключен; его службы и ключи "
+        "на серверах снимет текущий deploy."
     )
     return True
 
@@ -8510,12 +8657,7 @@ def replace_exit(
             }
     if tls_enabled:
         material = dict(vault.get(TRANSIT_TLS_VAULT_KEY) or {})
-        private_key, certificate = transit_tls_certificate(tls_name)
-        material[slot.host] = {
-            "uuid": str(uuid.uuid4()),
-            "certificate": certificate,
-            "private_key": private_key,
-        }
+        material[slot.host] = transit_material(tls_name, all_vars)
         vault_updates[TRANSIT_TLS_VAULT_KEY] = material
     # Пароль sudo нужен только пользователю не root, у которого sudo его спрашивает.
     keep_become = new_user != "root" and bool(new_password)
@@ -12926,6 +13068,12 @@ def show_deployment_summary(production: Path) -> None:
             f"TLS по TCP/{all_vars.get('transit_tls_port', 443)}; закрыт, пока работает прямой"
             if all_vars.get("transit_tls_enabled")
             else "нет · --enable-fallback-transport",
+        ),
+        (
+            "Третий транспорт",
+            f"SSH по TCP/{all_vars.get('transit_ssh_port', TRANSIT_SSH_PORT)}; пробуется последним"
+            if all_vars.get("transit_ssh_enabled")
+            else ("нет · --enable-ssh-transport" if all_vars.get("transit_tls_enabled") else "нет"),
         ),
         (
             "Уход с теряющего пути",
@@ -17681,6 +17829,7 @@ FEATURE_TITLES = {
     "standby-exit": "резервный EXIT",
     "third-exit": "третий EXIT",
     "fallback-transport": "запасной транспорт туннеля",
+    "ssh-transport": "третий транспорт туннеля (SSH)",
     "loss-switch": "уход с теряющего пути",
     "fastest-path": "выбор самого быстрого пути",
     "cold-standby": "холодный резерв",
@@ -17701,7 +17850,8 @@ FEATURE_TITLES = {
 }
 # Функции, которые работают только с резервным EXIT.
 FEATURES_NEEDING_STANDBY_EXIT = (
-    "third-exit", "fallback-transport", "loss-switch", "fastest-path", "cold-standby", "reverse-probe",
+    "third-exit", "fallback-transport", "ssh-transport", "loss-switch", "fastest-path", "cold-standby",
+    "reverse-probe",
 )
 
 
@@ -17743,6 +17893,7 @@ FEATURE_SWITCHES: tuple[FeatureSwitch, ...] = (
     FeatureSwitch("--disable-cold-standby", lambda production, _vault: set_cold_standby(production, False)),
     FeatureSwitch("--disable-loss-switch", lambda production, _vault: set_loss_switch(production, False)),
     FeatureSwitch("--disable-fastest-path", lambda production, _vault: set_fastest_path(production, False)),
+    FeatureSwitch("--disable-ssh-transport", lambda production, vault: disable_ssh_transport(production, vault)),
     FeatureSwitch(
         "--disable-fallback-transport",
         lambda production, vault: disable_fallback_transport(production, vault),
@@ -17756,6 +17907,8 @@ FEATURE_SWITCHES: tuple[FeatureSwitch, ...] = (
         "--enable-fallback-transport",
         lambda production, vault: enable_fallback_transport(production, vault),
     ),
+    # После запасного транспорта: третий пользуется его сторожем и ключами.
+    FeatureSwitch("--enable-ssh-transport", lambda production, vault: enable_ssh_transport(production, vault)),
     FeatureSwitch("--enable-loss-switch", lambda production, _vault: set_loss_switch(production, True)),
     FeatureSwitch("--enable-fastest-path", lambda production, _vault: set_fastest_path(production, True)),
     FeatureSwitch("--enable-cold-standby", lambda production, _vault: set_cold_standby(production, True)),
@@ -17832,6 +17985,11 @@ def feature_switch_conflict(flags: list[str]) -> str:
         return (
             "--disable-exit-warp и --enable-warp-zero-trust нельзя указывать вместе: Zero Trust - "
             "учётная запись WireGuard выхода через WARP. Уберите одну из команд"
+        )
+    if {"--enable-ssh-transport", "--disable-fallback-transport"} <= chosen:
+        return (
+            "--disable-fallback-transport и --enable-ssh-transport нельзя указывать вместе: транспорт "
+            "внутри SSH включается только вместе с запасным транспортом внутри TLS. Уберите одну из команд"
         )
     if "--disable-standby-exit" in chosen:
         for feature in FEATURES_NEEDING_STANDBY_EXIT:
@@ -18115,6 +18273,14 @@ def report_feature_completion(runs: list[argparse.Namespace]) -> bool:
                 "Запасной транспорт туннеля выключен, каскад проверен. На EXIT остался "
                 "один прямой транспорт."
             )
+        elif args.enable_ssh_transport:
+            print(
+                "Третий транспорт туннеля (SSH) установлен, каскад проверен. Он закрыт и пробуется, "
+                "только если не проходят ни UDP, ни TLS. Проверка на резервном пути: exit-path "
+                "transport-drill --transport ssh. Описание: docs/fallback-transport.md."
+            )
+        elif args.disable_ssh_transport:
+            print("Третий транспорт туннеля (SSH) выключен, каскад проверен.")
         elif args.enable_front_site:
             print(
                 "Сайт в корне FRONT включён, каскад проверен. Откройте в браузере "
@@ -18536,6 +18702,19 @@ def run_installer() -> None:
         "--disable-fallback-transport",
         action="store_true",
         help="при --resume выключить запасной транспорт туннеля ENTRY - EXIT",
+    )
+    parser.add_argument(
+        "--enable-ssh-transport",
+        action="store_true",
+        help=(
+            "при --resume включить третий транспорт туннеля ENTRY - EXIT (внутри SSH): "
+            "пробуется последним, когда не проходят ни UDP, ни TLS"
+        ),
+    )
+    parser.add_argument(
+        "--disable-ssh-transport",
+        action="store_true",
+        help="при --resume выключить третий транспорт туннеля (SSH)",
     )
     parser.add_argument(
         "--enable-ru-proxy",
@@ -19190,6 +19369,8 @@ def run_installer() -> None:
             ("--disable-third-exit", args.disable_third_exit),
             ("--enable-fallback-transport", args.enable_fallback_transport),
             ("--disable-fallback-transport", args.disable_fallback_transport),
+            ("--enable-ssh-transport", args.enable_ssh_transport),
+            ("--disable-ssh-transport", args.disable_ssh_transport),
             ("--enable-front-site", args.enable_front_site),
             ("--disable-front-site", args.disable_front_site),
             ("--enable-spare-cdn", args.enable_spare_cdn),
@@ -19553,6 +19734,10 @@ def run_installer() -> None:
             enable_fallback_transport(production, vault_password)
         if args.disable_fallback_transport:
             disable_fallback_transport(production, vault_password)
+        if args.enable_ssh_transport:
+            enable_ssh_transport(production, vault_password)
+        if args.disable_ssh_transport:
+            disable_ssh_transport(production, vault_password)
         if args.enable_front_site:
             enable_front_site(production)
         if args.disable_front_site:

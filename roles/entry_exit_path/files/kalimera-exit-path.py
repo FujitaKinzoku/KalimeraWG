@@ -943,6 +943,10 @@ def empty_state(names: tuple[str, ...] = (PRIMARY, STANDBY)) -> dict:
                 "retest_at": 0,
                 "retest_now": False,
                 "transport_drill_until": 0,
+                # Какой транспорт проверяет учение и с какого путь ушёл проверять
+                # прямой (choose_transport).
+                "transport_drill": "",
+                "retest_from": "",
                 # Когда проверка адреса сервера напрямую в последний раз молчала,
                 # пока путь не отвечал на прямом транспорте (молчанием считаются
                 # две проверки подряд), и когда молчала последняя, если после неё
@@ -1908,10 +1912,10 @@ def command_warp(cfg: Config, args: argparse.Namespace) -> int:
 
 # --- Транспорт туннеля ---
 #
-# Туннель до EXIT идёт одним из транспортов: напрямую по UDP либо внутри TLS по
-# TCP. На EXIT открыт только один; сторож транспорта открывает тот, в который
-# ENTRY стучится, когда открытый молчит. Поэтому ENTRY достаточно направить
-# туннель в нужный транспорт и подождать.
+# Туннель до EXIT идёт одним из транспортов: напрямую по UDP, внутри TLS по TCP
+# или, если он включён, внутри SSH. На EXIT открыт только один; сторож транспорта
+# открывает тот, в который ENTRY стучится, когда открытый молчит. Поэтому ENTRY
+# достаточно направить туннель в нужный транспорт и подождать.
 #
 #   * путь перестал отвечать - через transport_fail_seconds пробуется следующий
 #     транспорт; только что выбранному даётся transport_trial_seconds;
@@ -1927,7 +1931,8 @@ def command_warp(cfg: Config, args: argparse.Namespace) -> int:
 #     транспорте, хотя UDP никто не закрывал;
 #   * путь на запасном транспорте время от времени проверяет прямой: пока не
 #     несёт трафик - каждые transport_retest_seconds, иначе в назначенный час
-#     или по команде exit-path retest, потому что проверка прерывает связь;
+#     или по команде exit-path retest, потому что проверка прерывает связь.
+#     Прямой не ответил - путь возвращается на тот транспорт, с которого ушёл;
 #   * путь с трафиком проверяет прямой и раньше назначенного часа, когда прямой
 #     транспорт снова заработал у другого пути, потерявшего его в то же время
 #     (см. early_retest);
@@ -2170,7 +2175,9 @@ def choose_transport(cfg: Config, state: dict, name: str, now: int) -> tuple[str
     # Учебный переход держит запасной транспорт до конца учения, даже если тот
     # не отвечает: иначе учение не показало бы, что он не работает.
     if int(entry.get("transport_drill_until") or 0) > now:
-        return names[1], (REASON_TRANSPORT_DRILL if current != names[1] else "")
+        drilled = entry.get("transport_drill")
+        wanted = drilled if drilled in names[1:] else names[1]
+        return wanted, (REASON_TRANSPORT_DRILL if current != wanted else "")
     if int(entry["fail"]) > 0:
         # Сроки считаются по проверкам, которые действительно шли: у пути
         # холодного резерва - с момента, когда его туннель снова открыли.
@@ -2185,6 +2192,12 @@ def choose_transport(cfg: Config, state: dict, name: str, now: int) -> tuple[str
             # Адрес сервера тоже молчит: запасной транспорт до него не дойдёт.
             if direct_hold_left(cfg, state, name, now) > 0:
                 return current, ""
+            # Проверка прямого не удалась: путь возвращается на тот транспорт, на
+            # котором работал. По порядку следующим был бы второй, и путь, ушедший
+            # с него на третий, терял бы на каждой проверке ещё две с половиной минуты.
+            origin = entry.get("retest_from")
+            if current == names[0] and not entry.get("transport_ok") and origin in names[1:]:
+                return origin, "путь не отвечает"
             return names[(names.index(current) + 1) % len(names)], "путь не отвечает"
         return current, ""
     if current != names[0]:
@@ -2427,7 +2440,7 @@ def manage_transports(cfg: Config, state: dict, now: int) -> None:
         if target != entry["transport"]:
             previous = entry["transport"]
             # Отвечал ли путь на прежнем транспорте. Когда сервер выключен, путь
-            # по кругу пробует оба транспорта и ни на одном не отвечает: такие
+            # по кругу пробует все транспорты и ни на одном не отвечает: такие
             # смены в Telegram не идут, иначе уведомление приходило бы каждые
             # одну-три минуты, пока сервер не вернётся.
             previous_worked = bool(entry.get("transport_ok"))
@@ -2456,6 +2469,7 @@ def manage_transports(cfg: Config, state: dict, now: int) -> None:
             # за которое сторож на EXIT снова его откроет.
             if reason in (REASON_RETEST, REASON_EARLY_RETEST, REASON_TRANSPORT_DRILL_END):
                 entry["trial_until"] = now + 2 * cfg.transport_trial_seconds + 60
+            entry["retest_from"] = previous if reason in (REASON_RETEST, REASON_EARLY_RETEST) else ""
             # Устойчивость пути считается заново: на новом транспорте он ещё не отвечал.
             entry.update(
                 {
@@ -3895,10 +3909,11 @@ def spread(low: int, high: int) -> int:
 
 def cold_window(cfg: Config, name: str) -> int:
     """Сколько секунд длится проверка туннеля, если путь не отвечает."""
-    if cfg.transports(name):
-        # Попытка на одном транспорте, переход на другой и время, за которое
-        # сторож на EXIT его откроет.
-        return 2 * cfg.transport_trial_seconds + 60
+    transports = cfg.transports(name)
+    if transports:
+        # Попытка на каждом транспорте и время, за которое сторож на EXIT его
+        # откроет.
+        return len(transports) * cfg.transport_trial_seconds + 60
     return COLD_WINDOW_SECONDS
 
 
@@ -8950,6 +8965,15 @@ def command_transport_drill(cfg: Config, args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
         return 1
+    spare = cfg.transport_names(name)[1:]
+    target = getattr(args, "transport", "") or spare[0]
+    if target not in spare:
+        print(
+            "Третий транспорт (SSH) не включён: kalimera-deploy --resume --enable-ssh-transport."
+            if target == "ssh" else "Этот транспорт не включён.",
+            file=sys.stderr,
+        )
+        return 1
     seconds = (args.minutes or 5) * 60
     # Во время deploy транспорт не меняется: учение не началось бы, а его срок
     # истёк бы впустую.
@@ -8989,20 +9013,23 @@ def command_transport_drill(cfg: Config, args: argparse.Namespace) -> int:
                 file=sys.stderr,
             )
             return 1
-    state["paths"][name]["transport_drill_until"] = int(time.time()) + seconds
+    state["paths"][name].update(
+        {"transport_drill_until": int(time.time()) + seconds, "transport_drill": target}
+    )
     write_state(cfg, state)
     state = tick(cfg)
     carries = state["active"] == name
+    where = cfg.transport_label(name, target)
     print(
         f"{cfg.label(name)}: учебный переход на запасной транспорт на {format_age(seconds)}. "
-        "Сторож на EXIT откроет его через полторы-две минуты; затем путь ответит внутри TLS. "
+        f"Сторож на EXIT откроет его через полторы-две минуты; затем путь ответит {where}. "
         + (
             "Этот путь несёт трафик: на время перехода трафик уйдёт на другой сервер. "
             if carries
             else "Трафик идёт через другой сервер и переход не заметит. "
         )
-        + "Ход: exit-path status; на EXIT: transport-guard status. Когда путь ответит внутри "
-        f"TLS, проверьте объём: exit-path speed {name}. Возврат произойдёт сам."
+        + f"Ход: exit-path status; на EXIT: transport-guard status. Когда путь ответит {where}, "
+        f"проверьте объём: exit-path speed {name}. Возврат произойдёт сам."
     )
     return 0
 
@@ -9280,6 +9307,10 @@ def main(argv: list[str] | None = None, config_path: Path = CONFIG_PATH) -> int:
         help="без имени - путь, который в резерве" if two else "без имени - первый резерв",
     )
     transport_drill.add_argument("--minutes", type=int, default=0, help="длительность, минут")
+    transport_drill.add_argument(
+        "--transport", choices=("tls", "ssh"), default="",
+        help="какой запасной транспорт проверить; без ключа - первый из них",
+    )
     speed = commands.add_parser(
         "speed", help="скорость через путь: замер через туннель, как у службы выбора пути"
     )

@@ -515,7 +515,8 @@ class RoleTests(unittest.TestCase):
         heal = (ROOT / "roles" / "health" / "templates" / "awg-self-heal.sh.j2").read_text(encoding="utf-8")
         for label in re.findall(r"^check '([^']*сторож[^']*)'", health, flags=re.MULTILINE):
             self.assertIn(f"'{label}')", heal, label)
-        self.assertIn("kalimera-transit-tls.service|kalimera-transit-tls@*.service)", heal)
+        self.assertIn("kalimera-transit-tls.service|kalimera-transit-tls@*.service|kalimera-transit-ssh*.service|"
+                      "kalimera-transit-ssh.socket)", heal)
         # Самовосстановление не запускает службу закрытого транспорта.
         self.assertIn('plan_action="unit_reset:$1"', heal)
 

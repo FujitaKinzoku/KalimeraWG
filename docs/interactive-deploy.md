@@ -1042,11 +1042,11 @@ kalimera-deploy --resume --enable-standby-exit --enable-loss-switch --enable-rev
 kalimera-deploy --resume --disable-fallback-transport --disable-standby-exit
 ```
 
-Объединяются команды `--enable-...` и `--disable-...` семнадцати функций:
-`standby-exit`, `third-exit`, `fallback-transport`, `loss-switch`, `fastest-path`, `cold-standby`,
+Объединяются команды `--enable-...` и `--disable-...` двадцати одной функции:
+`standby-exit`, `third-exit`, `fallback-transport`, `ssh-transport`, `loss-switch`, `fastest-path`, `cold-standby`,
 `reverse-probe`, `size-masking`, `dns-signature`, `dns-via-exit`, `exit-warp`,
 `warp-zero-trust`, `ru-proxy`, `soax-auto`, `proxy-refusal-fallback`, `telegram`,
-`front-site`. Порядок команд в строке значения не имеет.
+`front-site`, `spare-cdn`, `bucket-channel`, `named-profile`. Порядок команд в строке значения не имеет.
 Одна команда работает как раньше, с одним отличием: `--enable-mobile`, `--summary`
 и `--terminal-only` больше не совмещаются ни с одной командой `--enable-...` или
 `--disable-...`. Раньше часть таких сочетаний принималась; теперь они выполняются
@@ -1089,10 +1089,11 @@ kalimera-deploy --resume --disable-fallback-transport --disable-standby-exit
 | Порядок | Команды | Что спрашивается |
 |---|---|---|
 | 1 | `--disable-reverse-probe`, `--disable-cold-standby`, `--disable-loss-switch`, `--disable-fastest-path` | ничего |
-| 2 | `--disable-fallback-transport` | подтверждение |
+| 2 | `--disable-ssh-transport`, `--disable-fallback-transport` | подтверждение |
 | 3 | `--disable-third-exit`, `--disable-standby-exit` | подтверждение |
 | 4 | `--enable-standby-exit`, `--enable-third-exit` | адрес, пользователь, текущий и новый SSH-порт, пароль SSH либо, после Enter, файл закрытого ключа; если маршрут до сервера теряет пакеты - подтверждение; для третьего EXIT при включённом запасном транспорте - его имя |
 | 5 | `--enable-fallback-transport` | TCP-порт и имя каждого EXIT |
+| 5a | `--enable-ssh-transport` | TCP-порт |
 | 6 | `--enable-loss-switch`, `--enable-fastest-path`, `--enable-cold-standby`, `--enable-reverse-probe` | ничего |
 | 7 | `--enable-size-masking`, `--disable-size-masking` | подтверждение |
 | 8 | `--enable-dns-signature`, `--disable-dns-signature` | подтверждение |
@@ -1115,7 +1116,9 @@ kalimera-deploy --resume --disable-fallback-transport --disable-standby-exit
 Какие сочетания отклоняются до первого вопроса:
 
 - `--enable-X` вместе с `--disable-X` одной и той же функции;
-- `--disable-standby-exit` вместе с `--enable-fallback-transport`,
+- `--disable-fallback-transport` вместе с `--enable-ssh-transport`: транспорт
+  внутри SSH работает только вместе с запасным;
+- `--disable-standby-exit` вместе с `--enable-fallback-transport`, `--enable-ssh-transport`,
   `--enable-loss-switch`, `--enable-fastest-path`, `--enable-cold-standby`,
   `--enable-third-exit` или `--enable-reverse-probe`: эти функции работают только с резервным EXIT;
 - `--disable-ru-proxy` вместе с `--enable-proxy-refusal-fallback`: обход отказов
