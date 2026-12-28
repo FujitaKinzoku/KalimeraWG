@@ -882,6 +882,7 @@ VLESS_PATHS = {
     "EXPORT_DIR": "/run/kalimera-vless-exports",
     "BUCKET_CONFIG": "/usr/local/etc/xray/bucket.json",
     "BUCKET_WINDOW_FILE": "/usr/local/etc/xray/bucket-window.json",
+    "DOMAIN_ORDER_FILE": "/usr/local/etc/xray/vless-domains.json",
 }
 # The demo FRONT has a spare CDN and the emergency channel through an S3 bucket (cold reserve,
 # switched on by a command: front_bucket_wake keeps the role default).

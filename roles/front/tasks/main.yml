@@ -31,6 +31,7 @@
       - front_spare_cdn_domains is not string
       - front_spare_cdn_domains | length <= 6
       - front_spare_cdn_domains | unique | length == front_spare_cdn_domains | length
+      - front_vless_domain_order_path is match('^/')
       - (front_spare_cdn_domains | length == 0) or ('cdn' in front_access_modes)
       - (front_spare_cdn_domains | select('match', '^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?([.][A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+$') | list | length) == (front_spare_cdn_domains | length)
       - front_spare_cdn_domains | intersect([front_cdn_domain, front_origin_domain]) | length == 0
@@ -305,7 +306,7 @@
     # В запуске с автоматическим откатом (FRONT_CDN_CHECK_REQUIRED=1) проверка
     # обязательна и на работавшем FRONT: иначе обновление применялось бы и тут же
     # откатывалось проверкой в конце deploy.
-    if [[ "${FRONT_CDN_CHECK_REQUIRED:-0}" != 1 ]] && python3 -I -c 'import json, sys; saved = json.load(open(sys.argv[2], "rb")); sys.exit(not ("cdn" in saved["access_modes"] and saved["domains"]["cdn"] == sys.argv[1]))' \
+    if [[ "${FRONT_CDN_CHECK_REQUIRED:-0}" != 1 ]] && python3 -I -c 'import json, sys; saved = json.load(open(sys.argv[2], "rb")); sys.exit(not ("cdn" in saved["access_modes"] and sys.argv[1] in [saved["domains"]["cdn"], *(saved.get("spare_cdn") or {}).get("domains", [])]))' \
         "$domain" "${FRONT_CLIENT_SETTINGS:-}" 2>/dev/null; then
       exit 3
     fi

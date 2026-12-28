@@ -98,7 +98,7 @@ class QueueTests(SpareCase):
 
     def test_front_does_not_probe_the_queue(self) -> None:
         template = (ROOT / "roles/health/templates/awg-health.sh.j2").read_text(encoding="utf-8")
-        self.assertIn("{% for spare_domain in (front_spare_cdn_domains | default([]))[:2] %}", template)
+        self.assertIn('for spare_domain in "${front_cdn_names[@]:1:2}"; do', template)
         checks = next(task for task in yaml.safe_load((ROOT / "roles/front/tasks/main.yml").read_text(encoding="utf-8"))
                       if "front_spare_cdn_domains | length <=" in str(task))
         self.assertIn(f"front_spare_cdn_domains | length <= {deploy.SPARE_CDN_LIST_MAX}",
@@ -266,13 +266,12 @@ class ColdTests(SpareCase):
 
     def test_front_sends_no_probe_through_a_cold_spare(self) -> None:
         cold = health_block(front_spare_cdn_domains=[SPARE], front_spare_cdn_auto=False)
-        self.assertNotIn(SPARE, cold)
         self.assertNotIn("запасной CDN", cold)
+        # Какие домены проверяются на деле - tests/test_domain_replace.py.
         warm = health_block(front_spare_cdn_domains=[SPARE, SPARE2])
+        self.assertIn(f"front_cdn_names=({MAIN} {SPARE} {SPARE2})\n", warm)
         self.assertEqual(warm.count("check_minor 'аплинк packet-up через запасной CDN доходит до Xray "
-                                    "(GET без тела)' \\\n    front_uplink_reaches_xray "), 2)
-        self.assertIn(f"front_uplink_reaches_xray {SPARE}\n", warm)
-        self.assertIn(f"front_uplink_reaches_xray {SPARE2}\n", warm)
+                                    "(GET без тела)' \\\n        front_uplink_reaches_xray \"$spare_domain\""), 1)
         # Отказ запасного CDN - замечание, основной путь остаётся обязательной проверкой.
         self.assertIn("\ncheck 'аплинк packet-up через CDN доходит до Xray (GET без тела)' \\\n", warm)
         self.assertEqual(health_block().count("запасной CDN"), health_block().count("# Запасной CDN"))
@@ -328,7 +327,7 @@ class PlainFrontTests(sub.Case):
 def health_block(**overrides: object) -> str:
     """Проверки CDN в awg-health этого FRONT."""
     template = (ROOT / "roles/health/templates/awg-health.sh.j2").read_text(encoding="utf-8")
-    start = template.index("{% if 'cdn' in front_access_modes %}\ncheck 'TLS endpoint CDN")
+    start = template.index("{% if 'cdn' in front_access_modes %}\n# Домены CDN, которые сейчас стоят в профилях")
     end = template.index("{% if front_entry_reality_stopped", start)
     values = uplink.context(**overrides)
     values.setdefault("front_replacement_state", "active")

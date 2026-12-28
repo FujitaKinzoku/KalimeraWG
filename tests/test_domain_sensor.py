@@ -612,7 +612,7 @@ class DecisionTests(WatchCase):
         self.assertIn(MAIN, self.sent[0])
         self.assertIn("закрыт у абонентов", self.sent[0])
         self.assertIn(f"через {SPARE} приходят", self.sent[0])
-        self.assertIn("--enable-spare-cdn", self.sent[0])
+        self.assertIn("готового домена нет, сначала kalimera-deploy --domains add", self.sent[0])
         # Дальше - тишина, пока причина та же.
         self.tick()
         self.tick()
@@ -856,6 +856,25 @@ class ScreenTests(WatchCase):
         self.assertIsNone(self.module.report_row(self.cfg, self.now))
         self.output(self.module.command_switch, self.cfg, False)
         self.assertIsNone(self.module.report_row(self.cfg, self.now))
+
+    def test_replacement_is_offered_when_a_domain_is_ready(self) -> None:
+        ready = dict(SILENT, queue=["queue.example.net", "bad name", 7], retired=[])
+        self.tick(ready)
+        self.tick()
+        command = f"vless-user domains replace {MAIN}"
+        self.assertIn(f"Заменить его, на ENTRY: {command}.", self.sent[0])
+        self.assertIn(command, self.module.report_row(self.cfg, self.now)[3])
+        for text in (self.output(self.module.command_status, self.cfg, self.now)[1],
+                     self.output(self.module.command_check, self.cfg)[1]):
+            self.assertIn("Готовы на замену: queue.example.net\n", text)
+            self.assertIn(command, text)
+        # Замена сделана на FRONT, но в inventory её ещё нет.
+        self.tick(dict(ALIVE, queue=[], retired=[MAIN]))
+        row = self.module.report_row(self.cfg, self.now)
+        self.assertEqual((row[0], row[3]), ("WARN", "записать замену в inventory: kalimera-deploy --resume"))
+        self.assertIn(f"Заменены: {MAIN}", self.output(self.module.command_status, self.cfg, self.now)[1])
+        self.tick(ALIVE)
+        self.assertEqual(self.module.report_row(self.cfg, self.now)[0], "OK")
 
     def test_off_stops_the_watch_until_on(self) -> None:
         self.tick(SILENT)

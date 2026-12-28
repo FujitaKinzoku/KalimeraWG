@@ -20,8 +20,8 @@
 после двух одинаковых проверок подряд. Если телефоны молчат на всех доменах, FRONT
 этого не отличит от «никого нет в сети», и вывода тоже нет.
 
-Программа ничего не меняет: она показывает и сообщает. Телефоны к этому времени уже
-работают через запасной домен.
+Программа ничего не меняет: она показывает, сообщает и называет команду замены
+(vless-user domains replace). Телефоны к этому времени уже работают через запасной домен.
 
 Состояние - один файл: у домена причина и время. Адресов и имён устройств в нём нет.
 """
@@ -136,7 +136,8 @@ def number(value: object) -> bool:
 
 
 def empty_state() -> dict:
-    return {"schema": 1, "checked": 0, "misses": 0, "problem": "", "active": True, "auto_age": None, "domains": {}}
+    return {"schema": 1, "checked": 0, "misses": 0, "problem": "", "active": True, "auto_age": None, "domains": {},
+            "queue": [], "retired": []}
 
 
 def read_state(cfg: Config) -> dict:
@@ -154,11 +155,18 @@ def read_state(cfg: Config) -> dict:
     state["problem"] = str(raw.get("problem") or "")
     state["active"] = raw.get("active") is not False
     state["auto_age"] = raw["auto_age"] if number(raw.get("auto_age")) else None
+    state["queue"], state["retired"] = clean_names(raw.get("queue")), clean_names(raw.get("retired"))
     domains = raw.get("domains")
     for name, item in (domains.items() if isinstance(domains, dict) else ()):
         if DOMAIN_RE.fullmatch(name) and isinstance(item, dict):
             state["domains"][name] = clean_entry(item)
     return state
+
+
+def clean_names(value: object) -> list:
+    """Имена доменов из чужого списка; прежний FRONT списка не присылает - пусто."""
+    return [name for name in value if isinstance(name, str) and DOMAIN_RE.fullmatch(name)][:16] \
+        if isinstance(value, list) else []
 
 
 def clean_entry(item: dict) -> dict:
@@ -240,7 +248,8 @@ def clean_document(raw: dict) -> dict:
             "client_age": item["client_age"] if number(item.get("client_age")) else None,
         })
     return {"active": raw.get("active") is True, "domains": domains,
-            "auto_age": raw["auto_age"] if number(raw.get("auto_age")) else None}
+            "auto_age": raw["auto_age"] if number(raw.get("auto_age")) else None,
+            "queue": clean_names(raw.get("queue")), "retired": clean_names(raw.get("retired"))}
 
 
 # --- Проверки изнутри и из-за рубежа ---
@@ -337,7 +346,14 @@ def minutes(seconds: int) -> str:
     return f"{seconds // 3600} ч"
 
 
-def cause_notice(name: str, entry: dict, alive: list, now: int) -> str:
+def replacement(name: str, queue: list) -> str:
+    """Чем заменить домен: команда, если готовый домен есть, иначе - как его подготовить."""
+    if queue:
+        return f"vless-user domains replace {name}"
+    return "готового домена нет, сначала kalimera-deploy --domains add ДОМЕН и kalimera-deploy --resume"
+
+
+def cause_notice(name: str, entry: dict, alive: list, now: int, queue: list = ()) -> str:
     through = ", ".join(alive)
     text = f"Домен CDN {name}: телефоны не приходят через него {minutes(now - entry['since'])}, "
     text += f"а через {through} приходят. "
@@ -356,7 +372,7 @@ def cause_notice(name: str, entry: dict, alive: list, now: int) -> str:
                  "или DNS, а не блокировка. Проверьте ресурс в кабинете CDN и запись DNS домена.")
     text += " Телефоны с -AUTO уже работают через запасной домен."
     if cause not in ("broken", "unclear"):
-        text += " Замена: другой запасной домен, на ENTRY kalimera-deploy --resume --enable-spare-cdn."
+        text += f" Заменить его, на ENTRY: {replacement(name, queue)}."
     return text
 
 
@@ -401,7 +417,7 @@ def advance(state: dict, document: dict, now: int, verdicts: dict) -> list:
         if entry["told"] == cause and now - entry["told_at"] < NOTICE_SECONDS:
             continue
         entry.update({"told": cause, "told_at": now, "announced": True})
-        notices.append(cause_notice(name, entry, alive, now))
+        notices.append(cause_notice(name, entry, alive, now, document["queue"]))
     return notices
 
 
@@ -433,7 +449,7 @@ def tick(cfg: Config, now: int | None = None) -> None:
         write_state(cfg, state)
         return
     state.update({"checked": now, "misses": 0, "problem": "", "active": document["active"],
-                  "auto_age": document["auto_age"]})
+                  "auto_age": document["auto_age"], "queue": document["queue"], "retired": document["retired"]})
     notices = advance(state, document, now, inspect(cfg, document))
     # Состояние записывается до отправки: оборванная отправка не повторит сообщение.
     write_state(cfg, state)
@@ -484,7 +500,8 @@ def summary(domains: dict, causes: dict) -> str:
     return f"телефоны приходят через все домены ({len(domains)})"
 
 
-def show(domains: dict, causes: dict, active: bool, auto_age: int | None) -> None:
+def show(domains: dict, causes: dict, known: dict) -> None:
+    active, auto_age = known["active"], known["auto_age"]
     if not active or not domains:
         print("Датчик на FRONT не работает: сравнивать домены не с чем.")
         print("Он нужен, когда в профиле -AUTO больше одного домена этого каскада.")
@@ -494,6 +511,11 @@ def show(domains: dict, causes: dict, active: bool, auto_age: int | None) -> Non
     print("\n".join(domain_table(domains, causes)))
     print()
     print(f"Телефоны с -AUTO: {age_text(auto_age) if auto_age is not None else 'не приходили'}")
+    print(f"Готовы на замену: {', '.join(known['queue']) or 'нет'}")
+    if known["retired"]:
+        print(f"Заменены: {', '.join(known['retired'])}. Записать в inventory: kalimera-deploy --resume")
+    for name in [name for name, item in domains.items() if item["state"] == "silent"]:
+        print(f"Заменить {name}: {replacement(name, known['queue'])}")
     print(f"Итог: {summary(domains, causes)}")
 
 
@@ -514,7 +536,7 @@ def command_status(cfg: Config, now: int) -> int:
     if state["problem"]:
         print(f"FRONT: {state['problem']}")
     causes = {name: cause_text(item) for name, item in state["domains"].items() if item["cause"] or item["state"] == "silent"}
-    show(state["domains"], causes, state["active"], state["auto_age"])
+    show(state["domains"], causes, state)
     return 0
 
 
@@ -537,7 +559,7 @@ def command_check(cfg: Config) -> int:
     for name, (cause, reason) in verdicts.items():
         causes[name] = f"{CAUSE_TEXT[cause]}: {reason}" if reason else CAUSE_TEXT[cause]
     domains = {item["name"]: item for item in document["domains"]}
-    show(domains, causes, document["active"], document["auto_age"])
+    show(domains, causes, document)
     return 1 if verdicts else 0
 
 
@@ -558,7 +580,7 @@ def report_row(cfg: Config, now: int) -> tuple | None:
     troubled = {name: item for name, item in state["domains"].items() if item["cause"] or item["state"] == "silent"}
     if troubled:
         causes = {item["cause"] for item in troubled.values()}
-        advice = "телефоны с -AUTO работают через запасной домен; замена: kalimera-deploy --resume --enable-spare-cdn"
+        advice = f"телефоны с -AUTO работают через запасной домен; замена: {replacement(next(iter(troubled)), state['queue'])}"
         if causes == {"broken"}:
             advice = "проверьте ресурс в кабинете CDN, его сертификат и запись DNS"
         elif causes <= {None, "unclear"}:
@@ -567,6 +589,10 @@ def report_row(cfg: Config, now: int) -> tuple | None:
     if any(item["state"] == "blind" for item in state["domains"].values()):
         return "WARN", label, "CDN не передаёт Referer, молчащий домен не определить", \
             "в кабинете CDN разрешите передачу заголовка Referer источнику"
+    if state["retired"]:
+        # До записи в inventory проверки каскада и DNS на ENTRY смотрят на прежний домен.
+        return "WARN", label, "заменены на FRONT: " + ", ".join(state["retired"]), \
+            "записать замену в inventory: kalimera-deploy --resume"
     return "OK", label, summary(state["domains"], {}), ""
 
 
