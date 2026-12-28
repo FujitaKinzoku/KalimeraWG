@@ -132,6 +132,7 @@ deploy.
 | Интерфейсы mobile и old | ENTRY | `awg-mobile off`, `awg-old off` | `awg-mobile on`, `awg-old on` | включит снова, если конфигурация их включает |
 | Выбор пути до EXIT | ENTRY с резервным EXIT | `exit-path use` | `exit-path auto` | оставит закреплённым |
 | Обычный путь | ENTRY с резервным EXIT | `exit-path prefer standby\|third`, `exit-path prefer auto`; при включённом выборе самого быстрого пути - `exit-path prefer ИМЯ` | `exit-path prefer primary`; при самом быстром пути - `exit-path prefer auto` | оставит |
+| Выбор пути по WARP | ENTRY с резервным EXIT и WARP | `exit-path warp act`, `exit-path warp off` | `exit-path warp advise` | оставит |
 | Автоматическая перезагрузка | ENTRY | `cascade-reboot auto off` или остановка после неудачи | `cascade-reboot auto on` | оставит |
 | Наблюдение за доменами CDN | ENTRY с запасным CDN в `-AUTO` | `kalimera-domains off` | `kalimera-domains on` | оставит выключенным |
 | Самовосстановление | все серверы | `self-heal off` | `self-heal on` | оставит выключенным; включённое командой при выключенном в конфигурации - выключит |

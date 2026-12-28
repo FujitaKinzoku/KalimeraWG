@@ -45,6 +45,10 @@ EXIT и возвращается на него, а основной EXIT ста�
 его пути на второй, если тот отвечает, и до конца срока на него не возвращается;
 простой пути под работами отказом не считается (раздел "Плановые работы" ниже).
 
+Выход через WARP (команда warp): переключатель раз в минуту узнаёт через туннель,
+работает ли WARP на EXIT, и советует перейти туда, где он работает, либо переходит
+сам (раздел "Выход через WARP" ниже).
+
 Состояние лежит в /run и после перезагрузки начинается с предпочитаемого пути.
 Закрепление пути командой use, предпочитаемый путь, отметка плановых работ и
 журнал отказов хранятся в /var/lib и перезагрузку переживают.
@@ -61,6 +65,7 @@ import random
 import re
 import shutil
 import socket
+import ssl
 import subprocess
 import sys
 import time
@@ -409,6 +414,8 @@ REASON_WORKS_PREFIX = "плановые работы: "
 WORKS_DEFAULT_MINUTES = 60
 WORKS_MAX_MINUTES = 720
 WORKS_CLOCK_SLACK_SECONDS = 300
+# Начало причины перехода из-за WARP.
+REASON_WARP_PREFIX = "выход через WARP: "
 REASON_RETEST = "проверка прямого транспорта"
 # Проверка пути с трафиком раньше назначенного часа (см. early_retest).
 REASON_EARLY_RETEST = "проверка прямого транспорта: на другом сервере он снова работает"
@@ -615,6 +622,13 @@ class Config:
         if not isinstance(self.choice_latency, bool):
             self.choice_latency = False
             self.problems.append("правило задержки в выборе пути задано неверно: оно выключено")
+        # Выход через WARP (см. раздел "Выход через WARP" ниже). Без ключа правила
+        # нет. Режим читается перед каждой проверкой: его меняет команда warp.
+        self.warp = self._load_warp(document.get("warp"))
+        self.warp_file = self.mode_file.with_name("warp")
+        self.warp_log = self.mode_file.with_name("warp-log.json")
+        self.warp_mode = "off"
+        self.warp_notice = ""
         if not self.targets or not (1 <= self.quorum <= len(self.targets)):
             raise ValueError("число ответивших адресов должно быть от 1 до числа адресов")
         if self.fail_threshold < 1 or self.failback_seconds < 0:
@@ -785,6 +799,22 @@ class Config:
             return dict(SPEED_DEFAULTS)
         return values
 
+    def _load_warp(self, document: object) -> dict | None:
+        """Прочитать настройки правила WARP; None, если его нет или оно задано неверно."""
+        if document is None:
+            return None
+        try:
+            values = {
+                "after_seconds": int(document["after_seconds"]),
+                "return_seconds": int(document["return_seconds"]),
+            }
+            if not 120 <= values["after_seconds"] <= values["return_seconds"] <= 86400:
+                raise ValueError
+        except (KeyError, TypeError, ValueError):
+            self.problems.append("выбор пути по WARP задан неверно: он выключен")
+            return None
+        return values
+
     def _load_reverse(self, document: object) -> dict | None:
         """Прочитать настройки обратной проверки; None, если включить её нельзя."""
         try:
@@ -887,6 +917,11 @@ def empty_state(names: tuple[str, ...] = (PRIMARY, STANDBY)) -> dict:
         "works_pending": False,
         # Трафик с пути увели именно плановые работы, а не отказ или потери.
         "works_moved": False,
+        # Выход через WARP: данный за этот перебой совет, путь, с которого трафик
+        # ушёл из-за WARP, и когда снова открывать туннели холодного резерва.
+        "warp_advice": None,
+        "warp_left": "",
+        "warp_wake_at": 0,
         "paths": {
             name: {
                 "fail": 0,
@@ -980,6 +1015,14 @@ def empty_state(names: tuple[str, ...] = (PRIMARY, STANDBY)) -> dict:
                 # часам за сутки [час, замеров, сумма кбит/с] - только прошедшие.
                 "speed": [],
                 "speed_hours": [],
+                # Выход через WARP: последний ответ (on, off или пусто), когда он
+                # получен, с какого времени WARP не работает, когда в последний раз
+                # не работал и когда спросить снова.
+                "warp": "",
+                "warp_at": 0,
+                "warp_off_since": 0,
+                "warp_off_at": 0,
+                "warp_due": 0,
             }
             for name in names
         },
@@ -1015,6 +1058,7 @@ def read_state(cfg: Config) -> dict:
         "speed_request", "speed_seq", "speed_due", "speed_low", "initial", "fastest_on",
         "rechoice", "held_at", "last_choice", "probation", "speed_extra_at",
         "latency_seat", "latency_taker", "latency_from", "latency_hold",
+        "warp_advice", "warp_left", "warp_wake_at",
     ):
         if key in saved:
             state[key] = saved[key]
@@ -1509,6 +1553,342 @@ def primary_may_return(cfg: Config, state: dict, now: int) -> bool:
         state["paths"][cfg.preferred], now, cfg.loss_return_minutes
     )
     return total >= QUALITY_MIN_PROBES and lost * 100 <= cfg.loss_clean_percent * total
+
+
+# --- Выход через WARP ---
+#
+# На EXIT зарубежный трафик выходит через WARP. Когда WARP там не отвечает, сторож
+# на EXIT сам возвращает прямой выход: связь есть, но сайты видят адрес сервера.
+# ENTRY об этом не знал и вёл трафик по-прежнему, хотя на другом EXIT WARP работал.
+#
+# Раз в минуту ENTRY через туннель пути, который проверяется, открывает
+# проверочную страницу Cloudflare: она говорит, пришёл ли запрос через WARP. Нет
+# ответа - нет и вывода. Порядок выбора: путь отвечает и не теряет пакеты, затем
+# выход через WARP, затем скорость. Правило:
+#
+#   * трафик уходит с пути, где WARP не работает дольше warp_after_seconds, на путь,
+#     где он работает; на запасной транспорт и на теряющий пакеты путь - не уходит;
+#   * на путь, где WARP не работает или заработал недавно (warp_return_seconds),
+#     трафик с работающего WARP не переходит ни возвратом, ни ради скорости. Отказ
+#     и потери сильнее: тогда трафик уходит на любой отвечающий путь;
+#   * если WARP не работает нигде, всё остаётся как есть: выход прямой.
+#
+# Режимы команды exit-path warp: off - выключено; advise - переключатель только
+# сообщает, что сделал бы, и записывает это в журнал; act - делает сам. По
+# умолчанию advise: каждый переход рвёт соединения клиентов и меняет их внешний
+# адрес, и включать это решает владелец, посмотрев журнал.
+WARP_MODES = ("off", "advise", "act")
+WARP_DEFAULT_MODE = "advise"
+WARP_HOSTS = ("1.1.1.1", "1.0.0.1")
+WARP_ASK_SECONDS = 60
+# Сколько длится один вопрос с обоими адресами и сколько в нём ждёт одно действие:
+# следующая проверка путей - через десять секунд и опаздывать не должна.
+WARP_TIMEOUT_SECONDS = 4.0
+WARP_STEP_SECONDS = 2.0
+# Ответ старше этого срока о пути уже не говорит; после такого перерыва и время
+# без WARP считается заново.
+WARP_FRESH_SECONDS = 180
+# Холодный резерв: пока на действующем пути нет WARP, туннели остальных путей
+# открываются на проверку не чаще этого срока.
+WARP_RESERVE_SECONDS = 3600
+WARP_LOG_KEEP = 30
+WARP_MODE_TEXT = {
+    "off": "выключено",
+    "advise": "советует: сообщает, что сделал бы, путь не меняет",
+    "act": "действует: сам ведёт трафик через EXIT, где WARP работает",
+}
+
+
+def read_warp_mode(cfg: Config) -> str:
+    """Действующий режим: выбор команды exit-path warp, без него - advise."""
+    if not cfg.warp:
+        return "off"
+    try:
+        value = cfg.warp_file.read_text(encoding="utf-8").strip()
+    except (OSError, ValueError):
+        value = ""
+    return value if value in WARP_MODES else WARP_DEFAULT_MODE
+
+
+def write_warp_mode(cfg: Config, mode: str) -> None:
+    """Записать выбор; режим по умолчанию хранится отсутствием файла."""
+    if mode == WARP_DEFAULT_MODE:
+        cfg.warp_file.unlink(missing_ok=True)
+        return
+    cfg.warp_file.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+    atomic_write(cfg.warp_file, mode + "\n")
+
+
+def ask_warp(interface: str) -> str:
+    """Выходит ли этот туннель через WARP: on, off или пусто, если ответа нет.
+
+    Сертификат проверяется: он выдан на сам адрес. Иначе ответ мог бы подставить
+    кто угодно на пути.
+    """
+    deadline = time.monotonic() + WARP_TIMEOUT_SECONDS
+
+    def left() -> float:
+        return max(0.05, min(WARP_STEP_SECONDS, deadline - time.monotonic()))
+
+    for host in WARP_HOSTS:
+        if time.monotonic() >= deadline:
+            break
+        request = f"GET /cdn-cgi/trace HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"
+        received = b""
+        try:
+            context = ssl.create_default_context()
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as raw:
+                raw.setsockopt(socket.SOL_SOCKET, SO_BINDTODEVICE, interface.encode("ascii") + b"\0")
+                raw.settimeout(left())
+                raw.connect((host, 443))
+                raw.settimeout(left())
+                with context.wrap_socket(raw, server_hostname=host) as secured:
+                    secured.sendall(request.encode("ascii"))
+                    while len(received) < 16384 and time.monotonic() < deadline:
+                        secured.settimeout(left())
+                        chunk = secured.recv(4096)
+                        if not chunk:
+                            break
+                        received += chunk
+        except (OSError, ValueError):
+            continue
+        for line in received.decode("utf-8", "replace").splitlines():
+            if line.startswith("warp="):
+                return "on" if line[5:].strip() in ("on", "plus") else "off"
+    return ""
+
+
+def record_warp(entry: dict, value: str, now: int) -> None:
+    if value == "off":
+        if entry["warp"] != "off" or now - int(entry["warp_at"]) > WARP_FRESH_SECONDS:
+            entry["warp_off_since"] = now
+        entry["warp_off_at"] = now
+    if value:
+        entry["warp"], entry["warp_at"] = value, now
+
+
+def warp_fresh(entry: dict, now: int) -> str:
+    """Последний ответ о WARP, если он ещё годится: on, off или пусто."""
+    return str(entry["warp"]) if 0 <= now - int(entry["warp_at"]) <= WARP_FRESH_SECONDS else ""
+
+
+def warp_lost(cfg: Config, entry: dict, now: int) -> bool:
+    """WARP на этом пути не работает дольше срока."""
+    return bool(cfg.warp) and warp_fresh(entry, now) == "off" and (
+        int(entry["warp_off_at"]) - int(entry["warp_off_since"]) >= int(cfg.warp["after_seconds"])
+    )
+
+
+def warp_missed(cfg: Config, state: dict, name: str, now: int) -> bool:
+    """Переход на путь name лишил бы трафик выхода через WARP.
+
+    Действующий путь выходит через WARP, а на том WARP не работает или заработал
+    недавно. Действует только в режиме act: в остальных выбор пути прежний.
+    """
+    entry = state["paths"][name]
+    return (
+        cfg.warp_mode == "act"
+        and name != state["active"]
+        and warp_fresh(state["paths"][state["active"]], now) == "on"
+        and int(entry["warp_off_at"]) > 0
+        and now - int(entry["warp_off_at"]) < int(cfg.warp["return_seconds"])
+    )
+
+
+def warp_last(cfg: Config, state: dict, names: list[str], now: int) -> list[str]:
+    """Те же пути в том же порядке, но без WARP - после остальных."""
+    if cfg.warp_mode != "act":
+        return names
+    return sorted(names, key=lambda name: warp_fresh(state["paths"][name], now) == "off")
+
+
+def warp_move(cfg: Config, state: dict, names: list[str], now: int) -> tuple[str, str]:
+    """Куда и почему увести трафик с пути без WARP; пусто, если уводить не нужно."""
+    active = state["active"]
+    mine = state["paths"][active]
+    if not warp_lost(cfg, mine, now):
+        return "", ""
+    for name in names:
+        entry = state["paths"][name]
+        if (
+            name != active
+            and path_is_healthy(state, name)
+            and warp_fresh(entry, now) == "on"
+            and (not int(entry["warp_off_at"]) or now - int(entry["warp_off_at"]) >= int(cfg.warp["after_seconds"]))
+            and transport_rank(cfg, state, name) <= transport_rank(cfg, state, active)
+            and not path_is_lossy(cfg, entry, now)
+        ):
+            return name, (
+                f"{REASON_WARP_PREFIX}{SERVER_WORDS[active]} выходит напрямую уже "
+                f"{format_age(now - int(mine['warp_off_since']))}, {SERVER_WORDS[name]} - через WARP"
+            )
+    return "", ""
+
+
+def warp_quiet(cfg: Config, state: dict, mode: str, now: int, held: bool) -> bool:
+    """Решений о WARP сейчас нет: идёт deploy, работы, учение или путь закреплён."""
+    return (
+        held
+        or mode != "auto"
+        or bool(cfg.works)
+        or int(state.get("drill_until") or 0) > now
+        or bool(state.get("drill_return"))
+    )
+
+
+def wake_for_warp(cfg: Config, state: dict, mode: str, now: int, held: bool) -> None:
+    """До проверки: на действующем пути нет WARP - открыть отдыхающие туннели и спросить их."""
+    if (
+        cfg.warp_mode == "off"
+        or not cfg.cold_standby
+        or warp_quiet(cfg, state, mode, now, held)
+        or not warp_lost(cfg, state["paths"][state["active"]], now)
+        or now < int(state.get("warp_wake_at") or 0)
+    ):
+        return
+    state["warp_wake_at"] = now + WARP_RESERVE_SECONDS
+    for name in cfg.others(state["active"]):
+        if state["paths"][name].get("cold"):
+            state["paths"][name]["check_now"] = True
+
+
+def watch_warp(cfg: Config, state: dict, now: int, probed: set[str], held: bool) -> None:
+    """После проверки: спросить о WARP через туннели путей, которые сейчас ответили."""
+    if cfg.warp_mode == "off":
+        return
+    if held:
+        # Deploy перезапускает WARP на EXIT: время без него считается после deploy.
+        for name in cfg.names:
+            state["paths"][name].update({"warp": "", "warp_at": 0, "warp_off_since": 0})
+        return
+    # Действующий путь не ответил: сначала решение об отказе, страница подождёт.
+    if int(state["paths"][state["active"]]["fail"]) > 0:
+        return
+    due = [
+        name
+        for name in cfg.names
+        if name in probed
+        and path_is_healthy(state, name)
+        and now >= int(state["paths"][name]["warp_due"] or 0)
+    ]
+    if not due:
+        return
+    with ThreadPoolExecutor(max_workers=len(due)) as pool:
+        answers = list(pool.map(lambda name: ask_warp(cfg.interface(name)), due))
+    for name, value in zip(due, answers):
+        entry = state["paths"][name]
+        record_warp(entry, value, now)
+        # Срок чуть меньше минуты: проверки идут раз в десять секунд и немного плавают.
+        entry["warp_due"] = now + WARP_ASK_SECONDS - 5
+
+
+def read_warp_log(cfg: Config) -> list[dict]:
+    try:
+        items = json.loads(cfg.warp_log.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    return [
+        item for item in (items if isinstance(items, list) else [])
+        if isinstance(item, dict) and isinstance(item.get("at"), int)
+        and item.get("from") in PATH_NAMES and item.get("to") in PATH_NAMES
+    ][-WARP_LOG_KEEP:]
+
+
+def log_warp(cfg: Config, item: dict | None = None, ended: int = 0) -> None:
+    """Записать совет или переход; ended - закрыть последнюю открытую запись."""
+    items = read_warp_log(cfg)
+    if ended and (not items or items[-1].get("ended")):
+        return
+    if ended:
+        items[-1]["ended"] = ended
+    if item:
+        items.append(item)
+    try:
+        cfg.warp_log.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+        atomic_write(cfg.warp_log, json.dumps(items[-WARP_LOG_KEEP:], ensure_ascii=False) + "\n")
+    except OSError:
+        log("журнал выбора пути по WARP записать не удалось")
+
+
+def advise_warp(cfg: Config, state: dict, mode: str, now: int, held: bool) -> None:
+    """Режим advise: один раз за перебой сказать, что переключатель сделал бы."""
+    active = state["active"]
+    told = state.get("warp_advice") if isinstance(state.get("warp_advice"), dict) else None
+    if told and (told.get("from") != active or warp_fresh(state["paths"][active], now) == "on"):
+        state["warp_advice"] = told = None
+        log_warp(cfg, ended=now)
+    if cfg.warp_mode != "advise" or told or warp_quiet(cfg, state, mode, now, held):
+        return
+    order = fastest_order(cfg, state, cfg.others(active)) if cfg.fastest else cfg.others(active)
+    target, reason = warp_move(cfg, state, order, now)
+    if not target:
+        return
+    state["warp_advice"] = {"from": active, "to": target, "at": now}
+    log_warp(cfg, {"at": now, "from": active, "to": target, "mode": "advise", "ended": 0})
+    log(f"{reason}: режим advise, путь не меняется")
+    cfg.warp_notice = (
+        f"{reason[0].upper()}{reason[1:]}. Переключатель перевёл бы трафик на {SERVER_WORDS[target]}, "
+        f"но пока только советует. Перевести сейчас: exit-path prefer {target}. Чтобы он делал это "
+        "сам и возвращал трафик обратно: exit-path warp act. Обе команды - на ENTRY."
+    )
+
+
+def warp_text(cfg: Config, entry: dict, now: int) -> str:
+    """Строка состояния пути о WARP; пусто, если о нём ничего не известно."""
+    if cfg.warp_mode == "off" or not int(entry["warp_at"]):
+        return ""
+    if entry["warp"] == "on":
+        text = "выход в интернет: через WARP"
+    else:
+        text = f"выход в интернет: напрямую, WARP не работает {format_age(max(0, int(entry['warp_at']) - int(entry['warp_off_since'])))}"
+    return text if warp_fresh(entry, now) else f"{text} (проверено {format_age(now - int(entry['warp_at']))} назад)"
+
+
+def command_warp(cfg: Config, args: argparse.Namespace) -> int:
+    """exit-path warp [off|advise|act]: режим, состояние путей и журнал."""
+    if not cfg.warp:
+        print("Выход через WARP в этом каскаде не включён: выбирать по нему нечего.")
+        return 0 if args.mode is None else 2
+    now = int(time.time())
+    cfg.warp_mode = read_warp_mode(cfg)
+    if args.mode is not None:
+        if args.mode == cfg.warp_mode:
+            print(f"Режим уже такой: {WARP_MODE_TEXT[args.mode]}. Ничего не изменено.")
+            return 0
+        write_warp_mode(cfg, args.mode)
+        log(f"выбор пути по WARP: {cfg.warp_mode} → {args.mode} (команда exit-path warp {args.mode})")
+        cfg.warp_mode = args.mode
+        print(f"Выбор пути по WARP: {WARP_MODE_TEXT[args.mode]}.")
+        if args.mode == "act":
+            print("Если на действующем EXIT WARP не работает, а на другом работает, трафик перейдёт сам.")
+        return 0
+    state = read_state(cfg)
+    rows = [("Режим", WARP_MODE_TEXT[cfg.warp_mode], "OFF" if cfg.warp_mode == "off" else "OK")]
+    for name in cfg.names:
+        entry = state["paths"][name]
+        carries = ", несёт трафик" if name == state["active"] else ""
+        text = warp_text(cfg, entry, now).removeprefix("выход в интернет: ") or "ещё не проверялся"
+        level = "INFO" if not int(entry["warp_at"]) else "OK" if entry["warp"] == "on" else "WARN"
+        rows.append((cfg.label(name), text + carries, level))
+    lines = []
+    for item in reversed(read_warp_log(cfg)[-5:]):
+        acted = item.get("mode") == "act"
+        what = "перевёл трафик" if acted else "перевёл бы трафик"
+        ended = item.get("ended")
+        closing = "вернул через" if acted else "WARP заработал через"
+        lasted = f"; {closing} {format_age(ended - item['at'])}" if isinstance(ended, int) and ended else ""
+        lines.append(
+            f"{format_age(max(0, now - item['at']))} назад: {what}, {SERVER_WORDS[item['from']]} → "
+            f"{SERVER_WORDS[item['to']]}{lasted}"
+        )
+    ui = KalimeraUi()
+    if ui.fancy:
+        out = ui.header("Выход через WARP", "выбор пути до EXIT") + ui.section("Состояние") + ui.rows(rows)
+        out += ui.section("Журнал", "последние пять") + [ui.note("INFO", line) for line in lines or ["записей нет"]]
+        ui.out(out + [ui.hint("режим: exit-path warp off, advise или act")])
+    else:
+        print("\n".join([f"{label}: {text}" for label, text, _level in rows] + ["Журнал:"] + [f"  {line}" for line in lines or ["записей нет"]]))
+    return 0
 
 
 # --- Транспорт туннеля ---
@@ -4061,6 +4441,8 @@ def fastest_order(cfg: Config, state: dict, names: list[str]) -> list[str]:
         names,
         key=lambda name: (
             transport_rank(cfg, state, name),
+            # Путь без WARP - после путей с ним (exit-path warp act).
+            cfg.warp_mode == "act" and state["paths"][name]["warp"] == "off",
             -speed(name),
             int(state["paths"][name].get("rtt_ms") or 10**6),
             cfg.names.index(name),
@@ -4349,6 +4731,8 @@ def lossy_verdict(cfg: Config, state: dict, candidate: dict, least: int) -> str:
 
 def faster_allowed(cfg: Config, state: dict, name: str, now: int) -> bool:
     """Можно ли перейти на путь только потому, что он быстрее."""
+    if warp_missed(cfg, state, name, now):
+        return False
     left = state.get("left") if isinstance(state.get("left"), dict) else {}
     return now - int(state.get("since") or 0) >= int(cfg.fast["calm_seconds"]) and not (
         isinstance(left.get(name), int) and now - left[name] < int(cfg.fast["embargo_seconds"])
@@ -4458,6 +4842,11 @@ def decide_fastest(state: dict, cfg: Config, now: int) -> tuple[str, str]:
         if target:
             return target, f"{PATH_SUBJECT[active]} не отвечает"
         return active, ""
+    # На действующем пути давно не работает WARP, а на другом работает.
+    if cfg.warp_mode == "act":
+        target, reason = warp_move(cfg, state, fastest_order(cfg, state, cfg.others(active)), now)
+        if target:
+            return target, reason
     # Начальный выбор закончен: трафик идёт по самому быстрому из устойчивых путей.
     initial = state.get("initial")
     ready = initial.get("ready") if isinstance(initial, dict) else None
@@ -5821,6 +6210,8 @@ def initial_stable(cfg: Config, state: dict, initial: dict, now: int) -> list[st
         if initial_clean(initial, name)
         and not initial_failed(initial, name)
         and probation_served(cfg, state, name, now)
+        # С пути, где работает WARP, ради скорости трафик не уходит туда, где его нет.
+        and not warp_missed(cfg, state, name, now)
     ]
 
 
@@ -6239,6 +6630,7 @@ def initial_step(
             if not state["paths"][name].get("cold")
             and path_is_healthy(state, name)
             and probation_served(cfg, state, name, now)
+            and not warp_missed(cfg, state, name, now)
         ]
         return ("measure", names) if active in names else ("wait", active)
     late = final or now - int(initial.get("since") or now) >= INITIAL_WAIT_SECONDS
@@ -6262,6 +6654,7 @@ def initial_step(
                 name in stable
                 or initial_failed(initial, name)
                 or not probation_served(cfg, state, name, now)
+                or warp_missed(cfg, state, name, now)
             ):
                 continue
             # Действующий путь; путь, который ещё не измерен; путь, который по
@@ -6551,14 +6944,20 @@ def decide(state: dict, mode: str, cfg: Config, now: int) -> tuple[str, str]:
         return active, ""
     if active == home:
         if int(usual["fail"]) >= cfg.fail_threshold:
-            away = first_healthy(state, cfg.reserves)
+            away = first_healthy(state, warp_last(cfg, state, cfg.reserves, now))
             if away:
                 return away, f"{PATH_SUBJECT[home]} не отвечает"
+        # На обычном пути давно не работает WARP, а на резерве работает.
+        if cfg.warp_mode == "act":
+            away, reason = warp_move(cfg, state, cfg.reserves, now)
+            if away:
+                return away, reason
         # Обычный путь держится на запасном транспорте, а сервер резерва
         # устойчиво отвечает по прямому: прямой быстрее.
         for away in cfg.reserves:
             if (
                 home_rank > transport_rank(cfg, state, away)
+                and not warp_missed(cfg, state, away, now)
                 and path_is_healthy(state, away)
                 and now - int(state["paths"][away]["healthy_since"]) >= cfg.failback_seconds
             ):
@@ -6581,6 +6980,10 @@ def decide(state: dict, mode: str, cfg: Config, now: int) -> tuple[str, str]:
         other = first_healthy(state, [name for name in cfg.reserves if name != away])
         if other:
             return other, f"{PATH_SUBJECT[away]} не отвечает"
+    if cfg.warp_mode == "act":
+        target, reason = warp_move(cfg, state, [home, *cfg.reserves], now)
+        if target:
+            return target, reason
     # Команда prefer только что назначила этот путь предпочитаемым: трафик
     # переходит на него сразу, как при учебном переключении, если путь отвечает
     # сейчас. Он не отказывал, и срок возврата ему не нужен. Путь на запасном
@@ -6589,6 +6992,7 @@ def decide(state: dict, mode: str, cfg: Config, now: int) -> tuple[str, str]:
     # который сейчас теряет пакеты.
     if (
         cfg.prefer_now
+        and not warp_missed(cfg, state, home, now)
         and path_is_healthy(state, home)
         and home_rank <= away_rank
         and not loss_move_reason(cfg, state, home, away, now)
@@ -6597,6 +7001,8 @@ def decide(state: dict, mode: str, cfg: Config, now: int) -> tuple[str, str]:
     healthy_since = usual["healthy_since"]
     if (
         healthy_since is not None
+        # Обычный путь отвечает, но без WARP: трафик ждёт там, где WARP работает.
+        and not warp_missed(cfg, state, home, now)
         and now - int(healthy_since) >= cfg.failback_seconds
         and home_rank <= away_rank
         # Обычный путь, с которого трафик ушёл из-за потерь, «устойчиво отвечал»
@@ -6835,6 +7241,15 @@ def apply_path(
     state["active"] = target
     state["since"] = now
     state["reason"] = reason
+    # Уход из-за WARP и возврат - в журнал: туда же, где лежат советы.
+    if state.get("warp_left") == target:
+        log_warp(cfg, ended=now)
+        state["warp_left"] = ""
+    elif cfg.warp_mode == "act" and reason.startswith(REASON_WARP_PREFIX):
+        log_warp(cfg, {"at": now, "from": previous, "to": target, "mode": "act", "ended": 0})
+        state["warp_left"] = previous
+    else:
+        state["warp_left"] = ""
     if target == cfg.preferred:
         state["drill_until"] = 0
         state["drill_return"] = False
@@ -6894,6 +7309,8 @@ def tick(cfg: Config, now: int | None = None) -> dict:
     )
     # Предпочитаемый путь читается до состояния: с него оно начинается.
     apply_selection(cfg)
+    cfg.warp_mode = read_warp_mode(cfg)
+    cfg.warp_notice = ""
     state = read_state(cfg)
     mode = read_mode(cfg)
     was_failing = int(state["paths"][state["active"]]["fail"]) > 0
@@ -6968,11 +7385,13 @@ def tick(cfg: Config, now: int | None = None) -> dict:
                 "latency_from": "", "latency_hold": {},
             }
         )
+    wake_for_warp(cfg, state, mode, now, settling)
     if cfg.cold_standby or any(state["paths"][name].get("cold") for name in cfg.names):
         probed = probe_by_temperature(cfg, state, mode, now, held)
     else:
         probed = set(cfg.names)
         probe_and_record(cfg, state, list(cfg.names), now)
+    watch_warp(cfg, state, now, probed, settling)
     manage_transports(cfg, state, now)
     answered: list[str] = []
     if cfg.cold_standby:
@@ -7028,6 +7447,9 @@ def tick(cfg: Config, now: int | None = None) -> dict:
         reason = REASON_DRILL_END
     elif works_ended and reason == failback_reason(cfg.preferred):
         reason = REASON_WORKS_END
+    # Возврат, который ждал WARP: обычный путь всё это время отвечал.
+    elif state.get("warp_left") == target and reason == failback_reason(target):
+        reason = f"{REASON_WARP_PREFIX}на пути {cfg.label(target)} он снова работает"
     # Трафик не переводится на путь, туннель которого в эту проверку не
     # проверялся: сначала проверка туннеля, решение - по её итогу.
     if target != state["active"] and target not in probed:
@@ -7057,6 +7479,7 @@ def tick(cfg: Config, now: int | None = None) -> dict:
             write_state(cfg, state)
         send_notices(cfg, state, now, farewells)
         return state
+    advise_warp(cfg, state, mode, now, settling)
     write_state(cfg, state)
     # Маршрут мог заменить перезапуск маршрутизации или ручная команда: возвращаем
     # его к выбранному пути и держим резолвер Unbound согласованным с ним.
@@ -7067,6 +7490,8 @@ def tick(cfg: Config, now: int | None = None) -> dict:
     # доступен, а Unbound мог успеть счесть его неработающим.
     if was_failing and int(state["paths"][state["active"]]["fail"]) == 0:
         flush_dns_infra(cfg)
+    if cfg.warp_notice:
+        notify(cfg, cfg.warp_notice)
     send_notices(cfg, state, now, farewells)
     return state
 
@@ -7201,6 +7626,8 @@ def status_lines(cfg: Config, state: dict, mode: str, now: int) -> list[str]:
         lines.extend(fastest_lines(cfg, state, now))
     elif cfg.preferred != PRIMARY:
         lines.append(f"Предпочитаемый путь: {prefer_text(cfg)}")
+    if cfg.warp:
+        lines.append(f"Выбор пути по WARP: {WARP_MODE_TEXT[cfg.warp_mode]} (exit-path warp)")
     works, works_until = read_works(cfg, now)
     if works:
         lines.append(f"Плановые работы: {works_text(cfg, works, works_until, now)}")
@@ -7228,6 +7655,9 @@ def status_lines(cfg: Config, state: dict, mode: str, now: int) -> list[str]:
             transport = transport_text(cfg, state, name, now)
             if transport:
                 lines.append(f"  {transport}")
+            warp = warp_text(cfg, entry, now)
+            if warp:
+                lines.append(f"  {warp}")
             lines.extend(f"  {line}" for line in diagnosis_lines(cfg, state, name, now))
             lines.extend(f"  {line}" for line in reverse_lines(cfg, state, name, now))
             continue
@@ -7258,6 +7688,9 @@ def status_lines(cfg: Config, state: dict, mode: str, now: int) -> list[str]:
         transport = transport_text(cfg, state, name, now)
         if transport:
             lines.append(f"  {transport}")
+        warp = warp_text(cfg, entry, now)
+        if warp:
+            lines.append(f"  {warp}")
         lines.extend(f"  {line}" for line in diagnosis_lines(cfg, state, name, now))
         lines.extend(f"  {line}" for line in reverse_lines(cfg, state, name, now))
     last = state.get("last_switch")
@@ -7288,6 +7721,7 @@ SCREEN_LABELS = {
     "исходный порт туннеля сменён за этот отказ": "Смен порта за отказ",
     "обратная проверка": "Обратная проверка",
     "запросы от сервера": "Запросы от сервера",
+    "выход в интернет": "Выход в интернет",
 }
 
 
@@ -7297,7 +7731,8 @@ def screen_row(line: str) -> tuple[str, str, str]:
     if not separator:
         return "", line, ""
     label = SCREEN_LABELS.get(key, key[:1].upper() + key[1:])
-    alarming = ("НЕ ОТВЕЧАЕТ", "теряет пакеты", "не отвечал совсем", "(запасной)", "не удастся")
+    alarming = ("НЕ ОТВЕЧАЕТ", "теряет пакеты", "не отвечал совсем", "(запасной)", "не удастся",
+                "WARP не работает")
     status = "WARN" if key.startswith("причина") or any(mark in value for mark in alarming) else ""
     return label, value, status
 
@@ -7397,6 +7832,8 @@ def status_screen(cfg: Config, state: dict, mode: str, now: int, ui: KalimeraUi)
             rows.append(("Сравнение", comparison.partition(": ")[2], ""))
     elif cfg.preferred != PRIMARY:
         rows.append(("Предпочитаемый путь", prefer_text(cfg), ""))
+    if cfg.warp:
+        rows.append(("По WARP", f"{WARP_MODE_TEXT[cfg.warp_mode]} (exit-path warp)", ""))
     works, works_until = read_works(cfg, now)
     if works:
         rows.append(("Плановые работы", works_text(cfg, works, works_until, now), "WARN"))
@@ -7451,6 +7888,9 @@ def status_screen(cfg: Config, state: dict, mode: str, now: int, ui: KalimeraUi)
         transport = transport_text(cfg, state, name, now)
         if transport:
             details.append(transport)
+        warp = warp_text(cfg, entry, now)
+        if warp:
+            details.append(warp)
         details.extend(diagnosis_lines(cfg, state, name, now))
         details.extend(reverse_lines(cfg, state, name, now))
         for line in details:
@@ -7731,6 +8171,10 @@ def report_rows(cfg: Config, state: dict, mode: str, now: int) -> list[tuple[str
     # Итог - последней строкой: она же заголовок рамки exit-path status. Замечание
     # - трафик не на обычном пути; при предпочитаемом резервном EXIT это основной.
     rows.extend(prefer)
+    # Сведения: по этой строке cascade-check узнаёт, что путь по WARP выбирает
+    # сам переключатель.
+    if cfg.warp_mode == "act":
+        rows.append(("INFO", "выбор пути по WARP: переключатель переводит трафик сам (exit-path warp act)"))
     works, works_until = read_works(cfg, now)
     if int(state.get("drill_until") or 0) > now:
         rows.append(
@@ -7766,6 +8210,7 @@ def command_tick(cfg: Config, _args: argparse.Namespace) -> int:
 
 def command_status(cfg: Config, args: argparse.Namespace) -> int:
     now = int(time.time())
+    cfg.warp_mode = read_warp_mode(cfg)
     state = read_state(cfg)
     mode = read_mode(cfg)
     if args.json:
@@ -7924,7 +8369,7 @@ def command_prefer(cfg: Config, args: argparse.Namespace) -> int:
     else:
         print(
             f"Сейчас трафик остался на прежнем пути: {label} не отвечает, теряет пакеты, идёт "
-            "запасным транспортом либо выполняется deploy. Трафик перейдёт на него сам, когда путь "
+            "запасным транспортом, выходит без WARP (exit-path warp) либо выполняется deploy. Трафик перейдёт на него сам, когда путь "
             f"будет непрерывно отвечать {format_age(cfg.failback_seconds)}. Состояние: "
             "exit-path status"
         )
@@ -8543,6 +8988,10 @@ def main(argv: list[str] | None = None, config_path: Path = CONFIG_PATH) -> int:
     if not two:
         drill.add_argument("path", nargs="?", choices=names, help="без имени - первый резерв")
     drill.add_argument("--minutes", type=int, default=0, help="длительность, минут")
+    warp = commands.add_parser(
+        "warp", help="выход через WARP: на каком EXIT работает; off, advise, act - режим выбора пути"
+    )
+    warp.add_argument("mode", nargs="?", choices=WARP_MODES, help="без режима - показать состояние")
     commands.add_parser("retest", help="проверить прямой транспорт, если туннель идёт запасным")
     transport_drill = commands.add_parser(
         "transport-drill", help="учебный переход пути на запасной транспорт и обратно"
@@ -8597,6 +9046,8 @@ def main(argv: list[str] | None = None, config_path: Path = CONFIG_PATH) -> int:
         return 2
     if args.command == "status":
         return command_status(cfg, args)
+    if args.command == "warp" and args.mode is None:
+        return command_warp(cfg, args)
     # Замер идёт секунды: блокировку переключателя он не берёт, иначе проверки
     # путей на это время остановились бы.
     if args.command == "speed":
@@ -8628,6 +9079,7 @@ def main(argv: list[str] | None = None, config_path: Path = CONFIG_PATH) -> int:
             "retest": command_retest,
             "transport-drill": command_transport_drill,
             "check": command_check,
+            "warp": command_warp,
         }[args.command]
         return handler(cfg, args)
 

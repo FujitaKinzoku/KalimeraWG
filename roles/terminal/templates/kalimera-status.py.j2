@@ -1707,6 +1707,8 @@ def command_catalogue() -> list[tuple[str, list[tuple[str, str]]]]:
             (f"exit-path use {paths}", "закрепить путь до команды exit-path auto", standby),
             (f"exit-path prefer {paths}", "какой EXIT обычный: трафик идёт и возвращается на него", standby),
             ("exit-path auto", "вернуть автоматический выбор пути", standby),
+            ("exit-path warp [off|advise|act]", "на каком EXIT работает WARP; советовать переход или переходить самому",
+             standby and warp),
             (f"exit-path works {works_paths} [--minutes N]",
              "увести трафик с сервера на срок работ; по истечении срока выбор пути вернётся сам", standby),
             ("exit-path works off", "закончить работы: выбор пути по обычным правилам", standby),
