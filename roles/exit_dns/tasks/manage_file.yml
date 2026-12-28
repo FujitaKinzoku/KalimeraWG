@@ -37,7 +37,7 @@
   ansible.builtin.copy:
     src: "{{ exit_dns_config_path }}"
     dest: >-
-      {{ exit_dns_backup_root }}/90-awg-recursive.conf.{{ ansible_date_time.iso8601_basic_short }}
+      {{ exit_dns_backup_root }}/90-awg-recursive.conf.{{ ansible_facts.date_time.iso8601_basic_short }}
     remote_src: true
     owner: root
     group: root

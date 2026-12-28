@@ -10,14 +10,14 @@
       - front_xhttp_mode in ['packet-up', 'stream-up', 'stream-one', 'auto']
       - front_reality_flow in ['xtls-rprx-vision-udp443', 'xtls-rprx-vision']
       - not (front_subscription_enabled | default(false) | bool)
-      - ansible_architecture in front_xray_packages
-      - front_xray_packages[ansible_architecture].url is match('^https://github.com/XTLS/Xray-core/releases/download/')
-      - front_xray_packages[ansible_architecture].checksum is match('^sha256:[0-9a-f]{64}$')
+      - ansible_facts.architecture in front_xray_packages
+      - front_xray_packages[ansible_facts.architecture].url is match('^https://github.com/XTLS/Xray-core/releases/download/')
+      - front_xray_packages[ansible_facts.architecture].checksum is match('^sha256:[0-9a-f]{64}$')
       # Программу роль ставит из front_xray_packages, а имя списка правил выхода
       # freedom шаблон конфигурации выбирает по front_xray_version: версия и
       # архив обязаны быть одного выпуска.
       - front_xray_version is match('^v[0-9]+[.][0-9]+[.][0-9]+$')
-      - front_xray_packages[ansible_architecture].url is search('/releases/download/' ~ front_xray_version ~ '/')
+      - front_xray_packages[ansible_facts.architecture].url is search('/releases/download/' ~ front_xray_version ~ '/')
       - groups['entry'] | default([]) | length == 1
       - front_access_modes is sequence
       - front_access_modes is not string
@@ -590,14 +590,14 @@
   ansible.builtin.include_tasks: "{{ role_path }}/../common/tasks/package-seed.yml"
   vars:
     package_seed_dest: "{{ front_xray_package_cache }}"
-    package_seed_checksum: "{{ front_xray_packages[ansible_architecture].checksum }}"
+    package_seed_checksum: "{{ front_xray_packages[ansible_facts.architecture].checksum }}"
   when: front_relay_enabled | default(false) | bool
 
 - name: "Скачивание: закреплённый релиз Xray-core"
   ansible.builtin.get_url:
-    url: "{{ front_xray_packages[ansible_architecture].url }}"
+    url: "{{ front_xray_packages[ansible_facts.architecture].url }}"
     dest: "{{ front_xray_package_cache }}"
-    checksum: "{{ front_xray_packages[ansible_architecture].checksum }}"
+    checksum: "{{ front_xray_packages[ansible_facts.architecture].checksum }}"
     owner: root
     group: root
     mode: "0644"
@@ -612,7 +612,7 @@
   ansible.builtin.include_tasks: "{{ role_path }}/../common/tasks/package-keep.yml"
   vars:
     package_seed_dest: "{{ front_xray_package_cache }}"
-    package_seed_checksum: "{{ front_xray_packages[ansible_architecture].checksum }}"
+    package_seed_checksum: "{{ front_xray_packages[ansible_facts.architecture].checksum }}"
     package_seed_refresh: "{{ front_xray_package_download is changed }}"
   when: front_relay_enabled | default(false) | bool
 

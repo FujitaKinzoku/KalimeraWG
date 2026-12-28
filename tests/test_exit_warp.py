@@ -4553,7 +4553,7 @@ class RoleTests(unittest.TestCase):
             "x86_64": "https://github.com/ViRb3/wgcf/releases/download/v2.3.1/wgcf_2.3.1_linux_amd64",
             "aarch64": "https://github.com/ViRb3/wgcf/releases/download/v2.3.1/wgcf_2.3.1_linux_arm64",
         })
-        self.assertIn('checksum: "{{ exit_warp_wgcf_packages[ansible_architecture].checksum }}"', self.REGISTER)
+        self.assertIn('checksum: "{{ exit_warp_wgcf_packages[ansible_facts.architecture].checksum }}"', self.REGISTER)
         self.assertEqual(defaults["exit_warp_wgcf_path"], "/usr/local/libexec/kalimera/wgcf")
 
     def test_every_task_is_limited_to_exit_and_to_the_toggle(self) -> None:
@@ -4814,7 +4814,7 @@ class MasqueRoleTests(unittest.TestCase):
             "aarch64": "https://github.com/Diniboy1123/usque/releases/download/v4.3.0/usque_4.3.0_linux_arm64.zip",
         })
         self.assertEqual(defaults["exit_warp_masque_path"], "/usr/local/libexec/kalimera/usque")
-        self.assertIn("exit_warp_masque_packages[ansible_architecture].checksum is match('^sha256:[0-9a-f]{64}$')", self.TASKS)
+        self.assertIn("exit_warp_masque_packages[ansible_facts.architecture].checksum is match('^sha256:[0-9a-f]{64}$')", self.TASKS)
 
     def test_usque_is_downloaded_unpacked_without_new_packages_and_installed(self) -> None:
         tasks = self.tasks()
@@ -4825,7 +4825,7 @@ class MasqueRoleTests(unittest.TestCase):
         for name in order:
             self.assertEqual(tasks[name]["when"], self.ENABLED, name)
         download = tasks["Загрузка закреплённого выпуска usque"]["ansible.builtin.get_url"]
-        self.assertEqual(download["checksum"], "{{ exit_warp_masque_packages[ansible_architecture].checksum }}")
+        self.assertEqual(download["checksum"], "{{ exit_warp_masque_packages[ansible_facts.architecture].checksum }}")
         self.assertEqual(download["dest"], "{{ exit_warp_masque_archive_path }}")
         unpack = tasks["Распаковка выпуска usque"]["ansible.builtin.command"]
         self.assertEqual(unpack["argv"], [

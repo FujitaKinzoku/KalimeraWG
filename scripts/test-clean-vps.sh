@@ -61,6 +61,8 @@ done
 checks_passed=true
 cd "$repo_root"
 export ANSIBLE_NOCOLOR=1
+# Как в ./deploy: ansible.cfg на общедоступном диске Ansible пропускает.
+export ANSIBLE_INJECT_FACT_VARS=False
 common_args=(
     -i "$inventory_real"
     --vault-password-file "$password_real"

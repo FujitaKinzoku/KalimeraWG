@@ -4,6 +4,9 @@
   gather_facts: false
   any_errors_fatal: true
   pre_tasks:
+    - name: Граница сведений, полученных с серверов
+      ansible.builtin.include_tasks: tasks/fact-boundary.yml
+
     - name: Адрес ENTRY для отчёта cascade-check
       ansible.builtin.include_role:
         name: cascade_check

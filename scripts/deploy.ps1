@@ -30,6 +30,8 @@ if ((Get-Content -LiteralPath $vaultFile -TotalCount 1) -notmatch '^\$ANSIBLE_VA
     throw "Отказ от использования незашифрованного файла Vault: $vaultFile"
 }
 
+# Как в ./deploy: ansible.cfg на общедоступном диске Ansible пропускает.
+$env:ANSIBLE_INJECT_FACT_VARS = 'False'
 Push-Location $repoRoot
 try {
     & "$PSScriptRoot\validate.ps1"

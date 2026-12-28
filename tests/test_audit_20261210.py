@@ -588,12 +588,12 @@ class ClientPathLimits(unittest.TestCase):
         return int(lines[0].rsplit("=", 1)[1])
 
     def test_conntrack_table_is_sized_by_memory_and_never_below_the_kernel_choice(self) -> None:
-        self.assertEqual(self.conntrack_max(ansible_memtotal_mb=460), 65536)
-        self.assertEqual(self.conntrack_max(ansible_memtotal_mb=961), 131072)
-        self.assertEqual(self.conntrack_max(ansible_memtotal_mb=3900), 131072)
-        self.assertEqual(self.conntrack_max(ansible_memtotal_mb=7900), 262144)
+        self.assertEqual(self.conntrack_max(ansible_facts={"memtotal_mb": 460}), 65536)
+        self.assertEqual(self.conntrack_max(ansible_facts={"memtotal_mb": 961}), 131072)
+        self.assertEqual(self.conntrack_max(ansible_facts={"memtotal_mb": 3900}), 131072)
+        self.assertEqual(self.conntrack_max(ansible_facts={"memtotal_mb": 7900}), 262144)
         self.assertEqual(self.conntrack_max(), 131072)
-        self.assertEqual(self.conntrack_max(ansible_memtotal_mb=961, security_conntrack_max=500000), 500000)
+        self.assertEqual(self.conntrack_max(ansible_facts={"memtotal_mb": 961}, security_conntrack_max=500000), 500000)
         tasks = (ROOT / "roles/security/tasks/main.yml").read_text(encoding="utf-8")
         # Модуль загружается до применения sysctl: и при старте, и при deploy.
         self.assertLess(tasks.index("/etc/modules-load.d/kalimera-conntrack.conf"), tasks.index("src: sysctl.conf.j2"))

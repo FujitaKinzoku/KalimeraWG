@@ -9,9 +9,9 @@
     quiet: true
     that:
       - entry_sing_box_version | length > 0
-      - ansible_architecture in entry_sing_box_packages
-      - entry_sing_box_packages[ansible_architecture].url is match('^https://github.com/SagerNet/sing-box/releases/download/')
-      - entry_sing_box_packages[ansible_architecture].checksum is match('^sha256:[0-9a-f]{64}$')
+      - ansible_facts.architecture in entry_sing_box_packages
+      - entry_sing_box_packages[ansible_facts.architecture].url is match('^https://github.com/SagerNet/sing-box/releases/download/')
+      - entry_sing_box_packages[ansible_facts.architecture].checksum is match('^sha256:[0-9a-f]{64}$')
       - entry_ru_tun_stack in ['system', 'gvisor', 'mixed']
       - (vault_proxy_username | default(vault_soax_username | default(''))) is string
       - (vault_proxy_password | default(vault_soax_password | default(''))) is string
@@ -189,14 +189,14 @@
   ansible.builtin.include_tasks: "{{ role_path }}/../common/tasks/package-seed.yml"
   vars:
     package_seed_dest: "{{ sing_box_package_cache }}"
-    package_seed_checksum: "{{ entry_sing_box_packages[ansible_architecture].checksum }}"
+    package_seed_checksum: "{{ entry_sing_box_packages[ansible_facts.architecture].checksum }}"
   when: entry_ru_proxy_enabled | bool or reality_fallback_enabled | default(false) | bool
 
 - name: "Загрузка: прокси sing-box - этап 4"
   ansible.builtin.get_url:
-    url: "{{ entry_sing_box_packages[ansible_architecture].url }}"
+    url: "{{ entry_sing_box_packages[ansible_facts.architecture].url }}"
     dest: "{{ sing_box_package_cache }}"
-    checksum: "{{ entry_sing_box_packages[ansible_architecture].checksum }}"
+    checksum: "{{ entry_sing_box_packages[ansible_facts.architecture].checksum }}"
     owner: root
     group: root
     mode: "0644"
@@ -211,7 +211,7 @@
   ansible.builtin.include_tasks: "{{ role_path }}/../common/tasks/package-keep.yml"
   vars:
     package_seed_dest: "{{ sing_box_package_cache }}"
-    package_seed_checksum: "{{ entry_sing_box_packages[ansible_architecture].checksum }}"
+    package_seed_checksum: "{{ entry_sing_box_packages[ansible_facts.architecture].checksum }}"
     package_seed_refresh: "{{ sing_box_package_download is changed }}"
   when: entry_ru_proxy_enabled | bool or reality_fallback_enabled | default(false) | bool
 
@@ -909,7 +909,7 @@
       ansible.builtin.copy:
         src: "{{ sing_box_config_path }}"
         dest: >-
-          {{ sing_box_backup_dir }}/config.json.{{ ansible_date_time.iso8601_basic_short }}
+          {{ sing_box_backup_dir }}/config.json.{{ ansible_facts.date_time.iso8601_basic_short }}
         remote_src: true
         owner: root
         group: root

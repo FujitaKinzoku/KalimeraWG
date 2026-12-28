@@ -113,7 +113,7 @@
     - name: Резервное копирование конфигурации mobile AWG 3.1
       ansible.builtin.copy:
         src: "{{ awg3_mobile_config_path }}"
-        dest: "{{ awg3_mobile_backup_dir }}/{{ entry_mobile_client_interface }}.conf.{{ ansible_date_time.iso8601_basic_short }}"
+        dest: "{{ awg3_mobile_backup_dir }}/{{ entry_mobile_client_interface }}.conf.{{ ansible_facts.date_time.iso8601_basic_short }}"
         remote_src: true
         owner: root
         group: root

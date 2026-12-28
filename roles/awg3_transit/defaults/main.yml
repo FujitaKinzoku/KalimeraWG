@@ -28,8 +28,8 @@ awg3_build_root: /usr/local/src/awg-iac
 awg3_cache_root: /var/cache/awg-iac/awg3
 awg3_go_install_root: "/opt/awg-iac/go-{{ awg3_go_version }}"
 awg3_go_current_link: /opt/awg-iac/go
-awg3_go_cached_binary: "{{ awg3_cache_root }}/amneziawg-go-{{ awg3_go_source_commit }}-{{ ansible_architecture }}"
-awg3_tools_cached_binary: "{{ awg3_cache_root }}/awg-v3-{{ awg3_tools_source_commit }}-{{ ansible_architecture }}"
+awg3_go_cached_binary: "{{ awg3_cache_root }}/amneziawg-go-{{ awg3_go_source_commit }}-{{ ansible_facts.architecture }}"
+awg3_tools_cached_binary: "{{ awg3_cache_root }}/awg-v3-{{ awg3_tools_source_commit }}-{{ ansible_facts.architecture }}"
 awg3_transit_candidate_path: "/run/{{ awg3_transit_interface }}.awg3-candidate.conf"
 awg3_transit_backup_dir: "/root/config-backups/{{ awg_node_role }}/awg3"
 awg3_mtu_auto: true

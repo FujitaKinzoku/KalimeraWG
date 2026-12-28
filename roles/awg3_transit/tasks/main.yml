@@ -28,7 +28,7 @@
   ansible.builtin.assert:
     quiet: true
     that:
-      - ansible_architecture in awg3_go_archives
+      - ansible_facts.architecture in awg3_go_archives
       - vault_awg3_header_protection_key is defined
       - vault_awg3_header_protection_key | length == 44
       - awg3_peer_endpoint_host | length > 0
@@ -76,15 +76,15 @@
 - name: "Копия на управляющем узле: компилятор Go для нового сервера"
   ansible.builtin.include_tasks: "{{ role_path }}/../common/tasks/package-seed.yml"
   vars:
-    package_seed_dest: "{{ awg3_cache_root }}/{{ awg3_go_archives[ansible_architecture].filename }}"
-    package_seed_checksum: "{{ awg3_go_archives[ansible_architecture].checksum }}"
+    package_seed_dest: "{{ awg3_cache_root }}/{{ awg3_go_archives[ansible_facts.architecture].filename }}"
+    package_seed_checksum: "{{ awg3_go_archives[ansible_facts.architecture].checksum }}"
   when: awg3_transit_enabled | bool
 
 - name: "Загрузка закреплённого компилятора Go"
   ansible.builtin.get_url:
-    url: "https://go.dev/dl/{{ awg3_go_archives[ansible_architecture].filename }}"
-    dest: "{{ awg3_cache_root }}/{{ awg3_go_archives[ansible_architecture].filename }}"
-    checksum: "{{ awg3_go_archives[ansible_architecture].checksum }}"
+    url: "https://go.dev/dl/{{ awg3_go_archives[ansible_facts.architecture].filename }}"
+    dest: "{{ awg3_cache_root }}/{{ awg3_go_archives[ansible_facts.architecture].filename }}"
+    checksum: "{{ awg3_go_archives[ansible_facts.architecture].checksum }}"
     owner: root
     group: root
     mode: "0644"
@@ -98,14 +98,14 @@
 - name: "Копия на управляющем узле: сохранение компилятора Go"
   ansible.builtin.include_tasks: "{{ role_path }}/../common/tasks/package-keep.yml"
   vars:
-    package_seed_dest: "{{ awg3_cache_root }}/{{ awg3_go_archives[ansible_architecture].filename }}"
-    package_seed_checksum: "{{ awg3_go_archives[ansible_architecture].checksum }}"
+    package_seed_dest: "{{ awg3_cache_root }}/{{ awg3_go_archives[ansible_facts.architecture].filename }}"
+    package_seed_checksum: "{{ awg3_go_archives[ansible_facts.architecture].checksum }}"
     package_seed_refresh: "{{ awg3_go_archive_download is changed }}"
   when: awg3_transit_enabled | bool
 
 - name: "Распаковка закреплённого компилятора Go"
   ansible.builtin.unarchive:
-    src: "{{ awg3_cache_root }}/{{ awg3_go_archives[ansible_architecture].filename }}"
+    src: "{{ awg3_cache_root }}/{{ awg3_go_archives[ansible_facts.architecture].filename }}"
     dest: "{{ awg3_go_install_root }}"
     remote_src: true
     extra_opts: [--strip-components=1]
@@ -300,7 +300,7 @@
     - name: "Резервное копирование конфигурации AWG 3+"
       ansible.builtin.copy:
         src: "{{ awg3_transit_config_path }}"
-        dest: "{{ awg3_transit_backup_dir }}/{{ awg3_transit_interface }}.conf.{{ ansible_date_time.iso8601_basic_short }}"
+        dest: "{{ awg3_transit_backup_dir }}/{{ awg3_transit_interface }}.conf.{{ ansible_facts.date_time.iso8601_basic_short }}"
         remote_src: true
         owner: root
         group: root

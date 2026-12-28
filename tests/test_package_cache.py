@@ -704,7 +704,7 @@ class RoleContextTests(RealAnsibleCase):
             return {"x86_64": {"url": UNREACHABLE, "checksum": self.checksum(name)}}
 
         return {
-            "ansible_architecture": "x86_64", "awg_node_role": "exit",
+            "ansible_facts": {"architecture": "x86_64"}, "awg_node_role": "exit",
             "front_relay_enabled": True, "front_xray_packages": pinned("xray"),
             "front_xray_package_cache": str(server / "xray.zip"),
             "entry_ru_proxy_enabled": True, "reality_fallback_enabled": False,

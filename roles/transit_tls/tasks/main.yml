@@ -55,7 +55,7 @@
 
 - name: Закреплённый пакет sing-box для запасного транспорта
   ansible.builtin.set_fact:
-    transit_tls_package: "{{ hostvars[groups['entry'][0]].entry_sing_box_packages[ansible_architecture] }}"
+    transit_tls_package: "{{ hostvars[groups['entry'][0]].entry_sing_box_packages[ansible_facts.architecture] }}"
   when: transit_tls_enabled | bool
 
 - name: Проверка закреплённого пакета sing-box

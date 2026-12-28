@@ -930,7 +930,7 @@ class ManifestTests(SettingsCase):
         self.assertEqual(json.dumps(server.deploy(), sort_keys=True), first)
         self.assertEqual(sorted(json.loads(first)), ["layers", "role", "schema", "settings"])
         template = MANIFEST_TEMPLATE.read_text(encoding="utf-8")
-        for word in ("now(", "ansible_date_time", "epoch", "strftime", "random", "kalimera_revision"):
+        for word in ("now(", "ansible_date_time", "ansible_facts.date_time", "epoch", "strftime", "random", "kalimera_revision"):
             self.assertNotIn(word, template)
         # Без вычисления значений (запись после неудачи) их в файле нет вовсе.
         self.assertIsNone(server.deploy(record=False)["settings"])

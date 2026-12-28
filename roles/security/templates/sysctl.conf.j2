@@ -32,7 +32,7 @@ net.ipv4.tcp_mtu_probing = 1
 # выбрало бы само; запись занимает около 320 байт, и память расходуется только
 # по мере заполнения. Минус в начале строки: пока модуль nf_conntrack не загружен,
 # ключа нет, и это не ошибка (при старте модуль загружает modules-load.d).
-{% set conntrack_memory_mb = ansible_memtotal_mb | default(1024) | int %}
+{% set conntrack_memory_mb = ansible_facts.memtotal_mb | default(1024) | int %}
 {% set conntrack_max = (security_conntrack_max | default(0) | int) or (65536 if conntrack_memory_mb < 900 else (131072 if conntrack_memory_mb < 4096 else 262144)) %}
 -net.netfilter.nf_conntrack_max = {{ conntrack_max }}
 # Защита ядра без запрета DKMS, TUN, трассировки PMTU и сетевого администрирования.
