@@ -53,6 +53,7 @@ proxy-address add 203.0.113.0/24   # адрес или сеть через ро�
 | Замена EXIT: основного, резервного или третьего | `kalimera-deploy --resume --replace-exit [primary\|standby\|third]` (спросит пароль sudo; без имени спросит, какой) |
 | Замена FRONT | `kalimera-deploy --resume --replace-front` (спросит пароль sudo), затем `--commit-front-replacement` |
 | Запасной CDN | `kalimera-deploy --resume --enable-spare-cdn` (спросит домен и входит ли он в AUTO; «нет» - холодный резерв), `--disable-spare-cdn`; профиль `-SPARE` в подписке, см. [front-relay.md](front-relay.md) |
+| Запас доменов CDN (на ENTRY) | `kalimera-deploy --domains`: какие домены в профилях, какие готовы на замену; `--domains check` - проверить все; `--domains add ДОМЕН`, `--domains remove ДОМЕН` (спросят пароль sudo); см. [front-relay.md](front-relay.md#запас-доменов) |
 | Домены CDN у телефонов | на ENTRY: `kalimera-domains` - через какой домен телефоны перестали приходить и почему, `kalimera-domains check` - проверить причину сейчас, `kalimera-domains off`, `on`; на FRONT: `vless-user domains` - когда через какой домен приходили; см. [front-relay.md](front-relay.md#какой-домен-перестал-работать-у-телефонов) |
 | Аварийный канал через бакет S3 | `kalimera-deploy --resume --enable-bucket-channel` (спросит хранилище, бакет и ключ; канал остаётся в холодном резерве), `--disable-bucket-channel`; на FRONT: `vless-user bucket` (состояние), `bucket on [--hours ЧАСЫ]`, `bucket off`, `bucket check`, `bucket window [СЕКУНДЫ\|default]` (окно активного опроса без deploy: показать, задать от 2 до 300 с, вернуть значение из inventory); профиль `-BUCKET` в подписке, см. [bucket-channel.md](bucket-channel.md) |
 | Восстановление погибшего FRONT на новом сервере | `kalimera-deploy --resume --restore-front` (спросит пароль sudo): прежний домен, пользователи, ссылки подписки и сертификат из копии на ENTRY; обновить копию сейчас: `controller-backup` |
@@ -97,7 +98,7 @@ proxy-address add 203.0.113.0/24   # адрес или сеть через ро�
 | `dot-switch`, `doh-switch`, `reality-dest-switch`, `awg-mobile`, `awg-old` | всё, кроме состояния и списка: `custom`, `yandex`, `set`, `reset`, `on`, `off` |
 | обслуживание | `self-heal run\|on\|off`, `kalimera-domains on\|off`, `maintenance`, `update-all`, `kalimera-updates install kernel`, `maintenance-time ЧЧ:ММ ЗОНА` |
 | безопасность | `f2b-reset IP\|--all`, `ssh-key-audit delete`, `telegram-test`, `kalimera-secretctl seal\|adopt\|link\|unlock`; на EXIT и FRONT: `entry-address allow АДРЕС`, `entry-address cancel` |
-| `kalimera-deploy` | любой `--resume`, с флагами и без, `--terminal-only`, `--dns-api set\|remove` |
+| `kalimera-deploy` | любой `--resume`, с флагами и без, `--terminal-only`, `--dns-api set\|remove`, `--domains add\|remove` |
 | каскад | на ENTRY: `cascade-reboot --yes`, `cascade-reboot auto on\|off`, `controller-backup` (создать копию), `controller-backup key`; на любом сервере: `cascade-maintenance start\|finish` |
 
 Без пароля:
@@ -121,7 +122,8 @@ proxy-address add 203.0.113.0/24   # адрес или сеть через ро�
   `proxy-trackers check`, `proxy-trackers apply|remove ... --dry-run`,
   `soax-auto locations`, `soax-auto balance`, `kalimera-domains check`;
 - установщик и каскад: `kalimera-deploy --summary`, `--attach`, `--journal`,
-  `--dns-api`, `--dns-api check`, `--entry-move-check`; `cascade-reboot` без слов (порядок и проверка
+  `--dns-api`, `--dns-api check`, `--domains`, `--domains check`,
+  `--entry-move-check`; `cascade-reboot` без слов (порядок и проверка
   без перезагрузки) и `cascade-reboot status`; `cascade-maintenance` (состояние);
   `maintenance-time show`;
 - справка команды, где она есть: `КОМАНДА --help`;

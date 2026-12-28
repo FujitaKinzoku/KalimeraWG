@@ -195,6 +195,9 @@ kalimera-deploy --attach
 kalimera-deploy --journal
 kalimera-deploy --dns-api
 kalimera-deploy --dns-api check
+kalimera-deploy --domains
+kalimera-deploy --domains list
+kalimera-deploy --domains check
 kalimera-deploy --entry-move-check
 cascade-reboot
 cascade-reboot status
@@ -344,6 +347,9 @@ kalimera-deploy --resume --enable-standby-exit
 kalimera-deploy --terminal-only
 kalimera-deploy --dns-api set
 kalimera-deploy --dns-api remove
+kalimera-deploy --domains add
+kalimera-deploy --domains add cdn2.example.com
+kalimera-deploy --domains remove cdn2.example.com
 cascade-reboot --yes
 cascade-reboot --yes --force
 cascade-reboot auto on
@@ -890,7 +896,9 @@ class Health05MenuTests(unittest.TestCase):
                 # шлюза, и прежний список команд с паролем к ней не применяется.
                 self.assertEqual(runner.tier(["exit-path", "tick"]), "refused")
                 self.assertEqual(runner.tier(["controller-backup", "export"]), "refused")
-                for argv in (["exit-path", "tick"], ["kalimera-deploy", "--dns-api", "set", "extra"]):
+                for argv in (["exit-path", "tick"], ["kalimera-deploy", "--dns-api", "set", "extra"],
+                             ["kalimera-deploy", "--domains", "add", "a b"], ["kalimera-deploy", "--domains", "add", "one.example", "x"],
+                             ["kalimera-deploy", "--domains", "remove"], ["kalimera-deploy", "--domains", "add", "--yes"]):
                     self.assertEqual(session.command_line(argv, "local"), (["sudo", "-n", str(opened), *argv], False))
 
     def test_gateway_of_the_previous_release_keeps_the_former_list(self) -> None:

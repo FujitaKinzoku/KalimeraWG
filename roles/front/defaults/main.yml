@@ -34,7 +34,10 @@ front_cdn_check_required: false
 # front_spare_cdn_auto включён, в -AUTO между основным CDN и резервными каскадами.
 # С front_spare_cdn_auto: false запасной CDN остаётся в холодном резерве: в -AUTO
 # не входит, телефоны его не опрашивают, а awg-health не шлёт через него проб;
-# им пользуются, только выбрав профиль -SPARE в приложении. До двух доменов.
+# им пользуются, только выбрав профиль -SPARE в приложении.
+# В профилях стоят первые два домена списка; следующие (всего до шести) ждут замены:
+# kalimera-deploy --domains на ENTRY. Домены, которые владелец ещё настраивает, лежат
+# в inventory отдельно, в front_spare_cdn_preparing: роли их не читают.
 front_spare_cdn_domains: []
 front_spare_cdn_auto: true
 # Датчик молчащих доменов (docs/front-relay.md, «Какой домен перестал работать у

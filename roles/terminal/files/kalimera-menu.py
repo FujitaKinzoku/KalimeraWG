@@ -528,6 +528,8 @@ def needs_password(argv: list, entry: bool = True) -> bool:
         return True
     if argv[:2] == ["kalimera-deploy", "--dns-api"]:
         return argv[2:3] in (["set"], ["remove"])
+    if argv[:2] == ["kalimera-deploy", "--domains"]:
+        return argv[2:3] in (["add"], ["remove"])
     if argv[:2] == ["kalimera-deploy", "--resume"]:
         return any(flag in ("--replace-front", "--restore-front", "--enable-standby-exit", "--enable-third-exit",
                             "--replace-exit")
@@ -2307,6 +2309,18 @@ def build_tree(s: Session) -> Node:
             act("Показать ключ восстановления", "controller-backup key",
                 note="нужен пароль sudo; ключ хранится вне серверов"),
         ) if entry else None,
+        section(
+            "Запас доменов CDN",
+            act("Домены: какие в профилях, какие готовы", "kalimera-deploy --domains"),
+            act("Проверить все домены", "kalimera-deploy --domains check",
+                note="ведут ли на этот FRONT, сертификат, ответ из-за рубежа"),
+            act("Принять новый домен", "kalimera-deploy --domains add {domain}",
+                ask=(Ask("domain", "Домен", pattern=DOMAIN_RE, hint="например cdn2.example.com"),),
+                note="нужен пароль sudo; ресурс CDN создайте заранее"),
+            act("Убрать домен", "kalimera-deploy --domains remove {domain}",
+                ask=(Ask("domain", "Домен", pattern=DOMAIN_RE),), note="нужен пароль sudo"),
+            note="замена домену, который закрыли у абонентов",
+        ) if entry and s.flag("front_cdn_enabled") else None,
         section(
             "Ключ API провайдера DNS",
             act("Состояние: какие A-записи меняет установщик", "kalimera-deploy --dns-api"),

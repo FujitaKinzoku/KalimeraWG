@@ -35,6 +35,7 @@ import urllib.request
 import uuid
 import zoneinfo
 from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import NamedTuple
 
@@ -4100,25 +4101,45 @@ _EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 
 # --- Запасной CDN: ещё один ресурс CDN с тем же источником (docs/front-relay.md) ---
 
+# Сколько запасных доменов стоит в профилях: телефон с -AUTO опрашивает каждый.
 SPARE_CDN_MAX = 2
+# Сколько их в списке front_spare_cdn_domains: первые два в профилях, остальные ждут
+# в очереди (kalimera-deploy --domains). То же число проверяет роль front.
+SPARE_CDN_LIST_MAX = 6
+SPARE_CDN_KEY = "front_spare_cdn_domains"
+# Домены, которые владелец ещё настраивает у провайдера CDN. Роли их не читают.
+SPARE_CDN_PREPARING_KEY = "front_spare_cdn_preparing"
+# Меньше стольких дней до конца сертификата домен не принимается: CDN продлевает его
+# раньше, и такой остаток значит, что продление не работает.
+SPARE_CDN_CERT_DAYS = 7
 _SPARE_CDN_DOMAIN_RE = re.compile(
     r"^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+$"
 )
 
 
-def spare_cdn_problem(domain: str, front_vars: dict) -> str:
-    """Почему домен не годится запасным CDN этого FRONT; пустая строка - годится.
-
-    Запасной CDN - ресурс CDN, источник которого тот же origin-домен. Один и тот
-    же запрос на путь XHTTP (он не кэшируется) уходит напрямую на origin-домен и
-    через запасной CDN: ответы должны совпасть. Настоящий пакет аплинка через
-    запасной CDN проверяет awg-health на самом FRONT при применении.
-    """
-    origin = str(front_vars.get("front_origin_domain") or "")
+def spare_cdn_name_problem(domain: str, front_vars: dict) -> str:
+    """Почему такое имя не может быть запасным доменом; проверка без обращения к сети."""
     if not _SPARE_CDN_DOMAIN_RE.match(domain):
         return "нужно доменное имя вида cdn2.example.com"
-    if domain in (origin, str(front_vars.get("front_cdn_domain") or "")):
+    if domain in (str(front_vars.get("front_origin_domain") or ""), str(front_vars.get("front_cdn_domain") or "")):
         return "это домен самого FRONT или его основного CDN: запасному CDN нужен свой домен"
+    return ""
+
+
+def spare_cdn_problem(domain: str, front_vars: dict) -> str:
+    """Почему домен не годится запасным CDN этого FRONT; пустая строка - годится."""
+    return spare_cdn_name_problem(domain, front_vars) or cdn_domain_problem(domain, front_vars)
+
+
+def cdn_domain_problem(domain: str, front_vars: dict) -> str:
+    """Почему домен CDN не ведёт на этот FRONT; пустая строка - ведёт.
+
+    У ресурса CDN источник - origin-домен FRONT. Один и тот же запрос на путь XHTTP
+    (он не кэшируется) уходит напрямую на origin-домен и через домен CDN: ответы
+    должны совпасть. Настоящий пакет аплинка через запасной CDN проверяет
+    awg-health на самом FRONT при применении.
+    """
+    origin = str(front_vars.get("front_origin_domain") or "")
     path = str(front_vars.get("front_xhttp_path") or "/")
     direct = http_status(f"https://{origin}{path}")
     if direct is None or direct >= 500:
@@ -4141,13 +4162,64 @@ def spare_cdn_problem(domain: str, front_vars: dict) -> str:
     return ""
 
 
-def enable_spare_cdn(production: Path) -> bool:
-    """Подключить запасной CDN к FRONT (docs/front-relay.md, «Запасной CDN»).
+def served_certificate(domain: str, timeout: float = 10.0) -> dict | None:
+    """Имена и остаток срока сертификата, который отдаёт домен; None - не прочитан."""
+    try:
+        with socket.create_connection((domain, 443), timeout=timeout) as raw, \
+                ssl.create_default_context().wrap_socket(raw, server_hostname=domain) as sock:
+            certificate = sock.getpeercert()
+        names = [value.lower() for kind, value in certificate.get("subjectAltName", ()) if kind == "DNS"]
+        days = int((ssl.cert_time_to_seconds(certificate["notAfter"]) - time.time()) // 86400)
+    except (OSError, ValueError, KeyError):
+        return None
+    return {"names": names, "days": days}
 
-    Меняются только переменные FRONT в inventory: nginx и Xray на FRONT остаются
-    как есть, новый домен попадает в клиентские профили. Сам ресурс CDN владелец
-    создаёт у провайдера заранее.
+
+def spare_domains_of(front_vars: dict, key: str = SPARE_CDN_KEY) -> list[str]:
+    value = front_vars.get(key)
+    return [str(item) for item in value if item] if isinstance(value, list) else []
+
+
+def spare_domain_review(domain: str, production: Path, front_vars: dict) -> tuple[str, list[str]]:
+    """Приёмка домена CDN: (почему не принят, замечания). Пустая причина - принят.
+
+    Кроме ответа FRONT проверяется то, что связывает домены между собой: один
+    сертификат на два домена каскада или общий регистрируемый домен позволяют
+    закрыть оба сразу.
     """
+    problem = cdn_domain_problem(domain, front_vars)
+    if problem:
+        return problem, []
+    notes: list[str] = []
+    others = [name for name in cascade_public_names(production) if name != domain]
+    certificate = served_certificate(domain)
+    if certificate is None:
+        notes.append("сертификат прочитать не удалось: сверьте его в кабинете CDN")
+    else:
+        shared = [name for name in certificate["names"] if name in others]
+        if shared:
+            return (
+                f"сертификат выдан сразу на {', '.join([domain, *shared])}: по нему видно, что домены "
+                "принадлежат одному каскаду. Выпустите этому домену отдельный сертификат"
+            ), []
+        if certificate["days"] < SPARE_CDN_CERT_DAYS:
+            return (
+                f"сертификат истекает через {max(0, certificate['days'])} дн.: проверьте его продление в кабинете CDN"
+            ), []
+        foreign = [name for name in certificate["names"] if name not in (domain, f"*.{domain.split('.', 1)[-1]}")]
+        if foreign:
+            notes.append(f"в сертификате есть и другие имена ({', '.join(foreign[:3])}): лучше отдельный сертификат")
+    relatives = [name for name in others if registered_domain(name) == registered_domain(domain)]
+    if relatives:
+        notes.append(
+            f"общий домен {registered_domain(domain)} с {', '.join(relatives[:3])}: если закроют весь домен, "
+            "перестанут работать все эти имена"
+        )
+    return "", notes
+
+
+def cdn_front(production: Path) -> tuple[Path, dict]:
+    """Переменные FRONT, который работает через CDN; без него запасные домены подключать некуда."""
     front_path = production / "group_vars" / "front.yml"
     if not front_path.is_file():
         fail(
@@ -4162,8 +4234,19 @@ def enable_spare_cdn(production: Path) -> bool:
             "Запасной CDN нужен FRONT, который работает через CDN. У этого FRONT только прямой "
             "доступ: основной CDN подключается при --enable-front."
         )
+    return front_path, front_vars
+
+
+def enable_spare_cdn(production: Path) -> bool:
+    """Подключить запасной CDN к FRONT (docs/front-relay.md, «Запасной CDN»).
+
+    Меняются только переменные FRONT в inventory: nginx и Xray на FRONT остаются
+    как есть, новый домен попадает в клиентские профили. Сам ресурс CDN владелец
+    создаёт у провайдера заранее.
+    """
+    front_path, front_vars = cdn_front(production)
     origin = str(front_vars.get("front_origin_domain") or "")
-    current = [str(item) for item in front_vars.get("front_spare_cdn_domains") or [] if item]
+    current = spare_domains_of(front_vars)
     lines = [
         "Запасной CDN - ещё один ресурс CDN, у другого провайдера или на другом",
         f"домене, с тем же источником: {origin}. На FRONT для него ничего не",
@@ -4177,16 +4260,23 @@ def enable_spare_cdn(production: Path) -> bool:
         "запроса, пока вы сами не выберете профиль -SPARE.",
     ]
     if current:
-        lines.append("Сейчас подключён: " + ", ".join(current) + ".")
+        lines.append("Сейчас подключён: " + ", ".join(current[:SPARE_CDN_MAX]) + ".")
+    if current[SPARE_CDN_MAX:]:
+        lines.append("Ждут в очереди: " + ", ".join(current[SPARE_CDN_MAX:]) + ".")
     ui_panel("ЗАПАСНОЙ CDN", lines, "cyan")
     domains = list(current)
-    if len(current) >= SPARE_CDN_MAX:
-        print(f"Запасных CDN уже {len(current)}: больше не подключается. Можно изменить режим.")
+    if len(current) >= SPARE_CDN_LIST_MAX:
+        print(f"Запасных доменов уже {len(current)}: больше не подключается. Можно изменить режим.")
     elif not current or prompt_bool("Добавить ещё один домен запасного CDN", False):
         while True:
             domain = prompt("Домен запасного CDN").strip().lower().rstrip(".")
-            problem = "уже подключён" if domain in current else spare_cdn_problem(domain, front_vars)
+            notes: list[str] = []
+            problem = "уже подключён" if domain in current else spare_cdn_name_problem(domain, front_vars)
             if not problem:
+                problem, notes = spare_domain_review(domain, production, front_vars)
+            if not problem:
+                for note in notes:
+                    print(f"{domain}: {note}.")
                 break
             print(f"Домен {domain or '(пусто)'} не принят: {problem}.")
             if prompt("Enter - ввести домен снова, «-» - остановиться, ничего не меняя", "").strip() == "-":
@@ -4200,15 +4290,29 @@ def enable_spare_cdn(production: Path) -> bool:
     if domains == current and auto == bool(front_vars.get("front_spare_cdn_auto", True)):
         print("Запасной CDN уже подключён так: изменений нет.")
         return False
-    front_vars["front_spare_cdn_domains"] = domains
+    store_spare_domains(front_vars, domains, [name for name in spare_domains_of(front_vars, SPARE_CDN_PREPARING_KEY)
+                                              if name not in domains])
     front_vars["front_spare_cdn_auto"] = auto
     yaml_write(front_path, front_vars)
+    queued = domains[SPARE_CDN_MAX:]
     inventory_updated(
-        "Production inventory обновлён: запасной CDN " + ", ".join(domains)
+        "Production inventory обновлён: запасной CDN " + ", ".join(domains[:SPARE_CDN_MAX])
         + (" войдёт в профили -AUTO и -SPARE" if auto else " в холодном резерве, только профиль -SPARE")
         + " после текущего deploy."
+        + (f" В очереди: {', '.join(queued)}." if queued else "")
     )
     return True
+
+
+def store_spare_domains(front_vars: dict, domains: list[str], preparing: list[str]) -> None:
+    """Записать оба списка в переменные FRONT; пустой список в inventory не хранится."""
+    for key, value in ((SPARE_CDN_KEY, domains), (SPARE_CDN_PREPARING_KEY, preparing)):
+        if value:
+            front_vars[key] = value
+        else:
+            front_vars.pop(key, None)
+    if not domains:
+        front_vars.pop("front_spare_cdn_auto", None)
 
 
 def disable_spare_cdn(production: Path) -> bool:
@@ -4220,14 +4324,208 @@ def disable_spare_cdn(production: Path) -> bool:
     if not front_vars.get("front_spare_cdn_domains"):
         print("Запасной CDN не подключён.")
         return False
-    domains = ", ".join(str(item) for item in front_vars["front_spare_cdn_domains"])
-    for key in ("front_spare_cdn_domains", "front_spare_cdn_auto"):
-        front_vars.pop(key, None)
+    domains = ", ".join(spare_domains_of(front_vars))
+    store_spare_domains(front_vars, [], spare_domains_of(front_vars, SPARE_CDN_PREPARING_KEY))
     yaml_write(front_path, front_vars)
     inventory_updated(
         f"Production inventory обновлён: запасной CDN ({domains}) отключён. Профили -SPARE исчезнут "
         "из подписок при их обновлении; ресурс CDN у провайдера удалите сами."
     )
+    return True
+
+
+# --- Запас доменов CDN (kalimera-deploy --domains, docs/front-relay.md) ---
+#
+# Домен закрывают быстрее, чем владелец успевает подготовить новый. Поэтому домены
+# готовятся заранее и ждут в очереди: первые два из front_spare_cdn_domains стоят в
+# профилях, следующие занимают освободившееся место. Команды меняют только
+# inventory; ключ провайдера DNS для этих доменов не нужен и не используется.
+
+
+def domain_places(front_vars: dict) -> list[tuple[str, str, str]]:
+    """(домен, место, состояние) для всех доменов CDN каскада, по порядку замены."""
+    auto = bool(front_vars.get("front_spare_cdn_auto", True))
+    rows = [(str(front_vars.get("front_cdn_domain") or ""), "основной", "в профиле")]
+    for position, name in enumerate(spare_domains_of(front_vars)):
+        if position < SPARE_CDN_MAX:
+            rows.append((name, "запасной", "в профиле" if auto else "в профиле, холодный резерв"))
+        else:
+            rows.append((name, f"в очереди, {position - SPARE_CDN_MAX + 1}-й", "готов"))
+    rows += [(name, "-", "готовится") for name in spare_domains_of(front_vars, SPARE_CDN_PREPARING_KEY)]
+    return rows
+
+
+def domains_list(production: Path) -> None:
+    """Показать домены CDN и их место (kalimera-deploy --domains). К сети не обращается."""
+    _front_path, front_vars = cdn_front(production)
+    ui = kalimera_ui()
+    ui.out(ui.section("ДОМЕНЫ CDN") + ui.table(["Домен", "Место", "Состояние"], [list(row) for row in domain_places(front_vars)]))
+    ready = spare_domains_of(front_vars)[SPARE_CDN_MAX:]
+    if ready:
+        ui.out(ui.note("OK", f"готовых доменов в очереди: {len(ready)}"))
+    else:
+        ui.out(ui.note("INFO", "очередь пуста: если домен закроют, заменить его будет нечем"))
+    print("Проверить домены: kalimera-deploy --domains check. Какие из них работают у телефонов: kalimera-domains")
+    print("Добавить домен: kalimera-deploy --domains add ДОМЕН")
+
+
+def exit_tunnel_interface(production: Path) -> str:
+    """Интерфейс туннеля, через который ENTRY выпускает зарубежный трафик; пусто - его здесь нет."""
+    entry_path = production / "group_vars" / "entry.yml"
+    entry_vars = load_yaml(entry_path) if entry_path.is_file() else {}
+    table = str(entry_vars.get("entry_exit_table") or 100)
+    if not table.isdigit():
+        return ""
+    try:
+        listing = subprocess.run(["ip", "-4", "route", "show", "table", table], capture_output=True, text=True,
+                                 timeout=10, check=False).stdout
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    found = re.search(r"(?m)^default\b.*?\bdev (awg[0-9a-z-]{1,12})\b", listing)
+    return found.group(1) if found else ""
+
+
+def answers_from_abroad(domain: str, interface: str) -> bool | None:
+    """Отвечает ли домен через туннель EXIT; None - проверить отсюда нельзя."""
+    if not interface:
+        return None
+    try:
+        result = subprocess.run(
+            ["curl", "-4", "-sS", "-o", "/dev/null", "--connect-timeout", "6", "--max-time", "10",
+             "-w", "%{http_code}", "--interface", interface, f"https://{domain}/"],
+            capture_output=True, text=True, timeout=20, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    # 45 - привязать соединение к интерфейсу не разрешено: проверки не было.
+    if result.returncode == 45:
+        return None
+    return result.returncode == 0 and re.fullmatch(r"[1-4][0-9]{2}", result.stdout.strip()) is not None
+
+
+def domains_check(production: Path) -> bool:
+    """Проверить все домены CDN каскада (kalimera-deploy --domains check). Ничего не меняет.
+
+    False - не проходит проверку домен, который уже стоит в профиле или в очереди.
+    """
+    _front_path, front_vars = cdn_front(production)
+    places = domain_places(front_vars)
+    interface = exit_tunnel_interface(production)
+    print("Проверяю домены CDN...")
+
+    def review(name: str) -> tuple:
+        problem, notes = spare_domain_review(name, production, front_vars)
+        return problem, notes, answers_from_abroad(name, interface)
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        results = list(pool.map(review, [name for name, _place, _state in places]))
+    ui = kalimera_ui()
+    ui.out(ui.section("ПРОВЕРКА ДОМЕНОВ CDN"))
+    healthy = True
+    for (name, place, state), (problem, notes, abroad) in zip(places, results):
+        title = f"{name} ({state if place == '-' else place})"
+        if problem:
+            preparing = state == "готовится"
+            healthy = healthy and preparing
+            ui.out(ui.note("INFO" if preparing else "WARN", f"{title}: {problem}"))
+        elif state == "готовится":
+            ui.out(ui.note("OK", f"{title}: проверку проходит. Поставить в очередь: kalimera-deploy --domains add {name}"))
+        else:
+            ui.out(ui.note("OK", f"{title}: ведёт на этот FRONT" + ("" if abroad is None else
+                           ", из-за рубежа отвечает" if abroad else ", из-за рубежа не отвечает")))
+        for note in notes:
+            ui.out(ui.note("INFO", f"{name}: {note}"))
+    print("Срок регистрации этих доменов раз в сутки проверяет FRONT: cascade-check.")
+    return healthy
+
+
+def domains_add(production: Path, typed: str = "") -> bool:
+    """Принять домен в запас (kalimera-deploy --domains add). True - inventory изменён."""
+    front_path, front_vars = cdn_front(production)
+    domains, preparing = spare_domains_of(front_vars), spare_domains_of(front_vars, SPARE_CDN_PREPARING_KEY)
+    if not typed:
+        origin = str(front_vars.get("front_origin_domain") or "")
+        ui_panel("НОВЫЙ ДОМЕН CDN", [
+            "Домен нужен отдельный, не похожий на остальные, со своим ресурсом CDN и",
+            f"своим сертификатом. Источник ресурса - {origin} по HTTPS, заголовок Host",
+            f"и SNI - {origin}, кэширование пути VLESS выключено. Запись DNS домена -",
+            "CNAME на CDN, без проксирования у провайдера DNS.",
+        ], "cyan")
+        typed = prompt("Домен")
+    domain = typed.strip().lower().rstrip(".")
+    problem = spare_cdn_name_problem(domain, front_vars)
+    if problem:
+        fail(f"Домен {domain or '(пусто)'} не принят: {problem}.")
+    if domain in domains:
+        print(f"{domain} уже принят: {dict((name, place) for name, place, _state in domain_places(front_vars))[domain]}.")
+        return False
+    if len(domains) >= SPARE_CDN_LIST_MAX:
+        fail(f"В запасе уже {len(domains)} доменов: сначала уберите лишний, kalimera-deploy --domains remove ДОМЕН")
+    problem, notes = spare_domain_review(domain, production, front_vars)
+    for note in notes:
+        print(f"{domain}: {note}.")
+    if problem:
+        print(f"Проверку {domain} пока не проходит: {problem}.")
+        if domain in preparing:
+            print("Он остаётся в состоянии «готовится».")
+            return False
+        if len(preparing) >= SPARE_CDN_LIST_MAX or not prompt_bool("Записать его как «готовится», чтобы проверить позже", True):
+            print("Домен не записан: inventory не изменён.")
+            return False
+        store_spare_domains(front_vars, domains, [*preparing, domain])
+        yaml_write(front_path, front_vars)
+        print(f"{domain} записан как «готовится». Когда CDN будет настроен: kalimera-deploy --domains add {domain}")
+        return True
+    domains.append(domain)
+    store_spare_domains(front_vars, domains, [name for name in preparing if name != domain])
+    yaml_write(front_path, front_vars)
+    if len(domains) > SPARE_CDN_MAX:
+        print(f"{domain} принят: готов, {len(domains) - SPARE_CDN_MAX}-й в очереди.")
+    else:
+        print(f"{domain} принят: запасных доменов в профилях меньше двух, поэтому он войдёт в них сразу.")
+    print("Передать список на FRONT: kalimera-deploy --resume")
+    return True
+
+
+def domains_remove(production: Path, typed: str) -> bool:
+    """Убрать домен из запаса (kalimera-deploy --domains remove). True - inventory изменён."""
+    front_path, front_vars = cdn_front(production)
+    domain = typed.strip().lower().rstrip(".")
+    domains, preparing = spare_domains_of(front_vars), spare_domains_of(front_vars, SPARE_CDN_PREPARING_KEY)
+    if domain == str(front_vars.get("front_cdn_domain") or ""):
+        fail(f"{domain} - основной домен CDN этого FRONT: из запаса его не убрать")
+    if domain in preparing:
+        store_spare_domains(front_vars, domains, [name for name in preparing if name != domain])
+        yaml_write(front_path, front_vars)
+        print(f"{domain} убран: он только готовился, на серверах ничего не меняется.")
+        return True
+    if domain not in domains:
+        fail(f"Домена {domain or '(пусто)'} в запасе нет. Список: kalimera-deploy --domains")
+    if domains.index(domain) < SPARE_CDN_MAX:
+        following = domains[SPARE_CDN_MAX] if len(domains) > SPARE_CDN_MAX else ""
+        print(f"{domain} стоит в профилях телефонов. " + (
+            f"Его место займёт {following}." if following else "Готового домена на его место нет."))
+        if not prompt_bool("Убрать его из профилей", False):
+            print("Ничего не изменено.")
+            return False
+    domains.remove(domain)
+    store_spare_domains(front_vars, domains, preparing)
+    yaml_write(front_path, front_vars)
+    print(f"{domain} убран из запаса. Передать список на FRONT: kalimera-deploy --resume")
+    print("Ресурс CDN у провайдера удалите, когда телефоны обновят подписку: она обновляется раз в час.")
+    return True
+
+
+def run_domains_command(production: Path, words: list[str]) -> bool:
+    """kalimera-deploy --domains [list|add|check|remove]; False - есть неисправный домен."""
+    action = words[0] if words else "list"
+    if action == "add":
+        domains_add(production, words[1] if len(words) > 1 else "")
+    elif action == "remove":
+        domains_remove(production, words[1])
+    elif action == "check":
+        return domains_check(production)
+    else:
+        domains_list(production)
     return True
 
 
@@ -4285,7 +4583,7 @@ def cascade_public_names(production: Path) -> list[str]:
     front_vars = load_yaml(front_path) if front_path.is_file() else {}
     for key in ("front_origin_domain", "front_direct_domain", "front_cdn_domain"):
         names.append(str(front_vars.get(key) or ""))
-    names += [str(item) for item in front_vars.get("front_spare_cdn_domains") or []]
+    names += spare_domains_of(front_vars) + spare_domains_of(front_vars, SPARE_CDN_PREPARING_KEY)
     names += [name for name, what, _address in cascade_dns_names(production) if what != NAMED_PROFILE_TITLE]
     entry_path = production / "group_vars" / "entry.yml"
     names.append(str((load_yaml(entry_path) if entry_path.is_file() else {}).get("entry_public_endpoint") or ""))
@@ -18210,6 +18508,16 @@ def run_installer() -> None:
         ),
     )
     parser.add_argument(
+        "--domains",
+        nargs="*",
+        default=None,
+        metavar="ДЕЙСТВИЕ",
+        help=(
+            "запас доменов CDN на случай блокировки. Без действия или list - показать; add ДОМЕН - "
+            "проверить и поставить в очередь, check - проверить все, remove ДОМЕН - убрать"
+        ),
+    )
+    parser.add_argument(
         "--restore-entry",
         metavar="ФАЙЛ",
         type=Path,
@@ -18392,7 +18700,13 @@ def run_installer() -> None:
         args.controller_backup_key,
         args.entry_move_check,
         bool(args.dns_api),
+        args.domains is not None,
     ]
+    if args.domains is not None:
+        words = args.domains or ["list"]
+        allowed = {"list": (1,), "check": (1,), "add": (1, 2), "remove": (2,)}
+        if len(words) not in allowed.get(words[0], ()):
+            parser.error("--domains: без слов или list, check, add [ДОМЕН], remove ДОМЕН")
     if args.recovery_key_file and not args.restore_entry:
         parser.error("--recovery-key-file используется только вместе с --restore-entry")
     if args.restore_entry and (
@@ -18526,19 +18840,25 @@ def run_installer() -> None:
         # его сохранение не ждёт идущий deploy и не мешает ему.
         or args.dns_api
         or args.entry_move_check
+        or (args.domains is not None and args.domains[:1] not in (["add"], ["remove"]))
     )
     # Перезагрузка каскада, еженедельное окно и резервная копия контроллера тоже
     # не идут одновременно с deploy, но файл состояния deploy (--attach) не трогают.
-    lock_only = args.cascade_reboot or args.cascade_weekly or args.controller_backup
+    # Список запасных доменов лежит в inventory: идущий deploy его читает.
+    lock_only = (
+        args.cascade_reboot or args.cascade_weekly or args.controller_backup
+        or (args.domains is not None and not read_only)
+    )
     lock_holder = (
-        "cascade-reboot" if args.cascade_reboot
+        "domains" if args.domains is not None
+        else "cascade-reboot" if args.cascade_reboot
         else "cascade-weekly" if args.cascade_weekly
         else "controller-backup"
     )
     deploy_busy = ""
     if lock_only:
         deploy_busy = SESSION.acquire(sys.argv[1:], record=False, holder=lock_holder) or ""
-        if deploy_busy and args.cascade_reboot:
+        if deploy_busy and (args.cascade_reboot or args.domains is not None):
             fail(deploy_busy)
     elif not read_only:
         busy = SESSION.acquire(sys.argv[1:])
@@ -18612,6 +18932,10 @@ def run_installer() -> None:
         return
     if args.entry_move_check:
         if not entry_move_check(production, vault_password, state_root):
+            raise SystemExit(1)
+        return
+    if args.domains is not None:
+        if not run_domains_command(production, args.domains):
             raise SystemExit(1)
         return
     restoring = False

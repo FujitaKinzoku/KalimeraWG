@@ -1661,12 +1661,18 @@ def reserve_costs(count: int) -> list:
 
 
 def spare_domains(settings: dict) -> list:
-    """Домены запасных CDN этого FRONT; пусто - запасного CDN нет.
+    """Запасные домены CDN, которые стоят в профилях; пусто - запасного CDN нет.
 
     Запасной CDN - ещё один ресурс CDN с тем же источником (origin-домен этого
     FRONT). Запрос через него приходит на тот же nginx и тот же Xray, поэтому
-    профиль отличается от основного только клиентским доменом.
+    профиль отличается от основного только клиентским доменом. Телефон с -AUTO
+    опрашивает каждый домен, поэтому их не больше двух; остальные ждут замены.
     """
+    return reserved_domains(settings)[:SPARE_CDN_MAX]
+
+
+def reserved_domains(settings: dict) -> list:
+    """Все запасные домены каскада: и те, что в профилях, и те, что в очереди."""
     if "spare" not in PROFILE_KINDS:
         return []
     value = settings.get("spare_cdn")
@@ -1677,7 +1683,7 @@ def spare_domains(settings: dict) -> list:
     for name in names if isinstance(names, list) else []:
         if isinstance(name, str) and DOMAIN_RE.fullmatch(name) and name not in own and name not in picked:
             picked.append(name)
-    return picked[:SPARE_CDN_MAX]
+    return picked
 
 
 def spare_outbounds(record: dict, settings: dict) -> list:
@@ -1938,7 +1944,7 @@ def reserve_outbound(profile: object, settings: dict, tag: str) -> dict:
     domains = settings.get("domains", {})
     own = set(domains.values()) if isinstance(domains, dict) else set()
     # Запасной CDN этого же FRONT - не резервный каскад: он уже есть в профилях.
-    own.update(spare_domains(settings))
+    own.update(reserved_domains(settings))
     if address in own:
         fail(
             "Профиль резерва выдан этим же FRONT. Резерв должен быть другим "
@@ -3570,7 +3576,7 @@ def normalize_device_domains(raw: list, settings: dict) -> list:
     own = settings.get("domains", {})
     own = set(own.values()) if isinstance(own, dict) else set()
     own.add(subscription_domain(settings))
-    own.update(spare_domains(settings))
+    own.update(reserved_domains(settings))
     mine = [name for name in names if any(isinstance(domain, str) and domain and under(domain, name) for domain in own)]
     if mine:
         fail("Домены самого каскада в список не входят: " + ", ".join(mine) + "; ничего не изменено", 2)
