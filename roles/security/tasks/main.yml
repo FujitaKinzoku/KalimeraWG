@@ -570,6 +570,16 @@
     group: root
     mode: "0700"
 
+# До первого обращения к UFW в этой роли. Fail2Ban в это время работает и меняет
+# правила сам: бан, снятый или поставленный посреди deploy, стирал часть правил.
+- name: "Установка очереди запусков UFW"
+  ansible.builtin.copy:
+    src: ufw.sh
+    dest: /usr/local/sbin/ufw
+    owner: root
+    group: root
+    mode: "0755"
+
 - name: "Расчёт отпечатка требуемой политики UFW"
   ansible.builtin.set_fact:
     security_ufw_policy_fingerprint: >-
@@ -620,7 +630,7 @@
 - name: "Получение постоянного набора управляемых правил UFW"
   ansible.builtin.shell: |
     set -Eeuo pipefail
-    LC_ALL=C /usr/sbin/ufw status |
+    LC_ALL=C /usr/local/sbin/ufw status |
       /usr/bin/sed -E \
         '/#[[:space:]]+by Fail2Ban after [0-9]+ attempts against sshd[[:space:]]*$/d'
   args:
@@ -1988,7 +1998,7 @@
 - name: "Получение окончательной постоянной политики UFW после перехода SSH"
   ansible.builtin.shell: |
     set -Eeuo pipefail
-    LC_ALL=C /usr/sbin/ufw status |
+    LC_ALL=C /usr/local/sbin/ufw status |
       /usr/bin/sed -E \
         '/#[[:space:]]+by Fail2Ban after [0-9]+ attempts against sshd[[:space:]]*$/d'
   args:
