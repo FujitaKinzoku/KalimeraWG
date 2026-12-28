@@ -108,10 +108,12 @@ class CommandTests(unittest.TestCase):
         self.extra = self.root / "zzz-extra.local"
         self.state = self.root / "entry-address.json"
         self.log = self.root / "calls"
+        self.rules = self.root / "ufw-rules"
         self.program = load()
         self.program["CONFIG"].update(
             authorized_keys=str(self.keys), state=str(self.state), jail=str(self.jail), jail_extra=str(self.extra),
-            fail2ban_client=str(self.tool("fail2ban-client")), ufw=str(self.tool("ufw")))
+            fail2ban_client=str(self.tool("fail2ban-client")), ufw=str(self.firewall()))
+        self.program["FIREWALL_PAUSE"] = 0
         # От root тест выполняется только на стенде: пользователя kalimera здесь нет.
         self.program["as_admin"] = contextlib.nullcontext
 
@@ -120,6 +122,17 @@ class CommandTests(unittest.TestCase):
         path.write_text(f'#!/bin/sh\necho "{name} $*" >>"{self.log}"\n{body}\n', encoding="utf-8")
         path.chmod(0o755)
         return path
+
+    def firewall(self, before: str = "") -> Path:
+        """Подставной UFW: хранит правила в файле в том виде, в каком их выводит ufw show added."""
+        return self.tool("ufw", f"""rules="{self.rules}"
+touch "$rules"
+{before}
+case "$*" in
+"show added") cat "$rules" ;;
+prepend*) shift; {{ echo "ufw $*"; cat "$rules"; }} >"$rules.new"; mv "$rules.new" "$rules" ;;
+*delete*) shift 2; grep -vE "^ufw $*( comment |$)" "$rules" >"$rules.new"; mv "$rules.new" "$rules" ;;
+esac""")
 
     def run_command(self, *arguments: str) -> tuple[int, str, str]:
         self.log.write_text("", encoding="utf-8")
@@ -159,8 +172,10 @@ class CommandTests(unittest.TestCase):
         self.assertEqual(self.calls(), [
             "fail2ban-client -t", "fail2ban-client ping", f"fail2ban-client set sshd addignoreip {NEW}",
             f"fail2ban-client set sshd unbanip {NEW}",
-            f"ufw insert 1 allow in on ens3 proto tcp from {NEW} to any port 56777 comment "
+            "ufw show added",
+            f"ufw prepend allow in on ens3 proto tcp from {NEW} to any port 56777 comment "
             "Временный допуск нового адреса ENTRY",
+            "ufw show added",
         ])
         self.assertIn(f"[sshd]\nignoreip = %(known/ignoreip)s {NEW}\n", self.extra.read_text(encoding="utf-8"))
         # Временных файлов рядом с ключами не остаётся.
@@ -188,13 +203,13 @@ class CommandTests(unittest.TestCase):
         delete = f"ufw --force delete allow in on ens3 proto tcp from {NEW} to any port 56777"
         for finish in (("allow", NEXT), ("cancel",)):
             with self.subTest(finish=finish):
-                self.tool("ufw")
+                self.firewall()
                 self.run_command("allow", NEW)
-                self.tool("ufw", '[ "$2" = delete ] && { echo busy >&2; exit 1; }; exit 0')
+                self.firewall('[ "$2" = delete ] && { echo busy >&2; exit 1; }')
                 code, _out, err = self.run_command("allow", NEXT)
                 self.assertEqual(code, 1)
                 self.assertIn(f"UFW: правило для {NEW} не убрано: busy.", err)
-                self.tool("ufw")
+                self.firewall()
                 self.assertEqual(self.run_command(*finish)[0], 0)
                 self.assertIn(delete, self.calls())
                 self.run_command("cancel")
@@ -223,9 +238,10 @@ class CommandTests(unittest.TestCase):
         self.assertEqual(self.text(), KEYS)
         self.assertFalse(self.extra.exists())
         self.assertFalse(self.state.exists())
+        self.assertEqual(self.rules.read_text(encoding="utf-8"), "")
         self.assertEqual(self.calls(), [
-            f"ufw --force delete allow in on ens3 proto tcp from {NEW} to any port 56777",
-            "fail2ban-client ping", f"fail2ban-client set sshd delignoreip {NEW}"])
+            "ufw show added", f"ufw --force delete allow in on ens3 proto tcp from {NEW} to any port 56777",
+            "ufw show added", "fail2ban-client ping", f"fail2ban-client set sshd delignoreip {NEW}"])
         self.assertIn("Временного допуска нет", self.run_command("cancel")[1])
 
     def test_cancel_never_locks_out_an_entry_that_has_moved(self) -> None:
@@ -280,17 +296,58 @@ class CommandTests(unittest.TestCase):
         self.assertEqual(self.calls(), [])
 
     def test_a_failed_part_is_named_and_the_repeat_completes_it(self) -> None:
-        self.tool("ufw", "echo 'ERROR: problem running' >&2; exit 1")
+        self.firewall('[ "$1" = prepend ] && { echo "ERROR: problem running" >&2; exit 1; }')
         code, out, err = self.run_command("allow", NEW)
         self.assertEqual(code, 1)
-        self.assertIn("UFW: правило не добавлено: ERROR: problem running.", err)
+        self.assertIn("UFW: правило не добавлено: problem running.", err)
         self.assertIn(f"повторите: entry-address allow {NEW}", err)
         self.assertNotIn("Итог", out)
         # Остальное сделано: ключи уже принимают новый адрес.
         self.assertEqual(self.text().count(NEW), 2)
-        self.tool("ufw")
+        self.firewall()
         self.assertEqual(self.run_command("allow", NEW)[0], 0)
-        self.assertTrue(any(line.startswith("ufw insert 1") for line in self.calls()))
+        self.assertTrue(any(line.startswith("ufw prepend") for line in self.calls()))
+        self.firewall('echo "ERROR: You need to be root" >&2; exit 1')
+        code, _out, err = self.run_command("allow", NEXT)
+        self.assertEqual(code, 1)
+        self.assertIn("UFW: правила не читаются: You need to be root.", err)
+
+    def test_rules_lost_to_a_parallel_ufw_are_made_again(self) -> None:
+        # ufw читает правила до блокировки: бан, поставленный Fail2Ban в ту же секунду,
+        # записывает прежний набор поверх изменения.
+        once = 'if [ {when} ] && [ ! -e "$rules.lost" ]; then : >"$rules.lost"; exit 0; fi'
+        lost = self.root / "ufw-rules.lost"
+        self.firewall(once.format(when='"$1" = prepend'))
+        self.assertEqual(self.run_command("allow", NEW)[::2], (0, ""))
+        self.assertTrue(lost.exists())
+        self.assertIn(f"from {NEW} to any port 56777", self.rules.read_text(encoding="utf-8"))
+        lost.unlink()
+        self.firewall(once.format(when='"$2" = delete'))
+        self.assertEqual(self.run_command("cancel")[::2], (0, ""))
+        self.assertTrue(lost.exists())
+        self.assertEqual(self.rules.read_text(encoding="utf-8"), "")
+
+    def test_changes_that_never_stay_are_reported(self) -> None:
+        self.firewall('[ "$1" = prepend ] && exit 0')
+        code, out, err = self.run_command("allow", NEW)
+        self.assertEqual(code, 1)
+        self.assertIn("UFW: изменения не сохраняются", err)
+        self.assertNotIn("Итог", out)
+        self.assertEqual(sum(line.startswith("ufw prepend") for line in self.calls()), 5)
+
+    def test_only_the_fail2ban_ban_of_the_new_address_is_lifted(self) -> None:
+        # Правило бана вернулось после unbanip; запрет самого владельца не снимается.
+        kept = [f"ufw reject from {NEXT} comment 'by Fail2Ban after 3 attempts against sshd'",
+                "ufw limit in on ens3 to any port 56777 proto tcp comment 'Управляемый SSH'",
+                f"ufw allow in on ens3 from {NEW} to any port 51820 proto udp", "ufw reject from 198.51.100.7"]
+        ban = f"ufw reject from {NEW} to any comment 'by Fail2Ban after 3 attempts against sshd'"
+        self.rules.write_text("\n".join([ban, *kept]) + "\n", encoding="utf-8")
+        self.assertEqual(self.run_command("allow", NEW)[0], 0)
+        rules = self.rules.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(rules[1:], kept)
+        self.assertIn(f"allow in on ens3 proto tcp from {NEW} to any port 56777", rules[0])
+        self.assertEqual(self.run_command("cancel")[0], 0)
+        self.assertEqual(self.rules.read_text(encoding="utf-8").splitlines(), kept)
 
     def test_a_missing_share_key_is_reported(self) -> None:
         self.keys.write_text("".join(line for line in KEYS.splitlines(keepends=True) if SHARE not in line),
@@ -301,10 +358,18 @@ class CommandTests(unittest.TestCase):
         self.assertIn("Ключ выдачи доли хранилища: в", err)
 
     def test_settings_refused_by_fail2ban_do_not_stay(self) -> None:
-        self.tool("fail2ban-client", '[ "$1" = -t ] && { echo "bad option" >&2; exit 255; }; exit 0')
+        # Вывод настоящего Fail2Ban 1.0.2: причина стоит не в последней строке.
+        self.tool("fail2ban-client", """[ "$1" = -t ] || exit 0
+cat >&2 <<'END'
+2026-12-28 17:08:32,870 fail2ban.configreader   [803]: WARNING 'allowipv6' not defined in 'Definition'
+2026-12-28 17:08:32,870 fail2ban.jailreader     [803]: ERROR   Unable to read the filter 'nofilter'
+2026-12-28 17:08:32,870 fail2ban.jailsreader    [803]: ERROR   Errors in jail 'sshd'.
+2026-12-28 17:08:32,872 fail2ban                [803]: ERROR   ERROR: test configuration failed
+END
+exit 255""")
         code, _out, err = self.run_command("allow", NEW)
         self.assertEqual(code, 1)
-        self.assertIn("Fail2Ban не принял исключение: bad option", err)
+        self.assertIn("Fail2Ban: проверка настроек не прошла: Unable to read the filter 'nofilter'. Исключение убрано", err)
         self.assertFalse(self.extra.exists())
         self.assertEqual(self.text().count(NEW), 2)
 
