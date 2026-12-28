@@ -675,6 +675,49 @@ address is not supported: the command stops and explains that the address has
 to be brought back. The state layout is covered by tests; the whole restore has
 not yet been run on a real server.
 
+## The cloud changed the ENTRY address
+
+EXIT and FRONT accept the ENTRY keys only from its address. If the cloud gives
+ENTRY a new public address, ENTRY loses both the management of the servers and
+the access to the key shares: after a reboot the secret storage will not open.
+Fail2Ban counts its login attempts from the new address as guessing. ENTRY cannot
+fix this by itself; the owner does it from their own computer.
+
+1. Look up the new ENTRY address in the cloud console.
+2. Log in with your own key to every EXIT and to FRONT and run:
+
+   ```bash
+   entry-address allow NEW_ADDRESS
+   ```
+
+   The command asks for the sudo password of that server. It adds the new address
+   next to the old one for the two ENTRY keys (management and the storage share),
+   lifts a Fail2Ban ban from it and allows it SSH in UFW. Other keys, yours
+   included, stay as they are. If a part of this fails, the command names the
+   reason; a repeat completes what is left.
+3. If ENTRY was rebooted, it opens the secret storage by itself: self-healing
+   repeats the attempts. To check on ENTRY: `kalimera-secretctl check`.
+
+`entry-address` without words shows which addresses the server accepts the ENTRY
+keys from. If the address was wrong, `entry-address cancel` brings the previous
+settings back, and `allow` with another address replaces the temporary one. Until
+the next deploy `awg-health` on this server notes that UFW differs from the
+managed policy: the temporary rule was not added by a deploy.
+
+The command gives ENTRY back only its SSH access. The tunnel to EXIT and the
+AmneziaWG client configs keep the old address: it is written in the inventory
+(`entry_public_endpoint` in `group_vars/entry.yml`, `security_interserver_peer_ipv4`
+and `awg3_peer_endpoint_host` in `group_vars/exit.yml`). There is no single command
+for the whole move yet. `kalimera-deploy --resume` records the new address for the
+keys and removes the temporary admission, but while these values are old it ends
+with an error: the final check does not find the tunnel. Until then the old address
+stays next to the new one for the share key. If the cascade is managed from a
+separate machine, first put the new address into `ansible_host` of ENTRY.
+
+Checked on a stand: a real sshd refuses the ENTRY keys from the new address,
+accepts them after `allow` and refuses them again after `cancel`. The ENTRY address
+was not changed on a working cascade.
+
 ## What the cascade will not do by itself
 
 It does not pay for servers, the

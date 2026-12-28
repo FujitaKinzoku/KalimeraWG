@@ -407,6 +407,8 @@ class PlaybookTests(unittest.TestCase):
     # Переменные inventory и умолчания ролей: известны Ansible и без самого сервера.
     INVENTORY_VARIABLES = {
         "ansible_host", "ansible_port", "ssh_listen_port", "runtime_secrets_advertise_ipv4", "security_admin_user",
+        # local только у ENTRY, когда каскадом управляют с него.
+        "ansible_connection",
         "security_interserver_listen_port", "exit_awg_subnet", "exit_awg_interface", "exit_standby",
         # Какой это резерв: standby или third (третий EXIT); пишет установщик.
         "exit_path_name",

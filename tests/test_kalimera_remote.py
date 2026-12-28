@@ -49,7 +49,7 @@ TOOLS = (
     "ru-direct-ports", "domain-route", "f2b-reset", "ssh-key-audit", "kalimera-secretctl", "self-heal",
     "cascade-check", "kalimera-updates", "transport-guard", "reverse-probe", "exit-warp", "exit-path",
     "proxy-trackers", "client-direct", "vless-user", "soax-auto", "telegram-test", "fail2ban-client",
-    "cascade-maintenance", "kalimera-settings",
+    "cascade-maintenance", "kalimera-settings", "entry-address",
 )
 
 

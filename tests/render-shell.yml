@@ -396,6 +396,8 @@
               dest: kalimera-remote
             - src: operations/templates/cascade-maintenance.py.j2
               dest: cascade-maintenance
+            - src: operations/templates/entry-address.py.j2
+              dest: entry-address
 
         - name: Проверка синтаксиса команд domain-route, kalimera-remote, cascade-maintenance и меню kalimera
           ansible.builtin.command:
@@ -408,6 +410,7 @@
             - "{{ rendered_shell_root }}/domain-route"
             - "{{ rendered_shell_root }}/kalimera-remote"
             - "{{ rendered_shell_root }}/cascade-maintenance"
+            - "{{ rendered_shell_root }}/entry-address"
             - "{{ playbook_dir }}/../roles/terminal/files/kalimera-menu.py"
           changed_when: false
 

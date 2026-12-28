@@ -180,6 +180,12 @@
     - runtime_secrets_enabled | bool
     - runtime_secrets_ssh_user == 'root'
 
+# runtime_secrets_advertise_ipv4 записан в inventory. Когда облако сменило адрес
+# ENTRY, а там ещё прежний, deploy закрепил бы ключ за прежним адресом, и после
+# перезагрузки ENTRY не открыл бы хранилище. Поэтому рядом ставится адрес, по
+# которому ENTRY известен в этом запуске: если каскадом управляют с него, это
+# адрес подключения, который видит сам сервер (security_automation_source_ipv4,
+# его обновляет установщик), иначе - ansible_host. Обычно адрес один и тот же.
 - name: Разрешение только текущим peer-узлам получить локальную долю
   ansible.builtin.blockinfile:
     path: >-
@@ -193,7 +199,15 @@
     marker: "# {mark} KALIMERAWG RUNTIME SHARE EXCHANGE"
     block: |
       {% for peer in runtime_secrets_peer_inventory_hosts %}
-      from="{{ hostvars[peer].runtime_secrets_advertise_ipv4 | default(hostvars[peer].ansible_host | default(peer)) }}",restrict,command="{{ '/usr/bin/sudo -n ' if runtime_secrets_ssh_user != 'root' else '' }}{{ runtime_secrets_export_path }} get-share {{ runtime_secrets_cluster_id }}" {{ vault_runtime_exchange_public_keys[peer] | regex_replace(' kalimerawg-share-exchange$', '') }} kalimerawg-share-exchange-{{ peer }}
+      {% set sources = [hostvars[peer].runtime_secrets_advertise_ipv4 | default(hostvars[peer].ansible_host | default(peer)) | string] %}
+      {% set observed = (security_automation_source_ipv4 | default('')
+                         if hostvars[peer].ansible_connection | default('') == 'local'
+                         else hostvars[peer].ansible_host | default('')) | string %}
+      {% if peer in (groups['entry'] | default([])) and observed not in sources
+            and observed is match('^[0-9]{1,3}([.][0-9]{1,3}){3}$') %}
+      {% set _ = sources.append(observed) %}
+      {% endif %}
+      from="{{ sources | join(',') }}",restrict,command="{{ '/usr/bin/sudo -n ' if runtime_secrets_ssh_user != 'root' else '' }}{{ runtime_secrets_export_path }} get-share {{ runtime_secrets_cluster_id }}" {{ vault_runtime_exchange_public_keys[peer] | regex_replace(' kalimerawg-share-exchange$', '') }} kalimerawg-share-exchange-{{ peer }}
       {% endfor %}
   no_log: true
   when: runtime_secrets_enabled | bool

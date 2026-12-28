@@ -2368,6 +2368,16 @@ def build_tree(s: Session) -> Node:
                      hint="SHA256:… из списка ключей"),),
             note="только на этом сервере: команда попросит набрать DELETE"),
         section(
+            "Новый адрес ENTRY",
+            act("С каких адресов сервер принимает ключи ENTRY", "entry-address status"),
+            act("Допустить новый адрес", "entry-address allow {address}",
+                ask=(Ask("address", "Новый адрес ENTRY", pattern=IPV4_RE, hint="публичный IPv4 из панели облака"),),
+                note="нужен, когда облако сменило адрес ENTRY; то же - на остальных EXIT и FRONT"),
+            act("Отменить допуск", "entry-address cancel",
+                confirm="ENTRY, который уже работает с этого адреса, потеряет доступ к серверу. Продолжить?"),
+            note="доступ ENTRY после смены его адреса",
+        ) if not entry else None,
+        section(
             "Хранилище секретов",
             act("Кворум долей и целостность пакета", "kalimera-secretctl check", where="any", everywhere=True),
             act("Открыто ли хранилище", "kalimera-secretctl status", where="any", everywhere=True),

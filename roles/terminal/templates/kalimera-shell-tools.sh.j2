@@ -135,6 +135,8 @@ if [[ $EUID -ne 0 && -x /usr/local/libexec/kalimera-admin-command ]]; then
 {% if awg_node_role | default('') != 'entry' %}
     function vless-user { _kalimera_admin vless-user "$@"; }
 {% endif %}
+    # На ENTRY шлюз отвечает, где эту команду вводить.
+    function entry-address { _kalimera_admin entry-address "$@"; }
     function awg-mobile { _kalimera_admin awg-mobile "$@"; }
     function awg-old { _kalimera_admin awg-old "$@"; }
     function dns-status { _kalimera_admin dns-status "$@"; }

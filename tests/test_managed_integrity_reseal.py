@@ -525,6 +525,8 @@ class SealedConfigurationUsageTests(unittest.TestCase):
             {
                 # Только читает.
                 "dns-status.sh.j2": {DOT_CONF},
+                # Проверяет, что файл есть; исключение пишет рядом, отдельным файлом.
+                "entry-address.py.j2": {"/etc/fail2ban/jail.d/zz-awg-sshd.local"},
                 # Переписывает и обновляет манифест.
                 "dot-switch.sh.j2": {DOT_CONF},
                 # set и reset при отдельном FRONT backend запрещены.

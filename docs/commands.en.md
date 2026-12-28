@@ -57,6 +57,7 @@ proxy-address add 203.0.113.0/24   # an address or a network through the Russian
 | Restoring a lost FRONT on a new server | `kalimera-deploy --resume --restore-front` (asks for the sudo password): the same domain, users, subscription links and certificate from the copy on ENTRY; refresh the copy now: `controller-backup` |
 | DNS | `dns-status`, `dot-switch`, `doh-switch` |
 | Security | `fail2ban-client status sshd`, `f2b-reset`, `ssh-key-audit status`, `telegram-test` |
+| A new ENTRY address (on EXIT and FRONT) | the cloud changed the ENTRY address: `entry-address allow ADDRESS`, entered with your own key on every EXIT and on FRONT (asks for the sudo password); `entry-address` shows which addresses the server accepts the ENTRY keys from, `entry-address cancel` takes the admission back; see [operations.en.md](operations.en.md#the-cloud-changed-the-entry-address) |
 | Maintenance | `maintenance`, `update-all` |
 | Maintenance time (ENTRY only) | `maintenance-time 02:20 Asia/Manila`, `maintenance-time show` |
 | Cascade reboot (ENTRY only) | `cascade-reboot`: check without rebooting; `cascade-reboot --yes`; `cascade-reboot status`; `cascade-reboot auto on`, `auto off` |
@@ -94,7 +95,7 @@ With the sudo password:
 | `exit-warp` (on EXIT and from ENTRY) | `on`, `off`, `transport`, `account` |
 | `dot-switch`, `doh-switch`, `reality-dest-switch`, `awg-mobile`, `awg-old` | everything except the state and the list: `custom`, `yandex`, `set`, `reset`, `on`, `off` |
 | maintenance | `self-heal run\|on\|off`, `maintenance`, `update-all`, `kalimera-updates install kernel`, `maintenance-time HH:MM ZONE` |
-| security | `f2b-reset IP\|--all`, `ssh-key-audit delete`, `telegram-test`, `kalimera-secretctl seal\|adopt\|link\|unlock` |
+| security | `f2b-reset IP\|--all`, `ssh-key-audit delete`, `telegram-test`, `kalimera-secretctl seal\|adopt\|link\|unlock`; on EXIT and FRONT: `entry-address allow ADDRESS`, `entry-address cancel` |
 | `kalimera-deploy` | every `--resume`, with or without flags, `--terminal-only`, `--dns-api set\|remove` |
 | cascade | on ENTRY: `cascade-reboot --yes`, `cascade-reboot auto on\|off`, `controller-backup` (create the copy), `controller-backup key`; on any server: `cascade-maintenance start\|finish` |
 
@@ -113,7 +114,7 @@ Without a password:
 - state, bare or with `status`: `ru-proxy`, `exit-path`, `exit-warp`,
   `soax-auto`, `dot-switch`, `doh-switch`, `reality-dest-switch`, `awg-mobile`,
   `awg-old`, `self-heal`, `f2b-reset`, `ssh-key-audit`, `transport-guard`,
-  `reverse-probe`; `fail2ban-client status sshd`;
+  `reverse-probe`, on EXIT and FRONT `entry-address`; `fail2ban-client status sshd`;
   `kalimera-secretctl status|verify|check|seal-status`;
 - checks that configure nothing: `exit-path check`, `exit-path speed`,
   `exit-warp check`, `ru-proxy traffic`, `ru-proxy refused check`,

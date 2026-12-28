@@ -114,6 +114,7 @@ view_form() {
         'cascade-reboot '|'cascade-reboot status') return 0 ;;
         'maintenance-time show') return 0 ;;
 {% if awg_node_role != 'entry' %}
+        'entry-address '|'entry-address status') return 0 ;;
         # Копия зашифрована ключом восстановления, которого на этом сервере нет.
         # После потери ENTRY владелец забирает её одним SSH-ключом: пароли sudo
         # серверов лежат внутри самой копии.
@@ -491,6 +492,29 @@ case "$command_name" in
         # Проверка отправляет сообщение в Telegram: это действие, а не просмотр.
         view_or_password
         exec "$executable"
+        ;;
+    entry-address)
+{% if awg_node_role == 'entry' %}
+        echo 'entry-address выполняется на EXIT и FRONT: там записано, с какого адреса принимать ключи ENTRY.' >&2
+        exit 2
+{% else %}
+        # Допуск нового адреса ENTRY. Адрес сверяет и программа: здесь отсекается
+        # только то, что адресом IPv4 быть не может.
+        if [[ $# -eq 0 ]] || [[ $# -eq 1 && ( $1 == status || $1 == cancel ) ]] ||
+            [[ $# -eq 2 && $1 == allow && $2 =~ ^[0-9]{1,3}([.][0-9]{1,3}){3}$ ]]; then
+            executable=/usr/local/sbin/entry-address
+            [[ -x "$executable" ]] || { echo 'Команда entry-address не установлена на этом сервере: на ENTRY kalimera-deploy --resume' >&2; exit 127; }
+            view_or_password "$@"
+            if [[ "${1:-status}" == status && -t 1 && "${TERM:-dumb}" != dumb && -x /usr/local/sbin/kalimera-status ]]; then
+                set +e
+                "$executable" | /usr/local/sbin/kalimera-status --render 'адрес ENTRY'
+                exit "${PIPESTATUS[0]}"
+            fi
+            decorated "$executable" "$@"
+        fi
+        echo 'Разрешено: entry-address status, entry-address allow АДРЕС, entry-address cancel' >&2
+        exit 2
+{% endif %}
         ;;
     kalimera-status|kalimera-test|awg-health|server-audit|maintenance|update-all|vpn-user|awg-mobile|awg-old|dns-status|dot-switch|doh-switch|reality-dest-switch|ru-domain|se-domain|entry-domain|proxy-domain|warp-bypass|proxy-address|ru-proxy|ru-proxy-set|ru-direct-ports|domain-route|f2b-reset|ssh-key-audit|kalimera-secretctl|self-heal|cascade-check|kalimera-updates)
         executable="/usr/local/sbin/$command_name"

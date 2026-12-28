@@ -88,6 +88,17 @@
     - {src: reboot-guard.sh.j2, dest: kalimera-reboot-guard}
     - {src: kalimera-swap.sh.j2, dest: kalimera-swap}
 
+# Новый адрес ENTRY допускает владелец своим ключом: сам ENTRY после смены адреса
+# на EXIT и FRONT войти не может.
+- name: "Установка команды допуска нового адреса ENTRY"
+  ansible.builtin.template:
+    src: entry-address.py.j2
+    dest: /usr/local/sbin/entry-address
+    owner: root
+    group: root
+    mode: "0750"
+  when: awg_node_role | default('') in ['exit', 'front']
+
 # Плановые работы на сервере (cascade-maintenance): отметку работ читают служба
 # самовосстановления, оповещения, предохранители перезагрузки и отчёт
 # cascade-check, поэтому каталог открыт на чтение. Отметка должна пережить

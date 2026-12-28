@@ -107,6 +107,11 @@ security_fail2ban_peer_ignoreip: >-
      | reject('in', [security_automation_source_ipv4 | string,
                      security_tunnel_management_source_ipv4 | string])
      | unique | join(' ') }}
+# Допуск нового адреса ENTRY командой entry-address (EXIT и FRONT): запись о нём и
+# исключение Fail2Ban отдельным файлом. Fail2Ban читает jail.d по алфавиту, поэтому
+# имя стоит после security_fail2ban_file. Оба файла убирает роль fail2ban.
+security_entry_address_state_path: /var/lib/awg-iac/security/entry-address.json
+security_entry_address_fail2ban_path: /etc/fail2ban/jail.d/zzz-kalimera-entry-address.local
 security_ssh_dropin_path: /etc/ssh/sshd_config.d/00-awg-managed.conf
 security_ssh_legacy_dropin_path: /etc/ssh/sshd_config.d/99-awg-managed.conf
 security_ssh_candidate_path: /run/ansible-sshd-awg.conf.candidate
