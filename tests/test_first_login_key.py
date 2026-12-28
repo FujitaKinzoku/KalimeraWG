@@ -2142,8 +2142,8 @@ class TextTests(unittest.TestCase):
     def test_every_first_password_question_leads_to_the_key_question(self) -> None:
         questions = [found.start() for found in re.finditer(r'prompt_secret\(\s*"Пароль SSH ', self.source)]
         # ENTRY, EXIT и FRONT в мастере, --enable-front, резервный и третий EXIT,
-        # --replace-exit, --replace-front, восстановление FRONT.
-        self.assertEqual(len(questions), 9)
+        # --replace-exit, --replace-front, восстановление FRONT, запас EXIT.
+        self.assertEqual(len(questions), 10)
         for index in questions:
             piece = self.source[index:index + 420]
             self.assertIn(f"{PASSWORD_QUESTION}): ", piece, piece[:80])

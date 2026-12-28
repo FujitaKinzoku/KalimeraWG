@@ -883,7 +883,7 @@ class WiringTests(unittest.TestCase):
         source = (ROOT / "scripts/lib/interactive_deploy.py").read_text(encoding="utf-8")
         self.assertIn('choices=("show", "set", "check", "remove")', source)
         # Команда не объединяется с deploy и не ждёт его: ключ лежит вне inventory.
-        self.assertIn("        bool(args.dns_api),\n        args.domains is not None,\n    ]", source)
+        self.assertIn("        bool(args.dns_api),\n        args.domains is not None,\n        args.spares is not None,\n    ]", source)
 
     def test_both_recovery_commands_undo_the_record_if_they_stop(self) -> None:
         source = (ROOT / "scripts/lib/interactive_deploy.py").read_text(encoding="utf-8")

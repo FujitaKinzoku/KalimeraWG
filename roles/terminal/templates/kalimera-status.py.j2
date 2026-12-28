@@ -1698,6 +1698,7 @@ def command_catalogue() -> list[tuple[str, list[tuple[str, str]]]]:
             ("kalimera-deploy --dns-api", "ключ API провайдера DNS: какие A-записи меняет установщик", entry),
             ("kalimera-deploy --dns-api set", "сохранить ключ Cloudflare (пароль sudo); check - проверить", entry),
             ("kalimera-deploy --domains", "домены CDN: какие в профилях и какие готовы на замену; check - проверить", entry),
+            ("kalimera-deploy --spares", "запас серверов EXIT; check - проверить, add - принять, remove АДРЕС - убрать", entry),
             ("kalimera-deploy --domains add ДОМЕН", "принять домен в запас (пароль sudo); remove ДОМЕН - убрать", entry),
         ]),
         ("ПУТИ ДО EXIT", [
@@ -1845,6 +1846,7 @@ def command_catalogue() -> list[tuple[str, list[tuple[str, str]]]]:
             ("--disable-standby-exit", "убрать резервный EXIT", standby),
             ("--enable-third-exit | --disable-…", "третий EXIT: ещё один резерв (пароль sudo)", standby),
             ("--replace-exit [primary|standby|third]", "заменить EXIT новым сервером (пароль sudo)", entry),
+            ("--replace-exit МЕСТО --from-spares", "то же сервером из запаса, без вопросов о нём", entry),
             ("--enable-cold-standby | --disable-…", "холодный резерв: туннель запасного пути закрыт", standby),
             ("--enable-loss-switch | --disable-…", "уход с пути, который теряет пакеты", standby),
             ("--enable-fastest-path | --disable-…", "выбор самого быстрого и устойчивого пути", standby),

@@ -528,7 +528,7 @@ def needs_password(argv: list, entry: bool = True) -> bool:
         return True
     if argv[:2] == ["kalimera-deploy", "--dns-api"]:
         return argv[2:3] in (["set"], ["remove"])
-    if argv[:2] == ["kalimera-deploy", "--domains"]:
+    if argv[:2] in (["kalimera-deploy", "--domains"], ["kalimera-deploy", "--spares"]):
         return argv[2:3] in (["add"], ["remove"])
     if argv[:2] == ["kalimera-deploy", "--resume"]:
         return any(flag in ("--replace-front", "--restore-front", "--enable-standby-exit", "--enable-third-exit",
@@ -2332,6 +2332,22 @@ def build_tree(s: Session) -> Node:
                 ask=(Ask("domain", "Домен", pattern=DOMAIN_RE),), note="нужен пароль sudo"),
             note="замена домену, который закрыли у абонентов",
         ) if entry and s.flag("front_cdn_enabled") else None,
+        section(
+            "Запас серверов EXIT",
+            act("Серверы: какие готовы", "kalimera-deploy --spares"),
+            act("Проверить все серверы", "kalimera-deploy --spares check",
+                note="вход, система, маршрут от ENTRY; на серверах ничего не меняет"),
+            act("Принять новый сервер", "kalimera-deploy --spares add",
+                note="нужен пароль sudo; чистая Ubuntu 24.04 в другой сети"),
+            act("Убрать сервер", "kalimera-deploy --spares remove {address}",
+                ask=(Ask("address", "Адрес", pattern=IPV4_RE),), note="нужен пароль sudo"),
+            act("Поставить сервер из запаса на место EXIT", "kalimera-deploy --resume --replace-exit {place} --from-spares",
+                ask=(Ask("place", "Какой EXIT заменить", "choice", options=[("primary", "основной EXIT")]
+                         + ([("standby", "резервный EXIT")] if s.standby else [])
+                         + ([("third", "третий EXIT")] if s.third else [])),),
+                confirm="Вопросов о новом сервере не будет; нужен пароль sudo. " + DEPLOY_CONFIRM),
+            note="замена EXIT, адрес которого заблокировали",
+        ) if entry else None,
         section(
             "Ключ API провайдера DNS",
             act("Состояние: какие A-записи меняет установщик", "kalimera-deploy --dns-api"),

@@ -7800,6 +7800,311 @@ def new_server_login(
     return user, ask_sudo_password(host, user, port, private_key, label, installed)
 
 
+# --- Запас серверов EXIT (docs/standby-exit.md) ---
+#
+# Замену заблокированному EXIT ищут в самый неподходящий момент: нужен новый
+# сервер, вход на него и чистый маршрут. Сервер запаса принимается заранее: на
+# него ставится управляющий ключ, проверяются система и маршрут, и дальше каскад
+# к нему не обращается. Замена берёт его без вопросов (--from-spares).
+#
+# Список лежит в состоянии контроллера, а не в inventory: запасной сервер - не
+# часть каскада, и отличие от применённого он создавать не должен. Секретов в
+# списке нет, поэтому сервер, где sudo спрашивает пароль, в запас не годится.
+
+SPARES_NAME = "spare-exits.json"
+SPARES_MAX = 3
+# Сколько серверов готово, без адресов: это читает переключатель путей, которому
+# домашний каталог установщика закрыт.
+SPARES_MARK_NAME = "spare-exits"
+# Только чтение. Каждая строка ответа - «имя=значение».
+SPARE_REVIEW_COMMAND = (
+    '. /etc/os-release; echo "system=$ID $VERSION_ID"; echo "virt=$(systemd-detect-virt 2>/dev/null)"; '
+    'echo "route=$(ip -4 route show default 2>/dev/null | head -n 1)"; '
+    "for item in /etc/awg /etc/amnezia /etc/sing-box /usr/local/etc/xray; do "
+    '[ ! -e "$item" ] || echo "used=$item"; done; echo "end=1"'
+)
+CONTAINER_KINDS = frozenset({"docker", "lxc", "lxc-libvirt", "openvz", "podman", "systemd-nspawn", "wsl"})
+
+
+def spare_exits(state_root: Path | None) -> list[dict]:
+    """Серверы запаса по порядку замены; повреждённая запись пропускается."""
+    record = cascade_state.load_json(state_root / SPARES_NAME) if state_root is not None else None
+    servers = (record or {}).get("servers")
+    found: list[dict] = []
+    for item in servers if isinstance(servers, list) else []:
+        try:
+            address = str(ipaddress.IPv4Address(str(item["address"])))
+            found.append({**item, "address": address, "port": int(item["port"]), "managed_port": int(item["managed_port"]),
+                          "user": str(item["user"])})
+        except (KeyError, TypeError, ValueError):
+            continue
+    return found
+
+
+def store_spare_exits(production: Path, state_root: Path, servers: list[dict]) -> None:
+    cascade_state.write_private(
+        state_root / SPARES_NAME, json.dumps({"schema": 1, "servers": servers}, ensure_ascii=False, indent=2) + "\n"
+    )
+    entry_path = production / "group_vars" / "entry.yml"
+    entry_vars = load_yaml(entry_path) if entry_path.is_file() else {}
+    folder = Path(str(entry_vars.get("entry_exit_path_mode_file") or "/var/lib/kalimera-exit-path/mode")).parent
+    # Каталог есть только на ENTRY с переключателем путей.
+    if folder.is_dir():
+        with contextlib.suppress(OSError):
+            mark = folder / SPARES_MARK_NAME
+            mark.write_text(f"{sum(not item.get('problem') for item in servers)}\n", encoding="ascii")
+            mark.chmod(0o644)
+
+
+def cascade_server_addresses(production: Path) -> dict[str, str]:
+    """Адреса серверов каскада: {адрес: чей он}."""
+    documents = {}
+    for group in ("entry", "exit"):
+        path = production / "group_vars" / f"{group}.yml"
+        documents[group] = load_yaml(path) if path.is_file() else {}
+    entry_vars = documents["entry"]
+    found = {
+        str(entry_vars.get("front_public_ipv4") or ""): "FRONT",
+        str(documents["exit"].get("security_interserver_peer_ipv4") or ""): "ENTRY",
+        entry_public_address(production): "ENTRY",
+        str(entry_vars.get("security_interserver_peer_ipv4") or ""): "основной EXIT",
+        str(entry_vars.get("entry_standby_exit_public_ipv4") or ""): "резервный EXIT",
+        str(entry_vars.get("entry_third_exit_public_ipv4") or ""): "третий EXIT",
+    }
+    found.pop("", None)
+    return found
+
+
+def spare_review_problem(output: str) -> str:
+    """Чем сервер не годится каскаду по ответу SPARE_REVIEW_COMMAND; пусто - годится."""
+    lines = [line.partition("=") for line in output.splitlines()]
+    values = {name: value.strip() for name, _sign, value in lines}
+    if "end" not in values:
+        return "проверка системы не выполнилась"
+    if values.get("system") != "ubuntu 24.04":
+        return f"нужна Ubuntu 24.04, а на сервере {values.get('system') or 'неизвестная система'}"
+    if values.get("virt") in CONTAINER_KINDS:
+        return f"это контейнер ({values['virt']}): модуль ядра AmneziaWG в нём не работает"
+    used = [value.strip() for name, _sign, value in lines if name == "used"]
+    if used:
+        return f"система не чистая, есть {', '.join(used)}: переустановите её"
+    if not values.get("route"):
+        return "на сервере нет маршрута IPv4 по умолчанию"
+    return ""
+
+
+def spare_exit_problem(server: dict, private_key: Path, on_entry: bool) -> tuple[str, str]:
+    """Проверить сервер запаса: (что не так, замечание). На сервере ничего не меняется."""
+    address, user, port = server["address"], server["user"], server["port"]
+    reply: list[str] = []
+    if not ssh_connection_works(address, user, port, private_key, "", reply, True):
+        reason = key_login_refusal("".join(reply), user) or "сервер не ответил"
+        return f"вход по управляющему ключу не проходит: {reason}", ""
+    if user != "root" and not passwordless_sudo_works(address, user, port, private_key):
+        return f"sudo пользователя {user} спрашивает пароль, а запас паролей не хранит", ""
+    try:
+        result = subprocess.run(
+            first_login_ssh(address, user, port, private_key, SPARE_REVIEW_COMMAND), stdin=subprocess.DEVNULL,
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=SSH_CHECK_TIMEOUT, check=False)
+    except subprocess.TimeoutExpired:
+        return f"проверка системы не ответила за {SSH_CHECK_TIMEOUT} с", ""
+    problem = spare_review_problem(result.stdout or "")
+    if problem:
+        return problem, ""
+    name = str(server.get("tls_name") or "")
+    if name and current_public_ipv4(name) != address:
+        return f"имя запасного транспорта {name} не указывает на этот сервер", ""
+    if not on_entry:
+        return "", "маршрут от ENTRY отсюда не проверить"
+    route = probe_tcp_route(address, port)
+    count = int(route["count"] or 0)
+    lost = int(route["slow"] or 0) + int(route["failed"] or 0)
+    if lost * 100 >= STANDBY_ROUTE_LOSS_PERCENT * count:
+        return f"маршрут от ENTRY теряет пакеты: {lost} из {count} подключений", ""
+    return "", f"маршрут чистый, задержка {route['rtt_ms']} мс"
+
+
+def control_key_pair() -> tuple[Path, Path]:
+    private = Path.home() / ".ssh" / "awg-iac-production"
+    public = Path(str(private) + ".pub")
+    if not private.is_file() or not public.is_file():
+        fail("Не найден управляющий SSH-ключ awg-iac-production")
+    return private, public
+
+
+def spares_list(production: Path, state_root: Path) -> None:
+    """Показать запас серверов EXIT (kalimera-deploy --spares). К серверам не обращается."""
+    servers = spare_exits(state_root)
+    taken = cascade_server_addresses(production)
+    ui = kalimera_ui()
+    rows = [
+        [item["address"], f"{item['user']}, порт {item['port']}",
+         f"в каскаде: {taken[item['address']]}" if item["address"] in taken else "не годится" if item.get("problem") else "готов",
+         str(item.get("checked") or "-")]
+        for item in servers
+    ]
+    ui.out(ui.section("ЗАПАС СЕРВЕРОВ EXIT") + (ui.table(["Сервер", "Вход", "Состояние", "Проверен"], rows) if rows else []))
+    for item in servers:
+        if item.get("problem"):
+            ui.out(ui.note("WARN", f"{item['address']}: {item['problem']}"))
+    if not servers:
+        ui.out(ui.note("INFO", "запас пуст: при блокировке EXIT сервер на замену придётся искать и готовить сразу"))
+    print("Принять сервер: kalimera-deploy --spares add. Проверить: kalimera-deploy --spares check")
+    if any(not item.get("problem") and item["address"] not in taken for item in servers):
+        print("Поставить на место EXIT без вопросов: kalimera-deploy --resume --replace-exit primary|standby|third --from-spares")
+
+
+def spares_check(production: Path, state_root: Path) -> bool:
+    """Проверить серверы запаса (kalimera-deploy --spares check). False - есть негодный."""
+    taken = cascade_server_addresses(production)
+    servers = [item for item in spare_exits(state_root) if item["address"] not in taken]
+    if not servers:
+        print("В запасе нет серверов. Принять: kalimera-deploy --spares add")
+        return True
+    private_key, _public = control_key_pair()
+    on_entry = controller_runs_on_entry(load_yaml(production / "hosts.yml"))
+    print(f"Проверяю серверы запаса: {len(servers)}, до минуты...")
+    with ThreadPoolExecutor(max_workers=SPARES_MAX) as pool:
+        results = list(pool.map(lambda item: spare_exit_problem(item, private_key, on_entry), servers))
+    verdicts = {item["address"]: result for item, result in zip(servers, results)}
+    ui = kalimera_ui()
+    ui.out(ui.section("ПРОВЕРКА ЗАПАСА EXIT"))
+    for address, (problem, note) in verdicts.items():
+        ui.out(ui.note("WARN" if problem else "OK", f"{address}: {problem or 'готов' + (', ' + note if note else '')}"))
+    # Пока шла проверка, замена могла забрать сервер: список читается заново.
+    now = cascade_state.stamp()
+    store_spare_exits(production, state_root, [
+        {**item, "checked": now, "problem": verdicts[item["address"]][0]} if item["address"] in verdicts else item
+        for item in spare_exits(state_root)
+    ])
+    return not any(problem for problem, _note in verdicts.values())
+
+
+def spares_add(production: Path, state_root: Path, typed: str = "") -> bool:
+    """Принять сервер в запас (kalimera-deploy --spares add). Inventory не меняется."""
+    hosts_path = production / "hosts.yml"
+    if not hosts_path.is_file():
+        fail("Для запаса серверов нужен установленный production inventory")
+    hosts_document = load_yaml(hosts_path)
+    private_key, public_key = control_key_pair()
+    settings: dict = {}
+    for path in (production / "group_vars" / "all" / "main.yml", production / "group_vars" / "exit.yml"):
+        settings.update(load_yaml(path) if path.is_file() else {})
+    if not typed:
+        ui_panel("НОВЫЙ СЕРВЕР В ЗАПАС EXIT", [
+            "Нужна чистая Ubuntu 24.04 у другого хостера или в другой сети. Установщик",
+            "поставит на сервер управляющий ключ, проверит систему и маршрут и больше",
+            "к нему не обратится. Вход - root либо пользователь с sudo без пароля.",
+        ], "cyan")
+        typed = prompt("IP-адрес или DNS-имя сервера")
+    if not typed:
+        fail("Необходимо указать адрес сервера")
+    require_public_endpoint(typed, "Адрес сервера")
+    address = resolve_single_public_ipv4(typed, "Адрес сервера")
+    owner = cascade_server_addresses(production).get(address)
+    if owner:
+        fail(f"{address} уже в каскаде: {owner}. В запас нужен отдельный сервер. Ничего не изменено.")
+    servers = spare_exits(state_root)
+    known = next((item for item in servers if item["address"] == address), None)
+    if known is None and len(servers) >= SPARES_MAX:
+        fail(f"В запасе уже {len(servers)} сервера: сначала уберите лишний, kalimera-deploy --spares remove АДРЕС")
+    user = prompt("Пользователь SSH", known["user"] if known else "root")
+    port = prompt_port("Текущий SSH-порт", known["port"] if known else 22)
+    primary = hosts_document.get("all", {}).get("children", {}).get("exit", {}).get("hosts", {}).get(PRIMARY_EXIT_HOST) or {}
+    managed_port = prompt_port("SSH-порт после установки в каскад",
+                               known["managed_port"] if known else int(primary.get("ssh_listen_port", 56777)))
+    if managed_port < 1024:
+        fail("SSH-порт после установки должен находиться в диапазоне 1024–65535")
+    problem = exit_ssh_port_problem(settings, port, managed_port, "сервера запаса")
+    if problem:
+        fail(problem)
+    # С ключом API провайдера DNS имя переведёт сама замена.
+    tls_name = ""
+    if settings.get("transit_tls_enabled") and dns_api_status(state_root) is None:
+        tls_name = prompt(
+            "Имя запасного транспорта для этого сервера, A-запись уже указывает на него "
+            "(Enter - назвать при замене)", (known or {}).get("tls_name") or None,
+        ).strip().lower().rstrip(".")
+        if tls_name and not _TRANSIT_TLS_NAME_RE.match(tls_name):
+            fail("Имя запасного транспорта должно быть доменным именем вида st-4k7m2x.example.com")
+    if known is not None and prompt_bool("Этот сервер уже был в запасе. Он переустановлен начисто", False):
+        forget_ssh_host(address, {known["port"], known["managed_port"], port, managed_port})
+    show_control_key_hint(public_key)
+    password = prompt_secret("Пароль SSH (ввод скрыт; Enter - вход по SSH-ключу): ")
+    login_key = None if password else ask_login_key()
+    title = f"сервер {address}"
+    if password:
+        bootstrap_key(address, user, port, password, public_key, title)
+    elif login_key is not None:
+        user, _sudo_password = new_server_login(address, user, port, "", public_key, private_key, title, login_key)
+    server = {"address": address, "user": user, "port": port, "managed_port": managed_port, "tls_name": tls_name,
+              "accepted": cascade_state.stamp()}
+    print("Проверяю систему и маршрут, около 20 секунд...")
+    problem, note = spare_exit_problem(server, private_key, controller_runs_on_entry(hosts_document))
+    if problem:
+        fail(f"{address} в запас не принят: {problem}. На сервере остался только управляющий ключ каскада.")
+    require_exit_address_usable(address, user, port, private_key, title)
+    server.update({"checked": server["accepted"], "problem": ""})
+    store_spare_exits(production, state_root, [item for item in spare_exits(state_root) if item["address"] != address] + [server])
+    print(f"{address} принят в запас" + (f": {note}" if note else "") + ".")
+    print("Каскад к нему не обращается. Проверяйте его раз в месяц: kalimera-deploy --spares check")
+    return True
+
+
+def spares_remove(production: Path, state_root: Path, typed: str) -> bool:
+    """Убрать сервер из запаса (kalimera-deploy --spares remove). На сервере ничего не меняется."""
+    servers = spare_exits(state_root)
+    if typed.strip() not in [item["address"] for item in servers]:
+        fail(f"Сервера {typed.strip() or '(пусто)'} в запасе нет. Список: kalimera-deploy --spares")
+    store_spare_exits(production, state_root, [item for item in servers if item["address"] != typed.strip()])
+    print(f"{typed.strip()} убран из запаса. На сервере остался управляющий ключ каскада: удалите сервер у хостера.")
+    return True
+
+
+def run_spares_command(production: Path, state_root: Path, words: list[str]) -> bool:
+    """kalimera-deploy --spares [list|add|check|remove]; False - есть негодный сервер."""
+    action = words[0] if words else "list"
+    if action == "add":
+        spares_add(production, state_root, words[1] if len(words) > 1 else "")
+    elif action == "remove":
+        spares_remove(production, state_root, words[1])
+    elif action == "check":
+        return spares_check(production, state_root)
+    else:
+        spares_list(production, state_root)
+    return True
+
+
+def take_spare_exit(production: Path, state_root: Path | None, on_entry: bool, silent: bool) -> dict | None:
+    """Первый сервер запаса, который сейчас проходит проверку; None - взять нечего.
+
+    silent - команда дана с --from-spares: вопросов нет, а пустой запас и запас без
+    годных серверов останавливают её. Без ключа установщик предлагает сервер.
+    """
+    taken = cascade_server_addresses(production)
+    servers = [item for item in spare_exits(state_root) if item["address"] not in taken]
+    if not servers:
+        if silent:
+            fail("В запасе нет серверов. Принять: kalimera-deploy --spares add. Замена с вопросами: "
+                 "та же команда без --from-spares. Ничего не изменено.")
+        return None
+    if not silent and not prompt_bool(f"Взять сервер из запаса ({', '.join(item['address'] for item in servers)})", True):
+        return None
+    private_key, _public = control_key_pair()
+    for item in servers:
+        print(f"Проверяю сервер запаса {item['address']}, около 20 секунд...")
+        problem, note = spare_exit_problem(item, private_key, on_entry)
+        if not problem:
+            print(f"{item['address']}: годится" + (f", {note}" if note else "") + ".")
+            return item
+        print(f"{item['address']}: {problem}.")
+    if silent:
+        fail("Ни один сервер запаса проверку не прошёл. Замена с вопросами: та же команда без --from-spares. "
+             "Ничего не изменено.")
+    print("Ни один сервер запаса проверку не прошёл: назовите другой.")
+    return None
+
+
 def choose_exit_to_replace(production: Path, requested: str) -> str:
     """Какое место EXIT заменяет команда: названное в ключе либо выбранное владельцем.
 
@@ -7873,6 +8178,7 @@ def replace_exit(
     state_root: Path | None = None,
     inventory_at_start: str = "",
     skip_allowed: bool = False,
+    from_spares: bool = False,
 ) -> bool:
     """Заменить EXIT новым сервером (docs/standby-exit.md).
 
@@ -7887,6 +8193,7 @@ def replace_exit(
     state_root и inventory_at_start нужны, когда не отвечает ещё один сервер:
     замена без него разрешена только поверх inventory, применённого целиком.
     skip_allowed - команда дана с ключом --skip-unreachable, вопроса об этом нет.
+    from_spares - взять сервер из запаса без вопросов (--from-spares).
     """
     global REPLACED_EXIT_SLOT
     slot = exit_slot(target)
@@ -8012,7 +8319,7 @@ def replace_exit(
             "Установщик запущен не на ENTRY: через какой EXIT сейчас идёт трафик, отсюда "
             f"не видно. Если через {slot.who}, он прервётся до конца установки."
         )
-    if not prompt_bool(f"Заменить {slot.who} новым сервером", False):
+    if not from_spares and not prompt_bool(f"Заменить {slot.who} новым сервером", False):
         print(f"{slot.who[:1].upper()}{slot.who[1:]} не заменён: inventory и серверы не изменены.")
         raise SystemExit(0)
     if skipped and not skip_allowed and not prompt_bool(
@@ -8021,12 +8328,11 @@ def replace_exit(
         print(f"{slot.who[:1].upper()}{slot.who[1:]} не заменён: inventory и серверы не изменены.")
         raise SystemExit(0)
 
-    ssh_private = Path.home() / ".ssh" / "awg-iac-production"
-    ssh_public = Path(str(ssh_private) + ".pub")
-    if not ssh_private.is_file() or not ssh_public.is_file():
-        fail("Не найден управляющий SSH-ключ awg-iac-production")
+    ssh_private, ssh_public = control_key_pair()
 
-    new_host = prompt(f"IP-адрес или DNS-имя нового {slot.whom}")
+    # Сервер из запаса уже принят: его адрес, вход и порты известны.
+    spare = take_spare_exit(production, state_root, on_entry, from_spares)
+    new_host = spare["address"] if spare else prompt(f"IP-адрес или DNS-имя нового {slot.whom}")
     if not new_host:
         fail(f"Необходимо указать адрес нового {slot.whom}")
     require_public_endpoint(new_host, f"Адрес нового {slot.whom}")
@@ -8049,18 +8355,20 @@ def replace_exit(
     ):
         print(f"{slot.who[:1].upper()}{slot.who[1:]} не заменён: inventory и серверы не изменены.")
         raise SystemExit(0)
-    new_user = prompt("Пользователь SSH нового EXIT", "root")
-    new_port = prompt_port("Текущий SSH-порт нового EXIT", 22)
-    managed_port = prompt_port(
+    new_user = spare["user"] if spare else prompt("Пользователь SSH нового EXIT", "root")
+    new_port = spare["port"] if spare else prompt_port("Текущий SSH-порт нового EXIT", 22)
+    managed_port = spare["managed_port"] if spare else prompt_port(
         "Новый управляемый SSH-порт нового EXIT", int(current.get("ssh_listen_port", 56777))
     )
     if managed_port < 1024:
         fail("Управляемый SSH-порт нового EXIT должен находиться в диапазоне 1024–65535")
-    show_control_key_hint(ssh_public)
-    new_password = prompt_secret(
-        "Пароль SSH нового EXIT (ввод скрыт; Enter - вход по SSH-ключу): "
-    )
-    new_key = None if new_password else ask_login_key()
+    new_password, new_key = "", None
+    if not spare:
+        show_control_key_hint(ssh_public)
+        new_password = prompt_secret(
+            "Пароль SSH нового EXIT (ввод скрыт; Enter - вход по SSH-ключу): "
+        )
+        new_key = None if new_password else ask_login_key()
 
     # Имя запасного транспорта должно указывать на новый адрес: его сверяет и
     # наблюдатель. Проверяется до любых изменений, чтобы запись можно было исправить.
@@ -8078,10 +8386,14 @@ def replace_exit(
     if port_problem:
         fail(port_problem)
     if tls_enabled:
-        tls_name = prompt(
-            f"Имя запасного транспорта для нового EXIT ({new_ipv4})",
-            str(current.get("transit_tls_server_name") or "") or None,
-        ).strip().lower().rstrip(".")
+        present_name = str(current.get("transit_tls_server_name") or "")
+        # У сервера запаса имя своё либо его переведёт ключ API провайдера DNS.
+        known_name = str((spare or {}).get("tls_name") or "") or (
+            present_name if spare and dns_api_status(state_root) is not None else ""
+        )
+        tls_name = (known_name or prompt(
+            f"Имя запасного транспорта для нового EXIT ({new_ipv4})", present_name or None,
+        )).strip().lower().rstrip(".")
         if not _TRANSIT_TLS_NAME_RE.match(tls_name):
             fail("Имя запасного транспорта должно быть доменным именем вида st-4k7m2x.example.com")
         other_names = {
@@ -8108,9 +8420,9 @@ def replace_exit(
                 "изменена через API провайдера DNS перед записью inventory."
             )
 
-    if on_entry:
+    if on_entry and not spare:
         confirm_standby_route(new_ipv4, new_port, f"новый {slot.who}")
-    else:
+    elif not on_entry:
         print("Маршрут от ENTRY до нового сервера не проверен: установщик запущен не на ENTRY.")
     old_ports = {
         int(current.get(key) or 22)
@@ -8291,6 +8603,10 @@ def replace_exit(
             state_root, production, schema=1, slot=slot.name, host=slot.host, skip=skipped,
             started=cascade_state.stamp(),
         )
+        if spare:
+            left = [item for item in spare_exits(state_root) if item["address"] != spare["address"]]
+            store_spare_exits(production, state_root, left)
+            print(f"Сервер {spare['address']} взят из запаса; осталось: {len(left)}.")
     print(
         f"Production inventory обновлён: {slot.who} заменён ({old_address} → {new_ipv4}); "
         "новый сервер будет установлен текущим deploy."
@@ -18187,6 +18503,14 @@ def run_installer() -> None:
         ),
     )
     parser.add_argument(
+        "--from-spares",
+        action="store_true",
+        help=(
+            "вместе с --replace-exit: взять первый годный сервер из запаса (--spares) и не "
+            "задавать вопросов о нём"
+        ),
+    )
+    parser.add_argument(
         "--enable-fallback-transport",
         action="store_true",
         help=(
@@ -18595,6 +18919,16 @@ def run_installer() -> None:
         ),
     )
     parser.add_argument(
+        "--spares",
+        nargs="*",
+        default=None,
+        metavar="ДЕЙСТВИЕ",
+        help=(
+            "запас серверов EXIT на случай блокировки. Без действия или list - показать; add [АДРЕС] - "
+            "проверить и принять, check - проверить все, remove АДРЕС - убрать"
+        ),
+    )
+    parser.add_argument(
         "--restore-entry",
         metavar="ФАЙЛ",
         type=Path,
@@ -18778,7 +19112,15 @@ def run_installer() -> None:
         args.entry_move_check,
         bool(args.dns_api),
         args.domains is not None,
+        args.spares is not None,
     ]
+    if args.from_spares and not args.replace_exit:
+        parser.error("--from-spares работает только вместе с --replace-exit")
+    if args.spares is not None:
+        words = args.spares or ["list"]
+        allowed = {"list": (1,), "check": (1,), "add": (1, 2), "remove": (2,)}
+        if len(words) not in allowed.get(words[0], ()):
+            parser.error("--spares: без слов или list, check, add [АДРЕС], remove АДРЕС")
     if args.domains is not None:
         words = args.domains or ["list"]
         allowed = {"list": (1,), "check": (1,), "add": (1, 2), "remove": (2,)}
@@ -18918,6 +19260,7 @@ def run_installer() -> None:
         or args.dns_api
         or args.entry_move_check
         or (args.domains is not None and args.domains[:1] not in (["add"], ["remove"]))
+        or (args.spares is not None and args.spares[:1] not in (["add"], ["remove"]))
     )
     # Перезагрузка каскада, еженедельное окно и резервная копия контроллера тоже
     # не идут одновременно с deploy, но файл состояния deploy (--attach) не трогают.
@@ -18925,9 +19268,11 @@ def run_installer() -> None:
     lock_only = (
         args.cascade_reboot or args.cascade_weekly or args.controller_backup
         or (args.domains is not None and not read_only)
+        or (args.spares is not None and not read_only)
     )
     lock_holder = (
         "domains" if args.domains is not None
+        else "spares" if args.spares is not None
         else "cascade-reboot" if args.cascade_reboot
         else "cascade-weekly" if args.cascade_weekly
         else "controller-backup"
@@ -18935,7 +19280,7 @@ def run_installer() -> None:
     deploy_busy = ""
     if lock_only:
         deploy_busy = SESSION.acquire(sys.argv[1:], record=False, holder=lock_holder) or ""
-        if deploy_busy and (args.cascade_reboot or args.domains is not None):
+        if deploy_busy and (args.cascade_reboot or args.domains is not None or args.spares is not None):
             fail(deploy_busy)
     elif not read_only:
         busy = SESSION.acquire(sys.argv[1:])
@@ -19013,6 +19358,10 @@ def run_installer() -> None:
         return
     if args.domains is not None:
         if not run_domains_command(production, args.domains):
+            raise SystemExit(1)
+        return
+    if args.spares is not None:
+        if not run_spares_command(production, state_root, args.spares):
             raise SystemExit(1)
         return
     restoring = False
@@ -19176,7 +19525,7 @@ def run_installer() -> None:
         if args.replace_exit:
             replace_exit(
                 production, vault_password, choose_exit_to_replace(production, args.replace_exit),
-                state_root, inventory_at_start, args.skip_unreachable,
+                state_root, inventory_at_start, args.skip_unreachable, args.from_spares,
             )
             # Владелец согласился заменить EXIT без сервера, который не отвечает по
             # SSH: остаток запуска идёт так же, как с ключом --skip-unreachable.

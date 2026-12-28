@@ -50,7 +50,8 @@ proxy-address add 203.0.113.0/24   # an address or a network through the Russian
 | SOAX auto-tuning | `kalimera-deploy --resume --enable-soax-auto`: one stateful SOAX session with a city and an operator and fallback levels; `soax-auto status`, `soax-auto locations`; account balance and how long it lasts: `soax-auto balance`, a Telegram message when it runs low; a separate SOAX package per cascade - the same run with an admin key, see [soax-auto.md](soax-auto.md) and [soax-package.md](soax-package.md) (Russian) |
 | Switching features on | the resilience flags are in the table under ["Modules for your conditions"](../README.en.md#modules-for-your-conditions) on the main page; besides them `kalimera-deploy --resume --enable-ru-proxy`, `--enable-telegram`, `--enable-front-site`. Off: the same names with `--disable-`. Several flags can go into one run: `kalimera-deploy --resume --enable-exit-warp --enable-reverse-probe`; the КОМПОНЕНТЫ section of the `kalimera-status` screen and the "Функции каскада" section of the `kalimera` menu show what is on and what can be switched on |
 | Paths to EXIT (on ENTRY) | `exit-path use primary\|standby\|third`, `exit-path auto`, `exit-path speed`; set the usual path and keep the automation: `exit-path prefer standby`, back with `exit-path prefer primary`; fastest path: `exit-path prefer auto`; where WARP works and whether to move there automatically: `exit-path warp`, `exit-path warp act`; fallback transport: `exit-path transport-drill`, `exit-path retest` |
-| Replacing an EXIT: primary, standby or third | `kalimera-deploy --resume --replace-exit [primary\|standby\|third]` (asks for the sudo password; without a name asks which one) |
+| Replacing an EXIT: primary, standby or third | `kalimera-deploy --resume --replace-exit [primary\|standby\|third]` (asks for the sudo password; without a name asks which one); with `--from-spares` it takes a server from the reserve and asks nothing about it |
+| Reserve of EXIT servers (on ENTRY) | `kalimera-deploy --spares`: which servers are ready; `--spares check` checks them all; `--spares add`, `--spares remove ADDRESS` (ask for the sudo password); see [standby-exit.md](standby-exit.md#запас-серверов) (in Russian) |
 | Replacing FRONT | `kalimera-deploy --resume --replace-front` (asks for the sudo password), then `--commit-front-replacement` |
 | A spare CDN | `kalimera-deploy --resume --enable-spare-cdn` (asks for the domain and whether it joins AUTO; "no" keeps it as a cold reserve), `--disable-spare-cdn`; the `-SPARE` profile in the subscription, see [front-relay.md](front-relay.md) (in Russian) |
 | Reserve of CDN domains (on ENTRY) | `kalimera-deploy --domains`: which domains are in the profiles and which are ready to replace them; `--domains check` checks them all; `--domains add DOMAIN`, `--domains remove DOMAIN` (ask for the sudo password); see [front-relay.md](front-relay.md#запас-доменов) (in Russian) |
@@ -100,7 +101,7 @@ With the sudo password:
 | `dot-switch`, `doh-switch`, `reality-dest-switch`, `awg-mobile`, `awg-old` | everything except the state and the list: `custom`, `yandex`, `set`, `reset`, `on`, `off` |
 | maintenance | `self-heal run\|on\|off`, `kalimera-domains on\|off`, `maintenance`, `update-all`, `kalimera-updates install kernel`, `maintenance-time HH:MM ZONE` |
 | security | `f2b-reset IP\|--all`, `ssh-key-audit delete`, `telegram-test`, `kalimera-secretctl seal\|adopt\|link\|unlock`; on EXIT and FRONT: `entry-address allow ADDRESS`, `entry-address cancel` |
-| `kalimera-deploy` | every `--resume`, with or without flags, `--terminal-only`, `--dns-api set\|remove`, `--domains add\|remove` |
+| `kalimera-deploy` | every `--resume`, with or without flags, `--terminal-only`, `--dns-api set\|remove`, `--domains add\|remove`, `--spares add\|remove` |
 | cascade | on ENTRY: `cascade-reboot --yes`, `cascade-reboot auto on\|off`, `controller-backup` (create the copy), `controller-backup key`; on any server: `cascade-maintenance start\|finish` |
 
 Without a password:
@@ -125,7 +126,7 @@ Without a password:
   `proxy-trackers check`, `proxy-trackers apply|remove ... --dry-run`,
   `soax-auto locations`, `soax-auto balance`, `kalimera-domains check`;
 - the installer and the cascade: `kalimera-deploy --summary`, `--attach`,
-  `--journal`, `--dns-api`, `--dns-api check`, `--domains`, `--domains check`,
+  `--journal`, `--dns-api`, `--dns-api check`, `--domains`, `--domains check`, `--spares`, `--spares check`,
   `--entry-move-check`; a bare `cascade-reboot` (the
   order and a check, no reboot) and `cascade-reboot status`; a bare
   `cascade-maintenance` (state); `maintenance-time show`;

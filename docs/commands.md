@@ -50,7 +50,8 @@ proxy-address add 203.0.113.0/24   # адрес или сеть через ро�
 | Автонастройка SOAX | `kalimera-deploy --resume --enable-soax-auto`: постоянная сессия SOAX с городом и оператором и запасными уровнями; `soax-auto status`, `soax-auto locations`; баланс аккаунта и на сколько хватит: `soax-auto balance`, о низком остатке - сообщение в Telegram; отдельный пакет SOAX для каждого каскада - тот же запуск с ключом администратора, см. [soax-auto.md](soax-auto.md) и [soax-package.md](soax-package.md) |
 | Включение функций | флаги устойчивости - в таблице раздела [«Модули под ваши условия»](../README.md#модули-под-ваши-условия) главной страницы; кроме них `kalimera-deploy --resume --enable-ru-proxy`, `--enable-telegram`, `--enable-front-site`. Выключение: те же имена с `--disable-`. Несколько флагов можно указать в одном запуске: `kalimera-deploy --resume --enable-exit-warp --enable-reverse-probe`; что включено и что можно включить, показывает раздел «КОМПОНЕНТЫ» на экране `kalimera-status` и раздел «Функции каскада» меню `kalimera` |
 | Пути до EXIT (на ENTRY) | `exit-path use primary\|standby\|third`, `exit-path auto`, `exit-path speed`; назначить обычный путь без выключения автоматики: `exit-path prefer standby`, обратно `exit-path prefer primary`; самый быстрый путь: `exit-path prefer auto`; где работает WARP и уходить ли туда самому: `exit-path warp`, `exit-path warp act`; запасной транспорт: `exit-path transport-drill`, `exit-path retest` |
-| Замена EXIT: основного, резервного или третьего | `kalimera-deploy --resume --replace-exit [primary\|standby\|third]` (спросит пароль sudo; без имени спросит, какой) |
+| Замена EXIT: основного, резервного или третьего | `kalimera-deploy --resume --replace-exit [primary\|standby\|third]` (спросит пароль sudo; без имени спросит, какой); с `--from-spares` - сервером из запаса, без вопросов о нём |
+| Запас серверов EXIT (на ENTRY) | `kalimera-deploy --spares`: какие серверы готовы; `--spares check` - проверить все; `--spares add`, `--spares remove АДРЕС` (спросят пароль sudo); см. [standby-exit.md](standby-exit.md#запас-серверов) |
 | Замена FRONT | `kalimera-deploy --resume --replace-front` (спросит пароль sudo), затем `--commit-front-replacement` |
 | Запасной CDN | `kalimera-deploy --resume --enable-spare-cdn` (спросит домен и входит ли он в AUTO; «нет» - холодный резерв), `--disable-spare-cdn`; профиль `-SPARE` в подписке, см. [front-relay.md](front-relay.md) |
 | Запас доменов CDN (на ENTRY) | `kalimera-deploy --domains`: какие домены в профилях, какие готовы на замену; `--domains check` - проверить все; `--domains add ДОМЕН`, `--domains remove ДОМЕН` (спросят пароль sudo); см. [front-relay.md](front-relay.md#запас-доменов) |
@@ -99,7 +100,7 @@ proxy-address add 203.0.113.0/24   # адрес или сеть через ро�
 | `dot-switch`, `doh-switch`, `reality-dest-switch`, `awg-mobile`, `awg-old` | всё, кроме состояния и списка: `custom`, `yandex`, `set`, `reset`, `on`, `off` |
 | обслуживание | `self-heal run\|on\|off`, `kalimera-domains on\|off`, `maintenance`, `update-all`, `kalimera-updates install kernel`, `maintenance-time ЧЧ:ММ ЗОНА` |
 | безопасность | `f2b-reset IP\|--all`, `ssh-key-audit delete`, `telegram-test`, `kalimera-secretctl seal\|adopt\|link\|unlock`; на EXIT и FRONT: `entry-address allow АДРЕС`, `entry-address cancel` |
-| `kalimera-deploy` | любой `--resume`, с флагами и без, `--terminal-only`, `--dns-api set\|remove`, `--domains add\|remove` |
+| `kalimera-deploy` | любой `--resume`, с флагами и без, `--terminal-only`, `--dns-api set\|remove`, `--domains add\|remove`, `--spares add\|remove` |
 | каскад | на ENTRY: `cascade-reboot --yes`, `cascade-reboot auto on\|off`, `controller-backup` (создать копию), `controller-backup key`; на любом сервере: `cascade-maintenance start\|finish` |
 
 Без пароля:
@@ -123,7 +124,7 @@ proxy-address add 203.0.113.0/24   # адрес или сеть через ро�
   `proxy-trackers check`, `proxy-trackers apply|remove ... --dry-run`,
   `soax-auto locations`, `soax-auto balance`, `kalimera-domains check`;
 - установщик и каскад: `kalimera-deploy --summary`, `--attach`, `--journal`,
-  `--dns-api`, `--dns-api check`, `--domains`, `--domains check`,
+  `--dns-api`, `--dns-api check`, `--domains`, `--domains check`, `--spares`, `--spares check`,
   `--entry-move-check`; `cascade-reboot` без слов (порядок и проверка
   без перезагрузки) и `cascade-reboot status`; `cascade-maintenance` (состояние);
   `maintenance-time show`;

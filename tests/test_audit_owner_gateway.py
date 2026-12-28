@@ -198,6 +198,9 @@ kalimera-deploy --dns-api check
 kalimera-deploy --domains
 kalimera-deploy --domains list
 kalimera-deploy --domains check
+kalimera-deploy --spares
+kalimera-deploy --spares list
+kalimera-deploy --spares check
 kalimera-deploy --entry-move-check
 cascade-reboot
 cascade-reboot status
@@ -350,6 +353,10 @@ kalimera-deploy --dns-api remove
 kalimera-deploy --domains add
 kalimera-deploy --domains add cdn2.example.com
 kalimera-deploy --domains remove cdn2.example.com
+kalimera-deploy --spares add
+kalimera-deploy --spares add 203.0.113.9
+kalimera-deploy --spares remove 203.0.113.9
+kalimera-deploy --resume --replace-exit third --from-spares
 cascade-reboot --yes
 cascade-reboot --yes --force
 cascade-reboot auto on
@@ -898,7 +905,9 @@ class Health05MenuTests(unittest.TestCase):
                 self.assertEqual(runner.tier(["controller-backup", "export"]), "refused")
                 for argv in (["exit-path", "tick"], ["kalimera-deploy", "--dns-api", "set", "extra"],
                              ["kalimera-deploy", "--domains", "add", "a b"], ["kalimera-deploy", "--domains", "add", "one.example", "x"],
-                             ["kalimera-deploy", "--domains", "remove"], ["kalimera-deploy", "--domains", "add", "--yes"]):
+                             ["kalimera-deploy", "--domains", "remove"], ["kalimera-deploy", "--domains", "add", "--yes"],
+                             ["kalimera-deploy", "--spares", "remove"], ["kalimera-deploy", "--spares", "add", "--from-spares"],
+                             ["kalimera-deploy", "--spares", "add", "a;b"], ["kalimera-deploy", "--resume", "--from-spares"]):
                     self.assertEqual(session.command_line(argv, "local"), (["sudo", "-n", str(opened), *argv], False))
 
     def test_gateway_of_the_previous_release_keeps_the_former_list(self) -> None:
