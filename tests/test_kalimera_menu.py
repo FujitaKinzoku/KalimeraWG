@@ -464,7 +464,8 @@ class EngineTests(unittest.TestCase):
             screen = Screen("entry", [])
             self.assertEqual(screen.session.command_line(argv, "local"), (["sudo", PASSWORD, *argv], True), argv)
         for argv in (["kalimera-deploy", "--attach"], ["vpn-user", "list"], ["cascade-check"],
-                     ["kalimera-deploy", "--dns-api", "check"], ["kalimera-deploy", "--domains", "check"]):
+                     ["kalimera-deploy", "--dns-api", "check"], ["kalimera-deploy", "--domains", "check"],
+                     ["kalimera-deploy", "--spares", "check"]):
             screen = Screen("entry", [])
             self.assertEqual(screen.session.command_line(argv, "local"), (OPEN + argv, False), argv)
         # Шлюз прежнего выпуска об уровне не отвечает (сервер, где обновлён только

@@ -115,6 +115,7 @@ view_form() {
         'kalimera-deploy --dns-api'|'kalimera-deploy --dns-api check') return 0 ;;
         # Запас доменов CDN: показ списка и проверка доменов inventory не меняют.
         'kalimera-deploy --domains'|'kalimera-deploy --domains list'|'kalimera-deploy --domains check') return 0 ;;
+        'kalimera-deploy --spares'|'kalimera-deploy --spares list'|'kalimera-deploy --spares check') return 0 ;;
         # Проверка готовности к смене адреса ENTRY: опрашивает серверы, ничего не меняет.
         'kalimera-deploy --entry-move-check') return 0 ;;
         # Без --yes команда показывает порядок и проверяет серверы, не перезагружая.
@@ -616,6 +617,9 @@ case "$command_name" in
             # (строка выше) установщик спрашивает, какой сервер заменяется.
             '--resume --replace-exit primary'|'--resume --replace-exit standby'|'--resume --replace-exit third')
                 password_only "kalimera-deploy $*" ;;
+            # То же с сервером из запаса: вопросов о нём нет, пароль sudo нужен.
+            '--resume --replace-exit primary --from-spares'|'--resume --replace-exit standby --from-spares'|'--resume --replace-exit third --from-spares')
+                password_only "kalimera-deploy $*" ;;
             # Восстановление FRONT на новом сервере из копии на ENTRY: новый сервер
             # получает пользователей, ссылки подписки и сертификат прежнего.
             '--resume --restore-front')
@@ -636,6 +640,18 @@ case "$command_name" in
             '--domains add '*|'--domains remove '*)
                 [[ $# -eq 3 && "$3" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?[.]?$ ]] || {
                     echo 'Разрешено: kalimera-deploy --domains [list|check|add ДОМЕН|remove ДОМЕН]' >&2
+                    exit 2
+                }
+                password_only "kalimera-deploy $*" ;;
+            # Запас серверов EXIT. Принятый сервер замена поставит в каскад без вопросов:
+            # добавить или убрать его можно только с паролем sudo. Проверка на серверах
+            # ничего не меняет.
+            '--spares'|'--spares list'|'--spares check') ;;
+            '--spares add')
+                password_only "kalimera-deploy $*" ;;
+            '--spares add '*|'--spares remove '*)
+                [[ $# -eq 3 && "$3" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$ ]] || {
+                    echo 'Разрешено: kalimera-deploy --spares [list|check|add [АДРЕС]|remove АДРЕС]' >&2
                     exit 2
                 }
                 password_only "kalimera-deploy $*" ;;
@@ -666,7 +682,7 @@ case "$command_name" in
                 # компонентов, операции FRONT и --replace-exit в такой запуск не входят.
                 # Если среди команд есть та, что одна требует пароль sudo, его требует
                 # и весь запуск. Сочетаются ли команды между собой, проверяет установщик.
-                deploy_allowed='Разрешено: kalimera-deploy --resume, обновления компонентов, операции FRONT, --enable-ru-proxy, --disable-ru-proxy, --enable-telegram, --disable-telegram, --enable-standby-exit, --disable-standby-exit, --enable-third-exit, --disable-third-exit, --replace-exit, --enable-dns-via-exit, --disable-dns-via-exit, --enable-fallback-transport, --disable-fallback-transport, --enable-loss-switch, --disable-loss-switch, --enable-fastest-path, --disable-fastest-path, --enable-cold-standby, --disable-cold-standby, --enable-front-site, --disable-front-site, --enable-spare-cdn, --disable-spare-cdn, --enable-bucket-channel, --disable-bucket-channel, --enable-named-profile, --disable-named-profile, --enable-size-masking, --disable-size-masking, --enable-dns-signature, --disable-dns-signature, --enable-exit-warp, --disable-exit-warp, --enable-warp-zero-trust, --disable-warp-zero-trust, --enable-reverse-probe, --disable-reverse-probe, --enable-soax-auto, --disable-soax-auto, --enable-proxy-refusal-fallback, --disable-proxy-refusal-fallback, --entry-move, --entry-move-check, --domains, --summary, --terminal-only или --attach. Команды --enable-... и --disable-... можно указывать вместе, например: kalimera-deploy --resume --enable-exit-warp --enable-reverse-probe'
+                deploy_allowed='Разрешено: kalimera-deploy --resume, обновления компонентов, операции FRONT, --enable-ru-proxy, --disable-ru-proxy, --enable-telegram, --disable-telegram, --enable-standby-exit, --disable-standby-exit, --enable-third-exit, --disable-third-exit, --replace-exit, --enable-dns-via-exit, --disable-dns-via-exit, --enable-fallback-transport, --disable-fallback-transport, --enable-loss-switch, --disable-loss-switch, --enable-fastest-path, --disable-fastest-path, --enable-cold-standby, --disable-cold-standby, --enable-front-site, --disable-front-site, --enable-spare-cdn, --disable-spare-cdn, --enable-bucket-channel, --disable-bucket-channel, --enable-named-profile, --disable-named-profile, --enable-size-masking, --disable-size-masking, --enable-dns-signature, --disable-dns-signature, --enable-exit-warp, --disable-exit-warp, --enable-warp-zero-trust, --disable-warp-zero-trust, --enable-reverse-probe, --disable-reverse-probe, --enable-soax-auto, --disable-soax-auto, --enable-proxy-refusal-fallback, --disable-proxy-refusal-fallback, --entry-move, --entry-move-check, --domains, --spares, --summary, --terminal-only или --attach. Команды --enable-... и --disable-... можно указывать вместе, например: kalimera-deploy --resume --enable-exit-warp --enable-reverse-probe'
                 [[ $# -ge 3 && $1 == '--resume' ]] || { echo "$deploy_allowed" >&2; exit 2; }
                 deploy_needs_password=0
                 for deploy_flag in "${@:2}"; do

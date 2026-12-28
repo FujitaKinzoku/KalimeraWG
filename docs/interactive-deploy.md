@@ -1145,7 +1145,7 @@ kalimera-deploy --resume --disable-fallback-transport --disable-standby-exit
 (сценарий, `sudo -n`) шлюз отвечает строкой, которую нужно выполнить:
 `sudo /usr/local/libexec/kalimera-admin-password kalimera-deploy --resume ...`.
 Без пароля идут `kalimera-deploy --summary`, `--attach`, `--journal`,
-`--dns-api`, `--dns-api check`, `--domains`, `--domains check` и
+`--dns-api`, `--dns-api check`, `--domains`, `--domains check`, `--spares`, `--spares check` и
 `--entry-move-check`.
 
 После обновления каскада с версии, где общего запуска не было, сначала
