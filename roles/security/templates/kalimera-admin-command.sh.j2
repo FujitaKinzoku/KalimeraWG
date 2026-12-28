@@ -110,6 +110,8 @@ view_form() {
         'fail2ban-client status'|'fail2ban-client status sshd') return 0 ;;
         'kalimera-deploy --summary'|'kalimera-deploy --attach'|'kalimera-deploy --journal') return 0 ;;
         'kalimera-deploy --dns-api'|'kalimera-deploy --dns-api check') return 0 ;;
+        # Проверка готовности к смене адреса ENTRY: опрашивает серверы, ничего не меняет.
+        'kalimera-deploy --entry-move-check') return 0 ;;
         # Без --yes команда показывает порядок и проверяет серверы, не перезагружая.
         'cascade-reboot '|'cascade-reboot status') return 0 ;;
         'maintenance-time show') return 0 ;;
@@ -605,6 +607,11 @@ case "$command_name" in
             '--dns-api set'|'--dns-api remove')
                 password_only "kalimera-deploy $*" ;;
             '--dns-api'|'--dns-api check') ;;
+            # Облако сменило адрес ENTRY: проверка готовности заранее и перевод каскада.
+            # Новый адрес команда не спрашивает, а узнаёт у EXIT и FRONT, куда его
+            # допустил владелец.
+            '--entry-move-check') ;;
+            '--resume --entry-move'|'--resume --entry-move --skip-unreachable'|'--resume --skip-unreachable --entry-move') ;;
             # Только чтение: состояние идущего или последнего deploy, его ход и итог.
             '--attach') ;;
             # Только чтение: журнал операций контроллера и ревизия конфигурации.
@@ -627,7 +634,7 @@ case "$command_name" in
                 # компонентов, операции FRONT и --replace-exit в такой запуск не входят.
                 # Если среди команд есть та, что одна требует пароль sudo, его требует
                 # и весь запуск. Сочетаются ли команды между собой, проверяет установщик.
-                deploy_allowed='Разрешено: kalimera-deploy --resume, обновления компонентов, операции FRONT, --enable-ru-proxy, --disable-ru-proxy, --enable-telegram, --disable-telegram, --enable-standby-exit, --disable-standby-exit, --enable-third-exit, --disable-third-exit, --replace-exit, --enable-dns-via-exit, --disable-dns-via-exit, --enable-fallback-transport, --disable-fallback-transport, --enable-loss-switch, --disable-loss-switch, --enable-fastest-path, --disable-fastest-path, --enable-cold-standby, --disable-cold-standby, --enable-front-site, --disable-front-site, --enable-spare-cdn, --disable-spare-cdn, --enable-bucket-channel, --disable-bucket-channel, --enable-named-profile, --disable-named-profile, --enable-size-masking, --disable-size-masking, --enable-dns-signature, --disable-dns-signature, --enable-exit-warp, --disable-exit-warp, --enable-warp-zero-trust, --disable-warp-zero-trust, --enable-reverse-probe, --disable-reverse-probe, --enable-soax-auto, --disable-soax-auto, --enable-proxy-refusal-fallback, --disable-proxy-refusal-fallback, --summary, --terminal-only или --attach. Команды --enable-... и --disable-... можно указывать вместе, например: kalimera-deploy --resume --enable-exit-warp --enable-reverse-probe'
+                deploy_allowed='Разрешено: kalimera-deploy --resume, обновления компонентов, операции FRONT, --enable-ru-proxy, --disable-ru-proxy, --enable-telegram, --disable-telegram, --enable-standby-exit, --disable-standby-exit, --enable-third-exit, --disable-third-exit, --replace-exit, --enable-dns-via-exit, --disable-dns-via-exit, --enable-fallback-transport, --disable-fallback-transport, --enable-loss-switch, --disable-loss-switch, --enable-fastest-path, --disable-fastest-path, --enable-cold-standby, --disable-cold-standby, --enable-front-site, --disable-front-site, --enable-spare-cdn, --disable-spare-cdn, --enable-bucket-channel, --disable-bucket-channel, --enable-named-profile, --disable-named-profile, --enable-size-masking, --disable-size-masking, --enable-dns-signature, --disable-dns-signature, --enable-exit-warp, --disable-exit-warp, --enable-warp-zero-trust, --disable-warp-zero-trust, --enable-reverse-probe, --disable-reverse-probe, --enable-soax-auto, --disable-soax-auto, --enable-proxy-refusal-fallback, --disable-proxy-refusal-fallback, --entry-move, --entry-move-check, --summary, --terminal-only или --attach. Команды --enable-... и --disable-... можно указывать вместе, например: kalimera-deploy --resume --enable-exit-warp --enable-reverse-probe'
                 [[ $# -ge 3 && $1 == '--resume' ]] || { echo "$deploy_allowed" >&2; exit 2; }
                 deploy_needs_password=0
                 for deploy_flag in "${@:2}"; do

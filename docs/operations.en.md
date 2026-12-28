@@ -677,14 +677,40 @@ not yet been run on a real server.
 
 ## The cloud changed the ENTRY address
 
-EXIT and FRONT accept the ENTRY keys only from its address. If the cloud gives
-ENTRY a new public address, ENTRY loses both the management of the servers and
-the access to the key shares: after a reboot the secret storage will not open.
-Fail2Ban counts its login attempts from the new address as guessing. ENTRY cannot
-fix this by itself; the owner does it from their own computer.
+You change the address when the old one is blocked, or the cloud changes it for
+you. The old address is gone at once and ENTRY has no second one. So AmneziaWG
+clients disconnect, the tunnel to EXIT closes, FRONT looks for ENTRY at the old
+address, and EXIT and FRONT accept the ENTRY keys only from the old one. After a
+reboot the secret storage does not open either: ENTRY takes the key shares from
+the same servers.
 
-1. Look up the new ENTRY address in the cloud console.
-2. Log in with your own key to every EXIT and to FRONT and run:
+ENTRY cannot fix this by itself. The owner admits the new address from their own
+computer, one command does the rest. It never starts by itself.
+
+### In advance, while the connection works
+
+```bash
+kalimera-deploy --entry-move-check
+```
+
+The command changes nothing. It checks that every server answers and has
+`entry-address`, that the inventory is fully applied, that the copy of the ENTRY
+state is fresh, and that the [spare profile with a name](#a-spare-profile-with-a-name)
+is on and its name points to ENTRY. Then it asks what only you know: whether you
+have logged in to every server with your own key without the VPN of this cascade,
+and whether the sudo passwords, emergency share No. 5 and the recovery key are at
+hand. If anything is missing, the answer is the same: do not change the address
+yet.
+
+It also prints the order of the change with the addresses and ports of your cascade
+and the fingerprint of the ENTRY SSH key. Keep it somewhere other than ENTRY: while
+the cascade is down you cannot read it there.
+
+### Changing the address
+
+1. Change the address in the cloud console and pin the new one to the server at
+   once (a static address).
+2. Log in with your own key to FRONT, then to every EXIT, and run:
 
    ```bash
    entry-address allow NEW_ADDRESS
@@ -697,27 +723,52 @@ fix this by itself; the owner does it from their own computer.
    reason; a repeat completes what is left.
 3. If ENTRY was rebooted, it opens the secret storage by itself: self-healing
    repeats the attempts. To check on ENTRY: `kalimera-secretctl check`.
+4. On ENTRY:
+
+   ```bash
+   kalimera-deploy --resume --entry-move
+   ```
+
+   The command asks for the sudo password. It learns the new address from EXIT and
+   FRONT rather than from you, checks that connections to it reach ENTRY, and asks
+   you to compare it with the cloud console. Then it points the name of the spare
+   profile to it, changes the inventory, brings the tunnel and FRONT back within
+   seconds and applies the whole configuration. After that the old address is
+   admitted nowhere.
+5. Switch the spare profile with a name off and on on the devices. Issue the
+   profiles with an address again: `vpn-user export NAME`, the keys are the same.
+   VLESS profiles and subscription links do not change.
+
+The A record is changed with the [DNS provider API key](dns-api.md) (in Russian). If
+the key is limited by IP, the provider refuses: add the new address to its allowed
+list. Without a key the command names the record and waits for you to change it; a
+«+» leaves it for later.
+
+The command stops and changes nothing if a server does not let ENTRY in yet (it
+names the server and the command for it), if the servers see ENTRY at different
+addresses, or if the address did not change. A lost FRONT, standby or third EXIT can
+be skipped with `--skip-unreachable`; when it comes back, it needs
+`entry-address allow` first. The same command or a plain `kalimera-deploy --resume`
+finishes an interrupted move. A `--resume` started after an address change without
+`--entry-move` stops and names this command.
 
 `entry-address` without words shows which addresses the server accepts the ENTRY
 keys from. If the address was wrong, `entry-address cancel` brings the previous
 settings back, and `allow` with another address replaces the temporary one. Until
-the next deploy `awg-health` on this server notes that UFW differs from the
-managed policy: the temporary rule was not added by a deploy.
+the configuration is applied `awg-health` on this server notes that UFW differs from
+the managed policy: the temporary rule was not added by a deploy.
 
-The command gives ENTRY back only its SSH access. The tunnel to EXIT and the
-AmneziaWG client configs keep the old address (except the [spare profiles with a
-name](#a-spare-profile-with-a-name), which only need a new A record). It is written in the inventory
-(`entry_public_endpoint` in `group_vars/entry.yml`, `security_interserver_peer_ipv4`
-and `awg3_peer_endpoint_host` in `group_vars/exit.yml`). There is no single command
-for the whole move yet. `kalimera-deploy --resume` records the new address for the
-keys and removes the temporary admission, but while these values are old it ends
-with an error: the final check does not find the tunnel. Until then the old address
-stays next to the new one for the share key. If the cascade is managed from a
-separate machine, first put the new address into `ansible_host` of ENTRY.
+If the cascade is managed from a separate machine, `--entry-move` does not fit: the
+address of that machine did not change. Put the new address into the inventory
+(`ansible_host` of ENTRY, `entry_public_endpoint` in `group_vars/entry.yml`,
+`security_interserver_peer_ipv4` and `awg3_peer_endpoint_host` in
+`group_vars/exit.yml`) and run `./deploy --resume`.
 
-Checked on a stand: a real sshd refuses the ENTRY keys from the new address,
-accepts them after `allow` and refuses them again after `cancel`. The ENTRY address
-was not changed on a working cascade.
+Checked on a stand with real sshd, UFW, Fail2Ban and the storage: from the new
+address ENTRY is refused and the tunnel is closed; after `allow` the shares open the
+storage; the short playbook opens the tunnel, both direct and inside TLS; after the
+full run the old address is in neither the rules nor the keys. The ENTRY address was
+not changed on a working cascade.
 
 ## A spare profile with a name
 

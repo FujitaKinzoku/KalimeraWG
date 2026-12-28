@@ -2380,7 +2380,15 @@ def build_tree(s: Session) -> Node:
             act("Отменить допуск", "entry-address cancel",
                 confirm="ENTRY, который уже работает с этого адреса, потеряет доступ к серверу. Продолжить?"),
             note="доступ ENTRY после смены его адреса",
-        ) if not entry else None,
+        ) if not entry else section(
+            "Смена адреса ENTRY",
+            act("Проверить готовность и показать порядок", "kalimera-deploy --entry-move-check",
+                note="заранее, пока связь есть; ничего не меняет"),
+            act("Перевести каскад на новый адрес", "kalimera-deploy --resume --entry-move",
+                confirm="До этого на EXIT и FRONT нужен entry-address allow НОВЫЙ_АДРЕС. " + DEPLOY_CONFIRM,
+                note="когда облако уже сменило адрес; нужен пароль sudo"),
+            note="облако меняет адрес ENTRY целиком, прежний пропадает сразу",
+        ),
         section(
             "Хранилище секретов",
             act("Кворум долей и целостность пакета", "kalimera-secretctl check", where="any", everywhere=True),

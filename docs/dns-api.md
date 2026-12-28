@@ -13,8 +13,9 @@
 
 Ключ нужен только командам, которые ставят новый сервер
 (`kalimera-deploy --resume --restore-front` и
-`kalimera-deploy --resume --replace-exit`), и команде `--enable-named-profile`. Обычная работа каскада от ключа и от
-API провайдера не зависит.
+`kalimera-deploy --resume --replace-exit`), смене адреса ENTRY (`--entry-move`) и
+команде `--enable-named-profile`. Обычная работа каскада от ключа и от API
+провайдера не зависит.
 
 ## Команды
 

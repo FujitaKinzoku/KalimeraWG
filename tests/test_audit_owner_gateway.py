@@ -190,6 +190,7 @@ kalimera-deploy --attach
 kalimera-deploy --journal
 kalimera-deploy --dns-api
 kalimera-deploy --dns-api check
+kalimera-deploy --entry-move-check
 cascade-reboot
 cascade-reboot status
 maintenance-time show
@@ -319,6 +320,8 @@ telegram-test
 """)
 ENTRY_CHANGE = forms("""
 kalimera-deploy --resume
+kalimera-deploy --resume --entry-move
+kalimera-deploy --resume --entry-move --skip-unreachable
 kalimera-deploy --resume --update-components
 kalimera-deploy --resume --update-xray
 kalimera-deploy --resume --rotate-front-disguise

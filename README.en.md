@@ -851,6 +851,7 @@ rest.
 | FRONT | on ENTRY: `kalimera-deploy --resume --restore-front` | the domain, the CDN settings, VLESS profiles and subscription links (from the copy on ENTRY) |
 | Two servers at once | the same commands one at a time: the installer names the server that does not answer and asks whether to go on without it | |
 | ENTRY | on a new server with the same public address: `./deploy --restore-entry FILE` | server and client keys, client configs (from the encrypted copy on EXIT and FRONT) |
+| The ENTRY address: the cloud changed it | on every EXIT and FRONT: `entry-address allow ADDRESS`, then on ENTRY: `kalimera-deploy --resume --entry-move` | the server, the keys, VLESS profiles; AmneziaWG profiles with an address are issued again, those with a name are not ([the order](docs/operations.en.md#the-cloud-changed-the-entry-address)) |
 
 - **Replacing an EXIT.** Since release 4.1.0 any of the three is replaced:
   `--replace-exit primary`, `standby` or `third`. Without a place name the
