@@ -1697,6 +1697,8 @@ def command_catalogue() -> list[tuple[str, list[tuple[str, str]]]]:
             ("controller-backup key", "ключ восстановления: сохранить вне серверов (пароль sudo)", entry),
             ("kalimera-deploy --dns-api", "ключ API провайдера DNS: какие A-записи меняет установщик", entry),
             ("kalimera-deploy --dns-api set", "сохранить ключ Cloudflare (пароль sudo); check - проверить", entry),
+            ("kalimera-deploy --domains", "домены CDN: какие в профилях и какие готовы на замену; check - проверить", entry),
+            ("kalimera-deploy --domains add ДОМЕН", "принять домен в запас (пароль sudo); remove ДОМЕН - убрать", entry),
         ]),
         ("ПУТИ ДО EXIT", [
             ("exit-path status", "через какой EXIT идёт трафик и состояние туннелей", standby),

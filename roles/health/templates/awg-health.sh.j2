@@ -1954,8 +1954,9 @@ check 'аплинк packet-up через CDN доходит до Xray (GET бе�
 # FRONT. Замечание, а не отказ: основной путь при этом работает, и сбой запасного
 # ресурса CDN не должен останавливать deploy. В холодном резерве
 # (front_spare_cdn_auto: false) проб нет вовсе: через запасной CDN не идёт ни
-# одного запроса, пока им не начали пользоваться.
-{% for spare_domain in front_spare_cdn_domains | default([]) %}
+# одного запроса, пока им не начали пользоваться. Домены, которые ждут в очереди
+# (третий и дальше), в профилях не стоят и тоже не опрашиваются.
+{% for spare_domain in (front_spare_cdn_domains | default([]))[:2] %}
 check_minor 'аплинк packet-up через запасной CDN доходит до Xray (GET без тела)' \
     front_uplink_reaches_xray {{ spare_domain | quote }}
 {% endfor %}

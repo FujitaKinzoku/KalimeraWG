@@ -1022,5 +1022,46 @@ class VisibleErrorTests(unittest.TestCase):
         self.assertNotIn("no_log", task)
 
 
+class DomainsCommandTests(CombinedCase):
+    """kalimera-deploy --domains целиком, от точки входа: серверов команда не касается."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        deploy.yaml_write(self.front_path, {
+            "awg_node_role": "front", "front_enabled": True, "front_access_modes": ["cdn"],
+            "front_cdn_domain": "cdn.example.com", "front_origin_domain": "front.example.com", "front_xhttp_path": "/Path123"})
+
+    def test_domain_is_accepted_without_any_deploy(self) -> None:
+        certificate = {"names": ["one.example.net"], "days": 60}
+        with mock.patch.object(deploy, "http_status", return_value=400), \
+                mock.patch.object(deploy, "served_certificate", return_value=certificate):
+            output = self.run_deploy("--domains", "add", "one.example.net", resume=False)
+        self.assertIsNone(self.stopped, self.errors)
+        self.assertIn("one.example.net принят", output)
+        self.assertEqual(deploy.load_yaml(self.front_path)["front_spare_cdn_domains"], ["one.example.net"])
+        self.assertEqual(self.ansible.call_count, 0)
+        output = self.run_deploy("--domains", resume=False)
+        self.assertIsNone(self.stopped, self.errors)
+        self.assertIn("one.example.net", output)
+        self.assertIn("очередь пуста", output)
+        self.assert_nothing_changed()
+
+    def test_list_waits_for_nobody_and_a_change_waits_for_the_deploy(self) -> None:
+        with mock.patch.object(deploy.SESSION, "acquire", return_value="Сейчас идёт kalimera-deploy") as acquire:
+            self.run_deploy("--domains", resume=False)
+            self.assertIsNone(self.stopped, self.errors)
+            acquire.assert_not_called()
+            self.run_deploy("--domains", "remove", "one.example.net", resume=False)
+            self.assertIn("Сейчас идёт kalimera-deploy", str(self.stopped))
+        self.assert_nothing_changed()
+
+    def test_command_goes_alone(self) -> None:
+        for flags in (("--domains", "check", "--resume"), ("--dns-api", "--domains")):
+            with self.subTest(flags=flags):
+                self.run_deploy(*flags, resume=False)
+                self.assertEqual(self.stopped.code, 2)
+                self.assert_nothing_changed()
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -15,10 +15,16 @@ CDN можно было добавить только руками как «ре
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
+import shutil
+import socket
+import ssl
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -74,6 +80,30 @@ class SpareCase(sub.Case):
     @staticmethod
     def by_tag(profile: dict) -> dict:
         return {outbound.get("tag"): outbound for outbound in profile["outbounds"]}
+
+
+class QueueTests(SpareCase):
+    """Третий домен и дальше ждут замены: в профилях стоят первые два."""
+
+    DOMAINS = [SPARE, SPARE2, "queue.example.invalid"]
+
+    def test_queued_domain_is_known_but_not_given_to_phones(self) -> None:
+        self.assertEqual(self.ns["spare_domains"](self.settings), [SPARE, SPARE2])
+        self.assertEqual(self.ns["reserved_domains"](self.settings), self.DOMAINS)
+        _token, profiles = self.subscription()
+        self.assertNotIn("queue.example.invalid", json.dumps(profiles))
+        # Это домен самого каскада: в список «напрямую» его не добавить.
+        with self.assertRaises(SystemExit):
+            self.ns["normalize_device_domains"](["queue.example.invalid"], self.settings)
+
+    def test_front_does_not_probe_the_queue(self) -> None:
+        template = (ROOT / "roles/health/templates/awg-health.sh.j2").read_text(encoding="utf-8")
+        self.assertIn("{% for spare_domain in (front_spare_cdn_domains | default([]))[:2] %}", template)
+        checks = next(task for task in yaml.safe_load((ROOT / "roles/front/tasks/main.yml").read_text(encoding="utf-8"))
+                      if "front_spare_cdn_domains | length <=" in str(task))
+        self.assertIn(f"front_spare_cdn_domains | length <= {deploy.SPARE_CDN_LIST_MAX}",
+                      checks["ansible.builtin.assert"]["that"])
+        self.assertEqual(self.ns["SPARE_CDN_MAX"], deploy.SPARE_CDN_MAX)
 
 
 class WarmTests(SpareCase):
@@ -309,7 +339,8 @@ class RoleTests(unittest.TestCase):
     def test_role_refuses_a_wrong_spare_setting(self) -> None:
         tasks = (ROOT / "roles/front/tasks/main.yml").read_text(encoding="utf-8")
         for needle in (
-            "front_spare_cdn_domains | length <= 2",
+            "front_spare_cdn_domains | length <= 6",
+            "front_spare_cdn_domains | unique | length == front_spare_cdn_domains | length",
             "(front_spare_cdn_domains | length == 0) or ('cdn' in front_access_modes)",
             "front_spare_cdn_domains | intersect([front_cdn_domain, front_origin_domain]) | length == 0",
         ):
@@ -355,6 +386,7 @@ class InstallerTests(InstallerCase):
         with mock.patch.object(deploy, "prompt", side_effect=lambda *_a, **_k: next(typed)), \
                 mock.patch.object(deploy, "prompt_bool", side_effect=lambda *_a, **_k: next(decided)) as confirmed, \
                 mock.patch.object(deploy, "http_status", side_effect=status), \
+                mock.patch.object(deploy, "served_certificate", side_effect=lambda name: {"names": [name], "days": 60}), \
                 mock.patch.object(deploy, "ui_panel") as panel, mock.patch("builtins.print") as printed:
             self.confirmed, self.panel, self.printed = confirmed, panel, printed
             result = deploy.enable_spare_cdn(self.production)
@@ -394,10 +426,17 @@ class InstallerTests(InstallerCase):
         self.assertTrue(self.enable(("cdn3.example.org",), (True, True), good))
         self.assertEqual(self.front()["front_spare_cdn_domains"], ["cdn2.example.net", "cdn3.example.org"])
         self.assertIs(self.front()["front_spare_cdn_auto"], True)
-        # Третий не подключается: только режим.
+        # Третий ждёт в очереди: в профилях стоят первые два.
+        good["cdn4.example.com"] = 400
+        self.assertTrue(self.enable(("cdn4.example.com",), (True, True), good))
+        self.assertIn("В очереди: cdn4.example.com", self.shown())
+        # Список полон: только режим.
+        front = self.front()
+        front["front_spare_cdn_domains"] += [f"queue{number}.example.com" for number in range(3)]
+        deploy.yaml_write(self.front_path, front)
         self.assertTrue(self.enable((), (False,), good))
         self.assertIn("больше не подключается", self.shown())
-        self.assertEqual(len(self.front()["front_spare_cdn_domains"]), 2)
+        self.assertEqual(len(self.front()["front_spare_cdn_domains"]), deploy.SPARE_CDN_LIST_MAX)
 
     def test_domain_that_does_not_lead_to_this_front_is_not_accepted(self) -> None:
         before = self.front_path.read_text(encoding="utf-8")
@@ -445,6 +484,182 @@ class InstallerTests(InstallerCase):
         self.assertNotIn("front_spare_cdn_domains", front)
         self.assertNotIn("front_spare_cdn_auto", front)
         self.assertIn("ресурс CDN у провайдера удалите сами", printed.call_args.args[0])
+
+    # --- kalimera-deploy --domains ---
+
+    GOOD = {"front.example.com": 400, "cdn.example.com": 400, "one.example.net": 400, "two.example.org": 400,
+            "three.example.dev": 400}
+
+    def command(self, *words: str, statuses: dict | None = None, certificates: dict | None = None,
+                decisions: tuple = (), typed: tuple = (), abroad: object = None) -> object:
+        statuses = self.GOOD if statuses is None else statuses
+        decided, answers = iter(decisions), iter(typed)
+        self.shown_text = io.StringIO()
+
+        def certificate(name: str) -> object:
+            return (certificates or {}).get(name, {"names": [name], "days": 60})
+
+        with mock.patch.object(deploy, "http_status", side_effect=lambda url, *_a, **_k: statuses.get(url.split("/")[2])), \
+                mock.patch.object(deploy, "served_certificate", side_effect=certificate), \
+                mock.patch.object(deploy, "exit_tunnel_interface", return_value="" if abroad is None else "awg3"), \
+                mock.patch.object(deploy, "answers_from_abroad", side_effect=lambda _name, _interface: abroad), \
+                mock.patch.object(deploy, "prompt_bool", side_effect=lambda *_a, **_k: next(decided)), \
+                mock.patch.object(deploy, "prompt", side_effect=lambda *_a, **_k: next(answers)), \
+                contextlib.redirect_stdout(self.shown_text):
+            return deploy.run_domains_command(self.production, list(words))
+
+    def lists(self) -> tuple:
+        front = self.front()
+        return front.get("front_spare_cdn_domains", []), front.get("front_spare_cdn_preparing", [])
+
+    def places(self) -> list:
+        return [(name, place, state) for name, place, state in deploy.domain_places(self.front())]
+
+    def test_accepted_domains_fill_the_profiles_and_then_the_queue(self) -> None:
+        for name in ("One.example.net.", "two.example.org", "three.example.dev"):
+            self.assertTrue(self.command("add", name))
+        self.assertIn("готов, 1-й в очереди", self.shown_text.getvalue())
+        self.assertIn("kalimera-deploy --resume", self.shown_text.getvalue())
+        self.assertEqual(self.lists(), (["one.example.net", "two.example.org", "three.example.dev"], []))
+        self.assertEqual(self.places(), [
+            ("cdn.example.com", "основной", "в профиле"), ("one.example.net", "запасной", "в профиле"),
+            ("two.example.org", "запасной", "в профиле"), ("three.example.dev", "в очереди, 1-й", "готов")])
+        self.command()
+        self.assertIn("готовых доменов в очереди: 1", self.shown_text.getvalue())
+        # Повтор ничего не меняет.
+        before = self.front_path.read_bytes()
+        self.command("add", "three.example.dev")
+        self.assertIn("уже принят", self.shown_text.getvalue())
+        self.assertEqual(self.front_path.read_bytes(), before)
+
+    def test_domain_that_is_not_ready_waits_and_is_accepted_later(self) -> None:
+        statuses = {name: code for name, code in self.GOOD.items() if name != "one.example.net"}
+        self.command("add", "one.example.net", statuses=statuses, decisions=(False,))
+        self.assertEqual(self.lists(), ([], []))
+        self.command("add", statuses=statuses, decisions=(True,), typed=("one.example.net",))
+        self.assertEqual(self.lists(), ([], ["one.example.net"]))
+        self.assertEqual(self.places()[-1], ("one.example.net", "-", "готовится"))
+        # Такой домен проверку не портит: он и не обязан работать.
+        self.assertTrue(self.command("check", statuses=statuses))
+        self.assertIn("не отвечает по HTTPS", self.shown_text.getvalue())
+        self.command("check")
+        self.assertIn("kalimera-deploy --domains add one.example.net", self.shown_text.getvalue())
+        self.command("add", "one.example.net")
+        self.assertEqual(self.lists(), (["one.example.net"], []))
+        # Проверка сама inventory не меняет.
+        before = self.front_path.read_bytes()
+        self.assertTrue(self.command("check", abroad=False))
+        self.assertIn("из-за рубежа не отвечает", self.shown_text.getvalue())
+        self.assertEqual(self.front_path.read_bytes(), before)
+
+    def test_check_fails_on_a_broken_domain_that_phones_rely_on(self) -> None:
+        self.command("add", "one.example.net")
+        for name in ("one.example.net", "cdn.example.com"):
+            with self.subTest(name=name):
+                self.assertFalse(self.command("check", statuses={**self.GOOD, name: 404}))
+                self.assertIn("приходит ответ 404", self.shown_text.getvalue())
+
+    def test_certificate_must_not_tie_the_domains_together(self) -> None:
+        shared = {"one.example.net": {"names": ["one.example.net", "cdn.example.com"], "days": 60}}
+        self.command("add", "one.example.net", certificates=shared, decisions=(False,))
+        self.assertIn("принадлежат одному каскаду", self.shown_text.getvalue())
+        self.command("add", "one.example.net", decisions=(False,),
+                     certificates={"one.example.net": {"names": ["one.example.net"], "days": 3}})
+        self.assertIn("истекает через 3 дн.", self.shown_text.getvalue())
+        self.assertEqual(self.lists(), ([], []))
+        # Чужие имена и общий домен - замечания, а не отказ.
+        self.command("add", "one.example.net",
+                     certificates={"one.example.net": {"names": ["one.example.net", "stranger.example"], "days": 60}})
+        self.assertIn("другие имена (stranger.example)", self.shown_text.getvalue())
+        self.command("add", "cdn2.example.com", statuses={**self.GOOD, "cdn2.example.com": 400})
+        self.assertIn("общий домен example.com с front.example.com, cdn.example.com", self.shown_text.getvalue())
+        self.assertEqual(self.lists()[0], ["one.example.net", "cdn2.example.com"])
+
+    def test_remove_frees_the_place_for_the_next_domain(self) -> None:
+        for name in ("one.example.net", "two.example.org", "three.example.dev"):
+            self.command("add", name)
+        self.command("remove", "one.example.net", decisions=(False,))
+        self.assertEqual(len(self.lists()[0]), 3)
+        self.command("remove", "one.example.net", decisions=(True,))
+        self.assertIn("Его место займёт three.example.dev", self.shown_text.getvalue())
+        self.assertEqual([place for _name, place, _state in self.places()], ["основной", "запасной", "запасной"])
+        self.command("remove", "three.example.dev", decisions=(True,))
+        self.assertIn("Готового домена на его место нет", self.shown_text.getvalue())
+        self.command("remove", "two.example.org", decisions=(True,))
+        self.assertNotIn("front_spare_cdn_auto", self.front())
+        for name, reason in (("cdn.example.com", "основной домен"), ("four.example.dev", "в запасе нет")):
+            with self.subTest(name=name), self.assertRaises(SystemExit) as stopped:
+                self.command("remove", name)
+            self.assertIn(reason, str(stopped.exception))
+
+    def test_names_of_the_cascade_and_a_full_list_are_refused(self) -> None:
+        for name in ("cdn.example.com", "front.example.com", "not a domain", ""):
+            with self.subTest(name=name), self.assertRaises(SystemExit):
+                self.command("add", name, typed=("",))
+        front = self.front()
+        front["front_spare_cdn_domains"] = [f"queue{number}.example.com" for number in range(deploy.SPARE_CDN_LIST_MAX)]
+        deploy.yaml_write(self.front_path, front)
+        with self.assertRaises(SystemExit) as stopped:
+            self.command("add", "one.example.net")
+        self.assertIn("--domains remove", str(stopped.exception))
+
+    def test_switching_the_spare_cdn_off_keeps_domains_in_preparation(self) -> None:
+        self.command("add", "one.example.net")
+        self.command("add", "two.example.org", statuses={**self.GOOD, "two.example.org": None}, decisions=(True,))
+        with mock.patch("builtins.print"):
+            self.assertTrue(deploy.disable_spare_cdn(self.production))
+        self.assertEqual(self.lists(), ([], ["two.example.org"]))
+
+    def test_real_certificate_and_tunnel_are_read(self) -> None:
+        with mock.patch.object(deploy.socket, "create_connection", side_effect=OSError):
+            self.assertIsNone(deploy.served_certificate("one.example.net"))
+        listing = "default dev awg4 scope link \n10.0.0.0/24 dev awg3\n"
+        with mock.patch.object(deploy.subprocess, "run", return_value=mock.Mock(stdout=listing)) as run:
+            self.assertEqual(deploy.exit_tunnel_interface(self.production), "awg4")
+        self.assertEqual(run.call_args.args[0], ["ip", "-4", "route", "show", "table", "100"])
+        for listing in ("", "default via 192.0.2.1 dev eth0\n", "blackhole default\n"):
+            with mock.patch.object(deploy.subprocess, "run", return_value=mock.Mock(stdout=listing)):
+                self.assertEqual(deploy.exit_tunnel_interface(self.production), "")
+        self.assertIsNone(deploy.answers_from_abroad("one.example.net", ""))
+        for code, text, expected in ((0, "404", True), (0, "503", False), (28, "000", False), (45, "000", None)):
+            with self.subTest(code=code, text=text), \
+                    mock.patch.object(deploy.subprocess, "run", return_value=mock.Mock(returncode=code, stdout=text)):
+                self.assertIs(deploy.answers_from_abroad("one.example.net", "awg3"), expected)
+
+    @unittest.skipIf(shutil.which("openssl") is None, "нужен openssl")
+    def test_names_and_days_come_from_the_certificate_the_server_shows(self) -> None:
+        cert, key = self.production / "one.crt", self.production / "one.key"
+        subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "30", "-subj", "/CN=one.example.net",
+                        "-addext", "subjectAltName=DNS:One.example.net,DNS:cdn.example.com",
+                        "-keyout", str(key), "-out", str(cert)], check=True, capture_output=True)
+        served = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        served.load_cert_chain(str(cert), str(key))
+        listener = socket.create_server(("127.0.0.1", 0))
+        self.addCleanup(listener.close)
+
+        def answer() -> None:
+            for _connection in range(2):
+                with contextlib.suppress(OSError), listener.accept()[0] as raw, served.wrap_socket(raw, server_side=True) as sock:
+                    sock.recv(1)
+
+        threading.Thread(target=answer, daemon=True).start()
+        connect, context = socket.create_connection, ssl.create_default_context
+        with mock.patch.object(deploy.socket, "create_connection",
+                               side_effect=lambda _address, timeout: connect(listener.getsockname(), timeout=timeout)):
+            # Сертификат, которому телефон не поверит, прочитанным не считается.
+            self.assertIsNone(deploy.served_certificate("one.example.net"))
+            with mock.patch.object(deploy.ssl, "create_default_context", side_effect=lambda: context(cafile=str(cert))):
+                self.assertEqual(deploy.served_certificate("one.example.net"),
+                                 {"names": ["one.example.net", "cdn.example.com"], "days": 29})
+
+    def test_words_of_the_command_line(self) -> None:
+        for words in (["add", "one", "two"], ["remove"], ["list", "x"], ["replace"], ["check", "one"]):
+            with self.subTest(words=words), mock.patch.object(
+                    sys, "argv", ["deploy", "--repo-root", str(ROOT), "--domains", *words]), \
+                    contextlib.redirect_stderr(io.StringIO()) as errors, self.assertRaises(SystemExit) as stopped:
+                deploy.main()
+            self.assertEqual(stopped.exception.code, 2)
+            self.assertIn("--domains: без слов или list", errors.getvalue())
 
     def test_commands_are_wired_everywhere(self) -> None:
         self.assertEqual(deploy.FEATURE_TITLES["spare-cdn"], "запасной CDN")

@@ -53,6 +53,7 @@ proxy-address add 203.0.113.0/24   # an address or a network through the Russian
 | Replacing an EXIT: primary, standby or third | `kalimera-deploy --resume --replace-exit [primary\|standby\|third]` (asks for the sudo password; without a name asks which one) |
 | Replacing FRONT | `kalimera-deploy --resume --replace-front` (asks for the sudo password), then `--commit-front-replacement` |
 | A spare CDN | `kalimera-deploy --resume --enable-spare-cdn` (asks for the domain and whether it joins AUTO; "no" keeps it as a cold reserve), `--disable-spare-cdn`; the `-SPARE` profile in the subscription, see [front-relay.md](front-relay.md) (in Russian) |
+| Reserve of CDN domains (on ENTRY) | `kalimera-deploy --domains`: which domains are in the profiles and which are ready to replace them; `--domains check` checks them all; `--domains add DOMAIN`, `--domains remove DOMAIN` (ask for the sudo password); see [front-relay.md](front-relay.md#запас-доменов) (in Russian) |
 | CDN domains as phones see them | on ENTRY: `kalimera-domains` shows which domain phones stopped coming through and why, `kalimera-domains check` checks the cause now, `kalimera-domains off`, `on`; on FRONT: `vless-user domains` shows when phones last came through each domain; see [front-relay.md](front-relay.md#какой-домен-перестал-работать-у-телефонов) (in Russian) |
 | An emergency channel through an S3 bucket | `kalimera-deploy --resume --enable-bucket-channel` (asks for the storage, the bucket and the key; the channel stays a cold reserve), `--disable-bucket-channel`; on FRONT: `vless-user bucket` (state), `bucket on [--hours N]`, `bucket off`, `bucket check`, `bucket window [SECONDS\|default]` (the eager polling window without a deploy: show it, set 2 to 300 s, return to the inventory value); the `-BUCKET` profile in the subscription, see [bucket-channel.md](bucket-channel.md) (in Russian) |
 | Restoring a lost FRONT on a new server | `kalimera-deploy --resume --restore-front` (asks for the sudo password): the same domain, users, subscription links and certificate from the copy on ENTRY; refresh the copy now: `controller-backup` |
@@ -98,7 +99,7 @@ With the sudo password:
 | `dot-switch`, `doh-switch`, `reality-dest-switch`, `awg-mobile`, `awg-old` | everything except the state and the list: `custom`, `yandex`, `set`, `reset`, `on`, `off` |
 | maintenance | `self-heal run\|on\|off`, `kalimera-domains on\|off`, `maintenance`, `update-all`, `kalimera-updates install kernel`, `maintenance-time HH:MM ZONE` |
 | security | `f2b-reset IP\|--all`, `ssh-key-audit delete`, `telegram-test`, `kalimera-secretctl seal\|adopt\|link\|unlock`; on EXIT and FRONT: `entry-address allow ADDRESS`, `entry-address cancel` |
-| `kalimera-deploy` | every `--resume`, with or without flags, `--terminal-only`, `--dns-api set\|remove` |
+| `kalimera-deploy` | every `--resume`, with or without flags, `--terminal-only`, `--dns-api set\|remove`, `--domains add\|remove` |
 | cascade | on ENTRY: `cascade-reboot --yes`, `cascade-reboot auto on\|off`, `controller-backup` (create the copy), `controller-backup key`; on any server: `cascade-maintenance start\|finish` |
 
 Without a password:
@@ -123,7 +124,7 @@ Without a password:
   `proxy-trackers check`, `proxy-trackers apply|remove ... --dry-run`,
   `soax-auto locations`, `soax-auto balance`, `kalimera-domains check`;
 - the installer and the cascade: `kalimera-deploy --summary`, `--attach`,
-  `--journal`, `--dns-api`, `--dns-api check`,
+  `--journal`, `--dns-api`, `--dns-api check`, `--domains`, `--domains check`,
   `--entry-move-check`; a bare `cascade-reboot` (the
   order and a check, no reboot) and `cascade-reboot status`; a bare
   `cascade-maintenance` (state); `maintenance-time show`;
