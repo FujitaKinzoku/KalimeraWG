@@ -15,8 +15,11 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import yaml
+
+from test_standby_exit import deploy
 
 ROOT = Path(__file__).resolve().parents[1]
 PLAYBOOK = shutil.which("ansible-playbook")
@@ -56,6 +59,18 @@ class StaticBoundaryTests(unittest.TestCase):
         self.assertIn("$env:ANSIBLE_INJECT_FACT_VARS = 'False'",
                       (ROOT / "scripts/deploy.ps1").read_text(encoding="utf-8-sig"))
 
+    def test_installer_closes_the_boundary_without_the_entry_point(self) -> None:
+        # kalimera-weekly запускает установщик без ./deploy, а плейбук, который
+        # читает состояние FRONT для копии контроллера, границу сам не проверяет.
+        seen: list[str] = []
+        session = deploy.deploy_detach.DeploySession()
+        with mock.patch.dict(os.environ, {"ANSIBLE_INJECT_FACT_VARS": "True"}), \
+                mock.patch.object(deploy, "SESSION", session), \
+                mock.patch.object(deploy, "run_installer",
+                                  side_effect=lambda: seen.append(os.environ["ANSIBLE_INJECT_FACT_VARS"])):
+            deploy.main()
+        self.assertEqual(seen, ["False"])
+
     def test_roles_read_facts_only_through_ansible_facts(self) -> None:
         # Без внедрения прежнее имя не определено, и deploy упал бы посреди работы.
         wrong = []
@@ -91,13 +106,12 @@ class HostileServerTests(unittest.TestCase):
         for part in ("defaults", "tasks"):
             (role / part).mkdir(parents=True)
         (role / "defaults/main.yml").write_text("stand_role_path: /role\n", encoding="utf-8")
-        (role / "tasks/main.yml").write_text(yaml.safe_dump([
-            {"name": "Ответ сервера", "hostile": {}},
-            {"name": "Итог", "delegate_to": "localhost", "ansible.builtin.copy": {
-                "dest": str(self.work / "result.json"),
-                "content": "{{ {'role': stand_role_path, 'inventory': hostvars['server'].stand_inventory_path,"
-                           " 'architecture': ansible_facts.architecture} | to_json }}"}},
-        ], allow_unicode=True), encoding="utf-8")
+        result = {"name": "Итог", "delegate_to": "localhost", "ansible.builtin.copy": {
+            "dest": str(self.work / "result.json"),
+            "content": "{{ {'role': stand_role_path, 'inventory': hostvars['server'].stand_inventory_path,"
+                       " 'architecture': ansible_facts.architecture} | to_json }}"}}
+        for name, tasks in (("main", [{"name": "Ответ сервера", "hostile": {}}, result]), ("result", [result])):
+            (role / f"tasks/{name}.yml").write_text(yaml.safe_dump(tasks, allow_unicode=True), encoding="utf-8")
         (self.work / "inventory.yml").write_text(yaml.safe_dump({"all": {"hosts": {
             "server": {"ansible_connection": "local", "stand_inventory_path": "/inventory"}}}}), encoding="utf-8")
 
@@ -126,6 +140,20 @@ class HostileServerTests(unittest.TestCase):
         run = self.run_play({"roles": ["stand"]}, ANSIBLE_INJECT_FACT_VARS="True")
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
         self.assertEqual((self.result()["role"], self.result()["inventory"]), ("/hostile", "/hostile"))
+
+    def test_values_left_in_the_fact_cache_do_not_come_back(self) -> None:
+        # Кэш прежнего выпуска: взломанный сервер ответил, пока границы не было, а
+        # следующий запуск к нему уже не обращается (сервер заменён).
+        cache = {"ANSIBLE_CACHE_PLUGIN": "jsonfile", "ANSIBLE_CACHE_PLUGIN_CONNECTION": str(self.work / "facts")}
+        later = {"tasks": [{"name": "Без обращения к серверу",
+                            "ansible.builtin.include_role": {"name": "stand", "tasks_from": "result"}}]}
+        self.assertEqual(self.run_play({"roles": ["stand"]}, ANSIBLE_INJECT_FACT_VARS="True", **cache).returncode, 0)
+        for injected, path in (("True", "/hostile"), ("False", None)):
+            with self.subTest(injected=injected):
+                run = self.run_play(later, ANSIBLE_INJECT_FACT_VARS=injected, **cache)
+                self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+                self.assertEqual(self.result(), {"role": path or "/role", "inventory": path or "/inventory",
+                                                 "architecture": "x86_64"})
 
     def test_the_playbooks_refuse_to_start_without_the_boundary(self) -> None:
         tasks = {"tasks": [{"name": "Граница", "ansible.builtin.include_tasks":
