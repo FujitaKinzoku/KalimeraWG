@@ -492,7 +492,7 @@ case "$command_name" in
         ;;
     kalimera-domains)
         # Служебные формы (tick и --report) вызывают таймер и cascade-check, от root.
-        if [[ $# -le 1 && "${1:-status}" =~ ^(status|check|on|off)$ ]]; then
+        if [[ $# -le 1 && "${1:-status}" =~ ^(status|check|on|off|advise|act)$ ]]; then
             executable={{ domain_watch_command_path | default('/usr/local/sbin/kalimera-domains') | quote }}
             [[ -x "$executable" ]] || { echo 'Команда kalimera-domains не установлена на этом сервере: она есть на ENTRY каскада, где в профиле -AUTO больше одного домена (kalimera-deploy --resume --enable-spare-cdn).' >&2; exit 127; }
             view_or_password "$@"
@@ -503,7 +503,7 @@ case "$command_name" in
             fi
             decorated "$executable" "$@"
         fi
-        echo 'Разрешено: kalimera-domains status, check, on, off' >&2
+        echo 'Разрешено: kalimera-domains status, check, on, off, advise, act' >&2
         exit 2
         ;;
     telegram-test)

@@ -332,6 +332,8 @@ soax-auto run
 soax-auto rotate
 kalimera-domains on
 kalimera-domains off
+kalimera-domains advise
+kalimera-domains act
 telegram-test
 """)
 ENTRY_CHANGE = forms("""

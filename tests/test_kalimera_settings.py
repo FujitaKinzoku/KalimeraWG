@@ -362,6 +362,11 @@ CASES = {
         "change": lambda s: s.write("domain_watch_off"),
         "effective": "выключено", "command": "kalimera-domains off", "back": "kalimera-domains on",
     },
+    "domain_watch_mode": {
+        "role": "entry", "config": "советует", "layer": "default",
+        "change": lambda s: s.write("domain_watch_mode", "act\n"),
+        "effective": "заменяет сама", "command": "kalimera-domains act", "back": "kalimera-domains advise",
+    },
     "exit_warp": {
         "role": "exit", "config": "включён", "layer": "cascade",
         "change": lambda s: s.write("warp_operator", "off\n"),
@@ -451,7 +456,8 @@ class RegistryTests(SettingsCase):
     def test_each_role_shows_its_own_settings_in_the_order_of_the_list(self) -> None:
         self.assertEqual(list(self.server("entry").rows()), [
             "dot", "doh", "proxy_address", "ru_proxy", "reality_dest", "mobile", "old", "exit_path_mode",
-            "exit_path_prefer", "exit_path_warp", "auto_reboot", "self_heal", "domain_watch"])
+            "exit_path_prefer", "exit_path_warp", "auto_reboot", "self_heal", "domain_watch",
+            "domain_watch_mode"])
         self.assertEqual(list(self.server("exit").rows()), ["self_heal", "exit_warp", "warp_transport", "warp_account"])
         # Выбор учётной записи WireGuard есть только с Zero Trust.
         self.assertNotIn("warp_account", self.server("exit", warp_zero_trust=False).rows())
@@ -1513,6 +1519,7 @@ class ListTests(unittest.TestCase):
         directories = {"auto_reboot_off": ("operations", "awg_auto_reboot_state_dir", "/auto-off"),
                        "auto_reboot_blocked": ("operations", "awg_auto_reboot_state_dir", "/auto-blocked"),
                        "domain_watch_off": ("domain_watch", "domain_watch_state_dir", "/off"),
+                       "domain_watch_mode": ("domain_watch", "domain_watch_state_dir", "/mode"),
                        "warp_operator": ("exit_warp", "exit_warp_data_dir", "/operator"),
                        "warp_transport_pin": ("exit_warp", "exit_warp_data_dir", "/transport-pin"),
                        "warp_account_pin": ("exit_warp", "exit_warp_data_dir", "/account")}

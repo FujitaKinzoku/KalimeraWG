@@ -62,6 +62,7 @@ settings_paths:
   auto_reboot_off: "{{ awg_auto_reboot_state_dir | default('/var/lib/kalimera/cascade-reboot') }}/auto-off"
   auto_reboot_blocked: "{{ awg_auto_reboot_state_dir | default('/var/lib/kalimera/cascade-reboot') }}/auto-blocked"
   domain_watch_off: "{{ domain_watch_state_dir | default('/var/lib/kalimera/domain-watch') }}/off"
+  domain_watch_mode: "{{ domain_watch_state_dir | default('/var/lib/kalimera/domain-watch') }}/mode"
   self_heal_off: "{{ awg_self_heal_manual_off_flag | default('/var/lib/awg-self-heal.manual-off') }}"
   warp_operator: "{{ exit_warp_data_dir | default('/var/lib/kalimera-exit-warp') }}/operator"
   warp_transport_pin: "{{ exit_warp_data_dir | default('/var/lib/kalimera-exit-warp') }}/transport-pin"
@@ -541,6 +542,25 @@ settings_registry:
         brief: наблюдение за доменами CDN выключено
         command: kalimera-domains off
         back: kalimera-domains on
+        deploy: keep
+
+  # kalimera-domains act пишет режим в файл mode, advise удаляет его
+  # (kalimera-domains.py, read_mode и command_mode).
+  - key: domain_watch_mode
+    title: Замена закрытых доменов CDN
+    roles: [entry]
+    needs: [domain_watch]
+    config: fixed
+    config_text: советует
+    local: word
+    source: domain_watch_mode
+    program: kalimera-domains
+    states:
+      act:
+        text: заменяет сама
+        brief: "закрытый домен CDN каскад заменяет сам"
+        command: kalimera-domains act
+        back: kalimera-domains advise
         deploy: keep
 
   # exit-warp off пишет в файл слово off, on удаляет файл

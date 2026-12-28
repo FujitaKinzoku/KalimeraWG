@@ -253,6 +253,64 @@ class ReplaceTests(ReplaceCase):
 
 
 @unittest.skipIf(shutil.which("openssl") is None, "нужен openssl")
+@unittest.skipIf(os.name == "nt", "программа ENTRY пользуется fcntl")
+class ActModeTests(ReplaceCase):
+    """kalimera-domains act с настоящей vless-user: ответ и замена, подставные только сеть и домены."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        import test_domain_sensor as sensor
+        self.entry = sensor.load_program()
+        self.cfg = self.entry.Config({
+            "front_command": ["front", "domains", "--json"], "replace_command": ["front", "domains", "replace"],
+            "table": 100, "interfaces": ["awg3"], "state_dir": str(self.root / "entry"), "interval_seconds": 300,
+            "hold_file": str(self.root / "deploy"), "works_mark": str(self.root / "works"), "notify_command": ["telegram"]})
+        self.cfg.state_dir.mkdir()
+        self.cfg.mode_file.write_text("act\n", encoding="ascii")
+        self.marks = self.root / "domain-state.json"
+        self.ns.update(DOMAIN_SENSOR=True, DOMAIN_SENSOR_STATE=self.marks)
+        self.now, self.sent, self.commands = 100_000, [], []
+        self.entry.run = self.run_on_entry
+
+    def run_on_entry(self, argv: list, _timeout: int) -> subprocess.CompletedProcess:
+        if argv[0] == "front":
+            self.commands.append(argv[2])
+            with mock.patch.object(self.ns["time"], "monotonic", lambda: float(self.now)):
+                code, out, err = self.run_main(*argv[1:])
+            return subprocess.CompletedProcess(argv, code, out, err)
+        if argv[0] == "telegram":
+            self.sent.append(argv[-1])
+        # Домены отвечают с ENTRY: молчащий закрыт у абонентов.
+        return subprocess.CompletedProcess(argv, 0, "404" if argv[0] == "curl" else "", "")
+
+    def hours(self, count: float) -> None:
+        for _ in range(int(count * 12)):
+            self.now += 300
+            alive = {"auto": self.now - 5}
+            self.marks.write_text(json.dumps({
+                "schema": 1, "nameless": {}, "auto": {"since": 1000, "last": self.now - 5},
+                "domains": {name: alive for name in self.DOMAINS} | {MAIN: {"auto": 99_000}}}), encoding="ascii")
+            with mock.patch.object(self.entry, "provider", lambda _name: ""):
+                self.entry.tick(self.cfg, self.now)
+
+    def test_silent_domain_is_replaced_by_the_program_of_front(self) -> None:
+        self.receive_list()
+        token = self.link_of()
+        self.hours(2)
+        self.assertEqual(self.commands.count("replace"), 1)
+        self.assertEqual(self.addresses(token), {SPARE, SPARE2, QUEUE})
+        self.assertEqual(self.document()["retired"], [MAIN])
+        self.assertIn(f"каскад заменил его сам, вместо него {QUEUE}. Готовых доменов осталось: 1.", self.sent[-1])
+        self.assertEqual([item["result"] for item in self.entry.read_journal(self.cfg)], ["replaced"])
+
+    def test_reason_of_a_failure_comes_from_front(self) -> None:
+        self.answers = {QUEUE: None, QUEUE2: None}
+        self.hours(2)
+        self.assertEqual(self.commands.count("replace"), 1)
+        self.assertEqual(self.document()["retired"], [])
+        self.assertIn(f"заменить его каскад не смог: {MAIN} не заменён: ни один домен из очереди не прошёл проверку", self.sent[-1])
+
+
 class AnswerTests(unittest.TestCase):
     """Ответ домена читается с настоящего TLS-сервера, как это сделает телефон."""
 
@@ -506,7 +564,7 @@ class InventoryTests(spare.InstallerCase):
 # Тесты подписок, запасного CDN и пакетов запускают их собственные модули.
 def load_tests(loader: unittest.TestLoader, _tests: object, _pattern: object) -> unittest.TestSuite:
     suite = unittest.TestSuite()
-    for case in (ReplaceTests, AnswerTests, PlainFrontTests, FrontCheckTests, RoleTests, InventoryTests):
+    for case in (ReplaceTests, ActModeTests, AnswerTests, PlainFrontTests, FrontCheckTests, RoleTests, InventoryTests):
         suite.addTests(loader.loadTestsFromTestCase(case))
     return suite
 

@@ -165,13 +165,18 @@ SSH-ключ `kalimera` на EXIT или FRONT, может её скачать, 
 | Ключ на ENTRY | Что выполняет | Как им пользуется ENTRY |
 |---|---|---|
 | просмотра, `/etc/kalimera/cascade-check/remote-view_ed25519` | только состояние, списки и проверки: `awg-health`, `server-audit`, `vless-user list`, `exit-warp status` и подобные | без пароля |
-| изменений, `/etc/awg/remote-control/id_ed25519` | изменения и всё, что печатает секреты: `vless-user create|export|subscription|direct|delete`, `exit-warp on|off`, `update-all`, `self-heal run` и подобные | только через `kalimera-admin-password`, то есть после пароля sudo |
+| изменений, `/etc/awg/remote-control/id_ed25519` | изменения и всё, что печатает секреты: `vless-user create|export|subscription|direct|delete`, `exit-warp on|off`, `update-all`, `self-heal run` и подобные | только через `kalimera-admin-password`, то есть после пароля sudo; исключение - замена домена CDN, ниже |
 
 Ключ просмотра лежит на диске ENTRY, как ключ отчёта `cascade-check`. Ключ
 изменений лежит в каталоге защищённого хранилища (`/etc/awg`): на диске ENTRY
 его нет, он появляется вместе с остальными секретами после открытия хранилища.
 Оба ключа приняты только с адреса ENTRY и с параметром `restrict`: без
 терминала, пробросов и файла rc.
+
+Без пароля в момент выполнения ключом изменений пользуется одна служба ENTRY,
+`kalimera-domains.service`, и только для одной команды: `vless-user domains
+replace`. Разрешает это владелец командой `kalimera-domains act`, она требует пароль
+sudo. По умолчанию режим выключен, вернуть его: `kalimera-domains advise`.
 
 Что это меняет в границе. Раньше владелец одного SSH-ключа `kalimera` на ENTRY
 не мог ничего сделать на FRONT и EXIT. Теперь он может без пароля читать их
