@@ -779,6 +779,34 @@ class CascadeCheckTests(unittest.TestCase):
         )
         self.assertIn("ENTRY: OK 0 · WARN 1 · FAIL 0", result.stdout)
 
+    def test_quarantined_exit_is_not_asked_and_is_a_warning(self) -> None:
+        tool = self.dir / "exit-path"
+        values = cascade_values(self.dir, self.key)
+        values.update(cascade_check_standby_present=True, cascade_check_standby_host="192.0.2.21",
+                      cascade_check_standby_port=22, entry_exit_path_command_path=str(tool))
+        self.script.write_text(render(CASCADE, **values), encoding="utf-8")
+        tool.write_text(
+            "#!/bin/sh\n[ \"$1\" = quarantine ] || exit 1\n"
+            "echo 'резервный EXIT: карантин 26 ч, ENTRY к адресу не обращается'\n"
+            "echo 'основной EXIT: карантин приостановлен, остальные пути не отвечают'\n",
+            encoding="utf-8",
+        )
+        tool.chmod(0o755)
+        body = (
+            "tcp_row() { echo \"порт: $1\"; }\nlink_rows\n"
+            "collect_remote EXIT2 192.0.2.21 22 ''\ncollect_remote EXIT 192.0.2.20 56777 ''\ncat \"$rows_file\"\n"
+        )
+        result = self.run_body(body, fake_ssh=f"echo \"$*\" >>{shlex.quote(str(self.dir / 'asked'))}\nexit 255\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("порт: ENTRY → EXIT: SSH", result.stdout)
+        self.assertNotIn("резервный: SSH", result.stdout)
+        self.assertIn(row("EXIT2", "WARN", "адрес в карантине", "ENTRY к серверу не обращается, отчёта нет",
+                          "вернуть сервер в работу, на ENTRY: exit-path quarantine off"), result.stdout)
+        self.assertIn("EXIT\tFAIL\tудалённый отчёт по SSH", result.stdout)
+        asked = (self.dir / "asked").read_text(encoding="utf-8")
+        self.assertIn("192.0.2.20", asked)
+        self.assertNotIn("192.0.2.21", asked)
+
     def test_preferred_exit_comes_from_the_selector_report(self) -> None:
         tool = self.dir / "exit-path"
         values = cascade_values(self.dir, self.key)

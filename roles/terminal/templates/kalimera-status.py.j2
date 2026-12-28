@@ -949,6 +949,9 @@ def exit_paths() -> dict | None:
         state["prefer"] = document.get("prefer") if document.get("prefer") in ("standby", "third") else "primary"
         # Путь, закреплённый вручную (exit-path use): автоматика его не меняет.
         state["mode"] = document.get("mode") if document.get("mode") in ("primary", "standby", "third") else "auto"
+        # Адреса, к которым ENTRY намеренно не обращается (exit-path quarantine).
+        resting = document.get("quarantine")
+        state["quarantine"] = sorted(resting) if isinstance(resting, dict) else []
         return state
     except (ValueError, KeyError, TypeError, AttributeError):
         return None
@@ -1028,6 +1031,8 @@ def path_state(state: dict, name: str) -> tuple[str, str]:
     active = state.get("active") == name
     delay = f" · задержка {int(entry['rtt_ms'])} мс" if entry.get("rtt_ms") is not None else ""
     spare = " · запасной транспорт внутри TLS" if entry.get("transport") == "tls" else ""
+    if name in state.get("quarantine", ()):
+        return "WARN", "адрес в карантине, ENTRY к нему не обращается"
     if entry.get("cold"):
         checked = "" if int(entry.get("fail") or 0) == 0 else " · на последней проверке не отвечал"
         return ("WARN" if checked else "OFF"), "холодный резерв, туннель закрыт" + checked
@@ -1713,6 +1718,8 @@ def command_catalogue() -> list[tuple[str, list[tuple[str, str]]]]:
             (f"exit-path works {works_paths} [--minutes N]",
              "увести трафик с сервера на срок работ; по истечении срока выбор пути вернётся сам", standby),
             ("exit-path works off", "закончить работы: выбор пути по обычным правилам", standby),
+            (f"exit-path quarantine {paths}", "дать отдых заблокированному адресу: неделю к нему не обращаться", standby),
+            ("exit-path quarantine off", "снять карантин; без слов - показать, что в нём", standby),
             ("exit-path speed", "скорость через каждый путь", standby),
             ("exit-path transport-drill", "учебный переход туннеля на запасной транспорт", standby and fallback),
             ("exit-path retest", "проверить прямой транспорт пути, идущего запасным", standby and fallback),
@@ -2391,9 +2398,11 @@ def cascade_document(refresh: bool = False) -> dict:
             advice = ("сервер и его сеть: консоль хостинга. Идёт ли VLESS через FRONT, с ENTRY не видно"
                       if node["id"] == "front"
                       else "сервер и его сеть: консоль хостинга. Несёт ли он трафик - столбец «Трафик»")
+            resting = NODE_PATH.get(node["id"]) in (paths or {}).get("quarantine", ())
+            why = " (идут плановые работы)" if node["id"] == busy else " (адрес в карантине)" if resting else ""
             problems.append({"server": node["title"], "node": node["id"],
-                             "level": "WARN" if node["id"] == busy else "FAIL", "kind": "management",
-                             "what": "не отвечает по SSH" + (" (идут плановые работы)" if node["id"] == busy else ""),
+                             "level": "WARN" if why else "FAIL", "kind": "management",
+                             "what": "не отвечает по SSH" + why,
                              "detail": management.get("reason", ""),
                              "advice": advice, "seen": management["checked"], "stale": False})
         if node["traffic"]["level"] in ("WARN", "FAIL"):

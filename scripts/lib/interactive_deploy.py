@@ -74,6 +74,7 @@ TUNNEL_HOSTS: dict[str, str] = {}
 # Настройка ssh для Ansible на время такого запуска.
 TUNNEL_SSH_CONFIG = Path("/run/kalimera-deploy-tunnel.ssh")
 EXIT_PATH_SCRIPT = Path("/usr/local/sbin/kalimera-exit-path")
+EXIT_PATH_QUARANTINE = Path("/var/lib/kalimera-exit-path/quarantine.json")
 # Туннель пути в холодном резерве открывается на 180 секунд; пока идёт запуск
 # через туннель, он открывается заново раз в две минуты.
 TUNNEL_HOLD_REFRESH_SECONDS = 120
@@ -7081,7 +7082,20 @@ def unreachable_servers(hosts_document: dict, skip: set[str]) -> list[tuple[str,
                 Path(str(variables.get("ansible_ssh_private_key_file") or "")),
             ):
                 silent.append((group, str(name), variables))
+    if silent and EXIT_PATH_SCRIPT.is_file():
+        note_quarantine([str(variables.get("ansible_host") or "") for _group, _name, variables in silent])
     return silent
+
+
+def note_quarantine(addresses: list[str]) -> None:
+    """Назвать причину молчания сервера, адрес которого в карантине: ENTRY сам к нему не обращается."""
+    try:
+        records = json.loads(EXIT_PATH_QUARANTINE.read_text(encoding="utf-8"))
+        resting = {str(item.get("address")) for item in records.values()}
+    except (OSError, ValueError, AttributeError):
+        return
+    for address in sorted(resting.intersection(addresses)):
+        print(f"Адрес {address} в карантине: ENTRY к нему не обращается. Вернуть: exit-path quarantine off")
 
 
 def servers_skipped_by_replacement(

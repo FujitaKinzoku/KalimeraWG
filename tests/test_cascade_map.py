@@ -698,6 +698,18 @@ class PathKnowledgeTests(MapCase):
         self.server.paths = paths(tick_at=int(time.time()) - 8)
         self.assertIs(self.document()["path"]["carrying"], True)
 
+    def test_quarantined_exit_is_a_warning_with_its_reason(self) -> None:
+        self.cache(self.healthy_reports())
+        document = paths()
+        document["quarantine"] = {"standby": {"address": HOSTS["exit2"], "since": 1, "due": 2}}
+        document["state"]["paths"]["standby"].update(fail=3, cold=True)
+        self.server.paths = document
+        self.down = {HOSTS["exit2"]}
+        document = self.document()
+        self.assertEqual(self.node(document, "exit2")["traffic"]["text"], "адрес в карантине, ENTRY к нему не обращается")
+        self.assertEqual({item for item in self.problems(document) if item[2] == "FAIL"}, set())
+        self.assertIn("не отвечает по SSH (адрес в карантине)", [item["what"] for item in document["problems"]])
+
     def test_unexpected_path_state_does_not_break_the_map(self) -> None:
         self.cache(self.healthy_reports())
         for broken in ({"primary": "строка"}, {"primary": {"rtt_ms": "быстро", "reached": 3, "fail": 0}},
