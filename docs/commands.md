@@ -57,6 +57,7 @@ proxy-address add 203.0.113.0/24   # адрес или сеть через ро�
 | Восстановление погибшего FRONT на новом сервере | `kalimera-deploy --resume --restore-front` (спросит пароль sudo): прежний домен, пользователи, ссылки подписки и сертификат из копии на ENTRY; обновить копию сейчас: `controller-backup` |
 | DNS | `dns-status`, `dot-switch`, `doh-switch` |
 | Безопасность | `fail2ban-client status sshd`, `f2b-reset`, `ssh-key-audit status`, `telegram-test` |
+| Новый адрес ENTRY (на EXIT и FRONT) | облако сменило адрес ENTRY: `entry-address allow АДРЕС` своим ключом на каждом EXIT и на FRONT (спросит пароль sudo); `entry-address` - с каких адресов сервер принимает ключи ENTRY, `entry-address cancel` - отменить; см. [operations.md](operations.md#облако-сменило-адрес-entry) |
 | Обслуживание | `maintenance`, `update-all` |
 | Время обслуживания (только ENTRY) | `maintenance-time 02:20 Asia/Manila`, `maintenance-time show` |
 | Перезагрузка каскада (только ENTRY) | `cascade-reboot`: проверка без перезагрузки; `cascade-reboot --yes`; `cascade-reboot status`; `cascade-reboot auto on`, `auto off` |
@@ -93,7 +94,7 @@ proxy-address add 203.0.113.0/24   # адрес или сеть через ро�
 | `exit-warp` (на EXIT и с ENTRY) | `on`, `off`, `transport`, `account` |
 | `dot-switch`, `doh-switch`, `reality-dest-switch`, `awg-mobile`, `awg-old` | всё, кроме состояния и списка: `custom`, `yandex`, `set`, `reset`, `on`, `off` |
 | обслуживание | `self-heal run\|on\|off`, `maintenance`, `update-all`, `kalimera-updates install kernel`, `maintenance-time ЧЧ:ММ ЗОНА` |
-| безопасность | `f2b-reset IP\|--all`, `ssh-key-audit delete`, `telegram-test`, `kalimera-secretctl seal\|adopt\|link\|unlock` |
+| безопасность | `f2b-reset IP\|--all`, `ssh-key-audit delete`, `telegram-test`, `kalimera-secretctl seal\|adopt\|link\|unlock`; на EXIT и FRONT: `entry-address allow АДРЕС`, `entry-address cancel` |
 | `kalimera-deploy` | любой `--resume`, с флагами и без, `--terminal-only`, `--dns-api set\|remove` |
 | каскад | на ENTRY: `cascade-reboot --yes`, `cascade-reboot auto on\|off`, `controller-backup` (создать копию), `controller-backup key`; на любом сервере: `cascade-maintenance start\|finish` |
 
@@ -111,7 +112,7 @@ proxy-address add 203.0.113.0/24   # адрес или сеть через ро�
 - состояние без слов и со `status`: `ru-proxy`, `exit-path`, `exit-warp`,
   `soax-auto`, `dot-switch`, `doh-switch`, `reality-dest-switch`, `awg-mobile`,
   `awg-old`, `self-heal`, `f2b-reset`, `ssh-key-audit`, `transport-guard`,
-  `reverse-probe`; `fail2ban-client status sshd`;
+  `reverse-probe`, на EXIT и FRONT - `entry-address`; `fail2ban-client status sshd`;
   `kalimera-secretctl status|verify|check|seal-status`;
 - проверки, которые ничего не настраивают: `exit-path check`, `exit-path speed`,
   `exit-warp check`, `ru-proxy traffic`, `ru-proxy refused check`,

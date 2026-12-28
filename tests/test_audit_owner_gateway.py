@@ -342,8 +342,22 @@ controller-backup
 controller-backup key
 maintenance-time 02:20 Asia/Manila
 """)
+# Команды, которые есть только на EXIT и FRONT.
+NODE_VIEW = forms("""
+entry-address
+entry-address status
+""")
+NODE_CHANGE = forms("""
+entry-address allow 203.0.113.7
+entry-address cancel
+""")
 # Этих форм шлюз не выполняет ни под одним именем: отказ сразу, пароль не нужен.
 NEVER = forms("""
+entry-address allow
+entry-address allow entry.example.com
+entry-address allow 203.0.113.7 203.0.113.8
+entry-address cancel 203.0.113.7
+entry-address status --json
 exit-warp tick
 exit-warp down
 transport-guard tick
@@ -371,6 +385,10 @@ kalimera-deploy --resume --update-xray --enable-telegram
 cascade-reboot --now
 maintenance-time 25:00 Asia/Manila
 controller-backup export
+entry-address
+entry-address status
+entry-address allow 203.0.113.7
+entry-address cancel
 """)
 # То же на EXIT и FRONT: команды, которые выполняет только ENTRY.
 ELSEWHERE_NEVER = forms("""
@@ -458,7 +476,7 @@ class Health05PasswordlessGatewayTests(unittest.TestCase):
 
     def test_view_forms_run_without_the_password(self) -> None:
         for role in ROLES:
-            for argv in VIEW + (ENTRY_VIEW if role == "entry" else []):
+            for argv in VIEW + (ENTRY_VIEW if role == "entry" else NODE_VIEW):
                 with self.subTest(role=role, argv=argv):
                     result = self.run_gateway(role, "open", argv)
                     self.assertTrue(ran(result, argv), result.stderr.decode())
@@ -466,7 +484,7 @@ class Health05PasswordlessGatewayTests(unittest.TestCase):
 
     def test_changes_profiles_and_secrets_need_the_password_name(self) -> None:
         for role in ROLES:
-            for argv in CHANGE + (ENTRY_CHANGE if role == "entry" else []):
+            for argv in CHANGE + (ENTRY_CHANGE if role == "entry" else NODE_CHANGE):
                 with self.subTest(role=role, argv=argv):
                     refused = self.run_gateway(role, "open", argv)
                     self.assertTrue(refused_for_password(refused, argv), (refused.returncode, refused.stderr.decode()))
@@ -531,8 +549,8 @@ class Health05PasswordlessGatewayTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             for role in ROLES:
                 gateway = remote.FakeGateway(Path(directory), role)
-                asked = (VIEW + ENTRY_VIEW + CHANGE + ENTRY_CHANGE + NEVER + ENTRY_NEVER + ELSEWHERE_NEVER
-                         + NOT_LISTED + forms("""
+                asked = (VIEW + ENTRY_VIEW + NODE_VIEW + CHANGE + ENTRY_CHANGE + NODE_CHANGE + NEVER + ENTRY_NEVER
+                         + ELSEWHERE_NEVER + NOT_LISTED + forms("""
 cascade-maintenance start exit
 cascade-maintenance finish --force
 cascade-maintenance mark begin 60
@@ -561,7 +579,7 @@ controller-backup export
         for label in re.findall(r"^    ([a-z0-9|-]+)\)$", body, re.MULTILINE):
             names.update(label.split("|"))
         self.assertGreater(len(names), 40)
-        covered = {argv[0] for argv in VIEW + ENTRY_VIEW + CHANGE + ENTRY_CHANGE}
+        covered = {argv[0] for argv in VIEW + ENTRY_VIEW + NODE_VIEW + CHANGE + ENTRY_CHANGE + NODE_CHANGE}
         # Команду другого сервера сверяет kalimera-remote (см. тест канала ниже).
         self.assertEqual(names - covered, {"kalimera-on"})
 

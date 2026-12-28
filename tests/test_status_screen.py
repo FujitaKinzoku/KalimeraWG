@@ -1033,7 +1033,7 @@ class CatalogueTests(unittest.TestCase):
     # Команды из kalimera-shell-tools, которых нет на сервере этой роли. Команды
     # FRONT и EXIT есть и на ENTRY: оттуда они выполняются на нужном сервере.
     ONLY = {
-        "vless-user": {"entry", "front"},
+        "vless-user": {"entry", "front"}, "entry-address": {"exit", "front"},
         "transport-guard": {"entry", "exit"}, "exit-warp": {"entry", "exit"}, "reverse-probe": {"entry", "exit"},
         "kalimera-on": {"entry"}, "domain-route": {"entry"},
         "cascade-check": {"entry"}, "cascade-reboot": {"entry"}, "maintenance-time": {"entry"},

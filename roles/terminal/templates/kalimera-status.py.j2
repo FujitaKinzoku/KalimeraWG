@@ -1864,6 +1864,8 @@ def command_catalogue() -> list[tuple[str, list[tuple[str, str]]]]:
             ("fail2ban-client status sshd", "состояние защиты SSH", True),
             ("f2b-reset status|IP|--all", "просмотр или явное снятие блокировок", True),
             ("ssh-key-audit status", "fingerprint посторонних ключей root и безопасное удаление", True),
+            ("entry-address status", "с каких адресов этот сервер принимает ключи ENTRY", not entry),
+            ("entry-address allow АДРЕС", "облако сменило адрес ENTRY: допустить новый (пароль sudo); отменить - cancel", not entry),
             ("kalimera-secretctl check", "хранилище секретов: кворум долей и целостность пакета", True),
             ("controller-backup export > ФАЙЛ", "забрать зашифрованную копию состояния ENTRY", not entry),
             ("telegram-test", "безопасная проверка доставки Telegram", CONFIG["telegram"]),
@@ -2874,7 +2876,7 @@ DECORATE_COMMAND = re.compile(
     r"(?<![\w/.-])(?:sudo )?(?:kalimera(?:-[a-z]+)*|cascade-check|cascade-reboot|vless-user|vpn-user|client-direct|"
     r"(?:proxy|ru|se|entry)-domain|warp-bypass|proxy-address|proxy-trackers|ru-proxy(?:-set)?|ru-direct-ports|"
     r"soax-auto|exit-warp|exit-path|awg-[a-z0-9-]+|server-audit|self-heal|update-all|maintenance|"
-    r"dns-status|dot-switch|doh-switch|reality-dest-switch|f2b-reset|ssh-key-audit|domain-route|transport-guard|"
+    r"dns-status|dot-switch|doh-switch|reality-dest-switch|f2b-reset|ssh-key-audit|entry-address|domain-route|transport-guard|"
     r"reverse-probe)(?![\w-]|\.\w)"
     r"(?: (?:--?[a-z][a-z0-9-]*|[A-Za-z0-9](?:[A-Za-z0-9._:/-]*[A-Za-z0-9])?|[А-ЯЁ]{3,}))*"
 )

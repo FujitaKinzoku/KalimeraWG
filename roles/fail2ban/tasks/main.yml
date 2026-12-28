@@ -26,6 +26,22 @@
   when: awg_enable_fail2ban | bool
   notify: Перезапустить итоговый Fail2Ban
 
+# Исключение, которое на EXIT и FRONT добавила команда entry-address. Адрес, с
+# которого ENTRY подключился сейчас, уже стоит в файле выше.
+- name: "Снятие временного исключения нового адреса ENTRY"
+  ansible.builtin.file:
+    path: "{{ security_entry_address_fail2ban_path | default('/etc/fail2ban/jail.d/zzz-kalimera-entry-address.local') }}"
+    state: absent
+  when: awg_enable_fail2ban | bool
+  notify: Перезапустить итоговый Fail2Ban
+
+# Ключи и UFW к этому времени уже записаны заново ролью security, поэтому запись
+# о допуске убирается и там, где Fail2Ban выключен.
+- name: "Удаление записи о временном допуске нового адреса ENTRY"
+  ansible.builtin.file:
+    path: "{{ security_entry_address_state_path | default('/var/lib/awg-iac/security/entry-address.json') }}"
+    state: absent
+
 - name: "Проверка строгой конфигурации Fail2Ban до перезапуска"
   ansible.builtin.command:
     argv:
