@@ -1612,6 +1612,7 @@ AUTO_FIRST_RESERVE_FACTOR = 10_000
 AUTO_FACTOR_BUDGET = 3_000_000_000
 AUTO_PROBE_URL = "https://www.gstatic.com/generate_204"
 AUTO_MAX_RESERVE_BYTES = 262144
+SPARE_DNS = re.compile(r"https\+local://[0-9]{1,3}(?:\.[0-9]{1,3}){3}(?::[0-9]{1,5})?/[A-Za-z0-9/_-]{1,64}")
 AUTO_HOSTNAME = re.compile(
     r"(?=.{1,253}$)[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
     r"(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*"
@@ -1951,7 +1952,15 @@ def reserve_outbound(profile: object, settings: dict, tag: str) -> dict:
     return reserve
 
 
-def cascade_dns_servers(servers: list, cascades: list) -> list:
+def spare_dns(settings: dict) -> list:
+    """Запасной DNS имён каскада: DoH по IP-адресу, напрямую, мимо туннеля."""
+    listed = settings.get("spare_dns")
+    if not isinstance(listed, list):
+        return []
+    return [item for item in listed if isinstance(item, str) and SPARE_DNS.fullmatch(item)][:2]
+
+
+def cascade_dns_servers(settings: dict, servers: list, cascades: list) -> list:
     """DNS Xray для профиля с резервом.
 
     Имена серверов каскадов разрешаются напрямую по TCP, мимо туннеля: туннель
@@ -1959,6 +1968,9 @@ def cascade_dns_servers(servers: list, cascades: list) -> list:
     него не ответит. Эти серверы ограничены именами каскадов (skipFallback):
     любое другое имя они не разрешают. Остальные имена идут прежними серверами
     через маршрутизацию, то есть через туннель, где их перехватывает backend.
+
+    Последним стоит запасной DNS другого оператора (spare_dns): Xray спрашивает
+    серверы по очереди и доходит до него, только когда первые не дали адреса.
     """
     names = []
     for outbound in cascades:
@@ -1969,6 +1981,9 @@ def cascade_dns_servers(servers: list, cascades: list) -> list:
     direct = [
         {"address": f"tcp+local://{server}", "domains": [f"full:{name}" for name in names], "skipFallback": True}
         for server in plain
+    ] + [
+        {"address": server, "domains": [f"full:{name}" for name in names], "skipFallback": True}
+        for server in spare_dns(settings)
     ] if names else []
     return [*direct, *servers]
 
@@ -1984,7 +1999,7 @@ def cascade_profile(record: dict, settings: dict, reserves: list, spares: list |
     profile = base_profile(settings)
     main = proxy_outbound(record, settings, mode, AUTO_MAIN_TAG)
     cascades = [main, *(spares or []), *reserves]
-    profile["dns"]["servers"] = cascade_dns_servers(profile["dns"].get("servers", []), cascades)
+    profile["dns"]["servers"] = cascade_dns_servers(settings, profile["dns"].get("servers", []), cascades)
     for outbound in cascades:
         sockopt = outbound["streamSettings"].setdefault("sockopt", {})
         sockopt["domainStrategy"] = "UseIPv4"
@@ -2028,7 +2043,7 @@ def reserve_config(record: dict, settings: dict, reserve: dict, position: int) -
         # -RESERVE, подписка не обновляется (запрос через резервный каскад
         # получает страницу 404, приложение оставляет прежние профили).
         profile["outbounds"].remove(main)
-        profile["dns"]["servers"] = cascade_dns_servers(base_profile(settings)["dns"].get("servers", []), [reserve])
+        profile["dns"]["servers"] = cascade_dns_servers(settings, base_profile(settings)["dns"].get("servers", []), [reserve])
     profile["remarks"] = profile_name(reserve_profile_name(position))
     profile["routing"] = {
         "domainStrategy": "AsIs",
@@ -2064,7 +2079,7 @@ def spare_config(record: dict, settings: dict, position: int) -> dict:
     domain = spare_domains(settings)[position - 1]
     profile = base_profile(settings)
     proxy = proxy_outbound(record, settings, "cdn", "proxy", domain)
-    profile["dns"]["servers"] = cascade_dns_servers(profile["dns"].get("servers", []), [proxy])
+    profile["dns"]["servers"] = cascade_dns_servers(settings, profile["dns"].get("servers", []), [proxy])
     proxy["streamSettings"].setdefault("sockopt", {})["domainStrategy"] = "UseIPv4"
     profile["outbounds"] = [
         proxy,
@@ -2124,7 +2139,7 @@ def bucket_config(record: dict, settings: dict) -> dict:
         fail("Каналу через бакет нужен VLESS Encryption: без него хранилище видело бы трафик")
     proxy = bucket_outbound(channel, record["id"], encryption, "proxy")
     profile = base_profile(settings)
-    profile["dns"]["servers"] = cascade_dns_servers(profile["dns"].get("servers", []), [proxy])
+    profile["dns"]["servers"] = cascade_dns_servers(settings, profile["dns"].get("servers", []), [proxy])
     profile["outbounds"] = [
         proxy,
         {"protocol": "freedom", "tag": "direct"},
@@ -2227,7 +2242,7 @@ def reserve_bucket_config(settings: dict, outbound: dict) -> dict:
     proxy = copy.deepcopy(outbound)
     proxy["tag"] = RESERVE_BUCKET_TAG
     profile = base_profile(settings)
-    profile["dns"]["servers"] = cascade_dns_servers(profile["dns"].get("servers", []), [proxy])
+    profile["dns"]["servers"] = cascade_dns_servers(settings, profile["dns"].get("servers", []), [proxy])
     profile["outbounds"] = [
         proxy,
         {"protocol": "freedom", "tag": "direct"},

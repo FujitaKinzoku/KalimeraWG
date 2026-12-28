@@ -123,7 +123,7 @@ class AutoProfileTests(unittest.TestCase):
         names = sorted({outbound["settings"]["address"] for outbound in profile["outbounds"][:2]})
         for server in direct:
             # Напрямую, мимо туннеля, - только имена серверов каскадов.
-            self.assertTrue(server["address"].startswith("tcp+local://"))
+            self.assertRegex(server["address"], r"^(tcp|https)\+local://")
             self.assertIs(server["skipFallback"], True)
             self.assertEqual(sorted(server["domains"]), [f"full:{name}" for name in names])
         # Любое другое имя идёт через туннель: напрямую к российскому резолверу
@@ -136,6 +136,28 @@ class AutoProfileTests(unittest.TestCase):
         self.assertNotIn("sockopt", single["outbounds"][0]["streamSettings"])
         self.assertFalse(any("://" in server for server in single["dns"]["servers"]))
         self.assertNotIn("sockopt", self.reserve_export["outbounds"][0]["streamSettings"])
+
+    def direct_dns(self, settings: dict) -> list:
+        profile = self.ns["auto_config"](RECORD, settings, [self.load(self.reserve_export)])
+        return [server["address"] for server in profile["dns"]["servers"] if isinstance(server, dict)]
+
+    def test_spare_dns_of_another_operator_stands_last(self) -> None:
+        # Оба первых сервера - Yandex: перестань он отдавать имя, без запасного
+        # отказали бы все профили сразу. Xray спрашивает серверы по порядку.
+        yandex = ["tcp+local://77.88.8.8", "tcp+local://77.88.8.1"]
+        self.assertEqual(self.direct_dns(self.settings), [*yandex, "https+local://9.9.9.9/dns-query"])
+        self.assertEqual(self.direct_dns(uplink.client_settings(front_profile_spare_dns=[])), yandex)
+        # Параметры прежнего выпуска раздела не содержат.
+        older = {name: value for name, value in self.settings.items() if name != "spare_dns"}
+        self.assertEqual(self.direct_dns(older), yandex)
+
+    def test_spare_dns_accepts_only_doh_by_address(self) -> None:
+        # Имя резолвера разрешал бы тот же DNS, а открытый UDP операторы подменяют.
+        for value in ("https+local://dns.example.invalid/dns-query", "https://9.9.9.9/dns-query", "9.9.9.9",
+                      "https+local://9.9.9.9/", "https+local://9.9.9.9/dns-query\n", 7):
+            with self.subTest(value=value):
+                self.assertEqual(self.ns["spare_dns"]({"spare_dns": [value]}), [])
+        self.assertEqual(self.ns["spare_dns"]({"spare_dns": "https+local://9.9.9.9/dns-query"}), [])
 
     def test_front_without_cdn_uses_direct_path(self) -> None:
         direct_only = uplink.client_settings(front_access_modes=["direct"])
