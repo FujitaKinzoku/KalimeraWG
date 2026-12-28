@@ -18,6 +18,9 @@ entry_awg0_mtu: 1420
 entry_awg1_mtu: 1420
 entry_exit_endpoint: 192.0.2.20:443
 entry_public_endpoint: 192.0.2.10
+# Имя для запасного профиля AmneziaWG (docs/operations.md). Записывает установщик:
+# kalimera-deploy --resume --enable-named-profile.
+# entry_client_endpoint_name: k7f3a9c2.example.net
 security_interserver_peer_ipv4: 192.0.2.20
 security_interserver_listen_port: 39745
 entry_exit_allowed_ips:

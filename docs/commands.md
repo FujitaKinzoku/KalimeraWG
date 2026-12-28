@@ -21,7 +21,7 @@ English version: [commands.en.md](commands.en.md).
 |---|---|
 | Проверить весь каскад (на ENTRY) | `cascade-check` |
 | Состояние сервера | `kalimera-status`, `awg-health --strict`, `server-audit` |
-| Клиенты AmneziaWG | `vpn-user ИМЯ ПРОФИЛЬ`, `vpn-user list`, `vpn-user export ИМЯ`, `vpn-user delete ИМЯ` |
+| Клиенты AmneziaWG | `vpn-user ИМЯ ПРОФИЛЬ`, `vpn-user list`, `vpn-user export ИМЯ`, `vpn-user delete ИМЯ`; запасной профиль с именем вместо адреса ENTRY: `kalimera-deploy --resume --enable-named-profile`, затем `vpn-user export ИМЯ --domain`, см. [operations.md](operations.md#запасной-профиль-с-именем) |
 | Клиенты VLESS (на FRONT) | `vless-user create ИМЯ... cdn`, `list`, `export`, `delete ИМЯ... --yes`; профиль обновляется сам: `vless-user subscription ИМЯ...`; резерв многим устройствам: `vless-user bundle` / `bundle-import`; кто скачал нынешнюю версию подписки: `vless-user status`; набор профилей: `vless-user profiles`; объявление под названием подписки в приложении: `vless-user announce` (`set ТЕКСТ`, `preset`, `off`) |
 | Маршруты доменов | `ru-domain add`, `se-domain add`, `entry-domain add` (и для клиентов VLESS) |
 | Пути до EXIT (на ENTRY) | `exit-path status`, `exit-path check`, `exit-path drill` |

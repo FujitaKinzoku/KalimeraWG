@@ -69,11 +69,12 @@ VAULT_HEADER = "$ANSIBLE_VAULT;"
 EXTENSIONS = ("", ".yml", ".yaml", ".json")
 # Что скрывается по имени. Кроме паролей и ключей - то, что выдаёт каскад
 # наблюдателю или относится к владельцу: параметры маскировки AmneziaWG, путь и
-# имена маскировки XHTTP, зёрна генерации, идентификаторы REALITY, почта. Вывод
+# имена маскировки XHTTP, зёрна генерации, идентификаторы REALITY, почта, имя
+# запасного профиля AmneziaWG (по нему находят адрес ENTRY). Вывод
 # команды виден без пароля sudo, поэтому при сомнении значение скрывается.
 SECRET_NAME = re.compile(
     r"password|passwd|secret|token|private|psk|credential|obfuscation|seed|email|uuid|short_id|"
-    r"xhttp_path|xhttp_disguise_names"
+    r"xhttp_path|xhttp_disguise_names|endpoint_name"
 )
 # Имя роли в начале переменной признаком секрета не считается:
 # runtime_secrets_threshold - число долей, а не секрет.

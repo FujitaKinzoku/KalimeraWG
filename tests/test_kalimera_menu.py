@@ -237,7 +237,7 @@ def leaves(session: object) -> list:
         found += menu_module.walk(menu_module.vless_device_menu("phone", session), ("Устройства", "phone"))
         found += menu_module.walk(menu_module.vless_device_menu("phone", session, False), ("Устройства", "без подписки"))
     if session.entry:
-        found += menu_module.walk(menu_module.awg_device_menu("phone"), ("Устройства", "phone"))
+        found += menu_module.walk(menu_module.awg_device_menu("phone", session), ("Устройства", "phone"))
     return found
 
 

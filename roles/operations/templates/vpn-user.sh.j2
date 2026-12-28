@@ -17,6 +17,11 @@ readonly main_tool=/usr/bin/awg
 readonly main_port={{ entry_awg0_listen_port | quote }}
 # Внешний порт основного профиля открыт, только пока у профиля есть клиенты.
 readonly client_port={{ awg_client_port_path | default('/usr/local/sbin/awg-client-port') | quote }}
+# Куда подключаются клиенты: публичный адрес ENTRY и, если включён запасной
+# профиль (kalimera-deploy --resume --enable-named-profile), имя, которое на него
+# указывает. В конфиге клиента это одна строка Endpoint, остальное одинаково.
+readonly public_host={{ (entry_public_endpoint | default(ansible_host)) | quote }}
+readonly named_host={{ (entry_client_endpoint_name | default('')) | quote }}
 {% if entry_legacy_client_available | default(false) | bool %}
 readonly legacy_peer_dir={{ awg_legacy_local_peer_dir | quote }}
 readonly legacy_iface={{ entry_legacy_client_interface | quote }}
@@ -34,11 +39,12 @@ usage() {
     cat <<'EOF'
 Использование:
   vpn-user list
-  vpn-user export NAME
+  vpn-user export NAME [--domain]
   vpn-user delete NAME [--yes]
   vpn-user NAME [performance|balanced|masking|mobile/AWG3+|old]
 
 Профиль mobile/AWG3+ создаёт полный конфиг для клиента AmneziaWG 3.1.
+export --domain выдаёт запасной профиль того же клиента: вместо адреса ENTRY в нём имя.
 EOF
 }
 
@@ -189,6 +195,8 @@ inventory_has_user() {
 # сама, поэтому прежний конфиг работает, а новый получает исправленные значения.
 # Пакеты и таймеры берутся из файла параметров профиля; MTU и PersistentKeepalive
 # секретом не являются и остаются здесь.
+# Endpoint тоже выдаётся текущий: после смены адреса ENTRY сохранённый конфиг
+# называл бы прежний адрес, который облако уже отдало другому.
 
 # Строки файла параметров профиля $1, которые подходят под выражение $2. Без
 # файла строк нет: сохранённый конфиг выдаётся с теми значениями, что в нём есть.
@@ -198,6 +206,7 @@ profile_rows() {
     grep -E "$2" "$file" || true
 }
 
+# $1 - профиль клиента, $2 - адрес или имя ENTRY для строки Endpoint.
 current_signature() {
     case "$1" in
         standard)
@@ -205,12 +214,14 @@ current_signature() {
             cat <<'STANDARD_SIGNATURE'
 MTU = {{ entry_awg_client_mtu }}
 STANDARD_SIGNATURE
+            printf 'Endpoint = %s:%s\n' "$2" "$main_port"
             ;;
 {% if entry_legacy_client_available | default(false) | bool %}
         old)
             cat <<'OLD_SIGNATURE'
 MTU = {{ entry_legacy_client_mtu }}
 OLD_SIGNATURE
+            printf 'Endpoint = %s:%s\n' "$2" '{{ entry_legacy_client_listen_port }}'
             ;;
 {% endif %}
 {% if entry_mobile_client_available | default(false) | bool %}
@@ -220,6 +231,7 @@ OLD_SIGNATURE
 PersistentKeepalive = {{ awg3_mobile_persistent_keepalive }}
 MTU = {{ entry_mobile_client_mtu }}
 MOBILE_SIGNATURE
+            printf 'Endpoint = %s:%s\n' "$2" '{{ entry_mobile_client_listen_port }}'
             ;;
 {% endif %}
     esac
@@ -241,14 +253,14 @@ user_signature_kind() {
     fi
 }
 
-# Сохранённый конфиг, в котором строки I1-I5, таймеры и MTU заменены значениями
+# Сохранённый конфиг, в котором строки I1-I5, таймеры, MTU и Endpoint заменены значениями
 # текущего профиля. Пустое значение в профиле строку не заменяет. MTU каскада
 # меняется при обновлении компонентов и при замене или добавлении EXIT; конфиг,
 # выданный с прежним MTU, оставлял клиенту размер пакета больше нынешнего
 # туннеля, и его UDP наибольшего размера на ENTRY дробился или отбрасывался.
 print_user_config() {
     local output="$1" signature
-    signature="$(current_signature "$2")"
+    signature="$(current_signature "$2" "$3")"
     if [[ -z "$signature" ]]; then
         cat -- "$output"
         return
@@ -262,7 +274,7 @@ print_user_config() {
                 if (value != "") current[key] = rows[i]
             }
         }
-        /^(I[1-5]|MTU|RekeyAfterTime|RekeyTimeout|RejectAfterTime|KeepaliveTimeout|MaxHandshakeAttempts|PersistentKeepalive)[[:space:]]*=/ {
+        /^(I[1-5]|MTU|RekeyAfterTime|RekeyTimeout|RejectAfterTime|KeepaliveTimeout|MaxHandshakeAttempts|PersistentKeepalive|Endpoint)[[:space:]]*=/ {
             key = $0; sub(/[[:space:]]*=.*/, "", key)
             if (key in current) { print current[key]; next }
         }
@@ -271,7 +283,15 @@ print_user_config() {
 }
 
 export_user_config() {
-    local name="$1" output="$output_dir/$1.conf"
+    local name="$1" output="$output_dir/$1.conf" host="$public_host" named=false kind
+    if [[ "${2:-}" == --domain ]]; then
+        [[ -n "$named_host" ]] || {
+            echo 'Запасной профиль с именем не включён: на ENTRY kalimera-deploy --resume --enable-named-profile' >&2
+            return 2
+        }
+        host="$named_host"
+        named=true
+    fi
     if [[ ! -f "$output" || -L "$output" ]]; then
         if inventory_has_user "$name"; then
             echo "Пользователь $name задан в зашифрованном inventory, а не создан командой vpn-user." >&2
@@ -297,8 +317,20 @@ export_user_config() {
         echo "Конфигурация пользователя $name недоступна для чтения." >&2
         return 1
     }
+    kind="$(user_signature_kind "$name")"
+    if [[ "$named" == true && -z "$kind" ]]; then
+        # Без peer-файла не узнать, к какому порту подключается клиент: конфиг вышел
+        # бы с прежним адресом под видом запасного.
+        echo "У клиента $name нет peer-файла: запасной профиль не составить." >&2
+        return 1
+    fi
     printf 'Конфигурация %s показана только в текущем терминале; не сохраняйте сеанс с секретами.\n' "$name" >&2
-    print_user_config "$output" "$(user_signature_kind "$name")"
+    if [[ "$named" == true ]]; then
+        echo 'Это запасной профиль: ключи те же, вместо адреса ENTRY - имя. Включайте только один из двух профилей.' >&2
+    elif [[ -n "$named_host" ]]; then
+        echo "Запасной профиль этого клиента, с именем вместо адреса: vpn-user export $name --domain" >&2
+    fi
+    print_user_config "$output" "$kind" "$host"
 }
 
 delete_user() {
@@ -438,9 +470,9 @@ case "${1:-}" in
         exit 0
         ;;
     export|show)
-        [[ $# -eq 2 ]] || { usage >&2; exit 2; }
+        [[ $# -eq 2 || ( $# -eq 3 && "$3" == --domain ) ]] || { usage >&2; exit 2; }
         valid_name "$2" || { echo 'Недопустимое имя пользователя.' >&2; exit 2; }
-        export_user_config "$2"
+        export_user_config "$2" "${3:-}"
         exit $?
         ;;
     delete|del|remove)
@@ -501,7 +533,7 @@ if [[ "$profile" == old ]]; then
     readonly iface={{ entry_legacy_client_interface | quote }}
     readonly subnet={{ entry_legacy_client_subnet | quote }}
     readonly server_address={{ entry_legacy_client_listen_address | quote }}
-    readonly endpoint={{ (entry_public_endpoint | default(ansible_host)) | quote }}:{{ entry_legacy_client_listen_port }}
+    readonly endpoint="$public_host:"{{ entry_legacy_client_listen_port | quote }}
     readonly client_mtu={{ entry_legacy_client_mtu }}
     readonly peer_dir={{ awg_legacy_local_peer_dir | quote }}
 {% else %}
@@ -513,7 +545,7 @@ elif [[ "$profile" == mobile ]]; then
     readonly iface={{ entry_mobile_client_interface | quote }}
     readonly subnet={{ entry_mobile_client_subnet | quote }}
     readonly server_address={{ entry_mobile_client_listen_address | quote }}
-    readonly endpoint={{ (entry_public_endpoint | default(ansible_host)) | quote }}:{{ entry_mobile_client_listen_port }}
+    readonly endpoint="$public_host:"{{ entry_mobile_client_listen_port | quote }}
     readonly client_mtu={{ entry_mobile_client_mtu }}
     readonly peer_dir={{ awg_mobile_local_peer_dir | quote }}
     readonly wg_tool={{ awg3_mobile_tools_binary_path | quote }}
@@ -528,7 +560,7 @@ else
     readonly iface={{ entry_client_interface | quote }}
     readonly subnet={{ entry_client_subnet | quote }}
     readonly server_address={{ entry_client_listen_address | quote }}
-    readonly endpoint={{ (entry_public_endpoint | default(ansible_host)) | quote }}:{{ entry_awg0_listen_port }}
+    readonly endpoint="$public_host:$main_port"
     readonly client_mtu={{ entry_awg_client_mtu }}
     readonly peer_dir={{ awg_local_peer_dir | quote }}
     readonly wg_tool=/usr/bin/awg

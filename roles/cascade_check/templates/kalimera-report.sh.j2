@@ -65,6 +65,10 @@ readonly front_copy_status={{ ((awg_controller_backup_dir | default('/var/lib/ka
 # Итог проверки ключа API провайдера DNS; файла нет, пока ключ не сохранён.
 readonly dns_api_status={{ ((awg_controller_backup_dir | default('/var/lib/kalimera/controller-backup')) ~ '/dns-api') | quote }}
 readonly dns_api_expiry_warning_days=14
+# Запасной профиль AmneziaWG: имя, которое в нём стоит (пусто - профиль выключен), и
+# записи об адресе ENTRY. Имя должно указывать на первую из них, записанную цифрами.
+readonly named_profile_host={{ (entry_client_endpoint_name | default('') if (awg_node_role | default('')) == 'entry' else '') | quote }}
+readonly named_profile_addresses={{ (entry_public_endpoint | default('') | string ~ ' ' ~ runtime_secrets_advertise_ipv4 | default('') | string ~ ' ' ~ ansible_host | default('') | string) | quote }}
 # Копия пакетов для нового сервера на управляющем ENTRY и список версий AmneziaWG,
 # установленных на этом сервере.
 readonly package_copy_dir={{ (kalimera_package_cache_dir | default('/root/.local/share/awg-iac/package-cache')) | quote }}
@@ -469,6 +473,30 @@ check_dns_api() {
     fi
 }
 
+# Запасной профиль AmneziaWG нужен в день, когда ENTRY сменит адрес, а до этого им
+# не пользуются: без этой строки владелец узнал бы о просроченном домене или
+# чужом адресе в записи в самый неподходящий момент. Имя в отчёт не выводится.
+check_named_profile() {
+    local found expected='' candidate
+    [[ -n "$named_profile_host" ]] || return 0
+    for candidate in $named_profile_addresses; do
+        [[ "$candidate" =~ ^[0-9]+(\.[0-9]+){3}$ ]] || continue
+        expected="$candidate"
+        break
+    done
+    found="$(timeout 10 getent ahostsv4 "$named_profile_host" 2>/dev/null | awk '{print $1}' | sort -u | tr '\n' ' ' || true)"
+    found="${found% }"
+    if [[ -z "$found" ]]; then
+        add WARN 'имя запасного профиля AmneziaWG не находится' '' \
+            'проверьте A-запись и срок регистрации домена; на ENTRY: kalimera-deploy --resume --enable-named-profile'
+    elif [[ -n "$expected" && "$found" != "$expected" ]]; then
+        add WARN 'имя запасного профиля AmneziaWG указывает не на ENTRY' "$found" \
+            'исправьте A-запись; на ENTRY: kalimera-deploy --resume --enable-named-profile'
+    else
+        add OK 'имя запасного профиля AmneziaWG указывает на ENTRY'
+    fi
+}
+
 # Пакеты AmneziaWG версии каскада в копии на этом ENTRY. PPA хранит только
 # последнюю версию: когда выйдет следующая, новый EXIT получит версию каскада
 # только отсюда. Версии берутся из списка пакетов, установленных на этом сервере;
@@ -853,6 +881,7 @@ main() {
             check_controller_backup
             check_front_copy
             check_dns_api
+            check_named_profile
             check_package_copy
             check_ru_proxy
             check_proxy_refusals

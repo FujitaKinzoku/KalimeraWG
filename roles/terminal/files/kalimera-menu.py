@@ -1163,7 +1163,7 @@ class Menu:
                            walk(vless_device_menu("ИМЯ", self.session), ("Устройства", "устройство VLESS"))]
         if self.session.entry:
             candidates += [(path, node, "awg") for path, node in
-                           walk(awg_device_menu("ИМЯ"), ("Устройства", "устройство AmneziaWG"))]
+                           walk(awg_device_menu("ИМЯ", self.session), ("Устройства", "устройство AmneziaWG"))]
         found = []
         for path, node, kind in candidates:
             hay = " ".join((node.title, node.note, node.shown_command(), " ".join(path))).lower()
@@ -1198,7 +1198,7 @@ class Menu:
                 if name is BACK:
                     return
                 real = vless_device_menu(name, self.session, self.subscription) if kind == "vless" \
-                    else awg_device_menu(name)
+                    else awg_device_menu(name, self.session)
                 node = next((item for way, item in walk(real, path[:2])
                              if way[2:] == path[2:] and item.title == node.title), None)
                 if node is None:
@@ -1431,12 +1431,15 @@ def vless_device_menu(name: str, session: Session, subscription: bool = True) ->
     ) if item is not None])
 
 
-def awg_device_menu(name: str) -> Node:
-    return Node(name, children=[
+def awg_device_menu(name: str, session: Session) -> Node:
+    return Node(name, children=[item for item in (
         act("Показать конфиг для импорта", f"vpn-user export {name}", note="в конфиге ключи устройства"),
+        act("Показать запасной профиль с именем вместо адреса", f"vpn-user export {name} --domain",
+            note="те же ключи; включают один из двух, запасной - когда ENTRY сменит адрес")
+        if session.flag("named_profile") else None,
         act("Удалить устройство", f"vpn-user delete {name} --yes",
             confirm=f"Устройство {name} потеряет доступ. Удалить?"),
-    ])
+    ) if item is not None])
 
 
 def devices_flow(menu: Menu) -> None:
@@ -1462,7 +1465,7 @@ def devices_flow(menu: Menu) -> None:
             continue
         device = devices[number - 1]
         node = vless_device_menu(device["name"], menu.session, menu.subscription) if device["kind"] == "vless" \
-            else awg_device_menu(device["name"])
+            else awg_device_menu(device["name"], menu.session)
         device_actions(menu, node, device)
         if menu.finished:
             return
@@ -1808,6 +1811,7 @@ FEATURES = (
     ("front-site", "Сайт в корне домена FRONT вместо ответа 404", "front_site", "front", False),
     ("spare-cdn", "Запасной CDN: ещё один ресурс CDN с тем же источником", "spare_cdn", "front", False),
     ("bucket-channel", "Аварийный канал VLESS через бакет S3 (холодный резерв)", "bucket_channel", "front", False),
+    ("named-profile", "Запасной профиль AmneziaWG: имя вместо адреса ENTRY", "named_profile", "", True),
 )
 DEPLOY_CONFIRM = "Запустится deploy на все серверы каскада: несколько минут. Продолжить?"
 
