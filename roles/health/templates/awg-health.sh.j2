@@ -1778,9 +1778,11 @@ front_uplink_probe_request() {
     chrome=$(( 144 + (now / 86400 - 20466 - 35) / 35 ))
     # Заголовки браузера, заданные профилю (front_xhttp_client_headers роли
     # front): с явным User-Agent Xray-core своих заголовков не добавляет, и
-    # клиент шлёт ровно эти, Referer на главную страницу домена и
-    # Accept-Encoding, который HTTP/2-транспорт Go (golang.org/x/net/http2)
-    # ставит сам. Проба несёт их же: иначе она была бы меньше настоящего пакета.
+    # клиент шлёт ровно эти, Referer со своим доменом и Accept-Encoding, который
+    # HTTP/2-транспорт Go (golang.org/x/net/http2) ставит сам. Проба несёт их же:
+    # иначе она была бы меньше настоящего пакета. Referer у неё свой - адрес
+    # самого запроса (ниже, когда путь собран): по нему датчик молчащих доменов
+    # отличает пробу от телефона и видит, что CDN передаёт Referer.
     configured="$(jq -r '
         ((.xhttp.extra // .xhttp).headers // {}) | to_entries[] | "\(.key): \(.value)"
     ' "$settings")" || return 1
@@ -1790,7 +1792,6 @@ front_uplink_probe_request() {
         for part in "${headers[@]}"; do
             [[ "${part,,}" == referer:* ]] && has_referer=1
         done
-        (( has_referer )) || headers+=("Referer: https://$domain/")
         headers+=('Accept-Encoding: gzip')
     else
     # Заголовки, которые Xray-core v26.7.28 без явного User-Agent добавляет к
@@ -1831,6 +1832,9 @@ front_uplink_probe_request() {
         *) return 1 ;;
     esac
     path+="/$nonce"
+    if [[ -n "$configured" ]] && (( ! has_referer )); then
+        headers+=("Referer: https://$domain$path")
+    fi
     if [[ "$obfs" == true ]]; then
         case "$padding_placement" in
             cookie) cookies+="${cookies:+; }$padding_key=$padding" ;;

@@ -40,6 +40,10 @@ readonly XRAY_RELEASES_API={{ kalimera_updates_xray_releases_api | quote }}
 # так связан с доменом записью DNS; запрос с ENTRY раскрыл бы реестру его адрес.
 readonly ORIGIN_DOMAIN={{ front_origin_domain | default('') | quote }}
 readonly CDN_DOMAIN={{ front_cdn_domain | default('') | quote }}
+# Запасные домены CDN (front_spare_cdn_domains): их регистрация и сертификат
+# кончаются так же, как у основного, а замечают это позже - пока основной домен
+# работает, запасным никто не пользуется.
+readonly SPARE_CDN_DOMAINS={{ (front_spare_cdn_domains | default([]) if 'cdn' in (front_access_modes | default([])) else []) | join(' ') | quote }}
 readonly DOMAIN_WARN_DAYS={{ kalimera_updates_domain_warn_days | default(30) | int }}
 readonly RDAP_BOOTSTRAP={{ kalimera_updates_rdap_bootstrap | default('https://data.iana.org/rdap/dns.json') | quote }}
 # TLS-сертификаты каскада. Их два: сертификат origin-домена на самом FRONT (его
@@ -554,7 +558,9 @@ domain_expiry() {
 check_domains() {
     local name result registered expiry expiry_epoch days now bootstrap='' seen=' '
     now="$(date +%s)"
-    for name in "$ORIGIN_DOMAIN" "$CDN_DOMAIN"; do
+    # Список запасных доменов без кавычек: имена разделены пробелами.
+    # shellcheck disable=SC2086
+    for name in "$ORIGIN_DOMAIN" "$CDN_DOMAIN" $SPARE_CDN_DOMAINS; do
         [[ "$name" == *.* ]] || continue
         if [[ -z "$bootstrap" ]]; then
             bootstrap="$(curl -fsS --max-time 15 "$RDAP_BOOTSTRAP" 2>/dev/null || true)"
@@ -643,6 +649,7 @@ check_certificate() {
 }
 
 check_certificates() {
+    local name
     # Сертификат origin-домена запрашивается у своего же Nginx по loopback: в облаке
     # с внешним адресом через NAT сервер до собственного публичного адреса не дойдёт.
     if [[ "$ORIGIN_DOMAIN" == *.* ]]; then
@@ -653,6 +660,10 @@ check_certificates() {
         check_certificate "CDN-домена $CERT_CDN_DOMAIN" "$CERT_CDN_DOMAIN" "$CERT_CDN_DOMAIN" \
             "сертификат выпускает CDN: в личном кабинете CDN откройте ресурс и перевыпустите сертификат Let's Encrypt или загрузите новый собственный"
     fi
+    for name in $SPARE_CDN_DOMAINS; do
+        check_certificate "запасного CDN-домена $name" "$name" "$name" \
+            "сертификат выпускает CDN: в личном кабинете CDN откройте ресурс этого домена и перевыпустите сертификат Let's Encrypt или загрузите новый собственный"
+    done
 }
 {% endif %}
 

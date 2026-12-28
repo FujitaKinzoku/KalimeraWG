@@ -37,6 +37,38 @@ front_cdn_check_required: false
 # им пользуются, только выбрав профиль -SPARE в приложении. До двух доменов.
 front_spare_cdn_domains: []
 front_spare_cdn_auto: true
+# Датчик молчащих доменов (docs/front-relay.md, «Какой домен перестал работать у
+# телефонов»). Телефон с -AUTO сам опрашивает каждый домен; если один из них у
+# абонентов закрыт, он приходит только через остальные. nginx отличает домены по
+# Referer и сообщает приёмнику на этом же сервере о первом пакете каждой сессии:
+# домен и вид профиля. Приёмник хранит у домена одно время последнего прихода, в
+# /run, без адресов и имён устройств. Читает отметки vless-user domains, а решает по
+# ним ENTRY (kalimera-domains). Запросы -AUTO отличаются от остальных своим Referer:
+# вместо главной страницы домена - путь VLESS, который и так стоит в адресе запроса.
+# Без запасного домена в -AUTO сравнивать не с чем: датчика нет, профили прежние.
+front_domain_sensor_enabled: true
+front_domain_sensor_active: >-
+  {{ (front_relay_enabled | default(false) | bool)
+     and (front_domain_sensor_enabled | bool)
+     and ('cdn' in front_access_modes)
+     and (front_spare_cdn_domains | length > 0)
+     and (front_spare_cdn_auto | bool)
+     and (front_xhttp_mode == 'packet-up')
+     and (front_xhttp_disguise_enabled | bool)
+     and (front_xhttp_client_headers | default({}) | length > 0)
+     and (front_xhttp_client_headers | default({}) | list | map('lower') | select('equalto', 'referer') | list | length == 0) }}
+front_domain_sensor_domains: "{{ [front_cdn_domain] + front_spare_cdn_domains }}"
+# Домен молчит, если через него никто не приходил столько секунд, а телефоны с
+# -AUTO всё это время приходили через другие.
+front_domain_sensor_silent_seconds: 600
+# Перерыв, после которого присутствие телефонов с -AUTO считается заново. Xray
+# проверяет каждый домен трижды за 30 секунд в случайные моменты: между двумя
+# приходами одного телефона бывает до минуты.
+front_domain_sensor_online_gap_seconds: 180
+front_domain_sensor_socket: /run/kalimera-front-domain-sensor.sock
+front_domain_sensor_dir: /run/kalimera-front-domain-sensor
+front_domain_sensor_path: /usr/local/libexec/kalimera-front-domain-sensor
+front_domain_sensor_unit: kalimera-front-domain-sensor
 
 # Запасной DNS для имён самого каскада в профилях VLESS. Имена CDN, запасных и
 # резервных каскадов и хранилища Xray на телефоне спрашивает у Yandex DNS напрямую,

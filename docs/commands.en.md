@@ -53,6 +53,7 @@ proxy-address add 203.0.113.0/24   # an address or a network through the Russian
 | Replacing an EXIT: primary, standby or third | `kalimera-deploy --resume --replace-exit [primary\|standby\|third]` (asks for the sudo password; without a name asks which one) |
 | Replacing FRONT | `kalimera-deploy --resume --replace-front` (asks for the sudo password), then `--commit-front-replacement` |
 | A spare CDN | `kalimera-deploy --resume --enable-spare-cdn` (asks for the domain and whether it joins AUTO; "no" keeps it as a cold reserve), `--disable-spare-cdn`; the `-SPARE` profile in the subscription, see [front-relay.md](front-relay.md) (in Russian) |
+| CDN domains as phones see them | on ENTRY: `kalimera-domains` shows which domain phones stopped coming through and why, `kalimera-domains check` checks the cause now, `kalimera-domains off`, `on`; on FRONT: `vless-user domains` shows when phones last came through each domain; see [front-relay.md](front-relay.md#какой-домен-перестал-работать-у-телефонов) (in Russian) |
 | An emergency channel through an S3 bucket | `kalimera-deploy --resume --enable-bucket-channel` (asks for the storage, the bucket and the key; the channel stays a cold reserve), `--disable-bucket-channel`; on FRONT: `vless-user bucket` (state), `bucket on [--hours N]`, `bucket off`, `bucket check`, `bucket window [SECONDS\|default]` (the eager polling window without a deploy: show it, set 2 to 300 s, return to the inventory value); the `-BUCKET` profile in the subscription, see [bucket-channel.md](bucket-channel.md) (in Russian) |
 | Restoring a lost FRONT on a new server | `kalimera-deploy --resume --restore-front` (asks for the sudo password): the same domain, users, subscription links and certificate from the copy on ENTRY; refresh the copy now: `controller-backup` |
 | DNS | `dns-status`, `dot-switch`, `doh-switch` |
@@ -95,7 +96,7 @@ With the sudo password:
 | `exit-path` | `use`, `prefer`, `auto`, `works`, `drill`, `retest`, `transport-drill` |
 | `exit-warp` (on EXIT and from ENTRY) | `on`, `off`, `transport`, `account` |
 | `dot-switch`, `doh-switch`, `reality-dest-switch`, `awg-mobile`, `awg-old` | everything except the state and the list: `custom`, `yandex`, `set`, `reset`, `on`, `off` |
-| maintenance | `self-heal run\|on\|off`, `maintenance`, `update-all`, `kalimera-updates install kernel`, `maintenance-time HH:MM ZONE` |
+| maintenance | `self-heal run\|on\|off`, `kalimera-domains on\|off`, `maintenance`, `update-all`, `kalimera-updates install kernel`, `maintenance-time HH:MM ZONE` |
 | security | `f2b-reset IP\|--all`, `ssh-key-audit delete`, `telegram-test`, `kalimera-secretctl seal\|adopt\|link\|unlock`; on EXIT and FRONT: `entry-address allow ADDRESS`, `entry-address cancel` |
 | `kalimera-deploy` | every `--resume`, with or without flags, `--terminal-only`, `--dns-api set\|remove` |
 | cascade | on ENTRY: `cascade-reboot --yes`, `cascade-reboot auto on\|off`, `controller-backup` (create the copy), `controller-backup key`; on any server: `cascade-maintenance start\|finish` |
@@ -106,7 +107,7 @@ Without a password:
   `kalimera-status`, `kalimera-test`, `awg-health`, `server-audit`,
   `cascade-check`, `dns-status`, `kalimera-updates` (the version check),
   `kalimera-settings`, `domain-route`;
-- clients: `vpn-user list`; `vless-user list`, `status`, `profiles`,
+- clients: `vpn-user list`; `vless-user list`, `status`, `profiles`, `domains`,
   `route DOMAIN`, `bucket`, `bucket window`, `announce`, `direct NAME` and
   `direct NAME check DOMAIN`;
 - lists, bare or with `list`: `ru-domain`, `se-domain`, `entry-domain`,
@@ -114,13 +115,13 @@ Without a password:
   `proxy-trackers`, `client-direct` (and `client-direct show GROUP`);
 - state, bare or with `status`: `ru-proxy`, `exit-path`, `exit-warp`,
   `soax-auto`, `dot-switch`, `doh-switch`, `reality-dest-switch`, `awg-mobile`,
-  `awg-old`, `self-heal`, `f2b-reset`, `ssh-key-audit`, `transport-guard`,
+  `awg-old`, `self-heal`, `kalimera-domains`, `f2b-reset`, `ssh-key-audit`, `transport-guard`,
   `reverse-probe`, on EXIT and FRONT `entry-address`; `fail2ban-client status sshd`;
   `kalimera-secretctl status|verify|check|seal-status`;
 - checks that configure nothing: `exit-path check`, `exit-path speed`,
   `exit-warp check`, `ru-proxy traffic`, `ru-proxy refused check`,
   `proxy-trackers check`, `proxy-trackers apply|remove ... --dry-run`,
-  `soax-auto locations`, `soax-auto balance`;
+  `soax-auto locations`, `soax-auto balance`, `kalimera-domains check`;
 - the installer and the cascade: `kalimera-deploy --summary`, `--attach`,
   `--journal`, `--dns-api`, `--dns-api check`,
   `--entry-move-check`; a bare `cascade-reboot` (the

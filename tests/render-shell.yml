@@ -678,6 +678,11 @@
               dest: self-heal-entry-standby
             - src: roles/cascade_check/templates/kalimera-report.sh.j2
               dest: kalimera-report-entry-standby
+            - src: roles/operations/templates/awg-managed-integrity.sh.j2
+              dest: awg-managed-integrity-entry-standby
+          vars:
+            # Наблюдение за доменами CDN: свои файлы в списке управляемых.
+            domain_watch_active: true
 
         - name: Проверка ветвей резервного EXIT в сформированных программах
           ansible.builtin.shell: |
@@ -692,6 +697,8 @@
             ! grep -Fq 'резервного EXIT' {{ rendered_shell_root }}/awg-health-entry
             grep -Fq 'transit_standby) restart_unit awg-quick@awg4.service' {{ rendered_shell_root }}/self-heal-entry-standby
             grep -Fxq 'readonly entry_standby_iface=awg4' {{ rendered_shell_root }}/kalimera-report-entry-standby
+            grep -Fxq '/usr/local/sbin/kalimera-domains' {{ rendered_shell_root }}/awg-managed-integrity-entry-standby
+            ! grep -Fq 'kalimera-domains' {{ rendered_shell_root }}/awg-managed-integrity-entry
           args:
             executable: /bin/bash
           changed_when: false

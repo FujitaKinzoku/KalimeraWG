@@ -162,6 +162,8 @@ vless-user list
 vless-user list --json
 vless-user status
 vless-user status --json
+vless-user domains
+vless-user domains --json
 vless-user profiles
 vless-user bucket
 vless-user bucket status
@@ -173,6 +175,9 @@ vless-user route --json example.com a.example.org
 vless-user direct phone
 vless-user direct phone show
 vless-user direct phone check example.com vk.com
+kalimera-domains
+kalimera-domains status
+kalimera-domains check
 soax-auto
 soax-auto status
 soax-auto locations
@@ -316,6 +321,8 @@ vless-user sync
 vless-user subscription-refresh
 soax-auto run
 soax-auto rotate
+kalimera-domains on
+kalimera-domains off
 telegram-test
 """)
 ENTRY_CHANGE = forms("""
@@ -372,6 +379,9 @@ vless-user list client-direct-receive
 telegram-test --notify текст
 soax-auto tick
 soax-auto choose-login
+kalimera-domains tick
+kalimera-domains --report
+kalimera-domains status --json
 client-direct document
 proxy-trackers apply --bogus
 fail2ban-client set sshd unbanip 203.0.113.7

@@ -96,6 +96,9 @@ view_form() {
         'client-direct '|'client-direct list') return 0 ;;
         'client-direct show '*) [[ "$form" =~ ^show\ [a-z][a-z-]{0,19}$ ]] && return 0 ;;
         'vless-user list'|'vless-user list --json'|'vless-user status'|'vless-user status --json'|'vless-user profiles') return 0 ;;
+        'vless-user domains'|'vless-user domains --json') return 0 ;;
+        # Проверка молчащих доменов CDN с ENTRY и через туннель ничего не меняет.
+        'kalimera-domains '|'kalimera-domains status'|'kalimera-domains check') return 0 ;;
         'vless-user bucket'|'vless-user bucket status'|'vless-user bucket window') return 0 ;;
         'vless-user announce'|'vless-user announce show') return 0 ;;
         'vless-user route --json '*) view_domains "${@:3}" && return 0 ;;
@@ -459,7 +462,7 @@ case "$command_name" in
         # «vless-user -- client-direct-receive» не должна зависеть от версии.
         for argument in "$@"; do
             if [[ "$argument" == client-direct-receive ]]; then
-                echo 'Разрешено: vless-user list, status, profiles, create, export, auto, subscription, bundle, bundle-import, direct, route, bucket, announce, delete' >&2
+                echo 'Разрешено: vless-user list, status, domains, profiles, create, export, auto, subscription, bundle, bundle-import, direct, route, bucket, announce, delete' >&2
                 exit 2
             fi
         done
@@ -482,6 +485,22 @@ case "$command_name" in
             exec "$executable" "$@"
         fi
         echo 'Разрешено: soax-auto status, run, rotate, balance [--refresh], locations [--region КОД [--city КОД]]' >&2
+        exit 2
+        ;;
+    kalimera-domains)
+        # Служебные формы (tick и --report) вызывают таймер и cascade-check, от root.
+        if [[ $# -le 1 && "${1:-status}" =~ ^(status|check|on|off)$ ]]; then
+            executable={{ domain_watch_command_path | default('/usr/local/sbin/kalimera-domains') | quote }}
+            [[ -x "$executable" ]] || { echo 'Команда kalimera-domains не установлена на этом сервере: она есть на ENTRY каскада, где в профиле -AUTO больше одного домена (kalimera-deploy --resume --enable-spare-cdn).' >&2; exit 127; }
+            view_or_password "$@"
+            if [[ "${1:-status}" == @(status|check) && -t 1 && "${TERM:-dumb}" != dumb && -x /usr/local/sbin/kalimera-status ]]; then
+                set +e
+                "$executable" "$@" | /usr/local/sbin/kalimera-status --render 'домены CDN у телефонов'
+                exit "${PIPESTATUS[0]}"
+            fi
+            decorated "$executable" "$@"
+        fi
+        echo 'Разрешено: kalimera-domains status, check, on, off' >&2
         exit 2
         ;;
     telegram-test)

@@ -1,0 +1,25 @@
+[Unit]
+Description=KalimeraWG: какой домен CDN перестал работать у телефонов
+After=network-online.target {{ entry_routing_service_name | default('awg-entry-routing.service') }}
+Wants=network-online.target
+ConditionPathExists={{ domain_watch_config_dir }}/config.json
+
+[Service]
+Type=oneshot
+ExecStart={{ domain_watch_command_path }} tick
+User=root
+Group=root
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+# /run - отметки канала команд FRONT (kalimera-remote); состояние программы - в своём каталоге.
+ReadWritePaths=/run -{{ domain_watch_state_dir }}
+ProtectClock=true
+ProtectControlGroups=true
+ProtectKernelModules=true
+RestrictRealtime=true
+SystemCallArchitectures=native
+UMask=0077
+# Запрос FRONT - до 90 с, проверки доменов - до 20 с каждая, сообщение - до 45 с.
+TimeoutStartSec=300

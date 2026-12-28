@@ -679,6 +679,9 @@
     # для FRONT из роли front) известны и попадают в отчёт kalimera-report.
     - role: cascade_check
       when: awg_adoption_mode == 'apply'
+    # После cascade_check: программа спрашивает FRONT через его канал команд.
+    - role: domain_watch
+      when: awg_adoption_mode == 'apply'
     # Последней: к этому моменту известны переменные всех ролей сервера, и значения
     # конфигурации записываются такими, какими их получили сами роли (kalimera-settings).
     - role: settings

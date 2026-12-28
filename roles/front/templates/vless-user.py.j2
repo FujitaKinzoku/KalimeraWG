@@ -432,6 +432,13 @@ PROFILE_KINDS = ("auto", "main"{{ ', "spare"' if ((front_spare_cdn_domains | def
 # резерве: только отдельный профиль -SPARE, который выбирают в приложении сами.
 SPARE_CDN_AUTO = {{ 'True' if (front_spare_cdn_auto | default(true) | bool) else 'False' }}
 SPARE_CDN_MAX = 2
+# Датчик молчащих доменов (vless-user domains): приёмник kalimera-front-domain-sensor
+# хранит у каждого домена время последнего прихода телефонов, секундами с загрузки
+# сервера. Есть он, только если в -AUTO больше одного домена.
+DOMAIN_SENSOR = {{ 'True' if (front_domain_sensor_active | default(false) | bool) else 'False' }}
+DOMAIN_SENSOR_STATE = Path({{ ((front_domain_sensor_dir | default('/run/kalimera-front-domain-sensor')) ~ '/state.json') | to_json }})
+DOMAIN_SILENT_SECONDS = {{ front_domain_sensor_silent_seconds | default(600) | int }}
+DOMAIN_ONLINE_GAP = {{ front_domain_sensor_online_gap_seconds | default(180) | int }}
 # Аварийный канал через бакет S3 (kalimera-deploy --resume --enable-bucket-channel):
 # отдельная служба Xray с входом XDRIVE и профиль -BUCKET («bucket» в PROFILE_KINDS).
 # Службой управляет kalimera-bucket: в холодном резерве она остановлена, и FRONT
@@ -2267,10 +2274,33 @@ def reserve_bucket_of(name: str, reserves: list | None, picked: list) -> dict | 
     return load_reserve_buckets().get(name)
 
 
+def mark_auto_domains(outbounds: list) -> None:
+    """Отличить запросы -AUTO от запросов остальных профилей этого FRONT.
+
+    -AUTO опрашивает каждый свой домен сам, поэтому молчащий домен виден по тому,
+    что телефон с -AUTO приходит только через остальные. По телефону с -MAIN этого не
+    сказать: он ходит через один домен. Отличие - путь в Referer: не главная
+    страница домена, а путь VLESS. Он есть в адресе того же запроса, и CDN не
+    узнаёт ничего нового. Свой Referer из настроек не заменяется.
+    """
+    for outbound in outbounds:
+        tag = str(outbound.get("tag"))
+        if tag != AUTO_MAIN_TAG and not tag.startswith("kalimera-spare-"):
+            continue
+        address = outbound["settings"]["address"]
+        xhttp = outbound["streamSettings"]["xhttpSettings"]
+        for level in (xhttp, xhttp.get("extra")):
+            headers = level.get("headers") if isinstance(level, dict) else None
+            if isinstance(headers, dict) and headers.get("Referer") == f"https://{address}/":
+                headers["Referer"] = f"https://{address}{xhttp['path']}"
+
+
 def auto_config(record: dict, settings: dict, reserves: list) -> dict:
     # Порядок: основной CDN, запасные CDN этого каскада, резервные каскады. Путь
     # включается, только когда исключены все, что стоят перед ним (backup_costs).
     profile, tags = cascade_profile(record, settings, reserves, auto_spares(record, settings))
+    if DOMAIN_SENSOR:
+        mark_auto_domains(profile["outbounds"])
     profile["burstObservatory"] = {
         "subjectSelector": tags,
         "pingConfig": {
@@ -4426,6 +4456,145 @@ def command_status(users: list, settings: dict, as_json: bool) -> int:
     return 0
 
 
+def domain_marks() -> dict | None:
+    """Отметки приёмника или None: с загрузки сервера не пришло ни одной."""
+    try:
+        raw = json.loads(DOMAIN_SENSOR_STATE.read_text(encoding="ascii"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(raw, dict) or raw.get("schema") != 1 or not isinstance(raw.get("domains"), dict):
+        return None
+    return raw
+
+
+def domain_state(marks: dict, auto: dict | None, nameless: int | None, now: int) -> tuple:
+    """(состояние, сколько секунд молчит) одного домена.
+
+    working  через домен недавно приходили телефоны;
+    silent   телефоны с -AUTO раньше приходили и через него, а сейчас приходят
+             только через другие, и так дольше срока;
+    blind    CDN не передаёт Referer: чей это запрос, FRONT не знает, и молчание
+             домена ничего не значит;
+    idle     через домен приходили, но телефонов с -AUTO сейчас нет: сравнить не с чем;
+    unseen   с загрузки сервера через домен не приходил ни один телефон.
+    """
+    clients = [marks[kind] for kind in ("auto", "single") if kind in marks]
+    if clients and now - max(clients) < DOMAIN_SILENT_SECONDS:
+        return "working", None
+    if nameless is not None and now - nameless < DOMAIN_SILENT_SECONDS:
+        return "blind", None
+    if not clients:
+        return "unseen", None
+    if "auto" in marks and auto is not None and now - auto["last"] <= DOMAIN_ONLINE_GAP:
+        # Молчание считается с тех пор, как телефоны с -AUTO снова в сети: пока
+        # не было никого, домен не проверял никто.
+        silent = now - max(*clients, auto["since"])
+        if silent >= DOMAIN_SILENT_SECONDS:
+            return "silent", silent
+    return "idle", None
+
+
+def domains_document(settings: dict) -> dict:
+    """vless-user domains --json: по этим сведениям решает kalimera-domains на ENTRY.
+
+    Возраст отметок в секундах, а не время: часы FRONT и ENTRY сверять не нужно.
+    """
+    document: dict = {"schema": 1, "active": DOMAIN_SENSOR, "silent_after": DOMAIN_SILENT_SECONDS,
+                      "auto_age": None, "domains": []}
+    if not DOMAIN_SENSOR:
+        return document
+    now = int(time.monotonic())
+    raw = domain_marks() or {}
+
+    def moments(value: object, kinds: tuple) -> dict:
+        return {kind: value[kind] for kind in kinds
+                if isinstance(value.get(kind), int) and not isinstance(value[kind], bool) and 0 <= value[kind] <= now} \
+            if isinstance(value, dict) else {}
+
+    auto = moments(raw.get("auto"), ("since", "last"))
+    auto = auto if len(auto) == 2 else None
+    nameless = moments(raw.get("nameless"), ("none",)).get("none")
+    if auto is not None:
+        document["auto_age"] = now - auto["last"]
+    known = raw.get("domains", {})
+    for position, name in enumerate([settings["domains"]["cdn"], *spare_domains(settings)]):
+        marks = moments(known.get(name), ("auto", "single", "probe"))
+        clients = [marks[kind] for kind in ("auto", "single") if kind in marks]
+        state, silent = domain_state(marks, auto, nameless, now)
+        document["domains"].append({
+            "name": name,
+            "role": "main" if position == 0 else "spare",
+            "state": state,
+            "silent": silent,
+            "client_age": now - max(clients) if clients else None,
+            "probe_age": now - marks["probe"] if "probe" in marks else None,
+        })
+    return document
+
+
+def age_text(seconds: int | None) -> str:
+    if seconds is None:
+        return "не приходили"
+    if seconds < 90:
+        return "только что"
+    if seconds < 5400:
+        return f"{seconds // 60} мин назад"
+    return f"{seconds // 3600} ч назад"
+
+
+DOMAIN_CELLS = {
+    "working": ("приходят", "OK"),
+    "silent": ("молчит", "WARN"),
+    "blind": ("не различаются: CDN не передаёт Referer", "WARN"),
+    "idle": ("нет телефонов с -AUTO", "OFF"),
+    "unseen": ("ещё не приходили", "OFF"),
+}
+
+
+def domains_screen(ui: KalimeraUi, document: dict) -> list:
+    out = ui.header("домены CDN у телефонов", "FRONT")
+    if not document["active"]:
+        return out + ui.box("INFO", "датчика нет: сравнивать домены не с чем", [
+            "Он работает, когда в профиле -AUTO больше одного домена этого каскада.",
+            "Запасной домен подключает ENTRY: kalimera-deploy --resume --enable-spare-cdn"])
+    rows = []
+    for item in document["domains"]:
+        text, tone = DOMAIN_CELLS[item["state"]]
+        if item["state"] == "silent":
+            text = f"молчит {item['silent'] // 60} мин"
+        rows.append([item["name"], "основной" if item["role"] == "main" else "запасной", (text, tone),
+                     age_text(item["client_age"]), age_text(item["probe_age"])])
+    out += ui.table(["Домен", "Роль", "Телефоны", "Последний приход", "Проверка FRONT"], rows)
+    silent = [item["name"] for item in document["domains"] if item["state"] == "silent"]
+    blind = any(item["state"] == "blind" for item in document["domains"])
+    hints = ["телефоны с -AUTO приходили: " + age_text(document["auto_age"]),
+             "отметки лежат в памяти и начинаются заново после перезагрузки FRONT; адресов и имён устройств в них нет"]
+    if blind:
+        hints.insert(0, "CDN обязан передавать источнику заголовок Referer: проверьте настройки ресурса CDN")
+    if silent:
+        return out + [""] + ui.box("WARN", "телефоны не приходят через " + ", ".join(silent),
+                                   ["причину проверяет ENTRY: kalimera-domains", *hints])
+    if blind:
+        return out + [""] + ui.box("WARN", "по приходам телефонов домены не различаются", hints)
+    return out + [""] + ui.box("OK", "молчащих доменов нет", hints)
+
+
+def command_domains(settings: dict, as_json: bool) -> int:
+    document = domains_document(settings)
+    if as_json:
+        print(json.dumps(document, ensure_ascii=False))
+        return 0
+    ui = KalimeraUi()
+    if ui.fancy:
+        ui.out(domains_screen(ui, document))
+        return 0
+    # Другой программе - строки «домен<TAB>состояние<TAB>последний приход<TAB>проверка» (секунды или -).
+    for item in document["domains"]:
+        ages = ["-" if item[key] is None else str(item[key]) for key in ("client_age", "probe_age")]
+        print("\t".join([item["name"], item["state"], *ages]))
+    return 0
+
+
 def profiles_screen(ui: KalimeraUi, users: list, settings: dict) -> list:
     """vless-user profiles: общий набор, свои наборы и что в подписке у каждого."""
     sets = load_profile_sets()
@@ -5255,6 +5424,8 @@ def main() -> int:
     device.add_argument("values", nargs="*")
     status = subparsers.add_parser("status", help="подписки устройств: кто скачал нынешнюю версию")
     status.add_argument("--json", action="store_true", help=argparse.SUPPRESS)
+    seen_domains = subparsers.add_parser("domains", help="через какие домены CDN приходят телефоны")
+    seen_domains.add_argument("--json", action="store_true", help=argparse.SUPPRESS)
     profiles = subparsers.add_parser(
         "profiles",
         help="набор профилей подписки (AUTO, MAIN, RESERVE): для всех устройств или своих у устройства",
@@ -5405,6 +5576,8 @@ def main() -> int:
             return command_direct(records, users, settings, args.action, args.values)
         if args.command == "status":
             return command_status(users, settings, args.json)
+        if args.command == "domains":
+            return command_domains(settings, args.json)
         if args.command == "profiles":
             return command_profiles(users, settings, args.target, args.value, args.all_value)
         if args.command == "auto":

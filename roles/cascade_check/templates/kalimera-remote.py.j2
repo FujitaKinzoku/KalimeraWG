@@ -216,7 +216,7 @@ FORMS_TEXT = """\
   ssh-key-audit [status], kalimera-secretctl check|status|verify,
   exit-warp [status|check], transport-guard [status], reverse-probe [status],
   cascade-maintenance [status], kalimera-settings,
-  vless-user list, vless-user status, vless-user profiles, vless-user route ДОМЕН...,
+  vless-user list, vless-user status, vless-user domains, vless-user profiles, vless-user route ДОМЕН...,
   vless-user direct ИМЯ [check ДОМЕН...], vless-user bucket [status|window], vless-user announce
 Изменения, профили и ссылки - с паролем sudo:
   vless-user create ИМЯ... [direct|cdn], export ИМЯ [--direct СПИСОК],
@@ -285,6 +285,7 @@ def _listed_names(value: str) -> tuple | None:
 
 def classify_vless(rest: tuple) -> tuple | None:
     if rest in (("list",), ("list", "--json"), ("status",), ("status", "--json"), ("profiles",),
+                ("domains",), ("domains", "--json"),
                 ("bucket",), ("bucket", "status"), ("bucket", "window"), ("announce",), ("announce", "show")):
         return "view", False
     if rest[:1] == ("announce",):

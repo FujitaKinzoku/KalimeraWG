@@ -1,0 +1,125 @@
+---
+# Наблюдение за доменами CDN на ENTRY. Есть что сравнивать - ставятся программа, её
+# настройки и таймер; нет (выключено, запасной домен убран или вынесен в холодный
+# резерв) - снимается всё, включая состояние.
+
+- name: Проверка параметров наблюдения за доменами CDN
+  ansible.builtin.assert:
+    quiet: true
+    that:
+      - domain_watch_interval_seconds | int >= 120
+      - domain_watch_interval_seconds | int <= 3600
+      - domain_watch_command_path is match('^/usr/local/(libexec|sbin)/kalimera-[A-Za-z0-9._-]+$')
+      - domain_watch_config_dir is match('^/etc/kalimera-[a-z0-9-]+$')
+      - domain_watch_state_dir is match('^/var/lib/kalimera/[a-z0-9-]+$')
+    fail_msg: >-
+      Наблюдение за доменами CDN: domain_watch_interval_seconds - от 120 до 3600
+      секунд, каталоги - вида /etc/kalimera-... и /var/lib/kalimera/....
+  when:
+    - awg_node_role == 'entry'
+    - domain_watch_active | bool
+
+# --- Включено ---
+
+- name: Каталоги наблюдения за доменами CDN
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "{{ item.mode }}"
+  loop:
+    - {path: "{{ domain_watch_config_dir }}", mode: "0755"}
+    - {path: "{{ domain_watch_state_dir }}", mode: "0700"}
+  when:
+    - awg_node_role == 'entry'
+    - domain_watch_active | bool
+
+- name: Установка программы наблюдения за доменами CDN
+  ansible.builtin.copy:
+    src: kalimera-domains.py
+    dest: "{{ domain_watch_command_path }}"
+    owner: root
+    group: root
+    mode: "0755"
+  when:
+    - awg_node_role == 'entry'
+    - domain_watch_active | bool
+
+- name: Настройки наблюдения за доменами CDN
+  ansible.builtin.template:
+    src: config.json.j2
+    dest: "{{ domain_watch_config_dir }}/config.json"
+    owner: root
+    group: root
+    mode: "0644"
+  when:
+    - awg_node_role == 'entry'
+    - domain_watch_active | bool
+
+- name: Модули systemd наблюдения за доменами CDN
+  ansible.builtin.template:
+    src: "{{ item.src }}"
+    dest: "/etc/systemd/system/{{ item.dest }}"
+    owner: root
+    group: root
+    mode: "0644"
+  loop:
+    - {src: kalimera-domains.service.j2, dest: "{{ domain_watch_service_name }}"}
+    - {src: kalimera-domains.timer.j2, dest: "{{ domain_watch_timer_name }}"}
+  register: domain_watch_units
+  notify: Перечитать модули systemd наблюдения за доменами
+  when:
+    - awg_node_role == 'entry'
+    - domain_watch_active | bool
+
+- name: Применение модулей systemd наблюдения за доменами
+  ansible.builtin.meta: flush_handlers
+
+- name: Включение таймера наблюдения за доменами
+  ansible.builtin.systemd_service:
+    name: "{{ domain_watch_timer_name }}"
+    enabled: true
+    state: "{{ 'restarted' if domain_watch_units is changed else 'started' }}"
+  when:
+    - awg_node_role == 'entry'
+    - domain_watch_active | bool
+
+# --- Выключено: снять всё ---
+
+- name: Поиск программы выключенного наблюдения за доменами
+  ansible.builtin.stat:
+    path: "{{ domain_watch_command_path }}"
+  register: domain_watch_stale
+  when:
+    - awg_node_role == 'entry'
+    - not (domain_watch_active | bool)
+
+- name: Остановка таймера выключенного наблюдения за доменами
+  ansible.builtin.systemd_service:
+    name: "{{ item }}"
+    enabled: false
+    state: stopped
+  loop:
+    - "{{ domain_watch_timer_name }}"
+    - "{{ domain_watch_service_name }}"
+  failed_when: false
+  when:
+    - awg_node_role == 'entry'
+    - not (domain_watch_active | bool)
+    - domain_watch_stale.stat.exists
+
+- name: Удаление файлов выключенного наблюдения за доменами
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: absent
+  loop:
+    - "/etc/systemd/system/{{ domain_watch_timer_name }}"
+    - "/etc/systemd/system/{{ domain_watch_service_name }}"
+    - "{{ domain_watch_command_path }}"
+    - "{{ domain_watch_config_dir }}"
+    - "{{ domain_watch_state_dir }}"
+  notify: Перечитать модули systemd наблюдения за доменами
+  when:
+    - awg_node_role == 'entry'
+    - not (domain_watch_active | bool)

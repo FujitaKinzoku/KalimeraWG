@@ -86,6 +86,9 @@
       when: awg_adoption_mode == 'apply'
     - role: cascade_check
       when: awg_adoption_mode == 'apply'
+    # После cascade_check: программа спрашивает FRONT через его канал команд.
+    - role: domain_watch
+      when: awg_adoption_mode == 'apply'
     # Последней, как в site.yml: значения конфигурации для kalimera-settings.
     - role: settings
       when: awg_adoption_mode == 'apply'

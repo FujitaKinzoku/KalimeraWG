@@ -1,0 +1,4 @@
+---
+- name: Перечитать модули systemd наблюдения за доменами
+  ansible.builtin.systemd_service:
+    daemon_reload: true

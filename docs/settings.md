@@ -133,6 +133,7 @@ deploy.
 | Выбор пути до EXIT | ENTRY с резервным EXIT | `exit-path use` | `exit-path auto` | оставит закреплённым |
 | Обычный путь | ENTRY с резервным EXIT | `exit-path prefer standby\|third`, `exit-path prefer auto`; при включённом выборе самого быстрого пути - `exit-path prefer ИМЯ` | `exit-path prefer primary`; при самом быстром пути - `exit-path prefer auto` | оставит |
 | Автоматическая перезагрузка | ENTRY | `cascade-reboot auto off` или остановка после неудачи | `cascade-reboot auto on` | оставит |
+| Наблюдение за доменами CDN | ENTRY с запасным CDN в `-AUTO` | `kalimera-domains off` | `kalimera-domains on` | оставит выключенным |
 | Самовосстановление | все серверы | `self-heal off` | `self-heal on` | оставит выключенным; включённое командой при выключенном в конфигурации - выключит |
 | Выход через WARP | EXIT с WARP | `exit-warp off` | `exit-warp on` | оставит выключенным |
 | Протокол WARP | EXIT с WARP | `exit-warp transport wireguard\|masque` | `exit-warp transport auto` | оставит |

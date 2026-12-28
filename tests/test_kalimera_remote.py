@@ -43,6 +43,7 @@ VIEW_PUB = "ssh-ed25519 AAAAVIEWKEY"
 ADMIN_PUB = "ssh-ed25519 AAAAADMINKEY"
 # Все команды, которые знает шлюз: по подставной программе на каждую.
 TOOLS = (
+    "kalimera-domains",
     "kalimera-status", "kalimera-test", "awg-health", "server-audit", "maintenance", "update-all", "vpn-user",
     "awg-mobile", "awg-old", "dns-status", "dot-switch", "doh-switch", "reality-dest-switch", "ru-domain",
     "se-domain", "entry-domain", "proxy-domain", "warp-bypass", "proxy-address", "ru-proxy", "ru-proxy-set",
@@ -150,6 +151,7 @@ VIEW = (
     ["vless-user", "direct", "phone", "check", "example.com", "vk.com"],
     # Состояние подписок и набор профилей: только чтение.
     ["vless-user", "status"], ["vless-user", "status", "--json"], ["vless-user", "profiles"],
+    ["vless-user", "domains"], ["vless-user", "domains", "--json"],
     ["cascade-maintenance"], ["cascade-maintenance", "status"], ["cascade-maintenance", "status", "--json"],
     ["kalimera-settings"], ["kalimera-settings", "--json"],
 )

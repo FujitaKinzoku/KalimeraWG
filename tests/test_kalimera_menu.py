@@ -251,7 +251,7 @@ class TreeTests(unittest.TestCase):
     def sessions(self) -> list:
         found = []
         for role in ROLES:
-            found.append(menu_module.Session(data(role), FakeRunner()))
+            found.append(menu_module.Session(data(role, spare_cdn=True), FakeRunner()))
             found.append(menu_module.Session(data(role, **dict.fromkeys(FEATURE_KEYS, False), front_present=False,
                                                   mobile_available=False, legacy_available=False), FakeRunner()))
         entry = data("entry", **dict.fromkeys(FEATURE_KEYS, False))

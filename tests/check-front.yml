@@ -256,6 +256,12 @@
             front_tunnel_subscription_seen_socket: "{{ front_test_root }}/subscription-seen.sock"
             front_tunnel_subscription_seen_path: "{{ front_test_root }}/subscription-seen-receiver"
             front_tunnel_subscription_seen_unit: kalimera-front-subscription-seen
+            # Датчик молчащих доменов CDN: приёмник, его сокет и карты nginx.
+            front_domain_sensor_active: true
+            front_domain_sensor_domains: [edge.example.invalid, spare.example.invalid]
+            front_domain_sensor_dir: "{{ front_test_root }}/domain-sensor"
+            front_domain_sensor_socket: "{{ front_test_root }}/domain-sensor.sock"
+            front_domain_sensor_path: "{{ front_test_root }}/domain-sensor-receiver"
             front_vless_profile_sets_path: "{{ front_test_root }}/state/vless-profile-sets.json"
             # Объявление подписки: выбор владельца и файл с заголовком для nginx.
             front_tunnel_subscription_announce_path: "{{ front_test_root }}/state/subscription-announce.json"
@@ -713,6 +719,62 @@
             fail_msg: >-
               vless-user status: до появления сокета приёмника состояние не известно,
               после записанного скачивания - обновлено.
+
+        # Датчик молчащих доменов: приёмник записывает время прихода телефона с
+        # -AUTO, vless-user domains читает его. Строка подаётся приёмнику напрямую.
+        - name: Рендер приёмника отметок о доменах и его модулей systemd
+          ansible.builtin.template:
+            src: "{{ playbook_dir }}/../roles/front/templates/{{ item.src }}"
+            dest: "{{ item.dest }}"
+            mode: "{{ item.mode }}"
+          loop:
+            - {src: kalimera-front-domain-sensor.py.j2, dest: "{{ front_domain_sensor_path }}", mode: "0755"}
+            - {src: kalimera-front-domain-sensor.socket.j2, dest: "{{ front_test_root }}/domain-sensor.socket", mode: "0644"}
+            - {src: kalimera-front-domain-sensor.service.j2, dest: "{{ front_test_root }}/domain-sensor.service", mode: "0644"}
+
+        - name: Проверка синтаксиса приёмника отметок о доменах
+          ansible.builtin.command:
+            argv: [python3, -m, py_compile, "{{ front_domain_sensor_path }}"]
+          changed_when: false
+
+        - name: Приёмник записывает приход телефона через домен
+          ansible.builtin.command:
+            argv:
+              - python3
+              - -c
+              - |
+                import os, runpy, socket, sys, threading
+                receiver_path, socket_path, marks = sys.argv[1:]
+                os.makedirs(marks, exist_ok=True)
+                receiver = runpy.run_path(receiver_path)
+                listener = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+                listener.bind(socket_path)
+                worker = threading.Thread(target=receiver["serve"], args=(listener, 1, receiver["Path"](marks), 0))
+                worker.start()
+                sender = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+                sender.sendto(b"<190>Dec 29 12:00:00 kalimera_domain: edge.example.invalid auto", socket_path)
+                worker.join()
+              - "{{ front_domain_sensor_path }}"
+              - "{{ front_domain_sensor_socket }}"
+              - "{{ front_domain_sensor_dir }}"
+          changed_when: false
+
+        - name: Домены CDN у телефонов
+          ansible.builtin.command:
+            argv: ["{{ front_vless_user_command_path }}", domains, --json]
+          register: front_test_domains
+          changed_when: false
+
+        - name: Проверка отметок о доменах
+          ansible.builtin.assert:
+            quiet: true
+            that:
+              - (front_test_domains.stdout | from_json).active is true
+              - (front_test_domains.stdout | from_json).domains[0].name == 'edge.example.invalid'
+              - (front_test_domains.stdout | from_json).domains[0].state == 'working'
+            fail_msg: >-
+              vless-user domains: домен, через который только что пришёл телефон с
+              -AUTO, обязан быть в состоянии working.
 
         # Запрос от nginx приходит привратнику в stdin. Отметки для этого ключа
         # нет, поэтому ответ - отказ; ответ обязан быть всегда.
