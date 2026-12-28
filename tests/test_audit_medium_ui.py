@@ -516,8 +516,9 @@ class Ui07TunnelPathIsNamedAndSilenceIsRemembered(unittest.TestCase):
                        for segment, target in (("EXIT3", "exit3"), ("EXIT", "exit"), ("EXIT2", "exit2")))
         result = stand.run_body(body + 'cat "$rows_file"\n', fake_ssh=fake_ssh)
         self.assertEqual(result.returncode, 0, result.stderr)
+        # Один вопрос о карантине на всю проверку, затем пути открываются по одному.
         self.assertEqual((stand.dir / "opener.log").read_text(encoding="utf-8").splitlines(), [
-            "check third --hold 180", "check primary --hold 180", "check standby --hold 180"])
+            "quarantine", "check third --hold 180", "check primary --hold 180", "check standby --hold 180"])
         self.assertEqual(result.stdout.count("\tуправление через туннель\t"), 3)
 
 

@@ -385,8 +385,10 @@ section_name() {
 
 # Адрес EXIT в карантине (exit-path quarantine): ENTRY к нему намеренно не
 # обращается, и молчание этого сервера - не отказ.
+quarantine_asked=false
+quarantine_list=''
 in_quarantine() {
-    local words listed
+    local words
     case "$1" in
         EXIT) words='основной EXIT' ;;
         EXIT2) words='резервный EXIT' ;;
@@ -394,8 +396,12 @@ in_quarantine() {
         *) return 1 ;;
     esac
     [[ "$standby_present" == true && -x "$exit_path_bin" ]] || return 1
-    listed="$("$exit_path_bin" quarantine 2>/dev/null || true)"
-    grep -Eq "^$words: карантин [0-9]" <<<"$listed"
+    # Список спрашивается один раз за проверку.
+    if [[ "$quarantine_asked" == false ]]; then
+        quarantine_list="$("$exit_path_bin" quarantine 2>/dev/null || true)"
+        quarantine_asked=true
+    fi
+    grep -Eq "^$words: карантин [0-9]" <<<"$quarantine_list"
 }
 
 # Разделы серверов, которых в этом каскаде нет.

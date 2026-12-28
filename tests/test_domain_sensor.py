@@ -439,9 +439,19 @@ class RealClientTests(pair.MainPathTests):
         marks = self.root / "marks"
         marks.mkdir()
         self.ns["DOMAIN_SENSOR_STATE"] = marks / "state.json"
-        worker = threading.Thread(target=receiver()["serve"], args=(self.listener, 8, marks, 0.2), daemon=True)
+        # Приёмник выходит после тишины, и systemd запускает его снова на следующее
+        # сообщение. Телефон проверяет домены в случайные моменты и молчит дольше
+        # восьми секунд: без повторного запуска отметки прекращались бы.
+        finished, serve = threading.Event(), receiver()["serve"]
+
+        def receive() -> None:
+            while not finished.is_set():
+                serve(self.listener, 2, marks, 0.2)
+
+        worker = threading.Thread(target=receive, daemon=True)
         worker.start()
         self.addCleanup(worker.join, 15)
+        self.addCleanup(finished.set)
         self.start_xray(self.binaries[0], self.server_config(pair.xray_version(self.binaries[0]), xray_port, subscription_port),
                         "server", xray_port)
         values = {"front_domain_sensor_active": True, "front_domain_sensor_domains": [MAIN, SPARE],
