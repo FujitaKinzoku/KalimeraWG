@@ -1131,6 +1131,7 @@ kalimera-deploy --resume --disable-fallback-transport --disable-standby-exit
 |---|---|
 | `--replace-exit` | ставит новый сервер на место EXIT (основного, резервного или третьего) и заново создаёт ключи и профиль его туннеля; функции каскада читают и меняют те же значения |
 | `--restore-front` | ставит новый сервер на место погибшего FRONT из копии на ENTRY ([front-relay.md](front-relay.md), «Восстановление FRONT на новом сервере»); функции каскада меняют те же значения |
+| `--entry-move` | переводит каскад на новый публичный адрес ENTRY ([operations.md](operations.md#облако-сменило-адрес-entry)); функции каскада меняют те же значения |
 | `--enable-front`, `--replace-front`, `--commit-front-replacement`, `--rollback-front-replacement` | у операций FRONT свой порядок шагов, своя защищённая копия inventory и свой откат |
 | `--update-components`, `--update-amneziawg`, `--update-xray`, `--update-sing-box`, `--rotate-front-disguise` | обновление идёт транзакцией: при неудаче inventory и серверы возвращаются к прежним версиям, и вместе с ними откатилось бы включение функции |
 | `--enable-mobile` | создаёт профиль и ключи после общих шагов запуска |
@@ -1144,7 +1145,7 @@ kalimera-deploy --resume --disable-fallback-transport --disable-standby-exit
 (сценарий, `sudo -n`) шлюз отвечает строкой, которую нужно выполнить:
 `sudo /usr/local/libexec/kalimera-admin-password kalimera-deploy --resume ...`.
 Без пароля идут `kalimera-deploy --summary`, `--attach`, `--journal`,
-`--dns-api` и `--dns-api check`.
+`--dns-api`, `--dns-api check` и `--entry-move-check`.
 
 После обновления каскада с версии, где общего запуска не было, сначала
 выполните обычный `kalimera-deploy --resume`: он установит новый список

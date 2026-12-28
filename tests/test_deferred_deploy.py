@@ -319,12 +319,15 @@ class GatewayTests(unittest.TestCase):
     def test_gateway_allows_only_the_plain_resume_with_the_key(self) -> None:
         gateway = screen.GATEWAY.read_text(encoding="utf-8")
         self.assertIn("            '--resume --skip-unreachable') ;;", gateway)
-        # Кроме обычного применения ключ сочетается только с запуском через туннель.
+        # Кроме обычного применения ключ сочетается только с запуском через туннель и с
+        # переездом на новый адрес ENTRY: не ответивший FRONT или запасной EXIT переезд не держит.
         self.assertIn("            '--resume --via-tunnel --skip-unreachable'|'--resume --skip-unreachable --via-tunnel') ;;",
                       gateway)
         self.assertEqual([line.strip() for line in gateway.splitlines()
                           if "--skip-unreachable" in line and not line.lstrip().startswith("#")],
-                         ["'--resume --skip-unreachable') ;;",
+                         ["'--resume --entry-move'|'--resume --entry-move --skip-unreachable'|"
+                          "'--resume --skip-unreachable --entry-move') ;;",
+                          "'--resume --skip-unreachable') ;;",
                           "'--resume --via-tunnel --skip-unreachable'|'--resume --skip-unreachable --via-tunnel') ;;"])
         self.assertIn("--skip-unreachable", screen.gateway_deploy_flags())
         names = screen.Server("entry").names()

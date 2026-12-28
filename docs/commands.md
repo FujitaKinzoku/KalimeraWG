@@ -57,6 +57,7 @@ proxy-address add 203.0.113.0/24   # адрес или сеть через ро�
 | Восстановление погибшего FRONT на новом сервере | `kalimera-deploy --resume --restore-front` (спросит пароль sudo): прежний домен, пользователи, ссылки подписки и сертификат из копии на ENTRY; обновить копию сейчас: `controller-backup` |
 | DNS | `dns-status`, `dot-switch`, `doh-switch` |
 | Безопасность | `fail2ban-client status sshd`, `f2b-reset`, `ssh-key-audit status`, `telegram-test` |
+| Смена адреса ENTRY (на ENTRY) | `kalimera-deploy --entry-move-check`: готов ли каскад и порядок смены, ничего не меняет; `kalimera-deploy --resume --entry-move`: перевести каскад на новый адрес, когда он уже сменился (спросит пароль sudo); см. [operations.md](operations.md#облако-сменило-адрес-entry) |
 | Новый адрес ENTRY (на EXIT и FRONT) | облако сменило адрес ENTRY: `entry-address allow АДРЕС` своим ключом на каждом EXIT и на FRONT (спросит пароль sudo); `entry-address` - с каких адресов сервер принимает ключи ENTRY, `entry-address cancel` - отменить; см. [operations.md](operations.md#облако-сменило-адрес-entry) |
 | Обслуживание | `maintenance`, `update-all` |
 | Время обслуживания (только ENTRY) | `maintenance-time 02:20 Asia/Manila`, `maintenance-time show` |
@@ -119,7 +120,7 @@ proxy-address add 203.0.113.0/24   # адрес или сеть через ро�
   `proxy-trackers check`, `proxy-trackers apply|remove ... --dry-run`,
   `soax-auto locations`, `soax-auto balance`;
 - установщик и каскад: `kalimera-deploy --summary`, `--attach`, `--journal`,
-  `--dns-api`, `--dns-api check`; `cascade-reboot` без слов (порядок и проверка
+  `--dns-api`, `--dns-api check`, `--entry-move-check`; `cascade-reboot` без слов (порядок и проверка
   без перезагрузки) и `cascade-reboot status`; `cascade-maintenance` (состояние);
   `maintenance-time show`;
 - справка команды, где она есть: `КОМАНДА --help`;

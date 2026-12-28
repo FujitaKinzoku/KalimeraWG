@@ -61,6 +61,8 @@ SEPARATE_RUNS = (
     ("--enable-front",),
     ("--replace-front",),
     ("--restore-front",),
+    ("--entry-move",),
+    ("--entry-move-check",),
     ("--commit-front-replacement",),
     ("--rollback-front-replacement",),
     ("--update-components",),
@@ -108,6 +110,10 @@ class CombinedCase(InstallerCase):
         exit_vars["exit_awg_obfuscation"] = dict(PROFILE)
         deploy.yaml_write(self.exit_path, exit_vars)
         self.addresses: dict[str, str] = {}
+        # Адрес ENTRY, каким его видят серверы: общий либо по адресу сервера.
+        self.observed: object = "192.0.2.10"
+        # Сценарии Ansible, которые в этом запуске завершаются ошибкой.
+        self.failing: tuple[str, ...] = ()
         self.bootstrap_result: object = None
         self.forgotten: list[tuple] = []
 
@@ -158,6 +164,8 @@ class CombinedCase(InstallerCase):
         def ansible(_repo, _hosts, _vault, playbook, *_rest) -> None:
             self.events.append(("deploy", playbook))
             self.deploy_started.append(len(out.getvalue()))
+            if playbook in self.failing:
+                raise SystemExit("Шаг deploy завершился с ошибкой")
 
         def forget(*arguments: object) -> None:
             self.forgotten.append(arguments)
@@ -187,7 +195,12 @@ class CombinedCase(InstallerCase):
             # проверена на настоящем sshd в tests/test_tunnel_management.py.
             self.volume = enter(mock.patch.object(
                 deploy, "ssh_volume_check", return_value=(deploy.ADDRESS_CHECK_BYTES, deploy.ADDRESS_CHECK_BYTES)))
-            enter(mock.patch.object(deploy, "remote_observed_ssh_source_ipv4", return_value="192.0.2.10"))
+            enter(mock.patch.object(
+                deploy, "remote_observed_ssh_source_ipv4",
+                side_effect=lambda host, *_rest: (
+                    self.observed.get(host, "") if isinstance(self.observed, dict) else self.observed
+                ),
+            ))
             enter(mock.patch.object(
                 deploy, "probe_tcp_route",
                 return_value={"count": 100, "clean": 100, "slow": 0, "failed": 0, "rtt_ms": 90},

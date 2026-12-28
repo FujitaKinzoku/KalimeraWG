@@ -57,6 +57,7 @@ proxy-address add 203.0.113.0/24   # an address or a network through the Russian
 | Restoring a lost FRONT on a new server | `kalimera-deploy --resume --restore-front` (asks for the sudo password): the same domain, users, subscription links and certificate from the copy on ENTRY; refresh the copy now: `controller-backup` |
 | DNS | `dns-status`, `dot-switch`, `doh-switch` |
 | Security | `fail2ban-client status sshd`, `f2b-reset`, `ssh-key-audit status`, `telegram-test` |
+| Changing the ENTRY address (on ENTRY) | `kalimera-deploy --entry-move-check`: whether the cascade is ready, and the order of the change; changes nothing; `kalimera-deploy --resume --entry-move`: move the cascade to the new address once it has changed (asks for the sudo password); see [operations.en.md](operations.en.md#the-cloud-changed-the-entry-address) |
 | A new ENTRY address (on EXIT and FRONT) | the cloud changed the ENTRY address: `entry-address allow ADDRESS`, entered with your own key on every EXIT and on FRONT (asks for the sudo password); `entry-address` shows which addresses the server accepts the ENTRY keys from, `entry-address cancel` takes the admission back; see [operations.en.md](operations.en.md#the-cloud-changed-the-entry-address) |
 | Maintenance | `maintenance`, `update-all` |
 | Maintenance time (ENTRY only) | `maintenance-time 02:20 Asia/Manila`, `maintenance-time show` |
@@ -121,7 +122,8 @@ Without a password:
   `proxy-trackers check`, `proxy-trackers apply|remove ... --dry-run`,
   `soax-auto locations`, `soax-auto balance`;
 - the installer and the cascade: `kalimera-deploy --summary`, `--attach`,
-  `--journal`, `--dns-api`, `--dns-api check`; a bare `cascade-reboot` (the
+  `--journal`, `--dns-api`, `--dns-api check`,
+  `--entry-move-check`; a bare `cascade-reboot` (the
   order and a check, no reboot) and `cascade-reboot status`; a bare
   `cascade-maintenance` (state); `maintenance-time show`;
 - the help of a command that has one: `COMMAND --help`;

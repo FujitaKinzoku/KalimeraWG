@@ -12014,7 +12014,15 @@ def refresh_saved_automation_sources(hosts_document: dict, hosts_path: Path) -> 
                     "Конфигурация не изменялась."
                 )
             observed_values.add(observed)
-            if variables.get("security_automation_source_ipv4") != observed:
+            saved = str(variables.get("security_automation_source_ipv4") or "")
+            if entry_moved_unnoticed(hosts_path.parent, saved, observed):
+                # Записать новый адрес только ключам мало: туннель и Xray на FRONT
+                # остались бы с прежним, и запуск упал бы на последней проверке.
+                fail(
+                    f"Адрес ENTRY сменился: {name} видит его с {observed}, а в inventory {saved}. "
+                    f"Переведите каскад на новый адрес: {ENTRY_MOVE_COMMAND}. Серверы не изменены."
+                )
+            if saved != observed:
                 variables["security_automation_source_ipv4"] = observed
                 changed = True
     if changed:
@@ -16179,6 +16187,521 @@ def dns_api_show(production: Path, state_root: Path) -> None:
     ui_panel("КЛЮЧ API ПРОВАЙДЕРА DNS", lines, "cyan")
 
 
+# --- Смена публичного адреса ENTRY (docs/operations.md, «Облако сменило адрес ENTRY») ---
+#
+# Облако меняет адрес целиком: прежний пропадает сразу. Допустить новый на EXIT и
+# FRONT может только владелец (entry-address allow), потому что ENTRY туда уже не
+# пускают. Остальное делает команда --entry-move: узнаёт новый адрес у серверов, а
+# не со слов, меняет A-записи, inventory и настройки серверов. Сама она не
+# запускается: адрес меняет владелец, и он же решает, когда переводить каскад.
+# --entry-move-check ничего не меняет: это проверка готовности до смены адреса.
+
+ENTRY_MOVE_COMMAND = "kalimera-deploy --resume --entry-move"
+ENTRY_HOST_KEY = Path("/etc/ssh/ssh_host_ed25519_key.pub")
+# Копия контроллера обновляется раз в сутки и после каждого deploy.
+ENTRY_MOVE_BACKUP_HOURS = 48
+
+
+def moved_entry(state_root: Path | None) -> dict | None:
+    """Смена адреса ENTRY, которая ещё не применена целиком: прежние адреса и новый."""
+    moved = (pending_replacement(state_root) or {}).get("moved")
+    if not isinstance(moved, dict) or not moved.get("new"):
+        return None
+    return {"old": [str(item) for item in moved.get("old") or []], "new": str(moved["new"])}
+
+
+def managed_servers(hosts_document: dict) -> list[tuple[str, str, dict]]:
+    """EXIT и FRONT, на которые ENTRY входит по SSH: (группа, имя, переменные)."""
+    children = hosts_document.get("all", {}).get("children", {})
+    found = []
+    for group in ("exit", "front"):
+        hosts = children.get(group, {}).get("hosts", {})
+        for name, variables in (hosts.items() if isinstance(hosts, dict) else []):
+            if isinstance(variables, dict) and variables.get("ansible_connection") != "local":
+                found.append((group, str(name), variables))
+    return found
+
+
+def server_title(group: str, name: str, variables: dict) -> str:
+    slot = next((item for item in EXIT_SLOTS if item.host == name), None)
+    who = "FRONT" if group == "front" else slot.who if slot else name
+    return f"{who} ({variables.get('ansible_host')})"
+
+
+def server_login(variables: dict) -> tuple[str, str, int, Path]:
+    return (
+        str(variables.get("ansible_host") or ""), str(variables.get("ansible_user") or "kalimera"),
+        int(variables.get("ansible_port") or 22), Path(str(variables.get("ansible_ssh_private_key_file") or "")),
+    )
+
+
+def server_answer(variables: dict, command: str) -> str:
+    """Вывод короткой команды на сервере; пустая строка - команда не прошла."""
+    host, user, port, key = server_login(variables)
+    try:
+        result = SESSION.run(
+            [
+                require_command("ssh"), "-n", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new",
+                "-o", "ConnectTimeout=10", "-o", "ConnectionAttempts=1", *SSH_ALIVE_OPTIONS,
+                "-i", str(key), "-p", str(port), f"{user}@{host}", command,
+            ],
+            check=False, text=True, capture_output=True, timeout=SSH_CHECK_TIMEOUT,
+        )
+    except subprocess.TimeoutExpired:
+        return ""
+    return result.stdout.strip() if result.returncode == 0 else ""
+
+
+def entry_ssh_port(hosts_document: dict) -> int:
+    hosts = hosts_document.get("all", {}).get("children", {}).get("entry", {}).get("hosts", {})
+    variables = next(iter(hosts.values()), None) if isinstance(hosts, dict) else None
+    variables = variables if isinstance(variables, dict) else {}
+    return int(variables.get("ssh_listen_port") or variables.get("ansible_port") or 22)
+
+
+def entry_reachable_at(address: str, port: int, variables: dict) -> bool:
+    """Открывается ли SSH этого ENTRY по адресу: спрашивается сервер каскада.
+
+    Адрес, с которого ENTRY выходит, и адрес, по которому на него приходят, - не
+    одно и то же: без своего публичного адреса сервер выходит через общий шлюз
+    облака, и клиенты по такому адресу до него не дойдут.
+    """
+    return server_answer(
+        variables,
+        f"timeout 8 bash -c 'exec 3<>/dev/tcp/{address}/{port} && IFS= read -r -t 5 line <&3 "
+        "&& printf %s \"$line\"'",
+    ).startswith("SSH-")
+
+
+def require_controller_on_entry(hosts_document: dict) -> None:
+    if not controller_runs_on_entry(hosts_document):
+        fail(
+            "Каскадом управляют с отдельной машины, а не с ENTRY: новый адрес ENTRY её доступа к "
+            "серверам не меняет, и команда его не узнает. Что делать в этом случае - docs/operations.md, "
+            "«Облако сменило адрес ENTRY». Ничего не изменено."
+        )
+
+
+def entry_names(production: Path) -> list[tuple[str, str]]:
+    """Имена, которые указывают на ENTRY: (имя, что это)."""
+    entry_path = production / "group_vars" / "entry.yml"
+    entry_vars = load_yaml(entry_path) if entry_path.is_file() else {}
+    names = []
+    named = str(entry_vars.get(NAMED_PROFILE_KEY) or "").strip().lower()
+    if named:
+        names.append((named, NAMED_PROFILE_TITLE))
+    # Адрес для клиентов может быть записан именем: по нему подключаются и клиенты,
+    # и Xray на FRONT.
+    endpoint = str(entry_vars.get("entry_public_endpoint") or "").strip().lower()
+    if endpoint and not re.fullmatch(r"[0-9.]+", endpoint) and endpoint != named:
+        names.append((endpoint, "имя ENTRY в профилях AmneziaWG"))
+    return names
+
+
+def with_new_address(value: object, old: list[str], new: str) -> object:
+    """То же значение inventory, в котором прежние адреса ENTRY заменены новым."""
+    if isinstance(value, dict):
+        return {key: with_new_address(item, old, new) for key, item in value.items()}
+    if isinstance(value, list):
+        return [with_new_address(item, old, new) for item in value]
+    if isinstance(value, str):
+        for address in old:
+            value = re.sub(rf"(?<![0-9.]){re.escape(address)}(?![0-9]|\.[0-9])", new, value)
+    return value
+
+
+def move_client_endpoints(clients_dir: Path, old: list[str], new: str) -> None:
+    """Новый адрес ENTRY в сохранённых конфигах клиентов, созданных установщиком."""
+    if not clients_dir.is_dir():
+        return
+    pattern = re.compile(
+        rf"(?m)^(Endpoint\s*=\s*)(?:{'|'.join(re.escape(item) for item in old)})(?=:[0-9]+\s*$)"
+    )
+    for config in sorted(clients_dir.glob("*.conf")):
+        text = config.read_text(encoding="utf-8")
+        moved = pattern.sub(rf"\g<1>{new}", text)
+        if moved == text:
+            continue
+        temporary = config.with_name(f".{config.name}.{secrets.token_hex(8)}.tmp")
+        secure_write(temporary, moved.encode("utf-8"))
+        os.replace(temporary, config)
+
+
+def settle_moved_name(state_root: Path, vault_password: Path, name: str, title: str, address: str) -> None:
+    """Направить имя на новый адрес ENTRY: ключом API либо руками владельца.
+
+    Отказ провайдера смену адреса не останавливает: без имени каскад работает, и
+    запись можно изменить позже. Что она прежняя, скажут итог и cascade-check.
+    """
+    if dns_point(state_root, vault_password, name, address, title):
+        return
+    if dns_api_status(state_root) is not None:
+        print(
+            "Если ключ API ограничен по IP, провайдер отказал из-за нового адреса ENTRY: впишите "
+            f"{address} в список разрешённых адресов ключа (у Cloudflare - Client IP Address Filtering)."
+        )
+    print(f"Измените A-запись сами: {name} → {address}, без проксирования.")
+    while True:
+        answer = prompt("Enter - запись изменена, проверить; «+» - изменю позже, продолжить", "").strip()
+        if answer == "+":
+            return
+        problem = named_record_problem(name, address)
+        if not problem:
+            print(f"Имя {name} указывает на ENTRY ({address}).")
+            return
+        print(f"Имя {name} не готово: {problem}.")
+
+
+def refused_entry(
+    silent: list[tuple[str, str, dict]], new: str, current: str
+) -> str:
+    """Почему смена адреса не начинается: серверы, которые не пускают ENTRY."""
+    lines = [f"  {server_title(group, name, variables)}" for group, name, variables in silent]
+    servers = "\n".join(lines)
+    if new and new == current:
+        return (
+            f"Адрес ENTRY прежний ({current}): с него отвечают остальные серверы. Не отвечает:\n{servers}\n"
+            "Дело не в адресе ENTRY: проверьте сам сервер. Ничего не изменено."
+        )
+    commands = "\n".join(
+        f"  ssh -p {variables.get('ansible_port') or 22} {variables.get('ansible_user') or 'kalimera'}@"
+        f"{variables.get('ansible_host')}" for _group, _name, variables in silent
+    )
+    return (
+        f"ENTRY не пускают:\n{servers}\nВойдите на каждый со своего компьютера своим ключом:\n{commands}\n"
+        f"и выполните: entry-address allow {new or 'НОВЫЙ_АДРЕС'}\n"
+        + ("" if new else "Новый адрес ENTRY - в панели облака. ")
+        + f"Затем повторите {ENTRY_MOVE_COMMAND}. Ничего не изменено."
+        + (
+            " Если сервер погиб и это не основной EXIT, добавьте ключ --skip-unreachable."
+            if any(deferrable_host(group, variables) for group, _name, variables in silent) else ""
+        )
+    )
+
+
+def move_entry_address(
+    production: Path, vault_password: Path, state_root: Path, inventory_at_start: str = "",
+    skip_allowed: bool = False,
+) -> None:
+    """Перевести каскад на новый публичный адрес ENTRY.
+
+    Новый адрес - тот, с которого EXIT и FRONT видят ENTRY сейчас. Сначала
+    меняются A-записи: по ним телефоны с запасным профилем возвращаются первыми.
+    Затем inventory; серверы настраивает этот же запуск. Прерванную смену
+    заканчивает и простой kalimera-deploy --resume: отметка о ней остаётся до
+    полного применения.
+    """
+    hosts_document = load_yaml(production / "hosts.yml")
+    require_controller_on_entry(hosts_document)
+    current = entry_public_address(production)
+    if not current:
+        fail("В inventory нет публичного IPv4-адреса ENTRY: менять нечего")
+    servers = managed_servers(hosts_document)
+    print("Спрашиваю EXIT и FRONT, с какого адреса к ним приходит ENTRY...")
+    seen = {name: remote_observed_ssh_source_ipv4(*server_login(variables)) for _group, name, variables in servers}
+    addresses = sorted({address for address in seen.values() if address})
+    if len(addresses) > 1:
+        fail(
+            "Серверы видят ENTRY с разных адресов: "
+            + ", ".join(
+                f"{server_title(group, name, variables)} - {seen[name]}"
+                for group, name, variables in servers if seen[name]
+            )
+            + ". Каскаду нужен один: закрепите за ENTRY один публичный адрес. Ничего не изменено."
+        )
+    new = addresses[0] if addresses else ""
+    moved = moved_entry(state_root)
+    silent = [item for item in servers if not seen[item[1]]]
+    required = [item for item in silent if not (skip_allowed and deferrable_host(item[0], item[2]))]
+    if required:
+        fail(refused_entry(silent, new, current))
+    if silent and not cascade_state.inventory_is_applied(state_root, inventory_at_start) and (
+        pending_replacement(state_root) or {}
+    ).get("inventory") != inventory_at_start:
+        # После записи нового адреса чужие изменения сошли бы за часть его смены и
+        # применились бы без этого сервера.
+        fail(
+            "Не отвечает по SSH: " + ", ".join(server_title(*item) for item in silent)
+            + ". В inventory есть изменения, которые ещё не применены целиком (что это было: "
+            "kalimera-deploy --journal). Смена адреса без сервера возможна только поверх inventory, "
+            "применённого целиком. Верните сервер на связь и повторите команду. Ничего не изменено."
+        )
+    names = entry_names(production)
+    if new == current:
+        if moved is None:
+            print(f"Адрес ENTRY не менялся: серверы видят его с {current}, как в inventory. Ничего не изменено.")
+            raise SystemExit(0)
+        print(f"Новый адрес {new} уже записан в inventory: продолжаю прерванную смену.")
+        for name, title in names:
+            if named_record_problem(name, new):
+                settle_moved_name(state_root, vault_password, name, title, new)
+        keep_dns_changes()
+        return
+    answering = next(variables for _group, name, variables in servers if seen[name])
+    port = entry_ssh_port(hosts_document)
+    reachable = entry_reachable_at(new, port, answering)
+    ui_panel("НОВЫЙ АДРЕС ENTRY", [
+        f"{current} → {new}: с этого адреса ENTRY сейчас приходит на EXIT и FRONT.",
+        f"Соединения на новый адрес до ENTRY доходят: SSH (порт {port}) отвечает."
+        if reachable else
+        f"Соединение с сервера каскада на {new}, порт {port}, до ENTRY не дошло. Либо это общий адрес "
+        "облака только для исходящих, и клиенты по нему не подключатся, либо SSH закрыт в панели облака.",
+        "Сверьте адрес с панелью облака: он должен быть закреплён за этим сервером (статический).",
+        "Дальше: A-записи имён ENTRY, inventory, порты туннеля на EXIT, адрес ENTRY в Xray на FRONT, "
+        "затем полное применение. После него прежний адрес нигде не допущен.",
+    ], "cyan" if reachable else "yellow")
+    if not prompt_bool("Перевести каскад на этот адрес", reachable):
+        print("Каскад не переведён: inventory, записи DNS и серверы не изменены.")
+        raise SystemExit(0)
+    for name, title in names:
+        settle_moved_name(state_root, vault_password, name, title, new)
+
+    # Адрес мог смениться дважды до полного применения: прежние помнятся все.
+    old = [item for item in dict.fromkeys([*(moved or {}).get("old", []), current]) if item != new]
+    writes = InventoryWrites()
+    for path in cascade_state.inventory_files(production):
+        if path.suffix not in (".yml", ".yaml") or path.name == "vault.yml":
+            continue
+        document = load_yaml(path)
+        updated = with_new_address(document, old, new)
+        if updated != document:
+            writes.yaml_write(path, updated)
+    record: dict[str, object] = {"moved": {"old": old, "new": new}}
+    if pending_replacement(state_root) is None:
+        entry_hosts = hosts_document["all"]["children"]["entry"]["hosts"]
+        record.update(
+            schema=1, slot="entry", host=str(next(iter(entry_hosts))), skip=[], started=cascade_state.stamp()
+        )
+
+    def before_replace() -> None:
+        # Отметка раньше inventory: оборванную запись закончит повтор команды.
+        remember_replacement(state_root, production, **record)
+        keep_dns_changes()
+
+    writes.apply(before_replace)
+    remember_replacement(state_root, production, **record)
+    move_client_endpoints(state_root / "clients", old, new)
+    inventory_updated(f"Production inventory обновлён: адрес ENTRY {current} → {new}.")
+
+
+def restore_links_after_move(repo: Path, hosts_path: Path, vault_password: Path, moved: dict) -> None:
+    """Вернуть связь по новому адресу до полного применения (playbooks/entry-move.yml).
+
+    Полное применение доходит до EXIT и FRONT последними, а без этого шага каскад
+    всё это время стоит. Но сам шаг только ускоряет: всё, что он меняет, полное
+    применение делает тоже, поэтому его ошибка запуск не останавливает.
+    """
+    try:
+        ansible(
+            repo, hosts_path, vault_password, "playbooks/entry-move.yml",
+            {"entry_move_previous": ",".join(moved["old"])},
+        )
+    except SystemExit:
+        print(
+            "Быстро вернуть связь по новому адресу не удалось. Продолжаю: то же самое сделает полное "
+            "применение, связь появится позже."
+        )
+
+
+def entry_moved_unnoticed(production: Path, saved: str, observed: str) -> bool:
+    """Сменился ли адрес ENTRY, о чём inventory ещё не знает.
+
+    Отдельный адрес для исходящих, который отличался от адреса для клиентов и
+    раньше, - не смена адреса.
+    """
+    address = entry_public_address(production)
+    return bool(address) and saved == address and observed != address
+
+
+def old_entry_address_left(
+    repo: Path, hosts_path: Path, vault_password: Path, old: list[str]
+) -> list[tuple[str, list[str]]]:
+    """Где на серверах ещё встречается прежний адрес ENTRY: (сервер, места).
+
+    UFW хранит копии правил после каждого сброса, а редакторы - прежние файлы:
+    это не действующие настройки, и они пропускаются.
+    """
+    patterns = " ".join(f"-e {shlex.quote(item)}" for item in old)
+    command = (
+        f"LC_ALL=C ufw status 2>/dev/null | grep -qwF {patterns} && echo 'правила UFW'; "
+        f"grep -rIlwF {patterns} --exclude='*.rules.[0-9]*' --exclude='*~' --exclude='*.bak' "
+        "/etc /usr/local/etc /usr/local/sbin /usr/local/libexec /home/*/.ssh/authorized_keys "
+        "/root/.ssh/authorized_keys 2>/dev/null; true"
+    )
+    found = []
+    children = load_yaml(hosts_path).get("all", {}).get("children", {})
+    for group in ("entry", "exit", "front"):
+        hosts = children.get(group, {}).get("hosts", {})
+        for name in hosts if isinstance(hosts, dict) else []:
+            if name in DEFERRED_HOSTS:
+                continue
+            result = ansible_adhoc(
+                repo, hosts_path, vault_password, str(name), "shell", command, become=True, oneline=False
+            )
+            if result is None or result.returncode != 0:
+                found.append((str(name), ["проверить не удалось"]))
+                continue
+            places = [line for line in result.stdout.splitlines() if line.startswith(("/", "правила UFW"))]
+            if places:
+                found.append((str(name), sorted(set(places))))
+    return found
+
+
+def entry_move_report(production: Path, moved: dict, left: list[tuple[str, list[str]]]) -> list[str]:
+    """Строки итога после смены адреса ENTRY: что осталось сделать владельцу."""
+    new = moved["new"]
+    lines = [f"Каскад переведён на новый адрес ENTRY: {', '.join(moved['old'])} → {new}."]
+    for name, title in entry_names(production):
+        problem = named_record_problem(name, new)
+        if problem:
+            lines.append(f"A-запись {name} ({title}) не готова: {problem}.")
+    if any(title == NAMED_PROFILE_TITLE for _name, title in entry_names(production)):
+        lines.append(
+            "Запасной профиль с именем: выключите и снова включите его на каждом устройстве, чтобы оно "
+            "спросило новый адрес."
+        )
+    lines.append(
+        "В выданных профилях AmneziaWG с адресом стоит прежний: выпустите их заново - vpn-user list, "
+        "затем vpn-user export ИМЯ. Ключи те же. VLESS-профили и ссылки подписки не меняются."
+    )
+    if DEFERRED_HOSTS:
+        lines.append(
+            f"Пропущенный сервер ({', '.join(DEFERRED_HOSTS)}) знает прежний адрес. Когда он вернётся, "
+            f"выполните на нём entry-address allow {new}, затем на ENTRY - kalimera-deploy --resume."
+        )
+    for name, places in left:
+        lines.append(f"Прежний адрес ENTRY ещё записан на {name}: {', '.join(places)}.")
+    return lines
+
+
+def entry_move_readiness(
+    production: Path, vault_password: Path, state_root: Path
+) -> list[tuple[str, str]]:
+    """Готов ли каскад к смене адреса ENTRY: (OK, WARN или FAIL, пояснение)."""
+    rows: list[tuple[str, str]] = []
+    hosts_document = load_yaml(production / "hosts.yml")
+    address = entry_public_address(production)
+    digest = cascade_state.inventory_digest(production)
+    if pending_replacement(state_root) or not cascade_state.inventory_is_applied(state_root, digest):
+        rows.append(("FAIL", "Конфигурация применена не целиком: сначала выполните kalimera-deploy --resume"))
+    else:
+        rows.append(("OK", "Конфигурация применена на всех серверах целиком"))
+    for group, name, variables in managed_servers(hosts_document):
+        title = server_title(group, name, variables)
+        observed = remote_observed_ssh_source_ipv4(*server_login(variables))
+        if not observed:
+            rows.append(("FAIL", f"{title}: не пускает ENTRY по SSH"))
+        elif observed != address:
+            rows.append(("FAIL", f"{title}: видит ENTRY с {observed}, а в inventory {address}"))
+        elif not server_answer(variables, "test -e /usr/local/sbin/entry-address && echo есть"):
+            rows.append(("FAIL", f"{title}: нет команды entry-address, выполните kalimera-deploy --resume"))
+        else:
+            rows.append(("OK", f"{title}: отвечает, команда entry-address установлена"))
+    copy = read_controller_backup_status()
+    try:
+        age = (time.time() - int(copy.get("epoch") or 0)) / 3600
+    except ValueError:
+        age = ENTRY_MOVE_BACKUP_HOURS + 1
+    if not copy.get("stored") or age > ENTRY_MOVE_BACKUP_HOURS:
+        rows.append(("FAIL", "Свежей копии состояния ENTRY на других серверах нет: controller-backup"))
+    elif copy.get("failed"):
+        rows.append(("WARN", f"Копия состояния ENTRY есть не везде, не сохранена на: {copy['failed']}"))
+    else:
+        rows.append(("OK", f"Копия состояния ENTRY сохранена: {copy['stored']} ({copy.get('time')})"))
+    names = entry_names(production)
+    if not any(title == NAMED_PROFILE_TITLE for _name, title in names):
+        rows.append((
+            "WARN",
+            "Запасной профиль с именем выключен: после смены адреса AmneziaWG не подключится ни у кого, "
+            "пока вы не передадите каждому новый профиль. Включить заранее: "
+            "kalimera-deploy --resume --enable-named-profile",
+        ))
+    for name, title in names:
+        problem = named_record_problem(name, address)
+        rows.append(("FAIL", f"{title}, {name}: {problem}") if problem else ("OK", f"{title}: {name} указывает на ENTRY"))
+    if names and dns_api_status(state_root) is None:
+        rows.append(("WARN", "Ключа API провайдера DNS нет: A-запись вы меняете сами (kalimera-deploy --dns-api set)"))
+    elif names:
+        works = dns_api_check(production, vault_password, state_root, quiet=True)
+        rows.append(
+            ("OK", "Ключ API провайдера DNS действует. Если он ограничен по IP, новый адрес нужно вписать в его фильтр")
+            if works else ("WARN", "Ключ API провайдера DNS не прошёл проверку: A-запись придётся менять руками")
+        )
+    return rows
+
+
+def entry_move_questions(production: Path) -> list[str]:
+    """О чём знает только владелец; каждый ответ должен быть «да»."""
+    questions = [
+        "Вы входили своим ключом со своего компьютера на FRONT, каждый EXIT и ENTRY, когда VPN этого "
+        "каскада выключен",
+        "Пароли sudo всех серверов у вас под рукой, не на ENTRY",
+        "Аварийная доля №5 и ключ восстановления контроллера записаны не на серверах",
+    ]
+    if any(title == NAMED_PROFILE_TITLE for _name, title in entry_names(production)):
+        questions.append("Запасной профиль с именем уже стоит на устройствах, хотя бы на вашем")
+    return questions
+
+
+def entry_move_memo(production: Path) -> list[str]:
+    """Порядок смены адреса с адресами и портами этого каскада: он нужен вне ENTRY."""
+    hosts_document = load_yaml(production / "hosts.yml")
+    servers = sorted(managed_servers(hosts_document), key=lambda item: item[0] != "front")
+    lines = [
+        "1. В панели облака смените адрес ENTRY и сразу закрепите новый (статический). Дальше НОВЫЙ - "
+        "этот адрес.",
+        "2. Со своего компьютера, своим ключом, по порядку; на каждом выполните entry-address allow НОВЫЙ:",
+    ]
+    for group, name, variables in servers:
+        host, user, port, _key = server_login(variables)
+        who = server_title(group, name, variables).partition(" (")[0]
+        lines.append(f"   ssh -p {port} {user}@{host}   - {who}")
+    hosts = hosts_document["all"]["children"]["entry"]["hosts"]
+    admin = str(load_yaml(production / "group_vars" / "all" / "main.yml").get("security_admin_user") or "kalimera")
+    lines.append(f"3. Войдите на ENTRY: ssh -p {entry_ssh_port(hosts_document)} {admin}@НОВЫЙ")
+    fingerprint = ""
+    if hosts and ENTRY_HOST_KEY.is_file():
+        result = SESSION.run(
+            [require_command("ssh-keygen"), "-l", "-f", str(ENTRY_HOST_KEY)],
+            check=False, text=True, capture_output=True,
+        )
+        fingerprint = next((word for word in result.stdout.split() if word.startswith("SHA256:")), "")
+    if fingerprint:
+        lines.append(f"   ключ сервера при входе должен быть {fingerprint}")
+    lines += [
+        "4. Если ENTRY перезагружался: kalimera-secretctl status. Хранилище открывается само за "
+        "несколько минут после шага 2.",
+        f"5. На ENTRY: {ENTRY_MOVE_COMMAND}",
+    ]
+    if entry_names(production):
+        lines.append("   Если ключ API Cloudflare ограничен по IP, до этого впишите НОВЫЙ в его фильтр.")
+    return lines
+
+
+def entry_move_check(production: Path, vault_password: Path, state_root: Path) -> bool:
+    """Проверить готовность к смене адреса ENTRY и показать порядок (--entry-move-check).
+
+    Ничего не меняет. False - менять адрес рано.
+    """
+    require_controller_on_entry(load_yaml(production / "hosts.yml"))
+    print("Проверяю готовность к смене адреса ENTRY...")
+    rows = entry_move_readiness(production, vault_password, state_root)
+    ui = kalimera_ui()
+    ui.out(ui.section("ГОТОВНОСТЬ К СМЕНЕ АДРЕСА ENTRY"))
+    for status, text in rows:
+        ui.out(ui.note(status, text))
+    if any(status == "FAIL" for status, _text in rows):
+        print("Адрес ENTRY пока не меняйте: сначала исправьте отмеченное.")
+        return False
+    ui_panel("ПОРЯДОК СМЕНЫ АДРЕСА: СОХРАНИТЕ ЕГО НЕ НА ENTRY", entry_move_memo(production), "cyan")
+    for question in entry_move_questions(production):
+        if not prompt_bool(question, False):
+            print("Адрес ENTRY пока не меняйте: сначала сделайте это.")
+            return False
+    print("Каскад готов: адрес ENTRY можно менять. Проверка действует сейчас; перед сменой повторите её.")
+    return True
+
+
 def controller_backup_sources(
     production: Path, state_root: Path, runtime_root: Path, ssh_private_key: Path
 ) -> list[controller_backup.Source]:
@@ -17557,6 +18080,20 @@ def run_installer() -> None:
         ),
     )
     parser.add_argument(
+        "--entry-move",
+        action="store_true",
+        help=(
+            "при --resume перевести каскад на новый публичный адрес ENTRY, когда облако его сменило: "
+            "адрес узнаётся у EXIT и FRONT, меняются A-записи, inventory и настройки серверов; до этого "
+            "на EXIT и FRONT нужен entry-address allow АДРЕС"
+        ),
+    )
+    parser.add_argument(
+        "--entry-move-check",
+        action="store_true",
+        help="проверить, готов ли каскад к смене адреса ENTRY, и показать порядок; ничего не меняет",
+    )
+    parser.add_argument(
         "--commit-front-replacement",
         action="store_true",
         help="подтвердить проверенный новый FRONT и удалить доступ прежнего",
@@ -17853,6 +18390,7 @@ def run_installer() -> None:
         args.cascade_weekly,
         args.controller_backup,
         args.controller_backup_key,
+        args.entry_move_check,
         bool(args.dns_api),
     ]
     if args.recovery_key_file and not args.restore_entry:
@@ -17935,6 +18473,7 @@ def run_installer() -> None:
         for name, value in (
             ("--replace-exit", args.replace_exit),
             ("--restore-front", args.restore_front),
+            ("--entry-move", args.entry_move),
         )
         if value
     ]
@@ -17960,8 +18499,9 @@ def run_installer() -> None:
     if alone_flags and (not args.resume or separate_modes or switch_flags or len(alone_flags) > 1):
         parser.error(
             f"{alone_flags[0]} выполняется отдельным запуском: "
-            f"kalimera-deploy --resume {alone_flags[0]}. Команда ставит новый сервер на "
-            "место прежнего, поэтому с другими командами не объединяется"
+            f"kalimera-deploy --resume {alone_flags[0]}. Команда "
+            + ("переводит каскад на новый адрес ENTRY" if args.entry_move else "ставит новый сервер на место прежнего")
+            + ", поэтому с другими командами не объединяется"
         )
     if asking_flags and not args.resume:
         parser.error(f"{asking_flags[0]} используется только вместе с --resume")
@@ -17985,6 +18525,7 @@ def run_installer() -> None:
         # Ключ API провайдера DNS лежит вне inventory и серверов не касается:
         # его сохранение не ждёт идущий deploy и не мешает ему.
         or args.dns_api
+        or args.entry_move_check
     )
     # Перезагрузка каскада, еженедельное окно и резервная копия контроллера тоже
     # не идут одновременно с deploy, но файл состояния deploy (--attach) не трогают.
@@ -18068,6 +18609,10 @@ def run_installer() -> None:
             dns_api_remove(state_root)
         else:
             dns_api_show(production, state_root)
+        return
+    if args.entry_move_check:
+        if not entry_move_check(production, vault_password, state_root):
+            raise SystemExit(1)
         return
     restoring = False
     if args.restore_entry:
@@ -18235,6 +18780,10 @@ def run_installer() -> None:
             # SSH: остаток запуска идёт так же, как с ключом --skip-unreachable.
             if (pending_replacement(state_root) or {}).get("skip"):
                 args.skip_unreachable = True
+        if args.entry_move:
+            move_entry_address(
+                production, vault_password, state_root, inventory_at_start, args.skip_unreachable
+            )
         if args.enable_fallback_transport:
             enable_fallback_transport(production, vault_password)
         if args.disable_fallback_transport:
@@ -18425,8 +18974,10 @@ def run_installer() -> None:
         atexit.register(cleanup_callback)
         # Первый этап (установка серверов) идёт, только пока переход SSH не завершён:
         # после чистой установки, прерванной до подтверждения, или с новым сервером.
+        moved = moved_entry(state_root)
         start_deploy_progress(
-            (
+            (["entry-move.yml"] if moved else [])
+            + (
                 ["install:site.yml"]
                 if ssh_transition_pending(hosts_document, load_yaml(all_vars_path))
                 else []
@@ -18436,6 +18987,8 @@ def run_installer() -> None:
             hosts_path,
         )
         begin_protected_phase(production)
+        if moved:
+            restore_links_after_move(repo, hosts_path, vault_password, moved)
         transition_completed = complete_ssh_transition(
             repo,
             hosts_path,
@@ -18674,7 +19227,10 @@ def run_installer() -> None:
         seal_local_controller_state(production)
         cleanup_deployment(repo, hosts_path, vault_password)
         atexit.unregister(cleanup_callback)
-        # Замена EXIT применена целиком: её отметка больше не нужна.
+        old_address_left = (
+            old_entry_address_left(repo, hosts_path, vault_password, moved["old"]) if moved else []
+        )
+        # Замена сервера применена целиком: её отметка больше не нужна.
         forget_replacement(state_root)
         forget_stopped_run(state_root)
         DEPLOY_FINAL.begin()
@@ -18726,8 +19282,11 @@ def run_installer() -> None:
                 "переключите CDN origin и выполните "
                 "'kalimera-deploy --resume --commit-front-replacement'."
             )
-        elif not report_feature_completion(completion_runs or [args]):
+        elif not report_feature_completion(completion_runs or [args]) and not moved:
             print("Существующая конфигурация повторно применена и успешно проверена.")
+        if moved:
+            for line in entry_move_report(production, moved, old_address_left):
+                print(line)
         if not (args.update_sing_box or args.update_components):
             notice = sing_box_update_notice(repo, production)
             if notice:
