@@ -20,10 +20,13 @@
 после двух одинаковых проверок подряд. Если телефоны молчат на всех доменах, FRONT
 этого не отличит от «никого нет в сети», и вывода тоже нет.
 
-Программа ничего не меняет: она показывает, сообщает и называет команду замены
-(vless-user domains replace). Телефоны к этому времени уже работают через запасной домен.
+Режим «советует» (по умолчанию): программа ничего не меняет, а сообщает и называет
+команду замены (vless-user domains replace); телефоны к этому времени уже работают
+через запасной домен. Режим «действует» (kalimera-domains act): ту же команду она
+выполняет сама, по правилам раздела «Замена без владельца» ниже.
 
-Состояние - один файл: у домена причина и время. Адресов и имён устройств в нём нет.
+Состояние: у домена причина и время; журнал: что программа сделала или сделала бы.
+Адресов и имён устройств в них нет.
 """
 from __future__ import annotations
 
@@ -53,6 +56,29 @@ UNCLEAR_CHECKS = 6
 NOTICE_SECONDS = 6 * 3600
 # Столько проверок подряд FRONT не отвечает, прежде чем это станет замечанием.
 FRONT_MISSES = 3
+# --- Замена без владельца ---
+#
+# Заменяется только домен, закрытый у абонентов или внутри страны: замена не лечит ни
+# сбой CDN, ни закрытый целиком CDN. Правила:
+#   * домен молчит не меньше часа, и последняя проверка подтвердила прежнюю причину;
+#   * не больше одной замены в сутки; неудачная попытка повторяется через шесть часов;
+#   * последний готовый домен остаётся владельцу;
+#   * молчат сразу несколько доменов, а чей это CDN, не видно - решает владелец;
+#   * во время deploy и плановых работ решений нет, как и проверок.
+MODES = ("advise", "act")
+ACT_CAUSES = ("subscribers", "country")
+ACT_SILENCE_SECONDS = 3600
+ACT_PERIOD_SECONDS = 24 * 3600
+ACT_RETRY_SECONDS = 6 * 3600
+ACT_QUEUE = 2
+# Дольше, чем ждёт сам канал команд (kalimera-remote, 250 с): тогда причину называет он.
+REPLACE_SECONDS = 270
+JOURNAL_KEEP = 30
+JOURNAL_RESULTS = ("advised", "kept", "replaced", "failed")
+MODE_TEXT = {
+    "advise": "советует: причину сообщает, домены не меняет",
+    "act": "действует: закрытый домен через час заменяет сама",
+}
 CURL_REASONS = {
     6: "имя не находится в DNS",
     7: "соединение отклонено",
@@ -104,6 +130,7 @@ def run(argv: list, timeout: int) -> subprocess.CompletedProcess:
 class Config:
     def __init__(self, document: dict) -> None:
         self.front_command = [str(item) for item in document["front_command"]]
+        self.replace_command = [str(item) for item in document["replace_command"]]
         self.table = int(document["table"])
         self.interfaces = [str(item) for item in document["interfaces"]]
         self.state_dir = Path(document["state_dir"])
@@ -119,6 +146,14 @@ class Config:
     @property
     def off_file(self) -> Path:
         return self.state_dir / "off"
+
+    @property
+    def mode_file(self) -> Path:
+        return self.state_dir / "mode"
+
+    @property
+    def journal_file(self) -> Path:
+        return self.state_dir / "journal.json"
 
 
 def load_config() -> Config:
@@ -183,12 +218,40 @@ def clean_entry(item: dict) -> dict:
         "told": item["told"] if item.get("told") in CAUSES else None,
         "told_at": item["told_at"] if number(item.get("told_at")) else 0,
         "announced": item.get("announced") is True,
+        # Решение о замене за это молчание уже записано и сообщено.
+        "decided": item["decided"] if item.get("decided") in JOURNAL_RESULTS else None,
     }
 
 
 def write_state(cfg: Config, state: dict) -> None:
     cfg.state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     atomic_write(cfg.state_file, json.dumps(state, ensure_ascii=False) + "\n")
+
+
+def read_mode(cfg: Config) -> str:
+    """Режим: выбор владельца, без него - advise."""
+    try:
+        value = cfg.mode_file.read_text(encoding="ascii").strip()
+    except (OSError, ValueError):
+        value = ""
+    return value if value in MODES else MODES[0]
+
+
+def read_journal(cfg: Config) -> list:
+    """Что программа сделала или сделала бы, от старого к новому."""
+    try:
+        raw = json.loads(cfg.journal_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    return [item for item in raw if isinstance(item, dict) and number(item.get("at"))
+            and isinstance(item.get("name"), str) and DOMAIN_RE.fullmatch(item["name"])
+            and item.get("result") in JOURNAL_RESULTS and isinstance(item.get("text"), str)][-JOURNAL_KEEP:] \
+        if isinstance(raw, list) else []
+
+
+def record(cfg: Config, now: int, name: str, result: str, text: str) -> None:
+    journal = [*read_journal(cfg), {"at": now, "name": name, "result": result, "text": text[:200]}]
+    atomic_write(cfg.journal_file, json.dumps(journal[-JOURNAL_KEEP:], ensure_ascii=False) + "\n")
 
 
 # --- Когда выводов не делают ---
@@ -353,7 +416,7 @@ def replacement(name: str, queue: list) -> str:
     return "готового домена нет, сначала kalimera-deploy --domains add ДОМЕН и kalimera-deploy --resume"
 
 
-def cause_notice(name: str, entry: dict, alive: list, now: int, queue: list = ()) -> str:
+def cause_notice(name: str, entry: dict, alive: list, now: int, queue: list = (), act: bool = False) -> str:
     through = ", ".join(alive)
     text = f"Домен CDN {name}: телефоны не приходят через него {minutes(now - entry['since'])}, "
     text += f"а через {through} приходят. "
@@ -371,12 +434,14 @@ def cause_notice(name: str, entry: dict, alive: list, now: int, queue: list = ()
         text += (f"Он не отвечает ни с ENTRY, ни из-за рубежа ({entry['reason']}): это сбой CDN, сертификата "
                  "или DNS, а не блокировка. Проверьте ресурс в кабинете CDN и запись DNS домена.")
     text += " Телефоны с -AUTO уже работают через запасной домен."
+    if act and cause in ACT_CAUSES and len(queue) >= ACT_QUEUE:
+        text += " Если он не вернётся, каскад заменит его сам примерно через час после начала молчания."
     if cause not in ("broken", "unclear"):
         text += f" Заменить его, на ENTRY: {replacement(name, queue)}."
     return text
 
 
-def advance(state: dict, document: dict, now: int, verdicts: dict) -> list:
+def advance(state: dict, document: dict, now: int, verdicts: dict, act: bool = False) -> list:
     """Обновить состояние по ответу FRONT и проверкам; вернуть сообщения.
 
     verdicts - {домен: (причина или unclear, пояснение)} для молчащих доменов.
@@ -393,7 +458,7 @@ def advance(state: dict, document: dict, now: int, verdicts: dict) -> list:
             if entry["cause"] and entry["announced"]:
                 notices.append(f"Домен CDN {name}: телефоны снова приходят через него.")
             entry.update({"cause": None, "since": 0, "reason": "", "found": "", "candidate": None, "matches": 0,
-                          "announced": False})
+                          "announced": False, "decided": None})
             continue
         if item["state"] != "silent":
             # Телефонов с -AUTO нет или отметок нет: прежний вывод остаётся, новый не делается.
@@ -417,7 +482,7 @@ def advance(state: dict, document: dict, now: int, verdicts: dict) -> list:
         if entry["told"] == cause and now - entry["told_at"] < NOTICE_SECONDS:
             continue
         entry.update({"told": cause, "told_at": now, "announced": True})
-        notices.append(cause_notice(name, entry, alive, now, document["queue"]))
+        notices.append(cause_notice(name, entry, alive, now, document["queue"], act))
     return notices
 
 
@@ -438,6 +503,102 @@ def notify(cfg: Config, message: str) -> None:
         log("сообщение в Telegram не отправлено")
 
 
+def ripe(state: dict, now: int) -> list:
+    """Домены, которые пора заменить: закрыты у абонентов или в стране не меньше часа."""
+    return [name for name, item in state["domains"].items()
+            if item["state"] == "silent" and item["cause"] in ACT_CAUSES and item["candidate"] == item["cause"]
+            and item["since"] and now - item["since"] >= ACT_SILENCE_SECONDS]
+
+
+def obstacle(cfg: Config, state: dict, name: str, now: int) -> tuple:
+    """(почему программа этот домен не заменит, пройдёт ли препятствие само)."""
+    if len(state["queue"]) < ACT_QUEUE:
+        return ("готовых доменов в запасе нет" if not state["queue"]
+                else f"готовый домен остался один ({state['queue'][0]}), последний тратит только владелец"), False
+    if sum(item["state"] == "silent" for item in state["domains"].values()) > 1 and not provider(name):
+        return "молчат несколько доменов, а чей у них CDN, не видно: возможно, не работает он сам", False
+    for item in reversed(read_journal(cfg)):
+        # Часы могли уйти вперёд и вернуться: запись «из будущего» замену не запрещает.
+        if item["result"] == "replaced" and 0 <= now - item["at"] < ACT_PERIOD_SECONDS:
+            return f"за последние сутки уже заменён {item['name']}", True
+        if item["result"] == "failed" and 0 <= now - item["at"] < ACT_RETRY_SECONDS:
+            return "прошлая попытка не удалась меньше шести часов назад", True
+    return "", False
+
+
+def replace_domain(cfg: Config, name: str, before: dict) -> tuple:
+    """Выполнить vless-user domains replace на FRONT; (новый домен или пусто, чем не удалось).
+
+    Удалась ли замена, решает ответ FRONT на прежний вопрос, а не код команды: связь
+    могла оборваться уже после неё.
+    """
+    result = run([*cfg.replace_command, name], REPLACE_SECONDS)
+    document, problem = ask_front(cfg)
+    if document is not None and name in document["retired"]:
+        known = {item["name"] for item in before["domains"]}
+        return next((item["name"] for item in document["domains"] if item["name"] not in known), "другой домен"), ""
+    lines = [line.strip() for line in result.stderr.splitlines() if line.strip()]
+    reason = lines[-1][:200] if result.returncode != 0 and lines else problem or "FRONT домен не заменил"
+    return "", reason.rstrip(".")
+
+
+def decide(cfg: Config, state: dict, document: dict, now: int) -> list:
+    """Заменить закрытый домен или записать, что программа сделала бы; вернуть сообщения."""
+    mode, notices = read_mode(cfg), []
+    last = next(iter(read_journal(cfg)[-1:]), None)
+    if last and last["result"] == "failed" and last["name"] in document["retired"] \
+            and 0 <= now - last["at"] < ACT_RETRY_SECONDS:
+        # FRONT доводит начатую замену до конца и тогда, когда связь с ENTRY оборвалась.
+        record(cfg, now, last["name"], "replaced", "заменён: FRONT закончил замену без связи с ENTRY или её сделал владелец")
+        notices.append(f"Домен CDN {last['name']} всё же заменён, телефоны получат новый набор. "
+                       "Записать замену в inventory: kalimera-deploy --resume.")
+    for name in ripe(state, now):
+        entry = state["domains"][name]
+        why, passes = obstacle(cfg, state, name, now)
+        silent = minutes(now - entry["since"])
+        if mode != "act":
+            if entry["decided"] is None:
+                entry["decided"] = "advised"
+                record(cfg, now, name, "advised", f"не заменил бы: {why}" if why else f"заменил бы на {state['queue'][0]}")
+            continue
+        if why:
+            # О неудачной попытке уже сообщено, об одном препятствии - одно сообщение.
+            if entry["decided"] not in ("kept", "failed"):
+                entry["decided"] = "kept"
+                record(cfg, now, name, "kept", why)
+                notices.append(
+                    f"Домен CDN {name} закрыт у телефонов {silent}, каскад его {'пока ' if passes else ''}не заменяет: "
+                    f"{why}. {'Позже он сделает это сам' if passes else 'Решение за вами'}, на ENTRY: "
+                    f"{replacement(name, state['queue'])}.")
+            continue
+        if paused(cfg, now):
+            break
+        # До команды: оборванный запуск не повторит её через пять минут.
+        record(cfg, now, name, "failed", "замена начата и не закончена")
+        successor, problem = replace_domain(cfg, name, document)
+        journal = read_journal(cfg)[:-1]
+        atomic_write(cfg.journal_file, json.dumps(journal, ensure_ascii=False) + "\n")
+        if successor:
+            record(cfg, now, name, "replaced", f"заменён на {successor}")
+            del state["domains"][name]
+            state["retired"] = [*state["retired"], name]
+            state["queue"] = [item for item in state["queue"] if item != successor]
+            notices.append(
+                f"Домен CDN {name} закрыт у телефонов {silent}: каскад заменил его сам, вместо него {successor}. "
+                f"Готовых доменов осталось: {len(state['queue'])}. Телефоны с подпиской возьмут новый набор в "
+                "течение часа, остальным профиль нужно выдать заново. Записать замену в inventory: "
+                f"kalimera-deploy --resume. Вернуть домен: vless-user domains restore {name}.")
+        else:
+            entry["decided"] = "failed"
+            record(cfg, now, name, "failed", problem)
+            notices.append(f"Домен CDN {name} закрыт у телефонов {silent}, заменить его каскад не смог: {problem}. "
+                           f"Следующая попытка через шесть часов. Вручную, на ENTRY: "
+                           f"{replacement(name, state['queue'])}.")
+        # Не больше одной замены за раз.
+        break
+    return notices
+
+
 def tick(cfg: Config, now: int | None = None) -> None:
     now = int(time.time()) if now is None else now
     if cfg.off_file.exists() or paused(cfg, now):
@@ -450,8 +611,12 @@ def tick(cfg: Config, now: int | None = None) -> None:
         return
     state.update({"checked": now, "misses": 0, "problem": "", "active": document["active"],
                   "auto_age": document["auto_age"], "queue": document["queue"], "retired": document["retired"]})
-    notices = advance(state, document, now, inspect(cfg, document))
+    notices = advance(state, document, now, inspect(cfg, document), read_mode(cfg) == "act")
     # Состояние записывается до отправки: оборванная отправка не повторит сообщение.
+    write_state(cfg, state)
+    for message in notices:
+        notify(cfg, message)
+    notices = decide(cfg, state, document, now)
     write_state(cfg, state)
     for message in notices:
         notify(cfg, message)
@@ -526,7 +691,7 @@ def command_status(cfg: Config, now: int) -> int:
     elif paused(cfg, now):
         print(f"Наблюдение: приостановлено, {paused(cfg, now)}")
     else:
-        print("Наблюдение: включено, причину только показывает и сообщает")
+        print(f"Наблюдение: включено, {MODE_TEXT[read_mode(cfg)]}")
     if not state["checked"]:
         print("Проверок ещё не было. Посмотреть сейчас: kalimera-domains check")
         if state["problem"]:
@@ -537,6 +702,11 @@ def command_status(cfg: Config, now: int) -> int:
         print(f"FRONT: {state['problem']}")
     causes = {name: cause_text(item) for name, item in state["domains"].items() if item["cause"] or item["state"] == "silent"}
     show(state["domains"], causes, state)
+    journal = read_journal(cfg)[-5:]
+    if journal:
+        print("Журнал замен:")
+        for item in reversed(journal):
+            print(f"  {minutes(max(0, now - item['at']))} назад: {item['name']} - {item['text']}")
     return 0
 
 
@@ -609,7 +779,28 @@ def command_switch(cfg: Config, on: bool) -> int:
     return 0
 
 
-USAGE = "Использование: kalimera-domains [status|check|on|off]"
+def command_mode(cfg: Config, mode: str) -> int:
+    """kalimera-domains advise|act: заменять ли закрытый домен без владельца."""
+    if read_mode(cfg) == mode:
+        print(f"Режим уже такой: {MODE_TEXT[mode]}. Ничего не изменено.")
+    else:
+        if mode == MODES[0]:
+            cfg.mode_file.unlink(missing_ok=True)
+        else:
+            atomic_write(cfg.mode_file, mode + "\n")
+        log(f"режим: {mode} (команда kalimera-domains {mode})")
+        print(f"Домены CDN, программа {MODE_TEXT[mode]}.")
+    if mode == "act":
+        print("Не больше одной замены в сутки. Последний готовый домен останется вам.")
+        if len(read_state(cfg)["queue"]) < ACT_QUEUE:
+            print(f"Сейчас замены не будет: нужно не меньше {ACT_QUEUE} готовых доменов в запасе. "
+                  "Добавить: kalimera-deploy --domains add ДОМЕН")
+    if cfg.off_file.exists():
+        print("Наблюдение выключено, поэтому режим пока не действует: kalimera-domains on")
+    return 0
+
+
+USAGE = "Использование: kalimera-domains [status|check|on|off|advise|act]"
 
 
 def main() -> int:
@@ -617,7 +808,7 @@ def main() -> int:
     if arguments in (["--help"], ["-h"]):
         print(USAGE)
         return 0
-    if len(arguments) != 1 or arguments[0] not in ("status", "check", "on", "off", "tick", "--report"):
+    if len(arguments) != 1 or arguments[0] not in ("status", "check", "on", "off", *MODES, "tick", "--report"):
         print(USAGE, file=sys.stderr)
         return 2
     if os.geteuid() != 0:
@@ -643,8 +834,12 @@ def main() -> int:
                 return 0
             tick(cfg)
             return 0
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        return command_switch(cfg, action == "on")
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            print("Программа сейчас проверяет или заменяет домен. Жду её, до нескольких минут...", flush=True)
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        return command_mode(cfg, action) if action in MODES else command_switch(cfg, action == "on")
 
 
 if __name__ == "__main__":

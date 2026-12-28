@@ -1899,6 +1899,9 @@ def build_tree(s: Session) -> Node:
     warp_mode = Ask("mode", "Режим", "choice", options=[
         ("advise", "советовать: сообщать, что сделал бы"), ("act", "действовать: переводить трафик самому"),
         ("off", "выключить")])
+    domain_mode = Ask("mode", "Режим", "choice", options=[
+        ("advise", "советовать: сообщать причину и команду замены"),
+        ("act", "действовать: через час заменить закрытый домен самому")])
     # Без имени пути программа берёт путь сама: проверка и учебный переход - тот, что в резерве.
     spare_path = Ask("path", "Путь", "choice", options=[
         ("", "по выбору программы: путь, который сейчас в резерве"), *path_options])
@@ -1933,6 +1936,8 @@ def build_tree(s: Session) -> Node:
             act("Заменить закрытый домен готовым из запаса", "vless-user domains replace {domain}", where="front",
                 ask=(domain,), note="без deploy; нужен пароль sudo"),
             act("Вернуть заменённый домен в запас", "vless-user domains restore {domain}", where="front", ask=(domain,)),
+            act("Заменять закрытый домен без вас", "kalimera-domains {mode}", ask=(domain_mode,),
+                note="не больше одной замены в сутки; последний готовый домен остаётся вам"),
             act("Включить наблюдение", "kalimera-domains on"),
             act("Выключить наблюдение до включения вручную", "kalimera-domains off",
                 confirm="О молчащем домене каскад больше не сообщит. Продолжить?"),

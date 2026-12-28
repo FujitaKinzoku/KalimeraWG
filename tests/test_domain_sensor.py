@@ -12,7 +12,9 @@
 """
 from __future__ import annotations
 
+import contextlib
 import importlib.util
+import io
 import json
 import os
 import re
@@ -556,7 +558,7 @@ class WatchCase(unittest.TestCase):
         self.root = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.root, True)
         self.cfg = self.module.Config({
-            "front_command": ["remote", "call"], "table": 100, "interfaces": ["awg3", "awg4"],
+            "front_command": ["remote", "call"], "replace_command": ["remote", "replace"], "table": 100, "interfaces": ["awg3", "awg4"],
             "state_dir": str(self.root / "state"), "hold_file": str(self.root / "deploy"),
             "works_mark": str(self.root / "works"), "notify_command": ["telegram", "--notify"], "interval_seconds": 300})
         self.cfg.state_dir.mkdir()
@@ -569,6 +571,9 @@ class WatchCase(unittest.TestCase):
         self.sent: list = []
         self.asked: list = []
         self.telegram = 0
+        # Команды замены на FRONT и что они делают: функция меняет self.front или называет ошибку.
+        self.replaced: list = []
+        self.on_replace = self.front_replaces
         self.module.run = self.run_command
         self.module.shutil = mock.Mock(which=lambda _name: None)
 
@@ -578,6 +583,10 @@ class WatchCase(unittest.TestCase):
 
         if argv == ["remote", "call"]:
             return done(0, json.dumps(self.front)) if isinstance(self.front, dict) else done(1, "", str(self.front))
+        if argv[:2] == ["remote", "replace"]:
+            self.replaced.append(argv[2:])
+            problem = self.on_replace(argv[2])
+            return done(1, "", f"{problem}\n") if problem else done(0, "", "Подписки пересобраны.\nЗаписать замену.\n")
         if argv[0] == "ip":
             self.assertEqual(argv, ["ip", "-4", "route", "show", "table", "100"])
             return done(0, self.route)
@@ -592,6 +601,15 @@ class WatchCase(unittest.TestCase):
             self.sent.append(argv[-1])
             return done(self.telegram)
         raise AssertionError(argv)
+
+    def front_replaces(self, name: str) -> str:
+        """FRONT ставит первый готовый домен вместо названного (vless-user domains replace)."""
+        successor, *queue = self.front["queue"]
+        self.front = dict(
+            self.front, queue=queue, retired=[*self.front.get("retired", []), name],
+            domains=[item for item in self.front["domains"] if item["name"] != name]
+            + [{"name": successor, "role": "spare", "state": "unseen", "silent": None, "client_age": None}])
+        return ""
 
     def tick(self, front: object = None, passed: int = 300) -> None:
         if front is not None:
@@ -804,10 +822,211 @@ class DecisionTests(WatchCase):
                 self.assertEqual(self.state(), self.module.empty_state())
 
 
+READY = ["one.example.net", "two.example.net"]
+
+
+class ActTests(WatchCase):
+    """Режим «действует»: закрытый домен заменяет сама программа."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.front = dict(SILENT, queue=list(READY), retired=[])
+        self.mode("act")
+
+    def mode(self, name: str) -> str:
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(self.module.command_mode(self.cfg, name), 0)
+        return out.getvalue()
+
+    def hours(self, count: float) -> None:
+        for _ in range(int(count * 12)):
+            self.tick()
+
+    def journal(self) -> list:
+        return [(item["name"], item["result"]) for item in self.module.read_journal(self.cfg)]
+
+    def test_closed_domain_is_replaced_after_an_hour_of_silence(self) -> None:
+        self.tick()
+        self.tick()
+        self.assertIn("каскад заменит его сам примерно через час", self.sent[0])
+        while self.now - self.state()["domains"][MAIN]["since"] < 3300:
+            self.tick()
+            self.assertEqual(self.replaced, [])
+        self.tick()
+        self.assertEqual(self.replaced, [[MAIN]])
+        self.assertEqual(self.journal(), [(MAIN, "replaced")])
+        self.assertEqual(len(self.sent), 2)
+        for part in (f"вместо него {READY[0]}", "Готовых доменов осталось: 1", "kalimera-deploy --resume",
+                     f"vless-user domains restore {MAIN}"):
+            self.assertIn(part, self.sent[1])
+        self.hours(2)
+        self.assertEqual((len(self.replaced), len(self.sent)), (1, 2))
+        row = self.module.report_row(self.cfg, self.now)
+        self.assertEqual((row[0], row[3]), ("WARN", "записать замену в inventory: kalimera-deploy --resume"))
+
+    def test_advice_changes_nothing_and_is_written_to_the_journal_once(self) -> None:
+        self.assertIn("советует", self.mode("advise"))
+        self.assertFalse(self.cfg.mode_file.exists())
+        self.hours(30)
+        self.assertEqual((self.replaced, self.journal()), ([], [(MAIN, "advised")]))
+        self.assertNotIn("заменит его сам", "".join(self.sent))
+        self.assertEqual(self.module.read_journal(self.cfg)[0]["text"], f"заменил бы на {READY[0]}")
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.module.command_status(self.cfg, self.now)
+        self.assertIn("Наблюдение: включено, советует", out.getvalue())
+        self.assertIn(f"назад: {MAIN} - заменил бы на {READY[0]}", out.getvalue())
+
+    def test_only_a_closed_domain_is_replaced(self) -> None:
+        # Закрыт внутри страны: заменяется, как и закрытый у абонентов.
+        self.web = {(MAIN, ""): (28, "000")}
+        self.hours(2)
+        self.assertEqual(len(self.replaced), 1)
+        # Сломан везде; сломано место проверки: замена не поможет или не доказана.
+        for web in ({(MAIN, ""): (28, "000"), (MAIN, "awg3"): (28, "000")},
+                    {(MAIN, ""): (28, "000"), (SPARE, ""): (28, "000")}):
+            with self.subTest(web=web):
+                shutil.rmtree(self.cfg.state_dir)
+                self.cfg.state_dir.mkdir()
+                self.mode("act")
+                self.replaced.clear()
+                self.front, self.web = dict(SILENT, queue=list(READY), retired=[]), web
+                self.hours(3)
+                self.assertEqual((self.replaced, self.journal()), ([], []))
+
+    def test_last_ready_domain_is_left_to_the_owner(self) -> None:
+        for queue, words in ((READY[:1], f"остался один ({READY[0]})"), ([], "готовых доменов в запасе нет")):
+            with self.subTest(queue=queue):
+                shutil.rmtree(self.cfg.state_dir)
+                self.cfg.state_dir.mkdir()
+                self.assertIn("Сейчас замены не будет", self.mode("act"))
+                self.sent.clear()
+                self.tick(dict(SILENT, queue=queue, retired=[]))
+                self.hours(5)
+                self.assertEqual((self.replaced, self.journal()), ([], [(MAIN, "kept")]))
+                self.assertEqual(len(self.sent), 2)
+                self.assertNotIn("заменит его сам", self.sent[0])
+                self.assertIn(words, self.sent[1])
+
+    def test_one_replacement_a_day(self) -> None:
+        self.hours(2)
+        self.assertEqual(len(self.replaced), 1)
+        # Через два часа закрыт и второй домен, а в запасе снова два готовых.
+        working, silent = SILENT["domains"][1], SILENT["domains"][0]
+        self.front = dict(SILENT, queue=["three.example.net", "four.example.net"], retired=[MAIN], domains=[
+            {**silent, "name": SPARE}, {**working, "name": READY[0]}])
+        first = self.module.read_journal(self.cfg)[-1]["at"]
+        self.hours(3)
+        self.assertEqual(len(self.replaced), 1)
+        self.assertIn(f"за последние сутки уже заменён {MAIN}. Позже он сделает это сам", self.sent[-1])
+        while len(self.replaced) < 2:
+            self.tick()
+        self.assertEqual(self.replaced[-1], [SPARE])
+        self.assertLessEqual(self.now - first, 24 * 3600 + 300)
+        self.assertGreaterEqual(self.now - first, 24 * 3600)
+
+    def test_failed_replacement_is_repeated_in_six_hours(self) -> None:
+        self.on_replace = lambda _name: "main.example не заменён: ни один домен из очереди не прошёл проверку."
+        self.hours(2)
+        self.assertEqual((len(self.replaced), self.journal()), (1, [(MAIN, "failed")]))
+        self.assertIn("не прошёл проверку. Следующая попытка через шесть часов", self.sent[-1])
+        self.hours(4.5)
+        self.assertEqual(len(self.replaced), 1)
+        self.on_replace = self.front_replaces
+        self.hours(1.5)
+        self.assertEqual((len(self.replaced), self.journal()[-1]), (2, (MAIN, "replaced")))
+
+    def test_answer_of_front_decides_when_the_channel_breaks_after_the_command(self) -> None:
+        def broken(name: str) -> str:
+            self.front_replaces(name)
+            return "Соединение оборвалось."
+
+        self.on_replace = broken
+        self.hours(2)
+        self.assertEqual(self.journal(), [(MAIN, "replaced")])
+        self.assertIn(f"вместо него {READY[0]}", self.sent[-1])
+
+    def test_replacement_that_front_finished_later_is_told_and_counted(self) -> None:
+        self.on_replace = lambda _name: "FRONT не закончил команду за 250 с: связь закрыта."
+        self.hours(2)
+        self.assertIn("не закончил команду", self.sent[-1])
+        self.front_replaces(MAIN)
+        self.tick()
+        self.assertEqual(self.journal(), [(MAIN, "failed"), (MAIN, "replaced")])
+        self.assertIn(f"{MAIN} всё же заменён", self.sent[-1])
+        told = len(self.sent)
+        self.hours(1)
+        self.assertEqual((len(self.replaced), len(self.sent)), (1, told))
+
+    def test_program_waits_longer_than_the_channel_and_the_unit_longer_than_both(self) -> None:
+        remote = (ROOT / "roles/cascade_check/templates/kalimera-remote.py.j2").read_text(encoding="utf-8")
+        channel = sum(int(re.search(rf"^{name} = (\d+)$", remote, re.M).group(1))
+                      for name in ("CONNECT_TIMEOUT", "DEFAULT_TIMEOUT"))
+        unit = (ROOT / "roles/domain_watch/templates/kalimera-domains.service.j2").read_text(encoding="utf-8")
+        limit = int(re.search(r"^TimeoutStartSec=(\d+)$", unit, re.M).group(1))
+        self.assertLess(channel, self.module.REPLACE_SECONDS)
+        # Два запроса FRONT, замена и три сообщения.
+        self.assertGreater(limit, 2 * 90 + self.module.REPLACE_SECONDS + 3 * 45)
+
+    def test_interrupted_replacement_is_not_repeated_at_once(self) -> None:
+        def killed(_name: str) -> str:
+            raise KeyboardInterrupt
+
+        self.on_replace = killed
+        with self.assertRaises(KeyboardInterrupt):
+            self.hours(2)
+        self.assertEqual(self.journal(), [(MAIN, "failed")])
+        self.on_replace = self.front_replaces
+        self.hours(5)
+        self.assertEqual(len(self.replaced), 1)
+
+    def test_several_silent_domains_of_an_unknown_cdn_are_left_to_the_owner(self) -> None:
+        third = {**SILENT["domains"][0], "name": "third.example.net", "role": "spare"}
+        self.front = dict(SILENT, queue=list(READY), retired=[], domains=[*SILENT["domains"], third])
+        self.hours(3)
+        self.assertEqual(self.replaced, [])
+        self.assertIn("чей у них CDN, не видно", self.sent[-1])
+        # Видно, что CDN у них разные: закрыты сами домены, и первый заменяется.
+        self.owners = {MAIN: "cdn-one.example", SPARE: "cdn-two.example", "third.example.net": "cdn-three.example"}
+        self.tick()
+        self.assertEqual(self.replaced, [[MAIN]])
+
+    def test_deploy_and_works_postpone_the_replacement(self) -> None:
+        self.hours(0.5)
+        for name in ("deploy", "works"):
+            mark = self.root / name
+            for _ in range(24):
+                mark.write_text(str(self.now + 3600) + "\n", encoding="ascii")
+                os.utime(mark, (self.now, self.now))
+                self.tick()
+            mark.unlink()
+            self.assertEqual(self.replaced, [], name)
+        self.tick()
+        self.assertEqual(self.replaced, [[MAIN]])
+
+    def test_domain_that_came_back_starts_the_count_again(self) -> None:
+        self.hours(0.5)
+        self.tick(dict(ALIVE, queue=list(READY), retired=[]))
+        self.tick(dict(SILENT, queue=list(READY), retired=[]))
+        since = self.state()["domains"][MAIN]["since"]
+        while not self.replaced:
+            self.tick()
+        self.assertGreaterEqual(self.now - since, 3600)
+
+    def test_choice_and_journal_survive_off_and_on(self) -> None:
+        self.hours(2)
+        for on in (False, True):
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.module.command_switch(self.cfg, on)
+        self.assertEqual((self.module.read_mode(self.cfg), self.journal()), ("act", [(MAIN, "replaced")]))
+        self.cfg.mode_file.write_text("bogus", encoding="ascii")
+        self.assertEqual(self.module.read_mode(self.cfg), "advise")
+        for text in ("{", '{"a": 1}', '[1, {"at": -1}, {"at": 5, "name": "a b", "result": "replaced", "text": ""}]'):
+            self.cfg.journal_file.write_text(text, encoding="ascii")
+            self.assertEqual(self.module.read_journal(self.cfg), [])
+
+
 class ScreenTests(WatchCase):
     def output(self, call, *arguments: object) -> tuple:
-        import contextlib
-        import io
         out = io.StringIO()
         with contextlib.redirect_stdout(out), mock.patch.object(self.module, "provider", lambda _name: ""):
             code = call(*arguments)
@@ -914,6 +1133,9 @@ class ScreenTests(WatchCase):
         self.assertIn("Наблюдение: выключено", call().stdout)
         self.assertEqual(call("tick").returncode, 0)
         self.assertIn("включено", call("on").stdout)
+        self.assertIn("Не больше одной замены в сутки", call("act").stdout)
+        self.assertIn("действует", call().stdout)
+        self.assertIn("советует", call("advise").stdout)
         self.assertEqual((self.root / "cli").stat().st_mode & 0o777, 0o700)
 
 
@@ -960,6 +1182,9 @@ class RoleTests(unittest.TestCase):
         document = json.loads(render_config())
         self.assertEqual(document["front_command"], ["/usr/local/libexec/kalimera-remote", "call", "--tier", "open", "--",
                                                      "front", "vless-user", "domains", "--json"])
+        # Замену выполняет служба от root: пароль sudo спрошен, когда владелец включал режим.
+        self.assertEqual(document["replace_command"], ["/usr/local/libexec/kalimera-remote", "call", "--tier", "password",
+                                                       "--", "front", "vless-user", "domains", "replace"])
         self.assertEqual((document["interfaces"], document["notify_command"], document["table"]), (["awg3"], [], 100))
         document = json.loads(render_config({"entry_standby_exit_enabled": True, "entry_third_exit_enabled": True,
                                              "awg_telegram_monitor_enabled": True}))
@@ -1010,7 +1235,8 @@ class UpdatesTests(unittest.TestCase):
 # Тесты запасного CDN, сайта и пары Xray запускают их собственные модули.
 def load_tests(loader: unittest.TestLoader, _tests: object, _pattern: object) -> unittest.TestSuite:
     suite = unittest.TestSuite()
-    for case in (ReceiverTests, NginxTests, ProfileTests, RealClientTests, DecisionTests, ScreenTests, RoleTests, UpdatesTests):
+    for case in (ReceiverTests, NginxTests, ProfileTests, RealClientTests, DecisionTests,
+                 ActTests, ScreenTests, RoleTests, UpdatesTests):
         suite.addTests(loader.loadTestsFromTestCase(case))
     return suite
 

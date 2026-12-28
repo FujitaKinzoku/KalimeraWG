@@ -1683,6 +1683,8 @@ def command_catalogue() -> list[tuple[str, list[tuple[str, str]]]]:
             ("kalimera-domains [status|check|on|off]",
              "домены CDN: какой замолчал у телефонов, закрыт он или сломан; check - проверить сейчас",
              entry and CONFIG["spare_cdn"]),
+            ("kalimera-domains act | advise", "заменять закрытый домен CDN готовым самой или только советовать",
+             entry and CONFIG["spare_cdn"]),
             ("kalimera-settings", "что действует на этом сервере и откуда: конфигурация каскада или местная команда", True),
             ("kalimera-settings layers [ИМЯ|--all]",
              "настройки каскада по слоям: каскад, роль, сервер; исключения по серверам", entry),

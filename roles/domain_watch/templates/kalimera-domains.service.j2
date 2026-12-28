@@ -21,5 +21,6 @@ ProtectKernelModules=true
 RestrictRealtime=true
 SystemCallArchitectures=native
 UMask=0077
-# Запрос FRONT - до 90 с, проверки доменов - до 20 с каждая, сообщение - до 45 с.
-TimeoutStartSec=300
+# Запрос FRONT - до 90 с, проверки доменов - до 20 с каждая, сообщение - до 45 с;
+# в режиме «действует» ещё замена, до 270 с, и второй запрос.
+TimeoutStartSec=900
