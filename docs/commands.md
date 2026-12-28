@@ -54,6 +54,7 @@ proxy-address add 203.0.113.0/24   # адрес или сеть через ро�
 | Замена FRONT | `kalimera-deploy --resume --replace-front` (спросит пароль sudo), затем `--commit-front-replacement` |
 | Запасной CDN | `kalimera-deploy --resume --enable-spare-cdn` (спросит домен и входит ли он в AUTO; «нет» - холодный резерв), `--disable-spare-cdn`; профиль `-SPARE` в подписке, см. [front-relay.md](front-relay.md) |
 | Запас доменов CDN (на ENTRY) | `kalimera-deploy --domains`: какие домены в профилях, какие готовы на замену; `--domains check` - проверить все; `--domains add ДОМЕН`, `--domains remove ДОМЕН` (спросят пароль sudo); см. [front-relay.md](front-relay.md#запас-доменов) |
+| Замена закрытого домена CDN | `vless-user domains replace ДОМЕН` (на ENTRY или FRONT, пароль sudo): вместо него в профили встаёт готовый домен из запаса, без deploy; `vless-user domains restore ДОМЕН` - вернуть; см. [front-relay.md](front-relay.md#замена-закрытого-домена) |
 | Домены CDN у телефонов | на ENTRY: `kalimera-domains` - через какой домен телефоны перестали приходить и почему, `kalimera-domains check` - проверить причину сейчас, `kalimera-domains off`, `on`; на FRONT: `vless-user domains` - когда через какой домен приходили; см. [front-relay.md](front-relay.md#какой-домен-перестал-работать-у-телефонов) |
 | Аварийный канал через бакет S3 | `kalimera-deploy --resume --enable-bucket-channel` (спросит хранилище, бакет и ключ; канал остаётся в холодном резерве), `--disable-bucket-channel`; на FRONT: `vless-user bucket` (состояние), `bucket on [--hours ЧАСЫ]`, `bucket off`, `bucket check`, `bucket window [СЕКУНДЫ\|default]` (окно активного опроса без deploy: показать, задать от 2 до 300 с, вернуть значение из inventory); профиль `-BUCKET` в подписке, см. [bucket-channel.md](bucket-channel.md) |
 | Восстановление погибшего FRONT на новом сервере | `kalimera-deploy --resume --restore-front` (спросит пароль sudo): прежний домен, пользователи, ссылки подписки и сертификат из копии на ENTRY; обновить копию сейчас: `controller-backup` |
@@ -89,7 +90,7 @@ proxy-address add 203.0.113.0/24   # адрес или сеть через ро�
 | Команды | Что спрашивает пароль |
 |---|---|
 | `vpn-user` | `ИМЯ [ПРОФИЛЬ]` (создать), `export`, `show`, `delete` - всё, кроме `list` |
-| `vless-user` (на FRONT и с ENTRY) | `create`, `export`, `subscription`, `auto`, `bundle`, `bundle-import`, `delete`, `direct ИМЯ add\|exclude\|restore\|groups\|reset`, `profiles` с набором, `bucket on\|off\|check`, `bucket window N\|default`, `announce set\|preset\|off` |
+| `vless-user` (на FRONT и с ENTRY) | `create`, `export`, `subscription`, `auto`, `bundle`, `bundle-import`, `delete`, `domains replace\|restore`, `direct ИМЯ add\|exclude\|restore\|groups\|reset`, `profiles` с набором, `bucket on\|off\|check`, `bucket window N\|default`, `announce set\|preset\|off` |
 | `ru-domain`, `se-domain`, `entry-domain`, `proxy-domain`, `warp-bypass`, `proxy-address` | `add`, `del`, `clear`, `sync` |
 | `ru-proxy`, `ru-proxy-set`, `ru-direct-ports` | `ru-proxy on\|off`, `ru-proxy refused forget\|keep-proxy\|unkeep`, `ru-proxy-set`, `ru-direct-ports add\|del\|clear\|apply` |
 | `proxy-trackers`, `client-direct`, `soax-auto` | `proxy-trackers apply\|remove` без `--dry-run`; `client-direct add\|del\|exclude\|restore\|apply\|remove\|push`; `soax-auto run\|rotate` |

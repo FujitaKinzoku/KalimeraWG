@@ -188,6 +188,9 @@ front_vless_initial_user_name: initial
 # каскады устройств (vless-user auto): по ним подписка собирает профиль заново.
 front_vless_device_direct_path: "{{ front_xray_state_dir }}/vless-direct.json"
 front_vless_reserves_path: "{{ front_xray_state_dir }}/vless-reserves.json"
+# Заменённые домены CDN и порядок остальных (vless-user domains replace). Действует до
+# kalimera-deploy --resume: он записывает замену в inventory, и запись убирается.
+front_vless_domain_order_path: "{{ front_xray_state_dir }}/vless-domains.json"
 # Копия состояния FRONT на ENTRY. Файлы, которых нет в inventory: их создаёт и
 # меняет сам сервер (vless-user). Установщик забирает их вместе с парой VLESS
 # Encryption и каталогом Let's Encrypt (tasks/read-state.yml) и хранит на ENTRY
@@ -204,6 +207,7 @@ front_state_files:
   - {name: exports.json, path: "{{ front_vless_export_ledger_path }}"}
   - {name: announce.json, path: "{{ front_tunnel_subscription_announce_path }}"}
   - {name: bucket-window.json, path: "{{ front_bucket_window_path }}"}
+  - {name: domains.json, path: "{{ front_vless_domain_order_path }}"}
 front_state_archive_path: /run/kalimera-front-state.tgz
 # Где собирается архив (память, права только root) и где лежит каталог Let's
 # Encrypt: значения меняют только тесты.

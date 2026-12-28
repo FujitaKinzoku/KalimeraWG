@@ -4109,6 +4109,8 @@ SPARE_CDN_LIST_MAX = 6
 SPARE_CDN_KEY = "front_spare_cdn_domains"
 # Домены, которые владелец ещё настраивает у провайдера CDN. Роли их не читают.
 SPARE_CDN_PREPARING_KEY = "front_spare_cdn_preparing"
+# Домены, которые заменили (vless-user domains replace): в профили и в очередь не входят.
+SPARE_CDN_RETIRED_KEY = "front_spare_cdn_retired"
 # Меньше стольких дней до конца сертификата домен не принимается: CDN продлевает его
 # раньше, и такой остаток значит, что продление не работает.
 SPARE_CDN_CERT_DAYS = 7
@@ -4304,13 +4306,17 @@ def enable_spare_cdn(production: Path) -> bool:
     return True
 
 
+def store_names(front_vars: dict, key: str, names: list[str]) -> None:
+    """Записать список в переменные FRONT; пустой список в inventory не хранится."""
+    if names:
+        front_vars[key] = names
+    else:
+        front_vars.pop(key, None)
+
+
 def store_spare_domains(front_vars: dict, domains: list[str], preparing: list[str]) -> None:
-    """Записать оба списка в переменные FRONT; пустой список в inventory не хранится."""
-    for key, value in ((SPARE_CDN_KEY, domains), (SPARE_CDN_PREPARING_KEY, preparing)):
-        if value:
-            front_vars[key] = value
-        else:
-            front_vars.pop(key, None)
+    store_names(front_vars, SPARE_CDN_KEY, domains)
+    store_names(front_vars, SPARE_CDN_PREPARING_KEY, preparing)
     if not domains:
         front_vars.pop("front_spare_cdn_auto", None)
 
@@ -4352,6 +4358,7 @@ def domain_places(front_vars: dict) -> list[tuple[str, str, str]]:
         else:
             rows.append((name, f"в очереди, {position - SPARE_CDN_MAX + 1}-й", "готов"))
     rows += [(name, "-", "готовится") for name in spare_domains_of(front_vars, SPARE_CDN_PREPARING_KEY)]
+    rows += [(name, "-", "заблокирован") for name in spare_domains_of(front_vars, SPARE_CDN_RETIRED_KEY)]
     return rows
 
 
@@ -4367,6 +4374,8 @@ def domains_list(production: Path) -> None:
         ui.out(ui.note("INFO", "очередь пуста: если домен закроют, заменить его будет нечем"))
     print("Проверить домены: kalimera-deploy --domains check. Какие из них работают у телефонов: kalimera-domains")
     print("Добавить домен: kalimera-deploy --domains add ДОМЕН")
+    if ready:
+        print("Заменить закрытый домен готовым, без deploy: vless-user domains replace ДОМЕН")
 
 
 def exit_tunnel_interface(production: Path) -> str:
@@ -4408,7 +4417,7 @@ def domains_check(production: Path) -> bool:
     False - не проходит проверку домен, который уже стоит в профиле или в очереди.
     """
     _front_path, front_vars = cdn_front(production)
-    places = domain_places(front_vars)
+    places = [row for row in domain_places(front_vars) if row[2] != "заблокирован"]
     interface = exit_tunnel_interface(production)
     print("Проверяю домены CDN...")
 
@@ -4477,6 +4486,8 @@ def domains_add(production: Path, typed: str = "") -> bool:
         return True
     domains.append(domain)
     store_spare_domains(front_vars, domains, [name for name in preparing if name != domain])
+    retired = [name for name in spare_domains_of(front_vars, SPARE_CDN_RETIRED_KEY) if name != domain]
+    store_names(front_vars, SPARE_CDN_RETIRED_KEY, retired)
     yaml_write(front_path, front_vars)
     if len(domains) > SPARE_CDN_MAX:
         print(f"{domain} принят: готов, {len(domains) - SPARE_CDN_MAX}-й в очереди.")
@@ -4498,6 +4509,12 @@ def domains_remove(production: Path, typed: str) -> bool:
         yaml_write(front_path, front_vars)
         print(f"{domain} убран: он только готовился, на серверах ничего не меняется.")
         return True
+    retired = spare_domains_of(front_vars, SPARE_CDN_RETIRED_KEY)
+    if domain in retired:
+        store_names(front_vars, SPARE_CDN_RETIRED_KEY, [name for name in retired if name != domain])
+        yaml_write(front_path, front_vars)
+        print(f"{domain} убран из списка заблокированных: на серверах ничего не меняется.")
+        return True
     if domain not in domains:
         fail(f"Домена {domain or '(пусто)'} в запасе нет. Список: kalimera-deploy --domains")
     if domains.index(domain) < SPARE_CDN_MAX:
@@ -4512,6 +4529,63 @@ def domains_remove(production: Path, typed: str) -> bool:
     yaml_write(front_path, front_vars)
     print(f"{domain} убран из запаса. Передать список на FRONT: kalimera-deploy --resume")
     print("Ресурс CDN у провайдера удалите, когда телефоны обновят подписку: она обновляется раз в час.")
+    return True
+
+
+def front_domain_order() -> dict | None:
+    """Какие домены CDN FRONT использует сейчас (vless-user domains --json); None - узнать нельзя."""
+    if not REMOTE_COMMAND_PATH.is_file():
+        return None
+    try:
+        result = subprocess.run(
+            [str(REMOTE_COMMAND_PATH), "call", "--tier", "open", "--", "front", "vless-user", "domains", "--json"],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60, check=False)
+        document = json.loads(result.stdout) if result.returncode == 0 else None
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+    if not isinstance(document, dict):
+        return None
+    lists = {key: document.get(key) for key in ("order", "retired")}
+    if any(not isinstance(value, list) or not all(isinstance(name, str) for name in value) for value in lists.values()):
+        return None
+    return lists
+
+
+def settle_replaced_domains(production: Path) -> bool:
+    """Записать в inventory замену домена, сделанную на FRONT (vless-user domains replace).
+
+    FRONT меняет домен в профилях сам, без deploy. Остальному каскаду - проверкам и
+    DNS на ENTRY, nginx на FRONT - новый набор передаёт это применение. От FRONT
+    берётся только порядок доменов, которые уже есть в inventory: имён, которых
+    владелец не принимал, оттуда не добавить. True - inventory изменён.
+    """
+    front_path = production / "group_vars" / "front.yml"
+    front_vars = load_yaml(front_path) if front_path.is_file() else {}
+    main = str(front_vars.get("front_cdn_domain") or "")
+    if "cdn" not in (front_vars.get("front_access_modes") or []) or not main or not spare_domains_of(front_vars):
+        return False
+    current = front_domain_order()
+    if current is None:
+        return False
+    known = [main, *spare_domains_of(front_vars)]
+    retired = [name for name in current["retired"] if name in known]
+    order = [name for name in dict.fromkeys(current["order"]) if name in known and name not in retired]
+    # Домены, которых FRONT ещё не получил, остаются в конце очереди.
+    order += [name for name in known if name not in order and name not in retired]
+    if not order or order == known:
+        return False
+    front_vars["front_cdn_domain"] = order[0]
+    if front_vars.get("front_client_domain") == main:
+        front_vars["front_client_domain"] = order[0]
+    store_spare_domains(front_vars, order[1:], spare_domains_of(front_vars, SPARE_CDN_PREPARING_KEY))
+    store_names(front_vars, SPARE_CDN_RETIRED_KEY,
+                list(dict.fromkeys([*spare_domains_of(front_vars, SPARE_CDN_RETIRED_KEY), *retired])))
+    yaml_write(front_path, front_vars)
+    if retired:
+        print("Записываю в inventory замену доменов CDN, сделанную на FRONT: "
+              f"{', '.join(retired)} больше не используется, основной домен - {order[0]}.")
+    else:
+        print(f"Записываю в inventory порядок доменов CDN, который действует на FRONT: основной - {order[0]}.")
     return True
 
 
@@ -14725,6 +14799,8 @@ CONTROLLER_BACKUP_STAGING_DIR = Path("/run")
 CONTROLLER_BACKUP_PUSH_TIMEOUT_SECONDS = 300
 RUNTIME_SECRETS_CONFIG = Path("/etc/kalimera-secrets/config.json")
 SECRETCTL_PATH = Path("/usr/local/sbin/kalimera-secretctl")
+# Канал команд FRONT и EXIT с ENTRY (роль cascade_check).
+REMOTE_COMMAND_PATH = Path("/usr/local/libexec/kalimera-remote")
 
 
 def local_controller(hosts_document: dict) -> bool:
@@ -14836,6 +14912,7 @@ FRONT_STATE_FILES = (
     "exports.json",
     "announce.json",
     "bucket-window.json",
+    "domains.json",
 )
 FRONT_STATE_MAX_BYTES = 32 * 1024 * 1024
 # Каталог Let's Encrypt одного домена - несколько десятков объектов; предел
@@ -19009,6 +19086,7 @@ def run_installer() -> None:
         # взять состояние из копии (иначе она создала бы новых пользователей).
         if not args.restore_front and not front_restore_unfinished(state_root):
             settle_restored_front(production)
+            settle_replaced_domains(production)
         if args.update_components or args.update_amneziawg:
             require_amneziawg_ppa(repo)
         if args.update_components:

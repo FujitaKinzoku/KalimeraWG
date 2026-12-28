@@ -156,6 +156,7 @@ VIEW = (
     ["kalimera-settings"], ["kalimera-settings", "--json"],
 )
 ADMIN = (
+    ["vless-user", "domains", "replace", "cdn.example.com"], ["vless-user", "domains", "restore", "cdn.example.com"],
     ["self-heal", "run"], ["self-heal", "on"], ["self-heal", "off"], ["kalimera-updates", "install", "kernel"],
     ["maintenance"], ["update-all"], ["f2b-reset", "--all"], ["f2b-reset", "203.0.113.7"],
     ["kalimera-secretctl", "seal"], ["exit-warp", "on"], ["exit-warp", "off"],
@@ -211,6 +212,8 @@ REFUSED = (
     ["vless-user", "bundle-import", "phone"], ["vless-user", "bundle-import", "--open", "--open"],
     ["vless-user", "bundle-import", "--new"], ["vless-user", "create", *[f"d{index}" for index in range(51)]],
     ["vless-user", "status", "phone"], ["vless-user", "status", "--all"], ["vless-user", "profiles", "phone"],
+    ["vless-user", "domains", "replace"], ["vless-user", "domains", "replace", "a b"], ["vless-user", "domains", "drop", "cdn.example.com"],
+    ["vless-user", "domains", "replace", "cdn.example.com", "cdn2.example.com"], ["vless-user", "domains", "show", "cdn.example.com"],
     ["vless-user", "profiles", "--all"], ["vless-user", "profiles", "--all", "common"],
     ["vless-user", "profiles", "--all", "auto", "phone"], ["vless-user", "profiles", "phone", "auto,bogus"],
     ["vless-user", "profiles", "phone", "auto,auto,auto,auto,auto,auto"], ["vless-user", "profiles", "phone,phone", "auto"],

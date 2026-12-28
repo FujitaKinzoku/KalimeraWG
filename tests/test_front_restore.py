@@ -1059,7 +1059,7 @@ class WiringTests(unittest.TestCase):
         self.assertIn("check 'аплинк packet-up без тела доходит до Xray восстановленного FRONT (напрямую)' \\\n"
                       "    front_uplink_reaches_xray {{ front_origin_domain | quote }}", branch)
         self.assertIn("check_minor 'аплинк packet-up через CDN доходит до Xray (GET без тела)' \\\n"
-                      "    front_uplink_reaches_xray {{ front_cdn_domain | quote }}", branch)
+                      "    front_uplink_reaches_xray \"${front_cdn_names[0]}\"", branch)
         self.assertIn("*'восстановленного FRONT'*)", health)
 
     def test_cascade_check_reports_the_copy_on_entry(self) -> None:

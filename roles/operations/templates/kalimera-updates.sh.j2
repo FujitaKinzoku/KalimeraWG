@@ -44,6 +44,8 @@ readonly CDN_DOMAIN={{ front_cdn_domain | default('') | quote }}
 # кончаются так же, как у основного, а замечают это позже - пока основной домен
 # работает, запасным никто не пользуется.
 readonly SPARE_CDN_DOMAINS={{ (front_spare_cdn_domains | default([]) if 'cdn' in (front_access_modes | default([])) else []) | join(' ') | quote }}
+# Домены, которые владелец уже заменил (vless-user domains replace): о них не сообщается.
+readonly DOMAIN_ORDER_FILE={{ front_vless_domain_order_path | default('/usr/local/etc/xray/vless-domains.json') | quote }}
 readonly DOMAIN_WARN_DAYS={{ kalimera_updates_domain_warn_days | default(30) | int }}
 readonly RDAP_BOOTSTRAP={{ kalimera_updates_rdap_bootstrap | default('https://data.iana.org/rdap/dns.json') | quote }}
 # TLS-сертификаты каскада. Их два: сертификат origin-домена на самом FRONT (его
@@ -552,6 +554,10 @@ domain_expiry() {
     return 1
 }
 
+domain_is_retired() {
+    jq -e --arg name "$1" '(.retired // {}) | has($name)' "$DOMAIN_ORDER_FILE" >/dev/null 2>&1
+}
+
 # Срок регистрации доменов каскада. Недоступный реестр или зона без RDAP - не
 # ошибка: срок просто не определён (INFO). Замечание появляется заранее, за
 # DOMAIN_WARN_DAYS дней: домен, не продлённый вовремя, каскад сам не вернёт.
@@ -562,6 +568,7 @@ check_domains() {
     # shellcheck disable=SC2086
     for name in "$ORIGIN_DOMAIN" "$CDN_DOMAIN" $SPARE_CDN_DOMAINS; do
         [[ "$name" == *.* ]] || continue
+        ! domain_is_retired "$name" || continue
         if [[ -z "$bootstrap" ]]; then
             bootstrap="$(curl -fsS --max-time 15 "$RDAP_BOOTSTRAP" 2>/dev/null || true)"
         fi
@@ -656,11 +663,12 @@ check_certificates() {
         check_certificate "origin-домена FRONT $ORIGIN_DOMAIN" "$ORIGIN_DOMAIN" 127.0.0.1 \
             'на FRONT: sudo systemctl start certbot.service, затем sudo systemctl reload nginx; причина отказа: sudo journalctl -u certbot -b --no-pager'
     fi
-    if [[ "$CERT_CDN_DOMAIN" == *.* ]]; then
+    if [[ "$CERT_CDN_DOMAIN" == *.* ]] && ! domain_is_retired "$CERT_CDN_DOMAIN"; then
         check_certificate "CDN-домена $CERT_CDN_DOMAIN" "$CERT_CDN_DOMAIN" "$CERT_CDN_DOMAIN" \
             "сертификат выпускает CDN: в личном кабинете CDN откройте ресурс и перевыпустите сертификат Let's Encrypt или загрузите новый собственный"
     fi
     for name in $SPARE_CDN_DOMAINS; do
+        ! domain_is_retired "$name" || continue
         check_certificate "запасного CDN-домена $name" "$name" "$name" \
             "сертификат выпускает CDN: в личном кабинете CDN откройте ресурс этого домена и перевыпустите сертификат Let's Encrypt или загрузите новый собственный"
     done

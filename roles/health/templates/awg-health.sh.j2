@@ -1922,7 +1922,17 @@ check_minor 'подписка: открытых ссылок с истёкшим
 check 'прямой TLS endpoint FRONT доступен' front_tls_endpoint_ready {{ front_direct_domain | quote }}
 {% endif %}
 {% if 'cdn' in front_access_modes %}
-check 'TLS endpoint CDN доступен' front_tls_endpoint_ready {{ front_cdn_domain | quote }}
+# Домены CDN, которые сейчас стоят в профилях: владелец мог заменить домен без deploy
+# (vless-user domains replace), и тогда проверять нужно новый набор, а не список из
+# inventory. Первый - основной, следующие два - запасные, остальные ждут в очереди.
+front_cdn_names=({{ ([front_cdn_domain] + (front_spare_cdn_domains | default([]))) | map('quote') | join(' ') }})
+# Записи нет или она не читается - действует список из inventory.
+front_cdn_order="$({ jq -r --args '((.retired // {}) | keys) as $gone | (.order // []) as $order
+    | ($ARGS.positional - $gone) as $left | ($order | map(select(. as $name | $left | index($name) != null))) as $first
+    | ($first + ($left - $first))[]' "${front_cdn_names[@]}" \
+    <{{ front_vless_domain_order_path | default('/usr/local/etc/xray/vless-domains.json') | quote }}; } 2>/dev/null)" || front_cdn_order=''
+[[ -z "$front_cdn_order" ]] || mapfile -t front_cdn_names <<<"$front_cdn_order"
+check 'TLS endpoint CDN доступен' front_tls_endpoint_ready "${front_cdn_names[0]}"
 {% if front_xhttp_mode | default('packet-up') == 'packet-up' %}
 {% if front_replacement_state | default('active') == 'prepared' %}
 # До commit замены CDN origin по-прежнему указывает на старый FRONT
@@ -1944,22 +1954,22 @@ check 'аплинк packet-up без тела доходит до Xray ново�
 check 'аплинк packet-up без тела доходит до Xray восстановленного FRONT (напрямую)' \
     front_uplink_reaches_xray {{ front_origin_domain | quote }}
 check_minor 'аплинк packet-up через CDN доходит до Xray (GET без тела)' \
-    front_uplink_reaches_xray {{ front_cdn_domain | quote }}
+    front_uplink_reaches_xray "${front_cdn_names[0]}"
 {% else %}
 check 'аплинк packet-up через CDN доходит до Xray (GET без тела)' \
-    front_uplink_reaches_xray {{ front_cdn_domain | quote }}
+    front_uplink_reaches_xray "${front_cdn_names[0]}"
 {% endif %}
-{% if front_spare_cdn_auto | default(true) | bool %}
+{% if (front_spare_cdn_auto | default(true) | bool) and (front_spare_cdn_domains | default([]) | length > 0) %}
 # Запасной CDN в профиле AUTO: тот же пакет идёт через его домен на этот же
 # FRONT. Замечание, а не отказ: основной путь при этом работает, и сбой запасного
 # ресурса CDN не должен останавливать deploy. В холодном резерве
 # (front_spare_cdn_auto: false) проб нет вовсе: через запасной CDN не идёт ни
 # одного запроса, пока им не начали пользоваться. Домены, которые ждут в очереди
 # (третий и дальше), в профилях не стоят и тоже не опрашиваются.
-{% for spare_domain in (front_spare_cdn_domains | default([]))[:2] %}
-check_minor 'аплинк packet-up через запасной CDN доходит до Xray (GET без тела)' \
-    front_uplink_reaches_xray {{ spare_domain | quote }}
-{% endfor %}
+for spare_domain in "${front_cdn_names[@]:1:2}"; do
+    check_minor 'аплинк packet-up через запасной CDN доходит до Xray (GET без тела)' \
+        front_uplink_reaches_xray "$spare_domain"
+done
 {% endif %}
 {% endif %}
 {% endif %}

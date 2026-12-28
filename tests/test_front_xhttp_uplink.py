@@ -202,7 +202,7 @@ def xray_header_chunks(payload: bytes, chunk_size: int, key: str) -> dict[str, s
 def render_cdn_health_block(**overrides: object) -> str:
     """Рендерит ветвь CDN раздела FRONT шаблона health (до парного endif)."""
     source = HEALTH_TEMPLATE.read_text(encoding="utf-8")
-    start = source.index("{% if 'cdn' in front_access_modes %}\ncheck 'TLS endpoint CDN")
+    start = source.index("{% if 'cdn' in front_access_modes %}\n# Домены CDN, которые сейчас стоят в профилях")
     depth = 0
     end = None
     for match in re.finditer(r"\{%-?\s*(if|endif)\b[^%]*%\}", source[start:]):
@@ -490,7 +490,7 @@ class RenderedUplinkTests(unittest.TestCase):
 
     def test_health_probe_runs_only_for_cdn_in_packet_up(self) -> None:
         health = HEALTH_TEMPLATE.read_text(encoding="utf-8")
-        start = health.index("{% if 'cdn' in front_access_modes %}\ncheck 'TLS endpoint CDN")
+        start = health.index("{% if 'cdn' in front_access_modes %}\n# Домены CDN, которые сейчас стоят в профилях")
         # Функции пробы определены вне условия, чтобы ShellCheck в
         # tests/render-shell.yml проверял их и на direct-only примере.
         self.assertLess(health.index("front_uplink_probe_request() {"), start)
@@ -499,7 +499,10 @@ class RenderedUplinkTests(unittest.TestCase):
         self.assertIn("--config -", health)
 
         active = render_cdn_health_block()
-        self.assertIn("front_uplink_reaches_xray edge.example.invalid", active)
+        # Домен берётся из набора, который сейчас стоит в профилях: по умолчанию - из
+        # inventory, после vless-user domains replace - из записи на FRONT.
+        self.assertIn("front_cdn_names=(edge.example.invalid)\n", active)
+        self.assertIn('front_uplink_reaches_xray "${front_cdn_names[0]}"', active)
         self.assertNotIn("origin.example.invalid", active)
         explicit = render_cdn_health_block(front_replacement_state="active")
         self.assertEqual(explicit, active)
@@ -516,9 +519,9 @@ class RenderedUplinkTests(unittest.TestCase):
         # заголовках сорвал бы --replace-front. Проба идёт на origin нового.
         prepared = render_cdn_health_block(front_replacement_state="prepared")
         self.assertIn("front_uplink_reaches_xray origin.example.invalid", prepared)
-        self.assertNotIn("front_uplink_reaches_xray edge.example.invalid", prepared)
+        self.assertNotIn('front_uplink_reaches_xray "${front_cdn_names', prepared)
         # TLS endpoint самого CDN по-прежнему проверяется.
-        self.assertIn("front_tls_endpoint_ready edge.example.invalid", prepared)
+        self.assertIn('front_tls_endpoint_ready "${front_cdn_names[0]}"', prepared)
 
 
 @unittest.skipUnless(os.name == "posix", "менеджер vless-user использует fcntl и pwd")
