@@ -73,7 +73,8 @@ CONFIG = {
     "interface": {{ (exit_wan_interface | default('')) | to_json }},
     "ports": {{ ([ansible_port | default(22) | int, ssh_listen_port | default(ansible_port | default(22)) | int] | unique | list) | to_json }},
     "fail2ban_client": "/usr/bin/fail2ban-client",
-    "ufw": "/usr/sbin/ufw",
+    # Очередь запусков из роли security, а не сам /usr/sbin/ufw: запуск ждёт Fail2Ban.
+    "ufw": "/usr/local/sbin/ufw",
 }
 
 COMMAND_SECONDS = 60
@@ -350,9 +351,10 @@ def firewall_steps(address: str, remove: list[str]) -> list[tuple[list[str], str
 def change_firewall(address: str, remove: list[str]) -> tuple[list[str], list[str]]:
     """Прежнему адресу SSH разрешён без ограничения частоты; новому - так же.
 
-    ufw читает правила до того, как берёт блокировку. Если в ту же секунду
-    Fail2Ban ставит или снимает бан, одна из записей теряется. Поэтому правила
-    перечитываются после паузы, и потерянное делается заново.
+    ufw читает правила до того, как берёт блокировку. Запуски через очередь ждут
+    друг друга, но прямой вызов ufw из /usr/sbin её обходит, и одна из записей
+    теряется. Поэтому правила перечитываются после паузы, и потерянное делается
+    заново.
     """
     if not os.access(CONFIG["ufw"], os.X_OK) or not CONFIG["interface"]:
         return ["UFW: не настроен, правило не нужно."], []

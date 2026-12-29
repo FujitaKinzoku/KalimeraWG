@@ -142,6 +142,18 @@ class RoleTests(unittest.TestCase):
     def test_role_does_not_bypass_the_wrapper(self) -> None:
         self.assertNotIn(PACKAGED, (ROLE / "tasks" / "main.yml").read_text(encoding="utf-8"))
 
+    def test_nothing_on_the_servers_bypasses_the_wrapper(self) -> None:
+        # Запуск по полному пути не ждёт очереди и снова теряет чужие изменения.
+        # entry-address написана раньше обёртки и вызывала ufw именно так.
+        bypass = []
+        for path in sorted(item for folder in ("roles", "playbooks", "scripts") for item in (ROOT / folder).rglob("*")):
+            if not path.is_file() or path == WRAPPER or "__pycache__" in path.parts:
+                continue
+            for number, line in enumerate(path.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
+                if PACKAGED in line and not line.lstrip().startswith("#"):
+                    bypass.append(f"{path.relative_to(ROOT)}:{number}: {line.strip()}")
+        self.assertEqual(bypass, [])
+
     def test_wrapper_is_under_integrity_control(self) -> None:
         self.assertIn(INSTALLED, INTEGRITY.read_text(encoding="utf-8").splitlines())
 
