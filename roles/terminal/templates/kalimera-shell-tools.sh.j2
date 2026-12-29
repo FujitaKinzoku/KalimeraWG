@@ -86,6 +86,7 @@ if [[ $EUID -ne 0 && -x /usr/local/libexec/kalimera-admin-command ]]; then
     function client-direct { _kalimera_admin client-direct "$@"; }
     function domain-route { _kalimera_admin domain-route "$@"; }
     function soax-auto { _kalimera_admin soax-auto "$@"; }
+    function kalimera-domains { _kalimera_admin kalimera-domains "$@"; }
     # Команды FRONT и EXIT вводятся здесь же, заходить на эти серверы не нужно.
     # Просмотр идёт без пароля; изменения, профили и ссылки - с паролем sudo.
     # Какая это форма, говорит сама программа канала (classify).
@@ -135,6 +136,8 @@ if [[ $EUID -ne 0 && -x /usr/local/libexec/kalimera-admin-command ]]; then
 {% if awg_node_role | default('') != 'entry' %}
     function vless-user { _kalimera_admin vless-user "$@"; }
 {% endif %}
+    # На ENTRY шлюз отвечает, где эту команду вводить.
+    function entry-address { _kalimera_admin entry-address "$@"; }
     function awg-mobile { _kalimera_admin awg-mobile "$@"; }
     function awg-old { _kalimera_admin awg-old "$@"; }
     function dns-status { _kalimera_admin dns-status "$@"; }
@@ -161,9 +164,13 @@ if [[ $EUID -ne 0 && -x /usr/local/libexec/kalimera-admin-command ]]; then
                 _kalimera_admin_password kalimera-deploy "$@" ;;
             '--resume --replace-exit primary'|'--resume --replace-exit standby'|'--resume --replace-exit third')
                 _kalimera_admin_password kalimera-deploy "$@" ;;
+            '--resume --replace-exit primary --from-spares'|'--resume --replace-exit standby --from-spares'|'--resume --replace-exit third --from-spares')
+                _kalimera_admin_password kalimera-deploy "$@" ;;
             '--resume --restore-front')
                 _kalimera_admin_password kalimera-deploy "$@" ;;
             '--dns-api set'|'--dns-api remove')
+                _kalimera_admin_password kalimera-deploy "$@" ;;
+            '--domains add'|'--domains add '*|'--domains remove '*|'--spares add'|'--spares add '*|'--spares remove '*)
                 _kalimera_admin_password kalimera-deploy "$@" ;;
             # Несколько функций одним запуском, и среди них резервный EXIT: новый
             # сервер получает учётную запись, поэтому весь запуск идёт с паролем sudo.

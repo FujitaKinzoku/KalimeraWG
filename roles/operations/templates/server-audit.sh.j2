@@ -415,6 +415,18 @@ sensitive_modes_ok() {
 {{ transit_tls_config_dir | default('/etc/sing-box') }}/transit-third.json
 {% endif %}
 {% endif %}
+{% if transit_ssh_enabled | default(false) | bool %}
+{% set transit_ssh_secrets = transit_ssh_secret_dir | default(transit_tls_config_dir | default('/etc/sing-box')) %}
+{% if awg_node_role == 'exit' %}
+{{ transit_ssh_secrets }}/transit-ssh-server.json
+{{ transit_ssh_secrets }}/transit-ssh-host.key
+{% else %}
+{% for path in ['primary', 'standby'] + (['third'] if entry_third_exit_enabled | default(false) | bool else []) %}
+{{ transit_ssh_secrets }}/transit-ssh-{{ path }}.json
+{{ transit_ssh_secrets }}/transit-ssh-{{ path }}.key
+{% endfor %}
+{% endif %}
+{% endif %}
 {% if awg_node_role == 'entry' %}
 {{ entry_soax_auto_key_path | default((entry_soax_auto_secret_dir | default('/etc/kalimera-soax')) ~ '/api-key') }}
 {{ entry_soax_auto_password_path | default((entry_soax_auto_secret_dir | default('/etc/kalimera-soax')) ~ '/session-password') }}
@@ -634,6 +646,10 @@ unexpected_public_listeners() {
     # держит его открытым по запросу ENTRY.
     known_tcp="$known_tcp {{ transit_tls_port | default(443) | int }}"
 {% endif %}
+{% if transit_ssh_enabled | default(false) | bool %}
+    # Третий транспорт (SSH): порт отдельного sshd, на тех же условиях.
+    known_tcp="$known_tcp {{ transit_ssh_port | default(2222) | int }}"
+{% endif %}
 {% if exit_warp_enabled | default(false) | bool %}
     # Выход через WARP: интерфейс WireGuard до Cloudflare занимает постоянный
     # UDP-порт. Входящие на него закрыты UFW: ответы Cloudflare приходят как
@@ -651,6 +667,9 @@ unexpected_public_listeners() {
 {% set exit_outbound_units = [] %}
 {% if awg_node_role == 'exit' and (transit_tls_enabled | default(false) | bool) %}
 {% set _ = exit_outbound_units.append(transit_tls_service_name | default('kalimera-transit-tls.service')) %}
+{% endif %}
+{% if awg_node_role == 'exit' and (transit_ssh_enabled | default(false) | bool) %}
+{% set _ = exit_outbound_units.append(transit_ssh_relay_service_name | default('kalimera-transit-ssh-relay.service')) %}
 {% endif %}
 {% if awg_node_role == 'exit' and (exit_warp_enabled | default(false) | bool) and (exit_warp_masque_enabled | default(true) | bool) %}
 {% set _ = exit_outbound_units.append(exit_warp_masque_service_name | default('kalimera-exit-warp-masque.service')) %}

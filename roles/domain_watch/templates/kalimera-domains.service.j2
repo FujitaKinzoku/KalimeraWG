@@ -1,0 +1,28 @@
+[Unit]
+Description=KalimeraWG: какой домен CDN перестал работать у телефонов
+After=network-online.target {{ entry_routing_service_name | default('awg-entry-routing.service') }}
+Wants=network-online.target
+ConditionPathExists={{ domain_watch_config_dir }}/config.json
+
+[Service]
+Type=oneshot
+ExecStart={{ domain_watch_command_path }} tick
+User=root
+Group=root
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+# Состояние программы - в своём каталоге. Канал команд FRONT (kalimera-remote) держит
+# соединение в /run, а отметку «сервер отказал в ключе» пишет в каталог remote. Без права
+# на него отметки бы не было, и отвергнутый ключ повторялся бы каждые пять минут.
+ReadWritePaths=/run -{{ domain_watch_state_dir }} -{{ cascade_check_remote_ready_dir | default('/etc/kalimera/cascade-check/remote') }}
+ProtectClock=true
+ProtectControlGroups=true
+ProtectKernelModules=true
+RestrictRealtime=true
+SystemCallArchitectures=native
+UMask=0077
+# Запрос FRONT - до 90 с, проверки доменов - до 20 с каждая, сообщение - до 45 с;
+# в режиме «действует» ещё замена, до 270 с, и второй запрос.
+TimeoutStartSec=900

@@ -25,6 +25,14 @@ entry_legacy_exit_interface: awg1
 entry_awg_client_mode: modern
 entry_awg_client_mtu: 1380
 entry_awg0_listen_port: 443
+# Имя для запасного профиля AmneziaWG (kalimera-deploy --resume --enable-named-profile,
+# docs/operations.md): те же ключи, а в Endpoint вместо адреса ENTRY - имя, которое на
+# него указывает. Основной профиль остаётся с адресом: он работает без DNS. Запасной
+# нужен на случай, когда облако сменило адрес ENTRY: запись меняется в одном месте, и
+# конфиги на устройства заново передавать не нужно. Кто знает имя, узнаёт и новый адрес,
+# поэтому имя случайное, лежит в отдельном домене и нигде больше не используется. Пусто -
+# запасного профиля нет.
+entry_client_endpoint_name: ""
 awg3_transit_enabled: false
 # Резервный EXIT (docs/standby-exit.md): второй межсерверный туннель до другого
 # зарубежного сервера. Включает его установщик командой

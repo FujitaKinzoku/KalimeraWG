@@ -89,6 +89,30 @@ class DecisionTests(unittest.TestCase):
                 self.assertNotIn("kalimera-deploy --resume --skip-unreachable", text)
                 self.assertEqual("пропускает только резервный EXIT и FRONT" in text, allow)
 
+    def stopped(self, down: set[str]) -> str:
+        with self.assertRaises(SystemExit) as stop:
+            self.verify(down, False)
+        return str(stop.exception)
+
+    def test_silence_of_every_server_points_to_the_address_of_entry(self) -> None:
+        everyone = {"198.51.100.20", "198.51.100.40", "203.0.113.30"}
+        text = self.stopped(everyone)
+        self.assertIn("Не ответил ни один сервер каскада", text)
+        self.assertIn("entry-address allow НОВЫЙ_АДРЕС", text)
+        self.assertIn("kalimera-deploy --resume --entry-move", text)
+        for address in everyone:
+            self.assertNotIn("entry-address", self.stopped(everyone - {address}))
+
+    def test_quarantine_is_named_as_the_reason(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "quarantine.json"
+            path.write_text('{"primary": {"address": "198.51.100.20"}}', encoding="utf-8")
+            with mock.patch.object(MODULE, "EXIT_PATH_SCRIPT", path), \
+                    mock.patch.object(MODULE, "EXIT_PATH_QUARANTINE", path):
+                self.assertIn("Адрес 198.51.100.20 в карантине: ENTRY к нему не обращается. Вернуть: exit-path "
+                              "quarantine off", self.stopped({"198.51.100.20"}))
+                self.assertNotIn("карантин", self.stopped({"198.51.100.40"}))
+
     def test_a_single_exit_is_the_primary_even_if_it_is_the_only_one(self) -> None:
         hosts = copy.deepcopy(HOSTS)
         del hosts["all"]["children"]["exit"]["hosts"]["exit-standby-managed"]
@@ -319,12 +343,15 @@ class GatewayTests(unittest.TestCase):
     def test_gateway_allows_only_the_plain_resume_with_the_key(self) -> None:
         gateway = screen.GATEWAY.read_text(encoding="utf-8")
         self.assertIn("            '--resume --skip-unreachable') ;;", gateway)
-        # Кроме обычного применения ключ сочетается только с запуском через туннель.
+        # Кроме обычного применения ключ сочетается только с запуском через туннель и с
+        # переездом на новый адрес ENTRY: не ответивший FRONT или запасной EXIT переезд не держит.
         self.assertIn("            '--resume --via-tunnel --skip-unreachable'|'--resume --skip-unreachable --via-tunnel') ;;",
                       gateway)
         self.assertEqual([line.strip() for line in gateway.splitlines()
                           if "--skip-unreachable" in line and not line.lstrip().startswith("#")],
-                         ["'--resume --skip-unreachable') ;;",
+                         ["'--resume --entry-move'|'--resume --entry-move --skip-unreachable'|"
+                          "'--resume --skip-unreachable --entry-move') ;;",
+                          "'--resume --skip-unreachable') ;;",
                           "'--resume --via-tunnel --skip-unreachable'|'--resume --skip-unreachable --via-tunnel') ;;"])
         self.assertIn("--skip-unreachable", screen.gateway_deploy_flags())
         names = screen.Server("entry").names()
@@ -407,6 +434,8 @@ class PlaybookTests(unittest.TestCase):
     # Переменные inventory и умолчания ролей: известны Ansible и без самого сервера.
     INVENTORY_VARIABLES = {
         "ansible_host", "ansible_port", "ssh_listen_port", "runtime_secrets_advertise_ipv4", "security_admin_user",
+        # local только у ENTRY, когда каскадом управляют с него.
+        "ansible_connection",
         "security_interserver_listen_port", "exit_awg_subnet", "exit_awg_interface", "exit_standby",
         # Какой это резерв: standby или third (третий EXIT); пишет установщик.
         "exit_path_name",

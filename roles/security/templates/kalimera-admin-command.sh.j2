@@ -69,7 +69,7 @@ view_form() {
         'transport-guard '|'transport-guard status'|'transport-guard status --json') return 0 ;;
         'reverse-probe '|'reverse-probe status'|'reverse-probe status --json'|'reverse-probe status --report') return 0 ;;
         'exit-warp '|'exit-warp status'|'exit-warp status --json'|'exit-warp status --report'|'exit-warp check') return 0 ;;
-        'exit-path '|'exit-path status'|'exit-path status --json'|'exit-path status --report') return 0 ;;
+        'exit-path '|'exit-path status'|'exit-path status --json'|'exit-path status --report'|'exit-path warp'|'exit-path quarantine') return 0 ;;
         # Проверка туннеля холодного резерва и замер скорости путь трафика не меняют.
         'exit-path check'*|'exit-path speed'*)
             [[ "$form" =~ ^(check|speed)(\ (primary|standby|third))?$ ||
@@ -96,6 +96,9 @@ view_form() {
         'client-direct '|'client-direct list') return 0 ;;
         'client-direct show '*) [[ "$form" =~ ^show\ [a-z][a-z-]{0,19}$ ]] && return 0 ;;
         'vless-user list'|'vless-user list --json'|'vless-user status'|'vless-user status --json'|'vless-user profiles') return 0 ;;
+        'vless-user domains'|'vless-user domains --json') return 0 ;;
+        # Проверка молчащих доменов CDN с ENTRY и через туннель ничего не меняет.
+        'kalimera-domains '|'kalimera-domains status'|'kalimera-domains check') return 0 ;;
         'vless-user bucket'|'vless-user bucket status'|'vless-user bucket window') return 0 ;;
         'vless-user announce'|'vless-user announce show') return 0 ;;
         'vless-user route --json '*) view_domains "${@:3}" && return 0 ;;
@@ -110,10 +113,16 @@ view_form() {
         'fail2ban-client status'|'fail2ban-client status sshd') return 0 ;;
         'kalimera-deploy --summary'|'kalimera-deploy --attach'|'kalimera-deploy --journal') return 0 ;;
         'kalimera-deploy --dns-api'|'kalimera-deploy --dns-api check') return 0 ;;
+        # Запас доменов CDN: показ списка и проверка доменов inventory не меняют.
+        'kalimera-deploy --domains'|'kalimera-deploy --domains list'|'kalimera-deploy --domains check') return 0 ;;
+        'kalimera-deploy --spares'|'kalimera-deploy --spares list'|'kalimera-deploy --spares check') return 0 ;;
+        # Проверка готовности к смене адреса ENTRY: опрашивает серверы, ничего не меняет.
+        'kalimera-deploy --entry-move-check') return 0 ;;
         # Без --yes команда показывает порядок и проверяет серверы, не перезагружая.
         'cascade-reboot '|'cascade-reboot status') return 0 ;;
         'maintenance-time show') return 0 ;;
 {% if awg_node_role != 'entry' %}
+        'entry-address '|'entry-address status') return 0 ;;
         # Копия зашифрована ключом восстановления, которого на этом сервере нет.
         # После потери ENTRY владелец забирает её одним SSH-ключом: пароли sudo
         # серверов лежат внутри самой копии.
@@ -282,7 +291,7 @@ case "$command_name" in
         for argument in "$@"; do
             case "$argument" in
                 tick|speed-run|--config|--config=*)
-                    echo 'Разрешено: exit-path status, use ПУТЬ, prefer ПУТЬ|auto, auto, works ПУТЬ|off, drill [ПУТЬ], retest, transport-drill, speed, check; ПУТЬ - primary, standby или third' >&2
+                    echo 'Разрешено: exit-path status, use ПУТЬ, prefer ПУТЬ|auto, auto, works ПУТЬ|off, drill [ПУТЬ], retest, transport-drill, speed, check, warp [off|advise|act], quarantine [ПУТЬ|off]; ПУТЬ - primary, standby или third' >&2
                     exit 2
                     ;;
             esac
@@ -456,7 +465,7 @@ case "$command_name" in
         # «vless-user -- client-direct-receive» не должна зависеть от версии.
         for argument in "$@"; do
             if [[ "$argument" == client-direct-receive ]]; then
-                echo 'Разрешено: vless-user list, status, profiles, create, export, auto, subscription, bundle, bundle-import, direct, route, bucket, announce, delete' >&2
+                echo 'Разрешено: vless-user list, status, domains, profiles, create, export, auto, subscription, bundle, bundle-import, direct, route, bucket, announce, delete' >&2
                 exit 2
             fi
         done
@@ -481,6 +490,22 @@ case "$command_name" in
         echo 'Разрешено: soax-auto status, run, rotate, balance [--refresh], locations [--region КОД [--city КОД]]' >&2
         exit 2
         ;;
+    kalimera-domains)
+        # Служебные формы (tick и --report) вызывают таймер и cascade-check, от root.
+        if [[ $# -le 1 && "${1:-status}" =~ ^(status|check|on|off|advise|act)$ ]]; then
+            executable={{ domain_watch_command_path | default('/usr/local/sbin/kalimera-domains') | quote }}
+            [[ -x "$executable" ]] || { echo 'Команда kalimera-domains не установлена на этом сервере: она есть на ENTRY каскада, где в профиле -AUTO больше одного домена (kalimera-deploy --resume --enable-spare-cdn).' >&2; exit 127; }
+            view_or_password "$@"
+            if [[ "${1:-status}" == @(status|check) && -t 1 && "${TERM:-dumb}" != dumb && -x /usr/local/sbin/kalimera-status ]]; then
+                set +e
+                "$executable" "$@" | /usr/local/sbin/kalimera-status --render 'домены CDN у телефонов'
+                exit "${PIPESTATUS[0]}"
+            fi
+            decorated "$executable" "$@"
+        fi
+        echo 'Разрешено: kalimera-domains status, check, on, off, advise, act' >&2
+        exit 2
+        ;;
     telegram-test)
         if [[ $# -ne 0 ]]; then
             echo 'Разрешено: telegram-test (без аргументов)' >&2
@@ -491,6 +516,29 @@ case "$command_name" in
         # Проверка отправляет сообщение в Telegram: это действие, а не просмотр.
         view_or_password
         exec "$executable"
+        ;;
+    entry-address)
+{% if awg_node_role == 'entry' %}
+        echo 'entry-address выполняется на EXIT и FRONT: там записано, с какого адреса принимать ключи ENTRY.' >&2
+        exit 2
+{% else %}
+        # Допуск нового адреса ENTRY. Адрес сверяет и программа: здесь отсекается
+        # только то, что адресом IPv4 быть не может.
+        if [[ $# -eq 0 ]] || [[ $# -eq 1 && ( $1 == status || $1 == cancel ) ]] ||
+            [[ $# -eq 2 && $1 == allow && $2 =~ ^[0-9]{1,3}([.][0-9]{1,3}){3}$ ]]; then
+            executable=/usr/local/sbin/entry-address
+            [[ -x "$executable" ]] || { echo 'Команда entry-address не установлена на этом сервере: на ENTRY kalimera-deploy --resume' >&2; exit 127; }
+            view_or_password "$@"
+            if [[ "${1:-status}" == status && -t 1 && "${TERM:-dumb}" != dumb && -x /usr/local/sbin/kalimera-status ]]; then
+                set +e
+                "$executable" | /usr/local/sbin/kalimera-status --render 'адрес ENTRY'
+                exit "${PIPESTATUS[0]}"
+            fi
+            decorated "$executable" "$@"
+        fi
+        echo 'Разрешено: entry-address status, entry-address allow АДРЕС, entry-address cancel' >&2
+        exit 2
+{% endif %}
         ;;
     kalimera-status|kalimera-test|awg-health|server-audit|maintenance|update-all|vpn-user|awg-mobile|awg-old|dns-status|dot-switch|doh-switch|reality-dest-switch|ru-domain|se-domain|entry-domain|proxy-domain|warp-bypass|proxy-address|ru-proxy|ru-proxy-set|ru-direct-ports|domain-route|f2b-reset|ssh-key-audit|kalimera-secretctl|self-heal|cascade-check|kalimera-updates)
         executable="/usr/local/sbin/$command_name"
@@ -569,11 +617,14 @@ case "$command_name" in
             # (строка выше) установщик спрашивает, какой сервер заменяется.
             '--resume --replace-exit primary'|'--resume --replace-exit standby'|'--resume --replace-exit third')
                 password_only "kalimera-deploy $*" ;;
+            # То же с сервером из запаса: вопросов о нём нет, пароль sudo нужен.
+            '--resume --replace-exit primary --from-spares'|'--resume --replace-exit standby --from-spares'|'--resume --replace-exit third --from-spares')
+                password_only "kalimera-deploy $*" ;;
             # Восстановление FRONT на новом сервере из копии на ENTRY: новый сервер
             # получает пользователей, ссылки подписки и сертификат прежнего.
             '--resume --restore-front')
                 password_only "kalimera-deploy $*" ;;
-            '--resume'|'--resume --update-components'|'--resume --update-amneziawg'|'--resume --update-xray'|'--resume --update-sing-box'|'--resume --rotate-front-disguise'|'--resume --commit-front-replacement'|'--resume --rollback-front-replacement'|'--resume --enable-ru-proxy'|'--resume --disable-ru-proxy'|'--resume --enable-telegram'|'--resume --disable-telegram'|'--resume --disable-standby-exit'|'--resume --disable-third-exit'|'--resume --enable-dns-via-exit'|'--resume --disable-dns-via-exit'|'--resume --enable-fallback-transport'|'--resume --disable-fallback-transport'|'--resume --enable-loss-switch'|'--resume --disable-loss-switch'|'--resume --enable-fastest-path'|'--resume --disable-fastest-path'|'--resume --enable-cold-standby'|'--resume --disable-cold-standby'|'--resume --enable-front-site'|'--resume --disable-front-site'|'--resume --enable-spare-cdn'|'--resume --disable-spare-cdn'|'--resume --enable-bucket-channel'|'--resume --disable-bucket-channel'|'--resume --enable-size-masking'|'--resume --disable-size-masking'|'--resume --enable-dns-signature'|'--resume --disable-dns-signature'|'--resume --enable-exit-warp'|'--resume --disable-exit-warp'|'--resume --enable-warp-zero-trust'|'--resume --disable-warp-zero-trust'|'--resume --enable-reverse-probe'|'--resume --disable-reverse-probe'|'--resume --enable-soax-auto'|'--resume --disable-soax-auto'|'--resume --enable-proxy-refusal-fallback'|'--resume --disable-proxy-refusal-fallback'|'--summary'|'--terminal-only') ;;
+            '--resume'|'--resume --update-components'|'--resume --update-amneziawg'|'--resume --update-xray'|'--resume --update-sing-box'|'--resume --rotate-front-disguise'|'--resume --commit-front-replacement'|'--resume --rollback-front-replacement'|'--resume --enable-ru-proxy'|'--resume --disable-ru-proxy'|'--resume --enable-telegram'|'--resume --disable-telegram'|'--resume --disable-standby-exit'|'--resume --disable-third-exit'|'--resume --enable-dns-via-exit'|'--resume --disable-dns-via-exit'|'--resume --enable-fallback-transport'|'--resume --disable-fallback-transport'|'--resume --enable-ssh-transport'|'--resume --disable-ssh-transport'|'--resume --enable-loss-switch'|'--resume --disable-loss-switch'|'--resume --enable-fastest-path'|'--resume --disable-fastest-path'|'--resume --enable-cold-standby'|'--resume --disable-cold-standby'|'--resume --enable-front-site'|'--resume --disable-front-site'|'--resume --enable-spare-cdn'|'--resume --disable-spare-cdn'|'--resume --enable-bucket-channel'|'--resume --disable-bucket-channel'|'--resume --enable-named-profile'|'--resume --disable-named-profile'|'--resume --enable-size-masking'|'--resume --disable-size-masking'|'--resume --enable-dns-signature'|'--resume --disable-dns-signature'|'--resume --enable-exit-warp'|'--resume --disable-exit-warp'|'--resume --enable-warp-zero-trust'|'--resume --disable-warp-zero-trust'|'--resume --enable-reverse-probe'|'--resume --disable-reverse-probe'|'--resume --enable-soax-auto'|'--resume --disable-soax-auto'|'--resume --enable-proxy-refusal-fallback'|'--resume --disable-proxy-refusal-fallback'|'--summary'|'--terminal-only') ;;
             # Ключ API провайдера DNS: с ним установщик сам меняет A-записи при замене
             # сервера. Сохранить или удалить ключ - значит решить, кто меняет записи
             # зоны владельца: только с паролем sudo. Показ состояния и проверка ключа
@@ -581,6 +632,34 @@ case "$command_name" in
             '--dns-api set'|'--dns-api remove')
                 password_only "kalimera-deploy $*" ;;
             '--dns-api'|'--dns-api check') ;;
+            # Запас доменов CDN. Принятый домен попадает в профили телефонов: добавить или
+            # убрать его можно только с паролем sudo. Показ и проверка ничего не меняют.
+            '--domains'|'--domains list'|'--domains check') ;;
+            '--domains add')
+                password_only "kalimera-deploy $*" ;;
+            '--domains add '*|'--domains remove '*)
+                [[ $# -eq 3 && "$3" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?[.]?$ ]] || {
+                    echo 'Разрешено: kalimera-deploy --domains [list|check|add ДОМЕН|remove ДОМЕН]' >&2
+                    exit 2
+                }
+                password_only "kalimera-deploy $*" ;;
+            # Запас серверов EXIT. Принятый сервер замена поставит в каскад без вопросов:
+            # добавить или убрать его можно только с паролем sudo. Проверка на серверах
+            # ничего не меняет.
+            '--spares'|'--spares list'|'--spares check') ;;
+            '--spares add')
+                password_only "kalimera-deploy $*" ;;
+            '--spares add '*|'--spares remove '*)
+                [[ $# -eq 3 && "$3" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$ ]] || {
+                    echo 'Разрешено: kalimera-deploy --spares [list|check|add [АДРЕС]|remove АДРЕС]' >&2
+                    exit 2
+                }
+                password_only "kalimera-deploy $*" ;;
+            # Облако сменило адрес ENTRY: проверка готовности заранее и перевод каскада.
+            # Новый адрес команда не спрашивает, а узнаёт у EXIT и FRONT, куда его
+            # допустил владелец.
+            '--entry-move-check') ;;
+            '--resume --entry-move'|'--resume --entry-move --skip-unreachable'|'--resume --skip-unreachable --entry-move') ;;
             # Только чтение: состояние идущего или последнего deploy, его ход и итог.
             '--attach') ;;
             # Только чтение: журнал операций контроллера и ревизия конфигурации.
@@ -603,13 +682,13 @@ case "$command_name" in
                 # компонентов, операции FRONT и --replace-exit в такой запуск не входят.
                 # Если среди команд есть та, что одна требует пароль sudo, его требует
                 # и весь запуск. Сочетаются ли команды между собой, проверяет установщик.
-                deploy_allowed='Разрешено: kalimera-deploy --resume, обновления компонентов, операции FRONT, --enable-ru-proxy, --disable-ru-proxy, --enable-telegram, --disable-telegram, --enable-standby-exit, --disable-standby-exit, --enable-third-exit, --disable-third-exit, --replace-exit, --enable-dns-via-exit, --disable-dns-via-exit, --enable-fallback-transport, --disable-fallback-transport, --enable-loss-switch, --disable-loss-switch, --enable-fastest-path, --disable-fastest-path, --enable-cold-standby, --disable-cold-standby, --enable-front-site, --disable-front-site, --enable-spare-cdn, --disable-spare-cdn, --enable-bucket-channel, --disable-bucket-channel, --enable-size-masking, --disable-size-masking, --enable-dns-signature, --disable-dns-signature, --enable-exit-warp, --disable-exit-warp, --enable-warp-zero-trust, --disable-warp-zero-trust, --enable-reverse-probe, --disable-reverse-probe, --enable-soax-auto, --disable-soax-auto, --enable-proxy-refusal-fallback, --disable-proxy-refusal-fallback, --summary, --terminal-only или --attach. Команды --enable-... и --disable-... можно указывать вместе, например: kalimera-deploy --resume --enable-exit-warp --enable-reverse-probe'
+                deploy_allowed='Разрешено: kalimera-deploy --resume, обновления компонентов, операции FRONT, --enable-ru-proxy, --disable-ru-proxy, --enable-telegram, --disable-telegram, --enable-standby-exit, --disable-standby-exit, --enable-third-exit, --disable-third-exit, --replace-exit, --enable-dns-via-exit, --disable-dns-via-exit, --enable-fallback-transport, --disable-fallback-transport, --enable-ssh-transport, --disable-ssh-transport, --enable-loss-switch, --disable-loss-switch, --enable-fastest-path, --disable-fastest-path, --enable-cold-standby, --disable-cold-standby, --enable-front-site, --disable-front-site, --enable-spare-cdn, --disable-spare-cdn, --enable-bucket-channel, --disable-bucket-channel, --enable-named-profile, --disable-named-profile, --enable-size-masking, --disable-size-masking, --enable-dns-signature, --disable-dns-signature, --enable-exit-warp, --disable-exit-warp, --enable-warp-zero-trust, --disable-warp-zero-trust, --enable-reverse-probe, --disable-reverse-probe, --enable-soax-auto, --disable-soax-auto, --enable-proxy-refusal-fallback, --disable-proxy-refusal-fallback, --entry-move, --entry-move-check, --domains, --spares, --summary, --terminal-only или --attach. Команды --enable-... и --disable-... можно указывать вместе, например: kalimera-deploy --resume --enable-exit-warp --enable-reverse-probe'
                 [[ $# -ge 3 && $1 == '--resume' ]] || { echo "$deploy_allowed" >&2; exit 2; }
                 deploy_needs_password=0
                 for deploy_flag in "${@:2}"; do
                     case "$deploy_flag" in
                         --enable-standby-exit|--enable-third-exit) deploy_needs_password=1 ;;
-                        --disable-standby-exit|--disable-third-exit|--enable-ru-proxy|--disable-ru-proxy|--enable-telegram|--disable-telegram|--enable-dns-via-exit|--disable-dns-via-exit|--enable-fallback-transport|--disable-fallback-transport|--enable-loss-switch|--disable-loss-switch|--enable-fastest-path|--disable-fastest-path|--enable-cold-standby|--disable-cold-standby|--enable-front-site|--disable-front-site|--enable-spare-cdn|--disable-spare-cdn|--enable-bucket-channel|--disable-bucket-channel|--enable-size-masking|--disable-size-masking|--enable-dns-signature|--disable-dns-signature|--enable-exit-warp|--disable-exit-warp|--enable-warp-zero-trust|--disable-warp-zero-trust|--enable-reverse-probe|--disable-reverse-probe|--enable-soax-auto|--disable-soax-auto|--enable-proxy-refusal-fallback|--disable-proxy-refusal-fallback) ;;
+                        --disable-standby-exit|--disable-third-exit|--enable-ru-proxy|--disable-ru-proxy|--enable-telegram|--disable-telegram|--enable-dns-via-exit|--disable-dns-via-exit|--enable-fallback-transport|--disable-fallback-transport|--enable-ssh-transport|--disable-ssh-transport|--enable-loss-switch|--disable-loss-switch|--enable-fastest-path|--disable-fastest-path|--enable-cold-standby|--disable-cold-standby|--enable-front-site|--disable-front-site|--enable-spare-cdn|--disable-spare-cdn|--enable-bucket-channel|--disable-bucket-channel|--enable-named-profile|--disable-named-profile|--enable-size-masking|--disable-size-masking|--enable-dns-signature|--disable-dns-signature|--enable-exit-warp|--disable-exit-warp|--enable-warp-zero-trust|--disable-warp-zero-trust|--enable-reverse-probe|--disable-reverse-probe|--enable-soax-auto|--disable-soax-auto|--enable-proxy-refusal-fallback|--disable-proxy-refusal-fallback) ;;
                         *) echo "$deploy_allowed" >&2; exit 2 ;;
                     esac
                 done

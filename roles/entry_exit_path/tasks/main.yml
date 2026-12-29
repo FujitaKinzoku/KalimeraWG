@@ -49,13 +49,14 @@
       - >-
         (security_liveness_port | default(4434) | int) not in
         [ssh_listen_port | default(22) | int, ansible_port | default(22) | int,
-         transit_tls_port | default(443) | int]
+         transit_tls_port | default(443) | int,
+         (transit_ssh_port | default(2222) | int) if (transit_ssh_enabled | default(false) | bool) else 0]
     fail_msg: >-
       Параметры причины отказа и смены исходного порта заданы неверно.
       entry_exit_path_source_port_range - список из двух портов, от 1024 до
       65535, первый меньше второго, например [21000, 32000]. Повтор смены порта -
       больше 420 секунд. security_liveness_port - от 1 до 65535 и не порт SSH и
-      не порт запасного транспорта.
+      не порт запасного транспорта (TLS или SSH).
   when: entry_standby_exit_enabled | default(false) | bool
 
 # Сроки смены транспорта туннеля. Неверное значение программа заменила бы
@@ -294,8 +295,14 @@
     # И предпочитаемый путь (exit-path prefer): без резервного EXIT выбирать не
     # из чего, а вновь подключённый сервер начинает резервом, как при установке.
     - "{{ entry_exit_path_mode_file | dirname }}/prefer"
+    # И режим выбора пути по WARP (exit-path warp) с его журналом.
+    - "{{ entry_exit_path_mode_file | dirname }}/warp"
+    - "{{ entry_exit_path_mode_file | dirname }}/warp-log.json"
     # И отметка плановых работ (exit-path works): уводить трафик больше некуда.
     - "{{ entry_exit_path_mode_file | dirname }}/works"
+    # И карантин (exit-path quarantine): если тот же сервер подключат снова, старая
+    # запись закрыла бы ENTRY доступ к нему посреди установки.
+    - "{{ entry_exit_path_mode_file | dirname }}/quarantine.json"
     # И последний путь самого быстрого пути с туннелем для маршрута после
     # перезагрузки: без резервного EXIT путь один.
     - "{{ entry_exit_path_mode_file | dirname }}/last"

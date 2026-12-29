@@ -23,6 +23,7 @@ managed_files() {
 /etc/fail2ban/jail.d/zz-awg-sshd.local
 /etc/ssh/sshd_config.d/00-awg-managed.conf
 /etc/profile.d/kalimera-shell-tools.sh
+/usr/local/sbin/ufw
 /usr/local/sbin/awg-health
 /usr/local/sbin/kalimera-test
 /usr/local/sbin/kalimera-report
@@ -33,6 +34,7 @@ managed_files() {
 /usr/local/sbin/maintenance
 /usr/local/sbin/update-all
 /usr/local/sbin/ssh-key-audit
+/usr/local/sbin/entry-address
 {{ kalimera_updates_path | default('/usr/local/sbin/kalimera-updates') }}
 /etc/systemd/system/kalimera-updates.service
 /etc/systemd/system/kalimera-updates.timer
@@ -125,6 +127,9 @@ managed_files() {
 /etc/systemd/system/{{ front_tunnel_subscription_seen_unit | default('kalimera-front-subscription-seen') }}.socket
 /etc/systemd/system/{{ front_tunnel_subscription_seen_unit | default('kalimera-front-subscription-seen') }}.service
 {{ front_tunnel_subscription_seen_path | default('/usr/local/libexec/kalimera-front-subscription-seen') }}
+/etc/systemd/system/{{ front_domain_sensor_unit | default('kalimera-front-domain-sensor') }}.socket
+/etc/systemd/system/{{ front_domain_sensor_unit | default('kalimera-front-domain-sensor') }}.service
+{{ front_domain_sensor_path | default('/usr/local/libexec/kalimera-front-domain-sensor') }}
 {{ front_nginx_site_path | default('/etc/nginx/sites-available/front-relay.conf') }}
 /etc/letsencrypt/renewal-hooks/deploy/90-kalimerawg-front
 {{ front_site_command_path | default('/usr/local/libexec/kalimera-front-site') }}
@@ -156,6 +161,14 @@ managed_files() {
 {{ exit_reverse_probe_config_dir | default('/etc/kalimera-reverse-probe') }}/config.json
 /etc/systemd/system/{{ exit_reverse_probe_service_name | default('kalimera-reverse-probe.service') }}
 /etc/systemd/system/{{ exit_reverse_probe_timer_name | default('kalimera-reverse-probe.timer') }}
+{% endif %}
+{# Наблюдение за доменами CDN: файлы есть, только пока оно включено
+   (domain_watch_active роли domain_watch). #}
+{% if awg_node_role == 'entry' and (domain_watch_active | default(false) | bool) %}
+{{ domain_watch_command_path | default('/usr/local/sbin/kalimera-domains') }}
+{{ domain_watch_config_dir | default('/etc/kalimera-domains') }}/config.json
+/etc/systemd/system/{{ domain_watch_service_name | default('kalimera-domains.service') }}
+/etc/systemd/system/{{ domain_watch_timer_name | default('kalimera-domains.timer') }}
 {% endif %}
 {# Ключ API SOAX сюда не входит: он меняется при --enable-soax-auto, а его
    права проверяет server-audit. #}

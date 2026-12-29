@@ -1,0 +1,142 @@
+---
+# Облако сменило публичный адрес ENTRY (kalimera-deploy --resume --entry-move).
+# Новый адрес уже записан в inventory, а EXIT и FRONT ещё живут с прежним: порты
+# туннеля на EXIT новому адресу закрыты, Xray на FRONT подключается по старому.
+# Полное применение доходит до EXIT и FRONT последними, и всё это время каскад
+# стоял бы. Здесь меняется только то, без чего нет связи; остальное приводит в
+# порядок site.yml, который идёт следом. Повторный запуск ничего не меняет.
+#
+# entry_move_previous - прежние адреса ENTRY через запятую.
+# Ошибка на одном EXIT остальным серверам не мешает: связь вернётся через них.
+- name: Порты туннеля на EXIT для нового адреса ENTRY
+  hosts: exit
+  gather_facts: false
+  pre_tasks:
+    - name: Граница сведений, полученных с серверов
+      ansible.builtin.include_tasks: tasks/fact-boundary.yml
+  tasks:
+    - name: Определение внешнего интерфейса EXIT
+      ansible.builtin.shell: |
+        set -Eeuo pipefail
+        ip -4 route show default |
+          awk '!found {for (i = 1; i < NF; i++) if ($i == "dev") {print $(i + 1); found = 1; break}}'
+      args:
+        executable: /bin/bash
+      register: entry_move_wan_probe
+      changed_when: false
+      when: exit_wan_interface | default('auto') in ['auto', '']
+
+    # Правило то же, что ставит роль security: полное применение его не меняет.
+    - name: Доступ нового адреса ENTRY к порту туннеля
+      community.general.ufw:
+        rule: allow
+        port: "{{ security_interserver_listen_port }}"
+        proto: udp
+        interface: >-
+          {{ (entry_move_wan_probe.stdout | default('') | trim)
+             if exit_wan_interface | default('auto') in ['auto', ''] else exit_wan_interface }}
+        direction: in
+        from_ip: "{{ security_interserver_peer_ipv4 }}"
+        comment: Изолированный межсерверный AWG
+
+    # Порт запасного транспорта открывает не UFW, а сторож, и только адресу из
+    # своих настроек. Если туннель сейчас идёт внутри TLS, без этого шага связи не
+    # будет: прямой путь потому и оставлен, что закрыт.
+    - name: Поиск настроек сторожа транспорта
+      ansible.builtin.stat:
+        path: "{{ transport_guard_config_dir | default('/etc/kalimera-transport') }}/config.json"
+      register: entry_move_guard_file
+      when: transit_tls_enabled | default(false) | bool
+
+    - name: Новый адрес ENTRY в настройках сторожа транспорта
+      ansible.builtin.replace:
+        path: "{{ transport_guard_config_dir | default('/etc/kalimera-transport') }}/config.json"
+        regexp: '"peer_ipv4":(\s*)"[^"]*"'
+        replace: '"peer_ipv4":\1"{{ security_interserver_peer_ipv4 }}"'
+      register: entry_move_guard
+      when: (entry_move_guard_file.stat | default({})).exists | default(false)
+
+    - name: Правила сторожа транспорта для нового адреса ENTRY
+      ansible.builtin.command:
+        argv: ["{{ transport_guard_script_path | default('/usr/local/sbin/kalimera-transport-guard') }}", tick]
+      changed_when: true
+      when: entry_move_guard is changed
+
+- name: Новый адрес ENTRY в Xray на FRONT
+  hosts: front
+  gather_facts: false
+  any_errors_fatal: true
+  pre_tasks:
+    - name: Граница сведений, полученных с серверов
+      ansible.builtin.include_tasks: tasks/fact-boundary.yml
+  tasks:
+    # Три файла: из базового vless-user собирает рабочий при каждом изменении
+    # пользователей, третий - у службы аварийного канала через бакет.
+    - name: Поиск конфигураций Xray
+      ansible.builtin.stat:
+        path: "{{ item }}"
+      loop:
+        - "{{ front_xray_base_config_path | default('/usr/local/etc/xray/config.base.json') }}"
+        - "{{ front_xray_config_path | default('/usr/local/etc/xray/config.json') }}"
+        - "{{ front_bucket_config_path | default('/usr/local/etc/xray/bucket.json') }}"
+      register: entry_move_xray_files
+
+    # Если FRONT подключается к ENTRY по имени, адреса в файлах нет и ничего не
+    # меняется: достаточно A-записи.
+    - name: Замена прежнего адреса ENTRY в конфигурациях Xray
+      ansible.builtin.replace:
+        path: "{{ item.item }}"
+        regexp: >-
+          "address":(\s*)"(?:{{ entry_move_previous.split(',') | map('regex_escape') | join('|') }})"
+        replace: >-
+          "address":\1"{{ hostvars[groups['entry'][0]].entry_public_endpoint }}"
+      loop: "{{ entry_move_xray_files.results | selectattr('stat.exists') | list }}"
+      loop_control:
+        label: "{{ item.item | basename }}"
+      register: entry_move_xray
+      no_log: true
+
+    - name: Проверка конфигурации Xray с новым адресом ENTRY
+      ansible.builtin.command:
+        argv:
+          - "{{ front_xray_binary_path | default('/usr/local/bin/xray') }}"
+          - run
+          - -test
+          - -c
+          - "{{ front_xray_config_path | default('/usr/local/etc/xray/config.json') }}"
+      changed_when: false
+      when: entry_move_xray is changed
+
+    # try-restart: служба канала через бакет обычно остановлена и должна такой
+    # остаться. Основной Xray, который не запущен, запустит полное применение.
+    - name: Перезапуск работающих служб Xray
+      ansible.builtin.command:
+        argv: [systemctl, try-restart, "{{ item }}"]
+      loop:
+        - "{{ front_xray_service_name | default('xray.service') }}"
+        - "{{ front_bucket_service_name | default('kalimera-bucket.service') }}"
+      changed_when: true
+      failed_when: false
+      when: entry_move_xray is changed
+
+    # Конфигурации лежат в tmpfs хранилища секретов: без записи в пакет
+    # перезагрузка вернула бы прежний адрес.
+    - name: Сохранение нового адреса в зашифрованном пакете
+      ansible.builtin.command:
+        argv: ["{{ runtime_secrets_ctl_path | default('/usr/local/sbin/kalimera-secretctl') }}", seal]
+      args:
+        removes: "{{ runtime_secrets_ctl_path | default('/usr/local/sbin/kalimera-secretctl') }}"
+      changed_when: true
+      no_log: true
+      when:
+        - entry_move_xray is changed
+        - runtime_secrets_enabled | default(false) | bool
+
+    - name: Обновление контрольных сумм после смены адреса
+      ansible.builtin.command:
+        argv: [/usr/local/sbin/awg-managed-integrity, seal]
+      args:
+        removes: /usr/local/sbin/awg-managed-integrity
+      changed_when: false
+      no_log: true
+      when: entry_move_xray is changed

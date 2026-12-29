@@ -528,6 +528,8 @@ def needs_password(argv: list, entry: bool = True) -> bool:
         return True
     if argv[:2] == ["kalimera-deploy", "--dns-api"]:
         return argv[2:3] in (["set"], ["remove"])
+    if argv[:2] in (["kalimera-deploy", "--domains"], ["kalimera-deploy", "--spares"]):
+        return argv[2:3] in (["add"], ["remove"])
     if argv[:2] == ["kalimera-deploy", "--resume"]:
         return any(flag in ("--replace-front", "--restore-front", "--enable-standby-exit", "--enable-third-exit",
                             "--replace-exit")
@@ -1163,7 +1165,7 @@ class Menu:
                            walk(vless_device_menu("ИМЯ", self.session), ("Устройства", "устройство VLESS"))]
         if self.session.entry:
             candidates += [(path, node, "awg") for path, node in
-                           walk(awg_device_menu("ИМЯ"), ("Устройства", "устройство AmneziaWG"))]
+                           walk(awg_device_menu("ИМЯ", self.session), ("Устройства", "устройство AmneziaWG"))]
         found = []
         for path, node, kind in candidates:
             hay = " ".join((node.title, node.note, node.shown_command(), " ".join(path))).lower()
@@ -1198,7 +1200,7 @@ class Menu:
                 if name is BACK:
                     return
                 real = vless_device_menu(name, self.session, self.subscription) if kind == "vless" \
-                    else awg_device_menu(name)
+                    else awg_device_menu(name, self.session)
                 node = next((item for way, item in walk(real, path[:2])
                              if way[2:] == path[2:] and item.title == node.title), None)
                 if node is None:
@@ -1431,12 +1433,15 @@ def vless_device_menu(name: str, session: Session, subscription: bool = True) ->
     ) if item is not None])
 
 
-def awg_device_menu(name: str) -> Node:
-    return Node(name, children=[
+def awg_device_menu(name: str, session: Session) -> Node:
+    return Node(name, children=[item for item in (
         act("Показать конфиг для импорта", f"vpn-user export {name}", note="в конфиге ключи устройства"),
+        act("Показать запасной профиль с именем вместо адреса", f"vpn-user export {name} --domain",
+            note="те же ключи; включают один из двух, запасной - когда ENTRY сменит адрес")
+        if session.flag("named_profile") else None,
         act("Удалить устройство", f"vpn-user delete {name} --yes",
             confirm=f"Устройство {name} потеряет доступ. Удалить?"),
-    ])
+    ) if item is not None])
 
 
 def devices_flow(menu: Menu) -> None:
@@ -1462,7 +1467,7 @@ def devices_flow(menu: Menu) -> None:
             continue
         device = devices[number - 1]
         node = vless_device_menu(device["name"], menu.session, menu.subscription) if device["kind"] == "vless" \
-            else awg_device_menu(device["name"])
+            else awg_device_menu(device["name"], menu.session)
         device_actions(menu, node, device)
         if menu.finished:
             return
@@ -1795,6 +1800,7 @@ FEATURES = (
     ("fastest-path", "Выбор самого быстрого и устойчивого пути", "fastest_path", "standby", False),
     ("reverse-probe", "Обратная проверка: запросы EXIT к ENTRY", "reverse_probe", "standby", False),
     ("fallback-transport", "Запасной транспорт туннеля внутри TLS", "fallback_transport", "standby", False),
+    ("ssh-transport", "Третий транспорт туннеля внутри SSH", "ssh_transport", "fallback", False),
     ("size-masking", "Маскировка размеров пакетов", "size_masking", "", False),
     ("dns-signature", "Первый пакет в форме ответа DNS", "dns_signature", "", False),
     ("dns-via-exit", "Зарубежный DNS через резолвер EXIT", "dns_via_exit", "", False),
@@ -1808,13 +1814,15 @@ FEATURES = (
     ("front-site", "Сайт в корне домена FRONT вместо ответа 404", "front_site", "front", False),
     ("spare-cdn", "Запасной CDN: ещё один ресурс CDN с тем же источником", "spare_cdn", "front", False),
     ("bucket-channel", "Аварийный канал VLESS через бакет S3 (холодный резерв)", "bucket_channel", "front", False),
+    ("named-profile", "Запасной профиль AmneziaWG: имя вместо адреса ENTRY", "named_profile", "", True),
 )
 DEPLOY_CONFIRM = "Запустится deploy на все серверы каскада: несколько минут. Продолжить?"
 
 
 def feature_available(session: Session, needs: str) -> bool:
     return {"": True, "standby": session.standby, "proxy": session.proxy, "front": session.has_front,
-            "warp": session.flag("exit_warp")}[needs]
+            "warp": session.flag("exit_warp"),
+            "fallback": session.standby and session.flag("fallback_transport")}[needs]
 
 
 def feature_nodes(session: Session) -> list:
@@ -1888,6 +1896,12 @@ def build_tree(s: Session) -> Node:
     # Обычный путь - один из EXIT либо самый быстрый и устойчивый (exit-path prefer auto).
     prefer_choice = Ask("path", "Обычный путь", "choice", options=[
         *path_options, ("auto", "самый быстрый и устойчивый, без постоянного пути")])
+    warp_mode = Ask("mode", "Режим", "choice", options=[
+        ("advise", "советовать: сообщать, что сделал бы"), ("act", "действовать: переводить трафик самому"),
+        ("off", "выключить")])
+    domain_mode = Ask("mode", "Режим", "choice", options=[
+        ("advise", "советовать: сообщать причину и команду замены"),
+        ("act", "действовать: через час заменить закрытый домен самому")])
     # Без имени пути программа берёт путь сама: проверка и учебный переход - тот, что в резерве.
     spare_path = Ask("path", "Путь", "choice", options=[
         ("", "по выбору программы: путь, который сейчас в резерве"), *path_options])
@@ -1914,6 +1928,25 @@ def build_tree(s: Session) -> Node:
                 confirm="Сервер перестанет исправлять сбои сам. Продолжить?"),
             note="сервер сам возвращает службы и правила",
         ),
+        section(
+            "Домены CDN у телефонов",
+            act("Какой домен замолчал и почему", "kalimera-domains"),
+            act("Проверить сейчас", "kalimera-domains check", note="молчащий домен - с ENTRY и через туннель EXIT"),
+            act("Приходы телефонов по доменам", "vless-user domains", where="front"),
+            act("Заменить закрытый домен готовым из запаса", "vless-user domains replace {domain}", where="front",
+                ask=(domain,), note="без deploy; нужен пароль sudo"),
+            act("Вернуть заменённый домен в запас", "vless-user domains restore {domain}", where="front", ask=(domain,)),
+            act("Заменять закрытый домен без вас", "kalimera-domains {mode}", ask=(domain_mode,),
+                note="не больше одной замены в сутки; последний готовый домен остаётся вам"),
+            act("Включить наблюдение", "kalimera-domains on"),
+            act("Выключить наблюдение до включения вручную", "kalimera-domains off",
+                confirm="О молчащем домене каскад больше не сообщит. Продолжить?"),
+            note="по телефонам с профилем AUTO: закрыт домен или сломан",
+        ) if entry and s.flag("spare_cdn") else None,
+        act("Приходы телефонов по доменам CDN", "vless-user domains",
+            note="через какие домены приходят телефоны, какой замолчал") if s.role == "front" and s.flag("spare_cdn") else None,
+        act("Заменить закрытый домен CDN готовым из запаса", "vless-user domains replace {domain}", ask=(domain,),
+            note="телефоны возьмут новый набор при обновлении подписки") if s.role == "front" and s.flag("spare_cdn") else None,
         act("Настройки сервера: что действует и откуда", "kalimera-settings", where="any", everywhere=True,
             note="значения конфигурации каскада и местные изменения, которые действуют вместо них"),
         act("Плановые работы: идут ли и на каком сервере", "cascade-maintenance",
@@ -2164,6 +2197,13 @@ def build_tree(s: Session) -> Node:
             act("Выбрать обычный EXIT", "exit-path prefer {path}", ask=(prefer_choice,),
                 note="трафик идёт и возвращается на него; или самый быстрый путь"),
             act("Вернуть автоматический выбор пути", "exit-path auto"),
+            act("На каком EXIT работает WARP", "exit-path warp", show=warp),
+            act("Выбор пути по WARP", "exit-path warp {mode}", ask=(warp_mode,), show=warp,
+                note="уходить с EXIT, где WARP не работает дольше 10 минут"),
+            act("Что в карантине", "exit-path quarantine"),
+            act("Дать отдых заблокированному адресу EXIT", "exit-path quarantine {path}", ask=(path_choice,),
+                note="неделю ENTRY к нему не обращается, затем одна проба в сутки"),
+            act("Снять карантин", "exit-path quarantine off"),
             act("Скорость через пути", "exit-path speed {path} {mb:--mb}",
                 ask=(Ask("path", "Путь", "choice", options=[("", "все пути" if s.third else "оба пути"),
                                                              *path_options]),
@@ -2172,6 +2212,11 @@ def build_tree(s: Session) -> Node:
                 ask=(spare_path, Ask("minutes", "На сколько минут", "number", default=5, low=3, high=240,
                                      hint="не меньше 3")),
                 show=fallback),
+            act("Учебный переход на третий транспорт (SSH)",
+                "exit-path transport-drill {path} {minutes:--minutes} --transport ssh",
+                ask=(spare_path, Ask("minutes", "На сколько минут", "number", default=5, low=3, high=240,
+                                     hint="не меньше 3")),
+                show=fallback and s.flag("ssh_transport")),
             act("Проверить прямой транспорт пути, идущего запасным", "exit-path retest", show=fallback),
             note="основной, резервный и третий EXIT" if s.third else "основной и резервный EXIT",
         ) if standby else None,
@@ -2292,6 +2337,34 @@ def build_tree(s: Session) -> Node:
                 note="нужен пароль sudo; ключ хранится вне серверов"),
         ) if entry else None,
         section(
+            "Запас доменов CDN",
+            act("Домены: какие в профилях, какие готовы", "kalimera-deploy --domains"),
+            act("Проверить все домены", "kalimera-deploy --domains check",
+                note="ведут ли на этот FRONT, сертификат, ответ из-за рубежа"),
+            act("Принять новый домен", "kalimera-deploy --domains add {domain}",
+                ask=(Ask("domain", "Домен", pattern=DOMAIN_RE, hint="например cdn2.example.com"),),
+                note="нужен пароль sudo; ресурс CDN создайте заранее"),
+            act("Убрать домен", "kalimera-deploy --domains remove {domain}",
+                ask=(Ask("domain", "Домен", pattern=DOMAIN_RE),), note="нужен пароль sudo"),
+            note="замена домену, который закрыли у абонентов",
+        ) if entry and s.flag("front_cdn_enabled") else None,
+        section(
+            "Запас серверов EXIT",
+            act("Серверы: какие готовы", "kalimera-deploy --spares"),
+            act("Проверить все серверы", "kalimera-deploy --spares check",
+                note="вход, система, маршрут от ENTRY; на серверах ничего не меняет"),
+            act("Принять новый сервер", "kalimera-deploy --spares add",
+                note="нужен пароль sudo; чистая Ubuntu 24.04 в другой сети"),
+            act("Убрать сервер", "kalimera-deploy --spares remove {address}",
+                ask=(Ask("address", "Адрес", pattern=IPV4_RE),), note="нужен пароль sudo"),
+            act("Поставить сервер из запаса на место EXIT", "kalimera-deploy --resume --replace-exit {place} --from-spares",
+                ask=(Ask("place", "Какой EXIT заменить", "choice", options=[("primary", "основной EXIT")]
+                         + ([("standby", "резервный EXIT")] if s.standby else [])
+                         + ([("third", "третий EXIT")] if s.third else [])),),
+                confirm="Вопросов о новом сервере не будет; нужен пароль sudo. " + DEPLOY_CONFIRM),
+            note="замена EXIT, адрес которого заблокировали",
+        ) if entry else None,
+        section(
             "Ключ API провайдера DNS",
             act("Состояние: какие A-записи меняет установщик", "kalimera-deploy --dns-api"),
             act("Сохранить или заменить ключ Cloudflare", "kalimera-deploy --dns-api set",
@@ -2367,6 +2440,24 @@ def build_tree(s: Session) -> Node:
             ask=(Ask("fingerprint", "Fingerprint", pattern=re.compile(r"^SHA256:[A-Za-z0-9+/]{43}$"),
                      hint="SHA256:… из списка ключей"),),
             note="только на этом сервере: команда попросит набрать DELETE"),
+        section(
+            "Новый адрес ENTRY",
+            act("С каких адресов сервер принимает ключи ENTRY", "entry-address status"),
+            act("Допустить новый адрес", "entry-address allow {address}",
+                ask=(Ask("address", "Новый адрес ENTRY", pattern=IPV4_RE, hint="публичный IPv4 из панели облака"),),
+                note="нужен, когда облако сменило адрес ENTRY; то же - на остальных EXIT и FRONT"),
+            act("Отменить допуск", "entry-address cancel",
+                confirm="ENTRY, который уже работает с этого адреса, потеряет доступ к серверу. Продолжить?"),
+            note="доступ ENTRY после смены его адреса",
+        ) if not entry else section(
+            "Смена адреса ENTRY",
+            act("Проверить готовность и показать порядок", "kalimera-deploy --entry-move-check",
+                note="заранее, пока связь есть; ничего не меняет"),
+            act("Перевести каскад на новый адрес", "kalimera-deploy --resume --entry-move",
+                confirm="До этого на EXIT и FRONT нужен entry-address allow НОВЫЙ_АДРЕС. " + DEPLOY_CONFIRM,
+                note="когда облако уже сменило адрес; нужен пароль sudo"),
+            note="облако меняет адрес ENTRY целиком, прежний пропадает сразу",
+        ),
         section(
             "Хранилище секретов",
             act("Кворум долей и целостность пакета", "kalimera-secretctl check", where="any", everywhere=True),

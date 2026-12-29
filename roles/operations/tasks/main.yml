@@ -88,6 +88,17 @@
     - {src: reboot-guard.sh.j2, dest: kalimera-reboot-guard}
     - {src: kalimera-swap.sh.j2, dest: kalimera-swap}
 
+# Новый адрес ENTRY допускает владелец своим ключом: сам ENTRY после смены адреса
+# на EXIT и FRONT войти не может.
+- name: "Установка команды допуска нового адреса ENTRY"
+  ansible.builtin.template:
+    src: entry-address.py.j2
+    dest: /usr/local/sbin/entry-address
+    owner: root
+    group: root
+    mode: "0750"
+  when: awg_node_role | default('') in ['exit', 'front']
+
 # Плановые работы на сервере (cascade-maintenance): отметку работ читают служба
 # самовосстановления, оповещения, предохранители перезагрузки и отчёт
 # cascade-check, поэтому каталог открыт на чтение. Отметка должна пережить
@@ -674,10 +685,7 @@
 # аудит полностью. Этап 26 останавливает только таймер: запуск монитора, начатый
 # за несколько секунд до него, продолжается и раньше записывал свой итог уже
 # после этого сброса. Поэтому server-audit не запоминает итог, пока стоит
-# отметка идущего deploy (site.yml, entry.yml, exit.yml). front.yml, запущенный
-# отдельно, такой отметки не ставит: там итог может быть записан и после сброса,
-# и тогда пройденные проверки настроек FRONT повторяются не сразу после него, а
-# не позже чем через срок.
+# отметка идущего deploy (site.yml, entry.yml, exit.yml, front.yml).
 - name: Сброс итога полного аудита Telegram-мониторинга
   ansible.builtin.file:
     path: "{{ awg_server_audit_security_state_path }}"

@@ -51,7 +51,8 @@ menu_module = load()
 GATEWAY, PASSWORD = menu_module.GATEWAY, menu_module.PASSWORD_GATEWAY
 OPEN = ["sudo", "-n", GATEWAY]
 ROLES = ("entry", "exit", "front")
-FEATURE_KEYS = ("standby_exit", "cold_standby", "loss_switch", "reverse_probe", "fallback_transport", "size_masking",
+FEATURE_KEYS = ("standby_exit", "cold_standby", "loss_switch", "reverse_probe", "fallback_transport",
+                "ssh_transport", "size_masking",
                 "dns_signature", "dns_via_exit", "exit_warp", "proxy_configured", "soax_auto",
                 "proxy_refusal_fallback", "telegram", "front_site")
 
@@ -237,7 +238,7 @@ def leaves(session: object) -> list:
         found += menu_module.walk(menu_module.vless_device_menu("phone", session), ("Устройства", "phone"))
         found += menu_module.walk(menu_module.vless_device_menu("phone", session, False), ("Устройства", "без подписки"))
     if session.entry:
-        found += menu_module.walk(menu_module.awg_device_menu("phone"), ("Устройства", "phone"))
+        found += menu_module.walk(menu_module.awg_device_menu("phone", session), ("Устройства", "phone"))
     return found
 
 
@@ -251,7 +252,7 @@ class TreeTests(unittest.TestCase):
     def sessions(self) -> list:
         found = []
         for role in ROLES:
-            found.append(menu_module.Session(data(role), FakeRunner()))
+            found.append(menu_module.Session(data(role, spare_cdn=True), FakeRunner()))
             found.append(menu_module.Session(data(role, **dict.fromkeys(FEATURE_KEYS, False), front_present=False,
                                                   mobile_available=False, legacy_available=False), FakeRunner()))
         entry = data("entry", **dict.fromkeys(FEATURE_KEYS, False))
@@ -464,7 +465,8 @@ class EngineTests(unittest.TestCase):
             screen = Screen("entry", [])
             self.assertEqual(screen.session.command_line(argv, "local"), (["sudo", PASSWORD, *argv], True), argv)
         for argv in (["kalimera-deploy", "--attach"], ["vpn-user", "list"], ["cascade-check"],
-                     ["kalimera-deploy", "--dns-api", "check"]):
+                     ["kalimera-deploy", "--dns-api", "check"], ["kalimera-deploy", "--domains", "check"],
+                     ["kalimera-deploy", "--spares", "check"]):
             screen = Screen("entry", [])
             self.assertEqual(screen.session.command_line(argv, "local"), (OPEN + argv, False), argv)
         # Шлюз прежнего выпуска об уровне не отвечает (сервер, где обновлён только

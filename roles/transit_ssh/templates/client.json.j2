@@ -1,0 +1,26 @@
+{#
+  Третий транспорт на ENTRY для одного пути. Туннель AmneziaWG направляется в
+  локальный UDP-порт; отсюда его пакеты идут в локальный TCP-порт соединения SSH,
+  а по нему - к приёмнику на EXIT. Журнал выключен.
+#}
+{{ {
+  'log': {'disabled': true},
+  'inbounds': [{
+    'type': 'direct',
+    'tag': 'awg-in',
+    'listen': '127.0.0.1',
+    'listen_port': transit_ssh_path.local_port | int,
+    'network': 'udp',
+    'override_address': '127.0.0.1',
+    'override_port': transit_ssh_path.awg_port | int
+  }],
+  'outbounds': [{
+    'type': 'vless',
+    'tag': 'exit',
+    'server': '127.0.0.1',
+    'server_port': transit_ssh_path.link_port | int,
+    'uuid': transit_ssh_path.uuid,
+    'packet_encoding': 'xudp'
+  }],
+  'route': {'final': 'exit'}
+} | to_nice_json(ensure_ascii=False) }}

@@ -1,0 +1,42 @@
+---
+# Вернуть Unbound на серверы DoT до проверки DNS в начале site.yml.
+#
+# Зарубежный DNS через EXIT выключен в inventory (--disable-dns-via-exit), а
+# Unbound на ENTRY ещё пересылает имена в туннель. Если ни один туннель не
+# работает, зарубежные имена на ENTRY не находятся, и запуск останавливался на
+# проверке DNS, не дойдя до этой роли: выключить режим командой было нельзя.
+# Меняются только строки пересылки; весь файл роль запишет в свою очередь. Пока
+# имена находятся, ничего не меняется.
+- name: Возврат зарубежного DNS на серверы DoT, когда туннель не работает
+  ansible.builtin.shell: |
+    set -Eeuo pipefail
+    config={{ (entry_unbound_config_dir ~ '/90-awg-dot.conf') | quote }}
+    probe_name={{ awg_apt_dns_probe_name | default('archive.ubuntu.com') | quote }}
+    [[ -f "$config" ]] || exit 0
+    grep -Eq '^[[:space:]]*forward-addr:' "$config" || exit 0
+    if grep -Eq '^[[:space:]]*forward-tls-upstream:[[:space:]]*yes' "$config"; then
+      exit 0
+    fi
+    if timeout 20 getent ahostsv4 "$probe_name" >/dev/null 2>&1; then
+      exit 0
+    fi
+    candidate="$(mktemp /run/unbound-dot.XXXXXX)"
+    trap 'rm -f "$candidate"' EXIT
+    # Зона «.» - последняя в файле: строки пересылки дописываются в неё.
+    sed '/^[[:space:]]*forward-addr:/d' "$config" >"$candidate"
+    printf '%s\n' {{ (['    forward-tls-upstream: yes'] + entry_dns_back_to_dot_lines) | map('quote') | join(' ') }} >>"$candidate"
+    unbound-checkconf "$candidate" >/dev/null
+    install -m 0644 "$candidate" "$config"
+    systemctl restart unbound.service
+    echo restored
+  args:
+    executable: /bin/bash
+  vars:
+    entry_dns_back_to_dot_lines: >-
+      {%- set lines = [] -%}
+      {%- for upstream in entry_dns_dot_upstreams_resolved -%}
+      {%- set _ = lines.append('    forward-addr: ' ~ upstream.address ~ '@853#' ~ upstream.tls_name) -%}
+      {%- endfor -%}
+      {{ lines }}
+  register: entry_dns_back_to_dot
+  changed_when: "'restored' in entry_dns_back_to_dot.stdout"

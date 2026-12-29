@@ -81,10 +81,12 @@ CONFIG = {
     "third_exit_interface": {{ terminal_summary_third_exit_interface | default('awg5') | to_json }},
     "third_exit_ssh_port": {{ terminal_summary_third_exit_ssh_port | default(22) | int | to_json }},
     "fallback_transport": {{ 'True' if (transit_tls_enabled | default(false) | bool) else 'False' }},
+    "ssh_transport": {{ 'True' if (transit_ssh_enabled | default(false) | bool) else 'False' }},
     "telegram": {{ 'True' if (awg_telegram_monitor_enabled | default(false) | bool) else 'False' }},
     "front_site": {{ 'True' if (terminal_summary_front_site | default(false) | bool) else 'False' }},
     "spare_cdn": {{ 'True' if (terminal_summary_spare_cdn | default(false) | bool) else 'False' }},
     "bucket_channel": {{ 'True' if (terminal_summary_bucket_channel | default(false) | bool) else 'False' }},
+    "named_profile": {{ 'True' if (terminal_summary_named_profile | default(false) | bool) else 'False' }},
     "exit_warp": {{ 'True' if (exit_warp_enabled | default(false) | bool) else 'False' }},
     # Zero Trust - учётная запись WireGuard выхода через WARP: без него не действует.
     "warp_zero_trust": {{ 'True' if ((exit_warp_zero_trust_enabled | default(false) | bool) and (exit_warp_enabled | default(false) | bool)) else 'False' }},
@@ -948,6 +950,9 @@ def exit_paths() -> dict | None:
         state["prefer"] = document.get("prefer") if document.get("prefer") in ("standby", "third") else "primary"
         # Путь, закреплённый вручную (exit-path use): автоматика его не меняет.
         state["mode"] = document.get("mode") if document.get("mode") in ("primary", "standby", "third") else "auto"
+        # Адреса, к которым ENTRY намеренно не обращается (exit-path quarantine).
+        resting = document.get("quarantine")
+        state["quarantine"] = sorted(resting) if isinstance(resting, dict) else []
         return state
     except (ValueError, KeyError, TypeError, AttributeError):
         return None
@@ -1026,7 +1031,11 @@ def path_state(state: dict, name: str) -> tuple[str, str]:
     entry = state["paths"].get(name) or {}
     active = state.get("active") == name
     delay = f" · задержка {int(entry['rtt_ms'])} мс" if entry.get("rtt_ms") is not None else ""
-    spare = " · запасной транспорт внутри TLS" if entry.get("transport") == "tls" else ""
+    spare = {"tls": " · запасной транспорт внутри TLS", "ssh": " · третий транспорт внутри SSH"}.get(
+        str(entry.get("transport")), ""
+    )
+    if name in state.get("quarantine", ()):
+        return "WARN", "адрес в карантине, ENTRY к нему не обращается"
     if entry.get("cold"):
         checked = "" if int(entry.get("fail") or 0) == 0 else " · на последней проверке не отвечал"
         return ("WARN" if checked else "OFF"), "холодный резерв, туннель закрыт" + checked
@@ -1420,7 +1429,7 @@ def protection_rows() -> list[tuple[str, str, str]]:
 #   род названия (m, f или p): от него зависит слово «включён»;
 #   ключ CONFIG, в котором лежит состояние из inventory;
 #   что должно быть в каскаде до включения: standby - резервный EXIT, front - FRONT,
-#   proxy - российский прокси;
+#   proxy - российский прокси, fallback - запасной транспорт;
 #   роли серверов, которых компонент касается;
 #   принимает ли флаг команда kalimera-deploy: остальные флаги установщик
 #   принимает только при запуске ./deploy из своего каталога.
@@ -1429,6 +1438,7 @@ COMPONENTS: tuple[tuple[str, str, str, str, str, tuple[str, ...], bool], ...] = 
     ("third-exit", "Третий EXIT", "m", "cascade_third_exit", "standby", ("entry", "exit"), True),
     ("cold-standby", "Холодный резерв", "m", "cold_standby_wanted", "standby", ("entry", "exit"), True),
     ("fallback-transport", "Запасной транспорт внутри TLS", "m", "fallback_transport", "standby", ("entry", "exit"), True),
+    ("ssh-transport", "Третий транспорт внутри SSH", "m", "ssh_transport", "fallback", ("entry", "exit"), True),
     ("loss-switch", "Уход с пути, который теряет пакеты", "m", "loss_switch", "standby", ("entry",), True),
     ("fastest-path", "Выбор самого быстрого пути", "m", "fastest_path", "standby", ("entry",), True),
     ("reverse-probe", "Обратная проверка", "f", "reverse_probe", "standby", ("entry", "exit"), True),
@@ -1445,6 +1455,7 @@ COMPONENTS: tuple[tuple[str, str, str, str, str, tuple[str, ...], bool], ...] = 
     ("front-site", "Сайт в корне FRONT", "m", "front_site", "front", ("entry", "front"), True),
     ("spare-cdn", "Запасной CDN", "m", "spare_cdn", "front", ("entry", "front"), True),
     ("bucket-channel", "Канал через бакет", "m", "bucket_channel", "front", ("entry", "front"), True),
+    ("named-profile", "Запасной профиль AmneziaWG с именем", "m", "named_profile", "", ("entry",), True),
     ("mobile", "Профиль mobile/AWG3+", "m", "mobile_available", "", ("entry",), False),
 )
 STATE_WORDS = {"m": ("включён", "выключен"), "f": ("включена", "выключена"), "p": ("включены", "выключены")}
@@ -1456,12 +1467,14 @@ def component_state(flag: str, fact: str, needs: str) -> tuple[bool, str]:
     Причина - пустая строка, когда включить можно. Условия те же, что проверяет
     установщик: вместо команды, в которой он откажет, экран называет причину.
     """
-    if needs == "standby" and not CONFIG["cascade_standby_exit"]:
+    if needs in ("standby", "fallback") and not CONFIG["cascade_standby_exit"]:
         return False, "сначала нужен резервный EXIT"
     if needs == "front" and not CONFIG["front_present"]:
         return False, "сначала нужен FRONT"
     if needs == "proxy" and not CONFIG["proxy_configured"]:
         return False, "сначала нужен российский прокси"
+    if needs == "fallback" and not CONFIG["fallback_transport"]:
+        return False, "сначала нужен запасной транспорт внутри TLS"
     if needs == "warp" and not CONFIG["exit_warp"]:
         return False, "сначала нужен выход через WARP"
     if flag == "cold-standby":
@@ -1667,6 +1680,11 @@ def command_catalogue() -> list[tuple[str, list[tuple[str, str]]]]:
             ("awg-health --strict", "строгая проверка туннелей, маршрутов, DNS и UFW", True),
             ("server-audit", "службы, диск, systemd, UFW, Fail2Ban и целостность файлов", True),
             ("self-heal status|run|on|off", "самовосстановление: что исправлено само и что нет", True),
+            ("kalimera-domains [status|check|on|off]",
+             "домены CDN: какой замолчал у телефонов, закрыт он или сломан; check - проверить сейчас",
+             entry and CONFIG["spare_cdn"]),
+            ("kalimera-domains act | advise", "заменять закрытый домен CDN готовым самой или только советовать",
+             entry and CONFIG["spare_cdn"]),
             ("kalimera-settings", "что действует на этом сервере и откуда: конфигурация каскада или местная команда", True),
             ("kalimera-settings layers [ИМЯ|--all]",
              "настройки каскада по слоям: каскад, роль, сервер; исключения по серверам", entry),
@@ -1692,6 +1710,9 @@ def command_catalogue() -> list[tuple[str, list[tuple[str, str]]]]:
             ("controller-backup key", "ключ восстановления: сохранить вне серверов (пароль sudo)", entry),
             ("kalimera-deploy --dns-api", "ключ API провайдера DNS: какие A-записи меняет установщик", entry),
             ("kalimera-deploy --dns-api set", "сохранить ключ Cloudflare (пароль sudo); check - проверить", entry),
+            ("kalimera-deploy --domains", "домены CDN: какие в профилях и какие готовы на замену; check - проверить", entry),
+            ("kalimera-deploy --spares", "запас серверов EXIT; check - проверить, add - принять, remove АДРЕС - убрать", entry),
+            ("kalimera-deploy --domains add ДОМЕН", "принять домен в запас (пароль sudo); remove ДОМЕН - убрать", entry),
         ]),
         ("ПУТИ ДО EXIT", [
             ("exit-path status", "через какой EXIT идёт трафик и состояние туннелей", standby),
@@ -1700,9 +1721,13 @@ def command_catalogue() -> list[tuple[str, list[tuple[str, str]]]]:
             (f"exit-path use {paths}", "закрепить путь до команды exit-path auto", standby),
             (f"exit-path prefer {paths}", "какой EXIT обычный: трафик идёт и возвращается на него", standby),
             ("exit-path auto", "вернуть автоматический выбор пути", standby),
+            ("exit-path warp [off|advise|act]", "на каком EXIT работает WARP; советовать переход или переходить самому",
+             standby and warp),
             (f"exit-path works {works_paths} [--minutes N]",
              "увести трафик с сервера на срок работ; по истечении срока выбор пути вернётся сам", standby),
             ("exit-path works off", "закончить работы: выбор пути по обычным правилам", standby),
+            (f"exit-path quarantine {paths}", "дать отдых заблокированному адресу: неделю к нему не обращаться", standby),
+            ("exit-path quarantine off", "снять карантин; без слов - показать, что в нём", standby),
             ("exit-path speed", "скорость через каждый путь", standby),
             ("exit-path transport-drill", "учебный переход туннеля на запасной транспорт", standby and fallback),
             ("exit-path retest", "проверить прямой транспорт пути, идущего запасным", standby and fallback),
@@ -1732,6 +1757,7 @@ def command_catalogue() -> list[tuple[str, list[tuple[str, str]]]]:
             ("vpn-user list", "пользователи, профили и последний handshake", entry),
             ("vpn-user ИМЯ ПРОФИЛЬ", "создать performance, balanced, masking, mobile/AWG3+ или old", entry),
             ("vpn-user export ИМЯ", "показать защищённый конфиг для копирования", entry),
+            ("vpn-user export ИМЯ --domain", "запасной профиль: вместо адреса ENTRY - имя", entry and CONFIG["named_profile"]),
             ("vpn-user delete ИМЯ", "отозвать peer и удалить рабочий конфиг", entry),
             ("awg-mobile status", "состояние mobile/AWG3+ на UDP/8443", entry and CONFIG["mobile_available"]),
             ("awg-old status", "состояние legacy-интерфейса", entry and CONFIG["legacy_available"]),
@@ -1755,6 +1781,10 @@ def command_catalogue() -> list[tuple[str, list[tuple[str, str]]]]:
         ]),
         ("КОНФИГИ ПО ПОДПИСКЕ: ОБЩИЕ И СВОИ НАСТРОЙКИ", [
             ("vless-user status", "кто из устройств скачал нынешнюю версию подписки, кто ждёт обновления", on_front),
+            ("vless-user domains", "через какие домены CDN приходят телефоны и какой из них замолчал",
+             on_front and CONFIG["spare_cdn"]),
+            ("vless-user domains replace ДОМЕН", "заменить закрытый домен CDN готовым из запаса, без deploy (пароль sudo); "
+             "вернуть: vless-user domains restore ДОМЕН", on_front and CONFIG["spare_cdn"]),
             ("vless-user profiles --all auto,main,reserve", "набор профилей подписки для всех устройств без своего", on_front),
             ("vless-user profiles ИМЯ[,ИМЯ...] auto|common", "свой набор устройствам; common - снова как у всех", on_front),
             ("vless-user direct ИМЯ,ИМЯ add|exclude ДОМЕН...", "свой список «напрямую» сразу нескольким устройствам; для всех - client-direct", on_front),
@@ -1831,11 +1861,13 @@ def command_catalogue() -> list[tuple[str, list[tuple[str, str]]]]:
             ("--disable-standby-exit", "убрать резервный EXIT", standby),
             ("--enable-third-exit | --disable-…", "третий EXIT: ещё один резерв (пароль sudo)", standby),
             ("--replace-exit [primary|standby|third]", "заменить EXIT новым сервером (пароль sudo)", entry),
+            ("--replace-exit МЕСТО --from-spares", "то же сервером из запаса, без вопросов о нём", entry),
             ("--enable-cold-standby | --disable-…", "холодный резерв: туннель запасного пути закрыт", standby),
             ("--enable-loss-switch | --disable-…", "уход с пути, который теряет пакеты", standby),
             ("--enable-fastest-path | --disable-…", "выбор самого быстрого и устойчивого пути", standby),
             ("--enable-reverse-probe | --disable-…", "обратная проверка: запросы EXIT к ENTRY", standby),
             ("--enable-fallback-transport | --disable-…", "запасной транспорт туннеля внутри TLS", entry),
+            ("--enable-ssh-transport | --disable-…", "третий транспорт туннеля внутри SSH", entry),
             ("--enable-size-masking | --disable-…", "маскировка размеров пакетов", entry),
             ("--enable-dns-signature | --disable-…", "первый пакет в форме ответа DNS", entry),
             ("--enable-dns-via-exit | --disable-…", "зарубежный DNS через резолвер EXIT", entry),
@@ -1846,6 +1878,7 @@ def command_catalogue() -> list[tuple[str, list[tuple[str, str]]]]:
             ("--enable-soax-auto | --disable-…", "автонастройка SOAX: город и оператор с запасными уровнями", proxy),
             ("--enable-proxy-refusal-fallback | --disable-…", "обход отказов SOAX: такие сайты напрямую с ENTRY", proxy),
             ("--enable-telegram | --disable-…", "уведомления и сводка в Telegram", entry),
+            ("--enable-named-profile | --disable-…", "запасной профиль AmneziaWG с именем вместо адреса ENTRY", entry),
             ("ФЛАГ ФЛАГ ...", "флаги --enable-… и --disable-… можно указывать по нескольку в одном запуске", entry),
             ("kalimera-status", "что включено сейчас: раздел «КОМПОНЕНТЫ» сводного экрана, названия те же", entry),
         ]),
@@ -1864,6 +1897,11 @@ def command_catalogue() -> list[tuple[str, list[tuple[str, str]]]]:
             ("fail2ban-client status sshd", "состояние защиты SSH", True),
             ("f2b-reset status|IP|--all", "просмотр или явное снятие блокировок", True),
             ("ssh-key-audit status", "fingerprint посторонних ключей root и безопасное удаление", True),
+            ("kalimera-deploy --entry-move-check", "готов ли каскад к смене адреса ENTRY, и порядок; ничего не меняет", entry),
+            ("kalimera-deploy --resume --entry-move",
+             "адрес ENTRY сменился: перевести на него каскад; до этого entry-address allow на EXIT и FRONT", entry),
+            ("entry-address status", "с каких адресов этот сервер принимает ключи ENTRY", not entry),
+            ("entry-address allow АДРЕС", "облако сменило адрес ENTRY: допустить новый (пароль sudo); отменить - cancel", not entry),
             ("kalimera-secretctl check", "хранилище секретов: кворум долей и целостность пакета", True),
             ("controller-backup export > ФАЙЛ", "забрать зашифрованную копию состояния ENTRY", not entry),
             ("telegram-test", "безопасная проверка доставки Telegram", CONFIG["telegram"]),
@@ -1903,8 +1941,8 @@ MENU_KEYS = (
     "role", "release", "entry_host", "exit_host", "front_host", "standby_exit_host", "third_exit_host", "front_present",
     "front_direct_enabled", "front_cdn_enabled", "standby_exit", "cascade_standby_exit", "cascade_third_exit",
     "cold_standby",
-    "proxy_configured", "proxy_selected", "legacy_available", "mobile_available", "fallback_transport",
-    "telegram", "front_site", "spare_cdn", "bucket_channel", "exit_warp", "warp_zero_trust", "reverse_probe", "soax_auto", "proxy_refusal_fallback",
+    "proxy_configured", "proxy_selected", "legacy_available", "mobile_available", "fallback_transport", "ssh_transport",
+    "telegram", "front_site", "spare_cdn", "bucket_channel", "named_profile", "exit_warp", "warp_zero_trust", "reverse_probe", "soax_auto", "proxy_refusal_fallback",
     "loss_switch", "fastest_path", "size_masking", "dns_signature", "dns_via_exit", "exit_position",
 )
 
@@ -2369,9 +2407,11 @@ def cascade_document(refresh: bool = False) -> dict:
             advice = ("сервер и его сеть: консоль хостинга. Идёт ли VLESS через FRONT, с ENTRY не видно"
                       if node["id"] == "front"
                       else "сервер и его сеть: консоль хостинга. Несёт ли он трафик - столбец «Трафик»")
+            resting = NODE_PATH.get(node["id"]) in (paths or {}).get("quarantine", ())
+            why = " (идут плановые работы)" if node["id"] == busy else " (адрес в карантине)" if resting else ""
             problems.append({"server": node["title"], "node": node["id"],
-                             "level": "WARN" if node["id"] == busy else "FAIL", "kind": "management",
-                             "what": "не отвечает по SSH" + (" (идут плановые работы)" if node["id"] == busy else ""),
+                             "level": "WARN" if why else "FAIL", "kind": "management",
+                             "what": "не отвечает по SSH" + why,
                              "detail": management.get("reason", ""),
                              "advice": advice, "seen": management["checked"], "stale": False})
         if node["traffic"]["level"] in ("WARN", "FAIL"):
@@ -2874,7 +2914,7 @@ DECORATE_COMMAND = re.compile(
     r"(?<![\w/.-])(?:sudo )?(?:kalimera(?:-[a-z]+)*|cascade-check|cascade-reboot|vless-user|vpn-user|client-direct|"
     r"(?:proxy|ru|se|entry)-domain|warp-bypass|proxy-address|proxy-trackers|ru-proxy(?:-set)?|ru-direct-ports|"
     r"soax-auto|exit-warp|exit-path|awg-[a-z0-9-]+|server-audit|self-heal|update-all|maintenance|"
-    r"dns-status|dot-switch|doh-switch|reality-dest-switch|f2b-reset|ssh-key-audit|domain-route|transport-guard|"
+    r"dns-status|dot-switch|doh-switch|reality-dest-switch|f2b-reset|ssh-key-audit|entry-address|domain-route|transport-guard|"
     r"reverse-probe)(?![\w-]|\.\w)"
     r"(?: (?:--?[a-z][a-z0-9-]*|[A-Za-z0-9](?:[A-Za-z0-9._:/-]*[A-Za-z0-9])?|[А-ЯЁ]{3,}))*"
 )

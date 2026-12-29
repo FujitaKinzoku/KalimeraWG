@@ -1,0 +1,185 @@
+#!/usr/bin/env python3
+"""Приёмник отметок о доменах CDN (vless-user domains, kalimera-domains на ENTRY).
+
+Телефон с профилем -AUTO сам опрашивает каждый домен каскада, в среднем раз в 10
+секунд. Если один из доменов у абонентов закрыт, телефон продолжает приходить
+через остальные и не приходит через закрытый. Все домены CDN ведут на этот FRONT с
+одним и тем же Host, поэтому nginx различает их по Referer: в профиле у каждого
+домена он свой. О первом пакете каждой сессии nginx сообщает сюда одной строкой -
+домен и кто пришёл (access_log syslog:... в nginx-front.conf.j2).
+
+Кто пришёл:
+  auto    телефон с профилем -AUTO: он опрашивает все домены;
+  single  профиль одного домена (-MAIN, -SPARE, -RESERVE другого каскада) либо
+          профиль -AUTO, выданный до появления отметок;
+  probe   проверка самого FRONT (awg-health): по ней видно, что CDN передаёт Referer;
+  none    запрос без Referer; other - Referer с другим адресом.
+
+Что хранится: у каждого домена время последнего прихода каждого вида. Адресов,
+имён устройств и счёта запросов нет, поэтому сказать, кто и когда был в сети, по
+этим данным нельзя. Время - секунды с загрузки сервера, файл лежит в /run и
+пропадает при перезагрузке. Журнала нет: новая отметка затирает прежнюю.
+
+Запуск: systemd по первому сообщению в сокет (дескриптор 3). Без сообщений минуту
+программа завершается; следующее сообщение запустит её снова.
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import signal
+import socket
+import sys
+import time
+from pathlib import Path
+
+STATE_DIR = Path({{ front_domain_sensor_dir | default('/run/kalimera-front-domain-sensor') | to_json }})
+STATE_NAME = "state.json"
+TAG = "kalimera_domain"
+DOMAIN_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$")
+# Виды, при которых домен назван. none и other относятся ко всем доменам сразу.
+NAMED = ("auto", "single", "probe")
+NAMELESS = ("none", "other")
+# Перерыв между приходами -AUTO, после которого присутствие считается заново:
+# телефон опрашивает каждый домен трижды за 30 секунд, перерыв бывает до минуты, а во
+# сне система его ещё и придерживает.
+ONLINE_GAP = {{ front_domain_sensor_online_gap_seconds | default(180) | int }}
+MAX_DATAGRAM = 1024
+# Домены называет конфигурация nginx, их не больше нескольких. Предел - на случай
+# постороннего сообщения в сокет.
+MAX_DOMAINS = 16
+IDLE_SECONDS = 60
+# Отметки копятся в памяти и записываются не чаще: сообщений бывает десятки в секунду.
+WRITE_SECONDS = 5
+LISTEN_FD = 3
+
+
+def parse(datagram: bytes) -> tuple | None:
+    """(домен, вид) из сообщения nginx или None: «<PRI>ВРЕМЯ kalimera_domain: ДОМЕН ВИД»."""
+    try:
+        text = datagram.decode("ascii")
+    except UnicodeDecodeError:
+        return None
+    head, separator, message = text.partition(f" {TAG}: ")
+    if not separator or not head.startswith("<"):
+        return None
+    parts = message.strip().split(" ")
+    if len(parts) != 2:
+        return None
+    name, kind = parts
+    if kind in NAMELESS and name == "-":
+        return name, kind
+    if kind in NAMED and DOMAIN_RE.fullmatch(name):
+        return name, kind
+    return None
+
+
+def empty() -> dict:
+    return {"schema": 1, "auto": None, "nameless": {}, "domains": {}}
+
+
+def moment(value: object, now: int) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= now
+
+
+def load(path: Path, now: int) -> dict:
+    """Прежние отметки; повреждённый файл - учёт с начала."""
+    try:
+        raw = json.loads(path.read_text(encoding="ascii"))
+    except (OSError, ValueError):
+        return empty()
+    if not isinstance(raw, dict) or raw.get("schema") != 1:
+        return empty()
+    state = empty()
+    auto = raw.get("auto")
+    if isinstance(auto, dict) and moment(auto.get("since"), now) and moment(auto.get("last"), now):
+        state["auto"] = {"since": auto["since"], "last": auto["last"]}
+    nameless = raw.get("nameless")
+    if isinstance(nameless, dict):
+        state["nameless"] = {kind: at for kind, at in nameless.items() if kind in NAMELESS and moment(at, now)}
+    domains = raw.get("domains")
+    for name, marks in (domains.items() if isinstance(domains, dict) else ()):
+        if DOMAIN_RE.fullmatch(name) and isinstance(marks, dict) and len(state["domains"]) < MAX_DOMAINS:
+            state["domains"][name] = {kind: at for kind, at in marks.items() if kind in NAMED and moment(at, now)}
+    return state
+
+
+def note(state: dict, name: str, kind: str, now: int) -> None:
+    """Записать приход: у домена - время последнего, у -AUTO ещё и начало присутствия."""
+    if kind in NAMELESS:
+        state["nameless"][kind] = now
+        return
+    if name not in state["domains"]:
+        if len(state["domains"]) >= MAX_DOMAINS:
+            return
+        state["domains"][name] = {}
+    state["domains"][name][kind] = now
+    if kind == "auto":
+        auto = state["auto"]
+        since = auto["since"] if auto is not None and now - auto["last"] <= ONLINE_GAP else now
+        state["auto"] = {"since": since, "last": now}
+
+
+def save(state: dict, path: Path) -> bool:
+    try:
+        temporary = path.with_name(f".{path.name}.tmp")
+        temporary.write_text(json.dumps(state) + "\n", encoding="ascii")
+        os.chmod(temporary, 0o640)
+        os.replace(temporary, path)
+    except OSError:
+        return False
+    return True
+
+
+def serve(listener: socket.socket, idle: float = IDLE_SECONDS, directory: Path = STATE_DIR,
+          every: float = WRITE_SECONDS, clock=time.monotonic) -> int:
+    """Принимать сообщения, пока они идут; минута тишины - выход."""
+    path = directory / STATE_NAME
+    state = load(path, int(clock()))
+    heard = clock()
+    written = heard - every
+    pending = False
+    try:
+        while True:
+            now = clock()
+            if pending and now - written >= every:
+                save(state, path)
+                written, pending = now, False
+            left = heard + idle - now
+            if left <= 0:
+                return 0
+            listener.settimeout(min(left, max(written + every - now, 0.05)) if pending else left)
+            try:
+                datagram = listener.recv(MAX_DATAGRAM)
+            except socket.timeout:
+                continue
+            except OSError:
+                return 1
+            heard = clock()
+            parsed = parse(datagram)
+            if parsed is not None:
+                note(state, *parsed, int(heard))
+                pending = True
+    finally:
+        if pending:
+            save(state, path)
+
+
+def stop(_number: int, _frame: object) -> None:
+    raise SystemExit(0)
+
+
+def main() -> int:
+    # Сокет передаёт systemd (ListenDatagram, Accept=no): дескриптор 3 и
+    # переменные LISTEN_PID и LISTEN_FDS. Без них программа не запускается.
+    if os.environ.get("LISTEN_PID") != str(os.getpid()) or os.environ.get("LISTEN_FDS") != "1":
+        print("Запускается только systemd через сокет приёмника.", file=sys.stderr)
+        return 2
+    # Остановка deploy или при перезагрузке: отметки последних секунд записываются.
+    signal.signal(signal.SIGTERM, stop)
+    return serve(socket.socket(fileno=LISTEN_FD))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

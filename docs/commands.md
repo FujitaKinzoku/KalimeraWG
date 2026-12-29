@@ -21,7 +21,7 @@ English version: [commands.en.md](commands.en.md).
 |---|---|
 | Проверить весь каскад (на ENTRY) | `cascade-check` |
 | Состояние сервера | `kalimera-status`, `awg-health --strict`, `server-audit` |
-| Клиенты AmneziaWG | `vpn-user ИМЯ ПРОФИЛЬ`, `vpn-user list`, `vpn-user export ИМЯ`, `vpn-user delete ИМЯ` |
+| Клиенты AmneziaWG | `vpn-user ИМЯ ПРОФИЛЬ`, `vpn-user list`, `vpn-user export ИМЯ`, `vpn-user delete ИМЯ`; запасной профиль с именем вместо адреса ENTRY: `kalimera-deploy --resume --enable-named-profile`, затем `vpn-user export ИМЯ --domain`, см. [operations.md](operations.md#запасной-профиль-с-именем) |
 | Клиенты VLESS (на FRONT) | `vless-user create ИМЯ... cdn`, `list`, `export`, `delete ИМЯ... --yes`; профиль обновляется сам: `vless-user subscription ИМЯ...`; резерв многим устройствам: `vless-user bundle` / `bundle-import`; кто скачал нынешнюю версию подписки: `vless-user status`; набор профилей: `vless-user profiles`; объявление под названием подписки в приложении: `vless-user announce` (`set ТЕКСТ`, `preset`, `off`) |
 | Маршруты доменов | `ru-domain add`, `se-domain add`, `entry-domain add` (и для клиентов VLESS) |
 | Пути до EXIT (на ENTRY) | `exit-path status`, `exit-path check`, `exit-path drill` |
@@ -49,14 +49,20 @@ proxy-address add 203.0.113.0/24   # адрес или сеть через ро�
 | Российский прокси | `ru-proxy`, `ru-proxy-set`, `ru-direct-ports`; только выбранные адреса через прокси: `proxy-domain add`, `proxy-address add`; трекеры и проверки адреса одной командой: `proxy-trackers apply`, см. [interactive-deploy.md](interactive-deploy.md#трекеры-и-проверки-адреса-proxy-trackers); трафик через прокси по доменам: `ru-proxy traffic`, см. [proxy-traffic.md](proxy-traffic.md); сайты, которым SOAX отказывает по своим правилам, сами идут напрямую с ENTRY: `ru-proxy refused`, проверка без изменений: `proxy-trackers check`, см. [proxy-refusals.md](proxy-refusals.md) |
 | Автонастройка SOAX | `kalimera-deploy --resume --enable-soax-auto`: постоянная сессия SOAX с городом и оператором и запасными уровнями; `soax-auto status`, `soax-auto locations`; баланс аккаунта и на сколько хватит: `soax-auto balance`, о низком остатке - сообщение в Telegram; отдельный пакет SOAX для каждого каскада - тот же запуск с ключом администратора, см. [soax-auto.md](soax-auto.md) и [soax-package.md](soax-package.md) |
 | Включение функций | флаги устойчивости - в таблице раздела [«Модули под ваши условия»](../README.md#модули-под-ваши-условия) главной страницы; кроме них `kalimera-deploy --resume --enable-ru-proxy`, `--enable-telegram`, `--enable-front-site`. Выключение: те же имена с `--disable-`. Несколько флагов можно указать в одном запуске: `kalimera-deploy --resume --enable-exit-warp --enable-reverse-probe`; что включено и что можно включить, показывает раздел «КОМПОНЕНТЫ» на экране `kalimera-status` и раздел «Функции каскада» меню `kalimera` |
-| Пути до EXIT (на ENTRY) | `exit-path use primary\|standby\|third`, `exit-path auto`, `exit-path speed`; назначить обычный путь без выключения автоматики: `exit-path prefer standby`, обратно `exit-path prefer primary`; самый быстрый путь: `exit-path prefer auto`; запасной транспорт: `exit-path transport-drill`, `exit-path retest` |
-| Замена EXIT: основного, резервного или третьего | `kalimera-deploy --resume --replace-exit [primary\|standby\|third]` (спросит пароль sudo; без имени спросит, какой) |
+| Пути до EXIT (на ENTRY) | `exit-path use primary\|standby\|third`, `exit-path auto`, `exit-path speed`; назначить обычный путь без выключения автоматики: `exit-path prefer standby`, обратно `exit-path prefer primary`; самый быстрый путь: `exit-path prefer auto`; где работает WARP и уходить ли туда самому: `exit-path warp`, `exit-path warp act`; запасной транспорт: `exit-path transport-drill`, `exit-path retest`; отдых заблокированному адресу: `exit-path quarantine ПУТЬ`, снять - `exit-path quarantine off` |
+| Замена EXIT: основного, резервного или третьего | `kalimera-deploy --resume --replace-exit [primary\|standby\|third]` (спросит пароль sudo; без имени спросит, какой); с `--from-spares` - сервером из запаса, без вопросов о нём |
+| Запас серверов EXIT (на ENTRY) | `kalimera-deploy --spares`: какие серверы готовы; `--spares check` - проверить все; `--spares add`, `--spares remove АДРЕС` (спросят пароль sudo); см. [standby-exit.md](standby-exit.md#запас-серверов) |
 | Замена FRONT | `kalimera-deploy --resume --replace-front` (спросит пароль sudo), затем `--commit-front-replacement` |
 | Запасной CDN | `kalimera-deploy --resume --enable-spare-cdn` (спросит домен и входит ли он в AUTO; «нет» - холодный резерв), `--disable-spare-cdn`; профиль `-SPARE` в подписке, см. [front-relay.md](front-relay.md) |
+| Запас доменов CDN (на ENTRY) | `kalimera-deploy --domains`: какие домены в профилях, какие готовы на замену; `--domains check` - проверить все; `--domains add ДОМЕН`, `--domains remove ДОМЕН` (спросят пароль sudo); см. [front-relay.md](front-relay.md#запас-доменов) |
+| Замена закрытого домена CDN | `vless-user domains replace ДОМЕН` (на ENTRY или FRONT, пароль sudo): вместо него в профили встаёт готовый домен из запаса, без deploy; `vless-user domains restore ДОМЕН` - вернуть; см. [front-relay.md](front-relay.md#замена-закрытого-домена) |
+| Домены CDN у телефонов | на ENTRY: `kalimera-domains` - через какой домен телефоны перестали приходить и почему, `kalimera-domains check` - проверить причину сейчас, `kalimera-domains act` - заменять закрытый домен без вас (`advise` - только советовать), `kalimera-domains off`, `on`; на FRONT: `vless-user domains` - когда через какой домен приходили; см. [front-relay.md](front-relay.md#какой-домен-перестал-работать-у-телефонов) |
 | Аварийный канал через бакет S3 | `kalimera-deploy --resume --enable-bucket-channel` (спросит хранилище, бакет и ключ; канал остаётся в холодном резерве), `--disable-bucket-channel`; на FRONT: `vless-user bucket` (состояние), `bucket on [--hours ЧАСЫ]`, `bucket off`, `bucket check`, `bucket window [СЕКУНДЫ\|default]` (окно активного опроса без deploy: показать, задать от 2 до 300 с, вернуть значение из inventory); профиль `-BUCKET` в подписке, см. [bucket-channel.md](bucket-channel.md) |
 | Восстановление погибшего FRONT на новом сервере | `kalimera-deploy --resume --restore-front` (спросит пароль sudo): прежний домен, пользователи, ссылки подписки и сертификат из копии на ENTRY; обновить копию сейчас: `controller-backup` |
 | DNS | `dns-status`, `dot-switch`, `doh-switch` |
 | Безопасность | `fail2ban-client status sshd`, `f2b-reset`, `ssh-key-audit status`, `telegram-test` |
+| Смена адреса ENTRY (на ENTRY) | `kalimera-deploy --entry-move-check`: готов ли каскад и порядок смены, ничего не меняет; `kalimera-deploy --resume --entry-move`: перевести каскад на новый адрес, когда он уже сменился (спросит пароль sudo); см. [operations.md](operations.md#облако-сменило-адрес-entry) |
+| Новый адрес ENTRY (на EXIT и FRONT) | облако сменило адрес ENTRY: `entry-address allow АДРЕС` своим ключом на каждом EXIT и на FRONT (спросит пароль sudo); `entry-address` - с каких адресов сервер принимает ключи ENTRY, `entry-address cancel` - отменить; см. [operations.md](operations.md#облако-сменило-адрес-entry) |
 | Обслуживание | `maintenance`, `update-all` |
 | Время обслуживания (только ENTRY) | `maintenance-time 02:20 Asia/Manila`, `maintenance-time show` |
 | Перезагрузка каскада (только ENTRY) | `cascade-reboot`: проверка без перезагрузки; `cascade-reboot --yes`; `cascade-reboot status`; `cascade-reboot auto on`, `auto off` |
@@ -85,16 +91,16 @@ proxy-address add 203.0.113.0/24   # адрес или сеть через ро�
 | Команды | Что спрашивает пароль |
 |---|---|
 | `vpn-user` | `ИМЯ [ПРОФИЛЬ]` (создать), `export`, `show`, `delete` - всё, кроме `list` |
-| `vless-user` (на FRONT и с ENTRY) | `create`, `export`, `subscription`, `auto`, `bundle`, `bundle-import`, `delete`, `direct ИМЯ add\|exclude\|restore\|groups\|reset`, `profiles` с набором, `bucket on\|off\|check`, `bucket window N\|default`, `announce set\|preset\|off` |
+| `vless-user` (на FRONT и с ENTRY) | `create`, `export`, `subscription`, `auto`, `bundle`, `bundle-import`, `delete`, `domains replace\|restore`, `direct ИМЯ add\|exclude\|restore\|groups\|reset`, `profiles` с набором, `bucket on\|off\|check`, `bucket window N\|default`, `announce set\|preset\|off` |
 | `ru-domain`, `se-domain`, `entry-domain`, `proxy-domain`, `warp-bypass`, `proxy-address` | `add`, `del`, `clear`, `sync` |
 | `ru-proxy`, `ru-proxy-set`, `ru-direct-ports` | `ru-proxy on\|off`, `ru-proxy refused forget\|keep-proxy\|unkeep`, `ru-proxy-set`, `ru-direct-ports add\|del\|clear\|apply` |
 | `proxy-trackers`, `client-direct`, `soax-auto` | `proxy-trackers apply\|remove` без `--dry-run`; `client-direct add\|del\|exclude\|restore\|apply\|remove\|push`; `soax-auto run\|rotate` |
-| `exit-path` | `use`, `prefer`, `auto`, `works`, `drill`, `retest`, `transport-drill` |
+| `exit-path` | `use`, `prefer`, `auto`, `works`, `drill`, `retest`, `transport-drill`, `quarantine ПУТЬ\|off` |
 | `exit-warp` (на EXIT и с ENTRY) | `on`, `off`, `transport`, `account` |
 | `dot-switch`, `doh-switch`, `reality-dest-switch`, `awg-mobile`, `awg-old` | всё, кроме состояния и списка: `custom`, `yandex`, `set`, `reset`, `on`, `off` |
-| обслуживание | `self-heal run\|on\|off`, `maintenance`, `update-all`, `kalimera-updates install kernel`, `maintenance-time ЧЧ:ММ ЗОНА` |
-| безопасность | `f2b-reset IP\|--all`, `ssh-key-audit delete`, `telegram-test`, `kalimera-secretctl seal\|adopt\|link\|unlock` |
-| `kalimera-deploy` | любой `--resume`, с флагами и без, `--terminal-only`, `--dns-api set\|remove` |
+| обслуживание | `self-heal run\|on\|off`, `kalimera-domains on\|off\|act\|advise`, `maintenance`, `update-all`, `kalimera-updates install kernel`, `maintenance-time ЧЧ:ММ ЗОНА` |
+| безопасность | `f2b-reset IP\|--all`, `ssh-key-audit delete`, `telegram-test`, `kalimera-secretctl seal\|adopt\|link\|unlock`; на EXIT и FRONT: `entry-address allow АДРЕС`, `entry-address cancel` |
+| `kalimera-deploy` | любой `--resume`, с флагами и без, `--terminal-only`, `--dns-api set\|remove`, `--domains add\|remove`, `--spares add\|remove` |
 | каскад | на ENTRY: `cascade-reboot --yes`, `cascade-reboot auto on\|off`, `controller-backup` (создать копию), `controller-backup key`; на любом сервере: `cascade-maintenance start\|finish` |
 
 Без пароля:
@@ -102,7 +108,7 @@ proxy-address add 203.0.113.0/24   # адрес или сеть через ро�
 - экраны и проверки: `kalimera` (меню), `kalimera-help`, `kalimera-status`,
   `kalimera-test`, `awg-health`, `server-audit`, `cascade-check`, `dns-status`,
   `kalimera-updates` (проверка версий), `kalimera-settings`, `domain-route`;
-- клиенты: `vpn-user list`; `vless-user list`, `status`, `profiles`,
+- клиенты: `vpn-user list`; `vless-user list`, `status`, `profiles`, `domains`,
   `route ДОМЕН`, `bucket`, `bucket window`, `announce`, `direct ИМЯ` и
   `direct ИМЯ check ДОМЕН`;
 - списки без слов и с `list`: `ru-domain`, `se-domain`, `entry-domain`,
@@ -110,15 +116,16 @@ proxy-address add 203.0.113.0/24   # адрес или сеть через ро�
   `proxy-trackers`, `client-direct` (и `client-direct show ГРУППА`);
 - состояние без слов и со `status`: `ru-proxy`, `exit-path`, `exit-warp`,
   `soax-auto`, `dot-switch`, `doh-switch`, `reality-dest-switch`, `awg-mobile`,
-  `awg-old`, `self-heal`, `f2b-reset`, `ssh-key-audit`, `transport-guard`,
-  `reverse-probe`; `fail2ban-client status sshd`;
+  `awg-old`, `self-heal`, `kalimera-domains`, `f2b-reset`, `ssh-key-audit`, `transport-guard`,
+  `reverse-probe`, на EXIT и FRONT - `entry-address`; `fail2ban-client status sshd`;
   `kalimera-secretctl status|verify|check|seal-status`;
 - проверки, которые ничего не настраивают: `exit-path check`, `exit-path speed`,
   `exit-warp check`, `ru-proxy traffic`, `ru-proxy refused check`,
   `proxy-trackers check`, `proxy-trackers apply|remove ... --dry-run`,
-  `soax-auto locations`, `soax-auto balance`;
+  `soax-auto locations`, `soax-auto balance`, `kalimera-domains check`;
 - установщик и каскад: `kalimera-deploy --summary`, `--attach`, `--journal`,
-  `--dns-api`, `--dns-api check`; `cascade-reboot` без слов (порядок и проверка
+  `--dns-api`, `--dns-api check`, `--domains`, `--domains check`, `--spares`, `--spares check`,
+  `--entry-move-check`; `cascade-reboot` без слов (порядок и проверка
   без перезагрузки) и `cascade-reboot status`; `cascade-maintenance` (состояние);
   `maintenance-time show`;
 - справка команды, где она есть: `КОМАНДА --help`;

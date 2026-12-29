@@ -56,6 +56,8 @@
       "77.88.8.1"
     ]
   },
+{# Запасной DNS имён каскада (front_profile_spare_dns в defaults/main.yml). #}
+  "spare_dns": {{ (front_profile_spare_dns | default([])) | to_json }},
   "xhttp": {
     "path": {{ front_xhttp_path | to_json }},
     "mode": {{ front_xhttp_mode | to_json }}{% if front_xhttp_mode == 'packet-up' %},

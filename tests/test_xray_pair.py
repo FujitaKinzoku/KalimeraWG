@@ -380,7 +380,7 @@ class FirewallNameTests(unittest.TestCase):
         check = first["ansible.builtin.assert"]
         # Обе строки - условия первой задачи роли, а не её комментарии.
         self.assertIn("front_xray_version is match('^v[0-9]+[.][0-9]+[.][0-9]+$')", check["that"])
-        self.assertIn("front_xray_packages[ansible_architecture].url is search('/releases/download/' ~ "
+        self.assertIn("front_xray_packages[ansible_facts.architecture].url is search('/releases/download/' ~ "
                       "front_xray_version ~ '/')", check["that"])
         # Задача идёт на каждом включённом FRONT и ошибку не прощает.
         self.assertEqual({key: value for key, value in first.items() if key not in ("name", "ansible.builtin.assert")},
@@ -412,7 +412,7 @@ class FirewallNameTests(unittest.TestCase):
         ]
         results = run_role_tasks(role_tasks("main.yml")[:1], [case[:2] for case in cases], uplink.context(
             front_relay_enabled=True, front_origin_domain="origin.example.invalid",
-            front_certbot_email="owner@example.invalid", front_cdn_state="ready", ansible_architecture="x86_64"))
+            front_certbot_email="owner@example.invalid", front_cdn_state="ready", ansible_facts={"architecture": "x86_64"}))
         for (title, _extra, accepted), result in zip(cases, results):
             with self.subTest(case=title):
                 if accepted:

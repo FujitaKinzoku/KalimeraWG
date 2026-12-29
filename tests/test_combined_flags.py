@@ -61,6 +61,8 @@ SEPARATE_RUNS = (
     ("--enable-front",),
     ("--replace-front",),
     ("--restore-front",),
+    ("--entry-move",),
+    ("--entry-move-check",),
     ("--commit-front-replacement",),
     ("--rollback-front-replacement",),
     ("--update-components",),
@@ -108,6 +110,10 @@ class CombinedCase(InstallerCase):
         exit_vars["exit_awg_obfuscation"] = dict(PROFILE)
         deploy.yaml_write(self.exit_path, exit_vars)
         self.addresses: dict[str, str] = {}
+        # Адрес ENTRY, каким его видят серверы: общий либо по адресу сервера.
+        self.observed: object = "192.0.2.10"
+        # Сценарии Ansible, которые в этом запуске завершаются ошибкой.
+        self.failing: tuple[str, ...] = ()
         self.bootstrap_result: object = None
         self.forgotten: list[tuple] = []
 
@@ -158,6 +164,8 @@ class CombinedCase(InstallerCase):
         def ansible(_repo, _hosts, _vault, playbook, *_rest) -> None:
             self.events.append(("deploy", playbook))
             self.deploy_started.append(len(out.getvalue()))
+            if playbook in self.failing:
+                raise SystemExit("Шаг deploy завершился с ошибкой")
 
         def forget(*arguments: object) -> None:
             self.forgotten.append(arguments)
@@ -187,7 +195,12 @@ class CombinedCase(InstallerCase):
             # проверена на настоящем sshd в tests/test_tunnel_management.py.
             self.volume = enter(mock.patch.object(
                 deploy, "ssh_volume_check", return_value=(deploy.ADDRESS_CHECK_BYTES, deploy.ADDRESS_CHECK_BYTES)))
-            enter(mock.patch.object(deploy, "remote_observed_ssh_source_ipv4", return_value="192.0.2.10"))
+            enter(mock.patch.object(
+                deploy, "remote_observed_ssh_source_ipv4",
+                side_effect=lambda host, *_rest: (
+                    self.observed.get(host, "") if isinstance(self.observed, dict) else self.observed
+                ),
+            ))
             enter(mock.patch.object(
                 deploy, "probe_tcp_route",
                 return_value={"count": 100, "clean": 100, "slow": 0, "failed": 0, "rtt_ms": 90},
@@ -681,7 +694,7 @@ class RefusalTests(CombinedCase):
         return self.errors
 
     def test_feature_cannot_be_switched_on_and_off_in_one_run(self) -> None:
-        self.assertEqual(len(deploy.FEATURE_TITLES), 19)
+        self.assertEqual(len(deploy.FEATURE_TITLES), 21)
         for feature in deploy.FEATURE_TITLES:
             with self.subTest(feature=feature):
                 other = "--disable-telegram" if feature == "ru-proxy" else "--disable-ru-proxy"
@@ -689,12 +702,17 @@ class RefusalTests(CombinedCase):
                 self.assertIn(f"--enable-{feature} и --disable-{feature} нельзя указывать вместе", message)
 
     def test_standby_exit_cannot_leave_together_with_a_feature_that_needs_it(self) -> None:
-        for feature in ("fallback-transport", "loss-switch", "fastest-path", "cold-standby", "reverse-probe"):
+        for feature in ("fallback-transport", "ssh-transport", "loss-switch", "fastest-path", "cold-standby",
+                        "reverse-probe"):
             with self.subTest(feature=feature):
                 message = self.refused(f"--enable-{feature}", "--disable-standby-exit")
                 self.assertIn(f"--disable-standby-exit и --enable-{feature} нельзя указывать вместе", message)
                 self.assertIn("работает только с резервным EXIT. Уберите одну из команд", message)
                 self.assertIn(deploy.FEATURE_TITLES[feature], message)
+
+    def test_ssh_transport_cannot_come_while_the_tls_one_leaves(self) -> None:
+        message = self.refused("--enable-ssh-transport", "--disable-fallback-transport")
+        self.assertIn("--disable-fallback-transport и --enable-ssh-transport нельзя указывать вместе", message)
 
     def test_other_kinds_of_runs_still_go_alone(self) -> None:
         for separate in SEPARATE_RUNS:
@@ -776,7 +794,7 @@ class TableTests(unittest.TestCase):
     def test_every_switch_of_every_feature_is_in_the_order_once(self) -> None:
         flags = [switch.flag for switch in deploy.FEATURE_SWITCHES]
         expected = {f"--{action}-{feature}" for feature in deploy.FEATURE_TITLES for action in ("enable", "disable")}
-        self.assertEqual(len(flags), 38)
+        self.assertEqual(len(flags), 42)
         self.assertEqual(set(flags), expected)
 
     def test_features_that_others_need_come_first(self) -> None:
@@ -1007,6 +1025,47 @@ class VisibleErrorTests(unittest.TestCase):
         task = next(item for item in tasks if item["name"].startswith("Удаление невыбранной конфигурации"))
         self.assertEqual(task["ansible.builtin.file"]["state"], "absent")
         self.assertNotIn("no_log", task)
+
+
+class DomainsCommandTests(CombinedCase):
+    """kalimera-deploy --domains целиком, от точки входа: серверов команда не касается."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        deploy.yaml_write(self.front_path, {
+            "awg_node_role": "front", "front_enabled": True, "front_access_modes": ["cdn"],
+            "front_cdn_domain": "cdn.example.com", "front_origin_domain": "front.example.com", "front_xhttp_path": "/Path123"})
+
+    def test_domain_is_accepted_without_any_deploy(self) -> None:
+        certificate = {"names": ["one.example.net"], "days": 60}
+        with mock.patch.object(deploy, "http_status", return_value=400), \
+                mock.patch.object(deploy, "served_certificate", return_value=certificate):
+            output = self.run_deploy("--domains", "add", "one.example.net", resume=False)
+        self.assertIsNone(self.stopped, self.errors)
+        self.assertIn("one.example.net принят", output)
+        self.assertEqual(deploy.load_yaml(self.front_path)["front_spare_cdn_domains"], ["one.example.net"])
+        self.assertEqual(self.ansible.call_count, 0)
+        output = self.run_deploy("--domains", resume=False)
+        self.assertIsNone(self.stopped, self.errors)
+        self.assertIn("one.example.net", output)
+        self.assertIn("очередь пуста", output)
+        self.assert_nothing_changed()
+
+    def test_list_waits_for_nobody_and_a_change_waits_for_the_deploy(self) -> None:
+        with mock.patch.object(deploy.SESSION, "acquire", return_value="Сейчас идёт kalimera-deploy") as acquire:
+            self.run_deploy("--domains", resume=False)
+            self.assertIsNone(self.stopped, self.errors)
+            acquire.assert_not_called()
+            self.run_deploy("--domains", "remove", "one.example.net", resume=False)
+            self.assertIn("Сейчас идёт kalimera-deploy", str(self.stopped))
+        self.assert_nothing_changed()
+
+    def test_command_goes_alone(self) -> None:
+        for flags in (("--domains", "check", "--resume"), ("--dns-api", "--domains")):
+            with self.subTest(flags=flags):
+                self.run_deploy(*flags, resume=False)
+                self.assertEqual(self.stopped.code, 2)
+                self.assert_nothing_changed()
 
 
 if __name__ == "__main__":

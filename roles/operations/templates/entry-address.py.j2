@@ -1,0 +1,510 @@
+#!/usr/bin/env python3
+"""entry-address: допуск нового адреса ENTRY на этом сервере (EXIT и FRONT).
+
+entry-address [status]       с каких адресов сервер принимает ключи ENTRY
+entry-address allow АДРЕС    допустить новый публичный адрес ENTRY
+entry-address cancel         отменить допуск, сделанный этой командой
+
+EXIT и FRONT принимают ключи ENTRY только с его адреса. Если облако сменило
+адрес ENTRY, он не может ни управлять серверами, ни собрать доли ключа и открыть
+хранилище секретов после перезагрузки, а его попытки входа Fail2Ban считает
+подбором и закрывает новому адресу все порты. Исправить это сам ENTRY не может:
+команду выполняет владелец, войдя на сервер своим ключом.
+
+Команда меняет только доступ ENTRY по SSH:
+
+  * добавляет новый адрес к прежнему в from= двух ключей ENTRY - управления и
+    выдачи доли хранилища; остальные ключи не трогает;
+  * снимает с нового адреса бан Fail2Ban и вносит его в исключения;
+  * разрешает ему SSH в UFW без ограничения частоты, как прежнему.
+
+Туннель, сторож транспорта, WARP и Xray настраивает ENTRY, когда получит доступ.
+Временные настройки убирает следующий deploy: он записывает ключам адрес, с
+которого ENTRY подключился.
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import fcntl
+import ipaddress
+import json
+import os
+import pwd
+import re
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+{# Ключ управления принадлежит ENTRY, только когда каскадом управляют с него.
+   Если контроллер стоит на другой машине, её адрес не менялся. #}
+{% set entry_host = ((groups | default({})).get('entry') or [''])[0] %}
+{% set entry_values = hostvars[entry_host] if entry_host else {} %}
+{% set management_key = (lookup('ansible.builtin.file', ansible_ssh_private_key_file ~ '.pub', errors='ignore') | default('', true))
+     if (entry_values.ansible_connection | default('') == 'local' and ansible_ssh_private_key_file is defined) else '' %}
+{% set share_key = (vault_runtime_exchange_public_keys | default({})).get(entry_host, '')
+     if (runtime_secrets_enabled | default(false) | bool and entry_host in (runtime_secrets_peer_inventory_hosts | default([]))) else '' %}
+{% set keys = [] %}
+{% if (management_key | string).split() | length > 1 %}
+{%   set _ = keys.append({'title': 'Ключ управления', 'blob': (management_key | string).split()[1]}) %}
+{% endif %}
+{% if (share_key | string).split() | length > 1 %}
+{%   set _ = keys.append({'title': 'Ключ выдачи доли хранилища', 'blob': (share_key | string).split()[1]}) %}
+{% endif %}
+{% set servers = [] %}
+{% for host in (groups | default({})).get('exit', []) + (groups | default({})).get('front', []) %}
+{%   set _ = servers.append(hostvars[host].ansible_host | default('') | string) %}
+{% endfor %}
+CONFIG = {
+    "server": {{ (awg_node_role | default('') | upper) | to_json }},
+    "user": {{ (security_admin_user | default('kalimera')) | to_json }},
+    "authorized_keys": {{ ('/home/' ~ (security_admin_user | default('kalimera')) ~ '/.ssh/authorized_keys') | to_json }},
+    # Открытые части ключей ENTRY: по ним находятся строки authorized_keys.
+    "keys": {{ keys | to_json }},
+    # Адреса EXIT и FRONT: ввести вместо адреса ENTRY один из них - явная ошибка.
+    "servers": {{ servers | to_json }},
+    "state": {{ security_entry_address_state_path | default('/var/lib/awg-iac/security/entry-address.json') | to_json }},
+    "jail": {{ security_fail2ban_file | default('/etc/fail2ban/jail.d/zz-awg-sshd.local') | to_json }},
+    "jail_extra": {{ security_entry_address_fail2ban_path | default('/etc/fail2ban/jail.d/zzz-kalimera-entry-address.local') | to_json }},
+    "interface": {{ (exit_wan_interface | default('')) | to_json }},
+    "ports": {{ ([ansible_port | default(22) | int, ssh_listen_port | default(ansible_port | default(22)) | int] | unique | list) | to_json }},
+    "fail2ban_client": "/usr/bin/fail2ban-client",
+    # Очередь запусков из роли security, а не сам /usr/sbin/ufw: запуск ждёт Fail2Ban.
+    "ufw": "/usr/local/sbin/ufw",
+}
+
+COMMAND_SECONDS = 60
+FIREWALL_ATTEMPTS = 5
+FIREWALL_PAUSE = 1.0
+RULE_COMMENT = "Временный допуск нового адреса ENTRY"
+FROM_OPTION = re.compile(r'(?:^|,)from="([^"]*)"')
+ERROR_LINE = re.compile(r"\bERROR:?\s+(.+)")
+
+
+class Refusal(Exception):
+    """Причина, по которой команда ничего не изменила."""
+
+
+def run(*argv: str) -> subprocess.CompletedProcess:
+    """Выполнить системную программу; её отсутствие и зависание - обычный отказ."""
+    try:
+        return subprocess.run(argv, capture_output=True, text=True, timeout=COMMAND_SECONDS, check=False,
+                              stdin=subprocess.DEVNULL, env=dict(os.environ, LC_ALL="C.UTF-8"))
+    except (OSError, subprocess.SubprocessError) as error:
+        return subprocess.CompletedProcess(argv, 127, "", str(error))
+
+
+def reason(result: subprocess.CompletedProcess) -> str:
+    lines = (result.stderr.strip() or result.stdout.strip()).splitlines()
+    # Fail2Ban пишет причину первой, а последней - только итог проверки.
+    errors = [match.group(1).strip() for line in lines
+              if (match := ERROR_LINE.search(line)) and "test configuration failed" not in line]
+    return errors[0] if errors else lines[-1].strip() if lines else f"код {result.returncode}"
+
+
+def parse_address(text: str) -> str:
+    try:
+        address = ipaddress.IPv4Address(text)
+    except ValueError:
+        raise Refusal(f"«{text}» - не адрес IPv4. Нужен новый публичный адрес ENTRY из панели облака.") from None
+    if not address.is_global or address.is_multicast:
+        raise Refusal(f"{address} - не публичный адрес. Нужен адрес ENTRY из панели облака, "
+                      "а не адрес внутри туннеля или локальной сети.")
+    if str(address) in CONFIG["servers"]:
+        raise Refusal(f"{address} - адрес EXIT или FRONT этого каскада, а не ENTRY.")
+    return str(address)
+
+
+# --- Временный допуск: какой адрес добавила эта команда ---
+
+
+def read_state() -> dict:
+    """Запись о допуске; пустая - допуска нет.
+
+    stale - прежние временные адреса, которые ещё не удалось убрать.
+    """
+    try:
+        value = json.loads(Path(CONFIG["state"]).read_text(encoding="utf-8"))
+        return {"address": str(ipaddress.IPv4Address(value["address"])), "since": int(value["since"]),
+                "stale": [str(ipaddress.IPv4Address(item)) for item in value.get("stale", [])]}
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        raise Refusal(f"Запись о допуске повреждена: {CONFIG['state']}. Удалите файл и повторите команду; "
+                      "лишний адрес уберёт следующий deploy.") from None
+
+
+def write_state(address: str, since: int, stale: list[str]) -> None:
+    text = json.dumps({"address": address, "since": since, "stale": stale})
+    write_file(Path(CONFIG["state"]), text + "\n", 0o600)
+
+
+def write_file(path: Path, text: str, mode: int) -> None:
+    """Записать файл целиком или не записать вовсе."""
+    handle, name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
+    try:
+        with os.fdopen(handle, "w", encoding="utf-8", errors="surrogateescape", newline="") as stream:
+            stream.write(text)
+            os.fchmod(stream.fileno(), mode)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(name, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(name)
+        raise
+
+
+@contextlib.contextmanager
+def lock():
+    """Одна команда за раз: каталог состояния доступен только root."""
+    path = Path(CONFIG["state"]).with_suffix(".lock")
+    with open(path, "w", encoding="ascii") as stream:
+        fcntl.flock(stream, fcntl.LOCK_EX)
+        yield
+
+
+# --- Ключи ENTRY в authorized_keys администратора ---
+
+
+@contextlib.contextmanager
+def as_admin():
+    """Работать с домашним каталогом администратора от его имени.
+
+    Каталог ему и принадлежит: подложенная там ссылка на чужой файл не даёт
+    команде, запущенной от root, прочитать или переписать этот файл.
+    """
+    if os.geteuid() != 0:
+        yield
+        return
+    account = pwd.getpwnam(CONFIG["user"])
+    groups = os.getgroups()
+    os.setgroups([account.pw_gid])
+    os.setegid(account.pw_gid)
+    os.seteuid(account.pw_uid)
+    try:
+        yield
+    finally:
+        os.seteuid(0)
+        os.setegid(0)
+        os.setgroups(groups)
+
+
+def read_keys() -> tuple[list[str], int]:
+    """Строки authorized_keys и права файла."""
+    path = CONFIG["authorized_keys"]
+    try:
+        with as_admin():
+            handle = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+            with os.fdopen(handle, encoding="utf-8", errors="surrogateescape", newline="") as stream:
+                details = os.fstat(stream.fileno())
+                if not stat.S_ISREG(details.st_mode):
+                    raise Refusal(f"{path} - не обычный файл. Ничего не изменено.")
+                return stream.read().splitlines(keepends=True), stat.S_IMODE(details.st_mode)
+    except (OSError, KeyError) as error:
+        raise Refusal(f"Не читается {path}: {error}. Ничего не изменено.") from None
+
+
+def key_sources(lines: list[str], blob: str) -> list[tuple[int, list[str] | None]]:
+    """Строки с этим ключом: номер и адреса из from=; None - адрес не ограничен."""
+    found = []
+    for number, line in enumerate(lines):
+        if line.lstrip().startswith("#") or blob not in line.split():
+            continue
+        match = FROM_OPTION.search(line)
+        found.append((number, [item for item in match.group(1).split(",") if item] if match else None))
+    return found
+
+
+def deploy_took_over(lines: list[str], remove: list[str]) -> bool:
+    """Кроме remove, у ключа ENTRY нет публичного адреса: их записал deploy.
+
+    Такой адрес уже не временный: без него ENTRY снаружи не войдёт. Адрес внутри
+    туннеля (запасной путь управления) не в счёт: без доступа нет и туннеля.
+    """
+    for key in CONFIG["keys"]:
+        for _number, sources in key_sources(lines, key["blob"]):
+            if sources is None or not set(sources) & set(remove):
+                continue
+            rest = [item for item in sources if item not in remove]
+            if all(is_private(item) for item in rest):
+                return True
+    return False
+
+
+def is_private(text: str) -> bool:
+    try:
+        return ipaddress.ip_address(text).is_private
+    except ValueError:
+        return False
+
+
+def change_keys(address: str, remove: list[str]) -> tuple[list[str], list[str]]:
+    """Добавить address и убрать remove в from= ключей ENTRY: (что сделано, чего не вышло)."""
+    lines, mode = read_keys()
+    done, problems, changed = [], [], False
+    for key in CONFIG["keys"]:
+        found = key_sources(lines, key["blob"])
+        if not found:
+            if address:
+                problems.append(f"{key['title']}: в {CONFIG['authorized_keys']} его нет, адрес добавить некуда.")
+            continue
+        for number, sources in found:
+            if sources is None:
+                done.append(f"{key['title']}: адрес не ограничен, менять нечего.")
+                continue
+            wanted = [item for item in sources if item not in remove]
+            if address and address not in wanted:
+                wanted.append(address)
+            if wanted != sources:
+                start, end = FROM_OPTION.search(lines[number]).span(1)
+                lines[number] = lines[number][:start] + ",".join(wanted) + lines[number][end:]
+                changed = True
+            done.append(f"{key['title']}: принимается с {', '.join(wanted)}.")
+    if changed:
+        try:
+            with as_admin():
+                write_file(Path(CONFIG["authorized_keys"]), "".join(lines), mode)
+        except OSError as error:
+            return [], [*problems, f"{CONFIG['authorized_keys']} не записан: {error}. Ключи прежние."]
+    return done, problems
+
+
+# --- Fail2Ban и UFW ---
+
+
+def change_fail2ban(address: str, remove: list[str]) -> tuple[list[str], list[str]]:
+    """Исключение и снятие бана. Исключение лежит в файле: оно переживает перезапуск службы."""
+    client, extra = CONFIG["fail2ban_client"], Path(CONFIG["jail_extra"])
+    if not os.access(client, os.X_OK) or not Path(CONFIG["jail"]).is_file():
+        return ["Fail2Ban: защита SSH не настроена, исключение не нужно."], []
+    try:
+        if address:
+            write_file(extra, f"# {RULE_COMMENT}: entry-address allow.\n"
+                              "# Файл убирают entry-address cancel и следующий deploy.\n"
+                              f"[sshd]\nignoreip = %(known/ignoreip)s {address}\n", 0o644)
+        else:
+            extra.unlink(missing_ok=True)
+    except OSError as error:
+        return [], [f"Fail2Ban: не записан {extra}: {error}."]
+    if address:
+        check = run(client, "-t")
+        if check.returncode != 0:
+            extra.unlink(missing_ok=True)
+            return [], [f"Fail2Ban: проверка настроек не прошла: {reason(check)}. "
+                        "Исключение убрано, защита SSH прежняя."]
+    if run(client, "ping").returncode != 0:
+        return ["Fail2Ban: служба не отвечает; исключение подействует с её запуском." if address
+                else "Fail2Ban: служба не отвечает; исключение убрано из настроек."], []
+    for item in remove:
+        # Ответ не разбирается: после перезапуска службы этого адреса в ней нет.
+        run(client, "set", "sshd", "delignoreip", item)
+    if not address:
+        return [f"Fail2Ban: {', '.join(remove)} больше не исключение."], []
+    added = run(client, "set", "sshd", "addignoreip", address)
+    if added.returncode != 0:
+        return [], [f"Fail2Ban: исключение не применено: {reason(added)}."]
+    unbanned = run(client, "set", "sshd", "unbanip", address)
+    if unbanned.returncode != 0:
+        return [], [f"Fail2Ban: бан не снят: {reason(unbanned)}. Проверьте: f2b-reset {address}."]
+    banned = unbanned.stdout.strip() not in ("", "0")
+    return [f"Fail2Ban: {'бан снят, ' if banned else 'бана не было, '}{address} в исключениях."], []
+
+
+def ssh_rule(source: str, port: int) -> list[str]:
+    return ["allow", "in", "on", CONFIG["interface"], "proto", "tcp", "from", source, "to", "any", "port", str(port)]
+
+
+def firewall_steps(address: str, remove: list[str]) -> list[tuple[list[str], str]]:
+    """Чего не хватает в UFW: команда и текст на случай её отказа."""
+    shown = run(CONFIG["ufw"], "show", "added")
+    if shown.returncode != 0:
+        raise Refusal(f"UFW: правила не читаются: {reason(shown)}.")
+    allowed, banned = set(), set()
+    for line in shown.stdout.splitlines():
+        rule, _, comment = line.partition(" comment ")
+        words = rule.split()
+        if "from" not in words[:-1]:
+            continue
+        source = words[words.index("from") + 1]
+        target = words[words.index("to"):] if "to" in words else []
+        port = target[target.index("port") + 1] if "port" in target[:-1] else ""
+        if "reject" in words and "by Fail2Ban" in comment:
+            banned.add(source)
+        elif "allow" in words and CONFIG["interface"] in words:
+            allowed.add((source, port))
+    steps = []
+    for port in CONFIG["ports"]:
+        steps += [(["--force", "delete", *ssh_rule(item, port)], f"UFW: правило для {item} не убрано")
+                  for item in remove if (item, str(port)) in allowed]
+        if address and (address, str(port)) not in allowed:
+            steps.append((["prepend", *ssh_rule(address, port), "comment", RULE_COMMENT], "UFW: правило не добавлено"))
+    if address in banned:
+        steps.append((["--force", "delete", "reject", "from", address, "to", "any"], f"UFW: бан {address} не снят"))
+    return steps
+
+
+def change_firewall(address: str, remove: list[str]) -> tuple[list[str], list[str]]:
+    """Прежнему адресу SSH разрешён без ограничения частоты; новому - так же.
+
+    ufw читает правила до того, как берёт блокировку. Запуски через очередь ждут
+    друг друга, но прямой вызов ufw из /usr/sbin её обходит, и одна из записей
+    теряется. Поэтому правила перечитываются после паузы, и потерянное делается
+    заново.
+    """
+    if not os.access(CONFIG["ufw"], os.X_OK) or not CONFIG["interface"]:
+        return ["UFW: не настроен, правило не нужно."], []
+    for attempt in range(FIREWALL_ATTEMPTS + 1):
+        try:
+            steps = firewall_steps(address, remove)
+        except Refusal as error:
+            return [], [str(error)]
+        if not steps:
+            break
+        if attempt == FIREWALL_ATTEMPTS:
+            return [], ["UFW: изменения не сохраняются, правила одновременно меняет другая программа."]
+        started = time.monotonic()
+        results = [(text, run(CONFIG["ufw"], *step)) for step, text in steps]
+        problems = [f"{text}: {reason(result)}." for text, result in results if result.returncode != 0]
+        if problems:
+            return [], problems
+        # Чужой запуск ufw, прочитавший прежние правила, за это время закончится.
+        time.sleep(max(FIREWALL_PAUSE, 2 * (time.monotonic() - started)))
+    if not address:
+        return [f"UFW: отдельное правило для {', '.join(remove)} убрано."], []
+    return [f"UFW: SSH с {address} разрешён временным правилом; до следующего deploy awg-health отмечает, "
+            "что UFW отличается от управляемого."], []
+
+
+# --- Команды ---
+
+
+def report(done: list[str], problems: list[str]) -> None:
+    for line in done:
+        print(line)
+    for line in problems:
+        print(line, file=sys.stderr)
+
+
+def require_keys() -> list[str]:
+    """Строки authorized_keys, если в них есть хотя бы один ключ ENTRY."""
+    lines, _mode = read_keys()
+    if not any(key_sources(lines, key["blob"]) for key in CONFIG["keys"]):
+        raise Refusal(f"В {CONFIG['authorized_keys']} нет ключей ENTRY. Ничего не изменено.")
+    return lines
+
+
+def command_status() -> int:
+    lines, _mode = read_keys()
+    state = read_state()
+    print(f"Сервер: {CONFIG['server']}")
+    for key in CONFIG["keys"]:
+        found = key_sources(lines, key["blob"])
+        sources = "; ".join("любого адреса" if item is None else ", ".join(item) for _number, item in found)
+        print(f"{key['title']}: " + (f"принимается с {sources}" if found else "не найден"))
+    if state:
+        since = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(state["since"]))
+        print(f"Временный допуск: {state['address']}, с {since}")
+        print("Отменить: entry-address cancel; после переезда ENTRY его убирает deploy")
+    else:
+        print("Временный допуск: нет")
+    return 0
+
+
+def command_allow(text: str) -> int:
+    address = parse_address(text)
+    with lock():
+        state = read_state()
+        previous = state.get("address", "")
+        lines = require_keys()
+        found = [key_sources(lines, key["blob"]) for key in CONFIG["keys"]]
+        accepted = all(rows and all(sources is None or address in sources for _number, sources in rows)
+                       for rows in found)
+        if previous != address and accepted:
+            print(f"{CONFIG['server']} уже принимает ключи ENTRY с {address}. Ничего не изменено.")
+            if previous:
+                print(f"Прежний временный допуск {previous} остаётся. Отменить: entry-address cancel")
+            return 0
+        remove = [item for item in dict.fromkeys([previous, *state.get("stale", [])]) if item and item != address]
+        if deploy_took_over(lines, remove):
+            print(f"{', '.join(remove)} остаётся: deploy уже записал ключу ENTRY этот адрес.")
+            remove = []
+        # Запись раньше изменений: если команда прервётся, cancel уберёт сделанное.
+        # Заменённые адреса забываются, только когда убраны отовсюду: повтор allow и
+        # cancel доделывают то, что не удалось.
+        since = int(time.time())
+        write_state(address, since, remove)
+        done, problems = [], []
+        for change in (change_fail2ban, change_firewall, change_keys):
+            result = change(address, remove)
+            done += result[0]
+            problems += result[1]
+        report(done, problems)
+        if not problems and remove:
+            write_state(address, since, [])
+    if problems:
+        print(f"Допуск неполный. Исправьте причину и повторите: entry-address allow {address}", file=sys.stderr)
+        return 1
+    print(f"Итог: {CONFIG['server']} принимает ENTRY с {address}. То же нужно на остальных EXIT и FRONT каскада.")
+    return 0
+
+
+def command_cancel() -> int:
+    with lock():
+        state = read_state()
+        if not state:
+            print("Временного допуска нет. Ничего не изменено.")
+            return 0
+        previous = state["address"]
+        remove = [previous, *state["stale"]]
+        lines, _mode = read_keys()
+        if deploy_took_over(lines, remove):
+            raise Refusal(f"ENTRY уже переведён на {previous}: deploy записал ключу только этот адрес. Отмена закрыла "
+                          "бы ENTRY доступ, ничего не изменено. Остаток допуска уберёт следующий deploy.")
+        done, problems = [], []
+        for change in (change_keys, change_firewall, change_fail2ban):
+            result = change("", remove)
+            done += result[0]
+            problems += result[1]
+        report(done, problems)
+        if problems:
+            print("Допуск убран не полностью. Повторите: entry-address cancel", file=sys.stderr)
+            return 1
+        Path(CONFIG["state"]).unlink(missing_ok=True)
+    print(f"Итог: временный допуск {previous} отменён.")
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="entry-address",
+        description="Допуск нового адреса ENTRY на EXIT и FRONT, когда облако сменило адрес ENTRY.",
+        allow_abbrev=False,
+    )
+    commands = parser.add_subparsers(dest="command")
+    commands.add_parser("status", help="с каких адресов сервер принимает ключи ENTRY")
+    allow = commands.add_parser("allow", help="допустить новый публичный адрес ENTRY")
+    allow.add_argument("address", metavar="АДРЕС", help="новый адрес ENTRY из панели облака")
+    commands.add_parser("cancel", help="отменить допуск, сделанный этой командой")
+    args = parser.parse_args(argv)
+    if os.geteuid() != 0:
+        print("Команда выполняется через управление KalimeraWG.", file=sys.stderr)
+        return 2
+    try:
+        if args.command == "allow":
+            return command_allow(args.address)
+        return command_cancel() if args.command == "cancel" else command_status()
+    except Refusal as error:
+        print(error, file=sys.stderr)
+        return 1
+    except OSError as error:
+        print(f"Команда не выполнена: {error}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -9,6 +9,19 @@
 {# Третий EXIT (entry_third_exit_*): ещё один резерв, путь third. #}
 {% set third = entry_third_exit_enabled | default(false) | bool %}
 {% set client_unit = transit_tls_client_unit | default('kalimera-transit-tls@.service') %}
+{# Третий транспорт (роль transit_ssh): последний в списке каждого пути. #}
+{% set ssh_ports = transit_ssh_local_ports | default({'primary': 20446, 'standby': 20447, 'third': 20448}) %}
+{% set ssh_unit = transit_ssh_client_unit | default('kalimera-transit-ssh@.service') %}
+{% set ssh_transports = {} %}
+{% if transit_ssh_enabled | default(false) | bool %}
+{% for path in ['primary', 'standby', 'third'] %}
+{% set _ = ssh_transports.update({path: [{
+  'name': 'ssh', 'label': 'внутри SSH',
+  'endpoint': '127.0.0.1:' ~ ssh_ports[path],
+  'service': ssh_unit | replace('@.service', '@' ~ path ~ '.service')
+}]}) %}
+{% endfor %}
+{% endif %}
 {% set retest_hour = transit_tls_retest_hour_utc | default(1) %}
 {% set primary_extra = {'transports': [
   {'name': 'awg', 'label': 'прямой',
@@ -16,21 +29,21 @@
   {'name': 'tls', 'label': 'внутри TLS',
    'endpoint': '127.0.0.1:' ~ local_ports.primary,
    'service': client_unit | replace('@.service', '@primary.service')}
-]} if tls else {} %}
+] + ssh_transports.get('primary', [])} if tls else {} %}
 {% set standby_extra = {'transports': [
   {'name': 'awg', 'label': 'прямой',
    'endpoint': entry_standby_exit_public_ipv4 ~ ':' ~ (entry_standby_exit_endpoint | string).split(':')[-1]},
   {'name': 'tls', 'label': 'внутри TLS',
    'endpoint': '127.0.0.1:' ~ local_ports.standby,
    'service': client_unit | replace('@.service', '@standby.service')}
-]} if tls else {} %}
+] + ssh_transports.get('standby', [])} if tls else {} %}
 {% set third_extra = {'transports': [
   {'name': 'awg', 'label': 'прямой',
    'endpoint': entry_third_exit_public_ipv4 ~ ':' ~ (entry_third_exit_endpoint | string).split(':')[-1]},
   {'name': 'tls', 'label': 'внутри TLS',
    'endpoint': '127.0.0.1:' ~ (local_ports.third | default(20445)),
    'service': client_unit | replace('@.service', '@third.service')}
-]} if (tls and third) else {} %}
+] + ssh_transports.get('third', [])} if (tls and third) else {} %}
 {% set retest_extra = {'transport_retest_hour_utc': retest_hour | int}
    if (tls and retest_hour is not none and retest_hour | string | length > 0) else {} %}
 {# Уход с теряющего пути: ключи появляются, только когда правило включено. #}
@@ -117,6 +130,12 @@
   'slow_interval_seconds': [reverse_slow[0] | int, reverse_slow[1] | int],
   'tick_seconds': (exit_reverse_probe_interval | default('30s') | string | replace('s', '')) | int
 }} if reverse else {} %}
+{# Выход через WARP в выборе пути: без WARP на EXIT выбирать по нему нечего. #}
+{% set warp_extra = {'warp': {
+  'after_seconds': entry_exit_path_warp_after_seconds | default(600) | int,
+  'return_seconds': entry_exit_path_warp_return_seconds | default(1800) | int
+}} if ((exit_warp_enabled | default(false) | bool)
+       and (entry_exit_path_warp_enabled | default(true) | bool)) else {} %}
 {% set primary_address = {'server_address': security_interserver_peer_ipv4}
    if ((diagnosis or reverse) and (security_interserver_peer_ipv4 | default('') | length > 0)) else {} %}
 {% set standby_address = {'server_address': entry_standby_exit_public_ipv4}
@@ -225,4 +244,4 @@
   'dns_both_exits': entry_dns_via_exit_both | default(true) | bool,
   'notify_command': ([awg_telegram_monitor_path | default('/usr/local/sbin/awg-telegram-monitor'), '--notify']
                      if (awg_telegram_monitor_enabled | default(false) | bool) else [])
-}, **dict(dict(dict(dict(dict(dict(transport_extra, **loss_extra), **failure_extra), **cold_extra), **reverse_extra), **fastest_extra), **speed_extra)) | to_nice_json(ensure_ascii=False) }}
+}, **dict(dict(dict(dict(dict(dict(dict(transport_extra, **loss_extra), **failure_extra), **cold_extra), **reverse_extra), **fastest_extra), **speed_extra), **warp_extra)) | to_nice_json(ensure_ascii=False) }}

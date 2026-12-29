@@ -7,12 +7,15 @@ import binascii
 import copy
 import fcntl
 import hashlib
+import http.client
 import json
 import os
 import pwd
 import re
 import secrets
 import signal
+import socket
+import ssl
 import stat
 import subprocess
 import sys
@@ -432,6 +435,20 @@ PROFILE_KINDS = ("auto", "main"{{ ', "spare"' if ((front_spare_cdn_domains | def
 # резерве: только отдельный профиль -SPARE, который выбирают в приложении сами.
 SPARE_CDN_AUTO = {{ 'True' if (front_spare_cdn_auto | default(true) | bool) else 'False' }}
 SPARE_CDN_MAX = 2
+# Заменённые домены CDN и порядок остальных (vless-user domains replace): выбор
+# владельца главнее списка из inventory, пока ENTRY не записал его туда же при
+# очередном kalimera-deploy --resume. Лежит рядом с остальным состоянием vless-user.
+DOMAIN_ORDER_FILE = Path({{ front_vless_domain_order_path | default('/usr/local/etc/xray/vless-domains.json') | to_json }})
+# Датчик молчащих доменов (vless-user domains): приёмник kalimera-front-domain-sensor
+# хранит у каждого домена время последнего прихода телефонов, секундами с загрузки
+# сервера. Есть он, только если в -AUTO больше одного домена.
+DOMAIN_SENSOR = {{ 'True' if (front_domain_sensor_active | default(false) | bool) else 'False' }}
+DOMAIN_SENSOR_STATE = Path({{ ((front_domain_sensor_dir | default('/run/kalimera-front-domain-sensor')) ~ '/state.json') | to_json }})
+DOMAIN_SILENT_SECONDS = {{ front_domain_sensor_silent_seconds | default(600) | int }}
+DOMAIN_ONLINE_GAP = {{ front_domain_sensor_online_gap_seconds | default(180) | int }}
+# Проба awg-health через домен доказывает, что его CDN передаёт Referer. Идёт она
+# вместе с самопроверкой сервера, раз в несколько минут; срок взят с запасом.
+DOMAIN_PROBE_FRESH = 1800
 # Аварийный канал через бакет S3 (kalimera-deploy --resume --enable-bucket-channel):
 # отдельная служба Xray с входом XDRIVE и профиль -BUCKET («bucket» в PROFILE_KINDS).
 # Службой управляет kalimera-bucket: в холодном резерве она остановлена, и FRONT
@@ -1612,6 +1629,7 @@ AUTO_FIRST_RESERVE_FACTOR = 10_000
 AUTO_FACTOR_BUDGET = 3_000_000_000
 AUTO_PROBE_URL = "https://www.gstatic.com/generate_204"
 AUTO_MAX_RESERVE_BYTES = 262144
+SPARE_DNS = re.compile(r"https\+local://[0-9]{1,3}(?:\.[0-9]{1,3}){3}(?::[0-9]{1,5})?/[A-Za-z0-9/_-]{1,64}")
 AUTO_HOSTNAME = re.compile(
     r"(?=.{1,253}$)[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
     r"(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*"
@@ -1653,12 +1671,18 @@ def reserve_costs(count: int) -> list:
 
 
 def spare_domains(settings: dict) -> list:
-    """Домены запасных CDN этого FRONT; пусто - запасного CDN нет.
+    """Запасные домены CDN, которые стоят в профилях; пусто - запасного CDN нет.
 
     Запасной CDN - ещё один ресурс CDN с тем же источником (origin-домен этого
     FRONT). Запрос через него приходит на тот же nginx и тот же Xray, поэтому
-    профиль отличается от основного только клиентским доменом.
+    профиль отличается от основного только клиентским доменом. Телефон с -AUTO
+    опрашивает каждый домен, поэтому их не больше двух; остальные ждут замены.
     """
+    return reserved_domains(settings)[:SPARE_CDN_MAX]
+
+
+def reserved_domains(settings: dict) -> list:
+    """Все запасные домены каскада: и те, что в профилях, и те, что в очереди."""
     if "spare" not in PROFILE_KINDS:
         return []
     value = settings.get("spare_cdn")
@@ -1669,7 +1693,58 @@ def spare_domains(settings: dict) -> list:
     for name in names if isinstance(names, list) else []:
         if isinstance(name, str) and DOMAIN_RE.fullmatch(name) and name not in own and name not in picked:
             picked.append(name)
-    return picked[:SPARE_CDN_MAX]
+    return picked
+
+
+def load_domain_order() -> dict:
+    """{"retired": {домен: когда заменён}, "order": [...]}; нет файла или испорчен - замен не было."""
+    try:
+        raw = json.loads(DOMAIN_ORDER_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        raw = None
+    if not isinstance(raw, dict) or raw.get("schema") != 1:
+        return {"retired": {}, "order": []}
+
+    def names(value: object) -> list:
+        return [name for name in value if isinstance(name, str) and DOMAIN_RE.fullmatch(name)] \
+            if isinstance(value, (list, dict)) else []
+
+    retired = raw.get("retired") if isinstance(raw.get("retired"), dict) else {}
+    return {"retired": {name: retired[name] if isinstance(retired[name], int) else 0 for name in names(retired)},
+            "order": names(raw.get("order") if isinstance(raw.get("order"), list) else None)}
+
+
+def cascade_cdn_domains(settings: dict) -> list:
+    """Все домены CDN каскада по inventory: основной, запасные, очередь."""
+    domains = settings.get("domains")
+    main = domains.get("cdn") if isinstance(domains, dict) and "cdn" in (settings.get("access_modes") or []) else None
+    return [main, *reserved_domains(settings)] if isinstance(main, str) and main else []
+
+
+def working_domains(settings: dict, chosen: dict) -> list:
+    """Те же домены без заменённых, в порядке, который действует сейчас."""
+    rank = {name: position for position, name in enumerate(chosen["order"])}
+    known = cascade_cdn_domains(settings)
+    # Домен, которого в порядке нет, добавлен позже: он встаёт в конец очереди.
+    return sorted((name for name in known if name not in chosen["retired"]), key=lambda name: rank.get(name, len(rank)))
+
+
+def with_domain_order(settings: dict, chosen: dict) -> dict:
+    """Настройки профилей с учётом замен: первый домен - основной, два следующих - запасные."""
+    known = cascade_cdn_domains(settings)
+    working = working_domains(settings, chosen)
+    # Без единого домена профиль не соберётся: тогда действует список из inventory.
+    if not working or working == known:
+        return settings
+    spare = settings.get("spare_cdn") if isinstance(settings.get("spare_cdn"), dict) else {}
+    return {**settings, "domains": {**settings["domains"], "cdn": working[0]},
+            "spare_cdn": {**spare, "domains": working[1:]},
+            "retired_domains": [name for name in known if name in chosen["retired"]]}
+
+
+def retired_domains(settings: dict) -> list:
+    value = settings.get("retired_domains")
+    return list(value) if isinstance(value, list) else []
 
 
 def spare_outbounds(record: dict, settings: dict) -> list:
@@ -1930,7 +2005,8 @@ def reserve_outbound(profile: object, settings: dict, tag: str) -> dict:
     domains = settings.get("domains", {})
     own = set(domains.values()) if isinstance(domains, dict) else set()
     # Запасной CDN этого же FRONT - не резервный каскад: он уже есть в профилях.
-    own.update(spare_domains(settings))
+    own.update(reserved_domains(settings))
+    own.update(retired_domains(settings))
     if address in own:
         fail(
             "Профиль резерва выдан этим же FRONT. Резерв должен быть другим "
@@ -1951,7 +2027,15 @@ def reserve_outbound(profile: object, settings: dict, tag: str) -> dict:
     return reserve
 
 
-def cascade_dns_servers(servers: list, cascades: list) -> list:
+def spare_dns(settings: dict) -> list:
+    """Запасной DNS имён каскада: DoH по IP-адресу, напрямую, мимо туннеля."""
+    listed = settings.get("spare_dns")
+    if not isinstance(listed, list):
+        return []
+    return [item for item in listed if isinstance(item, str) and SPARE_DNS.fullmatch(item)][:2]
+
+
+def cascade_dns_servers(settings: dict, servers: list, cascades: list) -> list:
     """DNS Xray для профиля с резервом.
 
     Имена серверов каскадов разрешаются напрямую по TCP, мимо туннеля: туннель
@@ -1959,6 +2043,9 @@ def cascade_dns_servers(servers: list, cascades: list) -> list:
     него не ответит. Эти серверы ограничены именами каскадов (skipFallback):
     любое другое имя они не разрешают. Остальные имена идут прежними серверами
     через маршрутизацию, то есть через туннель, где их перехватывает backend.
+
+    Последним стоит запасной DNS другого оператора (spare_dns): Xray спрашивает
+    серверы по очереди и доходит до него, только когда первые не дали адреса.
     """
     names = []
     for outbound in cascades:
@@ -1969,6 +2056,9 @@ def cascade_dns_servers(servers: list, cascades: list) -> list:
     direct = [
         {"address": f"tcp+local://{server}", "domains": [f"full:{name}" for name in names], "skipFallback": True}
         for server in plain
+    ] + [
+        {"address": server, "domains": [f"full:{name}" for name in names], "skipFallback": True}
+        for server in spare_dns(settings)
     ] if names else []
     return [*direct, *servers]
 
@@ -1984,7 +2074,7 @@ def cascade_profile(record: dict, settings: dict, reserves: list, spares: list |
     profile = base_profile(settings)
     main = proxy_outbound(record, settings, mode, AUTO_MAIN_TAG)
     cascades = [main, *(spares or []), *reserves]
-    profile["dns"]["servers"] = cascade_dns_servers(profile["dns"].get("servers", []), cascades)
+    profile["dns"]["servers"] = cascade_dns_servers(settings, profile["dns"].get("servers", []), cascades)
     for outbound in cascades:
         sockopt = outbound["streamSettings"].setdefault("sockopt", {})
         sockopt["domainStrategy"] = "UseIPv4"
@@ -2028,7 +2118,7 @@ def reserve_config(record: dict, settings: dict, reserve: dict, position: int) -
         # -RESERVE, подписка не обновляется (запрос через резервный каскад
         # получает страницу 404, приложение оставляет прежние профили).
         profile["outbounds"].remove(main)
-        profile["dns"]["servers"] = cascade_dns_servers(base_profile(settings)["dns"].get("servers", []), [reserve])
+        profile["dns"]["servers"] = cascade_dns_servers(settings, base_profile(settings)["dns"].get("servers", []), [reserve])
     profile["remarks"] = profile_name(reserve_profile_name(position))
     profile["routing"] = {
         "domainStrategy": "AsIs",
@@ -2064,7 +2154,7 @@ def spare_config(record: dict, settings: dict, position: int) -> dict:
     domain = spare_domains(settings)[position - 1]
     profile = base_profile(settings)
     proxy = proxy_outbound(record, settings, "cdn", "proxy", domain)
-    profile["dns"]["servers"] = cascade_dns_servers(profile["dns"].get("servers", []), [proxy])
+    profile["dns"]["servers"] = cascade_dns_servers(settings, profile["dns"].get("servers", []), [proxy])
     proxy["streamSettings"].setdefault("sockopt", {})["domainStrategy"] = "UseIPv4"
     profile["outbounds"] = [
         proxy,
@@ -2124,7 +2214,7 @@ def bucket_config(record: dict, settings: dict) -> dict:
         fail("Каналу через бакет нужен VLESS Encryption: без него хранилище видело бы трафик")
     proxy = bucket_outbound(channel, record["id"], encryption, "proxy")
     profile = base_profile(settings)
-    profile["dns"]["servers"] = cascade_dns_servers(profile["dns"].get("servers", []), [proxy])
+    profile["dns"]["servers"] = cascade_dns_servers(settings, profile["dns"].get("servers", []), [proxy])
     profile["outbounds"] = [
         proxy,
         {"protocol": "freedom", "tag": "direct"},
@@ -2227,7 +2317,7 @@ def reserve_bucket_config(settings: dict, outbound: dict) -> dict:
     proxy = copy.deepcopy(outbound)
     proxy["tag"] = RESERVE_BUCKET_TAG
     profile = base_profile(settings)
-    profile["dns"]["servers"] = cascade_dns_servers(profile["dns"].get("servers", []), [proxy])
+    profile["dns"]["servers"] = cascade_dns_servers(settings, profile["dns"].get("servers", []), [proxy])
     profile["outbounds"] = [
         proxy,
         {"protocol": "freedom", "tag": "direct"},
@@ -2252,10 +2342,33 @@ def reserve_bucket_of(name: str, reserves: list | None, picked: list) -> dict | 
     return load_reserve_buckets().get(name)
 
 
+def mark_auto_domains(outbounds: list) -> None:
+    """Отличить запросы -AUTO от запросов остальных профилей этого FRONT.
+
+    -AUTO опрашивает каждый свой домен сам, поэтому молчащий домен виден по тому,
+    что телефон с -AUTO приходит только через остальные. По телефону с -MAIN этого не
+    сказать: он ходит через один домен. Отличие - путь в Referer: не главная
+    страница домена, а путь VLESS. Он есть в адресе того же запроса, и CDN не
+    узнаёт ничего нового. Свой Referer из настроек не заменяется.
+    """
+    for outbound in outbounds:
+        tag = str(outbound.get("tag"))
+        if tag != AUTO_MAIN_TAG and not tag.startswith("kalimera-spare-"):
+            continue
+        address = outbound["settings"]["address"]
+        xhttp = outbound["streamSettings"]["xhttpSettings"]
+        for level in (xhttp, xhttp.get("extra")):
+            headers = level.get("headers") if isinstance(level, dict) else None
+            if isinstance(headers, dict) and headers.get("Referer") == f"https://{address}/":
+                headers["Referer"] = f"https://{address}{xhttp['path']}"
+
+
 def auto_config(record: dict, settings: dict, reserves: list) -> dict:
     # Порядок: основной CDN, запасные CDN этого каскада, резервные каскады. Путь
     # включается, только когда исключены все, что стоят перед ним (backup_costs).
     profile, tags = cascade_profile(record, settings, reserves, auto_spares(record, settings))
+    if DOMAIN_SENSOR:
+        mark_auto_domains(profile["outbounds"])
     profile["burstObservatory"] = {
         "subjectSelector": tags,
         "pingConfig": {
@@ -3525,7 +3638,8 @@ def normalize_device_domains(raw: list, settings: dict) -> list:
     own = settings.get("domains", {})
     own = set(own.values()) if isinstance(own, dict) else set()
     own.add(subscription_domain(settings))
-    own.update(spare_domains(settings))
+    own.update(reserved_domains(settings))
+    own.update(retired_domains(settings))
     mine = [name for name in names if any(isinstance(domain, str) and domain and under(domain, name) for domain in own)]
     if mine:
         fail("Домены самого каскада в список не входят: " + ", ".join(mine) + "; ничего не изменено", 2)
@@ -4411,6 +4525,343 @@ def command_status(users: list, settings: dict, as_json: bool) -> int:
     return 0
 
 
+def domain_marks() -> dict | None:
+    """Отметки приёмника или None: с загрузки сервера не пришло ни одной."""
+    try:
+        raw = json.loads(DOMAIN_SENSOR_STATE.read_text(encoding="ascii"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(raw, dict) or raw.get("schema") != 1 or not isinstance(raw.get("domains"), dict):
+        return None
+    return raw
+
+
+def domain_state(marks: dict, auto: dict | None, nameless: int | None, now: int) -> tuple:
+    """(состояние, сколько секунд молчит) одного домена.
+
+    working  через домен недавно приходили телефоны;
+    silent   телефоны с -AUTO раньше приходили и через него, а сейчас приходят
+             только через другие, и так дольше срока;
+    blind    CDN не передаёт Referer: чей это запрос, FRONT не знает, и молчание
+             домена ничего не значит. Запросы без Referer приходят и от старых
+             профилей, поэтому свежая проба через этот домен такой вывод отменяет;
+    idle     через домен приходили, но телефонов с -AUTO сейчас нет: сравнить не с чем;
+    unseen   с загрузки сервера через домен не приходил ни один телефон.
+    """
+    clients = [marks[kind] for kind in ("auto", "single") if kind in marks]
+    if clients and now - max(clients) < DOMAIN_SILENT_SECONDS:
+        return "working", None
+    probed = "probe" in marks and now - marks["probe"] < DOMAIN_PROBE_FRESH
+    if nameless is not None and now - nameless < DOMAIN_SILENT_SECONDS and not probed:
+        return "blind", None
+    if not clients:
+        return "unseen", None
+    if "auto" in marks and auto is not None and now - auto["last"] <= DOMAIN_ONLINE_GAP:
+        # Молчание считается с тех пор, как телефоны с -AUTO снова в сети: пока
+        # не было никого, домен не проверял никто.
+        silent = now - max(*clients, auto["since"])
+        if silent >= DOMAIN_SILENT_SECONDS:
+            return "silent", silent
+    return "idle", None
+
+
+def domains_document(settings: dict) -> dict:
+    """vless-user domains --json: по этим сведениям решает kalimera-domains на ENTRY.
+
+    Возраст отметок в секундах, а не время: часы FRONT и ENTRY сверять не нужно.
+    """
+    order = [settings["domains"]["cdn"], *reserved_domains(settings)] if cascade_cdn_domains(settings) else []
+    chosen = load_domain_order()
+    document: dict = {"schema": 1, "active": DOMAIN_SENSOR, "silent_after": DOMAIN_SILENT_SECONDS,
+                      "auto_age": None, "domains": [],
+                      # Порядок доменов, который действует сейчас, и заменённые: по ним
+                      # ENTRY обновляет свой inventory (kalimera-deploy --resume).
+                      "order": order, "queue": order[1 + SPARE_CDN_MAX:], "retired": retired_domains(settings),
+                      # Порядок изменён здесь (replace или restore). Без этого он просто
+                      # повторяет прежний inventory, и новый inventory главнее.
+                      "changed": bool(chosen["retired"] or chosen["order"])}
+    if not DOMAIN_SENSOR:
+        return document
+    now = int(time.monotonic())
+    raw = domain_marks() or {}
+
+    def moments(value: object, kinds: tuple) -> dict:
+        return {kind: value[kind] for kind in kinds
+                if isinstance(value.get(kind), int) and not isinstance(value[kind], bool) and 0 <= value[kind] <= now} \
+            if isinstance(value, dict) else {}
+
+    auto = moments(raw.get("auto"), ("since", "last"))
+    auto = auto if len(auto) == 2 else None
+    nameless = moments(raw.get("nameless"), ("none",)).get("none")
+    if auto is not None:
+        document["auto_age"] = now - auto["last"]
+    known = raw.get("domains", {})
+    for position, name in enumerate([settings["domains"]["cdn"], *spare_domains(settings)]):
+        marks = moments(known.get(name), ("auto", "single", "probe"))
+        clients = [marks[kind] for kind in ("auto", "single") if kind in marks]
+        state, silent = domain_state(marks, auto, nameless, now)
+        document["domains"].append({
+            "name": name,
+            "role": "main" if position == 0 else "spare",
+            "state": state,
+            "silent": silent,
+            "client_age": now - max(clients) if clients else None,
+            "probe_age": now - marks["probe"] if "probe" in marks else None,
+        })
+    return document
+
+
+def age_text(seconds: int | None) -> str:
+    if seconds is None:
+        return "не приходили"
+    if seconds < 90:
+        return "только что"
+    if seconds < 5400:
+        return f"{seconds // 60} мин назад"
+    return f"{seconds // 3600} ч назад"
+
+
+DOMAIN_CELLS = {
+    "working": ("приходят", "OK"),
+    "silent": ("молчит", "WARN"),
+    "blind": ("не различаются: CDN не передаёт Referer", "WARN"),
+    "idle": ("нет телефонов с -AUTO", "OFF"),
+    "unseen": ("ещё не приходили", "OFF"),
+}
+
+
+def domain_reserve_hints(document: dict) -> list:
+    """Чем заменить домен и что уже заменено."""
+    hints = []
+    if document["queue"]:
+        hints.append("готовы на замену: " + ", ".join(document["queue"]) + "; заменить: vless-user domains replace ДОМЕН")
+    if document["retired"]:
+        hints.append("заменены: " + ", ".join(document["retired"])
+                     + "; записать замену в inventory: на ENTRY kalimera-deploy --resume")
+    return hints
+
+
+def domains_screen(ui: KalimeraUi, document: dict) -> list:
+    out = ui.header("домены CDN у телефонов", "FRONT")
+    if not document["active"]:
+        return out + ui.box("INFO", "датчика нет: сравнивать домены не с чем", [
+            "Он работает, когда в профиле -AUTO больше одного домена этого каскада.",
+            "Запасной домен подключает ENTRY: kalimera-deploy --resume --enable-spare-cdn", *domain_reserve_hints(document)])
+    rows = []
+    for item in document["domains"]:
+        text, tone = DOMAIN_CELLS[item["state"]]
+        if item["state"] == "silent":
+            text = f"молчит {item['silent'] // 60} мин"
+        rows.append([item["name"], "основной" if item["role"] == "main" else "запасной", (text, tone),
+                     age_text(item["client_age"]), age_text(item["probe_age"])])
+    out += ui.table(["Домен", "Роль", "Телефоны", "Последний приход", "Проверка FRONT"], rows)
+    silent = [item["name"] for item in document["domains"] if item["state"] == "silent"]
+    blind = any(item["state"] == "blind" for item in document["domains"])
+    hints = ["телефоны с -AUTO приходили: " + age_text(document["auto_age"]),
+             *domain_reserve_hints(document),
+             "отметки лежат в памяти и начинаются заново после перезагрузки FRONT; адресов и имён устройств в них нет"]
+    if blind:
+        hints.insert(0, "CDN обязан передавать источнику заголовок Referer: проверьте настройки ресурса CDN")
+    if silent:
+        return out + [""] + ui.box("WARN", "телефоны не приходят через " + ", ".join(silent),
+                                   ["причину проверяет ENTRY: kalimera-domains", *hints])
+    if blind:
+        return out + [""] + ui.box("WARN", "по приходам телефонов домены не различаются", hints)
+    return out + [""] + ui.box("OK", "молчащих доменов нет", hints)
+
+
+def command_domains(settings: dict, as_json: bool) -> int:
+    document = domains_document(settings)
+    if as_json:
+        print(json.dumps(document, ensure_ascii=False))
+        return 0
+    ui = KalimeraUi()
+    if ui.fancy:
+        ui.out(domains_screen(ui, document))
+        return 0
+    # Другой программе - строки «домен<TAB>состояние<TAB>последний приход<TAB>проверка» (секунды или -).
+    for item in document["domains"]:
+        ages = ["-" if item[key] is None else str(item[key]) for key in ("client_age", "probe_age")]
+        print("\t".join([item["name"], item["state"], *ages]))
+    return 0
+
+
+def save_domain_order(retired: dict, order: list) -> None:
+    """Записать замены и сохранить их в зашифрованном пакете; пустая запись - файла нет."""
+    if retired or order:
+        value = {"schema": 1, "retired": retired, "order": order}
+        atomic_write(DOMAIN_ORDER_FILE, (json.dumps(value, ensure_ascii=False, indent=2) + "\n").encode("utf-8"),
+                     0o600, (0, 0))
+    else:
+        DOMAIN_ORDER_FILE.unlink(missing_ok=True)
+    try:
+        seal_runtime()
+    except (OSError, subprocess.CalledProcessError):
+        say("WARN", "Замена записана, но зашифрованный пакет не обновлён: после перезагрузки FRONT вернётся прежний "
+                    "порядок доменов. На FRONT: kalimera-secretctl seal")
+
+
+def settle_domain_order(settings: dict) -> None:
+    """Убрать запись, которую inventory уже повторяет: её применил kalimera-deploy --resume.
+
+    Иначе заменённый домен, который владелец через месяц вернёт в запас, остался бы
+    вычеркнутым.
+    """
+    chosen = load_domain_order()
+    known = cascade_cdn_domains(settings)
+    if not known or not (chosen["retired"] or chosen["order"]):
+        return
+    retired = {name: moment for name, moment in chosen["retired"].items() if name in known}
+    # Основной домен, которого нет в записи, владелец сменил в inventory: дальше
+    # действует порядок оттуда, иначе новый домен встал бы последним.
+    renamed = known[0] not in chosen["order"] and known[0] not in chosen["retired"]
+    order = [] if renamed or (not retired and working_domains(settings, chosen) == known) else chosen["order"]
+    if (retired, order) != (chosen["retired"], chosen["order"]):
+        save_domain_order(retired, order)
+
+
+def https_answer(domain: str, path: str, address: str | None = None) -> int | None:
+    """Код ответа домена на GET; None - ответа нет или сертификату нельзя верить."""
+    connection = http.client.HTTPSConnection(domain, 443, timeout=10)
+    try:
+        if address is not None:
+            raw = socket.create_connection((address, 443), timeout=10)
+            connection.sock = ssl.create_default_context().wrap_socket(raw, server_hostname=domain)
+        connection.request("GET", path, headers={"Connection": "close"})
+        return int(connection.getresponse().status)
+    except (OSError, ValueError, http.client.HTTPException):
+        return None
+    finally:
+        connection.close()
+
+
+def domain_problem(domain: str, settings: dict) -> str:
+    """Почему домен нельзя поставить в профили; пустая строка - можно.
+
+    Тот же вопрос, что при приёмке на ENTRY: через домен приходит тот же ответ, что
+    от самого FRONT. К себе сервер обращается по loopback: за NAT до собственного
+    публичного адреса он не дойдёт.
+    """
+    path = (settings.get("xhttp") or {}).get("path") or "/"
+    origin = (settings.get("subscription") or {}).get("domain") or ""
+    direct = https_answer(origin, path, "127.0.0.1") if origin else None
+    if direct is None or direct >= 500:
+        return "сам FRONT не отвечает по HTTPS: сверить домен не с чем"
+    through = https_answer(domain, path)
+    if through is None:
+        return "не отвечает по HTTPS"
+    if through != direct:
+        return f"отвечает {through}, а сам FRONT - {direct}"
+    return ""
+
+
+def cdn_owner(domain: str) -> str:
+    """Чей это CDN: последние две части имени, на которое указывает CNAME домена; пусто - не видно."""
+    try:
+        answers = socket.getaddrinfo(domain, 443, socket.AF_INET, socket.SOCK_STREAM, 0, socket.AI_CANONNAME)
+    except (OSError, UnicodeError):
+        return ""
+    canonical = next((item[3] for item in answers if item[3]), "").rstrip(".").lower()
+    return "" if not canonical or canonical == domain else ".".join(canonical.split(".")[-2:])
+
+
+def other_cdn_first(domain: str, queue: list) -> tuple:
+    """(CDN домена, очередь: сначала домены других CDN, потом неизвестных, потом того же, чьи они).
+
+    Закрыт бывает и сам домен, и весь его CDN. Во втором случае домен того же CDN не
+    поможет, а снаружи эти случаи не различить.
+    """
+    owner = cdn_owner(domain) if len(queue) > 0 else ""
+    owners = {name: cdn_owner(name) for name in queue} if owner else {}
+    ranks = {name: 1 if not owners.get(name) else 2 if owners[name] == owner else 0 for name in queue}
+    return owner, sorted(queue, key=ranks.__getitem__), owners
+
+
+def command_domains_change(users: list, stored: dict, action: str, typed: str | None) -> int:
+    """vless-user domains replace|restore ДОМЕН: заменить домен CDN в профилях без deploy.
+
+    replace вычёркивает домен, и его место занимает первый готовый из очереди;
+    restore возвращает вычеркнутый домен в конец очереди. nginx и Xray не
+    меняются: домен есть только в профилях. stored - настройки из inventory.
+    """
+    known = cascade_cdn_domains(stored)
+    name = (typed or "").strip().lower().rstrip(".")
+    if not name:
+        fail(f"vless-user domains {action} ДОМЕН: назовите домен. Список: vless-user domains", 2)
+    if len(known) < 2:
+        fail("У этого FRONT нет запасных доменов CDN. На ENTRY: kalimera-deploy --domains add ДОМЕН", 2)
+    chosen = load_domain_order()
+    retired = {item: moment for item, moment in chosen["retired"].items() if item in known}
+    working = working_domains(stored, chosen)
+    if name not in known:
+        fail(f"{name} - не домен CDN этого каскада: {', '.join(working)}. Принять домен: на ENTRY "
+             f"kalimera-deploy --domains add {name}", 2)
+    before = with_domain_order(stored, chosen)
+    if action == "restore":
+        if name not in retired:
+            say("INFO", f"{name} не заменён: возвращать нечего.")
+            return 0
+        problem = domain_problem(name, before)
+        if problem:
+            fail(f"{name} не возвращён: {problem}.")
+        del retired[name]
+        working = [*(item for item in working if item != name), name]
+    else:
+        if name in retired:
+            say("INFO", f"{name} уже заменён.")
+            return 0
+        places = 1 + SPARE_CDN_MAX
+        if name in working[places:]:
+            fail(f"{name} стоит в очереди, телефонам он не выдаётся. Убрать его: на ENTRY kalimera-deploy --domains "
+                 f"remove {name}", 2)
+        queue = working[places:]
+        if not queue:
+            fail(f"Заменить {name} нечем: готового домена в очереди нет. Телефоны работают через остальные домены. "
+                 "На ENTRY: kalimera-deploy --domains add ДОМЕН, затем kalimera-deploy --resume")
+        successor = ""
+        refused = []
+        owner, candidates, owners = other_cdn_first(name, queue)
+        for candidate in candidates:
+            problem = domain_problem(candidate, before)
+            if not problem:
+                successor = candidate
+                break
+            refused.append(candidate)
+            say("WARN", f"{candidate} на замену не годится: {problem}.")
+        if not successor:
+            fail(f"{name} не заменён: ни один домен из очереди не прошёл проверку. На ENTRY: kalimera-deploy --domains check")
+        # Не прошедшие проверку уходят в конец очереди: следующая замена начнёт не с них.
+        kept = [item for item in working[:places] if item != name]
+        working = [*kept, successor, *(item for item in queue if item != successor and item not in refused), *refused]
+        retired[name] = int(time.time())
+    save_domain_order(retired, working)
+    settings = with_domain_order(stored, {"retired": retired, "order": working})
+    refreshed = refresh_subscriptions_quietly(users, settings)
+    if action == "restore":
+        place = "в профилях" if name in working[:1 + SPARE_CDN_MAX] else "в очереди, последний"
+        say("OK", f"{name} возвращён: {place}.")
+    else:
+        say("OK", f"{name} заменён: вместо него {successor}.")
+        if owner and owners.get(successor) == owner:
+            say("WARN", f"{successor} у того же CDN ({owner}): если закрыт весь CDN, а не один домен, замена не "
+                        "поможет. Готового домена другого CDN в очереди нет.")
+    if settings["domains"]["cdn"] != before["domains"]["cdn"]:
+        say("INFO", f"Основной домен теперь {settings['domains']['cdn']}.")
+    if [settings["domains"]["cdn"], *spare_domains(settings)] != [before["domains"]["cdn"], *spare_domains(before)]:
+        through_cdn = [record["name"] for record in users if record["mode"] == "cdn"]
+        subscribed = subscribed_names(settings) if refreshed is not None else set()
+        if any(item in subscribed for item in through_cdn):
+            say("OK", "Подписки пересобраны: телефоны возьмут новый набор доменов при обновлении, раз в час. "
+                      "До этого они работают через остальные домены.")
+        without = [item for item in through_cdn if item not in subscribed]
+        if without:
+            say("WARN", "Без подписки, профиль нужно выдать заново (vless-user export ИМЯ): " + ", ".join(without) + ".")
+        say("INFO", "Если этот каскад - резерв у другого, передайте туда новый пакет: vless-user bundle ИМЯ...")
+    say("INFO", "Записать замену в inventory: на ENTRY kalimera-deploy --resume. До этого проверки каскада смотрят на "
+                "прежний набор доменов; телефонам ждать этого не нужно.")
+    return 0
+
+
 def profiles_screen(ui: KalimeraUi, users: list, settings: dict) -> list:
     """vless-user profiles: общий набор, свои наборы и что в подписке у каждого."""
     sets = load_profile_sets()
@@ -5240,6 +5691,11 @@ def main() -> int:
     device.add_argument("values", nargs="*")
     status = subparsers.add_parser("status", help="подписки устройств: кто скачал нынешнюю версию")
     status.add_argument("--json", action="store_true", help=argparse.SUPPRESS)
+    seen_domains = subparsers.add_parser("domains", help="через какие домены CDN приходят телефоны")
+    seen_domains.add_argument("action", nargs="?", default="show", choices=("show", "replace", "restore"),
+                              help="replace - поставить вместо домена готовый из очереди, restore - вернуть заменённый")
+    seen_domains.add_argument("name", nargs="?", metavar="ДОМЕН")
+    seen_domains.add_argument("--json", action="store_true", help=argparse.SUPPRESS)
     profiles = subparsers.add_parser(
         "profiles",
         help="набор профилей подписки (AUTO, MAIN, RESERVE): для всех устройств или своих у устройства",
@@ -5313,7 +5769,14 @@ def main() -> int:
             signal.alarm(0)
             signal.signal(signal.SIGALRM, previous_alarm)
         state = load_json(USERS_FILE)
-        settings = load_json(SETTINGS_FILE)
+        stored_settings = load_json(SETTINGS_FILE)
+        if args.command == "subscription-refresh":
+            try:
+                settle_domain_order(stored_settings)
+            except OSError as error:
+                say("WARN", f"Запись о замене доменов CDN не обновлена: {error.strerror or error}.")
+        # Замены доменов CDN (vless-user domains replace) действуют во всех командах.
+        settings = with_domain_order(stored_settings, load_domain_order())
         users = validate_state(state, settings)
 
         if args.command == "list" and args.json:
@@ -5390,6 +5853,12 @@ def main() -> int:
             return command_direct(records, users, settings, args.action, args.values)
         if args.command == "status":
             return command_status(users, settings, args.json)
+        if args.command == "domains":
+            if args.action == "show":
+                if args.name is not None:
+                    fail("Использование: vless-user domains [replace ДОМЕН | restore ДОМЕН]", 2)
+                return command_domains(settings, args.json)
+            return command_domains_change(users, stored_settings, args.action, args.name)
         if args.command == "profiles":
             return command_profiles(users, settings, args.target, args.value, args.all_value)
         if args.command == "auto":

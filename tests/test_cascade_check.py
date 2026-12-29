@@ -705,6 +705,7 @@ class CascadeCheckTests(unittest.TestCase):
                             "предпочитаемый путь - основной EXIT, и зарубежный трафик выходит с его "
                             "собственного адреса",
                             "сделать резервный EXIT предпочитаемым, на ENTRY: exit-path prefer standby; "
+                            "чтобы переключатель переходил и возвращался сам: exit-path warp act; "
                             "описание: docs/standby-exit.md",
                             "",
                         ]],
@@ -719,10 +720,22 @@ class CascadeCheckTests(unittest.TestCase):
                 "предпочитаемый путь - резервный EXIT, и зарубежный трафик выходит с его "
                 "собственного адреса",
                 "сделать основной EXIT предпочитаемым, на ENTRY: exit-path prefer primary; "
+                "чтобы переключатель переходил и возвращался сам: exit-path warp act; "
                 "описание: docs/standby-exit.md",
                 "",
             ]],
         )
+
+    def test_no_advice_when_the_selector_moves_the_traffic_itself(self) -> None:
+        self.rows.write_text(row("EXIT", *self.WARP_SILENT) + row("EXIT2", *self.WARP_WORKS), encoding="utf-8")
+        for flag, count in (("true", 0), ("false", 1)):
+            result = self.run_body(f'warp_by_selector={flag}\nwarp_prefer_row\ngrep -c "только на резервном" "$rows_file" || true\n')
+            self.assertEqual(result.stdout.strip(), str(count), result.stderr)
+        # О своём режиме переключатель говорит строкой отчёта.
+        program = (ROOT / "roles/entry_exit_path/files/kalimera-exit-path.py").read_text(encoding="utf-8")
+        script = (ROOT / "roles/cascade_check/templates/cascade-check.sh.j2").read_text(encoding="utf-8")
+        for text in (program, script):
+            self.assertIn("выбор пути по WARP: переключатель переводит трафик сам", text)
 
     def test_no_advice_when_the_preferred_exit_already_has_warp(self) -> None:
         self.assertEqual(self.warp_rows(self.WARP_SILENT, self.WARP_WORKS, prefer="standby"), [])
@@ -765,6 +778,34 @@ class CascadeCheckTests(unittest.TestCase):
             "→ сделать резервный EXIT предпочитаемым, на ENTRY: exit-path prefer standby", result.stdout
         )
         self.assertIn("ENTRY: OK 0 · WARN 1 · FAIL 0", result.stdout)
+
+    def test_quarantined_exit_is_not_asked_and_is_a_warning(self) -> None:
+        tool = self.dir / "exit-path"
+        values = cascade_values(self.dir, self.key)
+        values.update(cascade_check_standby_present=True, cascade_check_standby_host="192.0.2.21",
+                      cascade_check_standby_port=22, entry_exit_path_command_path=str(tool))
+        self.script.write_text(render(CASCADE, **values), encoding="utf-8")
+        tool.write_text(
+            "#!/bin/sh\n[ \"$1\" = quarantine ] || exit 1\n"
+            "echo 'резервный EXIT: карантин 26 ч, ENTRY к адресу не обращается'\n"
+            "echo 'основной EXIT: карантин приостановлен, остальные пути не отвечают'\n",
+            encoding="utf-8",
+        )
+        tool.chmod(0o755)
+        body = (
+            "tcp_row() { echo \"порт: $1\"; }\nlink_rows\n"
+            "collect_remote EXIT2 192.0.2.21 22 ''\ncollect_remote EXIT 192.0.2.20 56777 ''\ncat \"$rows_file\"\n"
+        )
+        result = self.run_body(body, fake_ssh=f"echo \"$*\" >>{shlex.quote(str(self.dir / 'asked'))}\nexit 255\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("порт: ENTRY → EXIT: SSH", result.stdout)
+        self.assertNotIn("резервный: SSH", result.stdout)
+        self.assertIn(row("EXIT2", "WARN", "адрес в карантине", "ENTRY к серверу не обращается, отчёта нет",
+                          "вернуть сервер в работу, на ENTRY: exit-path quarantine off"), result.stdout)
+        self.assertIn("EXIT\tFAIL\tудалённый отчёт по SSH", result.stdout)
+        asked = (self.dir / "asked").read_text(encoding="utf-8")
+        self.assertIn("192.0.2.20", asked)
+        self.assertNotIn("192.0.2.21", asked)
 
     def test_preferred_exit_comes_from_the_selector_report(self) -> None:
         tool = self.dir / "exit-path"

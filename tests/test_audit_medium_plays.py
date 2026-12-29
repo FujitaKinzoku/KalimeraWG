@@ -12,6 +12,7 @@ from __future__ import annotations
 import copy
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -102,11 +103,13 @@ class StandCase(unittest.TestCase):
     def play(self, hosts: str, tasks: list, handlers: list | None = None, **values: object) -> int:
         book = self.write_yaml("play.yml", [{"name": "Стенд", "hosts": hosts, "gather_facts": False,
                                              "tasks": tasks, "handlers": handlers or []}])
-        return self.run_book(book, ansible_date_time={"iso8601_basic_short": "20261222T120000"}, **values)
+        return self.run_book(book, ansible_facts={"date_time": {"iso8601_basic_short": "20261222T120000"}}, **values)
 
     def run_book(self, book: Path, *arguments: str, **values: object) -> int:
         variables = {"stand_log": str(self.log), "awg_restart_pending_marker": str(self.marker), **values}
-        environment = dict(os.environ, ANSIBLE_NOCOLOR="1", ANSIBLE_LOCALHOST_WARNING="False",
+        # Как в ansible.cfg проекта: сценарии отката проверяют это первым делом.
+        environment = dict(os.environ, ANSIBLE_INJECT_FACT_VARS="False",
+                           ANSIBLE_NOCOLOR="1", ANSIBLE_LOCALHOST_WARNING="False",
                            ANSIBLE_RETRY_FILES_ENABLED="False", ANSIBLE_HOME=str(self.work / "home"),
                            ANSIBLE_LOCAL_TEMP=str(self.work / "tmp"), ANSIBLE_REMOTE_TEMP=str(self.work / "tmp"))
         environment.pop("ANSIBLE_CONFIG", None)
@@ -396,6 +399,8 @@ class DeploySupport04FailedRollbackReturnsThePreviousConfig(StandCase):
                   "runtime_secrets_enabled": True, "runtime_secrets_ctl_path": secretctl}
         if component == "dnsmasq":
             values["rollback_dnsmasq_target"] = target
+        (self.work / "tasks").mkdir(exist_ok=True)
+        shutil.copy(ROOT / "playbooks/tasks/fact-boundary.yml", self.work / "tasks")
         return self.write_yaml(name, plays), values
 
     def state(self, role: str, component: str = "awg0", target: str = "awg0.conf") -> dict:
@@ -584,14 +589,14 @@ class DeploySupport05StandaloneRolesAreTheSameAsInSiteYml(unittest.TestCase):
 
     def test_roles_are_the_same_and_in_the_same_order(self) -> None:
         site = document("playbooks/site.yml")
-        # preflight - проверка перед отдельным запуском; runtime_secrets в site.yml идёт
-        # своим play для всех серверов сразу.
-        own = {"preflight", "runtime_secrets"}
+        # preflight - проверка перед отдельным запуском.
+        own = {"preflight"}
         for name, group in (("entry.yml", "entry"), ("exit.yml", "exit"), ("front.yml", "front")):
             with self.subTest(playbook=name):
                 expected = play_roles(next(play for play in site[1:]
                                            if play.get("hosts") == group and play.get("roles")))
-                standalone = play_roles(document(f"playbooks/{name}")[0])
+                standalone = play_roles(next(play for play in document(f"playbooks/{name}")
+                                             if play.get("hosts") == group))
                 self.assertEqual([role for role in standalone if role not in own], expected)
                 self.assertGreater(len(expected), 5)
 
@@ -608,9 +613,12 @@ class DeploySupport05StandalonePlaybooksSealUnderTheDeployMark(StandCase):
 
     def standalone(self, name: str, **values: object) -> int:
         play = document(f"playbooks/{name}")[0]
-        self.assertIn("kalimera_deploy_marker_path", str(play["pre_tasks"][0]),
-                      "отметка deploy ставится первой задачей")
-        self.assertEqual(play["pre_tasks"][0]["ansible.builtin.file"]["state"], "touch")
+        # До отметки - только проверка границы сведений: сервера она не касается, и
+        # запуск, который она остановила, отметки за собой не оставляет.
+        self.assertEqual(play["pre_tasks"][0].get("ansible.builtin.include_tasks"), "tasks/fact-boundary.yml")
+        mark = play["pre_tasks"][1]
+        self.assertIn("kalimera_deploy_marker_path", str(mark), "отметка deploy - первая задача на сервере")
+        self.assertEqual(mark["ansible.builtin.file"]["state"], "touch")
         integrity = self.tool("awg-managed-integrity", f'echo "integrity $1" >> {self.log}\n')
         secretctl = self.tool("kalimera-secretctl", f'echo "$1" >> {self.log}\necho changed\n')
         post = json.loads(json.dumps(play["post_tasks"]).replace("/usr/local/sbin/awg-managed-integrity", integrity))
@@ -618,7 +626,7 @@ class DeploySupport05StandalonePlaybooksSealUnderTheDeployMark(StandCase):
                  "test -e {{ kalimera_deploy_marker_path }} && echo roles-under-the-mark >> {{ stand_log }}"}
         book = self.write_yaml(name, [{"name": play["name"], "hosts": play["hosts"], "gather_facts": False,
                                        "any_errors_fatal": play["any_errors_fatal"],
-                                       "pre_tasks": stand(play["pre_tasks"][:1]), "tasks": [roles, STOP],
+                                       "pre_tasks": stand([mark]), "tasks": [roles, STOP],
                                        "post_tasks": stand(post)}])
         variables = {"awg_adoption_mode": "apply", "runtime_secrets_enabled": True,
                      "runtime_secrets_ctl_path": secretctl,

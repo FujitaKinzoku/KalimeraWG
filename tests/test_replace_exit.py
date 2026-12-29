@@ -353,6 +353,20 @@ class ReplaceTests(ReplaceCase):
             self.assertIn("уже занят другим сервером каскада", str(stopped.exception))
         self.assertEqual(self.snapshot(), before)
 
+    def test_quarantined_address_is_released_before_the_reinstalled_server_is_connected(self) -> None:
+        # ENTRY сам отклоняет соединения с этим адресом: проверка маршрута винила бы хостера.
+        before = self.snapshot()
+        record = Path(self.tmp.name) / "quarantine.json"
+        record.write_text(json.dumps({"primary": {"address": OLD}}), encoding="utf-8")
+        with mock.patch.object(deploy, "EXIT_PATH_SCRIPT", record), \
+                mock.patch.object(deploy, "EXIT_PATH_QUARANTINE", record):
+            with self.assertRaises(SystemExit) as stopped:
+                self.replace(address=OLD, confirmations=(True, True))
+            self.assertIn("exit-path quarantine off", str(stopped.exception))
+            self.assertEqual((self.snapshot(), self.events), (before, []))
+            # Новому адресу карантин прежнего не мешает.
+            self.assertTrue(self.replace())
+
     def test_reinstalled_server_on_the_same_address_is_confirmed(self) -> None:
         before = self.snapshot()
         with self.assertRaises(SystemExit) as stopped:
@@ -798,6 +812,74 @@ class SilentServerTests(ThreeExitCase):
         self.assertEqual(self.confirmed.call_count, 1)
         self.assertEqual(deploy.pending_replacement(self.state_root)["skip"], [])
         self.assertEqual(sorted(set(self.probed) - {NEW}), sorted([FRONT, STANDBY, THIRD]))
+
+
+class DomainWrittenBeforeTests(ThreeExitCase):
+    """kalimera-deploy --domains меняет inventory вне применения и каскад не запирает."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.front_path = self.production / "group_vars" / "front.yml"
+        front = deploy.load_yaml(self.front_path) if self.front_path.is_file() else {}
+        deploy.yaml_write(self.front_path, {
+            **front, "front_relay_enabled": True, "front_enabled": True, "front_access_modes": ["cdn"],
+            "front_origin_domain": "front.example.com", "front_cdn_domain": "cdn.example.com",
+            "front_xhttp_path": "/Path123"})
+        self.applied()
+
+    def domains(self, *words: str, problem: str = "") -> None:
+        with mock.patch.object(deploy, "spare_domain_review", return_value=(problem, [])), \
+                mock.patch.object(deploy, "prompt_bool", return_value=True), mock.patch("builtins.print"):
+            deploy.run_domains_command(self.production, list(words), self.state_root)
+
+    def digest(self) -> str:
+        return deploy.cascade_state.inventory_digest(self.production)
+
+    def settled(self) -> bool:
+        return deploy.cascade_state.inventory_is_applied(self.state_root, self.digest())
+
+    def skipped(self) -> list[str]:
+        """Без кого пойдёт замена основного EXIT, пока третий молчит."""
+        hosts = deploy.load_yaml(self.hosts_path)
+        third = hosts["all"]["children"]["exit"]["hosts"][deploy.THIRD_EXIT_HOST]
+        with mock.patch.object(deploy, "unreachable_servers", return_value=[("exit", deploy.THIRD_EXIT_HOST, third)]):
+            return deploy.servers_skipped_by_replacement(
+                hosts, deploy.load_yaml(self.all_path), "exit-managed", self.state_root, self.digest())
+
+    def test_list_the_servers_do_not_read_counts_as_applied(self) -> None:
+        for words, problem in ((("add", "new.example.net"), "не отвечает по HTTPS"), (("remove", "new.example.net"), "")):
+            with self.subTest(words=words):
+                before = self.digest()
+                self.domains(*words, problem=problem)
+                self.assertNotEqual(self.digest(), before)
+                self.assertTrue(self.settled())
+                self.assertEqual(deploy.stopped_run_inventory(self.state_root), "")
+                self.assertEqual(self.skipped(), [deploy.THIRD_EXIT_HOST])
+
+    def test_accepted_domain_waits_for_resume_but_blocks_nothing(self) -> None:
+        self.domains("add", "new.example.net")
+        self.assertFalse(self.settled())
+        self.assertEqual(deploy.stopped_run_inventory(self.state_root, plain_only=True), self.digest())
+        self.assertEqual(self.skipped(), [deploy.THIRD_EXIT_HOST])
+        # Ещё одна команда поверх первой отметку продолжает.
+        self.domains("add", "late.example.net", problem="не отвечает по HTTPS")
+        self.assertFalse(self.settled())
+        self.assertEqual(self.skipped(), [deploy.THIRD_EXIT_HOST])
+
+    def test_unapplied_changes_of_another_run_stay_unapplied(self) -> None:
+        front = deploy.load_yaml(self.front_path)
+        deploy.yaml_write(self.front_path, {**front, "front_xhttp_path": "/Other456"})
+        for problem in ("не отвечает по HTTPS", ""):
+            self.domains("add", "new.example.net", problem=problem)
+            self.assertFalse(self.settled())
+            with self.assertRaises(SystemExit) as stopped:
+                self.skipped()
+            self.assertIn("ещё не применены целиком", str(stopped.exception))
+
+    def test_interrupted_replacement_can_still_be_continued(self) -> None:
+        deploy.remember_replacement(self.state_root, self.production, schema=1, slot="third", host=deploy.THIRD_EXIT_HOST)
+        self.domains("add", "new.example.net")
+        self.assertEqual(deploy.pending_replacement(self.state_root)["inventory"], self.digest())
 
 
 class ReplacementMarkTests(ThreeExitCase):

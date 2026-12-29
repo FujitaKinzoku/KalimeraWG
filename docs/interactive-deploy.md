@@ -1042,11 +1042,11 @@ kalimera-deploy --resume --enable-standby-exit --enable-loss-switch --enable-rev
 kalimera-deploy --resume --disable-fallback-transport --disable-standby-exit
 ```
 
-Объединяются команды `--enable-...` и `--disable-...` семнадцати функций:
-`standby-exit`, `third-exit`, `fallback-transport`, `loss-switch`, `fastest-path`, `cold-standby`,
+Объединяются команды `--enable-...` и `--disable-...` двадцати одной функции:
+`standby-exit`, `third-exit`, `fallback-transport`, `ssh-transport`, `loss-switch`, `fastest-path`, `cold-standby`,
 `reverse-probe`, `size-masking`, `dns-signature`, `dns-via-exit`, `exit-warp`,
 `warp-zero-trust`, `ru-proxy`, `soax-auto`, `proxy-refusal-fallback`, `telegram`,
-`front-site`. Порядок команд в строке значения не имеет.
+`front-site`, `spare-cdn`, `bucket-channel`, `named-profile`. Порядок команд в строке значения не имеет.
 Одна команда работает как раньше, с одним отличием: `--enable-mobile`, `--summary`
 и `--terminal-only` больше не совмещаются ни с одной командой `--enable-...` или
 `--disable-...`. Раньше часть таких сочетаний принималась; теперь они выполняются
@@ -1089,10 +1089,11 @@ kalimera-deploy --resume --disable-fallback-transport --disable-standby-exit
 | Порядок | Команды | Что спрашивается |
 |---|---|---|
 | 1 | `--disable-reverse-probe`, `--disable-cold-standby`, `--disable-loss-switch`, `--disable-fastest-path` | ничего |
-| 2 | `--disable-fallback-transport` | подтверждение |
+| 2 | `--disable-ssh-transport`, `--disable-fallback-transport` | подтверждение |
 | 3 | `--disable-third-exit`, `--disable-standby-exit` | подтверждение |
 | 4 | `--enable-standby-exit`, `--enable-third-exit` | адрес, пользователь, текущий и новый SSH-порт, пароль SSH либо, после Enter, файл закрытого ключа; если маршрут до сервера теряет пакеты - подтверждение; для третьего EXIT при включённом запасном транспорте - его имя |
 | 5 | `--enable-fallback-transport` | TCP-порт и имя каждого EXIT |
+| 5a | `--enable-ssh-transport` | TCP-порт |
 | 6 | `--enable-loss-switch`, `--enable-fastest-path`, `--enable-cold-standby`, `--enable-reverse-probe` | ничего |
 | 7 | `--enable-size-masking`, `--disable-size-masking` | подтверждение |
 | 8 | `--enable-dns-signature`, `--disable-dns-signature` | подтверждение |
@@ -1104,6 +1105,7 @@ kalimera-deploy --resume --disable-fallback-transport --disable-standby-exit
 | 13 | `--enable-front-site`, `--disable-front-site` | при включении - язык и название сайта |
 | 14 | `--enable-spare-cdn`, `--disable-spare-cdn` | при включении - домен запасного CDN и входит ли он в профиль AUTO |
 | 15 | `--enable-bucket-channel`, `--disable-bucket-channel` | при включении - адрес хранилища, регион, бакет, ключ доступа и режим «стук» |
+| 16 | `--enable-named-profile`, `--disable-named-profile` | при включении - домен, имя в нём и, если записи ещё нет, её создание |
 
 Резервный EXIT идёт раньше функций, которым он нужен, поэтому его можно
 подключить и включить для него запасной транспорт, уход с теряющего пути,
@@ -1114,7 +1116,9 @@ kalimera-deploy --resume --disable-fallback-transport --disable-standby-exit
 Какие сочетания отклоняются до первого вопроса:
 
 - `--enable-X` вместе с `--disable-X` одной и той же функции;
-- `--disable-standby-exit` вместе с `--enable-fallback-transport`,
+- `--disable-fallback-transport` вместе с `--enable-ssh-transport`: транспорт
+  внутри SSH работает только вместе с запасным;
+- `--disable-standby-exit` вместе с `--enable-fallback-transport`, `--enable-ssh-transport`,
   `--enable-loss-switch`, `--enable-fastest-path`, `--enable-cold-standby`,
   `--enable-third-exit` или `--enable-reverse-probe`: эти функции работают только с резервным EXIT;
 - `--disable-ru-proxy` вместе с `--enable-proxy-refusal-fallback`: обход отказов
@@ -1130,6 +1134,7 @@ kalimera-deploy --resume --disable-fallback-transport --disable-standby-exit
 |---|---|
 | `--replace-exit` | ставит новый сервер на место EXIT (основного, резервного или третьего) и заново создаёт ключи и профиль его туннеля; функции каскада читают и меняют те же значения |
 | `--restore-front` | ставит новый сервер на место погибшего FRONT из копии на ENTRY ([front-relay.md](front-relay.md), «Восстановление FRONT на новом сервере»); функции каскада меняют те же значения |
+| `--entry-move` | переводит каскад на новый публичный адрес ENTRY ([operations.md](operations.md#облако-сменило-адрес-entry)); функции каскада меняют те же значения |
 | `--enable-front`, `--replace-front`, `--commit-front-replacement`, `--rollback-front-replacement` | у операций FRONT свой порядок шагов, своя защищённая копия inventory и свой откат |
 | `--update-components`, `--update-amneziawg`, `--update-xray`, `--update-sing-box`, `--rotate-front-disguise` | обновление идёт транзакцией: при неудаче inventory и серверы возвращаются к прежним версиям, и вместе с ними откатилось бы включение функции |
 | `--enable-mobile` | создаёт профиль и ключи после общих шагов запуска |
@@ -1143,7 +1148,8 @@ kalimera-deploy --resume --disable-fallback-transport --disable-standby-exit
 (сценарий, `sudo -n`) шлюз отвечает строкой, которую нужно выполнить:
 `sudo /usr/local/libexec/kalimera-admin-password kalimera-deploy --resume ...`.
 Без пароля идут `kalimera-deploy --summary`, `--attach`, `--journal`,
-`--dns-api` и `--dns-api check`.
+`--dns-api`, `--dns-api check`, `--domains`, `--domains check`, `--spares`, `--spares check` и
+`--entry-move-check`.
 
 После обновления каскада с версии, где общего запуска не было, сначала
 выполните обычный `kalimera-deploy --resume`: он установит новый список

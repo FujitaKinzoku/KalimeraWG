@@ -43,13 +43,14 @@ VIEW_PUB = "ssh-ed25519 AAAAVIEWKEY"
 ADMIN_PUB = "ssh-ed25519 AAAAADMINKEY"
 # Все команды, которые знает шлюз: по подставной программе на каждую.
 TOOLS = (
+    "kalimera-domains",
     "kalimera-status", "kalimera-test", "awg-health", "server-audit", "maintenance", "update-all", "vpn-user",
     "awg-mobile", "awg-old", "dns-status", "dot-switch", "doh-switch", "reality-dest-switch", "ru-domain",
     "se-domain", "entry-domain", "proxy-domain", "warp-bypass", "proxy-address", "ru-proxy", "ru-proxy-set",
     "ru-direct-ports", "domain-route", "f2b-reset", "ssh-key-audit", "kalimera-secretctl", "self-heal",
     "cascade-check", "kalimera-updates", "transport-guard", "reverse-probe", "exit-warp", "exit-path",
     "proxy-trackers", "client-direct", "vless-user", "soax-auto", "telegram-test", "fail2ban-client",
-    "cascade-maintenance", "kalimera-settings",
+    "cascade-maintenance", "kalimera-settings", "entry-address",
 )
 
 
@@ -150,10 +151,12 @@ VIEW = (
     ["vless-user", "direct", "phone", "check", "example.com", "vk.com"],
     # Состояние подписок и набор профилей: только чтение.
     ["vless-user", "status"], ["vless-user", "status", "--json"], ["vless-user", "profiles"],
+    ["vless-user", "domains"], ["vless-user", "domains", "--json"],
     ["cascade-maintenance"], ["cascade-maintenance", "status"], ["cascade-maintenance", "status", "--json"],
     ["kalimera-settings"], ["kalimera-settings", "--json"],
 )
 ADMIN = (
+    ["vless-user", "domains", "replace", "cdn.example.com"], ["vless-user", "domains", "restore", "cdn.example.com"],
     ["self-heal", "run"], ["self-heal", "on"], ["self-heal", "off"], ["kalimera-updates", "install", "kernel"],
     ["maintenance"], ["update-all"], ["f2b-reset", "--all"], ["f2b-reset", "203.0.113.7"],
     ["kalimera-secretctl", "seal"], ["exit-warp", "on"], ["exit-warp", "off"],
@@ -209,6 +212,8 @@ REFUSED = (
     ["vless-user", "bundle-import", "phone"], ["vless-user", "bundle-import", "--open", "--open"],
     ["vless-user", "bundle-import", "--new"], ["vless-user", "create", *[f"d{index}" for index in range(51)]],
     ["vless-user", "status", "phone"], ["vless-user", "status", "--all"], ["vless-user", "profiles", "phone"],
+    ["vless-user", "domains", "replace"], ["vless-user", "domains", "replace", "a b"], ["vless-user", "domains", "drop", "cdn.example.com"],
+    ["vless-user", "domains", "replace", "cdn.example.com", "cdn2.example.com"], ["vless-user", "domains", "show", "cdn.example.com"],
     ["vless-user", "profiles", "--all"], ["vless-user", "profiles", "--all", "common"],
     ["vless-user", "profiles", "--all", "auto", "phone"], ["vless-user", "profiles", "phone", "auto,bogus"],
     ["vless-user", "profiles", "phone", "auto,auto,auto,auto,auto,auto"], ["vless-user", "profiles", "phone,phone", "auto"],

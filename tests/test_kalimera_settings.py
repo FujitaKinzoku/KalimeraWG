@@ -80,6 +80,7 @@ VARIABLES = {
     "entry_legacy_client_enabled": False,
     "awg_auto_reboot_enabled": True,
     "awg_self_heal_enabled": True,
+    "domain_watch_enabled": True,
     "exit_warp_enabled": True,
 }
 # В каком слое задана каждая переменная подставного inventory.
@@ -97,6 +98,7 @@ PLACED = {
     "entry_legacy_client_enabled": "default",
     "awg_auto_reboot_enabled": "cascade",
     "awg_self_heal_enabled": "default",
+    "domain_watch_enabled": "default",
     "exit_warp_enabled": "cascade",
 }
 DEFAULT = object()
@@ -340,6 +342,11 @@ CASES = {
         "change": lambda s: s.write("exit_path_prefer", "standby\n"),
         "effective": "EXIT резервный", "command": "exit-path prefer standby", "back": "exit-path prefer auto",
     },
+    "exit_path_warp": {
+        "role": "entry", "config": "советует", "layer": "default",
+        "change": lambda s: s.write("exit_path_warp", "act\n"),
+        "effective": "переводит трафик сам", "command": "exit-path warp act", "back": "exit-path warp advise",
+    },
     "auto_reboot": {
         "role": "entry", "config": "включена", "layer": "cascade",
         "change": lambda s: s.write("auto_reboot_off", "2027-01-15 08:00:00 UTC\n"),
@@ -349,6 +356,16 @@ CASES = {
         "role": "front", "config": "включено", "layer": "default",
         "change": lambda s: s.write("self_heal_off"),
         "effective": "выключено", "command": "self-heal off", "back": "self-heal on",
+    },
+    "domain_watch": {
+        "role": "entry", "config": "включено", "layer": "default",
+        "change": lambda s: s.write("domain_watch_off"),
+        "effective": "выключено", "command": "kalimera-domains off", "back": "kalimera-domains on",
+    },
+    "domain_watch_mode": {
+        "role": "entry", "config": "советует", "layer": "default",
+        "change": lambda s: s.write("domain_watch_mode", "act\n"),
+        "effective": "заменяет сама", "command": "kalimera-domains act", "back": "kalimera-domains advise",
     },
     "exit_warp": {
         "role": "exit", "config": "включён", "layer": "cascade",
@@ -439,7 +456,8 @@ class RegistryTests(SettingsCase):
     def test_each_role_shows_its_own_settings_in_the_order_of_the_list(self) -> None:
         self.assertEqual(list(self.server("entry").rows()), [
             "dot", "doh", "proxy_address", "ru_proxy", "reality_dest", "mobile", "old", "exit_path_mode",
-            "exit_path_prefer", "auto_reboot", "self_heal"])
+            "exit_path_prefer", "exit_path_warp", "auto_reboot", "self_heal", "domain_watch",
+            "domain_watch_mode"])
         self.assertEqual(list(self.server("exit").rows()), ["self_heal", "exit_warp", "warp_transport", "warp_account"])
         # Выбор учётной записи WireGuard есть только с Zero Trust.
         self.assertNotIn("warp_account", self.server("exit", warp_zero_trust=False).rows())
@@ -930,7 +948,7 @@ class ManifestTests(SettingsCase):
         self.assertEqual(json.dumps(server.deploy(), sort_keys=True), first)
         self.assertEqual(sorted(json.loads(first)), ["layers", "role", "schema", "settings"])
         template = MANIFEST_TEMPLATE.read_text(encoding="utf-8")
-        for word in ("now(", "ansible_date_time", "epoch", "strftime", "random", "kalimera_revision"):
+        for word in ("now(", "ansible_date_time", "ansible_facts.date_time", "epoch", "strftime", "random", "kalimera_revision"):
             self.assertNotIn(word, template)
         # Без вычисления значений (запись после неудачи) их в файле нет вовсе.
         self.assertIsNone(server.deploy(record=False)["settings"])
@@ -1500,6 +1518,8 @@ class ListTests(unittest.TestCase):
                 self.assertEqual(DEFAULTS["settings_paths"][name], "{{ " + variable + " | default('" + value + "') }}")
         directories = {"auto_reboot_off": ("operations", "awg_auto_reboot_state_dir", "/auto-off"),
                        "auto_reboot_blocked": ("operations", "awg_auto_reboot_state_dir", "/auto-blocked"),
+                       "domain_watch_off": ("domain_watch", "domain_watch_state_dir", "/off"),
+                       "domain_watch_mode": ("domain_watch", "domain_watch_state_dir", "/mode"),
                        "warp_operator": ("exit_warp", "exit_warp_data_dir", "/operator"),
                        "warp_transport_pin": ("exit_warp", "exit_warp_data_dir", "/transport-pin"),
                        "warp_account_pin": ("exit_warp", "exit_warp_data_dir", "/account")}
@@ -1512,7 +1532,7 @@ class ListTests(unittest.TestCase):
         self.assertEqual(front["front_vless_users_path"], "{{ front_xray_state_dir }}/users.json")
         self.assertEqual(DEFAULTS["settings_paths"]["vless_users"],
                          "{{ front_vless_users_path | default('" + front["front_xray_state_dir"] + "/users.json') }}")
-        self.assertEqual(sorted(DEFAULTS["settings_paths"]), sorted([*owners, *directories, "exit_path_prefer", "vless_users"]))
+        self.assertEqual(sorted(DEFAULTS["settings_paths"]), sorted([*owners, *directories, "exit_path_prefer", "exit_path_warp", "vless_users"]))
 
     def test_role_runs_only_when_switched_on_and_never_stops_the_deploy_for_layers(self) -> None:
         role = yaml.safe_load(TASKS.read_text(encoding="utf-8"))

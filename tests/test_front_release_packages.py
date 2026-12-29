@@ -254,8 +254,11 @@ class FrontReleasePackagesTest(unittest.TestCase):
         self.assertLess(recovery, handlers)
 
     def test_standalone_front_playbook_seals_runtime_and_integrity(self) -> None:
+        # Пакет сохраняет kalimera-secretctl seal, а не роль runtime_secrets: отдельный
+        # запуск не знает ключей узлов соседей (tests/test_front_standalone.py).
         playbook = (ROOT / "playbooks/front.yml").read_text(encoding="utf-8")
-        self.assertIn("role: runtime_secrets", playbook)
+        self.assertNotIn("role: runtime_secrets", playbook)
+        self.assertIn("default('/usr/local/sbin/kalimera-secretctl') }}\", seal]", playbook)
         self.assertIn("awg-managed-integrity, seal", playbook)
 
     def test_standalone_entry_and_exit_playbooks_reseal_integrity(self) -> None:

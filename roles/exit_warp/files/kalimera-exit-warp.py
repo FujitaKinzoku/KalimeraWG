@@ -2752,7 +2752,8 @@ def prefer_advice(cfg: Config) -> str:
     name, place = other
     return (
         f"Если на {place} выход через WARP работает, сделайте его предпочитаемым: "
-        f"на ENTRY выполните exit-path prefer {name}"
+        f"на ENTRY выполните exit-path prefer {name}. Если на ENTRY включён exit-path warp act, "
+        "трафик перейдёт сам"
     )
 
 

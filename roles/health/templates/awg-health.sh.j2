@@ -650,12 +650,15 @@ handshake_recent() {
                              and not (awg3_transit_enabled | default(false) | bool)
                              and ((health_exit_count > 1) if awg_node_role == 'exit'
                                   else (entry_standby_exit_enabled | default(false) | bool)) %}
-{% if health_cold_standby and awg_node_role == 'entry' %}
+{# Карантин адреса EXIT действует и без холодного резерва. #}
+{% set health_entry_rest = awg_node_role == 'entry' and (entry_standby_exit_enabled | default(false) | bool) %}
+{% if health_entry_rest %}
 
 # Холодный резерв: туннель пути, который не несёт трафик, закрыт между
 # проверками, и свежего рукопожатия у него нет. Переключатель путей записывает
-# интерфейсы таких путей, если на последней проверке они отвечали. Путь, который
-# не отвечает, в список не попадает, и проверка рукопожатия по нему не проходит.
+# интерфейсы таких путей, если на последней проверке они отвечали, и путей, адрес
+# которых в карантине. Путь, который не отвечает, в список не попадает, и
+# проверка рукопожатия по нему не проходит.
 handshake_recent_or_resting() {
     if grep -Fxq -- "$1" {{ ((entry_exit_path_state_dir | default('/run/kalimera-exit-path')) ~ '/resting') | quote }} 2>/dev/null; then
         return 0
@@ -1087,7 +1090,7 @@ check 'состояние AWG до EXIT сервера доступно' awg sho
 if primary_exit_works_away; then
     check_passed 'handshake ENTRY–EXIT не проверяется: на основном EXIT идут плановые работы, трафик идёт через резервный'
 else
-    check 'свежий handshake ENTRY–EXIT' handshake_recent {{ entry_exit_interface | quote }} 180 {{ awg3_tools_binary_path | quote }}
+    check 'свежий handshake ENTRY–EXIT' handshake_recent_or_resting {{ entry_exit_interface | quote }} 180 {{ awg3_tools_binary_path | quote }}
 fi
 {% else %}
 check 'свежий handshake ENTRY–EXIT' handshake_recent {{ entry_exit_interface | quote }} 180 {{ awg3_tools_binary_path | quote }}
@@ -1099,10 +1102,10 @@ check 'полный профиль AWG 3+ до EXIT сервера примен�
 if primary_exit_works_away; then
     check_passed 'handshake ENTRY–EXIT не проверяется: на основном EXIT идут плановые работы, трафик идёт через резервный'
 else
-    check 'свежий handshake ENTRY–EXIT' {{ 'handshake_recent_or_resting' if health_cold_standby else 'handshake_recent' }} {{ entry_exit_interface | quote }} 180
+    check 'свежий handshake ENTRY–EXIT' handshake_recent_or_resting {{ entry_exit_interface | quote }} 180
 fi
 {% else %}
-check 'свежий handshake ENTRY–EXIT' {{ 'handshake_recent_or_resting' if health_cold_standby else 'handshake_recent' }} {{ entry_exit_interface | quote }} 180
+check 'свежий handshake ENTRY–EXIT' handshake_recent {{ entry_exit_interface | quote }} 180
 {% endif %}
 check 'MTU межсерверного интерфейса применён' interface_mtu_is {{ entry_exit_interface | quote }} {{ awg3_shared_effective_mtu | default(entry_awg1_mtu, true) | int }}
 check 'полный профиль AWG 3+ до EXIT сервера применён' awg3_transit_profile_is_complete {{ entry_exit_interface | quote }}
@@ -1778,9 +1781,11 @@ front_uplink_probe_request() {
     chrome=$(( 144 + (now / 86400 - 20466 - 35) / 35 ))
     # Заголовки браузера, заданные профилю (front_xhttp_client_headers роли
     # front): с явным User-Agent Xray-core своих заголовков не добавляет, и
-    # клиент шлёт ровно эти, Referer на главную страницу домена и
-    # Accept-Encoding, который HTTP/2-транспорт Go (golang.org/x/net/http2)
-    # ставит сам. Проба несёт их же: иначе она была бы меньше настоящего пакета.
+    # клиент шлёт ровно эти, Referer со своим доменом и Accept-Encoding, который
+    # HTTP/2-транспорт Go (golang.org/x/net/http2) ставит сам. Проба несёт их же:
+    # иначе она была бы меньше настоящего пакета. Referer у неё свой - адрес
+    # самого запроса (ниже, когда путь собран): по нему датчик молчащих доменов
+    # отличает пробу от телефона и видит, что CDN передаёт Referer.
     configured="$(jq -r '
         ((.xhttp.extra // .xhttp).headers // {}) | to_entries[] | "\(.key): \(.value)"
     ' "$settings")" || return 1
@@ -1790,7 +1795,6 @@ front_uplink_probe_request() {
         for part in "${headers[@]}"; do
             [[ "${part,,}" == referer:* ]] && has_referer=1
         done
-        (( has_referer )) || headers+=("Referer: https://$domain/")
         headers+=('Accept-Encoding: gzip')
     else
     # Заголовки, которые Xray-core v26.7.28 без явного User-Agent добавляет к
@@ -1831,6 +1835,9 @@ front_uplink_probe_request() {
         *) return 1 ;;
     esac
     path+="/$nonce"
+    if [[ -n "$configured" ]] && (( ! has_referer )); then
+        headers+=("Referer: https://$domain$path")
+    fi
     if [[ "$obfs" == true ]]; then
         case "$padding_placement" in
             cookie) cookies+="${cookies:+; }$padding_key=$padding" ;;
@@ -1918,7 +1925,17 @@ check_minor 'подписка: открытых ссылок с истёкшим
 check 'прямой TLS endpoint FRONT доступен' front_tls_endpoint_ready {{ front_direct_domain | quote }}
 {% endif %}
 {% if 'cdn' in front_access_modes %}
-check 'TLS endpoint CDN доступен' front_tls_endpoint_ready {{ front_cdn_domain | quote }}
+# Домены CDN, которые сейчас стоят в профилях: владелец мог заменить домен без deploy
+# (vless-user domains replace), и тогда проверять нужно новый набор, а не список из
+# inventory. Первый - основной, следующие два - запасные, остальные ждут в очереди.
+front_cdn_names=({{ ([front_cdn_domain] + (front_spare_cdn_domains | default([]))) | map('quote') | join(' ') }})
+# Записи нет или она не читается - действует список из inventory.
+front_cdn_order="$({ jq -r --args '((.retired // {}) | keys) as $gone | (.order // []) as $order
+    | ($ARGS.positional - $gone) as $left | ($order | map(select(. as $name | $left | index($name) != null))) as $first
+    | ($first + ($left - $first))[]' "${front_cdn_names[@]}" \
+    <{{ front_vless_domain_order_path | default('/usr/local/etc/xray/vless-domains.json') | quote }}; } 2>/dev/null)" || front_cdn_order=''
+[[ -z "$front_cdn_order" ]] || mapfile -t front_cdn_names <<<"$front_cdn_order"
+check 'TLS endpoint CDN доступен' front_tls_endpoint_ready "${front_cdn_names[0]}"
 {% if front_xhttp_mode | default('packet-up') == 'packet-up' %}
 {% if front_replacement_state | default('active') == 'prepared' %}
 # До commit замены CDN origin по-прежнему указывает на старый FRONT
@@ -1940,21 +1957,22 @@ check 'аплинк packet-up без тела доходит до Xray ново�
 check 'аплинк packet-up без тела доходит до Xray восстановленного FRONT (напрямую)' \
     front_uplink_reaches_xray {{ front_origin_domain | quote }}
 check_minor 'аплинк packet-up через CDN доходит до Xray (GET без тела)' \
-    front_uplink_reaches_xray {{ front_cdn_domain | quote }}
+    front_uplink_reaches_xray "${front_cdn_names[0]}"
 {% else %}
 check 'аплинк packet-up через CDN доходит до Xray (GET без тела)' \
-    front_uplink_reaches_xray {{ front_cdn_domain | quote }}
+    front_uplink_reaches_xray "${front_cdn_names[0]}"
 {% endif %}
-{% if front_spare_cdn_auto | default(true) | bool %}
+{% if (front_spare_cdn_auto | default(true) | bool) and (front_spare_cdn_domains | default([]) | length > 0) %}
 # Запасной CDN в профиле AUTO: тот же пакет идёт через его домен на этот же
 # FRONT. Замечание, а не отказ: основной путь при этом работает, и сбой запасного
 # ресурса CDN не должен останавливать deploy. В холодном резерве
 # (front_spare_cdn_auto: false) проб нет вовсе: через запасной CDN не идёт ни
-# одного запроса, пока им не начали пользоваться.
-{% for spare_domain in front_spare_cdn_domains | default([]) %}
-check_minor 'аплинк packet-up через запасной CDN доходит до Xray (GET без тела)' \
-    front_uplink_reaches_xray {{ spare_domain | quote }}
-{% endfor %}
+# одного запроса, пока им не начали пользоваться. Домены, которые ждут в очереди
+# (третий и дальше), в профилях не стоят и тоже не опрашиваются.
+for spare_domain in "${front_cdn_names[@]:1:2}"; do
+    check_minor 'аплинк packet-up через запасной CDN доходит до Xray (GET без тела)' \
+        front_uplink_reaches_xray "$spare_domain"
+done
 {% endif %}
 {% endif %}
 {% endif %}

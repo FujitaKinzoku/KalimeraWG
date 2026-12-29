@@ -952,10 +952,13 @@ class CdnTests(RestoreCase):
         self.assertFalse(deploy.front_restored(self.production))
 
     def test_run_finishes_the_restore_and_refreshes_the_check_on_the_server(self) -> None:
+        # Сам шаг - tests/test_front_standalone.py; здесь его место: после проверки
+        # каскада и внутри блока, который отвечает за прерывание и ошибки применения.
         source = (ROOT / "scripts" / "lib" / "interactive_deploy.py").read_text(encoding="utf-8")
-        tail = source[source.index("if front_restored(production) and settle_restored_front(production, "
-                                   "FRONT_CDN_WAIT_SECONDS):"):]
-        self.assertLess(tail.index('"playbooks/front.yml", final_variables)'), tail.index("except KeyboardInterrupt:"))
+        call = "            finish_front_restore(repo, production, hosts_path, vault_password, final_variables)\n"
+        self.assertEqual(source.count(call), 1)
+        self.assertLess(source.index('"playbooks/finalize-monitoring.yml")\n'), source.index(call))
+        self.assertTrue(source[source.index(call) + len(call):].startswith("        except KeyboardInterrupt:\n"))
         # Обычный запуск после восстановления сам проверяет CDN, но не ждёт его, и
         # только когда применение, начатое восстановлением, дошло до конца.
         self.assertIn("        if not args.restore_front and not front_restore_unfinished(state_root):\n"
@@ -1059,7 +1062,7 @@ class WiringTests(unittest.TestCase):
         self.assertIn("check 'аплинк packet-up без тела доходит до Xray восстановленного FRONT (напрямую)' \\\n"
                       "    front_uplink_reaches_xray {{ front_origin_domain | quote }}", branch)
         self.assertIn("check_minor 'аплинк packet-up через CDN доходит до Xray (GET без тела)' \\\n"
-                      "    front_uplink_reaches_xray {{ front_cdn_domain | quote }}", branch)
+                      "    front_uplink_reaches_xray \"${front_cdn_names[0]}\"", branch)
         self.assertIn("*'восстановленного FRONT'*)", health)
 
     def test_cascade_check_reports_the_copy_on_entry(self) -> None:

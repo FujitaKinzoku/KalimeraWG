@@ -1155,7 +1155,7 @@ class Secdeps03UsqueRelease(unittest.TestCase):
     """
 
     COMMON = {"awg_node_role": "exit", "exit_warp_enabled": True, "exit_awg_interface": "awg0",
-              "exit_awg_subnet": "10.77.0.0/24", "exit_awg_listen_port": 443, "ansible_architecture": "x86_64"}
+              "exit_awg_subnet": "10.77.0.0/24", "exit_awg_listen_port": 443, "ansible_facts": {"architecture": "x86_64"}}
     # Задачи роли настоящим Ansible: стенд из tests/test_warp_zero_trust.py.
     play = zero_trust.RoleAnsibleTests.play
 

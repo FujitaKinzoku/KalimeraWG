@@ -698,7 +698,7 @@ class UfwFingerprintTests(unittest.TestCase):
         for name, text in (("awg-old", awg_old), ("awg-health", health), ("security", security)):
             with self.subTest(source=name):
                 self.assertIn(fail2ban_filter, text)
-                self.assertRegex(text, r"LC_ALL=C (/usr/sbin/)?ufw status \|")
+                self.assertRegex(text, r"LC_ALL=C (/usr/local/sbin/)?ufw status \|")
         code = "\n".join(line for line in awg_old.splitlines() if not line.lstrip().startswith("#"))
         self.assertNotIn("ufw status numbered", code)
 

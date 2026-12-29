@@ -450,7 +450,8 @@ use`, `kalimera-deploy --resume` спрашивают пароль sudo. Ком�
 [commands.md](commands.md#что-идёт-без-пароля-и-что-с-паролем-sudo).
 
 Чего через канал нет: `ssh-key-audit delete` (команда просит набрать DELETE в
-терминале самого сервера) и файлы другого сервера - профили резервных каскадов
+терминале самого сервера), `entry-address` (она нужна, когда ENTRY на сервер
+войти не может) и файлы другого сервера - профили резервных каскадов
 для `vless-user auto` передаются в stdin (`vless-user auto phone - < r1.json`;
 в меню JSON вставляется прямо в терминал).
 
@@ -627,6 +628,7 @@ Telegram-токены не читаются и не выводятся. В до�
 | Третий EXIT | `--enable-third-exit` | ENTRY, EXIT |
 | Холодный резерв | `--enable-cold-standby` | ENTRY, EXIT |
 | Запасной транспорт внутри TLS | `--enable-fallback-transport` | ENTRY, EXIT |
+| Третий транспорт внутри SSH | `--enable-ssh-transport` | ENTRY, EXIT |
 | Уход с пути, который теряет пакеты | `--enable-loss-switch` | ENTRY |
 | Выбор самого быстрого пути | `--enable-fastest-path` | ENTRY |
 | Обратная проверка | `--enable-reverse-probe` | ENTRY, EXIT |
@@ -643,6 +645,7 @@ Telegram-токены не читаются и не выводятся. В до�
 | Сайт в корне FRONT | `--enable-front-site` | ENTRY, FRONT |
 | Запасной CDN | `--enable-spare-cdn` | ENTRY, FRONT |
 | Канал через бакет | `--enable-bucket-channel` | ENTRY, FRONT |
+| Запасной профиль AmneziaWG с именем | `--enable-named-profile` | ENTRY |
 | Профиль mobile/AWG3+ | `--enable-mobile` | ENTRY |
 
 Третий EXIT, холодный резерв, запасной транспорт, уход с пути, который теряет

@@ -141,6 +141,7 @@ exit-path speed
 exit-path speed primary
 exit-path speed --mb 100
 exit-path speed standby --mb 20
+exit-path quarantine
 cascade-maintenance
 cascade-maintenance status
 cascade-maintenance status --json
@@ -162,6 +163,8 @@ vless-user list
 vless-user list --json
 vless-user status
 vless-user status --json
+vless-user domains
+vless-user domains --json
 vless-user profiles
 vless-user bucket
 vless-user bucket status
@@ -173,6 +176,9 @@ vless-user route --json example.com a.example.org
 vless-user direct phone
 vless-user direct phone show
 vless-user direct phone check example.com vk.com
+kalimera-domains
+kalimera-domains status
+kalimera-domains check
 soax-auto
 soax-auto status
 soax-auto locations
@@ -190,6 +196,13 @@ kalimera-deploy --attach
 kalimera-deploy --journal
 kalimera-deploy --dns-api
 kalimera-deploy --dns-api check
+kalimera-deploy --domains
+kalimera-deploy --domains list
+kalimera-deploy --domains check
+kalimera-deploy --spares
+kalimera-deploy --spares list
+kalimera-deploy --spares check
+kalimera-deploy --entry-move-check
 cascade-reboot
 cascade-reboot status
 maintenance-time show
@@ -270,6 +283,8 @@ exit-path drill
 exit-path drill --minutes 5
 exit-path retest
 exit-path transport-drill standby --minutes 3
+exit-path quarantine third
+exit-path quarantine off
 proxy-trackers apply
 proxy-trackers apply --banks --heavy
 proxy-trackers apply --no-check
@@ -315,10 +330,16 @@ vless-user sync
 vless-user subscription-refresh
 soax-auto run
 soax-auto rotate
+kalimera-domains on
+kalimera-domains off
+kalimera-domains advise
+kalimera-domains act
 telegram-test
 """)
 ENTRY_CHANGE = forms("""
 kalimera-deploy --resume
+kalimera-deploy --resume --entry-move
+kalimera-deploy --resume --entry-move --skip-unreachable
 kalimera-deploy --resume --update-components
 kalimera-deploy --resume --update-xray
 kalimera-deploy --resume --rotate-front-disguise
@@ -334,6 +355,13 @@ kalimera-deploy --resume --enable-standby-exit
 kalimera-deploy --terminal-only
 kalimera-deploy --dns-api set
 kalimera-deploy --dns-api remove
+kalimera-deploy --domains add
+kalimera-deploy --domains add cdn2.example.com
+kalimera-deploy --domains remove cdn2.example.com
+kalimera-deploy --spares add
+kalimera-deploy --spares add 203.0.113.9
+kalimera-deploy --spares remove 203.0.113.9
+kalimera-deploy --resume --replace-exit third --from-spares
 cascade-reboot --yes
 cascade-reboot --yes --force
 cascade-reboot auto on
@@ -342,8 +370,22 @@ controller-backup
 controller-backup key
 maintenance-time 02:20 Asia/Manila
 """)
+# Команды, которые есть только на EXIT и FRONT.
+NODE_VIEW = forms("""
+entry-address
+entry-address status
+""")
+NODE_CHANGE = forms("""
+entry-address allow 203.0.113.7
+entry-address cancel
+""")
 # Этих форм шлюз не выполняет ни под одним именем: отказ сразу, пароль не нужен.
 NEVER = forms("""
+entry-address allow
+entry-address allow entry.example.com
+entry-address allow 203.0.113.7 203.0.113.8
+entry-address cancel 203.0.113.7
+entry-address status --json
 exit-warp tick
 exit-warp down
 transport-guard tick
@@ -355,6 +397,9 @@ vless-user list client-direct-receive
 telegram-test --notify текст
 soax-auto tick
 soax-auto choose-login
+kalimera-domains tick
+kalimera-domains --report
+kalimera-domains status --json
 client-direct document
 proxy-trackers apply --bogus
 fail2ban-client set sshd unbanip 203.0.113.7
@@ -371,6 +416,10 @@ kalimera-deploy --resume --update-xray --enable-telegram
 cascade-reboot --now
 maintenance-time 25:00 Asia/Manila
 controller-backup export
+entry-address
+entry-address status
+entry-address allow 203.0.113.7
+entry-address cancel
 """)
 # То же на EXIT и FRONT: команды, которые выполняет только ENTRY.
 ELSEWHERE_NEVER = forms("""
@@ -458,7 +507,7 @@ class Health05PasswordlessGatewayTests(unittest.TestCase):
 
     def test_view_forms_run_without_the_password(self) -> None:
         for role in ROLES:
-            for argv in VIEW + (ENTRY_VIEW if role == "entry" else []):
+            for argv in VIEW + (ENTRY_VIEW if role == "entry" else NODE_VIEW):
                 with self.subTest(role=role, argv=argv):
                     result = self.run_gateway(role, "open", argv)
                     self.assertTrue(ran(result, argv), result.stderr.decode())
@@ -466,7 +515,7 @@ class Health05PasswordlessGatewayTests(unittest.TestCase):
 
     def test_changes_profiles_and_secrets_need_the_password_name(self) -> None:
         for role in ROLES:
-            for argv in CHANGE + (ENTRY_CHANGE if role == "entry" else []):
+            for argv in CHANGE + (ENTRY_CHANGE if role == "entry" else NODE_CHANGE):
                 with self.subTest(role=role, argv=argv):
                     refused = self.run_gateway(role, "open", argv)
                     self.assertTrue(refused_for_password(refused, argv), (refused.returncode, refused.stderr.decode()))
@@ -531,8 +580,8 @@ class Health05PasswordlessGatewayTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             for role in ROLES:
                 gateway = remote.FakeGateway(Path(directory), role)
-                asked = (VIEW + ENTRY_VIEW + CHANGE + ENTRY_CHANGE + NEVER + ENTRY_NEVER + ELSEWHERE_NEVER
-                         + NOT_LISTED + forms("""
+                asked = (VIEW + ENTRY_VIEW + NODE_VIEW + CHANGE + ENTRY_CHANGE + NODE_CHANGE + NEVER + ENTRY_NEVER
+                         + ELSEWHERE_NEVER + NOT_LISTED + forms("""
 cascade-maintenance start exit
 cascade-maintenance finish --force
 cascade-maintenance mark begin 60
@@ -561,7 +610,7 @@ controller-backup export
         for label in re.findall(r"^    ([a-z0-9|-]+)\)$", body, re.MULTILINE):
             names.update(label.split("|"))
         self.assertGreater(len(names), 40)
-        covered = {argv[0] for argv in VIEW + ENTRY_VIEW + CHANGE + ENTRY_CHANGE}
+        covered = {argv[0] for argv in VIEW + ENTRY_VIEW + NODE_VIEW + CHANGE + ENTRY_CHANGE + NODE_CHANGE}
         # Команду другого сервера сверяет kalimera-remote (см. тест канала ниже).
         self.assertEqual(names - covered, {"kalimera-on"})
 
@@ -859,7 +908,11 @@ class Health05MenuTests(unittest.TestCase):
                 # шлюза, и прежний список команд с паролем к ней не применяется.
                 self.assertEqual(runner.tier(["exit-path", "tick"]), "refused")
                 self.assertEqual(runner.tier(["controller-backup", "export"]), "refused")
-                for argv in (["exit-path", "tick"], ["kalimera-deploy", "--dns-api", "set", "extra"]):
+                for argv in (["exit-path", "tick"], ["kalimera-deploy", "--dns-api", "set", "extra"],
+                             ["kalimera-deploy", "--domains", "add", "a b"], ["kalimera-deploy", "--domains", "add", "one.example", "x"],
+                             ["kalimera-deploy", "--domains", "remove"], ["kalimera-deploy", "--domains", "add", "--yes"],
+                             ["kalimera-deploy", "--spares", "remove"], ["kalimera-deploy", "--spares", "add", "--from-spares"],
+                             ["kalimera-deploy", "--spares", "add", "a;b"], ["kalimera-deploy", "--resume", "--from-spares"]):
                     self.assertEqual(session.command_line(argv, "local"), (["sudo", "-n", str(opened), *argv], False))
 
     def test_gateway_of_the_previous_release_keeps_the_former_list(self) -> None:

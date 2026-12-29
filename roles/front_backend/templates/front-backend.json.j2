@@ -232,7 +232,7 @@
       },
       {
         "inbound": ["front-reality-in"],
-        "ip_cidr": ["0.0.0.0/8", "100.64.0.0/10", "198.18.0.0/15"{% if (ansible_default_ipv4 | default({})).address | default('') %}, "{{ ansible_default_ipv4.address }}/32"{% endif %}],
+        "ip_cidr": ["0.0.0.0/8", "100.64.0.0/10", "198.18.0.0/15"{% if (ansible_facts.default_ipv4 | default({})).address | default('') %}, "{{ ansible_facts.default_ipv4.address }}/32"{% endif %}],
         "action": "reject"
       },
 {#

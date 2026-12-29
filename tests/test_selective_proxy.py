@@ -105,7 +105,8 @@ def environment() -> jinja2.Environment:
 
 
 def render(template: Path, **variables) -> str:
-    return environment().from_string(template.read_text(encoding="utf-8")).render(**variables)
+    # Как у Ansible: без сбора сведений ansible_facts - пустой словарь.
+    return environment().from_string(template.read_text(encoding="utf-8")).render(**{"ansible_facts": {}, **variables})
 
 
 def bash_path() -> str:

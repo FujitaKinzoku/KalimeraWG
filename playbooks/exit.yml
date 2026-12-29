@@ -4,6 +4,9 @@
   gather_facts: false
   any_errors_fatal: true
   pre_tasks:
+    - name: Граница сведений, полученных с серверов
+      ansible.builtin.include_tasks: tasks/fact-boundary.yml
+
     # Как в site.yml: пока отметка есть, самовосстановление ничего не меняет. Без
     # неё оно работало во время этого сценария и принимало намеренные перезапуски
     # служб ролями за отказ. Отметку снимает последняя задача. После ошибки
@@ -64,6 +67,8 @@
     - role: exit_warp
       when: awg_adoption_mode == 'apply'
     - role: transit_tls
+      when: awg_adoption_mode == 'apply'
+    - role: transit_ssh
       when: awg_adoption_mode == 'apply'
     - role: exit_reverse_probe
       when: awg_adoption_mode == 'apply'

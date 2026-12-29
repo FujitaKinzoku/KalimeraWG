@@ -10,14 +10,14 @@
       - front_xhttp_mode in ['packet-up', 'stream-up', 'stream-one', 'auto']
       - front_reality_flow in ['xtls-rprx-vision-udp443', 'xtls-rprx-vision']
       - not (front_subscription_enabled | default(false) | bool)
-      - ansible_architecture in front_xray_packages
-      - front_xray_packages[ansible_architecture].url is match('^https://github.com/XTLS/Xray-core/releases/download/')
-      - front_xray_packages[ansible_architecture].checksum is match('^sha256:[0-9a-f]{64}$')
+      - ansible_facts.architecture in front_xray_packages
+      - front_xray_packages[ansible_facts.architecture].url is match('^https://github.com/XTLS/Xray-core/releases/download/')
+      - front_xray_packages[ansible_facts.architecture].checksum is match('^sha256:[0-9a-f]{64}$')
       # Программу роль ставит из front_xray_packages, а имя списка правил выхода
       # freedom шаблон конфигурации выбирает по front_xray_version: версия и
       # архив обязаны быть одного выпуска.
       - front_xray_version is match('^v[0-9]+[.][0-9]+[.][0-9]+$')
-      - front_xray_packages[ansible_architecture].url is search('/releases/download/' ~ front_xray_version ~ '/')
+      - front_xray_packages[ansible_facts.architecture].url is search('/releases/download/' ~ front_xray_version ~ '/')
       - groups['entry'] | default([]) | length == 1
       - front_access_modes is sequence
       - front_access_modes is not string
@@ -29,10 +29,16 @@
       - ('direct' not in front_access_modes) or front_direct_domain == front_origin_domain
       - front_spare_cdn_domains is sequence
       - front_spare_cdn_domains is not string
-      - front_spare_cdn_domains | length <= 2
+      - front_spare_cdn_domains | length <= 6
+      - front_spare_cdn_domains | unique | length == front_spare_cdn_domains | length
+      - front_vless_domain_order_path is match('^/')
       - (front_spare_cdn_domains | length == 0) or ('cdn' in front_access_modes)
       - (front_spare_cdn_domains | select('match', '^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?([.][A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+$') | list | length) == (front_spare_cdn_domains | length)
       - front_spare_cdn_domains | intersect([front_cdn_domain, front_origin_domain]) | length == 0
+      - front_profile_spare_dns is sequence
+      - front_profile_spare_dns is not string
+      - front_profile_spare_dns | length <= 2
+      - (front_profile_spare_dns | select('match', '^https[+]local://[0-9]{1,3}([.][0-9]{1,3}){3}(:[0-9]{1,5})?/[A-Za-z0-9/_-]{1,64}$') | list | length) == (front_profile_spare_dns | length)
       - front_replacement_state in ['active', 'prepared', 'restored']
       - front_replacement_state != 'prepared' or front_previous_public_ipv4 | length > 0
       - (front_restore_state_dir | default('') | length == 0) or (front_restore_state_dir is match('^/'))
@@ -50,6 +56,29 @@
       исправленную вручную наполовину, исправьте либо удалите обе переменные:
       тогда версию и архив даёт выпуск KalimeraWG.
   when: front_relay_enabled | default(false) | bool
+
+- name: "Проверка: настройки датчика молчащих доменов"
+  ansible.builtin.assert:
+    quiet: true
+    that:
+      - front_domain_sensor_dir is match('^/run/kalimera-[a-z0-9-]+$')
+      - front_domain_sensor_dir not in [front_tunnel_subscription_dir, front_tunnel_subscription_open_dir, front_tunnel_subscription_seen_dir, front_vless_export_dir]
+      - front_domain_sensor_socket is match('^/run/kalimera-[a-z0-9-]+[.]sock$')
+      - front_domain_sensor_socket != front_tunnel_subscription_seen_socket
+      - front_domain_sensor_unit is match('^kalimera-[a-z0-9-]+$')
+      - front_domain_sensor_unit not in [front_tunnel_subscription_gate_unit, front_tunnel_subscription_sweep_unit, front_tunnel_subscription_seen_unit]
+      - front_domain_sensor_path is match('^/usr/local/(libexec|sbin)/kalimera-[A-Za-z0-9._-]+$')
+      - front_domain_sensor_path not in [front_tunnel_subscription_gate_path, front_tunnel_subscription_seen_path]
+      - front_domain_sensor_online_gap_seconds | int >= 60
+      - front_domain_sensor_silent_seconds | int > front_domain_sensor_online_gap_seconds | int
+      - front_domain_sensor_silent_seconds | int <= 86400
+    fail_msg: >-
+      Датчик молчащих доменов: каталог front_domain_sensor_dir и сокет
+      front_domain_sensor_socket - свои, вида /run/kalimera-...; имя модуля и путь
+      программы - свои, вида kalimera-.... Перерыв
+      front_domain_sensor_online_gap_seconds - от 60 секунд, срок молчания
+      front_domain_sensor_silent_seconds - больше перерыва и не больше суток.
+  when: front_domain_sensor_active | bool
 
 - name: "Проверка: настройки канала через бакет"
   ansible.builtin.assert:
@@ -277,7 +306,7 @@
     # В запуске с автоматическим откатом (FRONT_CDN_CHECK_REQUIRED=1) проверка
     # обязательна и на работавшем FRONT: иначе обновление применялось бы и тут же
     # откатывалось проверкой в конце deploy.
-    if [[ "${FRONT_CDN_CHECK_REQUIRED:-0}" != 1 ]] && python3 -I -c 'import json, sys; saved = json.load(open(sys.argv[2], "rb")); sys.exit(not ("cdn" in saved["access_modes"] and saved["domains"]["cdn"] == sys.argv[1]))' \
+    if [[ "${FRONT_CDN_CHECK_REQUIRED:-0}" != 1 ]] && python3 -I -c 'import json, sys; saved = json.load(open(sys.argv[2], "rb")); sys.exit(not ("cdn" in saved["access_modes"] and sys.argv[1] in [saved["domains"]["cdn"], *(saved.get("spare_cdn") or {}).get("domains", [])]))' \
         "$domain" "${FRONT_CLIENT_SETTINGS:-}" 2>/dev/null; then
       exit 3
     fi
@@ -590,14 +619,14 @@
   ansible.builtin.include_tasks: "{{ role_path }}/../common/tasks/package-seed.yml"
   vars:
     package_seed_dest: "{{ front_xray_package_cache }}"
-    package_seed_checksum: "{{ front_xray_packages[ansible_architecture].checksum }}"
+    package_seed_checksum: "{{ front_xray_packages[ansible_facts.architecture].checksum }}"
   when: front_relay_enabled | default(false) | bool
 
 - name: "Скачивание: закреплённый релиз Xray-core"
   ansible.builtin.get_url:
-    url: "{{ front_xray_packages[ansible_architecture].url }}"
+    url: "{{ front_xray_packages[ansible_facts.architecture].url }}"
     dest: "{{ front_xray_package_cache }}"
-    checksum: "{{ front_xray_packages[ansible_architecture].checksum }}"
+    checksum: "{{ front_xray_packages[ansible_facts.architecture].checksum }}"
     owner: root
     group: root
     mode: "0644"
@@ -612,7 +641,7 @@
   ansible.builtin.include_tasks: "{{ role_path }}/../common/tasks/package-keep.yml"
   vars:
     package_seed_dest: "{{ front_xray_package_cache }}"
-    package_seed_checksum: "{{ front_xray_packages[ansible_architecture].checksum }}"
+    package_seed_checksum: "{{ front_xray_packages[ansible_facts.architecture].checksum }}"
     package_seed_refresh: "{{ front_xray_package_download is changed }}"
   when: front_relay_enabled | default(false) | bool
 
@@ -1155,6 +1184,78 @@
   notify: Перезагрузить модули systemd для Xray-core FRONT
   when:
     - not (front_tunnel_subscription_seen_active | bool)
+    - >-
+      item is match('^/run/kalimera-[a-z0-9-]+$')
+      or item is match('^/etc/systemd/system/kalimera-[a-z0-9-]+[.](service|socket)$')
+      or item is match('^/usr/local/(libexec|sbin)/kalimera-[A-Za-z0-9._-]+$')
+
+# Приёмник отметок о доменах CDN (vless-user domains, kalimera-domains на ENTRY):
+# устроен так же, как приёмник отметок о подписках. Пока сокета нет, nginx
+# сообщения теряет, а VLESS работает как обычно.
+- name: "Установка: приёмник отметок о доменах CDN"
+  ansible.builtin.template:
+    src: kalimera-front-domain-sensor.py.j2
+    dest: "{{ front_domain_sensor_path }}"
+    owner: root
+    group: root
+    mode: "0755"
+  register: front_domain_sensor_program
+  when: front_domain_sensor_active | bool
+
+- name: "Установка: модули systemd приёмника отметок о доменах"
+  ansible.builtin.template:
+    src: "{{ item.src }}"
+    dest: "/etc/systemd/system/{{ front_domain_sensor_unit }}{{ item.suffix }}"
+    owner: root
+    group: root
+    mode: "0644"
+  loop:
+    - {src: kalimera-front-domain-sensor.socket.j2, suffix: ".socket"}
+    - {src: kalimera-front-domain-sensor.service.j2, suffix: ".service"}
+  register: front_domain_sensor_units
+  when: front_domain_sensor_active | bool
+
+- name: "Остановка: приёмник отметок о доменах с прежней программой"
+  ansible.builtin.systemd_service:
+    name: "{{ front_domain_sensor_unit }}.service"
+    state: stopped
+    daemon_reload: true
+  failed_when: false
+  when:
+    - front_domain_sensor_active | bool
+    - front_domain_sensor_program is changed or front_domain_sensor_units is changed
+
+- name: "Включение: сокет приёмника отметок о доменах"
+  ansible.builtin.systemd_service:
+    name: "{{ front_domain_sensor_unit }}.socket"
+    enabled: true
+    state: "{{ 'restarted' if front_domain_sensor_units is changed else 'started' }}"
+    daemon_reload: true
+  when: front_domain_sensor_active | bool
+
+- name: "Отключение: приёмник отметок о доменах CDN"
+  ansible.builtin.systemd_service:
+    name: "{{ item }}"
+    enabled: false
+    state: stopped
+  failed_when: false
+  loop:
+    - "{{ front_domain_sensor_unit }}.socket"
+    - "{{ front_domain_sensor_unit }}.service"
+  when: not (front_domain_sensor_active | bool)
+
+- name: "Удаление: приёмник отметок о доменах и сами отметки"
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: absent
+  loop:
+    - "/etc/systemd/system/{{ front_domain_sensor_unit }}.socket"
+    - "/etc/systemd/system/{{ front_domain_sensor_unit }}.service"
+    - "{{ front_domain_sensor_path }}"
+    - "{{ front_domain_sensor_dir }}"
+  notify: Перезагрузить модули systemd для Xray-core FRONT
+  when:
+    - not (front_domain_sensor_active | bool)
     - >-
       item is match('^/run/kalimera-[a-z0-9-]+$')
       or item is match('^/etc/systemd/system/kalimera-[a-z0-9-]+[.](service|socket)$')

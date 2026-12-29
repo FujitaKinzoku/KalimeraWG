@@ -34,9 +34,60 @@ front_cdn_check_required: false
 # front_spare_cdn_auto включён, в -AUTO между основным CDN и резервными каскадами.
 # С front_spare_cdn_auto: false запасной CDN остаётся в холодном резерве: в -AUTO
 # не входит, телефоны его не опрашивают, а awg-health не шлёт через него проб;
-# им пользуются, только выбрав профиль -SPARE в приложении. До двух доменов.
+# им пользуются, только выбрав профиль -SPARE в приложении.
+# В профилях стоят первые два домена списка; следующие (всего до шести) ждут замены:
+# kalimera-deploy --domains на ENTRY. Домены, которые владелец ещё настраивает, лежат
+# в inventory отдельно, в front_spare_cdn_preparing: роли их не читают.
 front_spare_cdn_domains: []
 front_spare_cdn_auto: true
+# Датчик молчащих доменов (docs/front-relay.md, «Какой домен перестал работать у
+# телефонов»). Телефон с -AUTO сам опрашивает каждый домен; если один из них у
+# абонентов закрыт, он приходит только через остальные. nginx отличает домены по
+# Referer и сообщает приёмнику на этом же сервере о первом пакете каждой сессии:
+# домен и вид профиля. Приёмник хранит у домена одно время последнего прихода, в
+# /run, без адресов и имён устройств. Читает отметки vless-user domains, а решает по
+# ним ENTRY (kalimera-domains). Запросы -AUTO отличаются от остальных своим Referer:
+# вместо главной страницы домена - путь VLESS, который и так стоит в адресе запроса.
+# Без запасного домена в -AUTO сравнивать не с чем: датчика нет, профили прежние.
+front_domain_sensor_enabled: true
+front_domain_sensor_active: >-
+  {{ (front_relay_enabled | default(false) | bool)
+     and (front_domain_sensor_enabled | bool)
+     and ('cdn' in front_access_modes)
+     and (front_spare_cdn_domains | length > 0)
+     and (front_spare_cdn_auto | bool)
+     and (front_xhttp_mode == 'packet-up')
+     and (front_xhttp_disguise_enabled | bool)
+     and (front_xhttp_client_headers | default({}) | length > 0)
+     and (front_xhttp_client_headers | default({}) | list | map('lower') | select('equalto', 'referer') | list | length == 0) }}
+front_domain_sensor_domains: "{{ [front_cdn_domain] + front_spare_cdn_domains }}"
+# Домен молчит, если через него никто не приходил столько секунд, а телефоны с
+# -AUTO всё это время приходили через другие.
+front_domain_sensor_silent_seconds: 600
+# Перерыв, после которого присутствие телефонов с -AUTO считается заново. Xray
+# проверяет каждый домен трижды за 30 секунд в случайные моменты: между двумя
+# приходами одного телефона бывает до минуты.
+front_domain_sensor_online_gap_seconds: 180
+front_domain_sensor_socket: /run/kalimera-front-domain-sensor.sock
+front_domain_sensor_dir: /run/kalimera-front-domain-sensor
+front_domain_sensor_path: /usr/local/libexec/kalimera-front-domain-sensor
+front_domain_sensor_unit: kalimera-front-domain-sensor
+
+# Запасной DNS для имён самого каскада в профилях VLESS. Имена CDN, запасных и
+# резервных каскадов и хранилища Xray на телефоне спрашивает у Yandex DNS напрямую,
+# мимо туннеля. Оба адреса - одного оператора: перестань он отдавать имя (домен
+# попал под блокировку), вместе отказали бы все эти профили. Запасной сервер
+# стоит последним, и Xray обращается к нему, только когда оба первых не дали
+# адреса (проверено на 26.12.22: отказ, «имени нет» и пустой ответ - сразу,
+# молчание - через 8 секунд). Обычно к нему не уходит ни одного запроса.
+# Только DoH по IP-адресу: имя резолвера пришлось бы разрешать тем же DNS, а
+# открытый UDP/53 операторы подменяют. Имени нет и в самом соединении (TLS без
+# SNI): соединения с именем dns.quad9.net у части операторов в августе 2026 года
+# не проходили, а по адресу 9.9.9.9 работали. Quad9 - не российский оператор, и в
+# замере 18-19.12.2026 его не перехватывали; DoH и DoT Google и Cloudflare в России
+# ограничивали с лета 2026 года. До двух адресов; пустой список выключает.
+front_profile_spare_dns:
+  - https+local://9.9.9.9/dns-query
 
 # Аварийный канал через бакет S3 (kalimera-deploy --resume --enable-bucket-channel,
 # docs/bucket-channel.md): VLESS через хранилище объектов, транспорт Xray XDRIVE.
@@ -137,6 +188,9 @@ front_vless_initial_user_name: initial
 # каскады устройств (vless-user auto): по ним подписка собирает профиль заново.
 front_vless_device_direct_path: "{{ front_xray_state_dir }}/vless-direct.json"
 front_vless_reserves_path: "{{ front_xray_state_dir }}/vless-reserves.json"
+# Заменённые домены CDN и порядок остальных (vless-user domains replace). Действует до
+# kalimera-deploy --resume: он записывает замену в inventory, и запись убирается.
+front_vless_domain_order_path: "{{ front_xray_state_dir }}/vless-domains.json"
 # Копия состояния FRONT на ENTRY. Файлы, которых нет в inventory: их создаёт и
 # меняет сам сервер (vless-user). Установщик забирает их вместе с парой VLESS
 # Encryption и каталогом Let's Encrypt (tasks/read-state.yml) и хранит на ENTRY
@@ -153,6 +207,7 @@ front_state_files:
   - {name: exports.json, path: "{{ front_vless_export_ledger_path }}"}
   - {name: announce.json, path: "{{ front_tunnel_subscription_announce_path }}"}
   - {name: bucket-window.json, path: "{{ front_bucket_window_path }}"}
+  - {name: domains.json, path: "{{ front_vless_domain_order_path }}"}
 front_state_archive_path: /run/kalimera-front-state.tgz
 # Где собирается архив (память, права только root) и где лежит каталог Let's
 # Encrypt: значения меняют только тесты.

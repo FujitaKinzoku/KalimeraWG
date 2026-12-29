@@ -4,6 +4,9 @@
   gather_facts: false
   any_errors_fatal: true
   pre_tasks:
+    - name: Граница сведений, полученных с серверов
+      ansible.builtin.include_tasks: tasks/fact-boundary.yml
+
     # Как в site.yml: пока отметка есть, самовосстановление и переключатель путей
     # ничего не меняют. Без неё они работали во время этого сценария и принимали
     # намеренные перезапуски служб ролями за отказ. Отметку снимает последняя
@@ -67,6 +70,8 @@
       when: awg_adoption_mode == 'apply'
     - role: transit_tls
       when: awg_adoption_mode == 'apply'
+    - role: transit_ssh
+      when: awg_adoption_mode == 'apply'
     - role: entry_exit_path
       when: awg_adoption_mode == 'apply'
     - role: entry_dns
@@ -82,6 +87,9 @@
     - role: health
       when: awg_adoption_mode == 'apply'
     - role: cascade_check
+      when: awg_adoption_mode == 'apply'
+    # После cascade_check: программа спрашивает FRONT через его канал команд.
+    - role: domain_watch
       when: awg_adoption_mode == 'apply'
     # Последней, как в site.yml: значения конфигурации для kalimera-settings.
     - role: settings

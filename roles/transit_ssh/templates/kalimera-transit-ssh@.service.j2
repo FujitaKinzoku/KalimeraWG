@@ -1,0 +1,39 @@
+[Unit]
+Description=KalimeraWG: третий транспорт туннеля до EXIT (%i), SSH
+After=network-online.target
+Wants=network-online.target {{ transit_ssh_link_unit | replace('@.service', '@%i.service') }}
+{% if runtime_secrets_enabled | default(false) | bool %}
+Requires={{ runtime_secrets_service_name | default('kalimera-secrets-unlock.service') }}
+After={{ runtime_secrets_service_name | default('kalimera-secrets-unlock.service') }}
+{% endif %}
+ConditionPathExists={{ transit_ssh_secret_dir }}/transit-ssh-%i.json
+StartLimitIntervalSec=0
+
+# Экземпляр запускает переключатель путей, когда путь переходит на этот
+# транспорт, и останавливает при уходе с него. При загрузке не включается.
+[Service]
+Type=simple
+User=sing-box
+Group=sing-box
+{% if runtime_secrets_enabled | default(false) | bool %}
+{# Как у остальных защищённых служб: файл читается из открытого хранилища в tmpfs. #}
+LoadCredential=transit.json:{{ runtime_secrets_runtime_root | default('/run/kalimera-secrets') }}/sing-box/transit-ssh-%i.json
+{% else %}
+LoadCredential=transit.json:{{ transit_ssh_secret_dir }}/transit-ssh-%i.json
+{% endif %}
+ExecStart=/usr/bin/sing-box -D {{ transit_ssh_state_dir }} -c %d/transit.json run
+Restart=on-failure
+RestartSec=2
+LimitNOFILE=65535
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+ProtectClock=true
+ProtectControlGroups=true
+ProtectKernelModules=true
+RestrictRealtime=true
+SystemCallArchitectures=native
+UMask=0077
+ReadWritePaths={{ transit_ssh_state_dir }}
+CapabilityBoundingSet=

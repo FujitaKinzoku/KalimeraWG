@@ -207,6 +207,7 @@ The cascade can be left alone for months. What happens without a human:
 | Exit through WARP | every 10 seconds, when enabled (`kalimera-deploy --resume --enable-exit-warp`) | the watchdog on every EXIT: while WARP is down, foreign traffic leaves directly from the server's own address and returns to WARP by itself; when WireGuard does not answer or keeps stalling, the watchdog tries the second WARP protocol, MASQUE; a Telegram message when lasting trouble starts and when it ends. When neither protocol answers on the EXIT that carries traffic while WARP works on another one, `cascade-check` names the command `exit-path prefer NAME` for the server where WARP works ([exit-warp.md](exit-warp.md), in Russian) |
 | Reverse probe | every 30 seconds on EXIT and every 10 seconds on ENTRY, when enabled (`kalimera-deploy --resume --enable-reverse-probe`) | an EXIT that cannot hear ENTRY sends it short requests; the path selector counts them and records in the path failure whether they arrived and whether the answers got back. Routing is not changed. On EXIT: `reverse-probe status` ([reverse-probe.md](reverse-probe.md), in Russian) |
 | Disk swap | at deploy and at every boot | switched off when the server has enough memory |
+| CDN domains as phones see them | every 5 minutes, when the spare CDN is part of `-AUTO` | `kalimera-domains` on ENTRY: which domain phones stopped coming through, and why; a Telegram message once the cause is confirmed and another when the phones are back. By default nothing is changed: phones move to the spare domain by themselves; `kalimera-domains act` lets the cascade replace a blocked domain ([front-relay.md](front-relay.md#какой-домен-перестал-работать-у-телефонов), in Russian) |
 | Local faults | every 5 minutes | `self-heal`: the action for the exact check that failed |
 | Telegram monitor | once a minute, when enabled (`kalimera-deploy --resume --enable-telegram`) | every run: the cascade state (`awg-health --strict`), disk, systemd units, the Fail2Ban service and a foreign root SSH key; passed checks of security settings are repeated once in 15 minutes (below, "Telegram monitor") |
 | FRONT certificate | when due | certbot, saved into the encrypted bundle |
@@ -296,10 +297,8 @@ always run the full audit.
 
 The monitor keeps the result of the last full audit in
 `/run/awg-server-audit.security`: the file is gone after a reboot and every
-deploy drops it. One limitation: `playbooks/front.yml` run on its own sets no
-mark of a running deploy, so the first monitor run on FRONT after it may not
-repeat the passed setting checks - for one term at most. To go back to the old
-behaviour: `awg_telegram_monitor_full_audit_minutes: 0` in
+deploy drops it. To go back to the old behaviour:
+`awg_telegram_monitor_full_audit_minutes: 0` in
 `inventory/production/group_vars/all/main.yml` and `kalimera-deploy --resume`.
 A running cascade needs no inventory change.
 
@@ -674,6 +673,158 @@ the change on first login. Restoring to a server with a different public
 address is not supported: the command stops and explains that the address has
 to be brought back. The state layout is covered by tests; the whole restore has
 not yet been run on a real server.
+
+## The cloud changed the ENTRY address
+
+You change the address when the old one is blocked, or the cloud changes it for
+you. The old address is gone at once and ENTRY has no second one. So AmneziaWG
+clients disconnect, the tunnel to EXIT closes, FRONT looks for ENTRY at the old
+address, and EXIT and FRONT accept the ENTRY keys only from the old one. After a
+reboot the secret storage does not open either: ENTRY takes the key shares from
+the same servers.
+
+ENTRY cannot fix this by itself. The owner admits the new address from their own
+computer, one command does the rest. It never starts by itself.
+
+### In advance, while the connection works
+
+```bash
+kalimera-deploy --entry-move-check
+```
+
+The command changes nothing. It checks that every server answers and has
+`entry-address`, that the inventory is fully applied, that the copy of the ENTRY
+state is fresh, and that the [spare profile with a name](#a-spare-profile-with-a-name)
+is on and its name points to ENTRY. Then it asks what only you know: whether you
+have logged in to every server with your own key without the VPN of this cascade,
+and whether the sudo passwords, emergency share No. 5 and the recovery key are at
+hand. If anything is missing, the answer is the same: do not change the address
+yet.
+
+It also prints the order of the change with the addresses and ports of your cascade
+and the fingerprint of the ENTRY SSH key. Keep it somewhere other than ENTRY: while
+the cascade is down you cannot read it there.
+
+### Changing the address
+
+1. Change the address in the cloud console and pin the new one to the server at
+   once (a static address).
+2. Log in with your own key to FRONT, then to every EXIT, and run:
+
+   ```bash
+   entry-address allow NEW_ADDRESS
+   ```
+
+   The command asks for the sudo password of that server. It adds the new address
+   next to the old one for the two ENTRY keys (management and the storage share),
+   lifts a Fail2Ban ban from it and allows it SSH in UFW. Other keys, yours
+   included, stay as they are. If a part of this fails, the command names the
+   reason; a repeat completes what is left.
+3. If ENTRY was rebooted, it opens the secret storage by itself: self-healing
+   repeats the attempts. To check on ENTRY: `kalimera-secretctl check`.
+4. On ENTRY:
+
+   ```bash
+   kalimera-deploy --resume --entry-move
+   ```
+
+   The command asks for the sudo password. It learns the new address from EXIT and
+   FRONT rather than from you, checks that connections to it reach ENTRY, and asks
+   you to compare it with the cloud console. Then it points the name of the spare
+   profile to it, changes the inventory, brings the tunnel and FRONT back within
+   seconds and applies the whole configuration. After that the old address is
+   admitted nowhere.
+5. Switch the spare profile with a name off and on on the devices. Issue the
+   profiles with an address again: `vpn-user export NAME`, the keys are the same.
+   VLESS profiles and subscription links do not change.
+
+The A record is changed with the [DNS provider API key](dns-api.md) (in Russian). If
+the key is limited by IP, the provider refuses: add the new address to its allowed
+list. Without a key the command names the record and waits for you to change it; a
+«+» leaves it for later.
+
+The command stops and changes nothing if a server does not let ENTRY in yet (it
+names the server and the command for it), if the servers see ENTRY at different
+addresses, or if the address did not change. A lost FRONT, standby or third EXIT can
+be skipped with `--skip-unreachable`; when it comes back, it needs
+`entry-address allow` first. The same command or a plain `kalimera-deploy --resume`
+finishes an interrupted move. A `--resume` started after an address change without
+`--entry-move` stops and names this command.
+
+`entry-address` without words shows which addresses the server accepts the ENTRY
+keys from. If the address was wrong, `entry-address cancel` brings the previous
+settings back, and `allow` with another address replaces the temporary one. Until
+the configuration is applied `awg-health` on this server notes that UFW differs from
+the managed policy: the temporary rule was not added by a deploy.
+
+If the cascade is managed from a separate machine, `--entry-move` does not fit: the
+address of that machine did not change. Put the new address into the inventory
+(`ansible_host` of ENTRY, `entry_public_endpoint` in `group_vars/entry.yml`,
+`security_interserver_peer_ipv4` and `awg3_peer_endpoint_host` in
+`group_vars/exit.yml`) and run `./deploy --resume`.
+
+Checked on a stand with real sshd, UFW, Fail2Ban and the storage: from the new
+address ENTRY is refused and the tunnel is closed; after `allow` the shares open the
+storage; the short playbook opens the tunnel, both direct and inside TLS; after the
+full run the old address is in neither the rules nor the keys. The ENTRY address was
+not changed on a working cascade.
+
+## A spare profile with a name
+
+An ordinary AmneziaWG profile holds the ENTRY address: it works without DNS and
+stays the main one. But if the cloud changes the address, such profiles stop
+working on all devices at once and new ones have to be handed out one by one. The
+spare profile differs in one line: `Endpoint` holds a name instead of the address.
+After an address change you edit one A record. Hand it out in advance, while the
+connection works.
+
+```bash
+kalimera-deploy --resume --enable-named-profile
+```
+
+The command asks for a domain and offers a random name in it (Enter accepts). If a
+[DNS provider API key](dns-api.md) (in Russian) is saved and sees the zone of that
+domain, the installer creates the A record. Otherwise it names the record and waits
+for you to create it: not proxied (the grey cloud at Cloudflare), a TTL of 60
+seconds. Then it checks that the name points to ENTRY and has no AAAA record.
+
+Handing it out, on ENTRY:
+
+```bash
+vpn-user export NAME             # the main profile, with the address
+vpn-user export NAME --domain    # the spare one, with the name; the same keys
+```
+
+Keep both on the device and switch on one: they share the keys, and the server
+answers whoever spoke last. The app resolves the name when it connects, so after
+the record changes the profile has to be switched off and on.
+
+What the name should be:
+
+- **In a separate domain**, without the names of FRONT, the CDN or the fallback
+  transport. Whoever knows the name learns the new ENTRY address too, and a block
+  of a shared domain would close everything at once. If the domain is shared, the
+  installer warns and asks.
+- **Random and mentioned nowhere else.** It needs no certificate, and one would do
+  harm: issued certificates are public.
+
+Also worth knowing:
+
+- The name does not help against a block of the new address: it only tells the
+  address.
+- While DNS does not work, the spare profile does not connect and the main one does.
+- `cascade-check` warns when the name is not found or does not point to ENTRY.
+- A repeat of the command checks the record and points it to the ENTRY address from
+  the inventory, or gives a new name. With a new name the spare profiles have to be
+  handed out again.
+- `--disable-named-profile` stops handing them out. Profiles already handed out work
+  as long as the A record exists: you delete it.
+
+Checked on a stand with the real `awg` and `amneziawg-go`, for the main profile and
+mobile/AWG3+: the configs differ only in the `Endpoint` line; after the address and
+the record change, the profile with the name connects once it is switched off and on
+and does not recover without that; the profile with the old address does not
+connect. It was not tried on a phone or a router.
 
 ## What the cascade will not do by itself
 

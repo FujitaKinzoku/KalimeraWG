@@ -370,6 +370,7 @@ question about several modules at once.
 | **Fastest path**: the route by delay, loss and speed | the shared question, "yes" | `--enable-fastest-path` |
 | **Leaving a lossy path**: the same for a cascade with a fixed primary EXIT | the shared question, "yes" | `--enable-loss-switch` |
 | **Fallback transport**: the tunnel inside TLS over TCP | a question, default "yes" | `--enable-fallback-transport` |
+| **Third transport**: the tunnel inside SSH when TLS is closed too | only by the command | `--enable-ssh-transport` |
 | **Reverse probe**: is the block one-way (`reverse-probe status` on EXIT) | a question, default "no" | `--enable-reverse-probe` |
 | **Exit through WARP**: WireGuard with MASQUE as a fallback | a question, default "no": it needs consent to the Cloudflare terms | `--enable-exit-warp` |
 | **Zero Trust**: WireGuard through your Cloudflare organization | only by the command, with a service token | `--enable-warp-zero-trust` |
@@ -380,6 +381,7 @@ question about several modules at once.
 | **A site at the FRONT root** instead of a 404 | a question | `--enable-front-site` |
 | **A spare CDN**: one more CDN resource with the same origin, in AUTO or as a cold reserve | only by the command | `--enable-spare-cdn` |
 | **An emergency channel through an S3 bucket** (Xray XDRIVE): a cold reserve, switched on by a command or by the phone's knock | only by the command | `--enable-bucket-channel` |
+| **A spare AmneziaWG profile** with a name instead of the ENTRY address, for the day the cloud changes the address | only by the command, needs a separate domain | `--enable-named-profile` |
 | **Packet-size masking** | the shared question, "yes" | `--enable-size-masking` |
 | **Foreign DNS through the EXIT resolver** | the shared question, "yes" | `--enable-dns-via-exit` |
 | **Telegram notices** | a question, default "no" | `--enable-telegram` |
@@ -850,6 +852,7 @@ rest.
 | FRONT | on ENTRY: `kalimera-deploy --resume --restore-front` | the domain, the CDN settings, VLESS profiles and subscription links (from the copy on ENTRY) |
 | Two servers at once | the same commands one at a time: the installer names the server that does not answer and asks whether to go on without it | |
 | ENTRY | on a new server with the same public address: `./deploy --restore-entry FILE` | server and client keys, client configs (from the encrypted copy on EXIT and FRONT) |
+| The ENTRY address: the cloud changed it | on every EXIT and FRONT: `entry-address allow ADDRESS`, then on ENTRY: `kalimera-deploy --resume --entry-move` | the server, the keys, VLESS profiles; AmneziaWG profiles with an address are issued again, those with a name are not ([the order](docs/operations.en.md#the-cloud-changed-the-entry-address)) |
 
 - **Replacing an EXIT.** Since release 4.1.0 any of the three is replaced:
   `--replace-exit primary`, `standby` or `third`. Without a place name the

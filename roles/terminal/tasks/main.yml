@@ -107,6 +107,10 @@
     terminal_summary_bucket_channel: >-
       {{ hostvars[groups['front'][0]].front_bucket_enabled | default(false) | bool
          if groups['front'] | default([]) | length > 0 else false }}
+    # Запасной профиль AmneziaWG с именем. Само имя на экраны не выводится: по нему
+    # находят адрес ENTRY.
+    terminal_summary_named_profile: >-
+      {{ (hostvars[groups['entry'][0]].entry_client_endpoint_name | default('') | string | length) > 0 }}
     # Состояние необязательных компонентов для раздела «КОМПОНЕНТЫ» сводного
     # экрана. Эти переменные лежат в inventory ENTRY, а раздел показывают и EXIT,
     # и FRONT, поэтому значения берутся у ENTRY.

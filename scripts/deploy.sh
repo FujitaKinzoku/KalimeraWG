@@ -41,6 +41,8 @@ password_real="$(realpath "$vault_password_file")"
 }
 
 cd "$repo_root"
+# Как в ./deploy: ansible.cfg на общедоступном диске Ansible пропускает.
+export ANSIBLE_INJECT_FACT_VARS=False
 cleanup_needed=true
 cleanup() {
     [[ "$cleanup_needed" == true ]] || return 0

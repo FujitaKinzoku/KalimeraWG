@@ -1,0 +1,457 @@
+---
+# Третий транспорт туннеля ENTRY - EXIT: пакеты AmneziaWG внутри SSH. Роль
+# выполняется после transit_tls и пользуется её пакетом sing-box, каталогами и
+# сторожем: в список сторожа и переключателя этот транспорт добавляют их шаблоны.
+
+- name: Проверка параметров третьего транспорта
+  ansible.builtin.assert:
+    quiet: true
+    that:
+      - transit_tls_enabled | default(false) | bool
+      - transit_ssh_port | int >= 1
+      - transit_ssh_port | int <= 65535
+      # Сторож закрывает этот порт для ENTRY, пока транспорт не нужен. Порт 22 -
+      # вход на новый сервер до первой установки.
+      - >-
+        (transit_ssh_port | int) not in
+        [22, transit_tls_port | default(443) | int, security_liveness_port | default(4434) | int]
+      - >-
+        groups['exit'] | map('extract', hostvars) | map(attribute='ssh_listen_port', default=22)
+        | map('int') | select('equalto', transit_ssh_port | int) | list | length == 0
+      - >-
+        groups['exit'] | map('extract', hostvars) | map(attribute='ansible_port', default=22)
+        | map('int') | select('equalto', transit_ssh_port | int) | list | length == 0
+      - transit_ssh_local_ports.values() | map('int') | unique | length == 3
+      - transit_ssh_link_ports.values() | map('int') | unique | length == 3
+      - >-
+        transit_ssh_local_ports.values() | map('int')
+        | intersect((transit_tls_local_ports | default({})).values() | map('int')) | length == 0
+    fail_msg: >-
+      Третий транспорт (SSH) работает вместе с запасным транспортом (TLS), а его порт
+      должен быть свободен: не 22, не порт SSH серверов EXIT, не порт запасного
+      транспорта и не порт проверки адреса. Команда:
+      kalimera-deploy --resume --enable-ssh-transport.
+  when: transit_ssh_enabled | bool
+
+- name: Проверка ключей третьего транспорта на EXIT
+  ansible.builtin.assert:
+    quiet: true
+    that:
+      - vault_transit_tls[inventory_hostname].uuid | length == 36
+      - vault_transit_tls[inventory_hostname].ssh_host_key is search('OPENSSH PRIVATE KEY')
+      - vault_transit_tls[inventory_hostname].ssh_client_public is match('^ssh-ed25519 [A-Za-z0-9+/=]+$')
+    fail_msg: >-
+      В Vault нет ключей третьего транспорта для этого EXIT. Команда:
+      kalimera-deploy --resume --enable-ssh-transport.
+  no_log: true
+  when:
+    - transit_ssh_enabled | bool
+    - awg_node_role == 'exit'
+
+# --- EXIT: отдельный sshd и приёмник туннеля ---
+
+- name: Группа службы третьего транспорта
+  ansible.builtin.group:
+    name: "{{ transit_ssh_user }}"
+    system: true
+  when:
+    - transit_ssh_enabled | bool
+    - awg_node_role == 'exit'
+
+- name: Пользователь службы третьего транспорта
+  ansible.builtin.user:
+    name: "{{ transit_ssh_user }}"
+    group: "{{ transit_ssh_user }}"
+    system: true
+    create_home: false
+    home: /nonexistent
+    shell: /usr/sbin/nologin
+  when:
+    - transit_ssh_enabled | bool
+    - awg_node_role == 'exit'
+
+- name: Каталог открытых настроек третьего транспорта
+  ansible.builtin.file:
+    path: "{{ transit_ssh_config_dir }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+  when: transit_ssh_enabled | bool
+
+- name: Формирование конфигурации приёмника третьего транспорта
+  ansible.builtin.template:
+    src: relay-server.json.j2
+    dest: /run/ansible-transit-ssh-server.json
+    owner: root
+    group: root
+    mode: "0600"
+  vars:
+    transit_ssh_material: "{{ vault_transit_tls[inventory_hostname] }}"
+  changed_when: false
+  no_log: true
+  when:
+    - transit_ssh_enabled | bool
+    - awg_node_role == 'exit'
+
+- name: Проверка конфигурации приёмника третьего транспорта
+  ansible.builtin.command:
+    argv: [/usr/bin/sing-box, check, --config, /run/ansible-transit-ssh-server.json]
+  changed_when: false
+  no_log: true
+  when:
+    - transit_ssh_enabled | bool
+    - awg_node_role == 'exit'
+
+- name: Установка конфигурации приёмника третьего транспорта
+  ansible.builtin.copy:
+    src: /run/ansible-transit-ssh-server.json
+    dest: "{{ transit_ssh_server_config_path }}"
+    remote_src: true
+    owner: root
+    group: root
+    mode: "0600"
+  no_log: true
+  notify: Перезапустить работающий третий транспорт EXIT
+  when:
+    - transit_ssh_enabled | bool
+    - awg_node_role == 'exit'
+
+- name: Удаление проверенного кандидата конфигурации приёмника
+  ansible.builtin.file:
+    path: /run/ansible-transit-ssh-server.json
+    state: absent
+  changed_when: false
+  when: awg_node_role == 'exit'
+
+- name: Ключ сервера третьего транспорта
+  ansible.builtin.copy:
+    content: "{{ vault_transit_tls[inventory_hostname].ssh_host_key.strip() ~ '\n' }}"
+    dest: "{{ transit_ssh_host_key_path }}"
+    owner: root
+    group: root
+    mode: "0600"
+  no_log: true
+  notify: Перезапустить работающий третий транспорт EXIT
+  when:
+    - transit_ssh_enabled | bool
+    - awg_node_role == 'exit'
+
+# Ключ пускает только к приёмнику туннеля: restrict снимает всё остальное, даже
+# если настройки sshd изменят вручную.
+- name: Открытый ключ ENTRY для третьего транспорта
+  ansible.builtin.copy:
+    content: |
+      restrict,port-forwarding,permitopen="127.0.0.1:{{ transit_ssh_relay_port | int }}" {{ vault_transit_tls[inventory_hostname].ssh_client_public.strip() }}
+    dest: "{{ transit_ssh_config_dir }}/authorized_keys"
+    owner: root
+    group: root
+    mode: "0644"
+  when:
+    - transit_ssh_enabled | bool
+    - awg_node_role == 'exit'
+
+# Каталог создаёт ssh.service. Если на сервере SSH запускает сокет, его может не
+# быть, и проверка настроек (sshd -t от root) не выполнилась бы.
+- name: Каталог, без которого sshd не проверяет настройки
+  ansible.builtin.file:
+    path: /run/sshd
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+  changed_when: false
+  when:
+    - transit_ssh_enabled | bool
+    - awg_node_role == 'exit'
+
+- name: Настройки sshd третьего транспорта
+  ansible.builtin.template:
+    src: sshd_config.j2
+    dest: "{{ transit_ssh_config_dir }}/sshd_config"
+    owner: root
+    group: root
+    mode: "0644"
+    validate: "/usr/sbin/sshd -t -f %s -h {{ transit_ssh_host_key_path }}"
+  notify: Перезапустить работающий третий транспорт EXIT
+  when:
+    - transit_ssh_enabled | bool
+    - awg_node_role == 'exit'
+
+- name: Службы третьего транспорта EXIT
+  ansible.builtin.template:
+    src: "{{ item.src }}"
+    dest: "/etc/systemd/system/{{ item.dest }}"
+    owner: root
+    group: root
+    mode: "0644"
+  loop:
+    - {src: kalimera-transit-ssh.socket.j2, dest: "{{ transit_ssh_socket_name }}"}
+    - {src: kalimera-transit-ssh.service.j2, dest: "{{ transit_ssh_service_name }}"}
+    - {src: kalimera-transit-ssh-relay.service.j2, dest: "{{ transit_ssh_relay_service_name }}"}
+  loop_control:
+    label: "{{ item.dest }}"
+  notify:
+    - Перечитать модули systemd третьего транспорта
+    - Перезапустить работающий третий транспорт EXIT
+  when:
+    - transit_ssh_enabled | bool
+    - awg_node_role == 'exit'
+
+# --- ENTRY: по экземпляру на путь ---
+
+- name: Сброс списка путей третьего транспорта
+  ansible.builtin.set_fact:
+    transit_ssh_paths: []
+  when: awg_node_role == 'entry'
+
+- name: Пути третьего транспорта на ENTRY
+  ansible.builtin.set_fact:
+    transit_ssh_paths: "{{ transit_ssh_paths + [transit_ssh_path_item] }}"
+  vars:
+    transit_ssh_path_item:
+      name: "{{ item.name }}"
+      address: "{{ hostvars[item.host].ansible_host }}"
+      awg_port: "{{ hostvars[item.host].exit_awg_listen_port | default(443) }}"
+      local_port: "{{ transit_ssh_local_ports[item.name] }}"
+      link_port: "{{ transit_ssh_link_ports[item.name] }}"
+      uuid: "{{ vault_transit_tls[item.host].uuid }}"
+      client_key: "{{ vault_transit_tls[item.host].ssh_client_key }}"
+      host_public: "{{ vault_transit_tls[item.host].ssh_host_public }}"
+  loop: >-
+    {{ [{'name': 'primary', 'host': groups['exit'][0]},
+        {'name': 'standby', 'host': entry_standby_exit_host | default('')}]
+       + ([{'name': 'third', 'host': entry_third_exit_host | default('')}]
+          if entry_third_exit_enabled | default(false) | bool else []) }}
+  loop_control:
+    label: "{{ item.name }}"
+  no_log: true
+  when:
+    - transit_ssh_enabled | bool
+    - awg_node_role == 'entry'
+
+- name: Формирование конфигурации третьего транспорта ENTRY
+  ansible.builtin.template:
+    src: client.json.j2
+    dest: "/run/ansible-transit-ssh-{{ transit_ssh_path.name }}.json"
+    owner: root
+    group: root
+    mode: "0600"
+  loop: "{{ transit_ssh_paths | default([]) }}"
+  loop_control:
+    loop_var: transit_ssh_path
+    label: "{{ transit_ssh_path.name }}"
+  changed_when: false
+  no_log: true
+  when: awg_node_role == 'entry'
+
+- name: Проверка конфигурации третьего транспорта ENTRY
+  ansible.builtin.command:
+    argv:
+      - /usr/bin/sing-box
+      - check
+      - --config
+      - "/run/ansible-transit-ssh-{{ transit_ssh_path.name }}.json"
+  loop: "{{ transit_ssh_paths | default([]) }}"
+  loop_control:
+    loop_var: transit_ssh_path
+    label: "{{ transit_ssh_path.name }}"
+  changed_when: false
+  no_log: true
+  when: awg_node_role == 'entry'
+
+- name: Установка конфигурации третьего транспорта ENTRY
+  ansible.builtin.copy:
+    src: "/run/ansible-transit-ssh-{{ transit_ssh_path.name }}.json"
+    dest: "{{ transit_ssh_secret_dir }}/transit-ssh-{{ transit_ssh_path.name }}.json"
+    remote_src: true
+    owner: root
+    group: root
+    mode: "0600"
+  loop: "{{ transit_ssh_paths | default([]) }}"
+  loop_control:
+    loop_var: transit_ssh_path
+    label: "{{ transit_ssh_path.name }}"
+  no_log: true
+  notify: Перезапустить работающий третий транспорт ENTRY
+  when: awg_node_role == 'entry'
+
+- name: Удаление проверенных кандидатов конфигурации третьего транспорта
+  ansible.builtin.file:
+    path: "/run/ansible-transit-ssh-{{ item }}.json"
+    state: absent
+  loop: [primary, standby, third]
+  changed_when: false
+  when: awg_node_role == 'entry'
+
+- name: Ключи ENTRY для третьего транспорта
+  ansible.builtin.copy:
+    content: "{{ transit_ssh_path.client_key.strip() ~ '\n' }}"
+    dest: "{{ transit_ssh_secret_dir }}/transit-ssh-{{ transit_ssh_path.name }}.key"
+    owner: root
+    group: root
+    mode: "0600"
+  loop: "{{ transit_ssh_paths | default([]) }}"
+  loop_control:
+    loop_var: transit_ssh_path
+    label: "{{ transit_ssh_path.name }}"
+  no_log: true
+  notify: Перезапустить работающий третий транспорт ENTRY
+  when: awg_node_role == 'entry'
+
+- name: Открытые ключи EXIT для третьего транспорта
+  ansible.builtin.copy:
+    content: |
+      {% for path in transit_ssh_paths %}
+      transit-{{ path.name }} {{ path.host_public.strip() }}
+      {% endfor %}
+    dest: "{{ transit_ssh_config_dir }}/known_hosts"
+    owner: root
+    group: root
+    mode: "0644"
+  no_log: true
+  notify: Перезапустить работающий третий транспорт ENTRY
+  when:
+    - transit_ssh_enabled | bool
+    - awg_node_role == 'entry'
+
+- name: Настройки соединений SSH третьего транспорта
+  ansible.builtin.template:
+    src: link.conf.j2
+    dest: "{{ transit_ssh_config_dir }}/{{ transit_ssh_path.name }}.conf"
+    owner: root
+    group: root
+    mode: "0644"
+  loop: "{{ transit_ssh_paths | default([]) }}"
+  loop_control:
+    loop_var: transit_ssh_path
+    label: "{{ transit_ssh_path.name }}"
+  no_log: true
+  notify: Перезапустить работающий третий транспорт ENTRY
+  when: awg_node_role == 'entry'
+
+- name: Службы третьего транспорта ENTRY
+  ansible.builtin.template:
+    src: "{{ item.src }}"
+    dest: "/etc/systemd/system/{{ item.dest }}"
+    owner: root
+    group: root
+    mode: "0644"
+  loop:
+    - {src: "kalimera-transit-ssh@.service.j2", dest: "{{ transit_ssh_client_unit }}"}
+    - {src: "kalimera-transit-ssh-link@.service.j2", dest: "{{ transit_ssh_link_unit }}"}
+  loop_control:
+    label: "{{ item.dest }}"
+  notify:
+    - Перечитать модули systemd третьего транспорта
+    - Перезапустить работающий третий транспорт ENTRY
+  when:
+    - transit_ssh_enabled | bool
+    - awg_node_role == 'entry'
+
+# --- Третий транспорт отключён: снять всё, что от него осталось ---
+
+- name: Поиск служб отключённого третьего транспорта
+  ansible.builtin.stat:
+    path: "/etc/systemd/system/{{ transit_ssh_service_name if awg_node_role == 'exit' else transit_ssh_client_unit }}"
+  register: transit_ssh_stale
+  when: not (transit_ssh_enabled | bool)
+
+- name: Остановка отключённого третьего транспорта EXIT
+  ansible.builtin.systemd_service:
+    name: "{{ item }}"
+    state: stopped
+  loop:
+    - "{{ transit_ssh_socket_name }}"
+    - "{{ transit_ssh_service_name }}"
+    - "{{ transit_ssh_relay_service_name }}"
+  failed_when: false
+  when:
+    - not (transit_ssh_enabled | bool)
+    - awg_node_role == 'exit'
+    - transit_ssh_stale.stat.exists
+
+- name: Остановка отключённого третьего транспорта ENTRY
+  ansible.builtin.systemd_service:
+    name: "{{ item.0 | replace('@.service', '@' ~ item.1 ~ '.service') }}"
+    state: stopped
+  loop: "{{ [transit_ssh_client_unit, transit_ssh_link_unit] | product(['primary', 'standby', 'third']) | list }}"
+  failed_when: false
+  when:
+    - not (transit_ssh_enabled | bool)
+    - awg_node_role == 'entry'
+    - transit_ssh_stale.stat.exists
+
+# Пользователь - раньше файлов: по файлу службы видно, что уборка не закончена, и
+# запуск, прерванный между этими задачами, доделает следующий.
+- name: Удаление пользователя отключённого третьего транспорта
+  ansible.builtin.user:
+    name: "{{ transit_ssh_user }}"
+    state: absent
+  when:
+    - not (transit_ssh_enabled | bool)
+    - awg_node_role == 'exit'
+    - transit_ssh_stale.stat.exists
+
+- name: Удаление файлов отключённого третьего транспорта EXIT
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: absent
+  loop:
+    - "/etc/systemd/system/{{ transit_ssh_socket_name }}"
+    - "/etc/systemd/system/{{ transit_ssh_service_name }}"
+    - "/etc/systemd/system/{{ transit_ssh_relay_service_name }}"
+    - "{{ transit_ssh_config_dir }}"
+    - "{{ transit_ssh_server_config_path }}"
+    - "{{ transit_ssh_host_key_path }}"
+  notify: Перечитать модули systemd третьего транспорта
+  when:
+    - not (transit_ssh_enabled | bool)
+    - awg_node_role == 'exit'
+
+- name: Удаление файлов отключённого третьего транспорта ENTRY
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: absent
+  loop:
+    - "/etc/systemd/system/{{ transit_ssh_client_unit }}"
+    - "/etc/systemd/system/{{ transit_ssh_link_unit }}"
+    - "{{ transit_ssh_config_dir }}"
+    - "{{ transit_ssh_secret_dir }}/transit-ssh-primary.json"
+    - "{{ transit_ssh_secret_dir }}/transit-ssh-primary.key"
+    - "{{ transit_ssh_secret_dir }}/transit-ssh-standby.json"
+    - "{{ transit_ssh_secret_dir }}/transit-ssh-standby.key"
+    - "{{ transit_ssh_secret_dir }}/transit-ssh-third.json"
+    - "{{ transit_ssh_secret_dir }}/transit-ssh-third.key"
+  notify: Перечитать модули systemd третьего транспорта
+  when:
+    - not (transit_ssh_enabled | bool)
+    - awg_node_role == 'entry'
+
+# Третий EXIT отключён, а транспорт остался: экземпляр службы его пути, ключ и
+# настройки больше не нужны.
+- name: Остановка третьего транспорта отключённого третьего EXIT
+  ansible.builtin.systemd_service:
+    name: "{{ transit_ssh_client_unit | replace('@.service', '@third.service') }}"
+    state: stopped
+  failed_when: false
+  when:
+    - transit_ssh_enabled | bool
+    - awg_node_role == 'entry'
+    - not (entry_third_exit_enabled | default(false) | bool)
+
+- name: Удаление файлов третьего транспорта отключённого третьего EXIT
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: absent
+  loop:
+    - "{{ transit_ssh_secret_dir }}/transit-ssh-third.json"
+    - "{{ transit_ssh_secret_dir }}/transit-ssh-third.key"
+    - "{{ transit_ssh_config_dir }}/third.conf"
+  when:
+    - transit_ssh_enabled | bool
+    - awg_node_role == 'entry'
+    - not (entry_third_exit_enabled | default(false) | bool)
+
+- name: Применение модулей systemd третьего транспорта
+  ansible.builtin.meta: flush_handlers

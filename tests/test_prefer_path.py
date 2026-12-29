@@ -642,7 +642,7 @@ class PreferredTransportTests(TransportCase):
         self.steps(3)
         output = io.StringIO()
         with mock.patch.object(selector.time, "time", return_value=self.now), redirect_stdout(output):
-            code = selector.command_transport_drill(self.cfg, argparse.Namespace(path=None, minutes=0))
+            code = selector.command_transport_drill(self.cfg, argparse.Namespace(path=None, minutes=0, transport=""))
         self.assertEqual(code, 0)
         self.assertIn("основной EXIT: учебный переход на запасной транспорт", output.getvalue())
         state = selector.read_state(self.cfg)
@@ -654,7 +654,7 @@ class DefaultTransportDrillTests(TransportCase):
     def test_transport_drill_without_a_name_still_takes_the_standby_exit(self) -> None:
         self.steps(3)
         with mock.patch.object(selector.time, "time", return_value=self.now), redirect_stdout(io.StringIO()):
-            code = selector.command_transport_drill(self.cfg, argparse.Namespace(path=None, minutes=0))
+            code = selector.command_transport_drill(self.cfg, argparse.Namespace(path=None, minutes=0, transport=""))
         self.assertEqual(code, 0)
         state = selector.read_state(self.cfg)
         self.assertTrue(state["paths"][STANDBY]["transport_drill_until"])

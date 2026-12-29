@@ -10,9 +10,9 @@
   ansible.builtin.assert:
     quiet: true
     that:
-      - ansible_distribution == awg_supported_distribution
-      - ansible_distribution_version is version(awg_supported_release, '>=')
-      - ansible_distribution_version is version('25.00', '<')
+      - ansible_facts.distribution == awg_supported_distribution
+      - ansible_facts.distribution_version is version(awg_supported_release, '>=')
+      - ansible_facts.distribution_version is version('25.00', '<')
     fail_msg: "Репозиторий поддерживает только Ubuntu 24.04.x"
 
 - name: "Проверка: предварительная проверка - этап 3"
@@ -24,14 +24,14 @@
 
 - name: "Определение: предварительная проверка - этап 4"
   ansible.builtin.set_fact:
-    entry_wan_interface: "{{ ansible_default_ipv4.interface | default('') }}"
+    entry_wan_interface: "{{ ansible_facts.default_ipv4.interface | default('') }}"
   when:
     - awg_node_role | default('') == 'entry'
     - entry_wan_interface | default('auto') in ['auto', '']
 
 - name: "Определение: предварительная проверка - этап 5"
   ansible.builtin.set_fact:
-    exit_wan_interface: "{{ ansible_default_ipv4.interface | default('') }}"
+    exit_wan_interface: "{{ ansible_facts.default_ipv4.interface | default('') }}"
   when:
     - awg_node_role | default('') == 'exit'
     - exit_wan_interface | default('auto') in ['auto', '']

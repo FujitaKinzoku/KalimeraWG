@@ -296,20 +296,20 @@
     argv:
       - /usr/bin/systemctl
       - reset-failed
-      - "ifup@{{ ansible_default_ipv4.interface }}.service"
+      - "ifup@{{ ansible_facts.default_ipv4.interface }}.service"
       - networking.service
   changed_when: false
   failed_when: false
   when:
     - security_ifupdown_ipv6_hook_files | default([]) | length > 0
-    - ansible_default_ipv4.interface | default('') | length > 0
+    - ansible_facts.default_ipv4.interface | default('') | length > 0
 
 - name: "Проверка управления внешним интерфейсом через systemd-networkd"
   ansible.builtin.command:
     argv:
       - /usr/bin/networkctl
       - status
-      - "{{ ansible_default_ipv4.interface }}"
+      - "{{ ansible_facts.default_ipv4.interface }}"
       - --no-pager
   environment:
     LC_ALL: C
@@ -319,7 +319,7 @@
   failed_when: false
   when:
     - security_disable_unmanaged_networkd_wait_online | bool
-    - ansible_default_ipv4.interface | default('') | length > 0
+    - ansible_facts.default_ipv4.interface | default('') | length > 0
 
 - name: "Определение внешнего интерфейса, не управляемого systemd-networkd"
   ansible.builtin.set_fact:
@@ -570,6 +570,16 @@
     group: root
     mode: "0700"
 
+# До первого обращения к UFW в этой роли. Fail2Ban в это время работает и меняет
+# правила сам: бан, снятый или поставленный посреди deploy, стирал часть правил.
+- name: "Установка очереди запусков UFW"
+  ansible.builtin.copy:
+    src: ufw.sh
+    dest: /usr/local/sbin/ufw
+    owner: root
+    group: root
+    mode: "0755"
+
 - name: "Расчёт отпечатка требуемой политики UFW"
   ansible.builtin.set_fact:
     security_ufw_policy_fingerprint: >-
@@ -620,7 +630,7 @@
 - name: "Получение постоянного набора управляемых правил UFW"
   ansible.builtin.shell: |
     set -Eeuo pipefail
-    LC_ALL=C /usr/sbin/ufw status |
+    LC_ALL=C /usr/local/sbin/ufw status |
       /usr/bin/sed -E \
         '/#[[:space:]]+by Fail2Ban after [0-9]+ attempts against sshd[[:space:]]*$/d'
   args:
@@ -652,7 +662,7 @@
 - name: "Резервное копирование UFW перед авторитетной пересборкой"
   ansible.builtin.copy:
     src: "/etc/ufw/{{ item }}"
-    dest: "/root/config-backups/security/ufw/{{ item }}.{{ ansible_date_time.iso8601_basic_short }}"
+    dest: "/root/config-backups/security/ufw/{{ item }}.{{ ansible_facts.date_time.iso8601_basic_short }}"
     remote_src: true
     owner: root
     group: root
@@ -1318,10 +1328,11 @@
       - >-
         (security_liveness_port | int) not in
         [ansible_port | default(22) | int, ssh_listen_port | int,
-         transit_tls_port | default(443) | int]
+         transit_tls_port | default(443) | int,
+         (transit_ssh_port | default(2222) | int) if (transit_ssh_enabled | default(false) | bool) else 0]
     fail_msg: >-
       security_liveness_port ({{ security_liveness_port }}) должен быть от 1 до
-      65535 и не совпадать с портом SSH и портом запасного транспорта.
+      65535 и не совпадать с портом SSH и портами запасных транспортов.
   when:
     - awg_node_role == 'exit'
     - security_liveness_enabled | bool
@@ -1751,7 +1762,7 @@
       ansible.builtin.copy:
         src: "{{ security_ssh_dropin_path }}"
         dest: >-
-          {{ security_ssh_backup_dir }}/{{ security_ssh_dropin_path | basename }}.{{ ansible_date_time.iso8601_basic_short }}
+          {{ security_ssh_backup_dir }}/{{ security_ssh_dropin_path | basename }}.{{ ansible_facts.date_time.iso8601_basic_short }}
         remote_src: true
         owner: root
         group: root
@@ -1789,7 +1800,7 @@
       ansible.builtin.copy:
         src: "{{ security_ssh_legacy_dropin_path }}"
         dest: >-
-          {{ security_ssh_backup_dir }}/legacy-99-awg-managed.conf.{{ ansible_date_time.iso8601_basic_short }}
+          {{ security_ssh_backup_dir }}/legacy-99-awg-managed.conf.{{ ansible_facts.date_time.iso8601_basic_short }}
         remote_src: true
         owner: root
         group: root
@@ -1988,7 +1999,7 @@
 - name: "Получение окончательной постоянной политики UFW после перехода SSH"
   ansible.builtin.shell: |
     set -Eeuo pipefail
-    LC_ALL=C /usr/sbin/ufw status |
+    LC_ALL=C /usr/local/sbin/ufw status |
       /usr/bin/sed -E \
         '/#[[:space:]]+by Fail2Ban after [0-9]+ attempts against sshd[[:space:]]*$/d'
   args:
