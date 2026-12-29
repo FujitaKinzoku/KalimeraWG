@@ -173,6 +173,22 @@ class SpareTests(SpareMixin, InstallerCase):
                              (deploy.load_yaml(self.exit_path)["security_interserver_peer_ipv4"], "ENTRY")):
             self.assertIn(f"уже в каскаде: {who}", self.refused("add", answers=(address, "root")))
 
+    def test_server_that_joined_the_cascade_is_not_counted(self) -> None:
+        # Его подключили третьим EXIT или заменой с введённым адресом: взять его уже нельзя.
+        entry = deploy.load_yaml(self.entry_path)
+        self.store(SPARE, SECOND)
+        self.assertEqual(self.ready(), "2")
+        deploy.yaml_write(self.entry_path, {**entry, "entry_third_exit_public_ipv4": SPARE})
+        self.command("check")
+        self.assertEqual((self.ready(), self.spares()), ("1", [SPARE, SECOND]))
+        # После полного применения он уходит и из списка.
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            deploy.settle_spare_exits(self.production, self.state_root)
+            deploy.settle_spare_exits(self.production, self.state_root)
+        self.assertEqual((self.ready(), self.spares()), ("1", [SECOND]))
+        self.assertEqual(output.getvalue(), f"Сервер {SPARE} теперь в каскаде и из запаса убран; осталось: 1.\n")
+
     def test_number_of_spares_is_limited(self) -> None:
         self.store("203.0.113.71", "203.0.113.72", "203.0.113.73")
         self.assertIn("сначала уберите лишний", self.refused("add", answers=(SPARE, "root")))

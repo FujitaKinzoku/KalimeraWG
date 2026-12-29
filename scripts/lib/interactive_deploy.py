@@ -4364,10 +4364,13 @@ def domain_places(front_vars: dict) -> list[tuple[str, str, str]]:
 
 
 def domains_list(production: Path) -> None:
-    """Показать домены CDN и их место (kalimera-deploy --domains). К сети не обращается."""
+    """Показать домены CDN и их место (kalimera-deploy --domains). Спрашивает только FRONT."""
     _front_path, front_vars = cdn_front(production)
+    front_vars, note = domains_in_force(front_vars)
     ui = kalimera_ui()
     ui.out(ui.section("ДОМЕНЫ CDN") + ui.table(["Домен", "Место", "Состояние"], [list(row) for row in domain_places(front_vars)]))
+    if note:
+        ui.out(ui.note("INFO", note))
     ready = spare_domains_of(front_vars)[SPARE_CDN_MAX:]
     if ready:
         ui.out(ui.note("OK", f"готовых доменов в очереди: {len(ready)}"))
@@ -4418,6 +4421,7 @@ def domains_check(production: Path) -> bool:
     False - не проходит проверку домен, который уже стоит в профиле или в очереди.
     """
     _front_path, front_vars = cdn_front(production)
+    front_vars, front_note = domains_in_force(front_vars)
     places = [row for row in domain_places(front_vars) if row[2] != "заблокирован"]
     interface = exit_tunnel_interface(production)
     print("Проверяю домены CDN...")
@@ -4430,6 +4434,8 @@ def domains_check(production: Path) -> bool:
         results = list(pool.map(review, [name for name, _place, _state in places]))
     ui = kalimera_ui()
     ui.out(ui.section("ПРОВЕРКА ДОМЕНОВ CDN"))
+    if front_note:
+        ui.out(ui.note("INFO", front_note))
     healthy = True
     for (name, place, state), (problem, notes, abroad) in zip(places, results):
         title = f"{name} ({state if place == '-' else place})"
@@ -4549,58 +4555,133 @@ def front_domain_order() -> dict | None:
     lists = {key: document.get(key) for key in ("order", "retired")}
     if any(not isinstance(value, list) or not all(isinstance(name, str) for name in value) for value in lists.values()):
         return None
-    return lists
+    # Без признака «порядок изменён на FRONT» ответ лишь повторяет прежний inventory.
+    return {**lists, "changed": document.get("changed") is True}
+
+
+def domains_kept_on_front(front_vars: dict) -> bool:
+    """Мог ли FRONT сам поменять домены местами: есть канал через CDN и запасные домены."""
+    return bool("cdn" in (front_vars.get("front_access_modes") or []) and front_vars.get("front_cdn_domain")
+                and spare_domains_of(front_vars))
+
+
+def with_front_domains(front_vars: dict, current: dict | None) -> dict | None:
+    """Переменные FRONT с порядком доменов, который действует на нём; None - inventory менять не с чего.
+
+    От FRONT берётся только порядок доменов, которые уже есть в inventory: имён,
+    которых владелец не принимал, оттуда не добавить. И только когда порядок
+    изменён на самом FRONT (vless-user domains replace или restore). Иначе он
+    отвечает порядком из прежнего inventory, и смена основного домена, которую
+    владелец записал в inventory сам, отменялась бы каждым запуском.
+    """
+    if current is None or not current["changed"]:
+        return None
+    main = str(front_vars.get("front_cdn_domain") or "")
+    known = [main, *spare_domains_of(front_vars)]
+    retired = [name for name in current["retired"] if name in known]
+    order = [name for name in dict.fromkeys(current["order"]) if name in known and name not in retired]
+    # Основной домен, которого FRONT не знает, владелец сменил в inventory после замены.
+    if main not in order and main not in retired:
+        order.insert(0, main)
+    # Домены, которых FRONT ещё не получил, остаются в конце очереди.
+    order += [name for name in known if name not in order and name not in retired]
+    if not order or order == known:
+        return None
+    updated = {**front_vars, "front_cdn_domain": order[0]}
+    if front_vars.get("front_client_domain") == main:
+        updated["front_client_domain"] = order[0]
+    store_spare_domains(updated, order[1:], spare_domains_of(front_vars, SPARE_CDN_PREPARING_KEY))
+    store_names(updated, SPARE_CDN_RETIRED_KEY,
+                list(dict.fromkeys([*spare_domains_of(front_vars, SPARE_CDN_RETIRED_KEY), *retired])))
+    return updated
+
+
+def domains_in_force(front_vars: dict) -> tuple[dict, str]:
+    """Домены, как они стоят на FRONT сейчас, и замечание к показу; inventory не меняется."""
+    if not domains_kept_on_front(front_vars) or not REMOTE_COMMAND_PATH.is_file():
+        return front_vars, ""
+    current = front_domain_order()
+    if current is None:
+        return front_vars, "FRONT не сообщил, какие домены стоят в профилях сейчас: места показаны по inventory"
+    updated = with_front_domains(front_vars, current)
+    if updated is None:
+        return front_vars, ""
+    return updated, "домены заменены на самом FRONT; в inventory это запишет kalimera-deploy --resume"
 
 
 def settle_replaced_domains(production: Path) -> bool:
     """Записать в inventory замену домена, сделанную на FRONT (vless-user domains replace).
 
     FRONT меняет домен в профилях сам, без deploy. Остальному каскаду - проверкам и
-    DNS на ENTRY, nginx на FRONT - новый набор передаёт это применение. От FRONT
-    берётся только порядок доменов, которые уже есть в inventory: имён, которых
-    владелец не принимал, оттуда не добавить. True - inventory изменён.
+    DNS на ENTRY, nginx на FRONT - новый набор передаёт это применение. True -
+    inventory изменён.
     """
     front_path = production / "group_vars" / "front.yml"
     front_vars = load_yaml(front_path) if front_path.is_file() else {}
-    main = str(front_vars.get("front_cdn_domain") or "")
-    if "cdn" not in (front_vars.get("front_access_modes") or []) or not main or not spare_domains_of(front_vars):
+    if not domains_kept_on_front(front_vars):
         return False
-    current = front_domain_order()
-    if current is None:
+    updated = with_front_domains(front_vars, front_domain_order())
+    if updated is None:
         return False
-    known = [main, *spare_domains_of(front_vars)]
-    retired = [name for name in current["retired"] if name in known]
-    order = [name for name in dict.fromkeys(current["order"]) if name in known and name not in retired]
-    # Домены, которых FRONT ещё не получил, остаются в конце очереди.
-    order += [name for name in known if name not in order and name not in retired]
-    if not order or order == known:
-        return False
-    front_vars["front_cdn_domain"] = order[0]
-    if front_vars.get("front_client_domain") == main:
-        front_vars["front_client_domain"] = order[0]
-    store_spare_domains(front_vars, order[1:], spare_domains_of(front_vars, SPARE_CDN_PREPARING_KEY))
-    store_names(front_vars, SPARE_CDN_RETIRED_KEY,
-                list(dict.fromkeys([*spare_domains_of(front_vars, SPARE_CDN_RETIRED_KEY), *retired])))
-    yaml_write(front_path, front_vars)
+    yaml_write(front_path, updated)
+    before = spare_domains_of(front_vars, SPARE_CDN_RETIRED_KEY)
+    retired = [name for name in spare_domains_of(updated, SPARE_CDN_RETIRED_KEY) if name not in before]
+    main = updated["front_cdn_domain"]
     if retired:
         print("Записываю в inventory замену доменов CDN, сделанную на FRONT: "
-              f"{', '.join(retired)} больше не используется, основной домен - {order[0]}.")
+              f"{', '.join(retired)} больше не используется, основной домен - {main}.")
     else:
-        print(f"Записываю в inventory порядок доменов CDN, который действует на FRONT: основной - {order[0]}.")
+        print(f"Записываю в inventory порядок доменов CDN, который действует на FRONT: основной - {main}.")
     return True
 
 
-def run_domains_command(production: Path, words: list[str]) -> bool:
+def front_values_for_servers(production: Path) -> dict:
+    """Переменные FRONT без списков, которых серверы не читают: «готовится» и «заблокирован»."""
+    path = production / "group_vars" / "front.yml"
+    values = load_yaml(path) if path.is_file() else {}
+    return {key: value for key, value in values.items() if key not in (SPARE_CDN_PREPARING_KEY, SPARE_CDN_RETIRED_KEY)}
+
+
+def remember_domains_written(state_root: Path | None, production: Path, before: str, served: dict) -> None:
+    """Запись команды --domains не должна запирать каскад, пока не отвечает один из серверов.
+
+    Команда меняет inventory вне применения. Без отметки запуск без недоступного
+    сервера (--skip-unreachable) и замена другого EXIT отказывали бы: «в inventory
+    есть изменения, которые ещё не применены». Ключей в этой записи нет. Поэтому
+    список «готовится», которого серверы не читают, считается применённым, а
+    принятый или убранный домен - тем, что оставил остановленный обычный запуск.
+    before и served - отпечаток inventory и переменные FRONT до команды.
+    """
+    if state_root is None or cascade_state.inventory_digest(production) == before:
+        return
+    if (pending_replacement(state_root) or {}).get("inventory") == before:
+        remember_replacement(state_root, production)
+    if cascade_state.inventory_is_applied(state_root, before) and front_values_for_servers(production) == served:
+        cascade_state.remember_settled(state_root, production)
+    else:
+        remember_stopped_run(state_root, production, before, deferrable=True, plain=True)
+
+
+def run_domains_command(production: Path, words: list[str], state_root: Path | None = None) -> bool:
     """kalimera-deploy --domains [list|add|check|remove]; False - есть неисправный домен."""
     action = words[0] if words else "list"
-    if action == "add":
-        domains_add(production, words[1] if len(words) > 1 else "")
-    elif action == "remove":
-        domains_remove(production, words[1])
-    elif action == "check":
+    if action == "check":
         return domains_check(production)
-    else:
+    if action not in ("add", "remove"):
         domains_list(production)
+        return True
+    before, served = cascade_state.inventory_digest(production), front_values_for_servers(production)
+    try:
+        # Места доменов берутся с FRONT: замена, сделанная на нём, могла поставить в
+        # профили домен, который по inventory ещё ждёт в очереди.
+        if not front_restore_unfinished(state_root):
+            settle_replaced_domains(production)
+        if action == "add":
+            domains_add(production, words[1] if len(words) > 1 else "")
+        else:
+            domains_remove(production, words[1])
+    finally:
+        remember_domains_written(state_root, production, before, served)
     return True
 
 
@@ -7229,20 +7310,30 @@ def unreachable_servers(hosts_document: dict, skip: set[str]) -> list[tuple[str,
                 Path(str(variables.get("ansible_ssh_private_key_file") or "")),
             ):
                 silent.append((group, str(name), variables))
-    if silent and EXIT_PATH_SCRIPT.is_file():
-        note_quarantine([str(variables.get("ansible_host") or "") for _group, _name, variables in silent])
+    note = quarantine_note([str(variables.get("ansible_host") or "") for _group, _name, variables in silent])
+    if note:
+        print(note)
     return silent
 
 
-def note_quarantine(addresses: list[str]) -> None:
-    """Назвать причину молчания сервера, адрес которого в карантине: ENTRY сам к нему не обращается."""
+def quarantined_addresses(addresses: list[str]) -> list[str]:
+    """Какие из адресов в карантине переключателя путей: ENTRY сам отклоняет соединения с ними."""
+    if not EXIT_PATH_SCRIPT.is_file():
+        return []
     try:
         records = json.loads(EXIT_PATH_QUARANTINE.read_text(encoding="utf-8"))
         resting = {str(item.get("address")) for item in records.values()}
     except (OSError, ValueError, AttributeError):
-        return
-    for address in sorted(resting.intersection(addresses)):
-        print(f"Адрес {address} в карантине: ENTRY к нему не обращается. Вернуть: exit-path quarantine off")
+        return []
+    return sorted(resting.intersection(addresses))
+
+
+def quarantine_note(addresses: list[str]) -> str:
+    """Причина молчания серверов, адреса которых в карантине; пустая строка - дело не в нём."""
+    return "\n".join(
+        f"Адрес {address} в карантине: ENTRY к нему не обращается. Вернуть: exit-path quarantine off"
+        for address in quarantined_addresses(addresses)
+    )
 
 
 def servers_skipped_by_replacement(
@@ -7284,7 +7375,10 @@ def servers_skipped_by_replacement(
             "операции: его этап проверяет вход на каждый сервер. Верните сервер на связь и "
             "выполните kalimera-deploy --resume, затем повторите замену. Ничего не изменено."
         )
-    if not cascade_state.inventory_is_applied(state_root, inventory_at_start):
+    # Записи обычного запуска, остановленного из-за этого же сервера, и команды
+    # --domains замене не мешают: ключей в них нет, и применит их она сама.
+    stopped = bool(inventory_at_start) and inventory_at_start == stopped_run_inventory(state_root, plain_only=True)
+    if not cascade_state.inventory_is_applied(state_root, inventory_at_start) and not stopped:
         fail(
             f"Не отвечает по SSH: {names}. В inventory есть изменения, которые ещё не "
             "применены целиком (что это было: kalimera-deploy --journal), либо контроллер ещё "
@@ -8003,6 +8097,7 @@ def spare_exits(state_root: Path | None) -> list[dict]:
 
 
 def store_spare_exits(production: Path, state_root: Path, servers: list[dict]) -> None:
+    taken = cascade_server_addresses(production)
     cascade_state.write_private(
         state_root / SPARES_NAME, json.dumps({"schema": 1, "servers": servers}, ensure_ascii=False, indent=2) + "\n"
     )
@@ -8013,8 +8108,29 @@ def store_spare_exits(production: Path, state_root: Path, servers: list[dict]) -
     if folder.is_dir():
         with contextlib.suppress(OSError):
             mark = folder / SPARES_MARK_NAME
-            mark.write_text(f"{sum(not item.get('problem') for item in servers)}\n", encoding="ascii")
+            # Сервер, который уже стоит в каскаде, на замену не годится.
+            ready = sum(not item.get("problem") and item["address"] not in taken for item in servers)
+            mark.write_text(f"{ready}\n", encoding="ascii")
             mark.chmod(0o644)
+
+
+def settle_spare_exits(production: Path, state_root: Path) -> None:
+    """Убрать из запаса сервер, который вошёл в каскад без ключа --from-spares.
+
+    Третий EXIT или замену с введённым адресом запас не видел: сервер оставался в
+    списке, и сообщение о блокировке обещало замену, которой нет. Вызывается после
+    полного применения: до него сервер каскаду ещё не служит.
+    """
+    servers = spare_exits(state_root)
+    if not servers:
+        return
+    taken = cascade_server_addresses(production)
+    left = [item for item in servers if item["address"] not in taken]
+    if left == servers:
+        return
+    store_spare_exits(production, state_root, left)
+    gone = ", ".join(item["address"] for item in servers if item["address"] in taken)
+    print(f"Сервер {gone} теперь в каскаде и из запаса убран; осталось: {len(left)}.")
 
 
 def cascade_server_addresses(production: Path) -> dict[str, str]:
@@ -8516,6 +8632,12 @@ def replace_exit(
     ):
         print(f"{slot.who[:1].upper()}{slot.who[1:]} не заменён: inventory и серверы не изменены.")
         raise SystemExit(0)
+    if same_address and on_entry and quarantined_addresses([new_ipv4]):
+        fail(
+            f"Адрес {new_ipv4} в карантине: ENTRY сам отклоняет соединения с ним, и войти на новый сервер "
+            "не сможет. Снимите карантин: exit-path quarantine off, затем повторите команду. Ничего не "
+            "изменено."
+        )
     new_user = spare["user"] if spare else prompt("Пользователь SSH нового EXIT", "root")
     new_port = spare["port"] if spare else prompt_port("Текущий SSH-порт нового EXIT", 22)
     managed_port = spare["managed_port"] if spare else prompt_port(
@@ -12644,11 +12766,14 @@ def verify_saved_inventory_access(
     through_tunnel: list[str] = []
     resting_opened = False
     required_missing = False
+    asked = 0
+    silent_addresses: list[str] = []
     children = hosts_document["all"]["children"]
     for group in ("entry", "exit", "front"):
         for name, variables in children.get(group, {}).get("hosts", {}).items():
             if variables.get("ansible_connection") == "local":
                 continue
+            asked += 1
             private_key = Path(str(variables["ansible_ssh_private_key_file"]))
             answers = ssh_connection_works(
                 str(variables["ansible_host"]),
@@ -12684,6 +12809,8 @@ def verify_saved_inventory_access(
                             TUNNEL_HOSTS[str(name)] = tunnel_address
                             continue
                         through_tunnel.append(str(name))
+                if not answers:
+                    silent_addresses.append(str(variables["ansible_host"]))
                 inaccessible.append(
                     f"{name}: {variables['ansible_user']}@{variables['ansible_host']}:"
                     f"{variables['ansible_port']}"
@@ -12730,9 +12857,22 @@ def verify_saved_inventory_access(
                 "не так: он откажет. Неприменённое применит обычный запуск, когда публичный адрес EXIT "
                 "ответит по SSH."
             )
+        # Один сервер молчит из-за себя, все сразу - скорее из-за ENTRY: с нового
+        # адреса его не пускает ни один.
+        if asked > 1 and len(silent_addresses) == asked and not through_tunnel and controller_runs_on_entry(
+            hosts_document
+        ):
+            hint += (
+                "\nНе ответил ни один сервер каскада. Если облако сменило публичный адрес ENTRY, причина в "
+                "этом: войдите на каждый сервер со своего компьютера и выполните entry-address allow "
+                f"НОВЫЙ_АДРЕС, затем на ENTRY - {ENTRY_MOVE_COMMAND}. Если адрес прежний, проверьте сеть "
+                "самого ENTRY."
+            )
+        resting = quarantine_note(silent_addresses)
         fail(
             "Сохранённый управляющий SSH-канал недоступен:\n  - "
             + "\n  - ".join(inaccessible)
+            + (f"\n{resting}" if resting else "")
             + "\nAnsible и аварийная очистка не запускались. "
             "Восстановите служебный ключ через консоль хостинга либо "
             "административный вход kalimera, затем повторите './deploy --resume'."
@@ -17076,6 +17216,13 @@ ENTRY_MOVE_COMMAND = "kalimera-deploy --resume --entry-move"
 ENTRY_HOST_KEY = Path("/etc/ssh/ssh_host_ed25519_key.pub")
 # Копия контроллера обновляется раз в сутки и после каждого deploy.
 ENTRY_MOVE_BACKUP_HOURS = 48
+# Имена, по которым видно, работает ли на ENTRY зарубежный DNS: то же имя, что
+# проверяет начало site.yml, и адрес API провайдера DNS.
+DNS_PROBE_NAME = "archive.ubuntu.com"
+DNS_API_HOST = str(urllib.parse.urlsplit(dns_api.API_ROOT).hostname)
+# Сколько ждать DNS после возврата туннеля: попыток и секунд между ними.
+MOVED_DNS_ATTEMPTS = 12
+MOVED_DNS_PAUSE_SECONDS = 5
 
 
 def moved_entry(state_root: Path | None) -> dict | None:
@@ -17203,19 +17350,51 @@ def move_client_endpoints(clients_dir: Path, old: list[str], new: str) -> None:
         os.replace(temporary, config)
 
 
+def entry_resolves(name: str, attempts: int = 1) -> bool:
+    """Находится ли имя на этом сервере; attempts - сколько раз спросить с паузой.
+
+    Зарубежный DNS через EXIT идёт по туннелю, а он закрыт, пока EXIT не знает
+    нового адреса ENTRY: до возврата туннеля не найдётся ни одно зарубежное имя.
+    """
+    for attempt in range(attempts):
+        if attempt:
+            time.sleep(MOVED_DNS_PAUSE_SECONDS)
+        with contextlib.suppress(OSError, UnicodeError):
+            if socket.getaddrinfo(name, None, socket.AF_INET):
+                return True
+    return False
+
+
+def key_filter_hint(address: str) -> str:
+    return (
+        "Если ключ API ограничен по IP, провайдер отказал из-за нового адреса ENTRY: впишите "
+        f"{address} в список разрешённых адресов ключа (у Cloudflare - Client IP Address Filtering)."
+    )
+
+
 def settle_moved_name(state_root: Path, vault_password: Path, name: str, title: str, address: str) -> None:
     """Направить имя на новый адрес ENTRY: ключом API либо руками владельца.
 
     Отказ провайдера смену адреса не останавливает: без имени каскад работает, и
     запись можно изменить позже. Что она прежняя, скажут итог и cascade-check.
     """
+    with_key = dns_api_status(state_root) is not None
+    if not entry_resolves(DNS_API_HOST if with_key else DNS_PROBE_NAME):
+        print(
+            f"{title}: зарубежные имена на ENTRY сейчас не находятся. Обычно причина в том, что DNS идёт "
+            "через туннель, а EXIT ещё не знает нового адреса ENTRY."
+        )
+        print(
+            f"Запись {name} → {address} установщик изменит сам, когда вернёт туннель."
+            if with_key else
+            f"Измените A-запись сами: {name} → {address}, без проксирования. Проверить её можно будет, "
+            "когда вернётся туннель: если она не готова, об этом скажет итог."
+        )
+        return
     if dns_point(state_root, vault_password, name, address, title):
         return
-    if dns_api_status(state_root) is not None:
-        print(
-            "Если ключ API ограничен по IP, провайдер отказал из-за нового адреса ENTRY: впишите "
-            f"{address} в список разрешённых адресов ключа (у Cloudflare - Client IP Address Filtering)."
-        )
+    if with_key:
+        print(key_filter_hint(address))
     print(f"Измените A-запись сами: {name} → {address}, без проксирования.")
     while True:
         answer = prompt("Enter - запись изменена, проверить; «+» - изменю позже, продолжить", "").strip()
@@ -17228,12 +17407,61 @@ def settle_moved_name(state_root: Path, vault_password: Path, name: str, title: 
         print(f"Имя {name} не готово: {problem}.")
 
 
+def finish_names_after_move(production: Path, state_root: Path, vault_password: Path, address: str) -> None:
+    """Изменить A-записи, которые до возврата туннеля изменить было нельзя.
+
+    Идёт уже во время применения: вопросов не задаёт и запуск не останавливает.
+    Что запись не готова, скажет итог (entry_move_report).
+    """
+    names = entry_names(production)
+    if not names or dns_api_status(state_root) is None or not entry_resolves(DNS_API_HOST, MOVED_DNS_ATTEMPTS):
+        return
+    for name, title in names:
+        if named_record_problem(name, address) and not dns_point(state_root, vault_password, name, address, title):
+            print(key_filter_hint(address))
+    keep_dns_changes()
+
+
+def moved_inventory(production: Path, old: list[str], new: str) -> InventoryWrites:
+    """Записи во все файлы inventory, где ещё стоит прежний адрес ENTRY."""
+    writes = InventoryWrites()
+    for path in cascade_state.inventory_files(production):
+        if path.suffix not in (".yml", ".yaml") or path.name == "vault.yml":
+            continue
+        document = load_yaml(path)
+        updated = with_new_address(document, old, new)
+        if updated != document:
+            writes.yaml_write(path, updated)
+    return writes
+
+
+def finish_moved_inventory(production: Path, state_root: Path) -> bool:
+    """Дописать inventory, если смену адреса оборвало между записями файлов.
+
+    Отметка о смене ставится раньше записи. Если процесс погиб посреди неё, часть
+    файлов осталась с прежним адресом: EXIT открыл бы туннель ему, а не новому.
+    True - inventory изменён.
+    """
+    moved = moved_entry(state_root)
+    if moved is None or not moved["old"]:
+        return False
+    move_client_endpoints(state_root / "clients", moved["old"], moved["new"])
+    writes = moved_inventory(production, moved["old"], moved["new"])
+    if not writes.contents:
+        return False
+    writes.apply()
+    remember_replacement(state_root, production)
+    print(f"Запись нового адреса ENTRY ({moved['new']}) в inventory была прервана: закончена.")
+    return True
+
+
 def refused_entry(
     silent: list[tuple[str, str, dict]], new: str, current: str
 ) -> str:
     """Почему смена адреса не начинается: серверы, которые не пускают ENTRY."""
     lines = [f"  {server_title(group, name, variables)}" for group, name, variables in silent]
-    servers = "\n".join(lines)
+    resting = quarantine_note([str(variables.get("ansible_host") or "") for _group, _name, variables in silent])
+    servers = "\n".join([*lines, *([resting] if resting else [])])
     if new and new == current:
         return (
             f"Адрес ENTRY прежний ({current}): с него отвечают остальные серверы. Не отвечает:\n{servers}\n"
@@ -17291,7 +17519,10 @@ def move_entry_address(
     required = [item for item in silent if not (skip_allowed and deferrable_host(item[0], item[2]))]
     if required:
         fail(refused_entry(silent, new, current))
-    if silent and not cascade_state.inventory_is_applied(state_root, inventory_at_start) and (
+    # Записи обычного запуска, остановленного из-за этого же сервера, и команды
+    # --domains смене адреса не мешают, как и замене EXIT.
+    stopped = bool(inventory_at_start) and inventory_at_start == stopped_run_inventory(state_root, plain_only=True)
+    if silent and not stopped and not cascade_state.inventory_is_applied(state_root, inventory_at_start) and (
         pending_replacement(state_root) or {}
     ).get("inventory") != inventory_at_start:
         # После записи нового адреса чужие изменения сошли бы за часть его смены и
@@ -17304,14 +17535,20 @@ def move_entry_address(
         )
     names = entry_names(production)
     if new == current:
-        if moved is None:
+        waiting = [(name, title) for name, title in names if named_record_problem(name, new)]
+        if moved is None and not waiting:
             print(f"Адрес ENTRY не менялся: серверы видят его с {current}, как в inventory. Ничего не изменено.")
             raise SystemExit(0)
-        print(f"Новый адрес {new} уже записан в inventory: продолжаю прерванную смену.")
-        for name, title in names:
-            if named_record_problem(name, new):
-                settle_moved_name(state_root, vault_password, name, title, new)
+        print(
+            f"Новый адрес {new} уже записан в inventory: продолжаю прерванную смену." if moved else
+            f"Адрес ENTRY не менялся ({current}), но на него указывают не все имена: проверяю записи DNS."
+        )
+        for name, title in waiting:
+            settle_moved_name(state_root, vault_password, name, title, new)
         keep_dns_changes()
+        if moved is None:
+            print("Inventory и серверы не изменены.")
+            raise SystemExit(0)
         return
     answering = next(variables for _group, name, variables in servers if seen[name])
     port = entry_ssh_port(hosts_document)
@@ -17334,14 +17571,7 @@ def move_entry_address(
 
     # Адрес мог смениться дважды до полного применения: прежние помнятся все.
     old = [item for item in dict.fromkeys([*(moved or {}).get("old", []), current]) if item != new]
-    writes = InventoryWrites()
-    for path in cascade_state.inventory_files(production):
-        if path.suffix not in (".yml", ".yaml") or path.name == "vault.yml":
-            continue
-        document = load_yaml(path)
-        updated = with_new_address(document, old, new)
-        if updated != document:
-            writes.yaml_write(path, updated)
+    writes = moved_inventory(production, old, new)
     record: dict[str, object] = {"moved": {"old": old, "new": new}}
     if pending_replacement(state_root) is None:
         entry_hosts = hosts_document["all"]["children"]["entry"]["hosts"]
@@ -17364,19 +17594,31 @@ def restore_links_after_move(repo: Path, hosts_path: Path, vault_password: Path,
     """Вернуть связь по новому адресу до полного применения (playbooks/entry-move.yml).
 
     Полное применение доходит до EXIT и FRONT последними, а без этого шага каскад
-    всё это время стоит. Но сам шаг только ускоряет: всё, что он меняет, полное
-    применение делает тоже, поэтому его ошибка запуск не останавливает.
+    всё это время стоит. Всё, что он меняет, полное применение делает тоже, поэтому
+    его ошибка запуск обычно не останавливает. Исключение - зарубежный DNS через
+    EXIT: без туннеля имена на ENTRY не находятся, и полное применение остановилось
+    бы на проверке DNS, не дойдя до EXIT.
     """
-    try:
-        ansible(
-            repo, hosts_path, vault_password, "playbooks/entry-move.yml",
-            {"entry_move_previous": ",".join(moved["old"])},
+    for attempt in (1, 2):
+        try:
+            ansible(
+                repo, hosts_path, vault_password, "playbooks/entry-move.yml",
+                {"entry_move_previous": ",".join(moved["old"])},
+            )
+            return
+        except SystemExit:
+            if attempt == 1:
+                print("Вернуть связь по новому адресу не удалось, повторяю этот шаг один раз.")
+    if not entry_resolves(DNS_PROBE_NAME, MOVED_DNS_ATTEMPTS):
+        fail(
+            "Вернуть связь по новому адресу не удалось: причина - в ошибке выше. Зарубежные имена на ENTRY "
+            "при этом не находятся, поэтому полное применение не начато: оно остановилось бы на проверке "
+            f"DNS. Новый адрес записан; устраните причину и повторите {ENTRY_MOVE_COMMAND}"
         )
-    except SystemExit:
-        print(
-            "Быстро вернуть связь по новому адресу не удалось. Продолжаю: то же самое сделает полное "
-            "применение, связь появится позже."
-        )
+    print(
+        "Быстро вернуть связь по новому адресу не удалось. Продолжаю: то же самое сделает полное "
+        "применение, связь появится позже."
+    )
 
 
 def entry_moved_unnoticed(production: Path, saved: str, observed: str) -> bool:
@@ -17430,7 +17672,7 @@ def entry_move_report(production: Path, moved: dict, left: list[tuple[str, list[
     for name, title in entry_names(production):
         problem = named_record_problem(name, new)
         if problem:
-            lines.append(f"A-запись {name} ({title}) не готова: {problem}.")
+            lines.append(f"A-запись {name} ({title}) не готова: {problem}. Проверить и исправить: {ENTRY_MOVE_COMMAND}")
     if any(title == NAMED_PROFILE_TITLE for _name, title in entry_names(production)):
         lines.append(
             "Запасной профиль с именем: выключите и снова включите его на каждом устройстве, чтобы оно "
@@ -17465,7 +17707,9 @@ def entry_move_readiness(
     for group, name, variables in managed_servers(hosts_document):
         title = server_title(group, name, variables)
         observed = remote_observed_ssh_source_ipv4(*server_login(variables))
-        if not observed:
+        if not observed and quarantined_addresses([str(variables.get("ansible_host") or "")]):
+            rows.append(("FAIL", f"{title}: адрес в карантине, ENTRY к нему не обращается. Вернуть: exit-path quarantine off"))
+        elif not observed:
             rows.append(("FAIL", f"{title}: не пускает ENTRY по SSH"))
         elif observed != address:
             rows.append(("FAIL", f"{title}: видит ENTRY с {observed}, а в inventory {address}"))
@@ -19575,7 +19819,7 @@ def run_installer() -> None:
             raise SystemExit(1)
         return
     if args.domains is not None:
-        if not run_domains_command(production, args.domains):
+        if not run_domains_command(production, args.domains, state_root):
             raise SystemExit(1)
         return
     if args.spares is not None:
@@ -19635,6 +19879,8 @@ def run_installer() -> None:
         # версию, которой на FRONT не было.
         if not args.update_xray:
             drop_stale_xray_override(repo, production)
+        if finish_moved_inventory(production, state_root):
+            inventory_at_start = cascade_state.inventory_digest(production)
         settle_replacement(state_root, load_yaml(hosts_path), load_yaml(all_vars_path), inventory_at_start)
         # Запуск мог остановиться посреди замены сервера: при выходе запоминается,
         # каким он оставил inventory (refresh_replacement). Но только сама замена и
@@ -19962,6 +20208,7 @@ def run_installer() -> None:
         begin_protected_phase(production)
         if moved:
             restore_links_after_move(repo, hosts_path, vault_password, moved)
+            finish_names_after_move(production, state_root, vault_password, moved["new"])
         transition_completed = complete_ssh_transition(
             repo,
             hosts_path,
@@ -20205,6 +20452,7 @@ def run_installer() -> None:
         incomplete_title, incomplete_lines = incomplete_deploy(deferred_notice)
         for line in incomplete_lines:
             print(line)
+        settle_spare_exits(production, state_root)
         # Копия состояния контроллера обновляется после каждого применения. Её
         # неудача не отменяет успешный deploy: о ней сообщит cascade-check.
         try:

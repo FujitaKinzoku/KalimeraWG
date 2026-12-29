@@ -171,6 +171,48 @@ class MoveTests(MoveCase):
         self.assertEqual(self.site_runs(), 1)
         self.assertRegex(text, rf"A-запись {NAME} \(.*\) не готова: имя указывает на {ENTRY}")
 
+    def after_the_tunnel(self) -> bool:
+        """Зарубежный DNS через EXIT: имена находятся, когда EXIT знает новый адрес ENTRY."""
+        return ("deploy", "playbooks/entry-move.yml") in self.events
+
+    def test_the_record_waits_for_the_tunnel_that_carries_dns(self) -> None:
+        self.add_name()
+        self.set_key()
+        self.resolver.works = self.after_the_tunnel
+        seen = []
+        original = deploy.restore_links_after_move
+        with mock.patch.object(deploy, "restore_links_after_move",
+                               side_effect=lambda *arguments: (seen.append(self.cloud.content(NAME)), original(*arguments))):
+            text = self.move()
+        self.assertIsNone(self.stopped, self.stopped)
+        self.assertEqual((seen, self.cloud.content(NAME)), ([[ENTRY]], [MOVED]))
+        self.assertIn(f"Запись {NAME} → {MOVED} установщик изменит сам, когда вернёт туннель", text)
+        # Провайдер ни в чём не отказывал, и вопросов о записи нет.
+        self.assertNotIn("впишите", text)
+        self.assertNotIn("не готова", text)
+
+    def test_without_a_key_the_owner_is_not_asked_to_prove_the_record(self) -> None:
+        self.add_name()
+        self.resolver.works = self.after_the_tunnel
+        text = self.move()
+        self.assertIsNone(self.stopped, self.stopped)
+        self.assertIn(f"Измените A-запись сами: {NAME} → {MOVED}, без проксирования. Проверить её можно будет", text)
+        self.assertRegex(text, rf"A-запись {NAME} \(.*\) не готова: .*{deploy.ENTRY_MOVE_COMMAND}")
+
+    def test_the_repeated_command_fixes_a_record_left_behind(self) -> None:
+        self.add_name()
+        self.set_key()
+        self.cloud.down = True
+        self.move(answers=("y", "", "+"))
+        self.assertEqual(self.cloud.content(NAME), [ENTRY])
+        self.cloud.down = False
+        self.mark_applied()
+        text = self.move(answers=())
+        self.assertEqual(self.stopped.code, 0)
+        self.assertIn(f"Адрес ENTRY не менялся ({MOVED}), но на него указывают не все имена", text)
+        self.assertEqual(self.cloud.content(NAME), [MOVED])
+        self.assertEqual((self.playbooks(), self.snapshot() == self.before), ([], True))
+
     def test_an_endpoint_written_as_a_name_stays_a_name(self) -> None:
         entry = deploy.load_yaml(self.entry_path)
         entry["entry_public_endpoint"] = "vpn.example.com"
@@ -181,6 +223,18 @@ class MoveTests(MoveCase):
         self.assertEqual(deploy.load_yaml(self.entry_path)["entry_public_endpoint"], "vpn.example.com")
         self.assertIn(f"Измените A-запись сами: vpn.example.com → {MOVED}", text)
         self.assertNotIn(ENTRY, self.inventory_text())
+
+    def test_a_quarantined_server_is_not_sent_to_the_hoster(self) -> None:
+        record = self.root / "quarantine.json"
+        record.write_text(json.dumps({"primary": {"address": EXIT}}), encoding="utf-8")
+        with mock.patch.object(deploy, "EXIT_PATH_SCRIPT", record), \
+                mock.patch.object(deploy, "EXIT_PATH_QUARANTINE", record):
+            for observed in ({FRONT: MOVED}, {FRONT: ENTRY}):
+                with self.subTest(observed=observed):
+                    self.observed = observed
+                    self.move(answers=())
+                    self.assertIn(f"Адрес {EXIT} в карантине", str(self.stopped))
+                    self.assert_untouched()
 
     def test_servers_that_refuse_entry_are_named_with_the_command(self) -> None:
         self.observed = {FRONT: MOVED}
@@ -253,6 +307,20 @@ class MoveTests(MoveCase):
                 self.assertIn("изменения, которые ещё не применены целиком", str(self.stopped))
                 self.assert_untouched()
 
+    def test_a_domain_added_before_does_not_hold_the_move_without_front(self) -> None:
+        before = deploy.cascade_state.inventory_digest(self.production)
+        served = deploy.front_values_for_servers(self.production)
+        path = self.production / "group_vars" / "front.yml"
+        deploy.yaml_write(path, {**deploy.load_yaml(path), "front_spare_cdn_domains": ["one.example.net"]})
+        deploy.remember_domains_written(self.state_root, self.production, before, served)
+        self.assertFalse(deploy.cascade_state.inventory_is_applied(
+            self.state_root, deploy.cascade_state.inventory_digest(self.production)))
+        self.observed = {EXIT: MOVED}
+        self.move("--skip-unreachable")
+        self.assertIsNone(self.stopped, self.stopped)
+        self.assertNotIn(ENTRY, self.inventory_text())
+        self.assertEqual(deploy.load_yaml(path)["front_spare_cdn_domains"], ["one.example.net"])
+
     def test_a_separate_controller_is_sent_to_the_documentation(self) -> None:
         hosts = deploy.load_yaml(self.hosts_path)
         entry = hosts["all"]["children"]["entry"]["hosts"]["entry-managed"]
@@ -322,7 +390,26 @@ class InterruptedMoveTests(MoveCase):
         text = self.move()
         self.assertIsNone(self.stopped, self.stopped)
         self.assertIn("Быстро вернуть связь по новому адресу не удалось", text)
+        # Шаг повторяется один раз.
+        self.assertEqual(self.playbooks()[:3], ["playbooks/entry-move.yml"] * 2 + ["playbooks/site.yml"])
         self.assertEqual(self.site_runs(), 1)
+        self.assertIsNone(self.record())
+
+    def test_without_dns_the_full_run_is_not_started_in_vain(self) -> None:
+        # Зарубежный DNS через EXIT, а туннель не вернулся: site.yml остановился бы
+        # на проверке DNS, не дойдя до EXIT.
+        self.failing = ("playbooks/entry-move.yml",)
+        self.resolver.works = lambda: False
+        self.move()
+        self.assertIn("полное применение не начато", str(self.stopped))
+        self.assertIn(deploy.ENTRY_MOVE_COMMAND, str(self.stopped))
+        self.assertEqual(self.pauses.count(deploy.MOVED_DNS_PAUSE_SECONDS), deploy.MOVED_DNS_ATTEMPTS - 1)
+        self.assertEqual(self.site_runs(), 0)
+        self.assertEqual(self.record()["moved"], {"old": [ENTRY], "new": MOVED})
+        # Причина устранена: повтор команды продолжает.
+        self.failing, self.resolver.works = (), lambda: True
+        self.move(answers=())
+        self.assertIsNone(self.stopped, self.stopped)
         self.assertIsNone(self.record())
 
     def test_an_unfinished_replacement_keeps_its_own_record(self) -> None:
@@ -348,6 +435,34 @@ class InterruptedMoveTests(MoveCase):
         self.assertIsNone(self.stopped, self.stopped)
         self.assertNotIn(ENTRY, self.inventory_text())
         self.assertIsNone(self.record())
+
+    def test_files_that_were_not_written_are_finished_by_any_resume(self) -> None:
+        # Процесс погиб между переименованиями: адрес в части файлов уже новый.
+        for written in (1, 2):
+            for command in (lambda: self.run_deploy(), lambda: self.move(answers=())):
+                with self.subTest(written=written):
+                    def cut(writes, before_replace=None, count=written) -> None:
+                        before_replace()
+                        for path, content in list(writes.contents.items())[:count]:
+                            path.write_bytes(content)
+                        raise KeyboardInterrupt
+
+                    self.observed = MOVED
+                    with mock.patch.object(deploy.InventoryWrites, "apply", cut):
+                        self.move()
+                    self.assertIsInstance(self.stopped, KeyboardInterrupt)
+                    self.assertTrue(ENTRY in self.inventory_text() and MOVED in self.inventory_text())
+                    text = command()
+                    self.assertIsNone(self.stopped, self.stopped)
+                    self.assertIn("в inventory была прервана: закончена", text)
+                    self.assertEqual(self.playbooks()[0], "playbooks/entry-move.yml")
+                    self.assertNotIn(ENTRY, self.inventory_text())
+                    self.assertIn(f"Endpoint = {MOVED}:443", self.client.read_text(encoding="utf-8"))
+                    self.assertIsNone(self.record())
+                    # Вернуть прежний адрес для следующего случая.
+                    for path in [*self.production.rglob("*.yml"), self.client]:
+                        path.write_text(path.read_text(encoding="utf-8").replace(MOVED, ENTRY), encoding="utf-8")
+                    self.mark_applied()
 
 
 class UnnoticedMoveTests(MoveCase):
@@ -459,6 +574,14 @@ class CheckTests(MoveCase):
         deploy.yaml_write(self.exit_path, {**deploy.load_yaml(self.exit_path), "changed": True})
         self.refused("Конфигурация применена не целиком")
 
+    def test_quarantine_is_not_taken_for_a_refusal(self) -> None:
+        self.observed = {FRONT: ENTRY}
+        record = self.root / "quarantine.json"
+        record.write_text(json.dumps({"primary": {"address": EXIT}}), encoding="utf-8")
+        with mock.patch.object(deploy, "EXIT_PATH_SCRIPT", record), \
+                mock.patch.object(deploy, "EXIT_PATH_QUARANTINE", record):
+            self.refused(f"({EXIT}): адрес в карантине", "exit-path quarantine off")
+
     def test_a_record_that_leads_elsewhere_is_a_stop(self) -> None:
         self.add_name()
         self.resolver.v4[NAME] = [THIRD]
@@ -516,6 +639,8 @@ class PlaybookTests(unittest.TestCase):
         for group in ("exit", "front"):
             self.assertEqual(play(group)["pre_tasks"][0]["ansible.builtin.include_tasks"], "tasks/fact-boundary.yml")
             self.assertIs(play(group)["gather_facts"], False)
+        # Сбой одного EXIT не должен лишать нового адреса остальные серверы.
+        self.assertNotIn("any_errors_fatal", play("exit"))
 
     def stand(self, group: str, **variables: object) -> tuple[Path, dict]:
         directory = tempfile.TemporaryDirectory()

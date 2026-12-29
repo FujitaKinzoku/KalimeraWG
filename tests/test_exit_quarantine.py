@@ -112,6 +112,22 @@ class SilenceTests(QuarantineCase):
         self.assertIn(self.cfg.interface(STANDBY), (self.dir / "run" / "resting").read_text(encoding="utf-8").split())
 
 
+    def test_quarantine_counts_without_the_cold_standby(self) -> None:
+        self.start()
+        self.step()
+        state = selector.read_state(self.cfg)
+        self.cfg.cold_standby = False
+        selector.write_state(self.cfg, state)
+        self.assertEqual((self.dir / "run" / "resting").read_text(encoding="utf-8").split(), [self.cfg.interface(STANDBY)])
+
+    def test_prefer_names_the_quarantine(self) -> None:
+        self.start()
+        code, text = self.command("prefer", STANDBY)
+        self.assertEqual(code, 0, text)
+        self.assertIn("в карантине, ENTRY к нему не обращается. Снять карантин: exit-path quarantine off", text)
+        self.assertNotIn("теряет пакеты", text)
+
+
 class ProbeTests(QuarantineCase):
     def test_one_probe_a_day_after_the_week(self) -> None:
         self.start()
@@ -226,6 +242,20 @@ class SafetyTests(QuarantineCase):
         self.steps(30)
         self.assertEqual((self.active(), self.rested()), (STANDBY, [PRIMARY]))
         self.assertNotIn(PRIMARY, self.probed)
+
+    def test_record_of_a_path_that_is_gone_is_removed(self) -> None:
+        # Третий EXIT отключён, пока стоял в карантине: запись не ждёт его возвращения.
+        self.start()
+        records = json.loads(self.cfg.quarantine_file.read_text(encoding="utf-8"))
+        records["third"] = {**records[STANDBY], "address": "198.51.100.77"}
+        self.cfg.quarantine_file.write_text(json.dumps(records), encoding="utf-8")
+        self.step()
+        self.assertEqual(list(json.loads(self.cfg.quarantine_file.read_text(encoding="utf-8"))), [STANDBY])
+
+    def test_role_removes_the_quarantine_with_the_standby_exit(self) -> None:
+        text = (Path(__file__).parents[1] / "roles/entry_exit_path/tasks/main.yml").read_text(encoding="utf-8")
+        removal = text[text.index("Удаление файлов отключённого переключателя путей EXIT"):]
+        self.assertIn('"{{ entry_exit_path_mode_file | dirname }}/quarantine.json"', removal)
 
     def test_damaged_file_means_no_quarantine(self) -> None:
         for text in ("{", "[]", '{"standby": 5}', '{"standby": {"address": "203.0.113.1", "since": 1, "due": 2}}',
@@ -369,8 +399,17 @@ class InstallerNoteTests(unittest.TestCase):
             path = Path(directory) / "quarantine.json"
             path.write_text(text, encoding="utf-8")
             output = io.StringIO()
-            with mock.patch.object(deploy, "EXIT_PATH_QUARANTINE", path), contextlib.redirect_stdout(output):
-                deploy.note_quarantine(["203.0.113.5", "203.0.113.6"])
+            hosts = {"all": {"children": {"exit": {"hosts": {
+                name: {"ansible_host": address, "ansible_ssh_private_key_file": "/key"}
+                for name, address in (("standby", "203.0.113.5"), ("third", "203.0.113.6"))}}}}}
+            with mock.patch.object(deploy, "EXIT_PATH_QUARANTINE", path), \
+                    mock.patch.object(deploy, "EXIT_PATH_SCRIPT", path), \
+                    mock.patch.object(deploy, "ssh_connection_works", return_value=False), \
+                    contextlib.redirect_stdout(output):
+                self.assertEqual(len(deploy.unreachable_servers(hosts, set())), 2)
+                # Без переключателя путей запись о карантине ни о чём не говорит.
+                with mock.patch.object(deploy, "EXIT_PATH_SCRIPT", path / "absent"):
+                    self.assertEqual(deploy.quarantined_addresses(["203.0.113.6"]), [])
             return output.getvalue()
 
     def test_only_the_rested_address_is_named(self) -> None:

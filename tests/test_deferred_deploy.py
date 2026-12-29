@@ -89,6 +89,30 @@ class DecisionTests(unittest.TestCase):
                 self.assertNotIn("kalimera-deploy --resume --skip-unreachable", text)
                 self.assertEqual("пропускает только резервный EXIT и FRONT" in text, allow)
 
+    def stopped(self, down: set[str]) -> str:
+        with self.assertRaises(SystemExit) as stop:
+            self.verify(down, False)
+        return str(stop.exception)
+
+    def test_silence_of_every_server_points_to_the_address_of_entry(self) -> None:
+        everyone = {"198.51.100.20", "198.51.100.40", "203.0.113.30"}
+        text = self.stopped(everyone)
+        self.assertIn("Не ответил ни один сервер каскада", text)
+        self.assertIn("entry-address allow НОВЫЙ_АДРЕС", text)
+        self.assertIn("kalimera-deploy --resume --entry-move", text)
+        for address in everyone:
+            self.assertNotIn("entry-address", self.stopped(everyone - {address}))
+
+    def test_quarantine_is_named_as_the_reason(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "quarantine.json"
+            path.write_text('{"primary": {"address": "198.51.100.20"}}', encoding="utf-8")
+            with mock.patch.object(MODULE, "EXIT_PATH_SCRIPT", path), \
+                    mock.patch.object(MODULE, "EXIT_PATH_QUARANTINE", path):
+                self.assertIn("Адрес 198.51.100.20 в карантине: ENTRY к нему не обращается. Вернуть: exit-path "
+                              "quarantine off", self.stopped({"198.51.100.20"}))
+                self.assertNotIn("карантин", self.stopped({"198.51.100.40"}))
+
     def test_a_single_exit_is_the_primary_even_if_it_is_the_only_one(self) -> None:
         hosts = copy.deepcopy(HOSTS)
         del hosts["all"]["children"]["exit"]["hosts"]["exit-standby-managed"]

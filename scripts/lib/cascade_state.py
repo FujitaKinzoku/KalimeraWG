@@ -173,7 +173,9 @@ def remember_settled(state_root: Path, production: Path) -> None:
     отпечаток inventory они меняют. Без этой записи каскад после чистой
     установки или обновления пакетов считался «с неприменёнными изменениями»,
     и запуск без недоступного сервера (--skip-unreachable) и через туннель
-    (--via-tunnel) отказывал. Вызывается только из Operation.bookkeeping.
+    (--via-tunnel) отказывал. Вызывается из Operation.bookkeeping и после записи,
+    которой серверы не читают (список «готовится» команды --domains), если до неё
+    inventory был применён целиком.
     """
     record = applied_revision(state_root)
     if not record or not record.get("inventory"):

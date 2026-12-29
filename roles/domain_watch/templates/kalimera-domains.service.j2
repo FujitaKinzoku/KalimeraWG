@@ -13,8 +13,10 @@ NoNewPrivileges=true
 PrivateTmp=true
 ProtectHome=true
 ProtectSystem=strict
-# /run - отметки канала команд FRONT (kalimera-remote); состояние программы - в своём каталоге.
-ReadWritePaths=/run -{{ domain_watch_state_dir }}
+# Состояние программы - в своём каталоге. Канал команд FRONT (kalimera-remote) держит
+# соединение в /run, а отметку «сервер отказал в ключе» пишет в каталог remote. Без права
+# на него отметки бы не было, и отвергнутый ключ повторялся бы каждые пять минут.
+ReadWritePaths=/run -{{ domain_watch_state_dir }} -{{ cascade_check_remote_ready_dir | default('/etc/kalimera/cascade-check/remote') }}
 ProtectClock=true
 ProtectControlGroups=true
 ProtectKernelModules=true

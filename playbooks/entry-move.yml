@@ -7,10 +7,10 @@
 # порядок site.yml, который идёт следом. Повторный запуск ничего не меняет.
 #
 # entry_move_previous - прежние адреса ENTRY через запятую.
+# Ошибка на одном EXIT остальным серверам не мешает: связь вернётся через них.
 - name: Порты туннеля на EXIT для нового адреса ENTRY
   hosts: exit
   gather_facts: false
-  any_errors_fatal: true
   pre_tasks:
     - name: Граница сведений, полученных с серверов
       ansible.builtin.include_tasks: tasks/fact-boundary.yml

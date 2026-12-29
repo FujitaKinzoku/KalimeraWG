@@ -446,6 +446,9 @@ DOMAIN_SENSOR = {{ 'True' if (front_domain_sensor_active | default(false) | bool
 DOMAIN_SENSOR_STATE = Path({{ ((front_domain_sensor_dir | default('/run/kalimera-front-domain-sensor')) ~ '/state.json') | to_json }})
 DOMAIN_SILENT_SECONDS = {{ front_domain_sensor_silent_seconds | default(600) | int }}
 DOMAIN_ONLINE_GAP = {{ front_domain_sensor_online_gap_seconds | default(180) | int }}
+# Проба awg-health через домен доказывает, что его CDN передаёт Referer. Идёт она
+# вместе с самопроверкой сервера, раз в несколько минут; срок взят с запасом.
+DOMAIN_PROBE_FRESH = 1800
 # Аварийный канал через бакет S3 (kalimera-deploy --resume --enable-bucket-channel):
 # отдельная служба Xray с входом XDRIVE и профиль -BUCKET («bucket» в PROFILE_KINDS).
 # Службой управляет kalimera-bucket: в холодном резерве она остановлена, и FRONT
@@ -4540,14 +4543,16 @@ def domain_state(marks: dict, auto: dict | None, nameless: int | None, now: int)
     silent   телефоны с -AUTO раньше приходили и через него, а сейчас приходят
              только через другие, и так дольше срока;
     blind    CDN не передаёт Referer: чей это запрос, FRONT не знает, и молчание
-             домена ничего не значит;
+             домена ничего не значит. Запросы без Referer приходят и от старых
+             профилей, поэтому свежая проба через этот домен такой вывод отменяет;
     idle     через домен приходили, но телефонов с -AUTO сейчас нет: сравнить не с чем;
     unseen   с загрузки сервера через домен не приходил ни один телефон.
     """
     clients = [marks[kind] for kind in ("auto", "single") if kind in marks]
     if clients and now - max(clients) < DOMAIN_SILENT_SECONDS:
         return "working", None
-    if nameless is not None and now - nameless < DOMAIN_SILENT_SECONDS:
+    probed = "probe" in marks and now - marks["probe"] < DOMAIN_PROBE_FRESH
+    if nameless is not None and now - nameless < DOMAIN_SILENT_SECONDS and not probed:
         return "blind", None
     if not clients:
         return "unseen", None
@@ -4566,11 +4571,15 @@ def domains_document(settings: dict) -> dict:
     Возраст отметок в секундах, а не время: часы FRONT и ENTRY сверять не нужно.
     """
     order = [settings["domains"]["cdn"], *reserved_domains(settings)] if cascade_cdn_domains(settings) else []
+    chosen = load_domain_order()
     document: dict = {"schema": 1, "active": DOMAIN_SENSOR, "silent_after": DOMAIN_SILENT_SECONDS,
                       "auto_age": None, "domains": [],
                       # Порядок доменов, который действует сейчас, и заменённые: по ним
                       # ENTRY обновляет свой inventory (kalimera-deploy --resume).
-                      "order": order, "queue": order[1 + SPARE_CDN_MAX:], "retired": retired_domains(settings)}
+                      "order": order, "queue": order[1 + SPARE_CDN_MAX:], "retired": retired_domains(settings),
+                      # Порядок изменён здесь (replace или restore). Без этого он просто
+                      # повторяет прежний inventory, и новый inventory главнее.
+                      "changed": bool(chosen["retired"] or chosen["order"])}
     if not DOMAIN_SENSOR:
         return document
     now = int(time.monotonic())
@@ -4703,7 +4712,10 @@ def settle_domain_order(settings: dict) -> None:
     if not known or not (chosen["retired"] or chosen["order"]):
         return
     retired = {name: moment for name, moment in chosen["retired"].items() if name in known}
-    order = [] if not retired and working_domains(settings, chosen) == known else chosen["order"]
+    # Основной домен, которого нет в записи, владелец сменил в inventory: дальше
+    # действует порядок оттуда, иначе новый домен встал бы последним.
+    renamed = known[0] not in chosen["order"] and known[0] not in chosen["retired"]
+    order = [] if renamed or (not retired and working_domains(settings, chosen) == known) else chosen["order"]
     if (retired, order) != (chosen["retired"], chosen["order"]):
         save_domain_order(retired, order)
 
@@ -4741,6 +4753,28 @@ def domain_problem(domain: str, settings: dict) -> str:
     if through != direct:
         return f"отвечает {through}, а сам FRONT - {direct}"
     return ""
+
+
+def cdn_owner(domain: str) -> str:
+    """Чей это CDN: последние две части имени, на которое указывает CNAME домена; пусто - не видно."""
+    try:
+        answers = socket.getaddrinfo(domain, 443, socket.AF_INET, socket.SOCK_STREAM, 0, socket.AI_CANONNAME)
+    except (OSError, UnicodeError):
+        return ""
+    canonical = next((item[3] for item in answers if item[3]), "").rstrip(".").lower()
+    return "" if not canonical or canonical == domain else ".".join(canonical.split(".")[-2:])
+
+
+def other_cdn_first(domain: str, queue: list) -> tuple:
+    """(CDN домена, очередь: сначала домены других CDN, потом неизвестных, потом того же, чьи они).
+
+    Закрыт бывает и сам домен, и весь его CDN. Во втором случае домен того же CDN не
+    поможет, а снаружи эти случаи не различить.
+    """
+    owner = cdn_owner(domain) if len(queue) > 0 else ""
+    owners = {name: cdn_owner(name) for name in queue} if owner else {}
+    ranks = {name: 1 if not owners.get(name) else 2 if owners[name] == owner else 0 for name in queue}
+    return owner, sorted(queue, key=ranks.__getitem__), owners
 
 
 def command_domains_change(users: list, stored: dict, action: str, typed: str | None) -> int:
@@ -4786,7 +4820,8 @@ def command_domains_change(users: list, stored: dict, action: str, typed: str | 
                  "На ENTRY: kalimera-deploy --domains add ДОМЕН, затем kalimera-deploy --resume")
         successor = ""
         refused = []
-        for candidate in queue:
+        owner, candidates, owners = other_cdn_first(name, queue)
+        for candidate in candidates:
             problem = domain_problem(candidate, before)
             if not problem:
                 successor = candidate
@@ -4807,6 +4842,9 @@ def command_domains_change(users: list, stored: dict, action: str, typed: str | 
         say("OK", f"{name} возвращён: {place}.")
     else:
         say("OK", f"{name} заменён: вместо него {successor}.")
+        if owner and owners.get(successor) == owner:
+            say("WARN", f"{successor} у того же CDN ({owner}): если закрыт весь CDN, а не один домен, замена не "
+                        "поможет. Готового домена другого CDN в очереди нет.")
     if settings["domains"]["cdn"] != before["domains"]["cdn"]:
         say("INFO", f"Основной домен теперь {settings['domains']['cdn']}.")
     if [settings["domains"]["cdn"], *spare_domains(settings)] != [before["domains"]["cdn"], *spare_domains(before)]:

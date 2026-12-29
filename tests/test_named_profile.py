@@ -147,9 +147,15 @@ class Resolver:
         self.v4: dict[str, list[str]] = {}
         self.v6: dict[str, list[str]] = {}
         self.asked: list[str] = []
+        # Работает ли зарубежный DNS: при DNS через EXIT без туннеля не находится ничего.
+        self.works = lambda: True
 
     def __call__(self, name: str, _port: object, family: int = 0, *_rest: object) -> list[tuple]:
         self.asked.append(name)
+        if not self.works():
+            raise socket.gaierror(-3, "Temporary failure in name resolution")
+        if name in (deploy.DNS_PROBE_NAME, deploy.DNS_API_HOST):
+            return [(family, 1, 6, "", ("192.0.2.1", 0))]
         if family == socket.AF_INET6:
             found = self.v6.get(name, [])
         else:

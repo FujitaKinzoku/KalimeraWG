@@ -65,8 +65,10 @@ class ReplaceCase(batch.Cascade):
         def seal() -> None:
             self.sealed += 1
 
+        # Чей CDN у домена; нет в списке - не видно.
+        self.owners: dict = {}
         self.ns.update(DOMAIN_ORDER_FILE=self.order_file, PROFILE_SETS_FILE=self.root / "vless-profile-sets.json",
-                       https_answer=answer, seal_runtime=seal)
+                       https_answer=answer, seal_runtime=seal, cdn_owner=lambda name: self.owners.get(name, ""))
         self.users[1]["mode"] = "cdn"
         self.save_users(self.users)
 
@@ -154,6 +156,36 @@ class ReplaceTests(ReplaceCase):
         self.assertIn((subscription.ORIGIN, "127.0.0.1"), self.asked)
         self.assertIn((QUEUE2, None), self.asked)
 
+    def test_domain_of_another_cdn_is_taken_first(self) -> None:
+        # Закрыт бывает весь CDN: домен того же провайдера тогда не поможет.
+        self.owners = {MAIN: "cdn-one.example", QUEUE: "cdn-one.example", QUEUE2: "cdn-two.example"}
+        code, text, _err = self.domains("replace", MAIN)
+        self.assertEqual(code, 0, text)
+        self.assertEqual(self.order(), [SPARE, SPARE2, QUEUE2, QUEUE])
+        self.assertNotIn("того же CDN", text)
+
+    def test_domain_of_the_same_cdn_is_better_than_none(self) -> None:
+        self.owners = dict.fromkeys((MAIN, QUEUE, QUEUE2), "cdn-one.example")
+        code, text, _err = self.domains("replace", MAIN)
+        self.assertEqual(code, 0, text)
+        self.assertEqual(self.order(), [SPARE, SPARE2, QUEUE, QUEUE2])
+        self.assertIn(f"{QUEUE} у того же CDN (cdn-one.example)", text)
+
+    def test_unknown_cdn_is_not_the_same_cdn(self) -> None:
+        self.owners = {MAIN: "cdn-one.example", QUEUE: "cdn-one.example"}
+        self.assertEqual(self.domains("replace", MAIN)[0], 0)
+        self.assertEqual(self.order(), [SPARE, SPARE2, QUEUE2, QUEUE])
+        # Чей закрытый домен, не видно: порядок очереди прежний.
+        self.owners = {QUEUE: "cdn-one.example"}
+        self.assertEqual(self.ns["other_cdn_first"](SPARE, [QUEUE, "x.example"])[1], [QUEUE, "x.example"])
+
+    def test_answer_says_whether_front_changed_the_order(self) -> None:
+        self.assertIs(self.document()["changed"], False)
+        self.assertEqual(self.domains("replace", MAIN)[0], 0)
+        self.assertIs(self.document()["changed"], True)
+        self.assertEqual(self.domains("restore", MAIN)[0], 0)
+        self.assertEqual((self.document()["changed"], self.document()["retired"]), (True, []))
+
     def test_nothing_changes_when_no_candidate_answers_like_front(self) -> None:
         for answers in ({QUEUE: 502, QUEUE2: 403}, {subscription.ORIGIN: None}, {subscription.ORIGIN: 502}):
             with self.subTest(answers=answers):
@@ -219,6 +251,19 @@ class ReplaceTests(ReplaceCase):
         self.redeploy([SPARE, SPARE2, QUEUE, QUEUE2, MAIN])
         self.assertFalse(self.order_file.exists())
 
+    def test_main_domain_changed_in_the_inventory_wins_over_the_record(self) -> None:
+        # Замена была, а потом владелец сменил основной домен в inventory: без этого
+        # правила новый домен встал бы на FRONT последним.
+        fresh = "fresh.example.com"
+        self.domains("replace", MAIN)
+        self.redeploy([fresh, SPARE2, SPARE, QUEUE])
+        self.assertEqual(self.order(), [fresh, SPARE2, SPARE, QUEUE])
+        self.assertFalse(self.order_file.exists())
+        # Вычеркнутый запасной домен при этом вычеркнутым и остаётся.
+        self.domains("replace", SPARE2)
+        self.redeploy([MAIN, SPARE2, SPARE, QUEUE])
+        self.assertEqual((self.order(), self.document()["retired"]), ([MAIN, SPARE, QUEUE], [SPARE2]))
+
     def test_damaged_record_means_no_replacements(self) -> None:
         for text in ("{", "[]", '{"schema": 2}', '{"schema": 1, "retired": ["x"], "order": "y"}',
                      '{"schema": 1, "retired": {"../x": 1}, "order": [7, null]}'):
@@ -267,9 +312,12 @@ class ActModeTests(ReplaceCase):
             "hold_file": str(self.root / "deploy"), "works_mark": str(self.root / "works"), "notify_command": ["telegram"]})
         self.cfg.state_dir.mkdir()
         self.cfg.mode_file.write_text("act\n", encoding="ascii")
+        # Домены стоят в профилях давно: новый программа не заменяет трое суток.
+        self.entry.write_state(self.cfg, {**self.entry.empty_state(), "domains": {
+            name: {**self.entry.clean_entry({}), "appeared": 1} for name in (MAIN, SPARE, SPARE2)}})
         self.marks = self.root / "domain-state.json"
         self.ns.update(DOMAIN_SENSOR=True, DOMAIN_SENSOR_STATE=self.marks)
-        self.now, self.sent, self.commands = 100_000, [], []
+        self.now, self.sent, self.commands = 400_000, [], []
         self.entry.run = self.run_on_entry
 
     def run_on_entry(self, argv: list, _timeout: int) -> subprocess.CompletedProcess:
@@ -289,7 +337,7 @@ class ActModeTests(ReplaceCase):
             alive = {"auto": self.now - 5}
             self.marks.write_text(json.dumps({
                 "schema": 1, "nameless": {}, "auto": {"since": 1000, "last": self.now - 5},
-                "domains": {name: alive for name in self.DOMAINS} | {MAIN: {"auto": 99_000}}}), encoding="ascii")
+                "domains": {name: alive for name in self.DOMAINS} | {MAIN: {"auto": 399_000}}}), encoding="ascii")
             with mock.patch.object(self.entry, "provider", lambda _name: ""):
                 self.entry.tick(self.cfg, self.now)
 
@@ -490,17 +538,24 @@ class InventoryTests(spare.InstallerCase):
             "awg_node_role": "front", "front_enabled": True, "front_access_modes": ["cdn"],
             "front_origin_domain": "front.example.com", "front_xhttp_path": "/Path123", **values})
 
-    def settle(self, order: object, retired: object = (), code: int = 0, text: str | None = None) -> bool:
-        answer = text if text is not None else json.dumps({"schema": 1, "order": order, "retired": list(retired)
-                                                           if isinstance(retired, tuple) else retired})
+    def on_front(self, action: object, order: object, retired: object = (), code: int = 0,
+                 text: str | None = None, changed: object = True) -> object:
+        """Выполнить действие, пока FRONT отвечает таким порядком доменов."""
+        document = {"schema": 1, "order": order, "retired": list(retired) if isinstance(retired, tuple) else retired}
+        if changed is not None:
+            document["changed"] = changed
+        answer = text if text is not None else json.dumps(document)
         self.shown = io.StringIO()
         with mock.patch.object(deploy, "REMOTE_COMMAND_PATH", Path(sys.executable)), \
                 mock.patch.object(deploy.subprocess, "run", return_value=mock.Mock(returncode=code, stdout=answer)) as run, \
                 contextlib.redirect_stdout(self.shown):
-            changed = deploy.settle_replaced_domains(self.production)
+            result = action()
         self.assertEqual(run.call_args.args[0][1:],
                          ["call", "--tier", "open", "--", "front", "vless-user", "domains", "--json"])
-        return changed
+        return result
+
+    def settle(self, order: object, retired: object = (), **answer: object) -> bool:
+        return self.on_front(lambda: deploy.settle_replaced_domains(self.production), order, retired, **answer)
 
     def front(self) -> dict:
         return deploy.load_yaml(self.front_path)
@@ -534,6 +589,51 @@ class InventoryTests(spare.InstallerCase):
             with self.subTest(answer=answer):
                 self.assertFalse(self.settle(**{"order": [], **answer}))
         self.assertEqual(self.front_path.read_bytes(), before)
+
+    def test_change_made_in_the_inventory_is_not_undone(self) -> None:
+        # Замен на FRONT не было: он отвечает порядком из прежнего inventory.
+        self.save(front_cdn_domain="new.example.com", front_spare_cdn_domains=["two.example.org", "one.example.net"])
+        before = self.front_path.read_bytes()
+        for changed in (False, None, "yes", 1):
+            with self.subTest(changed=changed):
+                self.assertFalse(self.settle(["cdn.example.com", "one.example.net", "two.example.org"], changed=changed))
+        self.assertEqual(self.front_path.read_bytes(), before)
+        # Замена на FRONT была, но основной домен владелец с тех пор сменил сам: он и остаётся.
+        self.assertTrue(self.settle(["one.example.net", "two.example.org"], ("cdn.example.com",)))
+        front = self.front()
+        self.assertEqual(front["front_cdn_domain"], "new.example.com")
+        self.assertEqual(front["front_spare_cdn_domains"], ["one.example.net", "two.example.org"])
+
+    def test_list_shows_the_domains_that_are_in_the_profiles(self) -> None:
+        def show() -> bool:
+            return deploy.run_domains_command(self.production, [])
+
+        before = self.front_path.read_bytes()
+        self.on_front(show, ["one.example.net", "two.example.org", "three.example.dev"], ("cdn.example.com",))
+        rows = [line for line in self.shown.getvalue().splitlines() if ".example." in line]
+        self.assertRegex(rows[0], r"one\.example\.net\s.*основной")
+        self.assertRegex(rows[2], r"three\.example\.dev\s.*запасной")
+        self.assertRegex(rows[3], r"cdn\.example\.com\s.*заблокирован")
+        self.assertIn("заменены на самом FRONT", self.shown.getvalue())
+        self.on_front(show, [], code=1)
+        self.assertIn("места показаны по inventory", self.shown.getvalue())
+        self.assertEqual(self.front_path.read_bytes(), before)
+
+    def test_domain_that_front_put_into_the_profiles_is_not_removed_silently(self) -> None:
+        # По inventory третий домен ещё в очереди, а FRONT уже поставил его в профили.
+        with mock.patch.object(deploy, "prompt_bool", return_value=False) as asked:
+            self.on_front(lambda: deploy.run_domains_command(self.production, ["remove", "three.example.dev"]),
+                          ["one.example.net", "two.example.org", "three.example.dev"], ("cdn.example.com",))
+        self.assertEqual(asked.call_args.args[0], "Убрать его из профилей")
+        self.assertIn("стоит в профилях телефонов", self.shown.getvalue())
+        self.assertEqual(self.front()["front_spare_cdn_domains"], ["two.example.org", "three.example.dev"])
+        # Пока FRONT восстанавливается, о заменах его не спрашивают.
+        self.save(front_cdn_domain="cdn.example.com", front_spare_cdn_domains=["one.example.net"])
+        with mock.patch.object(deploy, "front_restore_unfinished", return_value=True), \
+                mock.patch.object(deploy, "front_domain_order") as order, \
+                mock.patch.object(deploy, "prompt_bool", return_value=False), contextlib.redirect_stdout(io.StringIO()):
+            deploy.run_domains_command(self.production, ["remove", "one.example.net"])
+        order.assert_not_called()
 
     def test_front_is_not_asked_without_a_reserve_or_a_channel(self) -> None:
         with mock.patch.object(deploy.subprocess, "run") as run:

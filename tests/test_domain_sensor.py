@@ -327,6 +327,13 @@ class ProfileTests(spare.SpareCase):
             "проверка FRONT - не телефон": ({"auto": online, "domains": {MAIN: {"auto": 9000, "probe": 9995},
                                                                        SPARE: {"auto": 9990}}}, ("silent", "working")),
             "CDN не передаёт Referer": ({"nameless": {"none": 9995}}, ("blind", "blind")),
+            # Старый профиль без Referer не прячет молчащий домен: проба через него дошла.
+            "Referer передаётся, есть старый профиль": (
+                {"auto": online, "nameless": {"none": 9995},
+                 "domains": {MAIN: {"auto": 9000, "probe": 9400}, SPARE: {"auto": 9990}}}, ("silent", "working")),
+            "проба через домен давняя": (
+                {"auto": online, "nameless": {"none": 9995},
+                 "domains": {MAIN: {"auto": 9000, "probe": 8000}, SPARE: {"auto": 9990}}}, ("blind", "working")),
             "Referer не передаёт один CDN": ({"auto": online, "nameless": {"none": 9995},
                                               "domains": {MAIN: {"auto": 9000}, SPARE: {"auto": 9990}}}, ("blind", "working")),
         }
@@ -804,6 +811,49 @@ class DecisionTests(WatchCase):
         self.tick(SILENT)
         self.assertEqual(self.state()["misses"], 0)
 
+    def test_domain_that_nobody_reached_is_a_remark_after_a_day(self) -> None:
+        # Замена поставила домен, который у абонентов тоже закрыт: приходов нет с самого начала.
+        self.front = answer((MAIN, "working"), (SPARE, "unseen"))
+        for _ in range(24 * 12):
+            self.tick()
+        self.assertEqual((self.sent, self.module.report_row(self.cfg, self.now)[0]), ([], "OK"))
+        self.tick()
+        self.assertEqual(len(self.sent), 1)
+        self.assertIn(f"{SPARE} стоит в профилях, но за 24 ч через него не пришёл ни один телефон", self.sent[0])
+        row = self.module.report_row(self.cfg, self.now)
+        self.assertEqual(row[0], "WARN")
+        self.assertIn(f"ни разу не пришли через {SPARE}", row[2])
+        # Замена без владельца по этому признаку не делается: телефоны могут домена не знать.
+        self.assertEqual(self.module.ripe(self.state(), self.now + 10 * 86400), [])
+        for _ in range(24 * 12):
+            self.tick()
+        self.assertEqual(len(self.sent), 1)
+        self.tick(ALIVE)
+        self.assertEqual(self.module.report_row(self.cfg, self.now)[0], "OK")
+
+    def test_absence_is_not_counted_while_no_phone_compares_the_domains(self) -> None:
+        nobody = dict(answer((MAIN, "working"), (SPARE, "unseen")), auto_age=None)
+        for _ in range(30 * 12):
+            self.tick(nobody)
+        self.assertEqual((self.sent, self.state()["domains"][SPARE]["absent_since"]), ([], 0))
+        # Телефон только что вошёл в сеть и домен ещё не опросил.
+        self.tick(answer((MAIN, "working"), (SPARE, "unseen")))
+        self.tick(nobody, passed=30 * 3600)
+        for _ in range(5):
+            self.tick(answer((MAIN, "working"), (SPARE, "unseen")))
+        self.assertEqual(self.sent, [])
+        self.tick()
+        self.assertEqual(len(self.sent), 1)
+
+    def test_text_of_front_cannot_control_the_terminal(self) -> None:
+        self.front = "первая строка\n\x1b]0;hacked\x07\x1b[2J\x1b[HFRONT\x9b31m не ответил\x08\r"
+        self.assertEqual(self.module.ask_front(self.cfg), (None, "FRONT 31m не ответил"))
+        self.tick()
+        self.assertNotRegex(self.cfg.state_file.read_text(encoding="utf-8"), r"\\u001b|\x1b")
+        self.on_replace = lambda _name: "\x1b[31mне заменён\x1b[0m."
+        self.front = SILENT
+        self.assertEqual(self.module.replace_domain(self.cfg, MAIN, {"domains": []}), ("", "не заменён"))
+
     def test_strange_answer_of_front_is_refused_whole(self) -> None:
         bad = [{}, {"schema": 2, "domains": []}, {"schema": 1, "domains": {}},
                answer(("-oProxyCommand=x", "silent", 700)), answer(("a b", "working")), answer((MAIN, "bogus")),
@@ -836,11 +886,55 @@ class ActTests(WatchCase):
     def mode(self, name: str) -> str:
         with contextlib.redirect_stdout(io.StringIO()) as out:
             self.assertEqual(self.module.command_mode(self.cfg, name), 0)
+        if not self.cfg.state_file.exists():
+            self.appeared(1)
         return out.getvalue()
+
+    def appeared(self, moment: int, *names: str) -> None:
+        """Когда ENTRY впервые увидел домены в профилях."""
+        state = self.state()
+        for name in names or (MAIN, SPARE, "third.example.net"):
+            state["domains"][name] = {**self.module.clean_entry({}), "appeared": moment}
+        self.module.write_state(self.cfg, state)
 
     def hours(self, count: float) -> None:
         for _ in range(int(count * 12)):
             self.tick()
+
+    def test_domain_that_is_new_in_the_profiles_is_not_written_off(self) -> None:
+        # Телефон с прежним набором нового домена не знает: он приходит через остальные, и
+        # исправный домен выглядит молчащим.
+        self.appeared(self.now, MAIN)
+        started = self.now
+        self.hours(5)
+        self.assertEqual((self.replaced, self.journal()), ([], [(MAIN, "kept")]))
+        self.assertEqual(len(self.sent), 2)
+        self.assertIn("ещё не взяли новый набор. Не спешите с заменой", self.sent[0])
+        self.assertNotIn("заменит его сам", self.sent[0])
+        self.assertIn("в профилях меньше 3 суток", self.sent[1])
+        self.assertIn("Позже он сделает это сам", self.sent[1])
+        while not self.replaced:
+            self.tick()
+        self.assertEqual(self.now - started, 3 * 24 * 3600)
+
+    def test_returned_domain_is_new_again(self) -> None:
+        self.tick(dict(ALIVE, queue=list(READY), retired=[]))
+        self.assertEqual(self.state()["domains"][MAIN]["appeared"], 1)
+        self.tick(dict(answer((SPARE, "working")), queue=list(READY), retired=[MAIN]))
+        self.tick(dict(SILENT, queue=list(READY), retired=[]))
+        self.assertEqual(self.state()["domains"][MAIN]["appeared"], self.now)
+
+    def test_successor_of_the_same_cdn_is_named(self) -> None:
+        self.owners = {MAIN: "cdn-one.example", READY[0]: "cdn-one.example", READY[1]: "cdn-one.example"}
+        self.hours(2)
+        self.assertEqual(self.replaced, [[MAIN]])
+        self.assertIn(f"У {READY[0]} тот же CDN (cdn-one.example): если закрыт весь CDN, замена не поможет", self.sent[-1])
+
+    def test_advice_names_the_domain_that_front_would_take(self) -> None:
+        self.mode("advise")
+        self.owners = {MAIN: "cdn-one.example", READY[0]: "cdn-one.example", READY[1]: "cdn-two.example"}
+        self.hours(2)
+        self.assertEqual(self.module.read_journal(self.cfg)[0]["text"], f"заменил бы на {READY[1]}")
 
     def journal(self) -> list:
         return [(item["name"], item["result"]) for item in self.module.read_journal(self.cfg)]
@@ -1116,6 +1210,14 @@ class ScreenTests(WatchCase):
         self.tick()
         self.assertTrue(self.cfg.state_file.exists())
 
+    def test_on_mentions_the_three_days_only_when_it_starts_afresh(self) -> None:
+        self.cfg.mode_file.write_text("act\n", encoding="ascii")
+        self.tick(ALIVE)
+        # Наблюдение и не выключали: домены программа помнит.
+        self.assertNotIn("трое суток", self.output(self.module.command_switch, self.cfg, True)[1])
+        self.output(self.module.command_switch, self.cfg, False)
+        self.assertIn("через трое суток", self.output(self.module.command_switch, self.cfg, True)[1])
+
     @unittest.skipUnless(ROOT_USER, "программа выполняется от root")
     def test_command_line(self) -> None:
         config = self.root / "config.json"
@@ -1213,6 +1315,15 @@ class RoleTests(unittest.TestCase):
             if "ansible.builtin.meta" not in task:
                 with self.subTest(task=task["name"]):
                     self.assertIn("awg_node_role == 'entry'", task["when"])
+
+    def test_unit_lets_the_channel_write_its_refusal_mark(self) -> None:
+        # Без этой отметки отвергнутый ключ повторялся бы раз в пять минут.
+        unit = (WATCH / "templates" / "kalimera-domains.service.j2").read_text(encoding="utf-8")
+        remote = (ROOT / "roles/cascade_check/templates/kalimera-remote.py.j2").read_text(encoding="utf-8")
+        writable = re.search(r"^ReadWritePaths=(.+)$", unit, re.M).group(1)
+        folder = re.search(r"^READY_DIR = Path\(\{\{ (cascade_check_remote_ready_dir \| default\('[^']+'\)) \| to_json",
+                           remote, re.M).group(1)
+        self.assertIn("-{{ " + folder + " }}", writable)
 
     def test_silence_threshold_is_the_same_everywhere(self) -> None:
         front = yaml.safe_load((ROOT / "roles/front/defaults/main.yml").read_text(encoding="utf-8"))
