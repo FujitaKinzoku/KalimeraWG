@@ -49,6 +49,15 @@
         - kalimera_revision_id is defined
         - awg_node_role | default('') in ['entry', 'exit', 'front']
 
+    - name: Возврат ENTRY на серверы DoT, если зарубежный DNS через EXIT выключен
+      ansible.builtin.include_role:
+        name: entry_dns
+        tasks_from: back_to_dot
+      when:
+        - awg_adoption_mode == 'apply'
+        - awg_node_role | default('') == 'entry'
+        - not (entry_dns_default_via_exit | default(false) | bool)
+
     - name: Проверка системного DNS до изменения состояния серверов
       ansible.builtin.shell: |
         set -Eeuo pipefail
@@ -58,7 +67,9 @@
         while ! /usr/bin/getent ahostsv4 "$probe_name" >/dev/null 2>&1; do
           if (( SECONDS >= deadline )); then
             printf 'Системный DNS не разрешает %s за допустимое время.\n' "$probe_name" >&2
-            printf '%s\n' 'Проверьте resolvectl status и вышестоящие DNS-серверы провайдера.' >&2
+            printf '%s\n' {{ ('Зарубежные имена на ENTRY идут через туннель к EXIT, а он не отвечает. Вернуть серверы DoT и применить конфигурацию: kalimera-deploy --resume --disable-dns-via-exit'
+                              if awg_node_role | default('') == 'entry' and entry_dns_default_via_exit | default(false) | bool
+                              else 'Проверьте resolvectl status и вышестоящие DNS-серверы провайдера.') | quote }} >&2
             printf '%s' 'resolv.conf: ' >&2
             /usr/bin/readlink -f /etc/resolv.conf >&2 || true
             /usr/bin/systemctl is-active systemd-resolved.service >&2 || true

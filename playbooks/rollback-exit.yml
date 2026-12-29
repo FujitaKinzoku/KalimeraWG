@@ -1,7 +1,7 @@
 ---
 - name: Откат AWG-конфигурации EXIT из разрешённой резервной копии
   hosts: exit
-  gather_facts: true
+  gather_facts: false
   any_errors_fatal: true
   vars:
     exit_rollback_components:
@@ -16,6 +16,13 @@
         validator: awg3
         service: awg3-transit.service
   pre_tasks:
+    # Сведения собираются после проверки границы, как в остальных сценариях.
+    - name: Граница сведений, полученных с серверов
+      ansible.builtin.include_tasks: tasks/fact-boundary.yml
+
+    - name: Сбор сведений о сервере
+      ansible.builtin.setup:
+
     # У каждого EXIT свои резервные копии. Без --limit сценарий шёл по всей группе:
     # файла с таким путём на остальных серверах нет, и одна их ошибка останавливала
     # откат везде, а если файл с тем же именем был на нескольких серверах, туннели

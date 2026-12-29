@@ -12,6 +12,7 @@ from __future__ import annotations
 import copy
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -106,7 +107,9 @@ class StandCase(unittest.TestCase):
 
     def run_book(self, book: Path, *arguments: str, **values: object) -> int:
         variables = {"stand_log": str(self.log), "awg_restart_pending_marker": str(self.marker), **values}
-        environment = dict(os.environ, ANSIBLE_NOCOLOR="1", ANSIBLE_LOCALHOST_WARNING="False",
+        # Как в ansible.cfg проекта: сценарии отката проверяют это первым делом.
+        environment = dict(os.environ, ANSIBLE_INJECT_FACT_VARS="False",
+                           ANSIBLE_NOCOLOR="1", ANSIBLE_LOCALHOST_WARNING="False",
                            ANSIBLE_RETRY_FILES_ENABLED="False", ANSIBLE_HOME=str(self.work / "home"),
                            ANSIBLE_LOCAL_TEMP=str(self.work / "tmp"), ANSIBLE_REMOTE_TEMP=str(self.work / "tmp"))
         environment.pop("ANSIBLE_CONFIG", None)
@@ -396,6 +399,8 @@ class DeploySupport04FailedRollbackReturnsThePreviousConfig(StandCase):
                   "runtime_secrets_enabled": True, "runtime_secrets_ctl_path": secretctl}
         if component == "dnsmasq":
             values["rollback_dnsmasq_target"] = target
+        (self.work / "tasks").mkdir(exist_ok=True)
+        shutil.copy(ROOT / "playbooks/tasks/fact-boundary.yml", self.work / "tasks")
         return self.write_yaml(name, plays), values
 
     def state(self, role: str, component: str = "awg0", target: str = "awg0.conf") -> dict:

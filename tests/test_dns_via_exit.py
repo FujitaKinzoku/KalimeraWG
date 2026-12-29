@@ -18,6 +18,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import jinja2
 import yaml
 
 from test_cascade_check import REPORT, bash_path, render, row
@@ -423,6 +424,74 @@ class UnboundTemplateTests(unittest.TestCase):
             site.index("tasks_from: via_exit_switch"),
             site.index("- name: Фиксация контрольных сумм управляемой конфигурации"),
         )
+
+
+class BackToDotTests(unittest.TestCase):
+    """Режим выключен, а туннель не работает: до роли запуск должен дойти."""
+
+    def setUp(self) -> None:
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.config = self.root / "90-awg-dot.conf"
+        self.calls = self.root / "calls"
+        for name, body in (("getent", "exit $GETENT_CODE"), ("unbound-checkconf", "exit $CHECK_CODE"),
+                           ("systemctl", ":")):
+            tool = self.root / name
+            tool.write_text(f"#!/bin/sh\necho \"{name} $1 $2\" >>{self.calls}\n{body}\n", encoding="utf-8")
+            tool.chmod(0o755)
+
+    def run_task(self, config: str, resolves: bool = False, valid: bool = True) -> subprocess.CompletedProcess:
+        self.config.write_text(config, encoding="utf-8")
+        self.calls.write_text("", encoding="utf-8")
+        (task,) = yaml.safe_load((ROOT / "roles/entry_dns/tasks/back_to_dot.yml").read_text(encoding="utf-8"))
+        environment = jinja2.Environment(undefined=jinja2.StrictUndefined, keep_trailing_newline=True)
+        environment.filters["quote"] = lambda value: shlex.quote(str(value))
+        values = {"entry_unbound_config_dir": str(self.root), "entry_dns_dot_upstreams_resolved": [
+            {"address": "192.0.2.1", "tls_name": "one.example"}, {"address": "192.0.2.2", "tls_name": "two.example"}]}
+        lines = environment.from_string(task["vars"]["entry_dns_back_to_dot_lines"]).render(values)
+        script = environment.from_string(task["ansible.builtin.shell"]).render(
+            entry_dns_back_to_dot_lines=yaml.safe_load(lines), **values).replace("/run/unbound-dot", f"{self.root}/unbound-dot")
+        return subprocess.run(["bash", "-c", script], capture_output=True, text=True, check=False, timeout=60, env={
+            **os.environ, "PATH": f"{self.root}:{os.environ['PATH']}",
+            "GETENT_CODE": "0" if resolves else "2", "CHECK_CODE": "0" if valid else "1"})
+
+    def test_forwarding_into_a_dead_tunnel_returns_to_dot(self) -> None:
+        result = self.run_task(VIA_EXIT_CONF)
+        self.assertEqual((result.returncode, result.stdout), (0, "restored\n"), result.stderr)
+        self.assertEqual(self.config.read_text(encoding="utf-8"), VIA_EXIT_CONF.replace(
+            "    forward-addr: 10.77.0.1@53\n",
+            "    forward-tls-upstream: yes\n    forward-addr: 192.0.2.1@853#one.example\n"
+            "    forward-addr: 192.0.2.2@853#two.example\n"))
+        self.assertEqual(self.calls.read_text(encoding="utf-8").splitlines()[-1], "systemctl restart unbound.service")
+        self.assertEqual(list(self.root.glob("unbound-dot.*")), [])
+
+    def test_nothing_changes_while_names_resolve_or_dot_is_already_used(self) -> None:
+        dot = VIA_EXIT_CONF.replace("    forward-addr: 10.77.0.1@53\n",
+                                    "    forward-tls-upstream: yes\n    forward-addr: 192.0.2.9@853#dot.example\n")
+        for config, resolves, valid, code in ((VIA_EXIT_CONF, True, True, 0), (dot, False, True, 0),
+                                              ("server:\n    port: 5353\n", False, True, 0), (VIA_EXIT_CONF, False, False, 1)):
+            with self.subTest(config=config[-60:], resolves=resolves, valid=valid):
+                result = self.run_task(config, resolves, valid)
+                self.assertEqual((result.returncode, result.stdout), (code, ""), result.stderr)
+                self.assertEqual(self.config.read_text(encoding="utf-8"), config)
+                self.assertNotIn("systemctl", self.calls.read_text(encoding="utf-8"))
+
+    def test_site_returns_to_dot_before_it_checks_dns(self) -> None:
+        site = yaml.safe_load((ROOT / "playbooks/site.yml").read_text(encoding="utf-8"))
+        tasks = next(play["tasks"] for play in site if play.get("hosts") == "all")
+        names = [task["name"] for task in tasks]
+        check = names.index("Проверка системного DNS до изменения состояния серверов")
+        self.assertEqual(tasks[check - 1]["ansible.builtin.include_role"], {"name": "entry_dns", "tasks_from": "back_to_dot"})
+        self.assertIn("not (entry_dns_default_via_exit | default(false) | bool)", tasks[check - 1]["when"])
+        # Режим включён: отказ называет команду, которая вернёт серверы DoT.
+        environment = jinja2.Environment()
+        environment.filters.update(quote=lambda value: shlex.quote(str(value)), bool=lambda value: bool(value))
+        shell = environment.from_string(tasks[check]["ansible.builtin.shell"])
+        for role, enabled, named in (("entry", True, True), ("entry", False, False), ("exit", True, False)):
+            text = shell.render(awg_node_role=role, entry_dns_default_via_exit=enabled)
+            self.assertEqual("kalimera-deploy --resume --disable-dns-via-exit" in text, named)
+            self.assertEqual(subprocess.run(["bash", "-n", "-c", text], check=False).returncode, 0)
 
 
 class ReportDnsTests(unittest.TestCase):

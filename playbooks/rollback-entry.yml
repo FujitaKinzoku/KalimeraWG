@@ -1,7 +1,7 @@
 ---
 - name: Откат одного компонента ENTRY из разрешённой резервной копии
   hosts: entry
-  gather_facts: true
+  gather_facts: false
   any_errors_fatal: true
   vars:
     entry_rollback_components:
@@ -43,6 +43,13 @@
         secret: false
 
   pre_tasks:
+    # Сведения собираются после проверки границы, как в остальных сценариях.
+    - name: Граница сведений, полученных с серверов
+      ansible.builtin.include_tasks: tasks/fact-boundary.yml
+
+    - name: Сбор сведений о сервере
+      ansible.builtin.setup:
+
     - name: Проверка явно поддерживаемого компонента rollback ENTRY
       ansible.builtin.assert:
         quiet: true

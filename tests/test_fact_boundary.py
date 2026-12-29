@@ -84,7 +84,7 @@ class StaticBoundaryTests(unittest.TestCase):
         self.assertEqual(wrong, [])
 
     def test_the_boundary_is_checked_before_facts_are_gathered(self) -> None:
-        for name in ("audit", "entry", "exit", "front"):
+        for name in ("audit", "entry", "exit", "front", "rollback-entry", "rollback-exit"):
             play = yaml.safe_load((ROOT / f"playbooks/{name}.yml").read_text(encoding="utf-8"))[0]
             self.assertIs(play["gather_facts"], False)
             self.assertEqual(play["pre_tasks"][0]["ansible.builtin.include_tasks"], "tasks/fact-boundary.yml", name)
