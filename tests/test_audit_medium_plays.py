@@ -584,14 +584,14 @@ class DeploySupport05StandaloneRolesAreTheSameAsInSiteYml(unittest.TestCase):
 
     def test_roles_are_the_same_and_in_the_same_order(self) -> None:
         site = document("playbooks/site.yml")
-        # preflight - проверка перед отдельным запуском; runtime_secrets в site.yml идёт
-        # своим play для всех серверов сразу.
-        own = {"preflight", "runtime_secrets"}
+        # preflight - проверка перед отдельным запуском.
+        own = {"preflight"}
         for name, group in (("entry.yml", "entry"), ("exit.yml", "exit"), ("front.yml", "front")):
             with self.subTest(playbook=name):
                 expected = play_roles(next(play for play in site[1:]
                                            if play.get("hosts") == group and play.get("roles")))
-                standalone = play_roles(document(f"playbooks/{name}")[0])
+                standalone = play_roles(next(play for play in document(f"playbooks/{name}")
+                                             if play.get("hosts") == group))
                 self.assertEqual([role for role in standalone if role not in own], expected)
                 self.assertGreater(len(expected), 5)
 
