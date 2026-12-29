@@ -297,10 +297,8 @@ always run the full audit.
 
 The monitor keeps the result of the last full audit in
 `/run/awg-server-audit.security`: the file is gone after a reboot and every
-deploy drops it. One limitation: `playbooks/front.yml` run on its own sets no
-mark of a running deploy, so the first monitor run on FRONT after it may not
-repeat the passed setting checks - for one term at most. To go back to the old
-behaviour: `awg_telegram_monitor_full_audit_minutes: 0` in
+deploy drops it. To go back to the old behaviour:
+`awg_telegram_monitor_full_audit_minutes: 0` in
 `inventory/production/group_vars/all/main.yml` and `kalimera-deploy --resume`.
 A running cascade needs no inventory change.
 

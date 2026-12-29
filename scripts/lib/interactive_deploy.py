@@ -16523,6 +16523,29 @@ def settle_restored_front(production: Path, wait_seconds: int = 0) -> bool:
     return True
 
 
+def finish_front_restore(
+    repo: Path, production: Path, hosts_path: Path, vault_password: Path, variables: dict[str, object]
+) -> None:
+    """Последний шаг восстановления FRONT, когда полное применение и проверки прошли.
+
+    Когда CDN дошёл до нового сервера, состояние возвращается к обычному, и
+    проверка через CDN на самом сервере снова становится обязательной. Если CDN ещё
+    ходит по прежнему адресу, запуск на этом заканчивается: путь через CDN остаётся
+    замечанием awg-health.
+
+    Смена состояния касается только FRONT (на ENTRY «restored» и «active» дают одно
+    и то же), и её применяет front.yml. Поэтому после него inventory считается
+    применённым целиком: иначе запуск без недоступного сервера (--skip-unreachable)
+    и через туннель (--via-tunnel) отказывал бы до следующего полного deploy.
+    """
+    if not front_restored(production):
+        return
+    with cascade_state.OPERATION.bookkeeping():
+        if settle_restored_front(production, FRONT_CDN_WAIT_SECONDS):
+            ansible(repo, hosts_path, vault_password, "playbooks/front.yml", variables)
+            ansible(repo, hosts_path, vault_password, "playbooks/verify.yml")
+
+
 # --- Ключ API провайдера DNS: A-записи имён каскада меняет установщик ---
 #
 # Когда новый сервер занимает место прежнего, имя, по которому к нему ходят,
@@ -20068,13 +20091,7 @@ def run_installer() -> None:
                         "повторно разрешён на ENTRY"
                     )
                 finish_front_replacement(production)
-            # FRONT восстановлен на новом сервере. Когда CDN дошёл до него, состояние
-            # возвращается к обычному, и проверка через CDN на самом сервере снова
-            # становится обязательной. Если CDN ещё ходит по прежнему адресу, запуск
-            # на этом заканчивается: путь через CDN остаётся замечанием awg-health.
-            if front_restored(production) and settle_restored_front(production, FRONT_CDN_WAIT_SECONDS):
-                ansible(repo, hosts_path, vault_password, "playbooks/front.yml", final_variables)
-                ansible(repo, hosts_path, vault_password, "playbooks/verify.yml")
+            finish_front_restore(repo, production, hosts_path, vault_password, final_variables)
         except KeyboardInterrupt:
             # Ctrl+C или обрыв SSH посреди транзакционного обновления. Откат на
             # серверах здесь не запускается: связи с оператором может уже не быть.

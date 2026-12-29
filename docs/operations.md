@@ -287,10 +287,8 @@ awg_telegram_label: "main"                 # метка каскада в соо
 
 Итог последнего полного аудита монитор хранит в
 `/run/awg-server-audit.security`: после перезагрузки файла нет, каждый deploy
-его сбрасывает. Одно ограничение: `playbooks/front.yml`, запущенный отдельно,
-отметки идущего deploy не ставит, и первый запуск монитора на FRONT после него
-может не повторить пройденные проверки настроек - не дольше одного срока.
-Вернуть прежнее поведение: `awg_telegram_monitor_full_audit_minutes: 0` в
+его сбрасывает. Вернуть прежнее поведение:
+`awg_telegram_monitor_full_audit_minutes: 0` в
 `inventory/production/group_vars/all/main.yml` и `kalimera-deploy --resume`.
 Работающему каскаду менять inventory не нужно.
 

@@ -1,4 +1,27 @@
 ---
+# Роль front настраивает Xray по параметрам REALITY, которые есть только на ENTRY.
+# В site.yml их оставляет в памяти запуска роль sing_box. Отдельный запуск читает
+# их сам: без этого play роль front останавливалась на проверке «ENTRY подготовлен
+# для FRONT-релея», и восстановление FRONT (kalimera-deploy --resume
+# --restore-front) заканчивалось ошибкой на последнем шаге. Службы и файлы ENTRY
+# не меняются.
+- name: Чтение параметров ENTRY, нужных FRONT
+  hosts: entry
+  gather_facts: false
+  any_errors_fatal: true
+  pre_tasks:
+    - name: Граница сведений, полученных с серверов
+      ansible.builtin.include_tasks: tasks/fact-boundary.yml
+
+  tasks:
+    - name: Чтение параметров без изменения служб ENTRY
+      ansible.builtin.include_role:
+        name: sing_box
+        tasks_from: front-export-facts.yml
+      when:
+        - awg_adoption_mode == 'apply'
+        - front_relay_enabled | default(false) | bool
+
 - name: Настройка FRONT сервера
   hosts: front
   gather_facts: false
@@ -6,6 +29,23 @@
   pre_tasks:
     - name: Граница сведений, полученных с серверов
       ansible.builtin.include_tasks: tasks/fact-boundary.yml
+
+    # Как в entry.yml и exit.yml: пока отметка есть, самовосстановление ничего не
+    # меняет и не принимает намеренные перезапуски служб ролями за отказ, а
+    # server-audit не запоминает итог аудита. Отметку снимает последняя задача.
+    # После ошибки сценарий до неё не доходит, и отметка действует ещё до трёх
+    # часов. Установщик после любого исхода выполняет cleanup.yml сам; после
+    # запуска вручную, который остановился с ошибкой, выполните
+    # playbooks/cleanup.yml.
+    - name: Отметка идущего deploy для службы самовосстановления
+      ansible.builtin.file:
+        path: "{{ kalimera_deploy_marker_path | default('/run/kalimera-deploy.active') }}"
+        state: touch
+        owner: root
+        group: root
+        mode: "0644"
+      changed_when: false
+      when: awg_adoption_mode == 'apply'
 
     - name: Адрес ENTRY для отчёта cascade-check
       ansible.builtin.include_role:
@@ -69,10 +109,6 @@
       when: awg_adoption_mode == 'apply'
     - role: fail2ban
       when: awg_adoption_mode == 'apply'
-    - role: runtime_secrets
-      when:
-        - awg_adoption_mode == 'apply'
-        - runtime_secrets_enabled | default(false) | bool
     - role: health
       when: awg_adoption_mode == 'apply'
     - role: cascade_check
@@ -81,9 +117,35 @@
     - role: settings
       when: awg_adoption_mode == 'apply'
   post_tasks:
+    # Как в entry.yml и exit.yml: изменения ролей сохраняются в зашифрованный пакет.
+    # Роли runtime_secrets здесь нет намеренно: known_hosts держателей долей она
+    # собирает из ключей узлов, которые читает со всех серверов отдельный play в
+    # site.yml. Без него файл остался бы пустым, FRONT не получил бы вторую долю
+    # ключа, и после перезагрузки его хранилище не открылось бы. На сервере, где
+    # хранилище ещё не установлено, задача пропускается: его установит полный
+    # deploy.
+    - name: Сохранение изменений ролей FRONT в зашифрованном пакете
+      ansible.builtin.command:
+        argv: ["{{ runtime_secrets_ctl_path | default('/usr/local/sbin/kalimera-secretctl') }}", seal]
+      args:
+        removes: "{{ runtime_secrets_ctl_path | default('/usr/local/sbin/kalimera-secretctl') }}"
+      register: front_standalone_seal
+      changed_when: "'changed' in (front_standalone_seal.stdout_lines | default([]))"
+      no_log: true
+      when:
+        - awg_adoption_mode == 'apply'
+        - runtime_secrets_enabled | default(false) | bool
+
     - name: Фиксация целостности после автономного применения FRONT
       ansible.builtin.command:
         argv: [/usr/local/sbin/awg-managed-integrity, seal]
       changed_when: false
       no_log: true
+      when: awg_adoption_mode == 'apply'
+
+    - name: Снятие отметки идущего deploy
+      ansible.builtin.file:
+        path: "{{ kalimera_deploy_marker_path | default('/run/kalimera-deploy.active') }}"
+        state: absent
+      changed_when: false
       when: awg_adoption_mode == 'apply'

@@ -127,6 +127,7 @@ STAGE_TITLES = {
     "apply:site.yml": "настройка серверов",
     "verify.yml": "проверка каскада",
     "finalize-monitoring.yml": "запуск мониторинга",
+    "front.yml": "настройка FRONT",
     "terminal.yml": "оформление терминала",
     "entry.yml": "настройка ENTRY",
     "entry-move.yml": "связь с новым адресом ENTRY",

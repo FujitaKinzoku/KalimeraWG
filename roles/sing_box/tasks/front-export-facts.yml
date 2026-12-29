@@ -29,14 +29,32 @@
          if front_export_reality_override_file.stat.exists else {} }}
   no_log: true
 
-- name: Чтение публичных параметров backend FRONT на ENTRY
-  ansible.builtin.slurp:
+# Само чтение скрывает вывод (no_log): без этой проверки ENTRY, на котором deploy
+# ещё не выполнялся, останавливал запуск без причины на экране.
+- name: Наличие параметров backend FRONT на ENTRY
+  ansible.builtin.stat:
     path: "{{ item }}"
+    get_checksum: false
   loop:
     - "{{ reality_fallback_state_dir }}/public.key"
     - "{{ reality_fallback_short_id_path }}"
     - "{{ reality_fallback_client_uuid_path }}"
     - "{{ reality_fallback_front_client_uuid_path }}"
+  register: front_export_reality_material_files
+
+- name: Проверка наличия параметров backend FRONT на ENTRY
+  ansible.builtin.assert:
+    quiet: true
+    that:
+      - front_export_reality_material_files.results | rejectattr('stat.exists') | list | length == 0
+    fail_msg: >-
+      На ENTRY нет ключей и идентификаторов REALITY для FRONT: их создаёт полный
+      deploy. Выполните kalimera-deploy --resume.
+
+- name: Чтение публичных параметров backend FRONT на ENTRY
+  ansible.builtin.slurp:
+    path: "{{ item }}"
+  loop: "{{ front_export_reality_material_files.results | map(attribute='item') | list }}"
   register: front_export_reality_material_raw
   no_log: true
 
