@@ -300,6 +300,9 @@
     - "{{ entry_exit_path_mode_file | dirname }}/warp-log.json"
     # И отметка плановых работ (exit-path works): уводить трафик больше некуда.
     - "{{ entry_exit_path_mode_file | dirname }}/works"
+    # И карантин (exit-path quarantine): если тот же сервер подключат снова, старая
+    # запись закрыла бы ENTRY доступ к нему посреди установки.
+    - "{{ entry_exit_path_mode_file | dirname }}/quarantine.json"
     # И последний путь самого быстрого пути с туннелем для маршрута после
     # перезагрузки: без резервного EXIT путь один.
     - "{{ entry_exit_path_mode_file | dirname }}/last"

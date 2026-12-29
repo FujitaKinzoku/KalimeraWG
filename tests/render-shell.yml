@@ -727,7 +727,7 @@
             set -Eeuo pipefail
             grep -Fq "check 'свежий handshake ENTRY–EXIT' handshake_recent_or_resting " {{ rendered_shell_root }}/awg-health-entry-cold
             grep -Fq '/run/kalimera-exit-path/resting' {{ rendered_shell_root }}/awg-health-entry-cold
-            ! grep -Fq 'handshake_recent_or_resting' {{ rendered_shell_root }}/awg-health-entry-standby
+            grep -Fq "check 'свежий handshake ENTRY–EXIT' handshake_recent_or_resting " {{ rendered_shell_root }}/awg-health-entry-standby
             ! grep -Fq 'handshake_recent_or_awaited' {{ rendered_shell_root }}/awg-health-entry-cold
             grep -Fxq 'readonly cold_path_opener=/usr/local/sbin/kalimera-exit-path' {{ rendered_shell_root }}/kalimera-report-entry-cold
             grep -Fxq "readonly cold_path_opener=''" {{ rendered_shell_root }}/kalimera-report-entry-standby

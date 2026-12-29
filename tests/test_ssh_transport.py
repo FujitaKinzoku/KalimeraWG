@@ -25,6 +25,7 @@ from unittest import mock
 import yaml
 from cryptography.hazmat.primitives import serialization
 
+import test_audit_owner_path as world_base
 import test_transport_guard as guard_base
 import test_transport_selector as selector_base
 from test_fallback_transport import (
@@ -94,25 +95,65 @@ class OrderTests(ThreeTransportsCase):
         text = "\n".join(selector.status_lines(self.cfg, state, "auto", self.now))
         self.assertIn("транспорт: внутри SSH (запасной)", text)
 
-    def test_failed_retest_returns_straight_to_ssh(self) -> None:
+    def test_failed_retest_tries_tls_before_ssh(self) -> None:
         self.on_ssh()
         self.applied.clear()
         self.until(lambda state: state["paths"][PRIMARY]["transport"] == "awg")
         took = self.until(lambda state: state["paths"][PRIMARY]["transport"] != "awg")
         self.assertEqual(took, 150)
+        self.assertEqual(self.until(lambda state: state["paths"][PRIMARY]["transport"] == "ssh"), 150)
         state = self.steps(2)
-        # Через TLS путь не идёт: он терял бы на каждой проверке ещё две с половиной минуты.
-        self.assertEqual(self.moves(PRIMARY), ["ssh", "awg", "ssh"])
+        self.assertEqual(self.moves(PRIMARY), ["ssh", "awg", "tls", "ssh"])
         self.assertEqual(state["paths"][PRIMARY]["fail"], 0)
 
-    def test_after_a_failed_retest_a_dead_ssh_does_not_hide_tls(self) -> None:
+    def test_retest_takes_the_path_back_to_tls_when_it_passes_again(self) -> None:
         self.on_ssh()
+        self.passes[(PRIMARY, "tls")] = True
         self.applied.clear()
-        self.until(lambda state: state["paths"][PRIMARY]["transport"] == "awg")
-        # Пока шла проверка, закрылся SSH, а TLS открылся.
-        self.passes.update({(PRIMARY, "ssh"): False, (PRIMARY, "tls"): True})
         self.until(lambda state: state["paths"][PRIMARY]["transport"] == "tls" and state["paths"][PRIMARY]["fail"] == 0)
-        self.assertEqual(self.moves(PRIMARY), ["ssh", "awg", "ssh", "awg", "tls"])
+        self.assertEqual(self.moves(PRIMARY), ["ssh", "awg", "tls"])
+
+    def test_planned_break_covers_every_attempt(self) -> None:
+        # Пока идёт плановая проверка, молчание не считается отказом: трафик с пути
+        # не уходит, сколько бы транспортов ни пришлось пробовать.
+        self.on_ssh()
+        self.until(lambda state: state["paths"][PRIMARY]["transport"] == "awg")
+        started = self.now
+        state = self.until_state(lambda state: state["paths"][PRIMARY]["transport"] == "ssh")
+        self.assertGreater(state["paths"][PRIMARY]["trial_until"], self.now)
+        self.assertEqual(state["paths"][PRIMARY]["trial_until"] - started, 3 * 150 + 60)
+
+    def test_deploy_lets_the_planned_check_reach_the_working_transport(self) -> None:
+        # Deploy застаёт проверку на прямом или уже на TLS: путь доходит до SSH и
+        # остаётся на нём, а не молчит на TLS до конца установки.
+        for caught_on, seconds in (("awg", 300), ("tls", 150)):
+            with self.subTest(caught_on=caught_on):
+                self.setUp()
+                self.on_ssh()
+                self.until(lambda state: state["paths"][PRIMARY]["transport"] == caught_on)
+                self.applied.clear()
+                with mock.patch.object(selector, "deploy_in_progress", return_value=True):
+                    took = self.until(lambda state: state["paths"][PRIMARY]["transport"] == "ssh")
+                    state = self.steps(120)
+                self.assertLessEqual(took, seconds)
+                self.assertEqual(self.moves(PRIMARY)[-1], "ssh")
+                self.assertEqual((state["paths"][PRIMARY]["transport"], state["paths"][PRIMARY]["fail"]), ("ssh", 0))
+
+    def test_deploy_never_starts_the_circle_again(self) -> None:
+        # Замолчал и SSH: во время deploy путь остаётся на нём, прямой не пробуется.
+        self.on_ssh()
+        self.until(lambda state: state["paths"][PRIMARY]["transport"] == "awg")
+        self.passes[(PRIMARY, "ssh")] = False
+        self.applied.clear()
+        with mock.patch.object(selector, "deploy_in_progress", return_value=True):
+            state = self.steps(180)
+        self.assertEqual(self.moves(PRIMARY), ["awg", "tls", "ssh"])
+        self.assertEqual(state["paths"][PRIMARY]["transport"], "ssh")
+
+    def until_state(self, done) -> dict:
+        found: list[dict] = []
+        self.until(lambda state: (found.append(state), done(state))[1])
+        return found[-1]
 
     def test_direct_transport_that_came_back_and_failed_again_starts_with_tls(self) -> None:
         self.on_ssh()
@@ -128,6 +169,71 @@ class OrderTests(ThreeTransportsCase):
         self.assertEqual(selector.cold_window(self.cfg, PRIMARY), 3 * 150 + 60)
         self.document["paths"][0]["transports"].pop()
         self.assertEqual(selector.cold_window(selector.Config(self.document), PRIMARY), 2 * 150 + 60)
+
+
+class SilentAddressTests(world_base.WorldCase):
+    """Сбой сети, пока путь идёт внутри TLS: SSH ведёт на тот же адрес и не поможет."""
+
+    PORTS = {"awg": ("udp", 443), "tls": ("tcp", 443), "ssh": ("tcp", 2222)}
+
+    def setUp(self) -> None:
+        super().setUp()
+        for number, path in enumerate(self.document["paths"]):
+            path["transports"].append({
+                "name": "ssh", "label": "внутри SSH", "endpoint": f"127.0.0.1:{20446 + number}",
+                "service": f"kalimera-transit-ssh@{path['name']}.service"})
+        self.cfg = selector.Config(self.document)
+        self.assertEqual(self.cfg.problems, [])
+        for name in self.NAMES:
+            self.passes[(name, "ssh")] = True
+            self.guards[name].transports.append(
+                {"name": "ssh", "label": "внутри SSH", "proto": "tcp", "port": 2222,
+                 "service": "kalimera-transit-ssh.service"})
+            self.servers[name] = world_base.FakeServer()
+            self.serving = self.servers[name]
+            guard.tick(self.guards[name], self.now)
+        self.steps(12)
+        for name in self.NAMES:
+            self.passes[(name, "awg")] = False
+        self.until(self.works("tls", *self.NAMES))
+        self.steps(30)
+        self.started = self.now
+
+    def exit_accepts(self, name: str, transport: str, count: int) -> bool:
+        return self.servers[name].packets_from_entry(*self.PORTS[transport], count) == "ACCEPT"
+
+    def test_network_failure_does_not_move_the_paths_from_tls_to_ssh(self) -> None:
+        for seconds in (70, 100, 200, 240):
+            with self.subTest(outage=seconds):
+                self.outage(seconds)
+                self.steps(3)
+                for name in self.NAMES:
+                    self.assertEqual(self.entry(name)["fail"], 0, name)
+                # Не дольше: через полчаса резерв сам проверит прямой транспорт.
+                self.steps(10)
+        for name in self.NAMES:
+            self.assertEqual(self.transports_seen(name, self.started), ["tls"])
+        self.assertIn("следующий транспорт ведёт на тот же адрес, туннель остаётся на прежнем", "\n".join(self.messages))
+
+    def test_status_says_what_the_path_waits_for(self) -> None:
+        self.entry_up = False
+        state = self.steps(12)
+        text = "\n".join(selector.status_lines(self.cfg, state, "auto", self.now))
+        self.assertIn("адрес сервера тоже молчит, следующий транспорт ведёт на тот же адрес", " ".join(text.split()))
+
+    def test_blocked_tls_gives_way_to_ssh_as_before(self) -> None:
+        # Адрес отвечает, молчит только TLS: это блокировка, и третий транспорт нужен.
+        self.passes[(PRIMARY, "tls")] = False
+        took = self.until(self.works("ssh", PRIMARY))
+        self.assertLessEqual(took, 240)
+
+    def test_long_failure_that_ended_on_ssh_returns_to_tls_at_the_planned_retest(self) -> None:
+        for name in self.NAMES:
+            self.passes[(name, "tls")] = False
+        self.until(self.works("ssh", *self.NAMES))
+        for name in self.NAMES:
+            self.passes[(name, "tls")] = True
+        self.until(self.works("tls", *self.NAMES), limit=2 * 24 * 360)
 
 
 class DrillTests(ThreeTransportsCase):

@@ -382,6 +382,17 @@
     - awg_node_role == 'entry'
     - transit_ssh_stale.stat.exists
 
+# Пользователь - раньше файлов: по файлу службы видно, что уборка не закончена, и
+# запуск, прерванный между этими задачами, доделает следующий.
+- name: Удаление пользователя отключённого третьего транспорта
+  ansible.builtin.user:
+    name: "{{ transit_ssh_user }}"
+    state: absent
+  when:
+    - not (transit_ssh_enabled | bool)
+    - awg_node_role == 'exit'
+    - transit_ssh_stale.stat.exists
+
 - name: Удаление файлов отключённого третьего транспорта EXIT
   ansible.builtin.file:
     path: "{{ item }}"
@@ -397,15 +408,6 @@
   when:
     - not (transit_ssh_enabled | bool)
     - awg_node_role == 'exit'
-
-- name: Удаление пользователя отключённого третьего транспорта
-  ansible.builtin.user:
-    name: "{{ transit_ssh_user }}"
-    state: absent
-  when:
-    - not (transit_ssh_enabled | bool)
-    - awg_node_role == 'exit'
-    - transit_ssh_stale.stat.exists
 
 - name: Удаление файлов отключённого третьего транспорта ENTRY
   ansible.builtin.file:

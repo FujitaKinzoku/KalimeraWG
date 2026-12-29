@@ -1104,9 +1104,8 @@ def write_state(cfg: Config, state: dict) -> None:
     resting = [
         cfg.interface(name)
         for name in cfg.names
-        if cfg.cold_standby
-        and name != state["active"]
-        and (int(state["paths"][name]["fail"]) == 0 or name in cfg.quarantine)
+        if name != state["active"]
+        and (name in cfg.quarantine or (cfg.cold_standby and int(state["paths"][name]["fail"]) == 0))
     ]
     atomic_write(cfg.state_dir / "resting", "".join(f"{item}\n" for item in resting))
     write_boot(cfg, state)
@@ -1703,12 +1702,18 @@ def warp_missed(cfg: Config, state: dict, name: str, now: int) -> bool:
 
     Действующий путь выходит через WARP, а на том WARP не работает или заработал
     недавно. Действует только в режиме act: в остальных выбор пути прежний.
+
+    На путь, с которого трафик ушёл из-за WARP, он не возвращается и пока о WARP
+    на действующем пути ничего не известно: страница молчит или после deploy ещё
+    не спрошена. Раньше трафик сразу после каждого deploy возвращался на EXIT без
+    WARP, а через десять минут уходил обратно.
     """
     entry = state["paths"][name]
+    mine = warp_fresh(state["paths"][state["active"]], now)
     return (
         cfg.warp_mode == "act"
         and name != state["active"]
-        and warp_fresh(state["paths"][state["active"]], now) == "on"
+        and (mine == "on" or (not mine and state.get("warp_left") == name))
         and int(entry["warp_off_at"]) > 0
         and now - int(entry["warp_off_at"]) < int(cfg.warp["return_seconds"])
     )
@@ -1779,6 +1784,11 @@ def watch_warp(cfg: Config, state: dict, now: int, probed: set[str], held: bool)
         # Deploy перезапускает WARP на EXIT: время без него считается после deploy.
         for name in cfg.names:
             state["paths"][name].update({"warp": "", "warp_at": 0, "warp_off_since": 0})
+        # Срок возврата тоже: на пути, который трафик покинул из-за WARP, он должен
+        # снова проработать положенное время уже после deploy.
+        left = state["paths"].get(state.get("warp_left") or "")
+        if left:
+            left["warp_off_at"] = now
         return
     # Действующий путь не ответил: сначала решение об отказе, страница подождёт.
     if int(state["paths"][state["active"]]["fail"]) > 0:
@@ -1845,10 +1855,15 @@ def advise_warp(cfg: Config, state: dict, mode: str, now: int, held: bool) -> No
     state["warp_advice"] = {"from": active, "to": target, "at": now}
     log_warp(cfg, {"at": now, "from": active, "to": target, "mode": "advise", "ended": 0})
     log(f"{reason}: режим advise, путь не меняется")
+    # prefer назначает путь насовсем: режим самого быстрого пути при этом выключается.
+    price = (
+        " (выбор самого быстрого пути при этом выключится, вернуть его: exit-path prefer auto)"
+        if cfg.fastest else ""
+    )
     cfg.warp_notice = (
         f"{reason[0].upper()}{reason[1:]}. Переключатель перевёл бы трафик на {SERVER_WORDS[target]}, "
-        f"но пока только советует. Перевести сейчас: exit-path prefer {target}. Чтобы он делал это "
-        "сам и возвращал трафик обратно: exit-path warp act. Обе команды - на ENTRY."
+        "но пока только советует. Чтобы он делал это сам и возвращал трафик обратно: exit-path warp act. "
+        f"Перевести сейчас вручную: exit-path prefer {target}{price}. Обе команды - на ENTRY."
     )
 
 
@@ -2058,14 +2073,21 @@ def unreachable_limit(cfg: Config, entry: dict, now: int) -> int:
     return limit
 
 
+def held_transports(cfg: Config, name: str) -> list[str]:
+    """Транспорты, на которых путь пережидает молчание адреса сервера.
+
+    Все, кроме последнего: следующий по порядку хуже нынешнего и ведёт на тот же
+    адрес. С последнего путь уходит на прямой, и это не хуже ожидания.
+    """
+    return cfg.transport_names(name)[:-1]
+
+
 def address_watched(cfg: Config, state: dict, name: str, now: int) -> bool:
     """Спрашивать ли на этой проверке адрес сервера пути напрямую (см. watch_addresses)."""
     entry = state["paths"][name]
-    names = cfg.transport_names(name)
     since, started = failing_since(entry), entry.get("fail_since")
     if (
-        not names
-        or entry.get("transport") != names[0]
+        entry.get("transport") not in held_transports(cfg, name)
         or not entry.get("transport_ok")
         or int(entry["fail"]) == 0
         or since is None
@@ -2094,10 +2116,10 @@ def address_watched(cfg: Config, state: dict, name: str, now: int) -> bool:
 
 
 def watch_addresses(cfg: Config, state: dict, now: int) -> None:
-    """Проверить напрямую адреса серверов путей, которые не отвечают на прямом транспорте.
+    """Проверить напрямую адреса серверов путей, которые перестали отвечать.
 
     Записывается только молчание: по нему choose_transport оставляет путь на
-    прямом транспорте (direct_hold_left).
+    нынешнем транспорте (direct_hold_left).
     """
     names = [name for name in cfg.names if address_watched(cfg, state, name, now)]
     if not names:
@@ -2129,23 +2151,23 @@ def watch_addresses(cfg: Config, state: dict, now: int) -> None:
         if not repeated:
             continue
         if int(entry.get("address_silent_at") or 0) < since:
+            direct = entry["transport"] == cfg.transport_names(name)[0]
             log(
-                f"{cfg.label(name)}: вместе с туннелем не отвечает и адрес сервера; запасной "
-                "транспорт ведёт на тот же адрес, туннель остаётся на прямом до "
+                f"{cfg.label(name)}: вместе с туннелем не отвечает и адрес сервера; "
+                f"{'запасной' if direct else 'следующий'} транспорт ведёт на тот же адрес, туннель "
+                f"остаётся на {'прямом' if direct else 'прежнем'} до "
                 f"{format_age(unreachable_limit(cfg, entry, now))} без ответа"
             )
         entry["address_silent_at"] = now
 
 
 def direct_hold_left(cfg: Config, state: dict, name: str, now: int) -> int:
-    """Сколько ещё секунд неотвечающий путь остаётся на прямом транспорте, потому
+    """Сколько ещё секунд неотвечающий путь остаётся на прежнем транспорте, потому
     что молчит и адрес его сервера; 0 - не остаётся."""
     entry = state["paths"][name]
-    names = cfg.transport_names(name)
     since = failing_since(entry)
     if (
-        not names
-        or entry.get("transport") != names[0]
+        entry.get("transport") not in held_transports(cfg, name)
         or not entry.get("transport_ok")
         or int(entry["fail"]) == 0
         or since is None
@@ -2192,9 +2214,10 @@ def choose_transport(cfg: Config, state: dict, name: str, now: int) -> tuple[str
             # Адрес сервера тоже молчит: запасной транспорт до него не дойдёт.
             if direct_hold_left(cfg, state, name, now) > 0:
                 return current, ""
-            # Проверка прямого не удалась: путь возвращается на тот транспорт, на
-            # котором работал. По порядку следующим был бы второй, и путь, ушедший
-            # с него на третий, терял бы на каждой проверке ещё две с половиной минуты.
+            # Ранняя проверка прямого не удалась: путь возвращается на тот
+            # транспорт, на котором работал. После плановой транспорты пробуются
+            # по порядку (retest_from пуст): иначе путь, ушедший на третий из-за
+            # долгого сбоя сети, не вернулся бы на второй, хотя тот давно проходит.
             origin = entry.get("retest_from")
             if current == names[0] and not entry.get("transport_ok") and origin in names[1:]:
                 return origin, "путь не отвечает"
@@ -2414,7 +2437,14 @@ def manage_transports(cfg: Config, state: dict, now: int) -> None:
         # резерве: его туннель не проверяется, и судить о транспорте не по чему.
         if entry.get("cold"):
             target, reason = entry["transport"], ""
-        elif planned_silence(cfg, state, name) and not int(entry.get("transport_drill_until") or 0):
+        elif (
+            planned_silence(cfg, state, name)
+            and not int(entry.get("transport_drill_until") or 0)
+            # Проба адреса из карантина судит о сервере, а не об одном транспорте:
+            # за её окно пробуются все, иначе адрес, открытый только для TLS,
+            # остался бы в карантине навсегда.
+            and not (name in cfg.quarantine and int(entry.get("check_until") or 0) > now)
+        ):
             # На сервере пути идут плановые работы: он молчит намеренно, и по этому
             # молчанию о транспорте судить нельзя. Иначе путь весь срок работ
             # перебирал бы транспорты, сообщал об этом и после работ ждал бы
@@ -2427,9 +2457,11 @@ def manage_transports(cfg: Config, state: dict, now: int) -> None:
             # Замереть на нём до конца deploy нельзя: если прямой заблокирован,
             # путь молчал бы весь deploy, проверка handshake останавливала бы
             # установку, а после неё путь уходил бы в холодный резерв на
-            # неработающем транспорте. Разрешён один переход - обратно на
-            # запасной, когда срок проверки прямого истёк без ответа.
-            if on_trial(entry, now) and len(names) > 1 and entry["transport"] == names[0]:
+            # неработающем транспорте. Разрешено закончить проверку: пока её срок
+            # идёт, а путь ещё ни на чём не ответил, он уходит на следующий
+            # транспорт, вплоть до того, на котором работал. По кругу, снова на
+            # прямой, во время deploy он не идёт.
+            if trial_silence(entry, now) and len(names) > 1:
                 candidate, why = choose_transport(cfg, state, name, now)
                 if candidate != names[0]:
                     target, reason = candidate, why
@@ -2465,11 +2497,12 @@ def manage_transports(cfg: Config, state: dict, now: int) -> None:
             ):
                 entry["early_retest_at"] = now
             # Плановая проверка прямого транспорта и конец учения прерывают путь
-            # намеренно. Срок - попытка на прямом, возврат на запасной и время,
+            # намеренно. Срок - попытка на каждом транспорте до прежнего и время,
             # за которое сторож на EXIT снова его откроет.
             if reason in (REASON_RETEST, REASON_EARLY_RETEST, REASON_TRANSPORT_DRILL_END):
-                entry["trial_until"] = now + 2 * cfg.transport_trial_seconds + 60
-            entry["retest_from"] = previous if reason in (REASON_RETEST, REASON_EARLY_RETEST) else ""
+                tries = 2 if reason == REASON_EARLY_RETEST else names.index(previous) + 1
+                entry["trial_until"] = now + tries * cfg.transport_trial_seconds + 60
+            entry["retest_from"] = previous if reason == REASON_EARLY_RETEST else ""
             # Устойчивость пути считается заново: на новом транспорте он ещё не отвечал.
             entry.update(
                 {
@@ -2563,6 +2596,15 @@ def read_quarantine(cfg: Config) -> dict[str, dict]:
     return found
 
 
+def quarantined_names(cfg: Config) -> set[str]:
+    """Пути, которые названы в файле карантина, вместе с недействующими записями."""
+    try:
+        document = json.loads(cfg.quarantine_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {""}
+    return set(document) if isinstance(document, dict) and document else {""}
+
+
 def write_quarantine(cfg: Config, records: dict[str, dict]) -> None:
     if not records:
         cfg.quarantine_file.unlink(missing_ok=True)
@@ -2590,8 +2632,9 @@ def apply_quarantine(cfg: Config, state: dict, now: int) -> None:
         late = [item for item in records.values() if item["since"] > now or item["due"] > now + QUARANTINE_SECONDS]
         for item in late:
             item.update({"since": min(item["since"], now), "due": min(item["due"], now + QUARANTINE_SECONDS)})
-        # Записей не осталось: сервер пути заменён либо файл испорчен.
-        if late or not records:
+        # Сервер пути заменён или отключён либо файл испорчен: такие записи
+        # убираются, иначе они ожили бы, если тот же адрес подключат снова.
+        if late or quarantined_names(cfg) != set(records):
             write_quarantine(cfg, records)
     load_quarantine(cfg, state)
     for name, record in cfg.quarantine.items():
@@ -7733,7 +7776,10 @@ def tick(cfg: Config, now: int | None = None) -> dict:
         reason = REASON_WORKS_END
     # Возврат, который ждал WARP: обычный путь всё это время отвечал.
     elif state.get("warp_left") == target and reason == failback_reason(target):
-        reason = f"{REASON_WARP_PREFIX}на пути {cfg.label(target)} он снова работает"
+        if warp_fresh(state["paths"][target], now) == "on":
+            reason = f"{REASON_WARP_PREFIX}на пути {cfg.label(target)} он снова работает"
+        else:
+            reason = f"{REASON_WARP_PREFIX}на действующем пути он больше не подтверждается, это возврат на обычный"
     # Трафик не переводится на путь, туннель которого в эту проверку не
     # проверялся: сначала проверка туннеля, решение - по её итогу.
     if target != state["active"] and target not in probed:
@@ -7833,15 +7879,16 @@ def transport_text(cfg: Config, state: dict, name: str, now: int) -> str:
             f"транспорт: {label} (учебный переход завершён, возврат на прямой при "
             "следующей проверке)"
         )
+    # Путь молчит, а следующий транспорт не пробуется: без этой строки статус не
+    # объяснял бы, чего ждёт переключатель.
+    held = direct_hold_left(cfg, state, name, now)
+    if held > 0:
+        following = "запасной" if current == names[0] else "следующий"
+        return (
+            f"транспорт: {label}; адрес сервера тоже молчит, {following} транспорт ведёт "
+            f"на тот же адрес и пробуется через {format_age(held)}"
+        )
     if current == names[0]:
-        # Путь молчит, а запасной транспорт не пробуется: без этой строки статус
-        # не объяснял бы, чего ждёт переключатель.
-        held = direct_hold_left(cfg, state, name, now)
-        if held > 0:
-            return (
-                f"транспорт: {label}; адрес сервера тоже молчит, запасной транспорт ведёт "
-                f"на тот же адрес и пробуется через {format_age(held)}"
-            )
         return f"транспорт: {label}"
     text = f"транспорт: {label} (запасной), {format_age(now - int(entry['transport_since']))}"
     return f"{text}; {retest_note(cfg, state, name, now)}"
@@ -8654,6 +8701,11 @@ def command_prefer(cfg: Config, args: argparse.Namespace) -> int:
             f"Сейчас трафик остался на прежнем пути: на сервере {label} идут плановые работы. Трафик "
             "перейдёт на него после их конца (exit-path works off или истечение срока). Состояние: "
             "exit-path status"
+        )
+    elif target in read_quarantine(cfg):
+        print(
+            f"Сейчас трафик остался на прежнем пути: адрес {label} в карантине, ENTRY к нему не "
+            "обращается. Снять карантин: exit-path quarantine off"
         )
     else:
         print(

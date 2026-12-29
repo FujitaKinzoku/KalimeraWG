@@ -650,12 +650,15 @@ handshake_recent() {
                              and not (awg3_transit_enabled | default(false) | bool)
                              and ((health_exit_count > 1) if awg_node_role == 'exit'
                                   else (entry_standby_exit_enabled | default(false) | bool)) %}
-{% if health_cold_standby and awg_node_role == 'entry' %}
+{# Карантин адреса EXIT действует и без холодного резерва. #}
+{% set health_entry_rest = awg_node_role == 'entry' and (entry_standby_exit_enabled | default(false) | bool) %}
+{% if health_entry_rest %}
 
 # Холодный резерв: туннель пути, который не несёт трафик, закрыт между
 # проверками, и свежего рукопожатия у него нет. Переключатель путей записывает
-# интерфейсы таких путей, если на последней проверке они отвечали. Путь, который
-# не отвечает, в список не попадает, и проверка рукопожатия по нему не проходит.
+# интерфейсы таких путей, если на последней проверке они отвечали, и путей, адрес
+# которых в карантине. Путь, который не отвечает, в список не попадает, и
+# проверка рукопожатия по нему не проходит.
 handshake_recent_or_resting() {
     if grep -Fxq -- "$1" {{ ((entry_exit_path_state_dir | default('/run/kalimera-exit-path')) ~ '/resting') | quote }} 2>/dev/null; then
         return 0
@@ -1087,7 +1090,7 @@ check 'состояние AWG до EXIT сервера доступно' awg sho
 if primary_exit_works_away; then
     check_passed 'handshake ENTRY–EXIT не проверяется: на основном EXIT идут плановые работы, трафик идёт через резервный'
 else
-    check 'свежий handshake ENTRY–EXIT' handshake_recent {{ entry_exit_interface | quote }} 180 {{ awg3_tools_binary_path | quote }}
+    check 'свежий handshake ENTRY–EXIT' handshake_recent_or_resting {{ entry_exit_interface | quote }} 180 {{ awg3_tools_binary_path | quote }}
 fi
 {% else %}
 check 'свежий handshake ENTRY–EXIT' handshake_recent {{ entry_exit_interface | quote }} 180 {{ awg3_tools_binary_path | quote }}
@@ -1099,10 +1102,10 @@ check 'полный профиль AWG 3+ до EXIT сервера примен�
 if primary_exit_works_away; then
     check_passed 'handshake ENTRY–EXIT не проверяется: на основном EXIT идут плановые работы, трафик идёт через резервный'
 else
-    check 'свежий handshake ENTRY–EXIT' {{ 'handshake_recent_or_resting' if health_cold_standby else 'handshake_recent' }} {{ entry_exit_interface | quote }} 180
+    check 'свежий handshake ENTRY–EXIT' handshake_recent_or_resting {{ entry_exit_interface | quote }} 180
 fi
 {% else %}
-check 'свежий handshake ENTRY–EXIT' {{ 'handshake_recent_or_resting' if health_cold_standby else 'handshake_recent' }} {{ entry_exit_interface | quote }} 180
+check 'свежий handshake ENTRY–EXIT' handshake_recent {{ entry_exit_interface | quote }} 180
 {% endif %}
 check 'MTU межсерверного интерфейса применён' interface_mtu_is {{ entry_exit_interface | quote }} {{ awg3_shared_effective_mtu | default(entry_awg1_mtu, true) | int }}
 check 'полный профиль AWG 3+ до EXIT сервера применён' awg3_transit_profile_is_complete {{ entry_exit_interface | quote }}

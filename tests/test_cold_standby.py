@@ -986,9 +986,14 @@ class RoleTests(unittest.TestCase):
         text = HEALTH.read_text(encoding="utf-8")
         # ENTRY: путь, который отдыхает и на последней проверке отвечал.
         self.assertIn("handshake_recent_or_resting() {", text)
+        # Карантин адреса действует и без холодного резерва: список отдыхающих читается
+        # всегда, когда есть второй EXIT.
         self.assertIn(
-            "check 'свежий handshake ENTRY–EXIT' {{ 'handshake_recent_or_resting' if health_cold_standby "
-            "else 'handshake_recent' }} {{ entry_exit_interface | quote }} 180",
+            "check 'свежий handshake ENTRY–EXIT' handshake_recent_or_resting {{ entry_exit_interface | quote }} 180",
+            text,
+        )
+        self.assertIn(
+            "{% set health_entry_rest = awg_node_role == 'entry' and (entry_standby_exit_enabled | default(false) | bool) %}",
             text,
         )
         # EXIT: самый долгий перерыв между проверками туннеля и ещё час.

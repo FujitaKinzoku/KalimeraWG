@@ -2748,7 +2748,8 @@ class MasqueReportTests(MasqueCase):
         # поменять ролями: команду называют сообщение, состояние и строка отчёта.
         advice = (
             "Если на резервном EXIT выход через WARP работает, сделайте его предпочитаемым: "
-            "на ENTRY выполните exit-path prefer standby"
+            "на ENTRY выполните exit-path prefer standby. Если на ENTRY включён exit-path warp act, "
+            "трафик перейдёт сам"
         )
         self.document["server_label"] = "основной EXIT"
         self.cfg = warp.Config(self.document)
@@ -2772,7 +2773,8 @@ class MasqueReportTests(MasqueCase):
     def test_standby_exit_without_warp_offers_to_prefer_the_primary(self) -> None:
         advice = (
             "Если на основном EXIT выход через WARP работает, сделайте его предпочитаемым: "
-            "на ENTRY выполните exit-path prefer primary"
+            "на ENTRY выполните exit-path prefer primary. Если на ENTRY включён exit-path warp act, "
+            "трафик перейдёт сам"
         )
         self.document["server_label"] = "резервный EXIT"
         self.cfg = warp.Config(self.document)

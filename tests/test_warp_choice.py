@@ -15,6 +15,7 @@ import contextlib
 import http.server
 import io
 import json
+import os
 import re
 import shutil
 import socket
@@ -130,6 +131,55 @@ class ActTests(UsualPathCase):
         self.assertEqual(self.minutes(20), PRIMARY)
         self.assertEqual(self.minutes(30), PRIMARY)
         self.assertEqual(len(self.notices), 2)
+        # WARP на обычном пути так и не заработал: сообщение этого не утверждает.
+        self.assertIn("на действующем пути он больше не подтверждается, это возврат на обычный", self.notices[-1])
+        self.assertNotIn("снова работает", self.notices[-1])
+
+    def hold(self, minutes: float) -> None:
+        """Deploy: отметка обновляется, пока он идёт."""
+        flag = Path(self.cfg.hold_file)
+        for _ in range(round(minutes * MINUTE)):
+            flag.touch()
+            self.now += 10
+            os.utime(flag, (self.now, self.now))
+            selector.tick(self.cfg, self.now)
+        flag.unlink()
+
+    def test_deploy_does_not_return_the_traffic_to_an_exit_without_warp(self) -> None:
+        self.page[PRIMARY] = "off"
+        self.assertEqual(self.minutes(30), STANDBY)
+        self.hold(20)
+        self.assertEqual(self.active(), STANDBY)
+        for _ in range(6 * 60):
+            self.assertEqual(self.minutes(1 / 6), STANDBY)
+        self.assertEqual(len(self.notices), 1)
+        # WARP заработал: трафик возвращается, как и без deploy.
+        self.page[PRIMARY] = "on"
+        self.assertEqual(self.minutes(32), PRIMARY)
+
+    def test_deploy_restarts_the_term_of_the_return(self) -> None:
+        self.page[PRIMARY] = "off"
+        self.minutes(30)
+        self.page[PRIMARY] = "on"
+        self.hold(40)
+        self.assertEqual(self.minutes(25), STANDBY)
+        self.assertEqual(self.minutes(8), PRIMARY)
+
+    def test_silent_page_on_the_active_path_keeps_the_traffic(self) -> None:
+        self.page[PRIMARY] = "off"
+        self.assertEqual(self.minutes(30), STANDBY)
+        self.page[STANDBY] = ""
+        self.assertEqual(self.minutes(60), STANDBY)
+        # Отказ действующего пути важнее ожидания.
+        self.reach[STANDBY] = 0
+        self.assertEqual(self.minutes(1), PRIMARY)
+
+    def test_silence_everywhere_does_not_keep_the_traffic_forever(self) -> None:
+        self.page[PRIMARY] = "off"
+        self.minutes(30)
+        self.page = dict.fromkeys(self.page, "")
+        self.assertEqual(self.minutes(25), STANDBY)
+        self.assertEqual(self.minutes(10), PRIMARY)
 
     def test_silent_page_is_not_a_verdict(self) -> None:
         self.page[PRIMARY] = ""
